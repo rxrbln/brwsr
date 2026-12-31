@@ -3501,21 +3501,6 @@ static std::string document_url(const DomBridge* b, uint32_t id) {
     return url == "null" ? std::string() : url;
 }
 
-// Owner of the nodes a script creates through the page's document object: a frame of another origin
-// that got hold of it stays within its own document. Null if its frame is gone.
-Document* creating_document(DomBridge* b) {
-    if (!b || !b->doc || b->rt->alsContext == JS_UNDEF) return b ? b->doc : nullptr;
-    const uint32_t caller = context_document_id(b->rt, b);
-    const std::string url = document_url(b, caller);
-    if (caller == b->root_document || (!url.empty() && same_origin_here(b, url))) return b->doc;
-    if (!isNum(b->rt->alsContext)) return nullptr;
-    const uint32_t root_id = static_cast<uint32_t>(toNumber(b->rt->alsContext));
-    auto it = b->iframe_root_to_el.find(root_id);
-    if (it == b->iframe_root_to_el.end() || !it->second || !it->second->iframe_doc) return nullptr;
-    Document* doc = it->second->iframe_doc.get();
-    return doc->root && doc->root->id == root_id ? doc : nullptr;
-}
-
 // Whether the script that runs may touch the document in `iframe`
 bool caller_can_access_frame(const JSRuntime* rt, const DomBridge* b, const Node* iframe) {
     const uint32_t caller = context_document_id(rt, b);
@@ -8737,162 +8722,28 @@ R"JS(
     }
   }
   const _iframeState = new WeakMap();
-  const _iframeXoWin = new WeakMap();
-  const _XO_SAFE_GLOBALS = new Set([
-    'Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt',
-    'Date', 'RegExp', 'Error', 'TypeError', 'RangeError', 'ReferenceError', 'SyntaxError',
-    'URIError', 'EvalError', 'AggregateError', 'DOMException',
-    'Math', 'JSON', 'Promise', 'Proxy', 'Reflect', 'Map', 'Set', 'WeakMap', 'WeakSet',
-    'WeakRef', 'FinalizationRegistry', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView', 'Atomics',
-    'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
-    'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
-    'parseInt', 'parseFloat', 'isNaN', 'isFinite', 'encodeURI', 'decodeURI',
-    'encodeURIComponent', 'decodeURIComponent', 'escape', 'unescape',
-    'Infinity', 'NaN', 'undefined', 'eval', 'console',
-    'Event', 'CustomEvent', 'MessageEvent', 'ErrorEvent', 'PromiseRejectionEvent', 'EventTarget',
-    'AbortController', 'AbortSignal', 'URL', 'URLSearchParams', 'TextEncoder', 'TextDecoder',
-    'Blob', 'File', 'FileReader', 'FormData', 'Headers', 'Request', 'Response',
-    'Node', 'Element', 'HTMLElement', 'SVGElement', 'Document', 'HTMLDocument', 'DocumentFragment',
-    'Text', 'Comment', 'NodeList', 'HTMLCollection', 'DOMTokenList', 'DOMRect', 'DOMRectReadOnly',
-    'MutationObserver', 'ResizeObserver', 'IntersectionObserver', 'PerformanceObserver',
-    'atob', 'btoa', 'structuredClone', 'crypto', 'navigator', 'screen', 'CSS',
-    'getComputedStyle', 'matchMedia', 'DOMParser', 'XMLSerializer', 'XMLHttpRequest',
-    'WebSocket', 'Worker', 'MessageChannel', 'MessagePort', 'BroadcastChannel',
-    'ReadableStream', 'WritableStream', 'TransformStream', 'WebAssembly',
-    'HTMLIFrameElement', 'HTMLCanvasElement', 'HTMLImageElement', 'HTMLInputElement',
-    'HTMLFormElement', 'HTMLButtonElement', 'HTMLAnchorElement', 'HTMLDivElement',
-    'HTMLSpanElement', 'HTMLScriptElement', 'HTMLStyleElement', 'HTMLLinkElement',
-    'HTMLTemplateElement', 'HTMLMediaElement', 'HTMLVideoElement', 'HTMLAudioElement',
-    'Range', 'Selection', 'TreeWalker', 'NodeFilter', 'ShadowRoot', 'CustomElementRegistry',
-    'localStorage', 'sessionStorage', 'Storage', 'StorageEvent', 'indexedDB', 'IDBKeyRange',
-    'CSSStyleSheet', 'CSSStyleDeclaration', 'History', 'Location', 'Window', 'Navigator'
-  ]);
-  const _XO_WIN_ALLOWED = new Set([
-    'postMessage', 'close', 'closed', 'frames', 'length', 'top', 'opener',
-    'parent', 'self', 'window', 'blur', 'focus', 'location', 'then'
-  ]);
-  function _xoThrow(callerOrigin) {
-    throw new G.DOMException(
-      'Blocked a frame with origin "' + (callerOrigin || 'null') + '" from accessing a cross-origin frame.',
-      'SecurityError'
-    );
-  }
-  function _makeCrossOriginLocation(callerOrigin, navigateFn) {
-    const replaceFn = function(u) { navigateFn(String(u)); };
-    return new Proxy(Object.create(null), {
-      get(_t, prop) {
-        if (prop === 'replace') return replaceFn;
-        if (prop === 'then') return undefined;
-        if (prop === Symbol.toStringTag) return 'Location';
-        _xoThrow(callerOrigin);
-      },
-      set(_t, prop, value) {
-        if (prop === 'href') { navigateFn(String(value)); return true; }
-        _xoThrow(callerOrigin);
-      },
-      has(_t, prop) { return prop === 'href' || prop === 'replace'; },
-      deleteProperty() { _xoThrow(callerOrigin); },
-      defineProperty() { _xoThrow(callerOrigin); },
-      getOwnPropertyDescriptor(_t, prop) {
-        if (prop === 'replace') return { value: replaceFn, writable: false, enumerable: false, configurable: true };
-        if (prop === 'href') return { set(v) { navigateFn(String(v)); }, enumerable: false, configurable: true };
-        _xoThrow(callerOrigin);
-      },
-      ownKeys() { return ['href', 'replace']; }
-    });
-  }
-  function _makeCrossOriginWindowProxy(opts) {
-    const xoLoc = _makeCrossOriginLocation(opts.callerOrigin, opts.navigateFn);
-    let xoProxy = null;
-    xoProxy = new Proxy(Object.create(null), {
-      get(_t, prop) {
-        if (prop === 'postMessage') return opts.postMessageFn;
-        if (prop === 'close') return opts.closeFn;
-        if (prop === 'closed') return false;
-        if (prop === 'frames' || prop === 'self' || prop === 'window') return xoProxy;
-        if (prop === 'length') return opts.getLength ? opts.getLength() : 0;
-        if (prop === 'top') return opts.getTop ? opts.getTop() : xoProxy;
-        if (prop === 'parent') return opts.getParent ? opts.getParent() : xoProxy;
-        if (prop === 'opener') return null;
-        if (prop === 'blur') return opts.blurFn;
-        if (prop === 'focus') return opts.focusFn;
-        if (prop === 'location') return xoLoc;
-        if (prop === 'then') return undefined;
-        if (prop === Symbol.toStringTag) return 'Window';
-        _xoThrow(opts.callerOrigin);
-      },
-      set(_t, prop, value) {
-        if (prop === 'location') { opts.navigateFn(String(value)); return true; }
-        _xoThrow(opts.callerOrigin);
-      },
-      has(_t, prop) {
-        return _XO_WIN_ALLOWED.has(prop);
-      },
-      deleteProperty() { _xoThrow(opts.callerOrigin); },
-      defineProperty() { _xoThrow(opts.callerOrigin); },
-      getOwnPropertyDescriptor(_t, prop) {
-        if (!_XO_WIN_ALLOWED.has(prop)) _xoThrow(opts.callerOrigin);
-        if (prop === 'location') {
-          return { get() { return xoLoc; }, set(v) { opts.navigateFn(String(v)); }, enumerable: false, configurable: true };
-        }
-        return { value: xoProxy[prop], writable: false, enumerable: false, configurable: true };
-      },
-      ownKeys() {
-        return ['window', 'self', 'location', 'close', 'closed', 'focus', 'blur', 'frames', 'length', 'top', 'opener', 'parent', 'postMessage'];
-      }
-    });
-    return xoProxy;
-  }
-  function _getOrCreateXoIframeWin(iframe) {
-    let xo = _iframeXoWin.get(iframe);
-    if (xo) return xo;
-    const navigateFn = (u) => {
-      const st = _iframeState.get(iframe);
-      if (st && st.loc) st.loc.href = String(u);
-      try { iframe.setAttribute('src', String(u)); _H.__brwsr_frame_navigated(iframe); } catch (_) {}
-    };
-    const postMessageFn = (data, targetOrigin, transfer) => _postWindowMessage(data, targetOrigin, transfer, () => {
-      const cur = _iframeState.get(iframe);
-      const origin = cur ? _originKey(iframe, cur.doc) : '';
-      return origin ? [cur.win, origin, cur.hostMembrane || G] : null;
-    });
-    xo = _makeCrossOriginWindowProxy({
-      callerOrigin: _loc.origin,
-      postMessageFn,
-      navigateFn,
-      getParent: () => G,
-      getTop: () => G,
-      getLength: () => 0,
-      closeFn: () => {},
-      focusFn: () => {},
-      blurFn: () => {}
-    });
-    _iframeXoWin.set(iframe, xo);
-    return xo;
-  }
   // Handlers on <body> that belong to the window
   const _bodyWindowEvents = new Set(['blur','error','focus','load','resize','scroll','afterprint','beforeprint',
     'beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow',
     'popstate','rejectionhandled','storage','unhandledrejection','unload']);
-  function _getOrCreateIframeWin(iframe, urlOverride, docOverride, isCrossOrigin) {
+  function _getOrCreateIframeWin(iframe, urlOverride, docOverride) {
     if (!iframe) return null;
     const d = docOverride || ((typeof _H.__brwsr_iframe_doc === 'function') ? _H.__brwsr_iframe_doc(iframe) : null);
     if (!d) return null;
     const existing = _iframeState.get(iframe);
-    if (existing && existing.doc === d && existing.isCrossOrigin === !!isCrossOrigin) {
+    if (existing && existing.doc === d) {
       if (urlOverride && existing.loc) {
         existing.loc.href = String(urlOverride);
       }
       return existing.win;
     }
-    if (existing && existing.doc !== d) {
+    if (existing) {
       _restoreSharedProtos();
-    } else if (!existing) {
+    } else {
       _captureSharedProtos();
     }
     const locUrl = String(urlOverride || iframe.getAttribute('src') || _loc.href || 'about:blank');
     let iloc = parseUrlParts(locUrl, _loc.href);
-    const xoFlag = !!isCrossOrigin;
     // The browser scrolls to a place in the frame; an address that it sets itself comes without an event
     const iGo = (url, isHash) => {
       const prev = iloc, next = parseUrlParts(String(url), prev.href);
@@ -8918,29 +8769,13 @@ R"JS(
         try { u = new G.URL(iloc.href); u.hash = String(v); } catch (_) { return; }
         iGo(u.href, true);
       },
-      get origin() { return xoFlag && iframe.hasAttribute('sandbox') && !String(iframe.getAttribute('sandbox') || '').toLowerCase().split(/\s+/).includes('allow-same-origin') ? 'null' : iloc.origin; },
+      get origin() { return iloc.origin; },
       ancestorOrigins: [_loc.origin],
       assign(u) { iGo(u); },
       replace(u) { iGo(u); },
       reload() {},
       toString() { return iloc.href; }
     };
-    let hostMembrane = null;
-    if (xoFlag) {
-      hostMembrane = _makeCrossOriginWindowProxy({
-        callerOrigin: ilocObj.origin,
-        postMessageFn(data, targetOrigin, transfer) {
-          _postWindowMessage(data, targetOrigin, transfer, () => [G, _pageOrigin, _getOrCreateXoIframeWin(iframe)]);
-        },
-        navigateFn(u) { _navTo(String(u), false); },
-        getParent: () => hostMembrane,
-        getTop: () => hostMembrane,
-        getLength: () => 0,
-        closeFn: () => {},
-        focusFn: () => {},
-        blurFn: () => {}
-      });
-    }
     let iHistLen = 1, iHistState = null;
     const iHist = _makeHistory(
       () => iHistLen,
@@ -9018,9 +8853,9 @@ R"JS(
         return hostRaf(() => wrapped(_iPerf.now()));
       },
       cancelAnimationFrame(id) { return G.cancelAnimationFrame(id); },
-      parent: xoFlag ? hostMembrane : G,
-      top: xoFlag ? hostMembrane : G,
-      frameElement: xoFlag ? null : iframe,
+      parent: G,
+      top: G,
+      frameElement: iframe,
       frames: null,
       name: iframe.getAttribute('name') || '',
       innerWidth: parseInt(iframe.getAttribute('width'), 10) || 800,
@@ -9101,7 +8936,7 @@ R"JS(
         _postWindowMessage(data, targetOrigin, transfer, () => {
           const cur = _iframeState.get(iframe);
           const origin = cur ? _originKey(iframe, cur.doc) : '';
-          return origin ? [cur.win, origin, cur.isCrossOrigin ? cur.win : G] : null;
+          return origin ? [cur.win, origin, G] : null;
         });
       }
     };
@@ -9109,7 +8944,6 @@ R"JS(
     const iwinProxy = new Proxy(own, {
       get(target, prop) {
         if (prop in target) return target[prop];
-        if (xoFlag && !_XO_SAFE_GLOBALS.has(prop)) return undefined;
         const v = G[prop];
         if (typeof v === 'function' && !(v.prototype && Object.keys(v.prototype).length >= 0 && /^[A-Z]/.test(String(prop)))) {
           if (prop === 'setTimeout' || prop === 'clearTimeout' || prop === 'setInterval' || prop === 'clearInterval' ||
@@ -9125,7 +8959,7 @@ R"JS(
         return true;
       },
       has(target, prop) {
-        return (prop in target) || (xoFlag ? _XO_SAFE_GLOBALS.has(prop) : (prop in G));
+        return (prop in target) || (prop in G);
       }
     });
     own.window = iwinProxy;
@@ -9194,7 +9028,7 @@ R"JS(
         d.__brwsr_ce_wrapped_cens = true;
       }
     } catch (_) {}
-    _iframeState.set(iframe, { win: iwinProxy, own, doc: d, loc: ilocObj, isCrossOrigin: xoFlag, hostMembrane });
+    _iframeState.set(iframe, { win: iwinProxy, own, doc: d, loc: ilocObj });
     return iwinProxy;
   }
   if (typeof _H.__brwsr_register_iframe_factory === 'function') {
@@ -9204,10 +9038,7 @@ R"JS(
     if (!iframe) return null;
     const beyond = _windowBeyond(iframe);
     if (beyond !== undefined) return _farWindow(beyond);
-    if (typeof _H.__brwsr_iframe_is_same_origin === 'function' && !_H.__brwsr_iframe_is_same_origin(iframe)) {
-      return _getOrCreateXoIframeWin(iframe);
-    }
-    return _getOrCreateIframeWin(iframe, null, null, !_H.__brwsr_iframe_is_same_origin(iframe, true));
+    return _getOrCreateIframeWin(iframe);
   };
   if (_coarse) {
     G.ontouchstart = null;
@@ -19555,15 +19386,6 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_STR, r->newString(u.origin()));
     }, "__brwsr_url_origin"));
 
-    set_hook(b, rt, "__brwsr_iframe_is_same_origin", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 1) return JS_FALSE;
-        Node* n = unwrap_node(r, a[0]);
-        if (!n) return JS_FALSE;
-        const bool with_page = argc >= 2 && isTruthy(a[1]); // the frame and the page, whoever asks
-        return (with_page ? is_iframe_same_origin(br, n) : caller_can_access_frame(r, br, n)) ? JS_TRUE : JS_FALSE;
-    }, "__brwsr_iframe_is_same_origin"));
-
     set_hook(b, rt, "__brwsr_cookie_get", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->cookie_getter || !(*br->cookie_getter)) return JS_UNDEF;
@@ -19749,7 +19571,7 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createElement"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        Document* doc = creating_document(br);
+        Document* doc = br ? br->doc : nullptr;
         if (!doc || argc == 0) return JS_NULL;
         auto el = doc->create_element(r->toString(a[0]));
         Node* raw = el.get();
@@ -19760,7 +19582,7 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createElementNS"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        Document* doc = creating_document(br);
+        Document* doc = br ? br->doc : nullptr;
         if (!doc || argc < 2) return JS_NULL;
         auto el = doc->create_element(r->toString(a[1]));
         Node* raw = el.get();
@@ -19771,7 +19593,7 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createTextNode"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        Document* doc = creating_document(br);
+        Document* doc = br ? br->doc : nullptr;
         if (!doc) return JS_NULL;
         auto tn = doc->create_text(argc > 0 ? r->toString(a[0]) : std::string{});
         Node* raw = tn.get();
@@ -19782,7 +19604,7 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createComment"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        Document* doc = creating_document(br);
+        Document* doc = br ? br->doc : nullptr;
         if (!doc) return JS_NULL;
         auto cn = doc->create_comment(argc > 0 ? r->toString(a[0]) : std::string{});
         Node* raw = cn.get();
@@ -19793,7 +19615,7 @@ void init_dom_bindings(DomBridge* b) {
 
     rt->setObjProp(b->doc_obj, rt->internProp("createDocumentFragment"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
-        Document* doc = creating_document(br);
+        Document* doc = br ? br->doc : nullptr;
         if (!doc) return JS_NULL;
         auto frag = doc->create_element("#document-fragment");
         Node* raw = frag.get();
@@ -22479,11 +22301,10 @@ void init_dom_bindings(DomBridge* b) {
         JSVal iframe_val = wrap_node(br, iframe_el);
         JSVal url_val = fromPtr(TAG_STR, r->newString(base_url));
         JSVal doc_val = get_or_create_iframe_doc_obj(br, r, iframe_el);
-        const bool xo = !is_iframe_same_origin(br, iframe_el);
         JSVal iwin = JS_UNDEF;
         if (isTag(br->iframe_win_factory, TAG_FUNC)) {
-            JSVal gargs[4] = { iframe_val, url_val, doc_val, xo ? JS_TRUE : JS_FALSE };
-            iwin = r->call(br->iframe_win_factory, r->globalThisVal, gargs, 4);
+            JSVal gargs[3] = { iframe_val, url_val, doc_val };
+            iwin = r->call(br->iframe_win_factory, r->globalThisVal, gargs, 3);
         } else {
             JSVal get_win = get_hook(br, r, "__brwsr_iframe_window");
             if (!isTag(get_win, TAG_FUNC)) return JS_UNDEF;
@@ -24711,7 +24532,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
             b->iframe_doc_urls[iframe->id] = DomBridge::IframeDocUrlEntry{iframe->iframe_nav_gen, std::string(base_url)};
         }
     }
-    const bool xo = !is_iframe_same_origin(b, iframe, base_url);
+    if (!is_iframe_same_origin(b, iframe, base_url)) return false; // never without a runtime of its own
 
     ScopedExecDeadline deadline_guard(*rt_ptr, is_module ? 15000.0 : 3000.0);
     JSVal prev_iframe_win = b->current_iframe_win;
@@ -24727,19 +24548,18 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
     rt_ptr->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
         JSRuntime& rt = *rt_ptr;
-        JSVal gargs[4] = {
+        JSVal gargs[3] = {
             wrap_node(b, iframe),
             fromPtr(TAG_STR, rt.newString(base_url)),
-            get_or_create_iframe_doc_obj(b, &rt, iframe),
-            xo ? JS_TRUE : JS_FALSE
+            get_or_create_iframe_doc_obj(b, &rt, iframe)
         };
-        GcFrame gf_init{rt.gcTop, gargs, 4};
+        GcFrame gf_init{rt.gcTop, gargs, 3};
         rt.gcTop = &gf_init;
         JSVal iframe_val = gargs[0];
         JSVal iwin = JS_UNDEF;
         if (isTag(b->iframe_win_factory, TAG_FUNC)) {
             b->placing_frame = true;
-            iwin = rt.call(b->iframe_win_factory, rt.globalThisVal, gargs, 4);
+            iwin = rt.call(b->iframe_win_factory, rt.globalThisVal, gargs, 3);
             b->placing_frame = false;
         } else {
             JSVal get_win = get_hook(b, &rt, "__brwsr_iframe_window");
@@ -24993,6 +24813,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     JSRuntime* volatile rt_ptr = state->rt.get();
     const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
+    if (!is_iframe_same_origin(b, iframe)) return false;
     ScopedExecDeadline deadline_guard(*rt_ptr, 2000.0);
     JSVal roots[3] = { JS_UNDEF, JS_UNDEF, JS_UNDEF }; // iframe_val, iwin, ev_val
     GcFrame gf{rt_ptr->gcTop, roots, 3};
@@ -25002,15 +24823,14 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     if (setjmp(ef.env) == 0) {
         JSRuntime& rt = *rt_ptr;
         roots[0] = wrap_node(b, iframe);
-        const bool xo = !is_iframe_same_origin(b, iframe);
         if (isTag(b->iframe_win_factory, TAG_FUNC)) {
             JSVal doc_v = get_or_create_iframe_doc_obj(b, &rt, iframe);
-            JSVal gargs[4] = { roots[0], JS_UNDEF, doc_v, xo ? JS_TRUE : JS_FALSE };
-            GcFrame gf_doc{rt.gcTop, gargs, 4};
+            JSVal gargs[3] = { roots[0], JS_UNDEF, doc_v };
+            GcFrame gf_doc{rt.gcTop, gargs, 3};
             rt.gcTop = &gf_doc;
             if (!new_url.empty()) gargs[1] = fromPtr(TAG_STR, rt.newString(new_url)); // the window's location
             b->placing_frame = true;
-            roots[1] = rt.call(b->iframe_win_factory, rt.globalThisVal, gargs, 4);
+            roots[1] = rt.call(b->iframe_win_factory, rt.globalThisVal, gargs, 3);
             b->placing_frame = false;
             rt.gcTop = gf_doc.prev;
         } else {
