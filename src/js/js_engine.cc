@@ -5678,21 +5678,20 @@ constexpr const char* kWebApiPrelude = R"JS(
   class Attr extends Node {
     get nodeType() { return 2; }
     get name() { return this._name || ''; }
-    get localName() { return (this._name || '').toLowerCase(); }
+    get localName() { return this._ns ? this._name.replace(/^[^:]*:/, '') : this._name || ''; }
     get nodeName() { return this._name || ''; }
-    get namespaceURI() { return this._ns !== undefined ? this._ns : null; }
-    get prefix() { return null; }
+    get namespaceURI() { return this._ns || null; }
+    get prefix() { return this._ns && this._name.includes(':') ? this._name.split(':')[0] : null; }
     get specified() { return true; }
-    get ownerElement() { return this._detached ? null : (this._el || null); }
+    get ownerElement() { return !this._detached && this._el && _hasAttribute(this._el, this._name) ? this._el : null; }
     get value() {
-      if (this._detached || !this._el) return this._cachedVal || '';
-      const v = this._el.getAttribute(this._name);
-      return v === null ? '' : v;
+      const v = this._detached || !this._el ? null : _getAttribute(this._el, this._name);
+      return v === null ? this._cachedVal || '' : this._cachedVal = v;
     }
     set value(v) {
       const s = String(v);
-      if (this._detached || !this._el) { this._cachedVal = s; return; }
-      this._el.setAttribute(this._name, s);
+      this._cachedVal = s;
+      if (this.ownerElement) _setAttribute(this._el, this._name, s);
     }
     get nodeValue() { return this.value; }
     set nodeValue(v) { this.value = v; }
@@ -5701,6 +5700,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     __brwsr_detach(v) {
       this._cachedVal = String(v === null || v === undefined ? '' : v);
       this._detached = true;
+      if (this._el) _attrNodes.get(this._el).delete(this._name);
     }
   }
   // The constructors of the DOM Standard: the node belongs to the document of the script
@@ -5711,6 +5711,19 @@ constexpr const char* kWebApiPrelude = R"JS(
   const _scriptDocument = () => (_H.__brwsr_active_iframe_own && _H.__brwsr_active_iframe_own.document) || G.document;
   class Text extends CharacterData {
     constructor(data = '') { super(); return _newNode(_scriptDocument().createTextNode(String(data)), new.target); }
+    get wholeText() {
+      const isText = (n) => n && (n.nodeType === 3 || n.nodeType === 4);
+      let first = this, text = '';
+      while (isText(first.previousSibling)) first = first.previousSibling;
+      for (let n = first; isText(n); n = n.nextSibling) text += n.data;
+      return text;
+    }
+    splitText(at) {
+      const data = this.data, from = _dataOffset(data, at), rest = this.ownerDocument.createTextNode(data.slice(from));
+      if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
+      this.data = data.slice(0, from);
+      return rest;
+    }
   }
   class CDATASection extends Text { constructor() { throw new TypeError('Illegal constructor'); } }
   class ProcessingInstruction extends CharacterData {}
@@ -6302,9 +6315,27 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.hasAttributeNS = function(_ns, localName) {
     return _hasAttribute(this, String(localName || ''));
   };
+  const _attrNodes = new WeakMap(); // of an element: its nodes by name
+  function _newAttrNode(name, ns) {
+    if (!name || /[\t\n\f\r \0/=>]/.test(name)) throw new G.DOMException("'" + name + "' is not a valid attribute name.", 'InvalidCharacterError');
+    const attr = _makeAttrNode(null, name);
+    attr._ns = ns;
+    return attr;
+  }
+  Document.prototype.createAttribute = function createAttribute(name) {
+    name = String(name);
+    return _newAttrNode(this instanceof HTMLDocument ? name.replace(/[A-Z]+/g, (c) => c.toLowerCase()) : name, null);
+  };
+  Document.prototype.createAttributeNS = function createAttributeNS(ns, name) { return _newAttrNode(String(name), ns === null || ns === undefined || ns === '' ? null : String(ns)); };
   function _makeAttrNode(el, name) {
     const k = String(name || '');
+    let known = el && _attrNodes.get(el);
+    if (known && known.has(k)) return known.get(k);
     const attr = Object.create(Attr.prototype);
+    if (el) {
+      if (!known) _attrNodes.set(el, known = new Map());
+      known.set(k, attr);
+    }
     attr._el = el;
     attr._name = k;
     attr._ns = null;
@@ -6313,29 +6344,35 @@ constexpr const char* kWebApiPrelude = R"JS(
     return attr;
   }
   Element.prototype.getAttributeNode = function(name) {
-    const k = String(name || '');
-    if (!_hasAttribute(this, k)) return null;
-    return _makeAttrNode(this, k);
+    let k = String(name);
+    if (this instanceof HTMLElement) k = k.toLowerCase();
+    return _hasAttribute(this, k) ? _makeAttrNode(this, k) : null;
   };
   Element.prototype.getAttributeNodeNS = function(_ns, localName) {
     return this.getAttributeNode(localName);
   };
   Element.prototype.setAttributeNode = function(attr) {
-    if (!attr || typeof attr !== 'object' || !attr.name) return null;
-    const old = this.getAttributeNode(attr.name);
-    _setAttribute(this, attr.name, attr.value !== undefined ? String(attr.value) : '');
+    if (!(attr instanceof Attr)) throw new TypeError("Failed to execute 'setAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.");
+    const owner = attr.ownerElement;
+    if (owner && owner !== this) throw new G.DOMException('The node provided is an attribute node that is already an attribute of another Element.', 'InUseAttributeError');
+    if (owner) return attr;
+    const old = this.getAttributeNode(attr.name), value = attr.value;
+    if (old) old.__brwsr_detach(old.value);
+    if (!_attrNodes.has(this)) _attrNodes.set(this, new Map());
+    _attrNodes.get(this).set(attr.name, attr);
+    attr._el = this;
+    attr._detached = false;
+    _setAttribute(this, attr.name, value);
     return old;
   };
   Element.prototype.setAttributeNodeNS = function(attr) {
     return this.setAttributeNode(attr);
   };
   Element.prototype.removeAttributeNode = function(attr) {
-    if (!attr || typeof attr !== 'object' || !attr.name || !_hasAttribute(this, attr.name)) {
-      throw new G.DOMException('The node to be removed is not an attribute of this element.', 'NotFoundError');
-    }
-    const oldVal = _getAttribute(this, attr.name);
+    if (!(attr instanceof Attr) || attr.ownerElement !== this || !_hasAttribute(this, attr.name))
+      throw new G.DOMException('The node provided is not an attribute of this element.', 'NotFoundError');
+    attr.__brwsr_detach(attr.value);
     _removeAttribute(this, attr.name);
-    if (typeof attr.__brwsr_detach === 'function') attr.__brwsr_detach(oldVal);
     return attr;
   };
   function _createLiveNamedNodeMap(el) {

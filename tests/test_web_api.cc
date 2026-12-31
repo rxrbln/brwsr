@@ -326,6 +326,22 @@ void test_select() {
     CHECK(p.expect("JSON.stringify([...new FormData(f)])", "[[\"s\",\"a\"],[\"m\",\"2\"],[\"m\",\"3\"]]"));
 }
 
+// DOM 4.9.2 and 4.11
+void test_attribute_and_text_nodes() {
+    Page p("<html><body><p id=p title=old>a</p><b id=b></b></body></html>");
+    CHECK(p.expect("var a = document.createAttribute('TITLE'); a.value = 'new'; [a.name, a.nodeType, a.ownerElement, a.namespaceURI].join()", "title,2,,"));
+    CHECK(p.expect("var old = p.setAttributeNode(a); [old.value, old.ownerElement, p.title, a.ownerElement === p, p.getAttributeNode('title') === a, p.setAttributeNode(a) === a].join()", "old,,new,true,true,true"));
+    CHECK(p.expect("a.value = 'x'; p.title", "x"));
+    CHECK(p.expect("try { b.setAttributeNode(a) } catch (e) { e.name }", "InUseAttributeError"));
+    CHECK(p.expect("[p.removeAttributeNode(a) === a, p.hasAttribute('title'), a.value, a.ownerElement].join()", "true,false,x,"));
+    CHECK(p.expect("try { p.removeAttributeNode(a) } catch (e) { e.name }", "NotFoundError"));
+    CHECK(p.expect("['', 'a b', 'a=', 'a>'].map(n => { try { document.createAttribute(n); return 'none' } catch (e) { return e.name } }).filter(n => n !== 'InvalidCharacterError').length", "0"));
+    CHECK(p.expect("var x = document.createAttributeNS('http://www.w3.org/1999/xlink', 'xlink:Href'); [x.name, x.localName, x.prefix, x.namespaceURI].join()", "xlink:Href,Href,xlink,http://www.w3.org/1999/xlink"));
+    CHECK(p.expect("var t = p.firstChild; p.append('b', document.createComment('c'), 'd'); [t.wholeText, p.lastChild.wholeText, 'wholeText' in document.createComment('')].join()", "ab,d,false"));
+    CHECK(p.expect("t.data = 'hello'; var r = t.splitText(2); [t.data, r.data, t.nextSibling === r].join()", "he,llo,true"));
+    CHECK(p.expect("try { t.splitText(9) } catch (e) { e.name }", "IndexSizeError"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -346,4 +362,5 @@ void run_web_api_tests() {
     test_navigator();
     test_interface_tags();
     test_select();
+    test_attribute_and_text_nodes();
 }
