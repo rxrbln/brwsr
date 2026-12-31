@@ -1633,6 +1633,18 @@ void check_insertion(JSRuntime* r, const Node* parent, const Node* child, const 
         r->throwVal(makeDomError(r, "NotFoundError", "The reference node is not a child of this node"));
 }
 
+// Converts a selector argument once; throws for an invalid one, so call it before anything with a destructor is alive
+JSVal selector_arg(JSRuntime* r, JSVal arg) {
+    JSVal error = JS_UNDEF;
+    {
+        const std::string s = r->toString(arg);
+        if (!is_valid_selector(s)) error = makeDomError(r, "SyntaxError", "'" + s + "' is not a valid selector");
+        else if (!isTag(arg, TAG_STR)) arg = fromPtr(TAG_STR, r->newString(s));
+    }
+    if (error != JS_UNDEF) r->throwVal(error);
+    return arg;
+}
+
 bool remove_node_notify(DomBridge* br, Node* n) {
     ChildListRecord rec(br, n->parent);
     rec.removed({n});
@@ -17434,7 +17446,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     rt->setObjProp(el_proto, rt->internProp("matches"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         Node* n = unwrap_node(r, th);
         if (!is_real_element(n) || argc == 0) return JS_FALSE;
-        auto sels = parse_selector_list(r->toString(a[0]));
+        const JSVal arg = selector_arg(r, a[0]);
+        const auto sels = parse_selector_list(r->toString(arg));
         return matches_selector_list(n, sels) ? JS_TRUE : JS_FALSE;
     }, "matches"));
 
@@ -17442,7 +17455,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         auto* br = get_bridge(r);
         Node* n = unwrap_node(r, th);
         if (!br || !n || argc == 0) return JS_NULL;
-        auto sels = parse_selector_list(r->toString(a[0]));
+        const JSVal arg = selector_arg(r, a[0]);
+        const auto sels = parse_selector_list(r->toString(arg));
         for (Node* cur = n; cur; cur = cur->parent) {
             if (is_real_element(cur) && matches_selector_list(cur, sels))
                 return wrap_node(br, cur);
@@ -17454,7 +17468,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         auto* br = get_bridge(r);
         Node* n = unwrap_node(r, th);
         if (!br || !n || argc == 0) return JS_NULL;
-        std::string sel = r->toString(a[0]);
+        const JSVal arg = selector_arg(r, a[0]);
+        std::string sel = r->toString(arg);
         for (const auto& ch : n->children) {
             if (Node* found = query_selector(ch.get(), sel)) return wrap_node(br, found);
         }
@@ -17469,7 +17484,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         auto* br = get_bridge(r);
         Node* n = unwrap_node(r, th);
         if (!br || !n || argc == 0) return wrap_node_list(br, {});
-        std::string sel = r->toString(a[0]);
+        const JSVal arg = selector_arg(r, a[0]);
+        std::string sel = r->toString(arg);
         auto all = query_selector_all(n, sel);
         if (!all.empty() && all.front() == n) all.erase(all.begin());
         return wrap_node_list(br, all);
@@ -17674,13 +17690,15 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         auto* b2 = get_bridge(rr);
         Node* root = unwrap_node(rr, th);
         if (!b2 || !root || ac < 1) return JS_NULL;
-        return wrap_node(b2, query_selector(root, rr->toString(aa[0])));
+        const JSVal arg = selector_arg(rr, aa[0]);
+        return wrap_node(b2, query_selector(root, rr->toString(arg)));
     }, "querySelector"));
     r->setObjProp(dobj, r->internProp("querySelectorAll"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
         auto* b2 = get_bridge(rr);
         Node* root = unwrap_node(rr, th);
         if (!b2 || !root || ac < 1) return wrap_node_list(b2, {});
-        return wrap_node_list(b2, query_selector_all(root, rr->toString(aa[0])));
+        const JSVal arg = selector_arg(rr, aa[0]);
+        return wrap_node_list(b2, query_selector_all(root, rr->toString(arg)));
     }, "querySelectorAll"));
     r->setObjProp(dobj, r->internProp("createElement"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
         auto* b2 = get_bridge(rr);
@@ -18185,7 +18203,8 @@ void init_dom_bindings(DomBridge* b) {
     rt->setObjProp(b->doc_obj, rt->internProp("querySelector"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc == 0) return JS_NULL;
-        return wrap_node(br, query_selector(br->doc->root.get(), r->toString(a[0])));
+        const JSVal arg = selector_arg(r, a[0]);
+        return wrap_node(br, query_selector(br->doc->root.get(), r->toString(arg)));
     }, "querySelector"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("querySelectorAll"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -18195,7 +18214,8 @@ void init_dom_bindings(DomBridge* b) {
         }
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc == 0) return wrap_node_list(br, {});
-        return wrap_node_list(br, query_selector_all(br->doc->root.get(), r->toString(a[0])));
+        const JSVal arg = selector_arg(r, a[0]);
+        return wrap_node_list(br, query_selector_all(br->doc->root.get(), r->toString(arg)));
     }, "querySelectorAll"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("getElementsByTagName"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {

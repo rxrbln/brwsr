@@ -2373,6 +2373,8 @@ SelectorListPtr parse_selector_list_cached(std::string_view input, int depth, co
     if (depth > 16) return {};
     std::string_view trimmed = trim_view(input);
     if (trimmed.empty()) return {};
+    if (trimmed.find("/*") != std::string_view::npos)
+        if (const std::string clean = strip_comments(trimmed); clean.size() < trimmed.size()) return parse_selector_list_cached(clean, depth, nest, forgiving);
     const bool uses_nest = nest && has_nest_selector(trimmed);
     if (uses_nest || trimmed.size() > kMaxCachedSelectorLen) {
         return std::make_shared<const std::vector<ComplexSelector>>(
@@ -2492,6 +2494,17 @@ bool eval_media_query(std::string_view mq, const MediaEnv& env) {
 
 bool eval_media_query(std::string_view mq, float vw, float vh) {
     return eval_media_query(mq, MediaEnv{vw, vh, 1.0f, false});
+}
+
+bool is_valid_selector(std::string_view input) {
+    const std::string_view s = trim_view(input);
+    if (s.empty()) return false;
+    // `a`, `.a` and `#a` need no parser
+    size_t pos = s[0] == '.' || s[0] == '#';
+    std::string name;
+    if (read_ident_token(s, pos, name) && pos == s.size()) return true;
+    const auto sels = parse_selector_list_cached(s);
+    return sels && !sels->empty();
 }
 
 std::vector<ComplexSelector> parse_selector_list(std::string_view input) {

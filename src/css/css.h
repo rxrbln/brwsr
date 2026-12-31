@@ -460,6 +460,7 @@ Stylesheet parse_css(std::string_view css, float viewport_w = 1280.0f, float vie
 std::vector<Declaration> parse_inline_style(std::string_view decls);
 std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown);
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);
+bool is_valid_selector(std::string_view input);
 
 bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash = {});
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe, std::string_view doc_hash = {});

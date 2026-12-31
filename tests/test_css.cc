@@ -1264,6 +1264,51 @@ void test_selector_validity() {
     CHECK(query_selector(doc->root.get(), "p:not([a='1'") == nullptr && query_selector(doc->root.get(), "p:not([a='2'") != nullptr);
 }
 
+// The query functions throw for what the parser rejects; libraries then use their own engine
+void test_selector_errors() {
+    Browser b(400, 300, true);
+    b.load_html("<!doctype html><table id=t><tr id=r1 style='display:none'><td>a</td></tr><tr id=r2><td>b</td></tr></table><ul><li id=l1><li id=l2></ul>",
+                Url::parse("http://127.0.0.1:1/"));
+    b.update();
+    auto run = [&](const std::string& code) {
+        std::string out, err;
+        if (!b.js_engine().eval(code, &out, &err)) out = "error: " + err;
+        return out;
+    };
+    const std::string got = run(R"js((() => {
+        const frag = document.createDocumentFragment(), host = document.createElement('div'), li = document.getElementById('l1');
+        frag.appendChild(document.createElement('p'));
+        const shadow = host.attachShadow({mode: 'open'});
+        const other = document.implementation.createHTMLDocument('x');
+        const calls = [];
+        for (const o of [document, li, frag, shadow, other]) calls.push(s => o.querySelector(s), s => o.querySelectorAll(s));
+        calls.push(s => li.matches(s), s => li.closest(s), s => li.webkitMatchesSelector(s));
+        const bad = [];
+        calls.forEach((f, i) => {
+            for (const s of ['tr:visible', 'li:first', 'a:contains(x)', '', '  ', '> a', 'a,', '[a=1]', '#1a', 'a:not(:nosuch)', '::nosuch', undefined + ':x', {toString: () => ':y'}]) {
+                let e = null;
+                try { f(s); } catch (x) { e = x; }
+                if (!(e instanceof DOMException) || e.name !== 'SyntaxError' || e.code !== 12) bad.push(i + ' ' + s);
+            }
+            for (const s of ['li', ' #l1 ', ':is(:nosuch)', ':where(:nosuch, li)', 'li:valid', '::before', 'li/* x */', null, undefined, {toString: () => '.a'}]) {
+                try { f(s); } catch (x) { bad.push(i + ' ' + s + ' ' + x); }
+            }
+        });
+        return bad.join('; ') + '|' + li.matches('li/* x */#l1') + li.closest(':is(:nosuch, ul)').tagName;
+    })())js");
+    if (got != "|trueUL") std::fprintf(stderr, "selector errors: %s\n", got.c_str());
+    CHECK(got == "|trueUL");
+    // As jQuery does it: native query first, its own engine for what throws
+    CHECK(run(R"js((() => {
+        const find = sel => {
+            try { return [...document.querySelectorAll(sel)]; } catch (e) {}
+            const m = /^(\w+):(visible|first)$/.exec(sel), all = [...document.getElementsByTagName(m[1])];
+            return m[2] === 'first' ? all.slice(0, 1) : all.filter(n => n.getClientRects().length);
+        };
+        return ['tr:visible', 'li:first', 'li'].map(s => find(s).map(n => n.id)).join(';');
+    })())js") == "r2;l1;l1,l2");
+}
+
 // Markers of all list items in the order of their boxes
 std::string markers(const std::string& page) {
     Browser b(800, 600, true);
@@ -1592,6 +1637,7 @@ void run_css_tests() {
     test_grid_auto_repeat();
     test_number_syntax();
     test_selector_validity();
+    test_selector_errors();
     test_list_styles();
     test_transitions_on_restyle();
     test_hover_events();
