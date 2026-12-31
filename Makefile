@@ -135,6 +135,11 @@ $(BUILD)/test_brwsr: $(HOST_OBJ) $(TEST_OBJ) $(RIVR_LIB)
 	@mkdir -p $(dir $@)
 	$(CXX) -o $@ $(HOST_OBJ) $(TEST_OBJ) $(RIVR_LIB) $(HOST_LDFLAGS)
 
+# What frames cost: bench_frames [runs], bench_frames churn
+$(BUILD)/bench_frames: $(HOST_OBJ) $(BUILD)/host/tests/bench_frames.o $(RIVR_LIB)
+	@mkdir -p $(dir $@)
+	$(CXX) -o $@ $(HOST_OBJ) $(BUILD)/host/tests/bench_frames.o $(RIVR_LIB) $(HOST_LDFLAGS)
+
 test: $(BUILD)/test_brwsr
 	$(BUILD)/test_brwsr
 
