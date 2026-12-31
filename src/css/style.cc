@@ -5,6 +5,7 @@
 #include "css/style.h"
 #include "css/invalidation.h"
 #include "core/str.h"
+#include "core/url.h"
 
 #include <algorithm>
 #include <cmath>
@@ -4652,6 +4653,11 @@ struct WalkFrame {
     std::vector<CounterSave> saves;
 };
 
+// The id that :target stands for: the fragment as it is written, or else what it encodes
+std::string target_id(const Document& doc) {
+    return doc.get_element_by_id(doc.url_hash) ? doc.url_hash : Url::percent_decode(doc.url_hash);
+}
+
 struct StyleWalker {
     const RegisteredPropMap& reg_props;
     const std::shared_ptr<const CustomPropMap>& root_custom_props;
@@ -5631,7 +5637,8 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     StyleMap out;
     out.reserve(doc.node_count() / 2u + 8u);
     if (doc.root) {
-        StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, doc.url_hash,
+        const std::string target = target_id(doc);
+        StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, target,
                            sync_selector_deps(doc, all, compiled, true), {}, {}, {}, {}, {}, {}, {}};
         walker.run(doc.root.get(), nullptr, 16.0f, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, 0ull, nullptr);
     }
@@ -5698,7 +5705,8 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
     if (const Node* doc_el = doc.document_element())
         if (auto rit = styles.find(doc_el); rit != styles.end()) root_font = rit->second.font_size;
     ScopedMatchMemo match_memo;
-    StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, doc.url_hash,
+    const std::string target = target_id(doc);
+    StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, target,
                        sync_selector_deps(doc, all, compiled, false), {}, {}, {}, {}, {}, {}, {}, before_replace};
     for (Node* root : roots) {
         if (!root->is_element() && !root->is_document()) {

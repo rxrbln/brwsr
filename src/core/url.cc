@@ -5,6 +5,7 @@
 #include "core/url.h"
 #include "core/str.h"
 
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -98,25 +99,42 @@ std::string Url::percent_decode(std::string_view input) {
     return out;
 }
 
-std::string encode_url_path(std::string_view path) {
+namespace {
+
+// Percent-encodes what is no visible ASCII character or is one of `also`
+std::string percent_encode(std::string_view bytes, std::string_view also) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     std::string out;
-    out.reserve(path.size());
-    for (char ch : path) {
-        unsigned char c = static_cast<unsigned char>(ch);
-        if (c <= 0x20 || c >= 0x7F || ch == '"' || ch == '<' || ch == '>' ||
-            ch == '`' || ch == '{' || ch == '}') {
-            out.push_back('%');
-            out.push_back(kHex[c >> 4]);
-            out.push_back(kHex[c & 0x0F]);
-        } else {
-            out.push_back(ch);
-        }
+    out.reserve(bytes.size());
+    for (const char ch : bytes) {
+        const auto c = static_cast<uint8_t>(ch);
+        if (c > 0x20 && c < 0x7F && also.find(ch) == std::string_view::npos) out.push_back(ch);
+        else out += {'%', kHex[c >> 4], kHex[c & 0x0F]};
     }
     return out;
 }
 
-Url Url::parse(std::string_view input) {
+std::string encode_url_path(std::string_view path) { return percent_encode(path, "\"<>^`{}"); }
+std::string encode_fragment(std::string_view fragment) { return percent_encode(fragment, "\"<>`"); }
+
+// Only HTTP takes the encoding of the document, all other schemes have UTF-8
+std::string encode_query(std::string_view query, std::string_view scheme, Encoding encoding) {
+    constexpr std::string_view kSet = "\"#<>'";
+    if (output_encoding(encoding) == Encoding::Utf8 || (scheme != "http" && scheme != "https")) return percent_encode(query, kSet);
+    StreamEncoder encoder(output_encoding(encoding));
+    std::string out, bytes;
+    for (const char *p = query.data(), *end = p + query.size(); p < end;) {
+        const uint32_t c = utf8::take(p, end);
+        if (const uint32_t missing = encoder.encode(c == utf8::kInvalid ? 0xFFFDu : c, bytes))
+            out += percent_encode(std::exchange(bytes, {}), kSet) + "%26%23" + std::to_string(missing) + "%3B";
+    }
+    encoder.finish(bytes);
+    return out + percent_encode(bytes, kSet);
+}
+
+} // namespace
+
+Url Url::parse(std::string_view input, Encoding query_encoding) {
     Url u;
     std::string_view s = trim_view(input);
     if (s.empty()) return u;
@@ -142,7 +160,7 @@ Url Url::parse(std::string_view input) {
     if (u.scheme != "data") {
         size_t hash = rest.find('#');
         if (hash != std::string_view::npos) {
-            u.fragment = std::string(rest.substr(hash + 1));
+            u.fragment = encode_fragment(rest.substr(hash + 1));
             rest = rest.substr(0, hash);
         }
     }
@@ -193,7 +211,7 @@ Url Url::parse(std::string_view input) {
 
     size_t qmark = rest.find('?');
     if (qmark != std::string_view::npos) {
-        u.query = std::string(rest.substr(qmark + 1));
+        u.query = encode_query(rest.substr(qmark + 1), u.scheme, query_encoding);
         rest = rest.substr(0, qmark);
     }
 
@@ -213,40 +231,41 @@ Url Url::resolve(const Url& base, std::string_view relative) {
     std::string_view rel = trim_view(relative);
     if (rel.empty()) return base;
 
-    Url parsed = parse(rel);
+    Url parsed = parse(rel, base.query_encoding);
     if (parsed.valid && rel.find(':') != std::string_view::npos && rel[0] != '/') return parsed;
     if (!base.valid) return parsed;
 
     // Protocol-relative //host/path
     if (rel.size() >= 2 && rel[0] == '/' && rel[1] == '/') {
-        return parse(base.scheme + ":" + std::string(rel));
+        return parse(base.scheme + ":" + std::string(rel), base.query_encoding);
     }
 
     Url out = base;
     out.fragment.clear();
+    out.query_encoding = Encoding::Utf8;
 
     if (rel[0] == '#') {
-        out.fragment = std::string(rel.substr(1));
+        out.fragment = encode_fragment(rel.substr(1));
         return out;
     }
 
     size_t hash = rel.find('#');
     if (hash != std::string_view::npos) {
-        out.fragment = std::string(rel.substr(hash + 1));
+        out.fragment = encode_fragment(rel.substr(hash + 1));
         rel = rel.substr(0, hash);
     }
 
     if (rel.empty()) return out;
 
     if (rel[0] == '?') {
-        out.query = std::string(rel.substr(1));
+        out.query = encode_query(rel.substr(1), out.scheme, base.query_encoding);
         return out;
     }
 
     out.query.clear();
     size_t q = rel.find('?');
     if (q != std::string_view::npos) {
-        out.query = std::string(rel.substr(q + 1));
+        out.query = encode_query(rel.substr(q + 1), out.scheme, base.query_encoding);
         rel = rel.substr(0, q);
     }
 

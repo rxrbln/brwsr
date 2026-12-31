@@ -874,8 +874,10 @@ Url Browser::document_base(const Node& n) const {
     const Document* doc = static_cast<const Document*>(n.owner_doc);
     if (!doc || doc == _doc.get()) {
         const Node* base = _doc ? _doc->base_element() : nullptr;
-        const Url u = base ? Url::resolve(_current_url, base->attr("href")) : Url{};
-        return u.valid ? u : _current_url;
+        Url u = base ? Url::resolve(_current_url, base->attr("href")) : Url{};
+        if (!u.valid) return _current_url;
+        u.query_encoding = _current_url.query_encoding;
+        return u;
     }
     if (const Node* frame = containing_frame(doc))
         if (auto it = _iframes.find(frame->id); it != _iframes.end()) return it->second.base_url;
@@ -1188,7 +1190,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                         ReferrerPolicy referrer_policy, Encoding encoding) {
     _pending_nav = {};
     _current_url = base_url;
-    _base_url = base_url;
+    _current_url.query_encoding = encoding;
+    _base_url = _current_url;
     _csp = CspPolicy{};
     _shared_csp.reset();
     _referrer_policy = referrer_policy;
@@ -1301,7 +1304,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     // (skipping inert <noscript> / <template> subtrees).
     if (std::string_view bh = find_first_base_href(_doc->root.get()); !bh.empty()) {
         Url bu = Url::resolve(_current_url, bh);
-        if (bu.valid) _base_url = std::move(bu);
+        if (bu.valid) {
+            _base_url = std::move(bu);
+            _base_url.query_encoding = encoding;
+        }
     }
     Url meta_refresh_url;
     {
@@ -4398,6 +4404,7 @@ void Browser::document_url_changed(std::string_view url, bool replace, bool frag
         shown = std::move(entry);
     }
     _current_url = std::move(u);
+    if (_doc) _current_url.query_encoding = _doc->encoding;
     _dirty_chrome = true;
     if (fragment) _scroll_to_fragment = true;
 }
@@ -6131,9 +6138,11 @@ void Browser::load_iframes(bool allow_remote) {
         sdoc->sandbox = item.sandbox;
         st.url = item.sub_url;
         st.base_url = item.sub_url;
+        st.base_url.query_encoding = item.encoding;
         if (std::string_view ibh = find_first_base_href(sdoc->root.get()); !ibh.empty()) {
             Url ibu = Url::resolve(st.url, ibh);
             if (ibu.valid) st.base_url = std::move(ibu);
+            st.base_url.query_encoding = item.encoding;
         }
         st.width = item.iw;
         st.height = item.ih;
@@ -7222,7 +7231,7 @@ std::string url_encode_component(std::string_view s) {
     out.reserve(s.size() + 8);
     for (unsigned char c : s) {
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '~') {
+            c == '-' || c == '_' || c == '.' || c == '*') {
             out.push_back(static_cast<char>(c));
         } else if (c == ' ') {
             out.push_back('+');
@@ -10079,6 +10088,7 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
 
     // Collect enabled named form controls (HTML5 §4.10.21)
     std::vector<std::pair<std::string, std::string>> pairs;
+    std::vector<size_t> charset_fields; // they tell the server the encoding
     walk_nodes(form.get(), false, [&](Node* n) {
         if (n->is_element() && !n->has_attr("disabled")) {
             std::string_view name = n->attr("name");
@@ -10094,6 +10104,9 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
                         if (n == submitter) {
                             pairs.emplace_back(std::string(name), n->get_control_value());
                         }
+                    } else if (ascii_ieq(t, "hidden") && ascii_ieq(name, "_charset_")) {
+                        charset_fields.push_back(pairs.size());
+                        pairs.emplace_back(std::string(name), std::string());
                     } else if (!ascii_ieq(t, "file")) {
                         pairs.emplace_back(std::string(name), n->get_control_value());
                     }
@@ -10107,12 +10120,19 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
         return true;
     });
 
+    // HTML 4.10.21.4 "pick an encoding for the form"
+    Encoding encoding = Encoding::None;
+    for (const std::string_view label : split_ws(form->attr("accept-charset")))
+        if (encoding = encoding_of_label(label); encoding != Encoding::None) break;
+    if (encoding == Encoding::None) encoding = form->has_attr("accept-charset") ? Encoding::Utf8 : form->owner_doc->encoding;
+    encoding = output_encoding(encoding);
+    for (const size_t i : charset_fields) pairs[i].second = encoding_name(encoding);
     std::string encoded;
     for (size_t i = 0; i < pairs.size(); ++i) {
         if (i > 0) encoded.push_back('&');
-        encoded += url_encode_component(pairs[i].first);
+        encoded += url_encode_component(encode_text(pairs[i].first, encoding));
         encoded.push_back('=');
-        encoded += url_encode_component(pairs[i].second);
+        encoded += url_encode_component(encode_text(pairs[i].second, encoding));
     }
 
     // The button that submits may replace each of the form's own settings

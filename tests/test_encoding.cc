@@ -5,6 +5,7 @@
 #include "browser/browser.h"
 #include "core/encoding.h"
 #include "core/str.h"
+#include "core/url.h"
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -327,6 +328,39 @@ void test_scripts_apis() {
     js(__LINE__, "[document.charset, document.inputEncoding, new DOMParser().parseFromString('x', 'text/html').characterSet].join()", "KOI8-R,KOI8-R,UTF-8");
 }
 
+// What a page sends has its encoding, only the query of an address and a form
+void test_addresses() {
+    Url page = Url::parse("http://a.b/x/y?q");
+    page.query_encoding = Encoding::Windows1251;
+    CHECK(Url::resolve(page, "/П?П=\"1 2\"&\u20AC\u00E9#П").str() == "http://a.b/%D0%9F?%CF=%221%202%22&%88%26%23233%3B#%D0%9F");
+    CHECK(Url::resolve(page, "?П%20").str() == "http://a.b/x/y?%CF%20" && Url::resolve(page, "http://c.d/?П").query == "%CF" && Url::resolve(page, "//c.d/?П").query == "%CF");
+    CHECK(Url::resolve(page, "ws://c.d/?П").query == "%D0%9F" && Url::resolve(Url::resolve(page, "z"), "?П").query == "%D0%9F");
+    page.query_encoding = Encoding::Iso2022Jp;
+    CHECK(Url::resolve(page, "?あ\u00E9a").query == "%1B$B$%22%1B(B%26%23233%3Ba");
+    page.query_encoding = Encoding::Utf16le;
+    CHECK(Url::resolve(page, "?é").query == "%C3%A9" && Url::parse("http://a.b/?\xFF").query == "%FF");
+
+    const auto form = [](int line, const std::string& attributes, const std::string& fields, std::string_view want) {
+        FileServer server({{"/p", {"text/html; charset=windows-1251", "<form id=f action=/r " + attributes + ">" + fields + "</form>"}}, {"/r", {"text/html", "<p>"}}});
+        Browser b(800, 600, true);
+        b.navigate(server.origin + "/p");
+        std::string res;
+        b.js_engine().eval("f.submit(); 0", &res);
+        for (int i = 0; i < 20; ++i) b.tick_frame(true, 0.016f);
+        b.js_engine().eval("location.search", &res);
+        if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %.*s\n", res.c_str(), static_cast<int>(want.size()), want.data());
+        record_test_result(res == want, __FILE__, line, "fields of a form");
+    };
+    const std::string field = "<input name=a value='\xCF&#128512;*~'>", hidden = "<input type=hidden name=_charset_ value=x>";
+    form(__LINE__, "", field + hidden, "?a=%CF%26%23128512%3B*%7E&_charset_=windows-1251");
+    form(__LINE__, "accept-charset='nonsense UTF-8 koi8-r'", field, "?a=%D0%9F%F0%9F%98%80*%7E");
+    form(__LINE__, "accept-charset='UTF-8, koi8-r'", field, "?a=%F0%26%23128512%3B*%7E"); // only spaces separate, "UTF-8," is unknown
+    form(__LINE__, "accept-charset='koi8-r utf-8'", field + hidden, "?a=%F0%26%23128512%3B*%7E&_charset_=KOI8-R");
+
+    check_page(__LINE__, {{"/p", {"text/html; charset=windows-1251", "<style>:target { color: rgb(1, 2, 3) }</style><p id='\xCF'>"}}},
+               "(location.hash = '#П', getComputedStyle(document.querySelector('p')).color)", "rgb(1, 2, 3)");
+}
+
 } // namespace
 
 void run_encoding_tests() {
@@ -338,4 +372,5 @@ void run_encoding_tests() {
     test_pages();
     test_parts_of_a_page();
     test_scripts_apis();
+    test_addresses();
 }

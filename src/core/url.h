@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "core/encoding.h"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -18,13 +20,15 @@ struct Url {
     std::string query;
     std::string fragment;
     bool        valid = false;
+    // Of the document whose base this is: the query of an address that is resolved against it has this encoding
+    Encoding    query_encoding = Encoding::Utf8;
 
     uint16_t effective_port() const;
     std::string request_target() const;
     std::string str() const;
     std::string origin() const;
 
-    static Url parse(std::string_view input);
+    static Url parse(std::string_view input, Encoding query_encoding = Encoding::Utf8);
     static Url resolve(const Url& base, std::string_view relative);
     static std::string percent_decode(std::string_view input);
 };
