@@ -2052,6 +2052,79 @@ void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     s.font_families = std::move(list);
 }
 
+void set_font_weight(ComputedStyle& st, const ComputedStyle* parent, std::string_view val) {
+    const int w = parent ? parent->font_weight : 400;
+    float n = 0.0f;
+    if (ascii_ieq(val, "bold")) st.font_weight = 700;
+    else if (ascii_ieq(val, "normal")) st.font_weight = 400;
+    else if (ascii_ieq(val, "bolder")) st.font_weight = w < 350 ? 400 : w < 550 ? 700 : std::max(w, 900);
+    else if (ascii_ieq(val, "lighter")) st.font_weight = w < 550 ? std::min(w, 100) : w < 750 ? 400 : 700;
+    else if (scan_css_number(val, n) == val.size() && n >= 1.0f && n <= 1000.0f) st.font_weight = static_cast<int>(n);
+}
+
+// CSS Fonts 4 2.7: [ style || variant || weight || stretch ]? size [ / line-height ]? family; or a system font
+void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view val, float parent_px, float root_px, float vw, float vh) {
+    size_t pos = 0;
+    auto skip_spaces = [&]() { while (pos < val.size() && is_ascii_space(val[pos])) ++pos; };
+    auto next = [&]() { // up to a space or slash outside of strings and functions
+        skip_spaces();
+        const size_t start = pos;
+        int depth = 0;
+        for (char quote = 0; pos < val.size(); ++pos) {
+            const char c = val[pos];
+            if (c == '\\' && pos + 1 < val.size()) ++pos;
+            else if (quote) quote = c == quote ? 0 : quote;
+            else if (c == '"' || c == '\'') quote = c;
+            else if (c == '(') ++depth;
+            else if (c == ')') --depth;
+            else if (depth <= 0 && (is_ascii_space(c) || c == '/')) break;
+        }
+        return val.substr(start, pos - start);
+    };
+    auto in = [](std::string_view t, std::initializer_list<std::string_view> names) {
+        return std::any_of(names.begin(), names.end(), [&](std::string_view n) { return ascii_ieq(t, n); });
+    };
+    std::string_view weight = "normal", line_height = "normal", t;
+    bool italic = false, oblique = false;
+    for (;;) {
+        t = next();
+        if (t.empty()) return;
+        float n = 0.0f;
+        const size_t digits = scan_css_number(t, n);
+        if (in(t, {"italic", "oblique"})) { italic = true; oblique = ascii_ieq(t, "oblique"); continue; }
+        if (oblique && digits && in(t.substr(digits), {"deg", "grad", "rad", "turn"})) continue;
+        oblique = false;
+        if (in(t, {"bold", "bolder", "lighter"}) || (digits == t.size() && n >= 1.0f && n <= 1000.0f)) { weight = t; continue; }
+        if (in(t, {"normal", "small-caps", "condensed", "expanded", "semi-condensed", "semi-expanded", "extra-condensed", "extra-expanded",
+                   "ultra-condensed", "ultra-expanded"})) continue;
+        break;
+    }
+    std::string_view family;
+    if (in(val, {"caption", "icon", "menu", "message-box", "small-caption", "status-bar"})) {
+        t = "13.3333px";
+        family = "sans-serif";
+    } else {
+        skip_spaces();
+        if (pos < val.size() && val[pos] == '/') {
+            ++pos;
+            line_height = next();
+        }
+        family = trim_view(val.substr(pos));
+        if (family.empty() || family[0] == '/') return;
+    }
+    const float old_size = st.font_size;
+    const bool old_absolute = st.font_size_absolute;
+    if (!parse_font_size(st, t, parent_px, root_px, vw, vh)) return;
+    if (!set_line_height(st, line_height, st.font_size, root_px, vw, vh)) {
+        st.font_size = old_size;
+        st.font_size_absolute = old_absolute;
+        return;
+    }
+    set_font_weight(st, parent, weight);
+    st.font_italic = italic;
+    parse_css_font_family(family, st.font_family, st.font_families);
+}
+
 // Applies every declaration but custom properties, which resolve_custom_props() handles beforehand.
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
@@ -3420,92 +3493,12 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.shadows = std::move(list);
         break;
     }
-    case PropId::Font: {
-        // CSS Fonts shorthand: [style] [variant] [weight] size[/line-height] family-list
-        // Split top-level whitespace tokens until we consume the font-size token; the remainder is font-family.
-        size_t pos = 0;
-        const size_t n = val.size();
-        bool found_size = false;
-        int parsed_weight = 400;
-        bool parsed_italic = false;
-        float parsed_size = 0.0f;
-        std::string_view line_height = "normal";
-        size_t family_pos = n;
-
-        while (pos < n) {
-            while (pos < n && (val[pos] == ' ' || val[pos] == '\t' || val[pos] == '\n' || val[pos] == '\r')) ++pos;
-            if (pos >= n) break;
-            size_t start = pos;
-            char q = 0;
-            while (pos < n) {
-                char c = val[pos];
-                if (q) {
-                    if (c == '\\' && pos + 1 < n) { pos += 2; continue; }
-                    if (c == q) q = 0;
-                } else {
-                    if (c == '"' || c == '\'') q = c;
-                    else if (c == ' ' || c == '\t' || c == '\n' || c == '\r') break;
-                }
-                ++pos;
-            }
-            std::string_view t = val.substr(start, pos - start);
-            if (!found_size) {
-                if (ascii_ieq(t, "bold") || ascii_ieq(t, "bolder")) { parsed_weight = 700; continue; }
-                if (ascii_ieq(t, "normal") || ascii_ieq(t, "lighter")) { continue; }
-                if (ascii_ieq(t, "italic") || ascii_ieq(t, "oblique")) { parsed_italic = true; continue; }
-                if (ascii_ieq(t, "small-caps")) { continue; }
-                float w = 0.0f;
-                if (scan_css_number(t, w) == t.size() && w >= 1.0f && w <= 1000.0f) {
-                    parsed_weight = static_cast<int>(w);
-                    continue;
-                }
-                size_t sl = t.find('/');
-                std::string_view sz_part = (sl == std::string_view::npos) ? t : t.substr(0, sl);
-                {
-                    if (parse_font_size(st, sz_part, parent_font, root_font, vw, vh)) {
-                        parsed_size = st.font_size;
-                        found_size = true;
-                        if (sl != std::string_view::npos) {
-                            line_height = t.substr(sl + 1);
-                        }
-                        family_pos = pos;
-                        break;
-                    }
-                }
-            }
-        }
-        if (found_size) {
-            st.font_weight = parsed_weight;
-            st.font_italic = parsed_italic;
-            if (!set_line_height(st, line_height, parsed_size, root_font, vw, vh)) set_line_height(st, "normal", parsed_size, root_font, vw, vh);
-            if (family_pos < n) {
-                std::string_view fam_sv = trim_view(val.substr(family_pos));
-                if (!fam_sv.empty()) {
-                    parse_css_font_family(fam_sv, st.font_family, st.font_families);
-                }
-            }
-        } else {
-            // Fallback for partial shorthand without size
-            for (auto t : split_css_tokens(val)) {
-                if (ascii_ieq(t, "bold")) st.font_weight = 700;
-                else if (ascii_ieq(t, "italic")) st.font_italic = true;
-            }
-        }
-        break;
-    }
+    case PropId::Font: parse_font(st, parent, val, parent_font, root_font, vw, vh); break;
     case PropId::FontSize: {
         parse_font_size(st, val, parent_font, root_font, vw, vh);
         break;
     }
-    case PropId::FontWeight: {
-        const int parent_weight = parent ? parent->font_weight : 400;
-        if (ascii_ieq(val, "bold")) st.font_weight = 700;
-        else if (ascii_ieq(val, "normal")) st.font_weight = 400;
-        else if (ascii_ieq(val, "bolder")) st.font_weight = parent_weight < 350 ? 400 : parent_weight < 550 ? 700 : std::max(900, parent_weight);
-        else if (ascii_ieq(val, "lighter")) st.font_weight = parent_weight < 100 ? parent_weight : parent_weight < 550 ? 100 : parent_weight < 750 ? 400 : 700;
-        else { int w = 400; if (parse_int(val, w)) st.font_weight = w; }
-        break;
-    }
+    case PropId::FontWeight: set_font_weight(st, parent, val); break;
     case PropId::FontStyle:
         st.font_italic = ascii_ieq(val, "italic") || ascii_ieq(val, "oblique");
         break;

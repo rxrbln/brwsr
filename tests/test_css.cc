@@ -2009,6 +2009,16 @@ void test_font_sizes() {
     CHECK(size("j", 20.0f) && size("k", 30.0f) && style("k").line_height == 2.0f);
     CHECK(b.layout_root()->find_box(b.document()->get_element_by_id("d"))->border_box.h == 0.0f);
 
+    // The shorthand: any number from 1 to 1000 is a weight, functions and slashes may have spaces
+    b.load_html(R"(<!doctype html><style>p { font: italic 700 20px/2 monospace }</style><p id=a style="font:420 .875rem / 1.25rem 'A B', serif"></p>
+        <p id=b style="font:oblique 10deg condensed bold clamp(1rem, 5vw, 2rem)/1.5 serif"></p><p id=c style="font:12px"></p><p id=d style="font:900 serif"></p>
+        <p id=e style="font:12px/x serif"></p><p id=f style="font:small-caps 0/0 a"></p><p id=g style="font:menu"></p>)", Url::parse("https://font.test/"));
+    b.update();
+    CHECK(size("a", 14.0f) && style("a").font_weight == 420 && !style("a").font_italic && std::fabs(style("a").line_height * 14.0f - 20.0f) < 0.01f);
+    CHECK(size("b", 32.0f) && style("b").font_weight == 700 && style("b").font_italic && style("b").line_height == 1.5f);
+    for (const char* bad : {"c", "d", "e"}) CHECK(size(bad, 20.0f) && style(bad).font_weight == 700 && style(bad).font_italic && style(bad).line_height == 2.0f);
+    CHECK(size("f", 0.0f) && size("g", 13.3333f) && style("g").font_weight == 400);
+
     // line-height: normal is that of the font
     b.load_html(R"(<!doctype html><p id=a style="font-size:20px">x</p><p id=b style="font-size:20px;line-height:1.5">x</p>)", Url::parse("https://font.test/"));
     b.update();
