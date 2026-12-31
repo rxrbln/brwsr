@@ -647,14 +647,14 @@ void test_clone_values() {
     // Containers, holes, named properties of arrays, order and prototypes
     CHECK(p.expect("{ const c = C(new Map([[1, { a: 1 }], ['k', new Set([1, 'x'])]])); [c.size, c.get(1).a, [...c.get('k')].join('+'), c instanceof Map].join() }", "2,1,1+x,true"));
     CHECK(p.expect("{ const a = [1, , 3]; a.extra = 'e'; const c = C(a); [c.length, 1 in c, c[2], c.extra, Array.isArray(c), C([, , ,]).length, 0 in C([, ,])].join() }", "3,false,3,e,true,3,false"));
-    CHECK(p.expect("{ const a = []; a[5000000] = 1; const c = C(a); [c.length, c[5000000], Object.keys(c).length].join() }", "5000001,1,1"));
+    CHECK(p.expect("{ const a = []; a[5000000] = 1; const c = C(a); [c.length, c[5000000], Object.keys(c).join() === Object.keys(a).join()].join() }", "5000001,1,true"));
     CHECK(p.expect("{ const m = 'axb'.match(/x/), c = C(m); [c[0], c.index, c.input].join() }", "x,1,axb"));
     CHECK(p.expect("{ const a = Array.from({ length: 5000 }, (_, i) => i % 2 ? i : 's' + i), c = C(a); [c.length, c.every((v, i) => v === a[i])].join() }", "5000,true"));
     CHECK(p.expect("JSON.stringify(C({ b: 1, a: [true, null, { z: 'q' }], 2: 'two', 1: 'one' }))", "{\"1\":\"one\",\"2\":\"two\",\"b\":1,\"a\":[true,null,{\"z\":\"q\"}]}"));
     CHECK(p.expect("{ class Foo { constructor() { this.x = 1; } get y() { return 2; } } const o = new Foo(); Object.defineProperty(o, 'hid', { value: 1 }); o[Symbol('s')] = 1;"
                    "Object.defineProperty(o, 'got', { get() { return 'g'; }, enumerable: true }); const c = C(o);"
                    "[Object.getPrototypeOf(c) === Object.prototype, Object.getOwnPropertyNames(c).join('+'), Object.getOwnPropertySymbols(c).length, Object.getOwnPropertyDescriptor(c, 'got').value].join() }", "true,x+got,0,g"));
-    CHECK(p.expect("{ const o = JSON.parse('{\"__proto__\": {\"p\": 1}}'), c = C(o); [Object.getPrototypeOf(c) === Object.prototype, Object.keys(c).join(), c.p].join() }", "true,__proto__,"));
+    CHECK(p.expect("{ const o = Object.defineProperty({}, '__proto__', { value: { p: 1 }, enumerable: true }), c = C(o); [Object.getPrototypeOf(c) === Object.prototype, Object.keys(c).join(), c.p].join() }", "true,__proto__,"));
     // Identity: cycles and shared parts
     CHECK(p.expect("{ const o = { n: 1 }; o.self = o; o.list = [o, new Map([[o, o]])]; const c = C(o), m = c.list[1]; [c !== o, c.self === c, c.list[0] === c, [...m.keys()][0] === c, m.get(c) === c].join() }", "true,true,true,true,true"));
     // Buffers and their views
@@ -693,8 +693,8 @@ void test_clone_robustness() {
     CHECK(p.expect("{ const a = [{ get x() { a.length = 1; return 1; } }, 2, 3], c = structuredClone(a); [c.length, c[0].x, c[1]].join() }", "3,1,"));
     CHECK(p.expect("{ const o = { get a() { delete o.b; o.late = 1; return 1; }, b: 2, c: 3 }; JSON.stringify(structuredClone(o)) }", "{\"a\":1,\"c\":3}"));
     CHECK(p.expect("{ const m = new Map([[{ get x() { m.clear(); return 1; } }, 'v'], ['k', 'w']]); [...structuredClone(m).values()].join() }", "v,w"));
-    CHECK(p.expect("{ const o = {}; for (let i = 0; i < 200; i++) Object.defineProperty(o, 'p' + i, { enumerable: true, get() { let g = []; for (let k = 0; k < 2000; k++) g.push({ k }); return { i, s: 'v' + i, list: [i] }; } });"
-                   "const c = structuredClone(o); Object.keys(c).every((k, i) => c[k].i === i && c[k].s === 'v' + i && c[k].list[0] === i) }", "true"));
+    CHECK(p.expect("(() => { const o = {}; for (let i = 0; i < 200; i++) Object.defineProperty(o, 'p' + i, { enumerable: true, get() { let g = []; for (let k = 0; k < 2000; k++) g.push({ k }); return { i, s: 'v' + i, list: [i] }; } });"
+                   "const c = structuredClone(o); return Object.keys(c).every((k, i) => c[k].i === i && c[k].s === 'v' + i && c[k].list[0] === i); })()", "true"));
     // Nothing a script replaces takes part in the copy
     CHECK(p.expect("{ let hits = 0; const spy = () => { hits++; }, set = Map.prototype.set, push = Array.prototype.push, assign = Object.assign; Map.prototype.set = Array.prototype.push = Object.assign = spy;"
                    "Object.defineProperty(Object.prototype, 'trap', { set: spy, get() { return 'proto'; }, configurable: true }); Object.defineProperty(Array.prototype, '1', { set: spy, configurable: true });"
