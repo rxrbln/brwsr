@@ -787,6 +787,20 @@ void test_realm_hub() {
     hub.drop(1);
     hub.discard({"x", {e}});
     CHECK(hub.size() == 0 && hub.idle());
+    // An end whose other end is gone goes when it has nothing to receive, wherever it is by then
+    {
+        const auto [p, q] = hub.open(4, 5);
+        const auto [r, s] = hub.open(4, 5);
+        const auto [t, u] = hub.open(4, 5);
+        CHECK(hub.send(4, p, {"last", {}}) && hub.send(5, u, {"moves", {}}) && hub.take_ended(5).empty());
+        CHECK(hub.release(5, {u}));
+        hub.drop(4);
+        CHECK(hub.take_ended(5) == std::vector<uint32_t>{s} && hub.take_ended(5).empty() && hub.owns(5, q) && !hub.owns(5, s));
+        hub.start(5, q);
+        CHECK(hub.receive(5, q, m) && m.bytes == "last" && hub.take_ended(5) == std::vector<uint32_t>{q});
+        hub.claim(6, {u});
+        CHECK(hub.take_ended(6) == std::vector<uint32_t>{u} && hub.size() == 0 && r != t);
+    }
     // Those for windows arrive in order and end with the runtime, like their ports
     const auto [i, j] = hub.open(1, 1);
     const auto [k, l] = hub.open(1, 1);
@@ -861,6 +875,13 @@ void test_runtime_address() {
 }
 
 // A page in the browser whose frames are written into it
+// As a JavaScript string
+std::string quoted(const std::string& text) {
+    std::string out = "'";
+    for (const char c : text) out += c == '\'' ? "\\'" : c == '\\' ? "\\\\" : c == '<' ? "\\x3c" : std::string(1, c);
+    return out + "'";
+}
+
 struct Framed {
     brwsr::Browser browser{800, 600, true};
 
@@ -1025,6 +1046,48 @@ void test_frame_drag() {
     CHECK(p.browser.js_engine().runtimes_are_separate());
 }
 
+// Whatever a page does with its frames, nothing of those that are gone is left
+void test_frame_leaves_nothing() {
+    const std::string worker = "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; c.port1.postMessage(1); parent.postMessage('ready', '*', [c.port2]);</script><iframe srcdoc='<p>inner</p>'></iframe>";
+    const auto page = [&](const char* on_port) {
+        return "<div id=box></div><script>var ready = 0, ports = []; onmessage = e => { ready++; for (const port of e.ports) {" + std::string(on_port) + "} }; const add = (n, attrs) => { for (let i = 0; i < n; i++) box.insertAdjacentHTML('beforeend', attrs); };</script>";
+    };
+    // Ports the page listens to, those it keeps, and those it lets go of without having read them
+    for (const char* on_port : {"port.onmessage = () => {};", "ports.push(port);", ""})
+        for (const char* attrs : {"sandbox=allow-scripts", "sandbox='allow-scripts allow-same-origin'"}) {
+            Framed p(page(on_port));
+            brwsr::JsEngine& js = p.browser.js_engine();
+            CHECK(js.runtimes_are_separate());
+            const auto before = js.census();
+            CHECK(before.runtimes == 1 && before.ports == 0);
+            const std::string frame = Framed::box("f", attrs, worker);
+            for (int round = 0; round < 5; ++round) {
+                p.eval("ready = 0; add(4, " + quoted(frame) + "); 0");
+                p.settle(10);
+                CHECK(p.expect(p.eval("ready"), "4"));
+                CHECK(js.census().windows == 8 && js.census().runtimes == (std::string(attrs).find("same") == std::string::npos ? 5u : 1u));
+                p.eval("box.textContent = ''; ports = []; 0");
+                p.settle();
+                CHECK(js.runtimes_are_separate()); // collects the elements
+                p.settle();
+                const auto now = js.census();
+                if (now != before) std::fprintf(stderr, "  %s %s: runtimes %zu documents %zu windows %zu ports %zu\n", attrs, on_port, now.runtimes, now.documents, now.windows, now.ports);
+                CHECK(now == before);
+            }
+        }
+    // The document goes at once, without a garbage collection, and the element can be used again
+    Framed p(page("") + Framed::box("x", "sandbox=allow-scripts", worker));
+    p.eval("var x = document.getElementById('x'); 0");
+    brwsr::Node* x = p.browser.document()->get_element_by_id("x");
+    CHECK(x && x->iframe_doc);
+    p.eval("ready = 0; x.remove(); 0");
+    p.settle();
+    CHECK(x && !x->iframe_doc && p.expect(p.eval("[ready, x.contentWindow].join()"), "0,"));
+    p.eval("document.body.append(x); 0");
+    p.settle();
+    CHECK(p.expect(p.eval("[ready, x.contentWindow === frames[0], frames.length].join()"), "1,true,1"));
+}
+
 void test_frame_lifetime() {
     const std::string busy = "<script>setInterval(() => parent.postMessage('tick', '*'), 1); const c = new MessageChannel(); parent.postMessage('port', '*', [c.port2]); c.port1.onmessage = () => {}; "
                              "requestAnimationFrame(function f() { requestAnimationFrame(f); }); new Promise(() => {}); document.body.onclick = () => {};</script><p>x</p>";
@@ -1077,5 +1140,6 @@ void run_frame_tests() {
     test_frame_window_proxy();
     test_frame_messages();
     test_frame_drag();
+    test_frame_leaves_nothing();
     test_frame_lifetime();
 }

@@ -94,13 +94,26 @@ public:
         if (!e.started || e.queue.empty()) return false;
         out = std::move(e.queue.front());
         e.queue.pop_front();
-        if (e.queue.empty()) unmark(port);
+        if (e.queue.empty()) {
+            unmark(port);
+            note_end(port);
+        }
         claim(realm, out.ports);
         return true;
     }
 
     void close(Realm realm, uint32_t port) {
         if (owns(realm, port)) close_all({port});
+    }
+
+    // Removes the ports of the runtime which have nothing to receive any more, as their other ends are gone
+    std::vector<uint32_t> take_ended(Realm realm) {
+        const auto it = _ended.find(realm);
+        if (it == _ended.end()) return {};
+        std::vector<uint32_t> ports = std::move(it->second);
+        _ended.erase(it);
+        std::erase_if(ports, [&](uint32_t p) { return !owns(realm, p) || !_ends.erase(p); }); // it may have moved on
+        return ports;
     }
 
     // The ports of the message were released before
@@ -131,6 +144,7 @@ public:
         }
         close_all(std::move(ports));
         _ready.erase(realm);
+        _ended.erase(realm);
     }
 
     // Started ports with messages, in the order in which their runtime got them
@@ -156,6 +170,7 @@ private:
     std::unordered_map<uint32_t, End> _ends;
     std::unordered_map<Realm, std::deque<uint32_t>> _ready;
     std::unordered_map<Realm, std::deque<WindowMessage>> _mail;
+    std::unordered_map<Realm, std::vector<uint32_t>> _ended;
     uint32_t _next = 1;
 
     uint32_t add(Realm realm) {
@@ -186,6 +201,12 @@ private:
         End& e = _ends[port];
         e.realm = realm;
         e.started = false;
+        note_end(port);
+    }
+
+    void note_end(uint32_t port) {
+        const auto it = _ends.find(port);
+        if (it != _ends.end() && it->second.realm && it->second.queue.empty() && !_ends.count(it->second.peer)) _ended[it->second.realm].push_back(port);
     }
 
     // Queues may hold messages with ports, whose queues do as well
@@ -197,7 +218,9 @@ private:
             if (it == _ends.end()) continue;
             unmark(port);
             for (const RealmMessage& m : it->second.queue) ports.insert(ports.end(), m.ports.begin(), m.ports.end());
+            const uint32_t peer = it->second.peer;
             _ends.erase(it);
+            note_end(peer);
         }
     }
 };

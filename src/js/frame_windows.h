@@ -345,4 +345,9 @@ void deliver_messages(DomBridge& b, double end_ms) {
         run_message_task(b, "__brwsr_port_message", args, 2);
         rt->gcTop = gf.prev;
     }
+    if (b.detached) return;
+    for (const uint32_t port : e.hub.take_ended(realm)) {
+        JSVal arg = fromNum(port);
+        run_message_task(b, "__brwsr_port_ended", &arg, 1);
+    }
 }

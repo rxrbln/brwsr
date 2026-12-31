@@ -9,6 +9,7 @@ R"JS(
   const _windowParent = _H.__brwsr_window_parent, _windowChild = _H.__brwsr_window_child, _windowLength = _H.__brwsr_window_length;
   const _windowHere = _H.__brwsr_window_here, _windowBeyond = _H.__brwsr_window_beyond, _windowNavigate = _H.__brwsr_window_navigate;
   const _farWindows = new Map(); // by number
+  let _farWindowsMost = 64;      // then those that are closed go
   const _farBlank = new Set(['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]);
   function _farError(what) {
     const own = _originKey();
@@ -85,6 +86,10 @@ R"JS(
       const child = _windowChild(w, index ? +prop : prop);
       return child === undefined ? null : { value: _windowOf(child), writable: false, enumerable: index, configurable: true };
     }, () => Array.from({ length: _windowLength(w) }, (_, i) => String(i)));
+    if (_farWindows.size >= _farWindowsMost) {
+      for (const n of [..._farWindows.keys()]) if (_windowParent(n) === undefined) _farWindows.delete(n);
+      _farWindowsMost = Math.max(64, _farWindows.size * 2);
+    }
     _farWindows.set(w, win);
     return win;
   }
@@ -185,12 +190,31 @@ R"JS(
   };
 
   // --- Ports whose other end is in another runtime ---
-  const _farPorts = new Map(); // by number of this end
+  // By number of this end. One that is started lives as long as the other end, before that only as long as a script has it.
+  const _farPorts = new Map();
+  const _Weak = G.WeakRef;
+  const _lostPorts = new G.FinalizationRegistry((id) => { if (_farPorts.delete(id)) _H.__brwsr_port_close(id); });
   function _attachPort(port, id) {
     port._far = id;
-    _farPorts.set(id, port);
-    if (port._started) _H.__brwsr_port_start(id);
+    _farPorts.set(id, new _Weak(port));
+    _lostPorts.register(port, id, port);
+    if (port._started) _startFar(port);
   }
+  function _startFar(port) {
+    _farPorts.set(port._far, port);
+    _lostPorts.unregister(port);
+    _H.__brwsr_port_start(port._far);
+  }
+  function _releaseFar(port) {
+    _farPorts.delete(port._far);
+    _lostPorts.unregister(port);
+    port._far = 0;
+  }
+  _H.__brwsr_port_ended = function(id) {
+    const held = _farPorts.get(id), port = held instanceof _Weak ? held.deref() : held;
+    if (port) _releaseFar(port);
+    else _farPorts.delete(id);
+  };
   function _importPort(id) {
     const port = new MessagePort();
     _attachPort(port, id);
@@ -200,7 +224,7 @@ R"JS(
   function _exportPort(port) {
     let id = port._far;
     if (id) {
-      _farPorts.delete(id);
+      _releaseFar(port);
     } else {
       const [stays, moves] = _H.__brwsr_port_open(), peer = port._peer;
       for (const item of port._queue)
@@ -218,7 +242,7 @@ R"JS(
     return id;
   }
   _H.__brwsr_port_message = function(id, ids) {
-    const port = _farPorts.get(id);
+    const port = _farPorts.get(id); // only started ones get messages
     if (port) _arrive(port, '', null, ids);
   };
 )JS"

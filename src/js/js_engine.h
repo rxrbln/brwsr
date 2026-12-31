@@ -216,6 +216,12 @@ public:
     void frame_resized(const Node& iframe, int viewport_w, int viewport_h); // its scripts hear of it with the next tick
     // For tests, slow: nothing that a runtime can reach belongs to another one
     bool runtimes_are_separate();
+    // For tests: what is alive in the runtimes of the page and its frames
+    struct Census {
+        size_t runtimes = 0, documents = 0, windows = 0, ports = 0, storage_areas = 0, idb_areas = 0;
+        bool operator==(const Census&) const = default;
+    };
+    Census census() const;
     void set_ready_state(Node* iframe, std::string_view state, std::string_view url);
     bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
                         std::string* out_error = nullptr, bool is_module = false);

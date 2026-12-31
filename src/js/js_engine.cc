@@ -9653,7 +9653,7 @@ R"JS(
     start() {
       if (this._closed) return;
       this._started = true;
-      if (this._far) _H.__brwsr_port_start(this._far);
+      if (this._far) _startFar(this);
       if (this._queue.length > 0) this._schedule();
     }
     _schedule() {
@@ -9686,10 +9686,10 @@ R"JS(
     close() {
       this._closed = true;
       this._queue.length = 0;
-      if (!this._far) return;
-      _farPorts.delete(this._far);
-      _H.__brwsr_port_close(this._far);
-      this._far = 0;
+      const id = this._far;
+      if (!id) return;
+      _releaseFar(this);
+      _H.__brwsr_port_close(id);
     }
     ref() { return this; }
     unref() { return this; }
@@ -24060,6 +24060,16 @@ struct UnmarkedRuntime {
     bool untouched() const { return objects.untouched() && arrays.untouched() && strings.untouched() && closures.untouched() && upvalues.untouched(); }
 };
 
+JsEngine::Census JsEngine::census() const {
+    Census c{0, _impl->state.window_of.size(), _impl->state.windows.size(), _impl->state.hub.size()};
+    _impl->runtimes.each([&](const RuntimeState& state) {
+        ++c.runtimes;
+        c.storage_areas += state.bridge.storage_areas.size();
+        c.idb_areas += state.bridge.idb_areas.size();
+    });
+    return c;
+}
+
 bool JsEngine::runtimes_are_separate() {
     const auto all = _impl->runtimes.all();
     for (const auto& state : all) {
@@ -24291,8 +24301,15 @@ void JsEngine::Impl::leave_closed() {
         const Document* shown = window_document(state, window);
         if (!shown || shown->root->id != document) closed.push_back(document);
     }
-    for (const uint32_t document : closed)
-        if (const DomBridge* b = state.bridge_of(document); !b || b->root_document == document) leave(document);
+    for (const uint32_t document : closed) {
+        const DomBridge* b = state.bridge_of(document);
+        const bool own = !b || b->root_document == document;
+        Node* frame = window_element(state, state.window_of[document]);
+        const bool held = frame && frame->iframe_doc && frame->iframe_doc->root && frame->iframe_doc->root->id == document;
+        if (own || !held) leave(document);
+        // The element can live on, but nobody else has seen this document; the frame loads again if it comes back
+        if (own && held && !frame->connected) frame->iframe_doc.reset();
+    }
     std::erase_if(state.windows, [](const auto& kv) { return !kv.second.element.get(); });
 }
 
@@ -26214,6 +26231,7 @@ void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler) {}
 void JsEngine::frame_loaded(Node*, std::string_view, int, int) {}
 void JsEngine::frame_resized(const Node&, int, int) {}
 bool JsEngine::runtimes_are_separate() { return true; }
+JsEngine::Census JsEngine::census() const { return {}; }
 void JsEngine::set_ready_state(Node*, std::string_view, std::string_view) {}
 void JsEngine::set_url_handler(UrlHandler) {}
 void JsEngine::set_history_handlers(HistoryHandlers) {}
