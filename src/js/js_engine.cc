@@ -160,6 +160,8 @@ struct DomBridge {
     JSObject*   comment_proto = nullptr;
     JSObject*   doctype_proto = nullptr;
     JSObject*   fragment_proto = nullptr;
+    JSObject*   html_document_proto = nullptr;
+    JSObject*   xml_document_proto = nullptr;
     JSObject*   shadow_root_proto = nullptr;
     JSObject*   svg_elem_proto = nullptr;
     JSObject*   dom_token_list_proto = nullptr;
@@ -351,6 +353,8 @@ struct DomBridge {
     std::vector<JSVal> deferred_errors; // thrown near the stack limit, reported after unwinding
     std::unordered_map<std::string, uint32_t> listener_type_counts;
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
+    // Roots of the documents without a window (DOMParser, DOMImplementation); true for XML
+    std::unordered_map<uint32_t, bool> inert_documents;
     uint64_t win_name_gen = 0;
     std::unordered_map<std::string, std::vector<Node*>> win_name_map;
     std::unordered_map<uint32_t, std::string> crypto_nonces;
@@ -949,6 +953,31 @@ Node* unwrap_node(JSRuntime* rt, JSVal v) {
     if (!b || !b->doc || !isTag(v, TAG_OBJ)) return nullptr;
     if (asPtr<JSObject>(v) == b->doc_obj) return b->doc->root.get();
     return bound_node(b, v, DomBridge::Bound::Node);
+}
+
+bool is_inert_document(const DomBridge* b, const Node* n) {
+    return n && !b->inert_documents.empty() && b->inert_documents.count(n->id);
+}
+
+// The root of the document a method of Document is called on
+Node* document_root(JSRuntime* rt, DomBridge* b, JSVal v) {
+    Node* n = unwrap_node(rt, v);
+    if (n && (n->is_document() || is_inert_document(b, n))) return n;
+    return b && b->doc ? b->doc->root.get() : nullptr;
+}
+
+// Same for its accessors: null for the document of the page
+Node* inert_root(JSRuntime* rt, DomBridge* b, JSVal v) {
+    if (!b || !isTag(v, TAG_OBJ) || asPtr<JSObject>(v) == b->doc_obj) return nullptr;
+    return unwrap_node(rt, v);
+}
+
+Node* child_of_html(Node* root, std::initializer_list<std::string_view> tags) {
+    Node* html = root ? root->first_element_child() : nullptr;
+    if (!html || html->tag != "html") return nullptr;
+    for (const auto& ch : html->children)
+        if (ch->is_element() && std::find(tags.begin(), tags.end(), std::string_view(ch->tag)) != tags.end()) return ch.get();
+    return nullptr;
 }
 
 bool is_ancestor(const Node* anc, const Node* node) {
@@ -2979,7 +3008,9 @@ JSVal wrap_node(DomBridge* b, Node* n) {
 
     JSRuntime* rt = b->rt;
     JSObject* proto = b->elem_proto;
-    if (n->type == NodeType::Text && b->text_proto) {
+    if (is_inert_document(b, n)) {
+        proto = b->inert_documents[n->id] ? b->xml_document_proto : b->html_document_proto;
+    } else if (n->type == NodeType::Text && b->text_proto) {
         proto = b->text_proto;
     } else if (n->type == NodeType::Comment && b->comment_proto) {
         proto = b->comment_proto;
@@ -11252,79 +11283,15 @@ R"JS(
   XMLHttpRequest.DONE = XMLHttpRequest.prototype.DONE = 4;
   G.XMLHttpRequest = XMLHttpRequest;
 
-  function _makeSubDocument(title, isXml) {
-    const mk = t => _rawCreateElement ? _rawCreateElement.call(_mainDoc, t) : G.document.createElement(t);
-    const app = _doRawAppend;
-    const html = mk('html');
-    const head = mk('head');
-    const body = mk('body');
-    if (title !== undefined && title !== null) {
-      const t = mk('title');
-      t.textContent = String(title);
-      app(head, t);
-    }
-    app(html, head);
-    app(html, body);
-    const d = Object.create(isXml ? XMLDocument.prototype : HTMLDocument.prototype);
-    Object.defineProperty(d, 'nodeType', { value: 9, enumerable: true, configurable: true });
-    Object.defineProperty(d, 'nodeName', { value: '#document', enumerable: true, configurable: true });
-    d._documentElement = html;
-    d._head = head;
-    d._body = body;
-    d._title = title ? String(title) : '';
-    d._readyState = 'complete';
-    d._defaultView = null;
-    d._currentScript = null;
-    d._doctype = null;
-    d._implementation = G.document ? G.document.implementation : null;
-    d._xmlVersion = isXml ? '1.0' : null;
-    d.createElement = t => G.document.createElement(t);
-    d.createElementNS = (ns, t) => G.document.createElementNS(ns, t);
-    d.createTextNode = s => G.document.createTextNode(s);
-    d.createComment = s => G.document.createComment(s);
-    d.createDocumentFragment = () => G.document.createDocumentFragment();
-    d.querySelector = s => d.documentElement ? d.documentElement.querySelector(s) : null;
-    d.querySelectorAll = s => d.documentElement ? d.documentElement.querySelectorAll(s) : new NodeList();
-    d.getElementsByTagName = t => {
-      if (!d.documentElement) return new HTMLCollection();
-      const tn = String(t || '').toLowerCase();
-      const col = d.documentElement.getElementsByTagName(t);
-      if (tn === '*' || d.documentElement.localName === tn) {
-        const out = new HTMLCollection();
-        out.push(d.documentElement);
-        for (let i = 0; i < col.length; i++) out.push(col[i]);
-        return out;
-      }
-      return col;
-    };
-    d.getElementsByTagNameNS = (ns, localName) => {
-      if (!d.documentElement) return new HTMLCollection();
-      const col = d.documentElement.getElementsByTagNameNS(ns, localName);
-      const ln = String(localName || '').toLowerCase();
-      const deTag = String(d.documentElement.localName || '');
-      const ci = deTag.indexOf(':');
-      const deLocal = ci >= 0 ? deTag.slice(ci + 1) : deTag;
-      const nsStr = (ns === null || ns === undefined) ? '' : String(ns);
-      const deNs = d.documentElement.getAttribute('xmlns') || d.documentElement.__brwsr_ns || '';
-      const nameOk = (ln === '*' || deLocal === ln);
-      const nsOk = (nsStr === '*') || (nsStr === deNs) || (nsStr === 'http://www.w3.org/1999/xhtml' && !deNs);
-      if (nameOk && nsOk) {
-        const out = new HTMLCollection();
-        out.push(d.documentElement);
-        for (let i = 0; i < col.length; i++) out.push(col[i]);
-        return out;
-      }
-      return col;
-    };
-    d.getElementsByClassName = c => d.documentElement ? d.documentElement.getElementsByClassName(c) : new HTMLCollection();
-    d.getElementById = id => d.documentElement ? d.documentElement.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]') : null;
-    return d;
-  }
   class DOMImplementation {
-    createHTMLDocument(title) { return _makeSubDocument(title, false); }
+    createHTMLDocument(title) {
+      const d = _H.__brwsr_new_document(false, '<!doctype html><html><head></head><body></body></html>');
+      if (title !== undefined) d.title = title;
+      return d;
+    }
     createDocument(ns, qn, doctype) {
-      const d = _makeSubDocument('', true);
-      if (qn) d._documentElement = G.document.createElementNS(ns, qn);
+      const d = _H.__brwsr_new_document(true, '');
+      if (qn) _doRawAppend(d, G.document.createElementNS(ns, qn));
       if (doctype) d._doctype = doctype;
       return d;
     }
@@ -11347,12 +11314,7 @@ R"JS(
   G.DOMParser = class DOMParser {
     parseFromString(str, type) {
       const isXml = typeof type === 'string' && /xml/i.test(type) && !/html/i.test(type);
-      const d = _makeSubDocument('', isXml);
-      _setRawInnerHtml(d.body, String(str || ''));
-      if (isXml && d.body.firstElementChild) {
-        d._documentElement = d.body.firstElementChild;
-      }
-      return d;
+      return _H.__brwsr_new_document(isXml, String(str));
     }
   };
   class XMLSerializer {
@@ -17779,7 +17741,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
             if (!n) return fromPtr(TAG_STR, r->emptyStr);
-            if (is_fragment(n)) return fromPtr(TAG_STR, r->newString("#document-fragment"));
+            if (is_fragment(n)) return fromPtr(TAG_STR, r->newString(is_inert_document(get_bridge(r), n) ? "#document" : "#document-fragment"));
             switch (n->type) {
             case NodeType::Text: return fromPtr(TAG_STR, r->newString("#text"));
             case NodeType::Comment: return fromPtr(TAG_STR, r->newString("#comment"));
@@ -17800,7 +17762,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
             if (!n) return fromNum(1.0);
-            if (is_fragment(n)) return fromNum(11.0);
+            if (is_fragment(n)) return fromNum(is_inert_document(get_bridge(r), n) ? 9.0 : 11.0);
             switch (n->type) {
             case NodeType::Element: return fromNum(1.0);
             case NodeType::Text: return fromNum(3.0);
@@ -17920,7 +17882,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     def_acc(node_proto, "textContent",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            if (n && n->type == NodeType::DocumentType) return JS_NULL;
+            if (n && (n->type == NodeType::DocumentType || is_inert_document(get_bridge(r), n))) return JS_NULL;
             return fromPtr(TAG_STR, n ? r->newString(n->text_content()) : r->emptyStr);
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -18318,7 +18280,12 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             auto* br = get_bridge(r);
             Node* n = unwrap_node(r, th);
             if (n) {
-                if (n->is_document()) return JS_NULL;
+                if (n->is_document() || (br && is_inert_document(br, n))) return JS_NULL;
+                if (br && !br->inert_documents.empty() && !n->connected) {
+                    Node* top = n;
+                    while (top->parent || top->shadow_host) top = top->parent ? top->parent : top->shadow_host;
+                    if (is_inert_document(br, top)) return wrap_node(br, top);
+                }
                 if (n->owner_doc && n->owner_doc->root) return wrap_node(br, n->owner_doc->root.get());
             }
             return (br && br->doc_obj) ? fromPtr(TAG_OBJ, br->doc_obj) : JS_NULL;
@@ -19762,20 +19729,24 @@ void init_dom_bindings(DomBridge* b) {
             return (br && br->doc) ? wrap_node(br, br->doc->document_element()) : JS_NULL;
         }, nullptr);
 
-    rt->setObjProp(b->doc_obj, rt->internProp("getElementById"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("getElementById"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc == 0) return JS_NULL;
-        return wrap_node(br, br->doc->get_element_by_id(r->toString(a[0])));
+        const std::string id = r->toString(a[0]);
+        Node* root = document_root(r, br, th);
+        if (!root || root == br->doc->root.get()) return wrap_node(br, br->doc->get_element_by_id(id));
+        return wrap_node(br, find_in_tree(root, false, [&](Node* n) { return n->is_element() && n->attr("id") == id; }));
     }, "getElementById"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("querySelector"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("querySelector"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc == 0) return JS_NULL;
         const JSVal arg = selector_arg(r, a[0]);
-        return wrap_node(br, query_selector(br->doc->root.get(), r->toString(arg)));
+        const std::string sel = r->toString(arg);
+        return wrap_node(br, query_selector(document_root(r, br, th), sel));
     }, "querySelector"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("querySelectorAll"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("querySelectorAll"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         if (r->execDeadlineMs > 0.0 && vmNowMs() >= r->execDeadlineMs) {
             r->execTimedOut = true;
             r->throwRangeError("Script execution timed out");
@@ -19783,26 +19754,30 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || !br->doc || argc == 0) return wrap_node_list(br, {});
         const JSVal arg = selector_arg(r, a[0]);
-        return wrap_node_list(br, query_selector_all(br->doc->root.get(), r->toString(arg)));
+        const std::string sel = r->toString(arg);
+        return wrap_node_list(br, query_selector_all(document_root(r, br, th), sel));
     }, "querySelectorAll"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("getElementsByTagName"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("getElementsByTagName"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || !br->doc->root || argc == 0) return wrap_html_collection(br, {});
-        return live_list(br, br->doc->root.get(), LiveList::Kind::Tag, ascii_lower(r->toString(a[0])), true);
+        const std::string name = ascii_lower(r->toString(a[0]));
+        return live_list(br, document_root(r, br, th), LiveList::Kind::Tag, name, true);
     }, "getElementsByTagName"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("getElementsByTagNameNS"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("getElementsByTagNameNS"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || !br->doc->root || argc < 2) return wrap_html_collection(br, {});
         std::string ns = (a[0] == JS_NULL || a[0] == JS_UNDEF) ? std::string() : r->toString(a[0]);
-        return live_list(br, br->doc->root.get(), LiveList::Kind::TagNS, ascii_lower(r->toString(a[1])), false, ns);
+        const std::string name = ascii_lower(r->toString(a[1]));
+        return live_list(br, document_root(r, br, th), LiveList::Kind::TagNS, name, false, ns);
     }, "getElementsByTagNameNS"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("getElementsByClassName"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("getElementsByClassName"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || !br->doc->root || argc == 0) return wrap_html_collection(br, {});
-        return live_list(br, br->doc->root.get(), LiveList::Kind::Class, r->toString(a[0]), true);
+        const std::string name = r->toString(a[0]);
+        return live_list(br, document_root(r, br, th), LiveList::Kind::Class, name, true);
     }, "getElementsByClassName"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("createElement"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -19860,11 +19835,11 @@ void init_dom_bindings(DomBridge* b) {
         return wrap_node(br, raw);
     }, "createDocumentFragment"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("contains"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    rt->setObjProp(b->doc_obj, rt->internProp("contains"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* other = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (!br || !br->doc || !other) return JS_FALSE;
-        return is_ancestor(br->doc->root.get(), other) ? JS_TRUE : JS_FALSE;
+        return is_ancestor(document_root(r, br, th), other) ? JS_TRUE : JS_FALSE;
     }, "contains"));
 
     rt->setObjProp(b->doc_obj, rt->internProp("addEventListener"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -19890,6 +19865,26 @@ void init_dom_bindings(DomBridge* b) {
     rt->globals[rt->internGlobal("innerHeight")] = fromNum(static_cast<double>(b->vh));
     rt->globals[rt->internGlobal("outerWidth")] = fromNum(static_cast<double>(b->vw));
     rt->globals[rt->internGlobal("outerHeight")] = fromNum(static_cast<double>(b->vh));
+
+    // (xml, markup): a document without a window
+    set_hook(b, rt, "__brwsr_new_document", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->doc || argc < 2) return JS_NULL;
+        const bool xml = isTruthy(a[0]);
+        const std::string markup = r->toString(a[1]);
+        auto owned = br->doc->create_element("#document-fragment");
+        Node* root = owned.get();
+        br->detached_nodes[root->id] = std::move(owned);
+        br->inert_documents[root->id] = xml;
+        if (xml) {
+            parse_html_fragment(*br->doc, root, markup);
+        } else if (auto parsed = parse_html(markup); parsed && parsed->root) {
+            parsed->join_page(*br->doc);
+            for (auto& ch : parsed->root->children) root->append_child(std::move(ch));
+            parsed->root->children.clear();
+        }
+        return wrap_node(br, root);
+    }, "__brwsr_new_document"));
 
     set_hook(b, rt, "__brwsr_active_element", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
@@ -23800,7 +23795,7 @@ void init_dom_bindings(DomBridge* b) {
     // and HTMLElement.prototype so standard prototype inspection & descriptor patching work cleanly.
     install_native_dom_prototypes(b, node_proto, el_proto, html_proto);
     // Capture unpatched native DOM mutators in private internal_hooks so Document.prototype.write,
-    // DOMParser, insertAdjacentHTML, createContextualFragment, and _makeSubDocument never re-enter
+    // DOMParser, insertAdjacentHTML and createContextualFragment never re-enter
     // page-patched Element.prototype.innerHTML / Node.prototype.appendChild interceptors (e.g. airgap.js).
     if (auto ait = rt->accessors.find(el_proto); ait != rt->accessors.end()) {
         if (auto it = ait->second.find(rt->internProp("innerHTML"));
@@ -23817,6 +23812,8 @@ void init_dom_bindings(DomBridge* b) {
     b->comment_proto = get_ctor_proto("Comment");
     b->doctype_proto = get_ctor_proto("DocumentType");
     b->fragment_proto = get_ctor_proto("DocumentFragment");
+    b->html_document_proto = get_ctor_proto("HTMLDocument");
+    b->xml_document_proto = get_ctor_proto("XMLDocument");
     if (b->doctype_proto) {
         auto def_dt_get = [&](const char* name, JSNativeFn get) {
             rt->defineAccessor(b->doctype_proto, rt->internProp(name), make_native_fn(rt, get, name), false);
@@ -23890,62 +23887,70 @@ void init_dom_bindings(DomBridge* b) {
             def_doc_acc("body",
                 [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
                     auto* br = get_bridge(r);
-                    if (isTag(th, TAG_OBJ) && br && asPtr<JSObject>(th) != br->doc_obj) {
-                        JSVal v = r->getObjProp(asPtr<JSObject>(th), r->internProp("_body"));
-                        return (v != JS_UNDEF) ? v : JS_NULL;
-                    }
+                    if (Node* root = inert_root(r, br, th)) return wrap_node(br, child_of_html(root, {"body", "frameset"}));
                     return (br && br->doc) ? wrap_node(br, br->doc->body()) : JS_NULL;
                 },
                 [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
                     auto* br = get_bridge(r);
-                    if (isTag(th, TAG_OBJ) && br && asPtr<JSObject>(th) != br->doc_obj && argc > 0)
-                        r->setObjProp(asPtr<JSObject>(th), r->internProp("_body"), a[0]);
+                    Node* root = inert_root(r, br, th);
+                    Node* html = root ? root->first_element_child() : nullptr;
+                    if (!html || argc == 0 || !unwrap_node(r, a[0])) return JS_UNDEF;
+                    Node* old = child_of_html(root, {"body", "frameset"});
+                    JSVal v[4] = {a[0], old ? wrap_node(br, old) : JS_UNDEF, wrap_node(br, html), JS_UNDEF};
+                    GcFrame gf{r->gcTop, v, 4};
+                    r->gcTop = &gf;
+                    v[3] = r->getProp(v[2], r->internProp(old ? "replaceChild" : "appendChild"));
+                    r->call(v[3], v[2], v, old ? 2 : 1);
+                    r->gcTop = gf.prev;
                     return JS_UNDEF;
                 });
             def_doc_acc("head",
                 [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
                     auto* br = get_bridge(r);
-                    if (isTag(th, TAG_OBJ) && br && asPtr<JSObject>(th) != br->doc_obj) {
-                        JSVal v = r->getObjProp(asPtr<JSObject>(th), r->internProp("_head"));
-                        return (v != JS_UNDEF) ? v : JS_NULL;
-                    }
+                    if (Node* root = inert_root(r, br, th)) return wrap_node(br, child_of_html(root, {"head"}));
                     return (br && br->doc) ? wrap_node(br, br->doc->head()) : JS_NULL;
                 }, nullptr);
             def_doc_acc("doctype",
                 [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
                     auto* br = get_bridge(r);
-                    if (isTag(th, TAG_OBJ) && br && asPtr<JSObject>(th) != br->doc_obj) {
-                        JSVal v = r->getObjProp(asPtr<JSObject>(th), r->internProp("_doctype"));
-                        return (v != JS_UNDEF) ? v : JS_NULL;
+                    if (Node* root = inert_root(r, br, th)) {
+                        for (const auto& ch : root->children)
+                            if (ch->type == NodeType::DocumentType) return wrap_node(br, ch.get());
+                        const JSVal v = r->getObjProp(asPtr<JSObject>(th), r->internProp("_doctype"));
+                        return v != JS_UNDEF ? v : JS_NULL;
                     }
                     return (br && br->doc) ? wrap_node(br, br->doc->doctype()) : JS_NULL;
                 }, nullptr);
             def_doc_acc("documentElement",
                 [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
                     auto* br = get_bridge(r);
-                    if (isTag(th, TAG_OBJ) && br && asPtr<JSObject>(th) != br->doc_obj) {
-                        JSVal v = r->getObjProp(asPtr<JSObject>(th), r->internProp("_documentElement"));
-                        return (v != JS_UNDEF) ? v : JS_NULL;
-                    }
+                    if (Node* root = inert_root(r, br, th)) return wrap_node(br, root->first_element_child());
                     return (br && br->doc) ? wrap_node(br, br->doc->document_element()) : JS_NULL;
                 }, nullptr);
             def_doc_acc("title",
                 [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
                     auto* br = get_bridge(r);
-                    if (isTag(th, TAG_OBJ) && br && asPtr<JSObject>(th) != br->doc_obj) {
-                        JSVal v = r->getObjProp(asPtr<JSObject>(th), r->internProp("_title"));
-                        return isTag(v, TAG_STR) ? v : fromPtr(TAG_STR, r->emptyStr);
+                    if (Node* root = inert_root(r, br, th)) {
+                        Node* t = find_in_tree(root, false, [](Node* n) { return n->is_element() && n->tag == "title"; });
+                        const std::string raw = t ? t->text_content() : std::string();
+                        std::string text;
+                        for (auto w : split_ws(raw)) (text += text.empty() ? "" : " ") += w;
+                        return fromPtr(TAG_STR, r->newString(text));
                     }
                     return fromPtr(TAG_STR, (br && br->doc) ? r->newString(br->doc->title) : r->emptyStr);
                 },
                 [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
                     auto* br = get_bridge(r);
                     if (!br || argc == 0) return JS_UNDEF;
-                    if (isTag(th, TAG_OBJ) && asPtr<JSObject>(th) != br->doc_obj) {
-                        r->setObjProp(asPtr<JSObject>(th), r->internProp("_title"), fromPtr(TAG_STR, r->newString(r->toString(a[0]))));
+                    const std::string text = r->toString(a[0]);
+                    if (Node* root = inert_root(r, br, th)) {
+                        Node* t = find_in_tree(root, false, [](Node* n) { return n->is_element() && n->tag == "title"; });
+                        Node* head = child_of_html(root, {"head"});
+                        if (!t && head) t = head->append_child(br->doc->create_element("title"));
+                        if (t) replace_children_with_text(br, t, text);
                         return JS_UNDEF;
                     }
-                    if (br->doc) br->doc->title = r->toString(a[0]);
+                    if (br->doc) br->doc->title = text;
                     return JS_UNDEF;
                 });
             for (const char* nm : {"firstElementChild", "lastElementChild", "childElementCount"}) {
@@ -24149,6 +24154,7 @@ struct JsEngine::Impl {
         b.blank_doc_creator.clear();
         b.frame_navigators.clear();
         b.detached_nodes.clear();
+        b.inert_documents.clear();
     }
 
     void detach() {
@@ -24227,6 +24233,7 @@ void cleanup_reclaimed_subtree(DomBridge* b, Node* top) {
             b->dirty_webgl_nodes.erase(id);
             b->iframe_doc_wrappers.erase(id);
             b->iframe_root_to_el.erase(id);
+            b->inert_documents.erase(id);
             b->iframe_doc_urls.erase(id);
         });
     }
@@ -24240,6 +24247,8 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->comment_proto) rt->markObj(b->comment_proto);
     if (b->doctype_proto) rt->markObj(b->doctype_proto);
     if (b->fragment_proto) rt->markObj(b->fragment_proto);
+    if (b->html_document_proto) rt->markObj(b->html_document_proto);
+    if (b->xml_document_proto) rt->markObj(b->xml_document_proto);
     if (b->shadow_root_proto) rt->markObj(b->shadow_root_proto);
     if (b->svg_elem_proto) rt->markObj(b->svg_elem_proto);
     if (b->dom_token_list_proto) rt->markObj(b->dom_token_list_proto);

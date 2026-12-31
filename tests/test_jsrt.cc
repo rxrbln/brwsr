@@ -585,6 +585,24 @@ void test_document_structure() {
                              "[f.getBoundingClientRect().left, r.left, r.top, r.width].join()", &got, &err) && got == "0,0,0,400");
 }
 
+// Documents of DOMParser and DOMImplementation, also through methods taken from the document of the page
+void test_documents_without_window() {
+    Page p("<html><head></head><body><p id='live'>live</p></body></html>");
+    p.eval("var parse = (s, t) => new DOMParser().parseFromString(s, t || 'text/html');"
+           "var d = parse('<!doctype html><html lang=x><head><title> A  B </title></head><body class=k><p id=i>1</p><p name=z>2</p></body></html>');");
+    CHECK(p.expect("['querySelector', 'getElementsByTagName'].map(m => { const r = document[m].call(d, 'body'); return (r.nodeType ? r : r[0]) === d.body; }).join()", "true,true"));
+    CHECK(p.expect("[document.getElementById.call(d, 'live'), document.querySelectorAll.call(d, 'p').length, document.contains.call(d, document.body), d.contains(d.body)].join()", ",2,false,true"));
+    CHECK(p.expect("[d.title, d.body.className, d.documentElement.lang, d.doctype.name, d.nodeType, d.nodeName, d instanceof HTMLDocument].join('|')", "A B|k|x|html|9|#document|true"));
+    CHECK(p.expect("[d.body.ownerDocument === d, d.ownerDocument, d.documentElement.parentNode === d, d.body.getRootNode() === d, d.body.isConnected].join()", "true,,true,true,false"));
+    CHECK(p.expect("(() => { const n = d.getElementById('i'); document.body.append(n); const r = [n.ownerDocument === document, d.querySelectorAll('p').length]; n.remove(); return r.join(); })()", "true,1"));
+    CHECK(p.expect("(() => { const c = document.implementation.createHTMLDocument('t<'), b = c.createElement('body'); c.body = b; c.title += 'u'; return c.documentElement.outerHTML + (c.body === b); })()",
+                   "<html><head><title>t&lt;u</title></head><body></body></html>true"));
+    CHECK(p.expect("(() => { const x = parse('<a><b/><b/></a>', 'text/xml'); return [x.documentElement.localName, x.getElementsByTagName('b').length, x.body, x instanceof XMLDocument].join(); })()", "a,2,,true"));
+    CHECK(p.expect("(() => { window.hit = 0; parse('<img src=x onerror=\"hit = 1\"><script>hit = 2</' + 'script>'); return hit; })()", "0"));
+    // One node keeps its document, all others go
+    CHECK(p.expect("(() => { const b = parse('<i>k</i>').body; for (let i = 0; i < 3000; i++) parse('<p>' + i + '</p>'); return b.innerHTML + (b.ownerDocument.body === b); })()", "<i>k</i>true"));
+}
+
 void test_live_collections() {
     Page p("<html><body><ul id=u><li id=a class='x y'>1</li>t<li id=b>2</li></ul><p id=o></p></body></html>");
     p.eval("var $ = s => document.getElementById(s), u = $('u'), o = $('o'), li = (id, c) => { const e = document.createElement('li'); if (id) e.id = id; if (c) e.className = c; return e; };"
@@ -1245,6 +1263,7 @@ void run_jsrt_tests() {
     test_real_time_pacing();
     test_layout_reads();
     test_document_structure();
+    test_documents_without_window();
     test_live_collections();
     test_namespace_lists();
     test_include_fragment();
