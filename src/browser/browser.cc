@@ -1487,33 +1487,56 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (op == "getNetworkState") return std::to_string(mp->network_state);
         if (op == "getVideoWidth") return std::to_string(mp->video_width);
         if (op == "getVideoHeight") return std::to_string(mp->video_height);
+        if (op == "mseAttach") { mp->set_mse_mode(true); return "1"; }
+        if (op == "mseEndOfStream") { mp->mse_end_of_stream(); return "1"; }
+        if (op == "mseSetDuration") {
+            float d = 0.0f;
+            if (parse_float(arg, d)) mp->set_mse_duration(static_cast<double>(d));
+            return "1";
+        }
+        if (op == "mseRemove") {
+            size_t c1 = arg.find(',');
+            if (c1 != std::string_view::npos) {
+                size_t c2 = arg.find(',', c1 + 1);
+                float s = 0.0f, e = 0.0f;
+                std::string_view s_sv = arg.substr(0, c1);
+                std::string_view e_sv = (c2 == std::string_view::npos) ? arg.substr(c1 + 1) : arg.substr(c1 + 1, c2 - c1 - 1);
+                std::string_view m_sv = (c2 == std::string_view::npos) ? std::string_view{} : arg.substr(c2 + 1);
+                if (parse_float(s_sv, s) && parse_float(e_sv, e)) {
+                    return mp->remove_buffered_range(static_cast<double>(s), static_cast<double>(e), m_sv) ? "1" : "0";
+                }
+            }
+            return "0";
+        }
+        if (op == "getBuffered") {
+            const auto ranges = mp->buffered_ranges(arg);
+            std::string out;
+            for (size_t i = 0; i < ranges.size(); ++i) {
+                if (i > 0) out.push_back(';');
+                out += std::to_string(ranges[i].start);
+                out.push_back(',');
+                out += std::to_string(ranges[i].end);
+            }
+            return out;
+        }
         return {};
     });
     _js.set_media_append_handler([this](Node* n, const uint8_t* data, size_t len, std::string_view mime_type) -> bool {
         MediaElementPlayer* mp = ensure_media_player(n);
         if (!mp) return false;
-        bool was_empty = (mp->ready_state == 0);
+        const int prev_ready = mp->ready_state;
         bool ok = mp->append_bytes(data, len, n, mime_type);
         if (ok && _doc) {
             _doc->dirty_layout = true;
             _doc->dirty_paint = true;
-            if (was_empty) {
-                const NodeRef ref(n);
-                _js.dispatch_event(ref, "loadedmetadata");
-                _js.dispatch_event(ref, "canplay");
-            }
+            const NodeRef ref(n);
+            if (prev_ready < 1 && mp->ready_state >= 1) _js.dispatch_event(ref, "loadedmetadata");
+            if (prev_ready < 3 && mp->ready_state >= 3) _js.dispatch_event(ref, "canplay");
         }
         return ok;
     });
     _js.set_audio_decode_handler([](const uint8_t* data, size_t len, uint32_t& rate, uint32_t& ch, std::vector<float>& pcm) -> bool {
-        media::MediaPipeline pipe;
-        if (!pipe.open(data, len)) return false;
-        media::AudioFrame af;
-        if (!pipe.decode_all_audio(af) || !af.valid()) return false;
-        rate = af.sample_rate;
-        ch = af.channels;
-        pcm = std::move(af.samples);
-        return true;
+        return decode_audio_bytes(data, len, rate, ch, pcm);
     });
     _js.set_audio_push_handler([this](const float* pcm, size_t samples, uint32_t rate, uint32_t ch) {
         if (_headless || !pcm || samples == 0) return;

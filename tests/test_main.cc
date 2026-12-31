@@ -9,6 +9,7 @@
 #include "media/live_stream.h"
 #include "media/media.h"
 #include "media/player.h"
+#include "media/web_audio.h"
 #include "net/brotli.h"
 #include "net/http2.h"
 #include "net/quic.h"
@@ -10074,6 +10075,362 @@ void test_golem_iframe_location_and_click() {
           got.rfind("true|", 0) == 0);
 }
 
+static void test_web_audio_dsp_and_mse_streaming() {
+    using namespace brwsr;
+
+    // 1. Direct C++ WebAudioParam timeline automation verification
+    {
+        WebAudioParam p(0.5f, -10.0f, 10.0f);
+        CHECK(std::fabs(p.value_at(0.0) - 0.5f) < 1e-6f);
+        p.set_value_at_time(0.2f, 0.0);
+        p.linear_ramp_to_value_at_time(1.0f, 0.4, 0.0);
+        CHECK(std::fabs(p.value_at(0.0) - 0.2f) < 1e-5f);
+        CHECK(std::fabs(p.value_at(0.2) - 0.6f) < 1e-5f);
+        CHECK(std::fabs(p.value_at(0.4) - 1.0f) < 1e-5f);
+
+        p.exponential_ramp_to_value_at_time(0.01f, 1.4, 0.4);
+        CHECK(std::fabs(p.value_at(0.9) - 0.1f) < 1e-4f);
+
+        p.set_target_at_time(2.0f, 1.4, 0.2);
+        const float expected_tau = 2.0f + (0.01f - 2.0f) * std::exp(-1.0f);
+        CHECK(std::fabs(p.value_at(1.6) - expected_tau) < 1e-4f);
+
+        p.cancel_scheduled_values(0.4);
+        // After cancelling >= 0.4, only SetValue(0.2, 0.0) remains
+        CHECK(std::fabs(p.value_at(0.2) - 0.2f) < 1e-5f);
+        CHECK(std::fabs(p.value_at(1.0) - 0.2f) < 1e-5f);
+    }
+
+    // 2. Build deterministic stereo 16-bit PCM WAV in memory with exact known sample values
+    auto make_wav_s16 = [](uint32_t sr, uint32_t frames, float l_val, float r_val) {
+        std::vector<uint8_t> w;
+        const uint32_t ch = 2;
+        const uint32_t data_sz = frames * ch * 2;
+        const uint32_t riff_sz = 36 + data_sz;
+        auto put4 = [&](const char* s) { w.insert(w.end(), s, s + 4); };
+        auto u16 = [&](uint16_t v) { w.push_back(v & 0xFF); w.push_back((v >> 8) & 0xFF); };
+        auto u32 = [&](uint32_t v) { for (int k = 0; k < 4; ++k) w.push_back((v >> (8 * k)) & 0xFF); };
+        put4("RIFF"); u32(riff_sz); put4("WAVE");
+        put4("fmt "); u32(16); u16(1); u16(ch); u32(sr); u32(sr * ch * 2); u16(ch * 2); u16(16);
+        put4("data"); u32(data_sz);
+        const int16_t ls = static_cast<int16_t>(std::lround(l_val * 32767.0f));
+        const int16_t rs = static_cast<int16_t>(std::lround(r_val * 32767.0f));
+        for (uint32_t i = 0; i < frames; ++i) {
+            u16(static_cast<uint16_t>(ls));
+            u16(static_cast<uint16_t>(rs));
+        }
+        return w;
+    };
+
+    const std::vector<uint8_t> wav_known = make_wav_s16(16000, 1600, 0.5f, -0.25f); // 100ms exact stereo
+    auto bytes_to_js_arr = [](const std::vector<uint8_t>& v) {
+        std::string s = "new Uint8Array([";
+        for (size_t i = 0; i < v.size(); ++i) {
+            if (i) s.push_back(',');
+            s += std::to_string(v[i]);
+        }
+        s += "])";
+        return s;
+    };
+
+    // 3. Full JS Web Audio API test:
+    //    - OfflineAudioContext: Sine 1000Hz -> GainNode (linearRamp 0.1 -> 1.0) -> BiquadFilterNode -> AnalyserNode + destination
+    //    - Verify rendered PCM samples, ramp envelope, Biquad lowpass attenuation, exact FFT peak bin (bin 64 = 1000Hz)
+    //    - Verify decodeAudioData(arrayBuffer) exact channel samples
+    //    - Verify StereoPannerNode, DelayNode, DynamicsCompressorNode, ChannelSplitter/Merger, AudioBufferSourceNode loop
+    //    - Verify live AudioContext state transitions & headless-safe stepping
+    {
+        Browser b(400, 300, true);
+        std::string html =
+            "<!doctype html><html><body><script>"
+            "window.__res = {};"
+            // (a) OfflineAudioContext: 1000Hz sine -> Gain linear ramp -> Lowpass 2000Hz -> Analyser(1024) + dest
+            "(async function() {"
+            "  const sr = 16000, len = 8192;"
+            "  const off = new OfflineAudioContext(2, len, sr);"
+            "  const osc = off.createOscillator();"
+            "  osc.type = 'sine';"
+            "  osc.frequency.value = 1000;"
+            "  let oscEnded = false;"
+            "  osc.onended = () => { oscEnded = true; };"
+            "  const gain = off.createGain();"
+            "  gain.gain.setValueAtTime(0.1, 0.0);"
+            "  gain.gain.linearRampToValueAtTime(1.0, 0.5);"
+            "  const filt = off.createBiquadFilter();"
+            "  filt.type = 'lowpass';"
+            "  filt.frequency.value = 2000;"
+            "  filt.Q.value = 0.707;"
+            "  const fArr = new Float32Array([200, 1000, 6000]);"
+            "  const mArr = new Float32Array(3), pArr = new Float32Array(3);"
+            "  filt.getFrequencyResponse(fArr, mArr, pArr);"
+            "  const an = off.createAnalyser();"
+            "  an.fftSize = 1024;"
+            "  an.smoothingTimeConstant = 0;"
+            "  osc.connect(gain); gain.connect(filt); filt.connect(an); filt.connect(off.destination);"
+            "  osc.start(0); osc.stop(0.5);"
+            "  const buf = await off.startRendering();"
+            "  const ch0 = buf.getChannelData(0), ch1 = buf.getChannelData(1);"
+            "  let rmsEarly = 0, rmsLate = 0, lrDiff = 0;"
+            "  for (let i = 256; i < 768; i++) rmsEarly += ch0[i] * ch0[i];"
+            "  for (let i = 6800; i < 7312; i++) { rmsLate += ch0[i] * ch0[i]; lrDiff += Math.abs(ch0[i] - ch1[i]); }"
+            "  rmsEarly = Math.sqrt(rmsEarly / 512);"
+            "  rmsLate = Math.sqrt(rmsLate / 512);"
+            "  const fBins = new Float32Array(an.frequencyBinCount);"
+            "  const bBins = new Uint8Array(an.frequencyBinCount);"
+            "  const tdF = new Float32Array(an.fftSize);"
+            "  const tdB = new Uint8Array(an.fftSize);"
+            "  an.getFloatFrequencyData(fBins);"
+            "  an.getByteFrequencyData(bBins);"
+            "  an.getFloatTimeDomainData(tdF);"
+            "  an.getByteTimeDomainData(tdB);"
+            "  let peakBin = 0, peakVal = -1e9, noiseAvg = 0;"
+            "  for (let k = 0; k < fBins.length; k++) {"
+            "    if (fBins[k] > peakVal) { peakVal = fBins[k]; peakBin = k; }"
+            "    if (Math.abs(k - 64) > 10) noiseAvg += Math.max(-120, isFinite(fBins[k]) ? fBins[k] : -120);"
+            "  }"
+            "  noiseAvg /= (fBins.length - 21);"
+            "  let tdMax = 0; for (let i = 0; i < tdF.length; i++) tdMax = Math.max(tdMax, Math.abs(tdF[i]));"
+            "  window.__res.off = {"
+            "    ch: buf.numberOfChannels, len: buf.length, sr: buf.sampleRate,"
+            "    rmsEarly, rmsLate, lrDiff, oscEnded,"
+            "    binCount: an.frequencyBinCount, peakBin, peakVal, noiseAvg,"
+            "    bytePeak: bBins[peakBin], tdMax, byteTdSpread: Math.max(...tdB) - Math.min(...tdB),"
+            "    respLow: mArr[0], respHigh: mArr[2]"
+            "  };"
+            // (b) Stopband BiquadFilterNode check: 200Hz lowpass strongly attenuates 1000Hz sine
+            "  const off2 = new OfflineAudioContext(1, 4096, 16000);"
+            "  const o2 = off2.createOscillator(); o2.frequency.value = 1000;"
+            "  const f2 = off2.createBiquadFilter(); f2.type = 'lowpass'; f2.frequency.value = 200; f2.Q.value = 0.707;"
+            "  o2.connect(f2); f2.connect(off2.destination); o2.start(0);"
+            "  const b2 = await off2.startRendering();"
+            "  const d2 = b2.getChannelData(0); let rmsStop = 0;"
+            "  for (let i = 2048; i < 3072; i++) rmsStop += d2[i] * d2[i];"
+            "  window.__res.rmsStop = Math.sqrt(rmsStop / 1024);"
+            // (c) StereoPannerNode (hard left & hard right), DelayNode (16-sample impulse delay),
+            //     DynamicsCompressorNode, ChannelSplitterNode + ChannelMergerNode (L/R swap)
+            "  const off3 = new OfflineAudioContext(2, 512, 16000);"
+            "  const srcBuf = off3.createBuffer(2, 512, 16000);"
+            "  const cL = new Float32Array(512), cR = new Float32Array(512);"
+            "  cL.fill(0.8); cR.fill(-0.4);"
+            "  srcBuf.copyToChannel(cL, 0, 0); srcBuf.copyToChannel(cR, 1, 0);"
+            "  const chk = new Float32Array(4); srcBuf.copyFromChannel(chk, 0, 10);"
+            "  const bs = off3.createBufferSource(); bs.buffer = srcBuf;"
+            "  const sp = off3.createChannelSplitter(2); const mg = off3.createChannelMerger(2);"
+            "  bs.connect(sp); sp.connect(mg, 0, 1); sp.connect(mg, 1, 0); mg.connect(off3.destination);"
+            "  bs.start(0);"
+            "  const swapped = await off3.startRendering();"
+            "  window.__res.swap = { l: swapped.getChannelData(0)[64], r: swapped.getChannelData(1)[64], chk: chk[0] };"
+
+            "  const off4 = new OfflineAudioContext(2, 256, 16000);"
+            "  const imp = off4.createBuffer(1, 256, 16000); imp.getChannelData(0)[0] = 1.0;"
+            "  const bs4 = off4.createBufferSource(); bs4.buffer = imp;"
+            "  const dly = off4.createDelay(0.1); dly.delayTime.value = 16 / 16000;"
+            "  const pan = off4.createStereoPanner(); pan.pan.value = 1.0;"
+            "  bs4.connect(dly); dly.connect(pan); pan.connect(off4.destination); bs4.start(0);"
+            "  const b4 = await off4.startRendering();"
+            "  window.__res.dlyPan = { l0: b4.getChannelData(0)[0], r0: b4.getChannelData(1)[0], l16: b4.getChannelData(0)[16], r16: b4.getChannelData(1)[16] };"
+
+            "  const off5 = new OfflineAudioContext(1, 2048, 16000);"
+            "  const o5 = off5.createOscillator(); o5.frequency.value = 400;"
+            "  const cmp = off5.createDynamicsCompressor();"
+            "  cmp.threshold.value = -24; cmp.ratio.value = 12; cmp.attack.value = 0.002; cmp.release.value = 0.05;"
+            "  o5.connect(cmp); cmp.connect(off5.destination); o5.start(0);"
+            "  const b5 = await off5.startRendering();"
+            "  const d5 = b5.getChannelData(0); let peakComp = 0;"
+            "  for (let i = 1024; i < 2048; i++) peakComp = Math.max(peakComp, Math.abs(d5[i]));"
+            "  window.__res.comp = { reduction: cmp.reduction, peakComp };"
+
+            // (d) decodeAudioData(ArrayBuffer) verifying exact stereo PCM samples
+            "  const wavBytes = " + bytes_to_js_arr(wav_known) + ";"
+            "  const live = new AudioContext({ sampleRate: 48000 });"
+            "  const decoded = await live.decodeAudioData(wavBytes.buffer);"
+            "  window.__res.decoded = {"
+            "    sr: decoded.sampleRate, ch: decoded.numberOfChannels, len: decoded.length,"
+            "    sL: decoded.getChannelData(0)[100], sR: decoded.getChannelData(1)[100]"
+            "  };"
+            // (e) Live AudioContext state transitions + stepping
+            "  const liveOsc = live.createOscillator(); liveOsc.frequency.value = 440;"
+            "  liveOsc.connect(live.destination); liveOsc.start(0); liveOsc.stop(0.03);"
+            "  window.__res.liveState0 = live.state;"
+            "  window.__liveCtx = live;"
+            "  window.__res.done = true;"
+            "})();"
+            "</script></body></html>";
+
+        b.load_html(html, Url::parse("https://example.com/webaudio"));
+        b.js_engine().tick_timers(50.0);
+
+        std::string s;
+        CHECK(b.js_engine().eval("String(window.__res.done)", &s) && s == "true");
+        CHECK(b.js_engine().eval("window.__res.off.ch + ',' + window.__res.off.len + ',' + window.__res.off.sr + ',' + window.__res.off.oscEnded", &s) &&
+              s == "2,8192,16000,true");
+        // Ramp verified: late RMS >> early RMS (gain ramped from 0.1 to 1.0), stereo upmix identical
+        CHECK(b.js_engine().eval("String(window.__res.off.rmsEarly > 0.04 && window.__res.off.rmsEarly < 0.25 && window.__res.off.rmsLate > 0.55 && window.__res.off.lrDiff < 1e-4)", &s) &&
+              s == "true");
+        // AnalyserNode radix-2 FFT peak bin must be exact bin 64 (1000 Hz @ 16 kHz, fftSize 1024)
+        CHECK(b.js_engine().eval("window.__res.off.binCount + ',' + window.__res.off.peakBin", &s) &&
+              s == "512,64");
+        CHECK(b.js_engine().eval("String(window.__res.off.peakVal > -20 && (window.__res.off.peakVal - window.__res.off.noiseAvg) > 25 && window.__res.off.bytePeak > 180 && window.__res.off.tdMax > 0.5 && window.__res.off.byteTdSpread > 100)", &s) &&
+              s == "true");
+        // Biquad lowpass frequency response & stopband attenuation
+        CHECK(b.js_engine().eval("String(window.__res.off.respLow > 0.9 && window.__res.off.respHigh < 0.2 && window.__res.rmsStop < 0.08)", &s) &&
+              s == "true");
+        // ChannelSplitter + ChannelMerger swap + copyToChannel/copyFromChannel
+        CHECK(b.js_engine().eval("String(Math.abs(window.__res.swap.l - (-0.4)) < 1e-4 && Math.abs(window.__res.swap.r - 0.8) < 1e-4 && Math.abs(window.__res.swap.chk - 0.8) < 1e-4)", &s) &&
+              s == "true");
+        // DelayNode (16-sample delay) + StereoPannerNode (pan = +1 hard right)
+        CHECK(b.js_engine().eval("String(Math.abs(window.__res.dlyPan.l0) < 1e-5 && Math.abs(window.__res.dlyPan.r0) < 1e-5 && Math.abs(window.__res.dlyPan.l16) < 1e-5 && Math.abs(window.__res.dlyPan.r16 - 1.0) < 1e-4)", &s) &&
+              s == "true");
+        // DynamicsCompressorNode reduces 0 dBFS sine significantly
+        CHECK(b.js_engine().eval("String(window.__res.comp.reduction < -3.0 && window.__res.comp.peakComp < 0.7)", &s) &&
+              s == "true");
+        // decodeAudioData(ArrayBuffer) decoded exact stereo PCM values (+0.5, -0.25)
+        CHECK(b.js_engine().eval("window.__res.decoded.sr + ',' + window.__res.decoded.ch + ',' + window.__res.decoded.len", &s) &&
+              s == "16000,2,1600");
+        CHECK(b.js_engine().eval("String(Math.abs(window.__res.decoded.sL - 0.5) < 1e-3 && Math.abs(window.__res.decoded.sR - (-0.25)) < 1e-3)", &s) &&
+              s == "true");
+        // Live AudioContext advanced currentTime across tick_timers(50ms) and supports suspend/resume/close
+        CHECK(b.js_engine().eval("String(window.__liveCtx.currentTime > 0.03 && window.__liveCtx.state === 'running')", &s) &&
+              s == "true");
+        CHECK(b.js_engine().eval("window.__liveCtx.suspend(); window.__liveCtx.state", &s) && s == "suspended");
+        CHECK(b.js_engine().eval("window.__liveCtx.resume(); window.__liveCtx.state", &s) && s == "running");
+        CHECK(b.js_engine().eval("window.__liveCtx.close(); window.__liveCtx.state", &s) && s == "closed");
+    }
+
+    // 4. Real MediaSource Extensions (MSE) streaming test:
+    //    - isTypeSupported accuracy
+    //    - URL.createObjectURL(ms) -> <audio>.src binding -> sourceopen
+    //    - Incremental chunked appendBuffer() (2x 100ms WAV chunks) without waiting for endOfStream()
+    //    - Verify updatestart -> update -> updateend, real buffered TimeRanges, readyState & decoded audio frames
+    //    - Verify SourceBuffer.remove(start, end) creates real disjoint TimeRanges
+    //    - Verify playback waits before endOfStream(), then finishes & fires 'ended' after endOfStream()
+    {
+        const std::vector<uint8_t> chunk1 = make_wav_s16(16000, 1600, 0.25f, 0.25f); // 0.10s
+        const std::vector<uint8_t> chunk2 = make_wav_s16(16000, 1600, -0.25f, -0.25f); // +0.10s -> 0.20s
+
+        Browser b(400, 300, true);
+        std::string html =
+            "<!doctype html><html><body><audio id='aud'></audio><script>"
+            "window.__mseEv = [];"
+            "window.__sup = ["
+            "  MediaSource.isTypeSupported('video/mp4; codecs=\"avc1.42E01E\"'),"
+            "  MediaSource.isTypeSupported('audio/mp4; codecs=\"mp4a.40.2\"'),"
+            "  MediaSource.isTypeSupported('audio/webm; codecs=\"opus\"'),"
+            "  MediaSource.isTypeSupported('audio/wav'),"
+            "  MediaSource.isTypeSupported('audio/mpeg'),"
+            "  MediaSource.isTypeSupported('audio/flac'),"
+            "  MediaSource.isTypeSupported('video/mp4; codecs=\"bogus99\"'),"
+            "  MediaSource.isTypeSupported('text/plain')"
+            "].join(',');"
+            "const aud = document.getElementById('aud');"
+            "aud.addEventListener('ended', () => window.__mseEv.push('audio:ended'));"
+            "const ms = new MediaSource();"
+            "window.__ms = ms; window.__aud = aud;"
+            "const c1 = " + bytes_to_js_arr(chunk1) + ";"
+            "const c2 = " + bytes_to_js_arr(chunk2) + ";"
+            "ms.addEventListener('sourceopen', () => {"
+            "  window.__mseEv.push('ms:sourceopen:' + ms.readyState);"
+            "  const sb = ms.addSourceBuffer('audio/wav');"
+            "  window.__sb = sb;"
+            "  sb.addEventListener('updatestart', () => window.__mseEv.push('sb:updatestart'));"
+            "  sb.addEventListener('update', () => window.__mseEv.push('sb:update'));"
+            "  sb.addEventListener('updateend', () => window.__mseEv.push('sb:updateend'));"
+            "  sb.appendBuffer(c1.buffer);"
+            "  window.__after1 = aud.readyState + '|' + sb.buffered.length + '|' + Math.round(sb.buffered.start(0)*1000) + '-' + Math.round(sb.buffered.end(0)*1000);"
+            "  sb.appendBuffer(c2.buffer);"
+            "  window.__after2 = aud.readyState + '|' + sb.buffered.length + '|' + Math.round(sb.buffered.start(0)*1000) + '-' + Math.round(sb.buffered.end(0)*1000);"
+            "});"
+            "ms.addEventListener('sourceended', () => window.__mseEv.push('ms:sourceended:' + ms.readyState));"
+            "aud.src = URL.createObjectURL(ms);"
+            "</script></body></html>";
+
+        b.load_html(html, Url::parse("https://example.com/mse"));
+        b.js_engine().tick_timers(10.0);
+
+        std::string s;
+        CHECK(b.js_engine().eval("window.__sup", &s) &&
+              s == "true,true,true,true,true,true,false,false");
+        CHECK(b.js_engine().eval("window.__after1", &s) && s == "4|1|0-100");
+        CHECK(b.js_engine().eval("window.__after2", &s) && s == "4|1|0-200");
+        CHECK(b.js_engine().eval("window.__mseEv.join(',')", &s) &&
+              s == "ms:sourceopen:open,sb:updatestart,sb:update,sb:updateend,sb:updatestart,sb:update,sb:updateend");
+
+        // Verify <audio> element itself reflects real buffered TimeRanges and duration without waiting for endOfStream()!
+        CHECK(b.js_engine().eval("window.__aud.readyState + '|' + Math.round(window.__aud.duration*1000) + '|' + window.__aud.buffered.length + '|' + Math.round(window.__aud.buffered.end(0)*1000)", &s) &&
+              s == "4|200|1|200");
+
+        // Test SourceBuffer.remove(0.05, 0.12) creates 2 disjoint TimeRanges [0..50ms] and [120..200ms]
+        CHECK(b.js_engine().eval(
+            "window.__sb.remove(0.05, 0.12);"
+            "window.__sb.buffered.length + ':' + Math.round(window.__sb.buffered.start(0)*1000) + '-' + Math.round(window.__sb.buffered.end(0)*1000) + ',' +"
+            "Math.round(window.__sb.buffered.start(1)*1000) + '-' + Math.round(window.__sb.buffered.end(1)*1000)", &s) &&
+              s == "2:0-50,120-200");
+
+        // Start playback while MSE stream is STILL open: ticking 300ms (> 200ms duration) must NOT prematurely fire 'ended'
+        CHECK(b.js_engine().eval("window.__aud.play(); 'ok'", &s) && s == "ok");
+        for (int i = 0; i < 6; ++i) b.tick_frame(false, 0.05f);
+        CHECK(b.js_engine().eval("String(window.__aud.ended) + ',' + Math.round(window.__aud.currentTime*1000)", &s) &&
+              s == "false,200");
+
+        // Now call mediaSource.endOfStream(): sets readyState='ended', fires 'sourceended', and next tick fires 'ended' on <audio>!
+        CHECK(b.js_engine().eval("window.__ms.endOfStream(); window.__ms.readyState", &s) && s == "ended");
+        b.tick_frame(false, 0.05f);
+        CHECK(b.js_engine().eval("String(window.__aud.ended)", &s) && s == "true");
+        CHECK(b.js_engine().eval("window.__mseEv.includes('ms:sourceended:ended') && window.__mseEv.includes('audio:ended')", &s) &&
+              s == "true");
+    }
+
+    // 5. Incremental fMP4 (ftyp+moov init segment -> moof+mdat AAC media segment) in MediaElementPlayer
+    {
+        media::AacAudioEncoder aenc;
+        media::AudioEncoderConfig acfg{};
+        acfg.sample_rate = 48000;
+        acfg.channels = 2;
+        acfg.bitrate_kbps = 128;
+        CHECK(aenc.open(acfg));
+
+        std::vector<float> pcm(media::AacAudioEncoder::kFrameSamples * 2u, 0.0f);
+        for (uint32_t i = 0; i < media::AacAudioEncoder::kFrameSamples; ++i) {
+            float v = 0.4f * std::sin(2.0f * 3.14159265f * 440.0f * static_cast<float>(i) / 48000.0f);
+            pcm[i * 2] = pcm[i * 2 + 1] = v;
+        }
+        const int64_t frame_dur_us = static_cast<int64_t>(
+            (static_cast<uint64_t>(media::AacAudioEncoder::kFrameSamples) * 1000000ULL) / 48000ULL);
+        media::Packet pkt1, pkt2;
+        CHECK(aenc.encode(pcm.data(), media::AacAudioEncoder::kFrameSamples, 0, pkt1, false));
+        CHECK(aenc.encode(pcm.data(), media::AacAudioEncoder::kFrameSamples, frame_dur_us, pkt2, false));
+
+        media::Mp4Muxer mux;
+        const uint32_t atrack = mux.add_audio_track(media::CodecId::Aac,
+                                                    aenc.config().sample_rate,
+                                                    aenc.config().channels,
+                                                    aenc.extradata(),
+                                                    media::AacAudioEncoder::kFrameSamples);
+        std::vector<uint8_t> init_seg;
+        mux.write_init_to(init_seg);
+        CHECK(!init_seg.empty());
+
+        std::vector<uint8_t> media_seg;
+        CHECK(mux.add_sample(atrack, pkt1.data.data(), pkt1.data.size(), 0, 0, frame_dur_us, true));
+        CHECK(mux.add_sample(atrack, pkt2.data.data(), pkt2.data.size(), frame_dur_us, frame_dur_us, frame_dur_us, true));
+        CHECK(mux.flush_fragment_to(media_seg) && !media_seg.empty());
+
+        MediaElementPlayer player;
+        player.set_mse_mode(true);
+        // Append init segment alone -> HAVE_METADATA (ready_state >= 1)
+        CHECK(player.append_bytes(init_seg.data(), init_seg.size(), nullptr, "audio/mp4; codecs=\"mp4a.40.2\""));
+        CHECK(player.ready_state >= 1);
+        // Append moof+mdat media segment -> decodes AAC frames immediately, ready_state == 4, buffered > 0!
+        CHECK(player.append_bytes(media_seg.data(), media_seg.size(), nullptr, "audio/mp4; codecs=\"mp4a.40.2\""));
+        CHECK(player.ready_state == 4);
+        CHECK(player.decoded_audio_frames() > 0u);
+        auto brs = player.buffered_ranges("audio/mp4");
+        CHECK(brs.size() == 1u && brs[0].end > 0.01);
+        player.mse_end_of_stream();
+        CHECK(player.is_mse_eos());
+    }
+}
+
 int main() {
     run_jsrt_tests();
     run_life_tests();
@@ -10143,6 +10500,7 @@ int main() {
     test_wave3_live_http_audio_streaming();
     test_phase2_js_hooks_streams_webgl2_apis();
     test_golem_iframe_location_and_click();
+    test_web_audio_dsp_and_mse_streaming();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

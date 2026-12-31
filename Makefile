@@ -56,6 +56,7 @@ CORE_SRC := \
 	src/gfx/gl_renderer.cc \
 	src/media/player.cc \
 	src/media/live_stream.cc \
+	src/media/web_audio.cc \
 	src/browser/browser.cc
 
 EXTRA_CXXFLAGS ?=

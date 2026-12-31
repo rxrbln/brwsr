@@ -1818,6 +1818,321 @@ struct MediaElementPlayer::LiveStreamState {
     bool                    had_error = false;
 };
 
+struct MediaElementPlayer::MseRawAudioState {
+    LiveAudioStreamDecoder decoder;
+    bool initialized = false;
+};
+
+bool decode_audio_bytes(const uint8_t* data, size_t len,
+                        uint32_t& out_rate, uint32_t& out_channels,
+                        std::vector<float>& out_pcm) {
+    out_rate = 0;
+    out_channels = 0;
+    out_pcm.clear();
+    if (!data || len == 0) return false;
+
+    // 1. Container + codec pipeline (WAV, FLAC, Opus, AAC, MP4, WebM, Ogg)
+    {
+        media::MediaPipeline pipe;
+        if (pipe.open(data, len)) {
+            media::AudioFrame af;
+            if (pipe.decode_all_audio(af) && af.valid()) {
+                out_rate = af.sample_rate;
+                out_channels = af.channels;
+                out_pcm = std::move(af.samples);
+                return true;
+            }
+        }
+    }
+
+    // 2. Fallback: raw streaming audio decoders (MP3, ADTS AAC, streaming Ogg/FLAC/WAV)
+    {
+        LiveAudioStreamDecoder dec;
+        dec.reset({});
+        std::vector<float> pcm;
+        dec.push(data, len, {}, pcm);
+        if (!pcm.empty()) {
+            out_rate = kLiveOutRate;
+            out_channels = kLiveOutChannels;
+            out_pcm = std::move(pcm);
+            return true;
+        }
+    }
+    return false;
+}
+
+namespace {
+
+std::string ascii_lower_str(std::string_view s) {
+    std::string out(s.size(), '\0');
+    for (size_t i = 0; i < s.size(); ++i) {
+        char c = s[i];
+        out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+    }
+    return out;
+}
+
+std::string_view trim_sv(std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);
+    return s;
+}
+
+bool is_supported_mse_codec(std::string_view codec) {
+    codec = trim_sv(codec);
+    if (codec.empty()) return false;
+    auto starts = [&](std::string_view pre) {
+        return codec.size() >= pre.size() && codec.compare(0, pre.size(), pre) == 0;
+    };
+    return starts("avc1") || starts("avc3") || codec == "h264" ||
+           codec == "vp8" || codec == "vp9" || starts("vp09") ||
+           starts("av01") || codec == "mjpeg" ||
+           starts("mp4a") || codec == "aac" ||
+           codec == "opus" || codec == "flac" ||
+           codec == "mp3" || codec == "pcm" || codec == "1";
+}
+
+// Smart append helper: handles sequential/chunked WAV seamlessly while preserving
+// exact byte-level concatenation for fMP4 (ftyp/moov/moof/mdat), WebM, Ogg, FLAC, MP3, ADTS AAC.
+void append_media_bytes_smart(std::vector<uint8_t>& buf, const uint8_t* data, size_t len) {
+    if (!data || len == 0) return;
+    if (buf.size() >= 44 && std::memcmp(buf.data(), "RIFF", 4) == 0 &&
+        std::memcmp(buf.data() + 8, "WAVE", 4) == 0) {
+        // Locate "data" chunk header in existing WAV buffer
+        size_t p = 12;
+        size_t data_hdr = 0;
+        bool found_data = false;
+        while (p + 8 <= buf.size()) {
+            uint32_t csz = abi::rd_le32(buf.data() + p + 4);
+            if (std::memcmp(buf.data() + p, "data", 4) == 0) {
+                data_hdr = p;
+                found_data = true;
+                break;
+            }
+            size_t next = p + 8 + static_cast<size_t>(csz) + (csz & 1u);
+            if (next <= p || next > buf.size()) break;
+            p = next;
+        }
+        if (found_data) {
+            const uint8_t* payload = data;
+            size_t payload_len = len;
+            // If incoming segment is itself a standalone WAV, extract its "data" payload
+            if (len >= 44 && std::memcmp(data, "RIFF", 4) == 0 && std::memcmp(data + 8, "WAVE", 4) == 0) {
+                size_t q = 12;
+                while (q + 8 <= len) {
+                    uint32_t csz = abi::rd_le32(data + q + 4);
+                    size_t body = q + 8;
+                    if (body > len) break;
+                    size_t avail = std::min<size_t>(csz, len - body);
+                    if (std::memcmp(data + q, "data", 4) == 0) {
+                        payload = data + body;
+                        payload_len = avail;
+                        break;
+                    }
+                    q = body + avail + (avail & 1u);
+                }
+            }
+            buf.insert(buf.end(), payload, payload + payload_len);
+            const uint32_t riff_sz = static_cast<uint32_t>(std::min<size_t>(buf.size() - 8, 0xFFFFFFFFu));
+            const uint32_t data_sz = static_cast<uint32_t>(std::min<size_t>(buf.size() - (data_hdr + 8), 0xFFFFFFFFu));
+            abi::wr_le32(buf.data() + 4, riff_sz);
+            abi::wr_le32(buf.data() + data_hdr + 4, data_sz);
+            return;
+        }
+    }
+    buf.insert(buf.end(), data, data + len);
+}
+
+} // namespace
+
+bool MseRegistry::is_type_supported(std::string_view mime) {
+    std::string low = ascii_lower_str(trim_sv(mime));
+    if (low.empty()) return false;
+    size_t semi = low.find(';');
+    std::string_view base = trim_sv(semi == std::string::npos ? std::string_view(low) : std::string_view(low).substr(0, semi));
+    const bool ok_base =
+        base == "video/mp4" || base == "audio/mp4" ||
+        base == "video/webm" || base == "audio/webm" ||
+        base == "audio/wav" || base == "audio/wave" || base == "audio/x-wav" ||
+        base == "audio/mpeg" || base == "audio/mp3" ||
+        base == "audio/aac" || base == "audio/aacp" ||
+        base == "audio/flac" || base == "audio/x-flac" ||
+        base == "audio/ogg" || base == "video/ogg" ||
+        base == "video/x-mjpeg";
+    if (!ok_base) return false;
+    if (semi == std::string::npos) return true;
+
+    std::string_view params = std::string_view(low).substr(semi + 1);
+    size_t cpos = params.find("codecs=");
+    if (cpos == std::string_view::npos) return true;
+    std::string_view cval = trim_sv(params.substr(cpos + 7));
+    if (!cval.empty() && (cval.front() == '"' || cval.front() == '\'')) {
+        char q = cval.front();
+        cval.remove_prefix(1);
+        size_t endq = cval.find(q);
+        if (endq != std::string_view::npos) cval = cval.substr(0, endq);
+    } else {
+        size_t endp = cval.find(';');
+        if (endp != std::string_view::npos) cval = cval.substr(0, endp);
+    }
+    if (cval.empty()) return false;
+    size_t pos = 0;
+    int count = 0;
+    while (pos < cval.size()) {
+        size_t comma = cval.find(',', pos);
+        std::string_view tok = (comma == std::string_view::npos) ? cval.substr(pos) : cval.substr(pos, comma - pos);
+        if (!is_supported_mse_codec(tok)) return false;
+        ++count;
+        if (comma == std::string_view::npos) break;
+        pos = comma + 1;
+    }
+    return count > 0;
+}
+
+void MseRegistry::merge_range(std::vector<TimeRange>& ranges, double start, double end) {
+    if (!std::isfinite(start) || !std::isfinite(end)) return;
+    start = std::max(0.0, start);
+    if (end <= start + 1.0e-6) return;
+    ranges.push_back(TimeRange{start, end});
+    std::sort(ranges.begin(), ranges.end(), [](const TimeRange& a, const TimeRange& b) {
+        return a.start < b.start;
+    });
+    std::vector<TimeRange> merged;
+    merged.reserve(ranges.size());
+    constexpr double kContiguousEps = 0.025; // merge adjacent 20ms packet boundaries cleanly
+    for (const auto& r : ranges) {
+        if (merged.empty() || r.start > merged.back().end + kContiguousEps) {
+            merged.push_back(r);
+        } else {
+            if (r.end > merged.back().end) merged.back().end = r.end;
+        }
+    }
+    ranges = std::move(merged);
+}
+
+void MseRegistry::erase_range(std::vector<TimeRange>& ranges, double start, double end) {
+    if (!std::isfinite(start) || !std::isfinite(end)) return;
+    start = std::max(0.0, start);
+    if (end <= start + 1.0e-6) return;
+    std::vector<TimeRange> out;
+    out.reserve(ranges.size() + 1);
+    for (const auto& r : ranges) {
+        if (r.end <= start + 1.0e-6 || r.start >= end - 1.0e-6) {
+            out.push_back(r);
+        } else {
+            if (r.start < start - 1.0e-6) out.push_back(TimeRange{r.start, start});
+            if (r.end > end + 1.0e-6) out.push_back(TimeRange{end, r.end});
+        }
+    }
+    ranges = std::move(out);
+}
+
+uint32_t MseRegistry::create_media_source() {
+    MediaSourceEntry e;
+    e.id = _next_ms_id++;
+    _sources.push_back(std::move(e));
+    return _sources.back().id;
+}
+
+void MseRegistry::register_blob_url(const std::string& url, uint32_t ms_id) {
+    if (url.empty() || ms_id == 0) return;
+    if (auto* ms = find_media_source(ms_id)) ms->blob_url = url;
+    for (auto& kv : _blob_urls) {
+        if (kv.first == url) { kv.second = ms_id; return; }
+    }
+    _blob_urls.push_back({url, ms_id});
+}
+
+void MseRegistry::revoke_blob_url(std::string_view url) {
+    _blob_urls.erase(
+        std::remove_if(_blob_urls.begin(), _blob_urls.end(),
+                       [url](const auto& kv) { return kv.first == url; }),
+        _blob_urls.end());
+}
+
+uint32_t MseRegistry::lookup_blob_url(std::string_view url) const {
+    for (const auto& kv : _blob_urls) {
+        if (kv.first == url) return kv.second;
+    }
+    return 0;
+}
+
+MseRegistry::MediaSourceEntry* MseRegistry::find_media_source(uint32_t ms_id) {
+    for (auto& s : _sources) {
+        if (s.id == ms_id) return &s;
+    }
+    return nullptr;
+}
+
+const MseRegistry::MediaSourceEntry* MseRegistry::find_media_source(uint32_t ms_id) const {
+    for (const auto& s : _sources) {
+        if (s.id == ms_id) return &s;
+    }
+    return nullptr;
+}
+
+MseRegistry::SourceBufferEntry* MseRegistry::find_source_buffer(uint32_t ms_id, uint32_t sb_id) {
+    auto* ms = find_media_source(ms_id);
+    if (!ms) return nullptr;
+    for (auto& sb : ms->source_buffers) {
+        if (sb.id == sb_id) return &sb;
+    }
+    return nullptr;
+}
+
+const MseRegistry::SourceBufferEntry* MseRegistry::find_source_buffer(uint32_t ms_id, uint32_t sb_id) const {
+    const auto* ms = find_media_source(ms_id);
+    if (!ms) return nullptr;
+    for (const auto& sb : ms->source_buffers) {
+        if (sb.id == sb_id) return &sb;
+    }
+    return nullptr;
+}
+
+uint32_t MseRegistry::add_source_buffer(uint32_t ms_id, std::string_view mime) {
+    auto* ms = find_media_source(ms_id);
+    if (!ms) return 0;
+    SourceBufferEntry sb;
+    sb.id = _next_sb_id++;
+    sb.mime_type = std::string(mime);
+    ms->source_buffers.push_back(std::move(sb));
+    return ms->source_buffers.back().id;
+}
+
+bool MseRegistry::remove_source_buffer(uint32_t ms_id, uint32_t sb_id) {
+    auto* ms = find_media_source(ms_id);
+    if (!ms) return false;
+    auto it = std::find_if(ms->source_buffers.begin(), ms->source_buffers.end(),
+                           [sb_id](const SourceBufferEntry& sb) { return sb.id == sb_id; });
+    if (it == ms->source_buffers.end()) return false;
+    ms->source_buffers.erase(it);
+    return true;
+}
+
+bool MseRegistry::attach_node(uint32_t ms_id, Node* node) {
+    auto* ms = find_media_source(ms_id);
+    if (!ms || !node) return false;
+    ms->attached_node = node;
+    ms->ready_state = "open";
+    ms->eos = false;
+    return true;
+}
+
+void MseRegistry::detach_node(const Node* node) {
+    if (!node) return;
+    for (auto& ms : _sources) {
+        if (ms.attached_node == node) {
+            ms.attached_node = nullptr;
+            ms.ready_state = "closed";
+        }
+    }
+}
+
+void MseRegistry::clear() {
+    _sources.clear();
+    _blob_urls.clear();
+}
+
 MediaElementPlayer::MediaElementPlayer()
     : _audio_async(std::make_shared<AsyncAudioState>()),
       _video_async(std::make_shared<AsyncVideoState>()) {}
@@ -2249,6 +2564,12 @@ void MediaElementPlayer::clear() {
     _video_pipe_size = 0;
     _video_eof = false;
     _video_buf_dirty = false;
+    _mse_mode = false;
+    _mse_eos = false;
+    _audio_buffered.clear();
+    _video_buffered.clear();
+    _muxed_buffered.clear();
+    _mse_raw_audio.reset();
     current_time = 0.0;
     duration = 0.0;
     ready_state = 0;
@@ -2283,6 +2604,7 @@ bool MediaElementPlayer::probe_metadata(const std::vector<uint8_t>& buf, bool wa
 
 bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* target_node, std::string_view mime_hint) {
     if (!data || len == 0) return false;
+    _mse_mode = true;
     const bool is_audio_mime = (mime_hint.find("audio/") != std::string_view::npos);
     const bool is_video_mime = (mime_hint.find("video/") != std::string_view::npos);
     const double saved_t = current_time;
@@ -2290,13 +2612,41 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
     const auto vprof = active_memory_profile();
     const size_t init_vframes = std::max<size_t>(2u, vprof.video_window_frames);
     bool ok = false;
+    bool decoded_media = false;
+
+    auto decode_raw_audio_fallback = [&]() -> bool {
+        if (!_mse_raw_audio) _mse_raw_audio = std::make_unique<MseRawAudioState>();
+        if (!_mse_raw_audio->initialized) {
+            _mse_raw_audio->decoder.reset(mime_hint);
+            _mse_raw_audio->initialized = true;
+        }
+        std::vector<float> pcm;
+        const size_t prev_frames = _audio_decoded_total_frames;
+        const size_t got_frames = _mse_raw_audio->decoder.push(data, len, mime_hint, pcm);
+        if (got_frames > 0 && !pcm.empty()) {
+            for (float s : pcm) _audio_pcm.push_back(s);
+            _audio_decoded_total_frames += got_frames;
+            _audio_decoded_end_us = static_cast<int64_t>(
+                static_cast<double>(_audio_decoded_total_frames) * 1.0e6 / static_cast<double>(std::max<uint32_t>(1u, _audio_rate)));
+            _audio_has_track = true;
+            const double start_s = static_cast<double>(prev_frames) / static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
+            const double end_s = static_cast<double>(_audio_decoded_total_frames) / static_cast<double>(std::max<uint32_t>(1u, _audio_rate));
+            if (end_s > duration) duration = end_s;
+            MseRegistry::merge_range(is_audio_mime && !is_video_mime ? _audio_buffered : _muxed_buffered, start_s, end_s);
+            decoded_media = true;
+            return true;
+        }
+        return false;
+    };
 
     if (is_audio_mime && !is_video_mime) {
         // Synchronize with any in-flight background audio worker before mutating _audio_raw,
         // WITHOUT clearing _audio_pcm or re-decoding from byte 0!
         wait_audio_worker();
         harvest_audio_worker();
-        _audio_raw.insert(_audio_raw.end(), data, data + len);
+        const double prev_end = _audio_buffered.empty() ? 0.0 : _audio_buffered.back().end;
+        const size_t prev_decoded = _audio_decoded_total_frames;
+        append_media_bytes_smart(_audio_raw, data, len);
         _audio_pipe.reset();
         _audio_pipe_data = nullptr;
         _audio_pipe_size = 0;
@@ -2305,16 +2655,37 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
 
         const size_t end_frame = _audio_base_frame + buffered_audio_frames();
         const size_t ahead = (end_frame > _audio_cursor_frame) ? (end_frame - _audio_cursor_frame) : 0;
+        bool probed = false;
+        size_t got = 0;
         if (ahead < apol.eager_frames) {
-            size_t got = step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs);
-            ok = (got > 0) || probe_metadata(_audio_raw, false) || (ready_state > 0);
+            got = step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs);
+        }
+        probed = probe_metadata(_audio_raw, false);
+        if (got > 0 || _audio_decoded_total_frames > prev_decoded) {
+            decoded_media = true;
+            ok = true;
+            double new_end = std::max(duration,
+                static_cast<double>(_audio_decoded_total_frames) / static_cast<double>(std::max<uint32_t>(1u, _audio_rate)));
+            if (new_end > prev_end + 1.0e-6) {
+                MseRegistry::merge_range(_audio_buffered, prev_end, new_end);
+            }
+        } else if (probed) {
+            ok = true;
+            if (duration > prev_end + 1.0e-6) {
+                MseRegistry::merge_range(_audio_buffered, prev_end, duration);
+                decoded_media = true;
+            }
+        } else if (decode_raw_audio_fallback()) {
+            ok = true;
         } else {
-            ok = probe_metadata(_audio_raw, false) || (ready_state > 0);
+            ok = (ready_state > 0);
         }
     } else if (is_video_mime && !is_audio_mime) {
         wait_video_worker();
         harvest_video_worker();
-        _video_raw.insert(_video_raw.end(), data, data + len);
+        const double prev_end = _video_buffered.empty() ? 0.0 : _video_buffered.back().end;
+        const size_t prev_vframes = _video_frames.size();
+        append_media_bytes_smart(_video_raw, data, len);
         _video_pipe.reset();
         _video_pipe_data = nullptr;
         _video_pipe_size = 0;
@@ -2326,12 +2697,23 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
             _video_buf_dirty = true;
             ok = probe_metadata(_video_raw, true) || (ready_state > 0);
         }
+        if (_video_frames.size() > prev_vframes || duration > prev_end + 1.0e-6) {
+            decoded_media = true;
+            double new_end = duration;
+            if (!_video_frames.empty()) new_end = std::max(new_end, _video_frames.back().pts_sec + 0.033);
+            if (new_end > prev_end + 1.0e-6) {
+                MseRegistry::merge_range(_video_buffered, prev_end, new_end);
+            }
+        }
     } else {
         wait_audio_worker();
         harvest_audio_worker();
         wait_video_worker();
         harvest_video_worker();
-        _raw.insert(_raw.end(), data, data + len);
+        const double prev_end = _muxed_buffered.empty() ? 0.0 : _muxed_buffered.back().end;
+        const size_t prev_decoded = _audio_decoded_total_frames;
+        const size_t prev_vframes = _video_frames.size();
+        append_media_bytes_smart(_raw, data, len);
         _audio_pipe.reset();
         _audio_pipe_data = nullptr;
         _audio_pipe_size = 0;
@@ -2354,6 +2736,20 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
         if (ahead < apol.eager_frames) {
             if (step_audio_sync(apol.eager_frames, kEagerAudioDecodeMs) > 0) ok = true;
         }
+        if (_video_frames.size() > prev_vframes || _audio_decoded_total_frames > prev_decoded || duration > prev_end + 1.0e-6) {
+            decoded_media = true;
+            double new_end = duration;
+            if (_audio_decoded_total_frames > 0) {
+                new_end = std::max(new_end, static_cast<double>(_audio_decoded_total_frames) /
+                                                static_cast<double>(std::max<uint32_t>(1u, _audio_rate)));
+            }
+            if (!_video_frames.empty()) new_end = std::max(new_end, _video_frames.back().pts_sec + 0.033);
+            if (new_end > prev_end + 1.0e-6) {
+                MseRegistry::merge_range(_muxed_buffered, prev_end, new_end);
+            }
+        } else if (!ok && decode_raw_audio_fallback()) {
+            ok = true;
+        }
         ok = ok || (ready_state > 0);
     }
 
@@ -2362,13 +2758,130 @@ bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* tar
         return false;
     }
 
-    ready_state = 4;   // HAVE_ENOUGH_DATA
-    network_state = 1; // NETWORK_IDLE
+    if (decoded_media || buffered_audio_frames() > 0 || !_video_frames.empty()) {
+        ready_state = 4;   // HAVE_ENOUGH_DATA
+    } else if (ready_state < 1) {
+        ready_state = 1;   // HAVE_METADATA (e.g., fMP4 init segment moov before first moof)
+    }
+    network_state = _mse_eos ? 1 : 2; // NETWORK_IDLE at EOS, NETWORK_LOADING while streaming
     if (duration > 0.0) current_time = std::min(saved_t, duration);
     _audio_cursor_frame = static_cast<size_t>(current_time * static_cast<double>(_audio_rate));
     present_video_frame(current_time, target_node);
     sync_node_ui(target_node);
     return true;
+}
+
+bool MediaElementPlayer::remove_buffered_range(double start_sec, double end_sec, std::string_view mime_hint) {
+    if (!std::isfinite(start_sec) || !std::isfinite(end_sec) || end_sec <= start_sec) return false;
+    const bool is_audio_mime = (mime_hint.find("audio/") != std::string_view::npos);
+    const bool is_video_mime = (mime_hint.find("video/") != std::string_view::npos);
+
+    if (is_audio_mime && !is_video_mime) {
+        MseRegistry::erase_range(_audio_buffered, start_sec, end_sec);
+    } else if (is_video_mime && !is_audio_mime) {
+        MseRegistry::erase_range(_video_buffered, start_sec, end_sec);
+    } else {
+        MseRegistry::erase_range(_muxed_buffered, start_sec, end_sec);
+        MseRegistry::erase_range(_audio_buffered, start_sec, end_sec);
+        MseRegistry::erase_range(_video_buffered, start_sec, end_sec);
+    }
+
+    // Evict decoded video frames inside [start_sec, end_sec)
+    if (!is_audio_mime || is_video_mime) {
+        wait_video_worker();
+        std::deque<DecodedVideo> kept;
+        size_t kept_bytes = 0;
+        for (auto& dv : _video_frames) {
+            if (dv.pts_sec >= start_sec - 1.0e-4 && dv.pts_sec < end_sec + 1.0e-4) continue;
+            kept_bytes += dv.byte_size;
+            kept.push_back(std::move(dv));
+        }
+        _video_frames = std::move(kept);
+        _video_window_bytes = kept_bytes;
+    }
+
+    // Evict or zero decoded audio PCM inside [start_sec, end_sec)
+    if ((!is_video_mime || is_audio_mime) && _audio_ch > 0 && !_audio_pcm.empty()) {
+        wait_audio_worker();
+        const size_t sr = std::max<uint32_t>(1u, _audio_rate);
+        const size_t r0 = static_cast<size_t>(std::max(0.0, start_sec) * static_cast<double>(sr));
+        const size_t r1 = static_cast<size_t>(std::max(0.0, end_sec) * static_cast<double>(sr));
+        const size_t b0 = _audio_base_frame;
+        const size_t b1 = _audio_base_frame + buffered_audio_frames();
+        if (r0 <= b0 && r1 >= b1) {
+            _audio_pcm.clear();
+            _audio_base_frame = r1;
+            _audio_cursor_frame = std::max(_audio_cursor_frame, _audio_base_frame);
+        } else if (r0 <= b0 && r1 > b0 && r1 < b1) {
+            const size_t drop = r1 - b0;
+            const size_t drop_s = std::min(_audio_pcm.size(), drop * _audio_ch);
+            for (size_t i = 0; i < drop_s; ++i) _audio_pcm.pop_front();
+            _audio_base_frame += drop;
+            _audio_cursor_frame = std::max(_audio_cursor_frame, _audio_base_frame);
+        } else if (r0 > b0 && r0 < b1 && r1 >= b1) {
+            const size_t keep = r0 - b0;
+            _audio_pcm.resize(keep * _audio_ch);
+        } else if (r0 > b0 && r1 < b1) {
+            const size_t s0 = (r0 - b0) * _audio_ch;
+            const size_t s1 = std::min(_audio_pcm.size(), (r1 - b0) * _audio_ch);
+            for (size_t i = s0; i < s1; ++i) _audio_pcm[i] = 0.0f;
+        }
+    }
+
+    if (buffered_ranges().empty() && ready_state > 1) {
+        ready_state = 1; // HAVE_METADATA
+    }
+    return true;
+}
+
+void MediaElementPlayer::set_mse_mode(bool on) {
+    _mse_mode = on;
+    if (on) {
+        _mse_eos = false;
+        network_state = 2; // NETWORK_LOADING
+    }
+}
+
+void MediaElementPlayer::set_mse_duration(double dur_sec) {
+    if (std::isfinite(dur_sec) && dur_sec >= 0.0) {
+        duration = dur_sec;
+    }
+}
+
+void MediaElementPlayer::mse_end_of_stream() {
+    _mse_mode = true;
+    _mse_eos = true;
+    network_state = 1; // NETWORK_IDLE
+    double max_end = 0.0;
+    for (const auto& r : buffered_ranges()) {
+        if (r.end > max_end) max_end = r.end;
+    }
+    if (!std::isfinite(duration) || duration <= 0.0) {
+        duration = max_end;
+    }
+    if (ready_state >= 1 && max_end > 0.0) {
+        ready_state = 4;
+    }
+}
+
+std::vector<TimeRange> MediaElementPlayer::buffered_ranges(std::string_view mime_hint) const {
+    if (_mse_mode) {
+        const bool is_audio_mime = (mime_hint.find("audio/") != std::string_view::npos);
+        const bool is_video_mime = (mime_hint.find("video/") != std::string_view::npos);
+        if (is_audio_mime && !is_video_mime) return _audio_buffered;
+        if (is_video_mime && !is_audio_mime) return _video_buffered;
+        if (!mime_hint.empty() && !_muxed_buffered.empty()) return _muxed_buffered;
+        // Combined media element buffered ranges
+        std::vector<TimeRange> out;
+        for (const auto& r : _audio_buffered) MseRegistry::merge_range(out, r.start, r.end);
+        for (const auto& r : _video_buffered) MseRegistry::merge_range(out, r.start, r.end);
+        for (const auto& r : _muxed_buffered) MseRegistry::merge_range(out, r.start, r.end);
+        return out;
+    }
+    if (ready_state > 0 && std::isfinite(duration) && duration > 0.0) {
+        return {TimeRange{0.0, duration}};
+    }
+    return {};
 }
 
 void MediaElementPlayer::evict_old_video_frames(double keep_time) {
@@ -3211,7 +3724,10 @@ bool MediaElementPlayer::tick(double dt_sec, PlatformAudio* audio_out, Node* tar
     }
 
     if (duration > 0.0 && current_time >= duration) {
-        if (loop) {
+        if (_mse_mode && !_mse_eos) {
+            // MSE stream still open: wait at buffered frontier until more segments or endOfStream()
+            current_time = duration;
+        } else if (loop) {
             current_time = std::fmod(current_time, duration);
             reset_audio_stream(current_time);
             const auto apol = audio_window_policy(_audio_rate);

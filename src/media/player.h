@@ -25,6 +25,71 @@ class HttpClient;
 struct RequestPolicy;
 struct Url;
 
+struct TimeRange {
+    double start = 0.0;
+    double end = 0.0;
+};
+
+// Decodes encoded audio bytes (WAV, FLAC, Opus, AAC, MP4, WebM, Ogg, MP3, ADTS AAC) into interleaved float32 PCM.
+bool decode_audio_bytes(const uint8_t* data, size_t len,
+                        uint32_t& out_rate, uint32_t& out_channels,
+                        std::vector<float>& out_pcm);
+
+// Native MediaSource Extensions (MSE) stream & SourceBuffer registry (per-document, no global state).
+class MseRegistry {
+public:
+    struct SourceBufferEntry {
+        uint32_t id = 0;
+        std::string mime_type;
+        double timestamp_offset = 0.0;
+        double append_window_start = 0.0;
+        double append_window_end = 1e300;
+        std::vector<std::vector<uint8_t>> pending_chunks;
+        std::vector<TimeRange> buffered;
+        size_t total_appended_bytes = 0;
+    };
+
+    struct MediaSourceEntry {
+        uint32_t id = 0;
+        std::string ready_state = "closed"; // "closed" | "open" | "ended"
+        double duration = -1.0;             // < 0 means NaN / unset
+        bool has_duration = false;
+        bool eos = false;
+        Node* attached_node = nullptr;
+        std::string blob_url;
+        std::vector<SourceBufferEntry> source_buffers;
+    };
+
+    MseRegistry() = default;
+    ~MseRegistry() = default;
+
+    static bool is_type_supported(std::string_view mime);
+    static void merge_range(std::vector<TimeRange>& ranges, double start, double end);
+    static void erase_range(std::vector<TimeRange>& ranges, double start, double end);
+
+    uint32_t create_media_source();
+    void register_blob_url(const std::string& url, uint32_t ms_id);
+    void revoke_blob_url(std::string_view url);
+    uint32_t lookup_blob_url(std::string_view url) const;
+
+    MediaSourceEntry* find_media_source(uint32_t ms_id);
+    const MediaSourceEntry* find_media_source(uint32_t ms_id) const;
+    SourceBufferEntry* find_source_buffer(uint32_t ms_id, uint32_t sb_id);
+    const SourceBufferEntry* find_source_buffer(uint32_t ms_id, uint32_t sb_id) const;
+
+    uint32_t add_source_buffer(uint32_t ms_id, std::string_view mime);
+    bool remove_source_buffer(uint32_t ms_id, uint32_t sb_id);
+    bool attach_node(uint32_t ms_id, Node* node);
+    void detach_node(const Node* node);
+    void clear();
+
+private:
+    uint32_t _next_ms_id = 1;
+    uint32_t _next_sb_id = 1;
+    std::vector<MediaSourceEntry> _sources;
+    std::vector<std::pair<std::string, uint32_t>> _blob_urls;
+};
+
 class MediaElementPlayer {
 public:
     MediaElementPlayer();
@@ -32,6 +97,13 @@ public:
 
     bool load_bytes(const uint8_t* data, size_t len, Node* target_node);
     bool append_bytes(const uint8_t* data, size_t len, Node* target_node, std::string_view mime_hint = {});
+    bool remove_buffered_range(double start_sec, double end_sec, std::string_view mime_hint = {});
+    void set_mse_mode(bool on);
+    void set_mse_duration(double dur_sec);
+    void mse_end_of_stream();
+    bool is_mse_mode() const { return _mse_mode; }
+    bool is_mse_eos() const { return _mse_eos; }
+    std::vector<TimeRange> buffered_ranges(std::string_view mime_hint = {}) const;
     void clear();
 
     // Starts a non-blocking incremental HTTP stream for live/unbounded audio (Icecast/Shoutcast MP3/AAC/Ogg).
@@ -78,6 +150,7 @@ private:
     struct AsyncAudioState;
     struct AsyncVideoState;
     struct LiveStreamState;
+    struct MseRawAudioState;
 
     bool decode_loaded(Node* target_node);
     bool decode_video_initial(const std::vector<uint8_t>& buf, size_t max_video_frames, int64_t max_video_ms);
@@ -153,6 +226,14 @@ private:
     bool                      _live_mode = false;
     bool                      _live_eof = false;
     double                    _live_frame_frac = 0.0;
+
+    // MediaSource Extensions (MSE) buffered ranges & EOS state
+    bool                      _mse_mode = false;
+    bool                      _mse_eos = false;
+    std::vector<TimeRange>    _audio_buffered;
+    std::vector<TimeRange>    _video_buffered;
+    std::vector<TimeRange>    _muxed_buffered;
+    std::unique_ptr<MseRawAudioState> _mse_raw_audio;
 };
 
 } // namespace brwsr

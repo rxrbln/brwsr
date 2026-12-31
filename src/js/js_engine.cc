@@ -14,6 +14,8 @@
 #include "gfx/image.h"
 #include "gfx/webgl.h"
 #include "html/parser.h"
+#include "media/player.h"
+#include "media/web_audio.h"
 #ifndef RIVR_JS_WASM
 #include "js/wasm.h"
 #endif
@@ -319,6 +321,11 @@ struct DomBridge {
     std::deque<std::string> console_ring;
     std::unordered_map<uint32_t, std::unique_ptr<WebSocketClient>> websockets;
     uint32_t next_ws_id = 1;
+    std::unordered_map<uint32_t, std::unique_ptr<WebAudioContext>> audio_contexts;
+    uint32_t next_audio_ctx_id = 1;
+    double   audio_last_step_ms = 0.0;
+    std::vector<float> audio_step_scratch;
+    MseRegistry mse;
     struct WorkerState {
         std::unique_ptr<JSRuntime> rt;
         std::vector<std::string> outbox;
@@ -4921,8 +4928,14 @@ constexpr const char* kWebApiPrelude = R"JS(
     set src(v) {
       const s = String(v || '');
       this.setAttribute('src', s);
+      let ms = null;
       if (_H.__brwsr_media_sources && _H.__brwsr_media_sources.has(s)) {
-        const ms = _H.__brwsr_media_sources.get(s);
+        ms = _H.__brwsr_media_sources.get(s);
+      } else if (typeof _H.__brwsr_mse_lookup_url === 'function' && _H.__brwsr_mse_objs) {
+        const msId = _H.__brwsr_mse_lookup_url(s);
+        if (msId > 0) ms = _H.__brwsr_mse_objs.get(msId) || null;
+      }
+      if (ms) {
         ms._attach(this);
       } else {
         this._mop('load', s);
@@ -4966,9 +4979,34 @@ constexpr const char* kWebApiPrelude = R"JS(
     get networkState() { return parseInt(this._mop('getNetworkState'), 10) || 0; }
     get error() { return null; }
     get buffered() {
-      const d = this.duration;
-      const has = isFinite(d) && d > 0;
-      return { length: has ? 1 : 0, start: () => 0, end: () => (has ? d : 0) };
+      const raw = this._mop('getBuffered', '');
+      const ranges = [];
+      if (raw) {
+        const parts = raw.split(';');
+        for (let i = 0; i < parts.length; i++) {
+          const kv = parts[i].split(',');
+          if (kv.length === 2) {
+            const s = parseFloat(kv[0]), e = parseFloat(kv[1]);
+            if (isFinite(s) && isFinite(e) && e >= s) ranges.push([s, e]);
+          }
+        }
+      } else {
+        const d = this.duration;
+        if (isFinite(d) && d > 0 && this.readyState > 0) ranges.push([0, d]);
+      }
+      return {
+        get length() { return ranges.length; },
+        start(i) {
+          const idx = i | 0;
+          if (idx < 0 || idx >= ranges.length) throw new G.DOMException('Index out of bounds', 'IndexSizeError');
+          return ranges[idx][0];
+        },
+        end(i) {
+          const idx = i | 0;
+          if (idx < 0 || idx >= ranges.length) throw new G.DOMException('Index out of bounds', 'IndexSizeError');
+          return ranges[idx][1];
+        }
+      };
     }
     get seekable() { return this.buffered; }
     get played() {
@@ -7972,6 +8010,8 @@ R"JS(
 #endif
 R"JS(
   _H.__brwsr_media_sources = new Map();
+  _H.__brwsr_mse_objs = new Map();
+  _H.__brwsr_wa_nodes = new Map();
   // MSE, MediaCapture, WebRTC & Web Audio lazy-loaded via kLazyMedia
 
   // --- URL helpers (including WHATWG non-special empty-authority schemes like new URL("a://")) ---
@@ -8055,7 +8095,12 @@ R"JS(
     _BrwsrURL.createObjectURL = function(obj) {
       const orig = (G.location && G.location.origin && G.location.origin !== 'null') ? G.location.origin : 'null';
       const u = 'blob:' + orig + '/' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
-      if (obj && obj.__brwsr_is_media_source) _H.__brwsr_media_sources.set(u, obj);
+      if (obj && obj.__brwsr_is_media_source) {
+        _H.__brwsr_media_sources.set(u, obj);
+        if (obj._id > 0 && typeof _H.__brwsr_mse_register_url === 'function') {
+          _H.__brwsr_mse_register_url(u, obj._id);
+        }
+      }
       else if (obj instanceof Blob) {
         _H.__brwsr_blob_objs.set(u, obj);
         _H.__brwsr_blob_urls.set(u, obj._text || '');
@@ -8067,6 +8112,7 @@ R"JS(
     _BrwsrURL.revokeObjectURL = function(u) {
       const s = String(u || '');
       _H.__brwsr_media_sources.delete(s);
+      if (typeof _H.__brwsr_mse_revoke_url === 'function') _H.__brwsr_mse_revoke_url(s);
       _H.__brwsr_blob_urls.delete(s);
       _H.__brwsr_blob_objs.delete(s);
     };
@@ -12182,7 +12228,7 @@ R"JS(
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
     regLazy(3, ['IDBKeyRange', 'IDBRequest', 'IDBOpenDBRequest', 'IDBObjectStore', 'IDBIndex', 'IDBCursor', 'IDBCursorWithValue', 'IDBTransaction', 'IDBDatabase', 'IDBFactory', 'indexedDB']);
-    regLazy(4, ['MediaSource', 'SourceBuffer', 'MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext']);
+    regLazy(4, ['MediaSource', 'SourceBuffer', 'TimeRanges', 'MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioParam', 'AudioNode', 'AudioDestinationNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'BiquadFilterNode', 'StereoPannerNode', 'DelayNode', 'AnalyserNode', 'DynamicsCompressorNode', 'ChannelSplitterNode', 'ChannelMergerNode', 'BaseAudioContext', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext']);
     regLazy(5, ['ReadableStream', 'WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
   }
 
@@ -14518,66 +14564,157 @@ constexpr const char* kLazyIndexedDB = R"JS(
 
 constexpr const char* kLazyMedia = R"JS(
 (function(G, _H) {
-  // --- MediaSource Extensions (MSE) & Web Audio API (AudioContext) ---
+  // --- MediaSource Extensions (MSE) backed by native C++ MseRegistry & MediaElementPlayer ---
+  function _fireEv(target, ev) {
+    const h = target['on' + ev.type];
+    if (typeof h === 'function') {
+      try { h.call(target, ev); } catch (_) {}
+    }
+    target.dispatchEvent(ev);
+  }
+  class TimeRanges {
+    constructor(ranges) { this._r = ranges || []; }
+    get length() { return this._r.length; }
+    start(i) {
+      const idx = i | 0;
+      if (idx < 0 || idx >= this._r.length) throw new G.DOMException('Index out of bounds', 'IndexSizeError');
+      return this._r[idx][0];
+    }
+    end(i) {
+      const idx = i | 0;
+      if (idx < 0 || idx >= this._r.length) throw new G.DOMException('Index out of bounds', 'IndexSizeError');
+      return this._r[idx][1];
+    }
+  }
+  function _parseTimeRanges(raw) {
+    const out = [];
+    if (raw) {
+      const parts = String(raw).split(';');
+      for (let i = 0; i < parts.length; i++) {
+        const kv = parts[i].split(',');
+        if (kv.length === 2) {
+          const s = parseFloat(kv[0]), e = parseFloat(kv[1]);
+          if (isFinite(s) && isFinite(e) && e >= s) out.push([s, e]);
+        }
+      }
+    }
+    return new TimeRanges(out);
+  }
   class SourceBuffer extends G.EventTarget {
-    constructor(ms, mime) {
+    constructor(ms, mime, sbId) {
       super();
       this._ms = ms;
+      this._id = sbId | 0;
       this.mimeType = String(mime || '');
       this.updating = false;
       this.mode = 'segments';
       this.timestampOffset = 0;
       this.appendWindowStart = 0;
       this.appendWindowEnd = Infinity;
-      this._pending = [];
-      this._appendedBytes = 0;
+      this.onupdatestart = null;
+      this.onupdate = null;
+      this.onupdateend = null;
+      this.onerror = null;
+      this.onabort = null;
     }
     get buffered() {
       const el = this._ms && this._ms._mediaEl;
-      if (el && this._appendedBytes > 0) return el.buffered;
-      return { length: 0, start: () => 0, end: () => 0 };
+      if (el && typeof el._mop === 'function') {
+        return _parseTimeRanges(el._mop('getBuffered', this.mimeType));
+      }
+      return new TimeRanges([]);
     }
     appendBuffer(data) {
       if (!data) return;
+      if (this._ms && this._ms.readyState === 'ended') {
+        this._ms.readyState = 'open';
+        if (this._ms._mediaEl && typeof this._ms._mediaEl._mop === 'function') {
+          this._ms._mediaEl._mop('mseAttach', '');
+        }
+      }
       this.updating = true;
-      this._appendedBytes += (data.byteLength || data.length || 0);
-      this.dispatchEvent(new G.Event('updatestart'));
-      if (this._ms._mediaEl && typeof _H.__brwsr_media_append === 'function') {
-        _H.__brwsr_media_append(this._ms._mediaEl, data, this.mimeType);
-      } else {
-        this._pending.push(data);
+      _fireEv(this, new G.Event('updatestart'));
+      let ok = false;
+      if (typeof _H.__brwsr_mse_append === 'function') {
+        ok = !!_H.__brwsr_mse_append(this._ms._id, this._id, data);
+      } else if (this._ms._mediaEl && typeof _H.__brwsr_media_append === 'function') {
+        ok = !!_H.__brwsr_media_append(this._ms._mediaEl, data, this.mimeType);
       }
       this.updating = false;
-      this.dispatchEvent(new G.Event('update'));
-      this.dispatchEvent(new G.Event('updateend'));
+      if (ok || !this._ms._mediaEl) {
+        _fireEv(this, new G.Event('update'));
+      } else {
+        _fireEv(this, new G.Event('error'));
+      }
+      _fireEv(this, new G.Event('updateend'));
+    }
+    remove(start, end) {
+      const s = Number(start), e = Number(end);
+      if (!isFinite(s) || !isFinite(e) || s < 0 || e <= s) return;
+      this.updating = true;
+      _fireEv(this, new G.Event('updatestart'));
+      if (typeof _H.__brwsr_mse_remove === 'function') {
+        _H.__brwsr_mse_remove(this._ms._id, this._id, s, e);
+      } else if (this._ms._mediaEl && typeof this._ms._mediaEl._mop === 'function') {
+        this._ms._mediaEl._mop('mseRemove', s + ',' + e + ',' + this.mimeType);
+      }
+      this.updating = false;
+      _fireEv(this, new G.Event('update'));
+      _fireEv(this, new G.Event('updateend'));
     }
     changeType(mime) { this.mimeType = String(mime || ''); }
-    abort() {}
-    remove() {}
+    abort() {
+      this.updating = false;
+      _fireEv(this, new G.Event('abort'));
+    }
   }
   class MediaSource extends G.EventTarget {
     constructor() {
       super();
+      this._id = typeof _H.__brwsr_mse_create === 'function' ? (_H.__brwsr_mse_create() | 0) : 0;
       this.readyState = 'closed';
-      this.duration = NaN;
+      this._duration = NaN;
       this.sourceBuffers = [];
       this.activeSourceBuffers = [];
       this._mediaEl = null;
+      this.onsourceopen = null;
+      this.onsourceended = null;
+      this.onsourceclose = null;
       this.__brwsr_is_media_source = true;
+      if (this._id > 0 && _H.__brwsr_mse_objs) _H.__brwsr_mse_objs.set(this._id, this);
+    }
+    get duration() {
+      if (this._mediaEl) {
+        const d = this._mediaEl.duration;
+        if (isFinite(d) && d > 0) return d;
+      }
+      return this._duration;
+    }
+    set duration(v) {
+      const d = Number(v);
+      this._duration = d;
+      if (isFinite(d) && d >= 0 && typeof _H.__brwsr_mse_set_duration === 'function') {
+        _H.__brwsr_mse_set_duration(this._id, d);
+      }
     }
     _attach(el) {
       this._mediaEl = el;
       this.readyState = 'open';
-      for (const sb of this.sourceBuffers) {
-        for (const chunk of sb._pending) {
-          if (typeof _H.__brwsr_media_append === 'function') _H.__brwsr_media_append(el, chunk, sb.mimeType);
-        }
-        sb._pending.length = 0;
+      if (typeof _H.__brwsr_mse_attach === 'function') {
+        _H.__brwsr_mse_attach(this._id, el);
       }
-      Promise.resolve().then(() => this.dispatchEvent(new G.Event('sourceopen')));
+      if (isFinite(this._duration) && this._duration >= 0 && typeof _H.__brwsr_mse_set_duration === 'function') {
+        _H.__brwsr_mse_set_duration(this._id, this._duration);
+      }
+      Promise.resolve().then(() => _fireEv(this, new G.Event('sourceopen')));
     }
     addSourceBuffer(mime) {
-      const sb = new SourceBuffer(this, mime);
+      const m = String(mime || '');
+      if (!MediaSource.isTypeSupported(m)) {
+        throw new G.DOMException('Unsupported MIME type: ' + m, 'NotSupportedError');
+      }
+      const sbId = typeof _H.__brwsr_mse_add_sb === 'function' ? (_H.__brwsr_mse_add_sb(this._id, m) | 0) : 0;
+      const sb = new SourceBuffer(this, m, sbId);
       this.sourceBuffers.push(sb);
       this.activeSourceBuffers.push(sb);
       return sb;
@@ -14585,19 +14722,27 @@ constexpr const char* kLazyMedia = R"JS(
     removeSourceBuffer(sb) {
       const i = this.sourceBuffers.indexOf(sb);
       if (i >= 0) this.sourceBuffers.splice(i, 1);
+      const j = this.activeSourceBuffers.indexOf(sb);
+      if (j >= 0) this.activeSourceBuffers.splice(j, 1);
+      if (sb && sb._id > 0 && typeof _H.__brwsr_mse_remove_sb === 'function') {
+        _H.__brwsr_mse_remove_sb(this._id, sb._id);
+      }
     }
     endOfStream() {
       this.readyState = 'ended';
-      this.dispatchEvent(new G.Event('sourceended'));
+      if (typeof _H.__brwsr_mse_eos === 'function') {
+        _H.__brwsr_mse_eos(this._id);
+      }
+      _fireEv(this, new G.Event('sourceended'));
     }
   }
   MediaSource.isTypeSupported = function(mime) {
-    const m = String(mime || '').toLowerCase();
-    return m.includes('mp4') || m.includes('webm') || m.includes('wav') || m.includes('flac') ||
-           m.includes('ogg') || m.includes('mjpeg') || m.includes('avc1') || m.includes('h264') ||
-           m.includes('vp8') || m.includes('vp9') || m.includes('vp09') || m.includes('av01') ||
-           m.includes('mp4a') || m.includes('aac') || m.includes('opus');
+    if (typeof _H.__brwsr_mse_is_supported === 'function') {
+      return !!_H.__brwsr_mse_is_supported(String(mime || ''));
+    }
+    return false;
   };
+  G.TimeRanges = TimeRanges;
   G.MediaSource = MediaSource;
   G.SourceBuffer = SourceBuffer;
 
@@ -14954,122 +15099,427 @@ constexpr const char* kLazyMedia = R"JS(
   G.RTCRtpReceiver = RTCRtpReceiver; G.RTCRtpTransceiver = RTCRtpTransceiver;
   G.RTCPeerConnection = RTCPeerConnection; G.webkitRTCPeerConnection = RTCPeerConnection;
 
+  // --- Real Web Audio API Engine backed by native C++ WebAudioContext (128-sample DSP graph) ---
   class AudioBuffer {
     constructor(opts) {
       this.numberOfChannels = Math.max(1, (opts && opts.numberOfChannels) | 0);
       this.length = Math.max(0, (opts && opts.length) | 0);
       this.sampleRate = (opts && opts.sampleRate) || 48000;
       this.duration = this.length / this.sampleRate;
-      this._ch = [];
-      for (let c = 0; c < this.numberOfChannels; c++) this._ch.push(new Float32Array(this.length));
+      if (opts && Array.isArray(opts._preallocChannels) && opts._preallocChannels.length === this.numberOfChannels) {
+        this._ch = opts._preallocChannels;
+      } else {
+        this._ch = [];
+        for (let c = 0; c < this.numberOfChannels; c++) this._ch.push(new Float32Array(this.length));
+      }
     }
-    getChannelData(c) { return this._ch[c] || new Float32Array(0); }
+    getChannelData(c) {
+      const idx = c | 0;
+      if (idx < 0 || idx >= this._ch.length) throw new G.DOMException('Invalid channel index', 'IndexSizeError');
+      return this._ch[idx];
+    }
     copyFromChannel(dst, c, start) {
-      const src = this.getChannelData(c), off = start | 0;
-      for (let i = 0; i < dst.length && off + i < src.length; i++) dst[i] = src[off + i];
+      const src = this.getChannelData(c), off = Math.max(0, start | 0);
+      for (let i = 0; i < dst.length; i++) {
+        dst[i] = (off + i < src.length) ? src[off + i] : 0;
+      }
     }
     copyToChannel(src, c, start) {
-      const dst = this.getChannelData(c), off = start | 0;
+      const dst = this.getChannelData(c), off = Math.max(0, start | 0);
       for (let i = 0; i < src.length && off + i < dst.length; i++) dst[off + i] = src[i];
     }
   }
   class AudioParam {
-    constructor(v) { this.value = v; this.defaultValue = v; }
-    setValueAtTime(v) { this.value = v; return this; }
-    linearRampToValueAtTime(v) { this.value = v; return this; }
-    exponentialRampToValueAtTime(v) { this.value = v; return this; }
+    constructor(ctx, nodeId, paramName, defVal, minVal, maxVal) {
+      this._ctx = ctx;
+      this._nodeId = nodeId | 0;
+      this._paramName = String(paramName || '');
+      this.defaultValue = defVal;
+      this.minValue = minVal !== undefined ? minVal : -3.402823466e38;
+      this.maxValue = maxVal !== undefined ? maxVal : 3.402823466e38;
+      this.__brwsr_is_audio_param = true;
+    }
+    get value() {
+      return _H.__brwsr_wa_param(this._ctx._id, this._nodeId, this._paramName, 'get', 0, 0, 0);
+    }
+    set value(v) {
+      _H.__brwsr_wa_param(this._ctx._id, this._nodeId, this._paramName, 'set', Number(v), 0, 0);
+    }
+    setValueAtTime(v, startTime) {
+      _H.__brwsr_wa_param(this._ctx._id, this._nodeId, this._paramName, 'setAt', Number(v), Number(startTime), 0);
+      return this;
+    }
+    linearRampToValueAtTime(v, endTime) {
+      _H.__brwsr_wa_param(this._ctx._id, this._nodeId, this._paramName, 'linRamp', Number(v), Number(endTime), 0);
+      return this;
+    }
+    exponentialRampToValueAtTime(v, endTime) {
+      _H.__brwsr_wa_param(this._ctx._id, this._nodeId, this._paramName, 'expRamp', Number(v), Number(endTime), 0);
+      return this;
+    }
+    setTargetAtTime(target, startTime, timeConstant) {
+      _H.__brwsr_wa_param(this._ctx._id, this._nodeId, this._paramName, 'target', Number(target), Number(startTime), Number(timeConstant));
+      return this;
+    }
+    cancelScheduledValues(cancelTime) {
+      _H.__brwsr_wa_param(this._ctx._id, this._nodeId, this._paramName, 'cancel', Number(cancelTime), 0, 0);
+      return this;
+    }
   }
   class AudioNode extends G.EventTarget {
-    constructor(ctx) { super(); this.context = ctx; this._dests = []; }
-    connect(dest) { if (dest) this._dests.push(dest); return dest; }
-    disconnect() { this._dests.length = 0; }
-    _effectiveGain() {
-      let g = 1;
-      for (const d of this._dests) if (d && d.gain && typeof d.gain.value === 'number') g *= d.gain.value;
-      return g;
+    constructor(ctx, nodeId, numIn, numOut) {
+      super();
+      this.context = ctx;
+      this._id = nodeId | 0;
+      this.numberOfInputs = numIn !== undefined ? numIn : 1;
+      this.numberOfOutputs = numOut !== undefined ? numOut : 1;
+      this.channelCount = 2;
+      this.channelCountMode = 'max';
+      this.channelInterpretation = 'speakers';
+      if (ctx && ctx._id > 0 && this._id > 0 && _H.__brwsr_wa_nodes) {
+        _H.__brwsr_wa_nodes.set(ctx._id + ':' + this._id, this);
+      }
+    }
+    connect(dest, outputIndex, inputIndex) {
+      if (!dest) return dest;
+      const outIdx = outputIndex !== undefined ? (outputIndex | 0) : 0;
+      const inIdx = inputIndex !== undefined ? (inputIndex | 0) : 0;
+      if (dest.__brwsr_is_audio_param) {
+        _H.__brwsr_wa_connect_param(this.context._id, this._id, dest._nodeId, dest._paramName, outIdx);
+        return undefined;
+      }
+      if (dest._id > 0) {
+        _H.__brwsr_wa_connect(this.context._id, this._id, dest._id, outIdx, inIdx);
+      }
+      return dest;
+    }
+    disconnect(dest) {
+      const dstId = (dest && dest._id > 0) ? dest._id : 0;
+      _H.__brwsr_wa_disconnect(this.context._id, this._id, dstId);
+    }
+  }
+  class AudioDestinationNode extends AudioNode {
+    constructor(ctx, nodeId, maxCh) {
+      super(ctx, nodeId, 1, 0);
+      this.maxChannelCount = maxCh || 2;
+      this.channelCount = this.maxChannelCount;
     }
   }
   class GainNode extends AudioNode {
-    constructor(ctx) { super(ctx); this.gain = new AudioParam(1); }
+    constructor(ctx, opts) {
+      const id = _H.__brwsr_wa_node(ctx._id, 'gain', 0);
+      super(ctx, id, 1, 1);
+      this.gain = new AudioParam(ctx, id, 'gain', 1);
+      if (opts && opts.gain !== undefined) this.gain.value = opts.gain;
+    }
   }
   class OscillatorNode extends AudioNode {
-    constructor(ctx) { super(ctx); this.type = 'sine'; this.frequency = new AudioParam(440); this.detune = new AudioParam(0); }
-    start(_when) {
-      const sr = this.context.sampleRate || 48000;
-      const frames = Math.min(sr, 4800); // 100ms synth burst
-      const buf = new Float32Array(frames * 2);
-      const freq = this.frequency.value || 440;
-      const gain = this._effectiveGain() * 0.25;
-      for (let i = 0; i < frames; i++) {
-        const ph = (i * freq / sr) % 1;
-        let s = 0;
-        if (this.type === 'square') s = ph < 0.5 ? 1 : -1;
-        else if (this.type === 'sawtooth') s = 2 * ph - 1;
-        else if (this.type === 'triangle') s = 1 - 4 * Math.abs(ph - 0.5);
-        else s = Math.sin(2 * Math.PI * ph);
-        buf[i * 2] = buf[i * 2 + 1] = s * gain;
+    constructor(ctx, opts) {
+      const id = _H.__brwsr_wa_node(ctx._id, 'osc', 0);
+      super(ctx, id, 0, 1);
+      this._type = 'sine';
+      this.onended = null;
+      const nyq = (ctx.sampleRate || 48000) * 0.5;
+      this.frequency = new AudioParam(ctx, id, 'frequency', 440, -nyq, nyq);
+      this.detune = new AudioParam(ctx, id, 'detune', 0, -153600, 153600);
+      if (opts) {
+        if (opts.type !== undefined) this.type = opts.type;
+        if (opts.frequency !== undefined) this.frequency.value = opts.frequency;
+        if (opts.detune !== undefined) this.detune.value = opts.detune;
       }
-      if (typeof _H.__brwsr_audio_push === 'function') _H.__brwsr_audio_push(buf, sr, 2);
     }
-    stop() { this.dispatchEvent(new G.Event('ended')); }
+    get type() { return this._type; }
+    set type(v) {
+      const s = String(v || 'sine');
+      if (s === 'sine' || s === 'square' || s === 'sawtooth' || s === 'triangle') {
+        this._type = s;
+        _H.__brwsr_wa_cfg(this.context._id, this._id, 'oscType', s, 0, 0);
+      }
+    }
+    start(when) {
+      _H.__brwsr_wa_cfg(this.context._id, this._id, 'start', when !== undefined ? Number(when) : 0, 0, -1);
+    }
+    stop(when) {
+      _H.__brwsr_wa_cfg(this.context._id, this._id, 'stop', when !== undefined ? Number(when) : 0, 0, 0);
+    }
   }
   class AudioBufferSourceNode extends AudioNode {
-    constructor(ctx) { super(ctx); this.buffer = null; this.loop = false; this.playbackRate = new AudioParam(1); }
-    start() {
-      if (!this.buffer || typeof _H.__brwsr_audio_push !== 'function') return;
-      const n = this.buffer.length, ch = this.buffer.numberOfChannels, gain = this._effectiveGain();
-      const out = new Float32Array(n * 2);
-      const c0 = this.buffer.getChannelData(0);
-      const c1 = ch > 1 ? this.buffer.getChannelData(1) : c0;
-      for (let i = 0; i < n; i++) { out[i * 2] = c0[i] * gain; out[i * 2 + 1] = c1[i] * gain; }
-      _H.__brwsr_audio_push(out, this.buffer.sampleRate, 2);
+    constructor(ctx, opts) {
+      const id = _H.__brwsr_wa_node(ctx._id, 'bufsrc', 0);
+      super(ctx, id, 0, 1);
+      this._buffer = null;
+      this._loop = false;
+      this._loopStart = 0;
+      this._loopEnd = 0;
+      this.onended = null;
+      this.playbackRate = new AudioParam(ctx, id, 'playbackRate', 1);
+      this.detune = new AudioParam(ctx, id, 'detune', 0);
+      if (opts) {
+        if (opts.buffer) this.buffer = opts.buffer;
+        if (opts.loop !== undefined) this.loop = opts.loop;
+        if (opts.loopStart !== undefined) this.loopStart = opts.loopStart;
+        if (opts.loopEnd !== undefined) this.loopEnd = opts.loopEnd;
+        if (opts.playbackRate !== undefined) this.playbackRate.value = opts.playbackRate;
+      }
     }
-    stop() { this.dispatchEvent(new G.Event('ended')); }
+    get buffer() { return this._buffer; }
+    set buffer(b) {
+      this._buffer = b || null;
+      if (b && b._ch) {
+        _H.__brwsr_wa_set_buffer(this.context._id, this._id, b.sampleRate || this.context.sampleRate, b._ch);
+      } else {
+        _H.__brwsr_wa_set_buffer(this.context._id, this._id, 48000, null);
+      }
+    }
+    get loop() { return this._loop; }
+    set loop(v) { this._loop = !!v; _H.__brwsr_wa_cfg(this.context._id, this._id, 'loop', this._loop ? 1 : 0, this._loopStart, this._loopEnd); }
+    get loopStart() { return this._loopStart; }
+    set loopStart(v) { this._loopStart = Number(v) || 0; _H.__brwsr_wa_cfg(this.context._id, this._id, 'loop', this._loop ? 1 : 0, this._loopStart, this._loopEnd); }
+    get loopEnd() { return this._loopEnd; }
+    set loopEnd(v) { this._loopEnd = Number(v) || 0; _H.__brwsr_wa_cfg(this.context._id, this._id, 'loop', this._loop ? 1 : 0, this._loopStart, this._loopEnd); }
+    start(when, offset, duration) {
+      const w = when !== undefined ? Number(when) : 0;
+      const off = offset !== undefined ? Number(offset) : 0;
+      const dur = duration !== undefined ? Number(duration) : -1;
+      _H.__brwsr_wa_cfg(this.context._id, this._id, 'start', w, off, dur);
+    }
+    stop(when) {
+      _H.__brwsr_wa_cfg(this.context._id, this._id, 'stop', when !== undefined ? Number(when) : 0, 0, 0);
+    }
   }
-  class AudioContext extends G.EventTarget {
-    constructor() {
-      super();
-      this.sampleRate = 48000;
-      this.state = 'running';
-      this.destination = new AudioNode(this);
-      this._t0 = Date.now();
+  class BiquadFilterNode extends AudioNode {
+    constructor(ctx, opts) {
+      const id = _H.__brwsr_wa_node(ctx._id, 'biquad', 0);
+      super(ctx, id, 1, 1);
+      this._type = 'lowpass';
+      const nyq = (ctx.sampleRate || 48000) * 0.5;
+      this.frequency = new AudioParam(ctx, id, 'frequency', 350, 0, nyq);
+      this.detune = new AudioParam(ctx, id, 'detune', 0);
+      this.Q = new AudioParam(ctx, id, 'Q', 1);
+      this.gain = new AudioParam(ctx, id, 'gain', 0, -40, 40);
+      if (opts) {
+        if (opts.type !== undefined) this.type = opts.type;
+        if (opts.frequency !== undefined) this.frequency.value = opts.frequency;
+        if (opts.detune !== undefined) this.detune.value = opts.detune;
+        if (opts.Q !== undefined) this.Q.value = opts.Q;
+        if (opts.gain !== undefined) this.gain.value = opts.gain;
+      }
     }
-    get currentTime() { return (Date.now() - this._t0) * 0.001; }
+    get type() { return this._type; }
+    set type(v) {
+      const s = String(v || 'lowpass');
+      this._type = s;
+      _H.__brwsr_wa_cfg(this.context._id, this._id, 'biquadType', s, 0, 0);
+    }
+    getFrequencyResponse(freqs, mag, phase) {
+      _H.__brwsr_wa_biquad_resp(this.context._id, this._id, freqs, mag, phase);
+    }
+  }
+  class StereoPannerNode extends AudioNode {
+    constructor(ctx, opts) {
+      const id = _H.__brwsr_wa_node(ctx._id, 'panner', 0);
+      super(ctx, id, 1, 1);
+      this.pan = new AudioParam(ctx, id, 'pan', 0, -1, 1);
+      if (opts && opts.pan !== undefined) this.pan.value = opts.pan;
+    }
+  }
+  class DelayNode extends AudioNode {
+    constructor(ctx, optsOrMax) {
+      const maxD = (typeof optsOrMax === 'number') ? optsOrMax : ((optsOrMax && optsOrMax.maxDelayTime !== undefined) ? Number(optsOrMax.maxDelayTime) : 1.0);
+      const id = _H.__brwsr_wa_node(ctx._id, 'delay', maxD);
+      super(ctx, id, 1, 1);
+      this.delayTime = new AudioParam(ctx, id, 'delayTime', 0, 0, maxD);
+      if (optsOrMax && typeof optsOrMax === 'object' && optsOrMax.delayTime !== undefined) {
+        this.delayTime.value = optsOrMax.delayTime;
+      }
+    }
+  }
+  class AnalyserNode extends AudioNode {
+    constructor(ctx, opts) {
+      const id = _H.__brwsr_wa_node(ctx._id, 'analyser', 0);
+      super(ctx, id, 1, 1);
+      this._fftSize = 2048;
+      this._minDecibels = -100;
+      this._maxDecibels = -30;
+      this._smoothing = 0.8;
+      if (opts) {
+        if (opts.fftSize !== undefined) this.fftSize = opts.fftSize;
+        if (opts.minDecibels !== undefined) this.minDecibels = opts.minDecibels;
+        if (opts.maxDecibels !== undefined) this.maxDecibels = opts.maxDecibels;
+        if (opts.smoothingTimeConstant !== undefined) this.smoothingTimeConstant = opts.smoothingTimeConstant;
+      }
+    }
+    get fftSize() { return this._fftSize; }
+    set fftSize(v) {
+      const n = v | 0;
+      if (_H.__brwsr_wa_cfg(this.context._id, this._id, 'fftSize', n, 0, 0)) this._fftSize = n;
+    }
+    get frequencyBinCount() { return this._fftSize >> 1; }
+    get minDecibels() { return this._minDecibels; }
+    set minDecibels(v) { this._minDecibels = Number(v); _H.__brwsr_wa_cfg(this.context._id, this._id, 'decibels', this._minDecibels, this._maxDecibels, 0); }
+    get maxDecibels() { return this._maxDecibels; }
+    set maxDecibels(v) { this._maxDecibels = Number(v); _H.__brwsr_wa_cfg(this.context._id, this._id, 'decibels', this._minDecibels, this._maxDecibels, 0); }
+    get smoothingTimeConstant() { return this._smoothing; }
+    set smoothingTimeConstant(v) { this._smoothing = Number(v); _H.__brwsr_wa_cfg(this.context._id, this._id, 'smoothing', this._smoothing, 0, 0); }
+    getFloatTimeDomainData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'ftd', arr); }
+    getByteTimeDomainData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'btd', arr); }
+    getFloatFrequencyData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'ffd', arr); }
+    getByteFrequencyData(arr) { _H.__brwsr_wa_analyser(this.context._id, this._id, 'bfd', arr); }
+  }
+  class DynamicsCompressorNode extends AudioNode {
+    constructor(ctx, opts) {
+      const id = _H.__brwsr_wa_node(ctx._id, 'comp', 0);
+      super(ctx, id, 1, 1);
+      this.threshold = new AudioParam(ctx, id, 'threshold', -24, -100, 0);
+      this.knee = new AudioParam(ctx, id, 'knee', 30, 0, 40);
+      this.ratio = new AudioParam(ctx, id, 'ratio', 12, 1, 20);
+      this.attack = new AudioParam(ctx, id, 'attack', 0.003, 0, 1);
+      this.release = new AudioParam(ctx, id, 'release', 0.25, 0, 1);
+      if (opts) {
+        if (opts.threshold !== undefined) this.threshold.value = opts.threshold;
+        if (opts.knee !== undefined) this.knee.value = opts.knee;
+        if (opts.ratio !== undefined) this.ratio.value = opts.ratio;
+        if (opts.attack !== undefined) this.attack.value = opts.attack;
+        if (opts.release !== undefined) this.release.value = opts.release;
+      }
+    }
+    get reduction() { return _H.__brwsr_wa_cfg(this.context._id, this._id, 'reduction', 0, 0, 0); }
+  }
+  class ChannelSplitterNode extends AudioNode {
+    constructor(ctx, numOutputs) {
+      const n = (typeof numOutputs === 'object' && numOutputs) ? (numOutputs.numberOfOutputs || 6) : (numOutputs || 6);
+      const id = _H.__brwsr_wa_node(ctx._id, 'splitter', n);
+      super(ctx, id, 1, n);
+    }
+  }
+  class ChannelMergerNode extends AudioNode {
+    constructor(ctx, numInputs) {
+      const n = (typeof numInputs === 'object' && numInputs) ? (numInputs.numberOfInputs || 6) : (numInputs || 6);
+      const id = _H.__brwsr_wa_node(ctx._id, 'merger', n);
+      super(ctx, id, n, 1);
+    }
+  }
+  class BaseAudioContext extends G.EventTarget {
+    constructor(sr, ch, offlineLen) {
+      super();
+      this._id = _H.__brwsr_wa_create(sr || 48000, ch || 2, offlineLen || 0) | 0;
+      this.sampleRate = _H.__brwsr_wa_state(this._id, 'sr') || (sr || 48000);
+      const destId = _H.__brwsr_wa_state(this._id, 'dest') | 0;
+      this.destination = new AudioDestinationNode(this, destId, ch || 2);
+      this.onstatechange = null;
+    }
+    get currentTime() { return _H.__brwsr_wa_state(this._id, 'time'); }
+    get state() { return _H.__brwsr_wa_state(this._id, 'state'); }
     createGain() { return new GainNode(this); }
     createOscillator() { return new OscillatorNode(this); }
     createBuffer(ch, len, sr) { return new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: sr || this.sampleRate }); }
     createBufferSource() { return new AudioBufferSourceNode(this); }
+    createBiquadFilter() { return new BiquadFilterNode(this); }
+    createStereoPanner() { return new StereoPannerNode(this); }
+    createDelay(maxDelayTime) { return new DelayNode(this, maxDelayTime !== undefined ? maxDelayTime : 1.0); }
+    createAnalyser() { return new AnalyserNode(this); }
+    createDynamicsCompressor() { return new DynamicsCompressorNode(this); }
+    createChannelSplitter(n) { return new ChannelSplitterNode(this, n !== undefined ? n : 6); }
+    createChannelMerger(n) { return new ChannelMergerNode(this, n !== undefined ? n : 6); }
     decodeAudioData(buf, onOk, onErr) {
-      if (typeof _H.__brwsr_audio_decode === 'function') {
-        const res = _H.__brwsr_audio_decode(buf);
-        if (res && res.samples) {
-          const ch = res.channels || 2, len = (res.samples.length / ch) | 0;
-          const ab = new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: res.sampleRate || 48000 });
-          for (let c = 0; c < ch; c++) {
-            const dst = ab.getChannelData(c);
-            for (let i = 0; i < len; i++) dst[i] = res.samples[i * ch + c];
-          }
-          if (typeof onOk === 'function') onOk(ab);
-          return Promise.resolve(ab);
-        }
+      const res = (typeof _H.__brwsr_wa_decode === 'function') ? _H.__brwsr_wa_decode(buf) : null;
+      if (res && res.channels && res.length > 0) {
+        const ab = new AudioBuffer({
+          numberOfChannels: res.numberOfChannels,
+          length: res.length,
+          sampleRate: res.sampleRate,
+          _preallocChannels: res.channels
+        });
+        if (typeof onOk === 'function') onOk(ab);
+        return Promise.resolve(ab);
       }
-      const err = new Error('Unable to decode audio data');
+      const err = new G.DOMException('Unable to decode audio data', 'EncodingError');
       if (typeof onErr === 'function') onErr(err);
       return Promise.reject(err);
     }
-    resume() { this.state = 'running'; return Promise.resolve(); }
-    suspend() { this.state = 'suspended'; return Promise.resolve(); }
-    close() { this.state = 'closed'; return Promise.resolve(); }
   }
+  class AudioContext extends BaseAudioContext {
+    constructor(opts) {
+      const sr = (opts && opts.sampleRate) ? Number(opts.sampleRate) : 48000;
+      super(sr, 2, 0);
+    }
+    resume() {
+      _H.__brwsr_wa_state(this._id, 'resume');
+      _fireEv(this, new G.Event('statechange'));
+      return Promise.resolve();
+    }
+    suspend() {
+      _H.__brwsr_wa_state(this._id, 'suspend');
+      _fireEv(this, new G.Event('statechange'));
+      return Promise.resolve();
+    }
+    close() {
+      _H.__brwsr_wa_state(this._id, 'close');
+      _fireEv(this, new G.Event('statechange'));
+      return Promise.resolve();
+    }
+  }
+  class OfflineAudioContext extends BaseAudioContext {
+    constructor(chOrOpts, length, sampleRate) {
+      let ch = 2, len = 0, sr = 48000;
+      if (typeof chOrOpts === 'object' && chOrOpts !== null) {
+        ch = chOrOpts.numberOfChannels || 1;
+        len = chOrOpts.length || 0;
+        sr = chOrOpts.sampleRate || 48000;
+      } else {
+        ch = chOrOpts || 1;
+        len = length || 0;
+        sr = sampleRate || 48000;
+      }
+      super(sr, ch, len);
+      this.length = len | 0;
+      this.oncomplete = null;
+    }
+    startRendering() {
+      const res = _H.__brwsr_wa_render_offline(this._id);
+      if (!res || !res.channels) {
+        return Promise.reject(new G.DOMException('Offline rendering failed', 'InvalidStateError'));
+      }
+      const ab = new AudioBuffer({
+        numberOfChannels: res.numberOfChannels,
+        length: res.length,
+        sampleRate: res.sampleRate,
+        _preallocChannels: res.channels
+      });
+      if (res.ended && res.ended.length) {
+        for (let i = 0; i < res.ended.length; i++) {
+          _H.__brwsr_wa_on_ended(this._id, res.ended[i]);
+        }
+      }
+      const ev = new G.Event('complete');
+      ev.renderedBuffer = ab;
+      _fireEv(this, ev);
+      return Promise.resolve(ab);
+    }
+  }
+  _H.__brwsr_wa_on_ended = function(ctxId, nodeId) {
+    const node = _H.__brwsr_wa_nodes && _H.__brwsr_wa_nodes.get(ctxId + ':' + nodeId);
+    if (node) _fireEv(node, new G.Event('ended'));
+  };
   G.AudioBuffer = AudioBuffer;
+  G.AudioParam = AudioParam;
   G.AudioNode = AudioNode;
+  G.AudioDestinationNode = AudioDestinationNode;
   G.GainNode = GainNode;
   G.OscillatorNode = OscillatorNode;
   G.AudioBufferSourceNode = AudioBufferSourceNode;
+  G.BiquadFilterNode = BiquadFilterNode;
+  G.StereoPannerNode = StereoPannerNode;
+  G.DelayNode = DelayNode;
+  G.AnalyserNode = AnalyserNode;
+  G.DynamicsCompressorNode = DynamicsCompressorNode;
+  G.ChannelSplitterNode = ChannelSplitterNode;
+  G.ChannelMergerNode = ChannelMergerNode;
+  G.BaseAudioContext = BaseAudioContext;
   G.AudioContext = AudioContext;
   G.webkitAudioContext = AudioContext;
-  G.OfflineAudioContext = AudioContext;
-  G.webkitOfflineAudioContext = AudioContext;
+  G.OfflineAudioContext = OfflineAudioContext;
+  G.webkitOfflineAudioContext = OfflineAudioContext;
 
 })(globalThis, this);
 )JS";
@@ -20385,6 +20835,514 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_audio_push"));
 
+    // --- Native MediaSource Extensions (MSE) Stream Registry Hooks ---
+    set_hook(b, rt, "__brwsr_mse_is_supported", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 1) return JS_FALSE;
+        return MseRegistry::is_type_supported(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_mse_is_supported"));
+
+    set_hook(b, rt, "__brwsr_mse_create", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return fromNum(0);
+        return fromNum(static_cast<double>(br->mse.create_media_source()));
+    }, "__brwsr_mse_create"));
+
+    set_hook(b, rt, "__brwsr_mse_register_url", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_UNDEF;
+        br->mse.register_blob_url(r->toString(a[0]), static_cast<uint32_t>(std::max(0.0, toNumber(a[1]))));
+        return JS_UNDEF;
+    }, "__brwsr_mse_register_url"));
+
+    set_hook(b, rt, "__brwsr_mse_revoke_url", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_UNDEF;
+        br->mse.revoke_blob_url(r->toString(a[0]));
+        return JS_UNDEF;
+    }, "__brwsr_mse_revoke_url"));
+
+    set_hook(b, rt, "__brwsr_mse_lookup_url", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return fromNum(0);
+        return fromNum(static_cast<double>(br->mse.lookup_blob_url(r->toString(a[0]))));
+    }, "__brwsr_mse_lookup_url"));
+
+    set_hook(b, rt, "__brwsr_mse_add_sb", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return fromNum(0);
+        uint32_t ms_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        return fromNum(static_cast<double>(br->mse.add_source_buffer(ms_id, r->toString(a[1]))));
+    }, "__brwsr_mse_add_sb"));
+
+    set_hook(b, rt, "__brwsr_mse_remove_sb", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_FALSE;
+        uint32_t ms_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        uint32_t sb_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        return br->mse.remove_source_buffer(ms_id, sb_id) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_mse_remove_sb"));
+
+    set_hook(b, rt, "__brwsr_mse_attach", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_FALSE;
+        uint32_t ms_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        Node* n = unwrap_node(r, a[1]);
+        if (!n || !br->mse.attach_node(ms_id, n)) return JS_FALSE;
+        if (br->media_op_handler && *br->media_op_handler) {
+            (*br->media_op_handler)(n, "mseAttach", "");
+        }
+        auto* ms = br->mse.find_media_source(ms_id);
+        if (ms && br->media_append_handler && *br->media_append_handler) {
+            for (auto& sb : ms->source_buffers) {
+                for (const auto& chunk : sb.pending_chunks) {
+                    if (!chunk.empty()) (*br->media_append_handler)(n, chunk.data(), chunk.size(), sb.mime_type);
+                }
+                sb.pending_chunks.clear();
+            }
+        }
+        return JS_TRUE;
+    }, "__brwsr_mse_attach"));
+
+    set_hook(b, rt, "__brwsr_mse_append", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 3) return JS_FALSE;
+        uint32_t ms_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        uint32_t sb_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        auto* ms = br->mse.find_media_source(ms_id);
+        auto* sb = br->mse.find_source_buffer(ms_id, sb_id);
+        if (!ms || !sb) return JS_FALSE;
+        std::vector<uint8_t> bytes;
+        if (!extract_bytes_val(r, a[2], bytes) || bytes.empty()) return JS_FALSE;
+        sb->total_appended_bytes += bytes.size();
+        if (ms->attached_node && br->media_append_handler && *br->media_append_handler) {
+            return (*br->media_append_handler)(ms->attached_node, bytes.data(), bytes.size(), sb->mime_type) ? JS_TRUE : JS_FALSE;
+        }
+        sb->pending_chunks.push_back(std::move(bytes));
+        return JS_TRUE;
+    }, "__brwsr_mse_append"));
+
+    set_hook(b, rt, "__brwsr_mse_remove", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 4) return JS_FALSE;
+        uint32_t ms_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        uint32_t sb_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        double start = toNumber(a[2]);
+        double end = toNumber(a[3]);
+        auto* ms = br->mse.find_media_source(ms_id);
+        auto* sb = br->mse.find_source_buffer(ms_id, sb_id);
+        if (!ms || !sb) return JS_FALSE;
+        MseRegistry::erase_range(sb->buffered, start, end);
+        if (ms->attached_node && br->media_op_handler && *br->media_op_handler) {
+            std::string arg = std::to_string(start) + "," + std::to_string(end) + "," + sb->mime_type;
+            return (*br->media_op_handler)(ms->attached_node, "mseRemove", arg) == "1" ? JS_TRUE : JS_FALSE;
+        }
+        return JS_TRUE;
+    }, "__brwsr_mse_remove"));
+
+    set_hook(b, rt, "__brwsr_mse_eos", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_UNDEF;
+        uint32_t ms_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        if (auto* ms = br->mse.find_media_source(ms_id)) {
+            ms->eos = true;
+            ms->ready_state = "ended";
+            if (ms->attached_node && br->media_op_handler && *br->media_op_handler) {
+                (*br->media_op_handler)(ms->attached_node, "mseEndOfStream", "");
+            }
+        }
+        return JS_UNDEF;
+    }, "__brwsr_mse_eos"));
+
+    set_hook(b, rt, "__brwsr_mse_set_duration", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_UNDEF;
+        uint32_t ms_id = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        double d = toNumber(a[1]);
+        if (auto* ms = br->mse.find_media_source(ms_id)) {
+            ms->duration = d;
+            ms->has_duration = true;
+            if (ms->attached_node && br->media_op_handler && *br->media_op_handler) {
+                (*br->media_op_handler)(ms->attached_node, "mseSetDuration", std::to_string(d));
+            }
+        }
+        return JS_UNDEF;
+    }, "__brwsr_mse_set_duration"));
+
+    // --- Native Web Audio API DSP Engine Hooks ---
+    set_hook(b, rt, "__brwsr_wa_create", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br) return fromNum(0);
+        uint32_t sr = (argc >= 1) ? static_cast<uint32_t>(std::max(3000.0, toNumber(a[0]))) : 48000u;
+        uint32_t ch = (argc >= 2) ? static_cast<uint32_t>(std::clamp(toNumber(a[1]), 1.0, 32.0)) : 2u;
+        uint32_t off = (argc >= 3) ? static_cast<uint32_t>(std::max(0.0, toNumber(a[2]))) : 0u;
+        uint32_t id = br->next_audio_ctx_id++;
+        br->audio_contexts[id] = std::make_unique<WebAudioContext>(sr, ch, off);
+        if (br->audio_last_step_ms <= 0.0) br->audio_last_step_ms = vmNowMs();
+        return fromNum(static_cast<double>(id));
+    }, "__brwsr_wa_create"));
+
+    set_hook(b, rt, "__brwsr_wa_state", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_UNDEF;
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return JS_UNDEF;
+        WebAudioContext& ctx = *it->second;
+        std::string op = r->toString(a[1]);
+        if (op == "time") return fromNum(ctx.current_time());
+        if (op == "sr") return fromNum(static_cast<double>(ctx.sample_rate()));
+        if (op == "dest") return fromNum(static_cast<double>(ctx.destination_id()));
+        if (op == "resume") { ctx.resume(); return JS_UNDEF; }
+        if (op == "suspend") { ctx.suspend(); return JS_UNDEF; }
+        if (op == "close") { ctx.close(); return JS_UNDEF; }
+        if (op == "state") {
+            const char* s = "running";
+            if (ctx.state() == AudioContextState::Suspended) s = "suspended";
+            else if (ctx.state() == AudioContextState::Closed) s = "closed";
+            return fromPtr(TAG_STR, r->newString(s));
+        }
+        return JS_UNDEF;
+    }, "__brwsr_wa_state"));
+
+    set_hook(b, rt, "__brwsr_wa_node", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return fromNum(0);
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return fromNum(0);
+        WebAudioContext& ctx = *it->second;
+        std::string kind = r->toString(a[1]);
+        double arg0 = (argc >= 3) ? toNumber(a[2]) : 0.0;
+        uint32_t nid = 0;
+        if (kind == "gain") nid = ctx.create_gain();
+        else if (kind == "osc") nid = ctx.create_oscillator();
+        else if (kind == "bufsrc") nid = ctx.create_buffer_source();
+        else if (kind == "biquad") nid = ctx.create_biquad_filter();
+        else if (kind == "panner") nid = ctx.create_stereo_panner();
+        else if (kind == "delay") nid = ctx.create_delay(arg0 > 0.0 ? arg0 : 1.0);
+        else if (kind == "analyser") nid = ctx.create_analyser();
+        else if (kind == "comp") nid = ctx.create_dynamics_compressor();
+        else if (kind == "splitter") nid = ctx.create_channel_splitter(static_cast<uint32_t>(std::clamp(arg0, 1.0, 32.0)));
+        else if (kind == "merger") nid = ctx.create_channel_merger(static_cast<uint32_t>(std::clamp(arg0, 1.0, 32.0)));
+        return fromNum(static_cast<double>(nid));
+    }, "__brwsr_wa_node"));
+
+    set_hook(b, rt, "__brwsr_wa_connect", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 3) return JS_FALSE;
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return JS_FALSE;
+        uint32_t src = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        uint32_t dst = static_cast<uint32_t>(std::max(0.0, toNumber(a[2])));
+        uint32_t so = (argc >= 4) ? static_cast<uint32_t>(std::max(0.0, toNumber(a[3]))) : 0u;
+        uint32_t di = (argc >= 5) ? static_cast<uint32_t>(std::max(0.0, toNumber(a[4]))) : 0u;
+        return it->second->connect(src, dst, so, di) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_wa_connect"));
+
+    set_hook(b, rt, "__brwsr_wa_connect_param", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 4) return JS_FALSE;
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return JS_FALSE;
+        uint32_t src = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        uint32_t dst = static_cast<uint32_t>(std::max(0.0, toNumber(a[2])));
+        std::string pname = r->toString(a[3]);
+        uint32_t so = (argc >= 5) ? static_cast<uint32_t>(std::max(0.0, toNumber(a[4]))) : 0u;
+        AudioParamId pid = AudioParamId::Gain;
+        if (pname == "gain") pid = AudioParamId::Gain;
+        else if (pname == "frequency") pid = AudioParamId::Frequency;
+        else if (pname == "detune") pid = AudioParamId::Detune;
+        else if (pname == "Q") pid = AudioParamId::Q;
+        else if (pname == "playbackRate") pid = AudioParamId::PlaybackRate;
+        else if (pname == "pan") pid = AudioParamId::Pan;
+        else if (pname == "delayTime") pid = AudioParamId::DelayTime;
+        else if (pname == "threshold") pid = AudioParamId::Threshold;
+        else if (pname == "knee") pid = AudioParamId::Knee;
+        else if (pname == "ratio") pid = AudioParamId::Ratio;
+        else if (pname == "attack") pid = AudioParamId::Attack;
+        else if (pname == "release") pid = AudioParamId::Release;
+        else return JS_FALSE;
+        return it->second->connect_param(src, dst, pid, so) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_wa_connect_param"));
+
+    set_hook(b, rt, "__brwsr_wa_disconnect", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_UNDEF;
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return JS_UNDEF;
+        uint32_t src = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        uint32_t dst = (argc >= 3) ? static_cast<uint32_t>(std::max(0.0, toNumber(a[2]))) : 0u;
+        if (dst > 0) it->second->disconnect_target(src, dst);
+        else it->second->disconnect(src);
+        return JS_UNDEF;
+    }, "__brwsr_wa_disconnect"));
+
+    set_hook(b, rt, "__brwsr_wa_param", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 4) return fromNum(0);
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return fromNum(0);
+        uint32_t nid = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        std::string pname = r->toString(a[2]);
+        std::string op = r->toString(a[3]);
+        AudioParamId pid = AudioParamId::Gain;
+        if (pname == "gain") pid = AudioParamId::Gain;
+        else if (pname == "frequency") pid = AudioParamId::Frequency;
+        else if (pname == "detune") pid = AudioParamId::Detune;
+        else if (pname == "Q") pid = AudioParamId::Q;
+        else if (pname == "playbackRate") pid = AudioParamId::PlaybackRate;
+        else if (pname == "pan") pid = AudioParamId::Pan;
+        else if (pname == "delayTime") pid = AudioParamId::DelayTime;
+        else if (pname == "threshold") pid = AudioParamId::Threshold;
+        else if (pname == "knee") pid = AudioParamId::Knee;
+        else if (pname == "ratio") pid = AudioParamId::Ratio;
+        else if (pname == "attack") pid = AudioParamId::Attack;
+        else if (pname == "release") pid = AudioParamId::Release;
+        else return fromNum(0);
+        WebAudioParam* p = it->second->get_param(nid, pid);
+        if (!p) return fromNum(0);
+        const double v0 = (argc >= 5) ? toNumber(a[4]) : 0.0;
+        const double v1 = (argc >= 6) ? toNumber(a[5]) : 0.0;
+        const double v2 = (argc >= 7) ? toNumber(a[6]) : 0.0;
+        if (op == "get") return fromNum(static_cast<double>(p->value_at(it->second->current_time())));
+        if (op == "set") p->set_value(static_cast<float>(v0));
+        else if (op == "setAt") p->set_value_at_time(static_cast<float>(v0), v1);
+        else if (op == "linRamp") p->linear_ramp_to_value_at_time(static_cast<float>(v0), v1, it->second->current_time());
+        else if (op == "expRamp") p->exponential_ramp_to_value_at_time(static_cast<float>(v0), v1, it->second->current_time());
+        else if (op == "target") p->set_target_at_time(static_cast<float>(v0), v1, v2);
+        else if (op == "cancel") p->cancel_scheduled_values(v0);
+        return fromNum(static_cast<double>(p->value_at(it->second->current_time())));
+    }, "__brwsr_wa_param"));
+
+    set_hook(b, rt, "__brwsr_wa_cfg", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 3) return JS_UNDEF;
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return JS_UNDEF;
+        WebAudioContext& ctx = *it->second;
+        uint32_t nid = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        std::string op = r->toString(a[2]);
+        if (op == "oscType" && argc >= 4) {
+            std::string t = r->toString(a[3]);
+            OscWaveform w = OscWaveform::Sine;
+            if (t == "square") w = OscWaveform::Square;
+            else if (t == "sawtooth") w = OscWaveform::Sawtooth;
+            else if (t == "triangle") w = OscWaveform::Triangle;
+            ctx.set_osc_type(nid, w);
+        } else if (op == "biquadType" && argc >= 4) {
+            std::string t = r->toString(a[3]);
+            BiquadType bt = BiquadType::Lowpass;
+            if (t == "highpass") bt = BiquadType::Highpass;
+            else if (t == "bandpass") bt = BiquadType::Bandpass;
+            else if (t == "lowshelf") bt = BiquadType::Lowshelf;
+            else if (t == "highshelf") bt = BiquadType::Highshelf;
+            else if (t == "peaking") bt = BiquadType::Peaking;
+            else if (t == "notch") bt = BiquadType::Notch;
+            else if (t == "allpass") bt = BiquadType::Allpass;
+            ctx.set_biquad_type(nid, bt);
+        } else if (op == "loop" && argc >= 6) {
+            ctx.set_buffer_source_loop(nid, toNumber(a[3]) != 0.0, toNumber(a[4]), toNumber(a[5]));
+        } else if (op == "start") {
+            double when = (argc >= 4) ? toNumber(a[3]) : 0.0;
+            double off = (argc >= 5) ? toNumber(a[4]) : 0.0;
+            double dur = (argc >= 6) ? toNumber(a[5]) : -1.0;
+            ctx.start_source(nid, when, off, dur);
+        } else if (op == "stop") {
+            double when = (argc >= 4) ? toNumber(a[3]) : 0.0;
+            ctx.stop_source(nid, when);
+        } else if (op == "fftSize" && argc >= 4) {
+            return ctx.set_analyser_fft_size(nid, static_cast<uint32_t>(std::max(0.0, toNumber(a[3])))) ? JS_TRUE : JS_FALSE;
+        } else if (op == "decibels" && argc >= 5) {
+            ctx.set_analyser_decibels(nid, toNumber(a[3]), toNumber(a[4]));
+        } else if (op == "smoothing" && argc >= 4) {
+            ctx.set_analyser_smoothing(nid, toNumber(a[3]));
+        } else if (op == "reduction") {
+            return fromNum(static_cast<double>(ctx.get_compressor_reduction(nid)));
+        }
+        return JS_UNDEF;
+    }, "__brwsr_wa_cfg"));
+
+    set_hook(b, rt, "__brwsr_wa_set_buffer", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 4) return JS_UNDEF;
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return JS_UNDEF;
+        uint32_t nid = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        uint32_t sr = static_cast<uint32_t>(std::max(3000.0, toNumber(a[2])));
+        if (!isTag(a[3], TAG_ARR)) {
+            it->second->set_buffer_source_buffer(nid, nullptr);
+            return JS_UNDEF;
+        }
+        JSArray* arr = asPtr<JSArray>(a[3]);
+        if (!arr || arr->len == 0) {
+            it->second->set_buffer_source_buffer(nid, nullptr);
+            return JS_UNDEF;
+        }
+        uint32_t ch = std::min<uint32_t>(arr->len, kWebAudioMaxChannels);
+        uint32_t frames = 0;
+        if (isTag(arr->data[0], TAG_TYPED)) {
+            JSTypedArray* ta = asPtr<JSTypedArray>(arr->data[0]);
+            if (ta && ta->kind == TA_F32) frames = ta->len;
+        }
+        auto buf = std::make_shared<WebAudioBuffer>();
+        buf->allocate(ch, frames, sr);
+        for (uint32_t c = 0; c < ch; ++c) {
+            if (isTag(arr->data[c], TAG_TYPED)) {
+                JSTypedArray* ta = asPtr<JSTypedArray>(arr->data[c]);
+                if (ta && ta->data && ta->kind == TA_F32) {
+                    const uint32_t n = std::min<uint32_t>(frames, ta->len);
+                    std::memcpy(buf->channel(c), ta->data, n * sizeof(float));
+                }
+            }
+        }
+        it->second->set_buffer_source_buffer(nid, std::move(buf));
+        return JS_UNDEF;
+    }, "__brwsr_wa_set_buffer"));
+
+    set_hook(b, rt, "__brwsr_wa_biquad_resp", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 5) return JS_UNDEF;
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return JS_UNDEF;
+        uint32_t nid = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        if (!isTag(a[2], TAG_TYPED) || !isTag(a[3], TAG_TYPED) || !isTag(a[4], TAG_TYPED)) return JS_UNDEF;
+        JSTypedArray* fa = asPtr<JSTypedArray>(a[2]);
+        JSTypedArray* ma = asPtr<JSTypedArray>(a[3]);
+        JSTypedArray* pa = asPtr<JSTypedArray>(a[4]);
+        if (!fa || !ma || !pa || !fa->data || !ma->data || !pa->data ||
+            fa->kind != TA_F32 || ma->kind != TA_F32 || pa->kind != TA_F32) return JS_UNDEF;
+        size_t cnt = std::min({static_cast<size_t>(fa->len), static_cast<size_t>(ma->len), static_cast<size_t>(pa->len)});
+        it->second->get_biquad_frequency_response(
+            nid, static_cast<const float*>(fa->data),
+            static_cast<float*>(ma->data), static_cast<float*>(pa->data), cnt);
+        return JS_UNDEF;
+    }, "__brwsr_wa_biquad_resp"));
+
+    set_hook(b, rt, "__brwsr_wa_analyser", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 4 || !isTag(a[3], TAG_TYPED)) return JS_UNDEF;
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return JS_UNDEF;
+        uint32_t nid = static_cast<uint32_t>(std::max(0.0, toNumber(a[1])));
+        std::string op = r->toString(a[2]);
+        JSTypedArray* ta = asPtr<JSTypedArray>(a[3]);
+        if (!ta || !ta->data || ta->len == 0) return JS_UNDEF;
+        if (op == "ftd" && ta->kind == TA_F32) {
+            it->second->get_float_time_domain_data(nid, static_cast<float*>(ta->data), ta->len);
+        } else if (op == "btd" && (ta->kind == TA_U8 || ta->kind == TA_U8C)) {
+            it->second->get_byte_time_domain_data(nid, static_cast<uint8_t*>(ta->data), ta->len);
+        } else if (op == "ffd" && ta->kind == TA_F32) {
+            it->second->get_float_frequency_data(nid, static_cast<float*>(ta->data), ta->len);
+        } else if (op == "bfd" && (ta->kind == TA_U8 || ta->kind == TA_U8C)) {
+            it->second->get_byte_frequency_data(nid, static_cast<uint8_t*>(ta->data), ta->len);
+        }
+        return JS_UNDEF;
+    }, "__brwsr_wa_analyser"));
+
+    set_hook(b, rt, "__brwsr_wa_render_offline", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_NULL;
+        uint32_t cid = static_cast<uint32_t>(std::max(0.0, toNumber(a[0])));
+        auto it = br->audio_contexts.find(cid);
+        if (it == br->audio_contexts.end() || !it->second) return JS_NULL;
+        WebAudioBuffer buf;
+        if (!it->second->render_offline(buf)) return JS_NULL;
+        std::vector<uint32_t> ended;
+        it->second->drain_ended_nodes(ended);
+
+        std::vector<JSVal> roots;
+        roots.reserve(3 + buf.channels);
+        JSObject* obj = r->newObject(0, r->objProto);
+        roots.push_back(fromPtr(TAG_OBJ, obj));
+        JSArray* ch_arr = r->newArray(buf.channels);
+        roots.push_back(fromPtr(TAG_ARR, ch_arr));
+        JSArray* end_arr = r->newArray(static_cast<u32>(ended.size()));
+        roots.push_back(fromPtr(TAG_ARR, end_arr));
+        GcFrame gf{r->gcTop, roots.data(), roots.size()};
+        r->gcTop = &gf;
+
+        ch_arr->len = 0;
+        for (uint32_t c = 0; c < buf.channels; ++c) {
+            JSTypedArray* ta = r->newTypedArray(TA_F32, buf.length);
+            if (ta && ta->data && buf.length > 0) {
+                std::memcpy(ta->data, buf.channel(c), buf.length * sizeof(float));
+            }
+            ch_arr->data[c] = fromPtr(TAG_TYPED, ta);
+            ch_arr->len = c + 1;
+        }
+        end_arr->len = static_cast<u32>(ended.size());
+        for (size_t i = 0; i < ended.size(); ++i) {
+            end_arr->data[i] = fromNum(static_cast<double>(ended[i]));
+        }
+        r->setObjProp(obj, r->internProp("sampleRate"), fromNum(static_cast<double>(buf.sample_rate)));
+        r->setObjProp(obj, r->internProp("numberOfChannels"), fromNum(static_cast<double>(buf.channels)));
+        r->setObjProp(obj, r->internProp("length"), fromNum(static_cast<double>(buf.length)));
+        r->setObjProp(obj, r->internProp("channels"), roots[1]);
+        r->setObjProp(obj, r->internProp("ended"), roots[2]);
+        r->gcTop = gf.prev;
+        return roots[0];
+    }, "__brwsr_wa_render_offline"));
+
+    set_hook(b, rt, "__brwsr_wa_decode", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1) return JS_NULL;
+        std::vector<uint8_t> bytes;
+        if (!extract_bytes_val(r, a[0], bytes) || bytes.empty()) return JS_NULL;
+        WebAudioBuffer buf;
+        bool ok = false;
+        if (br->audio_decode_handler && *br->audio_decode_handler) {
+            uint32_t rate = 0, ch = 0;
+            std::vector<float> pcm;
+            if ((*br->audio_decode_handler)(bytes.data(), bytes.size(), rate, ch, pcm) &&
+                !pcm.empty() && rate > 0 && ch > 0) {
+                const uint32_t frames = static_cast<uint32_t>(pcm.size() / ch);
+                if (frames > 0) {
+                    buf.allocate(ch, frames, rate);
+                    for (uint32_t c = 0; c < buf.channels; ++c) {
+                        float* dst = buf.channel(c);
+                        for (uint32_t i = 0; i < frames; ++i) {
+                            dst[i] = pcm[static_cast<size_t>(i) * ch + c];
+                        }
+                    }
+                    ok = true;
+                }
+            }
+        }
+        if (!ok) {
+            ok = decode_web_audio_data(bytes.data(), bytes.size(), buf);
+        }
+        if (!ok || buf.length == 0) return JS_NULL;
+
+        JSObject* obj = r->newObject(0, r->objProto);
+        JSArray* ch_arr = r->newArray(buf.channels);
+        JSVal roots[2] = {fromPtr(TAG_OBJ, obj), fromPtr(TAG_ARR, ch_arr)};
+        GcFrame gf{r->gcTop, roots, 2};
+        r->gcTop = &gf;
+        ch_arr->len = 0;
+        for (uint32_t c = 0; c < buf.channels; ++c) {
+            JSTypedArray* ta = r->newTypedArray(TA_F32, buf.length);
+            if (ta && ta->data && buf.length > 0) {
+                std::memcpy(ta->data, buf.channel(c), buf.length * sizeof(float));
+            }
+            ch_arr->data[c] = fromPtr(TAG_TYPED, ta);
+            ch_arr->len = c + 1;
+        }
+        r->setObjProp(obj, r->internProp("sampleRate"), fromNum(static_cast<double>(buf.sample_rate)));
+        r->setObjProp(obj, r->internProp("numberOfChannels"), fromNum(static_cast<double>(buf.channels)));
+        r->setObjProp(obj, r->internProp("length"), fromNum(static_cast<double>(buf.length)));
+        r->setObjProp(obj, r->internProp("channels"), roots[1]);
+        r->gcTop = gf.prev;
+        return roots[0];
+    }, "__brwsr_wa_decode"));
+
     // Bootstrap inputs for the Web API prelude
     set_hook(b, rt, "__brwsr_url", fromPtr(TAG_STR, rt->newString(b->url)));
     set_hook(b, rt, "__brwsr_vw", fromNum(static_cast<double>(b->vw)));
@@ -23093,6 +24051,7 @@ void JsEngine::notify_node_destroyed(const Node* n) {
     b.win_name_map.clear();
     b.mo_direct_targets.erase(id);
     b.mo_subtree_targets.erase(id);
+    b.mse.detach_node(n);
 }
 
 bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
@@ -24317,7 +25276,55 @@ double JsEngine::next_wakeup_ms() const {
     if (!rt.timers.empty()) due = rt.timers.front().fireAtMs;
     if (!state->bridge.frame_callbacks.empty()) due = std::min(due, state->bridge.next_frame_ms);
     if (const double retry = state->bridge.storage->retry_ms(); retry > 0.0) due = std::min(due, vmNowMs() + retry);
+    if (!state->bridge.virtual_time) {
+        for (const auto& kv : state->bridge.audio_contexts) {
+            if (kv.second && kv.second->has_active_sources()) {
+                due = std::min(due, vmNowMs() + 10.0);
+                break;
+            }
+        }
+    }
     return std::isfinite(due) ? std::max(0.0, due - vmNowMs()) : -1.0;
+}
+
+static void step_live_web_audio(JSRuntime* rt_ptr, DomBridge& br, double dt_sec) {
+    if (!rt_ptr || br.detached || br.audio_contexts.empty() || dt_sec <= 0.0) return;
+    std::vector<std::pair<uint32_t, uint32_t>> ended_events;
+    for (auto& kv : br.audio_contexts) {
+        WebAudioContext* ctx = kv.second.get();
+        if (!ctx || ctx->is_offline() || ctx->state() != AudioContextState::Running) continue;
+        br.audio_step_scratch.clear();
+        const size_t frames = ctx->render_live_step(dt_sec, br.audio_step_scratch);
+        if (frames > 0 && br.audio_push_handler && *br.audio_push_handler) {
+            (*br.audio_push_handler)(br.audio_step_scratch.data(), br.audio_step_scratch.size(),
+                                     ctx->sample_rate(), ctx->output_channels());
+        }
+        std::vector<uint32_t> ended;
+        ctx->drain_ended_nodes(ended);
+        for (uint32_t nid : ended) ended_events.push_back({kv.first, nid});
+    }
+    if (!ended_events.empty() && !br.detached) {
+        JSVal volatile fn_vol = get_hook(&br, rt_ptr, "__brwsr_wa_on_ended");
+        if (isTag(fn_vol, TAG_FUNC)) {
+            for (const auto& ev : ended_events) {
+                if (br.detached) break;
+                ErrFrame ef;
+                rt_ptr->pushErrFrame(ef);
+                if (setjmp(ef.env) == 0) {
+                    JSVal fn_local = fn_vol;
+                    JSVal args[3] = { fromNum(static_cast<double>(ev.first)), fromNum(static_cast<double>(ev.second)), fn_local };
+                    GcFrame gf{rt_ptr->gcTop, args, 3};
+                    rt_ptr->gcTop = &gf;
+                    rt_ptr->runFunc(asPtr<JSClosure>(fn_local), rt_ptr->globalThisVal, args, 2);
+                    rt_ptr->gcTop = gf.prev;
+                    rt_ptr->errTop = ef.prev;
+                } else {
+                    rt_ptr->errTop = ef.prev;
+                    report_uncaught_error(*rt_ptr, rt_ptr->thrownVal);
+                }
+            }
+        }
+    }
 }
 
 void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
@@ -24330,6 +25337,24 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames
     }
     JSRuntime* volatile rt_ptr = state->rt.get();
     DomBridge& br = state->bridge;
+
+    // Step active live Web Audio contexts (silent/headless-safe when audio_push_handler ignores headless)
+    if (!br.audio_contexts.empty()) {
+        double audio_dt_sec = 0.0;
+        if (br.virtual_time) {
+            audio_dt_sec = std::max(0.0, advance_ms) * 0.001;
+        } else {
+            const double now_ms = vmNowMs();
+            if (br.audio_last_step_ms > 0.0 && now_ms > br.audio_last_step_ms) {
+                audio_dt_sec = std::min(0.05, (now_ms - br.audio_last_step_ms) * 0.001);
+            }
+            br.audio_last_step_ms = now_ms;
+        }
+        if (audio_dt_sec > 0.0) {
+            step_live_web_audio(rt_ptr, br, audio_dt_sec);
+            if (br.detached) return;
+        }
+    }
 
 #ifdef RIVR_JS_WASM
     if (rt_ptr->hasReadyWasmAsync()) {
