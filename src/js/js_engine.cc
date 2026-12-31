@@ -2140,6 +2140,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
     std::string val_buf, style_buf;
     std::string_view val = close_blocks(trim_view(val_in), val_buf);
     if (strip_important_view(val).size() != val.size()) return; // the priority is not a part of the value
+    if (!(n->owner_doc && n->owner_doc->quirks) && lacks_unit(prop, val)) return; // the old value stays
     std::string decl(val);
     if (important) decl += " !important";
     std::string_view style = close_blocks(n->attr("style"), style_buf);

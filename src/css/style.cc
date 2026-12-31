@@ -90,6 +90,66 @@ struct ContainerUnitsScope {
     ContainerUnitsScope& operator=(const ContainerUnitsScope&) = delete;
 };
 
+// Whether a property takes lengths and no numbers, and is on the list of the unitless length quirk (Quirks Mode 3.2)
+enum class LengthUse : uint8_t { Other, Length, Quirky };
+LengthUse length_use(PropId id) {
+    using P = PropId;
+    switch (id) {
+    case P::Width: case P::Height: case P::MinWidth: case P::MaxWidth: case P::MinHeight: case P::MaxHeight:
+    case P::Top: case P::Right: case P::Bottom: case P::Left:
+    case P::Margin: case P::MarginTop: case P::MarginRight: case P::MarginBottom: case P::MarginLeft:
+    case P::Padding: case P::PaddingTop: case P::PaddingRight: case P::PaddingBottom: case P::PaddingLeft:
+    case P::BorderWidth: case P::BorderTopWidth: case P::BorderRightWidth: case P::BorderBottomWidth: case P::BorderLeftWidth:
+    case P::BorderSpacing: case P::BackgroundPosition: case P::FontSize: case P::LetterSpacing: case P::TextIndent: case P::VerticalAlign:
+        return LengthUse::Quirky;
+    case P::InlineSize: case P::BlockSize: case P::MinInlineSize: case P::MaxInlineSize: case P::MinBlockSize: case P::MaxBlockSize:
+    case P::Inset: case P::InsetInline: case P::InsetBlock: case P::InsetBlockStart: case P::InsetInlineEnd: case P::InsetBlockEnd: case P::InsetInlineStart:
+    case P::MarginInline: case P::MarginBlock: case P::MarginBlockStart: case P::MarginInlineEnd: case P::MarginBlockEnd: case P::MarginInlineStart:
+    case P::PaddingInline: case P::PaddingBlock: case P::PaddingBlockStart: case P::PaddingInlineEnd: case P::PaddingBlockEnd: case P::PaddingInlineStart:
+    case P::Border: case P::BorderTop: case P::BorderRight: case P::BorderBottom: case P::BorderLeft:
+    case P::BorderBlock: case P::BorderInline: case P::BorderBlockStart: case P::BorderInlineEnd: case P::BorderBlockEnd: case P::BorderInlineStart:
+    case P::BorderRadius: case P::BorderTopLeftRadius: case P::BorderTopRightRadius: case P::BorderBottomLeftRadius: case P::BorderBottomRightRadius:
+    case P::Outline: case P::OutlineWidth: case P::OutlineOffset: case P::TransformOrigin: case P::ObjectPosition:
+    case P::BackgroundSize: case P::BackgroundPositionX: case P::BackgroundPositionY: case P::TextDecorationThickness: case P::TextUnderlineOffset:
+    case P::Gap: case P::GridGap: case P::RowGap: case P::GridRowGap: case P::ColumnGap: case P::GridColumnGap: case P::ColumnWidth: case P::ColumnRule: case P::ColumnRuleWidth:
+    case P::ScrollPadding: case P::ScrollPaddingTop: case P::ScrollPaddingRight: case P::ScrollPaddingBottom: case P::ScrollPaddingLeft: case P::ScrollPaddingBlock: case P::ScrollPaddingInline:
+    case P::ScrollMargin: case P::ScrollMarginTop: case P::ScrollMarginRight: case P::ScrollMarginBottom: case P::ScrollMarginLeft: case P::ScrollMarginBlock: case P::ScrollMarginInline:
+        return LengthUse::Length;
+    default: return LengthUse::Other;
+    }
+}
+
+// Whether a number other than 0 stands in the value without a unit, outside of functions
+bool has_plain_number(std::string_view v) {
+    int depth = 0;
+    for (size_t i = 0; i < v.size();) {
+        const char c = v[i];
+        float n = 0.0f;
+        const size_t len = depth == 0 && (is_ascii_digit(c) || c == '.' || c == '-' || c == '+') ? scan_css_number(v.substr(i), n) : 0;
+        if (len > 0 && n != 0.0f && (i + len == v.size() || is_ascii_space(v[i + len]) || v[i + len] == ',' || v[i + len] == '/')) return true;
+        if (len > 0) i += len;
+        while (i < v.size() && !is_ascii_space(v[i]) && v[i] != ',' && v[i] != '/' && v[i] != '(' && v[i] != ')') ++i;
+        if (i < v.size()) depth += v[i] == '(' ? 1 : v[i] == ')' ? -1 : 0;
+        ++i;
+    }
+    return false;
+}
+
+#ifndef BRWSR_KRNL
+thread_local bool g_unitless_px = false;
+#else
+bool g_unitless_px = false;
+#endif
+
+// While it exists a number without a unit is a length in px
+struct UnitlessScope {
+    bool outer;
+    explicit UnitlessScope(bool on) : outer(std::exchange(g_unitless_px, on)) {}
+    ~UnitlessScope() { g_unitless_px = outer; }
+    UnitlessScope(const UnitlessScope&) = delete;
+    UnitlessScope& operator=(const UnitlessScope&) = delete;
+};
+
 // A length in cqw, cqh, cqi, cqb, cqmin or cqmax; of the window outside of a container
 bool container_length(std::string_view unit, float v, float vw, float vh, float& px) {
     if (!ascii_istarts_with(unit, "cq")) return false;
@@ -368,6 +428,7 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
     if (u == 0) return false;
     v = limit_length(v);
     std::string_view unit = s.substr(u);
+    if (unit.empty() && v != 0.0f && !g_unitless_px) return false;
     if (unit.empty() || ascii_ieq(unit, "px")) out = {v, 0, Length::Unit::Px};
     else if (float px = 0.0f; container_length(unit, v, vw, vh, px)) out = {px, 0, Length::Unit::Px};
     else if (unit == "%") out = {v, 0, Length::Unit::Percent};
@@ -429,10 +490,8 @@ void parse_edges(std::string_view val, Edges& e, float font_px, float root_px, f
     auto toks = split_css_tokens(val);
     Length v[4];
     int cnt = 0;
-    for (auto t : toks) {
-        if (cnt >= 4) break;
-        if (parse_length(t, v[cnt], font_px, root_px, vw, vh)) ++cnt;
-    }
+    for (auto t : toks)
+        if (cnt == 4 || !parse_length(t, v[cnt++], font_px, root_px, vw, vh)) return;
     if (cnt == 1) e.top = e.right = e.bottom = e.left = v[0];
     else if (cnt == 2) { e.top = e.bottom = v[0]; e.right = e.left = v[1]; }
     else if (cnt == 3) { e.top = v[0]; e.right = e.left = v[1]; e.bottom = v[2]; }
@@ -1081,9 +1140,8 @@ bool parse_flex_basis(std::string_view v, Length& out, float font_px, float root
     if (ascii_ieq(v, "auto")) l = Length::auto_len();
     else if (!ascii_ieq(v, "content")) {
         float n = 0.0f;
-        const size_t end = scan_css_number(v, n);
-        if (!parse_length(v, l, font_px, root_px, vw, vh) || l.is_auto() || l.unit == Length::Unit::Fr || n < 0.0f ||
-            (end == v.size() && n != 0.0f)) return false;
+        scan_css_number(v, n);
+        if (!parse_length(v, l, font_px, root_px, vw, vh) || l.is_auto() || l.unit == Length::Unit::Fr || n < 0.0f) return false;
     }
     out = l;
     return true;
@@ -2354,10 +2412,12 @@ bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, flo
         st.line_height_px = -1.0f;
         return true;
     }
+    const bool number = is_unitless(val);
+    const UnitlessScope unitless(number);
     if (!parse_length(val, l, font_px, root_px, vw, vh) || l.is_auto()) return false;
     const float v = l.resolve(font_px, font_px, root_px, vw, vh);
     if (!(v >= 0.0f) || !std::isfinite(v)) return false;
-    if (is_unitless(val)) {
+    if (number) {
         st.line_height = v;
         st.line_height_px = -1.0f;
     } else {
@@ -2515,6 +2575,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
 
     if (!known_keyword(pid, val)) return;
+    const LengthUse use = length_use(pid);
+    const UnitlessScope unitless(use == LengthUse::Quirky && g_container_units && g_container_units->node->owner_doc && g_container_units->node->owner_doc->quirks);
+    if (use != LengthUse::Other && !g_unitless_px && has_plain_number(val)) return;
     const float fp = st.font_size;
     auto transform_length = [&](const Length& l) {
         using U = Length::Unit;
@@ -5418,16 +5481,30 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         // Pass 2b: HTML5 §15 Rendering — Presentational Hints (specificity 0, start of author origin)
         if (hints) {
             const std::string& tag = node->tag;
-            auto parse_html_dim = [&](std::string_view raw, Length& out) {
+            // HTML 2.4.4.4: what follows the number is ignored, unless it is a percent sign
+            auto parse_html_dim = [](std::string_view raw, Length& out, bool zero = true) {
                 raw = trim_view(raw);
-                if (raw.empty()) return;
-                parse_length(raw, out, st.font_size, root_font, vw, vh);
+                size_t end = 0;
+                while (end < raw.size() && is_ascii_digit(raw[end])) ++end;
+                if (end == 0) return false;
+                if (end < raw.size() && raw[end] == '.') while (++end < raw.size() && is_ascii_digit(raw[end])) {}
+                float v = 0.0f;
+                scan_css_number(raw.substr(0, end), v);
+                if (v == 0.0f && !zero) return false;
+                v = limit_length(v);
+                out = end < raw.size() && raw[end] == '%' ? Length::pct(v) : Length::px(v);
+                return true;
             };
-            if (tag == "img" || tag == "svg" || tag == "video" || tag == "canvas" ||
+            if (tag == "svg") { // the attributes of SVG are lengths of CSS or numbers
+                const UnitlessScope unitless(true);
+                parse_length(node->attr("width"), st.width, st.font_size, root_font, vw, vh);
+                parse_length(node->attr("height"), st.height, st.font_size, root_font, vw, vh);
+            } else if (tag == "img" || tag == "video" || tag == "canvas" ||
                 tag == "iframe" || tag == "object" || tag == "embed" ||
                 tag == "table" || tag == "td" || tag == "th" || tag == "tr" || tag == "hr" || tag == "col" || tag == "colgroup") {
-                if (node->has_attr("width")) parse_html_dim(node->attr("width"), st.width);
-                if (node->has_attr("height")) parse_html_dim(node->attr("height"), st.height);
+                const bool zero = tag == "tr" || tag == "hr" || tag[0] != 't' ? !tag.starts_with("col") : false; // tables ignore 0
+                parse_html_dim(node->attr("width"), st.width, zero);
+                parse_html_dim(node->attr("height"), st.height, zero);
             }
             if (node->has_attr("align")) {
                 std::string_view al = trim_view(node->attr("align"));
@@ -5516,7 +5593,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (tbl && tbl->tag == "table") {
                     if (tbl->has_attr("cellpadding")) {
                         Length cp;
-                        if (parse_length(tbl->attr("cellpadding"), cp, st.font_size, root_font, vw, vh))
+                        if (parse_html_dim(tbl->attr("cellpadding"), cp))
                             st.padding.top = st.padding.right = st.padding.bottom = st.padding.left = cp;
                     }
                     if (tbl->has_attr("border")) {
@@ -6724,6 +6801,10 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     }
 }
 
+bool lacks_unit(std::string_view prop, std::string_view val) {
+    return length_use(lookup_prop_id(prop)) != LengthUse::Other && !contains_var(val) && has_plain_number(val);
+}
+
 bool supports_declaration(std::string_view prop, std::string_view val) {
     if (prop.empty() || val.empty()) return false;
     if (prop.starts_with("--")) return true;
@@ -6731,6 +6812,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     if (pid == PropId::Unknown || prop.starts_with("-moz-") || prop.starts_with("-ms-")) return false;
     const auto one_of = [&](std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), val) != words.end(); };
     if (one_of({"inherit", "initial", "unset", "revert", "revert-layer"}) || val.find("var(") != std::string_view::npos) return true;
+    if (lacks_unit(prop, val)) return false;
     const auto color = [&] {
         Color c;
         return val == "currentcolor" || parse_css_color(val, c);

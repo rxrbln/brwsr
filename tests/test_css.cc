@@ -3356,6 +3356,27 @@ void test_static_positions_and_svg() {
     if (red.find("48") == std::string::npos) std::fprintf(stderr, "%s\n", red.c_str());
 }
 
+// CSS Values 5.2 and Quirks Mode 3.2: numbers without a unit are lengths in quirks mode only, and for some properties
+void test_unitless_lengths() {
+    const std::string page = "<style>.a{width:70px;width:7}.b{border:3px solid;border:7 solid}.c{margin:1px;margin:7 8 px}.d{margin:1px;margin:7 8}.e{inline-size:70px;inline-size:7}"
+                             ".f{--x:7;width:var(--x)}.g{line-height:1;line-height:2;font-size:10px}.h{height:9px;height:-0.0}.i{font:20px/1 serif;font:7 serif}</style>"
+                             "<div class=a></div><div class=b></div><div class=c></div><div class=d></div><div class=e></div><div class=f></div><div class=g></div><div class=h></div><div class=i></div>"
+                             "<img id=m width=5em height=' 7.5 '><table><tr><td id=t width=0 height=40%x></table><svg id=s width=2em height=30></svg><p id=j style='font-size:10px;width:50px'></p>";
+    const char* script = "const cs = s => getComputedStyle(document.querySelector(s)); const p = document.querySelector('#j'); p.style.width = 5; p.style.setProperty('gap', '4');"
+                         "[cs('.a').width, cs('.b').borderTopWidth, cs('.c').marginLeft, cs('.d').marginLeft, cs('.e').width, cs('.f').width == '7px', cs('.g').lineHeight, cs('.h').height, cs('.i').fontSize,"
+                         " cs('#m').width, cs('#m').height, cs('#s').width, cs('#s').height, cs('#j').width, p.style.gap, CSS.supports('width', '7'), CSS.supports('width', '0')].join(' ')";
+    for (const bool quirks : {false, true}) {
+        Browser b(800, 600, true);
+        b.load_html((quirks ? "" : "<!DOCTYPE html>") + page, Url::parse("https://units.test/"));
+        b.update();
+        std::string r, e;
+        CHECK(b.js_engine().eval(script, &r, &e));
+        const std::string want = quirks ? "7px 3px 1px 8px 70px true 20px 0px 20px 5px 7.5px 32px 30px 5px  false true" : "70px 3px 1px 1px 70px false 20px 0px 20px 5px 7.5px 32px 30px 50px  false true";
+        CHECK(r == want);
+        if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want.c_str());
+    }
+}
+
 // CSS 2.1 10.7: the smallest height wins over the largest one
 void test_min_max_height() {
     Browser b(800, 600, true);
@@ -3710,6 +3731,7 @@ void run_css_tests() {
     test_namespaces();
     test_supports();
     test_min_max_height();
+    test_unitless_lengths();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();
