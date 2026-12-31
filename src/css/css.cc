@@ -121,7 +121,7 @@ bool one_of(std::string_view s, const std::string_view (&names)[N]) {
 bool is_unmatched_pseudo_class(std::string_view p) {
     static constexpr std::string_view kNames[] = {
         "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range", "autofill", "-webkit-autofill",
-        "fullscreen", "-webkit-full-screen", "modal", "open", "popover-open", "picture-in-picture", "playing", "paused",
+        "fullscreen", "-webkit-full-screen", "open", "picture-in-picture", "playing", "paused",
         "seeking", "buffering", "stalled", "muted", "volume-locked", "current", "past", "future", "target-current",
         "target-within", "local-link", "active-view-transition", "host-context(", "state(", "active-view-transition-type(",
         // Parts of ::-webkit-scrollbar
@@ -197,6 +197,10 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             break;
         case 'p':
             if (p == "placeholder-shown") pp.kind = ParsedPseudo::Kind::PlaceholderShown;
+            else if (p == "popover-open") pp.kind = ParsedPseudo::Kind::PopoverOpen;
+            break;
+        case 'm':
+            if (p == "modal") pp.kind = ParsedPseudo::Kind::Modal;
             break;
         case 'r':
             if (p == "root") pp.kind = ParsedPseudo::Kind::Root;
@@ -2211,6 +2215,12 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::FocusVisible:
             if (!node->focused || !node->focus_visible) return false;
             break;
+        case ParsedPseudo::Kind::Modal:
+            if (!node->top_layer || node->tag != "dialog") return false;
+            break;
+        case ParsedPseudo::Kind::PopoverOpen:
+            if (!node->top_layer || !node->has_attr("popover")) return false;
+            break;
         case ParsedPseudo::Kind::FocusWithin:
             if (!node->focus_within) return false;
             break;
@@ -2614,6 +2624,7 @@ PropId lookup_prop_id(std::string_view p) {
     switch (p[0]) {
     case '-':
         if (p == "-webkit-backdrop-filter") return PropId::WebkitBackdropFilter;
+        if (p == "-webkit-appearance") return PropId::Appearance;
         if (p == "-webkit-background-clip") return PropId::WebkitBackgroundClip;
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
@@ -2622,6 +2633,7 @@ PropId lookup_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 'a':
         if (p == "align-items") return PropId::AlignItems;
+        if (p == "appearance") return PropId::Appearance;
         if (p == "align-self") return PropId::AlignSelf;
         if (p == "align-content") return PropId::AlignContent;
         if (p == "aspect-ratio") return PropId::AspectRatio;
@@ -2772,6 +2784,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "letter-spacing") return PropId::LetterSpacing;
         if (p == "list-style") return PropId::ListStyle;
         if (p == "list-style-type") return PropId::ListStyleType;
+        if (p == "list-style-position") return PropId::ListStylePosition;
         if (p == "line-clamp") return PropId::LineClamp;
         return PropId::Unknown;
     case 'm':

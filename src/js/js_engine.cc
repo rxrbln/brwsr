@@ -5098,6 +5098,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   function _applyTopLayerStyle(el, zIndex) {
+    _H.__brwsr_set_top_layer(el, true);
     if (!el._brwsr_saved_tl) {
       el._brwsr_saved_tl = {
         position: el.style ? el.style.position : '',
@@ -5112,6 +5113,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   function _restoreTopLayerStyle(el) {
+    _H.__brwsr_set_top_layer(el, false);
     const sv = el._brwsr_saved_tl;
     if (!sv) return;
     el._brwsr_saved_tl = null;
@@ -22654,6 +22656,11 @@ void init_dom_bindings(DomBridge* b) {
         }
         return JS_UNDEF;
     }, "__brwsr_mark_defined"));
+    set_hook(b, rt, "__brwsr_set_top_layer", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (n && n->owner_doc) n->owner_doc->set_top_layer(n, a[1] == JS_TRUE);
+        return JS_UNDEF;
+    }, "__brwsr_set_top_layer"));
     set_hook(b, rt, "__brwsr_mark_node_defined", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;

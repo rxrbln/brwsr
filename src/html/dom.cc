@@ -38,6 +38,7 @@ void set_state(Node* n, StyleState state, bool on) {
     case StyleState::Active:      old = n->active; n->active = on; break;
     case StyleState::Focus:       old = n->focused; n->focused = on; break;
     case StyleState::FocusWithin: old = n->focus_within; n->focus_within = on; break;
+    case StyleState::TopLayer:    old = n->top_layer; n->top_layer = on; break;
     case StyleState::Defined:     old = n->custom_defined; n->custom_defined = on; break;
     default: return;
     }
@@ -1238,6 +1239,8 @@ void Document::set_focused(Node* node) {
     dirty_layout = true; // carets and control borders
     dirty_paint = true;
 }
+
+void Document::set_top_layer(Node* node, bool on) { set_state(node, StyleState::TopLayer, on); }
 
 void Document::define_custom_element(std::string_view tag) {
     std::string low = ascii_lower(tag);

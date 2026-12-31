@@ -422,6 +422,8 @@ struct ComputedStyle {
     bool      isolate = false;         // isolation: isolate / contain: layout|paint / will-change
     bool      has_clearfix = false;    // ::after { clear: both }
     ListStyle list_style = ListStyle::Disc; // list-style-type
+    bool list_style_inside = false;
+    bool appearance_none = false;
     int       z_index = 0;
     bool      z_index_auto = true;
     float     aspect_ratio = 0.0f; // width / height, 0 = auto
@@ -738,7 +740,7 @@ struct StyleRuleCache {
     void clear() { compiled.reset(); }
 };
 
-const Stylesheet& default_ua_stylesheet();
+const Stylesheet& default_ua_stylesheet(bool quirks = false);
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         const MediaEnv& env);
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,

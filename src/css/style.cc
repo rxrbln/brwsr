@@ -1236,8 +1236,10 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Clear: reset(&S::clear_mode); break;
     case PropId::Visibility: inherit(&S::visible); break;
     case PropId::PointerEvents: inherit(&S::pointer_events_none); break;
-    case PropId::ListStyle:
+    case PropId::ListStyle: inherit(&S::list_style, &S::list_style_inside); break;
     case PropId::ListStyleType: inherit(&S::list_style); break;
+    case PropId::ListStylePosition: inherit(&S::list_style_inside); break;
+    case PropId::Appearance: reset(&S::appearance_none); break;
     case PropId::BoxSizing: reset(&S::box_sizing); break;
     case PropId::Overflow: reset(&S::overflow, &S::overflow_x, &S::overflow_y); break;
     case PropId::OverflowX: reset(&S::overflow_x); break;
@@ -2140,7 +2142,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.pointer_events_none = false;
         break;
     }
-    case PropId::ListStyle: st.list_style = parse_list_style_shorthand(val); break;
+    case PropId::ListStyle: {
+        st.list_style = parse_list_style_shorthand(val);
+        const auto toks = split_ws(val);
+        st.list_style_inside = std::any_of(toks.begin(), toks.end(), [](std::string_view t) { return ascii_ieq(t, "inside"); });
+        break;
+    }
+    case PropId::ListStylePosition: st.list_style_inside = ascii_ieq(val, "inside"); break;
+    case PropId::Appearance: st.appearance_none = ascii_ieq(val, "none"); break;
     case PropId::ListStyleType: st.list_style = parse_list_style(val); break;
     case PropId::BoxSizing: {
         if (ascii_ieq(val, "border-box")) st.box_sizing = BoxSizing::BorderBox;
@@ -4731,6 +4740,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.visible = parent->visible;
         st.pointer_events_none = parent->pointer_events_none;
         st.list_style = parent->list_style;
+        st.list_style_inside = parent->list_style_inside;
     }
     st.custom_props = inherit_custom_props(parent, root_custom_props);
     st.in_svg = node->tag == "svg" || (parent && parent->in_svg && node->tag != "foreignobject");
@@ -5553,30 +5563,54 @@ void collect_dirty_subtrees(Node* root, std::vector<Node*>& out) {
 
 } // namespace
 
-const Stylesheet& default_ua_stylesheet() {
-    static const Stylesheet kUa = parse_css(R"CSS(
-        head, title, meta, link, style, script, noscript, template, param, source { display: none !important; }
+// HTML 15 "Rendering"; colors of controls as in other browsers
+constexpr std::string_view kUaCss = R"CSS(
+        area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title { display: none; }
+        noscript, input[type="hidden" i], audio:not([controls]) { display: none !important; }
+        [hidden], dialog:not([open]), [popover]:not(:popover-open) { display: none; }
         picture, slot { display: contents; }
-        [hidden] { display: none !important; }
-        dialog:not([open]) { display: none !important; }
-        details:not([open]) > :not(summary) { display: none; }
-        input[type="hidden"] { display: none !important; }
-        html, body, div, p, section, article, aside, header, footer, main, nav, figure, figcaption,
-        blockquote, pre, hr, form, fieldset, dl, dt, dd, address, details, summary, hgroup, center { display: block; }
-        center { text-align: -webkit-center; }
-        html { color: #111827; font-size: 16px; }
+        html, body, address, article, aside, blockquote, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption, figure,
+        footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, menu, nav, ol, optgroup, option, p, plaintext,
+        pre, search, section, summary, ul, xmp { display: block; }
         body { margin: 8px; }
-        h1 { display: block; font-size: 32px; font-weight: 700; margin: 16px 0 10px 0; }
-        h2 { display: block; font-size: 24px; font-weight: 700; margin: 14px 0 8px 0; }
-        h3 { display: block; font-size: 19px; font-weight: 700; margin: 12px 0 6px 0; }
-        h4 { display: block; font-size: 16px; font-weight: 700; margin: 10px 0 6px 0; }
-        h5 { display: block; font-size: 14px; font-weight: 700; margin: 8px 0 4px 0; }
-        h6 { display: block; font-size: 12px; font-weight: 700; margin: 8px 0 4px 0; }
-        p { margin: 10px 0; }
-        ul, ol { display: block; margin: 10px 0; padding-left: 28px; }
-        ul { list-style-type: disc; }
-        :is(ul, ol) ul { list-style-type: circle; }
-        :is(ul, ol) :is(ul, ol) ul { list-style-type: square; }
+        p, dl, blockquote, figure, ul, ol, menu, dir, pre, listing, plaintext, xmp { margin-top: 1em; margin-bottom: 1em; }
+        blockquote, figure { margin-left: 40px; margin-right: 40px; }
+        q::before { content: open-quote; }
+        q::after { content: close-quote; }
+        dd { margin-left: 40px; }
+        ul, ol, menu, dir { padding-left: 40px; }
+        :is(ul, ol, menu, dir, dl) :is(ul, ol, menu, dir, dl) { margin-top: 0; margin-bottom: 0; }
+        h1 { font-size: 2em; margin: .67em 0; }
+        h2 { font-size: 1.5em; margin: .83em 0; }
+        h3 { font-size: 1.17em; margin: 1em 0; }
+        h4 { margin: 1.33em 0; }
+        h5 { font-size: .83em; margin: 1.67em 0; }
+        h6 { font-size: .67em; margin: 2.33em 0; }
+        h1, h2, h3, h4, h5, h6, b, strong, optgroup { font-weight: bold; }
+        b, strong { font-weight: bolder; }
+        address, cite, dfn, em, i, var { font-style: italic; }
+        code, kbd, listing, plaintext, pre, samp, tt, xmp { font-family: monospace; }
+        listing, plaintext, pre, xmp { white-space: pre; }
+        center { text-align: -webkit-center; }
+        nobr { white-space: nowrap; }
+        big { font-size: larger; }
+        small, sub, sup { font-size: smaller; }
+        sub { vertical-align: sub; }
+        sup { vertical-align: super; }
+        u, ins, :link { text-decoration: underline; }
+        s, strike, del { text-decoration: line-through; }
+        :link { color: #0000ee; }
+        mark { background-color: yellow; color: black; }
+        q::before { content: "\201C"; }
+        q::after { content: "\201D"; }
+        :focus-visible { outline: 2px auto; }
+
+        li { display: list-item; }
+        summary { display: list-item; list-style: disclosure-closed inside; }
+        details[open] > summary { list-style-type: disclosure-open; }
+        ul, menu, dir { list-style-type: disc; }
+        :is(ul, ol, menu, dir) :is(ul, menu, dir) { list-style-type: circle; }
+        :is(ul, ol, menu, dir) :is(ul, ol, menu, dir) :is(ul, menu, dir) { list-style-type: square; }
         ol, li[type="1"] { list-style-type: decimal; }
         ol[type="a" s], li[type="a" s] { list-style-type: lower-alpha; }
         ol[type="A" s], li[type="A" s] { list-style-type: upper-alpha; }
@@ -5586,39 +5620,58 @@ const Stylesheet& default_ua_stylesheet() {
         ul[type="disc" i], li[type="disc" i] { list-style-type: disc; }
         ul[type="circle" i], li[type="circle" i] { list-style-type: circle; }
         ul[type="square" i], li[type="square" i] { list-style-type: square; }
-        li { display: list-item; margin: 4px 0; }
-        a { color: #2563eb; text-decoration: underline; }
-        strong, b { font-weight: 700; }
-        em, i { font-style: italic; }
-        s, strike, del { text-decoration: line-through; }
-        u, ins { text-decoration: underline; }
-        big { font-size: 1.2em; }
-        small { font-size: 0.833em; }
-        sub { font-size: 0.833em; vertical-align: sub; }
-        sup { font-size: 0.833em; vertical-align: super; }
-        nobr { white-space: nowrap; }
-        code, kbd, samp, tt { font-family: monospace; font-size: 14px; }
-        pre { font-family: monospace; white-space: pre; margin: 12px 0; padding: 12px; background-color: #f1f5f9; border-radius: 6px; }
-        blockquote { margin: 12px 24px; padding-left: 12px; border-left: 3px solid #cbd5e1; color: #475569; }
-        hr { height: 1px; background-color: #cbd5e1; margin: 16px 0; }
-        table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; text-indent: 0; }
-        thead, tbody, tfoot { display: table-row-group; }
-        col, colgroup { display: table-column; }
+
+        table { display: table; box-sizing: border-box; border-color: gray; border-spacing: 2px; border-collapse: separate; text-indent: 0; }
         caption { display: table-caption; text-align: -webkit-center; }
-        tr { display: table-row; }
-        td, th { display: table-cell; padding: 1px; vertical-align: middle; }
-        th { font-weight: 700; text-align: center; }
+        colgroup, col { display: table-column; }
+        thead, tbody, tfoot { display: table-row-group; vertical-align: middle; }
+        table > tr { vertical-align: middle; }
+        tr { display: table-row; vertical-align: inherit; }
+        td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
+        th { font-weight: bold; text-align: center; }
+
+        hr { color: gray; border: 1px solid #9a9a9a; border-bottom-color: #eeeeee; border-right-color: #eeeeee; margin: .5em auto; overflow: hidden; }
+        fieldset { margin: 0 2px; border: 2px solid #c0c0c0; padding: .35em .75em .625em; }
+        legend { padding: 0 2px; }
         img, svg, video, canvas, iframe { display: inline-block; }
         video { object-fit: contain; }
-        iframe { border: 1px solid #cbd5e1; }
+        iframe { border: 2px solid #9a9a9a; }
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
-        button { display: inline-block; padding: 4px 12px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }
-        input, select, textarea { display: inline-block; padding: 4px 8px; background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 4px; }
-        input[type="range"] { padding: 0; border: 0; background-color: transparent; box-sizing: border-box; width: 129px; height: 16px; }
-        :focus-visible { outline: 2px auto; }
-        input:disabled, select:disabled, textarea:disabled, button:disabled { opacity: 0.6; }
-    )CSS");
-    return kUa;
+        dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: white; color: black; }
+        dialog:modal { position: fixed; top: 0; bottom: 0; overflow: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
+        [popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: .25em; overflow: auto; background-color: white; color: black; }
+
+        input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: black; letter-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; }
+        input { padding: 1px 2px; border: 2px solid #767676; background-color: white; white-space: nowrap; }
+        input[type="search" i], input[type="checkbox" i], input[type="radio" i], input[type="range" i], input[type="color" i], select, button { box-sizing: border-box; }
+        button, input:is([type="submit" i], [type="reset" i], [type="button" i]) { box-sizing: border-box; padding: 1px 6px; border: 2px solid #767676; background-color: #efefef; text-align: center; }
+        input:is([type="submit" i], [type="reset" i], [type="button" i]) { white-space: pre; }
+        input[type="checkbox" i] { margin: 3px 3px 3px 4px; }
+        input[type="radio" i] { margin: 3px 3px 0 5px; }
+        input:is([type="checkbox" i], [type="radio" i], [type="image" i], [type="file" i], [type="range" i]) { padding: 0; border: 0; background-color: transparent; }
+        input[type="range" i] { width: 129px; height: 16px; margin: 2px; }
+        input[type="color" i] { width: 50px; height: 27px; border: 1px solid #767676; background-color: #efefef; }
+        option { padding: 0 2px 1px; }
+        select { border: 1px solid #767676; background-color: #efefef; white-space: pre; }
+        select:is([multiple], [size]:not([size="1"])) { border-radius: 2px; background-color: white; vertical-align: text-bottom; }
+        textarea { font-family: monospace; padding: 2px; border: 1px solid #767676; background-color: white; white-space: pre-wrap; overflow: auto; }
+        :is(input, textarea):disabled { color: #545454; background-color: rgba(239, 239, 239, .3); border-color: rgba(118, 118, 118, .3); }
+        :is(button, select, input:is([type="submit" i], [type="reset" i], [type="button" i])):disabled {
+            color: rgba(16, 16, 16, .3); background-color: rgba(239, 239, 239, .3); border-color: rgba(118, 118, 118, .3); }
+)CSS";
+
+constexpr std::string_view kUaQuirksCss = R"CSS(
+        form { margin-bottom: 1em; }
+        input:not([type="image" i]) { box-sizing: border-box; }
+        img:is([align="left" i], [align="right" i]) { margin: 0; }
+        img[align="left" i] { margin-right: 3px; }
+        img[align="right" i] { margin-left: 3px; }
+)CSS";
+
+const Stylesheet& default_ua_stylesheet(bool quirks) {
+    static const Stylesheet kStandard = parse_css(kUaCss);
+    static const Stylesheet kQuirks = parse_css(std::string(kUaCss).append(kUaQuirksCss));
+    return quirks ? kQuirks : kStandard;
 }
 
 // CSS Scoping L1 §3: Shadow DOM <style> blocks MUST remain scoped to their own shadow tree
@@ -5669,7 +5722,7 @@ static void build_light_doc_sheets(const Document& doc,
                                    std::vector<const Stylesheet*>& out) {
     out.clear();
     out.reserve(1 + author_sheets.size());
-    out.push_back(&default_ua_stylesheet());
+    out.push_back(&default_ua_stylesheet(doc.quirks));
     if (author_sheets.empty() || !doc.root) return;
 
     // Fast path: collect candidate hashes from author_sheets first; if none have a source_hash, skip DOM walk.
@@ -5842,7 +5895,7 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
         walker.counters = {};
         TreeRules rules{&all, &compiled->ranks, &compiled->rule_index, nullptr};
         if (host) {
-            std::vector<const Stylesheet*> scoped{&default_ua_stylesheet()};
+            std::vector<const Stylesheet*> scoped{&default_ua_stylesheet(doc.quirks)};
             collect_shadow_styles(host, walker.shadow_cache, env, scoped, walker.deps);
             if (scoped.size() > 1) walker.host_sheets[host] = {scoped.begin() + 1, scoped.end()};
             const ShadowCompiled& sc = get_or_build_shadow_compiled(scoped, walker.shadow_rule_cache);

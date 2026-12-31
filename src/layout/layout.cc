@@ -462,6 +462,7 @@ struct SubgridTracks {
 #define NOINLINE_LAMBDA __attribute__((noinline))
 
 // Float sums of padding and text may exceed a width measured from the same content
+constexpr float kCheckSize = 13.0f; // of check boxes and radio buttons
 constexpr float kFitTolerance = 1.0f / 64.0f;
 
 struct LayoutCtx {
@@ -649,6 +650,27 @@ struct LayoutCtx {
     }
 
     std::unordered_map<const Node*, int> list_ordinals{};
+
+    std::vector<std::unique_ptr<ComputedStyle>> marker_styles{};
+
+    // The marker of a list item as generated content at the start of its text
+    const ComputedStyle* inside_marker(const Node* item) {
+        const ComputedStyle& st = style_of(item);
+        if (st.display != Display::ListItem || st.list_style == ListStyle::None) return nullptr;
+        auto m = std::make_unique<ComputedStyle>();
+        m->color = st.color;
+        m->font_size = st.font_size;
+        m->font_weight = st.font_weight;
+        m->font_family = st.font_family;
+        m->font_families = st.font_families;
+        m->line_height = st.line_height;
+        m->visible = st.visible;
+        m->white_space = WhiteSpace::Pre;
+        m->has_content = true;
+        m->content = list_marker_text(list_ordinal(item), st.list_style) + (st.list_style < ListStyle::Decimal ? " " : "");
+        marker_styles.push_back(std::move(m));
+        return marker_styles.back().get();
+    }
 
     // HTML ordinal value of a list item; the first request numbers its whole list.
     int list_ordinal(const Node* item) {
@@ -846,8 +868,12 @@ struct LayoutCtx {
             return;
         }
         const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
+        const bool closed = parent->is_element() && parent->tag == "details" && !parent->has_attr("open"); // shows the summary only
+        bool summary = false;
         for (const auto& ch : children) {
             if (!ch->is_element() && !ch->is_text()) continue;
+            if (closed && (summary || !ch->is_element() || ch->tag != "summary")) continue;
+            summary = closed;
             if (ch->is_element()) {
                 const auto& cst = style_of(ch.get());
                 if (cst.display == Display::None) continue;
@@ -2221,7 +2247,7 @@ struct LayoutCtx {
         if (node->is_element() && (node->tag == "input" || node->tag == "select")) {
             std::string_view type = node->attr("type");
             if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox")))
-                return clamp_intrinsic_w(st, 14.0f, 0.0f, max_w, unconstrained);
+                return clamp_intrinsic_w(st, st.appearance_none ? pad : kCheckSize, pad, max_w, unconstrained);
             if (node->tag == "input" && (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset"))) {
                 return clamp_intrinsic_w(st, measure_text_spaced(button_label(node), st) + pad, pad, max_w, unconstrained);
             }
@@ -2495,6 +2521,7 @@ struct LayoutCtx {
         };
         std::vector<const Node*> root_chs;
         collect_flow_children(node, root_chs);
+        if (const ComputedStyle* m = st.list_style_inside ? inside_marker(node) : nullptr) measure_pseudo(node, *m);
         if (is_inline_content(st.before_style)) measure_pseudo(node, *st.before_style);
         for (const Node* ch : root_chs) measure_rec(ch, depth + 1);
         if (is_inline_content(st.after_style)) measure_pseudo(node, *st.after_style);
@@ -4901,10 +4928,11 @@ struct LayoutCtx {
             [&]() NOINLINE_LAMBDA {
             std::string_view type = node->attr("type");
             if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox"))) {
+                if (st.appearance_none) return;
                 box->pad_t = box->pad_r = box->pad_b = box->pad_l = 0.0f;
-                box->border_box.w = 14.0f;
-                box->content_box.w = 12.0f;
-                box->content_box.h = 12.0f;
+                box->border_box.w = st.width.is_auto() && !has_forced_w ? kCheckSize : border_w;
+                box->content_box.w = std::max(0.0f, box->border_box.w - 2.0f);
+                box->content_box.h = std::max(0.0f, kCheckSize - vert_pb);
                 box->style.border_top = box->style.border_right = box->style.border_bottom = box->style.border_left = 1.0f;
                 const Color bc = Color::rgb(100, 116, 139);
                 box->style.border_top_color = box->style.border_right_color = box->style.border_bottom_color = box->style.border_left_color = bc;
@@ -4942,7 +4970,7 @@ struct LayoutCtx {
                     disp_val.assign(cp, '*');
                 }
                 float lh = line_height_of(st);
-                Color text_col = showing_placeholder ? Color::rgb(148, 163, 184) : st.color;
+                Color text_col = showing_placeholder ? Color::rgb(117, 117, 117) : st.color;
                 if (node->tag == "textarea") {
                     // Split multi-line textarea content on '\n'
                     size_t start = 0;
@@ -5492,7 +5520,8 @@ struct LayoutCtx {
                 inline_batch.clear();
             };
 
-            if (st.display == Display::ListItem && st.list_style != ListStyle::None && st.float_mode == FloatMode::None) {
+            if (const ComputedStyle* marker = st.list_style_inside ? inside_marker(node) : nullptr) inline_batch.push_back({node, marker});
+            if (st.display == Display::ListItem && !st.list_style_inside && st.list_style != ListStyle::None && st.float_mode == FloatMode::None) {
             [&]() NOINLINE_LAMBDA {
                 InlineRun bullet;
                 bullet.node = node;

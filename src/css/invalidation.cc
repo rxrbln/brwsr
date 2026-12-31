@@ -173,6 +173,8 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         case K::Link: attr("href"); break;
         case K::Target: attr("id"); break;
         case K::Defined: state(StyleState::Defined); break;
+        case K::Modal:
+        case K::PopoverOpen: state(StyleState::TopLayer); break;
         case K::DirLtr:
         case K::DirRtl:
         case K::Lang: {

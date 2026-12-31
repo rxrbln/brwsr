@@ -1377,7 +1377,7 @@ void test_list_styles() {
         {"<ol><li>x<ol><li>x<li>x</ol><li>x</ol>", "1. |1. |2. |2. |"},
         {"<ul><li>x<ul><li>x<ul><li>x</ul></ul></ul>", "•|◦|▪|"},
         {"<ol type=a><li>x<li type=I>x</ol><ol type=A><li>x</ol><ol type=i><li>x<li>x</ol>", "a. |II. |A. |i. |ii. |"},
-        {"<ol style='list-style-type:lower-greek'><li>x</ol><ol style='list-style:inside upper-roman url(none.png)'><li>x</ol>", "α. |I. |"},
+        {"<ol style='list-style-type:lower-greek'><li>x</ol><ol style='list-style:inside upper-roman url(none.png)'><li>x</ol>", "α. |"},
         {"<ul style='list-style:none'><li>x</ul><ul style='list-style:none url(x.png)'><li>x</ul><ul style='list-style:none disc'><li>x</ul>", "•|•|"},
         {"<ul style='list-style-type:decimal'><li>x<li style='list-style-type:initial'>x<li style='list-style-type:nonesuch'>x</ul>", "1. |•|3. |"},
         {"<style>li::before{content:counter(n,upper-roman)}li{counter-increment:n 4;list-style:none}</style><ol><li></ol>", ""}};
@@ -1831,6 +1831,67 @@ void test_outline_and_focus() {
     CHECK(frames("x", 2.0f) == 0 && frames("i", 2.0f) == 0);
 }
 
+// The built-in style sheet follows "Rendering" of the HTML standard, with the rules of quirks mode apart
+void test_builtin_sheet() {
+    static constexpr const char* kPage = R"(<body><h1 id=h1>x</h1><h2 id=h2>x</h2><h5 id=h5>x</h5><ul id=ul><li><ol id=ol><li>x</ol></ul>
+        <blockquote id=bq>x</blockquote><form id=fo>x</form><a id=a>x</a><a id=l href="#">x</a><b style="font-weight:500"><b id=bb>x</b></b>
+        <button id=bu>x</button><input id=in><input id=ch type=checkbox><input id=cw type=checkbox style="width:30px;height:20px"><textarea id=ta></textarea>
+        <dialog id=dl>x</dialog><dialog id=dn style="display:block">x</dialog><div id=po popover style="color:red">x</div>
+        <details id=de><summary id=su>s</summary><p id=dp style="display:flex">x</p></details>)";
+    const auto answer = [](Browser& b, const std::string& js) {
+        std::string out, err;
+        b.js_engine().eval(js, &out, &err);
+        b.update();
+        return out;
+    };
+    const std::string values = "['h1','h2','h5','ul','ol','bq','fo','bb','bu','in','ta'].map(i=>{const c=getComputedStyle(document.getElementById(i));"
+                               "return [c.fontSize,c.fontWeight,c.marginTop,c.marginLeft,c.marginBottom,c.paddingLeft,c.boxSizing].join(' ')}).join('\\n')";
+    const std::string common = "32px 700 21.44px 0px 21.44px 0px content-box\n24px 700 19.92px 0px 19.92px 0px content-box\n13.28px 700 22.1776px 0px 22.1776px 0px content-box\n"
+                               "16px 400 16px 0px 16px 40px content-box\n16px 400 0px 0px 0px 40px content-box\n16px 400 16px 40px 16px 0px content-box\n";
+    const std::string rest = "16px 700 0px 0px 0px 0px content-box\n13.3333px 400 0px 0px 0px 6px border-box\n";
+    for (const bool quirks : {false, true}) {
+        Browser b(800, 600, true);
+        b.load_html(std::string(quirks ? "" : "<!doctype html>") + kPage, Url::parse("https://builtin.test/"));
+        b.update();
+        const std::string got = answer(b, values);
+        CHECK(got == common + (quirks ? "16px 400 0px 0px 16px 0px content-box\n" : "16px 400 0px 0px 0px 0px content-box\n") + rest +
+                         (quirks ? "13.3333px 400 0px 0px 0px 2px border-box\n13.3333px 400 0px 0px 0px 2px content-box"
+                                 : "13.3333px 400 0px 0px 0px 2px content-box\n13.3333px 400 0px 0px 0px 2px content-box"));
+        if (got.find(common) != 0) std::fprintf(stderr, "%s\n", got.c_str());
+    }
+    Browser b(800, 600, true);
+    b.load_html(std::string("<!doctype html>") + kPage, Url::parse("https://builtin.test/"));
+    b.update();
+    auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
+    CHECK(answer(b, "getComputedStyle(document.getElementById('a')).color+getComputedStyle(document.getElementById('l')).color") == "rgb(0, 0, 0)rgb(0, 0, 238)");
+    b.load_html("<!doctype html><ol style='list-style:inside upper-roman'><li id=m>x</ol>", Url::parse("https://builtin.test/"));
+    b.update();
+    CHECK(box("m")->inline_runs.size() == 2 && box("m")->inline_runs[0].text == "I. ");
+    b.load_html(std::string("<!doctype html>") + kPage, Url::parse("https://builtin.test/"));
+    b.update();
+    CHECK(box("ch")->border_box.w == 13.0f && box("ch")->border_box.h == 13.0f && box("cw")->border_box.w == 30.0f);
+
+    // Closed: only the summary; an author display must not bring the content back
+    CHECK(box("su") && !box("dp") && !box("dl") && box("dn"));
+    answer(b, "document.getElementById('de').open = true");
+    CHECK(box("dp"));
+    answer(b, "document.getElementById('de').removeAttribute('open')");
+    CHECK(!box("dp"));
+
+    // Top layer: centered in the window while open
+    CHECK(!box("po"));
+    answer(b, "document.getElementById('po').showPopover()");
+    CHECK(box("po") && std::fabs(box("po")->border_box.x + box("po")->border_box.w * 0.5f - 400.0f) < 1.0f);
+    CHECK(answer(b, "document.getElementById('po').matches(':popover-open')") == "true");
+    answer(b, "document.getElementById('po').hidePopover()");
+    CHECK(!box("po"));
+    answer(b, "document.getElementById('dl').showModal()");
+    CHECK(box("dl") && std::fabs(box("dl")->border_box.y + box("dl")->border_box.h * 0.5f - 300.0f) < 1.0f);
+    CHECK(answer(b, "document.getElementById('dl').matches(':modal')") == "true");
+    answer(b, "document.getElementById('dl').close()");
+    CHECK(!box("dl"));
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -1858,6 +1919,8 @@ void test_font_sizes() {
     auto style = [&](const char* id) -> const ComputedStyle& { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->style; };
     auto size = [&](const char* id, float px) { return std::fabs(style(id).font_size - px) < 0.01f; };
     CHECK(size("a", 13.3333f) && size("b", 19.2f) && size("c", 48.0f) && size("d", 0.0f) && size("l", 300.0f));
+    CHECK(size("e", 13.0f) && size("e1", 15.6f) && size("f", 13.0f) && size("g", 16.0f) && size("h", 20.0f) && size("i", 12.0f));
+    CHECK(size("m", 16.0f) && size("n", 13.0f));
     CHECK(size("j", 20.0f) && size("k", 30.0f) && style("k").line_height == 2.0f);
     CHECK(b.layout_root()->find_box(b.document()->get_element_by_id("d"))->border_box.h == 0.0f);
 
@@ -2196,6 +2259,7 @@ void run_css_tests() {
     test_inline_boxes();
     test_font_sizes();
     test_computed_answers();
+    test_builtin_sheet();
     test_outline_and_focus();
     test_many_style_sheets();
     test_animated_text_color();
