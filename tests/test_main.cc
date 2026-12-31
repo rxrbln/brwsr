@@ -417,6 +417,21 @@ void test_js_dom_integration() {
     js.attach(doc.get(), "about:test", 800, 600);
 
     std::string res, err;
+#ifdef _WIN32
+    // Indexed stores and filling the last hole can both select packed integers.
+    CHECK(js.eval(R"JS((function() {
+        function argumentsAsText() { return Array.from(arguments).join(','); }
+        const results = [];
+        for (const values of [[], new Array(6)]) {
+            for (let i = 0; i < 6; ++i) values[i] = i + 1;
+            results.push(argumentsAsText.apply(null, values));
+            values.copyWithin(1, 3, 5);
+            results.push(values.join(','));
+        }
+        return results.join('|');
+    })())JS", &res, &err) &&
+          res == "1,2,3,4,5,6|1,4,5,4,5,6|1,2,3,4,5,6|1,4,5,4,5,6");
+#endif
     bool ok = js.eval(R"JS(
         const out = document.getElementById('out');
         out.textContent = 'updated:' + (6 * 7);

@@ -100,7 +100,24 @@
        }
        return JS_FALSE;
      }
-@@ -12961,6 +12990,8 @@
+@@ -11452,8 +11481,14 @@
+   int64_t from = n > 1 && a[1] != JS_UNDEF ? clampIdx((int64_t)rt->toNumberVal(a[1]), len) : 0;
+   int64_t fin = n > 2 && a[2] != JS_UNDEF ? clampIdx((int64_t)rt->toNumberVal(a[2]), len) : len;
+   int64_t cnt = std::min(fin - from, len - to);
+-  if (cnt > 0)
+-    memmove(arr->data + to, arr->data + from, (size_t)cnt * sizeof(JSVal));
++  if (cnt > 0) {
++    if (arr->flags & ARR_I32) {
++      auto* values = reinterpret_cast<int32_t*>(arr->data);
++      memmove(values + to, values + from, (size_t)cnt * sizeof(*values));
++    } else {
++      memmove(arr->data + to, arr->data + from, (size_t)cnt * sizeof(JSVal));
++    }
++  }
+   return th;
+ }
+ static JSVal natArrLastIndexOf(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
+@@ -12961,6 +12996,8 @@
      JSTypedArray* t = asPtr<JSTypedArray>(a[0]);
      for (u32 i = 0; i < t->len; i++)
        pushKey(fromPtr(TAG_STR, rt->newString(std::to_string(i))));
@@ -109,7 +126,7 @@
    } else if (isTag(a[0], TAG_STR)) {
      JSString* s = asPtr<JSString>(a[0]);
      u32 slen = (s->flags & STR_ASCII) ? s->len : (u32)utf16LenOfUtf8(strView(s));
-@@ -13290,7 +13321,7 @@
+@@ -13290,7 +13327,7 @@
        if (end && *end == '\0' && idx >= 0 && (uint64_t)idx < t->len)
          return true;
      }
@@ -118,7 +135,16 @@
    }
    if (isTag(obj, TAG_STR)) {
      JSString* s = asPtr<JSString>(obj);
-@@ -22651,7 +22682,8 @@
+@@ -14691,7 +14728,7 @@
+     JSArray* arr = asPtr<JSArray>(a[1]);
+     if (arr->len > 65536u)
+       rt->throwRangeError("Maximum call stack size exceeded");
+-    if (!(arr->flags & ARR_BIG_SPARSE))
++    if (!(arr->flags & (ARR_BIG_SPARSE | ARR_I32)))
+       return rt->call(th, thisArg, arr->data, arr->len);
+     std::vector<JSVal> tmp(arr->len);
+     for (u32 i = 0; i < arr->len; i++)
+@@ -22651,7 +22688,8 @@
          return true;
        }
      }
@@ -128,7 +154,7 @@
    }
    JSObject* o = nullptr;
    if (isTag(objVal, TAG_OBJ)) {
-@@ -22922,6 +22954,10 @@
+@@ -22922,6 +22960,10 @@
        int64_t ii = (int64_t)d;
        if (ii >= 0 && (double)ii == d && std::to_string(ii) == ks && (uint64_t)ii < t->len)
          return makeDataDesc(rt, rt->getElem(a[0], fromNum((double)ii)), true, true, true);
@@ -139,7 +165,7 @@
      }
      return JS_UNDEF;
    }
-@@ -37148,6 +37184,7 @@
+@@ -37148,6 +37190,7 @@
      std::vector<CleanupItem> activeFinallies;
      std::vector<u32> activeDispSlots;
      std::vector<u32> withSlots;
@@ -147,7 +173,7 @@
      struct LiveImportRef {
        std::string modVar;
        u32 propId = 0;
-@@ -38398,6 +38435,20 @@
+@@ -38398,6 +38441,20 @@
          if (!pnm.empty() && lastSeen.insert(pnm).second)
            p->mappedArgSlots[(size_t)i] = paramSlots[(size_t)i].first;
        }
@@ -168,7 +194,7 @@
      }
      // Box captured `this` if an inner arrow function references `this` (or allocate mutable `<this>` for derived constructors)
      if (!ctx.isArrow && (ctx.boxAllLocals || ctx.capturedNames.count("<this>") || isDerivedCtor)) {
-@@ -39574,6 +39625,10 @@
+@@ -39574,6 +39631,10 @@
        u32 ws = allocLocal();
        compileExpr(s->a);
        emit(BcOp::WithObj);
@@ -179,7 +205,7 @@
        emit(BcOp::StoreLocal, ws);
        emit(BcOp::Pop);
        fc->withSlots.push_back(ws);
-@@ -40889,6 +40944,7 @@
+@@ -40889,6 +40950,7 @@
          u32 pid = rt.internProp(e->str);
          std::vector<u32> doneJmps;
          for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
@@ -187,7 +213,7 @@
            u32 ws = fc->withSlots[(size_t)wi];
            emit(BcOp::LoadLocal, ws);
            emit(BcOp::WithHas, pid);
-@@ -41108,6 +41164,7 @@
+@@ -41108,6 +41170,7 @@
              u32 pid = rt.internProp(e->a->str);
              std::vector<u32> doneJmps;
              for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
@@ -195,7 +221,7 @@
                u32 ws = fc->withSlots[(size_t)wi];
                emit(BcOp::LoadLocal, ws);
                emit(BcOp::WithHas, pid);
-@@ -41172,6 +41229,7 @@
+@@ -41172,6 +41235,7 @@
            u32 pid = rt.internProp(e->a->str);
            std::vector<u32> doneJmps;
            for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
@@ -203,7 +229,7 @@
              u32 ws = fc->withSlots[(size_t)wi];
              emit(BcOp::LoadLocal, ws);
              emit(BcOp::WithHas, pid);
-@@ -41406,6 +41464,7 @@
+@@ -41406,6 +41470,7 @@
            u32 pid = rt.internProp(e->a->str);
            std::vector<u32> doneJmps;
            for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
@@ -211,7 +237,7 @@
              u32 ws = fc->withSlots[(size_t)wi];
              emit(BcOp::LoadLocal, ws);
              emit(BcOp::WithHas, pid);
-@@ -41756,6 +41815,7 @@
+@@ -41756,6 +41821,7 @@
          u32 pid = rt.internProp(e->a->str);
          std::vector<u32> doneJmps;
          for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
@@ -219,3 +245,13 @@
            u32 ws = fc->withSlots[(size_t)wi];
            emit(BcOp::LoadLocal, ws);
            emit(BcOp::WithHas, pid);
+@@ -57801,6 +57867,9 @@ struct JitLower {
+         std::vector<BaseReq> bases;
+         std::unordered_set<u32> writtenLocs, baseLocSet;
+         auto findOrAddBase = [&](u32 loc, u32 kind, int cIdx, int vIdxLoc, bool isSet) -> int {
++          // Bursts use JSVal slots. Hoisted packed arrays need the element emitter's four-byte addressing.
++          if (kind == EK_ARR && (hoistedArrIntBail[loc] || hoistedArrI32[loc]))
++            return -1;
+           for (size_t i = 0; i < bases.size(); i++) {
+             if (bases[i].loc == loc) {
+               if (bases[i].kind != kind)
