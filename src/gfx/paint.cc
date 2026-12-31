@@ -33,7 +33,7 @@ bool is_flex_or_grid_container(const LayoutBox& box) {
 bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool parent_flex_or_grid = false) {
     if (is_root) return true;
     const auto& st = box.style;
-    if (st.position == Position::Fixed || box.is_sticky) return true;
+    if (st.position == Position::Fixed || st.position == Position::Sticky) return true;
     // CSS 2.1 §9.9 + CSS Flexbox L1 §5.4 + CSS Grid L1 §5.4:
     // Positioned boxes OR flex/grid items with non-auto z-index establish stacking contexts.
     if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
@@ -1395,10 +1395,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         for (const auto& ce : ssc.clips) intersect_clip_rect(eff_has_clip, eff_clip, ce.rect);
         if (eff_has_clip && eff_clip.empty()) continue;
         StickyLayer sl;
-        sl.orig_y = ssc.box->border_box.y;
-        sl.sticky_top = ssc.box->sticky_top;
-        sl.min_y = ssc.box->sticky_min_y;
-        sl.max_y = ssc.box->sticky_max_y;
+        sl.y = ssc.box->sticky;
         sl.has_clip = eff_has_clip;
         sl.clip_rect = eff_clip;
         paint_routed(*ssc.box, sl.cmds, ssc.opacity, false, true, eff_has_clip, eff_clip);

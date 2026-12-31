@@ -384,6 +384,19 @@ bool ensure_dir_recursive(const std::string& path) {
 }
 #endif
 
+// How far scrolling to (sx, sy) moves what a node shows: fixed boxes stay, sticky ones partly
+void scrolled_by(const LayoutBox& root, const StyleMap& styles, const Node* node, float& sx, float& sy) {
+    for (const Node* n = node; n; n = n->parent ? n->parent : n->shadow_host) {
+        const auto it = styles.find(n);
+        if (it == styles.end()) continue;
+        const LayoutBox* b = nullptr;
+        if (it->second.position == Position::Fixed) sx = sy = 0.0f;
+        else if (it->second.position == Position::Sticky && (b = root.find_box(n)) && b->is_sticky) sy -= b->sticky.at(sy) - b->sticky.orig;
+        else continue;
+        return;
+    }
+}
+
 } // namespace
 
 int64_t Browser::initial_load_elapsed_ms() const {
@@ -1754,8 +1767,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             for (const auto& kv : _iframes) {
                 if (kv.second.doc_keepalive.get() == n->owner_doc && kv.second.layout) {
                     if (Rect r; kv.second.layout->node_rect(n, r)) {
-                        x = r.x;
-                        y = r.y - kv.second.scroll_y;
+                        float sx = 0.0f, sy = kv.second.scroll_y;
+                        scrolled_by(*kv.second.layout, kv.second.styles, n, sx, sy);
+                        x = r.x - sx;
+                        y = r.y - sy;
                         w = r.w;
                         h = r.h;
                         return true;
@@ -1767,8 +1782,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (_layout) {
             if (Rect r; _layout->node_rect(n, r)) {
-                x = r.x - _scroll_x;
-                y = r.y - _scroll_y;
+                float sx = _scroll_x, sy = _scroll_y;
+                scrolled_by(*_layout, _styles, n, sx, sy);
+                x = r.x - sx;
+                y = r.y - sy;
                 w = r.w;
                 h = r.h;
                 return true;

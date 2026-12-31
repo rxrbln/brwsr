@@ -2002,6 +2002,46 @@ void test_containing_block() {
     CHECK(b.js_engine().eval("['a','h','i'].map(i => getComputedStyle(document.getElementById(i)).display).join()", &out, &err) && out == "inline-block,block,flex");
 }
 
+// position: sticky at each side, in boxes that scroll and in the page; numbers of the reference engine
+void test_sticky() {
+    Browser b(800, 600, true);
+    std::string out, err;
+    b.load_html(R"(<!doctype html><style>body{margin:0}.s{width:200px;height:100px;overflow:auto;padding:10px;border:2px solid;position:relative}.k{position:sticky;height:20px}.t{height:300px}</style>
+        <div class=s id=s1><div class=k id=a style="top:5px">a</div><div class=t></div><div class=k id=b style="bottom:5px">b</div></div>
+        <div class=s id=s2><div><div class=t></div><div class=k id=c style="bottom:0;margin-bottom:7px">c</div></div></div>
+        <div class=s id=s3><div class=t style="width:500px"><div style="height:80px"><div class=k id=d style="top:0;left:0;width:50px">d</div></div></div></div>
+        <div class=s id=s4 style="padding:0"><table style="border-spacing:0"><tr><th class=k id=e style="top:0;padding:0">e</th></tr><tr><td class=t></td></tr></table></div>
+        <div class=s id=s5 style="overflow:hidden"><div class=k id=f style="top:50%">f</div><div class=t></div></div>)", Url::parse("https://sticky.test/"));
+    b.update();
+    const char* places = R"((()=>[...'abcdef'].map(i=>{const e=document.getElementById(i),r=e.getBoundingClientRect(),s=e.closest('.s').getBoundingClientRect();return Math.round(r.x-s.x)+','+Math.round(r.y-s.y)}).join(' '))())";
+    std::string all;
+    for (const auto& [x, y] : {std::pair{0.0f, 0.0f}, {0.0f, 60.0f}, {40.0f, 120.0f}, {0.0f, 1000.0f}}) {
+        for (const char* id : {"s1", "s2", "s3", "s4", "s5"}) {
+            Node* n = b.document()->get_element_by_id(id);
+            n->scroll_left = x;
+            n->scroll_top = y;
+        }
+        b.document()->root->owner_doc->dirty_layout = true;
+        b.update();
+        CHECK(b.js_engine().eval(places, &out, &err));
+        all += (all.empty() ? "" : "|") + out;
+    }
+    CHECK(all == "12,17 12,87 12,92 12,12 2,2 12,62|12,17 12,87 12,92 12,12 2,2 12,62|12,17 12,87 12,92 12,-48 2,2 12,62|12,17 12,87 12,85 12,-128 2,2 12,62");
+
+    b.load_html(R"(<!doctype html><style>body{margin:0}div{width:100px}</style><div style="height:900px"><div style="height:50px"></div><div id=h style="position:sticky;top:10px;height:20px"><b id=hb>x</b></div></div>
+        <div style="height:1000px"><div style="height:960px"></div><div id=g style="position:sticky;bottom:5px;height:30px"></div></div><div id=x style="position:fixed;top:30px;left:200px;height:20px"></div>)", Url::parse("https://sticky.test/2"));
+    b.update();
+    const char* page = R"((()=>{const at=(x,y)=>(document.elementFromPoint(x,y)||{}).id||'';
+        return ['h','g','x'].map(i=>{const v=document.getElementById(i).getBoundingClientRect().y;return i=='g'&&v!=900?innerHeight-v:v}).join(' ')+' '+at(50,15)+','+at(210,35)})())";
+    all.clear();
+    for (float y : {0.0f, 500.0f, 880.0f, 1100.0f}) {
+        b.set_scroll_y(y);
+        CHECK(b.js_engine().eval(page, &out, &err));
+        all += (all.empty() ? "" : "|") + out;
+    }
+    CHECK(all == "50 900 30 ,x|10 35 30 h,x|0 35 30 h,x|-220 35 30 ,x");
+}
+
 // A declaration with an unknown keyword is dropped, the one before it stays
 void test_unknown_keywords() {
     Styled p("#a { white-space: pre-wrap; white-space: -moz-pre-wrap !important; float: right; float: middle; clear: both; clear: all; visibility: hidden; visibility: maybe }"
@@ -2419,6 +2459,7 @@ void run_css_tests() {
     test_generated_items();
     test_overflow_wrap();
     test_unknown_keywords();
+    test_sticky();
     test_containing_block();
     test_flex_column_minimum();
     test_grid_item_percentages();

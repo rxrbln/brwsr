@@ -5888,16 +5888,43 @@ struct LayoutCtx {
         for (auto& ch : box.children) apply_transforms(*ch);
     }
 
-    // CSS Positioned Layout L3 §3.4: compute vertical scroll clamping bounds for position: sticky boxes
-    void compute_sticky_bounds(LayoutBox& box, const LayoutBox* parent) const {
-        if (box.style.position == Position::Sticky && !box.style.top.is_auto()) {
-            box.is_sticky = true;
-            box.sticky_top = len(box.style.top, vh, box.style.font_size);
-            box.sticky_min_y = box.border_box.y;
-            float parent_bot = parent ? (parent->content_box.y + parent->content_box.h) : box.border_box.y + box.border_box.h;
-            box.sticky_max_y = std::max(box.border_box.y, parent_bot - box.border_box.h);
+    // Moves position: sticky boxes in `scroller`, or notes how they follow the page. `block` contains the box; `pinned`: an ancestor sticks
+    void place_sticky(LayoutBox& box, const LayoutBox* block, const LayoutBox* scroller, bool pinned) const {
+        const ComputedStyle& st = box.style;
+        if (st.position == Position::Fixed) {
+            scroller = nullptr;
+            pinned = true;
         }
-        for (auto& ch : box.children) compute_sticky_bounds(*ch, &box);
+        if (st.position == Position::Sticky && block && (scroller || !pinned)) {
+            const Rect view = scroller ? scroller->content_box : Rect{0.0f, 0.0f, vw, vh};
+            Rect area = block->content_box;
+            if (block == scroller) {
+                area = {view.x - scroller->scroll_left, view.y - scroller->scroll_top, scroller->scroll_w - scroller->pad_l - scroller->pad_r,
+                        scroller->scroll_h - scroller->pad_t - scroller->pad_b};
+            }
+            auto axis = [&](const Length& near, const Length& far, float pos, float size, float from, float to, float extent) {
+                StickyRange r;
+                r.orig = pos;
+                if (!near.is_auto()) r.near = len(near, extent, st.font_size);
+                if (!far.is_auto()) r.far = extent - len(far, extent, st.font_size) - size;
+                r.min = std::min(pos, from);
+                r.max = std::max(pos, to - size);
+                return r;
+            };
+            const Rect& b = box.border_box;
+            const StickyRange y = axis(st.top, st.bottom, b.y, b.h, area.y + box.mar_t, area.y + area.h - box.mar_b, view.h);
+            if (scroller) {
+                const StickyRange x = axis(st.left, st.right, b.x, b.w, area.x + box.mar_l, area.x + area.w - box.mar_r, view.w);
+                const float dx = x.at(view.x) - b.x, dy = y.at(view.y) - b.y;
+                if (dx != 0.0f || dy != 0.0f) offset_tree(box, dx, dy);
+            } else if (y.sticks()) {
+                box.sticky = y;
+                box.is_sticky = pinned = true;
+            }
+        }
+        const bool part = st.display == Display::TableRow || st.display == Display::TableRowGroup;
+        const bool scrolls = has_scroll_overflow(st) && box.node && box.node->tag != "html" && box.node->tag != "body";
+        for (auto& ch : box.children) place_sticky(*ch, part && block ? block : &box, scrolls ? &box : scroller, pinned);
     }
 
     float forced_width_clamp(float w, const ComputedStyle& st, float ref) const {
@@ -6003,7 +6030,7 @@ bool hit_is_flex_or_grid(const LayoutBox& box) {
 bool hit_establishes_stacking_context(const LayoutBox& box, bool is_root, bool parent_flex_or_grid) {
     if (is_root) return true;
     const auto& st = box.style;
-    if (st.position == Position::Fixed || box.is_sticky) return true;
+    if (st.position == Position::Fixed || st.position == Position::Sticky) return true;
     if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
         st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
@@ -6051,7 +6078,7 @@ bool hit_point_blocked_by_clips(const std::vector<HitClip>& clips, Position pos,
 }
 
 bool hit_visual_bounds_may_hit(const LayoutBox& b, float px, float py, float sx, float sy, bool in_fixed) {
-    if (b.style.has_any_transform()) return true;
+    if (b.style.has_any_transform() || b.is_sticky) return true;
     const Rect& vb = b.visual_bounds;
     if (px >= vb.x && px <= vb.x + vb.w && py >= vb.y && py <= vb.y + vb.h) return true;
     if (!in_fixed && (sx != 0.0f || sy != 0.0f)) {
@@ -6210,6 +6237,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
         py -= sy;
         in_fixed = true;
     }
+    if (box.is_sticky) py -= box.sticky.at(sy) - box.sticky.orig;
     float m[6];
     if (box.style.compute_transform_matrix(box.border_box.x, box.border_box.y,
                                            box.border_box.w, box.border_box.h, m) &&
@@ -6473,7 +6501,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         if (!root_pending_fixed.empty()) ctx.resolve_pending_oof(root_pending_fixed, icb, true);
         ctx.release_stand_ins(*root_box);
         ctx.apply_transforms(*root_box);
-        ctx.compute_sticky_bounds(*root_box, nullptr);
+        ctx.place_sticky(*root_box, nullptr, nullptr, false);
 
         // Precompute O(1) Node->LayoutBox index ONLY on root_box (saves 56B per non-root LayoutBox),
         // visual bounding boxes, zero-allocation hit-test order, AND viewport scrollable extents in ONE pass.

@@ -53,10 +53,8 @@ struct LayoutBox {
     float pad_t = 0, pad_r = 0, pad_b = 0, pad_l = 0;
     float mar_t = 0, mar_r = 0, mar_b = 0, mar_l = 0;
 
-    bool  is_sticky = false;
-    float sticky_top = 0.0f;
-    float sticky_min_y = 0.0f;
-    float sticky_max_y = 0.0f;
+    bool  is_sticky = false; // it moves with the scrolling of the page, not of a box in it
+    StickyRange sticky;
 
     // Scrollable sub-container overflow content extents & clamped scroll offset
     float scroll_w = 0.0f;

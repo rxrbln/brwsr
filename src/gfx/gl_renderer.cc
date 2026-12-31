@@ -2025,8 +2025,7 @@ void GlRenderer::render(const DisplayList& dl, FontEngine& fonts, int vw, int vh
             sclip = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
             if (sclip.empty()) continue;
         }
-        float clamped_y = std::clamp(sl.sticky_top, sl.min_y, sl.max_y);
-        _impl->render_cmds(sl.cmds, fonts, clamped_y - sl.orig_y, sclip, vw, vh);
+        _impl->render_cmds(sl.cmds, fonts, sl.y.at(0.0f) - sl.y.orig, sclip, vw, vh);
     }
     _impl->render_cmds(dl.fixed_cmds, fonts, 0.0f, full_clip, vw, vh);
     _impl->render_cmds(dl.chrome_cmds, fonts, 0.0f, full_clip, vw, vh);
@@ -2172,8 +2171,7 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
                 sclip = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
                 if (sclip.empty()) continue;
             }
-            float clamped_y = std::clamp(vt.scroll_y + sl.sticky_top, sl.min_y, sl.max_y);
-            _impl->render_cmds(sl.cmds, fonts, clamped_y - sl.orig_y - vt.scroll_y, sclip, vw, vh, view_xform);
+            _impl->render_cmds(sl.cmds, fonts, sl.y.at(vt.scroll_y) - sl.y.orig - vt.scroll_y, sclip, vw, vh, view_xform);
         }
         _impl->render_cmds(dl.fixed_cmds, fonts, 0.0f, page_clip, vw, vh, view_xform);
     } else {
@@ -2189,8 +2187,7 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
                 sclip = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
                 if (sclip.empty()) continue;
             }
-            float clamped_y = std::clamp(vt.scroll_y + sl.sticky_top, sl.min_y, sl.max_y);
-            _impl->render_cmds(sl.cmds, fonts, vt.chrome_y + clamped_y - sl.orig_y - vt.scroll_y, sclip, vw, vh);
+            _impl->render_cmds(sl.cmds, fonts, vt.chrome_y + sl.y.at(vt.scroll_y) - sl.y.orig - vt.scroll_y, sclip, vw, vh);
         }
         _impl->render_cmds(dl.fixed_cmds, fonts, vt.chrome_y, page_clip, vw, vh);
     }

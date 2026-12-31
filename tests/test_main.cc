@@ -2419,8 +2419,8 @@ void test_cssom_grid_typography_clip_and_sticky() {
         ImageCache imgs;
         auto layout = compute_layout(*doc, smap, fonts, imgs, 200, 200);
         const LayoutBox* bar = layout->find_box(doc->get_element_by_id("bar"));
-        CHECK(bar && bar->is_sticky && std::fabs(bar->sticky_top - 10.0f) < 0.5f &&
-              std::fabs(bar->sticky_min_y - 100.0f) < 0.5f && std::fabs(bar->sticky_max_y - 460.0f) < 0.5f);
+        CHECK(bar && bar->is_sticky && std::fabs(bar->sticky.near - 10.0f) < 0.5f &&
+              std::fabs(bar->sticky.orig - 100.0f) < 0.5f && std::fabs(bar->sticky.max - 460.0f) < 0.5f);
         DisplayList dl;
         build_display_list(layout.get(), dl);
         CHECK(dl.sticky_layers.size() == 1);
