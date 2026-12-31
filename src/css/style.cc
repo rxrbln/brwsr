@@ -834,8 +834,8 @@ std::shared_ptr<CustomPropMap> make_child_custom_layer(const std::shared_ptr<con
     for (size_t i = chain.size(); i-- > 0;) {
         const CustomPropMap* layer = chain[i];
         auto apply_entry = [&](const CustomPropMap::Entry& e) {
-            // Skip non-inheriting entries from ancestor layers (only base's own non-inheriting would apply on base,
-            // and this helper is called when creating a child layer or mutating a shared parent layer).
+            // Skip internal non-inheriting entries (e.g. CSS mask metadata) and non-inheriting @property entries
+            if (e.kv.first.rfind("-brwsr-", 0) == 0) return;
             if (m->non_inheriting_defaults &&
                 m->non_inheriting_defaults->find(e.kv.first) != m->non_inheriting_defaults->end()) {
                 return;
@@ -879,6 +879,44 @@ void set_custom_prop(ComputedStyle& st, std::string_view prop, std::string_view 
     }
     auto m = make_child_custom_layer(st.custom_props);
     m->set_local(prop, value);
+    st.custom_props = std::move(m);
+}
+
+// Stores an internal non-inheriting property (prefixed with "-brwsr-") strictly on this element's own layer.
+void set_local_non_inheriting_prop(ComputedStyle& st, std::string_view key, std::string_view value) {
+    if (!st.custom_props) {
+        auto m = std::make_shared<CustomPropMap>();
+        m->set_local(key, value);
+        m->has_non_inheriting_local = true;
+        st.custom_props = std::move(m);
+        return;
+    }
+    if (const auto* cur = st.custom_props->find_local(key); cur && !cur->removed && cur->kv.second == value) {
+        if (st.custom_props->has_non_inheriting_local) return;
+    }
+    if (st.custom_props.use_count() == 1) {
+        auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
+        m->set_local(key, value);
+        m->has_non_inheriting_local = true;
+        return;
+    }
+    auto m = make_child_custom_layer(st.custom_props);
+    m->set_local(key, value);
+    m->has_non_inheriting_local = true;
+    st.custom_props = std::move(m);
+}
+
+void clear_local_non_inheriting_prop(ComputedStyle& st, std::string_view key) {
+    if (!st.custom_props) return;
+    const auto* cur = st.custom_props->find_local(key);
+    if (!cur || cur->removed) return;
+    if (st.custom_props.use_count() == 1) {
+        auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
+        m->erase_local(key);
+        return;
+    }
+    auto m = make_child_custom_layer(st.custom_props);
+    m->erase_local(key);
     st.custom_props = std::move(m);
 }
 
@@ -1154,14 +1192,17 @@ bool validate_property_syntax(std::string_view syntax, std::string_view val, Col
     return false;
 }
 
-// Sets one property to its `unset` value: inherited properties take the parent's value, others the initial one.
-// Properties that share a field with others (corner radii, per-side border styles, ...) keep it unchanged.
-void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) {
+enum class CssWideKw : uint8_t { Unset, Initial, Inherit };
+
+// Applies CSS-wide keywords (`inherit`, `initial`, `unset`) to any property per CSS Cascade L4 §7.3.
+void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, PropId pid, CssWideKw kw) {
     static const ComputedStyle initial;
     const ComputedStyle& inh = parent ? *parent : initial;
+    const ComputedStyle& reset_src = (kw == CssWideKw::Inherit) ? inh : initial;
+    const ComputedStyle& inh_src = (kw == CssWideKw::Initial) ? initial : inh;
     const bool vertical = st.writing_mode != WritingMode::HorizontalTb;
-    auto reset = [&](auto... f) { ((st.*f = initial.*f), ...); };
-    auto inherit = [&](auto... f) { ((st.*f = inh.*f), ...); };
+    auto reset = [&](auto... f) { ((st.*f = reset_src.*f), ...); };
+    auto inherit = [&](auto... f) { ((st.*f = inh_src.*f), ...); };
     using S = ComputedStyle;
 
     switch (pid) {
@@ -1187,6 +1228,9 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     case PropId::BackdropFilter:
     case PropId::WebkitBackdropFilter: reset(&S::backdrop_blur); break;
     case PropId::MixBlendMode: reset(&S::mix_blend_mode); break;
+    case PropId::Isolation:
+    case PropId::Contain:
+    case PropId::WillChange: reset(&S::isolate); break;
     case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
     case PropId::CounterReset: reset(&S::counter_reset); break;
     case PropId::CounterIncrement: reset(&S::counter_increment); break;
@@ -1195,13 +1239,23 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     case PropId::Height: reset(&S::height); break;
     case PropId::InlineSize: reset(vertical ? &S::height : &S::width); break;
     case PropId::BlockSize: reset(vertical ? &S::width : &S::height); break;
-    case PropId::MinWidth: reset(&S::min_width); break;
+    case PropId::MinWidth:
+        st.min_width = (kw == CssWideKw::Inherit && parent) ? parent->min_width : Length::auto_len();
+        break;
     case PropId::MaxWidth: reset(&S::max_width); break;
-    case PropId::MinHeight: reset(&S::min_height); break;
+    case PropId::MinHeight:
+        st.min_height = (kw == CssWideKw::Inherit && parent) ? parent->min_height : Length::auto_len();
+        break;
     case PropId::MaxHeight: reset(&S::max_height); break;
-    case PropId::MinInlineSize: reset(vertical ? &S::min_height : &S::min_width); break;
+    case PropId::MinInlineSize:
+        if (vertical) st.min_height = (kw == CssWideKw::Inherit && parent) ? parent->min_height : Length::auto_len();
+        else st.min_width = (kw == CssWideKw::Inherit && parent) ? parent->min_width : Length::auto_len();
+        break;
     case PropId::MaxInlineSize: reset(vertical ? &S::max_height : &S::max_width); break;
-    case PropId::MinBlockSize: reset(vertical ? &S::min_width : &S::min_height); break;
+    case PropId::MinBlockSize:
+        if (vertical) st.min_width = (kw == CssWideKw::Inherit && parent) ? parent->min_width : Length::auto_len();
+        else st.min_height = (kw == CssWideKw::Inherit && parent) ? parent->min_height : Length::auto_len();
+        break;
     case PropId::MaxBlockSize: reset(vertical ? &S::max_width : &S::max_height); break;
     case PropId::Top:
     case PropId::InsetBlockStart: reset(&S::top); break;
@@ -1216,26 +1270,26 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     case PropId::InsetBlock: reset(&S::top, &S::bottom); break;
     case PropId::Margin: reset(&S::margin); break;
     case PropId::MarginTop:
-    case PropId::MarginBlockStart: st.margin.top = initial.margin.top; break;
+    case PropId::MarginBlockStart: st.margin.top = reset_src.margin.top; break;
     case PropId::MarginRight:
-    case PropId::MarginInlineEnd: st.margin.right = initial.margin.right; break;
+    case PropId::MarginInlineEnd: st.margin.right = reset_src.margin.right; break;
     case PropId::MarginBottom:
-    case PropId::MarginBlockEnd: st.margin.bottom = initial.margin.bottom; break;
+    case PropId::MarginBlockEnd: st.margin.bottom = reset_src.margin.bottom; break;
     case PropId::MarginLeft:
-    case PropId::MarginInlineStart: st.margin.left = initial.margin.left; break;
-    case PropId::MarginInline: st.margin.left = st.margin.right = initial.margin.left; break;
-    case PropId::MarginBlock: st.margin.top = st.margin.bottom = initial.margin.top; break;
+    case PropId::MarginInlineStart: st.margin.left = reset_src.margin.left; break;
+    case PropId::MarginInline: st.margin.left = reset_src.margin.left; st.margin.right = reset_src.margin.right; break;
+    case PropId::MarginBlock: st.margin.top = reset_src.margin.top; st.margin.bottom = reset_src.margin.bottom; break;
     case PropId::Padding: reset(&S::padding); break;
     case PropId::PaddingTop:
-    case PropId::PaddingBlockStart: st.padding.top = initial.padding.top; break;
+    case PropId::PaddingBlockStart: st.padding.top = reset_src.padding.top; break;
     case PropId::PaddingRight:
-    case PropId::PaddingInlineEnd: st.padding.right = initial.padding.right; break;
+    case PropId::PaddingInlineEnd: st.padding.right = reset_src.padding.right; break;
     case PropId::PaddingBottom:
-    case PropId::PaddingBlockEnd: st.padding.bottom = initial.padding.bottom; break;
+    case PropId::PaddingBlockEnd: st.padding.bottom = reset_src.padding.bottom; break;
     case PropId::PaddingLeft:
-    case PropId::PaddingInlineStart: st.padding.left = initial.padding.left; break;
-    case PropId::PaddingInline: st.padding.left = st.padding.right = initial.padding.left; break;
-    case PropId::PaddingBlock: st.padding.top = st.padding.bottom = initial.padding.top; break;
+    case PropId::PaddingInlineStart: st.padding.left = reset_src.padding.left; break;
+    case PropId::PaddingInline: st.padding.left = reset_src.padding.left; st.padding.right = reset_src.padding.right; break;
+    case PropId::PaddingBlock: st.padding.top = reset_src.padding.top; st.padding.bottom = reset_src.padding.bottom; break;
     case PropId::Border:
         reset(&S::border_top, &S::border_right, &S::border_bottom, &S::border_left, &S::border_style,
               &S::border_top_color, &S::border_right_color, &S::border_bottom_color, &S::border_left_color);
@@ -1254,13 +1308,27 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     case PropId::BorderInline:
         reset(&S::border_left, &S::border_left_color, &S::border_right, &S::border_right_color);
         break;
-    case PropId::BorderColor:
-        st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = st.color;
+    case PropId::BorderStyle:
+    case PropId::BorderTopStyle:
+    case PropId::BorderRightStyle:
+    case PropId::BorderBottomStyle:
+    case PropId::BorderLeftStyle:
+        reset(&S::border_style);
         break;
-    case PropId::BorderTopColor: st.border_top_color = st.color; break;
-    case PropId::BorderRightColor: st.border_right_color = st.color; break;
-    case PropId::BorderBottomColor: st.border_bottom_color = st.color; break;
-    case PropId::BorderLeftColor: st.border_left_color = st.color; break;
+    case PropId::BorderColor:
+        if (kw == CssWideKw::Inherit) {
+            st.border_top_color = inh.border_top_color;
+            st.border_right_color = inh.border_right_color;
+            st.border_bottom_color = inh.border_bottom_color;
+            st.border_left_color = inh.border_left_color;
+        } else {
+            st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = st.color;
+        }
+        break;
+    case PropId::BorderTopColor: st.border_top_color = (kw == CssWideKw::Inherit) ? inh.border_top_color : st.color; break;
+    case PropId::BorderRightColor: st.border_right_color = (kw == CssWideKw::Inherit) ? inh.border_right_color : st.color; break;
+    case PropId::BorderBottomColor: st.border_bottom_color = (kw == CssWideKw::Inherit) ? inh.border_bottom_color : st.color; break;
+    case PropId::BorderLeftColor: st.border_left_color = (kw == CssWideKw::Inherit) ? inh.border_left_color : st.color; break;
     case PropId::BorderWidth: reset(&S::border_top, &S::border_right, &S::border_bottom, &S::border_left); break;
     case PropId::BorderTopWidth: reset(&S::border_top); break;
     case PropId::BorderRightWidth: reset(&S::border_right); break;
@@ -1291,7 +1359,7 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     case PropId::Outline: reset(&S::outline_width, &S::outline_style, &S::outline_color); break;
     case PropId::OutlineWidth: reset(&S::outline_width); break;
     case PropId::OutlineStyle: reset(&S::outline_style); break;
-    case PropId::OutlineColor: st.outline_color = st.color; break;
+    case PropId::OutlineColor: st.outline_color = (kw == CssWideKw::Inherit) ? inh.outline_color : st.color; break;
     case PropId::OutlineOffset: reset(&S::outline_offset); break;
     case PropId::Transform:
         reset(&S::transforms, &S::translate_x, &S::translate_y, &S::scale_x, &S::scale_y, &S::rotate_deg);
@@ -1300,6 +1368,7 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     case PropId::BackgroundImage: reset(&S::background_image, &S::bg_gradient); break;
     case PropId::BackgroundClip:
     case PropId::WebkitBackgroundClip: reset(&S::bg_clip_text); break;
+    case PropId::WebkitTextFillColor: inherit(&S::color); break;
     case PropId::BackgroundRepeat: reset(&S::bg_repeat); break;
     case PropId::BackgroundSize: reset(&S::bg_size, &S::bg_size_w, &S::bg_size_h); break;
     case PropId::BackgroundPosition: reset(&S::bg_pos_x, &S::bg_pos_y); break;
@@ -1341,7 +1410,9 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     case PropId::WebkitLineClamp:
     case PropId::LineClamp: reset(&S::line_clamp); break;
     case PropId::LetterSpacing: inherit(&S::letter_spacing); break;
-    case PropId::WordBreak: inherit(&S::word_break); break;
+    case PropId::WordBreak:
+    case PropId::OverflowWrap:
+    case PropId::WordWrap: inherit(&S::word_break); break;
     case PropId::VerticalAlign: reset(&S::vertical_align); break;
     case PropId::TextTransform: inherit(&S::text_transform); break;
     case PropId::TextIndent: inherit(&S::text_indent); break;
@@ -1391,6 +1462,183 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     }
 }
 
+// Sets one property to its `unset` value: inherited properties take the parent's value, others the initial one.
+void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) {
+    apply_css_wide_keyword(st, parent, pid, CssWideKw::Unset);
+}
+
+// Applies CSS Masking L1 properties (`mask`, `mask-image`, `mask-size`, `mask-repeat`, `mask-position`,
+// and their `-webkit-` aliases) into element-local non-inheriting metadata consumed by paint.cc.
+void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop,
+                     std::string_view raw_val, ExpansionBudget* budget) {
+    auto is_mask_shorthand = [](std::string_view p) {
+        return p == "mask" || p == "-webkit-mask";
+    };
+    auto is_mask_image = [](std::string_view p) {
+        return p == "mask-image" || p == "-webkit-mask-image";
+    };
+    auto is_mask_size = [](std::string_view p) {
+        return p == "mask-size" || p == "-webkit-mask-size";
+    };
+    auto is_mask_repeat = [](std::string_view p) {
+        return p == "mask-repeat" || p == "-webkit-mask-repeat";
+    };
+    auto is_mask_pos = [](std::string_view p) {
+        return p == "mask-position" || p == "-webkit-mask-position";
+    };
+    const bool sh = is_mask_shorthand(prop);
+    const bool mi = is_mask_image(prop);
+    const bool ms = is_mask_size(prop);
+    const bool mr = is_mask_repeat(prop);
+    const bool mp = is_mask_pos(prop);
+    if (!sh && !mi && !ms && !mr && !mp) return;
+
+    auto reset_key = [&](std::string_view k) { clear_local_non_inheriting_prop(st, k); };
+    auto inherit_key = [&](std::string_view k) {
+        if (parent && parent->custom_props) {
+            if (const auto* e = parent->custom_props->find_local(k); e && !e->removed) {
+                set_local_non_inheriting_prop(st, k, e->kv.second);
+                return;
+            }
+        }
+        clear_local_non_inheriting_prop(st, k);
+    };
+
+    std::string resolved_buf;
+    std::string_view val = trim_view(raw_val);
+    if (contains_var(raw_val)) {
+        if (sh) {
+            reset_key("-brwsr-mask-image");
+            reset_key("-brwsr-mask-size");
+            reset_key("-brwsr-mask-repeat");
+            reset_key("-brwsr-mask-position");
+        } else if (mi) reset_key("-brwsr-mask-image");
+        else if (ms) reset_key("-brwsr-mask-size");
+        else if (mr) reset_key("-brwsr-mask-repeat");
+        else if (mp) reset_key("-brwsr-mask-position");
+        if (!substitute_vars(raw_val, st.custom_props.get(), resolved_buf)) return;
+        if (resolved_buf.size() > 4096 && budget && !budget->take(resolved_buf.size())) return;
+        val = trim_view(resolved_buf);
+    }
+    if (val.empty()) return;
+
+    if (ascii_ieq(val, "inherit")) {
+        if (sh) {
+            inherit_key("-brwsr-mask-image");
+            inherit_key("-brwsr-mask-size");
+            inherit_key("-brwsr-mask-repeat");
+            inherit_key("-brwsr-mask-position");
+        } else if (mi) inherit_key("-brwsr-mask-image");
+        else if (ms) inherit_key("-brwsr-mask-size");
+        else if (mr) inherit_key("-brwsr-mask-repeat");
+        else if (mp) inherit_key("-brwsr-mask-position");
+        return;
+    }
+    if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
+        if (sh) {
+            reset_key("-brwsr-mask-image");
+            reset_key("-brwsr-mask-size");
+            reset_key("-brwsr-mask-repeat");
+            reset_key("-brwsr-mask-position");
+        } else if (mi) reset_key("-brwsr-mask-image");
+        else if (ms) reset_key("-brwsr-mask-size");
+        else if (mr) reset_key("-brwsr-mask-repeat");
+        else if (mp) reset_key("-brwsr-mask-position");
+        return;
+    }
+
+    if (mi) {
+        if (ascii_ieq(val, "none")) {
+            reset_key("-brwsr-mask-image");
+        } else {
+            std::string u = extract_css_url(val);
+            if (!u.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-image", u);
+        }
+        return;
+    }
+    if (ms) {
+        set_local_non_inheriting_prop(st, "-brwsr-mask-size", val);
+        return;
+    }
+    if (mr) {
+        set_local_non_inheriting_prop(st, "-brwsr-mask-repeat", val);
+        return;
+    }
+    if (mp) {
+        set_local_non_inheriting_prop(st, "-brwsr-mask-position", val);
+        return;
+    }
+
+    // `mask` / `-webkit-mask` shorthand: reset sub-properties, then parse url(), repeat, pos / size.
+    reset_key("-brwsr-mask-image");
+    reset_key("-brwsr-mask-size");
+    reset_key("-brwsr-mask-repeat");
+    reset_key("-brwsr-mask-position");
+    if (ascii_ieq(val, "none")) return;
+
+    std::string u = extract_css_url(val);
+    if (!u.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-image", u);
+
+    // Tokenize top-level components outside parentheses/quotes (taking first comma layer if multi-layered)
+    std::vector<std::string_view> toks;
+    size_t i = 0, n = val.size();
+    while (i < n) {
+        while (i < n && is_ascii_space(val[i])) ++i;
+        if (i >= n || val[i] == ',') break;
+        if (val[i] == '/') {
+            toks.emplace_back(val.data() + i, 1);
+            ++i;
+            continue;
+        }
+        size_t s = i;
+        int paren = 0;
+        char quote = 0;
+        while (i < n) {
+            char c = val[i];
+            if (quote) {
+                if (c == '\\' && i + 1 < n) { i += 2; continue; }
+                if (c == quote) quote = 0;
+                ++i;
+                continue;
+            }
+            if (c == '"' || c == '\'') { quote = c; ++i; continue; }
+            if (c == '(') { ++paren; ++i; continue; }
+            if (c == ')' && paren > 0) { --paren; ++i; continue; }
+            if (paren == 0 && (is_ascii_space(c) || c == '/' || c == ',')) break;
+            ++i;
+        }
+        if (i > s) toks.emplace_back(val.data() + s, i - s);
+    }
+
+    std::string pos_str, size_str;
+    bool after_slash = false;
+    for (std::string_view t : toks) {
+        if (t == "/") { after_slash = true; continue; }
+        if (ascii_istarts_with(t, "url(") || ascii_ieq(t, "none")) continue;
+        if (ascii_ieq(t, "no-repeat") || ascii_ieq(t, "repeat-x") || ascii_ieq(t, "repeat-y") || ascii_ieq(t, "repeat")) {
+            set_local_non_inheriting_prop(st, "-brwsr-mask-repeat", t);
+            after_slash = false;
+            continue;
+        }
+        if (ascii_ieq(t, "border-box") || ascii_ieq(t, "padding-box") || ascii_ieq(t, "content-box") ||
+            ascii_ieq(t, "no-clip") || ascii_ieq(t, "alpha") || ascii_ieq(t, "luminance") ||
+            ascii_ieq(t, "match-source") || ascii_ieq(t, "add") || ascii_ieq(t, "subtract") ||
+            ascii_ieq(t, "intersect") || ascii_ieq(t, "exclude")) {
+            after_slash = false;
+            continue;
+        }
+        if (after_slash) {
+            if (!size_str.empty()) size_str.push_back(' ');
+            size_str.append(t);
+        } else {
+            if (!pos_str.empty()) pos_str.push_back(' ');
+            pos_str.append(t);
+        }
+    }
+    if (!pos_str.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-position", pos_str);
+    if (!size_str.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-size", size_str);
+}
+
 // Applies every declaration but custom properties, which resolve_custom_props() handles beforehand.
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
@@ -1409,6 +1657,23 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         val = trim_view(resolved_buf);
     }
     if (val.empty()) return;
+
+    // CSS Cascade L4 §7.3: CSS-wide keywords apply uniformly to every standard property.
+    if (ascii_ieq(val, "inherit")) {
+        apply_css_wide_keyword(st, parent, pid, CssWideKw::Inherit);
+        if (pid == PropId::Content && out_content_expr) out_content_expr->clear();
+        return;
+    }
+    if (ascii_ieq(val, "initial")) {
+        apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
+        if (pid == PropId::Content && out_content_expr) out_content_expr->clear();
+        return;
+    }
+    if (ascii_ieq(val, "unset")) {
+        apply_css_wide_keyword(st, parent, pid, CssWideKw::Unset);
+        if (pid == PropId::Content && out_content_expr) out_content_expr->clear();
+        return;
+    }
 
     const float fp = st.font_size;
 
@@ -2965,8 +3230,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Color: {
-        Color c;
-        if (parse_color_or_current(val, st.color, c)) st.color = c;
+        // CSS Color 4 §4.4: `currentColor` on `color` itself computes to the parent's color (`inherit`).
+        const Color inh_color = parent ? parent->color : ComputedStyle{}.color;
+        if (ascii_ieq(val, "currentcolor")) {
+            st.color = inh_color;
+        } else {
+            Color c;
+            if (parse_color_or_current(val, inh_color, c)) st.color = c;
+        }
         break;
     }
     case PropId::Fill: {
@@ -4184,6 +4455,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
     const float vw = env.vw, vh = env.vh;
     ComputedStyle st;
+    // CSS Sizing L3 §3.1 / CSS Flexbox L1 §4.5: initial value of min-width / min-height is `auto`.
+    st.min_width = Length::auto_len();
+    st.min_height = Length::auto_len();
     if (parent) {
         st.color = parent->color;
         st.svg_fill = parent->svg_fill;
@@ -4417,22 +4691,48 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
         float pfont = parent ? parent->font_size : 16.0f;
         resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget);
-        auto is_pass1 = [](PropId pid) { return pid == PropId::FontSize || pid == PropId::WritingMode; };
-        // Pass 1: font-size & writing-mode (UA -> HTML5 §15 <font size> hint -> author/inline)
+        auto is_pass1 = [](PropId pid) {
+            return pid == PropId::FontSize || pid == PropId::WritingMode || pid == PropId::Color;
+        };
+        // Pass 1: font-size, writing-mode & color (UA -> HTML5 §15 <font>/<body text> hints -> author/inline)
+        // Applying `color` before Pass 2 ensures `currentColor` in background/border/outline/shadow always
+        // sees the element's final computed `color` regardless of declaration order (CSS Color 4 §4.4).
         for (const auto& m : matched) {
             if (m.decl->important || m.origin != 0) continue;
             if (is_pass1(m.decl->prop_id))
                 apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, nullptr, &budget);
         }
-        if (node->tag == "font" && node->has_attr("size")) {
-            static constexpr float kFontSizes[7] = {10.0f, 13.0f, 16.0f, 18.0f, 24.0f, 32.0f, 48.0f};
-            std::string_view sv = trim_view(node->attr("size"));
-            int v = 0;
-            if (!sv.empty() && (sv[0] == '+' || sv[0] == '-')) {
-                if (parse_int(sv, v)) st.font_size = kFontSizes[std::clamp(3 + v, 1, 7) - 1];
-            } else if (parse_int(sv, v)) {
-                st.font_size = kFontSizes[std::clamp(v, 1, 7) - 1];
+        auto parse_html_color_hint = [&](std::string_view raw, Color& out) -> bool {
+            raw = trim_view(raw);
+            if (raw.empty()) return false;
+            if (parse_color_or_current(raw, st.color, out)) return true;
+            if ((raw.size() == 6 || raw.size() == 3) && raw[0] != '#') {
+                std::string prefixed;
+                prefixed.reserve(raw.size() + 1);
+                prefixed.push_back('#');
+                prefixed.append(raw);
+                return parse_color_or_current(prefixed, st.color, out);
             }
+            return false;
+        };
+        if (node->tag == "font") {
+            if (node->has_attr("size")) {
+                static constexpr float kFontSizes[7] = {10.0f, 13.0f, 16.0f, 18.0f, 24.0f, 32.0f, 48.0f};
+                std::string_view sv = trim_view(node->attr("size"));
+                int v = 0;
+                if (!sv.empty() && (sv[0] == '+' || sv[0] == '-')) {
+                    if (parse_int(sv, v)) st.font_size = kFontSizes[std::clamp(3 + v, 1, 7) - 1];
+                } else if (parse_int(sv, v)) {
+                    st.font_size = kFontSizes[std::clamp(v, 1, 7) - 1];
+                }
+            }
+            if (node->has_attr("color")) {
+                Color c;
+                if (parse_html_color_hint(node->attr("color"), c)) st.color = c;
+            }
+        } else if (node->tag == "body" && node->has_attr("text")) {
+            Color c;
+            if (parse_html_color_hint(node->attr("text"), c)) st.color = c;
         }
         for (const auto& m : matched) {
             if (!m.decl->important && m.origin == 0) continue;
@@ -4446,7 +4746,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         for (const auto& m : matched) {
             if (m.decl->important || m.origin != 0) continue;
             if (is_pass1(m.decl->prop_id)) continue;
-            apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
+            if (m.decl->prop_id == PropId::SvgStyle)
+                apply_mask_decl(st, parent, m.decl->property, m.decl->value, &budget);
+            else
+                apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
         }
 
         // Pass 2b: HTML5 §15 Rendering — Presentational Hints (specificity 0, start of author origin)
@@ -4513,7 +4816,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (parse_html_color(node->attr("bgcolor"), c)) st.background = c;
             }
             if (tag == "body") {
-                if (node->has_attr("text")) { Color c; if (parse_html_color(node->attr("text"), c)) st.color = c; }
                 if (node->has_attr("marginwidth")) {
                     parse_html_dim(node->attr("marginwidth"), st.margin.left);
                     st.margin.right = st.margin.left;
@@ -4527,7 +4829,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (node->has_attr("topmargin")) parse_html_dim(node->attr("topmargin"), st.margin.top);
                 if (node->has_attr("bottommargin")) parse_html_dim(node->attr("bottommargin"), st.margin.bottom);
             } else if (tag == "font") {
-                if (node->has_attr("color")) { Color c; if (parse_html_color(node->attr("color"), c)) st.color = c; }
                 if (node->has_attr("face")) apply_decl(st, parent, PropId::FontFamily, node->attr("face"), pfont, root_font, vw, vh);
             } else if (tag == "table") {
                 if (node->has_attr("cellspacing")) {
@@ -4594,7 +4895,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         for (const auto& m : matched) {
             if (!m.decl->important && m.origin == 0) continue;
             if (is_pass1(m.decl->prop_id)) continue;
-            apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
+            if (m.decl->prop_id == PropId::SvgStyle)
+                apply_mask_decl(st, parent, m.decl->property, m.decl->value, &budget);
+            else
+                apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
         }
         // CSS Overflow L3 §3.1: computed values of overflow-x/overflow-y.
         auto finalize_overflow = [](ComputedStyle& s) {
@@ -4624,6 +4928,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (pdecls.empty()) return nullptr;
                 sort_decls(pdecls);
                 auto ps = std::make_shared<ComputedStyle>();
+                ps->min_width = Length::auto_len();
+                ps->min_height = Length::auto_len();
                 ps->color = st.color;
                 ps->font_size = st.font_size;
                 ps->font_weight = st.font_weight;
@@ -4645,7 +4951,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 std::string pcontent_expr;
                 for (const auto& m : pdecls) {
                     if (is_pass1(m.decl->prop_id)) continue;
-                    apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, &budget);
+                    if (m.decl->prop_id == PropId::SvgStyle)
+                        apply_mask_decl(*ps, &st, m.decl->property, m.decl->value, &budget);
+                    else
+                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, &budget);
                 }
                 finalize_overflow(*ps);
                 if (ps->display == Display::None) return nullptr;

@@ -340,6 +340,63 @@ void test_border_shorthands_multivalue() {
     CHECK(b3.border_left_color == Color::rgb(0xbb, 0xbb, 0xbb));
 }
 
+// Regression test for MacRumors featured card titles: `color: inherit` / `currentColor` and CSS-wide keywords.
+void test_css_wide_keywords_and_color_inherit() {
+    Styled s(R"CSS(
+        a { color: #000060; }
+        .heading { color: #041427; }
+        .heading a { color: inherit; }
+        .card .title { color: #ffffff; background-color: #152a44; }
+        .cur a { color: currentColor; }
+        .init { color: #ff0000; }
+        .init span { color: initial; }
+        .uns { color: #00aa00; background-color: #222222; }
+        .uns span { color: #ff00ff; color: unset; background-color: inherit; }
+        .minw-default { display: block; }
+        .minw-zero { min-width: 0; }
+    )CSS", R"HTML(
+        <div class="card"><div class="heading title"><a id="a1" href="#">Title</a></div></div>
+        <div class="card"><div class="cur title"><a id="a2" href="#">CurrentColor</a></div></div>
+        <div class="init"><span id="s_init">Init</span></div>
+        <div class="uns"><span id="s_uns">Unset</span></div>
+        <div id="mw_def" class="minw-default"></div>
+        <div id="mw_zero" class="minw-zero"></div>
+    )HTML");
+    CHECK(s["a1"].color == Color::rgb(255, 255, 255));
+    CHECK(s["a2"].color == Color::rgb(255, 255, 255));
+    CHECK(s["s_init"].color == ComputedStyle{}.color);
+    CHECK(s["s_uns"].color == Color::rgb(0, 0xaa, 0));
+    CHECK(s["s_uns"].background == Color::rgb(0x22, 0x22, 0x22));
+    CHECK(s["mw_def"].min_width.is_auto());
+    CHECK(!s["mw_zero"].min_width.is_auto() && s["mw_zero"].min_width.value == 0.0f);
+}
+
+// Regression test for Crates.io UnoCSS mask properties: var() substitution, non-inheritance, and mask: none reset.
+void test_css_mask_non_inheriting() {
+    Styled s(R"CSS(
+        .i-mdi\:download {
+            --un-icon: url("data:image/svg+xml;utf8,%3Csvg viewBox='0 0 24 24'%3E%3Cpath d='M5 20h14v-2H5z'/%3E%3C/svg%3E");
+            -webkit-mask: var(--un-icon) no-repeat;
+            mask: var(--un-icon) no-repeat;
+            background-color: currentColor;
+            -webkit-mask-size: 100% 100%;
+            mask-size: 100% 100%;
+        }
+        .cleared { mask: none; }
+    )CSS", R"HTML(
+        <span id="icon" class="i-mdi:download"><span id="child"></span></span>
+        <span id="none" class="i-mdi:download cleared"></span>
+    )HTML");
+    const auto* icon_entry = s["icon"].custom_props ? s["icon"].custom_props->find_local("-brwsr-mask-image") : nullptr;
+    CHECK(icon_entry != nullptr && !icon_entry->removed && icon_entry->kv.second.rfind("data:image/svg+xml", 0) == 0);
+    const auto* size_entry = s["icon"].custom_props ? s["icon"].custom_props->find_local("-brwsr-mask-size") : nullptr;
+    CHECK(size_entry != nullptr && !size_entry->removed && size_entry->kv.second == "100% 100%");
+    const auto* child_entry = s["child"].custom_props ? s["child"].custom_props->find_local("-brwsr-mask-image") : nullptr;
+    CHECK(child_entry == nullptr || child_entry->removed);
+    const auto* none_entry = s["none"].custom_props ? s["none"].custom_props->find_local("-brwsr-mask-image") : nullptr;
+    CHECK(none_entry == nullptr || none_entry->removed);
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -354,4 +411,6 @@ void run_css_tests() {
     test_grid_repeat();
     test_stylesheet_base_url_and_imports();
     test_border_shorthands_multivalue();
+    test_css_wide_keywords_and_color_inherit();
+    test_css_mask_non_inheriting();
 }

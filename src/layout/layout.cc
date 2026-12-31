@@ -1530,18 +1530,28 @@ struct LayoutCtx {
         max_w = std::max(0.0f, max_w);
         const IntrKey ikey{node, static_cast<int>(std::round(max_w)), 0};
         if (auto it = intr_cache.find(ikey); it != intr_cache.end()) return it->second;
-        float out_w = compute_min_content_width_uncached(node, max_w, depth);
+        float out_w = compute_min_content_width_uncached(node, max_w, depth, false);
         intr_cache.emplace(ikey, out_w);
         return out_w;
     }
 
-    float compute_min_content_width_uncached(const Node* node, float max_w, int depth) {
+    // Content size suggestion for CSS Flexbox L1 §4.5: min-content size of the item's contents
+    // (ignoring the item's own explicit `width` on non-replaced elements, while preserving its padding/border).
+    float compute_content_min_width(const Node* node, float max_w) {
+        if (!node) return 0.0f;
+        max_w = std::max(0.0f, max_w);
+        return compute_min_content_width_uncached(node, max_w, 0, true);
+    }
+
+    float compute_min_content_width_uncached(const Node* node, float max_w, int depth, bool ignore_own_width) {
         const auto& st = style_of(node);
         if (st.display == Display::None || st.visually_hidden) return 0.0f;
         float pad = std::max(0.0f, len(st.padding.left, max_w, st.font_size)) +
                     std::max(0.0f, len(st.padding.right, max_w, st.font_size)) +
                     st.border_left + st.border_right;
-        if (!st.width.is_auto() && !st.width.is_intrinsic()) {
+        // CSS Sizing L3 §5.2.1: percentage widths behave as `auto` for min-content contributions.
+        if (!ignore_own_width && !st.width.is_auto() && !st.width.is_intrinsic() &&
+            st.width.unit != Length::Unit::Percent && st.width.unit != Length::Unit::Calc) {
             float w = len(st.width, max_w, st.font_size);
             if (st.box_sizing == BoxSizing::ContentBox) w += pad;
             return clamp_intrinsic_w(st, w, pad, max_w);
@@ -2462,13 +2472,35 @@ struct LayoutCtx {
                 float hpb = std::max(0.0f, len(cst.padding.left, content_w, cst.font_size)) +
                             std::max(0.0f, len(cst.padding.right, content_w, cst.font_size)) +
                             cst.border_left + cst.border_right;
-                if (!cst.min_width.is_auto() && !cst.min_width.is_intrinsic()) {
-                    fi.min_w = len(cst.min_width, content_w, cst.font_size);
-                    if (cst.box_sizing == BoxSizing::ContentBox) fi.min_w += hpb;
-                }
                 if (!cst.max_width.is_auto() && !cst.max_width.is_intrinsic()) {
                     fi.max_w = len(cst.max_width, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.max_w += hpb;
+                }
+                if (!cst.min_width.is_auto()) {
+                    if (cst.min_width.unit == Length::Unit::MinContent) {
+                        fi.min_w = compute_min_content_width(n, content_w);
+                    } else if (cst.min_width.is_intrinsic()) {
+                        fi.min_w = compute_intrinsic_width(n, content_w, 0, cst.min_width.unit == Length::Unit::MaxContent);
+                    } else {
+                        fi.min_w = len(cst.min_width, content_w, cst.font_size);
+                        if (cst.box_sizing == BoxSizing::ContentBox) fi.min_w += hpb;
+                    }
+                } else {
+                    // CSS Flexbox L1 §4.5: Implied (automatic) minimum size of flex items.
+                    // Scroll containers (overflow != visible and != clip) have automatic minimum size 0;
+                    // non-scroll containers use the content-based minimum size = min(content, specified).
+                    const bool is_scroll_container =
+                        (cst.overflow_x != Overflow::Visible && cst.overflow_x != Overflow::Clip) ||
+                        (cst.overflow_y != Overflow::Visible && cst.overflow_y != Overflow::Clip);
+                    if (!is_scroll_container) {
+                        float auto_min = compute_content_min_width(n, content_w);
+                        if (!cst.width.is_auto() && !cst.width.is_intrinsic()) {
+                            float spec_w = len(cst.width, content_w, cst.font_size);
+                            if (cst.box_sizing == BoxSizing::ContentBox) spec_w += hpb;
+                            auto_min = std::min(auto_min, std::max(0.0f, spec_w));
+                        }
+                        fi.min_w = std::min(std::max(0.0f, auto_min), fi.max_w);
+                    }
                 }
                 if (fi.max_w < fi.min_w) fi.max_w = fi.min_w;
 

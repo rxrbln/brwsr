@@ -1262,7 +1262,8 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
     if (base.valid) {
         for (auto& d : rule.declarations) {
             if (d.prop_id == PropId::Background || d.prop_id == PropId::BackgroundImage ||
-                d.prop_id == PropId::Content || d.prop_id == PropId::ListStyle) {
+                d.prop_id == PropId::Content || d.prop_id == PropId::ListStyle ||
+                d.prop_id == PropId::SvgStyle) {
                 rewrite_css_urls(d.value, base);
             }
         }
@@ -2324,6 +2325,8 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "-webkit-background-clip") return PropId::WebkitBackgroundClip;
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
+        if (p == "-webkit-mask" || p == "-webkit-mask-image" || p == "-webkit-mask-size" ||
+            p == "-webkit-mask-repeat" || p == "-webkit-mask-position") return PropId::SvgStyle;
         return PropId::Unknown;
     case 'a':
         if (p == "align-items") return PropId::AlignItems;
@@ -2486,6 +2489,8 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "max-block-size") return PropId::MaxBlockSize;
         if (p == "min-block-size") return PropId::MinBlockSize;
         if (p == "mix-blend-mode") return PropId::MixBlendMode;
+        if (p == "mask" || p == "mask-image" || p == "mask-size" ||
+            p == "mask-repeat" || p == "mask-position") return PropId::SvgStyle;
         return PropId::Unknown;
     case 'o':
         if (p == "opacity") return PropId::Opacity;

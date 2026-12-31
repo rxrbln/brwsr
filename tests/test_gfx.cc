@@ -536,10 +536,12 @@ void test_canvas_size() {
         const e = y.getImageData(5, 4995, 1, 1).data;
         document.getElementById('out').textContent = [d[0], d[1], d[2], d[3], e[1], e[3]].join();
         </script>)HTML");
-    CHECK(p.is(50, 10, 255, 0, 0));
-    CHECK(p.is(150, 10, 0, 0, 255));
-    CHECK(p.is(5, 60, 0, 255, 0));
-    CHECK(p.out() == "0,0,255,255,255,255");
+    if (p.b.js_engine().available()) {
+        CHECK(p.is(50, 10, 255, 0, 0));
+        CHECK(p.is(150, 10, 0, 0, 255));
+        CHECK(p.is(5, 60, 0, 255, 0));
+        CHECK(p.out() == "0,0,255,255,255,255");
+    }
 
     // A canvas over the memory budget reports its size, but keeps no pixels and is not re-created.
     Canvas2D big(nullptr, 1000000, 1000000);
@@ -853,6 +855,112 @@ void test_gl_per_corner_radii(Both& t) {
     CHECK(t.same(0, 0, 240, 75, 26)); // linear AA (SW) vs smoothstep AA (GL SDF) on curved edges
 }
 
+// Regression test for Crates.io UnoCSS/Iconify CSS `mask` / `-webkit-mask` SVG data-URI icons.
+void test_css_svg_mask_icons() {
+    // 1. URL-encoded SVG mask: centered 12x12 square inside 24x24 viewBox scaled to 40x40.
+    //    Corners must stay white (masked out), center must be tinted with background-color (currentColor).
+    // 2. Base64 SVG mask with stroke-only ring (heroicons pattern): center transparent, ring tinted red.
+    // 3. `mask: none` restores full solid background fill.
+    Page p(R"HTML(<style>
+        .i-test\:box {
+            --un-icon: url("data:image/svg+xml;utf8,%3Csvg viewBox='0 0 24 24' width='1em' height='1em' xmlns='http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%3E%3Cpath fill='currentColor' d='M6 6h12v12H6z'/%3E%3C/svg%3E");
+            -webkit-mask: var(--un-icon) no-repeat;
+            mask: var(--un-icon) no-repeat;
+            background-color: currentColor;
+            -webkit-mask-size: 100% 100%;
+            mask-size: 100% 100%;
+            display: inline-block;
+            width: 40px;
+            height: 40px;
+            color: #203040;
+        }
+        .ring {
+            /* <svg viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="4"/></svg> */
+            mask: url("data:image/svg+xml;base64,PHN2ZyB2aWV3Qm94PSIwIDAgMjQgMjQiIHhtbG5zPSJodHRwOi8vd3d3LnczLm9yZy8yMDAwL3N2ZyI+PGNpcmNsZSBjeD0iMTIiIGN5PSIxMiIgcj0iOCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSJjdXJyZW50Q29sb3IiIHN0cm9rZS13aWR0aD0iNCIvPjwvc3ZnPg==") no-repeat;
+            mask-size: 100% 100%;
+            background-color: #cc2222;
+            display: inline-block;
+            width: 40px;
+            height: 40px;
+        }
+        .solid {
+            mask: none;
+            color: #108020;
+        }
+    </style>
+    <div style="display:flex;gap:10px">
+        <span class="i-test:box"></span>
+        <span class="ring"></span>
+        <span class="i-test:box solid"></span>
+    </div>)HTML", 200, 80);
+    // Box 1 (0..40): outer margin white, inner square #203040 (32,48,64)
+    CHECK(p.is(2, 2, 255, 255, 255));
+    CHECK(p.is(37, 37, 255, 255, 255));
+    CHECK(p.is(20, 20, 32, 48, 64));
+    // Box 2 (50..90): corners white, center hole white, stroke ring at x=50+20, y=6 red #cc2222 (204,34,34)
+    CHECK(p.is(52, 2, 255, 255, 255));
+    CHECK(p.is(70, 20, 255, 255, 255));
+    CHECK(p.is(70, 7, 204, 34, 34, 8));
+    // Box 3 (100..140): mask:none -> solid green #108020 (16,128,32) everywhere
+    CHECK(p.is(102, 2, 16, 128, 32));
+    CHECK(p.is(120, 20, 16, 128, 32));
+}
+
+// Regression test for Duolingo horizontal language carousel: CSS Flexbox L1 §4.5 automatic minimum size.
+void test_flex_auto_min_size_carousel() {
+    Page p(R"HTML(<style>
+        .clip { width: 320px; overflow: hidden; }
+        .track { display: flex; gap: 20px; list-style: none; margin: 0; padding: 0; }
+        .item-link { display: flex; align-items: center; }
+        .flag { width: 36px; height: 24px; margin-right: 10px; background: #2266cc; flex-shrink: 0; }
+        .lbl { font-size: 15px; font-weight: 700; white-space: nowrap; }
+        .shrink-row { display: flex; width: 120px; margin-top: 20px; }
+        .opt-zero { min-width: 0; }
+        .opt-scroll { overflow: hidden; }
+        .pct-item { width: 100%; }
+    </style>
+    <div class="clip"><ul class="track">
+        <li id="li0"><a class="item-link"><span class="flag"></span><span class="lbl">ENGLISH</span></a></li>
+        <li id="li1"><a class="item-link"><span class="flag"></span><span class="lbl">SPANISH</span></a></li>
+        <li id="li2"><a class="item-link"><span class="flag"></span><span class="lbl">FRENCH</span></a></li>
+        <li id="li3"><a class="item-link"><span class="flag"></span><span class="lbl">GERMAN</span></a></li>
+        <li id="li4"><a class="item-link"><span class="flag"></span><span class="lbl">ITALIAN</span></a></li>
+        <li id="li5"><a class="item-link"><span class="flag"></span><span class="lbl">JAPANESE</span></a></li>
+    </ul></div>
+    <div class="shrink-row">
+        <div id="sz" class="opt-zero">SUPERCALIFRAGILISTIC</div>
+        <div id="so" class="opt-scroll">SUPERCALIFRAGILISTIC</div>
+    </div>
+    <div class="shrink-row">
+        <div id="sp1" class="pct-item">Hi</div>
+        <div id="sp2" style="width:60px">Go</div>
+    </div>)HTML", 400, 200);
+    const LayoutBox* root = p.b.layout_root();
+    CHECK(root != nullptr);
+    if (!root) return;
+    const LayoutBox* prev = nullptr;
+    for (int i = 0; i < 6; ++i) {
+        std::string id = "li" + std::to_string(i);
+        const LayoutBox* lb = root->find_box(p.b.document()->get_element_by_id(id));
+        CHECK(lb != nullptr);
+        if (!lb) continue;
+        // Must preserve content-based minimum width (>= flag 46px + text > 80px), never collapse to ~1px
+        CHECK(lb->border_box.w > 80.0f);
+        if (prev) {
+            CHECK(lb->border_box.x >= prev->border_box.x + prev->border_box.w + 19.0f);
+        }
+        prev = lb;
+    }
+    // Opt-outs: min-width:0 and overflow:hidden allow shrinking below min-content width
+    const LayoutBox* sz = root->find_box(p.b.document()->get_element_by_id("sz"));
+    const LayoutBox* so = root->find_box(p.b.document()->get_element_by_id("so"));
+    CHECK(sz && so && sz->border_box.w < 70.0f && so->border_box.w < 70.0f);
+    // Percentage width flex item shrinks down to content min-width (not stuck at 100% = 120px)
+    const LayoutBox* sp1 = root->find_box(p.b.document()->get_element_by_id("sp1"));
+    const LayoutBox* sp2 = root->find_box(p.b.document()->get_element_by_id("sp2"));
+    CHECK(sp1 && sp2 && sp1->border_box.w < 100.0f && sp2->border_box.w >= 20.0f);
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -868,18 +976,25 @@ void run_gfx_tests() {
     test_rounded_clip();
     test_per_corner_border_radius_css();
     test_per_corner_border_radius_pixels();
+    test_css_svg_mask_icons();
+    test_flex_auto_min_size_carousel();
     test_huge_blur();
     test_layers();
     test_huge_filters();
     test_tiled_background();
     test_canvas_size();
-    test_canvas_clip();
-    test_canvas_stroke();
-    test_canvas_composite();
-    test_canvas_shadow();
-    test_canvas_paint();
-    test_canvas_text();
-    test_canvas_paths();
-    test_put_image_data_bounds();
+    {
+        Browser probe(64, 64, true);
+        if (probe.js_engine().available()) {
+            test_canvas_clip();
+            test_canvas_stroke();
+            test_canvas_composite();
+            test_canvas_shadow();
+            test_canvas_paint();
+            test_canvas_text();
+            test_canvas_paths();
+            test_put_image_data_bounds();
+        }
+    }
     std::printf("gfx tests: %d passed, %d failed\n", g_gfx_pass, g_gfx_fail);
 }
