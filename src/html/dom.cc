@@ -7,6 +7,7 @@
 #include "css/invalidation.h"
 
 #include <unordered_map>
+#include <unordered_set>
 
 namespace brwsr {
 
@@ -26,6 +27,20 @@ bool is_stylesheet_node(const Node* n) {
 // Null while changes of this node need no marking of their own.
 SelectorDeps* style_deps(const Node* n) {
     return n->connected && n->owner_doc && !n->owner_doc->dirty_style ? n->owner_doc->selector_deps.get() : nullptr;
+}
+
+void set_state(Node* n, StyleState state, bool on) {
+    bool old = false;
+    switch (state) {
+    case StyleState::Hover:       old = n->hovered; n->hovered = on; break;
+    case StyleState::Active:      old = n->active; n->active = on; break;
+    case StyleState::Focus:       old = n->focused; n->focused = on; break;
+    case StyleState::FocusWithin: old = n->focus_within; n->focus_within = on; break;
+    case StyleState::Defined:     old = n->custom_defined; n->custom_defined = on; break;
+    default: return;
+    }
+    if (old == on) return;
+    if (auto* deps = style_deps(n)) deps->state_changed(*n, state);
 }
 
 bool is_resource_node(const Node* n) {
@@ -888,18 +903,32 @@ void Document::_on_subtree_detached(Node* subtree) const {
     });
 }
 
+std::vector<NodeRef> node_path(Node* leaf) {
+    std::vector<NodeRef> path;
+    for (Node* p = leaf; p; p = p->parent) path.emplace_back(p);
+    return path;
+}
+
+void move_path_state(std::vector<NodeRef>& path, std::vector<NodeRef> to, StyleState state) {
+    std::unordered_set<const Node*> keep;
+    for (Node* p : to) {
+        if (!p) continue;
+        keep.insert(p);
+        set_state(p, state, true);
+    }
+    for (Node* p : path)
+        if (p && !keep.count(p)) set_state(p, state, false);
+    path = std::move(to);
+}
+
 void Document::set_focused(Node* node) {
     if (node == focused_node) return;
-    if (focused_node) {
-        focused_node->focused = false;
-        for (Node* p = focused_node; p; p = p->parent) p->focus_within = false;
-    }
+    Node* const old = focused_node;
     focused_node = node;
-    if (focused_node) {
-        focused_node->focused = true;
-        for (Node* p = focused_node; p; p = p->parent) p->focus_within = true;
-    }
-    dirty_style = true;
+    if (old) set_state(old, StyleState::Focus, false);
+    if (node) set_state(node, StyleState::Focus, true);
+    move_path_state(_focus_path, node_path(node), StyleState::FocusWithin);
+    dirty_layout = true; // carets and control borders
     dirty_paint = true;
 }
 
@@ -907,14 +936,9 @@ void Document::define_custom_element(std::string_view tag) {
     std::string low = ascii_lower(tag);
     if (low.empty()) return;
     if (!defined_custom_elements.insert(low).second) return;
-    bool changed = false;
     walk_nodes(root.get(), true, [&](Node* n) {
-        if (n->is_element() && n->tag == low && !n->custom_defined) {
-            n->custom_defined = true;
-            changed = true;
-        }
+        if (n->is_element() && n->tag == low) set_state(n, StyleState::Defined, true);
     });
-    if (changed) mark_dirty();
 }
 
 std::unique_ptr<Node> Document::create_element(std::string_view tag) {

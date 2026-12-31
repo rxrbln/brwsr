@@ -780,7 +780,9 @@ void test_invalidation_against_full_restyle() {
     const char* fixed[] = {
         "p:empty + p", "div:has(p:empty)", ".a:empty ~ .b", "[data-x] ~ p", "div:has(> [data-x='2'])", ":checked ~ .c", ".b:has(:checked)",
         ".a:not(:has(.b)) > p", "p:nth-last-child(2)", "div:has(p + div)", "#k ~ .d", "p:only-child", ".c:has(~ .d .a) p", ":is(.a > .b) + *",
-        "p:has(~ :not(.a))", "div:not(:is(.a .b)) + p", "input:placeholder-shown + p", ":nth-child(2 of [data-x]) p"};
+        "p:has(~ :not(.a))", "div:not(:is(.a .b)) + p", "input:placeholder-shown + p", ":nth-child(2 of [data-x]) p",
+        "p:hover > *", ":is(p:hover, .a) + p", "div:has(:hover) ~ p", ":not(:hover) > .b", ":active .c", "p:has(+ :focus)", ".a:focus-within p",
+        ":focus ~ .b", ":not(:defined) + *", "div:has(> :defined.a)", ":nth-child(odd of :hover) p"};
     const int n_fixed = static_cast<int>(std::size(fixed));
     for (int round = 0; round < 6 * n_fixed; ++round) {
         Styled p("", "<div id=r></div>");
@@ -791,7 +793,9 @@ void test_invalidation_against_full_restyle() {
             Node* in = nodes[static_cast<size_t>(gen.pick(static_cast<int>(nodes.size())))]->append_child(p.doc->create_element("input"));
             in->set_attr("placeholder", "x");
             nodes.push_back(in);
+            nodes.push_back(in->parent->append_child(p.doc->create_element("x-" + std::to_string(k))));
         }
+        std::vector<NodeRef> hovered, active;
         // One rule at a time: another one would mark more and hide a missing dependency
         const std::vector<std::string> sels{round % 6 ? fixed[round / 6] : gen.chain(0).text};
         std::string css;
@@ -804,7 +808,7 @@ void test_invalidation_against_full_restyle() {
             std::string what;
             for (int k = 1 + gen.pick(2); k > 0; --k) {
                 Node* n = nodes[static_cast<size_t>(gen.pick(static_cast<int>(nodes.size())))];
-                const int kind = gen.pick(8);
+                const int kind = gen.pick(12);
                 what += " " + std::to_string(kind);
                 if (kind <= 2) {
                     std::string cls;
@@ -828,6 +832,13 @@ void test_invalidation_against_full_restyle() {
                     if (n->first_element_child()) continue;
                     n->set_text_content(n->children.empty() ? "t" : "");
                     mark_dom_mutated(p.doc.get(), n);
+                } else if (kind == 8 || kind == 9) {
+                    Node* to = gen.pick(4) && n->connected ? n : nullptr;
+                    move_path_state(kind == 8 ? hovered : active, node_path(to), kind == 8 ? StyleState::Hover : StyleState::Active);
+                } else if (kind == 10) {
+                    p.doc->set_focused(gen.pick(4) && n->connected ? n : nullptr);
+                } else if (kind == 11) {
+                    p.doc->define_custom_element("x-" + std::to_string(gen.pick(4)));
                 } else {
                     // Move below another element outside of its own subtree
                     Node* to = nodes[static_cast<size_t>(gen.pick(static_cast<int>(nodes.size())))];
@@ -909,6 +920,52 @@ void test_invalidation_cases() {
     CHECK(stale_after_update(p, 0) == 0 && !p.red("x"));
     set_text("")(*c);
     CHECK(stale_after_update(p, 0) == 0 && p.red("x"));
+}
+
+// :hover, :active and :focus-within restyle only what depends on the nodes where they change
+void test_state_invalidation() {
+    Styled p(".m:hover > u { color: red } li:hover + li { color: red } div:has(:focus) em { color: red } .f:focus-within { color: red }"
+             "b:active i { color: red }",
+             "<div class=m><u id=u></u><p id=q><s id=t></s></p><p id=r></p></div><ul><li id=l1><s id=k></s></li><li id=l2></li></ul>"
+             "<div class=f id=f><input id=in><em id=e></em></div><b><s id=s><i id=i></i></s></b>");
+    Document& d = *p.doc;
+    update_styles(d, p.sheets, MediaEnv{}, p.styles);
+    d.dirty_style = false;
+    std::vector<NodeRef> path;
+    auto hover = [&](const char* id) {
+        Node* n = id ? d.get_element_by_id(id) : nullptr;
+        move_path_state(path, node_path(n), StyleState::Hover);
+        const bool restyled = d.needs_style_recompute();
+        CHECK(!d.dirty_style && stale_after_update(p, 0) == 0);
+        return restyled;
+    };
+    CHECK(hover("t") && p.red("u"));
+    CHECK(!hover("q") && !hover("r") && p.red("u")); // still inside .m
+    CHECK(hover("k") && !p.red("u") && p.red("l2"));
+    Node* l1 = d.get_element_by_id("l1");
+    l1->remove_child(d.get_element_by_id("k")); // destroys the hovered node
+    mark_dom_mutated(&d, l1);
+    CHECK(stale_after_update(p, 0) == 0);
+    CHECK(hover(nullptr) && !p.red("l2") && !l1->hovered);
+
+    CHECK(hover("u"));
+    for (const char* css : {"p:hover { color: red }", "a:hover { color: red }"}) {
+        // Nothing here is a p under the pointer or a link
+        Styled q(css, "<div><b id=x></b><b id=y></b></div>");
+        update_styles(*q.doc, q.sheets, MediaEnv{}, q.styles);
+        q.doc->dirty_style = false;
+        std::vector<NodeRef> none;
+        move_path_state(none, node_path(q.doc->get_element_by_id("x")), StyleState::Hover);
+        CHECK(!q.doc->needs_style_recompute());
+    }
+
+    d.set_focused(d.get_element_by_id("in"));
+    CHECK(!d.dirty_style && stale_after_update(p, 0) == 0 && p.red("e") && p.red("f"));
+    d.set_focused(d.get_element_by_id("r"));
+    CHECK(!d.dirty_style && stale_after_update(p, 0) == 0 && !p.red("e") && !p.red("f"));
+    std::vector<NodeRef> pressed;
+    move_path_state(pressed, node_path(d.get_element_by_id("s")), StyleState::Active);
+    CHECK(!d.dirty_style && stale_after_update(p, 0) == 0 && p.red("i"));
 }
 
 void test_invalidation_scope() {
@@ -1321,6 +1378,49 @@ void test_transitions_on_restyle() {
     CHECK(opacity(b, "u") == 1.0f);
 }
 
+// The pointer restyles for :hover at any place of a selector and in shadow trees
+void test_hover_events() {
+    struct Case {
+        const char* css;
+        const char* shadow;
+        bool inside; // red wherever the pointer is in #w, not just over #a
+    };
+    const Case cases[] = {
+        {"#a:hover + #x", nullptr, false},
+        {":is(#a:hover, .no) + #x", nullptr, false},
+        {"#a:not(:not(:hover)) + #x", nullptr, false},
+        {"#w:has(#a:hover) #x", nullptr, false},
+        {".no", "<style>:host(:hover) p{color:#f00}</style><slot></slot><p>x</p>", true},
+    };
+    for (const Case& c : cases) {
+        Browser b(400, 300, true);
+        b.load_html(std::string("<html><head><style>body{margin:0}#a,#x{display:block;height:50px}") + c.css +
+                        "{color:#f00}</style></head><body><div id=w><b id=a>a</b><b id=x>x</b></div></body></html>",
+                    Url::parse("http://127.0.0.1:1/"));
+        if (c.shadow)
+            b.js_engine().eval("document.getElementById('w').attachShadow({mode:'open'}).innerHTML='" + std::string(c.shadow) + "'");
+        b.update();
+        auto red = [&] {
+            const Node* n = b.document()->get_element_by_id(c.shadow ? "w" : "x");
+            if (c.shadow) n = n->shadow_root->children[n->shadow_root->children.size() - 1].get();
+            const LayoutBox* box = b.layout_root()->find_box(n);
+            return box && box->style.color == Color::rgb(255, 0, 0);
+        };
+        bool ok = !red();
+        for (int y : {10, 60, 250}) {
+            InputEvent ev{};
+            ev.type = EventType::MouseMove;
+            ev.x = 10;
+            ev.y = y + static_cast<int>(b.chrome_height());
+            b.handle_event(ev);
+            b.update();
+            ok &= red() == (y == 10 || (y == 60 && c.inside));
+        }
+        if (!ok) std::fprintf(stderr, "hover: %s %s\n", c.css, c.shadow ? c.shadow : "");
+        CHECK(ok);
+    }
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1343,6 +1443,7 @@ void run_css_tests() {
     test_has();
     test_invalidation_against_full_restyle();
     test_invalidation_cases();
+    test_state_invalidation();
     test_invalidation_scope();
     test_invalidation_in_shadow_trees();
     test_invalidation_cost();
@@ -1353,4 +1454,5 @@ void run_css_tests() {
     test_selector_validity();
     test_list_styles();
     test_transitions_on_restyle();
+    test_hover_events();
 }

@@ -512,7 +512,6 @@ private:
     std::vector<DrawCmd> _chrome_cmds;
     std::shared_ptr<const DisplayList> _page_dl_snap;
     std::shared_ptr<const std::vector<ScrollableRegion>> _scrollable_regions_snap;
-    bool _has_hover_rules = false;
     std::vector<const Node*> _animated_nodes;
 
     struct PendingImageFetch {
@@ -650,6 +649,7 @@ private:
     std::string _url_input;
     Node* _hovered_node = nullptr;
     Node* _active_node = nullptr;
+    std::vector<NodeRef> _hover_path, _active_path; // where the states are set, also after the leaf is gone
     Node* _mousedown_node = nullptr;
     Node* _scrubbing_media = nullptr;
     Node* _dragging_range = nullptr;

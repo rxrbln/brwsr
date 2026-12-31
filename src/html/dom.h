@@ -352,7 +352,14 @@ private:
 
     std::shared_ptr<NodeTable> _table;
     size_t _owned = 0; // nodes whose owner_doc is this document
+    std::vector<NodeRef> _focus_path; // where focus_within is set
 };
+
+// The node and its ancestors; they may be destroyed while the path is kept.
+std::vector<NodeRef> node_path(Node* leaf);
+// Moves a state that a node shares with its ancestors, such as :hover, from `path` to `to`, which becomes the path.
+// Only nodes where it changes restyle what depends on them.
+void move_path_state(std::vector<NodeRef>& path, std::vector<NodeRef> to, StyleState state);
 
 // Preorder walk of an inclusive subtree without recursion. `f(Node*)` may return false to skip
 // the node's descendants; `deep` also enters shadow roots and, with `templates`, template content.

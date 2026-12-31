@@ -1063,7 +1063,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _sheets_synced = false;
     _fonts_synced = false;
     _layout_notified = false;
-    _has_hover_rules = false;
     _page_dl_snap.reset();
     _scrollable_regions_snap.reset();
     _images.clear();
@@ -2809,22 +2808,6 @@ bool Browser::sync_stylesheets() {
     };
     for (const auto& slot : sheet_slots) {
         emit_sheet(slot.key, 0);
-    }
-    _has_hover_rules = false;
-    for (const auto& sh : _author_sheets) {
-        for (const auto& r : sh.rules) {
-            for (const auto& sel : r.selectors) {
-                for (const auto& p : sel.parts) {
-                    for (const auto& ps : p.pseudos) {
-                        if (ps == "hover") { _has_hover_rules = true; break; }
-                    }
-                    if (_has_hover_rules) break;
-                }
-                if (_has_hover_rules) break;
-            }
-            if (_has_hover_rules) break;
-        }
-        if (_has_hover_rules) break;
     }
     _fonts_synced = false;
     if (_doc) _doc->resources_dirty = true;
@@ -6386,18 +6369,13 @@ void Browser::focus_node(NodeRef target) {
 }
 
 void Browser::clear_active_state() {
-    if (!_active_node) return;
-    for (Node* p = _active_node; p; p = p->parent) p->active = false;
-    _active_node = nullptr;
-    if (_doc) _doc->dirty_style = true;
+    set_active_state(nullptr);
 }
 
 void Browser::set_active_state(Node* node) {
-    if (_active_node == node) return;
-    clear_active_state();
+    if (_active_node == node && (node || _active_path.empty())) return;
+    move_path_state(_active_path, node_path(node), StyleState::Active);
     _active_node = node;
-    for (Node* p = _active_node; p; p = p->parent) p->active = true;
-    if (_doc && _active_node) _doc->dirty_style = true;
 }
 
 void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
@@ -6547,8 +6525,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
         const NodeRef old = _hovered_node;
         // Handlers may destroy or move any of these nodes: fix both paths before the first event
         const Node* common = (old && hit) ? common_ancestor(old, hit) : nullptr;
-        std::vector<NodeRef> unhovered, left, entered;
-        for (Node* p = old; p; p = p->parent) unhovered.emplace_back(p);
+        std::vector<NodeRef> left, entered;
         for (Node* p = old; p && p != common; p = p->parent) left.emplace_back(p);
         for (Node* p = hit; p && p != common; p = p->parent) {
             if (p->is_element()) entered.emplace_back(p);
@@ -6561,12 +6538,8 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
             _js.dispatch_pointer_event(p, "pointerleave", pe_out);
             _js.dispatch_mouse_event(p, "mouseleave", pe_out);
         }
-        for (const NodeRef& p : unhovered) {
-            if (p) p->hovered = false;
-        }
         _hovered_node = hit;
-        for (Node* p = _hovered_node; p; p = p->parent) p->hovered = true;
-        if (_has_hover_rules) _doc->dirty_style = true;
+        move_path_state(_hover_path, node_path(hit), StyleState::Hover);
         if (_devtools_open) _dirty_chrome = true;
 
         const auto pe_in = make_pointer_event(static_cast<float>(mx), static_cast<float>(my), dx, dy,
