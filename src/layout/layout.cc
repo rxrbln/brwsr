@@ -627,6 +627,7 @@ struct LayoutCtx {
     }
 
     uint32_t order_of(const Node* n) const {
+        if (const StandIn* s = stand_in(n)) return s->after ? end_order_of(s->owner) : order_of(s->owner);
         return n ? dom_order.get(n->id) : 0u;
     }
 
@@ -646,7 +647,76 @@ struct LayoutCtx {
     const ComputedStyle& style_of(const Node* n) const {
         static const ComputedStyle kDefault{};
         auto it = styles.find(n);
-        return (it != styles.end()) ? it->second : kDefault;
+        if (it != styles.end()) return it->second;
+        const StandIn* s = stand_in(n);
+        return s ? s->style : kDefault;
+    }
+
+    // ::before and ::after of a flex or grid container are items: nodes that stand for them during layout
+    struct StandIn {
+        std::unique_ptr<Node> node{};
+        ComputedStyle style{};
+        const Node* owner = nullptr;
+        bool after = false;
+    };
+    mutable std::unordered_map<const Node*, StandIn> stand_ins{};
+    mutable std::unordered_map<const Node*, const Node*> stand_in_of[2]{}; // [after]
+
+    const StandIn* stand_in(const Node* n) const {
+        if (stand_ins.empty() || !n) return nullptr;
+        auto it = stand_ins.find(n->is_text() ? n->parent : n);
+        return it != stand_ins.end() ? &it->second : nullptr;
+    }
+
+    void add_stand_in(const Node* owner, const ComputedStyle* pst, bool after, std::vector<const Node*>& out) const {
+        if (!pst || !pst->has_content || is_out_of_flow(*pst)) return;
+        const Node*& made = stand_in_of[after][owner];
+        if (!made) {
+            StandIn s;
+            s.node = std::make_unique<Node>();
+            s.node->type = NodeType::Element;
+            s.node->tag = after ? "::after" : "::before";
+            s.node->parent = const_cast<Node*>(owner);
+            if (!pst->content.empty()) {
+                auto text = std::make_unique<Node>();
+                text->type = NodeType::Text;
+                text->text = pst->content;
+                text->parent = s.node.get();
+                s.node->children.push_back(std::move(text));
+            }
+            s.style = *pst;
+            s.style.display = block_display(pst->display);
+            s.style.float_mode = FloatMode::None;
+            s.owner = owner;
+            s.after = after;
+            made = s.node.get();
+            stand_ins.emplace(made, std::move(s));
+        }
+        out.push_back(made);
+    }
+
+    static Display block_display(Display d) {
+        switch (d) {
+        case Display::InlineFlex: return Display::Flex;
+        case Display::InlineGrid: return Display::Grid;
+        case Display::Inline:
+        case Display::InlineBlock: return Display::Block;
+        default: return d;
+        }
+    }
+
+    // Boxes and text of stand-ins belong to the element from here on
+    void release_stand_ins(LayoutBox& root) const {
+        if (stand_ins.empty()) return;
+        std::vector<LayoutBox*> work{&root};
+        while (!work.empty()) {
+            LayoutBox& b = *work.back();
+            work.pop_back();
+            if (const StandIn* s = stand_in(b.node)) b.node = s->owner;
+            for (auto& run : b.inline_runs)
+                if (const StandIn* s = stand_in(run.node)) run.node = s->owner;
+            for (auto& ch : b.children) work.push_back(ch.get());
+        }
     }
 
     std::unordered_map<const Node*, int> list_ordinals{};
@@ -867,6 +937,9 @@ struct LayoutCtx {
             expand_slot(parent, out, 0);
             return;
         }
+        const ComputedStyle* pst = parent->is_element() ? &style_of(parent) : nullptr;
+        if (pst && !is_flex_or_grid(pst->display)) pst = nullptr;
+        if (pst) add_stand_in(parent, pst->before_style.get(), false, out);
         const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
         const bool closed = parent->is_element() && parent->tag == "details" && !parent->has_attr("open"); // shows the summary only
         bool summary = false;
@@ -888,6 +961,7 @@ struct LayoutCtx {
             }
             out.push_back(ch.get());
         }
+        if (pst) add_stand_in(parent, pst->after_style.get(), true, out);
     }
 
     std::shared_ptr<Image> find_img_for(const Node* node) const {
@@ -6410,6 +6484,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         const Rect icb{0.0f, 0.0f, viewport_w, viewport_h};
         if (!root_pending_abs.empty()) ctx.resolve_pending_oof(root_pending_abs, icb, false);
         if (!root_pending_fixed.empty()) ctx.resolve_pending_oof(root_pending_fixed, icb, true);
+        ctx.release_stand_ins(*root_box);
         ctx.apply_transforms(*root_box);
         ctx.compute_sticky_bounds(*root_box, nullptr);
 

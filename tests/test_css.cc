@@ -1928,6 +1928,29 @@ void test_inline_priority() {
     CHECK(w("s.width='50px';return s.width+s.getPropertyPriority('width')") == "50px 10");
 }
 
+// ::before and ::after of a flex or grid container are items of it
+void test_generated_items() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0 } div { width: 200px } i { width: 20px; height: 20px }
+        #f { display: flex; justify-content: space-between } #f::before { content: ''; width: 30px; height: 40px; background: lime } #f::after { content: ''; width: 10px; height: 10px; order: -1; background: red }
+        #g { display: grid; grid-template-columns: 50px 1fr 50px } #g::before { content: ''; height: 5px } #g::after { content: ''; height: 15px; background: blue }
+        #c { display: flex; flex-direction: column } #c::after { content: ''; flex: 1; min-height: 12px } #w { display: inline-flex; width: auto } #w::before { content: ''; width: 33px }
+        #a { display: flex; position: relative } #a::before { content: ''; position: absolute; width: 9px; height: 9px } #t { display: flex; font: 20px/30px sans-serif } #t::before { content: 'word word'; width: 50px }</style>
+        <div id=f><i id=f1></i></div><div id=g><i id=g1></i></div><div id=c><i id=c1></i></div><div id=w><i id=w1></i></div><div id=a><i id=a1></i></div><div id=t><i id=t1></i></div>)", Url::parse("https://items.test/"));
+    b.update();
+    const LayoutBox* root = b.layout_root();
+    auto box = [&](const char* id) { return root->find_box(b.document()->get_element_by_id(id)); };
+    CHECK(box("f")->border_box.h == 40.0f && box("f1")->border_box.x == 180.0f && box("f")->children.size() == 3);
+    CHECK(box("g")->border_box.h == 20.0f && box("g1")->border_box.x == 50.0f && box("c")->border_box.h == 32.0f);
+    CHECK(box("w")->border_box.w == 53.0f && box("w1")->border_box.x == 33.0f && box("a1")->border_box.x == 0.0f);
+    CHECK(box("t")->border_box.h == 60.0f && box("t1")->border_box.x == 50.0f);
+    for (const char* id : {"f", "g", "c", "w", "t"}) // the boxes belong to the element, no node of the layout stays behind
+        for (const auto& ch : box(id)->children) CHECK(ch->node == b.document()->get_element_by_id(id) || ch->node->tag == "i");
+    std::string out, err;
+    b.js_engine().eval("document.elementFromPoint(90, 20).id", &out, &err);
+    CHECK(out == "f");
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -2296,6 +2319,7 @@ void run_css_tests() {
     test_font_sizes();
     test_computed_answers();
     test_builtin_sheet();
+    test_generated_items();
     test_open_functions();
     test_inline_priority();
     test_outline_and_focus();
