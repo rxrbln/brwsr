@@ -17,6 +17,12 @@
 #endif
 
 // Verbatim https://publicsuffix.org/list/public_suffix_list.dat (MPL-2.0); update by replacing the file.
+#ifdef __rivr__
+static const char brwsr_psl_begin[] = {
+#embed "public_suffix_list.dat"
+};
+static constexpr auto brwsr_psl_end = brwsr_psl_begin + sizeof(brwsr_psl_begin);
+#else
 __asm__(
     ".pushsection .rodata\n"
     ".globl brwsr_psl_begin\n"
@@ -29,6 +35,7 @@ __asm__(
 
 extern "C" const char brwsr_psl_begin[];
 extern "C" const char brwsr_psl_end[];
+#endif
 
 namespace brwsr {
 

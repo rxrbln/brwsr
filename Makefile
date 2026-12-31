@@ -156,7 +156,7 @@ ARCH ?= x86_64
 KRNL_DIR := $(BUILD)/krnl/$(ARCH)
 # krnl's kit for programs outside its tree: compiler, flags and libraries of the architecture
 KRNL_SDK := krnl/build/$(ARCH)/sdk.mk
-ifneq ($(filter krnl-link $(KRNL_DIR)/%,$(MAKECMDGOALS)),)
+ifneq ($(filter krnl-link krnl-rivr-build krnl-rivr-guest-link $(KRNL_DIR)/%,$(MAKECMDGOALS)),)
 include $(KRNL_SDK)
 endif
 KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -Wall -Wextra -Werror -DBRWSR_HAS_GL -DBRWSR_KRNL \
@@ -177,6 +177,50 @@ krnl:
 
 krnl-link: $(KRNL_OBJ)
 	$(KRNL_LD) $(KRNL_LDFLAGS) -o $(KRNL_DIR)/brwsr.elf $(KRNL_OBJ) $(KRNL_LIBS)
+
+# The same sources and flags for a host compiler and /bin/rivr on krnl.
+KRNL_RIVR ?= rivr
+KRNL_RIVR_DIR := $(BUILD)/krnl-rivr$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
+KRNL_RIVR_FLAGS := --target x86-64-krnl -ffreestanding -std=c++20 -O2 -fno-exceptions -DBRWSR_HAS_GL -DBRWSR_KRNL \
+    -Isrc -Ikrnl/include -Ikrnl/include/c++ -Ikrnl/include/libc -Ikrnl/user -Ikrnl/lib $(KRNL_EXTRA_INCLUDES)
+KRNL_RIVR_OBJ := $(KRNL_SRC:%.cc=$(KRNL_RIVR_DIR)/%.o) $(KRNL_C_SRC:%.c=$(KRNL_RIVR_DIR)/%.o)
+KRNL_GUEST_DIR ?= obj$(if $(filter 1,$(KRNL_JS)),-js)
+# Select the VM portable stack probe. rivr defines __GNUC__ but lacks __builtin_frame_address.
+krnl_rivr_flags = $(if $(filter %.c,$(1)),--target x86-64-krnl $(KRNL_C_FLAGS),$(KRNL_RIVR_FLAGS)) $(if $(filter src/js/js_engine.cc,$(1)),$(if $(KRNL_JS_FLAGS),-U__GNUC__ $(KRNL_JS_FLAGS)))
+guest_obj = $(KRNL_GUEST_DIR)/$(subst /,_,$(1)).o
+
+ifneq ($(ARCH),x86_64)
+ifneq ($(filter krnl-rivr%,$(MAKECMDGOALS)),)
+$(error The rivr build currently targets ARCH=x86_64)
+endif
+endif
+
+# rivr does not emit dependency files. Recompile every source on each build.
+.PHONY: force-rivr
+force-rivr:
+$(KRNL_RIVR_DIR)/%.o: %.cc force-rivr
+	@mkdir -p $(@D)
+	$(KRNL_RIVR) $(call krnl_rivr_flags,$<) -Ikrnl/rivr/lib/c -c $< -o $@
+
+$(KRNL_RIVR_DIR)/%.o: %.c force-rivr
+	@mkdir -p $(@D)
+	$(KRNL_RIVR) $(call krnl_rivr_flags,$<) -Ikrnl/rivr/lib/c -c $< -o $@
+
+.PHONY: krnl-rivr krnl-rivr-build krnl-rivr-script krnl-rivr-link krnl-rivr-guest-link
+krnl-rivr krnl-rivr-link:
+	$(MAKE) -C krnl ARCH=$(ARCH) sdk
+	$(MAKE) $(if $(filter krnl-rivr,$@),krnl-rivr-build,krnl-rivr-guest-link)
+
+krnl-rivr-build: $(KRNL_RIVR_OBJ)
+	$(KRNL_LD) $(KRNL_LDFLAGS) -o $(KRNL_RIVR_DIR)/brwsr.elf $(KRNL_RIVR_OBJ) $(KRNL_LIBS)
+
+krnl-rivr-script:
+	@echo 'mkdir -p $(KRNL_GUEST_DIR) || exit 1'
+	@$(foreach src,$(KRNL_SRC) $(KRNL_C_SRC),echo 'rivr $(call krnl_rivr_flags,$(src)) -I/lib/rivr/c -c $(src) -o $(call guest_obj,$(src)) || exit 1';)
+
+krnl-rivr-guest-link:
+	@mkdir -p $(KRNL_RIVR_DIR)
+	$(KRNL_LD) $(KRNL_LDFLAGS) -o $(KRNL_RIVR_DIR)/brwsr-native.elf $(foreach src,$(KRNL_SRC) $(KRNL_C_SRC),$(call guest_obj,$(src))) $(KRNL_LIBS)
 
 clean:
 	rm -rf $(BUILD)

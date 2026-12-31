@@ -31,7 +31,8 @@ inline StackRange thread_stack_range() {
     if (r.size == 0) {
         // krnl reserves 8 MiB for the only thread, which is close to its top at the first call
         r.size = size_t{8} << 20;
-        const uintptr_t here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+        volatile char stack_probe;
+        const uintptr_t here = reinterpret_cast<uintptr_t>(&stack_probe);
         r.low = here > r.size ? here - r.size : 0;
     }
     return r;
@@ -41,7 +42,8 @@ inline StackRange thread_stack_range() {
 // for what the last level calls. Sanitizer frames are larger, the share is the same.
 inline bool stack_low() {
     static thread_local const StackRange range = thread_stack_range();
-    const uintptr_t here = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
+    volatile char stack_probe;
+    const uintptr_t here = reinterpret_cast<uintptr_t>(&stack_probe);
     return here < range.low + range.size / 8;
 }
 

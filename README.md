@@ -63,3 +63,33 @@ build/brwsr --size 1024x768 --dump-bmp out.bmp about:home
 build/brwsr --headless --click 190,725 --tick-frames 120 --dump-png out.png https://browserbench.org/MotionMark1.3/
 build/brwsr --stream-rtmp rtmps://a.rtmps.youtube.com/live2/STREAM_KEY https://example.com
 ```
+
+### Compiling for x86-64 krnl with rivr
+
+Use a rivr build with C++20 parenthesized aggregate initialization, deduction of pointers to arrays,
+constant evaluation of `memcmp`, deferred class template members, implicit moves on converting returns and correct nested conditional copies.
+The pinned rivr revision predates these fixes. The host needs the krnl SDK build tools and `ld.lld`.
+
+```sh
+make -j4 krnl-rivr KRNL_RIVR=/path/to/rivr/build/rivr
+```
+
+This rebuilds all browser objects and links `build/krnl-rivr/x86_64/brwsr.elf`. The SDK uses krnl's own toolchain.
+
+To compile the browser sources **inside krnl**, use a guest with the updated `/bin/rivr` and matching
+`/lib/rivr/c` headers. Generate the script on the host from the same source list used by the cross-build.
+
+```sh
+make -s krnl-rivr-script > compile.sh
+```
+
+Copy `compile.sh`, `src/`, `krnl/include/`, `krnl/lib/`, `krnl/user/common/` and `krnl/gpu/gl/gl.h` into a writable
+guest directory, keeping their relative paths. Run `sh compile.sh` there. Copy the resulting `obj/` directory
+back to the host and link against the same krnl SDK.
+
+```sh
+make krnl-rivr-link KRNL_GUEST_DIR=/path/to/obj
+```
+
+The linked executable is `build/krnl-rivr/x86_64/brwsr-native.elf`. Run it on krnl with
+`./brwsr-native.elf file:///work/test.html --headless --dump-layout` to inspect a local page.

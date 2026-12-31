@@ -39,7 +39,8 @@ public:
     MathRef(const MathRef& o) { set(o.id()); if (*this) retain(); }
     MathRef(MathRef&& o) noexcept { set(o.id()); o.set(0); }
     ~MathRef() { if (*this) release(); }
-    MathRef& operator=(MathRef o) noexcept {
+    MathRef& operator=(const MathRef& other) noexcept {
+        MathRef o(other);
         const uint32_t mine = id();
         set(o.id());
         o.set(mine);

@@ -3975,7 +3975,11 @@ bool Browser::same_document(const Url& u) const {
         for (char c : std::string_view(s).substr(0, s.find('#'))) {
             const unsigned char uc = static_cast<unsigned char>(c);
             if (uc > 0x20 && uc < 0x7F && std::string_view("\"'<>`{}|\\^").find(c) == std::string_view::npos) out += c;
-            else out += {'%', "0123456789ABCDEF"[uc >> 4], "0123456789ABCDEF"[uc & 15]};
+            else {
+                out += '%';
+                out += "0123456789ABCDEF"[uc >> 4];
+                out += "0123456789ABCDEF"[uc & 15];
+            }
         }
         return out;
     };
