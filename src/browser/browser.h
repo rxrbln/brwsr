@@ -18,6 +18,7 @@
 #include "layout/layout.h"
 #include "media/live_stream.h"
 #include "media/player.h"
+#include "net/fetch_queue.h"
 #include "net/http.h"
 #include "platform/platform.h"
 
@@ -443,6 +444,7 @@ private:
     bool  _zoom_animating = false;
 
     HttpClient _http;
+    FetchQueue _js_fetches{[this](const HttpRequest& req, CancelToken cancel) { return _http.fetch_for_page(req, 20, cancel); }};
     std::shared_ptr<FontEngine> _fonts_holder;
     FontEngine& _fonts;
     JsEngine   _js;

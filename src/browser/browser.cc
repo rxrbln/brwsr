@@ -460,6 +460,7 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile,
 Browser::~Browser() {
     _destroying = true;
     _http.set_async_complete_callback(nullptr);
+    _js_fetches.set_wakeup(nullptr);
     if (_bg_downloads) {
         _bg_downloads->cancel_gen.fetch_add(1, std::memory_order_release);
 #ifndef BRWSR_KRNL
@@ -508,6 +509,7 @@ void Browser::close_document() {
 
 void Browser::set_async_wakeup_callback(AsyncWakeupCallback cb) {
     _http.set_async_complete_callback(cb);
+    _js_fetches.set_wakeup(cb);
     if (_bg_downloads) {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_bg_downloads->mu);
@@ -1230,7 +1232,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
     });
     _js.set_virtual_time(_headless);
-    _js.set_http_fetcher([this, upgrade_if_csp](const JsHttpRequest& req, JsHttpResponse& out_res) -> bool {
+    // Everything about a request that needs the page: false = refused
+    auto admit_page_fetch = [this, upgrade_if_csp](const JsHttpRequest& req, HttpRequest& out) -> bool {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) return false;
         const Url& client = client_url(req.client_document);
         Url u = Url::resolve(this->base_url(), trim_view(req.url));
@@ -1243,13 +1246,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return false;
         }
         if (script) {
-            HttpRequest sreq = page_request(u, RequestDestination::Script, RequestMode::NoCors, client);
-            sreq.policy.csp.nonce = req.nonce;
-            sreq.policy.csp.parser_inserted = false;
-            auto res = _http.fetch_shared(sreq);
-            if (!res->ok()) return false;
-            HttpResponse copy = *res;
-            return convert_page_response(std::move(copy), out_res);
+            out = page_request(u, RequestDestination::Script, RequestMode::NoCors, client);
+            out.policy.csp.nonce = req.nonce;
+            out.policy.csp.parser_inserted = false;
+            return true;
         }
         // When JS (e.g. Vite's modulepreload polyfill) sequentially fetches dynamically inserted
         // <link rel="modulepreload"> dependencies, fan out sibling unprefetched modulepreload
@@ -1289,19 +1289,52 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 }
             }
         }
+        return prepare_page_fetch(req, u, out);
+    };
+    auto trace_fetch = [](const HttpRequest& req, const HttpResponse& res) {
+        if (!std::getenv("BRWSR_TRACE")) return;
+        auto ceit = res.headers.find("content-encoding");
+        // Scrub request/response bodies and Authorization/Cookie values from trace logs.
+        std::fprintf(stderr, "[FETCH] %s %s -> status=%d len=%zu ce=%s err=%s\n", req.method.c_str(), req.url.str().c_str(),
+                     res.status, res.body.size(), ceit != res.headers.end() ? ceit->second.c_str() : "", res.error.c_str());
+    };
+    _js.set_http_fetcher([this, admit_page_fetch, trace_fetch](const JsHttpRequest& req, JsHttpResponse& out_res) -> bool {
         HttpRequest hreq;
-        if (!prepare_page_fetch(req, u, hreq)) return false;
-        HttpResponse res = _http.fetch_for_page(hreq);
-        if (std::getenv("BRWSR_TRACE")) {
-            auto ceit = res.headers.find("content-encoding");
-            std::string ce = (ceit != res.headers.end()) ? ceit->second : "";
-            // Scrub request/response bodies and Authorization/Cookie values from trace logs.
-            std::fprintf(stderr, "[FETCH] %s %s -> status=%d len=%zu ce=%s err=%s\n",
-                         req.method.c_str(), u.str().c_str(), res.status, res.body.size(),
-                         ce.c_str(), res.error.c_str());
+        if (!admit_page_fetch(req, hreq)) return false;
+        if (req.destination == "script") {
+            auto res = _http.fetch_shared(hreq);
+            if (!res->ok()) return false;
+            HttpResponse copy = *res;
+            return convert_page_response(std::move(copy), out_res);
         }
+        HttpResponse res = _http.fetch_for_page(hreq);
+        trace_fetch(hreq, res);
         return convert_page_response(std::move(res), out_res);
     });
+    JsHttpTransport transport;
+    transport.start = [this, admit_page_fetch](uint64_t runtime, const JsHttpRequest& req) -> uint64_t {
+        HttpRequest hreq;
+        return admit_page_fetch(req, hreq) ? _js_fetches.start(std::move(hreq), runtime) : 0;
+    };
+    transport.cancel = [this](uint64_t handle, bool let_finish) { _js_fetches.cancel(handle, let_finish); };
+    transport.poll = [this, trace_fetch](uint64_t runtime, std::vector<JsHttpCompletion>& out, int wait_ms) -> bool {
+        std::vector<FetchCompletion> done;
+        const int64_t end = mono_ms() + wait_ms;
+        for (;;) { // in slices: a navigation or the end of the program does not wait
+            const int left = static_cast<int>(std::max<int64_t>(0, end - mono_ms()));
+            if (_js_fetches.poll(done, std::min(left, 50), runtime) > 0 || left == 0) break;
+            if ((_is_cancelled && _is_cancelled()) || !_js_fetches.has_pending(runtime)) return false;
+        }
+        for (auto& c : done) {
+            trace_fetch(c.request, c.response);
+            JsHttpCompletion res;
+            res.handle = c.id;
+            res.ok = convert_page_response(std::move(c.response), res.response);
+            out.push_back(std::move(res));
+        }
+        return !(_is_cancelled && _is_cancelled());
+    };
+    _js.set_http_transport(std::move(transport));
     _js.set_document_url_handler([this](uint32_t id) {
         const Url& u = client_url(id);
         return u.valid ? u.str() : std::string(_frame_urls.count(id) ? "null" : "");
@@ -9139,7 +9172,7 @@ bool Browser::has_active_work() const {
     for (const auto& kv : _media_players) {
         if (kv.second && (!kv.second->paused || (kv.second->is_live_stream() && kv.second->network_state == 2))) return true;
     }
-    if (_js.has_pending_work()) return true;
+    if (_js.has_pending_work() || _js_fetches.has_ready()) return true;
     return false;
 }
 

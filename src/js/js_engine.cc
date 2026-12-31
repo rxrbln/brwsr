@@ -68,8 +68,12 @@ namespace {
 constexpr uint32_t kDocNodeId = 0;
 constexpr uint32_t kWinNodeId = UINT32_MAX;
 constexpr int kMaxLoadedModules = 1024;
-constexpr int kMaxHttpFetches = 1024;
-constexpr int kMaxHttpFetchAttempts = 2048;
+constexpr double kFetchWaitMs = 10000.0; // virtual time does not wait longer for one request
+
+uint64_t next_runtime_id() {
+    static std::atomic<uint64_t> last{0};
+    return ++last;
+}
 
 struct EventListener {
     uint64_t    seq = 0;
@@ -85,6 +89,13 @@ struct FrameCallback {
     uint32_t id = 0;
     JSVal    fn = JS_UNDEF;
     JSVal    als = JS_UNDEF; // rt->alsContext of the request, as timers have it
+};
+struct FetchWaiter { // a request of the transport that is not finished
+    JSVal       done = JS_UNDEF;
+    JSVal       als = JS_UNDEF; // rt->alsContext of the request
+    std::string fail_key;
+    double      start_ms = 0.0;
+    bool        keepalive = false;
 };
 // A live HTMLCollection or NodeList. Scripts read its array directly, so the engine updates it with every change of
 // the tree. The registry does not keep the array alive.
@@ -113,8 +124,6 @@ struct DomBridge {
     bool        reporting_error = false;
     int         dispatch_depth = 0;
     int         module_load_count = 0;
-    int         http_fetch_count = 0;
-    int         http_fetch_attempts = 0;
     struct FetchFailState {
         int    count = 0;
         double last_ms = 0.0;
@@ -215,6 +224,8 @@ struct DomBridge {
     JsEngine::ModuleFetcher* module_fetcher = nullptr;
     JsEngine::ModuleBatchPrefetcher* module_batch_prefetcher = nullptr;
     JsEngine::HttpFetcher*   http_fetcher = nullptr;
+    JsHttpTransport*         http_transport = nullptr;
+    const uint64_t           runtime_id = next_runtime_id();
     JsEngine::FocusHandler*  focus_handler = nullptr;
     JsEngine::SubmitHandler* submit_handler = nullptr;
     JsEngine::NavigateHandler* navigate_handler = nullptr;
@@ -277,6 +288,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
     bool import_maps_stale = true; // the tree changed since the last search for import maps
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
+    std::unordered_map<uint64_t, FetchWaiter> fetch_waiters; // by handle of the transport
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
     uint32_t next_frame_id = 1;
     double   next_frame_ms = 0.0;               // same clock as JSTimer::fireAtMs
@@ -9719,12 +9731,9 @@ R"JS(
       this.readyState = 0; // CONNECTING
       this.onopen = null; this.onmessage = null; this.onerror = null;
       this._closed = false;
-      G.queueMicrotask(() => {
-        if (this._closed) return;
-        if (typeof _H.__brwsr_fetch === 'function' && typeof _H.__brwsr_parse_sse === 'function') {
-          const r = _H.__brwsr_fetch('GET', this.url, [['Accept', 'text/event-stream']], '',
-                                   { credentials: this.withCredentials ? 'include' : 'same-origin' });
-          if (this._closed) return;
+      this._cancel = _startRequest('GET', this.url, [['Accept', 'text/event-stream']], '',
+                                   { credentials: this.withCredentials ? 'include' : 'same-origin' }, (r) => {
+        if (typeof _H.__brwsr_parse_sse === 'function') {
           if (r && r.status >= 200 && r.status < 300) {
             this.readyState = 1; // OPEN
             const oev = new G.Event('open');
@@ -9753,6 +9762,7 @@ R"JS(
     }
     close() {
       this._closed = true;
+      this._cancel();
       this.readyState = 2;
     }
   }
@@ -10485,6 +10495,7 @@ R"JS(
       this._redirect = String(pick('redirect', 'follow'));
       this._referrer = pick('referrer', 'about:client');
       this._signal = pick('signal', null);
+      this._keepalive = !!pick('keepalive', false);
       for (const k in _requestEnums) {
         if (!_requestEnums[k].includes(this['_' + k])) throw new TypeError("Invalid Request " + k + ": " + this['_' + k]);
       }
@@ -10499,6 +10510,7 @@ R"JS(
     get redirect() { return this._redirect; }
     get referrer() { return this._referrer; }
     get signal() { return this._signal; }
+    get keepalive() { return this._keepalive; }
     clone() { return new Request(this); }
   }
   // WHATWG Streams lazy-loaded on first access via kLazyStreams
@@ -10640,36 +10652,55 @@ R"JS(
   function _escapeMultipartName(s) {
     return String(s).replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
   }
+  // The bytes of a request body: a string or an Uint8Array
   function _serializeBody(body, hdrs) {
     if (body === null || body === undefined) return '';
+    const defaultType = (t) => {
+      if (t && !hdrs.some(p => String(p[0]).toLowerCase() === 'content-type')) hdrs.push(['Content-Type', t]);
+    };
     if (body instanceof FormData) {
-      const boundary = '----brwsrFormBoundary7MA4YWxkTrZu0gW';
-      let out = '';
+      const rnd = new Uint8Array(16);
+      _H.__brwsr_crypto_random(rnd);
+      let boundary = '----brwsrFormBoundary';
+      for (let i = 0; i < rnd.length; i++) boundary += (256 + rnd[i]).toString(16).slice(1);
+      const parts = [];
       for (const [k, v] of body._e) {
-        out += '--' + boundary + '\r\nContent-Disposition: form-data; name="' + _escapeMultipartName(k) + '"';
+        const head = '--' + boundary + '\r\nContent-Disposition: form-data; name="' + _escapeMultipartName(k) + '"';
         if (v instanceof Blob) {
           const fname = (v instanceof File && v.name !== undefined) ? v.name : 'blob';
-          const ctype = v.type || 'application/octet-stream';
-          const content = (v._text !== undefined && v._text.length > 0) ? v._text : _bytesToUtf8(v._u8 || new Uint8Array(0));
-          out += '; filename="' + _escapeMultipartName(fname) + '"\r\nContent-Type: ' + ctype + '\r\n\r\n' + content + '\r\n';
+          parts.push(head + '; filename="' + _escapeMultipartName(fname) + '"\r\nContent-Type: ' + (v.type || 'application/octet-stream') + '\r\n\r\n', v, '\r\n');
         } else {
-          out += '\r\n\r\n' + String(v) + '\r\n';
+          parts.push(head + '\r\n\r\n' + String(v) + '\r\n');
         }
       }
-      out += '--' + boundary + '--\r\n';
-      if (!hdrs.some(p => String(p[0]).toLowerCase() === 'content-type'))
-        hdrs.push(['Content-Type', 'multipart/form-data; boundary=' + boundary]);
-      return out;
+      parts.push('--' + boundary + '--\r\n');
+      defaultType('multipart/form-data; boundary=' + boundary);
+      return new Blob(parts)._u8;
     }
     if (typeof URLSearchParams === 'function' && body instanceof URLSearchParams) {
-      if (!hdrs.some(p => String(p[0]).toLowerCase() === 'content-type'))
-        hdrs.push(['Content-Type', 'application/x-www-form-urlencoded;charset=UTF-8']);
+      defaultType('application/x-www-form-urlencoded;charset=UTF-8');
       return body.toString();
     }
-    if (body instanceof Blob) return body._text || _bytesToUtf8(body._u8 || new Uint8Array(0));
-    if (body instanceof ArrayBuffer || (typeof G.SharedArrayBuffer === 'function' && body instanceof G.SharedArrayBuffer)) return _bytesToUtf8(new Uint8Array(body));
-    if (ArrayBuffer.isView(body)) return _bytesToUtf8(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+    if (body instanceof Blob) { defaultType(body.type); return body._u8; }
+    if (body instanceof ArrayBuffer || (typeof G.SharedArrayBuffer === 'function' && body instanceof G.SharedArrayBuffer)) return new Uint8Array(body);
+    if (ArrayBuffer.isView(body)) return new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+    defaultType('text/plain;charset=UTF-8');
     return String(body);
+  }
+
+  // Requests without blocking the page, then calls done(response or null). Returns the function that cancels it.
+  function _startRequest(method, url, hdrs, body, opts, done) {
+    let handle = 0, live = true;
+    const finish = (r) => { if (live) { live = false; done(r); } };
+    handle = _H.__brwsr_fetch_start(method, url, hdrs, body, opts, finish);
+    if (!handle) {
+      const blocking = handle === null; // no transport
+      Promise.resolve().then(() => { if (live) finish(blocking ? _H.__brwsr_fetch(method, url, hdrs, body, opts) : null); });
+    }
+    return () => {
+      if (live && handle) _H.__brwsr_fetch_cancel(handle);
+      live = false;
+    };
   }
 
   function _decodeDataUrl(url) {
@@ -10736,12 +10767,20 @@ R"JS(
     }
     const baseHref = (G.document && G.document.baseURI) || G.location.href;
     try { url = new URL(url, baseHref).href; } catch (_) {}
-    if (typeof _H.__brwsr_fetch === 'function') {
+    return new Promise((resolve, reject) => {
       const hdrs = [];
       req.headers.forEach((v, k) => hdrs.push([k, v]));
-      const bodyStr = _serializeBody(req.body, hdrs);
-      const r = _H.__brwsr_fetch(req.method, url, hdrs, bodyStr, { mode: req.mode, credentials: req.credentials, redirect: req.redirect });
-      if (r) {
+      const body = _serializeBody(req.body, hdrs);
+      const signal = req.signal;
+      let cancel = null;
+      const onAbort = () => {
+        cancel();
+        reject(signal.reason || new G.DOMException('The operation was aborted.', 'AbortError'));
+      };
+      cancel = _startRequest(req.method, url, hdrs, body,
+                             { mode: req.mode, credentials: req.credentials, redirect: req.redirect, keepalive: req.keepalive }, (r) => {
+        if (signal) signal.removeEventListener('abort', onAbort);
+        if (!r) { reject(new TypeError('Failed to fetch')); return; }
         const resp = new Response(r.body, {
           status: r.status,
           statusText: r.statusText,
@@ -10750,11 +10789,10 @@ R"JS(
           _ab: r.bodyBuffer || null
         });
         resp.type = r.type; resp.redirected = r.redirected;
-        return Promise.resolve(resp);
-      }
-      return Promise.reject(new TypeError('Failed to fetch'));
-    }
-    return Promise.resolve(new Response('', { status: 200, statusText: 'OK', url }));
+        resolve(resp);
+      });
+      if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
   };
 
   class XMLHttpRequestEventTarget extends G.EventTarget {}
@@ -10772,7 +10810,10 @@ R"JS(
       this.onreadystatechange = null; this.onload = null; this.onloadend = null;
       this.onloadstart = null; this.onprogress = null; this.onerror = null;
       this.onabort = null; this.ontimeout = null;
-      this._method = 'GET'; this._url = ''; this._async = true; this._aborted = false;
+      this._method = 'GET'; this._url = ''; this._async = true;
+      this._sent = false;   // from send() to the last event
+      this._sendId = 0;     // tells whether an event handler has started something else
+      this._cancel = null; this._timer = 0; this._startMs = 0;
       this._reqHeaders = []; this._respHeaders = new Headers();
       this._overrideMimeType = '';
     }
@@ -10793,7 +10834,10 @@ R"JS(
     get withCredentials() { return this._withCredentials; }
     set withCredentials(v) { this._withCredentials = !!v; }
     get timeout() { return this._timeout; }
-    set timeout(v) { this._timeout = Number(v) || 0; }
+    set timeout(v) {
+      this._timeout = Number(v) || 0;
+      if (this._cancel) this._armTimeout();
+    }
     get upload() { return this._upload; }
     _fire(type, isProgress, loaded, total) {
       const ev = isProgress
@@ -10803,11 +10847,33 @@ R"JS(
       const h = this['on' + type];
       if (typeof h === 'function') h.call(this, ev);
     }
+    _armTimeout() {
+      if (this._timer) { G.clearTimeout(this._timer); this._timer = 0; }
+      if (this._timeout > 0)
+        this._timer = G.setTimeout(() => this._fail('timeout'), Math.max(0, this._startMs + this._timeout - _perf.now()));
+    }
+    // Forgets the running request; nothing of it is reported any more
+    _stop() {
+      if (this._cancel) this._cancel();
+      if (this._timer) G.clearTimeout(this._timer);
+      this._cancel = null; this._timer = 0; this._sent = false;
+      return ++this._sendId;
+    }
+    // XHR Standard, "request error steps"
+    _fail(type) {
+      const id = this._stop();
+      this.status = 0; this.statusText = ''; this.responseText = ''; this.response = ''; this.responseURL = '';
+      this._respHeaders = new Headers();
+      this.readyState = 4;
+      this._fire('readystatechange', false, 0, 0);
+      if (this._sendId === id) this._fire(type, true, 0, 0);
+      if (this._sendId === id) this._fire('loadend', true, 0, 0);
+    }
     open(method, url, asyncFlag) {
+      this._stop();
       this._method = _normalizeMethod(String(method || 'GET'));
       this._url = String(url || '');
       this._async = (asyncFlag === undefined) ? true : Boolean(asyncFlag);
-      this._aborted = false;
       this._reqHeaders = [];
       this._respHeaders = new Headers();
       this.status = 0; this.statusText = '';
@@ -10815,8 +10881,12 @@ R"JS(
       this.readyState = 1;
       this._fire('readystatechange', false, 0, 0);
     }
-    setRequestHeader(k, v) { this._reqHeaders.push([String(k), String(v)]); }
+    _requireOpened() {
+      if (this._readyState !== 1 || this._sent) throw new G.DOMException('The object must be opened and not sent.', 'InvalidStateError');
+    }
+    setRequestHeader(k, v) { this._requireOpened(); this._reqHeaders.push([String(k), String(v)]); }
     send(body) {
+      this._requireOpened();
       let url = this._url;
       const iown = _H.__brwsr_active_iframe_own;
       const baseHref = (iown && iown.location && iown.location.href && iown.location.href !== 'about:blank')
@@ -10826,40 +10896,34 @@ R"JS(
         try { url = new URL(url, baseHref).href; } catch (_) {}
       }
       const hdrs = this._reqHeaders.slice();
-      const bodyStr = _serializeBody(body, hdrs);
-      const exec = () => {
-        if (this._aborted) return;
-        let r = null;
+      const data = _serializeBody(/^(?:GET|HEAD)$/.test(this._method) ? null : body, hdrs);
+      this._sent = true;
+      const id = ++this._sendId;
+      const stale = () => this._sendId !== id;
+      const local = () => {
         if (_H.__brwsr_blob_objs && _H.__brwsr_blob_objs.has(url)) {
           const b = _H.__brwsr_blob_objs.get(url);
           const ab = (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(b._u8) : b._ab;
-          r = { status: 200, statusText: 'OK', url, headers: [['content-type', b.type || 'application/octet-stream']], body: b._text || _bytesToUtf8(b._u8), bodyBuffer: ab };
-        } else if (_H.__brwsr_blob_urls && _H.__brwsr_blob_urls.has(url)) {
+          return { status: 200, statusText: 'OK', url, headers: [['content-type', b.type || 'application/octet-stream']], body: b._text || _bytesToUtf8(b._u8), bodyBuffer: ab };
+        }
+        if (_H.__brwsr_blob_urls && _H.__brwsr_blob_urls.has(url)) {
           const txt = _H.__brwsr_blob_urls.get(url);
-          r = { status: 200, statusText: 'OK', url, headers: [], body: txt, bodyBuffer: (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(txt) : null };
-        } else if (/^data:/i.test(url)) {
-          r = _decodeDataUrl(url);
-        } else if (typeof _H.__brwsr_fetch === 'function') {
-          r = _H.__brwsr_fetch(this._method, url, hdrs, bodyStr, { credentials: this._withCredentials ? 'include' : 'same-origin' });
-        } else {
-          return;
+          return { status: 200, statusText: 'OK', url, headers: [], body: txt, bodyBuffer: (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(txt) : null };
         }
-        if (this._aborted) return;
-        if (!r || r.status === 0) {
-          this.readyState = 4;
-          this.status = 0;
-          this._fire('readystatechange', false, 0, 0);
-          this._fire('error', true, 0, 0);
-          this._fire('loadend', true, 0, 0);
-          return;
-        }
+        return /^data:/i.test(url) ? _decodeDataUrl(url) : undefined;
+      };
+      const finish = (r) => {
+        if (stale()) return;
+        this._cancel = null;
+        if (this._timer) { G.clearTimeout(this._timer); this._timer = 0; }
+        if (!r || r.status === 0) { this._fail('error'); return; }
         this.status = r.status;
         this.statusText = r.statusText || '';
         this.responseURL = r.url || url;
         this._respHeaders = new Headers(r.headers);
         this.readyState = 2;
         this._fire('readystatechange', false, 0, 0);
-        if (this._aborted) return;
+        if (stale()) return;
         const effectiveMime = this._overrideMimeType || (this._respHeaders ? (this._respHeaders.get('content-type') || '') : '');
         const csMatch = /;\s*charset\s*=\s*(?:"([^"]*)"|'([^']*)'|([^;\s]*))/i.exec(effectiveMime);
         const charset = csMatch ? (csMatch[1] || csMatch[2] || csMatch[3] || '').trim().toLowerCase() : '';
@@ -10890,16 +10954,31 @@ R"JS(
         }
         this.readyState = 3;
         this._fire('readystatechange', false, byteLen, byteLen);
-        if (this._aborted) return;
+        if (stale()) return;
         this.readyState = 4;
+        this._sent = false;
         this._fire('readystatechange', false, byteLen, byteLen);
-        this._fire('load', true, byteLen, byteLen);
-        this._fire('loadend', true, byteLen, byteLen);
+        if (!stale()) this._fire('load', true, byteLen, byteLen);
+        if (!stale()) this._fire('loadend', true, byteLen, byteLen);
       };
-      if (this._async) Promise.resolve().then(exec);
-      else exec();
+      const opts = { credentials: this._withCredentials ? 'include' : 'same-origin' };
+      if (!this._async) {
+        const r = local();
+        finish(r !== undefined ? r : _H.__brwsr_fetch(this._method, url, hdrs, data, opts));
+        return;
+      }
+      this._fire('loadstart', true, 0, 0);
+      if (stale()) return;
+      const r = local();
+      if (r !== undefined) { Promise.resolve().then(() => finish(r)); return; }
+      this._startMs = _perf.now();
+      this._cancel = _startRequest(this._method, url, hdrs, data, opts, finish);
+      this._armTimeout();
     }
-    abort() { this._aborted = true; this.readyState = 0; }
+    abort() {
+      if (this._sent) this._fail('abort');
+      if (this._readyState === 4) { this._stop(); this.readyState = 0; this.status = 0; this.statusText = ''; }
+    }
     getResponseHeader(k) { return this._respHeaders.get(k); }
     getAllResponseHeaders() {
       let out = '';
@@ -18312,6 +18391,95 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     }
 }
 
+// (method, url, headers, body, options) of the fetch hooks
+JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* a, u32 argc) {
+    JsHttpRequest req;
+    req.method = r->toString(a[0]);
+    req.url = r->toString(a[1]);
+    req.client_document = context_document_id(r, br);
+    if (argc >= 3 && isTag(a[2], TAG_ARR)) {
+        JSArray* ha = asPtr<JSArray>(a[2]);
+        for (u32 i = 0; i < ha->len; ++i) {
+            JSVal pair = r->arrGetAt(ha, i);
+            if (isTag(pair, TAG_ARR)) {
+                JSArray* pa = asPtr<JSArray>(pair);
+                if (pa->len >= 2)
+                    req.headers.emplace_back(r->toString(r->arrGetAt(pa, 0)), r->toString(r->arrGetAt(pa, 1)));
+            }
+        }
+    }
+    if (argc >= 4 && a[3] != JS_UNDEF && a[3] != JS_NULL) {
+        uint8_t* p = nullptr;
+        size_t n = 0;
+        if (!isTag(a[3], TAG_TYPED)) req.body = r->toString(a[3]);
+        else if (ta_valid_bytes(asPtr<JSTypedArray>(a[3]), p, n)) req.body.assign(reinterpret_cast<const char*>(p), n);
+    }
+    if (argc >= 5 && isTag(a[4], TAG_OBJ)) {
+        req.keepalive = isTruthy(r->getProp(a[4], r->internProp("keepalive")));
+        for (auto [name, field] : {std::pair<const char*, std::string*>{"mode", &req.mode},
+                                   {"credentials", &req.credentials}, {"redirect", &req.redirect}}) {
+            JSVal v = r->getProp(a[4], r->internProp(name));
+            if (isTag(v, TAG_STR)) *field = r->toString(v);
+        }
+    }
+    return req;
+}
+
+JSVal make_http_response(JSRuntime* r, const JsHttpResponse& res) {
+    JSObject* obj = r->newObject(0, r->objProto);
+    JSArray* hdrs = r->newArray(static_cast<u32>(res.headers.size()));
+    JSVal roots[2] = {fromPtr(TAG_OBJ, obj), fromPtr(TAG_ARR, hdrs)};
+    GcFrame gf{r->gcTop, roots, 2};
+    r->gcTop = &gf;
+    for (const auto& kv : res.headers) {
+        JSArray* pair = r->newArray(2);
+        JSVal pRoot = fromPtr(TAG_ARR, pair);
+        GcFrame gf2{r->gcTop, &pRoot, 1};
+        r->gcTop = &gf2;
+        pair->data[0] = fromPtr(TAG_STR, r->newString(kv.first));
+        pair->data[1] = fromPtr(TAG_STR, r->newString(kv.second));
+        pair->len = 2;
+        pair->flags |= ARR_HAS_HEAP;
+        r->arrEnsure(hdrs, hdrs->len + 1);
+        hdrs->data[hdrs->len++] = pRoot;
+        hdrs->flags |= ARR_HAS_HEAP;
+        r->gcTop = gf2.prev;
+    }
+    r->setObjProp(obj, r->internProp("status"), fromNum(static_cast<double>(res.status)));
+    r->setObjProp(obj, r->internProp("statusText"), fromPtr(TAG_STR, r->newString(res.status_text)));
+    r->setObjProp(obj, r->internProp("url"), fromPtr(TAG_STR, r->newString(res.final_url)));
+    r->setObjProp(obj, r->internProp("type"), fromPtr(TAG_STR, r->newString(res.type)));
+    r->setObjProp(obj, r->internProp("redirected"), res.redirected ? JS_TRUE : JS_FALSE);
+    r->setObjProp(obj, r->internProp("body"), fromPtr(TAG_STR, r->newString(res.body)));
+    r->setObjProp(obj, r->internProp("bodyBuffer"),
+                  make_array_buffer(r, reinterpret_cast<const uint8_t*>(res.body.data()), res.body.size()));
+    r->setObjProp(obj, r->internProp("headers"), roots[1]);
+    r->gcTop = gf.prev;
+    return roots[0];
+}
+
+std::string fetch_fail_key(const JsHttpRequest& req) {
+    return std::to_string(req.client_document) + " " + req.mode + " " + req.credentials + " " + req.redirect + " " + req.method + " " + req.url;
+}
+
+// A request that failed four times in a row is not repeated for five seconds
+bool fetch_is_backed_off(DomBridge* br, const std::string& key) {
+    auto it = br->fetch_failures.find(key);
+    if (it == br->fetch_failures.end()) return false;
+    if (vmNowMs() - it->second.last_ms >= 5000.0) it->second.count = 0;
+    return it->second.count >= 4;
+}
+
+void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
+    if (ok) {
+        br->fetch_failures.erase(key);
+        return;
+    }
+    auto& fs = br->fetch_failures[key];
+    ++fs.count;
+    fs.last_ms = vmNowMs();
+}
+
 void init_dom_bindings(DomBridge* b) {
     JSRuntime* rt = b->rt;
     bool prev_gc_enabled = rt->gcEnabled;
@@ -20367,87 +20535,37 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_fetch", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->http_fetcher || !(*br->http_fetcher) || argc < 2) return JS_NULL;
-        if (br->http_fetch_count >= kMaxHttpFetches || br->http_fetch_attempts >= kMaxHttpFetchAttempts) return JS_NULL;
-        JsHttpRequest req;
-        req.method = r->toString(a[0]);
-        req.url = r->toString(a[1]);
-        req.client_document = context_document_id(r, br);
-        if (argc >= 5 && isTag(a[4], TAG_OBJ)) {
-            for (auto [name, field] : {std::pair<const char*, std::string*>{"mode", &req.mode},
-                                       {"credentials", &req.credentials}, {"redirect", &req.redirect}}) {
-                JSVal v = r->getProp(a[4], r->internProp(name));
-                if (isTag(v, TAG_STR)) *field = r->toString(v);
-            }
-        }
-        std::string fail_key = std::to_string(req.client_document) + " " + req.mode + " " + req.credentials + " " +
-                               req.redirect + " " + req.method + " " + req.url;
-        double now_ms = vmNowMs();
-        if (auto fit = br->fetch_failures.find(fail_key); fit != br->fetch_failures.end()) {
-            if (fit->second.count >= 4 && (now_ms - fit->second.last_ms) < 5000.0) {
-                return JS_NULL;
-            }
-            if ((now_ms - fit->second.last_ms) >= 5000.0) {
-                fit->second.count = 0;
-            }
-        }
-        if (argc >= 3 && isTag(a[2], TAG_ARR)) {
-            JSArray* ha = asPtr<JSArray>(a[2]);
-            for (u32 i = 0; i < ha->len; ++i) {
-                JSVal pair = r->arrGetAt(ha, i);
-                if (isTag(pair, TAG_ARR)) {
-                    JSArray* pa = asPtr<JSArray>(pair);
-                    if (pa->len >= 2)
-                        req.headers.emplace_back(r->toString(r->arrGetAt(pa, 0)), r->toString(r->arrGetAt(pa, 1)));
-                }
-            }
-        }
-        if (argc >= 4 && a[3] != JS_UNDEF && a[3] != JS_NULL) req.body = r->toString(a[3]);
-        ++br->http_fetch_attempts;
+        const JsHttpRequest req = read_http_request(r, br, a, argc);
+        const std::string fail_key = fetch_fail_key(req);
+        if (fetch_is_backed_off(br, fail_key)) return JS_NULL;
         JsHttpResponse res;
         // Network I/O wait time must not count against the JS CPU execution deadline.
         const double t_io0 = vmNowMs();
-        const bool fetched_ok = (*br->http_fetcher)(req, res);
+        const bool ok = (*br->http_fetcher)(req, res);
         const double io_ms = vmNowMs() - t_io0;
         if (r->execDeadlineMs > 0.0 && io_ms > 0.0) r->execDeadlineMs += io_ms;
-        if (!fetched_ok) {
-            auto& fs = br->fetch_failures[fail_key];
-            ++fs.count;
-            fs.last_ms = now_ms;
-            return JS_NULL;
-        }
-        br->fetch_failures.erase(fail_key);
-        ++br->http_fetch_count;
-        JSObject* obj = r->newObject(0, r->objProto);
-        JSArray* hdrs = r->newArray(static_cast<u32>(res.headers.size()));
-        JSVal roots[2] = {fromPtr(TAG_OBJ, obj), fromPtr(TAG_ARR, hdrs)};
-        GcFrame gf{r->gcTop, roots, 2};
-        r->gcTop = &gf;
-        for (const auto& kv : res.headers) {
-            JSArray* pair = r->newArray(2);
-            JSVal pRoot = fromPtr(TAG_ARR, pair);
-            GcFrame gf2{r->gcTop, &pRoot, 1};
-            r->gcTop = &gf2;
-            pair->data[0] = fromPtr(TAG_STR, r->newString(kv.first));
-            pair->data[1] = fromPtr(TAG_STR, r->newString(kv.second));
-            pair->len = 2;
-            pair->flags |= ARR_HAS_HEAP;
-            r->arrEnsure(hdrs, hdrs->len + 1);
-            hdrs->data[hdrs->len++] = pRoot;
-            hdrs->flags |= ARR_HAS_HEAP;
-            r->gcTop = gf2.prev;
-        }
-        r->setObjProp(obj, r->internProp("status"), fromNum(static_cast<double>(res.status)));
-        r->setObjProp(obj, r->internProp("statusText"), fromPtr(TAG_STR, r->newString(res.status_text)));
-        r->setObjProp(obj, r->internProp("url"), fromPtr(TAG_STR, r->newString(res.final_url)));
-        r->setObjProp(obj, r->internProp("type"), fromPtr(TAG_STR, r->newString(res.type)));
-        r->setObjProp(obj, r->internProp("redirected"), res.redirected ? JS_TRUE : JS_FALSE);
-        r->setObjProp(obj, r->internProp("body"), fromPtr(TAG_STR, r->newString(res.body)));
-        r->setObjProp(obj, r->internProp("bodyBuffer"),
-                      make_array_buffer(r, reinterpret_cast<const uint8_t*>(res.body.data()), res.body.size()));
-        r->setObjProp(obj, r->internProp("headers"), roots[1]);
-        r->gcTop = gf.prev;
-        return roots[0];
+        note_fetch_result(br, fail_key, ok);
+        return ok ? make_http_response(r, res) : JS_NULL;
     }, "__brwsr_fetch"));
+    // Same arguments and done(response or null), called from a later tick. Returns a handle, 0 if refused, null without a transport.
+    set_hook(b, rt, "__brwsr_fetch_start", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->http_transport || !br->http_transport->start) return JS_NULL;
+        if (argc < 6 || !isTag(a[5], TAG_FUNC)) return fromNum(0);
+        const JsHttpRequest req = read_http_request(r, br, a, argc);
+        FetchWaiter w{a[5], r->alsContext, fetch_fail_key(req), vmNowMs(), req.keepalive};
+        if (fetch_is_backed_off(br, w.fail_key)) return fromNum(0);
+        const uint64_t handle = br->http_transport->start(br->runtime_id, req);
+        if (handle) br->fetch_waiters.emplace(handle, std::move(w));
+        else note_fetch_result(br, w.fail_key, false);
+        return fromNum(static_cast<double>(handle));
+    }, "__brwsr_fetch_start"));
+    set_hook(b, rt, "__brwsr_fetch_cancel", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const uint64_t handle = argc > 0 && isNum(a[0]) ? static_cast<uint64_t>(toNumber(a[0])) : 0;
+        if (br && br->http_transport && br->fetch_waiters.erase(handle)) br->http_transport->cancel(handle, false);
+        return JS_UNDEF;
+    }, "__brwsr_fetch_cancel"));
 
     set_hook(b, rt, "__brwsr_node_id", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -22221,6 +22339,7 @@ struct JsEngine::Impl {
     JsEngine::ModuleBatchPrefetcher module_batch_prefetcher;
     JsEngine::HttpFetcher   http_fetcher;
     std::string             user_agent;
+    JsHttpTransport         http_transport;
     JsEngine::FocusHandler  focus_handler;
     JsEngine::SubmitHandler submit_handler;
     JsEngine::NavigateHandler navigate_handler;
@@ -22250,6 +22369,9 @@ struct JsEngine::Impl {
         if (!active) return;
         DomBridge& b = active->bridge;
         b.detached = true;
+        if (b.http_transport)
+            for (const auto& kv : b.fetch_waiters) b.http_transport->cancel(kv.first, kv.second.keepalive);
+        b.fetch_waiters.clear();
         b.doc = nullptr;
         b.node_ptrs.clear();
         b.iframe_root_to_el.clear();
@@ -22411,6 +22533,10 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
             rt->markVal(c.als);
         }
     }
+    for (const auto& kv : b->fetch_waiters) {
+        rt->markVal(kv.second.done);
+        rt->markVal(kv.second.als);
+    }
 }
 
 void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
@@ -22523,7 +22649,12 @@ void JsEngine::set_user_agent(std::string ua) { _impl->user_agent = std::move(ua
 
 void JsEngine::set_http_fetcher(HttpFetcher fn) {
     _impl->http_fetcher = std::move(fn);
+    set_http_transport({});
     if (_impl->active) _impl->active->bridge.http_fetcher = &_impl->http_fetcher;
+}
+void JsEngine::set_http_transport(JsHttpTransport t) {
+    _impl->http_transport = std::move(t);
+    if (_impl->active) _impl->active->bridge.http_transport = &_impl->http_transport;
 }
 
 void JsEngine::set_focus_handler(FocusHandler fn) {
@@ -22687,6 +22818,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.module_fetcher = &_impl->module_fetcher;
     st->bridge.module_batch_prefetcher = &_impl->module_batch_prefetcher;
     st->bridge.http_fetcher = &_impl->http_fetcher;
+    st->bridge.http_transport = &_impl->http_transport;
     st->bridge.focus_handler = &_impl->focus_handler;
     st->bridge.submit_handler = &_impl->submit_handler;
     st->bridge.navigate_handler = &_impl->navigate_handler;
@@ -23844,6 +23976,53 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     br.frame_running.clear();
 }
 
+// A response that the engine cannot hold is a failed request: nothing catches its error outside a script
+[[gnu::noinline]] JSVal make_http_response_safe(JSRuntime& rt, const JsHttpResponse& res) {
+    ErrFrame ef;
+    rt.pushErrFrame(ef);
+    if (setjmp(ef.env) != 0) {
+        rt.errTop = ef.prev;
+        return JS_NULL;
+    }
+    const JSVal out = make_http_response(&rt, res);
+    rt.errTop = ef.prev;
+    return out;
+}
+
+// Hands finished requests to their scripts; waits up to wait_ms for the first one. False: the host gives up waiting.
+bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms) {
+    if (br.fetch_waiters.empty()) return true;
+    if (!br.http_transport || !br.http_transport->poll) return false;
+    std::vector<JsHttpCompletion> done;
+    const bool go_on = br.http_transport->poll(br.runtime_id, done, wait_ms);
+    for (auto& c : done) {
+        if (br.detached) return false;
+        auto it = br.fetch_waiters.find(c.handle);
+        if (it == br.fetch_waiters.end()) continue; // cancelled by an earlier callback
+        const FetchWaiter w = std::move(it->second);
+        br.fetch_waiters.erase(it);
+        note_fetch_result(&br, w.fail_key, c.ok);
+        JSVal v[4] = { w.done, JS_NULL, w.als, rt.alsContext };
+        GcFrame gf{rt.gcTop, v, 4};
+        rt.gcTop = &gf;
+        if (c.ok) v[1] = make_http_response_safe(rt, c.response);
+        ScopedExecDeadline guard(rt, 60000.0);
+        rt.alsContext = v[2];
+        call_timer_safe(rt, v[0], &v[1], 1);
+        rt.alsContext = v[3];
+        if (!br.detached && (!rt.microtasks.empty() || !rt.nextTicks.empty())) drain_microtasks_safe(rt);
+        rt.gcTop = gf.prev;
+    }
+    return go_on;
+}
+
+// How long virtual time may stand still for the requests on the wire; 0 = nothing to wait for
+double fetch_wait_ms(const DomBridge& br, double now) {
+    double wait = 0.0;
+    for (const auto& kv : br.fetch_waiters) wait = std::max(wait, kv.second.start_ms + kFetchWaitMs - now);
+    return wait;
+}
+
 } // namespace
 
 void JsEngine::tree_changed_by_host() {
@@ -23866,7 +24045,8 @@ bool JsEngine::has_pending_work() const {
     if (rt.hasActiveTimers() || !br.frame_callbacks.empty()) return true;
     if (!br.websockets.empty() || !br.dirty_webgl_nodes.empty()) return true;
     if (rt.hasPendingWasmAsync()) return true;
-    return false;
+    // In real time the transport wakes the host up
+    return br.virtual_time && fetch_wait_ms(br, vmNowMs()) > 0.0;
 }
 
 void JsEngine::set_virtual_time(bool on) {
@@ -23906,7 +24086,7 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames
     double volatile advance_vol = br.virtual_time ? std::max(0.0, advance_ms) : 0.0;
     // Zero-cost idle fast path: skip clock/syscall/setjmp work when completely idle
     if (br.websockets.empty() && rt_ptr->timers.empty() && rt_ptr->microtasks.empty() &&
-        rt_ptr->nextTicks.empty() && br.dirty_webgl_nodes.empty() && br.frame_callbacks.empty()) {
+        rt_ptr->nextTicks.empty() && br.dirty_webgl_nodes.empty() && br.frame_callbacks.empty() && br.fetch_waiters.empty()) {
         advance_clock(*rt_ptr, br, advance_vol);
         return;
     }
@@ -23972,9 +24152,11 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames
         ScopedExecDeadline micro_guard(rt, micro_budget);
         drain_microtasks_safe(rt);
     }
+    poll_fetches(rt, br, 0);
 
     // Fire due timers via O(1) min-heap peek / O(log N) pop with bounded interactive budgets.
-    // In virtual time the clock then moves to the next timer or frame, until `advance` is used up.
+    // In virtual time the clock then moves to the next timer or frame, until `advance` is used up;
+    // while requests are on the wire it runs at real speed and the tick waits for them.
     {
         constexpr int kMaxTimersPerTick = 128;
         const double tick_start_ms = vmNowMs();
@@ -23985,8 +24167,13 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames
         // to complete cleanly without aborting; UI thread remains 100% responsive via AsyncBrowserHost.
         const double per_timer_budget = 60000.0;
         for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
-            const double now_ms = (fired == 0) ? tick_start_ms : vmNowMs();
+            const double now_ms = vmNowMs();
             if (br.detached || now_ms >= loop_deadline) break;
+            const double fetch_wait = br.virtual_time ? fetch_wait_ms(br, now_ms) : 0.0;
+            if (fetch_wait > 0.0) {
+                --fired; // the callbacks of a waiting tick are limited by time only
+                if (!poll_fetches(rt, br, 0) || br.detached) break;
+            }
             const bool frames = br.virtual_time && run_frames && !br.frame_callbacks.empty();
             if (frames && br.next_frame_ms <= now_ms &&
                 (rt.timers.empty() || br.next_frame_ms <= rt.timers.front().fireAtMs)) {
@@ -23998,6 +24185,10 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames
                 double due = rt.timers.empty() ? std::numeric_limits<double>::infinity() : rt.timers.front().fireAtMs;
                 if (frames) due = std::min(due, br.next_frame_ms);
                 const double wait = std::max(0.0, due - now_ms);
+                if (fetch_wait > 0.0) {
+                    if (!poll_fetches(rt, br, static_cast<int>(std::ceil(std::min({wait, fetch_wait, loop_deadline - now_ms}))))) break;
+                    continue;
+                }
                 if (wait > remaining) {
                     advance_clock(rt, br, remaining);
                     break;
@@ -24065,6 +24256,7 @@ void JsEngine::set_module_batch_prefetcher(ModuleBatchPrefetcher) {}
 void JsEngine::set_bootstrap_gc_mode(bool) {}
 void JsEngine::set_http_fetcher(HttpFetcher) {}
 void JsEngine::set_user_agent(std::string) {}
+void JsEngine::set_http_transport(JsHttpTransport) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
 void JsEngine::set_navigate_handler(NavigateHandler) {}

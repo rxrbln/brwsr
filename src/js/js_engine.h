@@ -28,6 +28,7 @@ struct JsHttpRequest {
     std::string destination;                 // "script": loaded by the engine itself, not visible to scripts
     std::string nonce;                       // of the script element, for CSP
     uint32_t client_document = 0; // root node id of the frame document that asks, 0 = the page
+    bool keepalive = false;       // the server gets it even if the page goes away
 };
 
 struct JsHttpResponse {
@@ -38,6 +39,23 @@ struct JsHttpResponse {
     std::vector<std::pair<std::string, std::string>> headers;
     std::string type = "basic"; // "cors", "opaque", "opaqueredirect"
     bool redirected = false;
+};
+
+struct JsHttpCompletion {
+    uint64_t handle = 0;
+    bool ok = false; // false = network error
+    JsHttpResponse response;
+};
+
+// Requests that do not block the page. All functions are called on the engine thread. One transport serves any number
+// of runtimes: `runtime` is an id that no other runtime of the process ever has, handles are unique among all of them.
+struct JsHttpTransport {
+    std::function<uint64_t(uint64_t runtime, const JsHttpRequest& req)> start; // returns a handle, 0 = refused
+    // No completion follows; let_finish: the server still gets the request
+    std::function<void(uint64_t handle, bool let_finish)> cancel;
+    // Appends what has finished for this runtime, waits up to wait_ms for the first one.
+    // False: stop waiting, the host has other plans.
+    std::function<bool(uint64_t runtime, std::vector<JsHttpCompletion>& out, int wait_ms)> poll;
 };
 
 struct DomPointerEvent {
@@ -104,7 +122,9 @@ public:
     void set_module_fetcher(ModuleFetcher fn);
     void set_module_batch_prefetcher(ModuleBatchPrefetcher fn);
     void set_bootstrap_gc_mode(bool on);
+    // Blocking requests; also resets the transport, without which every request blocks
     void set_http_fetcher(HttpFetcher fn);
+    void set_http_transport(JsHttpTransport t);
     void set_user_agent(std::string ua); // navigator.userAgent of documents attached afterwards
     void set_focus_handler(FocusHandler fn);
     void set_submit_handler(SubmitHandler fn);

@@ -13,10 +13,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <functional>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <set>
@@ -26,6 +29,8 @@
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
 void run_jsrt_tests();
+
+void run_fetch_queue_tests();
 
 namespace {
 
@@ -53,14 +58,15 @@ struct Page {
 // Answers every request on a free loopback port with the same page
 class LoopbackServer {
 public:
-    explicit LoopbackServer(const std::string& body)
-        : _response("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body) {
+    using Handler = std::function<std::string(const std::string& request)>; // the body; runs on a thread per connection
+    explicit LoopbackServer(const std::string& body) : LoopbackServer([body](const std::string&) { return body; }) {}
+    explicit LoopbackServer(Handler h) : _handler(std::move(h)) {
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         socklen_t len = sizeof(a);
         _fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        _ok = _fd >= 0 && ::bind(_fd, reinterpret_cast<sockaddr*>(&a), len) == 0 && ::listen(_fd, 8) == 0 &&
+        _ok = _fd >= 0 && ::bind(_fd, reinterpret_cast<sockaddr*>(&a), len) == 0 && ::listen(_fd, 64) == 0 &&
               ::getsockname(_fd, reinterpret_cast<sockaddr*>(&a), &len) == 0;
         _port = ntohs(a.sin_port);
         if (_ok) _thread = std::thread([this] { run(); });
@@ -68,6 +74,7 @@ public:
     ~LoopbackServer() {
         _stop = true;
         if (_thread.joinable()) _thread.join();
+        for (auto& t : _connections) t.join();
         if (_fd >= 0) ::close(_fd);
     }
     bool ok() const { return _ok; }
@@ -79,19 +86,25 @@ private:
             pollfd p{_fd, POLLIN, 0};
             if (::poll(&p, 1, 20) <= 0) continue;
             const int c = ::accept(_fd, nullptr, nullptr);
-            std::string req;
-            char buf[4096];
-            for (ssize_t n; req.find("\r\n\r\n") == std::string::npos && (n = ::recv(c, buf, sizeof(buf), 0)) > 0;) req.append(buf, static_cast<size_t>(n));
-            for (size_t off = 0; off < _response.size();) {
-                const ssize_t n = ::send(c, _response.data() + off, _response.size() - off, MSG_NOSIGNAL);
-                if (n <= 0) break;
-                off += static_cast<size_t>(n);
-            }
-            ::close(c);
+            if (c >= 0) _connections.emplace_back([this, c] { answer(c); });
         }
     }
+    void answer(int c) {
+        std::string req;
+        char buf[4096];
+        for (ssize_t n; req.find("\r\n\r\n") == std::string::npos && (n = ::recv(c, buf, sizeof(buf), 0)) > 0;) req.append(buf, static_cast<size_t>(n));
+        const std::string body = _handler(req);
+        const std::string out = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+        for (size_t off = 0; off < out.size();) {
+            const ssize_t n = ::send(c, out.data() + off, out.size() - off, MSG_NOSIGNAL);
+            if (n <= 0) break;
+            off += static_cast<size_t>(n);
+        }
+        ::close(c);
+    }
 
-    std::string _response;
+    Handler _handler;
+    std::vector<std::thread> _connections;
     int _fd = -1;
     uint16_t _port = 0;
     bool _ok = false;
@@ -848,6 +861,226 @@ void test_websocket_context() {
         for (const char* k : {"-listener", "-message-hi", "-close"}) CHECK(seen[name + k] == seen[name + "-now"]);
 }
 
+// A transport under control of the test
+struct FakeTransport {
+    std::map<uint64_t, brwsr::JsHttpRequest> pending;
+    std::map<uint64_t, uint64_t> runtime_of;
+    std::vector<brwsr::JsHttpRequest> all;
+    std::vector<std::pair<uint64_t, bool>> cancelled;
+    std::vector<brwsr::JsHttpCompletion> done;
+    uint64_t last = 0;
+    bool refuse = false;
+
+    brwsr::JsHttpTransport transport() {
+        brwsr::JsHttpTransport t;
+        t.start = [this](uint64_t runtime, const brwsr::JsHttpRequest& req) -> uint64_t {
+            if (refuse) return 0;
+            all.push_back(req);
+            pending[++last] = req;
+            runtime_of[last] = runtime;
+            return last;
+        };
+        t.cancel = [this](uint64_t h, bool let_finish) { pending.erase(h); cancelled.push_back({h, let_finish}); };
+        t.poll = [this](uint64_t runtime, std::vector<brwsr::JsHttpCompletion>& out, int) {
+            const auto mine = std::stable_partition(done.begin(), done.end(), [&](const auto& c) { return runtime_of[c.handle] != runtime; });
+            out.assign(std::make_move_iterator(mine), std::make_move_iterator(done.end()));
+            done.erase(mine, done.end());
+            return true;
+        };
+        return t;
+    }
+    void finish(uint64_t h, const std::string& body, bool ok = true) {
+        brwsr::JsHttpCompletion c;
+        c.handle = h;
+        c.ok = ok;
+        c.response.body = body;
+        c.response.final_url = pending[h].url;
+        pending.erase(h);
+        done.push_back(std::move(c));
+    }
+};
+
+void test_async_fetch() {
+    FakeTransport net;
+    Page p("<html><body></body></html>", false);
+    p.js.set_http_transport(net.transport());
+    auto tick = [&] { p.js.tick_timers(0.0); };
+
+    // Requests run side by side and settle in the order of their answers
+    p.eval("var log = []; ['a', 'b', 'c'].forEach(n => fetch('/' + n).then(r => r.text()).then(t => log.push(n + t), e => log.push(n + e.name)))");
+    CHECK(net.pending.size() == 3 && p.expect("log.join()", ""));
+    net.finish(3, "3");
+    tick();
+    net.finish(1, "1");
+    net.finish(2, "", false);
+    tick();
+    CHECK(p.expect("log.join()", "c3,a1,bTypeError"));
+    net.refuse = true;
+    p.eval("log = []; fetch('/no').catch(e => log.push(e.name))");
+    tick();
+    CHECK(p.expect("log.join()", "TypeError"));
+    net.refuse = false;
+
+    // No limit for the life of a page
+    p.eval("var n = 0; for (let i = 0; i < 3000; i++) fetch('/many' + i).then(() => n++)");
+    CHECK(net.pending.size() == 3000);
+    for (uint64_t h = net.last - 2999; h <= net.last; ++h) net.finish(h, "x");
+    tick();
+    CHECK(p.expect("n", "3000"));
+
+    // AbortSignal ends the request with the reason; afterwards it has no effect
+    p.eval("log = []; var c = new AbortController(), d = new AbortController(); fetch('/x', { signal: c.signal }).catch(e => log.push(e.name));"
+           "fetch('/y', { signal: d.signal }).then(() => log.push('ok')); c.abort()");
+    CHECK(net.cancelled.size() == 1 && net.cancelled[0].first == net.last - 1 && !net.cancelled[0].second && net.pending.size() == 1);
+    net.finish(net.last, "");
+    tick();
+    p.eval("d.abort(); fetch('/z', { signal: c.signal }).catch(e => log.push('early ' + e.name))");
+    CHECK(net.cancelled.size() == 1 && net.pending.empty() && p.expect("log.join()", "AbortError,ok,early AbortError"));
+}
+
+void test_request_bodies() {
+    FakeTransport net;
+    Page p("<html><body></body></html>", false);
+    p.js.set_http_transport(net.transport());
+    auto post = [&](const char* body) {
+        p.eval((std::string("fetch('/p', { method: 'POST', body: ") + body + " })").c_str());
+        return net.all.back();
+    };
+    auto type = [](const brwsr::JsHttpRequest& r) {
+        for (const auto& kv : r.headers)
+            if (kv.first == "Content-Type" || kv.first == "content-type") return kv.second;
+        return std::string();
+    };
+    const std::string bytes("\0\xc8\xff\x80", 4);
+    CHECK(post("new Uint8Array([0, 200, 255, 128])").body == bytes);
+    CHECK(post("new Uint8Array([9, 0, 200, 255, 128, 9]).subarray(1, 5)").body == bytes);
+    CHECK(post("new Uint8Array([0, 200, 255, 128]).buffer").body == bytes);
+    const auto blob = post("new Blob([new Uint8Array([0, 200, 255, 128])], { type: 'image/x' })");
+    CHECK(blob.body == bytes && type(blob) == "image/x");
+    const auto text = post("'\\u00e4'");
+    CHECK(text.body == "\xc3\xa4" && type(text) == "text/plain;charset=UTF-8");
+    p.eval("var f = new FormData(); f.append('k', 'v'); f.append('b', new Blob([new Uint8Array([0, 200, 255, 128])]), 'n.bin')");
+    const auto f1 = post("f"), f2 = post("f");
+    const std::string b1 = type(f1).substr(type(f1).find('=') + 1);
+    CHECK(type(f1) != type(f2) && b1.size() > 32 && f1.body.find(b1) == 2);
+    CHECK(f1.body.find("\r\n\r\n" + bytes + "\r\n--" + b1 + "--\r\n") != std::string::npos);
+}
+
+void test_async_xhr() {
+    FakeTransport net;
+    Page p("<html><body></body></html>", false);
+    p.js.set_http_transport(net.transport());
+    auto tick = [&] { p.js.tick_timers(0.0); };
+    p.eval("var log, x; const start = (url, ms) => { log = []; x = new XMLHttpRequest();"
+           "for (const t of ['readystatechange', 'loadstart', 'load', 'error', 'abort', 'timeout', 'loadend']) x.addEventListener(t, () => log.push(t === 'readystatechange' ? x.readyState : t));"
+           "x.open('GET', url); if (ms) x.timeout = ms; x.send(); }");
+    p.eval("start('/a')");
+    CHECK(net.pending.size() == 1 && p.expect("log.join()", "1,loadstart"));
+    net.finish(net.last, "hi");
+    tick();
+    CHECK(p.expect("log.join() + x.responseText + x.status", "1,loadstart,2,3,4,load,loadendhi200"));
+
+    p.eval("start('/b'); x.abort()");
+    CHECK(net.cancelled.size() == 1 && p.expect("log.join() + x.readyState + x.status", "1,loadstart,4,abort,loadend00"));
+
+    // open() again ends the first request without an event
+    p.eval("start('/c'); x.open('GET', '/d'); x.send()");
+    CHECK(net.cancelled.size() == 2 && net.pending.size() == 1);
+    net.finish(net.last, "d");
+    tick();
+    CHECK(p.expect("log.join() + x.responseText", "1,loadstart,1,loadstart,2,3,4,load,loadendd"));
+
+    p.eval("start('/slow', 20)");
+    for (int i = 0; i < 2000 && !net.pending.empty(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        tick();
+    }
+    CHECK(net.cancelled.size() == 3 && p.expect("log.join() + x.status", "1,loadstart,4,timeout,loadend0"));
+    CHECK(p.expect("var e1; try { new XMLHttpRequest().send(); } catch (e) { e1 = e.name; } e1", "InvalidStateError"));
+
+    // Synchronous requests still block
+    p.js.set_http_fetcher([](const brwsr::JsHttpRequest& req, brwsr::JsHttpResponse& res) { res.body = "sync " + req.url; return true; });
+    CHECK(p.expect("x = new XMLHttpRequest(); x.open('GET', '/s', false); x.send(); x.responseText", "sync https://example.com/s"));
+}
+
+void test_fetch_context_and_teardown() {
+    FakeTransport net;
+    {
+        brwsr::Browser b(800, 600, true);
+        CHECK(b.load_html("<body><iframe id=f srcdoc='<p>x</p>'></iframe></body>", brwsr::Url::parse("http://127.0.0.1:1/")));
+        brwsr::JsEngine& js = b.js_engine();
+        js.set_virtual_time(false);
+        js.set_http_transport(net.transport());
+        brwsr::Node* frame = const_cast<brwsr::Document*>(b.document())->get_element_by_id("f");
+        CHECK(frame && js.eval_in_iframe(frame, "fetch('/f1').then(() => { fetch('/f2'); throw 1; }); var x = new XMLHttpRequest(); x.open('GET', '/f3');"
+                                                  "x.onload = () => { fetch('/f4'); null.x; }; x.send();", "http://127.0.0.1:1/"));
+        CHECK(net.all.size() == 2 && net.all[0].client_document != 0 && net.all[1].client_document == net.all[0].client_document);
+        net.finish(1, "");
+        net.finish(2, "");
+        js.tick_timers(0.0);
+        CHECK(net.all.size() == 4 && net.all[2].client_document == net.all[0].client_document && net.all[3].client_document == net.all[0].client_document);
+        CHECK(js.eval("fetch('/page'); fetch('/keep', { keepalive: true })"));
+        CHECK(net.all.size() == 6 && net.all[4].client_document == 0);
+        net.cancelled.clear();
+    }
+    // The page is gone: nothing is delivered, only keepalive requests go on
+    CHECK(net.pending.empty() && net.cancelled.size() == 4);
+    CHECK(std::count_if(net.cancelled.begin(), net.cancelled.end(), [](const auto& c) { return c.second; }) == 1);
+}
+
+// Two runtimes share a transport: answers reach the one that asked, and the end of one leaves the other alone
+void test_fetch_runtimes() {
+    FakeTransport net;
+    Page a("<html><body></body></html>", false);
+    a.js.set_http_transport(net.transport());
+    const char* ask = "var log = []; for (const n of ['x', 'y']) fetch('/' + n).then(r => r.text()).then(t => log.push(t))";
+    a.eval(ask);
+    {
+        Page b("<html><body></body></html>", false);
+        b.js.set_http_transport(net.transport());
+        b.eval(ask);
+        CHECK(net.all.size() == 4 && net.runtime_of[1] == net.runtime_of[2] && net.runtime_of[3] == net.runtime_of[4] && net.runtime_of[1] != net.runtime_of[3]);
+        net.finish(3, "b");
+        net.finish(1, "a");
+        a.js.tick_timers(0.0);
+        CHECK(a.expect("log.join()", "a") && b.expect("log.join()", ""));
+        b.js.tick_timers(0.0);
+        CHECK(b.expect("log.join()", "b"));
+    }
+    CHECK(net.cancelled.size() == 1 && net.cancelled[0].first == 4 && net.pending.size() == 1);
+    net.finish(2, "a2");
+    a.js.tick_timers(0.0);
+    CHECK(a.expect("log.join()", "a,a2"));
+}
+
+void test_fetch_over_http() {
+    std::atomic<bool> stop{false};
+    std::atomic<int> running{0}, peak{0};
+    LoopbackServer server([&](const std::string& req) {
+        const int now = ++running;
+        for (int p = peak; p < now && !peak.compare_exchange_weak(p, now);) {}
+        if (req.find("GET /hang") == 0) while (!stop) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        else for (int i = 0; i < 1000 && peak < 4; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(2)); // until four are here at once
+        --running;
+        return req.substr(4, req.find(' ', 4) - 4);
+    });
+    CHECK(server.ok());
+    {
+        // A page load waits for its requests, which are on the wire together
+        brwsr::Browser b(800, 600, true);
+        CHECK(b.load_html("<body><script>var r = []; for (const n of [1, 2, 3, 4]) fetch('/' + n).then(r => r.text()).then(t => r.push(t));</script></body>",
+                          brwsr::Url::parse(server.url("/page"))));
+        std::string got, err;
+        CHECK(b.js_engine().eval("r.sort().join()", &got, &err) && got == "/1,/2,/3,/4");
+        CHECK(peak >= 4);
+        CHECK(b.js_engine().eval("fetch('/hang/1'); fetch('/hang/2')", &got, &err));
+        for (int i = 0; i < 5000 && running < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        CHECK(running == 2);
+    }
+    CHECK(running == 2); // the end of the browser did not wait for the server
+    stop = true;
+}
+
 } // namespace
 
 void run_jsrt_tests() {
@@ -870,4 +1103,11 @@ void run_jsrt_tests() {
     test_hostile_error_reports();
     test_callback_contexts();
     test_websocket_context();
+    test_async_fetch();
+    test_request_bodies();
+    test_async_xhr();
+    test_fetch_context_and_teardown();
+    test_fetch_runtimes();
+    test_fetch_over_http();
+    run_fetch_queue_tests();
 }

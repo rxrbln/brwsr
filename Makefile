@@ -24,6 +24,7 @@ CORE_SRC := \
 	src/net/public_suffix.cc \
 	src/net/security.cc \
 	src/net/http.cc \
+	src/net/fetch_queue.cc \
 	src/net/websocket.cc \
 	src/net/webcrypto.cc \
 	src/js/wasm.cc \
