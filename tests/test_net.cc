@@ -2764,6 +2764,39 @@ void test_worker_requests() {
     }
 }
 
+// What a Worker in a frame of another site sends: the cookies, origin and address of the page are not its own
+void test_foreign_worker_request() {
+    std::string own, other;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        if (is("/login ")) return html("<p>x", "Set-Cookie: frame=1; Path=/\r\n");
+        if (is("/w.js"))
+            return http_ok("const go = (u) => fetch(u, { credentials: 'include' }).then(r => r.text()).then(t => 'read', e => e.name);"
+                           "Promise.all([go('" + own + "/data/page'), go('/data/frame')]).then(l => postMessage(l.join()));", "Content-Type: text/javascript\r\n");
+        if (is("/frame ")) return html("<script>const w = new Worker('/w.js'); w.onmessage = e => { console.log('worker ' + e.data); console.log('finished'); };</script>");
+        if (is("/page ")) return html("<script>fetch('/data/own').then(() => { const f = document.createElement('iframe'); f.src = '" + other + "/frame'; document.body.append(f); });</script>", "Set-Cookie: page=1; Path=/\r\n");
+        return http_ok("data", "Content-Type: text/plain\r\n");
+    });
+    own = srv.url("");
+    other = srv.url("", "localhost");
+    for (const bool headless : {true, false}) {
+        Browser b(800, 600, headless);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(other + "/login") && b.navigate(other + "/again") && b.navigate(own + "/page"));
+        CHECK(line_in(console_until(b, "\nfinished\n"), "worker TypeError,read"));
+        const auto sent = [&](const char* start, const std::string& want) {
+            const std::string req = srv.last(start), got = header_of(req, "Cookie") + " | " + header_of(req, "Origin") + " | " + header_of(req, "Referer");
+            if (got != want) std::fprintf(stderr, "  %s: %s\n", start, got.c_str());
+            return got == want;
+        };
+        // Both sites have their cookie
+        CHECK(header_of(srv.last("GET /again "), "Cookie") == "frame=1");
+        CHECK(sent("GET /data/own ", "page=1 | (none) | " + own + "/page"));
+        CHECK(sent("GET /data/page ", "(none) | " + other + " | " + other + "/"));
+        CHECK(sent("GET /data/frame ", "(none) | (none) | " + other + "/w.js")); // SameSite=Lax by default, and the page is of another site
+    }
+}
+
 // A Worker has the policy of its script; one without an address of its own has that of the document
 void test_worker_policy() {
     std::string own, other;
@@ -4414,6 +4447,7 @@ void run_net_tests() {
     test_failed_fetch_cause();
     test_fetch_omit_and_worker_origin();
     test_worker_requests();
+    test_foreign_worker_request();
     test_worker_policy();
     test_import();
     test_eval_policy();
