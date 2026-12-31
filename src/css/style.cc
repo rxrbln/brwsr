@@ -596,10 +596,13 @@ struct ExpansionBudget {
 // Tracks per declaration that repeat() may produce; the count is clamped (CSS Grid L1 §7.2.3.4).
 constexpr size_t kMaxRepeatTracks = 10000;
 
+bool is_fixed_size(const Length& l) { return !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Fr; }
+
 // Returns false when the list is invalid, e.g. for a repeat() inside of repeat().
 bool parse_grid_tracks(std::string_view raw, float font_px, float root_px, float vw, float vh,
-                       ExpansionBudget* budget, std::vector<GridTrack>& tracks, bool in_repeat = false) {
+                       ExpansionBudget* budget, std::vector<GridTrack>& tracks, GridAutoRepeat* repeat = nullptr, bool in_repeat = false) {
     tracks.clear();
+    if (repeat) *repeat = {};
     size_t i = 0, n = raw.size();
     while (i < n) {
         while (i < n && is_ascii_space(raw[i])) ++i;
@@ -620,20 +623,17 @@ bool parse_grid_tracks(std::string_view raw, float font_px, float root_px, float
                 std::string_view cnt_s = trim_view(inner.substr(0, comma));
                 std::string_view body = trim_view(inner.substr(comma + 1));
                 int count = 0;
-                if (ascii_ieq(cnt_s, "auto-fit") || ascii_ieq(cnt_s, "auto-fill")) {
-                    // Estimate responsive column count from minmax(min, ...) or fixed track width
-                    float min_w = 240.0f;
-                    if (ascii_istarts_with(body, "minmax(")) {
-                        size_t c2 = body.find(',');
-                        if (c2 != std::string_view::npos)
-                            min_w = std::max(80.0f, parse_px_val(body.substr(7, c2 - 7), font_px, root_px, vw, vh, 240.0f));
-                    }
-                    count = std::clamp(static_cast<int>(vw / min_w), 1, 12);
+                const bool fit = ascii_ieq(cnt_s, "auto-fit");
+                const bool automatic = fit || ascii_ieq(cnt_s, "auto-fill");
+                if (automatic) {
+                    if (!repeat || !repeat->tracks.empty()) return false; // only one per list
+                    count = 1;
                 } else if (!parse_strict_int(cnt_s, count) || count < 1) {
                     return false;
                 }
                 std::vector<GridTrack> sub;
-                if (!parse_grid_tracks(body, font_px, root_px, vw, vh, budget, sub, true)) return false;
+                if (!parse_grid_tracks(body, font_px, root_px, vw, vh, budget, sub, nullptr, true)) return false;
+                if (automatic) *repeat = {sub, tracks.size(), 1, fit};
                 if (!sub.empty()) {
                     const size_t room = tracks.size() < kMaxRepeatTracks ? kMaxRepeatTracks - tracks.size() : 0;
                     const size_t reps = std::min(static_cast<size_t>(count), std::max<size_t>(1, room / sub.size()));
@@ -680,7 +680,10 @@ bool parse_grid_tracks(std::string_view raw, float font_px, float root_px, float
         Length l;
         if (parse_length(tok, l, font_px, root_px, vw, vh)) tracks.push_back(GridTrack::single(l));
     }
-    return true;
+    // The number of repetitions follows from the track sizes, so each needs a fixed minimum or maximum
+    return !repeat || repeat->tracks.empty() || std::all_of(tracks.begin(), tracks.end(), [](const GridTrack& t) {
+        return is_fixed_size(t.min_len) || is_fixed_size(t.max_len);
+    });
 }
 
 bool parse_single_grid_line(std::string_view raw, GridLine& out) {
@@ -1432,8 +1435,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::GridColumnGap: reset(&S::col_gap, &S::col_gap_explicit); break;
     case PropId::ColumnCount:
     case PropId::Columns: reset(&S::column_count); break;
-    case PropId::GridTemplateColumns: reset(&S::grid_cols, &S::grid_subgrid_cols); break;
-    case PropId::GridTemplateRows: reset(&S::grid_rows, &S::grid_subgrid_rows); break;
+    case PropId::GridTemplateColumns: reset(&S::grid_cols, &S::grid_cols_repeat, &S::grid_subgrid_cols); break;
+    case PropId::GridTemplateRows: reset(&S::grid_rows, &S::grid_rows_repeat, &S::grid_subgrid_rows); break;
     case PropId::GridTemplateAreas: reset(&S::grid_areas); break;
     case PropId::GridAutoFlow: reset(&S::grid_auto_flow_col); break;
     case PropId::GridAutoColumns: reset(&S::grid_auto_col); break;
@@ -3782,11 +3785,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
             st.grid_subgrid_cols = true;
             st.grid_cols.clear();
+            st.grid_cols_repeat = {};
         } else {
             std::vector<GridTrack> tracks;
-            if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks)) {
+            GridAutoRepeat repeat;
+            if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks, &repeat)) {
                 st.grid_subgrid_cols = false;
                 st.grid_cols = std::move(tracks);
+                st.grid_cols_repeat = std::move(repeat);
             }
         }
         break;
@@ -3796,11 +3802,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
             st.grid_subgrid_rows = true;
             st.grid_rows.clear();
+            st.grid_rows_repeat = {};
         } else {
             std::vector<GridTrack> tracks;
-            if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks)) {
+            GridAutoRepeat repeat;
+            if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks, &repeat)) {
                 st.grid_subgrid_rows = false;
                 st.grid_rows = std::move(tracks);
+                st.grid_rows_repeat = std::move(repeat);
             }
         }
         break;
@@ -5514,6 +5523,37 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
     doc.dirty_style = false;
     doc.has_subtree_dirty_style = false;
     if (out_dirty_roots) *out_dirty_roots = std::move(roots);
+}
+
+void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float size, float gap, size_t needed,
+                     float font_px, float root_px, float vw, float vh) {
+    if (rep.tracks.empty()) return;
+    auto width = [&](const GridTrack& t) {
+        auto fixed = [&](const Length& l) {
+            return is_fixed_size(l) ? std::max(0.0f, l.resolve(size, font_px, root_px, vw, vh)) : 0.0f;
+        };
+        return std::max(fixed(t.min_len), fixed(t.max_len));
+    };
+    size_t count = 1;
+    if (size >= 0.0f) {
+        float others = 0.0f, once = 0.0f;
+        for (size_t i = 0; i < tracks.size(); ++i)
+            if (i < rep.at || i >= rep.at + rep.count * rep.tracks.size()) others += width(tracks[i]) + gap;
+        for (const GridTrack& t : rep.tracks) once += width(t) + gap;
+        const float n = (size + gap - others + 0.01f) / std::max(1.0f, once);
+        count = static_cast<size_t>(std::clamp(n, 1.0f, static_cast<float>(std::max<size_t>(1, kMaxRepeatTracks / rep.tracks.size()))));
+    }
+    if (rep.fit && needed > 0) {
+        const size_t fixed = tracks.size() - rep.count * rep.tracks.size();
+        const size_t rest = needed > fixed ? needed - fixed : 0;
+        count = std::min(count, std::max<size_t>(1, (rest + rep.tracks.size() - 1) / rep.tracks.size()));
+    }
+    const auto first = tracks.begin() + static_cast<std::ptrdiff_t>(rep.at);
+    std::vector<GridTrack> out(tracks.begin(), first);
+    for (size_t k = 0; k < count; ++k) out.insert(out.end(), rep.tracks.begin(), rep.tracks.end());
+    out.insert(out.end(), first + static_cast<std::ptrdiff_t>(rep.count * rep.tracks.size()), tracks.end());
+    tracks = std::move(out);
+    rep.count = count;
 }
 
 const CustomPropMap::Entry* CustomPropMap::find_local(std::string_view key) const noexcept {

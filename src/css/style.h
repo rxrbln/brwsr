@@ -227,6 +227,14 @@ struct GridTrack {
     bool is_intrinsic() const { return !is_minmax && max_len.is_intrinsic(); }
 };
 
+// repeat(auto-fill | auto-fit, ...): layout sets the count when it knows the size of the grid
+struct GridAutoRepeat {
+    std::vector<GridTrack> tracks; // of one repetition; empty without such a repeat()
+    size_t at = 0;                 // where they are in the track list
+    size_t count = 1;              // how often they are there now
+    bool fit = false;              // auto-fit: no more tracks than the items need
+};
+
 struct Edges {
     Length top = Length::px(0), right = Length::px(0), bottom = Length::px(0), left = Length::px(0);
 };
@@ -595,6 +603,8 @@ struct ComputedStyle {
     // Grid
     std::vector<GridTrack> grid_cols;
     std::vector<GridTrack> grid_rows;
+    GridAutoRepeat grid_cols_repeat;
+    GridAutoRepeat grid_rows_repeat;
     bool     grid_subgrid_cols = false;
     bool     grid_subgrid_rows = false;
     std::unordered_map<std::string, GridAreaRect> grid_areas;
@@ -652,6 +662,11 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
                             const std::vector<Stylesheet>& author_sheets,
                             const MediaEnv& env, StyleMap& styles,
                             StyleRuleCache* cache = nullptr);
+
+// Repeats the auto-fill or auto-fit tracks in `tracks` as often as they fit into `size`, at least once; a size below 0
+// is not known. `needed` limits auto-fit: the number of tracks that the items take, 0 for no limit.
+void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float size, float gap, size_t needed,
+                     float font_px, float root_px, float vw, float vh);
 
 // Smart incremental style update: handles full dirty (`doc.dirty_style` or empty `styles`)
 // or subtree-only dirty (`doc.has_subtree_dirty_style`) automatically and clears dirty flags.

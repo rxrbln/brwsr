@@ -1081,6 +1081,40 @@ void test_math_with_percentages() {
     CHECK(box("c").h == 0.0f && near(box("e").h, 100)); // of an automatic height: auto
 }
 
+// The size of the grid, not of the viewport, sets the number of auto-fill and auto-fit tracks
+void test_grid_auto_repeat() {
+    const struct { const char* columns; int width, items; const char* tops; float first_w; } cases[] = {
+        // `tops`: the row of each item
+        {"repeat(auto-fill,minmax(100px,1fr))", 320, 4, "0001", 320.0f / 3}, {"repeat(auto-fill,minmax(100px,1fr))", 320, 2, "00", 320.0f / 3},
+        {"repeat(auto-fit,minmax(100px,1fr))", 320, 2, "00", 160}, {"repeat(auto-fit,minmax(100px,1fr))", 320, 4, "0001", 320.0f / 3},
+        {"repeat(auto-fill,minmax(min(100%,500px),1fr))", 320, 2, "01", 320}, {"repeat(auto-fill,50px)", 210, 5, "00001", 50},
+        {"repeat(auto-fill,25%)", 200, 5, "00001", 50}, {"100px repeat(auto-fill,50px)", 210, 4, "0001", 100},
+        {"repeat(auto-fill,40px 60px)", 210, 5, "00001", 40}, {"repeat(auto-fill,minmax(20px,80px))", 170, 3, "001", 80},
+        {"repeat(auto-fill,500px)", 100, 2, "01", 500}, {"repeat(auto-fill,1fr)", 100, 2, "01", 100}, {"100px repeat(auto-fill,[a] 30px [b]) 100px", 200, 2, "00", 100}};
+    for (const auto& c : cases) {
+        Browser b(1000, 500, true);
+        std::string items;
+        for (int i = 0; i < c.items; ++i) items += "<i id=i" + std::to_string(i) + "></i>";
+        b.load_html("<html><head><style>body{margin:0}i{display:block;height:10px}#g{display:grid;width:" + std::to_string(c.width) +
+                        "px;grid-template-columns:" + c.columns + "}</style></head><body><div id=g>" + items + "</div></body></html>",
+                    Url::parse("http://127.0.0.1:1/"));
+        b.update();
+        bool ok = true;
+        for (int i = 0; i < c.items; ++i) {
+            const Rect r = b.layout_root()->find_box(b.document()->get_element_by_id("i" + std::to_string(i)))->border_box;
+            ok &= std::fabs(r.y - 10.0f * static_cast<float>(c.tops[i] - '0')) < 0.1f && (i > 0 || std::fabs(r.w - c.first_w) < 0.1f);
+            if (!ok) { std::fprintf(stderr, "grid: %s item %d at %g, width %g\n", c.columns, i, r.y, r.w); break; }
+        }
+        CHECK(ok);
+    }
+    std::vector<GridTrack> tracks{GridTrack::single(Length::px(10)), GridTrack::single(Length::px(20))};
+    GridAutoRepeat rep{{GridTrack::single(Length::px(20))}, 1, 1, false};
+    for (const auto& [size, n] : {std::pair{120.0f, 4u}, {50.0f, 1u}, {-1.0f, 1u}, {120.0f, 4u}, {5.0f, 1u}}) { // again and again on the same list
+        fit_grid_repeat(tracks, rep, size, 5.0f, 0, 16, 16, 1280, 800);
+        CHECK(tracks.size() == n + 1 && rep.count == n && tracks[0].min_len.value == 10.0f);
+    }
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1108,4 +1142,5 @@ void run_css_tests() {
     test_invalidation_cost();
     test_line_height_inheritance();
     test_math_with_percentages();
+    test_grid_auto_repeat();
 }

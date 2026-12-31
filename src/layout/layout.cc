@@ -2691,6 +2691,23 @@ struct LayoutCtx {
         box.content_box.h = cur_y - content_y;
     }
 
+    // repeat(auto-fill | auto-fit): as many tracks as fit; auto-fit drops the columns after those that the items need
+    void fit_grid_repeats(ComputedStyle& st, const std::vector<const Node*>& items, float w, float h) const {
+        if (st.grid_cols_repeat.tracks.empty() && st.grid_rows_repeat.tracks.empty()) return;
+        size_t spans = 0, last = 0;
+        bool limit = !items.empty();
+        for (const Node* n : items) {
+            const auto& cst = style_of(n);
+            int start = 0, span = 1;
+            resolve_grid_axis(cst.grid_col_start, cst.grid_col_end, 0, start, span);
+            limit &= cst.grid_col_start.line >= 0 && cst.grid_col_end.line >= 0 && cst.grid_area_name.empty();
+            spans += static_cast<size_t>(std::max(1, span));
+            last = std::max(last, static_cast<size_t>(std::max(0, start + span - 1)));
+        }
+        fit_grid_repeat(st.grid_cols, st.grid_cols_repeat, w, st.col_gap, limit ? std::max(spans, last) : 0, st.font_size, root_font, vw, vh);
+        fit_grid_repeat(st.grid_rows, st.grid_rows_repeat, h, st.row_gap, 0, st.font_size, root_font, vw, vh);
+    }
+
     void layout_grid(LayoutBox& box, float content_x, float content_y, float content_w, float content_h,
                      std::vector<DeferredOof>& out_of_flow, const SubgridTracks* subgrid = nullptr) {
         const auto& st = box.style;
@@ -2709,6 +2726,7 @@ struct LayoutCtx {
         const bool sg_rows = (subgrid && subgrid->has_rows && !subgrid->row_h.empty());
         const float eff_col_gap = sg_cols ? subgrid->col_gap : st.col_gap;
         const float eff_row_gap = sg_rows ? subgrid->row_gap : st.row_gap;
+        fit_grid_repeats(box.style, items, content_w, content_h);
 
         if (items.empty()) {
             if (sg_rows) {
