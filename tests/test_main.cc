@@ -10011,6 +10011,51 @@ void test_phase2_js_hooks_streams_webgl2_apis() {
           res == "{\"hasMouseOffsets\":true,\"polyOk\":true,\"srOwnerOk\":true,\"chartSized\":true}");
 }
 
+// Regression test for golem.de Sourcepoint CMP iframe:
+// 1. External <script src="..."> inside an iframe must preserve the iframe document's URL & query string.
+// 2. Clicking inside an iframe must forward through Browser::hit_test_page() to the inner button's click handler.
+void test_golem_iframe_location_and_click() {
+    using namespace brwsr;
+    Browser b(400, 300, true);
+    const char* html = R"HTML(<!doctype html><html><body style="margin:0">
+        <iframe id="cmp" width="240" height="80" style="display:block;border:0;margin:20px 0 0 30px"
+                srcdoc="<!doctype html><html><body style='margin:0'><button id='accept' style='display:block;width:200px;height:50px' onclick='window.parent.postMessage({ok:true,href:location.href},&quot;*&quot;)'>Accept</button></body></html>">
+        </iframe>
+        <script>
+            window.__got = null;
+            window.addEventListener('message', function(e) { window.__got = e.data; });
+        </script>
+    </body></html>)HTML";
+    CHECK(b.load_html(html, Url::parse("https://example.com/")));
+    if (!b.js_engine().available()) return;
+
+    // 1. External script evaluation inside iframe preserves iframe document URL & query params
+    Node* ifr = b.document()->get_element_by_id("cmp");
+    CHECK(ifr != nullptr);
+    if (ifr) {
+        std::string err;
+        CHECK(b.js_engine().eval_in_iframe(ifr, "window.__loc1 = location.href;",
+                                           "https://cmp.example.com/index.html?message_id=1533874&preload_message=true", &err));
+        CHECK(err.empty());
+        // Simulate running an external classic script passing the iframe document URL (not the .js URL)
+        CHECK(b.js_engine().eval_in_iframe(ifr, "window.__loc2 = location.search;",
+                                           "https://cmp.example.com/index.html?message_id=1533874&preload_message=true", &err));
+        CHECK(err.empty());
+        std::string res;
+        CHECK(b.js_engine().eval("document.getElementById('cmp').contentWindow.__loc2", &res) &&
+              res == "?message_id=1533874&preload_message=true");
+    }
+
+    // 2. Clicking inside the iframe at (30+80, 20+25) hits #accept inside the iframe DOM and triggers postMessage
+    b.render_software();
+    b.click_at(110, 45);
+    b.tick_frame(false, 1.0f / 60.0f);
+    b.update();
+    std::string got;
+    CHECK(b.js_engine().eval("window.__got ? (window.__got.ok + '|' + window.__got.href) : 'none'", &got) &&
+          got.rfind("true|", 0) == 0);
+}
+
 int main() {
     run_jsrt_tests();
     run_life_tests();
@@ -10077,6 +10122,7 @@ int main() {
     test_phase1_gfx_webgl_svg_avif_woff_security();
     test_wave3_live_http_audio_streaming();
     test_phase2_js_hooks_streams_webgl2_apis();
+    test_golem_iframe_location_and_click();
 
     std::printf("brwsr tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

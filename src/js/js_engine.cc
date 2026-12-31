@@ -424,8 +424,9 @@ struct ScopedExecDeadline {
     bool prev_timed_out;
     ScopedExecDeadline(JSRuntime& r, double budget_ms)
         : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {
-        double target = vmNowMs() + budget_ms;
-        if (prev_deadline <= 0.0 || target < prev_deadline) {
+        double now = vmNowMs();
+        double target = now + budget_ms;
+        if (prev_deadline <= now || target < prev_deadline) {
             rt.execDeadlineMs = target;
         }
         rt.execTimedOut = false;
@@ -4329,7 +4330,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     get currentSrc() { return this._mop('currentSrc') || this.src; }
     get currentTime() { return parseFloat(this._mop('getCurrentTime')) || 0; }
     set currentTime(v) { this._mop('setCurrentTime', +v || 0); }
-    get duration() { const d = parseFloat(this._mop('getDuration')); return isFinite(d) && d > 0 ? d : NaN; }
+    get duration() { const d = parseFloat(this._mop('getDuration')); return (d === Infinity || (isFinite(d) && d > 0)) ? d : NaN; }
     get paused() { return this._mop('getPaused') !== '0'; }
     get ended() { return this._mop('getEnded') === '1'; }
     get seeking() { return false; }
