@@ -19566,9 +19566,11 @@ void init_dom_bindings(DomBridge* b) {
         if (Node* top = argc > 0 ? unwrap_node(r, a[0]) : nullptr) {
             const bool by_parser = argc > 1 && a[1] == JS_TRUE;
             walk_nodes(top, true, [&](Node* n) {
-                if (n->tag != "script") return;
-                n->script_started = false;
-                n->parser_inserted = by_parser;
+                if (n->tag == "script") {
+                    n->script_started = false;
+                    n->parser_inserted = by_parser;
+                }
+                return n->tag != "noscript";
             });
         }
         return JS_UNDEF;
@@ -22466,7 +22468,11 @@ void init_dom_bindings(DomBridge* b) {
 
         live_lists_removed(br, sdoc->root.get(), child_ptrs(sdoc->root.get()));
         sdoc->root->clear_children();
+        auto scripts = std::exchange(parsed->inserted_scripts, {});
+        std::vector<Node*> script_nodes;
+        for (const auto& s : scripts) script_nodes.push_back(s.node);
         sdoc->root->insert_children_before(0, parsed->root->children.take_all());
+        for (size_t i = 0; i < scripts.size(); ++i) scripts[i].node = script_nodes[i]; // they have other numbers here
         live_lists_inserted(br, sdoc->root.get(), child_ptrs(sdoc->root.get()));
         sdoc->title = parsed->title;
         sdoc->mark_dirty();
@@ -22475,11 +22481,6 @@ void init_dom_bindings(DomBridge* b) {
         if (!sdoc->sandbox.allows("allow-scripts")) return JS_UNDEF;
 
         // Collect & execute <script> tags written via document.write() inside the iframe realm
-        std::vector<uint32_t> scripts;
-        walk_nodes(sdoc->root.get(), false, [&](Node* sn) {
-            if (sn->is_element() && sn->tag == "script") scripts.push_back(sn->id);
-        });
-
         // Resolve iframe URL for script evaluation
         std::string base_url = br->url;
         if (iframe_el->has_attr("src")) {
@@ -22509,18 +22510,14 @@ void init_dom_bindings(DomBridge* b) {
 
         const std::shared_ptr<Document> written = iframe_el->iframe_doc;
         const uint32_t frame_id = iframe_el->id;
-        for (uint32_t script_id : scripts) {
+        for (const auto& script : scripts) {
             // The scripts before may have removed this one or the frame
             Node* fr = br->doc ? br->doc->find_by_node_id(frame_id) : nullptr;
-            Node* sc = fr && fr->iframe_doc == written ? written->find_by_node_id(script_id) : nullptr;
-            if (!sc || sc->script_started || sc->has_attr("nomodule") || !sc->connected) continue;
-            std::string type = ascii_lower(trim(sc->attr("type")));
-            if (!type.empty() && type != "module" && type != "text/javascript" &&
-                type != "application/javascript" && type != "application/x-javascript") continue;
-            sc->script_started = true;
+            Node* sc = fr && fr->iframe_doc == written ? script.node : nullptr;
+            if (!sc || !sc->connected) continue;
             std::string code;
-            if (sc->has_attr("src")) {
-                std::string raw_src(sc->attr("src"));
+            if (script.has_src) {
+                const std::string& raw_src = script.src;
                 if (ascii_istarts_with(raw_src, "blob:") && isTag(blob_get, TAG_FUNC)) {
                     JSVal kv = fromPtr(TAG_STR, r->newString(raw_src));
                     JSVal bv = r->call(blob_get, blob_map, &kv, 1);

@@ -355,7 +355,7 @@ struct HtmlParser {
             else if (cur_tag == "head" && !is_head_content_tag(tag) && tag != "noscript") stack.pop_back(); // </head> is optional
         }
 
-        elem->script_started = fragment;
+        elem->script_started = fragment || (tag == "script" && std::any_of(stack.begin(), stack.end(), [](const Node* n) { return n->tag == "noscript"; }));
         elem->parser_inserted = !fragment;
         Node* inserted = current_target()->append_child(std::move(elem));
         tag = inserted->tag;

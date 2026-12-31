@@ -276,6 +276,8 @@ struct Sandbox {
     bool allows(std::string_view token) const;
 };
 
+bool is_js_mime_type(std::string_view type); // also true for the empty one
+
 struct Document {
     // Element-id index declared before `root` so `root` tears down first
     mutable uint64_t _dom_gen = 1;
@@ -297,6 +299,14 @@ struct Document {
     Sandbox sandbox;                      // of its frame when it was loaded
     Node* focused_node = nullptr;
     std::function<void(Node*)> on_node_destroyed; // on the page's document; covers its frames too
+    // HTML 4.12.1.1: a script is prepared when it is in the document and has a source, whatever happens to it later
+    struct InsertedScript {
+        NodeRef node;
+        bool is_module;
+        bool has_src; // what it had at that time
+        std::string src;
+    };
+    std::vector<InsertedScript> inserted_scripts; // those that did not run yet
     std::unordered_set<std::string> defined_custom_elements;
     std::vector<std::string> adopted_css; // CSS text from document.adoptedStyleSheets
     std::string url_hash;                 // URL fragment (without leading '#') for :target

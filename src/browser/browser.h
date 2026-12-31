@@ -604,7 +604,6 @@ private:
         StyleRuleCache rule_cache;
         ImageCache images;
         SoftwareRenderer sw;
-        std::unordered_set<uint32_t> executed_scripts;
     };
     // The policy for what a document or its Worker loads, null = none; self is its 'self'
     std::shared_ptr<const CspPolicy> policy_for(const JsHttpRequest& req, std::string& self) const;
@@ -731,7 +730,6 @@ private:
     };
     std::shared_ptr<BgHistoryWriter> _bg_history = std::make_shared<BgHistoryWriter>();
 
-    std::unordered_set<uint32_t>    _executed_scripts;
     std::unordered_set<std::string> _seen_module_urls;
     std::unordered_set<std::string> _loaded_font_urls;
     std::unordered_set<uint32_t>    _fired_links;

@@ -226,6 +226,46 @@ void Node::append_attr_initial(std::string_view name, std::string_view value) {
     attrs.emplace_back(std::string(key), std::string(value));
 }
 
+// WHATWG MIME Sniffing Standard §4.3: JavaScript MIME type essence matching
+bool is_js_mime_type(std::string_view type) {
+    std::string_view trimmed = trim_view(type);
+    if (trimmed.empty()) return true;
+    size_t semi = trimmed.find(';');
+    std::string_view essence = trim_view(semi == std::string_view::npos ? trimmed : trimmed.substr(0, semi));
+    if (essence.empty()) return false;
+    static constexpr std::string_view kJsMimes[] = {
+        "application/ecmascript",
+        "application/javascript",
+        "application/x-ecmascript",
+        "application/x-javascript",
+        "text/ecmascript",
+        "text/javascript",
+        "text/javascript1.0",
+        "text/javascript1.1",
+        "text/javascript1.2",
+        "text/javascript1.3",
+        "text/javascript1.4",
+        "text/javascript1.5",
+        "text/jscript",
+        "text/livescript",
+        "text/x-ecmascript",
+        "text/x-javascript",
+    };
+    for (auto m : kJsMimes) {
+        if (ascii_ieq(essence, m)) return true;
+    }
+    return false;
+}
+
+static void note_script(Node* n) {
+    if (n->tag != "script" || n->script_started || !n->connected || !n->owner_doc) return;
+    const bool has_src = n->has_attr("src"), is_module = ascii_ieq(trim_view(n->attr("type")), "module");
+    if (!is_module && !is_js_mime_type(n->attr("type"))) return; // may still get a type
+    if (!has_src && n->text_content().empty()) return;
+    n->script_started = true; // nor does a clone of it run
+    if (is_module || !n->has_attr("nomodule")) n->owner_doc->inserted_scripts.push_back({NodeRef(n), is_module, has_src, std::string(n->attr("src"))});
+}
+
 void Node::set_attr(std::string_view name, std::string_view value) {
     char stack_buf[64];
     std::string lower_buf;
@@ -267,6 +307,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     attrs.emplace_back(std::string(key), std::string(value));
+    if (key == "src") note_script(this);
     if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
     if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, nullptr, &attrs.back().second);
 }
@@ -348,9 +389,11 @@ std::string Node::text_content() const {
 
 void Node::set_connected_recursive(bool val) {
     std::vector<Node*> work;
+    if (val && parent) note_script(parent); // its text came
     for (Node* n = this;;) {
         if (n->connected != val) {
             n->connected = val;
+            if (val) note_script(n);
             if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
             if (val && n->owner_doc) {
                 if (is_stylesheet_node(n)) n->owner_doc->stylesheets_dirty = true;

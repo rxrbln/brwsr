@@ -45,6 +45,39 @@ void check(std::initializer_list<Case> cases, const std::string& head = {}) {
         }
 }
 
+// HTML 4.12.1.1: a script counts from the moment it is in the document and has a source
+void test_inserted_scripts() {
+    check({
+        {"s.src = J; B.append(s);", "1,load"},
+        {"s.src = J; B.append(s); s.remove();", "1,load"},
+        {"s.src = J; s.async = true; B.append(s); B.textContent = '';", "1,load"},
+        {"B.append(s); s.src = J; s.remove();", "1,load"},
+        {"s.src = J; B.append(s); s.src = K;", "1,load"},
+        {"s.src = J; B.append(s); s.remove(); s.removeAttribute('src');", "1,load"},
+        {"s.src = J; B.append(s); s.remove(); document.body.append(s);", "1,load"},
+        {"s.src = J; const d = document.createElement('div'); d.append(s); B.append(d); d.remove();", "1,load"},
+        {"s.src = J; B.attachShadow({ mode: 'closed' }).append(s);", "1,load"},
+        {"s.src = 'blob:none'; B.append(s); s.remove();", "error"},
+        {"s.text = 'log.push(3)'; B.append(s); s.remove();", "3"},
+        {"B.append(s); s.append('log.push(3)'); s.remove();", "3"},
+        {"document.body.appendChild(s).parentNode.removeChild(s); s.src = J;", ""},
+        {"s.src = J; s.remove();", ""},
+        {"s.src = J; document.createElement('div').append(s);", ""},
+        {"s.src = J; const n = document.createElement('noscript'); n.append(s); B.append(n);", "1,load"},
+        {"s.src = ''; B.append(s);", "error"},
+        {"s.setAttribute('src', ''); F.append(s);", "error"},
+        {"s.src = J; B.append(s); s.type = 'text/plain';", "1,load"},
+        {"s.src = J; B.append(s); F.append(s);", ""},
+        {"document.write(`<noscript><script src=\"${J}\"></` + 'script></noscript>');", ""},
+        {"s.src = J; const t = document.createElement('template'); t.content.append(s); B.append(t);", ""},
+        {"s.type = 'text/plain'; s.src = J; B.append(s); s.remove();", ""},
+        {"s.src = J; F.append(s);", "1,load"},
+        {"s.src = J; F.append(s); s.remove();", "1,load"},
+        {"s.src = J; F.append(s); s.src = K;", "1,load"},
+        {"s.text = 'parent.log.push(3)'; F.append(s); s.remove();", "3"},
+    });
+}
+
 // HTML 8.5: scripts that come from a string stay as they are, whatever is done with them. Two ways are exceptions
 void test_scripts_from_strings() {
     check({
@@ -116,6 +149,7 @@ void test_script_policy() {
 } // namespace
 
 void run_script_tests() {
+    test_inserted_scripts();
     test_scripts_from_strings();
     test_script_policy();
 }

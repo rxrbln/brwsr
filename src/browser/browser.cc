@@ -126,37 +126,6 @@ std::string html_escape(std::string_view s) {
     return out;
 }
 
-// WHATWG MIME Sniffing Standard §4.3: JavaScript MIME type essence matching
-bool is_js_mime_type(std::string_view type) {
-    std::string_view trimmed = trim_view(type);
-    if (trimmed.empty()) return true;
-    size_t semi = trimmed.find(';');
-    std::string_view essence = trim_view(semi == std::string_view::npos ? trimmed : trimmed.substr(0, semi));
-    if (essence.empty()) return false;
-    static constexpr std::string_view kJsMimes[] = {
-        "application/ecmascript",
-        "application/javascript",
-        "application/x-ecmascript",
-        "application/x-javascript",
-        "text/ecmascript",
-        "text/javascript",
-        "text/javascript1.0",
-        "text/javascript1.1",
-        "text/javascript1.2",
-        "text/javascript1.3",
-        "text/javascript1.4",
-        "text/javascript1.5",
-        "text/jscript",
-        "text/livescript",
-        "text/x-ecmascript",
-        "text/x-javascript",
-    };
-    for (auto m : kJsMimes) {
-        if (ascii_ieq(essence, m)) return true;
-    }
-    return false;
-}
-
 bool is_supported_image_type(std::string_view type) {
     std::string_view trimmed = trim_view(type);
     if (trimmed.empty()) return true;
@@ -1194,7 +1163,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _last_lazy_check_scroll_y = 0.0f;
     _has_animated_images = false;
     _tiles.clear();
-    _executed_scripts.clear();
     _seen_module_urls.clear();
     _loaded_font_urls.clear();
     _fired_links.clear();
@@ -4032,7 +4000,6 @@ void Browser::run_scripts(Node* root) {
         bool hit_batch_limit = false;
 
         walk_nodes(root, false, [&](Node* node) {
-            if (hit_batch_limit) return false;
             if (node->is_element()) {
                 if (node->tag == "noscript" || node->tag == "template") return false;
                 if (node->tag == "link" && node->has_attr("href")) {
@@ -4041,106 +4008,98 @@ void Browser::run_scripts(Node* root) {
                                             (rel.find("preload") != std::string::npos);
                     if (is_loadable_link && _fired_links.insert(node->id).second)
                         onload_links.push_back(node);
-                } else if (node->tag == "script") {
-                    if (!node->script_started && _executed_scripts.find(node->id) == _executed_scripts.end()) {
-                        std::string_view type = node->attr("type");
-                        const bool is_mod = ascii_ieq(trim_view(type), "module");
-                        const bool is_js = is_mod || is_js_mime_type(type);
-                        const bool has_src = node->has_attr("src");
-                        if (!is_js || (!has_src && node->text_content().empty())) return true; // may still get a type or text
-                        const bool has_async = node->has_attr("async");
-                        const bool has_defer = node->has_attr("defer");
-                        // HTML5 §4.12.1.1: parser-blocking classic scripts run first (phase 0)
-                        // in document order, followed by defer & non-async module scripts (phase 1),
-                        // and non-blocking async external scripts (phase 2).
-                        const uint8_t phase = is_mod
-                            ? (has_async ? 2u : 1u)
-                            : (has_src ? (has_async ? 2u : (has_defer ? 1u : 0u)) : 0u);
-                        node->script_started = true; // nor does a clone of it run
-                        if (node->has_attr("nomodule") && !is_mod) {
-                            _executed_scripts.insert(node->id);
-                        } else if (has_src) {
-                            std::string_view raw_src = trim_view(node->attr("src"));
-                            if (raw_src.empty()) {
-                                _executed_scripts.insert(node->id);
-                            } else if (ascii_istarts_with(raw_src, "blob:")) {
-                                _executed_scripts.insert(node->id);
-                                if (_csp.active() && !_csp.allows("script-src-elem", raw_src, _current_url.origin(), _js.element_nonce(*node), node->parser_inserted)) {
-                                    log_console(std::string("[security] Blocked blob script by CSP script-src: ") + std::string(raw_src));
-                                    slots.push_back({node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
-                                } else {
-                                    std::string bcode;
-                                    if (_js.resolve_blob_url(raw_src, bcode)) {
-                                        if (!trim_view(bcode).empty()) {
-                                            slots.push_back({node->id, true, is_mod, phase, false, std::move(bcode), std::string(raw_src)});
-                                        }
-                                    } else {
-                                        slots.push_back({node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
-                                    }
-                                }
-                            } else {
-                                Url su = Url::resolve(base_url(), raw_src);
-                                if (_csp.upgrade_insecure_requests() && su.valid && su.scheme == "http") {
-                                    su.scheme = "https";
-                                    if (su.port == 80) su.port = 0;
-                                }
-                                const std::string su_str = su.valid ? su.str() : std::string{};
-                                const bool csp_blocked = _csp.active() && su.valid &&
-                                                         !_csp.allows("script-src-elem", su_str, _current_url.origin(), _js.element_nonce(*node), node->parser_inserted);
-                                if (!is_url_allowed_from(_current_url, su) || !is_pna_allowed(_current_url, su) ||
-                                    is_tracker_host(su.host) || csp_blocked) {
-                                    if (csp_blocked) {
-                                        log_console(std::string("[security] Blocked external script by CSP script-src: ") + su_str);
-                                    }
-                                    _executed_scripts.insert(node->id);
-                                    slots.push_back({node->id, false, is_mod, phase, true, {}, {}});
-                                } else if (ext_count >= kExtFetchBatchSize) {
-                                    hit_batch_limit = true;
-                                    node->script_started = false;
-                                    return false;
-                                } else {
-                                    _executed_scripts.insert(node->id);
-                                    std::string ustr = su_str;
-                                    HttpRequest sreq = page_request(su, RequestDestination::Script,
-                                                                    is_mod ? RequestMode::Cors : RequestMode::NoCors);
-                                    sreq.policy.csp.nonce = _js.element_nonce(*node);
-                                    sreq.policy.csp.parser_inserted = node->parser_inserted;
-                                    apply_crossorigin(sreq.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
-                                    // HTML5 §4.12.1.1 Module Map: deduplicate module script URLs
-                                    if (!is_mod || _seen_module_urls.insert(ustr).second) {
-                                        ++_total_ext_scripts;
-                                        if (phase == 2u && !_headless &&
-                                            (su.scheme == "http" || su.scheme == "https")) {
-                                            // Non-blocking <script async> in interactive mode:
-                                            // fetch asynchronously and execute upon arrival in drain_async_fetches()!
-                                            uint64_t fid = _http.fetch_async_shared(sreq, 6);
-                                            _pending_async_scripts[fid] = PendingScriptFetch{node->id, is_mod, std::move(ustr)};
-                                        } else {
-                                            slots.push_back({node->id, false, is_mod, phase, false, ustr, ustr});
-                                            if (phase == 0u) phase0_reqs.push_back(std::move(sreq));
-                                            else if (phase == 1u) phase1_reqs.push_back(std::move(sreq));
-                                            else phase2_reqs.push_back(std::move(sreq));
-                                            ++ext_count;
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            _executed_scripts.insert(node->id);
-                            std::string code = node->text_content();
-                            if (!trim_view(code).empty()) {
-                                if (_csp.active() && !_csp.allows_inline("script-src-elem", _current_url.origin(), _js.element_nonce(*node), code)) {
-                                    log_console("[security] Blocked inline <script> by CSP script-src");
-                                } else {
-                                    slots.push_back({node->id, true, is_mod, phase, false, std::move(code), _current_url.str()});
-                                }
-                            }
-                        }
-                    }
                 }
             }
             return true;
         });
+        const auto scripts = std::exchange(_doc->inserted_scripts, {});
+        for (size_t si = 0; si < scripts.size(); ++si) {
+            const auto& s = scripts[si];
+            Node* node = s.node;
+            if (!node || node->owner_doc != _doc.get()) continue; // HTML: not in another document
+            const bool is_mod = s.is_module, has_src = s.has_src;
+            const bool has_async = node->has_attr("async");
+            const bool has_defer = node->has_attr("defer");
+            // HTML5 §4.12.1.1: parser-blocking classic scripts run first (phase 0)
+            // in document order, followed by defer & non-async module scripts (phase 1),
+            // and non-blocking async external scripts (phase 2).
+            const uint8_t phase = is_mod
+                ? (has_async ? 2u : 1u)
+                : (has_src ? (has_async ? 2u : (has_defer ? 1u : 0u)) : 0u);
+            if (has_src) {
+                std::string_view raw_src = trim_view(s.src);
+                if (raw_src.empty()) {
+                    slots.push_back({node->id, false, is_mod, phase, true, {}, {}});
+                } else if (ascii_istarts_with(raw_src, "blob:")) {
+                    if (_csp.active() && !_csp.allows("script-src-elem", raw_src, _current_url.origin(), _js.element_nonce(*node), node->parser_inserted)) {
+                        log_console(std::string("[security] Blocked blob script by CSP script-src: ") + std::string(raw_src));
+                        slots.push_back({node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
+                    } else {
+                        std::string bcode;
+                        if (_js.resolve_blob_url(raw_src, bcode)) {
+                            if (!trim_view(bcode).empty()) {
+                                slots.push_back({node->id, true, is_mod, phase, false, std::move(bcode), std::string(raw_src)});
+                            }
+                        } else {
+                            slots.push_back({node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
+                        }
+                    }
+                } else {
+                    Url su = Url::resolve(base_url(), raw_src);
+                    if (_csp.upgrade_insecure_requests() && su.valid && su.scheme == "http") {
+                        su.scheme = "https";
+                        if (su.port == 80) su.port = 0;
+                    }
+                    const std::string su_str = su.valid ? su.str() : std::string{};
+                    const bool csp_blocked = _csp.active() && su.valid &&
+                                             !_csp.allows("script-src-elem", su_str, _current_url.origin(), _js.element_nonce(*node), node->parser_inserted);
+                    if (!is_url_allowed_from(_current_url, su) || !is_pna_allowed(_current_url, su) ||
+                        is_tracker_host(su.host) || csp_blocked) {
+                        if (csp_blocked) {
+                            log_console(std::string("[security] Blocked external script by CSP script-src: ") + su_str);
+                        }
+                        slots.push_back({node->id, false, is_mod, phase, true, {}, {}});
+                    } else if (ext_count >= kExtFetchBatchSize) {
+                        hit_batch_limit = true; // the rest waits for the next round
+                        _doc->inserted_scripts.insert(_doc->inserted_scripts.begin(), scripts.begin() + static_cast<std::ptrdiff_t>(si), scripts.end());
+                        break;
+                    } else {
+                        std::string ustr = su_str;
+                        HttpRequest sreq = page_request(su, RequestDestination::Script,
+                                                        is_mod ? RequestMode::Cors : RequestMode::NoCors);
+                        sreq.policy.csp.nonce = _js.element_nonce(*node);
+                        sreq.policy.csp.parser_inserted = node->parser_inserted;
+                        apply_crossorigin(sreq.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
+                        // HTML5 §4.12.1.1 Module Map: deduplicate module script URLs
+                        if (!is_mod || _seen_module_urls.insert(ustr).second) {
+                            ++_total_ext_scripts;
+                            if (phase == 2u && !_headless &&
+                                (su.scheme == "http" || su.scheme == "https")) {
+                                // Non-blocking <script async> in interactive mode:
+                                // fetch asynchronously and execute upon arrival in drain_async_fetches()!
+                                uint64_t fid = _http.fetch_async_shared(sreq, 6);
+                                _pending_async_scripts[fid] = PendingScriptFetch{node->id, is_mod, std::move(ustr)};
+                            } else {
+                                slots.push_back({node->id, false, is_mod, phase, false, ustr, ustr});
+                                if (phase == 0u) phase0_reqs.push_back(std::move(sreq));
+                                else if (phase == 1u) phase1_reqs.push_back(std::move(sreq));
+                                else phase2_reqs.push_back(std::move(sreq));
+                                ++ext_count;
+                            }
+                        }
+                    }
+                }
+            } else {
+                std::string code = node->text_content();
+                if (!trim_view(code).empty()) {
+                    if (_csp.active() && !_csp.allows_inline("script-src-elem", _current_url.origin(), _js.element_nonce(*node), code)) {
+                        log_console("[security] Blocked inline <script> by CSP script-src");
+                    } else {
+                        slots.push_back({node->id, true, is_mod, phase, false, std::move(code), _current_url.str()});
+                    }
+                }
+            }
+        }
 
         if (!onload_links.empty()) {
             if (sync_stylesheets() && _doc) _doc->mark_dirty();
@@ -4737,7 +4696,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         } else if (_headless || _doc->resources_dirty || _doc->dirty_layout || _doc->dirty_style) {
             load_iframes(true);
         }
-        if (_headless || _doc->dirty_layout || _doc->dirty_style) {
+        if (_headless || _doc->dirty_layout || _doc->dirty_style || !_doc->inserted_scripts.empty()) {
             run_scripts(_doc->root.get());
         }
         if (!_iframes.empty()) {
@@ -5698,15 +5657,10 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
 size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote) {
     if (!_doc || !_js.available()) return 0;
     const int64_t per_iframe_start = mono_ms();
-    auto iframe_script_phase = [](const Node* sc) -> uint8_t {
-        const bool is_mod = ascii_ieq(trim_view(sc->attr("type")), "module");
-        const bool has_src = sc->has_attr("src");
-        const bool has_async = sc->has_attr("async");
-        const bool has_defer = sc->has_attr("defer");
-        if (is_mod) return has_async ? 2u : 1u;
-        if (has_src && has_async) return 2u;
-        if (has_src && has_defer) return 1u;
-        return 0u;
+    const auto phase = [](const Document::InsertedScript& s) { // as in run_scripts()
+        const bool async = s.node && s.node->has_attr("async"), defer = s.node && s.node->has_attr("defer");
+        if (s.is_module) return async ? 2 : 1;
+        return !s.has_src ? 0 : async ? 2 : defer ? 1 : 0;
     };
 
     size_t total_ran = 0;
@@ -5722,40 +5676,27 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
         if (sit0 == _iframes.end()) break;
         const Url iframe_base_url = sit0->second.base_url.valid ? sit0->second.base_url : sit0->second.url;
 
-        std::vector<Node*> scripts;
-        walk_nodes(cur_n->iframe_doc->root.get(), false, [&](Node* sn) {
-            if (sn->is_element() && (sn->tag == "noscript" || sn->tag == "template")) return false;
-            if (sn->is_element() && sn->tag == "script") {
-                const std::string_view type = sn->attr("type");
-                if (!sn->script_started && !sit0->second.executed_scripts.count(sn->id) && (ascii_ieq(trim_view(type), "module") || is_js_mime_type(type)))
-                    scripts.push_back(sn);
-            }
-            return true;
-        });
+        const std::shared_ptr<Document> doc = cur_n->iframe_doc;
+        auto scripts = std::exchange(doc->inserted_scripts, {});
         if (scripts.empty()) break;
 
         // HTML5 §4.12.1.1: classic scripts first, then defer/module, then async
-        std::stable_sort(scripts.begin(), scripts.end(), [&](const Node* a, const Node* b) {
-            return iframe_script_phase(a) < iframe_script_phase(b);
-        });
+        std::stable_sort(scripts.begin(), scripts.end(), [&](const auto& a, const auto& b) { return phase(a) < phase(b); });
 
         // Batch-fetch all non-tracker external scripts in parallel
         std::vector<HttpRequest> sc_reqs;
         const uint32_t client_id = _js.responsible_document_id(*cur_n->iframe_doc);
         const Url client = client_url(client_id);
-        std::vector<uint32_t> script_ids;
         std::unordered_map<uint32_t, std::string> script_urls; // as requested
-        script_ids.reserve(scripts.size());
-        for (Node* sc : scripts) {
-            script_ids.push_back(sc->id);
-            if (sc->has_attr("nomodule") || !sc->has_attr("src")) continue;
-            std::string_view raw_src = trim_view(sc->attr("src"));
+        for (const auto& s : scripts) {
+            const Node* sc = s.node;
+            if (!sc || !s.has_src) continue;
+            std::string_view raw_src = trim_view(s.src);
             if (raw_src.empty() || ascii_istarts_with(raw_src, "blob:")) continue;
             Url su = Url::resolve(iframe_base_url, raw_src);
             if (!allow_remote && (su.scheme == "http" || su.scheme == "https")) continue;
             if (is_url_allowed_from(client, su) && !is_tracker_host(su.host) && sc_reqs.size() < 64) {
-                const bool is_module = ascii_ieq(trim_view(sc->attr("type")), "module");
-                HttpRequest req = page_request(su, RequestDestination::Script, is_module ? RequestMode::Cors : RequestMode::NoCors, client,
+                HttpRequest req = page_request(su, RequestDestination::Script, s.is_module ? RequestMode::Cors : RequestMode::NoCors, client,
                                                client_referrer_policy(client_id));
                 if (sit0->second.page_csp && !csp_admits(req, *sc)) continue;
                 script_urls[sc->id] = req.url.str();
@@ -5767,7 +5708,9 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             ? FetchedMap{} : fetch_resources(sc_reqs, 8);
 
         size_t ran_in_round = 0;
-        for (uint32_t sc_id : script_ids) {
+        size_t taken = 0;
+        for (; taken < scripts.size(); ++taken) {
+            const auto& s = scripts[taken];
             const int64_t now = mono_ms();
             if ((now - per_iframe_start) >= kPerIframeScriptBudgetMs ||
                 (deadline_ms > 0 && now >= deadline_ms)) {
@@ -5779,26 +5722,17 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (!rn || !rn->iframe_doc || !rn->iframe_doc->root) break;
             auto sit = _iframes.find(iframe_nid);
             if (sit == _iframes.end()) break;
-            Node* sc = rn->iframe_doc->find_by_node_id(sc_id);
-            if (!sc || !sc->is_element() || sc->tag != "script" || !sc->connected) continue;
-            if (sc->script_started || sit->second.executed_scripts.count(sc_id)) continue;
-            std::string_view type = sc->attr("type");
-            const bool is_module = ascii_ieq(trim_view(type), "module");
-            if (!is_module && !is_js_mime_type(type)) {
-                continue;
-            }
-            const bool has_src = sc->has_attr("src");
-            if (!has_src && sc->text_content().empty()) continue;
-            sit->second.executed_scripts.insert(sc_id);
-            sc->script_started = true;
-            if (sc->has_attr("nomodule") && !is_module) continue;
+            Node* sc = s.node;
+            if (!sc || rn->iframe_doc != doc || sc->owner_doc != doc.get()) continue; // HTML: not in another document
+            const uint32_t sc_id = sc->id;
+            const bool is_module = s.is_module, has_src = s.has_src;
             std::string code;
             Url sc_url = iframe_base_url;
             bool fetch_failed = false;
             if (has_src) {
-                std::string_view raw_src = trim_view(sc->attr("src"));
+                std::string_view raw_src = trim_view(s.src);
                 if (raw_src.empty()) {
-                    continue;
+                    fetch_failed = true;
                 } else if (ascii_istarts_with(raw_src, "blob:")) {
                     if (sit->second.page_csp && _csp.active() && !_csp.allows("script-src-elem", raw_src, _current_url.origin(), _js.element_nonce(*sc), sc->parser_inserted)) fetch_failed = true;
                     else if (!_js.resolve_blob_url(raw_src, code)) fetch_failed = true;
@@ -5848,6 +5782,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
                 if (sc2) _js.dispatch_event(sc2, "load");
             }
         }
+        doc->inserted_scripts.insert(doc->inserted_scripts.begin(), scripts.begin() + static_cast<std::ptrdiff_t>(taken), scripts.end()); // no time for these
         total_ran += ran_in_round;
         if (ran_in_round == 0) break;
     }

@@ -2655,6 +2655,23 @@ void test_closed_shadow_root() {
     for (const char* line : {"closed ,,0", "open true,true,true,true", "set true", "inner 2", "host class"}) CHECK(line_in(got, line));
 }
 
+// A script that is taken out again in the task that put it in loads and runs all the same
+void test_script_removed_at_once() {
+    TestServer srv([](const std::string& req) {
+        if (req.compare(0, 9, "GET /page") == 0)
+            return html("<body><script>const add = (src, async) => { const s = document.createElement('script'); s.async = async; s.src = src; s.onload = () => console.log('load ' + src); s.onerror = () => console.log('error ' + src); document.body.append(s); s.remove(); };"
+                        "add('/first', true); onload = () => setTimeout(() => { add('/one', true); add('/two', false); add('/none', true); }, 20);</script>");
+        if (req.compare(0, 9, "GET /none") == 0) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        const std::string js = "console.log('ran " + req.substr(4, req.find(' ', 4) - 4) + "');";
+        return "HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: " + std::to_string(js.size()) + "\r\n\r\n" + js;
+    });
+    Browser b(800, 600, false);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    std::string got = console_until(b, "\nload /one\n") + console_until(b, "\nload /two\n") + console_until(b, "\nerror /none\n");
+    for (const char* line : {"ran /first", "load /first", "ran /one", "load /one", "ran /two", "load /two", "error /none"}) CHECK(line_in(got, line));
+}
+
 // The address of a collected wrapper may go to any new object: that one must not stand for the node
 void test_node_identity_after_gc() {
     TestServer srv([](const std::string&) {
@@ -3506,6 +3523,7 @@ void run_net_tests() {
     test_expando_survives_gc();
     test_frame_requests();
     test_node_identity_after_gc();
+    test_script_removed_at_once();
     test_closed_shadow_root();
     test_media_src();
     test_page_requests();
