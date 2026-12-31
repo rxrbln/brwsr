@@ -117,7 +117,7 @@ struct SvgStyle {
     Color fill = Color::black();
     const Node* fill_grad = nullptr;
     bool  has_fill = true;
-    bool  fill_is_current = true;
+    bool  fill_is_current = false;
     float fill_opacity = 1.0f;
     bool  evenodd = false;
     Color stroke = Color::clear();
@@ -1617,7 +1617,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
 
 } // namespace
 
-bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color current_color,
+bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
                         Image& out, FontEngine* fonts) {
     if (!svg_node || !svg_node->is_element()) return false;
 
@@ -1695,10 +1695,10 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color 
     ctx.index_tree(svg_node, true);
 
     SvgStyle root_st;
-    root_st.current_color = current_color;
-    root_st.fill = current_color;
-    root_st.has_fill = true;
-    root_st.fill_is_current = true;
+    root_st.current_color = colors.current;
+    root_st.fill = colors.fill_is_current ? colors.current : colors.fill;
+    root_st.has_fill = !root_st.fill.transparent();
+    root_st.fill_is_current = colors.fill_is_current;
     render_svg_rec(svg_node, root_xf, root_st, ctx, out.rgba.data(), w, h);
     return true;
 }
@@ -1709,7 +1709,7 @@ bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color curr
     if (!doc) return false;
     auto svgs = doc->get_elements_by_tag("svg");
     if (svgs.empty()) return false;
-    return rasterize_svg_node(svgs[0], target_w, target_h, current_color, out, fonts);
+    return rasterize_svg_node(svgs[0], target_w, target_h, {.current = current_color}, out, fonts);
 }
 
 } // namespace brwsr

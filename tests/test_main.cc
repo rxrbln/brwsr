@@ -2509,7 +2509,7 @@ void test_api_gaps_brotli_color4_layer_layout_svg_streams_idb() {
             </body></html>
         )HTML");
         Image img;
-        CHECK(rasterize_svg_node(doc->get_element_by_id("s"), 64, 16, Color::black(), img));
+        CHECK(rasterize_svg_node(doc->get_element_by_id("s"), 64, 16, {}, img));
         size_t left_i = (8u * 64u + 2u) * 4u;
         size_t right_i = (8u * 64u + 61u) * 4u;
         CHECK(img.rgba[left_i + 0] > 200 && img.rgba[left_i + 2] < 50);

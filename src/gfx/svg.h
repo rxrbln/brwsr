@@ -14,7 +14,7 @@
 namespace brwsr {
 
 // Rasterizes an inline <svg> DOM subtree into an RGBA8 Image at target pixel size.
-bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, Color current_color,
+bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
                         Image& out, FontEngine* fonts = nullptr);
 
 // Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).

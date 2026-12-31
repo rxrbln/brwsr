@@ -670,6 +670,45 @@ void test_svg_filter() {
     CHECK(o.is(50, 50, 127, 127, 255, 2) && o.is(75, 50, 255, 127, 127, 2));
 }
 
+void test_svg_default_fill() {
+    Page p("<style>svg{display:block} .cur{fill:currentColor} .none{fill:none}</style><div style=\"color:red\">"
+           "<svg width=300 height=20><rect width=100 height=20 /><rect x=100 width=100 height=20 fill=currentColor />"
+           "<rect x=200 width=100 height=20 fill=blue /></svg>"
+           "<svg width=300 height=20 class=cur><rect width=100 height=20 /><g color=lime><rect x=100 width=100 height=20 /></g>"
+           "<rect x=200 width=100 height=20 fill=blue /></svg>"
+           "<svg width=300 height=20 class=none><rect width=100 height=20 /><rect x=100 width=100 height=20 stroke=currentColor stroke-width=10 /></svg>"
+           "<svg width=300 height=20 style=\"fill:blue\"><rect width=100 height=20 /><rect x=100 width=100 height=20 fill=currentColor /></svg></div>");
+    CHECK(p.is(50, 10, 0, 0, 0) && p.is(150, 10, 255, 0, 0) && p.is(250, 10, 0, 0, 255));
+    CHECK(p.is(50, 30, 255, 0, 0) && p.is(150, 30, 0, 255, 0) && p.is(250, 30, 0, 0, 255));
+    CHECK(p.is(50, 50, 255, 255, 255) && p.is(102, 50, 255, 0, 0));
+    CHECK(p.is(50, 70, 0, 0, 255) && p.is(150, 70, 255, 0, 0)); // currentColor is the colour, not the fill
+}
+
+// A script changes what the shapes of a page that is already shown are filled with.
+void test_svg_fill_change() {
+    Page p("<style>svg{display:block} .cur{fill:currentColor} .lime{fill:lime}</style>"
+           "<svg id=s width=100 height=20><style>.hot{fill:red}</style><path id=p d=\"M0 0H50V20H0z\"/><rect x=50 width=50 height=20 /></svg>");
+    if (!p.b.js_engine().available()) return;
+    auto after = [&p](const char* code) {
+        p.b.js_engine().eval(code);
+        p.b.tick_frame(false);
+        p.b.render_software();
+    };
+    CHECK(p.is(25, 10, 0, 0, 0) && p.is(75, 10, 0, 0, 0));
+    after("p.setAttribute('class', 'hot')");
+    CHECK(p.is(25, 10, 255, 0, 0) && p.is(75, 10, 0, 0, 0));
+    after("p.removeAttribute('class')");
+    CHECK(p.is(25, 10, 0, 0, 0));
+    after("s.setAttribute('class', 'lime')");
+    CHECK(p.is(25, 10, 0, 255, 0) && p.is(75, 10, 0, 255, 0));
+    after("s.setAttribute('class', 'cur'); s.style.color = 'blue'");
+    CHECK(p.is(25, 10, 0, 0, 255));
+    after("s.style.color = 'red'");
+    CHECK(p.is(25, 10, 255, 0, 0));
+    after("s.removeAttribute('class')");
+    CHECK(p.is(25, 10, 0, 0, 0));
+}
+
 void test_canvas_size() {
     Page p(R"HTML(<canvas id=w width=2560 height=20 style="display:block"></canvas>
         <canvas id=h width=10 height=5000 style="display:block"></canvas><script>
@@ -1758,6 +1797,8 @@ void run_gfx_tests() {
     test_svg_pattern();
     test_svg_marker();
     test_svg_filter();
+    test_svg_default_fill();
+    test_svg_fill_change();
     test_canvas_size();
     {
         Browser probe(64, 64, true);

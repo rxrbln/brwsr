@@ -1340,7 +1340,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         break;
     case PropId::BackgroundColor: reset(&S::background); break;
     case PropId::Color: inherit(&S::color); break;
-    case PropId::Fill: inherit(&S::svg_fill); break;
+    case PropId::Fill: inherit(&S::svg_fill, &S::svg_fill_current); break;
     case PropId::AnimationName: reset(&S::animation_name); break;
     case PropId::AnimationDuration: reset(&S::animation_duration); break;
     case PropId::AnimationDelay: reset(&S::animation_delay); break;
@@ -3251,8 +3251,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::Fill: {
         Color c;
-        if (ascii_ieq(val, "currentColor")) st.svg_fill = Color::clear();
-        else if (parse_color_or_current(val, st.color, c)) st.svg_fill = c;
+        const bool current = ascii_ieq(val, "currentColor"), none = ascii_ieq(val, "none");
+        if (!current && !none && !parse_color_or_current(val, st.color, c)) break;
+        st.svg_fill = none ? Color::clear() : c;
+        st.svg_fill_current = current;
         break;
     }
     case PropId::AnimationName:
@@ -4433,6 +4435,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     if (parent) {
         st.color = parent->color;
         st.svg_fill = parent->svg_fill;
+        st.svg_fill_current = parent->svg_fill_current;
         st.font_size = parent->font_size;
         st.font_weight = parent->font_weight;
         st.font_italic = parent->font_italic;
@@ -5542,6 +5545,7 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.custom_props = from.custom_props;
     to.color = from.color;
     to.svg_fill = from.svg_fill;
+    to.svg_fill_current = from.svg_fill_current;
     to.underline = from.underline;
     to.line_through = from.line_through;
     to.opacity = from.opacity;

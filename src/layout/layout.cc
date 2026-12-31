@@ -134,10 +134,8 @@ struct SvgCacheKey {
     uint64_t content_hash;
     int w;
     int h;
-    uint32_t rgba;
-    bool operator==(const SvgCacheKey& o) const {
-        return content_hash == o.content_hash && w == o.w && h == o.h && rgba == o.rgba;
-    }
+    SvgColors colors;
+    bool operator==(const SvgCacheKey& o) const = default;
 };
 
 struct SvgCacheKeyHash {
@@ -145,7 +143,11 @@ struct SvgCacheKeyHash {
         uint64_t h = k.content_hash;
         h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.w)) * 2654435761ull;
         h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.h)) * 40503ull;
-        h ^= static_cast<uint64_t>(k.rgba) * 11400714819323198485ull;
+        auto rgba = [](Color c) {
+            return (static_cast<uint32_t>(c.r) << 24) | (static_cast<uint32_t>(c.g) << 16) | (static_cast<uint32_t>(c.b) << 8) | c.a;
+        };
+        h ^= ((static_cast<uint64_t>(rgba(k.colors.current)) << 32) | rgba(k.colors.fill)) * 11400714819323198485ull;
+        h += k.colors.fill_is_current;
         return static_cast<size_t>(h ^ (h >> 32));
     }
 };
@@ -215,14 +217,10 @@ size_t svg_cache_byte_budget() {
     }
 }
 
-std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, Color svg_col) {
+std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, const SvgColors& colors) {
     uint64_t chash = 14695981039346656037ull;
     hash_svg(node, chash);
-    const uint32_t rgba = (static_cast<uint32_t>(svg_col.r) << 24) |
-                          (static_cast<uint32_t>(svg_col.g) << 16) |
-                          (static_cast<uint32_t>(svg_col.b) << 8) |
-                          static_cast<uint32_t>(svg_col.a);
-    const SvgCacheKey key{chash, tw, th, rgba};
+    const SvgCacheKey key{chash, tw, th, colors};
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(g_svg_cache_mu);
 #endif
@@ -236,14 +234,10 @@ std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, Color
     return nullptr;
 }
 
-std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, Color svg_col, FontEngine* fonts) {
+std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, const SvgColors& colors, FontEngine* fonts) {
     uint64_t chash = 14695981039346656037ull;
     hash_svg(node, chash);
-    const uint32_t rgba = (static_cast<uint32_t>(svg_col.r) << 24) |
-                          (static_cast<uint32_t>(svg_col.g) << 16) |
-                          (static_cast<uint32_t>(svg_col.b) << 8) |
-                          static_cast<uint32_t>(svg_col.a);
-    const SvgCacheKey key{chash, tw, th, rgba};
+    const SvgCacheKey key{chash, tw, th, colors};
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(g_svg_cache_mu);
@@ -257,7 +251,7 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, Co
         }
     }
     auto svg_img = std::make_shared<Image>();
-    if (!rasterize_svg_node(node, tw, th, svg_col, *svg_img, fonts)) return nullptr;
+    if (!rasterize_svg_node(node, tw, th, colors, *svg_img, fonts)) return nullptr;
     const size_t px_bytes = std::max(
         svg_img->rgba.size(),
         static_cast<size_t>(std::max(0, svg_img->width)) * static_cast<size_t>(std::max(0, svg_img->height)) * 4u);
@@ -4993,7 +4987,7 @@ bool materialize_deferred_svg(Image& img, FontEngine* fonts) {
         img.has_deferred_svg.store(false, std::memory_order_release);
         return img.valid_unlocked();
     }
-    auto rastered = rasterize_svg_cached(spec->node.get(), spec->target_w, spec->target_h, spec->current_color, fonts);
+    auto rastered = rasterize_svg_cached(spec->node.get(), spec->target_w, spec->target_h, spec->colors, fonts);
     if (!rastered || !rastered->valid()) return false;
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(img.pixels_mu);
@@ -5081,15 +5075,15 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {
                 const int tw = std::clamp(static_cast<int>(std::round(b.content_box.w)), 1, 1024);
                 const int th = std::clamp(static_cast<int>(std::round(b.content_box.h)), 1, 1024);
-                const Color svg_col = b.style.svg_fill.transparent() ? b.style.color : b.style.svg_fill;
-                if (auto cached = lookup_svg_cached(b.node, tw, th, svg_col)) {
+                const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current};
+                if (auto cached = lookup_svg_cached(b.node, tw, th, colors)) {
                     b.image = std::move(cached);
                 } else {
                     const bool near_fold = (b.border_box.y < viewport_h * 1.5f) ||
                                            (b.style.position == Position::Fixed) ||
                                            b.is_sticky;
                     if (near_fold) {
-                        b.image = rasterize_svg_cached(b.node, tw, th, svg_col, &fonts);
+                        b.image = rasterize_svg_cached(b.node, tw, th, colors, &fonts);
                     } else if (auto cloned = clone_svg_subtree_detached(b.node)) {
                         auto stub = std::make_shared<Image>();
                         stub->width = tw;
@@ -5098,7 +5092,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                         spec->node = std::move(cloned);
                         spec->target_w = tw;
                         spec->target_h = th;
-                        spec->current_color = svg_col;
+                        spec->colors = colors;
                         stub->deferred_svg = std::move(spec);
                         stub->has_deferred_svg.store(true, std::memory_order_release);
                         b.image = std::move(stub);

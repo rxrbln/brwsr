@@ -589,7 +589,8 @@ struct ComputedStyle {
     Length      bg_pos_x = Length::pct(0.0f);
     Length      bg_pos_y = Length::pct(0.0f);
     Color       color = Color::rgb(17, 24, 39);
-    Color       svg_fill = Color::clear(); // CSS `fill` for SVG (clear = use color/currentColor)
+    Color       svg_fill = Color::black(); // CSS `fill` for SVG, clear for `none`
+    bool        svg_fill_current = false;  // fill: currentColor
     float       opacity = 1.0f;
     BoxShadow   shadow;
 

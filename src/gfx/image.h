@@ -27,11 +27,19 @@ struct Node;
 void retire_image_id(uint64_t image_id);
 void drain_retired_image_ids(std::vector<uint64_t>& out);
 
+// What an <svg> element gets from the style of the page.
+struct SvgColors {
+    Color current = Color::black();
+    Color fill = Color::black(); // clear for `none`
+    bool  fill_is_current = false;
+    bool  operator==(const SvgColors&) const = default;
+};
+
 struct DeferredSvgSpec {
     std::shared_ptr<const Node> node; // deep-cloned detached <svg> subtree (owner_doc == nullptr)
     int         target_w = 0;
     int         target_h = 0;
-    Color       current_color{};
+    SvgColors   colors;
 };
 
 struct ImageFrame {
