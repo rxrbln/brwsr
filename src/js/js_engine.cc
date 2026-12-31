@@ -8352,7 +8352,10 @@ R"JS(
   // [PutForwards=href]: assigning an address opens it
   const _locationAccessor = { get() { return locationObj; }, set(v) { locationObj.href = v; }, enumerable: true, configurable: false };
   Object.defineProperty(G, 'location', _locationAccessor);
-  G.origin = locationObj.origin;
+  {
+    const own = _H.__brwsr_origin_key(); // not that of the address: a sandboxed frame has none
+    G.origin = own.startsWith('http') ? own : 'null';
+  }
 
   // window.postMessage() of the document that runs. receiver() returns [window, its origin, the sender as that window
   // sees it] for the document that is shown now, or null: a message never reaches the next document of a frame

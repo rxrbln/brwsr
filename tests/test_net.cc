@@ -1780,7 +1780,7 @@ void test_sandboxed_frame_navigation() {
     std::string page_url;
     TestServer srv([&](const std::string& req) {
         const std::string path = req.substr(4, req.find(' ', 4) - 4);
-        const std::string hello = "<script>parent.postMessage('at ' + location.pathname + location.search + ' ' + location.origin, '*');";
+        const std::string hello = "<script>parent.postMessage('at ' + location.pathname + location.search + ' ' + self.origin + (location.origin === new URL(location.href).origin ? '' : ' bad'), '*');";
         const auto steps = [&](const std::string& code) { return html(hello + "const p = location.pathname; " + code + "</script>"); };
         if (path == "/page")
             return html("<script>const seen = []; onmessage = e => { seen.push(e.data); console.log(e.data); if (e.data.startsWith('at /last'))"
