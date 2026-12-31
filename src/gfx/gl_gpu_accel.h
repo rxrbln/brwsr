@@ -38,30 +38,6 @@ struct GpuGlyphQuad {
     Color color = Color::black();
 };
 
-enum class GpuYuvFormat : uint8_t {
-    I420 = 0, // 3 planar 8-bit buffers: Y (W x H), U (W/2 x H/2), V (W/2 x H/2)
-    Nv12 = 1, // 2 planes: Y (W x H) + interleaved UV (W/2 x H/2, 2 bytes/sample)
-};
-
-enum class GpuYuvMatrix : uint8_t {
-    Bt601 = 0,
-    Bt709 = 1,
-};
-
-struct GpuYuvFrame {
-    const uint8_t* y_plane = nullptr;
-    const uint8_t* u_plane = nullptr; // U plane for I420, interleaved UV plane for NV12
-    const uint8_t* v_plane = nullptr; // V plane for I420 (unused for NV12)
-    int            y_stride = 0;      // bytes per row (0 = tightly packed)
-    int            u_stride = 0;      // bytes per row (0 = tightly packed)
-    int            v_stride = 0;      // bytes per row (0 = tightly packed)
-    int            width = 0;
-    int            height = 0;
-    GpuYuvFormat   format = GpuYuvFormat::I420;
-    GpuYuvMatrix   matrix = GpuYuvMatrix::Bt709;
-    bool           full_range = false;
-};
-
 // Parameters for zero-readback GPU compositing of an existing GL_TEXTURE_2D
 // (e.g., WebGL FBO color attachment, hardware 2D canvas, or tile texture).
 struct GpuTextureQuadParams {
@@ -82,15 +58,6 @@ struct GpuTextureQuadParams {
         0.0f, 0.0f, 1.0f, 0.0f,
         0.0f, 0.0f, 0.0f, 1.0f,
     };
-
-    // Populates transform[16] from DisplayList's 2D affine [a, b, c, d, tx, ty].
-    void set_affine_2d(const float m[6]) {
-        has_transform = true;
-        transform[0] = m[0]; transform[1] = m[1]; transform[2]  = 0.0f; transform[3]  = 0.0f;
-        transform[4] = m[2]; transform[5] = m[3]; transform[6]  = 0.0f; transform[7]  = 0.0f;
-        transform[8] = 0.0f; transform[9] = 0.0f; transform[10] = 1.0f; transform[11] = 0.0f;
-        transform[12] = m[4]; transform[13] = m[5]; transform[14] = 0.0f; transform[15] = 1.0f;
-    }
 };
 
 // Self-contained OpenGL 3.3+ 2D GPU acceleration backend.
@@ -121,7 +88,6 @@ public:
     void set_transform_2d(const float m[6]);
     void clear_transform();
     void set_scissor(const Rect& clip_rect);
-    void clear_scissor();
     void invalidate_tex0();
     void flush();
     void end_frame();
@@ -136,11 +102,8 @@ public:
 
     // 3. GPU SDF 2D Primitives (analytic fwidth AA, 4 independent corner radii)
     bool draw_sdf_rect(Rect r, Color fill, CornerRadii radii, float opacity = 1.0f);
-    bool draw_sdf_rect(Rect r, Color fill, float uniform_radius, float opacity = 1.0f);
     bool draw_sdf_border(Rect r, float bt, float br, float bb, float bl,
                          Color ct, Color cr, Color cb, Color cl,
-                         CornerRadii radii, float opacity = 1.0f);
-    bool draw_sdf_border(Rect r, float width, Color color,
                          CornerRadii radii, float opacity = 1.0f);
     bool draw_sdf_shadow(Rect box, Color color, float blur_radius, float spread,
                          CornerRadii radii, bool inset = false, float opacity = 1.0f,
@@ -148,25 +111,8 @@ public:
 
     // 4. GPU Analytical Gradients (up to 16 stops, repeating, optional SDF rounded clip)
     bool draw_gradient(Rect r, const GpuGradientParams& params);
-    bool draw_linear_gradient(Rect r, float x0, float y0, float x1, float y1,
-                              const GpuGradientStop* stops, int stop_count,
-                              bool repeating = false, CornerRadii radii = {},
-                              float opacity = 1.0f);
-    bool draw_radial_gradient(Rect r, float cx, float cy, float rx, float ry,
-                              const GpuGradientStop* stops, int stop_count,
-                              bool repeating = false, CornerRadii radii = {},
-                              float opacity = 1.0f);
-    bool draw_conic_gradient(Rect r, float cx, float cy, float start_angle_rad,
-                             const GpuGradientStop* stops, int stop_count,
-                             bool repeating = false, CornerRadii radii = {},
-                             float opacity = 1.0f);
 
-    // 5. GPU CSS Filter & Two-Pass Separable Gaussian Blur / backdrop-filter: blur()
-    bool draw_filtered_texture(uint32_t tex_id, Rect r, const CssFilterParams& filter,
-                               float u0 = 0.0f, float v0 = 0.0f,
-                               float u1 = 1.0f, float v1 = 1.0f,
-                               CornerRadii radii = {}, bool flip_y = false);
-
+    // 5. backdrop-filter: blur()
     // Blurs what is in the framebuffer under `r`, given in window pixels, as far as `clip` shows it.
     bool draw_backdrop_blur(Rect r, const Rect& clip, float sigma, CornerRadii radii, float opacity);
 
@@ -176,15 +122,7 @@ public:
     // Draws a premultiplied texture with a CSS blend mode against what is in the framebuffer.
     bool draw_blended_quad(uint32_t tex_id, Rect r, float opacity, BlendMode mode);
 
-    // 7. GPU Planar YUV420p (I420) / NV12 -> RGB Video Compositor
-    bool upload_yuv420_frame(uint64_t video_key, const GpuYuvFrame& frame);
-    bool draw_yuv420_video(uint64_t video_key, Rect r, CornerRadii radii = {},
-                           float opacity = 1.0f,
-                           float u0 = 0.0f, float v0 = 0.0f,
-                           float u1 = 1.0f, float v1 = 1.0f);
-    void release_yuv_video(uint64_t video_key);
-
-    // 8. GPU Glyph Atlas Text Shader (batched streaming VBO pass)
+    // 7. GPU Glyph Atlas Text Shader (batched streaming VBO pass)
     bool draw_glyph_quads(uint32_t atlas_tex_id, const GpuGlyphQuad* quads, size_t count,
                           bool single_channel_alpha = false, float opacity = 1.0f);
 

@@ -16,7 +16,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #if defined(BRWSR_KRNL)
@@ -223,31 +222,21 @@ constexpr GLenum kGlColorAttachment0               = 0x8CE0u;
 constexpr GLenum kGlFramebufferComplete            = 0x8CD5u;
 
 constexpr GLenum kGlTexture0                       = 0x84C0u;
-constexpr GLenum kGlTexture1                       = 0x84C1u;
-constexpr GLenum kGlTexture2                       = 0x84C2u;
 constexpr GLenum kGlActiveTexture                  = 0x84E0u;
 constexpr GLenum kGlTextureBinding2D               = 0x8069u;
 constexpr GLenum kGlClampToEdge                    = 0x812Fu;
 
-constexpr GLenum kGlRed                            = 0x1903u;
-constexpr GLenum kGlRg                             = 0x8227u;
-constexpr GLenum kGlR8                             = 0x8229u;
-constexpr GLenum kGlRg8                            = 0x822Bu;
 constexpr GLenum kGlRgba8                          = 0x8058u;
-constexpr GLenum kGlLuminance                      = 0x1909u;
-constexpr GLenum kGlLuminanceAlpha                 = 0x190Au;
 
 constexpr GLenum kGlBlendDstRgb                    = 0x80C8u;
 constexpr GLenum kGlBlendSrcRgb                    = 0x80C9u;
 constexpr GLenum kGlBlendDstAlpha                  = 0x80CAu;
 constexpr GLenum kGlBlendSrcAlpha                  = 0x80CBu;
 
-
 constexpr int   kMaxRingQuads   = 16384; // 65536 vertices, exact uint16_t index range
 constexpr int   kMaxRingVerts   = kMaxRingQuads * 4;
 constexpr int   kMaxRingIndices = kMaxRingQuads * 6;
 constexpr int   kMaxBlurTaps    = 9;     // 9 bilinear taps = 17-texel Gaussian kernel per pass
-constexpr int   kMaxYuvSlots    = 16;
 
 enum class ShaderDialect : uint8_t {
     None    = 0,
@@ -290,7 +279,6 @@ struct GlProcs {
     using FnUniform4f                = void   (APIENTRY*)(GLint, GLfloat, GLfloat, GLfloat, GLfloat);
     using FnUniform1fv               = void   (APIENTRY*)(GLint, GLsizei, const GLfloat*);
     using FnUniform4fv               = void   (APIENTRY*)(GLint, GLsizei, const GLfloat*);
-    using FnUniformMatrix3fv         = void   (APIENTRY*)(GLint, GLsizei, GLboolean, const GLfloat*);
     using FnUniformMatrix4fv         = void   (APIENTRY*)(GLint, GLsizei, GLboolean, const GLfloat*);
 
     using FnGenBuffers               = void   (APIENTRY*)(GLsizei, GLuint*);
@@ -343,7 +331,6 @@ struct GlProcs {
     FnUniform4f                Uniform4f = nullptr;
     FnUniform1fv               Uniform1fv = nullptr;
     FnUniform4fv               Uniform4fv = nullptr;
-    FnUniformMatrix3fv         UniformMatrix3fv = nullptr;
     FnUniformMatrix4fv         UniformMatrix4fv = nullptr;
 
     FnGenBuffers               GenBuffers = nullptr;
@@ -442,7 +429,6 @@ struct GlProcs {
         Uniform4f                = ::glUniform4f;
         Uniform1fv               = ::glUniform1fv;
         Uniform4fv               = ::glUniform4fv;
-        UniformMatrix3fv         = ::glUniformMatrix3fv;
         UniformMatrix4fv         = ::glUniformMatrix4fv;
 
         GenBuffers               = ::glGenBuffers;
@@ -505,7 +491,6 @@ struct GlProcs {
         load(Uniform4f,                "glUniform4f");
         load(Uniform1fv,               "glUniform1fv");
         load(Uniform4fv,               "glUniform4fv");
-        load(UniformMatrix3fv,         "glUniformMatrix3fv");
         load(UniformMatrix4fv,         "glUniformMatrix4fv");
 
         load(GenBuffers,               "glGenBuffers");
@@ -550,7 +535,7 @@ struct GlProcs {
                UseProgram && GetProgramiv && GetProgramInfoLog &&
                BindAttribLocation && GetUniformLocation &&
                Uniform1i && Uniform1f && Uniform2f && Uniform3f && Uniform4f &&
-               Uniform1fv && Uniform4fv && UniformMatrix3fv && UniformMatrix4fv &&
+               Uniform1fv && Uniform4fv && UniformMatrix4fv &&
                GenBuffers && DeleteBuffers && BindBuffer && BufferData && BufferSubData &&
                EnableVertexAttribArray && DisableVertexAttribArray && VertexAttribPointer &&
                ActiveTexture;
@@ -671,7 +656,7 @@ std::string make_batch_fs(ShaderDialect d) {
     return s;
 }
 
-// Shared Unit-Quad Vertex Shader for SDF, Gradient, Composite, Blur, YUV
+// Shared Unit-Quad Vertex Shader for SDF, Gradient, Composite, Blur
 std::string make_quad_vs(ShaderDialect d) {
     std::string s = vs_header(d);
     s += kw_vs_in(d);  s += " vec2 a_unit;\n"; // [0,1] x [0,1]
@@ -974,49 +959,6 @@ std::string make_blur_fs(ShaderDialect d) {
     return s;
 }
 
-// 6. Planar YUV420p (I420) / NV12 -> RGB Video Compositor Shader
-std::string make_yuv_fs(ShaderDialect d) {
-    std::string s = fs_header(d);
-    s += kw_fs_in(d); s += " vec2 v_uv;\n";
-    s += kw_fs_in(d); s += " vec2 v_local;\n";
-    s += kw_fs_in(d); s += " vec2 v_center;\n";
-    s += "uniform sampler2D u_tex_y;\n"
-         "uniform sampler2D u_tex_u;\n"
-         "uniform sampler2D u_tex_v;\n"
-         "uniform int   u_is_nv12;\n"    // 0=I420 (3 planes), 1=NV12 (Y + RG), 2=NV12 (Y + LA)
-         "uniform mat3  u_yuv_mat;\n"
-         "uniform vec3  u_yuv_offset;\n"
-         "uniform vec2  u_half_size;\n"
-         "uniform vec4  u_radii;\n"
-         "uniform int   u_has_radii;\n"
-         "uniform float u_opacity;\n";
-    s += kGlslSdfHelper;
-    s += "void main() {\n"
-         "    float y_val = "; s += kw_tex2d(d); s += "(u_tex_y, v_uv).r;\n"
-         "    float u_val = 0.5;\n"
-         "    float v_val = 0.5;\n"
-         "    if (u_is_nv12 == 0) {\n"
-         "        u_val = "; s += kw_tex2d(d); s += "(u_tex_u, v_uv).r;\n"
-         "        v_val = "; s += kw_tex2d(d); s += "(u_tex_v, v_uv).r;\n"
-         "    } else if (u_is_nv12 == 1) {\n"
-         "        vec2 uv_s = "; s += kw_tex2d(d); s += "(u_tex_u, v_uv).rg;\n"
-         "        u_val = uv_s.x;\n"
-         "        v_val = uv_s.y;\n"
-         "    } else {\n"
-         "        vec4 uv_s = "; s += kw_tex2d(d); s += "(u_tex_u, v_uv);\n"
-         "        u_val = uv_s.r;\n"
-         "        v_val = uv_s.a;\n"
-         "    }\n"
-         "    vec3 rgb = clamp(u_yuv_mat * (vec3(y_val, u_val, v_val) + u_yuv_offset), 0.0, 1.0);\n"
-         "    float cov = 1.0;\n"
-         "    if (u_has_radii != 0) {\n"
-         "        cov = box_coverage(v_center, u_half_size, u_radii);\n"
-         "    }\n"
-         "    "; s += kw_fout(d); s += " = vec4(rgb, 1.0) * (cov * u_opacity);\n"
-         "}\n";
-    return s;
-}
-
 // ============================================================================
 // Math & Geometry Helpers
 // ============================================================================
@@ -1101,41 +1043,6 @@ void compute_gaussian_taps(float sigma, int& out_count, float offsets[kMaxBlurTa
         ++n;
     }
     out_count = n;
-}
-
-void build_yuv_matrix(GpuYuvMatrix matrix, bool full_range, float mat9[9], float offset3[3]) {
-    // Column-major 3x3: rgb = mat3 * (yuv + offset)
-    float y_scale = 1.0f;
-    float c_scale = 1.0f;
-    if (full_range) {
-        offset3[0] = 0.0f;
-        offset3[1] = -128.0f / 255.0f;
-        offset3[2] = -128.0f / 255.0f;
-    } else {
-        offset3[0] = -16.0f / 255.0f;
-        offset3[1] = -128.0f / 255.0f;
-        offset3[2] = -128.0f / 255.0f;
-        y_scale = 255.0f / 219.0f;
-        c_scale = 255.0f / 224.0f;
-    }
-
-    float r_v = 0.0f, g_u = 0.0f, g_v = 0.0f, b_u = 0.0f;
-    if (matrix == GpuYuvMatrix::Bt709) {
-        r_v =  1.5748f * c_scale;
-        g_u = -0.187324f * c_scale;
-        g_v = -0.468124f * c_scale;
-        b_u =  1.8556f * c_scale;
-    } else {
-        r_v =  1.402f * c_scale;
-        g_u = -0.344136f * c_scale;
-        g_v = -0.714136f * c_scale;
-        b_u =  1.772f * c_scale;
-    }
-
-    // col 0 (Y), col 1 (U), col 2 (V)
-    mat9[0] = y_scale; mat9[1] = y_scale; mat9[2] = y_scale;
-    mat9[3] = 0.0f;    mat9[4] = g_u;     mat9[5] = b_u;
-    mat9[6] = r_v;     mat9[7] = g_v;     mat9[8] = 0.0f;
 }
 
 // ============================================================================
@@ -1267,26 +1174,6 @@ struct BlurFragProgLocs {
     GLint  tap_count = -1, offsets = -1, weights = -1;
 };
 
-struct YuvProgLocs {
-    GLuint prog = 0;
-    GLint  mvp = -1, quad_rect = -1, uv_rect = -1, box_origin = -1, box_center = -1;
-    GLint  tex_y = -1, tex_u = -1, tex_v = -1;
-    GLint  is_nv12 = -1, yuv_mat = -1, yuv_offset = -1;
-    GLint  half_size = -1, radii = -1, has_radii = -1, opacity = -1;
-};
-
-struct YuvVideoSlot {
-    GLuint       tex_y = 0;
-    GLuint       tex_u = 0;
-    GLuint       tex_v = 0;
-    int          width = 0;
-    int          height = 0;
-    GpuYuvFormat format = GpuYuvFormat::I420;
-    GpuYuvMatrix matrix = GpuYuvMatrix::Bt709;
-    bool         full_range = false;
-    uint64_t     last_used = 0;
-};
-
 } // namespace
 
 // ============================================================================
@@ -1308,12 +1195,10 @@ struct GlGpuAccel::Impl {
     TexCompProgLocs  p_comp;
     BlendProgLocs    p_blend;
     BlurFragProgLocs p_blur_f;
-    YuvProgLocs      p_yuv;
     bool             grad_attempted = false;
     bool             comp_attempted = false;
     bool             blend_attempted = false;
     bool             blur_f_attempted = false;
-    bool             yuv_attempted = false;
 
     // Streaming VBO + EBO + VAO for batched quads & glyphs
     GLuint                 batch_vao = 0;
@@ -1324,7 +1209,7 @@ struct GlGpuAccel::Impl {
     GLuint                 batch_tex = 0;
     int                    batch_mode = 0; // 0=solid, 1=rgba, 2=r8 glyph
 
-    // Static unit-quad VBO + VAO for SDF, gradient, composite, blur, YUV
+    // Static unit-quad VBO + VAO for SDF, gradient, composite, blur
     GLuint quad_vao = 0;
     GLuint quad_vbo = 0;
 
@@ -1334,11 +1219,6 @@ struct GlGpuAccel::Impl {
     int    blur_alloc_w = 0, blur_alloc_h = 0;
     GLuint capture_tex = 0;
     int    capture_alloc_w = 0, capture_alloc_h = 0;
-
-    // YUV video texture cache (per video_key)
-    std::unordered_map<uint64_t, YuvVideoSlot> yuv_slots;
-    std::vector<uint8_t>                       yuv_pack_scratch;
-    uint64_t                                   yuv_lru_tick = 0;
 
     // Active frame state
     bool         in_frame = false;
@@ -1630,31 +1510,6 @@ struct GlGpuAccel::Impl {
         return true;
     }
 
-    bool ensure_yuv_program() {
-        if (p_yuv.prog) return true;
-        if (yuv_attempted) return false;
-        yuv_attempted = true;
-        const char* quad_attribs[1] = {"a_unit"};
-        p_yuv.prog = link_graphics_program(cached_qvs, make_yuv_fs(dialect), quad_attribs, 1);
-        if (!p_yuv.prog) return false;
-        p_yuv.mvp        = gl.GetUniformLocation(p_yuv.prog, "u_mvp");
-        p_yuv.quad_rect  = gl.GetUniformLocation(p_yuv.prog, "u_quad_rect");
-        p_yuv.uv_rect    = gl.GetUniformLocation(p_yuv.prog, "u_uv_rect");
-        p_yuv.box_origin = gl.GetUniformLocation(p_yuv.prog, "u_box_origin");
-        p_yuv.box_center = gl.GetUniformLocation(p_yuv.prog, "u_box_center");
-        p_yuv.tex_y      = gl.GetUniformLocation(p_yuv.prog, "u_tex_y");
-        p_yuv.tex_u      = gl.GetUniformLocation(p_yuv.prog, "u_tex_u");
-        p_yuv.tex_v      = gl.GetUniformLocation(p_yuv.prog, "u_tex_v");
-        p_yuv.is_nv12    = gl.GetUniformLocation(p_yuv.prog, "u_is_nv12");
-        p_yuv.yuv_mat    = gl.GetUniformLocation(p_yuv.prog, "u_yuv_mat");
-        p_yuv.yuv_offset = gl.GetUniformLocation(p_yuv.prog, "u_yuv_offset");
-        p_yuv.half_size  = gl.GetUniformLocation(p_yuv.prog, "u_half_size");
-        p_yuv.radii      = gl.GetUniformLocation(p_yuv.prog, "u_radii");
-        p_yuv.has_radii  = gl.GetUniformLocation(p_yuv.prog, "u_has_radii");
-        p_yuv.opacity    = gl.GetUniformLocation(p_yuv.prog, "u_opacity");
-        return true;
-    }
-
     void destroy_programs() {
         auto del = [&](GLuint& p) {
             if (p && gl.DeleteProgram) { gl.DeleteProgram(p); }
@@ -1666,12 +1521,10 @@ struct GlGpuAccel::Impl {
         del(p_comp.prog);
         del(p_blend.prog);
         del(p_blur_f.prog);
-        del(p_yuv.prog);
         grad_attempted = false;
         comp_attempted = false;
         blend_attempted = false;
         blur_f_attempted = false;
-        yuv_attempted = false;
     }
 
     void bind_batch_attribs() {
@@ -1816,13 +1669,6 @@ struct GlGpuAccel::Impl {
         return true;
     }
 
-    void destroy_yuv_slot(YuvVideoSlot& s) {
-        if (s.tex_y) { glDeleteTextures(1, &s.tex_y); s.tex_y = 0; }
-        if (s.tex_u) { glDeleteTextures(1, &s.tex_u); s.tex_u = 0; }
-        if (s.tex_v) { glDeleteTextures(1, &s.tex_v); s.tex_v = 0; }
-        s.width = s.height = 0;
-    }
-
     void shutdown() {
         if (!ready) {
             gl.close();
@@ -1856,9 +1702,6 @@ struct GlGpuAccel::Impl {
         blur_alloc_w = blur_alloc_h = 0;
         capture_alloc_w = capture_alloc_h = 0;
 
-        for (auto& kv : yuv_slots) destroy_yuv_slot(kv.second);
-        yuv_slots.clear();
-        yuv_pack_scratch.clear();
         batch_verts.clear();
 
         gl.close();
@@ -2192,59 +2035,6 @@ struct GlGpuAccel::Impl {
         draw_unit_quad();
         return true;
     }
-
-    // Uploads a 1-channel or 2-channel plane with arbitrary stride
-    void upload_plane_tex(GLuint& tex, int w, int h, int stride, int bpp,
-                          const uint8_t* data, bool realloc_tex,
-                          GLint internal_fmt, GLenum fmt) {
-        if (!tex) {
-            glGenTextures(1, &tex);
-            realloc_tex = true;
-        }
-        cur_tex0_valid = false;
-        bind_tex0(tex);
-        if (realloc_tex) {
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(kGlClampToEdge));
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(kGlClampToEdge));
-        }
-
-        const int tight_row = w * bpp;
-        const int eff_stride = (stride >= tight_row) ? stride : tight_row;
-        const uint8_t* upload_ptr = data;
-        GLint unpack_row_len = 0;
-
-        if (eff_stride != tight_row) {
-            if ((eff_stride % bpp) == 0) {
-                unpack_row_len = static_cast<GLint>(eff_stride / bpp);
-            } else {
-                yuv_pack_scratch.resize(static_cast<size_t>(tight_row) * static_cast<size_t>(h));
-                for (int y = 0; y < h; ++y) {
-                    std::memcpy(yuv_pack_scratch.data() + static_cast<size_t>(y) * static_cast<size_t>(tight_row),
-                                data + static_cast<size_t>(y) * static_cast<size_t>(eff_stride),
-                                static_cast<size_t>(tight_row));
-                }
-                upload_ptr = yuv_pack_scratch.data();
-            }
-        }
-
-        GLint prev_align = 4;
-        GLint prev_row_len = 0;
-        glGetIntegerv(GL_UNPACK_ALIGNMENT, &prev_align);
-        glGetIntegerv(GL_UNPACK_ROW_LENGTH, &prev_row_len);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, unpack_row_len);
-
-        if (realloc_tex) {
-            glTexImage2D(GL_TEXTURE_2D, 0, internal_fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, upload_ptr);
-        } else {
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, fmt, GL_UNSIGNED_BYTE, upload_ptr);
-        }
-
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, prev_row_len);
-        glPixelStorei(GL_UNPACK_ALIGNMENT, prev_align);
-    }
 };
 
 #else // !BRWSR_HAS_GL && !BRWSR_KRNL
@@ -2420,17 +2210,6 @@ void GlGpuAccel::set_scissor(const Rect& clip_rect) {
 #endif
 }
 
-void GlGpuAccel::clear_scissor() {
-#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    if (!_impl->ready) return;
-    if (_impl->cur_scissor_valid && !_impl->cur_scissor_en) return;
-    _impl->flush_batch();
-    glDisable(GL_SCISSOR_TEST);
-    _impl->cur_scissor_valid = true;
-    _impl->cur_scissor_en = false;
-#endif
-}
-
 void GlGpuAccel::invalidate_tex0() {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     if (_impl->ready) _impl->cur_tex0_valid = false;
@@ -2550,10 +2329,6 @@ bool GlGpuAccel::draw_sdf_rect(Rect r, Color fill, CornerRadii radii, float opac
 #endif
 }
 
-bool GlGpuAccel::draw_sdf_rect(Rect r, Color fill, float uniform_radius, float opacity) {
-    return draw_sdf_rect(r, fill, CornerRadii::uniform(uniform_radius), opacity);
-}
-
 bool GlGpuAccel::draw_sdf_border(Rect r, float bt, float br, float bb, float bl,
                                  Color ct, Color cr, Color cb, Color cl,
                                  CornerRadii radii, float opacity) {
@@ -2609,10 +2384,6 @@ bool GlGpuAccel::draw_sdf_border(Rect r, float bt, float br, float bb, float bl,
     (void)ct; (void)cr; (void)cb; (void)cl; (void)radii; (void)opacity;
     return false;
 #endif
-}
-
-bool GlGpuAccel::draw_sdf_border(Rect r, float width, Color color, CornerRadii radii, float opacity) {
-    return draw_sdf_border(r, width, width, width, width, color, color, color, color, radii, opacity);
 }
 
 bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float spread,
@@ -2744,74 +2515,9 @@ bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
 #endif
 }
 
-bool GlGpuAccel::draw_linear_gradient(Rect r, float x0, float y0, float x1, float y1,
-                                      const GpuGradientStop* stops, int stop_count,
-                                      bool repeating, CornerRadii radii, float opacity) {
-    if (!stops || stop_count <= 0) return false;
-    GpuGradientParams gp;
-    gp.kind = GpuGradientKind::Linear;
-    gp.repeating = repeating;
-    gp.x0 = x0; gp.y0 = y0; gp.x1 = x1; gp.y1 = y1;
-    gp.stop_count = std::min(stop_count, kMaxGpuGradientStops);
-    for (int i = 0; i < gp.stop_count; ++i) gp.stops[i] = stops[i];
-    gp.radii = radii;
-    gp.opacity = opacity;
-    return draw_gradient(r, gp);
-}
-
-bool GlGpuAccel::draw_radial_gradient(Rect r, float cx, float cy, float rx, float ry,
-                                      const GpuGradientStop* stops, int stop_count,
-                                      bool repeating, CornerRadii radii, float opacity) {
-    if (!stops || stop_count <= 0) return false;
-    GpuGradientParams gp;
-    gp.kind = GpuGradientKind::Radial;
-    gp.repeating = repeating;
-    gp.x0 = cx; gp.y0 = cy; gp.x1 = rx; gp.y1 = ry;
-    gp.stop_count = std::min(stop_count, kMaxGpuGradientStops);
-    for (int i = 0; i < gp.stop_count; ++i) gp.stops[i] = stops[i];
-    gp.radii = radii;
-    gp.opacity = opacity;
-    return draw_gradient(r, gp);
-}
-
-bool GlGpuAccel::draw_conic_gradient(Rect r, float cx, float cy, float start_angle_rad,
-                                     const GpuGradientStop* stops, int stop_count,
-                                     bool repeating, CornerRadii radii, float opacity) {
-    if (!stops || stop_count <= 0) return false;
-    GpuGradientParams gp;
-    gp.kind = GpuGradientKind::Conic;
-    gp.repeating = repeating;
-    gp.x0 = cx; gp.y0 = cy; gp.x1 = start_angle_rad; gp.y1 = 0.0f;
-    gp.stop_count = std::min(stop_count, kMaxGpuGradientStops);
-    for (int i = 0; i < gp.stop_count; ++i) gp.stops[i] = stops[i];
-    gp.radii = radii;
-    gp.opacity = opacity;
-    return draw_gradient(r, gp);
-}
-
 // ----------------------------------------------------------------------------
 // 5. GPU CSS Filter & Two-Pass Separable Gaussian Blur / backdrop-filter
 // ----------------------------------------------------------------------------
-
-bool GlGpuAccel::draw_filtered_texture(uint32_t tex_id, Rect r, const CssFilterParams& filter,
-                                       float u0, float v0, float u1, float v1,
-                                       CornerRadii radii, bool flip_y) {
-#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    if (!_impl->ready || !tex_id || r.empty()) return false;
-    GpuTextureQuadParams qp;
-    qp.tex_id = tex_id;
-    qp.dst_rect = r;
-    qp.u0 = u0; qp.v0 = v0; qp.u1 = u1; qp.v1 = v1;
-    qp.flip_y = flip_y;
-    qp.opacity = 1.0f; // opacity is carried inside filter.opacity
-    qp.radii = radii;
-    qp.filter = filter;
-    return draw_gpu_texture_quad(qp);
-#else
-    (void)tex_id; (void)r; (void)filter; (void)u0; (void)v0; (void)u1; (void)v1; (void)radii; (void)flip_y;
-    return false;
-#endif
-}
 
 bool GlGpuAccel::draw_backdrop_blur(Rect r, const Rect& clip, float sigma, CornerRadii radii, float opacity) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
@@ -2926,161 +2632,7 @@ bool GlGpuAccel::draw_gpu_texture_quad(const GpuTextureQuadParams& params) {
 }
 
 // ----------------------------------------------------------------------------
-// 7. GPU Planar YUV420p (I420) / NV12 -> RGB Video Compositor
-// ----------------------------------------------------------------------------
-
-bool GlGpuAccel::upload_yuv420_frame(uint64_t video_key, const GpuYuvFrame& frame) {
-#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    if (!_impl->ready || frame.width <= 0 || frame.height <= 0) return false;
-    if (!frame.y_plane || !frame.u_plane) return false;
-    if (frame.format == GpuYuvFormat::I420 && !frame.v_plane) return false;
-
-    Impl::AutoScope scope(_impl.get());
-
-    // Evict least-recently-used slot if cache reaches capacity
-    auto it = _impl->yuv_slots.find(video_key);
-    if (it == _impl->yuv_slots.end() && static_cast<int>(_impl->yuv_slots.size()) >= kMaxYuvSlots) {
-        auto oldest = _impl->yuv_slots.begin();
-        for (auto cur = _impl->yuv_slots.begin(); cur != _impl->yuv_slots.end(); ++cur) {
-            if (cur->second.last_used < oldest->second.last_used) oldest = cur;
-        }
-        _impl->destroy_yuv_slot(oldest->second);
-        _impl->yuv_slots.erase(oldest);
-    }
-
-    YuvVideoSlot& slot = _impl->yuv_slots[video_key];
-    const bool realloc_all = (slot.width != frame.width ||
-                              slot.height != frame.height ||
-                              slot.format != frame.format);
-
-    if (realloc_all && slot.format != frame.format && slot.tex_v != 0) {
-        glDeleteTextures(1, &slot.tex_v);
-        slot.tex_v = 0;
-    }
-
-    const bool use_rg = (_impl->dialect != ShaderDialect::Glsl120);
-    const GLint  r_ifmt  = use_rg ? static_cast<GLint>(kGlR8)  : static_cast<GLint>(kGlLuminance);
-    const GLenum r_fmt   = use_rg ? kGlRed                     : kGlLuminance;
-    const GLint  rg_ifmt = use_rg ? static_cast<GLint>(kGlRg8) : static_cast<GLint>(kGlLuminanceAlpha);
-    const GLenum rg_fmt  = use_rg ? kGlRg                      : kGlLuminanceAlpha;
-
-    const int cw = std::max(1, (frame.width + 1) / 2);
-    const int ch = std::max(1, (frame.height + 1) / 2);
-
-    _impl->gl.ActiveTexture(kGlTexture0);
-    _impl->upload_plane_tex(slot.tex_y, frame.width, frame.height, frame.y_stride, 1,
-                            frame.y_plane, realloc_all, r_ifmt, r_fmt);
-
-    if (frame.format == GpuYuvFormat::I420) {
-        _impl->upload_plane_tex(slot.tex_u, cw, ch, frame.u_stride, 1,
-                                frame.u_plane, realloc_all, r_ifmt, r_fmt);
-        _impl->upload_plane_tex(slot.tex_v, cw, ch, frame.v_stride, 1,
-                                frame.v_plane, realloc_all, r_ifmt, r_fmt);
-    } else {
-        _impl->upload_plane_tex(slot.tex_u, cw, ch, frame.u_stride, 2,
-                                frame.u_plane, realloc_all, rg_ifmt, rg_fmt);
-    }
-
-    slot.width      = frame.width;
-    slot.height     = frame.height;
-    slot.format     = frame.format;
-    slot.matrix     = frame.matrix;
-    slot.full_range = frame.full_range;
-    slot.last_used  = ++_impl->yuv_lru_tick;
-    return true;
-#else
-    (void)video_key; (void)frame;
-    return false;
-#endif
-}
-
-bool GlGpuAccel::draw_yuv420_video(uint64_t video_key, Rect r, CornerRadii radii,
-                                   float opacity, float u0, float v0, float u1, float v1) {
-#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    if (!_impl->ready || r.empty() || opacity <= 0.0f) return false;
-    auto it = _impl->yuv_slots.find(video_key);
-    if (it == _impl->yuv_slots.end() || !it->second.tex_y || !it->second.tex_u) return false;
-
-    YuvVideoSlot& slot = it->second;
-    slot.last_used = ++_impl->yuv_lru_tick;
-
-    Impl::AutoScope scope(_impl.get());
-    if (!_impl->ensure_yuv_program()) return false;
-    _impl->flush_batch();
-
-    float yuv_mat[9]{};
-    float yuv_off[3]{};
-    build_yuv_matrix(slot.matrix, slot.full_range, yuv_mat, yuv_off);
-
-    const CornerRadii cr = clamp_css_radii(radii, r.w, r.h);
-    const bool has_r = cr.any();
-    const auto& p = _impl->p_yuv;
-    const auto& gl = _impl->gl;
-
-    int nv12_mode = 0;
-    if (slot.format == GpuYuvFormat::Nv12) {
-        nv12_mode = (_impl->dialect != ShaderDialect::Glsl120) ? 1 : 2;
-    }
-
-    _impl->use_program(p.prog);
-    gl.UniformMatrix4fv(p.mvp, 1, GL_FALSE, _impl->mvp_mat);
-    gl.Uniform4f(p.quad_rect, r.x, r.y, r.w, r.h);
-    gl.Uniform4f(p.uv_rect, u0, v0, u1, v1);
-    gl.Uniform2f(p.box_origin, r.x, r.y);
-    gl.Uniform2f(p.box_center, r.x + r.w * 0.5f, r.y + r.h * 0.5f);
-
-    GLint prev_tex1 = 0, prev_tex2 = 0;
-    gl.ActiveTexture(kGlTexture1);
-    glGetIntegerv(kGlTextureBinding2D, &prev_tex1);
-    glBindTexture(GL_TEXTURE_2D, slot.tex_u);
-    gl.Uniform1i(p.tex_u, 1);
-
-    gl.ActiveTexture(kGlTexture2);
-    glGetIntegerv(kGlTextureBinding2D, &prev_tex2);
-    glBindTexture(GL_TEXTURE_2D, (slot.format == GpuYuvFormat::I420) ? slot.tex_v : slot.tex_u);
-    gl.Uniform1i(p.tex_v, 2);
-
-    _impl->cur_tex0_valid = false;
-    _impl->bind_tex0(slot.tex_y);
-    gl.Uniform1i(p.tex_y, 0);
-
-    gl.Uniform1i(p.is_nv12, nv12_mode);
-    gl.UniformMatrix3fv(p.yuv_mat, 1, GL_FALSE, yuv_mat);
-    gl.Uniform3f(p.yuv_offset, yuv_off[0], yuv_off[1], yuv_off[2]);
-    gl.Uniform2f(p.half_size, r.w * 0.5f, r.h * 0.5f);
-    gl.Uniform4f(p.radii, cr.tl, cr.tr, cr.br, cr.bl);
-    gl.Uniform1i(p.has_radii, has_r ? 1 : 0);
-    gl.Uniform1f(p.opacity, std::clamp(opacity, 0.0f, 1.0f));
-
-    _impl->draw_unit_quad();
-
-    gl.ActiveTexture(kGlTexture1);
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex1));
-    gl.ActiveTexture(kGlTexture2);
-    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex2));
-    gl.ActiveTexture(kGlTexture0);
-    return true;
-#else
-    (void)video_key; (void)r; (void)radii; (void)opacity; (void)u0; (void)v0; (void)u1; (void)v1;
-    return false;
-#endif
-}
-
-void GlGpuAccel::release_yuv_video(uint64_t video_key) {
-#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    if (!_impl->ready) return;
-    auto it = _impl->yuv_slots.find(video_key);
-    if (it != _impl->yuv_slots.end()) {
-        _impl->destroy_yuv_slot(it->second);
-        _impl->yuv_slots.erase(it);
-    }
-#else
-    (void)video_key;
-#endif
-}
-
-// ----------------------------------------------------------------------------
-// 8. GPU Glyph Atlas Text Shader
+// 7. GPU Glyph Atlas Text Shader
 // ----------------------------------------------------------------------------
 
 bool GlGpuAccel::draw_glyph_quads(uint32_t atlas_tex_id, const GpuGlyphQuad* quads, size_t count,
