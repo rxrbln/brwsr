@@ -1530,6 +1530,10 @@ const ChildList& markup_children(const Node* n) {
 
 void serialize_html_node(const Node* start, std::string& out, bool start_raw = false) {
     struct Item { const Node* n; bool raw; bool close; };
+bool has_raw_text(const Node* n) {
+    return n->tag == "script" || n->tag == "style" || n->tag == "xmp" || n->tag == "iframe" || n->tag == "noembed" || n->tag == "noframes";
+}
+
     std::vector<Item> work{{start, start_raw, false}};
     while (!work.empty()) {
         auto [n, raw_text, close] = work.back();
@@ -1571,7 +1575,7 @@ void serialize_html_node(const Node* start, std::string& out, bool start_raw = f
             }
             out.push_back('>');
             if (is_void_tag(n->tag)) continue;
-            child_raw = (n->tag == "script" || n->tag == "style");
+            child_raw = has_raw_text(n);
             work.push_back({n, false, true});
         }
         const ChildList& children = markup_children(n);
@@ -1582,7 +1586,7 @@ void serialize_html_node(const Node* start, std::string& out, bool start_raw = f
 std::string serialize_inner_html(const Node* n) {
     if (!n) return {};
     std::string out;
-    bool raw = is_real_element(n) && (n->tag == "script" || n->tag == "style");
+    bool raw = is_real_element(n) && has_raw_text(n);
     for (const auto& ch : markup_children(n)) serialize_html_node(ch.get(), out, raw);
     return out;
 }
@@ -5948,7 +5952,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     this.insertAdjacentElement(pos, G.document.createTextNode(String(text)));
   };
   Element.prototype.insertAdjacentHTML = function(pos, html) {
-    const tmp = _rawCreateElement ? _rawCreateElement.call(_mainDoc, 'div') : G.document.createElement('div');
+    const tmp = _contextLike(/^(?:afterbegin|beforeend)$/i.test(pos) ? this : this.parentNode);
     _setRawInnerHtml(tmp, String(html));
     const frag = _rawCreateFrag ? _rawCreateFrag.call(_mainDoc) : G.document.createDocumentFragment();
     while (tmp.firstChild) _doRawAppend(frag, tmp.firstChild);
@@ -5966,6 +5970,11 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.getClientRects = function() { return [this.getBoundingClientRect()]; };
   Element.prototype.scroll = function() {};
   Element.prototype.scrollTo = function() {};
+  // An element like the context, as far as the parser asks for it
+  const _contextLike = (ctx) => {
+    const name = ctx && /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes)$/.test(ctx.localName) ? ctx.localName : 'div';
+    return _rawCreateElement ? _rawCreateElement.call(_mainDoc, name) : G.document.createElement(name);
+  };
   Element.prototype.scrollBy = function() {};
   Element.prototype.scrollIntoView = function() {};
   Element.prototype.setAttributeNS = function(_ns, name, value) {

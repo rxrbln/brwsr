@@ -80,10 +80,32 @@ void test_timer_arguments() {
     CHECK(b.js_engine().eval("got", &res) && res == "frame");
 }
 
+// In an element like <script> innerHTML is text, whatever it looks like
+void test_raw_text_markup() {
+    Page p("<html><head></head><body></body></html>");
+    p.eval("var code = 'var i=0,a=[1,2];for(;i<a.length;i++){}window.ran=(window.ran||0)+(i>0&&1);//<b>&lt;</b></script >'.replace(' >', '');"
+           "var set = (t, v) => { const e = document.createElement(t); e.innerHTML = v; return e; }");
+    CHECK(p.expect("var s = set('script', code + '<i>'); [s.childNodes.length, s.text === code + '<i>', s.innerHTML === code + '<i>'].join()", "1,true,true"));
+    CHECK(p.expect("['script', 'style', 'xmp', 'iframe', 'noembed', 'noframes'].map(t => { const e = set(t, 'a<b>c</b>&lt;'); return e.childNodes.length + e.textContent + (e.innerHTML === e.textContent); }).join()",
+                   "1a<b>c</b>&lt;true,1a<b>c</b>&lt;true,1a<b>c</b>&lt;true,1a<b>c</b>&lt;true,1a<b>c</b>&lt;true,1a<b>c</b>&lt;true"));
+    CHECK(p.expect("['title', 'textarea'].map(t => { const e = set(t, 'a<b>c</b>&lt;'); return e.childNodes.length + e.textContent + '|' + e.innerHTML; }).join()",
+                   "1a<b>c</b><|a&lt;b&gt;c&lt;/b&gt;&lt;,1a<b>c</b><|a&lt;b&gt;c&lt;/b&gt;&lt;"));
+    CHECK(p.expect("s = document.createElement('style'); s.insertAdjacentHTML('beforeend', 'a > b {}<i>'); s.childNodes.length + s.textContent", "1a > b {}<i>"));
+    CHECK(p.expect("var d = set('div', '<style>a<b</style><p>x</p>'); [d.childNodes.length, d.firstChild.textContent, d.lastChild.localName].join()", "2,a<b,p"));
+
+    // Such a script runs when it gets into the document
+    brwsr::Browser b(200, 100, true);
+    CHECK(b.load_html("<body><script>var s = document.createElement('script'); s.innerHTML = 'var i = 0; for (; i<3; i++) {} window.ran = i>2;'; document.body.append(s);</script></body>",
+                      brwsr::Url::parse("https://example.com/")));
+    std::string res;
+    CHECK(b.js_engine().eval("window.ran", &res) && res == "true");
+}
+
 } // namespace
 
 void run_web_api_tests() {
     if (!brwsr::JsEngine().available()) return;
     test_console();
     test_timer_arguments();
+    test_raw_text_markup();
 }
