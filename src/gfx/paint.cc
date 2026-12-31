@@ -655,6 +655,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     const auto& st = box.style;
     if (op <= 0.001f) return;
     Rect bb = box.border_box;
+    bb.y += box.frame_top;
+    bb.h -= box.frame_top;
     Rect cb = box.content_box;
 
     const CornerRadii radii = st.resolve_border_radii(bb.w, bb.h);
@@ -728,7 +730,17 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             cmd.ct = st.border_top_color; cmd.cr = st.border_right_color;
             cmd.cb = st.border_bottom_color; cmd.cl = st.border_left_color;
             cmd.border_style = st.border_style;
-            out.push_back(std::move(cmd));
+            if (box.frame_gap_w > 0.0f) { // left of the legend, right of it and below
+                const float x0 = bb.x + box.frame_gap_x, x1 = x0 + box.frame_gap_w, y1 = bb.y + st.border_top;
+                for (const Rect& part : {Rect{bb.x, bb.y, x0 - bb.x, st.border_top}, Rect{x1, bb.y, bb.x + bb.w - x1, st.border_top}, Rect{bb.x, y1, bb.w, bb.h - st.border_top}}) {
+                    if (part.w <= 0.0f || part.h <= 0.0f) continue;
+                    DisplayList::push_clip_into(out, part, CornerRadii::zero());
+                    out.push_back(cmd);
+                    DisplayList::pop_clip_into(out);
+                }
+            } else {
+                out.push_back(std::move(cmd));
+            }
         }
     }
 

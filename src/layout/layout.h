@@ -62,6 +62,7 @@ struct LayoutBox {
     MarginSet top_mar, bot_mar; // with those of the children that meet them
     bool  collapses = false; // nothing is between the two
     float flow_h = 0.0f;     // height of the content, whatever the height of the box
+    float frame_top = 0.0f, frame_gap_x = 0.0f, frame_gap_w = 0.0f; // <fieldset>: the frame begins below the top and has a gap for the legend
 
     bool  is_sticky = false; // it moves with the scrolling of the page, not of a box in it
     StickyRange sticky;

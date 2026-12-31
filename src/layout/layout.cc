@@ -5665,6 +5665,23 @@ struct LayoutCtx {
             std::vector<FloatRect> own_floats;
             std::vector<FloatRect>& floats = bfc ? own_floats : *bfc_floats;
 
+            const Node* legend = nullptr;
+            if (node->tag == "fieldset") {
+                for (const Node* ch : raw_children)
+                    if (!legend && ch->is_element() && ch->tag == "legend" && !is_out_of_flow(style_of(ch)) && style_of(ch).float_mode == FloatMode::None) legend = ch;
+                if (auto lb = legend ? layout_element(legend, content_w, -1.0f, 0.0f, 0.0f, style_of(legend).width.is_auto()) : nullptr) {
+                    const auto& ls = style_of(legend);
+                    const float free_w = content_w - lb->border_box.w - lb->mar_l - lb->mar_r;
+                    const float lx = content_x + lb->mar_l + (!ls.margin.left.is_auto() ? 0.0f : ls.margin.right.is_auto() ? free_w * 0.5f : free_w);
+                    offset_tree(*lb, lx - lb->border_box.x, by + std::max(0.0f, (st.border_top - lb->border_box.h) * 0.5f) - lb->border_box.y);
+                    box->frame_top = std::max(0.0f, (lb->border_box.h - st.border_top) * 0.5f);
+                    box->frame_gap_x = lx - bx;
+                    box->frame_gap_w = lb->border_box.w;
+                    cur_y += std::max(0.0f, lb->border_box.h + lb->mar_b - st.border_top);
+                    box->children.push_back(std::move(lb));
+                }
+            }
+
             // CSS 2.1 8.3.1: at the top of an open box all margins belong to the box, later ones wait for what follows
             MarginSet mar;
             bool at_top = !bfc && box->pad_t == 0.0f && st.border_top == 0.0f;
@@ -5775,7 +5792,7 @@ struct LayoutCtx {
                 const Node* ch = raw_children[ci];
                 if (ch->is_element()) {
                     const auto& cst = style_of(ch);
-                    if (cst.display == Display::None) continue;
+                    if (cst.display == Display::None || ch == legend) continue;
                     if (is_table_part(cst.display) && !is_out_of_flow(cst) && cst.float_mode == FloatMode::None) {
                         flush_inlines();
                         end_margins();

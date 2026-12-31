@@ -2060,6 +2060,31 @@ void test_flex_column_lines() {
     }
 }
 
+// HTML 15.3.13: the legend stands in the upper border; numbers of the reference engine
+void test_fieldset_legend() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0;line-height:0}fieldset{margin:5px;padding:10px;border:2px solid;width:200px}legend{padding:0 5px}u{display:inline-block;height:20px;width:20px}</style>
+        <fieldset id=a0><legend id=a1><u></u></legend><div id=a2 style="height:20px"></div></fieldset>
+        <fieldset id=b0 style="border:0;padding:0"><legend id=b1 style="margin-bottom:9px"><u></u></legend><div id=b2 style="height:20px"></div></fieldset>
+        <fieldset id=c0><div id=c2 style="height:20px"></div></fieldset>
+        <fieldset id=d0><legend id=d1 style="width:100%;padding:0"><u></u></legend><div id=d2 style="height:20px;margin-top:7px"></div></fieldset>
+        <fieldset id=e0 style="border-top-width:30px"><legend id=e1 style="margin:0 auto"><u></u></legend><div id=e2 style="height:20px"></div></fieldset>
+        <fieldset id=f0><legend id=f1 style="float:left"><u></u></legend><div id=f2 style="height:20px"></div></fieldset>)_", Url::parse("https://fieldset-legend.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w, h; } want[] = {
+        {"a0", 5, 5, 224, 62}, {"a1", 17, 5, 30, 20}, {"a2", 17, 35, 200, 20}, {"b0", 5, 72, 200, 49}, {"b1", 5, 72, 30, 20}, {"b2", 5, 101, 200, 20},
+        {"c0", 5, 126, 224, 44}, {"c2", 17, 138, 200, 20}, {"d0", 5, 175, 224, 69}, {"d1", 17, 175, 200, 20}, {"d2", 17, 212, 200, 20},
+        {"e0", 5, 249, 224, 72}, {"e1", 102, 254, 30, 20}, {"e2", 17, 289, 200, 20}, {"f0", 5, 326, 224, 44}, {"f1", 17, 338, 30, 20},
+        {"f2", 17, 338, 200, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "fieldset_legend %s: %g %g %g %g, not %g %g %g %g\n", w.id, r.x, r.y, r.w, r.h, w.x, w.y, w.w, w.h);
+        CHECK(ok);
+    }
+}
+
 // CSS Flexbox 5.1: rows from the right; numbers of the reference engine
 void test_reversed_rows() {
     Browser b(1280, 800, true);
@@ -2847,6 +2872,7 @@ void run_css_tests() {
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();
+    test_fieldset_legend();
     test_reversed_rows();
     test_cell_alignment();
     test_margins_collapse();
