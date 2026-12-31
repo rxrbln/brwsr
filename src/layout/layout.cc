@@ -1119,6 +1119,14 @@ struct LayoutCtx {
         return st.white_space != WhiteSpace::Pre && st.white_space != WhiteSpace::PreWrap;
     }
 
+    // CSS 2.1 9.4.3: percentages of an indefinite height are auto
+    void offset_relative(LayoutBox& b, const ComputedStyle& st, float containing_w, float containing_h) const {
+        const float dx = !st.left.is_auto() ? len(st.left, containing_w, st.font_size) : !st.right.is_auto() ? -len(st.right, containing_w, st.font_size) : 0.0f;
+        const float dy = has_definite_h(st.top, containing_h) ? len(st.top, containing_h, st.font_size)
+                       : has_definite_h(st.bottom, containing_h) ? -len(st.bottom, containing_h, st.font_size) : 0.0f;
+        if (dx != 0.0f || dy != 0.0f) offset_tree(b, dx, dy);
+    }
+
     // CSS 2.1 10.8.1: how far vertical-align raises an inline box in its parent
     float baseline_shift(const ComputedStyle& st, const ComputedStyle& parent, float above, float below) const {
         switch (st.vertical_align) {
@@ -1488,10 +1496,11 @@ struct LayoutCtx {
                               float box_left = 0.0f, float box_right = 0.0f) {
         using Kind = InlinePiece::Kind;
         const ComputedStyle& ps = parent.style;
+        const float containing_w = box_right > box_left ? box_right - box_left : avail_w; // floats make only the lines shorter
         std::vector<InlinePiece> pieces;
         for (const InlineNode& n : nodes) {
-            if (n.pseudo) collect_pseudo(n.node, *n.pseudo, ps, n.pseudo == ps.after_style.get(), pieces, avail_w, containing_h, 0.0f, VerticalAlign::Baseline, 1.0f);
-            else collect_inline_pieces(n.node, pieces, avail_w, containing_h);
+            if (n.pseudo) collect_pseudo(n.node, *n.pseudo, ps, n.pseudo == ps.after_style.get(), pieces, containing_w, containing_h, 0.0f, VerticalAlign::Baseline, 1.0f);
+            else collect_inline_pieces(n.node, pieces, containing_w, containing_h);
         }
         const bool visible = std::any_of(pieces.begin(), pieces.end(), [&](const InlinePiece& p) {
             return p.kind == Kind::Box || p.kind == Kind::Br || (p.kind == Kind::Open && p.w != 0.0f) || (p.kind == Kind::Close && p.w != 0.0f) ||
@@ -1514,7 +1523,7 @@ struct LayoutCtx {
             lw = std::max(1.0f, r - l);
         };
 
-        const float indent = len(ps.text_indent, avail_w, ps.font_size);
+        const float indent = len(ps.text_indent, containing_w, ps.font_size);
         const float strut_h = line_height_of(ps);
         float cur_y = start_y, cur_x = 0.0f;
         std::vector<BuiltLine> lines(1);
@@ -1778,7 +1787,7 @@ struct LayoutCtx {
                 b->style.translate_x = b->style.translate_y = Length::px(0);
                 b->style.scale_x = b->style.scale_y = 1.0f;
                 b->style.rotate_deg = 0.0f;
-                resolve_edges(*b, avail_w);
+                resolve_edges(*b, containing_w);
                 b->mar_l = b->mar_r = b->mar_t = b->mar_b = 0.0f;
                 if (!first) {
                     b->pad_l = 0.0f;
@@ -1802,9 +1811,7 @@ struct LayoutCtx {
                 b.content_box.w = std::max(0.0f, b.border_box.w - b.pad_l - b.pad_r - b.style.border_left - b.style.border_right);
                 if (b.style.position == Position::Relative) {
                     const ComputedStyle& st = b.style;
-                    const float dx = !st.left.is_auto() ? len(st.left, avail_w, st.font_size) : !st.right.is_auto() ? -len(st.right, avail_w, st.font_size) : 0.0f;
-                    const float dy = !st.top.is_auto() ? len(st.top, vh, st.font_size) : !st.bottom.is_auto() ? -len(st.bottom, vh, st.font_size) : 0.0f;
-                    if (dx != 0.0f || dy != 0.0f) offset_tree(b, dx, dy);
+                    offset_relative(b, st, containing_w, containing_h);
                 }
                 if (o.piece->pending) {
                     const Rect r{b.border_box.x + b.style.border_left, b.border_box.y + b.style.border_top,
@@ -1828,14 +1835,14 @@ struct LayoutCtx {
                 if (it.kind == Kind::Open) {
                     open.push_back({&p, nullptr, x});
                     if (needs_inline_box(*p.style)) {
-                        const float margin = p.style->margin.left.is_auto() ? 0.0f : len(p.style->margin.left, avail_w, p.style->font_size);
+                        const float margin = p.style->margin.left.is_auto() ? 0.0f : len(p.style->margin.left, containing_w, p.style->font_size);
                         x += margin;
                         open_box(open.back(), true);
                         x -= margin;
                     }
                 } else if (it.kind == Kind::Close) {
                     if (!open.empty()) {
-                        const float margin = p.style->margin.right.is_auto() ? 0.0f : len(p.style->margin.right, avail_w, p.style->font_size);
+                        const float margin = p.style->margin.right.is_auto() ? 0.0f : len(p.style->margin.right, containing_w, p.style->font_size);
                         close_box(open.back(), true, x + it.w - margin);
                         open.pop_back();
                     }
@@ -5862,12 +5869,7 @@ struct LayoutCtx {
         }
 
         if (st.position == Position::Relative) {
-            float dx = 0.0f, dy = 0.0f;
-            if (!st.left.is_auto()) dx = len(st.left, containing_w, st.font_size);
-            else if (!st.right.is_auto()) dx = -len(st.right, containing_w, st.font_size);
-            if (!st.top.is_auto()) dy = len(st.top, vh, st.font_size);
-            else if (!st.bottom.is_auto()) dy = -len(st.bottom, vh, st.font_size);
-            offset_tree(*box, dx, dy);
+            offset_relative(*box, st, containing_w, containing_h);
         }
 
         return box;

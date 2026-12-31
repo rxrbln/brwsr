@@ -1983,6 +1983,22 @@ void test_overflow_wrap() {
     CHECK(rect("u").w == rect("v").w && rect("u").h > 40.0f && rect("w").w == rect("x").w && rect("w").h == 60.0f && rect("y").h == 20.0f);
 }
 
+// Floats shorten the lines, not the block that percentages refer to; offsets in percent of an auto height are auto
+void test_containing_block() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0; font: 10px/10px sans-serif } .f { float: left; width: 150px; height: 40px } .r { position: relative }</style>
+        <div style="width:200px"><div class=f></div><span><b id=a style="display:inline-block;width:95%;height:10px"></b></span></div>
+        <div style="width:200px;clear:both"><div class=f></div><b id=b style="display:inline-block;width:20%;height:10px"></b></div>
+        <div id=p style="clear:both"><div id=c class=r style="top:50%;height:10px"></div><span id=d class=r style="bottom:50%;left:10%">x</span></div>
+        <div id=q style="height:100px"><div id=e class=r style="top:50%;height:10px"></div><div id=g class=r style="bottom:calc(10% - 5px);height:10px"></div></div>)", Url::parse("https://block.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("a").w == 190.0f && rect("a").x == 0.0f && rect("a").y >= 40.0f);
+    CHECK(std::fabs(rect("b").w - 40.0f) < 0.01f && rect("b").x == 150.0f);
+    CHECK(rect("c").y == rect("p").y && rect("d").y >= rect("p").y + 9.0f && std::fabs(rect("d").x - 80.0f) < 0.01f);
+    CHECK(rect("e").y == rect("q").y + 50.0f && rect("g").y == rect("q").y + 5.0f);
+}
+
 // A declaration with an unknown keyword is dropped, the one before it stays
 void test_unknown_keywords() {
     Styled p("#a { white-space: pre-wrap; white-space: -moz-pre-wrap !important; float: right; float: middle; clear: both; clear: all; visibility: hidden; visibility: maybe }"
@@ -2400,6 +2416,7 @@ void run_css_tests() {
     test_generated_items();
     test_overflow_wrap();
     test_unknown_keywords();
+    test_containing_block();
     test_flex_column_minimum();
     test_grid_item_percentages();
     test_open_functions();
