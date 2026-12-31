@@ -3011,11 +3011,11 @@ void test_mixed_content_and_bad_ports() {
     mreq.policy.embedder = "https://site.invalid";
     CHECK(has(c.send(mreq, 0).error, "mixed content"));
     HttpRequest lreq = mreq;
-    lreq.url = Url::parse("http://127.0.0.1:25/app.js");
+    lreq.url = Url::parse("http://127.0.0.1:8099/app.js"); // not a port that is refused before
     CHECK(has(c.send(lreq, 0).error, "Private Network"));
     CHECK(has(c.fetch_batch_shared({lreq}, 1).at(0)->error, "Private Network"));
     lreq.policy.embedder = "http://localhost:8080";
-    CHECK(has(c.send(lreq, 0).error, "port"));
+    CHECK(!has(c.send(lreq, 0).error, "Private Network"));
     mreq.policy.origin = "https://site.invalid";
     mreq.policy.embedder.clear();
 
