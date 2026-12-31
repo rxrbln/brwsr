@@ -6373,9 +6373,32 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
     return total_ran;
 }
 
+// HTML 4.8.5: a frame without an address keeps the blank document that it starts with; scripts may fill it
+bool Browser::adopt_blank_frame(Node* frame) {
+    if (!frame->iframe_doc || !frame->iframe_doc->root || _iframes.count(frame->id) || _frame_navs.count(frame->id) || frame->has_attr("srcdoc")) return false;
+    const std::string_view src = trim_view(frame->attr("src"));
+    const Url address = Url::resolve(base_url(), src);
+    if (!src.empty() && address.scheme != "about") return false;
+    IframeState st;
+    if (!src.empty()) st.loaded_key = "src:" + address.str();
+    st.loaded_nav_gen = frame->iframe_nav_gen;
+    st.url = Url::parse("about:blank");
+    st.base_url = base_url();
+    st.page_csp = true;
+    st.load_event = !src.empty();
+    st.doc_keepalive = frame->iframe_doc;
+    frame->iframe_doc->mark_dirty();
+    _iframes[frame->id] = std::move(st);
+    return true;
+}
+
 void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
     if (!target_node || !target_node->owner_doc || target_node->owner_doc == _doc.get() || !_doc) return;
     Document* target_doc = target_node->owner_doc;
+    if (std::none_of(_iframes.begin(), _iframes.end(), [&](const auto& kv) { return kv.second.doc_keepalive.get() == target_doc; })) {
+        Node* frame = _js.frame_element(*target_doc);
+        if (!frame || frame->owner_doc != _doc.get() || !frame->connected || !adopt_blank_frame(frame)) return;
+    }
     for (auto& kv : _iframes) {
         if (kv.second.doc_keepalive.get() != target_doc) continue;
         Node* iframe_node = _doc->find_by_node_id(kv.first);
@@ -6437,11 +6460,15 @@ void Browser::load_iframes(bool allow_remote) {
         Encoding encoding = Encoding::Utf8;
     };
     std::vector<PendingIframe> pending;
+    std::vector<NodeRef> blank_loaded;
     walk_nodes(_doc->root.get(), false, [&](Node* n) {
         if (pending.size() >= 12) return false;
         // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
         if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return false;
         if (n->is_element() && n->tag == "iframe") {
+            const bool adopted = adopt_blank_frame(n); // or a script that asked for its layout did it
+            if (auto it = _iframes.find(n->id); it != _iframes.end() && std::exchange(it->second.load_event, false)) blank_loaded.push_back(n);
+            if (adopted) return true;
             std::string key;
             std::string sub_html;
             Url sub_url = _current_url;
@@ -6539,6 +6566,11 @@ void Browser::load_iframes(bool allow_remote) {
         }
         return true;
     });
+
+    for (const NodeRef& n : blank_loaded) {
+        if (n) _js.dispatch_iframe_window_event(n, "load");
+        if (n) _js.dispatch_event(n, "load");
+    }
 
     if (pending.empty()) {
         render_dirty_iframes();

@@ -395,6 +395,7 @@ private:
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
     void flush_iframe_layout_if_dirty(Node* target_node);
+    bool adopt_blank_frame(Node* frame);
     // A document that shows images and has fonts: the page, or that of a frame
     struct ResourceScope {
         Document* doc = nullptr;
@@ -719,6 +720,7 @@ private:
         std::vector<Stylesheet> sheets;
         std::vector<std::string> loaded_sheet_keys;
         bool sheets_synced = false;
+        bool load_event = false; // a blank document with an address fires it once
         bool page_csp = false; // about:blank and srcdoc have the policy of the document that made them
         bool retry_truncated_layout = false; // see _retry_truncated_layout
         bool scroll_to_fragment = false;     // at the next layout

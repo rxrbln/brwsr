@@ -19533,6 +19533,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
             if (iframe_sandbox_allows_same_origin(n)) br->blank_doc_creator[blank->root->id] = embedding_document_id(br, n);
             blank->sandbox = sandbox_of(*n);
             n->iframe_doc = std::shared_ptr<Document>(std::move(blank));
+            br->doc->resources_dirty = true; // the browser has to show it
         }
     }
     if (!n->iframe_doc || !n->iframe_doc->root) return JS_NULL;

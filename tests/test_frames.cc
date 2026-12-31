@@ -982,6 +982,25 @@ void test_frame_windows() {
     CHECK(p.expect(p.eval("(() => { let n = 0; const walk = w => { if (++n > 20) return; for (const f of Array.from(w.frames)) walk(f); }; walk(window); return n; })()"), "4"));
 }
 
+// Dialogs are often built in a frame that never gets an address
+void test_filled_blank_frames() {
+    Framed p("<script>var loads = [], fill = (f) => { const d = f.contentDocument, s = d.createElement('style'); s.textContent = 'body{margin:0} .x{background:#0f0;display:flex;height:20px}'; d.head.append(s);"
+             "d.body.innerHTML = '<div class=x>text</div>'; }, look = (f) => { const x = f.contentDocument.querySelector('.x'), r = x && x.getBoundingClientRect(); return x ? [r.width, r.height, f.contentWindow.getComputedStyle(x).display].join() : 'gone'; };"
+             "var make = (id, src) => { const f = document.createElement('iframe'); f.id = id; f.style = 'width:200px;height:100px;border:0;display:block'; if (src) f.src = src; f.onload = () => loads.push(id); document.body.append(f); fill(f); return f; };"
+             "</script><iframe id=a style='width:200px;height:100px;border:0;display:block'></iframe><script>fill(a); make('b'); make('c', 'about:blank'); var at_once = [a, b, c].map(look).join('|');</script>");
+    CHECK(p.expect(p.eval("at_once"), "200,20,flex|200,20,flex|200,20,flex"));
+    CHECK(p.expect(p.eval("[a, b, c].map(look).join('|')"), "200,20,flex|200,20,flex|200,20,flex"));
+    CHECK(p.expect(p.eval("loads.filter(l => l === 'c').length"), "1"));
+    p.browser.update();
+    for (const char* id : {"a", "b", "c"}) {
+        const auto& image = p.browser.document()->get_element_by_id(id)->media_image;
+        CHECK(image && image->rgba.size() == 200u * 100u * 4u && image->rgba[4 * (10 * 200 + 150) + 1] == 255 && image->rgba[4 * (10 * 200 + 150)] == 0);
+    }
+    p.eval("a.contentDocument.querySelector('.x').style.height = '40px'; b.src = 'data:text/html,<p class=x>new'; 0");
+    p.settle();
+    CHECK(p.expect(p.eval("look(a) + '|' + (b.contentDocument === null)"), "200,40,flex|true"));
+}
+
 void test_ancestor_origins() {
     const std::string list = "const l = location.ancestorOrigins; return [l.length, [...l], l instanceof DOMStringList, l === location.ancestorOrigins].join('|')";
     Framed p(Framed::box("x", "", "<iframe id=in srcdoc='<p>'></iframe>") + Framed::box("y", "sandbox=allow-scripts", "x") +
@@ -1478,6 +1497,7 @@ void run_frame_tests() {
     test_frame_window_proxy();
     test_frame_windows();
     test_ancestor_origins();
+    test_filled_blank_frames();
     test_frame_messages();
     test_frame_drag();
     test_frame_leaves_nothing();
