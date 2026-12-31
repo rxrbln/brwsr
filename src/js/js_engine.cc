@@ -4823,7 +4823,6 @@ constexpr const char* kWebApiPrelude = R"JS(
   const _urlStr = typeof _H.__brwsr_url === 'string' ? _H.__brwsr_url : 'about:blank';
   const _vw = typeof _H.__brwsr_vw === 'number' ? _H.__brwsr_vw : 1280;
   const _vh = typeof _H.__brwsr_vh === 'number' ? _H.__brwsr_vh : 800;
-  const _matchMediaNative = _H.__brwsr_match_media;
   const _markDefinedNative = _H.__brwsr_mark_defined;
   const _markNodeDefinedNative = _H.__brwsr_mark_node_defined;
   const _registerCeHooksNative = _H.__brwsr_register_ce_hooks;
@@ -10150,28 +10149,38 @@ R"JS(
     Object.defineProperty(base, '_ps', { value: pseudo !== undefined && pseudo !== null ? String(pseudo) : '' });
     return new Proxy(base, _computedStyleHandler);
   };
+  const _mediaLists = new Set(); // with listeners, they live as long as the page
+  let _reportMedia;
   class MediaQueryList extends G.EventTarget {
-    constructor(media, matches) {
+    #media; #last;
+    static {
+      _reportMedia = () => { // CSSOM View 4.2
+        for (const list of [..._mediaLists]) {
+          const matches = list.matches;
+          if (matches === list.#last) continue;
+          list.#last = matches;
+          list.dispatchEvent(_own('MediaQueryListEvent', 'change', { media: list.media, matches }));
+        }
+      };
+    }
+    constructor(key, media) {
       super();
-      this._media = String(media || '');
-      this._matches = !!matches;
-      this.onchange = null;
+      if (key !== _mediaLists) throw new TypeError('Illegal constructor');
+      this.#media = media.trim(); this.#last = this.matches;
     }
-    get media() { return this._media; }
-    get matches() { return this._matches; }
-    addListener(fn) {
-      if (typeof fn === 'function') this.addEventListener('change', fn);
+    get media() { return this.#media; }
+    get matches() { return !!_H.__brwsr_match_media(this.#media); }
+    addEventListener(type, ...rest) {
+      super.addEventListener(type, ...rest);
+      if (type === 'change') { this.#last = this.matches; _mediaLists.add(this); }
     }
-    removeListener(fn) {
-      if (typeof fn === 'function') this.removeEventListener('change', fn);
-    }
+    addListener(fn) { if (fn) this.addEventListener('change', fn); }
+    removeListener(fn) { if (fn) this.removeEventListener('change', fn); }
   }
+  _H.__brwsr_media_changed = _reportMedia;
+  _handlerAttributes(MediaQueryList.prototype, ['change']);
   G.MediaQueryList = MediaQueryList;
-  G.matchMedia = function(q) {
-    const qs = String(q || '');
-    const m = _matchMediaNative ? !!_matchMediaNative(qs) : false;
-    return new MediaQueryList(qs, m);
-  };
+  G.matchMedia = function matchMedia(query) { return new MediaQueryList(_mediaLists, String(query)); };
 
   // --- performance: User Timing 3, Performance Timeline and Navigation Timing 2 ---
   const _perf = G.performance || { now() { return Date.now(); } };
@@ -27399,6 +27408,7 @@ bool fire_window_event(DomBridge& br, JSRuntime& rt, std::string_view event_type
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
     bool handled = dispatch_event_internal(&br, kWinNodeId, ev_root, false);
+    if (event_type == "resize" && !br.detached) run_message_task(br, "__brwsr_media_changed", nullptr, 0);
     rt.gcTop = gf.prev;
     return handled;
 }

@@ -1057,6 +1057,18 @@ void test_element_namespaces() {
     CHECK(p.expect("ns(g) + ns(g.firstChild)", "svgsvg"));
 }
 
+void test_media_query_lists() {
+    brwsr::Browser b(600, 400, true);
+    b.load_html("<html><body><script>var got = [], m = matchMedia('(min-width: 700px)'), other = matchMedia('(min-width: 10px)'); m.onchange = (e) => got.push('on ' + e.matches);"
+                "m.addListener((e) => got.push(e.media, e.type, e instanceof MediaQueryListEvent, e.target === m)); other.addEventListener('change', () => got.push('other'));</script></body></html>",
+                brwsr::Url::parse("https://example.com/"));
+    const auto run = [&](const char* code) { std::string out; b.js_engine().eval(code, &out); return out; };
+    CHECK(run("String(m.matches)") == "false");
+    b.resize(800, 400);
+    b.resize(900, 400);
+    CHECK(run("m.matches + ' ' + got.join()") == "true on true,(min-width: 700px),change,true,true");
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -1106,4 +1118,5 @@ void run_web_api_tests() {
     test_dom_exceptions();
     test_geometry();
     test_element_namespaces();
+    test_media_query_lists();
 }

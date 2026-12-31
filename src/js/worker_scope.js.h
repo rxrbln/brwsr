@@ -5,24 +5,6 @@
 
 R"JS(
   // --- Dedicated Workers (HTML 10.2) ---
-  // on<type> as an attribute of an interface: a listener that is called where the first handler was set
-  function _handlerAttributes(proto, types) {
-    for (const type of types) {
-      const handlers = new WeakMap(), key = 'on' + type;
-      Object.defineProperty(proto, key, {
-        get() { const h = handlers.get(this); return h ? h.fn : null; },
-        set(fn) {
-          let h = handlers.get(this);
-          if (!h) {
-            handlers.set(this, h = { fn: null });
-            this.addEventListener(type, (e) => { if (h.fn && h.fn.call(this, e) === false) e.preventDefault(); });
-          }
-          h.fn = typeof fn === 'function' ? fn : null;
-        },
-        enumerable: true, configurable: true
-      });
-    }
-  }
   // Both ends of the port send [value] or, for an error, [message, address, line, column]
   const _workerPorts = new WeakMap();
   const _workerFail = "Failed to construct 'Worker': ";
