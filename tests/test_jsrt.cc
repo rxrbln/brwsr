@@ -1241,6 +1241,28 @@ void test_random_differs_between_starts() {
 #endif
 }
 
+// The window hears of an error that ends a <script>; one from elsewhere tells nothing about itself
+void test_script_errors() {
+    LoopbackServer server("throw new Error('from ' + document.currentScript.id)");
+    CHECK(server.ok());
+    std::string elsewhere = server.url("/x.js");
+    elsewhere.replace(elsewhere.find("127.0.0.1"), 9, "localhost");
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body><script>var log = []; onerror = (m, src, l, c, e) => { log.push('on ' + m + (e ? e.name : e)); };"
+                      "addEventListener('error', (e) => { if (e.target === window) { log.push(e.message + (e.filename ? '' : ' no file')); e.preventDefault(); } });</script>"
+                      "<script id=a>throw new Error('from ' + document.currentScript.id)</script><script id=b>}</script><script id=c src='/x.js' onload='log.push(1)'></script>"
+                      "<script id=d src='" + elsewhere + "' onload='log.push(2)'></script><script>log.push('end')</script></body>", brwsr::Url::parse(server.url("/"))));
+    std::string res;
+    for (int i = 0; i < 100 && (!b.js_engine().eval("log.join('|')", &res) || res.find("|2") == std::string::npos); ++i) {
+        b.tick_frame(false, 1.0f / 60.0f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool ok = res.starts_with("on from aError|from a|on ") && res.find("SyntaxError|") != std::string::npos &&
+                    res.find("|on from cError|from c|1|on Script error.null|Script error. no file|2|end") != std::string::npos;
+    if (!ok) std::fprintf(stderr, "  got: %s\n", res.c_str());
+    CHECK(ok);
+}
+
 } // namespace
 
 int print_random_numbers() {
@@ -1249,6 +1271,7 @@ int print_random_numbers() {
 }
 
 void run_jsrt_tests() {
+    test_script_errors();
     test_random_differs_between_starts();
     test_globals_in_compiled_code();
     if (!brwsr::JsEngine().available()) return;

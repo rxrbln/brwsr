@@ -387,6 +387,8 @@ private:
     bool drain_async_fetches();
     void run_scripts(Node* node);
     bool run_inline_script(Node* script);
+    bool script_error_readable(const Node* script, const std::string& url) const;
+    void script_failed(const std::string& label, const std::string& error, bool muted);
     int64_t initial_load_elapsed_ms() const;
     int64_t initial_load_remaining_ms() const;
     void update_page(bool load_page_iframes);

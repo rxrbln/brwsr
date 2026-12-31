@@ -243,6 +243,8 @@ public:
     bool resolve_blob_url(std::string_view url, std::string& out_data);
     void set_current_script(Node* script_node);
     Node* current_script() const;
+    // The error that the last evaluation of a <script> ended with, as an event of the window; muted: without its content
+    void report_script_error(bool muted);
     // Runs an inline script that another script inserted, at once; false if its document is not shown
     void set_inline_script_runner(std::function<bool(Node*)> run);
     std::string element_nonce(const Node& element) const; // its [[CryptographicNonce]]

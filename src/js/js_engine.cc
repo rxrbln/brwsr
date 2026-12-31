@@ -3234,7 +3234,7 @@ template <typename F> [[gnu::noinline]] void run_guarded(JSRuntime& rt, DomBridg
     br.dispatch_depth = depth;
 }
 
-void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val);
+void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message = nullptr);
 
 [[gnu::noinline]] void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
     DomBridge* br = get_bridge(&rt);
@@ -3247,7 +3247,10 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val);
     run_guarded(rt, *br, [&] { publish_uncaught_error(rt, br, err_val); });
 }
 
-void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val) {
+// script_message: of a <script> whose error the page may not read; empty if it may, the console has it already
+void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message) {
+    const bool muted = script_message && *script_message;
+    if (muted) err_val = JS_NULL;
     JSVal roots[3] = { err_val, JS_UNDEF, JS_UNDEF }; // err, msg, ev
     GcFrame gf{rt.gcTop, roots, 3};
     rt.gcTop = &gf;
@@ -3269,6 +3272,8 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val) {
             rt.errTop = ef.prev;
         }
     }
+    if (muted) msg_str = script_message;
+    const std::string source = muted ? std::string() : br->url;
     roots[1] = fromPtr(TAG_STR, rt.newString(msg_str));
 
     JSObject* err_proto = rt.eventProto ? rt.eventProto : rt.objProto;
@@ -3287,7 +3292,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val) {
     rt.setObjProp(ev, rt.internProp("target"), rt.globalThisVal);
     rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
     rt.setObjProp(ev, rt.internProp("message"), roots[1]);
-    rt.setObjProp(ev, rt.internProp("filename"), fromPtr(TAG_STR, rt.newString(br->url)));
+    rt.setObjProp(ev, rt.internProp("filename"), fromPtr(TAG_STR, rt.newString(source)));
     rt.setObjProp(ev, rt.internProp("lineno"), fromNum(0.0));
     rt.setObjProp(ev, rt.internProp("colno"), fromNum(0.0));
     rt.setObjProp(ev, rt.internProp("error"), roots[0]);
@@ -3303,7 +3308,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val) {
         ErrFrame ef;
         rt.pushErrFrame(ef);
         if (setjmp(ef.env) == 0) {
-            JSVal args[5] = { roots[1], fromPtr(TAG_STR, rt.newString(br->url)), fromNum(0.0), fromNum(0.0), roots[0] };
+            JSVal args[5] = { roots[1], fromPtr(TAG_STR, rt.newString(source)), fromNum(0.0), fromNum(0.0), roots[0] };
             GcFrame gf2{rt.gcTop, args, 5};
             rt.gcTop = &gf2;
             rt.call(onerr, rt.globalThisVal, args, 5);
@@ -3343,7 +3348,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val) {
     }
 
     // Record uncaught async/timer errors and report to stderr if not canceled by error listeners
-    if (!br->detached && !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")))) {
+    if (!script_message && !br->detached && !isTruthy(rt.getObjProp(ev, rt.internProp("defaultPrevented")))) {
         std::string stack_str;
         if (isTag(roots[0], TAG_OBJ)) {
             ErrFrame ef;
@@ -24943,6 +24948,19 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
     }
 }
 
+void JsEngine::report_script_error(bool muted) {
+    const auto state = _impl->runtimes.page();
+    if (!state || !state->rt || state->bridge.detached || state->bridge.reporting_error) return;
+    JSRuntime& rt = *state->rt;
+    DomBridge& br = state->bridge;
+    const RunningScope running(br);
+    {
+        BoolFlagGuard guard(br.reporting_error);
+        run_guarded(rt, br, [&] { publish_uncaught_error(rt, &br, rt.thrownVal, muted ? "Script error." : ""); });
+    }
+    if (rt.callDepth == 0) drain_microtasks_safe(rt);
+}
+
 bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
                            std::string* out_result, std::string* out_error) {
     return Impl::eval_module(_impl->runtimes.page(), code, module_url, out_result, out_error);
@@ -26788,6 +26806,7 @@ bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view, std::string
 bool JsEngine::scroll_iframe_window(Node*, float) { return false; }
 bool JsEngine::resolve_blob_url(std::string_view, std::string&) { return false; }
 void JsEngine::set_current_script(Node*) {}
+void JsEngine::report_script_error(bool) {}
 Node* JsEngine::current_script() const { return nullptr; }
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }

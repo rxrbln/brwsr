@@ -117,7 +117,7 @@ void test_immediate_scripts() {
                       "</script></body>", brwsr::Url::parse("https://example.com/")));
     std::string res;
     CHECK(b.js_engine().eval("log.join()", &res));
-    const std::string want = "1,a,2,head,outer,3,4,b,5,6,c,d,7,e,8,9,job,inner job";
+    const std::string want = "1,a,2,head,outer,3,4,b,5,6,error x,c,d,7,e,8,9,job,inner job";
     if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
     CHECK(res == want);
     for (int i = 0; i < 20; ++i) b.tick_frame(false, 1.0f / 60.0f);
