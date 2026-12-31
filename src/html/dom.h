@@ -355,9 +355,9 @@ private:
 };
 
 // Preorder walk of an inclusive subtree without recursion. `f(Node*)` may return false to skip
-// the node's descendants; `deep` also enters shadow roots and template content.
+// the node's descendants; `deep` also enters shadow roots and, with `templates`, template content.
 template <class N, class F>
-void walk_nodes(N* start, bool deep, F&& f) {
+void walk_nodes(N* start, bool deep, F&& f, bool templates = true) {
     if (!start) return;
     std::vector<N*> work;
     for (N* n = start;;) {
@@ -368,13 +368,29 @@ void walk_nodes(N* start, bool deep, F&& f) {
             for (size_t i = n->children.size(); i-- > 0;) {
                 if (N* ch = n->children[i].get()) work.push_back(ch);
             }
-            if (deep && n->template_content) work.push_back(n->template_content.get());
+            if (deep && templates && n->template_content) work.push_back(n->template_content.get());
             if (deep && n->shadow_root) work.push_back(n->shadow_root.get());
         }
         if (work.empty()) return;
         n = work.back();
         work.pop_back();
     }
+}
+
+// First node in walk_nodes() order that satisfies `pred`, or null.
+template <class N, class P>
+N* find_in_tree(N* start, bool deep, P&& pred) {
+    if (!start) return nullptr;
+    std::vector<N*> work{start};
+    while (!work.empty()) {
+        N* n = work.back();
+        work.pop_back();
+        if (pred(n)) return n;
+        for (size_t i = n->children.size(); i-- > 0;) work.push_back(n->children[i].get());
+        if (deep && n->template_content) work.push_back(n->template_content.get());
+        if (deep && n->shadow_root) work.push_back(n->shadow_root.get());
+    }
+    return nullptr;
 }
 
 Sandbox sandbox_of(const Node& frame);

@@ -611,6 +611,33 @@ void test_cross_site_frame_event_handlers() {
     CHECK(ascii_lower(api.requests()).find("\r\norigin: http://127.0.0.1:" + site.port + "\r\n") != std::string::npos);
 }
 
+// Trees as deep as script likes: every walk must work without recursion.
+void test_deep_script_tree() {
+    const std::string build = "function deep(n, leaf) { var e = document.createElement(leaf);"
+                              " for (var i = 1; i < n; ++i) { var p = document.createElement('div'); p.appendChild(e); e = p; }"
+                              " return e; }";
+    Page p("<html><body></body></html>");
+    CHECK(p.eval(build + "var a = deep(20000, 'slot'); a.outerHTML.length") == std::to_string(19999 * 11 + 13));
+    CHECK(p.eval("var c = a.cloneNode(true); c.isEqualNode(a) && c !== a") == "true");
+    CHECK(p.eval("c.getElementsByTagName('slot').length") == "1");
+    CHECK(p.eval("document.body.appendChild(a); document.getElementsByTagName('slot').length") == "1");
+    CHECK(p.eval("var s = document.getElementsByTagName('slot')[0]; document.body.innerHTML = '';"
+                 "s.isConnected === false && document.body.childNodes.length") == "0");
+    CHECK(p.eval("a = c = s = null; for (var i = 0; i < 200; ++i) document.body.innerHTML = '<p>x</p>'; 1") == "1");
+}
+
+void test_deep_tree_in_browser() {
+    const Url u = Url::parse("http://127.0.0.1:1/");
+    Browser b(800, 600, true);
+    b.load_html("<html><body><div id=r style='display:none'></div><script>var e = document.createElement('p');"
+                "for (var i = 0; i < 20000; ++i) { var p = document.createElement('div'); p.appendChild(e); e = p; }"
+                "document.getElementById('r').appendChild(e);</script></body></html>", u);
+    b.update();
+    b.tick_frame(true, 0.016f);
+    CHECK(b.dom_node_count() > 20000);
+    CHECK(b.load_html("<body>next</body>", u));
+}
+
 // Drives a headless Browser with input events on a page whose handlers rebuild the content.
 // The base address is a closed loopback port: a stray navigation fails at once, without leaving the machine.
 struct InputPage {
@@ -806,6 +833,8 @@ void run_life_tests() {
     test_meta_refresh_javascript();
     test_frame_event_handlers();
     test_cross_site_frame_event_handlers();
+    test_deep_script_tree();
+    test_deep_tree_in_browser();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();
     test_no_default_action_on_destroyed_target();

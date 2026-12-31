@@ -574,16 +574,26 @@ static bool is_iframe_same_origin(const DomBridge* b, const Node* iframe, std::s
     return same_origin(b->url, eff);
 }
 
-bool subtree_has_wrapper(const DomBridge* b, const Node* n) {
-    if (!b || !n || (b->node_wrappers.empty() && b->iframe_doc_wrappers.empty())) return false;
-    if (n->id != 0 && (b->node_wrappers.count(n->id) || b->iframe_doc_wrappers.count(n->id))) return true;
-    if (n->shadow_root && subtree_has_wrapper(b, n->shadow_root.get())) return true;
-    if (n->template_content && subtree_has_wrapper(b, n->template_content.get())) return true;
-    if (n->iframe_doc && n->iframe_doc->root && subtree_has_wrapper(b, n->iframe_doc->root.get())) return true;
-    for (const auto& ch : n->children) {
-        if (subtree_has_wrapper(b, ch.get())) return true;
+// find_in_tree() that also searches the documents of frames
+template <class N, class P>
+N* find_with_frames(N* n, P&& pred) {
+    std::vector<N*> frames;
+    for (size_t i = 0; n; n = frames[i++]) {
+        N* hit = find_in_tree(n, true, [&](N* c) {
+            if (c->iframe_doc && c->iframe_doc->root) frames.push_back(c->iframe_doc->root.get());
+            return pred(c);
+        });
+        if (hit) return hit;
+        if (i == frames.size()) break;
     }
-    return false;
+    return nullptr;
+}
+
+bool subtree_has_wrapper(const DomBridge* b, const Node* n) {
+    if (!b || (b->node_wrappers.empty() && b->iframe_doc_wrappers.empty())) return false;
+    return find_with_frames(n, [&](const Node* c) {
+        return c->id != 0 && (b->node_wrappers.count(c->id) || b->iframe_doc_wrappers.count(c->id));
+    }) != nullptr;
 }
 
 void untrack_subtree_all(DomBridge* b, Node* root) {
@@ -709,21 +719,7 @@ std::string kebab_to_camel(std::string_view s) {
 }
 
 Node* find_in_subtree(Node* n, uint32_t nid) {
-    if (!n) return nullptr;
-    if (n->id == nid) return n;
-    if (n->shadow_root) {
-        if (Node* hit = find_in_subtree(n->shadow_root.get(), nid)) return hit;
-    }
-    if (n->template_content) {
-        if (Node* hit = find_in_subtree(n->template_content.get(), nid)) return hit;
-    }
-    if (n->iframe_doc && n->iframe_doc->root) {
-        if (Node* hit = find_in_subtree(n->iframe_doc->root.get(), nid)) return hit;
-    }
-    for (const auto& ch : n->children) {
-        if (Node* hit = find_in_subtree(ch.get(), nid)) return hit;
-    }
-    return nullptr;
+    return find_with_frames(n, [nid](const Node* c) { return c->id == nid; });
 }
 
 Node* find_node(DomBridge* b, uint32_t nid) {
@@ -955,12 +951,7 @@ Node* find_enclosing_shadow_root(Node* n) {
 }
 
 bool subtree_has_slot(const Node* n) {
-    if (!n) return false;
-    if (is_real_element(n) && n->tag == "slot") return true;
-    for (const auto& ch : n->children) {
-        if (subtree_has_slot(ch.get())) return true;
-    }
-    return false;
+    return find_in_tree(n, false, [](const Node* c) { return is_real_element(c) && c->tag == "slot"; }) != nullptr;
 }
 
 void notify_slot_change(DomBridge* br, JSRuntime* r, Node* sr) {
@@ -1060,37 +1051,42 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
     return false;
 }
 
-std::unique_ptr<Node> clone_node_rec(DomBridge* br, Document* doc, const Node* src, bool deep) {
-    if (!doc || !src) return nullptr;
-    auto copy = std::make_unique<Node>();
-    copy->type = src->type;
-    copy->tag = src->tag;
-    copy->text = src->text;
-    copy->attrs = src->attrs;
-    (src->owner_doc ? static_cast<Document*>(src->owner_doc) : doc)->adopt(copy.get());
-    if (br) {
-        auto nit = br->crypto_nonces.find(src->id);
-        if (nit != br->crypto_nonces.end()) {
-            br->crypto_nonces[copy->id] = nit->second;
+std::unique_ptr<Node> clone_node(DomBridge* br, Document* doc, Document* owner, const Node* src, bool deep) {
+    if (!doc || !owner || !src) return nullptr;
+    auto copy_one = [&](const Node* from) {
+        auto copy = std::make_unique<Node>();
+        copy->type = from->type;
+        copy->tag = from->tag;
+        copy->text = from->text;
+        copy->attrs = from->attrs;
+        owner->adopt(copy.get());
+        if (br) {
+            auto nit = br->crypto_nonces.find(from->id);
+            if (nit != br->crypto_nonces.end()) {
+                const std::string nonce = nit->second;
+                br->crypto_nonces[copy->id] = nonce;
+            }
         }
+        if (copy->is_element() && doc->defined_custom_elements.count(copy->tag))
+            copy->custom_defined = true;
+        return copy;
+    };
+    auto top = copy_one(src);
+    std::vector<std::pair<const Node*, Node*>> work;
+    if (deep) work.emplace_back(src, top.get());
+    while (!work.empty()) {
+        const auto [from, to] = work.back();
+        work.pop_back();
+        if (from->is_element() && from->tag == "template" && from->template_content) {
+            to->template_content = copy_one(from->template_content.get());
+            work.emplace_back(from->template_content.get(), to->template_content.get());
+        }
+        for (const auto& ch : from->children) work.emplace_back(ch.get(), to->append_child(copy_one(ch.get())));
     }
-    if (copy->is_element() && doc->defined_custom_elements.count(copy->tag))
-        copy->custom_defined = true;
-    if (deep) {
-        if (src->is_element() && src->tag == "template" && src->template_content) {
-            copy->template_content = clone_node_rec(br, doc, src->template_content.get(), true);
-        }
-        for (const auto& ch : src->children) {
-            auto ch_copy = clone_node_rec(br, doc, ch.get(), true);
-            if (ch_copy) copy->append_child(std::move(ch_copy));
-        }
-    }
-    return copy;
+    return top;
 }
 
-bool nodes_equal_rec(const Node* a, const Node* b) {
-    if (a == b) return true;
-    if (!a || !b) return false;
+bool same_node_data(const Node* a, const Node* b) {
     if (a->type != b->type) return false;
     const bool a_frag = is_fragment(a);
     const bool b_frag = is_fragment(b);
@@ -1113,10 +1109,17 @@ bool nodes_equal_rec(const Node* a, const Node* b) {
             break;
         }
     }
-    if (a->children.size() != b->children.size()) return false;
-    for (size_t i = 0; i < a->children.size(); ++i) {
-        if (!nodes_equal_rec(a->children[i].get(), b->children[i].get()))
-            return false;
+    return a->children.size() == b->children.size();
+}
+
+bool nodes_equal(const Node* a, const Node* b) {
+    std::vector<std::pair<const Node*, const Node*>> work{{a, b}};
+    while (!work.empty()) {
+        const auto [x, y] = work.back();
+        work.pop_back();
+        if (x == y) continue;
+        if (!x || !y || !same_node_data(x, y)) return false;
+        for (size_t i = 0; i < x->children.size(); ++i) work.emplace_back(x->children[i].get(), y->children[i].get());
     }
     return true;
 }
@@ -1125,7 +1128,7 @@ bool nodes_equal_js(JSRuntime* r, JSVal a, JSVal b, int depth) {
     if (a == b) return true;
     if (depth > 128 || !isTag(a, TAG_OBJ) || !isTag(b, TAG_OBJ)) return false;
     if (Node* na = unwrap_node(r, a)) {
-        if (Node* nb = unwrap_node(r, b)) return nodes_equal_rec(na, nb);
+        if (Node* nb = unwrap_node(r, b)) return nodes_equal(na, nb);
     }
     JSVal ab_roots[2] = {a, b};
     GcFrame gf_ab{r->gcTop, ab_roots, 2};
@@ -1246,39 +1249,48 @@ void append_escaped_attr(std::string& out, std::string_view s) {
     }
 }
 
-void serialize_html_node(const Node* n, std::string& out, bool raw_text = false) {
-    if (!n) return;
-    if (n->type == NodeType::Text) {
-        if (raw_text) out += n->text;
-        else append_escaped_text(out, n->text);
-        return;
+void serialize_html_node(const Node* start, std::string& out, bool start_raw = false) {
+    struct Item { const Node* n; bool raw; bool close; };
+    std::vector<Item> work{{start, start_raw, false}};
+    while (!work.empty()) {
+        const auto [n, raw_text, close] = work.back();
+        work.pop_back();
+        if (!n) continue;
+        if (close) {
+            out += "</";
+            out += n->tag;
+            out.push_back('>');
+            continue;
+        }
+        if (n->type == NodeType::Text) {
+            if (raw_text) out += n->text;
+            else append_escaped_text(out, n->text);
+            continue;
+        }
+        if (n->type == NodeType::Comment) {
+            out += "<!--";
+            out += n->text;
+            out += "-->";
+            continue;
+        }
+        bool child_raw = false;
+        if (n->type != NodeType::Document && !is_fragment(n)) {
+            out.push_back('<');
+            out += n->tag;
+            for (const auto& kv : n->attrs) {
+                out.push_back(' ');
+                out += kv.first;
+                out += "=\"";
+                append_escaped_attr(out, kv.second);
+                out.push_back('"');
+            }
+            out.push_back('>');
+            if (is_void_tag(n->tag)) continue;
+            child_raw = (n->tag == "script" || n->tag == "style");
+            work.push_back({n, false, true});
+        }
+        for (size_t i = n->children.size(); i-- > 0;) work.push_back({n->children[i].get(), child_raw, false});
     }
-    if (n->type == NodeType::Comment) {
-        out += "<!--";
-        out += n->text;
-        out += "-->";
-        return;
-    }
-    if (n->type == NodeType::Document || is_fragment(n)) {
-        for (const auto& ch : n->children) serialize_html_node(ch.get(), out, false);
-        return;
-    }
-    out.push_back('<');
-    out += n->tag;
-    for (const auto& kv : n->attrs) {
-        out.push_back(' ');
-        out += kv.first;
-        out += "=\"";
-        append_escaped_attr(out, kv.second);
-        out.push_back('"');
-    }
-    out.push_back('>');
-    if (is_void_tag(n->tag)) return;
-    bool child_raw = (n->tag == "script" || n->tag == "style");
-    for (const auto& ch : n->children) serialize_html_node(ch.get(), out, child_raw);
-    out += "</";
-    out += n->tag;
-    out.push_back('>');
 }
 
 std::string serialize_inner_html(const Node* n) {
@@ -1290,10 +1302,9 @@ std::string serialize_inner_html(const Node* n) {
 }
 
 void find_tag_subtree(Node* n, std::string_view tag_low, std::vector<Node*>& out, bool include_self) {
-    if (!n) return;
-    if (include_self && is_real_element(n) && (tag_low == "*" || n->tag == tag_low))
-        out.push_back(n);
-    for (const auto& ch : n->children) find_tag_subtree(ch.get(), tag_low, out, true);
+    walk_nodes(n, false, [&](Node* c) {
+        if ((include_self || c != n) && is_real_element(c) && (tag_low == "*" || c->tag == tag_low)) out.push_back(c);
+    });
 }
 
 std::string_view resolve_node_ns(const Node* n, std::string_view prefix) {
@@ -1312,10 +1323,10 @@ std::string_view resolve_node_ns(const Node* n, std::string_view prefix) {
     return {};
 }
 
-void find_tag_ns_subtree(Node* n, std::string_view ns, std::string_view local_low,
+void find_tag_ns_subtree(Node* top, std::string_view ns, std::string_view local_low,
                          std::vector<Node*>& out, bool include_self) {
-    if (!n) return;
-    if (include_self && is_real_element(n)) {
+    walk_nodes(top, false, [&](Node* n) {
+        if ((!include_self && n == top) || !is_real_element(n)) return;
         std::string_view full = n->tag;
         size_t colon = full.find(':');
         std::string_view prefix = (colon != std::string_view::npos) ? full.substr(0, colon) : std::string_view{};
@@ -1340,20 +1351,18 @@ void find_tag_ns_subtree(Node* n, std::string_view ns, std::string_view local_lo
             }
             if (ns_ok) out.push_back(n);
         }
-    }
-    for (const auto& ch : n->children) find_tag_ns_subtree(ch.get(), ns, local_low, out, true);
+    });
 }
 
 void find_class_subtree(Node* n, const std::vector<std::string_view>& classes, std::vector<Node*>& out, bool include_self) {
-    if (!n || classes.empty()) return;
-    if (include_self && is_real_element(n)) {
-        bool all = true;
-        for (auto c : classes) {
-            if (!n->has_class(c)) { all = false; break; }
+    if (classes.empty()) return;
+    walk_nodes(n, false, [&](Node* c) {
+        if ((!include_self && c == n) || !is_real_element(c)) return;
+        for (auto cls : classes) {
+            if (!c->has_class(cls)) return;
         }
-        if (all) out.push_back(n);
-    }
-    for (const auto& ch : n->children) find_class_subtree(ch.get(), classes, out, true);
+        out.push_back(c);
+    });
 }
 
 JSVal wrap_node(DomBridge* b, Node* n);
@@ -15744,8 +15753,7 @@ void parse_import_map_into(DomBridge* b, std::string_view json_text) {
 
 void refresh_import_maps(DomBridge* b) {
     if (!b || !b->doc || !b->doc->root) return;
-    std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n) return;
+    walk_nodes(b->doc->root.get(), false, [&](Node* n) {
         if (n->is_element() && n->tag == "script") {
             std::string t = ascii_lower(trim(n->attr("type")));
             if (t == "importmap") {
@@ -15754,9 +15762,7 @@ void refresh_import_maps(DomBridge* b) {
                 }
             }
         }
-        for (const auto& ch : n->children) walk(ch.get());
-    };
-    walk(b->doc->root.get());
+    });
 }
 
 bool match_import_map_entry(const std::unordered_map<std::string, std::string>& map,
@@ -16237,9 +16243,19 @@ static std::string collect_inner_text(const Node* root) {
         while (!out.empty() && out.back() == ' ') out.pop_back();
         if (!out.empty() && out.back() != '\n') out.push_back('\n');
     };
-    auto walk = [&](auto&& self, const Node* node, bool in_pre) -> void {
-        for (const auto& ch_ptr : node->children) {
-            const Node* ch = ch_ptr.get();
+    struct Level { const Node* node; size_t next; bool in_pre; bool blk; size_t before; };
+    std::vector<Level> levels;
+    auto walk = [&](const Node* top, bool top_pre) {
+        levels.push_back({top, 0, top_pre, false, 0});
+        while (!levels.empty()) {
+            const auto [node, next, in_pre, node_blk, node_before] = levels.back();
+            if (next == node->children.size()) {
+                levels.pop_back();
+                if (node_blk && out.size() > node_before) push_break();
+                continue;
+            }
+            ++levels.back().next;
+            const Node* ch = node->children[next].get();
             if (!ch) continue;
             if (ch->is_text()) {
                 if (in_pre) {
@@ -16267,13 +16283,11 @@ static std::string collect_inner_text(const Node* root) {
             }
             bool blk = is_block_tag(ch->tag);
             if (blk) push_break();
-            size_t before = out.size();
-            self(self, ch, in_pre || ch->tag == "pre");
-            if (blk && out.size() > before) push_break();
+            levels.push_back({ch, 0, in_pre || ch->tag == "pre", blk, out.size()});
         }
     };
     bool root_pre = (root->is_element() && root->tag == "pre");
-    walk(walk, root, root_pre);
+    walk(root, root_pre);
     if (!root_pre) {
         while (!out.empty() && (out.back() == ' ' || out.back() == '\n')) out.pop_back();
         size_t start = 0;
@@ -17361,7 +17375,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* n = unwrap_node(r, th);
         if (!br || !br->doc || !n) return JS_NULL;
         bool deep = (argc > 0) && isTruthy(a[0]);
-        auto copy = clone_node_rec(br, n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc, n, deep);
+        Document* owner = n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc;
+        auto copy = clone_node(br, owner, owner, n, deep);
         if (!copy) return JS_NULL;
         Node* raw = copy.get();
         uint32_t nid = raw->id;
@@ -17395,7 +17410,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (th == a[0]) return JS_TRUE;
         Node* na = unwrap_node(r, th);
         Node* nb = unwrap_node(r, a[0]);
-        if (na && nb) return nodes_equal_rec(na, nb) ? JS_TRUE : JS_FALSE;
+        if (na && nb) return nodes_equal(na, nb) ? JS_TRUE : JS_FALSE;
         return nodes_equal_js(r, th, a[0], 0) ? JS_TRUE : JS_FALSE;
     }, "isEqualNode"));
 
@@ -17619,15 +17634,9 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         Node* root = unwrap_node(rr, th);
         if (!b2 || !root || ac < 1) return JS_NULL;
         std::string id = rr->toString(aa[0]);
-        std::function<Node*(Node*)> find_id = [&](Node* cur) -> Node* {
-            if (!cur) return nullptr;
-            if (cur->is_element() && cur->attr("id") == id) return cur;
-            for (const auto& ch : cur->children) {
-                if (Node* hit = find_id(ch.get())) return hit;
-            }
-            return nullptr;
-        };
-        return wrap_node(b2, find_id(root));
+        return wrap_node(b2, find_in_tree(root, false, [&](Node* cur) {
+            return cur->is_element() && cur->attr("id") == id;
+        }));
     }, "getElementById"));
     r->setObjProp(dobj, r->internProp("getElementsByTagName"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
         auto* b2 = get_bridge(rr);
@@ -17635,12 +17644,9 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         if (!b2 || !root || ac < 1) return wrap_html_collection(b2, {});
         std::string tag = ascii_lower(rr->toString(aa[0]));
         std::vector<Node*> out;
-        std::function<void(Node*)> walk = [&](Node* cur) {
-            if (!cur) return;
+        walk_nodes(root, false, [&](Node* cur) {
             if (cur->is_element() && (tag == "*" || cur->tag == tag)) out.push_back(cur);
-            for (const auto& ch : cur->children) walk(ch.get());
-        };
-        walk(root);
+        });
         return wrap_html_collection(b2, out);
     }, "getElementsByTagName"));
     r->setObjProp(dobj, r->internProp("getElementsByClassName"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
@@ -17659,12 +17665,9 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         if (!b2 || !root || ac < 1) return wrap_node_list(b2, {});
         std::string nm = rr->toString(aa[0]);
         std::vector<Node*> out;
-        std::function<void(Node*)> walk = [&](Node* cur) {
-            if (!cur) return;
+        walk_nodes(root, false, [&](Node* cur) {
             if (cur->is_element() && cur->attr("name") == nm) out.push_back(cur);
-            for (const auto& ch : cur->children) walk(ch.get());
-        };
-        walk(root);
+        });
         return wrap_node_list(b2, out);
     }, "getElementsByName"));
     r->setObjProp(dobj, r->internProp("querySelector"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
@@ -17737,19 +17740,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         Node* src = unwrap_node(rr, aa[0]);
         if (!src) return JS_NULL;
         bool deep = (ac >= 2) ? isTruthy(aa[1]) : false;
-        std::function<std::unique_ptr<Node>(const Node*)> clone_rec = [&](const Node* s) -> std::unique_ptr<Node> {
-            auto c = std::make_unique<Node>();
-            c->type = s->type;
-            c->tag = s->tag;
-            c->text = s->text;
-            c->attrs = s->attrs;
-            target_doc->adopt(c.get());
-            if (deep) {
-                for (const auto& ch : s->children) c->append_child(clone_rec(ch.get()));
-            }
-            return c;
-        };
-        auto cl = clone_rec(src);
+        auto cl = clone_node(b2, target_doc, target_doc, src, deep);
         Node* raw = cl.get();
         b2->detached_nodes[raw->id] = std::move(cl);
         return wrap_node(b2, raw);
@@ -18402,14 +18393,11 @@ void init_dom_bindings(DomBridge* b) {
         bool prevented = isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")));
         r->gcTop = gf.prev;
         if (prevented || br->detached || !br->doc) return JS_UNDEF;
-        std::function<void(Node*)> walk = [&](Node* n) {
-            if (!n) return;
+        walk_nodes(form, false, [&](Node* n) {
             if (n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select")) {
                 n->reset_control();
             }
-            for (const auto& ch : n->children) walk(ch.get());
-        };
-        walk(form);
+        });
         mark_dom_mutated(br->doc, form, true, true);
         return JS_UNDEF;
     }, "__brwsr_reset_form"));
@@ -20209,8 +20197,7 @@ void init_dom_bindings(DomBridge* b) {
         Document* doc = br->doc;
         if (br->win_name_gen != doc->_dom_gen) {
             br->win_name_map.clear();
-            std::function<void(Node*)> walk = [&](Node* cur) {
-                if (!cur) return;
+            walk_nodes(doc->root.get(), false, [&](Node* cur) {
                 if (cur->is_element()) {
                     std::string_view idv = cur->id_attr();
                     if (!idv.empty()) {
@@ -20226,9 +20213,7 @@ void init_dom_bindings(DomBridge* b) {
                         }
                     }
                 }
-                for (const auto& ch : cur->children) walk(ch.get());
-            };
-            walk(doc->root.get());
+            });
             br->win_name_gen = doc->_dom_gen;
         }
         auto it = br->win_name_map.find(key);
@@ -20303,25 +20288,26 @@ void init_dom_bindings(DomBridge* b) {
                 return t == "head" || t == "script" || t == "style" || t == "meta" ||
                        t == "link" || t == "title" || t == "template" || t == "noscript";
             };
-            std::function<bool(Node*)> walk = [&](Node* cur) -> bool {
-                if (!cur) return false;
-                if (cur->is_element() && skip_tag(cur->tag)) return false;
-                for (size_t i = cur->children.size(); i > 0; --i) {
-                    if (walk(cur->children[i - 1].get()) && single) return true;
+            std::vector<std::pair<Node*, bool>> work{{root, false}};
+            while (!work.empty()) {
+                const auto [cur, leave] = work.back();
+                work.pop_back();
+                if (!leave) {
+                    if (cur->is_element() && skip_tag(cur->tag)) continue;
+                    work.emplace_back(cur, true);
+                    for (const auto& ch : cur->children) work.emplace_back(ch.get(), false);
+                    continue;
                 }
-                if (is_real_element(cur)) {
-                    float rx = 0, ry = 0, rw = 0, rh = 0;
-                    if ((*br->layout_rect_query)(cur, rx, ry, rw, rh) &&
-                        rw > 0.0f && rh > 0.0f &&
-                        x >= static_cast<double>(rx) && x <= static_cast<double>(rx + rw) &&
-                        y >= static_cast<double>(ry) && y <= static_cast<double>(ry + rh)) {
-                        hits.push_back(cur);
-                        if (single) return true;
-                    }
+                if (!is_real_element(cur)) continue;
+                float rx = 0, ry = 0, rw = 0, rh = 0;
+                if ((*br->layout_rect_query)(cur, rx, ry, rw, rh) &&
+                    rw > 0.0f && rh > 0.0f &&
+                    x >= static_cast<double>(rx) && x <= static_cast<double>(rx + rw) &&
+                    y >= static_cast<double>(ry) && y <= static_cast<double>(ry + rh)) {
+                    hits.push_back(cur);
+                    if (single) break;
                 }
-                return false;
-            };
-            walk(root);
+            }
         }
         if (single) {
             return hits.empty() ? JS_NULL : wrap_node(br, hits[0]);
@@ -20459,12 +20445,9 @@ void init_dom_bindings(DomBridge* b) {
 
         // Collect & execute <script> tags written via document.write() inside the iframe realm
         std::vector<uint32_t> scripts;
-        std::function<void(Node*)> collect_sc = [&](Node* sn) {
-            if (!sn) return;
+        walk_nodes(sdoc->root.get(), false, [&](Node* sn) {
             if (sn->is_element() && sn->tag == "script") scripts.push_back(sn->id);
-            for (const auto& ch : sn->children) collect_sc(ch.get());
-        };
-        collect_sc(sdoc->root.get());
+        });
 
         // Resolve iframe URL for script evaluation
         std::string base_url = br->url;
@@ -21923,47 +21906,43 @@ bool wrapper_has_js_expandos(const JSRuntime* rt, const DomBridge* b, const JSOb
 }
 
 bool subtree_has_live_wrapper(const DomBridge* b, const Node* n) {
-    if (!b || !n) return false;
-    if (n->id != 0 && n->id == b->wrapping_node_id) return true;
-    auto wit = b->node_wrappers.find(n->id);
-    if (wit != b->node_wrappers.end() && wit->second &&
-        ((wit->second->flags & GC_PIN) || ObjSlabPool::isMarkedBit(wit->second)))
-        return true;
-    auto lit = b->listeners_by_node.find(n->id);
-    if (lit != b->listeners_by_node.end() && !lit->second.empty())
-        return true;
-    if (n->shadow_root && subtree_has_live_wrapper(b, n->shadow_root.get())) return true;
-    if (n->template_content && subtree_has_live_wrapper(b, n->template_content.get())) return true;
-    if (n->iframe_doc && n->iframe_doc->root && subtree_has_live_wrapper(b, n->iframe_doc->root.get())) return true;
-    for (const auto& ch : n->children) {
-        if (subtree_has_live_wrapper(b, ch.get())) return true;
-    }
-    return false;
+    if (!b) return false;
+    return find_with_frames(n, [&](const Node* c) {
+        if (c->id != 0 && c->id == b->wrapping_node_id) return true;
+        auto wit = b->node_wrappers.find(c->id);
+        if (wit != b->node_wrappers.end() && wit->second &&
+            ((wit->second->flags & GC_PIN) || ObjSlabPool::isMarkedBit(wit->second)))
+            return true;
+        auto lit = b->listeners_by_node.find(c->id);
+        return lit != b->listeners_by_node.end() && !lit->second.empty();
+    }) != nullptr;
 }
 
-void cleanup_reclaimed_subtree(DomBridge* b, Node* n) {
-    if (!b || !n) return;
-    if (n->shadow_root) cleanup_reclaimed_subtree(b, n->shadow_root.get());
-    if (n->template_content) cleanup_reclaimed_subtree(b, n->template_content.get());
-    if (n->iframe_doc && n->iframe_doc->root) {
-        b->iframe_root_to_el.erase(n->iframe_doc->root->id);
-        if (n->iframe_doc.use_count() <= 1) cleanup_reclaimed_subtree(b, n->iframe_doc->root.get());
+void cleanup_reclaimed_subtree(DomBridge* b, Node* top) {
+    if (!b || !top) return;
+    std::vector<Node*> trees{top};
+    for (size_t i = 0; i < trees.size(); ++i) {
+        walk_nodes(trees[i], true, [&](Node* n) {
+            if (n->iframe_doc && n->iframe_doc->root) {
+                b->iframe_root_to_el.erase(n->iframe_doc->root->id);
+                if (n->iframe_doc.use_count() <= 1) trees.push_back(n->iframe_doc->root.get());
+            }
+            uint32_t id = n->id;
+            // Clear host focused_node before clearing owner_doc so Document::set_focused never
+            // walks a freed iframe or detached node pointer.
+            if (b->doc && b->doc->focused_node == n) b->doc->focused_node = nullptr;
+            b->node_ptrs.erase(id);
+            b->node_wrappers.erase(id);
+            b->crypto_nonces.erase(id);
+            b->canvases.erase(id);
+            b->webgl_contexts.erase(id);
+            b->webgl2_nodes.erase(id);
+            b->dirty_webgl_nodes.erase(id);
+            b->iframe_doc_wrappers.erase(id);
+            b->iframe_root_to_el.erase(id);
+            b->iframe_doc_urls.erase(id);
+        });
     }
-    for (const auto& ch : n->children) cleanup_reclaimed_subtree(b, ch.get());
-    uint32_t id = n->id;
-    // Clear host focused_node before clearing owner_doc so Document::set_focused never
-    // walks a freed iframe or detached node pointer.
-    if (b->doc && b->doc->focused_node == n) b->doc->focused_node = nullptr;
-    b->node_ptrs.erase(id);
-    b->node_wrappers.erase(id);
-    b->crypto_nonces.erase(id);
-    b->canvases.erase(id);
-    b->webgl_contexts.erase(id);
-    b->webgl2_nodes.erase(id);
-    b->dirty_webgl_nodes.erase(id);
-    b->iframe_doc_wrappers.erase(id);
-    b->iframe_root_to_el.erase(id);
-    b->iframe_doc_urls.erase(id);
 }
 
 void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {

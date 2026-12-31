@@ -180,24 +180,20 @@ constexpr int     kMaxInitialNavHops         = 3;
 std::string_view find_first_base_href(Node* root) {
     if (!root) return {};
     std::string_view found;
-    std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n || !found.empty()) return;
+    walk_nodes(root, false, [&](Node* n) {
+        if (!found.empty()) return false;
         if (n->is_element()) {
-            if (n->tag == "noscript" || n->tag == "template") return;
+            if (n->tag == "noscript" || n->tag == "template") return false;
             if (n->tag == "base" && n->has_attr("href")) {
                 std::string_view h = trim_view(n->attr("href"));
                 if (!h.empty()) {
                     found = h;
-                    return;
+                    return false;
                 }
             }
         }
-        for (const auto& ch : n->children) {
-            walk(ch.get());
-            if (!found.empty()) return;
-        }
-    };
-    walk(root);
+        return true;
+    });
     return found;
 }
 
@@ -1123,10 +1119,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     }
     Url meta_refresh_url;
     {
-        std::function<void(Node*)> scan_meta = [&](Node* n) {
-            if (!n) return;
+        walk_nodes(_doc->root.get(), false, [&](Node* n) {
             if (n->is_element()) {
-                if (n->tag == "noscript" || n->tag == "template") return;
+                if (n->tag == "noscript" || n->tag == "template") return false;
                 if (n->tag == "meta" && n->has_attr("content")) {
                     if (!_viewport_meta.present && ascii_ieq(n->attr("name"), "viewport")) {
                         _viewport_meta = parse_viewport_meta(n->attr("content"));
@@ -1147,9 +1142,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                     }
                 }
             }
-            for (const auto& ch : n->children) scan_meta(ch.get());
-        };
-        scan_meta(_doc->root.get());
+            return true;
+        });
     }
     if (_current_url.scheme == "http" || _current_url.scheme == "https") {
         preload_html_subresources(html);
@@ -2184,20 +2178,18 @@ void Browser::collect_resources(Node* root) {
     // so display:none subtrees (e.g. mega-menus) never starve visible page media.
     sync_stylesheets();
 
-    std::vector<std::pair<Node*, Url>> fragment_reqs;
-    std::function<void(Node*)> walk = [&](Node* node) {
-        if (!node) return;
+    std::vector<std::pair<NodeRef, Url>> fragment_reqs;
+    walk_nodes(root, false, [&](Node* node) {
         if (node->is_element()) {
-            if (node->tag == "noscript" || node->tag == "template") return;
+            if (node->tag == "noscript" || node->tag == "template") return false;
             if (node->tag == "include-fragment" && node->has_attr("src") && fragment_reqs.size() < 4) {
                 Url fu = Url::resolve(base_url(), node->attr("src"));
                 if (is_url_allowed_from(_current_url, fu) && fu.host == _current_url.host && !is_tracker_host(fu.host))
                     fragment_reqs.emplace_back(node, fu);
             }
         }
-        for (const auto& ch : node->children) walk(ch.get());
-    };
-    walk(root);
+        return true;
+    });
 
     if (!fragment_reqs.empty() && (_initial_load_done || initial_load_elapsed_ms() < kInitialLoadTotalBudgetMs)) {
         std::vector<HttpRequest> freqs;
@@ -2215,7 +2207,8 @@ void Browser::collect_resources(Node* root) {
             if (ascii_istarts_with(head_trim, "<!doctype") || ascii_istarts_with(head_trim, "<html")) continue;
             auto fdoc = parse_html(body_txt);
             Node* fbody = fdoc ? fdoc->body() : nullptr;
-            if (!fbody || fbody->children.empty()) continue;
+            // An outer fragment replaces the ones nested in it
+            if (!fr.first || !fbody || fbody->children.empty()) continue;
             fr.first->clear_children();
             fr.first->insert_children_before(0, fbody->children.take_all());
         }
@@ -2598,11 +2591,10 @@ bool Browser::sync_stylesheets() {
     std::vector<SheetSlot> sheet_slots;
     std::unordered_map<std::string, HttpRequest> css_reqs;
 
-    std::function<void(Node*)> walk = [&](Node* node) {
-        if (!node) return;
+    walk_nodes(_doc->root.get(), false, [&](Node* node) {
         if (node->is_element()) {
             // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
-            if (node->tag == "noscript" || node->tag == "template") return;
+            if (node->tag == "noscript" || node->tag == "template") return false;
             if (node->tag == "style" && !node->has_attr("disabled")) {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
@@ -2641,9 +2633,8 @@ bool Browser::sync_stylesheets() {
         }
         // CSS Scoping L1 §3: Shadow DOM <style>/<link> are scoped to their shadow tree
         // and collected per-host in compute_styles() — never into the light-document cascade.
-        for (const auto& ch : node->children) walk(ch.get());
-    };
-    walk(_doc->root.get());
+        return true;
+    });
 
     // W3C CSSOM: document.adoptedStyleSheets apply after document stylesheets in cascade order
     for (const auto& acss : _doc->adopted_css) {
@@ -3021,13 +3012,12 @@ void Browser::collect_visible_images() {
         img_reqs.emplace_back(raw, std::move(req));
     };
 
-    std::function<void(Node*)> walk = [&](Node* node) {
-        if (!node) return;
+    walk_nodes(_doc->root.get(), true, [&](Node* node) {
         if (node->is_element()) {
-            if (node->tag == "noscript" || node->tag == "template") return;
+            if (node->tag == "noscript" || node->tag == "template") return false;
             auto sit = _styles.find(node);
             if (sit != _styles.end()) {
-                if (sit->second.display == Display::None) return;
+                if (sit->second.display == Display::None) return false;
                 if (!sit->second.background_image.empty())
                     queue_img(sit->second.background_image, true);
                 if (sit->second.before_style && sit->second.before_style->display != Display::None &&
@@ -3089,10 +3079,8 @@ void Browser::collect_visible_images() {
                 queue_img(std::string(node->attr("poster")), true);
             }
         }
-        if (node->shadow_root) walk(node->shadow_root.get());
-        for (const auto& ch : node->children) walk(ch.get());
-    };
-    walk(_doc->root.get());
+        return true;
+    }, false);
     _has_deferred_lazy_images = any_deferred_lazy;
 
     if (!img_reqs.empty()) {
@@ -3141,8 +3129,7 @@ void Browser::collect_visible_images() {
         }
     }
     // Sync decoded images onto <img> nodes so CanvasRenderingContext2D.drawImage(img, ...) works
-    std::function<void(Node*)> attach_imgs = [&](Node* node) {
-        if (!node) return;
+    walk_nodes(_doc->root.get(), true, [&](Node* node) {
         if (node->is_element() && node->tag == "img") {
             auto try_attach = [&](std::string_view k) -> bool {
                 if (k.empty()) return false;
@@ -3156,10 +3143,8 @@ void Browser::collect_visible_images() {
             if (!try_attach(node->attr("data-resolved-src")) && !try_attach(node->attr("src")))
                 try_attach(node->attr("data-src"));
         }
-        if (node->shadow_root) attach_imgs(node->shadow_root.get());
-        for (const auto& ch : node->children) attach_imgs(ch.get());
-    };
-    attach_imgs(_doc->root.get());
+        return true;
+    }, false);
 }
 
 bool Browser::drain_async_fetches() {
@@ -3412,8 +3397,7 @@ bool Browser::drain_async_fetches() {
             auto key_is_new = [&](std::string_view k) -> bool {
                 return !k.empty() && new_img_keys.find(std::string(k)) != new_img_keys.end();
             };
-            std::function<void(Node*)> attach_imgs = [&](Node* node) {
-                if (!node) return;
+            walk_nodes(_doc->root.get(), true, [&](Node* node) {
                 if (node->is_element()) {
                     if (node->tag == "img") {
                         std::string_view k1 = node->attr("data-resolved-src");
@@ -3442,10 +3426,8 @@ bool Browser::drain_async_fetches() {
                         }
                     }
                 }
-                if (node->shadow_root) attach_imgs(node->shadow_root.get());
-                for (const auto& ch : node->children) attach_imgs(ch.get());
-            };
-            attach_imgs(_doc->root.get());
+                return true;
+            }, false);
 
             // Smart paint-only path: when newly decoded images only attach to fixed-size <img>s
             // or CSS background-images, patch LayoutBox::image / bg_image in-place and skip relayout!
@@ -3561,14 +3543,9 @@ void Browser::run_scripts(Node* root) {
     // scripts dynamically inserted by an already-trusted script (document.createElement('script')).
     uint32_t initial_parser_max_id = 0u;
     if (!_initial_load_done && _executed_scripts.empty()) {
-        std::function<void(Node*)> find_max_id = [&](Node* n) {
-            if (!n) return;
-            if (static_cast<uint32_t>(n->id) > initial_parser_max_id) {
-                initial_parser_max_id = static_cast<uint32_t>(n->id);
-            }
-            for (const auto& ch : n->children) find_max_id(ch.get());
-        };
-        find_max_id(root);
+        walk_nodes(root, false, [&](const Node* n) {
+            initial_parser_max_id = std::max(initial_parser_max_id, static_cast<uint32_t>(n->id));
+        });
     }
 
     auto run_round = [&]() -> RoundResult {
@@ -3580,10 +3557,10 @@ void Browser::run_scripts(Node* root) {
         std::vector<NodeRef> onload_links;
         bool hit_batch_limit = false;
 
-        std::function<void(Node*)> walk = [&](Node* node) {
-            if (!node || hit_batch_limit) return;
+        walk_nodes(root, false, [&](Node* node) {
+            if (hit_batch_limit) return false;
             if (node->is_element()) {
-                if (node->tag == "noscript" || node->tag == "template") return;
+                if (node->tag == "noscript" || node->tag == "template") return false;
                 if (node->tag == "link" && node->has_attr("href")) {
                     std::string rel = ascii_lower(node->attr("rel"));
                     bool is_loadable_link = (rel.find("stylesheet") != std::string::npos) ||
@@ -3645,7 +3622,7 @@ void Browser::run_scripts(Node* root) {
                                     slots.push_back({node->id, false, is_mod, phase, true, {}, {}});
                                 } else if (ext_count >= kExtFetchBatchSize) {
                                     hit_batch_limit = true;
-                                    return;
+                                    return false;
                                 } else {
                                     _executed_scripts.insert(node->id);
                                     std::string ustr = su_str;
@@ -3687,12 +3664,8 @@ void Browser::run_scripts(Node* root) {
                     }
                 }
             }
-            for (const auto& ch : node->children) {
-                if (hit_batch_limit) break;
-                walk(ch.get());
-            }
-        };
-        walk(root);
+            return true;
+        });
 
         if (!onload_links.empty()) {
             if (sync_stylesheets() && _doc) _doc->mark_dirty();
@@ -4884,10 +4857,9 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     std::vector<HttpRequest> css_reqs;
     const Url client = client_url(_js.responsible_document_id(*iframe_node->iframe_doc));
 
-    std::function<void(Node*)> walk = [&](Node* node) {
-        if (!node) return;
+    walk_nodes(sdoc->root.get(), false, [&](Node* node) {
         if (node->is_element()) {
-            if (node->tag == "noscript" || node->tag == "template") return;
+            if (node->tag == "noscript" || node->tag == "template") return false;
             if (node->tag == "style" && !node->has_attr("disabled")) {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
@@ -4911,9 +4883,8 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
         }
         // CSS Scoping L1 §3: Shadow DOM <style>/<link> are scoped to their shadow tree
         // and collected per-host in compute_styles() — never into the light-document cascade.
-        for (const auto& ch : node->children) walk(ch.get());
-    };
-    walk(sdoc->root.get());
+        return true;
+    });
 
     for (const auto& acss : sdoc->adopted_css) {
         if (!acss.empty()) {
@@ -4979,15 +4950,13 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
         const Url iframe_base_url = sit0->second.base_url.valid ? sit0->second.base_url : sit0->second.url;
 
         std::vector<Node*> scripts;
-        std::function<void(Node*)> collect_scripts = [&](Node* sn) {
-            if (!sn) return;
-            if (sn->is_element() && (sn->tag == "noscript" || sn->tag == "template")) return;
+        walk_nodes(cur_n->iframe_doc->root.get(), false, [&](Node* sn) {
+            if (sn->is_element() && (sn->tag == "noscript" || sn->tag == "template")) return false;
             if (sn->is_element() && sn->tag == "script") {
                 if (!sn->script_started && !sit0->second.executed_scripts.count(sn->id)) scripts.push_back(sn);
             }
-            for (const auto& ch : sn->children) collect_scripts(ch.get());
-        };
-        collect_scripts(cur_n->iframe_doc->root.get());
+            return true;
+        });
         if (scripts.empty()) break;
 
         // HTML5 §4.12.1.1: classic scripts first, then defer/module, then async
@@ -5175,10 +5144,10 @@ void Browser::load_iframes(bool allow_remote) {
         Sandbox sandbox;
     };
     std::vector<PendingIframe> pending;
-    std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n || pending.size() >= 12) return;
+    walk_nodes(_doc->root.get(), false, [&](Node* n) {
+        if (pending.size() >= 12) return false;
         // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
-        if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return;
+        if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return false;
         if (n->is_element() && n->tag == "iframe") {
             std::string key;
             std::string sub_html;
@@ -5266,7 +5235,7 @@ void Browser::load_iframes(bool allow_remote) {
                 // third-party SSO/telemetry frames) while still loading hidden same-site
                 // first-party iframes (e.g. player/auth bridges on sibling subdomains).
                 if (!_initial_load_done && need_fetch && hidden && !same_site) {
-                    return;
+                    return false;
                 }
                 if (_layout) {
                     if (const LayoutBox* ib = _layout->find_box(n)) {
@@ -5280,9 +5249,8 @@ void Browser::load_iframes(bool allow_remote) {
                                                 navigated ? nav->second.req : HttpRequest{}, navigated ? nav->second.client_document : 0u, prio, iw, ih, sandbox_of(*n)});
             }
         }
-        for (const auto& ch : n->children) walk(ch.get());
-    };
-    walk(_doc->root.get());
+        return true;
+    });
 
     if (pending.empty()) {
         render_dirty_iframes();
@@ -6243,12 +6211,11 @@ size_t utf8_next_char(const std::string& s, size_t pos) {
 }
 
 void collect_select_opts(Node* sel, std::vector<Node*>& out) {
-    if (!sel) return;
-    for (const auto& ch : sel->children) {
-        if (!ch->is_element()) continue;
-        if (ch->tag == "option") out.push_back(ch.get());
-        else if (ch->tag == "optgroup") collect_select_opts(ch.get(), out);
-    }
+    walk_nodes(sel, false, [&](Node* n) {
+        if (n == sel) return true;
+        if (n->is_element() && n->tag == "option") out.push_back(n);
+        return n->is_element() && n->tag == "optgroup";
+    });
 }
 
 } // namespace
@@ -7008,15 +6975,13 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
             if (cur->has_attr("for")) {
                 ctl = _doc->get_element_by_id(cur->attr("for"));
             } else {
-                std::function<Node*(Node*)> find_ctl = [&](Node* n) -> Node* {
-                    for (const auto& ch : n->children) {
-                        if (ch->is_element() && (ch->tag == "input" || ch->tag == "textarea" || ch->tag == "select" || ch->tag == "button"))
-                            return ch.get();
-                        if (Node* f = find_ctl(ch.get())) return f;
-                    }
-                    return nullptr;
-                };
-                ctl = find_ctl(cur);
+                Node* first = nullptr;
+                walk_nodes(cur.get(), false, [&](Node* n) {
+                    if (!first && n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select" || n->tag == "button"))
+                        first = n;
+                    return first == nullptr;
+                });
+                ctl = first;
             }
             if (ctl && ctl != hit && !ctl->has_attr("disabled")) {
                 focus_node(ctl);
@@ -7044,15 +7009,13 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
                     Node* scope = owning_form(cur);
                     if (!scope) scope = _doc->root.get();
                     if (!rname.empty() && scope) {
-                        std::function<void(Node*)> uncheck = [&](Node* n) {
-                            if (!n) return;
+                        walk_nodes(scope, false, [&](Node* n) {
                             if (n->is_element() && n != cur && n->tag == "input" &&
                                 ascii_ieq(n->attr("type"), "radio") && n->attr("name") == rname) {
                                 n->set_checked(false);
                             }
-                            for (const auto& ch : n->children) uncheck(ch.get());
-                        };
-                        uncheck(scope);
+                            return true;
+                        });
                     }
                     cur->set_checked(true);
                     _doc->mark_dirty();
@@ -7166,11 +7129,10 @@ void Browser::cycle_focus(bool backwards) {
     };
     std::vector<FocusCand> positive;
     std::vector<FocusCand> regular;
-    std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n) return;
+    walk_nodes(_doc->root.get(), false, [&](Node* n) {
         if (n->is_element()) {
             auto sit = _styles.find(n);
-            if (sit != _styles.end() && sit->second.display == Display::None) return;
+            if (sit != _styles.end() && sit->second.display == Display::None) return false;
             if (is_tab_focusable(n, _styles)) {
                 int ti = 0;
                 if (n->has_attr("tabindex")) {
@@ -7181,9 +7143,8 @@ void Browser::cycle_focus(bool backwards) {
                 else regular.push_back({n, 0});
             }
         }
-        for (const auto& ch : n->children) walk(ch.get());
-    };
-    walk(_doc->root.get());
+        return true;
+    });
     std::stable_sort(positive.begin(), positive.end(),
                      [](const FocusCand& a, const FocusCand& b) { return a.tabindex < b.tabindex; });
 
@@ -7224,14 +7185,12 @@ void Browser::reset_form(NodeRef form) {
     bool dp = false;
     _js.dispatch_event(form, "reset", &dp);
     if (dp || !form) return;
-    std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n) return;
+    walk_nodes(form.get(), false, [&](Node* n) {
         if (n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select")) {
             n->reset_control();
         }
-        for (const auto& ch : n->children) walk(ch.get());
-    };
-    walk(form);
+        return true;
+    });
     if (_doc->focused_node && is_text_editable_input(_doc->focused_node)) {
         _focus_initial_value = _doc->focused_node->get_control_value();
     }
@@ -7247,8 +7206,7 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
 
     // Collect enabled named form controls (HTML5 §4.10.21)
     std::vector<std::pair<std::string, std::string>> pairs;
-    std::function<void(Node*)> walk = [&](Node* n) {
-        if (!n) return;
+    walk_nodes(form.get(), false, [&](Node* n) {
         if (n->is_element() && !n->has_attr("disabled")) {
             std::string_view name = n->attr("name");
             if (!name.empty()) {
@@ -7273,9 +7231,8 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
                 }
             }
         }
-        for (const auto& ch : n->children) walk(ch.get());
-    };
-    walk(form);
+        return true;
+    });
 
     std::string encoded;
     for (size_t i = 0; i < pairs.size(); ++i) {
@@ -8751,13 +8708,10 @@ void Browser::set_devtools_open(bool open) {
 size_t Browser::dom_node_count() const {
     if (!_doc || !_doc->root) return 0;
     size_t count = 0;
-    std::function<void(const Node*)> walk = [&](const Node* n) {
-        if (!n) return;
+    walk_nodes(_doc->root.get(), true, [&](const Node*) {
         ++count;
-        if (n->shadow_root) walk(n->shadow_root.get());
-        for (const auto& ch : n->children) walk(ch.get());
-    };
-    walk(_doc->root.get());
+        return true;
+    }, false);
     return count;
 }
 

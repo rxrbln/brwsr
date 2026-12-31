@@ -517,13 +517,12 @@ Node* Node::prev_element_sibling() const {
 }
 
 namespace {
-void collect_select_options(const Node* n, std::vector<Node*>& out) {
-    if (!n) return;
-    for (const auto& ch : n->children) {
-        if (!ch->is_element()) continue;
-        if (ch->tag == "option") out.push_back(ch.get());
-        else if (ch->tag == "optgroup") collect_select_options(ch.get(), out);
-    }
+void collect_select_options(const Node* sel, std::vector<Node*>& out) {
+    walk_nodes(const_cast<Node*>(sel), false, [&](Node* n) {
+        if (n == sel) return true;
+        if (n->is_element() && n->tag == "option") out.push_back(n);
+        return n->is_element() && n->tag == "optgroup";
+    });
 }
 } // namespace
 
