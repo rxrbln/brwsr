@@ -1249,6 +1249,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _initial_load_done = false;
     _pending_interactive_iframes = false;
     _load_event_pending = false;
+    _frames_left = false;
     _load_start_ms = mono_ms();
     _iframe_load_ms = 0;
     _total_ext_scripts = 0;
@@ -5332,7 +5333,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         return true;
     }
     if (_doc) {
-        if (_pending_interactive_iframes) {
+        if (_pending_interactive_iframes || _frames_left) {
             _pending_interactive_iframes = false;
             load_iframes(true);
         } else if (_headless || _doc->resources_dirty || _doc->dirty_layout || _doc->dirty_style) {
@@ -6461,8 +6462,8 @@ void Browser::load_iframes(bool allow_remote) {
     };
     std::vector<PendingIframe> pending;
     std::vector<NodeRef> blank_loaded;
+    _frames_left = false;
     walk_nodes(_doc->root.get(), false, [&](Node* n) {
-        if (pending.size() >= 12) return false;
         // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
         if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return false;
         if (n->is_element() && n->tag == "iframe") {
@@ -6486,6 +6487,7 @@ void Browser::load_iframes(bool allow_remote) {
                     sub_url = nav->second.req.url;
                     if (sub_url.scheme == "about") sub_html = "<!doctype html><html><head></head><body></body></html>";
                     need_fetch = sub_html.empty() && allow_remote_iframes;
+                    _frames_left |= sub_html.empty() && !need_fetch;
                     should_load = need_fetch || !sub_html.empty();
                 }
             } else if (n->has_attr("srcdoc")) {
@@ -6519,6 +6521,8 @@ void Browser::load_iframes(bool allow_remote) {
                             } else if (allow_remote_iframes) {
                                 need_fetch = true;
                                 should_load = true;
+                            } else {
+                                _frames_left = true;
                             }
                         }
                     }
@@ -6555,6 +6559,7 @@ void Browser::load_iframes(bool allow_remote) {
                 // third-party SSO/telemetry frames) while still loading hidden same-site
                 // first-party iframes (e.g. player/auth bridges on sibling subdomains).
                 if (!_initial_load_done && need_fetch && hidden && !same_site) {
+                    _frames_left = true;
                     return false;
                 }
                 frame_size(*n, iw, ih);
@@ -6601,10 +6606,13 @@ void Browser::load_iframes(bool allow_remote) {
 
     for (auto& item : pending) {
         if (item.need_fetch) {
-            if (mono_ms() >= iframe_deadline_ms) break;
-            if (item.navigated)
-                fetched_iframes[item.sub_url.str()] = std::make_shared<const HttpResponse>(_http.send(item.req, 8));
             auto it = fetched_iframes.find(item.sub_url.str());
+            if ((item.navigated || it == fetched_iframes.end()) && mono_ms() >= iframe_deadline_ms) {
+                _frames_left = true;
+                continue;
+            }
+            if (item.navigated)
+                it = fetched_iframes.insert_or_assign(item.sub_url.str(), std::make_shared<const HttpResponse>(_http.send(item.req, 8))).first;
             if (it == fetched_iframes.end() || !it->second || !it->second->ok() || it->second->body.empty()) {
                 if (it != fetched_iframes.end()) _failed_iframe_keys.insert(item.key);
                 continue;
@@ -12253,7 +12261,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 }
 
 bool Browser::has_active_work() const {
-    if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || (_load_event_pending && !load_event_delayed())) return true;
+    if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;
     if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||
         !_pending_async_scripts.empty() || !_pending_async_media.empty() ||

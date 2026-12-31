@@ -2091,6 +2091,21 @@ void test_load_event_waits() {
     CHECK(line_in(got, "lazy complete") && line_in(got, "markup interactive"));
 }
 
+// Each frame of a page loads, however many there are
+void test_many_frames() {
+    TestServer srv([](const std::string& req) {
+        if (req.compare(0, 11, "GET /frame?") == 0) return html("<script>parent.postMessage(location.search, '*')</script>");
+        std::string page = "<script>const seen = new Set(); addEventListener('message', (e) => { if (seen.add(e.data).size === 40) console.log('all'); });</script>";
+        for (int i = 0; i < 40; ++i) page += "<iframe src='/frame?" + std::to_string(i) + "'" + (i % 3 ? "" : " style='display:none'") + "></iframe>";
+        return html(page);
+    });
+    Browser b(800, 600, false);
+    if (!b.js_engine().available()) return;
+    b.set_progress_callback([](float, bool) {});
+    CHECK(b.navigate(srv.url("/page")));
+    CHECK(line_in(console_until(b, "\nall\n"), "all"));
+}
+
 // In a window everything but the load event goes on while an image hangs
 void test_hanging_image() {
     std::atomic<bool> let_go{false};
@@ -3643,6 +3658,7 @@ void run_net_tests() {
     test_media_src();
     test_load_event_waits();
     test_hanging_image();
+    test_many_frames();
     test_page_requests();
     test_page_navigations();
     test_location_assignment();

@@ -986,6 +986,7 @@ private:
     bool     _has_active_animations = false;
     bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
+    bool _frames_left = false; // load_iframes() had no time for all of them, or put them off until the page is there
     bool _load_event_pending = false; // the document is parsed, its load event is still due
     struct PendingNavigation {
         enum class Kind { None, Get, PostForm, Reload, Traverse };
