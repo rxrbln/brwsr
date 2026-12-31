@@ -1913,6 +1913,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case Display::TableColumn: out = "table-column"; break;
             case Display::ListItem:    out = "list-item"; break;
             }
+            // CSS Display 3 2.7: boxes that leave the lines, and items of flex and grid, are blocks
+            const ComputedStyle* up = pseudo.empty() ? nullptr : base_st;
+            if (pseudo.empty())
+                if (auto it = _styles.find(n->parent); it != _styles.end()) up = &it->second;
+            if (st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed ||
+                (up && (up->display == Display::Flex || up->display == Display::InlineFlex || up->display == Display::Grid || up->display == Display::InlineGrid))) {
+                if (out == "inline" || out == "inline-block") out = "block";
+                else if (out.starts_with("inline-")) out.erase(0, 7);
+                else if (out.starts_with("table-")) out = "block";
+            }
             return true;
         }
         if (prop == "visibility") { out = st.visible ? "visible" : "hidden"; return true; }

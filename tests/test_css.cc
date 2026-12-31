@@ -1990,13 +1990,16 @@ void test_containing_block() {
         <div style="width:200px"><div class=f></div><span><b id=a style="display:inline-block;width:95%;height:10px"></b></span></div>
         <div style="width:200px;clear:both"><div class=f></div><b id=b style="display:inline-block;width:20%;height:10px"></b></div>
         <div id=p style="clear:both"><div id=c class=r style="top:50%;height:10px"></div><span id=d class=r style="bottom:50%;left:10%">x</span></div>
-        <div id=q style="height:100px"><div id=e class=r style="top:50%;height:10px"></div><div id=g class=r style="bottom:calc(10% - 5px);height:10px"></div></div>)", Url::parse("https://block.test/"));
+        <div id=q style="height:100px"><div id=e class=r style="top:50%;height:10px"></div><div id=g class=r style="bottom:calc(10% - 5px);height:10px"></div></div>
+        <i id=h style="float:left"></i><div style="display:grid"><i id=i style="display:inline-flex"></i></div>)", Url::parse("https://block.test/"));
     b.update();
     auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
     CHECK(rect("a").w == 190.0f && rect("a").x == 0.0f && rect("a").y >= 40.0f);
     CHECK(std::fabs(rect("b").w - 40.0f) < 0.01f && rect("b").x == 150.0f);
     CHECK(rect("c").y == rect("p").y && rect("d").y >= rect("p").y + 9.0f && std::fabs(rect("d").x - 80.0f) < 0.01f);
     CHECK(rect("e").y == rect("q").y + 50.0f && rect("g").y == rect("q").y + 5.0f);
+    std::string out, err;
+    CHECK(b.js_engine().eval("['a','h','i'].map(i => getComputedStyle(document.getElementById(i)).display).join()", &out, &err) && out == "inline-block,block,flex");
 }
 
 // A declaration with an unknown keyword is dropped, the one before it stays
