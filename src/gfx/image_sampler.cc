@@ -12,6 +12,9 @@
 #ifndef BRWSR_KRNL
 #include <mutex>
 #endif
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 namespace brwsr {
 
@@ -87,6 +90,42 @@ inline int wrap_index(int64_t i, int n) {
 constexpr uint8_t kClearPx[4] = {0, 0, 0, 0};
 
 } // namespace
+
+void bilerp_scalar(const uint8_t* top, const uint8_t* bottom, uint32_t wx0, uint32_t wx1,
+                   uint32_t wy0, uint32_t wy1, uint8_t* out) {
+    const uint32_t w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
+    for (int k = 0; k < 4; ++k)
+        out[k] = static_cast<uint8_t>((top[k] * w00 + top[4 + k] * w10 + bottom[k] * w01 + bottom[4 + k] * w11 + 32768u) >> 16);
+}
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+namespace {
+// The same sum with NEON. Each row is summed first: wx0 + wx1 = 256 keeps it in 16 bits,
+// and the total is the same integer as the four products. All steps work on lanes, never
+// on wider words, so byte order does not matter.
+inline void bilerp_neon(const uint8_t* top, const uint8_t* bottom, uint32_t wx0, uint32_t wx1,
+                        uint32_t wy0, uint32_t wy1, uint8_t* out) {
+    const uint16x8_t wx = vcombine_u16(vdup_n_u16(static_cast<uint16_t>(wx0)), vdup_n_u16(static_cast<uint16_t>(wx1)));
+    const uint16x8_t t = vmulq_u16(vmovl_u8(vld1_u8(top)), wx);
+    const uint16x8_t b = vmulq_u16(vmovl_u8(vld1_u8(bottom)), wx);
+    const uint16x4_t h0 = vadd_u16(vget_low_u16(t), vget_high_u16(t));
+    const uint16x4_t h1 = vadd_u16(vget_low_u16(b), vget_high_u16(b));
+    const uint32x4_t sum = vmlal_n_u16(vmull_n_u16(h0, static_cast<uint16_t>(wy0)), h1, static_cast<uint16_t>(wy1));
+    uint8_t px[8];
+    vst1_u8(px, vmovn_u16(vcombine_u16(vrshrn_n_u32(sum, 16), vdup_n_u16(0))));
+    std::memcpy(out, px, 4);
+}
+} // namespace
+#endif
+
+void bilerp(const uint8_t* top, const uint8_t* bottom, uint32_t wx0, uint32_t wx1,
+            uint32_t wy0, uint32_t wy1, uint8_t* out) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+    bilerp_neon(top, bottom, wx0, wx1, wy0, wy1, out);
+#else
+    bilerp_scalar(top, bottom, wx0, wx1, wy0, wy1, out);
+#endif
+}
 
 std::vector<uint8_t> area_downscale_premul(const uint8_t* rgba, int w, int h, bool premultiplied,
                                            int dst_w, int dst_h) {
@@ -226,16 +265,26 @@ bool ImageSampler::row(double u, double v, double du, double dv, int n, uint8_t*
         return all_a == 255u;
     }
 
+    // Stores to `out` could alias the members; locals stay in registers.
+    const int64_t x0 = _x0, x1 = _x1, y0 = _y0, y1 = _y1;
+    const uint8_t* const px = _px;
+    const size_t stride = static_cast<size_t>(_w) * 4u;
+    const bool premul = _premul;
     for (int i = 0; i < n; ++i, uf += duf, vf += dvf, out += 4) {
         const int64_t ix = uf >> 16, iy = vf >> 16;
         const uint32_t wx1 = static_cast<uint32_t>((uf & 0xFFFF) + 128) >> 8, wx0 = 256u - wx1;
         const uint32_t wy1 = static_cast<uint32_t>((vf & 0xFFFF) + 128) >> 8, wy0 = 256u - wy1;
         const uint8_t *p00, *p10, *p01, *p11;
-        if (ix >= _x0 && ix + 1 < _x1 && iy >= _y0 && iy + 1 < _y1) {
-            p00 = texel(static_cast<int>(ix), static_cast<int>(iy));
+        if (ix >= x0 && ix + 1 < x1 && iy >= y0 && iy + 1 < y1) {
+            p00 = px + static_cast<size_t>(iy) * stride + static_cast<size_t>(ix) * 4u;
             p10 = p00 + 4;
-            p01 = p00 + static_cast<size_t>(_w) * 4u;
+            p01 = p00 + stride;
             p11 = p01 + 4;
+            if (premul || (p00[3] & p10[3] & p01[3] & p11[3]) == 255u) {
+                bilerp(p00, p01, wx0, wx1, wy0, wy1, out);
+                all_a &= out[3];
+                continue;
+            }
         } else {
             p00 = pick(ix, iy);
             p10 = pick(ix + 1, iy);
@@ -243,7 +292,7 @@ bool ImageSampler::row(double u, double v, double du, double dv, int n, uint8_t*
             p11 = pick(ix + 1, iy + 1);
         }
         const uint32_t w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
-        if (_premul || (p00[3] & p10[3] & p01[3] & p11[3]) == 255u) {
+        if (premul || (p00[3] & p10[3] & p01[3] & p11[3]) == 255u) {
             for (int k = 0; k < 4; ++k)
                 out[k] = static_cast<uint8_t>((p00[k] * w00 + p10[k] * w10 + p01[k] * w01 + p11[k] * w11 + 32768u) >> 16);
         } else {

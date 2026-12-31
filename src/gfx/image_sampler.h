@@ -49,6 +49,14 @@ private:
     Edge   _edge_x = Edge::Clamp, _edge_y = Edge::Clamp;
 };
 
+// Bilinear sum of the four channels of the texels `top`, `top + 4`, `bottom` and `bottom + 4`
+// with the weights of the two columns and of the two rows, each pair summing to 256. bilerp()
+// may use SIMD; bilerp_scalar() is the reference it must match bit for bit.
+void bilerp(const uint8_t* top, const uint8_t* bottom, uint32_t wx0, uint32_t wx1,
+            uint32_t wy0, uint32_t wy1, uint8_t* out);
+void bilerp_scalar(const uint8_t* top, const uint8_t* bottom, uint32_t wx0, uint32_t wx1,
+                   uint32_t wy0, uint32_t wy1, uint8_t* out);
+
 // Area-averages straight or premultiplied RGBA8 to a smaller premultiplied RGBA8 image.
 std::vector<uint8_t> area_downscale_premul(const uint8_t* rgba, int w, int h, bool premultiplied,
                                            int dst_w, int dst_h);

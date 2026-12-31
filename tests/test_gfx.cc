@@ -13,6 +13,7 @@
 #include "gfx/display_index.h"
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
+#include "gfx/image_sampler.h"
 #include "gfx/paint.h"
 #include "gfx/layer_ops.h"
 #include "gfx/paint_damage.h"
@@ -4092,6 +4093,83 @@ void test_use_of_files() {
 
 } // namespace
 
+// Bilinear rows agree with the plain formula for every weight, straight and premultiplied,
+// opaque and translucent texels, inside the image and clamped at its edges.
+void test_image_sampler_rows() {
+    uint32_t seed = 12345u;
+    auto next = [&] { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    size_t wrong = 0, checked = 0;
+    for (int round = 0; round < 400; ++round) {
+        const int w = 1 + static_cast<int>(next() % 40), h = 1 + static_cast<int>(next() % 40);
+        const bool premul = next() & 1;
+        const unsigned opaque_share = next() % 4; // 0: all opaque ... 3: mostly translucent
+        std::vector<uint8_t> img(static_cast<size_t>(w) * h * 4u);
+        for (size_t i = 0; i < img.size(); i += 4) {
+            uint32_t a = next() % 4 < opaque_share ? next() & 255u : 255u;
+            for (int k = 0; k < 3; ++k) img[i + k] = static_cast<uint8_t>(next() & 255u);
+            img[i + 3] = static_cast<uint8_t>(a);
+            if (premul) for (int k = 0; k < 3; ++k) img[i + k] = static_cast<uint8_t>(img[i + k] * a / 255u);
+        }
+        ImageSampler sampler(img.data(), w, h, premul);
+        auto texel = [&](int64_t x, int64_t y) {
+            x = std::clamp<int64_t>(x, 0, w - 1);
+            y = std::clamp<int64_t>(y, 0, h - 1);
+            return img.data() + (static_cast<size_t>(y) * w + static_cast<size_t>(x)) * 4u;
+        };
+        const int n = 1 + static_cast<int>(next() % 64);
+        // Fractions near 0 and 1 hit the weights 0 and 256.
+        auto coord = [&](int size) {
+            const double frac[] = {0.0, 0.5, 0.5 + 65407.0 / 65536.0, 0.5 + 65408.0 / 65536.0, (next() % 65536) / 65536.0};
+            return static_cast<double>(static_cast<int>(next() % (size + 2)) - 1) + frac[next() % 5];
+        };
+        const double u = coord(w), v = coord(h);
+        const double du = (static_cast<int>(next() % 4000) - 1000) / 1000.0, dv = (static_cast<int>(next() % 600) - 300) / 1000.0;
+        std::vector<uint8_t> out(static_cast<size_t>(n) * 4u);
+        sampler.row(u, v, du, dv, n, out.data());
+        int64_t uf = std::llround((u - 0.5) * 65536.0), vf = std::llround((v - 0.5) * 65536.0);
+        const int64_t duf = std::llround(du * 65536.0), dvf = std::llround(dv * 65536.0);
+        if (duf == 65536 && dvf == 0 && ((uf | vf) & 0xFFFF) == 0) continue; // the copy path
+        for (int i = 0; i < n; ++i, uf += duf, vf += dvf) {
+            const int64_t ix = uf >> 16, iy = vf >> 16;
+            const uint32_t wx1 = static_cast<uint32_t>((uf & 0xFFFF) + 128) >> 8, wx0 = 256u - wx1;
+            const uint32_t wy1 = static_cast<uint32_t>((vf & 0xFFFF) + 128) >> 8, wy0 = 256u - wy1;
+            const uint8_t *p00 = texel(ix, iy), *p10 = texel(ix + 1, iy), *p01 = texel(ix, iy + 1), *p11 = texel(ix + 1, iy + 1);
+            const uint32_t w00 = wx0 * wy0, w10 = wx1 * wy0, w01 = wx0 * wy1, w11 = wx1 * wy1;
+            uint8_t want[4];
+            if (premul || (p00[3] & p10[3] & p01[3] & p11[3]) == 255u) {
+                for (int k = 0; k < 4; ++k)
+                    want[k] = static_cast<uint8_t>((p00[k] * w00 + p10[k] * w10 + p01[k] * w01 + p11[k] * w11 + 32768u) >> 16);
+            } else {
+                const uint64_t a00 = uint64_t{p00[3]} * w00, a10 = uint64_t{p10[3]} * w10;
+                const uint64_t a01 = uint64_t{p01[3]} * w01, a11 = uint64_t{p11[3]} * w11;
+                for (int k = 0; k < 3; ++k)
+                    want[k] = static_cast<uint8_t>((p00[k] * a00 + p10[k] * a10 + p01[k] * a01 + p11[k] * a11 + 8355840u) / 16711680u);
+                want[3] = static_cast<uint8_t>((a00 + a10 + a01 + a11 + 32768u) >> 16);
+            }
+            ++checked;
+            if (std::memcmp(want, out.data() + i * 4, 4) != 0 && !wrong++)
+                std::fprintf(stderr, "  sampler %dx%d premul %d at %d: got %d,%d,%d,%d want %d,%d,%d,%d\n", w, h, premul, i,
+                             out[i * 4], out[i * 4 + 1], out[i * 4 + 2], out[i * 4 + 3], want[0], want[1], want[2], want[3]);
+        }
+    }
+    CHECK(checked > 5000 && wrong == 0);
+    // The kernel itself, against its scalar reference, for all weights and random texels.
+    wrong = 0;
+    for (uint32_t wx1 = 0; wx1 <= 256; ++wx1) {
+        for (uint32_t wy1 = 0; wy1 <= 256; wy1 += 1 + wx1 % 7) {
+            uint8_t top[8], bottom[8], got[4], want[4];
+            for (int k = 0; k < 8; ++k) {
+                top[k] = static_cast<uint8_t>(wx1 & 1 ? 255u : next());
+                bottom[k] = static_cast<uint8_t>(wy1 & 1 ? 255u : next());
+            }
+            bilerp(top, bottom, 256 - wx1, wx1, 256 - wy1, wy1, got);
+            bilerp_scalar(top, bottom, 256 - wx1, wx1, 256 - wy1, wy1, want);
+            wrong += std::memcmp(got, want, 4) != 0;
+        }
+    }
+    CHECK(wrong == 0);
+}
+
 void run_gfx_tests() {
     with_gl([](Both& t) { // first, before anything starts threads
         t.gl.set_gpu_effects(true); // also where C++ is faster, as with OpenGL in software here
@@ -4185,6 +4263,7 @@ void run_gfx_tests() {
     test_svg_natural_size();
     test_svg_multiplied_references();
     test_svg_reference_chains();
+    test_image_sampler_rows();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {
