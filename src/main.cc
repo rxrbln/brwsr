@@ -289,6 +289,13 @@ int main(int argc, char** argv) {
     // pinch-zoom, live chrome/URL editing & GPU/SW compositing; Engine Thread handles HTTP/JS/layout.
     brwsr::AsyncBrowserHost host(win.width(), win.height(), profile);
     if (dpr_override > 0.0f) host.set_dpr(dpr_override);
+#ifdef __APPLE__
+    // A desktop window reports the pixel density of its display (2 on Retina) unless --dpr says otherwise
+    const bool follow_backing_scale = dpr_override <= 0.0f && profile == brwsr::DeviceProfile::Desktop;
+    float backing_scale = win.backing_scale();
+    if (follow_backing_scale && backing_scale != 1.0f) host.set_dpr(backing_scale);
+    host.set_device_scale(win.backing_scale());
+#endif
     if (zoom_override > 0.0f) host.set_initial_zoom(zoom_override);
 #ifdef BRWSR_HAS_METAL
     if (use_metal) host.set_pixel_scale(metal.pixel_scale());
@@ -342,6 +349,15 @@ int main(int argc, char** argv) {
                 else win.set_fullscreen(!win.is_fullscreen());
                 continue;
             }
+#ifdef __APPLE__
+            if (ev.type == brwsr::EventType::Resize && win.backing_scale() != host.device_scale()) {
+                host.set_device_scale(win.backing_scale());
+                if (follow_backing_scale && win.backing_scale() != backing_scale) {
+                    backing_scale = win.backing_scale();
+                    host.set_dpr(backing_scale);
+                }
+            }
+#endif
             if (!host.handle_event(ev)) {
                 running = false;
                 break;

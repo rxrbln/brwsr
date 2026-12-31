@@ -27,7 +27,7 @@ int64_t now_monotonic_ms() {
 
 AsyncBrowserHost::AsyncBrowserHost(int width, int height, DeviceProfile profile)
     : _w(std::max(1, width)), _h(std::max(1, height)), _profile(profile) {
-    _sw.resize(_w, _h);
+    resize_framebuffer();
     _engine_thread = std::thread([this]() { engine_loop(); });
 }
 
@@ -136,10 +136,12 @@ void AsyncBrowserHost::enqueue(UiCmd cmd) {
                 _cmd_cv.notify_one();
                 return;
             }
-            if (cmd.kind == CmdKind::Wheel && back.kind == CmdKind::Wheel && cmd.scrolled && back.scrolled &&
+            if (cmd.kind == CmdKind::Wheel && back.kind == CmdKind::Wheel && cmd.scrolled && back.scrolled && cmd.ev.wheel_precise == back.ev.wheel_precise &&
                 cmd.ev.ctrl == back.ev.ctrl && cmd.ev.shift == back.ev.shift && cmd.ev.alt == back.ev.alt && cmd.ev.meta == back.ev.meta) {
                 cmd.ev.wheel_x += back.ev.wheel_x;
                 cmd.ev.wheel_y += back.ev.wheel_y;
+                cmd.ev.wheel_px_x += back.ev.wheel_px_x;
+                cmd.ev.wheel_px_y += back.ev.wheel_px_y;
                 back = std::move(cmd);
                 _cmd_cv.notify_one();
                 return;
@@ -354,7 +356,7 @@ bool AsyncBrowserHost::dialog_takes(const InputEvent& ev) {
     if (ev.type == EventType::KeyDown || ev.type == EventType::KeyUp || ev.type == EventType::TextInput) {
         if (_url_focused || _find_focused) return false;
         const bool edits = ev.key == KeyCode::CharA || ev.key == KeyCode::CharC || ev.key == KeyCode::CharV || ev.key == KeyCode::CharX;
-        if (ev.type == EventType::KeyDown && (((ev.ctrl || ev.alt) && !edits) || ev.key == KeyCode::F5)) {
+        if (ev.type == EventType::KeyDown && (((ev.ctrl || ev.primary() || ev.alt) && !edits) || ev.key == KeyCode::F5)) {
             handle_chrome_key(ev);
             return true;
         }
@@ -819,6 +821,20 @@ void AsyncBrowserHost::clamp_scroll(bool allow_overscroll) {
     }
 }
 
+void AsyncBrowserHost::resize_framebuffer() {
+    _sw.resize(static_cast<int>(std::lround(static_cast<float>(_w) * _device_scale)),
+               static_cast<int>(std::lround(static_cast<float>(_h) * _device_scale)));
+}
+
+void AsyncBrowserHost::set_device_scale(float scale) {
+    scale = std::clamp(scale, 1.0f, 4.0f);
+    if (scale == _device_scale) return;
+    _device_scale = scale;
+    resize_framebuffer();
+    _dirty_chrome = true;
+    _dirty_present = true;
+}
+
 ViewTransform AsyncBrowserHost::view_transform() const {
     ViewTransform vt;
     vt.scroll_x = _scroll_x;
@@ -830,6 +846,7 @@ ViewTransform AsyncBrowserHost::view_transform() const {
     vt.chrome_y = chrome_height();
     vt.layout_w = _active_snap ? _active_snap->layout_w : static_cast<float>(_w);
     vt.scroll_dir = _scroll_dir;
+    vt.device_scale = _device_scale;
     return vt;
 }
 
@@ -1289,15 +1306,15 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
 }
 
 bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
-    if (ev.key == KeyCode::F12 || (ev.ctrl && ev.shift && ev.key == KeyCode::CharI)) {
+    if (ev.key == KeyCode::F12 || (ev.primary() && ev.shift && ev.key == KeyCode::CharI)) {
         UiCmd c; c.kind = CmdKind::ToggleDevTools; enqueue(std::move(c));
         return true;
     }
-    if (ev.ctrl && ev.key == KeyCode::CharT) {
+    if (ev.primary() && ev.key == KeyCode::CharT) {
         UiCmd c; c.kind = CmdKind::NewTab; c.text = kHomePage; enqueue(std::move(c));
         return true;
     }
-    if (ev.ctrl && ev.key == KeyCode::CharW) {
+    if (ev.primary() && ev.key == KeyCode::CharW) {
         UiCmd c; c.kind = CmdKind::CloseTab; c.w = -1; enqueue(std::move(c));
         return true;
     }
@@ -1305,11 +1322,11 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         UiCmd c; c.kind = CmdKind::CycleTab; c.w = ev.shift ? 1 : 0; enqueue(std::move(c));
         return true;
     }
-    if (ev.ctrl && ev.key == KeyCode::CharD) {
+    if (ev.primary() && ev.key == KeyCode::CharD) {
         UiCmd c; c.kind = CmdKind::ToggleBookmark; enqueue(std::move(c));
         return true;
     }
-    if (ev.ctrl && ev.key == KeyCode::CharF) {
+    if (ev.primary() && ev.key == KeyCode::CharF) {
         _find_open = true;
         _find_focused = true;
         _url_focused = false;
@@ -1318,7 +1335,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         UiCmd c; c.kind = CmdKind::OpenFind; enqueue(std::move(c));
         return true;
     }
-    if (ev.ctrl && ev.key == KeyCode::CharL) {
+    if (ev.primary() && ev.key == KeyCode::CharL) {
         leave_fullscreen();
         _address.select_all();
         _autocomplete_idx = -1;
@@ -1329,7 +1346,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         _dirty_present = true;
         return true;
     }
-    if (ev.key == KeyCode::F5 || (ev.ctrl && ev.key == KeyCode::CharR)) {
+    if (ev.key == KeyCode::F5 || (ev.primary() && ev.key == KeyCode::CharR)) {
         uint64_t g = user_gen();
         _local_loading = true;
         _local_progress = 0.08f;
@@ -1338,15 +1355,15 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         UiCmd c; c.kind = CmdKind::Reload; c.gen = g; enqueue(std::move(c));
         return true;
     }
-    if (ev.ctrl && ev.key == KeyCode::Plus) {
+    if (ev.primary() && ev.key == KeyCode::Plus) {
         zoom_at(_target_zoom * 1.15f, static_cast<float>(_w) * 0.5f, static_cast<float>(_h) * 0.5f, true);
         return true;
     }
-    if (ev.ctrl && ev.key == KeyCode::Minus) {
+    if (ev.primary() && ev.key == KeyCode::Minus) {
         zoom_at(_target_zoom / 1.15f, static_cast<float>(_w) * 0.5f, static_cast<float>(_h) * 0.5f, true);
         return true;
     }
-    if (ev.ctrl && ev.key == KeyCode::Zero) {
+    if (ev.primary() && ev.key == KeyCode::Zero) {
         zoom_at(_base_zoom, static_cast<float>(_w) * 0.5f, static_cast<float>(_h) * 0.5f, true);
         return true;
     }
@@ -1368,11 +1385,11 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
             UiCmd c; c.kind = CmdKind::SetFindQuery; c.text = _find_query; enqueue(std::move(c));
             return true;
         }
-        if (ev.ctrl && ev.key == KeyCode::CharC) {
+        if (ev.primary() && ev.key == KeyCode::CharC) {
             PlatformWindow::set_clipboard_text(_find_query);
             return true;
         }
-        if (ev.ctrl && ev.key == KeyCode::CharV) {
+        if (ev.primary() && ev.key == KeyCode::CharV) {
             _find_query += PlatformWindow::get_clipboard_text();
             _dirty_chrome = _dirty_present = true;
             UiCmd c; c.kind = CmdKind::SetFindQuery; c.text = _find_query; enqueue(std::move(c));
@@ -1442,7 +1459,8 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         _scroll_sync_pending = true;
         return true;
     }
-    if (ev.key == KeyCode::Home && ev.ctrl) {
+#ifdef __APPLE__
+    if (ev.key == KeyCode::Up && ev.meta) {
         _target_scroll_y = 0.0f;
         _scroll_dir = -1;
         clamp_scroll();
@@ -1450,7 +1468,24 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         _scroll_sync_pending = true;
         return true;
     }
-    if (ev.key == KeyCode::End && ev.ctrl) {
+    if (ev.key == KeyCode::Down && ev.meta) {
+        _target_scroll_y = _active_snap ? _active_snap->content_h : 0.0f;
+        _scroll_dir = 1;
+        clamp_scroll();
+        _dirty_present = true;
+        _scroll_sync_pending = true;
+        return true;
+    }
+#endif
+    if (ev.key == KeyCode::Home && ev.primary()) {
+        _target_scroll_y = 0.0f;
+        _scroll_dir = -1;
+        clamp_scroll();
+        _dirty_present = true;
+        _scroll_sync_pending = true;
+        return true;
+    }
+    if (ev.key == KeyCode::End && ev.primary()) {
         _target_scroll_y = _active_snap ? _active_snap->content_h : 0.0f;
         _scroll_dir = 1;
         clamp_scroll();
@@ -1488,22 +1523,26 @@ bool AsyncBrowserHost::container_takes(float x, float y, float dx, float dy) con
 bool AsyncBrowserHost::container_takes_wheel(const InputEvent& ev) const {
     const float z = std::max(0.1f, _zoom);
     return !ev.ctrl && container_takes(_scroll_x + static_cast<float>(ev.x) / z, _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z,
-                                       static_cast<float>(ev.wheel_x), -static_cast<float>(ev.wheel_y));
+                                       ev.wheel_dx(_zoom), ev.wheel_dy(_zoom));
 }
 
 void AsyncBrowserHost::scroll_by_wheel(const InputEvent& ev) {
     if (ev.ctrl) {
-        float factor = (ev.wheel_y > 0) ? 1.15f : (1.0f / 1.15f);
+        const float factor = ev.wheel_zoom_factor();
         float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
         float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
         zoom_at(_zoom * factor, fx, fy, false);
         return;
     }
-    const float scale = 96.0f / std::max(0.25f, _zoom);
-    _target_scroll_x += static_cast<float>(ev.wheel_x) * scale;
-    _target_scroll_y -= static_cast<float>(ev.wheel_y) * scale;
-    if (ev.wheel_y < 0) _scroll_dir = 1;
-    else if (ev.wheel_y > 0) _scroll_dir = -1;
+    const float dx = ev.wheel_dx(_zoom), dy = ev.wheel_dy(_zoom);
+    _target_scroll_x += dx;
+    _target_scroll_y += dy;
+    if (dy > 0.0f) _scroll_dir = 1;
+    else if (dy < 0.0f) _scroll_dir = -1;
+    if (ev.wheel_precise) { // the fingers move the page, the trackpad brings its own momentum
+        _scroll_x = _target_scroll_x;
+        _scroll_y = _target_scroll_y;
+    }
     clamp_scroll();
     _dirty_present = true;
     _scroll_sync_pending = true;
@@ -1794,7 +1833,7 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
     case EventType::Resize: {
         _w = std::max(1, ev.x);
         _h = std::max(1, ev.y);
-        _sw.resize(_w, _h);
+        resize_framebuffer();
         clamp_scroll();
         _dirty_chrome = true;
         _dirty_present = true;
@@ -1813,6 +1852,13 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
             float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
             float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
             zoom_at(_zoom * ev.pinch_scale, fx, fy, false);
+        }
+        break;
+    case EventType::SmartZoom:
+        if (_user_scalable && ev.fy >= chrome_height()) {
+            _last_tap_x = ev.fx;
+            _last_tap_y = ev.fy;
+            zoom_by_double_tap();
         }
         break;
     case EventType::TouchDown:
@@ -2023,7 +2069,8 @@ bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) 
     if (allow_idle_prerender && _active_page_dl && _active_page_dl->generation > 0) {
         const float layout_w = _active_snap ? _active_snap->layout_w : static_cast<float>(_w);
         const float page_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
-        const float raster_scale = _tile_scale * _px_scale;
+        // The scale the compositor paints tiles at: Metal sets the pixel scale, the software path the device scale
+        const float raster_scale = _tile_scale * _px_scale * _device_scale;
         const int tile_w = std::max(1, static_cast<int>(std::ceil(layout_w * raster_scale)));
         _did_idle_prerender = _tiles.prerender_one_overscan(
             *_active_page_dl, *_fonts, tile_w, _scroll_y,

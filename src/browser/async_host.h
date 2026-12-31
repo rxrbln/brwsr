@@ -91,6 +91,9 @@ public:
     AsyncBrowserHost& operator=(const AsyncBrowserHost&) = delete;
 
     void set_dpr(float dpr);
+    // Framebuffer px per window px: events and layout stay in window px, frames are rendered this much finer
+    void set_device_scale(float scale);
+    float device_scale() const { return _device_scale; }
     void set_initial_zoom(float zoom);
     // A pause this long ends a wheel gesture; the longest wait for a script that may stop it or a touch
     void set_input_timing(int64_t gesture_gap_ms, int64_t max_wait_ms) { _wheel_gap_ms = gesture_gap_ms; _input_wait_ms = max_wait_ms; }
@@ -254,9 +257,11 @@ private:
     void handle_touch_down(const InputEvent& ev);
     void handle_touch_move(const InputEvent& ev);
     void handle_touch_up(const InputEvent& ev, bool cancelled);
+    void resize_framebuffer();
 
     // Compositor / Main-Thread-only state (never touched by Engine Thread)
     int           _w = 1280, _h = 800;
+    float         _device_scale = 1.0f;
     DeviceProfile _profile = DeviceProfile::Desktop;
     std::shared_ptr<FontEngine> _fonts = std::make_shared<FontEngine>();
     TileCache     _tiles;

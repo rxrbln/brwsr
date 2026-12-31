@@ -1470,14 +1470,23 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
 }
 
 void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
-                                    const ViewTransform& vt,
+                                    const ViewTransform& window_vt,
                                     const std::vector<DrawCmd>* chrome_override) {
     if (_w <= 0 || _h <= 0) return;
     ensure_fb();
 
-    const float zoom = std::clamp(vt.zoom, 0.2f, 6.0f);
-    const float tscale = std::clamp(vt.tile_scale, 0.2f, 4.0f);
-    const float layout_w = (vt.layout_w > 0.0f) ? vt.layout_w : static_cast<float>(_w);
+    // A HiDPI framebuffer is the window scaled up: tiles are painted at the finer scale, not magnified
+    const float ds = std::clamp(window_vt.device_scale, 1.0f, 4.0f);
+    ViewTransform vt = window_vt;
+    vt.zoom *= ds;
+    vt.tile_scale *= ds;
+    vt.chrome_y *= ds;
+    vt.overscroll_x *= ds;
+    vt.overscroll_y *= ds;
+
+    const float zoom = std::clamp(vt.zoom, 0.2f, 6.0f * ds);
+    const float tscale = std::clamp(vt.tile_scale, 0.2f, 4.0f * ds);
+    const float layout_w = (vt.layout_w > 0.0f) ? vt.layout_w : static_cast<float>(_w) / ds;
     const int tile_w = std::max(1, static_cast<int>(std::ceil(layout_w * tscale)));
     const int page_y0 = std::clamp(static_cast<int>(std::round(vt.chrome_y)), 0, _h);
     const int page_h = _h - page_y0;
@@ -1570,7 +1579,7 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
     }
 
     const std::vector<DrawCmd>& chrome_list = chrome_override ? *chrome_override : dl.chrome_cmds;
-    render_overlays(dl, fonts, vt, chrome_list, _fb.data(), _w, _h);
+    render_overlays(dl, fonts, window_vt, chrome_list, _fb.data(), _w, _h, ds);
 }
 
 void SoftwareRenderer::render_overlays(const DisplayList& dl, FontEngine& fonts, const ViewTransform& vt,

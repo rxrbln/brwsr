@@ -3850,7 +3850,7 @@ void Page::sync_scroll_regions() {
 
 bool Page::send_wheel(const InputEvent& ev, bool cancelable) {
     if (!_doc || ev.y < static_cast<int>(chrome_height())) return true;
-    const float z = std::max(0.1f, _zoom), scale = 96.0f / std::max(0.25f, _zoom);
+    const float z = std::max(0.1f, _zoom);
     const float x = _scroll_x + static_cast<float>(ev.x) / z;
     const float y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
     NodeRef hit = hit_test_page(x, y);
@@ -3859,17 +3859,17 @@ bool Page::send_wheel(const InputEvent& ev, bool cancelable) {
     DomWheelEvent we;
     static_cast<DomPointerEvent&>(we) = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), x, y, 0, ev.buttons_mask,
                                                            1, "mouse", ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
-    we.delta_x = static_cast<float>(ev.wheel_x) * scale;
-    we.delta_y = -static_cast<float>(ev.wheel_y) * scale;
+    we.delta_x = ev.wheel_dx(_zoom);
+    we.delta_y = ev.wheel_dy(_zoom);
     we.cancelable = cancelable;
     return _js.dispatch_wheel_event(hit.get(), we);
 }
 
 bool Page::scroll_wheel_container(const InputEvent& ev) {
     if (!_layout || !_doc || ev.y < static_cast<int>(chrome_height())) return false;
-    const float z = std::max(0.1f, _zoom), scale = 96.0f / std::max(0.25f, _zoom);
+    const float z = std::max(0.1f, _zoom);
     const bool moved = scroll_at(_scroll_x + static_cast<float>(ev.x) / z, _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z,
-                                 static_cast<float>(ev.wheel_x) * scale, -static_cast<float>(ev.wheel_y) * scale);
+                                 ev.wheel_dx(_zoom), ev.wheel_dy(_zoom));
     if (moved) _dirty_present = true;
     return moved;
 }
@@ -10343,7 +10343,7 @@ bool Page::handle_contenteditable_text_input(NodeRef host, std::string_view text
 bool Page::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
     if (!host || !_doc) return false;
 
-    if (ev.ctrl && ev.key == KeyCode::CharA) {
+    if (ev.primary() && ev.key == KeyCode::CharA) {
         std::vector<Node*> tnodes;
         collect_editable_text_nodes(host, tnodes);
         if (!tnodes.empty()) {
@@ -10360,13 +10360,13 @@ bool Page::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
         return true;
     }
 
-    if (ev.ctrl && ev.key == KeyCode::CharC) {
+    if (ev.primary() && ev.key == KeyCode::CharC) {
         std::string txt = selected_text();
         if (!txt.empty()) PlatformWindow::set_clipboard_text(txt);
         return true;
     }
 
-    if (ev.ctrl && ev.key == KeyCode::CharX) {
+    if (ev.primary() && ev.key == KeyCode::CharX) {
         std::string txt = selected_text();
         if (!txt.empty()) {
             PlatformWindow::set_clipboard_text(txt);
@@ -10383,7 +10383,7 @@ bool Page::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
         return true;
     }
 
-    if (ev.ctrl && ev.key == KeyCode::CharV) {
+    if (ev.primary() && ev.key == KeyCode::CharV) {
         std::string clip = PlatformWindow::get_clipboard_text();
         if (!clip.empty()) {
             handle_contenteditable_text_input(host, clip, "insertFromPaste");
@@ -11619,14 +11619,26 @@ void Page::handle_field_key(NodeRef foc, const InputEvent& ev) {
         select_in_field(foc, ev.shift ? anchor : at, at);
     };
 
-    if (ev.ctrl && ev.key == KeyCode::CharA) return select_in_field(foc, 0, val.size());
-    if (ev.ctrl && (ev.key == KeyCode::CharC || ev.key == KeyCode::CharX)) {
+    const bool by_word = ev.by_word();
+#ifdef __APPLE__
+    // Command moves to the ends of the line, or with Up and Down of the text
+    if (ev.meta && (ev.key == KeyCode::Left || ev.key == KeyCode::Right || ev.key == KeyCode::Up || ev.key == KeyCode::Down)) {
+        InputEvent end = ev;
+        end.meta = false;
+        end.ctrl = ev.key == KeyCode::Up || ev.key == KeyCode::Down;
+        end.key = ev.key == KeyCode::Left || ev.key == KeyCode::Up ? KeyCode::Home : KeyCode::End;
+        return handle_field_key(foc, end);
+    }
+#endif
+
+    if (ev.primary() && ev.key == KeyCode::CharA) return select_in_field(foc, 0, val.size());
+    if (ev.primary() && (ev.key == KeyCode::CharC || ev.key == KeyCode::CharX)) {
         if (from == to || secret) return;
         PlatformWindow::set_clipboard_text(val.substr(from, to - from));
         if (ev.key == KeyCode::CharX && editable) edit_field(foc, from, to, "", "deleteByCut");
         return;
     }
-    if (ev.ctrl && ev.key == KeyCode::CharV) {
+    if (ev.primary() && ev.key == KeyCode::CharV) {
         const std::string clip = PlatformWindow::get_clipboard_text();
         if (editable && !clip.empty()) edit_field(foc, from, to, clip, "insertFromPaste");
         return;
@@ -11635,17 +11647,17 @@ void Page::handle_field_key(NodeRef foc, const InputEvent& ev) {
         case KeyCode::Backspace:
             if (!editable) return;
             if (from < to) edit_field(foc, from, to, "", "deleteContentBackward");
-            else if (pos > 0) edit_field(foc, ev.ctrl ? word_before() : previous_grapheme(val, pos), pos, "", ev.ctrl ? "deleteWordBackward" : "deleteContentBackward");
+            else if (pos > 0) edit_field(foc, by_word ? word_before() : previous_grapheme(val, pos), pos, "", by_word ? "deleteWordBackward" : "deleteContentBackward");
             return;
         case KeyCode::Delete:
             if (!editable) return;
             if (from < to) edit_field(foc, from, to, "", "deleteContentForward");
-            else if (pos < val.size()) edit_field(foc, pos, ev.ctrl ? word_after() : next_grapheme(val, pos), "", ev.ctrl ? "deleteWordForward" : "deleteContentForward");
+            else if (pos < val.size()) edit_field(foc, pos, by_word ? word_after() : next_grapheme(val, pos), "", by_word ? "deleteWordForward" : "deleteContentForward");
             return;
         case KeyCode::Left:
-            return move(ev.ctrl ? word_before() : from < to && !ev.shift ? from : pos > 0 ? previous_grapheme(val, pos) : 0);
+            return move(by_word ? word_before() : from < to && !ev.shift ? from : pos > 0 ? previous_grapheme(val, pos) : 0);
         case KeyCode::Right:
-            return move(ev.ctrl ? word_after() : from < to && !ev.shift ? to : pos < val.size() ? next_grapheme(val, pos) : pos);
+            return move(by_word ? word_after() : from < to && !ev.shift ? to : pos < val.size() ? next_grapheme(val, pos) : pos);
         case KeyCode::Home:
         case KeyCode::End:
         case KeyCode::Up:
@@ -12641,7 +12653,7 @@ void Page::activate_element(NodeRef hit, const InputEvent& ev, float dx, float d
                                  0, 0, 1, "mouse", ev.ctrl, ev.shift, ev.alt, ev.meta,
                                  std::max(1, _click_detail), nullptr);
     ClickActivation act = begin_activation(hit, true, true);
-    act.tab = ClickActivation::tab_of(ev.ctrl, ev.shift);
+    act.tab = ClickActivation::tab_of(ev.primary(), ev.shift);
     const bool run = _js.dispatch_mouse_event(hit, "click", pe);
     if (!run) end_activation(act, true, false);
     if (has_pending_navigation()) return; // onclick already queued form.submit() / location navigation
@@ -12944,15 +12956,15 @@ void Page::handle_key_event(const InputEvent& ev, bool is_down) {
             return;
         }
         if (ev.key == KeyCode::Escape && _fills_window) return leave_fullscreen();
-        if (ev.key == KeyCode::F12 || (ev.ctrl && ev.shift && ev.key == KeyCode::CharI)) {
+        if (ev.key == KeyCode::F12 || (ev.primary() && ev.shift && ev.key == KeyCode::CharI)) {
             toggle_devtools();
             return;
         }
-        if (ev.ctrl && ev.key == KeyCode::CharT) {
+        if (ev.primary() && ev.key == KeyCode::CharT) {
             _browser.new_tab(kHomePage, true);
             return;
         }
-        if (ev.ctrl && ev.key == KeyCode::CharW) {
+        if (ev.primary() && ev.key == KeyCode::CharW) {
             _browser.close_tab(_active_tab);
             return;
         }
@@ -12960,15 +12972,15 @@ void Page::handle_key_event(const InputEvent& ev, bool is_down) {
             _browser.cycle_tab(ev.shift);
             return;
         }
-        if (ev.ctrl && ev.key == KeyCode::CharF) {
+        if (ev.primary() && ev.key == KeyCode::CharF) {
             open_find();
             return;
         }
-        if (ev.ctrl && ev.key == KeyCode::CharD) {
+        if (ev.primary() && ev.key == KeyCode::CharD) {
             _browser.toggle_bookmark();
             return;
         }
-        if (ev.ctrl && ev.key == KeyCode::CharL) {
+        if (ev.primary() && ev.key == KeyCode::CharL) {
             _address.select_all();
             _autocomplete_idx = -1;
             _url_focused = true;
@@ -12977,12 +12989,17 @@ void Page::handle_key_event(const InputEvent& ev, bool is_down) {
             _dirty_chrome = true;
             return;
         }
-        if (ev.ctrl && ev.key == KeyCode::Plus) { set_zoom(_zoom * 1.2f, true); return; }
-        if (ev.ctrl && ev.key == KeyCode::Minus) { set_zoom(_zoom / 1.2f, true); return; }
-        if (ev.ctrl && ev.key == KeyCode::Zero) { reset_zoom(true); return; }
-        if (ev.key == KeyCode::F5 || (ev.ctrl && ev.key == KeyCode::CharR)) { reload(); return; }
+        if (ev.primary() && ev.key == KeyCode::Plus) { set_zoom(_zoom * 1.2f, true); return; }
+        if (ev.primary() && ev.key == KeyCode::Minus) { set_zoom(_zoom / 1.2f, true); return; }
+        if (ev.primary() && ev.key == KeyCode::Zero) { reset_zoom(true); return; }
+        if (ev.key == KeyCode::F5 || (ev.primary() && ev.key == KeyCode::CharR)) { reload(); return; }
+#ifdef __APPLE__
+        if (ev.meta && ev.key == KeyCode::BracketLeft) { go_back(); return; }
+        if (ev.meta && ev.key == KeyCode::BracketRight) { go_forward(); return; }
+#else
         if (ev.alt && ev.key == KeyCode::Left) { go_back(); return; }
         if (ev.alt && ev.key == KeyCode::Right) { go_forward(); return; }
+#endif
 
         if (_find_focused) {
             if (ev.key == KeyCode::Escape) {
@@ -12993,11 +13010,11 @@ void Page::handle_key_event(const InputEvent& ev, bool is_down) {
                 std::string q = _find_query;
                 q.resize(previous_grapheme(q, q.size()));
                 set_find_query(q);
-            } else if (ev.ctrl && ev.key == KeyCode::CharC) {
+            } else if (ev.primary() && ev.key == KeyCode::CharC) {
                 PlatformWindow::set_clipboard_text(_find_query);
-            } else if (ev.ctrl && ev.key == KeyCode::CharV) {
+            } else if (ev.primary() && ev.key == KeyCode::CharV) {
                 set_find_query(_find_query + PlatformWindow::get_clipboard_text());
-            } else if (ev.ctrl && ev.key == KeyCode::CharA) {
+            } else if (ev.primary() && ev.key == KeyCode::CharA) {
                 set_find_query("");
             }
             return;
@@ -13216,7 +13233,7 @@ void Page::handle_key_event(const InputEvent& ev, bool is_down) {
     }
 
     // 4. Page-level Ctrl+C (copies active selection, focused/hovered text, or current URL) & default page scrolling
-    if (ev.ctrl && ev.key == KeyCode::CharC) {
+    if (ev.primary() && ev.key == KeyCode::CharC) {
         std::string txt = selected_text();
         if (txt.empty() && foc) txt = trim(foc->text_content());
         if (txt.empty() && _hovered_node) txt = trim(_hovered_node->text_content());
@@ -13563,14 +13580,14 @@ bool Page::handle_event(const InputEvent& ev) {
     case EventType::MouseWheel:
         if (!send_wheel(ev, true)) break;
         if (ev.ctrl) {
-            float factor = (ev.wheel_y > 0) ? 1.15f : (1.0f / 1.15f);
+            const float factor = ev.wheel_zoom_factor();
             float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
             float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
             zoom_at(_zoom * factor, fx, fy, false);
         } else if (!scroll_wheel_container(ev)) {
             // Smooth scrolling: never rebuilds DisplayList, just eases scroll_x/y over pre-rendered tiles!
-            const float scale = 96.0f / std::max(0.25f, _zoom);
-            scroll_by_2d(static_cast<float>(ev.wheel_x) * scale, -static_cast<float>(ev.wheel_y) * scale, true);
+            // A trackpad moves the page with the fingers.
+            scroll_by_2d(ev.wheel_dx(_zoom), ev.wheel_dy(_zoom), !ev.wheel_precise);
         }
         break;
     case EventType::TouchDown:

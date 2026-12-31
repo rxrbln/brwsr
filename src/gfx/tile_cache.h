@@ -24,6 +24,7 @@ struct ViewTransform {
     float overscroll_y = 0.0f;  // rubber-band vertical offset in window px
     float chrome_y = 0.0f;      // browser toolbar height in window px
     int   scroll_dir = 1;       // +1 down, -1 up
+    float device_scale = 1.0f;  // framebuffer px per window px (2 on Retina); all fields above stay in window px
 };
 
 struct SurfaceTile {

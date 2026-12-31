@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -28,6 +30,7 @@ enum class EventType : uint8_t {
     KeyDown,
     KeyUp,
     TextInput,
+    SmartZoom, // a two-finger double tap on a trackpad: zoom in on the point or back
 };
 
 enum class KeyCode : uint16_t {
@@ -65,6 +68,8 @@ enum class KeyCode : uint16_t {
     Plus,
     Minus,
     Zero,
+    BracketLeft,
+    BracketRight,
 };
 
 struct InputEvent {
@@ -75,6 +80,8 @@ struct InputEvent {
     uint32_t  buttons_mask = 0; // W3C MouseEvent.buttons bitmask (1=left, 2=right, 4=middle)
     int       wheel_x = 0;
     int       wheel_y = 0;
+    bool      wheel_precise = false; // a trackpad: wheel_px_x/y hold the distance instead of notches
+    float     wheel_px_x = 0.0f, wheel_px_y = 0.0f; // window px to scroll, positive to the right and down
     int64_t   finger_id = 0;
     float     fx = 0.0f, fy = 0.0f; // subpixel touch / pinch focal coordinates in window px
     float     pinch_scale = 1.0f;   // relative zoom factor for PinchZoom
@@ -91,8 +98,36 @@ struct InputEvent {
     std::string key_code;       // W3C KeyboardEvent.code (e.g. "Enter", "KeyA", "ArrowDown")
     std::string text;
 
-    // Ctrl-Q closes the window; AltGr-Q writes @
-    bool quits() const { return type == EventType::KeyDown && key == KeyCode::CharQ && ctrl && !alt && !repeat; }
+    // The modifier of browser shortcuts: Command on macOS, Control elsewhere
+    bool primary() const {
+#ifdef __APPLE__
+        return meta;
+#else
+        return ctrl;
+#endif
+    }
+    // The modifier that moves the caret by words: Option on macOS, Control elsewhere
+    bool by_word() const {
+#ifdef __APPLE__
+        return alt;
+#else
+        return ctrl;
+#endif
+    }
+    // Distance to scroll in CSS px at a zoom: 96 px a notch, or what the fingers moved
+    float wheel_dx(float zoom) const {
+        return wheel_precise ? wheel_px_x / std::max(0.1f, zoom) : static_cast<float>(wheel_x) * 96.0f / std::max(0.25f, zoom);
+    }
+    float wheel_dy(float zoom) const {
+        return wheel_precise ? wheel_px_y / std::max(0.1f, zoom) : -static_cast<float>(wheel_y) * 96.0f / std::max(0.25f, zoom);
+    }
+    // Zoom factor of a wheel with Ctrl held: a step a notch, or in proportion to the distance
+    float wheel_zoom_factor() const {
+        if (wheel_precise) return std::exp(-wheel_px_y * 0.01f);
+        return wheel_y > 0 ? 1.15f : 1.0f / 1.15f;
+    }
+    // Ctrl-Q (Cmd-Q on macOS) closes the window; AltGr-Q writes @
+    bool quits() const { return type == EventType::KeyDown && key == KeyCode::CharQ && primary() && !alt && !repeat; }
 };
 
 using PlatformEvent = InputEvent;
@@ -120,6 +155,7 @@ public:
     bool has_vsync() const;
     int  width() const;
     int  height() const;
+    float backing_scale() const; // device pixels per window px (2 on Retina)
 
     void poll_events(std::vector<InputEvent>& out);
     void wait_events(std::vector<InputEvent>& out, int timeout_ms);

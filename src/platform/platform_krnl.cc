@@ -90,6 +90,7 @@ bool PlatformWindow::has_gl() const { return _impl->gl_ok; }
 bool PlatformWindow::has_vsync() const { return _impl->gl_ok; }
 int  PlatformWindow::width() const { return _impl->w; }
 int  PlatformWindow::height() const { return _impl->h; }
+float PlatformWindow::backing_scale() const { return 1.0f; }
 
 void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
     const size_t before = out.size();

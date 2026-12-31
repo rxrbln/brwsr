@@ -36,7 +36,7 @@ public:
     bool handle_key(const InputEvent& ev) {
         const size_t start = std::min(anchor, caret);
         const size_t end = std::max(anchor, caret);
-        if (ev.ctrl) {
+        if (ev.primary()) {
             switch (ev.key) {
             case KeyCode::CharA:
                 select_all();
@@ -60,6 +60,24 @@ public:
             default: break;
             }
         }
+#ifdef __APPLE__
+        // Command moves to the ends of the line and Option by words, as in every macOS text field
+        if (ev.meta || ev.alt) {
+            const bool left = ev.key == KeyCode::Left || ev.key == KeyCode::Backspace;
+            const size_t from = ev.shift ? caret : (left ? start : end);
+            const size_t to = ev.meta ? (left ? 0 : value.size()) : (left ? word_left(from) : word_right(from));
+            if (ev.key == KeyCode::Backspace || ev.key == KeyCode::Delete) {
+                if (start == end) anchor = to;
+                insert({});
+                return true;
+            }
+            if (ev.key == KeyCode::Left || ev.key == KeyCode::Right) {
+                caret = to;
+                if (!ev.shift) anchor = caret;
+                return true;
+            }
+        }
+#endif
         switch (ev.key) {
         case KeyCode::Home: caret = 0; break;
         case KeyCode::End: caret = value.size(); break;
@@ -270,11 +288,7 @@ private:
     // Treat URL delimiters as separate targets. Walk UTF-8 boundaries even
     // when a hostname or path contains non-ASCII letters.
     void select_word(size_t pos) {
-        auto is_word = [&](size_t i) {
-            const char c = value[i];
-            return is_ascii_alpha(c) || is_ascii_digit(c) || c == '_' ||
-                   static_cast<unsigned char>(c) >= 0x80;
-        };
+        auto is_word = [&](size_t i) { return word_char(i); };
         anchor = pos == value.size() ? previous(pos) : pos;
         caret = next(anchor);
         if (!is_word(anchor)) return;
@@ -289,6 +303,23 @@ private:
     size_t previous(size_t i) const { return previous_grapheme(value, i); }
     size_t next(size_t i) const { return next_grapheme(value, i); }
     TextFont font() const { return {FontFamily::Mono, font_size, 400, false, nullptr, {}, {TextDirection::FromLeft}}; }
+    bool word_char(size_t i) const {
+        const char c = value[i];
+        return is_ascii_alpha(c) || is_ascii_digit(c) || c == '_' || static_cast<unsigned char>(c) >= 0x80;
+    }
+#ifdef __APPLE__
+    // Option+arrow: to the start of this or the previous word, or past the end of the next one
+    size_t word_left(size_t i) const {
+        while (i && !word_char(previous(i))) i = previous(i);
+        while (i && word_char(previous(i))) i = previous(i);
+        return i;
+    }
+    size_t word_right(size_t i) const {
+        while (i < value.size() && !word_char(i)) i = next(i);
+        while (i < value.size() && word_char(i)) i = next(i);
+        return i;
+    }
+#endif
     float scroll(FontEngine& fonts, float width) const {
         // Keep the text stationary while the caret moves inside the viewport.
         const float x = fonts.text_x(value, caret, font());

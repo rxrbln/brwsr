@@ -263,6 +263,7 @@ void* PlatformWindow::metal_layer() const {
 bool PlatformWindow::has_vsync() const { return _impl->vsync_ok; }
 int  PlatformWindow::width() const { return _impl->w; }
 int  PlatformWindow::height() const { return _impl->h; }
+float PlatformWindow::backing_scale() const { return 1.0f; }
 
 #ifdef BRWSR_HAS_SDL2
 namespace {
