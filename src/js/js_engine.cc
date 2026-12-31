@@ -1251,6 +1251,12 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
     return false;
 }
 
+// Set by the nonce property without the attribute, or by both
+std::string nonce_of(const DomBridge& br, const Node& n) {
+    const auto it = br.crypto_nonces.find(n.id);
+    return it != br.crypto_nonces.end() ? it->second : std::string(n.attr("nonce"));
+}
+
 std::unique_ptr<Node> clone_node(DomBridge* br, Document* doc, Document* owner, const Node* src, bool deep) {
     if (!doc || !owner || !src) return nullptr;
     auto copy_one = [&](const Node* from) {
@@ -11769,7 +11775,7 @@ R"JS(
       if (!html) return;
       const tmp = _rawCreateElement ? _rawCreateElement.call(_mainDoc, 'div') : this.createElement('div');
       _setRawInnerHtml(tmp, html);
-      _H.__brwsr_scripts_run(tmp);
+      _H.__brwsr_scripts_run(tmp, true);
       const frag = _rawCreateFrag ? _rawCreateFrag.call(_mainDoc) : this.createDocumentFragment();
       let lastNode = null;
       while (tmp.firstChild) {
@@ -18179,13 +18185,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     def_acc(html_proto, "nonce",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            if (!n) return fromPtr(TAG_STR, r->emptyStr);
-            if (auto* br = get_bridge(r)) {
-                auto it = br->crypto_nonces.find(n->id);
-                if (it != br->crypto_nonces.end())
-                    return fromPtr(TAG_STR, r->newString(it->second));
-            }
-            return fromPtr(TAG_STR, n->has_attr("nonce") ? r->newString(n->attr("nonce")) : r->emptyStr);
+            auto* br = get_bridge(r);
+            return fromPtr(TAG_STR, n && br ? r->newString(nonce_of(*br, *n)) : r->emptyStr);
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             Node* n = unwrap_node(r, th);
@@ -19563,8 +19564,11 @@ void init_dom_bindings(DomBridge* b) {
     // document.write() and createContextualFragment() parse like innerHTML, but their scripts run
     set_hook(b, rt, "__brwsr_scripts_run", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (Node* top = argc > 0 ? unwrap_node(r, a[0]) : nullptr) {
-            walk_nodes(top, true, [](Node* n) {
-                if (n->tag == "script") n->script_started = false;
+            const bool by_parser = argc > 1 && a[1] == JS_TRUE;
+            walk_nodes(top, true, [&](Node* n) {
+                if (n->tag != "script") return;
+                n->script_started = false;
+                n->parser_inserted = by_parser;
             });
         }
         return JS_UNDEF;
@@ -22528,7 +22532,7 @@ void init_dom_bindings(DomBridge* b) {
                         hreq.url = su.str();
                         hreq.mode = "no-cors";
                         hreq.destination = "script";
-                        hreq.nonce = sc->attr("nonce");
+                        hreq.nonce = nonce_of(*br, *sc);
                         hreq.client_document = responsible_document_id(br, written->root->id);
                         JsHttpResponse hres;
                         const double t_io0 = vmNowMs();
@@ -25860,6 +25864,11 @@ template <typename State> void dispatch_storage_events(const std::shared_ptr<Sta
 
 } // namespace
 
+std::string JsEngine::element_nonce(const Node& element) const {
+    const auto r = _impl->of(&element);
+    return r ? nonce_of(r->bridge, element) : std::string(element.attr("nonce"));
+}
+
 void JsEngine::set_current_script(Node* script_node) {
     host_call(_impl->of(script_node), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
         if (br.doc_obj) rt.setObjProp(br.doc_obj, rt.internProp("_currentScript"), script_node ? wrap_node(&br, script_node) : JS_NULL);
@@ -26705,6 +26714,7 @@ bool JsEngine::dispatch_iframe_window_event(Node*, std::string_view, std::string
 bool JsEngine::scroll_iframe_window(Node*, float) { return false; }
 bool JsEngine::resolve_blob_url(std::string_view, std::string&) { return false; }
 void JsEngine::set_current_script(Node*) {}
+std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }
 bool JsEngine::dispatch_mouse_event(Node*, std::string_view, const DomPointerEvent&) { return true; }

@@ -356,6 +356,7 @@ struct HtmlParser {
         }
 
         elem->script_started = fragment;
+        elem->parser_inserted = !fragment;
         Node* inserted = current_target()->append_child(std::move(elem));
         tag = inserted->tag;
 

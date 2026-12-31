@@ -168,6 +168,7 @@ struct Node {
     bool dirty_style_subtree : 1;
     bool connected : 1;
     bool script_started : 1; // HTML "already started": does not run (again)
+    bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
 
@@ -211,7 +212,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false),
-          custom_defined(false), dirty_style_subtree(false), connected(false), script_started(false) {}
+          custom_defined(false), dirty_style_subtree(false), connected(false), script_started(false), parser_inserted(false) {}
 
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }

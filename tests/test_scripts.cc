@@ -98,7 +98,19 @@ void test_script_policy() {
         {"s.src = J; s.setAttribute('nonce', 'n1'); B.append(s);", "1,load"},
         {"s.text = 'parent.log.push(3)'; F.append(s);", ""},
         {"s.text = 'parent.log.push(3)'; s.setAttribute('nonce', 'n1'); F.append(s);", "3"},
+        {"s.src = J; s.nonce = 'n1'; B.append(s);", "1,load"},
+        {"s.text = 'log.push(3)'; s.nonce = 'n1'; B.append(s);", "3"},
+        {"s.text = 'log.push(3)'; s.setAttribute('nonce', 'n1'); s.nonce = 'n2'; B.append(s);", ""},
+        {"s.text = 'parent.log.push(3)'; s.nonce = 'n1'; F.append(s);", "3"},
     }, "<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n1'\">");
+    // 'strict-dynamic' trusts what a script inserts, but not what it writes
+    check({
+        {"s.src = J; B.append(s);", "1,load"},
+        {"s.src = J; F.append(s);", "1,load"},
+        {"document.write(`<script src=\"${J}\"></` + 'script>');", ""},
+        {"document.write(`<script nonce=n1 src=\"${J}\"></` + 'script>');", "1"},
+        {"B.append(document.createRange().createContextualFragment(`<script src=\"${J}\"></` + 'script>'));", "1"},
+    }, "<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n1' 'strict-dynamic'\">");
 }
 
 } // namespace

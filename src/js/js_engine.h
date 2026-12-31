@@ -242,6 +242,7 @@ public:
     bool scroll_iframe_window(Node* iframe, float y);
     bool resolve_blob_url(std::string_view url, std::string& out_data);
     void set_current_script(Node* script_node);
+    std::string element_nonce(const Node& element) const; // its [[CryptographicNonce]]
     void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);
     bool dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
