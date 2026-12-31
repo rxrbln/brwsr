@@ -2006,6 +2006,28 @@ void test_blank_link_owner() {
     }
 }
 
+// credentials: 'omit' also keeps the cookies of the page's own site; a worker needs a script of its own origin
+void test_fetch_omit_and_worker_origin() {
+    std::string other;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 10, "GET /w.js ") == 0)
+            return http_ok("postMessage('ran')", "Content-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\n");
+        if (req.compare(0, 10, "GET /page ") != 0) return http_ok("x");
+        return html("<script>const start = u => new Promise(r => { const w = new Worker(u); w.onmessage = e => r(e.data); w.onerror = () => r('refused'); });"
+                    "(async () => { await fetch('/omit', { credentials: 'omit' }); await fetch('/same', { credentials: 'same-origin' });"
+                    "console.log('own ' + await start('/w.js')); console.log('foreign ' + await start('" + other + "/w.js'));"
+                    "console.log('finished'); })();</script>", "Set-Cookie: a=1; Path=/\r\n");
+    });
+    other = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    CHECK(line_in(got, "own ran") && line_in(got, "foreign refused"));
+    CHECK(!srv.requests("GET /omit ").empty() && header_of(srv.last("GET /omit "), "Cookie") == "(none)");
+    CHECK(header_of(srv.last("GET /same "), "Cookie") == "a=1");
+}
+
 // The document that is still loaded counts, not the attributes that the page changes around it
 void test_frame_keeps_origin() {
     std::string other_url;
@@ -2325,6 +2347,7 @@ void run_net_tests() {
     test_blank_navigation_owner();
     test_blank_link_owner();
     test_page_fetch();
+    test_fetch_omit_and_worker_origin();
     test_csp_after_redirects();
     test_one_user_agent();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
