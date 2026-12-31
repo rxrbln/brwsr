@@ -2080,6 +2080,34 @@ void test_frame_navigation_targets() {
     CHECK(run("/ownform", "", "POST /posted ") == "stays 1 iframe" + from + from + "/ownform (none)");
 }
 
+// A redirect must not lead a request past the content security policy of the page
+void test_csp_after_redirects() {
+    TestServer other([](const std::string& req) {
+        const bool js = req.find(".js ") != std::string::npos;
+        return http_ok(js ? "console.log('script ' + document.currentScript.id)" : "answer",
+                       std::string("Access-Control-Allow-Origin: *\r\nContent-Type: ") + (js ? "text/javascript" : "text/plain") + "\r\n");
+    });
+    const std::string o = other.url("", "localhost");
+    TestServer page([&](const std::string& req) {
+        if (const size_t p = req.find("/to?n="); p != std::string::npos && p < 8)
+            return "HTTP/1.1 302 Found\r\nContent-Length: 0\r\nConnection: close\r\nLocation: " + o + req.substr(p + 6, req.find(' ', p) - p - 6) + "\r\n\r\n";
+        return html("<img src='/to?n=/i.svg'><link rel=stylesheet href='/to?n=/c.css'><iframe src='/to?n=/frame'></iframe>"
+                    "<script id=plain src='/to?n=/plain.js'></script><script id=trusted nonce=k src='/to?n=/trusted.js'></script><script nonce=k>"
+                    "const t = (n, u) => fetch(u).then(r => r.text()).then(x => console.log(n + ' ' + x), () => console.log(n + ' blocked'));"
+                    "t('direct', '" + o + "/else').then(() => t('path', '/to?n=/else')).then(() => t('again', '/to?n=/else')).then(() => console.log('finished'));</script>",
+                    "Content-Security-Policy: default-src 'self'; script-src 'self' 'nonce-k'; connect-src 'self' " + o + "/listed/\r\n");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"script trusted", "direct blocked", "path answer", "again answer", "finished"}) CHECK(line_in(got, line));
+    for (const char* path : {"/i.svg", "/c.css", "/frame", "/plain.js"}) {
+        CHECK(!page.requests(std::string("GET /to?n=") + path + " ").empty());
+        CHECK(other.requests(std::string("GET ") + path + " ").empty());
+    }
+}
+
 // Audio and video obey media-src like images obey img-src
 void test_media_src() {
     TestServer other([](const std::string&) { return http_ok("x", "Content-Type: audio/wav\r\n"); });
@@ -2246,6 +2274,7 @@ void run_net_tests() {
     test_frame_navigation_targets();
     test_blank_navigation_owner();
     test_page_fetch();
+    test_csp_after_redirects();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

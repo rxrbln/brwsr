@@ -84,6 +84,19 @@ std::string_view navigation_target(const Node& n) {
     return found;
 }
 
+const char* csp_directive(RequestDestination dest) {
+    switch (dest) {
+    case RequestDestination::Script: return "script-src-elem";
+    case RequestDestination::Style: return "style-src-elem";
+    case RequestDestination::Image: return "img-src";
+    case RequestDestination::Font: return "font-src";
+    case RequestDestination::Audio:
+    case RequestDestination::Video: return "media-src";
+    case RequestDestination::Iframe: return "frame-src";
+    default: return "connect-src";
+    }
+}
+
 // HTML "crossorigin" attribute: the element's request becomes a CORS request
 void apply_crossorigin(RequestPolicy& policy, bool present, std::string_view value) {
     if (!present) return;
@@ -865,6 +878,11 @@ HttpRequest Browser::page_request(const Url& url, RequestDestination dest, Reque
     pol.mode = mode;
     pol.credentials = mode == RequestMode::Cors ? CredentialsMode::SameOrigin : CredentialsMode::Include;
     pol.destination = dest;
+    // Which frames a page holds is the page's matter, everything else that of the document that asks
+    if (_csp.active() && (&client == &_current_url || dest == RequestDestination::Iframe)) {
+        if (!_shared_csp) _shared_csp = std::make_shared<const CspPolicy>(_csp);
+        pol.csp = {_shared_csp, csp_directive(dest), _current_url.origin(), {}, true};
+    }
     return req;
 }
 
@@ -1014,6 +1032,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _current_url = base_url;
     _base_url = base_url;
     _csp = CspPolicy{};
+    _shared_csp.reset();
     if (!csp_header.empty()) _csp.append(csp_header);
     _url_input = base_url.str();
     _scroll_x = _target_scroll_x = 0.0f;
@@ -1113,6 +1132,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                     }
                     if (ascii_ieq(n->attr("http-equiv"), "content-security-policy")) {
                         _csp.append(n->attr("content"));
+                        _shared_csp.reset();
                     }
                     if (!meta_refresh_url.valid && ascii_ieq(n->attr("http-equiv"), "refresh")) {
                         int delay_sec = -1;
@@ -1169,7 +1189,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             log_console(std::string("[security] Blocked module script by CSP: ") + u.str());
             return false;
         }
-        auto res = _http.fetch_shared(page_request(u, RequestDestination::Script, RequestMode::Cors, client));
+        HttpRequest mreq = page_request(u, RequestDestination::Script, RequestMode::Cors, client);
+        mreq.policy.csp.parser_inserted = false;
+        auto res = _http.fetch_shared(mreq);
         if (!res || !res->ok() || res->body.empty()) return false;
         out_code = res->body_text();
         return true;
@@ -1187,6 +1209,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (_csp.active() && !_csp.allows("script-src-elem", u.str(), _current_url.origin(), {}, false)) continue;
             if (u.scheme == "http" || u.scheme == "https" || u.scheme == "file" || u.scheme == "data") {
                 to_fetch.push_back(page_request(u, RequestDestination::Script, RequestMode::Cors, client));
+                to_fetch.back().policy.csp.parser_inserted = false;
             }
         }
         if (!to_fetch.empty()) {
@@ -1207,7 +1230,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return false;
         }
         if (script) {
-            auto res = _http.fetch_shared(page_request(u, RequestDestination::Script, RequestMode::NoCors, client));
+            HttpRequest sreq = page_request(u, RequestDestination::Script, RequestMode::NoCors, client);
+            sreq.policy.csp.nonce = req.nonce;
+            sreq.policy.csp.parser_inserted = false;
+            auto res = _http.fetch_shared(sreq);
             if (!res->ok()) return false;
             HttpResponse copy = *res;
             return convert_page_response(std::move(copy), out_res);
@@ -2614,6 +2640,7 @@ bool Browser::sync_stylesheets() {
                         } else {
                             sheet_slots.push_back({false, ustr, "link:" + ustr});
                             HttpRequest req = page_request(cu, RequestDestination::Style);
+                            req.policy.csp.nonce = node->attr("nonce");
                             apply_crossorigin(req.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                             css_reqs.emplace(ustr, std::move(req));
                         }
@@ -3628,6 +3655,8 @@ void Browser::run_scripts(Node* root) {
                                     std::string ustr = su_str;
                                     HttpRequest sreq = page_request(su, RequestDestination::Script,
                                                                     is_mod ? RequestMode::Cors : RequestMode::NoCors);
+                                    sreq.policy.csp.nonce = node->attr("nonce");
+                                    sreq.policy.csp.parser_inserted = is_parser_inserted;
                                     apply_crossorigin(sreq.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                                     // HTML5 §4.12.1.1 Module Map: deduplicate module script URLs
                                     if (!is_mod || _seen_module_urls.insert(ustr).second) {

@@ -49,7 +49,8 @@ public:
                 std::string_view resource_url,
                 std::string_view page_origin,
                 std::string_view nonce_or_hash = {},
-                bool parser_inserted = true) const;
+                bool parser_inserted = true,
+                bool redirected = false) const; // the paths of the sources do not count after a redirect
 
     // Evaluate whether an inline <script>/<style> is allowed via 'unsafe-inline',
     // a matching nonce attribute, or a matching 'sha256-'/'sha384-'/'sha512-' content hash.
@@ -101,7 +102,7 @@ private:
     static const ParsedDirective* resolve_directive(const DirectiveMap& policy, std::string_view directive);
     static bool policy_allows(const DirectiveMap& policy, std::string_view directive,
                               std::string_view resource_url, std::string_view page_origin,
-                              std::string_view nonce_or_hash, bool parser_inserted);
+                              std::string_view nonce_or_hash, bool parser_inserted, bool redirected = false);
 
     std::vector<DirectiveMap> _policies;
     bool _upgrade_insecure_requests = false;

@@ -386,9 +386,10 @@ bool CspPolicy::allows(std::string_view directive,
                        std::string_view resource_url,
                        std::string_view page_origin,
                        std::string_view nonce_or_hash,
-                       bool parser_inserted) const {
+                       bool parser_inserted,
+                       bool redirected) const {
     return std::all_of(_policies.begin(), _policies.end(), [&](const DirectiveMap& p) {
-        return policy_allows(p, directive, resource_url, page_origin, nonce_or_hash, parser_inserted);
+        return policy_allows(p, directive, resource_url, page_origin, nonce_or_hash, parser_inserted, redirected);
     });
 }
 
@@ -430,7 +431,7 @@ bool CspPolicy::allows_inline(std::string_view directive,
 
 bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view directive,
                               std::string_view resource_url, std::string_view page_origin,
-                              std::string_view nonce_or_hash, bool parser_inserted) {
+                              std::string_view nonce_or_hash, bool parser_inserted, bool redirected) {
     const ParsedDirective* dir = resolve_directive(policy, directive);
     if (!dir) return true; // No applicable directive => allowed
     const bool is_attr_dir = ascii_ieq(directive, "script-src-attr") || ascii_ieq(directive, "style-src-attr");
@@ -596,7 +597,7 @@ bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view direc
                 }
             }
             // 4. Path check
-            if (!src.path.empty()) {
+            if (!src.path.empty() && !redirected) {
                 if (src.path_prefix) {
                     if (rpath.size() < src.path.size() || rpath.substr(0, src.path.size()) != src.path) break;
                 } else {

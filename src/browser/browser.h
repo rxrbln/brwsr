@@ -469,6 +469,7 @@ private:
     Url _current_url;
     Url _base_url;
     CspPolicy _csp;
+    mutable std::shared_ptr<const CspPolicy> _shared_csp; // copy for the requests of the page, made on demand
     std::vector<Url> _history;
     int _history_idx = -1;
 

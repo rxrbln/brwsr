@@ -67,6 +67,16 @@ inline constexpr const char* kFileOrigin = "file://";
 
 // Who asks for a resource and how. The defaults describe a request of the browser UI itself (address
 // bar, reload, history); everything a document causes must carry that document's origin.
+// The policy of the page that the target of a redirect has to meet; the page checks the first URL itself
+struct RedirectCsp {
+    std::shared_ptr<const CspPolicy> policy;
+    std::string directive, page_origin, nonce;
+    bool parser_inserted = true;
+    bool allows(const Url& url) const {
+        return !policy || policy->allows(directive, url.str(), page_origin, nonce, parser_inserted, true);
+    }
+};
+
 struct RequestPolicy {
     std::string origin;           // "" = browser UI, "null" = opaque, kFileOrigin, else scheme://host[:port]
     std::string site_for_cookies; // origin that SameSite is judged against; "" = browser UI, "null" = none
@@ -75,6 +85,7 @@ struct RequestPolicy {
     CredentialsMode credentials = CredentialsMode::Include;
     RedirectMode redirect = RedirectMode::Follow;
     RequestDestination destination = RequestDestination::Document;
+    RedirectCsp csp;
 };
 
 struct HttpRequest {

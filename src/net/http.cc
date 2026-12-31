@@ -3480,6 +3480,7 @@ struct HttpClient::FetchState {
         if (!next.valid) return fail("Invalid redirect URL");
         if (!is_http_url(next)) return fail("Blocked cross-scheme redirect");
         if (!is_pna_allowed(hop.url, next)) return fail("Blocked redirect to private network");
+        if (!policy.csp.allows(next)) return fail("Blocked by Content Security Policy after a redirect");
         if (policy.mode == RequestMode::Cors && location_has_userinfo(location) &&
             (tainting == ResponseType::Cors || next.origin() != policy.origin))
             return fail("CORS blocked: redirect to a URL with credentials");
