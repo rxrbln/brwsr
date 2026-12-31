@@ -5568,16 +5568,30 @@ constexpr const char* kWebApiPrelude = R"JS(
       this._detached = true;
     }
   }
-  class Text extends CharacterData {}
-  class CDATASection extends Text {}
+  // The constructors of the DOM Standard: the node belongs to the document of the script
+  const _newNode = (node, target) => {
+    if (Object.getPrototypeOf(node) !== target.prototype) Object.setPrototypeOf(node, target.prototype);
+    return node;
+  };
+  const _scriptDocument = () => (_H.__brwsr_active_iframe_own && _H.__brwsr_active_iframe_own.document) || G.document;
+  class Text extends CharacterData {
+    constructor(data = '') { super(); return _newNode(_scriptDocument().createTextNode(String(data)), new.target); }
+  }
+  class CDATASection extends Text { constructor() { throw new TypeError('Illegal constructor'); } }
   class ProcessingInstruction extends CharacterData {}
-  class Comment extends CharacterData {}
+  class Comment extends CharacterData {
+    constructor(data = '') { super(); return _newNode(_scriptDocument().createComment(String(data)), new.target); }
+  }
   class DocumentType extends Node {}
-  class DocumentFragment extends Node {}
-  class ShadowRoot extends DocumentFragment {}
-  class Document extends Node {}
-  class HTMLDocument extends Document {}
-  class XMLDocument extends Document {}
+  class DocumentFragment extends Node {
+    constructor() { super(); return _newNode(_scriptDocument().createDocumentFragment(), new.target); }
+  }
+  class ShadowRoot extends DocumentFragment { constructor() { throw new TypeError('Illegal constructor'); } }
+  class Document extends Node {
+    constructor() { super(); return _newNode(new DOMImplementation().createDocument(null, ''), new.target); }
+  }
+  class HTMLDocument extends Document { constructor() { throw new TypeError('Illegal constructor'); } }
+  class XMLDocument extends Document { constructor() { throw new TypeError('Illegal constructor'); } }
   class Window extends G.EventTarget {}
   _H.__brwsr_active_iframe_own = null;
   // Accessors of elements work without the public methods, which pages replace
@@ -6059,7 +6073,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   DocumentType.prototype.after = Element.prototype.after;
   DocumentType.prototype.replaceWith = Element.prototype.replaceWith;
   DocumentType.prototype.remove = CharacterData.prototype.remove;
-  // W3C DOM ParentNode mixin on DocumentFragment & ShadowRoot
+  // W3C DOM ParentNode mixin on Document, DocumentFragment & ShadowRoot
+  for (const n of ['append', 'prepend', 'replaceChildren']) if (!(n in Document.prototype)) Document.prototype[n] = Element.prototype[n];
   DocumentFragment.prototype.append = Element.prototype.append;
   DocumentFragment.prototype.prepend = Element.prototype.prepend;
   DocumentFragment.prototype.replaceChildren = Element.prototype.replaceChildren;
@@ -11952,7 +11967,7 @@ R"JS(
       characterSet: _docConstant('characterSet', (d) => _H.__brwsr_doc_encoding(d)),
       charset: _docConstant('charset', (d) => _H.__brwsr_doc_encoding(d)),
       inputEncoding: _docConstant('inputEncoding', (d) => _H.__brwsr_doc_encoding(d)),
-      contentType: _docConstant('contentType', (d) => d instanceof XMLDocument ? 'application/xml' : 'text/html'),
+      contentType: _docConstant('contentType', (d) => d instanceof HTMLDocument ? 'text/html' : 'application/xml'),
       prerendering: { get() { return false; }, enumerable: true, configurable: true },
       wasDiscarded: { get() { return false; }, enumerable: true, configurable: true },
       webkitHidden: { get() { return this.hidden; }, enumerable: true, configurable: true },

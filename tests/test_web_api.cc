@@ -243,6 +243,16 @@ void test_replaced_attribute_methods() {
     CHECK(p.expect("a.setAttribute('rel', 'next'); a.rel + calls", "next1"));
 }
 
+// new Text() and its like make nodes, as document.createTextNode() does
+void test_node_constructors() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("const f = new DocumentFragment(); f.append(new Text('a<'), new Comment('b'), new Text()); const kinds = [f.nodeType, f.firstChild.nodeType, f.childNodes[1].nodeType, f.childNodes.length, f.getRootNode() === f, f.ownerDocument === document].join();"
+                   "document.body.append(f); kinds + document.body.innerHTML + f.childNodes.length", "11,3,8,3,true,truea&lt;<!--b-->0"));
+    CHECK(p.expect("const d = new Document(); d.append(d.createElement('r')); [d.nodeType, d.documentElement.localName, d.contentType, d instanceof HTMLDocument, d.constructor === Document].join()", "9,r,application/xml,false,true"));
+    CHECK(p.expect("class Part extends DocumentFragment { get size() { return this.childNodes.length; } } const part = new Part(); part.append('x', 'y'); part.size + String(part instanceof Part)", "2true"));
+    CHECK(p.expect("[ShadowRoot, HTMLDocument, XMLDocument].map(c => { try { new c(); return 'made'; } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -256,4 +266,5 @@ void run_web_api_tests() {
     test_style_names();
     test_document_members();
     test_replaced_attribute_methods();
+    test_node_constructors();
 }
