@@ -51,6 +51,27 @@ bool is_url_allowed_from(const Url& initiator, const Url& target) {
     return true;
 }
 
+// As the URL standard reads it: leading blanks and controls, tabs and line breaks do not count
+bool is_javascript_url(std::string_view s) {
+    constexpr std::string_view scheme = "javascript:";
+    size_t matched = 0;
+    for (char c : s) {
+        if (c == '\t' || c == '\n' || c == '\r' || (matched == 0 && static_cast<unsigned char>(c) <= 0x20)) continue;
+        if ((c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c) != scheme[matched]) return false;
+        if (++matched == scheme.size()) return true;
+    }
+    return false;
+}
+
+bool frame_allows_scripts(const Node& frame) {
+    if (!frame.has_attr("sandbox")) return true;
+    const std::string tokens = " " + ascii_lower(frame.attr("sandbox")) + " ";
+    for (size_t i = tokens.find("allow-scripts"); i != std::string::npos; i = tokens.find("allow-scripts", i + 1)) {
+        if (is_ascii_space(tokens[i - 1]) && is_ascii_space(tokens[i + 13])) return true;
+    }
+    return false;
+}
+
 std::string html_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -644,14 +665,13 @@ std::string Browser::window_title() const {
     return "brwsr";
 }
 
-bool Browser::execute_javascript_url(std::string_view href) {
-    std::string_view trimmed = trim_view(href);
-    if (!ascii_istarts_with(trimmed, "javascript:")) return false;
+bool Browser::execute_javascript_url(std::string_view href, const Node* source) {
+    if (!is_javascript_url(href)) return false;
     if (_csp.active() && !_csp.allows("script-src-attr", "", _current_url.origin())) {
         log_console("[security] Blocked javascript: URL by Content-Security-Policy");
         return true;
     }
-    std::string_view raw = trimmed.substr(11);
+    std::string_view raw = trim_view(href.substr(href.find(':') + 1));
     std::string code;
     code.reserve(raw.size());
     for (size_t i = 0; i < raw.size(); ++i) {
@@ -665,6 +685,17 @@ bool Browser::execute_javascript_url(std::string_view href) {
             }
         }
         code.push_back(raw[i]);
+    }
+    if (source && source->owner_doc != _doc.get()) {
+        // From a frame: only ever in the frame, if its sandbox allows scripts
+        for (const auto& [id, st] : _iframes) {
+            if (st.doc_keepalive.get() != source->owner_doc) continue;
+            Node* el = _doc->find_by_node_id(id);
+            if (el && el->iframe_doc == st.doc_keepalive && frame_allows_scripts(*el) && _js.available())
+                _js.eval_in_iframe(el, code, std::string(st.url.str()));
+            break;
+        }
+        return true;
     }
     if (!code.empty() && _js.available()) {
         _js.eval(code, nullptr);
@@ -680,7 +711,7 @@ bool Browser::execute_javascript_url(std::string_view href) {
 bool Browser::navigate(std::string_view url_str, bool push_history) {
     std::string trimmed = trim(url_str);
     if (trimmed.empty()) return false;
-    if (ascii_istarts_with(trimmed, "javascript:")) {
+    if (is_javascript_url(trimmed)) {
         return execute_javascript_url(trimmed);
     }
     if (trimmed.find("://") == std::string::npos &&
@@ -1049,7 +1080,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return;
         }
         Url target = Url::resolve(this->base_url(), trim_view(url));
-        if (!target.valid || !is_url_allowed_from(_current_url, target)) return;
+        if (!target.valid || is_javascript_url(url) || !is_url_allowed_from(_current_url, target)) return;
         _pending_nav = {};
         _pending_nav.kind = PendingNavigation::Kind::Get;
         _pending_nav.url = std::move(target);
@@ -6588,7 +6619,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
         for (Node* cur = hit; cur; cur = cur->parent) {
             if (cur->is_element() && cur->tag == "a" && cur->has_attr("href")) {
                 Url next = Url::resolve(base_url(), cur->attr("href"));
-                if (next.valid && is_url_allowed_from(_current_url, next)) {
+                if (next.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(_current_url, next)) {
                     new_tab(next.str(), false);
                 }
                 break;
@@ -6793,8 +6824,8 @@ void Browser::activate_element(Node* hit, const InputEvent& ev, float dx, float 
 
         if (cur->tag == "a" && cur->has_attr("href")) {
             std::string_view raw_href = cur->attr("href");
-            if (ascii_istarts_with(trim_view(raw_href), "javascript:")) {
-                execute_javascript_url(raw_href);
+            if (is_javascript_url(raw_href)) {
+                execute_javascript_url(raw_href, cur);
                 return;
             }
             Url next = Url::resolve(base_url(), raw_href);
@@ -6943,6 +6974,8 @@ void Browser::submit_form(Node* form, Node* submitter, bool fire_event, bool def
     std::string_view action_attr = form->attr("action");
     Url action_url = action_attr.empty() ? _current_url : Url::resolve(base_url(), action_attr);
     if (!action_url.valid) return;
+    // A navigation runs it in the page, which is not for the form of a frame to do
+    if (is_javascript_url(action_attr) && form->owner_doc != _doc.get()) return;
 
     std::string_view method = form->attr("method");
     _pending_nav = {};
@@ -8268,7 +8301,7 @@ void Browser::open_context_menu(int mx, int my, Node* hit) {
         if (!cur->is_element()) continue;
         if (_ctx_link_url.empty() && cur->tag == "a" && cur->has_attr("href")) {
             Url u = Url::resolve(base_url(), cur->attr("href"));
-            if (u.valid && is_url_allowed_from(_current_url, u)) _ctx_link_url = u.str();
+            if (u.valid && !is_javascript_url(cur->attr("href")) && is_url_allowed_from(_current_url, u)) _ctx_link_url = u.str();
         }
         if (_ctx_image_url.empty() && cur->tag == "img") {
             std::string_view src = cur->has_attr("data-resolved-src") ? cur->attr("data-resolved-src") : cur->attr("src");

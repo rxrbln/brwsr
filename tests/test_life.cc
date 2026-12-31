@@ -276,6 +276,75 @@ void test_browser_document_swap() {
     CHECK(b.document() && b.document()->title == "two" && b.document()->get_element_by_id("p"));
 }
 
+// A javascript: address in a frame runs in the frame if its sandbox allows it, and never in the page around it.
+void test_frame_javascript_urls() {
+    const std::string run = "void(window.mark=1,document.body.id='ran')";
+    struct Case { const char* attrs; bool scripts; } const cases[] = {
+        {"", true}, {"sandbox=allow-scripts", true}, {"sandbox='allow-same-origin ALLOW-SCRIPTS'", true},
+        {"sandbox", false}, {"sandbox='allow-same-origin allow-forms allow-popups'", false}};
+    const char* const ways[] = {"click", "key", "middle", "link.click()", "button", "form.submit()", "form.requestSubmit()"};
+    const char* const spellings[] = {"javascript:", " \t&#1;JavaScript:", "java\nscript:"};
+    for (const char* spelling : spellings) for (const Case& c : cases) {
+        for (const char* way : ways) {
+            const std::string code = spelling + run, w = way;
+            const bool script = w.find('(') != std::string::npos;
+            Browser b(800, 600, true);
+            b.load_html("<body style='margin:0'><iframe style='border:0;width:300px;height:200px' " + std::string(c.attrs) +
+                        " srcdoc=\"<!doctype html><html><head><style>body,form{margin:0}a,button{display:block;width:200px;height:40px}</style></head><body>"
+                        "<a id=link href=&quot;" + code + "&quot;>x</a><form id=form action=&quot;" + code + ";//&quot;><button>b</button></form>" +
+                        (script ? "<script>document.getElementById('" + w.substr(0, w.find('.')) + "')" + w.substr(w.find('.')) + "</script>" : "") +
+                        "</body></html>\"></iframe></body>", Url::parse("http://127.0.0.1:1/"));
+            b.tick_frame(true, 0.016f);
+            b.update();
+            InputEvent ev{};
+            ev.x = 20;
+            ev.y = w == "button" ? 60 : 20;
+            ev.button = w == "middle" ? 1 : 0;
+            for (EventType type : {EventType::MouseDown, EventType::MouseUp}) {
+                if (script) break;
+                ev.type = type;
+                if (w == "key" && type == EventType::MouseUp) break;
+                b.handle_event(ev);
+            }
+            if (w == "key") {
+                ev.type = EventType::KeyDown;
+                ev.key = KeyCode::Return;
+                ev.key_name = "Enter";
+                b.handle_event(ev);
+            }
+            for (int i = 0; i < 3; ++i) b.tick_frame(true, 0.016f);
+            if (w == "middle") { // the tab opens while another site is shown
+                b.load_html("<p>other</p>", Url::parse("http://127.0.0.2:1/"));
+                CHECK(b.tabs().size() == 1);
+                if (b.tabs().size() > 1) b.switch_tab(1);
+            }
+            std::string mark;
+            CHECK(b.js_engine().eval("typeof mark", &mark) && mark == "undefined");
+            const auto frames = b.document()->get_elements_by_tag("iframe");
+            const Node* frame = frames.empty() ? nullptr : frames[0];
+            const bool ran = frame && frame->iframe_doc && frame->iframe_doc->body() && frame->iframe_doc->body()->id_attr() == "ran";
+            CHECK(ran == (c.scripts && (w == "click" || w == "key")));
+        }
+    }
+    // The page's own addresses still run in the page
+    const std::string code = "javascript:" + run;
+    for (const char* way : {"link", "button"}) {
+        Browser b(800, 600, true);
+        b.load_html("<body style='margin:0'><a style='display:block;height:40px' href=\"" + code + "\">x</a><form action=\"" + code +
+                    ";//\"><button style='display:block;width:200px;height:40px'>b</button></form></body>", Url::parse("http://127.0.0.1:1/"));
+        b.update();
+        b.click_at(20, *way == 'b' ? 60 : 20);
+        b.tick_frame(true, 0.016f);
+        std::string mark;
+        CHECK(b.js_engine().eval("mark", &mark) && mark == "1");
+        for (const char* to : {"javascript:", " JavaScript:", "java\\nscript:", "\\x01javascript:"}) {
+            b.js_engine().eval("location.href = '" + std::string(to) + "void(window.mark=2)'");
+            b.tick_frame(true, 0.016f);
+            CHECK(b.js_engine().eval("mark", &mark) && mark == "1");
+        }
+    }
+}
+
 } // namespace
 
 void run_life_tests() {
@@ -288,4 +357,5 @@ void run_life_tests() {
     test_remove_first_scales();
     test_deep_tree();
     test_browser_document_swap();
+    test_frame_javascript_urls();
 }

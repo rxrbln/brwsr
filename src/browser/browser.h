@@ -274,7 +274,8 @@ public:
     double next_js_wakeup_ms() const { return _js.next_wakeup_ms(); }
     void set_cancel_token(CancelToken token) { _http.set_cancel_token(token); }
     void clear_cancel_token() { _http.clear_cancel_token(); }
-    bool execute_javascript_url(std::string_view href);
+    // `source`: the activated element, which may belong to a frame
+    bool execute_javascript_url(std::string_view href, const Node* source = nullptr);
 
     const DisplayList& display_list() const { return *_page_dl; }
     const SoftwareRenderer& software_renderer() const { return _sw; }
