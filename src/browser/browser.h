@@ -589,6 +589,7 @@ private:
         std::vector<Stylesheet> sheets;
         std::vector<std::string> loaded_sheet_keys;
         bool sheets_synced = false;
+        bool page_csp = false; // about:blank and srcdoc have the policy of the document that made them
         bool retry_truncated_layout = false; // see _retry_truncated_layout
         bool scroll_to_fragment = false;     // at the next layout
         float scroll_y = 0.0f;
@@ -602,6 +603,7 @@ private:
         SoftwareRenderer sw;
         std::unordered_set<uint32_t> executed_scripts;
     };
+    bool csp_admits(HttpRequest& req, const Node& element); // with the policy of the page; then it holds for redirects, too
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
 
     // `client` is the URL of the document that causes the request

@@ -2947,6 +2947,34 @@ void test_referrer_policy_of_documents() {
     CHECK(header_of(srv.last("GET /left "), "Referer") == "(none)" && !srv.last("GET /left ").empty());
 }
 
+// srcdoc and about:blank have the content security policy of the page, sandboxed or not; what a frame loads itself has not
+void test_csp_of_srcdoc() {
+    TestServer srv([](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4);
+        if (path.ends_with(".css")) return http_ok("p { width: 77px }", "Content-Type: text/css\r\n");
+        if (path.find(".js") != std::string::npos) return http_ok("console.log('ran ' + '" + path + "');", "Content-Type: text/javascript\r\n");
+        const auto body = [](const std::string& who) {
+            return "<link rel=stylesheet href='/bad/" + who + ".css'><script src='/bad/" + who + ".js'></script><script src='/good/" + who + ".js'></script>"
+                   "<script nonce=k src='/other/" + who + ".js'></script><script>console.log('inline " + who + "')</script><script nonce=k>console.log('nonce " + who + "')</script>";
+        };
+        if (path == "/own") return html(body("own"));
+        const std::string host = "http://" + header_of(req, "Host");
+        return html("<iframe srcdoc=\"" + body("doc") + "\"></iframe><iframe sandbox='allow-scripts' srcdoc=\"" + body("box") + "\"></iframe><iframe src='/own'></iframe>"
+                    "<script nonce=k>onload = () => setTimeout(() => console.log('finished'), 100);</script>",
+                    "Content-Security-Policy: script-src 'nonce-k' " + host + "/good/; style-src " + host + "/good/\r\n");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const std::string who : {"doc", "box"}) {
+        CHECK(line_in(got, "ran /good/" + who + ".js") && line_in(got, "ran /other/" + who + ".js") && line_in(got, "nonce " + who));
+        CHECK(!has(got, "ran /bad/" + who) && !has(got, "\ninline " + who));
+        CHECK(srv.last("GET /bad/" + who + ".js ").empty() && srv.last("GET /bad/" + who + ".css ").empty());
+    }
+    CHECK(line_in(got, "ran /bad/own.js") && line_in(got, "inline own") && !srv.last("GET /bad/own.css ").empty());
+}
+
 void test_mixed_content_and_bad_ports() {
     // WHATWG Fetch bad-port list
     for (uint16_t p : {uint16_t(1), uint16_t(21), uint16_t(22), uint16_t(23), uint16_t(25),
@@ -3190,6 +3218,7 @@ void run_net_tests() {
     test_nosniff_and_mime();
     test_referrer_policy();
     test_referrer_policy_of_documents();
+    test_csp_of_srcdoc();
     test_mixed_content_and_bad_ports();
     test_private_network_from_sandbox();
     test_corp_coop_coep();

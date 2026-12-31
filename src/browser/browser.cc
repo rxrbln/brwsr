@@ -947,6 +947,23 @@ HttpRequest Browser::page_request(const Url& url, RequestDestination dest, Reque
     return req;
 }
 
+bool Browser::csp_admits(HttpRequest& req, const Node& element) {
+    if (_csp.upgrade_insecure_requests() && req.url.scheme == "http") {
+        req.url.scheme = "https";
+        if (req.url.port == 80) req.url.port = 0;
+    }
+    if (!_csp.active()) return true;
+    const char* directive = csp_directive(req.policy.destination);
+    const std::string url = req.url.str(), nonce(element.attr("nonce"));
+    if (!_csp.allows(directive, url, _current_url.origin(), nonce)) {
+        log_console(std::string("[security] Blocked by CSP ") + directive + " in a frame: " + url);
+        return false;
+    }
+    if (!_shared_csp) _shared_csp = std::make_shared<const CspPolicy>(_csp);
+    req.policy.csp = {_shared_csp, directive, _current_url.origin(), nonce, true};
+    return true;
+}
+
 RequestPolicy Browser::navigation_policy(const Url& client, ReferrerPolicy referrer_policy) {
     RequestPolicy pol;
     if (client.valid && client.scheme == "about") return pol; // the browser's own pages
@@ -5523,6 +5540,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
             if (node->tag == "style" && !node->has_attr("disabled")) {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
+                    if (st.page_csp && _csp.active() && !_csp.allows_inline("style-src-elem", _current_url.origin(), node->attr("nonce"), txt)) return true;
                     std::string k = fnv1a_key("inline:", txt);
                     slots.push_back({true, std::move(txt), std::move(k)});
                 }
@@ -5533,9 +5551,11 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
                 if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), menv))) {
                     Url cu = Url::resolve(ibase, node->attr("href"));
                     if (is_url_allowed_from(client, cu) && !is_tracker_host(cu.host) && css_reqs.size() < 24) {
-                        std::string ustr = cu.str();
+                        HttpRequest req = page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, client_referrer_policy(client_id));
+                        if (st.page_csp && !csp_admits(req, *node)) return true;
+                        std::string ustr = req.url.str();
                         slots.push_back({false, ustr, "link:" + ustr});
-                        css_reqs.push_back(page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, client_referrer_policy(client_id)));
+                        css_reqs.push_back(std::move(req));
                         apply_crossorigin(css_reqs.back().policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                     }
                 }
@@ -5629,6 +5649,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
         const uint32_t client_id = _js.responsible_document_id(*cur_n->iframe_doc);
         const Url client = client_url(client_id);
         std::vector<uint32_t> script_ids;
+        std::unordered_map<uint32_t, std::string> script_urls; // as requested
         script_ids.reserve(scripts.size());
         for (Node* sc : scripts) {
             script_ids.push_back(sc->id);
@@ -5639,9 +5660,11 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (!allow_remote && (su.scheme == "http" || su.scheme == "https")) continue;
             if (is_url_allowed_from(client, su) && !is_tracker_host(su.host) && sc_reqs.size() < 64) {
                 const bool is_module = ascii_ieq(trim_view(sc->attr("type")), "module");
-                sc_reqs.push_back(page_request(su, RequestDestination::Script,
-                                               is_module ? RequestMode::Cors : RequestMode::NoCors, client,
-                                               client_referrer_policy(client_id)));
+                HttpRequest req = page_request(su, RequestDestination::Script, is_module ? RequestMode::Cors : RequestMode::NoCors, client,
+                                               client_referrer_policy(client_id));
+                if (sit0->second.page_csp && !csp_admits(req, *sc)) continue;
+                script_urls[sc->id] = req.url.str();
+                sc_reqs.push_back(std::move(req));
                 apply_crossorigin(sc_reqs.back().policy, sc->has_attr("crossorigin"), sc->attr("crossorigin"));
             }
         }
@@ -5683,13 +5706,14 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
                 if (raw_src.empty()) {
                     continue;
                 } else if (ascii_istarts_with(raw_src, "blob:")) {
-                    if (!_js.resolve_blob_url(raw_src, code)) fetch_failed = true;
+                    if (sit->second.page_csp && _csp.active() && !_csp.allows("script-src-elem", raw_src, _current_url.origin(), sc->attr("nonce"))) fetch_failed = true;
+                    else if (!_js.resolve_blob_url(raw_src, code)) fetch_failed = true;
                 } else {
                     Url su = Url::resolve(iframe_base_url, raw_src);
                     if (!is_url_allowed_from(client, su) || is_tracker_host(su.host)) {
                         fetch_failed = true;
                     } else {
-                        auto it = sc_res.find(su.str());
+                        auto it = sc_res.find(script_urls[sc_id]);
                         if (it == sc_res.end() || !it->second || !it->second->ok() ||
                             (sc->has_attr("integrity") &&
                              !verify_sri(sc->attr("integrity"), it->second->body.data(), it->second->body.size()))) {
@@ -5702,6 +5726,10 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
                 }
             } else {
                 code = sc->text_content();
+                if (sit->second.page_csp && _csp.active() && !_csp.allows_inline("script-src-elem", _current_url.origin(), sc->attr("nonce"), code)) {
+                    log_console("[security] Blocked inline <script> of a frame by CSP script-src");
+                    continue;
+                }
             }
             if (fetch_failed) {
                 ++ran_in_round;
@@ -6002,6 +6030,12 @@ void Browser::load_iframes(bool allow_remote) {
         st.doc_keepalive = n->iframe_doc;
         // about:blank and about:srcdoc have the origin of another document, a sandboxed frame an opaque one
         const bool inherits = (!item.navigated && n->has_attr("srcdoc")) || st.url.scheme == "about";
+        if (inherits) {
+            const auto owner = std::find_if(_iframes.begin(), _iframes.end(), [&](const auto& kv) {
+                return kv.second.doc_keepalive && kv.second.doc_keepalive->root && kv.second.doc_keepalive->root->id == blank_owner;
+            });
+            st.page_csp = blank_owner == 0 || (owner != _iframes.end() && owner->second.page_csp);
+        }
         const Url frame_url = !item.sandbox.allows("allow-same-origin") ? Url{} : inherits ? client_url(blank_owner) : st.url;
         _frame_urls[n->iframe_doc->root->id] = frame_url;
         ReferrerPolicy& referrer_policy = _frame_referrer_policies[n->iframe_doc->root->id];
