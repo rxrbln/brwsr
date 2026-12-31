@@ -333,6 +333,10 @@ public:
     const TileCache& tile_cache() const { return _tiles; }
     const Document* document() const { return _doc.get(); }
     const LayoutBox* layout_root() const { return _layout.get(); }
+    const LayoutBox* frame_layout(const Node& frame) const {
+        const auto it = _iframes.find(frame.id);
+        return it != _iframes.end() ? it->second.layout.get() : nullptr;
+    }
     Node* focused_node() const { return _doc ? _doc->focused_node : nullptr; }
     Node* open_select_node() const { return _open_select; }
     Node* open_datalist_node() const { return _open_datalist; }

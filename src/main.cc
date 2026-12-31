@@ -26,22 +26,24 @@
 
 namespace {
 
-void dump_layout_rec(const brwsr::LayoutBox* b, int depth, int& limit) {
-    if (!b || limit <= 0) return;
-    --limit;
+void dump_layout_rec(const brwsr::Browser& browser, const brwsr::LayoutBox* b, int depth) {
+    if (!b) return;
     for (int i = 0; i < depth; ++i) std::printf("  ");
     const char* tag = (b->node && b->node->is_element()) ? b->node->tag.c_str() : "#text";
     std::string id = (b->node && b->node->is_element()) ? std::string(b->node->id_attr()) : "";
     std::string cls = (b->node && b->node->is_element()) ? std::string(b->node->attr("class")) : "";
     if (cls.size() > 40) cls.resize(40);
-    std::printf("<%s%s%s%s%s> [%.0f,%.0f %.0fx%.0f] disp=%d pos=%d fl=%d op=%.1f vis=%d bg=#%02x%02x%02x%02x runs=%zu ch=%zu\n",
+    const std::string style = b->node && b->node->is_element() ? std::string(b->node->attr("style")) : "";
+    std::printf("<%s%s%s%s%s> [%.0f,%.0f %.0fx%.0f] disp=%d pos=%d fl=%d op=%.1f vis=%d bg=#%02x%02x%02x%02x m=%g,%g,%g,%g p=%g,%g,%g,%g runs=%zu ch=%zu%s%s\n",
                 tag, id.empty() ? "" : "#", id.c_str(), cls.empty() ? "" : ".", cls.c_str(),
                 b->border_box.x, b->border_box.y, b->border_box.w, b->border_box.h,
                 static_cast<int>(b->style.display), static_cast<int>(b->style.position),
                 static_cast<int>(b->style.float_mode), b->style.opacity, b->style.visible ? 1 : 0,
                 b->style.background.r, b->style.background.g, b->style.background.b, b->style.background.a,
-                b->inline_runs.size(), b->children.size());
-    for (const auto& ch : b->children) dump_layout_rec(ch.get(), depth + 1, limit);
+                b->mar_t, b->mar_r, b->mar_b, b->mar_l, b->pad_t, b->pad_r, b->pad_b, b->pad_l, b->inline_runs.size(), b->children.size(),
+                style.empty() ? "" : " style=", style.c_str());
+    for (const auto& ch : b->children) dump_layout_rec(browser, ch.get(), depth + 1);
+    if (b->node && b->node->tag == "iframe") dump_layout_rec(browser, browser.frame_layout(*b->node), depth + 1);
 }
 
 bool parse_size(const char* s, int& w, int& h) {
@@ -195,10 +197,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "eval error: %s\n", err.c_str());
             }
         }
-        if (dump_layout) {
-            int limit = 160;
-            dump_layout_rec(browser.layout_root(), 0, limit);
-        }
+        if (dump_layout) dump_layout_rec(browser, browser.layout_root(), 0);
         browser.render_software();
         const auto& sw = browser.software_renderer();
         if (!stream_rtmp_url.empty()) {
