@@ -60,6 +60,16 @@ std::string reply(const std::string& request) {
         body += "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; setInterval(() => c.port1.postMessage(1), 5); const big = Array(1e4).fill('x');"
                 "const tell = () => parent.postMessage('ready', '*', [c.port2]);"
                 "try { localStorage.n = 1; indexedDB.open('d', 1).onsuccess = e => { self.db = e.target.result; tell(); }; } catch (e) { tell(); }</script>";
+    } else if (path.starts_with("/parts/")) {
+        const auto has = [&](const char* part) { return path.find(part) != std::string::npos; };
+        body += "<script>";
+        if (has("big")) body += "const big = Array(1e4).fill('x');";
+        if (has("port")) body += "const c = new MessageChannel(); c.port1.onmessage = () => {};";
+        if (has("timer")) body += std::string("setInterval(() => ") + (has("port") ? "c.port1.postMessage(1)" : "0") + ", 5);";
+        body += std::string("const tell = () => parent.postMessage('ready', '*'") + (has("port") ? ", [c.port2]" : "") + ");";
+        if (has("storage")) body += "try { localStorage.n = 1; } catch (e) {}";
+        if (has("database")) body += "try { indexedDB.open('d', 1).onsuccess = e => { self.db = e.target.result; tell(); }; } catch (e) { tell(); }</script>";
+        else body += "tell();</script>";
     } else if (path.starts_with("/hop")) {
         body += "<script>const big = Array(1e4).fill('x'); onmessage = () => { location = '/hop?' + Math.random(); }; parent.postMessage('ready', '*');</script>";
     } else {
@@ -128,6 +138,35 @@ void measure(const std::string& url, int count, int out) {
     if (::write(out, line.data(), line.size()) < 0) std::perror("write");
 }
 
+// What stays of a frame with a runtime of its own, by what it did
+void churn_parts(const std::string& host, const std::string& parts) {
+    brwsr::Browser b(1280, 900, true);
+    const auto value = [&](const std::string& code) {
+        std::string res;
+        return b.js_engine().eval(code, &res) ? std::atof(res.c_str()) : -1;
+    };
+    const auto settle = [&] { for (int i = 0; i < 5; ++i) b.tick_frame(true, 0.016f); };
+    b.navigate(host + "/busy/0");
+    settle();
+    double before = 0;
+    for (int round = 1; round <= 40; ++round) {
+        value("fill(20, '/parts/" + parts + "'); 0");
+        const double start = now_ms();
+        while (value("ready") < 20 && now_ms() - start < 20000) b.tick_frame(true, 0.016f);
+        if (value("ready") < 20) std::printf("not all frames loaded\n");
+        value("empty(); 0");
+        settle();
+        if (round != 10 && round != 40) continue;
+        for (int i = 0; i < 2; ++i) {
+            b.js_engine().runtimes_are_separate(); // collects garbage
+            settle();
+        }
+        if (round == 10) before = in_use();
+    }
+    std::printf("%-40s %7.1f KB per frame\n", parts.c_str(), (in_use() - before) * 1024 / 600);
+    std::fflush(stdout);
+}
+
 void churn(const std::string& host, const std::string& kind) {
     std::printf("%s\n", kind.c_str());
     brwsr::Browser b(1280, 900, true);
@@ -192,11 +231,12 @@ int main(int argc, char** argv) {
     if (::bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof a) || ::listen(fd, 64) || ::getsockname(fd, reinterpret_cast<sockaddr*>(&a), &len)) return 1;
     const pid_t server = ::fork();
     if (server == 0) serve(fd);
-    if (argc > 1 && std::string(argv[1]) == "churn") {
-        for (const char* kind : {"remove", "shared", "shared, timers", "navigate", "hop"}) {
+    if (const std::string mode = argc > 1 ? argv[1] : ""; mode == "churn" || mode == "parts") {
+        const std::vector<const char*> parts = {"none", "big", "port", "timer", "storage", "database", "port+timer", "storage+database", "big+port+timer+storage", "big+port+timer+database", "big+port+timer+storage+database"};
+        for (const char* kind : mode == "parts" ? parts : std::vector<const char*>{"remove", "shared", "shared, timers", "navigate", "hop"}) {
             const pid_t child = ::fork();
             if (child == 0) {
-                churn("http://127.0.0.1:" + std::to_string(ntohs(a.sin_port)), kind);
+                (mode == "parts" ? churn_parts : churn)("http://127.0.0.1:" + std::to_string(ntohs(a.sin_port)), kind);
                 ::_exit(0);
             }
             int status = 0;
