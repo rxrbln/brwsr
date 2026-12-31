@@ -1490,14 +1490,23 @@ struct LayoutCtx {
         for (const auto& ch : b.children) if (ch) drop_pending(*ch, list);
     }
 
+    // Where the last line of a group begins, and how much of it is taken
+    struct LineEnd {
+        float y = 0.0f, h = 0.0f, used = 0.0f;
+        bool content = false;
+    };
+
+    // `earlier` keeps what calls with `end_of` have collected; those lay out nothing yet
     float layout_inline_group(LayoutBox& parent, const std::vector<InlineNode>& nodes,
                               float start_x, float start_y, float avail_w, float containing_h = -1.0f,
                               const std::vector<FloatRect>* floats = nullptr,
-                              float box_left = 0.0f, float box_right = 0.0f) {
+                              float box_left = 0.0f, float box_right = 0.0f,
+                              std::vector<InlinePiece>* earlier = nullptr, LineEnd* end_of = nullptr) {
         using Kind = InlinePiece::Kind;
         const ComputedStyle& ps = parent.style;
         const float containing_w = box_right > box_left ? box_right - box_left : avail_w; // floats make only the lines shorter
-        std::vector<InlinePiece> pieces;
+        std::vector<InlinePiece> own;
+        std::vector<InlinePiece>& pieces = earlier ? *earlier : own;
         for (const InlineNode& n : nodes) {
             if (n.pseudo) collect_pseudo(n.node, *n.pseudo, ps, n.pseudo == ps.after_style.get(), pieces, containing_w, containing_h, 0.0f, VerticalAlign::Baseline, 1.0f);
             else collect_inline_pieces(n.node, pieces, containing_w, containing_h);
@@ -1533,10 +1542,13 @@ struct LayoutCtx {
             lines[0].avail -= indent;
         }
         bool content = false; // on the line so far
-        auto flush_line = [&]() {
+        auto line_height = [&]() {
             float h = strut_h;
             for (const auto& it : lines.back().items) if (it.is_content()) h = std::max(h, it.above + it.below);
-            cur_y += h;
+            return h;
+        };
+        auto flush_line = [&]() {
+            cur_y += line_height();
             BuiltLine nl;
             line_bounds_at(cur_y, nl.lx, nl.avail);
             lines.push_back(std::move(nl));
@@ -1701,6 +1713,13 @@ struct LayoutCtx {
                     if (i + 1 < bounds.size()) flush_line();
                 }
             }
+        }
+        if (end_of) {
+            *end_of = {cur_y, line_height(), cur_x, content || lines.size() > 1};
+            const auto& items = lines.back().items;
+            const auto text = std::find_if(items.rbegin(), items.rend(), [](const LineItem& it) { return it.is_content(); });
+            if (text != items.rend() && text->is_text() && text->run.text.back() == ' ' && collapses_spaces(*text->piece->style)) end_of->used -= text->space_w;
+            return 0.0f;
         }
         if (!visible) for (Tok& t : toks) if (t.piece->kind != Kind::Text) place(*t.piece, 0.0f);
 
@@ -5566,22 +5585,25 @@ struct LayoutCtx {
                 return y_pos;
             };
 
-            auto flush_inlines = [&]() {
-                if (inline_batch.empty()) return;
+            std::vector<InlinePiece> pieces; // of the batch, before floats in it
+            auto flush_inlines = [&](LineEnd* end_of = nullptr) {
+                if (inline_batch.empty() && pieces.empty()) return;
                 float start_y = cur_y + pending_mar();
                 float lx = content_x, rx = content_x + content_w;
                 active_bounds(start_y, lx, rx);
                 float avail = std::max(1.0f, rx - lx);
                 size_t runs_before = box->inline_runs.size();
                 float h = layout_inline_group(*box, inline_batch, lx, start_y, avail, child_ch,
-                                              &floats, content_x, content_x + content_w);
+                                              &floats, content_x, content_x + content_w, &pieces, end_of);
+                inline_batch.clear();
+                if (end_of) return;
+                pieces.clear();
                 if (h > 0.0f || box->inline_runs.size() != runs_before) {
                     cur_y = start_y + h;
                     has_prev_mar = false;
                     prev_pos_mar = 0.0f;
                     prev_neg_mar = 0.0f;
                 }
-                inline_batch.clear();
             };
 
             if (const ComputedStyle* marker = st.list_style_inside ? inside_marker(node) : nullptr) inline_batch.push_back({node, marker});
@@ -5626,13 +5648,16 @@ struct LayoutCtx {
                         continue;
                     }
                     if (is_out_of_flow(cst)) {
-                        if (inline_batch.empty()) deferred_out_of_flow.push_back({ch, 0.0f, (cur_y + pending_mar()) - content_y});
+                        if (inline_batch.empty() && pieces.empty()) deferred_out_of_flow.push_back({ch, 0.0f, (cur_y + pending_mar()) - content_y});
                         else inline_batch.push_back(ch);
                         continue;
                     }
                     if (cst.float_mode != FloatMode::None) {
-                        flush_inlines();
-                        float fy = clear_y(cst.clear_mode, cur_y + pending_mar());
+                        // CSS 2.1 9.5: beside the current line if there is room, else below it, and not above an earlier float
+                        LineEnd line;
+                        flush_inlines(&line);
+                        float fy = clear_y(cst.clear_mode, line.content ? line.y : cur_y + pending_mar());
+                        for (const auto& fl : floats) fy = std::max(fy, fl.y);
                         auto fbox = layout_element(ch, content_w, -1.0f, 0.0f, 0.0f, cst.width.is_auto());
                         if (!fbox) continue;
                         float fw = fbox->border_box.w + fbox->mar_l + fbox->mar_r;
@@ -5640,8 +5665,13 @@ struct LayoutCtx {
 
                         // Find first vertical slot where float fits between existing floats
                         float lx = content_x, rx = content_x + content_w;
-                        for (int guard = 0; guard < 16; ++guard) {
+                        while (true) {
                             active_bounds(fy, lx, rx);
+                            if (line.content && fy < line.y + line.h) {
+                                if (rx - lx - line.used >= fw - 0.5f) break;
+                                fy = line.y + line.h;
+                                continue;
+                            }
                             if (rx - lx >= fw - 0.5f || (lx == content_x && rx == content_x + content_w)) break;
                             float next_y = 1e9f;
                             for (const auto& fl : floats)
@@ -5705,7 +5735,7 @@ struct LayoutCtx {
                         continue;
                     }
                 }
-                if (inline_batch.empty() && ch->is_text() &&
+                if (inline_batch.empty() && pieces.empty() && ch->is_text() &&
                     st.white_space != WhiteSpace::Pre && st.white_space != WhiteSpace::PreWrap &&
                     st.white_space != WhiteSpace::PreLine && trim_view(ch->text).empty()) {
                     continue;

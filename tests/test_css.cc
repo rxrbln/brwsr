@@ -2002,6 +2002,35 @@ void test_containing_block() {
     CHECK(b.js_engine().eval("['a','h','i'].map(i => getComputedStyle(document.getElementById(i)).display).join()", &out, &err) && out == "inline-block,block,flex");
 }
 
+// CSS 2.1 9.5: a float goes beside the line it is in if there is room, and the line goes on; numbers of the reference engine
+void test_floats_in_lines() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body{margin:0;font:16px/20px monospace}.w{width:200px;clear:both;overflow:hidden}.l{float:left;width:50px;height:30px}.r{float:right;width:50px;height:30px}b{font-weight:400;display:inline-block;width:40px;height:10px}</style>
+        <div class=w><b id=a></b> <span class=r id=b></span><b id=c></b></div>
+        <div class=w><b id=d></b><span class=l id=e></span><b id=f></b></div>
+        <div class=w><b style="width:160px" id=g></b> <span class=r id=h></span> <b id=i></b></div>
+        <div class=w><b style="width:120px" id=j></b> <b style="width:120px" id=k></b> <span class=l id=l></span><b id=m></b></div>
+        <div class=w><b id=n></b><br><span class=r id=o></span><b id=p></b></div>
+        <div class=w><b id=q></b><span class=r id=r style="width:170px"></span><span class=l id=s></span><b id=t></b></div>
+        <div class=w> <span class=l id=u></span> <span class=r id=v></span> <b id=x></b></div>
+        <div style="float:right" id=y><b id=z></b> <span class=r id=z1></span></div>
+        <div class=w><b id=a2></b><span class=r id=b2 style="clear:both"></span><div id=c2 style="height:5px"></div></div>)", Url::parse("https://float.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    const struct { const char* id; float x, y; } want[] = {
+        {"a", 0, 5}, {"b", 150, 0}, {"c", 40, 5}, {"d", 50, 35}, {"e", 0, 30}, {"f", 90, 35}, {"g", 0, 65}, {"h", 150, 80}, {"i", 0, 85},
+        {"j", 0, 115}, {"k", 50, 135}, {"l", 0, 130}, {"m", 50, 155}, {"n", 0, 175}, {"o", 150, 190}, {"p", 0, 195}, {"q", 0, 225}, {"r", 30, 240},
+        {"s", 0, 270}, {"t", 40, 225}, {"u", 0, 300}, {"v", 150, 300}, {"x", 50, 305}, {"y", 710, 330}, {"z", 710, 335}, {"z1", 750, 330},
+        {"a2", 0, 365}, {"b2", 150, 360}, {"c2", 0, 380}};
+    for (const auto& w : want) {
+        const Rect r = rect(w.id);
+        const float space = std::string_view(w.id) == "c" ? 12.0f : 0.6f; // the width of the space before it
+        const bool ok = r.x >= w.x - 0.6f && r.x <= w.x + space && std::fabs(r.y - w.y) < 0.6f;
+        if (!ok) std::fprintf(stderr, "float %s: %g %g, not %g %g\n", w.id, r.x, r.y, w.x, w.y);
+        CHECK(ok);
+    }
+}
+
 // CSS Sizing 3 5.2.2: images whose width depends on the container do not make it wider
 void test_replaced_gives_way() {
     Browser b(800, 600, true);
@@ -2469,6 +2498,7 @@ void run_css_tests() {
     test_generated_items();
     test_overflow_wrap();
     test_unknown_keywords();
+    test_floats_in_lines();
     test_replaced_gives_way();
     test_sticky();
     test_containing_block();
