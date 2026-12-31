@@ -50,6 +50,10 @@ public:
     static void render_area(const DisplayList& dl, const DisplayIndex& index, FontEngine& fonts,
                             uint8_t* dst_rgba, int dst_w, const PixelRect& area,
                             float shift_x, float shift_y, float scale);
+    // Paints the sticky, fixed and chrome commands of a tiled frame. Window units are `px_scale` pixels.
+    static void render_overlays(const DisplayList& dl, FontEngine& fonts, const ViewTransform& vt,
+                                const std::vector<DrawCmd>& chrome, uint8_t* dst_rgba, int dst_w, int dst_h,
+                                float px_scale = 1.0f);
     // Draws the layer starting at command `push` with its filters, but without its opacity and blend
     // mode. The result covers `visible`, which is in command coordinates.
     static bool render_layer(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
