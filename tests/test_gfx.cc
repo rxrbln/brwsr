@@ -7,6 +7,7 @@
 #include "css/style.h"
 #include "gfx/blur.h"
 #include "gfx/canvas.h"
+#include "gfx/display_index.h"
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
 #include "gfx/paint_damage.h"
@@ -606,6 +607,50 @@ void test_canvas_size() {
     big.stroke_rect(0, 0, 10, 10);
     big.clear_rect(0, 0, 10, 10);
     CHECK(!big.image()->valid());
+}
+
+// Shapes and text at half pixels are in the same place, wherever the painted area starts.
+void test_half_pixels() {
+    constexpr int W = 200, H = 160;
+    FontEngine fonts;
+    const auto img = make_image(8, 8, [](int x, int y) { return Color::rgb(static_cast<uint8_t>(x * 30), static_cast<uint8_t>(y * 30), 90); });
+    DisplayList dl;
+    dl.content_height = H;
+    DrawCmd c;
+    c.op = DrawOp::BorderRect;
+    c.rect = {10.5f, 20.5f, 50, 60};
+    c.bt = c.br = c.bb = c.bl = 3;
+    c.ct = c.cr = c.cb = c.cl = Color::rgb(0, 0, 200);
+    dl.cmds.push_back(c);
+    dl.fill_rect({70.5f, 20.5f, 20, 20}, Color::rgb(200, 0, 0), 4.0f);
+    dl.fill_rect({23.26f, 91.22f, 71.24f, 30.28f}, Color::rgb(0, 150, 0)); // ends at 94.5, give or take a rounding error
+    c = {};
+    c.op = DrawOp::Image;
+    c.rect = {100.5f, 20.5f, 16, 16};
+    c.image = img;
+    dl.cmds.push_back(c);
+    for (int i = 0; i < 8; ++i) {
+        c = {};
+        c.op = DrawOp::Text;
+        c.text = "half";
+        c.font_size = 14;
+        c.underline = true;
+        c.rect = {120.5f, 10.0f + static_cast<float>(i) * 17.125f, 40, 17};
+        dl.cmds.push_back(c);
+    }
+    const DisplayIndex index(dl.cmds);
+    std::vector<uint8_t> whole(W * H * 4u), part;
+    SoftwareRenderer::render_area(dl, index, fonts, whole.data(), W, {0, 0, W, H}, 0, 0, 1);
+    int worst = 0;
+    for (int k = 1; k < H; ++k) {
+        const int w = W - k, h = H - k;
+        part.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+        SoftwareRenderer::render_area(dl, index, fonts, part.data(), w, {0, 0, w, h}, static_cast<float>(-k), static_cast<float>(-k), 1);
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w * 4; ++x)
+                worst = std::max(worst, std::abs(part[static_cast<size_t>(y * w * 4 + x)] - whole[static_cast<size_t>((y + k) * W + k) * 4u + static_cast<size_t>(x)]));
+    }
+    CHECK(worst <= 1);
 }
 
 // Small deterministic generator, so a failure can be repeated from its seed.
@@ -1464,6 +1509,7 @@ void run_gfx_tests() {
     test_tiled_background();
     test_partial_raster();
     test_damage_size();
+    test_half_pixels();
     test_backdrop_chain();
     test_backdrop_band_seam();
     test_svg_clip_from_style();

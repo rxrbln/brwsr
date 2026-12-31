@@ -8,15 +8,15 @@ namespace brwsr {
 
 Rect snap_rect(const Rect& r) {
     if (r.empty()) return r;
-    const float x0 = std::round(r.x), y0 = std::round(r.y);
-    return {x0, y0, std::max(1.0f, std::round(r.x + r.w) - x0), std::max(1.0f, std::round(r.y + r.h) - y0)};
+    const float x0 = snap_px(r.x), y0 = snap_px(r.y);
+    return {x0, y0, std::max(1.0f, snap_px(r.x + r.w) - x0), std::max(1.0f, snap_px(r.y + r.h) - y0)};
 }
 
 ImagePlacement place_image(const DrawCmd& cmd, const Rect& tile, const Rect& dst) {
     ImagePlacement p;
     if (!tile.empty()) {
         p.area = snap_rect(dst);
-        p.cell = {std::round(tile.x), std::round(tile.y), tile.w, tile.h};
+        p.cell = {snap_px(tile.x), snap_px(tile.y), tile.w, tile.h};
         return p;
     }
     Rect r = dst;

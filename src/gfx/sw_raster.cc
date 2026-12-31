@@ -665,7 +665,7 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
                                          cmd.font_families.get());
     float pen_x = r.x;
     const float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
-    const int baseline_i = static_cast<int>(std::round(baseline));
+    const int baseline_i = static_cast<int>(snap_px(baseline));
     const bool has_rclip = !sf.rclips.empty();
     int glyphs_drawn = 0;
 
@@ -673,7 +673,7 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
         if (cp == utf8::kInvalid) cp = utf8::kReplacement;
         const GlyphBitmap& g = fonts.glyph(cp, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                            cmd.font_families.get());
-        const int gx = static_cast<int>(std::round(pen_x)) + g.bearing_x;
+        const int gx = static_cast<int>(snap_px(pen_x)) + g.bearing_x;
         const int gy = baseline_i - g.bearing_y;
         const IClip area = clip.intersect({gx, gy, gx + g.width, gy + g.height});
 
@@ -710,9 +710,9 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
     const float span_w = std::max(0.0f, pen_x - r.x - (glyphs_drawn > 0 ? letter_spacing : 0.0f));
     const float line_h = std::max(1.0f, std::round(sf.scale));
     if (cmd.underline)
-        draw_fill_rect(sf, {r.x, std::round(baseline + 2.0f * sf.scale), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
+        draw_fill_rect(sf, {r.x, snap_px(baseline + 2.0f * sf.scale), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
     if (cmd.line_through)
-        draw_fill_rect(sf, {r.x, std::round(baseline - fm.ascent * 0.35f), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
+        draw_fill_rect(sf, {r.x, snap_px(baseline - fm.ascent * 0.35f), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
 }
 
 // Applies the per-image colour filters to premultiplied pixels.

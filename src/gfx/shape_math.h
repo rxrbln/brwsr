@@ -26,6 +26,10 @@ inline float sd_rounded_box(float px, float py, float hx, float hy, const Corner
 }
 
 // Moves the edges of `r` to whole pixels. Areas that are not empty keep at least one pixel.
+// Nearest pixel border. Halves go up on both sides of zero, also with a rounding error, so that a shape does not
+// move with the origin of the tile it is painted in.
+inline float snap_px(float v) { return std::floor(v + 0.5f + 1.0f / 128.0f); }
+
 Rect snap_rect(const Rect& r);
 // Border width in whole pixels, at least one unless it is zero.
 inline float snap_width(float w) { return w > 0.0f ? std::max(1.0f, std::floor(w + 0.001f)) : 0.0f; }
