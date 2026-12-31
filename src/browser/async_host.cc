@@ -16,11 +16,6 @@ namespace brwsr {
 
 namespace {
 
-std::string shown_address(std::string_view url) {
-    const Url u = Url::parse(url);
-    return u.valid ? u.for_display() : std::string(url);
-}
-
 int64_t now_monotonic_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -81,7 +76,7 @@ void AsyncBrowserHost::update_autocomplete() {
     auto push_if = [&](const std::string& url, const std::string& title, bool bm) {
         if (_autocomplete_items.size() >= 6) return;
         if (!seen.insert(url).second) return;
-        if (utf8::folded(url).find(q) != std::string::npos ||
+        if (utf8::folded(shown_address(url)).find(q) != std::string::npos ||
             utf8::folded(title).find(q) != std::string::npos) {
             _autocomplete_items.push_back(AutocompleteItem{url, title, bm});
         }

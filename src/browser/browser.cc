@@ -13129,7 +13129,7 @@ std::vector<AutocompleteItem> Browser::autocomplete_suggestions(std::string_view
 
     auto score_match = [&](const std::string& url, const std::string& title, bool is_bm) {
         if (!seen.insert(url).second) return;
-        std::string lu = utf8::folded(url);
+        std::string lu = utf8::folded(shown_address(url));
         std::string lt = utf8::folded(title);
         size_t upos = lu.find(q);
         size_t tpos = lt.find(q);

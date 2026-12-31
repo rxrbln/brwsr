@@ -394,4 +394,10 @@ bool decode_data_url(std::string_view path, std::string& type, std::vector<uint8
     return true;
 }
 
+std::string shown_address(std::string_view url) {
+    if (url.find('%') == std::string_view::npos && url.find("xn--") == std::string_view::npos) return std::string(url);
+    const Url u = Url::parse(url);
+    return u.valid ? u.for_display() : std::string(url);
+}
+
 } // namespace brwsr

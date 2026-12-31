@@ -39,5 +39,7 @@ struct Url {
 
 // Type and content of a data: URL from what follows the scheme; false without a comma.
 bool decode_data_url(std::string_view path, std::string& type, std::vector<uint8_t>& body);
+// An address as people read it; anything else as it is
+std::string shown_address(std::string_view url);
 
 } // namespace brwsr

@@ -132,6 +132,11 @@ void test_case_in_page() {
     }
     b.set_find_query("s"); // ß counts once
     check(__LINE__, std::to_string(b.find_match_count()), "10");
+
+    b.load_html("<p>x", Url::parse("http://пример.рф/Кот"));
+    b.toggle_bookmark();
+    CHECK(b.autocomplete_suggestions("ПРИМ").size() == 1 && b.autocomplete_suggestions("кОТ").size() == 1 && b.autocomplete_suggestions("nothing").empty());
+    b.toggle_bookmark();
 }
 
 void test_offsets() {
