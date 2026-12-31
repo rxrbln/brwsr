@@ -1240,7 +1240,7 @@ void test_kept_parts_of_frames() {
 
 // Timers and animation frames belong to the window that they were set on, whoever set them, and end with it
 void test_frame_jobs_end() {
-    const std::string head = "<div id=box></div><script>var log = [], n = {}; const count = k => { n[k] = (n[k] || 0) + 1; }; const ran = () => { const s = Object.keys(n).sort().join(); n = {}; return s; };</script>";
+    const std::string head = "<div id=box></div><script>var log = [], n = {}; var count = k => { n[k] = (n[k] || 0) + 1; }; const ran = () => { const s = Object.keys(n).sort().join(); n = {}; return s; };</script>";
     const std::string jobs = "w.setInterval(() => count('NAMEinterval'), 1); (function chain() { count('NAMEchain'); w.setTimeout(chain, 1); })(); (function draw() { count('NAMEdraw'); w.requestAnimationFrame(draw); })();";
     const auto named = [&](const std::string& name, std::string code) {
         for (size_t at; (at = code.find("NAME")) != std::string::npos;) code.replace(at, 4, name);
