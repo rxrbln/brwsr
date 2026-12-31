@@ -855,6 +855,47 @@ void test_deep_layout_on_engine_thread() {
 #endif
 }
 
+// Errors that scripts throw into a call of the host stay in the page; none of them ends the process.
+void test_errors_in_host_calls() {
+    const struct { const char* script; const char* n; } cases[] = {
+        {"Object.defineProperty(window, 'onpointermove', {get() { ++n; throw 1; }})", "true"},
+        {"Object.defineProperty(document, 'onmousemove', {get() { ++n; throw 2; }})", "true"},
+        {"Object.defineProperty(Event.prototype, 'view', {set() { ++n; throw 3; }}); onmousemove = onkeydown = function() {}", "true"},
+        {"Object.defineProperty(visualViewport, 'scale', {get() { ++n; throw 4; }})", "true"},
+        {"onmousemove = function() { ++n; throw 5; }", "true"},
+    };
+    for (const auto& c : cases) {
+        InputPage p("<p id=q tabindex=0>q</p><input id=i><script>var n = 0; " + std::string(c.script) + "</script>");
+        p.send(EventType::MouseMove, 5, 5);
+        p.send(EventType::MouseMove, 9, 9);
+        p.b.click_at(5, 5);
+        InputEvent key{};
+        key.type = EventType::KeyDown;
+        key.key = KeyCode::Tab;
+        p.b.handle_event(key);
+        p.b.js_engine().sync_visual_viewport(1, 1, 2, 2, 100, 100, 2);
+        p.b.js_engine().dispatch_window_event("resize");
+        CHECK(p.eval("n > 0") == c.n);
+        CHECK(p.eval("document.title = 'on'; document.title") == "on");
+    }
+}
+
+// The time limit of one script does not stay for what runs after it. Building a tree from the inside is linear.
+void test_time_limit_ends_with_script() {
+    InputPage p("<p id=q>q</p><script>var moves = 0; onpointermove = function() { ++moves; }; while (true) {}</script>");
+    p.send(EventType::MouseMove, 5, 5);
+    p.send(EventType::MouseMove, 9, 9);
+    CHECK(p.eval("moves > 0") == "true");
+    auto ms = [&](const char* n) {
+        const std::clock_t t0 = std::clock();
+        CHECK(p.eval("var e = document.createElement('p'); for (var i = 0; i < " + std::string(n) +
+                     "; ++i) { var d = document.createElement('div'); d.appendChild(e); e = d; } e.nodeName") == "DIV");
+        return cpu_ms_since(t0);
+    };
+    const double small = ms("5000"), large = ms("50000");
+    CHECK(large < small * 40 + 100);
+}
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -978,6 +1019,8 @@ void run_life_tests() {
     test_deep_layout();
     test_deep_frame_reads();
     test_deep_layout_on_engine_thread();
+    test_errors_in_host_calls();
+    test_time_limit_ends_with_script();
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();

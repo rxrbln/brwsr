@@ -450,8 +450,9 @@ struct ScopedExecDeadline {
     JSRuntime& rt;
     double prev_deadline;
     bool prev_timed_out;
-    ScopedExecDeadline(JSRuntime& r, double budget_ms)
-        : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {
+    // Only restores at its end; an error that leaves a frame with longjmp() skips the guards inside
+    explicit ScopedExecDeadline(JSRuntime& r) : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {}
+    ScopedExecDeadline(JSRuntime& r, double budget_ms) : ScopedExecDeadline(r) {
         double now = vmNowMs();
         double target = now + budget_ms;
         if (prev_deadline <= now || target < prev_deadline) {
@@ -22719,45 +22720,6 @@ namespace {
 }
 } // namespace
 
-void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
-                                    float width, float height, float scale) {
-    auto state = _impl->active;
-    if (!state || !state->rt || state->bridge.detached) return;
-    JSRuntime& rt = *state->rt;
-    JSVal vv = rt.globals[rt.internGlobal("visualViewport")];
-    if (!isTag(vv, TAG_OBJ)) return;
-    JSObject* o = asPtr<JSObject>(vv);
-    double prev_s = toNumber(rt.getObjProp(o, rt.internProp("scale")));
-    double prev_w = toNumber(rt.getObjProp(o, rt.internProp("width")));
-    double prev_h = toNumber(rt.getObjProp(o, rt.internProp("height")));
-    double prev_px = toNumber(rt.getObjProp(o, rt.internProp("pageLeft")));
-    double prev_py = toNumber(rt.getObjProp(o, rt.internProp("pageTop")));
-    rt.setObjProp(o, rt.internProp("offsetLeft"), fromNum(offset_x));
-    rt.setObjProp(o, rt.internProp("offsetTop"), fromNum(offset_y));
-    rt.setObjProp(o, rt.internProp("pageLeft"), fromNum(page_x));
-    rt.setObjProp(o, rt.internProp("pageTop"), fromNum(page_y));
-    rt.setObjProp(o, rt.internProp("width"), fromNum(width));
-    rt.setObjProp(o, rt.internProp("height"), fromNum(height));
-    rt.setObjProp(o, rt.internProp("scale"), fromNum(scale));
-    rt.globals[rt.internGlobal("scrollX")] = fromNum(page_x);
-    rt.globals[rt.internGlobal("scrollY")] = fromNum(page_y);
-    rt.globals[rt.internGlobal("pageXOffset")] = fromNum(page_x);
-    rt.globals[rt.internGlobal("pageYOffset")] = fromNum(page_y);
-    auto fire_vv = [&](const char* type) {
-        JSVal fn = rt.getObjProp(o, rt.internProp("dispatchEvent"));
-        if (!isTag(fn, TAG_FUNC)) return;
-        JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
-        rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(type)));
-        u32 on_pid = rt.internProp(std::string("on") + type);
-        JSVal arg = fromPtr(TAG_OBJ, ev);
-        fire_vv_event_safe(&rt, o, vv, fn, arg, on_pid);
-    };
-    if (std::fabs(prev_s - scale) > 1e-3 || std::fabs(prev_w - width) > 0.5 || std::fabs(prev_h - height) > 0.5)
-        fire_vv("resize");
-    if (std::fabs(prev_px - page_x) > 0.5 || std::fabs(prev_py - page_y) > 0.5)
-        fire_vv("scroll");
-}
-
 bool JsEngine::eval(std::string_view code, std::string* out_result, std::string* out_error,
                     std::string_view script_url) {
     auto state = _impl->active;
@@ -22770,6 +22732,7 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
     const double exec_budget_ms = std::clamp(6000.0 + static_cast<double>(code_size) * 0.001, 6000.0, 18000.0);
     std::string prev_parse_file = rt_ptr->currentParseFile;
     if (!script_url.empty()) rt_ptr->currentParseFile.assign(script_url.data(), script_url.size());
+    ScopedExecDeadline restore_deadline(*rt_ptr);
     ErrFrame ef;
     rt_ptr->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -23366,16 +23329,7 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
     return false;
 }
 
-} // namespace
-
-bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
-    if (out_default_prevented) *out_default_prevented = false;
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
-    JSRuntime& rt = *state->rt;
-    DomBridge& br = state->bridge;
-    ScopedExecDeadline deadline_guard(rt, 5000.0);
-
+bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, bool* out_default_prevented) {
     bool bubbles = !(event_type == "load" || event_type == "error" || event_type == "readystatechange" ||
                      event_type == "focus" || event_type == "blur" || event_type == "scroll" ||
                      event_type == "resize" || event_type == "mouseenter" || event_type == "mouseleave" ||
@@ -23405,11 +23359,7 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
     return handled;
 }
 
-bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
-    JSRuntime& rt = *state->rt;
-    DomBridge& br = state->bridge;
+bool fire_mouse_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, const DomPointerEvent& info) {
     if (!has_mouse_or_pointer_listener(br, rt, target, event_type)) return true;
     const bool bubbles = !(event_type == "mouseenter" || event_type == "mouseleave");
     const bool cancelable = !(event_type == "mouseenter" || event_type == "mouseleave");
@@ -23453,11 +23403,7 @@ bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, c
     return allowed;
 }
 
-bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
-    JSRuntime& rt = *state->rt;
-    DomBridge& br = state->bridge;
+bool fire_pointer_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, const DomPointerEvent& info) {
     if (!has_mouse_or_pointer_listener(br, rt, target, event_type)) return true;
     const bool bubbles = !(event_type == "pointerenter" || event_type == "pointerleave");
     const bool cancelable = !(event_type == "pointerenter" || event_type == "pointerleave" ||
@@ -23510,11 +23456,7 @@ bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type,
     return allowed;
 }
 
-bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
-    JSRuntime& rt = *state->rt;
-    DomBridge& br = state->bridge;
+bool fire_keyboard_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, const DomKeyboardEvent& info) {
     JSObject* proto = br.keyboard_event_proto ? br.keyboard_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto);
     JSObject* ev = rt.newObject(0, proto);
@@ -23549,11 +23491,7 @@ bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type
     return allowed;
 }
 
-bool JsEngine::dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
-    JSRuntime& rt = *state->rt;
-    DomBridge& br = state->bridge;
+bool fire_focus_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, Node* related_target) {
     const bool bubbles = (event_type == "focusin" || event_type == "focusout");
     JSObject* proto = br.focus_event_proto ? br.focus_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto);
@@ -23581,11 +23519,7 @@ bool JsEngine::dispatch_focus_event(Node* target, std::string_view event_type, N
     return true;
 }
 
-bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
-    JSRuntime& rt = *state->rt;
-    DomBridge& br = state->bridge;
+bool fire_input_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, const DomInputEvent& info) {
     const bool cancelable = (event_type == "beforeinput");
     JSObject* proto = br.input_event_proto ? br.input_event_proto
                     : (rt.eventProto ? rt.eventProto : rt.objProto);
@@ -23613,12 +23547,7 @@ bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, c
     return allowed;
 }
 
-bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached || !form) return true;
-    JSRuntime& rt = *state->rt;
-    DomBridge& br = state->bridge;
-    ScopedExecDeadline deadline_guard(rt, 3000.0);
+bool fire_submit_event(DomBridge& br, JSRuntime& rt, Node* form, Node* submitter) {
     JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
@@ -23641,12 +23570,7 @@ bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
     return allowed;
 }
 
-bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
-                                    float client_x, float client_y, int64_t touch_id) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
-    JSRuntime& rt = *state->rt;
-    DomBridge& br = state->bridge;
+bool fire_touch_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, float client_x, float client_y, int64_t touch_id) {
     JSVal roots[5] = { JS_NULL, JS_NULL, JS_NULL, JS_NULL, JS_NULL }; // target, pt, changed, active, ev
     GcFrame gf{rt.gcTop, roots, 5};
     rt.gcTop = &gf;
@@ -23695,12 +23619,7 @@ bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
     return handled;
 }
 
-bool JsEngine::dispatch_window_event(std::string_view event_type) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return false;
-    JSRuntime& rt = *state->rt;
-    DomBridge& br = state->bridge;
-    ScopedExecDeadline deadline_guard(rt, 5000.0);
+bool fire_window_event(DomBridge& br, JSRuntime& rt, std::string_view event_type) {
     JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
@@ -23718,6 +23637,133 @@ bool JsEngine::dispatch_window_event(std::string_view event_type) {
     bool handled = dispatch_event_internal(&br, kWinNodeId, ev_root, false);
     rt.gcTop = gf.prev;
     return handled;
+}
+
+void sync_viewport(JSRuntime& rt, float offset_x, float offset_y, float page_x, float page_y,
+                   float width, float height, float scale) {
+    JSVal vv = rt.globals[rt.internGlobal("visualViewport")];
+    if (!isTag(vv, TAG_OBJ)) return;
+    JSObject* o = asPtr<JSObject>(vv);
+    double prev_s = toNumber(rt.getObjProp(o, rt.internProp("scale")));
+    double prev_w = toNumber(rt.getObjProp(o, rt.internProp("width")));
+    double prev_h = toNumber(rt.getObjProp(o, rt.internProp("height")));
+    double prev_px = toNumber(rt.getObjProp(o, rt.internProp("pageLeft")));
+    double prev_py = toNumber(rt.getObjProp(o, rt.internProp("pageTop")));
+    rt.setObjProp(o, rt.internProp("offsetLeft"), fromNum(offset_x));
+    rt.setObjProp(o, rt.internProp("offsetTop"), fromNum(offset_y));
+    rt.setObjProp(o, rt.internProp("pageLeft"), fromNum(page_x));
+    rt.setObjProp(o, rt.internProp("pageTop"), fromNum(page_y));
+    rt.setObjProp(o, rt.internProp("width"), fromNum(width));
+    rt.setObjProp(o, rt.internProp("height"), fromNum(height));
+    rt.setObjProp(o, rt.internProp("scale"), fromNum(scale));
+    rt.globals[rt.internGlobal("scrollX")] = fromNum(page_x);
+    rt.globals[rt.internGlobal("scrollY")] = fromNum(page_y);
+    rt.globals[rt.internGlobal("pageXOffset")] = fromNum(page_x);
+    rt.globals[rt.internGlobal("pageYOffset")] = fromNum(page_y);
+    auto fire_vv = [&](const char* type) {
+        JSVal fn = rt.getObjProp(o, rt.internProp("dispatchEvent"));
+        if (!isTag(fn, TAG_FUNC)) return;
+        JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
+        rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(type)));
+        u32 on_pid = rt.internProp(std::string("on") + type);
+        JSVal arg = fromPtr(TAG_OBJ, ev);
+        fire_vv_event_safe(&rt, o, vv, fn, arg, on_pid);
+    };
+    if (std::fabs(prev_s - scale) > 1e-3 || std::fabs(prev_w - width) > 0.5 || std::fabs(prev_h - height) > 0.5)
+        fire_vv("resize");
+    if (std::fabs(prev_px - page_x) > 0.5 || std::fabs(prev_py - page_y) > 0.5)
+        fire_vv("scroll");
+}
+
+constexpr double kHandlerBudgetMs = 60000.0; // as for a timer
+
+// Runs fn for the host. Any property of a page can be a getter or setter that throws, and an error
+// without a frame that takes it ends the process.
+template <typename State, typename F>
+bool host_call(const std::shared_ptr<State> state, double budget_ms, bool fallback, F&& fn) {
+    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return fallback;
+    JSRuntime* const rt = state->rt.get();
+    const JSVal context = rt->alsContext;
+    const int depth = state->bridge.dispatch_depth;
+    ScopedExecDeadline deadline_guard(*rt, budget_ms);
+    ErrFrame ef;
+    rt->pushErrFrame(ef);
+    if (setjmp(ef.env) == 0) {
+        const bool res = fn(state->bridge, *rt);
+        rt->errTop = ef.prev;
+        return res;
+    }
+    rt->errTop = ef.prev;
+    rt->alsContext = context;
+    state->bridge.dispatch_depth = depth;
+    return fallback;
+}
+
+} // namespace
+
+bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
+    if (out_default_prevented) *out_default_prevented = false;
+    return host_call(_impl->active, 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_event(br, rt, target, event_type, out_default_prevented);
+    });
+}
+
+bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
+    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_mouse_event(br, rt, target, event_type, info);
+    });
+}
+
+bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
+    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_pointer_event(br, rt, target, event_type, info);
+    });
+}
+
+bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info) {
+    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_keyboard_event(br, rt, target, event_type, info);
+    });
+}
+
+bool JsEngine::dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target) {
+    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_focus_event(br, rt, target, event_type, related_target);
+    });
+}
+
+bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info) {
+    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_input_event(br, rt, target, event_type, info);
+    });
+}
+
+bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
+    if (!form) return true;
+    return host_call(_impl->active, 3000.0, true, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_submit_event(br, rt, form, submitter);
+    });
+}
+
+bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
+                                    float client_x, float client_y, int64_t touch_id) {
+    return host_call(_impl->active, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_touch_event(br, rt, target, event_type, client_x, client_y, touch_id);
+    });
+}
+
+bool JsEngine::dispatch_window_event(std::string_view event_type) {
+    return host_call(_impl->active, 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_window_event(br, rt, event_type);
+    });
+}
+
+void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
+                                    float width, float height, float scale) {
+    host_call(_impl->active, 3000.0, false, [&](DomBridge&, JSRuntime& rt) {
+        sync_viewport(rt, offset_x, offset_y, page_x, page_y, width, height, scale);
+        return true;
+    });
 }
 
 namespace {
@@ -23759,14 +23805,14 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
 } // namespace
 
 void JsEngine::tree_changed_by_host() {
-    auto state = _impl->active;
-    if (!state || !state->rt || state->bridge.detached) return;
-    DomBridge& br = state->bridge;
-    br.import_maps_stale = true;
-    std::vector<uint32_t> roots;
-    for (const auto& kv : br.live_lists) roots.push_back(kv.first);
-    for (uint32_t id : roots)
-        if (Node* root = find_node(&br, id)) for_live_lists(&br, root, [&](LiveList& l) { live_list_rebuild(&br, l, root); });
+    host_call(_impl->active, 3000.0, false, [](DomBridge& br, JSRuntime&) {
+        br.import_maps_stale = true;
+        std::vector<uint32_t> roots;
+        for (const auto& kv : br.live_lists) roots.push_back(kv.first);
+        for (uint32_t id : roots)
+            if (Node* root = find_node(&br, id)) for_live_lists(&br, root, [&](LiveList& l) { live_list_rebuild(&br, l, root); });
+        return true;
+    });
 }
 
 bool JsEngine::has_pending_work() const {
