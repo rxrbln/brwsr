@@ -1,79 +1,63 @@
-// WHATWG-compatible URL parser and relative resolver implementation
+// Addresses that the browser loads, read by the shared parser in krnl/lib/url
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/url.h"
 #include "core/text.h"
 #include "core/str.h"
+#include "url/url.h"
 
 #include <algorithm>
 #include <utility>
-#include <vector>
 
 namespace brwsr {
 
 namespace {
 
-// WHATWG URL 4.4: dots are taken out, also as %2e; empty segments stay
-std::string normalize_path(std::string_view raw) {
-    std::vector<std::string_view> segs;
-    if (raw.starts_with("/")) raw.remove_prefix(1);
-    const auto dots = [](std::string_view seg) { // how many, if there is nothing else
-        int n = 0;
-        for (; !seg.empty() && n < 3; ++n) {
-            if (seg[0] != '.' && !ascii_istarts_with(seg, "%2e")) return 0;
-            seg.remove_prefix(seg[0] == '.' ? 1 : 3);
-        }
-        return n;
-    };
-    for (bool last = false; !last;) {
-        const size_t end = raw.find('/');
-        last = end == std::string_view::npos;
-        const std::string_view seg = raw.substr(0, end);
-        if (!last) raw.remove_prefix(end + 1);
-        const int n = dots(seg);
-        if (n != 1 && n != 2) { segs.push_back(seg); continue; }
-        if (n == 2 && !segs.empty()) segs.pop_back();
-        if (last) segs.push_back({});
-    }
-    std::string out;
-    for (std::string_view seg : segs) out.append("/").append(seg);
+// What can be loaded without a host. All others need one, but for file:
+bool is_hostless(std::string_view scheme) { return scheme == "about" || scheme == "data" || scheme == "javascript"; }
+
+void encode_query(const void* encoding, std::string_view query, std::string& bytes) {
+    StreamEncoder encoder(*static_cast<const Encoding*>(encoding));
+    for (const char *p = query.data(), *end = p + query.size(); p < end;)
+        if (const uint32_t missing = encoder.encode(utf8::take_wtf(p, end), bytes)) bytes += "%26%23" + std::to_string(missing) + "%3B";
+    encoder.finish(bytes);
+}
+
+url::Url shared(const Url& u) {
+    url::Url out;
+    out.scheme = u.scheme, out.host = u.bracketed_host(), out.path = u.path, out.query = u.query, out.fragment = u.fragment;
+    out.port = u.port ? u.port : -1;
+    out.has_query = !u.query.empty(), out.has_fragment = !u.fragment.empty();
+    out.has_host = !is_hostless(u.scheme);
+    out.opaque = !out.has_host && !u.path.starts_with("/");
     return out;
 }
 
-// WHATWG URL 4.4: tabs and line breaks do not count, wherever they are
-std::string_view without_breaks(std::string_view s, std::string& buf) {
-    if (s.find_first_of("\t\n\r") == std::string_view::npos) return s;
-    std::string t;
-    for (char c : s) if (c != '\t' && c != '\n' && c != '\r') t.push_back(c);
-    buf = std::move(t);
-    return buf;
+Url own(url::Url&& u, bool parsed) {
+    Url out;
+    out.scheme = std::move(u.scheme);
+    const bool hostless = is_hostless(out.scheme);
+    out.valid = parsed && u.port != 0 && (hostless ? !u.has_host : !u.host.empty() || out.scheme == "file");
+    if (!out.valid) return out;
+    out.host = u.host.starts_with("[") ? u.host.substr(1, u.host.size() - 2) : std::move(u.host);
+    out.port = static_cast<uint16_t>(std::max(u.port, 0));
+    out.path = std::move(u.path), out.query = std::move(u.query), out.fragment = std::move(u.fragment);
+    if (hostless && u.has_query) (out.path += '?') += std::exchange(out.query, {}); // the content of data: can have one
+    return out;
 }
 
-bool is_special(std::string_view scheme) {
-    return scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp" || scheme == "file";
-}
-
-// A backslash before the query is a slash in the special schemes
-std::string_view with_slashes(std::string_view s, std::string& buf) {
-    const size_t end = std::min(s.find_first_of("?#"), s.size());
-    if (s.substr(0, end).find('\\') == std::string_view::npos) return s;
-    std::string t(s);
-    std::replace(t.begin(), t.begin() + static_cast<std::ptrdiff_t>(end), '\\', '/');
-    buf = std::move(t);
-    return buf;
-}
-
-uint16_t default_port(std::string_view scheme) {
-    if (scheme == "http") return 80;
-    if (scheme == "https") return 443;
-    return 0;
+Url parse_with(std::string_view input, const url::Url* base, Encoding query_encoding) {
+    const Encoding encoding = output_encoding(query_encoding);
+    url::Url u;
+    const bool parsed = u.parse(input, base, utf8::host_to_ascii, encoding == Encoding::Utf8 ? url::EncodeQuery{} : url::EncodeQuery{encode_query, &encoding});
+    return own(std::move(u), parsed);
 }
 
 } // namespace
 
 uint16_t Url::effective_port() const {
-    return port ? port : default_port(scheme);
+    return port ? port : static_cast<uint16_t>(std::max(url::default_port(scheme), 0));
 }
 
 std::string Url::request_target() const {
@@ -90,20 +74,19 @@ std::string Url::bracketed_host() const { return host.find(':') == std::string::
 std::string Url::origin() const {
     if (scheme != "http" && scheme != "https") return "null";
     std::string o = scheme + "://" + bracketed_host();
-    if (port && port != default_port(scheme)) o += ":" + std::to_string(port);
+    if (port && port != url::default_port(scheme)) o += ":" + std::to_string(port);
     return o;
 }
 
 std::string Url::str() const {
     if (!valid) return {};
-    if (scheme == "about" || scheme == "data" || scheme == "javascript") {
+    if (is_hostless(scheme)) {
         std::string s = scheme + ":" + path;
-        if (!query.empty()) { s.push_back('?'); s.append(query); }
         if (!fragment.empty()) { s.push_back('#'); s.append(fragment); }
         return s;
     }
     std::string s = scheme + "://" + bracketed_host();
-    if (port && port != default_port(scheme)) s += ":" + std::to_string(port);
+    if (port && port != url::default_port(scheme)) s += ":" + std::to_string(port);
     s += path.empty() ? "/" : path;
     if (!query.empty()) { s.push_back('?'); s.append(query); }
     if (!fragment.empty()) { s.push_back('#'); s.append(fragment); }
@@ -123,7 +106,7 @@ static bool hides(uint32_t c) {
 }
 
 std::string Url::for_display() const {
-    if (!valid || scheme == "about" || scheme == "data" || scheme == "javascript") return str();
+    if (!valid || is_hostless(scheme)) return str();
     Url shown = *this;
     shown.host = utf8::host_for_display(host);
     const std::string s = shown.str();
@@ -151,209 +134,21 @@ std::string Url::for_display() const {
     return out;
 }
 
-std::string Url::percent_decode(std::string_view input) {
-    std::string out;
-    out.reserve(input.size());
-    for (size_t i = 0; i < input.size(); ++i) {
-        if (input[i] == '%' && i + 2 < input.size()) {
-            int hi = hex_val(input[i + 1]), lo = hex_val(input[i + 2]);
-            if (hi >= 0 && lo >= 0) {
-                out.push_back(static_cast<char>((hi << 4) | lo));
-                i += 2;
-                continue;
-            }
-        }
-        out.push_back(input[i]);
-    }
-    return out;
-}
-
-namespace {
-
-// Percent-encodes what is no visible ASCII character or is one of `also`
-std::string percent_encode(std::string_view bytes, std::string_view also) {
-    static constexpr char kHex[] = "0123456789ABCDEF";
-    std::string out;
-    out.reserve(bytes.size());
-    for (const char ch : bytes) {
-        const auto c = static_cast<uint8_t>(ch);
-        if (c > 0x20 && c < 0x7F && also.find(ch) == std::string_view::npos) out.push_back(ch);
-        else out += {'%', kHex[c >> 4], kHex[c & 0x0F]};
-    }
-    return out;
-}
-
-std::string encode_url_path(std::string_view path) { return percent_encode(path, "\"<>^`{}"); }
-std::string encode_fragment(std::string_view fragment) { return percent_encode(fragment, "\"<>`"); }
-
-// Only HTTP takes the encoding of the document, all other schemes have UTF-8
-std::string encode_query(std::string_view query, std::string_view scheme, Encoding encoding) {
-    constexpr std::string_view kSet = "\"#<>'";
-    if (output_encoding(encoding) == Encoding::Utf8 || (scheme != "http" && scheme != "https")) return percent_encode(query, kSet);
-    StreamEncoder encoder(output_encoding(encoding));
-    std::string out, bytes;
-    for (const char *p = query.data(), *end = p + query.size(); p < end;) {
-        if (const uint32_t missing = encoder.encode(utf8::take_wtf(p, end), bytes))
-            out += percent_encode(std::exchange(bytes, {}), kSet) + "%26%23" + std::to_string(missing) + "%3B";
-    }
-    encoder.finish(bytes);
-    return out + percent_encode(bytes, kSet);
-}
-
-} // namespace
+std::string Url::percent_decode(std::string_view input) { return url::decode(input); }
 
 Url Url::parse(std::string_view input, Encoding query_encoding) {
-    Url u;
-    std::string unbroken, slashed;
-    std::string_view s = without_breaks(trim_view(input), unbroken);
-    if (s.empty()) return u;
-
-    // Bare local file path convenience
-    if (s[0] == '/') {
-        u.scheme = "file";
-        u.path = normalize_path(s);
-        u.valid = true;
-        return u;
-    }
-
-    size_t colon = s.find(':');
-    if (colon == std::string_view::npos || colon == 0 || !is_ascii_alpha(s[0])) return u;
-    for (size_t i = 1; i < colon; ++i) {
-        char c = s[i];
-        if (!is_ascii_alpha(c) && !is_ascii_digit(c) && c != '+' && c != '-' && c != '.') return u;
-    }
-    u.scheme = ascii_lower(s.substr(0, colon));
-    std::string_view rest = s.substr(colon + 1);
-    if (is_special(u.scheme)) rest = with_slashes(rest, slashed);
-
-    // Strip fragment first (except data: where # may be in raw content only after?)
-    if (u.scheme != "data") {
-        size_t hash = rest.find('#');
-        if (hash != std::string_view::npos) {
-            u.fragment = encode_fragment(rest.substr(hash + 1));
-            rest = rest.substr(0, hash);
-        }
-    }
-
-    if (u.scheme == "about" || u.scheme == "data" || u.scheme == "javascript") {
-        u.path = std::string(rest);
-        u.valid = true;
-        return u;
-    }
-
-    // Reject ASCII control characters (\r, \n, \0, etc.) to prevent HTTP/WS header injection
-    for (char c : rest) {
-        unsigned char uc = static_cast<unsigned char>(c);
-        if (uc < 0x20 || uc == 0x7F) return u;
-    }
-
-    if (rest.size() >= 2 && rest[0] == '/' && rest[1] == '/') {
-        rest.remove_prefix(2);
-        size_t slash = rest.find_first_of("/?");
-        std::string_view auth = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
-        rest = (slash == std::string_view::npos) ? std::string_view{} : rest.substr(slash);
-
-        // Strip optional userinfo@
-        size_t at = auth.rfind('@');
-        if (at != std::string_view::npos) auth = auth.substr(at + 1);
-
-        if (!auth.empty() && auth[0] == '[') {
-            size_t close = auth.find(']');
-            if (close == std::string_view::npos) return u;
-            u.host = ascii_lower(auth.substr(1, close - 1));
-            if (close + 1 < auth.size() && auth[close + 1] == ':') {
-                int p = 0;
-                if (!parse_int(auth.substr(close + 2), p) || p < 1 || p > 65535) return u;
-                u.port = static_cast<uint16_t>(p);
-            }
-        } else {
-            std::string_view name;
-            size_t pcolon = auth.rfind(':');
-            if (pcolon != std::string_view::npos) {
-                name = auth.substr(0, pcolon);
-                int p = 0;
-                if (!parse_int(auth.substr(pcolon + 1), p) || p < 1 || p > 65535) return u;
-                u.port = static_cast<uint16_t>(p);
-            } else {
-                name = auth;
-            }
-            u.host = is_special(u.scheme) ? host_to_ascii(percent_decode(name)) : ascii_lower(name);
-            if (u.host.empty() && !name.empty()) return u;
-        }
-    }
-
-    size_t qmark = rest.find('?');
-    if (qmark != std::string_view::npos) {
-        u.query = encode_query(rest.substr(qmark + 1), u.scheme, query_encoding);
-        rest = rest.substr(0, qmark);
-    }
-
-    if (u.scheme == "file") {
-        u.path = rest.empty() ? "/" : normalize_path(rest);
-        u.valid = true;
-        return u;
-    }
-
-    if (u.host.empty()) return u;
-    u.path = rest.empty() ? "/" : encode_url_path(normalize_path(rest));
-    u.valid = true;
-    return u;
+    input = trim_view(input);
+    if (!input.starts_with("/")) return parse_with(input, nullptr, query_encoding);
+    url::Url file; // the name of a local file
+    file.scheme = "file", file.has_host = true;
+    file.set_path(input);
+    return own(std::move(file), true);
 }
 
 Url Url::resolve(const Url& base, std::string_view relative) {
-    std::string unbroken, slashed;
-    std::string_view rel = without_breaks(trim_view(relative), unbroken);
-    if (rel.empty()) return base;
-
-    Url parsed = parse(rel, base.query_encoding);
-    if (parsed.valid && rel.find(':') != std::string_view::npos && rel[0] != '/') return parsed;
-    if (!base.valid) return parsed;
-
-    if (is_special(base.scheme)) rel = with_slashes(rel, slashed);
-    // Protocol-relative //host/path
-    if (rel.size() >= 2 && rel[0] == '/' && rel[1] == '/') {
-        return parse(base.scheme + ":" + std::string(rel), base.query_encoding);
-    }
-
-    Url out = base;
-    out.fragment.clear();
-    out.query_encoding = Encoding::Utf8;
-
-    if (rel[0] == '#') {
-        out.fragment = encode_fragment(rel.substr(1));
-        return out;
-    }
-
-    size_t hash = rel.find('#');
-    if (hash != std::string_view::npos) {
-        out.fragment = encode_fragment(rel.substr(hash + 1));
-        rel = rel.substr(0, hash);
-    }
-
-    if (rel.empty()) return out;
-
-    if (rel[0] == '?') {
-        out.query = encode_query(rel.substr(1), out.scheme, base.query_encoding);
-        return out;
-    }
-
-    out.query.clear();
-    size_t q = rel.find('?');
-    if (q != std::string_view::npos) {
-        out.query = encode_query(rel.substr(q + 1), out.scheme, base.query_encoding);
-        rel = rel.substr(0, q);
-    }
-
-    std::string raw_path;
-    if (!rel.empty() && rel[0] == '/') {
-        raw_path = normalize_path(rel);
-    } else {
-        size_t last_slash = base.path.rfind('/');
-        std::string dir = (last_slash == std::string::npos) ? "/" : base.path.substr(0, last_slash + 1);
-        raw_path = normalize_path(dir + std::string(rel));
-    }
-    out.path = (out.scheme == "file") ? std::move(raw_path) : encode_url_path(raw_path);
-    return out;
+    if (!base.valid) return parse(relative, base.query_encoding);
+    const url::Url from = shared(base);
+    return parse_with(relative, &from, base.query_encoding);
 }
 
 static void decode_base64(std::string_view in, std::vector<uint8_t>& out) {

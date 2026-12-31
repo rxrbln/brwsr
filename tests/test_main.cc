@@ -133,6 +133,24 @@ void test_url() {
 
     Url d = Url::parse("data:text/plain;base64,SGVsbG8=");
     CHECK(d.valid && d.scheme == "data");
+
+    // Address, base, both resolved; empty if the browser cannot load it. krnl's tests/url.cc has the parser's own tests
+    const struct { std::string_view address, base, want; } cases[] = {
+        {"http://h/a//b/", "", "http://h/a//b/"}, {" \thttp:\\\\H\\a\nb ", "", "http://h/ab"}, {"http://0x7f.1:080/", "", "http://127.0.0.1/"},
+        {"http://u:p@h/", "", "http://h/"}, {"http://h:0/", "", ""}, {"http://h:99999/", "", ""}, {"http://[::1", "", ""}, {"http://", "", ""},
+        {"mailto:a@b", "http://h/x", ""}, {"foo:x", "http://h/x", ""}, {"c.d:80", "", ""}, {"http:y", "http://h/x", "http://h/y"},
+        {"", "http://h/x?q#f", "http://h/x?q"}, {"#g", "http://h/x?q#f", "http://h/x?q#g"}, {"?r", "http://h/x?q#f", "http://h/x?r"},
+        {"%2e%2E/y", "http://h/a/b/c", "http://h/a/y"}, {"//i/y", "https://h/x", "https://i/y"}, {"y", "ws://[::1]:81/a/", "ws://[::1]:81/a/y"},
+        {"/a b?c#d", "", "file:///a%20b%3Fc%23d"}, {"y", "file:///a/x", "file:///a/y"}, {"file://h/x", "", "file://h/x"}, {"y", "", ""},
+        {"about:blank?x#y", "", "about:blank?x#y"}, {"#z", "about:blank", "about:blank#z"}, {"y", "about:blank", ""},
+        {"data:text/html,<a href='?b'>\n#c", "", "data:text/html,<a href='?b'%3E#c"}, {"java\nscript:a()", "http://h/", "javascript:a()"},
+    };
+    for (const auto& [address, base, want] : cases) {
+        const Url from = Url::parse(base), got = base.empty() ? Url::parse(address) : Url::resolve(from, address);
+        if (got.str() != want) std::fprintf(stderr, "  %.*s: %s\n", static_cast<int>(address.size()), address.data(), got.str().c_str());
+        CHECK(got.str() == want && got.valid == !want.empty());
+    }
+    CHECK(Url::resolve(r1, "mailto:a").scheme == "mailto" && Url::parse("data:,a?b#c").path == ",a?b" && Url::parse("http://h:80/").effective_port() == 80);
 }
 
 void test_color() {

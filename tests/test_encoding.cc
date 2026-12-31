@@ -272,6 +272,7 @@ void test_scripts_apis() {
     js(__LINE__, "(() => { try { new Headers({ a: 'П' }); return 'no'; } catch (e) { return e.name; } })()", "TypeError");
     js(__LINE__, "fetch('/w').then((r) => r.text())", "\uFFFD\uFFFD"); // always UTF-8
     js(__LINE__, "fetch('/n').then((r) => r.text())", "é\uFFFD");
+    js(__LINE__, "fetch('data:text/plain;base64,4p%2BA').then((r) => r.arrayBuffer()).then((a) => [...new Uint8Array(a)].join())", "226,159,128");
     js(__LINE__, "fetch('data:text/plain,%C3%A9%ff%zz').then((r) => r.arrayBuffer()).then((a) => [...new Uint8Array(a)].join())", "195,169,255,37,122,122");
     js(__LINE__, "new Promise((ok) => { const w = new Worker('/worker'); w.onmessage = (e) => ok(e.data); w.onerror = (e) => ok(e.message); })", "Прé");
     js(__LINE__, "[document.charset, document.inputEncoding, new DOMParser().parseFromString('x', 'text/html').characterSet].join()", "KOI8-R,KOI8-R,UTF-8");

@@ -11839,23 +11839,22 @@ R"JS(
     const isB64 = /;base64$/i.test(meta);
     const mime = (isB64 ? meta.slice(0, -7) : meta).trim() || 'text/plain;charset=US-ASCII';
     let u8;
+    const raw = _utf8ToBytes(dataPart);
+    let n = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const hex = raw[i] === 0x25 ? String.fromCharCode(raw[i + 1], raw[i + 2]) : '';
+      if (/^[0-9a-f]{2}$/i.test(hex)) { raw[n++] = parseInt(hex, 16); i += 2; }
+      else raw[n++] = raw[i];
+    }
+    u8 = raw.slice(0, n);
     if (isB64) {
       try {
-        const bin = G.atob(dataPart.replace(/\s+/g, ''));
+        const bin = G.atob(_bytesToUtf8(u8).replace(/\s+/g, ''));
         u8 = new Uint8Array(bin.length);
         for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i) & 0xFF;
       } catch (_) {
         return null;
       }
-    } else {
-      const raw = _utf8ToBytes(dataPart);
-      let n = 0;
-      for (let i = 0; i < raw.length; i++) {
-        const hex = raw[i] === 0x25 ? String.fromCharCode(raw[i + 1], raw[i + 2]) : '';
-        if (/^[0-9a-f]{2}$/i.test(hex)) { raw[n++] = parseInt(hex, 16); i += 2; }
-        else raw[n++] = raw[i];
-      }
-      u8 = raw.slice(0, n);
     }
     const ab = (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(u8) : u8.buffer;
     return {

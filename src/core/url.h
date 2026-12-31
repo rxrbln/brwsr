@@ -1,4 +1,4 @@
-// WHATWG-compatible URL parser and relative resolver
+// Addresses that the browser loads: http:, ws: and others with a host, file:, about:, data: and javascript:
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -32,6 +32,7 @@ struct Url {
     std::string origin() const;
     std::string bracketed_host() const; // brackets only for IPv6
 
+    // Not valid, but with its scheme, if it is a URL of another kind such as mailto:. A path that begins with / is a local file
     static Url parse(std::string_view input, Encoding query_encoding = Encoding::Utf8);
     static Url resolve(const Url& base, std::string_view relative);
     static std::string percent_decode(std::string_view input);
