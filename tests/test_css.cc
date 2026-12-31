@@ -2060,6 +2060,25 @@ void test_flex_column_lines() {
     }
 }
 
+// CSS Grid 9: static position in a grid box; numbers of the reference engine
+void test_absolute_in_grid() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0}.g{position:relative;display:grid;width:200px;height:50px;padding:5px}i{position:absolute;width:20px;height:10px}</style>
+        <div class=g id=a0 style="place-items:center"><i id=a1></i><b></b></div>
+        <div class=g id=b0><i id=b1></i><i id=b2 style="justify-self:end;align-self:end;margin:3px"></i><i id=b3 style="left:0;align-self:center"></i></div>
+        <div class=g id=c0 style="position:static"><i id=c1></i><i id=c2 style="justify-self:end;align-self:end;margin:3px"></i></div>)_", Url::parse("https://absolute-in-grid.test/"));
+    b.update();
+    const struct { const char* id; float x, y; } want[] = {
+        {"a0", 0, 0}, {"a1", 95, 25}, {"b0", 0, 60}, {"b1", 0, 60}, {"b2", 187, 107}, {"b3", 0, 85}, {"c0", 0, 120}, {"c1", 5, 125}, {"c2", 182, 162}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f;
+        if (!ok) std::fprintf(stderr, "absolute_in_grid %s: %g %g, not %g %g\n", w.id, r.x, r.y, w.x, w.y);
+        CHECK(ok);
+    }
+}
+
 // Lines keep a line-height in px when the font size is 0, and boxes in lines give the baseline; numbers of the reference engine
 void test_line_without_font_size() {
     Browser b(1280, 800, true);
@@ -2893,6 +2912,7 @@ void run_css_tests() {
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();
+    test_absolute_in_grid();
     test_line_without_font_size();
     test_fieldset_legend();
     test_reversed_rows();

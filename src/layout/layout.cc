@@ -4829,6 +4829,19 @@ struct LayoutCtx {
                     if (auto_y) ny = pbox.content_box.y + (is_row ? cross_off : main_off) + ob->mar_t;
                 }
 
+                // CSS Grid 9: in a grid box as if it were the only item
+                if (pbox.style.display == Display::Grid || pbox.style.display == Display::InlineGrid) {
+                    auto shift = [](AlignItems self, AlignItems items, float space) {
+                        const AlignItems al = self != AlignItems::Auto ? self : items;
+                        return al == AlignItems::Center ? space * 0.5f : al == AlignItems::FlexEnd ? space : 0.0f;
+                    };
+                    Rect area = pbox.content_box;
+                    if (pbox.style.position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
+                        area = {area.x - pbox.pad_l, area.y - pbox.pad_t, area.w + pbox.pad_l + pbox.pad_r, area.h + pbox.pad_t + pbox.pad_b};
+                    if (auto_x) nx = area.x + ob->mar_l + shift(ost.justify_self, pbox.style.justify_items, area.w - ob->border_box.w - ob->mar_l - ob->mar_r);
+                    if (auto_y) ny = area.y + ob->mar_t + shift(ost.align_self, pbox.style.align_items, area.h - ob->border_box.h - ob->mar_t - ob->mar_b);
+                }
+
                 if (!ost.left.is_auto() && !ost.right.is_auto() && ost.margin.left.is_auto() && ost.margin.right.is_auto()) {
                     float lpx = len(ost.left, ref_w, ost.font_size);
                     float rpx = len(ost.right, ref_w, ost.font_size);
