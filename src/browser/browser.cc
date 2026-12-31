@@ -1936,6 +1936,19 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         const Rect whole = box ? box->border_box : Rect{};
         auto absolute = [&](std::string_view url) { return ascii_ieq(url.substr(0, 5), "data:") ? std::string(url) : Url::resolve(this->base_url(), url).str(); };
         if (painted_property_text(st, prop, whole.w, whole.h, absolute, out)) return true;
+        if (prop == "font-family") {
+            std::string names;
+            if (st.font_families)
+                for (const std::string& n : st.font_families->names) names += (n.find(' ') != std::string::npos ? "\"" + n + "\"" : n) + ", ";
+            switch (st.font_family) {
+            case FontFamily::Serif: out = "serif"; break;
+            case FontFamily::Mono:  out = "monospace"; break;
+            case FontFamily::Sans:
+            default:                out = "sans-serif"; break;
+            }
+            out = names + out;
+            return true;
+        }
         if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(st.font_size * st.line_height); return true; }
         if (prop == "overflow") {
             const char* ox = overflow_str(st.overflow_x);
@@ -1983,10 +1996,41 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case TextAlign::Center: out = "center"; break;
             case TextAlign::Right:  out = "right"; break;
             case TextAlign::Left:
-            default:                out = "left"; break;
+            default:                out = st.text_align_set ? "left" : "start"; break;
             }
             return true;
         }
+        if (prop == "text-decoration-line") {
+            out = st.underline && st.line_through ? "underline line-through" : st.underline ? "underline" : st.line_through ? "line-through" : "none";
+            return true;
+        }
+        if (prop == "text-transform") {
+            static constexpr const char* kNames[] = {"none", "uppercase", "lowercase", "capitalize"};
+            out = kNames[static_cast<size_t>(st.text_transform)];
+            return true;
+        }
+        if (prop == "text-indent") {
+            out = st.text_indent.unit == Length::Unit::Percent ? fmt_num(st.text_indent.value) + "%"
+                                                               : fmt_px(st.text_indent.resolve(vw, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "letter-spacing") { out = st.letter_spacing == 0.0f ? "normal" : fmt_px(st.letter_spacing); return true; }
+        if (prop == "vertical-align") {
+            static constexpr const char* kNames[] = {"baseline", "top", "middle", "bottom", "sub", "super", "text-top", "text-bottom"};
+            if (st.vertical_align == VerticalAlign::Length)
+                out = fmt_px(st.vertical_align_len.resolve(used_line_height(st, _fonts), st.font_size, root_font_px, vw, vh));
+            else
+                out = kNames[static_cast<size_t>(st.vertical_align)];
+            return true;
+        }
+        if (prop == "list-style-type") {
+            static constexpr const char* kNames[] = {"none", "disc", "circle", "square", "disclosure-open", "disclosure-closed", "decimal", "decimal-leading-zero",
+                                                     "lower-alpha", "upper-alpha", "lower-roman", "upper-roman", "lower-greek"};
+            out = kNames[static_cast<size_t>(st.list_style)];
+            return true;
+        }
+        if (prop == "border-spacing") { out = fmt_px(st.border_spacing); return true; }
+        if (prop == "border-collapse") { out = st.border_collapse ? "collapse" : "separate"; return true; }
         if (prop == "white-space") {
             switch (st.white_space) {
             case WhiteSpace::NoWrap:  out = "nowrap"; break;
@@ -2074,10 +2118,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "border-right-width")  { out = fmt_px(st.border_right); return true; }
         if (prop == "border-bottom-width") { out = fmt_px(st.border_bottom); return true; }
         if (prop == "border-left-width")   { out = fmt_px(st.border_left); return true; }
-        if (prop == "border-top-color")    { out = fmt_color(st.border_top_color); return true; }
-        if (prop == "border-right-color")  { out = fmt_color(st.border_right_color); return true; }
-        if (prop == "border-bottom-color") { out = fmt_color(st.border_bottom_color); return true; }
-        if (prop == "border-left-color")   { out = fmt_color(st.border_left_color); return true; }
+        for (const auto& [name, w] : {std::pair{"border-top-style", st.border_top}, std::pair{"border-right-style", st.border_right},
+                                      std::pair{"border-bottom-style", st.border_bottom}, std::pair{"border-left-style", st.border_left}}) {
+            if (prop != name) continue;
+            out = w <= 0.0f || st.border_style == BorderStyle::None ? "none" : st.border_style == BorderStyle::Dashed ? "dashed" : st.border_style == BorderStyle::Dotted ? "dotted" : "solid";
+            return true;
+        }
+        if (prop == "border-top-color")    { out = fmt_color(st.border_top <= 0.0f && st.border_top_color.transparent() ? st.color : st.border_top_color); return true; }
+        if (prop == "border-right-color")  { out = fmt_color(st.border_right <= 0.0f && st.border_right_color.transparent() ? st.color : st.border_right_color); return true; }
+        if (prop == "border-bottom-color") { out = fmt_color(st.border_bottom <= 0.0f && st.border_bottom_color.transparent() ? st.color : st.border_bottom_color); return true; }
+        if (prop == "border-left-color")   { out = fmt_color(st.border_left <= 0.0f && st.border_left_color.transparent() ? st.color : st.border_left_color); return true; }
         auto fmt_corner_rad = [&](float v, bool pct) {
             return pct ? (fmt_num(v) + "%") : fmt_px(v);
         };

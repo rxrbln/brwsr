@@ -615,7 +615,7 @@ struct ComputedStyle {
 
     Color       background = Color::clear();
     FillStyleRef bg; // background images
-    Color       color = Color::rgb(17, 24, 39);
+    Color       color = Color::black();
     Color       svg_fill = Color::black(); // CSS `fill` for SVG, clear for `none`
     bool        svg_fill_current = false;  // fill: currentColor
     bool        in_svg = false;            // an <svg> or a part of it

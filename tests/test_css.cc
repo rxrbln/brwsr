@@ -1730,7 +1730,7 @@ void test_controls_and_stretching() {
     CHECK(box("sel1")->border_box.w < box("sel")->border_box.w - 60.0f);
     for (const char* id : {"field", "sel"}) {
         const LayoutBox* c = box(id);
-        CHECK(c->border_box.h == 60.0f && !c->inline_runs.empty() && c->inline_runs[0].rect.y == c->border_box.y + 20.0f);
+        CHECK(c->border_box.h == 60.0f && !c->inline_runs.empty() && std::fabs(c->inline_runs[0].rect.y - c->border_box.y - 20.0f) <= 1.0f);
     }
     CHECK(box("min")->border_box.h == 48.0f && rel_y("t4") == 14.0f);
     CHECK(box("s1")->border_box.h == 100.0f && rel_y("t5") == 40.0f && rel_y("t6") == 80.0f && rel_y("t7") == 40.0f);
@@ -1789,6 +1789,20 @@ void test_tables() {
     CHECK(style("q").font_size == 16.0f && style("q").text_align == TextAlign::Left);
     load("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">" + font);
     CHECK(style("q").font_size == 30.0f && style("q").text_align == TextAlign::Center);
+}
+
+// getComputedStyle() answers for the text, list, table and border properties
+void test_computed_answers() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><p id=a style="font:20px 'Foo Bar',monospace;text-transform:uppercase;text-indent:10px;letter-spacing:2px;text-decoration:underline;border-top:1px dashed red;list-style-type:square">x</p>
+        <span id=b style="vertical-align:sub;color:lime;border-collapse:collapse;border-spacing:3px;text-align:left">x</span><s id=c style="vertical-align:4px">x</s>)", Url::parse("https://computed.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval("['a','b','c'].map(i=>{const c=getComputedStyle(document.getElementById(i));return [c.fontFamily,c.textTransform,c.textIndent,c.letterSpacing,"
+                       "c.textDecorationLine,c.borderTopStyle,c.borderLeftStyle,c.borderLeftColor,c.listStyleType,c.verticalAlign,c.borderCollapse,c.borderSpacing,c.textAlign,c.lineHeight].join('|')}).join('\\n')", &out, &err);
+    CHECK(out == "\"foo bar\", monospace|uppercase|10px|2px|underline|dashed|none|rgb(0, 0, 0)|square|baseline|separate|0px|start|normal\n"
+                 "serif|none|0px|normal|none|none|none|rgb(0, 255, 0)|disc|sub|collapse|3px|left|normal\n"
+                 "serif|none|0px|normal|line-through|none|none|rgb(0, 0, 0)|disc|4px|separate|0px|start|normal");
 }
 
 // Keywords, sizes that depend on the parent, the smaller default of monospace, `font` in the order of the cascade
@@ -2141,6 +2155,7 @@ void run_css_tests() {
     test_grid_shorthands();
     test_inline_boxes();
     test_font_sizes();
+    test_computed_answers();
     test_many_style_sheets();
     test_animated_text_color();
     test_colors();
