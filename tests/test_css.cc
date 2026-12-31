@@ -2033,6 +2033,33 @@ void test_floats_in_lines() {
     }
 }
 
+// CSS Flexbox 9.3: columns wrap at the height of the box; numbers of the reference engine
+void test_flex_column_lines() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0}.f{display:flex;flex-flow:column wrap;width:300px}u{height:25px;width:20px}</style>
+        <div class=f id=a0 style="height:60px;align-content:flex-start"><u id=a1></u><u id=a2 style="width:50px"></u><u id=a3></u></div>
+        <div class=f id=b0 style="max-height:60px;gap:5px 10px"><u id=b1></u><u id=b2 style="width:50px"></u><u id=b3></u></div>
+        <div class=f id=c0><u id=c1></u><u id=c2 style="width:auto"></u></div>
+        <div class=f id=d0 style="height:60px"><u id=d1 style="width:50%"></u><u id=d2 style="width:auto"></u><u id=d3 style="width:auto"></u></div>
+        <div class=f id=e0 style="height:60px;align-content:center;align-items:flex-end"><u id=e1 style="flex:1 0 25px"></u><u id=e2 style="width:50px"></u><u id=e3 style="flex:1 0 25px"></u></div>
+        <div class=f id=f0 style="height:60px;flex-wrap:wrap-reverse;align-content:space-between;justify-content:space-between"><u id=f1></u><u id=f2></u><u id=f3></u></div>
+        <div class=f id=g0 style="height:100px"><u id=g1></u><u id=g2 style="width:auto"></u></div>)_", Url::parse("https://flex-column-lines.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w, h; } want[] = {
+        {"a0", 0, 0, 300, 60}, {"a1", 0, 0, 20, 25}, {"a2", 0, 25, 50, 25}, {"a3", 50, 0, 20, 25}, {"b0", 0, 60, 300, 55}, {"b1", 0, 60, 20, 25},
+        {"b2", 0, 90, 50, 25}, {"b3", 170, 60, 20, 25}, {"c0", 0, 115, 300, 50}, {"c1", 0, 115, 20, 25}, {"c2", 0, 140, 300, 25},
+        {"d0", 0, 165, 300, 60}, {"d1", 0, 165, 150, 25}, {"d2", 0, 190, 225, 25}, {"d3", 225, 165, 75, 25}, {"e0", 0, 225, 300, 60},
+        {"e1", 145, 225, 20, 35}, {"e2", 115, 260, 50, 25}, {"e3", 165, 225, 20, 60}, {"f0", 0, 285, 300, 60}, {"f1", 280, 285, 20, 25},
+        {"f2", 280, 320, 20, 25}, {"f3", 0, 285, 20, 25}, {"g0", 0, 345, 300, 100}, {"g1", 0, 345, 20, 25}, {"g2", 0, 370, 300, 25}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "flex_column_lines %s: %g %g %g %g, not %g %g %g %g\n", w.id, r.x, r.y, r.w, r.h, w.x, w.y, w.w, w.h);
+        CHECK(ok);
+    }
+}
+
 // CSS Flexbox 9.4 to 9.6: heights of the lines and align-content; top and height as in the reference engine
 void test_flex_lines() {
     Browser b(1280, 800, true);
@@ -2687,6 +2714,7 @@ void run_css_tests() {
     test_overflow_wrap();
     test_unknown_keywords();
     test_floats_in_lines();
+    test_flex_column_lines();
     test_flex_lines();
     test_grid_row_sizes();
     test_grid_column_sizes();

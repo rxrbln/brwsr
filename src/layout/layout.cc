@@ -2731,11 +2731,18 @@ struct LayoutCtx {
                 bool  mar_l_auto = false, mar_r_auto = false;
                 bool  shrink_x = false;
                 bool  has_def_basis = false;
+                float forced_w = -1.0f;
                 AlignItems align = AlignItems::Stretch;
                 std::unique_ptr<LayoutBox> laid;
                 std::vector<PendingOof> pending_abs;
                 std::vector<PendingOof> pending_fixed;
             };
+            // Several lines need a height at which they end
+            float limit_h = content_h > 0.0f ? content_h : -1.0f;
+            if (limit_h < 0.0f && has_definite_h(st.max_height, container_containing_h))
+                limit_h = std::max(0.0f, len(st.max_height, std::max(0.0f, container_containing_h), st.font_size) -
+                                             (st.box_sizing == BoxSizing::BorderBox ? box.pad_t + box.pad_b + st.border_top + st.border_bottom : 0.0f));
+            const bool several = st.flex_wrap != FlexWrap::NoWrap && limit_h >= 0.0f;
             std::vector<ColItem> citems;
             citems.reserve(items.size());
             std::vector<FlexSolveItem> solve_items;
@@ -2764,7 +2771,7 @@ struct LayoutCtx {
                     ci.mar_l = ci.mar_l_auto ? 0.0f : len(cst.margin.left, content_w, cst.font_size);
                     ci.mar_r = ci.mar_r_auto ? 0.0f : len(cst.margin.right, content_w, cst.font_size);
                     ci.align = (cst.align_self != AlignItems::Auto) ? cst.align_self : st.align_items;
-                    ci.shrink_x = ((ci.align != AlignItems::Stretch || ci.mar_l_auto || ci.mar_r_auto) && cst.width.is_auto());
+                    ci.shrink_x = ((several || ci.align != AlignItems::Stretch || ci.mar_l_auto || ci.mar_r_auto) && cst.width.is_auto());
 
                     float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                                 std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) +
@@ -2819,133 +2826,178 @@ struct LayoutCtx {
                 citems.push_back(std::move(ci));
             }
 
-            float total_gap = (citems.size() > 1) ? st.row_gap * static_cast<float>(citems.size() - 1) : 0.0f;
-            // CSS Flexbox L1 §9.4 / §9.7: an auto-height column flex container with a definite
-            // max-height (or min-height) must still clamp its inner main size and resolve flexible
-            // lengths (e.g. shrinking overflow:auto flex items inside a max-height modal dialog).
-            float eff_main_h = content_h;
-            if (eff_main_h <= 0.0f) {
-                float sum_hypo = total_gap;
-                for (const auto& ci : citems) {
-                    float h = std::clamp(ci.raw_basis, ci.min_h, std::max(ci.min_h, ci.max_h));
-                    sum_hypo += h + ci.mar_t + ci.mar_b;
+            auto lay_line = [&](std::vector<ColItem>& citems, const std::vector<FlexSolveItem>& solve_items, float main_h, float line_x, float line_w) {
+                float total_gap = (citems.size() > 1) ? st.row_gap * static_cast<float>(citems.size() - 1) : 0.0f;
+                // CSS Flexbox L1 §9.4 / §9.7: an auto-height column flex container with a definite
+                // max-height (or min-height) must still clamp its inner main size and resolve flexible
+                // lengths (e.g. shrinking overflow:auto flex items inside a max-height modal dialog).
+                float eff_main_h = main_h;
+                if (eff_main_h <= 0.0f) {
+                    float sum_hypo = total_gap;
+                    for (const auto& ci : citems) {
+                        float h = std::clamp(ci.raw_basis, ci.min_h, std::max(ci.min_h, ci.max_h));
+                        sum_hypo += h + ci.mar_t + ci.mar_b;
+                    }
+                    const float vpb = box.pad_t + box.pad_b + st.border_top + st.border_bottom;
+                    float clamped_h = -1.0f;
+                    if (has_definite_h(st.max_height, container_containing_h)) {
+                        float mh = len(st.max_height, std::max(0.0f, container_containing_h), st.font_size);
+                        if (st.box_sizing == BoxSizing::BorderBox) mh = std::max(0.0f, mh - vpb);
+                        if (sum_hypo > mh + 0.5f) clamped_h = mh;
+                    }
+                    if (has_definite_h(st.min_height, container_containing_h)) {
+                        float minh = len(st.min_height, std::max(0.0f, container_containing_h), st.font_size);
+                        if (st.box_sizing == BoxSizing::BorderBox) minh = std::max(0.0f, minh - vpb);
+                        if (clamped_h >= 0.0f) clamped_h = std::max(clamped_h, minh);
+                        else if (sum_hypo < minh - 0.5f) clamped_h = minh;
+                    }
+                    if (clamped_h >= 0.0f) eff_main_h = clamped_h;
                 }
-                const float vpb = box.pad_t + box.pad_b + st.border_top + st.border_bottom;
-                float clamped_h = -1.0f;
-                if (has_definite_h(st.max_height, container_containing_h)) {
-                    float mh = len(st.max_height, std::max(0.0f, container_containing_h), st.font_size);
-                    if (st.box_sizing == BoxSizing::BorderBox) mh = std::max(0.0f, mh - vpb);
-                    if (sum_hypo > mh + 0.5f) clamped_h = mh;
+                const bool has_main_h = (eff_main_h >= 0.0f);
+                std::vector<float> target_h(citems.size(), 0.0f);
+                if (has_main_h) {
+                    target_h = resolve_flex_lengths(solve_items, eff_main_h, total_gap);
+                } else {
+                    for (size_t i = 0; i < citems.size(); ++i) {
+                        target_h[i] = std::clamp(citems[i].raw_basis, citems[i].min_h, std::max(citems[i].min_h, citems[i].max_h));
+                    }
                 }
-                if (has_definite_h(st.min_height, container_containing_h)) {
-                    float minh = len(st.min_height, std::max(0.0f, container_containing_h), st.font_size);
-                    if (st.box_sizing == BoxSizing::BorderBox) minh = std::max(0.0f, minh - vpb);
-                    if (clamped_h >= 0.0f) clamped_h = std::max(clamped_h, minh);
-                    else if (sum_hypo < minh - 0.5f) clamped_h = minh;
-                }
-                if (clamped_h >= 0.0f) eff_main_h = clamped_h;
-            }
-            const bool has_main_h = (eff_main_h >= 0.0f);
-            std::vector<float> target_h(citems.size(), 0.0f);
-            if (has_main_h) {
-                target_h = resolve_flex_lengths(solve_items, eff_main_h, total_gap);
-            } else {
-                for (size_t i = 0; i < citems.size(); ++i) {
-                    target_h[i] = std::clamp(citems[i].raw_basis, citems[i].min_h, std::max(citems[i].min_h, citems[i].max_h));
-                }
-            }
 
-            for (size_t i = 0; i < citems.size(); ++i) {
-                auto& ci = citems[i];
-                if (ci.node->is_text()) continue;
-                // When inflexible (grow==0 && shrink==0) and already laid out at natural height,
-                // skip any redundant forced-height pass.
-                if (ci.laid && !ci.has_def_basis && ci.grow == 0.0f && ci.shrink == 0.0f) continue;
-                bool needs_forced = (has_main_h || ci.has_def_basis) &&
-                                    (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f);
-                if (needs_forced) {
-                    if (ci.laid && target_h[i] >= ci.laid->border_box.h && !box_depends_on_forced_h(*ci.laid)) {
-                        // Growing block/leaf box whose layout does not depend on forced height: stretch in-place
-                        float delta = target_h[i] - ci.laid->border_box.h;
-                        ci.laid->border_box.h = target_h[i];
-                        ci.laid->content_box.h += delta;
-                    } else {
-                        ci.pending_abs.clear();
-                        ci.pending_fixed.clear();
+                for (size_t i = 0; i < citems.size(); ++i) {
+                    auto& ci = citems[i];
+                    if (ci.node->is_text()) continue;
+                    // When inflexible (grow==0 && shrink==0) and already laid out at natural height,
+                    // skip any redundant forced-height pass.
+                    if (ci.laid && !ci.has_def_basis && ci.grow == 0.0f && ci.shrink == 0.0f) continue;
+                    bool needs_forced = (has_main_h || ci.has_def_basis) &&
+                                        (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f);
+                    if (needs_forced) {
+                        if (ci.laid && target_h[i] >= ci.laid->border_box.h && !box_depends_on_forced_h(*ci.laid)) {
+                            // Growing block/leaf box whose layout does not depend on forced height: stretch in-place
+                            float delta = target_h[i] - ci.laid->border_box.h;
+                            ci.laid->border_box.h = target_h[i];
+                            ci.laid->content_box.h += delta;
+                        } else {
+                            ci.pending_abs.clear();
+                            ci.pending_fixed.clear();
+                            auto* saved_abs = cur_pending_abs;
+                            auto* saved_fix = cur_pending_fixed;
+                            cur_pending_abs = &ci.pending_abs;
+                            cur_pending_fixed = &ci.pending_fixed;
+                            ci.laid = layout_element_impl(ci.node, content_w, has_main_h ? eff_main_h : content_h, 0.0f, 0.0f,
+                                                          ci.shrink_x, ci.forced_w, nullptr, std::max(0.0f, target_h[i]));
+                            cur_pending_abs = saved_abs;
+                            cur_pending_fixed = saved_fix;
+                        }
+                    } else if (!ci.laid) {
                         auto* saved_abs = cur_pending_abs;
                         auto* saved_fix = cur_pending_fixed;
                         cur_pending_abs = &ci.pending_abs;
                         cur_pending_fixed = &ci.pending_fixed;
-                        ci.laid = layout_element_impl(ci.node, content_w, has_main_h ? eff_main_h : content_h, 0.0f, 0.0f,
-                                                      ci.shrink_x, -1.0f, nullptr, std::max(0.0f, target_h[i]));
+                        ci.laid = layout_element_impl(ci.node, content_w, content_h, 0.0f, 0.0f, ci.shrink_x, ci.forced_w);
                         cur_pending_abs = saved_abs;
                         cur_pending_fixed = saved_fix;
                     }
-                } else if (!ci.laid) {
-                    auto* saved_abs = cur_pending_abs;
-                    auto* saved_fix = cur_pending_fixed;
-                    cur_pending_abs = &ci.pending_abs;
-                    cur_pending_fixed = &ci.pending_fixed;
-                    ci.laid = layout_element(ci.node, content_w, content_h, 0.0f, 0.0f, ci.shrink_x);
-                    cur_pending_abs = saved_abs;
-                    cur_pending_fixed = saved_fix;
                 }
-            }
 
-            float used_h = total_gap;
-            int auto_margins = 0;
-            for (const auto& ci : citems) {
-                if (ci.laid) used_h += ci.laid->border_box.h + ci.mar_t + ci.mar_b;
-                if (ci.mar_t_auto) ++auto_margins;
-                if (ci.mar_b_auto) ++auto_margins;
-            }
-            float rem = (eff_main_h > 0.0f) ? std::max(0.0f, eff_main_h - used_h) : 0.0f;
-            float auto_m_share = (auto_margins > 0) ? (rem / static_cast<float>(auto_margins)) : 0.0f;
-
-            float y = content_y;
-            float extra_gap = 0.0f;
-            if (auto_margins == 0 && rem > 0.0f) {
-                if (eff_jc == JustifyContent::Center) y += rem * 0.5f;
-                else if (eff_jc == JustifyContent::FlexEnd) y += rem;
-                else if (eff_jc == JustifyContent::SpaceBetween && citems.size() > 1)
-                    extra_gap = rem / static_cast<float>(citems.size() - 1);
-                else if (eff_jc == JustifyContent::SpaceAround && !citems.empty()) {
-                    extra_gap = rem / static_cast<float>(citems.size());
-                    y += extra_gap * 0.5f;
-                } else if (eff_jc == JustifyContent::SpaceEvenly && !citems.empty()) {
-                    extra_gap = rem / static_cast<float>(citems.size() + 1);
-                    y += extra_gap;
+                float used_h = total_gap;
+                int auto_margins = 0;
+                for (const auto& ci : citems) {
+                    if (ci.laid) used_h += ci.laid->border_box.h + ci.mar_t + ci.mar_b;
+                    if (ci.mar_t_auto) ++auto_margins;
+                    if (ci.mar_b_auto) ++auto_margins;
                 }
-            }
+                float rem = (eff_main_h > 0.0f) ? std::max(0.0f, eff_main_h - used_h) : 0.0f;
+                float auto_m_share = (auto_margins > 0) ? (rem / static_cast<float>(auto_margins)) : 0.0f;
 
+                float y = content_y;
+                float extra_gap = 0.0f;
+                if (auto_margins == 0 && rem > 0.0f) {
+                    if (eff_jc == JustifyContent::Center) y += rem * 0.5f;
+                    else if (eff_jc == JustifyContent::FlexEnd) y += rem;
+                    else if (eff_jc == JustifyContent::SpaceBetween && citems.size() > 1)
+                        extra_gap = rem / static_cast<float>(citems.size() - 1);
+                    else if (eff_jc == JustifyContent::SpaceAround && !citems.empty()) {
+                        extra_gap = rem / static_cast<float>(citems.size());
+                        y += extra_gap * 0.5f;
+                    } else if (eff_jc == JustifyContent::SpaceEvenly && !citems.empty()) {
+                        extra_gap = rem / static_cast<float>(citems.size() + 1);
+                        y += extra_gap;
+                    }
+                }
+
+                for (size_t i = 0; i < citems.size(); ++i) {
+                    auto& ci = citems[i];
+                    if (!ci.laid) continue;
+                    float mt = ci.mar_t_auto ? auto_m_share : ci.mar_t;
+                    float mb = ci.mar_b_auto ? auto_m_share : ci.mar_b;
+                    float item_w = ci.laid->border_box.w + ci.mar_l + ci.mar_r;
+                    float ix = line_x + ci.mar_l;
+                    if (ci.mar_l_auto || ci.mar_r_auto) {
+                        float free_x = std::max(0.0f, line_w - item_w);
+                        if (ci.mar_l_auto && ci.mar_r_auto) ix = line_x + free_x * 0.5f;
+                        else if (ci.mar_l_auto) ix = line_x + free_x;
+                        else ix = line_x + ci.mar_l;
+                    } else if (ci.align == AlignItems::Center) {
+                        ix = line_x + (line_w - item_w) * 0.5f + ci.mar_l;
+                    } else if (ci.align == AlignItems::FlexEnd) {
+                        ix = line_x + (line_w - item_w) + ci.mar_l;
+                    }
+                    float iy = y + mt;
+                    offset_tree(*ci.laid, ix - ci.laid->border_box.x, iy - ci.laid->border_box.y);
+                    y += mt + ci.laid->border_box.h + mb;
+                    if (i + 1 < citems.size()) y += st.row_gap + extra_gap;
+                    if (cur_pending_abs && !ci.pending_abs.empty())
+                        cur_pending_abs->insert(cur_pending_abs->end(), ci.pending_abs.begin(), ci.pending_abs.end());
+                    if (cur_pending_fixed && !ci.pending_fixed.empty())
+                        cur_pending_fixed->insert(cur_pending_fixed->end(), ci.pending_fixed.begin(), ci.pending_fixed.end());
+                    box.children.push_back(std::move(ci.laid));
+                }
+                return std::max(used_h, y - content_y);
+            };
+
+            if (!several) {
+                box.content_box.h = lay_line(citems, solve_items, content_h, content_x, content_w);
+                return;
+            }
+            struct Line { std::vector<ColItem> items; std::vector<FlexSolveItem> solve; float w = 0.0f, h = 0.0f; };
+            std::vector<Line> lines(1);
             for (size_t i = 0; i < citems.size(); ++i) {
-                auto& ci = citems[i];
-                if (!ci.laid) continue;
-                float mt = ci.mar_t_auto ? auto_m_share : ci.mar_t;
-                float mb = ci.mar_b_auto ? auto_m_share : ci.mar_b;
-                float item_w = ci.laid->border_box.w + ci.mar_l + ci.mar_r;
-                float ix = content_x + ci.mar_l;
-                if (ci.mar_l_auto || ci.mar_r_auto) {
-                    float free_x = std::max(0.0f, content_w - item_w);
-                    if (ci.mar_l_auto && ci.mar_r_auto) ix = content_x + free_x * 0.5f;
-                    else if (ci.mar_l_auto) ix = content_x + free_x;
-                    else ix = content_x + ci.mar_l;
-                } else if (ci.align == AlignItems::Center && item_w < content_w) {
-                    ix = content_x + (content_w - item_w) * 0.5f + ci.mar_l;
-                } else if (ci.align == AlignItems::FlexEnd && item_w < content_w) {
-                    ix = content_x + (content_w - item_w) + ci.mar_l;
-                }
-                float iy = y + mt;
-                offset_tree(*ci.laid, ix - ci.laid->border_box.x, iy - ci.laid->border_box.y);
-                y += mt + ci.laid->border_box.h + mb;
-                if (i + 1 < citems.size()) y += st.row_gap + extra_gap;
-                if (cur_pending_abs && !ci.pending_abs.empty())
-                    cur_pending_abs->insert(cur_pending_abs->end(), ci.pending_abs.begin(), ci.pending_abs.end());
-                if (cur_pending_fixed && !ci.pending_fixed.empty())
-                    cur_pending_fixed->insert(cur_pending_fixed->end(), ci.pending_fixed.begin(), ci.pending_fixed.end());
-                box.children.push_back(std::move(ci.laid));
+                ColItem& ci = citems[i];
+                const float h = std::clamp(ci.raw_basis, ci.min_h, std::max(ci.min_h, ci.max_h)) + ci.mar_t + ci.mar_b;
+                if (!lines.back().items.empty() && lines.back().h + st.row_gap + h > limit_h + 0.5f) lines.emplace_back();
+                Line& l = lines.back();
+                l.h += h + (l.items.empty() ? 0.0f : st.row_gap);
+                l.w = std::max(l.w, (ci.laid ? ci.laid->border_box.w : compute_intrinsic_width(ci.node, content_w)) + ci.mar_l + ci.mar_r);
+                l.items.push_back(std::move(ci));
+                l.solve.push_back(solve_items[i]);
             }
-            box.content_box.h = std::max(used_h, y - content_y);
+            float main_h = content_h, space = content_w - st.col_gap * static_cast<float>(lines.size() - 1), before = 0.0f, between = 0.0f;
+            for (const Line& l : lines) {
+                if (content_h <= 0.0f) main_h = std::max(main_h, l.h);
+                space -= l.w;
+            }
+            if (st.align_content == JustifyContent::Stretch) {
+                for (Line& l : lines) l.w += std::max(0.0f, space) / static_cast<float>(lines.size());
+            } else {
+                share_free_space(st.align_content, space, lines.size(), before, between);
+            }
+            float x = before;
+            for (Line& l : lines) {
+                for (ColItem& ci : l.items) {
+                    if (ci.align != AlignItems::Stretch || !ci.shrink_x || ci.mar_l_auto || ci.mar_r_auto || ci.node->is_text()) continue;
+                    ci.forced_w = std::max(0.0f, l.w - ci.mar_l - ci.mar_r);
+                    ci.shrink_x = false;
+                    if (ci.laid && std::fabs(ci.laid->border_box.w - ci.forced_w) > 0.5f) {
+                        ci.laid.reset();
+                        ci.pending_abs.clear();
+                        ci.pending_fixed.clear();
+                    }
+                }
+                const float at = st.flex_wrap == FlexWrap::WrapReverse ? content_w - x - l.w : x;
+                box.content_box.h = std::max(box.content_box.h, lay_line(l.items, l.solve, main_h, content_x + at, l.w));
+                x += l.w + st.col_gap + between;
+            }
             return;
         }
 
