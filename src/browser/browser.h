@@ -617,6 +617,7 @@ private:
     Url document_base(const Node& n) const;
     Navigable choose_navigable(const Node& from, std::string_view target, Node*& frame) const;
     void start_navigation(PendingNavigation nav, const Node& from, std::string_view target);
+    void show_in_frame(Node& frame, const std::string& fragment); // a place in its document, at the next layout
     void navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document);
     bool _user_activation = false; // while a click runs
     using FetchedMap = std::unordered_map<std::string, std::shared_ptr<const HttpResponse>>; // by URL

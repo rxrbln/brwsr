@@ -102,6 +102,7 @@ public:
     // Returns whether the browser accepts it; nothing changes otherwise
     using UrlHandler = std::function<bool(std::string_view url, bool replace, bool fragment, uint32_t state_key)>;
     using LinkHandler = std::function<void(Node* link)>; // a script clicked it
+    using FrameFragmentHandler = std::function<void(Node& frame, const std::string& fragment)>; // a script moved it inside of its document
     struct HistoryHandlers {
         std::function<void(int delta)> go; // later, not in the call
         std::function<int()> length;
@@ -147,6 +148,7 @@ public:
     void set_url_handler(UrlHandler fn);
     void set_history_handlers(HistoryHandlers fns);
     void set_link_handler(LinkHandler fn);
+    void set_frame_fragment_handler(FrameFragmentHandler fn);
     // The address becomes that of another entry of this document. Sends popstate and hashchange;
     // false if the page restores its scroll position itself
     bool traverse_history(std::string_view url, uint32_t state_key);

@@ -1601,6 +1601,71 @@ void test_wheel_waits_for_scripts() {
 }
 #endif
 
+// A new fragment in location of a frame, by its own scripts or by the page, scrolls the frame.
+void test_frame_location_changes() {
+    const std::string at = "http://127.0.0.1:1/dir/page";
+    Browser b(400, 300, true);
+    b.load_html("<html><body style='margin:0'><iframe id=f style='border:0;width:300px;height:100px' srcdoc=\"<html><head><style>body,div{margin:0}div{height:1000px}</style></head><body>"
+                "<div></div><div id=b></div><div id='&#228;'></div><script>location.hash = 'b'</script></body></html>\"></iframe>"
+                "<div id=b style='height:3000px'></div></body></html>", Url::parse(at));
+    const auto settle = [&] { for (int i = 0; i < 3; ++i) { b.tick_frame(true, 0.016f); b.update(); } };
+    const auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    settle();
+    Node* f = b.document()->get_element_by_id("f");
+    const Document* doc = f->iframe_doc.get();
+    eval("var w = document.getElementById('f').contentWindow, log = ''; w.addEventListener('hashchange', function(e) {"
+         " log += (e instanceof HashChangeEvent) + e.oldURL.replace(/^[^#]*/, '') + '>' + e.newURL.replace(/^[^#]*/, '') + ' ' })");
+    CHECK(eval("w.location.hash + w.scrollY") == "#b1000"); // while it was loading
+    struct Case {
+        const char* code;
+        const char* hash;
+        int y;
+        const char* log;
+    };
+    const Case cases[] = {
+        {"location.hash = '#%C3%A4'", "#%C3%A4", 2000, "true#b>#%C3%A4 "},
+        {"location.hash = 'b'", "#b", 1000, "true#%C3%A4>#b "},
+        {"scrolled = 1; location.hash = 'b'", "#b", 1000, ""},
+        {"location.href = '#top'", "#top", 0, "true#b>#top "},
+        {"location.assign('#b')", "#b", 1000, "true#top>#b "},
+        {"location.replace(location.href.replace('#b', '#%C3%A4'))", "#%C3%A4", 2000, "true#b>#%C3%A4 "},
+        {"location.hash = 'nowhere'", "#nowhere", 2000, "true#%C3%A4>#nowhere "},
+        {"location.hash = ''", "", 0, "true#nowhere> "},
+        {"document.location.hash = 'b'", "#b", 1000, "true>#b "},
+    };
+    for (const bool own : {true, false}) {
+        eval("w.location.hash = 'b'");
+        settle();
+        for (const Case& c : cases) {
+            if (std::string_view(c.code).starts_with("scrolled")) { // the user went away: the same place again
+                b.handle_event(wheel_event(20, static_cast<int>(b.chrome_height()) + 50, 3));
+                settle();
+                CHECK(eval("w.scrollY") != "1000");
+            }
+            eval("log = ''");
+            if (own) b.js_engine().eval_in_iframe(f, c.code, eval("w.location.href"));
+            else eval(std::string("(function(location, document) { ") + c.code + " })(w.location, w.document)");
+            settle();
+            const std::string got = eval("w.location.hash + ' ' + w.scrollY + ' ' + log");
+            const bool ok = got == std::string(c.hash) + " " + std::to_string(c.y) + " " + c.log;
+            CHECK(ok);
+            if (!ok) std::fprintf(stderr, "  %s: %s\n", c.code, got.c_str());
+        }
+    }
+    CHECK(f->iframe_doc.get() == doc && b.current_url().str() == at && b.scroll_y() == 0.0f && !b.can_go_back());
+    // Handlers may move on, and remove the frame
+    eval("w.location.hash = ''; log = ''; w.addEventListener('hashchange', function() { if (w.location.hash === '#b') w.location.hash = 'top'; })");
+    eval("w.location.hash = 'b'");
+    settle();
+    CHECK(eval("w.location.hash + w.scrollY + log") == "#top0true>#b true#b>#top ");
+    eval("w.addEventListener('hashchange', function() { var v = document.getElementById('f'); if (v) v.remove() }); w.location.hash = 'b'");
+    settle();
+    CHECK(eval("document.getElementById('f') === null") == "true");
+}
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -1874,6 +1939,7 @@ void run_life_tests() {
     test_window_state_on_engine_thread();
     test_fragment_navigation();
     test_frame_fragment_navigation();
+    test_frame_location_changes();
     test_history_traversal();
     test_script_clicks_follow_links();
     test_refused_address_changes();

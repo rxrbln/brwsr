@@ -856,6 +856,16 @@ void Browser::start_navigation(PendingNavigation nav, const Node& from, std::str
     set_pending_nav_client(client);
 }
 
+void Browser::show_in_frame(Node& frame, const std::string& fragment) {
+    if (!frame.iframe_doc) return;
+    if (auto it = _iframes.find(frame.id); it != _iframes.end()) {
+        it->second.url.fragment = fragment;
+        it->second.scroll_to_fragment = true;
+    }
+    frame.iframe_doc->url_hash = fragment;
+    frame.iframe_doc->mark_dirty();
+}
+
 void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t client_document) {
     const Url& client = client_url(client_document);
     if (frame.owner_doc != _doc.get()) return log_console("[security] Blocked navigation of a nested frame to " + nav.url.str());
@@ -864,9 +874,7 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
         here.fragment = it->second.url.fragment;
         if (here.str() == it->second.url.str()) {
             const std::string old = here.str();
-            it->second.url.fragment = frame.iframe_doc->url_hash = nav.url.fragment;
-            it->second.scroll_to_fragment = true;
-            frame.iframe_doc->mark_dirty();
+            show_in_frame(frame, nav.url.fragment);
             if (const std::string now = it->second.url.str(); now != old) _js.dispatch_iframe_window_event(&frame, "hashchange", old, now);
             return;
         }
@@ -1411,6 +1419,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         return true;
     });
     _js.set_link_handler([this](Node* link) { follow_link(link, true); });
+    _js.set_frame_fragment_handler([this](Node& frame, const std::string& fragment) { show_in_frame(frame, fragment); });
     _js.set_history_handlers({[this](int delta) {
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
         if (_pending_nav.kind != PendingNavigation::Kind::Traverse) {
@@ -5945,7 +5954,8 @@ void Browser::load_iframes(bool allow_remote) {
         run_iframe_scripts(iframe_nid, script_deadline, allow_remote_iframes || !item.need_fetch);
         cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
         if (!cur_n) continue;
-        _js.eval_in_iframe(cur_n, "if (document) document.readyState = 'complete';", iframe_doc_url.str());
+        const auto shown = _iframes.find(iframe_nid); // scripts may have changed the fragment
+        _js.eval_in_iframe(cur_n, "if (document) document.readyState = 'complete';", (shown == _iframes.end() ? iframe_doc_url : shown->second.url).str());
         cur_n = _doc ? _doc->find_by_node_id(iframe_nid) : nullptr;
         if (!cur_n) continue;
         _js.dispatch_iframe_window_event(cur_n, "load");

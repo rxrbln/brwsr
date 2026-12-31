@@ -240,6 +240,8 @@ struct DomBridge {
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::UrlHandler* url_handler = nullptr;
     JsEngine::LinkHandler* link_handler = nullptr;
+    JsEngine::FrameFragmentHandler* frame_fragment_handler = nullptr;
+    bool placing_frame = false; // the browser sets the address of a frame
     JsEngine::HistoryHandlers* history = nullptr;
     JsEngine::MediaOpHandler* media_op_handler = nullptr;
     JsEngine::MediaAppendHandler* media_append_handler = nullptr;
@@ -8742,9 +8744,17 @@ R"JS(
     const locUrl = String(urlOverride || iframe.getAttribute('src') || _loc.href || 'about:blank');
     let iloc = parseUrlParts(locUrl, _loc.href);
     const xoFlag = !!isCrossOrigin;
+    // The browser scrolls to a place in the frame; an address that it sets itself comes without an event
+    const iGo = (url, isHash) => {
+      const prev = iloc, next = parseUrlParts(String(url), prev.href);
+      iloc = next;
+      if (!isHash && (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0])) return;
+      if (_H.__brwsr_frame_fragment(iframe, next.hash) && next.href !== prev.href)
+        iwinProxy.dispatchEvent(new G.HashChangeEvent('hashchange', { oldURL: prev.href, newURL: next.href }));
+    };
     const ilocObj = {
       get href() { return iloc.href; },
-      set href(v) { iloc = parseUrlParts(String(v), iloc.href); },
+      set href(v) { iGo(v); },
       get protocol() { return iloc.protocol; },
       get host() { return iloc.host; },
       get hostname() { return iloc.hostname; },
@@ -8755,18 +8765,14 @@ R"JS(
       set search(v) { try { const u = new G.URL(iloc.href); u.search = String(v); iloc = parseUrlParts(u.href); } catch (_) {} },
       get hash() { return iloc.hash; },
       set hash(v) {
-        const prev = iloc.href;
-        try { const u = new G.URL(iloc.href); u.hash = String(v); iloc = parseUrlParts(u.href); } catch (_) {}
-        if (prev !== iloc.href) {
-          const ev = new G.Event('hashchange');
-          ev.oldURL = prev; ev.newURL = iloc.href;
-          iwinProxy.dispatchEvent(ev);
-        }
+        let u;
+        try { u = new G.URL(iloc.href); u.hash = String(v); } catch (_) { return; }
+        iGo(u.href, true);
       },
       get origin() { return xoFlag && iframe.hasAttribute('sandbox') && !String(iframe.getAttribute('sandbox') || '').toLowerCase().split(/\s+/).includes('allow-same-origin') ? 'null' : iloc.origin; },
       ancestorOrigins: [_loc.origin],
-      assign(u) { iloc = parseUrlParts(String(u), iloc.href); },
-      replace(u) { iloc = parseUrlParts(String(u), iloc.href); },
+      assign(u) { iGo(u); },
+      replace(u) { iGo(u); },
       reload() {},
       toString() { return iloc.href; }
     };
@@ -19119,6 +19125,15 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_frame_navigated"));
 
+    set_hook(b, rt, "__brwsr_frame_fragment", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && !br->detached && !br->placing_frame && argc >= 2 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !n->iframe_doc) return JS_FALSE;
+        const std::string hash = r->toString(a[1]);
+        if (br->frame_fragment_handler && *br->frame_fragment_handler) (*br->frame_fragment_handler)(*n, hash.empty() ? hash : hash.substr(1));
+        return JS_TRUE;
+    }, "__brwsr_frame_fragment"));
+
     // Of the document that runs; with an iframe and a document of the frame that is shown, empty if it shows another
     set_hook(b, rt, "__brwsr_origin_key", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -23355,6 +23370,7 @@ struct JsEngine::Impl {
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::UrlHandler url_handler;
     JsEngine::LinkHandler link_handler;
+    JsEngine::FrameFragmentHandler frame_fragment_handler;
     JsEngine::HistoryHandlers history;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::MediaAppendHandler media_append_handler;
@@ -23689,6 +23705,11 @@ void JsEngine::set_submit_handler(SubmitHandler fn) {
     if (_impl->active) _impl->active->bridge.submit_handler = &_impl->submit_handler;
 }
 
+void JsEngine::set_frame_fragment_handler(FrameFragmentHandler fn) {
+    _impl->frame_fragment_handler = std::move(fn);
+    if (_impl->active) _impl->active->bridge.frame_fragment_handler = &_impl->frame_fragment_handler;
+}
+
 void JsEngine::set_link_handler(LinkHandler fn) {
     _impl->link_handler = std::move(fn);
     if (_impl->active) _impl->active->bridge.link_handler = &_impl->link_handler;
@@ -23857,6 +23878,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.navigate_handler = &_impl->navigate_handler;
     st->bridge.url_handler = &_impl->url_handler;
     st->bridge.link_handler = &_impl->link_handler;
+    st->bridge.frame_fragment_handler = &_impl->frame_fragment_handler;
     st->bridge.history = &_impl->history;
     st->bridge.media_op_handler = &_impl->media_op_handler;
     st->bridge.media_append_handler = &_impl->media_append_handler;
@@ -24141,7 +24163,9 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
         JSVal iframe_val = gargs[0];
         JSVal iwin = JS_UNDEF;
         if (isTag(b->iframe_win_factory, TAG_FUNC)) {
+            b->placing_frame = true;
             iwin = rt.call(b->iframe_win_factory, rt.globalThisVal, gargs, 4);
+            b->placing_frame = false;
         } else {
             JSVal get_win = get_hook(b, &rt, "__brwsr_iframe_window");
             if (isTag(get_win, TAG_FUNC)) iwin = rt.call(get_win, rt.globalThisVal, gargs, 2);
@@ -24326,6 +24350,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
         rt.errTop = ef.prev;
         return true;
     } else {
+        b->placing_frame = false;
         set_hook_pid(b, rt_ptr, pid_active_own, prev_active_own);
         b->current_iframe_win = prev_iframe_win;
         b->current_iframe_el = prev_iframe_el;
@@ -24388,7 +24413,9 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
             GcFrame gf_doc{rt.gcTop, gargs, 4};
             rt.gcTop = &gf_doc;
             if (!new_url.empty()) gargs[1] = fromPtr(TAG_STR, rt.newString(new_url)); // the window's location
+            b->placing_frame = true;
             roots[1] = rt.call(b->iframe_win_factory, rt.globalThisVal, gargs, 4);
+            b->placing_frame = false;
             rt.gcTop = gf_doc.prev;
         } else {
             JSVal get_win = get_hook(b, &rt, "__brwsr_iframe_window");
@@ -24417,6 +24444,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
         rt.gcTop = gf.prev;
         return true;
     } else {
+        b->placing_frame = false;
         rt_ptr->errTop = ef.prev;
         rt_ptr->gcTop = gf.prev;
         return false;
@@ -25645,6 +25673,7 @@ void JsEngine::set_navigate_handler(NavigateHandler) {}
 void JsEngine::set_url_handler(UrlHandler) {}
 void JsEngine::set_history_handlers(HistoryHandlers) {}
 void JsEngine::set_link_handler(LinkHandler) {}
+void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
 void JsEngine::set_media_op_handler(MediaOpHandler) {}
 void JsEngine::set_media_append_handler(MediaAppendHandler) {}
