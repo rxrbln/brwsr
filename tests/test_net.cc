@@ -1349,6 +1349,105 @@ setTimeout(() => fetch("PAGE/NAME-late").catch(() => {}).then(() => console.log(
     CHECK(srv.requests("GET /deep ").empty());
 }
 
+// Internal functions of the engine have no name that a script could use, in the page, a frame or a worker
+void test_no_internal_names() {
+    const std::string names = "const internal = () => [...new Set([...Object.getOwnPropertyNames(globalThis), ...Object.keys(globalThis),"
+                              "...(() => { const k = []; for (const n in globalThis) k.push(n); return k; })()])]"
+                              ".filter(n => /^(__brwsr_|__w_)/.test(n) && n !== '__w_deliver').join() || 'none';"
+                              // Whoever sets the engine's async context can pass for another document
+                              "const setters = () => { const bad = /^(alsGet|alsSet|enterWith|AsyncLocalStorage|AsyncResource|__brwsr_set_document)$/, found = [];"
+                              "const isObj = v => v !== null && (typeof v === 'object' || typeof v === 'function');"
+                              "const look = (path, v) => { if (!isObj(v)) return; if (typeof v === 'function' && bad.test(v.name)) found.push(path);"
+                              "for (const k of Object.getOwnPropertyNames(v)) if (bad.test(k)) found.push(path + '.' + k); };"
+                              "for (const n of new Set([...Object.getOwnPropertyNames(globalThis), 'require', 'process', 'module', 'exports', 'global', 'Buffer',"
+                              "'alsGet', 'alsSet', 'AsyncLocalStorage', 'AsyncResource', '__brwsr_set_document', '__rv_esm_import', '__rv_dyn_import', '__w_deliver'])) {"
+                              "if (bad.test(n) && n in globalThis) found.push(n);"
+                              "let v; try { v = (0, eval)(n); } catch (_) { continue; } look(n, v); if (isObj(v)) { let p; try { p = v.prototype; } catch (_) {} look(n + '.prototype', p); } }"
+                              "return found.join() || 'none'; };";
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 11, "GET /frame ") == 0) return html("<script>" + names + "console.log('frame ' + internal()); console.log('frame setters ' + setters());</script>");
+        return html("<iframe src='/frame'></iframe><script>" + names + "console.log('early ' + internal());"
+                    "document.createElement('canvas').getContext('2d'); document.createElement('canvas').getContext('webgl');"
+                    "for (const n of ['indexedDB', 'caches', 'MediaSource', 'AudioContext', 'ReadableStream']) void globalThis[n];"
+                    "document.cookie = 'a=1'; console.log('page ' + internal()); console.log('page setters ' + setters());"
+                    "globalThis.planted = { alsSet() {} }; console.log('planted ' + setters()); delete globalThis.planted;"
+                    "console.log('types ' + [typeof __brwsr_fetch, typeof window.__brwsr_worker_create, '__brwsr_iframe_write' in window]);"
+                    "const w = new Worker('data:text/javascript,' + encodeURIComponent(\"" + names + "onmessage = e => postMessage(internal() + ' setters ' + setters());\"));"
+                    "w.onmessage = e => console.log('worker ' + e.data); w.postMessage(1);"
+                    "document.querySelector('iframe').onload = () => { console.log('late ' + internal()); console.log('finished'); };</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"early none", "page none", "types undefined,undefined,false", "frame none", "worker none setters none", "late none",
+                             "page setters none", "frame setters none", "planted planted.alsSet"})
+        CHECK(line_in(got, line));
+}
+
+// An object stands for a node only if the engine made it for that node: numbers, copies and heirs count for nothing
+void test_node_identity() {
+    std::string page_url, frame_url;
+    // FOUND lists what the script can read of the other document, then it tries to write there
+    const std::string probe = R"JS(
+const probe = secret => {
+  const found = [], el = document.createElement('p'), own = document.body;
+  const read = (how, o, get) => { try { if (String(get(o)).includes(secret)) found.push(how); } catch (_) {} };
+  const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent');
+  const names = [...Object.getOwnPropertyNames(own), ...Object.getOwnPropertySymbols(own), '__brwsr_nid'];
+  for (let i = 1; i < 600; ++i) {
+    for (const n of names) {
+      const heir = Object.create(own), plain = Object.assign(Object.create(Element.prototype), own);
+      const proxy = new Proxy(own, { get: (t, k) => k === n ? i : Reflect.get(t, k) });
+      for (const o of [heir, plain]) try { Object.defineProperty(o, n, { value: i, configurable: true }); } catch (_) {}
+      if (n === '__brwsr_nid') { try { el[n] = i; } catch (_) {} read('set', el, o => o.textContent); }
+      read('heir', heir, o => text.get.call(o)); read('copy', plain, o => text.get.call(o)); read('proxy', proxy, o => text.get.call(o));
+      for (const o of [el, heir, plain, proxy]) try { Element.prototype.setAttribute.call(o, 'data-forged', '1'); text.set.call(o, 'forged'); } catch (_) {}
+    }
+  }
+  return found.join() || 'nothing';
+};
+)JS";
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 11, "GET /frame ") == 0)
+            return html("<b>frame secret</b><script>" + probe + "const b = document.querySelector('b');"
+                        "console.log('frame reads ' + probe('page ' + 'secret'));"
+                        "addEventListener('message', () => console.log('frame text ' + b.textContent + ' ' + b.hasAttribute('data-forged')));</script>");
+        return html("<i>page secret</i><iframe src='" + frame_url + "/frame'></iframe><script>" + probe +
+                    "const f = document.querySelector('iframe'), i = document.querySelector('i');"
+                    "f.onload = () => { console.log('page text ' + i.textContent + ' ' + i.hasAttribute('data-forged'));"
+                    "console.log('page reads ' + probe('frame ' + 'secret')); f.contentWindow.postMessage('look', '*');"
+                    // The normal ways still work, on the object itself and after its prototype changed
+                    "class X extends HTMLElement { hi() { return this.textContent; } } customElements.define('x-x', X);"
+                    "const x = document.createElement('x-x'); x.textContent = 'own'; x.className = 'a b'; x.style.color = 'red'; x.dataset.k = 'v';"
+                    "Object.setPrototypeOf(x, class extends X { }.prototype);"
+                    "console.log('own ' + [x.hi(), x.classList.length, x.style.color, x.dataset.k, x.cloneNode(true).textContent]);"
+                    "setTimeout(() => console.log('finished'), 50); };</script>");
+    });
+    page_url = srv.url("");
+    frame_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page_url + "/page"));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"frame reads nothing", "page reads nothing", "page text page secret false", "frame text frame secret false",
+                             "own own,2,red,v,own", "finished"})
+        CHECK(line_in(got, line));
+}
+
+// A detached element that only its parent reaches keeps the one property a script gave it
+void test_expando_survives_gc() {
+    TestServer srv([](const std::string&) {
+        return html("<script>const p = document.createElement('div'); p.appendChild(document.createElement('span')).only = 'kept';"
+                    "let n = 0; const churn = () => { for (let i = 0; i < 60000; ++i) ({ a: [i], b: {} }); if (++n < 20) setTimeout(churn, 1);"
+                    "else { console.log('expando ' + p.firstChild.only); console.log('finished'); } }; churn();</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    CHECK(line_in(console_until(b, "\nfinished\n"), "expando kept"));
+}
+
 // The document that is still loaded counts, not the attributes that the page changes around it
 void test_frame_keeps_origin() {
     std::string other_url;
@@ -1376,6 +1475,35 @@ void test_frame_keeps_origin() {
     CHECK(b.navigate(srv.url("/page")));
     const std::string got = console_until(b, "\nfinished\n");
     for (const char* line : {"foreign refused,refused,refused,refused,refused,refused", "own true", "after true", "sees page false,false,false,false", "sees page true,true,true,true", "finished"}) CHECK(line_in(got, line));
+}
+
+// The address of a collected wrapper may go to any new object: that one must not stand for the node
+void test_node_identity_after_gc() {
+    TestServer srv([](const std::string&) {
+        return html(R"JS(<script>
+const text = Object.getOwnPropertyDescriptor(Node.prototype, 'textContent').get, refs = [], plain = [];
+const is = o => { try { return text.call(o) === 'node'; } catch (_) { return false; } };
+let live = document.createElement('p'), round = 0, wrong = 0; live.textContent = 'node';
+const step = () => {
+  for (let i = 0; i < 5000; ++i) {
+    const e = document.createElement('i'); e.textContent = 'node'; e.style.color = 'red'; e.classList.add('x'); e.dataset.k = 'v';
+    if (i % 50 === 0) refs.push(new WeakRef(e));
+  }
+  for (let i = 0; i < 60000; ++i) ({ a: [i], b: {} });
+  for (let i = 0; i < 20000; ++i) { const o = i % 2 ? {} : { x: i }; plain.push(o); }
+  if (++round < 12) return setTimeout(step, 1);
+  for (const o of plain) if (is(o)) ++wrong;
+  console.log('collected ' + (refs.filter(r => !r.deref()).length > 0));
+  console.log('wrong ' + wrong + ' live ' + is(live)); console.log('finished');
+};
+step();
+</script>)JS");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"collected true", "wrong 0 live true", "finished"}) CHECK(line_in(got, line));
 }
 
 volatile std::sig_atomic_t g_sigpipes = 0;
@@ -1418,6 +1546,10 @@ void run_net_tests() {
     test_frame_access_by_caller();
     test_nested_frames();
     test_frame_keeps_origin();
+    test_no_internal_names();
+    test_node_identity();
+    test_node_identity_after_gc();
+    test_expando_survives_gc();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

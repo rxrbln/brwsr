@@ -131,7 +131,6 @@ struct DomBridge {
     JSVal       current_iframe_win = JS_UNDEF;
     JSVal       current_iframe_el = JS_UNDEF;
     uint32_t    current_iframe_id = 0;
-    u32         pid_nid = UINT32_MAX;
     u32         pid_style = UINT32_MAX;
     u32         pid_classList = UINT32_MAX;
     u32         pid_dataset = UINT32_MAX;
@@ -237,6 +236,10 @@ struct DomBridge {
     JSVal                       slot_change_fn = JS_UNDEF;
     JSVal                       iframe_win_factory = JS_UNDEF;
     std::unordered_map<uint32_t, JSObject*> node_wrappers;
+    // Which node an object stands for, by address: scripts can neither see nor change it. Pruned in every GC sweep
+    enum class Bound : uint8_t { Node, Style, Dataset, ClassList };
+    struct Binding { uint32_t nid = 0; Bound kind = Bound::Node; };
+    std::unordered_map<const JSObject*, Binding> bound_objects;
     std::unordered_map<uint32_t, JSObject*> iframe_doc_wrappers;
     std::unordered_map<uint32_t, Node*>     iframe_root_to_el;
     struct IframeDocUrlEntry {
@@ -731,14 +734,22 @@ Node* find_node(DomBridge* b, uint32_t nid) {
     return nullptr;
 }
 
+uint32_t bound_id(const DomBridge* b, JSVal v, DomBridge::Bound kind) {
+    if (!isTag(v, TAG_OBJ)) return 0;
+    const auto it = b->bound_objects.find(asPtr<JSObject>(v));
+    return it != b->bound_objects.end() && it->second.kind == kind ? it->second.nid : 0;
+}
+
+Node* bound_node(DomBridge* b, JSVal v, DomBridge::Bound kind) {
+    const uint32_t id = bound_id(b, v, kind);
+    return id ? find_node(b, id) : nullptr;
+}
+
 Node* unwrap_node(JSRuntime* rt, JSVal v) {
     DomBridge* b = get_bridge(rt);
     if (!b || !b->doc || !isTag(v, TAG_OBJ)) return nullptr;
     if (asPtr<JSObject>(v) == b->doc_obj) return b->doc->root.get();
-    u32 nid_pid = (b->pid_nid != UINT32_MAX) ? b->pid_nid : rt->internProp("__brwsr_nid");
-    JSVal idv = rt->getProp(v, nid_pid);
-    if (!isNum(idv)) return nullptr;
-    return find_node(b, static_cast<uint32_t>(asNum(idv)));
+    return bound_node(b, v, DomBridge::Bound::Node);
 }
 
 bool is_ancestor(const Node* anc, const Node* node) {
@@ -1849,9 +1860,7 @@ JSVal nat_style_set(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
     if (argc < 3 || isSym(a[1])) return JS_TRUE;
     DomBridge* b = get_bridge(rt);
     if (!b || !b->doc || !isTag(a[0], TAG_OBJ)) return JS_TRUE;
-    JSVal nid_v = rt->getObjProp(asPtr<JSObject>(a[0]), b->pid_nid);
-    if (!isNum(nid_v)) return JS_TRUE;
-    Node* n = find_node(b, static_cast<uint32_t>(asNum(nid_v)));
+    Node* n = bound_node(b, a[0], DomBridge::Bound::Style);
     if (!n) return JS_TRUE;
 
     std::string key = rt->toString(a[1]);
@@ -1883,9 +1892,7 @@ JSVal nat_style_get(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
         if (own != JS_UNDEF) return own;
     }
 
-    JSVal nid_v = isTag(a[0], TAG_OBJ) ? rt->getObjProp(asPtr<JSObject>(a[0]), b->pid_nid) : JS_UNDEF;
-    if (!isNum(nid_v)) return fromPtr(TAG_STR, rt->emptyStr);
-    Node* n = find_node(b, static_cast<uint32_t>(asNum(nid_v)));
+    Node* n = bound_node(b, a[0], DomBridge::Bound::Style);
     if (!n) return fromPtr(TAG_STR, rt->emptyStr);
 
     if (key == "cssText") return fromPtr(TAG_STR, rt->newString(n->attr("style")));
@@ -1901,8 +1908,9 @@ JSVal make_style_proxy(DomBridge* b, uint32_t nid) {
     JSVal roots[2] = {fromPtr(TAG_OBJ, target), fromPtr(TAG_OBJ, b->style_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
-    rt->setObjProp(target, b->pid_nid, fromNum(static_cast<double>(nid)));
+    b->bound_objects[target] = {nid, DomBridge::Bound::Style};
     JSVal res = rt->construct(rt->globals[b->gid_proxy], roots, 2);
+    if (isTag(res, TAG_OBJ)) b->bound_objects[asPtr<JSObject>(res)] = {nid, DomBridge::Bound::Style};
     rt->gcTop = gf.prev;
     return res;
 }
@@ -1913,8 +1921,9 @@ JSVal make_dataset_proxy(DomBridge* b, uint32_t nid) {
     JSVal roots[2] = {fromPtr(TAG_OBJ, target), fromPtr(TAG_OBJ, b->dataset_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
-    rt->setObjProp(target, b->pid_nid, fromNum(static_cast<double>(nid)));
+    b->bound_objects[target] = {nid, DomBridge::Bound::Dataset};
     JSVal res = rt->construct(rt->globals[b->gid_proxy], roots, 2);
+    if (isTag(res, TAG_OBJ)) b->bound_objects[asPtr<JSObject>(res)] = {nid, DomBridge::Bound::Dataset};
     rt->gcTop = gf.prev;
     return res;
 }
@@ -1937,8 +1946,9 @@ JSVal make_classlist_obj(DomBridge* b, uint32_t nid) {
     JSVal roots[2] = {fromPtr(TAG_OBJ, cl), fromPtr(TAG_OBJ, b->classlist_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
-    rt->setObjProp(cl, b->pid_nid, fromNum(static_cast<double>(nid)));
+    b->bound_objects[cl] = {nid, DomBridge::Bound::ClassList};
     JSVal res = rt->construct(rt->globals[b->gid_proxy], roots, 2);
+    if (isTag(res, TAG_OBJ)) b->bound_objects[asPtr<JSObject>(res)] = {nid, DomBridge::Bound::ClassList};
     rt->gcTop = gf.prev;
     return res;
 }
@@ -1951,9 +1961,8 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(b->style_proto, rt->internProp("setProperty"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 2 || !isTag(th, TAG_OBJ)) return JS_UNDEF;
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return JS_UNDEF;
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, th, DomBridge::Bound::Style);
+        if (!n) return JS_UNDEF;
         if (n) {
             std::string val = (a[1] == JS_NULL || a[1] == JS_UNDEF) ? std::string{} : r->toString(a[1]);
             set_inline_style_prop(br, n, r->toString(a[0]), val);
@@ -1963,17 +1972,15 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(b->style_proto, rt->internProp("getPropertyValue"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 1 || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return fromPtr(TAG_STR, r->emptyStr);
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, th, DomBridge::Bound::Style);
+        if (!n) return fromPtr(TAG_STR, r->emptyStr);
         return fromPtr(TAG_STR, r->newString(get_inline_style_prop(n, r->toString(a[0]))));
     }, "getPropertyValue"));
     rt->setObjProp(b->style_proto, rt->internProp("removeProperty"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 1 || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return fromPtr(TAG_STR, r->emptyStr);
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, th, DomBridge::Bound::Style);
+        if (!n) return fromPtr(TAG_STR, r->emptyStr);
         std::string prop = r->toString(a[0]);
         std::string old = get_inline_style_prop(n, prop);
         set_inline_style_prop(br, n, prop, "");
@@ -1982,9 +1989,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(b->style_proto, rt->internProp("item"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 1 || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return fromPtr(TAG_STR, r->emptyStr);
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, th, DomBridge::Bound::Style);
         if (!n) return fromPtr(TAG_STR, r->emptyStr);
         auto decls = parse_inline_style(n->attr("style"));
         int64_t idx = static_cast<int64_t>(toNumber(a[0]));
@@ -1999,9 +2004,8 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (argc < 2 || isSym(a[1]) || !isTag(a[0], TAG_OBJ)) return JS_TRUE;
         auto* br = get_bridge(r);
         if (!br) return JS_TRUE;
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return JS_TRUE;
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Style);
+        if (!n) return JS_TRUE;
         if (n) {
             std::string key = r->toString(a[1]);
             std::string prop = (key.rfind("--", 0) == 0) ? key : camel_to_kebab(key);
@@ -2017,9 +2021,8 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         std::string key = r->toString(a[1]);
         if (key == "cssText" || key == "length") return JS_TRUE;
         if (r->evalBin(B_IN, a[1], a[0]) == JS_TRUE) return JS_TRUE;
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return JS_FALSE;
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Style);
+        if (!n) return JS_FALSE;
         std::string prop = (key.rfind("--", 0) == 0) ? key : camel_to_kebab(key);
         return (n && !get_inline_style_prop(n, prop).empty()) ? JS_TRUE : JS_FALSE;
     }, "has"));
@@ -2028,9 +2031,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (argc < 1 || !isTag(a[0], TAG_OBJ)) return fromPtr(TAG_ARR, arr);
         auto* br = get_bridge(r);
         if (!br) return fromPtr(TAG_ARR, arr);
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return fromPtr(TAG_ARR, arr);
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Style);
         if (!n) return fromPtr(TAG_ARR, arr);
         auto decls = parse_inline_style(n->attr("style"));
         r->arrEnsure(arr, static_cast<u32>(decls.size()));
@@ -2043,9 +2044,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (argc < 2 || isSym(a[1]) || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
         auto* br = get_bridge(r);
         if (!br) return JS_UNDEF;
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return JS_UNDEF;
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Style);
         if (!n) return JS_UNDEF;
         std::string key = r->toString(a[1]);
         std::string prop = (key.rfind("--", 0) == 0) ? key : camel_to_kebab(key);
@@ -2068,9 +2067,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         }
         auto* br = get_bridge(r);
         if (!br || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return JS_UNDEF;
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Dataset);
         if (!n) return JS_UNDEF;
         std::string key = r->toString(a[1]);
         std::string attr = "data-" + camel_to_kebab(key);
@@ -2083,9 +2080,8 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (argc < 3 || isSym(a[1]) || !isTag(a[0], TAG_OBJ)) return JS_TRUE;
         auto* br = get_bridge(r);
         if (!br) return JS_TRUE;
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return JS_TRUE;
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Dataset);
+        if (!n) return JS_TRUE;
         if (n) {
             std::string attr = "data-" + camel_to_kebab(r->toString(a[1]));
             change_attribute(br, n, attr, r->toString(a[2]));
@@ -2096,9 +2092,8 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (argc < 2 || isSym(a[1]) || !isTag(a[0], TAG_OBJ)) return JS_TRUE;
         auto* br = get_bridge(r);
         if (!br) return JS_TRUE;
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return JS_TRUE;
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Dataset);
+        if (!n) return JS_TRUE;
         if (n) {
             std::string attr = "data-" + camel_to_kebab(r->toString(a[1]));
             change_attribute(br, n, attr, std::nullopt);
@@ -2109,9 +2104,8 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (argc < 2 || isSym(a[1]) || !isTag(a[0], TAG_OBJ)) return JS_FALSE;
         auto* br = get_bridge(r);
         if (!br) return JS_FALSE;
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return JS_FALSE;
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Dataset);
+        if (!n) return JS_FALSE;
         return (n && n->has_attr("data-" + camel_to_kebab(r->toString(a[1])))) ? JS_TRUE : JS_FALSE;
     }, "has"));
     rt->setObjProp(b->dataset_handler, rt->internProp("ownKeys"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -2119,9 +2113,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (argc < 1 || !isTag(a[0], TAG_OBJ)) return fromPtr(TAG_ARR, arr);
         auto* br = get_bridge(r);
         if (!br) return fromPtr(TAG_ARR, arr);
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return fromPtr(TAG_ARR, arr);
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Dataset);
         if (!n) return fromPtr(TAG_ARR, arr);
         for (const auto& kv : n->attrs) {
             if (kv.first.rfind("data-", 0) == 0) {
@@ -2134,9 +2126,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (argc < 2 || isSym(a[1]) || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
         auto* br = get_bridge(r);
         if (!br) return JS_UNDEF;
-        JSVal nid_v = r->getObjProp(asPtr<JSObject>(a[0]), br->pid_nid);
-        if (!isNum(nid_v)) return JS_UNDEF;
-        Node* n = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* n = bound_node(br, a[0], DomBridge::Bound::Dataset);
         if (!n) return JS_UNDEF;
         std::string attr = "data-" + camel_to_kebab(r->toString(a[1]));
         if (!n->has_attr(attr)) return JS_UNDEF;
@@ -2154,34 +2144,30 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->defineAccessor(clp, rt->internProp("length"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return fromNum(0.0);
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return fromNum(0.0);
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        if (!nd) return fromNum(0.0);
         return fromNum(nd ? static_cast<double>(split_ws(nd->attr("class")).size()) : 0.0);
     }, "length"), false);
     rt->defineAccessor(clp, rt->internProp("value"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return fromPtr(TAG_STR, r->emptyStr);
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        if (!nd) return fromPtr(TAG_STR, r->emptyStr);
         return fromPtr(TAG_STR, nd ? r->newString(nd->attr("class")) : r->emptyStr);
     }, "value"), false);
     rt->defineAccessor(clp, rt->internProp("value"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || argc == 0) return JS_UNDEF;
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return JS_UNDEF;
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        if (!nd) return JS_UNDEF;
         if (nd) change_attribute(br, nd, "class", r->toString(a[0]));
         return JS_UNDEF;
     }, "value"), true);
     rt->setObjProp(clp, rt->internProp("add"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return JS_UNDEF;
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return JS_UNDEF;
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        if (!nd) return JS_UNDEF;
         if (nd) {
             const auto names = arg_strings(r, a, n);
             update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
@@ -2194,9 +2180,8 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(clp, rt->internProp("remove"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return JS_UNDEF;
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return JS_UNDEF;
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        if (!nd) return JS_UNDEF;
         if (nd) {
             const auto names = arg_strings(r, a, n);
             update_class_list(br, nd, [&](std::vector<std::string_view>& toks) {
@@ -2208,9 +2193,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(clp, rt->internProp("toggle"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n == 0) return JS_FALSE;
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return JS_FALSE;
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
         if (!nd) return JS_FALSE;
         const std::string cls = r->toString(a[0]);
         const bool had = nd->has_class(cls);
@@ -2226,17 +2209,14 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(clp, rt->internProp("contains"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n == 0) return JS_FALSE;
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return JS_FALSE;
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        if (!nd) return JS_FALSE;
         return (nd && nd->has_class(r->toString(a[0]))) ? JS_TRUE : JS_FALSE;
     }, "contains"));
     rt->setObjProp(clp, rt->internProp("replace"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n < 2) return JS_FALSE;
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return JS_FALSE;
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
         if (!nd) return JS_FALSE;
         const std::string old_c = r->toString(a[0]);
         const std::string new_c = r->toString(a[1]);
@@ -2257,9 +2237,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(clp, rt->internProp("item"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n == 0) return JS_NULL;
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return JS_NULL;
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
         if (!nd) return JS_NULL;
         auto toks = split_ws(nd->attr("class"));
         int64_t idx = static_cast<int64_t>(toNumber(a[0]));
@@ -2269,17 +2247,14 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(clp, rt->internProp("toString"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return fromPtr(TAG_STR, r->emptyStr);
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
+        if (!nd) return fromPtr(TAG_STR, r->emptyStr);
         return fromPtr(TAG_STR, nd ? r->newString(nd->attr("class")) : r->emptyStr);
     }, "toString"));
     rt->setObjProp(clp, rt->internProp("forEach"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n == 0 || !isTag(a[0], TAG_FUNC)) return JS_UNDEF;
-        JSVal nid_v = r->getProp(th, br->pid_nid);
-        if (!isNum(nid_v)) return JS_UNDEF;
-        Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+        Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
         if (!nd) return JS_UNDEF;
         auto toks = split_ws(nd->attr("class"));
         JSVal this_arg = (n >= 2) ? a[1] : JS_UNDEF;
@@ -2293,8 +2268,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         DomBridge* br = get_bridge(r);
         JSArray* arr = r->newArray(0);
         if (br && isTag(th, TAG_OBJ)) {
-            JSVal nid_v = r->getProp(th, br->pid_nid);
-            Node* nd = isNum(nid_v) ? find_node(br, static_cast<uint32_t>(asNum(nid_v))) : nullptr;
+            Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
             if (nd) {
                 auto toks = split_ws(nd->attr("class"));
                 r->arrEnsure(arr, static_cast<u32>(toks.size()));
@@ -2312,8 +2286,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         DomBridge* br = get_bridge(r);
         JSArray* arr = r->newArray(0);
         if (br && isTag(th, TAG_OBJ)) {
-            JSVal nid_v = r->getProp(th, br->pid_nid);
-            Node* nd = isNum(nid_v) ? find_node(br, static_cast<uint32_t>(asNum(nid_v))) : nullptr;
+            Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
             if (nd) {
                 auto toks = split_ws(nd->attr("class"));
                 r->arrEnsure(arr, static_cast<u32>(toks.size()));
@@ -2329,8 +2302,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         DomBridge* br = get_bridge(r);
         JSArray* arr = r->newArray(0);
         if (br && isTag(th, TAG_OBJ)) {
-            JSVal nid_v = r->getProp(th, br->pid_nid);
-            Node* nd = isNum(nid_v) ? find_node(br, static_cast<uint32_t>(asNum(nid_v))) : nullptr;
+            Node* nd = bound_node(br, th, DomBridge::Bound::ClassList);
             if (nd) {
                 auto toks = split_ws(nd->attr("class"));
                 r->arrEnsure(arr, static_cast<u32>(toks.size()));
@@ -2357,9 +2329,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (parse_nonneg_index(key, idx)) {
             DomBridge* br = get_bridge(r);
             if (!br) return JS_UNDEF;
-            JSVal nid_v = r->getObjProp(tObj, br->pid_nid);
-            if (!isNum(nid_v)) return JS_UNDEF;
-            Node* nd = find_node(br, static_cast<uint32_t>(asNum(nid_v)));
+            Node* nd = bound_node(br, a[0], DomBridge::Bound::ClassList);
             if (!nd) return JS_UNDEF;
             auto toks = split_ws(nd->attr("class"));
             if (idx < toks.size()) return fromPtr(TAG_STR, r->newString(toks[idx]));
@@ -2374,13 +2344,11 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     }, "set"));
     rt->setObjProp(b->classlist_handler, rt->internProp("has"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (argc < 2 || !isTag(a[0], TAG_OBJ)) return JS_FALSE;
-        JSObject* tObj = asPtr<JSObject>(a[0]);
         if (!isSym(a[1])) {
             size_t idx = 0;
             if (parse_nonneg_index(r->toString(a[1]), idx)) {
                 DomBridge* br = get_bridge(r);
-                JSVal nid_v = br ? r->getObjProp(tObj, br->pid_nid) : JS_UNDEF;
-                Node* nd = (br && isNum(nid_v)) ? find_node(br, static_cast<uint32_t>(asNum(nid_v))) : nullptr;
+                Node* nd = br ? bound_node(br, a[0], DomBridge::Bound::ClassList) : nullptr;
                 return (nd && idx < split_ws(nd->attr("class")).size()) ? JS_TRUE : JS_FALSE;
             }
         }
@@ -2389,10 +2357,8 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(b->classlist_handler, rt->internProp("ownKeys"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         JSArray* arr = r->newArray(0);
         if (argc < 1 || !isTag(a[0], TAG_OBJ)) return fromPtr(TAG_ARR, arr);
-        JSObject* tObj = asPtr<JSObject>(a[0]);
         DomBridge* br = get_bridge(r);
-        JSVal nid_v = br ? r->getObjProp(tObj, br->pid_nid) : JS_UNDEF;
-        Node* nd = (br && isNum(nid_v)) ? find_node(br, static_cast<uint32_t>(asNum(nid_v))) : nullptr;
+        Node* nd = br ? bound_node(br, a[0], DomBridge::Bound::ClassList) : nullptr;
         if (nd) {
             auto toks = split_ws(nd->attr("class"));
             r->arrEnsure(arr, static_cast<u32>(toks.size()));
@@ -2403,13 +2369,11 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     }, "ownKeys"));
     rt->setObjProp(b->classlist_handler, rt->internProp("getOwnPropertyDescriptor"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (argc < 2 || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
-        JSObject* tObj = asPtr<JSObject>(a[0]);
         if (!isSym(a[1])) {
             size_t idx = 0;
             if (parse_nonneg_index(r->toString(a[1]), idx)) {
                 DomBridge* br = get_bridge(r);
-                JSVal nid_v = br ? r->getObjProp(tObj, br->pid_nid) : JS_UNDEF;
-                Node* nd = (br && isNum(nid_v)) ? find_node(br, static_cast<uint32_t>(asNum(nid_v))) : nullptr;
+                Node* nd = br ? bound_node(br, a[0], DomBridge::Bound::ClassList) : nullptr;
                 if (!nd) return JS_UNDEF;
                 auto toks = split_ws(nd->attr("class"));
                 if (idx >= toks.size()) return JS_UNDEF;
@@ -2523,8 +2487,7 @@ JSVal wrap_node(DomBridge* b, Node* n) {
     uint32_t prev_wrapping = b->wrapping_node_id;
     b->wrapping_node_id = n->id;
     JSObject* o = rt->newObject(0, proto);
-    u32 pid_nid = (b->pid_nid != UINT32_MAX) ? b->pid_nid : rt->internProp("__brwsr_nid");
-    rt->setObjProp(o, pid_nid, fromNum(static_cast<double>(n->id)));
+    b->bound_objects[o] = {n->id, DomBridge::Bound::Node};
     b->node_wrappers[n->id] = o;
     b->wrapping_node_id = prev_wrapping;
     return fromPtr(TAG_OBJ, o);
@@ -3526,6 +3489,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   const _markDefinedNative = _H.__brwsr_mark_defined;
   const _markNodeDefinedNative = _H.__brwsr_mark_node_defined;
   const _registerCeHooksNative = _H.__brwsr_register_ce_hooks;
+  const _nodeId = _H.__brwsr_node_id;
   const _collectCeNodesNative = _H.__brwsr_collect_ce_nodes;
   const _registerSlotHookNative = _H.__brwsr_register_slot_hook;
   const _mainDoc = G.document || null;
@@ -3980,7 +3944,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     aPath.reverse();
     bPath.reverse();
     if (aPath[0] !== bPath[0]) {
-      return 33 | (((this.__brwsr_nid || 0) < (other.__brwsr_nid || 0)) ? 4 : 2);
+      return 33 | (((_nodeId(this) || 0) < (_nodeId(other) || 0)) ? 4 : 2);
     }
     let i = 0;
     const minLen = Math.min(aPath.length, bPath.length);
@@ -5083,7 +5047,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   if (G.document) Object.setPrototypeOf(G.document, HTMLDocument.prototype);
 
   function toNode(x) {
-    if (x && typeof x === 'object' && typeof x.__brwsr_nid === 'number') return x;
+    if (x && typeof x === 'object' && _nodeId(x)) return x;
     return G.document.createTextNode(String(x));
   }
 
@@ -7002,7 +6966,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     const regDoc = reg && reg._doc;
     const regOwn = (regDoc && regDoc.defaultView && regDoc.defaultView._brwsr_own) ? regDoc.defaultView._brwsr_own : null;
     const prevCtx = _setDocument();
-    _setDocument(regOwn ? regDoc.__brwsr_nid : prevCtx);
+    _setDocument(regOwn ? _nodeId(regDoc) : prevCtx);
     if (regOwn) _H.__brwsr_active_iframe_own = regOwn;
     try {
       if (typeof _collectCeNodesNative === 'function') {
@@ -8298,7 +8262,7 @@ R"JS(
     };
     const iCe = new CustomElementRegistry(d);
     d.__brwsr_ce_registry = iCe;
-    const docId = d.__brwsr_nid;
+    const docId = _nodeId(d);
     const _withIframeOwn = (fn) => {
       if (typeof fn !== 'function') return fn;
       return function() {
@@ -16442,9 +16406,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             JSObject* o = asPtr<JSObject>(th);
             JSVal cached = r->getObjProp(o, br->pid_style);
             if (cached != JS_UNDEF) return cached;
-            JSVal nid_v = r->getObjProp(o, br->pid_nid);
-            if (!isNum(nid_v)) return JS_UNDEF;
-            JSVal sp = make_style_proxy(br, static_cast<uint32_t>(asNum(nid_v)));
+            const uint32_t nid = bound_id(br, th, DomBridge::Bound::Node);
+            if (!nid) return JS_UNDEF;
+            JSVal sp = make_style_proxy(br, nid);
             r->setObjProp(o, br->pid_style, sp);
             return sp;
         },
@@ -16462,9 +16426,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             JSObject* o = asPtr<JSObject>(th);
             JSVal cached = r->getObjProp(o, br->pid_classList);
             if (cached != JS_UNDEF) return cached;
-            JSVal nid_v = r->getObjProp(o, br->pid_nid);
-            if (!isNum(nid_v)) return JS_UNDEF;
-            JSVal cl = make_classlist_obj(br, static_cast<uint32_t>(asNum(nid_v)));
+            const uint32_t nid = bound_id(br, th, DomBridge::Bound::Node);
+            if (!nid) return JS_UNDEF;
+            JSVal cl = make_classlist_obj(br, nid);
             r->setObjProp(o, br->pid_classList, cl);
             return cl;
         }, nullptr);
@@ -16495,9 +16459,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             JSObject* o = asPtr<JSObject>(th);
             JSVal cached = r->getObjProp(o, br->pid_dataset);
             if (cached != JS_UNDEF) return cached;
-            JSVal nid_v = r->getObjProp(o, br->pid_nid);
-            if (!isNum(nid_v)) return JS_UNDEF;
-            JSVal ds = make_dataset_proxy(br, static_cast<uint32_t>(asNum(nid_v)));
+            const uint32_t nid = bound_id(br, th, DomBridge::Bound::Node);
+            if (!nid) return JS_UNDEF;
+            JSVal ds = make_dataset_proxy(br, nid);
             r->setObjProp(o, br->pid_dataset, ds);
             return ds;
         }, nullptr);
@@ -17538,7 +17502,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     br->node_wrappers.erase(root_id);
     r->setObjProp(dobj, r->internProp("nodeType"), fromNum(9));
     r->setObjProp(dobj, r->internProp("nodeName"), fromPtr(TAG_STR, r->newString("#document")));
-    r->setObjProp(dobj, r->internProp("__brwsr_nid"), fromNum(static_cast<double>(root_id)));
+    br->bound_objects[dobj] = {root_id, DomBridge::Bound::Node};
 
     auto def_get = [&](const char* name, JSNativeFn fn) {
         r->defineAccessor(dobj, r->internProp(name), make_native_fn(r, fn, name), false);
@@ -17961,7 +17925,6 @@ void init_dom_bindings(DomBridge* b) {
     JSRuntime* rt = b->rt;
     bool prev_gc_enabled = rt->gcEnabled;
     rt->gcEnabled = false;
-    b->pid_nid       = rt->internProp("__brwsr_nid");
     b->pid_style     = rt->internProp("__brwsr_style");
     b->pid_classList = rt->internProp("__brwsr_classList");
     b->pid_dataset   = rt->internProp("__brwsr_dataset");
@@ -20068,6 +20031,12 @@ void init_dom_bindings(DomBridge* b) {
         return roots[0];
     }, "__brwsr_fetch"));
 
+    set_hook(b, rt, "__brwsr_node_id", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const uint32_t id = br && argc > 0 ? bound_id(br, a[0], DomBridge::Bound::Node) : 0;
+        return id ? fromNum(static_cast<double>(id)) : JS_UNDEF;
+    }, "__brwsr_node_id"));
+
     // Enters the context of a document (its root node id, undefined = the page) and returns the previous one
     set_hook(b, rt, "__brwsr_set_document", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const JSVal prev = r->alsContext;
@@ -21865,7 +21834,7 @@ bool wrapper_has_js_expandos(const JSRuntime* rt, const DomBridge* b, const JSOb
     if (!rt || !b || !o) return false;
     if (o->flags & (OBJ_HAS_ACC | OBJ_HAS_META)) return true;
     auto is_internal_pid = [&](u32 pid) {
-        return pid == b->pid_nid || pid == b->pid_style || pid == b->pid_classList || pid == b->pid_dataset ||
+        return pid == b->pid_style || pid == b->pid_classList || pid == b->pid_dataset ||
                pid == b->pid_inline;
     };
     if (o->flags & OBJ_DICT) {
@@ -21878,7 +21847,6 @@ bool wrapper_has_js_expandos(const JSRuntime* rt, const DomBridge* b, const JSOb
         return false;
     }
     const Shape& sh = rt->shapes[o->shapeId];
-    if (sh.nslots <= 1) return false;
     for (u32 pid : sh.propOrder) {
         if (!is_internal_pid(pid)) return true;
     }
@@ -22016,6 +21984,10 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
 void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
     auto* b = static_cast<DomBridge*>(userdata);
     if (!b || !rt) return;
+    for (auto it = b->bound_objects.begin(); it != b->bound_objects.end();) {
+        if ((it->first->flags & GC_PIN) || ObjSlabPool::isMarkedBit(it->first)) ++it;
+        else it = b->bound_objects.erase(it);
+    }
     std::vector<uint32_t> dead_detached_roots;
     std::vector<uint32_t> swept_non_root_nids;
     for (auto it = b->node_wrappers.begin(); it != b->node_wrappers.end(); ) {
