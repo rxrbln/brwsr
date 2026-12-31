@@ -28,7 +28,7 @@ url::Url shared(const Url& u) {
     url::Url out;
     out.scheme = u.scheme, out.host = u.bracketed_host(), out.path = u.path, out.query = u.query, out.fragment = u.fragment;
     out.port = u.port ? u.port : -1;
-    out.has_query = !u.query.empty(), out.has_fragment = !u.fragment.empty();
+    out.has_query = u.has_query, out.has_fragment = u.has_fragment;
     out.has_host = !is_hostless(u.scheme);
     out.opaque = !out.has_host && !u.path.starts_with("/");
     return out;
@@ -43,6 +43,7 @@ Url own(url::Url&& u, bool parsed) {
     out.host = u.host.starts_with("[") ? u.host.substr(1, u.host.size() - 2) : std::move(u.host);
     out.port = static_cast<uint16_t>(std::max(u.port, 0));
     out.path = std::move(u.path), out.query = std::move(u.query), out.fragment = std::move(u.fragment);
+    out.has_query = u.has_query && !hostless, out.has_fragment = u.has_fragment;
     if (hostless && u.has_query) (out.path += '?') += std::exchange(out.query, {}); // the content of data: can have one
     return out;
 }
@@ -62,7 +63,7 @@ uint16_t Url::effective_port() const {
 
 std::string Url::request_target() const {
     std::string t = path.empty() ? "/" : path;
-    if (!query.empty()) {
+    if (has_query) {
         t.push_back('?');
         t.append(query);
     }
@@ -78,18 +79,18 @@ std::string Url::origin() const {
     return o;
 }
 
-std::string Url::str() const {
+std::string Url::str(bool with_fragment) const {
     if (!valid) return {};
     if (is_hostless(scheme)) {
         std::string s = scheme + ":" + path;
-        if (!fragment.empty()) { s.push_back('#'); s.append(fragment); }
+        if (has_fragment && with_fragment) { s.push_back('#'); s.append(fragment); }
         return s;
     }
     std::string s = scheme + "://" + bracketed_host();
     if (port && port != url::default_port(scheme)) s += ":" + std::to_string(port);
     s += path.empty() ? "/" : path;
-    if (!query.empty()) { s.push_back('?'); s.append(query); }
-    if (!fragment.empty()) { s.push_back('#'); s.append(fragment); }
+    if (has_query) { s.push_back('?'); s.append(query); }
+    if (has_fragment && with_fragment) { s.push_back('#'); s.append(fragment); }
     return s;
 }
 

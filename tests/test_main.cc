@@ -139,7 +139,7 @@ void test_url() {
         {"http://h/a//b/", "", "http://h/a//b/"}, {" \thttp:\\\\H\\a\nb ", "", "http://h/ab"}, {"http://0x7f.1:080/", "", "http://127.0.0.1/"},
         {"http://u:p@h/", "", "http://h/"}, {"http://h:0/", "", ""}, {"http://h:99999/", "", ""}, {"http://[::1", "", ""}, {"http://", "", ""},
         {"mailto:a@b", "http://h/x", ""}, {"foo:x", "http://h/x", ""}, {"c.d:80", "", ""}, {"http:y", "http://h/x", "http://h/y"},
-        {"", "http://h/x?q#f", "http://h/x?q"}, {"#g", "http://h/x?q#f", "http://h/x?q#g"}, {"?r", "http://h/x?q#f", "http://h/x?r"},
+        {"", "http://h/x?q#f", "http://h/x?q"}, {"#g", "http://h/x?q#f", "http://h/x?q#g"}, {"#", "http://h/x#f", "http://h/x#"}, {"?", "http://h/x?q#f", "http://h/x?"}, {"?r", "http://h/x?q#f", "http://h/x?r"},
         {"%2e%2E/y", "http://h/a/b/c", "http://h/a/y"}, {"//i/y", "https://h/x", "https://i/y"}, {"y", "ws://[::1]:81/a/", "ws://[::1]:81/a/y"},
         {"/a b?c#d", "", "file:///a%20b%3Fc%23d"}, {"y", "file:///a/x", "file:///a/y"}, {"file://h/x", "", "file://h/x"}, {"y", "", ""},
         {"about:blank?x#y", "", "about:blank?x#y"}, {"#z", "about:blank", "about:blank#z"}, {"y", "about:blank", ""},
@@ -8860,6 +8860,7 @@ void test_phase1_net_cors_csp_tls_security() {
         const Url pub_page = Url::parse("https://public.example/app");
         CHECK(!is_pna_allowed(pub_page, Url::parse("http://127.0.0.1:8080/secret")));
         CHECK(!is_pna_allowed(pub_page, Url::parse("http://localhost:3000/api")));
+        CHECK(!is_pna_allowed(pub_page, Url::parse("http://127.1/")) && !is_pna_allowed(pub_page, Url::parse("http://0177.0.0.1/")) && !is_pna_allowed(pub_page, Url::parse("http://0x7f.1/")));
         CHECK(!is_pna_allowed(pub_page, Url::parse("http://sub.localhost/api")));
         CHECK(!is_pna_allowed(pub_page, Url::parse("http://169.254.169.254/latest/meta-data/")));
         CHECK(!is_pna_allowed(pub_page, Url::parse("http://10.0.0.1/internal")));

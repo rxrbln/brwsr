@@ -59,6 +59,7 @@
 #include "js/web_storage.h"
 #include "net/http.h"
 #include "net/public_suffix.h"
+#include "url/url.h"
 
 // Embed rivr's ES6+ SSA JIT directly without duplicating its 45KLOC source.
 #if defined(__GNUC__) || defined(__clang__)
@@ -9123,20 +9124,12 @@ R"JS(
   }
 
   // --- location & history ---
+  const _urlParts = _H.__brwsr_url_parts, _urlWith = _H.__brwsr_url_with;
   function parseUrlParts(raw, base) {
-    raw = String(raw).replace(/[\t\n\r]/g, '');
-    try {
-      const u = base ? new G.URL(raw, base) : new G.URL(raw);
-      return {
-        href: u.href, protocol: u.protocol, host: u.host, hostname: u.hostname,
-        port: u.port, pathname: u.pathname, search: u.search, hash: u.hash, origin: u.origin
-      };
-    } catch (_) {
-      return {
-        href: raw || 'about:blank', protocol: 'about:', host: '', hostname: '',
-        port: '', pathname: 'blank', search: '', hash: '', origin: 'null'
-      };
-    }
+    raw = String(raw);
+    const [href, protocol, host, hostname, port, pathname, search, hash, origin] =
+      _urlParts(raw, base) || [raw || 'about:blank', 'about:', '', '', '', 'blank', '', '', 'null'];
+    return { href, protocol, host, hostname, port, pathname, search, hash, origin };
   }
   let _loc = parseUrlParts(_urlStr || 'about:blank');
   function _fireWindow(ev) {
@@ -9145,7 +9138,7 @@ R"JS(
   function _navTo(target, replace) {
     const prev = _loc;
     const next = parseUrlParts(String(target), (G.document && G.document.baseURI) || prev.href);
-    const sameDoc = prev.origin === next.origin && prev.pathname === next.pathname && prev.search === next.search;
+    const sameDoc = prev.href.split('#')[0] === next.href.split('#')[0];
     if (sameDoc) {
       if (_changeUrl(next, null, !!replace || prev.href === next.href, true) && prev.href !== next.href) {
         _fireWindow(_own('HashChangeEvent', 'hashchange', { oldURL: prev.href, newURL: next.href }));
@@ -9164,19 +9157,17 @@ R"JS(
     get port() { return _loc.port; },
     get pathname() { return _loc.pathname; },
     set pathname(v) {
-      try { const u = new G.URL(_loc.href); u.pathname = String(v); _navTo(u.href, false); } catch (_) {}
+      _navTo(_urlWith(_loc.href, 'pathname', String(v)), false);
     },
     get search() { return _loc.search; },
     set search(v) {
-      try { const u = new G.URL(_loc.href); u.search = String(v); _navTo(u.href, false); } catch (_) {}
+      _navTo(_urlWith(_loc.href, 'search', String(v)), false);
     },
     get hash() { return _loc.hash; },
     set hash(v) {
       const prev = _loc.href;
-      const u = new G.URL(prev);
-      u.hash = String(v);
-      const same = u.href === prev;
-      if (_changeUrl(same ? _loc : parseUrlParts(u.href), same ? _histState : null, same, true) && !same) {
+      const next = parseUrlParts(_urlWith(prev, 'hash', String(v) || '#')), same = next.hash === _loc.hash;
+      if (_changeUrl(same ? _loc : next, same ? _histState : null, same, true) && !same) {
         _fireWindow(_own('HashChangeEvent', 'hashchange', { oldURL: prev, newURL: _loc.href }));
       }
     },
@@ -9709,14 +9700,13 @@ R"JS(
       get hostname() { return iloc.hostname; },
       get port() { return iloc.port; },
       get pathname() { return iloc.pathname; },
-      set pathname(v) { try { const u = new G.URL(iloc.href); u.pathname = String(v); iloc = parseUrlParts(u.href); } catch (_) {} },
+      set pathname(v) { iloc = parseUrlParts(_urlWith(iloc.href, 'pathname', String(v))); },
       get search() { return iloc.search; },
-      set search(v) { try { const u = new G.URL(iloc.href); u.search = String(v); iloc = parseUrlParts(u.href); } catch (_) {} },
+      set search(v) { iloc = parseUrlParts(_urlWith(iloc.href, 'search', String(v))); },
       get hash() { return iloc.hash; },
       set hash(v) {
-        let u;
-        try { u = new G.URL(iloc.href); u.hash = String(v); } catch (_) { return; }
-        iGo(u.href, true);
+        const href = _urlWith(iloc.href, 'hash', String(v) || '#');
+        iGo(parseUrlParts(href).hash === iloc.hash ? iloc.href : href, true);
       },
       get origin() { return iloc.origin; },
       get ancestorOrigins() { return _ancestorOrigins(iloc, iframe); },
@@ -20426,6 +20416,33 @@ void init_dom_bindings(DomBridge* b) {
         if (!u.valid || trim_view(text).front() == '/') return JS_UNDEF;
         return fromPtr(TAG_STR, r->newString(u.origin()));
     }, "__brwsr_url_origin"));
+    // An address by the URL Standard as [href, protocol, host, hostname, port, pathname, search, hash, origin], undefined if it is none
+    set_hook(b, rt, "__brwsr_url_parts", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        url::Url base, u;
+        const bool relative = argc > 1 && a[1] != JS_UNDEF;
+        if (argc < 1 || (relative && !base.parse(r->toString(a[1]), nullptr, utf8::host_to_ascii))) return JS_UNDEF;
+        if (!u.parse(r->toString(a[0]), relative ? &base : nullptr, utf8::host_to_ascii)) return JS_UNDEF;
+        const std::string parts[] = {u.href(), u.scheme + ":", u.host_port(), u.host, u.port < 0 ? "" : std::to_string(u.port), u.path,
+                                     u.query.empty() ? "" : "?" + u.query, u.fragment.empty() ? "" : "#" + u.fragment, u.origin(utf8::host_to_ascii)};
+        JSArray* arr = r->newArray(0);
+        JSVal out = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &out, 1};
+        r->gcTop = &gf;
+        r->arrEnsure(arr, static_cast<u32>(std::size(parts)));
+        for (const std::string& part : parts) r->arrAppend(arr, fromPtr(TAG_STR, r->newString(part)));
+        r->gcTop = gf.prev;
+        return out;
+    }, "__brwsr_url_parts"));
+    // The address with another pathname, search or hash
+    set_hook(b, rt, "__brwsr_url_with", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        url::Url u;
+        if (argc < 3 || !u.parse(r->toString(a[0]), nullptr, utf8::host_to_ascii)) return argc ? a[0] : JS_UNDEF;
+        const std::string part = r->toString(a[1]), value = r->toString(a[2]);
+        if (part == "pathname") u.set_path(value);
+        else if (part == "search") u.set_query(value);
+        else u.set_fragment(value);
+        return fromPtr(TAG_STR, r->newString(u.href()));
+    }, "__brwsr_url_with"));
 
     set_hook(b, rt, "__brwsr_node_index", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;

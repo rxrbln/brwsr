@@ -2392,6 +2392,74 @@ void test_location_assignment() {
     if (res != "true,true,#place,false,function,own") std::printf("got %s %s\n", res.c_str(), err.c_str());
 }
 
+// One host in all its forms, and what an empty query, an empty fragment and mailto: do to the cache, the history and links
+void test_forms_of_addresses() {
+    TestServer srv([](const std::string& req) {
+        if (req.starts_with("GET /set ")) return html("<p>x", "Set-Cookie: c=1; Path=/\r\n");
+        if (req.starts_with("GET /kept")) return http_ok("kept", "Cache-Control: max-age=600\r\n");
+        if (req.starts_with("GET /moved ")) return http_ok("", "Location: /kept#there\r\n", "302 Found");
+        return html("<body style='margin:0'><a id=a href='#' style='display:block;height:40px'>top</a><a id=m href='mailto:a@b.c' style='display:block;height:40px'>mail</a><p id=x>x");
+    });
+    const char* const forms[] = {"127.1", "0177.0.0.1", "0x7f.1", "2130706433", "127.0.0.1.", "%3127.0.0.1", "１２７.0.0.1"};
+    const Url local = Url::parse(srv.url("/"));
+    HttpClient http;
+    http.store_set_cookie(Url::parse(srv.url("/", "127.1")), "c=1; Path=/");
+    for (const char* form : forms) {
+        const Url u = Url::parse(srv.url("/", form));
+        CHECK(u.str() == local.str() && u.origin() == local.origin() && urls_same_site(u, local) && http.build_cookie_header(u) == "c=1");
+        CHECK(classify_host_address_space(u.host) == IpAddressSpace::Local && !is_pna_allowed(Url::parse("https://public.example/"), u));
+    }
+
+    // One answer for what differs in the fragment alone, with the address of each request
+    const char* const same[] = {"/kept", "/kept#", "/kept#a", "/kept#b"};
+    for (const char* path : same) CHECK(http.fetch(srv.url(path)).final_url.str() == srv.url(path));
+    CHECK(srv.requests("GET /kept ").size() == 1);
+    CHECK(http.fetch(srv.url("/kept?")).final_url.str() == srv.url("/kept?") && srv.requests("GET /kept? ").size() == 1);
+    CHECK(http.fetch(srv.url("/moved#here")).final_url.str() == srv.url("/kept#there") && srv.requests("GET /kept ").size() == 1);
+    const auto batch = http.fetch_batch_shared(std::vector<Url>{Url::parse(srv.url("/kept#c")), Url::parse(srv.url("/kept#d"))}, 4, {}, 4000, false);
+    for (const char* path : {"/kept#c", "/kept#d"}) {
+        const auto it = batch.find(srv.url(path));
+        CHECK(it != batch.end() && it->second && it->second->final_url.str() == srv.url(path));
+    }
+
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    const auto eval = [&](const char* script) {
+        std::string out;
+        b.js_engine().eval(script, &out);
+        return out;
+    };
+    CHECK(b.navigate(srv.url("/set", "0x7f.1")) && b.current_url().str() == srv.url("/set") && eval("[document.cookie, location.hostname].join()") == "c=1,127.0.0.1");
+    CHECK(b.navigate(srv.url("/page")));
+    // The same origin in another form needs no CORS, another name of this machine does
+    const auto fetched = [&](const char* host) {
+        eval(("fetch('" + srv.url("/kept", host) + "').then((r) => r.text(), (e) => e.name).then((t) => console.log('fetched " + host + " ' + t))").c_str());
+        return console_until(b, "\nfetched " + std::string(host) + " ");
+    };
+    CHECK(has(fetched("127.1"), "fetched 127.1 kept") && has(fetched("localhost"), "fetched localhost TypeError"));
+    const size_t loads = srv.requests("GET ").size();
+    CHECK(eval("a.href") == srv.url("/page#") && eval("m.href") == "mailto:a@b.c" && eval("[m.protocol, m.pathname].join()") == "mailto:,a@b.c");
+    click_at(b, 20, 20);
+    b.flush_pending_navigation();
+    CHECK(srv.requests("GET ").size() == loads && b.current_url().str(false) == srv.url("/page") && eval("history.length") == "3");
+    const std::string shown = b.current_url().str();
+    click_at(b, 20, 60); // for another program: the page stays
+    b.flush_pending_navigation();
+    CHECK(srv.requests("GET ").size() == loads && b.current_url().str() == shown && eval("history.length") == "3" && eval("x.textContent") == "x");
+    b.go_back();
+    CHECK(b.current_url().str() == srv.url("/page") && srv.requests("GET ").size() == loads);
+    b.go_back();
+    CHECK(b.current_url().str() == srv.url("/set"));
+    eval("location = '?'");
+    b.flush_pending_navigation();
+    CHECK(b.current_url().str() == srv.url("/set?") && srv.requests("GET /set? ").size() == 1);
+    CHECK(eval("var n = history.length; location.hash = ''; location.hash = 'a'; location.hash = ''; [location.href, location.hash, history.length - n].join()") == srv.url("/set?#,,2"));
+    CHECK(eval("location.hash = ' ä'; location.hash = ' ä'; [location.href, history.length - n].join()") == srv.url("/set?#%20%C3%A4,3"));
+    eval("location.search = 'б=1'");
+    b.flush_pending_navigation();
+    CHECK(b.current_url().str() == srv.url("/set?%D0%B1=1#%20%C3%A4"));
+}
+
 void test_page_navigations() {
     TestServer other([](const std::string&) { return html("other"); });
     const std::string o = other.url("", "localhost");
@@ -4283,6 +4351,7 @@ void run_net_tests() {
     test_many_frames();
     test_page_requests();
     test_page_navigations();
+    test_forms_of_addresses();
     test_location_assignment();
     test_frame_navigation_targets();
     test_blank_navigation_owner();

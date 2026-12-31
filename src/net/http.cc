@@ -2965,7 +2965,7 @@ std::string HttpClient::hop_cache_key(const Hop& hop, bool xhr) {
         const std::string sent = hop.credentials ? build_cookie_header(hop.url, false, hop.same_site, lax) : std::string();
         if (sent != build_cookie_header(hop.url)) key += sent.empty() ? "anon:" : (lax ? "lax:" : "cross:");
     }
-    return key + hop.url.str();
+    return key + hop.url.str(false);
 }
 
 // Looks in RAM, then on disk, under the key of `hop` and under that of the other `xhr` flavour.
@@ -3551,7 +3551,7 @@ struct HttpClient::FetchState {
         if (policy.mode == RequestMode::Cors && location_has_userinfo(location) &&
             (tainting == ResponseType::Cors || next.origin() != policy.origin))
             return fail("CORS blocked: redirect to a URL with credentials");
-        if (next.fragment.empty()) next.fragment = hop.url.fragment;
+        if (!next.has_fragment) next.set_fragment(hop.url.fragment);
 
         const bool leaves_origin = next.origin() != hop.url.origin();
         if (leaves_origin && !origin.empty() && hop.url.origin() != policy.origin) origin = "null";
@@ -4106,6 +4106,14 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const HttpRequest& 
     return run_request(st, effective_cancel(cancel));
 }
 
+// Requests that differ in the fragment alone share an answer, which has the address of each
+static std::shared_ptr<const HttpResponse> with_fragment(std::shared_ptr<const HttpResponse> resp, const Url& url) {
+    if (resp->final_url.same_fragment(url)) return resp;
+    auto own = std::make_shared<HttpResponse>(*resp);
+    own->final_url.fragment = url.fragment, own->final_url.has_fragment = url.has_fragment;
+    return own;
+}
+
 std::shared_ptr<const HttpResponse> HttpClient::run_request(FetchState& st, const CancelToken& cancel) {
     const bool cacheable = st.hop.method == "GET" && st.headers.empty() && st.hop.body.empty();
     for (;;) {
@@ -4131,7 +4139,8 @@ std::shared_ptr<const HttpResponse> HttpClient::run_request(FetchState& st, cons
                 is_nosniff_blocked(resp->headers, st.hop.destination)) {
                 return failed_response(st.hop.url, "Blocked by X-Content-Type-Options: nosniff");
             }
-            return st.with_referrer(std::move(resp));
+            resp = st.with_referrer(std::move(resp));
+            return resp->final_url.valid ? with_fragment(std::move(resp), st.hop.url) : resp;
         }
         if (auto rpit = resp->headers.find("referrer-policy"); rpit != resp->headers.end()) {
             ReferrerPolicy rp{};
@@ -4270,7 +4279,7 @@ HttpResponse HttpClient::send(const HttpRequest& req, int max_redirects, CancelT
 // Fetch Standard §4.8: OPTIONS request with a Max-Age cache for cross-origin requests that are not simple.
 bool HttpClient::preflight(const FetchState& st, const CancelToken& cancel) {
     const std::vector<std::string> unsafe = cors_unsafe_header_names(st.headers);
-    const std::string url = st.hop.url.str();
+    const std::string url = st.hop.url.str(false);
     const bool credentials = st.policy.credentials == CredentialsMode::Include;
     {
 #ifndef BRWSR_KRNL
@@ -4444,7 +4453,12 @@ std::vector<std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(
     }
     auto finish = [&]() {
         for (size_t i = 0; i < items.size(); ++i) {
-            if (items[i].same_as != i) results[i] = results[items[i].same_as];
+            const size_t first = items[i].same_as;
+            if (first != i) results[i] = results[first];
+            // One that a redirect brought stays
+            const auto& r = results[i];
+            if (r && r->final_url.valid && (r->final_url.same_fragment(reqs[first].url) || r->final_url.str(false) == reqs[i].url.str(false)))
+                results[i] = with_fragment(std::move(results[i]), reqs[i].url);
         }
         return std::move(results);
     };

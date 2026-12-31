@@ -1047,7 +1047,7 @@ void Browser::start_navigation(PendingNavigation nav, const Node& from, std::str
 void Browser::show_in_frame(Node& frame, const std::string& fragment) {
     if (!frame.iframe_doc) return;
     if (auto it = _iframes.find(frame.id); it != _iframes.end()) {
-        it->second.url.fragment = fragment;
+        it->second.url.set_fragment(fragment);
         it->second.scroll_to_fragment = true;
     }
     frame.iframe_doc->url_hash = fragment;
@@ -1061,9 +1061,9 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
         // In a document without an address of its own, "#place" resolves with the one around it
         const bool inside = client_document == node_document_id(*frame.iframe_doc->root) && it->second.url.scheme == "about" && !frame.iframe_doc->base_element();
         Url here = nav.url;
-        here.fragment = it->second.url.fragment;
+        here.fragment = it->second.url.fragment, here.has_fragment = it->second.url.has_fragment;
         Url around = it->second.around_base;
-        around.fragment = here.fragment;
+        around.fragment = here.fragment, around.has_fragment = here.has_fragment;
         if (here.str() == it->second.url.str() || (inside && here.str() == around.str())) {
             const std::string old = it->second.url.str();
             show_in_frame(frame, nav.url.fragment);
@@ -1640,7 +1640,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         PendingNavigation nav;
         nav.kind = PendingNavigation::Kind::Get;
         nav.url = Url::parse(url);
-        nav.fragment = !reload && !nav.url.fragment.empty();
+        nav.fragment = !reload && nav.url.has_fragment;
         if (nav.url.valid && !is_javascript_url(url)) navigate_frame(frame, nav, client);
     }, [this](Node& frame, std::string_view url) {
         if (auto it = _iframes.find(frame.id); it != _iframes.end()) it->second.url = Url::parse(url);
@@ -4251,9 +4251,8 @@ constexpr std::string_view kSvgFileKey = "use ";
 
 static std::string svg_file_key(const Url& base, std::string_view href) {
     if (href.empty() || href[0] == '#') return {};
-    Url url = Url::resolve(base, href);
-    url.fragment.clear();
-    return url.valid ? std::string(kSvgFileKey) + url.str() : std::string();
+    const Url url = Url::resolve(base, href);
+    return url.valid ? std::string(kSvgFileKey) + url.str(false) : std::string();
 }
 
 static std::shared_ptr<Image> svg_file_from(const HttpResponse& res) {
@@ -5275,7 +5274,7 @@ void Browser::read_meta(const Node& meta) {
     std::string target;
     if (!parse_meta_refresh(content, delay_sec, target) || delay_sec != 0 || target.empty()) return;
     Url to = Url::resolve(base_url(), target);
-    if (to.valid && !is_javascript_url(target) && is_url_allowed_from(_current_url, to) && to.str() != _current_url.str()) _meta_refresh = std::move(to);
+    if (to.valid && !is_javascript_url(target) && is_url_allowed_from(_current_url, to) && to.str(false) != _current_url.str(false)) _meta_refresh = std::move(to);
 }
 
 // Takes in what the parser has added
@@ -7424,9 +7423,9 @@ struct Browser::FrameHost {
 };
 
 // HTML 4.8.5: no frame for the address of a document around it
-bool Browser::shown_around(uint32_t frame, Url url) const {
-    url.fragment.clear();
-    const auto same = [&](Url other) { other.fragment.clear(); return other.str() == url.str(); };
+bool Browser::shown_around(uint32_t frame, const Url& url) const {
+    const std::string address = url.str(false);
+    const auto same = [&](const Url& other) { return other.str(false) == address; };
     for (const Node* n = frame ? _doc->find_by_node_id(frame) : nullptr; n; n = containing_frame(n->owner_doc))
         if (const auto it = _iframes.find(n->id); it != _iframes.end() && same(it->second.url)) return true;
     return same(_current_url);
@@ -11798,8 +11797,8 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
         nav.url = std::move(action_url);
         nav.body = encode_form(entries, form_encoding(setting("formenctype", "enctype")), encoding, nav.content_type);
     } else {
-        if (!is_javascript_url(action_attr)) action_url.query = encode_form(entries, FormEncoding::Url, encoding, nav.content_type);
-        action_url.fragment.clear();
+        if (!is_javascript_url(action_attr)) action_url.set_query(encode_form(entries, FormEncoding::Url, encoding, nav.content_type));
+        action_url.set_fragment({});
         nav.kind = PendingNavigation::Kind::Get;
         nav.url = std::move(action_url);
     }

@@ -1661,7 +1661,7 @@ static std::string trim_referrer(std::string_view referrer_url, const Url* targe
     if (!ref.valid || (ref.scheme != "http" && ref.scheme != "https")) return {};
 
     // W3C Referrer Policy §8.4: strip fragment (userinfo is already stripped by Url::parse).
-    ref.fragment.clear();
+    ref.set_fragment({});
     const std::string origin_only = ref.origin() + "/";
     std::string full = ref.str();
     if (full.size() > 4096) full = origin_only;

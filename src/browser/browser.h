@@ -434,7 +434,7 @@ private:
     bool start_script_frame(PendingFrame& item, int64_t deadline, bool allow_remote);
     void finish_frame(const FrameHost& host);
     Node* shown_frame(uint32_t id, const Document* doc) const;
-    bool shown_around(uint32_t frame, Url url) const;
+    bool shown_around(uint32_t frame, const Url& url) const;
     std::vector<std::string> frame_ancestors(const Node& frame) const;
     bool new_frames_possible() const;
     // A document that shows images and has fonts: the page, or that of a frame

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -21,15 +22,20 @@ struct Url {
     std::string query;
     std::string fragment;
     bool        valid = false;
+    // Written with "?" or "#", even if nothing is behind it
+    bool        has_query = false, has_fragment = false;
     // Of the document whose base this is: the query of an address that is resolved against it has this encoding
     Encoding    query_encoding = Encoding::Utf8;
 
     uint16_t effective_port() const;
     std::string request_target() const;
-    std::string str() const;
+    std::string str(bool with_fragment = true) const;
     // For people: an international host name and the characters of path, query and fragment as such
     std::string for_display() const;
     std::string origin() const;
+    void set_query(std::string encoded) { query = std::move(encoded), has_query = true; }
+    bool same_fragment(const Url& u) const { return has_fragment == u.has_fragment && fragment == u.fragment; }
+    void set_fragment(std::string encoded) { fragment = std::move(encoded), has_fragment = !fragment.empty(); }
     std::string bracketed_host() const; // brackets only for IPv6
 
     // Not valid, but with its scheme, if it is a URL of another kind such as mailto:. A path that begins with / is a local file
