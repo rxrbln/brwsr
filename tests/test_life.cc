@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "browser/async_host.h"
 #include "browser/browser.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <atomic>
+#include <chrono>
 #include <ctime>
 #include <cstdio>
 #include <memory>
@@ -17,6 +19,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <unistd.h>
@@ -796,6 +799,42 @@ void test_deep_layout() {
     std::thread(all).join();
 }
 
+// The same on the real engine thread, with its own stack, while this thread draws
+void test_deep_layout_on_engine_thread() {
+#ifndef BRWSR_KRNL
+    for (const char* levels : {"1000", "5000", "50000"}) {
+        AsyncBrowserHost host(320, 200);
+        host.navigate("data:text/html,<title>start</title><p id=q>q</p><div id=r></div><script>"
+                      "var leaf = document.createElement('p'), e = leaf; leaf.textContent = 'x';"
+                      "for (var i = 0; i < " + std::string(levels) + "; ++i) { var d = document.createElement('div'); d.appendChild(e); e = d; }"
+                      "document.getElementById('r').appendChild(e);"
+                      "setTimeout(function() { requestAnimationFrame(function() {"
+                      " document.title = ['done', leaf.getBoundingClientRect().height > 0, e.getBoundingClientRect().width > 0].join(' ');"
+                      " document.getElementById('q').textContent = 'done'; }); }, 1)</script>");
+        std::string title;
+        // Generous for a sanitizer build on a loaded machine; ends as soon as the page is done
+        for (int i = 0; i < 24000 && title.rfind("done", 0) != 0; ++i) {
+            if (host.tick_compositor(false, 1.0f / 60.0f)) host.render_software();
+            title = host.window_title();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        for (int i = 0; i < 20; ++i) {
+            InputEvent ev{};
+            ev.type = EventType::MouseMove;
+            ev.x = 5 + i;
+            ev.y = 120;
+            host.handle_event(ev);
+            host.tick_compositor(false, 1.0f / 60.0f);
+            host.render_software();
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        host.shutdown();
+        const bool complete = title.rfind("done true true", 0) == 0;
+        CHECK(complete || (levels != std::string_view("1000") && title.rfind("done false true", 0) == 0));
+    }
+#endif
+}
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -917,6 +956,7 @@ void run_life_tests() {
     test_deep_tree_in_browser();
     test_deep_layout();
     test_deep_frame_reads();
+    test_deep_layout_on_engine_thread();
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();
