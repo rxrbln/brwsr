@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
+#include "platform/windows_runtime.h"
 #endif
 
 #ifdef BRWSR_HAS_RIVR_JS
@@ -2669,6 +2670,9 @@ void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
                 rt.errTop = ef.prev;
             }
         }
+#ifdef _WIN32
+        report_windows_js_error(msg_str.c_str(), stack_str.c_str(), false);
+#endif
         if (!stack_str.empty())
             std::fprintf(stderr, "[js-uncaught] %s | %s\n", msg_str.c_str(), stack_str.c_str());
         else
@@ -21515,6 +21519,35 @@ void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x
         fire_vv("scroll");
 }
 
+static void describe_eval_error(JSRuntime& rt, [[maybe_unused]] std::string_view source, std::string& error) {
+    ErrFrame frame;
+    rt.pushErrFrame(frame);
+    if (setjmp(frame.env) != 0) {
+        rt.errTop = frame.prev;
+        error = "JavaScript error";
+        return;
+    }
+    std::string message = rt.toString(rt.thrownVal);
+    std::string stack;
+    if (isTag(rt.thrownVal, TAG_OBJ)) {
+        JSVal value = rt.getObjProp(asPtr<JSObject>(rt.thrownVal), rt.internProp("stack"));
+        if (isTag(value, TAG_STR)) stack = rt.toString(value);
+    }
+    rt.errTop = frame.prev;
+#ifdef _WIN32
+    std::string label = source.empty() ? "<eval>" : std::string(source);
+    report_windows_js_error(label.c_str(), stack.empty() ? message.c_str() : stack.c_str(), false);
+#endif
+    // Keep the console summary at two frames.
+    size_t first = stack.find('\n');
+    if (first != std::string::npos) {
+        size_t end = stack.find('\n', first + 1);
+        if (end != std::string::npos) end = stack.find('\n', end + 1);
+        message += " | " + stack.substr(first + 1, end - first - 1);
+    }
+    error = std::move(message);
+}
+
 bool JsEngine::eval(std::string_view code, std::string* out_result, std::string* out_error,
                     std::string_view script_url) {
     auto state = _impl->active;
@@ -21552,30 +21585,7 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
         rt.errTop = ef.prev;
         rt.currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
-        if (out_error) {
-            ErrFrame ef2;
-            rt.pushErrFrame(ef2);
-            if (setjmp(ef2.env) == 0) {
-                std::string msg = rt.toString(rt.thrownVal);
-                if (isTag(rt.thrownVal, TAG_OBJ)) {
-                    JSVal st = rt.getObjProp(asPtr<JSObject>(rt.thrownVal), rt.internProp("stack"));
-                    if (isTag(st, TAG_STR)) {
-                        std::string ss = rt.toString(st);
-                        size_t nl1 = ss.find('\n');
-                        if (nl1 != std::string::npos) {
-                            size_t nl3 = ss.find('\n', nl1 + 1);
-                            if (nl3 != std::string::npos) nl3 = ss.find('\n', nl3 + 1);
-                            msg += " | " + ss.substr(nl1 + 1, (nl3 == std::string::npos) ? std::string::npos : (nl3 - nl1 - 1));
-                        }
-                    }
-                }
-                *out_error = std::move(msg);
-                rt.errTop = ef2.prev;
-            } else {
-                rt.errTop = ef2.prev;
-                *out_error = "JavaScript error";
-            }
-        }
+        if (out_error) describe_eval_error(rt, script_url, *out_error);
         return false;
     }
 }
@@ -21627,30 +21637,7 @@ bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
     } else {
         rt.errTop = ef.prev;
         sync_dirty_webgl(b);
-        if (out_error) {
-            ErrFrame ef2;
-            rt.pushErrFrame(ef2);
-            if (setjmp(ef2.env) == 0) {
-                std::string msg = rt.toString(rt.thrownVal);
-                if (isTag(rt.thrownVal, TAG_OBJ)) {
-                    JSVal st = rt.getObjProp(asPtr<JSObject>(rt.thrownVal), rt.internProp("stack"));
-                    if (isTag(st, TAG_STR)) {
-                        std::string ss = rt.toString(st);
-                        size_t nl1 = ss.find('\n');
-                        if (nl1 != std::string::npos) {
-                            size_t nl3 = ss.find('\n', nl1 + 1);
-                            if (nl3 != std::string::npos) nl3 = ss.find('\n', nl3 + 1);
-                            msg += " | " + ss.substr(nl1 + 1, (nl3 == std::string::npos) ? std::string::npos : (nl3 - nl1 - 1));
-                        }
-                    }
-                }
-                *out_error = std::move(msg);
-                rt.errTop = ef2.prev;
-            } else {
-                rt.errTop = ef2.prev;
-                *out_error = "JavaScript error";
-            }
-        }
+        if (out_error) describe_eval_error(rt, resolved_url, *out_error);
         return false;
     }
 }
@@ -21920,30 +21907,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
         b->current_iframe_el = prev_iframe_el;
         b->current_iframe_id = prev_iframe_id;
         rt.errTop = ef.prev;
-        if (out_error) {
-            ErrFrame ef2;
-            rt.pushErrFrame(ef2);
-            if (setjmp(ef2.env) == 0) {
-                std::string msg = rt.toString(rt.thrownVal);
-                if (isTag(rt.thrownVal, TAG_OBJ)) {
-                    JSVal st = rt.getObjProp(asPtr<JSObject>(rt.thrownVal), rt.internProp("stack"));
-                    if (isTag(st, TAG_STR)) {
-                        std::string ss = rt.toString(st);
-                        size_t nl1 = ss.find('\n');
-                        if (nl1 != std::string::npos) {
-                            size_t nl3 = ss.find('\n', nl1 + 1);
-                            if (nl3 != std::string::npos) nl3 = ss.find('\n', nl3 + 1);
-                            msg += " | " + ss.substr(nl1 + 1, (nl3 == std::string::npos) ? std::string::npos : (nl3 - nl1 - 1));
-                        }
-                    }
-                }
-                *out_error = std::move(msg);
-                rt.errTop = ef2.prev;
-            } else {
-                rt.errTop = ef2.prev;
-                *out_error = "JavaScript error";
-            }
-        }
+        if (out_error) describe_eval_error(rt, base_url, *out_error);
         return false;
     }
 }

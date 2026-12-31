@@ -69,6 +69,26 @@ posix_cleanup = section(js, 'static bool hostHasOpenSSL()', 'JSRuntime::StrUtf16
 js = replace_once(js, posix_cleanup, 'void JSRuntime::safeCleanupTier1() {}\n\n')
 js = js.replace('localtime_r(&tt, &lt)', 'localtime_s(&lt, &tt) == 0')
 js = js[:js.index('// --- Built-in Verification Suite')]
+# Fatal throws have no outer error frame. Report before shutdown and exit(1).
+js = replace_once(js, '      fprintf(stderr, "Uncaught %s\\n", s.c_str());', r"""
+      fprintf(stderr, "Uncaught %s\n", s.c_str());
+      std::string stack = formatStack("Uncaught", s);
+      if (isTag(v, TAG_OBJ)) {
+        // Never invoke getters or proxy traps during fatal reporting.
+        JSObject* obj = asPtr<JSObject>(v);
+        if (!(obj->flags & (OBJ_DICT | OBJ_PROXY | OBJ_HAS_ACC))) {
+          u32 slot = shapes[obj->shapeId].propSlot.find(propStack);
+          if (slot != SmallU32Map::EMPTY && isTag(obj->slots[slot], TAG_STR))
+            stack = toString(obj->slots[slot]);
+        }
+      }
+      report_windows_js_error(s.c_str(), stack.c_str(), true);""")
+for reason in ('Uncaught exception', 'Uncaught [exception]'):
+    statement = f'fprintf(stderr, "{reason}\\n");'
+    js = replace_once(js, statement, statement + f'\n      report_windows_js_error("{reason}", "", true);')
+js = replace_once(js, '    exit(1);\n  }\n  void expect(int k)',
+                  '    report_windows_js_error("Parser error", msg, true);\n    exit(1);\n  }\n  void expect(int k)')
+
 # The existing --stats flag prints compilation details. Trace the first
 # completed native invocation as well so code generation and execution are
 # independently observable with BRWSR_JIT_STATS=1.

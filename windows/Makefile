@@ -12,7 +12,7 @@ OPENSSL ?= $(BUILD)/mingw64
 ANGLE ?= $(BUILD)/angle
 DIST := $(BUILD)/dist
 RUNTIME_DLLS := $(DIST)/av_libglesv2.dll $(DIST)/SDL2.dll $(DIST)/libssl-3-x64.dll $(DIST)/libcrypto-3-x64.dll
-HOST_CXXFLAGS := -O2 -std=c++20 -fno-exceptions -fno-rtti -MMD -MP \
+HOST_CXXFLAGS := -O2 -g1 -std=c++20 -fno-exceptions -fno-rtti -MMD -MP \
     -Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -I$(SDL)/include -I$(OPENSSL)/include \
     -DBRWSR_HAS_SDL2 -DSDL_MAIN_HANDLED -DBRWSR_HAS_OPENSSL
 # Desktop OpenGL for SDL, ANGLE (EGL/GLES) for canvas contexts.
@@ -21,17 +21,18 @@ $(TEST_OBJ): HOST_CXXFLAGS += -DBRWSR_HAS_RIVR_JS -DBRWSR_HAS_GL
 $(BUILD)/host/src/gfx/webgl.o $(TEST_OBJ): windows/Makefile
 
 WIN_OBJ := $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/platform/platform_linux.o \
-    $(BUILD)/host/windows/rivr_tls.o
+    $(BUILD)/host/windows/rivr_tls.o $(BUILD)/host/windows/crash_report.o
 -include $(BUILD)/host/windows/rivr_tls.d $(BUILD)/host/windows/crash_report.d
 WIN_LIBS := -static $(SDL)/lib/libSDL2.dll.a $(OPENSSL)/lib/libssl.dll.a \
     $(OPENSSL)/lib/libcrypto.dll.a -lws2_32 -lbcrypt -lopengl32
 .PHONY: windows windows-tests package
 windows: $(DIST)/brwsr.exe
 windows-tests: $(DIST)/test_brwsr.exe
-$(DIST)/brwsr.exe: $(MAIN_OBJ) $(BUILD)/host/windows/crash_report.o
+$(DIST)/brwsr.exe: $(MAIN_OBJ)
 $(DIST)/test_brwsr.exe: $(TEST_OBJ)
 $(DIST)/brwsr.exe $(DIST)/test_brwsr.exe: $(WIN_OBJ) $(BUILD)/librivr.a windows/Makefile | $(RUNTIME_DLLS)
-	$(CXX) -s -Wl,--stack,8388608,-Map,$@.map -o $@ $(filter %.o %.a,$^) $(WIN_LIBS)
+	$(CXX) -Wl,--wrap=exit,--stack,8388608,-Map,$@.map -o $@.debug $(filter %.o %.a,$^) $(WIN_LIBS)
+	$(OBJCOPY) --strip-all $@.debug $@
 
 $(DIST)/av_libglesv2.dll: $(ANGLE)/av_libglesv2.dll
 	mkdir -p $(DIST)

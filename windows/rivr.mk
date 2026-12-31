@@ -10,7 +10,7 @@ VM_SOURCES = jsjit.cc js_node_tier1.h vm_slab.h vm_regex_jit.h vm_jit.h
 # JS throws use setjmp across generated frames. Use MinGW’s non-SEH jump
 # path so longjmp does not ask the Windows unwinder to walk those frames.
 WINDOWS_JIT_EXTRA_FLAGS ?=
-JIT_FLAGS = -O2 $(WINDOWS_JIT_EXTRA_FLAGS) -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+JIT_FLAGS = -O2 -g1 $(WINDOWS_JIT_EXTRA_FLAGS) -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
             -DBRWSR_HAS_RIVR_JS -DRIVR_BACKEND_X86 -DRIVR_JS_WASM -DRIVR_NO_DLOPEN -D__USE_MINGW_SETJMP_NON_SEH \
             -I$(OUT)/generated -Iwindows/rivr -Irivr/examples/vm -Isrc \
             -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr -Irivr/comp
@@ -31,7 +31,7 @@ $(OUT)/generated/jit.cc: rivr/codegen/jit.cc windows/rivr/jit.patch
 	patch --fuzz=0 -o $@ $< < windows/rivr/jit.patch
 
 $(OUT)/jit.o: $(OUT)/generated/jit.cc
-	$(CXX) -O2 -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
+	$(CXX) -O2 -g1 -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics \
 	    -DRIVR_BACKEND_X86 -Irivr/comp/msvc -Irivr -Irivr/comp -MMD -MP -c $< -o $@
 
 -include $(OUT)/jit.d
@@ -51,7 +51,7 @@ $(OUT)/jit_dsp.o: src/media/jit_dsp.cc
 .PHONY: FORCE
 $(OUT)/rivr/librivr-host.a: FORCE
 	$(MAKE) -C rivr BUILD=$(abspath $(OUT)/rivr) CXX=$(CXX) AR=$(AR) \
-	    CXXFLAGS='-O2 -Icomp/msvc -D__USE_MINGW_SETJMP_NON_SEH' BACKENDS=x86 librivr-host
+	    CXXFLAGS='-O2 -g1 -Icomp/msvc -D__USE_MINGW_SETJMP_NON_SEH' BACKENDS=x86 librivr-host
 
 # Wasm needs the same MinGW allocation and stack adapters as embedded JS.
 $(OUT)/wasm/%.o: rivr/examples/vm/wasm/%.cc $(VM)/jsjit.cc windows/rivr.mk

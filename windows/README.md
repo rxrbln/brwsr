@@ -68,9 +68,18 @@ tests exercise both cases. The adapter also enables rivr's
 WebAssembly JIT. The Windows entry point initializes C++ thread cleanup
 before the browser or JIT starts worker threads.
 
-On an unhandled exception, the browser attempts to append the exception code,
-module name and offset to `%TEMP%\brwsr-crash.log`. Windows Error Reporting may
-also record the crash in Event Viewer under **Windows Logs → Application**.
+Windows appends diagnostics to `%TEMP%\brwsr-crash.log`. Each entry includes
+the UTC time, PE build timestamp, process ID and thread ID. Native exceptions
+and fatal runtime exits include a best-effort x64 stack with module offsets.
+JavaScript reports include the available script frames. The first 100
+nonfatal errors per process are recorded. A fatal report bypasses that limit.
+Stack damage and generated code without unwind metadata can truncate a trace.
+
+Keep `build/win/dist/brwsr.exe.debug` with the matching ZIP. For a frame such
+as `brwsr.exe+0x1450`, add the offset to the preferred image base shown by
+`x86_64-w64-mingw32-objdump -p brwsr.exe.debug`. For example, with a base of
+`0x140000000`, run `x86_64-w64-mingw32-addr2line -Cfi -e brwsr.exe.debug 0x140001450`.
+For caller return addresses, subtract one byte to locate the call site.
 
 Run `wine build/win/dist/test_brwsr.exe` to exercise the test suite.
 The suite exercises HTTP loopback, disk caching, CORS and history persistence.
