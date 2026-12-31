@@ -1100,6 +1100,55 @@ void test_script_cookies_stay_home() {
     CHECK(last.size() == 2 && !has(last[0], "evil") && !has(last[0], "fr=1") && has(last[1], "js=1") && has(last[1], "same=1"));
 }
 
+// The text of a style sheet belongs to its origin: others can apply it, but read it only with a CORS grant
+void test_style_text_needs_cors() {
+    std::string page_url, other_url;
+    TestServer srv([&](const std::string& req) {
+        const std::string css = "Content-Type: text/css\r\n";
+        if (req.compare(0, 10, "GET /page ") == 0) {
+            const std::string names[][2] = {{"own", "/own.css"}, {"foreign", other_url + "/foreign.css"}, {"granted", other_url + "/granted.css"},
+                                            {"moved", "/moved.css"}, {"private", other_url + "/private"}};
+            std::string links, shows;
+            for (const auto& n : names) {
+                links += "<link rel=stylesheet id=" + n[0] + " href='" + n[1] + "'>";
+                shows += "show('" + n[0] + "');";
+            }
+            return html(links + "<p id=a></p><p id=b></p><p id=c></p><p id=d></p><script>"
+                        "const show = id => { let t; try { t = [...document.getElementById(id).sheet.cssRules].map(r => r.cssText).join(); }"
+                        " catch (_) { t = ''; } console.log(id + ' ' + (t.includes('px') || t.includes('secret') ? 'readable' : 'closed')); };"
+                        "const w = id => getComputedStyle(document.getElementById(id)).width;"
+                        "onload = () => setTimeout(() => {" + shows + "console.log('widths ' + [w('a'), w('b'), w('c'), w('d')]);"
+                        "let d = 'none'; try { d = String(__brwsr_fetch_css_text('" + other_url + "/private')); } catch (_) {}"
+                        "console.log('direct ' + d); console.log('finished'); }, 200)</script>");
+        }
+        if (req.compare(0, 13, "GET /own.css ") == 0) return http_ok("@import '/imported.css'; #a { width: 11px }", css);
+        if (req.compare(0, 18, "GET /imported.css ") == 0) return http_ok("#b { width: 12px }", css);
+        if (req.compare(0, 17, "GET /foreign.css ") == 0) return http_ok("#c { width: 13px }", css);
+        if (req.compare(0, 17, "GET /granted.css ") == 0)
+            return http_ok("#d { width: 14px }", css + "Access-Control-Allow-Origin: " + page_url + "\r\n");
+        if (req.compare(0, 15, "GET /moved.css ") == 0)
+            return "HTTP/1.1 302 Found\r\nLocation: " + other_url + "/private\r\nContent-Length: 0\r\n\r\n";
+        if (req.compare(0, 13, "GET /private ") == 0) return http_ok("#secret { width: 1px }", css);
+        return html("", "Set-Cookie: login=1; Path=/\r\n");
+    });
+    page_url = srv.url("");
+    other_url = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(other_url + "/first") && b.navigate(page_url + "/page"));
+    const std::string got = console_until(b, "\nfinished\n");
+    CHECK(line_in(got, "own readable") && line_in(got, "granted readable") && line_in(got, "widths 11px,12px,13px,14px"));
+    CHECK(line_in(got, "foreign closed") && line_in(got, "private closed") && line_in(got, "moved closed") && line_in(got, "direct none"));
+    // Every request that may hand the text to a script names the page and carries no cookie
+    size_t asked = 0;
+    for (const auto& r : srv.requests("GET /granted.css ")) {
+        if (!has(r, "Origin: " + page_url + "\r\n")) continue;
+        ++asked;
+        CHECK(!has(r, "Cookie: "));
+    }
+    CHECK(asked == 1);
+}
+
 volatile std::sig_atomic_t g_sigpipes = 0;
 
 void test_no_sigpipe() {
@@ -1135,6 +1184,7 @@ void run_net_tests() {
     test_csp_browser_report_only_and_strict_dynamic();
     test_js_cookie_bridge();
     test_script_cookies_stay_home();
+    test_style_text_needs_cors();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

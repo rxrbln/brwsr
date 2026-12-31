@@ -7628,9 +7628,10 @@ void test_wave2_speedometer_reddit_spa_js() {
         </body></html>)HTML";
         CHECK(b.load_html(html, Url::parse("http://127.0.0.1:1/")));
         if (b.js_engine().available()) {
-            b.js_engine().set_module_fetcher([](std::string_view url, std::string& out) -> bool {
-                if (url == "http://127.0.0.1:1/app.css") {
-                    out = ".a { color: red; } @media (min-width: 1px) { .b { display: block; } }";
+            b.js_engine().set_http_fetcher([](const JsHttpRequest& req, JsHttpResponse& res) -> bool {
+                if (req.url == "http://127.0.0.1:1/app.css") {
+                    res.status = 200;
+                    res.body = ".a { color: red; } @media (min-width: 1px) { .b { display: block; } }";
                     return true;
                 }
                 return false;

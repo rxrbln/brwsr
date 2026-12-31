@@ -20024,7 +20024,10 @@ void init_dom_bindings(DomBridge* b) {
         if (!br || br->detached || argc < 1) return JS_NULL;
         std::string url = r->toString(a[0]);
         if (url.empty()) return JS_NULL;
-        if (br->module_fetcher && *br->module_fetcher) {
+        // The caller can read the text: over HTTP only the way with CORS checks, redirects included
+        const std::string scheme = Url::parse(url).scheme;
+        const bool http = scheme == "http" || scheme == "https";
+        if (!http && br->module_fetcher && *br->module_fetcher) {
             std::string code;
             const double t0 = vmNowMs();
             bool ok = (*br->module_fetcher)(url, code);
