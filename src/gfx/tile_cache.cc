@@ -6,6 +6,7 @@
 #include "abi/utf8.h"
 #include "core/memory_profile.h"
 #include "core/thread_pool.h"
+#include "gfx/display_index.h"
 #include "gfx/gl_tex_retire.h"
 #include "gfx/layer_ops.h"
 #include "gfx/shape_math.h"
@@ -615,20 +616,14 @@ void TileCache::prepare(const DisplayList& dl, FontEngine& fonts, int tile_w,
     }
     prewarm_glyphs_for_range(dl, fonts, min_y0_css, max_y1_css, s);
 
-    if (jobs.size() == 1) {
-        const auto& job = jobs[0];
-        SurfaceTile& slot = _tiles[job.slot_idx];
-        const float origin_y_css = static_cast<float>(job.tile_index * kTileHeight) / s;
-        SoftwareRenderer::render_band(dl, fonts, slot.rgba.data(), tile_w, job.tile_h, origin_y_css, s);
-        return;
-    }
-
-    global_thread_pool().parallel_for(jobs.size(), [&](size_t j) {
+    const DisplayIndex index(dl.cmds);
+    auto run = [&](size_t j) {
         const auto& job = jobs[j];
-        SurfaceTile& slot = _tiles[job.slot_idx];
-        const float origin_y_css = static_cast<float>(job.tile_index * kTileHeight) / s;
-        SoftwareRenderer::render_band(dl, fonts, slot.rgba.data(), tile_w, job.tile_h, origin_y_css, s);
-    });
+        SoftwareRenderer::render_area(dl, index, fonts, _tiles[job.slot_idx].rgba.data(), tile_w, {0, 0, tile_w, job.tile_h},
+                                      0.0f, static_cast<float>(-job.tile_index * kTileHeight), s);
+    };
+    if (jobs.size() == 1) run(0);
+    else global_thread_pool().parallel_for(jobs.size(), run);
 }
 
 bool TileCache::prerender_one_overscan(const DisplayList& dl, FontEngine& fonts, int tile_w,

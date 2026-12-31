@@ -87,14 +87,16 @@ inline void blend_px(uint8_t* dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t s
     dst[3] = static_cast<uint8_t>(a + div255_round(static_cast<uint32_t>(dst[3]) * inv));
 }
 
-inline void clear_rows(uint8_t* fb, int w, int y0, int y1, Color c) {
+inline void clear_area(uint8_t* fb, int w, const PixelRect& area, Color c) {
     const uint8_t r = (c.a == 255) ? c.r : div255_round(static_cast<uint32_t>(c.r) * c.a);
     const uint8_t g = (c.a == 255) ? c.g : div255_round(static_cast<uint32_t>(c.g) * c.a);
     const uint8_t b = (c.a == 255) ? c.b : div255_round(static_cast<uint32_t>(c.b) * c.a);
-    for (int y = y0; y < y1; ++y) {
-        fill_span_opaque(fb + static_cast<size_t>(y) * w * 4, w, r, g, b, c.a);
+    for (int y = area.y0; y < area.y1; ++y) {
+        fill_span_opaque(fb + (static_cast<size_t>(y) * w + area.x0) * 4, area.x1 - area.x0, r, g, b, c.a);
     }
 }
+
+inline void clear_rows(uint8_t* fb, int w, int y0, int y1, Color c) { clear_area(fb, w, {0, y0, w, y1}, c); }
 
 struct RClip {
     ClipShape shape = ClipShape::Rect;
@@ -1171,6 +1173,14 @@ void SoftwareRenderer::render_band(const DisplayList& dl, FontEngine& fonts,
     const float s = std::clamp(scale, 0.2f, 4.0f);
     clear_rows(dst_rgba, dst_w, 0, dst_h, dl.clear_color);
     render_cmds(dl.cmds, fonts, dst_rgba, dst_w, dst_h, -origin_y * s, {0, 0, dst_w, dst_h}, s, 0.0f);
+}
+
+void SoftwareRenderer::render_area(const DisplayList& dl, const DisplayIndex& index, FontEngine& fonts,
+                                   uint8_t* dst_rgba, int dst_w, const PixelRect& area,
+                                   float shift_x, float shift_y, float scale) {
+    if (!dst_rgba || area.empty()) return;
+    clear_area(dst_rgba, dst_w, area, dl.clear_color);
+    Interpreter(dl.cmds, index, fonts).run(dst_rgba, dst_w, area.y1, {area.x0, area.y0, area.x1, area.y1}, scale, shift_x, shift_y);
 }
 
 bool SoftwareRenderer::render_layer(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,

@@ -7,6 +7,7 @@
 #include "gfx/display_index.h"
 #include "gfx/display_list.h"
 #include "gfx/font.h"
+#include "gfx/path_raster.h"
 #include "gfx/tile_cache.h"
 
 #include <cstdint>
@@ -33,6 +34,10 @@ public:
     static void render_band(const DisplayList& dl, FontEngine& fonts,
                             uint8_t* dst_rgba, int dst_w, int dst_h, float origin_y,
                             float scale = 1.0f);
+    // Paints only the pixels in `area` of a `dst_w` wide buffer whose origin is at (-shift_x, -shift_y).
+    static void render_area(const DisplayList& dl, const DisplayIndex& index, FontEngine& fonts,
+                            uint8_t* dst_rgba, int dst_w, const PixelRect& area,
+                            float shift_x, float shift_y, float scale);
     // Draws the layer starting at command `push` with its filters, but without its opacity and blend
     // mode. The result covers `visible`, which is in command coordinates.
     static bool render_layer(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
