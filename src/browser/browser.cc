@@ -3036,6 +3036,12 @@ void Browser::collect_visible_images() {
                 if (sit->second.display == Display::None) return;
                 if (!sit->second.background_image.empty())
                     queue_img(sit->second.background_image, true);
+                if (sit->second.before_style && sit->second.before_style->display != Display::None &&
+                    !sit->second.before_style->background_image.empty())
+                    queue_img(sit->second.before_style->background_image, true);
+                if (sit->second.after_style && sit->second.after_style->display != Display::None &&
+                    !sit->second.after_style->background_image.empty())
+                    queue_img(sit->second.after_style->background_image, true);
             }
             if (node->tag == "img" || node->tag == "a-img") {
                 SrcsetPick pick;

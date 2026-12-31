@@ -3181,7 +3181,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             }
             std::string u = extract_css_url(val);
             if (!u.empty()) st.background_image = std::move(u);
-            int pos_idx = 0;
+            // Collect position tokens (supporting CSS Backgrounds L3 1/2/3/4-value syntax,
+            // e.g. `top 64px center/100%` or `center 70px`).
+            bool has_x = false, has_y = false;
+            int last_axis = 0; // 1 = X edge keyword, 2 = Y edge keyword (accepts following offset)
             bool next_is_size = false;
             for (auto t : split_css_tokens(val)) {
                 if (t == "/") { next_is_size = true; continue; }
@@ -3205,14 +3208,33 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 else if (ppart.find("url(") == std::string_view::npos && ppart.find("URL(") == std::string_view::npos &&
                          ppart.find("gradient(") == std::string_view::npos) {
                     Length pl;
-                    bool ok = false;
-                    if (ascii_ieq(ppart, "center")) { pl = Length::pct(50.0f); ok = true; }
-                    else if (ascii_ieq(ppart, "left") || ascii_ieq(ppart, "top")) { pl = Length::pct(0.0f); ok = true; }
-                    else if (ascii_ieq(ppart, "right") || ascii_ieq(ppart, "bottom")) { pl = Length::pct(100.0f); ok = true; }
-                    else ok = parse_length(ppart, pl, fp, root_font, vw, vh);
-                    if (ok) {
-                        if (pos_idx == 0) { st.bg_pos_x = pl; st.bg_pos_y = Length::pct(50.0f); ++pos_idx; }
-                        else if (pos_idx == 1) { st.bg_pos_y = pl; ++pos_idx; }
+                    if (ascii_ieq(ppart, "left")) {
+                        st.bg_pos_x = Length::pct(0.0f); has_x = true; last_axis = 1;
+                        if (!has_y) st.bg_pos_y = Length::pct(50.0f);
+                    } else if (ascii_ieq(ppart, "right")) {
+                        st.bg_pos_x = Length::pct(100.0f); has_x = true; last_axis = 1;
+                        if (!has_y) st.bg_pos_y = Length::pct(50.0f);
+                    } else if (ascii_ieq(ppart, "top")) {
+                        st.bg_pos_y = Length::pct(0.0f); has_y = true; last_axis = 2;
+                        if (!has_x) st.bg_pos_x = Length::pct(50.0f);
+                    } else if (ascii_ieq(ppart, "bottom")) {
+                        st.bg_pos_y = Length::pct(100.0f); has_y = true; last_axis = 2;
+                        if (!has_x) st.bg_pos_x = Length::pct(50.0f);
+                    } else if (ascii_ieq(ppart, "center")) {
+                        if (!has_x) { st.bg_pos_x = Length::pct(50.0f); has_x = true; if (!has_y) st.bg_pos_y = Length::pct(50.0f); }
+                        else if (!has_y) { st.bg_pos_y = Length::pct(50.0f); has_y = true; }
+                        last_axis = 0;
+                    } else if (parse_length(ppart, pl, fp, root_font, vw, vh)) {
+                        if (last_axis == 1) {
+                            st.bg_pos_x = pl; last_axis = 0;
+                        } else if (last_axis == 2) {
+                            st.bg_pos_y = pl; last_axis = 0;
+                        } else if (!has_x) {
+                            st.bg_pos_x = pl; has_x = true;
+                            if (!has_y) st.bg_pos_y = Length::pct(50.0f);
+                        } else if (!has_y) {
+                            st.bg_pos_y = pl; has_y = true;
+                        }
                     }
                 }
                 if (!spart.empty()) {

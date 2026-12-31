@@ -1372,6 +1372,67 @@ void test_transparent_iframe_canvas() {
     const_cast<Document*>(top.document())->on_node_destroyed = nullptr;
 }
 
+// Regression test for golem.de EULA gate rendering:
+// 1. display:table with background:#fff + box-shadow must not duplicate box-shadow onto its
+//    anonymous TableCell child (which previously darkened the white card to #b2b2b2).
+// 2. white-space:nowrap inline span after normal-flow text wraps cleanly at the preceding space
+//    instead of overflowing the container.
+// 3. ::after pseudo-element background-image with 3-value `top 20px center/100%` position/size
+//    is queued, decoded, and painted behind the card.
+void test_golem_eula_gate_rendering() {
+    Browser b(240, 200, true);
+    const char* html = R"HTML(<!DOCTYPE html><html><head><style>
+        html, body { margin: 0; padding: 0; background: #696969; }
+        #wrap { position: relative; z-index: 1; width: 240px; height: 200px; }
+        #wrap::after {
+            content: ''; position: absolute; top: 0; right: 0; bottom: 0; left: 0; z-index: -1;
+            background: no-repeat top 20px center/100% #696969 url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='240' height='180'><rect width='240' height='180' fill='%23228833'/></svg>");
+        }
+        .card {
+            display: table; margin: 30px auto 0; width: 160px; background: #ffffff;
+            border-radius: 12px; box-shadow: 0 0 8px 0 rgba(0, 0, 0, 0.3);
+        }
+        .col { width: 120px; padding: 8px; font-size: 14px; }
+        .nw { white-space: nowrap; }
+    </style></head><body>
+    <div id="wrap">
+        <div class="card">
+            <div class="col" id="col">see our link <span class="nw" id="nw">Cookies &amp; Tracking</span> end</div>
+        </div>
+    </div>
+    </body></html>)HTML";
+    b.load_html(html, Url{});
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    auto px = [&](int x, int y) { return sw.pixels() + (static_cast<size_t>(y) * sw.width() + x) * 4u; };
+
+    // 1. Inside .card (x=120, y=60..90 where there's no text, or bottom-right corner x=185, y=80):
+    //    MUST be pure white (255,255,255), NOT darkened to ~178 by duplicated box-shadow!
+    CHECK(near_px(px(185, 50), 255, 255, 255, 3, "table_card_white", 185, 50));
+
+    // 2. ::after background-image (green #228833) starts at y=20 (`top 20px center/100%`):
+    //    y=10 (above 20px offset) is dimgray #696969 (105,105,105); y=150 (outside card) is green #228833 (34,136,51).
+    CHECK(near_px(px(15, 10), 105, 105, 105, 3, "after_above_offset", 15, 10));
+    CHECK(near_px(px(15, 150), 34, 136, 51, 5, "after_bg_image", 15, 150));
+
+    // 3. Inline nowrap span inside #col (width 120px) wraps onto a second line instead of overflowing right:
+    const LayoutBox* col = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("col")) : nullptr;
+    CHECK(col != nullptr);
+    if (col) {
+        bool found_nw_wrapped = false;
+        float first_y = -1.0f;
+        for (const auto& run : col->inline_runs) {
+            if (first_y < 0.0f) first_y = run.rect.y;
+            if (run.text.find("Cookies") != std::string::npos) {
+                found_nw_wrapped = (run.rect.y > first_y + 2.0f) &&
+                                   (run.rect.x + run.rect.w <= col->content_box.x + col->content_box.w + 25.0f);
+            }
+        }
+        CHECK(found_nw_wrapped);
+    }
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -1391,6 +1452,7 @@ void run_gfx_tests() {
     test_css_svg_mask_icons();
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();
+    test_golem_eula_gate_rendering();
     test_huge_blur();
     test_layers();
     test_huge_filters();

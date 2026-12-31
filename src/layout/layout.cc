@@ -1120,6 +1120,7 @@ struct LayoutCtx {
             bool preserve_sp = false;
             bool allow_wrap = true;
             bool glued_to_prev = false; // true when no soft wrap opportunity precedes this token
+            bool can_break_before = false; // true when preceding normal-flow text left a soft wrap opportunity
         };
         std::vector<InlineTok> toks;
         toks.reserve(pieces.size() * 2);
@@ -1194,11 +1195,12 @@ struct LayoutCtx {
                 t.preserve_sp = preserve_sp;
                 t.allow_wrap = allow_wrap;
                 t.glued_to_prev = glued;
+                t.can_break_before = prev_text_open && prev_ends_soft_break && !glued && !is_single_sp;
                 toks.push_back(t);
 
                 prev_text_open = true;
-                prev_ends_soft_break = is_single_sp ||
-                    (allow_wrap && (word.back() == ' ' || word.back() == '-'));
+                prev_ends_soft_break = allow_wrap &&
+                    (is_single_sp || word.back() == ' ' || word.back() == '-');
             }
         }
 
@@ -1257,9 +1259,9 @@ struct LayoutCtx {
             }
 
             const float max_w = lines.back().avail;
-            if (tok.allow_wrap && cur_x > 0.0f && cur_x + cluster_w > max_w) {
+            if ((tok.allow_wrap || tok.can_break_before) && cur_x > 0.0f && cur_x + cluster_w > max_w) {
                 const auto& st0 = *pieces[tok.piece_idx].style;
-                if (cluster_end == ti + 1 && st0.word_break == WordBreak::BreakAll && !tok.is_single_sp) {
+                if (tok.allow_wrap && cluster_end == ti + 1 && st0.word_break == WordBreak::BreakAll && !tok.is_single_sp) {
                     // Break right at cur_x across UTF-8 codepoint boundaries
                 } else {
                     flush_line();
@@ -3631,13 +3633,33 @@ struct LayoutCtx {
                     va = style_of(cn).vertical_align;
                     cell = layout_element_fixed_w(cn, cw, explicit_rh > 0.0f ? explicit_rh : -1.0f, 0.0f, 0.0f);
                 } else {
-                    // CSS 2.1 §17.2.1 anonymous table-cell BFC wrapping non-cell children
+                    // CSS 2.1 §17.2.1 anonymous table-cell BFC wrapping non-cell children:
+                    // only inheritable properties propagate; reset non-inherited visual box properties
+                    // so box-shadow, opacity, transforms, gradients, borders, etc. are not painted twice.
                     cell = std::make_unique<LayoutBox>();
                     cell->node = box.node;
                     cell->style = box.style;
                     cell->style.display = Display::TableCell;
                     cell->style.background = Color::clear();
                     cell->style.background_image.clear();
+                    cell->style.bg_gradient = CssGradient{};
+                    cell->style.shadow = BoxShadow{};
+                    cell->style.outline_width = 0.0f;
+                    cell->style.opacity = 1.0f;
+                    cell->style.transforms.clear();
+                    cell->style.translate_x = cell->style.translate_y = Length::px(0.0f);
+                    cell->style.scale_x = cell->style.scale_y = 1.0f;
+                    cell->style.rotate_deg = 0.0f;
+                    cell->style.filters.reset();
+                    cell->style.backdrop_blur = 0.0f;
+                    cell->style.clip_path = ClipPath{};
+                    cell->style.set_border_radius_uniform(0.0f, false);
+                    cell->style.position = Position::Static;
+                    cell->style.z_index_auto = true;
+                    cell->style.z_index = 0;
+                    cell->style.overflow = cell->style.overflow_x = cell->style.overflow_y = Overflow::Visible;
+                    cell->style.padding = Edges{};
+                    cell->style.margin = Edges{};
                     cell->style.border_top = cell->style.border_right = cell->style.border_bottom = cell->style.border_left = 0.0f;
                     cell->border_box = {0.0f, 0.0f, cw, 0.0f};
                     cell->content_box = {0.0f, 0.0f, cw, 0.0f};
