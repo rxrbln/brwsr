@@ -12,7 +12,6 @@
 #include <cmath>
 #include <functional>
 #include <memory>
-#include <optional>
 #include <unordered_map>
 #ifndef BRWSR_KRNL
 #include <mutex>
@@ -1878,8 +1877,9 @@ bool has_matches(const Node* anchor, const HasBranch& br, size_t i, const MatchC
     }
 
     const bool any_descendant = compound && br.lead == Combinator::Descendant;
-    // Visits the elements in range one by one; no result when `visits` passes `limit`.
-    auto walk = [&](size_t& visits, size_t limit) -> std::optional<bool> {
+    enum class Walk : uint8_t { None, Found, Stopped };
+    // Visits the elements in range one by one; stops when `visits` passes `limit`.
+    auto walk = [&](size_t& visits, size_t limit) {
         std::vector<const Node*> work;
         auto push_children = [&](const Node* n) {
             for (size_t k = n->children.size(); k-- > 0;)
@@ -1888,27 +1888,27 @@ bool has_matches(const Node* anchor, const HasBranch& br, size_t i, const MatchC
         for (const Node* s = next; s; s = s->next_element_sibling(), ++visits) push_children(s);
         if (!from_siblings) push_children(top);
         while (!work.empty()) {
-            if (visits > limit) return std::nullopt;
+            if (visits > limit) return Walk::Stopped;
             const Node* n = work.back();
             work.pop_back();
             ++visits;
-            if (any_descendant ? match_rel(n) : match_full(n)) return true;
+            if (any_descendant ? match_rel(n) : match_full(n)) return Walk::Found;
             push_children(n);
         }
-        return false;
+        return Walk::None;
     };
     MatchMemo* memo = g_match_memo;
     size_t uncounted = 0;
-    if (!memo) return *walk(uncounted, SIZE_MAX);
+    if (!memo) return walk(uncounted, SIZE_MAX) == Walk::Found;
     size_t& visits = memo->has_visits[&sel];
     if (visits <= has_direct_visits)
-        if (const auto res = walk(visits, has_direct_visits)) return *res;
+        if (const Walk res = walk(visits, has_direct_visits); res != Walk::Stopped) return res == Walk::Found;
 
     // Siblings of a shadow host are in its own tree, not in the shadow tree
     const Node* base = from_siblings ? anchor : top;
     const TreeOrder* order = tree_order(*memo, base);
-    if (!order) return *walk(uncounted, SIZE_MAX);
-    auto [it, fresh] = memo->has_hits.try_emplace(MatchKey{order->root, &sel, outer});
+    if (!order) return walk(uncounted, SIZE_MAX) == Walk::Found;
+    auto [it, fresh] = memo->has_hits.emplace(MatchKey{order->root, &sel, outer}, std::vector<uint32_t>{});
     std::vector<uint32_t>& hits = it->second;
     if (fresh) {
         for (uint32_t k = 0; k < order->elems.size(); ++k)

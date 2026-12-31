@@ -1471,7 +1471,7 @@ bool is_paint_only_style_prop(std::string_view prop, std::string_view val) {
 JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes);
 
 void queue_mutation_record(DomBridge* br, const char* type, Node* target, std::string_view attr,
-                           const std::optional<std::string>& old_value,
+                           const std::string* old_value,
                            JSVal added = JS_NULL, JSVal removed = JS_NULL, JSVal prev = JS_NULL, JSVal next = JS_NULL) {
     JSRuntime* r = br->rt;
     JSVal fn = get_mo_callback(r, br);
@@ -1493,10 +1493,10 @@ bool attributes_observed(const DomBridge* br, const Node* n) {
 }
 
 void notify_attribute_changed(DomBridge* br, Node* n, std::string_view name,
-                              const std::optional<std::string>& old_v, const std::optional<std::string>& new_v) {
+                              const std::string* old_v, const std::string* new_v) {
     if (mo_matches_mutation(br, n, 1)) queue_mutation_record(br, "attributes", n, name, old_v);
-    notify_ce_attr_changed(br, br->rt, wrap_node(br, n), n, name, old_v.has_value(), old_v.value_or(std::string{}),
-                           new_v.has_value(), new_v.value_or(std::string{}));
+    notify_ce_attr_changed(br, br->rt, wrap_node(br, n), n, name, old_v != nullptr, old_v ? *old_v : std::string{},
+                           new_v != nullptr, new_v ? *new_v : std::string{});
 }
 
 void resize_webgl_canvas(DomBridge* br, Node* n) {
@@ -1513,18 +1513,19 @@ void resize_webgl_canvas(DomBridge* br, Node* n) {
     br->dirty_webgl_nodes.erase(n->id);
 }
 
-// Every script-visible attribute write goes through here; no value removes the attribute.
+// Every script-visible attribute write goes through here; a null value removes the attribute.
 // Writing the present value queues a record, but causes no style or layout work.
-void change_attribute(DomBridge* br, Node* n, std::string_view name, std::optional<std::string_view> value,
-                      bool affects_style = true, bool affects_layout = true) {
+void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::string_view* value,
+                     bool affects_style, bool affects_layout) {
     const std::string* cur = n->find_attr(name);
-    if (ascii_ieq(name, "nonce") && (cur || value)) br->crypto_nonces[n->id] = std::string(value.value_or(""));
+    if (ascii_ieq(name, "nonce") && (cur || value)) br->crypto_nonces[n->id] = value ? std::string(*value) : std::string{};
     if (!cur && !value) return;
     const bool changed = !cur || !value || *cur != *value;
     const bool observed = attributes_observed(br, n);
-    std::optional<std::string> old_v, new_v;
+    const bool had = cur != nullptr;
+    std::string old_v, new_v;
     if (observed && cur) old_v = *cur;
-    if (observed && value) new_v.emplace(*value);
+    if (observed && value) new_v = std::string(*value);
     // Assigning the same URL again starts a new load
     const bool reload = ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset");
     if (changed || reload) {
@@ -1533,15 +1534,24 @@ void change_attribute(DomBridge* br, Node* n, std::string_view name, std::option
         if (n->tag == "canvas" && (ascii_ieq(name, "width") || ascii_ieq(name, "height"))) resize_webgl_canvas(br, n);
         mark_dom_mutated(br->doc, n, affects_style, affects_layout);
     }
-    if (observed) notify_attribute_changed(br, n, name, old_v, new_v);
+    if (observed) notify_attribute_changed(br, n, name, had ? &old_v : nullptr, value ? &new_v : nullptr);
     notify_attr_slot_change(br, br->rt, n, name, changed);
+}
+
+void change_attribute(DomBridge* br, Node* n, std::string_view name, std::string_view value,
+                      bool affects_style = true, bool affects_layout = true) {
+    write_attribute(br, n, name, &value, affects_style, affects_layout);
+}
+
+void remove_attribute(DomBridge* br, Node* n, std::string_view name) {
+    write_attribute(br, n, name, nullptr, true, true);
 }
 
 void change_character_data(DomBridge* br, Node* n, std::string text) {
     std::string old = std::move(n->text);
     n->text = std::move(text);
     if (n->text != old) mark_dom_mutated(br->doc, n, old.empty() != n->text.empty(), true);
-    if (mo_matches_mutation(br, n, 4)) queue_mutation_record(br, "characterData", n, {}, old);
+    if (mo_matches_mutation(br, n, 4)) queue_mutation_record(br, "characterData", n, {}, &old);
 }
 
 std::vector<Node*> child_ptrs(const Node* n) {
@@ -1582,7 +1592,7 @@ public:
         if (!_on || !_any) return;
         if (_v[0] == JS_NULL) _v[0] = wrap_node_list(_br, {});
         if (_v[1] == JS_NULL) _v[1] = wrap_node_list(_br, {});
-        queue_mutation_record(_br, "childList", _target, {}, std::nullopt, _v[0], _v[1], _v[2], _v[3]);
+        queue_mutation_record(_br, "childList", _target, {}, nullptr, _v[0], _v[1], _v[2], _v[3]);
     }
 
 private:
@@ -1739,11 +1749,11 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
     std::string_view style = n->attr("style");
     auto commit = [&](const std::string& rebuilt, std::string_view old_val) {
         const bool observed = attributes_observed(b, n);
-        std::optional<std::string> old_style;
-        if (observed && n->has_attr("style")) old_style.emplace(n->attr("style"));
+        const bool had = n->has_attr("style");
+        const std::string old_style(observed ? n->attr("style") : std::string_view{});
         n->set_attr("style", rebuilt);
         mark_inline_style_dirty(b, n, prop, val, old_val);
-        if (observed) notify_attribute_changed(b, n, "style", old_style, rebuilt);
+        if (observed) notify_attribute_changed(b, n, "style", had ? &old_style : nullptr, &rebuilt);
     };
 
     if (style.empty()) {
@@ -2104,7 +2114,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!n) return JS_TRUE;
         if (n) {
             std::string attr = "data-" + camel_to_kebab(r->toString(a[1]));
-            change_attribute(br, n, attr, std::nullopt);
+            remove_attribute(br, n, attr);
         }
         return JS_TRUE;
     }, "deleteProperty"));
@@ -16870,9 +16880,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return (n && n->has_attr(ATTR)) ? JS_TRUE : JS_FALSE;                                      \
         },                                                                                             \
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {                                \
-            if (Node* n = unwrap_node(r, th); n && argc > 0)                                           \
-                change_attribute(get_bridge(r), n, ATTR,                                               \
-                                 isTruthy(a[0]) ? std::optional<std::string_view>("") : std::nullopt); \
+            Node* n = unwrap_node(r, th);                                                              \
+            if (!n || argc == 0) return JS_UNDEF;                                                      \
+            if (isTruthy(a[0])) change_attribute(get_bridge(r), n, ATTR, "");                          \
+            else remove_attribute(get_bridge(r), n, ATTR);                                             \
             return JS_UNDEF;                                                                           \
         })
 
@@ -17084,7 +17095,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (br && n0 && argc >= 1) {
             const uint32_t nid = n0->id;
             std::string k = r->toString(a[0]);
-            if (Node* n = find_node(br, nid)) change_attribute(br, n, k, std::nullopt);
+            if (Node* n = find_node(br, nid)) remove_attribute(br, n, k);
         }
         return JS_UNDEF;
     }, "removeAttribute"));
@@ -17114,8 +17125,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (!n) return JS_FALSE;
         bool present = n->has_attr(k);
         bool want = (argc >= 2 && a[1] != JS_UNDEF) ? isTruthy(a[1]) : !present;
-        if (want != present)
-            change_attribute(br, n, k, want ? std::optional<std::string_view>("") : std::nullopt);
+        if (want != present) {
+            if (want) change_attribute(br, n, k, "");
+            else remove_attribute(br, n, k);
+        }
         return want ? JS_TRUE : JS_FALSE;
     }, "toggleAttribute"));
 
