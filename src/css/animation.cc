@@ -1,0 +1,939 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "css/animation.h"
+
+#include "core/css_math.h"
+#include "css/style.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <iterator>
+#include <limits>
+#include <utility>
+
+namespace brwsr {
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kInfinity = std::numeric_limits<float>::infinity();
+
+// Items between `sep` outside of brackets
+std::vector<std::string_view> split_items(std::string_view s, char sep) {
+    std::vector<std::string_view> out;
+    int depth = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= s.size(); ++i) {
+        if (i < s.size()) {
+            depth += s[i] == '(' ? 1 : s[i] == ')' ? -1 : 0;
+            if (depth > 0 || !(s[i] == sep || (sep == ' ' && is_ascii_space(s[i])))) continue;
+        }
+        if (const auto item = trim_view(s.substr(start, i - start)); !item.empty() || sep == ',') out.push_back(item);
+        start = i + 1;
+    }
+    return out;
+}
+
+bool parse_iterations(std::string_view s, float& out) {
+    if (ascii_ieq(s, "infinite")) { out = kInfinity; return true; }
+    float v = 0.0f;
+    if (!parse_number(s, v) || v < 0.0f) return false;
+    out = v;
+    return true;
+}
+
+template <typename E, size_t N>
+bool parse_keyword(std::string_view s, const std::string_view (&names)[N], E& out) {
+    for (size_t i = 0; i < N; ++i) if (ascii_ieq(s, names[i])) { out = static_cast<E>(i); return true; }
+    return false;
+}
+
+constexpr std::string_view kDirections[] = {"normal", "reverse", "alternate", "alternate-reverse"};
+constexpr std::string_view kFills[] = {"none", "forwards", "backwards", "both"};
+
+bool parse_direction(std::string_view s, AnimationDirection& out) { return parse_keyword(s, kDirections, out); }
+
+bool parse_fill(std::string_view s, AnimationFill& out) { return parse_keyword(s, kFills, out); }
+
+bool parse_animation_name(std::string_view s, std::string& out) {
+    if (s.size() >= 2 && (s.front() == '"' || s.front() == '\'') && s.back() == s.front()) out = s.substr(1, s.size() - 2);
+    else if (s.empty() || is_ascii_digit(s.front()) || s.find_first_of("() ") != std::string_view::npos) return false;
+    else out = ascii_ieq(s, "none") ? std::string_view() : s;
+    return true;
+}
+
+std::string number_text(float v) {
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%g", static_cast<double>(v));
+    return buf;
+}
+
+std::string time_text(float v) { return number_text(v) + "s"; }
+
+template <typename T, typename F>
+std::string list_text(const std::vector<T>& list, std::string_view initial, F text) {
+    std::string out;
+    for (const T& item : list) out += (out.empty() ? "" : ", ") + std::string(text(item));
+    return out.empty() ? std::string(initial) : out;
+}
+
+// linear(): numbers with one or two places in percent
+bool parse_linear_points(const std::vector<std::string_view>& args, std::vector<std::pair<float, float>>& points) {
+    for (const std::string_view arg : args) {
+        float y = 0.0f;
+        std::vector<float> xs;
+        bool has_y = false;
+        for (const std::string_view part : split_items(arg, ' ')) {
+            CssNumber v;
+            if (!parse_css_number(part, v)) return false;
+            if (v.type == CssNumber::Type::Percent) xs.push_back(static_cast<float>(v.value * 0.01));
+            else if (v.type != CssNumber::Type::Number || std::exchange(has_y, true)) return false;
+            else y = static_cast<float>(v.value);
+        }
+        if (!has_y || xs.size() > 2) return false;
+        if (xs.empty()) xs.push_back(kInfinity); // not given
+        for (const float x : xs) points.emplace_back(x, y);
+    }
+    if (points.size() < 2) return false;
+    if (points.front().first == kInfinity) points.front().first = 0.0f;
+    if (points.back().first == kInfinity) points.back().first = std::max(1.0f, points.front().first);
+    float most = points.front().first;
+    for (auto& p : points) if (p.first != kInfinity) p.first = most = std::max(most, p.first);
+    for (size_t i = 1; i < points.size(); ++i) { // evenly between the given places
+        if (points[i].first != kInfinity) continue;
+        size_t end = i;
+        while (points[end].first == kInfinity) ++end;
+        const float from = points[i - 1].first, step = (points[end].first - from) / static_cast<float>(end - i + 1);
+        for (size_t k = i; k < end; ++k) points[k].first = from + step * static_cast<float>(k - i + 1);
+    }
+    return true;
+}
+
+} // namespace
+
+bool parse_timing_function(std::string_view s, TimingFunction& out) {
+    using Kind = TimingFunction::Kind;
+    TimingFunction f;
+    auto cubic = [&](float a, float b, float c, float d) { f.p[0] = a; f.p[1] = b; f.p[2] = c; f.p[3] = d; };
+    if (ascii_ieq(s, "ease")) {
+        // the initial value
+    } else if (ascii_ieq(s, "linear")) {
+        f.kind = Kind::Linear;
+    } else if (ascii_ieq(s, "ease-in")) {
+        cubic(0.42f, 0.0f, 1.0f, 1.0f);
+    } else if (ascii_ieq(s, "ease-out")) {
+        cubic(0.0f, 0.0f, 0.58f, 1.0f);
+    } else if (ascii_ieq(s, "ease-in-out")) {
+        cubic(0.42f, 0.0f, 0.58f, 1.0f);
+    } else if (ascii_ieq(s, "step-start") || ascii_ieq(s, "step-end")) {
+        f.kind = Kind::Steps;
+        f.jump_start = ascii_ieq(s, "step-start");
+        f.jump_end = !f.jump_start;
+    } else {
+        const size_t open = s.find('(');
+        if (open == std::string_view::npos || s.back() != ')') return false;
+        const std::string_view name = s.substr(0, open);
+        const auto args = split_items(s.substr(open + 1, s.size() - open - 2), ',');
+        if (ascii_ieq(name, "cubic-bezier")) {
+            if (args.size() != 4) return false;
+            for (size_t i = 0; i < 4; ++i) if (!parse_number(args[i], f.p[i])) return false;
+            if (f.p[0] < 0.0f || f.p[0] > 1.0f || f.p[2] < 0.0f || f.p[2] > 1.0f) return false;
+        } else if (ascii_ieq(name, "steps")) {
+            if (args.empty() || args.size() > 2 || !parse_int(args[0], f.steps)) return false;
+            f.kind = Kind::Steps;
+            if (args.size() == 2) {
+                const std::string_view j = args[1];
+                const bool both = ascii_ieq(j, "jump-both");
+                f.jump_start = both || ascii_ieq(j, "jump-start") || ascii_ieq(j, "start");
+                f.jump_end = both || ascii_ieq(j, "jump-end") || ascii_ieq(j, "end");
+                if (!f.jump_start && !f.jump_end && !ascii_ieq(j, "jump-none")) return false;
+            }
+            if (f.steps < (f.jump_start || f.jump_end ? 1 : 2)) return false;
+        } else if (ascii_ieq(name, "linear")) {
+            f.kind = Kind::Linear;
+            if (!parse_linear_points(args, f.points)) return false;
+        } else {
+            return false;
+        }
+    }
+    out = std::move(f);
+    return true;
+}
+
+std::string TimingFunction::str() const {
+    if (kind == Kind::Steps) {
+        const char* jump = jump_start ? (jump_end ? ", jump-both)" : ", start)") : jump_end ? ")" : ", jump-none)";
+        return "steps(" + std::to_string(steps) + jump;
+    }
+    if (kind == Kind::Linear) {
+        if (points.empty()) return "linear";
+        return "linear(" + list_text(points, "", [](const auto& pt) { return number_text(pt.second) + " " + number_text(pt.first * 100.0f) + "%"; }) + ")";
+    }
+    for (const char* name : {"ease", "ease-in", "ease-out", "ease-in-out"})
+        if (TimingFunction f; parse_timing_function(name, f) && f == *this) return name;
+    return "cubic-bezier(" + number_text(p[0]) + ", " + number_text(p[1]) + ", " + number_text(p[2]) + ", " + number_text(p[3]) + ")";
+}
+
+float TimingFunction::at(float t) const {
+    if (kind == Kind::Linear) {
+        if (points.empty()) return t;
+        size_t i = 1;
+        while (i + 1 < points.size() && points[i].first <= t) ++i;
+        const auto& [x0, y0] = points[i - 1];
+        const auto& [x1, y1] = points[i];
+        return x1 > x0 ? y0 + (y1 - y0) * (t - x0) / (x1 - x0) : y1;
+    }
+    if (kind == Kind::Steps) {
+        const int jumps = steps + (jump_start && jump_end ? 1 : !jump_start && !jump_end ? -1 : 0);
+        const int step = static_cast<int>(std::floor(t * static_cast<float>(steps))) + (jump_start ? 1 : 0);
+        return static_cast<float>(std::clamp(step, 0, jumps)) / static_cast<float>(jumps);
+    }
+    if (t <= 0.0f || t >= 1.0f) return t <= 0.0f ? 0.0f : 1.0f;
+    auto curve = [](float a, float b, float u) { const float v = 1.0f - u; return 3.0f * v * v * u * a + 3.0f * v * u * u * b + u * u * u; };
+    float lo = 0.0f, hi = 1.0f; // x grows with u
+    for (int i = 0; i < 24; ++i) {
+        const float mid = (lo + hi) * 0.5f;
+        (curve(p[0], p[2], mid) < t ? lo : hi) = mid;
+    }
+    return curve(p[1], p[3], (lo + hi) * 0.5f);
+}
+
+namespace {
+
+template <typename T, typename F>
+bool parse_list(const std::vector<std::string_view>& items, std::vector<T>& to, F parse) {
+    to.clear();
+    for (const std::string_view item : items) {
+        T v{};
+        if (item.empty() || !parse(item, v)) return false;
+        to.push_back(std::move(v));
+    }
+    return true;
+}
+
+bool parse_duration(std::string_view s, float& out) { return parse_seconds(s, out) && out >= 0.0f; }
+
+} // namespace
+
+bool parse_transition_property(TransitionStyle& t, PropId pid, std::string_view value) {
+    TransitionStyle n = t;
+    const auto items = split_items(value, ',');
+    bool ok = true;
+    switch (pid) {
+    case PropId::TransitionProperty: ok = parse_list(items, n.properties, [](std::string_view s, std::string& out) { out = ascii_lower(s); return true; }); break;
+    case PropId::TransitionDuration: ok = parse_list(items, n.durations, parse_duration); break;
+    case PropId::TransitionDelay: ok = parse_list(items, n.delays, parse_seconds); break;
+    case PropId::TransitionTimingFunction: ok = parse_list(items, n.timings, parse_timing_function); break;
+    default:
+        n = {};
+        for (const std::string_view item : items) {
+            float duration = 0.0f, delay = 0.0f, v = 0.0f;
+            int times = 0;
+            bool has_timing = false;
+            TimingFunction timing;
+            std::string property;
+            for (const std::string_view part : split_items(item, ' ')) {
+                if (times < 2 && parse_seconds(part, v)) (times++ ? delay : duration) = v;
+                else if (!has_timing && parse_timing_function(part, timing)) has_timing = true;
+                else if (ascii_ieq(part, "allow-discrete") || ascii_ieq(part, "normal")) continue;
+                else if (property.empty()) property = ascii_lower(part);
+                else return false;
+            }
+            if (item.empty() || duration < 0.0f) return false;
+            n.properties.push_back(property.empty() ? "all" : std::move(property));
+            n.durations.push_back(duration);
+            n.delays.push_back(delay);
+            n.timings.push_back(std::move(timing));
+        }
+        break;
+    }
+    if (ok) t = std::move(n);
+    return ok;
+}
+
+void copy_transition_property(TransitionStyle& to, const TransitionStyle& from, PropId pid) {
+    switch (pid) {
+    case PropId::TransitionProperty: to.properties = from.properties; break;
+    case PropId::TransitionDuration: to.durations = from.durations; break;
+    case PropId::TransitionDelay: to.delays = from.delays; break;
+    case PropId::TransitionTimingFunction: to.timings = from.timings; break;
+    default: to = from; break;
+    }
+}
+
+bool parse_animation_property(AnimationStyle& a, PropId pid, std::string_view value) {
+    AnimationStyle n = a;
+    const auto items = split_items(value, ',');
+    bool ok = true;
+    switch (pid) {
+    case PropId::AnimationName:
+        ok = parse_list(items, n.names, parse_animation_name);
+        break;
+    case PropId::AnimationDuration: ok = parse_list(items, n.durations, parse_duration); break;
+    case PropId::AnimationDelay: ok = parse_list(items, n.delays, parse_seconds); break;
+    case PropId::AnimationIterationCount: ok = parse_list(items, n.iterations, parse_iterations); break;
+    case PropId::AnimationDirection: ok = parse_list(items, n.directions, parse_direction); break;
+    case PropId::AnimationFillMode: ok = parse_list(items, n.fills, parse_fill); break;
+    case PropId::AnimationTimingFunction: ok = parse_list(items, n.timings, parse_timing_function); break;
+    case PropId::AnimationPlayState: {
+        n.paused.clear();
+        for (const std::string_view item : items) {
+            if (!ascii_ieq(item, "paused") && !ascii_ieq(item, "running")) return false;
+            n.paused.push_back(ascii_ieq(item, "paused"));
+        }
+        break;
+    }
+    default: {
+        n = {};
+        for (const std::string_view item : items) {
+            float duration = 0.0f, delay = 0.0f, iterations = 1.0f, v = 0.0f;
+            AnimationDirection direction = AnimationDirection::Normal;
+            AnimationFill fill = AnimationFill::None;
+            TimingFunction timing;
+            std::string name;
+            enum : unsigned { Duration = 1, Delay = 2, Timing = 4, Iterations = 8, Direction = 16, Fill = 32, State = 64, Name = 128 };
+            unsigned seen = 0;
+            bool paused = false;
+            auto first = [&](unsigned what, bool matches) {
+                if ((seen & what) || !matches) return false;
+                seen |= what;
+                return true;
+            };
+            for (const std::string_view part : split_items(item, ' ')) {
+                const bool time = parse_seconds(part, v);
+                if (first(Duration, time)) duration = v;
+                else if (first(Delay, time)) delay = v;
+                else if (!(seen & Timing) && first(Timing, parse_timing_function(part, timing))) {}
+                else if (!(seen & Iterations) && first(Iterations, parse_iterations(part, iterations))) {}
+                else if (!(seen & Direction) && first(Direction, parse_direction(part, direction))) {}
+                else if (!(seen & Fill) && first(Fill, parse_fill(part, fill))) {}
+                else if (first(State, ascii_ieq(part, "running") || ascii_ieq(part, "paused"))) paused = ascii_ieq(part, "paused");
+                else if (!(seen & Name) && first(Name, parse_animation_name(part, name))) {}
+                else return false;
+            }
+            if (!seen || duration < 0.0f) return false;
+            n.names.push_back(std::move(name));
+            n.durations.push_back(duration);
+            n.delays.push_back(delay);
+            n.iterations.push_back(iterations);
+            n.directions.push_back(direction);
+            n.fills.push_back(fill);
+            n.paused.push_back(paused);
+            n.timings.push_back(std::move(timing));
+        }
+        break;
+    }
+    }
+    if (ok) a = std::move(n);
+    return ok;
+}
+
+void copy_animation_property(AnimationStyle& to, const AnimationStyle& from, PropId pid) {
+    switch (pid) {
+    case PropId::AnimationName: to.names = from.names; break;
+    case PropId::AnimationDuration: to.durations = from.durations; break;
+    case PropId::AnimationDelay: to.delays = from.delays; break;
+    case PropId::AnimationIterationCount: to.iterations = from.iterations; break;
+    case PropId::AnimationDirection: to.directions = from.directions; break;
+    case PropId::AnimationFillMode: to.fills = from.fills; break;
+    case PropId::AnimationPlayState: to.paused = from.paused; break;
+    case PropId::AnimationTimingFunction: to.timings = from.timings; break;
+    default: to = from; break;
+    }
+}
+
+bool animation_property_text(const ComputedStyle& st, PropId pid, std::string& out) {
+    static const AnimationStyle no_animation;
+    static const TransitionStyle no_transition;
+    const AnimationStyle& a = st.animation.p ? *st.animation.p : no_animation;
+    const TransitionStyle& t = st.transition.p ? *st.transition.p : no_transition;
+    auto name = [](const std::string& s) { return s.empty() ? std::string("none") : s; };
+    auto count = [](float v) { return std::isinf(v) ? std::string("infinite") : number_text(v); };
+    auto word = [](const auto& names) { return [&names](auto v) { return names[static_cast<size_t>(v)]; }; };
+    auto state = [](bool paused) { return paused ? "paused" : "running"; };
+    auto easing = [](const TimingFunction& f) { return f.str(); };
+    switch (pid) {
+    case PropId::AnimationName: out = list_text(a.names, "none", name); break;
+    case PropId::AnimationDuration: out = list_text(a.durations, "0s", time_text); break;
+    case PropId::AnimationDelay: out = list_text(a.delays, "0s", time_text); break;
+    case PropId::AnimationIterationCount: out = list_text(a.iterations, "1", count); break;
+    case PropId::AnimationDirection: out = list_text(a.directions, "normal", word(kDirections)); break;
+    case PropId::AnimationFillMode: out = list_text(a.fills, "none", word(kFills)); break;
+    case PropId::AnimationPlayState: out.clear(); for (const bool v : a.paused) out += (out.empty() ? "" : ", ") + std::string(state(v)); if (out.empty()) out = "running"; break;
+    case PropId::AnimationTimingFunction: out = list_text(a.timings, "ease", easing); break;
+    case PropId::TransitionProperty: out = list_text(t.properties, "all", [](const std::string& s) { return s; }); break;
+    case PropId::TransitionDuration: out = list_text(t.durations, "0s", time_text); break;
+    case PropId::TransitionDelay: out = list_text(t.delays, "0s", time_text); break;
+    case PropId::TransitionTimingFunction: out = list_text(t.timings, "ease", easing); break;
+    case PropId::Animation:
+        out.clear();
+        for (size_t i = 0; i < a.names.size(); ++i) {
+            out += (i ? ", " : "") + time_text(AnimationStyle::at(a.durations, i, 0.0f)) + " " + AnimationStyle::at(a.timings, i, TimingFunction{}).str() + " " +
+                   time_text(AnimationStyle::at(a.delays, i, 0.0f)) + " " + count(AnimationStyle::at(a.iterations, i, 1.0f)) + " ";
+            for (const std::string_view w : {word(kDirections)(AnimationStyle::at(a.directions, i, AnimationDirection::Normal)),
+                                             word(kFills)(AnimationStyle::at(a.fills, i, AnimationFill::None))}) out += std::string(w) + " ";
+            out += std::string(state(AnimationStyle::at(a.paused, i, false))) + " " + name(a.names[i]);
+        }
+        if (out.empty()) out = "none";
+        break;
+    case PropId::Transition:
+        out.clear();
+        for (size_t i = 0; i < t.properties.size(); ++i)
+            out += (i ? ", " : "") + t.properties[i] + " " + time_text(AnimationStyle::at(t.durations, i, 0.0f)) + " " +
+                   AnimationStyle::at(t.timings, i, TimingFunction{}).str() + " " + time_text(AnimationStyle::at(t.delays, i, 0.0f));
+        if (out.empty()) out = "all 0s ease 0s";
+        break;
+    default: return false;
+    }
+    return true;
+}
+
+AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local) {
+    AnimationMoment m;
+    m.elapsed = std::max(0.0, local);
+    const double duration = AnimationStyle::at(a.durations, index, 0.0f), iterations = AnimationStyle::at(a.iterations, index, 1.0f);
+    const AnimationFill fill = AnimationStyle::at(a.fills, index, AnimationFill::None);
+    const double end = duration > 0.0 && iterations > 0.0 ? duration * iterations : 0.0;
+    double overall = 0.0;
+    if (local < 0.0) {
+        m.in_effect = fill == AnimationFill::Backwards || fill == AnimationFill::Both;
+    } else if (local < end) {
+        m.phase = AnimationMoment::Phase::Active;
+        m.in_effect = true;
+        overall = local / duration;
+    } else {
+        m.phase = AnimationMoment::Phase::After;
+        m.in_effect = fill == AnimationFill::Forwards || fill == AnimationFill::Both;
+        overall = iterations;
+    }
+    double iteration = std::floor(overall), progress = overall - iteration;
+    if (std::isinf(overall)) {
+        iteration = 0.0;
+        progress = 1.0;
+    } else if (m.phase == AnimationMoment::Phase::After && progress == 0.0 && iteration > 0.0) {
+        iteration -= 1.0;
+        progress = 1.0;
+    }
+    const AnimationDirection d = AnimationStyle::at(a.directions, index, AnimationDirection::Normal);
+    const bool odd = std::fmod(iteration, 2.0) >= 1.0;
+    if (d == AnimationDirection::Reverse || (d == AnimationDirection::Alternate && odd) || (d == AnimationDirection::AlternateReverse && !odd)) progress = 1.0 - progress;
+    m.progress = static_cast<float>(progress);
+    m.iteration = static_cast<float>(iteration);
+    return m;
+}
+
+namespace {
+
+using S = ComputedStyle;
+
+struct MixContext {
+    float font = 16.0f, root = 16.0f, vw = 0.0f, vh = 0.0f;
+    bool* discrete = nullptr; // set where two values have none between them
+
+    bool jump() const { if (discrete) *discrete = true; return true; }
+};
+
+// What cannot be mixed changes in the middle
+template <typename T>
+T mix(const T& a, const T& b, float t, const MixContext& c) { return a == b || (c.jump() && t < 0.5f) ? a : b; }
+
+float mix(const float& a, const float& b, float t, const MixContext&) { return a + (b - a) * t; }
+
+int mix(const int& a, const int& b, float t, const MixContext&) { return static_cast<int>(std::lround(static_cast<float>(a) + static_cast<float>(b - a) * t)); }
+
+Color mix(const Color& a, const Color& b, float t, const MixContext&) {
+    auto byte = [](float v) { return static_cast<uint8_t>(std::clamp(std::lround(v), 0l, 255l)); };
+    const float from = a.a, to = b.a, alpha = from + (to - from) * t;
+    if (alpha <= 0.0f) return Color::clear();
+    auto channel = [&](uint8_t x, uint8_t y) { return byte((x * from * (1.0f - t) + y * to * t) / alpha); }; // premultiplied
+    return {channel(a.r, b.r), channel(a.g, b.g), channel(a.b, b.b), byte(alpha)};
+}
+
+Length mix(const Length& a, const Length& b, float t, const MixContext& c) {
+    auto parts = [&](const Length& l, float& pct, float& px) {
+        if (l.is_auto() || l.is_intrinsic() || l.unit == Length::Unit::Fr || l.math) return false;
+        pct = l.unit == Length::Unit::Percent ? l.value : l.unit == Length::Unit::Calc ? l.calc_pct : 0.0f;
+        px = l.unit == Length::Unit::Percent ? 0.0f : l.unit == Length::Unit::Calc ? l.value : l.resolve(0.0f, c.font, c.root, c.vw, c.vh);
+        return true;
+    };
+    float pct0 = 0.0f, px0 = 0.0f, pct1 = 0.0f, px1 = 0.0f;
+    if (!parts(a, pct0, px0) || !parts(b, pct1, px1)) return a == b || (c.jump() && t < 0.5f) ? a : b;
+    const float pct = pct0 + (pct1 - pct0) * t, px = px0 + (px1 - px0) * t;
+    return pct == 0.0f ? Length::px(px) : px == 0.0f ? Length::pct(pct) : Length::calc(pct, px);
+}
+
+std::vector<BoxShadow> mix(const std::vector<BoxShadow>& a, const std::vector<BoxShadow>& b, float t, const MixContext& c) {
+    std::vector<BoxShadow> out(std::max(a.size(), b.size()));
+    for (size_t i = 0; i < out.size(); ++i) {
+        // The shorter list is filled up with transparent shadows
+        BoxShadow x = i < a.size() ? a[i] : BoxShadow{}, y = i < b.size() ? b[i] : BoxShadow{};
+        if (i >= a.size()) x.inset = y.inset;
+        if (i >= b.size()) y.inset = x.inset;
+        if (x.inset != y.inset) return c.jump() && t < 0.5f ? a : b;
+        for (float BoxShadow::*m : {&BoxShadow::offset_x, &BoxShadow::offset_y, &BoxShadow::blur, &BoxShadow::spread}) out[i].*m = mix(x.*m, y.*m, t, c);
+        out[i].blur = std::max(0.0f, out[i].blur);
+        out[i].color = mix(x.color, y.color, t, c);
+        out[i].inset = x.inset;
+    }
+    return out;
+}
+
+TransformOp identity_of(const TransformOp& op) {
+    TransformOp id;
+    id.kind = op.kind;
+    if (op.kind == TransformOp::Kind::Scale) id.v[0] = id.v[1] = 1.0f;
+    else if (op.kind == TransformOp::Kind::Rotate || op.kind == TransformOp::Kind::Skew) id.v[0] = id.v[1] = 0.0f;
+    return id;
+}
+
+// The parts of a matrix that are mixed each on its own (CSS Transforms 1, 12.1)
+struct Unmatrix {
+    float tx, ty, sx, sy, angle, m[4];
+
+    explicit Unmatrix(const float v[6]) : tx(v[4]), ty(v[5]) {
+        float a = v[0], b = v[1], c = v[2], d = v[3];
+        sx = std::hypot(a, b);
+        sy = std::hypot(c, d);
+        if (a * d - b * c < 0.0f) (a < d ? sx : sy) *= -1.0f;
+        if (sx != 0.0f) { a /= sx; b /= sx; }
+        if (sy != 0.0f) { c /= sy; d /= sy; }
+        angle = std::atan2(b, a);
+        // Turned back by the angle
+        const float sn = std::sin(angle), cs = std::cos(angle);
+        m[0] = cs * a + sn * b;
+        m[1] = cs * b - sn * a;
+        m[2] = cs * c + sn * d;
+        m[3] = cs * d - sn * c;
+    }
+};
+
+TransformOp mix_matrix(const float a[6], const float b[6], float t, const MixContext& c) {
+    Unmatrix from(a), to(b);
+    if ((from.sx < 0.0f && to.sy < 0.0f) || (from.sy < 0.0f && to.sx < 0.0f)) { // half a turn instead of flipping both axes
+        from.sx = -from.sx;
+        from.sy = -from.sy;
+        from.angle += from.angle < 0.0f ? kPi : -kPi;
+    }
+    if (std::fabs(from.angle - to.angle) > kPi) (from.angle > to.angle ? from.angle : to.angle) -= 2.0f * kPi;
+    float m[4];
+    for (int i = 0; i < 4; ++i) m[i] = mix(from.m[i], to.m[i], t, c);
+    const float angle = mix(from.angle, to.angle, t, c), sn = std::sin(angle), cs = std::cos(angle);
+    const float sx = mix(from.sx, to.sx, t, c), sy = mix(from.sy, to.sy, t, c);
+    TransformOp op;
+    op.kind = TransformOp::Kind::Matrix;
+    op.v[0] = (cs * m[0] - sn * m[1]) * sx;
+    op.v[1] = (sn * m[0] + cs * m[1]) * sx;
+    op.v[2] = (cs * m[2] - sn * m[3]) * sy;
+    op.v[3] = (sn * m[2] + cs * m[3]) * sy;
+    op.v[4] = mix(from.tx, to.tx, t, c);
+    op.v[5] = mix(from.ty, to.ty, t, c);
+    return op;
+}
+
+std::vector<TransformOp> mix(const std::vector<TransformOp>& a, const std::vector<TransformOp>& b, float t, const MixContext& c) {
+    const size_t n = std::max(a.size(), b.size());
+    std::vector<TransformOp> out;
+    size_t i = 0;
+    for (; i < n; ++i) {
+        const TransformOp from = i < a.size() ? a[i] : identity_of(b[i]), to = i < b.size() ? b[i] : identity_of(a[i]);
+        if (from.kind != to.kind) break;
+        if (from.kind == TransformOp::Kind::Matrix) {
+            out.push_back(mix_matrix(from.v, to.v, t, c));
+            continue;
+        }
+        TransformOp op = from;
+        op.tx = mix(from.tx, to.tx, t, c);
+        op.ty = mix(from.ty, to.ty, t, c);
+        for (int k = 0; k < 2; ++k) op.v[k] = mix(from.v[k], to.v[k], t, c);
+        out.push_back(op);
+    }
+    if (i == n) return out;
+    // From the first difference on as one matrix; percentages have no box here
+    auto rest = [&](const std::vector<TransformOp>& ops, float m[6]) {
+        ComputedStyle st;
+        st.font_size = c.font;
+        st.transforms.assign(ops.begin() + static_cast<ptrdiff_t>(std::min(i, ops.size())), ops.end());
+        st.compute_transform_matrix(0.0f, 0.0f, 0.0f, 0.0f, m);
+    };
+    float from[6], to[6];
+    rest(a, from);
+    rest(b, to);
+    out.push_back(mix_matrix(from, to, t, c));
+    return out;
+}
+
+std::shared_ptr<const FilterList> mix(const std::shared_ptr<const FilterList>& a, const std::shared_ptr<const FilterList>& b, float t, const MixContext& c) {
+    static const FilterList none;
+    const FilterList &x = a ? *a : none, &y = b ? *b : none;
+    auto identity = [](FilterOp op) {
+        using K = FilterOp::Kind;
+        op.amount = op.kind == K::Brightness || op.kind == K::Contrast || op.kind == K::Opacity || op.kind == K::Saturate ? 1.0f : 0.0f;
+        op.dx = op.dy = 0.0f;
+        op.color.a = 0;
+        return op;
+    };
+    FilterList out;
+    for (size_t i = 0; i < std::max(x.size(), y.size()); ++i) {
+        const FilterOp from = i < x.size() ? x[i] : identity(y[i]), to = i < y.size() ? y[i] : identity(x[i]);
+        if (from.kind != to.kind || from.current_color != to.current_color) return c.jump() && t < 0.5f ? a : b;
+        FilterOp op = from;
+        for (float FilterOp::*m : {&FilterOp::amount, &FilterOp::dx, &FilterOp::dy}) op.*m = mix(from.*m, to.*m, t, c);
+        op.color = mix(from.color, to.color, t, c);
+        out.push_back(op);
+    }
+    return out.empty() ? nullptr : std::make_shared<const FilterList>(std::move(out));
+}
+
+FillStyleRef mix(const FillStyleRef& a, const FillStyleRef& b, float t, const MixContext& c) {
+    if (!a.p || !b.p) return c.jump() && t < 0.5f ? a : b;
+    const FillStyle &x = *a.p, &y = *b.p;
+    FillStyle out = t < 0.5f ? x : y;
+    if (x.images.size() != y.images.size()) c.jump();
+    for (size_t i = 0; i < out.images.size() && x.images.size() == y.images.size(); ++i) {
+        const CssGradient &g = x.images[i].gradient, &h = y.images[i].gradient;
+        if (x.images[i].url != y.images[i].url || g.type != h.type || g.repeating != h.repeating || g.stops.size() != h.stops.size() ||
+            g.circle != h.circle || g.extent != h.extent || g.corner_x != h.corner_x || g.corner_y != h.corner_y || g.space != h.space || g.hue != h.hue ||
+            !std::equal(g.stops.begin(), g.stops.end(), h.stops.begin(), [](const auto& p, const auto& q) { return p.hint == q.hint && p.at.is_auto() == q.at.is_auto(); })) {
+            c.jump();
+            continue;
+        }
+        CssGradient& to = out.images[i].gradient;
+        to.angle_deg = mix(g.angle_deg, h.angle_deg, t, c);
+        for (Length CssGradient::*m : {&CssGradient::center_x, &CssGradient::center_y, &CssGradient::rx, &CssGradient::ry}) to.*m = mix(g.*m, h.*m, t, c);
+        for (size_t k = 0; k < g.stops.size(); ++k) {
+            to.stops[k].color = mix(g.stops[k].color, h.stops[k].color, t, c);
+            to.stops[k].at = mix(g.stops[k].at, h.stops[k].at, t, c);
+        }
+    }
+    const size_t n = std::max<size_t>(1, out.images.size());
+    for (std::vector<Length> FillStyle::*m : {&FillStyle::pos_x, &FillStyle::pos_y}) {
+        if (x.*m == y.*m) continue;
+        (out.*m).resize(n);
+        for (size_t i = 0; i < n; ++i) (out.*m)[i] = mix(FillStyle::at(x.*m, i, Length::pct(0.0f)), FillStyle::at(y.*m, i, Length::pct(0.0f)), t, c);
+    }
+    for (size_t i = 0; i < out.sizes.size() && x.sizes != y.sizes; ++i) {
+        const FillSize p = FillStyle::at(x.sizes, i, FillSize{}), q = FillStyle::at(y.sizes, i, FillSize{});
+        if (p.kind != q.kind) continue;
+        out.sizes[i].w = mix(p.w, q.w, t, c);
+        out.sizes[i].h = mix(p.h, q.h, t, c);
+    }
+    return {std::make_shared<const FillStyle>(std::move(out))};
+}
+
+template <auto... M>
+void mix_members(S& out, const S& a, const S& b, float t, const MixContext& c) {
+    if (t == 0.0f || t == 1.0f) ((out.*M = (t == 0.0f ? a : b).*M), ...);
+    else ((out.*M = mix(a.*M, b.*M, t, c)), ...);
+}
+
+template <auto... M>
+bool same_members(const S& a, const S& b) { return ((a.*M == b.*M) && ...); }
+
+// Easing may leave the range
+void mix_opacity(S& out, const S& a, const S& b, float t, const MixContext& c) { out.opacity = std::clamp(mix(a.opacity, b.opacity, t, c), 0.0f, 1.0f); }
+
+void mix_line_height(S& out, const S& a, const S& b, float t, const MixContext& c) {
+    if ((a.line_height_px < 0.0f) != (b.line_height_px < 0.0f)) {
+        const S& s = c.jump() && t < 0.5f ? a : b;
+        out.line_height = s.line_height;
+        out.line_height_px = s.line_height_px;
+        return;
+    }
+    out.line_height = mix(a.line_height, b.line_height, t, c);
+    out.line_height_px = a.line_height_px < 0.0f ? -1.0f : mix(a.line_height_px, b.line_height_px, t, c);
+}
+
+// Visible as long as one of both is
+void mix_visibility(S& out, const S& a, const S& b, float t, const MixContext&) {
+    out.visible = (t < 1.0f && a.visible) || (t > 0.0f && b.visible);
+}
+
+void mix_clip_path(S& out, const S& a, const S& b, float t, const MixContext& c) {
+    const ClipPath &p = a.clip_path, &q = b.clip_path;
+    ClipPath to = t < 0.5f ? p : q;
+    if (p.kind != q.kind || p.points.size() != q.points.size()) {
+        c.jump();
+    } else if (t != 0.0f && t != 1.0f) {
+        for (Length ClipPath::*m : {&ClipPath::inset_t, &ClipPath::inset_r, &ClipPath::inset_b, &ClipPath::inset_l, &ClipPath::inset_radius,
+                                    &ClipPath::rx, &ClipPath::ry, &ClipPath::cx, &ClipPath::cy}) to.*m = mix(p.*m, q.*m, t, c);
+        for (size_t i = 0; i < to.points.size(); ++i)
+            to.points[i] = {mix(p.points[i].first, q.points[i].first, t, c), mix(p.points[i].second, q.points[i].second, t, c)};
+    }
+    out.clip_path = std::move(to);
+}
+
+struct FieldOps {
+    const char* name; // the property, or one of several, as events tell it
+    void (*mix)(S&, const S&, const S&, float, const MixContext&);
+    bool (*same)(const S&, const S&);
+};
+
+template <auto... M>
+constexpr FieldOps field(const char* name) { return {name, mix_members<M...>, same_members<M...>}; }
+
+template <auto Box, auto Side>
+constexpr FieldOps edge(const char* name) {
+    return {name, [](S& out, const S& a, const S& b, float t, const MixContext& c) { (out.*Box).*Side = t == 0.0f ? (a.*Box).*Side : t == 1.0f ? (b.*Box).*Side : mix((a.*Box).*Side, (b.*Box).*Side, t, c); },
+            [](const S& a, const S& b) { return (a.*Box).*Side == (b.*Box).*Side; }};
+}
+
+// Properties that only make sense together share a field
+enum Field : uint8_t {
+    kOpacity, kBackgroundColor, kBackgroundImage, kColor, kTransform, kTranslate, kRotate, kScale, kTransformOrigin, kClipPath, kFilter, kBackdrop, kMask,
+    kShadow, kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor, kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth,
+    kBorderLeftWidth, kRadius, kOutline, kOutlineWidth, kOutlineOffset, kWidth, kHeight, kMinWidth, kMaxWidth, kMinHeight, kMaxHeight, kTop, kRight, kBottom, kLeft,
+    kMarginTop, kMarginRight, kMarginBottom, kMarginLeft, kPaddingTop, kPaddingRight, kPaddingBottom, kPaddingLeft,
+    kVisibility, kLetterSpacing, kTextIndent, kFontSize, kLineHeight, kFontWeight, kZIndex, kFill, kFlexGrow, kFlexShrink,
+    kFlexBasis, kRowGap, kColGap, kPointerEvents, kFields
+};
+static_assert(kFields <= 64);
+
+constexpr FieldOps kOps[] = {
+    {"opacity", mix_opacity, same_members<&S::opacity>},
+    field<&S::background>("background-color"),
+    field<&S::bg>("background-image"),
+    field<&S::color>("color"),
+    field<&S::transforms, &S::translate_x, &S::translate_y, &S::scale_x, &S::scale_y, &S::rotate_deg>("transform"),
+    field<&S::own_translate>("translate"),
+    field<&S::own_rotate>("rotate"),
+    field<&S::own_scale>("scale"),
+    field<&S::transform_origin_x, &S::transform_origin_y>("transform-origin"),
+    {"clip-path", mix_clip_path, same_members<&S::clip_path>},
+    {"filter", mix_members<&S::filters>, [](const S& a, const S& b) { return a.filters == b.filters || (a.filters && b.filters && *a.filters == *b.filters); }},
+    field<&S::backdrop_blur>("backdrop-filter"),
+    field<&S::mask>("mask"),
+    field<&S::shadows>("box-shadow"),
+    field<&S::border_top_color>("border-top-color"),
+    field<&S::border_right_color>("border-right-color"),
+    field<&S::border_bottom_color>("border-bottom-color"),
+    field<&S::border_left_color>("border-left-color"),
+    field<&S::border_top>("border-top-width"),
+    field<&S::border_right>("border-right-width"),
+    field<&S::border_bottom>("border-bottom-width"),
+    field<&S::border_left>("border-left-width"),
+    field<&S::border_radius, &S::border_radius_pct, &S::border_radius_tl, &S::border_radius_tr, &S::border_radius_br, &S::border_radius_bl,
+          &S::border_radius_tl_pct, &S::border_radius_tr_pct, &S::border_radius_br_pct, &S::border_radius_bl_pct>("border-top-left-radius"),
+    field<&S::outline_color>("outline-color"),
+    field<&S::outline_width, &S::outline_style>("outline-width"),
+    field<&S::outline_offset>("outline-offset"),
+    field<&S::width>("width"),
+    field<&S::height>("height"),
+    field<&S::min_width>("min-width"),
+    field<&S::max_width>("max-width"),
+    field<&S::min_height>("min-height"),
+    field<&S::max_height>("max-height"),
+    field<&S::top>("top"),
+    field<&S::right>("right"),
+    field<&S::bottom>("bottom"),
+    field<&S::left>("left"),
+    edge<&S::margin, &Edges::top>("margin-top"),
+    edge<&S::margin, &Edges::right>("margin-right"),
+    edge<&S::margin, &Edges::bottom>("margin-bottom"),
+    edge<&S::margin, &Edges::left>("margin-left"),
+    edge<&S::padding, &Edges::top>("padding-top"),
+    edge<&S::padding, &Edges::right>("padding-right"),
+    edge<&S::padding, &Edges::bottom>("padding-bottom"),
+    edge<&S::padding, &Edges::left>("padding-left"),
+    {"visibility", mix_visibility, same_members<&S::visible>},
+    field<&S::letter_spacing>("letter-spacing"),
+    field<&S::text_indent>("text-indent"),
+    field<&S::font_size>("font-size"),
+    {"line-height", mix_line_height, same_members<&S::line_height, &S::line_height_px>},
+    field<&S::font_weight>("font-weight"),
+    field<&S::z_index, &S::z_index_auto>("z-index"),
+    field<&S::svg_fill, &S::svg_fill_current>("fill"),
+    field<&S::flex_grow>("flex-grow"),
+    field<&S::flex_shrink>("flex-shrink"),
+    field<&S::flex_basis>("flex-basis"),
+    field<&S::row_gap>("row-gap"),
+    field<&S::col_gap>("column-gap"),
+    field<&S::pointer_events_none>("pointer-events"),
+};
+static_assert(std::size(kOps) == kFields);
+
+uint64_t fields_of(PropId pid) {
+    auto bits = [](auto... f) { return ((uint64_t{1} << f) | ...); };
+    using P = PropId;
+    switch (pid) {
+    case P::Opacity: return bits(kOpacity);
+    case P::Background: return bits(kBackgroundColor, kBackgroundImage);
+    case P::BackgroundColor: return bits(kBackgroundColor);
+    case P::BackgroundImage: case P::BackgroundSize: case P::BackgroundPosition: case P::BackgroundPositionX: case P::BackgroundPositionY:
+    case P::BackgroundRepeat: case P::BackgroundOrigin: case P::BackgroundClip: case P::WebkitBackgroundClip: return bits(kBackgroundImage);
+    case P::Color: case P::WebkitTextFillColor: return bits(kColor);
+    case P::Transform: return bits(kTransform);
+    case P::Translate: return bits(kTranslate);
+    case P::Rotate: return bits(kRotate);
+    case P::Scale: return bits(kScale);
+    case P::TransformOrigin: return bits(kTransformOrigin);
+    case P::ClipPath: return bits(kClipPath);
+    case P::Filter: return bits(kFilter);
+    case P::BackdropFilter: case P::WebkitBackdropFilter: return bits(kBackdrop);
+    case P::SvgStyle: return bits(kMask);
+    case P::BoxShadow: return bits(kShadow);
+    case P::Border: return bits(kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor, kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth,
+                                kBorderLeftWidth);
+    case P::BorderColor: return bits(kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor);
+    case P::BorderTopColor: return bits(kBorderTopColor);
+    case P::BorderRightColor: return bits(kBorderRightColor);
+    case P::BorderBottomColor: return bits(kBorderBottomColor);
+    case P::BorderLeftColor: return bits(kBorderLeftColor);
+    case P::BorderWidth: return bits(kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth, kBorderLeftWidth);
+    case P::BorderTop: return bits(kBorderTopColor, kBorderTopWidth);
+    case P::BorderRight: return bits(kBorderRightColor, kBorderRightWidth);
+    case P::BorderBottom: return bits(kBorderBottomColor, kBorderBottomWidth);
+    case P::BorderLeft: return bits(kBorderLeftColor, kBorderLeftWidth);
+    case P::BorderTopWidth: return bits(kBorderTopWidth);
+    case P::BorderRightWidth: return bits(kBorderRightWidth);
+    case P::BorderBottomWidth: return bits(kBorderBottomWidth);
+    case P::BorderLeftWidth: return bits(kBorderLeftWidth);
+    case P::BorderRadius: case P::BorderTopLeftRadius: case P::BorderTopRightRadius: case P::BorderBottomLeftRadius: case P::BorderBottomRightRadius:
+        return bits(kRadius);
+    case P::Outline: return bits(kOutline, kOutlineWidth);
+    case P::OutlineColor: return bits(kOutline);
+    case P::OutlineWidth: case P::OutlineStyle: return bits(kOutlineWidth);
+    case P::OutlineOffset: return bits(kOutlineOffset);
+    case P::Width: case P::InlineSize: return bits(kWidth);
+    case P::Height: case P::BlockSize: return bits(kHeight);
+    case P::MinWidth: case P::MinInlineSize: return bits(kMinWidth);
+    case P::MaxWidth: case P::MaxInlineSize: return bits(kMaxWidth);
+    case P::MinHeight: case P::MinBlockSize: return bits(kMinHeight);
+    case P::MaxHeight: case P::MaxBlockSize: return bits(kMaxHeight);
+    case P::Top: case P::InsetBlockStart: return bits(kTop);
+    case P::Bottom: case P::InsetBlockEnd: return bits(kBottom);
+    case P::Right: return bits(kRight);
+    case P::Left: return bits(kLeft);
+    case P::Inset: return bits(kTop, kRight, kBottom, kLeft);
+    case P::InsetInline: case P::InsetInlineStart: case P::InsetInlineEnd: return bits(kLeft, kRight); // by the direction
+    case P::InsetBlock: return bits(kTop, kBottom);
+    case P::Margin: return bits(kMarginTop, kMarginRight, kMarginBottom, kMarginLeft);
+    case P::MarginTop: case P::MarginBlockStart: return bits(kMarginTop);
+    case P::MarginBottom: case P::MarginBlockEnd: return bits(kMarginBottom);
+    case P::MarginRight: return bits(kMarginRight);
+    case P::MarginLeft: return bits(kMarginLeft);
+    case P::MarginBlock: return bits(kMarginTop, kMarginBottom);
+    case P::MarginInline: case P::MarginInlineStart: case P::MarginInlineEnd: return bits(kMarginLeft, kMarginRight);
+    case P::Padding: return bits(kPaddingTop, kPaddingRight, kPaddingBottom, kPaddingLeft);
+    case P::PaddingTop: case P::PaddingBlockStart: return bits(kPaddingTop);
+    case P::PaddingBottom: case P::PaddingBlockEnd: return bits(kPaddingBottom);
+    case P::PaddingRight: return bits(kPaddingRight);
+    case P::PaddingLeft: return bits(kPaddingLeft);
+    case P::PaddingBlock: return bits(kPaddingTop, kPaddingBottom);
+    case P::PaddingInline: case P::PaddingInlineStart: case P::PaddingInlineEnd: return bits(kPaddingLeft, kPaddingRight);
+    case P::Visibility: return bits(kVisibility);
+    case P::LetterSpacing: return bits(kLetterSpacing);
+    case P::TextIndent: return bits(kTextIndent);
+    case P::FontSize: return bits(kFontSize);
+    case P::LineHeight: return bits(kLineHeight);
+    case P::FontWeight: return bits(kFontWeight);
+    case P::ZIndex: return bits(kZIndex);
+    case P::Fill: return bits(kFill);
+    case P::Flex: return bits(kFlexGrow, kFlexShrink, kFlexBasis);
+    case P::FlexGrow: return bits(kFlexGrow);
+    case P::FlexShrink: return bits(kFlexShrink);
+    case P::FlexBasis: return bits(kFlexBasis);
+    case P::Gap: case P::GridGap: return bits(kRowGap, kColGap);
+    case P::RowGap: case P::GridRowGap: return bits(kRowGap);
+    case P::ColumnGap: case P::GridColumnGap: return bits(kColGap);
+    case P::PointerEvents: return bits(kPointerEvents);
+    default: return 0;
+    }
+}
+
+} // namespace
+
+KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunction& timing, const ComputedStyle& base, const ComputedStyle* parent,
+                                    float root_font, const MediaEnv& env) {
+    KeyframeEffect out;
+    out.timing = timing;
+    for (const KeyframeStop& s : rule.stops) {
+        // Rules for the same place add up
+        const bool more = !out.stops.empty() && out.stops.back().offset == s.offset;
+        KeyframeEffect::Stop stop = more ? out.stops.back() : KeyframeEffect::Stop{s.offset, 0, timing, nullptr};
+        ComputedStyle st = more ? *stop.style : base;
+        std::vector<const Declaration*> decls;
+        for (const Declaration& d : s.declarations) {
+            if (d.important) continue;
+            if (d.prop_id == PropId::AnimationTimingFunction) {
+                parse_timing_function(trim_view(d.value), stop.timing);
+            } else if (const uint64_t f = d.prop_id == PropId::SvgStyle && d.property.find("mask") == std::string::npos ? 0 : fields_of(d.prop_id)) {
+                stop.fields |= f;
+                decls.push_back(&d);
+            }
+        }
+        apply_declarations(st, parent, decls, root_font, env);
+        stop.style = std::make_shared<const ComputedStyle>(std::move(st));
+        out.fields |= stop.fields;
+        if (more) out.stops.back() = std::move(stop);
+        else out.stops.push_back(std::move(stop));
+    }
+    return out;
+}
+
+void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const ComputedStyle& base, float progress, float root_font, const MediaEnv& env) {
+    const MixContext c{base.font_size, root_font, env.vw, env.vh};
+    for (size_t f = 0; f < kFields; ++f) {
+        const uint64_t bit = uint64_t{1} << f;
+        if (!(effect.fields & bit)) continue;
+        // The neighbours that set this property; without one it is the style without the animation
+        const KeyframeEffect::Stop *from = nullptr, *to = nullptr;
+        for (const KeyframeEffect::Stop& s : effect.stops) {
+            if (!(s.fields & bit)) continue;
+            if (s.offset <= progress && s.offset < 1.0f) from = &s;
+            else if (!to) to = &s;
+        }
+        const float x0 = from ? from->offset : 0.0f, x1 = to ? to->offset : 1.0f;
+        const TimingFunction& timing = from ? from->timing : effect.timing;
+        const float t = timing.at(std::clamp((progress - x0) / (x1 - x0), 0.0f, 1.0f));
+        kOps[f].mix(st, from ? *from->style : base, to ? *to->style : base, t, c);
+    }
+}
+
+void reset_animated(ComputedStyle& st, const ComputedStyle& base, uint64_t fields) {
+    for (size_t f = 0; f < kFields; ++f) if (fields >> f & 1u) kOps[f].mix(st, base, base, 0.0f, {});
+}
+
+bool are_effects(uint64_t fields) {
+    constexpr uint64_t effects = uint64_t{1} << kOpacity | uint64_t{1} << kTransform | uint64_t{1} << kTranslate | uint64_t{1} << kRotate | uint64_t{1} << kScale;
+    return !(fields & ~effects);
+}
+
+void copy_effects(ComputedStyle& to, const ComputedStyle& from) {
+    to.opacity = from.opacity;
+    for (const size_t f : {kTransform, kTranslate, kRotate, kScale}) kOps[f].mix(to, from, from, 0.0f, {});
+}
+
+bool same_transform(const ComputedStyle& a, const ComputedStyle& b) {
+    for (const size_t f : {kTransform, kTranslate, kRotate, kScale}) if (!kOps[f].same(a, b)) return false;
+    return true;
+}
+
+uint64_t transition_fields(std::string_view property) {
+    if (ascii_ieq(property, "all")) return (uint64_t{1} << kFields) - 1;
+    return fields_of(lookup_prop_id(ascii_lower(property)));
+}
+
+uint64_t differing_fields(const ComputedStyle& a, const ComputedStyle& b) {
+    uint64_t out = 0;
+    for (size_t f = 0; f < kFields; ++f) if (!kOps[f].same(a, b)) out |= uint64_t{1} << f;
+    return out;
+}
+
+const char* field_name(size_t field) { return kOps[field].name; }
+
+bool mix_fields(ComputedStyle& st, const ComputedStyle& from, const ComputedStyle& to, uint64_t fields, float t, float root_font, const MediaEnv& env) {
+    bool discrete = false;
+    const MixContext c{to.font_size, root_font, env.vw, env.vh, &discrete};
+    for (size_t f = 0; f < kFields; ++f) if (fields >> f & 1u) kOps[f].mix(st, from, to, t, c);
+    return !discrete;
+}
+
+bool inherited_values_differ(const ComputedStyle& a, const ComputedStyle& b) {
+    return a.visible != b.visible || a.letter_spacing != b.letter_spacing || a.text_indent != b.text_indent || a.font_size != b.font_size ||
+           a.line_height != b.line_height || a.line_height_px != b.line_height_px || a.font_weight != b.font_weight ||
+           a.svg_fill != b.svg_fill || a.svg_fill_current != b.svg_fill_current;
+}
+
+} // namespace brwsr

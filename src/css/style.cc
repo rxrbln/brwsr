@@ -1402,6 +1402,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Transform:
         reset(&S::transforms, &S::translate_x, &S::translate_y, &S::scale_x, &S::scale_y, &S::rotate_deg);
         break;
+    case PropId::Translate: reset(&S::own_translate); break;
+    case PropId::Rotate: reset(&S::own_rotate); break;
+    case PropId::Scale: reset(&S::own_scale); break;
     case PropId::TransformOrigin: reset(&S::transform_origin_x, &S::transform_origin_y); break;
     case PropId::BackgroundImage:
     case PropId::BackgroundSize:
@@ -1425,18 +1428,32 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::BackgroundColor: reset(&S::background); break;
     case PropId::Color: inherit(&S::color); break;
     case PropId::Fill: inherit(&S::svg_fill, &S::svg_fill_current); break;
-    case PropId::AnimationName: reset(&S::animation_name); break;
-    case PropId::AnimationDuration: reset(&S::animation_duration); break;
-    case PropId::AnimationDelay: reset(&S::animation_delay); break;
-    case PropId::AnimationIterationCount: reset(&S::animation_infinite, &S::animation_iterations); break;
-    case PropId::AnimationDirection: reset(&S::animation_alternate); break;
-    case PropId::Animation:
-        reset(&S::animation_name, &S::animation_duration, &S::animation_delay, &S::animation_infinite,
-              &S::animation_iterations, &S::animation_alternate);
+    case PropId::AnimationName:
+    case PropId::AnimationDuration:
+    case PropId::AnimationDelay:
+    case PropId::AnimationIterationCount:
+    case PropId::AnimationDirection:
+    case PropId::AnimationFillMode:
+    case PropId::AnimationPlayState:
+    case PropId::AnimationTimingFunction:
+    case PropId::Animation: {
+        static const AnimationStyle initial;
+        AnimationStyle a = st.animation.p ? *st.animation.p : initial;
+        copy_animation_property(a, kw == CssWideKw::Inherit && inh.animation.p ? *inh.animation.p : initial, pid);
+        st.animation.p = std::make_shared<const AnimationStyle>(std::move(a));
         break;
-    case PropId::TransitionProperty: reset(&S::transition_property); break;
-    case PropId::TransitionDuration: reset(&S::transition_duration); break;
-    case PropId::Transition: reset(&S::transition_property, &S::transition_duration); break;
+    }
+    case PropId::TransitionProperty:
+    case PropId::TransitionDuration:
+    case PropId::TransitionDelay:
+    case PropId::TransitionTimingFunction:
+    case PropId::Transition: {
+        static const TransitionStyle initial;
+        TransitionStyle t = st.transition.p ? *st.transition.p : initial;
+        copy_transition_property(t, kw == CssWideKw::Inherit && inh.transition.p ? *inh.transition.p : initial, pid);
+        st.transition.p = std::make_shared<const TransitionStyle>(std::move(t));
+        break;
+    }
     case PropId::Opacity: reset(&S::opacity); break;
     case PropId::BoxShadow: reset(&S::shadows); break;
     case PropId::Font:
@@ -2049,6 +2066,10 @@ bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, flo
     return true;
 }
 
+void finalize_line_height(ComputedStyle& s) {
+    if (s.line_height_px >= 0.0f) s.line_height = s.line_height_px / std::max(1e-3f, s.font_size);
+}
+
 // CSS Text 3 §8.2: no common ligatures between spaced letters
 void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     const bool on = s.no_ligatures == 0 && s.letter_spacing == 0.0f;
@@ -2096,6 +2117,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
 
     const float fp = st.font_size;
+    auto transform_length = [&](const Length& l) {
+        using U = Length::Unit;
+        return l.unit == U::Em || l.unit == U::Rem || l.unit == U::Vw || l.unit == U::Vh ? Length::px(l.resolve(0.0f, fp, root_font, vw, vh)) : l;
+    };
 
     switch (pid) {
     case PropId::Display: {
@@ -3046,12 +3071,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.scale_x = st.scale_y = 1.0f;
         st.rotate_deg = 0.0f;
         if (!ascii_ieq(val, "none")) {
-            auto resolve_non_pct = [&](Length l) -> Length {
-                if (l.unit == Length::Unit::Em || l.unit == Length::Unit::Rem ||
-                    l.unit == Length::Unit::Vw || l.unit == Length::Unit::Vh)
-                    return Length::px(l.resolve(0.0f, fp, root_font, vw, vh));
-                return l;
-            };
             auto split_args = [](std::string_view inner) -> std::vector<std::string_view> {
                 std::vector<std::string_view> args;
                 size_t a0 = 0;
@@ -3093,16 +3112,16 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     op.kind = TransformOp::Kind::Translate;
                     Length lx, ly;
                     if (parse_length(args[0], lx, fp, root_font, vw, vh) && !lx.is_auto())
-                        op.tx = resolve_non_pct(lx);
+                        op.tx = transform_length(lx);
                     if (args.size() >= 2 && parse_length(args[1], ly, fp, root_font, vw, vh) && !ly.is_auto())
-                        op.ty = resolve_non_pct(ly);
+                        op.ty = transform_length(ly);
                     st.transforms.push_back(op);
                 } else if (fn == "translatex") {
                     Length lx;
                     if (parse_length(args[0], lx, fp, root_font, vw, vh) && !lx.is_auto()) {
                         TransformOp op;
                         op.kind = TransformOp::Kind::Translate;
-                        op.tx = resolve_non_pct(lx);
+                        op.tx = transform_length(lx);
                         st.transforms.push_back(op);
                     }
                 } else if (fn == "translatey") {
@@ -3110,7 +3129,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     if (parse_length(args[0], ly, fp, root_font, vw, vh) && !ly.is_auto()) {
                         TransformOp op;
                         op.kind = TransformOp::Kind::Translate;
-                        op.ty = resolve_non_pct(ly);
+                        op.ty = transform_length(ly);
                         st.transforms.push_back(op);
                     }
                 } else if (fn == "scale" || fn == "scale3d") {
@@ -3195,14 +3214,51 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         break;
     }
+    case PropId::Translate: {
+        const auto toks = split_css_tokens(val);
+        TransformOp op;
+        op.kind = TransformOp::Kind::Translate;
+        const bool none = ascii_ieq(val, "none");
+        if (!none && (toks.size() > 3 || !parse_length(toks[0], op.tx, fp, root_font, vw, vh) || op.tx.is_auto() ||
+                      (toks.size() > 1 && (!parse_length(toks[1], op.ty, fp, root_font, vw, vh) || op.ty.is_auto())))) break;
+        op.tx = transform_length(op.tx);
+        op.ty = transform_length(op.ty);
+        st.own_translate.assign(none ? 0 : 1, op);
+        break;
+    }
+    case PropId::Rotate: {
+        const auto toks = split_css_tokens(val);
+        TransformOp op;
+        op.kind = TransformOp::Kind::Rotate;
+        op.v[0] = 0.0f;
+        const bool none = ascii_ieq(val, "none");
+        std::vector<std::string_view> axis;
+        bool has_angle = false;
+        for (const auto tok : toks) {
+            if (!has_angle && parse_css_angle(tok, op.v[0]) && (toks.size() == 1 || tok != "0")) has_angle = true;
+            else axis.push_back(tok);
+        }
+        if (!none && !has_angle) break;
+        // Turns out of the plane are not drawn
+        if (axis.size() == 1 && (ascii_ieq(axis[0], "x") || ascii_ieq(axis[0], "y"))) op.v[0] = 0.0f;
+        st.own_rotate.assign(none ? 0 : 1, op);
+        break;
+    }
+    case PropId::Scale: {
+        const auto toks = split_css_tokens(val);
+        TransformOp op;
+        op.kind = TransformOp::Kind::Scale;
+        const bool none = ascii_ieq(val, "none");
+        if (!none) {
+            if (toks.size() > 3 || !parse_number_or_percent(toks[0], op.v[0])) break;
+            op.v[1] = op.v[0];
+            if (toks.size() > 1 && !parse_number_or_percent(toks[1], op.v[1])) break;
+        }
+        st.own_scale.assign(none ? 0 : 1, op);
+        break;
+    }
     case PropId::TransformOrigin: {
         auto toks = split_css_tokens(val);
-        auto resolve_non_pct = [&](Length l) -> Length {
-            if (l.unit == Length::Unit::Em || l.unit == Length::Unit::Rem ||
-                l.unit == Length::Unit::Vw || l.unit == Length::Unit::Vh)
-                return Length::px(l.resolve(0.0f, fp, root_font, vw, vh));
-            return l;
-        };
         auto parse_origin_tok = [&](std::string_view t, Length& out, int& axis) -> bool {
             axis = 0; // 0 = either, 1 = X-only, 2 = Y-only
             if (ascii_ieq(t, "left"))   { out = Length::pct(0.0f);   axis = 1; return true; }
@@ -3212,7 +3268,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             if (ascii_ieq(t, "center")) { out = Length::pct(50.0f);  axis = 0; return true; }
             Length l;
             if (parse_length(t, l, fp, root_font, vw, vh) && !l.is_auto()) {
-                out = resolve_non_pct(l);
+                out = transform_length(l);
                 return true;
             }
             return false;
@@ -3307,84 +3363,25 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::AnimationName:
-        st.animation_name = ascii_ieq(val, "none") ? std::string{} : std::string(trim_view(val));
-        break;
     case PropId::AnimationDuration:
     case PropId::AnimationDelay:
-    case PropId::TransitionDuration: {
-        float t = 0.0f;
-        std::string_view tv = trim_view(val);
-        if (parse_float(tv, t)) {
-            if (ascii_icontains(tv, "ms")) t *= 0.001f;
-            if (pid == PropId::AnimationDuration) st.animation_duration = std::max(0.0f, t);
-            else if (pid == PropId::AnimationDelay) st.animation_delay = t;
-            else st.transition_duration = std::max(0.0f, t);
-        }
-        break;
-    }
     case PropId::AnimationIterationCount:
-        if (ascii_ieq(val, "infinite")) st.animation_infinite = true;
-        else {
-            float c = 1.0f;
-            if (parse_float(val, c)) { st.animation_iterations = std::max(0.0f, c); st.animation_infinite = false; }
-        }
-        break;
-    case PropId::AnimationDirection: {
-        st.animation_alternate = ascii_icontains(val, "alternate");
-        break;
-    }
+    case PropId::AnimationDirection:
+    case PropId::AnimationFillMode:
+    case PropId::AnimationPlayState:
+    case PropId::AnimationTimingFunction:
     case PropId::Animation: {
-        if (ascii_ieq(val, "none")) {
-            st.animation_name.clear();
-            st.animation_duration = 0.0f;
-        } else {
-            int time_seen = 0;
-            for (auto tok : split_css_tokens(val)) {
-                std::string low = ascii_lower(tok);
-                if (low == "infinite") { st.animation_infinite = true; continue; }
-                if (low == "alternate" || low == "alternate-reverse") { st.animation_alternate = true; continue; }
-                if (low == "linear" || low == "ease" || low == "ease-in" || low == "ease-out" ||
-                    low == "ease-in-out" || low == "normal" || low == "reverse" || low == "forwards" ||
-                    low == "backwards" || low == "both" || low == "running" || low == "paused" ||
-                    ascii_istarts_with(low, "cubic-bezier(") || ascii_istarts_with(low, "steps("))
-                    continue;
-                float num = 0.0f;
-                if ((low.size() >= 2 && low.back() == 's') && parse_float(low, num)) {
-                    float secs = (low.size() >= 3 && low[low.size() - 2] == 'm') ? (num * 0.001f) : num;
-                    if (time_seen == 0) st.animation_duration = std::max(0.0f, secs);
-                    else st.animation_delay = secs;
-                    ++time_seen;
-                } else if (parse_float(low, num) && low[0] >= '0' && low[0] <= '9') {
-                    st.animation_iterations = std::max(0.0f, num);
-                    st.animation_infinite = false;
-                } else if (st.animation_name.empty()) {
-                    st.animation_name = std::string(tok);
-                }
-            }
-        }
+        AnimationStyle a = st.animation.p ? *st.animation.p : AnimationStyle{};
+        if (parse_animation_property(a, pid, val)) st.animation.p = std::make_shared<const AnimationStyle>(std::move(a));
         break;
     }
     case PropId::TransitionProperty:
-        st.transition_property = ascii_lower(trim_view(val));
-        break;
+    case PropId::TransitionDuration:
+    case PropId::TransitionDelay:
+    case PropId::TransitionTimingFunction:
     case PropId::Transition: {
-        if (ascii_ieq(val, "none")) {
-            st.transition_duration = 0.0f;
-            st.transition_property.clear();
-        } else {
-            for (auto tok : split_css_tokens(val)) {
-                std::string low = ascii_lower(tok);
-                float num = 0.0f;
-                if ((low.size() >= 2 && low.back() == 's') && parse_float(low, num)) {
-                    if (st.transition_duration == 0.0f) {
-                        st.transition_duration = std::max(0.0f, (low.size() >= 3 && low[low.size() - 2] == 'm') ? (num * 0.001f) : num);
-                    }
-                } else if (st.transition_property.empty() && low != "ease" && low != "linear" &&
-                           low != "ease-in" && low != "ease-out" && low != "ease-in-out") {
-                    st.transition_property = low;
-                }
-            }
-        }
+        TransitionStyle t = st.transition.p ? *st.transition.p : TransitionStyle{};
+        if (parse_transition_property(t, pid, val)) st.transition.p = std::make_shared<const TransitionStyle>(std::move(t));
         break;
     }
     case PropId::Opacity: {
@@ -5206,9 +5203,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             st.block_align = BlockAlign::None;
         }
         // CSS Overflow L3 §3.1: computed values of overflow-x/overflow-y.
-        auto finalize_line_height = [](ComputedStyle& s) {
-            if (s.line_height_px >= 0.0f) s.line_height = s.line_height_px / std::max(1e-3f, s.font_size);
-        };
         auto finalize_overflow = [](ComputedStyle& s) {
             auto is_scroll_val = [](Overflow ov) {
                 return ov == Overflow::Hidden || ov == Overflow::Scroll || ov == Overflow::Auto;
@@ -5459,6 +5453,23 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
 }
 
 } // namespace
+
+bool parse_css_length(std::string_view s, Length& out) { return parse_length(s, out); }
+
+void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env) {
+    const float pfont = parent ? parent->font_size : 16.0f;
+    // As in the cascade: first what other values are computed from
+    for (const bool first : {true, false}) {
+        for (const Declaration* d : decls) {
+            const bool early = d->prop_id == PropId::FontSize || d->prop_id == PropId::WritingMode || d->prop_id == PropId::Color;
+            if (early != first) continue;
+            if (d->prop_id == PropId::SvgStyle) apply_mask_decl(st, parent, d->property, d->value, root_font, env.vw, env.vh, nullptr);
+            else apply_decl(st, parent, d->prop_id, d->value, pfont, root_font, env.vw, env.vh);
+        }
+    }
+    finalize_line_height(st);
+    finalize_font_list(st, env);
+}
 
 bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out) {
     return substitute_vars(val, props, out);
@@ -6031,15 +6042,10 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     ComputedStyle t = a;
     // Neither layout nor paint reads these
     t.custom_props = b.custom_props;
-    t.animation_name = b.animation_name;
-    t.animation_duration = b.animation_duration;
-    t.animation_delay = b.animation_delay;
-    t.animation_iterations = b.animation_iterations;
-    t.animation_infinite = b.animation_infinite;
-    t.animation_alternate = b.animation_alternate;
-    t.transition_property = b.transition_property;
-    t.transition_duration = b.transition_duration;
+    t.animation = b.animation;
+    t.transition = b.transition;
     if (font_family_lists_equal(a.font_families, b.font_families)) t.font_families = b.font_families;
+    if (a.filters && b.filters && *a.filters == *b.filters) t.filters = b.filters;
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {
         return x == y || (x && y && compare_styles(*x, *y) == StyleChange::None);
     };

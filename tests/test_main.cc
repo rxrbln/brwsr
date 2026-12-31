@@ -10026,6 +10026,7 @@ void run_jsrt_tests();
 void run_web_api_tests();
 int print_random_numbers();
 void run_css_tests();
+void run_animation_tests();
 
 void test_phase2_js_hooks_streams_webgl2_apis() {
     using namespace brwsr;
@@ -11242,6 +11243,7 @@ int main(int argc, char** argv) {
     g_pass += g_font_pass;
     g_fail += g_font_fail;
     run_css_tests();
+    run_animation_tests();
     test_url();
     test_address_bar();
     test_color();

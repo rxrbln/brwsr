@@ -1657,10 +1657,7 @@ struct LayoutCtx {
                 b->dom_order = o.piece->after ? end_order_of(o.piece->node) : order_of(o.piece->node);
                 b->inline_fragment = true;
                 b->style.overflow = b->style.overflow_x = b->style.overflow_y = Overflow::Visible;
-                b->style.transforms.clear();
-                b->style.translate_x = b->style.translate_y = Length::px(0);
-                b->style.scale_x = b->style.scale_y = 1.0f;
-                b->style.rotate_deg = 0.0f;
+                b->style.clear_transform();
                 resolve_edges(*b, avail_w);
                 b->mar_l = b->mar_r = b->mar_t = b->mar_b = 0.0f;
                 if (!first) {
@@ -2653,11 +2650,7 @@ struct LayoutCtx {
             tb->style.overflow = Overflow::Visible;
             tb->style.overflow_x = Overflow::Visible;
             tb->style.overflow_y = Overflow::Visible;
-            tb->style.translate_x = Length::px(0);
-            tb->style.translate_y = Length::px(0);
-            tb->style.scale_x = tb->style.scale_y = 1.0f;
-            tb->style.rotate_deg = 0.0f;
-            tb->style.transforms.clear();
+            tb->style.clear_transform();
             tb->style.background = Color::clear();
             tb->style.bg = {};
             tb->style.shadows.clear();
@@ -4211,10 +4204,7 @@ struct LayoutCtx {
         s.outline_width = 0.0f;
         s.opacity = 1.0f;
         s.mask = {};
-        s.transforms.clear();
-        s.translate_x = s.translate_y = Length::px(0.0f);
-        s.scale_x = s.scale_y = 1.0f;
-        s.rotate_deg = 0.0f;
+        s.clear_transform();
         s.filters.reset();
         s.backdrop_blur = 0.0f;
         s.clip_path = ClipPath{};
@@ -5129,11 +5119,7 @@ struct LayoutCtx {
                     ab->style.overflow = Overflow::Visible;
                     ab->style.overflow_x = Overflow::Visible;
                     ab->style.overflow_y = Overflow::Visible;
-                    ab->style.transforms.clear();
-                    ab->style.translate_x = Length::px(0);
-                    ab->style.translate_y = Length::px(0);
-                    ab->style.scale_x = ab->style.scale_y = 1.0f;
-                    ab->style.rotate_deg = 0.0f;
+                    ab->style.clear_transform();
                     ab->style.background = Color::clear();
                     ab->style.bg = {};
                     ab->style.shadows.clear();

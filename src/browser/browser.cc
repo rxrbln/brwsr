@@ -279,42 +279,8 @@ bool parse_meta_refresh(std::string_view content, int& out_delay_sec, std::strin
     return true;
 }
 
-bool has_animation(const ComputedStyle& st) {
-    return !st.animation_name.empty() && st.animation_duration > 0.0f;
-}
-
 bool color_eq(Color a, Color b) {
     return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a;
-}
-
-void extract_transform_values(const ComputedStyle& st, float& tx, float& ty,
-                              float& sx, float& sy, float& rot) {
-    tx = 0.0f; ty = 0.0f; sx = 1.0f; sy = 1.0f; rot = 0.0f;
-    if (st.has_legacy_transform()) {
-        tx = st.translate_x.value;
-        ty = st.translate_y.value;
-        sx = st.scale_x;
-        sy = st.scale_y;
-        rot = st.rotate_deg;
-        return;
-    }
-    for (const auto& op : st.transforms) {
-        switch (op.kind) {
-        case TransformOp::Kind::Translate:
-            tx += op.tx.value;
-            ty += op.ty.value;
-            break;
-        case TransformOp::Kind::Scale:
-            sx *= op.v[0];
-            sy *= op.v[1];
-            break;
-        case TransformOp::Kind::Rotate:
-            rot += op.v[0] * 57.2957795f;
-            break;
-        default:
-            break;
-        }
-    }
 }
 
 #ifndef BRWSR_KRNL
@@ -520,10 +486,12 @@ void Browser::close_document() {
     _has_ce_caret = false;
     _ce_caret_rect = {};
     _dnd = {};
-    _active_transitions.clear();
+    _transitions.clear();
     _find_matches.clear();
     _find_active = -1;
     _animated_nodes.clear();
+    _animations.clear();
+    _animation_events.clear();
     _layout.reset();
     _truncated_layout_reported = _retry_truncated_layout = false;
     _styles.clear();
@@ -1215,7 +1183,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _pointer_buttons = 0;
     _click_detail = 0;
     _last_tap_ms = 0;
-    _anim_time_sec = 0.0f;
+    _anim_time_sec = 0.0;
     _has_active_animations = false;
     _ctx_open = false;
     _ctx_hover = -1;
@@ -1293,7 +1261,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (_dnd.candidate.get() == n) { _dnd.candidate = nullptr; _dnd.pending = false; }
         if (_dnd.source.get() == n) { _dnd.source = nullptr; _dnd.active = false; }
         if (_dnd.current_target.get() == n) { _dnd.current_target = nullptr; _dnd.drop_accepted = false; }
-        _active_transitions.erase(n);
+        _transitions.erase(n);
+        if (_animations.erase(n) > 0) _animated_nodes.erase(std::remove(_animated_nodes.begin(), _animated_nodes.end(), n), _animated_nodes.end());
         if (n->owner_doc && n->owner_doc != _doc.get()) {
             for (auto& kv : _iframes) {
                 if (kv.second.doc_keepalive.get() == n->owner_doc) {
@@ -1934,6 +1903,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "z-index") { out = st.z_index_auto ? "auto" : std::to_string(st.z_index); return true; }
         if (prop == "color") { out = fmt_color(st.color); return true; }
         if (prop == "background-color") { out = fmt_color(st.background); return true; }
+        if (animation_property_text(st, lookup_prop_id(prop), out)) return true;
         if (prop == "font-size") { out = fmt_px(st.font_size); return true; }
         if (prop == "font-weight") { out = std::to_string(st.font_weight); return true; }
         if (prop == "font-style") { out = st.font_italic ? "italic" : "normal"; return true; }
@@ -2120,7 +2090,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "flex-shrink") { out = fmt_num(st.flex_shrink); return true; }
         if (prop == "content") { out = st.has_content ? ("\"" + st.content + "\"") : "none"; return true; }
         if (prop == "transform") {
-            if (!st.has_any_transform()) {
+            if (st.transforms.empty() && !st.has_legacy_transform()) {
                 out = "none";
                 return true;
             }
@@ -2145,32 +2115,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                     ComputedStyle::mul_affine(t, sm, t);
                 }
             } else {
-                for (const auto& op : st.transforms) {
-                    float step[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-                    switch (op.kind) {
-                    case TransformOp::Kind::Translate:
-                        step[4] = op.tx.resolve(bw, st.font_size, root_font_px, vw, vh);
-                        step[5] = op.ty.resolve(bh, st.font_size, root_font_px, vw, vh);
-                        break;
-                    case TransformOp::Kind::Scale:
-                        step[0] = op.v[0];
-                        step[3] = op.v[1];
-                        break;
-                    case TransformOp::Kind::Rotate: {
-                        float c = std::cos(op.v[0]), s = std::sin(op.v[0]);
-                        step[0] = c; step[1] = s; step[2] = -s; step[3] = c;
-                        break;
-                    }
-                    case TransformOp::Kind::Skew:
-                        step[1] = std::tan(op.v[1]);
-                        step[2] = std::tan(op.v[0]);
-                        break;
-                    case TransformOp::Kind::Matrix:
-                        for (int k = 0; k < 6; ++k) step[k] = op.v[k];
-                        break;
-                    }
-                    ComputedStyle::mul_affine(t, step, t);
-                }
+                st.apply_ops(st.transforms, bw, bh, t);
             }
             out = "matrix(" + fmt_num(t[0]) + ", " + fmt_num(t[1]) + ", " + fmt_num(t[2]) + ", " +
                   fmt_num(t[3]) + ", " + fmt_num(t[4]) + ", " + fmt_num(t[5]) + ")";
@@ -2368,7 +2313,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     if (try_flush_initial_nav()) return true;
     {
         const int64_t dcl_deadline = mono_ms() + 2000;
-        _js.tick_timers(50.0, load_tick_budget_ms());
+        pass_load_time(50.0, load_tick_budget_ms());
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
         if (mono_ms() < dcl_deadline && !(_is_cancelled && _is_cancelled())) run_scripts(_doc->root.get());
@@ -2388,7 +2333,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     // let the background Engine Thread's 60 FPS loop pump subsequent timers & remote iframes
     // progressively without stalling navigation completion.
     if (_on_progress) {
-        _js.tick_timers(50.0);
+        pass_load_time(50.0);
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
         if (!(_is_cancelled && _is_cancelled())) run_scripts(_doc->root.get());
@@ -2446,7 +2391,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             !_doc->needs_style_recompute() && !_doc->dirty_layout) {
             break;
         }
-        _js.tick_timers(step_ms);
+        pass_load_time(step_ms);
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
         if (mono_ms() < settle_deadline && !(_is_cancelled && _is_cancelled())) {
@@ -2468,7 +2413,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     {
         if (_js.has_pending_work() || _http.has_pending_async() ||
             _doc->needs_style_recompute() || _doc->dirty_layout) {
-            _js.tick_timers(50.0);
+            pass_load_time(50.0);
             if (try_flush_initial_nav()) return true;
             drain_async_fetches();
             if (initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs + 4000) {
@@ -2497,7 +2442,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             !_doc->needs_style_recompute() && !_doc->dirty_layout && !_doc->dirty_paint) {
             break;
         }
-        _js.tick_timers(step_ms);
+        pass_load_time(step_ms);
         if (try_flush_initial_nav()) return true;
         drain_async_fetches();
         if (mono_ms() < raf_deadline && initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs + 4000) {
@@ -4785,7 +4730,7 @@ void Browser::reset_zoom(bool smooth) {
 bool Browser::needs_redraw() const {
     if (_dirty_present || _dirty_chrome) return true;
     if (_address.scrolling_selection()) return true;
-    if (_has_active_animations || _has_animated_images || !_active_transitions.empty()) return true;
+    if (_has_active_animations || _has_animated_images || !_transitions.empty()) return true;
     if (_banner_timer_sec > 0.0f) return true;
     if (_http.has_pending_async()) return true;
     if (_doc && (_doc->dirty_style || _doc->dirty_layout || _doc->dirty_paint || _doc->resources_dirty)) return true;
@@ -4908,9 +4853,10 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     if (tick_css_animations(dt)) {
         moved = true;
     }
-    if (tick_css_transitions(dt)) {
+    if (tick_css_transitions()) {
         moved = true;
     }
+    send_animation_events();
     if (tick_media_players(dt)) {
         moved = true;
     }
@@ -5107,37 +5053,22 @@ void Browser::recompute_styles() {
     std::vector<Node*> dirty_roots;
     std::vector<const Node*> repaint; // changed, but not in a way that moves anything
 
-    // Compact TransitionSnap: only what transitions interpolate, instead of keeping
-    // a 2x full StyleMap copy (~68 MB) alive during compute_styles()!
-    struct TransitionSnap {
-        float opacity = 1.0f;
-        Color background;
-        Color color;
-        float tx = 0.0f, ty = 0.0f, sx = 1.0f, sy = 1.0f, rot = 0.0f;
-        bool shown = true;
-    };
-    std::unordered_map<const Node*, TransitionSnap> prev_snaps;
-    auto snap = [&prev_snaps](const Node* n, const ComputedStyle& ps) {
-        TransitionSnap ts;
-        ts.shown = ps.display != Display::None;
-        ts.opacity = ps.opacity;
-        ts.background = ps.background;
-        ts.color = ps.color;
-        extract_transform_values(ps, ts.tx, ts.ty, ts.sx, ts.sy, ts.rot);
-        prev_snaps.emplace(n, ts);
-    };
+    std::unordered_map<const Node*, ComputedStyle> before; // where something can change slowly, without the animations
+    auto snap = [&](const Node* n, const ComputedStyle& shown) { before.emplace(n, unanimated_style(n, shown)); };
+    std::unordered_map<const Node*, ComputedStyle> shown_before; // of what is or becomes animated
     const StyleObserver observe = [&](const Node* n, const ComputedStyle* old_style, const ComputedStyle* new_style) {
-        if (!need_layout) {
+        if (!need_layout && old_style && new_style && is_animated(n, new_style)) {
+            shown_before.emplace(n, *old_style);
+        } else if (!need_layout) {
             if (!old_style || !new_style || !can_keep_layout(n, *old_style, *new_style, repaint)) need_layout = true;
         }
-        if (old_style) snap(n, *old_style);
+        if (old_style && ((new_style && new_style->transition) || _transitions.count(n))) snap(n, *old_style);
     };
     if (subtrees) {
         update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &dirty_roots, observe);
     } else {
         // Often a stylesheet arrived: that must not fade in what had no transition before
-        for (const auto& [n, ps] : _styles)
-            if (ps.transition_duration > 0.0f && ps.transition_property != "none") snap(n, ps);
+        for (const auto& [n, ps] : _styles) if (ps.transition || _transitions.count(n)) snap(n, ps);
         _styles.clear();
         _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
         dirty_roots.push_back(_doc->root.get());
@@ -5149,148 +5080,43 @@ void Browser::recompute_styles() {
         }
     }
 
-    // CSS Transitions Runtime: compare previous TransitionSnap vs newly computed style
-    // when transition_duration > 0 and smoothly interpolate opacity/background/color/transform.
     Recolored recolored;
-    if (!prev_snaps.empty()) {
-        for (const auto& [node, prev_st] : prev_snaps) {
-            auto nit = _styles.find(node);
-            if (nit == _styles.end()) {
-                _active_transitions.erase(node);
-                continue;
-            }
-            ComputedStyle& new_st = nit->second;
-            if (!prev_st.shown || new_st.transition_duration <= 0.0f || new_st.transition_property == "none") {
-                _active_transitions.erase(node);
-                continue;
-            }
-
-            const std::string& tp = new_st.transition_property;
-            const bool allow_all = tp.empty() || tp == "all";
-            const bool allow_op  = allow_all || tp.find("opacity") != std::string::npos;
-            const bool allow_bg  = allow_all || tp.find("background") != std::string::npos;
-            const bool allow_fg  = allow_all || tp == "color" ||
-                                   tp.find(",color") != std::string::npos ||
-                                   tp.find(" color") != std::string::npos;
-            const bool allow_tf  = allow_all || tp.find("transform") != std::string::npos;
-
-            float ptx = prev_st.tx, pty = prev_st.ty, psx = prev_st.sx, psy = prev_st.sy, prot = prev_st.rot;
-            float ntx = 0.0f, nty = 0.0f, nsx = 1.0f, nsy = 1.0f, nrot = 0.0f;
-            if (allow_tf) {
-                extract_transform_values(new_st, ntx, nty, nsx, nsy, nrot);
-            }
-
-            // Preserve already-running transition if its target values didn't change
-            auto tit = _active_transitions.find(node);
-            if (tit != _active_transitions.end()) {
-                ActiveTransition& tr = tit->second;
-                const bool same_op = !tr.anim_opacity || std::fabs(tr.end_opacity - new_st.opacity) <= 1e-4f;
-                const bool same_bg = !tr.anim_bg || color_eq(tr.end_bg, new_st.background);
-                const bool same_fg = !tr.anim_color || color_eq(tr.end_color, new_st.color);
-                const bool same_tf = !tr.anim_transform ||
-                                     (std::fabs(tr.end_tx - ntx) <= 1e-3f && std::fabs(tr.end_ty - nty) <= 1e-3f &&
-                                      std::fabs(tr.end_sx - nsx) <= 1e-4f && std::fabs(tr.end_sy - nsy) <= 1e-4f &&
-                                      std::fabs(tr.end_rot - nrot) <= 1e-3f);
-                if (same_op && same_bg && same_fg && same_tf) {
-                    float raw_t = (tr.duration > 1e-5f) ? std::clamp(tr.elapsed / tr.duration, 0.0f, 1.0f) : 1.0f;
-                    float u = raw_t * raw_t * (3.0f - 2.0f * raw_t);
-                    auto l8 = [u](uint8_t a, uint8_t b) {
-                        return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * u)), 0, 255));
-                    };
-                    if (tr.anim_opacity) new_st.opacity = tr.start_opacity + (tr.end_opacity - tr.start_opacity) * u;
-                    if (tr.anim_bg) new_st.background = {l8(tr.start_bg.r, tr.end_bg.r), l8(tr.start_bg.g, tr.end_bg.g), l8(tr.start_bg.b, tr.end_bg.b), l8(tr.start_bg.a, tr.end_bg.a)};
-                    if (tr.anim_color)
-                        set_animated_color(node, {l8(tr.start_color.r, tr.end_color.r), l8(tr.start_color.g, tr.end_color.g),
-                                                  l8(tr.start_color.b, tr.end_color.b), l8(tr.start_color.a, tr.end_color.a)}, recolored);
-                    if (tr.anim_transform) {
-                        new_st.transforms.clear();
-                        new_st.translate_x = Length::px(tr.start_tx + (tr.end_tx - tr.start_tx) * u);
-                        new_st.translate_y = Length::px(tr.start_ty + (tr.end_ty - tr.start_ty) * u);
-                        new_st.scale_x = tr.start_sx + (tr.end_sx - tr.start_sx) * u;
-                        new_st.scale_y = tr.start_sy + (tr.end_sy - tr.start_sy) * u;
-                        new_st.rotate_deg = tr.start_rot + (tr.end_rot - tr.start_rot) * u;
-                    }
-                    continue;
-                }
-            }
-
-            const bool diff_op = allow_op && std::fabs(prev_st.opacity - new_st.opacity) > 1e-4f;
-            const bool diff_bg = allow_bg && !color_eq(prev_st.background, new_st.background);
-            const bool diff_fg = allow_fg && !color_eq(prev_st.color, new_st.color);
-            const bool diff_tf = allow_tf &&
-                                 (std::fabs(ptx - ntx) > 1e-3f || std::fabs(pty - nty) > 1e-3f ||
-                                  std::fabs(psx - nsx) > 1e-4f || std::fabs(psy - nsy) > 1e-4f ||
-                                  std::fabs(prot - nrot) > 1e-3f);
-
-            if (diff_op || diff_bg || diff_fg || diff_tf) {
-                ActiveTransition tr;
-                tr.elapsed = 0.0f;
-                tr.duration = new_st.transition_duration;
-                if (diff_op) {
-                    tr.anim_opacity = true;
-                    tr.start_opacity = prev_st.opacity;
-                    tr.end_opacity = new_st.opacity;
-                    new_st.opacity = prev_st.opacity;
-                }
-                if (diff_bg) {
-                    tr.anim_bg = true;
-                    tr.start_bg = prev_st.background;
-                    tr.end_bg = new_st.background;
-                    new_st.background = prev_st.background;
-                }
-                if (diff_fg) {
-                    tr.anim_color = true;
-                    tr.start_color = prev_st.color;
-                    tr.end_color = new_st.color;
-                    set_animated_color(node, prev_st.color, recolored);
-                }
-                if (diff_tf) {
-                    tr.anim_transform = true;
-                    tr.start_tx = ptx; tr.start_ty = pty; tr.start_sx = psx; tr.start_sy = psy; tr.start_rot = prot;
-                    tr.end_tx = ntx;   tr.end_ty = nty;   tr.end_sx = nsx;   tr.end_sy = nsy;   tr.end_rot = nrot;
-                    new_st.transforms.clear();
-                    new_st.translate_x = Length::px(ptx);
-                    new_st.translate_y = Length::px(pty);
-                    new_st.scale_x = psx;
-                    new_st.scale_y = psy;
-                    new_st.rotate_deg = prot;
-                    need_layout = true;
-                }
-                _active_transitions[node] = tr;
-            } else {
-                _active_transitions.erase(node); // went back to the current value
-            }
-        }
+    std::vector<const Node*> inheriting; // parents whose children have to follow
+    for (const auto& [n, old_style] : before) update_transitions_of(n, old_style, shown_before, recolored, inheriting);
+    if (!inheriting.empty()) {
+        _doc->dirty_style = false;
+        for (const Node* n : inheriting) restyle_children(n);
+        std::vector<Node*> more;
+        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &more);
+        dirty_roots.insert(dirty_roots.end(), more.begin(), more.end());
+        need_layout = true;
     }
 
+    // Animations; what children inherit from them takes another pass over the children
+    std::vector<Node*> restyled = dirty_roots;
+    for (bool all = !subtrees; !restyled.empty();) {
+        const std::vector<Node*> again = update_animations(restyled, recolored);
+        if (again.empty() || (all && restyled != dirty_roots)) break;
+        _doc->dirty_style = false;
+        for (const Node* n : again) restyle_children(n);
+        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &restyled);
+        need_layout = true;
+        all = !restyled.empty() && restyled.front() == _doc->root.get();
+    }
+    for (const auto& [n, old_style] : shown_before) {
+        if (need_layout) break;
+        const auto it = _styles.find(n);
+        need_layout = it == _styles.end() || !can_keep_layout(n, old_style, it->second, repaint);
+    }
     for (const auto& [n, c] : recolored) {
         if (need_layout) break;
         // The boxes still show the previous style, so compare with any other color
-        ComputedStyle shown = _styles.find(n)->second;
+        const auto it = _styles.find(n);
+        if (it == _styles.end()) continue;
+        ComputedStyle shown = it->second;
         shown.color.r ^= 1;
-        need_layout = !can_keep_layout(n, shown, _styles.find(n)->second, repaint);
+        need_layout = !can_keep_layout(n, shown, it->second, repaint);
     }
-
-    // Nodes outside of the restyled subtrees stay as they are
-    std::unordered_set<const Node*> animated;
-    for (const Node* n : _animated_nodes)
-        if (auto it = _styles.find(n); it != _styles.end() && has_animation(it->second)) animated.insert(n);
-    for (Node* root : dirty_roots) {
-        walk_nodes(root, true, [&](const Node* n) {
-            if (auto it = _styles.find(n); it != _styles.end() && has_animation(it->second)) animated.insert(n);
-        });
-    }
-    // Outer elements first: the animation of an inner one replaces the color that it inherits
-    std::vector<std::pair<int, const Node*>> by_depth;
-    for (const Node* n : animated) {
-        int depth = 0;
-        for (const Node* p = n; p; p = p->parent ? p->parent : p->shadow_host) ++depth;
-        by_depth.emplace_back(depth, n);
-    }
-    std::sort(by_depth.begin(), by_depth.end());
-    _animated_nodes.clear();
-    for (const auto& [depth, n] : by_depth) _animated_nodes.push_back(n);
-    _has_active_animations = !_animated_nodes.empty();
     _doc->dirty_style = false;
     if (need_layout || !repaint_in_place(repaint)) _doc->dirty_layout = true;
     _doc->dirty_paint = true;
@@ -5313,7 +5139,9 @@ void Browser::set_animated_color(const Node* n, Color color, Recolored& changed)
         const auto cit = _styles.find(cur);
         if (cit == _styles.end() || !color_eq(cit->second.color, before)) continue;
         if (cur != n)
-            if (const auto tr = _active_transitions.find(cur); tr != _active_transitions.end() && tr->second.anim_color) continue;
+            if (is_in_transition(cur, "color")) continue;
+        if (const auto an = cur != n ? _animations.find(cur) : _animations.end(); an != _animations.end())
+            if (AnimatedPart* own = an->second.parts[0].get(); own && color_eq(own->base.color, before)) own->base.color = color;
         cit->second.color = color;
         set_pseudo(cit->second.before_style);
         set_pseudo(cit->second.after_style);
@@ -5353,103 +5181,13 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
     auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
     const bool marker = st.display == Display::ListItem && st.list_style != ListStyle::None;
     if (!box || box->inline_fragment || (marker && !color_eq(old_style.background, st.background))) return false;
+    ComputedStyle rest = old_style;
+    rest.opacity = st.opacity;
+    rest.background = st.background;
+    if (compare_styles(rest, st) != StyleChange::None) return false;
     box->style.opacity = st.opacity;
     box->style.background = st.background;
     return true;
-}
-
-bool Browser::tick_css_transitions(float dt_sec) {
-    if (!_doc || _active_transitions.empty()) return false;
-    bool any_changed = false;
-    bool any_transform_changed = false;
-    bool keep_layout = (_layout != nullptr) && !_layout_node_died && !_doc->dirty_layout;
-    std::vector<const Node*> repaint;
-    Recolored recolored;
-    std::vector<NodeRef> finished_nodes;
-
-    for (auto it = _active_transitions.begin(); it != _active_transitions.end();) {
-        const Node* node = it->first;
-        ActiveTransition& tr = it->second;
-        auto sit = _styles.find(node);
-        if (sit == _styles.end()) {
-            it = _active_transitions.erase(it);
-            continue;
-        }
-        ComputedStyle& st = sit->second;
-        tr.elapsed += dt_sec;
-        const float raw_t = (tr.duration > 1e-5f) ? std::clamp(tr.elapsed / tr.duration, 0.0f, 1.0f) : 1.0f;
-        const float u = raw_t * raw_t * (3.0f - 2.0f * raw_t);
-        auto l8 = [u](uint8_t a, uint8_t b) {
-            return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * u)), 0, 255));
-        };
-
-        bool node_paint_changed = false;
-        const ComputedStyle old_style = st;
-        if (tr.anim_opacity) {
-            float nop = tr.start_opacity + (tr.end_opacity - tr.start_opacity) * u;
-            if (std::fabs(nop - st.opacity) > 1e-4f || raw_t >= 1.0f) {
-                st.opacity = (raw_t >= 1.0f) ? tr.end_opacity : nop;
-                any_changed = true;
-                node_paint_changed = true;
-            }
-        }
-        if (tr.anim_bg) {
-            Color nbg = (raw_t >= 1.0f) ? tr.end_bg
-                : Color{l8(tr.start_bg.r, tr.end_bg.r), l8(tr.start_bg.g, tr.end_bg.g),
-                        l8(tr.start_bg.b, tr.end_bg.b), l8(tr.start_bg.a, tr.end_bg.a)};
-            if (!color_eq(nbg, st.background) || raw_t >= 1.0f) {
-                st.background = nbg;
-                any_changed = true;
-                node_paint_changed = true;
-            }
-        }
-        if (tr.anim_color) {
-            Color nfg = (raw_t >= 1.0f) ? tr.end_color
-                : Color{l8(tr.start_color.r, tr.end_color.r), l8(tr.start_color.g, tr.end_color.g),
-                        l8(tr.start_color.b, tr.end_color.b), l8(tr.start_color.a, tr.end_color.a)};
-            if (!color_eq(nfg, st.color) || raw_t >= 1.0f) {
-                set_animated_color(node, nfg, recolored);
-                any_changed = true;
-            }
-        }
-        if (tr.anim_transform) {
-            float ntx = (raw_t >= 1.0f) ? tr.end_tx : (tr.start_tx + (tr.end_tx - tr.start_tx) * u);
-            float nty = (raw_t >= 1.0f) ? tr.end_ty : (tr.start_ty + (tr.end_ty - tr.start_ty) * u);
-            float nsx = (raw_t >= 1.0f) ? tr.end_sx : (tr.start_sx + (tr.end_sx - tr.start_sx) * u);
-            float nsy = (raw_t >= 1.0f) ? tr.end_sy : (tr.start_sy + (tr.end_sy - tr.start_sy) * u);
-            float nrot = (raw_t >= 1.0f) ? tr.end_rot : (tr.start_rot + (tr.end_rot - tr.start_rot) * u);
-            st.transforms.clear();
-            st.translate_x = Length::px(ntx);
-            st.translate_y = Length::px(nty);
-            st.scale_x = nsx;
-            st.scale_y = nsy;
-            st.rotate_deg = nrot;
-            any_changed = true;
-            any_transform_changed = true;
-        }
-
-        if (node_paint_changed && keep_layout) {
-            ComputedStyle rest = old_style;
-            rest.color = st.color;
-            keep_layout = tr.anim_transform || show_animated_style(node, rest, repaint);
-        }
-
-        if (raw_t >= 1.0f) {
-            finished_nodes.emplace_back(node);
-            it = _active_transitions.erase(it);
-        } else {
-            ++it;
-        }
-    }
-
-    if (any_changed) {
-        if (any_transform_changed || !keep_layout || !repaint_in_place(repaint) || !recolor_boxes(recolored)) _doc->dirty_layout = true;
-        _doc->dirty_paint = true;
-    }
-    for (const NodeRef& fn : finished_nodes) {
-        _js.dispatch_event(fn, "transitionend");
-    }
-    return any_changed;
 }
 
 // From now on there is no time limit, so what it left out is fetched.
@@ -6835,183 +6573,6 @@ bool Browser::tick_animated_images(float dt_sec) {
     if (any_changed) {
         _doc->dirty_paint = true;
         _dirty_present = true;
-    }
-    return any_changed;
-}
-
-bool Browser::tick_css_animations(float dt_sec) {
-    if (!_doc || !_has_active_animations) return false;
-    _anim_time_sec += dt_sec;
-    auto find_kf = [&](const std::string& name) -> const KeyframesRule* {
-        for (auto it = _author_sheets.rbegin(); it != _author_sheets.rend(); ++it) {
-            for (const auto& kr : it->keyframes) {
-                if (kr.name == name) return &kr;
-            }
-        }
-        return nullptr;
-    };
-
-    bool any_changed = false;
-    bool any_transform_changed = false;
-    bool any_still_running = false;
-    bool keep_layout = (_layout != nullptr) && !_layout_node_died && !_doc->dirty_layout;
-    std::vector<const Node*> repaint;
-    Recolored recolored;
-    for (const Node* anim_node : _animated_nodes) {
-        auto sit = _styles.find(anim_node);
-        if (sit == _styles.end()) continue;
-        ComputedStyle& st = sit->second;
-        if (st.animation_name.empty() || st.animation_duration <= 0.0f) continue;
-        const KeyframesRule* kr = find_kf(st.animation_name);
-        if (!kr || kr->stops.empty()) continue;
-
-        float elapsed = _anim_time_sec - st.animation_delay;
-        if (elapsed < 0.0f) {
-            any_still_running = true;
-            continue;
-        }
-        float cyc = elapsed / st.animation_duration;
-        const bool finished = !st.animation_infinite && (cyc >= st.animation_iterations);
-        if (!finished) any_still_running = true;
-        if (finished) cyc = st.animation_iterations;
-
-        int iter_idx = static_cast<int>(std::floor(cyc));
-        float prog = cyc - std::floor(cyc);
-        if (finished) {
-            if (st.animation_iterations >= 1.0f && std::floor(st.animation_iterations) == st.animation_iterations) {
-                iter_idx = static_cast<int>(st.animation_iterations) - 1;
-                prog = 1.0f;
-            }
-        }
-        if (st.animation_alternate && (iter_idx & 1)) prog = 1.0f - prog;
-
-        // Locate surrounding keyframe stops [s0, s1]
-        const KeyframeStop* s0 = &kr->stops.front();
-        const KeyframeStop* s1 = &kr->stops.back();
-        for (size_t i = 0; i + 1 < kr->stops.size(); ++i) {
-            if (prog >= kr->stops[i].offset && prog <= kr->stops[i + 1].offset) {
-                s0 = &kr->stops[i];
-                s1 = &kr->stops[i + 1];
-                break;
-            }
-        }
-        float span = s1->offset - s0->offset;
-        float t = (span > 1e-5f) ? std::clamp((prog - s0->offset) / span, 0.0f, 1.0f) : 1.0f;
-
-        auto eval_stop = [&](const KeyframeStop* s, float& op, Color& bg, Color& fg,
-                             float& tx, float& ty, float& sx, float& sy, float& rot,
-                             bool& has_op, bool& has_bg, bool& has_fg, bool& has_tf) {
-            for (const auto& d : s->declarations) {
-                if (d.property == "opacity") {
-                    float v = 1.0f;
-                    if (parse_float(d.value, v)) { op = std::clamp(v, 0.0f, 1.0f); has_op = true; }
-                } else if (d.property == "background-color" || d.property == "background") {
-                    Color c;
-                    if (parse_css_color(d.value, c)) { bg = c; has_bg = true; }
-                } else if (d.property == "color") {
-                    Color c;
-                    if (parse_css_color(d.value, c)) { fg = c; has_fg = true; }
-                } else if (d.property == "transform") {
-                    has_tf = true;
-                    for (auto tok : split_ws(d.value)) {
-                        if (ascii_istarts_with(tok, "translateX(") && tok.back() == ')') {
-                            parse_float(tok.substr(11, tok.size() - 12), tx);
-                        } else if (ascii_istarts_with(tok, "translateY(") && tok.back() == ')') {
-                            parse_float(tok.substr(11, tok.size() - 12), ty);
-                        } else if (ascii_istarts_with(tok, "translate(") && tok.back() == ')') {
-                            std::string_view inner = tok.substr(10, tok.size() - 11);
-                            size_t comma = inner.find(',');
-                            if (comma == std::string_view::npos) {
-                                parse_float(inner, tx);
-                            } else {
-                                parse_float(inner.substr(0, comma), tx);
-                                parse_float(inner.substr(comma + 1), ty);
-                            }
-                        } else if (ascii_istarts_with(tok, "scaleX(") && tok.back() == ')') {
-                            parse_float(tok.substr(7, tok.size() - 8), sx);
-                        } else if (ascii_istarts_with(tok, "scaleY(") && tok.back() == ')') {
-                            parse_float(tok.substr(7, tok.size() - 8), sy);
-                        } else if (ascii_istarts_with(tok, "scale(") && tok.back() == ')') {
-                            float sc = 1.0f;
-                            if (parse_float(tok.substr(6, tok.size() - 7), sc)) sx = sy = sc;
-                        } else if (ascii_istarts_with(tok, "rotate(") && tok.back() == ')') {
-                            float deg = 0.0f;
-                            std::string_view inner = tok.substr(7, tok.size() - 8);
-                            if (parse_float(inner, deg)) {
-                                if (inner.find("turn") != std::string_view::npos) deg *= 360.0f;
-                                else if (inner.find("rad") != std::string_view::npos) deg *= 57.2957795f;
-                                rot = deg;
-                            }
-                        }
-                    }
-                }
-            }
-        };
-
-        float op0 = st.opacity, op1 = st.opacity;
-        float tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
-        float sx0 = 1, sy0 = 1, sx1 = 1, sy1 = 1;
-        float rot0 = 0, rot1 = 0;
-        Color bg0 = st.background, bg1 = st.background;
-        Color fg0 = st.color, fg1 = st.color;
-        bool hop0 = false, hop1 = false, hbg0 = false, hbg1 = false, hfg0 = false, hfg1 = false, htf0 = false, htf1 = false;
-        eval_stop(s0, op0, bg0, fg0, tx0, ty0, sx0, sy0, rot0, hop0, hbg0, hfg0, htf0);
-        eval_stop(s1, op1, bg1, fg1, tx1, ty1, sx1, sy1, rot1, hop1, hbg1, hfg1, htf1);
-        auto l8 = [t](uint8_t a, uint8_t b) {
-            return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * t)), 0, 255));
-        };
-        bool node_paint_changed = false;
-        const ComputedStyle old_style = st;
-        if (hop0 || hop1) {
-            float nop = op0 + (op1 - op0) * t;
-            if (std::fabs(nop - st.opacity) > 1e-4f) { st.opacity = nop; any_changed = true; node_paint_changed = true; }
-        }
-        if (hbg0 || hbg1) {
-            Color nbg{l8(bg0.r, bg1.r), l8(bg0.g, bg1.g), l8(bg0.b, bg1.b), l8(bg0.a, bg1.a)};
-            if (nbg.r != st.background.r || nbg.g != st.background.g || nbg.b != st.background.b || nbg.a != st.background.a) {
-                st.background = nbg;
-                any_changed = true;
-                node_paint_changed = true;
-            }
-        }
-        if (hfg0 || hfg1) {
-            Color nfg{l8(fg0.r, fg1.r), l8(fg0.g, fg1.g), l8(fg0.b, fg1.b), l8(fg0.a, fg1.a)};
-            if (nfg.r != st.color.r || nfg.g != st.color.g || nfg.b != st.color.b || nfg.a != st.color.a) {
-                set_animated_color(anim_node, nfg, recolored);
-                any_changed = true;
-            }
-        }
-        if (htf0 || htf1) {
-            float ntx = tx0 + (tx1 - tx0) * t;
-            float nty = ty0 + (ty1 - ty0) * t;
-            float nsx = sx0 + (sx1 - sx0) * t;
-            float nsy = sy0 + (sy1 - sy0) * t;
-            float nrot = rot0 + (rot1 - rot0) * t;
-            if (std::fabs(ntx - st.translate_x.value) > 1e-3f || std::fabs(nty - st.translate_y.value) > 1e-3f ||
-                std::fabs(nsx - st.scale_x) > 1e-4f || std::fabs(nsy - st.scale_y) > 1e-4f ||
-                std::fabs(nrot - st.rotate_deg) > 1e-3f) {
-                st.translate_x = Length::px(ntx);
-                st.translate_y = Length::px(nty);
-                st.scale_x = nsx;
-                st.scale_y = nsy;
-                st.rotate_deg = nrot;
-                any_changed = true;
-                any_transform_changed = true;
-            }
-        }
-        // Mirror the style to the existing boxes to avoid a layout per frame
-        if (node_paint_changed && !any_transform_changed && keep_layout) {
-            ComputedStyle rest = old_style;
-            rest.color = st.color;
-            keep_layout = show_animated_style(anim_node, rest, repaint);
-        }
-    }
-    if (!any_still_running) {
-        _has_active_animations = false;
-    }
-    if (any_changed) {
-        if (any_transform_changed || !keep_layout || !repaint_in_place(repaint) || !recolor_boxes(recolored)) _doc->dirty_layout = true;
-        _doc->dirty_paint = true;
     }
     return any_changed;
 }
@@ -12175,7 +11736,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 
 bool Browser::has_active_work() const {
     if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || (_load_event_pending && !load_event_delayed())) return true;
-    if (_has_active_animations || !_active_transitions.empty() || _has_animated_images) return true;
+    if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;
     if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||
         !_pending_async_scripts.empty() || !_pending_async_media.empty() ||
         !_pending_async_downloads.empty() || _http.has_pending_async()) return true;

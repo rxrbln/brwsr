@@ -1,0 +1,178 @@
+// CSS animations and transitions of whole pages: values, sizes, events
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "browser/browser.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+void record_test_result(bool ok, const char* file, int line, const char* expr);
+void run_animation_tests();
+
+using namespace brwsr;
+
+namespace {
+
+#define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
+
+bool near(float a, float b, float by = 0.01f) {
+    if (std::fabs(a - b) <= by) return true;
+    std::fprintf(stderr, "  got: %g, want: %g\n", static_cast<double>(a), static_cast<double>(b));
+    return false;
+}
+
+struct Animated {
+    Browser b{400, 300, true};
+    explicit Animated(const std::string& html) {
+        b.load_html("<!doctype html><script>var log = []; for (const n of ['animationstart', 'animationiteration', 'animationend', 'animationcancel', 'transitionrun', 'transitionstart', 'transitionend', 'transitioncancel'])"
+                    "document.addEventListener(n, e => log.push(e.type.replace('animation', 'a-').replace('transition', 't-') + ' ' + e.target.id + ' ' + (e.animationName || e.propertyName) + ' ' + e.elapsedTime));</script>" + html,
+                    Url::parse("https://anim.test/"));
+        b.update();
+    }
+    std::string eval(const std::string& js) {
+        std::string res, err;
+        if (!b.js_engine().eval(js, &res, &err)) res = "error: " + err;
+        b.update();
+        return res;
+    }
+    void run(double seconds) {
+        for (int n = static_cast<int>(std::lround(seconds / 0.01)); n > 0; --n) { b.tick_frame(false, 0.01f); b.update(); }
+    }
+    std::string css(const char* id, const char* prop) { return eval("getComputedStyle(document.getElementById('" + std::string(id) + "'))['" + prop + "']"); }
+    float number(const char* id, const char* prop) { return static_cast<float>(std::atof(css(id, prop).c_str())); }
+    bool expect(const std::string& got, const std::string& want) {
+        if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
+        return got == want;
+    }
+    std::string take() { return eval("var l = log.join(', '); log.length = 0; l"); }
+};
+
+// Each animation counts from its own start
+void test_animation_start_times() {
+    Animated p("<style>@keyframes grow { from { opacity: 0 } to { opacity: 1 } } .g { animation: grow 1s linear }</style><div id=a class=g>a</div><div id=c style='opacity: .5'>c</div>");
+    p.run(0.5);
+    CHECK(near(p.number("a", "opacity"), 0.5f, 0.03f));
+    p.eval("c.className = 'g'");
+    p.run(0.25);
+    CHECK(near(p.number("a", "opacity"), 0.75f, 0.03f) && near(p.number("c", "opacity"), 0.25f, 0.03f));
+    p.run(0.85); // the end: the style of the element counts again
+    CHECK(near(p.number("a", "opacity"), 1.0f) && near(p.number("c", "opacity"), 0.5f));
+    CHECK(p.expect(p.take(), "a-start a grow 0, a-start c grow 0, a-end a grow 1, a-end c grow 1"));
+    // The class goes away and comes back: from the start
+    p.eval("c.className = ''; c.offsetWidth; c.className = 'g'");
+    p.run(0.3);
+    p.eval("c.className = ''");
+    p.run(0.02);
+    CHECK(p.expect(p.eval("log.map(l => l.split(' ')[0]).join()"), "a-start,a-cancel") && near(p.number("c", "opacity"), 0.5f));
+}
+
+void test_animation_properties() {
+    Animated p("<style>@keyframes x { from { opacity: 0 } to { opacity: .8 } } @keyframes y { 50% { width: 50% } } @keyframes z { to { transform: translate(-50%, 10px) } }"
+               "#a { animation: x .4s .2s linear reverse both } #b { animation: x .2s linear 3 alternate forwards, y 1s linear infinite; width: 100px; height: 10px }"
+               "#c { animation: z 1s linear; width: 100px } #d { animation: x 1s linear paused } #n { animation: nothing 1s }</style>"
+               "<div id=a>a</div><div style='width: 300px'><div id=b>b</div></div><div id=c>c</div><div id=d>d</div><div id=n>n</div>");
+    CHECK(near(p.number("a", "opacity"), 0.8f) && near(p.number("d", "opacity"), 0.0f)); // fill backwards, paused at 0
+    p.run(0.4);
+    CHECK(near(p.number("a", "opacity"), 0.4f, 0.03f) && near(p.number("b", "opacity"), 0.0f, 0.05f) && near(p.number("b", "width"), 140.0f, 2.0f));
+    CHECK(p.expect(p.eval("getComputedStyle(c).transform.slice(7, -1).split(',').map(v => Math.round(v)).join()"), "1,0,0,1,-20,4"));
+    p.run(0.3);
+    CHECK(near(p.number("a", "opacity"), 0.0f) && near(p.number("b", "opacity"), 0.8f) && near(p.number("d", "opacity"), 0.0f));
+    CHECK(p.expect(p.eval("log.filter(l => !/ [cd] | y /.test(l)).join(', ')"), "a-start b x 0, a-start a x 0, a-iteration b x 0.2, a-iteration b x 0.4, a-end a x 0.4, a-end b x 0.6"));
+    CHECK(p.expect(p.eval("[b.offsetWidth > 100, d.getAttribute('style')].join()"), "true,"));
+    p.eval("d.style.animationPlayState = 'running'");
+    p.run(0.5);
+    CHECK(near(p.number("d", "opacity"), 0.4f, 0.03f));
+    p.run(0.05);
+    CHECK(p.expect(p.css("c", "transform"), "none"));
+    CHECK(p.expect(p.css("b", "animationName") + "|" + p.css("a", "animationDuration") + "|" + p.css("a", "animationDirection") + "|" + p.css("n", "animationFillMode") + "|" + p.css("c", "transitionProperty") + "|" + p.css("b", "animationIterationCount") + "|" + p.css("a", "animationTimingFunction"),
+                   "x, y|0.4s|reverse|none|all|3, infinite|linear"));
+}
+
+// Turning, scaling and fading keep the layout, and look as with a new one
+void test_effects_keep_layout() {
+    Animated p("<style>div { width: 40px; height: 20px; margin: 20px; background: #00f } @keyframes turn { from { rotate: 10deg } to { rotate: 300deg } } @keyframes pulse { from { transform: translateX(20px) scale(.5); opacity: .2 } to { transform: scale(1.5) } }"
+               "@keyframes slide { to { transform: translateX(80px) } } .t { scale: 1.1; transition: scale 1s linear } .u { scale: 1.9 }</style>"
+               "<div style='animation: turn 1s linear infinite'><b>a</b></div><div style='animation: pulse 1s linear infinite'>b</div><div id=t class=t>c</div><div id=s>d</div>");
+    auto picture = [&] {
+        p.b.render_software();
+        const auto& sw = p.b.software_renderer();
+        return std::vector<uint8_t>(sw.pixels(), sw.pixels() + static_cast<size_t>(sw.width()) * sw.height() * 4u);
+    };
+    p.eval("t.className = 't u'");
+    p.run(0.02);
+    std::vector<uint8_t> last = picture();
+    for (int i = 0; i < 5; ++i) {
+        const LayoutBox* layout = p.b.layout_root(); // a new one is made before the old one goes
+        p.run(0.01);
+        CHECK(p.b.layout_root() == layout);
+    }
+    p.run(0.1);
+    const std::vector<uint8_t> kept = picture();
+    CHECK(kept != last);
+    const_cast<Document*>(p.b.document())->dirty_layout = true;
+    p.b.update();
+    CHECK(kept == picture());
+    // Layout places what is only moved
+    p.eval("s.style.animation = 'slide 1s linear'");
+    p.run(0.5);
+    CHECK(near(static_cast<float>(std::atof(p.eval("s.getBoundingClientRect().left").c_str())), 28.0f + 40.0f, 2.0f));
+}
+
+// Heights and other sizes change over time, and menus wait for the end
+void test_size_transitions() {
+    Animated p("<style>#m { height: 0; overflow: hidden; transition: height .4s linear, margin-left .2s linear .1s; width: 100px } #m.o { height: 100px; margin-left: 50% }"
+               "#k { max-height: 10px; transition: all .15s linear } #auto { height: auto; transition: height 1s }</style><div style='width: 200px'><div id=m>m</div></div><p id=k>k</p><p id=auto>x</p>");
+    p.eval("m.className = 'o'; k.style.maxHeight = '30px'; document.getElementById('auto').style.height = '50px'");
+    p.run(0.2);
+    CHECK(near(static_cast<float>(std::atof(p.eval("m.getBoundingClientRect().height").c_str())), 50.0f, 3.0f));
+    CHECK(p.b.active_transition_count() == 1 && near(p.number("k", "maxHeight"), 30.0f) && near(static_cast<float>(std::atof(p.eval("m.getBoundingClientRect().left - m.parentNode.getBoundingClientRect().left").c_str())), 50.0f, 6.0f));
+    p.run(0.25);
+    CHECK(p.expect(p.take(), "t-run m height 0, t-run m margin-left 0, t-run k max-height 0, t-start m height 0, t-start k max-height 0, t-start m margin-left 0, t-end k max-height 0.15, t-end m margin-left 0.2, t-end m height 0.4"));
+    CHECK(p.expect(p.eval("m.offsetHeight"), "100") && p.b.active_transition_count() == 0);
+    // Turned around on the way: back in the time that it took
+    p.eval("m.className = ''");
+    p.run(0.1);
+    p.eval("m.className = 'o'");
+    p.run(0.12);
+    CHECK(p.expect(p.eval("m.offsetHeight + ' ' + log.filter(l => / height/.test(l)).join(', ')"),
+                   "100 t-run m height 0, t-start m height 0, t-cancel m height 0.1, t-run m height 0, t-start m height 0, t-end m height 0.1"));
+}
+
+// Descendants see an animated value that they inherit
+void test_inherited_effects() {
+    Animated p("<style>@keyframes s { from { visibility: hidden; font-size: 10px } to { visibility: visible; font-size: 30px } } #o { animation: s 1s linear both } #t { visibility: hidden; transition: visibility 0s .3s }</style>"
+               "<div id=o><p id=i style='font-size: 2em'>x</p></div><div id=t><b id=u>y</b></div>");
+    CHECK(p.expect(p.css("i", "visibility"), "hidden") && near(p.number("i", "fontSize"), 20.0f, 0.5f));
+    p.run(0.5);
+    CHECK(p.expect(p.css("i", "visibility"), "visible") && near(p.number("i", "fontSize"), 40.0f, 1.5f));
+    p.eval("t.style.visibility = 'visible'");
+    p.run(0.2);
+    CHECK(p.expect(p.css("u", "visibility"), "hidden"));
+    p.run(0.2);
+    CHECK(p.expect(p.css("u", "visibility"), "visible"));
+}
+
+// A page hides its loader when the fade-in is over
+void test_loader_goes_away() {
+    Animated p("<style>@keyframes fade { from { opacity: 1 } to { opacity: 0 } } #page[loaded] > * { animation: fade .5s ease-in-out .5s reverse both }</style>"
+               "<div id=page><div id=first>x</div><div id=loader>l</div></div><script>first.addEventListener('animationend', () => { loader.style.visibility = 'hidden'; }); requestAnimationFrame(() => page.setAttribute('loaded', ''));</script>");
+    p.run(0.8);
+    CHECK(p.expect(p.css("loader", "visibility"), "visible"));
+    p.run(0.4);
+    CHECK(p.expect(p.css("loader", "visibility"), "hidden") && near(p.number("first", "opacity"), 1.0f));
+}
+
+} // namespace
+
+void run_animation_tests() {
+    test_animation_start_times();
+    test_animation_properties();
+    test_effects_keep_layout();
+    test_size_transitions();
+    test_inherited_effects();
+    test_loader_goes_away();
+}

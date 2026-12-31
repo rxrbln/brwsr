@@ -312,6 +312,7 @@ struct CssGradient {
 } // namespace brwsr
 
 #include "css/fill_style.h"
+#include "css/animation.h"
 
 namespace brwsr {
 
@@ -513,6 +514,7 @@ struct ComputedStyle {
     float  scale_y = 1.0f;
     float  rotate_deg = 0.0f;
     std::vector<TransformOp> transforms;
+    std::vector<TransformOp> own_translate, own_rotate, own_scale; // of the properties with these names, none or one
     Length transform_origin_x = Length::pct(50.0f);
     Length transform_origin_y = Length::pct(50.0f);
 
@@ -535,12 +537,51 @@ struct ComputedStyle {
     }
 
     bool has_any_transform() const {
-        return !transforms.empty() || has_legacy_transform();
+        return !transforms.empty() || !own_translate.empty() || !own_rotate.empty() || !own_scale.empty() || has_legacy_transform();
+    }
+
+    void clear_transform() {
+        transforms.clear();
+        own_translate.clear();
+        own_rotate.clear();
+        own_scale.clear();
+        translate_x = translate_y = Length::px(0);
+        scale_x = scale_y = 1.0f;
+        rotate_deg = 0.0f;
     }
 
     static bool is_pure_translation(const float m[6]) {
         return std::fabs(m[0] - 1.0f) <= 1e-4f && std::fabs(m[1]) <= 1e-4f &&
                std::fabs(m[2]) <= 1e-4f && std::fabs(m[3] - 1.0f) <= 1e-4f;
+    }
+
+    void apply_ops(const std::vector<TransformOp>& ops, float bw, float bh, float t[6]) const {
+        for (const auto& op : ops) {
+            float step[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+            switch (op.kind) {
+            case TransformOp::Kind::Translate:
+                step[4] = op.tx.resolve(bw, font_size, 16.0f, bw, bh);
+                step[5] = op.ty.resolve(bh, font_size, 16.0f, bw, bh);
+                break;
+            case TransformOp::Kind::Scale:
+                step[0] = op.v[0];
+                step[3] = op.v[1];
+                break;
+            case TransformOp::Kind::Rotate: {
+                float c = std::cos(op.v[0]), s = std::sin(op.v[0]);
+                step[0] = c; step[1] = s; step[2] = -s; step[3] = c;
+                break;
+            }
+            case TransformOp::Kind::Skew:
+                step[1] = std::tan(op.v[1]);
+                step[2] = std::tan(op.v[0]);
+                break;
+            case TransformOp::Kind::Matrix:
+                for (int k = 0; k < 6; ++k) step[k] = op.v[k];
+                break;
+            }
+            mul_affine(t, step, t);
+        }
     }
 
     // CSS Transforms L1: compute 2x3 page-space affine matrix [a, b, c, d, tx, ty]
@@ -552,6 +593,7 @@ struct ComputedStyle {
         if (!has_any_transform()) return false;
 
         float t[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+        for (const auto* own : {&own_translate, &own_rotate, &own_scale}) apply_ops(*own, bw, bh, t);
         if (has_legacy_transform()) {
             float dx = translate_x.resolve(bw, font_size, 16.0f, bw, bh);
             float dy = translate_y.resolve(bh, font_size, 16.0f, bw, bh);
@@ -570,32 +612,7 @@ struct ComputedStyle {
                 mul_affine(t, sm, t);
             }
         } else {
-            for (const auto& op : transforms) {
-                float step[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-                switch (op.kind) {
-                case TransformOp::Kind::Translate:
-                    step[4] = op.tx.resolve(bw, font_size, 16.0f, bw, bh);
-                    step[5] = op.ty.resolve(bh, font_size, 16.0f, bw, bh);
-                    break;
-                case TransformOp::Kind::Scale:
-                    step[0] = op.v[0];
-                    step[3] = op.v[1];
-                    break;
-                case TransformOp::Kind::Rotate: {
-                    float c = std::cos(op.v[0]), s = std::sin(op.v[0]);
-                    step[0] = c; step[1] = s; step[2] = -s; step[3] = c;
-                    break;
-                }
-                case TransformOp::Kind::Skew:
-                    step[1] = std::tan(op.v[1]);
-                    step[2] = std::tan(op.v[0]);
-                    break;
-                case TransformOp::Kind::Matrix:
-                    for (int k = 0; k < 6; ++k) step[k] = op.v[k];
-                    break;
-                }
-                mul_affine(t, step, t);
-            }
+            apply_ops(transforms, bw, bh, t);
         }
 
         float ox = transform_origin_x.resolve(bw, font_size, 16.0f, bw, bh);
@@ -697,14 +714,8 @@ struct ComputedStyle {
     GridLine grid_row_end;
 
     // CSS Animations & Transitions
-    std::string animation_name;
-    float       animation_duration = 0.0f; // seconds
-    float       animation_delay = 0.0f;
-    float       animation_iterations = 1.0f;
-    bool        animation_infinite = false;
-    bool        animation_alternate = false;
-    std::string transition_property;
-    float       transition_duration = 0.0f; // seconds
+    AnimationStyleRef animation;
+    TransitionStyleRef transition;
 
     // CSS Counters (Lists & Counters L3)
     std::vector<std::pair<std::string, int>> counter_reset;
@@ -721,11 +732,13 @@ struct ComputedStyle {
 };
 
 // Appends `val` with every var() replaced by its value; false when that is invalid.
+bool parse_css_length(std::string_view s, Length& out);
 
 // Values as getComputedStyle() gives them; `absolute` completes a URL. False for a property that is not painted.
 std::string css_color_text(Color c);
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, float box_w, float box_h,
                            const std::function<std::string(std::string_view)>& absolute, std::string& out);
+void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env);
 bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out);
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;

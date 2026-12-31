@@ -20,6 +20,8 @@ struct FilterOp {
     float dx = 0.0f, dy = 0.0f;  // DropShadow offset in px
     Color color;                 // DropShadow colour
     bool  current_color = false; // DropShadow uses the element's text colour
+
+    bool operator==(const FilterOp&) const = default;
 };
 
 using FilterList = std::vector<FilterOp>;

@@ -26403,13 +26403,20 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
     return found;
 }
 
-bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, bool* out_default_prevented) {
+bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, bool* out_default_prevented,
+                const char* interface = nullptr, const std::function<void(JSObject*)>& extend = {}) {
     bool bubbles = !(event_type == "load" || event_type == "error" || event_type == "readystatechange" ||
                      event_type == "focus" || event_type == "blur" || event_type == "scroll" ||
                      event_type == "resize" || event_type == "mouseenter" || event_type == "mouseleave" ||
                      event_type == "pointerenter" || event_type == "pointerleave");
 
-    JSObject* ev = rt.newObject(0, rt.eventProto ? rt.eventProto : rt.objProto);
+    JSObject* proto = rt.eventProto ? rt.eventProto : rt.objProto;
+    if (interface) {
+        const JSVal ctor = rt.globals[rt.internGlobal(interface)];
+        if (isTag(ctor, TAG_FUNC))
+            if (const JSVal own = rt.getProp(ctor, rt.internProp("prototype")); isTag(own, TAG_OBJ)) proto = asPtr<JSObject>(own);
+    }
+    JSObject* ev = rt.newObject(0, proto);
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;
@@ -26424,6 +26431,7 @@ bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view eve
     rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
     rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
+    if (extend) extend(ev);
     uint32_t start_nid = target ? target->id : kDocNodeId;
     bool handled = dispatch_event_internal(&br, start_nid, ev_root, bubbles);
     if (out_default_prevented) {
@@ -26856,6 +26864,19 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
     if (out_default_prevented) *out_default_prevented = false;
     return host_call(_impl->of(target), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
         return fire_event(br, rt, target, event_type, out_default_prevented);
+    });
+}
+
+bool JsEngine::dispatch_animation_event(Node* target, std::string_view event_type, std::string_view name, double elapsed, std::string_view pseudo) {
+    const bool transition = event_type.starts_with("transition");
+    return host_call(_impl->of(target), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_event(br, rt, target, event_type, nullptr, transition ? "TransitionEvent" : "AnimationEvent", [&](JSObject* ev) {
+            rt.setObjProp(ev, rt.internProp(transition ? "propertyName" : "animationName"), fromPtr(TAG_STR, rt.newString(name)));
+            rt.setObjProp(ev, rt.internProp("elapsedTime"), fromNum(std::round(elapsed * 1e6) / 1e6));
+            rt.setObjProp(ev, br.pid_ev_cancelable, JS_FALSE);
+            rt.setObjProp(ev, br.pid_ev_composed, JS_FALSE);
+            rt.setObjProp(ev, rt.internProp("pseudoElement"), fromPtr(TAG_STR, rt.newString(pseudo)));
+        });
     });
 }
 
@@ -27688,6 +27709,7 @@ void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }
+bool JsEngine::dispatch_animation_event(Node*, std::string_view, std::string_view, double, std::string_view) { return false; }
 bool JsEngine::dispatch_mouse_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
 bool JsEngine::dispatch_wheel_event(Node*, const DomWheelEvent&) { return true; }
 uint64_t JsEngine::scroll_listeners_version() const { return 0; }

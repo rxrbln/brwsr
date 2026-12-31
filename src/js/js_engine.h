@@ -252,6 +252,7 @@ public:
     std::string element_nonce(const Node& element) const; // its [[CryptographicNonce]]
     void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);
+    bool dispatch_animation_event(Node* target, std::string_view event_type, std::string_view name, double elapsed, std::string_view pseudo);
     bool dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
     // Returns false if a script stopped the scroll
     bool dispatch_wheel_event(Node* target, const DomWheelEvent& info);

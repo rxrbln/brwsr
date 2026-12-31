@@ -2614,6 +2614,8 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
         if (p == "-webkit-column-break-inside") return PropId::BreakInside;
+        for (const std::string_view same : {"-webkit-animation", "-webkit-transform", "-webkit-transition"})
+            if (p.starts_with(same)) return lookup_prop_id(p.substr(8));
         if (p.starts_with("-webkit-mask") && is_mask_property(p.substr(8))) return PropId::SvgStyle;
         return PropId::Unknown;
     case 'a':
@@ -2627,6 +2629,9 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "animation-delay") return PropId::AnimationDelay;
         if (p == "animation-iteration-count") return PropId::AnimationIterationCount;
         if (p == "animation-direction") return PropId::AnimationDirection;
+        if (p == "animation-fill-mode") return PropId::AnimationFillMode;
+        if (p == "animation-play-state") return PropId::AnimationPlayState;
+        if (p == "animation-timing-function") return PropId::AnimationTimingFunction;
         return PropId::Unknown;
     case 'b':
         if (p == "background") return PropId::Background;
@@ -2831,8 +2836,10 @@ PropId lookup_prop_id(std::string_view p) {
     case 'r':
         if (p == "right") return PropId::Right;
         if (p == "row-gap") return PropId::RowGap;
+        if (p == "rotate") return PropId::Rotate;
         return PropId::Unknown;
     case 's':
+        if (p == "scale") return PropId::Scale;
         if (p == "stroke" || p == "stroke-width" || p == "stroke-opacity" ||
             p == "stroke-linecap" || p == "stroke-linejoin" ||
             p == "stroke-dasharray" || p == "stroke-dashoffset" || p == "stroke-miterlimit" ||
@@ -2849,9 +2856,12 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "text-overflow") return PropId::TextOverflow;
         if (p == "text-indent") return PropId::TextIndent;
         if (p == "transform") return PropId::Transform;
+        if (p == "translate") return PropId::Translate;
         if (p == "transform-origin") return PropId::TransformOrigin;
         if (p == "transition") return PropId::Transition;
         if (p == "transition-duration") return PropId::TransitionDuration;
+        if (p == "transition-delay") return PropId::TransitionDelay;
+        if (p == "transition-timing-function") return PropId::TransitionTimingFunction;
         if (p == "transition-property") return PropId::TransitionProperty;
         return PropId::Unknown;
     case 'v':

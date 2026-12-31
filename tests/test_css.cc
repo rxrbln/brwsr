@@ -1985,7 +1985,7 @@ void test_animated_text_color() {
 
     // Nested animations that start with the same color; many, as the order of their addresses is random
     std::string nested = "<!doctype html><style>@keyframes r { from { color: #000 } to { color: #f00 } } @keyframes g { from { color: #000 } to { color: #0f0 } }"
-                         ".r { animation: r .4s 1 } .g { animation: g .4s 1 }</style>";
+                         ".r { animation: r .4s linear both } .g { animation: g .4s linear both }</style>";
     for (int i = 0; i < 12; ++i) nested += "<div class=r>r <p class=g>g <b>g</b> <i class=r>r</i></p><span class=g>g</span></div>";
     b.load_html(nested, Url::parse("https://trans.test/"));
     b.update();
@@ -2060,6 +2060,114 @@ void test_painted_texts() {
         CHECK(got == want);
         if (got != want) std::fprintf(stderr, "  %s\n  got:  %s %s\n  want: %s\n", test, got.c_str(), err.c_str(), want);
     }
+}
+
+void test_timing_functions() {
+    auto at = [](const char* s, float t) {
+        TimingFunction f;
+        return parse_timing_function(s, f) ? f.at(t) : -100.0f;
+    };
+    auto near = [](float a, float b) { return std::fabs(a - b) < 0.002f; };
+    CHECK(near(at("linear", 0.3f), 0.3f) && near(at("ease", 0.5f), 0.8024f) && near(at("ease-in", 0.5f), 0.3154f) && near(at("ease-out", 0.5f), 0.6846f));
+    CHECK(near(at("cubic-bezier(0.1, -0.6, 0.2, 0)", 0.5f), 0.3065f) && at("cubic-bezier(0.1, -0.6, 0.2, 0)", 0.05f) < 0.0f);
+    CHECK(near(at("ease-in-out", 0.0f), 0.0f) && near(at("ease-in-out", 0.5f), 0.5f) && near(at("ease-in-out", 1.0f), 1.0f));
+    CHECK(near(at("steps(4)", 0.3f), 0.25f) && near(at("steps(4, jump-start)", 0.3f), 0.5f) && near(at("steps(4, jump-none)", 0.3f), 1.0f / 3.0f));
+    CHECK(near(at("steps(4, jump-both)", 0.3f), 0.4f) && near(at("step-start", 0.01f), 1.0f) && near(at("step-end", 0.99f), 0.0f));
+    CHECK(near(at("linear(0, 0.5 20%, 1)", 0.1f), 0.25f) && near(at("linear(0, 0.5 20%, 1)", 0.6f), 0.75f) && near(at("linear(0, 1, 0)", 0.25f), 0.5f));
+    for (const char* bad : {"", "fast", "steps(0)", "steps(1, jump-none)", "cubic-bezier(2, 0, 0, 1)", "cubic-bezier(0, 0, 1)", "linear(1)", "steps(2"})
+        CHECK(at(bad, 0.5f) == -100.0f);
+    float s = 0.0f;
+    CHECK(parse_seconds("250ms", s) && near(s, 0.25f) && parse_seconds("-1.5s", s) && near(s, -1.5f) && parse_seconds("calc(1s + 2 * 100ms)", s) && near(s, 1.2f));
+    CHECK(!parse_seconds("3", s) && !parse_seconds("3px", s) && !parse_seconds("a1s", s) && !parse_seconds("", s));
+}
+
+void test_css_animations() {
+    Browser b(400, 300, true);
+    auto load = [&](const std::string& css, const std::string& body) {
+        b.load_html("<!doctype html><style>body { margin: 0 } div { width: 100px; height: 20px }"
+                    "@keyframes show { from { opacity: 0 } } @keyframes hide { to { opacity: 0 } } @keyframes move { to { transform: translateX(100%) } }" + css + "</style>" + body,
+                    Url::parse("https://anim.test/"));
+        b.update();
+    };
+    auto ticks = [&](int n) { while (n--) { b.tick_frame(false, 0.05f); b.update(); } };
+    auto box = [&](const char* id) -> const LayoutBox& { return *b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
+    auto opacity = [&](const char* id) { return box(id).style.opacity; };
+    auto run = [&](const char* js) { std::string out; CHECK(b.js_engine().eval(js, &out)); b.update(); return out; };
+    auto near = [](float a, float b) { return std::fabs(a - b) < 0.02f; };
+
+    // Fill modes: what is seen before, during and after
+    load("div { opacity: .8 } .w { animation: show .2s linear .2s } .b { animation: show .2s linear .2s backwards } .f { animation: hide .2s linear .2s forwards }"
+         ".n { animation: hide .2s linear .2s } .x { animation: hide .2s .1s none }",
+         "<div class=w id=w>w</div><div class=b id=b>b</div><div class=f id=f>f</div><div class=n id=n>n</div>");
+    CHECK(near(opacity("w"), 0.8f) && near(opacity("b"), 0.0f) && near(opacity("f"), 0.8f) && near(opacity("n"), 0.8f));
+    ticks(6);
+    for (const char* id : {"w", "b", "f", "n"}) CHECK(near(opacity(id), 0.4f));
+    ticks(6);
+    CHECK(near(opacity("w"), 0.8f) && near(opacity("b"), 0.8f) && near(opacity("f"), 0.0f) && near(opacity("n"), 0.8f));
+
+    // An animation starts when its element gets it, and a change of the delay does not start it again
+    load(".a { animation: show .4s linear 10s both } .now { animation-delay: 0s }", "<div class=a id=a>a</div><div id=late>late</div>");
+    ticks(10);
+    CHECK(near(opacity("a"), 0.0f) && opacity("late") == 1.0f);
+    run("document.getElementById('a').className='a now';document.getElementById('late').style.animation='show .4s linear'");
+    CHECK(opacity("a") == 1.0f && near(opacity("late"), 0.0f));
+    ticks(4);
+    CHECK(opacity("a") == 1.0f && near(opacity("late"), 0.5f));
+    run("document.getElementById('late').title='restyled'");
+    CHECK(near(opacity("late"), 0.5f));
+    run("document.getElementById('late').style.animation=''");
+    CHECK(opacity("late") == 1.0f);
+
+    // Directions, iterations, steps, lists and the values between keyframes
+    load("div { animation: hide .4s linear 3 both } .r { animation-direction: reverse } .a { animation-direction: alternate } .s { animation-timing-function: steps(2) }"
+         "@keyframes mid { 50% { opacity: .2; animation-timing-function: step-end } } .m { animation: mid .4s linear } .l { animation: move .4s linear, hide .4s linear }"
+         "@keyframes twice { 0%, 100% { height: 20px } 50% { height: 60px; margin-left: 40px } } .t { animation: twice .4s linear infinite }",
+         "<div id=p>p</div><div class=r id=r>r</div><div class=a id=a>a</div><div class=s id=s>s</div><div class=m id=m>m</div><div class=l id=l>l</div><div class=t id=t>t</div>");
+    ticks(2);
+    CHECK(near(opacity("p"), 0.75f) && near(opacity("r"), 0.25f) && near(opacity("s"), 1.0f) && near(opacity("m"), 0.6f));
+    CHECK(near(opacity("l"), 0.75f) && near(box("l").border_box.x, 25.0f) && near(box("t").border_box.h, 40.0f) && near(box("t").border_box.x, 20.0f));
+    ticks(10);
+    CHECK(near(opacity("p"), 0.5f) && near(opacity("a"), 0.5f) && near(opacity("s"), 0.5f) && opacity("m") == 1.0f);
+    ticks(1);
+    CHECK(near(opacity("p"), 0.375f) && near(opacity("a"), 0.625f));
+    ticks(20);
+    CHECK(near(opacity("p"), 0.0f) && near(opacity("r"), 1.0f) && near(opacity("a"), 0.0f));
+
+    // Generated boxes, inherited values, variables, prefixed names, the transform properties
+    load("@keyframes in { from { visibility: hidden; color: #f00 } to { color: #f00 } } .v { animation: in .2s step-end } @keyframes grow { to { width: var(--w); translate: 10px; scale: 2 } }"
+         ".g::before { content: 'x'; display: block; width: 10px; height: 10px; --w: 50px; animation: grow .4s linear both } @-webkit-keyframes old { to { opacity: 0 } }"
+         ".o { -webkit-animation: old .4s linear } .still { translate: 30px 5px; rotate: 90deg; scale: 50% 2 }",
+         "<div class=v id=v>v <b id=c>child</b></div><div class=g id=g>g</div><div class=o id=o>o</div><div class=still id=still>s</div>");
+    CHECK(run("getComputedStyle(document.getElementById('c')).visibility") == "hidden");
+    ticks(2);
+    CHECK(run("getComputedStyle(document.getElementById('c')).color") == "rgb(255, 0, 0)" && near(opacity("o"), 0.75f));
+    ticks(3);
+    CHECK(run("getComputedStyle(document.getElementById('c')).visibility") == "visible");
+    const LayoutBox& before = *box("g").children.front();
+    CHECK(near(before.style.width.value, 35.0f) && before.style.own_translate.size() == 1 && near(before.style.own_translate[0].tx.value, 6.25f) && near(before.style.own_scale[0].v[0], 1.625f));
+    float m[6];
+    CHECK(box("still").style.compute_transform_matrix(0, 0, 100, 20, m) && near(m[0], 0.0f) && near(m[1], 0.5f) && near(m[2], -2.0f) && near(m[4], 50 + 30 + 20) && near(m[5], 10 + 5 - 25));
+
+    // Paused, and events with their data
+    load(".e { animation: hide .2s linear .1s 2 } .p { animation-play-state: paused }",
+         "<div id=e>e</div><script>var log=[];for (const t of ['start','iteration','end','cancel']) document.addEventListener('animation'+t, e => "
+         "log.push(t+' '+e.animationName+' '+e.elapsedTime.toFixed(1)+' '+(e instanceof AnimationEvent)+e.pseudoElement));</script>");
+    run("document.getElementById('e').className='e'");
+    ticks(1);
+    CHECK(run("log.join()").empty());
+    ticks(2);
+    CHECK(run("log.join()") == "start hide 0.0 true" && near(opacity("e"), 0.75f));
+    run("document.getElementById('e').className='e p'");
+    ticks(10);
+    CHECK(near(opacity("e"), 0.75f));
+    run("document.getElementById('e').className='e'");
+    ticks(10);
+    CHECK(run("log.join()") == "start hide 0.0 true,iteration hide 0.2 true,end hide 0.4 true" && opacity("e") == 1.0f);
+    run("log=[];document.getElementById('e').style.animation='show 1s'");
+    ticks(2);
+    run("document.getElementById('e').style.display='none'");
+    ticks(2);
+    CHECK(run("log.join()") == "start show 0.0 true,cancel show 0.1 true");
 }
 
 // Math functions stand wherever a number, percentage, angle or time does (CSS Values 4, 10)
@@ -2155,6 +2263,8 @@ void run_css_tests() {
     test_animated_text_color();
     test_colors();
     test_painted_texts();
+    test_timing_functions();
+    test_css_animations();
     test_hover_events();
     test_repaint_without_layout();
 }

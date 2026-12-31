@@ -34,6 +34,7 @@ CORE_SRC := \
 	src/css/css.cc \
 	src/css/invalidation.cc src/css/length_math.cc \
 	src/css/style.cc \
+	src/css/animation.cc \
 	src/css/computed_text.cc \
 	src/layout/layout.cc \
 	src/gfx/font.cc \
@@ -62,6 +63,7 @@ CORE_SRC := \
 	src/media/player.cc \
 	src/media/live_stream.cc \
 	src/media/web_audio.cc \
+	src/browser/animations.cc \
 	src/browser/browser.cc
 
 EXTRA_CXXFLAGS ?=

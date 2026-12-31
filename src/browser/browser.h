@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <atomic>
 #include <list>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -319,7 +320,7 @@ public:
     const std::string& status_banner() const { return _banner_text; }
 
     // CSS Transitions Runtime & Engine Activity Queries
-    size_t active_transition_count() const { return _active_transitions.size(); }
+    size_t active_transition_count() const { return _transitions.size(); }
     bool has_animated_images() const { return _has_animated_images; }
     bool has_active_work() const;
     double next_js_wakeup_ms() const { return _js.next_wakeup_ms(); }
@@ -427,6 +428,8 @@ private:
     using Recolored = std::unordered_map<const Node*, std::pair<Color, Color>>; // from, to
     void set_animated_color(const Node* n, Color color, Recolored& changed);
     bool recolor_boxes(const Recolored& changed);
+    bool show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st);
+    ComputedStyle _old_effects; // kept for its memory
     bool show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint);
     void paint_chrome(std::vector<DrawCmd>& dst);
     const Stylesheet* sheet_cache_get(const std::string& key);
@@ -477,8 +480,65 @@ private:
     void sync_js_console();
     bool save_downloaded_bytes(std::string_view url_str, std::string_view suggested_name,
                                const std::vector<uint8_t>& data);
+    // browser/animations.cc
+    struct RunningAnimation {
+        std::string name;
+        size_t index = 0;    // in the lists of the style
+        double time = 0.0;   // when it started, or what had passed when it was paused
+        bool   paused = false;
+        KeyframeEffect effect;
+        AnimationMoment shown;
+        AnimationMoment::Phase told = AnimationMoment::Phase::Before; // of the last events
+        float  told_iteration = 0.0f;
+    };
+    struct AnimatedPart {
+        ComputedStyle base; // without animations
+        uint64_t fields = 0; // that differ from it
+        std::vector<RunningAnimation> running;
+    };
+    struct AnimatedElement {
+        int depth = 0;
+        std::unique_ptr<AnimatedPart> parts[3]; // the element, ::before and ::after
+    };
+    struct AnimationEvent {
+        NodeRef node;
+        std::string type, name; // of the keyframes or the property
+        double elapsed = 0.0;
+        double due = 0.0; // on the clock of the animations
+        std::string pseudo;
+    };
+    using KeyframesByName = std::unordered_map<std::string_view, const KeyframesRule*>;
+    bool is_animated(const Node* n, const ComputedStyle* st) const;
+    ComputedStyle unanimated_style(const Node* n, const ComputedStyle& shown) const;
+    AnimationMoment moment_of(const AnimatedPart& part, const RunningAnimation& r) const;
+    void sample_animations(AnimatedPart& part, ComputedStyle& st, float root_font) const;
+    float root_font_size() const;
+    void stop_animations(const Node* n);
+    void note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due);
+    void note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r);
+    bool update_animations_of(const Node* n, ComputedStyle& st, const KeyframesByName& keyframes, Recolored& recolored);
+    std::vector<Node*> update_animations(const std::vector<Node*>& roots, Recolored& recolored);
+    void restyle_children(const Node* n);
     bool tick_css_animations(float dt_sec);
-    bool tick_css_transitions(float dt_sec);
+    // What moves to a new value, by field of the style
+    struct RunningTransition {
+        std::shared_ptr<const ComputedStyle> from, to;
+        double start = 0.0; // on the clock of the animations, with the delay
+        double duration = 0.0;
+        double skipped = 0.0;   // by a negative delay
+        TimingFunction timing;
+        double shortened = 1.0; // how much of the way a reversed one has to go (CSS Transitions 1, 3.1)
+        bool   told = false;    // that it started
+    };
+    using ElementTransitions = std::map<size_t, RunningTransition>;
+    void update_transitions_of(const Node* n, const ComputedStyle& before, std::unordered_map<const Node*, ComputedStyle>& shown_before, Recolored& recolored,
+                               std::vector<const Node*>& inheriting);
+    void note_transition_event(const Node* n, size_t field, const char* type, double elapsed, double due);
+    bool is_in_transition(const Node* n, std::string_view property) const;
+    void show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font) const;
+    void send_animation_events();
+    void pass_load_time(double ms, int64_t budget_ms = 0);
+    bool tick_css_transitions();
     bool tick_media_players(float dt_sec);
     bool tick_animated_images(float dt_sec);
     bool update_range_from_pointer(NodeRef n, float doc_x, float doc_y, bool fire_change);
@@ -725,7 +785,10 @@ private:
     std::vector<DrawCmd> _chrome_cmds;
     std::shared_ptr<const DisplayList> _page_dl_snap;
     std::shared_ptr<const std::vector<ScrollableRegion>> _scrollable_regions_snap;
-    std::vector<const Node*> _animated_nodes;
+    std::vector<const Node*> _animated_nodes; // outer ones first
+    std::unordered_map<const Node*, AnimatedElement> _animations;
+    std::vector<AnimationEvent> _animation_events;
+    std::unordered_map<const Node*, ElementTransitions> _transitions;
 
     struct PendingImageFetch {
         std::string raw_key;
@@ -830,24 +893,6 @@ private:
     std::string                     _banner_text;
     float                           _banner_timer_sec = 0.0f;
 
-    // CSS Transitions Runtime
-    struct ActiveTransition {
-        float elapsed = 0.0f;
-        float duration = 0.0f;
-        bool  anim_opacity = false;
-        float start_opacity = 1.0f;
-        float end_opacity = 1.0f;
-        bool  anim_bg = false;
-        Color start_bg;
-        Color end_bg;
-        bool  anim_color = false;
-        Color start_color;
-        Color end_color;
-        bool  anim_transform = false;
-        float start_tx = 0.0f, start_ty = 0.0f, start_sx = 1.0f, start_sy = 1.0f, start_rot = 0.0f;
-        float end_tx = 0.0f,   end_ty = 0.0f,   end_sx = 1.0f,   end_sy = 1.0f,   end_rot = 0.0f;
-    };
-    std::unordered_map<const Node*, ActiveTransition> _active_transitions;
     std::vector<DrawCmd>            _overlay_cmds;
 
     float _scroll_x = 0.0f, _target_scroll_x = 0.0f;
@@ -900,7 +945,7 @@ private:
     uint64_t _last_tap_ms = 0;
     float    _last_tap_x = 0.0f, _last_tap_y = 0.0f;
     uint64_t _synthetic_ms = 0;
-    float    _anim_time_sec = 0.0f;
+    double   _anim_time_sec = 0.0;
     bool     _has_active_animations = false;
     bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
