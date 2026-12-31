@@ -4,7 +4,9 @@
 
 #include "browser/browser.h"
 #include "html/parser.h"
+#include "js/frame_runtime.h"
 #include "js/js_engine.h"
+#include "js/realm_hub.h"
 #include "js/web_storage.h"
 #include "test_dir.h"
 
@@ -684,6 +686,84 @@ void test_clone_robustness() {
     CHECK(same_text(db.take(), "up 0-1|DataCloneError|DataCloneError|DataCloneError|complete|kept|end"));
 }
 
+void test_realm_hub() {
+    using brwsr::RealmMessage;
+    brwsr::RealmHub hub;
+    RealmMessage m;
+    const auto [a, b] = hub.open(1, 2);
+    // Messages wait for start() and arrive in order, only at their owner
+    CHECK(hub.send(1, a, {"one", {}}) && hub.send(1, a, {"two", {}}));
+    CHECK(!hub.receive(2, b, m) && !hub.has_ready());
+    hub.start(1, b);
+    CHECK(!hub.has_ready());
+    hub.start(2, b);
+    CHECK(hub.ready(2) == std::vector<uint32_t>{b} && hub.ready(1).empty());
+    CHECK(!hub.receive(1, b, m) && !hub.receive(3, b, m) && !hub.receive(0, b, m));
+    CHECK(hub.receive(2, b, m) && m.bytes == "one" && hub.receive(2, b, m) && m.bytes == "two" && !hub.receive(2, b, m) && !hub.has_ready());
+    CHECK(!hub.send(2, a, {"stolen", {}}) && !hub.send(1, 99, {"none", {}}));
+    // A port moves with its queue and waits for the new owner to start it
+    const auto [c, d] = hub.open(1, 1);
+    hub.start(1, d);
+    CHECK(hub.send(1, c, {"early", {}}) && hub.ready(1) == std::vector<uint32_t>{d});
+    CHECK(!hub.send(1, a, {"itself", {a}}) && !hub.send(1, a, {"twice", {d, d}}) && !hub.send(1, a, {"foreign", {d, b}}) && hub.owns(1, d));
+    CHECK(hub.send(1, a, {"port", {d}}) && !hub.owns(1, d) && !hub.owns(2, d) && hub.ready(1).empty());
+    CHECK(hub.send(1, c, {"on the way", {}}));
+    CHECK(hub.receive(2, b, m) && m.ports == std::vector<uint32_t>{d} && hub.owns(2, d) && !hub.receive(2, d, m));
+    hub.start(2, d);
+    CHECK(hub.receive(2, d, m) && m.bytes == "early" && hub.receive(2, d, m) && m.bytes == "on the way");
+    // Closing one end leaves the other, which then sends to nobody
+    hub.close(1, d);
+    CHECK(hub.owns(2, d));
+    hub.close(2, d);
+    CHECK(hub.size() == 3 && hub.send(1, c, {"nobody", {}}));
+    // Everything a runtime owned, or that was on its way to it, ends with it
+    const auto [e, f] = hub.open(1, 1);
+    const auto [g, h] = hub.open(1, 1);
+    CHECK(hub.send(1, e, {"nested", {g}}) && hub.send(1, a, {"deep", {f}}));
+    hub.drop(2);
+    CHECK(!hub.owns(1, f) && !hub.owns(1, g) && hub.owns(1, e) && hub.owns(1, h) && hub.owns(1, a) && hub.size() == 4);
+    CHECK(hub.send(1, a, {"lost", {h}}) && !hub.owns(1, h) && hub.size() == 3);
+    // Messages to a window carry ports without going through one
+    CHECK(!hub.release(2, {e}) && hub.release(1, {e}) && !hub.owns(1, e));
+    hub.claim(3, {e, a});
+    CHECK(hub.owns(3, e) && hub.owns(1, a));
+    hub.drop(1);
+    hub.discard({"x", {e}});
+    CHECK(hub.size() == 0 && !hub.has_ready());
+}
+
+void test_frame_router() {
+    brwsr::FrameRouter<int> r;
+    const auto rt = [](int v) { return std::make_shared<int>(v); };
+    const auto text = [](const std::vector<std::shared_ptr<int>>& v) { std::string s; for (const auto& p : v) s += std::to_string(*p); return s; };
+    CHECK(!r.page() && !r.of(1) && r.all().empty() && r.next_turn().empty() && !r.leave(1));
+    const auto page = rt(1);
+    const auto p = r.open_page(1, page);
+    CHECK(p != r.kNone && r.page() == page && r.of(1) == page && !r.of(9) && r.realm_of(9) == r.kNone && text(r.next_turn()) == "1" && text(r.next_turn()) == "1");
+    // Frames of the page, foreign ones, and frames within those
+    r.join(2, 1);
+    const auto f = r.add(3, rt(2)), g = r.add(4, rt(3));
+    r.join(5, 3);
+    r.join(5, 1); // a document stays where it is
+    r.join(6, 99);
+    r.add(7, rt(4));
+    CHECK(f != p && g != f && r.of(2) == page && *r.of(5) == 2 && r.realm_of(5) == f && !r.of(6) && *r.find(g) == 3);
+    // Every frame is the first one behind the page in turn
+    CHECK(text(r.next_turn()) == "1234" && text(r.next_turn()) == "1342" && text(r.all()) == "1423" && text(r.next_turn()) == "1423" && text(r.next_turn()) == "1234");
+    int sum = 0;
+    r.each([&](int v) { sum += v; });
+    CHECK(sum == 10);
+    // A runtime ends with its last document, that of the page with the page
+    CHECK(!r.leave(3) && *r.of(5) == 2);
+    const auto ended = r.leave(5);
+    CHECK(ended && *ended == 2 && ended.use_count() == 1 && !r.find(f) && !r.leave(5) && text(r.all()).size() == 3);
+    CHECK(!r.leave(2) && !r.leave(1) && r.page() == page);
+    const auto next = r.open_page(1, rt(9));
+    CHECK(next > g && page.use_count() == 1 && text(r.all()) == "9" && !r.of(4) && !r.find(p));
+    r.clear();
+    CHECK(!r.page() && !r.of(1));
+}
+
 } // namespace
 
 void run_frame_tests() {
@@ -692,12 +772,13 @@ void run_frame_tests() {
     test_origin_files();
     test_storage_changes();
     test_storage_tabs();
+    test_realm_hub();
+    test_frame_router();
     if (!brwsr::JsEngine().available()) return;
     test_storage_objects();
     test_idb_place();
     test_idb_transactions();
     test_idb_files();
-
     test_clone_values();
     test_clone_robustness();
 }
