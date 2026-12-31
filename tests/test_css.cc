@@ -1613,6 +1613,25 @@ void test_repaint_without_layout() {
     CHECK(n_kept > 100);
 }
 
+// All sheets of a page apply, however many it has
+void test_many_style_sheets() {
+    std::string page = "<!doctype html>";
+    for (int i = 0; i < 300; ++i) page += "<style>#p" + std::to_string(i) + "{height:" + std::to_string(i + 1) + "px}</style>";
+    for (int i = 0; i < 300; ++i) page += "<p id=p" + std::to_string(i) + "></p>";
+    Browser b(320, 200, true);
+    b.load_html(page, Url::parse("https://sheets.test/"));
+    for (int pass = 0; pass < 2; ++pass) {
+        b.update();
+        int wrong = 0;
+        for (int i = 0; i < 300; ++i) {
+            const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id("p" + std::to_string(i)));
+            wrong += !box || box->border_box.h != static_cast<float>(i + 1);
+        }
+        CHECK(wrong == 0);
+        CHECK(b.js_engine().eval("document.head.appendChild(document.createElement('style')).textContent = 'b{color:red}'"));
+    }
+}
+
 // Animated colors reach the text of the element and what inherits them, and nothing else
 void test_animated_text_color() {
     const std::string page =
@@ -1753,6 +1772,7 @@ void run_css_tests() {
     test_selector_errors();
     test_list_styles();
     test_transitions_on_restyle();
+    test_many_style_sheets();
     test_animated_text_color();
     test_hover_events();
     test_repaint_without_layout();

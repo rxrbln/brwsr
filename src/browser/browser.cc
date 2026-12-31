@@ -535,13 +535,15 @@ void Browser::sheet_cache_put(const std::string& key, Stylesheet sheet) {
         _sheet_cache_lru.splice(_sheet_cache_lru.begin(), _sheet_cache_lru, it->second.lru_it);
         return;
     }
-    while (_parsed_sheet_cache.size() >= kMaxParsedSheetCache && !_sheet_cache_lru.empty()) {
-        const std::string& evict = _sheet_cache_lru.back();
-        _parsed_sheet_cache.erase(evict);
-        _sheet_cache_lru.pop_back();
-    }
     _sheet_cache_lru.push_front(key);
     _parsed_sheet_cache.emplace(key, CachedSheetEntry{std::move(sheet), _sheet_cache_lru.begin()});
+}
+
+void Browser::sheet_cache_trim(size_t keep) {
+    while (_sheet_cache_lru.size() > std::max(keep, kMaxParsedSheetCache)) {
+        _parsed_sheet_cache.erase(_sheet_cache_lru.back());
+        _sheet_cache_lru.pop_back();
+    }
 }
 
 void Browser::sheet_cache_clear() {
@@ -3113,8 +3115,10 @@ bool Browser::sync_stylesheets() {
     new_keys.reserve(sheet_slots.size());
     for (const auto& s : sheet_slots) new_keys.push_back(s.key);
     if (new_keys == _loaded_sheet_keys) return false;
-    if (!_initial_load_done && !css_reqs.empty() && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs)
+    if (!_initial_load_done && !css_reqs.empty() && initial_load_elapsed_ms() >= kInitialLoadTotalBudgetMs) {
+        _sheets_synced = false; // fetched after the load
         return false;
+    }
     _loaded_sheet_keys = std::move(new_keys);
 
     _author_sheets.clear();
@@ -3173,7 +3177,6 @@ bool Browser::sync_stylesheets() {
 
     // CSS Cascade L3/L5: iteratively fetch & parse @import chains (bounded depth <= 8, cycle-safe)
     constexpr int kMaxImportDepth = 8;
-    constexpr size_t kMaxTotalImports = 32;
     std::unordered_set<std::string> seen_import_urls;
     std::vector<std::string> frontier_keys;
     frontier_keys.reserve(sheet_slots.size());
@@ -3181,15 +3184,13 @@ bool Browser::sync_stylesheets() {
         if (!slot.is_inline) seen_import_urls.insert(slot.text_or_url);
         frontier_keys.push_back(slot.key);
     }
-    size_t total_imports_fetched = 0;
-    for (int depth = 0; depth < kMaxImportDepth && !frontier_keys.empty() && total_imports_fetched < kMaxTotalImports; ++depth) {
+    for (int depth = 0; depth < kMaxImportDepth && !frontier_keys.empty(); ++depth) {
         std::vector<HttpRequest> imp_reqs;
         std::vector<std::string> next_frontier;
         for (const auto& skey : frontier_keys) {
             const Stylesheet* sh = sheet_cache_get(skey);
             if (!sh || sh->imports.empty()) continue;
             for (const auto& raw_imp : sh->imports) {
-                if (total_imports_fetched + imp_reqs.size() >= kMaxTotalImports) break;
                 Url iu = Url::parse(raw_imp);
                 if (!iu.valid) {
                     Url sb = sh->base_url.empty() ? base_url() : Url::parse(sh->base_url);
@@ -3215,7 +3216,6 @@ bool Browser::sync_stylesheets() {
             }
         }
         if (!imp_reqs.empty()) {
-            total_imports_fetched += imp_reqs.size();
             auto imp_res = fetch_resources(imp_reqs, 8);
             std::vector<ParseJob> imp_jobs;
             for (const auto& req : imp_reqs) {
@@ -3262,6 +3262,7 @@ bool Browser::sync_stylesheets() {
     for (const auto& slot : sheet_slots) {
         emit_sheet(slot.key, 0);
     }
+    sheet_cache_trim(_author_sheets.size()); // the sheets of the page were used last
     _fonts_synced = false;
     if (_doc) _doc->resources_dirty = true;
     return true;
@@ -5624,7 +5625,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
                 for (auto tok : split_ws(rel)) if (tok == "stylesheet") { is_css = true; break; }
                 if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), menv))) {
                     Url cu = Url::resolve(ibase, node->attr("href"));
-                    if (is_url_allowed_from(client, cu) && !is_tracker_host(cu.host) && css_reqs.size() < 24) {
+                    if (is_url_allowed_from(client, cu) && !is_tracker_host(cu.host)) {
                         HttpRequest req = page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, client_referrer_policy(client_id));
                         if (st.page_csp && !csp_admits(req, *node)) return true;
                         std::string ustr = req.url.str();
@@ -5654,8 +5655,12 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
 
     st.sheets.clear();
     st.sheets.reserve(slots.size());
-    auto css_res = (css_reqs.empty() || (deadline_ms > 0 && mono_ms() >= deadline_ms))
-        ? FetchedMap{} : fetch_resources(css_reqs, 6);
+    const bool late = !css_reqs.empty() && deadline_ms > 0 && mono_ms() >= deadline_ms;
+    auto css_res = (css_reqs.empty() || late) ? FetchedMap{} : fetch_resources(css_reqs, 6);
+    if (late) { // the linked sheets follow with the next update
+        st.sheets_synced = false;
+        st.loaded_sheet_keys.clear();
+    }
     const std::string ibase_str = ibase.str();
     for (const auto& slot : slots) {
         if (slot.is_inline) {
