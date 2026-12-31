@@ -3387,6 +3387,14 @@ bool caller_can_access_frame(const JSRuntime* rt, const DomBridge* b, const Node
     return !other.empty() && same_origin(url, other);
 }
 
+// Equal for documents of one origin; an opaque origin belongs to its document alone. Empty for unknown documents.
+std::string origin_key(const DomBridge* b, uint32_t id) {
+    if (id == ~0u) return {};
+    const std::string url = document_url(b, id);
+    const std::string origin = Url::parse(ascii_istarts_with(url, "blob:") ? url.substr(5) : url).origin();
+    return origin == "null" ? "null " + std::to_string(id) : origin;
+}
+
 // Scripts choose the URL they pass to the cookie functions: only the origin of the document that runs counts
 Url cookie_url(const JSRuntime* rt, const DomBridge* b, std::string_view wanted) {
     const Url client = Url::parse(document_url(b, context_document_id(rt, b)));
@@ -9574,7 +9582,8 @@ R"JS(
       this.port2._peer = this.port1;
     }
   }
-  const _bcRegistry = new Map();
+  const _bcRegistry = new Map(); // by origin and name
+  const _bcOf = new WeakMap();
   class BroadcastChannel extends G.EventTarget {
     constructor(name) {
       super();
@@ -9582,9 +9591,12 @@ R"JS(
       this._closed = false;
       this._onmessage = null;
       this._onmessageerror = null;
-      let set = _bcRegistry.get(this.name);
-      if (!set) { set = new Set(); _bcRegistry.set(this.name, set); }
+      const origin = _H.__brwsr_origin_key();
+      const key = origin ? origin + ' ' + this.name : this;
+      let set = _bcRegistry.get(key);
+      if (!set) { set = new Set(); _bcRegistry.set(key, set); }
       set.add(this);
+      _bcOf.set(this, { key, origin: origin.startsWith('null') ? 'null' : origin });
     }
     get onmessage() { return this._onmessage; }
     set onmessage(fn) {
@@ -9600,11 +9612,11 @@ R"JS(
     }
     postMessage(msg) {
       if (this._closed) throw new G.DOMException('Channel is closed', 'InvalidStateError');
-      const set = _bcRegistry.get(this.name);
+      const { key, origin } = _bcOf.get(this);
+      const set = _bcRegistry.get(key);
       if (!set) return;
       const targets = [];
       for (const ch of set) if (ch !== this && !ch._closed) targets.push(ch);
-      const origin = (G.location && G.location.origin) ? G.location.origin : '';
       for (const dst of targets) {
         const cloned = _safeCloneMsg(msg);
         G.setTimeout(() => {
@@ -9617,8 +9629,9 @@ R"JS(
     close() {
       if (this._closed) return;
       this._closed = true;
-      const set = _bcRegistry.get(this.name);
-      if (set) { set.delete(this); if (set.size === 0) _bcRegistry.delete(this.name); }
+      const { key } = _bcOf.get(this);
+      const set = _bcRegistry.get(key);
+      if (set) { set.delete(this); if (set.size === 0) _bcRegistry.delete(key); }
     }
     ref() { return this; }
     unref() { return this; }
@@ -18573,6 +18586,11 @@ void init_dom_bindings(DomBridge* b) {
         if (n) br->frame_navigators[n->id] = {n->iframe_nav_gen, context_document_id(r, br)};
         return JS_UNDEF;
     }, "__brwsr_frame_navigated"));
+
+    set_hook(b, rt, "__brwsr_origin_key", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        return fromPtr(TAG_STR, r->newString(br ? origin_key(br, context_document_id(r, br)) : std::string()));
+    }, "__brwsr_origin_key"));
 
     set_hook(b, rt, "__brwsr_iframe_is_same_origin", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);

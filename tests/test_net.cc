@@ -1687,6 +1687,36 @@ setTimeout(() => fetch("PAGE/NAME-late").catch(() => {}).then(() => console.log(
     CHECK(srv.requests("GET /deep ").empty());
 }
 
+// Channels of one name meet only within an origin; a sandboxed frame has an origin of its own
+void test_broadcast_channel_origins() {
+    const auto script = [](const std::string& who) {
+        return "<script>const ch = new BroadcastChannel('c'), twin = new BroadcastChannel('c');"
+               "ch.onmessage = e => console.log('" + who + " got ' + e.data + ' from ' + e.origin);"
+               "const go = () => { ch.name = 'other'; ch.postMessage('" + who + "'); };"
+               "twin.onmessage = e => { if (e.data === '" + who + "') console.log('" + who + " twin'); };"
+               "window.addEventListener('message', go);</script>";
+    };
+    TestServer srv([&](const std::string& req) {
+        for (const char* who : {"same", "cross", "box1", "box2"})
+            if (req.compare(0, 6 + std::strlen(who), "GET /" + std::string(who) + " ") == 0) return html(script(who));
+        const std::string cross = "http://localhost:" + header_of(req, "Host").substr(10);
+        return html("<iframe src='/same'></iframe><iframe src='" + cross + "/cross'></iframe><iframe sandbox='allow-scripts' src='/box1'></iframe>"
+                    "<iframe sandbox='allow-scripts' src='/box2'></iframe>" + script("page") +
+                    "<script>const frames_ = [...document.querySelectorAll('iframe')]; let n = 0;"
+                    "for (const f of frames_) f.onload = () => { if (++n < 4) return; twin.close(); go();"
+                    "for (const g of frames_) g.contentWindow.postMessage('go', '*'); setTimeout(() => console.log('finished'), 200); };</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    CHECK(line_in(got, "finished"));
+    CHECK(line_in(got, "same got page from " + srv.url("")) && line_in(got, "page got same from " + srv.url("")));
+    CHECK(!has(got, "cross got ") && !has(got, "box1 got ") && !has(got, "box2 got "));
+    for (const char* who : {"cross", "box1", "box2"}) CHECK(!has(got, "got " + std::string(who)));
+    for (const char* who : {"same", "cross", "box1", "box2"}) CHECK(line_in(got, std::string(who) + " twin"));
+}
+
 // Internal functions of the engine have no name that a script could use, in the page, a frame or a worker
 void test_no_internal_names() {
     const std::string names = "const internal = () => [...new Set([...Object.getOwnPropertyNames(globalThis), ...Object.keys(globalThis),"
@@ -2345,6 +2375,7 @@ void run_net_tests() {
     test_nested_frames();
     test_frame_keeps_origin();
     test_no_internal_names();
+    test_broadcast_channel_origins();
     test_node_identity();
     test_expando_survives_gc();
     test_frame_requests();
