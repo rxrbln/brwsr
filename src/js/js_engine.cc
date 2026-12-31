@@ -23153,7 +23153,7 @@ void init_dom_bindings(DomBridge* b) {
         const bool probe_only = (argc >= 2 && isTruthy(a[1]));
         if (key.empty()) return probe_only ? JS_FALSE : JS_UNDEF;
         Document* doc = br->doc;
-        if (br->win_name_gen != doc->_dom_gen) {
+        if (br->win_name_gen != doc->_names_gen) {
             br->win_name_map.clear();
             walk_nodes(doc->root.get(), false, [&](Node* cur) {
                 if (cur->is_element()) {
@@ -23172,7 +23172,7 @@ void init_dom_bindings(DomBridge* b) {
                     }
                 }
             });
-            br->win_name_gen = doc->_dom_gen;
+            br->win_name_gen = doc->_names_gen;
         }
         auto it = br->win_name_map.find(key);
         if (it == br->win_name_map.end() || it->second.empty()) {

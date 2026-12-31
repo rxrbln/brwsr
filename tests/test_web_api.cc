@@ -265,6 +265,20 @@ void test_node_constructors() {
     CHECK(p.expect("[ShadowRoot, HTMLDocument, XMLDocument].map(c => { try { new c(); return 'made'; } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError"));
 }
 
+// HTML 7.2.2.3: a name counts from the moment its element is in the document
+void test_names_of_new_elements() {
+    Page p("<html><body><p id=first></p></body></html>");
+    p.eval("var add = (tag, name, value) => { const e = document.createElement(tag); e.setAttribute(name, value); document.body.append(e); return e; }, has = (...names) => names.map((n) => n in window).join();");
+    CHECK(p.expect("has('first', 'second')", "true,false"));
+    CHECK(p.expect("var e = add('p', 'id', 'second'); [has('second'), second === e, typeof second].join()", "true,true,object"));
+    CHECK(p.expect("e.id = 'third'; has('second', 'third')", "false,true"));
+    CHECK(p.expect("var form = add('form', 'name', 'data'); add('p', 'name', 'no'); has('data', 'no')", "true,false"));
+    CHECK(p.expect("form.removeAttribute('name'); has('data')", "false"));
+    CHECK(p.expect("form.innerHTML = '<div><img name=deep></div>'; has('deep')", "true"));
+    CHECK(p.expect("form.remove(); e.remove(); has('deep', 'third', 'first')", "false,false,true"));
+    CHECK(p.expect("add('p', 'id', 'first'); first.length", "2"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -280,4 +294,5 @@ void run_web_api_tests() {
     test_replaced_attribute_methods();
     test_database_names();
     test_node_constructors();
+    test_names_of_new_elements();
 }

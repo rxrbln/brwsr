@@ -149,7 +149,6 @@ namespace {
 void adopt_inserted(Node* parent, Node* child) {
     Document* doc = parent->owner_doc;
     if (!doc || child->owner_doc == doc) return;
-    ++doc->_dom_gen;
     doc->adopt(child);
 }
 } // namespace
@@ -282,6 +281,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     const bool is_id = (key == "id");
+    if (owner_doc && connected && (is_id || key == "name")) ++owner_doc->_names_gen;
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
     const bool is_iframe_src = is_element() && tag == "iframe" && (key == "src" || key == "srcdoc");
     if (is_iframe_src) {
@@ -317,6 +317,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
 
 void Node::remove_attr(std::string_view name) {
     const bool is_id = ascii_ieq(name, "id");
+    if (owner_doc && connected && (is_id || ascii_ieq(name, "name"))) ++owner_doc->_names_gen;
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
@@ -391,6 +392,10 @@ std::string Node::text_content() const {
     return out;
 }
 
+static bool has_name(const Node& n) {
+    return std::any_of(n.attrs.begin(), n.attrs.end(), [](const auto& a) { return a.first == "id" || a.first == "name"; });
+}
+
 void Node::set_connected_recursive(bool val) {
     std::vector<Node*> work;
     if (val && parent) note_script(parent); // its text came
@@ -399,6 +404,7 @@ void Node::set_connected_recursive(bool val) {
             n->connected = val;
             if (val) note_script(n);
             if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
+            if (n->owner_doc && has_name(*n)) ++n->owner_doc->_names_gen;
             if (val && n->owner_doc) {
                 if (is_stylesheet_node(n)) n->owner_doc->stylesheets_dirty = true;
                 if (is_resource_node(n)) n->owner_doc->resources_dirty = true;
@@ -443,7 +449,6 @@ void Node::relink_children() {
         ch->set_connected_recursive(connected);
     }
     if (owner_doc) {
-        ++owner_doc->_dom_gen;
         owner_doc->_invalidate_id_map();
     }
 }
