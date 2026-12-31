@@ -309,7 +309,6 @@ private:
     void update_viewport_metrics();
     void sync_js_visual_viewport();
     void screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const;
-    Node* hit_test_page(float& doc_x, float& doc_y);
     void preload_html_subresources(std::string_view html);
     void rebuild_scrollable_regions();
     void collect_resources(Node* node);
@@ -371,7 +370,7 @@ private:
     void focus_node(NodeRef target);
     void clear_active_state();
     void set_active_state(Node* node);
-    DomPointerEvent make_pointer_event(float sx, float sy, float dx, float dy, int button,
+    DomPointerEvent make_pointer_event(const Node* target, float sx, float sy, float dx, float dy, int button,
                                        uint32_t buttons, int64_t pid, const char* ptype,
                                        bool ctrl, bool shift, bool alt, bool meta,
                                        int detail, Node* related) const;
@@ -381,6 +380,17 @@ private:
     bool layout_has_dead_nodes() const { return _layout_node_died && _doc && _doc->dirty_layout; }
     // The layout tree holds raw node pointers: look nodes up through this, not through _layout.
     Node* hit_node(float doc_x, float doc_y);
+    // The same, continued into the document of a frame. Coordinates are always the page's.
+    Node* hit_test_page(float doc_x, float doc_y);
+    struct IframeState;
+    // Frame that shows the document of n, null for nodes of the page; x and y move into the frame
+    const IframeState* frame_of(const Node* n, Node** element = nullptr, float* x = nullptr, float* y = nullptr) const;
+    // Box of a node of the page or a frame; x and y move into its document
+    const LayoutBox* box_of(const Node* n, float& x, float& y) const;
+    // A document never sees the nodes of another one: its frame element or nothing instead
+    Node* related_for(const Node* target, Node* related) const;
+    // n and all its ancestors, from a frame on to the page
+    std::vector<NodeRef> hover_path(Node* n) const;
     void update_hover(int mx, int my, const InputEvent* src_ev = nullptr);
     void handle_mouse_down(const InputEvent& ev);
     void handle_mouse_up(const InputEvent& ev);

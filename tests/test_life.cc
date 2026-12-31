@@ -974,6 +974,149 @@ void test_hit_test_after_destroy() {
     CHECK(p.eval("last") == "second");
 }
 
+// A page with a frame at 40,30 without border; F is the frame's document in scripts of the page
+struct FramePage : InputPage {
+    explicit FramePage(const std::string& body, const char* attrs = "")
+        : InputPage("<div id=o style='width:500px;height:400px'><iframe id=f " + std::string(attrs) +
+                    " style='position:absolute;left:40px;top:30px;width:300px;height:200px;border:0' srcdoc=\"<!doctype html><html><head><style>"
+                    "body,p{margin:0}#c{display:block;position:absolute;left:10px;top:20px;width:200px;height:40px;margin:0;padding:0;border:0}"
+                    "</style></head><body>" + body + "\"></iframe></div>") {
+        b.tick_frame(true, 0.016f);
+        eval("var f = document.getElementById('f'), F = f.contentDocument, log = '', id = function(i) { return F.getElementById(i); }; 0");
+    }
+    void click(int x, int y) {
+        send(EventType::MouseDown, x, y, 1);
+        send(EventType::MouseUp, x, y);
+    }
+};
+
+// Handlers in a frame may destroy the target, its document or the frame, or keep the target without a parent.
+void test_frame_handlers_destroy_target() {
+    const char* const types[] = {"pointerover", "mouseenter", "mousemove", "mouseout", "pointerdown", "mousedown",
+                                 "focus", "blur", "mouseup", "click", "dblclick", "input", "change"};
+    const char* const acts[] = {"F.body.innerHTML = ''", "keep = id('c'); keep.remove()", "f.srcdoc = '<p>new</p>'", "f.remove()"};
+    const char* const controls[] = {"<input id=c type=range>", "<input id=c type=checkbox>", "<select id=c><option>1<option>2</select>",
+                                    "<video id=c controls></video>", "<a id=c href='#x'><b>x</b></a>"};
+    int fired = 0;
+    bool alive = true;
+    for (const char* control : controls) {
+        for (const char* type : types) {
+            for (const char* act : acts) {
+                FramePage p(control);
+                p.eval("var n = 0, keep = null; F.addEventListener('" + std::string(type) + "', function() { if (n++) return; " + act + "; }, true); 0");
+                for (int i = 0; i < 2; ++i) {
+                    p.send(EventType::MouseMove, 60, 60);
+                    p.send(EventType::MouseMove, 70, 62);
+                    p.click(70, 62);
+                    p.click(70, 62);
+                    p.text("z");
+                    p.key(KeyCode::Down, "ArrowDown");
+                    p.send(EventType::MouseMove, 5, 5);
+                    p.click(5, 5);
+                    if (i == 0) p.b.tick_frame(true, 0.016f);
+                }
+                p.b.update();
+                fired += p.eval("n") != "0";
+                alive = alive && p.eval("document.getElementById('o') !== null") == "true";
+            }
+        }
+    }
+    CHECK(alive);
+    CHECK(fired > 150);
+}
+
+// Before the next drawn frame, a hit goes to what is left in the document
+void test_frame_hit_test_after_destroy() {
+    for (const char* act : {"id('c').remove()", "keep = id('c'); keep.parentNode.removeChild(keep)"}) {
+        FramePage p("<p id=q style='height:150px'>below</p><p id=c>top</p>");
+        p.eval("['mousedown', 'mousemove', 'click'].forEach(function(t) { F.addEventListener(t, function(e) { log += e.type + ':' + e.target.id + ' '; }); }); 0");
+        p.click(60, 60);
+        CHECK(p.eval("log") == "mousedown:c click:c ");
+        p.eval(std::string("log = ''; ") + act + "; 0");
+        p.send(EventType::MouseMove, 60, 60);
+        p.click(60, 60);
+        CHECK(p.eval("log") == "mousemove:q mousedown:q click:q ");
+    }
+}
+
+// Events, carets and controls in a frame use its coordinates; the page's nodes and the frame's stay apart.
+void test_frame_pointer_coordinates() {
+    {
+        FramePage p("<p id=c>text</p>");
+        p.eval("id('c').onclick = function(e) { log = [e.clientX, e.clientY, e.pageX, e.pageY, e.offsetX, e.offsetY].join(); }; 0");
+        p.click(75, 65);
+        CHECK(p.eval("log") == "35,35,35,35,25,15");
+    }
+    {
+        FramePage p("<input id=c type=range min=0 max=100>");
+        p.send(EventType::MouseDown, 100, 65, 1);
+        CHECK(p.eval("id('c').value") == "25");
+        p.send(EventType::MouseMove, 200, 65, 1);
+        CHECK(p.eval("id('c').value") == "75");
+        p.send(EventType::MouseUp, 200, 65);
+    }
+    {
+        FramePage p("<input id=c value='iiiiiiiiiiiiiiiiiiii'>");
+        p.click(51, 65);
+        p.text("A");
+        p.click(240, 65);
+        p.text("B");
+        CHECK(p.eval("id('c').value") == "AiiiiiiiiiiiiiiiiiiiiB");
+    }
+    {
+        FramePage p("<select id=c><option>1<option>2<option>3</select>");
+        p.click(100, 65);
+        p.click(100, 90 + 4 + 26 + 10); // the second row of the list below the control
+        CHECK(p.eval("id('c').value") == "2");
+    }
+    {
+        FramePage p("<label for=c>l</label><input id=c type=checkbox><i id=d>i</i>");
+        p.eval("var d = document.createElement('input'); d.id = 'c'; d.type = 'checkbox'; document.body.appendChild(d); 0");
+        p.click(42, 35);
+        CHECK(p.eval("[id('c').checked, d.checked].join()") == "true,false");
+    }
+    {
+        FramePage p("<p id=c>x</p>");
+        p.eval("var o = document.getElementById('o'), out = [];"
+               "o.onmouseenter = o.onmouseleave = o.onmouseout = function(e) {"
+               "  out.push(e.type + ':' + (e.relatedTarget ? e.relatedTarget.id || e.relatedTarget.tagName : null)); };"
+               "id('c').onmouseover = id('c').onmouseout = function(e) { out.push('frame ' + e.type + ':' + (e.relatedTarget && 'node')); }; 0");
+        p.send(EventType::MouseMove, 5, 5);
+        p.send(EventType::MouseMove, 60, 60);
+        CHECK(p.eval("o.matches(':hover') && f.matches(':hover') && id('c').matches(':hover')") == "true");
+        p.send(EventType::MouseMove, 5, 5);
+        CHECK(p.eval("o.matches(':hover') && !f.matches(':hover') && !id('c').matches(':hover')") == "true");
+        p.send(EventType::MouseMove, 5, 550);
+        const std::string got = p.eval("out.join(' ')");
+        if (got != "mouseenter:null mouseout:f frame mouseover:null frame mouseout:null mouseout:BODY mouseleave:BODY" &&
+            got != "mouseenter:null mouseout:f frame mouseover:null frame mouseout:null mouseout:HTML mouseleave:HTML")
+            std::fprintf(stderr, "  got: %s\n", got.c_str());
+        CHECK(got.rfind("mouseenter:null mouseout:f frame mouseover:null frame mouseout:null mouseout:", 0) == 0);
+    }
+}
+
+// The page's callback covers the nodes of frames: scripts and the browser forget them, too.
+void test_frame_nodes_are_reported() {
+    FramePage p("<p id=c>x</p>");
+    Document* page = const_cast<Document*>(p.b.document());
+    const auto report = page->on_node_destroyed;
+    int in_frame = 0;
+    page->on_node_destroyed = [&](Node* n) {
+        in_frame += n->owner_doc != page;
+        report(n);
+    };
+    p.eval("var held = id('c'); 0");
+    p.send(EventType::MouseMove, 60, 60);
+    p.eval("f.srcdoc = '<p>new</p>'; 0");
+    p.b.tick_frame(true, 0.016f);
+    p.b.tick_frame(true, 0.016f);
+    CHECK(in_frame > 0);
+    CHECK(p.eval("var r; try { r = String(held.textContent); } catch (e) { r = 'error'; } typeof r") == "string");
+    CHECK(p.eval("f.contentDocument.body.textContent") == "new");
+    p.send(EventType::MouseMove, 60, 60);
+    page->on_node_destroyed = report;
+}
+
 void test_transition_and_link_handlers_destroy_nodes() {
     InputPage p("<style>.t{opacity:1;transition:opacity 0.05s}#w:hover .t{opacity:.2}</style>"
                 "<div id=w><p class=t>1</p><p class=t>2</p><p class=t>3</p></div><script>var n = 0;"
@@ -1026,5 +1169,9 @@ void run_life_tests() {
     test_hover_path_survives_handlers();
     test_no_default_action_on_destroyed_target();
     test_hit_test_after_destroy();
+    test_frame_handlers_destroy_target();
+    test_frame_hit_test_after_destroy();
+    test_frame_pointer_coordinates();
+    test_frame_nodes_are_reported();
     test_transition_and_link_handlers_destroy_nodes();
 }
