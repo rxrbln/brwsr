@@ -1249,6 +1249,10 @@ struct LayoutCtx {
         return pst && pst->has_content && pst->display != Display::None && !is_out_of_flow(*pst) && !is_block_level(pst->display);
     }
 
+    bool is_block_content(const std::shared_ptr<ComputedStyle>& pst) const {
+        return pst && !is_out_of_flow(*pst) && is_block_level(pst->display);
+    }
+
     bool is_oof_content(const std::shared_ptr<ComputedStyle>& pst) const {
         return pst && pst->has_content && pst->display != Display::None && is_out_of_flow(*pst);
     }
@@ -1295,8 +1299,8 @@ struct LayoutCtx {
     }
 
     // Places the floats that are found in inline elements while the pieces of their block are collected
-    struct FloatSink { const std::vector<InlinePiece>* pieces; std::function<void(const Node*)> place; };
-    FloatSink* float_sink = nullptr;
+    struct BlockFlow;
+    BlockFlow* float_sink = nullptr;
 
     void collect_inline_pieces(const Node* node, std::vector<InlinePiece>& out, float avail_w, float containing_h,
                                float shift = 0.0f, VerticalAlign valign = VerticalAlign::Baseline, float opacity = 1.0f) {
@@ -1331,8 +1335,8 @@ struct LayoutCtx {
             add(InlinePiece::Kind::Oof, node, st);
             return;
         }
-        if (st.float_mode != FloatMode::None && float_sink && float_sink->pieces == &out) {
-            float_sink->place(node);
+        if (st.float_mode != FloatMode::None && float_sink && &float_sink->pieces == &out) {
+            float_sink->place_float(node);
             return;
         }
         if (node->tag == "br" || node->tag == "wbr") {
@@ -4820,7 +4824,7 @@ struct LayoutCtx {
         if (has_definite_h(st.min_height, containing_h)) h = std::max(h, len(st.min_height, ch, st.font_size) - pb);
         return h;
     }
-    __attribute__((noinline)) static void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
+    __attribute__((noinline)) void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
         if (is_inline_content(pst) || is_oof_content(pst)) batch.push_back({node, pst.get()});
     }
     // A control has its content in the middle of its height
@@ -4849,6 +4853,308 @@ struct LayoutCtx {
         box.children.push_back(std::move(tb));
         return bottom;
     }
+
+    // The <legend> stands in the upper border of its fieldset; cur_y goes below it
+    __attribute__((noinline)) const Node* layout_legend(LayoutBox& box, const std::vector<const Node*>& children, float& cur_y) {
+        const auto it = std::find_if(children.begin(), children.end(), [this](const Node* ch) {
+            return ch->is_element() && ch->tag == "legend" && !is_out_of_flow(style_of(ch)) && style_of(ch).float_mode == FloatMode::None;
+        });
+        if (it == children.end()) return nullptr;
+        const ComputedStyle& ls = style_of(*it);
+        const Rect& in = box.content_box;
+        const float border = box.style.border_top;
+        auto lb = layout_element(*it, in.w, -1.0f, 0.0f, 0.0f, ls.width.is_auto());
+        if (!lb) return *it;
+        const float free_w = in.w - lb->border_box.w - lb->mar_l - lb->mar_r;
+        const float lx = in.x + lb->mar_l + (!ls.margin.left.is_auto() ? 0.0f : ls.margin.right.is_auto() ? free_w * 0.5f : free_w);
+        offset_tree(*lb, lx - lb->border_box.x, box.border_box.y + std::max(0.0f, (border - lb->border_box.h) * 0.5f) - lb->border_box.y);
+        box.frame_top = std::max(0.0f, (lb->border_box.h - border) * 0.5f);
+        box.frame_gap_x = lx - box.border_box.x;
+        box.frame_gap_w = lb->border_box.w;
+        cur_y += std::max(0.0f, lb->border_box.h + lb->mar_b - border);
+        box.children.push_back(std::move(lb));
+        return *it;
+    }
+    // The room beside the floats at y
+    __attribute__((noinline)) static void float_bounds(const std::vector<FloatRect>& floats, const Rect& in, float y, float& left, float& right) {
+        left = in.x;
+        right = in.x + in.w;
+        for (const auto& fl : floats) {
+            if (y < fl.y || y >= fl.y + fl.h) continue;
+            if (fl.side == FloatMode::Left) left = std::max(left, fl.x + fl.w);
+            else right = std::min(right, fl.x);
+        }
+    }
+    // CSS 2.1 9.5: a block with a context of its own stands beside the floats, or below if it is too wide
+    __attribute__((noinline)) void beside_floats(const Node* ch, const std::vector<FloatRect>& floats, const Rect& in, float& top, float& bx, float& bw) {
+        const ComputedStyle& cst = style_of(ch);
+        const bool fixed_w = has_forced_width(ch, cst);
+        const float ml = cst.margin.left.is_auto() ? 0.0f : len(cst.margin.left, in.w, cst.font_size);
+        const float mr = cst.margin.right.is_auto() ? 0.0f : len(cst.margin.right, in.w, cst.font_size);
+        const float need = fixed_w || cst.display == Display::Table ? compute_min_content_width(ch, in.w) : 1.0f;
+        constexpr float kNone = std::numeric_limits<float>::infinity();
+        for (float below = kNone, lx, rx;; top = below, below = kNone) {
+            float_bounds(floats, in, top, lx, rx);
+            bx = std::max(in.x, lx - std::max(0.0f, ml));
+            const float room = std::min(in.x + in.w, rx + std::max(0.0f, mr)) - bx;
+            for (const auto& fl : floats) if (fl.y <= top && fl.y + fl.h > top) below = std::min(below, fl.y + fl.h);
+            if (room - ml - mr < need - 0.5f && below != kNone) continue;
+            if (!fixed_w) bw = room;
+            return;
+        }
+    }
+    // The used height, when content_box.h is that of the content
+    __attribute__((noinline)) void finish_height(LayoutBox& box, float containing_h, float forced_border_h, float least) const {
+        const ComputedStyle& st = style_of(box.node);
+        const float vert_pb = box.pad_t + box.pad_b + st.border_top + st.border_bottom, natural_h = box.content_box.h;
+        const bool whole = st.box_sizing == BoxSizing::BorderBox; // the sizes are for the border box
+        const float pb = whole ? vert_pb : 0.0f;
+        const bool definite = has_definite_h(st.height, containing_h);
+        float h = box.flow_h = natural_h;
+        if (st.aspect_ratio > 0.0f && box.content_box.w > 0.0f && !definite)
+            h = std::max(h, (whole ? box.border_box.w : box.content_box.w) / st.aspect_ratio - pb);
+        if (forced_border_h >= 0.0f) {
+            h = std::max(0.0f, forced_border_h - vert_pb);
+        } else if (definite) {
+            const float own = std::max(0.0f, len(st.height, std::max(0.0f, containing_h), st.font_size) - pb);
+            h = st.display == Display::Table || st.display == Display::TableCell ? std::max(own, h) : own; // CSS 2.1 17.5.3
+        }
+        h = std::max(h, least);
+        const float ch = std::max(0.0f, containing_h);
+        if (has_definite_h(st.max_height, containing_h)) h = std::min(h, std::max(0.0f, len(st.max_height, ch, st.font_size) - pb));
+        if (has_definite_h(st.min_height, containing_h)) h = std::max(h, len(st.min_height, ch, st.font_size) - pb);
+        box.content_box.h = h;
+        box.border_box.h = h + vert_pb;
+        if (h > natural_h) { // taller than the content: the margins inside do not reach the edge
+            box.collapses = false;
+            box.bot_mar = {};
+            box.bot_mar.add(box.mar_b);
+        }
+    }
+
+    // Where a block stands: its border at `top`, laid out with the margin `own`; `cleared`: it stays there
+    struct BlockPlace {
+        float x = 0.0f, w = 0.0f, top = 0.0f, own = 0.0f;
+        bool cleared = false;
+        size_t floats = 0; // there were before it
+    };
+
+    // The content of a block: floats, clear, margins that collapse, and inline groups.
+    // layout_element_impl() has it on the stack once for each level, so the work is in functions that are not inlined.
+    struct BlockFlow {
+        LayoutCtx& ctx;
+        LayoutBox& box;
+        const float child_ch;
+        std::vector<FloatRect> own_floats;
+        std::vector<FloatRect>& floats;
+        std::vector<InlineNode> batch;
+        std::vector<InlinePiece> pieces; // of the batch, before floats in it
+        float cur_y;
+        // CSS 2.1 8.3.1: at the top of an open box all margins belong to the box, later ones wait for what follows
+        MarginSet mar;
+        bool at_top;
+
+        BlockFlow(LayoutCtx& c, LayoutBox& b, std::vector<FloatRect>* shared, float ch)
+            : ctx(c), box(b), child_ch(ch), floats(shared ? *shared : own_floats), cur_y(b.content_box.y),
+              at_top(shared && b.pad_t == 0.0f && b.style.border_top == 0.0f) {}
+
+        const ComputedStyle& style() const { return ctx.style_of(box.node); }
+        bool open_line() const { return !batch.empty() || !pieces.empty(); }
+        float gap_with(MarginSet m) const {
+            m.add(mar);
+            return at_top ? 0.0f : m.sum();
+        }
+        void end_margins() {
+            if (at_top) box.top_mar.add(mar);
+            else cur_y += mar.sum();
+            at_top = false;
+            mar = {};
+        }
+        float clear_y(ClearMode cm, float y) const {
+            for (const auto& fl : floats)
+                if (cm == ClearMode::Both || (cm == ClearMode::Left && fl.side == FloatMode::Left) || (cm == ClearMode::Right && fl.side == FloatMode::Right))
+                    y = std::max(y, fl.y + fl.h);
+            return y;
+        }
+
+        __attribute__((noinline)) void flush(LineEnd* end_of = nullptr) {
+            if (!open_line()) return;
+            const float start_y = cur_y + gap_with({});
+            const Rect& in = box.content_box;
+            float lx, rx;
+            float_bounds(floats, in, start_y, lx, rx);
+            const size_t runs_before = box.inline_runs.size();
+            const std::vector<InlineNode> nodes = std::exchange(batch, {});
+            BlockFlow* const outer = std::exchange(ctx.float_sink, this);
+            const float h = ctx.layout_inline_group(box, nodes, lx, start_y, std::max(1.0f, rx - lx), child_ch, &floats, in.x, in.x + in.w, &pieces, end_of);
+            ctx.float_sink = outer;
+            if (end_of) return;
+            pieces.clear();
+            if (h > 0.0f || box.inline_runs.size() != runs_before) {
+                end_margins();
+                cur_y = start_y + h;
+            }
+        }
+
+        // CSS 2.1 9.5: beside the current line if there is room, else below it, and not above an earlier float
+        __attribute__((noinline)) void place_float(const Node* ch) {
+            const ComputedStyle& cst = ctx.style_of(ch);
+            const Rect& in = box.content_box;
+            LineEnd line;
+            flush(&line);
+            float fy = clear_y(cst.clear_mode, line.content ? line.y : cur_y + gap_with({}));
+            for (const auto& fl : floats) fy = std::max(fy, fl.y);
+            auto fbox = ctx.layout_element(ch, in.w, -1.0f, 0.0f, 0.0f, cst.width.is_auto());
+            if (!fbox) return;
+            const float fw = fbox->border_box.w + fbox->mar_l + fbox->mar_r, fh = fbox->border_box.h + fbox->mar_t + fbox->mar_b;
+            float lx, rx;
+            while (true) {
+                float_bounds(floats, in, fy, lx, rx);
+                if (line.content && fy < line.y + line.h) {
+                    if (rx - lx - line.used >= fw - 0.5f) break;
+                    fy = line.y + line.h;
+                    continue;
+                }
+                if (rx - lx >= fw - 0.5f || (lx == in.x && rx == in.x + in.w)) break;
+                constexpr float kNone = std::numeric_limits<float>::infinity();
+                float below = kNone;
+                for (const auto& fl : floats)
+                    if (fl.y + fl.h > fy) below = std::min(below, fl.y + fl.h);
+                if (below == kNone) break;
+                fy = below;
+            }
+            const float fx = cst.float_mode == FloatMode::Left ? lx : std::max(lx, rx - fw);
+            ctx.offset_tree(*fbox, fx + fbox->mar_l - fbox->border_box.x, fy + fbox->mar_t - fbox->border_box.y);
+            floats.push_back({fx, fy, fw, fh, cst.float_mode});
+            box.children.push_back(std::move(fbox));
+        }
+
+        // Puts a block where its margins want it
+        __attribute__((noinline)) void add_block(std::unique_ptr<LayoutBox> b, const BlockPlace& at) {
+            if (at.cleared) {
+                end_margins();
+                cur_y = at.top;
+            }
+            const float want = at.cleared ? at.top : cur_y + gap_with(b->top_mar), dy = want - at.top;
+            if (dy != 0.0f) {
+                ctx.offset_tree(*b, 0.0f, dy);
+                for (size_t i = at.floats; i < floats.size(); ++i) floats[i].y += dy;
+            }
+            if (b->collapses) {
+                if (!at.cleared) mar.add(b->top_mar);
+                mar.add(b->bot_mar);
+            } else {
+                if (at_top) mar.add(b->top_mar);
+                end_margins();
+                cur_y = want + (b->mar_t - at.own) + b->border_box.h; // a caption is over the border box
+                mar = b->bot_mar;
+            }
+            box.children.push_back(std::move(b));
+        }
+
+        BlockPlace place(const ComputedStyle& cst, const MarginSet* margins) const {
+            const Rect& in = box.content_box;
+            BlockPlace at{in.x, in.w, 0.0f, cst.margin.top.is_auto() ? 0.0f : ctx.len(cst.margin.top, in.w, cst.font_size), false, floats.size()};
+            MarginSet m;
+            m.add(at.own);
+            const float hypo = cur_y + gap_with(margins ? *margins : m);
+            at.top = clear_y(cst.clear_mode, hypo);
+            at.cleared = at.top > hypo;
+            return at;
+        }
+        __attribute__((noinline)) BlockPlace place_of(const Node* ch) {
+            flush();
+            const ComputedStyle& cst = ctx.style_of(ch);
+            const MarginSet margins = ctx.top_margins(ch, box.content_box.w);
+            const float hypo = cur_y + gap_with(margins);
+            BlockPlace at = place(cst, &margins);
+            if (!floats.empty() && ctx.is_bfc_root(ch, cst)) ctx.beside_floats(ch, floats, box.content_box, at.top, at.x, at.w);
+            at.cleared = at.top > hypo;
+            return at;
+        }
+        __attribute__((noinline)) void add_generated(const std::shared_ptr<ComputedStyle>& pst, uint32_t order) {
+            const BlockPlace at = place(*pst, nullptr);
+            if (auto b = ctx.layout_pseudo_box(box.node, *pst, at.w, child_ch, at.x, at.top - at.own, order)) add_block(std::move(b), at);
+        }
+
+        // Up to the first child: markers and ::before
+        __attribute__((noinline)) void begin() {
+            const Node* node = box.node;
+            const ComputedStyle& st = style();
+            if (st.list_style_inside) {
+                if (const ComputedStyle* marker = ctx.inside_marker(node)) batch.push_back({node, marker});
+            } else if (st.display == Display::ListItem && st.list_style != ListStyle::None && st.float_mode == FloatMode::None) {
+                InlineRun bullet;
+                bullet.node = node;
+                bullet.text = list_marker_text(ctx.list_ordinal(node), st.list_style);
+                const float marker_w = st.list_style < ListStyle::Decimal ? 16.0f : ctx.measure_text_spaced(bullet.text, st);
+                bullet.rect = {box.content_box.x - marker_w, cur_y, marker_w, ctx.line_height_of(st)};
+                bullet.color = st.color;
+                bullet.font_size = st.font_size;
+                bullet.font_family = st.font_family;
+                bullet.font_families = st.font_families;
+                bullet.visible = st.visible;
+                box.inline_runs.push_back(std::move(bullet));
+            }
+            if (ctx.is_block_content(st.before_style)) add_generated(st.before_style, box.dom_order);
+            ctx.push_generated(batch, node, st.before_style);
+        }
+
+        bool is_loose_table_part(const Node* ch) const {
+            if (!ch->is_element()) return false;
+            const ComputedStyle& cst = ctx.style_of(ch);
+            return is_table_part(cst.display) && !ctx.is_out_of_flow(cst) && cst.float_mode == FloatMode::None;
+        }
+        __attribute__((noinline)) void add_table_parts(const std::vector<const Node*>& children, size_t& i) {
+            flush();
+            end_margins();
+            cur_y = ctx.layout_loose_table_parts(box, children, i, box.content_box.x, cur_y, box.content_box.w);
+        }
+
+        bool is_block(const Node* ch) const {
+            if (!ch->is_element()) return false;
+            const ComputedStyle& cst = ctx.style_of(ch);
+            return !ctx.is_out_of_flow(cst) && cst.float_mode == FloatMode::None && (ctx.is_block_level(cst.display) || ctx.inline_has_block_descendant(ch));
+        }
+
+        // Text, inline elements, floats and what is out of the flow
+        __attribute__((noinline)) void add(const Node* ch, std::vector<DeferredOof>& deferred) {
+            if (ch->is_element()) {
+                const ComputedStyle& cst = ctx.style_of(ch);
+                if (ctx.is_out_of_flow(cst)) {
+                    if (!open_line() && ctx.is_block_level(cst.display)) {
+                        deferred.push_back({ch, 0.0f, cur_y + gap_with({}) - box.content_box.y});
+                        return;
+                    }
+                } else if (cst.float_mode != FloatMode::None) {
+                    place_float(ch);
+                    return;
+                }
+            } else if (const WhiteSpace ws = style().white_space; !open_line() && ch->is_text() && ws != WhiteSpace::Pre && ws != WhiteSpace::PreWrap &&
+                       ws != WhiteSpace::PreLine && trim_view(ch->text).empty()) {
+                return;
+            }
+            batch.push_back(ch);
+        }
+
+        // ::after, and the margins at the end; `open`: nothing keeps them inside
+        __attribute__((noinline)) void end(bool open) {
+            const ComputedStyle& st = style();
+            ctx.push_generated(batch, box.node, st.after_style);
+            flush();
+            if (ctx.is_block_content(st.after_style)) add_generated(st.after_style, ctx.end_order_of(box.node));
+            if (at_top) {
+                box.top_mar.add(mar);
+                box.collapses = open;
+            } else if (open) {
+                box.bot_mar.add(mar);
+            } else {
+                cur_y += mar.sum();
+            }
+            for (const auto& fl : own_floats) cur_y = std::max(cur_y, fl.y + fl.h);
+            box.content_box.h = std::max(0.0f, cur_y - box.content_box.y);
+        }
+    };
 
     // CSS 2.1 §10.1 & §10.6.4: resolve deferred out-of-flow boxes against their true finalized
     // containing block (nearest positioned ancestor's padding box for `absolute`, viewport for `fixed`),
@@ -5816,287 +6122,28 @@ struct LayoutCtx {
             }
             }();
         } else {
-            // Block formatting context: floats, clear, margins that collapse, and inline groups
+            // CSS 2.1 9.4.1, 9.5: blocks without a context of their own share the floats
             const bool bfc = !bfc_floats || is_bfc_root(node, st);
-            float cur_y = content_y;
             std::vector<const Node*> raw_children;
             collect_flow_children(node, raw_children);
-
-            std::vector<InlineNode> inline_batch;
-            // CSS 2.1 §9.4.1 & §9.5: share BFC float list with non-BFC block descendants
-            std::vector<FloatRect> own_floats;
-            std::vector<FloatRect>& floats = bfc ? own_floats : *bfc_floats;
-
-            const Node* legend = nullptr;
-            if (node->tag == "fieldset") {
-                for (const Node* ch : raw_children)
-                    if (!legend && ch->is_element() && ch->tag == "legend" && !is_out_of_flow(style_of(ch)) && style_of(ch).float_mode == FloatMode::None) legend = ch;
-                if (auto lb = legend ? layout_element(legend, content_w, -1.0f, 0.0f, 0.0f, style_of(legend).width.is_auto()) : nullptr) {
-                    const auto& ls = style_of(legend);
-                    const float free_w = content_w - lb->border_box.w - lb->mar_l - lb->mar_r;
-                    const float lx = content_x + lb->mar_l + (!ls.margin.left.is_auto() ? 0.0f : ls.margin.right.is_auto() ? free_w * 0.5f : free_w);
-                    offset_tree(*lb, lx - lb->border_box.x, by + std::max(0.0f, (st.border_top - lb->border_box.h) * 0.5f) - lb->border_box.y);
-                    box->frame_top = std::max(0.0f, (lb->border_box.h - st.border_top) * 0.5f);
-                    box->frame_gap_x = lx - bx;
-                    box->frame_gap_w = lb->border_box.w;
-                    cur_y += std::max(0.0f, lb->border_box.h + lb->mar_b - st.border_top);
-                    box->children.push_back(std::move(lb));
-                }
-            }
-
-            // CSS 2.1 8.3.1: at the top of an open box all margins belong to the box, later ones wait for what follows
-            MarginSet mar;
-            bool at_top = !bfc && box->pad_t == 0.0f && st.border_top == 0.0f;
-            auto gap_with = [&](MarginSet m) {
-                m.add(mar);
-                return at_top ? 0.0f : m.sum();
-            };
-            auto pending_mar = [&]() { return gap_with({}); };
-            auto end_margins = [&]() {
-                if (at_top) box->top_mar.add(mar);
-                else cur_y += mar.sum();
-                at_top = false;
-                mar = {};
-            };
-
-            auto active_bounds = [&](float y_pos, float& left_x, float& right_x) {
-                left_x = content_x;
-                right_x = content_x + content_w;
-                for (const auto& fl : floats) {
-                    if (y_pos >= fl.y && y_pos < fl.y + fl.h) {
-                        if (fl.side == FloatMode::Left) left_x = std::max(left_x, fl.x + fl.w);
-                        else right_x = std::min(right_x, fl.x);
-                    }
-                }
-            };
-
-            auto clear_y = [&](ClearMode cm, float y_pos) -> float {
-                if (cm == ClearMode::None) return y_pos;
-                for (const auto& fl : floats) {
-                    if (cm == ClearMode::Both ||
-                        (cm == ClearMode::Left && fl.side == FloatMode::Left) ||
-                        (cm == ClearMode::Right && fl.side == FloatMode::Right)) {
-                        y_pos = std::max(y_pos, fl.y + fl.h);
-                    }
-                }
-                return y_pos;
-            };
-
-            std::vector<InlinePiece> pieces; // of the batch, before floats in it
-            FloatSink sink{&pieces, {}};
-            auto flush_inlines = [&](LineEnd* end_of = nullptr) {
-                if (inline_batch.empty() && pieces.empty()) return;
-                float start_y = cur_y + pending_mar();
-                float lx = content_x, rx = content_x + content_w;
-                active_bounds(start_y, lx, rx);
-                float avail = std::max(1.0f, rx - lx);
-                size_t runs_before = box->inline_runs.size();
-                const std::vector<InlineNode> batch = std::exchange(inline_batch, {});
-                FloatSink* const outer_sink = std::exchange(float_sink, &sink);
-                float h = layout_inline_group(*box, batch, lx, start_y, avail, child_ch,
-                                              &floats, content_x, content_x + content_w, &pieces, end_of);
-                float_sink = outer_sink;
-                if (end_of) return;
-                pieces.clear();
-                if (h > 0.0f || box->inline_runs.size() != runs_before) {
-                    end_margins();
-                    cur_y = start_y + h;
-                }
-            };
-            auto place_float = [&](const Node* ch) {
-                const auto& cst = style_of(ch);
-                // CSS 2.1 9.5: beside the current line if there is room, else below it, and not above an earlier float
-                LineEnd line;
-                flush_inlines(&line);
-                float fy = clear_y(cst.clear_mode, line.content ? line.y : cur_y + pending_mar());
-                for (const auto& fl : floats) fy = std::max(fy, fl.y);
-                auto fbox = layout_element(ch, content_w, -1.0f, 0.0f, 0.0f, cst.width.is_auto());
-                if (!fbox) return;
-                float fw = fbox->border_box.w + fbox->mar_l + fbox->mar_r;
-                float fh = fbox->border_box.h + fbox->mar_t + fbox->mar_b;
-
-                // Find first vertical slot where float fits between existing floats
-                float lx = content_x, rx = content_x + content_w;
-                while (true) {
-                    active_bounds(fy, lx, rx);
-                    if (line.content && fy < line.y + line.h) {
-                        if (rx - lx - line.used >= fw - 0.5f) break;
-                        fy = line.y + line.h;
-                        continue;
-                    }
-                    if (rx - lx >= fw - 0.5f || (lx == content_x && rx == content_x + content_w)) break;
-                    float next_y = 1e9f;
-                    for (const auto& fl : floats)
-                        if (fl.y + fl.h > fy) next_y = std::min(next_y, fl.y + fl.h);
-                    if (next_y >= 1e8f) break;
-                    fy = next_y;
-                }
-                float fx = (cst.float_mode == FloatMode::Left) ? lx : std::max(lx, rx - fw);
-                offset_tree(*fbox, (fx + fbox->mar_l) - fbox->border_box.x, (fy + fbox->mar_t) - fbox->border_box.y);
-                floats.push_back({fx, fy, fw, fh, cst.float_mode});
-                box->children.push_back(std::move(fbox));
-            };
-            sink.place = place_float;
-            // Puts a block that was laid out with its border at `top` where its margins want it; `cleared`: it stays
-            auto add_block = [&](std::unique_ptr<LayoutBox> cbox, float own, float top, bool cleared, size_t floats_before) {
-                if (cleared) {
-                    end_margins();
-                    cur_y = top;
-                }
-                const float want = cleared ? top : cur_y + gap_with(cbox->top_mar), dy = want - top;
-                if (dy != 0.0f) {
-                    offset_tree(*cbox, 0.0f, dy);
-                    for (size_t fi = floats_before; fi < floats.size(); ++fi) floats[fi].y += dy;
-                }
-                if (cbox->collapses) {
-                    if (!cleared) mar.add(cbox->top_mar);
-                    mar.add(cbox->bot_mar);
-                } else {
-                    if (at_top) mar.add(cbox->top_mar);
-                    end_margins();
-                    cur_y = want + (cbox->mar_t - own) + cbox->border_box.h; // a caption is over the border box
-                    mar = cbox->bot_mar;
-                }
-                box->children.push_back(std::move(cbox));
-            };
-            auto add_pseudo = [&](const ComputedStyle& pst, uint32_t ord) {
-                const float own = pst.margin.top.is_auto() ? 0.0f : len(pst.margin.top, content_w, pst.font_size);
-                MarginSet m;
-                m.add(own);
-                const float hypo = cur_y + gap_with(m), top = clear_y(pst.clear_mode, hypo);
-                if (auto pb = layout_pseudo_box(node, pst, content_w, child_ch, content_x, top - own, ord)) add_block(std::move(pb), own, top, top > hypo, floats.size());
-            };
-
-            if (const ComputedStyle* marker = st.list_style_inside ? inside_marker(node) : nullptr) inline_batch.push_back({node, marker});
-            if (st.display == Display::ListItem && !st.list_style_inside && st.list_style != ListStyle::None && st.float_mode == FloatMode::None) {
-            [&]() NOINLINE_LAMBDA {
-                InlineRun bullet;
-                bullet.node = node;
-                bullet.text = list_marker_text(list_ordinal(node), st.list_style);
-                const float marker_w = st.list_style < ListStyle::Decimal ? 16.0f : measure_text_spaced(bullet.text, st);
-                bullet.rect = {content_x - marker_w, cur_y, marker_w, line_height_of(st)};
-                bullet.color = st.color;
-                bullet.font_size = st.font_size;
-                bullet.font_family = st.font_family;
-                bullet.font_families = st.font_families;
-                bullet.visible = st.visible;
-                box->inline_runs.push_back(std::move(bullet));
-            }();
-            }
-
-            if (st.before_style && !is_out_of_flow(*st.before_style) && is_block_level(st.before_style->display)) add_pseudo(*st.before_style, box->dom_order);
-
-            push_generated(inline_batch, node, st.before_style);
+            BlockFlow flow(*this, *box, bfc ? nullptr : bfc_floats, child_ch);
+            const Node* legend = node->tag == "fieldset" ? layout_legend(*box, raw_children, flow.cur_y) : nullptr;
+            flow.begin();
             for (size_t ci = 0; ci < raw_children.size(); ++ci) {
                 const Node* ch = raw_children[ci];
-                if (ch->is_element()) {
-                    const auto& cst = style_of(ch);
-                    if (cst.display == Display::None || ch == legend) continue;
-                    if (is_table_part(cst.display) && !is_out_of_flow(cst) && cst.float_mode == FloatMode::None) {
-                        flush_inlines();
-                        end_margins();
-                        cur_y = layout_loose_table_parts(*box, raw_children, ci, content_x, cur_y, content_w);
-                        continue;
-                    }
-                    if (is_out_of_flow(cst)) {
-                        if (inline_batch.empty() && pieces.empty() && is_block_level(cst.display)) deferred_out_of_flow.push_back({ch, 0.0f, (cur_y + pending_mar()) - content_y});
-                        else inline_batch.push_back(ch);
-                        continue;
-                    }
-                    if (cst.float_mode != FloatMode::None) {
-                        place_float(ch);
-                        continue;
-                    }
-                    if (is_block_level(cst.display) || inline_has_block_descendant(ch)) {
-                        flush_inlines();
-                        const float own = cst.margin.top.is_auto() ? 0.0f : len(cst.margin.top, content_w, cst.font_size);
-                        const float hypo = cur_y + gap_with(top_margins(ch, content_w));
-                        float top = clear_y(cst.clear_mode, hypo), bx = content_x, bw = content_w, lx = 0.0f, rx = 0.0f;
-                        // 9.5: a block with a context of its own stands beside the floats, or below if it is too wide
-                        if (!floats.empty() && is_bfc_root(ch, cst)) {
-                            const bool fixed_w = has_forced_width(ch, cst);
-                            const float ml = cst.margin.left.is_auto() ? 0.0f : len(cst.margin.left, content_w, cst.font_size);
-                            const float mr = cst.margin.right.is_auto() ? 0.0f : len(cst.margin.right, content_w, cst.font_size);
-                            const float need = fixed_w || cst.display == Display::Table ? compute_min_content_width(ch, content_w) : 1.0f;
-                            while (true) {
-                                active_bounds(top, lx, rx);
-                                bx = std::max(content_x, lx - std::max(0.0f, ml));
-                                const float room = std::min(content_x + content_w, rx + std::max(0.0f, mr)) - bx;
-                                float below = std::numeric_limits<float>::infinity();
-                                for (const auto& fl : floats) if (fl.y <= top && fl.y + fl.h > top) below = std::min(below, fl.y + fl.h);
-                                if (room - ml - mr >= need - 0.5f || below == std::numeric_limits<float>::infinity()) {
-                                    if (!fixed_w) bw = room;
-                                    break;
-                                }
-                                top = below;
-                            }
-                        }
-                        const size_t floats_before = floats.size();
-                        if (auto cbox = layout_element_impl(ch, bw, child_ch, bx, top - own, false, -1.0f, -1.0f, &floats))
-                            add_block(std::move(cbox), own, top, top > hypo, floats_before);
-                        continue;
-                    }
-                }
-                if (inline_batch.empty() && pieces.empty() && ch->is_text() &&
-                    st.white_space != WhiteSpace::Pre && st.white_space != WhiteSpace::PreWrap &&
-                    st.white_space != WhiteSpace::PreLine && trim_view(ch->text).empty()) {
-                    continue;
-                }
-                inline_batch.push_back(ch);
+                if (ch == legend || (ch->is_element() && style_of(ch).display == Display::None)) continue;
+                if (flow.is_loose_table_part(ch)) flow.add_table_parts(raw_children, ci);
+                else if (!flow.is_block(ch)) flow.add(ch, deferred_out_of_flow);
+                else if (const BlockPlace at = flow.place_of(ch); auto cbox = layout_element_impl(ch, at.w, child_ch, at.x, at.top - at.own, false, -1.0f, -1.0f, &flow.floats))
+                    flow.add_block(std::move(cbox), at);
             }
-            push_generated(inline_batch, node, st.after_style);
-            flush_inlines();
+            flow.end(!bfc && box->pad_b == 0.0f && st.border_bottom == 0.0f && forced_border_h < 0.0f && !has_definite_h(st.height, containing_h));
             pseudos_placed = true;
-
-            if (st.after_style && !is_out_of_flow(*st.after_style) && is_block_level(st.after_style->display)) add_pseudo(*st.after_style, end_order_of(node));
-
-            const bool open_bottom = !bfc && box->pad_b == 0.0f && st.border_bottom == 0.0f && forced_border_h < 0.0f && !has_definite_h(st.height, containing_h);
-            if (at_top) {
-                box->top_mar.add(mar);
-                box->collapses = open_bottom;
-            } else if (open_bottom) {
-                box->bot_mar.add(mar);
-            } else {
-                cur_y += mar.sum();
-            }
-            for (const auto& fl : own_floats) cur_y = std::max(cur_y, fl.y + fl.h);
-            box->content_box.h = std::max(0.0f, cur_y - content_y);
         }
 
         if (st.container_type == ContainerType::Size && !is_control(node) && !replaced(node)) box->content_box.h = 0.0f; // as if it was empty
         const float natural_h = box->content_box.h;
-        box->flow_h = natural_h;
-        // CSS Box Sizing L4 §6: aspect-ratio applies to all formatting contexts (Block, Flex, Grid, Table)
-        if (st.aspect_ratio > 0.0f && content_w > 0.0f && !has_definite_h(st.height, containing_h)) {
-            const float h = st.box_sizing == BoxSizing::BorderBox ? box->border_box.w / st.aspect_ratio - vert_pb : content_w / st.aspect_ratio;
-            box->content_box.h = std::max(box->content_box.h, h);
-        }
-
-        if (forced_border_h >= 0.0f) {
-            box->content_box.h = std::max(0.0f, forced_border_h - vert_pb);
-        } else if (has_definite_h(st.height, containing_h)) {
-            float h = len(st.height, std::max(0.0f, containing_h), st.font_size);
-            if (st.box_sizing == BoxSizing::BorderBox) h = std::max(0.0f, h - vert_pb);
-            box->content_box.h = st.display == Display::Table || st.display == Display::TableCell ? std::max(h, box->content_box.h) : h; // CSS 2.1 17.5.3
-        }
-        if (fills) box->content_box.h = std::max(box->content_box.h, child_ch);
-        if (has_definite_h(st.min_height, containing_h)) {
-            float mh = len(st.min_height, std::max(0.0f, containing_h), st.font_size);
-            if (st.box_sizing == BoxSizing::BorderBox) mh = std::max(0.0f, mh - vert_pb);
-            box->content_box.h = std::max(box->content_box.h, mh);
-        }
-        if (has_definite_h(st.max_height, containing_h)) {
-            float mh = len(st.max_height, std::max(0.0f, containing_h), st.font_size);
-            if (st.box_sizing == BoxSizing::BorderBox) mh = std::max(0.0f, mh - vert_pb);
-            box->content_box.h = std::min(box->content_box.h, mh);
-        }
-
-        box->border_box.h = box->content_box.h + vert_pb;
-        if (box->content_box.h > natural_h) { // taller than the content: the margins inside do not reach the edge
-            box->collapses = false;
-            box->bot_mar = {};
-            box->bot_mar.add(box->mar_b);
-        }
+        finish_height(*box, containing_h, forced_border_h, fills ? child_ch : 0.0f);
         if (is_control(node) && !is_flex_or_grid(st.display) && box->content_box.h != natural_h) {
             center_content(*box, natural_h, deferred_out_of_flow);
         }
@@ -6112,7 +6159,7 @@ struct LayoutCtx {
                 if (cur_pending_abs) cur_pending_abs->push_back(entry);
             }
         }
-        auto enqueue_oof_pseudo = [&](const std::shared_ptr<ComputedStyle>& pst, uint32_t ord) {
+        auto enqueue_oof_pseudo = [&](const std::shared_ptr<ComputedStyle>& pst, uint32_t ord) NOINLINE_LAMBDA {
             if (!pst || !is_out_of_flow(*pst) || !pst->has_content) return;
             PendingOof entry{box.get(), nullptr, pst.get(), ord, 0.0f, 0.0f};
             if (pst->position == Position::Fixed) {

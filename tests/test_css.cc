@@ -3161,6 +3161,15 @@ void test_static_positions_and_svg() {
     if (red.find("48") == std::string::npos) std::fprintf(stderr, "%s\n", red.c_str());
 }
 
+// CSS 2.1 10.7: the smallest height wins over the largest one
+void test_min_max_height() {
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><div id=a style='max-height:10px;min-height:20px'>x<br>y<br>z</div><div id=b style='height:50px;max-height:30px;min-height:40px;box-sizing:border-box;padding:5px'></div>", Url{});
+    b.update();
+    std::string r, e;
+    CHECK(b.js_engine().eval("a.offsetHeight + ' ' + b.offsetHeight", &r, &e) && r == "20 40");
+}
+
 // CSS Conditional 3: sheets and scripts get the same answer, and only what is known is supported
 void test_supports() {
     Browser b(800, 600, true);
@@ -3503,6 +3512,7 @@ void run_css_tests() {
     test_focusable();
     test_namespaces();
     test_supports();
+    test_min_max_height();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();
