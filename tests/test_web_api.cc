@@ -1011,6 +1011,26 @@ void test_disabled_sheets() {
     CHECK(same("const ks = new CSSStyleSheet(); ks.replaceSync('@media print{} @keyframes k{from{top:0}}'); [ks.cssRules[0].media[0], ks.cssRules[0].media[1], ks.cssRules[1][0].keyText].join()", "print,,0%"));
 }
 
+void test_dom_exceptions() {
+    Page p("<html><body><div id=a class=x>text</div><canvas id=c></canvas></body></html>");
+    p.eval("var why = (...l) => l.map((f) => { try { f(); return 'none'; } catch (e) { return e instanceof DOMException ? e.name : 'no DOMException ' + e; } }).join()");
+    CHECK(p.expect("why(() => document.createElement('1x'), () => document.createElement('<b>'), () => document.createElement('x-ä:y'), () => document.createElementNS(null, 'a:b c'), () => a.setAttribute('1 x', 1),"
+                   "() => a.setAttribute('', 1), () => a.setAttribute('@click', 1), () => a.toggleAttribute('a=b'))",
+                   "InvalidCharacterError,InvalidCharacterError,none,InvalidCharacterError,InvalidCharacterError,InvalidCharacterError,none,InvalidCharacterError"));
+    CHECK(p.expect("why(() => a.classList.add(''), () => a.classList.add('ok', 'a b'), () => a.classList.remove('\\t'), () => a.classList.toggle(''), () => a.classList.replace('q', ''), () => a.classList.contains('')) + a.className",
+                   "SyntaxError,InvalidCharacterError,InvalidCharacterError,SyntaxError,SyntaxError,nonex"));
+    CHECK(p.expect("const r = document.createRange(), x = document.createElement('i'); r.setStart(a.firstChild, 4); why(() => r.setStart(a.firstChild, 5), () => r.setEnd(a, -1), () => r.selectNode(x), () => r.setStartBefore(x)) + r.startOffset",
+                   "IndexSizeError,IndexSizeError,InvalidNodeTypeError,InvalidNodeTypeError4"));
+    CHECK(p.expect("const n = document.createElement('i'); why(() => a.insertAdjacentElement('x', n), () => a.insertAdjacentHTML('x', ''), () => n.insertAdjacentHTML('afterend', 'q')) + n.insertAdjacentElement('afterend', a)",
+                   "SyntaxError,SyntaxError,NoModificationAllowedErrornull"));
+    CHECK(p.expect("const g = c.getContext('2d'); g.fillStyle = '#010203'; g.fillRect(0, 0, 9, 9); const d = g.getImageData(3, 3, -2, -2); [why(() => g.getImageData(0, 0, 0, 1), () => new ImageData(0, 1), () => new ImageData(new Uint8ClampedArray(12), 2)),"
+                   "d.width, d.data[0], d.data[3], new ImageData(new Uint8ClampedArray(16), 2).height].join()", "IndexSizeError,IndexSizeError,IndexSizeError,2,1,255,2"));
+    p.eval("var got = []; const s = crypto.subtle, note = (q) => q.then(() => got.push('done'), (e) => got.push(e instanceof DOMException ? e.name : String(e)));"
+           "note(s.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign'])); note(s.importKey('jwk', {}, 'HMAC', true, [])); note(s.digest('MD5', new Uint8Array(1))); note(s.digest('SHA-256', new Uint8Array(1)));");
+    for (int i = 0; i < 3; ++i) p.js.tick_timers(20.0);
+    CHECK(p.expect("got.join()", "NotSupportedError,NotSupportedError,NotSupportedError,done"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -1057,4 +1077,5 @@ void run_web_api_tests() {
     test_adopted_sheets();
     test_shared_sheet();
     test_disabled_sheets();
+    test_dom_exceptions();
 }

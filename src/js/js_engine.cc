@@ -2277,6 +2277,39 @@ std::vector<std::string> arg_strings(JSRuntime* r, const JSVal* a, u32 argc) {
     return out;
 }
 
+// "Valid element local name" or "valid attribute local name" (DOM 1.4)
+bool valid_dom_name(std::string_view name, bool element) {
+    if (name.empty() || name.find_first_of(std::string_view(element ? "\t\n\f\r \0/>" : "\t\n\f\r \0/=>", element ? 8 : 9)) != std::string_view::npos) return false;
+    const auto alpha = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    if (!element || alpha(name[0])) return true;
+    if (name[0] != ':' && name[0] != '_' && static_cast<unsigned char>(name[0]) < 0x80) return false;
+    return std::all_of(name.begin() + 1, name.end(), [&](char c) { return alpha(c) || (c >= '0' && c <= '9') || static_cast<unsigned char>(c) >= 0x80 || std::strchr("-.:_", c); });
+}
+
+// Throws when no string of the caller is alive
+void require_dom_name(JSRuntime* r, JSVal name, bool element, bool qualified = false) {
+    JSVal error = JS_UNDEF;
+    {
+        const std::string text = r->toString(name);
+        const size_t colon = qualified ? text.find(':') : std::string::npos;
+        if (!valid_dom_name(colon == std::string::npos ? std::string_view(text) : std::string_view(text).substr(colon + 1), element))
+            error = makeDomError(r, "InvalidCharacterError", "'" + text + "' is not a valid name.");
+    }
+    if (error != JS_UNDEF) r->throwVal(error);
+}
+
+void require_tokens(JSRuntime* r, const JSVal* a, u32 n) {
+    JSVal error = JS_UNDEF;
+    for (const bool empty : {true, false})
+        for (u32 i = 0; i < n && error == JS_UNDEF; ++i) {
+            const std::string token = r->toString(a[i]);
+            if (empty ? token.empty() : token.find_first_of("\t\n\f\r ") != std::string::npos)
+                error = empty ? makeDomError(r, "SyntaxError", "The token provided must not be empty.")
+                              : makeDomError(r, "InvalidCharacterError", "The token provided ('" + token + "') contains HTML space characters, which are not valid in tokens.");
+        }
+    if (error != JS_UNDEF) r->throwVal(error);
+}
+
 // DOMTokenList: edit(ordered token set), then the update steps
 template <typename Edit>
 void update_token_list(DomBridge* br, Node* n, const char* attr, Edit&& edit) {
@@ -2760,6 +2793,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(clp, rt->internProp("add"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return JS_UNDEF;
+        require_tokens(r, a, n);
         NodeRef nd_ref(bound_node(br, th, DomBridge::Bound::ClassList));
         if (!nd_ref.get()) return JS_UNDEF;
         const char* const attr = token_attr(br, th);
@@ -2767,7 +2801,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (Node* nd = nd_ref.get()) {
             update_token_list(br, nd, attr, [&](std::vector<std::string_view>& toks) {
                 for (const auto& s : names)
-                    if (!s.empty() && std::find(toks.begin(), toks.end(), s) == toks.end()) toks.push_back(s);
+                    if (std::find(toks.begin(), toks.end(), s) == toks.end()) toks.push_back(s);
             });
         }
         return JS_UNDEF;
@@ -2775,6 +2809,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(clp, rt->internProp("remove"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ)) return JS_UNDEF;
+        require_tokens(r, a, n);
         NodeRef nd_ref(bound_node(br, th, DomBridge::Bound::ClassList));
         if (!nd_ref.get()) return JS_UNDEF;
         const char* const attr = token_attr(br, th);
@@ -2789,6 +2824,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(clp, rt->internProp("toggle"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n == 0) return JS_FALSE;
+        require_tokens(r, a, 1);
         NodeRef nd_ref(bound_node(br, th, DomBridge::Bound::ClassList));
         if (!nd_ref.get()) return JS_FALSE;
         const char* const attr = token_attr(br, th);
@@ -2797,7 +2833,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!nd) return JS_FALSE;
         const bool had = has_token(nd, attr, cls);
         const bool on = (n >= 2 && a[1] != JS_UNDEF) ? isTruthy(a[1]) : !had;
-        if (on != had && !cls.empty()) {
+        if (on != had) {
             update_token_list(br, nd, attr, [&](std::vector<std::string_view>& toks) {
                 if (on) toks.push_back(cls);
                 else toks.erase(std::remove(toks.begin(), toks.end(), cls), toks.end());
@@ -2818,6 +2854,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     rt->setObjProp(clp, rt->internProp("replace"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 n) -> JSVal {
         DomBridge* br = get_bridge(r);
         if (!br || !isTag(th, TAG_OBJ) || n < 2) return JS_FALSE;
+        require_tokens(r, a, 2);
         NodeRef nd_ref(bound_node(br, th, DomBridge::Bound::ClassList));
         if (!nd_ref.get()) return JS_FALSE;
         const char* const attr = token_attr(br, th);
@@ -6118,18 +6155,22 @@ R"JS(
     return this.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
   };
   Element.prototype.insertAdjacentElement = function(pos, el) {
-    const p = String(pos || '').toLowerCase();
-    if (p === 'beforebegin') { if (this.parentNode) this.parentNode.insertBefore(el, this); }
-    else if (p === 'afterbegin') { this.insertBefore(el, this.firstChild); }
-    else if (p === 'beforeend') { this.appendChild(el); }
-    else if (p === 'afterend') { if (this.parentNode) this.parentNode.insertBefore(el, this.nextSibling); }
+    const p = String(pos).toLowerCase();
+    if (p === 'afterbegin') this.insertBefore(el, this.firstChild);
+    else if (p === 'beforeend') this.appendChild(el);
+    else if (p !== 'beforebegin' && p !== 'afterend') throw new G.DOMException("The value provided ('" + pos + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.", 'SyntaxError');
+    else if (!this.parentNode) return null;
+    else this.parentNode.insertBefore(el, p === 'afterend' ? this.nextSibling : this);
     return el;
   };
   Element.prototype.insertAdjacentText = function(pos, text) {
     this.insertAdjacentElement(pos, G.document.createTextNode(String(text)));
   };
-  // An element like the context, as far as the parser asks for it
   Element.prototype.insertAdjacentHTML = function(pos, html) {
+    if (!/^(?:beforebegin|afterbegin|beforeend|afterend)$/i.test(pos))
+      throw new G.DOMException("The value provided ('" + pos + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.", 'SyntaxError');
+    if (/^(?:beforebegin|afterend)$/i.test(pos) && (!this.parentNode || this.parentNode.nodeType === 9))
+      throw new G.DOMException('The element has no parent.', 'NoModificationAllowedError');
     this.insertAdjacentElement(pos, _H.__brwsr_parse_fragment(/^(?:afterbegin|beforeend)$/i.test(pos) ? this : this.parentNode, String(html)));
   };
   Element.prototype.webkitMatchesSelector = function(sel) { return this.matches(sel); };
@@ -7867,6 +7908,19 @@ R"JS(
       _staticRanges.set(this, [from, o.startOffset >>> 0, o.endContainer || from, o.endOffset >>> 0]);
     }
   }
+  // Offset of a boundary point; throws as the DOM standard says
+  function _boundary(node, offset) {
+    if (!node || !node.nodeType) throw new TypeError("parameter 1 is not of type 'Node'.");
+    if (node.nodeType === 10) throw new G.DOMException('The node provided is a doctype.', 'InvalidNodeTypeError');
+    const n = offset >>> 0, length = _nodeLength(node);
+    if (n > length) throw new G.DOMException('The offset ' + n + " is larger than the node's length (" + length + ').', 'IndexSizeError');
+    return n;
+  }
+  function _parentOf(node) {
+    if (!node || !node.nodeType) throw new TypeError("parameter 1 is not of type 'Node'.");
+    if (!node.parentNode) throw new G.DOMException('the given Node has no parent.', 'InvalidNodeTypeError');
+    return node.parentNode;
+  }
   class Range extends AbstractRange {
     constructor() { super(); _rangeSet(this, 2, _scriptDocument(), 0, _scriptDocument(), 0); }
     get commonAncestorContainer() {
@@ -7880,38 +7934,33 @@ R"JS(
       return a;
     }
     setStart(node, offset) {
-      _rangeSet(this, 0, node, offset | 0);
+      _rangeSet(this, 0, node, _boundary(node, offset));
     }
     setEnd(node, offset) {
-      _rangeSet(this, 1, node, offset | 0);
+      _rangeSet(this, 1, node, _boundary(node, offset));
     }
     setStartBefore(node) {
-      if (!node || !node.parentNode) return;
-      this.setStart(node.parentNode, Math.max(0, _nodeIndex(node)));
+      this.setStart(_parentOf(node), _nodeIndex(node));
     }
     setStartAfter(node) {
-      if (!node || !node.parentNode) return;
-      this.setStart(node.parentNode, Math.max(0, _nodeIndex(node) + 1));
+      this.setStart(_parentOf(node), _nodeIndex(node) + 1);
     }
     setEndBefore(node) {
-      if (!node || !node.parentNode) return;
-      this.setEnd(node.parentNode, Math.max(0, _nodeIndex(node)));
+      this.setEnd(_parentOf(node), _nodeIndex(node));
     }
     setEndAfter(node) {
-      if (!node || !node.parentNode) return;
-      this.setEnd(node.parentNode, Math.max(0, _nodeIndex(node) + 1));
+      this.setEnd(_parentOf(node), _nodeIndex(node) + 1);
     }
     collapse(toStart) {
       if (toStart) this.setEnd(this.startContainer, this.startOffset);
       else this.setStart(this.endContainer, this.endOffset);
     }
     selectNode(node) {
-      if (!node || !node.parentNode) return;
-      const idx = Math.max(0, _nodeIndex(node));
-      _rangeSet(this, 2, node.parentNode, idx, node.parentNode, idx + 1);
+      const parent = _parentOf(node), idx = _nodeIndex(node);
+      _rangeSet(this, 2, parent, idx, parent, idx + 1);
     }
     selectNodeContents(node) {
-      if (!node) return;
+      _boundary(node, 0);
       _rangeSet(this, 2, node, 0, node, _nodeLength(node));
     }
     compareBoundaryPoints(how, sourceRange) {
@@ -8907,13 +8956,15 @@ R"JS(
     }
   }
   function _algName(alg) { return (typeof alg === 'string') ? alg : String((alg && alg.name) || ''); }
+  const _subtleKeys = /^(?:AES-GCM|AES-CTR|HMAC)$/i; // what the functions below can do
   const _subtle = {
     digest(alg, data) {
       const res = _H.__brwsr_crypto_digest(_algName(alg), data);
-      return res ? Promise.resolve(res) : Promise.reject(new Error('Unsupported digest algorithm'));
+      return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('Unsupported digest algorithm', 'NotSupportedError'));
     },
     generateKey(alg, extractable, usages) {
       const name = _algName(alg).toUpperCase();
+      if (!_subtleKeys.test(name)) return Promise.reject(new G.DOMException('Unrecognized name: ' + _algName(alg), 'NotSupportedError'));
       let byteLen = 32;
       if (name === 'AES-GCM' || name === 'AES-CTR') {
         byteLen = ((alg && alg.length) === 128) ? 16 : 32;
@@ -8926,59 +8977,61 @@ R"JS(
       return Promise.resolve(new CryptoKey('secret', extractable, typeof alg === 'string' ? { name: alg } : Object.assign({}, alg), usages, raw));
     },
     importKey(fmt, keyData, alg, extractable, usages) {
-      if (fmt !== 'raw') return Promise.reject(new Error('Unsupported key format: ' + fmt));
+      if (fmt !== 'raw') return Promise.reject(new G.DOMException('Unsupported key format: ' + fmt, 'NotSupportedError'));
+      if (!_subtleKeys.test(_algName(alg)) && !/^PBKDF2$/i.test(_algName(alg))) return Promise.reject(new G.DOMException('Unrecognized name: ' + _algName(alg), 'NotSupportedError'));
       const raw = (keyData instanceof Uint8Array) ? new Uint8Array(keyData) : new Uint8Array(keyData);
       const aobj = (typeof alg === 'string') ? { name: alg } : Object.assign({}, alg);
       return Promise.resolve(new CryptoKey('secret', extractable, aobj, usages, raw));
     },
     exportKey(fmt, key) {
       if (fmt !== 'raw' || !(key instanceof CryptoKey) || !key.extractable)
-        return Promise.reject(new Error('Key not extractable'));
+        return Promise.reject(new G.DOMException('The key is not extractable', 'InvalidAccessError'));
       const out = _H.__brwsr_crypto_copy_ab(key._raw);
       return Promise.resolve(out);
     },
     encrypt(alg, key, data) {
-      if (!(key instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      if (!(key instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
       const name = _algName(alg).toUpperCase();
       if (name === 'AES-GCM') {
         const res = _H.__brwsr_crypto_aes_gcm(true, key._raw, alg.iv, alg.additionalData || null, data);
-        return res ? Promise.resolve(res) : Promise.reject(new Error('AES-GCM encrypt failed'));
+        return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('AES-GCM encrypt failed', 'OperationError'));
       }
       if (name === 'AES-CTR') {
         const res = _H.__brwsr_crypto_aes_ctr(key._raw, alg.counter, alg.length || 64, data);
-        return res ? Promise.resolve(res) : Promise.reject(new Error('AES-CTR encrypt failed'));
+        return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('AES-CTR encrypt failed', 'OperationError'));
       }
-      return Promise.reject(new Error('Unsupported encrypt algorithm: ' + name));
+      return Promise.reject(new G.DOMException('Unsupported encrypt algorithm: ' + name, 'NotSupportedError'));
     },
     decrypt(alg, key, data) {
-      if (!(key instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      if (!(key instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
       const name = _algName(alg).toUpperCase();
       if (name === 'AES-GCM') {
         const res = _H.__brwsr_crypto_aes_gcm(false, key._raw, alg.iv, alg.additionalData || null, data);
-        return res ? Promise.resolve(res) : Promise.reject(new Error('AES-GCM decrypt/auth failed'));
+        return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('AES-GCM decrypt/auth failed', 'OperationError'));
       }
       if (name === 'AES-CTR') {
         const res = _H.__brwsr_crypto_aes_ctr(key._raw, alg.counter, alg.length || 64, data);
-        return res ? Promise.resolve(res) : Promise.reject(new Error('AES-CTR decrypt failed'));
+        return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('AES-CTR decrypt failed', 'OperationError'));
       }
-      return Promise.reject(new Error('Unsupported decrypt algorithm: ' + name));
+      return Promise.reject(new G.DOMException('Unsupported decrypt algorithm: ' + name, 'NotSupportedError'));
     },
     sign(alg, key, data) {
-      if (!(key instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      if (!(key instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
       const hash = _algName((key.algorithm && key.algorithm.hash) || (alg && alg.hash) || 'SHA-256');
       const res = _H.__brwsr_crypto_hmac_sign(hash, key._raw, data);
-      return res ? Promise.resolve(res) : Promise.reject(new Error('HMAC sign failed'));
+      return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('HMAC sign failed', 'OperationError'));
     },
     verify(alg, key, sig, data) {
-      if (!(key instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      if (!(key instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
       const hash = _algName((key.algorithm && key.algorithm.hash) || (alg && alg.hash) || 'SHA-256');
       return Promise.resolve(!!_H.__brwsr_crypto_hmac_verify(hash, key._raw, sig, data));
     },
     deriveBits(alg, baseKey, lengthBits) {
-      if (!(baseKey instanceof CryptoKey)) return Promise.reject(new Error('Invalid CryptoKey'));
+      if (!(baseKey instanceof CryptoKey)) return Promise.reject(new TypeError("parameter 2 is not of type 'CryptoKey'."));
+      if (!/^PBKDF2$/i.test(_algName(alg))) return Promise.reject(new G.DOMException('Unrecognized name: ' + _algName(alg), 'NotSupportedError'));
       const hash = _algName((alg && alg.hash) || 'SHA-256');
       const res = _H.__brwsr_crypto_pbkdf2(hash, baseKey._raw, alg.salt, alg.iterations || 1000, (lengthBits | 0) >> 3);
-      return res ? Promise.resolve(res) : Promise.reject(new Error('PBKDF2 failed'));
+      return res ? Promise.resolve(res) : Promise.reject(new G.DOMException('PBKDF2 failed', 'OperationError'));
     }
   };
   G.CryptoKey = CryptoKey;
@@ -10763,7 +10816,8 @@ R"JS(
       });
     }
     send(data) {
-      if (this.readyState !== 1 || !this._id) throw new Error('WebSocket is not open');
+      if (this.readyState === 0) throw new G.DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
+      if (this.readyState !== 1) return; // the data is lost
       if (typeof _H.__brwsr_ws_send === 'function') _H.__brwsr_ws_send(this._id, data);
     }
     close(code, reason) {
@@ -13724,26 +13778,14 @@ constexpr const char* kLazyCanvas2D = R"JS(
       else if (arguments.length === 5) this._op('drawImage', target, undefined, undefined, undefined, undefined, +a || 0, +b || 0, +c || 0, +d || 0);
       else if (arguments.length >= 9) this._op('drawImage', target, +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0, +g || 0, +h || 0);
     }
-    createImageData(w, h) {
-      let iw, ih;
-      if (w && typeof w === 'object' && typeof w.width === 'number') {
-        iw = w.width | 0; ih = w.height | 0;
-      } else {
-        iw = Math.max(0, w | 0); ih = Math.max(0, h | 0);
-      }
-      return (iw > 0 && ih > 0) ? new ImageData(iw, ih) : { width: iw, height: ih, data: new Uint8ClampedArray(0), colorSpace: 'srgb' };
-    }
-    getImageData(x, y, w, h) {
-      const iw = Math.max(0, w | 0), ih = Math.max(0, h | 0);
-      const raw = this._op('getImageData', x | 0, y | 0, iw, ih);
-      let data;
-      if (raw instanceof Uint8ClampedArray && raw.length === iw * ih * 4) {
-        data = raw;
-      } else {
-        data = new Uint8ClampedArray(iw * ih * 4);
-        if (raw && raw.length) { for (let i = 0; i < data.length && i < raw.length; i++) data[i] = raw[i]; }
-      }
-      return (iw > 0 && ih > 0) ? new ImageData(data, iw, ih) : { width: iw, height: ih, data, colorSpace: 'srgb' };
+    createImageData(w, h) { return w && typeof w === 'object' ? new ImageData(w.width, w.height) : new ImageData(Math.abs(w), Math.abs(h)); }
+    getImageData(x, y, w, h) { // a negative size reaches to the other side
+      x = Math.trunc(x) || 0; y = Math.trunc(y) || 0; w = Math.trunc(w) || 0; h = Math.trunc(h) || 0;
+      if (!w || !h) throw new G.DOMException("Failed to execute 'getImageData' on 'CanvasRenderingContext2D': The source " + (w ? 'height' : 'width') + ' is 0.', 'IndexSizeError');
+      if (w < 0) { x += w; w = -w; }
+      if (h < 0) { y += h; h = -h; }
+      const raw = this._op('getImageData', x, y, w, h);
+      return raw instanceof Uint8ClampedArray && raw.length === w * h * 4 ? new ImageData(raw, w, h) : new ImageData(w, h);
     }
     putImageData(imgData, dx, dy, sx, sy, sw, sh) {
       if (!imgData || !imgData.data) return;
@@ -13829,19 +13871,17 @@ constexpr const char* kLazyCanvas2D = R"JS(
   };
   class ImageData {
     constructor(a, b, c) {
-      let data, w, h;
-      if (a && typeof a === 'object' && typeof a.length === 'number') {
-        data = (a instanceof Uint8ClampedArray) ? a : new Uint8ClampedArray(a);
-        w = b | 0;
-        if (w <= 0) throw new RangeError('Invalid ImageData width');
-        h = (c !== undefined && typeof c === 'number') ? (c | 0) : ((data.length / (w * 4)) | 0);
-        if (h <= 0 || data.length !== w * h * 4) throw new RangeError('Invalid ImageData dimensions');
-      } else {
-        w = a | 0;
-        h = b | 0;
-        if (w <= 0 || h <= 0) throw new RangeError('Invalid ImageData dimensions');
-        data = new Uint8ClampedArray(w * h * 4);
-      }
+      const fail = (text, name) => { throw new G.DOMException("Failed to construct 'ImageData': " + text, name); };
+      const given = a !== null && typeof a === 'object', w = (given ? b : a) >>> 0;
+      let data = a, h = (given ? c : b) >>> 0;
+      if (given && !(a instanceof Uint8ClampedArray)) throw new TypeError("Failed to construct 'ImageData': parameter 1 is not of type 'Uint8ClampedArray'.");
+      if (given && (!a.length || a.length % 4)) fail('The input data length is not a multiple of 4.', 'InvalidStateError');
+      if (!w) fail('The source width is zero or not a number.', 'IndexSizeError');
+      if (given && a.length / 4 % w) fail('The input data length is not a multiple of (4 * width).', 'IndexSizeError');
+      if (given && c === undefined) h = a.length / 4 / w;
+      if (!h) fail('The source height is zero or not a number.', 'IndexSizeError');
+      if (given && a.length !== w * h * 4) fail('The input data length is not equal to (4 * width * height).', 'IndexSizeError');
+      if (!given) data = new Uint8ClampedArray(w * h * 4);
       this.width = w;
       this.height = h;
       this.data = data;
@@ -19405,6 +19445,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         auto* br = get_bridge(r);
         Node* n0 = unwrap_node(r, th);
         if (br && n0 && argc >= 2) {
+            require_dom_name(r, a[0], false);
             const uint32_t nid = n0->id;
             std::string k = r->toString(a[0]);
             std::string new_v = r->toString(a[1]);
@@ -19443,6 +19484,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         auto* br = get_bridge(r);
         Node* n0 = unwrap_node(r, th);
         if (!br || !n0 || argc == 0) return JS_FALSE;
+        require_dom_name(r, a[0], false);
         const uint32_t nid = n0->id;
         std::string k = r->toString(a[0]);
         Node* n = find_node(br, nid);
@@ -20125,6 +20167,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         auto* b2 = get_bridge(rr);
         if (!b2 || !b2->doc || ac < 1) return JS_NULL;
         Node* droot = unwrap_node(rr, th);
+        require_dom_name(rr, aa[0], true);
         auto el = b2->doc->create_element(rr->toString(aa[0]));
         Node* raw = el.get();
         raw->ns = Node::Ns::Html;
@@ -20136,6 +20179,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         auto* b2 = get_bridge(rr);
         if (!b2 || !b2->doc || ac < 2) return JS_NULL;
         Node* droot = unwrap_node(rr, th);
+        require_dom_name(rr, aa[1], true, true);
         const std::string ns = rr->toString(aa[0]);
         auto el = b2->doc->create_element(rr->toString(aa[1]));
         Node* raw = el.get();
@@ -21371,6 +21415,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         Document* doc = br ? br->doc : nullptr;
         if (!doc || argc == 0) return JS_NULL;
+        require_dom_name(r, a[0], true);
         auto el = doc->create_element(r->toString(a[0]));
         el->ns = Node::Ns::Html;
         return wrap_new_node(r, br, th, std::move(el));
@@ -21380,6 +21425,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         Document* doc = br ? br->doc : nullptr;
         if (!doc || argc < 2) return JS_NULL;
+        require_dom_name(r, a[1], true, true);
         const std::string ns = r->toString(a[0]);
         auto el = doc->create_element(r->toString(a[1]));
         el->ns = namespace_named(ns);
