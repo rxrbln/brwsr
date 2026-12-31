@@ -206,7 +206,9 @@ void init_frame_windows(DomBridge* b) {
         if (name.empty() || origin.empty()) return JS_UNDEF;
         for (Node* f : frames)
             if (f->attr("name") == name)
-                return origin_of_document(*br->engine, f->iframe_doc.get()) == origin ? fromNum(enter_window(*br->engine, f)) : JS_UNDEF;
+                // Without a document yet it has the blank one that it starts with
+                return (f->iframe_doc ? origin_of_document(*br->engine, f->iframe_doc.get()) == origin : iframe_sandbox_allows_same_origin(f))
+                           ? fromNum(enter_window(*br->engine, f)) : JS_UNDEF;
         return JS_UNDEF;
     });
     // The iframe of a window that scripts of this runtime may reach, true for the window of the runtime itself

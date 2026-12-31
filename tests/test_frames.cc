@@ -1034,8 +1034,8 @@ void test_frame_window_proxy() {
                    "true,true,true,true,1,3,,,true,true"));
     CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [parent === top, parent !== window, self === window, frameElement, length, frames[0].parent === window, parent[1] === window, parent[2] === parent.frames[2], parent[2].parent === parent, t(() => parent[3])].join()"),
                    "true,true,true,,1,true,true,true,true,SecurityError"));
-    CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [t(() => parent[2].second), t(() => parent.plain), t(() => parent.boxed), t(() => parent.nothing), t(() => parent[0].document)].join()"),
-                   "SecurityError,SecurityError,SecurityError,SecurityError,SecurityError"));
+    CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [t(() => parent[2].second), t(() => parent.plain === parent[0] && 'plain' in parent && parent.frames.plain.parent === parent), t(() => parent.boxed), t(() => parent.nothing), t(() => parent[0].document)].join()"),
+                   "SecurityError,true,SecurityError,SecurityError,SecurityError"));
     // The window outlives its frame, closed
     CHECK(p.expect(p.eval("x.remove(); [w.closed, w.length, w.parent, w.top].join()"), "true,0,,"));
 }
