@@ -1911,6 +1911,23 @@ void test_open_functions() {
     CHECK(end("a(b") == "a(b)" && end("a('b(") == "a('b(')" && end("a") == "a" && end("'\\") == "''" && end("a(\\)") == "a(\\))");
 }
 
+// style.setProperty() with a priority wins over !important of a sheet; other setters take no priority
+void test_inline_priority() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>div { width: 10px !important }</style><div id=a></div>)", Url::parse("https://priority.test/"));
+    b.update();
+    auto w = [&](const char* js) {
+        std::string out, err;
+        b.js_engine().eval(std::string("(()=>{const s=document.getElementById('a').style;") + js + "})()", &out, &err);
+        b.update();
+        return out + " " + std::to_string(static_cast<int>(b.layout_root()->find_box(b.document()->get_element_by_id("a"))->content_box.w));
+    };
+    CHECK(w("s.setProperty('width','20px');return s.cssText") == "width:20px; 10");
+    CHECK(w("s.setProperty('width','20px','important');return s.cssText+s.getPropertyPriority('width')+s.width") == "width:20px !important;important20px 20");
+    CHECK(w("s.setProperty('width','30px','urgent');s.width='40px !important';return s.width") == "20px 20");
+    CHECK(w("s.width='50px';return s.width+s.getPropertyPriority('width')") == "50px 10");
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -2280,6 +2297,7 @@ void run_css_tests() {
     test_computed_answers();
     test_builtin_sheet();
     test_open_functions();
+    test_inline_priority();
     test_outline_and_focus();
     test_many_style_sheets();
     test_animated_text_color();

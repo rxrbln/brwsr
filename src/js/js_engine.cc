@@ -2109,12 +2109,15 @@ std::string get_inline_style_prop(const Node* n, std::string_view prop_in) {
     return std::string(found);
 }
 
-void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, const std::string& val_in) {
+void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, const std::string& val_in, bool important = false) {
     if (!n || prop_in.empty()) return;
     const bool is_custom = (prop_in.size() >= 2 && prop_in[0] == '-' && prop_in[1] == '-');
     std::string prop = is_custom ? prop_in : ascii_lower(prop_in);
     std::string val_buf, style_buf;
     std::string_view val = close_blocks(trim_view(val_in), val_buf);
+    if (strip_important_view(val).size() != val.size()) return; // the priority is not a part of the value
+    std::string decl(val);
+    if (important) decl += " !important";
     std::string_view style = close_blocks(n->attr("style"), style_buf);
     auto commit = [&](const std::string& rebuilt, std::string_view old_val) {
         const bool observed = attributes_observed(b, n);
@@ -2131,7 +2134,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
         rebuilt.reserve(prop.size() + val.size() + 2);
         rebuilt += prop;
         rebuilt.push_back(':');
-        rebuilt += val;
+        rebuilt += decl;
         rebuilt.push_back(';');
         commit(rebuilt, {});
         return;
@@ -2141,6 +2144,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
     size_t match_count = 0;
     size_t match_start = 0, match_end = 0;
     std::string_view match_val;
+    bool match_important = false;
     size_t i = 0, len = style.size();
     while (i < len) {
         size_t decl_start = i;
@@ -2171,13 +2175,15 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
             ++match_count;
             match_start = decl_start;
             match_end = decl_end;
-            match_val = strip_important_view(item.substr(colon + 1));
+            const std::string_view raw = trim_view(item.substr(colon + 1));
+            match_val = strip_important_view(raw);
+            match_important = match_val.size() != raw.size();
         }
     }
 
     if (match_count == 1) {
         // Exact same value: skip DOM write and dirty flags completely!
-        if (match_val == val) return;
+        if (match_val == val && match_important == important) return;
         std::string old_val(match_val);
         std::string rebuilt;
         if (val.empty()) {
@@ -2189,7 +2195,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
             rebuilt.append(style.substr(0, match_start));
             rebuilt += prop;
             rebuilt.push_back(':');
-            rebuilt += val;
+            rebuilt += decl;
             rebuilt.push_back(';');
             rebuilt.append(style.substr(match_end));
         }
@@ -2205,7 +2211,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
         if (!rebuilt.empty() && rebuilt.back() != ';') rebuilt.push_back(';');
         rebuilt += prop;
         rebuilt.push_back(':');
-        rebuilt += val;
+        rebuilt += decl;
         rebuilt.push_back(';');
         commit(rebuilt, {});
         return;
@@ -2222,7 +2228,7 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
             if (!emitted && !val.empty()) {
                 rebuilt += prop;
                 rebuilt.push_back(':');
-                rebuilt += val;
+                rebuilt += decl;
                 rebuilt.push_back(';');
                 emitted = true;
             }
@@ -2232,12 +2238,13 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
         rebuilt += d.property;
         rebuilt.push_back(':');
         rebuilt += d.value;
+        if (d.important) rebuilt += " !important";
         rebuilt.push_back(';');
     }
     if (!emitted && !val.empty()) {
         rebuilt += prop;
         rebuilt.push_back(':');
-        rebuilt += val;
+        rebuilt += decl;
         rebuilt.push_back(';');
     }
     commit(rebuilt, old_val);
@@ -2358,7 +2365,9 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!n_ref.get()) return JS_UNDEF;
         std::string prop = r->toString(a[0]);
         std::string val = (a[1] == JS_NULL || a[1] == JS_UNDEF) ? std::string{} : r->toString(a[1]);
-        if (Node* n = n_ref.get()) set_inline_style_prop(br, n, prop, val);
+        const std::string priority = argc > 2 && a[2] != JS_NULL && a[2] != JS_UNDEF ? r->toString(a[2]) : std::string{};
+        if (!priority.empty() && !ascii_ieq(priority, "important")) return JS_UNDEF;
+        if (Node* n = n_ref.get()) set_inline_style_prop(br, n, prop, val, !priority.empty());
         return JS_UNDEF;
     }, "setProperty"));
     rt->setObjProp(b->style_proto, rt->internProp("getPropertyValue"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -2371,6 +2380,18 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!n) return fromPtr(TAG_STR, r->emptyStr);
         return fromPtr(TAG_STR, r->newString(get_inline_style_prop(n, prop)));
     }, "getPropertyValue"));
+    rt->setObjProp(b->style_proto, rt->internProp("getPropertyPriority"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        NodeRef n_ref(br && argc > 0 && isTag(th, TAG_OBJ) ? bound_node(br, th, DomBridge::Bound::Style) : nullptr);
+        bool important = false;
+        if (n_ref.get()) {
+            const std::string name = r->toString(a[0]);
+            const Node* n = n_ref.get();
+            if (n) for (const auto& d : parse_inline_style(n->attr("style")))
+                if (inline_prop_matches(d.property, name.rfind("--", 0) == 0 ? name : ascii_lower(name), name.rfind("--", 0) == 0)) important = d.important;
+        }
+        return fromPtr(TAG_STR, r->newString(important ? "important" : ""));
+    }, "getPropertyPriority"));
     rt->setObjProp(b->style_proto, rt->internProp("removeProperty"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 1 || !isTag(th, TAG_OBJ)) return fromPtr(TAG_STR, r->emptyStr);
