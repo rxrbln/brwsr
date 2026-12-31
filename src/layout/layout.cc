@@ -2702,7 +2702,7 @@ struct LayoutCtx {
         const bool reversed = (st.flex_dir == FlexDir::RowReverse || st.flex_dir == FlexDir::ColumnReverse);
 
         JustifyContent eff_jc = st.justify_content == JustifyContent::Stretch ? JustifyContent::FlexStart : st.justify_content;
-        if (reversed) {
+        if (reversed && !is_row) {
             if (eff_jc == JustifyContent::FlexStart) eff_jc = JustifyContent::FlexEnd;
             else if (eff_jc == JustifyContent::FlexEnd) eff_jc = JustifyContent::FlexStart;
         }
@@ -2732,7 +2732,8 @@ struct LayoutCtx {
         std::stable_sort(items.begin(), items.end(), [&](const Node* a, const Node* b) {
             return style_of(a).order < style_of(b).order;
         });
-        if (reversed) std::reverse(items.begin(), items.end());
+        if (reversed && !is_row) std::reverse(items.begin(), items.end());
+        const bool mirrored = is_row && reversed != (st.direction == Direction::Rtl); // rows are laid out from the left and mirrored
 
         // Column flex layout (CSS Flexbox L1 §9.2-9.7)
         if (!is_row) {
@@ -3285,7 +3286,9 @@ struct LayoutCtx {
                         if (relaid) fi.laid = std::move(relaid);
                     }
                 }
+                if (mirrored) std::swap(ml, mr);
                 float ix = x + ml;
+                if (mirrored) ix = content_x + content_w - (ix - content_x) - fi.laid->border_box.w;
                 offset_tree(*fi.laid, ix - fi.laid->border_box.x, iy - fi.laid->border_box.y);
                 x += ml + fi.laid->border_box.w + mr;
                 if (i + 1 < line.size()) x += st.col_gap + extra_gap;
@@ -4679,18 +4682,15 @@ struct LayoutCtx {
     }
 
     // Not inlined: layout_element_impl() is on the stack once for each level of the page
-    __attribute__((noinline)) static float align_shift(BlockAlign align, float free_w) {
-        if (free_w <= 0.0f || align == BlockAlign::None) return 0.0f;
-        return align == BlockAlign::Center ? free_w * 0.5f : free_w;
+    __attribute__((noinline)) static float align_shift(const ComputedStyle& parent, float free_w) {
+        if (free_w > 0.0f && parent.block_align != BlockAlign::None) return parent.block_align == BlockAlign::Center ? free_w * 0.5f : free_w;
+        return parent.direction == Direction::Rtl && !is_flex_or_grid(parent.display) ? free_w : 0.0f; // CSS 2.1 10.3.3
     }
     __attribute__((noinline)) float within_min_max_h(const ComputedStyle& st, float h, float containing_h, float pb) const {
         const float ch = std::max(0.0f, containing_h);
         if (has_definite_h(st.max_height, containing_h)) h = std::min(h, std::max(0.0f, len(st.max_height, ch, st.font_size) - pb));
         if (has_definite_h(st.min_height, containing_h)) h = std::max(h, len(st.min_height, ch, st.font_size) - pb);
         return h;
-    }
-    __attribute__((noinline)) bool has_block_in_flow(const LayoutBox& b) const {
-        return std::any_of(b.children.begin(), b.children.end(), [this](const auto& c) { return !c->inline_fragment && !is_out_of_flow(c->style); });
     }
     __attribute__((noinline)) static void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
         batch.push_back({node, pst.get()});
@@ -5038,7 +5038,7 @@ struct LayoutCtx {
         } else if (!has_forced_w && !shrink_to_fit && st.margin.left.is_auto() && border_w < containing_w) {
             bx = x + (containing_w - border_w - box->mar_r);
         } else if (const Node* p = node->parent; p && p->is_element() && !has_forced_w && !shrink_to_fit && !st.margin.right.is_auto()) {
-            bx += align_shift(style_of(p).block_align, containing_w - border_w - box->mar_l - box->mar_r);
+            bx += align_shift(style_of(p), containing_w - border_w - box->mar_l - box->mar_r);
         }
         float by = y + box->mar_t;
 

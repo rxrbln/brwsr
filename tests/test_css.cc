@@ -2060,6 +2060,35 @@ void test_flex_column_lines() {
     }
 }
 
+// CSS Flexbox 5.1: rows from the right; numbers of the reference engine
+void test_reversed_rows() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0;line-height:0}.f{display:flex;flex-direction:row-reverse;width:100px}u{height:20px;width:30px}</style>
+        <div class=f id=a0><u id=a1></u><u id=a2 style="margin-left:5px"></u></div>
+        <div class=f id=b0 style="flex-wrap:wrap"><u id=b1></u><u id=b2></u><u id=b3></u><u id=b4 style="width:40px"></u></div>
+        <div class=f id=c0 style="justify-content:flex-end"><u id=c1></u><u id=c2></u></div>
+        <div class=f id=d0 style="justify-content:space-between"><u id=d1></u><u id=d2></u></div>
+        <div class=f id=e0><u id=e1 style="margin-left:auto"></u><u id=e2></u></div>
+        <div class=f id=f0 style="flex-direction:row;direction:rtl"><u id=f1></u><u id=f2 style="margin-right:7px"></u></div>
+        <div class=f id=g0 style="direction:rtl"><u id=g1></u><u id=g2></u></div>
+        <div style="direction:rtl;width:200px" id=h0><div id=h1 style="width:50px;height:10px"></div><div id=h2 style="width:50px;height:10px;margin-right:20px"></div><div id=h3 style="width:250px;height:10px"></div></div>
+        <div class=f id=i0 style="gap:4px"><u id=i1 style="flex:1"></u><u id=i2 style="flex:2"></u></div>)_", Url::parse("https://reversed-rows.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w; } want[] = {
+        {"a0", 0, 0, 100}, {"a1", 70, 0, 30}, {"a2", 40, 0, 30}, {"b0", 0, 20, 100}, {"b1", 70, 20, 30}, {"b2", 40, 20, 30}, {"b3", 10, 20, 30},
+        {"b4", 60, 40, 40}, {"c0", 0, 60, 100}, {"c1", 30, 60, 30}, {"c2", 0, 60, 30}, {"d0", 0, 80, 100}, {"d1", 70, 80, 30}, {"d2", 0, 80, 30},
+        {"e0", 0, 100, 100}, {"e1", 70, 100, 30}, {"e2", 0, 100, 30}, {"f0", 0, 120, 100}, {"f1", 70, 120, 30}, {"f2", 33, 120, 30},
+        {"g0", 0, 140, 100}, {"g1", 0, 140, 30}, {"g2", 30, 140, 30}, {"h0", 0, 160, 200}, {"h1", 150, 160, 50}, {"h2", 130, 170, 50},
+        {"h3", -50, 180, 250}, {"i0", 0, 190, 100}, {"i1", 68, 190, 32}, {"i2", 0, 190, 64}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f;
+        if (!ok) std::fprintf(stderr, "reversed_rows %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.w, w.x, w.y, w.w);
+        CHECK(ok);
+    }
+}
+
 // CSS 2.1 17.5.3: content of cells that are taller than it; numbers of the reference engine
 void test_cell_alignment() {
     Browser b(1280, 800, true);
@@ -2818,6 +2847,7 @@ void run_css_tests() {
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();
+    test_reversed_rows();
     test_cell_alignment();
     test_margins_collapse();
     test_item_baselines();
