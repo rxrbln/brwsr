@@ -168,6 +168,20 @@ struct GridAreaRect {
     int row_span = 1;
     int col_start = 1; // 1-based
     int col_span = 1;
+
+    bool operator==(const GridAreaRect&) const = default;
+};
+
+// With its own comparison: krnl's unordered_map has none
+struct GridAreas : std::unordered_map<std::string, GridAreaRect> {
+    bool operator==(const GridAreas& o) const {
+        if (size() != o.size()) return false;
+        for (const auto& [name, rect] : *this) {
+            const auto it = o.find(name);
+            if (it == o.end() || !(it->second == rect)) return false;
+        }
+        return true;
+    }
 };
 
 struct GridLine {
@@ -176,6 +190,7 @@ struct GridLine {
     bool is_auto() const { return line == 0 && span == 0; }
     bool is_line() const { return line != 0; }
     bool is_span() const { return span > 0; }
+    bool operator==(const GridLine&) const = default;
 };
 
 struct Length {
@@ -185,6 +200,7 @@ struct Length {
     Unit  unit = Unit::Auto;
     MathRef math{}; // for Calc: replaces both values; calc_pct is not 0 then
 
+    bool operator==(const Length&) const = default;
     bool is_auto() const { return unit == Unit::Auto; }
     bool is_intrinsic() const {
         return unit == Unit::MaxContent || unit == Unit::MinContent || unit == Unit::FitContent;
@@ -224,6 +240,7 @@ struct GridTrack {
 
     static GridTrack single(Length l) { return {l, l, false}; }
     static GridTrack minmax(Length lo, Length hi) { return {lo, hi, true}; }
+    bool operator==(const GridTrack&) const = default;
     bool is_auto() const { return !is_minmax && max_len.is_auto(); }
     bool is_intrinsic() const { return !is_minmax && max_len.is_intrinsic(); }
 };
@@ -234,10 +251,14 @@ struct GridAutoRepeat {
     size_t at = 0;                 // where they are in the track list
     size_t count = 1;              // how often they are there now
     bool fit = false;              // auto-fit: no more tracks than the items need
+
+    bool operator==(const GridAutoRepeat&) const = default;
 };
 
 struct Edges {
     Length top = Length::px(0), right = Length::px(0), bottom = Length::px(0), left = Length::px(0);
+
+    bool operator==(const Edges&) const = default;
 };
 
 struct BoxShadow {
@@ -245,6 +266,8 @@ struct BoxShadow {
     Color color = Color::clear();
     bool  present = false;
     bool  inset = false;
+
+    bool operator==(const BoxShadow&) const = default;
 };
 
 struct CssGradient {
@@ -257,6 +280,8 @@ struct CssGradient {
     float center_y = 0.5f;
     std::vector<std::pair<float, Color>> stops;
     std::vector<uint8_t> stop_is_px; // parallel to stops: 1 if pos is px, 0 if normalized 0..1
+
+    bool operator==(const CssGradient&) const = default;
 };
 
 struct ClipPath {
@@ -274,6 +299,8 @@ struct ClipPath {
     bool   farthest_side = false;
     bool   even_odd = false;
     std::vector<std::pair<Length, Length>> points;
+
+    bool operator==(const ClipPath&) const = default;
 };
 
 struct TransformOp {
@@ -288,6 +315,8 @@ struct TransformOp {
     Length tx = Length::px(0);
     Length ty = Length::px(0);
     float  v[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+
+    bool operator==(const TransformOp&) const = default;
 };
 
 // Parent-pointer layered custom property map: O(1) child overrides without cloning :root vars,
@@ -613,7 +642,7 @@ struct ComputedStyle {
     GridAutoRepeat grid_rows_repeat;
     bool     grid_subgrid_cols = false;
     bool     grid_subgrid_rows = false;
-    std::unordered_map<std::string, GridAreaRect> grid_areas;
+    GridAreas grid_areas;
     std::string grid_area_name;
     bool     grid_auto_flow_col = false;
     GridTrack grid_auto_col = GridTrack::single(Length::auto_len());
@@ -642,6 +671,8 @@ struct ComputedStyle {
     // Generated pseudo-element styles (::before / ::after when content is set)
     std::shared_ptr<ComputedStyle> before_style;
     std::shared_ptr<ComputedStyle> after_style;
+
+    bool operator==(const ComputedStyle&) const = default;
 };
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
@@ -669,6 +700,9 @@ void compute_styles_subtree(const Document& doc, const Node* subtree_root,
                             const MediaEnv& env, StyleMap& styles,
                             StyleRuleCache* cache = nullptr);
 
+// Called before a style is set, replaced or dropped, null where there is none; the first call for a node counts.
+using StyleObserver = std::function<void(const Node*, const ComputedStyle* old_style, const ComputedStyle* new_style)>;
+
 // Repeats the auto-fill or auto-fit tracks in `tracks` as often as they fit into `size`, at least once; a size below 0
 // is not known. `needed` limits auto-fit: the number of tracks that the items take, 0 for no limit.
 void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float size, float gap, size_t needed,
@@ -678,8 +712,10 @@ void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float 
 std::string format_counter(int value, ListStyle style);
 std::string list_marker_text(int ordinal, ListStyle style);
 
-// Called with each style that is about to be replaced or dropped; the first call for a node counts.
-using StyleObserver = std::function<void(const Node*, const ComputedStyle&)>;
+enum class StyleChange : uint8_t { None, Paint, Layout };
+StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b);
+// Copies everything that compare_styles() counts as Paint; not the radii, as layout computes those of text runs.
+void copy_paint_style(ComputedStyle& to, const ComputedStyle& from);
 
 // Smart incremental style update: handles full dirty (`doc.dirty_style` or empty `styles`)
 // or subtree-only dirty (`doc.has_subtree_dirty_style`) automatically and clears dirty flags.

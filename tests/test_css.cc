@@ -6,6 +6,8 @@
 #include "css/css.h"
 #include "css/invalidation.h"
 #include "css/style.h"
+#include "gfx/image.h"
+#include "gfx/paint.h"
 #include "html/parser.h"
 
 #include <chrono>
@@ -1421,6 +1423,144 @@ void test_hover_events() {
     }
 }
 
+// Every value of every command that the painter makes of the boxes
+std::string display_text(const LayoutBox& root) {
+    DisplayList dl;
+    build_display_list(&root, dl);
+    std::string out;
+    auto num = [&](auto... v) {
+        char buf[48];
+        ((std::snprintf(buf, sizeof buf, " %g", static_cast<double>(v)), out += buf), ...);
+    };
+    auto rect = [&](const Rect& r) { num(r.x, r.y, r.w, r.h); };
+    auto color = [&](Color c) { num(c.r, c.g, c.b, c.a); };
+    auto radii = [&](const CornerRadii& r) { num(r.tl, r.tr, r.br, r.bl); };
+    auto dump = [&](const std::vector<DrawCmd>& cmds) {
+        for (const DrawCmd& c : cmds) {
+            num(static_cast<int>(c.op), c.radius, c.opacity, c.bt, c.br, c.bb, c.bl, static_cast<int>(c.border_style), c.blur, c.shadow_dx, c.shadow_dy,
+                c.shadow_spread, c.shadow_inset, c.font_size, c.font_weight, c.font_italic, c.letter_spacing, c.underline, c.line_through, c.repeat_x, c.repeat_y);
+            rect(c.rect);
+            rect(c.tile);
+            radii(c.radii);
+            for (Color k : {c.color, c.ct, c.cr, c.cb, c.cl}) color(k);
+            for (float f : c.transform) num(f);
+            if (c.image) num(c.image->width, c.image->height, std::hash<std::string_view>{}({reinterpret_cast<const char*>(c.image->rgba.data()), c.image->rgba.size()}) % 1000000);
+            if (c.layer) num(c.layer->opacity, static_cast<int>(c.layer->blend), c.layer->filters.size());
+            if (c.gradient) {
+                num(static_cast<int>(c.gradient->kind), c.gradient->x0, c.gradient->y0, c.gradient->x1, c.gradient->y1, c.gradient->opacity);
+                radii(c.gradient->radii);
+                for (int i = 0; i < c.gradient->stop_count; ++i) {
+                    num(c.gradient->stops[i].position);
+                    color(c.gradient->stops[i].color);
+                }
+            }
+            out += " " + c.text + "\n";
+        }
+        out += "--\n";
+    };
+    color(dl.clear_color);
+    dump(dl.cmds);
+    for (const StickyLayer& s : dl.sticky_layers) dump(s.cmds);
+    dump(dl.fixed_cmds);
+    return out;
+}
+
+std::string painted_text(const LayoutBox& root) {
+    std::string out = display_text(root);
+    char buf[256];
+    auto color = [&](Color c) {
+        std::snprintf(buf, sizeof buf, " %02x%02x%02x%02x", c.r, c.g, c.b, c.a);
+        out += buf;
+    };
+    std::vector<const LayoutBox*> work{&root};
+    while (!work.empty()) {
+        const LayoutBox& b = *work.back();
+        work.pop_back();
+        const ComputedStyle& s = b.style;
+        std::snprintf(buf, sizeof buf, "%u [%g %g %g %g] op%g r%g,%g o%g sh%d,%g g%zu pe%d u%d", b.node ? b.node->id : 0u, b.border_box.x, b.border_box.y,
+                      b.border_box.w, b.border_box.h, s.opacity, s.border_radius_tl, s.border_radius_br, s.outline_width, s.shadow.present, s.shadow.blur,
+                      s.bg_gradient.stops.size(), s.pointer_events_none, s.underline);
+        out += buf;
+        if (const auto* mask = s.custom_props ? s.custom_props->find_local("-brwsr-mask-image") : nullptr; mask && !mask->removed) out += " " + mask->kv.second;
+        for (Color c : {s.color, s.background, s.border_top_color, s.border_left_color, s.outline_color}) color(c);
+        for (const InlineRun& r : b.inline_runs) {
+            std::snprintf(buf, sizeof buf, "\n  run %u [%g %g %g %g] op%g r%g u%d l%d ", r.node ? r.node->id : 0u, r.rect.x, r.rect.y, r.rect.w, r.rect.h,
+                          r.opacity, r.border_radii.tl, r.underline, r.line_through);
+            out += buf + r.text;
+            color(r.color);
+            color(r.background);
+        }
+        out += "\n";
+        for (const auto& ch : b.children) work.push_back(ch.get());
+    }
+    return out;
+}
+
+// A restyle that moves nothing keeps the boxes, and they look as if they were laid out again
+void test_repaint_without_layout() {
+    const char* decls[] = {"color:#f00", "background:#0f0", "text-decoration:underline", "opacity:.5", "border-radius:4px", "box-shadow:0 0 5px #00f",
+                           "outline:2px solid #f0f", "border-color:#0ff", "pointer-events:none", "background:linear-gradient(#f00,#00f)",
+                           "text-decoration:line-through;color:#00f",
+                           "background:#00f;mask-image:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><circle cx='4' cy='4' r='4'/></svg>\")",
+                           "padding-left:9px", "font-size:30px", "display:none", "transform:scale(2)", "visibility:hidden"};
+    const size_t n_paint = 12;
+    std::string css = "body{margin:0} div,p{border:1px solid #999} #f,#g{display:flex} #q::before{content:'x'} #w{writing-mode:vertical-rl;height:80px} #z{display:contents}";
+    for (size_t k = 0; k < std::size(decls); ++k) css += " .k" + std::to_string(k) + "{" + decls[k] + "}";
+    Browser b(600, 500, true);
+    b.load_html("<html><head><style>" + css + "</style></head><body id=y><div id=a>text <span id=s>inline <i id=i>nested</i> <b>b</b></span> tail</div>"
+                "<ul><li id=l>item</li><li id=m><p>block</p></li></ul><a id=f>flex text<b>b</b></a><div id=g><p id=p>x</p></div>"
+                "<table id=t><tr id=r><td id=c>cell</td></tr></table><input id=n value=v><input id=o type=checkbox checked><svg id=v width=10 height=10></svg>"
+                "<div id=q>pseudo</div><div id=h>light</div><button id=u>btn</button><div id=w>vert</div><s id=z>contents <u id=x>u</u></s></body></html>",
+                Url::parse("http://127.0.0.1:1/"));
+    CHECK(b.js_engine().eval("document.getElementById('h').attachShadow({mode:'open'}).innerHTML='<p>in shadow</p><slot></slot>'"));
+    b.update();
+    Document& d = *b.document()->root->owner_doc;
+    const std::string_view plain = " a i p r c u "; // nothing here may force a layout
+    const char* ids[] = {"y", "a", "s", "i", "l", "m", "f", "g", "p", "t", "r", "c", "n", "o", "v", "q", "h", "u", "w", "z", "x"};
+    size_t n_kept = 0;
+    // Whether the boxes were kept; `same` tells if they look like those of a complete layout
+    auto change = [&](const char* id, const std::string& cls, bool& same) {
+        const LayoutBox* before = b.layout_root();
+        Node* n = d.get_element_by_id(id);
+        n->set_attr("class", cls);
+        mark_attr_mutated(&d, n, "class");
+        b.update();
+        const bool kept = b.layout_root() == before;
+        const std::string got = painted_text(*b.layout_root());
+        d.dirty_layout = true;
+        b.update();
+        same = got == painted_text(*b.layout_root());
+        n_kept += kept;
+        return kept;
+    };
+    for (const char* id : ids) {
+        for (size_t k = 0; k < std::size(decls); ++k) {
+            for (const std::string& cls : {"k" + std::to_string(k), std::string()}) {
+                bool ok = false;
+                const bool kept = change(id, cls, ok);
+                if (k >= n_paint && plain.find(" " + std::string(id) + " ") != std::string_view::npos) ok &= !kept;
+                if (k < 3 && plain.find(" " + std::string(id) + " ") != std::string_view::npos) ok &= kept;
+                if (!ok) std::fprintf(stderr, "repaint: #%s {%s} '%s' kept=%d\n", id, decls[k], cls.c_str(), kept);
+                CHECK(ok);
+            }
+        }
+    }
+    // Several changes on top of each other, in nested elements
+    std::mt19937 rng(7);
+    n_kept = 0;
+    for (int step = 0; step < 600; ++step) {
+        std::string cls;
+        for (size_t k = 0; k < std::size(decls); ++k)
+            if (rng() % (k < n_paint ? 5 : 60) == 0) cls += "k" + std::to_string(k) + " ";
+        const char* id = ids[rng() % std::size(ids)];
+        bool same = false;
+        const bool kept = change(id, cls, same);
+        if (!same) std::fprintf(stderr, "repaint: step %d #%s '%s' kept=%d\n", step, id, cls.c_str(), kept);
+        CHECK(same);
+    }
+    CHECK(n_kept > 100);
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1455,4 +1595,5 @@ void run_css_tests() {
     test_list_styles();
     test_transitions_on_restyle();
     test_hover_events();
+    test_repaint_without_layout();
 }

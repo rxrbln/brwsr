@@ -4174,6 +4174,80 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     return false;
 }
 
+// Whether the boxes stay as they are; adds the node to `repaint` when its box or text runs must be repainted.
+bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
+                              std::vector<const Node*>& repaint) const {
+    const StyleChange change = compare_styles(old_style, new_style);
+    if (change == StyleChange::None) return true;
+    if (change == StyleChange::Layout || !n->is_element()) return false;
+    const std::string& t = n->tag;
+    // Layout gives these boxes or their contents a style of their own
+    if (t == "input" || t == "select" || t == "textarea" || t == "svg" || new_style.display == Display::Table) return false;
+    const bool text = old_style.color != new_style.color || old_style.underline != new_style.underline ||
+                      old_style.line_through != new_style.line_through;
+    // List markers have the color only, vertical text has no background
+    const bool background = old_style.background != new_style.background;
+    if (new_style.display == Display::ListItem && new_style.list_style != ListStyle::None &&
+        (background || old_style.underline != new_style.underline || old_style.line_through != new_style.line_through)) return false;
+    if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
+    if (text && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
+    if (!_layout->find_box(n)) {
+        // Inline text: the runs have a copy of the color, background and decoration only
+        ComputedStyle rest = old_style;
+        rest.color = new_style.color;
+        rest.background = new_style.background;
+        rest.underline = new_style.underline;
+        rest.line_through = new_style.line_through;
+        if (new_style.before_style || new_style.after_style || compare_styles(rest, new_style) != StyleChange::None) return false;
+    }
+    repaint.push_back(n);
+    return true;
+}
+
+// Copies paint-only changes to the boxes and text runs; false when the text of a node is not where it is expected.
+bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
+    std::unordered_map<const Node*, const ComputedStyle*> runs_of;
+    std::unordered_set<LayoutBox*> boxes;
+    auto box_of = [&](const Node* n) { return const_cast<LayoutBox*>(_layout->find_box(n)); };
+    for (const Node* n : nodes) {
+        const auto it = _styles.find(n);
+        if (it == _styles.end()) return false;
+        const ComputedStyle& st = it->second;
+        LayoutBox* box = box_of(n);
+        if (box) copy_paint_style(box->style, st);
+        bool has_text = false;
+        for (const auto& ch : n->children) {
+            if (!ch->is_text() || trim_view(ch->text).empty()) continue;
+            has_text = true;
+            if (LayoutBox* tb = box_of(ch.get())) {
+                // Text directly in a flex or grid container: a box without background and effects
+                ComputedStyle own = tb->style;
+                copy_paint_style(tb->style, st);
+                tb->style.background = own.background;
+                tb->style.shadow = own.shadow;
+                tb->style.opacity = own.opacity;
+                boxes.insert(tb);
+            }
+        }
+        for (const Node* p = n; !box && p; p = p->parent) box = box_of(p);
+        if (box) boxes.insert(box);
+        if (has_text || (st.display == Display::ListItem && st.list_style != ListStyle::None)) runs_of.emplace(n, &st);
+    }
+    std::unordered_set<const Node*> found;
+    for (LayoutBox* box : boxes) {
+        for (InlineRun& run : box->inline_runs) {
+            const auto it = runs_of.find(run.node);
+            if (it == runs_of.end()) continue;
+            run.color = it->second->color;
+            run.background = it->second->background;
+            run.underline = it->second->underline;
+            run.line_through = it->second->line_through;
+            found.insert(run.node);
+        }
+    }
+    return found.size() == runs_of.size();
+}
+
 void Browser::recompute_styles() {
     if (!_doc) return;
     if (_doc->stylesheets_dirty || !_sheets_synced) {
@@ -4186,28 +4260,7 @@ void Browser::recompute_styles() {
     const bool subtrees = !_doc->dirty_style && _doc->has_subtree_dirty_style && !_styles.empty();
     bool need_layout = !subtrees || _doc->dirty_layout || !_layout;
     std::vector<Node*> dirty_roots;
-    auto sync_boxes = [&] {
-        // Paint-only inline style change: sync ONLY the dirty LayoutBox subtrees in-place!
-        std::function<void(LayoutBox*)> sync_box = [&](LayoutBox* b) {
-            if (!b) return;
-            if (b->node) {
-                if (auto sit = _styles.find(b->node); sit != _styles.end()) {
-                    b->style = sit->second;
-                    for (auto& run : b->inline_runs) {
-                        if (run.node == b->node || (run.node && run.node->parent == b->node)) {
-                            run.color = b->style.color;
-                        }
-                    }
-                }
-            }
-            for (auto& ch : b->children) sync_box(ch.get());
-        };
-        for (Node* root : dirty_roots) {
-            if (LayoutBox* lb = const_cast<LayoutBox*>(_layout->find_box(root))) {
-                sync_box(lb);
-            }
-        }
-    };
+    std::vector<const Node*> repaint; // changed, but not in a way that moves anything
 
     // Compact TransitionSnap: only what transitions interpolate, instead of keeping
     // a 2x full StyleMap copy (~68 MB) alive during compute_styles()!
@@ -4219,7 +4272,7 @@ void Browser::recompute_styles() {
         bool shown = true;
     };
     std::unordered_map<const Node*, TransitionSnap> prev_snaps;
-    const StyleObserver snap = [&prev_snaps](const Node* n, const ComputedStyle& ps) {
+    auto snap = [&prev_snaps](const Node* n, const ComputedStyle& ps) {
         TransitionSnap ts;
         ts.shown = ps.display != Display::None;
         ts.opacity = ps.opacity;
@@ -4228,8 +4281,14 @@ void Browser::recompute_styles() {
         extract_transform_values(ps, ts.tx, ts.ty, ts.sx, ts.sy, ts.rot);
         prev_snaps.emplace(n, ts);
     };
+    const StyleObserver observe = [&](const Node* n, const ComputedStyle* old_style, const ComputedStyle* new_style) {
+        if (!need_layout) {
+            if (!old_style || !new_style || !can_keep_layout(n, *old_style, *new_style, repaint)) need_layout = true;
+        }
+        if (old_style) snap(n, *old_style);
+    };
     if (subtrees) {
-        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &dirty_roots, snap);
+        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &dirty_roots, observe);
     } else {
         // Often a stylesheet arrived: that must not fade in what had no transition before
         for (const auto& [n, ps] : _styles)
@@ -4362,8 +4421,7 @@ void Browser::recompute_styles() {
     _animated_nodes.assign(animated.begin(), animated.end());
     _has_active_animations = !_animated_nodes.empty();
     _doc->dirty_style = false;
-    if (need_layout) _doc->dirty_layout = true;
-    else sync_boxes();
+    if (need_layout || !repaint_in_place(repaint)) _doc->dirty_layout = true;
     _doc->dirty_paint = true;
 }
 

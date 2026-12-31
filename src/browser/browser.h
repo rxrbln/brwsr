@@ -325,6 +325,9 @@ private:
     int64_t initial_load_elapsed_ms() const;
     int64_t initial_load_remaining_ms() const;
     void recompute_styles();
+    bool can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
+                         std::vector<const Node*>& repaint) const;
+    bool repaint_in_place(const std::vector<const Node*>& nodes);
     void paint_chrome(std::vector<DrawCmd>& dst);
     const Stylesheet* sheet_cache_get(const std::string& key);
     void sheet_cache_put(const std::string& key, Stylesheet sheet);

@@ -243,17 +243,18 @@ void SelectorDeps::add_shadow_sheet(const Stylesheet& sheet) {
 
 void SelectorDeps::spread(Node& n, Reach reach) {
     Document* doc = n.owner_doc;
+    // The new styles decide whether a layout is needed
     if (reach.flags & Reach::Everything) return doc->mark_style_dirty();
     if (reach.flags & Reach::Family) {
         Node* p = n.parent;
-        doc->mark_style_dirty(p && p->shadow_host ? p->shadow_host : p);
+        doc->mark_style_dirty(p && p->shadow_host ? p->shadow_host : p, false);
         return;
     }
-    if (reach.flags & (Reach::Self | Reach::Subtree)) doc->mark_style_dirty(&n);
+    if (reach.flags & (Reach::Self | Reach::Subtree)) doc->mark_style_dirty(&n, false);
     if (reach.flags & Reach::Siblings) {
         uint32_t left = reach.next;
         for (Node* s = n.next_element_sibling(); s && left > 0; s = s->next_element_sibling()) {
-            doc->mark_style_dirty(s);
+            doc->mark_style_dirty(s, false);
             if (left != Reach::kAll) --left;
         }
     }

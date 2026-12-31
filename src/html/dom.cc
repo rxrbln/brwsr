@@ -804,6 +804,12 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
     }
 }
 
+// Such content is drawn from the DOM when layout runs.
+bool in_svg(const Node* n) {
+    while (n && n->tag != "svg") n = n->parent;
+    return n;
+}
+
 // Attributes that layout, painting and presentational hints never read
 bool only_selectors_read(const Node* n, std::string_view name) {
     if (ascii_istarts_with(name, "data-")) {
@@ -812,9 +818,7 @@ bool only_selectors_read(const Node* n, std::string_view name) {
                !ascii_ieq(name, "role") && !ascii_ieq(name, "tabindex") && !ascii_ieq(name, "content")) {
         return false;
     }
-    for (; n; n = n->parent)
-        if (n->tag == "svg") return false; // drawn from the DOM, with references by id
-    return true;
+    return !in_svg(n); // references by id
 }
 
 } // namespace
@@ -837,6 +841,8 @@ void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool 
         if (own != doc && own->needs_style_recompute()) doc->dirty_paint = true;
         return;
     }
+    // Restyling finds out whether an inline style needs a layout
+    if (ascii_ieq(name, "style")) affects_layout = in_svg(target);
     mark_mutated(doc, target, true, affects_layout, false);
     // Assignment to another slot changes what nodes elsewhere inherit
     if (ascii_ieq(name, "slot") && target->parent && target->parent->shadow_root) own->mark_style_dirty(target->parent);

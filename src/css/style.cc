@@ -4960,7 +4960,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
 
     const auto [it, fresh] = out.emplace(node, ComputedStyle{});
-    if (!fresh && before_replace && *before_replace) (*before_replace)(node, it->second);
+    if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &it->second, &st);
     if (rule_index.has_counters && !counters_touched) {
         auto uses = [](const ComputedStyle& s) {
             auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty()); };
@@ -4973,7 +4973,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         walk_nodes(node, true, [&](const Node* n) {
             const auto old = n != node ? out.find(n) : out.end();
             if (old == out.end()) return;
-            if (before_replace && *before_replace) (*before_replace)(n, old->second);
+            if (before_replace && *before_replace) (*before_replace)(n, &old->second, nullptr);
             out.erase(old);
         });
     }
@@ -5497,7 +5497,7 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
     if (!doc.dirty_style) roots = collect_restyle_roots(doc.root.get());
     if (doc.dirty_style || !restyle_subtrees(doc, roots, author_sheets, env, styles, cache, &before_replace)) {
         if (before_replace)
-            for (const auto& [n, st] : styles) before_replace(n, st);
+            for (const auto& [n, st] : styles) before_replace(n, &st, nullptr);
         styles = compute_styles(doc, author_sheets, env, cache);
         clear_dirty_subtree_flags(doc.root.get());
         roots.assign(1, doc.root.get());
@@ -5536,6 +5536,47 @@ void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float 
     out.insert(out.end(), first + static_cast<std::ptrdiff_t>(rep.count * rep.tracks.size()), tracks.end());
     tracks = std::move(out);
     rep.count = count;
+}
+
+void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
+    to.custom_props = from.custom_props;
+    to.color = from.color;
+    to.svg_fill = from.svg_fill;
+    to.underline = from.underline;
+    to.line_through = from.line_through;
+    to.opacity = from.opacity;
+    to.shadow = from.shadow;
+    to.background = from.background;
+    to.bg_gradient = from.bg_gradient;
+    to.bg_size = from.bg_size;
+    to.bg_size_w = from.bg_size_w;
+    to.bg_size_h = from.bg_size_h;
+    to.bg_repeat = from.bg_repeat;
+    to.bg_clip_text = from.bg_clip_text;
+    to.bg_pos_x = from.bg_pos_x;
+    to.bg_pos_y = from.bg_pos_y;
+    to.border_top_color = from.border_top_color;
+    to.border_right_color = from.border_right_color;
+    to.border_bottom_color = from.border_bottom_color;
+    to.border_left_color = from.border_left_color;
+    to.outline_width = from.outline_width;
+    to.outline_color = from.outline_color;
+    to.outline_style = from.outline_style;
+    to.outline_offset = from.outline_offset;
+    to.pointer_events_none = from.pointer_events_none;
+}
+
+static bool same_masks(const CustomPropMap* a, const CustomPropMap* b) {
+    if (a == b) return true;
+    for (std::string_view key : {"-brwsr-mask-image", "-brwsr-mask-size", "-brwsr-mask-repeat", "-brwsr-mask-position"}) {
+        auto value = [key](const CustomPropMap* m) {
+            const auto* e = m ? m->find_local(key) : nullptr;
+            return e && !e->removed ? &e->kv.second : nullptr;
+        };
+        const std::string *x = value(a), *y = value(b);
+        if ((x == nullptr) != (y == nullptr) || (x && *x != *y)) return false;
+    }
+    return true;
 }
 
 std::string format_counter(int value, ListStyle style) {
@@ -5578,6 +5619,29 @@ std::string format_counter(int value, ListStyle style) {
 
 std::string list_marker_text(int ordinal, ListStyle style) {
     return format_counter(ordinal, style) + (style >= ListStyle::Decimal ? ". " : "");
+}
+
+StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
+    ComputedStyle t = a;
+    // Neither layout nor paint reads these; the painter finds masks in the element's own custom properties
+    if (same_masks(a.custom_props.get(), b.custom_props.get())) t.custom_props = b.custom_props;
+    t.animation_name = b.animation_name;
+    t.animation_duration = b.animation_duration;
+    t.animation_delay = b.animation_delay;
+    t.animation_iterations = b.animation_iterations;
+    t.animation_infinite = b.animation_infinite;
+    t.animation_alternate = b.animation_alternate;
+    t.transition_property = b.transition_property;
+    t.transition_duration = b.transition_duration;
+    if (font_family_lists_equal(a.font_families, b.font_families)) t.font_families = b.font_families;
+    auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {
+        return x == y || (x && y && compare_styles(*x, *y) == StyleChange::None);
+    };
+    if (same(a.before_style, b.before_style)) t.before_style = b.before_style;
+    if (same(a.after_style, b.after_style)) t.after_style = b.after_style;
+    if (t == b) return StyleChange::None;
+    copy_paint_style(t, b);
+    return t == b ? StyleChange::Paint : StyleChange::Layout;
 }
 
 const CustomPropMap::Entry* CustomPropMap::find_local(std::string_view key) const noexcept {
