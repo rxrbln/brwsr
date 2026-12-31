@@ -10,6 +10,7 @@
 #include "html/parser.h"
 #include "media/jit_dsp.h"
 #include "media/media.h"
+#include "media/media_types.h"
 #include "net/security.h"
 
 #include <algorithm>
@@ -129,6 +130,7 @@ std::string html_escape(std::string_view s) {
     return out;
 }
 
+// Without image/avif: palette and intra block copy of AV1 come out wrong
 bool is_supported_image_type(std::string_view type) {
     std::string_view trimmed = trim_view(type);
     if (trimmed.empty()) return true;
@@ -137,7 +139,7 @@ bool is_supported_image_type(std::string_view type) {
     if (essence.empty()) return true;
     return ascii_ieq(essence, "image/png") || ascii_ieq(essence, "image/jpeg") ||
            ascii_ieq(essence, "image/jpg") || ascii_ieq(essence, "image/webp") ||
-           ascii_ieq(essence, "image/jxl") || ascii_ieq(essence, "image/avif") ||
+           ascii_ieq(essence, "image/jxl") ||
            ascii_ieq(essence, "image/gif") || ascii_ieq(essence, "image/bmp") ||
            ascii_ieq(essence, "image/x-icon") || ascii_ieq(essence, "image/vnd.microsoft.icon") ||
            ascii_ieq(essence, "image/svg+xml");
@@ -1558,7 +1560,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!n) return {};
         MediaElementPlayer* mp = ensure_media_player(n);
         if (!mp) return {};
-        if (op == "load") { load_media_element(n, arg); return "1"; }
+        if (op == "load") {
+            mp->failed_sources.clear();
+            load_media_element(n, arg);
+            return "1";
+        }
         if (op == "play") {
             load_media_element(n);
             if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
@@ -3825,13 +3831,13 @@ bool Browser::drain_async_fetches() {
             if (!mn) continue;
             MediaElementPlayer* mp = ensure_media_player(mn);
             if (!mp || mp->current_src != rm.meta.url) continue;
-            if (!rm.ok) {
-                mp->network_state = 3;
-                continue;
-            }
             const uint8_t* ptr = rm.resp ? rm.resp->body.data() : rm.bytes.data();
             const size_t sz = rm.resp ? rm.resp->body.size() : rm.bytes.size();
-            if (mp->load_bytes(ptr, sz, mn)) {
+            if (!rm.ok || !mp->load_bytes(ptr, sz, mn)) {
+                mp->network_state = 3;
+                mp->failed_sources.push_back(rm.meta.url);
+                load_media_element(mn, {}, !_headless);
+            } else {
                 if (mn->has_attr("autoplay")) {
                     if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
                     mp->play();
@@ -6253,13 +6259,17 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
     std::string raw(override_src);
     std::string mime_hint(node->attr("type"));
     if (raw.empty()) raw = std::string(node->attr("src"));
-    if (raw.empty()) {
+    const bool from_list = raw.empty();
+    if (from_list) {
         for (const auto& ch : node->children) {
-            if (ch->is_element() && ch->tag == "source" && ch->has_attr("src")) {
-                raw = std::string(ch->attr("src"));
-                if (mime_hint.empty()) mime_hint = std::string(ch->attr("type"));
-                break;
-            }
+            if (!ch->is_element() || ch->tag != "source" || !ch->has_attr("src")) continue;
+            const std::string_view type = trim_view(ch->attr("type"));
+            if (!type.empty() && play_support(type) == MediaSupport::No) continue;
+            const auto& failed = mp->failed_sources;
+            if (std::find(failed.begin(), failed.end(), Url::resolve(base_url(), ch->attr("src")).str()) != failed.end()) continue;
+            raw = std::string(ch->attr("src"));
+            if (mime_hint.empty()) mime_hint = std::string(type);
+            break;
         }
     }
     if (raw.empty() || ascii_istarts_with(raw, "blob:")) return;
@@ -6280,6 +6290,13 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
         if (!_headless) _audio.clear();
     }
     mp->current_src = ustr;
+    // HTML 4.8.11.5: a <source> that fails hands over to the next one
+    auto failed = [&] {
+        mp->network_state = 3;
+        if (!from_list) return;
+        mp->failed_sources.push_back(ustr);
+        load_media_element(node, {}, allow_async, allow_remote);
+    };
     HttpRequest req = page_request(u, node->tag == "audio" ? RequestDestination::Audio : RequestDestination::Video);
     apply_crossorigin(req.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
 #ifndef BRWSR_KRNL
@@ -6352,33 +6369,28 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
             6, {}, 3500);
         if (!head_ok || streamed_bytes.empty()) {
             (void)sr;
-            mp->network_state = 3;
-            return;
+            return failed();
         }
         media_data = streamed_bytes.data();
         media_size = streamed_bytes.size();
     } else {
         res = _http.fetch_shared(req);
-        if (!res || !res->ok() || res->body.empty()) {
-            mp->network_state = 3;
-            return;
-        }
+        if (!res || !res->ok() || res->body.empty()) return failed();
         media_data = res->body.data();
         media_size = res->body.size();
     }
-    if (mp->load_bytes(media_data, media_size, node)) {
-        if (node->has_attr("autoplay")) {
-            if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
-            mp->play();
-        }
-        mp->sync_node_ui(node);
-        if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
-        _js.dispatch_event(node, "loadedmetadata");
-        _js.dispatch_event(node, "canplay");
-        if (!mp->paused) {
-            _js.dispatch_event(node, "play");
-            _js.dispatch_event(node, "playing");
-        }
+    if (!mp->load_bytes(media_data, media_size, node)) return failed();
+    if (node->has_attr("autoplay")) {
+        if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
+        mp->play();
+    }
+    mp->sync_node_ui(node);
+    if (_doc) { _doc->dirty_layout = true; _doc->dirty_paint = true; }
+    _js.dispatch_event(node, "loadedmetadata");
+    _js.dispatch_event(node, "canplay");
+    if (!mp->paused) {
+        _js.dispatch_event(node, "play");
+        _js.dispatch_event(node, "playing");
     }
 }
 

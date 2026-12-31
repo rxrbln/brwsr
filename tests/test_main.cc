@@ -2067,7 +2067,7 @@ void test_rivr_media_jit_and_binary_streaming() {
         CHECK(b.js_engine().eval("window.__fetchAb", &s) && s == "0,1,127,128,254,255");
         CHECK(b.js_engine().eval("window.__stream", &s) && s == "false:0,1,127,128,254,255");
         CHECK(b.js_engine().eval("window.__xhrAb", &s) && s == "0,1,127,128,254,255");
-        CHECK(b.js_engine().eval("window.__mseCodecs", &s) && s == "true,true,true,true,true");
+        CHECK(b.js_engine().eval("window.__mseCodecs", &s) && s == "true,false,false,true,true");
     }
 
     // 3. End-to-end dual-track MSE playback in MediaElementPlayer with rivr JIT DSP active:
@@ -3890,7 +3890,7 @@ void test_agent4_net_security_quic() {
     }
 
 #ifndef BRWSR_KRNL
-    // 7. Loopback HTTP/1.1 integration test: Disk Cache, 304 Conditional Revalidation, Accept: image/avif, Alt-Svc & CORS Preflight
+    // 7. Loopback HTTP/1.1 integration test: Disk Cache, 304 Conditional Revalidation, Accept, Alt-Svc & CORS Preflight
     {
         int srv = brwsr::sockets::socket(AF_INET, SOCK_STREAM, 0);
         CHECK(srv >= 0);
@@ -4010,13 +4010,13 @@ void test_agent4_net_security_quic() {
                 const std::string& cache_dir = http_cache.path;
                 std::string base = "http://127.0.0.1:" + std::to_string(port);
 
-                // Client 1 fetches /cached -> persists to disk, discovers Alt-Svc, advertises image/avif
+                // Client 1 fetches /cached -> persists to disk, discovers Alt-Svc
                 {
                     brwsr::HttpClient c1;
                     c1.set_cache_dir(cache_dir);
                     auto r1 = c1.fetch(base + "/cached");
                     CHECK(r1.ok() && r1.body_text() == "hello-disk-cache");
-                    CHECK(saw_avif.load());
+                    CHECK(!saw_avif.load()); // not all of its coding tools come out right
                     brwsr::AltSvcEndpoint ep;
                     CHECK(c1.get_alt_svc_h3(brwsr::Url::parse(base + "/cached"), ep) &&
                           ep.protocol == "h3" && ep.port == 443);

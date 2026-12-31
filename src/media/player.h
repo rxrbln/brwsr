@@ -142,6 +142,7 @@ public:
     uint32_t video_width = 0;
     uint32_t video_height = 0;
     std::string current_src;
+    std::vector<std::string> failed_sources; // <source> addresses that gave nothing to play
 
     size_t decoded_audio_frames() const;
     size_t buffered_audio_frames() const;

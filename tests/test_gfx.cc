@@ -13,6 +13,7 @@
 #include "gfx/paint_damage.h"
 #include "gfx/sw_raster.h"
 #include "html/parser.h"
+#include "media/media_types.h"
 
 #include <algorithm>
 #include <array>
@@ -2062,6 +2063,78 @@ void test_mix_blend_modes_and_isolation() {
     CHECK(p.is(120, 140, 0, 0, 0, 2));       // multiply(#0f0, #f00) without isolation = black
 }
 
+// 32x32, one frame: blue in VP9, green in H.264 with BT.709 named in the stream
+constexpr const char* kVp9Webm =
+    "GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAAHGEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHG"
+    "TbuMU6uEElTDZ1OsggEiTbuMU6uEHFO7a1OsggGw7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmoCrXsYMPQkBNgIRMYXZmV0GETGF2ZkSJiECPQAAA"
+    "AAAAFlSua9euAQAAAAAAAE7XgQFzxYgAAAAAAAAAAZyBACK1nIN1bmSIgQCGhVZfVlA5g4EBI+ODhDuaygDgkLCBILqBIJqBAlWwhFW5gQFV"
+    "7oEA7AEAAAAAAAACAAASVMNn1HNz0WPAi2PFiAAAAAAAAAABZ8icRaOHRU5DT0RFUkSHj0xhdmMgbGlidnB4LXZwOWfIoUWjiERVUkFUSU9O"
+    "RIeTMDA6MDA6MDEuMDAwMDAwMDAwAB9DtnWw54EAo6uBAACAgkmDQgAB8AH2ADgkHBhKAAAwYAAAEN//+Ph3/////MkH///+REAAHFO7a5G7"
+    "j7OBALeK94EB8YIBe/CBAw==";
+constexpr const char* kH264Mp4 =
+    "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAL3bW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAA"
+    "AAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAkZ0cmFrAAAAXHRraGQAAAAD"
+    "AAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAACAAAAAgAAAAAAAk"
+    "ZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAAAAABAAAAAAG+bWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAABAAAAAQABVxAAAAAAALWhkbHIAAAAA"
+    "AAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAABaW1pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAA"
+    "AQAAAAx1cmwgAAAAAQAAASlzdGJsAAAAxXN0c2QAAAAAAAAAAQAAALVhdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAACAAIABIAAAASAAAAAAA"
+    "AAABDExhdmMgbGlieDI2NAAAAAAAAAAAAAAAAAAAAAAAAAAAGP//AAAAO2F2Y0MBZAAK/+EAHWdkAAqscgRJbAWoCAgKAAADAAIAAAMABB4kSwjA"
+    "AQAHaOhDgQyyLP34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAA+AAAAAAAAAAYc3R0cwAAAAAAAAABAAAAAQAAQAAAAAAcc3RzYwAA"
+    "AAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAAHwAAAAEAAAAUc3RjbwAAAAAAAAABAAADJwAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhk"
+    "bHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACdtZGF0AAAAG2WIgQAFf/7ugr4FNDPd8IhRCx7+Fc+OT1xH/Q==";
+
+// Only what decodes right is announced, and a <source> that cannot be played hands over to the next
+void test_media_sources() {
+    const std::string webm = std::string("data:video/webm;base64,") + kVp9Webm;
+    const std::string mp4 = std::string("data:video/mp4;base64,") + kH264Mp4;
+    const std::string poster = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E"
+                               "%3Crect width='32' height='32' fill='red'/%3E%3C/svg%3E";
+    const std::string video = "<video muted style=\"display:block;width:100px;height:100px\" ";
+    Page p(video + ">" "<source src='" + webm + "' type='video/webm; codecs=vp9'><source src='" + mp4 + "' type='video/mp4'></video>" +
+           video + "><source src='" + webm + "'><source src='" + mp4 + "'></video>" +
+           video + "poster=\"" + poster + "\"><source src='" + webm + "'></video>" +
+           video + "poster=\"" + poster + "\" src='" + webm + "'></video>");
+    CHECK(p.is(50, 50, 48, 192, 64, 6));
+    CHECK(p.is(50, 150, 48, 192, 64, 6));
+    CHECK(p.is(50, 250, 255, 0, 0));
+    CHECK(p.is(50, 350, 255, 0, 0));
+
+    const struct { const char* type; MediaSupport play; bool mse, record; } types[] = {
+        {"video/mp4", MediaSupport::Maybe, true, true},
+        {"video/mp4; codecs=\"avc1.64001F, mp4a.40.2\"", MediaSupport::Probably, true, true},
+        {"video/mp4; codecs=avc1.42E01E", MediaSupport::Probably, true, true},
+        {"video/mp4; codecs=\"avc1.6E001F\"", MediaSupport::No, false, false},
+        {"video/mp4; codecs=\"av01.0.04M.08\"", MediaSupport::No, false, false},
+        {"video/mp4; codecs=\"hvc1.1.6.L93.B0\"", MediaSupport::No, false, false},
+        {"video/mp4; codecs=\"avc1.64001F, ec-3\"", MediaSupport::No, false, false},
+        {"video/webm", MediaSupport::No, false, true},
+        {"video/webm; codecs=\"vp09.00.10.08\"", MediaSupport::No, false, false},
+        {"video/webm;codecs=vp8,opus", MediaSupport::No, false, false},
+        {"video/webm;codecs=h264,opus", MediaSupport::Probably, true, true},
+        {"audio/webm; codecs=opus", MediaSupport::Probably, true, true},
+        {"audio/webm; codecs=vorbis", MediaSupport::No, false, false},
+        {"AUDIO/MPEG", MediaSupport::Maybe, true, false},
+        {"audio/wav", MediaSupport::Probably, true, false},
+        {"text/plain", MediaSupport::No, false, false},
+    };
+    for (const auto& t : types) {
+        const bool ok = play_support(t.type) == t.play && mse_type_supported(t.type) == t.mse &&
+                        recorder_type_supported(t.type) == t.record;
+        if (!ok) std::fprintf(stderr, "  media type %s\n", t.type);
+        CHECK(ok);
+    }
+    if (p.b.js_engine().available()) {
+        std::string s;
+        CHECK(p.b.js_engine().eval("const v = document.createElement('video'); [v.canPlayType('video/webm; codecs=vp9'),"
+                                   " v.canPlayType('video/mp4'), v.canPlayType('video/mp4; codecs=avc1.64001f'),"
+                                   " MediaSource.isTypeSupported('video/mp4; codecs=av01.0.04M.08'),"
+                                   " MediaRecorder.isTypeSupported('video/webm;codecs=vp9'),"
+                                   " MediaRecorder.isTypeSupported(new MediaRecorder(new MediaStream()).mimeType)].join()", &s) &&
+              s == ",maybe,probably,false,false,true");
+    }
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -2108,6 +2181,7 @@ void run_gfx_tests() {
     test_svg_default_fill();
     test_svg_fill_change();
     test_canvas_size();
+    test_media_sources();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {

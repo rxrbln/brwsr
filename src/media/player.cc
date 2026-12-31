@@ -4,6 +4,8 @@
 
 #include "media/player.h"
 
+#include "media/media_types.h"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1607,6 +1609,12 @@ AudioWindowPolicy audio_window_policy(uint32_t rate) {
     };
 }
 
+// True if the pipeline has a video track whose codec comes out right
+bool plays_video(const media::MediaPipeline& pipe) {
+    const media::StreamInfo* vs = pipe.video_stream();
+    return pipe.has_video_decoder() && vs && decodes_video(vs->codec);
+}
+
 // Helper: step an open MediaPipeline's audio decoder for up to max_frames or max_ms,
 // resampling chunks to (dst_rate, dst_ch) and splicing cleanly past skip_before_us / skip_packets.
 struct AudioStepResult {
@@ -1734,8 +1742,8 @@ struct MediaElementPlayer::AsyncVideoState {
                               int64_t max_ms,
                               StepResult& res) {
         res = StepResult{};
-        if (!pipe.is_open() || !pipe.has_video_decoder() || max_new_frames == 0) {
-            res.eof = !pipe.is_open() || !pipe.has_video_decoder();
+        if (!pipe.is_open() || !plays_video(pipe) || max_new_frames == 0) {
+            res.eof = !pipe.is_open() || !plays_video(pipe);
             return;
         }
 
@@ -1863,35 +1871,6 @@ bool decode_audio_bytes(const uint8_t* data, size_t len,
 
 namespace {
 
-std::string ascii_lower_str(std::string_view s) {
-    std::string out(s.size(), '\0');
-    for (size_t i = 0; i < s.size(); ++i) {
-        char c = s[i];
-        out[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
-    }
-    return out;
-}
-
-std::string_view trim_sv(std::string_view s) {
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) s.remove_prefix(1);
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n')) s.remove_suffix(1);
-    return s;
-}
-
-bool is_supported_mse_codec(std::string_view codec) {
-    codec = trim_sv(codec);
-    if (codec.empty()) return false;
-    auto starts = [&](std::string_view pre) {
-        return codec.size() >= pre.size() && codec.compare(0, pre.size(), pre) == 0;
-    };
-    return starts("avc1") || starts("avc3") || codec == "h264" ||
-           codec == "vp8" || codec == "vp9" || starts("vp09") ||
-           starts("av01") || codec == "mjpeg" ||
-           starts("mp4a") || codec == "aac" ||
-           codec == "opus" || codec == "flac" ||
-           codec == "mp3" || codec == "pcm" || codec == "1";
-}
-
 // Smart append helper: handles sequential/chunked WAV seamlessly while preserving
 // exact byte-level concatenation for fMP4 (ftyp/moov/moof/mdat), WebM, Ogg, FLAC, MP3, ADTS AAC.
 void append_media_bytes_smart(std::vector<uint8_t>& buf, const uint8_t* data, size_t len) {
@@ -1945,49 +1924,7 @@ void append_media_bytes_smart(std::vector<uint8_t>& buf, const uint8_t* data, si
 
 } // namespace
 
-bool MseRegistry::is_type_supported(std::string_view mime) {
-    std::string low = ascii_lower_str(trim_sv(mime));
-    if (low.empty()) return false;
-    size_t semi = low.find(';');
-    std::string_view base = trim_sv(semi == std::string::npos ? std::string_view(low) : std::string_view(low).substr(0, semi));
-    const bool ok_base =
-        base == "video/mp4" || base == "audio/mp4" ||
-        base == "video/webm" || base == "audio/webm" ||
-        base == "audio/wav" || base == "audio/wave" || base == "audio/x-wav" ||
-        base == "audio/mpeg" || base == "audio/mp3" ||
-        base == "audio/aac" || base == "audio/aacp" ||
-        base == "audio/flac" || base == "audio/x-flac" ||
-        base == "audio/ogg" || base == "video/ogg" ||
-        base == "video/x-mjpeg";
-    if (!ok_base) return false;
-    if (semi == std::string::npos) return true;
-
-    std::string_view params = std::string_view(low).substr(semi + 1);
-    size_t cpos = params.find("codecs=");
-    if (cpos == std::string_view::npos) return true;
-    std::string_view cval = trim_sv(params.substr(cpos + 7));
-    if (!cval.empty() && (cval.front() == '"' || cval.front() == '\'')) {
-        char q = cval.front();
-        cval.remove_prefix(1);
-        size_t endq = cval.find(q);
-        if (endq != std::string_view::npos) cval = cval.substr(0, endq);
-    } else {
-        size_t endp = cval.find(';');
-        if (endp != std::string_view::npos) cval = cval.substr(0, endp);
-    }
-    if (cval.empty()) return false;
-    size_t pos = 0;
-    int count = 0;
-    while (pos < cval.size()) {
-        size_t comma = cval.find(',', pos);
-        std::string_view tok = (comma == std::string_view::npos) ? cval.substr(pos) : cval.substr(pos, comma - pos);
-        if (!is_supported_mse_codec(tok)) return false;
-        ++count;
-        if (comma == std::string_view::npos) break;
-        pos = comma + 1;
-    }
-    return count > 0;
-}
+bool MseRegistry::is_type_supported(std::string_view mime) { return mse_type_supported(mime); }
 
 void MseRegistry::merge_range(std::vector<TimeRange>& ranges, double start, double end) {
     if (!std::isfinite(start) || !std::isfinite(end)) return;
@@ -2593,13 +2530,14 @@ bool MediaElementPlayer::probe_metadata(const std::vector<uint8_t>& buf, bool wa
     double d = static_cast<double>(pipe.duration_us()) * 1e-6;
     if (d > duration) duration = d;
     if (pipe.has_audio_decoder()) _audio_has_track = true;
-    if (want_video) {
+    const bool has_video = plays_video(pipe);
+    if (want_video && has_video) {
         if (const auto* vs = pipe.video_stream()) {
             if (vs->width > 0) video_width = vs->width;
             if (vs->height > 0) video_height = vs->height;
         }
     }
-    return true;
+    return has_video || pipe.has_audio_decoder();
 }
 
 bool MediaElementPlayer::append_bytes(const uint8_t* data, size_t len, Node* target_node, std::string_view mime_hint) {
@@ -2908,8 +2846,10 @@ bool MediaElementPlayer::decode_video_initial(const std::vector<uint8_t>& buf,
     double d = static_cast<double>(pipe->duration_us()) * 1e-6;
     if (d > duration) duration = d;
     if (pipe->has_audio_decoder()) _audio_has_track = true;
+    const bool has_video = plays_video(*pipe);
+    if (!has_video && !pipe->has_audio_decoder()) return false;
 
-    if (const auto* vs = pipe->video_stream()) {
+    if (const auto* vs = has_video ? pipe->video_stream() : nullptr) {
         if (vs->width > 0) video_width = vs->width;
         if (vs->height > 0) video_height = vs->height;
     }
@@ -2920,7 +2860,7 @@ bool MediaElementPlayer::decode_video_initial(const std::vector<uint8_t>& buf,
     const size_t win_bytes  = std::max<size_t>(2u * 1024u * 1024u, prof.video_window_bytes);
     const size_t cap_frames = std::min(max_video_frames, win_frames);
 
-    if (pipe->has_video_decoder() && cap_frames > 0) {
+    if (has_video && cap_frames > 0) {
         pipe->seek_us(0);
         const int64_t t0 = mono_ms();
         size_t decoded_here = 0;
@@ -3001,7 +2941,7 @@ void MediaElementPlayer::decode_more_video_if_needed(double target_time, size_t 
                             _video_pipe_data == vbuf.data() && _video_pipe_size == vbuf.size();
     if (!pipe_fresh) {
         _video_pipe = std::make_unique<media::MediaPipeline>();
-        if (!_video_pipe->open(vbuf.data(), vbuf.size()) || !_video_pipe->has_video_decoder()) {
+        if (!_video_pipe->open(vbuf.data(), vbuf.size()) || !plays_video(*_video_pipe)) {
             _video_pipe.reset();
             _video_pipe_data = nullptr;
             _video_pipe_size = 0;
@@ -3097,7 +3037,7 @@ void MediaElementPlayer::kick_video_prefetch_if_needed(double target_time) {
                             _video_pipe_data == vbuf.data() && _video_pipe_size == vbuf.size();
     if (!pipe_fresh) {
         auto pipe = std::make_unique<media::MediaPipeline>();
-        if (!pipe->open(vbuf.data(), vbuf.size()) || !pipe->has_video_decoder()) {
+        if (!pipe->open(vbuf.data(), vbuf.size()) || !plays_video(*pipe)) {
             _video_pipe.reset();
             _video_pipe_data = nullptr;
             _video_pipe_size = 0;

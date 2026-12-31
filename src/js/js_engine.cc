@@ -14,6 +14,7 @@
 #include "gfx/image.h"
 #include "gfx/webgl.h"
 #include "html/parser.h"
+#include "media/media_types.h"
 #include "media/player.h"
 #include "media/web_audio.h"
 #ifndef RIVR_JS_WASM
@@ -5191,21 +5192,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       G.setTimeout(() => this.dispatchEvent(new G.Event('pause')), 0);
     }
     canPlayType(mime) {
-      const m = String(mime || '').toLowerCase();
-      if (!m) return '';
-      if (m.includes('audio/wav') || m.includes('audio/wave') || m.includes('audio/x-wav') ||
-          m.includes('audio/flac') || m.includes('audio/x-flac')) return 'probably';
-      const hasCodec = m.includes('codecs=');
-      if (m.includes('video/mp4') || m.includes('audio/mp4') || m.includes('video/webm') ||
-          m.includes('audio/webm') || m.includes('audio/ogg') || m.includes('video/ogg') ||
-          m.includes('video/x-mjpeg') || m.includes('multipart/x-mixed-replace')) {
-        if (hasCodec && (m.includes('avc1') || m.includes('h264') || m.includes('vp8') ||
-                         m.includes('vp9') || m.includes('vp09') || m.includes('av01') ||
-                         m.includes('mp4a') || m.includes('aac') || m.includes('opus') || m.includes('flac')))
-          return 'probably';
-        return 'maybe';
-      }
-      return '';
+      return typeof _H.__brwsr_can_play_type === 'function' ? _H.__brwsr_can_play_type(String(mime ?? '')) : '';
     }
     get src() { return this.getAttribute('src') || ''; }
     set src(v) {
@@ -15243,15 +15230,14 @@ constexpr const char* kLazyMedia = R"JS(
     constructor(stream, opts) {
       super();
       this.stream = stream;
-      this.mimeType = (opts && opts.mimeType) || 'video/webm;codecs=vp9,opus';
+      this.mimeType = (opts && opts.mimeType) || 'video/webm;codecs=h264,opus';
       this.state = 'inactive';
       this.videoBitsPerSecond = (opts && opts.videoBitsPerSecond) || 2500000;
       this.audioBitsPerSecond = (opts && opts.audioBitsPerSecond) || 128000;
       this.ondataavailable = null; this.onstart = null; this.onstop = null; this.onerror = null;
     }
     static isTypeSupported(mime) {
-      const m = String(mime || '').toLowerCase();
-      return m.includes('webm') || m.includes('mp4') || m.includes('h264') || m.includes('avc1') || m.includes('opus') || m.includes('aac');
+      return typeof _H.__brwsr_recorder_is_supported === 'function' && _H.__brwsr_recorder_is_supported(String(mime ?? ''));
     }
     start() {
       this.state = 'recording';
@@ -21341,6 +21327,14 @@ void init_dom_bindings(DomBridge* b) {
         if (argc < 1) return JS_FALSE;
         return MseRegistry::is_type_supported(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_mse_is_supported"));
+
+    set_hook(b, rt, "__brwsr_can_play_type", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const MediaSupport s = argc < 1 ? MediaSupport::No : play_support(r->toString(a[0]));
+        return fromPtr(TAG_STR, r->newString(s == MediaSupport::Probably ? "probably" : s == MediaSupport::Maybe ? "maybe" : ""));
+    }, "__brwsr_can_play_type"));
+    set_hook(b, rt, "__brwsr_recorder_is_supported", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc > 0 && recorder_type_supported(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_recorder_is_supported"));
 
     set_hook(b, rt, "__brwsr_mse_create", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
