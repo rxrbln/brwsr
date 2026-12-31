@@ -1848,6 +1848,28 @@ void test_storage_of_tabs() {
     CHECK(b.navigate(srv.url("/four")) && line("session 1 local 8 own none"));
 }
 
+// Databases belong to an origin as storage does
+void test_idb_origins() {
+    TestServer srv([](const std::string& req) {
+        const auto script = [](const std::string& who, const std::string& then = {}) {
+            return "<script>async function look() { try { const names = (await indexedDB.databases()).map(d => d.name).sort().join('+'); await new Promise(r => { const q = indexedDB.open('" + who + "'); q.onsuccess = r; });"
+                   "console.log('" + who + " saw ' + (names || 'none')); } catch (e) { console.log('" + who + " ' + e.name); } } look().then(() => {" + then + "});</script>";
+        };
+        const auto path = [&](const char* p) { return req.compare(0, 5 + std::strlen(p), "GET " + std::string(p) + " ") == 0; };
+        const std::string port = header_of(req, "Host").substr(header_of(req, "Host").find(':'));
+        for (const char* who : {"same", "cross", "box"})
+            if (path(("/" + std::string(who)).c_str())) return html(script(who, "parent.postMessage('next', '*');"));
+        const std::string cross = "http://localhost" + port;
+        return html(script("page", "add();") + "<script>const list = [['/same'], ['" + cross + "/cross'], ['/box', 'allow-scripts'], ['/same']]; function add() { const [src, sandbox] = list.shift() || []; if (!src) return console.log('finished');"
+                    "const f = document.createElement('iframe'); if (sandbox) f.setAttribute('sandbox', sandbox); f.src = src; document.body.append(f); } addEventListener('message', add);</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"page saw none", "same saw page", "cross saw none", "box SecurityError", "same saw page+same", "finished"}) CHECK(line_in(got, line));
+}
+
 // Internal functions of the engine have no name that a script could use, in the page, a frame or a worker
 void test_no_internal_names() {
     const std::string names = "const internal = () => [...new Set([...Object.getOwnPropertyNames(globalThis), ...Object.keys(globalThis),"
@@ -3040,6 +3062,7 @@ void run_net_tests() {
     test_post_message_origins();
     test_storage_origins();
     test_storage_of_tabs();
+    test_idb_origins();
     test_node_identity();
     test_expando_survives_gc();
     test_frame_requests();

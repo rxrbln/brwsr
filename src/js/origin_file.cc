@@ -136,4 +136,29 @@ OriginFile::Write OriginFile::replace(std::string_view bytes, bool last) {
     return ok ? Write::Ok : Write::Failed;
 }
 
+OriginLock::State OriginLock::acquire() {
+    if (held()) return State::Held;
+    if (_path.empty()) return State::Failed;
+    const int fd = ::open(_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return State::Failed;
+    int res;
+    while ((res = ::flock(fd, LOCK_EX | LOCK_NB)) != 0 && errno == EINTR) {}
+    if (res == 0 || errno != EWOULDBLOCK) { // without locks on the file system nobody has it
+        _fd = fd;
+        _since = {};
+        return State::Held;
+    }
+    ::close(fd);
+    const auto now = std::chrono::steady_clock::now();
+    if (_since == std::chrono::steady_clock::time_point{}) _since = now;
+    if (now - _since < kPatience) return State::Busy;
+    _since = {};
+    return State::Failed;
+}
+
+void OriginLock::release() {
+    if (_fd >= 0) ::close(_fd);
+    _fd = -1;
+}
+
 } // namespace brwsr

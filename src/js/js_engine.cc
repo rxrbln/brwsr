@@ -264,6 +264,14 @@ struct DomBridge {
     JsEngine::CookieGetterHandler*     cookie_getter = nullptr;
     WebStorage* storage = nullptr;           // of the tab
     std::vector<StorageArea*> storage_areas; // by the number that the prelude has
+    struct IdbArea {
+        StorageKey key;
+        OriginFile file;
+        OriginLock lock;
+        bool loaded = false;
+        IdbArea(StorageKey k, OriginPlace place) : key(std::move(k)), file(place), lock(place) {}
+    };
+    std::vector<std::unique_ptr<IdbArea>> idb_areas; // by the number that the prelude has
     JsEngine::CookieSetterHandler*     cookie_setter = nullptr;
     std::string                        clipboard_fallback;
     bool                        has_top_layer_open = false;
@@ -3459,6 +3467,21 @@ double storage_area_number(DomBridge* b, StorageArea& area) {
     return static_cast<double>(n);
 }
 
+constexpr size_t kIdbHeader = 12, kIdbQuotaBytes = 50u << 20;
+
+// False once the frame is gone or has another document; 0 = the page
+bool document_shown(const DomBridge* b, uint32_t root_id) {
+    if (root_id == 0) return true;
+    const auto it = b->iframe_root_to_el.find(root_id);
+    const Node* frame = it == b->iframe_root_to_el.end() ? nullptr : it->second;
+    return frame && frame->connected && frame->iframe_doc && frame->iframe_doc->root && frame->iframe_doc->root->id == root_id;
+}
+
+DomBridge::IdbArea* idb_area(JSRuntime* rt, const JSVal* a, u32 argc) {
+    DomBridge* b = get_bridge(rt);
+    return b && argc && isNum(a[0]) && asNum(a[0]) < static_cast<double>(b->idb_areas.size()) ? b->idb_areas[static_cast<size_t>(asNum(a[0]))].get() : nullptr;
+}
+
 // Scripts choose the URL they pass to the cookie functions: only the origin of the document that runs counts
 Url cookie_url(const JSRuntime* rt, const DomBridge* b, std::string_view wanted) {
     const Url client = Url::parse(document_url(b, context_document_id(rt, b)));
@@ -5205,6 +5228,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   _H.__brwsr_active_iframe_own = null;
   const _setDocument = _H.__brwsr_set_document;
   const _bindContext = _H.__brwsr_bind_context;
+  _H.__brwsr_set_timeout = G.setTimeout; // for parts that load after a page may have replaced it
   // HTML5 §7.3.3 WindowProperties named access on Window.prototype + active iframe realm global fallback
   if (typeof Proxy === 'function' && typeof Reflect === 'object') {
     const _winPropsTarget = Object.create(G.EventTarget.prototype);
@@ -8618,7 +8642,7 @@ R"JS(
     'HTMLSpanElement', 'HTMLScriptElement', 'HTMLStyleElement', 'HTMLLinkElement',
     'HTMLTemplateElement', 'HTMLMediaElement', 'HTMLVideoElement', 'HTMLAudioElement',
     'Range', 'Selection', 'TreeWalker', 'NodeFilter', 'ShadowRoot', 'CustomElementRegistry',
-    'localStorage', 'sessionStorage', 'Storage', 'StorageEvent',
+    'localStorage', 'sessionStorage', 'Storage', 'StorageEvent', 'indexedDB', 'IDBKeyRange',
     'CSSStyleSheet', 'CSSStyleDeclaration', 'History', 'Location', 'Window', 'Navigator'
   ]);
   const _XO_WIN_ALLOWED = new Set([
@@ -14060,21 +14084,138 @@ constexpr const char* kLazyIndexedDB = R"JS(
   }
   G.IDBKeyRange = IDBKeyRange;
   // --- IndexedDB (W3C IndexedDB 2.0) ---
-  const _idbDbs = new Map();
-  if (typeof _H.__brwsr_idb_load === 'function') {
-    const raw = _H.__brwsr_idb_load();
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        for (const [name, db] of Object.entries(parsed)) _idbDbs.set(name, db);
-      } catch (_) {}
+  // An area has the databases of an origin: { version, stores: { name: { keyPath, autoIncrement, nextKey, items, indexes } } }.
+  // Its file holds the same as JSON. One transaction at a time writes; it holds a lock against other processes from the
+  // moment it has read the file to the moment it has replaced it, so that both cannot generate the same key.
+  const _idbAreas = new Map();
+  const _bind = _H.__brwsr_bind_context, _later = _H.__brwsr_set_timeout;
+  const _idbError = (name, text) => new G.DOMException(text, name);
+  function _idbArea(what) {
+    const id = _H.__brwsr_idb_area(); // of the document that runs
+    if (id === undefined) throw _idbError('SecurityError', "Failed to execute '" + what + "' on 'IDBFactory': access to the Indexed Database API is denied in this context.");
+    let area = _idbAreas.get(id);
+    if (!area) {
+      _idbAreas.set(id, area = { id, dbs: new Map(), txs: [], waiting: [], todo: [], armed: false, writer: null, retry: false, persistent: true });
+      _idbSync(area);
+    }
+    return area;
+  }
+  // Runs fn as a microtask, or as a timer if the time limit ends a script before that
+  function _idbSoon(area, fn) {
+    area.todo.push(_bind(fn));
+    _idbArm(area);
+    G.queueMicrotask(() => _idbDrain(area));
+  }
+  function _idbDrain(area) { while (area.todo.length) area.todo.shift()(); }
+  function _idbArm(area) {
+    if (area.armed) return;
+    area.armed = true;
+    _later(() => { area.armed = false; if (area.todo.length) { _idbArm(area); _idbDrain(area); } }, 0);
+  }
+  // Takes over what is in the file if that is not what was read or written last
+  function _idbSync(area) {
+    const raw = area.persistent ? _H.__brwsr_idb_load(area.id) : undefined;
+    if (raw === undefined) return;
+    if (raw === false) { area.persistent = false; return; } // none, or one that must not be replaced
+    let disk = {};
+    if (raw !== null) {
+      try { disk = JSON.parse(raw); } catch (_) { _H.__brwsr_idb_damaged(area.id); }
+    }
+    // Open databases keep their objects
+    for (const name of Array.from(area.dbs.keys())) if (!Object.hasOwn(disk, name)) area.dbs.delete(name);
+    for (const [name, db] of Object.entries(disk)) {
+      const meta = area.dbs.get(name);
+      if (!meta) { area.dbs.set(name, db); continue; }
+      meta.version = db.version;
+      for (const s of Object.keys(meta.stores)) if (!Object.hasOwn(db.stores, s)) delete meta.stores[s];
+      for (const [s, rec] of Object.entries(db.stores)) {
+        if (meta.stores[s]) Object.assign(meta.stores[s], rec);
+        else meta.stores[s] = rec;
+      }
+    }
+    if (area.writer) for (const c of area.writer._changes) c.undo = _idbApply(area, c);
+  }
+  // Makes a change and returns the function that takes it back
+  function _idbApply(area, c) {
+    const meta = area.dbs.get(c.db);
+    if (c.op === 'open') {
+      if (!meta) {
+        c.meta.version = c.version; c.meta.stores = {};
+        area.dbs.set(c.db, c.meta);
+        return () => { area.dbs.delete(c.db); };
+      }
+      const old = meta.version;
+      meta.version = Math.max(old, c.version);
+      return () => { meta.version = old; };
+    }
+    if (!meta) return () => {};
+    if (c.op === 'drop') {
+      area.dbs.delete(c.db);
+      return () => { area.dbs.set(c.db, meta); };
+    }
+    const old = meta.stores[c.store];
+    if (c.op === 'store') {
+      if (c.rec && old) return () => {};
+      if (c.rec) { c.rec.items = {}; c.rec.indexes = {}; c.rec.nextKey = 1; meta.stores[c.store] = c.rec; }
+      else delete meta.stores[c.store];
+      return () => { if (old) meta.stores[c.store] = old; else delete meta.stores[c.store]; };
+    }
+    if (!old) return () => {};
+    if (c.op === 'clear') {
+      const items = old.items;
+      old.items = {};
+      return () => { old.items = items; };
+    }
+    const map = c.op === 'index' ? old.indexes || (old.indexes = {}) : old.items;
+    const had = Object.hasOwn(map, c.key), before = map[c.key], next = old.nextKey;
+    if (c.value === undefined) delete map[c.key];
+    else map[c.key] = c.value;
+    if (c.nextKey > next) old.nextKey = c.nextKey;
+    return () => {
+      if (had) map[c.key] = before; else delete map[c.key];
+      old.nextKey = next;
+    };
+  }
+  function _idbBlocked(area, tx) {
+    if (tx._writes && area.writer) return true;
+    for (const other of area.txs) {
+      if (other === tx) return false;
+      if (other.db.name !== tx.db.name || !(other._writes || tx._writes)) continue;
+      if (other.mode === 'versionchange' || tx.mode === 'versionchange' || other._scope.some(n => tx._scope.includes(n))) return true;
+    }
+    return false;
+  }
+  // Starts what can start, in the order in which the transactions were made
+  function _idbPump(area) {
+    for (const tx of area.txs.slice()) {
+      if (tx._state !== 'waiting') continue;
+      if (tx._gone()) { tx._abort(null); continue; }
+      if (_idbBlocked(area, tx)) continue;
+      if (tx._writes) {
+        const lock = area.persistent ? _H.__brwsr_idb_lock(area.id) : 'held';
+        if (lock === 'busy') {
+          if (!area.retry) { area.retry = true; _later(() => { area.retry = false; _idbPump(area); }, 10); }
+          continue;
+        }
+        if (lock === 'failed') { tx._abort(_idbError('UnknownError', 'The database is in use by another process or cannot be written.')); continue; }
+        area.writer = tx;
+      }
+      if (tx._writes || !area.writer) _idbSync(area);
+      tx._start();
     }
   }
-  function _idbPersist() {
-    if (typeof _H.__brwsr_idb_save !== 'function') return;
-    const obj = {};
-    for (const [k, v] of _idbDbs.entries()) obj[k] = v;
-    try { _H.__brwsr_idb_save(JSON.stringify(obj)); } catch (_) {}
+  function _idbFire(target, type, init, source) {
+    const ev = new G.Event(type, init);
+    if (type === 'upgradeneeded') { ev.oldVersion = init.oldVersion; ev.newVersion = init.newVersion; }
+    if (source) Object.defineProperty(ev, 'target', { get: () => source, set() {}, configurable: true });
+    else ev.target = target;
+    ev.currentTarget = target;
+    target.dispatchEvent(ev);
+    if (typeof target['on' + type] === 'function') {
+      try { target['on' + type](ev); }
+      catch (e) { ev._idbThrew = true; G.reportError(e); }
+    }
+    return ev;
   }
   function _idbClone(v) {
     if (v === null || v === undefined || typeof v !== 'object') return v;
@@ -14140,34 +14281,36 @@ constexpr const char* kLazyIndexedDB = R"JS(
     cur[parts[parts.length - 1]] = key;
   }
   class IDBRequest extends G.EventTarget {
-    constructor(tx) {
+    constructor(source, tx) {
       super();
       this.result = undefined; this.error = null;
-      this.source = null;
+      this.source = source || null;
       this.transaction = tx || null;
       this.readyState = 'pending';
       this.onsuccess = null; this.onerror = null;
-      if (this.transaction) this.transaction._pending++;
     }
     _resolve(val) {
-      this.result = val; this.readyState = 'done';
-      const ev = new G.Event('success');
-      ev.target = this; ev.currentTarget = this;
-      this.dispatchEvent(ev);
-      if (typeof this.onsuccess === 'function') this.onsuccess(ev);
-      if (this.transaction) this.transaction._doneOne();
+      this.result = val; this.error = null; this.readyState = 'done';
+      const tx = this.transaction;
+      if (_idbFire(this, 'success')._idbThrew && tx) tx._abort(_idbError('AbortError', 'A handler has thrown an exception.'));
     }
+    // An error that no handler prevents aborts the transaction
     _reject(err) {
-      this.error = err; this.readyState = 'done';
-      const ev = new G.Event('error');
-      ev.target = this; ev.currentTarget = this;
-      this.dispatchEvent(ev);
-      if (typeof this.onerror === 'function') this.onerror(ev);
-      if (this.transaction) this.transaction._doneOne();
+      this.result = undefined; this.error = err; this.readyState = 'done';
+      const tx = this.transaction;
+      let ev = _idbFire(this, 'error', { bubbles: true, cancelable: true });
+      if (!tx || tx._state === 'done') return;
+      let prevented = ev.defaultPrevented && !ev._idbThrew;
+      for (const up of [tx, tx.db]) {
+        if (!(up instanceof G.EventTarget)) continue;
+        ev = _idbFire(up, 'error', { bubbles: true, cancelable: true }, this);
+        prevented = (prevented || ev.defaultPrevented) && !ev._idbThrew;
+      }
+      if (!prevented) tx._abort(err);
     }
   }
   class IDBOpenDBRequest extends IDBRequest {
-    constructor() { super(null); this.onupgradeneeded = null; this.onblocked = null; }
+    constructor() { super(null, null); this.onupgradeneeded = null; this.onblocked = null; }
   }
   class IDBCursor {
     constructor(source, direction, entries, withValue, store, req) {
@@ -14188,6 +14331,14 @@ constexpr const char* kLazyIndexedDB = R"JS(
       this.primaryKey = cur.key;
       if (this._withValue) this.value = _idbClone(cur.value);
     }
+    _next() {
+      this._req.readyState = 'pending';
+      this._req.transaction._request(this.source, () => {
+        if (this._idx >= this._entries.length) return null;
+        this._sync();
+        return this;
+      }, this._req);
+    }
     continue(key) {
       if (key !== undefined) {
         const rev = this.direction === 'prev' || this.direction === 'prevunique';
@@ -14200,24 +14351,12 @@ constexpr const char* kLazyIndexedDB = R"JS(
       } else {
         this._idx++;
       }
-      this._req.readyState = 'pending';
-      if (this._req.transaction) this._req.transaction._pending++;
-      G.queueMicrotask(() => {
-        if (this._idx >= this._entries.length) { this._req._resolve(null); return; }
-        this._sync();
-        this._req._resolve(this);
-      });
+      this._next();
     }
     advance(count) {
       const n = Math.max(1, count | 0);
       this._idx += n;
-      this._req.readyState = 'pending';
-      if (this._req.transaction) this._req.transaction._pending++;
-      G.queueMicrotask(() => {
-        if (this._idx >= this._entries.length) { this._req._resolve(null); return; }
-        this._sync();
-        this._req._resolve(this);
-      });
+      this._next();
     }
     update(value) { return this._store.put(value, this._store.keyPath ? undefined : this.primaryKey); }
     delete() { return this._store.delete(this.primaryKey); }
@@ -14226,6 +14365,13 @@ constexpr const char* kLazyIndexedDB = R"JS(
     constructor(source, direction, entries, store, req) {
       super(source, direction, entries, true, store, req);
     }
+  }
+  const _idbFirst = (es, count) => count !== undefined && count >= 0 ? es.slice(0, count | 0) : es;
+  function _idbCursor(cls, source, direction, es, store, req) {
+    if (!es.length) return null;
+    const cur = cls === IDBCursorWithValue ? new cls(source, direction || 'next', es, store, req) : new cls(source, direction || 'next', es, false, store, req);
+    cur._sync();
+    return cur;
   }
   class IDBIndex {
     constructor(store, def) {
@@ -14256,100 +14402,70 @@ constexpr const char* kLazyIndexedDB = R"JS(
       }
       return out;
     }
+    _request(run) { return this.objectStore.transaction._request(this, run); }
     get(query) {
-      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
-      const es = this._entries(query, 'next');
-      G.queueMicrotask(() => req._resolve(es.length ? _idbClone(es[0].value) : undefined));
-      return req;
+      return this._request(() => { const es = this._entries(query, 'next'); return es.length ? _idbClone(es[0].value) : undefined; });
     }
     getKey(query) {
-      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
-      const es = this._entries(query, 'next');
-      G.queueMicrotask(() => req._resolve(es.length ? es[0].key : undefined));
-      return req;
+      return this._request(() => { const es = this._entries(query, 'next'); return es.length ? es[0].key : undefined; });
     }
     getAll(query, count) {
-      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
-      let es = this._entries(query, 'next');
-      if (count !== undefined && count >= 0) es = es.slice(0, count | 0);
-      G.queueMicrotask(() => req._resolve(es.map(e => _idbClone(e.value))));
-      return req;
+      return this._request(() => _idbFirst(this._entries(query, 'next'), count).map(e => _idbClone(e.value)));
     }
     getAllKeys(query, count) {
-      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
-      let es = this._entries(query, 'next');
-      if (count !== undefined && count >= 0) es = es.slice(0, count | 0);
-      G.queueMicrotask(() => req._resolve(es.map(e => e.key)));
-      return req;
+      return this._request(() => _idbFirst(this._entries(query, 'next'), count).map(e => e.key));
     }
-    count(query) {
-      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
-      const n = this._entries(query, 'next').length;
-      G.queueMicrotask(() => req._resolve(n));
-      return req;
-    }
+    count(query) { return this._request(() => this._entries(query, 'next').length); }
     openCursor(query, direction) {
-      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
-      const es = this._entries(query, direction || 'next');
-      G.queueMicrotask(() => {
-        if (!es.length) { req._resolve(null); return; }
-        const cur = new IDBCursorWithValue(this, direction || 'next', es, this.objectStore, req);
-        cur._sync();
-        req._resolve(cur);
-      });
+      const req = this._request(() => _idbCursor(IDBCursorWithValue, this, direction, this._entries(query, direction || 'next'), this.objectStore, req));
       return req;
     }
     openKeyCursor(query, direction) {
-      const req = new IDBRequest(this.objectStore.transaction); req.source = this;
-      const es = this._entries(query, direction || 'next');
-      G.queueMicrotask(() => {
-        if (!es.length) { req._resolve(null); return; }
-        const cur = new IDBCursor(this, direction || 'next', es, false, this.objectStore, req);
-        cur._sync();
-        req._resolve(cur);
-      });
+      const req = this._request(() => _idbCursor(IDBCursor, this, direction, this._entries(query, direction || 'next'), this.objectStore, req));
       return req;
     }
+  }
+  function _idbNames(map) {
+    const names = Object.keys(map);
+    names.contains = (n) => names.indexOf(String(n)) >= 0;
+    return names;
   }
   class IDBObjectStore {
     constructor(name, rec, tx) {
       this.name = name;
       this._rec = rec;
-      if (!this._rec.indexes) this._rec.indexes = {};
-      this.transaction = tx || null;
+      this.transaction = tx;
       this.keyPath = rec.keyPath || null;
       this.autoIncrement = !!rec.autoIncrement;
     }
-    get indexNames() {
-      const names = Object.keys(this._rec.indexes || {});
-      names.contains = (n) => names.indexOf(String(n)) >= 0;
-      return names;
-    }
+    get indexNames() { return _idbNames(this._rec.indexes || {}); }
     createIndex(name, keyPath, opts) {
       const s = String(name);
+      this.transaction._needUpgrade('createIndex');
+      if (Object.hasOwn(this._rec.indexes || {}, s)) throw _idbError('ConstraintError', 'An index with the specified name already exists: ' + s);
       const def = { name: s, keyPath: keyPath, unique: !!(opts && opts.unique), multiEntry: !!(opts && opts.multiEntry) };
-      this._rec.indexes[s] = def;
-      _idbPersist();
+      this.transaction._change({ op: 'index', store: this.name, key: s, value: def });
       return new IDBIndex(this, def);
     }
-    deleteIndex(name) { delete this._rec.indexes[String(name)]; _idbPersist(); }
+    deleteIndex(name) {
+      this.transaction._needUpgrade('deleteIndex');
+      this.transaction._change({ op: 'index', store: this.name, key: String(name) });
+    }
     index(name) {
-      const def = this._rec.indexes[String(name)];
-      if (!def) throw new Error('NotFoundError: Index not found: ' + name);
+      const def = (this._rec.indexes || {})[String(name)];
+      if (!def) throw _idbError('NotFoundError', 'Index not found: ' + name);
       return new IDBIndex(this, def);
     }
-    _extractKey(val, explicitKey) {
-      if (explicitKey !== undefined) return explicitKey;
-      if (this.keyPath) {
-        const k = _idbEvalKeyPath(val, this.keyPath);
-        if (k !== undefined) return k;
+    // [key, next key to generate]
+    _keyFor(val, explicitKey) {
+      let k = explicitKey;
+      if (k === undefined && this.keyPath) k = _idbEvalKeyPath(val, this.keyPath);
+      const next = this._rec.nextKey;
+      if (k === undefined) {
+        if (this.autoIncrement && this.keyPath) _idbSetKeyPath(val, this.keyPath, next);
+        return [next, next + 1];
       }
-      if (this.autoIncrement) {
-        const k = this._rec.nextKey++;
-        if (this.keyPath) _idbSetKeyPath(val, this.keyPath, k);
-        return k;
-      }
-      return this._rec.nextKey++;
+      return [k, this.autoIncrement && typeof k === 'number' && k >= next ? Math.floor(k) + 1 : next];
     }
     _sortedEntries(query, direction) {
       const out = [];
@@ -14360,184 +14476,234 @@ constexpr const char* kLazyIndexedDB = R"JS(
       if (direction === 'prev' || direction === 'prevunique') out.reverse();
       return out;
     }
-    put(val, key) {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      const stored = _idbClone(val);
-      const k = this._extractKey(stored, key);
-      const ks = JSON.stringify(k);
-      this._rec.items[ks] = { key: k, value: stored };
-      _idbPersist();
-      G.queueMicrotask(() => req._resolve(k));
-      return req;
+    _request(run) { return this.transaction._request(this, run); }
+    _write(what, run) {
+      if (!this.transaction._writes) throw _idbError('ReadOnlyError', "Failed to execute '" + what + "' on 'IDBObjectStore': The transaction is read-only.");
+      return this._request(run);
     }
-    add(val, key) {
-      const req = new IDBRequest(this.transaction); req.source = this;
+    _store(what, val, key, replace) {
       const stored = _idbClone(val);
-      const k = this._extractKey(stored, key);
-      const ks = JSON.stringify(k);
-      if (ks in this._rec.items) {
-        G.queueMicrotask(() => req._reject(new Error('ConstraintError: Key already exists')));
-      } else {
-        this._rec.items[ks] = { key: k, value: stored };
-        _idbPersist();
-        G.queueMicrotask(() => req._resolve(k));
-      }
-      return req;
+      return this._write(what, () => {
+        const [k, nextKey] = this._keyFor(stored, key), ks = JSON.stringify(k);
+        if (!replace && Object.hasOwn(this._rec.items, ks)) throw _idbError('ConstraintError', 'Key already exists in the object store.');
+        this.transaction._change({ op: 'item', store: this.name, key: ks, value: { key: k, value: stored }, nextKey });
+        return k;
+      });
     }
+    put(val, key) { return this._store('put', val, key, true); }
+    add(val, key) { return this._store('add', val, key, false); }
     get(query) {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      let val = undefined;
-      if (query instanceof IDBKeyRange) {
-        const es = this._sortedEntries(query, 'next');
-        if (es.length) val = _idbClone(es[0].value);
-      } else {
-        const entry = this._rec.items[JSON.stringify(query)];
-        if (entry) val = _idbClone(entry.value);
-      }
-      G.queueMicrotask(() => req._resolve(val));
-      return req;
+      return this._request(() => {
+        if (query instanceof IDBKeyRange) {
+          const es = this._sortedEntries(query, 'next');
+          return es.length ? _idbClone(es[0].value) : undefined;
+        }
+        const ks = JSON.stringify(query);
+        return Object.hasOwn(this._rec.items, ks) ? _idbClone(this._rec.items[ks].value) : undefined;
+      });
     }
     getKey(query) {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      const es = this._sortedEntries(query, 'next');
-      G.queueMicrotask(() => req._resolve(es.length ? es[0].key : undefined));
-      return req;
+      return this._request(() => { const es = this._sortedEntries(query, 'next'); return es.length ? es[0].key : undefined; });
     }
     getAll(query, count) {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      let es = this._sortedEntries(query, 'next');
-      if (count !== undefined && count >= 0) es = es.slice(0, count | 0);
-      G.queueMicrotask(() => req._resolve(es.map(e => _idbClone(e.value))));
-      return req;
+      return this._request(() => _idbFirst(this._sortedEntries(query, 'next'), count).map(e => _idbClone(e.value)));
     }
     getAllKeys(query, count) {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      let es = this._sortedEntries(query, 'next');
-      if (count !== undefined && count >= 0) es = es.slice(0, count | 0);
-      G.queueMicrotask(() => req._resolve(es.map(e => e.key)));
-      return req;
+      return this._request(() => _idbFirst(this._sortedEntries(query, 'next'), count).map(e => e.key));
     }
     delete(query) {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      if (query instanceof IDBKeyRange) {
-        for (const ks of Object.keys(this._rec.items)) {
-          if (_idbKeyMatch(query, this._rec.items[ks].key)) delete this._rec.items[ks];
-        }
-      } else {
-        delete this._rec.items[JSON.stringify(query)];
-      }
-      _idbPersist();
-      G.queueMicrotask(() => req._resolve(undefined));
-      return req;
+      return this._write('delete', () => {
+        const all = query instanceof IDBKeyRange ? Object.keys(this._rec.items).filter(ks => _idbKeyMatch(query, this._rec.items[ks].key)) : [JSON.stringify(query)];
+        for (const ks of all) this.transaction._change({ op: 'item', store: this.name, key: ks });
+      });
     }
-    clear() {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      this._rec.items = {};
-      _idbPersist();
-      G.queueMicrotask(() => req._resolve(undefined));
-      return req;
-    }
+    clear() { return this._write('clear', () => { this.transaction._change({ op: 'clear', store: this.name }); }); }
     count(query) {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      const n = (query === undefined || query === null)
-        ? Object.keys(this._rec.items).length
-        : this._sortedEntries(query, 'next').length;
-      G.queueMicrotask(() => req._resolve(n));
-      return req;
+      return this._request(() => query === undefined || query === null ? Object.keys(this._rec.items).length : this._sortedEntries(query, 'next').length);
     }
     openCursor(query, direction) {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      const es = this._sortedEntries(query, direction || 'next');
-      G.queueMicrotask(() => {
-        if (!es.length) { req._resolve(null); return; }
-        const cur = new IDBCursorWithValue(this, direction || 'next', es, this, req);
-        cur._sync();
-        req._resolve(cur);
-      });
+      const req = this._request(() => _idbCursor(IDBCursorWithValue, this, direction, this._sortedEntries(query, direction || 'next'), this, req));
       return req;
     }
     openKeyCursor(query, direction) {
-      const req = new IDBRequest(this.transaction); req.source = this;
-      const es = this._sortedEntries(query, direction || 'next');
-      G.queueMicrotask(() => {
-        if (!es.length) { req._resolve(null); return; }
-        const cur = new IDBCursor(this, direction || 'next', es, false, this, req);
-        cur._sync();
-        req._resolve(cur);
-      });
+      const req = this._request(() => _idbCursor(IDBCursor, this, direction, this._sortedEntries(query, direction || 'next'), this, req));
       return req;
     }
   }
   class IDBTransaction extends G.EventTarget {
-    constructor(db, stores, mode) {
+    constructor(db, scope, mode) {
       super();
       this.db = db;
-      this.mode = mode || 'readonly';
-      const arr = Array.isArray(stores) ? stores.map(String) : [String(stores)];
-      arr.contains = (n) => arr.indexOf(String(n)) >= 0;
-      this.objectStoreNames = arr;
+      this.mode = mode;
       this.error = null;
       this.oncomplete = null; this.onerror = null; this.onabort = null;
-      this._pending = 0;
-      this._finished = false;
-      this._scheduled = false;
-      this._maybeFinish();
+      this._area = db._area;
+      this._scope = scope;
+      this._writes = mode !== 'readonly';
+      this._state = 'waiting'; // active, committing, done
+      this._ops = []; this._changes = [];
+      this._running = this._checking = false;
+      this._busy = this._paused = false; // busy: in a step, which can run handlers
+      this._tries = 0; this._steps = 0; this._seen = -1;
+      this._client = _H.__brwsr_idb_client();
+      // All that belongs to it runs as the document that made it
+      this._step = _bind(this._step.bind(this)); this._check = _bind(this._check.bind(this));
+      this._start = _bind(this._start.bind(this)); this._finish = _bind(this._finish.bind(this));
+      this._area.txs.push(this);
+      _idbSoon(this._area, () => _idbPump(this._area));
     }
-    _doneOne() {
-      if (this._pending > 0) this._pending--;
-      this._maybeFinish();
-    }
-    _maybeFinish() {
-      if (this._finished || this._scheduled) return;
-      this._scheduled = true;
-      G.queueMicrotask(() => {
-        this._scheduled = false;
-        if (this._finished || this._pending > 0) return;
-        this._finished = true;
-        const ev = new G.Event('complete');
-        ev.target = this; ev.currentTarget = this;
-        this.dispatchEvent(ev);
-        if (typeof this.oncomplete === 'function') this.oncomplete(ev);
-      });
+    get objectStoreNames() {
+      const all = this.db.objectStoreNames;
+      return this._scope ? _idbNames(Object.fromEntries(this._scope.map(n => [n, 1]))) : all;
     }
     objectStore(name) {
-      const rec = this.db._meta.stores[String(name)];
-      if (!rec) throw new Error('NotFoundError: Object store not found: ' + name);
-      return new IDBObjectStore(String(name), rec, this);
+      const s = String(name);
+      if (this._state === 'done') throw _idbError('InvalidStateError', 'The transaction has finished.');
+      const rec = !this._scope || this._scope.includes(s) ? this.db._meta.stores[s] : undefined;
+      if (!rec) throw _idbError('NotFoundError', 'Object store not found: ' + s);
+      return new IDBObjectStore(s, rec, this);
     }
-    commit() {}
+    _needUpgrade(what) {
+      if (this.mode !== 'versionchange' || this._state !== 'active')
+        throw _idbError('InvalidStateError', "Failed to execute '" + what + "': the database is not running a version change transaction.");
+    }
+    _change(c) {
+      c.db = this.db.name;
+      c.undo = _idbApply(this._area, c);
+      this._changes.push(c);
+    }
+    _request(source, run, again) {
+      if (this._state === 'committing' || this._state === 'done') throw _idbError('TransactionInactiveError', 'The transaction has finished.');
+      const req = again || new IDBRequest(source, this);
+      this._ops.push([req, run]);
+      this._run();
+      return req;
+    }
+    _start() {
+      this._state = 'active';
+      this._look();
+      this._busy = true;
+      if (this._onstart) this._onstart();
+      this._busy = false;
+      this._run();
+    }
+    _gone() { return !_H.__brwsr_document_shown(this._client); }
+    _run() {
+      if (this._running || this._state !== 'active') return;
+      this._running = true;
+      G.queueMicrotask(this._step);
+      this._look();
+    }
+    _look() {
+      if (!this._checking) { this._checking = true; _later(this._check, 0); }
+    }
+    _step() {
+      if (this._state !== 'active') return;
+      const op = this._ops.shift();
+      if (!op) { this._running = false; this._look(); return; }
+      this._paused = ++this._steps % 64 === 0; // _check goes on, timers get their turn
+      this._busy = true;
+      let result, error;
+      try { result = op[1](); } catch (e) { error = e; }
+      if (error) op[0]._reject(error);
+      else op[0]._resolve(result);
+      this._busy = false;
+      if (!this._paused) G.queueMicrotask(this._step);
+    }
+    // Ends the transaction when the scripts that ran have made no more requests
+    _check() {
+      this._checking = false;
+      if (this._state !== 'active') return;
+      if (this._gone()) { this._abort(null); return; }
+      // No step is in progress here, unless the time limit has ended it or the one that should have followed
+      if (this._busy || (this._running && !this._paused && this._steps === this._seen)) {
+        this._abort(_idbError('AbortError', 'A handler has exceeded the time limit.'));
+        return;
+      }
+      if (!this._running) { this._commit(); return; }
+      if (this._paused) { this._paused = false; G.queueMicrotask(this._step); }
+      this._seen = this._steps;
+      this._look();
+    }
+    _commit() {
+      this._state = 'committing';
+      const area = this._area;
+      while (this._changes.length && area.persistent) {
+        let text;
+        try { text = JSON.stringify(Object.fromEntries(area.dbs)); } catch (_) { break; } // JSON has no BigInt: stays in memory
+        const res = _H.__brwsr_idb_save(area.id, text);
+        if (res === 'ok') break;
+        if (res === 'changed') { _idbSync(area); continue; } // somebody who does not know the lock
+        if (res === 'busy' && ++this._tries < 500) { _later(() => { if (this._gone()) this._abort(null); else if (this._state === 'committing') this._commit(); }, 10); return; }
+        this._abort(res === 'full' ? _idbError('QuotaExceededError', 'The quota has been exceeded.') : _idbError('UnknownError', 'The database could not be written.'));
+        return;
+      }
+      this._finish(null);
+    }
+    commit() {
+      if (this._state === 'committing' || this._state === 'done') throw _idbError('InvalidStateError', 'The transaction has finished.');
+    }
     abort() {
-      if (this._finished) return;
-      this._finished = true;
-      const ev = new G.Event('abort');
-      ev.target = this; ev.currentTarget = this;
-      this.dispatchEvent(ev);
-      if (typeof this.onabort === 'function') this.onabort(ev);
+      if (this._state === 'committing' || this._state === 'done') throw _idbError('InvalidStateError', 'The transaction has finished.');
+      this._abort(null);
+    }
+    _abort(error) {
+      if (this._state === 'done') return;
+      for (let i = this._changes.length - 1; i >= 0; i--) this._changes[i].undo();
+      this._finish(error || _idbError('AbortError', 'The transaction was aborted.'), error);
+    }
+    _finish(failed, error) {
+      const area = this._area, open = this._ops, gone = this._gone(); // nobody is told then
+      this._state = 'done';
+      this._ops = [];
+      this.error = error || null;
+      area.txs.splice(area.txs.indexOf(this), 1);
+      if (area.writer === this) {
+        area.writer = null;
+        _H.__brwsr_idb_unlock(area.id);
+      }
+      if (!gone) {
+        for (const [req] of open) _idbSoon(area, () => req._reject(_idbError('AbortError', 'The transaction was aborted.')));
+        _idbSoon(area, () => { _idbFire(this, failed ? 'abort' : 'complete', { bubbles: !!failed }); });
+        if (this._ondone) _idbSoon(area, () => this._ondone(failed));
+      }
+      for (const run of area.waiting.splice(0)) _idbSoon(area, run);
+      _idbSoon(area, () => _idbPump(area));
     }
   }
   class IDBDatabase extends G.EventTarget {
-    constructor(name, meta) {
+    constructor(area, name, meta) {
       super();
       this.name = name;
+      this._area = area;
       this._meta = meta;
       this.version = meta.version;
       this.onabort = null; this.onclose = null; this.onerror = null; this.onversionchange = null;
       this._upgradeTx = null;
     }
-    get objectStoreNames() {
-      const names = Object.keys(this._meta.stores);
-      names.contains = (n) => names.indexOf(String(n)) >= 0;
-      return names;
+    get objectStoreNames() { return _idbNames(this._meta.stores); }
+    _upgrade(what) {
+      if (!this._upgradeTx) throw _idbError('InvalidStateError', "Failed to execute '" + what + "' on 'IDBDatabase': The database is not running a version change transaction.");
+      this._upgradeTx._needUpgrade(what);
+      return this._upgradeTx;
     }
     createObjectStore(name, opts) {
-      const s = String(name);
+      const s = String(name), tx = this._upgrade('createObjectStore');
+      if (Object.hasOwn(this._meta.stores, s)) throw _idbError('ConstraintError', 'An object store with the specified name already exists: ' + s);
       const rec = { keyPath: (opts && opts.keyPath) || null, autoIncrement: !!(opts && opts.autoIncrement), nextKey: 1, items: {}, indexes: {} };
-      this._meta.stores[s] = rec;
-      _idbPersist();
-      return new IDBObjectStore(s, rec, this._upgradeTx);
+      tx._change({ op: 'store', store: s, rec });
+      return new IDBObjectStore(s, this._meta.stores[s], tx);
     }
-    deleteObjectStore(name) { delete this._meta.stores[String(name)]; _idbPersist(); }
-    transaction(stores, mode) { return new IDBTransaction(this, stores, mode); }
+    deleteObjectStore(name) {
+      const s = String(name), tx = this._upgrade('deleteObjectStore');
+      if (!Object.hasOwn(this._meta.stores, s)) throw _idbError('NotFoundError', 'Object store not found: ' + s);
+      tx._change({ op: 'store', store: s });
+    }
+    transaction(stores, mode) {
+      const scope = typeof stores === 'string' ? [stores] : Array.from(stores, String);
+      for (const s of scope) if (!Object.hasOwn(this._meta.stores, s)) throw _idbError('NotFoundError', 'Object store not found: ' + s);
+      return new IDBTransaction(this, scope, mode === 'readwrite' ? 'readwrite' : 'readonly');
+    }
     close() {}
   }
   G.IDBRequest = IDBRequest;
@@ -14550,48 +14716,49 @@ constexpr const char* kLazyIndexedDB = R"JS(
   G.IDBDatabase = IDBDatabase;
   class IDBFactory {
     open(name, version) {
-      const req = new IDBOpenDBRequest();
+      const area = _idbArea('open'), req = new IDBOpenDBRequest();
       const dbName = String(name || 'default');
-      const targetVer = (version !== undefined) ? Math.max(1, Number(version) | 0) : 1;
-      G.queueMicrotask(() => {
-        let meta = _idbDbs.get(dbName);
-        const oldVer = meta ? meta.version : 0;
-        const needUpgrade = !meta || targetVer > oldVer;
-        if (!meta) {
-          meta = { version: targetVer, stores: {} };
-          _idbDbs.set(dbName, meta);
-        } else if (targetVer > oldVer) {
-          meta.version = targetVer;
-        }
-        const db = new IDBDatabase(dbName, meta);
-        req.result = db;
-        if (needUpgrade) {
-          const tx = new IDBTransaction(db, Object.keys(meta.stores), 'versionchange');
+      const run = _bind(() => {
+        if (area.txs.some(t => t.mode === 'versionchange' && t.db.name === dbName)) { area.waiting.push(run); return; }
+        if (!area.writer) _idbSync(area);
+        const meta = area.dbs.get(dbName);
+        const wanted = version !== undefined ? Math.max(1, Number(version) | 0) : meta ? meta.version : 1;
+        if (meta && meta.version >= wanted) { req._resolve(new IDBDatabase(area, dbName, meta)); return; }
+        const db = new IDBDatabase(area, dbName, meta || { version: 0, stores: {} });
+        const tx = new IDBTransaction(db, null, 'versionchange');
+        tx._onstart = () => {
+          const now = area.dbs.get(dbName), oldVersion = now ? now.version : 0;
+          if (now) db._meta = now;
+          if (oldVersion >= wanted) return; // another process was faster
+          tx._change({ op: 'open', version: wanted, meta: db._meta });
+          db.version = wanted;
           db._upgradeTx = tx;
-          req.transaction = tx;
-          const uev = new G.Event('upgradeneeded');
-          uev.oldVersion = oldVer; uev.newVersion = targetVer; uev.target = req; uev.currentTarget = req;
-          req.dispatchEvent(uev);
-          if (typeof req.onupgradeneeded === 'function') req.onupgradeneeded(uev);
-          db._upgradeTx = null;
-          _idbPersist();
-        }
-        req.transaction = null;
-        req._resolve(db);
+          req.transaction = tx; req.result = db; req.readyState = 'done';
+          if (_idbFire(req, 'upgradeneeded', { oldVersion, newVersion: wanted })._idbThrew) tx._abort(_idbError('AbortError', 'A handler has thrown an exception.'));
+        };
+        tx._ondone = failed => {
+          db._upgradeTx = null; req.transaction = null;
+          if (failed) { req._reject(failed); return; }
+          db.version = db._meta.version;
+          req._resolve(db);
+        };
       });
+      _idbSoon(area, run);
       return req;
     }
     deleteDatabase(name) {
-      const req = new IDBOpenDBRequest();
-      _idbDbs.delete(String(name || 'default'));
-      _idbPersist();
-      G.queueMicrotask(() => req._resolve(undefined));
+      const area = _idbArea('deleteDatabase'), req = new IDBOpenDBRequest();
+      const tx = new IDBTransaction({ name: String(name || 'default'), _area: area, objectStoreNames: [] }, null, 'versionchange');
+      tx._onstart = () => { if (area.dbs.has(tx.db.name)) tx._change({ op: 'drop' }); };
+      tx._ondone = failed => { if (failed) req._reject(failed); else req._resolve(undefined); };
       return req;
     }
     databases() {
-      const list = [];
-      for (const [name, meta] of _idbDbs.entries()) list.push({ name, version: meta.version });
-      return Promise.resolve(list);
+      try {
+        const area = _idbArea('databases');
+        if (!area.writer) _idbSync(area);
+        return Promise.resolve(Array.from(area.dbs, ([name, meta]) => ({ name, version: meta.version })));
+      } catch (e) { return Promise.reject(e); }
     }
     cmp(a, b) { return _idbCmp(a, b); }
   }
@@ -22248,61 +22415,89 @@ void init_dom_bindings(DomBridge* b) {
         }
     }, "__brwsr_storage_op"));
 
-    set_hook(b, rt, "__brwsr_idb_load", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+    set_hook(b, rt, "__brwsr_idb_area", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br) return JS_NULL;
-        std::string path = origin_place({br->url, {}}, "idb").path;
-        if (path.empty()) return JS_NULL;
-        FILE* fp = std::fopen(path.c_str(), "rb");
-        if (!fp) return JS_NULL;
-        std::fseek(fp, 0, SEEK_END);
-        long sz = std::ftell(fp);
-        std::fseek(fp, 0, SEEK_SET);
-        constexpr size_t kIdbQuotaBytes = 50u << 20;
-        constexpr size_t kIdbHdrBytes = 12u;
-        std::vector<uint8_t> raw;
-        if (sz > 0 && static_cast<uint64_t>(sz) <= kIdbQuotaBytes + kIdbHdrBytes) {
-            raw.resize(static_cast<size_t>(sz));
-            if (std::fread(raw.data(), 1, raw.size(), fp) != raw.size()) raw.clear();
+        const StorageKey key = br && !br->detached ? storage_key(br, context_document_id(r, br)) : StorageKey();
+        if (key.empty()) return JS_UNDEF;
+        size_t n = 0;
+        while (n < br->idb_areas.size() && br->idb_areas[n]->key != key) ++n;
+        if (n == br->idb_areas.size()) br->idb_areas.push_back(std::make_unique<DomBridge::IdbArea>(key, origin_place(key, "idb")));
+        return fromNum(static_cast<double>(n));
+    }, "__brwsr_idb_area"));
+
+    // Text of the file, null if there is none, undefined if it has not changed, false if nothing can be kept
+    set_hook(b, rt, "__brwsr_idb_load", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge::IdbArea* area = idb_area(r, a, argc);
+        if (!area || !area->file) return JS_FALSE;
+        if (area->loaded && !area->file.changed()) return JS_UNDEF;
+        area->loaded = true;
+        std::string raw;
+        switch (area->file.read(raw)) {
+        case OriginFile::Read::None: return JS_NULL;
+        case OriginFile::Read::Unreadable: return JS_FALSE;
+        case OriginFile::Read::Ok: break;
         }
-        std::fclose(fp);
-        if (raw.empty()) return JS_NULL;
-        // Framed explicit little-endian format: "IDB1" | le32(version=1) | le32(payload_len) | payload
-        if (raw.size() >= kIdbHdrBytes && std::memcmp(raw.data(), "IDB1", 4) == 0) {
-            const uint32_t ver = abi::rd_le32(raw.data() + 4);
-            const uint32_t plen = abi::rd_le32(raw.data() + 8);
-            if (ver != 1u || plen > kIdbQuotaBytes || static_cast<size_t>(plen) > raw.size() - kIdbHdrBytes) {
-                return JS_NULL;
-            }
-            if (plen == 0) return JS_NULL;
-            return fromPtr(TAG_STR, r->newString(std::string_view(reinterpret_cast<const char*>(raw.data() + kIdbHdrBytes), plen)));
+        // "IDB1", le32 version, le32 size, JSON. The first files had the JSON alone.
+        std::string_view text = raw;
+        if (text.starts_with("IDB1")) {
+            const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
+            const bool ok = raw.size() >= kIdbHeader && abi::rd_le32(p + 4) == 1 && abi::rd_le32(p + 8) <= raw.size() - kIdbHeader;
+            text = ok ? text.substr(kIdbHeader, abi::rd_le32(p + 8)) : std::string_view();
         }
-        // Reject truncated binary headers or non-JSON blobs safely without OOB reads
-        if (raw[0] != '{' || raw.size() > kIdbQuotaBytes) return JS_NULL;
-        for (uint8_t c : raw) {
-            if (c == 0) return JS_NULL;
+        if (text.empty() || text[0] != '{' || text.find('\0') != std::string_view::npos) {
+            area->file.damaged();
+            return JS_NULL;
         }
-        return fromPtr(TAG_STR, r->newString(std::string_view(reinterpret_cast<const char*>(raw.data()), raw.size())));
+        return fromPtr(TAG_STR, r->newString(text));
     }, "__brwsr_idb_load"));
 
+    set_hook(b, rt, "__brwsr_idb_client", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        return isNum(r->alsContext) ? r->alsContext : fromNum(0);
+    }, "__brwsr_idb_client"));
+
+    set_hook(b, rt, "__brwsr_document_shown", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const auto* br = get_bridge(r);
+        return br && !br->detached && argc && isNum(a[0]) && document_shown(br, static_cast<uint32_t>(asNum(a[0]))) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_document_shown"));
+
+    set_hook(b, rt, "__brwsr_idb_damaged", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (DomBridge::IdbArea* area = idb_area(r, a, argc)) area->file.damaged();
+        return JS_UNDEF;
+    }, "__brwsr_idb_damaged"));
+
     set_hook(b, rt, "__brwsr_idb_save", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 1) return JS_UNDEF;
-        std::string path = origin_place({br->url, {}}, "idb").path;
-        if (path.empty()) return JS_UNDEF;
-        std::string content = r->toString(a[0]);
-        constexpr size_t kIdbQuotaBytes = 50u << 20;
-        if (content.size() > kIdbQuotaBytes) return JS_FALSE;
-        if (FILE* fp = std::fopen(path.c_str(), "wb")) {
-            uint8_t hdr[12] = {'I', 'D', 'B', '1', 0, 0, 0, 0, 0, 0, 0, 0};
-            abi::wr_le32(hdr + 4, 1u);
-            abi::wr_le32(hdr + 8, static_cast<uint32_t>(content.size()));
-            std::fwrite(hdr, 1, sizeof(hdr), fp);
-            if (!content.empty()) std::fwrite(content.data(), 1, content.size(), fp);
-            std::fclose(fp);
+        DomBridge::IdbArea* area = idb_area(r, a, argc);
+        const char* res = "failed";
+        if (area && argc > 1 && isTag(a[1], TAG_STR)) {
+            const std::string_view text = strView(asPtr<JSString>(a[1]));
+            std::string bytes = "IDB1";
+            bytes.reserve(kIdbHeader + text.size());
+            uint8_t le[8];
+            abi::wr_le32(le, 1);
+            abi::wr_le32(le + 4, static_cast<uint32_t>(text.size()));
+            bytes.append(reinterpret_cast<const char*>(le), sizeof le).append(text);
+            switch (text.size() > kIdbQuotaBytes ? OriginFile::Write::Full : area->file.replace(bytes)) {
+            case OriginFile::Write::Ok: res = "ok"; break;
+            case OriginFile::Write::Changed: res = "changed"; break;
+            case OriginFile::Write::Busy: res = "busy"; break;
+            case OriginFile::Write::Full: res = "full"; break;
+            case OriginFile::Write::Failed: break;
+            }
         }
-        return JS_TRUE;
+        return fromPtr(TAG_STR, r->newString(res));
     }, "__brwsr_idb_save"));
+
+    // Against writing transactions of other processes: "held", "busy" (try again soon) or "failed"
+    set_hook(b, rt, "__brwsr_idb_lock", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge::IdbArea* area = idb_area(r, a, argc);
+        const OriginLock::State state = area ? area->lock.acquire() : OriginLock::State::Failed;
+        return fromPtr(TAG_STR, r->newString(state == OriginLock::State::Held ? "held" : state == OriginLock::State::Busy ? "busy" : "failed"));
+    }, "__brwsr_idb_lock"));
+
+    set_hook(b, rt, "__brwsr_idb_unlock", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (DomBridge::IdbArea* area = idb_area(r, a, argc)) area->lock.release();
+        return JS_UNDEF;
+    }, "__brwsr_idb_unlock"));
 
     // --- W3C Web Cryptography native hooks ---
     set_hook(b, rt, "__brwsr_crypto_random", make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -23407,6 +23602,7 @@ struct JsEngine::Impl {
         if (b.http_transport)
             for (const auto& kv : b.fetch_waiters) b.http_transport->cancel(kv.first, kv.second.keepalive);
         b.fetch_waiters.clear();
+        b.idb_areas.clear(); // and the locks of transactions in progress
         storage.flush();
         storage.close();
         b.doc = nullptr;
@@ -24969,12 +25165,8 @@ template <typename State> void dispatch_storage_events(const std::shared_ptr<Sta
         for (const uint32_t id : documents) {
             if (e.source == id) continue;
             host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
-                Node* frame = nullptr;
-                if (id != 0) {
-                    const auto it = br.iframe_root_to_el.find(id);
-                    frame = it == br.iframe_root_to_el.end() ? nullptr : it->second;
-                    if (!frame || !frame->connected || !frame->iframe_doc || !frame->iframe_doc->root || frame->iframe_doc->root->id != id) return false;
-                }
+                if (!document_shown(&br, id)) return false;
+                Node* const frame = id ? br.iframe_root_to_el.find(id)->second : nullptr;
                 {
                     const StorageKey key = storage_key(&br, responsible_document_id(&br, id));
                     if (key.empty() || !br.storage->has(key, *e.area)) return false;

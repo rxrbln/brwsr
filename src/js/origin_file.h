@@ -54,4 +54,25 @@ private:
     bool set_aside() const;
 };
 
+// Held for as long as a writing transaction lasts, in a file next to the data
+class OriginLock {
+public:
+    static constexpr std::chrono::milliseconds kPatience{5000}; // for the transaction of another process
+    enum class State { Held, Busy, Failed };
+
+    explicit OriginLock(const OriginPlace& place) : _path(place.path.empty() ? std::string() : place.path + ".lock") {}
+    ~OriginLock() { release(); }
+    OriginLock(const OriginLock&) = delete;
+    OriginLock& operator=(const OriginLock&) = delete;
+
+    State acquire(); // never waits. Busy: try again soon. Failed: kPatience is over, or there can be no lock.
+    void release();
+    bool held() const { return _fd >= 0; }
+
+private:
+    std::string _path;
+    int _fd = -1;
+    std::chrono::steady_clock::time_point _since{};
+};
+
 } // namespace brwsr
