@@ -1030,7 +1030,7 @@ bool eval_supports_feature(std::string_view low) {
         prop == "position-anchor" ||
         prop == "overflow-clip-margin" || prop == "field-sizing")
         return false;
-    if (prop == "text-wrap") return val == "wrap" || val == "nowrap";
+    if (prop == "text-wrap") return val == "wrap" || val == "nowrap" || val == "balance";
     if (val.find("subgrid") != std::string_view::npos || val.find("anchor(") != std::string_view::npos)
         return false;
     return true;
@@ -2924,6 +2924,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "text-underline-offset") return PropId::TextUnderlineOffset;
         if (p == "text-transform") return PropId::TextTransform;
         if (p == "text-wrap" || p == "text-wrap-mode") return PropId::TextWrap;
+        if (p == "text-wrap-style") return PropId::TextWrapStyle;
         if (p == "text-overflow") return PropId::TextOverflow;
         if (p == "text-indent") return PropId::TextIndent;
         if (p == "transform") return PropId::Transform;

@@ -217,6 +217,7 @@ enum class PropId : uint16_t {
     TextUnderlineOffset,
     WhiteSpace,
     TextWrap,
+    TextWrapStyle,
     FlexDirection,
     FlexWrap,
     FlexFlow,

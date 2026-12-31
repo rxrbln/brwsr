@@ -459,8 +459,9 @@ struct SubgridTracks {
 // Keeps the locals of rare branches out of the frame of recursive functions.
 #define NOINLINE_LAMBDA __attribute__((noinline))
 
-// Float sums of padding and text may exceed a width measured from the same content
 constexpr float kCheckSize = 13.0f; // of check boxes and radio buttons
+constexpr size_t kMaxBalancedLines = 6; // more are not balanced, as in other browsers
+// Float sums of padding and text may exceed a width measured from the same content
 constexpr float kFitTolerance = 1.0f / 64.0f;
 
 struct LayoutCtx {
@@ -1701,6 +1702,61 @@ struct LayoutCtx {
             toks.push_back(t);
         }
 
+        // Tokens up to the next break opportunity stay together
+        struct Unit { size_t end; float w, fit_w; }; // spaces at the end hang
+        const auto unit_at = [&](size_t at) {
+            Unit u{at, 0.0f, 0.0f};
+            do {
+                const Tok& t = toks[u.end];
+                u.w += t.w;
+                if (!t.space && t.w != 0.0f) u.fit_w = u.w;
+                ++u.end;
+            } while (u.end < toks.size() && !toks[u.end].break_before);
+            if (const Tok& last = toks[u.end - 1]; u.end < toks.size() && soft_hyphen(last.word)) u.fit_w += measure_text_spaced("-", *last.piece->style);
+            return u;
+        };
+
+        // CSS Text 4 6.2 text-wrap: balance: the narrowest lines that are not more of them
+        float narrower = 0.0f;
+        size_t text_end = toks.size();
+        while (text_end > 0 && (toks[text_end - 1].newline || toks[text_end - 1].space || toks[text_end - 1].piece->kind == Kind::Close)) --text_end;
+        if (ps.text_balance && visible && !end_of && !use_floats && ps.line_clamp <= 0 && std::none_of(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(text_end), [](const Tok& t) { return t.newline; })) {
+            std::vector<std::pair<float, float>> units; // width, width without the spaces at the end
+            float widest = 0.0f;
+            for (size_t at = 0; at < text_end;) {
+                const Unit u = unit_at(at);
+                units.emplace_back(u.w, u.fit_w);
+                widest = std::max(widest, u.fit_w);
+                at = u.end;
+            }
+            const float full = lines[0].avail, less = avail_w - full;
+            const auto count = [&](float width) {
+                size_t n = 1;
+                float x = less; // text-indent
+                bool any = false;
+                for (const auto& [w, fit] : units) {
+                    if (any && x + fit > width + kFitTolerance) {
+                        ++n;
+                        x = 0.0f;
+                        any = false;
+                    }
+                    if (!any && fit == 0.0f) continue;
+                    x += w;
+                    any = true;
+                }
+                return n;
+            };
+            const size_t need = widest <= std::min(full, avail_w) ? count(avail_w) : 1;
+            if (need > 1 && need <= kMaxBalancedLines) {
+                float lo = widest, hi = avail_w;
+                while (hi - lo > 0.5f) {
+                    const float mid = (lo + hi) * 0.5f;
+                    (count(mid) <= need ? hi : lo) = mid;
+                }
+                narrower = avail_w - hi;
+            }
+        }
+
         for (size_t ti = 0; visible && ti < toks.size();) {
             if (toks[ti].newline) {
                 place(*toks[ti].piece, 0.0f).kind = Kind::Br;
@@ -1708,23 +1764,13 @@ struct LayoutCtx {
                 ++ti;
                 continue;
             }
-            // Tokens up to the next break opportunity stay together
-            size_t end = ti;
-            float unit_w = 0.0f, fit_w = 0.0f; // spaces at the end hang
-            do {
-                const Tok& t = toks[end];
-                unit_w += t.w;
-                if (!t.space && t.w != 0.0f) fit_w = unit_w;
-                ++end;
-            } while (end < toks.size() && !toks[end].break_before);
-
-            if (const Tok& last = toks[end - 1]; end < toks.size() && soft_hyphen(last.word)) fit_w += measure_text_spaced("-", *last.piece->style);
+            const Unit unit = unit_at(ti);
             const Tok& first = toks[ti];
             const bool collapsible = first.space && collapses_spaces(*first.piece->style);
             const bool breaks_all = first.piece->kind == Kind::Text && !first.space && first.piece->style->word_break == WordBreak::BreakAll;
-            if (content && !collapsible && !breaks_all && cur_x + fit_w > lines.back().avail + kFitTolerance) wrap_line();
+            if (content && !collapsible && !breaks_all && cur_x + unit.fit_w > lines.back().avail - narrower + kFitTolerance) wrap_line();
             // CSS 2.1 9.5: a line that is too short beside a float moves down
-            while (use_floats && !content && !collapsible && fit_w > lines.back().avail + kFitTolerance) {
+            while (use_floats && !content && !collapsible && unit.fit_w > lines.back().avail + kFitTolerance) {
                 float next = 1e9f;
                 for (const auto& fl : *floats) if (fl.y + fl.h > cur_y && fl.y <= cur_y) next = std::min(next, fl.y + fl.h);
                 if (next >= 1e9f) break;
@@ -1732,7 +1778,7 @@ struct LayoutCtx {
                 cur_y = next;
                 line_bounds_at(cur_y, lines.back().lx, lines.back().avail);
             }
-            for (; ti < end; ++ti) {
+            for (; ti < unit.end; ++ti) {
                 const Tok& t = toks[ti];
                 InlinePiece& p = *t.piece;
                 if (p.kind == Kind::Box) {

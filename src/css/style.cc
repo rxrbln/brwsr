@@ -1567,7 +1567,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::TextDecorationThickness: reset(&S::decoration_thickness); break;
     case PropId::TextUnderlineOffset: inherit(&S::underline_offset); break;
     case PropId::WhiteSpace:
-    case PropId::TextWrap: inherit(&S::white_space); break;
+    case PropId::TextWrap: inherit(&S::white_space, &S::text_balance); break;
+    case PropId::TextWrapStyle: inherit(&S::text_balance); break;
     case PropId::FlexDirection: reset(&S::flex_dir); break;
     case PropId::FlexWrap: reset(&S::flex_wrap); break;
     case PropId::FlexFlow: reset(&S::flex_dir, &S::flex_wrap); break;
@@ -3840,7 +3841,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                            : keep_nl ? WhiteSpace::PreLine : WhiteSpace::Normal;
         }
         break;
-    case PropId::TextWrap: { // the wrap mode of white-space; balancing is left to the browser
+    case PropId::TextWrapStyle: st.text_balance = ascii_ieq(val, "balance"); break;
+    case PropId::TextWrap: { // the wrap mode of white-space, and the style
+        st.text_balance = false;
+        for (auto tok : split_ws(val)) st.text_balance |= ascii_ieq(tok, "balance");
         bool nowrap = false;
         for (auto tok : split_ws(val)) nowrap |= ascii_ieq(tok, "nowrap");
         auto& ws = st.white_space;
@@ -5009,6 +5013,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.text_indent = parent->text_indent;
         st.underline_offset = parent->underline_offset;
         st.white_space = parent->white_space;
+        st.text_balance = parent->text_balance;
         st.letter_spacing = parent->letter_spacing;
         st.no_ligatures = parent->no_ligatures;
         st.word_break = parent->word_break;
@@ -5287,6 +5292,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             st.font_weight = initial.font_weight;
             st.font_italic = initial.font_italic;
             st.white_space = initial.white_space;
+            st.text_balance = initial.text_balance;
             st.line_height = initial.line_height;
             st.line_height_px = initial.line_height_px;
             st.text_align = initial.text_align;
@@ -5571,6 +5577,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->text_align = st.text_align;
                 ps->text_transform = st.text_transform;
                 ps->white_space = st.white_space;
+                ps->text_balance = st.text_balance;
                 ps->writing_mode = st.writing_mode;
                 ps->visible = st.visible;
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);

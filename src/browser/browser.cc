@@ -2102,6 +2102,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (prop == "border-spacing") { out = fmt_px(st.border_spacing); return true; }
         if (prop == "border-collapse") { out = st.border_collapse ? "collapse" : "separate"; return true; }
+        if (prop == "text-wrap-style") { out = st.text_balance ? "balance" : "auto"; return true; }
+        if (prop == "text-wrap") {
+            const bool nowrap = st.white_space == WhiteSpace::NoWrap || st.white_space == WhiteSpace::Pre;
+            out = !st.text_balance ? (nowrap ? "nowrap" : "wrap") : nowrap ? "nowrap balance" : "balance";
+            return true;
+        }
         if (prop == "white-space") {
             switch (st.white_space) {
             case WhiteSpace::NoWrap:  out = "nowrap"; break;

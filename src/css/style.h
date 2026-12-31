@@ -679,6 +679,7 @@ struct ComputedStyle {
     float         decoration_thickness = TextLines::kAuto;
     float         underline_offset = TextLines::kAuto;
     WhiteSpace    white_space = WhiteSpace::Normal;
+    bool          text_balance = false; // text-wrap-style
     bool          text_ellipsis = false;
     int           line_clamp = 0;
     float         letter_spacing = 0.0f;

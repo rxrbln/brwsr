@@ -3133,6 +3133,35 @@ void test_inline_rects() {
     CHECK(r[0].y == std::floor((20.0f - r[0].h) * 0.5f) && r[1].y == 20.0f + std::floor((40.0f - r[1].h) * 0.5f) && r[2].y == 60.0f);
 }
 
+// CSS Text 4 6.2: lines of the reference engine
+void test_text_balance() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/20px monospace}div{width:400px;text-wrap:balance}</style>
+        <div>You're the writer. Grammarly's here to help.<br></div><div><b>You're the writer.</b> Grammarly's <i>here to</i> help.</div>
+        <div>aa bb cc dd ee ff gg hh<br>ii jj kk ll mm nn oo pp qq rr ss tt uu vv</div>
+        <div>aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt uu vv aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp qq rr ss tt uu vv aa bb cc dd ee ff gg</div>
+        <div style="text-indent:60px">aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp</div><div>supercalifragilisticexpialidociousness aa bb cc dd</div>
+        <div style="text-wrap-style:auto">You're the writer. Grammarly's here to help.</div><div style="text-align:center">You're the writer. Grammarly's here to help.</div>)_", Url::parse("https://balance.test/"));
+    b.update();
+    std::string lines;
+    float y = -1.0f, x = 0.0f;
+    const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+        for (const auto& r : box.inline_runs) {
+            if (r.rect.y != y) lines += lines.empty() ? "" : "|";
+            x = r.rect.y != y ? r.rect.x : x;
+            y = r.rect.y;
+            lines += r.text;
+        }
+        for (const auto& ch : box.children) walk(*ch);
+    };
+    walk(*b.layout_root());
+    CHECK(lines == "You're the writer.|Grammarly's here to help.|You're the writer.|Grammarly's here to help.|aa bb cc dd ee ff gg hh|ii jj kk ll mm nn oo pp qq rr ss|tt uu vv|"
+                   "aa bb cc dd ee ff gg hh ii jj|kk ll mm nn oo pp qq rr ss tt|uu vv aa bb cc dd ee ff gg hh ii|jj kk ll mm nn oo pp qq rr ss|tt uu vv aa bb cc dd ee ff gg|"
+                   "aa bb cc dd ee ff gg|hh ii jj kk ll mm nn oo pp|supercalifragilisticexpialidociousness|aa bb cc dd|You're the writer. Grammarly's|here to help.|You're the writer.|Grammarly's here to help.");
+    if (lines.find("|aa bb cc dd ee ff gg|hh") == std::string::npos) std::fprintf(stderr, "%s\n", lines.c_str());
+    CHECK(x > 40.0f); // the last line is centred in the whole width
+}
+
 // CSS Containment 3: @container and cqw follow the size of the containers. Widths of the reference engine
 void test_container_queries() {
     Browser b(1280, 800, true);
@@ -3383,6 +3412,7 @@ void run_css_tests() {
     test_autofocus();
     test_inline_rects();
     test_container_queries();
+    test_text_balance();
     test_letter_spacing();
     test_floats_in_inline_elements();
     test_offsets();
