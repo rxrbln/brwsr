@@ -2001,6 +2001,42 @@ void click_at(Browser& b, int x, int y) {
     b.handle_event(e);
 }
 
+// location = address opens it, however it is written; relative addresses start from <base>
+void test_location_assignment() {
+    TestServer srv([](const std::string& req) {
+        return html(req.compare(0, 11, "GET /based ") == 0 ? "<base href='/deep/er/'><p>x" : req.compare(0, 11, "GET /start ") == 0 ? "<p>x" : "<script>console.log('arrived')</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    const auto opens = [&](const std::string& script, const std::string& path, const char* from = "/start") {
+        CHECK(b.navigate(srv.url(from)));
+        const size_t before = srv.requests("GET " + path + " ").size();
+        b.js_engine().eval(script);
+        b.flush_pending_navigation();
+        const bool ok = srv.requests("GET " + path + " ").size() == before + 1 && b.current_url().str() == srv.url(path);
+        if (!ok) std::printf("not opened: %s, shown: %s\n", script.c_str(), b.current_url().str().c_str());
+        return ok;
+    };
+    CHECK(opens("location = 'one'", "/one"));
+    CHECK(opens("window.location = '/two?q=1'", "/two?q=1"));
+    CHECK(opens("document.location = 'three'", "/three"));
+    CHECK(opens("self['location'] = 'four'", "/four"));
+    CHECK(opens("'use strict'; (() => { location = new URL('/five', location); })()", "/five"));
+    CHECK(opens("function go(to) { if (to) location = to; } for (let i = 0; i < 20000; i++) go(''); go('six')", "/six"));
+    CHECK(opens("const a = document.createElement('p'); a.setAttribute('onclick', \"location='seven'\"); a.click()", "/seven"));
+    CHECK(opens("location = 'eight'", "/deep/er/eight", "/based"));
+    CHECK(opens("location.href = '../nine'", "/deep/nine", "/based"));
+    // Nothing is loaded for a place in the page, and the object stays
+    CHECK(b.navigate(srv.url("/start")));
+    const size_t loads = srv.requests("GET ").size();
+    std::string res, err;
+    CHECK(b.js_engine().eval("var was = location; location = '#place'; const d = Object.getOwnPropertyDescriptor(window, 'location');"
+                             "[location === was, document.location === was, location.hash, d.configurable, typeof d.set, (location => location)('own')].join()", &res, &err));
+    b.flush_pending_navigation();
+    CHECK(res == "true,true,#place,false,function,own" && srv.requests("GET ").size() == loads);
+    if (res != "true,true,#place,false,function,own") std::printf("got %s %s\n", res.c_str(), err.c_str());
+}
+
 void test_page_navigations() {
     TestServer other([](const std::string&) { return html("other"); });
     const std::string o = other.url("", "localhost");
@@ -3012,6 +3048,7 @@ void run_net_tests() {
     test_media_src();
     test_page_requests();
     test_page_navigations();
+    test_location_assignment();
     test_frame_navigation_targets();
     test_blank_navigation_owner();
     test_blank_link_owner();

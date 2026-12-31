@@ -8162,7 +8162,7 @@ R"JS(
   }
   function _navTo(target, replace) {
     const prev = _loc;
-    const next = parseUrlParts(String(target), prev.href);
+    const next = parseUrlParts(String(target), (G.document && G.document.baseURI) || prev.href);
     const sameDoc = prev.origin === next.origin && prev.pathname === next.pathname && prev.search === next.search;
     if (sameDoc) {
       if (_changeUrl(next, null, !!replace || prev.href === next.href, true) && prev.href !== next.href) {
@@ -8205,7 +8205,9 @@ R"JS(
     reload() { if (typeof _H.__brwsr_navigate === 'function') _H.__brwsr_navigate(_loc.href, true, true); },
     toString() { return _loc.href; }
   };
-  G.location = locationObj;
+  // [PutForwards=href]: assigning an address opens it
+  const _locationAccessor = { get() { return locationObj; }, set(v) { locationObj.href = v; }, enumerable: true, configurable: false };
+  Object.defineProperty(G, 'location', _locationAccessor);
   G.origin = locationObj.origin;
 
   // window.postMessage() of the document that runs. receiver() returns [window, its origin, the sender as that window
@@ -11647,7 +11649,7 @@ R"JS(
     }
     G.FontFaceSet = FontFaceSet;
     doc.fonts = new FontFaceSet();
-    doc.location = locationObj;
+    Object.defineProperty(doc, 'location', _locationAccessor);
     Object.defineProperty(Node.prototype, 'baseURI', {
       get() { return (doc && doc.baseURI) || locationObj.href; },
       configurable: true
