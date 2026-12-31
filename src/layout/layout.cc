@@ -1062,7 +1062,8 @@ struct LayoutCtx {
         return result;
     }
 
-    void get_svg_intrinsic(const Node* svg, float& out_w, float& out_h, bool* out_ratio_only = nullptr) const {
+    // Returns if it has a ratio
+    bool get_svg_intrinsic(const Node* svg, float& out_w, float& out_h, bool* out_ratio_only = nullptr) const {
         out_w = 0; out_h = 0;
         if (out_ratio_only) *out_ratio_only = false;
         // SVG 2 8.7: a percentage is no size of its own
@@ -1079,7 +1080,8 @@ struct LayoutCtx {
                 }
             }
         }
-        if ((out_w <= 0 || out_h <= 0) && !vb.empty()) {
+        bool ratio = has_w && has_h;
+        if (!ratio && !vb.empty()) {
             float vals[4]{};
             int cnt = 0;
             size_t p = 0;
@@ -1090,6 +1092,7 @@ struct LayoutCtx {
                 if (p > s && parse_float(vb.substr(s, p - s), vals[cnt])) ++cnt;
             }
             if (cnt == 4 && vals[2] > 0 && vals[3] > 0) {
+                ratio = true;
                 if (out_w <= 0 && out_h <= 0) {
                     out_w = vals[2]; out_h = vals[3];
                     if (out_ratio_only) *out_ratio_only = true;
@@ -1100,6 +1103,7 @@ struct LayoutCtx {
         }
         if (out_w <= 0) out_w = 300.0f;
         if (out_h <= 0) out_h = 150.0f;
+        return ratio;
     }
 
     // CSS 2.1 10.3.2: an <svg> that has only a ratio is as wide as there is room
@@ -2461,8 +2465,8 @@ struct LayoutCtx {
         if (node->is_element() && node->tag == "svg") {
             float sw = 0, sh = 0;
             bool ratio_only = false;
-            get_svg_intrinsic(node, sw, sh, &ratio_only);
-            if (has_definite_h(st.height, -1.0f) && sh > 0.0f) {
+            const bool ratio = get_svg_intrinsic(node, sw, sh, &ratio_only);
+            if (has_definite_h(st.height, -1.0f) && ratio) {
                 float rh = len(st.height, 0.0f, st.font_size);
                 sw = rh * (sw / sh);
             } else if (ratio_only) {
@@ -5430,9 +5434,9 @@ struct LayoutCtx {
             // use intrinsic width (or height * aspect ratio), while viewBox-only <svg>
             // (intrinsic aspect ratio only, no width/height attributes) fits its containing block.
             float iw = 0.0f, ih = 0.0f;
-            bool svg_ratio_only = false;
+            bool svg_ratio_only = false, ratio = true;
             if (node->tag == "svg") {
-                get_svg_intrinsic(node, iw, ih, &svg_ratio_only);
+                ratio = get_svg_intrinsic(node, iw, ih, &svg_ratio_only);
             } else if (auto img = find_img_for(node)) {
                 const float density = (node->tag == "img") ? node->img_density : 1.0f;
                 iw = static_cast<float>(img->width) / density;
@@ -5445,7 +5449,7 @@ struct LayoutCtx {
                 if (node->has_attr("height")) parse_float(node->attr("height"), ih);
                 if ((node->tag == "video" || node->tag == "canvas" || node->tag == "iframe") && iw <= 0.0f && ih <= 0.0f) { iw = 300.0f; ih = 150.0f; }
             }
-            if (has_definite_h(st.height, containing_h) && iw > 0.0f && ih > 0.0f) {
+            if (ratio && has_definite_h(st.height, containing_h) && iw > 0.0f && ih > 0.0f) {
                 float rh = len(st.height, std::max(0.0f, containing_h), st.font_size);
                 if (st.box_sizing == BoxSizing::BorderBox) rh = std::max(0.0f, rh - vert_pb);
                 iw = rh * (iw / ih);
@@ -5527,12 +5531,12 @@ struct LayoutCtx {
         bool pseudos_placed = false; // those out of flow
         if (node->is_element() && node->tag == "svg") {
             float iw = 0, ih = 0;
-            get_svg_intrinsic(node, iw, ih);
+            const bool ratio = get_svg_intrinsic(node, iw, ih);
             bool def_h = has_definite_h(st.height, containing_h);
             float rw = content_w > 0 ? content_w : iw;
-            float rh = def_h ? len(st.height, std::max(0.0f, containing_h), st.font_size) : (iw > 0 ? rw * (ih / iw) : ih);
+            float rh = def_h ? len(st.height, std::max(0.0f, containing_h), st.font_size) : (ratio ? rw * (ih / iw) : ih);
             if (def_h && st.box_sizing == BoxSizing::BorderBox) rh = std::max(0.0f, rh - vert_pb);
-            if (st.width.is_auto() && def_h && ih > 0) rw = rh * (iw / ih);
+            if (st.width.is_auto() && def_h && ratio) rw = rh * (iw / ih);
             box->content_box.w = rw;
             box->border_box.w = rw + horiz_pb;
             box->content_box.h = rh;
