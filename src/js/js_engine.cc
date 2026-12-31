@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "platform/user_agent.h"
 #include "js/js_engine.h"
 #include "core/color.h"
 #include "core/memory_profile.h"
@@ -30,6 +31,9 @@
 #include <mutex>
 #endif
 #include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 #ifdef BRWSR_HAS_RIVR_JS
 
@@ -398,7 +402,11 @@ static std::string webgl_encode_png_data_url(const Image* img) {
 static std::string storage_file_for_origin(const std::string& url, const char* kind) {
     const char* dir = std::getenv("BRWSR_STORAGE_DIR");
     if (!dir || !*dir) return {};
+#ifdef _WIN32
+    ::_mkdir(dir);
+#else
     ::mkdir(dir, 0755);
+#endif
     Url u = Url::parse(url);
     std::string origin = u.valid ? (u.scheme + "://" + u.host + ":" + std::to_string(u.effective_port())) : "null";
     std::vector<uint8_t> h;
@@ -7318,7 +7326,7 @@ R"JS(
   const _coarse = !!G.__brwsr_coarse;
   const _ua = _coarse
     ? 'Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) brwsr/0.1 Mobile Safari/537.36'
-    : 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 brwsr/1.0';
+    : 'Mozilla/5.0 ()JS" BRWSR_DESKTOP_OS R"JS() AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 brwsr/1.0';
   class ClipboardItem {
     constructor(items, options) {
       this._items = new Map();
@@ -7471,11 +7479,11 @@ R"JS(
   Object.defineProperties(Navigator.prototype, {
     userAgent: { get() { return _ua; }, enumerable: true, configurable: true },
     appName: { get() { return 'Netscape'; }, enumerable: true, configurable: true },
-    appVersion: { get() { return _coarse ? '5.0 (Linux; Android 14; Mobile)' : '5.0 (X11; Linux x86_64)'; }, enumerable: true, configurable: true },
+    appVersion: { get() { return _coarse ? '5.0 (Linux; Android 14; Mobile)' : '5.0 ()JS" BRWSR_DESKTOP_OS R"JS()'; }, enumerable: true, configurable: true },
     vendor: { get() { return ''; }, enumerable: true, configurable: true },
     language: { get() { return 'en-US'; }, enumerable: true, configurable: true },
     languages: { get() { return _navLanguages; }, enumerable: true, configurable: true },
-    platform: { get() { return _coarse ? 'Linux armv8l' : 'Linux x86_64'; }, enumerable: true, configurable: true },
+    platform: { get() { return _coarse ? 'Linux armv8l' : ')JS" BRWSR_NAVIGATOR_PLATFORM R"JS('; }, enumerable: true, configurable: true },
     onLine: { get() { return true; }, enumerable: true, configurable: true },
     cookieEnabled: { get() { return true; }, enumerable: true, configurable: true },
     doNotTrack: { get() { return null; }, enumerable: true, configurable: true },
@@ -20071,7 +20079,7 @@ void init_dom_bindings(DomBridge* b) {
             "  }\n"
             "  return !ev.defaultPrevented;\n"
             "};\n"
-            "globalThis.navigator = { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', language: 'en-US', languages: ['en-US', 'en'], onLine: true, hardwareConcurrency: 4 };\n"
+            "globalThis.navigator = { userAgent: 'Mozilla/5.0 (" BRWSR_DESKTOP_OS ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36', language: 'en-US', languages: ['en-US', 'en'], onLine: true, hardwareConcurrency: 4 };\n"
             "globalThis.location = { href: 'about:blank', origin: 'null', protocol: 'about:', host: '', hostname: '', port: '', pathname: 'blank', search: '', hash: '' };\n"
             "if (!globalThis.performance) globalThis.performance = { timeOrigin: Date.now(), now: function(){ return Date.now() - this.timeOrigin; } };\n"
             "globalThis.OffscreenCanvas = class OffscreenCanvas {\n"

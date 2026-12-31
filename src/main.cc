@@ -12,6 +12,7 @@
 #include "gfx/image.h"
 #include "media/live_stream.h"
 #include "platform/platform.h"
+#include "platform/windows_runtime.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -61,6 +62,10 @@ bool parse_point(const char* s, int& x, int& y) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    prime_windows_rivr_tls();
+    install_windows_crash_report();
+#endif
     std::string url = "about:home";
     std::string dump_png, dump_ppm, dump_bmp;
     std::string pre_eval_code, eval_code;

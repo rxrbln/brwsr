@@ -7,7 +7,11 @@
 #include "core/str.h"
 
 #include <algorithm>
+#ifdef _WIN32
+#include "net/socket.h"
+#else
 #include <arpa/inet.h>
+#endif
 #include <cstdint>
 #include <cstdio>
 #include <vector>
@@ -18,14 +22,22 @@
 
 // Verbatim https://publicsuffix.org/list/public_suffix_list.dat (MPL-2.0); update by replacing the file.
 __asm__(
+#ifdef _WIN32
+    ".section .rdata,\"dr\"\n"
+#else
     ".pushsection .rodata\n"
+#endif
     ".globl brwsr_psl_begin\n"
     ".globl brwsr_psl_end\n"
     "brwsr_psl_begin:\n"
     ".incbin \"src/net/public_suffix_list.dat\"\n"
     "brwsr_psl_end:\n"
     ".byte 0\n"
+#ifdef _WIN32
+    ".text\n");
+#else
     ".popsection\n");
+#endif
 
 extern "C" const char brwsr_psl_begin[];
 extern "C" const char brwsr_psl_end[];

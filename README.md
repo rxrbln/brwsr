@@ -46,6 +46,11 @@ make krnl         # Cross-build native krnl user-space binary (build/krnl/x86_64
 make USE_SDL2=0 USE_GL=0 USE_FREETYPE=0 USE_OPENSSL=0 USE_RIVR_JS=0
 ```
 
+### Windows x64 Cross-Build
+
+See [Windows build and testing](windows/README.md) for the MinGW toolchain,
+SDL2, ANGLE and OpenSSL dependencies, packaging and the offline WebGL 2 test.
+
 ### Usage
 
 ```sh

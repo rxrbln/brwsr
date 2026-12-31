@@ -1,0 +1,221 @@
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+--- jsjit.cc
++++ jsjit.cc
+@@ -454,4 +454,5 @@
+   JSObject* bufferObj;
+   u32 byteOffset;
++  JSObject* namedProps;
+ };
+ static_assert(std::is_standard_layout_v<JSTypedArray>, "JSTypedArray must be standard layout");
+@@ -3769,6 +3770,8 @@
+       markTyped(t->backing);
+     if (t->bufferObj)
+       markObj(t->bufferObj);
++    if (t->namedProps)
++      markObj(t->namedProps);
+   }
+   void markStr(JSString* s) {
+     if (s && !(s->flags & GC_PIN) && StrSlabPool::testAndSetMark(s))
+@@ -5042,6 +5045,13 @@
+       std::fill(a->data + copyN, a->data + ncap, JS_UNDEF);
+     a->cap = ncap;
+   }
++  JSObject* typedNamedProps(JSTypedArray* t) {
++    if (!t->namedProps) {
++      t->namedProps = newObject(0, nullptr);
++      t->namedProps->proto = nullptr;
++    }
++    return t->namedProps;
++  }
+   JSTypedArray* newTypedArray(u32 k, u32 len) {
+     u32 esz = taElemSize(k);
+     if ((uint64_t)len > (uint64_t)SIZE_MAX / (uint64_t)esz)
+@@ -5063,6 +5073,7 @@
+     t->backing = nullptr;
+     t->flags = GC_LIVE;
+     t->bufferObj = nullptr;
++    t->namedProps = nullptr;
+     t->byteOffset = 0;
+     return t;
+   }
+@@ -5075,6 +5086,7 @@
+     t->backing = nullptr;
+     t->flags = GC_LIVE;
+     t->bufferObj = abObj;
++    t->namedProps = nullptr;
+     t->byteOffset = byteOff;
+     return t;
+   }
+@@ -5087,6 +5099,7 @@
+     t->backing = base->backing ? base->backing : base;
+     t->flags = GC_LIVE | (base->flags & TA_BUFFER);
+     t->bufferObj = base->bufferObj;
++    t->namedProps = nullptr;
+     t->byteOffset = base->byteOffset + off * taElemSize(base->kind);
+     return t;
+   }
+@@ -6641,6 +6654,8 @@
+     }
+     if (isTag(objVal, TAG_TYPED)) {
+       JSTypedArray* t = asPtr<JSTypedArray>(objVal);
++      if (t->namedProps && objHasOwnAny(t->namedProps, pid))
++        return getObjProp(t->namedProps, pid, nullptr, objVal);
+       if (pid == propLength) {
+         if (ic)
+           ic->icFlags |= 8u;
+@@ -7096,6 +7111,14 @@
+   bool setPropBool(JSVal objVal, u32 pid, JSVal val, PropIC* ic = nullptr) {
+     if (isTag(objVal, TAG_OBJ))
+       return setObjPropBool(asPtr<JSObject>(objVal), pid, val, ic);
++    if (isTag(objVal, TAG_TYPED)) {
++      JSTypedArray* t = asPtr<JSTypedArray>(objVal);
++      if ((pid == propLength || pid == propBuffer || pid == propByteLength || pid == propByteOffset) &&
++          !(t->namedProps && objHasOwnAny(t->namedProps, pid)))
++        return false;
++      JSObject* props = typedNamedProps(t);
++      return setObjPropBool(props, pid, val, nullptr, objHasOwnAcc(props, pid) ? objVal : 0);
++    }
+     if (isTag(objVal, TAG_ARR)) {
+       JSArray* a = asPtr<JSArray>(objVal);
+       if (a->flags & ARR_FROZEN)
+@@ -7311,6 +7334,10 @@
+         return delProp(fromPtr(TAG_OBJ, cl->props), pid, strict);
+       return JS_TRUE;
+     }
++    if (isTag(objVal, TAG_TYPED)) {
++      auto* props = asPtr<JSTypedArray>(objVal)->namedProps;
++      return props ? delProp(fromPtr(TAG_OBJ, props), pid, strict) : JS_TRUE;
++    }
+     if (!isTag(objVal, TAG_OBJ))
+       return JS_TRUE;
+     JSObject* o = asPtr<JSObject>(objVal);
+@@ -8420,7 +8447,9 @@
+           if (ks == "length" || ks == "byteLength" || ks == "byteOffset" || ks == "buffer")
+             return JS_TRUE;
+         }
+-        return hasProtoValProp(taProtoValFor(t), propKeyId(a)) ? JS_TRUE : JS_FALSE;
++        u32 pid = propKeyId(a);
++        return ((t->namedProps && objHasOwnAny(t->namedProps, pid)) ||
++                hasProtoValProp(taProtoValFor(t), pid)) ? JS_TRUE : JS_FALSE;
+       }
+       return JS_FALSE;
+     }
+@@ -12961,6 +12990,8 @@
+     JSTypedArray* t = asPtr<JSTypedArray>(a[0]);
+     for (u32 i = 0; i < t->len; i++)
+       pushKey(fromPtr(TAG_STR, rt->newString(std::to_string(i))));
++    if (t->namedProps)
++      pushObjKeys(t->namedProps);
+   } else if (isTag(a[0], TAG_STR)) {
+     JSString* s = asPtr<JSString>(a[0]);
+     u32 slen = (s->flags & STR_ASCII) ? s->len : (u32)utf16LenOfUtf8(strView(s));
+@@ -13290,7 +13321,7 @@
+       if (end && *end == '\0' && idx >= 0 && (uint64_t)idx < t->len)
+         return true;
+     }
+-    return false;
++    return t->namedProps && rt->objHasOwnAny(t->namedProps, rt->propKeyId(key));
+   }
+   if (isTag(obj, TAG_STR)) {
+     JSString* s = asPtr<JSString>(obj);
+@@ -22651,7 +22682,8 @@
+         return true;
+       }
+     }
+-    return true;
++    JSObject* props = rt->typedNamedProps(asPtr<JSTypedArray>(objVal));
++    return definePropertyCore(rt, fromPtr(TAG_OBJ, props), keyVal, descVal, throwOnFail);
+   }
+   JSObject* o = nullptr;
+   if (isTag(objVal, TAG_OBJ)) {
+@@ -22922,6 +22954,10 @@
+       int64_t ii = (int64_t)d;
+       if (ii >= 0 && (double)ii == d && std::to_string(ii) == ks && (uint64_t)ii < t->len)
+         return makeDataDesc(rt, rt->getElem(a[0], fromNum((double)ii)), true, true, true);
++    }
++    if (t->namedProps) {
++      JSVal args[] = {fromPtr(TAG_OBJ, t->namedProps), a[1]};
++      return natObjectGetOwnPropDesc(rt, JS_UNDEF, args, 2);
+     }
+     return JS_UNDEF;
+   }
+@@ -37148,6 +37184,7 @@
+     std::vector<CleanupItem> activeFinallies;
+     std::vector<u32> activeDispSlots;
+     std::vector<u32> withSlots;
++    size_t inheritedWith = 0;
+     struct LiveImportRef {
+       std::string modVar;
+       u32 propId = 0;
+@@ -38398,6 +38435,20 @@
+         if (!pnm.empty() && lastSeen.insert(pnm).second)
+           p->mappedArgSlots[(size_t)i] = paramSlots[(size_t)i].first;
+       }
++    }
++    // Parameters occupy the first locals. Import enclosing with environments
++    // after those slots, using the normal closure capture mechanism.
++    if (saved) {
++      for (size_t i = 0; i < saved->withSlots.size(); ++i) {
++        int uv = resolveUpvalIn(&ctx, "<with:" + std::to_string(i) + ">");
++        if (uv < 0) continue;
++        u32 ws = allocLocal();
++        emit(BcOp::LoadUpval, (u32)uv);
++        emit(BcOp::StoreLocal, ws);
++        emit(BcOp::Pop);
++        ctx.withSlots.push_back(ws);
++      }
++      ctx.inheritedWith = ctx.withSlots.size();
+     }
+     // Box captured `this` if an inner arrow function references `this` (or allocate mutable `<this>` for derived constructors)
+     if (!ctx.isArrow && (ctx.boxAllLocals || ctx.capturedNames.count("<this>") || isDerivedCtor)) {
+@@ -39574,6 +39625,10 @@
+       u32 ws = allocLocal();
+       compileExpr(s->a);
+       emit(BcOp::WithObj);
++      // A nested function needs the environment even after this block exits.
++      u32 env = allocLocal("<with:" + std::to_string(fc->withSlots.size()) + ">", true);
++      emit(BcOp::AllocUpval, env);
++      emit(BcOp::StoreCell, env);
+       emit(BcOp::StoreLocal, ws);
+       emit(BcOp::Pop);
+       fc->withSlots.push_back(ws);
+@@ -40889,6 +40944,7 @@
+         u32 pid = rt.internProp(e->str);
+         std::vector<u32> doneJmps;
+         for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
++          if ((size_t)wi < fc->inheritedWith && findLocalIn(fc, e->str) >= 0) break;
+           u32 ws = fc->withSlots[(size_t)wi];
+           emit(BcOp::LoadLocal, ws);
+           emit(BcOp::WithHas, pid);
+@@ -41108,6 +41164,7 @@
+             u32 pid = rt.internProp(e->a->str);
+             std::vector<u32> doneJmps;
+             for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
++              if ((size_t)wi < fc->inheritedWith && findLocalIn(fc, e->a->str) >= 0) break;
+               u32 ws = fc->withSlots[(size_t)wi];
+               emit(BcOp::LoadLocal, ws);
+               emit(BcOp::WithHas, pid);
+@@ -41172,6 +41229,7 @@
+           u32 pid = rt.internProp(e->a->str);
+           std::vector<u32> doneJmps;
+           for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
++            if ((size_t)wi < fc->inheritedWith && findLocalIn(fc, e->a->str) >= 0) break;
+             u32 ws = fc->withSlots[(size_t)wi];
+             emit(BcOp::LoadLocal, ws);
+             emit(BcOp::WithHas, pid);
+@@ -41406,6 +41464,7 @@
+           u32 pid = rt.internProp(e->a->str);
+           std::vector<u32> doneJmps;
+           for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
++            if ((size_t)wi < fc->inheritedWith && findLocalIn(fc, e->a->str) >= 0) break;
+             u32 ws = fc->withSlots[(size_t)wi];
+             emit(BcOp::LoadLocal, ws);
+             emit(BcOp::WithHas, pid);
+@@ -41756,6 +41815,7 @@
+         u32 pid = rt.internProp(e->a->str);
+         std::vector<u32> doneJmps;
+         for (int wi = (int)fc->withSlots.size() - 1; wi >= 0; wi--) {
++          if ((size_t)wi < fc->inheritedWith && findLocalIn(fc, e->a->str) >= 0) break;
+           u32 ws = fc->withSlots[(size_t)wi];
+           emit(BcOp::LoadLocal, ws);
+           emit(BcOp::WithHas, pid);

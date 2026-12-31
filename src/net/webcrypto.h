@@ -12,7 +12,10 @@
 
 namespace brwsr {
 
-// Cryptographically secure random bytes (/dev/urandom with safe fallback)
+// OS randomness for callers that can abort a request if the provider fails.
+bool try_webcrypto_random(uint8_t* dst, size_t len);
+
+// Web Crypto cannot return partial or predictable bytes on failure.
 void webcrypto_random(uint8_t* dst, size_t len);
 
 // RFC 4122 v4 UUID string (xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx)

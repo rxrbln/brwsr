@@ -10,17 +10,11 @@
 #include <cstdio>
 #include <cstring>
 #ifndef BRWSR_KRNL
-#include <netdb.h>
+#include "net/socket.h"
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
 #endif
-
-#ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
 #endif
 
 namespace brwsr {
@@ -192,20 +186,15 @@ bool TlsRtmpTransport::connect(const std::string& host,
 
     int sock = -1;
     for (struct addrinfo* it = res; it != nullptr; it = it->ai_next) {
-        sock = ::socket(it->ai_family, it->ai_socktype, it->ai_protocol);
+        sock = sockets::socket(it->ai_family, it->ai_socktype, it->ai_protocol);
         if (sock < 0) continue;
 
         int one = 1;
-        ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-        if (timeout_ms > 0) {
-            struct timeval tv {};
-            tv.tv_sec = timeout_ms / 1000;
-            tv.tv_usec = (timeout_ms % 1000) * 1000;
-            ::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            ::setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        }
-
+        ::setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof(one));
+        if (timeout_ms > 0) sockets::set_timeout(sock, timeout_ms);
+#ifdef _WIN32
+        if (sockets::connect_timeout(sock, *it, timeout_ms)) break;
+#else
         int rc = ::connect(sock, it->ai_addr, it->ai_addrlen);
         if (rc < 0 && errno == EINTR) {
             // Interrupted connect continues asynchronously; wait via poll + SO_ERROR.
@@ -214,7 +203,7 @@ bool TlsRtmpTransport::connect(const std::string& host,
             pfd.events = POLLOUT;
             int pr = -1;
             do {
-                pr = ::poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : -1);
+                pr = sockets::poll(&pfd, 1, timeout_ms > 0 ? timeout_ms : -1);
             } while (pr < 0 && errno == EINTR);
             if (pr > 0) {
                 int so_err = 0;
@@ -227,7 +216,8 @@ bool TlsRtmpTransport::connect(const std::string& host,
         if (rc == 0) {
             break;
         }
-        ::close(sock);
+#endif
+        sockets::close(sock);
         sock = -1;
     }
     ::freeaddrinfo(res);
@@ -242,7 +232,7 @@ bool TlsRtmpTransport::connect(const std::string& host,
         std::string tls_err;
         // RTMP over TLS (rtmps://) must NOT negotiate HTTP/2 ALPN.
         if (!tls->connect(sock, host, tls_err, false)) {
-            ::close(sock);
+            sockets::close(sock);
             last_error_ = tls_err.empty() ? "TLS handshake failed" : tls_err;
             return false;
         }
@@ -291,7 +281,7 @@ bool TlsRtmpTransport::write_all(const uint8_t* data, size_t len) {
                 return false;
             }
         } else {
-            n = ::send(fd_, data + sent, len - sent, MSG_NOSIGNAL);
+            n = sockets::send(fd_, data + sent, len - sent, MSG_NOSIGNAL);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 last_error_ = "TCP write failed";
@@ -341,7 +331,7 @@ bool TlsRtmpTransport::read_exact(uint8_t* data, size_t len) {
                 return false;
             }
         } else {
-            n = ::recv(fd_, data + got, len - got, 0);
+            n = sockets::recv(fd_, data + got, len - got, 0);
             if (n < 0) {
                 if (errno == EINTR) continue;
                 last_error_ = "TCP read failed";
@@ -366,7 +356,7 @@ void TlsRtmpTransport::close() {
     use_tls_ = false;
 #ifndef BRWSR_KRNL
     if (fd_ >= 0) {
-        ::close(fd_);
+        sockets::close(fd_);
         fd_ = -1;
     }
 #else

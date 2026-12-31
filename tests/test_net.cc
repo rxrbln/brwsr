@@ -10,19 +10,20 @@
 #include "net/security.h"
 
 #include <algorithm>
+#include "net/socket.h"
+#ifndef _WIN32
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#endif
+#include <chrono>
 #include <atomic>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <mutex>
-#include <netinet/in.h>
-#include <poll.h>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 #ifdef BRWSR_HAS_OPENSSL
@@ -49,7 +50,7 @@ public:
     using Handler = std::function<std::string(const std::string& request)>;
 
     explicit TestServer(Handler handler) : _handler(std::move(handler)) {
-        _fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        _fd = sockets::socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -64,7 +65,7 @@ public:
         _stop = true;
         _thread.join();
         for (auto& t : _conns) t.join();
-        ::close(_fd);
+        sockets::close(_fd);
     }
 
     std::string url(const std::string& path, const char* host = "127.0.0.1") const {
@@ -83,14 +84,14 @@ public:
 private:
     void run() {
         while (!_stop) {
-            pollfd p{_fd, POLLIN, 0};
-            if (::poll(&p, 1, 20) <= 0) continue;
-            const int c = ::accept(_fd, nullptr, nullptr);
+            auto p = sockets::poll_fd(_fd, POLLIN);
+            if (sockets::poll(&p, 1, 20) <= 0) continue;
+            const int c = sockets::accept(_fd);
             if (c < 0) continue;
             ++_accepted;
             _conns.emplace_back([this, c]() {
                 while (serve(c)) {}
-                ::close(c);
+                sockets::close(c);
             });
         }
     }
@@ -101,9 +102,9 @@ private:
         char buf[16384];
         size_t want = std::string::npos;
         while (!_stop && req.size() < want) {
-            pollfd p{c, POLLIN, 0};
-            if (::poll(&p, 1, 20) <= 0) continue;
-            const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+            auto p = sockets::poll_fd(c, POLLIN);
+            if (sockets::poll(&p, 1, 20) <= 0) continue;
+            const ssize_t n = sockets::recv(c, buf, sizeof(buf), 0);
             if (n <= 0) break;
             req.append(buf, static_cast<size_t>(n));
             const size_t end = req.find("\r\n\r\n");
@@ -120,15 +121,19 @@ private:
             const std::string resp = _handler(req);
             keep = resp.find("X-Keep: 1\r\n") != std::string::npos;
             for (size_t off = 0; off < resp.size();) {
-                const ssize_t n = ::send(c, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
+                const ssize_t n = sockets::send(c, resp.data() + off, resp.size() - off, MSG_NOSIGNAL);
                 if (n <= 0) break;
                 off += static_cast<size_t>(n);
             }
         }
         if (req.compare(0, 11, "POST /abort") == 0) {
             // FIN before RST: the uploading client then gets EPIPE rather than ECONNRESET
+#ifdef _WIN32
+            ::shutdown(c, SD_SEND);
+#else
             ::shutdown(c, SHUT_WR);
-            ::usleep(50000);
+#endif
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         return keep;
     }
@@ -518,7 +523,7 @@ public:
             }
             return SSL_TLSEXT_ERR_ALERT_FATAL;
         }, nullptr);
-        _fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        _fd = sockets::socket(AF_INET, SOCK_STREAM, 0);
         sockaddr_in a{};
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -533,7 +538,7 @@ public:
         _stop = true;
         _thread.join();
         for (auto& t : _conns) t.join();
-        ::close(_fd);
+        sockets::close(_fd);
         SSL_CTX_free(_ctx);
     }
 
@@ -547,13 +552,21 @@ public:
 private:
     void run() {
         while (!_stop) {
-            pollfd p{_fd, POLLIN, 0};
-            if (::poll(&p, 1, 20) <= 0) continue;
-            const int c = ::accept(_fd, nullptr, nullptr);
+            auto p = sockets::poll_fd(_fd, POLLIN);
+            if (sockets::poll(&p, 1, 20) <= 0) continue;
+            const int c = sockets::accept(_fd);
             if (c < 0) continue;
             _conns.emplace_back([this, c]() {
-                timeval tv{0, 20000};
-                ::setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#ifdef _WIN32
+                // Winsock receive timeouts can terminate an OpenSSL handshake.
+                // Poll nonblocking sockets so we can also observe server shutdown.
+                if (!sockets::set_flags(c, sockets::kNonblocking)) {
+                    sockets::close(c);
+                    return;
+                }
+#else
+                sockets::set_timeout(c, 20);
+#endif
                 SSL* ssl = SSL_new(_ctx);
                 SSL_set_fd(ssl, c);
                 if (accept_tls(ssl)) {
@@ -561,13 +574,21 @@ private:
                     serve(ssl);
                 }
                 SSL_free(ssl);
-                ::close(c);
+                sockets::close(c);
             });
         }
     }
     bool retry(SSL* ssl, int ret) const {
         const int err = SSL_get_error(ssl, ret);
-        return !_stop && (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE);
+        if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) return false;
+#ifdef _WIN32
+        auto p = sockets::poll_fd(SSL_get_fd(ssl), err == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT);
+        while (!_stop) {
+            int n = sockets::poll(&p, 1, 20);
+            if (n != 0) return n > 0;
+        }
+#endif
+        return !_stop;
     }
     bool accept_tls(SSL* ssl) const {
         for (;;) {
@@ -667,12 +688,18 @@ void test_http2_responses() {
     const TestCert cert, stranger;
     CHECK(cert.write_pem(dir.path + "/ca.pem"));
     // OpenSSL's own setting for the default trust store; certificate checks stay as in the browser
+#ifdef _WIN32
+    _putenv_s("SSL_CERT_FILE", (dir.path + "/ca.pem").c_str());
+#else
     ::setenv("SSL_CERT_FILE", (dir.path + "/ca.pem").c_str(), 1);
     auto prev = std::signal(SIGPIPE, SIG_IGN); // the server side writes through OpenSSL
+#endif
     {
         H2TestServer srv(cert, h2_test_reply), untrusted(stranger, h2_test_reply);
         HttpClient c;
-        CHECK(c.fetch(srv.url("/ok")).body_text() == "complete");
+        const auto first = c.fetch(srv.url("/ok"));
+        if (!first.ok()) std::fprintf(stderr, "  /ok: %d %s\n", first.status, first.error.c_str());
+        CHECK(first.body_text() == "complete");
         CHECK(!c.fetch(untrusted.url("/ok")).ok() && untrusted.requests("/ok") == 0);
 
         const std::vector<const char*> good = {"/ok", "/ok2", "/hints", "/multi", "/redirect", "/etag", "/gz"};
@@ -730,8 +757,12 @@ void test_http2_responses() {
         }
         CHECK(srv.connections() == 1);
     }
+#ifdef _WIN32
+    _putenv_s("SSL_CERT_FILE", "");
+#else
     std::signal(SIGPIPE, prev);
     ::unsetenv("SSL_CERT_FILE");
+#endif
 }
 #endif
 
@@ -1037,11 +1068,15 @@ void test_js_cookie_bridge() {
     CHECK(js_hdr.find("p=sub") < js_hdr.find("p=root"));
 }
 
+#ifdef SIGPIPE
 volatile std::sig_atomic_t g_sigpipes = 0;
+#endif
 
 void test_no_sigpipe() {
     TestServer srv([](const std::string&) { return std::string(); });
+#ifdef SIGPIPE
     auto prev = std::signal(SIGPIPE, [](int) { g_sigpipes = g_sigpipes + 1; });
+#endif
     HttpRequest req;
     req.url = Url::parse(srv.url("/abort"));
     req.method = "POST";
@@ -1050,8 +1085,10 @@ void test_no_sigpipe() {
         HttpClient c;
         CHECK(!c.send(req).ok());
     }
+#ifdef SIGPIPE
     std::signal(SIGPIPE, prev);
     CHECK(g_sigpipes == 0);
+#endif
 }
 
 } // namespace

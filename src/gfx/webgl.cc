@@ -17,8 +17,13 @@
 #if defined(BRWSR_KRNL)
 #include <GL/gl.h>
 #elif defined(BRWSR_HAS_GL)
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <dirent.h>
 #include <dlfcn.h>
+#endif
 #include <pthread.h>
 #include <unistd.h>
 #endif
@@ -509,7 +514,7 @@ bool parse_const_frag_color(const std::string& fs_src, float out[4]) {
 }
 
 // ============================================================================
-// Hardware GL Abstraction (Backend A: Linux EGL+GLES3, Backend B: krnl GL3.3+)
+// Hardware GL Abstraction (Backend A: EGL+GLES3, Backend B: krnl GL3.3+)
 // ============================================================================
 
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
@@ -720,7 +725,7 @@ struct GlApi {
 
 #if !defined(BRWSR_KRNL)
 // ============================================================================
-// Backend A: Linux dynamic EGL + OpenGL ES 3.0 (headless & windowed safe)
+// Backend A: dynamic EGL + OpenGL ES 3.0 (headless & windowed safe)
 // ============================================================================
 
 using EGLDisplay = void*;
@@ -763,6 +768,7 @@ constexpr EGLint  kEglDrmDeviceFileExt         = 0x3233;
 
 // Fast pre-check before dlopen("libEGL.so.1") to avoid Mesa/libEGL_amber stderr spam
 // and llvmpipe startup overhead on headless/sandboxed Linux machines with no GPU display/DRM access.
+#ifndef _WIN32
 bool has_accessible_egl_target() {
     if (const char* sw = std::getenv("BRWSR_WEBGL_SW"); sw && sw[0] == '1') {
         return false;
@@ -808,6 +814,7 @@ bool has_accessible_egl_target() {
     ::closedir(dir);
     return found_hw;
 }
+#endif
 
 template <typename Fn>
 inline void assign_proc(Fn& dst, void* ptr) {
@@ -820,8 +827,12 @@ struct EglRuntime {
     bool ready = false;
     bool has_es3 = false;
     bool surfaceless = false;
+#ifdef _WIN32
+    HMODULE angle = nullptr;
+#else
     void* egl_lib = nullptr;
     void* gles_lib = nullptr;
+#endif
     EGLDisplay dpy = kEglNoDisplay;
     EGLConfig cfg = nullptr;
     EGLSurface pbuffer = kEglNoSurface;
@@ -856,7 +867,11 @@ struct EglRuntime {
 
     void* resolve_gl(const char* name) const {
         void* p = eglGetProcAddress ? eglGetProcAddress(name) : nullptr;
+#ifdef _WIN32
+        if (!p) p = reinterpret_cast<void*>(GetProcAddress(angle, name));
+#else
         if (!p && gles_lib) p = dlsym(gles_lib, name);
+#endif
         return p;
     }
 
@@ -864,6 +879,19 @@ struct EglRuntime {
         if (attempted) return ready;
         attempted = true;
 
+#ifdef _WIN32
+        if (const char* sw = std::getenv("BRWSR_WEBGL_SW"); sw && sw[0] == '1') return false;
+        // Avalonia's ANGLE build exports EGL and GLES from a single DLL.
+        angle = LoadLibraryExW(L"av_libglesv2.dll", nullptr,
+                               LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!angle) {
+            const DWORD error = GetLastError();
+            if (std::getenv("BRWSR_WEBGL_TRACE"))
+                std::fprintf(stderr, "[webgl] ANGLE load failed (Windows error %lu)\n", error);
+            return false;
+        }
+#define LOAD_EGL(name) assign_proc(egl##name, reinterpret_cast<void*>(GetProcAddress(angle, "EGL_" #name)))
+#else
         if (!has_accessible_egl_target()) return false;
 
         egl_lib = dlopen("libEGL.so.1", RTLD_LAZY | RTLD_LOCAL);
@@ -871,24 +899,27 @@ struct EglRuntime {
         gles_lib = dlopen("libGLESv2.so.2", RTLD_LAZY | RTLD_LOCAL);
         if (!gles_lib) gles_lib = dlopen("libGLESv2.so", RTLD_LAZY | RTLD_LOCAL);
         if (!egl_lib || !gles_lib) return false;
+#define LOAD_EGL(name) assign_proc(egl##name, dlsym(egl_lib, "egl" #name))
+#endif
 
-        assign_proc(eglGetDisplay, dlsym(egl_lib, "eglGetDisplay"));
-        assign_proc(eglGetPlatformDisplay, dlsym(egl_lib, "eglGetPlatformDisplay"));
-        assign_proc(eglInitialize, dlsym(egl_lib, "eglInitialize"));
-        assign_proc(eglBindAPI, dlsym(egl_lib, "eglBindAPI"));
-        assign_proc(eglChooseConfig, dlsym(egl_lib, "eglChooseConfig"));
-        assign_proc(eglCreateContext, dlsym(egl_lib, "eglCreateContext"));
-        assign_proc(eglCreatePbufferSurface, dlsym(egl_lib, "eglCreatePbufferSurface"));
-        assign_proc(eglMakeCurrent, dlsym(egl_lib, "eglMakeCurrent"));
-        assign_proc(eglGetCurrentDisplay, dlsym(egl_lib, "eglGetCurrentDisplay"));
-        assign_proc(eglGetCurrentSurface, dlsym(egl_lib, "eglGetCurrentSurface"));
-        assign_proc(eglGetCurrentContext, dlsym(egl_lib, "eglGetCurrentContext"));
-        assign_proc(eglDestroySurface, dlsym(egl_lib, "eglDestroySurface"));
-        assign_proc(eglDestroyContext, dlsym(egl_lib, "eglDestroyContext"));
-        assign_proc(eglQueryString, dlsym(egl_lib, "eglQueryString"));
-        assign_proc(eglGetProcAddress, dlsym(egl_lib, "eglGetProcAddress"));
+        LOAD_EGL(GetDisplay);
+        LOAD_EGL(GetPlatformDisplay);
+        LOAD_EGL(Initialize);
+        LOAD_EGL(BindAPI);
+        LOAD_EGL(ChooseConfig);
+        LOAD_EGL(CreateContext);
+        LOAD_EGL(CreatePbufferSurface);
+        LOAD_EGL(MakeCurrent);
+        LOAD_EGL(GetCurrentDisplay);
+        LOAD_EGL(GetCurrentSurface);
+        LOAD_EGL(GetCurrentContext);
+        LOAD_EGL(DestroySurface);
+        LOAD_EGL(DestroyContext);
+        LOAD_EGL(QueryString);
+        LOAD_EGL(GetProcAddress);
+#undef LOAD_EGL
         if (!eglGetDisplay || !eglInitialize || !eglBindAPI || !eglChooseConfig ||
-            !eglCreateContext || !eglMakeCurrent) {
+            !eglCreateContext || !eglMakeCurrent || !eglDestroyContext || !eglGetCurrentContext) {
             return false;
         }
         if (eglGetProcAddress) {
@@ -897,12 +928,14 @@ struct EglRuntime {
             assign_proc(eglQueryDeviceStringEXT, eglGetProcAddress("eglQueryDeviceStringEXT"));
         }
 
+#ifndef _WIN32
         // Probe optional GLX symbols in case host SDL2 window uses GLX on X11
         assign_proc(glXGetCurrentDisplay, dlsym(RTLD_DEFAULT, "glXGetCurrentDisplay"));
         assign_proc(glXGetCurrentDrawable, dlsym(RTLD_DEFAULT, "glXGetCurrentDrawable"));
         assign_proc(glXGetCurrentReadDrawable, dlsym(RTLD_DEFAULT, "glXGetCurrentReadDrawable"));
         assign_proc(glXGetCurrentContext, dlsym(RTLD_DEFAULT, "glXGetCurrentContext"));
         assign_proc(glXMakeContextCurrent, dlsym(RTLD_DEFAULT, "glXMakeContextCurrent"));
+#endif
 
         auto try_display = [&](EGLDisplay cand) -> bool {
             if (cand == kEglNoDisplay) return false;
@@ -944,6 +977,14 @@ struct EglRuntime {
             return true;
         };
 
+#ifdef _WIN32
+        // ANGLE's D3D11 backend leaves the SDL window's WGL context alone.
+        constexpr EGLenum kPlatformAngle = 0x3202;
+        constexpr EGLint kTypeAngle = 0x3203, kD3D11Angle = 0x3208;
+        const EGLint attrs[] = {kTypeAngle, kD3D11Angle, kEglNone};
+        bool ok = eglGetPlatformDisplayEXT &&
+                  try_display(eglGetPlatformDisplayEXT(kPlatformAngle, kEglDefaultDisplay, attrs));
+#else
         auto get_plat_dpy = [&](EGLenum plat, void* native) -> EGLDisplay {
             if (eglGetPlatformDisplay) return eglGetPlatformDisplay(plat, native, nullptr);
             if (eglGetPlatformDisplayEXT) return eglGetPlatformDisplayEXT(plat, native, nullptr);
@@ -969,17 +1010,23 @@ struct EglRuntime {
                 }
             }
         }
-
-        // 3. Fallback to default EGL display
+#endif
+        // Fall back to the default EGL display.
         if (!ok) {
             ok = try_display(eglGetDisplay(kEglDefaultDisplay));
         }
-        if (!ok || dpy == kEglNoDisplay) return false;
+        if (!ok || dpy == kEglNoDisplay) {
+            if (std::getenv("BRWSR_WEBGL_TRACE"))
+                std::fprintf(stderr, "[webgl] No usable EGL display or configuration\n");
+            return false;
+        }
 
         if (!surfaceless && cfg && eglCreatePbufferSurface) {
             const EGLint pb_attribs[] = { kEglWidth, 1, kEglHeight, 1, kEglNone };
             pbuffer = eglCreatePbufferSurface(dpy, cfg, pb_attribs);
         }
+
+        if (!surfaceless && !pbuffer) return false;
 
         // Load GLES 2.0 / 3.0 entry points
 #define LOAD_GL(field, sym) assign_proc(gl.field, resolve_gl(sym))
@@ -1798,6 +1845,11 @@ bool WebGLContext::init_hw_backend(bool want_webgl2) {
         }
         // Verify driver version string for ES 3.0
         const char* ver = hw->gl.GetString ? reinterpret_cast<const char*>(hw->gl.GetString(kGlVersion)) : nullptr;
+        if (std::getenv("BRWSR_WEBGL_TRACE")) {
+            const auto* renderer = hw->gl.GetString ? hw->gl.GetString(kGlRenderer) : nullptr;
+            std::fprintf(stderr, "[webgl] %s, %s\n", ver ? ver : "unknown",
+                         renderer ? reinterpret_cast<const char*>(renderer) : "unknown");
+        }
         if (!ver || std::strstr(ver, "OpenGL ES 3.") == nullptr) {
             hw->has_es3 = false;
         }

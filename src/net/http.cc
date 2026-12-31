@@ -13,24 +13,22 @@
 #include "net/tls.h"
 
 #include "abi/endian.h"
+#include "net/socket.h"
 #include "common/decompress.h"
 #include "crypto/sha256.h"
 
 #include <algorithm>
+#ifndef _WIN32
 #include <arpa/inet.h>
+#endif
 #include <cerrno>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <netdb.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/time.h>
 #include <time.h>
-#include <unistd.h>
 #include <tuple>
 #include <unordered_set>
 
@@ -39,8 +37,15 @@
 #include <chrono>
 #include <dirent.h>
 #include <mutex>
+#ifndef _WIN32
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#else
+#include <filesystem>
+#include <io.h>
+#include <process.h>
+#include <windows.h>
+#endif
 #include <thread>
 #endif
 
@@ -970,6 +975,10 @@ std::string sha256_hex(std::string_view key) {
 
 void mkdir_p(const std::string& path) {
     if (path.empty()) return;
+#ifdef _WIN32
+    std::error_code ec;
+    std::filesystem::create_directories(path, ec);
+#else
     std::string cur;
     cur.reserve(path.size());
     size_t i = 0;
@@ -987,6 +996,7 @@ void mkdir_p(const std::string& path) {
         }
         i = sl + 1;
     }
+#endif
 }
 
 std::atomic<uint64_t> g_tmp_file_seq{1};
@@ -1010,7 +1020,12 @@ bool atomic_write_file_parts(const std::string& path,
                              mode_t mode) {
     const uint64_t seq = g_tmp_file_seq.fetch_add(1, std::memory_order_relaxed);
     std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(::getpid())) + "." + std::to_string(seq);
+#ifdef _WIN32
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, _S_IREAD | _S_IWRITE);
+    (void)mode;
+#else
     int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+#endif
     if (fd < 0) return false;
     bool ok = true;
     if (part1 && len1 > 0) ok = write_all_fd(fd, part1, len1);
@@ -1020,7 +1035,11 @@ bool atomic_write_file_parts(const std::string& path,
         ::unlink(tmp.c_str());
         return false;
     }
+#ifdef _WIN32
+    if (!::MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+#else
     if (::rename(tmp.c_str(), path.c_str()) != 0) {
+#endif
         ::unlink(tmp.c_str());
         return false;
     }
@@ -1643,17 +1662,7 @@ H2ExchangeResult h2_perform_stream(H2ConnState& conn,
 #endif // BRWSR_KRNL
 
 void set_sock_timeout_ms(int fd, int ms) {
-    if (fd < 0) return;
-#if defined(SO_RCVTIMEO) && defined(SO_SNDTIMEO)
-    int clamped = ms < 1 ? 1 : ms;
-    struct timeval tv{};
-    tv.tv_sec = clamped / 1000;
-    tv.tv_usec = (clamped % 1000) * 1000;
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-#else
-    (void)ms;
-#endif
+    if (fd >= 0) sockets::set_timeout(fd, ms < 1 ? 1 : ms);
 }
 
 #ifndef BRWSR_KRNL
@@ -1661,7 +1670,7 @@ void set_tcp_nodelay(int fd) {
 #if defined(TCP_NODELAY)
     if (fd >= 0) {
         int one = 1;
-        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        sockets::set_option(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     }
 #else
     (void)fd;
@@ -1907,7 +1916,7 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
         error = "DNS resolution failed for " + host;
         return -1;
     }
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    int fd = sockets::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         error = "TCP socket creation failed";
         return -1;
@@ -1917,7 +1926,7 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
     sa.sin_port = abi::cpu_to_be16(port);
     std::memcpy(&sa.sin_addr, he->h_addr_list[0], 4);
     if (::connect(fd, reinterpret_cast<const struct sockaddr*>(&sa), sizeof(sa)) != 0) {
-        ::close(fd);
+        sockets::close(fd);
         error = "TCP connect failed to " + host + ":" + std::to_string(port);
         return -1;
     }
@@ -1989,18 +1998,19 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
                 reinterpret_cast<struct sockaddr_in6*>(&ca.addr)->sin6_port = htons(port);
             }
 
-            int s = ::socket(ca.family, ca.socktype, ca.protocol);
+            int s = sockets::socket(ca.family, ca.socktype, ca.protocol);
             if (s < 0) continue;
 
             set_sock_timeout_ms(s, timeout_ms);
-            int flags = ::fcntl(s, F_GETFL, 0);
-            if (flags >= 0 && (flags & O_NONBLOCK) == 0) {
-                ::fcntl(s, F_SETFL, flags | O_NONBLOCK);
+            int flags = sockets::get_flags(s);
+            if (flags < 0 || !sockets::set_flags(s, flags | sockets::kNonblocking)) {
+                sockets::close(s);
+                continue;
             }
 #if defined(__linux__) && defined(TCP_FASTOPEN_CONNECT)
             {
                 int one = 1;
-                ::setsockopt(s, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &one, sizeof(one));
+                sockets::set_option(s, IPPROTO_TCP, TCP_FASTOPEN_CONNECT, &one, sizeof(one));
             }
 #endif
 
@@ -2010,13 +2020,13 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
                 winner_family = ca.family;
                 return;
             }
-            if (errno == EINPROGRESS) {
+            if (sockets::connect_pending()) {
                 active_fds.push_back(ActiveAttempt{s, ca.family});
                 next_launch_ms = monotonic_ms() + kHappyEyeballsDelayMs;
                 return;
             }
             // Immediate failure (e.g. ENETUNREACH on IPv6-less host): immediately try next address!
-            ::close(s);
+            sockets::close(s);
         }
     };
 
@@ -2050,7 +2060,7 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
             pfds[i].revents = 0;
         }
 
-        int pr = ::poll(pfds.data(), pfds.size(), static_cast<int>(wait_ms));
+        int pr = sockets::poll(pfds.data(), pfds.size(), static_cast<int>(wait_ms));
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
@@ -2060,13 +2070,13 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
                 if ((pfds[i].revents & (POLLOUT | POLLERR | POLLHUP)) == 0) continue;
                 int so_err = 0;
                 socklen_t sl = sizeof(so_err);
-                if (::getsockopt(active_fds[i].fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0) {
+                if (sockets::get_option(active_fds[i].fd, SOL_SOCKET, SO_ERROR, &so_err, &sl) == 0 && so_err == 0) {
                     winner = active_fds[i].fd;
                     winner_family = active_fds[i].family;
                     active_fds[i].fd = -1;
                     break;
                 }
-                ::close(active_fds[i].fd);
+                sockets::close(active_fds[i].fd);
                 active_fds[i].fd = -1;
             }
             if (winner >= 0) break;
@@ -2078,16 +2088,16 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
 
     // Immediately close all losing / in-flight sockets
     for (const auto& a : active_fds) {
-        if (a.fd >= 0) ::close(a.fd);
+        if (a.fd >= 0) sockets::close(a.fd);
     }
 
     if (winner >= 0) {
-        // Leave connected HTTP socket permanently O_NONBLOCK (zero per-chunk fcntl() syscalls!).
+        // Keep the HTTP connection nonblocking so reads do not need per-chunk mode changes.
         set_tcp_nodelay(winner);
 #if defined(__linux__) && defined(TCP_QUICKACK)
         {
             int one = 1;
-            ::setsockopt(winner, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+            sockets::set_option(winner, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
         }
 #endif
         if (cacheable_host && winner_family != AF_UNSPEC) {
@@ -2124,7 +2134,7 @@ ssize_t sock_read_cancelable(int fd, TlsStream* tls, uint8_t* buf, size_t len,
     }
 #ifdef BRWSR_KRNL
     (void)timeout_ms;
-    return ::recv(fd, buf, len, 0);
+    return sockets::recv(fd, buf, len, 0);
 #else
     const int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
     for (;;) {
@@ -2138,10 +2148,10 @@ ssize_t sock_read_cancelable(int fd, TlsStream* tls, uint8_t* buf, size_t len,
             return -1;
         }
         int slice = static_cast<int>(std::min<int64_t>(rem, 50));
-        struct pollfd pfd{fd, POLLIN, 0};
-        int pr = ::poll(&pfd, 1, slice);
+        auto pfd = sockets::poll_fd(fd, POLLIN);
+        int pr = sockets::poll(&pfd, 1, slice);
         if (pr > 0) {
-            ssize_t r = ::recv(fd, buf, len, 0);
+            ssize_t r = sockets::recv(fd, buf, len, 0);
             if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             return r;
         }
@@ -2164,7 +2174,7 @@ ssize_t sock_write_cancelable(int fd, TlsStream* tls, const uint8_t* buf, size_t
     }
 #ifdef BRWSR_KRNL
     (void)timeout_ms;
-    return ::send(fd, buf, len, kSendFlags);
+    return sockets::send(fd, buf, len, kSendFlags);
 #else
     const int64_t deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 10000);
     for (;;) {
@@ -2178,10 +2188,10 @@ ssize_t sock_write_cancelable(int fd, TlsStream* tls, const uint8_t* buf, size_t
             return -1;
         }
         int slice = static_cast<int>(std::min<int64_t>(rem, 50));
-        struct pollfd pfd{fd, POLLOUT, 0};
-        int pr = ::poll(&pfd, 1, slice);
+        auto pfd = sockets::poll_fd(fd, POLLOUT);
+        int pr = sockets::poll(&pfd, 1, slice);
         if (pr > 0) {
-            ssize_t w = ::send(fd, buf, len, kSendFlags);
+            ssize_t w = sockets::send(fd, buf, len, kSendFlags);
             if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
             return w;
         }
@@ -2255,7 +2265,7 @@ struct HttpClient::ConnPool {
         if (e.fd >= 0) set_sock_timeout_ms(e.fd, 100);
         if (e.tls) { e.tls->close(); e.tls.reset(); }
         e.h2.reset();
-        if (e.fd >= 0) { ::close(e.fd); e.fd = -1; }
+        if (e.fd >= 0) { sockets::close(e.fd); e.fd = -1; }
     }
 
     ~ConnPool() {
@@ -2579,8 +2589,8 @@ struct HttpClient::ConnPool {
                     alive = false;
                 }
             } else {
-                struct pollfd pfd{cand.fd, POLLIN | POLLERR | POLLHUP, 0};
-                int pr = ::poll(&pfd, 1, 0);
+                auto pfd = sockets::poll_fd(cand.fd, POLLIN);
+                int pr = sockets::poll(&pfd, 1, 0);
                 if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) ||
                     (pr > 0 && (pfd.revents & POLLIN))) {
                     alive = false;
@@ -2721,6 +2731,10 @@ bool parse_http_date(std::string_view date_str, int64_t& out_epoch) {
 
 std::string HttpClient::default_cache_dir() {
 #ifndef BRWSR_KRNL
+#ifdef _WIN32
+    if (const char* local = std::getenv("LOCALAPPDATA"); local && *local)
+        return std::string(local) + "/brwsr/cache/http";
+#endif
     if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0') {
         return std::string(xdg) + "/brwsr/http";
     }
@@ -3332,7 +3346,7 @@ void HttpClient::do_preconnect(const Url& url, const CancelToken& cancel) {
         auto ctls = std::make_unique<TlsStream>();
         if (!ctls->connect(cfd, url.host, err, true, port, cancel, 4000)) {
             ctls->close();
-            ::close(cfd);
+            sockets::close(cfd);
             return;
         }
         _pool->mark_succeeded(origin_key);
@@ -3342,7 +3356,7 @@ void HttpClient::do_preconnect(const Url& url, const CancelToken& cancel) {
                 _pool->register_h2_session(origin_key, std::move(new_sess));
                 settled = true;
             } else {
-                ::close(cfd);
+                sockets::close(cfd);
             }
         } else {
             _pool->mark_non_h2_and_finish_lead(origin_key, true, true);
@@ -4633,12 +4647,12 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
                 return;
             }
             int tls_to = eff_to(4500);
-            if (tls_to <= 0) { ::close(cfd); return; }
+            if (tls_to <= 0) { sockets::close(cfd); return; }
             auto ctls = std::make_unique<TlsStream>();
             if (!ctls->connect(cfd, sample_u.host, err, true, port, eff_cancel, tls_to)) {
                 if (!eff_cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(os.origin_key, sample_u.host);
                 ctls->close();
-                ::close(cfd);
+                sockets::close(cfd);
                 return;
             }
             _pool->mark_succeeded(os.origin_key);
@@ -4649,7 +4663,7 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
                     settled = true;
                     os.sess = std::move(new_sess);
                 } else {
-                    ::close(cfd);
+                    sockets::close(cfd);
                 }
             } else {
                 _pool->mark_non_h2_and_finish_lead(os.origin_key, true, true);
@@ -4911,6 +4925,11 @@ HttpResponse HttpClient::fetch_file(const Url& url) {
     HttpResponse r;
     r.final_url = url;
     std::string fpath = Url::percent_decode(url.path);
+#ifdef _WIN32
+    // A local drive URL such as file:///C:/page.html has a leading slash.
+    if (fpath.size() >= 4 && fpath[0] == '/' && is_ascii_alpha(fpath[1]) &&
+        fpath[2] == ':' && fpath[3] == '/') fpath.erase(0, 1);
+#endif
     FILE* fp = std::fopen(fpath.c_str(), "rb");
     if (!fp) {
         r.status = 404;
@@ -5738,13 +5757,13 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                     return r;
                 }
                 int tls_to = effective_timeout_ms(4500);
-                if (tls_to <= 0) { ::close(cfd); r.error = "HTTP request timed out"; return r; }
+                if (tls_to <= 0) { sockets::close(cfd); r.error = "HTTP request timed out"; return r; }
 
                 auto ctls = std::make_unique<TlsStream>();
                 if (!ctls->connect(cfd, url.host, r.error, true, port, cancel, tls_to)) {
                     if (!cancel.is_cancelled() && tls_to >= 2000) _pool->mark_failed(origin_key, url.host);
                     ctls->close();
-                    ::close(cfd);
+                    sockets::close(cfd);
                     return r;
                 }
                 _pool->mark_succeeded(origin_key);
@@ -5761,7 +5780,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
                             cancel, kIdleStallMs, total_deadline_ms);
                         return finalize_h2_response(h2res);
                     }
-                    ::close(cfd);
+                    sockets::close(cfd);
                     r.error = "Failed to initialize HTTP/2 session";
                     return r;
                 }
@@ -5788,7 +5807,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         if (fd >= 0) set_sock_timeout_ms(fd, 100);
         if (tls) { tls->close(); tls.reset(); }
         h2.reset();
-        if (fd >= 0) { ::close(fd); fd = -1; }
+        if (fd >= 0) { sockets::close(fd); fd = -1; }
     };
 
     auto open_fresh = [&](bool allow_h2 = false) -> bool {
@@ -6177,7 +6196,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
                 auto ctls = std::make_unique<TlsStream>();
                 if (!ctls->connect(cfd, url.host, sr.error, true, port, cancel, 4500)) {
                     ctls->close();
-                    ::close(cfd);
+                    sockets::close(cfd);
                     return sr;
                 }
                 _pool->mark_succeeded(origin_key);
@@ -6187,7 +6206,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
                         _pool->register_h2_session(origin_key, sess);
                         settled = true;
                     } else {
-                        ::close(cfd);
+                        sockets::close(cfd);
                     }
                 } else {
                     _pool->mark_non_h2_and_finish_lead(origin_key, true, true);
@@ -6235,7 +6254,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
     auto close_conn = [&]() {
         if (fd >= 0) set_sock_timeout_ms(fd, 100);
         if (tls) { tls->close(); tls.reset(); }
-        if (fd >= 0) { ::close(fd); fd = -1; }
+        if (fd >= 0) { sockets::close(fd); fd = -1; }
     };
 
     bool reused = false;

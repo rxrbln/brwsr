@@ -17,10 +17,16 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#ifdef _WIN32
+#include <cstdlib>
+#include <windows.h>
+#include <bcrypt.h>
+#else
 #include <fcntl.h>
 #include <unistd.h>
 #ifndef BRWSR_KRNL
 #include <sys/random.h>
+#endif
 #endif
 
 namespace brwsr {
@@ -83,10 +89,17 @@ void inc_ctr_bits(uint8_t ctr[16], size_t bits) {
 
 } // namespace
 
-namespace {
-
-bool fill_os_csprng(uint8_t* dst, size_t len) {
+bool try_webcrypto_random(uint8_t* dst, size_t len) {
     if (!dst || len == 0) return true;
+#ifdef _WIN32
+    while (len > 0) {
+        ULONG n = len > ULONG_MAX ? ULONG_MAX : static_cast<ULONG>(len);
+        if (BCryptGenRandom(nullptr, dst, n, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) return false;
+        dst += n;
+        len -= n;
+    }
+    return true;
+#else
     size_t got = 0;
 #ifndef BRWSR_KRNL
     while (got < len) {
@@ -114,13 +127,11 @@ bool fill_os_csprng(uint8_t* dst, size_t len) {
     }
     ::close(fd);
     return got == len;
+#endif
 }
 
-} // namespace
-
 void webcrypto_random(uint8_t* dst, size_t len) {
-    if (!dst || len == 0) return;
-    if (!fill_os_csprng(dst, len)) {
+    if (!try_webcrypto_random(dst, len)) {
         // Fail closed: never emit deterministic fallback PRNG bytes.
         crypto::wipe(dst, len);
         __builtin_trap();

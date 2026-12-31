@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-#ifdef BRWSR_HAS_GL
+#if defined(BRWSR_HAS_GL) && !defined(_WIN32)
 #include <GL/gl.h>
 #include <dlfcn.h>
 #include <sys/wait.h>
@@ -80,7 +80,7 @@ struct Page {
     }
 };
 
-#ifdef BRWSR_HAS_GL
+#if defined(BRWSR_HAS_GL) && !defined(_WIN32)
 // Makes a software OpenGL context current without a display server. EGL is loaded at run time and
 // declared here, because the krnl EGL headers come first in the include path.
 bool make_gl_context(int w, int h) {
@@ -127,7 +127,7 @@ struct Both {
     void draw(const DisplayList& dl) {
         sw.resize(kGlW, kGlH);
         sw.render(dl, fonts);
-#ifdef BRWSR_HAS_GL
+#if defined(BRWSR_HAS_GL) && !defined(_WIN32)
         gl.render(dl, fonts, kGlW, kGlH);
         const size_t stride = static_cast<size_t>(kGlW) * 4u;
         std::vector<uint8_t> up(stride * kGlH);
@@ -165,7 +165,7 @@ struct Both {
 // Runs `fn` with a GL context in a child process, so the context cannot affect other tests.
 // Has to be called before this process starts any thread.
 void with_gl(const std::function<void(Both&)>& fn) {
-#ifdef BRWSR_HAS_GL
+#if defined(BRWSR_HAS_GL) && !defined(_WIN32)
     std::fflush(nullptr);
     int fd[2];
     if (pipe(fd) != 0) return;
@@ -200,7 +200,7 @@ void with_gl(const std::function<void(Both&)>& fn) {
     g_gfx_fail += res[2];
 #else
     (void)fn;
-    std::printf("SKIP: GL comparison tests, built without GL\n");
+    std::printf("SKIP: GL comparison tests, requires a POSIX GL build\n");
 #endif
 }
 
