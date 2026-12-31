@@ -274,6 +274,8 @@ public:
     // Virtual time (default, headless): a tick moves the page clock by advance_ms without waiting. Timers and
     // animation frames run at their own times on it. Real time: advance_ms is ignored, only due timers fire.
     void set_virtual_time(bool on);
+    // Ends a script that runs longer without a pause; 60 s by default
+    void set_task_limit(double ms);
     // run_frames: also run animation frames which become due; callers of run_animation_frame() pass false.
     void tick_timers(double advance_ms = 0.0, int64_t budget_ms = 0, bool run_frames = true);
     // requestAnimationFrame callbacks, once per rendered frame before style and layout

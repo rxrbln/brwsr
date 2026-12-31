@@ -484,8 +484,10 @@ void test_idb_files() {
         CHECK(same_text(a.take(), "timers go on|a done|two,three,from a,from b,first,second|end"));
         // The time limit ends a handler: the transaction is aborted and its lock is free at once
         const auto cut = [&](const std::string& code) {
+            a.js.set_task_limit(300.0);
             a.eval("setTimeout(() => {" + code + "}, 0); 0");
             for (int i = 0; i < 8; ++i) a.js.tick_timers(1.0, 5);
+            a.js.set_task_limit(60000.0);
             const std::string got = a.take();
             const int fd = ::open((path + ".lock").c_str(), O_RDWR | O_CLOEXEC);
             CHECK(fd >= 0 && ::flock(fd, LOCK_EX | LOCK_NB) == 0);
@@ -613,6 +615,19 @@ void test_body_handlers() {
     CHECK(p.expect("seen.join()", "body,true"));
     CHECK(p.expect("seen.length = 0; document.documentElement.click(); seen.length", "0"));
     CHECK(p.expect("window.dispatchEvent(new Event('message')); seen.join()", "window,true"));
+}
+
+// What a promise calls has the time that a timer has, however short the ticks are
+void test_long_jobs() {
+    Page p("<html><body></body></html>");
+    p.eval("var log = []; const busy = ms => { const end = Date.now() + ms; while (Date.now() < end); };"
+           "setTimeout(() => { log.push('timer'); Promise.resolve().then(() => { busy(250); log.push('job'); }).then(() => log.push('next')); }, 1); 0");
+    p.js.set_virtual_time(false);
+    for (int i = 0; i < 20; ++i) {
+        ::usleep(1000);
+        p.js.tick_timers(1.0, 5);
+    }
+    CHECK(p.expect("log.join()", "timer,job,next"));
 }
 
 // frames[i] is the window of the element, also before the frame has loaded anything
@@ -1036,6 +1051,7 @@ void run_frame_tests() {
     test_idb_files();
     test_body_handlers();
     test_first_window();
+    test_long_jobs();
     test_text_decoder();
     test_clone_values();
     test_clone_robustness();

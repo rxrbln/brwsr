@@ -419,6 +419,7 @@ struct EngineState {
     std::deque<std::string> console;
     DomBridge* running = nullptr; // whose scripts run now
     DomBridge* page = nullptr;    // null between the pages
+    double task_limit_ms = 60000.0;
     FrameRouter<RuntimeState> runtimes;
     RealmHub hub;
     std::unordered_map<uint32_t, FrameWindow> windows; // by number, which is the node id of the iframe element
@@ -26072,6 +26073,8 @@ bool JsEngine::has_pending_work() const {
     return std::any_of(all.begin(), all.end(), [](const auto& st) { return runtime_has_work(*st->rt, st->bridge); });
 }
 
+void JsEngine::set_task_limit(double ms) { _impl->state.task_limit_ms = ms; }
+
 void JsEngine::set_virtual_time(bool on) {
     _impl->virtual_time = on;
     for (const auto& st : _impl->runtimes.all()) st->bridge.virtual_time = on;
@@ -26236,11 +26239,9 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
     if (br.detached) return;
     JSRuntime& rt = *rt_ptr;
     const double advance = advance_vol;
-    const double micro_budget = (budget_ms > 0)
-        ? std::min<double>(std::max<double>(8.0, static_cast<double>(budget_ms) * 2.0), 100.0)
-        : 5000.0;
+    const double task_limit = br.engine->task_limit_ms; // the budget ends a tick between two tasks, never within one
     if (!rt.microtasks.empty() || !rt.nextTicks.empty()) {
-        ScopedExecDeadline micro_guard(rt, micro_budget);
+        ScopedExecDeadline micro_guard(rt, task_limit);
         drain_microtasks_safe(rt);
     }
     poll_fetches(rt, br, 0);
@@ -26253,10 +26254,6 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
         const double tick_start_ms = vmNowMs();
         const double loop_deadline = tick_start_ms + ((budget_ms > 0) ? static_cast<double>(budget_ms) : 8000.0);
         double remaining = advance;
-        // loop_deadline keeps multi-timer frames within budget_ms (16ms), while per_timer_budget
-        // allows legitimate compute-heavy single callbacks (e.g. Octane zlib/Speedometer/Photopea)
-        // to complete cleanly without aborting; UI thread remains 100% responsive via AsyncBrowserHost.
-        const double per_timer_budget = 60000.0;
         for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
             const double now_ms = vmNowMs();
             if (br.detached || now_ms >= loop_deadline) break;
@@ -26301,7 +26298,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
             rt.alsContext = tm.alsSnap;
 
             {
-                ScopedExecDeadline per_timer_guard(rt, per_timer_budget);
+                ScopedExecDeadline per_timer_guard(rt, task_limit);
                 call_timer_safe(rt, tm.fn, tm.args.empty() ? nullptr : tm.args.data(), static_cast<u32>(tm.args.size()));
             }
 
@@ -26318,7 +26315,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 rt.cancelledTimers.erase(tm.id);
             }
             if (!rt.microtasks.empty() || !rt.nextTicks.empty()) {
-                ScopedExecDeadline micro_guard(rt, micro_budget);
+                ScopedExecDeadline micro_guard(rt, task_limit);
                 drain_microtasks_safe(rt);
             }
         }
@@ -26451,6 +26448,7 @@ void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::tick_timers(double, int64_t, bool) {}
 void JsEngine::set_virtual_time(bool) {}
+void JsEngine::set_task_limit(double) {}
 void JsEngine::tree_changed_by_host() {}
 void JsEngine::run_animation_frame() {}
 double JsEngine::next_wakeup_ms() const { return -1.0; }
