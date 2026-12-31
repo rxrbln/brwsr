@@ -645,6 +645,8 @@ private:
     std::shared_ptr<const CspPolicy> policy_for(const JsHttpRequest& req, std::string& self) const;
     bool csp_admits(HttpRequest& req, const Node& element); // with the policy of the page; then it holds for redirects, too
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
+    void frame_size(const Node& frame, int& w, int& h) const;
+    bool fit_frame(Node& frame, IframeState& st); // true = has another size now
 
     // `client` is the URL of the document that causes the request
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,

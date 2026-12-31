@@ -5963,6 +5963,29 @@ bool Browser::load_wanted_fonts() {
     return true;
 }
 
+namespace {
+constexpr float kFrameSideMax = 16384.0f; // a frame is drawn as one texture
+}
+
+void Browser::frame_size(const Node& frame, int& w, int& h) const {
+    const LayoutBox* box = _layout ? _layout->find_box(&frame) : nullptr;
+    if (!box) return;
+    if (box->content_box.w >= 32.0f) w = static_cast<int>(std::min(box->content_box.w, kFrameSideMax));
+    if (box->content_box.h >= 32.0f) h = static_cast<int>(std::min(box->content_box.h, kFrameSideMax));
+}
+
+bool Browser::fit_frame(Node& frame, IframeState& st) {
+    int w = st.width, h = st.height;
+    frame_size(frame, w, h);
+    if (w == st.width && h == st.height) return false;
+    st.width = w;
+    st.height = h;
+    _js.frame_resized(frame, w, h);
+    st.sheets_synced = false;
+    st.loaded_sheet_keys.clear(); // sheets are parsed for one size, see parse_css
+    return true;
+}
+
 bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms) {
     if (!iframe_node || !iframe_node->iframe_doc || !iframe_node->iframe_doc->root) return false;
     Document* sdoc = iframe_node->iframe_doc.get();
@@ -6209,20 +6232,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
         Node* iframe_node = _doc->find_by_node_id(kv.first);
         if (!iframe_node || !iframe_node->iframe_doc || !iframe_node->iframe_doc->root) return;
         IframeState& st = kv.second;
-        int iw = st.width;
-        int ih = st.height;
-        if (_layout) {
-            if (const LayoutBox* ib = _layout->find_box(iframe_node)) {
-                if (ib->content_box.w >= 32.0f) iw = std::clamp(static_cast<int>(ib->content_box.w), 16, 1280);
-                if (ib->content_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->content_box.h), 16, 1024);
-            }
-        }
-        const bool size_changed = (iw != st.width || ih != st.height);
-        if (size_changed) {
-            st.width = iw;
-            st.height = ih;
-            _js.frame_resized(*iframe_node, iw, ih);
-            st.sheets_synced = false;
+        if (fit_frame(*iframe_node, st)) {
             target_doc->dirty_style = true;
             target_doc->dirty_layout = true;
         }
@@ -6345,11 +6355,11 @@ void Browser::load_iframes(bool allow_remote) {
                 bool zero_size = false;
                 if (n->has_attr("width") && parse_float(n->attr("width"), fw)) {
                     if (fw <= 1.0f) zero_size = true;
-                    else iw = std::clamp(static_cast<int>(fw), 16, 1280);
+                    else iw = static_cast<int>(std::clamp(fw, 16.0f, kFrameSideMax));
                 }
                 if (n->has_attr("height") && parse_float(n->attr("height"), fh)) {
                     if (fh <= 1.0f) zero_size = true;
-                    else ih = std::clamp(static_cast<int>(fh), 16, 1024);
+                    else ih = static_cast<int>(std::clamp(fh, 16.0f, kFrameSideMax));
                 }
                 bool hidden = zero_size || n->has_attr("hidden");
                 if (auto sit = _styles.find(n); sit != _styles.end()) {
@@ -6372,12 +6382,7 @@ void Browser::load_iframes(bool allow_remote) {
                 if (!_initial_load_done && need_fetch && hidden && !same_site) {
                     return false;
                 }
-                if (_layout) {
-                    if (const LayoutBox* ib = _layout->find_box(n)) {
-                        if (ib->content_box.w >= 32.0f) iw = std::clamp(static_cast<int>(ib->content_box.w), 16, 1280);
-                        if (ib->content_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->content_box.h), 16, 1024);
-                    }
-                }
+                frame_size(*n, iw, ih);
                 int prio = same_origin ? 0 : (hidden ? (same_site ? 1 : 2) : (same_site ? 0 : 1));
                 const bool navigated = nav != _frame_navs.end();
                 pending.push_back(PendingIframe{n, std::move(key), n->iframe_nav_gen, std::move(sub_html), sub_url, need_fetch, navigated,
@@ -6551,21 +6556,8 @@ void Browser::render_dirty_iframes() {
         }
         it->second.doc_keepalive = n->iframe_doc;
         Document* sdoc = n->iframe_doc.get();
-        int iw = it->second.width;
-        int ih = it->second.height;
-        if (_layout) {
-            if (const LayoutBox* ib = _layout->find_box(n)) {
-                if (ib->content_box.w >= 32.0f) iw = std::clamp(static_cast<int>(ib->content_box.w), 16, 1280);
-                if (ib->content_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->content_box.h), 16, 1024);
-            }
-        }
-        const bool size_changed = (iw != it->second.width || ih != it->second.height);
-        if (size_changed) {
-            it->second.width = iw;
-            it->second.height = ih;
-            _js.frame_resized(*n, iw, ih);
-            it->second.sheets_synced = false;
-        }
+        const bool size_changed = fit_frame(*n, it->second);
+        const int iw = it->second.width, ih = it->second.height;
         if (sdoc->stylesheets_dirty || !it->second.sheets_synced) {
             sync_iframe_stylesheets(n, it->second, mono_ms() + 2000);
         }

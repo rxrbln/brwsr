@@ -2942,6 +2942,25 @@ void test_math_functions() {
     }
 }
 
+// Media queries of a frame follow its size
+void test_frame_media_queries() {
+    Browser b(1600, 700, true);
+    std::string out, err;
+    b.load_html(R"(<!doctype html><style>body{margin:0}iframe{border:0;display:block}</style>
+        <iframe id=f style="width:300px;height:200px" srcdoc="<style>body{margin:0}@media (min-width:599px){p{margin-left:9px}}@media (min-width:1400px){p{margin-left:20px}}</style><style media='(max-width:400px)'>p{margin-top:7px}</style><p id=p>x</p>"></iframe>)", Url::parse("https://frames.test/"));
+    auto margins = [&](std::string_view width) {
+        CHECK(b.js_engine().eval("document.getElementById('f').style.width = '" + std::string(width) + "'; 0", &out, &err));
+        b.update();
+        out.clear();
+        CHECK(b.js_engine().eval("(() => { const w = document.getElementById('f').contentWindow, s = w.getComputedStyle(w.document.getElementById('p')); return s.marginLeft + ' ' + s.marginTop; })()", &out, &err));
+        return out;
+    };
+    CHECK(margins("300px") == "0px 7px");
+    CHECK(margins("700px") == "9px 16px");
+    CHECK(margins("1500px") == "20px 16px");
+    CHECK(margins("350px") == "0px 7px");
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -3020,4 +3039,5 @@ void run_css_tests() {
     test_painted_texts();
     test_hover_events();
     test_repaint_without_layout();
+    test_frame_media_queries();
 }
