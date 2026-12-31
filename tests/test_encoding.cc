@@ -8,17 +8,14 @@
 #include "core/idna.h"
 #include "core/str.h"
 #include "core/url.h"
+#include "file_server.h"
 
-#include <arpa/inet.h>
-#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <initializer_list>
 #include <map>
 #include <string>
 #include <string_view>
-#include <sys/socket.h>
-#include <thread>
 #include <tuple>
 #include <unistd.h>
 
@@ -158,63 +155,6 @@ void test_labels() {
     CHECK(encoding_name(Encoding::ShiftJis) == "Shift_JIS" && encoding_name(Encoding::Utf8) == "UTF-8" && encoding_name(Encoding::Utf16le) == "UTF-16LE");
     CHECK(encode_text("é😀\xED\xA0\x80", Encoding::Windows1252) == "\xE9&#128512;&#65533;");
 }
-
-struct File {
-    std::string type, body;
-};
-using Files = std::map<std::string, File>;
-
-// Serves the files on a port of its own; there is no Content-Type for an empty type
-class FileServer {
-public:
-    explicit FileServer(const Files& files) : _files(files), _fd(::socket(AF_INET, SOCK_STREAM, 0)) {
-        sockaddr_in a{};
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        socklen_t len = sizeof(a);
-        ::bind(_fd, reinterpret_cast<sockaddr*>(&a), sizeof(a));
-        ::listen(_fd, 32);
-        ::getsockname(_fd, reinterpret_cast<sockaddr*>(&a), &len);
-        origin = "http://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
-        _thread = std::thread([this] { run(); });
-    }
-    ~FileServer() {
-        _stop = true;
-        ::shutdown(_fd, SHUT_RDWR);
-        _thread.join();
-        ::close(_fd);
-    }
-    std::string origin;
-
-private:
-    void run() {
-        for (int c; (c = ::accept(_fd, nullptr, nullptr)) >= 0 && !_stop; ::close(c)) {
-            std::string req;
-            char buf[4096];
-            while (req.find("\r\n\r\n") == std::string::npos) {
-                const ssize_t n = ::read(c, buf, sizeof(buf));
-                if (n <= 0) break;
-                req.append(buf, static_cast<size_t>(n));
-            }
-            const size_t at = req.find(' ') + 1;
-            const auto f = _files.find(req.substr(at, req.find_first_of(" ?", at) - at));
-            const File none, request{"text/plain", req}, &file = req.starts_with("GET /request ") ? request : f == _files.end() ? none : f->second;
-            std::string res = std::string("HTTP/1.1 ") + (&file == &none ? "404 Not Found" : "200 OK") + "\r\nConnection: close\r\n";
-            if (!file.type.empty()) res += "Content-Type: " + file.type + "\r\n";
-            res += "Content-Length: " + std::to_string(file.body.size()) + "\r\n\r\n" + file.body;
-            for (size_t sent = 0; sent < res.size();) {
-                const ssize_t n = ::write(c, res.data() + sent, res.size() - sent);
-                if (n <= 0) break;
-                sent += static_cast<size_t>(n);
-            }
-        }
-    }
-
-    Files _files;
-    int _fd;
-    std::atomic<bool> _stop{false};
-    std::thread _thread;
-};
 
 // Opens /p of `files` and compares what `script` gives, which may be a promise
 void check_page(int line, const Files& files, const std::string& script, std::string_view want) {

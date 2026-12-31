@@ -385,7 +385,26 @@ private:
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
     void flush_iframe_layout_if_dirty(Node* target_node);
+    // A document that shows images: the page, or that of a frame
+    struct ImageScope {
+        Document* doc = nullptr;
+        StyleMap* styles = nullptr;
+        ImageCache* images = nullptr;
+        std::unordered_set<std::string>* attempted = nullptr;
+        uint32_t frame = 0;  // the <iframe>, 0 for the page
+        uint32_t client = 0; // the document that asks
+        Url base;
+        MediaEnv env;
+        bool page_csp = true;
+    };
+    ImageScope image_scope(uint32_t frame);
+    ImageScope image_scope(const Node* node);
+    std::vector<ImageScope> image_scopes();
+    bool image_request(const ImageScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req);
+    void attach_images(const ImageScope& scope);
+    void collect_images(const ImageScope& scope);
     void collect_visible_images();
+    bool wants_update() const;
     void trim_images();
     void finish_initial_load();
     bool fire_image_events();
@@ -614,6 +633,7 @@ private:
         std::unique_ptr<LayoutBox> layout;
         StyleRuleCache rule_cache;
         ImageCache images;
+        std::unordered_set<std::string> attempted_images;
         SoftwareRenderer sw;
     };
     // The policy for what a document or its Worker loads, null = none; self is its 'self'
@@ -706,6 +726,7 @@ private:
     struct PendingImageFetch {
         std::string raw_key;
         std::string resolved_url;
+        uint32_t frame = 0;      // the <iframe> that shows it, 0 for the page
         uint32_t js_node_id = 0; // non-zero for async JS HTMLImageElement.src loads
     };
     struct PendingScriptFetch {

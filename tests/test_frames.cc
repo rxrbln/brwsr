@@ -8,8 +8,12 @@
 #include "js/js_engine.h"
 #include "js/realm_hub.h"
 #include "js/web_storage.h"
+#ifndef _WIN32
+#include "file_server.h"
+#endif
 #include "test_dir.h"
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -1391,6 +1395,51 @@ void test_frame_lifetime() {
     CHECK(q.expect(q.eval("n"), "2"));
 }
 
+#ifndef _WIN32
+// Pictures of frames: <img>, backgrounds, those of scripts, with the addresses and events of the frame's document
+void test_frame_images() {
+    auto svg = [](const char* color) {
+        return File{"image/svg+xml", std::string("<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='20' height='10' fill='") + color + "'/></svg>"};
+    };
+    const FileServer server({
+        {"/p", {"text/html", "<style>body{margin:0}iframe{border:0;display:block}</style><iframe id=f width=200 height=100 src='in/f.html'></iframe><img src='a.svg'>"}},
+        {"/a.svg", svg("red")}, {"/in/a.svg", svg("blue")}, {"/in/b.svg", svg("lime")}, {"/in/c.svg", svg("teal")}, {"/in/d.svg", svg("black")},
+        {"/in/f.html", {"text/html", "<style>body{margin:0}img{display:block}div{width:20px;height:10px;background:url(b.svg)}</style><script>var log=[]</script>"
+                                     "<img src='a.svg' onload=\"log.push('a')\"><div></div><img src='none.svg' onerror=\"log.push('none')\" style='height:10px'>"
+                                     "<img id=late><script>const i=new Image;i.onload=()=>{log.push('c'+i.naturalWidth);document.body.append(i)};i.src='c.svg'</script>"}}});
+    brwsr::Browser b(400, 300, true);
+    b.navigate(server.origin + "/p");
+    auto js = [&](const std::string& code) {
+        std::string err;
+        brwsr::Node* f = b.document()->get_element_by_id("f");
+        if (!f || !b.js_engine().eval_in_iframe(f, "document.documentElement.title = String(" + code + ")", "", &err)) return "error: " + err;
+        return std::string(f->iframe_doc->document_element()->attr("title"));
+    };
+    auto frames = [&] { for (int i = 0; i < 6; ++i) { b.tick_frame(true, 0.016f); b.update(); } };
+    auto shows = [&](int x, int y, std::array<int, 3> want) {
+        b.render_software();
+        const auto& sw = b.software_renderer();
+        const uint8_t* p = sw.pixels() + (static_cast<size_t>(y) * static_cast<size_t>(sw.width()) + static_cast<size_t>(x)) * 4u;
+        const bool ok = p[0] == want[0] && p[1] == want[1] && p[2] == want[2];
+        if (!ok) std::fprintf(stderr, "  frame image at %d,%d: %d,%d,%d\n", x, y, p[0], p[1], p[2]);
+        return ok;
+    };
+    frames();
+    CHECK(shows(10, 5, {0, 0, 255}) && shows(10, 15, {0, 255, 0}) && shows(10, 105, {255, 0, 0}));
+    CHECK(shows(10, 35, {0, 128, 128}));
+    const std::string log = js("log.sort().join()");
+    CHECK(log == "a,c20,none");
+    if (log != "a,c20,none") std::fprintf(stderr, "  frame image events: %s\n", log.c_str());
+    CHECK(js("document.getElementById('late').onload=()=>log.push('late'),document.getElementById('late').src='d.svg'").find("error") == std::string::npos);
+    for (int i = 0; i < 1000 && js("log.includes('late')") != "true"; ++i) { // the server answers when it can
+        frames();
+        ::usleep(5000);
+    }
+    CHECK(js("log.includes('late')") == "true" && shows(10, 35, {0, 0, 0}) && shows(10, 45, {0, 128, 128}));
+    const_cast<brwsr::Document*>(b.document())->on_node_destroyed = nullptr;
+}
+#endif
+
 } // namespace
 
 void run_frame_tests() {
@@ -1427,4 +1476,7 @@ void run_frame_tests() {
     test_frame_jobs_end();
     test_frame_removal_cases();
     test_frame_lifetime();
+#ifndef _WIN32
+    test_frame_images();
+#endif
 }
