@@ -238,6 +238,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     const bool is_id = (key == "id");
+    if (owner_doc && tag == "base") owner_doc->_base_known = false;
     const bool is_iframe_src = is_element() && tag == "iframe" && (key == "src" || key == "srcdoc");
     if (is_iframe_src) {
         ++iframe_nav_gen;
@@ -270,6 +271,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
 
 void Node::remove_attr(std::string_view name) {
     const bool is_id = ascii_ieq(name, "id");
+    if (owner_doc && tag == "base") owner_doc->_base_known = false;
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
         if (ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster"))
@@ -347,6 +349,7 @@ void Node::set_connected_recursive(bool val) {
     for (Node* n = this;;) {
         if (n->connected != val) {
             n->connected = val;
+            if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
             if (val && n->owner_doc) {
                 if (is_stylesheet_node(n)) n->owner_doc->stylesheets_dirty = true;
                 if (is_resource_node(n)) n->owner_doc->resources_dirty = true;
@@ -701,6 +704,7 @@ void Document::forget(Node* n) {
 
 void Document::release(Node* n) {
     if (!n || n->owner_doc != this) return;
+    if (n == _base) _base_known = false;
     if (_table->page && _table->page->on_node_destroyed) _table->page->on_node_destroyed(n);
     forget(n);
     _table->nodes.set(n->id, nullptr);
@@ -850,6 +854,16 @@ void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool 
         for (Node* p = target->parent; p; p = p->parent)
             if (p->shadow_host) { own->mark_style_dirty(p->shadow_host); break; }
     }
+}
+
+Node* Document::base_element() const {
+    if (!_base_known) {
+        _base = find_in_tree(root.get(), false, [](const Node* n) {
+            return n->is_element() && n->tag == "base" && n->has_attr_lower("href");
+        });
+        _base_known = true;
+    }
+    return _base;
 }
 
 void Document::_invalidate_id_map() const {

@@ -614,6 +614,32 @@ void test_cross_site_frame_event_handlers() {
     CHECK(ascii_lower(api.requests()).find("\r\norigin: http://127.0.0.1:" + site.port + "\r\n") != std::string::npos);
 }
 
+// link.href follows every change of <base>, and does not search the document each time.
+void test_base_element() {
+    Page p("<html><head></head><body><a id=a href='x'>a</a><div id=d></div></body></html>");
+    CHECK(p.eval("var a = document.getElementById('a'), h = document.head; var none = a.href;"
+                 "var b = document.createElement('base'); h.appendChild(b); a.href === none") == "true");
+    CHECK(p.eval("b.setAttribute('href', 'http://one.test/'); a.href") == "http://one.test/x");
+    CHECK(p.eval("b.href = 'http://two.test/'; a.href") == "http://two.test/x");
+    CHECK(p.eval("var w = document.createElement('div'); w.innerHTML = '<base href=\"http://three.test/\">';"
+                 "h.insertBefore(w, b); a.href + ' ' + document.baseURI") == "http://three.test/x http://three.test/");
+    CHECK(p.eval("w.remove(); a.href") == "http://two.test/x");
+    CHECK(p.eval("b.removeAttribute('href'); a.href === none") == "true");
+    CHECK(p.eval("b.setAttribute('href', 'http://one.test/'); a.href; h.innerHTML = ''; b = w = null; a.href === none") == "true");
+    auto ms = [&](int nodes) {
+        double best = 1e9;
+        p.eval("var d = document.getElementById('d'); d.innerHTML = '<p></p>'.repeat(" + std::to_string(nodes) + "); 1");
+        for (int k = 0; k < 3; ++k) {
+            const clock_t t = clock();
+            p.eval("var n = 0; for (var i = 0; i < 1000; ++i) n += a.href.length + document.baseURI.length; n");
+            best = std::min(best, static_cast<double>(clock() - t) * 1000.0 / CLOCKS_PER_SEC);
+        }
+        return best;
+    };
+    const double small = ms(10), large = ms(40000);
+    CHECK(large < small * 10.0 + 5.0);
+}
+
 // Trees as deep as script likes: every walk must work without recursion.
 void test_deep_script_tree() {
     const std::string build = "function deep(n, leaf) { var e = document.createElement(leaf);"
@@ -1191,6 +1217,7 @@ void run_life_tests() {
     test_meta_refresh_javascript();
     test_frame_event_handlers();
     test_cross_site_frame_event_handlers();
+    test_base_element();
     test_deep_script_tree();
     test_deep_live_list();
     test_deep_tree_in_browser();

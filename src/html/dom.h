@@ -282,6 +282,8 @@ struct Document {
     mutable std::unordered_map<std::string, uint32_t, StringViewHash, StringViewEq> _id_counts;
     mutable bool _id_map_valid = false;
     bool _has_iframes = false;
+    mutable bool _base_known = false; // _base is current; cleared when a <base> or its href changes
+    mutable Node* _base = nullptr;
 
     std::unique_ptr<Node> root;
     std::string title;
@@ -325,6 +327,7 @@ struct Document {
     Node* document_element() const;
     Node* head() const;
     Node* body() const;
+    Node* base_element() const; // first base[href] in tree order
     Node* get_element_by_id(std::string_view id) const;
     bool is_unique_id(std::string_view id) const;
     std::vector<Node*> get_elements_by_tag(std::string_view tag) const;

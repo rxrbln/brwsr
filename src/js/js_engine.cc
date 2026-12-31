@@ -11313,8 +11313,8 @@ R"JS(
       baseURI: {
         get() {
           try {
-            const baseEl = this.querySelector && this.querySelector('base[href]');
-            const bh = baseEl && baseEl.getAttribute('href');
+            const baseEl = this !== doc && this.querySelector && this.querySelector('base[href]');
+            const bh = this === doc ? _H.__brwsr_base_href() : baseEl && baseEl.getAttribute('href');
             if (bh) return new G.URL(bh, (this === doc) ? locationObj.href : (this._url || locationObj.href)).href;
           } catch (_) {}
           return (this === doc) ? locationObj.href : (this._url || 'about:blank');
@@ -16712,7 +16712,7 @@ static std::string resolve_doc_url(DomBridge* br, std::string_view raw) {
     if (!br) return std::string(raw);
     Url base = Url::parse(br->url);
     if (br->doc && br->doc->root) {
-        if (Node* base_el = query_selector(br->doc->root.get(), "base[href]")) {
+        if (const Node* base_el = br->doc->base_element()) {
             std::string_view bh = base_el->attr("href");
             if (!bh.empty()) {
                 Url bu = Url::resolve(base, bh);
@@ -18741,6 +18741,12 @@ void init_dom_bindings(DomBridge* b) {
         if (br->navigate_handler && *br->navigate_handler) (*br->navigate_handler)(url, replace, reload);
         return JS_UNDEF;
     }, "__brwsr_navigate"));
+
+    set_hook(b, rt, "__brwsr_base_href", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        const Node* n = br && br->doc ? br->doc->base_element() : nullptr;
+        return n ? fromPtr(TAG_STR, r->newString(n->attr("href"))) : JS_NULL;
+    }, "__brwsr_base_href"));
 
     set_hook(b, rt, "__brwsr_reset_form", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
