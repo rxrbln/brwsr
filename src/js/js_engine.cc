@@ -528,6 +528,7 @@ struct DomBridge {
     std::vector<float> audio_step_scratch;
     MseRegistry mse;
     std::unique_ptr<WorkerScope> worker; // null for documents
+    std::unordered_map<uint32_t, std::string> other_ns; // namespace of elements with Ns::Other, empty = null
     std::unordered_map<uint32_t, JSVal> port_contexts; // alsContext of the frame that made a Worker, by its port
     double layout_grace_deadline_ms = 0.0;
     double layout_grace_used_ms = 0.0;
@@ -1126,7 +1127,13 @@ uint32_t bound_id(const DomBridge* b, JSVal v, DomBridge::Bound kind) {
 constexpr std::string_view kSvgNs = "http://www.w3.org/2000/svg", kMathMlNs = "http://www.w3.org/1998/Math/MathML", kHtmlNs = "http://www.w3.org/1999/xhtml";
 
 Node::Ns namespace_named(std::string_view uri) {
-    return uri == kSvgNs ? Node::Ns::Svg : uri == kMathMlNs ? Node::Ns::MathMl : uri == kHtmlNs ? Node::Ns::Html : Node::Ns::Unknown;
+    return uri == kSvgNs ? Node::Ns::Svg : uri == kMathMlNs ? Node::Ns::MathMl : uri == kHtmlNs ? Node::Ns::Html : Node::Ns::Other;
+}
+
+void set_namespace(DomBridge* b, Node* n, JSVal uri) {
+    const std::string text = uri == JS_NULL || uri == JS_UNDEF ? std::string() : b->rt->toString(uri);
+    n->ns = namespace_named(text);
+    if (n->ns == Node::Ns::Other) b->other_ns[n->id] = text;
 }
 
 Node* bound_node(DomBridge* b, JSVal v, DomBridge::Bound kind) {
@@ -1577,6 +1584,10 @@ std::unique_ptr<Node> clone_node(DomBridge* br, Document* doc, Document* owner, 
         copy->script_started = from->script_started;
         owner->adopt(copy.get());
         if (br) {
+            if (const auto named = br->other_ns.find(from->id); named != br->other_ns.end()) {
+                const std::string uri = named->second;
+                br->other_ns[copy->id] = uri;
+            }
             auto nit = br->crypto_nonces.find(from->id);
             if (nit != br->crypto_nonces.end()) {
                 const std::string nonce = nit->second;
@@ -3431,7 +3442,7 @@ JSObject* interface_of(const DomBridge* b, const Node* n) {
         proto = find("svg " + n->tag);
         if (!proto) proto = find(n->tag);
         if (!proto) proto = b->svg_elem_proto;
-    } else {
+    } else if (ns != Node::Ns::Other) { // that is a plain Element
         proto = find(ns == Node::Ns::MathMl ? "math" : n->tag);
     }
     return proto ? proto : b->elem_proto;
@@ -6022,17 +6033,16 @@ R"JS(
     let cur = (this.nodeType === 1) ? this : this.parentElement;
     if (!cur) return null;
     if (p === null) {
-      if (cur.__brwsr_ns) return cur.__brwsr_ns;
+      if (cur.namespaceURI) return cur.namespaceURI;
       let el = cur;
       while (el) {
         if (typeof el.getAttribute === 'function') {
           const v = el.getAttribute('xmlns');
           if (v !== null) return v || null;
         }
-        if (el.localName === 'svg') return 'http://www.w3.org/2000/svg';
         el = el.parentElement;
       }
-      return 'http://www.w3.org/1999/xhtml';
+      return null;
     }
     if (p === 'xml') return 'http://www.w3.org/XML/1998/namespace';
     if (p === 'xmlns') return 'http://www.w3.org/2000/xmlns/';
@@ -10012,10 +10022,7 @@ R"JS(
         d.createElementNS = function(ns, tag) {
           const el = rawCens.call(this, ns, tag);
           if (el) {
-            if (ns) el.__brwsr_ns = String(ns);
-            const foreign = ns && _H.__brwsr_foreign_proto(String(ns), String(tag));
-            if (foreign) Object.setPrototypeOf(el, foreign);
-            if (!ns || ns === 'http://www.w3.org/1999/xhtml') {
+            if (ns === 'http://www.w3.org/1999/xhtml') {
               const raw = String(tag || '');
               const ci = raw.indexOf(':');
               const k = (ci >= 0 ? raw.slice(ci + 1) : raw).toLowerCase();
@@ -13272,10 +13279,7 @@ R"JS(
       doc.createElementNS = function(ns, tag) {
         const el = _rawCreateElementNS.call(this, ns, tag);
         if (el) {
-          if (ns) el.__brwsr_ns = String(ns);
-          const foreign = ns && _H.__brwsr_foreign_proto(String(ns), String(tag));
-          if (foreign) Object.setPrototypeOf(el, foreign);
-          if (!ns || ns === 'http://www.w3.org/1999/xhtml') {
+          if (ns === 'http://www.w3.org/1999/xhtml') {
             const raw = String(tag || '');
             const ci = raw.indexOf(':');
             const k = (ci >= 0 ? raw.slice(ci + 1) : raw).toLowerCase();
@@ -18808,14 +18812,15 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
 
     def_acc(el_proto, "namespaceURI",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            if (isTag(th, TAG_OBJ)) {
-                JSVal ns = r->getObjProp(asPtr<JSObject>(th), r->internProp("__brwsr_ns"));
-                if (isTag(ns, TAG_STR)) return ns;
-            }
             Node* n = unwrap_node(r, th);
             if (!n) return JS_NULL;
             if (n->is_element()) {
                 const Node::Ns ns = namespace_of(n);
+                if (ns == Node::Ns::Other) {
+                    const auto* br = get_bridge(r);
+                    const auto it = br->other_ns.find(n->id);
+                    return it == br->other_ns.end() || it->second.empty() ? JS_NULL : fromPtr(TAG_STR, r->newString(it->second));
+                }
                 return fromPtr(TAG_STR, r->newString(ns == Node::Ns::Svg ? kSvgNs : ns == Node::Ns::MathMl ? kMathMlNs : kHtmlNs));
             }
             return JS_NULL;
@@ -20099,10 +20104,9 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         if (!b2 || !b2->doc || ac < 2) return JS_NULL;
         Node* droot = unwrap_node(rr, th);
         require_dom_name(rr, aa[1], true, true);
-        const std::string ns = rr->toString(aa[0]);
         auto el = b2->doc->create_element(rr->toString(aa[1]));
         Node* raw = el.get();
-        raw->ns = namespace_named(ns);
+        set_namespace(b2, raw, aa[0]);
         if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
         b2->detached_nodes[raw->id] = std::move(el);
         return wrap_node(b2, raw);
@@ -21345,9 +21349,8 @@ void init_dom_bindings(DomBridge* b) {
         Document* doc = br ? br->doc : nullptr;
         if (!doc || argc < 2) return JS_NULL;
         require_dom_name(r, a[1], true, true);
-        const std::string ns = r->toString(a[0]);
         auto el = doc->create_element(r->toString(a[1]));
-        el->ns = namespace_named(ns);
+        set_namespace(br, el.get(), a[0]);
         return wrap_new_node(r, br, th, std::move(el));
     }, "createElementNS"));
 
@@ -24378,18 +24381,6 @@ void init_dom_bindings(DomBridge* b) {
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
         return n && n->is_checked() ? JS_TRUE : JS_FALSE;
     }, "__brwsr_checked"));
-    set_hook(b, rt, "__brwsr_foreign_proto", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        if (!br || argc < 2) return JS_NULL;
-        const std::string ns = r->toString(a[0]);
-        std::string key = r->toString(a[1]);
-        if (const size_t colon = key.find(':'); colon != std::string::npos) key.erase(0, colon + 1);
-        const bool svg = ns == "http://www.w3.org/2000/svg";
-        if (!svg && ns != "http://www.w3.org/1998/Math/MathML") return JS_NULL;
-        auto it = br->tag_protos.find(!svg ? "math" : key == "svg" ? key : "svg " + key);
-        if (it != br->tag_protos.end()) return fromPtr(TAG_OBJ, it->second);
-        return br->svg_elem_proto ? fromPtr(TAG_OBJ, br->svg_elem_proto) : JS_NULL;
-    }, "__brwsr_foreign_proto"));
     set_hook(b, rt, "__brwsr_css_property", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         return argc && is_style_property(style_key_to_css(r->toString(a[0]))) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_css_property"));
@@ -26681,6 +26672,7 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
 }
 
 static void forget_node(DomBridge& b, const Node* n, uint32_t id) {
+    b.other_ns.erase(id);
     if (b.detached) return;
     b.node_ptrs.erase(id);
     make_loose(b, id);

@@ -1045,6 +1045,18 @@ void test_geometry() {
     CHECK(p.expect("const b = DOMQuad.fromRect({ x: 5, y: 6, width: -2, height: 3 }).getBounds(); [b.x, b.y, b.width, b.height, new DOMPoint(1, 2).matrixTransform({ e: 4 }).x].join()", "3,6,2,3,5"));
 }
 
+void test_element_namespaces() {
+    Page p("<html><body><svg id=s><g id=g></g><foreignObject id=f><p id=q>x</p></foreignObject></svg><math id=m><mi id=i></mi></math></body></html>");
+    p.eval("var ns = (e) => String(e.namespaceURI).split('/').pop(), g = document.getElementById('g'); g.innerHTML = '<circle id=c></circle>'; var x = document.createElementNS('urn:a', 'a'), z = document.createElementNS(null, 'div');"
+           "document.body.append(g.cloneNode(true), document.createElement('svg'));");
+    CHECK(p.expect("[s, g, f, q, m, i, g.firstChild, document.body.lastChild.previousSibling, document.body.lastChild, x, x.cloneNode(), z, z.cloneNode()].map(ns).join()",
+                   "svg,svg,svg,xhtml,MathML,MathML,svg,svg,xhtml,urn:a,urn:a,null,null"));
+    CHECK(p.expect("[g.firstChild instanceof SVGElement, q instanceof HTMLParagraphElement, z instanceof HTMLElement, z instanceof Element, x.lookupNamespaceURI(null), Object.keys(x).length, document.createElementNS('http://www.w3.org/2000/svg', 'rect') instanceof SVGRectElement].join()",
+                   "true,true,false,true,urn:a,0,true"));
+    p.eval("document.body.append(g); s.remove();");
+    CHECK(p.expect("ns(g) + ns(g.firstChild)", "svgsvg"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -1093,4 +1105,5 @@ void run_web_api_tests() {
     test_disabled_sheets();
     test_dom_exceptions();
     test_geometry();
+    test_element_namespaces();
 }

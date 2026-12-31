@@ -225,7 +225,7 @@ struct Node {
     bool force_async : 1;     // of a <script>, see HTML 4.12.1; not if a parser made it
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
     bool live_points : 1; // its document has some for this node
-    enum class Ns : uint8_t { Unknown, Html, Svg, MathMl };
+    enum class Ns : uint8_t { Unknown, Html, Svg, MathMl, Other };
     mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
