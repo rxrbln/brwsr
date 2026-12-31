@@ -9324,7 +9324,8 @@ R"JS(
   const _navUaData = {
     brands: _chromeMajor ? _uaBrands(+_chromeMajor[1]) : Object.freeze([]),
     mobile: / Mobile /.test(_ua), platform: _coarse ? 'Android' : ')JS" BRWSR_UADATA_PLATFORM R"JS(',
-    getHighEntropyValues() { return Promise.resolve({ brands: this.brands, mobile: this.mobile, platform: this.platform }); }
+    getHighEntropyValues() { return Promise.resolve({ brands: this.brands, mobile: this.mobile, platform: this.platform }); },
+    toJSON() { return { brands: this.brands, mobile: this.mobile, platform: this.platform }; }
   };
   Object.defineProperties(Navigator.prototype, {
     userAgent: { get() { return _ua; }, enumerable: true, configurable: true },
@@ -9362,6 +9363,7 @@ R"JS(
       enumerable: true, configurable: true
     }
   });
+  Navigator.prototype.javaEnabled = function() { return false; };
   Navigator.prototype.sendBeacon = function(url, _data) {
     if (url === undefined || url === null) return false;
     const s = String(url).trim();

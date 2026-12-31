@@ -279,6 +279,12 @@ void test_names_of_new_elements() {
     CHECK(p.expect("add('p', 'id', 'first'); first.length", "2"));
 }
 
+void test_navigator() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("const d = navigator.userAgentData; [navigator.javaEnabled(), JSON.stringify(d) === JSON.stringify({ brands: d.brands, mobile: d.mobile, platform: d.platform }), Object.keys(d.toJSON())].join()",
+                   "false,true,brands,mobile,platform"));
+}
+
 // Schedulers put timers of their own into the window that wait for a message
 void test_replaced_timers() {
     Page p("<html><body><iframe id='f'></iframe></body></html>");
@@ -309,4 +315,5 @@ void run_web_api_tests() {
     test_node_constructors();
     test_names_of_new_elements();
     test_replaced_timers();
+    test_navigator();
 }
