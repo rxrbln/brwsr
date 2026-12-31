@@ -1088,6 +1088,73 @@ void test_frame_leaves_nothing() {
     CHECK(p.expect(p.eval("[ready, x.contentWindow === frames[0], frames.length].join()"), "1,true,1"));
 }
 
+// Removed at an awkward moment
+void test_frame_removal_cases() {
+    const std::string head = "<div id=box></div><script>var log = [], ports = [], on = null; onmessage = e => { ports.push(...e.ports); if (on) on(e); else log.push(e.data); };"
+                             "const listen = port => { port.onmessage = e => log.push(e.data); };</script>";
+    const auto counts = [](Framed& p) { const auto c = p.browser.js_engine().census(); return std::to_string(c.runtimes) + " " + std::to_string(c.ports); };
+    {
+        // What a frame sent before it was removed arrives, through the window and the port
+        Framed p(head);
+        p.eval("on = e => { listen(e.ports[0]); document.getElementById('x').remove(); on = null; }; box.innerHTML = " +
+               quoted(Framed::box("x", "sandbox=allow-scripts", "<script>const c = new MessageChannel(); c.port1.postMessage('early'); parent.postMessage('port', '*', [c.port2]); c.port1.postMessage('late'); parent.postMessage('window', '*');</script>")) + "; 0");
+        p.settle(10);
+        CHECK(p.expect(p.eval("log.sort().join()"), "early,late,window") && p.expect(counts(p), "1 0"));
+    }
+    {
+        // Ports that left the frame before stay connected: here one goes on to another frame, the other end is with the page
+        Framed p(head + Framed::box("x", "sandbox=allow-scripts", "<script>const c = new MessageChannel(); parent.postMessage('both', '*', [c.port1, c.port2]);</script>") +
+                 Framed::box("y", "sandbox=allow-scripts", "<script>onmessage = e => { const p = e.ports[0]; p.onmessage = m => p.postMessage('y got ' + m.data); p.postMessage('y has it'); };</script>"));
+        p.eval("log.length = 0; listen(ports[0]); document.getElementById('y').contentWindow.postMessage('take', '*', [ports[1]]); document.getElementById('x').remove(); 0");
+        p.settle(10);
+        p.eval("ports[0].postMessage('hello'); 0");
+        p.settle(10);
+        CHECK(p.expect(p.eval("log.join()"), "y has it,y got hello") && p.expect(counts(p), "2 2"));
+        p.eval("document.getElementById('y').remove(); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("ports[0].postMessage('nobody'); log.length"), "2") && p.expect(counts(p), "1 0"));
+    }
+    {
+        // Its window stays closed, whatever comes later: another frame, or the same element again with a new document
+        const std::string frame = "<script>let n = 0; onmessage = e => { n++; parent.postMessage(n + ' ' + e.data, '*'); }; parent.postMessage('new', '*');</script>";
+        Framed p(head + Framed::box("x", "sandbox=allow-scripts", frame));
+        p.eval("var x = document.getElementById('x'), old = x.contentWindow; old.postMessage('a', '*'); 0");
+        p.settle();
+        p.eval("x.remove(); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("[log.splice(0).join(), old.closed, x.contentWindow, old.parent, old.length].join('|')"), "new,1 a|true|||0"));
+        p.eval("box.innerHTML = " + quoted(Framed::box("z", "sandbox=allow-scripts", frame)) + "; document.body.append(x); 0");
+        p.settle(10);
+        p.eval("old.postMessage('b', '*'); old.location = 'about:blank'; 0");
+        p.settle();
+        CHECK(p.expect(p.eval("[log.splice(0).join(), old.closed, x.contentWindow === old, frames[0] === old, x.contentWindow.closed].join('|')"), "new,new|true|false|false|false"));
+        p.eval("x.contentWindow.postMessage('c', '*'); 0");
+        p.settle();
+        CHECK(p.expect(p.eval("log.join()"), "1 c") && p.expect(counts(p), "3 0"));
+    }
+    // By its own handlers. Only a frame within the frame shares its runtime and can do that itself.
+    for (const char* own : {"onmessage = () => { frameElement.remove(); top.postMessage('after', '*'); }; postMessage(1, '*');", "setTimeout(() => { frameElement.remove(); top.postMessage('after', '*'); }, 1);"})
+        for (const char* attrs : {"sandbox=allow-scripts", ""}) {
+            const std::string code = "window." + std::string(own);
+            const std::string inner = std::string(own).starts_with("on") ? "<script>" + code + "</script>" : "<script>" + std::string(own) + "</script>";
+            Framed p(head + Framed::box("x", attrs, "<p>x</p>" + Framed::box("k", "", inner)));
+            p.settle(10);
+            CHECK(p.expect(p.eval("[log.join(), document.getElementById('x').contentWindow.length].join()"), "after,0"));
+            p.eval("document.getElementById('x').remove(); 0");
+            p.settle();
+            CHECK(p.browser.js_engine().runtimes_are_separate() && p.expect(counts(p), "1 0"));
+        }
+    // By the page, while the frame waits in the middle of its work
+    for (const char* own : {"onmessage = () => { parent.postMessage('go', '*'); postMessage(1, '*'); }; postMessage(1, '*');", "setInterval(() => parent.postMessage('go', '*'), 1);"}) {
+        Framed p(head);
+        p.eval("on = e => { log.push(e.data); document.getElementById('x')?.remove(); }; box.innerHTML = " + quoted(Framed::box("x", "sandbox=allow-scripts", "<script>" + std::string(own) + "</script>")) + "; 0");
+        p.settle(10);
+        const std::string seen = p.eval("log.length");
+        p.settle(10);
+        CHECK(p.expect(p.eval("log.length > 0 && log.length"), seen) && p.expect(counts(p), "1 0"));
+    }
+}
+
 void test_frame_lifetime() {
     const std::string busy = "<script>setInterval(() => parent.postMessage('tick', '*'), 1); const c = new MessageChannel(); parent.postMessage('port', '*', [c.port2]); c.port1.onmessage = () => {}; "
                              "requestAnimationFrame(function f() { requestAnimationFrame(f); }); new Promise(() => {}); document.body.onclick = () => {};</script><p>x</p>";
@@ -1141,5 +1208,6 @@ void run_frame_tests() {
     test_frame_messages();
     test_frame_drag();
     test_frame_leaves_nothing();
+    test_frame_removal_cases();
     test_frame_lifetime();
 }

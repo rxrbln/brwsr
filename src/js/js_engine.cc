@@ -422,7 +422,9 @@ struct EngineState {
     double task_limit_ms = 60000.0;
     FrameRouter<RuntimeState> runtimes;
     RealmHub hub;
-    std::unordered_map<uint32_t, FrameWindow> windows; // by number, which is the node id of the iframe element
+    std::unordered_map<uint32_t, FrameWindow> windows; // by number, which is never used twice
+    std::unordered_map<uint32_t, uint32_t> window_number; // by the node id of the iframe element, while that is in a page
+    uint32_t last_window = 0;
     std::unordered_map<uint32_t, uint32_t> window_of;  // by the root node id of the document
 
     DomBridge* bridge_of(uint32_t document) const {
@@ -18711,14 +18713,15 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     }, "dispatchEvent"));
 }
 
+uint32_t enter_window(EngineState& e, Node* frame);
+
 // Decides once which runtime the document in a frame belongs to
 void enter_frame_document(DomBridge* b, Node* frame) {
     EngineState& e = *b->engine;
     const uint32_t id = static_cast<uint32_t>(frame->iframe_doc->root->id);
-    FrameWindow& w = e.windows[frame->id];
-    w.element = frame;
-    w.document = id;
-    e.window_of[id] = static_cast<uint32_t>(frame->id);
+    const uint32_t window = enter_window(e, frame);
+    e.windows[window].document = id;
+    e.window_of[id] = window;
     if (e.runtimes.realm_of(id)) return;
     const auto* around = static_cast<const Document*>(frame->owner_doc);
     if (!around || !around->root || !e.runtimes.realm_of(static_cast<uint32_t>(around->root->id))) around = b->doc;
@@ -23687,6 +23690,7 @@ struct JsEngine::Impl {
         for (const auto& st : all) state.hub.drop(st->bridge.realm);
         runtimes.clear();
         state.windows.clear();
+        state.window_number.clear();
         state.window_of.clear();
         state.console.clear();
         state.page = nullptr;
@@ -24010,7 +24014,7 @@ void JsEngine::frame_loaded(Node* iframe, std::string_view url, int vw, int vh) 
     if (!main || main->bridge.detached || !iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return;
     _impl->leave_closed();
     enter_frame_document(&main->bridge, iframe);
-    FrameWindow& w = _impl->state.windows[iframe->id];
+    FrameWindow& w = _impl->state.windows[enter_window(_impl->state, iframe)];
     w.url = std::string(url);
     w.vw = vw;
     w.vh = vh;
@@ -24020,7 +24024,7 @@ void JsEngine::frame_loaded(Node* iframe, std::string_view url, int vw, int vh) 
 
 void JsEngine::frame_resized(const Node& iframe, int vw, int vh) {
     const auto state = iframe.iframe_doc && iframe.iframe_doc->root ? _impl->of(iframe.iframe_doc->root.get()) : nullptr;
-    if (!state || state->bridge.window != iframe.id || (state->bridge.vw == vw && state->bridge.vh == vh)) return;
+    if (!state || window_element(_impl->state, state->bridge.window) != &iframe || (state->bridge.vw == vw && state->bridge.vh == vh)) return;
     state->bridge.vw = vw;
     state->bridge.vh = vh;
     state->bridge.resized = true;
@@ -24281,12 +24285,13 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::start(Node* frame) {
     enter_frame_document(&main->bridge, frame);
     const uint32_t id = static_cast<uint32_t>(doc->root->id), realm = runtimes.realm_of(id);
     if (auto running = runtimes.find(realm)) return running;
-    const FrameWindow w = state.windows[frame->id];
+    const uint32_t window = enter_window(state, frame);
+    const FrameWindow w = state.windows[window];
     const DomBridge& page = main->bridge;
     auto st = create(doc, w.url.empty() ? "about:blank" : w.url, w.vw > 0 ? w.vw : page.vw, w.vh > 0 ? w.vh : page.vh,
                      page.dpr, page.coarse_pointer, page.canvas_fonts);
     st->bridge.root_document = id;
-    st->bridge.window = static_cast<uint32_t>(frame->id);
+    st->bridge.window = window;
     st->bridge.realm = realm;
     runtimes.start(realm, st);
     const RunningScope running(st->bridge);
@@ -24310,7 +24315,10 @@ void JsEngine::Impl::leave_closed() {
         // The element can live on, but nobody else has seen this document; the frame loads again if it comes back
         if (own && held && !frame->connected) frame->iframe_doc.reset();
     }
-    std::erase_if(state.windows, [](const auto& kv) { return !kv.second.element.get(); });
+    // An element that comes back gets another window: a script may still have the old one
+    const auto gone = [](const Node* frame) { return !frame || !frame->connected; };
+    std::erase_if(state.window_number, [&](const auto& kv) { return gone(window_element(state, kv.second)); });
+    std::erase_if(state.windows, [&](const auto& kv) { return gone(kv.second.element.get()); });
 }
 
 void JsEngine::drain_console_logs(std::vector<std::string>& out) {

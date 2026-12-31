@@ -13,8 +13,10 @@ Node* window_element(const EngineState& e, uint32_t window) {
 }
 
 uint32_t enter_window(EngineState& e, Node* frame) {
-    e.windows[frame->id].element = frame;
-    return frame->id;
+    uint32_t& number = e.window_number[frame->id];
+    if (!number) number = ++e.last_window;
+    e.windows[number].element = frame;
+    return number;
 }
 
 // The window that shows the document; false if none does
