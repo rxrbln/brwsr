@@ -1529,7 +1529,7 @@ std::string display_text(const LayoutBox& root) {
             if (c.gradient) {
                 num(static_cast<int>(c.gradient->kind), c.gradient->x0, c.gradient->y0, c.gradient->x1, c.gradient->y1, c.gradient->opacity);
                 radii(c.gradient->radii);
-                for (int i = 0; i < c.gradient->stop_count; ++i) {
+                for (size_t i = 0; i < c.gradient->stops.size(); ++i) {
                     num(c.gradient->stops[i].position);
                     color(c.gradient->stops[i].color);
                 }
@@ -1999,6 +1999,22 @@ void test_animated_text_color() {
     }
 }
 
+// Names and mixtures of colors (CSS Color 4 and 5)
+void test_colors() {
+    auto is = [](const char* text, int r, int g, int b, int a = 255) {
+        Color c;
+        const bool ok = parse_css_color(text, c) && std::abs(c.r - r) <= 1 && std::abs(c.g - g) <= 1 && std::abs(c.b - b) <= 1 && std::abs(c.a - a) <= 1;
+        if (!ok) std::fprintf(stderr, "color: %s gives %d %d %d %d\n", text, c.r, c.g, c.b, c.a);
+        return ok;
+    };
+    CHECK(is("darkorange", 255, 140, 0) && is("DeepPink", 255, 20, 147) && is("lightsteelblue", 176, 196, 222) && is("peru", 205, 133, 63));
+    CHECK(is("color-mix(in srgb, red, blue)", 128, 0, 128) && is("color-mix(in oklab, red, blue)", 140, 83, 162) && is("color-mix(in xyz, red, lime)", 188, 188, 0));
+    CHECK(is("color-mix(in lab, #123456, #123456)", 18, 52, 86) && is("color-mix(in lch, #345 30%, #334455)", 51, 68, 85) && is("color-mix(in hwb, red, lime)", 255, 255, 0));
+    CHECK(is("color-mix(in lch, gray, red 0%)", 128, 128, 128) && is("color-mix(in oklab, #000 20%, transparent)", 0, 0, 0, 51));
+    Color c;
+    CHECK(!parse_css_color("color-mix(in foo, red, blue)", c) && !parse_css_color("color-mix(in lch shortest hue, red, blue)", c));
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -2042,6 +2058,7 @@ void run_css_tests() {
     test_font_sizes();
     test_many_style_sheets();
     test_animated_text_color();
+    test_colors();
     test_hover_events();
     test_repaint_without_layout();
 }

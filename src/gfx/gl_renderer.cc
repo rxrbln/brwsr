@@ -617,10 +617,10 @@ uint64_t gradient_params_hash(const GpuGradientParams& gp, float w, float h) {
         mix_u32(b);
     };
     mix_u32(static_cast<uint32_t>(gp.kind) | (gp.repeating ? 0x10u : 0u) |
-            (static_cast<uint32_t>(gp.stop_count) << 8));
+            (static_cast<uint32_t>(gp.stops.size()) << 8));
     mix_f(w); mix_f(h);
     mix_f(gp.x0); mix_f(gp.y0); mix_f(gp.x1); mix_f(gp.y1);
-    const int n = std::clamp(gp.stop_count, 0, kMaxGpuGradientStops);
+    const int n = static_cast<int>(gp.stops.size());
     for (int i = 0; i < n; ++i) {
         mix_f(gp.stops[i].position);
         const Color& c = gp.stops[i].color;
@@ -1064,7 +1064,7 @@ struct GlRenderer::Impl {
         const int gw = (gp.kind == GpuGradientKind::Conic || gp.repeating) ? 128 : 64;
         const int gh = gw;
         std::vector<uint8_t> rgba(static_cast<size_t>(gw) * static_cast<size_t>(gh) * 4u);
-        const int n = std::clamp(gp.stop_count, 1, kMaxGpuGradientStops);
+        const int n = static_cast<int>(gp.stops.size());
         const float s0 = gp.stops[0].position, s1 = gp.stops[n - 1].position, period = s1 - s0;
         const bool do_rep = gp.repeating && n >= 2 && period > 1e-4f;
         const float ldx = gp.x1 - gp.x0, ldy = gp.y1 - gp.y0;
@@ -1694,7 +1694,7 @@ struct GlRenderer::Impl {
                 break;
             }
             case DrawOp::Gradient: {
-                if (!cmd.gradient || cmd.gradient->stop_count <= 0) break;
+                if (!cmd.gradient || cmd.gradient->stops.empty()) break;
                 const Rect r = view.snap(view.map(cmd.rect));
                 if (!visible(r, clips.back())) break;
                 const CornerRadii cr = scaled(cmd.effective_radii(), view.scale);

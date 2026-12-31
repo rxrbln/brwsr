@@ -41,7 +41,7 @@ enum class DrawOp : uint8_t {
     PopLayer,
 };
 
-static constexpr int kMaxGpuGradientStops = 16;
+static constexpr int kMaxGpuGradientStops = 16; // more of them are drawn from an image
 
 struct GpuGradientStop {
     Color color;
@@ -62,8 +62,7 @@ struct GpuGradientParams {
     //   Radial: center (x0, y0), ellipse radii (x1, y1)
     //   Conic:  center (x0, y0), x1 = start angle in radians (0 = 12 o'clock, clockwise)
     float           x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
-    int             stop_count = 0;
-    GpuGradientStop stops[kMaxGpuGradientStops]{};
+    std::vector<GpuGradientStop> stops; // positions go up
     CornerRadii     radii{};
     float           opacity = 1.0f;
 };

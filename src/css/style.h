@@ -280,16 +280,27 @@ struct BoxShadow {
     bool operator==(const BoxShadow&) const = default;
 };
 
+// Colors along a line (CSS Images 4, 3)
 struct CssGradient {
     enum class Type : uint8_t { None, Linear, Radial, Conic };
-    Type  type = Type::None;
-    bool  repeating = false;
-    bool  has_px_stops = false;
-    float angle_deg = 180.0f; // Linear: direction (180deg); Conic: from <angle> (0deg)
-    float center_x = 0.5f;    // Radial/Conic `at <x> <y>` normalized 0..1
-    float center_y = 0.5f;
-    std::vector<std::pair<float, Color>> stops;
-    std::vector<uint8_t> stop_is_px; // parallel to stops: 1 if pos is px, 0 if normalized 0..1
+    enum class Extent : uint8_t { ClosestSide, FarthestSide, ClosestCorner, FarthestCorner };
+    struct Stop {
+        Color  color;
+        Length at = Length::auto_len(); // conic: a percentage of the full turn
+        bool   hint = false;            // where the middle between two colors is, without a color
+        bool operator==(const Stop&) const = default;
+    };
+    Type   type = Type::None;
+    bool   repeating = false;
+    bool   circle = false;
+    Extent extent = Extent::FarthestCorner;
+    int8_t corner_x = 0, corner_y = 0; // Linear: `to` a corner, replaces the angle
+    float  angle_deg = 180.0f;         // Linear: direction; Conic: start
+    Length rx = Length::auto_len(), ry = Length::auto_len(); // Radial: given size
+    Length center_x = Length::pct(50.0f), center_y = Length::pct(50.0f);
+    color_detail::MixSpace  space = color_detail::MixSpace::Srgb;
+    color_detail::HueMethod hue = color_detail::HueMethod::Shorter;
+    std::vector<Stop> stops;
 
     bool operator==(const CssGradient&) const = default;
 };

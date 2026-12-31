@@ -594,6 +594,91 @@ inline float interp_hue(float h1, bool ach1, float h2, bool ach2, float w1, floa
     return (h < 0.0f) ? (h + 360.0f) : h;
 }
 
+// Color spaces to interpolate in (CSS Color 4 12.1); the XYZ spaces are linear like SrgbLinear
+enum class MixSpace : uint8_t { Srgb, SrgbLinear, Oklab, Oklch, Lab, Lch, Hsl, Hwb };
+
+inline bool parse_mix_space(std::string_view s, MixSpace& out) {
+    static constexpr std::pair<const char*, MixSpace> kNames[] = {
+        {"srgb", MixSpace::Srgb}, {"srgb-linear", MixSpace::SrgbLinear}, {"xyz", MixSpace::SrgbLinear}, {"xyz-d50", MixSpace::SrgbLinear},
+        {"xyz-d65", MixSpace::SrgbLinear}, {"oklab", MixSpace::Oklab}, {"oklch", MixSpace::Oklch}, {"lab", MixSpace::Lab}, {"lch", MixSpace::Lch},
+        {"hsl", MixSpace::Hsl}, {"hwb", MixSpace::Hwb}};
+    for (const auto& [name, space] : kNames) if (ascii_ieq(s, name)) { out = space; return true; }
+    return false;
+}
+
+inline bool parse_hue_method(std::string_view s, HueMethod& out) {
+    static constexpr std::pair<const char*, HueMethod> kNames[] = {
+        {"shorter", HueMethod::Shorter}, {"longer", HueMethod::Longer}, {"increasing", HueMethod::Increasing}, {"decreasing", HueMethod::Decreasing}};
+    for (const auto& [name, method] : kNames) if (ascii_ieq(s, name)) { out = method; return true; }
+    return false;
+}
+
+inline void rgba_to_lab(Color c, float& L, float& a, float& b) {
+    const float lr = srgb_to_linear(c.r / 255.0f), lg = srgb_to_linear(c.g / 255.0f), lb = srgb_to_linear(c.b / 255.0f);
+    const float x = 0.4123907993f * lr + 0.3575843394f * lg + 0.1804807884f * lb;
+    const float y = 0.2126390059f * lr + 0.7151686788f * lg + 0.0721923154f * lb;
+    const float z = 0.0193308187f * lr + 0.1191947798f * lg + 0.9505321522f * lb;
+    auto f = [](float v) { return v > 216.0f / 24389.0f ? cbrt_compat(v) : (24389.0f / 27.0f * v + 16.0f) / 116.0f; };
+    const float fx = f((1.0479297925f * x + 0.0229468706f * y - 0.0501922663f * z) / 0.9642956764f);
+    const float fy = f(0.0296278087f * x + 0.9904344267f * y - 0.0170737991f * z);
+    const float fz = f((-0.0092430406f * x + 0.0150551914f * y + 0.7518742814f * z) / 0.8251046025f);
+    L = 116.0f * fy - 16.0f;
+    a = 500.0f * (fx - fy);
+    b = 200.0f * (fy - fz);
+}
+
+// `w1` parts of one color and `w2` of the other, 1 together, premultiplied by their alpha
+inline Color mix_colors(MixSpace space, HueMethod method, Color c1, Color c2, float w1, float w2, float alpha_mult = 1.0f) {
+    const float a1 = c1.a / 255.0f, a2 = c2.a / 255.0f, alpha = w1 * a1 + w2 * a2;
+    const float out_alpha = std::clamp(alpha * alpha_mult, 0.0f, 1.0f);
+    auto mix = [&](float x, float y) { return alpha <= 1e-6f ? w1 * x + w2 * y : (w1 * x * a1 + w2 * y * a2) / alpha; };
+    // Three numbers in the space; the angle comes last
+    auto split = [&](Color c, float (&v)[3], bool& gray) {
+        gray = false;
+        auto polar = [&] {
+            const float a = v[1], b = v[2];
+            v[1] = std::sqrt(a * a + b * b);
+            gray = v[1] < (space == MixSpace::Lch ? 1.5e-2f : 1e-4f);
+            v[2] = gray ? 0.0f : std::atan2(b, a) * (180.0f / kPi);
+        };
+        switch (space) {
+        case MixSpace::Srgb: v[0] = c.r / 255.0f; v[1] = c.g / 255.0f; v[2] = c.b / 255.0f; break;
+        case MixSpace::SrgbLinear: v[0] = srgb_to_linear(c.r / 255.0f); v[1] = srgb_to_linear(c.g / 255.0f); v[2] = srgb_to_linear(c.b / 255.0f); break;
+        case MixSpace::Oklab: rgba_to_oklab(c, v[0], v[1], v[2]); break;
+        case MixSpace::Oklch: rgba_to_oklab(c, v[0], v[1], v[2]); polar(); break;
+        case MixSpace::Lab: rgba_to_lab(c, v[0], v[1], v[2]); break;
+        case MixSpace::Lch: rgba_to_lab(c, v[0], v[1], v[2]); polar(); break;
+        case MixSpace::Hsl: rgba_to_hsl(c, v[2], v[0], v[1], gray); break;
+        case MixSpace::Hwb: {
+            float s = 0.0f, l = 0.0f;
+            rgba_to_hsl(c, v[2], s, l, gray);
+            v[0] = std::min({c.r, c.g, c.b}) / 255.0f;
+            v[1] = 1.0f - std::max({c.r, c.g, c.b}) / 255.0f;
+            break;
+        }
+        }
+    };
+    float p[3], q[3];
+    bool gray1 = false, gray2 = false;
+    split(c1, p, gray1);
+    split(c2, q, gray2);
+    const bool angle = space == MixSpace::Oklch || space == MixSpace::Lch || space == MixSpace::Hsl || space == MixSpace::Hwb;
+    const float x = mix(p[0], q[0]), y = mix(p[1], q[1]);
+    const float z = angle ? interp_hue(p[2], gray1, q[2], gray2, w1, w2, method) : mix(p[2], q[2]);
+    auto byte = [](float v) { return clamp_u8(std::clamp(v, 0.0f, 1.0f) * 255.0f); };
+    switch (space) {
+    case MixSpace::Srgb: break;
+    case MixSpace::SrgbLinear: return linear_srgb_to_rgba(x, y, z, out_alpha);
+    case MixSpace::Oklab: return oklab_to_rgba(x, y, z, out_alpha);
+    case MixSpace::Oklch: return oklch_to_rgba(x, y, z, out_alpha);
+    case MixSpace::Lab: return lab_to_rgba(x, y, z, out_alpha);
+    case MixSpace::Lch: return lch_to_rgba(x, y, z, out_alpha);
+    case MixSpace::Hsl: return hsl_to_rgba(z, x, y, out_alpha);
+    case MixSpace::Hwb: return hwb_to_rgba(z, x, y, out_alpha);
+    }
+    return {byte(x), byte(y), byte(z), byte(out_alpha)};
+}
+
 inline bool parse_css_color_impl(std::string_view raw, Color& out, const Color* current_color, int depth) {
     if (depth > 8) return false;
     std::string_view s = trim_view(raw);
@@ -828,17 +913,11 @@ inline bool parse_css_color_impl(std::string_view raw, Color& out, const Color* 
                 if (args.size() != 3) return false;
                 auto space_toks = split_ws(args[0]);
                 if (space_toks.size() < 2 || !ascii_ieq(space_toks[0], "in")) return false;
-                std::string_view space = space_toks[1];
+                MixSpace space;
                 HueMethod hmethod = HueMethod::Shorter;
-                if (space_toks.size() == 4 && ascii_ieq(space_toks[3], "hue")) {
-                    if (ascii_ieq(space_toks[2], "shorter")) hmethod = HueMethod::Shorter;
-                    else if (ascii_ieq(space_toks[2], "longer")) hmethod = HueMethod::Longer;
-                    else if (ascii_ieq(space_toks[2], "increasing")) hmethod = HueMethod::Increasing;
-                    else if (ascii_ieq(space_toks[2], "decreasing")) hmethod = HueMethod::Decreasing;
-                    else return false;
-                } else if (space_toks.size() != 2) {
+                if (!parse_mix_space(space_toks[1], space)) return false;
+                if (space_toks.size() == 4 ? !ascii_ieq(space_toks[3], "hue") || !parse_hue_method(space_toks[2], hmethod) : space_toks.size() != 2)
                     return false;
-                }
 
                 auto parse_mix_stop = [&](std::string_view arg, Color& col, float& pct, bool& has_pct) -> bool {
                     auto toks = split_top_level_ws(arg);
@@ -878,59 +957,8 @@ inline bool parse_css_color_impl(std::string_view raw, Color& out, const Color* 
                 float w1 = p1 / psum;
                 float w2 = p2 / psum;
 
-                float a1 = c1.a / 255.0f;
-                float a2 = c2.a / 255.0f;
-                float a_interp = w1 * a1 + w2 * a2;
-                float a_final = std::clamp(a_interp * alpha_mult, 0.0f, 1.0f);
-                auto mix_premul = [&](float x1, float x2) {
-                    if (a_interp <= 1e-6f) return w1 * x1 + w2 * x2;
-                    return (w1 * x1 * a1 + w2 * x2 * a2) / a_interp;
-                };
-
-                if (ascii_ieq(space, "srgb")) {
-                    float r = std::clamp(mix_premul(c1.r / 255.0f, c2.r / 255.0f), 0.0f, 1.0f);
-                    float g = std::clamp(mix_premul(c1.g / 255.0f, c2.g / 255.0f), 0.0f, 1.0f);
-                    float b = std::clamp(mix_premul(c1.b / 255.0f, c2.b / 255.0f), 0.0f, 1.0f);
-                    out = {clamp_u8(r * 255.0f), clamp_u8(g * 255.0f), clamp_u8(b * 255.0f), clamp_u8(a_final * 255.0f)};
-                    return true;
-                }
-                if (ascii_ieq(space, "srgb-linear")) {
-                    float r = mix_premul(srgb_to_linear(c1.r / 255.0f), srgb_to_linear(c2.r / 255.0f));
-                    float g = mix_premul(srgb_to_linear(c1.g / 255.0f), srgb_to_linear(c2.g / 255.0f));
-                    float b = mix_premul(srgb_to_linear(c1.b / 255.0f), srgb_to_linear(c2.b / 255.0f));
-                    out = linear_srgb_to_rgba(r, g, b, a_final);
-                    return true;
-                }
-                if (ascii_ieq(space, "oklab")) {
-                    float L1, ca1, cb1, L2, ca2, cb2;
-                    rgba_to_oklab(c1, L1, ca1, cb1);
-                    rgba_to_oklab(c2, L2, ca2, cb2);
-                    out = oklab_to_rgba(mix_premul(L1, L2), mix_premul(ca1, ca2), mix_premul(cb1, cb2), a_final);
-                    return true;
-                }
-                if (ascii_ieq(space, "oklch")) {
-                    float L1, C1, H1, L2, C2, H2;
-                    bool ach1 = false, ach2 = false;
-                    rgba_to_oklch(c1, L1, C1, H1, ach1);
-                    rgba_to_oklch(c2, L2, C2, H2, ach2);
-                    float L = mix_premul(L1, L2);
-                    float C = mix_premul(C1, C2);
-                    float H = interp_hue(H1, ach1, H2, ach2, w1, w2, hmethod);
-                    out = oklch_to_rgba(L, C, H, a_final);
-                    return true;
-                }
-                if (ascii_ieq(space, "hsl")) {
-                    float h1, s1, l1, h2, s2, l2;
-                    bool ach1 = false, ach2 = false;
-                    rgba_to_hsl(c1, h1, s1, l1, ach1);
-                    rgba_to_hsl(c2, h2, s2, l2, ach2);
-                    float h = interp_hue(h1, ach1, h2, ach2, w1, w2, hmethod);
-                    float sat = mix_premul(s1, s2);
-                    float lit = mix_premul(l1, l2);
-                    out = hsl_to_rgba(h, sat, lit, a_final);
-                    return true;
-                }
-                return false;
+                out = mix_colors(space, hmethod, c1, c2, w1, w2, alpha_mult);
+                return true;
             }
         }
     }
@@ -1020,6 +1048,28 @@ inline bool parse_css_color_impl(std::string_view raw, Color& out, const Color* 
         {"ghostwhite", 248, 248, 255, 255},
         {"mintcream", 245, 255, 250, 255},
         {"azure", 240, 255, 255, 255},
+        {"antiquewhite", 250, 235, 215, 255}, {"lightsteelblue", 176, 196, 222, 255}, {"bisque", 255, 228, 196, 255}, {"blanchedalmond", 255, 235, 205, 255},
+        {"blueviolet", 138, 43, 226, 255}, {"burlywood", 222, 184, 135, 255}, {"chartreuse", 127, 255, 0, 255},
+        {"cornsilk", 255, 248, 220, 255}, {"darkcyan", 0, 139, 139, 255}, {"darkgoldenrod", 184, 134, 11, 255},
+        {"darkkhaki", 189, 183, 107, 255}, {"darkmagenta", 139, 0, 139, 255}, {"darkolivegreen", 85, 107, 47, 255},
+        {"darkorange", 255, 140, 0, 255}, {"darkorchid", 153, 50, 204, 255}, {"darksalmon", 233, 150, 122, 255},
+        {"darkseagreen", 143, 188, 143, 255}, {"darkslateblue", 72, 61, 139, 255}, {"darkslategrey", 47, 79, 79, 255},
+        {"darkturquoise", 0, 206, 209, 255}, {"darkviolet", 148, 0, 211, 255}, {"deeppink", 255, 20, 147, 255},
+        {"floralwhite", 255, 250, 240, 255}, {"goldenrod", 218, 165, 32, 255}, {"greenyellow", 173, 255, 47, 255},
+        {"honeydew", 240, 255, 240, 255}, {"lavenderblush", 255, 240, 245, 255}, {"lawngreen", 124, 252, 0, 255},
+        {"lemonchiffon", 255, 250, 205, 255}, {"lightcoral", 240, 128, 128, 255}, {"lightcyan", 224, 255, 255, 255},
+        {"lightgoldenrodyellow", 250, 250, 210, 255}, {"lightpink", 255, 182, 193, 255}, {"lightsalmon", 255, 160, 122, 255},
+        {"lightseagreen", 32, 178, 170, 255}, {"lightskyblue", 135, 206, 250, 255}, {"lightslategrey", 119, 136, 153, 255},
+        {"lightyellow", 255, 255, 224, 255}, {"limegreen", 50, 205, 50, 255}, {"mediumaquamarine", 102, 205, 170, 255},
+        {"mediumblue", 0, 0, 205, 255}, {"mediumorchid", 186, 85, 211, 255}, {"mediumpurple", 147, 112, 219, 255},
+        {"mediumslateblue", 123, 104, 238, 255}, {"mediumspringgreen", 0, 250, 154, 255}, {"mediumturquoise", 72, 209, 204, 255},
+        {"mediumvioletred", 199, 21, 133, 255}, {"mistyrose", 255, 228, 225, 255}, {"moccasin", 255, 228, 181, 255},
+        {"navajowhite", 255, 222, 173, 255}, {"oldlace", 253, 245, 230, 255}, {"olivedrab", 107, 142, 35, 255},
+        {"palegoldenrod", 238, 232, 170, 255}, {"paleturquoise", 175, 238, 238, 255}, {"palevioletred", 219, 112, 147, 255},
+        {"papayawhip", 255, 239, 213, 255}, {"peachpuff", 255, 218, 185, 255}, {"peru", 205, 133, 63, 255},
+        {"powderblue", 176, 224, 230, 255}, {"rosybrown", 188, 143, 143, 255}, {"saddlebrown", 139, 69, 19, 255},
+        {"sandybrown", 244, 164, 96, 255}, {"seashell", 255, 245, 238, 255}, {"sienna", 160, 82, 45, 255},
+        {"slategrey", 112, 128, 144, 255}, {"thistle", 216, 191, 216, 255},
     };
     for (const auto& c : kNamed) {
         if (ascii_ieq(s, c.name)) {

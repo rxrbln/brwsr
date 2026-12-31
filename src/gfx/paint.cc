@@ -160,207 +160,100 @@ void for_each_paint_child(const LayoutBox& parent, Fn&& fn) {
     for (const LayoutBox* ch : ordered) fn(ch);
 }
 
-struct GradCacheKey {
-    uint64_t h1 = 0;
-    uint64_t h2 = 0;
-    uint32_t stop_count = 0;
-    uint32_t flags = 0;
-    bool operator==(const GradCacheKey& o) const {
-        return h1 == o.h1 && h2 == o.h2 && stop_count == o.stop_count && flags == o.flags;
-    }
-};
-
-struct GradCacheKeyHash {
-    size_t operator()(const GradCacheKey& k) const {
-        uint64_t x = k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(k.stop_count) << 32) ^ k.flags;
-        return static_cast<size_t>(x ^ (x >> 32));
-    }
-};
-
-#ifndef BRWSR_KRNL
-std::mutex g_grad_cache_mu;
-#endif
-std::unordered_map<GradCacheKey, std::shared_ptr<Image>, GradCacheKeyHash> g_grad_cache;
-
-std::shared_ptr<Image> rasterize_gradient_cached(const CssGradient& grad, float box_w, float box_h) {
-    const float rad = (grad.angle_deg - 90.0f) * 0.017453292519943295f;
-    const float ldx = std::cos(rad), ldy = std::sin(rad);
-    float px_ref = 100.0f;
-    if (grad.has_px_stops) {
-        if (grad.type == CssGradient::Type::Linear)
-            px_ref = std::max(1.0f, std::fabs(box_w * ldx) + std::fabs(box_h * ldy));
-        else
-            px_ref = std::max(1.0f, std::max(box_w, box_h) * 0.5f);
-    }
-
-    GradCacheKey key;
-    key.h1 = 14695981039346656037ULL;
-    key.h2 = 0x243F6A8885A308D3ULL;
-    key.stop_count = static_cast<uint32_t>(grad.stops.size());
-    key.flags = static_cast<uint32_t>(grad.type) |
-                (grad.repeating ? 0x10u : 0u) |
-                (grad.has_px_stops ? 0x20u : 0u);
-    auto mix_u32 = [&](uint32_t v) {
-        key.h1 ^= static_cast<uint64_t>(v);
-        key.h1 *= 1099511628211ULL;
-        key.h2 ^= static_cast<uint64_t>(v) + 0x9E3779B97F4A7C15ULL + (key.h2 << 6) + (key.h2 >> 2);
-        key.h2 *= 0xBF58476D1CE4E5B9ULL;
-    };
-    mix_u32(key.flags);
-    mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(grad.angle_deg * 10.0f))));
-    mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(grad.center_x * 1000.0f))));
-    mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(grad.center_y * 1000.0f))));
-    if (grad.has_px_stops) mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(px_ref))));
-    for (size_t i = 0; i < grad.stops.size(); ++i) {
-        const auto& stp = grad.stops[i];
-        mix_u32(static_cast<uint32_t>(static_cast<int32_t>(std::round(stp.first * 1000.0f))));
-        uint32_t rgba = (static_cast<uint32_t>(stp.second.r) << 24) |
-                        (static_cast<uint32_t>(stp.second.g) << 16) |
-                        (static_cast<uint32_t>(stp.second.b) << 8) |
-                        static_cast<uint32_t>(stp.second.a);
-        mix_u32(rgba ^ ((i < grad.stop_is_px.size() && grad.stop_is_px[i]) ? 0xA5A5A5A5u : 0u));
-    }
-    {
-#ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(g_grad_cache_mu);
-#endif
-        if (auto it = g_grad_cache.find(key); it != g_grad_cache.end()) {
-            return it->second;
-        }
-    }
-
-    // Normalize stops to [0..1] fraction (resolving px stops when present)
-    std::vector<std::pair<float, Color>> stops;
-    stops.reserve(grad.stops.size());
-    for (size_t i = 0; i < grad.stops.size(); ++i) {
-        float p = grad.stops[i].first;
-        if (i < grad.stop_is_px.size() && grad.stop_is_px[i]) p /= px_ref;
-        stops.emplace_back(p, grad.stops[i].second);
-    }
-
-    auto gimg = std::make_shared<Image>();
-    const int gw = (grad.type == CssGradient::Type::Conic || grad.repeating) ? 128 : 64;
-    const int gh = gw;
-    gimg->width = gw;
-    gimg->height = gh;
-    gimg->rgba.resize(static_cast<size_t>(gw) * gh * 4);
-    const float s0 = stops.front().first;
-    const float s1 = stops.back().first;
-    const float period = s1 - s0;
-
-    auto sample_stop = [&](float t) -> Color {
-        if (grad.repeating && period > 1e-4f) {
-            t = s0 + std::fmod(t - s0, period);
-            if (t < s0) t += period;
-        }
-        if (t <= stops.front().first) return stops.front().second;
-        if (t >= stops.back().first) return stops.back().second;
-        for (size_t i = 0; i + 1 < stops.size(); ++i) {
-            if (t >= stops[i].first && t <= stops[i + 1].first) {
-                float span = stops[i + 1].first - stops[i].first;
-                if (span < 1e-5f) return stops[i + 1].second;
-                float f = (t - stops[i].first) / span;
-                auto lerp8 = [f](uint8_t a, uint8_t b) {
-                    return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * f)), 0, 255));
-                };
-                return {lerp8(stops[i].second.r, stops[i + 1].second.r),
-                        lerp8(stops[i].second.g, stops[i + 1].second.g),
-                        lerp8(stops[i].second.b, stops[i + 1].second.b),
-                        lerp8(stops[i].second.a, stops[i + 1].second.a)};
-            }
-        }
-        return stops.back().second;
-    };
-
-    constexpr float kRadToDeg = 180.0f / 3.14159265358979323846f;
-    for (int y = 0; y < gh; ++y) {
-        float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(gh);
-        float ny = v - 0.5f;
-        for (int x = 0; x < gw; ++x) {
-            float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(gw);
-            float nx = u - 0.5f;
-            float t = 0.0f;
-            if (grad.type == CssGradient::Type::Radial) {
-                t = std::hypot(u - grad.center_x, v - grad.center_y) * 2.0f;
-            } else if (grad.type == CssGradient::Type::Conic) {
-                float ang = std::atan2(u - grad.center_x, -(v - grad.center_y)) * kRadToDeg;
-                float rel = std::fmod(ang - grad.angle_deg, 360.0f);
-                if (rel < 0.0f) rel += 360.0f;
-                t = rel / 360.0f;
-            } else {
-                t = (nx * ldx + ny * ldy) + 0.5f;
-            }
-            Color c = sample_stop(t);
-            size_t idx = (static_cast<size_t>(y) * gw + static_cast<size_t>(x)) * 4;
-            gimg->rgba[idx + 0] = c.r;
-            gimg->rgba[idx + 1] = c.g;
-            gimg->rgba[idx + 2] = c.b;
-            gimg->rgba[idx + 3] = c.a;
-        }
-    }
-    {
-#ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(g_grad_cache_mu);
-#endif
-        if (g_grad_cache.size() >= 256) {
-            for (auto& kv : g_grad_cache) {
-                if (kv.second && kv.second.use_count() == 1 && kv.second->gl_tex_id != 0) {
-                    retire_gl_texture(kv.second->gl_tex_id);
-                    kv.second->gl_tex_id = 0;
-                }
-            }
-            g_grad_cache.clear();
-        }
-        g_grad_cache.emplace(key, gimg);
-    }
-    return gimg;
-}
-
-std::shared_ptr<GpuGradientParams> build_gpu_gradient_params(const CssGradient& grad,
-                                                             float box_w, float box_h,
-                                                             CornerRadii radii, float opacity) {
+// Puts a gradient into a box: its line, and stops at rising positions (CSS Images 4, 3.5)
+std::shared_ptr<GpuGradientParams> build_gpu_gradient_params(const CssGradient& grad, float w, float h, CornerRadii radii, float opacity) {
+    using Extent = CssGradient::Extent;
     auto gp = std::make_shared<GpuGradientParams>();
     gp->repeating = grad.repeating;
     gp->radii = radii;
     gp->opacity = opacity;
+    constexpr float kDegree = 0.017453292519943295f;
+    auto resolve = [&](const Length& l, float ref) { return l.resolve(ref, 16.0f, 16.0f, w, h); };
 
-    const float rad = (grad.angle_deg - 90.0f) * 0.017453292519943295f;
-    const float ldx = std::cos(rad), ldy = std::sin(rad);
-    float px_ref = 100.0f;
-
-    if (grad.type == CssGradient::Type::Radial) {
-        gp->kind = GpuGradientKind::Radial;
-        gp->x0 = grad.center_x * box_w;
-        gp->y0 = grad.center_y * box_h;
-        gp->x1 = std::max(0.5f, box_w * 0.5f);
-        gp->y1 = std::max(0.5f, box_h * 0.5f);
-        px_ref = std::max(1.0f, std::max(box_w, box_h) * 0.5f);
-    } else if (grad.type == CssGradient::Type::Conic) {
-        gp->kind = GpuGradientKind::Conic;
-        gp->x0 = grad.center_x * box_w;
-        gp->y0 = grad.center_y * box_h;
-        gp->x1 = grad.angle_deg * 0.017453292519943295f;
-        gp->y1 = 0.0f;
-        px_ref = std::max(1.0f, std::max(box_w, box_h) * 0.5f);
-    } else {
-        const float line_len = std::max(1e-3f, std::fabs(box_w * ldx) + std::fabs(box_h * ldy));
+    float length = 1.0f; // of the line, in pixels
+    if (grad.type == CssGradient::Type::Linear) {
+        float dx = std::sin(grad.angle_deg * kDegree), dy = -std::cos(grad.angle_deg * kDegree);
+        if (grad.corner_x) { // the middle color goes through the two other corners
+            const float d = std::max(1e-6f, std::hypot(w, h));
+            dx = static_cast<float>(grad.corner_x) * h / d;
+            dy = static_cast<float>(grad.corner_y) * w / d;
+        }
+        length = std::max(1e-3f, std::fabs(w * dx) + std::fabs(h * dy));
         gp->kind = GpuGradientKind::Linear;
-        gp->x0 = box_w * 0.5f - ldx * (line_len * 0.5f);
-        gp->y0 = box_h * 0.5f - ldy * (line_len * 0.5f);
-        gp->x1 = box_w * 0.5f + ldx * (line_len * 0.5f);
-        gp->y1 = box_h * 0.5f + ldy * (line_len * 0.5f);
-        px_ref = std::max(1.0f, line_len);
+        gp->x0 = (w - dx * length) * 0.5f;
+        gp->y0 = (h - dy * length) * 0.5f;
+        gp->x1 = (w + dx * length) * 0.5f;
+        gp->y1 = (h + dy * length) * 0.5f;
+    } else {
+        gp->x0 = resolve(grad.center_x, w);
+        gp->y0 = resolve(grad.center_y, h);
+    }
+    if (grad.type == CssGradient::Type::Conic) {
+        gp->kind = GpuGradientKind::Conic;
+        gp->x1 = grad.angle_deg * kDegree;
+    } else if (grad.type == CssGradient::Type::Radial) {
+        gp->kind = GpuGradientKind::Radial;
+        const bool far = grad.extent == Extent::FarthestSide || grad.extent == Extent::FarthestCorner;
+        const bool corner = grad.extent == Extent::ClosestCorner || grad.extent == Extent::FarthestCorner;
+        auto side = [&](float at, float size) {
+            const float a = std::fabs(at), b = std::fabs(size - at);
+            return far ? std::max(a, b) : std::min(a, b);
+        };
+        float rx = side(gp->x0, w), ry = side(gp->y0, h);
+        if (!grad.rx.is_auto()) {
+            rx = resolve(grad.rx, w);
+            ry = resolve(grad.ry, grad.circle ? w : h);
+        } else if (grad.circle) {
+            rx = ry = corner ? std::hypot(rx, ry) : far ? std::max(rx, ry) : std::min(rx, ry);
+        } else if (corner) { // with the ratio that the sides give
+            rx *= std::sqrt(2.0f);
+            ry *= std::sqrt(2.0f);
+        }
+        gp->x1 = std::max(1e-3f, rx);
+        gp->y1 = std::max(1e-3f, ry);
+        length = gp->x1;
     }
 
-    const int n = static_cast<int>(std::min<size_t>(grad.stops.size(), static_cast<size_t>(kMaxGpuGradientStops)));
-    gp->stop_count = n;
-    for (int i = 0; i < n; ++i) {
-        float p = grad.stops[static_cast<size_t>(i)].first;
-        if (grad.has_px_stops && static_cast<size_t>(i) < grad.stop_is_px.size() && grad.stop_is_px[static_cast<size_t>(i)]) {
-            p /= px_ref;
+    // Positions: the ends, none before an earlier one, the others evenly between their neighbours
+    struct At { float pos; bool known; };
+    std::vector<At> at;
+    for (const CssGradient::Stop& s : grad.stops) at.push_back({s.at.is_auto() ? 0.0f : resolve(s.at, length) / length, !s.at.is_auto()});
+    if (at.empty()) return gp;
+    if (!at.back().known) at.back() = {1.0f, true};
+    if (!at.front().known) at.front() = {0.0f, true};
+    float last = at.front().pos;
+    for (At& a : at) if (a.known) last = a.pos = std::max(last, a.pos);
+    for (size_t i = 1; i < at.size(); ++i) {
+        if (at[i].known) continue;
+        size_t next = i;
+        while (!at[next].known) ++next;
+        const float from = at[i - 1].pos, step = (at[next].pos - from) / static_cast<float>(next - i + 1);
+        for (float k = 1.0f; i < next; ++i, k += 1.0f) at[i].pos = from + step * k;
+    }
+
+    // Other color spaces and hints become short straight pieces
+    const bool plain = grad.space == color_detail::MixSpace::Srgb;
+    size_t curved = 0;
+    for (size_t i = 1; i < at.size(); ++i) curved += !grad.stops[i].hint && (!plain || grad.stops[i - 1].hint);
+    const size_t room = static_cast<size_t>(kMaxGpuGradientStops);
+    const size_t pieces = curved ? std::clamp<size_t>((room - std::min(room, at.size())) / curved + 1, 4, 12) : 1;
+    size_t before = 0; // the last stop with a color
+    for (size_t i = 0; i < at.size(); ++i) {
+        const CssGradient::Stop& s = grad.stops[i];
+        if (s.hint) continue;
+        const bool hinted = i > 0 && grad.stops[i - 1].hint;
+        const float a = at[before].pos, span = at[i].pos - a;
+        const Color from = grad.stops[before].color;
+        if (i > 0 && (hinted || !plain) && span > 0.0f && from != s.color) {
+            const float middle = hinted ? (at[i - 1].pos - a) / span : 0.5f;
+            for (size_t k = 1; k < pieces; ++k) {
+                const float t = static_cast<float>(k) / static_cast<float>(pieces);
+                const float way = middle <= 0.0f ? 1.0f : middle >= 1.0f ? 0.0f : std::pow(t, std::log(0.5f) / std::log(middle));
+                gp->stops.push_back({color_detail::mix_colors(grad.space, grad.hue, from, s.color, 1.0f - way, way), a + span * t});
+            }
         }
-        gp->stops[i].position = p;
-        gp->stops[i].color = grad.stops[static_cast<size_t>(i)].second;
+        gp->stops.push_back({s.color, at[i].pos});
+        before = i;
     }
     return gp;
 }
@@ -508,12 +401,20 @@ std::shared_ptr<Image> gradient_tile(const DrawCmd& cmd, int w, int h) {
     std::lock_guard<std::mutex> lk(mu);
 #endif
     static std::unordered_map<uint64_t, std::shared_ptr<Image>> tiles;
+    static size_t bytes = 0;
+    constexpr size_t kKeep = 64u << 20;
     DrawCmd sized = cmd;
     sized.rect = {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)};
     const uint64_t key = hash_draw_cmd(14695981039346656037ULL, sized);
     if (const auto it = tiles.find(key); it != tiles.end()) return it->second;
-    if (tiles.size() >= 256) for (auto it = tiles.begin(); it != tiles.end();) it = it->second.use_count() == 1 ? tiles.erase(it) : std::next(it);
-    return tiles.emplace(key, rasterize_gradient(sized, w, h)).first->second;
+    for (auto it = tiles.begin(); bytes > kKeep && it != tiles.end();) {
+        const bool unused = it->second.use_count() == 1;
+        if (unused) bytes -= it->second->rgba.size();
+        it = unused ? tiles.erase(it) : std::next(it);
+    }
+    const auto image = tiles.emplace(key, rasterize_gradient(sized, w, h)).first->second;
+    bytes += image->rgba.size();
+    return image;
 }
 
 // The edge of a box that a layer is clipped to or positioned in.
@@ -555,7 +456,7 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const Fill
     const Rect area = box.rect(FillStyle::at(fs.origins, i, default_origin));
     const FillBox clip_to = FillStyle::at(fs.clips, i, FillBox::Border);
     const Rect clip = clip_all ? *clip_all : box.rect(clip_to);
-    const bool gradient = fi.gradient.stops.size() >= 2;
+    const bool gradient = !fi.gradient.stops.empty();
     if (clip.empty() || (!gradient && (!loaded || !loaded->has_content()))) return;
 
     // Natural size and ratio; an SVG with nothing but a viewBox has only the ratio
@@ -619,13 +520,8 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const Fill
     constexpr float kMaxSingle = 64.0f; // more repetitions of a gradient are drawn from an image
     if (gradient) {
         cmd.op = DrawOp::Gradient;
-        if (fi.gradient.stops.size() > static_cast<size_t>(kMaxGpuGradientStops)) {
-            cmd.op = DrawOp::Image;
-            cmd.image = rasterize_gradient_cached(fi.gradient, w, h);
-        } else {
-            cmd.gradient = build_gpu_gradient_params(fi.gradient, w, h, {}, op);
-        }
-        if (cmd.gradient && nx * ny > kMaxSingle) {
+        cmd.gradient = build_gpu_gradient_params(fi.gradient, w, h, {}, op);
+        if (nx * ny > kMaxSingle || cmd.gradient->stops.size() > static_cast<size_t>(kMaxGpuGradientStops)) {
             DrawCmd full = cmd;
             full.opacity = 1.0f;
             full.gradient = build_gpu_gradient_params(fi.gradient, w, h, {}, 1.0f);

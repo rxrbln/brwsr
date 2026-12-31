@@ -271,7 +271,7 @@ DrawCmd gradient_cmd(Rect r, GpuGradientKind kind, std::initializer_list<GpuGrad
     auto gp = std::make_shared<GpuGradientParams>();
     gp->kind = kind;
     gp->x0 = x0; gp->y0 = y0; gp->x1 = x1; gp->y1 = y1;
-    for (const auto& st : stops) gp->stops[gp->stop_count++] = st;
+    gp->stops = stops;
     DrawCmd cmd;
     cmd.op = DrawOp::Gradient;
     cmd.rect = r;
@@ -2270,6 +2270,49 @@ void test_background_layers() {
     CHECK(half.is(20, 20, 255, 0, 0) && half.is(100, 50, 127, 127, 255) && half.is(100, 190, 127, 127, 255));
 }
 
+// Lines, sizes, stops and color spaces of gradients (CSS Images 4, 3)
+void test_gradient_syntax() {
+    struct Dot { int x, y; Color c; };
+    const Color red = Color::rgb(255, 0, 0), blue = Color::rgb(0, 0, 255), green = Color::rgb(0, 255, 0);
+    std::string many = "linear-gradient(90deg";
+    for (int i = 0; i < 20; ++i) many += std::string(i % 2 ? ",blue " : ",red ") + std::to_string(i * 10) + "px " + std::to_string(i * 10 + 10) + "px";
+    const std::vector<std::pair<std::string, std::vector<Dot>>> cases = {
+        {"radial-gradient(red 50%,blue 50%)", {{160, 50, red}, {180, 50, blue}, {100, 80, red}, {100, 90, blue}}}, // through the corners
+        {"radial-gradient(circle closest-side at 30px 40px,red 100%,blue 100%)", {{55, 40, red}, {65, 40, blue}, {30, 65, red}}},
+        {"radial-gradient(circle,red 50%,blue 0)", {{150, 50, red}, {160, 50, blue}}},
+        {"radial-gradient(farthest-side at 25% 50%,red 50%,blue 0)", {{120, 50, red}, {130, 50, blue}, {50, 70, red}, {50, 80, blue}}},
+        {"radial-gradient(20px at right 40px bottom 50%,red 100%,blue 0)", {{145, 50, red}, {135, 50, blue}, {175, 50, red}}},
+        {"radial-gradient(80px 20px at center,red 100%,blue 0)", {{30, 50, red}, {100, 65, red}, {100, 75, blue}}},
+        {"radial-gradient(5em at 0 0,red 100%,blue 0)", {{45, 0, red}, {55, 0, blue}}},
+        {"linear-gradient(to top right,red 50%,blue 50%)", {{120, 65, red}, {120, 55, blue}, {60, 35, red}, {60, 25, blue}}},
+        {"linear-gradient(90deg,#000,25%,#fff)", {{50, 50, Color::rgb(128, 128, 128)}, {100, 50, Color::rgb(180, 180, 180)}}},
+        {"linear-gradient(90deg in oklab,red,blue)", {{100, 50, Color::rgb(140, 83, 162)}}},
+        {"linear-gradient(to right in hsl longer hue,red,blue)", {{100, 50, green}}},
+        {"linear-gradient(90deg,oklch(62.8% .2577 29.23),blue)", {{100, 50, Color::rgb(140, 83, 162)}}}, // newer colors change the space
+        {"linear-gradient(90deg,red calc(50% - 20px),blue 0)", {{75, 50, red}, {85, 50, blue}}},
+        {"linear-gradient(in srgb 90deg,50px red,blue 0)", {{45, 50, red}, {55, 50, blue}}},
+        {"-webkit-linear-gradient(left,red 50%,blue 50%)", {{50, 50, red}, {150, 50, blue}}},
+        {"-webkit-radial-gradient(50px 50px,circle contain,red 100%,blue 0)", {{95, 50, red}, {105, 50, blue}}},
+        {"conic-gradient(from 90deg at 25% 50%,red 25%,blue 0)", {{70, 70, red}, {70, 30, blue}, {30, 70, blue}}},
+        {"conic-gradient(red 90deg,blue 0 .5turn,lime 0)", {{120, 30, red}, {120, 70, blue}, {80, 50, green}}},
+        {many + ")", {{5, 50, red}, {15, 50, blue}, {185, 50, red}, {195, 50, blue}}},
+        {"linear-gradient(red)", {{5, 5, red}, {195, 95, red}}},
+        {"linear-gradient(to nowhere,red,blue)", {{5, 5, green}}},
+        {"linear-gradient(red,10%)", {{5, 5, green}}},
+        {"radial-gradient(circle 10px 20px,red,blue)", {{5, 5, green}}},
+    };
+    std::string html = "<style>div{position:absolute;width:200px;height:100px;font-size:10px;background:#0f0}</style>";
+    for (size_t i = 0; i < cases.size(); ++i)
+        html += "<div style='left:" + std::to_string(i % 4 * 210) + "px;top:" + std::to_string(i / 4 * 110) + "px;background:" + cases[i].first + "'></div>";
+    Page p(html, 850, 700);
+    for (size_t i = 0; i < cases.size(); ++i) {
+        bool ok = true;
+        for (const Dot& d : cases[i].second) ok &= p.is(static_cast<int>(i) % 4 * 210 + d.x, static_cast<int>(i) / 4 * 110 + d.y, d.c.r, d.c.g, d.c.b, 5);
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "gradient: %s\n", cases[i].first.c_str());
+    }
+}
+
 // All shadows of a list, the first on top, and none of them inside the box (CSS Backgrounds 3, 6.1)
 void test_box_shadows() {
     const char* styles[] = {
@@ -2467,6 +2510,7 @@ void run_gfx_tests() {
     test_image_events();
     test_absolute_replaced();
     test_background_layers();
+    test_gradient_syntax();
     test_box_shadows();
     test_svg_page_styles();
     test_svg_image();

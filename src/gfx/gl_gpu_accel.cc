@@ -2472,12 +2472,12 @@ bool GlGpuAccel::draw_sdf_shadow(Rect box, Color color, float blur_radius, float
 
 bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    if (!_impl->ready || r.empty() || params.stop_count <= 0 || params.opacity <= 0.0f) return false;
+    if (!_impl->ready || r.empty() || params.stops.empty() || params.opacity <= 0.0f) return false;
     Impl::AutoScope scope(_impl.get());
     if (!_impl->ensure_grad_program()) return false;
     _impl->flush_batch();
 
-    const int n = std::clamp(params.stop_count, 1, kMaxGpuGradientStops);
+    const int n = std::min(static_cast<int>(params.stops.size()), kMaxGpuGradientStops);
     float colors[kMaxGpuGradientStops * 4]{};
     float pos[kMaxGpuGradientStops]{};
     for (int i = 0; i < n; ++i) {

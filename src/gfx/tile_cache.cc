@@ -232,7 +232,7 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         if (cmd.gradient) {
             const auto& g = *cmd.gradient;
             fnv_mix_u32(h, static_cast<uint32_t>(g.kind) | (g.repeating ? 0x10u : 0u) |
-                           (static_cast<uint32_t>(g.stop_count) << 8));
+                           (static_cast<uint32_t>(g.stops.size()) << 8));
             fnv_mix_float(h, g.x0);
             fnv_mix_float(h, g.y0);
             fnv_mix_float(h, g.x1);
@@ -242,10 +242,9 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
             fnv_mix_float(h, g.radii.br);
             fnv_mix_float(h, g.radii.bl);
             fnv_mix_float(h, g.opacity);
-            const int n = std::clamp(g.stop_count, 0, kMaxGpuGradientStops);
-            for (int i = 0; i < n; ++i) {
-                fnv_mix_color(h, g.stops[i].color);
-                fnv_mix_float(h, g.stops[i].position);
+            for (const GpuGradientStop& s : g.stops) {
+                fnv_mix_color(h, s.color);
+                fnv_mix_float(h, s.position);
             }
         }
         break;

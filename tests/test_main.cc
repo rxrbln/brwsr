@@ -5988,10 +5988,11 @@ void test_agent2_modern_css_layout() {
         CHECK(px(208, 20)[0] > 200 && px(208, 20)[2] < 40);
         CHECK(px(248, 20)[2] > 200 && px(248, 20)[0] < 40);
 
-        // Repeating radial rings: center=(160,100) red, r=18 green, r=31 red
+        // Rings up to the farthest corner, 70.7 px: green begins at 17.7 px, red again at 35.4 px
         CHECK(px(160, 100)[0] > 200 && px(160, 100)[1] < 40);
         CHECK(px(178, 100)[1] > 200 && px(178, 100)[0] < 40);
-        CHECK(px(191, 100)[0] > 200 && px(191, 100)[1] < 40);
+        CHECK(px(192, 100)[1] > 200 && px(192, 100)[0] < 40);
+        CHECK(px(200, 100)[0] > 200 && px(200, 100)[1] < 40);
 
         // clip-path circle: center (50, 170) red, corner (5, 125) white; hit-test matches geometry
         CHECK(px(50, 170)[0] > 220 && px(50, 170)[1] < 20);

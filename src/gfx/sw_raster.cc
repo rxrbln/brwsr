@@ -486,14 +486,13 @@ void draw_shadow_rect(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii
 }
 
 void draw_gradient(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii) {
-    if (!cmd.gradient || cmd.gradient->stop_count <= 0 || r.empty()) return;
+    if (!cmd.gradient || cmd.gradient->stops.empty() || r.empty()) return;
     const uint32_t op = clamp_u8(std::clamp(cmd.opacity, 0.0f, 1.0f) * 255.0f);
     const IClip area = sf.clip().intersect(pixel_bounds(r));
     if (area.empty() || op == 0) return;
     const GpuGradientParams& gp = *cmd.gradient;
-    const int n = std::clamp(gp.stop_count, 1, kMaxGpuGradientStops);
     std::vector<GradientRamp::Stop> stops;
-    for (int i = 0; i < n; ++i) stops.push_back({gp.stops[i].position, gp.stops[i].color});
+    for (const GpuGradientStop& st : gp.stops) stops.push_back({st.position, st.color});
 
     const float inv_scale = 1.0f / std::max(1e-4f, sf.scale);
     const float ldx = gp.x1 - gp.x0, ldy = gp.y1 - gp.y0;

@@ -1564,207 +1564,155 @@ struct ValueContext {
     float font, root_font, vw, vh;
 };
 
-bool parse_gradient(std::string_view s, const ValueContext& cx, CssGradient& out) {
-    std::string low = ascii_lower(s);
-    struct GradSpec { const char* name; CssGradient::Type type; bool repeating; };
-    static constexpr GradSpec kSpecs[] = {
-        {"repeating-linear-gradient(", CssGradient::Type::Linear, true},
-        {"repeating-radial-gradient(", CssGradient::Type::Radial, true},
-        {"repeating-conic-gradient(",  CssGradient::Type::Conic,  true},
-        {"linear-gradient(",           CssGradient::Type::Linear, false},
-        {"radial-gradient(",           CssGradient::Type::Radial, false},
-        {"conic-gradient(",            CssGradient::Type::Conic,  false},
+bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueContext& cx, Length& x, Length& y, int axis = 0);
+std::vector<std::string_view> split_top_level(std::string_view s, char sep);
+bool parse_css_angle(std::string_view s, float& radians) {
+    s = trim_view(s);
+    float v = 0.0f;
+    const size_t u = scan_css_number(s, v);
+    if (u == 0) return false;
+    const std::string_view unit = trim_view(s.substr(u));
+    constexpr float kDegToRad = 0.017453292519943295f;
+    if (ascii_ieq(unit, "deg")) radians = v * kDegToRad;
+    else if (ascii_ieq(unit, "rad")) radians = v;
+    else if (ascii_ieq(unit, "grad")) radians = v * (kDegToRad * 0.9f);
+    else if (ascii_ieq(unit, "turn")) radians = v * (kDegToRad * 360.0f);
+    else if (unit.empty() && v == 0.0f) radians = 0.0f;
+    else return false;
+    return true;
+}
+
+// An argument before the first color of a gradient, with the number of those before. False if it is invalid;
+// `any` tells whether it is one, `in_space` whether it names a color space.
+bool parse_gradient_line(std::string_view arg, bool prefixed, size_t before, const ValueContext& cx, CssGradient& g, bool& any, bool& in_space) {
+    using Type = CssGradient::Type;
+    const SmallTokens<8> toks = split_css_tokens(arg);
+    auto absolute = [&](Length& l) {
+        if (l.unit != Length::Unit::Percent && l.unit != Length::Unit::Calc) l = Length::px(l.resolve(0.0f, cx.font, cx.root_font, cx.vw, cx.vh));
     };
-    size_t best_pos = std::string::npos;
-    const GradSpec* best_spec = nullptr;
-    for (const auto& sp : kSpecs) {
-        size_t p = low.find(sp.name);
-        if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
-            best_pos = p;
-            best_spec = &sp;
-        }
-    }
-    if (!best_spec) return false;
-    size_t open = best_pos + std::string_view(best_spec->name).size() - 1;
-    int d = 0; size_t end = open;
-    for (; end < s.size(); ++end) {
-        if (s[end] == '(') ++d;
-        else if (s[end] == ')') { if (--d == 0) break; }
-    }
-    if (end >= s.size() || end <= open + 1) return false;
-    std::string_view body = s.substr(open + 1, end - open - 1);
-    std::vector<std::string_view> args;
-    size_t a0 = 0; int pd = 0;
-    for (size_t i = 0; i <= body.size(); ++i) {
-        if (i < body.size()) {
-            if (body[i] == '(') ++pd;
-            else if (body[i] == ')') --pd;
-        }
-        if (i == body.size() || (body[i] == ',' && pd == 0)) {
-            args.push_back(trim_view(body.substr(a0, i - a0)));
-            a0 = i + 1;
-        }
-    }
-    if (args[0].empty()) return false;
-
-    auto parse_angle_deg = [](std::string_view tok, float& deg_out) -> bool {
-        tok = trim_view(tok);
-        float v = 0.0f;
-        const size_t u = scan_css_number(tok, v);
-        if (u == 0) return false;
-        std::string_view unit = trim_view(tok.substr(u));
-        if (ascii_ieq(unit, "deg")) { deg_out = v; return true; }
-        if (ascii_ieq(unit, "rad")) { deg_out = v * (180.0f / 3.14159265358979323846f); return true; }
-        if (ascii_ieq(unit, "grad")) { deg_out = v * 0.9f; return true; }
-        if (ascii_ieq(unit, "turn")) { deg_out = v * 360.0f; return true; }
-        if (unit.empty() && v == 0.0f) { deg_out = 0.0f; return true; }
-        return false;
+    auto position = [&](const std::vector<std::string_view>& where) {
+        if (!parse_fill_position(where, cx, g.center_x, g.center_y)) return false;
+        absolute(g.center_x);
+        absolute(g.center_y);
+        return true;
     };
-    auto parse_at_pos = [&](const SmallTokens<8>& toks, size_t at_idx, float& cx, float& cy) {
-        auto one = [](std::string_view t, float& out, int& ax) -> bool {
-            ax = 0;
-            if (ascii_ieq(t, "left")) { out = 0.0f; ax = 1; return true; }
-            if (ascii_ieq(t, "right")) { out = 1.0f; ax = 1; return true; }
-            if (ascii_ieq(t, "top")) { out = 0.0f; ax = 2; return true; }
-            if (ascii_ieq(t, "bottom")) { out = 1.0f; ax = 2; return true; }
-            if (ascii_ieq(t, "center")) { out = 0.5f; ax = 0; return true; }
-            if (!t.empty() && t.back() == '%') {
-                float pct = 50.0f;
-                if (parse_float(t.substr(0, t.size() - 1), pct)) { out = pct * 0.01f; return true; }
-            }
-            return false;
-        };
-        if (at_idx + 1 >= toks.size()) return;
-        float v0 = 0.5f, v1 = 0.5f; int ax0 = 0, ax1 = 0;
-        if (one(toks[at_idx + 1], v0, ax0)) {
-            if (at_idx + 2 < toks.size() && one(toks[at_idx + 2], v1, ax1)) {
-                if (ax0 == 2 || ax1 == 1) { cx = v1; cy = v0; }
-                else { cx = v0; cy = v1; }
-            } else {
-                if (ax0 == 2) cy = v0;
-                else cx = v0;
-            }
-        }
+    if (prefixed && before == 0 && g.type == Type::Radial && position({toks.begin(), toks.end()})) return any = true;
+    auto side = [&](std::string_view t) {
+        if (ascii_ieq(t, "left") && !g.corner_x) g.corner_x = -1;
+        else if (ascii_ieq(t, "right") && !g.corner_x) g.corner_x = 1;
+        else if (ascii_ieq(t, "top") && !g.corner_y) g.corner_y = -1;
+        else if (ascii_ieq(t, "bottom") && !g.corner_y) g.corner_y = 1;
+        else return false;
+        return true;
     };
-
-    CssGradient g;
-    g.type = best_spec->type;
-    g.repeating = best_spec->repeating;
-    g.angle_deg = (g.type == CssGradient::Type::Conic) ? 0.0f : 180.0f;
-    size_t stop_start = 0;
-
-    if (g.type == CssGradient::Type::Linear) {
-        std::string a0l = ascii_lower(args[0]);
-        float deg = 180.0f;
-        if (a0l == "to right") { g.angle_deg = 90.0f; stop_start = 1; }
-        else if (a0l == "to left") { g.angle_deg = 270.0f; stop_start = 1; }
-        else if (a0l == "to top") { g.angle_deg = 0.0f; stop_start = 1; }
-        else if (a0l == "to bottom") { g.angle_deg = 180.0f; stop_start = 1; }
-        else if (a0l == "to bottom right" || a0l == "to right bottom") { g.angle_deg = 135.0f; stop_start = 1; }
-        else if (a0l == "to top right" || a0l == "to right top") { g.angle_deg = 45.0f; stop_start = 1; }
-        else if (a0l == "to bottom left" || a0l == "to left bottom") { g.angle_deg = 225.0f; stop_start = 1; }
-        else if (a0l == "to top left" || a0l == "to left top") { g.angle_deg = 315.0f; stop_start = 1; }
-        else if (parse_angle_deg(a0l, deg)) { g.angle_deg = deg; stop_start = 1; }
-    } else if (g.type == CssGradient::Type::Radial) {
-        std::string a0l = ascii_lower(args[0]);
-        auto toks0 = split_css_tokens(args[0]);
-        Color dummy;
-        if (!toks0.empty() && !parse_color_or_current(toks0[0], cx.color, dummy) &&
-            (a0l.find("circle") != std::string::npos || a0l.find("ellipse") != std::string::npos ||
-             a0l.find("at ") != std::string::npos || a0l.find("closest-") != std::string::npos ||
-             a0l.find("farthest-") != std::string::npos)) {
-            for (size_t ti = 0; ti < toks0.size(); ++ti) {
-                if (ascii_ieq(toks0[ti], "at")) { parse_at_pos(toks0, ti, g.center_x, g.center_y); break; }
-            }
-            stop_start = 1;
-        }
-    } else if (g.type == CssGradient::Type::Conic) {
-        auto toks0 = split_css_tokens(args[0]);
-        Color dummy;
-        if (!toks0.empty() && !parse_color_or_current(toks0[0], cx.color, dummy) &&
-            (ascii_ieq(toks0[0], "from") || ascii_ieq(toks0[0], "at"))) {
-            for (size_t ti = 0; ti < toks0.size(); ++ti) {
-                if (ascii_ieq(toks0[ti], "from") && ti + 1 < toks0.size()) {
-                    float deg = 0.0f;
-                    if (parse_angle_deg(toks0[ti + 1], deg)) g.angle_deg = deg;
-                    ++ti;
-                } else if (ascii_ieq(toks0[ti], "at")) {
-                    parse_at_pos(toks0, ti, g.center_x, g.center_y);
-                    break;
-                }
-            }
-            stop_start = 1;
-        }
-    }
-
-    auto parse_stop_pos = [&](std::string_view ptok, float& out_pos, bool& is_px) -> bool {
-        is_px = false;
-        if (ptok.empty()) return false;
-        if (ptok.back() == '%') {
-            float pct = 0.0f;
-            if (!parse_float(ptok.substr(0, ptok.size() - 1), pct)) return false;
-            out_pos = pct * 0.01f;
-            return true;
-        }
-        if (g.type == CssGradient::Type::Conic) {
-            float deg = 0.0f;
-            if (parse_angle_deg(ptok, deg)) { out_pos = deg / 360.0f; return true; }
-        }
+    auto length = [&](std::string_view t, Length& l) {
+        if (!parse_length(t, l, cx.font, cx.root_font, cx.vw, cx.vh) || l.is_auto() || l.is_intrinsic()) return false;
+        absolute(l);
+        return true;
+    };
+    std::vector<Length> radii;
+    size_t i = 0;
+    for (; i < toks.size(); ++i) {
+        const std::string_view t = toks[i];
+        float rad = 0.0f;
         Length l;
-        if (parse_length(ptok, l, cx.font, cx.root_font, cx.vw, cx.vh) && !l.is_auto() && !l.is_intrinsic()) {
-            out_pos = l.resolve(0.0f, cx.font, cx.root_font, cx.vw, cx.vh);
-            is_px = true;
-            return true;
-        }
-        return false;
-    };
-
-    struct RawStop { Color col; float pos; bool has_pos; bool is_px; };
-    std::vector<RawStop> raw_stops;
-    for (size_t i = stop_start; i < args.size(); ++i) {
-        auto stoks = split_css_tokens(args[i]);
-        if (stoks.empty()) continue;
-        Color sc;
-        if (!parse_color_or_current(stoks[0], cx.color, sc)) continue;
-        if (stoks.size() == 1) {
-            raw_stops.push_back({sc, 0.0f, false, false});
-        } else {
-            bool added = false;
-            for (size_t k = 1; k < stoks.size() && k <= 2; ++k) {
-                float pos = 0.0f; bool is_px = false;
-                if (parse_stop_pos(stoks[k], pos, is_px)) {
-                    raw_stops.push_back({sc, pos, true, is_px});
-                    if (is_px) g.has_px_stops = true;
-                    added = true;
-                }
+        if (ascii_ieq(t, "in") && i + 1 < toks.size() && color_detail::parse_mix_space(toks[i + 1], g.space)) {
+            ++i;
+            in_space = true;
+            if (i + 2 < toks.size() && ascii_ieq(toks[i + 2], "hue")) {
+                if (!color_detail::parse_hue_method(toks[i + 1], g.hue)) return false;
+                i += 2;
             }
-            if (!added) raw_stops.push_back({sc, 0.0f, false, false});
+        } else if (g.type == Type::Linear && ascii_ieq(t, "to") && !prefixed) {
+            if (i + 1 >= toks.size() || !side(toks[++i])) return false;
+            if (i + 1 < toks.size() && side(toks[i + 1])) ++i;
+        } else if (g.type == Type::Linear && prefixed && side(t)) {
+        } else if (g.type == Type::Linear && parse_css_angle(t, rad)) {
+            g.angle_deg = rad * (180.0f / 3.14159265358979323846f);
+            if (prefixed) g.angle_deg = 90.0f - g.angle_deg;
+        } else if (g.type == Type::Conic && ascii_ieq(t, "from") && i + 1 < toks.size() && parse_css_angle(toks[i + 1], rad)) {
+            g.angle_deg = rad * (180.0f / 3.14159265358979323846f);
+            ++i;
+        } else if (g.type != Type::Linear && ascii_ieq(t, "at")) {
+            std::vector<std::string_view> where;
+            for (++i; i < toks.size() && !ascii_ieq(toks[i], "in"); ++i) where.push_back(toks[i]);
+            if (!position(where)) return false;
+            --i;
+        } else if (g.type == Type::Radial && ascii_ieq(t, "circle")) g.circle = true;
+        else if (g.type == Type::Radial && ascii_ieq(t, "ellipse")) g.circle = false;
+        else if (g.type == Type::Radial && (ascii_ieq(t, "closest-side") || (prefixed && ascii_ieq(t, "contain")))) g.extent = CssGradient::Extent::ClosestSide;
+        else if (g.type == Type::Radial && ascii_ieq(t, "farthest-side")) g.extent = CssGradient::Extent::FarthestSide;
+        else if (g.type == Type::Radial && ascii_ieq(t, "closest-corner")) g.extent = CssGradient::Extent::ClosestCorner;
+        else if (g.type == Type::Radial && (ascii_ieq(t, "farthest-corner") || (prefixed && ascii_ieq(t, "cover")))) g.extent = CssGradient::Extent::FarthestCorner;
+        else if (g.type == Type::Radial && radii.size() < 2 && length(t, l)) radii.push_back(l);
+        else break;
+    }
+    any = i > 0;
+    if (i == 0) return true;
+    if (radii.size() == 1) g.circle = true;
+    if (!radii.empty()) { g.rx = radii.front(); g.ry = radii.back(); }
+    if (prefixed) { g.corner_x = static_cast<int8_t>(-g.corner_x); g.corner_y = static_cast<int8_t>(-g.corner_y); } // named by its start
+    if (!g.corner_y && g.corner_x) g.angle_deg = g.corner_x > 0 ? 90.0f : 270.0f;
+    if (!g.corner_x && g.corner_y) g.angle_deg = g.corner_y > 0 ? 180.0f : 0.0f;
+    if (!g.corner_x || !g.corner_y) g.corner_x = g.corner_y = 0;
+    return i == toks.size() && !(radii.size() == 2 && g.circle);
+}
+
+bool parse_gradient(std::string_view s, const ValueContext& cx, CssGradient& out) {
+    using Type = CssGradient::Type;
+    s = trim_view(s);
+    const size_t open = s.find('(');
+    if (open == std::string_view::npos || s.back() != ')') return false;
+    const std::string low = ascii_lower(s.substr(0, open));
+    std::string_view name = low;
+    bool prefixed = false;
+    for (std::string_view pre : {"-webkit-", "-moz-", "-o-"}) if (name.substr(0, pre.size()) == pre) { name.remove_prefix(pre.size()); prefixed = true; }
+    CssGradient g;
+    g.repeating = name.substr(0, 10) == "repeating-";
+    if (g.repeating) name.remove_prefix(10);
+    g.type = name == "linear-gradient" ? Type::Linear : name == "radial-gradient" ? Type::Radial : name == "conic-gradient" ? Type::Conic : Type::None;
+    if (g.type == Type::None) return false;
+    if (g.type == Type::Conic) g.angle_deg = 0.0f;
+
+    const std::vector<std::string_view> args = split_top_level(s.substr(open + 1, s.size() - open - 2), ',');
+    size_t first = 0;
+    bool in_space = false;
+    Color c;
+    // Old gradients have the position and the size of a circle in two arguments
+    while (first < args.size() && first < (prefixed && g.type == Type::Radial ? 2u : 1u)) {
+        const SmallTokens<8> toks = split_css_tokens(args[first]);
+        bool any = false;
+        if (toks.empty()) return false;
+        if (parse_color_or_current(toks[0], cx.color, c)) break;
+        if (!parse_gradient_line(args[first], prefixed, first, cx, g, any, in_space)) return false;
+        if (!any) break;
+        ++first;
+    }
+    bool modern = false; // a color of the newer kinds changes the default space
+    for (size_t i = first; i < args.size(); ++i) {
+        std::vector<Length> at;
+        bool has_color = false;
+        for (std::string_view t : split_css_tokens(args[i])) {
+            Length l;
+            float rad = 0.0f;
+            if (!has_color && parse_color_or_current(t, cx.color, c)) {
+                has_color = true;
+                for (std::string_view fn : {"oklab(", "oklch(", "lab(", "lch(", "color(", "color-mix("}) modern |= ascii_ieq(t.substr(0, fn.size()), fn);
+            } else if (g.type == Type::Conic && parse_css_angle(t, rad)) {
+                at.push_back(Length::pct(rad * (50.0f / 3.14159265358979323846f)));
+            } else if (parse_length(t, l, cx.font, cx.root_font, cx.vw, cx.vh) && !l.is_auto() && !l.is_intrinsic()) {
+                const bool relative = l.unit == Length::Unit::Percent || l.unit == Length::Unit::Calc;
+                at.push_back(relative ? l : Length::px(l.resolve(0.0f, cx.font, cx.root_font, cx.vw, cx.vh)));
+            } else {
+                return false;
+            }
         }
+        if (at.size() > 2 || (!has_color && (at.size() != 1 || g.stops.empty() || g.stops.back().hint || i + 1 == args.size()))) return false;
+        if (at.empty()) at.push_back(Length::auto_len());
+        for (Length& l : at) g.stops.push_back({c, std::move(l), !has_color});
     }
-    if (raw_stops.size() < 2) return false;
-    if (!raw_stops.front().has_pos) { raw_stops.front().pos = 0.0f; raw_stops.front().has_pos = true; }
-    if (!raw_stops.back().has_pos) { raw_stops.back().pos = 1.0f; raw_stops.back().has_pos = true; }
-    // Linearly distribute any unpositioned intermediate stops between nearest positioned neighbors
-    for (size_t i = 0; i < raw_stops.size(); ++i) {
-        if (raw_stops[i].has_pos) continue;
-        size_t j = i + 1;
-        while (j < raw_stops.size() && !raw_stops[j].has_pos) ++j;
-        float p0 = raw_stops[i - 1].pos;
-        float p1 = raw_stops[j].pos;
-        size_t span = j - (i - 1);
-        for (size_t k = i; k < j; ++k) {
-            raw_stops[k].pos = p0 + (p1 - p0) * (static_cast<float>(k - (i - 1)) / static_cast<float>(span));
-            raw_stops[k].is_px = raw_stops[i - 1].is_px && raw_stops[j].is_px;
-            raw_stops[k].has_pos = true;
-        }
-        i = j;
-    }
-    g.stops.reserve(raw_stops.size());
-    g.stop_is_px.reserve(raw_stops.size());
-    for (const auto& rs : raw_stops) {
-        g.stops.emplace_back(rs.pos, rs.col);
-        g.stop_is_px.push_back(rs.is_px ? 1u : 0u);
-    }
+    if (g.stops.empty()) return false;
+    if (modern && !in_space) g.space = color_detail::MixSpace::Oklab;
     out = std::move(g);
     return true;
 }
@@ -1830,7 +1778,7 @@ bool parse_fill_repeat(const std::vector<std::string_view>& toks, std::pair<Fill
 }
 
 // <position> with one to four parts; `axis` 1 or 2 is for the properties of one axis.
-bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueContext& cx, Length& x, Length& y, int axis = 0) {
+bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueContext& cx, Length& x, Length& y, int axis) {
     struct Part { int axis = 0; bool edge = false; Length at; };
     std::vector<Part> parts;
     for (size_t i = 0; i < toks.size(); ++i) {
@@ -3136,20 +3084,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 }
                 return args;
             };
-            auto parse_angle_rad = [](std::string_view s, float& out_rad) -> bool {
-                s = trim_view(s);
-                float v = 0.0f;
-                const size_t u = scan_css_number(s, v);
-                if (u == 0) return false;
-                std::string_view unit = trim_view(s.substr(u));
-                constexpr float kDegToRad = 0.017453292519943295f;
-                if (ascii_ieq(unit, "deg")) { out_rad = v * kDegToRad; return true; }
-                if (ascii_ieq(unit, "rad")) { out_rad = v; return true; }
-                if (ascii_ieq(unit, "grad")) { out_rad = v * (kDegToRad * 0.9f); return true; }
-                if (ascii_ieq(unit, "turn")) { out_rad = v * (kDegToRad * 360.0f); return true; }
-                if (unit.empty() && v == 0.0f) { out_rad = 0.0f; return true; }
-                return false;
-            };
             auto parse_scale_num = [](std::string_view s, float& out_s) -> bool {
                 s = trim_view(s);
                 if (s.empty()) return false;
@@ -3233,7 +3167,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 } else if (fn == "rotate" || fn == "rotatez") {
                     float rad = 0.0f;
-                    if (parse_angle_rad(args[0], rad)) {
+                    if (parse_css_angle(args[0], rad)) {
                         TransformOp op;
                         op.kind = TransformOp::Kind::Rotate;
                         op.v[0] = rad;
@@ -3241,8 +3175,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 } else if (fn == "skew") {
                     float ax = 0.0f, ay = 0.0f;
-                    if (parse_angle_rad(args[0], ax)) {
-                        if (args.size() >= 2) parse_angle_rad(args[1], ay);
+                    if (parse_css_angle(args[0], ax)) {
+                        if (args.size() >= 2) parse_css_angle(args[1], ay);
                         TransformOp op;
                         op.kind = TransformOp::Kind::Skew;
                         op.v[0] = ax; op.v[1] = ay;
@@ -3250,7 +3184,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 } else if (fn == "skewx") {
                     float ax = 0.0f;
-                    if (parse_angle_rad(args[0], ax)) {
+                    if (parse_css_angle(args[0], ax)) {
                         TransformOp op;
                         op.kind = TransformOp::Kind::Skew;
                         op.v[0] = ax; op.v[1] = 0.0f;
@@ -3258,7 +3192,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     }
                 } else if (fn == "skewy") {
                     float ay = 0.0f;
-                    if (parse_angle_rad(args[0], ay)) {
+                    if (parse_css_angle(args[0], ay)) {
                         TransformOp op;
                         op.kind = TransformOp::Kind::Skew;
                         op.v[0] = 0.0f; op.v[1] = ay;
