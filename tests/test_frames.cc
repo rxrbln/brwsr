@@ -970,6 +970,14 @@ void test_frame_reach() {
     CHECK(p.expect(p.in_frame("x", "return ['kept' in [], [].kept === own, typeof secret, document.getElementById('inner').localName, document.querySelector('iframe')].join()"), "true,true,undefined,p,"));
 }
 
+// A frame lists its own frames, not those of the page, also in the runtime of the page
+void test_frame_windows() {
+    Framed p("<iframe id=a srcdoc=\"<iframe name=inner srcdoc='x'></iframe>\"></iframe><iframe id=b name=second></iframe>");
+    CHECK(p.expect(p.eval("var w = a.contentWindow, v = b.contentWindow; [length, w.length, w.frames === w, w[0].length, w.inner === w[0], w[0] === window[0], 0 in w, 1 in w, v.length, 0 in v, v[0], w.parent === window, w[0].parent === w, w[0].top === window].join()"),
+                   "2,1,true,0,true,false,true,false,0,false,,true,true,true"));
+    CHECK(p.expect(p.eval("(() => { let n = 0; const walk = w => { if (++n > 20) return; for (const f of Array.from(w.frames)) walk(f); }; walk(window); return n; })()"), "4"));
+}
+
 void test_frame_window_proxy() {
     Framed p("<iframe name=plain id=plain></iframe>" + Framed::box("x", "name=boxed sandbox=allow-scripts", "<iframe name=kid></iframe><script>var secret = 1</script>") +
              Framed::box("y", "name=other sandbox=allow-scripts", "<script>var second = 1</script>"));
@@ -1408,6 +1416,7 @@ void run_frame_tests() {
     test_runtime_address();
     test_frame_reach();
     test_frame_window_proxy();
+    test_frame_windows();
     test_frame_messages();
     test_frame_drag();
     test_frame_leaves_nothing();

@@ -9398,9 +9398,17 @@ R"JS(
       }
     };
     own._brwsr_own = own;
+    const child = (prop) => _windowChild(_windowNumber(iframe), prop), isIndex = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
+    const replaceable = (name, get, enumerable) => Object.defineProperty(own, name, {
+      get, set(value) { Object.defineProperty(own, name, { value, writable: true, enumerable, configurable: true }); }, enumerable, configurable: true });
+    replaceable('length', () => _windowLength(_windowNumber(iframe)), false);
+    replaceable('parent', () => _windowOf(_windowParent(_windowNumber(iframe))), true);
+    replaceable('top', () => _windowNumber(iframe) === undefined ? null : _windowOf(0), true);
     const iwinProxy = new Proxy(own, {
       get(target, prop) {
         if (prop in target) return target[prop];
+        if (isIndex(prop)) return _windowOf(child(+prop)) || undefined;
+        if (typeof prop === 'string' && !(prop in G)) return _windowOf(child(prop)) || undefined;
         const v = G[prop];
         if (typeof v === 'function' && !(v.prototype && Object.keys(v.prototype).length >= 0 && /^[A-Z]/.test(String(prop)))) {
           if (prop === 'setTimeout' || prop === 'clearTimeout' || prop === 'setInterval' || prop === 'clearInterval' ||
@@ -9416,7 +9424,8 @@ R"JS(
         return true;
       },
       has(target, prop) {
-        return (prop in target) || (prop in G);
+        if (prop in target) return true;
+        return isIndex(prop) ? child(+prop) !== undefined : (prop in G);
       }
     });
     own.window = iwinProxy;
