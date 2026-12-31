@@ -218,7 +218,7 @@ public:
             menu = {};
             if (ev.button == 0 && row >= 0 && row < item_count && enabled(row)) {
                 InputEvent shortcut{};
-                shortcut.ctrl = true;
+                shortcut.set_primary(true);
                 shortcut.key = items[row].key;
                 handle_key(shortcut);
                 return shortcut.key == KeyCode::CharX || shortcut.key == KeyCode::CharV

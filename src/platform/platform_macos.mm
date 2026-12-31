@@ -534,8 +534,8 @@ void PlatformWindow::set_cursor(std::string_view name) {
 }
 
 void PlatformWindow::set_fullscreen(bool fullscreen) {
-    if (!_impl->window || fullscreen == _impl->fullscreen) return;
-    [_impl->window toggleFullScreen:nil]; // the delegate records the state once the animation is done
+    if (_impl->window && fullscreen != _impl->fullscreen) [_impl->window toggleFullScreen:nil];
+    _impl->fullscreen = fullscreen; // the delegate confirms it once the animation is done
 }
 
 bool PlatformWindow::is_fullscreen() const { return _impl->fullscreen; }
