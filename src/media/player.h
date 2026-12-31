@@ -12,6 +12,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace media {
@@ -19,6 +20,9 @@ class MediaPipeline;
 }
 
 namespace brwsr {
+
+class HttpClient;
+struct Url;
 
 class MediaElementPlayer {
 public:
@@ -28,6 +32,18 @@ public:
     bool load_bytes(const uint8_t* data, size_t len, Node* target_node);
     bool append_bytes(const uint8_t* data, size_t len, Node* target_node, std::string_view mime_hint = {});
     void clear();
+
+    // Starts a non-blocking incremental HTTP stream for live/unbounded audio (Icecast/Shoutcast MP3/AAC/Ogg).
+    // Spawns a background reader (on host) using HttpClient::fetch_stream() that feeds decoded PCM frames
+    // continuously into _audio_pcm while keeping raw & PCM buffers strictly bounded (never growing unboundedly!).
+    // Also exposes a synchronous chunk-push API `push_live_chunk(const uint8_t* data, size_t len, std::string_view mime)`
+    // so both live HTTP streaming and freestanding `krnl` / deterministic unit tests work cleanly!
+    bool start_live_stream(const HttpClient& http_template, const Url& url, Node* target_node,
+                           std::string_view mime_hint = {});
+    void stop_live_stream();
+    bool is_live_stream() const;
+    bool push_live_chunk(const uint8_t* data, size_t len, std::string_view mime_hint = {});
+    size_t live_input_buffered_bytes() const;
 
     bool play();
     void pause();
@@ -60,6 +76,7 @@ public:
 private:
     struct AsyncAudioState;
     struct AsyncVideoState;
+    struct LiveStreamState;
 
     bool decode_loaded(Node* target_node);
     bool decode_video_initial(const std::vector<uint8_t>& buf, size_t max_video_frames, int64_t max_video_ms);
@@ -84,6 +101,8 @@ private:
     void wait_audio_worker();
     void reset_audio_stream(double seek_sec);
     void discard_consumed_audio();
+    void harvest_live_stream();
+    void append_live_pcm_bounded(const float* samples, size_t sample_count);
 
     struct DecodedVideo {
         double pts_sec = 0.0;
@@ -127,6 +146,12 @@ private:
     bool                      _video_eof = false;
     bool                      _video_buf_dirty = false;
     std::shared_ptr<AsyncVideoState> _video_async;
+
+    // Live incremental HTTP audio streaming state (strictly bounded input & PCM buffers)
+    std::shared_ptr<LiveStreamState> _live;
+    bool                      _live_mode = false;
+    bool                      _live_eof = false;
+    double                    _live_frame_frac = 0.0;
 };
 
 } // namespace brwsr
