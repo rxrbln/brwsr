@@ -1918,6 +1918,71 @@ void test_blank_navigation_owner() {
     for (const char* line : {"before false false", "by page true own=1", "navigated", "by other false"}) CHECK(line_in(got, line));
 }
 
+// fetch() and XMLHttpRequest of a page on 127.0.0.1 to a server on localhost
+void test_page_fetch() {
+    TestServer other(cors_site);
+    const std::string o = other.url("", "localhost");
+    std::string script = R"JS(<script>
+const O = 'OTHER';
+const show = (n, p) => p.then(async r => console.log(n + '=' + [r.type, r.status, r.ok, r.redirected, await r.text(),
+    r.headers.get('x-shown'), r.headers.get('x-secret')].join()), e => console.log(n + '!' + e.name));
+const xhr = (n, u, cred) => new Promise(done => {
+  const x = new XMLHttpRequest(); x.open('GET', u); x.withCredentials = !!cred;
+  x.onloadend = () => { console.log(n + '=' + x.status + ',' + x.responseText + ',' + x.getResponseHeader('x-secret')); done(); };
+  x.send();
+});
+(async () => {
+  await show('own', fetch('/none'));
+  await show('open', fetch(O + '/open'));
+  await show('denied', fetch(O + '/none'));
+  await show('fixed', fetch(O + '/fixed'));
+  await show('nocors', fetch(O + '/none', {mode: 'no-cors'}));
+  await show('same', fetch(O + '/open', {mode: 'same-origin'}));
+  await show('wild', fetch(O + '/open', {credentials: 'include'}));
+  await show('cred', fetch(O + '/mine', {credentials: 'include'}));
+  await show('put', fetch(O + '/mine', {method: 'PUT', body: 'x', headers: {'X-A': '1'}}));
+  await show('noput', fetch(O + '/noPreflight', {method: 'DELETE', headers: {'X-B': '1'}}));
+  await show('to', fetch('/to?n=' + O + '/open'));
+  await show('tonone', fetch('/to?n=' + O + '/none'));
+  await show('toerr', fetch('/to?n=/none', {redirect: 'error'}));
+  await show('toman', fetch('/to?n=/none', {redirect: 'manual'}));
+  const q = new Request(O + '/mine', {method: 'PUT', body: 'kept', credentials: 'include', redirect: 'error', mode: 'cors'});
+  for (const c of [q.clone(), new Request(q)])
+    { console.log('req=' + [c.method, c.credentials, c.redirect, c.mode].join()); await fetch(c); }
+  await show('patch', fetch('/none', {method: 'patch'}));
+  try { new Request('/', {mode: 'navigate'}); } catch (e) { console.log('navigate!' + e.name); }
+  await show('clone', fetch(O + '/open').then(r => r.clone()));
+  await xhr('xown', '/none'); await xhr('xopen', O + '/open'); await xhr('xdenied', O + '/none');
+  await xhr('xwild', O + '/open', true); await xhr('xcred', O + '/mine', true);
+  console.log('finished');
+})();
+</script>)JS";
+    script.replace(script.find("OTHER"), 5, o);
+    TestServer page([&](const std::string& req) {
+        return req.compare(0, 10, "GET /page ") == 0 ? html(script) : cors_site(req);
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* want : {"own=basic,200,true,false,none,1,s", "open=cors,200,true,false,open,1,", "denied!TypeError",
+                             "fixed!TypeError", "nocors=opaque,0,false,false,,,", "same!TypeError", "wild!TypeError",
+                             "cred=cors,200,true,false,mine,1,", "put=cors,200,true,false,mine,1,", "noput!TypeError",
+                             "to=cors,200,true,true,open,1,", "tonone!TypeError", "toerr!TypeError",
+                             "toman=opaqueredirect,0,false,false,,,", "req=PUT,include,error,cors", "navigate!TypeError",
+                             "clone=cors,200,true,false,open,1,", "xown=200,none,s", "xopen=200,open,null", "xdenied=0,,null",
+                             "xwild=0,,null", "xcred=200,mine,null", "finished"})
+        CHECK(line_in(got, want));
+    const std::string self = Url::parse(page.url("/")).origin();
+    CHECK(header_of(other.last("GET /open"), "Origin") == self);
+    const auto puts = other.requests("PUT /mine");
+    CHECK(puts.size() == 3 && header_of(puts[0], "x-a") == "1" && header_of(puts[0], "Cookie") == "(none)");
+    for (size_t i = 1; i < puts.size(); ++i)
+        CHECK(header_of(puts[i], "Cookie") == "(none)" && has(puts[i], "\r\n\r\nkept"));
+    CHECK(has(page.last("patch "), "patch /none HTTP/1.1"));
+    CHECK(other.requests("DELETE ").empty() && other.requests("OPTIONS /noPreflight").size() == 1);
+}
+
 // The document that is still loaded counts, not the attributes that the page changes around it
 void test_frame_keeps_origin() {
     std::string other_url;
@@ -2180,6 +2245,7 @@ void run_net_tests() {
     test_page_navigations();
     test_frame_navigation_targets();
     test_blank_navigation_owner();
+    test_page_fetch();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
     std::fflush(stdout);
 }

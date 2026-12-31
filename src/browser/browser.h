@@ -440,6 +440,9 @@ private:
         return page_request(url, dest, mode, _current_url);
     }
     static RequestPolicy navigation_policy(const Url& client);
+    // fetch() and XHR of a script; fetch_for_page() in between checks the policy
+    bool prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpRequest& out) const;
+    static bool convert_page_response(HttpResponse&& res, JsHttpResponse& out);
     uint32_t node_document_id(const Node& n) const;
     void set_pending_nav_client(uint32_t document_id);
     // A link or form that navigates a frame: replaces the src of the element until that is set again

@@ -22,6 +22,11 @@ struct JsHttpRequest {
     std::string url;
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
+    std::string mode = "cors";               // "no-cors", "same-origin"
+    std::string credentials = "same-origin"; // "omit", "include"
+    std::string redirect = "follow";         // "error", "manual"
+    std::string destination;                 // "script": loaded by the engine itself, not visible to scripts
+    std::string nonce;                       // of the script element, for CSP
     uint32_t client_document = 0; // root node id of the frame document that asks, 0 = the page
 };
 
@@ -31,6 +36,8 @@ struct JsHttpResponse {
     std::string final_url;
     std::string body;
     std::vector<std::pair<std::string, std::string>> headers;
+    std::string type = "basic"; // "cors", "opaque", "opaqueredirect"
+    bool redirected = false;
 };
 
 struct DomPointerEvent {

@@ -3395,8 +3395,8 @@ struct HttpClient::FetchState {
         origin = policy.origin.empty() || policy.origin.starts_with("http") ? policy.origin : "null";
         hop.url = req.url;
         if (!req.method.empty()) hop.method = req.method;
-        for (char& c : hop.method)
-            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+        for (const char* m : {"DELETE", "GET", "HEAD", "OPTIONS", "POST", "PUT"}) // other methods are case-sensitive
+            if (ascii_ieq(hop.method, m)) hop.method = m;
         hop.body = req.body;
         hop.xhr = req.xhr;
         hop.priority = req.priority;

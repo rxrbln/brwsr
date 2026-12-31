@@ -883,6 +883,44 @@ Browser::FetchedMap Browser::fetch_resources(const std::vector<HttpRequest>& req
     return out;
 }
 
+bool Browser::prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpRequest& out) const {
+    const Url& client = client_url(req.client_document);
+    RequestMode mode = RequestMode::Cors;
+    if (req.mode == "no-cors") mode = RequestMode::NoCors;
+    else if (req.mode == "same-origin") mode = RequestMode::SameOrigin;
+    else if (req.mode != "cors") return false;
+    out = page_request(u, RequestDestination::Empty, mode, client);
+    if (req.credentials == "include") out.policy.credentials = CredentialsMode::Include;
+    else if (req.credentials == "same-origin") out.policy.credentials = CredentialsMode::SameOrigin;
+    else if (req.credentials == "omit") out.policy.credentials = CredentialsMode::Omit;
+    else return false;
+    if (req.redirect == "error") out.policy.redirect = RedirectMode::Error;
+    else if (req.redirect == "manual") out.policy.redirect = RedirectMode::Manual;
+    else if (req.redirect != "follow") return false;
+
+    out.method = req.method;
+    out.headers.reserve(req.headers.size());
+    for (const auto& kv : req.headers) {
+        if (!trim_view(kv.first).empty()) out.headers.push_back(kv);
+    }
+    out.body = req.body;
+    out.xhr = true;
+    return true;
+}
+
+bool Browser::convert_page_response(HttpResponse&& res, JsHttpResponse& out) {
+    if (!res.error.empty()) return false; // network error, also for an incomplete body
+    static constexpr const char* kTypes[] = {"basic", "cors", "opaque", "opaqueredirect"};
+    out.type = kTypes[static_cast<size_t>(res.type)];
+    out.redirected = res.redirected;
+    out.status = res.status;
+    out.status_text = (res.status >= 200 && res.status < 300) ? "OK" : "";
+    out.final_url = res.final_url.valid ? res.final_url.str() : std::string();
+    out.body = res.body_text();
+    out.headers.assign(res.headers.begin(), res.headers.end());
+    return true;
+}
+
 bool Browser::navigate(std::string_view url_str, bool push_history, const RequestPolicy& policy) {
     std::string trimmed = trim(url_str);
     if (trimmed.empty()) return false;
@@ -1162,9 +1200,17 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         Url u = Url::resolve(this->base_url(), trim_view(req.url));
         upgrade_if_csp(u);
         if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || !is_pna_allowed(client, u) || is_tracker_host(u.host)) return false;
-        if (_csp.active() && !_csp.allows("connect-src", u.str(), _current_url.origin())) {
-            log_console(std::string("[security] Blocked fetch/XHR by CSP connect-src: ") + u.str());
+        const bool script = req.destination == "script"; // <script src> loaded by the engine, never visible to scripts
+        if (_csp.active() && !(script ? _csp.allows("script-src-elem", u.str(), _current_url.origin(), req.nonce, false)
+                                      : _csp.allows("connect-src", u.str(), _current_url.origin()))) {
+            log_console(std::string("[security] Blocked ") + (script ? "script by CSP script-src: " : "fetch/XHR by CSP connect-src: ") + u.str());
             return false;
+        }
+        if (script) {
+            auto res = _http.fetch_shared(page_request(u, RequestDestination::Script, RequestMode::NoCors, client));
+            if (!res->ok()) return false;
+            HttpResponse copy = *res;
+            return convert_page_response(std::move(copy), out_res);
         }
         // When JS (e.g. Vite's modulepreload polyfill) sequentially fetches dynamically inserted
         // <link rel="modulepreload"> dependencies, fan out sibling unprefetched modulepreload
@@ -1204,14 +1250,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 }
             }
         }
-        HttpRequest hreq = page_request(u, RequestDestination::Empty, RequestMode::Cors, client);
-        hreq.method = req.method;
-        hreq.headers.reserve(req.headers.size());
-        for (const auto& kv : req.headers) {
-            if (!trim_view(kv.first).empty()) hreq.headers.push_back(kv);
-        }
-        hreq.body = req.body;
-        hreq.xhr = true;
+        HttpRequest hreq;
+        if (!prepare_page_fetch(req, u, hreq)) return false;
         HttpResponse res = _http.fetch_for_page(hreq);
         if (std::getenv("BRWSR_TRACE")) {
             auto ceit = res.headers.find("content-encoding");
@@ -1221,14 +1261,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                          req.method.c_str(), u.str().c_str(), res.status, res.body.size(),
                          ce.c_str(), res.error.c_str());
         }
-        if (!res.error.empty()) return false; // network error, also for an incomplete body
-        out_res.status = res.status;
-        out_res.status_text = (res.status >= 200 && res.status < 300) ? "OK" : "";
-        out_res.final_url = res.final_url.valid ? res.final_url.str() : u.str();
-        out_res.body = res.body_text();
-        out_res.headers.clear();
-        for (const auto& kv : res.headers) out_res.headers.emplace_back(kv.first, kv.second);
-        return true;
+        return convert_page_response(std::move(res), out_res);
     });
     _js.set_document_url_handler([this](uint32_t id) {
         const Url& u = client_url(id);

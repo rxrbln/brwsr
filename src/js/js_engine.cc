@@ -7340,7 +7340,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       } else if (typeof _H.__brwsr_fetch === 'function') {
         let resolved = u;
         try { resolved = new URL(u, G.location.href).href; } catch (_) {}
-        const r = _H.__brwsr_fetch('GET', resolved, [], '');
+        const r = _H.__brwsr_fetch('GET', resolved, [], '', { mode: 'same-origin' });
         if (r && r.status >= 200 && r.status < 300) src = r.body || '';
       }
       if (src && typeof _H.__brwsr_worker_create === 'function') {
@@ -9318,7 +9318,8 @@ R"JS(
       G.queueMicrotask(() => {
         if (this._closed) return;
         if (typeof _H.__brwsr_fetch === 'function' && typeof _H.__brwsr_parse_sse === 'function') {
-          const r = _H.__brwsr_fetch('GET', this.url, [['Accept', 'text/event-stream']], '');
+          const r = _H.__brwsr_fetch('GET', this.url, [['Accept', 'text/event-stream']], '',
+                                   { credentials: this.withCredentials ? 'include' : 'same-origin' });
           if (this._closed) return;
           if (r && r.status >= 200 && r.status < 300) {
             this.readyState = 1; // OPEN
@@ -10049,19 +10050,30 @@ R"JS(
     entries() { return this._e[Symbol.iterator](); }
     [Symbol.iterator]() { return this._e[Symbol.iterator](); }
   }
+  // Fetch Standard: only these methods are matched without regard to case
+  const _normalizeMethod = (m) => /^(?:DELETE|GET|HEAD|OPTIONS|POST|PUT)$/i.test(m) ? m.toUpperCase() : m;
+  const _requestEnums = {
+    mode: ['cors', 'no-cors', 'same-origin'], credentials: ['omit', 'same-origin', 'include'],
+    redirect: ['follow', 'error', 'manual']
+  };
   class Request {
     constructor(input, init) {
       const o = init || {};
-      this._url = (input instanceof Request) ? input.url : String(input || '');
-      this._method = String(o.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
-      this._headers = new Headers(o.headers || (input instanceof Request ? input.headers : undefined));
-      this._body = o.body !== undefined ? o.body : null;
-      this._mode = o.mode || 'cors';
-      this._credentials = o.credentials || 'same-origin';
-      this._cache = o.cache || 'default';
-      this._redirect = o.redirect || 'follow';
-      this._referrer = o.referrer || 'about:client';
-      this._signal = o.signal || null;
+      const base = (input instanceof Request) ? input : null;
+      const pick = (k, d) => o[k] !== undefined ? o[k] : (base ? base['_' + k] : d);
+      this._url = base ? base.url : String(input || '');
+      this._method = _normalizeMethod(String(o.method || (base ? base.method : 'GET')));
+      this._headers = new Headers(o.headers || (base ? base.headers : undefined));
+      this._body = pick('body', null);
+      this._mode = String(pick('mode', 'cors'));
+      this._credentials = String(pick('credentials', 'same-origin'));
+      this._cache = pick('cache', 'default');
+      this._redirect = String(pick('redirect', 'follow'));
+      this._referrer = pick('referrer', 'about:client');
+      this._signal = pick('signal', null);
+      for (const k in _requestEnums) {
+        if (!_requestEnums[k].includes(this['_' + k])) throw new TypeError("Invalid Request " + k + ": " + this['_' + k]);
+      }
     }
     get url() { return this._url; }
     get method() { return this._method; }
@@ -10073,7 +10085,7 @@ R"JS(
     get redirect() { return this._redirect; }
     get referrer() { return this._referrer; }
     get signal() { return this._signal; }
-    clone() { return new Request(this.url, this); }
+    clone() { return new Request(this); }
   }
   // WHATWG Streams lazy-loaded on first access via kLazyStreams
 
@@ -10184,12 +10196,16 @@ R"JS(
       return Promise.resolve(getBlob());
     }
     clone() {
+      let r;
       if (this._hasAsyncStream && this._bodyStream && typeof this._bodyStream.tee === 'function') {
         const [b1, b2] = this._bodyStream.tee();
         this._bodyStream = b1;
-        return new Response(b2, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
+        r = new Response(b2, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url });
+      } else {
+        r = new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, _ab: this._ab });
       }
-      return new Response(this._body, { status: this.status, statusText: this.statusText, headers: this.headers, url: this.url, _ab: this._ab });
+      r.type = this.type; r.redirected = this.redirected;
+      return r;
     }
   }
   Response.json = function(data, init) {
@@ -10275,7 +10291,8 @@ R"JS(
   }
 
   G.fetch = function(input, init) {
-    const req = (input instanceof Request) ? (init ? new Request(input, init) : input) : new Request(input, init);
+    let req;
+    try { req = (input instanceof Request && !init) ? input : new Request(input, init); } catch (e) { return Promise.reject(e); }
     if (req.signal && req.signal.aborted) {
       return Promise.reject(req.signal.reason || new G.DOMException('The operation was aborted.', 'AbortError'));
     }
@@ -10309,15 +10326,17 @@ R"JS(
       const hdrs = [];
       req.headers.forEach((v, k) => hdrs.push([k, v]));
       const bodyStr = _serializeBody(req.body, hdrs);
-      const r = _H.__brwsr_fetch(req.method, url, hdrs, bodyStr);
+      const r = _H.__brwsr_fetch(req.method, url, hdrs, bodyStr, { mode: req.mode, credentials: req.credentials, redirect: req.redirect });
       if (r) {
-        return Promise.resolve(new Response(r.body, {
+        const resp = new Response(r.body, {
           status: r.status,
           statusText: r.statusText,
           headers: r.headers,
-          url: r.url || url,
+          url: r.type === 'opaque' ? '' : (r.url || url),
           _ab: r.bodyBuffer || null
-        }));
+        });
+        resp.type = r.type; resp.redirected = r.redirected;
+        return Promise.resolve(resp);
       }
       return Promise.reject(new TypeError('Failed to fetch'));
     }
@@ -10371,7 +10390,7 @@ R"JS(
       if (typeof h === 'function') h.call(this, ev);
     }
     open(method, url, asyncFlag) {
-      this._method = String(method || 'GET').toUpperCase();
+      this._method = _normalizeMethod(String(method || 'GET'));
       this._url = String(url || '');
       this._async = (asyncFlag === undefined) ? true : Boolean(asyncFlag);
       this._aborted = false;
@@ -10407,7 +10426,7 @@ R"JS(
         } else if (/^data:/i.test(url)) {
           r = _decodeDataUrl(url);
         } else if (typeof _H.__brwsr_fetch === 'function') {
-          r = _H.__brwsr_fetch(this._method, url, hdrs, bodyStr);
+          r = _H.__brwsr_fetch(this._method, url, hdrs, bodyStr, { credentials: this._withCredentials ? 'include' : 'same-origin' });
         } else {
           return;
         }
@@ -13274,7 +13293,7 @@ constexpr const char* kLazyServiceWorker = R"JS(
     }
     update() {
       if (typeof _H.__brwsr_fetch === 'function' && this._scriptURL) {
-        const r = _H.__brwsr_fetch('GET', this._scriptURL, [], '');
+        const r = _H.__brwsr_fetch('GET', this._scriptURL, [], '', { mode: 'same-origin' });
         if (r && r.status >= 400) {
           return Promise.reject(new TypeError('Failed to update ServiceWorker: HTTP ' + r.status));
         }
@@ -13344,7 +13363,7 @@ constexpr const char* kLazyServiceWorker = R"JS(
       }
       let scriptBody = '';
       if (typeof _H.__brwsr_fetch === 'function') {
-        const r = _H.__brwsr_fetch('GET', resolvedScript, [], '');
+        const r = _H.__brwsr_fetch('GET', resolvedScript, [], '', { mode: 'same-origin' });
         if (r && r.status >= 400) {
           return Promise.reject(new TypeError('Failed to register a ServiceWorker for scope "' + scope + '": HTTP ' + r.status));
         }
@@ -19986,7 +20005,15 @@ void init_dom_bindings(DomBridge* b) {
         req.method = r->toString(a[0]);
         req.url = r->toString(a[1]);
         req.client_document = context_document_id(r, br);
-        std::string fail_key = std::to_string(req.client_document) + " " + req.method + " " + req.url;
+        if (argc >= 5 && isTag(a[4], TAG_OBJ)) {
+            for (auto [name, field] : {std::pair<const char*, std::string*>{"mode", &req.mode},
+                                       {"credentials", &req.credentials}, {"redirect", &req.redirect}}) {
+                JSVal v = r->getProp(a[4], r->internProp(name));
+                if (isTag(v, TAG_STR)) *field = r->toString(v);
+            }
+        }
+        std::string fail_key = std::to_string(req.client_document) + " " + req.mode + " " + req.credentials + " " +
+                               req.redirect + " " + req.method + " " + req.url;
         double now_ms = vmNowMs();
         if (auto fit = br->fetch_failures.find(fail_key); fit != br->fetch_failures.end()) {
             if (fit->second.count >= 4 && (now_ms - fit->second.last_ms) < 5000.0) {
@@ -20045,6 +20072,8 @@ void init_dom_bindings(DomBridge* b) {
         r->setObjProp(obj, r->internProp("status"), fromNum(static_cast<double>(res.status)));
         r->setObjProp(obj, r->internProp("statusText"), fromPtr(TAG_STR, r->newString(res.status_text)));
         r->setObjProp(obj, r->internProp("url"), fromPtr(TAG_STR, r->newString(res.final_url)));
+        r->setObjProp(obj, r->internProp("type"), fromPtr(TAG_STR, r->newString(res.type)));
+        r->setObjProp(obj, r->internProp("redirected"), res.redirected ? JS_TRUE : JS_FALSE);
         r->setObjProp(obj, r->internProp("body"), fromPtr(TAG_STR, r->newString(res.body)));
         r->setObjProp(obj, r->internProp("bodyBuffer"),
                       make_array_buffer(r, reinterpret_cast<const uint8_t*>(res.body.data()), res.body.size()));
@@ -20476,6 +20505,9 @@ void init_dom_bindings(DomBridge* b) {
                     if (su.valid) {
                         JsHttpRequest hreq;
                         hreq.url = su.str();
+                        hreq.mode = "no-cors";
+                        hreq.destination = "script";
+                        hreq.nonce = sc->attr("nonce");
                         hreq.client_document = responsible_document_id(br, written->root->id);
                         JsHttpResponse hres;
                         const double t_io0 = vmNowMs();
