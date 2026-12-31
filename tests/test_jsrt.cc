@@ -1122,6 +1122,29 @@ std::string random_numbers_of_new_process() {
     return out;
 }
 
+// Compiled code sees what the browser and scripts write to global variables
+void test_globals_in_compiled_code() {
+    Page p("<p>x</p>");
+    p.js.sync_visual_viewport(0, 0, 3, 7, 1280, 900, 1);
+    CHECK(p.expect("function at() { return scrollX + ',' + scrollY + ',' + pageXOffset + ',' + pageYOffset; } function sum(n) { let s = 0; for (let i = 0; i < n; i++) s += scrollY; return s; }"
+                   "function add(a) { return a + scrollY; } let r; for (let i = 0; i < 30000; i++) { r = at() + ' ' + add(1); } [r, sum(200000)].join()", "3,7,3,7 8,1400000"));
+    for (int y : {40, 90}) {
+        p.js.sync_visual_viewport(0, 0, static_cast<float>(y / 10), static_cast<float>(y), 1280, 900, 1);
+        const std::string x = std::to_string(y / 10), ys = std::to_string(y);
+        CHECK(p.expect("[at(), add(1), sum(10)].join()", (x + "," + ys + "," + x + "," + ys + "," + std::to_string(y + 1) + "," + std::to_string(y * 10)).c_str()));
+    }
+    // A value, then a getter, then a value again with defineProperty()
+    CHECK(p.expect("window.speed = 5; function get() { return speed + 1; } for (let i = 0; i < 30000; i++) get(); const seen = [get()];"
+                   "Object.defineProperty(window, 'speed', { value: 6, configurable: true, writable: true }); seen.push(get());"
+                   "Object.defineProperty(window, 'speed', { configurable: true, get: () => 7 }); seen.push(get());"
+                   "Object.defineProperty(window, 'speed', { value: 8, configurable: true, writable: true }); seen.push(get()); window.speed = 9; seen.push(get());"
+                   "delete window.speed; try { get(); } catch (e) { seen.push(e.name); } seen.join()", "6,7,8,9,10,ReferenceError"));
+    // window.event during an event, in code that was compiled with another value
+    CHECK(p.expect("window.event = { type: 'mine' }; function kind() { return event ? event.type : 'none'; } for (let i = 0; i < 30000; i++) kind(); const kinds = [kind()];"
+                   "const t = document.createElement('i'); t.addEventListener('ping', () => kinds.push(kind())); t.dispatchEvent(new Event('ping')); kinds.push(kind()); t.dispatchEvent(new Event('ping'));"
+                   "kinds.join()", "mine,ping,mine,ping"));
+}
+
 void test_random_differs_between_starts() {
     const std::string first = random_numbers_of_new_process(), second = random_numbers_of_new_process();
     CHECK(first.starts_with("0.") && second.starts_with("0."));
@@ -1137,6 +1160,7 @@ int print_random_numbers() {
 
 void run_jsrt_tests() {
     test_random_differs_between_starts();
+    test_globals_in_compiled_code();
     if (!brwsr::JsEngine().available()) return;
     test_event_dispatch();
     test_dom_writes();

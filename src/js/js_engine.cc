@@ -3622,11 +3622,11 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     JSVal roots[5] = { ev_val, JS_NULL, rt->globals[gid_event], prev_iframe_own, JS_NULL };
     GcFrame gf_ev{rt->gcTop, roots, 5};
     rt->gcTop = &gf_ev;
-    rt->globals[gid_event] = ev_val;
+    storeGlobalSlot(rt, gid_event, ev_val);
     const JSVal prev_context = rt->alsContext;
     auto pop_gf = [&]() {
         rt->alsContext = prev_context;
-        rt->globals[gid_event] = roots[2];
+        storeGlobalSlot(rt, gid_event, roots[2]);
         set_hook_pid(b, rt, pid_active_iframe_own, roots[3]);
         rt->gcTop = gf_ev.prev;
     };
@@ -16520,8 +16520,7 @@ JSVal brwsr_global_set(JSRuntime* rt, JSVal th, const JSVal* a, u32 n) {
                 return JS_FALSE;
             set_target_own_raw(rt, tObj, pid, a[2]);
             u32 gid = rt->internGlobal(k);
-            rt->globals[gid] = a[2];
-            rt->globalConst[gid] = 2;
+            storeGlobalSlot(rt, gid, a[2]);
             return JS_TRUE;
         }
     }
@@ -16660,17 +16659,12 @@ JSVal brwsr_global_get_own_prop_desc(JSRuntime* rt, JSVal th, const JSVal* a, u3
     // descriptor (e.g. { enumerable: false }) to an existing accessor never invokes its getter.
     bool now_acc = has_target_accessor(rt, tObj, pid);
     if (now_acc) {
-        rt->globals[gid] = JS_TDZ;
-        rt->globalConst[gid] = 2;
+        clearGlobalSlot(rt, gid);
         if (gid < rt->globalNonConfig.size()) rt->globalNonConfig[gid] = cfg ? 0 : 1;
-        if (!rt->isGlobalDeleted(gid)) {
-            rt->noteGlobalDeleted(gid);
-        }
     } else {
         JSVal cur_val = JS_UNDEF;
         if (tObj) rt->objGetOwn(tObj, pid, cur_val);
-        rt->globals[gid] = cur_val;
-        rt->globalConst[gid] = 2;
+        storeGlobalSlot(rt, gid, cur_val);
         if (gid < rt->globalIsConst.size()) rt->globalIsConst[gid] = wr ? 0 : 1;
         if (gid < rt->globalNonConfig.size()) rt->globalNonConfig[gid] = cfg ? 0 : 1;
     }
@@ -25757,10 +25751,10 @@ void sync_viewport(JSRuntime& rt, float offset_x, float offset_y, float page_x, 
     rt.setObjProp(o, rt.internProp("width"), fromNum(width));
     rt.setObjProp(o, rt.internProp("height"), fromNum(height));
     rt.setObjProp(o, rt.internProp("scale"), fromNum(scale));
-    rt.globals[rt.internGlobal("scrollX")] = fromNum(page_x);
-    rt.globals[rt.internGlobal("scrollY")] = fromNum(page_y);
-    rt.globals[rt.internGlobal("pageXOffset")] = fromNum(page_x);
-    rt.globals[rt.internGlobal("pageYOffset")] = fromNum(page_y);
+    storeGlobalSlot(&rt, rt.internGlobal("scrollX"), fromNum(page_x));
+    storeGlobalSlot(&rt, rt.internGlobal("scrollY"), fromNum(page_y));
+    storeGlobalSlot(&rt, rt.internGlobal("pageXOffset"), fromNum(page_x));
+    storeGlobalSlot(&rt, rt.internGlobal("pageYOffset"), fromNum(page_y));
     auto fire_vv = [&](const char* type) {
         JSVal fn = rt.getObjProp(o, rt.internProp("dispatchEvent"));
         if (!isTag(fn, TAG_FUNC)) return;
