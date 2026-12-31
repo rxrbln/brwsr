@@ -4347,7 +4347,10 @@ void Browser::recompute_styles() {
                     };
                     if (tr.anim_opacity) new_st.opacity = tr.start_opacity + (tr.end_opacity - tr.start_opacity) * u;
                     if (tr.anim_bg) new_st.background = {l8(tr.start_bg.r, tr.end_bg.r), l8(tr.start_bg.g, tr.end_bg.g), l8(tr.start_bg.b, tr.end_bg.b), l8(tr.start_bg.a, tr.end_bg.a)};
-                    if (tr.anim_color) new_st.color = {l8(tr.start_color.r, tr.end_color.r), l8(tr.start_color.g, tr.end_color.g), l8(tr.start_color.b, tr.end_color.b), l8(tr.start_color.a, tr.end_color.a)};
+                    if (tr.anim_color &&
+                        !set_animated_color(node, {l8(tr.start_color.r, tr.end_color.r), l8(tr.start_color.g, tr.end_color.g),
+                                                   l8(tr.start_color.b, tr.end_color.b), l8(tr.start_color.a, tr.end_color.a)}, repaint))
+                        need_layout = true;
                     if (tr.anim_transform) {
                         new_st.transforms.clear();
                         new_st.translate_x = Length::px(tr.start_tx + (tr.end_tx - tr.start_tx) * u);
@@ -4388,7 +4391,7 @@ void Browser::recompute_styles() {
                     tr.anim_color = true;
                     tr.start_color = prev_st.color;
                     tr.end_color = new_st.color;
-                    new_st.color = prev_st.color;
+                    if (!set_animated_color(node, prev_st.color, repaint)) need_layout = true;
                 }
                 if (diff_tf) {
                     tr.anim_transform = true;
@@ -4425,10 +4428,49 @@ void Browser::recompute_styles() {
     _doc->dirty_paint = true;
 }
 
+// Sets a color that is not the computed one; what inherited the previous one follows. False when that needs a layout.
+bool Browser::set_animated_color(const Node* n, Color color, std::vector<const Node*>& repaint) {
+    const auto it = _styles.find(n);
+    if (it == _styles.end() || color_eq(it->second.color, color)) return true;
+    const Color before = it->second.color;
+    bool keep = true;
+    std::vector<const Node*> todo{n};
+    while (!todo.empty()) {
+        const Node* cur = todo.back();
+        todo.pop_back();
+        const auto cit = _styles.find(cur);
+        if (cit == _styles.end() || !color_eq(cit->second.color, before)) continue;
+        if (cur != n)
+            if (const auto tr = _active_transitions.find(cur); tr != _active_transitions.end() && tr->second.anim_color) continue;
+        const ComputedStyle old_style = cit->second;
+        cit->second.color = color;
+        keep = keep && can_keep_layout(cur, old_style, cit->second, repaint);
+        for (const auto& ch : cur->children)
+            if (ch->is_element()) todo.push_back(ch.get());
+        if (cur->shadow_root)
+            for (const auto& ch : cur->shadow_root->children)
+                if (ch->is_element()) todo.push_back(ch.get());
+    }
+    return keep;
+}
+
+// Shows an animated opacity or background; false when that needs a layout
+bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint) {
+    const ComputedStyle& st = _styles.find(n)->second;
+    if (can_keep_layout(n, old_style, st, repaint)) return true;
+    auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
+    if (!box) return false;
+    box->style.opacity = st.opacity;
+    box->style.background = st.background;
+    return true;
+}
+
 bool Browser::tick_css_transitions(float dt_sec) {
     if (!_doc || _active_transitions.empty()) return false;
     bool any_changed = false;
     bool any_transform_changed = false;
+    bool keep_layout = _layout != nullptr;
+    std::vector<const Node*> repaint;
     std::vector<NodeRef> finished_nodes;
 
     for (auto it = _active_transitions.begin(); it != _active_transitions.end();) {
@@ -4448,7 +4490,7 @@ bool Browser::tick_css_transitions(float dt_sec) {
         };
 
         bool node_paint_changed = false;
-        bool node_color_changed = false;
+        const ComputedStyle old_style = st;
         if (tr.anim_opacity) {
             float nop = tr.start_opacity + (tr.end_opacity - tr.start_opacity) * u;
             if (std::fabs(nop - st.opacity) > 1e-4f || raw_t >= 1.0f) {
@@ -4472,10 +4514,8 @@ bool Browser::tick_css_transitions(float dt_sec) {
                 : Color{l8(tr.start_color.r, tr.end_color.r), l8(tr.start_color.g, tr.end_color.g),
                         l8(tr.start_color.b, tr.end_color.b), l8(tr.start_color.a, tr.end_color.a)};
             if (!color_eq(nfg, st.color) || raw_t >= 1.0f) {
-                st.color = nfg;
+                if (!set_animated_color(node, nfg, repaint)) keep_layout = false;
                 any_changed = true;
-                node_paint_changed = true;
-                node_color_changed = true;
             }
         }
         if (tr.anim_transform) {
@@ -4494,16 +4534,10 @@ bool Browser::tick_css_transitions(float dt_sec) {
             any_transform_changed = true;
         }
 
-        // Paint-only fast path for opacity/background/color (matches Wave 19 @keyframes optimization)
-        if (node_paint_changed && !tr.anim_transform && _layout) {
-            if (LayoutBox* lbox = const_cast<LayoutBox*>(_layout->find_box(node))) {
-                lbox->style.opacity = st.opacity;
-                lbox->style.background = st.background;
-                lbox->style.color = st.color;
-                if (node_color_changed) {
-                    for (auto& run : lbox->inline_runs) run.color = st.color;
-                }
-            }
+        if (node_paint_changed && keep_layout) {
+            ComputedStyle rest = old_style;
+            rest.color = st.color;
+            keep_layout = tr.anim_transform || show_animated_style(node, rest, repaint);
         }
 
         if (raw_t >= 1.0f) {
@@ -4515,7 +4549,7 @@ bool Browser::tick_css_transitions(float dt_sec) {
     }
 
     if (any_changed) {
-        if (any_transform_changed) _doc->dirty_layout = true;
+        if (any_transform_changed || !keep_layout || !repaint_in_place(repaint)) _doc->dirty_layout = true;
         _doc->dirty_paint = true;
     }
     for (const NodeRef& fn : finished_nodes) {
@@ -5782,6 +5816,8 @@ bool Browser::tick_css_animations(float dt_sec) {
     bool any_changed = false;
     bool any_transform_changed = false;
     bool any_still_running = false;
+    bool keep_layout = _layout != nullptr;
+    std::vector<const Node*> repaint;
     for (const Node* anim_node : _animated_nodes) {
         auto sit = _styles.find(anim_node);
         if (sit == _styles.end()) continue;
@@ -5886,7 +5922,7 @@ bool Browser::tick_css_animations(float dt_sec) {
             return static_cast<uint8_t>(std::clamp(static_cast<int>(std::round(a + (b - a) * t)), 0, 255));
         };
         bool node_paint_changed = false;
-        bool node_color_changed = false;
+        const ComputedStyle old_style = st;
         if (hop0 || hop1) {
             float nop = op0 + (op1 - op0) * t;
             if (std::fabs(nop - st.opacity) > 1e-4f) { st.opacity = nop; any_changed = true; node_paint_changed = true; }
@@ -5902,10 +5938,8 @@ bool Browser::tick_css_animations(float dt_sec) {
         if (hfg0 || hfg1) {
             Color nfg{l8(fg0.r, fg1.r), l8(fg0.g, fg1.g), l8(fg0.b, fg1.b), l8(fg0.a, fg1.a)};
             if (nfg.r != st.color.r || nfg.g != st.color.g || nfg.b != st.color.b || nfg.a != st.color.a) {
-                st.color = nfg;
+                if (!set_animated_color(anim_node, nfg, repaint)) keep_layout = false;
                 any_changed = true;
-                node_paint_changed = true;
-                node_color_changed = true;
             }
         }
         if (htf0 || htf1) {
@@ -5926,23 +5960,18 @@ bool Browser::tick_css_animations(float dt_sec) {
                 any_transform_changed = true;
             }
         }
-        // Paint-only animation updates: mirror style onto existing LayoutBox in O(1) to avoid 60 FPS layout reflows
-        if (node_paint_changed && !any_transform_changed && _layout) {
-            if (LayoutBox* lbox = const_cast<LayoutBox*>(_layout->find_box(anim_node))) {
-                lbox->style.opacity = st.opacity;
-                lbox->style.background = st.background;
-                lbox->style.color = st.color;
-                if (node_color_changed) {
-                    for (auto& run : lbox->inline_runs) run.color = st.color;
-                }
-            }
+        // Mirror the style to the existing boxes to avoid a layout per frame
+        if (node_paint_changed && !any_transform_changed && keep_layout) {
+            ComputedStyle rest = old_style;
+            rest.color = st.color;
+            keep_layout = show_animated_style(anim_node, rest, repaint);
         }
     }
     if (!any_still_running) {
         _has_active_animations = false;
     }
     if (any_changed) {
-        if (any_transform_changed) _doc->dirty_layout = true;
+        if (any_transform_changed || !keep_layout || !repaint_in_place(repaint)) _doc->dirty_layout = true;
         _doc->dirty_paint = true;
     }
     return any_changed;

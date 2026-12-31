@@ -328,6 +328,8 @@ private:
     bool can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                          std::vector<const Node*>& repaint) const;
     bool repaint_in_place(const std::vector<const Node*>& nodes);
+    bool set_animated_color(const Node* n, Color color, std::vector<const Node*>& repaint);
+    bool show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint);
     void paint_chrome(std::vector<DrawCmd>& dst);
     const Stylesheet* sheet_cache_get(const std::string& key);
     void sheet_cache_put(const std::string& key, Stylesheet sheet);

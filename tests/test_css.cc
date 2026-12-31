@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
@@ -1290,14 +1291,15 @@ void test_selector_errors() {
                 try { f(s); } catch (x) { e = x; }
                 if (!(e instanceof DOMException) || e.name !== 'SyntaxError' || e.code !== 12) bad.push(i + ' ' + s);
             }
-            for (const s of ['li', ' #l1 ', ':is(:nosuch)', ':where(:nosuch, li)', 'li:valid', '::before', 'li/* x */', null, undefined, {toString: () => '.a'}]) {
+            for (const s of ['li', ' #l1 ', ':is(:nosuch)', ':where(:nosuch, li)', 'li:valid', '::before', 'li/* x */', '[title="a/*b*/c"]', null, undefined, {toString: () => '.a'}]) {
                 try { f(s); } catch (x) { bad.push(i + ' ' + s + ' ' + x); }
             }
         });
-        return bad.join('; ') + '|' + li.matches('li/* x */#l1') + li.closest(':is(:nosuch, ul)').tagName;
+        return bad.join('; ') + '|' + li.matches('li/* x */#l1') + li.closest(':is(:nosuch, ul)').tagName +
+            ['a/*b*/c', 'ac'].map(t => { li.title = t; return document.querySelectorAll('[title="a/*b*/c"], .\\/\\*x').length; });
     })())js");
-    if (got != "|trueUL") std::fprintf(stderr, "selector errors: %s\n", got.c_str());
-    CHECK(got == "|trueUL");
+    if (got != "|trueUL1,0") std::fprintf(stderr, "selector errors: %s\n", got.c_str());
+    CHECK(got == "|trueUL1,0");
     // As jQuery does it: native query first, its own engine for what throws
     CHECK(run(R"js((() => {
         const find = sel => {
@@ -1549,19 +1551,20 @@ void test_repaint_without_layout() {
                            "background:#00f;mask-image:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><circle cx='4' cy='4' r='4'/></svg>\")",
                            "padding-left:9px", "font-size:30px", "display:none", "transform:scale(2)", "visibility:hidden"};
     const size_t n_paint = 12;
-    std::string css = "body{margin:0} div,p{border:1px solid #999} #f,#g{display:flex} #q::before{content:'x'} #w{writing-mode:vertical-rl;height:80px} #z{display:contents}";
+    std::string css = "body{margin:0} div,p{border:1px solid #999} #f,#g{display:flex} #q::before{content:'x'} #w{writing-mode:vertical-rl;height:80px} #z,#k{display:contents}";
     for (size_t k = 0; k < std::size(decls); ++k) css += " .k" + std::to_string(k) + "{" + decls[k] + "}";
     Browser b(600, 500, true);
     b.load_html("<html><head><style>" + css + "</style></head><body id=y><div id=a>text <span id=s>inline <i id=i>nested</i> <b>b</b></span> tail</div>"
                 "<ul><li id=l>item</li><li id=m><p>block</p></li></ul><a id=f>flex text<b>b</b></a><div id=g><p id=p>x</p></div>"
                 "<table id=t><tr id=r><td id=c>cell</td></tr></table><input id=n value=v><input id=o type=checkbox checked><svg id=v width=10 height=10></svg>"
+                "<div id=j0>1<span id=j>a<div>b</div>c</span>2</div><div><s id=k>d<p>e</p>f</s></div><div id=e style='display:table'>g<em id=d>h <b>i</b></em>j</div>"
                 "<div id=q>pseudo</div><div id=h>light</div><button id=u>btn</button><div id=w>vert</div><s id=z>contents <u id=x>u</u></s></body></html>",
                 Url::parse("http://127.0.0.1:1/"));
     CHECK(b.js_engine().eval("document.getElementById('h').attachShadow({mode:'open'}).innerHTML='<p>in shadow</p><slot></slot>'"));
     b.update();
     Document& d = *b.document()->root->owner_doc;
-    const std::string_view plain = " a i p r c u "; // nothing here may force a layout
-    const char* ids[] = {"y", "a", "s", "i", "l", "m", "f", "g", "p", "t", "r", "c", "n", "o", "v", "q", "h", "u", "w", "z", "x"};
+    const std::string_view plain = " a i p r c u j0 j k "; // nothing here may force a layout
+    const char* ids[] = {"y", "a", "s", "i", "l", "m", "f", "g", "p", "t", "r", "c", "n", "o", "v", "q", "h", "u", "w", "z", "x", "j0", "j", "k", "e", "d"};
     size_t n_kept = 0;
     // Whether the boxes were kept; `same` tells if they look like those of a complete layout
     auto change = [&](const char* id, const std::string& cls, bool& same) {
@@ -1606,6 +1609,72 @@ void test_repaint_without_layout() {
     CHECK(n_kept > 100);
 }
 
+// Animated colors reach the text of the element and what inherits them, and nothing else
+void test_animated_text_color() {
+    const std::string page =
+        "<!doctype html><style>#t, #t2 { color: #000; transition: color .4s } .g { color: #f00 !important } i { color: #00f }"
+        "@keyframes k { from { color: #000 } to { color: #f00 } } .k { animation: k .4s 1 }</style>"
+        "<p id=o>out <a id=t>link <b id=b>bold</b> <i>own</i></a></p><div id=t2>block <b>bold</b> <i>own</i><p>inner</p></div>";
+    Browser b(320, 200, true);
+    b.load_html(page, Url::parse("https://trans.test/"));
+    b.update();
+    // Colors of the runs by their text; also checks that a layout gives the same
+    auto colors = [&]() {
+        std::map<std::string, int> red;
+        std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+            for (const InlineRun& r : box.inline_runs) red[std::string(trim_view(r.text))] = r.color.b ? -1 : r.color.r;
+            for (const auto& ch : box.children) walk(*ch);
+        };
+        walk(*b.layout_root());
+        const std::string shown = painted_text(*b.layout_root());
+        b.document()->root->owner_doc->dirty_layout = true;
+        b.update();
+        CHECK(shown == painted_text(*b.layout_root()));
+        return red;
+    };
+    auto run = [&](const char* js) { CHECK(b.js_engine().eval(js)); b.update(); };
+    auto ticks = [&](int n) { while (n--) { b.tick_frame(false, 0.05f); b.update(); } };
+    auto all = [&](bool block, auto ok) {
+        auto c = colors();
+        CHECK(c["own"] == -1 && c["out"] == 0);
+        CHECK(ok(c[block ? "block" : "link"]) && ok(c["bold"]) && (!block || ok(c["inner"])));
+    };
+    auto black = [](int r) { return r == 0; };
+    auto red = [](int r) { return r == 255; };
+    auto between = [](int r) { return r > 20 && r < 235; };
+    for (const bool block : {false, true}) {
+        // The other element is hidden, as its words are the same
+        run(block ? "var t=document.getElementById('t2');document.getElementById('t').textContent=''" :
+                    "var t=document.getElementById('t'),t2=document.getElementById('t2');t2.style.display='none'");
+        if (block) run("t.style.display=''");
+        run("t.className='g'");
+        all(block, black);
+        ticks(4);
+        all(block, between);
+        run("t.className=''"); // back in the middle: from the current color
+        all(block, between);
+        ticks(3);
+        run("t.className='g'");
+        all(block, between);
+        run("t.querySelector('b').title='x'"); // restyled alone while the parent changes
+        ticks(12);
+        CHECK(b.active_transition_count() == 0);
+        all(block, red);
+        run("t.className=''");
+        ticks(3);
+        all(block, between);
+        run("document.body.className='any'");
+        ticks(12);
+        all(block, black);
+        run("t.style.transition='none';t.className='k'");
+        ticks(4);
+        all(block, between);
+        run("t.className='';t.style.transition=''");
+        ticks(12);
+        all(block, black);
+    }
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1640,6 +1709,7 @@ void run_css_tests() {
     test_selector_errors();
     test_list_styles();
     test_transitions_on_restyle();
+    test_animated_text_color();
     test_hover_events();
     test_repaint_without_layout();
 }
