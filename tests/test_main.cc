@@ -1334,8 +1334,8 @@ void test_interactive_forms_and_dom_events() {
         b.handle_event(u);
     };
     auto key_press = [&](brwsr::KeyCode kc, bool ctrl = false, bool shift = false) {
-        brwsr::InputEvent d{}; d.type = brwsr::EventType::KeyDown; d.key = kc; d.ctrl = ctrl; d.shift = shift;
-        brwsr::InputEvent u{}; u.type = brwsr::EventType::KeyUp;   u.key = kc; u.ctrl = ctrl; u.shift = shift;
+        brwsr::InputEvent d{}; d.type = brwsr::EventType::KeyDown; d.key = kc; d.set_primary(ctrl); d.shift = shift;
+        brwsr::InputEvent u{}; u.type = brwsr::EventType::KeyUp;   u.key = kc; u.set_primary(ctrl); u.shift = shift;
         b.handle_event(d);
         b.handle_event(u);
     };
@@ -4204,6 +4204,7 @@ void test_agent5_browser_ux_transitions() {
                 for (brwsr::InputEvent e : {md, mu}) {
                     e.button = button;
                     e.ctrl = ctrl, e.shift = shift;
+                    if (ctrl) e.set_primary(true); // Command on macOS opens behind the page
                     b.handle_event(e);
                 }
                 b.flush_pending_navigation();
@@ -4218,7 +4219,7 @@ void test_agent5_browser_ux_transitions() {
             CHECK(b.js_engine().eval("got.join()", &got) && got == "auxclick1true,clicktruefalse");
             press(0, false, true);
             CHECK(b.tab_count() == 4 && b.active_tab_index() == 3);
-            brwsr::InputEvent close{}; close.type = brwsr::EventType::KeyDown; close.key = brwsr::KeyCode::CharW; close.ctrl = true;
+            brwsr::InputEvent close{}; close.type = brwsr::EventType::KeyDown; close.key = brwsr::KeyCode::CharW; close.set_primary(true);
             b.handle_event(close);
             b.handle_event(close);
             brwsr::InputEvent next{}; next.type = brwsr::EventType::KeyDown; next.key = brwsr::KeyCode::Tab; next.ctrl = true;
@@ -4229,7 +4230,7 @@ void test_agent5_browser_ux_transitions() {
         b.set_scroll_y(180.0f);
 
         // Ctrl+T opens third tab and switches to it
-        brwsr::InputEvent ct{}; ct.type = brwsr::EventType::KeyDown; ct.key = brwsr::KeyCode::CharT; ct.ctrl = true;
+        brwsr::InputEvent ct{}; ct.type = brwsr::EventType::KeyDown; ct.key = brwsr::KeyCode::CharT; ct.set_primary(true);
         b.handle_event(ct);
         CHECK(b.tab_count() == 3 && b.active_tab_index() == 2);
 
@@ -4244,9 +4245,23 @@ void test_agent5_browser_ux_transitions() {
         brwsr::InputEvent cstab{}; cstab.type = brwsr::EventType::KeyDown; cstab.key = brwsr::KeyCode::Tab; cstab.ctrl = true; cstab.shift = true;
         b.handle_event(cstab);
         CHECK(b.active_tab_index() == 2);
-        brwsr::InputEvent cw{}; cw.type = brwsr::EventType::KeyDown; cw.key = brwsr::KeyCode::CharW; cw.ctrl = true;
+        brwsr::InputEvent cw{}; cw.type = brwsr::EventType::KeyDown; cw.key = brwsr::KeyCode::CharW; cw.set_primary(true);
         b.handle_event(cw);
         CHECK(b.tab_count() == 2);
+
+        // The digits select tabs: 1 the first, 9 the last, one past the last nothing
+        auto digit = [&](int n) {
+            brwsr::InputEvent d{}; d.type = brwsr::EventType::KeyDown; d.key = brwsr::digit_key(n); d.set_primary(true);
+            b.handle_event(d);
+        };
+        digit(1);
+        CHECK(b.active_tab_index() == 0);
+        digit(9);
+        CHECK(b.active_tab_index() == 1);
+        digit(3);
+        CHECK(b.active_tab_index() == 1);
+        digit(1);
+        CHECK(b.active_tab_index() == 0 && b.document() && b.document()->title() == "TabOne");
     }
 
     // 4. Find-in-Page (Ctrl+F, case-insensitive, match count, Enter/Shift+Enter, auto-scroll, DisplayList highlights, Esc)
@@ -4262,7 +4277,7 @@ void test_agent5_browser_ux_transitions() {
         b.update();
         CHECK(b.scroll_y() == 0.0f);
 
-        brwsr::InputEvent cf{}; cf.type = brwsr::EventType::KeyDown; cf.key = brwsr::KeyCode::CharF; cf.ctrl = true;
+        brwsr::InputEvent cf{}; cf.type = brwsr::EventType::KeyDown; cf.key = brwsr::KeyCode::CharF; cf.set_primary(true);
         b.handle_event(cf);
         CHECK(b.find_open());
 
@@ -4310,7 +4325,7 @@ void test_agent5_browser_ux_transitions() {
             b.load_html("<!doctype html><html><head><title>ExactCode Home</title></head><body>Hi</body></html>",
                         brwsr::Url::parse("https://exactcode.com/"));
             // Ctrl+D bookmarks current page
-            brwsr::InputEvent cd{}; cd.type = brwsr::EventType::KeyDown; cd.key = brwsr::KeyCode::CharD; cd.ctrl = true;
+            brwsr::InputEvent cd{}; cd.type = brwsr::EventType::KeyDown; cd.key = brwsr::KeyCode::CharD; cd.set_primary(true);
             b.handle_event(cd);
             CHECK(b.is_current_bookmarked());
             CHECK(!b.browsing_history().empty());
@@ -4388,7 +4403,7 @@ void test_agent5_browser_ux_transitions() {
         CHECK(b.layout_box_count() >= 2);
         b.render_software(); // paints DevTools drawer cleanly
 
-        brwsr::InputEvent csi{}; csi.type = brwsr::EventType::KeyDown; csi.key = brwsr::KeyCode::CharI; csi.ctrl = true; csi.shift = true;
+        brwsr::InputEvent csi{}; csi.type = brwsr::EventType::KeyDown; csi.key = brwsr::KeyCode::CharI; csi.set_primary(true); csi.shift = true;
         b.handle_event(csi);
         CHECK(!b.devtools_open());
     }
@@ -4463,12 +4478,12 @@ void test_agent5_browser_ux_transitions() {
         CHECK(found_focus_ring);
 
         // Zoom shortcuts: Ctrl++ / Ctrl+- / Ctrl+0
-        brwsr::InputEvent zp{}; zp.type = brwsr::EventType::KeyDown; zp.key = brwsr::KeyCode::Plus; zp.ctrl = true;
+        brwsr::InputEvent zp{}; zp.type = brwsr::EventType::KeyDown; zp.key = brwsr::KeyCode::Plus; zp.set_primary(true);
         b.handle_event(zp);
         CHECK(b.target_zoom_scale() > 1.05f);
-        brwsr::InputEvent zm{}; zm.type = brwsr::EventType::KeyDown; zm.key = brwsr::KeyCode::Minus; zm.ctrl = true;
+        brwsr::InputEvent zm{}; zm.type = brwsr::EventType::KeyDown; zm.key = brwsr::KeyCode::Minus; zm.set_primary(true);
         b.handle_event(zm);
-        brwsr::InputEvent z0{}; z0.type = brwsr::EventType::KeyDown; z0.key = brwsr::KeyCode::Zero; z0.ctrl = true;
+        brwsr::InputEvent z0{}; z0.type = brwsr::EventType::KeyDown; z0.key = brwsr::KeyCode::Zero; z0.set_primary(true);
         b.handle_event(z0);
         CHECK(std::fabs(b.target_zoom_scale() - 1.0f) < 0.01f);
     }
@@ -4521,9 +4536,9 @@ void test_agent5_browser_ux_transitions() {
             host.tick_compositor(false, 1.0f / 60.0f);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
-        brwsr::InputEvent ct{}; ct.type = brwsr::EventType::KeyDown; ct.key = brwsr::KeyCode::CharT; ct.ctrl = true;
+        brwsr::InputEvent ct{}; ct.type = brwsr::EventType::KeyDown; ct.key = brwsr::KeyCode::CharT; ct.set_primary(true);
         CHECK(host.handle_event(ct));
-        brwsr::InputEvent cf{}; cf.type = brwsr::EventType::KeyDown; cf.key = brwsr::KeyCode::CharF; cf.ctrl = true;
+        brwsr::InputEvent cf{}; cf.type = brwsr::EventType::KeyDown; cf.key = brwsr::KeyCode::CharF; cf.set_primary(true);
         CHECK(host.handle_event(cf));
         brwsr::InputEvent f12{}; f12.type = brwsr::EventType::KeyDown; f12.key = brwsr::KeyCode::F12;
         CHECK(host.handle_event(f12));
@@ -10908,7 +10923,7 @@ void test_address_bar() {
     auto key = [&](KeyCode code, bool ctrl = false, bool shift = false) {
         InputEvent ev{};
         ev.key = code;
-        ev.ctrl = ctrl;
+        ev.set_primary(ctrl);
         ev.shift = shift;
         bar.handle_key(ev);
     };

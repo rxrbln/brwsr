@@ -821,6 +821,10 @@ void AsyncBrowserHost::clamp_scroll(bool allow_overscroll) {
     }
 }
 
+int AsyncBrowserHost::tab_count() const {
+    return _active_snap && _active_snap->tab_titles ? std::max<int>(1, static_cast<int>(_active_snap->tab_titles->size())) : 1;
+}
+
 void AsyncBrowserHost::resize_framebuffer() {
     _sw.resize(static_cast<int>(std::lround(static_cast<float>(_w) * _device_scale)),
                static_cast<int>(std::lround(static_cast<float>(_h) * _device_scale)));
@@ -1316,6 +1320,16 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
     }
     if (ev.primary() && ev.key == KeyCode::CharW) {
         UiCmd c; c.kind = CmdKind::CloseTab; c.w = -1; enqueue(std::move(c));
+        return true;
+    }
+    // Cmd/Ctrl+1..8 select that tab, 9 the last one
+    if (const int digit = key_digit(ev.key); digit && ev.primary()) {
+        const int ntabs = tab_count();
+        const int index = digit == 9 ? ntabs - 1 : digit - 1;
+        if (index < ntabs) {
+            _cancel_gen.fetch_add(1, std::memory_order_acq_rel);
+            UiCmd c; c.kind = CmdKind::SwitchTab; c.w = index; enqueue(std::move(c));
+        }
         return true;
     }
     if (ev.ctrl && ev.key == KeyCode::Tab) {
@@ -1918,6 +1932,10 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         }
         break;
     case EventType::KeyDown:
+#ifdef __APPLE__
+        // As in Safari, closing the last tab closes the window
+        if (ev.primary() && ev.key == KeyCode::CharW && tab_count() <= 1) return false;
+#endif
         if (handle_chrome_key(ev)) break;
         {
             UiCmd c; c.kind = CmdKind::ForwardEvent; c.ev = ev;

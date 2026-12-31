@@ -70,7 +70,17 @@ enum class KeyCode : uint16_t {
     Zero,
     BracketLeft,
     BracketRight,
+    Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
 };
+
+// The digit of Digit1..Digit9, 0 for other keys
+inline int key_digit(KeyCode key) {
+    return key >= KeyCode::Digit1 && key <= KeyCode::Digit9
+        ? 1 + static_cast<int>(key) - static_cast<int>(KeyCode::Digit1) : 0;
+}
+inline KeyCode digit_key(int digit) {
+    return static_cast<KeyCode>(static_cast<int>(KeyCode::Digit1) + digit - 1);
+}
 
 struct InputEvent {
     EventType type = EventType::Quit;
@@ -104,6 +114,13 @@ struct InputEvent {
         return meta;
 #else
         return ctrl;
+#endif
+    }
+    void set_primary(bool on) {
+#ifdef __APPLE__
+        meta = on;
+#else
+        ctrl = on;
 #endif
     }
     // The modifier that moves the caret by words: Option on macOS, Control elsewhere

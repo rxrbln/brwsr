@@ -1926,7 +1926,7 @@ void test_endless_scripts() {
     left.h.navigate("data:text/html,<title>next</title>");
     InputEvent key{};
     key.type = EventType::KeyDown;
-    key.ctrl = true;
+    key.set_primary(true);
     key.key = KeyCode::CharT;
     tab.h.handle_event(key);
     stopped.h.stop_load();

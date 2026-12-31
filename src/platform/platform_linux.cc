@@ -429,6 +429,10 @@ void translate_sdl_event(const SDL_Event& ev, SDL_Window* window, int& win_w, in
         case SDLK_KP_PLUS:   ie.key = KeyCode::Plus;  ie.key_name = (sym == SDLK_EQUALS && !ie.shift) ? "=" : "+"; ie.key_code = "Equal"; ie.dom_key_code = 187; break;
         case SDLK_MINUS:
         case SDLK_KP_MINUS:  ie.key = KeyCode::Minus; ie.key_name = ie.shift ? "_" : "-"; ie.key_code = "Minus"; ie.dom_key_code = 189; break;
+        case SDLK_1: case SDLK_2: case SDLK_3: case SDLK_4: case SDLK_5:
+        case SDLK_6: case SDLK_7: case SDLK_8: case SDLK_9:
+            ie.key = digit_key(static_cast<int>(sym - SDLK_0)); // key name and code as other digits below
+            break;
         case SDLK_0:
         case SDLK_KP_0:      ie.key = KeyCode::Zero;  ie.key_name = ie.shift ? ")" : "0"; ie.key_code = "Digit0"; ie.dom_key_code = 48; break;
         default: break;

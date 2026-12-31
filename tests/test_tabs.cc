@@ -235,8 +235,9 @@ void test_tabs_of_window() {
     const auto key = [&](KeyCode code) {
         InputEvent ev{};
         ev.type = EventType::KeyDown;
-        ev.ctrl = true;
         ev.key = code;
+        if (code == KeyCode::Tab) ev.ctrl = true; // Ctrl+Tab on every system
+        else ev.set_primary(true);
         host.handle_event(ev);
     };
     host.navigate("data:text/html,<title>Start</title>");

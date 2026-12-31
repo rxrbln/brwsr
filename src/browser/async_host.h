@@ -258,6 +258,7 @@ private:
     void handle_touch_move(const InputEvent& ev);
     void handle_touch_up(const InputEvent& ev, bool cancelled);
     void resize_framebuffer();
+    int  tab_count() const;
 
     // Compositor / Main-Thread-only state (never touched by Engine Thread)
     int           _w = 1280, _h = 800;

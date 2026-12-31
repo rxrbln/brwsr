@@ -117,6 +117,9 @@ void translate_key(InputEvent& ie, uint16_t vk, uint32_t flags,
     case ')': ie.key = KeyCode::Zero; ie.key_code = "Digit0"; ie.dom_key_code = 48; break;
     case '[':
     case '{': ie.key = KeyCode::BracketLeft; ie.key_code = "BracketLeft"; ie.dom_key_code = 219; break;
+    case '1': case '2': case '3': case '4': case '5': case '6': case '7': case '8': case '9':
+        ie.key = digit_key(static_cast<int>(lower - '0'));
+        break;
     case ']':
     case '}': ie.key = KeyCode::BracketRight; ie.key_code = "BracketRight"; ie.dom_key_code = 221; break;
     default: break;

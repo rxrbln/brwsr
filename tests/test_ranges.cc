@@ -38,7 +38,7 @@ struct Page {
         InputEvent ev{};
         ev.type = EventType::KeyDown;
         ev.key = key;
-        ev.ctrl = ctrl;
+        ev.set_primary(ctrl);
         ev.shift = shift;
         b.handle_event(ev);
         ev.type = EventType::KeyUp;

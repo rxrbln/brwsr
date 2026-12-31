@@ -133,6 +133,9 @@ void PlatformWindow::poll_events(std::vector<InputEvent>& out) {
             ie.meta = (ev.d & 8) != 0;
             switch (ev.a) {
             case 1:  ie.key = KeyCode::Escape;    ie.key_name = "Escape";     ie.key_code = "Escape";     ie.dom_key_code = 27; break;
+            case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 10:
+                ie.key = digit_key(ev.a - 1); // set 1 scan codes of 1..9
+                break;
             case 11: ie.key = KeyCode::Zero;      ie.key_name = ie.shift ? ")" : "0"; ie.key_code = "Digit0"; ie.dom_key_code = 48; break;
             case 12: case 74: ie.key = KeyCode::Minus; ie.key_name = ie.shift ? "_" : "-"; ie.key_code = "Minus"; ie.dom_key_code = 189; break;
             case 13: case 78: ie.key = KeyCode::Plus;  ie.key_name = ie.shift ? "+" : "="; ie.key_code = "Equal"; ie.dom_key_code = 187; break;

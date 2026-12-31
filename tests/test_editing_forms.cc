@@ -25,9 +25,20 @@ void send_key(Browser& b, KeyCode key, bool ctrl = false, bool shift = false, bo
     InputEvent kd{};
     kd.type = EventType::KeyDown;
     kd.key = key;
-    kd.ctrl = ctrl;
     kd.shift = shift;
     kd.alt = alt;
+    // With the arrows and deletions ctrl means by words, with Home and End to the ends of the text
+    if (key == KeyCode::Left || key == KeyCode::Right || key == KeyCode::Backspace || key == KeyCode::Delete) {
+#ifdef __APPLE__
+        kd.alt = kd.alt || ctrl;
+#else
+        kd.ctrl = ctrl;
+#endif
+    } else if (key == KeyCode::Home || key == KeyCode::End) {
+        kd.ctrl = ctrl;
+    } else {
+        kd.set_primary(ctrl);
+    }
     b.handle_event(kd);
     InputEvent ku = kd;
     ku.type = EventType::KeyUp;

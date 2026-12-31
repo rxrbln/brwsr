@@ -12968,6 +12968,11 @@ void Page::handle_key_event(const InputEvent& ev, bool is_down) {
             _browser.close_tab(_active_tab);
             return;
         }
+        // Cmd/Ctrl+1..8 select that tab, 9 the last one
+        if (const int digit = key_digit(ev.key); digit && ev.primary()) {
+            _browser.switch_tab(digit == 9 ? static_cast<int>(_browser.tab_count()) - 1 : digit - 1);
+            return;
+        }
         if (ev.ctrl && ev.key == KeyCode::Tab) {
             _browser.cycle_tab(ev.shift);
             return;
