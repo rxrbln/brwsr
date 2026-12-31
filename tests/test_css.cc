@@ -1975,6 +1975,12 @@ void test_overflow_wrap() {
     auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
     CHECK(rect("a").h > 20.0f && rect("b").h == 20.0f && rect("c").h > 20.0f);
     CHECK(rect("d").w > 100.0f && rect("d").h == 20.0f && rect("e").w < 20.0f && rect("g").w <= 100.0f && rect("g").h > 20.0f);
+
+    // The smallest width counts the parts between which a line may break
+    b.load_html(R"(<!doctype html><style>body { margin: 0; font: 20px/20px sans-serif } div { width: min-content }</style>
+        <div id=u>git.example.org/pub/linux/kernel/torvalds/linux.git</div><div id=v>git.example.org/</div><div id=w>well-known-name</div><div id=x>known-</div><div id=y>2/3/4</div>)", Url::parse("https://wrap.test/"));
+    b.update();
+    CHECK(rect("u").w == rect("v").w && rect("u").h > 40.0f && rect("w").w == rect("x").w && rect("w").h == 60.0f && rect("y").h == 20.0f);
 }
 
 // getComputedStyle() answers for the text, list, table and border properties

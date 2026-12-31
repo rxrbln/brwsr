@@ -1364,7 +1364,7 @@ struct LayoutCtx {
             if (c == ' ' || (keep_nl && c == '\n')) return p;
             if (p > i && !never_first(c) && !opens(prev)) {
                 const bool digit = c >= '0' && c <= '9';
-                if (ideograph(c) || ideograph(prev) || prev == 0x200B || prev == 0x2013 || prev == 0x2014 || (prev == '-' && p > i + 1 && !digit && c != '-')) {
+                if (ideograph(c) || ideograph(prev) || prev == 0x200B || prev == 0x2013 || prev == 0x2014 || (prev == '/' && !digit && c != '/') || (prev == '-' && p > i + 1 && !digit && c != '-')) {
                     break_after = true;
                     return p;
                 }
@@ -2179,22 +2179,16 @@ struct LayoutCtx {
                     if (t.back() == ' ') flush_word();
                     return;
                 }
-                size_t pos = 0, tn = t.size();
-                while (pos < tn) {
-                    if (t[pos] == ' ') {
-                        flush_word();
-                        while (pos < tn && t[pos] == ' ') ++pos;
-                        continue;
-                    }
-                    size_t ws = pos;
-                    while (pos < tn && t[pos] != ' ') ++pos;
-                    std::string_view w(t.data() + ws, pos - ws);
-                    if (pst.word_break != WordBreak::Normal || pst.overflow_wrap == OverflowWrap::Anywhere) {
-                        best = std::max(best, widest_character(w, pst));
-                        continue;
-                    }
-                    cur_word_w += measure_text_spaced(w, pst);
-                    if (w.back() == '-') flush_word();
+                const bool any = pst.word_break != WordBreak::Normal || pst.overflow_wrap == OverflowWrap::Anywhere;
+                for (size_t pos = 0; pos < t.size();) {
+                    bool after = false;
+                    const size_t end = next_token(t, pos, pst, after);
+                    const std::string_view w = std::string_view(t).substr(pos, end - pos);
+                    pos = end;
+                    if (w == " " || w == "\n") flush_word();
+                    else if (any) best = std::max(best, widest_character(w, pst));
+                    else cur_word_w += measure_text_spaced(w, pst);
+                    if (after) flush_word();
                 }
                 return;
             }
