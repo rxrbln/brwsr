@@ -139,6 +139,7 @@ public:
     using MediaAppendHandler = std::function<bool(Node* media_node, const uint8_t* data, size_t len, std::string_view mime_type)>;
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
     using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
+    using HitQuery = std::function<Node*(Node* root, float x, float y)>; // what is drawn on top there, in the document of root
     using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines)>;
     struct ScrollMetrics {
         float x = 0.0f, y = 0.0f;               // where it is scrolled to
@@ -202,6 +203,7 @@ public:
     void set_audio_decode_handler(AudioDecodeHandler fn);
     void set_audio_push_handler(AudioPushHandler fn);
     void set_layout_rect_query(LayoutRectQuery fn);
+    void set_hit_query(HitQuery fn);
     void set_scroll_handlers(ScrollHandlers handlers);
     void set_computed_style_query(ComputedStyleQuery fn);
     void set_enumerate_devices_handler(EnumerateDevicesHandler fn);

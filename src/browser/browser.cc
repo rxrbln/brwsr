@@ -1767,6 +1767,15 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!_audio.is_open()) _audio.open(rate, ch);
         if (_audio.is_open()) _audio.queue_f32(pcm, samples);
     });
+    _js.set_hit_query([this](Node* root, float x, float y) -> Node* {
+        flush_layout();
+        if (!_doc || root == _doc->root.get() || root->owner_doc == _doc.get()) return hit_node(x + _scroll_x, y + _scroll_y);
+        flush_iframe_layout_if_dirty(root);
+        for (const auto& kv : _iframes)
+            if (kv.second.doc_keepalive.get() == root->owner_doc && kv.second.layout)
+                return const_cast<Node*>(kv.second.layout->hit_test(x, y + kv.second.scroll_y, 0.0f, kv.second.scroll_y));
+        return nullptr;
+    });
     _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines) -> bool {
         if (!n || !n->connected) return false; // no box, whatever the last layout says
         flush_layout();

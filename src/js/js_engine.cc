@@ -284,6 +284,7 @@ struct DomBridge {
     JsEngine::AudioDecodeHandler* audio_decode_handler = nullptr;
     JsEngine::AudioPushHandler* audio_push_handler = nullptr;
     JsEngine::LayoutRectQuery*  layout_rect_query = nullptr;
+    JsEngine::HitQuery*         hit_query = nullptr;
     JsEngine::ComputedStyleQuery* computed_style_query = nullptr;
     JsEngine::EnumerateDevicesHandler* enumerate_devices_handler = nullptr;
     JsEngine::CaptureOpenHandler*      capture_open_handler = nullptr;
@@ -23415,7 +23416,21 @@ void init_dom_bindings(DomBridge* b) {
             return single ? JS_NULL : fromPtr(TAG_ARR, r->newArray(0));
         }
         std::vector<Node*> hits;
-        if (br->layout_rect_query && *br->layout_rect_query) {
+        const bool drawn = br->hit_query && *br->hit_query;
+        if (drawn) {
+            Node* n = nullptr;
+            with_layout_grace(*r, *br, [&] { return (n = (*br->hit_query)(root, static_cast<float>(x), static_cast<float>(y))) != nullptr; });
+            // The element of this tree that has it: the host for what is in a shadow tree
+            while (n) {
+                Node* top = n;
+                while (top->parent) top = top->parent;
+                if (top == root && n->is_element()) break;
+                n = n->parent ? n->parent : n->shadow_host;
+            }
+            if (n) hits.push_back(n);
+        }
+        // Those below it come by their rectangles
+        if ((!drawn || !single) && br->layout_rect_query && *br->layout_rect_query) {
             auto skip_tag = [](const std::string& t) -> bool {
                 return t == "head" || t == "script" || t == "style" || t == "meta" ||
                        t == "link" || t == "title" || t == "template" || t == "noscript";
@@ -23436,7 +23451,7 @@ void init_dom_bindings(DomBridge* b) {
                     rw > 0.0f && rh > 0.0f &&
                     x >= static_cast<double>(rx) && x <= static_cast<double>(rx + rw) &&
                     y >= static_cast<double>(ry) && y <= static_cast<double>(ry + rh)) {
-                    hits.push_back(cur);
+                    if (hits.empty() || cur != hits[0]) hits.push_back(cur);
                     if (single) break;
                 }
             }
@@ -25204,6 +25219,7 @@ struct JsEngine::Impl {
     JsEngine::AudioDecodeHandler audio_decode_handler;
     JsEngine::AudioPushHandler audio_push_handler;
     JsEngine::LayoutRectQuery  layout_rect_query;
+    JsEngine::HitQuery         hit_query;
     JsEngine::ComputedStyleQuery computed_style_query;
     bool virtual_time = true;
     JsEngine::EnumerateDevicesHandler enumerate_devices_handler;
@@ -25721,6 +25737,10 @@ void JsEngine::set_media_op_handler(MediaOpHandler fn) {
     _impl->media_op_handler = std::move(fn);
 }
 
+void JsEngine::set_hit_query(HitQuery fn) {
+    _impl->hit_query = std::move(fn);
+}
+
 void JsEngine::set_layout_rect_query(LayoutRectQuery fn) {
     _impl->layout_rect_query = std::move(fn);
 }
@@ -25898,6 +25918,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.audio_decode_handler = &audio_decode_handler;
     st->bridge.audio_push_handler = &audio_push_handler;
     st->bridge.layout_rect_query = &layout_rect_query;
+    st->bridge.hit_query = &hit_query;
     st->bridge.computed_style_query = &computed_style_query;
     st->bridge.virtual_time = virtual_time;
     st->bridge.enumerate_devices_handler = &enumerate_devices_handler;
@@ -28056,6 +28077,7 @@ void JsEngine::set_media_append_handler(MediaAppendHandler) {}
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}
 void JsEngine::set_audio_push_handler(AudioPushHandler) {}
 void JsEngine::set_layout_rect_query(LayoutRectQuery) {}
+void JsEngine::set_hit_query(HitQuery) {}
 void JsEngine::set_computed_style_query(ComputedStyleQuery) {}
 void JsEngine::set_enumerate_devices_handler(EnumerateDevicesHandler) {}
 void JsEngine::set_capture_open_handler(CaptureOpenHandler) {}

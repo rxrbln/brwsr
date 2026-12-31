@@ -3396,6 +3396,23 @@ void test_clip() {
     CHECK(at(160, 10) == "d" && at(210, 10) != "d" && at(160, 30) != "d" && at(151, 51) != "e" && at(160, 110) != "f" && at(190, 110) == "f");
 }
 
+// CSSOM View 5: the element that is drawn on top, not the last one in the tree
+void test_element_from_point() {
+    Browser b(300, 300, true);
+    b.load_html("<!DOCTYPE html><style>body{margin:0;height:2000px}div{width:100px;height:40px}</style><div id=a style='position:relative;z-index:1'><b id=t>x</b></div><div id=b style='margin-top:-40px'></div>"
+                "<div id=c></div><div id=d style='margin-top:-40px;pointer-events:none'></div><div id=h></div><script>h.attachShadow({mode:'open'}).innerHTML='<p id=s style=\"margin:0;height:40px\"></p>'</script>", Url::parse("https://point.test/"));
+    b.update();
+    auto is = [&](const char* js, const char* want) {
+        std::string r, e;
+        const bool ok = b.js_engine().eval(js, &r, &e) && r == want;
+        if (!ok) std::fprintf(stderr, "  %s: %s %s, want %s\n", js, r.c_str(), e.c_str(), want);
+        CHECK(ok);
+    };
+    is("var at = (x, y, d = document) => { const e = d.elementFromPoint(x, y); return e && (e.id || e.tagName); }; [at(50, 20), at(3, 10), at(50, 60), at(50, 100), at(50, 100, h.shadowRoot), at(200, 200), at(-1, 5), at(500, 5)].join()", "a,t,c,h,s,BODY,,");
+    is("document.elementsFromPoint(3, 10).slice(0, 2).map(e => e.id).join() + document.elementsFromPoint(3, 10).pop().tagName", "t,aHTML");
+    is("scrollTo(0, 60); at(50, 10)", "c");
+}
+
 // CSSOM View 6: one rectangle for each line, none without a box; jQuery's :visible asks for them
 void test_client_rects() {
     Browser b(800, 600, true);
@@ -3808,6 +3825,7 @@ void run_css_tests() {
     test_declaration_text();
     test_client_rects();
     test_clip();
+    test_element_from_point();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();
