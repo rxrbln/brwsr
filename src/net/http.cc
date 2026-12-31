@@ -54,31 +54,6 @@ namespace brwsr {
 
 namespace {
 
-bool decode_base64(std::string_view in, std::vector<uint8_t>& out) {
-    auto val = [](char c) -> int {
-        if (c >= 'A' && c <= 'Z') return c - 'A';
-        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
-        if (c >= '0' && c <= '9') return c - '0' + 52;
-        if (c == '+') return 62;
-        if (c == '/') return 63;
-        return -1;
-    };
-    uint32_t acc = 0;
-    int bits = 0;
-    for (char c : in) {
-        if (c == '=' || is_ascii_space(c)) continue;
-        int v = val(c);
-        if (v < 0) continue;
-        acc = (acc << 6) | static_cast<uint32_t>(v);
-        bits += 6;
-        if (bits >= 8) {
-            bits -= 8;
-            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
-        }
-    }
-    return true;
-}
-
 // Dynamic decompression bomb guard: generous minimum for small inputs (32 MiB),
 // max 256x expansion ratio for larger inputs, clamped to physical RAM / 2 when known.
 // Resource budget for the head(s) of one response, all interim responses included.
@@ -4750,21 +4725,9 @@ HttpResponse HttpClient::fetch_about(const Url& url) {
 HttpResponse HttpClient::fetch_data(const Url& url) {
     HttpResponse r;
     r.final_url = url;
-    size_t comma = url.path.find(',');
-    if (comma == std::string::npos) {
+    if (!decode_data_url(url.path, r.content_type, r.body)) {
         r.error = "Malformed data: URL";
         return r;
-    }
-    std::string_view meta = std::string_view(url.path).substr(0, comma);
-    std::string_view data = std::string_view(url.path).substr(comma + 1);
-    bool is_b64 = meta.size() >= 7 && ascii_ieq(meta.substr(meta.size() - 7), ";base64");
-    if (is_b64) meta.remove_suffix(7);
-    r.content_type = meta.empty() ? "text/plain;charset=US-ASCII" : (meta[0] == ';' ? "text/plain" : "") + std::string(meta);
-    if (is_b64) {
-        decode_base64(data, r.body);
-    } else {
-        std::string dec = Url::percent_decode(data);
-        r.body.assign(dec.begin(), dec.end());
     }
     r.status = 200;
     return r;

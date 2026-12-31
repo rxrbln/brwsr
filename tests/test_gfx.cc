@@ -2180,6 +2180,20 @@ constexpr const char* kH264Mp4 =
     "AAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAAHwAAAAEAAAAUc3RjbwAAAAAAAAABAAADJwAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhk"
     "bHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACdtZGF0AAAAG2WIgQAFf/7ugr4FNDPd8IhRCx7+Fc+OT1xH/Q==";
 
+// <image> in an SVG, alone and by way of a pattern as design programs write it
+void test_svg_image() {
+    // A PNG of 2x1 pixels: red, blue
+    const std::string png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==";
+    const std::string svg = "<svg style='display:block' width='40' height='20' viewBox='0 0 40 20'>";
+    Page p(svg + "<image width='40' height='20' href='" + png + "'/></svg>" +
+           svg + "<image width='20' height='20' preserveAspectRatio='xMaxYMid slice' xlink:href='" + png + "'/></svg>" +
+           svg + "<rect width='40' height='20' fill='url(#pt)'/><defs><pattern id='pt' patternContentUnits='objectBoundingBox' width='1' height='1'>"
+                 "<use xlink:href='#im' transform='scale(.5 1)'/></pattern><image id='im' width='2' height='1' xlink:href='" + png + "'/></defs></svg>", 100, 100);
+    CHECK(p.is(3, 10, 255, 0, 0) && p.is(36, 10, 0, 0, 255));
+    CHECK(p.is(18, 30, 0, 0, 255) && p.is(30, 30, 255, 255, 255));
+    CHECK(p.is(3, 50, 255, 0, 0) && p.is(36, 50, 0, 0, 255));
+}
+
 // The rules of the page and its variables reach the parts of an inline <svg>, also those <use> refers to
 void test_svg_page_styles() {
     const std::string css = "<style>:root{--a:#f00}svg{display:block;width:40px;height:40px}.g{fill:#0f0}.s{fill:none;stroke:var(--a);stroke-width:20}"
@@ -2403,6 +2417,7 @@ void run_gfx_tests() {
     test_absolute_replaced();
     test_background_layers();
     test_svg_page_styles();
+    test_svg_image();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {

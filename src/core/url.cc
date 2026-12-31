@@ -329,4 +329,42 @@ Url Url::resolve(const Url& base, std::string_view relative) {
     return out;
 }
 
+static void decode_base64(std::string_view in, std::vector<uint8_t>& out) {
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    uint32_t acc = 0;
+    int bits = 0;
+    for (char c : in) {
+        if (c == '=' || is_ascii_space(c)) continue;
+        int v = val(c);
+        if (v < 0) continue;
+        acc = (acc << 6) | static_cast<uint32_t>(v);
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            out.push_back(static_cast<uint8_t>((acc >> bits) & 0xFF));
+        }
+    }
+}
+
+bool decode_data_url(std::string_view path, std::string& type, std::vector<uint8_t>& body) {
+    const size_t comma = path.find(',');
+    if (comma == std::string_view::npos) return false;
+    std::string_view meta = path.substr(0, comma);
+    const std::string_view data = path.substr(comma + 1);
+    const bool is_b64 = meta.size() >= 7 && ascii_ieq(meta.substr(meta.size() - 7), ";base64");
+    if (is_b64) meta.remove_suffix(7);
+    type = meta.empty() ? "text/plain;charset=US-ASCII" : (meta[0] == ';' ? "text/plain" : "") + std::string(meta);
+    const std::string text = Url::percent_decode(data);
+    if (is_b64) decode_base64(text, body);
+    else body.assign(text.begin(), text.end());
+    return true;
+}
+
 } // namespace brwsr

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace brwsr {
 
@@ -35,5 +36,8 @@ struct Url {
     static Url resolve(const Url& base, std::string_view relative);
     static std::string percent_decode(std::string_view input);
 };
+
+// Type and content of a data: URL from what follows the scheme; false without a comma.
+bool decode_data_url(std::string_view path, std::string& type, std::vector<uint8_t>& body);
 
 } // namespace brwsr

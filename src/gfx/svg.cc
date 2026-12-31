@@ -6,6 +6,7 @@
 #include "abi/utf8.h"
 #include "core/stack.h"
 #include "core/str.h"
+#include "core/url.h"
 #include "css/css.h"
 #include "gfx/display_index.h"
 #include "gfx/image_sampler.h"
@@ -160,6 +161,7 @@ struct SvgContext {
     bool spreads = false;             // a filter or marker may draw outside the shapes
     std::vector<const Node*> active;  // masks, patterns and markers being drawn
     int layers = 0;                   // nested offscreen buffers
+    std::unordered_map<const Node*, std::unique_ptr<Image>> images; // decoded <image> elements
     int64_t layer_px = 0;             // cost of all offscreen buffers so far, in pixels
     std::unordered_map<std::string, const Node*, StringViewHash, StringViewEq> id_map;
 
@@ -238,6 +240,7 @@ struct PatternTile {
     std::vector<uint8_t> rgba;
     int w = 0, h = 0;
     Mat2D px_to_tile;
+    bool premul = false, repeat = true;
 };
 
 void blend_px(uint8_t* dst, Color c, uint8_t sa) {
@@ -308,8 +311,9 @@ void raster_polys(uint8_t* rgba, int w, int h,
     ImageSampler sampler;
     std::vector<uint8_t> row;
     if (tile) {
-        sampler = ImageSampler(tile->rgba.data(), tile->w, tile->h, false);
-        sampler.set_edges(ImageSampler::Edge::Repeat, ImageSampler::Edge::Repeat);
+        sampler = ImageSampler(tile->rgba.data(), tile->w, tile->h, tile->premul);
+        const auto edge = tile->repeat ? ImageSampler::Edge::Repeat : ImageSampler::Edge::Clamp;
+        sampler.set_edges(edge, edge);
     }
     fill_path(polys, evenodd, {0, 0, w, h}, [&](int y, int x0, int x1, const uint8_t* cov) {
         uint8_t* px = rgba + (static_cast<size_t>(y) * w + static_cast<size_t>(x0)) * 4u;
@@ -1055,7 +1059,11 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
             float s = std::min(nw / vbw, nh / vbh);
             m = m.mul(Mat2D{s, 0, 0, s, (nw - vbw * s) * 0.5f - vbx * s, (nh - vbh * s) * 0.5f - vby * s});
         }
-    } else if (n->tag == "rect") {
+    } else if (n->tag == "rect" || n->tag == "image") {
+        if (n->tag == "image" && (!n->has_attr("width") || !n->has_attr("height"))) {
+            bounded = false;
+            return;
+        }
         float rw = attr_f("width"), rh = attr_f("height");
         if (rw > 0.0f && rh > 0.0f) expand_local_rect(attr_f("x"), attr_f("y"), rw, rh);
     } else if (n->tag == "circle" || n->tag == "ellipse") {
@@ -1369,6 +1377,57 @@ void draw_markers(const Node* n, const Mat2D& m, const SvgStyle& st, SvgContext&
     }
 }
 
+// Draws an <image> with a data: URL; other files are not loaded for a part of an <svg>.
+void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, uint8_t* rgba, int w, int h) {
+    const std::string_view href = trim_view(n->has_attr("href") ? n->attr("href") : n->attr("xlink:href"));
+    if (!ascii_istarts_with(href, "data:")) return;
+    auto& cached = ctx.images[n];
+    if (!cached) {
+        cached = std::make_unique<Image>();
+        std::vector<uint8_t> file;
+        std::string type;
+        decode_data_url(href.substr(5), type, file);
+        decode_image(file.data(), file.size(), *cached);
+    }
+    const Image& img = *cached;
+    if (!img.valid()) return;
+    const float iw = static_cast<float>(img.width), ih = static_cast<float>(img.height);
+    float x = 0, y = 0, bw = 0, bh = 0;
+    parse_svg_px_length(n->attr("x"), x);
+    parse_svg_px_length(n->attr("y"), y);
+    const bool has_w = parse_svg_px_length(n->attr("width"), bw), has_h = parse_svg_px_length(n->attr("height"), bh);
+    if (!has_w) bw = has_h ? bh * iw / ih : iw;
+    if (!has_h) bh = has_w ? bw * ih / iw : ih;
+    if (!(bw > 0.0f) || !(bh > 0.0f)) return;
+
+    // preserveAspectRatio: [none | x(Min|Mid|Max)Y(Min|Mid|Max)] [meet | slice]
+    const std::string_view par = trim_view(n->attr("preserveaspectratio"));
+    const std::string fit = ascii_lower(par);
+    auto has = [&](std::string_view word) { return std::string_view(fit).find(word) != std::string_view::npos; };
+    Rect at{x, y, bw, bh};
+    if (!ascii_istarts_with(par, "none")) {
+        const bool slice = has("slice");
+        const float k = slice ? std::max(bw / iw, bh / ih) : std::min(bw / iw, bh / ih);
+        at.w = iw * k;
+        at.h = ih * k;
+        at.x += (bw - at.w) * (has("xmin") ? 0.0f : has("xmax") ? 1.0f : 0.5f);
+        at.y += (bh - at.h) * (has("ymin") ? 0.0f : has("ymax") ? 1.0f : 0.5f);
+    }
+    PatternTile tile;
+    tile.repeat = false;
+    tile.premul = true;
+    // Averages what is drawn much smaller
+    auto side = [](float drawn, int full) { return std::clamp(static_cast<int>(std::ceil(drawn)), 1, full); };
+    tile.w = side(at.w * std::hypot(m.a, m.b), img.width);
+    tile.h = side(at.h * std::hypot(m.c, m.d), img.height);
+    tile.rgba = area_downscale_premul(img.rgba.data(), img.width, img.height, false, tile.w, tile.h);
+    Mat2D inv;
+    if (tile.rgba.empty() || !m.mul(Mat2D{at.w / static_cast<float>(tile.w), 0, 0, at.h / static_cast<float>(tile.h), at.x, at.y}).invert(inv)) return;
+    tile.px_to_tile = inv;
+    const float x0 = std::max(x, at.x), y0 = std::max(y, at.y), x1 = std::min(x + bw, at.x + at.w), y1 = std::min(y + bh, at.y + at.h);
+    raster_polys(rgba, w, h, rect_poly({x0, y0, x1 - x0, y1 - y0}, m), Color::white(), opacity, false, nullptr, &tile);
+}
+
 void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
                     uint8_t* rgba, int w, int h, int use_depth,
                     bool is_ref_root, uint8_t done) {
@@ -1525,6 +1584,10 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     std::vector<Subpath> polys;
 
     if (st.visible) {
+        if (n->tag == "image") {
+            draw_image(n, m, st.opacity, ctx, rgba, w, h);
+            return;
+        }
         if (n->tag == "path" && n->has_attr("d")) {
             parse_path_d(n->attr("d"), scale, polys);
         } else if (n->tag == "rect") {
