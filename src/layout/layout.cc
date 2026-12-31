@@ -2349,8 +2349,7 @@ struct LayoutCtx {
                     const auto& kst = style_of(k);
                     if (kst.display == Display::None) continue;
                     if (is_pct_len(kst.margin.left) || is_pct_len(kst.margin.right) ||
-                        is_pct_len(kst.padding.left) || is_pct_len(kst.padding.right) ||
-                        is_pct_len(kst.flex_basis)) {
+                        is_pct_len(kst.padding.left) || is_pct_len(kst.padding.right)) {
                         indep = false;
                     }
                     float kmar = (kst.margin.left.is_auto() ? 0.0f : std::max(0.0f, len(kst.margin.left, inner_max, kst.font_size))) +
@@ -2849,45 +2848,13 @@ struct LayoutCtx {
                                                       has_definite_h(cst.height, content_h) &&
                                                       cst.display != Display::Table && n->tag != "table";
                     ci.has_def_basis = has_explicit_basis || has_def_height_basis;
-                    if (ci.has_def_basis) {
-                        const Length& blen = has_explicit_basis ? cst.flex_basis : cst.height;
-                        float b = len(blen, std::max(0.0f, content_h), cst.font_size);
-                        if (cst.box_sizing == BoxSizing::ContentBox) b += vpb;
-                        ci.raw_basis = std::max(0.0f, b);
-                        // CSS Flexbox L1 §4.5 / §9.2: in an auto-height column container, `flex: 1`
-                        // (`flex-basis: 0`) must not collapse visible content to 0px height.
-                        if (has_explicit_basis && content_h <= 0.0f && ci.grow > 0.0f && ci.raw_basis <= vpb + 0.5f &&
-                            !is_scroll_overflow(cst.overflow_y) && cst.height.is_auto()) {
-                            auto* saved_abs = cur_pending_abs;
-                            auto* saved_fix = cur_pending_fixed;
-                            cur_pending_abs = &ci.pending_abs;
-                            cur_pending_fixed = &ci.pending_fixed;
-                            ci.laid = layout_element(n, content_w, content_h, 0.0f, 0.0f, ci.shrink_x);
-                            cur_pending_abs = saved_abs;
-                            cur_pending_fixed = saved_fix;
-                            float nat_h = ci.laid ? ci.laid->border_box.h : 0.0f;
-                            ci.raw_basis = std::max(ci.raw_basis, nat_h);
-                            ci.min_h = std::max(ci.min_h, nat_h);
-                            if (ci.max_h < ci.min_h) ci.max_h = ci.min_h;
-                            ci.has_def_basis = false;
-                        }
-                    } else {
+                    auto natural_h = [&]() {
                         const int h_key = has_pct_height(cst)
                             ? (content_h >= 0.0f ? static_cast<int>(std::round(content_h)) : -2)
                             : -1;
                         const ColNatHKey nat_key{n, static_cast<int>(std::round(content_w)), h_key, ci.shrink_x ? uint8_t(1) : uint8_t(0)};
-                        if (content_h > 0.0f && (ci.grow > 0.0f || ci.shrink > 0.0f)) {
-                            if (auto nit = col_nat_h_cache.find(nat_key); nit != col_nat_h_cache.end()) {
-                                ci.raw_basis = nit->second;
-                                if (!is_scroll_overflow(cst.overflow_y) && cst.height.is_auto() && cst.flex_basis.is_auto()) {
-                                    ci.min_h = std::max(ci.min_h, ci.raw_basis);
-                                    if (ci.max_h < ci.min_h) ci.max_h = ci.min_h;
-                                }
-                                solve_items.push_back({ci.raw_basis, ci.min_h, ci.max_h, ci.grow, ci.shrink, ci.mar_t + ci.mar_b});
-                                citems.push_back(std::move(ci));
-                                continue;
-                            }
-                        }
+                        if (content_h > 0.0f && (ci.grow > 0.0f || ci.shrink > 0.0f))
+                            if (auto nit = col_nat_h_cache.find(nat_key); nit != col_nat_h_cache.end()) return nit->second;
                         auto* saved_abs = cur_pending_abs;
                         auto* saved_fix = cur_pending_fixed;
                         cur_pending_abs = &ci.pending_abs;
@@ -2895,14 +2862,21 @@ struct LayoutCtx {
                         ci.laid = layout_element(n, content_w, content_h, 0.0f, 0.0f, ci.shrink_x);
                         cur_pending_abs = saved_abs;
                         cur_pending_fixed = saved_fix;
-                        ci.raw_basis = ci.laid ? ci.laid->border_box.h : 0.0f;
-                        col_nat_h_cache.emplace(nat_key, ci.raw_basis);
-                        // CSS Flexbox L1 §4.5: automatic minimum size prevents crushing auto-sized visible content
-                        if (!is_scroll_overflow(cst.overflow_y) && cst.height.is_auto() && cst.flex_basis.is_auto()) {
-                            ci.min_h = std::max(ci.min_h, ci.raw_basis);
-                            if (ci.max_h < ci.min_h) ci.max_h = ci.min_h;
-                        }
+                        const float h = ci.laid ? ci.laid->border_box.h : 0.0f;
+                        col_nat_h_cache.emplace(nat_key, h);
+                        return h;
+                    };
+                    // Automatic minimum size (CSS Flexbox L1 §4.5)
+                    const bool auto_min = cst.min_height.is_auto() && !has_scroll_overflow(cst) && !has_definite_h(cst.height, content_h);
+                    if (ci.has_def_basis) {
+                        const Length& blen = has_explicit_basis ? cst.flex_basis : cst.height;
+                        float b = len(blen, std::max(0.0f, content_h), cst.font_size);
+                        if (cst.box_sizing == BoxSizing::ContentBox) b += vpb;
+                        ci.raw_basis = std::max(vpb, b);
+                    } else {
+                        ci.raw_basis = natural_h();
                     }
+                    if (auto_min) ci.min_h = std::max(ci.min_h, std::min(ci.has_def_basis ? natural_h() : ci.raw_basis, ci.max_h));
                 }
                 solve_items.push_back({ci.raw_basis, ci.min_h, ci.max_h, ci.grow, ci.shrink, ci.mar_t + ci.mar_b});
                 citems.push_back(std::move(ci));

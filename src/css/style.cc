@@ -983,6 +983,20 @@ void parse_counter_list(std::string_view val, int default_num,
 }
 
 // Unknown names are valid, as they could be from @counter-style; they count in decimal numbers.
+bool parse_flex_basis(std::string_view v, Length& out, float font_px, float root_px, float vw, float vh) {
+    v = trim_view(v);
+    Length l = Length::max_content();
+    if (ascii_ieq(v, "auto")) l = Length::auto_len();
+    else if (!ascii_ieq(v, "content")) {
+        float n = 0.0f;
+        const size_t end = scan_css_number(v, n);
+        if (!parse_length(v, l, font_px, root_px, vw, vh) || l.is_auto() || l.unit == Length::Unit::Fr || n < 0.0f ||
+            (end == v.size() && n != 0.0f)) return false;
+    }
+    out = l;
+    return true;
+}
+
 ListStyle parse_list_style(std::string_view name) {
     static constexpr struct { std::string_view name; ListStyle style; } kStyles[] = {
         {"none", ListStyle::None}, {"disc", ListStyle::Disc}, {"circle", ListStyle::Circle}, {"square", ListStyle::Square},
@@ -3773,34 +3787,32 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         parse_int(val, st.order);
         break;
     case PropId::Flex: {
-        auto toks = split_css_tokens(val);
-        auto factor = [](std::string_view t, float& to) {
-            float f = 0.0f;
-            if (!parse_number(t, f) || f < 0.0f) return false;
-            to = f;
-            return true;
-        };
-        if (toks.size() == 1) {
-            if (ascii_ieq(toks[0], "none")) { st.flex_grow = 0; st.flex_shrink = 0; st.flex_basis = Length::auto_len(); }
-            else if (ascii_ieq(toks[0], "auto")) { st.flex_grow = 1; st.flex_shrink = 1; st.flex_basis = Length::auto_len(); }
-            else {
-                float g = 0;
-                if (factor(toks[0], g)) { st.flex_grow = g; st.flex_shrink = 1; st.flex_basis = Length::px(0); }
+        // none | [ <grow> <shrink>? || <basis> ], each missing part has its own default here
+        float grow = 1.0f, shrink = 1.0f;
+        Length basis = Length::pct(0.0f);
+        if (ascii_ieq(trim_view(val), "none")) {
+            grow = shrink = 0.0f;
+            basis = Length::auto_len();
+        } else {
+            const auto toks = split_css_tokens(val);
+            size_t numbers = 0, bases = 0, last_number = 0;
+            for (size_t i = 0; i < toks.size(); ++i) {
+                const std::string_view tok = toks[i];
+                float n = 0.0f;
+                const bool number = parse_number(tok, n);
+                if (number && numbers < 2 && (numbers == 0 || last_number + 1 == i)) {
+                    if (n < 0.0f) return;
+                    (numbers++ ? shrink : grow) = n;
+                    last_number = i;
+                } else if (bases++ || !parse_flex_basis(tok, basis, fp, root_font, vw, vh)) {
+                    return;
+                }
             }
-        } else if (toks.size() == 2) {
-            factor(toks[0], st.flex_grow);
-            // CSS Flexbox L1 §7.1.1: 2nd token with length/percent/auto is flex-basis, unitless number is flex-shrink
-            if (factor(toks[1], st.flex_shrink)) {
-                st.flex_basis = Length::px(0);
-            } else {
-                st.flex_shrink = 1.0f;
-                parse_length(toks[1], st.flex_basis, fp, root_font, vw, vh);
-            }
-        } else if (toks.size() >= 3) {
-            factor(toks[0], st.flex_grow);
-            factor(toks[1], st.flex_shrink);
-            parse_length(toks[2], st.flex_basis, fp, root_font, vw, vh);
+            if (toks.empty()) return;
         }
+        st.flex_grow = grow;
+        st.flex_shrink = shrink;
+        st.flex_basis = basis;
         break;
     }
     case PropId::FlexGrow:
@@ -3810,7 +3822,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::FlexBasis:
-        parse_length(val, st.flex_basis, fp, root_font, vw, vh);
+        parse_flex_basis(val, st.flex_basis, fp, root_font, vw, vh);
         break;
     case PropId::Gap:
     case PropId::GridGap: {

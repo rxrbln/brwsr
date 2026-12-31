@@ -1994,6 +1994,31 @@ void test_unknown_keywords() {
     CHECK(p["c"].white_space == WhiteSpace::Normal && p["c"].float_mode == FloatMode::None && !p["c"].pointer_events_none);
 }
 
+// The flex shorthand by its grammar, and the automatic minimum height of items in a column
+void test_flex_column_minimum() {
+    Styled p("#a { flex: 2 } #b { flex: 300px } #c { flex: 10% 3 4 } #d { flex: 1 1 0 } #e { flex: 0 auto } #f { flex: 5; flex: 1 2 3 } #g { flex: 5; flex: 1 4px 2 } #h { flex: none }",
+             "<i id=a></i><i id=b></i><i id=c></i><i id=d></i><i id=e></i><i id=f></i><i id=g></i><i id=h></i>");
+    auto is = [&](const char* id, float grow, float shrink, const Length& basis) {
+        return p[id].flex_grow == grow && p[id].flex_shrink == shrink && p[id].flex_basis == basis;
+    };
+    CHECK(is("a", 2, 1, Length::pct(0)) && is("b", 1, 1, Length::px(300)) && is("c", 3, 4, Length::pct(10)) && is("d", 1, 1, Length::px(0)));
+    CHECK(is("e", 0, 1, Length::auto_len()) && is("f", 5, 1, Length::pct(0)) && is("g", 5, 1, Length::pct(0)) && is("h", 0, 0, Length::auto_len()));
+
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0 } .c { display: flex; flex-direction: column; width: 100px } i { display: block; height: 300px }</style>
+        <div class=c style="min-height:100px"><div id=a style="flex:1 0 100px"><i></i></div><div id=b style="height:20px"></div></div>
+        <div class=c style="height:200px"><div id=c style="flex:1 1 0"><i></i></div></div>
+        <div class=c style="height:200px"><div id=d style="flex:1 1 0;min-height:0"><i></i></div></div>
+        <div class=c style="height:200px"><div id=e style="min-height:0"><i></i></div></div>
+        <div class=c style="height:200px"><div id=f style="flex:1;overflow:hidden"><i></i></div></div>
+        <div class=c><div id=g style="flex:1;min-height:0"><i></i></div></div>
+        <div class=c style="height:200px"><div id=h style="flex:1;max-height:250px"><i></i></div></div>)", Url::parse("https://flex.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("a").h == 300.0f && rect("b").y == 300.0f && rect("c").h == 300.0f && rect("d").h == 200.0f);
+    CHECK(rect("e").h == 200.0f && rect("f").h == 200.0f && rect("g").h == 300.0f && rect("h").h == 250.0f);
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -2375,6 +2400,7 @@ void run_css_tests() {
     test_generated_items();
     test_overflow_wrap();
     test_unknown_keywords();
+    test_flex_column_minimum();
     test_grid_item_percentages();
     test_open_functions();
     test_inline_priority();

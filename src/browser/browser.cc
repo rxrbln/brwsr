@@ -2086,6 +2086,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = st.min_height.is_auto() ? "auto" : fmt_px(st.min_height.resolve(vh, st.font_size, root_font_px, vw, vh));
             return true;
         }
+        if (prop == "flex-basis" || prop == "flex") {
+            const Length& b = st.flex_basis;
+            out = b.is_auto() ? "auto" : b.unit == Length::Unit::MaxContent ? "content" : b.unit == Length::Unit::Percent
+                ? fmt_num(b.value) + "%" : fmt_px(b.resolve(vw, st.font_size, root_font_px, vw, vh));
+            if (prop == "flex") out = fmt_num(st.flex_grow) + " " + fmt_num(st.flex_shrink) + " " + out;
+            return true;
+        }
         if (prop == "max-height") {
             out = st.max_height.is_auto() ? "none" : fmt_px(st.max_height.resolve(vh, st.font_size, root_font_px, vw, vh));
             return true;
