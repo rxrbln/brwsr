@@ -5514,7 +5514,9 @@ void Browser::update_page(bool load_page_iframes) {
             if (_layout_node_died) _doc->dirty_layout = true;
             if (_doc->needs_style_recompute()) recompute_styles();
             if (_doc->dirty_layout || !_layout || _layout_node_died) {
-                _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+                do {
+                    _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+                } while (load_wanted_fonts());
                 _layout_node_died = false;
                 report_truncated_layout(_layout.get());
                 _doc->dirty_layout = false;
