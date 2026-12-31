@@ -152,60 +152,68 @@ void AsyncBrowserHost::stop_load() {
     _dirty_present = true;
 }
 
+WindowState AsyncBrowserHost::window_state(const Browser& browser, const WindowState& last) {
+    WindowState st;
+    st.content_w = browser.content_width();
+    st.content_h = browser.content_height();
+    st.layout_w = browser.layout_width();
+    st.layout_h = browser.layout_height();
+    st.base_zoom = browser.base_zoom();
+    st.zoom_min = browser.zoom_min();
+    st.zoom_max = browser.zoom_max();
+    st.user_scalable = browser.user_scalable();
+    st.title = browser.window_title();
+    st.url = browser.current_url().valid ? browser.current_url().str() : std::string();
+    st.can_back = browser.can_go_back();
+    st.can_forward = browser.can_go_forward();
+    st.active_tab = browser.active_tab_index();
+    st.is_bookmarked = browser.is_current_bookmarked();
+    st.find_open = browser.find_open();
+    st.find_query = browser.find_query();
+    st.find_matches = browser.find_match_count();
+    st.find_active = browser.find_active_index();
+
+    std::vector<std::string> titles;
+    titles.reserve(browser.tabs().size());
+    for (size_t i = 0; i < browser.tabs().size(); ++i) titles.push_back(browser.tab_label(i));
+    st.tab_titles = last.tab_titles && *last.tab_titles == titles
+        ? last.tab_titles : std::make_shared<std::vector<std::string>>(std::move(titles));
+
+    const auto& bms = browser.bookmarks();
+    const bool same_bms = last.bookmarks && std::equal(bms.begin(), bms.end(), last.bookmarks->begin(), last.bookmarks->end(),
+        [](const BookmarkEntry& a, const BookmarkEntry& b) { return a.url == b.url && a.title == b.title; });
+    st.bookmarks = same_bms ? last.bookmarks : std::make_shared<std::vector<BookmarkEntry>>(bms);
+
+    const auto& hist = browser.browsing_history();
+    const auto hist_end = hist.begin() + static_cast<ptrdiff_t>(std::min<size_t>(64, hist.size()));
+    const bool same_hist = last.recent_history && std::equal(hist.begin(), hist_end, last.recent_history->begin(), last.recent_history->end(),
+        [](const HistoryEntry& a, const HistoryEntry& b) { return a.timestamp == b.timestamp && a.url == b.url && a.title == b.title; });
+    st.recent_history = same_hist ? last.recent_history : std::make_shared<std::vector<HistoryEntry>>(hist.begin(), hist_end);
+    return st;
+}
+
+void AsyncBrowserHost::publish(std::shared_ptr<const FrameSnapshot> snap) {
+    {
+        std::lock_guard<std::mutex> lk(_snap_mu);
+        _published_snap = std::move(snap);
+    }
+    _n_published.fetch_add(1, std::memory_order_acq_rel);
+    PlatformWindow::wake_event_loop();
+}
+
 void AsyncBrowserHost::publish_snapshot(Browser& browser, EngineSnapCache& cache,
                                         bool loading, float progress, uint64_t nav_gen) {
     auto snap = std::make_shared<FrameSnapshot>();
+    static_cast<WindowState&>(*snap) = cache.published = window_state(browser, cache.published);
     snap->dl = browser.page_display_list_snapshot();
     if (!snap->dl) {
         auto copy = std::make_shared<DisplayList>();
         browser.copy_page_display_list(*copy);
         snap->dl = std::move(copy);
     }
-    snap->content_w = browser.content_width();
-    snap->content_h = browser.content_height();
-    snap->layout_w = browser.layout_width();
-    snap->layout_h = browser.layout_height();
-    snap->base_zoom = browser.base_zoom();
-    snap->zoom_min = browser.zoom_min();
-    snap->zoom_max = browser.zoom_max();
-    snap->user_scalable = browser.user_scalable();
-    snap->title = browser.window_title();
-    snap->url = browser.current_url().valid ? browser.current_url().str() : std::string();
     snap->loading = loading;
     snap->load_progress = progress;
-    snap->can_back = browser.can_go_back();
-    snap->can_forward = browser.can_go_forward();
     snap->nav_gen = nav_gen;
-
-    // Rebuild tab_titles only when titles/count changed
-    const auto& tabs = browser.tabs();
-    bool tabs_changed = (!cache.tab_titles || cache.tab_titles->size() != tabs.size());
-    if (!tabs_changed) {
-        for (size_t i = 0; i < tabs.size(); ++i) {
-            const auto& t = tabs[i];
-            std::string lbl = t.title;
-            if (lbl.empty()) lbl = t.url.valid ? (t.url.host.empty() ? t.url.str() : t.url.host) : "New Tab";
-            if ((*cache.tab_titles)[i] != lbl) { tabs_changed = true; break; }
-        }
-    }
-    if (tabs_changed) {
-        auto titles = std::make_shared<std::vector<std::string>>();
-        titles->reserve(tabs.size());
-        for (const auto& t : tabs) {
-            std::string lbl = t.title;
-            if (lbl.empty()) lbl = t.url.valid ? (t.url.host.empty() ? t.url.str() : t.url.host) : "New Tab";
-            titles->push_back(std::move(lbl));
-        }
-        cache.tab_titles = std::move(titles);
-    }
-    snap->tab_titles = cache.tab_titles;
-
-    snap->active_tab = browser.active_tab_index();
-    snap->is_bookmarked = browser.is_current_bookmarked();
-    snap->find_open = browser.find_open();
-    snap->find_query = browser.find_query();
-    snap->find_matches = browser.find_match_count();
-    snap->find_active = browser.find_active_index();
     snap->has_overlay = browser.has_interactive_overlay();
 
     // Reuse a shared empty overlay vector when no overlays/banners are active
@@ -220,52 +228,11 @@ void AsyncBrowserHost::publish_snapshot(Browser& browser, EngineSnapCache& cache
         cache.overlay_cmds = std::move(ov);
     }
     snap->overlay_cmds = cache.overlay_cmds;
-
-    // Rebuild bookmarks shared_ptr only when bookmarks changed
-    const auto& bms = browser.bookmarks();
-    bool bms_changed = (!cache.bookmarks || cache.bookmarks->size() != bms.size());
-    if (!bms_changed) {
-        for (size_t i = 0; i < bms.size(); ++i) {
-            if ((*cache.bookmarks)[i].url != bms[i].url || (*cache.bookmarks)[i].title != bms[i].title) {
-                bms_changed = true;
-                break;
-            }
-        }
-    }
-    if (bms_changed) {
-        cache.bookmarks = std::make_shared<std::vector<BookmarkEntry>>(bms);
-    }
-    snap->bookmarks = cache.bookmarks;
-    snap->recent_history = cache.recent_history;
     snap->scrollable_regions = browser.scrollable_regions_snapshot();
     snap->view_scroll_x = browser.scroll_x();
     snap->view_scroll_y = browser.scroll_y();
     snap->view_zoom = browser.zoom_scale();
-    const auto& hist = browser.browsing_history();
-    const size_t hlim = std::min<size_t>(64, hist.size());
-    bool hist_changed = (!cache.recent_history || cache.recent_history->size() != hlim);
-    if (!hist_changed && hlim > 0) {
-        const auto& c0 = cache.recent_history->front();
-        const auto& cl = cache.recent_history->back();
-        const auto& h0 = hist.front();
-        const auto& hl = hist[hlim - 1];
-        if (c0.url != h0.url || c0.timestamp != h0.timestamp || c0.title != h0.title ||
-            cl.url != hl.url || cl.timestamp != hl.timestamp) {
-            hist_changed = true;
-        }
-    }
-    if (hist_changed) {
-        auto rh = std::make_shared<std::vector<HistoryEntry>>();
-        rh->assign(hist.begin(), hist.begin() + static_cast<ptrdiff_t>(hlim));
-        cache.recent_history = std::move(rh);
-    }
-    snap->recent_history = cache.recent_history;
-
-    {
-        std::lock_guard<std::mutex> lk(_snap_mu);
-        _published_snap = std::move(snap);
-    }
-    PlatformWindow::wake_event_loop();
+    publish(std::move(snap));
 }
 
 void AsyncBrowserHost::engine_loop() {
@@ -297,41 +264,18 @@ void AsyncBrowserHost::engine_loop() {
         active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
         browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
         auto snap = std::make_shared<FrameSnapshot>();
-        snap->dl = browser->page_display_list_snapshot();
-        snap->content_w = browser->content_width();
-        snap->content_h = browser->content_height();
-        snap->layout_w = browser->layout_width();
-        snap->layout_h = browser->layout_height();
-        snap->base_zoom = browser->base_zoom();
-        snap->zoom_min = browser->zoom_min();
-        snap->zoom_max = browser->zoom_max();
-        snap->user_scalable = browser->user_scalable();
-        snap->title = browser->window_title();
+        // The old tabs and page stay visible until the new page arrives
+        static_cast<WindowState&>(*snap) = window_state(*browser, snap_cache.published);
         snap->url = std::string(url);
+        snap_cache.published = *snap;
+        snap->dl = browser->page_display_list_snapshot();
         snap->loading = true;
         snap->load_progress = 0.08f;
-        snap->can_back = browser->can_go_back();
-        snap->can_forward = browser->can_go_forward();
         snap->nav_gen = active_nav_gen;
-        // Preserve cached tab bar & chrome metadata so UI never flashes/collapses on link clicks
-        snap->tab_titles = snap_cache.tab_titles;
-        snap->active_tab = browser->active_tab_index();
-        snap->is_bookmarked = browser->is_current_bookmarked();
-        snap->find_open = browser->find_open();
-        snap->find_query = browser->find_query();
-        snap->find_matches = browser->find_match_count();
-        snap->find_active = browser->find_active_index();
-        snap->has_overlay = false;
         snap->overlay_cmds = snap_cache.empty_overlay;
-        snap->bookmarks = snap_cache.bookmarks;
-        snap->recent_history = snap_cache.recent_history;
         last_pub_loading = true;
         last_pub_nav_gen = active_nav_gen;
-        {
-            std::lock_guard<std::mutex> lk(_snap_mu);
-            _published_snap = std::move(snap);
-        }
-        PlatformWindow::wake_event_loop();
+        publish(std::move(snap));
     });
     browser->set_progress_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_dl_gen, &last_pub_loading, &last_pub_nav_gen](float prog, bool has_dl) {
         if (_quit.load(std::memory_order_acquire)) return;
@@ -567,13 +511,12 @@ void AsyncBrowserHost::engine_loop() {
         // Background page tick: drains completed async images, ticks CSS animations,
         // media playback, and JS timers — never touching GPU or OS window.
         bool changed = browser->tick_frame(false, dt);
-        if (changed || batch_needs_update || force_publish) {
-            browser->update();
-            uint64_t cur_gen = browser->display_list().generation;
-            if (cur_gen != last_pub_dl_gen || force_publish) {
-                last_pub_dl_gen = cur_gen;
-                publish_snapshot(*browser, snap_cache, false, 0.0f, active_nav_gen);
-            }
+        if (changed || batch_needs_update || force_publish) browser->update();
+        const uint64_t cur_gen = browser->display_list().generation;
+        if (cur_gen != last_pub_dl_gen || force_publish ||
+            window_state(*browser, snap_cache.published) != snap_cache.published) {
+            last_pub_dl_gen = cur_gen;
+            publish_snapshot(*browser, snap_cache, false, 0.0f, active_nav_gen);
         }
 
         if (had_cmds || changed || force_publish || browser->needs_redraw() || browser->has_pending_navigation()) {
@@ -585,12 +528,13 @@ void AsyncBrowserHost::engine_loop() {
     browser->set_async_wakeup_callback(nullptr);
 }
 
+std::shared_ptr<const FrameSnapshot> AsyncBrowserHost::latest_snapshot() const {
+    std::lock_guard<std::mutex> lk(_snap_mu);
+    return _published_snap;
+}
+
 void AsyncBrowserHost::sync_snapshot_on_main() {
-    std::shared_ptr<const FrameSnapshot> latest;
-    {
-        std::lock_guard<std::mutex> lk(_snap_mu);
-        latest = _published_snap;
-    }
+    std::shared_ptr<const FrameSnapshot> latest = latest_snapshot();
     if (!latest || latest == _active_snap) return;
 
     const bool nav_changed = (latest->nav_gen != _last_nav_gen);

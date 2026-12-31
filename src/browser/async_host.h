@@ -24,9 +24,9 @@
 
 namespace brwsr {
 
-// Immutable snapshot published from the Engine Thread to the Main GUI/Compositor Thread.
-struct FrameSnapshot {
-    std::shared_ptr<const DisplayList> dl;
+// What the window shows around the page and how the view may move. It can change without a new display
+// list, so the engine compares it after every tick. Lists are shared until their content changes.
+struct WindowState {
     float content_w = 0.0f;
     float content_h = 0.0f;
     float layout_w = 1280.0f;
@@ -37,13 +37,8 @@ struct FrameSnapshot {
     bool  user_scalable = true;
     std::string title;
     std::string url;
-    bool  loading = false;
-    float load_progress = 0.0f;
     bool  can_back = false;
     bool  can_forward = false;
-    uint64_t nav_gen = 0;
-
-    // Interactive UX state synced from Engine Thread (immutable cached shared_ptrs)
     std::shared_ptr<const std::vector<std::string>> tab_titles;
     int   active_tab = 0;
     bool  is_bookmarked = false;
@@ -51,10 +46,20 @@ struct FrameSnapshot {
     std::string find_query;
     size_t find_matches = 0;
     int   find_active = -1;
-    bool  has_overlay = false;
-    std::shared_ptr<const std::vector<DrawCmd>> overlay_cmds;
     std::shared_ptr<const std::vector<BookmarkEntry>> bookmarks;
     std::shared_ptr<const std::vector<HistoryEntry>> recent_history;
+
+    bool operator==(const WindowState&) const = default;
+};
+
+// Immutable snapshot published from the Engine Thread to the Main GUI/Compositor Thread.
+struct FrameSnapshot : WindowState {
+    std::shared_ptr<const DisplayList> dl;
+    bool  loading = false;
+    float load_progress = 0.0f;
+    uint64_t nav_gen = 0;
+    bool  has_overlay = false;
+    std::shared_ptr<const std::vector<DrawCmd>> overlay_cmds;
     std::shared_ptr<const std::vector<ScrollableRegion>> scrollable_regions;
     bool  restore_view = false;
     float view_scroll_x = 0.0f;
@@ -86,6 +91,8 @@ public:
     void render_software();
     const SoftwareRenderer& software_renderer() const { return _sw; }
     std::string window_title() const;
+    uint64_t published_snapshots() const { return _n_published.load(std::memory_order_acquire); }
+    std::shared_ptr<const FrameSnapshot> latest_snapshot() const;
 
     void shutdown();
 
@@ -129,15 +136,16 @@ private:
     };
 
     struct EngineSnapCache {
-        std::shared_ptr<const std::vector<std::string>>   tab_titles;
+        WindowState published;
         std::shared_ptr<const std::vector<DrawCmd>>       overlay_cmds;
-        std::shared_ptr<const std::vector<BookmarkEntry>> bookmarks;
-        std::shared_ptr<const std::vector<HistoryEntry>>  recent_history;
         std::shared_ptr<const std::vector<DrawCmd>>       empty_overlay;
         std::vector<DrawCmd> scratch_overlay;
     };
 
     void engine_loop();
+    // The state now; reuses the lists of `last` that did not change
+    static WindowState window_state(const Browser& browser, const WindowState& last);
+    void publish(std::shared_ptr<const FrameSnapshot> snap);
     void publish_snapshot(Browser& browser, EngineSnapCache& cache, bool loading, float progress, uint64_t nav_gen);
     void enqueue(UiCmd cmd);
     void sync_snapshot_on_main();
@@ -213,6 +221,7 @@ private:
     // Cross-thread synchronization
     mutable std::mutex                   _snap_mu;
     std::shared_ptr<const FrameSnapshot> _published_snap;
+    std::atomic<uint64_t>                _n_published{0};
 
     std::mutex              _cmd_mu;
     std::condition_variable _cmd_cv;

@@ -957,6 +957,41 @@ void test_time_limit_ends_with_script() {
     CHECK(large < small * 40 + 100);
 }
 
+// The window follows changes of the page that need no new display list, and an idle page publishes nothing.
+void test_window_state_on_engine_thread() {
+#ifndef BRWSR_KRNL
+    AsyncBrowserHost host(400, 300);
+    auto wait = [&](int ms, auto&& done) {
+        for (int i = 0; i < ms && !done(); i += 5) {
+            host.tick_compositor(false, 0.005f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return done();
+    };
+    host.navigate("data:text/html,<title>one</title><p>text</p><script>window.n = 0; setInterval(function() { ++n }, 10);"
+                  "document.addEventListener('keydown', function() { setTimeout(function() { document.title = 'two' }, 30) })</script>");
+    auto title_is = [&](const char* t) { return host.window_title().compare(0, 3, t) == 0; };
+    CHECK(wait(8000, [&]() { const auto s = host.latest_snapshot(); return title_is("one") && s && !s->loading; }));
+    wait(300, []() { return false; });
+    const uint64_t idle = host.published_snapshots();
+    const auto before = host.latest_snapshot();
+    wait(400, []() { return false; });
+    CHECK(host.published_snapshots() == idle); // about 40 timer ticks
+
+    InputEvent key{};
+    key.type = EventType::KeyDown;
+    key.key = KeyCode::Tab;
+    key.key_name = "Tab";
+    host.handle_event(key);
+    CHECK(wait(4000, [&]() { return title_is("two"); }));
+    const auto after = host.latest_snapshot();
+    CHECK(after->dl && before->dl && after->dl->generation == before->dl->generation);
+    CHECK(before->tab_titles && before->tab_titles->size() == 1 && before->tab_titles->front() == "one");
+    CHECK(after->tab_titles && after->tab_titles->size() == 1 && after->tab_titles->front() == "two");
+    CHECK(after->bookmarks == before->bookmarks && after->recent_history == before->recent_history);
+#endif
+}
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -1227,6 +1262,7 @@ void run_life_tests() {
     test_deep_layout_on_engine_thread();
     test_errors_in_host_calls();
     test_time_limit_ends_with_script();
+    test_window_state_on_engine_thread();
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();

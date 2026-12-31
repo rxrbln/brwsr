@@ -4728,10 +4728,7 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
                 DisplayList::fill_rect_into(dst, {tx + 4.0f, 3.0f, std::max(0.0f, tab_w - 8.0f), 2.0f},
                                             Color::rgb(56, 189, 248));
             }
-            std::string label = _tabs[static_cast<size_t>(i)].title;
-            if (label.empty()) label = _tabs[static_cast<size_t>(i)].url.valid
-                ? _tabs[static_cast<size_t>(i)].url.host : "New Tab";
-            if (label.empty()) label = "New Tab";
+            std::string label = tab_label(static_cast<size_t>(i));
             DisplayList::push_clip_into(dst, {tx + 6.0f, 4.0f, std::max(0.0f, tab_w - 24.0f), tbh - 6.0f});
             DrawCmd tt;
             tt.op = DrawOp::Text;
@@ -8232,6 +8229,15 @@ void Browser::copy_page_display_list(DisplayList& out) const {
 // Multi-Tab UI
 // ---------------------------------------------------------------------------
 
+std::string Browser::tab_label(size_t index) const {
+    const TabState& t = _tabs[index];
+    const bool active = static_cast<int>(index) == _active_tab;
+    const std::string& title = active && _doc ? _doc->title : t.title;
+    if (!title.empty()) return title;
+    const Url& u = active ? _current_url : t.url;
+    return !u.valid ? "New Tab" : u.host.empty() ? u.str() : u.host;
+}
+
 void Browser::save_active_tab_state() {
     if (_tabs.empty()) {
         _tabs.push_back(TabState{});
@@ -8240,8 +8246,7 @@ void Browser::save_active_tab_state() {
     _active_tab = std::clamp(_active_tab, 0, static_cast<int>(_tabs.size()) - 1);
     TabState& t = _tabs[static_cast<size_t>(_active_tab)];
     t.url = _current_url;
-    t.title = (_doc && !_doc->title.empty()) ? _doc->title
-              : (_current_url.valid ? (_current_url.host.empty() ? _current_url.str() : _current_url.host) : "New Tab");
+    t.title = tab_label(static_cast<size_t>(_active_tab));
     t.html_cache = _active_html_source;
     t.history = _history;
     t.history_idx = _history_idx;
@@ -8259,8 +8264,7 @@ void Browser::sync_active_tab_meta() {
     _active_tab = std::clamp(_active_tab, 0, static_cast<int>(_tabs.size()) - 1);
     TabState& t = _tabs[static_cast<size_t>(_active_tab)];
     t.url = _current_url;
-    t.title = (_doc && !_doc->title.empty()) ? _doc->title
-              : (_current_url.valid ? (_current_url.host.empty() ? _current_url.str() : _current_url.host) : "New Tab");
+    t.title = tab_label(static_cast<size_t>(_active_tab));
     t.html_cache = _active_html_source;
     t.history = _history;
     t.history_idx = _history_idx;

@@ -220,6 +220,8 @@ public:
     size_t tab_count() const { return _tabs.size(); }
     int active_tab_index() const { return _active_tab; }
     const std::vector<TabState>& tabs() const { return _tabs; }
+    // Title of a tab, or where it is; the active tab follows its document
+    std::string tab_label(size_t index) const;
     int new_tab(std::string_view url = "about:home", bool switch_to = true, const RequestPolicy& policy = {});
     void close_tab(int index = -1);
     void switch_tab(int index);
