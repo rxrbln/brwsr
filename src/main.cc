@@ -62,6 +62,9 @@ bool parse_point(const char* s, int& x, int& y) {
 
 } // namespace
 
+#ifdef BRWSR_KRNL
+extern "C" // the startup code looks for the plain name
+#endif
 int main(int argc, char** argv) {
     std::string url = "about:home";
     std::string dump_png, dump_ppm, dump_bmp;

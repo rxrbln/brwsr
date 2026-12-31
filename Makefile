@@ -98,7 +98,7 @@ HOST_OBJ := $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src
 MAIN_OBJ := $(BUILD)/host/src/main.o
 TEST_OBJ := $(patsubst %.cc,$(BUILD)/host/%.o,$(sort $(wildcard tests/test_*.cc)))
 
-.PHONY: all test test-asan test-tsan krnl clean FORCE
+.PHONY: all test test-asan test-tsan krnl krnl-link clean FORCE
 
 all: $(BUILD)/brwsr
 
@@ -151,19 +151,14 @@ test-tsan:
 # Native krnl user-space build (freestanding C++20 over wm-srv, libGL, /net)
 # ---------------------------------------------------------------------------
 ARCH ?= x86_64
-KRNL_CXX ?= clang++
-KRNL_LD  ?= ld.lld
 KRNL_DIR := $(BUILD)/krnl/$(ARCH)
-KRNL_TRIPLE := $(if $(filter x86_64,$(ARCH)),x86_64-none-elf,$(ARCH)-none-elf)
-KRNL_ARCH32 := x86 i386 i486 i586 i686 arm arm32 riscv32 ppc ppc32 powerpc sparc mips mipsel m68k sh sh4
-KRNL_LD_SCRIPT := $(if $(and $(filter $(KRNL_ARCH32),$(ARCH)),$(wildcard krnl/user/user32.ld)),krnl/user/user32.ld,krnl/user/user64.ld)
-
-KRNL_CXXFLAGS := --target=$(KRNL_TRIPLE) -ffreestanding -fno-pic -fno-pie \
-	-ftls-model=local-exec -std=c++20 -O2 -Wall -Wextra -Werror \
-	-fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit \
-	-fno-c++-static-destructors -nostdinc++ -ffunction-sections -fdata-sections \
-	-DBRWSR_HAS_GL -DBRWSR_KRNL \
-	-Isrc -Ikrnl/include -Ikrnl/include/c++ -Ikrnl/include/libc -Ikrnl/user -Ikrnl/lib -MMD -MP
+# krnl's kit for programs outside its tree: compiler, flags and libraries of the architecture
+KRNL_SDK := krnl/build/$(ARCH)/sdk.mk
+ifneq ($(filter krnl-link $(KRNL_DIR)/%,$(MAKECMDGOALS)),)
+include $(KRNL_SDK)
+endif
+KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -Wall -Wextra -Werror -DBRWSR_HAS_GL -DBRWSR_KRNL \
+	-Isrc -isystem krnl/lib -MMD -MP
 
 KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
 KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
@@ -172,16 +167,14 @@ $(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
 
 $(KRNL_DIR)/%.o: %.cc
 	@mkdir -p $(dir $@)
-	$(KRNL_CXX) $(KRNL_CXXFLAGS) -c -o $@ $<
+	$(KRNL_CXX) $(KRNL_APP_CXXFLAGS) -c -o $@ $<
 
-krnl-libs:
-	$(MAKE) -C krnl ARCH=$(ARCH) build/$(ARCH)/libc.a build/$(ARCH)/libcxx.a build/$(ARCH)/libusr.a build/$(ARCH)/libgl.a
+krnl:
+	$(MAKE) -C krnl ARCH=$(ARCH) sdk
+	$(MAKE) ARCH=$(ARCH) krnl-link
 
-krnl: krnl-libs $(KRNL_OBJ)
-	$(KRNL_LD) -T $(KRNL_LD_SCRIPT) -z max-page-size=4096 --gc-sections -nostdlib \
-		-o $(KRNL_DIR)/brwsr.elf $(KRNL_OBJ) \
-		krnl/build/$(ARCH)/libgl.a krnl/build/$(ARCH)/libcxx.a \
-		krnl/build/$(ARCH)/libc.a krnl/build/$(ARCH)/libusr.a
+krnl-link: $(KRNL_OBJ)
+	$(KRNL_LD) $(KRNL_LDFLAGS) -o $(KRNL_DIR)/brwsr.elf $(KRNL_OBJ) $(KRNL_LIBS)
 
 clean:
 	rm -rf $(BUILD)
