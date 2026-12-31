@@ -17,6 +17,7 @@ USE_OPENSSL  ?= 1
 USE_RIVR_JS  ?= 1
 
 CORE_SRC := \
+	src/core/encoding.cc \
 	src/core/url.cc \
 	src/net/tls.cc \
 	src/net/http2.cc \
@@ -122,6 +123,7 @@ $(BUILD)/host/src/media/jit_dsp.o: src/media/jit_dsp.cc $(RIVR_LIB)
 	$(CXX) $(RIVR_JS_CXXFLAGS) -c -o $@ $<
 
 $(BUILD)/host/src/net/public_suffix.o: src/net/public_suffix_list.dat
+$(BUILD)/host/src/core/encoding.o: src/core/encodings.dat
 
 $(BUILD)/host/%.o: %.cc
 	@mkdir -p $(dir $@)
@@ -183,6 +185,7 @@ $(KRNL_DIR)/src/js/js_engine.o: KRNL_APP_CXXFLAGS += $(KRNL_JS_FLAGS) -Wno-unkno
 endif
 
 $(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
+$(KRNL_DIR)/src/core/encoding.o: src/core/encodings.dat
 
 $(KRNL_DIR)/%.o: %.cc
 	@mkdir -p $(dir $@)
