@@ -25,6 +25,9 @@
 #include <unistd.h>
 #ifndef BRWSR_KRNL
 #include <sys/random.h>
+#ifdef __APPLE__
+#include <stdlib.h>
+#endif
 #endif
 #else
 #include <time.h>
@@ -66,7 +69,10 @@ bool fill_ws_random(uint8_t* out, size_t n) {
 #else
     if (!out || n == 0) return true;
     size_t got = 0;
-#ifndef BRWSR_KRNL
+#if defined(__APPLE__)
+    arc4random_buf(out, n); // no getrandom() on macOS; kernel CSPRNG, cannot fail
+    return true;
+#elif !defined(BRWSR_KRNL)
     while (got < n) {
         ssize_t r = ::getrandom(out + got, n - got, 0);
         if (r > 0) {

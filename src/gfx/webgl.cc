@@ -45,7 +45,7 @@ constexpr uint64_t kMaxWebGlTexBytes        = 256ULL * 1024ULL * 1024ULL; // 256
 constexpr uint64_t kMaxWebGlBufferBytes     = 256ULL * 1024ULL * 1024ULL; // 256 MiB buffer cap
 
 constexpr uint32_t kGlDepthBufferBit        = 0x00000100u;
-constexpr uint32_t kGlStencilBufferBit      = 0x00000400u;
+[[maybe_unused]] constexpr uint32_t kGlStencilBufferBit      = 0x00000400u;
 constexpr uint32_t kGlColorBufferBit        = 0x00004000u;
 
 constexpr uint32_t kGlPoints                = 0x0000u;
@@ -55,7 +55,7 @@ constexpr uint32_t kGlTriangles             = 0x0004u;
 constexpr uint32_t kGlTriangleStrip         = 0x0005u;
 constexpr uint32_t kGlTriangleFan           = 0x0006u;
 
-constexpr uint32_t kGlBack                  = 0x0405u;
+[[maybe_unused]] constexpr uint32_t kGlBack                  = 0x0405u;
 
 constexpr uint32_t kGlCullFace              = 0x0B44u;
 constexpr uint32_t kGlDepthRange            = 0x0B70u;
@@ -73,9 +73,9 @@ constexpr uint32_t kGlUnpackRowLength       = 0x0CF2u;
 constexpr uint32_t kGlUnpackSkipRows        = 0x0CF3u;
 constexpr uint32_t kGlUnpackSkipPixels      = 0x0CF4u;
 constexpr uint32_t kGlUnpackAlignment       = 0x0CF5u;
-constexpr uint32_t kGlPackRowLength         = 0x0D02u;
-constexpr uint32_t kGlPackSkipRows          = 0x0D03u;
-constexpr uint32_t kGlPackSkipPixels        = 0x0D04u;
+[[maybe_unused]] constexpr uint32_t kGlPackRowLength         = 0x0D02u;
+[[maybe_unused]] constexpr uint32_t kGlPackSkipRows          = 0x0D03u;
+[[maybe_unused]] constexpr uint32_t kGlPackSkipPixels        = 0x0D04u;
 constexpr uint32_t kGlPackAlignment         = 0x0D05u;
 constexpr uint32_t kGlMaxTextureSize        = 0x0D33u;
 constexpr uint32_t kGlMaxViewportDims       = 0x0D3Au;
@@ -100,7 +100,7 @@ constexpr uint32_t kGlHalfFloatOes          = 0x8D61u;
 
 constexpr uint32_t kGlColor                 = 0x1800u;
 constexpr uint32_t kGlDepth                 = 0x1801u;
-constexpr uint32_t kGlStencil               = 0x1802u;
+[[maybe_unused]] constexpr uint32_t kGlStencil               = 0x1802u;
 
 constexpr uint32_t kGlDepthComponent        = 0x1902u;
 constexpr uint32_t kGlRed                   = 0x1903u;
@@ -114,11 +114,11 @@ constexpr uint32_t kGlVendor                = 0x1F00u;
 constexpr uint32_t kGlRenderer              = 0x1F01u;
 constexpr uint32_t kGlVersion               = 0x1F02u;
 
-constexpr uint32_t kGlNearest               = 0x2600u;
-constexpr uint32_t kGlTextureMagFilter      = 0x2800u;
-constexpr uint32_t kGlTextureMinFilter      = 0x2801u;
-constexpr uint32_t kGlTextureWrapS          = 0x2802u;
-constexpr uint32_t kGlTextureWrapT          = 0x2803u;
+[[maybe_unused]] constexpr uint32_t kGlNearest               = 0x2600u;
+[[maybe_unused]] constexpr uint32_t kGlTextureMagFilter      = 0x2800u;
+[[maybe_unused]] constexpr uint32_t kGlTextureMinFilter      = 0x2801u;
+[[maybe_unused]] constexpr uint32_t kGlTextureWrapS          = 0x2802u;
+[[maybe_unused]] constexpr uint32_t kGlTextureWrapT          = 0x2803u;
 constexpr uint32_t kGlPolygonOffsetUnits    = 0x2A00u;
 constexpr uint32_t kGlPolygonOffsetFill     = 0x8037u;
 constexpr uint32_t kGlPolygonOffsetFactor   = 0x8038u;
@@ -126,17 +126,17 @@ constexpr uint32_t kGlPolygonOffsetFactor   = 0x8038u;
 constexpr uint32_t kGlBlendColor            = 0x8005u;
 constexpr uint32_t kGlUnsignedShort4444     = 0x8033u;
 constexpr uint32_t kGlUnsignedShort5551     = 0x8034u;
-constexpr uint32_t kGlRgba8                 = 0x8058u;
-constexpr uint32_t kGlTextureBinding2D      = 0x8069u;
+[[maybe_unused]] constexpr uint32_t kGlRgba8                 = 0x8058u;
+[[maybe_unused]] constexpr uint32_t kGlTextureBinding2D      = 0x8069u;
 constexpr uint32_t kGlUnpackSkipImages      = 0x806Du;
 constexpr uint32_t kGlUnpackImageHeight     = 0x806Eu;
 constexpr uint32_t kGlSampleAlphaToCoverage = 0x809Eu;
 constexpr uint32_t kGlSampleCoverageCap     = 0x80A0u;
 constexpr uint32_t kGlSampleCoverageValue   = 0x80AAu;
-constexpr uint32_t kGlClampToEdge           = 0x812Fu;
+[[maybe_unused]] constexpr uint32_t kGlClampToEdge           = 0x812Fu;
 constexpr uint32_t kGlDepthComponent16      = 0x81A5u;
 constexpr uint32_t kGlDepthComponent24      = 0x81A6u;
-constexpr uint32_t kGlDepthStencilAttach    = 0x821Au;
+[[maybe_unused]] constexpr uint32_t kGlDepthStencilAttach    = 0x821Au;
 constexpr uint32_t kGlRg                    = 0x8227u;
 constexpr uint32_t kGlRgInteger             = 0x8228u;
 constexpr uint32_t kGlUnsignedShort565      = 0x8363u;
@@ -173,7 +173,7 @@ constexpr uint32_t kGlShaderType            = 0x8B4Fu;
 constexpr uint32_t kGlCompileStatus         = 0x8B81u;
 constexpr uint32_t kGlLinkStatus            = 0x8B82u;
 constexpr uint32_t kGlValidateStatus        = 0x8B83u;
-constexpr uint32_t kGlInfoLogLength         = 0x8B84u;
+[[maybe_unused]] constexpr uint32_t kGlInfoLogLength         = 0x8B84u;
 constexpr uint32_t kGlAttachedShaders       = 0x8B85u;
 constexpr uint32_t kGlActiveUniforms        = 0x8B86u;
 constexpr uint32_t kGlActiveAttributes      = 0x8B89u;
@@ -189,12 +189,12 @@ constexpr uint32_t kGlReadFramebufferBind   = 0x8CAAu;
 constexpr uint32_t kGlDepthComponent32f     = 0x8CACu;
 constexpr uint32_t kGlFramebufferComplete   = 0x8CD5u;
 constexpr uint32_t kGlMaxColorAttachments   = 0x8CDFu;
-constexpr uint32_t kGlColorAttachment0      = 0x8CE0u;
-constexpr uint32_t kGlDepthAttachment       = 0x8D00u;
-constexpr uint32_t kGlStencilAttachment     = 0x8D20u;
+[[maybe_unused]] constexpr uint32_t kGlColorAttachment0      = 0x8CE0u;
+[[maybe_unused]] constexpr uint32_t kGlDepthAttachment       = 0x8D00u;
+[[maybe_unused]] constexpr uint32_t kGlStencilAttachment     = 0x8D20u;
 constexpr uint32_t kGlFramebuffer           = 0x8D40u;
-constexpr uint32_t kGlRenderbuffer          = 0x8D41u;
-constexpr uint32_t kGlStencilIndex8         = 0x8D48u;
+[[maybe_unused]] constexpr uint32_t kGlRenderbuffer          = 0x8D41u;
+[[maybe_unused]] constexpr uint32_t kGlStencilIndex8         = 0x8D48u;
 constexpr uint32_t kGlRedInteger            = 0x8D94u;
 constexpr uint32_t kGlRgbInteger            = 0x8D98u;
 constexpr uint32_t kGlRgbaInteger           = 0x8D99u;
@@ -290,7 +290,7 @@ inline size_t pixel_bytes_per_pixel(uint32_t format, uint32_t type) {
     return comps * comp_sz;
 }
 
-inline void normalize_tex_format(uint32_t& internalformat, uint32_t& format, uint32_t& type, bool has_es3) {
+[[maybe_unused]] inline void normalize_tex_format(uint32_t& internalformat, uint32_t& format, uint32_t& type, bool has_es3) {
     if (type == kGlHalfFloatOes && has_es3) {
         type = kGlHalfFloat;
     }
@@ -313,7 +313,7 @@ inline void normalize_tex_format(uint32_t& internalformat, uint32_t& format, uin
     (void)format;
 }
 
-inline uint32_t normalize_rbo_format(uint32_t internalformat) {
+[[maybe_unused]] inline uint32_t normalize_rbo_format(uint32_t internalformat) {
     if (internalformat == kGlDepthStencil) return kGlDepth24Stencil8;
     return internalformat;
 }
@@ -343,7 +343,7 @@ inline bool compute_pixel_transfer_bytes_2d(int w, int h, uint32_t format, uint3
     return true;
 }
 
-inline bool compute_pixel_transfer_bytes_3d(int w, int h, int depth, uint32_t format, uint32_t type,
+[[maybe_unused]] inline bool compute_pixel_transfer_bytes_3d(int w, int h, int depth, uint32_t format, uint32_t type,
                                             int align_in, int row_len, int img_height,
                                             int skip_rows, int skip_pixels, int skip_images,
                                             uint64_t& out_bytes) {
@@ -444,7 +444,7 @@ inline bool prepare_unpacked_pixels_2d(int w, int h, uint32_t format, uint32_t t
     return true;
 }
 
-inline void transpose_matrices(int cols, int rows, const float* src, size_t count, std::vector<float>& dst) {
+[[maybe_unused]] inline void transpose_matrices(int cols, int rows, const float* src, size_t count, std::vector<float>& dst) {
     const size_t stride = static_cast<size_t>(cols) * static_cast<size_t>(rows);
     dst.resize(stride * count);
     for (size_t m = 0; m < count; ++m) {

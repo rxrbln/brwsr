@@ -2226,7 +2226,8 @@ void test_hit_test_live_stream_webrtc_and_benchmarks() {
     }
 
     // 4. End-to-end LiveBroadcaster (Capture -> H.264 + AAC -> RTMP 1.0 -> RtmpLoopbackServer)
-#if !defined(BRWSR_KRNL) && !defined(_WIN32)
+    // PosixTcpRtmpTransport exists only on hosted Linux (krnl/lib/media/rtmp.h)
+#if defined(__linux__) && !defined(BRWSR_KRNL)
     {
         int sv[2] = {-1, -1};
         if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
@@ -3899,7 +3900,7 @@ void test_agent4_net_security_quic() {
             brwsr::sockets::set_option(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
             struct sockaddr_in addr{};
             addr.sin_family = AF_INET;
-            addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             addr.sin_port = 0;
             bool listening = ::bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 &&
                              ::listen(srv, 16) == 0;
@@ -3907,7 +3908,7 @@ void test_agent4_net_security_quic() {
             if (listening) {
                 socklen_t alen = sizeof(addr);
                 ::getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen);
-                const uint16_t port = ::ntohs(addr.sin_port);
+                const uint16_t port = ntohs(addr.sin_port);
 
                 std::atomic<int> hits_cached{0};
                 std::atomic<int> hits_reval{0};

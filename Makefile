@@ -9,7 +9,13 @@ BITS     ?=
 BITS_FLAG := $(if $(filter 32,$(BITS)),-m32,)
 RIVR_BUILD ?= $(if $(or $(filter 32,$(BITS)),$(findstring -m32,$(CXX))),build32,build)
 
+HOST_OS  := $(shell uname -s)
+
 # Feature toggles for Linux host builds (set =0 for pure dependency-free builds)
+ifeq ($(HOST_OS),Darwin)
+# macOS has no GLX/EGL to load GL entry points from: composite with the software rasterizer
+USE_GL       ?= 0
+endif
 USE_SDL2     ?= 1
 USE_GL       ?= 1
 USE_FREETYPE ?= 0
@@ -82,6 +88,20 @@ endif
 ifeq ($(USE_OPENSSL),1)
 	HOST_CXXFLAGS += -DBRWSR_HAS_OPENSSL
 	HOST_LDFLAGS  += -lssl -lcrypto
+endif
+
+# macOS: SDL2 and OpenSSL come from Homebrew (OpenSSL is keg-only, outside the default search path)
+ifeq ($(HOST_OS),Darwin)
+BREW_PREFIX    ?= $(shell brew --prefix 2>/dev/null)
+OPENSSL_PREFIX ?= $(shell brew --prefix openssl 2>/dev/null)
+ifneq ($(BREW_PREFIX),)
+	HOST_CXXFLAGS += -isystem $(BREW_PREFIX)/include
+	HOST_LDFLAGS  += -L$(BREW_PREFIX)/lib
+endif
+ifneq ($(OPENSSL_PREFIX),)
+	HOST_CXXFLAGS += -isystem $(OPENSSL_PREFIX)/include
+	HOST_LDFLAGS  += -L$(OPENSSL_PREFIX)/lib
+endif
 endif
 
 RIVR_LIB :=

@@ -18,6 +18,10 @@
 #endif
 #include <unistd.h>
 
+#ifdef __APPLE__
+extern char** environ; // unistd.h declares it only on Linux
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>

@@ -22,7 +22,12 @@
 #include <string>
 #ifndef _WIN32
 #include <sys/file.h>
+#ifdef __APPLE__
+#include <dlfcn.h>
+#endif
+#ifdef __linux__
 #include <sys/prctl.h>
+#endif
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #endif
@@ -36,8 +41,17 @@ void run_frame_tests();
 #ifndef _WIN32
 // Takes the place of the one in the C library, to be a file system without locks
 static int g_flock_error = 0;
+#ifdef __APPLE__
+// macOS has no syscall(2) to reach the kernel's flock, and declares it without noexcept
+extern "C" int flock(int fd, int operation) {
+    if (!g_flock_error) {
+        static const auto next = reinterpret_cast<int (*)(int, int)>(::dlsym(RTLD_NEXT, "flock"));
+        return next(fd, operation);
+    }
+#else
 extern "C" int flock(int fd, int operation) noexcept {
     if (!g_flock_error) return static_cast<int>(::syscall(SYS_flock, fd, operation));
+#endif
     errno = g_flock_error;
     return -1;
 }
@@ -190,7 +204,9 @@ void test_origin_files() {
     CHECK(::pipe(ready) == 0);
     const pid_t child = ::fork();
     if (child == 0) {
+#ifdef __linux__
         ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
         const int fd = ::open(dir.path.c_str(), O_RDONLY | O_DIRECTORY);
         const char ok = ::flock(fd, LOCK_EX) == 0 && ::write(ready[1], "x", 1) == 1;
         for (;;) ::pause();

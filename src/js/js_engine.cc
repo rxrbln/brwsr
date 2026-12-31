@@ -60,9 +60,9 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic ignored "-Wclobbered"
-#endif
 #if __cplusplus >= 202002L
 #pragma GCC diagnostic ignored "-Wvolatile"
+#endif
 #endif
 #endif
 
@@ -652,6 +652,9 @@ static void sandbox_js_runtime(JSRuntime* rt) {
     u64 seed = 0;
 #if defined(_WIN32)
     if (try_webcrypto_random(reinterpret_cast<uint8_t*>(&seed), sizeof seed) && seed) rt->randomState = seed;
+#elif defined(__APPLE__)
+    arc4random_buf(&seed, sizeof seed);
+    if (seed) rt->randomState = seed;
 #elif !defined(BRWSR_KRNL)
     if (::getrandom(&seed, sizeof seed, 0) == static_cast<ssize_t>(sizeof seed) && seed) rt->randomState = seed;
 #else

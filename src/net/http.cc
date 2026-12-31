@@ -1454,7 +1454,7 @@ struct ScopedRequestDeadline {
 
 // Single-stream HTTP/2 connection state (used under BRWSR_KRNL fallback).
 struct H2ConnState {
-    static constexpr uint32_t kMaxStreamId = 0x7FFFFFFFu;
+    [[maybe_unused]] static constexpr uint32_t kMaxStreamId = 0x7FFFFFFFu;
     uint32_t next_stream_id = 1u;
     uint32_t pending_window_conn = 0;
     uint32_t peer_max_frame_size = 16384u;
