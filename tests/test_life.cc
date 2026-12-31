@@ -743,6 +743,33 @@ void test_handlers_destroy_target() {
     CHECK(fired > 300);
 }
 
+// A load that stops at any of its cancel points leaves a browser that can go on.
+void test_cancelled_load() {
+    const Url u = Url::parse("http://127.0.0.1:1/");
+    size_t checks = 0;
+    for (size_t stop_at = 0; stop_at <= checks; ++stop_at) {
+        InputPage p("<div id=w><p id=x>one</p><a href='javascript:void(0)'>a</a></div><script>window.kept = document.getElementById('x');"
+                    "setInterval(function() { kept.textContent += '.'; document.body.appendChild(document.createElement('p')); }, 1);"
+                    "document.addEventListener('mousemove', function() { kept.remove(); });</script>");
+        p.b.tick_frame(true, 0.016f);
+        size_t n = 0;
+        p.b.set_cancel_check([&] { return n++ >= stop_at; });
+        const bool ok = p.b.load_html("<html><head><style>p{color:red}</style></head><body><p id=two>two</p><iframe srcdoc='<p>f'></iframe>"
+                                      "<script>setTimeout(function() { document.title = 'ran'; }, 1);</script></body></html>", u);
+        if (!ok) checks = std::max(checks, stop_at + 1);
+        p.b.set_cancel_check({});
+        for (int i = 0; i < 3; ++i) {
+            p.b.update();
+            p.b.tick_frame(true, 0.016f);
+            p.send(EventType::MouseMove, 10, 10 + i);
+            p.b.click_at(10, 10);
+        }
+        CHECK(p.b.document() && (!ok || p.b.document()->get_element_by_id("two")));
+        CHECK(p.b.load_html("<title>three</title><body></body>", u) && p.b.document()->title == "three");
+    }
+    CHECK(checks > 2);
+}
+
 // Leave and enter events reach the surviving ancestors when a handler rebuilds the content.
 void test_hover_path_survives_handlers() {
     const char* const events[] = {"pointerout", "pointerleave", "mouseleave"};
@@ -835,6 +862,7 @@ void run_life_tests() {
     test_cross_site_frame_event_handlers();
     test_deep_script_tree();
     test_deep_tree_in_browser();
+    test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();
     test_no_default_action_on_destroyed_target();
