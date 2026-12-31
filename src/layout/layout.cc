@@ -4048,8 +4048,11 @@ struct LayoutCtx {
                 offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
             } else {
                 const auto& ost = style_of(item.node);
-                bool has_lr = !ost.left.is_auto() && !ost.right.is_auto() && ost.width.is_auto();
-                bool has_tb = !ost.top.is_auto() && !ost.bottom.is_auto() && ost.height.is_auto();
+                // A replaced element keeps its own size between the insets (CSS 2.1 10.3.8 and 10.6.5)
+                const std::string& tag = item.node->tag;
+                const bool replaced = tag == "img" || tag == "video" || tag == "canvas" || tag == "iframe" || tag == "svg";
+                bool has_lr = !replaced && !ost.left.is_auto() && !ost.right.is_auto() && ost.width.is_auto();
+                bool has_tb = !replaced && !ost.top.is_auto() && !ost.bottom.is_auto() && ost.height.is_auto();
                 float target_w = ref_w;
                 if (has_lr) target_w = std::max(0.0f, ref_w - len(ost.left, ref_w, ost.font_size) - len(ost.right, ref_w, ost.font_size));
                 float target_h = ref_h;

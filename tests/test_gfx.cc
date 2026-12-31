@@ -2179,6 +2179,18 @@ constexpr const char* kH264Mp4 =
     "AAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAAHwAAAAEAAAAUc3RjbwAAAAAAAAABAAADJwAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhk"
     "bHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACdtZGF0AAAAG2WIgQAFf/7ugr4FNDPd8IhRCx7+Fc+OT1xH/Q==";
 
+// Opposite insets do not stretch a picture (CSS 2.1 10.3.8)
+void test_absolute_replaced() {
+    Page p("<style>div{position:relative;width:200px;height:100px}img{position:absolute;left:0;top:0;right:0;bottom:0}</style>"
+           "<div><img id=a style='left:-999px;top:-999px;right:-999px;bottom:-999px;margin:auto;min-width:100%;min-height:100%' src=\"data:image/svg+xml,"
+           "%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='150'/%3E\"></div>"
+           "<div><img id=b style='height:50px' src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='15'/%3E\"></div>");
+    std::string res, err;
+    p.b.js_engine().eval("['a','b'].map(i=>{const r=document.getElementById(i).getBoundingClientRect();return [r.x,r.y,r.width,r.height].join()}).join('|')", &res, &err);
+    CHECK(res == "-50,-25,300,150|0,100,100,50");
+    if (res != "-50,-25,300,150|0,100,100,50") std::printf("  replaced: %s %s\n", res.c_str(), err.c_str());
+}
+
 // Every <img> tells the page when its picture is there, however it got its URL
 void test_image_events() {
     auto svg = [](const char* color, int w) {
@@ -2321,6 +2333,7 @@ void run_gfx_tests() {
     test_canvas_size();
     test_media_sources();
     test_image_events();
+    test_absolute_replaced();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {
