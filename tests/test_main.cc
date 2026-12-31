@@ -4497,7 +4497,7 @@ void test_agent3_web_platform_apis() {
     js.attach(doc.get(), "https://example.com/app/index.html", 1024, 768);
 
     // Install layout rect query for Range.getBoundingClientRect()
-    js.set_layout_rect_query([](brwsr::Node* n, float& x, float& y, float& w, float& h, bool) -> bool {
+    js.set_layout_rect_query([](brwsr::Node* n, float& x, float& y, float& w, float& h, bool, std::vector<brwsr::Rect>*) -> bool {
         if (!n || !n->is_element()) return false;
         if (n->id_attr() == "r1") { x = 10; y = 20; w = 50; h = 16; return true; }
         if (n->id_attr() == "r2") { x = 60; y = 20; w = 40; h = 16; return true; }

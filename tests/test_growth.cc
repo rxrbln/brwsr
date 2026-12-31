@@ -52,7 +52,7 @@ void test_observed_once() {
     for (const char* type : {"IntersectionObserver", "ResizeObserver"}) {
         Page p("<div id=box></div>");
         size_t asked = 0;
-        p.b.js_engine().set_layout_rect_query([&](Node*, float& x, float& y, float& w, float& h, bool) {
+        p.b.js_engine().set_layout_rect_query([&](Node*, float& x, float& y, float& w, float& h, bool, std::vector<Rect>*) {
             ++asked;
             x = y = 0.0f;
             w = h = 10.0f;

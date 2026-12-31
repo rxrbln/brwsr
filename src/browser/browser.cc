@@ -1767,51 +1767,27 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!_audio.is_open()) _audio.open(rate, ch);
         if (_audio.is_open()) _audio.queue_f32(pcm, samples);
     });
-    _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h, bool on_screen) -> bool {
-        auto rect_of = [&](const LayoutBox& layout, Rect& r) { return on_screen ? layout.screen_rect(n, r) : layout.node_rect(n, r); };
-        if (!n) return false;
-        if (!n->connected) return false; // no box, whatever the last layout says
+    _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines) -> bool {
+        if (!n || !n->connected) return false; // no box, whatever the last layout says
         flush_layout();
-        if (n->owner_doc && n->owner_doc != _doc.get()) {
-            flush_iframe_layout_if_dirty(n);
-            for (const auto& kv : _iframes) {
-                if (kv.second.doc_keepalive.get() == n->owner_doc && kv.second.layout) {
-                    if (Rect r; rect_of(*kv.second.layout, r)) {
-                        float sx = 0.0f, sy = kv.second.scroll_y;
-                        scrolled_by(*kv.second.layout, kv.second.styles, n, sx, sy);
-                        x = r.x - sx;
-                        y = r.y - sy;
-                        w = r.w;
-                        h = r.h;
-                        return true;
-                    }
-                    break;
-                }
+        auto in = [&](const LayoutBox* layout, const StyleMap& styles, float sx, float sy) {
+            Rect r;
+            if (!layout || !(on_screen ? layout->screen_rect(n, r, lines) : layout->node_rect(n, r, lines))) return false;
+            scrolled_by(*layout, styles, n, sx, sy);
+            x = r.x - sx;
+            y = r.y - sy;
+            w = r.w;
+            h = r.h;
+            if (lines) for (Rect& line : *lines) {
+                line.x -= sx;
+                line.y -= sy;
             }
-            return false;
-        }
-        if (_layout) {
-            if (Rect r; rect_of(*_layout, r)) {
-                float sx = _scroll_x, sy = _scroll_y;
-                scrolled_by(*_layout, _styles, n, sx, sy);
-                x = r.x - sx;
-                y = r.y - sy;
-                w = r.w;
-                h = r.h;
-                return true;
-            }
-        }
-        for (const auto& kv : _iframes) {
-            if (kv.second.layout) {
-                if (Rect r; rect_of(*kv.second.layout, r)) {
-                    x = r.x;
-                    y = r.y;
-                    w = r.w;
-                    h = r.h;
-                    return true;
-                }
-            }
-        }
+            return true;
+        };
+        if (!n->owner_doc || n->owner_doc == _doc.get()) return in(_layout.get(), _styles, _scroll_x, _scroll_y);
+        flush_iframe_layout_if_dirty(n);
+        for (const auto& kv : _iframes)
+            if (kv.second.doc_keepalive.get() == n->owner_doc) return in(kv.second.layout.get(), kv.second.styles, 0.0f, kv.second.scroll_y);
         return false;
     });
     _js.set_scroll_handlers({[this](Node& n, JsEngine::ScrollMetrics& out) { return scroll_metrics(n, out); },

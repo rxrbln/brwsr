@@ -3378,6 +3378,22 @@ void test_unitless_lengths() {
     }
 }
 
+// CSSOM View 6: one rectangle for each line, none without a box; jQuery's :visible asks for them
+void test_client_rects() {
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><style>body{margin:0;font:20px/30px monospace}i{padding:0 5px;border:1px solid}</style><p style='margin:0;width:200px'>ab <i id=i>cde <b>fgh</b> ijk lmn<br>op</i> qr</p>"
+                "<div id=d style='width:50px;height:0'></div><div id=n style='display:none'><u id=u>x</u></div><table id=t><caption>c</caption><tr><td>x</table>", Url::parse("https://rects.test/"));
+    b.update();
+    auto is = [&](const char* js, const char* want) {
+        std::string r, e;
+        const bool ok = b.js_engine().eval(js, &r, &e) && r == want;
+        if (!ok) std::fprintf(stderr, "  %s: %s %s, want %s\n", js, r.c_str(), e.c_str(), want);
+        CHECK(ok);
+    };
+    is("var r = i.getClientRects(), u = i.getBoundingClientRect(); [r.length, r[0].top < r[1].top, r[1].left, r[2].bottom == u.bottom, r[0].right == u.right, r.item(3)].join()", "3,true,0,true,true,");
+    is("[d, n, u = document.getElementById('u'), t, document.createElement('p')].map(e => e.getClientRects().length).join()", "1,0,0,1,0");
+}
+
 // CSSOM 6.7.2: scripts get declarations in one form (all values as in Chromium)
 void test_declaration_text() {
     const std::pair<const char*, const char*> cases[] = {
@@ -3772,6 +3788,7 @@ void run_css_tests() {
     test_min_max_height();
     test_unitless_lengths();
     test_declaration_text();
+    test_client_rects();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();

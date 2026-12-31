@@ -6809,7 +6809,7 @@ float normal_line_height(const FontMetrics& m) {
     return std::round(m.ascent) + std::round(m.descent) + std::max(0.0f, m.line_height - m.ascent - m.descent);
 }
 
-bool LayoutBox::node_rect(const Node* target, Rect& out) const {
+bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* lines) const {
     const LayoutBox* own = find_box(target);
     if (own && !own->inline_fragment) {
         out = own->border_box;
@@ -6819,6 +6819,7 @@ bool LayoutBox::node_rect(const Node* target, Rect& out) const {
             out.h += out.y - top;
             out.y = top;
         }
+        if (lines) lines->push_back(out);
         return true;
     }
     // An inline element: all of its lines, in the box of its block
@@ -6830,13 +6831,22 @@ bool LayoutBox::node_rect(const Node* target, Rect& out) const {
         return n == target;
     };
     bool found = false;
-    auto add = [&](const Rect& r) {
+    auto unite = [](Rect& out, const Rect& r, bool found) {
         const float x1 = found ? std::max(out.x + out.w, r.x + r.w) : r.x + r.w, y1 = found ? std::max(out.y + out.h, r.y + r.h) : r.y + r.h;
         out.x = found ? std::min(out.x, r.x) : r.x;
         out.y = found ? std::min(out.y, r.y) : r.y;
         out.w = x1 - out.x;
         out.h = y1 - out.y;
+    };
+    auto add = [&](const Rect& r) {
+        unite(out, r, found);
         found = true;
+        if (!lines) return;
+        // The same line: they overlap by more than half of the lower one
+        Rect* last = lines->empty() ? nullptr : &lines->back();
+        const float common = last ? std::min(last->y + last->h, r.y + r.h) - std::max(last->y, r.y) : 0.0f;
+        if (last && !own && common > std::min(last->h, r.h) * 0.5f) unite(*last, r, true);
+        else lines->push_back(r);
     };
     std::vector<const LayoutBox*> todo{block};
     while (!todo.empty()) {
@@ -6917,20 +6927,27 @@ Rect LayoutBox::scroll_range() const {
     return {style.direction == Direction::Rtl ? -w : 0.0f, 0.0f, w, over(style.overflow_y, scroll_h, port.h)};
 }
 
-bool LayoutBox::screen_rect(const Node* target, Rect& out) const {
-    if (!node_rect(target, out)) return false;
+bool LayoutBox::screen_rect(const Node* target, Rect& out, std::vector<Rect>* lines) const {
+    if (!node_rect(target, out, lines)) return false;
+    to_screen(target, out, lines);
+    return true;
+}
+
+void LayoutBox::to_screen(const Node* target, Rect& all, std::vector<Rect>* rects) const {
     const LayoutBox* box = nullptr;
     for (const Node* n = target; n && !box; n = n->parent ? n->parent : n->shadow_host) box = find_box(n);
-    if (!box) return true;
+    if (!box) return;
     const Planar to = page_mapping(*box);
-    if (to == Planar()) return true;
-    const Rect from = out;
-    out = to.bounds(from);
-    if (out.empty()) { // without a size it still has a place
-        float x = from.x, y = from.y;
-        if (to.map(x, y)) out.x = x, out.y = y;
-    }
-    return true;
+    if (to == Planar()) return;
+    const auto map = [&](Rect& r) {
+        const Rect from = r;
+        r = to.bounds(from);
+        if (!r.empty()) return;
+        float x = from.x, y = from.y; // without a size it still has a place
+        if (to.map(x, y)) r.x = x, r.y = y;
+    };
+    map(all);
+    if (rects) for (Rect& r : *rects) map(r);
 }
 
 const LayoutBox* LayoutBox::find_box(const Node* target) const {

@@ -6212,7 +6212,13 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     return new DOMRect(0, 0, this.offsetWidth || 0, this.offsetHeight || 0);
   };
-  Element.prototype.getClientRects = function() { return [this.getBoundingClientRect()]; };
+  class DOMRectList extends Array { item(i) { return this[i >>> 0] || null; } }
+  G.DOMRectList = DOMRectList;
+  Element.prototype.getClientRects = function getClientRects() {
+    const r = _H.__brwsr_layout_rect(this, true, true) || [], out = new DOMRectList();
+    for (let i = 0; i < r.length; i += 4) out.push(new DOMRect(r[i], r[i + 1], r[i + 2], r[i + 3]));
+    return out;
+  };
   // --- CSSOM View: scrolling. A document stands for its viewport. ---
   const _scrollMetrics = (n) => n && typeof _H.__brwsr_scroll_metrics === 'function' ? _H.__brwsr_scroll_metrics(n) : null;
   const _scrollNumber = (v) => { v = +v; return isFinite(v) ? v : 0; };
@@ -23426,7 +23432,7 @@ void init_dom_bindings(DomBridge* b) {
                 }
                 if (!is_real_element(cur)) continue;
                 float rx = 0, ry = 0, rw = 0, rh = 0;
-                if ((*br->layout_rect_query)(cur, rx, ry, rw, rh, true) &&
+                if ((*br->layout_rect_query)(cur, rx, ry, rw, rh, true, nullptr) &&
                     rw > 0.0f && rh > 0.0f &&
                     x >= static_cast<double>(rx) && x <= static_cast<double>(rx + rw) &&
                     y >= static_cast<double>(ry) && y <= static_cast<double>(ry + rh)) {
@@ -23454,8 +23460,20 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = unwrap_node(r, a[0]);
         if (!n) return JS_NULL;
         float x = 0, y = 0, w = 0, h = 0;
-        const bool ok = with_layout_grace(*r, *br, [&] { return (*br->layout_rect_query)(n, x, y, w, h, argc >= 2 && isTruthy(a[1])); });
+        // (element, after the transforms, all): with `all` the rectangles of all lines, one after the other
+        std::vector<Rect> lines;
+        const bool all = argc > 2 && isTruthy(a[2]);
+        const bool ok = with_layout_grace(*r, *br, [&] { return (*br->layout_rect_query)(n, x, y, w, h, argc > 1 && isTruthy(a[1]), all ? &lines : nullptr); });
         if (!ok) return JS_NULL;
+        if (all) {
+            JSArray* arr = r->newArray(static_cast<u32>(lines.size() * 4));
+            for (size_t i = 0; i < lines.size(); ++i) {
+                const float v[4] = {lines[i].x, lines[i].y, lines[i].w, lines[i].h};
+                for (size_t k = 0; k < 4; ++k) arr->data[i * 4 + k] = fromNum(v[k]);
+            }
+            arr->len = static_cast<u32>(lines.size() * 4);
+            return fromPtr(TAG_ARR, arr);
+        }
         JSArray* arr = r->newArray(4);
         arr->data[0] = fromNum(x);
         arr->data[1] = fromNum(y);
