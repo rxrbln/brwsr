@@ -43,6 +43,7 @@ struct AtlasEntry {
     int   bx = 0, by = 0;
     float adv = 0.0f;
     float u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+    std::shared_ptr<const Image> color; // drawn from its own texture
 };
 
 struct AtlasGlyphKey {
@@ -749,7 +750,7 @@ struct GlRenderer::Impl {
         uint64_t key = 14695981039346656037ULL;
         // Opacity and blending apply when the texture is drawn and are left out of the key.
         DrawCmd head = DisplayList::push_layer_cmd(std::make_shared<LayerParams>(
-            LayerParams{1.0f, BlendMode::Normal, cmds[push].layer->filters}));
+            LayerParams{1.0f, BlendMode::Normal, cmds[push].layer->filters, LayerComposite::SrcOver, false}));
         head.rect = visible;
         head.blur = scale;
         head.radius = scale;
@@ -945,7 +946,7 @@ struct GlRenderer::Impl {
 
     const AtlasEntry& get_glyph(FontEngine& fonts, uint32_t cp, FontFamily fam, float sz, int weight, bool italic,
                                 const FontFamilyList* families = nullptr) {
-        int px = std::clamp(static_cast<int>(std::round(sz)), 6, 128);
+        const long px = std::lround(std::clamp(sz, kMinGlyphPx, kMaxGlyphPx) * 8.0f); // the steps of glyph()
         AtlasGlyphKey key{fonts.font_cache_key(fam, weight, italic, families), cp, static_cast<uint16_t>(px)};
         auto it = glyphs.find(key);
         if (it != glyphs.end()) return it->second;
@@ -956,7 +957,9 @@ struct GlRenderer::Impl {
         e.bx = g.bearing_x; e.by = g.bearing_y;
         e.adv = g.advance;
 
-        if (g.width > 0 && g.height > 0 && g.width < kAtlasSize - 2 && g.height < kAtlasSize - 2) {
+        e.color = g.color;
+
+        if (!g.color && g.width > 0 && g.height > 0 && g.width < kAtlasSize - 2 && g.height < kAtlasSize - 2) {
             if (atlas_pixels.empty()) reset_atlas();
             if (pen_x + g.width + 1 >= kAtlasSize) {
                 pen_x = 1;
@@ -1414,8 +1417,8 @@ struct GlRenderer::Impl {
         // Glyph pixels per mapped unit. Sizes the font engine does not have are drawn from the nearest one.
         float glyph_scale(float font_size) const {
             const float want = font_size * scale * stretch;
-            if (direct && (groups.empty() || (want >= 6.0f && want <= 128.0f))) return 1.0f;
-            return want > 0.0f ? std::clamp(want, 6.0f, 128.0f) / (font_size * scale) : 1.0f;
+            if (direct && want >= kMinGlyphPx && want <= kMaxGlyphPx) return 1.0f;
+            return want > 0.0f ? std::clamp(want, kMinGlyphPx, kMaxGlyphPx) / (font_size * scale) : 1.0f;
         }
     };
 
@@ -1434,10 +1437,8 @@ struct GlRenderer::Impl {
             const Rect r = pre.bounds(pre.map(cmd.rect));
             if (r.y + r.h < initial_clip.y - 48.0f || r.y > initial_clip.y + initial_clip.h + 48.0f) continue;
             const float size = std::max(1.0f, cmd.font_size * pre.scale * pre.glyph_scale(cmd.font_size));
-            utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
-                if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-                get_glyph(fonts, cp, cmd.font_family, size, cmd.font_weight, cmd.font_italic, cmd.font_families.get());
-            });
+            for (const ShapedGlyph& g : fonts.shape_text(cmd.text, cmd.font_family, size, cmd.font_weight, cmd.font_italic, cmd.font_families.get()))
+                get_glyph(fonts, g.codepoint, cmd.font_family, size, cmd.font_weight, cmd.font_italic, cmd.font_families.get());
         }
         flush_atlas();
 
@@ -1797,8 +1798,7 @@ struct GlRenderer::Impl {
                 const float baseline = r.y * gs + (r.h * gs - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
                 const float spacing = cmd.letter_spacing * line_scale;
                 const uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
-                float pen_x = x0;
-                int count = 0;
+                float spaced = 0.0f, x1 = x0;
                 auto flush_glyphs = [&]() {
                     if (glyph_quad_scratch.empty()) return;
                     gpu_accel.draw_glyph_quads(atlas_tex, glyph_quad_scratch.data(), glyph_quad_scratch.size(), atlas_r8, cmd.opacity);
@@ -1806,9 +1806,12 @@ struct GlRenderer::Impl {
                 };
                 if (use_gpu) glyph_quad_scratch.clear();
                 else batch.set_tex(atlas_tex);
-                utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
-                    if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-                    const AtlasEntry& e = get_glyph(fonts, cp, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
+                for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
+                                                              cmd.font_families.get())) {
+                    const float pen_x = x0 + sg.x + spaced;
+                    x1 = std::max(x0, pen_x + sg.advance);
+                    spaced += spacing;
+                    const AtlasEntry& e = get_glyph(fonts, sg.codepoint, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
                                                     cmd.font_families.get());
                     if (atlas_dirty) {
                         if (use_gpu) {
@@ -1825,15 +1828,23 @@ struct GlRenderer::Impl {
                         const float gx = (snap ? snap_px(pen_x) : pen_x) + static_cast<float>(e.bx);
                         const float gy = (snap ? snap_px(baseline) : baseline) - static_cast<float>(e.by);
                         const float gx1 = (gx + static_cast<float>(e.w)) * ig, gy1 = (gy + static_cast<float>(e.h)) * ig;
-                        if (use_gpu) glyph_quad_scratch.push_back({gx * ig, gy * ig, gx1, gy1, e.u0, e.v0, e.u1, e.v1, cmd.color});
+                        if (e.color) {
+                            const GLuint tex = ensure_image_tex(*e.color, 0.0f, 0.0f, 1.0f);
+                            if (use_gpu) {
+                                flush_glyphs();
+                                gpu_accel.draw_textured_quad(tex, {gx * ig, gy * ig, gx1 - gx * ig, gy1 - gy * ig}, 0.0f, 0.0f, 1.0f, 1.0f,
+                                                             Color::white(), static_cast<float>(cmd.color.a) / 255.0f * cmd.opacity);
+                            } else {
+                                batch.set_tex(tex);
+                                batch.push_quad(gx * ig, gy * ig, gx1, gy1, 0.0f, 0.0f, 1.0f, 1.0f, 255, 255, 255, a);
+                                batch.set_tex(atlas_tex);
+                            }
+                        } else if (use_gpu) glyph_quad_scratch.push_back({gx * ig, gy * ig, gx1, gy1, e.u0, e.v0, e.u1, e.v1, cmd.color});
                         else batch.push_quad(gx * ig, gy * ig, gx1, gy1, e.u0, e.v0, e.u1, e.v1, cmd.color.r, cmd.color.g, cmd.color.b, a);
                     }
-                    pen_x += e.adv + spacing;
-                    ++count;
-                });
+                }
                 if (use_gpu) flush_glyphs();
 
-                const float x1 = std::max(x0, pen_x - (count > 0 ? spacing : 0.0f));
                 auto line = [&](float y) {
                     const float h = std::max(1.0f, snap_px(line_scale));
                     if (snap) fill({std::floor(x0), snap_px(y), std::ceil(x1) - std::floor(x0), h}, cmd.color, {}, cmd.opacity);

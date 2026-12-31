@@ -285,7 +285,8 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
     case DrawOp::PushLayer:
         if (cmd.layer) {
             fnv_mix_float(h, cmd.layer->opacity);
-            fnv_mix_u32(h, static_cast<uint32_t>(cmd.layer->blend));
+            fnv_mix_u32(h, static_cast<uint32_t>(cmd.layer->blend) | static_cast<uint32_t>(cmd.layer->composite) << 8 |
+                               static_cast<uint32_t>(cmd.layer->luminance) << 16);
             for (const FilterOp& f : cmd.layer->filters) {
                 fnv_mix_u32(h, static_cast<uint32_t>(f.kind));
                 fnv_mix_float(h, f.amount);

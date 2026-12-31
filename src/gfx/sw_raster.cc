@@ -655,6 +655,40 @@ void draw_border_rect(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii
     if (cr.max_radius() >= 0.5f) sf.rclips.pop_back();
 }
 
+// Draws a glyph `k` times as large, with its origin at (x, y).
+void draw_scaled_glyph(Surface& sf, const GlyphBitmap& g, float x, float y, float k, Color c, uint8_t text_a) {
+    const Rect r{x + static_cast<float>(g.bearing_x) * k, y - static_cast<float>(g.bearing_y) * k, static_cast<float>(g.width) * k,
+                 static_cast<float>(g.height) * k};
+    const IClip area = sf.clip().intersect(pixel_bounds(r));
+    if (area.empty() || g.alpha.empty()) return;
+    std::vector<uint8_t> pixels, row(static_cast<size_t>(area.x1 - area.x0) * 4u);
+    const uint8_t* src = g.color ? g.color->rgba.data() : nullptr;
+    if (!src) {
+        pixels.resize(g.alpha.size() * 4u);
+        for (size_t i = 0; i < g.alpha.size(); ++i) {
+            const uint8_t px[4] = {c.r, c.g, c.b, g.alpha[i]};
+            std::memcpy(pixels.data() + i * 4u, px, 4);
+        }
+        src = pixels.data();
+    }
+    ImageSampler sampler(src, g.width, g.height, false);
+    sampler.set_edges(ImageSampler::Edge::Transparent, ImageSampler::Edge::Transparent);
+    const double step = 1.0 / static_cast<double>(k);
+    RowClipper rc(area, sf.rclips);
+    for (int py = area.y0; py < area.y1; ++py) {
+        if (!rc.row(py)) continue;
+        sampler.row((rc.x0 + 0.5 - r.x) * step, (py + 0.5 - r.y) * step, step, 0.0, rc.x1 - rc.x0, row.data());
+        uint8_t* dst = sf.px_row(py) + static_cast<size_t>(rc.x0) * 4u;
+        const uint8_t* s = row.data();
+        for (int px = rc.x0; px < rc.x1; ++px, dst += 4, s += 4) {
+            const uint32_t cov = div255_round(static_cast<uint32_t>(text_a) * rc.cov(px));
+            if (!s[3] || !cov) continue;
+            const uint32_t rest = 255u - div255_round(s[3] * cov);
+            for (int i = 0; i < 4; ++i) dst[i] = static_cast<uint8_t>(std::min<uint32_t>(255u, div255_round(s[i] * cov) + div255_round(dst[i] * rest)));
+        }
+    }
+}
+
 void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float font_size) {
     const uint8_t text_a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
     if (text_a == 0 || cmd.text.empty()) return;
@@ -663,51 +697,46 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
 
     const FontMetrics fm = fonts.metrics(cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                          cmd.font_families.get());
-    float pen_x = r.x;
     const float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
     const int baseline_i = static_cast<int>(snap_px(baseline));
     const bool has_rclip = !sf.rclips.empty();
-    int glyphs_drawn = 0;
+    float spacing = 0.0f, span_w = 0.0f;
+    const float k = font_size / std::clamp(font_size, kMinGlyphPx, kMaxGlyphPx);
 
-    utf8::decode(cmd.text.data(), cmd.text.size(), [&](uint32_t cp) {
-        if (cp == utf8::kInvalid) cp = utf8::kReplacement;
-        const GlyphBitmap& g = fonts.glyph(cp, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
+    for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic, cmd.font_families.get())) {
+        const GlyphBitmap& g = fonts.glyph(sg.codepoint, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                            cmd.font_families.get());
+        const float pen_x = r.x + sg.x + spacing;
+        span_w = std::max(0.0f, sg.x + spacing + sg.advance);
+        spacing += letter_spacing;
+        if (k != 1.0f) {
+            draw_scaled_glyph(sf, g, snap_px(pen_x), static_cast<float>(baseline_i), k, cmd.color, text_a);
+            continue;
+        }
         const int gx = static_cast<int>(snap_px(pen_x)) + g.bearing_x;
         const int gy = baseline_i - g.bearing_y;
         const IClip area = clip.intersect({gx, gy, gx + g.width, gy + g.height});
+        if (area.empty() || g.alpha.empty()) continue;
 
-        if (!area.empty() && !g.alpha.empty()) {
-            auto glyph_row = [&](int y) { return g.alpha.data() + static_cast<size_t>(y - gy) * g.width + (area.x0 - gx); };
-            if (!has_rclip) {
-                for (int y = area.y0; y < area.y1; ++y) {
-                    const uint8_t* src = glyph_row(y);
-                    uint8_t* dst = sf.px_row(y) + static_cast<size_t>(area.x0) * 4u;
-                    for (int x = area.x0; x < area.x1; ++x, ++src, dst += 4) {
-                        if (!*src) continue;
-                        blend_px(dst, cmd.color.r, cmd.color.g, cmd.color.b,
-                                 text_a == 255 ? *src : div255_round(static_cast<uint32_t>(*src) * text_a));
-                    }
-                }
-            } else {
-                RowClipper rc(area, sf.rclips);
-                for (int y = area.y0; y < area.y1; ++y) {
-                    if (!rc.row(y)) continue;
-                    const uint8_t* src = glyph_row(y);
-                    uint8_t* dst = sf.px_row(y);
-                    for (int x = rc.x0; x < rc.x1; ++x) {
-                        const uint32_t a = div255_round(static_cast<uint32_t>(src[x - area.x0]) * text_a);
-                        if (a) blend_px(dst + static_cast<size_t>(x) * 4u, cmd.color.r, cmd.color.g, cmd.color.b,
-                                        div255_round(a * rc.cov(x)));
-                    }
-                }
+        RowClipper rc(area, sf.rclips);
+        for (int y = area.y0; y < area.y1; ++y) {
+            if (!rc.row(y)) continue;
+            const size_t row = static_cast<size_t>(y - gy) * static_cast<size_t>(g.width);
+            uint8_t* dst = sf.px_row(y) + static_cast<size_t>(rc.x0) * 4u;
+            for (int x = rc.x0; x < rc.x1; ++x, dst += 4) {
+                const size_t i = row + static_cast<size_t>(x - gx);
+                uint32_t a = g.alpha[i];
+                if (!a) continue;
+                if (text_a != 255) a = div255_round(a * text_a);
+                if (has_rclip) a = div255_round(a * rc.cov(x));
+                if (!a) continue;
+                const uint8_t* own = g.color ? g.color->rgba.data() + i * 4u : nullptr;
+                if (own) blend_px(dst, own[0], own[1], own[2], a);
+                else blend_px(dst, cmd.color.r, cmd.color.g, cmd.color.b, a);
             }
         }
-        pen_x += g.advance + letter_spacing;
-        ++glyphs_drawn;
-    });
+    }
 
-    const float span_w = std::max(0.0f, pen_x - r.x - (glyphs_drawn > 0 ? letter_spacing : 0.0f));
     const float line_h = std::max(1.0f, std::round(sf.scale));
     if (cmd.underline)
         draw_fill_rect(sf, {r.x, snap_px(baseline + 2.0f * sf.scale), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
@@ -764,6 +793,33 @@ void draw_image(Surface& sf, const DrawCmd& cmd, Rect dst, CornerRadii radii) {
         const bool opaque = smp.row(u, v, du, 0.0, rc.x1 - rc.x0, line.data());
         if (filtered) filter_image_row(cmd, line.data(), rc.x1 - rc.x0);
         premul_row(sf.px_row(y), rc, line.data(), op, opaque);
+    }
+}
+
+void luminance_to_alpha(uint8_t* px, size_t n) {
+    for (size_t i = 0; i < n; ++i, px += 4) {
+        const uint32_t y = (px[0] * 13933u + px[1] * 46871u + px[2] * 4732u + 32768u) >> 16;
+        px[0] = px[1] = px[2] = 0;
+        px[3] = static_cast<uint8_t>(std::min(y, 255u));
+    }
+}
+
+// Porter-Duff operators for a premultiplied row; partly covered pixels keep a part of what they were.
+void composite_row(uint8_t* row, const RowClipper& rc, const uint8_t* src, uint32_t opacity, LayerComposite op) {
+    for (int x = rc.x0; x < rc.x1; ++x) {
+        const uint32_t cov = rc.cov(x);
+        if (cov == 0) continue;
+        const uint8_t* s = src + static_cast<size_t>(x - rc.x0) * 4u;
+        uint8_t* d = row + static_cast<size_t>(x) * 4u;
+        const uint32_t sa = div255_round(s[3] * opacity), inv_da = 255u - d[3];
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t sc = div255_round(s[c] * opacity);
+            uint32_t v = 0;
+            if (op != LayerComposite::DstIn) v = div255_round(sc * inv_da);
+            if (op == LayerComposite::DstIn) v = div255_round(d[c] * sa);
+            else if (op == LayerComposite::Xor) v = std::min(255u, v + div255_round(d[c] * (255u - sa)));
+            d[c] = static_cast<uint8_t>(cov == 255u ? v : div255_round(v * cov + d[c] * (255u - cov)));
+        }
     }
 }
 
@@ -829,8 +885,6 @@ private:
 
     // 256 MiB per command list. Groups that would exceed it are drawn at a lower resolution.
     static constexpr size_t kSurfaceBudgetPx = size_t{64} << 20;
-    // Sizes FontEngine rasterises; text outside this range is drawn within it and resampled.
-    static constexpr float  kMinGlyphPx = 6.0f, kMaxGlyphPx = 128.0f;
 
     Surface& top() { return _surfaces.back(); }
 
@@ -933,7 +987,9 @@ private:
     // Opens a surface with the visible content of a layer and the part of its effect that is visible.
     bool push_layer(const DrawCmd& cmd, const GroupInfo& g) {
         Surface& sf = top();
-        if (!cmd.layer || cmd.layer->opacity <= 0.0f || g.content.empty() || sf.clip().empty()) return false;
+        if (!cmd.layer || sf.clip().empty()) return false;
+        if (cmd.layer->covers_group()) return push_covering_layer(cmd, g);
+        if (cmd.layer->opacity <= 0.0f || g.content.empty()) return false;
         const float o = filter_outset(cmd.layer->filters) * sf.scale;
         const Rect c = sf.map(g.content);
         const IClip content = pixel_bounds({c.x - 1.0f, c.y - 1.0f, c.w + 2.0f, c.h + 2.0f});
@@ -968,6 +1024,28 @@ private:
         off.target = target;
         off.layer = cmd.layer;
         const double inv[6] = {k, 0, 0, k, -ox, -oy};
+        std::copy(inv, inv + 6, off.inv);
+        push_surface(std::move(off));
+        return true;
+    }
+
+    // Like push_layer(), for a layer that also acts on the visible part of its group outside of its content.
+    bool push_covering_layer(const DrawCmd& cmd, const GroupInfo& g) {
+        Surface& sf = top();
+        const Rect c = sf.map(g.content);
+        IClip area = sf.clip().intersect(pixel_bounds({c.x - 1.0f, c.y - 1.0f, c.w + 2.0f, c.h + 2.0f}));
+        if (g.content.empty() || area.empty()) area = {sf.clip().x0, sf.clip().y0, sf.clip().x0 + 1, sf.clip().y0 + 1};
+        const double want = static_cast<double>(area.x1 - area.x0) * (area.y1 - area.y0);
+        const double k = want > surface_room() ? std::sqrt(surface_room() / want) : 1.0;
+        Surface off;
+        off.scale = static_cast<float>(sf.scale * k);
+        off.w = std::max(1, static_cast<int>(std::ceil((area.x1 - area.x0) * k)));
+        off.h = std::max(1, static_cast<int>(std::ceil((area.y1 - area.y0) * k)));
+        off.shift_x = static_cast<float>((sf.shift_x - area.x0) * k);
+        off.shift_y = static_cast<float>((sf.shift_y - area.y0) * k);
+        off.target = sf.clip();
+        off.layer = cmd.layer;
+        const double inv[6] = {k, 0, 0, k, -area.x0 * k, -area.y0 * k};
         std::copy(inv, inv + 6, off.inv);
         push_surface(std::move(off));
         return true;
@@ -1021,6 +1099,8 @@ private:
                 blend = off.layer->blend;
             }
         }
+        if (off.layer && off.layer->luminance) luminance_to_alpha(off.own.data(), off.own.size() / 4u);
+        const LayerComposite composite = off.layer ? off.layer->composite : LayerComposite::SrcOver;
         std::vector<uint8_t> line(static_cast<size_t>(off.target.x1 - off.target.x0) * 4u);
         std::vector<uint8_t> cov(blend != BlendMode::Normal ? line.size() / 4u : 0u);
         for (int y = off.target.y0; y < off.target.y1; ++y) {
@@ -1029,6 +1109,10 @@ private:
             const bool opaque = smp.row(off.inv[0] * px + off.inv[2] * py + off.inv[4],
                                         off.inv[1] * px + off.inv[3] * py + off.inv[5],
                                         off.inv[0], off.inv[1], rc.x1 - rc.x0, line.data());
+            if (composite != LayerComposite::SrcOver) {
+                composite_row(sf.px_row(y), rc, line.data(), opacity, composite);
+                continue;
+            }
             if (blend == BlendMode::Normal) {
                 premul_row(sf.px_row(y), rc, line.data(), opacity, opaque);
                 continue;
@@ -1198,6 +1282,26 @@ bool SoftwareRenderer::render_layer(const std::vector<DrawCmd>& cmds, const Disp
     in.run(out.rgba.data(), out.w, out.h, {0, 0, out.w, out.h}, scale,
            static_cast<float>(-px.x0), static_cast<float>(-px.y0), push, g->end + 1);
     return true;
+}
+
+std::shared_ptr<Image> rasterize_gradient(const DrawCmd& cmd, int w, int h) {
+    auto img = std::make_shared<Image>();
+    img->width = w;
+    img->height = h;
+    img->rgba.assign(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0);
+    Surface sf;
+    sf.fb = img->rgba.data();
+    sf.w = w;
+    sf.h = h;
+    sf.clips.push_back({0, 0, w, h});
+    sf.clip_has_rc.push_back(false);
+    draw_gradient(sf, cmd, {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)}, {});
+    for (size_t i = 0; i < img->rgba.size(); i += 4) {
+        uint8_t* p = img->rgba.data() + i;
+        if (p[3] == 0 || p[3] == 255) continue;
+        for (int c = 0; c < 3; ++c) p[c] = static_cast<uint8_t>(std::min(255u, (p[c] * 255u + p[3] / 2u) / p[3]));
+    }
+    return img;
 }
 
 void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts, float scroll_y) {

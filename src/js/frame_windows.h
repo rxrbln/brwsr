@@ -221,6 +221,12 @@ void init_frame_windows(DomBridge* b) {
         return frame && frame->iframe_doc && in_runtime(br, static_cast<const Document*>(frame->owner_doc)) && in_runtime(br, frame->iframe_doc.get())
                    ? wrap_node(br, frame) : JS_UNDEF;
     });
+    // The number of the window of an iframe element
+    hook("__brwsr_window_number", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* frame = br && argc ? unwrap_node(r, a[0]) : nullptr;
+        return frame && frame->connected ? fromNum(enter_window(*br->engine, frame)) : JS_UNDEF;
+    });
     // The window of an iframe element; undefined if its document belongs to this runtime
     hook("__brwsr_window_beyond", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);

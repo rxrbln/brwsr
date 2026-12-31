@@ -71,6 +71,8 @@
 
 void run_gfx_tests();
 extern int g_gfx_pass, g_gfx_fail;
+void run_font_tests();
+extern int g_font_pass, g_font_fail;
 
 namespace {
 
@@ -3275,7 +3277,7 @@ void test_wave13_legacy_and_layout_standards() {
         CHECK(li1 && li2 && li3 && std::fabs(li1->border_box.y - li2->border_box.y) < 1.0f &&
               li3->border_box.x >= li2->border_box.x + 79.0f);
         CHECK(fp && !fp->inline_runs.empty() && fp->inline_runs[0].rect.x >= 59.0f);
-        CHECK(op && op->inline_runs.size() == 1 && std::fabs(op->inline_runs[0].opacity - 0.5f) < 0.02f);
+        CHECK(op && op->children.size() == 1 && op->children[0]->inline_runs.size() == 1 && op->children[0]->style.opacity == 0.5f);
         CHECK(ctr && ctr->style.text_align == brwsr::TextAlign::Center);
         CHECK(fnt == nullptr || fnt->style.color.r == 255); // inline <font> is merged into inline_runs
         CHECK(ctr && !ctr->inline_runs.empty() && ctr->inline_runs[0].color.r == 255 && ctr->inline_runs[0].font_size == 24.0f);
@@ -10015,6 +10017,7 @@ void run_frame_tests();
 void run_editing_forms_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
+void run_web_api_tests();
 int print_random_numbers();
 void run_css_tests();
 
@@ -11216,6 +11219,7 @@ int main(int argc, char** argv) {
 #endif
     if (argc > 1 && std::string_view(argv[1]) == "--random") return print_random_numbers();
     run_jsrt_tests();
+    run_web_api_tests();
     run_life_tests();
     run_script_tests();
     run_encoding_tests();
@@ -11228,6 +11232,9 @@ int main(int argc, char** argv) {
     run_gfx_tests();
     g_pass += g_gfx_pass;
     g_fail += g_gfx_fail;
+    run_font_tests();
+    g_pass += g_font_pass;
+    g_fail += g_font_fail;
     run_css_tests();
     test_url();
     test_address_bar();

@@ -194,6 +194,8 @@ public:
     void set_rtc_offer_handler(RtcOfferHandler fn);
     void set_rtc_answer_handler(RtcAnswerHandler fn);
     void set_image_loader_handler(ImageLoaderHandler fn);
+    // Whether the page listens for `type` on the node, or on the way to it
+    bool awaits_event(const Node* node, std::string_view type) const;
     void notify_image_loaded(uint32_t node_id, std::string_view expected_src, std::shared_ptr<Image> img, bool ok);
     void set_clipboard_read_handler(ClipboardReadHandler fn);
     void set_clipboard_write_handler(ClipboardWriteHandler fn);
@@ -242,6 +244,11 @@ public:
     bool scroll_iframe_window(Node* iframe, float y);
     bool resolve_blob_url(std::string_view url, std::string& out_data);
     void set_current_script(Node* script_node);
+    Node* current_script() const;
+    // The error that the last evaluation of a <script> ended with, as an event of the window; muted: without its content
+    void report_script_error(bool muted);
+    // Runs an inline script that another script inserted, at once; false if its document is not shown
+    void set_inline_script_runner(std::function<bool(Node*)> run);
     std::string element_nonce(const Node& element) const; // its [[CryptographicNonce]]
     void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);

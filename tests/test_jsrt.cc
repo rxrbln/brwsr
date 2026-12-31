@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <mutex>
 #include <chrono>
 #include <cstdio>
 #include <ctime>
@@ -1241,6 +1242,56 @@ void test_random_differs_between_starts() {
 #endif
 }
 
+// The window hears of an error that ends a <script>; one from elsewhere tells nothing about itself
+void test_script_errors() {
+    LoopbackServer server("throw new Error('from ' + document.currentScript.id)");
+    CHECK(server.ok());
+    std::string elsewhere = server.url("/x.js");
+    elsewhere.replace(elsewhere.find("127.0.0.1"), 9, "localhost");
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body><script>var log = []; onerror = (m, src, l, c, e) => { log.push('on ' + m + (e ? e.name : e)); };"
+                      "addEventListener('error', (e) => { if (e.target === window) { log.push(e.message + (e.filename ? '' : ' no file')); e.preventDefault(); } });</script>"
+                      "<script id=a>throw new Error('from ' + document.currentScript.id)</script><script id=b>}</script><script id=c src='/x.js' onload='log.push(1)'></script>"
+                      "<script id=d src='" + elsewhere + "' onload='log.push(2)'></script><script>log.push('end')</script></body>", brwsr::Url::parse(server.url("/"))));
+    std::string res;
+    for (int i = 0; i < 100 && (!b.js_engine().eval("log.join('|')", &res) || res.find("|2") == std::string::npos); ++i) {
+        b.tick_frame(false, 1.0f / 60.0f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool ok = res.starts_with("on from aError|from a|on ") && res.find("SyntaxError|") != std::string::npos &&
+                    res.find("|on from cError|from c|1|on Script error.null|Script error. no file|2|end") != std::string::npos;
+    if (!ok) std::fprintf(stderr, "  got: %s\n", res.c_str());
+    CHECK(ok);
+}
+
+// A form finds the frame that a script made just before; without one the page stays
+void test_form_into_new_frame() {
+    std::mutex m;
+    std::vector<std::string> asked;
+    LoopbackServer server([&](const std::string& req) {
+        const std::lock_guard<std::mutex> lock(m);
+        asked.push_back(req.substr(0, req.find(" HTTP")));
+        return std::string("<body>answer");
+    });
+    CHECK(server.ok());
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body><p id=stay></p><script>const post = (t, a) => { const o = document.createElement('form'); o.method = 'POST'; o.target = t; o.action = a; document.body.append(o); o.submit(); o.remove(); };"
+                      "const i = document.createElement('iframe'); i.style.display = 'none'; i.name = 'hidden'; document.body.append(i); post('hidden', '/one'); setTimeout(() => post('nowhere', '/two'), 1);</script></body>",
+                      brwsr::Url::parse(server.url("/"))));
+    const auto came = [&](const char* what) {
+        const std::lock_guard<std::mutex> lock(m);
+        return std::count(asked.begin(), asked.end(), what);
+    };
+    for (int i = 0; i < 200 && !came("POST /one"); ++i) {
+        b.tick_frame(true, 1.0f / 60.0f);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    for (int i = 0; i < 20; ++i) b.tick_frame(true, 1.0f / 60.0f);
+    std::string res;
+    CHECK(came("POST /one") == 1 && came("POST /two") == 0);
+    CHECK(b.js_engine().eval("!!document.getElementById('stay') && location.pathname", &res) && res == "/");
+}
+
 } // namespace
 
 int print_random_numbers() {
@@ -1249,6 +1300,8 @@ int print_random_numbers() {
 }
 
 void run_jsrt_tests() {
+    test_script_errors();
+    test_form_into_new_frame();
     test_random_differs_between_starts();
     test_globals_in_compiled_code();
     if (!brwsr::JsEngine().available()) return;

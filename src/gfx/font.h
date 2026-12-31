@@ -6,13 +6,17 @@
 
 #include "css/style.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
+
+struct Image;
 
 enum class TextDirection : uint8_t {
     Auto = 0,
@@ -21,7 +25,7 @@ enum class TextDirection : uint8_t {
 };
 
 struct ShapedGlyph {
-    uint32_t codepoint = 0;
+    uint32_t codepoint = 0; // above U+10FFFF the number of an emoji sequence, for glyph() of the same engine
     float x = 0.0f;
     float advance = 0.0f;
     bool rtl = false;
@@ -34,6 +38,9 @@ std::vector<uint32_t> bidi_reorder_visual(const std::vector<uint32_t>& logical,
 std::string bidi_reorder_utf8(std::string_view utf8_text,
                               TextDirection base_dir = TextDirection::Auto);
 
+// Sizes in which glyph() draws; the caller scales for others. Advances and metrics know no limit.
+constexpr float kMinGlyphPx = 1.0f, kMaxGlyphPx = 256.0f;
+
 struct GlyphBitmap {
     int width = 0;
     int height = 0;
@@ -41,6 +48,7 @@ struct GlyphBitmap {
     int bearing_y = 0;
     float advance = 0.0f;
     std::vector<uint8_t> alpha; // width * height coverage bytes (0..255)
+    std::shared_ptr<const Image> color; // of the same size, for emoji: drawn in its own colours
 };
 
 struct FontMetrics {
@@ -54,9 +62,11 @@ struct AsciiMetricsSnapshot {
     float space_w = 0.0f;
     float kern_scale = 0.0f;
     bool  has_kern = false;
-    bool  fast_kern = false;
+    bool  fast_kern = false; // else measure_text has to be used
     std::shared_ptr<const std::vector<int16_t>> ascii_kern_fu;
 };
+
+struct PreparedFont;
 
 struct PrewarmGlyphReq {
     uint32_t   codepoint = 0;
@@ -65,6 +75,17 @@ struct PrewarmGlyphReq {
     int        weight = 400;
     bool       italic = false;
     std::shared_ptr<const FontFamilyList> families;
+};
+
+// A CSS @font-face rule
+struct FontFaceDecl {
+    std::string family; // normalized
+    float weight_min = 400.0f, weight_max = 400.0f;
+    float stretch_min = 100.0f, stretch_max = 100.0f; // percent
+    bool italic = false, upright = true;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges; // unicode-range, empty for all characters
+    std::vector<std::string> urls;                     // absolute, in the order to try them
+    bool operator==(const FontFaceDecl&) const = default;
 };
 
 class FontEngine {
@@ -89,15 +110,23 @@ public:
     std::vector<ShapedGlyph> layout_text(std::string_view utf8_text, FontFamily family, float size_px,
                                          int weight, bool italic, TextDirection base_dir = TextDirection::Auto,
                                          const FontFamilyList* families = nullptr);
+    // Like layout_text() for text that is in visual order already.
+    std::vector<ShapedGlyph> shape_text(std::string_view visual_utf8, FontFamily family, float size_px, int weight, bool italic,
+                                        const FontFamilyList* families = nullptr);
     void fill_ascii_snapshot(FontFamily family, float size_px, int weight, bool italic,
                              AsciiMetricsSnapshot& out,
                              const FontFamilyList* families = nullptr);
     void prewarm_glyphs(const std::vector<PrewarmGlyphReq>& reqs);
-    std::shared_ptr<void> prepare_font_memory(const std::string& family, bool bold, bool italic,
-                                              const uint8_t* data, size_t len) const;
-    std::shared_ptr<void> prepare_font_memory(const std::string& family, int weight, bool italic,
-                                              const uint8_t* data, size_t len) const;
-    bool commit_prepared_font(std::shared_ptr<void> prepared);
+    // The @font-face rules of the page, in the order of the sheets. A file is only wanted once text needs it.
+    // True if they differ from the ones before
+    bool declare_fonts(std::vector<FontFaceDecl> decls);
+    bool wants_fonts() const { return _wanted.load(std::memory_order_relaxed); }
+    std::vector<std::string> take_wanted_fonts();
+    // Decodes a font file, on any thread; null if it cannot be used.
+    static std::shared_ptr<const PreparedFont> prepare_font(const uint8_t* data, size_t len);
+    // Ends the load of a URL. Without a font the faces that use it try their next one.
+    void finish_font(const std::string& url, std::shared_ptr<const PreparedFont> font);
+    void cancel_font_loads();
     bool load_font_memory(std::string_view family_name, const uint8_t* data, size_t len,
                           int weight = 400, bool italic = false);
     bool register_web_font(std::string_view family_name, int weight, bool italic,
@@ -112,6 +141,7 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> _impl;
+    std::atomic<bool> _wanted{false};
 };
 
 } // namespace brwsr

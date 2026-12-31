@@ -7,7 +7,7 @@ R"JS(
   // --- Windows in other JavaScript runtimes, by number (HTML 7.2.1.3 and 7.2.3) ---
   const _ownWindow = _H.__brwsr_window;
   const _windowParent = _H.__brwsr_window_parent, _windowChild = _H.__brwsr_window_child, _windowLength = _H.__brwsr_window_length;
-  const _windowHere = _H.__brwsr_window_here, _windowBeyond = _H.__brwsr_window_beyond, _windowNavigate = _H.__brwsr_window_navigate;
+  const _windowNumber = _H.__brwsr_window_number, _windowHere = _H.__brwsr_window_here, _windowBeyond = _H.__brwsr_window_beyond, _windowNavigate = _H.__brwsr_window_navigate;
   const _farWindows = new Map(); // by number
   let _farWindowsMost = 64;      // then those that are closed go
   const _farBlank = new Set(['then', Symbol.toStringTag, Symbol.hasInstance, Symbol.isConcatSpreadable]);

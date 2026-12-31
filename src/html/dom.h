@@ -157,6 +157,9 @@ struct FormControlState {
     bool checked = false;
 };
 
+// For Node::img_announced, never 0
+inline uint32_t image_url_hash(std::string_view url) { return static_cast<uint32_t>(std::hash<std::string_view>{}(url)) | 1u; }
+
 struct Node {
     NodeId id;
     uint32_t _child_slot = 0; // maintained by ChildList
@@ -171,8 +174,11 @@ struct Node {
     bool connected : 1;
     bool script_started : 1; // HTML "already started": does not run (again)
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
+    enum class Ns : uint8_t { Unknown, Html, Svg, MathMl };
+    mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
+    uint32_t img_announced = 0; // hash of the URL whose load or error event went to this <img>
 
     std::string tag;       // name for Element / DocumentType
     std::string text;      // data for Text / Comment
@@ -273,6 +279,7 @@ struct Node {
     int selected_option_index() const;
     void select_option_index(int idx);
     std::string selected_option_label() const;
+    std::vector<std::string> option_labels() const;
 };
 
 // The sandbox attribute of a frame
@@ -297,6 +304,7 @@ struct Document {
     std::unique_ptr<Node> root;
     std::string title;
     Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8
+    bool quirks = false; // HTML quirks mode
     bool dirty_style = true;
     bool dirty_layout = true;
     bool dirty_paint = true;

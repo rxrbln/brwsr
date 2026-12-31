@@ -873,18 +873,23 @@ Browser::Navigable Browser::choose_navigable(const Node& from, std::string_view 
     }
     if (!keyword("_blank")) {
         const std::string origin = document_origin(client_url(node_document_id(from)));
-        for (const auto& kv : _iframes) {
-            Node* n = _doc->find_by_node_id(kv.first);
-            if (!n || n->attr("name") != target) continue;
+        Node* n = nullptr; // it may not have loaded anything yet
+        walk_nodes(_doc->root.get(), false, [&](Node* e) {
+            if (!n && (e->tag == "iframe" || e->tag == "frame") && e->attr("name") == target) n = e;
+            return !n;
+        });
+        if (n) {
             const auto same = [&](const Url& u) { return origin != "null" && origin == document_origin(u); };
             const bool reachable = in_page || n == own ||
                                    (!loaded_sandbox(*own).active && frame_allows(own, "allow-same-origin") &&
                                     (same(_current_url) || (n->iframe_doc && n->iframe_doc->root && same(client_url(n->iframe_doc->root->id)))));
-            if (!reachable) break;
-            frame = n;
-            return Navigable::Frame;
+            if (reachable) {
+                frame = n;
+                return Navigable::Frame;
+            }
         }
-        if (in_page) return Navigable::Page;
+        // No such frame: a new window by the standard, which takes a gesture of the user
+        if (in_page) return _user_activation ? Navigable::Page : Navigable::Blocked;
     }
     return frame_allows(own, "allow-popups") ? Navigable::NewTab : Navigable::Blocked;
 }
@@ -1210,7 +1215,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _has_animated_images = false;
     _tiles.clear();
     _seen_module_urls.clear();
-    _loaded_font_urls.clear();
+    _fonts.cancel_font_loads();
     _fired_links.clear();
     _failed_sheet_urls.clear();
     _prefetched_modulepreload_urls.clear();
@@ -1530,6 +1535,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!u.valid) u = _current_url;
             _http.set_cookie_from_js(u, cookie);
         });
+    _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
     _js.set_focus_handler([this](Node* target) {
         focus_node(target);
     });
@@ -1722,11 +1728,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             flush_iframe_layout_if_dirty(n);
             for (const auto& kv : _iframes) {
                 if (kv.second.doc_keepalive.get() == n->owner_doc && kv.second.layout) {
-                    if (const LayoutBox* box = kv.second.layout->find_box(n)) {
-                        x = box->border_box.x;
-                        y = box->border_box.y - kv.second.scroll_y;
-                        w = box->border_box.w;
-                        h = box->border_box.h;
+                    if (Rect r; kv.second.layout->node_rect(n, r)) {
+                        x = r.x;
+                        y = r.y - kv.second.scroll_y;
+                        w = r.w;
+                        h = r.h;
                         return true;
                     }
                     break;
@@ -1735,21 +1741,21 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return false;
         }
         if (_layout) {
-            if (const LayoutBox* box = _layout->find_box(n)) {
-                x = box->border_box.x - _scroll_x;
-                y = box->border_box.y - _scroll_y;
-                w = box->border_box.w;
-                h = box->border_box.h;
+            if (Rect r; _layout->node_rect(n, r)) {
+                x = r.x - _scroll_x;
+                y = r.y - _scroll_y;
+                w = r.w;
+                h = r.h;
                 return true;
             }
         }
         for (const auto& kv : _iframes) {
             if (kv.second.layout) {
-                if (const LayoutBox* box = kv.second.layout->find_box(n)) {
-                    x = box->border_box.x;
-                    y = box->border_box.y;
-                    w = box->border_box.w;
-                    h = box->border_box.h;
+                if (Rect r; kv.second.layout->node_rect(n, r)) {
+                    x = r.x;
+                    y = r.y;
+                    w = r.w;
+                    h = r.h;
                     return true;
                 }
             }
@@ -1890,6 +1896,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case Display::Table:       out = "table"; break;
             case Display::TableRow:    out = "table-row"; break;
             case Display::TableCell:   out = "table-cell"; break;
+            case Display::TableRowGroup: out = "table-row-group"; break;
+            case Display::TableCaption: out = "table-caption"; break;
+            case Display::TableColumn: out = "table-column"; break;
             case Display::ListItem:    out = "list-item"; break;
             }
             return true;
@@ -1921,7 +1930,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
-        if (prop == "line-height") { out = fmt_px(st.font_size * st.line_height); return true; }
+        if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(st.font_size * st.line_height); return true; }
         if (prop == "overflow") {
             const char* ox = overflow_str(st.overflow_x);
             const char* oy = overflow_str(st.overflow_y);
@@ -2267,6 +2276,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (ukey != key) _images[ukey] = cached;
             if (img_node) img_node->media_image = cached;
             if (cached->is_animated()) _has_animated_images = true;
+            if (_doc) _doc->dirty_layout = _doc->dirty_paint = true;
             out_w = cached->width;
             out_h = cached->height;
             return true;
@@ -3333,8 +3343,8 @@ void Browser::collect_visible_images() {
         return ascii_istarts_with(u, "data:image/gif;base64,") && u.size() < 96;
     };
 
-    auto pick_srcset_url = [target_w, target_dpr, &is_tiny_gif_placeholder](
-                               std::string_view srcset, std::string_view fallback_src) -> SrcsetPick {
+    auto pick_srcset_url = [&menv, target_w, target_dpr, &is_tiny_gif_placeholder](
+                               std::string_view srcset, std::string_view fallback_src, std::string_view sizes) -> SrcsetPick {
         // HTML5 §4.8.4.3.1 & §4.8.4.3.6: parse srcset candidates, include non-empty src as an
         // implicit 1x candidate for density descriptors, and return both URL and chosen density.
         struct Candidate {
@@ -3426,23 +3436,17 @@ void Browser::collect_visible_images() {
             cands.push_back(Candidate{fb, 0.0f, 1.0f, false});
         }
 
+        // The lowest density that is enough for the screen, else the highest
         SrcsetPick best;
-        float best_score = -1e9f;
+        const float slot = has_width_desc ? std::max(1.0f, source_size(sizes, menv)) : 1.0f;
+        const float enough = has_width_desc ? std::min(target_dpr, target_w / slot) : target_dpr;
         for (const auto& c : cands) {
-            float score = 0.0f;
-            if (has_width_desc) {
-                if (!c.is_width) continue;
-                score = (c.width <= target_w) ? c.width : (target_w - (c.width - target_w) * 0.15f);
-            } else {
-                score = (c.density >= target_dpr)
-                    ? (1000.0f + 1000.0f / (1.0f + (c.density - target_dpr)))
-                    : (1000.0f * (c.density / std::max(0.1f, target_dpr)));
-            }
-            if (score > best_score) {
-                best_score = score;
-                best.url = std::string(c.url);
-                best.density = c.is_width ? 1.0f : c.density;
-            }
+            if (c.is_width != has_width_desc) continue;
+            const float density = c.is_width ? c.width / slot : c.density;
+            const bool better = best.url.empty() || (best.density < enough ? density > best.density : density >= enough && density < best.density);
+            if (!better) continue;
+            best.url = std::string(c.url);
+            best.density = density;
         }
         return best;
     };
@@ -3457,7 +3461,7 @@ void Browser::collect_visible_images() {
             if (ch->has_attr("type") && !is_supported_image_type(ch->attr("type"))) continue;
             std::string_view ss = ch->has_attr("srcset") ? ch->attr("srcset") : ch->attr("data-srcset");
             if (!ss.empty()) {
-                SrcsetPick p = pick_srcset_url(ss, {});
+                SrcsetPick p = pick_srcset_url(ss, {}, ch->attr("sizes"));
                 if (p.url.empty()) continue;
                 // Do not let a lazy 1x1 GIF placeholder <source> shadow a real <img src>
                 if (img_has_real_src && is_tiny_gif_placeholder(p.url)) continue;
@@ -3465,6 +3469,24 @@ void Browser::collect_visible_images() {
             }
         }
         return {};
+    };
+
+    auto select_source = [&](Node* node) {
+        SrcsetPick pick;
+        if (node->tag == "img") pick = pick_picture_src(node);
+        if (pick.url.empty()) {
+            std::string_view fallback_src = trim_view(node->attr("src"));
+            if (fallback_src.empty()) fallback_src = node->attr("data-src");
+            const char* set = node->has_attr("srcset") ? "srcset" : "data-srcset";
+            if (node->has_attr(set)) pick = pick_srcset_url(node->attr(set), fallback_src, node->attr("sizes"));
+            if (pick.url.empty() && !fallback_src.empty()) pick = {std::string(fallback_src), 1.0f};
+        }
+        if (node->tag == "img") {
+            node->img_density = pick.density;
+            if (!pick.url.empty() && pick.url != node->attr("src")) node->set_attr("data-resolved-src", pick.url);
+            else if (node->has_attr("data-resolved-src")) node->remove_attr("data-resolved-src");
+        }
+        return pick;
     };
 
     std::vector<std::pair<std::string, HttpRequest>> img_reqs;
@@ -3479,7 +3501,7 @@ void Browser::collect_visible_images() {
     bool any_deferred_lazy = false;
     _last_lazy_check_scroll_y = _scroll_y;
 
-    auto queue_img = [&](const std::string& raw, bool eager, const Node* img = nullptr) {
+    auto queue_img = [&](const std::string& raw, bool eager, const Node* img = nullptr, bool mask = false) {
         if (raw.empty() || _images.find(raw) != _images.end()) return;
         Url iu = Url::resolve(base_url(), raw);
         if (_csp.upgrade_insecure_requests() && iu.valid && iu.scheme == "http") {
@@ -3501,6 +3523,7 @@ void Browser::collect_visible_images() {
             _images[raw] = cached;
             if (ukey != raw) _images[ukey] = cached;
             if (cached->is_animated()) _has_animated_images = true;
+            _doc->dirty_layout = true;
             return;
         }
         if (_attempted_image_keys.find(raw) != _attempted_image_keys.end()) return;
@@ -3509,7 +3532,12 @@ void Browser::collect_visible_images() {
         if (!ascii_istarts_with(raw, "data:") && img_reqs.size() >= (eager ? 128u : 96u)) return;
         HttpRequest req = page_request(iu, RequestDestination::Image);
         if (img) apply_crossorigin(req.policy, img->has_attr("crossorigin"), img->attr("crossorigin"));
+        else if (mask) apply_crossorigin(req.policy, true, "");
         img_reqs.emplace_back(raw, std::move(req));
+    };
+    auto queue_masks = [&](const ComputedStyle& st) {
+        if (!st.mask) return;
+        for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, true, nullptr, true);
     };
 
     walk_nodes(_doc->root.get(), true, [&](Node* node) {
@@ -3520,37 +3548,18 @@ void Browser::collect_visible_images() {
                 if (sit->second.display == Display::None) return false;
                 if (!sit->second.background_image.empty())
                     queue_img(sit->second.background_image, true);
+                queue_masks(sit->second);
                 if (sit->second.before_style && sit->second.before_style->display != Display::None &&
                     !sit->second.before_style->background_image.empty())
                     queue_img(sit->second.before_style->background_image, true);
+                if (sit->second.before_style && sit->second.before_style->display != Display::None) queue_masks(*sit->second.before_style);
                 if (sit->second.after_style && sit->second.after_style->display != Display::None &&
                     !sit->second.after_style->background_image.empty())
                     queue_img(sit->second.after_style->background_image, true);
+                if (sit->second.after_style && sit->second.after_style->display != Display::None) queue_masks(*sit->second.after_style);
             }
             if (node->tag == "img" || node->tag == "a-img") {
-                SrcsetPick pick;
-                if (node->tag == "img") pick = pick_picture_src(node);
-                if (pick.url.empty()) {
-                    std::string_view fallback_src = node->attr("src");
-                    if (fallback_src.empty()) fallback_src = node->attr("data-src");
-                    if (node->has_attr("srcset")) {
-                        pick = pick_srcset_url(node->attr("srcset"), fallback_src);
-                    } else if (node->has_attr("data-srcset")) {
-                        pick = pick_srcset_url(node->attr("data-srcset"), fallback_src);
-                    }
-                    if (pick.url.empty() && !fallback_src.empty()) {
-                        pick.url = std::string(fallback_src);
-                        pick.density = 1.0f;
-                    }
-                }
-                if (node->tag == "img") {
-                    node->img_density = pick.density;
-                    if (!pick.url.empty() && pick.url != node->attr("src")) {
-                        node->set_attr("data-resolved-src", pick.url);
-                    } else if (node->has_attr("data-resolved-src")) {
-                        node->remove_attr("data-resolved-src");
-                    }
-                }
+                const SrcsetPick pick = select_source(node);
                 bool skip_placeholder = (node->tag == "img" && ascii_istarts_with(pick.url, "data:image/svg+xml") &&
                                          node->parent && node->parent->is_element() && node->parent->tag == "a-img" &&
                                          node->parent->has_attr("src"));
@@ -3582,6 +3591,18 @@ void Browser::collect_visible_images() {
         return true;
     }, false);
     _has_deferred_lazy_images = any_deferred_lazy;
+    // Those that are not displayed, if a script waits for them
+    walk_nodes(_doc->root.get(), true, [&](Node* node) {
+        if (!node->is_element()) return true;
+        if (node->tag == "noscript" || node->tag == "template") return false;
+        if (node->tag != "img" || !_js.awaits_event(node, "load")) return true;
+        const std::string url = select_source(node).url;
+        if (_images.count(url) || _attempted_image_keys.count(url) || seen_keys.count(url)) return true;
+        if (ascii_ieq(node->attr("loading"), "lazy") && !_headless) return true;
+        queue_img(url, false, node);
+        return true;
+    }, false);
+    _image_events_due = true;
 
     if (!img_reqs.empty()) {
         // Mark keys attempted immediately so failed/in-flight URLs never stall future hover/style passes
@@ -3621,6 +3642,7 @@ void Browser::collect_visible_images() {
             }, 8);
             for (size_t i = 0; i < sync_reqs.size(); ++i) {
                 if (decoded[i]) {
+                    _doc->dirty_layout = true;
                     if (decoded[i]->is_animated()) _has_animated_images = true;
                     cross_nav_img_put(sync_reqs[i].second.url.str(), decoded[i]);
                     _images[sync_reqs[i].first] = std::move(decoded[i]);
@@ -3700,10 +3722,10 @@ bool Browser::drain_async_fetches() {
         std::string raw_key;
     };
     struct PendingFontPrepare {
-        PendingFontFetch meta;
+        std::string url;
         std::shared_ptr<const HttpResponse> resp;
-        std::vector<uint8_t> bytes;
-        std::shared_ptr<void> prepared;
+        std::vector<uint8_t> bytes; // empty if the load failed
+        std::shared_ptr<const PreparedFont> prepared;
     };
     struct ReadyAsyncScript {
         PendingScriptFetch meta;
@@ -3732,15 +3754,14 @@ bool Browser::drain_async_fetches() {
         const HttpResponse& eff = cf.effective_response();
         auto fit = _pending_async_fonts.find(cf.id);
         if (fit != _pending_async_fonts.end()) {
-            PendingFontFetch pf = std::move(fit->second);
+            PendingFontPrepare fj;
+            fj.url = std::move(fit->second);
             _pending_async_fonts.erase(fit);
-            if (eff.ok() && !eff.body.empty()) {
-                if (cf.shared_response) {
-                    font_jobs.push_back({std::move(pf), std::move(cf.shared_response), {}, nullptr});
-                } else {
-                    font_jobs.push_back({std::move(pf), nullptr, std::move(cf.response.body), nullptr});
-                }
+            if (eff.ok()) {
+                if (cf.shared_response) fj.resp = std::move(cf.shared_response);
+                else fj.bytes = std::move(cf.response.body);
             }
+            font_jobs.push_back(std::move(fj));
             continue;
         }
         auto sit = _pending_async_scripts.find(cf.id);
@@ -3806,28 +3827,22 @@ bool Browser::drain_async_fetches() {
             }
         } else {
             if (!pif.resolved_url.empty()) _failed_image_urls.insert(pif.resolved_url);
+            _image_events_due = true;
             if (pif.js_node_id != 0) failed_js_imgs.push_back({pif.js_node_id, std::move(pif.raw_key)});
         }
     }
 
     // Off-thread WOFF2/WOFF1/TTF font preparation (outside FontEngine's exclusive lock)
-    if (font_jobs.size() > 1) {
-        global_thread_pool().parallel_for(font_jobs.size(), [&](size_t i) {
-            const uint8_t* ptr = font_jobs[i].resp ? font_jobs[i].resp->body.data() : font_jobs[i].bytes.data();
-            const size_t sz = font_jobs[i].resp ? font_jobs[i].resp->body.size() : font_jobs[i].bytes.size();
-            font_jobs[i].prepared = _fonts.prepare_font_memory(
-                font_jobs[i].meta.family, font_jobs[i].meta.weight >= 600, font_jobs[i].meta.italic, ptr, sz);
-        }, 4);
-    } else if (font_jobs.size() == 1) {
-        const uint8_t* ptr = font_jobs[0].resp ? font_jobs[0].resp->body.data() : font_jobs[0].bytes.data();
-        const size_t sz = font_jobs[0].resp ? font_jobs[0].resp->body.size() : font_jobs[0].bytes.size();
-        font_jobs[0].prepared = _fonts.prepare_font_memory(
-            font_jobs[0].meta.family, font_jobs[0].meta.weight >= 600, font_jobs[0].meta.italic, ptr, sz);
-    }
+    auto prepare = [&](size_t i) {
+        const auto& body = font_jobs[i].resp ? font_jobs[i].resp->body : font_jobs[i].bytes;
+        font_jobs[i].prepared = FontEngine::prepare_font(body.data(), body.size());
+    };
+    if (font_jobs.size() > 1) global_thread_pool().parallel_for(font_jobs.size(), prepare, 4);
+    else if (!font_jobs.empty()) prepare(0);
     for (auto& fj : font_jobs) {
-        if (fj.prepared && _fonts.commit_prepared_font(std::move(fj.prepared))) {
-            any_font_loaded = true;
-        }
+        if (!fj.prepared) log_console("[fonts] Not loaded: " + fj.url.substr(0, 200));
+        any_font_loaded |= fj.prepared != nullptr;
+        _fonts.finish_font(fj.url, std::move(fj.prepared));
     }
 
     if (!jobs.empty()) {
@@ -3841,6 +3856,7 @@ bool Browser::drain_async_fetches() {
     }
 
     bool any_new = false;
+    if (!jobs.empty() || !failed_js_imgs.empty()) _image_events_due = true;
     std::unordered_set<std::string> new_img_keys;
     for (auto& j : jobs) {
         if (j.decoded) {
@@ -3962,6 +3978,7 @@ bool Browser::drain_async_fetches() {
                             box->bg_image = bit->second;
                         }
                     }
+                    box->attach_mask_images(_images);
                     if (box->node && box->node->is_element()) {
                         if (box->node->tag == "img") {
                             if (box->node->media_image && box->node->media_image->valid()) {
@@ -4020,16 +4037,14 @@ bool Browser::drain_async_fetches() {
                 continue;
             }
             any_script_ran = true;
+            const std::string came_from = eff.final_url.valid ? eff.final_url.str() : rs.meta.url;
             std::string err;
             _js.set_current_script(rs.meta.is_module ? nullptr : cur_node);
             bool ok = rs.meta.is_module
                 ? _js.eval_module(code, rs.meta.url, nullptr, &err)
                 : _js.eval(code, nullptr, &err, std::string_view(rs.meta.url));
             _js.set_current_script(nullptr);
-            if (!ok && !err.empty()) {
-                std::fprintf(stderr, "[js] %s: %s\n", rs.meta.url.c_str(), err.c_str());
-                log_console(std::string("[error] ") + rs.meta.url + ": " + err);
-            }
+            if (!ok && !err.empty()) script_failed(rs.meta.url, err, !rs.meta.is_module && !script_error_readable(cur_node, came_from));
             if (cur_node) _js.dispatch_event(cur_node, "load");
         }
         if (any_script_ran && _doc && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint)) {
@@ -4038,6 +4053,55 @@ bool Browser::drain_async_fetches() {
     }
 
     return any_new || any_font_loaded || any_media_loaded || any_script_ran || any_download_done;
+}
+
+void Browser::script_failed(const std::string& label, const std::string& error, bool muted) {
+    std::fprintf(stderr, "[js] %s: %s\n", label.c_str(), error.c_str());
+    log_console("[error] " + label + ": " + error);
+    _js.report_script_error(muted);
+}
+
+// HTML 8.1.4.3, muted errors: of a script from elsewhere that did not come with CORS
+bool Browser::script_error_readable(const Node* script, const std::string& url) const {
+    const Url u = Url::parse(url);
+    return (u.scheme != "http" && u.scheme != "https") || (script && script->has_attr("crossorigin")) || u.origin() == _current_url.origin();
+}
+
+// One that a script inserted, while that script goes on. False if no window shows its document
+bool Browser::run_inline_script(Node* script) {
+    if (!_doc) return false;
+    Node* frame = nullptr;
+    const IframeState* shown = nullptr;
+    if (script->owner_doc != _doc.get()) {
+        for (const auto& [id, state] : _iframes) {
+            Node* n = _doc->find_by_node_id(id);
+            if (n && n->iframe_doc.get() == script->owner_doc) { frame = n; shown = &state; break; }
+        }
+        if (!frame || !frame->iframe_doc->sandbox.allows("allow-scripts")) return false;
+    }
+    const std::string code = script->text_content();
+    if (trim_view(code).empty()) return true;
+    if ((!shown || shown->page_csp) && _csp.active() &&
+        !_csp.allows_inline("script-src-elem", _current_url.origin(), _js.element_nonce(*script), code)) {
+        log_console("[security] Blocked inline <script> by CSP script-src");
+        return true;
+    }
+    std::string err;
+    bool ok;
+    if (frame) {
+        const std::string url = shown->url.str(); // the script can remove the frame
+        ok = _js.eval_in_iframe(frame, code, url, &err);
+    } else {
+        const NodeRef around = _js.current_script();
+        _js.set_current_script(script);
+        ok = _js.eval(code, nullptr, &err, "<inline>");
+        _js.set_current_script(around);
+    }
+    if (!ok && !err.empty()) {
+        if (!frame) script_failed("<inline>", err, false);
+        else std::fprintf(stderr, "[js-iframe] <inline>: %s\n", err.c_str());
+    }
+    return true;
 }
 
 void Browser::run_scripts(Node* root) {
@@ -4230,6 +4294,7 @@ void Browser::run_scripts(Node* root) {
                     continue;
                 }
                 std::string code;
+                std::string came_from = slot.url; // after redirects
                 bool fetch_failed = false;
                 if (slot.is_inline) {
                     code = slot.code_or_url;
@@ -4241,6 +4306,7 @@ void Browser::run_scripts(Node* root) {
                             log_console(std::string("[security] Blocked script failing SRI: ") + slot.url);
                             fetch_failed = true;
                         } else {
+                            if (it->second->final_url.valid) came_from = it->second->final_url.str();
                             code = script_text(*it->second, cur_node, *_doc, slot.is_module);
                         }
                     } else {
@@ -4274,9 +4340,7 @@ void Browser::run_scripts(Node* root) {
                     : _js.eval(code, nullptr, &err, slot.is_inline ? std::string_view("<inline>") : std::string_view(slot.url));
                 _js.set_current_script(nullptr);
                 if (!ok && !err.empty()) {
-                    const char* src_lbl = slot.is_inline ? "<inline>" : slot.url.c_str();
-                    std::fprintf(stderr, "[js] %s: %s\n", src_lbl, err.c_str());
-                    log_console(std::string("[error] ") + src_lbl + ": " + err);
+                    script_failed(slot.is_inline ? "<inline>" : slot.url, err, !slot.is_inline && !slot.is_module && !script_error_readable(cur_node, came_from));
                 }
                 if (has_pending_navigation()) break;
                 if (!slot.is_inline && cur_node) _js.dispatch_event(cur_node, "load");
@@ -4828,12 +4892,13 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     if (new_style.display == Display::ListItem && new_style.list_style != ListStyle::None &&
         (!new_style.background.transparent() || new_style.underline || new_style.line_through)) return false;
     if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
-    if (text && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
-    if (!_layout->find_box(n)) {
-        // Inline text: the runs have a copy of the color, background and decoration only
+    if ((text || new_style.underline || new_style.line_through) && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
+    const LayoutBox* box = _layout->find_box(n);
+    if (box && box->inline_fragment && (new_style.before_style || new_style.after_style || !needs_inline_box(new_style))) return false;
+    if (!box) {
+        // Inline text: the runs have a copy of the color and decoration only
         ComputedStyle rest = old_style;
         rest.color = new_style.color;
-        rest.background = new_style.background;
         rest.underline = new_style.underline;
         rest.line_through = new_style.line_through;
         if (new_style.before_style || new_style.after_style || compare_styles(rest, new_style) != StyleChange::None) return false;
@@ -4847,12 +4912,37 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
     std::unordered_map<const Node*, const ComputedStyle*> runs_of;
     std::unordered_set<LayoutBox*> boxes;
     auto box_of = [&](const Node* n) { return const_cast<LayoutBox*>(_layout->find_box(n)); };
+    // An inline element has a box on each line, inside the boxes of the inline elements around it
+    auto fragments_of = [&](const Node* n) {
+        std::vector<LayoutBox*> out, work;
+        LayoutBox* around = nullptr;
+        for (const Node* p = n->parent; p && (!around || around->inline_fragment); p = p->parent)
+            if (LayoutBox* b = box_of(p)) around = b;
+        if (around) work.push_back(around);
+        while (!work.empty()) {
+            LayoutBox* b = work.back();
+            work.pop_back();
+            for (const auto& ch : b->children) {
+                if (!ch->inline_fragment && ch->node && ch->node != around->node) continue; // the parts of an anonymous table have its node
+                if (ch->inline_fragment && ch->node == n) out.push_back(ch.get());
+                work.push_back(ch.get());
+            }
+        }
+        return out;
+    };
     for (const Node* n : nodes) {
         const auto it = _styles.find(n);
         if (it == _styles.end()) return false;
         const ComputedStyle& st = it->second;
         LayoutBox* box = box_of(n);
-        if (box) copy_paint_style(box->style, st);
+        if (box && box->inline_fragment) {
+            for (LayoutBox* f : fragments_of(n)) {
+                copy_paint_style(f->style, st);
+                boxes.insert(f);
+            }
+        } else if (box) {
+            copy_paint_style(box->style, st);
+        }
         bool has_text = false;
         for (const auto& ch : n->children) {
             if (!ch->is_text() || trim_view(ch->text).empty()) continue;
@@ -4877,7 +4967,6 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
             const auto it = runs_of.find(run.node);
             if (it == runs_of.end()) continue;
             run.color = it->second->color;
-            run.background = it->second->background;
             run.underline = it->second->underline;
             run.line_through = it->second->line_through;
             found.insert(run.node);
@@ -5145,7 +5234,7 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
     if (can_keep_layout(n, old_style, st, repaint)) return true;
     auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
     const bool marker = st.display == Display::ListItem && st.list_style != ListStyle::None;
-    if (!box || (marker && !color_eq(old_style.background, st.background))) return false;
+    if (!box || box->inline_fragment || (marker && !color_eq(old_style.background, st.background))) return false;
     box->style.opacity = st.opacity;
     box->style.background = st.background;
     return true;
@@ -5247,6 +5336,37 @@ bool Browser::tick_css_transitions(float dt_sec) {
 
 void Browser::update() {
     update_page(/*load_page_iframes=*/true);
+    if (fire_image_events() && _doc && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint || _doc->resources_dirty))
+        update_page(/*load_page_iframes=*/true);
+}
+
+// Tells the page about each <img> whose picture came or failed (HTML 4.8.4.3.5). new Image() reports by itself.
+bool Browser::fire_image_events() {
+    if (!_image_events_due || !_doc || !_doc->root) return false;
+    _image_events_due = false;
+    std::unordered_set<std::string_view> pending;
+    for (const auto& [id, fetch] : _pending_async_images) pending.insert(fetch.raw_key);
+    struct Event { NodeRef node; std::string url; std::shared_ptr<Image> image; };
+    std::vector<Event> events;
+    walk_nodes(_doc->root.get(), true, [&](Node* node) {
+        if (!node->is_element() || node->tag != "img") return true;
+        std::string_view url = node->attr("data-resolved-src");
+        if (url.empty()) url = trim_view(node->attr("src"));
+        const uint32_t hash = image_url_hash(url);
+        if (url.empty() || node->img_announced == hash) return true;
+        const std::string key(url);
+        const auto it = _images.find(key);
+        const bool loaded = it != _images.end() && it->second && it->second->valid();
+        if (!loaded && (pending.count(url) || !_attempted_image_keys.count(key))) return true;
+        node->img_announced = hash;
+        events.push_back({node, key, loaded ? it->second : nullptr});
+        return true;
+    }, false);
+    for (Event& e : events) {
+        const bool ok = e.image != nullptr;
+        if (e.node && _doc) _js.notify_image_loaded(e.node->id, {}, std::move(e.image), ok);
+    }
+    return !events.empty();
 }
 
 void Browser::update_page(bool load_page_iframes) {
@@ -5264,17 +5384,20 @@ void Browser::update_page(bool load_page_iframes) {
     if (_doc->needs_style_recompute()) {
         recompute_styles();
     }
+    if (load_wanted_fonts()) _doc->dirty_layout = true; // those of canvas text, or left over by the initial load
     if (_retry_truncated_layout) _doc->dirty_layout = true;
     _retry_truncated_layout = false;
     if (_doc->dirty_layout || !_layout || _layout_node_died || !_layout_notified || _doc->resources_dirty || !_fonts_synced) {
         if (_doc->resources_dirty || !_fonts_synced) {
-            load_web_fonts();
+            declare_web_fonts();
             collect_visible_images();
             _fonts_synced = true;
             _doc->resources_dirty = false;
         }
         if (_doc->dirty_layout || !_layout || _layout_node_died) {
-            _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+            do {
+                _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+            } while (load_wanted_fonts());
             _layout_node_died = false;
             report_truncated_layout(_layout.get());
             if (_has_deferred_lazy_images && !_headless && _layout) {
@@ -5584,71 +5707,69 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
     }
 }
 
-void Browser::load_web_fonts() {
-    if (!_initial_load_done && initial_load_remaining_ms() < 3000) return;
-    struct FontReq {
-        std::string family;
-        int weight = 400;
-        bool italic = false;
-        Url url;
-    };
-    std::vector<FontReq> reqs;
-    std::vector<HttpRequest> font_reqs;
+void Browser::declare_web_fonts() {
+    std::vector<FontFaceDecl> decls;
     for (const auto& sheet : _author_sheets) {
         const Url sbase = sheet.base_url.empty() ? base_url() : Url::parse(sheet.base_url);
         const Url& font_base = sbase.valid ? sbase : base_url();
         for (const auto& ff : sheet.font_faces) {
-            if (_loaded_font_urls.size() >= 8) break;
-            if (ff.src_url.empty()) continue;
-            Url fu = Url::resolve(font_base, ff.src_url);
-            if (_csp.upgrade_insecure_requests() && fu.valid && fu.scheme == "http") {
-                fu.scheme = "https";
-                if (fu.port == 80) fu.port = 0;
+            FontFaceDecl d;
+            for (const auto& src : ff.srcs) {
+                Url u = Url::resolve(font_base, src);
+                if (_csp.upgrade_insecure_requests() && u.valid && u.scheme == "http") {
+                    u.scheme = "https";
+                    if (u.port == 80) u.port = 0;
+                }
+                if (u.valid) d.urls.push_back(u.str());
             }
-            if (!is_url_allowed_from(_current_url, fu) || !is_pna_allowed(_current_url, fu) || is_tracker_host(fu.host)) continue;
-            std::string key = fu.str();
+            if (ff.family.empty() || d.urls.empty()) continue;
+            d.family = ff.family;
+            d.weight_min = ff.weight_min;
+            d.weight_max = ff.weight_max;
+            d.stretch_min = ff.stretch_min;
+            d.stretch_max = ff.stretch_max;
+            d.italic = ff.italic;
+            d.upright = ff.upright;
+            d.ranges = ff.ranges;
+            decls.push_back(std::move(d));
+        }
+    }
+    if (_fonts.declare_fonts(std::move(decls))) _doc->dirty_layout = true;
+}
+
+bool Browser::load_wanted_fonts() {
+    if (!_fonts.wants_fonts() || (!_initial_load_done && initial_load_remaining_ms() < 3000)) return false;
+    std::vector<std::string> urls;
+    std::vector<HttpRequest> reqs;
+    while (_fonts.wants_fonts()) { // a refused one is replaced by the next of its rule
+        for (std::string& key : _fonts.take_wanted_fonts()) {
+            const Url u = Url::parse(key);
             if (_csp.active() && !_csp.allows("font-src", key, _current_url.origin())) {
-                log_console(std::string("[security] Blocked web font by CSP font-src: ") + key);
+                log_console("[security] Blocked web font by CSP font-src: " + key.substr(0, 200));
+            } else if (is_url_allowed_from(_current_url, u) && is_pna_allowed(_current_url, u) && !is_tracker_host(u.host)) {
+                reqs.push_back(page_request(u, RequestDestination::Font, RequestMode::Cors));
+                urls.push_back(std::move(key));
                 continue;
             }
-            if (!_loaded_font_urls.insert(key).second) continue;
-            font_reqs.push_back(page_request(fu, RequestDestination::Font, RequestMode::Cors));
-            reqs.push_back({ff.family, ff.weight, ff.italic, std::move(fu)});
+            _fonts.finish_font(key, nullptr);
         }
-        if (_loaded_font_urls.size() >= 8) break;
     }
-    if (reqs.empty()) return;
     if (!_headless) {
-        // Non-blocking font-display: swap in interactive mode (never stalls FCP!)
-        for (size_t i = 0; i < reqs.size(); ++i) {
-            const FontReq& rq = reqs[i];
-            uint64_t fid = _http.fetch_async_shared(font_reqs[i], 6);
-            _pending_async_fonts[fid] = PendingFontFetch{rq.family, rq.weight, rq.italic};
-        }
-        return;
+        // The text is shown in another font until its own arrives
+        for (size_t i = 0; i < reqs.size(); ++i) _pending_async_fonts[_http.fetch_async_shared(reqs[i], 6)] = std::move(urls[i]);
+        return false;
     }
-    auto fetched = fetch_resources(font_reqs, 8);
-    std::vector<std::shared_ptr<void>> prepared(reqs.size());
-    if (reqs.size() > 1) {
-        global_thread_pool().parallel_for(reqs.size(), [&](size_t i) {
-            auto it = fetched.find(reqs[i].url.str());
-            if (it != fetched.end() && it->second && it->second->ok() && !it->second->body.empty()) {
-                prepared[i] = _fonts.prepare_font_memory(
-                    reqs[i].family, reqs[i].weight >= 600, reqs[i].italic,
-                    it->second->body.data(), it->second->body.size());
-            }
-        }, 4);
-    } else if (reqs.size() == 1) {
-        auto it = fetched.find(reqs[0].url.str());
-        if (it != fetched.end() && it->second && it->second->ok() && !it->second->body.empty()) {
-            prepared[0] = _fonts.prepare_font_memory(
-                reqs[0].family, reqs[0].weight >= 600, reqs[0].italic,
-                it->second->body.data(), it->second->body.size());
-        }
+    if (reqs.empty()) return false;
+    const auto fetched = _http.fetch_batch_shared(reqs, 8);
+    std::vector<std::shared_ptr<const PreparedFont>> fonts(reqs.size());
+    global_thread_pool().parallel_for(reqs.size(), [&](size_t i) {
+        if (fetched[i] && fetched[i]->ok()) fonts[i] = FontEngine::prepare_font(fetched[i]->body.data(), fetched[i]->body.size());
+    }, 4);
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        if (!fonts[i]) log_console("[fonts] Not loaded: " + urls[i].substr(0, 200));
+        _fonts.finish_font(urls[i], std::move(fonts[i]));
     }
-    for (auto& p : prepared) {
-        if (p) _fonts.commit_prepared_font(std::move(p));
-    }
+    return true;
 }
 
 bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms) {
@@ -7649,7 +7770,7 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
         }
         if (fn->parent) {
             if (const LayoutBox* pbox = _layout->find_box(fn->parent)) {
-                float lh = std::max(12.0f, pbox->style.font_size * pbox->style.line_height);
+                float lh = std::max(12.0f, used_line_height(pbox->style, _fonts));
                 out_rect = {pbox->content_box.x, pbox->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
                 return true;
             }
@@ -7657,12 +7778,12 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
     }
 
     if (const LayoutBox* fbox = _layout->find_box(fn->is_element() ? fn : host)) {
-        float lh = std::max(12.0f, fbox->style.font_size * fbox->style.line_height);
+        float lh = std::max(12.0f, used_line_height(fbox->style, _fonts));
         out_rect = {fbox->content_box.x, fbox->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
         return true;
     }
     if (host_box) {
-        float lh = std::max(12.0f, host_box->style.font_size * host_box->style.line_height);
+        float lh = std::max(12.0f, used_line_height(host_box->style, _fonts));
         out_rect = {host_box->content_box.x, host_box->content_box.y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
         return true;
     }
@@ -8953,7 +9074,7 @@ void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
     const std::string val = node->get_control_value();
     const bool is_pw = (node->tag == "input" && ascii_ieq(node->attr("type"), "password"));
     const auto& st = box->style;
-    const float lh = st.font_size * st.line_height;
+    const float lh = used_line_height(st, _fonts);
     const float rel_x = std::max(0.0f, doc_x - box->content_box.x);
 
     size_t line_start = 0, line_end = val.size();

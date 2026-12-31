@@ -10,9 +10,11 @@
 #include "gfx/display_index.h"
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
+#include "gfx/paint.h"
 #include "gfx/paint_damage.h"
 #include "gfx/sw_raster.h"
 #include "html/parser.h"
+#include "layout/layout.h"
 #include "media/media_types.h"
 
 #include <algorithm>
@@ -870,6 +872,14 @@ void random_commands(Rng& g, std::vector<DrawCmd>& out, int count, int depth, co
             if (kind == 1) l->filters.push_back({FilterOp::Kind::DropShadow, g.real(0, 8), 9, -7, Color::black()});
             out.push_back(DisplayList::push_layer_cmd(l));
             random_commands(g, out, 3, depth - 1, img);
+            if (g.upto(3) == 0) { // a mask
+                auto m = std::make_shared<LayerParams>();
+                m->composite = static_cast<LayerComposite>(1 + g.upto(3));
+                m->luminance = g.upto(2) == 0;
+                out.push_back(DisplayList::push_layer_cmd(m));
+                random_commands(g, out, g.upto(3), 0, img);
+                DisplayList::pop_layer_into(out);
+            }
             DisplayList::pop_layer_into(out);
             continue;
         }
@@ -1607,6 +1617,91 @@ void test_css_svg_mask_icons() {
     CHECK(p.is(120, 20, 16, 128, 32));
 }
 
+// Masks apply to everything a box paints, with all layers, sizes and operators of CSS Masking 1.
+void test_css_masks() {
+    // <svg viewBox="0 0 10 10"><rect width="5" height="10"/></svg>: the left half
+    const std::string half = "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 10 10'%3E%3Crect width='5' height='10'/%3E%3C/svg%3E\")";
+    auto boxes = [&](const std::vector<std::string>& css, const std::string& content = "") {
+        std::string html = "<style>body>div{width:40px;height:40px;background:#00f;margin-bottom:10px}</style>";
+        for (const std::string& c : css) html += "<div style='" + c + "'>" + content + "</div>";
+        return html;
+    };
+    const std::string fade = "linear-gradient(90deg,#000 50%,transparent 50%)", down = "linear-gradient(#000 50%,transparent 50%)";
+    // The whole box with children and overflowing content is masked, and a box without an image is gone
+    Page p(boxes({"-webkit-mask-image:" + fade, "mask:" + down + ";background:none", "mask-image:url(nothing.png)", "mask:none"},
+                 "<p style='margin:0 0 0 -10px;width:60px;height:20px;background:#f00'></p>"), 200, 300);
+    CHECK(p.is(10, 10, 255, 0, 0) && p.is(10, 30, 0, 0, 255) && p.is(30, 10, 255, 255, 255) && p.is(30, 30, 255, 255, 255));
+    CHECK(p.is(10, 60, 255, 0, 0) && p.is(35, 60, 255, 0, 0) && p.is(45, 60, 255, 255, 255) && p.is(10, 80, 255, 255, 255));
+    CHECK(p.is(10, 110, 255, 255, 255) && p.is(10, 130, 255, 255, 255));
+    CHECK(p.is(45, 160, 255, 0, 0) && p.is(10, 180, 0, 0, 255));
+
+    // Size, position, repetition, origin and clip; the image is given in quotes, so the style is a rule
+    std::string rules = "<style>div{width:40px;height:40px;background:#00f;margin-bottom:10px}";
+    const std::vector<std::string> css = {
+        "mask:" + half + " no-repeat 100% 0/20px",             // 20..30 x 0..20
+        "mask:" + half + " space 0 0/16px 16px",               // cells at 0 and 24
+        "mask:" + half + " round 0 0/15px",                    // three cells of 13.33
+        "mask:" + half + " no-repeat right 10px bottom 0/10px", // 20..25 x 30..40
+        "mask:" + half + " center/contain no-repeat;width:80px", // 20..40
+        "padding:10px;width:20px;height:20px;mask:" + fade + " content-box", // 10..20 of the content
+        "padding:10px;width:20px;height:20px;mask:" + fade + " content-box border-box no-repeat;mask-repeat:repeat",
+    };
+    for (size_t i = 0; i < css.size(); ++i) rules += ".m" + std::to_string(i) + "{" + css[i] + "}";
+    rules += "</style>";
+    for (size_t i = 0; i < css.size(); ++i) rules += "<div class=m" + std::to_string(i) + "></div>";
+    Page g(rules, 200, 400);
+    auto shown = [&](int x, int y, bool on) { return on ? g.is(x, y, 0, 0, 255) : g.is(x, y, 255, 255, 255); };
+    CHECK(shown(25, 10, true) && shown(35, 10, false) && shown(15, 10, false) && shown(25, 25, false));
+    CHECK(shown(4, 54, true) && shown(12, 54, false) && shown(20, 54, false) && shown(27, 54, true) && shown(27, 70, false) && shown(27, 80, true));
+    CHECK(shown(3, 103, true) && shown(10, 103, false) && shown(16, 103, true) && shown(29, 135, true) && shown(37, 135, false));
+    CHECK(shown(22, 185, true) && shown(27, 185, false) && shown(17, 185, false) && shown(22, 175, false));
+    CHECK(shown(25, 220, true) && shown(38, 205, true) && shown(45, 220, false) && shown(10, 220, false));
+    CHECK(shown(15, 270, true) && shown(25, 270, false) && shown(5, 270, false) && shown(15, 255, false));
+    CHECK(shown(15, 320, true) && shown(25, 320, false) && shown(5, 320, false) && shown(33, 320, true) && shown(15, 303, true));
+
+    // Operators, luminance, and a gradient with one stop as used for borders
+    const std::string both = fade + "," + down;
+    Page c(boxes({"mask:" + both, "mask:" + both + ";mask-composite:intersect", "mask:" + both + ";-webkit-mask-composite:source-out",
+                  "mask:" + both + ";-webkit-mask-composite:xor", "mask:linear-gradient(90deg,#fff 50%,#000 50%) luminance",
+                  "padding:5px;width:30px;height:30px;mask:linear-gradient(#fff 0 0) content-box,linear-gradient(#fff 0 0);mask-composite:exclude",
+                  "opacity:.5;filter:invert(1);mask:" + fade}), 200, 400);
+    auto quarters = [&](int y, bool tl, bool tr, bool bl, bool br) {
+        auto on = [&](int px, int py, bool v) { return v ? c.is(px, py, 0, 0, 255) : c.is(px, py, 255, 255, 255); };
+        return on(10, y + 10, tl) && on(30, y + 10, tr) && on(10, y + 30, bl) && on(30, y + 30, br);
+    };
+    CHECK(quarters(0, true, true, true, false));
+    CHECK(quarters(50, true, false, false, false));
+    CHECK(quarters(100, false, false, true, false));
+    CHECK(quarters(150, false, true, true, false));
+    CHECK(quarters(200, true, false, true, false));
+    CHECK(c.is(2, 270, 0, 0, 255) && c.is(20, 270, 255, 255, 255) && c.is(37, 252, 0, 0, 255));
+    CHECK(c.is(10, 320, 255, 255, 127) && c.is(30, 320, 255, 255, 255));
+
+    // Relative addresses in a custom property belong to the style sheet that sets it
+    const Stylesheet sheet = parse_css(":root{--icon:url(a/i.svg)} i{mask-image:var(--icon)}", 800.0f, 600.0f, "https://cdn.example/css/s.css");
+    const auto doc = parse_html("<i>x</i>");
+    const StyleMap styles = compute_styles(*doc, {sheet}, 800.0f, 600.0f);
+    const ComputedStyle& st = styles.at(doc->get_elements_by_tag("i").at(0));
+    CHECK(st.mask && st.mask->images.size() == 1 && st.mask->images[0].url == "https://cdn.example/css/a/i.svg");
+}
+
+// Many repetitions of a gradient come from an image of it; masks in a fixed box are drawn through a texture.
+void test_gl_masks(Both& t) {
+    const auto doc = parse_html(R"HTML(<!DOCTYPE html><style>body{margin:0}div{width:200px;height:100px;background:#00f}</style>
+        <div style="mask:linear-gradient(90deg,#000 50%,transparent 50%) 0 0/10px 10px"></div>
+        <div style="position:fixed;left:210px;top:0;mask:linear-gradient(#000 50%,transparent 50%)"><p style="margin:0;width:300px;height:20px;background:#f00"></p></div>)HTML");
+    std::vector<Stylesheet> sheets;
+    for (const Node* n : doc->get_elements_by_tag("style")) sheets.push_back(parse_css(n->text_content(), kGlW, kGlH));
+    const StyleMap styles = compute_styles(*doc, sheets, kGlW, kGlH);
+    const auto layout = compute_layout(*doc, styles, t.fonts, {}, kGlW, kGlH);
+    DisplayList dl;
+    build_display_list(layout.get(), dl);
+    t.draw(dl);
+    CHECK(t.is(2, 50, 0, 0, 255) && t.is(7, 50, 255, 255, 255) && t.is(192, 95, 0, 0, 255) && t.is(197, 95, 255, 255, 255));
+    CHECK(t.is(220, 10, 255, 0, 0) && t.is(220, 40, 0, 0, 255) && t.is(220, 70, 255, 255, 255) && t.is(450, 10, 255, 255, 255));
+    CHECK(t.same(0, 0, kGlW - 20, 120, 3));
+}
+
 // Regression test for Duolingo horizontal language carousel: CSS Flexbox L1 §4.5 automatic minimum size.
 void test_flex_auto_min_size_carousel() {
     Page p(R"HTML(<style>
@@ -2084,6 +2179,59 @@ constexpr const char* kH264Mp4 =
     "AAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAAHwAAAAEAAAAUc3RjbwAAAAAAAAABAAADJwAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhk"
     "bHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACdtZGF0AAAAG2WIgQAFf/7ugr4FNDPd8IhRCx7+Fc+OT1xH/Q==";
 
+// Opposite insets do not stretch a picture (CSS 2.1 10.3.8)
+void test_absolute_replaced() {
+    Page p("<style>div{position:relative;width:200px;height:100px}img{position:absolute;left:0;top:0;right:0;bottom:0}</style>"
+           "<div><img id=a style='left:-999px;top:-999px;right:-999px;bottom:-999px;margin:auto;min-width:100%;min-height:100%' src=\"data:image/svg+xml,"
+           "%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='150'/%3E\"></div>"
+           "<div><img id=b style='height:50px' src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='30' height='15'/%3E\"></div>");
+    std::string res, err;
+    p.b.js_engine().eval("['a','b'].map(i=>{const r=document.getElementById(i).getBoundingClientRect();return [r.x,r.y,r.width,r.height].join()}).join('|')", &res, &err);
+    CHECK(res == "-50,-25,300,150|0,100,100,50");
+    if (res != "-50,-25,300,150|0,100,100,50") std::printf("  replaced: %s %s\n", res.c_str(), err.c_str());
+}
+
+// Every <img> tells the page when its picture is there, however it got its URL
+void test_image_events() {
+    auto svg = [](const char* color, int w) {
+        return "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='" + std::to_string(w) + "'%20height='10'%3E%3Crect%20width='" +
+               std::to_string(w) + "'%20height='10'%20fill='" + color + "'/%3E%3C/svg%3E";
+    };
+    Browser b(400, 300, true);
+    b.load_html("<!DOCTYPE html><body style='margin:0'><script>const log=[];"
+                "document.addEventListener('load',e=>{if(e.target.id=='cap')log.push('cap')},true);</script>"
+                "<img id=a onload=\"log.push('a')\" onerror=\"log.push('bad a')\" src=\"" + svg("red", 20) + "\">"
+                "<img id=cap src=\"" + svg("lime", 20) + "\"><img id=b><img id=c style='display:none'>"
+                "<img id=bad onerror=\"log.push('bad')\" onload=\"log.push('good')\" src='data:image/png;base64,AAAA'>"
+                "<img id=set sizes='(min-width: 300px) calc(50vw - 100px), 7px' srcset=\"" + svg("red", 50) + " 50w, " + svg("blue", 200) + " 200w, " +
+                svg("green", 400) + " 400w\"><script>"
+                "const on=i=>{const e=document.getElementById(i);e.addEventListener('load',()=>log.push(i));return e};"
+                "on('b').setAttribute('src',\"" + svg("blue", 30) + "\");on('c').setAttribute('src',\"" + svg("teal", 30) + "\");"
+                "const n=new Image;n.id='n';n.onload=()=>log.push('n');n.src=\"" + svg("pink", 30) + "\";document.body.appendChild(n);log.push('end');"
+                "</script>", Url{});
+    b.update();
+    b.update();
+    auto js = [&](const char* code) {
+        std::string res, err;
+        b.js_engine().eval(code, &res, &err);
+        return err.empty() ? res : "error: " + err;
+    };
+    const std::string log = js("log[0] + '|' + log.slice(1).sort().join()");
+    CHECK(log == "end|a,b,bad,c,cap,n");
+    if (log != "end|a,b,bad,c,cap,n") std::printf("  image events: %s\n", log.c_str());
+    // 100px wide by `sizes`: the picture of 200 pixels is enough up to a screen of 2x, and it has that size
+    const std::string set = js("const s=document.getElementById('set');[s.naturalWidth,s.getBoundingClientRect().width,document.getElementById('a').naturalWidth].join()");
+    CHECK(set == "100,100,20");
+    if (set != "100,100,20") std::printf("  sizes: %s\n", set.c_str());
+    js("document.getElementById('b').setAttribute('src',document.getElementById('a').src)");
+    b.update();
+    CHECK(js("log.filter(x=>x=='b').length") == "2");
+    b.update();
+    CHECK(js("log.length") == "8");
+    CHECK(js("const l=new Image,e=l.loading;l.loading='LAZY';('loading' in HTMLImageElement.prototype)+e+l.loading+l.getAttribute('loading')") == "trueeagerlazyLAZY");
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 // Only what decodes right is announced, and a <source> that cannot be played hands over to the next
 void test_media_sources() {
     const std::string webm = std::string("data:video/webm;base64,") + kVp9Webm;
@@ -2143,6 +2291,7 @@ void run_gfx_tests() {
         test_gl_gradients(t);
         test_gl_huge_blur(t);
         test_gl_layers(t);
+        test_gl_masks(t);
         test_gl_per_corner_radii(t);
         test_gl_same_shapes(t);
         test_gl_backdrop(t);
@@ -2154,6 +2303,7 @@ void run_gfx_tests() {
     test_per_corner_border_radius_css();
     test_per_corner_border_radius_pixels();
     test_css_svg_mask_icons();
+    test_css_masks();
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();
     test_golem_eula_gate_rendering();
@@ -2182,6 +2332,8 @@ void run_gfx_tests() {
     test_svg_fill_change();
     test_canvas_size();
     test_media_sources();
+    test_image_events();
+    test_absolute_replaced();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {

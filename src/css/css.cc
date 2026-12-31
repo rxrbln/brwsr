@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/css.h"
+#include "css/style.h"
 #include "core/str.h"
 #include "core/url.h"
 
@@ -739,9 +740,11 @@ constexpr int kMaxConditionDepth = 64;
 
 // Linear-time evaluator of the CSS Conditional Rules L3 / Media Queries L4 grammar:
 // `not X`, `X and X ...` or `X or X ...`, where X is `(condition)`, `(feature)` or `function(...)`.
+// Media Queries L4 §3.1: Unknown is the value of a feature that this browser does not know
+enum class Condition : uint8_t { False, True, Unknown, Invalid };
 template <class Leaf>
 struct ConditionParser {
-    enum class Value : uint8_t { False, True, Invalid };
+    using Value = Condition;
 
     std::string_view s; // lowercase
     const Leaf& leaf;
@@ -758,6 +761,10 @@ struct ConditionParser {
         return true;
     }
     static Value make(bool b) { return b ? Value::True : Value::False; }
+    static Value make(Value v) { return v; }
+    static Value either(Value a, Value b, Value wins) {
+        return a == wins || b == wins ? wins : a == Value::Unknown || b == Value::Unknown ? Value::Unknown : a;
+    }
 
     // Consumes up to the parenthesis matching the already consumed '('.
     bool skip_block() {
@@ -803,7 +810,7 @@ struct ConditionParser {
     Value condition(int depth = 0, bool allow_or = true) {
         if (keyword("not")) {
             const Value v = operand(depth);
-            return v == Value::Invalid ? v : make(v == Value::False);
+            return v == Value::Invalid || v == Value::Unknown ? v : make(v == Value::False);
         }
         Value acc = operand(depth);
         bool has_and = false, has_or = false;
@@ -813,22 +820,19 @@ struct ConditionParser {
             (is_and ? has_and : has_or) = true;
             const Value rhs = operand(depth);
             if (rhs == Value::Invalid) return rhs;
-            acc = is_and ? make(acc == Value::True && rhs == Value::True)
-                         : make(acc == Value::True || rhs == Value::True);
+            acc = either(acc, rhs, is_and ? Value::False : Value::True);
         }
         return acc;
     }
 };
 
-bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
+Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
     const float vw = env.vw, vh = env.vh;
-    if (cond.empty()) return true;
+    if (cond.empty()) return Condition::Unknown;
+    auto is = [](bool b) { return b ? Condition::True : Condition::False; };
 
-    auto parse_mq_px = [](std::string_view v, float& px) -> bool {
-        v = trim_view(v);
-        if (!parse_float(v, px)) return false;
-        if (v.find("rem") != std::string_view::npos || v.find("em") != std::string_view::npos) px *= 16.0f;
-        return true;
+    auto parse_mq_px = [&env](std::string_view v, float& px) -> bool {
+        return media_length(trim_view(v), env, px);
     };
     auto parse_ratio = [](std::string_view v, float& out) -> bool {
         v = trim_view(v);
@@ -854,49 +858,50 @@ bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
     if (colon != std::string_view::npos) {
         std::string_view feat = trim_view(cond.substr(0, colon));
         std::string_view val = trim_view(cond.substr(colon + 1));
-        float px = 0.0f;
-        if (feat == "min-width" || feat == "min-inline-size" || feat == "min-device-width") return !parse_mq_px(val, px) || vw >= px;
-        if (feat == "max-width" || feat == "max-inline-size" || feat == "max-device-width") return !parse_mq_px(val, px) || vw <= px;
-        if (feat == "width" || feat == "inline-size" || feat == "device-width") return !parse_mq_px(val, px) || std::fabs(vw - px) < 0.5f;
-        if (feat == "min-height" || feat == "min-block-size" || feat == "min-device-height") return !parse_mq_px(val, px) || vh >= px;
-        if (feat == "max-height" || feat == "max-block-size" || feat == "max-device-height") return !parse_mq_px(val, px) || vh <= px;
-        if (feat == "height" || feat == "block-size" || feat == "device-height") return !parse_mq_px(val, px) || std::fabs(vh - px) < 0.5f;
-        if (feat == "min-aspect-ratio" || feat == "min-device-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) >= r; }
-        if (feat == "max-aspect-ratio" || feat == "max-device-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || (vw / std::max(1.0f, vh)) <= r; }
-        if (feat == "aspect-ratio" || feat == "device-aspect-ratio") { float r = 0; return !parse_ratio(val, r) || std::fabs((vw / std::max(1.0f, vh)) - r) < 0.02f; }
-        if (feat == "min-resolution" || feat == "-webkit-min-device-pixel-ratio") {
-            float dp = 1.0f;
-            return !parse_dppx(val, dp) || env.dpr + 1e-4f >= dp;
+        // Range features, with min- or max- in front
+        int side = 0;
+        const bool webkit = feat.rfind("-webkit-", 0) == 0;
+        std::string_view name = webkit ? feat.substr(8) : feat;
+        if (name.rfind("min-", 0) == 0) side = 1;
+        else if (name.rfind("max-", 0) == 0) side = -1;
+        if (side) name.remove_prefix(4);
+        auto range = [&](bool valid, float have, const float& want, float eps) {
+            if (!valid) return Condition::Unknown;
+            return is(side > 0 ? have >= want - eps * 0.1f : side < 0 ? have <= want + eps * 0.1f : std::fabs(have - want) < eps);
+        };
+        float want = 0.0f;
+        if (webkit) {
+            if (name == "device-pixel-ratio") return range(parse_dppx(val, want), env.dpr, want, 0.05f);
+            return feat == "-webkit-transform-3d" ? is(val != "0") : Condition::Unknown;
         }
-        if (feat == "max-resolution" || feat == "-webkit-max-device-pixel-ratio") {
-            float dp = 1.0f;
-            return !parse_dppx(val, dp) || env.dpr - 1e-4f <= dp;
+        if (name == "width" || name == "inline-size" || name == "device-width") return range(parse_mq_px(val, want), vw, want, 0.5f);
+        if (name == "height" || name == "block-size" || name == "device-height") return range(parse_mq_px(val, want), vh, want, 0.5f);
+        if (name == "aspect-ratio" || name == "device-aspect-ratio") return range(parse_ratio(val, want), vw / std::max(1.0f, vh), want, 0.02f);
+        if (name == "resolution") return range(parse_dppx(val, want), env.dpr, want, 0.05f);
+        if (name == "color") return range(parse_float(val, want), 8.0f, want, 0.5f);
+        if (name == "monochrome" || name == "color-index") return range(parse_float(val, want), 0.0f, want, 0.5f);
+        if (side) return Condition::Unknown;
+
+        const bool touch = env.coarse_pointer;
+        // Each value that a feature may have, the current one first
+        static constexpr std::string_view features[][8] = {
+            {"prefers-color-scheme", "light", "dark"}, {"prefers-contrast", "no-preference", "more", "less", "custom"},
+            {"prefers-reduced-motion", "no-preference", "reduce"}, {"prefers-reduced-transparency", "no-preference", "reduce"},
+            {"forced-colors", "none", "active"}, {"inverted-colors", "none", "inverted"}, {"scripting", "enabled", "initial-only", "none"},
+            {"update", "fast", "slow", "none"}, {"overflow-block", "scroll", "none", "paged"}, {"overflow-inline", "scroll", "none"},
+            {"color-gamut", "srgb", "p3", "rec2020"}, {"dynamic-range", "standard", "high"}, {"video-dynamic-range", "standard", "high"},
+            {"display-mode", "browser", "standalone", "fullscreen", "minimal-ui", "picture-in-picture", "window-controls-overlay"},
+            {"grid", "0", "1"}, {"scan", "progressive", "interlace"}};
+        if (feat == "hover" || feat == "any-hover") return val == "none" ? is(touch) : val == "hover" ? is(!touch) : Condition::Unknown;
+        if (feat == "pointer" || feat == "any-pointer")
+            return val == "coarse" ? is(touch) : val == "fine" ? is(!touch) : val == "none" ? Condition::False : Condition::Unknown;
+        if (feat == "orientation") return val == "portrait" ? is(vw < vh) : val == "landscape" ? is(vw >= vh) : Condition::Unknown;
+        for (const auto& known : features) {
+            if (feat != known[0]) continue;
+            for (size_t v = 1; v < std::size(known); ++v) if (!known[v].empty() && val == known[v]) return is(v == 1);
+            return Condition::Unknown;
         }
-        if (feat == "resolution" || feat == "-webkit-device-pixel-ratio") {
-            float dp = 1.0f;
-            return !parse_dppx(val, dp) || std::fabs(env.dpr - dp) < 0.05f;
-        }
-        if (feat == "prefers-color-scheme") return val == "light";
-        if (feat == "prefers-contrast") return val != "more" && val != "high" && val != "custom";
-        if (feat == "forced-colors") return val != "active";
-        if (feat == "prefers-reduced-motion") return val != "reduce";
-        if (feat == "hover" || feat == "any-hover") {
-            if (val == "none") return env.coarse_pointer;
-            if (val == "hover") return !env.coarse_pointer;
-            return !env.coarse_pointer;
-        }
-        if (feat == "pointer" || feat == "any-pointer") {
-            if (val == "coarse") return env.coarse_pointer;
-            if (val == "fine") return !env.coarse_pointer;
-            if (val == "none") return false;
-            return true;
-        }
-        if (feat == "orientation") {
-            bool landscape = vw >= vh;
-            if (val == "portrait") return !landscape;
-            if (val == "landscape") return landscape;
-        }
-        return true;
+        return Condition::Unknown;
     }
 
     // Media Queries Level 4 range syntax: (width >= 768px), (768px <= width), (600px <= width < 1024px)
@@ -916,7 +921,7 @@ bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
             toks.push_back({cond.substr(s, i - s), false});
         }
     }
-    auto eval_cmp = [&](std::string_view lhs, std::string_view op, std::string_view rhs) -> bool {
+    auto eval_cmp = [&](std::string_view lhs, std::string_view op, std::string_view rhs) -> Condition {
         auto resolve_dim = [&](std::string_view t, float& out) -> bool {
             if (t == "width" || t == "inline-size" || t == "device-width") { out = vw; return true; }
             if (t == "height" || t == "block-size" || t == "device-height") { out = vh; return true; }
@@ -927,31 +932,33 @@ bool eval_media_feature(std::string_view cond, const MediaEnv& env) {
             return parse_mq_px(t, out);
         };
         float a = 0.0f, b = 0.0f;
-        if (!resolve_dim(lhs, a) || !resolve_dim(rhs, b)) return true;
-        if (op == "<=") return a <= b;
-        if (op == ">=") return a >= b;
-        if (op == "<")  return a < b;
-        if (op == ">")  return a > b;
-        if (op == "=")  return std::fabs(a - b) < 0.5f;
-        return true;
+        if (!resolve_dim(lhs, a) || !resolve_dim(rhs, b)) return Condition::Unknown;
+        if (op == "<=") return is(a <= b);
+        if (op == ">=") return is(a >= b);
+        if (op == "<")  return is(a < b);
+        if (op == ">")  return is(a > b);
+        if (op == "=")  return is(std::fabs(a - b) < 0.5f);
+        return Condition::Unknown;
     };
     if (toks.size() == 3 && toks[1].is_op)
         return eval_cmp(toks[0].text, toks[1].text, toks[2].text);
-    if (toks.size() == 5 && toks[1].is_op && toks[3].is_op)
-        return eval_cmp(toks[0].text, toks[1].text, toks[2].text) &&
-               eval_cmp(toks[2].text, toks[3].text, toks[4].text);
-    // Media Queries L4 boolean context: (color), (hover), (inverted-colors), (monochrome), (grid)
-    if (toks.size() == 1 && !toks[0].is_op) {
-        std::string_view f = toks[0].text;
-        if (f == "inverted-colors" || f == "monochrome" || f == "grid" ||
-            f == "forced-colors" || f == "prefers-reduced-motion" || f == "prefers-contrast")
-            return false;
-        if (f == "hover" || f == "any-hover") return !env.coarse_pointer;
-        if (f == "color" || f == "pointer" || f == "any-pointer" ||
-            f == "scripting" || f == "width" || f == "height")
-            return true;
+    if (toks.size() == 5 && toks[1].is_op && toks[3].is_op) {
+        const Condition low = eval_cmp(toks[0].text, toks[1].text, toks[2].text), high = eval_cmp(toks[2].text, toks[3].text, toks[4].text);
+        if (low == Condition::Unknown || high == Condition::Unknown) return Condition::Unknown;
+        return is(low == Condition::True && high == Condition::True);
     }
-    return true;
+    // Boolean context: whether the feature has another value than none or 0
+    if (toks.size() == 1 && !toks[0].is_op) {
+        const std::string_view f = toks[0].text;
+        for (const std::string_view off : {"inverted-colors", "monochrome", "color-index", "grid", "forced-colors", "prefers-reduced-motion",
+                                           "prefers-reduced-transparency", "prefers-contrast"}) if (f == off) return Condition::False;
+        if (f == "hover" || f == "any-hover") return is(!env.coarse_pointer);
+        for (const std::string_view on : {"color", "pointer", "any-pointer", "scripting", "width", "height", "device-width", "device-height", "inline-size",
+                                          "block-size", "aspect-ratio", "device-aspect-ratio", "orientation", "resolution", "update", "overflow-block",
+                                          "overflow-inline", "color-gamut", "dynamic-range", "video-dynamic-range", "display-mode",
+                                          "prefers-color-scheme", "scan", "-webkit-transform-3d", "-webkit-device-pixel-ratio"}) if (f == on) return Condition::True;
+    }
+    return Condition::Unknown;
 }
 
 bool eval_media_clause(std::string_view clause, const MediaEnv& env) {
@@ -977,6 +984,7 @@ bool eval_media_clause(std::string_view clause, const MediaEnv& env) {
         if (!p.keyword("and")) return false;
         const auto v = p.condition(0, /*allow_or=*/false);
         if (v == Parser::Value::Invalid || !p.done()) return false;
+        if (v == Parser::Value::Unknown && result) return false; // also with `not`
         result = result && v == Parser::Value::True;
     }
     return result != negate;
@@ -1001,7 +1009,8 @@ bool eval_supports_feature(std::string_view low) {
         if (val == "subgrid" || val == "masonry" || val == "ruby") return false;
         return val == "block" || val == "inline" || val == "inline-block" || val == "flex" ||
                val == "inline-flex" || val == "grid" || val == "inline-grid" || val == "table" ||
-               val == "table-row" || val == "table-cell" || val == "list-item" || val == "contents" ||
+               val == "table-row" || val == "table-cell" || val == "table-row-group" || val == "table-header-group" ||
+               val == "table-footer-group" || val == "table-caption" || val == "table-column" || val == "table-column-group" || val == "list-item" || val == "contents" ||
                val == "none" || val == "flow-root";
     }
     if (prop == "position")
@@ -1030,7 +1039,7 @@ bool eval_supports_condition(std::string_view cond) {
 bool eval_container_query(std::string_view query, const MediaEnv& env) {
     const std::string low = ascii_lower(trim_view(query));
     if (low.find('(') == std::string::npos) return true;
-    auto leaf = [&env](std::string_view f) { return f.rfind("style(", 0) == 0 || eval_media_feature(f, env); };
+    auto leaf = [&env](std::string_view f) { return f.rfind("style(", 0) == 0 ? Condition::True : eval_media_feature(f, env); };
     ConditionParser<decltype(leaf)> p{low, leaf};
     // Optional container name before the condition
     while (p.pos < low.size() && low[p.pos] != '(' && !is_ascii_space(low[p.pos])) ++p.pos;
@@ -1225,6 +1234,145 @@ size_t find_url_fn_ci(std::string_view s, size_t from) {
     return std::string_view::npos;
 }
 
+// Splits a descriptor at a separator outside of quotes and brackets.
+std::vector<std::string_view> split_descriptor(std::string_view v, char sep) {
+    std::vector<std::string_view> out;
+    size_t start = 0;
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i <= v.size(); ++i) {
+        const char c = i < v.size() ? v[i] : sep;
+        if (i < v.size()) {
+            if (c == '\\') { i += i + 1 < v.size(); continue; }
+            if (quote) { if (c == quote) quote = 0; continue; }
+            if (c == '"' || c == '\'') { quote = c; continue; }
+            if (c == '(') ++depth;
+            else if (c == ')' && --depth == 0 && sep == ' ') { // functions need no space after them
+                out.push_back(trim_view(v.substr(start, i + 1 - start)));
+                start = i + 1;
+                continue;
+            }
+            if (depth > 0) continue;
+        }
+        const bool cut = sep == ' ' ? c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' : c == sep;
+        if (!cut) continue;
+        if (const auto item = trim_view(v.substr(start, i - start)); !item.empty()) out.push_back(item);
+        start = i + 1;
+    }
+    return out;
+}
+
+// One range of unicode-range: U+26, U+0-7F, U+4??
+bool parse_unicode_range(std::string_view v, std::pair<uint32_t, uint32_t>& out) {
+    if (v.size() < 3 || (v[0] != 'U' && v[0] != 'u') || v[1] != '+') return false;
+    v.remove_prefix(2);
+    uint32_t lo = 0, hi = 0;
+    size_t digits = 0, i = 0;
+    bool wild = false;
+    auto digit = [](char c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; };
+    for (; i < v.size() && v[i] != '-'; ++i, ++digits) {
+        const int d = digit(v[i]);
+        if (digits == 6 || (v[i] != '?' && (d < 0 || wild))) return false;
+        wild |= v[i] == '?';
+        lo = lo << 4 | static_cast<uint32_t>(wild ? 0 : d);
+        hi = hi << 4 | static_cast<uint32_t>(wild ? 15 : d);
+    }
+    if (!digits) return false;
+    if (i < v.size()) {
+        if (wild || ++i == v.size() || v.size() - i > 6) return false;
+        for (hi = 0; i < v.size(); ++i) {
+            const int d = digit(v[i]);
+            if (d < 0) return false;
+            hi = hi << 4 | static_cast<uint32_t>(d);
+        }
+    }
+    out = {lo, std::min(hi, 0x10FFFFu)};
+    return lo <= out.second;
+}
+
+// The url() of one item of `src`, empty if the format cannot be used
+std::string font_source(std::string_view item, const Url& base) {
+    std::string url;
+    for (const std::string_view part : split_descriptor(item, ' ')) {
+        const size_t open = part.find('(');
+        if (open == std::string_view::npos || part.back() != ')') return {};
+        const std::string name = ascii_lower(part.substr(0, open));
+        std::string_view arg = trim_view(part.substr(open + 1, part.size() - open - 2));
+        if (arg.size() >= 2 && (arg.front() == '"' || arg.front() == '\'') && arg.back() == arg.front()) arg = arg.substr(1, arg.size() - 2);
+        if (name == "url") {
+            url = resolve_css_ref(arg, base);
+        } else if (name == "format") {
+            std::string f = ascii_lower(arg);
+            if (const size_t v = f.rfind("-variations"); v != std::string::npos) f.resize(v);
+            if (f != "woff2" && f != "woff" && f != "truetype" && f != "opentype" && f != "collection") return {};
+            return url;
+        } else if (name != "tech") {
+            return {};
+        }
+    }
+    // Without a format the name shows the types that are not supported
+    const std::string path = ascii_lower(std::string_view(url).substr(0, url.find_first_of("?#")));
+    const auto ends = [&](std::string_view e) { return path.size() >= e.size() && path.compare(path.size() - e.size(), e.size(), e) == 0; };
+    return ends(".eot") || ends(".svg") ? std::string() : url;
+}
+
+FontFaceRule parse_font_face(std::string_view body, const Url& base) {
+    FontFaceRule ff;
+    for (const auto& d : parse_inline_style(body)) {
+        const auto parts = split_descriptor(d.value, ' ');
+        if (parts.empty()) continue;
+        // One or two values, the second one is the end of a range
+        auto range = [&](size_t from, auto&& value, float& lo, float& hi) {
+            float a = 0.0f, b = 0.0f;
+            if (parts.size() <= from || parts.size() > from + 2 || !value(parts[from], a) || !value(parts.back(), b)) return;
+            lo = std::min(a, b);
+            hi = std::max(a, b);
+        };
+        if (d.property == "font-family") {
+            ff.family = normalize_font_family_name(d.value);
+        } else if (d.property == "font-weight") {
+            range(0, [](std::string_view v, float& out) {
+                if (ascii_ieq(v, "normal")) out = 400.0f;
+                else if (ascii_ieq(v, "bold")) out = 700.0f;
+                else return parse_float(v, out) && out >= 1.0f && out <= 1000.0f;
+                return true;
+            }, ff.weight_min, ff.weight_max);
+        } else if (d.property == "font-stretch" || d.property == "font-width") {
+            range(0, [](std::string_view v, float& out) {
+                static constexpr std::pair<std::string_view, float> names[] = {
+                    {"ultra-condensed", 50.0f}, {"extra-condensed", 62.5f}, {"condensed", 75.0f}, {"semi-condensed", 87.5f}, {"normal", 100.0f},
+                    {"semi-expanded", 112.5f}, {"expanded", 125.0f}, {"extra-expanded", 150.0f}, {"ultra-expanded", 200.0f}};
+                for (const auto& n : names) if (ascii_ieq(v, n.first)) { out = n.second; return true; }
+                return v.size() > 1 && v.back() == '%' && parse_float(v.substr(0, v.size() - 1), out) && out >= 0.0f;
+            }, ff.stretch_min, ff.stretch_max);
+        } else if (d.property == "font-style") {
+            ff.italic = ascii_ieq(parts[0], "italic") || ascii_ieq(parts[0], "oblique");
+            float lo = 14.0f, hi = 14.0f;
+            range(1, [](std::string_view v, float& out) {
+                return v.size() > 3 && ascii_ieq(v.substr(v.size() - 3), "deg") && parse_float(v.substr(0, v.size() - 3), out);
+            }, lo, hi);
+            ff.upright = !ff.italic || (lo <= 0.0f && hi >= 0.0f);
+            if (lo == 0.0f && hi == 0.0f) ff.italic = false;
+        } else if (d.property == "unicode-range") {
+            std::vector<std::pair<uint32_t, uint32_t>> ranges;
+            std::pair<uint32_t, uint32_t> r;
+            bool ok = true;
+            for (const auto item : split_descriptor(d.value, ',')) {
+                ok = ok && parse_unicode_range(item, r);
+                ranges.push_back(r);
+            }
+            if (ok) ff.ranges = std::move(ranges);
+        } else if (d.property == "src") {
+            std::vector<std::string> srcs;
+            for (const auto item : split_descriptor(d.value, ','))
+                if (std::string u = font_source(item, base); !u.empty()) srcs.push_back(std::move(u));
+            if (!srcs.empty()) ff.srcs = std::move(srcs);
+        }
+    }
+    if (!ff.srcs.empty()) ff.src_url = ff.srcs.front();
+    return ff;
+}
+
 void rewrite_css_urls(std::string& val, const Url& base) {
     if (!base.valid || val.size() < 5) return;
     size_t u = find_url_fn_ci(val, 0);
@@ -1369,7 +1517,7 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
         for (auto& d : rule.declarations) {
             if (d.prop_id == PropId::Background || d.prop_id == PropId::BackgroundImage ||
                 d.prop_id == PropId::Content || d.prop_id == PropId::ListStyle ||
-                d.prop_id == PropId::SvgStyle) {
+                d.prop_id == PropId::SvgStyle || d.prop_id == PropId::Custom) {
                 rewrite_css_urls(d.value, base);
             }
         }
@@ -1647,62 +1795,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     if (!kr.stops.empty()) sheet.keyframes.push_back(std::move(kr));
                 }
             } else if (ascii_istarts_with(prelude, "@font-face")) {
-                FontFaceRule ff;
-                for (const auto& d : parse_inline_style(body)) {
-                    if (d.property == "font-family") {
-                        std::string_view fv = trim_view(d.value);
-                        if (fv.size() >= 2 && (fv.front() == '"' || fv.front() == '\''))
-                            fv = fv.substr(1, fv.size() - 2);
-                        ff.family = ascii_lower(fv);
-                    } else if (d.property == "font-weight") {
-                        int w = 400;
-                        if (ascii_ieq(d.value, "bold")) w = 700;
-                        else if (parse_int(d.value, w)) {}
-                        ff.weight = w;
-                    } else if (d.property == "font-style") {
-                        ff.italic = ascii_ieq(d.value, "italic") || ascii_ieq(d.value, "oblique");
-                    } else if (d.property == "src") {
-                        size_t u = find_url_fn_ci(d.value, 0);
-                        int best_rank = 0; // 0=none, 1=fallback, 2=woff/ttf/otf, 3=woff2
-                        while (u != std::string_view::npos) {
-                            size_t c = d.value.find(')', u + 4);
-                            if (c == std::string::npos) break;
-                            std::string_view raw = trim_view(std::string_view(d.value).substr(u + 4, c - u - 4));
-                            if (raw.size() >= 2 && (raw.front() == '"' || raw.front() == '\''))
-                                raw = raw.substr(1, raw.size() - 2);
-                            std::string low = ascii_lower(raw);
-                            size_t comma = d.value.find(',', c + 1);
-                            std::string tail = ascii_lower(std::string_view(d.value).substr(
-                                c + 1, (comma == std::string::npos ? d.value.size() : comma) - (c + 1)));
-                            // Reject unsupported legacy formats (embedded-opentype .eot, SVG fonts);
-                            // prefer WOFF2 > TTF/OTF/WOFF1.
-                            bool unsupported = (low.find(".eot") != std::string::npos ||
-                                                tail.find("embedded-opentype") != std::string::npos ||
-                                                low.find(".svg") != std::string::npos ||
-                                                tail.find("svg") != std::string::npos);
-                            int rank = 0;
-                            if (!unsupported) {
-                                if (low.find(".woff2") != std::string::npos || tail.find("woff2") != std::string::npos)
-                                    rank = 3;
-                                else if (low.find(".ttf") != std::string::npos ||
-                                         low.find(".otf") != std::string::npos ||
-                                         low.find(".woff") != std::string::npos ||
-                                         tail.find("truetype") != std::string::npos ||
-                                         tail.find("opentype") != std::string::npos ||
-                                         tail.find("woff") != std::string::npos)
-                                    rank = 2;
-                                else
-                                    rank = 1;
-                            }
-                            if (rank > best_rank) {
-                                best_rank = rank;
-                                ff.src_url = resolve_css_ref(raw, base);
-                            }
-                            if (best_rank == 3) break;
-                            u = find_url_fn_ci(d.value, c + 1);
-                        }
-                    }
-                }
+                FontFaceRule ff = parse_font_face(body, base);
                 if (!ff.family.empty() && !ff.src_url.empty()) sheet.font_faces.push_back(std::move(ff));
             }
             continue;
@@ -2514,6 +2607,13 @@ std::vector<ComplexSelector> parse_selector_list(std::string_view input) {
     return sels ? *sels : std::vector<ComplexSelector>{};
 }
 
+static bool is_mask_property(std::string_view p) {
+    static constexpr std::string_view kNames[] = {
+        "mask", "mask-image", "mask-size", "mask-repeat", "mask-position", "mask-position-x", "mask-position-y",
+        "mask-origin", "mask-clip", "mask-composite", "mask-mode"};
+    return std::find(std::begin(kNames), std::end(kNames), p) != std::end(kNames);
+}
+
 PropId lookup_prop_id(std::string_view p) {
     if (p.empty()) return PropId::Unknown;
     if (p.size() >= 2 && p[0] == '-' && p[1] == '-') return PropId::Custom;
@@ -2524,8 +2624,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
         if (p == "-webkit-column-break-inside") return PropId::BreakInside;
-        if (p == "-webkit-mask" || p == "-webkit-mask-image" || p == "-webkit-mask-size" ||
-            p == "-webkit-mask-repeat" || p == "-webkit-mask-position") return PropId::SvgStyle;
+        if (p.starts_with("-webkit-mask") && is_mask_property(p.substr(8))) return PropId::SvgStyle;
         return PropId::Unknown;
     case 'a':
         if (p == "align-items") return PropId::AlignItems;
@@ -2575,6 +2674,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "border-bottom-left-radius") return PropId::BorderBottomLeftRadius;
         if (p == "border-bottom-right-radius") return PropId::BorderBottomRightRadius;
         if (p == "border-spacing") return PropId::BorderSpacing;
+        if (p == "border-collapse") return PropId::BorderCollapse;
         if (p == "border-block") return PropId::BorderBlock;
         if (p == "border-inline") return PropId::BorderInline;
         if (p == "border-block-start") return PropId::BorderBlockStart;
@@ -2634,6 +2734,9 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "grid-template-columns") return PropId::GridTemplateColumns;
         if (p == "grid-template-rows") return PropId::GridTemplateRows;
         if (p == "grid-template-areas") return PropId::GridTemplateAreas;
+        if (p == "grid-template") return PropId::GridTemplate;
+        if (p == "grid") return PropId::Grid;
+        if (p == "grid-auto-rows") return PropId::GridAutoRows;
         if (p == "grid-column") return PropId::GridColumn;
         if (p == "grid-column-start") return PropId::GridColumnStart;
         if (p == "grid-column-end") return PropId::GridColumnEnd;
@@ -2695,8 +2798,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "max-block-size") return PropId::MaxBlockSize;
         if (p == "min-block-size") return PropId::MinBlockSize;
         if (p == "mix-blend-mode") return PropId::MixBlendMode;
-        if (p == "mask" || p == "mask-image" || p == "mask-size" ||
-            p == "mask-repeat" || p == "mask-position") return PropId::SvgStyle;
+        if (is_mask_property(p)) return PropId::SvgStyle;
         return PropId::Unknown;
     case 'o':
         if (p == "opacity") return PropId::Opacity;
@@ -2743,6 +2845,7 @@ PropId lookup_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 't':
         if (p == "top") return PropId::Top;
+        if (p == "table-layout") return PropId::TableLayout;
         if (p == "text-align") return PropId::TextAlign;
         if (p == "text-decoration") return PropId::TextDecoration;
         if (p == "text-decoration-line") return PropId::TextDecorationLine;

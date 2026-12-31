@@ -144,6 +144,8 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
         case DrawOp::PushTransform:
         case DrawOp::PushLayer: {
             Group g{st, clips.size(), {}, unit, spread, items.size(), {}, layer};
+            // These layers change all that the group has painted so far
+            if (cmd.layer && cmd.layer->covers_group() && !groups.empty()) g.bounds = groups.back().bounds;
             std::copy(m, m + 6, g.m);
             groups.push_back(g);
             st.context = hash_draw_cmd(st.context, cmd);

@@ -233,6 +233,12 @@ void SelectorDeps::add_sheet(const Stylesheet& sheet) {
             add_list(scope.root, inside, nullptr, false);
             add_list(scope.limit, inside, nullptr, false);
         }
+        // Values that show attributes, also through variables further down
+        for (const auto& d : rule.declarations)
+            for (size_t at = 0; (at = d.value.find("attr(", at)) != std::string::npos;) {
+                const std::string_view arg = trim_view(std::string_view(d.value).substr(at += 5));
+                add_dep(_attrs[ascii_lower(arg.substr(0, arg.find_first_of("), \t\n")))], Dep{0, Reach{Reach::Self | Reach::Subtree, 0}, false, false});
+            }
     }
     _seen.clear();
 }

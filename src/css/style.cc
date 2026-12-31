@@ -514,7 +514,9 @@ std::string unescape_css_string(std::string_view s) {
     while (i < n) {
         if (s[i] == '\\' && i + 1 < n) {
             ++i;
-            if (is_ascii_hex(s[i])) {
+            if (s[i] == '\n') { // the string goes on in the next line
+                ++i;
+            } else if (is_ascii_hex(s[i])) {
                 uint32_t cp = 0;
                 int digits = 0;
                 while (i < n && digits < 6 && is_ascii_hex(s[i])) {
@@ -915,8 +917,7 @@ std::shared_ptr<CustomPropMap> make_child_custom_layer(const std::shared_ptr<con
     for (size_t i = chain.size(); i-- > 0;) {
         const CustomPropMap* layer = chain[i];
         auto apply_entry = [&](const CustomPropMap::Entry& e) {
-            // Skip internal non-inheriting entries (e.g. CSS mask metadata) and non-inheriting @property entries
-            if (e.kv.first.rfind("-brwsr-", 0) == 0) return;
+            // Skip non-inheriting @property entries
             if (m->non_inheriting_defaults &&
                 m->non_inheriting_defaults->find(e.kv.first) != m->non_inheriting_defaults->end()) {
                 return;
@@ -963,44 +964,6 @@ void set_custom_prop(ComputedStyle& st, std::string_view prop, std::string_view 
     st.custom_props = std::move(m);
 }
 
-// Stores an internal non-inheriting property (prefixed with "-brwsr-") strictly on this element's own layer.
-void set_local_non_inheriting_prop(ComputedStyle& st, std::string_view key, std::string_view value) {
-    if (!st.custom_props) {
-        auto m = std::make_shared<CustomPropMap>();
-        m->set_local(key, value);
-        m->has_non_inheriting_local = true;
-        st.custom_props = std::move(m);
-        return;
-    }
-    if (const auto* cur = st.custom_props->find_local(key); cur && !cur->removed && cur->kv.second == value) {
-        if (st.custom_props->has_non_inheriting_local) return;
-    }
-    if (st.custom_props.use_count() == 1) {
-        auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
-        m->set_local(key, value);
-        m->has_non_inheriting_local = true;
-        return;
-    }
-    auto m = make_child_custom_layer(st.custom_props);
-    m->set_local(key, value);
-    m->has_non_inheriting_local = true;
-    st.custom_props = std::move(m);
-}
-
-void clear_local_non_inheriting_prop(ComputedStyle& st, std::string_view key) {
-    if (!st.custom_props) return;
-    const auto* cur = st.custom_props->find_local(key);
-    if (!cur || cur->removed) return;
-    if (st.custom_props.use_count() == 1) {
-        auto* m = const_cast<CustomPropMap*>(st.custom_props.get());
-        m->erase_local(key);
-        return;
-    }
-    auto m = make_child_custom_layer(st.custom_props);
-    m->erase_local(key);
-    st.custom_props = std::move(m);
-}
-
 struct CounterSave {
     std::string name;
     bool existed = false;
@@ -1009,6 +972,7 @@ struct CounterSave {
 
 struct CounterEnv {
     std::unordered_map<std::string, int> values;
+    int quotes = 0; // open ones
 };
 
 void parse_counter_list(std::string_view val, int default_num,
@@ -1062,7 +1026,7 @@ ListStyle parse_list_style_shorthand(std::string_view val) {
     return none && !image ? ListStyle::None : ListStyle::Disc;
 }
 
-void eval_content_value(std::string_view raw, const CounterEnv& env, bool& has_content, std::string& out) {
+void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, bool& has_content, std::string& out) {
     std::string_view v = trim_view(raw);
     if (v.empty() || ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
         has_content = false;
@@ -1084,15 +1048,7 @@ void eval_content_value(std::string_view raw, const CounterEnv& env, bool& has_c
             }
             std::string_view seg = v.substr(start, i - start);
             if (i < n && v[i] == q) ++i;
-            for (size_t k = 0; k < seg.size(); ++k) {
-                if (seg[k] == '\\' && k + 1 < seg.size()) {
-                    ++k;
-                    if (seg[k] == 'a' || seg[k] == 'A') res.push_back('\n');
-                    else res.push_back(seg[k]);
-                } else {
-                    res.push_back(seg[k]);
-                }
-            }
+            res += unescape_css_string(seg);
             any = true;
         } else if (ascii_istarts_with(v.substr(i), "counter(") || ascii_istarts_with(v.substr(i), "counters(")) {
             bool is_plural = ascii_istarts_with(v.substr(i), "counters(");
@@ -1133,6 +1089,27 @@ void eval_content_value(std::string_view raw, const CounterEnv& env, bool& has_c
                 res += format_counter(cval, cstyle.empty() ? ListStyle::Decimal : parse_list_style(trim_view(cstyle)));
                 any = true;
             }
+        } else if (ascii_istarts_with(v.substr(i), "attr(")) {
+            const std::string_view rest = v.substr(i + 5);
+            const std::string_view arg = trim_view(rest.substr(0, rest.find(')')));
+            const std::string name = ascii_lower(arg.substr(0, arg.find_first_of(", \t\n")));
+            const std::string* value = node ? node->find_attr_lower(name) : nullptr;
+            const size_t comma = arg.find(',');
+            if (value) res += *value;
+            else if (comma != std::string_view::npos)
+                if (const std::string_view other = trim_view(arg.substr(comma + 1)); other.size() > 1 && (other[0] == '"' || other[0] == '\'')) res += unescape_css_string(other.substr(1, other.size() - 2));
+            i = std::min(n, i + 6 + std::min(rest.size(), rest.find(')')));
+            any = true;
+        } else if (const std::string_view word = v.substr(i, v.find_first_of(" \t\n\"'", i) - i); ascii_ieq(word, "open-quote") || ascii_ieq(word, "no-open-quote")) {
+            if (word.size() == 10) res += env.quotes % 2 ? "\u2018" : "\u201C";
+            ++env.quotes;
+            i += word.size();
+            any = true;
+        } else if (ascii_ieq(word, "close-quote") || ascii_ieq(word, "no-close-quote")) {
+            if (env.quotes > 0) --env.quotes;
+            if (word.size() == 11) res += env.quotes % 2 ? "\u2019" : "\u201D";
+            i += word.size();
+            any = true;
         } else {
             // Skip unrecognized token (e.g. / "alt text")
             if (v[i] == '/') break;
@@ -1417,6 +1394,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         st.sync_border_radius_scalar();
         break;
     case PropId::BorderSpacing: inherit(&S::border_spacing); break;
+    case PropId::BorderCollapse: inherit(&S::border_collapse); break;
+    case PropId::TableLayout: reset(&S::table_layout_fixed); break;
     case PropId::Outline: reset(&S::outline_width, &S::outline_style, &S::outline_color); break;
     case PropId::OutlineWidth: reset(&S::outline_width); break;
     case PropId::OutlineStyle: reset(&S::outline_style); break;
@@ -1457,14 +1436,14 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Opacity: reset(&S::opacity); break;
     case PropId::BoxShadow: reset(&S::shadow); break;
     case PropId::Font:
-        inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::line_height, &S::line_height_px, &S::font_family, &S::font_families);
+        inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::font_size_absolute, &S::line_height, &S::line_height_px, &S::font_family, &S::font_families);
         break;
-    case PropId::FontSize: inherit(&S::font_size); break;
+    case PropId::FontSize: inherit(&S::font_size, &S::font_size_absolute); break;
     case PropId::FontWeight: inherit(&S::font_weight); break;
     case PropId::FontStyle: inherit(&S::font_italic); break;
     case PropId::FontFamily: inherit(&S::font_family, &S::font_families); break;
     case PropId::LineHeight: inherit(&S::line_height, &S::line_height_px); break;
-    case PropId::TextAlign: inherit(&S::text_align, &S::text_align_set); break;
+    case PropId::TextAlign: inherit(&S::text_align, &S::text_align_set, &S::block_align); break;
     case PropId::Direction: inherit(&S::direction); break;
     case PropId::WritingMode: inherit(&S::writing_mode); break;
     case PropId::TextOverflow: reset(&S::text_ellipsis); break;
@@ -1474,7 +1453,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::WordBreak:
     case PropId::OverflowWrap:
     case PropId::WordWrap: inherit(&S::word_break); break;
-    case PropId::VerticalAlign: reset(&S::vertical_align); break;
+    case PropId::VerticalAlign: reset(&S::vertical_align, &S::vertical_align_len); break;
     case PropId::TextTransform: inherit(&S::text_transform); break;
     case PropId::TextIndent: inherit(&S::text_indent); break;
     case PropId::TextDecoration:
@@ -1523,6 +1502,14 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         break;
     case PropId::GridTemplateAreas: reset(&S::grid_areas); break;
     case PropId::GridAutoFlow: reset(&S::grid_auto_flow_col); break;
+    case PropId::GridAutoRows: reset(&S::grid_auto_rows); break;
+    case PropId::Grid:
+        reset(&S::grid_auto_flow_col, &S::grid_auto_col, &S::grid_auto_rows);
+        [[fallthrough]];
+    case PropId::GridTemplate:
+        for (PropId part : {PropId::GridTemplateRows, PropId::GridTemplateColumns, PropId::GridTemplateAreas})
+            apply_css_wide_keyword(st, parent, part, kw);
+        break;
     case PropId::GridAutoColumns: reset(&S::grid_auto_col); break;
     case PropId::GridColumn: reset(&S::grid_col_start, &S::grid_col_end); break;
     case PropId::GridColumnStart: reset(&S::grid_col_start); break;
@@ -1542,176 +1529,463 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
     apply_css_wide_keyword(st, parent, pid, CssWideKw::Unset);
 }
 
-// Applies CSS Masking L1 properties (`mask`, `mask-image`, `mask-size`, `mask-repeat`, `mask-position`,
-// and their `-webkit-` aliases) into element-local non-inheriting metadata consumed by paint.cc.
-void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop,
-                     std::string_view raw_val, ExpansionBudget* budget) {
-    auto is_mask_shorthand = [](std::string_view p) {
-        return p == "mask" || p == "-webkit-mask";
-    };
-    auto is_mask_image = [](std::string_view p) {
-        return p == "mask-image" || p == "-webkit-mask-image";
-    };
-    auto is_mask_size = [](std::string_view p) {
-        return p == "mask-size" || p == "-webkit-mask-size";
-    };
-    auto is_mask_repeat = [](std::string_view p) {
-        return p == "mask-repeat" || p == "-webkit-mask-repeat";
-    };
-    auto is_mask_pos = [](std::string_view p) {
-        return p == "mask-position" || p == "-webkit-mask-position";
-    };
-    const bool sh = is_mask_shorthand(prop);
-    const bool mi = is_mask_image(prop);
-    const bool ms = is_mask_size(prop);
-    const bool mr = is_mask_repeat(prop);
-    const bool mp = is_mask_pos(prop);
-    if (!sh && !mi && !ms && !mr && !mp) return;
+// What lengths and colours in a value refer to
+struct ValueContext {
+    Color color;
+    float font, root_font, vw, vh;
+};
 
-    auto reset_key = [&](std::string_view k) { clear_local_non_inheriting_prop(st, k); };
-    auto inherit_key = [&](std::string_view k) {
-        if (parent && parent->custom_props) {
-            if (const auto* e = parent->custom_props->find_local(k); e && !e->removed) {
-                set_local_non_inheriting_prop(st, k, e->kv.second);
-                return;
+bool parse_gradient(std::string_view s, const ValueContext& cx, CssGradient& out) {
+    std::string low = ascii_lower(s);
+    struct GradSpec { const char* name; CssGradient::Type type; bool repeating; };
+    static constexpr GradSpec kSpecs[] = {
+        {"repeating-linear-gradient(", CssGradient::Type::Linear, true},
+        {"repeating-radial-gradient(", CssGradient::Type::Radial, true},
+        {"repeating-conic-gradient(",  CssGradient::Type::Conic,  true},
+        {"linear-gradient(",           CssGradient::Type::Linear, false},
+        {"radial-gradient(",           CssGradient::Type::Radial, false},
+        {"conic-gradient(",            CssGradient::Type::Conic,  false},
+    };
+    size_t best_pos = std::string::npos;
+    const GradSpec* best_spec = nullptr;
+    for (const auto& sp : kSpecs) {
+        size_t p = low.find(sp.name);
+        if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
+            best_pos = p;
+            best_spec = &sp;
+        }
+    }
+    if (!best_spec) return false;
+    size_t open = best_pos + std::string_view(best_spec->name).size() - 1;
+    int d = 0; size_t end = open;
+    for (; end < s.size(); ++end) {
+        if (s[end] == '(') ++d;
+        else if (s[end] == ')') { if (--d == 0) break; }
+    }
+    if (end >= s.size() || end <= open + 1) return false;
+    std::string_view body = s.substr(open + 1, end - open - 1);
+    std::vector<std::string_view> args;
+    size_t a0 = 0; int pd = 0;
+    for (size_t i = 0; i <= body.size(); ++i) {
+        if (i < body.size()) {
+            if (body[i] == '(') ++pd;
+            else if (body[i] == ')') --pd;
+        }
+        if (i == body.size() || (body[i] == ',' && pd == 0)) {
+            args.push_back(trim_view(body.substr(a0, i - a0)));
+            a0 = i + 1;
+        }
+    }
+    if (args[0].empty()) return false;
+
+    auto parse_angle_deg = [](std::string_view tok, float& deg_out) -> bool {
+        tok = trim_view(tok);
+        float v = 0.0f;
+        const size_t u = scan_css_number(tok, v);
+        if (u == 0) return false;
+        std::string_view unit = trim_view(tok.substr(u));
+        if (ascii_ieq(unit, "deg")) { deg_out = v; return true; }
+        if (ascii_ieq(unit, "rad")) { deg_out = v * (180.0f / 3.14159265358979323846f); return true; }
+        if (ascii_ieq(unit, "grad")) { deg_out = v * 0.9f; return true; }
+        if (ascii_ieq(unit, "turn")) { deg_out = v * 360.0f; return true; }
+        if (unit.empty() && v == 0.0f) { deg_out = 0.0f; return true; }
+        return false;
+    };
+    auto parse_at_pos = [&](const SmallTokens<8>& toks, size_t at_idx, float& cx, float& cy) {
+        auto one = [](std::string_view t, float& out, int& ax) -> bool {
+            ax = 0;
+            if (ascii_ieq(t, "left")) { out = 0.0f; ax = 1; return true; }
+            if (ascii_ieq(t, "right")) { out = 1.0f; ax = 1; return true; }
+            if (ascii_ieq(t, "top")) { out = 0.0f; ax = 2; return true; }
+            if (ascii_ieq(t, "bottom")) { out = 1.0f; ax = 2; return true; }
+            if (ascii_ieq(t, "center")) { out = 0.5f; ax = 0; return true; }
+            if (!t.empty() && t.back() == '%') {
+                float pct = 50.0f;
+                if (parse_float(t.substr(0, t.size() - 1), pct)) { out = pct * 0.01f; return true; }
+            }
+            return false;
+        };
+        if (at_idx + 1 >= toks.size()) return;
+        float v0 = 0.5f, v1 = 0.5f; int ax0 = 0, ax1 = 0;
+        if (one(toks[at_idx + 1], v0, ax0)) {
+            if (at_idx + 2 < toks.size() && one(toks[at_idx + 2], v1, ax1)) {
+                if (ax0 == 2 || ax1 == 1) { cx = v1; cy = v0; }
+                else { cx = v0; cy = v1; }
+            } else {
+                if (ax0 == 2) cy = v0;
+                else cx = v0;
             }
         }
-        clear_local_non_inheriting_prop(st, k);
     };
 
-    std::string resolved_buf;
-    std::string_view val = trim_view(raw_val);
-    if (contains_var(raw_val)) {
-        if (sh) {
-            reset_key("-brwsr-mask-image");
-            reset_key("-brwsr-mask-size");
-            reset_key("-brwsr-mask-repeat");
-            reset_key("-brwsr-mask-position");
-        } else if (mi) reset_key("-brwsr-mask-image");
-        else if (ms) reset_key("-brwsr-mask-size");
-        else if (mr) reset_key("-brwsr-mask-repeat");
-        else if (mp) reset_key("-brwsr-mask-position");
-        if (!substitute_vars(raw_val, st.custom_props.get(), resolved_buf)) return;
-        if (resolved_buf.size() > 4096 && budget && !budget->take(resolved_buf.size())) return;
-        val = trim_view(resolved_buf);
-    }
-    if (val.empty()) return;
+    CssGradient g;
+    g.type = best_spec->type;
+    g.repeating = best_spec->repeating;
+    g.angle_deg = (g.type == CssGradient::Type::Conic) ? 0.0f : 180.0f;
+    size_t stop_start = 0;
 
-    if (ascii_ieq(val, "inherit")) {
-        if (sh) {
-            inherit_key("-brwsr-mask-image");
-            inherit_key("-brwsr-mask-size");
-            inherit_key("-brwsr-mask-repeat");
-            inherit_key("-brwsr-mask-position");
-        } else if (mi) inherit_key("-brwsr-mask-image");
-        else if (ms) inherit_key("-brwsr-mask-size");
-        else if (mr) inherit_key("-brwsr-mask-repeat");
-        else if (mp) inherit_key("-brwsr-mask-position");
-        return;
-    }
-    if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
-        if (sh) {
-            reset_key("-brwsr-mask-image");
-            reset_key("-brwsr-mask-size");
-            reset_key("-brwsr-mask-repeat");
-            reset_key("-brwsr-mask-position");
-        } else if (mi) reset_key("-brwsr-mask-image");
-        else if (ms) reset_key("-brwsr-mask-size");
-        else if (mr) reset_key("-brwsr-mask-repeat");
-        else if (mp) reset_key("-brwsr-mask-position");
-        return;
+    if (g.type == CssGradient::Type::Linear) {
+        std::string a0l = ascii_lower(args[0]);
+        float deg = 180.0f;
+        if (a0l == "to right") { g.angle_deg = 90.0f; stop_start = 1; }
+        else if (a0l == "to left") { g.angle_deg = 270.0f; stop_start = 1; }
+        else if (a0l == "to top") { g.angle_deg = 0.0f; stop_start = 1; }
+        else if (a0l == "to bottom") { g.angle_deg = 180.0f; stop_start = 1; }
+        else if (a0l == "to bottom right" || a0l == "to right bottom") { g.angle_deg = 135.0f; stop_start = 1; }
+        else if (a0l == "to top right" || a0l == "to right top") { g.angle_deg = 45.0f; stop_start = 1; }
+        else if (a0l == "to bottom left" || a0l == "to left bottom") { g.angle_deg = 225.0f; stop_start = 1; }
+        else if (a0l == "to top left" || a0l == "to left top") { g.angle_deg = 315.0f; stop_start = 1; }
+        else if (parse_angle_deg(a0l, deg)) { g.angle_deg = deg; stop_start = 1; }
+    } else if (g.type == CssGradient::Type::Radial) {
+        std::string a0l = ascii_lower(args[0]);
+        auto toks0 = split_css_tokens(args[0]);
+        Color dummy;
+        if (!toks0.empty() && !parse_color_or_current(toks0[0], cx.color, dummy) &&
+            (a0l.find("circle") != std::string::npos || a0l.find("ellipse") != std::string::npos ||
+             a0l.find("at ") != std::string::npos || a0l.find("closest-") != std::string::npos ||
+             a0l.find("farthest-") != std::string::npos)) {
+            for (size_t ti = 0; ti < toks0.size(); ++ti) {
+                if (ascii_ieq(toks0[ti], "at")) { parse_at_pos(toks0, ti, g.center_x, g.center_y); break; }
+            }
+            stop_start = 1;
+        }
+    } else if (g.type == CssGradient::Type::Conic) {
+        auto toks0 = split_css_tokens(args[0]);
+        Color dummy;
+        if (!toks0.empty() && !parse_color_or_current(toks0[0], cx.color, dummy) &&
+            (ascii_ieq(toks0[0], "from") || ascii_ieq(toks0[0], "at"))) {
+            for (size_t ti = 0; ti < toks0.size(); ++ti) {
+                if (ascii_ieq(toks0[ti], "from") && ti + 1 < toks0.size()) {
+                    float deg = 0.0f;
+                    if (parse_angle_deg(toks0[ti + 1], deg)) g.angle_deg = deg;
+                    ++ti;
+                } else if (ascii_ieq(toks0[ti], "at")) {
+                    parse_at_pos(toks0, ti, g.center_x, g.center_y);
+                    break;
+                }
+            }
+            stop_start = 1;
+        }
     }
 
-    if (mi) {
-        if (ascii_ieq(val, "none")) {
-            reset_key("-brwsr-mask-image");
+    auto parse_stop_pos = [&](std::string_view ptok, float& out_pos, bool& is_px) -> bool {
+        is_px = false;
+        if (ptok.empty()) return false;
+        if (ptok.back() == '%') {
+            float pct = 0.0f;
+            if (!parse_float(ptok.substr(0, ptok.size() - 1), pct)) return false;
+            out_pos = pct * 0.01f;
+            return true;
+        }
+        if (g.type == CssGradient::Type::Conic) {
+            float deg = 0.0f;
+            if (parse_angle_deg(ptok, deg)) { out_pos = deg / 360.0f; return true; }
+        }
+        Length l;
+        if (parse_length(ptok, l, cx.font, cx.root_font, cx.vw, cx.vh) && !l.is_auto() && !l.is_intrinsic()) {
+            out_pos = l.resolve(0.0f, cx.font, cx.root_font, cx.vw, cx.vh);
+            is_px = true;
+            return true;
+        }
+        return false;
+    };
+
+    struct RawStop { Color col; float pos; bool has_pos; bool is_px; };
+    std::vector<RawStop> raw_stops;
+    for (size_t i = stop_start; i < args.size(); ++i) {
+        auto stoks = split_css_tokens(args[i]);
+        if (stoks.empty()) continue;
+        Color sc;
+        if (!parse_color_or_current(stoks[0], cx.color, sc)) continue;
+        if (stoks.size() == 1) {
+            raw_stops.push_back({sc, 0.0f, false, false});
         } else {
-            std::string u = extract_css_url(val);
-            if (!u.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-image", u);
+            bool added = false;
+            for (size_t k = 1; k < stoks.size() && k <= 2; ++k) {
+                float pos = 0.0f; bool is_px = false;
+                if (parse_stop_pos(stoks[k], pos, is_px)) {
+                    raw_stops.push_back({sc, pos, true, is_px});
+                    if (is_px) g.has_px_stops = true;
+                    added = true;
+                }
+            }
+            if (!added) raw_stops.push_back({sc, 0.0f, false, false});
         }
-        return;
     }
-    if (ms) {
-        set_local_non_inheriting_prop(st, "-brwsr-mask-size", val);
-        return;
-    }
-    if (mr) {
-        set_local_non_inheriting_prop(st, "-brwsr-mask-repeat", val);
-        return;
-    }
-    if (mp) {
-        set_local_non_inheriting_prop(st, "-brwsr-mask-position", val);
-        return;
-    }
-
-    // `mask` / `-webkit-mask` shorthand: reset sub-properties, then parse url(), repeat, pos / size.
-    reset_key("-brwsr-mask-image");
-    reset_key("-brwsr-mask-size");
-    reset_key("-brwsr-mask-repeat");
-    reset_key("-brwsr-mask-position");
-    if (ascii_ieq(val, "none")) return;
-
-    std::string u = extract_css_url(val);
-    if (!u.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-image", u);
-
-    // Tokenize top-level components outside parentheses/quotes (taking first comma layer if multi-layered)
-    std::vector<std::string_view> toks;
-    size_t i = 0, n = val.size();
-    while (i < n) {
-        while (i < n && is_ascii_space(val[i])) ++i;
-        if (i >= n || val[i] == ',') break;
-        if (val[i] == '/') {
-            toks.emplace_back(val.data() + i, 1);
-            ++i;
-            continue;
+    if (raw_stops.size() < 2) return false;
+    if (!raw_stops.front().has_pos) { raw_stops.front().pos = 0.0f; raw_stops.front().has_pos = true; }
+    if (!raw_stops.back().has_pos) { raw_stops.back().pos = 1.0f; raw_stops.back().has_pos = true; }
+    // Linearly distribute any unpositioned intermediate stops between nearest positioned neighbors
+    for (size_t i = 0; i < raw_stops.size(); ++i) {
+        if (raw_stops[i].has_pos) continue;
+        size_t j = i + 1;
+        while (j < raw_stops.size() && !raw_stops[j].has_pos) ++j;
+        float p0 = raw_stops[i - 1].pos;
+        float p1 = raw_stops[j].pos;
+        size_t span = j - (i - 1);
+        for (size_t k = i; k < j; ++k) {
+            raw_stops[k].pos = p0 + (p1 - p0) * (static_cast<float>(k - (i - 1)) / static_cast<float>(span));
+            raw_stops[k].is_px = raw_stops[i - 1].is_px && raw_stops[j].is_px;
+            raw_stops[k].has_pos = true;
         }
-        size_t s = i;
-        int paren = 0;
-        char quote = 0;
-        while (i < n) {
-            char c = val[i];
-            if (quote) {
-                if (c == '\\' && i + 1 < n) { i += 2; continue; }
-                if (c == quote) quote = 0;
-                ++i;
+        i = j;
+    }
+    g.stops.reserve(raw_stops.size());
+    g.stop_is_px.reserve(raw_stops.size());
+    for (const auto& rs : raw_stops) {
+        g.stops.emplace_back(rs.pos, rs.col);
+        g.stop_is_px.push_back(rs.is_px ? 1u : 0u);
+    }
+    out = std::move(g);
+    return true;
+}
+
+// Splits at a separator that is not inside of brackets or quotes.
+std::vector<std::string_view> split_top_level(std::string_view s, char sep) {
+    std::vector<std::string_view> out;
+    size_t start = 0;
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (c == '\\') ++i;
+        else if (quote) { if (c == quote) quote = 0; }
+        else if (c == '"' || c == '\'') quote = c;
+        else if (c == '(') ++depth;
+        else if (c == ')') depth -= depth > 0;
+        else if (c == sep && depth == 0) { out.push_back(trim_view(s.substr(start, i - start))); start = i + 1; }
+    }
+    out.push_back(trim_view(s.substr(start)));
+    return out;
+}
+
+template <typename T, size_t N>
+bool parse_keyword(std::string_view tok, const std::pair<std::string_view, T> (&names)[N], T& out) {
+    for (const auto& n : names) if (ascii_ieq(tok, n.first)) { out = n.second; return true; }
+    return false;
+}
+
+bool parse_fill_image(std::string_view v, const ValueContext& cx, FillImage& out) {
+    out = {};
+    if (ascii_ieq(v, "none")) return true;
+    const size_t paren = v.find('(');
+    if (paren == std::string_view::npos) return false;
+    if (ascii_icontains(v.substr(0, paren), "gradient")) return parse_gradient(v, cx, out.gradient);
+    out.url = extract_css_url(v); // also the first one of an image-set()
+    return !out.url.empty();
+}
+
+bool parse_fill_size(const std::vector<std::string_view>& toks, const ValueContext& cx, FillSize& out) {
+    out = {};
+    if (toks.empty() || toks.size() > 2) return false;
+    if (toks.size() == 1 && ascii_ieq(toks[0], "cover")) { out.kind = BgSize::Cover; return true; }
+    if (toks.size() == 1 && ascii_ieq(toks[0], "contain")) { out.kind = BgSize::Contain; return true; }
+    Length* side[] = {&out.w, &out.h};
+    for (size_t i = 0; i < toks.size(); ++i)
+        if (!parse_length(toks[i], *side[i], cx.font, cx.root_font, cx.vw, cx.vh) || side[i]->is_intrinsic()) return false;
+    if (!out.w.is_auto() || !out.h.is_auto()) out.kind = BgSize::Explicit;
+    return true;
+}
+
+bool parse_fill_repeat(const std::vector<std::string_view>& toks, std::pair<FillRepeat, FillRepeat>& out) {
+    static constexpr std::pair<std::string_view, FillRepeat> kNames[] = {
+        {"repeat", FillRepeat::Repeat}, {"no-repeat", FillRepeat::NoRepeat}, {"space", FillRepeat::Space}, {"round", FillRepeat::Round}};
+    if (toks.empty() || toks.size() > 2) return false;
+    if (toks.size() == 1 && ascii_ieq(toks[0], "repeat-x")) { out = {FillRepeat::Repeat, FillRepeat::NoRepeat}; return true; }
+    if (toks.size() == 1 && ascii_ieq(toks[0], "repeat-y")) { out = {FillRepeat::NoRepeat, FillRepeat::Repeat}; return true; }
+    if (!parse_keyword(toks[0], kNames, out.first)) return false;
+    out.second = out.first;
+    return toks.size() == 1 || parse_keyword(toks[1], kNames, out.second);
+}
+
+// <position> with one to four parts; `axis` 1 or 2 is for the properties of one axis.
+bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueContext& cx, Length& x, Length& y, int axis = 0) {
+    struct Part { int axis = 0; bool edge = false; Length at; };
+    std::vector<Part> parts;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const std::string_view t = toks[i];
+        Part p;
+        float pct = 0.0f;
+        if (ascii_ieq(t, "center")) pct = 50.0f;
+        else if (ascii_ieq(t, "left")) p.axis = 1;
+        else if (ascii_ieq(t, "right")) { p.axis = 1; pct = 100.0f; }
+        else if (ascii_ieq(t, "top")) p.axis = 2;
+        else if (ascii_ieq(t, "bottom")) { p.axis = 2; pct = 100.0f; }
+        else {
+            if (!parse_length(t, p.at, cx.font, cx.root_font, cx.vw, cx.vh) || p.at.is_auto() || p.at.is_intrinsic()) return false;
+            // An offset belongs to the edge before it, when there are more parts than axes
+            if (!parts.empty() && parts.back().edge && (toks.size() > 2 || axis)) {
+                const std::string from_edge = (parts.back().at.value > 0.0f ? "calc(100% - (" : "calc(0% + (") + std::string(t) + "))";
+                if (!parse_length(from_edge, parts.back().at, cx.font, cx.root_font, cx.vw, cx.vh)) return false;
+                parts.back().edge = false;
                 continue;
             }
-            if (c == '"' || c == '\'') { quote = c; ++i; continue; }
-            if (c == '(') { ++paren; ++i; continue; }
-            if (c == ')' && paren > 0) { --paren; ++i; continue; }
-            if (paren == 0 && (is_ascii_space(c) || c == '/' || c == ',')) break;
-            ++i;
+            parts.push_back(std::move(p));
+            continue;
         }
-        if (i > s) toks.emplace_back(val.data() + s, i - s);
+        p.edge = p.axis != 0;
+        p.at = Length::pct(pct);
+        parts.push_back(std::move(p));
     }
+    if (axis) {
+        if (parts.size() != 1 || (parts[0].axis && parts[0].axis != axis)) return false;
+        (axis == 1 ? x : y) = parts[0].at;
+        return true;
+    }
+    if (parts.empty() || parts.size() > 2) return false;
+    if (parts.size() == 1) parts.push_back({0, false, Length::pct(50.0f)});
+    if (parts[0].axis == 2 || parts[1].axis == 1) std::swap(parts[0], parts[1]);
+    if (parts[0].axis == 2 || parts[1].axis == 1) return false;
+    x = parts[0].at;
+    y = parts[1].at;
+    return true;
+}
 
-    std::string pos_str, size_str;
-    bool after_slash = false;
-    for (std::string_view t : toks) {
-        if (t == "/") { after_slash = true; continue; }
-        if (ascii_istarts_with(t, "url(") || ascii_ieq(t, "none")) continue;
-        if (ascii_ieq(t, "no-repeat") || ascii_ieq(t, "repeat-x") || ascii_ieq(t, "repeat-y") || ascii_ieq(t, "repeat")) {
-            set_local_non_inheriting_prop(st, "-brwsr-mask-repeat", t);
-            after_slash = false;
-            continue;
-        }
-        if (ascii_ieq(t, "border-box") || ascii_ieq(t, "padding-box") || ascii_ieq(t, "content-box") ||
-            ascii_ieq(t, "no-clip") || ascii_ieq(t, "alpha") || ascii_ieq(t, "luminance") ||
-            ascii_ieq(t, "match-source") || ascii_ieq(t, "add") || ascii_ieq(t, "subtract") ||
-            ascii_ieq(t, "intersect") || ascii_ieq(t, "exclude")) {
-            after_slash = false;
-            continue;
-        }
-        if (after_slash) {
-            if (!size_str.empty()) size_str.push_back(' ');
-            size_str.append(t);
-        } else {
-            if (!pos_str.empty()) pos_str.push_back(' ');
-            pos_str.append(t);
+constexpr std::pair<std::string_view, FillBox> kFillBoxes[] = {
+    {"border-box", FillBox::Border}, {"padding-box", FillBox::Padding}, {"content-box", FillBox::Content},
+    {"fill-box", FillBox::Content}, {"stroke-box", FillBox::Border}, {"view-box", FillBox::Border}};
+// With the names of -webkit-mask-composite
+constexpr std::pair<std::string_view, MaskComposite> kMaskComposites[] = {
+    {"add", MaskComposite::Add}, {"subtract", MaskComposite::Subtract}, {"intersect", MaskComposite::Intersect},
+    {"exclude", MaskComposite::Exclude}, {"source-over", MaskComposite::Add}, {"source-out", MaskComposite::Subtract},
+    {"source-in", MaskComposite::Intersect}, {"xor", MaskComposite::Exclude}};
+constexpr std::pair<std::string_view, bool> kMaskModes[] = {{"alpha", false}, {"luminance", true}, {"match-source", false}};
+
+// One layer of the `mask` shorthand; appends to every list.
+bool parse_mask_layer(std::string_view layer, const ValueContext& cx, FillStyle& out) {
+    const std::vector<std::string_view> halves = split_top_level(layer, '/');
+    if (halves.size() > 2) return false;
+    FillImage image;
+    FillSize size;
+    std::pair<FillRepeat, FillRepeat> repeat{FillRepeat::Repeat, FillRepeat::Repeat};
+    Length x = Length::pct(0.0f), y = Length::pct(0.0f);
+    std::vector<FillBox> boxes;
+    MaskComposite composite = MaskComposite::Add;
+    bool luminance = false;
+    std::vector<std::string_view> repeats, position, sizes;
+    for (size_t h = 0; h < halves.size(); ++h) {
+        bool in_size = h == 1; // the size comes first behind the slash
+        for (std::string_view t : split_css_tokens(halves[h])) {
+            FillBox fb;
+            std::pair<FillRepeat, FillRepeat> r;
+            Length l;
+            if (in_size && sizes.size() < 2 && (ascii_ieq(t, "cover") || ascii_ieq(t, "contain") ||
+                                                parse_length(t, l, cx.font, cx.root_font, cx.vw, cx.vh))) {
+                sizes.push_back(t);
+                continue;
+            }
+            in_size = false;
+            if (parse_keyword(t, kFillBoxes, fb)) boxes.push_back(fb);
+            else if (ascii_ieq(t, "no-clip")) boxes.push_back(FillBox::None);
+            else if (parse_keyword(t, kMaskComposites, composite) || parse_keyword(t, kMaskModes, luminance)) continue;
+            else if (parse_fill_repeat({t}, r)) repeats.push_back(t);
+            else if (ascii_ieq(t, "none") || t.find('(') != std::string_view::npos) {
+                if (parse_fill_image(t, cx, image)) continue;
+                position.push_back(t); // calc()
+            } else position.push_back(t);
         }
     }
-    if (!pos_str.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-position", pos_str);
-    if (!size_str.empty()) set_local_non_inheriting_prop(st, "-brwsr-mask-size", size_str);
+    if (halves.size() == 2 && !parse_fill_size(sizes, cx, size)) return false;
+    if (!repeats.empty() && !parse_fill_repeat(repeats, repeat)) return false;
+    if (!position.empty() && !parse_fill_position(position, cx, x, y)) return false;
+    if (boxes.size() > 2) return false;
+    out.images.push_back(std::move(image));
+    out.sizes.push_back(size);
+    out.repeats.push_back(repeat);
+    out.pos_x.push_back(x);
+    out.pos_y.push_back(y);
+    out.origins.push_back(boxes.empty() || boxes[0] == FillBox::None ? FillBox::Border : boxes[0]);
+    out.clips.push_back(boxes.empty() ? FillBox::Border : boxes.back());
+    out.composites.push_back(composite);
+    out.luminance.push_back(luminance);
+    return true;
+}
+
+// Sets one mask longhand (`name` without the prefix) or all of them for "mask". False if the value is invalid.
+bool parse_mask_property(FillStyle& m, std::string_view name, std::string_view val, const ValueContext& cx) {
+    FillStyle n;
+    const bool all = name == "mask";
+    for (std::string_view layer : split_top_level(val, ',')) {
+        if (all) {
+            if (!parse_mask_layer(layer, cx, n)) return false;
+            continue;
+        }
+        const SmallTokens<8> st = split_css_tokens(layer);
+        const std::vector<std::string_view> toks(st.begin(), st.end());
+        if (toks.empty()) return false;
+        const bool one = toks.size() == 1;
+        bool ok = false;
+        if (name == "mask-image") ok = parse_fill_image(layer, cx, n.images.emplace_back());
+        else if (name == "mask-size") ok = parse_fill_size(toks, cx, n.sizes.emplace_back());
+        else if (name == "mask-repeat") ok = parse_fill_repeat(toks, n.repeats.emplace_back());
+        else if (name.starts_with("mask-position"))
+            ok = parse_fill_position(toks, cx, n.pos_x.emplace_back(), n.pos_y.emplace_back(), name.ends_with("-x") ? 1 : name.ends_with("-y") ? 2 : 0);
+        else if (name == "mask-origin") ok = one && parse_keyword(toks[0], kFillBoxes, n.origins.emplace_back());
+        else if (name == "mask-clip") {
+            FillBox& c = n.clips.emplace_back(FillBox::None);
+            ok = one && (ascii_ieq(toks[0], "no-clip") || parse_keyword(toks[0], kFillBoxes, c));
+        } else if (name == "mask-composite") ok = one && parse_keyword(toks[0], kMaskComposites, n.composites.emplace_back());
+        else if (name == "mask-mode") {
+            bool lum = false;
+            ok = one && parse_keyword(toks[0], kMaskModes, lum);
+            n.luminance.push_back(lum);
+        }
+        if (!ok) return false;
+    }
+    if (all) m = std::move(n);
+    else if (name == "mask-image") m.images = std::move(n.images);
+    else if (name == "mask-size") m.sizes = std::move(n.sizes);
+    else if (name == "mask-repeat") m.repeats = std::move(n.repeats);
+    else if (name == "mask-position") { m.pos_x = std::move(n.pos_x); m.pos_y = std::move(n.pos_y); }
+    else if (name == "mask-position-x") m.pos_x = std::move(n.pos_x);
+    else if (name == "mask-position-y") m.pos_y = std::move(n.pos_y);
+    else if (name == "mask-origin") m.origins = std::move(n.origins);
+    else if (name == "mask-clip") m.clips = std::move(n.clips);
+    else if (name == "mask-composite") m.composites = std::move(n.composites);
+    else if (name == "mask-mode") m.luminance = std::move(n.luminance);
+    return true;
+}
+
+// Copies one mask property, or all of them for "mask".
+void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view name) {
+    const bool all = name == "mask";
+    if (all || name == "mask-image") to.images = from.images;
+    if (all || name == "mask-size") to.sizes = from.sizes;
+    if (all || name == "mask-repeat") to.repeats = from.repeats;
+    if (all || name == "mask-position" || name == "mask-position-x") to.pos_x = from.pos_x;
+    if (all || name == "mask-position" || name == "mask-position-y") to.pos_y = from.pos_y;
+    if (all || name == "mask-origin") to.origins = from.origins;
+    if (all || name == "mask-clip") to.clips = from.clips;
+    if (all || name == "mask-composite") to.composites = from.composites;
+    if (all || name == "mask-mode") to.luminance = from.luminance;
+}
+
+// Applies the properties of CSS Masking 1 with their -webkit- names.
+void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop,
+                     std::string_view raw_val, float root_font, float vw, float vh, ExpansionBudget* budget) {
+    if (ascii_istarts_with(prop, "-webkit-")) prop.remove_prefix(8);
+    if (!prop.starts_with("mask")) return; // SVG properties
+    static const FillStyle initial;
+    FillStyle m = st.mask.p ? *st.mask.p : initial;
+    std::string resolved;
+    std::string_view val = trim_view(raw_val);
+    if (contains_var(raw_val)) {
+        val = {}; // invalid at computed-value time: unset
+        if (substitute_vars(raw_val, st.custom_props.get(), resolved) &&
+            (resolved.size() <= 4096 || !budget || budget->take(resolved.size())))
+            val = trim_view(resolved);
+        if (val.empty()) val = "unset";
+    }
+    if (val.empty()) return;
+    if (ascii_ieq(val, "inherit")) {
+        copy_mask_property(m, parent && parent->mask.p ? *parent->mask.p : initial, prop);
+    } else if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
+        copy_mask_property(m, initial, prop);
+    } else if (!parse_mask_property(m, prop, val, {st.color, st.font_size, root_font, vw, vh})) {
+        if (resolved.empty()) return;
+        copy_mask_property(m, initial, prop);
+    }
+    st.mask.p = std::make_shared<const FillStyle>(std::move(m));
 }
 
 // Whether no number in the value has a unit, also inside of calc()
@@ -1725,11 +1999,37 @@ bool is_unitless(std::string_view v) {
     return true;
 }
 
+// CSS Fonts 4 2.5; the keywords have own sizes for `monospace` alone
+bool parse_font_size(ComputedStyle& st, std::string_view val, float parent_px, float root_px, float vw, float vh) {
+    static constexpr std::pair<std::string_view, std::pair<float, float>> kKeywords[] = {
+        {"xx-small", {9.0f, 9.0f}}, {"x-small", {10.0f, 10.0f}}, {"small", {13.0f, 12.0f}}, {"medium", {16.0f, 13.0f}},
+        {"large", {18.0f, 16.0f}}, {"x-large", {24.0f, 20.0f}}, {"xx-large", {32.0f, 26.0f}}, {"xxx-large", {48.0f, 39.0f}}};
+    for (const auto& [name, px] : kKeywords) {
+        if (!ascii_ieq(val, name)) continue;
+        st.font_size = st.font_mono_only ? px.second : px.first;
+        st.font_size_absolute = false;
+        return true;
+    }
+    if (ascii_ieq(val, "smaller") || ascii_ieq(val, "larger")) {
+        st.font_size = ascii_ieq(val, "larger") ? parent_px * 1.2f : parent_px / 1.2f;
+        return true;
+    }
+    Length l;
+    if (!parse_length(val, l, parent_px, root_px, vw, vh) || l.is_auto() || l.is_intrinsic()) return false;
+    const float px = l.resolve(parent_px, parent_px, root_px, vw, vh);
+    if (!(px >= 0.0f) || !std::isfinite(px)) return false;
+    st.font_size = std::min(px, 10000.0f);
+    std::string_view unit = val.substr(std::min(val.size(), val.find_first_not_of("+-.0123456789")));
+    static constexpr std::string_view kRelative[] = {"%", "em", "rem", "ex", "ch", "lh", "rlh"};
+    if (std::none_of(std::begin(kRelative), std::end(kRelative), [&](std::string_view u) { return ascii_ieq(unit, u); })) st.font_size_absolute = true;
+    return true;
+}
+
 // A number stays a multiple of each inheriting element's font size; a length or percentage is computed here once.
 bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, float root_px, float vw, float vh) {
     Length l;
     if (ascii_ieq(val, "normal")) {
-        st.line_height = 1.35f;
+        st.line_height = kNormalLineHeight;
         st.line_height_px = -1.0f;
         return true;
     }
@@ -1798,6 +2098,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else if (ascii_ieq(val, "table")) st.display = Display::Table;
         else if (ascii_ieq(val, "table-row")) st.display = Display::TableRow;
         else if (ascii_ieq(val, "table-cell")) st.display = Display::TableCell;
+        else if (ascii_ieq(val, "table-row-group") || ascii_ieq(val, "table-header-group") || ascii_ieq(val, "table-footer-group")) st.display = Display::TableRowGroup;
+        else if (ascii_ieq(val, "table-caption")) st.display = Display::TableCaption;
+        else if (ascii_ieq(val, "table-column") || ascii_ieq(val, "table-column-group")) st.display = Display::TableColumn;
         else if (ascii_ieq(val, "list-item")) st.display = Display::ListItem;
         break;
     }
@@ -2173,7 +2476,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.content.clear();
         } else if (!out_content_expr) {
             CounterEnv empty_env;
-            eval_content_value(v, empty_env, st.has_content, st.content);
+            eval_content_value(v, empty_env, nullptr, st.has_content, st.content);
         }
         break;
     }
@@ -2644,6 +2947,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         break;
     }
+    case PropId::BorderCollapse: st.border_collapse = ascii_ieq(val, "collapse"); break;
+    case PropId::TableLayout: st.table_layout_fixed = ascii_ieq(val, "fixed"); break;
     case PropId::BorderSpacing: {
         auto t = split_css_tokens(val);
         if (!t.empty()) st.border_spacing = parse_px_val(t[0], fp, root_font, vw, vh, 0.0f);
@@ -2942,212 +3247,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::BackgroundImage: {
-        auto try_parse_grad = [&](std::string_view s, CssGradient& out) -> bool {
-            std::string low = ascii_lower(s);
-            struct GradSpec { const char* name; CssGradient::Type type; bool repeating; };
-            static constexpr GradSpec kSpecs[] = {
-                {"repeating-linear-gradient(", CssGradient::Type::Linear, true},
-                {"repeating-radial-gradient(", CssGradient::Type::Radial, true},
-                {"repeating-conic-gradient(",  CssGradient::Type::Conic,  true},
-                {"linear-gradient(",           CssGradient::Type::Linear, false},
-                {"radial-gradient(",           CssGradient::Type::Radial, false},
-                {"conic-gradient(",            CssGradient::Type::Conic,  false},
-            };
-            size_t best_pos = std::string::npos;
-            const GradSpec* best_spec = nullptr;
-            for (const auto& sp : kSpecs) {
-                size_t p = low.find(sp.name);
-                if (p != std::string::npos && (best_pos == std::string::npos || p < best_pos)) {
-                    best_pos = p;
-                    best_spec = &sp;
-                }
-            }
-            if (!best_spec) return false;
-            size_t open = best_pos + std::string_view(best_spec->name).size() - 1;
-            int d = 0; size_t end = open;
-            for (; end < s.size(); ++end) {
-                if (s[end] == '(') ++d;
-                else if (s[end] == ')') { if (--d == 0) break; }
-            }
-            if (end >= s.size() || end <= open + 1) return false;
-            std::string_view body = s.substr(open + 1, end - open - 1);
-            std::vector<std::string_view> args;
-            size_t a0 = 0; int pd = 0;
-            for (size_t i = 0; i <= body.size(); ++i) {
-                if (i < body.size()) {
-                    if (body[i] == '(') ++pd;
-                    else if (body[i] == ')') --pd;
-                }
-                if (i == body.size() || (body[i] == ',' && pd == 0)) {
-                    args.push_back(trim_view(body.substr(a0, i - a0)));
-                    a0 = i + 1;
-                }
-            }
-            if (args.size() < 2) return false;
-
-            auto parse_angle_deg = [](std::string_view tok, float& deg_out) -> bool {
-                tok = trim_view(tok);
-                float v = 0.0f;
-                const size_t u = scan_css_number(tok, v);
-                if (u == 0) return false;
-                std::string_view unit = trim_view(tok.substr(u));
-                if (ascii_ieq(unit, "deg")) { deg_out = v; return true; }
-                if (ascii_ieq(unit, "rad")) { deg_out = v * (180.0f / 3.14159265358979323846f); return true; }
-                if (ascii_ieq(unit, "grad")) { deg_out = v * 0.9f; return true; }
-                if (ascii_ieq(unit, "turn")) { deg_out = v * 360.0f; return true; }
-                if (unit.empty() && v == 0.0f) { deg_out = 0.0f; return true; }
-                return false;
-            };
-            auto parse_at_pos = [&](const SmallTokens<8>& toks, size_t at_idx, float& cx, float& cy) {
-                auto one = [](std::string_view t, float& out, int& ax) -> bool {
-                    ax = 0;
-                    if (ascii_ieq(t, "left")) { out = 0.0f; ax = 1; return true; }
-                    if (ascii_ieq(t, "right")) { out = 1.0f; ax = 1; return true; }
-                    if (ascii_ieq(t, "top")) { out = 0.0f; ax = 2; return true; }
-                    if (ascii_ieq(t, "bottom")) { out = 1.0f; ax = 2; return true; }
-                    if (ascii_ieq(t, "center")) { out = 0.5f; ax = 0; return true; }
-                    if (!t.empty() && t.back() == '%') {
-                        float pct = 50.0f;
-                        if (parse_float(t.substr(0, t.size() - 1), pct)) { out = pct * 0.01f; return true; }
-                    }
-                    return false;
-                };
-                if (at_idx + 1 >= toks.size()) return;
-                float v0 = 0.5f, v1 = 0.5f; int ax0 = 0, ax1 = 0;
-                if (one(toks[at_idx + 1], v0, ax0)) {
-                    if (at_idx + 2 < toks.size() && one(toks[at_idx + 2], v1, ax1)) {
-                        if (ax0 == 2 || ax1 == 1) { cx = v1; cy = v0; }
-                        else { cx = v0; cy = v1; }
-                    } else {
-                        if (ax0 == 2) cy = v0;
-                        else cx = v0;
-                    }
-                }
-            };
-
-            CssGradient g;
-            g.type = best_spec->type;
-            g.repeating = best_spec->repeating;
-            g.angle_deg = (g.type == CssGradient::Type::Conic) ? 0.0f : 180.0f;
-            size_t stop_start = 0;
-
-            if (g.type == CssGradient::Type::Linear) {
-                std::string a0l = ascii_lower(args[0]);
-                float deg = 180.0f;
-                if (a0l == "to right") { g.angle_deg = 90.0f; stop_start = 1; }
-                else if (a0l == "to left") { g.angle_deg = 270.0f; stop_start = 1; }
-                else if (a0l == "to top") { g.angle_deg = 0.0f; stop_start = 1; }
-                else if (a0l == "to bottom") { g.angle_deg = 180.0f; stop_start = 1; }
-                else if (a0l == "to bottom right" || a0l == "to right bottom") { g.angle_deg = 135.0f; stop_start = 1; }
-                else if (a0l == "to top right" || a0l == "to right top") { g.angle_deg = 45.0f; stop_start = 1; }
-                else if (a0l == "to bottom left" || a0l == "to left bottom") { g.angle_deg = 225.0f; stop_start = 1; }
-                else if (a0l == "to top left" || a0l == "to left top") { g.angle_deg = 315.0f; stop_start = 1; }
-                else if (parse_angle_deg(a0l, deg)) { g.angle_deg = deg; stop_start = 1; }
-            } else if (g.type == CssGradient::Type::Radial) {
-                std::string a0l = ascii_lower(args[0]);
-                auto toks0 = split_css_tokens(args[0]);
-                Color dummy;
-                if (!toks0.empty() && !parse_color_or_current(toks0[0], st.color, dummy) &&
-                    (a0l.find("circle") != std::string::npos || a0l.find("ellipse") != std::string::npos ||
-                     a0l.find("at ") != std::string::npos || a0l.find("closest-") != std::string::npos ||
-                     a0l.find("farthest-") != std::string::npos)) {
-                    for (size_t ti = 0; ti < toks0.size(); ++ti) {
-                        if (ascii_ieq(toks0[ti], "at")) { parse_at_pos(toks0, ti, g.center_x, g.center_y); break; }
-                    }
-                    stop_start = 1;
-                }
-            } else if (g.type == CssGradient::Type::Conic) {
-                auto toks0 = split_css_tokens(args[0]);
-                Color dummy;
-                if (!toks0.empty() && !parse_color_or_current(toks0[0], st.color, dummy) &&
-                    (ascii_ieq(toks0[0], "from") || ascii_ieq(toks0[0], "at"))) {
-                    for (size_t ti = 0; ti < toks0.size(); ++ti) {
-                        if (ascii_ieq(toks0[ti], "from") && ti + 1 < toks0.size()) {
-                            float deg = 0.0f;
-                            if (parse_angle_deg(toks0[ti + 1], deg)) g.angle_deg = deg;
-                            ++ti;
-                        } else if (ascii_ieq(toks0[ti], "at")) {
-                            parse_at_pos(toks0, ti, g.center_x, g.center_y);
-                            break;
-                        }
-                    }
-                    stop_start = 1;
-                }
-            }
-
-            size_t nstops = (args.size() > stop_start) ? (args.size() - stop_start) : 0;
-            if (nstops < 2) return false;
-            auto parse_stop_pos = [&](std::string_view ptok, float& out_pos, bool& is_px) -> bool {
-                is_px = false;
-                if (ptok.empty()) return false;
-                if (ptok.back() == '%') {
-                    float pct = 0.0f;
-                    if (!parse_float(ptok.substr(0, ptok.size() - 1), pct)) return false;
-                    out_pos = pct * 0.01f;
-                    return true;
-                }
-                if (g.type == CssGradient::Type::Conic) {
-                    float deg = 0.0f;
-                    if (parse_angle_deg(ptok, deg)) { out_pos = deg / 360.0f; return true; }
-                }
-                Length l;
-                if (parse_length(ptok, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic()) {
-                    out_pos = l.resolve(0.0f, fp, root_font, vw, vh);
-                    is_px = true;
-                    return true;
-                }
-                return false;
-            };
-
-            struct RawStop { Color col; float pos; bool has_pos; bool is_px; };
-            std::vector<RawStop> raw_stops;
-            for (size_t i = stop_start; i < args.size(); ++i) {
-                auto stoks = split_css_tokens(args[i]);
-                if (stoks.empty()) continue;
-                Color sc;
-                if (!parse_color_or_current(stoks[0], st.color, sc)) continue;
-                if (stoks.size() == 1) {
-                    raw_stops.push_back({sc, 0.0f, false, false});
-                } else {
-                    bool added = false;
-                    for (size_t k = 1; k < stoks.size() && k <= 2; ++k) {
-                        float pos = 0.0f; bool is_px = false;
-                        if (parse_stop_pos(stoks[k], pos, is_px)) {
-                            raw_stops.push_back({sc, pos, true, is_px});
-                            if (is_px) g.has_px_stops = true;
-                            added = true;
-                        }
-                    }
-                    if (!added) raw_stops.push_back({sc, 0.0f, false, false});
-                }
-            }
-            if (raw_stops.size() < 2) return false;
-            if (!raw_stops.front().has_pos) { raw_stops.front().pos = 0.0f; raw_stops.front().has_pos = true; }
-            if (!raw_stops.back().has_pos) { raw_stops.back().pos = 1.0f; raw_stops.back().has_pos = true; }
-            // Linearly distribute any unpositioned intermediate stops between nearest positioned neighbors
-            for (size_t i = 0; i < raw_stops.size(); ++i) {
-                if (raw_stops[i].has_pos) continue;
-                size_t j = i + 1;
-                while (j < raw_stops.size() && !raw_stops[j].has_pos) ++j;
-                float p0 = raw_stops[i - 1].pos;
-                float p1 = raw_stops[j].pos;
-                size_t span = j - (i - 1);
-                for (size_t k = i; k < j; ++k) {
-                    raw_stops[k].pos = p0 + (p1 - p0) * (static_cast<float>(k - (i - 1)) / static_cast<float>(span));
-                    raw_stops[k].is_px = raw_stops[i - 1].is_px && raw_stops[j].is_px;
-                    raw_stops[k].has_pos = true;
-                }
-                i = j;
-            }
-            g.stops.reserve(raw_stops.size());
-            g.stop_is_px.reserve(raw_stops.size());
-            for (const auto& rs : raw_stops) {
-                g.stops.emplace_back(rs.pos, rs.col);
-                g.stop_is_px.push_back(rs.is_px ? 1u : 0u);
-            }
-            out = std::move(g);
-            return true;
-        };
         if (ascii_ieq(val, "none") || ascii_ieq(val, "initial") || ascii_ieq(val, "unset") ||
             ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
             st.background_image.clear();
@@ -3178,7 +3277,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                     seg_start = i + 1;
                     if (layer.empty() || ascii_ieq(layer, "none")) continue;
                     CssGradient g;
-                    if (try_parse_grad(layer, g)) {
+                    if (parse_gradient(layer, {st.color, fp, root_font, vw, vh}, g)) {
                         bool any_opaque = false;
                         for (const auto& stp : g.stops) {
                             if (!stp.second.transparent()) { any_opaque = true; break; }
@@ -3533,18 +3632,16 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 if (ascii_ieq(t, "normal") || ascii_ieq(t, "lighter")) { continue; }
                 if (ascii_ieq(t, "italic") || ascii_ieq(t, "oblique")) { parsed_italic = true; continue; }
                 if (ascii_ieq(t, "small-caps")) { continue; }
-                int w = 0;
-                if (t.size() == 3 && t[0] >= '1' && t[0] <= '9' && t[1] == '0' && t[2] == '0' && parse_int(t, w)) {
-                    parsed_weight = w;
+                float w = 0.0f;
+                if (scan_css_number(t, w) == t.size() && w >= 1.0f && w <= 1000.0f) {
+                    parsed_weight = static_cast<int>(w);
                     continue;
                 }
                 size_t sl = t.find('/');
                 std::string_view sz_part = (sl == std::string_view::npos) ? t : t.substr(0, sl);
-                Length l;
-                if (parse_length(sz_part, l, parent_font, root_font, vw, vh) && !l.is_auto()) {
-                    float px = l.resolve(parent_font, parent_font, root_font, vw, vh);
-                    if (px >= 1.0f && px <= 200.0f) {
-                        parsed_size = px;
+                {
+                    if (parse_font_size(st, sz_part, parent_font, root_font, vw, vh)) {
+                        parsed_size = st.font_size;
                         found_size = true;
                         if (sl != std::string_view::npos) {
                             line_height = t.substr(sl + 1);
@@ -3558,7 +3655,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (found_size) {
             st.font_weight = parsed_weight;
             st.font_italic = parsed_italic;
-            st.font_size = parsed_size;
             if (!set_line_height(st, line_height, parsed_size, root_font, vw, vh)) set_line_height(st, "normal", parsed_size, root_font, vw, vh);
             if (family_pos < n) {
                 std::string_view fam_sv = trim_view(val.substr(family_pos));
@@ -3576,26 +3672,18 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::FontSize: {
-        if (ascii_ieq(val, "x-small")) st.font_size = 11.0f;
-        else if (ascii_ieq(val, "small")) st.font_size = 13.0f;
-        else if (ascii_ieq(val, "medium")) st.font_size = 16.0f;
-        else if (ascii_ieq(val, "large")) st.font_size = 18.0f;
-        else if (ascii_ieq(val, "x-large")) st.font_size = 24.0f;
-        else if (ascii_ieq(val, "xx-large")) st.font_size = 32.0f;
-        else {
-            Length l;
-            if (parse_length(val, l, parent_font, root_font, vw, vh) && !l.is_auto()) {
-                float px = l.resolve(parent_font, parent_font, root_font, vw, vh);
-                if (px >= 1.0f && px <= 200.0f) st.font_size = px;
-            }
-        }
+        parse_font_size(st, val, parent_font, root_font, vw, vh);
         break;
     }
-    case PropId::FontWeight:
-        if (ascii_ieq(val, "bold") || ascii_ieq(val, "bolder")) st.font_weight = 700;
-        else if (ascii_ieq(val, "normal") || ascii_ieq(val, "lighter")) st.font_weight = 400;
+    case PropId::FontWeight: {
+        const int parent_weight = parent ? parent->font_weight : 400;
+        if (ascii_ieq(val, "bold")) st.font_weight = 700;
+        else if (ascii_ieq(val, "normal")) st.font_weight = 400;
+        else if (ascii_ieq(val, "bolder")) st.font_weight = parent_weight < 350 ? 400 : parent_weight < 550 ? 700 : std::max(900, parent_weight);
+        else if (ascii_ieq(val, "lighter")) st.font_weight = parent_weight < 100 ? parent_weight : parent_weight < 550 ? 100 : parent_weight < 750 ? 400 : 700;
         else { int w = 400; if (parse_int(val, w)) st.font_weight = w; }
         break;
+    }
     case PropId::FontStyle:
         st.font_italic = ascii_ieq(val, "italic") || ascii_ieq(val, "oblique");
         break;
@@ -3622,6 +3710,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::TextAlign:
         st.text_align_set = true;
+        st.block_align = BlockAlign::None;
+        if (ascii_istarts_with(val, "-webkit-") || ascii_istarts_with(val, "-moz-")) {
+            const std::string_view side = val.substr(val.find('-', 1) + 1);
+            if (ascii_ieq(side, "center")) st.block_align = BlockAlign::Center;
+            else if (ascii_ieq(side, "right")) st.block_align = BlockAlign::Right;
+            else if (ascii_ieq(side, "left")) st.block_align = BlockAlign::Left;
+            val = side;
+        }
         if (ascii_ieq(val, "center")) st.text_align = TextAlign::Center;
         else if (ascii_ieq(val, "right")) st.text_align = TextAlign::Right;
         else if (ascii_ieq(val, "left")) st.text_align = TextAlign::Left;
@@ -3671,12 +3767,18 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.word_break = WordBreak::Normal;
         break;
     case PropId::VerticalAlign:
-        if (ascii_ieq(val, "top") || ascii_ieq(val, "text-top")) st.vertical_align = VerticalAlign::Top;
+        if (ascii_ieq(val, "top")) st.vertical_align = VerticalAlign::Top;
         else if (ascii_ieq(val, "middle")) st.vertical_align = VerticalAlign::Middle;
-        else if (ascii_ieq(val, "bottom") || ascii_ieq(val, "text-bottom")) st.vertical_align = VerticalAlign::Bottom;
+        else if (ascii_ieq(val, "bottom")) st.vertical_align = VerticalAlign::Bottom;
+        else if (ascii_ieq(val, "text-top")) st.vertical_align = VerticalAlign::TextTop;
+        else if (ascii_ieq(val, "text-bottom")) st.vertical_align = VerticalAlign::TextBottom;
         else if (ascii_ieq(val, "sub")) st.vertical_align = VerticalAlign::Sub;
         else if (ascii_ieq(val, "super")) st.vertical_align = VerticalAlign::Super;
-        else st.vertical_align = VerticalAlign::Baseline;
+        else if (ascii_ieq(val, "baseline")) st.vertical_align = VerticalAlign::Baseline;
+        else if (Length l; parse_length(val, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic()) {
+            st.vertical_align = VerticalAlign::Length;
+            st.vertical_align_len = l;
+        }
         break;
     case PropId::TextTransform:
         if (ascii_ieq(val, "uppercase")) st.text_transform = TextTransform::Uppercase;
@@ -4010,7 +4112,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::GridTemplateColumns: {
         auto toks = split_css_tokens(val);
-        if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
+        if (ascii_ieq(val, "none")) {
+            apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
+        } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
             st.grid_subgrid_cols = true;
             st.grid_cols.clear();
             st.grid_col_lines.clear();
@@ -4030,7 +4134,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::GridTemplateRows: {
         auto toks = split_css_tokens(val);
-        if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
+        if (ascii_ieq(val, "none")) {
+            apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
+        } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
             st.grid_subgrid_rows = true;
             st.grid_rows.clear();
             st.grid_row_lines.clear();
@@ -4082,6 +4188,57 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 ++row;
             }
         }
+        break;
+    }
+    case PropId::Grid:
+    case PropId::GridTemplate: {
+        auto set = [&](PropId id, std::string_view v) { apply_decl(st, parent, id, v, parent_font, root_font, vw, vh, nullptr, budget); };
+        std::vector<std::string_view> toks;
+        for (size_t i = 0, n = val.size(); i < n;) {
+            const size_t start = i;
+            const char c = val[i++];
+            if (is_ascii_space(c)) continue;
+            if (c == '"' || c == '\'' || c == '[') {
+                while (i < n && val[i] != (c == '[' ? ']' : c)) ++i;
+                i = std::min(n, i + 1);
+            } else if (c != '/') {
+                int depth = c == '(';
+                for (; i < n && (depth || (!is_ascii_space(val[i]) && val[i] != '/' && val[i] != '[' && val[i] != '"' && val[i] != '\'')); ++i)
+                    depth += val[i] == '(' ? 1 : val[i] == ')' ? -1 : 0;
+            }
+            toks.push_back(val.substr(start, i - start));
+        }
+        std::string part[2], areas; // before and after the slash
+        int side = 0, flow = -1;
+        bool auto_size = false; // the size of the row before is still open
+        for (auto tok : toks) {
+            if (tok == "/") { side = 1; continue; }
+            if (tok.front() == '"' || tok.front() == '\'') {
+                if (auto_size) part[0] += "auto ";
+                areas.append(tok).append(" ");
+                auto_size = true;
+            } else if (pid == PropId::Grid && (ascii_ieq(tok, "auto-flow") || ascii_ieq(tok, "dense"))) {
+                flow = side;
+            } else {
+                if (auto_size && side == 0 && tok.front() == '[') part[0] += "auto ";
+                if (side == 0) auto_size = false;
+                part[side].append(tok).append(" ");
+            }
+        }
+        if (auto_size) part[0] += "auto";
+        if (side == 0 && areas.empty() && !ascii_ieq(val, "none")) break;
+        for (PropId id : {PropId::GridTemplateRows, PropId::GridTemplateColumns, PropId::GridTemplateAreas}) apply_css_wide_keyword(st, parent, id, CssWideKw::Initial);
+        if (pid == PropId::Grid)
+            for (PropId id : {PropId::GridAutoFlow, PropId::GridAutoColumns, PropId::GridAutoRows}) apply_css_wide_keyword(st, parent, id, CssWideKw::Initial);
+        if (flow == 1) set(PropId::GridAutoFlow, "column");
+        set(flow == 0 ? PropId::GridAutoRows : PropId::GridTemplateRows, part[0]);
+        set(flow == 1 ? PropId::GridAutoColumns : PropId::GridTemplateColumns, part[1]);
+        set(PropId::GridTemplateAreas, areas);
+        break;
+    }
+    case PropId::GridAutoRows: {
+        std::vector<GridTrack> tracks;
+        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid_auto_rows = std::move(tracks);
         break;
     }
     case PropId::GridAutoFlow:
@@ -4652,6 +4809,7 @@ struct WalkFrame {
     bool check_slots = false;
     std::unique_ptr<TagCounters> tag_counts; // only when :*-of-type rules exist
     std::vector<CounterSave> saves;
+    int quotes_after = -1; // open quotes behind the element; -1: another frame of it tells
 };
 
 // The id that :target stands for: the fragment as it is written, or else what it encodes
@@ -4689,6 +4847,7 @@ struct StyleWalker {
 void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
                              std::vector<CounterSave>& parent_saves, uint64_t ancestor_bloom,
                              const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info) {
+    int quotes_after = counters.quotes;
     const auto& sheets = *rules.sheets;
     const auto& sheet_ranks = *rules.ranks;
     const auto& rule_index = *rules.index;
@@ -4707,6 +4866,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.svg_fill = parent->svg_fill;
         st.svg_fill_current = parent->svg_fill_current;
         st.font_size = parent->font_size;
+        st.font_size_absolute = parent->font_size_absolute;
+        st.font_mono_only = parent->font_mono_only;
         st.font_weight = parent->font_weight;
         st.font_italic = parent->font_italic;
         st.font_family = parent->font_family;
@@ -4715,6 +4876,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.line_height_px = parent->line_height_px;
         st.text_align = parent->text_align;
         st.text_align_set = parent->text_align_set;
+        st.block_align = parent->block_align;
+        st.border_collapse = parent->border_collapse;
         st.text_transform = parent->text_transform;
         st.text_indent = parent->text_indent;
         st.white_space = parent->white_space;
@@ -4938,8 +5101,46 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         float pfont = parent ? parent->font_size : 16.0f;
         resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget);
         auto is_pass1 = [](PropId pid) {
-            return pid == PropId::FontSize || pid == PropId::WritingMode || pid == PropId::Color;
+            return pid == PropId::FontSize || pid == PropId::Font || pid == PropId::WritingMode || pid == PropId::Color;
         };
+        // `font` runs again in pass 2 for its other parts; the size of pass 1 stays, whichever came last
+        auto is_done = [&](PropId pid) { return pid != PropId::Font && is_pass1(pid); };
+        auto apply_rest = [&](ComputedStyle& s, const ComputedStyle* par, const Declaration& d, float par_font, std::string* content) {
+            const float size = s.font_size;
+            const bool absolute = s.font_size_absolute;
+            apply_decl(s, par, d.prop_id, d.value, par_font, root_font, vw, vh, content, &budget);
+            if (d.prop_id != PropId::Font) return;
+            s.font_size = size;
+            s.font_size_absolute = absolute;
+        };
+        // `monospace` alone has 13 px where others have 16; sizes in px or relative to such stay
+        auto select_mono = [&](ComputedStyle& s, const std::vector<MatchedDecl>& decls, float& par_font) {
+            const bool before = s.font_mono_only;
+            for (const auto& m : decls) {
+                const std::string_view v = trim_view(m.decl->value);
+                if (m.decl->prop_id == PropId::FontFamily && !ascii_ieq(v, "inherit") && !ascii_ieq(v, "unset")) s.font_mono_only = ascii_ieq(v, "monospace");
+                else if (m.decl->prop_id == PropId::Font && !ascii_ieq(v, "inherit") && !ascii_ieq(v, "unset"))
+                    s.font_mono_only = v.size() > 10 && ascii_ieq(v.substr(v.size() - 10), " monospace") && v.find(',') == std::string_view::npos;
+            }
+            if (s.font_mono_only == before || s.font_size_absolute) return;
+            par_font *= s.font_mono_only ? 13.0f / 16.0f : 16.0f / 13.0f;
+            s.font_size = par_font;
+        };
+        // HTML 15.3.10: tables start over in quirks mode
+        if (node->tag == "table" && node->owner_doc && node->owner_doc->quirks) {
+            const ComputedStyle initial;
+            st.font_size = initial.font_size;
+            st.font_size_absolute = st.font_mono_only = false;
+            st.font_weight = initial.font_weight;
+            st.font_italic = initial.font_italic;
+            st.white_space = initial.white_space;
+            st.line_height = initial.line_height;
+            st.line_height_px = initial.line_height_px;
+            st.text_align = initial.text_align;
+            st.text_align_set = false;
+            st.block_align = BlockAlign::None;
+        }
+        select_mono(st, matched, pfont);
         // Pass 1: font-size, writing-mode & color (UA -> HTML5 §15 <font>/<body text> hints -> author/inline)
         // Applying `color` before Pass 2 ensures `currentColor` in background/border/outline/shadow always
         // sees the element's final computed `color` regardless of declaration order (CSS Color 4 §4.4).
@@ -4991,11 +5192,11 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         std::string content_expr;
         for (const auto& m : matched) {
             if (m.decl->important || m.origin != 0) continue;
-            if (is_pass1(m.decl->prop_id)) continue;
+            if (is_done(m.decl->prop_id)) continue;
             if (m.decl->prop_id == PropId::SvgStyle)
-                apply_mask_decl(st, parent, m.decl->property, m.decl->value, &budget);
+                apply_mask_decl(st, parent, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
             else
-                apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
+                apply_rest(st, parent, *m.decl, pfont, &content_expr);
         }
 
         // Pass 2b: HTML5 §15 Rendering — Presentational Hints (specificity 0, start of author origin)
@@ -5008,7 +5209,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             };
             if (tag == "img" || tag == "svg" || tag == "video" || tag == "canvas" ||
                 tag == "iframe" || tag == "object" || tag == "embed" ||
-                tag == "table" || tag == "td" || tag == "th" || tag == "tr" || tag == "hr") {
+                tag == "table" || tag == "td" || tag == "th" || tag == "tr" || tag == "hr" || tag == "col" || tag == "colgroup") {
                 if (node->has_attr("width")) parse_html_dim(node->attr("width"), st.width);
                 if (node->has_attr("height")) parse_html_dim(node->attr("height"), st.height);
             }
@@ -5026,9 +5227,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                            tag == "h4" || tag == "h5" || tag == "h6" || tag == "td" || tag == "th" ||
                            tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot" ||
                            tag == "caption" || tag == "hr") {
-                    if (ascii_ieq(al, "left")) { st.text_align = TextAlign::Left; st.text_align_set = true; }
-                    else if (ascii_ieq(al, "center") || ascii_ieq(al, "middle")) { st.text_align = TextAlign::Center; st.text_align_set = true; }
-                    else if (ascii_ieq(al, "right")) { st.text_align = TextAlign::Right; st.text_align_set = true; }
+                    const bool blocks = tag == "div" || tag == "td" || tag == "th" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot";
+                    if (ascii_ieq(al, "left")) { st.text_align = TextAlign::Left; st.text_align_set = true; st.block_align = blocks ? BlockAlign::Left : BlockAlign::None; }
+                    else if (ascii_ieq(al, "center") || ascii_ieq(al, "middle")) { st.text_align = TextAlign::Center; st.text_align_set = true; st.block_align = blocks ? BlockAlign::Center : BlockAlign::None; }
+                    else if (ascii_ieq(al, "right")) { st.text_align = TextAlign::Right; st.text_align_set = true; st.block_align = blocks ? BlockAlign::Right : BlockAlign::None; }
                 }
             }
             if ((tag == "td" || tag == "th" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot") &&
@@ -5140,11 +5342,15 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         // Pass 2c: author, inline, and !important declarations
         for (const auto& m : matched) {
             if (!m.decl->important && m.origin == 0) continue;
-            if (is_pass1(m.decl->prop_id)) continue;
+            if (is_done(m.decl->prop_id)) continue;
             if (m.decl->prop_id == PropId::SvgStyle)
-                apply_mask_decl(st, parent, m.decl->property, m.decl->value, &budget);
+                apply_mask_decl(st, parent, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
             else
-                apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, &content_expr, &budget);
+                apply_rest(st, parent, *m.decl, pfont, &content_expr);
+        }
+        if (node->tag == "table" && st.block_align != BlockAlign::None) { // stays outside of the table
+            st.text_align = TextAlign::Left;
+            st.block_align = BlockAlign::None;
         }
         // CSS Overflow L3 §3.1: computed values of overflow-x/overflow-y.
         auto finalize_line_height = [](ComputedStyle& s) {
@@ -5168,7 +5374,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
-                eval_content_value(content_expr, counters, st.has_content, st.content);
+                eval_content_value(content_expr, counters, node, st.has_content, st.content);
 
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
             emit_hits(scratch.hits_before, matched_before, false);
@@ -5182,6 +5388,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->min_height = Length::auto_len();
                 ps->color = st.color;
                 ps->font_size = st.font_size;
+                ps->font_size_absolute = st.font_size_absolute;
+                ps->font_mono_only = st.font_mono_only;
                 ps->font_weight = st.font_weight;
                 ps->font_italic = st.font_italic;
                 ps->font_family = st.font_family;
@@ -5195,17 +5403,19 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->visible = st.visible;
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
                 resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget);
+                float own_font = st.font_size;
+                select_mono(*ps, pdecls, own_font);
                 for (const auto& m : pdecls) {
                     if (is_pass1(m.decl->prop_id))
-                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, nullptr, &budget);
+                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, own_font, root_font, vw, vh, nullptr, &budget);
                 }
                 std::string pcontent_expr;
                 for (const auto& m : pdecls) {
-                    if (is_pass1(m.decl->prop_id)) continue;
+                    if (is_done(m.decl->prop_id)) continue;
                     if (m.decl->prop_id == PropId::SvgStyle)
-                        apply_mask_decl(*ps, &st, m.decl->property, m.decl->value, &budget);
+                        apply_mask_decl(*ps, &st, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
                     else
-                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, st.font_size, root_font, vw, vh, &pcontent_expr, &budget);
+                        apply_rest(*ps, &st, *m.decl, own_font, &pcontent_expr);
                 }
                 finalize_overflow(*ps);
                 finalize_line_height(*ps);
@@ -5214,16 +5424,18 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
                     if (!pcontent_expr.empty())
-                        eval_content_value(pcontent_expr, counters, ps->has_content, ps->content);
+                        eval_content_value(pcontent_expr, counters, node, ps->has_content, ps->content);
                     if (!pseudo_saves.empty()) restore_counters(counters, pseudo_saves);
                 } else if (!pcontent_expr.empty()) {
-                    eval_content_value(pcontent_expr, counters, ps->has_content, ps->content);
+                    eval_content_value(pcontent_expr, counters, node, ps->has_content, ps->content);
                 }
                 if (!ps->has_content) return nullptr;
                 return ps;
             };
             st.before_style = build_pseudo(matched_before);
+            const int inside = counters.quotes;
             st.after_style = build_pseudo(matched_after);
+            quotes_after = std::exchange(counters.quotes, inside);
         }
         matched.clear();
         matched_before.clear();
@@ -5253,6 +5465,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     it->second = std::move(st);
     const ComputedStyle* self_st = &it->second;
     if (self_st->display == Display::None) return; // skip subtree styling for display:none
+    const size_t outer_frames = stack.size();
 
     const uint64_t self_bloom = node_bloom_bits(node);
     const uint64_t child_bloom = ancestor_bloom | self_bloom;
@@ -5269,6 +5482,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         push_children(node, self_st, node->shadow_root->children, {&sc.key_sheets, &sc.ranks, &sc.index, node},
                       root_font, self_bloom, false);
     }
+    if (stack.size() > outer_frames) stack[outer_frames].quotes_after = quotes_after;
+    else counters.quotes = quotes_after;
 }
 
 void StyleWalker::push_children(const Node* node, const ComputedStyle* st, const decltype(Node::children)& list,
@@ -5299,6 +5514,7 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
         WalkFrame& f = stack.back();
         if (f.next == f.list->size()) {
             if (!f.saves.empty()) restore_counters(counters, f.saves);
+            if (f.quotes_after >= 0) counters.quotes = f.quotes_after;
             stack.pop_back();
             continue;
         }
@@ -5456,7 +5672,7 @@ const Stylesheet& default_ua_stylesheet() {
         input[type="hidden"] { display: none !important; }
         html, body, div, p, section, article, aside, header, footer, main, nav, figure, figcaption,
         blockquote, pre, hr, form, fieldset, dl, dt, dd, address, details, summary, hgroup, center { display: block; }
-        center { text-align: center; }
+        center { text-align: -webkit-center; }
         html { color: #111827; font-size: 16px; }
         body { margin: 8px; }
         h1 { display: block; font-size: 32px; font-weight: 700; margin: 16px 0 10px 0; }
@@ -5494,10 +5710,13 @@ const Stylesheet& default_ua_stylesheet() {
         pre { font-family: monospace; white-space: pre; margin: 12px 0; padding: 12px; background-color: #f1f5f9; border-radius: 6px; }
         blockquote { margin: 12px 24px; padding-left: 12px; border-left: 3px solid #cbd5e1; color: #475569; }
         hr { height: 1px; background-color: #cbd5e1; margin: 16px 0; }
-        table { display: table; border-collapse: collapse; margin: 10px 0; }
+        table { display: table; border-collapse: separate; border-spacing: 2px; box-sizing: border-box; text-indent: 0; }
+        thead, tbody, tfoot { display: table-row-group; }
+        col, colgroup { display: table-column; }
+        caption { display: table-caption; text-align: -webkit-center; }
         tr { display: table-row; }
-        td, th { display: table-cell; padding: 6px 10px; vertical-align: middle; }
-        th { font-weight: 700; }
+        td, th { display: table-cell; padding: 1px; vertical-align: middle; }
+        th { font-weight: 700; text-align: center; }
         img, svg, video, canvas, iframe { display: inline-block; }
         iframe { border: 1px solid #cbd5e1; }
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
@@ -5876,19 +6095,6 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.pointer_events_none = from.pointer_events_none;
 }
 
-static bool same_masks(const CustomPropMap* a, const CustomPropMap* b) {
-    if (a == b) return true;
-    for (std::string_view key : {"-brwsr-mask-image", "-brwsr-mask-size", "-brwsr-mask-repeat", "-brwsr-mask-position"}) {
-        auto value = [key](const CustomPropMap* m) {
-            const auto* e = m ? m->find_local(key) : nullptr;
-            return e && !e->removed ? &e->kv.second : nullptr;
-        };
-        const std::string *x = value(a), *y = value(b);
-        if ((x == nullptr) != (y == nullptr) || (x && *x != *y)) return false;
-    }
-    return true;
-}
-
 std::string format_counter(int value, ListStyle style) {
     // Digits without a zero: 26 letters give a..z, aa..
     auto alphabetic = [value](unsigned first, unsigned n, unsigned gap) {
@@ -5933,8 +6139,8 @@ std::string list_marker_text(int ordinal, ListStyle style) {
 
 StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     ComputedStyle t = a;
-    // Neither layout nor paint reads these; the painter finds masks in the element's own custom properties
-    if (same_masks(a.custom_props.get(), b.custom_props.get())) t.custom_props = b.custom_props;
+    // Neither layout nor paint reads these
+    t.custom_props = b.custom_props;
     t.animation_name = b.animation_name;
     t.animation_duration = b.animation_duration;
     t.animation_delay = b.animation_delay;
@@ -6149,6 +6355,30 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     } else {
         out_stack = make_font_family_list(std::move(names));
     }
+}
+
+bool media_length(std::string_view s, const MediaEnv& env, float& px) {
+    Length len;
+    if (!parse_length(s, len, 16.0f, 16.0f, env.vw, env.vh) || !is_fixed_size(len) || len.unit == Length::Unit::Percent) return false;
+    px = len.resolve(0.0f, 16.0f, 16.0f, env.vw, env.vh);
+    return true;
+}
+
+float source_size(std::string_view sizes, const MediaEnv& env) {
+    for (size_t i = 0; i < sizes.size();) {
+        size_t end = i;
+        for (int depth = 0; end < sizes.size() && (depth > 0 || sizes[end] != ','); ++end) depth += sizes[end] == '(' ? 1 : sizes[end] == ')' ? -1 : 0;
+        const std::string_view item = trim_view(sizes.substr(i, end - i));
+        i = end + 1;
+        // The last component is the length, all before it the condition
+        size_t at = item.size();
+        for (int depth = 0; at > 0 && (depth > 0 || !is_ascii_space(item[at - 1])); --at) depth += item[at - 1] == ')' ? 1 : item[at - 1] == '(' ? -1 : 0;
+        const std::string_view condition = trim_view(item.substr(0, at));
+        float px = 0.0f;
+        if (!media_length(item.substr(at), env, px)) continue;
+        if (px >= 0.0f && (condition.empty() || eval_media_query(condition, env))) return px;
+    }
+    return env.vw;
 }
 
 } // namespace brwsr

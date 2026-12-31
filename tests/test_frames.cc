@@ -435,7 +435,7 @@ void test_idb_transactions() {
           "await open(2, (d, t) => { d.createObjectStore('new'); t.objectStore('k').createIndex('i', 'v'); d.deleteObjectStore('t'); t.abort(); }).catch(e => log.push(e.name));"
           "const d = await wait(indexedDB.open('d')); log.push(d.version, [...d.objectStoreNames].join(), d.transaction('k').objectStore('k').indexNames.length, await all('s'));"
           "await wait(indexedDB.deleteDatabase('d')); log.push((await indexedDB.databases()).length);");
-    CHECK(same_text(p.take(), "5|a,C,d,kept|up 1-2|AbortError|1|s,k,t|0|a,C,d,kept|0|end"));
+    CHECK(same_text(p.take(), "5|a,C,d,kept|up 1-2|AbortError|1|k,s,t|0|a,C,d,kept|0|end"));
     for (const char* opaque : {"data:text/html,x", "about:blank"}) {
         IdbPage o(opaque);
         o.run("for (const f of ['open', 'deleteDatabase']) try { indexedDB[f]('d'); log.push('allowed'); } catch (e) { log.push(e.name); } await indexedDB.databases().catch(e => log.push(e.name));");
@@ -970,6 +970,14 @@ void test_frame_reach() {
     CHECK(p.expect(p.in_frame("x", "return ['kept' in [], [].kept === own, typeof secret, document.getElementById('inner').localName, document.querySelector('iframe')].join()"), "true,true,undefined,p,"));
 }
 
+// A frame lists its own frames, not those of the page, also in the runtime of the page
+void test_frame_windows() {
+    Framed p("<iframe id=a srcdoc=\"<iframe name=inner srcdoc='x'></iframe>\"></iframe><iframe id=b name=second></iframe>");
+    CHECK(p.expect(p.eval("var w = a.contentWindow, v = b.contentWindow; [length, w.length, w.frames === w, w[0].length, w.inner === w[0], w[0] === window[0], 0 in w, 1 in w, v.length, 0 in v, v[0], w.parent === window, w[0].parent === w, w[0].top === window].join()"),
+                   "2,1,true,0,true,false,true,false,0,false,,true,true,true"));
+    CHECK(p.expect(p.eval("(() => { let n = 0; const walk = w => { if (++n > 20) return; for (const f of Array.from(w.frames)) walk(f); }; walk(window); return n; })()"), "4"));
+}
+
 void test_frame_window_proxy() {
     Framed p("<iframe name=plain id=plain></iframe>" + Framed::box("x", "name=boxed sandbox=allow-scripts", "<iframe name=kid></iframe><script>var secret = 1</script>") +
              Framed::box("y", "name=other sandbox=allow-scripts", "<script>var second = 1</script>"));
@@ -1408,6 +1416,7 @@ void run_frame_tests() {
     test_runtime_address();
     test_frame_reach();
     test_frame_window_proxy();
+    test_frame_windows();
     test_frame_messages();
     test_frame_drag();
     test_frame_leaves_nothing();

@@ -239,7 +239,7 @@ void test_multinode_text_selection_and_highlights() {
     CHECK(box_center(b, "para", pcx, pcy, &pbb));
     const int y = static_cast<int>(std::round(pbb.y + pbb.h * 0.5f));
     const int x_start = static_cast<int>(std::round(pbb.x + 12.0f)); // inside "Alpha "
-    const int x_end = static_cast<int>(std::round(pbb.x + 150.0f));  // inside/past "Gamma"
+    const int x_end = static_cast<int>(std::round(pbb.x + 300.0f));  // past "Gamma"
 
     // Drag left-to-right across s1 -> s2 -> s3
     send_mouse(b, EventType::MouseDown, x_start, y, 0, 1, false, 100);

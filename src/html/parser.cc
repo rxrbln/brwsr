@@ -47,6 +47,8 @@ bool is_void_tag(std::string_view tag) {
 bool is_rawtext_tag(std::string_view tag) {
     if (tag.empty()) return false;
     switch (tag[0]) {
+    case 'i': return tag == "iframe";
+    case 'n': return tag == "noembed" || tag == "noframes";
     case 's': return tag == "script" || tag == "style";
     case 't': return tag == "title" || tag == "textarea";
     case 'x': return tag == "xmp";
@@ -380,7 +382,7 @@ struct HtmlParser {
             // setting force-quirks. Immediate EOF still sets it.
             return pos < src.size();
         };
-        [[maybe_unused]] bool force_quirks = !identifiers();
+        const bool force_quirks = !identifiers();
         skip_decl();
 #ifdef BRWSR_TEST_TOKENIZER
         if (tokens_only) return record_doctype(name, has_pub ? &pub : nullptr,
@@ -390,8 +392,28 @@ struct HtmlParser {
         // leading whitespace leave us there, but the first doctype ends it.
         if (in_initial) {
             doc.root->append_child(doc.create_doctype(name, pub, sys));
+            doc.quirks = force_quirks || is_quirks_doctype(name, pub, has_sys, sys);
             in_initial = false;
         }
+    }
+
+    // HTML 13.2.6.4.1
+    static bool is_quirks_doctype(std::string_view name, std::string_view pub, bool has_sys, std::string_view sys) {
+        if (!ascii_ieq(name, "html")) return true;
+        if (ascii_ieq(sys, "http://www.ibm.com/data/dtd/v11/ibmxhtml1-transitional.dtd")) return true;
+        for (const char* id : {"-//W3O//DTD W3 HTML Strict 3.0//EN//", "-/W3C/DTD HTML 4.0 Transitional/EN", "HTML"})
+            if (ascii_ieq(pub, id)) return true;
+        for (const char* id : {"-//W3C//DTD HTML 4.01 Frameset//", "-//W3C//DTD HTML 4.01 Transitional//"})
+            if (!has_sys && ascii_istarts_with(pub, id)) return true;
+        for (const char* id : {"+//Silmaril//dtd html Pro v0r11 19970101//", "-//AS//DTD HTML 3.0 asWedit + extensions//",
+             "-//AdvaSoft Ltd//DTD HTML 3.0 asWedit + extensions//", "-//IETF//DTD HTML", "-//Metrius//DTD Metrius Presentational//",
+             "-//Microsoft//DTD Internet Explorer ", "-//Netscape Comm. Corp.//DTD ", "-//O'Reilly and Associates//DTD HTML ",
+             "-//SQ//DTD HTML 2.0 HoTMetaL + extensions//", "-//SoftQuad", "-//Spyglass//DTD HTML 2.0 Extended//",
+             "-//Sun Microsystems Corp.//DTD HotJava ", "-//W3C//DTD HTML 3", "-//W3C//DTD HTML 4.0 Frameset//",
+             "-//W3C//DTD HTML 4.0 Transitional//", "-//W3C//DTD HTML Experimental ", "-//W3C//DTD W3 HTML ", "-//W3O//DTD W3 HTML 3.0//",
+             "-//WebTechs//DTD Mozilla HTML "})
+            if (ascii_istarts_with(pub, id)) return true;
+        return false;
     }
 
     void skip_decl() {
@@ -620,11 +642,12 @@ struct HtmlParser {
         }
     }
 
+    // Without the name of an end tag the text has no end
     void read_rawtext(Node* elem, std::string_view tag) {
         size_t start = pos;
         char close_pat[16];
         size_t cplen = 0;
-        if (tag.size() + 2 <= sizeof(close_pat)) {
+        if (!tag.empty() && tag.size() + 2 <= sizeof(close_pat)) {
             close_pat[0] = '<';
             close_pat[1] = '/';
             std::memcpy(close_pat + 2, tag.data(), tag.size());
@@ -695,7 +718,7 @@ struct HtmlParser {
         if (pos > start) {
             std::string lines;
             auto content = normalize_lines(src.substr(start, pos - start), lines);
-            if (tag == "title" || tag == "textarea")
+            if (elem->tag == "title" || elem->tag == "textarea")
                 elem->append_child(doc.create_text(decode_html_entities(content)));
             else
                 elem->append_child(doc.create_text(content));
@@ -920,6 +943,7 @@ std::unique_ptr<Document> parse_html(std::string_view html) {
     auto doc = std::make_unique<Document>();
     HtmlParser parser{*doc, html};
     parser.in_initial = true;
+    doc->quirks = true; // until a doctype says otherwise
     parser.parse_into(doc->root.get());
     ensure_html_structure(*doc);
     if (Node* body = doc->body()) {
@@ -934,7 +958,9 @@ void parse_html_fragment(Document& doc, Node* container, std::string_view html) 
     container->clear_children();
     HtmlParser parser{doc, html};
     parser.fragment = true;
-    parser.parse_into(container);
+    // The container is the context element: in one like <script> or <title> markup is text to the end
+    if (is_rawtext_tag(container->tag)) parser.read_rawtext(container, {});
+    else parser.parse_into(container);
     mark_dom_mutated(&doc, container, true, true);
 }
 
