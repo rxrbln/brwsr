@@ -636,6 +636,51 @@ bool has_ctl_chars(std::string_view s) {
     return false;
 }
 
+bool is_http_url(const Url& u) { return u.scheme == "http" || u.scheme == "https"; }
+
+// Sec-Fetch-* is only sent to potentially trustworthy URLs.
+bool is_trustworthy_url(const Url& u) {
+    if (u.scheme == "https") return true;
+    const std::string h = ascii_lower(u.host);
+    return h == "localhost" || h.ends_with(".localhost") || h == "[::1]" || h == "::1" ||
+           (h.starts_with("127.") && host_is_ip_literal(h));
+}
+
+// Url drops the userinfo while parsing, so look for it in the raw Location.
+bool location_has_userinfo(std::string_view loc) {
+    const size_t slashes = loc.find_first_of("/\\");
+    if (slashes == std::string_view::npos || slashes + 1 >= loc.size() ||
+        (loc[slashes + 1] != '/' && loc[slashes + 1] != '\\')) return false;
+    if (slashes > 0 && loc[slashes - 1] != ':') return false;
+    const std::string_view authority = loc.substr(slashes + 2);
+    return authority.substr(0, authority.find_first_of("/\\?#")).find('@') != std::string_view::npos;
+}
+
+const char* fetch_mode_name(RequestMode m) {
+    switch (m) {
+    case RequestMode::Navigate:   return "navigate";
+    case RequestMode::SameOrigin: return "same-origin";
+    case RequestMode::NoCors:     return "no-cors";
+    case RequestMode::Cors:       break;
+    }
+    return "cors";
+}
+
+const char* fetch_destination_name(RequestDestination d) {
+    static constexpr const char* kNames[] = {"document", "iframe", "empty", "script", "style",
+                                             "image",    "font",   "audio", "video"};
+    return kNames[static_cast<size_t>(d)];
+}
+
+bool is_top_level_navigation(const HttpClient::Hop& h) {
+    return h.mode == RequestMode::Navigate && h.destination == RequestDestination::Document;
+}
+
+// SameSite=Lax cookies accompany a cross-site request only if it is a top-level navigation by a safe method.
+bool allows_lax_cookies(const HttpClient::Hop& h) {
+    return is_top_level_navigation(h) && (h.method == "GET" || h.method == "HEAD");
+}
+
 bool is_redirect_status(int status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
@@ -1215,7 +1260,8 @@ CacheAnalysis analyze_cache_headers(const HttpResponse& r, int64_t now) {
     CacheAnalysis ca;
     const size_t ram_budget = active_memory_profile().http_ram_cache_bytes;
     const size_t max_single = std::min<size_t>(8u << 20, std::max<size_t>(1u << 20, ram_budget / 2u));
-    ca.cacheable = r.ok() && r.body.size() < max_single;
+    const bool redirect = is_redirect_status(r.status) && r.error.empty();
+    ca.cacheable = (r.ok() || redirect) && r.body.size() < max_single;
     if (!ca.cacheable) return ca;
 
     // RFC 9111 §4.1: a response with Vary: * MUST NOT be served from cache.
@@ -1276,6 +1322,11 @@ CacheAnalysis analyze_cache_headers(const HttpResponse& r, int64_t now) {
                 if (parse_i64(v, s) && s > 0) swr_sec = s;
             }
         }
+    }
+
+    if (redirect && !has_max_age && r.headers.find("expires") == r.headers.end()) {
+        ca.cacheable = false; // redirects are kept only with explicit freshness
+        return ca;
     }
 
     int64_t date_ep = 0;
@@ -2763,6 +2814,20 @@ void HttpClient::clear_cancel_token() {
     _client_cancel = CancelToken{};
 }
 
+void HttpClient::set_user_agent(std::string ua) {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_ua_mu);
+#endif
+    _user_agent = std::move(ua);
+}
+
+std::string HttpClient::user_agent() const {
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(_ua_mu);
+#endif
+    return _user_agent;
+}
+
 CancelToken HttpClient::effective_cancel(const CancelToken& per_call) const {
     if (per_call.gen != nullptr) return per_call;
 #ifndef BRWSR_KRNL
@@ -2821,64 +2886,97 @@ bool HttpClient::h3_probe_enabled() const {
 #endif
 }
 
-std::vector<std::pair<std::string, std::string>> HttpClient::capture_vary_headers(
-    const Url& url, bool xhr, const HttpResponse& resp) {
-    std::vector<std::pair<std::string, std::string>> out;
+HttpHeaderList HttpClient::capture_vary_headers(const Hop& hop, const HttpResponse& resp) {
+    HttpHeaderList out;
     auto vy = resp.headers.find("vary");
     if (vy == resp.headers.end() || vy->second.empty()) return out;
-
-    std::string_view val = vy->second;
-    size_t pos = 0;
-    while (pos < val.size()) {
-        size_t comma = val.find(',', pos);
-        if (comma == std::string_view::npos) comma = val.size();
-        std::string tok = ascii_lower(trim_view(val.substr(pos, comma - pos)));
-        pos = comma + 1;
-        if (tok.empty() || tok == "*") continue;
-
-        std::string cur;
-        if (tok == "accept-encoding") {
-            cur = kAcceptEncodingHeader;
-        } else if (tok == "accept") {
-            cur = xhr ? kAcceptXhr : kAcceptDocument;
-        } else if (tok == "accept-language") {
-            cur = kAcceptLanguage;
-        } else if (tok == "user-agent") {
-            cur = _user_agent;
-        } else if (tok == "origin") {
-            cur = "";
-        } else if (tok == "cookie") {
-            cur = build_cookie_header(url, false, true, !xhr);
-        }
-        out.emplace_back(std::move(tok), std::move(cur));
-    }
+    const HttpHeaderList sent = build_request_headers(hop);
+    for_each_list_item(vy->second, [&](std::string_view name) {
+        auto it = std::find_if(sent.begin(), sent.end(), [&](const auto& kv) { return ascii_ieq(kv.first, name); });
+        out.emplace_back(ascii_lower(name), it != sent.end() ? it->second : std::string());
+    });
     return out;
 }
 
-bool HttpClient::cache_entry_matches_vary(const Url& url, bool xhr, const CacheEntry& entry) {
+bool HttpClient::cache_entry_matches_vary(const Hop& hop, const CacheEntry& entry) {
     if (!entry.response) return false;
     auto vy = entry.response->headers.find("vary");
     if (vy == entry.response->headers.end() || vy->second.empty()) return true;
     if (vary_contains_wildcard(vy->second)) return false;
 
-    auto current = capture_vary_headers(url, xhr, *entry.response);
-    for (const auto& cur_kv : current) {
-        bool found_stored = false;
-        for (const auto& st_kv : entry.vary_headers) {
-            if (st_kv.first == cur_kv.first) {
-                found_stored = true;
-                if (st_kv.second != cur_kv.second) return false;
-                break;
-            }
-        }
-        if (!found_stored) {
-            // Disk-loaded entry without stored value for cookie/origin: require mismatch if non-empty
-            if ((cur_kv.first == "cookie" || cur_kv.first == "origin") && !cur_kv.second.empty()) {
-                return false;
-            }
+    for (const auto& cur : capture_vary_headers(hop, *entry.response)) {
+        auto st = std::find_if(entry.vary_headers.begin(), entry.vary_headers.end(),
+                               [&](const auto& kv) { return kv.first == cur.first; });
+        if (st != entry.vary_headers.end()) {
+            if (st->second != cur.second) return false;
+        } else if ((cur.first == "cookie" || cur.first == "origin") && !cur.second.empty()) {
+            return false; // disk entries do not record the values they were stored for
         }
     }
     return true;
+}
+
+// Responses to requests that withheld cookies must not be mixed up with those made with the full jar.
+std::string HttpClient::hop_cache_key(const Hop& hop, bool xhr) {
+    std::string key = xhr ? "xhr:" : "";
+    if (!hop.credentials || !hop.same_site) {
+        const bool lax = allows_lax_cookies(hop);
+        const std::string sent = hop.credentials ? build_cookie_header(hop.url, false, hop.same_site, lax) : std::string();
+        if (sent != build_cookie_header(hop.url)) key += sent.empty() ? "anon:" : (lax ? "lax:" : "cross:");
+    }
+    return key + hop.url.str();
+}
+
+// Looks in RAM, then on disk, under the key of `hop` and under that of the other `xhr` flavour.
+// Fresh includes stale-while-revalidate hits, whose background refresh is started here.
+HttpClient::CacheHit HttpClient::lookup_cache(const Hop& hop, std::string& cache_dir, CacheEntry& out) {
+    const bool is_http = is_http_url(hop.url);
+    const std::string keys[2] = {hop_cache_key(hop, hop.xhr), hop_cache_key(hop, !hop.xhr)};
+    int used = -1;
+    auto usable = [&](int k, const CacheEntry& e) {
+        return e.response && (k == 0 || is_xhr_cache_shareable(*e.response, hop.xhr));
+    };
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_cache_mu);
+#endif
+        cache_dir = _cache_dir;
+        for (int k = 0; k < 2 && used < 0; ++k) {
+            auto it = _cache.find(keys[k]);
+            if (it == _cache.end() || !usable(k, it->second)) continue;
+            lru_touch(_cache_lru, it->second.lru_it);
+            out = it->second;
+            used = k;
+        }
+    }
+    // Load from disk cache WITHOUT holding _cache_mu!
+    for (int k = 0; k < 2 && used < 0 && is_http && !cache_dir.empty(); ++k) {
+        CacheEntry disk;
+        if (!load_disk_cache(cache_dir, keys[k], disk) || !usable(k, disk)) continue;
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(_cache_mu);
+#endif
+        cache_put_locked(keys[k], disk);
+        out = std::move(disk);
+        used = k;
+    }
+    if (used < 0 || !cache_entry_matches_vary(hop, out)) {
+        out = CacheEntry{};
+        return CacheHit::Miss;
+    }
+    const int64_t now = current_epoch_sec();
+    if (!out.no_cache && out.expires_epoch > 0 && now < out.expires_epoch) return CacheHit::Fresh;
+    if (!out.no_cache && !out.must_revalidate && out.swr_until_epoch > 0 && now < out.swr_until_epoch) {
+#ifndef BRWSR_KRNL
+        if (is_http) {
+            Hop refresh = hop;
+            refresh.xhr = used == 0 ? hop.xhr : !hop.xhr;
+            trigger_swr_revalidate(refresh, keys[used]);
+        }
+#endif
+        return CacheHit::Fresh;
+    }
+    return CacheHit::Revalidate;
 }
 
 #ifndef BRWSR_KRNL
@@ -2934,7 +3032,8 @@ bool HttpClient::load_disk_cache(const std::string& cache_dir, const std::string
         return false;
     }
 
-    const bool is_v2 = (std::memcmp(hdr_buf.data(), "BHC2", 4) == 0);
+    // BHC3 has the layout of BHC2 but keeps all response headers, which CORS checks and scripts need
+    const bool is_v2 = (std::memcmp(hdr_buf.data(), "BHC3", 4) == 0 || std::memcmp(hdr_buf.data(), "BHC2", 4) == 0);
     const bool is_v1 = (!is_v2 && std::memcmp(hdr_buf.data(), "BHC1", 4) == 0);
     if (!is_v1 && !is_v2) {
         std::fclose(fp);
@@ -2944,7 +3043,7 @@ bool HttpClient::load_disk_cache(const std::string& cache_dir, const std::string
     // Ensure metadata header is completely resident in hdr_buf (handles unusually large header blocks)
     auto ensure_hdr = [&](size_t need_end) -> bool {
         if (need_end <= hdr_got) return true;
-        if (need_end > file_sz || need_end > 131072u) return false;
+        if (need_end > file_sz || need_end > 2u * kMaxResponseHeadBytes) return false;
         const size_t next_sz = std::min<size_t>(file_sz, std::max<size_t>(need_end, hdr_buf.size() * 2u));
         hdr_buf.resize(next_sz);
         size_t more = std::fread(hdr_buf.data() + hdr_got, 1, next_sz - hdr_got, fp);
@@ -2955,7 +3054,7 @@ bool HttpClient::load_disk_cache(const std::string& cache_dir, const std::string
         if (!ensure_hdr(pos + 4)) return false;
         uint32_t slen = 0;
         if (!read_be32(hdr_buf.data(), hdr_got, pos, slen)) return false;
-        if (slen > 65536u || !ensure_hdr(pos + slen)) return false;
+        if (slen > kMaxResponseHeadBytes || !ensure_hdr(pos + slen)) return false;
         dst.assign(reinterpret_cast<const char*>(hdr_buf.data() + pos), slen);
         pos += slen;
         return true;
@@ -2984,7 +3083,7 @@ bool HttpClient::load_disk_cache(const std::string& cache_dir, const std::string
     if (!read_lstr_stream(pos, final_url_s) ||
         !read_lstr_stream(pos, content_type) ||
         !ensure_hdr(pos + 4) ||
-        !read_be32(hdr_buf.data(), hdr_got, pos, hcount) || hcount > 64) {
+        !read_be32(hdr_buf.data(), hdr_got, pos, hcount) || hcount > kMaxResponseHeadBytes) {
         std::fclose(fp);
         return false;
     }
@@ -3065,20 +3164,11 @@ void HttpClient::disk_writer_loop() {
             const size_t disk_budget = active_memory_profile().http_disk_cache_bytes;
             const size_t max_single = std::min<size_t>(8u << 20, std::max<size_t>(1u << 20, disk_budget / 4u));
             if (r.ok() && r.body.size() < max_single) {
-                static constexpr const char* kPersistHeaders[] = {
-                    "etag", "last-modified", "cache-control", "content-type", "expires", "date", "age", "vary", "alt-svc"
-                };
-                std::vector<std::pair<std::string, std::string>> hdrs;
-                for (const char* hk : kPersistHeaders) {
-                    auto it = r.headers.find(hk);
-                    if (it != r.headers.end()) hdrs.emplace_back(it->first, it->second);
-                }
-
                 // Serialize ONLY the metadata header (~128-512 bytes) and write r.body directly
                 // via two-part atomic write WITHOUT copying r.body into a second buffer!
                 std::vector<uint8_t> hdr_buf;
                 hdr_buf.reserve(256);
-                hdr_buf.insert(hdr_buf.end(), {'B', 'H', 'C', '2'});
+                hdr_buf.insert(hdr_buf.end(), {'B', 'H', 'C', '3'});
                 append_be32(hdr_buf, static_cast<uint32_t>(r.status));
                 append_be64(hdr_buf, static_cast<uint64_t>(job.stored_epoch));
                 append_be64(hdr_buf, static_cast<uint64_t>(job.expires_epoch));
@@ -3089,8 +3179,8 @@ void HttpClient::disk_writer_loop() {
                 hdr_buf.push_back(flags);
                 append_lstr(hdr_buf, r.final_url.str());
                 append_lstr(hdr_buf, r.content_type);
-                append_be32(hdr_buf, static_cast<uint32_t>(hdrs.size()));
-                for (const auto& kv : hdrs) {
+                append_be32(hdr_buf, static_cast<uint32_t>(r.headers.size()));
+                for (const auto& kv : r.headers) {
                     append_lstr(hdr_buf, kv.first);
                     append_lstr(hdr_buf, kv.second);
                 }
@@ -3178,13 +3268,13 @@ void HttpClient::save_disk_cache(const std::string& cache_dir, const std::string
 #endif
 }
 
-void HttpClient::cache_store_response(const Url& url, bool xhr, const std::string& key,
+void HttpClient::cache_store_response(const Hop& hop, const std::string& key,
                                       const std::string& cdir, std::shared_ptr<const HttpResponse> resp) {
-    if (!resp || url.scheme == "about") return;
+    if (!resp || hop.url.scheme == "about") return;
     const int64_t now = current_epoch_sec();
     const CacheAnalysis ca = analyze_cache_headers(*resp, now);
     if (!ca.cacheable) return;
-    const bool is_http = (url.scheme == "http" || url.scheme == "https");
+    const bool is_http = is_http_url(hop.url);
     const bool already_stale = ca.no_cache || ca.expires_epoch <= 0 || ca.expires_epoch <= now;
     const bool has_swr = ca.swr_until_epoch > now;
     if (already_stale && !has_swr && !response_has_validators(*resp)) return;
@@ -3197,7 +3287,7 @@ void HttpClient::cache_store_response(const Url& url, bool xhr, const std::strin
     entry.must_revalidate = ca.must_revalidate;
     entry.no_cache = ca.no_cache;
     entry.immutable = ca.immutable;
-    entry.vary_headers = capture_vary_headers(url, xhr, *entry.response);
+    entry.vary_headers = capture_vary_headers(hop, *entry.response);
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_cache_mu);
@@ -3248,6 +3338,170 @@ bool HttpClient::get_alt_svc_h3(const Url& url, AltSvcEndpoint& out) const {
     out = it->second;
     return true;
 }
+
+namespace {
+
+template <class Pred> void drop_headers(HttpHeaderList& headers, Pred pred) {
+    headers.erase(std::remove_if(headers.begin(), headers.end(), pred), headers.end());
+}
+
+std::shared_ptr<const HttpResponse> failed_response(const Url& url, std::string error) {
+    auto resp = std::make_shared<HttpResponse>();
+    resp->final_url = url;
+    resp->error = std::move(error);
+    return resp;
+}
+
+HttpHeaderList cache_validators(const HttpResponse& resp) {
+    HttpHeaderList out;
+    if (auto et = resp.headers.find("etag"); et != resp.headers.end() && !et->second.empty())
+        out.emplace_back("If-None-Match", et->second);
+    if (auto lm = resp.headers.find("last-modified"); lm != resp.headers.end() && !lm->second.empty())
+        out.emplace_back("If-Modified-Since", lm->second);
+    return out;
+}
+
+std::shared_ptr<const HttpResponse> merge_not_modified(const HttpResponse& cached, const HttpResponse& reval) {
+    auto merged = std::make_shared<HttpResponse>(cached);
+    for (const auto& kv : reval.headers) merged->headers[kv.first] = kv.second;
+    if (!reval.content_type.empty()) merged->content_type = reval.content_type;
+    return merged;
+}
+
+bool has_redirect_location(const HttpResponse& resp) {
+    auto it = resp.headers.find("location");
+    return is_redirect_status(resp.status) && it != resp.headers.end() && !it->second.empty();
+}
+
+} // namespace
+
+// The per-request state of the Fetch Standard's main fetch, updated for every URL of the redirect chain.
+struct HttpClient::FetchState {
+    RequestPolicy policy;
+    HttpHeaderList headers; // as given by the caller
+    std::string origin;     // serialized for the Origin header; "null" once a redirect tainted it
+    ResponseType tainting = ResponseType::Basic;
+    int redirects_left = 0;
+    bool follow = true;
+    bool redirected = false;
+    bool cross_origin = false;
+    bool cross_site = false;
+    std::string error;
+    Hop hop;
+
+    FetchState(const HttpRequest& req, int max_redirects)
+        : policy(req.policy), headers(req.headers), redirects_left(max_redirects),
+          follow(max_redirects > 0 && req.policy.redirect != RedirectMode::Manual) {
+        origin = policy.origin.empty() || policy.origin.starts_with("http") ? policy.origin : "null";
+        hop.url = req.url;
+        if (!req.method.empty()) hop.method = req.method;
+        for (char& c : hop.method)
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+        hop.body = req.body;
+        hop.xhr = req.xhr;
+        hop.priority = req.priority;
+        hop.mode = policy.mode;
+        hop.destination = policy.destination;
+        if (policy.origin.empty() && req.xhr && policy.mode == RequestMode::Navigate) {
+            hop.mode = RequestMode::Cors;
+            hop.destination = RequestDestination::Empty;
+        }
+    }
+
+    bool fail(const char* msg) {
+        error = msg;
+        return false;
+    }
+
+    // Applies the policy to hop.url; false (with `error`) if this URL may not be requested.
+    bool enter() {
+        const Url& url = hop.url;
+        if (!url.valid) return fail("Invalid URL");
+        hop.headers = headers;
+        if (policy.origin.empty()) {
+            hop.credentials = policy.credentials != CredentialsMode::Omit;
+            return true;
+        }
+        if (url.scheme == "file" && policy.origin != kFileOrigin) return fail("Not allowed to load local resource");
+        const bool top_level = policy.mode == RequestMode::Navigate && policy.destination == RequestDestination::Document;
+        if (!top_level && !is_pna_allowed(Url::parse(policy.origin), url))
+            return fail("Blocked by Private Network Access policy");
+
+        const bool http = is_http_url(url);
+        const bool same_origin = http && url.origin() == policy.origin;
+        if (http && policy.mode != RequestMode::Navigate && !(same_origin && tainting == ResponseType::Basic)) {
+            if (policy.mode == RequestMode::SameOrigin) return fail("Cross-origin request in same-origin mode");
+            if (policy.mode == RequestMode::NoCors && policy.redirect != RedirectMode::Follow)
+                return fail("no-cors request with a redirect mode");
+            tainting = policy.mode == RequestMode::Cors ? ResponseType::Cors : ResponseType::Opaque;
+        }
+        hop.credentials = policy.credentials == CredentialsMode::Include ||
+                          (policy.credentials == CredentialsMode::SameOrigin && tainting == ResponseType::Basic);
+        hop.same_site = policy.site_for_cookies.empty() || urls_same_site(Url::parse(policy.site_for_cookies), url);
+        cross_origin = cross_origin || !same_origin;
+        cross_site = cross_site || (!same_origin && !urls_same_site(Url::parse(policy.origin), url));
+        hop.fetch_site = cross_site ? "cross-site" : (cross_origin ? "same-site" : "same-origin");
+
+        drop_headers(hop.headers, [](const auto& kv) { return ascii_ieq(kv.first, "origin"); });
+        add_referrer();
+        if (tainting == ResponseType::Cors) {
+            hop.headers.emplace_back("Origin", origin);
+        } else if (hop.method != "GET" && hop.method != "HEAD") {
+            const bool downgrade = origin.starts_with("https:") && url.scheme != "https";
+            hop.headers.emplace_back("Origin", downgrade ? "null" : origin);
+        }
+        return true;
+    }
+
+    // Referrer policy strict-origin-when-cross-origin, the default of the Referrer Policy standard.
+    void add_referrer() {
+        Url ref = Url::parse(policy.referrer);
+        if (!ref.valid || !is_http_url(ref) || !is_http_url(hop.url)) return;
+        if (ref.scheme == "https" && hop.url.scheme != "https") return;
+        ref.fragment.clear();
+        hop.headers.emplace_back("Referer", ref.origin() == hop.url.origin() ? ref.str() : ref.origin() + "/");
+    }
+
+    bool needs_preflight() const {
+        return tainting == ResponseType::Cors && !cors_is_simple_request(hop.method, headers);
+    }
+
+    bool cors_ok(const std::unordered_map<std::string, std::string>& response_headers) const {
+        return tainting != ResponseType::Cors ||
+               cors_check_headers(response_headers, origin, policy.credentials == CredentialsMode::Include);
+    }
+
+    // Moves on to the target of a redirect; enter() must check it before it is requested.
+    bool advance(int status, std::string_view location) {
+        if (policy.redirect == RedirectMode::Error) return fail("Redirect refused by the request");
+        if (redirects_left-- <= 0) return fail("Too many redirects");
+        location = trim_view(location);
+        Url next = Url::resolve(hop.url, location);
+        if (!next.valid) return fail("Invalid redirect URL");
+        if (!is_http_url(next)) return fail("Blocked cross-scheme redirect");
+        if (!is_pna_allowed(hop.url, next)) return fail("Blocked redirect to private network");
+        if (policy.mode == RequestMode::Cors && location_has_userinfo(location) &&
+            (tainting == ResponseType::Cors || next.origin() != policy.origin))
+            return fail("CORS blocked: redirect to a URL with credentials");
+        if (next.fragment.empty()) next.fragment = hop.url.fragment;
+
+        const bool leaves_origin = next.origin() != hop.url.origin();
+        if (leaves_origin && !origin.empty() && hop.url.origin() != policy.origin) origin = "null";
+        const bool to_get = (status == 303 && hop.method != "GET" && hop.method != "HEAD") ||
+                            ((status == 301 || status == 302) && hop.method == "POST");
+        if (to_get) {
+            hop.method = "GET";
+            hop.body = {};
+        }
+        drop_headers(headers, [&](const auto& kv) {
+            const std::string k = ascii_lower(kv.first);
+            return (to_get && k.starts_with("content-")) || (leaves_origin && (k == "authorization" || k == "cookie"));
+        });
+        hop.url = std::move(next);
+        redirected = true;
+        return true;
+    }
+};
 
 HttpClient::HttpClient() : _pool(std::make_unique<ConnPool>()) {}
 
@@ -3361,7 +3615,7 @@ void HttpClient::do_preconnect(const Url& url, const CancelToken& cancel) {
     }
 }
 
-void HttpClient::trigger_swr_revalidate(const Url& url, bool xhr, const std::string& key) {
+void HttpClient::trigger_swr_revalidate(const Hop& hop, const std::string& key) {
     {
         std::lock_guard<std::mutex> lk(_swr_mu);
         if (!_swr_inflight.insert(key).second) return; // Already revalidating
@@ -3377,11 +3631,8 @@ void HttpClient::trigger_swr_revalidate(const Url& url, bool xhr, const std::str
         ensure_async_workers_locked();
         PendingAsync job;
         job.cancel_gen = gen;
-        job.req.url = url;
-        job.req.method = "GET";
-        job.req.xhr = xhr;
-        job.req.priority = HttpPriority::Idle;
-        job.max_redirects = 6;
+        job.hop = hop;
+        job.hop.priority = HttpPriority::Idle;
         job.group = AsyncCancelGroup::Navigation;
         job.kind = AsyncJobKind::Revalidate;
         job.cache_key = key;
@@ -3410,7 +3661,7 @@ void HttpClient::async_worker_loop() {
         }
         if (job.kind == AsyncJobKind::Prefetch) {
             if (!tok.is_cancelled()) {
-                (void)fetch_shared(job.req.url, job.max_redirects, job.req.xhr, tok);
+                (void)fetch_shared(job.req, job.max_redirects, tok);
             }
             continue;
         }
@@ -3433,25 +3684,15 @@ void HttpClient::async_worker_loop() {
                     auto it = _cache.find(job.cache_key);
                     if (it != _cache.end()) cur = it->second;
                 }
-                std::vector<std::pair<std::string, std::string>> cond_hdrs;
+                Hop hop = job.hop;
                 if (cur.response) {
-                    if (auto et = cur.response->headers.find("etag"); et != cur.response->headers.end() && !et->second.empty())
-                        cond_hdrs.emplace_back("If-None-Match", et->second);
-                    if (auto lm = cur.response->headers.find("last-modified"); lm != cur.response->headers.end() && !lm->second.empty())
-                        cond_hdrs.emplace_back("If-Modified-Since", lm->second);
+                    for (auto& kv : cache_validators(*cur.response)) hop.headers.push_back(std::move(kv));
                 }
-                HttpResponse reval = fetch_uncached(
-                    job.req.url, job.max_redirects, job.req.xhr, "GET",
-                    cond_hdrs.empty() ? nullptr : &cond_hdrs, {}, true, true, tok, HttpPriority::Idle);
-                if (reval.status == 304 && reval.error.empty() && cur.response) {
-                    auto merged = std::make_shared<HttpResponse>(*cur.response);
-                    for (const auto& kv : reval.headers) merged->headers[kv.first] = kv.second;
-                    if (auto ct = merged->headers.find("content-type"); ct != merged->headers.end() && !ct->second.empty())
-                        merged->content_type = ct->second;
-                    cache_store_response(job.req.url, job.req.xhr, job.cache_key, cdir, std::move(merged));
-                } else if (reval.ok()) {
-                    cache_store_response(job.req.url, job.req.xhr, job.cache_key, cdir,
-                                         std::make_shared<HttpResponse>(std::move(reval)));
+                auto reval = std::make_shared<const HttpResponse>(exchange(hop, tok));
+                if (reval->status == 304 && reval->error.empty() && cur.response) {
+                    cache_store_response(job.hop, job.cache_key, cdir, merge_not_modified(*cur.response, *reval));
+                } else if (reval->ok()) {
+                    cache_store_response(job.hop, job.cache_key, cdir, std::move(reval));
                 }
             }
             continue;
@@ -3459,13 +3700,7 @@ void HttpClient::async_worker_loop() {
 
         std::shared_ptr<const HttpResponse> sp;
         if (!tok.is_cancelled()) {
-            std::string meth = job.req.method.empty() ? std::string("GET") : job.req.method;
-            for (char& c : meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-            if (meth == "GET" && job.req.headers.empty() && job.req.body.empty()) {
-                sp = fetch_shared(job.req.url, job.max_redirects, job.req.xhr, tok);
-            } else {
-                sp = std::make_shared<HttpResponse>(send(job.req, job.max_redirects, tok));
-            }
+            sp = fetch_shared(job.req, job.max_redirects, tok);
         }
         std::function<void()> cb;
         {
@@ -3588,10 +3823,9 @@ void HttpClient::preconnect(const std::string& url) {
 #endif
 }
 
-void HttpClient::prefetch(const std::string& url) {
+void HttpClient::prefetch(HttpRequest req) {
 #ifndef BRWSR_KRNL
-    Url u = Url::parse(url);
-    if (!u.valid || (u.scheme != "http" && u.scheme != "https")) return;
+    if (!req.url.valid || !is_http_url(req.url)) return;
     const uint64_t gen = _async_cancel_gen.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lk(_async_mu);
@@ -3599,8 +3833,7 @@ void HttpClient::prefetch(const std::string& url) {
         ensure_async_workers_locked();
         PendingAsync job;
         job.cancel_gen = gen;
-        job.req.url = std::move(u);
-        job.req.method = "GET";
+        job.req = std::move(req);
         job.req.priority = HttpPriority::Idle;
         job.max_redirects = 6;
         job.group = AsyncCancelGroup::Navigation;
@@ -3609,7 +3842,7 @@ void HttpClient::prefetch(const std::string& url) {
     }
     _async_cv.notify_one();
 #else
-    (void)url;
+    (void)req;
 #endif
 }
 
@@ -3638,12 +3871,7 @@ uint64_t HttpClient::enqueue_async(const HttpRequest& req, int max_redirects,
     return id;
 #else
     const uint64_t id = _next_async_id++;
-    std::string meth = req.method.empty() ? std::string("GET") : req.method;
-    for (char& c : meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-    std::shared_ptr<const HttpResponse> sp =
-        (meth == "GET" && req.headers.empty() && req.body.empty())
-            ? fetch_shared(req.url, max_redirects, req.xhr)
-            : std::make_shared<HttpResponse>(send(req, max_redirects));
+    std::shared_ptr<const HttpResponse> sp = fetch_shared(req, max_redirects);
     CompletedFetch cf;
     cf.id = id;
     cf.request = req;
@@ -3784,7 +4012,7 @@ void HttpClient::cancel_pending_downloads() {
 }
 
 // ---------------------------------------------------------------------------
-// fetch / fetch_shared / send / send_cors / fetch_batch
+// fetch / fetch_shared / send / fetch_for_page / fetch_batch
 // ---------------------------------------------------------------------------
 
 std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(std::string_view url_str, int max_redirects,
@@ -3794,91 +4022,60 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(std::string_view ur
 
 std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int max_redirects,
                                                              bool xhr, CancelToken cancel) {
-    if (!url.valid) {
-        auto r = std::make_shared<HttpResponse>();
-        r->error = "Invalid URL";
-        return r;
-    }
-    const CancelToken eff_cancel = effective_cancel(cancel);
-    const std::string raw_url_str = url.str();
-    const std::string key = xhr ? ("xhr:" + raw_url_str) : raw_url_str;
-    const std::string alt_key = xhr ? raw_url_str : ("xhr:" + raw_url_str);
-    const bool is_http = (url.scheme == "http" || url.scheme == "https");
+    HttpRequest req;
+    req.url = url;
+    req.xhr = xhr;
+    return fetch_shared(req, max_redirects, cancel);
+}
 
+std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const HttpRequest& req, int max_redirects,
+                                                             CancelToken cancel) {
+    FetchState st(req, max_redirects);
+    return run_request(st, effective_cancel(cancel));
+}
+
+std::shared_ptr<const HttpResponse> HttpClient::run_request(FetchState& st, const CancelToken& cancel) {
+    const bool cacheable = st.hop.method == "GET" && st.headers.empty() && st.hop.body.empty();
+    for (;;) {
+        if (!st.enter()) return failed_response(st.hop.url, st.error);
+        if (st.needs_preflight() && !preflight(st, cancel))
+            return failed_response(st.hop.url, "CORS preflight rejected");
+        bool reused = false;
+        auto resp = cacheable ? fetch_hop_shared(st.hop, cancel, false, &reused)
+                              : std::make_shared<const HttpResponse>(exchange(st.hop, cancel));
+        // The response of another request may lack the headers the server sends for this origin
+        if (reused && resp->error.empty() && !st.cors_ok(resp->headers))
+            resp = fetch_hop_shared(st.hop, cancel, true, &reused);
+        if (st.tainting == ResponseType::Cors) {
+            if (!resp->error.empty()) return failed_response(st.hop.url, resp->error);
+            if (!st.cors_ok(resp->headers))
+                return failed_response(st.hop.url, "CORS blocked: Access-Control-Allow-Origin check failed");
+        }
+        if (!st.follow || !has_redirect_location(*resp)) return resp;
+        if (!st.advance(resp->status, resp->headers.at("location"))) return failed_response(st.hop.url, st.error);
+    }
+}
+
+// One hop through the HTTP cache. `reused` tells that the response was not made for this very request;
+// `reload` skips cached and in-flight responses.
+std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop, const CancelToken& cancel,
+                                                                 bool reload, bool* reused) {
+    const std::string key = hop_cache_key(hop, hop.xhr);
+    *reused = false;
+#ifndef BRWSR_KRNL
+    // A response on its way is shared only between requests that send the same Origin
+    std::string origin;
+    for (const auto& kv : hop.headers)
+        if (ascii_ieq(kv.first, "origin")) origin = '\n' + kv.second;
+    const std::string flight_key = key + origin, alt_flight_key = hop_cache_key(hop, !hop.xhr) + origin;
+#endif
     for (int sf_attempt = 0; sf_attempt < 2; ++sf_attempt) {
         CacheEntry cached;
-        bool has_cached = false;
-        bool cached_from_alt = false;
         std::string cdir;
-        {
-#ifndef BRWSR_KRNL
-            std::lock_guard<std::mutex> lk(_cache_mu);
-#endif
-            cdir = _cache_dir;
-            auto it = _cache.find(key);
-            if (it != _cache.end() && it->second.response) {
-                lru_touch(_cache_lru, it->second.lru_it);
-                cached = it->second;
-                has_cached = true;
-            } else {
-                auto ait = _cache.find(alt_key);
-                if (ait != _cache.end() && ait->second.response &&
-                    is_xhr_cache_shareable(*ait->second.response, xhr)) {
-                    lru_touch(_cache_lru, ait->second.lru_it);
-                    cached = ait->second;
-                    has_cached = true;
-                    cached_from_alt = true;
-                }
-            }
-        }
-
-        // Load from disk cache WITHOUT holding _cache_mu!
-        if (!has_cached && is_http && !cdir.empty()) {
-            CacheEntry disk_entry;
-            if (load_disk_cache(cdir, key, disk_entry) && disk_entry.response) {
-                {
-#ifndef BRWSR_KRNL
-                    std::lock_guard<std::mutex> lk(_cache_mu);
-#endif
-                    cache_put_locked(key, disk_entry);
-                }
-                cached = std::move(disk_entry);
-                has_cached = true;
-            } else if (load_disk_cache(cdir, alt_key, disk_entry) && disk_entry.response &&
-                       is_xhr_cache_shareable(*disk_entry.response, xhr)) {
-                {
-#ifndef BRWSR_KRNL
-                    std::lock_guard<std::mutex> lk(_cache_mu);
-#endif
-                    cache_put_locked(alt_key, disk_entry);
-                }
-                cached = std::move(disk_entry);
-                has_cached = true;
-                cached_from_alt = true;
-            }
-        }
-
-        if (has_cached && cached.response && !cache_entry_matches_vary(url, xhr, cached)) {
-            has_cached = false;
-            cached_from_alt = false;
-            cached = CacheEntry{};
-        }
-
-        const int64_t now = current_epoch_sec();
-        if (has_cached && cached.response) {
-            const bool fresh = !cached.no_cache && (cached.expires_epoch > 0 && now < cached.expires_epoch);
-            if (fresh) return cached.response;
-            const bool can_swr = !cached.no_cache && !cached.must_revalidate &&
-                                 cached.swr_until_epoch > 0 && now < cached.swr_until_epoch;
-            if (can_swr) {
-#ifndef BRWSR_KRNL
-                if (is_http) trigger_swr_revalidate(url, cached_from_alt ? !xhr : xhr, cached_from_alt ? alt_key : key);
-#else
-                (void)cached_from_alt;
-#endif
-                return cached.response;
-            }
-            (void)cached_from_alt;
+        const CacheHit hit = lookup_cache(hop, cdir, cached);
+        if (hit == CacheHit::Fresh && !reload) {
+            *reused = true;
+            return cached.response;
         }
 
 #ifndef BRWSR_KRNL
@@ -3888,43 +4085,41 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
         // prefetched with xhr=false while Vite's polyfill calls fetch() with xhr=true), falling
         // through to a fresh fetch if the completed response is not safely cross-xhr shareable.
         std::shared_ptr<InflightFetch> my_inflight;
-        if (is_http) {
+        if (is_http_url(hop.url) && !reload) {
             std::shared_ptr<InflightFetch> existing;
             bool joined_alt = false;
             {
                 std::lock_guard<std::mutex> lk(_inflight_mu);
-                auto it = _inflight_fetches.find(key);
+                auto it = _inflight_fetches.find(flight_key);
                 if (it != _inflight_fetches.end()) {
                     existing = it->second;
                 } else {
-                    auto ait = _inflight_fetches.find(alt_key);
+                    auto ait = _inflight_fetches.find(alt_flight_key);
                     if (ait != _inflight_fetches.end()) {
                         existing = ait->second;
                         joined_alt = true;
                     } else {
                         my_inflight = std::make_shared<InflightFetch>();
-                        _inflight_fetches.emplace(key, my_inflight);
+                        _inflight_fetches.emplace(flight_key, my_inflight);
                     }
                 }
             }
             if (existing) {
                 std::unique_lock<std::mutex> lk(existing->mu);
                 while (!existing->done) {
-                    if (eff_cancel.is_cancelled()) {
-                        auto r = std::make_shared<HttpResponse>();
-                        r->final_url = url;
-                        r->error = "HTTP request cancelled";
-                        return r;
+                    if (cancel.is_cancelled()) {
+                        return failed_response(hop.url, "HTTP request cancelled");
                     }
                     existing->cv.wait_for(lk, std::chrono::milliseconds(25), [&]() { return existing->done; });
                 }
                 if (!existing->cancelled && existing->response) {
-                    if (!joined_alt || is_xhr_cache_shareable(*existing->response, xhr)) {
+                    if (!joined_alt || is_xhr_cache_shareable(*existing->response, hop.xhr)) {
+                        *reused = true;
                         return existing->response;
                     }
                 }
                 // Leader was cancelled or returned a non-shareable response: retry as new leader.
-                if (sf_attempt == 0 && !eff_cancel.is_cancelled()) continue;
+                if (sf_attempt == 0 && !cancel.is_cancelled()) continue;
             }
         }
 
@@ -3951,53 +4146,26 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_shared(const Url& url, int
                 }
                 inf->cv.notify_all();
             }
-        } sf_guard{this, key, my_inflight, nullptr, false};
+        } sf_guard{this, flight_key, my_inflight, nullptr, false};
 #endif
 
-        auto store_and_return = [&](std::shared_ptr<const HttpResponse> resp_sp) -> std::shared_ptr<const HttpResponse> {
-#ifndef BRWSR_KRNL
-            sf_guard.result = resp_sp;
-            sf_guard.cancelled = eff_cancel.is_cancelled();
-#endif
-            return resp_sp;
-        };
-
-        if (has_cached && cached.response) {
-            std::vector<std::pair<std::string, std::string>> cond_hdrs;
-            if (auto et = cached.response->headers.find("etag"); et != cached.response->headers.end() && !et->second.empty()) {
-                cond_hdrs.emplace_back("If-None-Match", et->second);
-            }
-            if (auto lm = cached.response->headers.find("last-modified"); lm != cached.response->headers.end() && !lm->second.empty()) {
-                cond_hdrs.emplace_back("If-Modified-Since", lm->second);
-            }
-            if (is_http && !cond_hdrs.empty()) {
-                HttpResponse reval = fetch_uncached(url, max_redirects, xhr, "GET", &cond_hdrs, {}, true, true, eff_cancel);
-                if (reval.status == 304 && reval.error.empty()) {
-                    auto merged = std::make_shared<HttpResponse>(*cached.response);
-                    for (const auto& kv : reval.headers) {
-                        merged->headers[kv.first] = kv.second;
-                    }
-                    if (auto ct = merged->headers.find("content-type"); ct != merged->headers.end() && !ct->second.empty()) {
-                        merged->content_type = ct->second;
-                    }
-                    cache_store_response(url, xhr, key, cdir, merged);
-                    return store_and_return(merged);
-                }
-                auto reval_sp = std::make_shared<HttpResponse>(std::move(reval));
-                cache_store_response(url, xhr, key, cdir, reval_sp);
-                return store_and_return(reval_sp);
-            }
+        Hop req = hop;
+        if (hit == CacheHit::Revalidate && !reload) {
+            for (auto& kv : cache_validators(*cached.response)) req.headers.push_back(std::move(kv));
         }
-
-        auto sp = std::make_shared<HttpResponse>(fetch_uncached(url, max_redirects, xhr, "GET", nullptr, {}, true, true, eff_cancel));
-        cache_store_response(url, xhr, key, cdir, sp);
-        return store_and_return(sp);
+        auto resp = std::make_shared<const HttpResponse>(exchange(req, cancel));
+        if (resp->status == 304 && resp->error.empty() && req.headers.size() > hop.headers.size()) {
+            resp = merge_not_modified(*cached.response, *resp);
+            *reused = true;
+        }
+        cache_store_response(hop, key, cdir, resp);
+#ifndef BRWSR_KRNL
+        sf_guard.result = resp;
+        sf_guard.cancelled = cancel.is_cancelled();
+#endif
+        return resp;
     }
-
-    auto r = std::make_shared<HttpResponse>();
-    r->final_url = url;
-    r->error = "HTTP request cancelled";
-    return r;
+    return failed_response(hop.url, "HTTP request cancelled");
 }
 
 HttpResponse HttpClient::fetch(std::string_view url_str, int max_redirects, CancelToken cancel) {
@@ -4005,420 +4173,97 @@ HttpResponse HttpClient::fetch(std::string_view url_str, int max_redirects, Canc
 }
 
 HttpResponse HttpClient::fetch(const Url& url, int max_redirects, bool xhr, CancelToken cancel) {
-    auto sp = fetch_shared(url, max_redirects, xhr, cancel);
-    return sp ? *sp : HttpResponse{};
+    return *fetch_shared(url, max_redirects, xhr, cancel);
 }
 
 HttpResponse HttpClient::send(const HttpRequest& req, int max_redirects, CancelToken cancel) {
-    if (!req.url.valid) {
-        HttpResponse r;
-        r.error = "Invalid URL";
-        return r;
-    }
-    std::string meth = req.method.empty() ? std::string("GET") : req.method;
-    for (char& c : meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-    if (meth == "GET" && req.headers.empty() && req.body.empty() && req.priority == HttpPriority::Normal) {
-        return fetch(req.url, max_redirects, req.xhr, cancel);
-    }
-    return fetch_uncached(req.url, max_redirects, req.xhr, meth, &req.headers, req.body,
-                          true, true, effective_cancel(cancel), req.priority);
+    return *fetch_shared(req, max_redirects, cancel);
 }
 
-static bool is_cors_safelisted_response_header(std::string_view lower_name) {
-    return lower_name == "cache-control" || lower_name == "content-language" ||
-           lower_name == "content-length" || lower_name == "content-type" ||
-           lower_name == "expires" || lower_name == "last-modified" ||
-           lower_name == "pragma";
-}
-
-// Fetch Standard §4.6: CORS-filtered response exposes only CORS-safelisted response headers
-// plus names listed in Access-Control-Expose-Headers (or '*' when credentials mode != include),
-// and never exposes Set-Cookie / Set-Cookie2.
-static void filter_cors_response_headers(HttpResponse& res, bool credentials) {
-    bool expose_all = false;
-    std::unordered_set<std::string> exposed;
-    if (auto it = res.headers.find("access-control-expose-headers"); it != res.headers.end()) {
-        std::string_view csv = it->second;
-        size_t pos = 0;
-        while (pos < csv.size()) {
-            size_t comma = csv.find(',', pos);
-            if (comma == std::string_view::npos) comma = csv.size();
-            std::string_view tok = trim_view(csv.substr(pos, comma - pos));
-            pos = comma + 1;
-            if (tok.empty()) continue;
-            if (tok == "*" && !credentials) {
-                expose_all = true;
-            } else {
-                std::string lt = ascii_lower(tok);
-                if (lt != "set-cookie" && lt != "set-cookie2") {
-                    exposed.insert(std::move(lt));
-                }
-            }
-        }
-    }
-    for (auto it = res.headers.begin(); it != res.headers.end(); ) {
-        const std::string& k = it->first;
-        const bool keep = (k != "set-cookie" && k != "set-cookie2") &&
-                          (expose_all || is_cors_safelisted_response_header(k) || exposed.count(k) != 0u);
-        if (!keep) it = res.headers.erase(it);
-        else ++it;
-    }
-}
-
-HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page_origin,
-                                   bool credentials, int max_redirects, CancelToken cancel) {
-    return send_cors(req, page_origin, FetchMode::Cors,
-                     credentials ? FetchCredentials::Include : FetchCredentials::SameOrigin,
-                     max_redirects, cancel, false);
-}
-
-HttpResponse HttpClient::send_cors(const HttpRequest& req, std::string_view page_origin,
-                                   FetchMode mode, FetchCredentials credentials,
-                                   int max_redirects, CancelToken cancel, bool enforce_pna) {
-    if (!req.url.valid) {
-        HttpResponse r;
-        r.error = "Invalid URL";
-        return r;
-    }
-    const CancelToken eff_cancel = effective_cancel(cancel);
-    const std::string_view orig = trim_view(page_origin);
-    const Url orig_url = orig.empty() ? Url{} : Url::parse(orig);
-
-    // Fetch Standard §4.5: data: URLs are allowed without CORS preflight; file: is blocked from non-file origins.
-    if (req.url.scheme == "data") {
-        return fetch_data(req.url);
-    }
-    if (req.url.scheme == "file") {
-        if (!orig_url.valid || orig_url.scheme != "file") {
-            HttpResponse blocked;
-            blocked.final_url = req.url;
-            blocked.error = "Blocked cross-scheme file:// fetch";
-            return blocked;
-        }
-        return fetch_file(req.url);
-    }
-
-    std::string cur_meth = req.method.empty() ? std::string("GET") : req.method;
-    for (char& c : cur_meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-    if (!is_valid_http_token(cur_meth)) {
-        HttpResponse blocked;
-        blocked.final_url = req.url;
-        blocked.error = "Invalid HTTP method";
-        return blocked;
-    }
-
-    // Fetch Standard §2.2.2: strip forbidden request-header names and invalid/CTL headers.
-    std::vector<std::pair<std::string, std::string>> cur_hdrs;
-    cur_hdrs.reserve(req.headers.size());
-    for (const auto& kv : req.headers) {
-        std::string_view kn = trim_view(kv.first);
-        if (!is_valid_http_token(kn) || has_ctl_chars(kv.second)) continue;
-        if (is_fetch_forbidden_header(kn)) continue;
-        cur_hdrs.emplace_back(std::string(kn), kv.second);
-    }
-
-    Url cur_url = req.url;
-    std::string cur_body = req.body;
-    std::string cur_origin(orig);
-    bool tainted_origin = false;
-    bool was_cross_origin = false;
-    const bool cors_creds = (credentials == FetchCredentials::Include);
-    const int hop_limit = std::max(0, max_redirects);
-
-    for (int hop = 0; hop <= hop_limit; ++hop) {
-        // Private Network Access (PNA) / SSRF protection on every hop
-        if (enforce_pna && orig_url.valid && !is_pna_allowed(orig_url, cur_url)) {
-            HttpResponse blocked;
-            blocked.final_url = cur_url;
-            blocked.error = "Blocked by Private Network Access policy";
-            return blocked;
-        }
-
-        const std::string target_origin = cur_url.origin();
-        const bool is_same_origin = !tainted_origin && !orig.empty() && ascii_ieq(target_origin, orig);
-        const bool is_same_site = orig_url.valid ? urls_same_site(orig_url, cur_url) : false;
-        const bool send_cookies = (credentials == FetchCredentials::Include) ||
-                                  (credentials == FetchCredentials::SameOrigin && is_same_origin);
-
-        HttpResponse res;
-        if (is_same_origin) {
-            if (hop == 0 && cur_meth == "GET" && cur_hdrs.empty() && cur_body.empty() &&
-                req.priority == HttpPriority::Normal && send_cookies) {
-                res = fetch(cur_url, 0, req.xhr, eff_cancel);
-                // Never bypass CORS via a cached response that previously followed a cross-origin redirect.
-                if (res.final_url.valid && !ascii_ieq(res.final_url.origin(), orig)) {
-                    res = fetch_uncached(cur_url, 0, req.xhr, cur_meth, &cur_hdrs, cur_body,
-                                         send_cookies, true, eff_cancel, req.priority);
-                }
-            } else {
-                res = fetch_uncached(cur_url, 0, req.xhr, cur_meth, &cur_hdrs, cur_body,
-                                     send_cookies, true, eff_cancel, req.priority);
-            }
-        } else {
-            was_cross_origin = true;
-            if (mode == FetchMode::SameOrigin) {
-                HttpResponse blocked;
-                blocked.final_url = cur_url;
-                blocked.error = "CORS blocked: request mode is same-origin";
-                return blocked;
-            }
-
-            if (mode == FetchMode::NoCors) {
-                if (!cors_is_simple_method(cur_meth)) {
-                    HttpResponse blocked;
-                    blocked.final_url = cur_url;
-                    blocked.error = "CORS blocked: non-simple method in no-cors mode";
-                    return blocked;
-                }
-                std::vector<std::pair<std::string, std::string>> simple_hdrs;
-                for (const auto& kv : cur_hdrs) {
-                    if (cors_is_simple_header(kv.first, kv.second)) simple_hdrs.push_back(kv);
-                }
-                if (cur_meth == "POST" && !cur_origin.empty()) {
-                    simple_hdrs.emplace_back("Origin", cur_origin);
-                }
-                res = fetch_uncached(cur_url, 0, true, cur_meth, &simple_hdrs, cur_body,
-                                     send_cookies, is_same_site, eff_cancel, req.priority);
-                if (!res.error.empty()) return res;
-            } else {
-                // FetchMode::Cors
-                std::vector<std::string> non_simple_hdrs;
-                for (const auto& kv : cur_hdrs) {
-                    if (!cors_is_simple_header(kv.first, kv.second)) {
-                        std::string lh = ascii_lower(trim_view(kv.first));
-                        if (std::find(non_simple_hdrs.begin(), non_simple_hdrs.end(), lh) == non_simple_hdrs.end()) {
-                            non_simple_hdrs.push_back(std::move(lh));
-                        }
-                    }
-                }
-                std::sort(non_simple_hdrs.begin(), non_simple_hdrs.end());
-
-                if (!cors_is_simple_request(cur_meth, cur_hdrs)) {
-                    const std::string req_url_s = cur_url.str();
-                    const int64_t now_ep = current_epoch_sec();
-                    bool preflight_cached = false;
-                    {
+// Fetch Standard §4.8: OPTIONS request with a Max-Age cache for cross-origin requests that are not simple.
+bool HttpClient::preflight(const FetchState& st, const CancelToken& cancel) {
+    const std::vector<std::string> unsafe = cors_unsafe_header_names(st.headers);
+    const std::string url = st.hop.url.str();
+    const bool credentials = st.policy.credentials == CredentialsMode::Include;
+    {
 #ifndef BRWSR_KRNL
-                        std::lock_guard<std::mutex> lk(_cors_mu);
+        std::lock_guard<std::mutex> lk(_cors_mu);
 #endif
-                        preflight_cached = _cors_preflight_cache.lookup(cur_origin, req_url_s, cur_meth,
-                                                                        non_simple_hdrs, cors_creds, now_ep);
-                    }
-
-                    if (!preflight_cached) {
-                        std::vector<std::pair<std::string, std::string>> pre_hdrs;
-                        if (!cur_origin.empty()) pre_hdrs.emplace_back("Origin", cur_origin);
-                        pre_hdrs.emplace_back("Access-Control-Request-Method", cur_meth);
-                        if (!non_simple_hdrs.empty()) {
-                            std::string joined;
-                            for (size_t i = 0; i < non_simple_hdrs.size(); ++i) {
-                                if (i) joined += ", ";
-                                joined += non_simple_hdrs[i];
-                            }
-                            pre_hdrs.emplace_back("Access-Control-Request-Headers", std::move(joined));
-                        }
-                        HttpResponse pre_res = fetch_uncached(cur_url, 0, true, "OPTIONS", &pre_hdrs, {},
-                                                              false, is_same_site, eff_cancel);
-                        if (!cors_check_preflight(pre_res, cur_origin, cur_meth, non_simple_hdrs, cors_creds)) {
-                            HttpResponse blocked;
-                            blocked.final_url = cur_url;
-                            blocked.error = "CORS preflight rejected";
-                            return blocked;
-                        }
-                        int64_t max_age = 0;
-                        if (cors_parse_max_age(pre_res, max_age) && max_age > 0) {
+        if (_cors_preflight_cache.lookup(st.origin, url, st.hop.method, unsafe, credentials, current_epoch_sec()))
+            return true;
+    }
+    Hop h = st.hop;
+    h.method = "OPTIONS";
+    h.body = {};
+    h.credentials = false;
+    h.headers = {{"Origin", st.origin}, {"Access-Control-Request-Method", st.hop.method}};
+    if (!unsafe.empty()) {
+        std::string joined;
+        for (const auto& name : unsafe) joined += (joined.empty() ? "" : ",") + name;
+        h.headers.emplace_back("Access-Control-Request-Headers", std::move(joined));
+    }
+    const HttpResponse resp = exchange(h, cancel);
+    if (!cors_check_preflight(resp, st.origin, st.hop.method, unsafe, credentials)) return false;
+    int64_t max_age = 0;
+    if (cors_parse_max_age(resp, max_age) && max_age > 0) {
 #ifndef BRWSR_KRNL
-                            std::lock_guard<std::mutex> lk(_cors_mu);
+        std::lock_guard<std::mutex> lk(_cors_mu);
 #endif
-                            _cors_preflight_cache.store(cur_origin, req_url_s, cur_meth, non_simple_hdrs,
-                                                        cors_creds, max_age, current_epoch_sec());
-                        }
-                    }
-                }
-
-                std::vector<std::pair<std::string, std::string>> actual_hdrs = cur_hdrs;
-                if (!cur_origin.empty()) {
-                    actual_hdrs.emplace_back("Origin", cur_origin);
-                }
-
-                res = fetch_uncached(cur_url, 0, true, cur_meth, &actual_hdrs, cur_body,
-                                     send_cookies, is_same_site, eff_cancel, req.priority);
-                if (!cors_check_response(res, cur_origin, cors_creds)) {
-                    HttpResponse blocked;
-                    blocked.final_url = res.final_url.valid ? res.final_url : cur_url;
-                    blocked.error = "CORS blocked: Access-Control-Allow-Origin check failed";
-                    return blocked;
-                }
-            }
-        }
-
-        // Fetch Standard §4.4: handle 3xx redirects hop-by-hop with CORS & PNA checks on every hop.
-        if (res.error.empty() && is_redirect_status(res.status) && hop < hop_limit) {
-            auto lit = res.headers.find("location");
-            if (lit != res.headers.end() && !trim_view(lit->second).empty()) {
-                Url next = Url::resolve(cur_url, trim_view(lit->second));
-                if (!next.valid) return res;
-                if (next.fragment.empty() && !cur_url.fragment.empty()) {
-                    next.fragment = cur_url.fragment;
-                }
-                if ((cur_url.scheme == "http" || cur_url.scheme == "https") &&
-                    next.scheme != "http" && next.scheme != "https") {
-                    HttpResponse blocked;
-                    blocked.final_url = cur_url;
-                    blocked.error = "Blocked cross-scheme redirect";
-                    return blocked;
-                }
-                if (!is_pna_allowed(cur_url, next) ||
-                    (enforce_pna && orig_url.valid && !is_pna_allowed(orig_url, next))) {
-                    HttpResponse blocked;
-                    blocked.final_url = cur_url;
-                    blocked.error = "Blocked redirect to private network";
-                    return blocked;
-                }
-
-                bool drop_body = false;
-                if (res.status == 303) {
-                    if (!ascii_ieq(cur_meth, "HEAD")) cur_meth = "GET";
-                    drop_body = true;
-                } else if (res.status == 301 || res.status == 302) {
-                    if (ascii_ieq(cur_meth, "POST")) {
-                        cur_meth = "GET";
-                        drop_body = true;
-                    }
-                }
-
-                const bool hop_cross_origin = !ascii_ieq(cur_url.scheme, next.scheme) ||
-                                              !ascii_ieq(cur_url.host, next.host) ||
-                                              cur_url.effective_port() != next.effective_port();
-                if (drop_body) cur_body.clear();
-                if (drop_body || hop_cross_origin) {
-                    std::vector<std::pair<std::string, std::string>> next_hdrs;
-                    next_hdrs.reserve(cur_hdrs.size());
-                    for (const auto& kv : cur_hdrs) {
-                        std::string lk = ascii_lower(kv.first);
-                        if (drop_body && (lk == "content-type" || lk == "content-length" || lk == "content-encoding")) continue;
-                        if (hop_cross_origin && (lk == "authorization" || lk == "cookie")) continue;
-                        next_hdrs.push_back(kv);
-                    }
-                    cur_hdrs = std::move(next_hdrs);
-                }
-                // Fetch Standard §4.4 step 14: taint Origin to "null" on cross-origin -> cross-origin redirect.
-                if (was_cross_origin && hop_cross_origin &&
-                    !orig.empty() && !ascii_ieq(next.origin(), orig)) {
-                    tainted_origin = true;
-                    cur_origin = "null";
-                }
-                cur_url = std::move(next);
-                continue;
-            }
-        }
-
-        if (was_cross_origin && mode == FetchMode::NoCors) {
-            // Fetch Standard §4.6: opaque filtered response hides status, headers, and body from JS.
-            HttpResponse opaque;
-            opaque.status = 0;
-            opaque.final_url = cur_url;
-            return opaque;
-        }
-        if (was_cross_origin && mode == FetchMode::Cors) {
-            filter_cors_response_headers(res, cors_creds);
-        }
-        return res;
+        _cors_preflight_cache.store(st.origin, url, st.hop.method, unsafe, credentials, max_age, current_epoch_sec());
     }
-
-    HttpResponse failed;
-    failed.final_url = cur_url;
-    failed.error = "Too many redirects";
-    return failed;
+    return true;
 }
 
-HttpResponse HttpClient::follow_redirect(const Url& from_url, int status, std::string_view location,
-                                         int redirects_left, bool xhr, std::string_view method,
-                                         const std::vector<std::pair<std::string, std::string>>* extra_headers,
-                                         std::string_view req_body,
-                                         bool send_cookies,
-                                         bool is_same_site,
-                                         const CancelToken& cancel,
-                                         HttpPriority priority) {
-    Url next = Url::resolve(from_url, trim_view(location));
-    if (!next.valid) return HttpResponse{};
-    if (next.fragment.empty() && !from_url.fragment.empty()) {
-        next.fragment = from_url.fragment;
+HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_redirects, CancelToken cancel) {
+    HttpResponse out;
+    HttpRequest req = page_req;
+    if (req.policy.origin.empty()) req.policy.origin = "null";
+    if (req.policy.site_for_cookies.empty()) req.policy.site_for_cookies = "null";
+    if (req.method.empty()) req.method = "GET";
+    const bool no_cors = req.policy.mode == RequestMode::NoCors;
+    if (req.policy.mode == RequestMode::Navigate || !is_valid_http_token(req.method) ||
+        is_forbidden_method(req.method) || (no_cors && !cors_is_simple_method(req.method))) {
+        out.error = "Request method or mode not allowed";
+        return out;
     }
-    if ((from_url.scheme == "http" || from_url.scheme == "https") &&
-        next.scheme != "http" && next.scheme != "https") {
-        HttpResponse blocked;
-        blocked.final_url = from_url;
-        blocked.error = "Blocked cross-scheme redirect";
-        return blocked;
-    }
-    if (!is_pna_allowed(from_url, next)) {
-        HttpResponse blocked;
-        blocked.final_url = from_url;
-        blocked.error = "Blocked redirect to private network";
-        return blocked;
-    }
+    drop_headers(req.headers, [&](const auto& kv) {
+        return is_fetch_forbidden_header(kv.first, kv.second) || (no_cors && !cors_is_simple_header(kv.first, kv.second));
+    });
 
-    std::string next_meth(method.empty() ? std::string_view("GET") : method);
-    bool drop_body = false;
-    if (status == 307 || status == 308) {
-        drop_body = false;
-    } else if (status == 303) {
-        if (!ascii_ieq(next_meth, "HEAD")) next_meth = "GET";
-        drop_body = true;
-    } else if (status == 301 || status == 302) {
-        if (ascii_ieq(next_meth, "POST")) {
-            next_meth = "GET";
-            drop_body = true;
-        }
+    FetchState st(req, max_redirects);
+    const auto resp = run_request(st, effective_cancel(cancel));
+    if (!resp->error.empty()) {
+        out.error = resp->error;
+        return out;
     }
-
-    const bool cross_origin = !ascii_ieq(from_url.scheme, next.scheme) ||
-                              !ascii_ieq(from_url.host, next.host) ||
-                              from_url.effective_port() != next.effective_port();
-
-    std::vector<std::pair<std::string, std::string>> filtered_hdrs;
-    const std::vector<std::pair<std::string, std::string>>* fwd_hdrs = extra_headers;
-    if (extra_headers && (drop_body || cross_origin)) {
-        filtered_hdrs.reserve(extra_headers->size());
-        for (const auto& kv : *extra_headers) {
-            std::string lk = ascii_lower(kv.first);
-            if (drop_body && (lk == "content-type" || lk == "content-length" || lk == "content-encoding")) continue;
-            if (cross_origin && (lk == "authorization" || lk == "cookie")) continue;
-            filtered_hdrs.push_back(kv);
-        }
-        fwd_hdrs = &filtered_hdrs;
+    if (req.policy.redirect == RedirectMode::Manual && has_redirect_location(*resp)) {
+        out.type = ResponseType::OpaqueRedirect;
+        out.final_url = st.hop.url;
+        return out;
     }
-
-    const bool next_same_site = is_same_site && urls_same_site(from_url, next);
-    return fetch_uncached(next, redirects_left - 1, xhr, next_meth, fwd_hdrs,
-                          drop_body ? std::string_view{} : req_body, send_cookies, next_same_site, cancel, priority);
+    out.redirected = st.redirected;
+    if (st.tainting == ResponseType::Opaque) {
+        out.type = ResponseType::Opaque;
+        out.redirected = false;
+        return out;
+    }
+    out = *resp;
+    out.type = st.tainting;
+    out.redirected = st.redirected;
+    out.final_url = st.hop.url;
+    out.set_cookies.clear();
+    if (st.tainting == ResponseType::Cors)
+        cors_filter_headers(out.headers, req.policy.credentials == CredentialsMode::Include);
+    return out;
 }
 
-HttpResponse HttpClient::fetch_uncached(const Url& url, int max_redirects, bool xhr,
-                                        std::string_view method,
-                                        const std::vector<std::pair<std::string, std::string>>* extra_headers,
-                                        std::string_view req_body,
-                                        bool send_cookies,
-                                        bool is_same_site,
-                                        const CancelToken& cancel,
-                                        HttpPriority priority) {
-    if (cancel.is_cancelled()) {
-        HttpResponse r;
-        r.final_url = url;
-        r.error = "Request cancelled";
-        return r;
-    }
-    if (url.scheme == "about") return fetch_about(url);
-    if (url.scheme == "data") return fetch_data(url);
-    if (url.scheme == "file") return fetch_file(url);
-    if (url.scheme == "http" || url.scheme == "https")
-        return fetch_http(url, max_redirects, xhr, method, extra_headers, req_body, send_cookies, is_same_site, cancel, priority);
-
-    HttpResponse r;
-    r.final_url = url;
-    r.error = "Unsupported URL scheme: " + url.scheme;
-    return r;
+HttpResponse HttpClient::exchange(const Hop& hop, const CancelToken& cancel) {
+    if (cancel.is_cancelled()) return *failed_response(hop.url, "Request cancelled");
+    if (hop.url.scheme == "about") return fetch_about(hop.url);
+    if (hop.url.scheme == "data") return fetch_data(hop.url);
+    if (hop.url.scheme == "file") return fetch_file(hop.url);
+    if (is_http_url(hop.url)) return fetch_http(hop, cancel);
+    return *failed_response(hop.url, "Unsupported URL scheme: " + hop.url.scheme);
 }
 
 std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(
@@ -4427,122 +4272,88 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
     CancelToken cancel,
     int max_total_ms,
     bool xhr) {
-    const CancelToken eff_cancel = effective_cancel(cancel);
+    std::vector<HttpRequest> reqs;
+    reqs.reserve(urls.size());
+    for (const auto& u : urls) {
+        if (!u.valid) continue;
+        reqs.emplace_back();
+        reqs.back().url = u;
+        reqs.back().xhr = xhr;
+    }
+    auto results = fetch_batch_shared(reqs, max_concurrent, cancel, max_total_ms);
     std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> out;
-    struct CacheCand {
+    for (size_t i = 0; i < reqs.size(); ++i) out[reqs[i].url.str()] = std::move(results[i]);
+    return out;
+}
+
+std::vector<std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(const std::vector<HttpRequest>& reqs,
+                                                                                int max_concurrent,
+                                                                                CancelToken cancel,
+                                                                                int max_total_ms) {
+    const CancelToken eff_cancel = effective_cancel(cancel);
+    constexpr int kBatchRedirects = 6;
+    struct Item {
+        FetchState st;
+        size_t same_as;
         std::string key;
-        std::string ckey;
-        Url url;
-        CacheEntry entry;
-        bool needs_swr = false;
+        CacheEntry stale; // needs revalidation
     };
-    std::vector<CacheCand> candidates;
-    std::vector<Url> todo;
-    std::unordered_map<std::string, CacheEntry> stale_cached;
+    std::vector<std::shared_ptr<const HttpResponse>> results(reqs.size());
+    std::vector<Item> items;
+    items.reserve(reqs.size());
+    std::vector<size_t> todo; // indices of requests that need the network
+    std::unordered_map<std::string, size_t> seen;
     std::string cdir;
-    const int64_t now = current_epoch_sec();
-    {
-#ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(_cache_mu);
-#endif
-        cdir = _cache_dir;
-        for (const auto& u : urls) {
-            if (!u.valid) continue;
-            std::string key = u.str();
-            if (out.find(key) != out.end()) continue;
-            std::string ckey = xhr ? ("xhr:" + key) : key;
-            std::string alt_ckey = xhr ? key : ("xhr:" + key);
-            auto cit = _cache.find(ckey);
-            bool from_alt = false;
-            if (cit == _cache.end() || !cit->second.response) {
-                auto ait = _cache.find(alt_ckey);
-                if (ait != _cache.end() && ait->second.response &&
-                    is_xhr_cache_shareable(*ait->second.response, xhr)) {
-                    cit = ait;
-                    from_alt = true;
-                }
-            }
-            if (cit != _cache.end() && cit->second.response) {
-                const bool fresh = !cit->second.no_cache &&
-                                   (cit->second.expires_epoch > 0 && now < cit->second.expires_epoch);
-                const bool can_swr = !fresh && !cit->second.no_cache && !cit->second.must_revalidate &&
-                                     cit->second.swr_until_epoch > 0 && now < cit->second.swr_until_epoch;
-                if (fresh || can_swr) {
-                    lru_touch(_cache_lru, cit->second.lru_it);
-                    out.emplace(key, nullptr);
-                    candidates.push_back(CacheCand{std::move(key), from_alt ? std::move(alt_ckey) : std::move(ckey), u, cit->second, can_swr});
-                    continue;
-                }
-                if (response_has_validators(*cit->second.response)) {
-                    stale_cached.emplace(key, cit->second);
-                }
-            }
-            out.emplace(key, nullptr);
-            todo.push_back(u);
-        }
-    }
-    for (auto& cand : candidates) {
-        if (cache_entry_matches_vary(cand.url, xhr, cand.entry)) {
-            out[cand.key] = std::move(cand.entry.response);
-#ifndef BRWSR_KRNL
-            if (cand.needs_swr && (cand.url.scheme == "http" || cand.url.scheme == "https")) {
-                trigger_swr_revalidate(cand.url, xhr, cand.ckey);
-            }
-#endif
-        } else {
-            todo.push_back(std::move(cand.url));
-        }
-    }
 
-    // Check disk cache for remaining HTTP/HTTPS URLs (fast O(1) in-memory key index skips fopen on misses)
-    if (!todo.empty() && !cdir.empty()) {
-        std::vector<Url> remaining;
-        remaining.reserve(todo.size());
-        for (auto& u : todo) {
-            const bool is_http = (u.scheme == "http" || u.scheme == "https");
-            const std::string key = u.str();
-            const std::string ckey = xhr ? ("xhr:" + key) : key;
-            const std::string alt_ckey = xhr ? key : ("xhr:" + key);
-            if (is_http && stale_cached.find(key) == stale_cached.end()) {
-                CacheEntry de;
-                std::string used_ckey = ckey;
-                bool loaded = load_disk_cache(cdir, ckey, de) && de.response && cache_entry_matches_vary(u, xhr, de);
-                if (!loaded) {
-                    de = CacheEntry{};
-                    if (load_disk_cache(cdir, alt_ckey, de) && de.response &&
-                        is_xhr_cache_shareable(*de.response, xhr) && cache_entry_matches_vary(u, xhr, de)) {
-                        loaded = true;
-                        used_ckey = alt_ckey;
-                    }
-                }
-                if (loaded) {
-                    {
-#ifndef BRWSR_KRNL
-                        std::lock_guard<std::mutex> lk(_cache_mu);
-#endif
-                        cache_put_locked(used_ckey, de);
-                    }
-                    const bool fresh = !de.no_cache && (de.expires_epoch > 0 && now < de.expires_epoch);
-                    const bool can_swr = !fresh && !de.no_cache && !de.must_revalidate &&
-                                         de.swr_until_epoch > 0 && now < de.swr_until_epoch;
-                    if (fresh || can_swr) {
-                        out[key] = std::move(de.response);
-#ifndef BRWSR_KRNL
-                        if (can_swr) trigger_swr_revalidate(u, used_ckey == alt_ckey ? !xhr : xhr, used_ckey);
-#endif
-                        continue;
-                    }
-                    if (response_has_validators(*de.response)) {
-                        stale_cached.emplace(key, std::move(de));
-                    }
-                }
-            }
-            remaining.push_back(std::move(u));
+    // Takes a first-hop response as the result; false if the request has to go through fetch_shared() instead.
+    auto settle = [&](size_t i, std::shared_ptr<const HttpResponse> resp, bool from_cache) {
+        const FetchState& st = items[i].st;
+        if (has_redirect_location(*resp)) return false;
+        if (st.tainting == ResponseType::Cors && !resp->error.empty()) {
+            resp = failed_response(st.hop.url, resp->error);
+        } else if (!st.cors_ok(resp->headers)) {
+            if (from_cache) return false;
+            resp = failed_response(st.hop.url, "CORS blocked: Access-Control-Allow-Origin check failed");
         }
-        todo = std::move(remaining);
-    }
+        results[i] = std::move(resp);
+        return true;
+    };
 
-    if (todo.empty() || eff_cancel.is_cancelled()) return out;
+    for (size_t i = 0; i < reqs.size(); ++i) {
+        items.push_back(Item{FetchState(reqs[i], kBatchRedirects), i, {}, {}});
+        Item& it = items.back();
+        if (!it.st.enter()) {
+            results[i] = failed_response(reqs[i].url, it.st.error);
+            continue;
+        }
+        const Hop& hop = it.st.hop;
+        if (hop.method != "GET" || !it.st.headers.empty() || !hop.body.empty()) {
+            todo.push_back(i);
+            continue;
+        }
+        it.key = hop_cache_key(hop, hop.xhr);
+        const RequestPolicy& pol = reqs[i].policy;
+        const std::string signature = it.key + '\n' + pol.origin + '\n' + fetch_mode_name(pol.mode) + '\n' +
+                                      std::to_string(static_cast<int>(pol.credentials)) + std::to_string(static_cast<int>(pol.redirect));
+        auto first = seen.emplace(signature, i);
+        if (!first.second) {
+            it.same_as = first.first->second;
+            continue;
+        }
+        CacheEntry cached;
+        const CacheHit hit = lookup_cache(hop, cdir, cached);
+        if (hit == CacheHit::Fresh && settle(i, cached.response, true)) continue;
+        if (hit == CacheHit::Revalidate && response_has_validators(*cached.response)) it.stale = std::move(cached);
+        todo.push_back(i);
+    }
+    auto finish = [&]() {
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].same_as != i) results[i] = results[items[i].same_as];
+        }
+        return std::move(results);
+    };
+
+    if (todo.empty() || eff_cancel.is_cancelled()) return finish();
 
     const int64_t batch_deadline_ms = (max_total_ms > 0) ? (monotonic_ms() + max_total_ms) : 0;
 #ifndef BRWSR_KRNL
@@ -4552,18 +4363,18 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
         if (batch_deadline_ms == 0 || now_ms < batch_deadline_ms) {
             const int64_t req_dl = (batch_deadline_ms > 0) ? std::min(now_ms + 7000, batch_deadline_ms) : (now_ms + 7000);
             ScopedRequestDeadline dg(req_dl);
-            out[todo[0].str()] = fetch_shared(todo[0], 6, xhr, eff_cancel);
+            results[todo[0]] = fetch_shared(reqs[todo[0]], kBatchRedirects, eff_cancel);
         }
-        return out;
+        return finish();
     }
 
     // Group HTTPS URLs by origin for unthrottled HTTP/2 batch multiplexing (up to peer_max_concurrent
     // streams simultaneously in 1 RTT wave without tying up a worker thread per stream!).
     std::unordered_map<std::string, std::vector<size_t>> h2_groups;
     std::vector<size_t> fallback_indices;
-    for (size_t i = 0; i < todo.size(); ++i) {
-        const Url& u = todo[i];
-        if (u.scheme == "https" && _pool) {
+    for (const size_t i : todo) {
+        const Url& u = reqs[i].url;
+        if (u.scheme == "https" && _pool && !items[i].key.empty()) {
             const std::string origin_key = "https://" + ascii_lower(u.host) + ":" + std::to_string(u.effective_port());
             if (!_pool->is_known_non_h2(origin_key) && !_pool->is_recently_failed(origin_key)) {
                 h2_groups[origin_key].push_back(i);
@@ -4591,7 +4402,7 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
             const int64_t now_ms = monotonic_ms();
             if (batch_deadline_ms > 0 && now_ms >= batch_deadline_ms) return;
             auto& os = origin_sessions[oi];
-            const Url& sample_u = todo[os.indices[0]];
+            const Url& sample_u = reqs[os.indices[0]].url;
             const uint16_t port = sample_u.effective_port();
 
             bool is_leader = false;
@@ -4673,17 +4484,12 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
     };
     std::vector<PendingWave> waves;
 
-    auto make_batch_h2_headers = [&](const Url& u, const CacheEntry* stale) -> H2HeaderList {
-        HttpHeaderList validators;
-        if (stale && stale->response) {
-            const auto& sh = stale->response->headers;
-            if (auto et = sh.find("etag"); et != sh.end() && !et->second.empty())
-                validators.emplace_back("If-None-Match", et->second);
-            if (auto lm = sh.find("last-modified"); lm != sh.end() && !lm->second.empty())
-                validators.emplace_back("If-Modified-Since", lm->second);
+    auto make_batch_h2_headers = [&](size_t i) {
+        Hop hop = items[i].st.hop;
+        if (items[i].stale.response) {
+            for (auto& kv : cache_validators(*items[i].stale.response)) hop.headers.push_back(std::move(kv));
         }
-        return to_h2_headers(build_request_headers(u, "GET", &validators, 0, xhr, true, true, false), u, "GET", xhr,
-                             HttpPriority::Normal);
+        return to_h2_headers(build_request_headers(hop), hop);
     };
 
     for (auto& os : origin_sessions) {
@@ -4695,10 +4501,7 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
         size_t submitted = 0;
         for (; submitted < os.indices.size() && submitted < max_c; ++submitted) {
             const size_t idx = os.indices[submitted];
-            const Url& u = todo[idx];
-            auto sit = stale_cached.find(u.str());
-            H2HeaderList hdrs = make_batch_h2_headers(u, (sit != stale_cached.end()) ? &sit->second : nullptr);
-            auto h = os.sess->submit(hdrs, nullptr, 0, eff_cancel);
+            auto h = os.sess->submit(make_batch_h2_headers(idx), nullptr, 0, eff_cancel);
             if (h) {
                 active_h2.push_back(ActiveH2Item{idx, std::move(h)});
             } else {
@@ -4711,7 +4514,6 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
     }
 
     // Concurrently fetch non-H2 / HTTP/1.1 / fallback items on global_io_pool() while H2 waves fly!
-    std::vector<std::shared_ptr<const HttpResponse>> results(todo.size());
     if (!fallback_indices.empty() && !eff_cancel.is_cancelled()) {
         const size_t nthreads = static_cast<size_t>(std::min(std::max(1, max_concurrent),
                                                              static_cast<int>(fallback_indices.size())));
@@ -4722,7 +4524,7 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
             const int64_t req_dl = (batch_deadline_ms > 0) ? std::min(now_ms + 7000, batch_deadline_ms) : (now_ms + 7000);
             ScopedRequestDeadline dg(req_dl);
             const size_t idx = fallback_indices[k];
-            results[idx] = fetch_shared(todo[idx], 6, xhr, eff_cancel);
+            results[idx] = fetch_shared(reqs[idx], kBatchRedirects, eff_cancel);
         }, nthreads);
     }
 
@@ -4730,9 +4532,7 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
     std::vector<size_t> retry_indices;
     auto collect_h2_wave = [&](std::vector<ActiveH2Item>& batch) {
         for (auto& item : batch) {
-            const Url& u = todo[item.todo_idx];
-            const std::string key = u.str();
-            const std::string ckey = xhr ? ("xhr:" + key) : key;
+            Item& it = items[item.todo_idx];
             const int64_t now_ms = monotonic_ms();
             const int64_t req_dl = (batch_deadline_ms > 0) ? std::min(now_ms + 7000, batch_deadline_ms) : (now_ms + 7000);
             H2ExchangeResult h2res = item.handle->wait(eff_cancel, 7000, req_dl);
@@ -4741,26 +4541,12 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
                 retry_indices.push_back(item.todo_idx);
                 continue;
             }
-            if (is_redirect_status(h2res.status)) {
-                // Follow redirect via standard fetch_shared
-                retry_indices.push_back(item.todo_idx);
-                continue;
-            }
-
-            auto resp = std::make_shared<HttpResponse>(finish_h2_response(u, "GET", h2res, true));
-            if (resp->status == 304) {
-                auto sit = stale_cached.find(key);
-                if (sit != stale_cached.end() && sit->second.response) {
-                    auto merged = std::make_shared<HttpResponse>(*sit->second.response);
-                    for (auto& kv : resp->headers) merged->headers[kv.first] = std::move(kv.second);
-                    if (!resp->content_type.empty()) merged->content_type = resp->content_type;
-                    cache_store_response(u, xhr, ckey, cdir, merged);
-                    results[item.todo_idx] = std::move(merged);
-                    continue;
-                }
-            }
-            cache_store_response(u, xhr, ckey, cdir, resp);
-            results[item.todo_idx] = std::move(resp);
+            std::shared_ptr<const HttpResponse> resp =
+                std::make_shared<HttpResponse>(finish_h2_response(it.st.hop, h2res));
+            if (resp->status == 304 && it.stale.response) resp = merge_not_modified(*it.stale.response, *resp);
+            cache_store_response(it.st.hop, it.key, cdir, resp);
+            // A redirect is followed by the standard fetch_shared()
+            if (!settle(item.todo_idx, std::move(resp), false)) retry_indices.push_back(item.todo_idx);
         }
         batch.clear();
     };
@@ -4779,10 +4565,7 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
             size_t cnt = 0;
             while (w.next_pos < w.indices.size() && cnt < w.max_conc) {
                 const size_t idx = w.indices[w.next_pos++];
-                const Url& u = todo[idx];
-                auto sit = stale_cached.find(u.str());
-                H2HeaderList hdrs = make_batch_h2_headers(u, (sit != stale_cached.end()) ? &sit->second : nullptr);
-                auto h = w.sess->submit(hdrs, nullptr, 0, eff_cancel);
+                auto h = w.sess->submit(make_batch_h2_headers(idx), nullptr, 0, eff_cancel);
                 if (h) active_h2.push_back(ActiveH2Item{idx, std::move(h)});
                 else retry_indices.push_back(idx);
                 ++cnt;
@@ -4803,25 +4586,22 @@ std::unordered_map<std::string, std::shared_ptr<const HttpResponse>> HttpClient:
             const int64_t req_dl = (batch_deadline_ms > 0) ? std::min(now_ms + 7000, batch_deadline_ms) : (now_ms + 7000);
             ScopedRequestDeadline dg(req_dl);
             const size_t idx = retry_indices[k];
-            results[idx] = fetch_shared(todo[idx], 6, xhr, eff_cancel);
+            results[idx] = fetch_shared(reqs[idx], kBatchRedirects, eff_cancel);
         }, nthreads);
     }
 
-    for (size_t i = 0; i < todo.size(); ++i) {
-        out[todo[i].str()] = std::move(results[i]);
-    }
-    return out;
+    return finish();
 #else
     (void)max_concurrent;
-    for (const auto& u : todo) {
+    for (const size_t i : todo) {
         if (eff_cancel.is_cancelled()) break;
         const int64_t now_ms = monotonic_ms();
         if (batch_deadline_ms > 0 && now_ms >= batch_deadline_ms) break;
         const int64_t req_dl = (batch_deadline_ms > 0) ? std::min(now_ms + 7000, batch_deadline_ms) : (now_ms + 7000);
         ScopedRequestDeadline dg(req_dl);
-        out[u.str()] = fetch_shared(u, 6, xhr, eff_cancel);
+        results[i] = fetch_shared(reqs[i], kBatchRedirects, eff_cancel);
     }
-    return out;
+    return finish();
 #endif
 }
 
@@ -4954,15 +4734,16 @@ HttpResponse HttpClient::fetch_file(const Url& url) {
 // RFC 6265bis Cookie Jar (Domain-Suffix Indexed + Debounced Persistence)
 // ---------------------------------------------------------------------------
 
-void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_header) {
-    store_set_cookie_impl(url, set_cookie_header, false);
+void HttpClient::store_set_cookie(const Url& url, std::string_view set_cookie_header, bool cross_site) {
+    store_set_cookie_impl(url, set_cookie_header, false, cross_site);
 }
 
 void HttpClient::set_cookie_from_js(const Url& url, std::string_view set_cookie_str) {
-    store_set_cookie_impl(url, set_cookie_str, true);
+    store_set_cookie_impl(url, set_cookie_str, true, false);
 }
 
-void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cookie_header, bool from_js) {
+void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cookie_header, bool from_js,
+                                       bool cross_site) {
     size_t semi = set_cookie_header.find(';');
     std::string_view pair = trim_view(semi == std::string_view::npos ? set_cookie_header
                                                                       : set_cookie_header.substr(0, semi));
@@ -5052,6 +4833,7 @@ void HttpClient::store_set_cookie_impl(const Url& url, std::string_view set_cook
     }
 
     if (from_js && c.http_only) return;
+    if (cross_site && c.same_site != CookieSameSite::None) return;
     if (c.secure && !req_secure) return;
     if (c.same_site == CookieSameSite::None && !c.secure) return;
     if (ascii_istarts_with(c.name, "__secure-")) {
@@ -5453,22 +5235,16 @@ size_t HttpClient::cookie_count() const {
 // ---------------------------------------------------------------------------
 
 // The one builder of request headers, in HTTP/1 spelling; to_h2_headers() adapts the result.
-// `stream` keeps the body as sent (identity), so byte offsets and Range match.
-HttpHeaderList HttpClient::build_request_headers(const Url& url, std::string_view method,
-                                                 const HttpHeaderList* extra, size_t body_len, bool xhr,
-                                                 bool send_cookies, bool is_same_site, bool stream) {
+HttpHeaderList HttpClient::build_request_headers(const Hop& hop) {
     static constexpr std::string_view kManaged[] = {"host", "content-length", "connection", "keep-alive",
                                                     "transfer-encoding", "upgrade", "te"};
-    const bool idempotent = ascii_ieq(method, "GET") || ascii_ieq(method, "HEAD");
     HttpHeaderList custom, out;
-    if (extra) {
-        for (const auto& kv : *extra) {
-            if (!is_valid_http_token(kv.first) || has_ctl_chars(kv.second)) continue;
-            const std::string lk = ascii_lower(kv.first);
-            if (std::find(std::begin(kManaged), std::end(kManaged), lk) != std::end(kManaged) ||
-                ascii_istarts_with(lk, "proxy-") || (lk == "accept-encoding" && !stream)) continue;
-            custom.push_back(kv);
-        }
+    for (const auto& kv : hop.headers) {
+        if (!is_valid_http_token(kv.first) || has_ctl_chars(kv.second)) continue;
+        const std::string lk = ascii_lower(kv.first);
+        if (std::find(std::begin(kManaged), std::end(kManaged), lk) != std::end(kManaged) ||
+            ascii_istarts_with(lk, "proxy-") || (lk == "accept-encoding" && !hop.stream)) continue;
+        custom.push_back(kv);
     }
     auto given = [&](std::string_view name) {
         return std::any_of(custom.begin(), custom.end(), [&](const auto& kv) { return ascii_ieq(kv.first, name); });
@@ -5476,27 +5252,29 @@ HttpHeaderList HttpClient::build_request_headers(const Url& url, std::string_vie
     auto add = [&](const char* name, std::string value) {
         if (!given(name)) out.emplace_back(name, std::move(value));
     };
-    add("User-Agent", _user_agent);
-    if (stream) {
+    add("User-Agent", user_agent());
+    if (hop.stream) {
         add("Accept", "*/*");
         add("Accept-Encoding", "identity");
     } else {
-        add("Accept", xhr ? kAcceptXhr : kAcceptDocument);
+        add("Accept", hop.xhr ? kAcceptXhr : kAcceptDocument);
         add("Accept-Language", kAcceptLanguage);
         add("Accept-Encoding", kAcceptEncodingHeader);
-        add("Sec-Fetch-Dest", xhr ? "empty" : "document");
-        add("Sec-Fetch-Mode", xhr ? "cors" : "navigate");
-        add("Sec-Fetch-Site", !xhr ? "none" : (is_same_site ? "same-origin" : "cross-site"));
-        if (!xhr) add("Upgrade-Insecure-Requests", "1");
+        if (hop.mode == RequestMode::Navigate) add("Upgrade-Insecure-Requests", "1");
     }
-    if (send_cookies && !given("cookie")) {
-        std::string cookies = build_cookie_header(url, false, is_same_site, !xhr && idempotent);
+    if (is_trustworthy_url(hop.url)) {
+        out.emplace_back("Sec-Fetch-Dest", fetch_destination_name(hop.destination));
+        out.emplace_back("Sec-Fetch-Mode", fetch_mode_name(hop.mode));
+        out.emplace_back("Sec-Fetch-Site", hop.fetch_site);
+    }
+    if (hop.credentials && !given("cookie")) {
+        std::string cookies = build_cookie_header(hop.url, false, hop.same_site, allows_lax_cookies(hop));
         if (!cookies.empty()) add("Cookie", std::move(cookies));
     }
-    if (body_len > 0) add("Content-Type", stream ? "application/octet-stream" : "text/plain;charset=UTF-8");
+    if (!hop.body.empty()) add("Content-Type", hop.stream ? "application/octet-stream" : "text/plain;charset=UTF-8");
     out.insert(out.end(), std::make_move_iterator(custom.begin()), std::make_move_iterator(custom.end()));
-    if (body_len > 0 || method == "POST" || method == "PUT" || method == "PATCH")
-        out.emplace_back("Content-Length", std::to_string(body_len));
+    if (!hop.body.empty() || hop.method == "POST" || hop.method == "PUT" || hop.method == "PATCH")
+        out.emplace_back("Content-Length", std::to_string(hop.body.size()));
     return out;
 }
 
@@ -5506,14 +5284,13 @@ static std::string url_authority(const Url& url) {
     return url.host + ":" + std::to_string(port);
 }
 
-HttpHeaderList HttpClient::to_h2_headers(HttpHeaderList headers, const Url& url, std::string_view method,
-                                         bool xhr, HttpPriority priority) {
+HttpHeaderList HttpClient::to_h2_headers(HttpHeaderList headers, const Hop& hop) {
     HttpHeaderList out;
     out.reserve(headers.size() + 5);
-    out.emplace_back(":method", std::string(method));
-    out.emplace_back(":scheme", url.scheme);
-    out.emplace_back(":authority", url_authority(url));
-    out.emplace_back(":path", url.request_target());
+    out.emplace_back(":method", hop.method);
+    out.emplace_back(":scheme", hop.url.scheme);
+    out.emplace_back(":authority", url_authority(hop.url));
+    out.emplace_back(":path", hop.url.request_target());
     bool has_priority = false;
     for (auto& kv : headers) {
         if (kv.first.empty() || kv.first[0] == ':') continue; // reject pseudo-header injection
@@ -5529,21 +5306,20 @@ HttpHeaderList HttpClient::to_h2_headers(HttpHeaderList headers, const Url& url,
         has_priority = has_priority || name == "priority";
         out.emplace_back(std::move(name), std::move(kv.second));
     }
-    if (!has_priority) out.emplace_back("priority", resolve_h2_priority_header(url, xhr, priority));
+    if (!has_priority) out.emplace_back("priority", resolve_h2_priority_header(hop.url, hop.xhr, hop.priority));
     return out;
 }
 
-static std::string serialize_h1_request(const HttpHeaderList& headers, const Url& url, std::string_view method,
-                                        std::string_view body) {
-    std::string req = std::string(method) + " " + url.request_target() + " HTTP/1.1\r\nHost: " + url_authority(url) + "\r\n";
+static std::string serialize_h1_request(const HttpHeaderList& headers, const HttpClient::Hop& hop) {
+    std::string req = hop.method + " " + hop.url.request_target() + " HTTP/1.1\r\nHost: " + url_authority(hop.url) + "\r\n";
     for (const auto& kv : headers) req += kv.first + ": " + kv.second + "\r\n";
     req += "Connection: keep-alive\r\n\r\n";
-    req.append(body.data(), body.size());
+    req.append(hop.body.data(), hop.body.size());
     return req;
 }
 
 // Stores cookies and Alt-Svc, and combines the remaining fields; false if they contradict each other.
-bool HttpClient::absorb_response_headers(const Url& url, const HttpHeaderList& fields, bool store_cookies,
+bool HttpClient::absorb_response_headers(const Hop& hop, const HttpHeaderList& fields,
                                          std::unordered_map<std::string, std::string>& headers,
                                          std::vector<std::string>* set_cookies) {
     headers.clear();
@@ -5551,11 +5327,11 @@ bool HttpClient::absorb_response_headers(const Url& url, const HttpHeaderList& f
         const std::string name = ascii_lower(kv.first);
         if (name.empty() || name[0] == ':') continue;
         if (name == "set-cookie") {
-            if (store_cookies) store_set_cookie(url, kv.second);
+            if (hop.credentials) store_set_cookie(hop.url, kv.second, !hop.same_site && !is_top_level_navigation(hop));
             if (set_cookies) set_cookies->push_back(kv.second);
             continue;
         }
-        if (name == "alt-svc") record_alt_svc(url, kv.second);
+        if (name == "alt-svc") record_alt_svc(hop.url, kv.second);
         if (!add_response_header(headers, name, kv.second)) {
             headers.clear();
             return false;
@@ -5566,13 +5342,13 @@ bool HttpClient::absorb_response_headers(const Url& url, const HttpHeaderList& f
 
 // The one conversion from a finished exchange to HttpResponse. With `error` set the body is incomplete:
 // an unencoded part is kept for documents, but the response is never ok() and so never cached.
-HttpResponse HttpClient::finish_response(const Url& url, int status, const HttpHeaderList& fields,
-                                         std::vector<uint8_t> body, bool store_cookies, std::string error) {
+HttpResponse HttpClient::finish_response(const Hop& hop, int status, const HttpHeaderList& fields,
+                                         std::vector<uint8_t> body, std::string error) {
     HttpResponse r;
-    r.final_url = url;
+    r.final_url = hop.url;
     r.status = status;
     r.error = std::move(error);
-    if (!absorb_response_headers(url, fields, store_cookies, r.headers, &r.set_cookies)) {
+    if (!absorb_response_headers(hop, fields, r.headers, &r.set_cookies)) {
         r.error = "Conflicting Location headers";
         return r;
     }
@@ -5596,28 +5372,18 @@ static bool h2_length_matches(const HttpHeaderList& fields, int status, std::str
     return parse_content_length(fields, length) && (length < 0 || static_cast<uint64_t>(length) == received);
 }
 
-HttpResponse HttpClient::finish_h2_response(const Url& url, std::string_view method, H2ExchangeResult& x,
-                                            bool store_cookies) {
+HttpResponse HttpClient::finish_h2_response(const Hop& hop, H2ExchangeResult& x) {
     if (x.error.empty() && x.status < 200) x.error = "Malformed HTTP response"; // ended after an interim response
-    if (!x.error.empty()) {
-        HttpResponse r;
-        r.final_url = url;
-        r.error = std::move(x.error);
-        return r;
-    }
-    const bool complete = h2_length_matches(x.headers, x.status, method, x.body.size());
-    return finish_response(url, x.status, x.headers, std::move(x.body), store_cookies,
+    if (!x.error.empty()) return *failed_response(hop.url, std::move(x.error));
+    const bool complete = h2_length_matches(x.headers, x.status, hop.method, x.body.size());
+    return finish_response(hop, x.status, x.headers, std::move(x.body),
                            complete ? std::string() : "Truncated HTTP response");
 }
 
-HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr,
-                                    std::string_view method,
-                                    const std::vector<std::pair<std::string, std::string>>* extra_headers,
-                                    std::string_view req_body,
-                                    bool send_cookies,
-                                    bool is_same_site,
-                                    const CancelToken& cancel,
-                                    HttpPriority priority) {
+HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
+    const Url& url = hop.url;
+    const std::string& meth = hop.method;
+    const std::string_view req_body = hop.body;
     HttpResponse r;
     r.final_url = url;
     if (cancel.is_cancelled()) {
@@ -5640,7 +5406,6 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
     const bool use_tls = (url.scheme == "https");
     const uint16_t port = url.effective_port();
     const std::string origin_key = url.scheme + "://" + ascii_lower(url.host) + ":" + std::to_string(port);
-    std::string meth = method.empty() ? std::string("GET") : std::string(method);
     const bool idempotent = ascii_ieq(meth, "GET") || ascii_ieq(meth, "HEAD");
 
     if (!is_valid_http_token(meth) || has_ctl_chars(url.request_target()) || has_ctl_chars(url.host)) {
@@ -5648,24 +5413,8 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         return r;
     }
 
-    auto build_headers = [&]() {
-        return build_request_headers(url, meth, extra_headers, req_body.size(), xhr, send_cookies, is_same_site, false);
-    };
-    auto build_h2_headers = [&]() { return to_h2_headers(build_headers(), url, meth, xhr, priority); };
-
-    auto follow_or_return = [&](HttpResponse&& out) -> HttpResponse {
-        if (is_redirect_status(out.status) && redirects_left > 0) {
-            auto it = out.headers.find("location");
-            if (it != out.headers.end() && !it->second.empty() && Url::resolve(url, it->second).valid) {
-                return follow_redirect(url, out.status, it->second, redirects_left, xhr, meth,
-                                       extra_headers, req_body, send_cookies, is_same_site, cancel, priority);
-            }
-        }
-        return std::move(out);
-    };
-    auto finalize_h2_response = [&](H2ExchangeResult& h2res) {
-        return follow_or_return(finish_h2_response(url, meth, h2res, send_cookies));
-    };
+    auto build_h2_headers = [&]() { return to_h2_headers(build_request_headers(hop), hop); };
+    auto finalize_h2_response = [&](H2ExchangeResult& h2res) { return finish_h2_response(hop, h2res); };
 
 #ifndef BRWSR_KRNL
     // -----------------------------------------------------------------------
@@ -5885,7 +5634,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
     }
 #endif
 
-    const std::string req = serialize_h1_request(build_headers(), url, meth, req_body);
+    const std::string req = serialize_h1_request(build_request_headers(hop), hop);
     const size_t body_budget = max_buffered_body_bytes();
     std::vector<uint8_t> body;
     bool cancelled = false, timed_out = false, too_large = false;
@@ -5958,8 +5707,7 @@ HttpResponse HttpClient::fetch_http(const Url& url, int redirects_left, bool xhr
         r.error = std::move(x.error);
         return r;
     }
-    return follow_or_return(finish_response(url, x.head.status, x.head.fields, std::move(body), send_cookies,
-                                            std::move(x.error)));
+    return finish_response(hop, x.head.status, x.head.fields, std::move(body), std::move(x.error));
 }
 
 // ---------------------------------------------------------------------------
@@ -5997,11 +5745,24 @@ HttpStreamResult HttpClient::fetch_stream(const HttpRequest& req,
         return sr;
     }
 
-    if (req.url.scheme == "http" || req.url.scheme == "https") {
-        std::string meth = req.method.empty() ? std::string("GET") : req.method;
-        for (char& c : meth) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-        return fetch_stream_http(req.url, max_redirects, req.xhr, meth, &req.headers, req.body,
-                                 on_headers, on_chunk, eff_cancel, idle_timeout_ms > 0 ? idle_timeout_ms : 10000);
+    FetchState st(req, max_redirects);
+    st.hop.stream = true;
+    for (;;) {
+        std::string location;
+        if (!st.enter()) {
+            sr.error = st.error;
+        } else if (!is_http_url(st.hop.url)) {
+            break;
+        } else if (st.needs_preflight() && !preflight(st, eff_cancel)) {
+            sr.error = "CORS preflight rejected";
+        } else {
+            sr = fetch_stream_http(st, on_headers, on_chunk, eff_cancel, idle_timeout_ms > 0 ? idle_timeout_ms : 10000, location);
+            if (location.empty()) return sr;
+            if (st.advance(sr.status, location)) continue;
+            sr.error = st.error;
+        }
+        sr.final_url = st.hop.url;
+        return sr;
     }
 
     if (req.url.scheme == "file") {
@@ -6066,14 +5827,12 @@ HttpStreamResult HttpClient::fetch_stream(const HttpRequest& req,
     return sr;
 }
 
-HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_left, bool xhr,
-                                               std::string_view method,
-                                               const std::vector<std::pair<std::string, std::string>>* extra_headers,
-                                               std::string_view req_body,
-                                               const HttpHeadersCallback& on_headers,
-                                               const HttpChunkCallback& on_chunk,
-                                               const CancelToken& cancel,
-                                               int idle_timeout_ms) {
+HttpStreamResult HttpClient::fetch_stream_http(const FetchState& st, const HttpHeadersCallback& on_headers,
+                                               const HttpChunkCallback& on_chunk, const CancelToken& cancel,
+                                               int idle_timeout_ms, std::string& location) {
+    const Url& url = st.hop.url;
+    const std::string& meth = st.hop.method;
+    [[maybe_unused]] const std::string_view req_body = st.hop.body;
     HttpStreamResult sr;
     sr.final_url = url;
     if (cancel.is_cancelled()) {
@@ -6085,65 +5844,26 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
     const bool use_tls = (url.scheme == "https");
     const uint16_t port = url.effective_port();
     const std::string origin_key = url.scheme + "://" + ascii_lower(url.host) + ":" + std::to_string(port);
-    std::string meth = method.empty() ? std::string("GET") : std::string(method);
     const bool idempotent = ascii_ieq(meth, "GET") || ascii_ieq(meth, "HEAD");
     if (!is_valid_http_token(meth) || has_ctl_chars(url.request_target()) || has_ctl_chars(url.host)) {
         sr.error = "Invalid HTTP request";
         return sr;
     }
 
-    auto follow_stream_redirect = [&](int status, std::string_view location) -> HttpStreamResult {
-        Url next = Url::resolve(url, location);
-        if (!next.valid || (next.scheme != "http" && next.scheme != "https")) {
-            HttpStreamResult blocked;
-            blocked.final_url = url;
-            blocked.error = "Blocked invalid or cross-scheme redirect";
-            return blocked;
-        }
-        std::string next_meth = meth;
-        bool drop_body = false;
-        if (status == 303) {
-            if (!ascii_ieq(next_meth, "HEAD")) next_meth = "GET";
-            drop_body = true;
-        } else if ((status == 301 || status == 302) && ascii_ieq(next_meth, "POST")) {
-            next_meth = "GET";
-            drop_body = true;
-        }
-        const bool cross_origin = !ascii_ieq(url.scheme, next.scheme) ||
-                                  !ascii_ieq(url.host, next.host) ||
-                                  url.effective_port() != next.effective_port();
-        std::vector<std::pair<std::string, std::string>> filtered;
-        const std::vector<std::pair<std::string, std::string>>* fwd = extra_headers;
-        if (extra_headers && (drop_body || cross_origin)) {
-            for (const auto& kv : *extra_headers) {
-                std::string lk = ascii_lower(kv.first);
-                if (drop_body && (lk == "content-type" || lk == "content-length" || lk == "content-encoding")) continue;
-                if (cross_origin && (lk == "authorization" || lk == "cookie")) continue;
-                filtered.push_back(kv);
-            }
-            fwd = &filtered;
-        }
-        return fetch_stream_http(next, redirects_left - 1, xhr, next_meth, fwd,
-                                 drop_body ? std::string_view{} : req_body,
-                                 on_headers, on_chunk, cancel, idle_timeout_ms);
-    };
-
-    const HttpHeaderList headers = build_request_headers(url, meth, extra_headers, req_body.size(), xhr, true, true, true);
-    bool is_redirect = false;
-    std::string redir_loc;
+    const HttpHeaderList headers = build_request_headers(st.hop);
     auto accept_head = [&](int status, const HttpHeaderList& fields) -> bool {
         sr.status = status;
-        if (!absorb_response_headers(url, fields, true, sr.headers, nullptr)) {
+        if (!absorb_response_headers(st.hop, fields, sr.headers, nullptr)) {
             sr.error = "Conflicting Location headers";
             return false;
         }
-        if (is_redirect_status(status) && redirects_left > 0) {
-            auto lit = sr.headers.find("location");
-            if (lit != sr.headers.end() && !lit->second.empty()) {
-                is_redirect = true;
-                redir_loc = lit->second;
-                return false; // Abort redirect body immediately
-            }
+        if (!st.cors_ok(sr.headers)) {
+            sr.error = "CORS blocked: Access-Control-Allow-Origin check failed";
+            return false;
+        }
+        if (is_redirect_status(status) && st.follow) {
+            if (auto lit = sr.headers.find("location"); lit != sr.headers.end()) location = lit->second;
+            if (!location.empty()) return false; // Abort redirect body immediately
         }
         if (auto ct = sr.headers.find("content-type"); ct != sr.headers.end()) sr.content_type = ct->second;
         parse_content_length(fields, sr.content_length);
@@ -6197,7 +5917,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
             }
             if (!sess) break;
 
-            const HttpHeaderList h2hdrs = to_h2_headers(headers, url, meth, xhr, HttpPriority::Normal);
+            const HttpHeaderList h2hdrs = to_h2_headers(headers, st.hop);
 
             sr.status = 0;
             sr.headers.clear();
@@ -6212,9 +5932,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
                 reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
                 cancel, idle_timeout_ms, 0, accept_head, accept_body);
 
-            if (is_redirect) {
-                return follow_stream_redirect(sr.status, redir_loc);
-            }
+            if (!location.empty()) return sr;
             if (h2res.retryable && idempotent && sr.status == 0 && !sr.aborted && h2_try == 0 && !cancel.is_cancelled())
                 continue;
             if (sr.aborted || !sr.error.empty()) return sr;
@@ -6256,7 +5974,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
         if (_pool) _pool->mark_succeeded(origin_key);
     }
 
-    const std::string req = serialize_h1_request(headers, url, meth, req_body);
+    const std::string req = serialize_h1_request(headers, st.hop);
     auto read_some = [&](uint8_t* buf, size_t len, bool* out_cancelled, bool* out_timed_out) -> ssize_t {
         const ssize_t n = sock_read_cancelable(fd, use_tls ? tls.get() : nullptr, buf, len, cancel, idle_timeout_ms,
                                                out_cancelled, out_timed_out);
@@ -6304,7 +6022,7 @@ HttpStreamResult HttpClient::fetch_stream_http(const Url& url, int redirects_lef
     } else {
         close_conn();
     }
-    if (is_redirect) return follow_stream_redirect(sr.status, redir_loc);
+    if (!location.empty()) return sr;
     if (!x.error.empty()) sr.error = std::move(x.error);
     sr.aborted = sr.aborted || x.cancelled;
     return sr;

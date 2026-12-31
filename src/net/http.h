@@ -55,6 +55,28 @@ enum class HttpPriority : uint8_t {
 
 using HttpHeaderList = std::vector<std::pair<std::string, std::string>>;
 
+// Fetch Standard request concepts.
+enum class RequestMode : uint8_t { Navigate, SameOrigin, NoCors, Cors };
+enum class CredentialsMode : uint8_t { Omit, SameOrigin, Include };
+enum class RedirectMode : uint8_t { Follow, Error, Manual };
+enum class RequestDestination : uint8_t { Document, Iframe, Empty, Script, Style, Image, Font, Audio, Video };
+enum class ResponseType : uint8_t { Basic, Cors, Opaque, OpaqueRedirect };
+
+// Origin of `file:` documents: opaque on the wire, but they may load other local files.
+inline constexpr const char* kFileOrigin = "file://";
+
+// Who asks for a resource and how. The defaults describe a request of the browser UI itself (address
+// bar, reload, history); everything a document causes must carry that document's origin.
+struct RequestPolicy {
+    std::string origin;           // "" = browser UI, "null" = opaque, kFileOrigin, else scheme://host[:port]
+    std::string site_for_cookies; // origin that SameSite is judged against; "" = browser UI, "null" = none
+    std::string referrer;         // full URL of the document; trimmed to what each hop may see
+    RequestMode mode = RequestMode::Navigate;
+    CredentialsMode credentials = CredentialsMode::Include;
+    RedirectMode redirect = RedirectMode::Follow;
+    RequestDestination destination = RequestDestination::Document;
+};
+
 struct HttpRequest {
     Url url;
     std::string method = "GET";
@@ -62,6 +84,7 @@ struct HttpRequest {
     std::string body;
     bool xhr = false;
     HttpPriority priority = HttpPriority::Normal;
+    RequestPolicy policy;
 };
 
 struct HttpResponse {
@@ -72,6 +95,8 @@ struct HttpResponse {
     std::vector<uint8_t> body;
     std::string content_type;
     std::string error;
+    ResponseType type = ResponseType::Basic; // set by fetch_for_page()
+    bool redirected = false;                 // set by fetch_for_page()
 
     bool ok() const { return status >= 200 && status < 300 && error.empty(); }
     std::string body_text() const {
@@ -137,6 +162,12 @@ public:
     HttpResponse fetch(std::string_view url_str, int max_redirects = 8, CancelToken cancel = {});
     std::shared_ptr<const HttpResponse> fetch_shared(const Url& url, int max_redirects = 8,
                                                      bool xhr = false, CancelToken cancel = {});
+    // Applies req.policy on every hop: CORS checks and preflight, SameSite, redirect mode. Bodiless GET is cached.
+    std::shared_ptr<const HttpResponse> fetch_shared(const HttpRequest& req, int max_redirects = 8,
+                                                     CancelToken cancel = {});
+    // For fetch() and XMLHttpRequest of scripts: also refuses forbidden methods and headers, and returns only
+    // what the script may see. A non-empty `error` is a network error. Safe to call from any thread.
+    HttpResponse fetch_for_page(const HttpRequest& req, int max_redirects = 20, CancelToken cancel = {});
     std::shared_ptr<const HttpResponse> fetch_shared(std::string_view url_str, int max_redirects = 8,
                                                      CancelToken cancel = {});
     HttpResponse send(const HttpRequest& req, int max_redirects = 8, CancelToken cancel = {});
@@ -155,15 +186,6 @@ public:
                                   CancelToken cancel = {},
                                   int idle_timeout_ms = 10000);
 
-    // Fetch Standard CORS request with automatic OPTIONS preflight + Access-Control-Max-Age caching.
-    HttpResponse send_cors(const HttpRequest& req, std::string_view page_origin,
-                           bool credentials = false, int max_redirects = 8,
-                           CancelToken cancel = {});
-    HttpResponse send_cors(const HttpRequest& req, std::string_view page_origin,
-                           FetchMode mode, FetchCredentials credentials,
-                           int max_redirects = 8, CancelToken cancel = {},
-                           bool enforce_pna = true);
-
     // Parallel batch fetch for subresources (deduplicated + cached + persistent ThreadPool).
     std::unordered_map<std::string, HttpResponse> fetch_batch(const std::vector<Url>& urls,
                                                               int max_concurrency = 8,
@@ -177,6 +199,12 @@ public:
         int max_total_ms = 8000,
         bool xhr = false);
 
+    // The same for requests with a policy; results are in request order, null if not finished in time.
+    std::vector<std::shared_ptr<const HttpResponse>> fetch_batch_shared(const std::vector<HttpRequest>& reqs,
+                                                                        int max_concurrent = 6,
+                                                                        CancelToken cancel = {},
+                                                                        int max_total_ms = 8000);
+
     // Non-blocking background fetch queue (thread-pool on Linux, immediate fallback on krnl).
     uint64_t enqueue_async(const HttpRequest& req, int max_redirects = 8,
                            AsyncCancelGroup group = AsyncCancelGroup::Navigation,
@@ -189,6 +217,10 @@ public:
                          AsyncCancelGroup group = AsyncCancelGroup::Navigation);
     uint64_t fetch_async_shared(const Url& url, int max_redirects = 8, bool xhr = false,
                                 AsyncCancelGroup group = AsyncCancelGroup::Navigation);
+    uint64_t fetch_async_shared(const HttpRequest& req, int max_redirects = 8,
+                                AsyncCancelGroup group = AsyncCancelGroup::Navigation) {
+        return enqueue_async(req, max_redirects, group, true);
+    }
     uint64_t fetch_download_async(const Url& url, int max_redirects = 8);
     size_t poll_completed(std::vector<CompletedFetch>& out);
     bool has_pending_async() const;
@@ -198,7 +230,12 @@ public:
     // Speculative resource hints & zero-latency async completion wakeup callback.
     void prefetch_dns(const std::string& host);
     void preconnect(const std::string& url);
-    void prefetch(const std::string& url);
+    void prefetch(HttpRequest req);
+    void prefetch(const std::string& url) {
+        HttpRequest req;
+        req.url = Url::parse(url);
+        prefetch(std::move(req));
+    }
     void set_async_complete_callback(std::function<void()> cb);
 
     // Persistent disk HTTP cache configuration (SHA-256 hashed filenames, conditional revalidation).
@@ -212,17 +249,31 @@ public:
     void set_h3_probe_enabled(bool enabled);
     bool h3_probe_enabled() const;
 
+    // One wire exchange of a request: what is sent for one URL of its redirect chain.
+    struct Hop {
+        Url url;
+        std::string method = "GET";
+        HttpHeaderList headers; // besides the managed ones, Origin included
+        std::string_view body;
+        bool xhr = false;
+        bool stream = false;    // identity coding, so byte offsets and Range match
+        bool credentials = true;
+        bool same_site = true;
+        RequestMode mode = RequestMode::Navigate;
+        RequestDestination destination = RequestDestination::Document;
+        const char* fetch_site = "none"; // Sec-Fetch-Site
+        HttpPriority priority = HttpPriority::Normal;
+    };
     // Request headers as sent over HTTP/1, and their HTTP/2 form.
-    HttpHeaderList build_request_headers(const Url& url, std::string_view method, const HttpHeaderList* extra,
-                                         size_t body_len, bool xhr, bool send_cookies, bool is_same_site, bool stream);
-    static HttpHeaderList to_h2_headers(HttpHeaderList headers, const Url& url, std::string_view method,
-                                        bool xhr, HttpPriority priority);
+    HttpHeaderList build_request_headers(const Hop& hop);
+    static HttpHeaderList to_h2_headers(HttpHeaderList headers, const Hop& hop);
 
-    void set_user_agent(std::string ua) { _user_agent = std::move(ua); }
-    const std::string& user_agent() const { return _user_agent; }
+    void set_user_agent(std::string ua);
+    std::string user_agent() const;
 
     // RFC 6265bis Cookie Jar with domain-suffix index, __Secure-/__Host-, SameSite, and debounced persistence.
-    void store_set_cookie(const Url& url, std::string_view set_cookie_header);
+    // cross_site: the response belongs to a cross-site subresource, which may only set SameSite=None cookies.
+    void store_set_cookie(const Url& url, std::string_view set_cookie_header, bool cross_site = false);
     void set_cookie_from_js(const Url& url, std::string_view set_cookie_str);
     std::string cookie_header_for_js(const Url& url) const;
     std::string build_cookie_header(const Url& url, bool for_js = false,
@@ -239,6 +290,7 @@ public:
 
 private:
     struct ConnPool;
+    struct FetchState;
     enum class AsyncJobKind : uint8_t {
         Normal     = 0,
         Prefetch   = 1,
@@ -254,6 +306,7 @@ private:
         bool shared_only = false;
         AsyncJobKind kind = AsyncJobKind::Normal;
         std::string cache_key;
+        Hop hop; // Revalidate only
     };
     struct CacheEntry {
         std::shared_ptr<const HttpResponse> response;
@@ -302,65 +355,44 @@ private:
     };
 
     CancelToken effective_cancel(const CancelToken& per_call) const;
-    void store_set_cookie_impl(const Url& url, std::string_view set_cookie_header, bool from_js);
+    void store_set_cookie_impl(const Url& url, std::string_view set_cookie_header, bool from_js, bool cross_site);
     size_t adjust_cookie_count_locked(const std::string& domain, ptrdiff_t delta);
     void evict_cookies_locked(const std::string& site, size_t keep);
     void enforce_cookie_limits_locked(const std::string& domain, size_t site_count);
     void cache_put_locked(const std::string& key, CacheEntry entry);
-    std::vector<std::pair<std::string, std::string>> capture_vary_headers(const Url& url, bool xhr,
-                                                                          const HttpResponse& resp);
-    bool cache_entry_matches_vary(const Url& url, bool xhr, const CacheEntry& entry);
+    HttpHeaderList capture_vary_headers(const Hop& hop, const HttpResponse& resp);
+    bool cache_entry_matches_vary(const Hop& hop, const CacheEntry& entry);
+    std::string hop_cache_key(const Hop& hop, bool xhr);
+    enum class CacheHit : uint8_t { Miss, Fresh, Revalidate };
+    CacheHit lookup_cache(const Hop& hop, std::string& cache_dir, CacheEntry& out);
     bool load_disk_cache(const std::string& cache_dir, const std::string& key, CacheEntry& out) const;
     void save_disk_cache(const std::string& cache_dir, const std::string& key, const CacheEntry& entry);
-    void cache_store_response(const Url& url, bool xhr, const std::string& key,
+    void cache_store_response(const Hop& hop, const std::string& key,
                               const std::string& cdir, std::shared_ptr<const HttpResponse> resp);
     void record_alt_svc(const Url& url, std::string_view alt_svc_hdr);
 
-    HttpResponse fetch_uncached(const Url& url, int max_redirects, bool xhr,
-                                std::string_view method = "GET",
-                                const std::vector<std::pair<std::string, std::string>>* extra_headers = nullptr,
-                                std::string_view req_body = {},
-                                bool send_cookies = true,
-                                bool is_same_site = true,
-                                const CancelToken& cancel = {},
-                                HttpPriority priority = HttpPriority::Normal);
-    HttpResponse follow_redirect(const Url& from_url, int status, std::string_view location,
-                                 int redirects_left, bool xhr, std::string_view method,
-                                 const std::vector<std::pair<std::string, std::string>>* extra_headers,
-                                 std::string_view req_body,
-                                 bool send_cookies,
-                                 bool is_same_site,
-                                 const CancelToken& cancel,
-                                 HttpPriority priority = HttpPriority::Normal);
-    bool absorb_response_headers(const Url& url, const HttpHeaderList& fields, bool store_cookies,
+    std::shared_ptr<const HttpResponse> run_request(FetchState& st, const CancelToken& cancel);
+    bool preflight(const FetchState& st, const CancelToken& cancel);
+    std::shared_ptr<const HttpResponse> fetch_hop_shared(const Hop& hop, const CancelToken& cancel, bool reload, bool* reused);
+    HttpResponse exchange(const Hop& hop, const CancelToken& cancel);
+    bool absorb_response_headers(const Hop& hop, const HttpHeaderList& fields,
                                  std::unordered_map<std::string, std::string>& headers,
                                  std::vector<std::string>* set_cookies);
-    HttpResponse finish_response(const Url& url, int status, const HttpHeaderList& fields,
-                                 std::vector<uint8_t> body, bool store_cookies, std::string error);
-    HttpResponse finish_h2_response(const Url& url, std::string_view method, H2ExchangeResult& x, bool store_cookies);
+    HttpResponse finish_response(const Hop& hop, int status, const HttpHeaderList& fields,
+                                 std::vector<uint8_t> body, std::string error);
+    HttpResponse finish_h2_response(const Hop& hop, H2ExchangeResult& x);
     HttpResponse fetch_file(const Url& url);
     HttpResponse fetch_data(const Url& url);
     HttpResponse fetch_about(const Url& url);
-    HttpResponse fetch_http(const Url& url, int redirects_left, bool xhr,
-                            std::string_view method,
-                            const std::vector<std::pair<std::string, std::string>>* extra_headers,
-                            std::string_view req_body,
-                            bool send_cookies,
-                            bool is_same_site,
-                            const CancelToken& cancel,
-                            HttpPriority priority = HttpPriority::Normal);
-    HttpStreamResult fetch_stream_http(const Url& url, int redirects_left, bool xhr,
-                                       std::string_view method,
-                                       const std::vector<std::pair<std::string, std::string>>* extra_headers,
-                                       std::string_view req_body,
-                                       const HttpHeadersCallback& on_headers,
-                                       const HttpChunkCallback& on_chunk,
-                                       const CancelToken& cancel,
-                                       int idle_timeout_ms);
+    HttpResponse fetch_http(const Hop& hop, const CancelToken& cancel);
+    // Sets `location` instead of calling back when the response is a redirect to follow.
+    HttpStreamResult fetch_stream_http(const FetchState& st, const HttpHeadersCallback& on_headers,
+                                       const HttpChunkCallback& on_chunk, const CancelToken& cancel,
+                                       int idle_timeout_ms, std::string& location);
 
 #ifndef BRWSR_KRNL
     void ensure_disk_index_locked(const std::string& cache_dir) const;
-    void trigger_swr_revalidate(const Url& url, bool xhr, const std::string& key);
+    void trigger_swr_revalidate(const Hop& hop, const std::string& key);
     void do_preconnect(const Url& url, const CancelToken& cancel);
     void ensure_async_workers_locked();
     void async_worker_loop();
@@ -392,6 +424,7 @@ private:
     mutable std::mutex _cookie_mu;
     mutable std::mutex _cors_mu;
     mutable std::mutex _cancel_mu;
+    mutable std::mutex _ua_mu;
     mutable std::mutex _async_mu;
     mutable std::mutex _inflight_mu;
     std::unordered_map<std::string, std::shared_ptr<InflightFetch>> _inflight_fetches;

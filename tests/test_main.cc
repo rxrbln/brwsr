@@ -69,6 +69,18 @@ extern int g_gfx_pass, g_gfx_fail;
 
 namespace {
 
+// Request of a script on a page of `origin`
+brwsr::HttpRequest cors_request(brwsr::HttpRequest req, const std::string& origin,
+                                brwsr::RequestMode mode = brwsr::RequestMode::Cors,
+                                brwsr::CredentialsMode credentials = brwsr::CredentialsMode::SameOrigin) {
+    req.xhr = true;
+    req.policy.origin = req.policy.site_for_cookies = origin;
+    req.policy.mode = mode;
+    req.policy.credentials = credentials;
+    req.policy.destination = brwsr::RequestDestination::Empty;
+    return req;
+}
+
 int g_pass = 0, g_fail = 0;
 
 #define CHECK(cond) do { \
@@ -3746,12 +3758,12 @@ void test_agent4_net_security_quic() {
                                        "Connection: close\r\n\r\n" + body;
                             }
                         } else if (req.find("OPTIONS /cors-api ") == 0) {
-                            if (req.find("Origin: https://app.example.com") != std::string::npos &&
+                            if (req.find("Origin: https://app.localhost") != std::string::npos &&
                                 req.find("Access-Control-Request-Method: PUT") != std::string::npos &&
                                 req.find("Access-Control-Request-Headers: x-api-key") != std::string::npos) {
                                 saw_options_preflight.store(true);
                                 resp = "HTTP/1.1 204 No Content\r\n"
-                                       "Access-Control-Allow-Origin: https://app.example.com\r\n"
+                                       "Access-Control-Allow-Origin: https://app.localhost\r\n"
                                        "Access-Control-Allow-Methods: GET, PUT\r\n"
                                        "Access-Control-Allow-Headers: X-Api-Key\r\n"
                                        "Connection: close\r\n\r\n";
@@ -3759,12 +3771,12 @@ void test_agent4_net_security_quic() {
                                 resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                             }
                         } else if (req.find("PUT /cors-api ") == 0) {
-                            if (req.find("Origin: https://app.example.com") != std::string::npos) {
+                            if (req.find("Origin: https://app.localhost") != std::string::npos) {
                                 saw_put_after_preflight.store(true);
                             }
                             const std::string body = "{\"ok\":true}";
                             resp = "HTTP/1.1 200 OK\r\n"
-                                   "Access-Control-Allow-Origin: https://app.example.com\r\n"
+                                   "Access-Control-Allow-Origin: https://app.localhost\r\n"
                                    "Content-Type: application/json\r\n"
                                    "Content-Length: " + std::to_string(body.size()) + "\r\n"
                                    "Connection: close\r\n\r\n" + body;
@@ -3835,14 +3847,14 @@ void test_agent4_net_security_quic() {
                     req.method = "PUT";
                     req.headers.emplace_back("X-Api-Key", "secret-token");
                     req.body = "payload";
-                    auto r_ok = c4.send_cors(req, "https://app.example.com", false);
+                    auto r_ok = c4.fetch_for_page(cors_request(req, "https://app.localhost"));
                     CHECK(saw_options_preflight.load() && saw_put_after_preflight.load());
                     CHECK(r_ok.ok() && r_ok.body_text() == "{\"ok\":true}");
 
                     brwsr::HttpRequest req_blocked;
                     req_blocked.url = brwsr::Url::parse(base + "/no-cors");
                     req_blocked.method = "GET";
-                    auto r_blk = c4.send_cors(req_blocked, "https://app.example.com", false);
+                    auto r_blk = c4.fetch_for_page(cors_request(req_blocked, "https://app.localhost"));
                     CHECK(!r_blk.ok() && !r_blk.error.empty());
                 }
 
@@ -8696,7 +8708,7 @@ void test_phase1_net_cors_csp_tls_security() {
 
             const std::string base = "http://127.0.0.1:" + std::to_string(port);
 
-            // 3a. HttpClient::send_cors with FetchMode, FetchCredentials, forbidden header stripping, SameSite & PNA
+            // 3a. HttpClient::fetch_for_page with RequestMode, CredentialsMode, forbidden header stripping, SameSite & PNA
             {
                 HttpClient hc;
                 hc.store_set_cookie(Url::parse(base + "/"), "ss_strict=1; Path=/; SameSite=Strict");
@@ -8704,7 +8716,7 @@ void test_phase1_net_cors_csp_tls_security() {
                 // Public origin -> loopback is blocked by PNA (server never touched!)
                 HttpRequest pna_req;
                 pna_req.url = Url::parse(base + "/secret");
-                auto pna_res = hc.send_cors(pna_req, "https://public.example", FetchMode::Cors, FetchCredentials::SameOrigin);
+                auto pna_res = hc.fetch_for_page(cors_request(pna_req, "https://public.example", RequestMode::Cors, CredentialsMode::SameOrigin));
                 CHECK(!pna_res.ok() && pna_res.error.find("Private Network") != std::string::npos);
                 CHECK(secret_hits.load() == 0);
 
@@ -8716,7 +8728,7 @@ void test_phase1_net_cors_csp_tls_security() {
                 ok_req.headers.emplace_back("Referer", "https://evil.example/");
                 ok_req.headers.emplace_back("Sec-Evil", "1");
                 ok_req.headers.emplace_back("X-Custom", "ok");
-                auto r_ok = hc.send_cors(ok_req, other_lo, FetchMode::Cors, FetchCredentials::SameOrigin);
+                auto r_ok = hc.fetch_for_page(cors_request(ok_req, other_lo, RequestMode::Cors, CredentialsMode::SameOrigin));
                 CHECK(r_ok.ok() && r_ok.body_text() == "cors-ok");
                 CHECK(!saw_forged_cookie.load() && !saw_forged_referer.load() && !saw_forged_sec.load());
                 CHECK(saw_x_custom.load());
@@ -8724,23 +8736,23 @@ void test_phase1_net_cors_csp_tls_security() {
                 // Cross-origin without ACAO blocked
                 HttpRequest deny_req;
                 deny_req.url = Url::parse(base + "/cors-deny");
-                auto r_deny = hc.send_cors(deny_req, other_lo, FetchMode::Cors, FetchCredentials::SameOrigin);
+                auto r_deny = hc.fetch_for_page(cors_request(deny_req, other_lo, RequestMode::Cors, CredentialsMode::SameOrigin));
                 CHECK(!r_deny.ok() && !r_deny.error.empty());
 
-                // FetchMode::SameOrigin rejects cross-origin
-                auto r_so = hc.send_cors(ok_req, other_lo, FetchMode::SameOrigin, FetchCredentials::SameOrigin);
+                // RequestMode::SameOrigin rejects cross-origin
+                auto r_so = hc.fetch_for_page(cors_request(ok_req, other_lo, RequestMode::SameOrigin, CredentialsMode::SameOrigin));
                 CHECK(!r_so.ok());
 
-                // FetchMode::NoCors returns opaque response (status=0, empty body)
+                // RequestMode::NoCors returns opaque response (status=0, empty body)
                 HttpRequest nocors_req;
                 nocors_req.url = Url::parse(base + "/cors-deny");
-                auto r_nc = hc.send_cors(nocors_req, other_lo, FetchMode::NoCors, FetchCredentials::Omit);
+                auto r_nc = hc.fetch_for_page(cors_request(nocors_req, other_lo, RequestMode::NoCors, CredentialsMode::Omit));
                 CHECK(r_nc.error.empty() && r_nc.status == 0 && r_nc.body.empty());
 
                 // Cross-site (localhost -> 127.0.0.1) with Include still enforces SameSite=Strict (not sent!)
                 HttpRequest ss_req;
                 ss_req.url = Url::parse(base + "/cors-ok");
-                (void)hc.send_cors(ss_req, "http://localhost:9999", FetchMode::Cors, FetchCredentials::Include);
+                (void)hc.fetch_for_page(cors_request(ss_req, "http://localhost:9999", RequestMode::Cors, CredentialsMode::Include));
                 CHECK(!saw_samesite_strict.load());
             }
 
@@ -9070,7 +9082,10 @@ void test_phase1_net_cors_csp_tls_security() {
             {"Transfer-Encoding", "chunked"},
             {"X-Good", "allowed-value"},
         };
-        const auto h2h = HttpClient::to_h2_headers(raw_hdrs, Url::parse("https://example.com/ok"), "GET", true, HttpPriority::Normal);
+        HttpClient::Hop hop;
+        hop.url = Url::parse("https://example.com/ok");
+        hop.xhr = true;
+        const auto h2h = HttpClient::to_h2_headers(raw_hdrs, hop);
         int pseudo_path_cnt = 0;
         bool saw_good = false, saw_bad = false;
         for (const auto& kv : h2h) {

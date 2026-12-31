@@ -614,39 +614,6 @@ bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view direc
 // Fetch Standard Forbidden Headers & Private Network Access (PNA / SSRF)
 // ---------------------------------------------------------------------------
 
-bool is_fetch_forbidden_header(std::string_view name) {
-    const std::string l = ascii_lower(trim_view(name));
-    if (l.empty()) return true;
-    if (ascii_istarts_with(l, "proxy-") || ascii_istarts_with(l, "sec-")) return true;
-    static constexpr std::string_view kForbidden[] = {
-        "accept-charset",
-        "accept-encoding",
-        "access-control-request-headers",
-        "access-control-request-method",
-        "connection",
-        "content-length",
-        "cookie",
-        "cookie2",
-        "date",
-        "dnt",
-        "expect",
-        "host",
-        "keep-alive",
-        "origin",
-        "referer",
-        "set-cookie",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "via",
-    };
-    for (std::string_view f : kForbidden) {
-        if (l == f) return true;
-    }
-    return false;
-}
-
 namespace {
 
 bool parse_ipv4_octets(std::string_view s, uint8_t out[4]) {
@@ -867,50 +834,112 @@ bool cors_is_simple_method(std::string_view method) {
 }
 
 bool cors_is_simple_header(std::string_view name, std::string_view value) {
-    std::string lname = ascii_lower(trim_view(name));
-    if (lname == "accept" || lname == "accept-language" || lname == "content-language") {
-        if (value.size() > 128) return false;
-        for (char c : value) {
-            unsigned char u = static_cast<unsigned char>(c);
-            if ((u < 0x20 && c != '\t') || u == 0x7F) return false;
-        }
-        return true;
+    const std::string lname = ascii_lower(trim_view(name));
+    value = trim_view(value);
+    if (value.size() > 128) return false;
+    auto unsafe = [](char c) { // CORS-unsafe request-header byte
+        const unsigned char u = static_cast<unsigned char>(c);
+        return (u < 0x20 && c != '\t') || u == 0x7F || std::string_view("\"():<>?@[\\]{}").find(c) != std::string_view::npos;
+    };
+    if (lname == "accept") return std::none_of(value.begin(), value.end(), unsafe);
+    if (lname == "accept-language" || lname == "content-language") {
+        return std::all_of(value.begin(), value.end(), [](char c) {
+            return is_ascii_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   std::string_view(" *,-.;=").find(c) != std::string_view::npos;
+        });
     }
     if (lname == "content-type") {
-        size_t semi = value.find(';');
-        std::string_view mime = trim_view(semi == std::string_view::npos ? value : value.substr(0, semi));
-        return ascii_ieq(mime, "application/x-www-form-urlencoded") ||
-               ascii_ieq(mime, "multipart/form-data") ||
-               ascii_ieq(mime, "text/plain");
+        const std::string_view mime = trim_view(value.substr(0, value.find(';')));
+        return std::none_of(value.begin(), value.end(), unsafe) &&
+               (ascii_ieq(mime, "application/x-www-form-urlencoded") || ascii_ieq(mime, "multipart/form-data") ||
+                ascii_ieq(mime, "text/plain"));
+    }
+    if (lname == "range") { // only "bytes=first-[last]"
+        if (!ascii_istarts_with(value, "bytes=")) return false;
+        const std::string_view spec = value.substr(6);
+        const size_t dash = spec.find('-');
+        const auto digits = [](std::string_view s) { return std::all_of(s.begin(), s.end(), is_ascii_digit); };
+        return dash != std::string_view::npos && dash > 0 && digits(spec.substr(0, dash)) && digits(spec.substr(dash + 1));
     }
     return false;
 }
 
+std::vector<std::string> cors_unsafe_header_names(const std::vector<std::pair<std::string, std::string>>& headers) {
+    std::vector<std::string> names, simple;
+    size_t simple_bytes = 0;
+    for (const auto& kv : headers) {
+        const bool ok = cors_is_simple_header(kv.first, kv.second);
+        if (ok) simple_bytes += kv.second.size();
+        (ok ? simple : names).push_back(ascii_lower(trim_view(kv.first)));
+    }
+    if (simple_bytes > 1024) names.insert(names.end(), simple.begin(), simple.end());
+    std::sort(names.begin(), names.end());
+    names.erase(std::unique(names.begin(), names.end()), names.end());
+    return names;
+}
+
+bool is_forbidden_method(std::string_view method) {
+    return ascii_ieq(method, "CONNECT") || ascii_ieq(method, "TRACE") || ascii_ieq(method, "TRACK");
+}
+
+bool is_fetch_forbidden_header(std::string_view name, std::string_view value) {
+    static constexpr std::string_view kForbidden[] = {
+        "accept-charset", "accept-encoding", "access-control-request-headers", "access-control-request-method",
+        "access-control-request-private-network", "connection", "content-length", "cookie", "cookie2", "date", "dnt",
+        "expect", "host", "keep-alive", "origin", "referer", "set-cookie", "te", "trailer", "transfer-encoding",
+        "upgrade", "via"};
+    const std::string lname = ascii_lower(trim_view(name));
+    if (lname.empty()) return true;
+    if (std::find(std::begin(kForbidden), std::end(kForbidden), lname) != std::end(kForbidden)) return true;
+    if (ascii_istarts_with(lname, "proxy-") || ascii_istarts_with(lname, "sec-")) return true;
+    if (lname == "x-http-method" || lname == "x-http-method-override" || lname == "x-method-override") {
+        while (!value.empty()) {
+            const size_t comma = value.find(',');
+            if (is_forbidden_method(trim_view(value.substr(0, comma)))) return true;
+            value = comma == std::string_view::npos ? std::string_view{} : value.substr(comma + 1);
+        }
+    }
+    return false;
+}
+
+void cors_filter_headers(std::unordered_map<std::string, std::string>& headers, bool credentials) {
+    static constexpr std::string_view kSafe[] = {"cache-control", "content-language", "content-length", "content-type",
+                                                 "expires", "last-modified", "pragma"};
+    auto it = headers.find("access-control-expose-headers");
+    const std::string exposed = it != headers.end() ? it->second : std::string();
+    for (it = headers.begin(); it != headers.end();) {
+        const bool keep = std::find(std::begin(kSafe), std::end(kSafe), it->first) != std::end(kSafe) ||
+                          header_list_contains(exposed, it->first, true, !credentials);
+        if (keep) ++it;
+        else it = headers.erase(it);
+    }
+}
+
 bool cors_is_simple_request(std::string_view method,
                             const std::vector<std::pair<std::string, std::string>>& headers) {
-    if (!cors_is_simple_method(method)) return false;
-    for (const auto& kv : headers) {
-        if (!cors_is_simple_header(kv.first, kv.second)) return false;
-    }
-    return true;
+    return cors_is_simple_method(method) && cors_unsafe_header_names(headers).empty();
 }
 
 bool cors_check_response(const HttpResponse& res, std::string_view origin, bool credentials) {
-    if (!res.error.empty() || res.status <= 0) return false;
-    auto it = res.headers.find("access-control-allow-origin");
-    if (it == res.headers.end()) return false;
+    return res.error.empty() && res.status > 0 && cors_check_headers(res.headers, origin, credentials);
+}
+
+bool cors_check_headers(const std::unordered_map<std::string, std::string>& headers, std::string_view origin,
+                        bool credentials) {
+    auto it = headers.find("access-control-allow-origin");
+    if (it == headers.end()) return false;
     std::string_view acao = trim_view(it->second);
     if (acao.empty()) return false;
 
     if (credentials) {
         // Fetch §4.9: wildcard '*' is forbidden when credentials mode is 'include'
         if (acao == "*") return false;
-        if (!ascii_ieq(acao, trim_view(origin))) return false;
-        auto cit = res.headers.find("access-control-allow-credentials");
-        if (cit == res.headers.end() || trim_view(cit->second) != "true") return false;
+        if (acao != trim_view(origin)) return false;
+        auto cit = headers.find("access-control-allow-credentials");
+        if (cit == headers.end() || trim_view(cit->second) != "true") return false;
         return true;
     }
-    return acao == "*" || ascii_ieq(acao, trim_view(origin));
+    return acao == "*" || acao == trim_view(origin);
 }
 
 bool cors_check_preflight(const HttpResponse& preflight_res,

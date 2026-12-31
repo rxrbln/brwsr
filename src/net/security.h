@@ -111,26 +111,11 @@ private:
 // Fetch Standard CORS, Forbidden Headers & Private Network Access (PNA / SSRF)
 // ---------------------------------------------------------------------------
 
-enum class FetchMode : uint8_t {
-    Cors = 0,
-    NoCors = 1,
-    SameOrigin = 2,
-};
-
-enum class FetchCredentials : uint8_t {
-    Omit = 0,
-    SameOrigin = 1,
-    Include = 2,
-};
-
 enum class IpAddressSpace : uint8_t {
     Local = 0,   // loopback (127.0.0.0/8, ::1, 0.0.0.0, ::, localhost, *.localhost)
     Private = 1, // RFC1918, link-local (169.254.0.0/16, fe80::/10), ULA (fc00::/7), CGNAT
     Public = 2,  // routable public IP or non-local hostname
 };
-
-// Fetch Standard §2.2.2 forbidden request-header names (Cookie, Host, Origin, Referer, Proxy-*, Sec-*, etc.).
-bool is_fetch_forbidden_header(std::string_view name);
 
 // Classify a host (IPv4, IPv6, IPv4-mapped IPv6, or hostname) into Local / Private / Public space.
 IpAddressSpace classify_host_address_space(std::string_view host);
@@ -143,6 +128,19 @@ bool cors_is_simple_method(std::string_view method);
 bool cors_is_simple_header(std::string_view name, std::string_view value);
 bool cors_is_simple_request(std::string_view method,
                             const std::vector<std::pair<std::string, std::string>>& headers);
+
+// Sorted lower-case names of the headers that need a preflight.
+std::vector<std::string> cors_unsafe_header_names(const std::vector<std::pair<std::string, std::string>>& headers);
+
+// What scripts may not send at all (Fetch Standard: forbidden method, forbidden request-header).
+bool is_forbidden_method(std::string_view method);
+bool is_fetch_forbidden_header(std::string_view name, std::string_view value = {});
+
+// Drops the response headers that a cross-origin script may not read.
+void cors_filter_headers(std::unordered_map<std::string, std::string>& headers, bool credentials);
+
+bool cors_check_headers(const std::unordered_map<std::string, std::string>& headers, std::string_view origin,
+                        bool credentials);
 
 // Verify Access-Control-Allow-Origin (+ Access-Control-Allow-Credentials when credentials==true).
 bool cors_check_response(const HttpResponse& res, std::string_view origin, bool credentials = false);

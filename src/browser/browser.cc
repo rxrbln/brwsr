@@ -1028,16 +1028,19 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         hreq.method = req.method;
         hreq.headers.reserve(req.headers.size());
         for (const auto& kv : req.headers) {
-            std::string_view kname = trim_view(kv.first);
-            if (kname.empty() || is_fetch_forbidden_header(kname)) continue;
-            hreq.headers.emplace_back(std::string(kname), kv.second);
+            if (!trim_view(kv.first).empty()) hreq.headers.push_back(kv);
         }
         hreq.body = req.body;
         hreq.xhr = true;
-        // A frame of another site is third-party: its requests carry no cookies until they can tell SameSite=None
-        const bool first_party = req.client_document == 0 || client.origin() == _current_url.origin() || urls_same_site(_current_url, client);
-        HttpResponse res = _http.send_cors(hreq, client.origin(), FetchMode::Cors,
-                                           first_party ? FetchCredentials::SameOrigin : FetchCredentials::Omit, 6, {}, true);
+        hreq.policy.origin = client.scheme == "file" ? kFileOrigin : client.origin();
+        // The cookies of a frame are first-party only while it belongs to the site of the page
+        const std::string page_origin = _current_url.scheme == "file" ? kFileOrigin : _current_url.origin();
+        hreq.policy.site_for_cookies = hreq.policy.origin == page_origin || urls_same_site(_current_url, client) ? page_origin : "null";
+        hreq.policy.referrer = client.valid ? client.str() : std::string();
+        hreq.policy.mode = RequestMode::Cors;
+        hreq.policy.credentials = CredentialsMode::SameOrigin;
+        hreq.policy.destination = RequestDestination::Empty;
+        HttpResponse res = _http.fetch_for_page(hreq);
         if (std::getenv("BRWSR_TRACE")) {
             auto ceit = res.headers.find("content-encoding");
             std::string ce = (ceit != res.headers.end()) ? ceit->second : "";

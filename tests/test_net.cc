@@ -71,6 +71,10 @@ public:
         return "http://" + std::string(host) + ":" + std::to_string(_port) + path;
     }
     int connections() const { return _accepted; }
+    std::string last(const std::string& prefix = {}) {
+        const auto all = requests(prefix);
+        return all.empty() ? std::string() : all.back();
+    }
     // Requests seen so far whose first line starts with `prefix`
     std::vector<std::string> requests(const std::string& prefix = {}) {
         std::lock_guard<std::mutex> lk(_mu);
@@ -750,8 +754,13 @@ void test_request_headers() {
     CHECK(!has(got, "X-Requested-With"));
 
     // HTTP/2 uses the same validated list, in lower case and without connection-level fields
-    const auto h2 = HttpClient::to_h2_headers(c.build_request_headers(req.url, "POST", &req.headers, 3, true, true, true, false),
-                                              req.url, "POST", true, HttpPriority::Normal);
+    HttpClient::Hop hop;
+    hop.url = req.url;
+    hop.method = "POST";
+    hop.headers = req.headers;
+    hop.body = "abc";
+    hop.xhr = true;
+    const auto h2 = HttpClient::to_h2_headers(c.build_request_headers(hop), hop);
     size_t good = 0;
     for (const auto& kv : h2) {
         CHECK(kv.first == "x-good" || (kv.first != "injected" && kv.first != "x-bad" && kv.first != "bad name" &&
@@ -760,6 +769,333 @@ void test_request_headers() {
         if (kv.first == "x-good" || (kv.first == "accept" && kv.second == "x/y") || kv.first == ":authority") ++good;
     }
     CHECK(good == 3 && h2[0].first == ":method" && h2[0].second == "POST");
+}
+
+std::string header_of(const std::string& raw, const std::string& name) {
+    const size_t p = raw.find("\r\n" + name + ": ");
+    if (p == std::string::npos) return "(none)";
+    const size_t v = p + name.size() + 4;
+    return raw.substr(v, raw.find("\r\n", v) - v);
+}
+
+// Test site: /open allows every origin, /mine allows the requesting origin with credentials, /none allows nobody
+std::string cors_site(const std::string& req) {
+    const size_t sp = req.find(' ');
+    const std::string path = req.substr(sp + 1, req.find(' ', sp + 1) - sp - 1);
+    const std::string origin = header_of(req, "Origin");
+    const std::string mine = "Access-Control-Allow-Origin: " + origin + "\r\nAccess-Control-Allow-Credentials: true\r\n";
+    const std::string open = "Access-Control-Allow-Origin: *\r\n";
+    if (req.compare(0, 8, "OPTIONS ") == 0) {
+        if (path == "/none" || path == "/noPreflight") return http_ok("", path == "/none" ? "" : open);
+        return http_ok("", (path == "/open" ? open : mine) + "Access-Control-Allow-Methods: PUT, DELETE\r\n"
+                           "Access-Control-Allow-Headers: x-a, content-type, authorization\r\nAccess-Control-Max-Age: 600\r\n");
+    }
+    if (path.compare(0, 6, "/to?a=") == 0) // redirect that allows every origin
+        return "HTTP/1.1 302 Found\r\nLocation: " + path.substr(6) + "\r\n" + mine + "Content-Length: 0\r\n\r\n";
+    if (path.compare(0, 6, "/to?n=") == 0) // redirect without CORS headers
+        return "HTTP/1.1 302 Found\r\nLocation: " + path.substr(6) + "\r\nContent-Length: 0\r\n\r\n";
+    const std::string extra = "X-Secret: s\r\nX-Shown: 1\r\nAccess-Control-Expose-Headers: X-Shown\r\n"
+                              "Set-Cookie: seen=1\r\nCache-Control: max-age=600\r\n";
+    if (path == "/open") return http_ok("open", open + extra);
+    if (path == "/mine" || path == "/noPreflight") return http_ok("mine", mine + extra);
+    if (path == "/onDemand") // CORS headers only if asked, and no Vary
+        return http_ok("dyn", (origin == "(none)" ? "" : "Access-Control-Allow-Origin: " + origin + "\r\n") + extra);
+    if (path == "/noCred") return http_ok("x", "Access-Control-Allow-Origin: " + origin + "\r\n");
+    if (path == "/fixed") return http_ok("fixed", "Access-Control-Allow-Origin: http://other.localhost\r\n");
+    return http_ok("none", extra);
+}
+
+HttpRequest script_request(const std::string& page, const std::string& url, RequestMode mode = RequestMode::Cors,
+                           CredentialsMode cred = CredentialsMode::SameOrigin) {
+    HttpRequest req;
+    req.url = Url::parse(url);
+    req.xhr = true;
+    req.policy.origin = req.policy.site_for_cookies = Url::parse(page).origin();
+    req.policy.referrer = page;
+    req.policy.mode = mode;
+    req.policy.credentials = cred;
+    req.policy.destination = RequestDestination::Empty;
+    return req;
+}
+
+void test_cors() {
+    TestServer a(cors_site), b(cors_site);
+    const std::string page = a.url("/page?q=1#f"), origin = Url::parse(page).origin();
+    HttpClient c;
+    // Cookies do not depend on the port, so 127.0.0.1 is one site with two origins and localhost is another site
+    c.store_set_cookie(Url::parse(b.url("/")), "id=1; Path=/; SameSite=Strict");
+    auto get = [&](const std::string& url, RequestMode m = RequestMode::Cors, CredentialsMode cr = CredentialsMode::SameOrigin) {
+        return c.fetch_for_page(script_request(page, url, m, cr));
+    };
+
+    // Same origin: everything visible except Set-Cookie
+    HttpResponse r = get(a.url("/none"));
+    CHECK(r.ok() && r.type == ResponseType::Basic && r.body_text() == "none" && r.headers.count("x-secret"));
+    CHECK(r.set_cookies.empty() && !r.headers.count("set-cookie"));
+    CHECK(header_of(a.last("GET /none"), "Origin") == "(none)");
+    CHECK(header_of(a.last("GET /none"), "Cookie") == "id=1");
+    CHECK(header_of(a.last("GET /none"), "Referer") == a.url("/page?q=1"));
+
+    // Simple cross-origin requests
+    r = get(b.url("/open"));
+    CHECK(r.ok() && r.type == ResponseType::Cors && r.body_text() == "open");
+    CHECK(r.headers.count("x-shown") && !r.headers.count("x-secret") && r.headers.count("cache-control"));
+    CHECK(header_of(b.last("GET /open"), "Origin") == origin);
+    CHECK(header_of(b.last("GET /open"), "Cookie") == "(none)");
+    CHECK(header_of(b.last("GET /open"), "Referer") == origin + "/");
+    r = get(b.url("/none"));
+    CHECK(!r.error.empty() && r.status == 0 && r.body.empty() && r.headers.empty());
+    CHECK(!get(b.url("/fixed")).error.empty());
+    CHECK(b.requests("OPTIONS ").empty());
+
+    // Credentials: need an explicit origin and Allow-Credentials
+    r = get(b.url("/mine"), RequestMode::Cors, CredentialsMode::Include);
+    CHECK(r.ok() && header_of(b.last("GET /mine"), "Cookie") == "id=1; seen=1");
+    CHECK(!get(b.url("/open"), RequestMode::Cors, CredentialsMode::Include).error.empty());
+    CHECK(!get(b.url("/noCred"), RequestMode::Cors, CredentialsMode::Include).error.empty() && get(b.url("/noCred")).ok());
+    get(a.url("/mine"), RequestMode::Cors, CredentialsMode::Omit);
+    CHECK(header_of(a.last("GET /mine"), "Cookie") == "(none)");
+
+    // no-cors: allowed, but nothing may be read; same-origin mode refuses other origins without a request
+    r = get(b.url("/none"), RequestMode::NoCors, CredentialsMode::Include);
+    CHECK(r.error.empty() && r.type == ResponseType::Opaque && r.status == 0 && r.body.empty() && r.headers.empty());
+    CHECK(!r.final_url.valid);
+    size_t before = b.requests().size();
+    CHECK(!get(b.url("/open"), RequestMode::SameOrigin).error.empty() && b.requests().size() == before);
+    CHECK(get(a.url("/open"), RequestMode::SameOrigin).ok());
+
+    // Preflight
+    auto put = [&](const std::string& url, HttpHeaderList headers, const char* method = "PUT") {
+        HttpRequest req = script_request(page, url);
+        req.method = method;
+        req.headers = std::move(headers);
+        req.body = "data";
+        return c.fetch_for_page(req);
+    };
+    CHECK(put(b.url("/open"), {{"X-A", "1"}, {"Content-Type", "application/json"}}).ok());
+    CHECK(b.requests("OPTIONS /open").size() == 1 && b.requests("PUT /open").size() == 1);
+    const std::string pre = b.last("OPTIONS /open");
+    CHECK(header_of(pre, "Access-Control-Request-Method") == "PUT" && header_of(pre, "Origin") == origin);
+    CHECK(header_of(pre, "Access-Control-Request-Headers") == "content-type,x-a" && header_of(pre, "Cookie") == "(none)");
+    CHECK(put(b.url("/open"), {{"X-A", "2"}, {"Content-Type", "application/json"}}).ok());
+    CHECK(b.requests("OPTIONS /open").size() == 1); // Max-Age
+    CHECK(!put(b.url("/none"), {}).error.empty() && b.requests("PUT /none").empty());
+    CHECK(!put(b.url("/noPreflight"), {}).error.empty() && b.requests("PUT /noPreflight").empty());
+    CHECK(!put(b.url("/open"), {{"X-B", "1"}}).error.empty() && b.requests("PUT /open").size() == 2);
+    CHECK(put(b.url("/open"), {{"Content-Type", "text/plain"}}, "POST").ok() && b.requests("OPTIONS /open").size() == 2);
+    CHECK(put(a.url("/none"), {{"X-B", "1"}}).ok() && a.requests("OPTIONS ").empty());
+
+    // What scripts may not set
+    put(a.url("/hdr"), {{"Cookie", "x=1"}, {"Origin", "http://evil"}, {"Referer", "http://evil/"}, {"Sec-Fetch-Site", "none"},
+                        {"Proxy-A", "1"}, {"X-Ok", "1"}});
+    const std::string hdr = a.last("PUT /hdr");
+    CHECK(!has(hdr, "evil") && !has(hdr, "x=1") && !has(hdr, "Proxy-A") && has(hdr, "X-Ok: 1") &&
+          header_of(hdr, "Origin") == origin && header_of(hdr, "Sec-Fetch-Site") == "same-origin");
+    for (const char* m : {"TRACE", "CONNECT", "track", "BAD METHOD"}) CHECK(!put(a.url("/m"), {}, m).error.empty());
+    CHECK(a.requests("TRACE").empty() && a.requests("CONNECT").empty());
+}
+
+void test_cors_redirects() {
+    TestServer a(cors_site), b(cors_site), d(cors_site);
+    const std::string page = a.url("/page"), origin = Url::parse(page).origin();
+    HttpClient c;
+    auto get = [&](const std::string& url, RequestMode m = RequestMode::Cors, RedirectMode rd = RedirectMode::Follow) {
+        HttpRequest req = script_request(page, url, m);
+        req.policy.redirect = rd;
+        return c.fetch_for_page(req);
+    };
+    // Starts same-origin, ends cross-origin
+    HttpResponse r = get(a.url("/to?n=") + b.url("/open"));
+    CHECK(r.ok() && r.redirected && r.type == ResponseType::Cors && r.final_url.str() == b.url("/open"));
+    CHECK(header_of(b.last("GET /open"), "Origin") == origin);
+    CHECK(!get(a.url("/to?n=") + b.url("/none")).error.empty());
+    CHECK(!get(a.url("/to?n=") + b.url("/open"), RequestMode::SameOrigin).error.empty());
+    // The redirect itself needs CORS headers once it is cross-origin
+    CHECK(!get(b.url("/to?n=") + b.url("/open")).error.empty());
+    CHECK(get(b.url("/to?a=") + b.url("/mine")).ok());
+    // Leaving a foreign origin makes the origin opaque, even on the way back home
+    CHECK(get(b.url("/to?a=") + d.url("/mine")).ok() && header_of(d.last("GET /mine"), "Origin") == "null");
+    CHECK(!get(b.url("/to?a=") + a.url("/none")).error.empty());
+    CHECK(header_of(a.last("GET /none"), "Origin") == "null");
+    r = get(a.url("/to?n=") + b.url("/none"), RequestMode::NoCors);
+    CHECK(r.type == ResponseType::Opaque && r.body.empty() && !r.redirected);
+
+    const std::string hop = a.url("/to?n=") + a.url("/open");
+    CHECK(get(hop).ok() && get(hop).redirected);
+    CHECK(!get(hop, RequestMode::Cors, RedirectMode::Error).error.empty());
+    r = get(hop, RequestMode::Cors, RedirectMode::Manual);
+    CHECK(r.error.empty() && r.type == ResponseType::OpaqueRedirect && r.status == 0 && r.headers.empty());
+    CHECK(!get(b.url("/to?a=http://u:p@127.0.0.1:1/")).error.empty());
+
+    // Authorization does not follow to another origin
+    HttpRequest req = script_request(page, a.url("/to?n=") + b.url("/mine"));
+    req.headers = {{"Authorization", "secret"}};
+    c.fetch_for_page(req);
+    CHECK(header_of(a.last("GET /to"), "Authorization") == "secret");
+    for (const auto& q : b.requests()) CHECK(!has(q, "secret"));
+}
+
+// A response cached for one kind of request must not leak into another
+void test_cors_and_cache() {
+    TestServer a(cors_site), b(cors_site);
+    const std::string page = a.url("/page");
+    HttpClient c;
+    HttpRequest img = script_request(page, b.url("/none"), RequestMode::NoCors, CredentialsMode::Include);
+    img.xhr = false;
+    img.policy.destination = RequestDestination::Image;
+    auto shown = c.fetch_shared(img);
+    CHECK(shown->ok() && shown->body_text() == "none"); // the browser itself sees the bytes
+    CHECK(!c.fetch_for_page(script_request(page, b.url("/none"))).error.empty());
+    auto batch = c.fetch_batch_shared({img, script_request(page, b.url("/none")), script_request(page, b.url("/open")), img});
+    CHECK(batch.size() == 4 && batch[0]->ok() && !batch[1]->ok() && batch[1]->body.empty() && batch[2]->ok() && batch[3]->ok());
+    const size_t opens = b.requests("GET /open").size();
+    CHECK(c.fetch_for_page(script_request(page, b.url("/open"))).ok() && b.requests("GET /open").size() == opens);
+
+    // The image was cached without CORS headers, or with those for another page: ask again, once
+    img.url = Url::parse(b.url("/onDemand"));
+    CHECK(c.fetch_shared(img)->ok());
+    for (const std::string& from : {page, page, std::string("http://other.localhost/")}) {
+        const HttpResponse r = c.fetch_for_page(script_request(from, b.url("/onDemand")));
+        CHECK(r.ok() && r.body_text() == "dyn");
+    }
+    CHECK(b.requests("GET /onDemand").size() == 3);
+
+    HttpRequest st = script_request(page, b.url("/none"));
+    std::string body;
+    auto sink = [&](const uint8_t* p, size_t n) { body.append(reinterpret_cast<const char*>(p), n); return true; };
+    CHECK(!c.fetch_stream(st, {}, sink).ok() && body.empty());
+    st.url = Url::parse(a.url("/to?n=") + b.url("/open"));
+    CHECK(c.fetch_stream(st, {}, sink).ok() && body == "open");
+}
+
+// 16 workers share one client: every request gets its own answer and its own policy
+void test_parallel_requests() {
+    const TestDir dir("net_parallel");
+    auto site = [](const std::string& req) {
+        const size_t sp = req.find(' ');
+        const std::string path = req.substr(sp + 1, req.find(' ', sp + 1) - sp - 1);
+        const std::string origin = header_of(req, "Origin");
+        std::string head = "X-Keep: 1\r\nAccess-Control-Max-Age: 1\r\nAccess-Control-Allow-Headers: x-a\r\n"
+                           "Set-Cookie: c" + path.substr(path.size() - 1) + "=1; Path=/\r\n";
+        if (path.find("deny") == std::string::npos) head += "Access-Control-Allow-Origin: " + origin + "\r\n";
+        if (path.find("cache") != std::string::npos) head += "Cache-Control: max-age=60\r\nVary: Origin\r\n";
+        if (path.compare(0, 4, "/go/") == 0 && req.compare(0, 8, "OPTIONS ") != 0)
+            return "HTTP/1.1 302 Found\r\n" + head + "Location: " + path.substr(3) + "\r\nContent-Length: 0\r\n\r\n";
+        return http_ok(path + " " + origin, head);
+    };
+    TestServer a(site), b(site);
+    HttpClient c;
+    c.set_cache_dir(dir.path);
+    std::atomic<int> wrong{0}, allowed{0}, denied{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 16; ++t) {
+        workers.emplace_back([&, t]() {
+            const std::string page = (t % 2 ? a : b).url("/"), origin = Url::parse(page).origin();
+            const char* kinds[] = {"/cache/", "/deny/", "/plain/", "/go/plain/"};
+            for (int i = 0; i < 24; ++i) {
+                const std::string kind = kinds[i % 4], path = kind + std::to_string(i % 8);
+                HttpRequest req = script_request(page, a.url(path));
+                if (i % 3 == 0) req.headers = {{"X-A", std::to_string(t)}};
+                const HttpResponse r = c.fetch_for_page(req);
+                const bool same = t % 2, ok = same || kind != "/deny/";
+                const std::string want = path.substr(kind == "/go/plain/" ? 3 : 0) + " " + (same ? "(none)" : origin);
+                if (r.ok() != ok || (ok && r.body_text() != want)) {
+                    if (++wrong < 9) std::fprintf(stderr, "  /%s: '%s' '%s' instead of '%s'\n", path.c_str(), r.error.c_str(),
+                                                  r.body_text().c_str(), want.c_str());
+                }
+                ++(ok ? allowed : denied);
+                if (i % 8 == 0) c.set_user_agent("agent " + std::to_string(t));
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    CHECK(wrong == 0 && allowed == 336 && denied == 48);
+    CHECK(c.cookie_count() == 8);
+    const auto seen = a.requests();
+    CHECK(std::all_of(seen.begin(), seen.end(), [](const std::string& q) { return has(q, "User-Agent: "); }));
+}
+
+// Requests in flight are shared by the same page, never between origins
+void test_shared_in_flight() {
+    TestServer srv([](const std::string& req) {
+        ::usleep(150000);
+        return http_ok(header_of(req, "Origin"), "Access-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n");
+    });
+    HttpClient c;
+    const std::string own = srv.url("/"), other = "http://other.localhost/";
+    std::string got[4];
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 4; ++i)
+        workers.emplace_back([&, i]() { got[i] = c.fetch_for_page(script_request(i % 2 ? own : other, srv.url("/slow"))).body_text(); });
+    for (auto& w : workers) w.join();
+    CHECK(got[0] == "http://other.localhost" && got[2] == got[0] && got[1] == "(none)" && got[3] == got[1]);
+    CHECK(srv.requests().size() == 2);
+}
+
+void test_same_site() {
+    TestServer srv(cors_site);
+    auto cookies_sent = [&](const char* host, const std::string& initiator, const char* method, RequestDestination dest) {
+        HttpClient c;
+        const Url base = Url::parse(srv.url("/", host));
+        for (const char* v : {"st=1; Path=/; SameSite=Strict", "lx=1; Path=/; SameSite=Lax"}) c.store_set_cookie(base, v);
+        HttpRequest req;
+        req.url = Url::parse(srv.url("/none", host));
+        req.method = method;
+        if (std::string(method) == "POST") req.body = "x=1";
+        req.policy.origin = req.policy.site_for_cookies = initiator;
+        req.policy.destination = dest;
+        const bool nav = dest == RequestDestination::Document || dest == RequestDestination::Iframe;
+        req.policy.mode = nav ? RequestMode::Navigate : RequestMode::NoCors;
+        c.send(req);
+        const std::string got = srv.last(method);
+        const std::string site = header_of(got, "Sec-Fetch-Site"), mode = header_of(got, "Sec-Fetch-Mode");
+        return header_of(got, "Cookie") + "|" + site + "|" + mode + "|" + header_of(got, "Sec-Fetch-Dest");
+    };
+    const std::string same = Url::parse(srv.url("/")).origin(), sibling = "http://127.0.0.1:1", other = "http://other.localhost";
+    const auto doc = RequestDestination::Document, img = RequestDestination::Image, frame = RequestDestination::Iframe;
+    CHECK(cookies_sent("127.0.0.1", "", "GET", doc) == "st=1; lx=1|none|navigate|document"); // address bar
+    CHECK(cookies_sent("127.0.0.1", same, "GET", img) == "st=1; lx=1|same-origin|no-cors|image");
+    CHECK(cookies_sent("127.0.0.1", sibling, "GET", img) == "st=1; lx=1|same-site|no-cors|image");
+    CHECK(cookies_sent("127.0.0.1", other, "GET", img) == "(none)|cross-site|no-cors|image");
+    CHECK(cookies_sent("127.0.0.1", other, "GET", doc) == "lx=1|cross-site|navigate|document"); // link
+    CHECK(cookies_sent("127.0.0.1", other, "POST", doc) == "(none)|cross-site|navigate|document"); // form
+    CHECK(cookies_sent("127.0.0.1", same, "POST", doc) == "st=1; lx=1|same-origin|navigate|document");
+    CHECK(cookies_sent("127.0.0.1", other, "GET", frame) == "(none)|cross-site|navigate|iframe");
+    CHECK(cookies_sent("127.0.0.1", "null", "GET", doc) == "lx=1|cross-site|navigate|document");
+    const auto posts = srv.requests("POST ");
+    CHECK(posts.size() == 2 && header_of(posts[0], "Origin") == other && header_of(posts[1], "Origin") == same);
+
+    // Decided again for each redirect hop, and a cross-site subresource cannot set SameSite cookies
+    HttpClient c;
+    c.store_set_cookie(Url::parse(srv.url("/", "localhost")), "st=1; Path=/; SameSite=Strict");
+    HttpRequest req;
+    req.url = Url::parse(srv.url("/to?n=" + srv.url("/none", "localhost")));
+    req.policy.origin = req.policy.site_for_cookies = same;
+    req.policy.mode = RequestMode::NoCors;
+    req.policy.destination = img;
+    CHECK(c.send(req).ok());
+    CHECK(header_of(srv.last("GET /none"), "Cookie") == "(none)" && c.cookie_count() == 1);
+
+    // Private Network Access: subresources and frames, not links; a private host is no way to loopback either
+    const size_t before = srv.requests().size();
+    for (const char* from : {"https://site.example", "http://192.168.1.10"}) {
+        HttpRequest pna = script_request(from, srv.url("/open"));
+        CHECK(has(c.fetch_for_page(pna).error, "Private Network"));
+        pna.policy.mode = RequestMode::NoCors;
+        CHECK(!c.fetch_shared(pna)->ok() && !c.fetch_batch_shared(std::vector<HttpRequest>{pna})[0]->ok());
+        pna.policy.mode = RequestMode::Navigate;
+        pna.policy.destination = RequestDestination::Iframe;
+        CHECK(!c.send(pna).ok() && srv.requests().size() == before);
+    }
+    HttpRequest link = script_request("https://site.example", srv.url("/open"), RequestMode::Navigate);
+    link.policy.destination = RequestDestination::Document;
+    CHECK(c.send(link).ok());
+
+    // A page may not reach local files, not even through a redirect
+    req.url = Url::parse("file:///etc/hostname");
+    CHECK(!c.send(req).ok());
+    req.url = Url::parse(srv.url("/to?n=file:///etc/hostname"));
+    CHECK(!c.send(req).ok());
 }
 
 void test_csp_and_sri() {
@@ -832,7 +1168,7 @@ void test_cors_preflight_expose_and_redirects() {
         if (has(req, " /gql HTTP/1.1\r\n")) {
             if (is_opt) {
                 return http_ok("",
-                    "Access-Control-Allow-Origin: https://app.example\r\n"
+                    "Access-Control-Allow-Origin: https://app.localhost\r\n"
                     "Access-Control-Allow-Methods: GET, POST\r\n"
                     "Access-Control-Allow-Headers: Client-ID, Content-Type\r\n"
                     "Access-Control-Max-Age: 600\r\n",
@@ -840,7 +1176,7 @@ void test_cors_preflight_expose_and_redirects() {
             }
             return http_ok("{\"ok\":true}",
                 "Content-Type: application/json\r\n"
-                "Access-Control-Allow-Origin: https://app.example\r\n"
+                "Access-Control-Allow-Origin: https://app.localhost\r\n"
                 "Access-Control-Expose-Headers: X-Public\r\n"
                 "X-Public: visible\r\n"
                 "X-Secret: hidden\r\n");
@@ -848,7 +1184,7 @@ void test_cors_preflight_expose_and_redirects() {
         if (has(req, " /wild-expose HTTP/1.1\r\n")) {
             return http_ok("ok",
                 "Content-Type: text/plain\r\n"
-                "Access-Control-Allow-Origin: https://app.example\r\n"
+                "Access-Control-Allow-Origin: https://app.localhost\r\n"
                 "Access-Control-Allow-Credentials: true\r\n"
                 "Access-Control-Expose-Headers: *\r\n"
                 "X-Custom: val\r\n");
@@ -897,6 +1233,14 @@ void test_cors_preflight_expose_and_redirects() {
     });
 
     HttpClient c;
+    const auto send = [&c](HttpRequest req, const std::string& origin, CredentialsMode credentials) {
+        req.xhr = true;
+        req.policy.origin = req.policy.site_for_cookies = origin;
+        req.policy.mode = RequestMode::Cors;
+        req.policy.credentials = credentials;
+        req.policy.destination = RequestDestination::Empty;
+        return c.fetch_for_page(req, 4);
+    };
 
     // 1. OPTIONS preflight with custom headers + preflight cache reuse + Access-Control-Expose-Headers
     HttpRequest gql;
@@ -904,13 +1248,13 @@ void test_cors_preflight_expose_and_redirects() {
     gql.method = "POST";
     gql.headers = {{"Client-ID", "abc123"}, {"Content-Type", "application/json"}};
     gql.body = "{\"query\":\"{}\"}";
-    HttpResponse r1 = c.send_cors(gql, "https://app.example", FetchMode::Cors, FetchCredentials::SameOrigin, 4, {}, false);
+    HttpResponse r1 = send(gql, "https://app.localhost", CredentialsMode::SameOrigin);
     CHECK(r1.ok() && r1.body_text() == "{\"ok\":true}");
     CHECK(r1.headers.count("content-type") == 1);
     CHECK(r1.headers.count("x-public") == 1 && r1.headers["x-public"] == "visible");
     CHECK(r1.headers.count("x-secret") == 0);
     // Second identical request hits CorsPreflightCache (only 1 OPTIONS sent)
-    HttpResponse r2 = c.send_cors(gql, "https://app.example", FetchMode::Cors, FetchCredentials::SameOrigin, 4, {}, false);
+    HttpResponse r2 = send(gql, "https://app.localhost", CredentialsMode::SameOrigin);
     CHECK(r2.ok());
     CHECK(api.requests("OPTIONS /gql ").size() == 1);
     CHECK(api.requests("POST /gql ").size() == 2);
@@ -918,16 +1262,16 @@ void test_cors_preflight_expose_and_redirects() {
     // 2. Access-Control-Expose-Headers: * exposes custom headers without credentials, NOT with credentials
     HttpRequest wreq;
     wreq.url = Url::parse(api.url("/wild-expose"));
-    HttpResponse w_nocred = c.send_cors(wreq, "https://app.example", FetchMode::Cors, FetchCredentials::Omit, 4, {}, false);
+    HttpResponse w_nocred = send(wreq, "https://app.localhost", CredentialsMode::Omit);
     CHECK(w_nocred.ok() && w_nocred.headers.count("x-custom") == 1);
-    HttpResponse w_cred = c.send_cors(wreq, "https://app.example", FetchMode::Cors, FetchCredentials::Include, 4, {}, false);
+    HttpResponse w_cred = send(wreq, "https://app.localhost", CredentialsMode::Include);
     CHECK(w_cred.ok() && w_cred.headers.count("x-custom") == 0);
 
     // 3. Access-Control-Allow-Headers: * must NOT authorize the Authorization header (Fetch §4.9)
     HttpRequest auth_req;
     auth_req.url = Url::parse(api.url("/wild-auth"));
     auth_req.headers = {{"Authorization", "Bearer tok"}};
-    HttpResponse auth_res = c.send_cors(auth_req, "https://app.example", FetchMode::Cors, FetchCredentials::Omit, 4, {}, false);
+    HttpResponse auth_res = send(auth_req, "https://app.localhost", CredentialsMode::Omit);
     CHECK(!auth_res.ok() && has(auth_res.error, "preflight"));
 
     // 4. Same-origin -> cross-origin redirect enforces Origin, ACAO, and strips SameOrigin cookies
@@ -935,23 +1279,23 @@ void test_cors_preflight_expose_and_redirects() {
     c.store_set_cookie(Url::parse(api.url("/", "localhost")), "sid=secret; Path=/");
     HttpRequest s2x;
     s2x.url = Url::parse(redir.url("/to-api"));
-    HttpResponse s2x_res = c.send_cors(s2x, redir_origin, FetchMode::Cors, FetchCredentials::SameOrigin, 4, {}, false);
+    HttpResponse s2x_res = send(s2x, redir_origin, CredentialsMode::SameOrigin);
     CHECK(s2x_res.ok() && s2x_res.body_text() == redir_origin + "|nocookie");
 
     HttpRequest s2x_blocked;
     s2x_blocked.url = Url::parse(redir.url("/to-no-acao"));
-    HttpResponse s2x_blk_res = c.send_cors(s2x_blocked, redir_origin, FetchMode::Cors, FetchCredentials::SameOrigin, 4, {}, false);
+    HttpResponse s2x_blk_res = send(s2x_blocked, redir_origin, CredentialsMode::SameOrigin);
     CHECK(!s2x_blk_res.ok() && has(s2x_blk_res.error, "CORS"));
 
     // 5. Cross-origin -> cross-origin redirect checks ACAO on 302 hop AND taints Origin to "null"
     HttpRequest x2x;
     x2x.url = Url::parse(redir.url("/to-api"));
-    HttpResponse x2x_res = c.send_cors(x2x, "https://app.example", FetchMode::Cors, FetchCredentials::Omit, 4, {}, false);
+    HttpResponse x2x_res = send(x2x, "https://app.localhost", CredentialsMode::Omit);
     CHECK(x2x_res.ok() && x2x_res.body_text() == "null|nocookie");
 
     HttpRequest x2x_bad;
     x2x_bad.url = Url::parse(redir.url("/xorigin-redir-no-acao"));
-    HttpResponse x2x_bad_res = c.send_cors(x2x_bad, "https://app.example", FetchMode::Cors, FetchCredentials::Omit, 4, {}, false);
+    HttpResponse x2x_bad_res = send(x2x_bad, "https://app.localhost", CredentialsMode::Omit);
     CHECK(!x2x_bad_res.ok() && has(x2x_bad_res.error, "CORS"));
 }
 
@@ -1154,13 +1498,6 @@ void test_style_text_needs_cors() {
         CHECK(!has(r, "Cookie: "));
     }
     CHECK(asked == 1);
-}
-
-std::string header_of(const std::string& raw, const std::string& name) {
-    const size_t p = raw.find("\r\n" + name + ": ");
-    if (p == std::string::npos) return "(none)";
-    const size_t v = p + name.size() + 4;
-    return raw.substr(v, raw.find("\r\n", v) - v);
 }
 
 // fetch() and XHR of a frame carry the frame's origin and no cookies of the page, whatever starts them
@@ -1448,30 +1785,6 @@ void test_expando_survives_gc() {
     CHECK(line_in(console_until(b, "\nfinished\n"), "expando kept"));
 }
 
-// A closed shadow root is nowhere on its host; it and the host's class last as long as the root is in use
-void test_closed_shadow_root() {
-    TestServer srv([](const std::string&) {
-        return html("<div id=o></div><div id=c></div><script>const o = document.getElementById('o'), c = document.getElementById('c');"
-                    "const sro = o.attachShadow({ mode: 'open' }), src = c.attachShadow({ mode: 'closed' }); src.innerHTML = '<b>hidden</b>';"
-                    "const seen = []; for (let x = c; x; x = Object.getPrototypeOf(x)) for (const k of Reflect.ownKeys(x)) {"
-                    "let v; try { v = c[k]; } catch (_) {} if (v === src || v instanceof ShadowRoot) seen.push(String(k)); }"
-                    "console.log('closed ' + [c.shadowRoot, c.__brwsr_shadowRoot, seen.length]);"
-                    "console.log('open ' + [o.shadowRoot === sro, sro.host === o, src.host === c, o.attachShadow({ mode: 'open' }) === sro]);"
-                    "c.__brwsr_shadowRoot = sro; console.log('set ' + (c.shadowRoot === null)); delete c.__brwsr_shadowRoot;"
-                    "let ends = 0; class H extends HTMLElement { constructor() { super(); } hi() { return 'class'; } } customElements.define('h-h', H);"
-                    "class I extends HTMLElement { connectedCallback() { ++ends; } disconnectedCallback() { ++ends; } } customElements.define('i-i', I);"
-                    "src.appendChild(document.createElement('i-i')); c.remove(); console.log('inner ' + ends);"
-                    "const root = document.createElement('h-h').attachShadow({ mode: 'closed' });"
-                    "let n = 0; const churn = () => { for (let i = 0; i < 60000; ++i) ({ a: [i], b: {} }); if (++n < 20) setTimeout(churn, 1);"
-                    "else { console.log('host ' + root.host.hi()); console.log('finished'); } }; churn();</script>");
-    });
-    Browser b(800, 600, true);
-    if (!b.js_engine().available()) return;
-    CHECK(b.navigate(srv.url("/page")));
-    const std::string got = console_until(b, "\nfinished\n");
-    for (const char* line : {"closed ,,0", "open true,true,true,true", "set true", "inner 2", "host class"}) CHECK(line_in(got, line));
-}
-
 // The document that is still loaded counts, not the attributes that the page changes around it
 void test_frame_keeps_origin() {
     std::string other_url;
@@ -1534,6 +1847,30 @@ step();
     for (const char* line : {"collected true", "wrong 0 live true", "nodes true", "finished"}) CHECK(line_in(got, line));
 }
 
+// A closed shadow root is nowhere on its host; it and the host's class last as long as the root is in use
+void test_closed_shadow_root() {
+    TestServer srv([](const std::string&) {
+        return html("<div id=o></div><div id=c></div><script>const o = document.getElementById('o'), c = document.getElementById('c');"
+                    "const sro = o.attachShadow({ mode: 'open' }), src = c.attachShadow({ mode: 'closed' }); src.innerHTML = '<b>hidden</b>';"
+                    "const seen = []; for (let x = c; x; x = Object.getPrototypeOf(x)) for (const k of Reflect.ownKeys(x)) {"
+                    "let v; try { v = c[k]; } catch (_) {} if (v === src || v instanceof ShadowRoot) seen.push(String(k)); }"
+                    "console.log('closed ' + [c.shadowRoot, c.__brwsr_shadowRoot, seen.length]);"
+                    "console.log('open ' + [o.shadowRoot === sro, sro.host === o, src.host === c, o.attachShadow({ mode: 'open' }) === sro]);"
+                    "c.__brwsr_shadowRoot = sro; console.log('set ' + (c.shadowRoot === null)); delete c.__brwsr_shadowRoot;"
+                    "let ends = 0; class H extends HTMLElement { constructor() { super(); } hi() { return 'class'; } } customElements.define('h-h', H);"
+                    "class I extends HTMLElement { connectedCallback() { ++ends; } disconnectedCallback() { ++ends; } } customElements.define('i-i', I);"
+                    "src.appendChild(document.createElement('i-i')); c.remove(); console.log('inner ' + ends);"
+                    "const root = document.createElement('h-h').attachShadow({ mode: 'closed' });"
+                    "let n = 0; const churn = () => { for (let i = 0; i < 60000; ++i) ({ a: [i], b: {} }); if (++n < 20) setTimeout(churn, 1);"
+                    "else { console.log('host ' + root.host.hi()); console.log('finished'); } }; churn();</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"closed ,,0", "open true,true,true,true", "set true", "inner 2", "host class"}) CHECK(line_in(got, line));
+}
+
 volatile std::sig_atomic_t g_sigpipes = 0;
 
 void test_no_sigpipe() {
@@ -1564,6 +1901,12 @@ void run_net_tests() {
     test_http2_responses();
 #endif
     test_request_headers();
+    test_cors();
+    test_cors_redirects();
+    test_cors_and_cache();
+    test_parallel_requests();
+    test_shared_in_flight();
+    test_same_site();
     test_csp_and_sri();
     test_cors_preflight_expose_and_redirects();
     test_csp_browser_report_only_and_strict_dynamic();
@@ -1573,10 +1916,10 @@ void run_net_tests() {
     test_frame_origin();
     test_frame_access_by_caller();
     test_nested_frames();
+    test_node_identity_after_gc();
     test_frame_keeps_origin();
     test_no_internal_names();
     test_node_identity();
-    test_node_identity_after_gc();
     test_expando_survives_gc();
     test_closed_shadow_root();
     std::printf("net tests: %d passed, %d failed\n", g_net_pass, g_net_fail);
