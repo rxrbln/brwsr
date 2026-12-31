@@ -5618,29 +5618,6 @@ void Browser::update_page(bool load_page_iframes) {
             }
         }
 
-        // Keyboard Accessibility: crisp focus ring around focused element
-        if (_doc->focused_node && _layout) {
-            if (const LayoutBox* fbox = _layout->find_box(_doc->focused_node)) {
-                if (!fbox->border_box.empty()) {
-                    Rect fr{fbox->border_box.x - 2.0f, fbox->border_box.y - 2.0f,
-                            fbox->border_box.w + 4.0f, fbox->border_box.h + 4.0f};
-                    DrawCmd ring;
-                    ring.op = DrawOp::BorderRect;
-                    ring.rect = fr;
-                    CornerRadii fr_r = fbox->style.resolve_border_radii(fbox->border_box.w, fbox->border_box.h);
-                    ring.radii = {
-                        std::max(3.0f, fr_r.tl + 2.0f),
-                        std::max(3.0f, fr_r.tr + 2.0f),
-                        std::max(3.0f, fr_r.br + 2.0f),
-                        std::max(3.0f, fr_r.bl + 2.0f),
-                    };
-                    ring.bt = ring.br = ring.bb = ring.bl = 2.0f;
-                    ring.ct = ring.cr = ring.cb = ring.cl = Color::rgb(37, 99, 235);
-                    next_dl->cmds.push_back(std::move(ring));
-                }
-            }
-        }
-
         _page_dl_snap = next_dl;
         _page_dl = std::move(next_dl);
         _doc->dirty_paint = false;
@@ -7262,17 +7239,6 @@ void Browser::copy_overlay_cmds(std::vector<DrawCmd>& out) const {
 }
 
 namespace {
-
-bool is_text_editable_input(const Node* n) {
-    if (!n || !n->is_element()) return false;
-    if (n->tag == "textarea") return true;
-    if (n->tag != "input") return false;
-    std::string_view t = n->attr("type");
-    if (t.empty()) return true;
-    return ascii_ieq(t, "text") || ascii_ieq(t, "search") || ascii_ieq(t, "email") ||
-           ascii_ieq(t, "url") || ascii_ieq(t, "tel") || ascii_ieq(t, "number") ||
-           ascii_ieq(t, "password");
-}
 
 bool is_modern_picker_input(const Node* n) {
     if (!n || !n->is_element() || n->tag != "input") return false;
@@ -9504,6 +9470,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
 }
 
 void Browser::handle_mouse_down(const InputEvent& ev) {
+    if (_doc) _doc->pointer_input = true;
     _last_mouse_x = ev.x;
     _last_mouse_y = ev.y;
     const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 2 ? 2u : 4u);
@@ -10562,6 +10529,7 @@ void Browser::handle_text_input(const InputEvent& ev) {
 }
 
 void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
+    if (_doc && is_down) _doc->pointer_input = false;
     // Browser-level shortcuts always handled first on KeyDown
     if (is_down) {
         if (ev.key == KeyCode::Escape && _ctx_open) {

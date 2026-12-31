@@ -172,7 +172,8 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             else if (p == "enabled") pp.kind = ParsedPseudo::Kind::Enabled;
             break;
         case 'f':
-            if (p == "focus" || p == "focus-visible") pp.kind = ParsedPseudo::Kind::Focus;
+            if (p == "focus") pp.kind = ParsedPseudo::Kind::Focus;
+            else if (p == "focus-visible") pp.kind = ParsedPseudo::Kind::FocusVisible;
             else if (p == "focus-within") pp.kind = ParsedPseudo::Kind::FocusWithin;
             else if (p == "first-child") pp.kind = ParsedPseudo::Kind::FirstChild;
             else if (p == "first-of-type") pp.kind = ParsedPseudo::Kind::FirstOfType;
@@ -2206,6 +2207,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         case ParsedPseudo::Kind::Focus:
             if (!node->focused) return false;
+            break;
+        case ParsedPseudo::Kind::FocusVisible:
+            if (!node->focused || !node->focus_visible) return false;
             break;
         case ParsedPseudo::Kind::FocusWithin:
             if (!node->focus_within) return false;

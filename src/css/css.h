@@ -309,6 +309,7 @@ struct ParsedPseudo {
         Hover,
         Active,
         Focus,
+        FocusVisible,
         FocusWithin,
         Root,
         FirstChild,

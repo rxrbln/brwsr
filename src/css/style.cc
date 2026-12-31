@@ -2018,6 +2018,8 @@ bool parse_font_size(ComputedStyle& st, std::string_view val, float parent_px, f
     return true;
 }
 
+constexpr Color kFocusRing = Color::rgb(37, 99, 235);
+
 // A number stays a multiple of each inheriting element's font size; a length or percentage is computed here once.
 bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, float root_px, float vw, float vh) {
     Length l;
@@ -2974,6 +2976,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             if (t == "0") { w = 0.0f; got_w = true; continue; }
             if (ascii_ieq(t, "dashed")) { bs = BorderStyle::Dashed; got_s = true; continue; }
             if (ascii_ieq(t, "dotted")) { bs = BorderStyle::Dotted; got_s = true; continue; }
+            if (ascii_ieq(t, "auto") && !got_c) c = kFocusRing;
             if (ascii_ieq(t, "solid") || ascii_ieq(t, "double") || ascii_ieq(t, "auto") ||
                 ascii_ieq(t, "groove") || ascii_ieq(t, "ridge") || ascii_ieq(t, "inset") || ascii_ieq(t, "outset")) {
                 bs = BorderStyle::Solid; got_s = true; continue;
@@ -2982,6 +2985,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             if (ascii_ieq(t, "medium")) { w = 3.0f; got_w = true; continue; }
             if (ascii_ieq(t, "thick")) { w = 5.0f; got_w = true; continue; }
             if (ascii_ieq(t, "invert")) { c = st.color; got_c = true; continue; }
+            if (ascii_ieq(t, "-webkit-focus-ring-color")) { c = kFocusRing; got_c = true; continue; }
             Length l;
             if (!got_w && parse_length(t, l, fp, root_font, vw, vh) && !l.is_auto()) {
                 w = std::max(0.0f, l.resolve(0.0f, fp, root_font, vw, vh));
@@ -2997,7 +3001,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         } else {
             st.outline_width = w;
             st.outline_style = got_s ? bs : BorderStyle::None;
-            st.outline_color = got_c ? c : st.color;
+            st.outline_color = c;
         }
         break;
     }
@@ -5611,7 +5615,7 @@ const Stylesheet& default_ua_stylesheet() {
         button { display: inline-block; padding: 4px 12px; background-color: #e2e8f0; color: #0f172a; border: 1px solid #94a3b8; border-radius: 6px; }
         input, select, textarea { display: inline-block; padding: 4px 8px; background-color: #ffffff; color: #0f172a; border: 1px solid #94a3b8; border-radius: 4px; }
         input[type="range"] { padding: 0; border: 0; background-color: transparent; box-sizing: border-box; width: 129px; height: 16px; }
-        input:focus, select:focus, textarea:focus, button:focus { border-color: #2563eb; }
+        :focus-visible { outline: 2px auto; }
         input:disabled, select:disabled, textarea:disabled, button:disabled { opacity: 0.6; }
     )CSS");
     return kUa;

@@ -4906,7 +4906,7 @@ struct LayoutCtx {
                 box->content_box.w = 12.0f;
                 box->content_box.h = 12.0f;
                 box->style.border_top = box->style.border_right = box->style.border_bottom = box->style.border_left = 1.0f;
-                Color bc = node->focused ? Color::rgb(37, 99, 235) : Color::rgb(100, 116, 139);
+                const Color bc = Color::rgb(100, 116, 139);
                 box->style.border_top_color = box->style.border_right_color = box->style.border_bottom_color = box->style.border_left_color = bc;
                 box->style.set_border_radius_uniform(ascii_ieq(type, "radio") ? 7.0f : 3.0f, false);
                 box->style.background = node->is_checked() ? Color::rgb(37, 99, 235) : Color::white();
@@ -6214,7 +6214,7 @@ bool needs_inline_box(const ComputedStyle& st) {
         if (pad->value != 0.0f || pad->calc_pct != 0.0f) return true;
     return !st.background.transparent() || st.bg || st.mask ||
            st.border_top > 0.0f || st.border_right > 0.0f || st.border_bottom > 0.0f || st.border_left > 0.0f ||
-           st.outline_width > 0.0f || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !st.shadows.empty();
+           (st.outline_width > 0.0f && st.outline_style != BorderStyle::None) || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !st.shadows.empty();
 }
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts) {

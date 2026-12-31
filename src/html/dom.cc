@@ -645,6 +645,17 @@ std::vector<std::string> Node::option_labels() const {
     return labels;
 }
 
+bool is_text_editable_input(const Node* n) {
+    if (!n || !n->is_element()) return false;
+    if (n->tag == "textarea") return true;
+    if (n->tag != "input") return false;
+    std::string_view t = n->attr("type");
+    if (t.empty()) return true;
+    return ascii_ieq(t, "text") || ascii_ieq(t, "search") || ascii_ieq(t, "email") ||
+           ascii_ieq(t, "url") || ascii_ieq(t, "tel") || ascii_ieq(t, "number") ||
+           ascii_ieq(t, "password");
+}
+
 bool is_contenteditable(const Node* n) {
     for (const Node* cur = n; cur; cur = cur->parent) {
         if (!cur->is_element()) continue;
@@ -1219,7 +1230,10 @@ void Document::set_focused(Node* node) {
     Node* const old = focused_node;
     focused_node = node;
     if (old) set_state(old, StyleState::Focus, false);
-    if (node) set_state(node, StyleState::Focus, true);
+    if (node) {
+        node->focus_visible = !pointer_input || is_text_editable_input(node) || is_contenteditable(node);
+        set_state(node, StyleState::Focus, true);
+    }
     move_path_state(_focus_path, node_path(node), StyleState::FocusWithin);
     dirty_layout = true; // carets and control borders
     dirty_paint = true;

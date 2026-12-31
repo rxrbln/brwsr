@@ -1087,6 +1087,26 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
     });
 }
 
+// CSS UI 4 3: a frame around the border box that takes no room
+void paint_outline(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
+    const auto& st = box.style;
+    if (!st.visible || st.outline_style == BorderStyle::None || st.outline_width <= 0.0f || st.outline_color.transparent() || box.border_box.empty()) return;
+    const float grow = st.outline_width + st.outline_offset;
+    const Rect& bb = box.border_box;
+    DrawCmd cmd;
+    cmd.op = DrawOp::BorderRect;
+    cmd.rect = {bb.x - grow, bb.y - grow, bb.w + 2.0f * grow, bb.h + 2.0f * grow};
+    if (cmd.rect.w <= 0.0f || cmd.rect.h <= 0.0f) return;
+    const CornerRadii r = st.resolve_border_radii(bb.w, bb.h);
+    auto corner = [&](float v) { return v > 0.0f ? std::max(0.0f, v + grow) : 0.0f; };
+    cmd.radii = {corner(r.tl), corner(r.tr), corner(r.br), corner(r.bl)};
+    cmd.bt = cmd.br = cmd.bb = cmd.bl = st.outline_width;
+    cmd.ct = cmd.cr = cmd.cb = cmd.cl = st.outline_color;
+    cmd.border_style = st.outline_style;
+    cmd.opacity = op;
+    out.push_back(std::move(cmd));
+}
+
 void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& out, float inherited_opacity) {
     if (stack_low()) return;
     const bool pfg = is_flex_or_grid_container(parent);
@@ -1101,6 +1121,7 @@ void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& o
         paint_normal_flow_children(*ch, out, op);
         paint_box_scrollbars(*ch, out, op);
         if (clip) DisplayList::pop_clip_into(out);
+        paint_outline(*ch, out, op);
     });
 }
 
@@ -1152,6 +1173,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     if (box.children.empty()) {
         paint_box_scrollbars(box, out, op);
         if (clip) DisplayList::pop_clip_into(out);
+        paint_outline(box, out, op);
         if (layer) close_box_layer(out, layer_at, box);
         if (pushed_clip_path) DisplayList::pop_clip_into(out);
         if (pushed_transform) DisplayList::pop_transform_into(out);
@@ -1350,6 +1372,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
     paint_box_scrollbars(box, out, op);
     if (clip) DisplayList::pop_clip_into(out);
+    paint_outline(box, out, op);
     if (layer) close_box_layer(out, layer_at, box);
     if (pushed_clip_path) DisplayList::pop_clip_into(out);
     if (pushed_transform) DisplayList::pop_transform_into(out);

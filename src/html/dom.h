@@ -169,6 +169,7 @@ struct Node {
     bool active : 1;
     bool focused : 1;
     bool focus_within : 1;
+    bool focus_visible : 1; // focused in a way that the user should see
     bool custom_defined : 1;
     bool dirty_style_subtree : 1;
     bool connected : 1;
@@ -221,7 +222,7 @@ struct Node {
     } media_ui;
 
     Node()
-        : hovered(false), active(false), focused(false), focus_within(false),
+        : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false),
           custom_defined(false), dirty_style_subtree(false), connected(false), script_started(false), parser_inserted(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
@@ -345,6 +346,7 @@ struct Document {
     size_t node_count() const { return _owned; }
 
     void set_focused(Node* node);
+    bool pointer_input = false; // the last input was made with a pointer, not with the keyboard
 
     void define_custom_element(std::string_view tag);
 
@@ -444,6 +446,7 @@ void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool 
 
 // Contenteditable helpers (HTML §6.6)
 bool is_contenteditable(const Node* n);
+bool is_text_editable_input(const Node* n);
 bool is_plaintext_only_editable(const Node* n);
 Node* editable_host(Node* n);
 

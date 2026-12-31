@@ -157,7 +157,8 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         switch (kind) {
         case K::Hover: state(StyleState::Hover); break;
         case K::Active: state(StyleState::Active); break;
-        case K::Focus: state(StyleState::Focus); break;
+        case K::Focus:
+        case K::FocusVisible: state(StyleState::Focus); break;
         case K::FocusWithin: state(StyleState::FocusWithin); break;
         case K::Checked: state(StyleState::Checked); attr("checked"); attr("selected"); break;
         case K::Default: attr("checked"); attr("selected"); break;

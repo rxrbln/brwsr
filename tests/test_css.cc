@@ -1791,6 +1791,46 @@ void test_tables() {
     CHECK(style("q").font_size == 30.0f && style("q").text_align == TextAlign::Center);
 }
 
+// An outline is a frame around the box; the one of a focused element is a rule that pages can change
+void test_outline_and_focus() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>div { width: 50px; height: 20px } button:focus-visible { color: lime } button:focus { background: red }
+        .none:focus { outline: none }</style><div id=o style="outline:3px dashed blue;outline-offset:2px"></div>
+        <div id=n style="outline-width:3px"></div><button id=b>b</button><input id=i><input id=x class=none>)", Url::parse("https://focus.test/"));
+    b.update();
+    auto node = [&](const char* id) { return b.document()->get_element_by_id(id); };
+    auto frames = [&](const char* id, float grow) {
+        DisplayList dl;
+        build_display_list(b.layout_root(), dl, false);
+        const Rect r = b.layout_root()->find_box(node(id))->border_box;
+        return std::count_if(dl.cmds.begin(), dl.cmds.end(), [&](const DrawCmd& c) {
+            return c.op == DrawOp::BorderRect && std::fabs(c.rect.x - (r.x - grow)) < 0.01f && std::fabs(c.rect.w - (r.w + 2 * grow)) < 0.01f; });
+    };
+    CHECK(frames("o", 5.0f) == 1 && frames("n", 3.0f) == 0);
+    const Color lime = Color::rgb(0, 255, 0);
+    auto color = [&](const char* id) { return b.layout_root()->find_box(node(id))->style.color; };
+    auto focus = [&](const char* id) {
+        b.js_engine().eval(std::string("document.getElementById('") + id + "').focus()");
+        b.update();
+    };
+    focus("b");
+    CHECK(color("b") == lime && frames("b", 2.0f) == 1);
+    b.js_engine().eval("document.activeElement.blur()");
+    InputEvent down{};
+    down.type = EventType::MouseDown;
+    const Rect at = b.layout_root()->find_box(node("b"))->border_box;
+    down.x = static_cast<int>(at.x + at.w * 0.5f);
+    down.y = static_cast<int>(at.y + b.chrome_height() + at.h * 0.5f);
+    down.buttons_mask = 1;
+    b.handle_event(down);
+    b.update();
+    CHECK(!(color("b") == lime) && b.layout_root()->find_box(node("b"))->style.background == Color::rgb(255, 0, 0) && frames("b", 2.0f) == 0);
+    focus("i"); // text is typed there, so that it shows
+    CHECK(frames("i", 2.0f) == 1);
+    focus("x");
+    CHECK(frames("x", 2.0f) == 0 && frames("i", 2.0f) == 0);
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -2156,6 +2196,7 @@ void run_css_tests() {
     test_inline_boxes();
     test_font_sizes();
     test_computed_answers();
+    test_outline_and_focus();
     test_many_style_sheets();
     test_animated_text_color();
     test_colors();
