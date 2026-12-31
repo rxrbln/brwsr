@@ -2113,8 +2113,9 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
     if (!n || prop_in.empty()) return;
     const bool is_custom = (prop_in.size() >= 2 && prop_in[0] == '-' && prop_in[1] == '-');
     std::string prop = is_custom ? prop_in : ascii_lower(prop_in);
-    std::string_view val = trim_view(val_in);
-    std::string_view style = n->attr("style");
+    std::string val_buf, style_buf;
+    std::string_view val = close_blocks(trim_view(val_in), val_buf);
+    std::string_view style = close_blocks(n->attr("style"), style_buf);
     auto commit = [&](const std::string& rebuilt, std::string_view old_val) {
         const bool observed = attributes_observed(b, n);
         const bool had = n->has_attr("style");

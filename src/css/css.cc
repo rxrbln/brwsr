@@ -1507,7 +1507,7 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
     StyleRule rule;
     if (own && nested_rules.empty()) rule.selectors = std::move(*own);
     else rule.selectors = *selectors;
-    rule.declarations = parse_inline_style(flat_decls_view, /*drop_unknown=*/true);
+    rule.declarations = parse_declarations(flat_decls_view, /*drop_unknown=*/true);
     if (base.valid) {
         for (auto& d : rule.declarations) {
             if (d.prop_id == PropId::Background || d.prop_id == PropId::BackgroundImage ||
@@ -1725,7 +1725,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     bool has_syntax = false;
                     bool has_inherits = false;
                     bool has_initial = false;
-                    for (const auto& d : parse_inline_style(body)) {
+                    for (const auto& d : parse_declarations(body, false)) {
                         if (d.property == "syntax") {
                             std::string_view sv = trim_view(d.value);
                             if (sv.size() >= 2 && (sv.front() == '"' || sv.front() == '\''))
@@ -1767,7 +1767,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                             ++kp;
                         }
                         std::string_view kdecl = body.substr(kb, (kp > kb ? kp - kb - 1 : 0));
-                        auto decls = parse_inline_style(kdecl, /*drop_unknown=*/true);
+                        auto decls = parse_declarations(kdecl, /*drop_unknown=*/true);
                         size_t sp = 0;
                         while (sp < sel.size()) {
                             size_t comma = sel.find(',', sp);
@@ -2891,11 +2891,32 @@ PropId lookup_prop_id(std::string_view p) {
     }
 }
 
-std::vector<Declaration> parse_inline_style(std::string_view decls) {
-    return parse_inline_style(decls, false);
+std::string_view close_blocks(std::string_view s, std::string& buf) {
+    std::string open;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        const bool quoted = !open.empty() && (open.back() == '"' || open.back() == '\'');
+        if (c == '\\') {
+            if (++i == s.size()) s.remove_suffix(1);
+        } else if (!open.empty() && c == open.back()) {
+            open.pop_back();
+        } else if (!quoted && (c == '"' || c == '\'')) {
+            open.push_back(c);
+        } else if (!quoted && c == '(') {
+            open.push_back(')');
+        }
+    }
+    if (open.empty()) return s;
+    std::string closed(s);
+    while (!open.empty()) {
+        closed.push_back(open.back());
+        open.pop_back();
+    }
+    buf = std::move(closed);
+    return buf;
 }
 
-std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown) {
+std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_unknown) {
     std::vector<Declaration> out;
     std::string clean_buf;
     if (decls.find("/*") != std::string_view::npos) {
@@ -2969,6 +2990,15 @@ std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_un
         }
     }
     return out;
+}
+
+std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown) {
+    std::string buf;
+    return parse_declarations(close_blocks(decls, buf), drop_unknown);
+}
+
+std::vector<Declaration> parse_inline_style(std::string_view decls) {
+    return parse_inline_style(decls, false);
 }
 
 size_t scan_css_number(std::string_view s, float& out) {

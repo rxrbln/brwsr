@@ -1892,6 +1892,25 @@ void test_builtin_sheet() {
     CHECK(!box("dl"));
 }
 
+// The end of the input ends open functions and strings, so that no other declaration is lost
+void test_open_functions() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><div id=a></div><div id=b style="color:red;width:calc(100% - (20px + 30px"></div><div id=c style="content:'x"></div>)", Url::parse("https://open.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval("const a=document.getElementById('a'),s=document.getElementById('b');a.style.width='calc(50% - 40px';a.style.paddingLeft='7px';s.style.paddingLeft='9px';"
+                       "a.style.fontFamily='\"A;B';a.style.marginLeft='3px';[a.style.width,a.style.paddingLeft,a.style.marginLeft,s.style.color,s.style.paddingLeft].join('|')", &out, &err);
+    CHECK(out == "calc(50% - 40px)|7px|3px|red|9px");
+    b.update();
+    auto style = [&](const char* id) -> const ComputedStyle& { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->style; };
+    auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->content_box; };
+    const float outer = b.layout_root()->find_box(b.document()->get_element_by_id("c"))->border_box.w;
+    CHECK(box("a").w == outer * 0.5f - 40.0f && style("a").padding.left.value == 7.0f);
+    CHECK(box("b").w == outer - 50.0f && style("b").padding.left.value == 9.0f);
+    const auto end = [](std::string_view s) { std::string buf; return std::string(close_blocks(s, buf)); };
+    CHECK(end("a(b") == "a(b)" && end("a('b(") == "a('b(')" && end("a") == "a" && end("'\\") == "''" && end("a(\\)") == "a(\\))");
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -2260,6 +2279,7 @@ void run_css_tests() {
     test_font_sizes();
     test_computed_answers();
     test_builtin_sheet();
+    test_open_functions();
     test_outline_and_focus();
     test_many_style_sheets();
     test_animated_text_color();

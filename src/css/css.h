@@ -488,6 +488,9 @@ size_t scan_css_number(std::string_view s, float& out);
 Stylesheet parse_css(std::string_view css, const MediaEnv& env, std::string_view base_url = {});
 Stylesheet parse_css(std::string_view css, float viewport_w = 1280.0f, float viewport_h = 800.0f,
                      std::string_view base_url = {});
+// Ends the strings and functions that are still open at the end of `s`, as CSS Syntax does; `buf` holds a changed text.
+std::string_view close_blocks(std::string_view s, std::string& buf);
+std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_unknown); // of a rule
 std::vector<Declaration> parse_inline_style(std::string_view decls);
 std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown);
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);
