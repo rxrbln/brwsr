@@ -211,6 +211,17 @@ void test_fetch_body() {
                    "set-cookie,a|set-cookie,b|x,1, 22"));
 }
 
+// Libraries look for CSS properties with `name in element.style`
+void test_style_names() {
+    Page p("<html><body><div id='d' style='color: red; --x: 1'></div></body></html>");
+    CHECK(p.expect("const s = document.getElementById('d').style, names = ['transform', 'backgroundColor', 'background-color', 'cssFloat', 'float', 'webkitLineClamp', 'WebkitLineClamp', 'cssText', 'setProperty', '0', '--x'];"
+                   " names.filter(n => !(n in s)).join() + '|' + names.filter(n => s[n] === undefined).join()", "|"));
+    CHECK(p.expect("['nonsense', 'OTransform', 'msTransform', '7'].map(n => (n in s) + ' ' + s[n]).join()", "false undefined,false undefined,false undefined,false undefined"));
+    CHECK(p.expect("s.cssFloat = 'left'; s.float + s.getPropertyValue('float') + s[0]", "leftleftcolor"));
+    CHECK(p.expect("const c = getComputedStyle(document.body); ['transform' in c, 'nonsense' in c, c.nonsense, CSS.supports('mask-image', 'none'), CSS.supports('nonsense', '1')].join()", "true,false,,true,false"));
+    CHECK(p.expect("try { getComputedStyle({}); } catch (e) { e.name }", "TypeError"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -221,4 +232,5 @@ void run_web_api_tests() {
     test_immediate_scripts();
     test_element_interfaces();
     test_fetch_body();
+    test_style_names();
 }

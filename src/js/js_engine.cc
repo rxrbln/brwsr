@@ -892,6 +892,20 @@ std::string camel_to_kebab(std::string_view s) {
     return out;
 }
 
+// CSSOM 6.7.1: the CSS property that a name on a style object means
+std::string style_key_to_css(std::string_view key) {
+    if (key.starts_with("--")) return std::string(key);
+    if (key == "cssFloat") return "float";
+    std::string prop = camel_to_kebab(key);
+    return prop.starts_with("webkit-") ? "-" + prop : prop;
+}
+
+// Scripts find out by `name in element.style` what the browser supports
+bool is_style_property(std::string_view prop) {
+    const PropId id = lookup_prop_id(prop);
+    return id != PropId::Unknown && id != PropId::Custom;
+}
+
 std::string kebab_to_camel(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -2215,9 +2229,21 @@ JSVal nat_style_set(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
         change_attribute(b, n, "style", val);
         return JS_TRUE;
     }
-    std::string prop = (key.rfind("--", 0) == 0) ? key : camel_to_kebab(key);
+    const std::string prop = style_key_to_css(key);
     set_inline_style_prop(b, n, prop, val);
     return JS_TRUE;
+}
+
+bool parse_nonneg_index(std::string_view s, size_t& out) {
+    if (s.empty() || (s.size() > 1 && s[0] == '0')) return false;
+    size_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        if (v > 1000000u) return false;
+        v = v * 10u + static_cast<size_t>(c - '0');
+    }
+    out = v;
+    return true;
 }
 
 JSVal nat_style_get(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
@@ -2243,8 +2269,12 @@ JSVal nat_style_get(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
     if (key == "cssText") return fromPtr(TAG_STR, rt->newString(n->attr("style")));
     if (key == "length") return fromNum(static_cast<double>(parse_inline_style(n->attr("style")).size()));
 
-    std::string prop = (key.rfind("--", 0) == 0) ? key : camel_to_kebab(key);
-    return fromPtr(TAG_STR, rt->newString(get_inline_style_prop(n, prop)));
+    if (size_t index; parse_nonneg_index(key, index)) {
+        const auto decls = parse_inline_style(n->attr("style"));
+        return index < decls.size() ? fromPtr(TAG_STR, rt->newString(decls[index].property)) : JS_UNDEF;
+    }
+    const std::string prop = style_key_to_css(key), val = get_inline_style_prop(n, prop);
+    return val.empty() && !is_style_property(prop) ? JS_UNDEF : fromPtr(TAG_STR, rt->newString(val));
 }
 
 JSVal make_style_proxy(DomBridge* b, uint32_t nid) {
@@ -2271,18 +2301,6 @@ JSVal make_dataset_proxy(DomBridge* b, uint32_t nid) {
     if (isTag(res, TAG_OBJ)) b->bound_objects[asPtr<JSObject>(res)] = {nid, DomBridge::Bound::Dataset};
     rt->gcTop = gf.prev;
     return res;
-}
-
-bool parse_nonneg_index(std::string_view s, size_t& out) {
-    if (s.empty() || (s.size() > 1 && s[0] == '0')) return false;
-    size_t v = 0;
-    for (char c : s) {
-        if (c < '0' || c > '9') return false;
-        if (v > 1000000u) return false;
-        v = v * 10u + static_cast<size_t>(c - '0');
-    }
-    out = v;
-    return true;
 }
 
 JSVal make_token_list(DomBridge* b, uint32_t nid, const char* attr) {
@@ -2353,7 +2371,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (!n) return JS_TRUE;
         if (n) {
             std::string key = r->toString(a[1]);
-            std::string prop = (key.rfind("--", 0) == 0) ? key : camel_to_kebab(key);
+            const std::string prop = style_key_to_css(key);
             set_inline_style_prop(br, n, prop, "");
         }
         return JS_TRUE;
@@ -2368,8 +2386,10 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         if (r->evalBin(B_IN, a[1], a[0]) == JS_TRUE) return JS_TRUE;
         Node* n = bound_node(br, a[0], DomBridge::Bound::Style);
         if (!n) return JS_FALSE;
-        std::string prop = (key.rfind("--", 0) == 0) ? key : camel_to_kebab(key);
-        return (n && !get_inline_style_prop(n, prop).empty()) ? JS_TRUE : JS_FALSE;
+        const std::string prop = style_key_to_css(key);
+        if (is_style_property(prop) || !get_inline_style_prop(n, prop).empty()) return JS_TRUE;
+        size_t index;
+        return parse_nonneg_index(key, index) && index < parse_inline_style(n->attr("style")).size() ? JS_TRUE : JS_FALSE;
     }, "has"));
     rt->setObjProp(b->style_handler, rt->internProp("ownKeys"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         JSArray* arr = r->newArray(0);
@@ -2392,7 +2412,7 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
         Node* n = bound_node(br, a[0], DomBridge::Bound::Style);
         if (!n) return JS_UNDEF;
         std::string key = r->toString(a[1]);
-        std::string prop = (key.rfind("--", 0) == 0) ? key : camel_to_kebab(key);
+        const std::string prop = style_key_to_css(key);
         std::string val = get_inline_style_prop(n, prop);
         if (val.empty()) return JS_UNDEF;
         JSObject* desc = r->newObject(0, r->objProto);
@@ -9591,6 +9611,7 @@ R"JS(
     const name = String(rawName || '');
     let k = name.startsWith('--') ? name : _camelToKebab(name);
     if (k === 'css-float') k = 'float';
+    if (k.startsWith('webkit-')) k = '-' + k;
     let cv = '';
     if (el && typeof _H.__brwsr_computed_style === 'function') {
       const rawCv = _H.__brwsr_computed_style(el, k, ps);
@@ -9635,10 +9656,15 @@ R"JS(
     get(target, prop) {
       if (prop in target) return target[prop];
       if (typeof prop === 'symbol') return undefined;
-      return _readComputedStyleProp(target._el, target._ps, prop);
+      const v = _readComputedStyleProp(target._el, target._ps, prop);
+      return v === '' && !_H.__brwsr_css_property(prop) ? undefined : v;
+    },
+    has(target, prop) {
+      return prop in target || (typeof prop === 'string' && (_H.__brwsr_css_property(prop) || _readComputedStyleProp(target._el, target._ps, prop) !== ''));
     }
   };
   G.getComputedStyle = function(el, pseudo) {
+    if (!(el instanceof G.Element)) throw new TypeError("Failed to execute 'getComputedStyle': parameter 1 is not of type 'Element'");
     const base = Object.create(_ComputedStyleProto);
     base._el = el || null;
     base._ps = (pseudo !== undefined && pseudo !== null) ? String(pseudo) : '';
@@ -11611,39 +11637,6 @@ R"JS(
     if (value !== undefined) o.setAttribute('value', String(value));
     return o;
   };
-  const _cssSupportedProps = new Set([
-    'align-content','align-items','align-self','all','animation','aspect-ratio',
-    'background','background-color','background-image','background-position','background-position-x',
-    'background-position-y','background-repeat','background-size','block-size',
-    'border','border-block','border-block-end','border-block-start','border-bottom','border-bottom-color',
-    'border-bottom-left-radius','border-bottom-right-radius','border-bottom-style','border-bottom-width',
-    'border-collapse','border-color','border-inline','border-inline-end','border-inline-start',
-    'border-left','border-left-color','border-left-style','border-left-width','border-radius',
-    'border-right','border-right-color','border-right-style','border-right-width','border-spacing',
-    'border-style','border-top','border-top-color','border-top-left-radius','border-top-right-radius',
-    'border-top-style','border-top-width','border-width','bottom','box-shadow','box-sizing',
-    'clear','clip','clip-path','color','column-gap','content','cursor','display','fill','filter',
-    'flex','flex-basis','flex-direction','flex-flow','flex-grow','flex-shrink','flex-wrap','float',
-    'font','font-family','font-size','font-style','font-variant','font-weight','gap',
-    'grid','grid-area','grid-auto-columns','grid-auto-flow','grid-auto-rows','grid-column',
-    'grid-column-end','grid-column-gap','grid-column-start','grid-gap','grid-row','grid-row-end',
-    'grid-row-gap','grid-row-start','grid-template','grid-template-areas','grid-template-columns',
-    'grid-template-rows','height','inline-size','inset','inset-block','inset-block-end','inset-block-start',
-    'inset-inline','inset-inline-end','inset-inline-start','justify-content','justify-items','justify-self',
-    'left','letter-spacing','line-height','list-style','list-style-position','list-style-type',
-    'margin','margin-block','margin-block-end','margin-block-start','margin-bottom','margin-inline',
-    'margin-inline-end','margin-inline-start','margin-left','margin-right','margin-top',
-    'max-block-size','max-height','max-inline-size','max-width','min-block-size','min-height',
-    'min-inline-size','min-width','object-fit','object-position','opacity','order','outline',
-    'outline-color','outline-offset','outline-style','outline-width','overflow','overflow-wrap',
-    'overflow-x','overflow-y','padding','padding-block','padding-block-end','padding-block-start',
-    'padding-bottom','padding-inline','padding-inline-end','padding-inline-start','padding-left',
-    'padding-right','padding-top','place-content','place-items','place-self','pointer-events','position',
-    'right','row-gap','stroke','stroke-width','table-layout','text-align','text-decoration',
-    'text-decoration-color','text-decoration-line','text-decoration-style','text-indent','text-overflow',
-    'text-shadow','text-transform','top','transform','transform-origin','transition','user-select',
-    'vertical-align','visibility','white-space','width','word-break','word-spacing','word-wrap','z-index'
-  ]);
   const _cssDisplayVals = new Set([
     'block','inline','inline-block','flex','inline-flex','grid','inline-grid',
     'table','inline-table','table-row','table-cell','table-row-group','table-header-group',
@@ -11656,7 +11649,7 @@ R"JS(
     const v = String(val || '').trim();
     if (!p || !v) return false;
     if (p.startsWith('--')) return true;
-    if (!_cssSupportedProps.has(p)) return false;
+    if (!_H.__brwsr_css_property(p)) return false;
     const vl = v.toLowerCase();
     if (p === 'display') return _cssDisplayVals.has(vl);
     if (p === 'position') return _cssPosVals.has(vl);
@@ -22889,6 +22882,9 @@ void init_dom_bindings(DomBridge* b) {
         if (it != br->tag_protos.end()) return fromPtr(TAG_OBJ, it->second);
         return br->svg_elem_proto ? fromPtr(TAG_OBJ, br->svg_elem_proto) : JS_NULL;
     }, "__brwsr_foreign_proto"));
+    set_hook(b, rt, "__brwsr_css_property", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc && is_style_property(style_key_to_css(r->toString(a[0]))) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_css_property"));
     set_hook(b, rt, "__brwsr_computed_style", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->computed_style_query || !(*br->computed_style_query) || argc < 2) return JS_NULL;
