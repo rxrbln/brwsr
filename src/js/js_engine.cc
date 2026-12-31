@@ -19489,7 +19489,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     if (!br || !br->doc || !r || !n) return JS_NULL;
     if (!n->iframe_doc && n->is_element() && n->tag == "iframe") {
         // HTML5 §4.8.5: Every connected or created <iframe> starts with an about:blank Document
-        auto blank = parse_html("<!doctype html><html><head></head><body></body></html>");
+        auto blank = parse_html("<html><head></head><body></body></html>"); // in quirks mode
         if (blank && blank->root) {
             blank->join_page(*br->doc);
             // A sandboxed frame stays unknown to the browser, which gives it an opaque origin

@@ -684,7 +684,7 @@ void test_modern_css_layout_quirks() {
         .h-full { height: 100%; }
     )CSS";
     auto sheet = brwsr::parse_css(css, 1280.0f, 900.0f);
-    auto doc = brwsr::parse_html(R"HTML(
+    auto doc = brwsr::parse_html(R"HTML(<!doctype html>
         <html><body>
             <div id="hid" class="md:hidden">skip</div>
             <div id="wrap"><nav id="nv" class="h-full">nav</nav></div>

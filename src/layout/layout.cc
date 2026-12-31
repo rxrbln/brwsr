@@ -5070,9 +5070,12 @@ struct LayoutCtx {
             float dh = len(st.height, std::max(0.0f, containing_h), st.font_size);
             child_ch = (st.box_sizing == BoxSizing::BorderBox) ? std::max(0.0f, dh - vert_pb) : dh;
             child_ch = within_min_max_h(st, child_ch, containing_h, st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f);
-        } else if (node->tag == "html") {
-            child_ch = vh;
         }
+        // Quirks 3.5-3.7: percentages look past boxes of automatic height up to the window, which html and body fill
+        const bool quirky_h = child_ch < 0.0f && st.height.is_auto() && containing_h >= 0.0f && node->owner_doc && node->owner_doc->quirks &&
+                              !is_out_of_flow(st) && (st.display == Display::Block || st.display == Display::ListItem || st.display == Display::InlineBlock);
+        const bool fills = quirky_h && st.float_mode == FloatMode::None && (node->tag == "html" || (node->tag == "body" && node->parent && node->parent->tag == "html"));
+        if (quirky_h) child_ch = fills ? std::max(0.0f, containing_h - box->mar_t - box->mar_b - vert_pb) : containing_h;
 
         // CSS 2.1 §10.1: any positioned element establishes the absolute containing block for
         // all positioned descendants (including grandchildren nested inside static children).
@@ -5581,7 +5584,7 @@ struct LayoutCtx {
             float cursor_x = is_rl ? (content_x + content_w) : content_x;
             float max_used_h = 0.0f;
             float total_used_w = 0.0f;
-            const float col_limit_h = (child_ch > 0.0f) ? child_ch : 1e6f;
+            const float col_limit_h = (child_ch > 0.0f && !quirky_h) ? child_ch : 1e6f;
 
             auto emit_vertical_text = [&](const Node* tnode, std::string_view txt, const ComputedStyle& tst) {
                 std::string clean = trim(collapse_whitespace(txt));
@@ -5920,6 +5923,7 @@ struct LayoutCtx {
             if (st.box_sizing == BoxSizing::BorderBox) h = std::max(0.0f, h - vert_pb);
             box->content_box.h = st.display == Display::Table || st.display == Display::TableCell ? std::max(h, box->content_box.h) : h; // CSS 2.1 17.5.3
         }
+        if (fills) box->content_box.h = std::max(box->content_box.h, child_ch);
         if (has_definite_h(st.min_height, containing_h)) {
             float mh = len(st.min_height, std::max(0.0f, containing_h), st.font_size);
             if (st.box_sizing == BoxSizing::BorderBox) mh = std::max(0.0f, mh - vert_pb);

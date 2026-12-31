@@ -1190,7 +1190,7 @@ void test_math_with_percentages() {
     CHECK(MathRef::live() == live);
 
     Browser b(1000, 500, true);
-    b.load_html("<html><head><style>body{margin:0}#w{width:400px}#a{width:min(50%,300px)}#b{padding-left:max(5%,3px);width:10px}"
+    b.load_html("<!doctype html><html><head><style>body{margin:0}#w{width:400px}#a{width:min(50%,300px)}#b{padding-left:max(5%,3px);width:10px}"
                 "#c{height:min(50%,40px)}#d{height:200px}#e{height:min(50%,150px)}</style></head><body><div id=w><div id=a>x</div><div id=b>x</div>"
                 "<div id=c></div><div id=d><div id=e></div></div></div></body></html>", Url::parse("http://127.0.0.1:1/"));
     b.update();
@@ -2084,6 +2084,35 @@ void test_flex_column_lines() {
     }
 }
 
+// Quirks Mode 3.5 to 3.7: percentage heights, html and body fill the window; numbers of the reference engine
+void test_heights_in_quirks_mode() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<html style="overflow:hidden"><style>i{font-size:16px}</style>
+        <body id=body style="margin:8px"><div id=a style="height:auto"><div id=b><i id=c style="display:block;height:50%"></i></div></div>
+        <div id=d style="position:relative"><p id=e style="height:10%;margin:0"></p><img id=f height="10%" width=10></div>
+        <div id=g style="height:100px"><div><i id=h style="display:block;height:50%"></i></div></div>
+        <div style="position:absolute;width:9px"><i id=j style="display:block;height:50%"></i></div>
+        <table id=t height="20%" cellspacing=0 cellpadding=0><tr><td><i id=u style="display:block;height:50%"></i></table>
+        <div id=v style="overflow:hidden"><b id=w style="display:inline-block;height:5%"></b></div><div id=x style="display:flex"><i id=y style="height:5%"></i></div>)_", Url::parse("https://heights-in-quirks-mode.test/"));
+    b.update();
+    const struct { const char* id; float x, y, h; } want[] = {
+        {"body", 8, 8, 791.578}, {"a", 8, 8, 364}, {"b", 8, 8, 364}, {"c", 8, 8, 364}, {"d", 8, 372, 145.594}, {"e", 8, 372, 72.7969},
+        {"f", 8, 444.797, 72.7969}, {"g", 8, 517.594, 100}, {"h", 8, 517.594, 50}, {"j", 8, 617.594, 0}, {"t", 8, 617.594, 145.594},
+        {"u", 8, 653.984, 72.7969}, {"v", 8, 763.188, 36.3906}, {"w", 8, 763.188, 36.3906}, {"x", 8, 799.578, 0}, {"y", 8, 799.578, 0}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "heights_in_quirks_mode %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.h, w.x, w.y, w.h);
+        CHECK(ok);
+    }
+
+    b.load_html("<!doctype html><body id=k0 style='height:100%;margin:0'><div id=k1 style='height:50%'></div>x", Url::parse("https://standard.test/"));
+    b.update();
+    auto height = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box.h; };
+    CHECK(height("k0") < 40.0f && height("k1") == 0.0f);
+}
+
 // CSS Grid 9: static position in a grid box; numbers of the reference engine
 void test_absolute_in_grid() {
     Browser b(1280, 800, true);
@@ -2937,6 +2966,7 @@ void run_css_tests() {
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();
+    test_heights_in_quirks_mode();
     test_absolute_in_grid();
     test_line_without_font_size();
     test_fieldset_legend();
