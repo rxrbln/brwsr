@@ -424,18 +424,21 @@ struct ScopedExecDeadline {
     JSRuntime& rt;
     double prev_deadline;
     bool prev_timed_out;
-    ScopedExecDeadline(JSRuntime& r, double budget_ms)
-        : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {
-        double target = vmNowMs() + budget_ms;
-        if (prev_deadline <= 0.0 || target < prev_deadline) {
-            rt.execDeadlineMs = target;
-        }
+    explicit ScopedExecDeadline(JSRuntime& r)
+        : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {}
+    ScopedExecDeadline(JSRuntime& r, double budget_ms) : ScopedExecDeadline(r) {
+        start(budget_ms);
+    }
+    void start(double budget_ms) const {
+        const double target = vmNowMs() + budget_ms;
+        rt.execDeadlineMs = prev_deadline > 0.0 ? std::min(prev_deadline, target) : target;
         rt.execTimedOut = false;
     }
-    ~ScopedExecDeadline() {
+    void restore() const {
         rt.execDeadlineMs = prev_deadline;
         rt.execTimedOut = prev_timed_out;
     }
+    ~ScopedExecDeadline() { restore(); }
 };
 
 // Strip all Node.js host APIs from a JSRuntime (main page or Web Worker) so untrusted web JS
@@ -21555,9 +21558,21 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
     JSRuntime& rt = *state->rt;
     // Scale execution budget for large bundles and exclude parse/compile time so
     // multi-MB SPA bundles (e.g. Polymer/React apps) aren't aborted mid-init.
+#ifdef _WIN32
+    // A small inline launcher can synchronously initialize a large, already
+    // compiled application. Include the loaded runtime in its bounded budget.
+    const bool large_app = rt.protos.size() >= 10000;
+    const double exec_budget_ms = large_app ? 30000.0 :
+        std::clamp(6000.0 + static_cast<double>(code.size()) * 0.003, 6000.0, 30000.0);
+    const bool previous_jit = rt.jitEnabled;
+#else
     const double exec_budget_ms = std::clamp(6000.0 + static_cast<double>(code.size()) * 0.001, 6000.0, 18000.0);
+#endif
     std::string prev_parse_file = rt.currentParseFile;
     if (!script_url.empty()) rt.currentParseFile.assign(script_url.data(), script_url.size());
+    // A VM throw longjmps to ef, skipping destructors inside the success branch.
+    // Save the outer budget before setjmp, but start timing only after compilation.
+    ScopedExecDeadline deadline(rt);
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -21567,21 +21582,31 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
         Compiler comp(rt);
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
         JSClosure* cl = rt.newClosure(p);
-        JSVal res = JS_UNDEF;
-        {
-            ScopedExecDeadline deadline_guard(rt, exec_budget_ms);
-            res = rt.runFunc(cl, rt.globalThisVal, nullptr, 0);
-        }
+#ifdef _WIN32
+        // Avoid compiling thousands of one-shot startup functions. Later
+        // event handlers and hot loops still use the configured JIT tier.
+        if (code.size() >= 1024 * 1024) rt.jitEnabled = false;
+#endif
+        deadline.start(exec_budget_ms);
+        JSVal res = rt.runFunc(cl, rt.globalThisVal, nullptr, 0);
         if (!state->bridge.detached) {
-            ScopedExecDeadline micro_guard(rt, 5000.0);
+            deadline.start(5000.0);
             rt.drainMicrotasks();
         }
+        if (out_result) *out_result = rt.toString(res);
+        deadline.restore();
+#ifdef _WIN32
+        rt.jitEnabled = previous_jit;
+#endif
         rt.errTop = ef.prev;
         rt.currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
-        if (out_result) *out_result = rt.toString(res);
         return true;
     } else {
+        deadline.restore();
+#ifdef _WIN32
+        rt.jitEnabled = previous_jit;
+#endif
         rt.errTop = ef.prev;
         rt.currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
@@ -22024,7 +22049,7 @@ inline u32 cached_on_event_pid(DomBridge& br, JSRuntime& rt, std::string_view ev
 
 // Fast zero-allocation pre-check for mouse/pointer events: skips JSObject allocation
 // and 25+ property writes when no addEventListener, inline on* attr, or IDL on* handler exists.
-bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type) {
+bool lookup_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type) {
     if (!br.listener_type_counts.empty()) {
         std::string key(event_type);
         if (auto cit = br.listener_type_counts.find(key);
@@ -22075,6 +22100,20 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
     return false;
 }
 
+// Reading window.on* or document.on* may execute a proxy trap or a getter.
+bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type) {
+    ErrFrame frame;
+    rt.pushErrFrame(frame);
+    if (setjmp(frame.env) != 0) {
+        rt.errTop = frame.prev;
+        report_uncaught_error(rt, rt.thrownVal);
+        return false;
+    }
+    bool found = lookup_mouse_or_pointer_listener(br, rt, target, event_type);
+    rt.errTop = frame.prev;
+    return found;
+}
+
 } // namespace
 
 bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
@@ -22119,6 +22158,7 @@ bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, c
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
+    ScopedExecDeadline deadline_guard(rt, 5000.0);
     if (!has_mouse_or_pointer_listener(br, rt, target, event_type)) return true;
     const bool bubbles = !(event_type == "mouseenter" || event_type == "mouseleave");
     const bool cancelable = !(event_type == "mouseenter" || event_type == "mouseleave");
@@ -22167,6 +22207,7 @@ bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type,
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return true;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
+    ScopedExecDeadline deadline_guard(rt, 5000.0);
     if (!has_mouse_or_pointer_listener(br, rt, target, event_type)) return true;
     const bool bubbles = !(event_type == "pointerenter" || event_type == "pointerleave");
     const bool cancelable = !(event_type == "pointerenter" || event_type == "pointerleave" ||
@@ -22570,9 +22611,15 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames
     }
 
     if (br.detached) return;
+#ifdef _WIN32
+    // The Windows VM yields between jobs after 50 ms. A single promise
+    // callback needs its own execution limit, independent of the frame slice.
+    constexpr double micro_budget = 5000.0;
+#else
     const double micro_budget = (budget_ms > 0)
         ? std::min<double>(std::max<double>(8.0, static_cast<double>(budget_ms) * 2.0), 100.0)
         : 5000.0;
+#endif
     if (!rt.microtasks.empty() || !rt.nextTicks.empty()) {
         ScopedExecDeadline micro_guard(rt, micro_budget);
         drain_microtasks_safe(rt);
