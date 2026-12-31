@@ -4,10 +4,16 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
 namespace brwsr {
+
+// Computed lengths and percentages beyond this are cut, so that sums in layout stay finite and exact enough
+constexpr float kMaxLength = 33554428.0f;
+inline float limit_length(float v) { return std::isnan(v) ? 0.0f : std::clamp(v, -kMaxLength, kMaxLength); }
 
 struct MathOp {
     enum class Kind : uint8_t {

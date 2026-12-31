@@ -4,7 +4,6 @@
 
 #include "css/length_math.h"
 
-#include <algorithm>
 #include <atomic>
 #include <utility>
 #ifndef BRWSR_KRNL
@@ -98,6 +97,7 @@ float MathRef::eval(float percent_base) const {
             break;
         }
         }
+        v.back() = limit_length(v.back());
     }
     return v.empty() ? 0.0f : v.back();
 }

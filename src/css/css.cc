@@ -11,6 +11,7 @@
 #include <climits>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #ifndef BRWSR_KRNL
@@ -2750,6 +2751,24 @@ std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_un
         }
     }
     return out;
+}
+
+size_t scan_css_number(std::string_view s, float& out) {
+    auto digits = [&](size_t i) {
+        while (i < s.size() && is_ascii_digit(s[i])) ++i;
+        return i;
+    };
+    const size_t begin = !s.empty() && (s[0] == '+' || s[0] == '-') ? 1 : 0;
+    size_t n = digits(begin);
+    if (n < s.size() && s[n] == '.' && digits(n + 1) > n + 1) n = digits(n + 1);
+    if (n == begin) return 0;
+    if (n < s.size() && (s[n] == 'e' || s[n] == 'E')) {
+        const size_t exp = n + 1 < s.size() && (s[n + 1] == '+' || s[n + 1] == '-') ? n + 2 : n + 1;
+        if (digits(exp) > exp) n = digits(exp);
+    }
+    if (!parse_float(s.substr(0, n), out)) return 0;
+    out = std::clamp(out, -std::numeric_limits<float>::max(), std::numeric_limits<float>::max());
+    return n;
 }
 
 Stylesheet parse_css(std::string_view css, const MediaEnv& env, std::string_view base_url) {

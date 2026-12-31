@@ -6,11 +6,13 @@
 
 #include "abi/utf8.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -145,7 +147,7 @@ inline bool parse_int(std::string_view s, int& out) {
         v = std::strtol(tmp.c_str(), &end, 10);
         if (end == tmp.c_str()) return false;
     }
-    out = static_cast<int>(v);
+    out = static_cast<int>(std::clamp<long>(v, std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
     return true;
 }
 

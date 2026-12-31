@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
@@ -1115,6 +1116,49 @@ void test_grid_auto_repeat() {
     }
 }
 
+// Numbers with exponents; `e` also starts the unit em
+void test_number_syntax() {
+    const struct { const char* text; size_t len; float value; } nums[] = {
+        {"1e3px", 3, 1000}, {"1em", 1, 1}, {"1e", 1, 1}, {"1e+2%", 4, 100}, {"-1.5E-1x", 7, -0.15f}, {"+.5", 3, 0.5f}, {"1.", 1, 1}, {"1.e3", 1, 1},
+        {".", 0, 0}, {"-", 0, 0}, {"inf", 0, 0}, {"nan", 0, 0}, {"0x10", 1, 0}, {"", 0, 0}, {"1e+", 1, 1}, {"1-2", 1, 1}};
+    for (const auto& c : nums) {
+        float v = 0;
+        const size_t len = scan_css_number(c.text, v);
+        if (len != c.len || std::fabs(v - c.value) > 1e-5f) std::fprintf(stderr, "number: '%s' has %zu characters, value %g\n", c.text, len, v);
+        CHECK(len == c.len && std::fabs(v - c.value) <= 1e-5f);
+    }
+    float v = 0;
+    CHECK(scan_css_number("1e999", v) == 5 && std::isfinite(v) && scan_css_number("-1e999px", v) == 6 && std::isfinite(v));
+
+    const struct { const char* value; float px; } lengths[] = {
+        {"1e3px", 1000}, {"1e1em", 160}, {"1em", 16}, {"5e-1px", 0.5f}, {"calc(1e2px + 1em)", 116}, {"1E2Px", 100}, {"inf", 7}, {"nan", 7}, {"infpx", 7},
+        {"0x10px", 7}, {"1e3", 1000}};
+    for (const auto& c : lengths) {
+        Styled p(std::string("#x { width: 7px; width: ") + c.value + " }", "<div id=x></div>");
+        const float w = p["x"].width.resolve(100, 16, 16, 1280, 800);
+        if (std::fabs(w - c.px) > 0.001f) std::fprintf(stderr, "width: %s is %g\n", c.value, w);
+        CHECK(std::fabs(w - c.px) <= 0.001f);
+    }
+    for (const char* huge : {"1e38px", "1e999px", "calc(1e38px * 10)", "calc(1e38px + 1e38px + 1e38px + 1e38px)", "1e38%", "1e38em", "1e38vw",
+                             "calc(1e38% + 1px)", "calc(1% + 1e38px)", "calc(1e38% * 1e38 + 1e38px)", "min(1e38%, 1e38px)", "max(1%, 1e38px)", "calc(min(1e38%, 1e38px) * 1e38)",
+                             "calc(1px + max(1%, calc(1e38% + min(50%, 1e38px)) * 1e38))"}) {
+        Styled p(std::string("#x { width: ") + huge + "; margin-left: -" + (huge[0] == 'c' ? "1px" : huge) + " }", "<div id=x></div>");
+        const float w = p["x"].width.resolve(100, 16, 16, 1280, 800);
+        if (!(w > 1e7f && w < 4e7f)) std::fprintf(stderr, "width: %s is %g\n", huge, w);
+        CHECK(w > 1e7f && w < 4e7f && std::isfinite(p["x"].margin.left.value));
+    }
+    for (const char* zero : {"calc((1e38% * 1e38) * 0)", "calc(min(1e38%, 1e38px) * 1e38 * 0)", "calc(1e38px * 1e38 * 0)", "calc(min(0%, 1px) * 1e38 * 1e38)"}) {
+        Styled p(std::string("#x { width: ") + zero + " }", "<div id=x></div>");
+        CHECK(p["x"].width.resolve(1000, 16, 16, 1280, 800) == 0.0f);
+    }
+    const struct { const char* value; int z; } orders[] = {
+        {"calc(1e38)", std::numeric_limits<int>::max()}, {"calc(-1e38)", std::numeric_limits<int>::min()}, {"calc(1e38 * 1e38 * 0)", 0}, {"calc(2 * 3)", 6},
+        {"99999999999999999999", std::numeric_limits<int>::max()}, {"-99999999999", std::numeric_limits<int>::min()}};
+    for (const auto& c : orders) CHECK(Styled(std::string("#x { z-index: ") + c.value + " }", "<div id=x></div>")["x"].z_index == c.z);
+    Styled p("#x { transform: rotate(1e2deg); line-height: 2e1px; opacity: 5e-1 }", "<div id=x></div>");
+    CHECK(p["x"].line_height_px == 20.0f && p["x"].opacity == 0.5f && !p["x"].transforms.empty());
+}
+
 } // namespace
 
 void run_css_tests() {
@@ -1143,4 +1187,5 @@ void run_css_tests() {
     test_line_height_inheritance();
     test_math_with_percentages();
     test_grid_auto_repeat();
+    test_number_syntax();
 }

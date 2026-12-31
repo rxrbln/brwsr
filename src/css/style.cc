@@ -194,22 +194,12 @@ struct CalcParser {
             }
         }
 
-        size_t start = i;
-        if (expr[i] == '+' || expr[i] == '-') ++i;
-        while (i < n && (is_ascii_digit(expr[i]) || expr[i] == '.')) ++i;
-        if (i > start && i < n && (expr[i] == 'e' || expr[i] == 'E')) {
-            size_t epos = i + 1;
-            if (epos < n && (expr[epos] == '+' || expr[epos] == '-')) ++epos;
-            if (epos < n && is_ascii_digit(expr[epos])) {
-                i = epos;
-                while (i < n && is_ascii_digit(expr[i])) ++i;
-            }
-        }
-        size_t ustart = i;
-        while (i < n && (is_ascii_alpha(expr[i]) || expr[i] == '%')) ++i;
-        if (ustart == start) return {};
         float v = 0.0f;
-        if (!parse_float(expr.substr(start, ustart - start), v)) return {};
+        const size_t len = scan_css_number(expr.substr(i), v);
+        if (len == 0) return {};
+        i += len;
+        const size_t ustart = i;
+        while (i < n && (is_ascii_alpha(expr[i]) || expr[i] == '%')) ++i;
         std::string_view u = expr.substr(ustart, i - ustart);
         if (u == "%") return {v, 0.0f, true};
         if (ascii_ieq(u, "em")) return {0.0f, v * font_px, true};
@@ -329,15 +319,14 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
         CalcVal cv = eval_calc_expr(s, font_px, root_px, vw, vh);
         if (!cv.ok) return false;
         if (!cv.ops.empty()) out = Length::math_expr(std::move(cv.ops));
-        else out = (std::fabs(cv.pct) < 1e-6f) ? Length::px(cv.px) : Length::calc(cv.pct, cv.px);
+        else out = (std::fabs(cv.pct) < 1e-6f) ? Length::px(limit_length(cv.px)) : Length::calc(limit_length(cv.pct), limit_length(cv.px));
         return true;
     }
 
     float v = 0.0f;
-    if (!parse_float(s, v)) return false;
-
-    size_t u = 0;
-    while (u < s.size() && (is_ascii_digit(s[u]) || s[u] == '.' || s[u] == '-' || s[u] == '+')) ++u;
+    const size_t u = scan_css_number(s, v);
+    if (u == 0) return false;
+    v = limit_length(v);
     std::string_view unit = trim_view(s.substr(u));
     if (unit.empty() || ascii_ieq(unit, "px")) out = {v, 0, Length::Unit::Px};
     else if (unit == "%") out = {v, 0, Length::Unit::Percent};
@@ -1135,16 +1124,7 @@ bool validate_property_syntax_atom(std::string_view syn, std::string_view val, C
     }
     if (ascii_ieq(syn, "<number>")) {
         float v = 0.0f;
-        if (!parse_float(val, v)) return false;
-        size_t u = 0;
-        if (u < val.size() && (val[u] == '+' || val[u] == '-')) ++u;
-        while (u < val.size() && (is_ascii_digit(val[u]) || val[u] == '.')) ++u;
-        if (u < val.size() && (val[u] == 'e' || val[u] == 'E')) {
-            ++u;
-            if (u < val.size() && (val[u] == '+' || val[u] == '-')) ++u;
-            while (u < val.size() && is_ascii_digit(val[u])) ++u;
-        }
-        return u == val.size();
+        return scan_css_number(val, v) == val.size();
     }
     if (ascii_ieq(syn, "<integer>")) {
         int iv = 0;
@@ -1152,9 +1132,8 @@ bool validate_property_syntax_atom(std::string_view syn, std::string_view val, C
     }
     if (ascii_ieq(syn, "<angle>")) {
         float v = 0.0f;
-        if (!parse_float(val, v)) return false;
-        size_t u = 0;
-        while (u < val.size() && (is_ascii_digit(val[u]) || val[u] == '.' || val[u] == '+' || val[u] == '-' || val[u] == 'e' || val[u] == 'E')) ++u;
+        const size_t u = scan_css_number(val, v);
+        if (u == 0) return false;
         std::string_view unit = trim_view(val.substr(u));
         return ascii_ieq(unit, "deg") || ascii_ieq(unit, "rad") || ascii_ieq(unit, "grad") ||
                ascii_ieq(unit, "turn") || (unit.empty() && v == 0.0f);
@@ -1632,13 +1611,11 @@ void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string
 
 // Whether no number in the value has a unit, also inside of calc()
 bool is_unitless(std::string_view v) {
-    auto digit = [&](size_t i) { return i < v.size() && is_ascii_digit(v[i]); };
-    for (size_t i = 0; i < v.size(); ++i) {
-        if (!digit(i)) continue;
-        while (digit(i) || (i < v.size() && v[i] == '.')) ++i;
-        if (i < v.size() && (v[i] == 'e' || v[i] == 'E') && (digit(i + 1) || (i + 1 < v.size() && (v[i + 1] == '-' || v[i + 1] == '+') && digit(i + 2))))
-            for (i += 2; digit(i);) ++i;
-        if (i < v.size() && (v[i] == '%' || is_ascii_alpha(v[i]))) return false;
+    for (size_t i = 0; i < v.size();) {
+        float num = 0.0f;
+        const size_t len = is_ascii_digit(v[i]) || v[i] == '.' ? scan_css_number(v.substr(i), num) : 0;
+        i += std::max<size_t>(1, len);
+        if (len > 0 && i < v.size() && (v[i] == '%' || is_ascii_alpha(v[i]))) return false;
     }
     return true;
 }
@@ -2071,7 +2048,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         } else if (ascii_istarts_with(val, "calc(") && has_matching_outer_paren(val, 4)) {
             CalcVal cv = eval_calc_expr(val.substr(5, val.size() - 6), fp, root_font, vw, vh);
             if (cv.ok && cv.is_px()) {
-                st.z_index = static_cast<int>(std::lround(cv.px));
+                constexpr double lo = std::numeric_limits<int>::min(), hi = std::numeric_limits<int>::max();
+                st.z_index = std::isnan(cv.px) ? 0 : static_cast<int>(std::lround(std::clamp<double>(cv.px, lo, hi)));
                 st.z_index_auto = false;
             }
         } else if (parse_int(val, st.z_index)) {
@@ -2666,9 +2644,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             auto parse_angle_rad = [](std::string_view s, float& out_rad) -> bool {
                 s = trim_view(s);
                 float v = 0.0f;
-                if (!parse_float(s, v)) return false;
-                size_t u = 0;
-                while (u < s.size() && (is_ascii_digit(s[u]) || s[u] == '.' || s[u] == '-' || s[u] == '+' || s[u] == 'e' || s[u] == 'E')) ++u;
+                const size_t u = scan_css_number(s, v);
+                if (u == 0) return false;
                 std::string_view unit = trim_view(s.substr(u));
                 constexpr float kDegToRad = 0.017453292519943295f;
                 if (ascii_ieq(unit, "deg")) { out_rad = v * kDegToRad; return true; }
@@ -2909,9 +2886,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             auto parse_angle_deg = [](std::string_view tok, float& deg_out) -> bool {
                 tok = trim_view(tok);
                 float v = 0.0f;
-                if (!parse_float(tok, v)) return false;
-                size_t u = 0;
-                while (u < tok.size() && (is_ascii_digit(tok[u]) || tok[u] == '.' || tok[u] == '+' || tok[u] == '-' || tok[u] == 'e' || tok[u] == 'E')) ++u;
+                const size_t u = scan_css_number(tok, v);
+                if (u == 0) return false;
                 std::string_view unit = trim_view(tok.substr(u));
                 if (ascii_ieq(unit, "deg")) { deg_out = v; return true; }
                 if (ascii_ieq(unit, "rad")) { deg_out = v * (180.0f / 3.14159265358979323846f); return true; }

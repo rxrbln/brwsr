@@ -204,13 +204,13 @@ struct Length {
         case Unit::MinContent:
         case Unit::FitContent: return 0.0f;
         case Unit::Px:         return value;
-        case Unit::Percent:    return ref_px * (value * 0.01f);
-        case Unit::Em:         return value * font_px;
-        case Unit::Rem:        return value * root_font_px;
-        case Unit::Vw:         return vw * (value * 0.01f);
-        case Unit::Vh:         return vh * (value * 0.01f);
+        case Unit::Percent:    return limit_length(ref_px * (value * 0.01f));
+        case Unit::Em:         return limit_length(value * font_px);
+        case Unit::Rem:        return limit_length(value * root_font_px);
+        case Unit::Vw:         return limit_length(vw * (value * 0.01f));
+        case Unit::Vh:         return limit_length(vh * (value * 0.01f));
         case Unit::Fr:         return value;
-        case Unit::Calc:       return math ? math.eval(ref_px) : ref_px * (calc_pct * 0.01f) + value;
+        case Unit::Calc:       return math ? math.eval(ref_px) : limit_length(ref_px * (calc_pct * 0.01f) + value);
         }
         return 0.0f;
     }

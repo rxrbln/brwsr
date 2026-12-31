@@ -450,6 +450,10 @@ struct MediaEnv {
 
 bool eval_media_query(std::string_view mq, const MediaEnv& env);
 bool eval_media_query(std::string_view mq, float viewport_w, float viewport_h);
+// Reads the number at the start of `s` (CSS Syntax L3 §4.3.12), such as the 1e3 of `1e3px`, limited to the range of
+// float. Returns its length, 0 for none.
+size_t scan_css_number(std::string_view s, float& out);
+
 Stylesheet parse_css(std::string_view css, const MediaEnv& env, std::string_view base_url = {});
 Stylesheet parse_css(std::string_view css, float viewport_w = 1280.0f, float viewport_h = 800.0f,
                      std::string_view base_url = {});
