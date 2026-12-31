@@ -93,7 +93,8 @@ public:
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
     using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
     // The page changed its address without a load; `fragment`: it went to a place in the page
-    using UrlHandler = std::function<void(std::string_view url, bool replace, bool fragment, uint32_t state_key)>;
+    // Returns whether the browser accepts it; nothing changes otherwise
+    using UrlHandler = std::function<bool(std::string_view url, bool replace, bool fragment, uint32_t state_key)>;
     using LinkHandler = std::function<void(Node* link)>; // a script clicked it
     struct HistoryHandlers {
         std::function<void(int delta)> go; // later, not in the call

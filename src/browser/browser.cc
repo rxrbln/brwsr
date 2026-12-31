@@ -1364,11 +1364,19 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         submit_form(form, submitter, false, true);
     });
     _js.set_url_handler([this](std::string_view url, bool replace, bool fragment, uint32_t state_key) {
+        const Url to = Url::parse(url);
+        const std::string own = document_origin(_current_url);
         const uint32_t id = _js.active_document_id();
         // A frame may send the page to another place in it, but only the page's own site may rename it
-        const bool allowed = script_may_navigate_page() && (fragment || id == 0 || document_origin(client_url(id)) == document_origin(_current_url));
-        if (!allowed) return log_console("[security] Blocked change of the page's address by a frame");
+        const bool own_script = id == 0 || (own != "null" && document_origin(client_url(id)) == own);
+        const bool in_place = same_document(to) && (fragment || own_script);
+        const bool renamed = own_script && own != "null" && to.valid && to.scheme != "file" && document_origin(to) == own;
+        if (!script_may_navigate_page() || (!in_place && !renamed)) {
+            log_console("[security] Blocked change of the page's address to " + std::string(url));
+            return false;
+        }
         document_url_changed(url, replace, fragment, state_key);
+        return true;
     });
     _js.set_link_handler([this](Node* link) { follow_link(link, true); });
     _js.set_history_handlers({[this](int delta) {
@@ -3888,10 +3896,18 @@ void Browser::run_scripts(Node* root) {
 }
 
 bool Browser::same_document(const Url& u) const {
-    Url a = _current_url, b = u;
-    a.fragment.clear();
-    b.fragment.clear();
-    return _doc && a.valid && b.valid && a.str() == b.str();
+    // Scripts send addresses with these characters encoded
+    const auto key = [](const Url& url) {
+        const std::string s = url.str();
+        std::string out;
+        for (char c : std::string_view(s).substr(0, s.find('#'))) {
+            const unsigned char uc = static_cast<unsigned char>(c);
+            if (uc > 0x20 && uc < 0x7F && std::string_view("\"'<>`{}|\\^").find(c) == std::string_view::npos) out += c;
+            else out += {'%', "0123456789ABCDEF"[uc >> 4], "0123456789ABCDEF"[uc & 15]};
+        }
+        return out;
+    };
+    return _doc && _current_url.valid && u.valid && key(_current_url) == key(u);
 }
 
 void Browser::go_to_fragment(const Url& u, bool replace) {

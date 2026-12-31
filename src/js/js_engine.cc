@@ -8017,6 +8017,7 @@ R"JS(
 
   // --- location & history ---
   function parseUrlParts(raw, base) {
+    raw = String(raw).replace(/[\t\n\r]/g, '');
     try {
       const u = base ? new G.URL(raw, base) : new G.URL(raw);
       return {
@@ -8037,17 +8038,14 @@ R"JS(
   function _navTo(target, replace) {
     const prev = _loc;
     const next = parseUrlParts(String(target), prev.href);
-    _loc = next;
     const sameDoc = prev.origin === next.origin && prev.pathname === next.pathname && prev.search === next.search;
     if (sameDoc) {
-      _histState = null;
-      _urlChanged(!!replace || prev.href === next.href, true);
-      if (prev.href !== next.href) {
+      if (_changeUrl(next, null, !!replace || prev.href === next.href, true) && prev.href !== next.href) {
         _fireWindow(new G.HashChangeEvent('hashchange', { oldURL: prev.href, newURL: next.href }));
       }
       return;
     }
-    if (/^javascript:/i.test(String(target || '').trim())) return;
+    if (next.protocol === 'javascript:') return;
     if (typeof _H.__brwsr_navigate === 'function') _H.__brwsr_navigate(next.href, !!replace, false);
   }
   const locationObj = {
@@ -8068,10 +8066,10 @@ R"JS(
     get hash() { return _loc.hash; },
     set hash(v) {
       const prev = _loc.href;
-      try { const u = new G.URL(_loc.href); u.hash = String(v); _loc = parseUrlParts(u.href); } catch (_) {}
-      if (prev !== _loc.href) _histState = null;
-      _urlChanged(prev === _loc.href, true);
-      if (prev !== _loc.href) {
+      const u = new G.URL(prev);
+      u.hash = String(v);
+      const same = u.href === prev;
+      if (_changeUrl(same ? _loc : parseUrlParts(u.href), same ? _histState : null, same, true) && !same) {
         _fireWindow(new G.HashChangeEvent('hashchange', { oldURL: prev, newURL: _loc.href }));
       }
     },
@@ -8128,10 +8126,16 @@ R"JS(
     Object.defineProperty(h, 'go', { value: function go(delta) { _histGo(delta); }, writable: true, enumerable: true, configurable: true });
     return h;
   }
-  function _urlChanged(replace, fragment) {
-    if (!replace) _histKey = ++_histLast;
-    _histStates.set(_histKey, _histState);
-    if (typeof _H.__brwsr_url_changed === 'function') _H.__brwsr_url_changed(_loc.href, _loc.hash, replace, fragment, _histKey);
+  // The browser decides: without its consent nothing changes here
+  function _changeUrl(next, state, replace, fragment) {
+    const key = replace ? _histKey : _histLast + 1;
+    if (typeof _H.__brwsr_url_changed === 'function' && !_H.__brwsr_url_changed(next.href, next.hash, replace, fragment, key)) return false;
+    _loc = next;
+    _histKey = key;
+    if (!replace) _histLast = key;
+    _histState = state;
+    _histStates.set(key, state);
+    return true;
   }
   // The browser goes to an entry of this document; returns whether it restores the scroll position
   _H.__brwsr_traverse = function(href, key) {
@@ -8148,16 +8152,16 @@ R"JS(
   };
   function _setState(state, url, replace) {
     state = state === undefined ? null : G.structuredClone(state);
+    let next = _loc;
     if (url !== undefined && url !== null && url !== '') {
-      const next = parseUrlParts(String(url), (G.document && G.document.baseURI) || _loc.href);
+      next = parseUrlParts(String(url), (G.document && G.document.baseURI) || _loc.href);
       const http = /^https?:$/.test(_loc.protocol);
       if (next.protocol !== _loc.protocol || next.host !== _loc.host ||
           (!http && (next.pathname !== _loc.pathname || next.search !== _loc.search)))
         throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
-      _loc = next;
     }
-    _histState = state;
-    _urlChanged(replace, false);
+    if (!_changeUrl(next, state, replace, false))
+      throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
   }
   History.prototype.pushState = function(state, _unused, url) {
     if (this === G.history) _setState(state, url, false);
@@ -18705,16 +18709,18 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_set_doc_css"));
     set_hook(b, rt, "__brwsr_url_changed", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br || !br->doc || argc < 5) return JS_UNDEF;
+        if (!br || !br->doc || argc < 5) return JS_FALSE;
+        std::string url = r->toString(a[0]);
+        if (br->url_handler && *br->url_handler &&
+            !(*br->url_handler)(url, isTruthy(a[2]), isTruthy(a[3]), static_cast<uint32_t>(toNumber(a[4])))) return JS_FALSE;
+        br->url = std::move(url);
         std::string h = r->toString(a[1]);
         if (!h.empty() && h[0] == '#') h.erase(0, 1);
         if (br->doc->url_hash != h) {
             br->doc->url_hash = std::move(h);
             mark_dom_mutated(br->doc, nullptr, true, true);
         }
-        br->url = r->toString(a[0]);
-        if (br->url_handler && *br->url_handler) (*br->url_handler)(br->url, isTruthy(a[2]), isTruthy(a[3]), static_cast<uint32_t>(toNumber(a[4])));
-        return JS_UNDEF;
+        return JS_TRUE;
     }, "__brwsr_url_changed"));
     set_hook(b, rt, "__brwsr_history_go", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);

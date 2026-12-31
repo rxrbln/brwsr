@@ -1254,6 +1254,42 @@ void test_script_clicks_follow_links() {
 #endif
 }
 
+// Script sees the address the browser has: what the browser refuses changes nothing, and a load only counts once it is there.
+void test_refused_address_changes() {
+    const std::string at = "http://127.0.0.1:1/dir/p\xC3\xA4ge";
+    const char* const tries[] = {"top.location.hash = 'x'", "top.location.href = '#x'", "top.location.href = '/other'", "top.location.replace('/other#x')",
+                                 "top.history.pushState(1, '', '#x')", "top.history.pushState(1, '', '/other')", "top.history.replaceState(1, '')", "top.history.back()"};
+    for (const char* sandbox : {"", "sandbox='allow-scripts allow-same-origin'"}) {
+        for (const char* code : tries) {
+            Browser b(400, 300, true);
+            b.load_html("<html><body><iframe id=f " + std::string(sandbox) + " srcdoc='<p>x</p>'></iframe></body></html>", Url::parse(at));
+            b.tick_frame(true, 0.016f);
+            auto eval = [&](const std::string& c) {
+                std::string r, e;
+                return b.js_engine().eval(c, &r, &e) ? r : "error: " + e;
+            };
+            eval("history.pushState(0, '', '?0'); var before = location.href, n = history.length, events = 0; onhashchange = onpopstate = function() { ++events }");
+            const std::string before = b.current_url().str();
+            Node* f = b.document()->get_element_by_id("f");
+            b.js_engine().eval_in_iframe(f, code, at);
+            const bool leaves = b.has_pending_navigation();
+            CHECK(eval("before === location.href || location.href.slice(-2) === '#x' || location.pathname === '/other'") == "true");
+            CHECK((Url::parse(eval("location.href")).fragment == b.current_url().fragment) && (!leaves || eval("before === location.href") == "true"));
+            if (*sandbox) {
+                CHECK(eval("before === location.href && n === history.length && history.state === 0") == "true");
+                b.tick_frame(true, 0.016f);
+                CHECK(eval("events") == "0" && b.current_url().str() == before && !leaves);
+            }
+        }
+    }
+    // A page without an origin is not renamed, only moved
+    Browser d(400, 300, true);
+    d.load_html("<p>x</p>", Url::parse("data:text/html,x"));
+    std::string r;
+    CHECK(d.js_engine().eval("var e = ''; try { history.pushState(1, '', 'data:text/html,y') } catch (x) { e = x.name }"
+                             "history.pushState(2, '', '#a'); location.hash = 'b'; e + ' ' + location.hash + history.length", &r) && r == "SecurityError #b3");
+}
+
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
     const Url u = Url::parse("http://127.0.0.1:1/");
@@ -1529,6 +1565,7 @@ void run_life_tests() {
     test_frame_fragment_navigation();
     test_history_traversal();
     test_script_clicks_follow_links();
+    test_refused_address_changes();
     test_cancelled_load();
     test_handlers_destroy_target();
     test_hover_path_survives_handlers();
