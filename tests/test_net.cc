@@ -2270,7 +2270,7 @@ const xhr = (n, u, cred) => new Promise(done => {
     const std::string self = Url::parse(page.url("/")).origin();
     CHECK(header_of(other.last("GET /open"), "Origin") == self);
     const auto puts = other.requests("PUT /mine");
-    CHECK(puts.size() == 3 && header_of(puts[0], "x-a") == "1" && header_of(puts[0], "Cookie") == "(none)");
+    CHECK(puts.size() == 3 && header_of(puts[0], "X-A") == "1" && header_of(puts[0], "Cookie") == "(none)");
     for (size_t i = 1; i < puts.size(); ++i)
         CHECK(header_of(puts[i], "Cookie") == "(none)" && has(puts[i], "\r\n\r\nkept"));
     CHECK(has(page.last("patch "), "patch /none HTTP/1.1"));

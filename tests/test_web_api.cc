@@ -1,0 +1,279 @@
+// Regression tests for the web APIs that the pages of tests/top100_sites.txt need
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "browser/browser.h"
+#include "html/parser.h"
+#include "js/js_engine.h"
+
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+void record_test_result(bool ok, const char* file, int line, const char* expr);
+void run_web_api_tests();
+
+namespace {
+
+#define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
+
+struct Page {
+    std::unique_ptr<brwsr::Document> doc;
+    brwsr::JsEngine js;
+
+    explicit Page(const char* html) : doc(brwsr::parse_html(html)) {
+        js.set_virtual_time(true);
+        js.attach(doc.get(), "https://example.com/app/", 1280, 900);
+    }
+    std::string eval(const char* code) {
+        std::string res, err;
+        return js.eval(code, &res, &err) ? res : "error: " + err;
+    }
+    bool expect(const char* code, const char* want) {
+        std::string got = eval(code);
+        if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want);
+        return got == want;
+    }
+};
+
+void test_console() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("['log','info','warn','error','debug','dirxml','group','groupCollapsed','groupEnd','clear','trace','table','assert','count','countReset','time','timeEnd','timeLog','dir']"
+                   ".filter(n => typeof console[n] !== 'function').join()", ""));
+    std::vector<std::string> logs;
+    p.js.drain_console_logs(logs);
+    logs.clear();
+    p.eval("console.group('G'); console.info('in'); console.groupEnd(); console.groupEnd(); console.log('out'); (function f() { console.trace('here'); })();"
+           "console.table([{ a: 1, b: 2 }, { a: 3, c: 'x' }]); console.table(5)");
+    p.js.drain_console_logs(logs);
+    CHECK(logs.size() == 6);
+    if (logs.size() == 6) {
+        CHECK(logs[0] == "[log] G" && logs[1] == "[info]   in" && logs[2] == "[log] out");
+        CHECK(logs[3].find("Trace: here\n") != std::string::npos && logs[3].find("at f") != std::string::npos);
+        CHECK(logs[4] == "[log] (index) | a | b | c\n0       | 1 | 2 |  \n1       | 3 |   | x");
+        CHECK(logs[5] == "[log] 5");
+    }
+    p.eval("console.log('x'); console.clear()");
+    logs.clear();
+    p.js.drain_console_logs(logs);
+    CHECK(logs.empty());
+}
+
+void test_timer_arguments() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("var o = [], id = setTimeout('o.push(this === window)', 0), iv = setInterval(() => {}, 1e6); clearInterval(iv); [typeof id, id > 0, typeof iv, iv !== id].join()", "number,true,number,true"));
+    CHECK(p.expect("setTimeout((a, b) => o.push(a + b), 1, 'x', 'y'); setTimeout({ toString() { return 'o.push(1)'; } }, '2'); setTimeout(() => o.push('wraps'), 2 ** 32 + 3);"
+                   "setTimeout(() => o.push('late'), 1e7); clearTimeout(setTimeout(() => o.push('cleared'), 0));"
+                   "try { setTimeout(); } catch (e) { o.push(e.name); } o.join()", "TypeError"));
+    p.js.tick_timers(50.0);
+    CHECK(p.expect("o.join()", "TypeError,true,xy,1,wraps"));
+    p.eval("var n = 0; iv = setInterval('if (++n === 3) clearInterval(iv)', 10)");
+    for (int i = 0; i < 10; ++i) p.js.tick_timers(20.0);
+    CHECK(p.expect("n", "3"));
+
+    // The source text of a frame finds the names of the frame
+    brwsr::Browser b(200, 100, true);
+    CHECK(b.load_html("<script>var here = 'page', got = '';</script><iframe srcdoc=\"<script>var here = 'frame'; setTimeout('parent.got = here', 0)</script>\"></iframe>", brwsr::Url::parse("https://example.com/")));
+    std::string res;
+    for (int i = 0; i < 20; ++i) b.tick_frame(false, 1.0f / 60.0f);
+    CHECK(b.js_engine().eval("got", &res) && res == "frame");
+}
+
+// In an element like <script> innerHTML is text, whatever it looks like
+void test_raw_text_markup() {
+    Page p("<html><head></head><body></body></html>");
+    p.eval("var code = 'var i=0,a=[1,2];for(;i<a.length;i++){}window.ran=(window.ran||0)+(i>0&&1);//<b>&lt;</b></script >'.replace(' >', '');"
+           "var set = (t, v) => { const e = document.createElement(t); e.innerHTML = v; return e; }");
+    CHECK(p.expect("var s = set('script', code + '<i>'); [s.childNodes.length, s.text === code + '<i>', s.innerHTML === code + '<i>'].join()", "1,true,true"));
+    CHECK(p.expect("['script', 'style', 'xmp', 'iframe', 'noembed', 'noframes'].map(t => { const e = set(t, 'a<b>c</b>&lt;'); return e.childNodes.length + e.textContent + (e.innerHTML === e.textContent); }).join()",
+                   "1a<b>c</b>&lt;true,1a<b>c</b>&lt;true,1a<b>c</b>&lt;true,1a<b>c</b>&lt;true,1a<b>c</b>&lt;true,1a<b>c</b>&lt;true"));
+    CHECK(p.expect("['title', 'textarea'].map(t => { const e = set(t, 'a<b>c</b>&lt;'); return e.childNodes.length + e.textContent + '|' + e.innerHTML; }).join()",
+                   "1a<b>c</b><|a&lt;b&gt;c&lt;/b&gt;&lt;,1a<b>c</b><|a&lt;b&gt;c&lt;/b&gt;&lt;"));
+    CHECK(p.expect("s = document.createElement('style'); s.insertAdjacentHTML('beforeend', 'a > b {}<i>'); s.childNodes.length + s.textContent", "1a > b {}<i>"));
+    CHECK(p.expect("var d = set('div', '<style>a<b</style><p>x</p>'); [d.childNodes.length, d.firstChild.textContent, d.lastChild.localName].join()", "2,a<b,p"));
+
+    // Such a script runs when it gets into the document
+    brwsr::Browser b(200, 100, true);
+    CHECK(b.load_html("<body><script>var s = document.createElement('script'); s.innerHTML = 'var i = 0; for (; i<3; i++) {} window.ran = i>2;'; document.body.append(s);</script></body>",
+                      brwsr::Url::parse("https://example.com/")));
+    std::string res;
+    CHECK(b.js_engine().eval("window.ran", &res) && res == "true");
+}
+
+// An inline script that a script inserts has run when the insertion returns
+void test_immediate_scripts() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body><iframe id=f srcdoc='<p>x'></iframe><script id=outer>var log = [], S = (t) => { const s = document.createElement('script'); s.textContent = t; return s; };"
+                      "addEventListener('error', e => { log.push('error ' + e.message.replace(/^Uncaught /, '')); e.preventDefault(); });"
+                      "document.body.appendChild(S('log.push(1)')); log.push('a');"
+                      "document.head.insertBefore(S('log.push(2, document.currentScript.parentNode.localName)'), null).remove(); log.push(document.currentScript.id);"
+                      "Promise.resolve().then(() => log.push('job')); document.body.append(S('Promise.resolve().then(() => log.push(\"inner job\"))'), S('log.push(3)'), S('log.push(4)')); log.push('b');"
+                      "const e = document.createElement('script'); document.body.append(e); e.textContent = 'log.push(5)'; e.textContent = 'log.push(\"again\")';"
+                      "const h = document.createElement('script'); document.body.append(h); h.innerHTML = 'if (1 < 2) log.push(6)';"
+                      "document.body.append(S('throw new Error(\"x\")')); log.push('c');"
+                      "const d = document.createElement('div'); d.append(S('log.push(7)')); log.push('d'); document.body.replaceChild(d, h); log.push('e');"
+                      "document.body.append(S('document.body.append(S(\"log.push(8)\")); log.push(9)'));"
+                      "</script></body>", brwsr::Url::parse("https://example.com/")));
+    std::string res;
+    CHECK(b.js_engine().eval("log.join()", &res));
+    const std::string want = "1,a,2,head,outer,3,4,b,5,6,error x,c,d,7,e,8,9,job,inner job";
+    if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+    CHECK(res == want);
+    for (int i = 0; i < 20; ++i) b.tick_frame(false, 1.0f / 60.0f);
+    CHECK(b.js_engine().eval("log = []; { const w = f.contentWindow, s = w.document.createElement('script'); s.textContent = 'parent.log.push(document !== parent.document)'; w.document.body.append(s); } log.join()", &res) && res == "true");
+
+    brwsr::Browser c(400, 300, true);
+    CHECK(c.load_html("<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n'\"><body><script nonce=n>var log = []; for (const n of ['', 'n']) { const s = document.createElement('script'); s.nonce = n;"
+                      "s.textContent = 'log.push(1)'; document.body.append(s); log.push(n + '.'); }</script></body>", brwsr::Url::parse("https://example.com/")));
+    CHECK(c.js_engine().eval("log.join()", &res) && res == ".,1,n.");
+}
+
+// Every element has the interface that its name and namespace give it, and the attributes of it as properties
+void test_element_interfaces() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body><form id=f><label id=l for=i>L</label><input id=i type=number min=1 max=10 step=3 value=1><textarea id=t>hello</textarea><select id=s><option>a<option id=o>b</select></form>"
+                      "<svg id=g><path id=p /><foreignObject><div id=fd></div></foreignObject></svg><math id=m><mi id=mi>x</mi></math><div id=v><p id=vp></p></div></body>", brwsr::Url::parse("https://example.com/")));
+    const auto same = [&](const char* code, const char* want) {
+        std::string res, err;
+        if (!b.js_engine().eval(code, &res, &err)) res = err;
+        if (res != want) std::fprintf(stderr, "  %s\n  got:  %s\n  want: %s\n", code, res.c_str(), want);
+        CHECK(res == want);
+    };
+    same("var c = (n) => document.createElement(n); [c('li') instanceof HTMLLIElement, c('h2') instanceof HTMLHeadingElement, l instanceof HTMLLabelElement, l instanceof HTMLTableElement,"
+         "p instanceof SVGPathElement, p instanceof SVGGeometryElement, g instanceof SVGGraphicsElement, fd instanceof HTMLDivElement, mi instanceof MathMLElement, mi instanceof HTMLElement].join()",
+         "true,true,true,false,true,true,true,true,true,false");
+    same("[mi.namespaceURI, fd.namespaceURI, p.namespaceURI].map(s => s.slice(-7)).join()", "/MathML,9/xhtml,000/svg");
+    same("var S = 'http://www.w3.org/2000/svg', M = 'http://www.w3.org/1998/Math/MathML'; [document.createElementNS(S, 'circle') instanceof SVGCircleElement, document.createElementNS(S, 'x') instanceof SVGElement,"
+         "document.createElementNS(M, 'mfrac') instanceof MathMLElement].join()", "true,true,true");
+    // Custom elements made with new, as routers do
+    same("class T extends HTMLElement { constructor() { super(); this.x = this.localName; } connectedCallback() { this.on = true; } } customElements.define('t-t', T); var tt = new T; v.append(tt); var got = [tt.x, tt.on, v.lastChild === tt]; tt.remove(); got.join()", "t-t,true,true");
+    same("[() => new HTMLElement, () => customElements.define('t-t', class extends HTMLElement {}), () => customElements.define('t-u', T), () => customElements.define('Tx', class extends HTMLElement {}), () => customElements.define('t-v', {})]"
+         ".map(f => { try { f(); return 'none'; } catch (e) { return e.name; } }).join()", "TypeError,NotSupportedError,NotSupportedError,SyntaxError,TypeError");
+    same("[v, c('table'), p, window, document, navigator, location, new Event('x'), v.classList, v.childNodes, tt].map(o => Object.prototype.toString.call(o).slice(8, -1)).join() + String(v) + HTMLLIElement.name",
+         "HTMLDivElement,HTMLTableElement,SVGPathElement,Window,HTMLDocument,Navigator,Location,Event,DOMTokenList,NodeList,HTMLElement[object HTMLDivElement]HTMLLIElement");
+    // Token lists
+    same("var k = c('link'); k.rel = 'preload x'; [k.relList.length, k.relList[1], k.relList.contains('x'), k.relList === k.relList, k.relList instanceof DOMTokenList, k.classList.length].join()", "2,x,true,true,true,0");
+    same("k.relList.add('y', 'x'); k.relList.remove('preload'); k.relList.toggle('z'); k.relList.replace('y', 'w'); k.rel + '|' + k.className + '|' + [...k.relList]", "x w z||x,w,z");
+    same("k.relList = 'a b'; k.sizes = '16x16'; k.rel + k.sizes.length + k.relList.supports('modulepreload') + k.relList.supports('nothing')", "a b1truefalse");
+    same("try { k.classList.supports('x') } catch (e) { e.name }", "TypeError");
+    // Reflection
+    same("var a = c('a'); a.ariaLabel = 'n'; a.role = 'tab'; [a.outerHTML, a.ariaHidden, (a.ariaLabel = null, a.outerHTML)].join()", "<a aria-label=\"n\" role=\"tab\"></a>,,<a role=\"tab\"></a>");
+    same("[i.max, i.step, i.pattern === '', i.maxLength, i.size, t.rows, t.cols, f.enctype, f.noValidate, l.htmlFor, a.spellcheck].join()", "10,3,true,-1,20,2,20,application/x-www-form-urlencoded,false,i,true");
+    same("try { i.maxLength = -2 } catch (e) { e.name }", "IndexSizeError");
+    // Forms
+    same("[l.control === i, i.labels.length, i.valueAsNumber, (i.stepUp(), i.value), (i.stepUp(9), i.value), (i.stepDown(), i.value)].join()", "true,1,1,4,10,7");
+    same("var d = c('input'); d.type = 'date'; d.value = '2020-02-28'; d.stepUp(2); [d.value, d.valueAsNumber, d.valueAsDate.getUTCDate()].join()", "2020-03-01,1583020800000,1");
+    same("try { var x = c('input'); x.valueAsNumber = 1 } catch (e) { [t.textLength, e.name].join() }", "5,InvalidStateError");
+    same("t.setRangeText('ELL', 1, 4, 'end'); [t.value, t.selectionEnd].join()", "hELLo,4");
+    same("s.add(new Option('c'), 1); [s.item(1).text, s.namedItem('o') === o, s.options.length].join()", "c,true,3");
+    same("var n = 0; f.addEventListener('invalid', () => n++, true); var r = [f.checkValidity()]; i.required = true; i.value = ''; r.push(f.checkValidity(), n, i.checkValidity(), n); r.join()", "true,false,1,false,2");
+    // Nodes and events
+    same("v.append('a', 'b', '', c('b'), '', 'c'); v.normalize(); v.childNodes.length + v.textContent", "4abc");
+    same("var w = document.createTextNode('abc'); w.replaceData(1, 9, 'x'); w.insertData(0, '-'); w.appendData('y'); w.deleteData(1, 1); try { w.deleteData(9, 1) } catch (e) { [w.data, w.substringData(1, 1), e.name].join() }", "-xy,x,IndexSizeError");
+    same("var q = [v.checkVisibility(), c('p').checkVisibility()]; v.style.display = 'none'; q.push(vp.checkVisibility()); v.style.display = ''; v.style.opacity = 0; q.push(vp.checkVisibility(), vp.checkVisibility({ checkOpacity: true })); q.join()", "true,false,false,true,false");
+    same("var e = new MouseEvent('x', { cancelable: true, bubbles: true, shiftKey: true }), z; vp.addEventListener('x', y => { z = [y.srcElement === vp, y.returnValue, y.cancelBubble]; y.returnValue = false; y.cancelBubble = true; }); v.addEventListener('x', () => z.push('up'));"
+         "vp.dispatchEvent(e); [...z, e.defaultPrevented, e.getModifierState('Shift'), e.getModifierState('Alt')].join()", "true,true,false,true,true,false");
+}
+
+// Request and Response share the Body of the Fetch Standard
+void test_fetch_body() {
+    Page p("<html><body></body></html>");
+    p.eval("globalThis.out = [];"
+           "const say = (n, v) => Promise.resolve(v).then(x => out.push(n + '=' + x), e => out.push(n + '!' + e.name));"
+           "const form = new FormData(); form.append('a', '1\\r\\n2'); form.append('q\"', ''); form.append('f', new Blob(['\\u00e4'], { type: 'x/y' }), 'n.txt');"
+           "const post = (body, more) => new Request('/r?q', Object.assign({ method: 'post', body }, more));"
+           "(async () => {"
+           " const j = post('{\"a\":[1]}'), copy = j.clone();"
+           " await say('url', j.url + ' ' + j.method + ' ' + j.headers.get('content-type') + ' ' + j.destination + '|' + j.bodyUsed);"
+           " await say('json', j.json().then(v => v.a[0])); await say('used', j.bodyUsed); await say('again', j.text()); await say('copy', copy.text());"
+           " await say('form', post(form).formData().then(async f => JSON.stringify([f.get('a'), f.get('q\"'), f.get('f').name, f.get('f').type, await f.get('f').text()])));"
+           " await say('query', post(new URLSearchParams('x=1&y=%20')).formData().then(f => [...f].join('|')));"
+           " await say('noform', post('x').formData());"
+           " await say('buffer', post(new Uint8Array([1, 2, 3]).subarray(1)).arrayBuffer().then(b => new Uint8Array(b).join()));"
+           " const from = post('moved'), to = new Request(from, { headers: { b: '2', A: '1' } });"
+           " await say('moved', to.text().then(t => t + ' ' + from.bodyUsed + ' ' + [...to.headers].join('|')));"
+           " const s = new ReadableStream({ start(c) { c.enqueue(new Uint8Array([104])); c.enqueue(new Uint8Array([105])); c.close(); } });"
+           " const r = new Response(s), twin = r.clone(); await say('stream', Promise.all([r.text(), twin.text()]));"
+           " const half = new Response('ab'); const reader = half.body.getReader(); await reader.read(); reader.releaseLock(); await say('read', half.text());"
+           " await say('badjson', new Response('<html>').json()); await say('nobody', new Response().json());"
+           " await say('null', [new Response().body, new Request('/').body, new Response('').body === null]);"
+           " await say('ctor', [new Response('x').headers.get('content-type'), new Response('x').statusText === '', Response.json([1]).headers.get('content-type'), Response.error().status, Response.redirect('/z').headers.get('location')]);"
+           "})()");
+    CHECK(p.expect("out.slice(0, 5).join('\\n')", "url=https://example.com/r?q POST text/plain;charset=UTF-8 |false\njson=1\nused=true\nagain!TypeError\ncopy={\"a\":[1]}"));
+    CHECK(p.expect("out.slice(5, 9).join('\\n')", "form=[\"1\\r\\n2\",\"\",\"n.txt\",\"x/y\",\"\xc3\xa4\"]\nquery=x,1|y, \nnoform!TypeError\nbuffer=2,3"));
+    CHECK(p.expect("out.slice(9, 14).join('\\n')", "moved=moved true a,1|b,2\nstream=hi,hi\nread!TypeError\nbadjson!SyntaxError\nnobody!SyntaxError"));
+    CHECK(p.expect("out.slice(14).join('\\n')", "null=,,false\nctor=text/plain;charset=UTF-8,true,application/json,0,https://example.com/z"));
+    CHECK(p.expect("[() => new Request('/', { body: 'x' }), () => new Request('http://['), () => new Request('/', { method: 'TRACE' }), () => new Response('x', { status: 204 }),"
+                   " () => new Response('', { status: 99 }), () => new Headers({ 'a b': '1' })].map(f => { try { f(); return 'none'; } catch (e) { return e.name; } }).join()",
+                   "TypeError,TypeError,TypeError,TypeError,RangeError,TypeError"));
+    CHECK(p.expect("const h = new Headers(new Map([['X', ' 1 ']])); h.append('x', '2'); h.append('Set-Cookie', 'a'); h.append('set-cookie', 'b'); [...h].join('|') + h.getSetCookie().length",
+                   "set-cookie,a|set-cookie,b|x,1, 22"));
+}
+
+// Libraries look for CSS properties with `name in element.style`
+void test_style_names() {
+    Page p("<html><body><div id='d' style='color: red; --x: 1'></div></body></html>");
+    CHECK(p.expect("const s = document.getElementById('d').style, names = ['transform', 'backgroundColor', 'background-color', 'cssFloat', 'float', 'webkitLineClamp', 'WebkitLineClamp', 'cssText', 'setProperty', '0', '--x'];"
+                   " names.filter(n => !(n in s)).join() + '|' + names.filter(n => s[n] === undefined).join()", "|"));
+    CHECK(p.expect("['nonsense', 'OTransform', 'msTransform', '7'].map(n => (n in s) + ' ' + s[n]).join()", "false undefined,false undefined,false undefined,false undefined"));
+    CHECK(p.expect("s.cssFloat = 'left'; s.float + s.getPropertyValue('float') + s[0]", "leftleftcolor"));
+    CHECK(p.expect("const c = getComputedStyle(document.body); ['transform' in c, 'nonsense' in c, c.nonsense, CSS.supports('mask-image', 'none'), CSS.supports('nonsense', '1')].join()", "true,false,,true,false"));
+    CHECK(p.expect("try { getComputedStyle({}); } catch (e) { e.name }", "TypeError"));
+}
+
+void test_document_members() {
+    Page p("<html><body><a name='n'></a><embed></body></html>");
+    CHECK(p.expect("[document.scrollingElement === document.documentElement, document.anchors.length, document.embeds.length, document.children[0].localName, document.contentType, document.prerendering].join()",
+                   "true,1,1,html,text/html,false"));
+    CHECK(p.expect("document.dir = 'rtl'; document.documentElement.getAttribute('dir') + document.dir", "rtlrtl"));
+    CHECK(p.expect("const d = document.implementation.createHTMLDocument('x'), x = new DOMParser().parseFromString('<r/>', 'text/xml');"
+                   " [d.scrollingElement === d.documentElement, d.children.length, d.charset, d.contentType, x.contentType].join()", "true,1,UTF-8,text/html,application/xml"));
+    CHECK(p.expect("['createElement', 'createTextNode', 'createComment'].map(f => d[f]('i').ownerDocument === d).join() + (d.createDocumentFragment().ownerDocument === d)"
+                   " + (d.createElement('b').appendChild(d.createTextNode('t')).ownerDocument === d) + (document.createElement('i').ownerDocument === document)", "true,true,truetruetruetrue"));
+    CHECK(p.expect("document.body.appendChild(d.createElement('i')).ownerDocument === document", "true"));
+}
+
+// Consent tools replace setAttribute() and write the attribute through its accessor from there
+void test_replaced_attribute_methods() {
+    Page p("<html><body><iframe id='f'></iframe><a id='a'></a><input id='i'></body></html>");
+    p.eval("var calls = 0; Element.prototype.setAttribute = function(k, v) { calls++; this[k] = v; }; Element.prototype.getAttribute = Element.prototype.hasAttribute = () => { throw 'called'; };");
+    CHECK(p.expect("const f = document.getElementById('f'), a = document.getElementById('a'), i = document.getElementById('i');"
+                   "f.srcdoc = '<p>'; a.title = 't'; a.target = '_top'; i.placeholder = 'x'; [f.srcdoc, a.title, a.target, i.placeholder, calls].join()", "<p>,t,_top,x,0"));
+    CHECK(p.expect("a.setAttribute('rel', 'next'); a.rel + calls", "next1"));
+}
+
+void test_database_names() {
+    Page p("<html><body></body></html>");
+    p.eval("var names; const open = indexedDB.open('names', 1); open.onupgradeneeded = () => { const db = open.result; db.createObjectStore('b'); db.createObjectStore('a'); names = db.objectStoreNames; };");
+    for (int i = 0; i < 20; ++i) p.js.tick_timers(10.0);
+    CHECK(p.expect("[Object.keys(names), [...names], names.length, names.contains('b'), names.contains('c'), names.item(1), names.item(2), names instanceof DOMStringList, Array.isArray(names)].join('|')",
+                   "0,1|a,b|2|true|false|b||true|false"));
+}
+
+// new Text() and its like make nodes, as document.createTextNode() does
+void test_node_constructors() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("const f = new DocumentFragment(); f.append(new Text('a<'), new Comment('b'), new Text()); const kinds = [f.nodeType, f.firstChild.nodeType, f.childNodes[1].nodeType, f.childNodes.length, f.getRootNode() === f, f.ownerDocument === document].join();"
+                   "document.body.append(f); kinds + document.body.innerHTML + f.childNodes.length", "11,3,8,3,true,truea&lt;<!--b-->0"));
+    CHECK(p.expect("const d = new Document(); d.append(d.createElement('r')); [d.nodeType, d.documentElement.localName, d.contentType, d instanceof HTMLDocument, d.constructor === Document].join()", "9,r,application/xml,false,true"));
+    CHECK(p.expect("class Part extends DocumentFragment { get size() { return this.childNodes.length; } } const part = new Part(); part.append('x', 'y'); part.size + String(part instanceof Part)", "2true"));
+    CHECK(p.expect("[ShadowRoot, HTMLDocument, XMLDocument].map(c => { try { new c(); return 'made'; } catch (e) { return e.name; } }).join()", "TypeError,TypeError,TypeError"));
+}
+
+} // namespace
+
+void run_web_api_tests() {
+    if (!brwsr::JsEngine().available()) return;
+    test_console();
+    test_timer_arguments();
+    test_raw_text_markup();
+    test_immediate_scripts();
+    test_element_interfaces();
+    test_fetch_body();
+    test_style_names();
+    test_document_members();
+    test_replaced_attribute_methods();
+    test_database_names();
+    test_node_constructors();
+}

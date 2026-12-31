@@ -873,18 +873,23 @@ Browser::Navigable Browser::choose_navigable(const Node& from, std::string_view 
     }
     if (!keyword("_blank")) {
         const std::string origin = document_origin(client_url(node_document_id(from)));
-        for (const auto& kv : _iframes) {
-            Node* n = _doc->find_by_node_id(kv.first);
-            if (!n || n->attr("name") != target) continue;
+        Node* n = nullptr; // it may not have loaded anything yet
+        walk_nodes(_doc->root.get(), false, [&](Node* e) {
+            if (!n && (e->tag == "iframe" || e->tag == "frame") && e->attr("name") == target) n = e;
+            return !n;
+        });
+        if (n) {
             const auto same = [&](const Url& u) { return origin != "null" && origin == document_origin(u); };
             const bool reachable = in_page || n == own ||
                                    (!loaded_sandbox(*own).active && frame_allows(own, "allow-same-origin") &&
                                     (same(_current_url) || (n->iframe_doc && n->iframe_doc->root && same(client_url(n->iframe_doc->root->id)))));
-            if (!reachable) break;
-            frame = n;
-            return Navigable::Frame;
+            if (reachable) {
+                frame = n;
+                return Navigable::Frame;
+            }
         }
-        if (in_page) return Navigable::Page;
+        // No such frame: a new window by the standard, which takes a gesture of the user
+        if (in_page) return _user_activation ? Navigable::Page : Navigable::Blocked;
     }
     return frame_allows(own, "allow-popups") ? Navigable::NewTab : Navigable::Blocked;
 }
@@ -1530,6 +1535,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!u.valid) u = _current_url;
             _http.set_cookie_from_js(u, cookie);
         });
+    _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
     _js.set_focus_handler([this](Node* target) {
         focus_node(target);
     });
@@ -4020,16 +4026,14 @@ bool Browser::drain_async_fetches() {
                 continue;
             }
             any_script_ran = true;
+            const std::string came_from = eff.final_url.valid ? eff.final_url.str() : rs.meta.url;
             std::string err;
             _js.set_current_script(rs.meta.is_module ? nullptr : cur_node);
             bool ok = rs.meta.is_module
                 ? _js.eval_module(code, rs.meta.url, nullptr, &err)
                 : _js.eval(code, nullptr, &err, std::string_view(rs.meta.url));
             _js.set_current_script(nullptr);
-            if (!ok && !err.empty()) {
-                std::fprintf(stderr, "[js] %s: %s\n", rs.meta.url.c_str(), err.c_str());
-                log_console(std::string("[error] ") + rs.meta.url + ": " + err);
-            }
+            if (!ok && !err.empty()) script_failed(rs.meta.url, err, !rs.meta.is_module && !script_error_readable(cur_node, came_from));
             if (cur_node) _js.dispatch_event(cur_node, "load");
         }
         if (any_script_ran && _doc && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint)) {
@@ -4038,6 +4042,55 @@ bool Browser::drain_async_fetches() {
     }
 
     return any_new || any_font_loaded || any_media_loaded || any_script_ran || any_download_done;
+}
+
+void Browser::script_failed(const std::string& label, const std::string& error, bool muted) {
+    std::fprintf(stderr, "[js] %s: %s\n", label.c_str(), error.c_str());
+    log_console("[error] " + label + ": " + error);
+    _js.report_script_error(muted);
+}
+
+// HTML 8.1.4.3, muted errors: of a script from elsewhere that did not come with CORS
+bool Browser::script_error_readable(const Node* script, const std::string& url) const {
+    const Url u = Url::parse(url);
+    return (u.scheme != "http" && u.scheme != "https") || (script && script->has_attr("crossorigin")) || u.origin() == _current_url.origin();
+}
+
+// One that a script inserted, while that script goes on. False if no window shows its document
+bool Browser::run_inline_script(Node* script) {
+    if (!_doc) return false;
+    Node* frame = nullptr;
+    const IframeState* shown = nullptr;
+    if (script->owner_doc != _doc.get()) {
+        for (const auto& [id, state] : _iframes) {
+            Node* n = _doc->find_by_node_id(id);
+            if (n && n->iframe_doc.get() == script->owner_doc) { frame = n; shown = &state; break; }
+        }
+        if (!frame || !frame->iframe_doc->sandbox.allows("allow-scripts")) return false;
+    }
+    const std::string code = script->text_content();
+    if (trim_view(code).empty()) return true;
+    if ((!shown || shown->page_csp) && _csp.active() &&
+        !_csp.allows_inline("script-src-elem", _current_url.origin(), _js.element_nonce(*script), code)) {
+        log_console("[security] Blocked inline <script> by CSP script-src");
+        return true;
+    }
+    std::string err;
+    bool ok;
+    if (frame) {
+        const std::string url = shown->url.str(); // the script can remove the frame
+        ok = _js.eval_in_iframe(frame, code, url, &err);
+    } else {
+        const NodeRef around = _js.current_script();
+        _js.set_current_script(script);
+        ok = _js.eval(code, nullptr, &err, "<inline>");
+        _js.set_current_script(around);
+    }
+    if (!ok && !err.empty()) {
+        if (!frame) script_failed("<inline>", err, false);
+        else std::fprintf(stderr, "[js-iframe] <inline>: %s\n", err.c_str());
+    }
+    return true;
 }
 
 void Browser::run_scripts(Node* root) {
@@ -4230,6 +4283,7 @@ void Browser::run_scripts(Node* root) {
                     continue;
                 }
                 std::string code;
+                std::string came_from = slot.url; // after redirects
                 bool fetch_failed = false;
                 if (slot.is_inline) {
                     code = slot.code_or_url;
@@ -4241,6 +4295,7 @@ void Browser::run_scripts(Node* root) {
                             log_console(std::string("[security] Blocked script failing SRI: ") + slot.url);
                             fetch_failed = true;
                         } else {
+                            if (it->second->final_url.valid) came_from = it->second->final_url.str();
                             code = script_text(*it->second, cur_node, *_doc, slot.is_module);
                         }
                     } else {
@@ -4274,9 +4329,7 @@ void Browser::run_scripts(Node* root) {
                     : _js.eval(code, nullptr, &err, slot.is_inline ? std::string_view("<inline>") : std::string_view(slot.url));
                 _js.set_current_script(nullptr);
                 if (!ok && !err.empty()) {
-                    const char* src_lbl = slot.is_inline ? "<inline>" : slot.url.c_str();
-                    std::fprintf(stderr, "[js] %s: %s\n", src_lbl, err.c_str());
-                    log_console(std::string("[error] ") + src_lbl + ": " + err);
+                    script_failed(slot.is_inline ? "<inline>" : slot.url, err, !slot.is_inline && !slot.is_module && !script_error_readable(cur_node, came_from));
                 }
                 if (has_pending_navigation()) break;
                 if (!slot.is_inline && cur_node) _js.dispatch_event(cur_node, "load");

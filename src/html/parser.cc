@@ -47,6 +47,8 @@ bool is_void_tag(std::string_view tag) {
 bool is_rawtext_tag(std::string_view tag) {
     if (tag.empty()) return false;
     switch (tag[0]) {
+    case 'i': return tag == "iframe";
+    case 'n': return tag == "noembed" || tag == "noframes";
     case 's': return tag == "script" || tag == "style";
     case 't': return tag == "title" || tag == "textarea";
     case 'x': return tag == "xmp";
@@ -620,11 +622,12 @@ struct HtmlParser {
         }
     }
 
+    // Without the name of an end tag the text has no end
     void read_rawtext(Node* elem, std::string_view tag) {
         size_t start = pos;
         char close_pat[16];
         size_t cplen = 0;
-        if (tag.size() + 2 <= sizeof(close_pat)) {
+        if (!tag.empty() && tag.size() + 2 <= sizeof(close_pat)) {
             close_pat[0] = '<';
             close_pat[1] = '/';
             std::memcpy(close_pat + 2, tag.data(), tag.size());
@@ -695,7 +698,7 @@ struct HtmlParser {
         if (pos > start) {
             std::string lines;
             auto content = normalize_lines(src.substr(start, pos - start), lines);
-            if (tag == "title" || tag == "textarea")
+            if (elem->tag == "title" || elem->tag == "textarea")
                 elem->append_child(doc.create_text(decode_html_entities(content)));
             else
                 elem->append_child(doc.create_text(content));
@@ -934,7 +937,9 @@ void parse_html_fragment(Document& doc, Node* container, std::string_view html) 
     container->clear_children();
     HtmlParser parser{doc, html};
     parser.fragment = true;
-    parser.parse_into(container);
+    // The container is the context element: in one like <script> or <title> markup is text to the end
+    if (is_rawtext_tag(container->tag)) parser.read_rawtext(container, {});
+    else parser.parse_into(container);
     mark_dom_mutated(&doc, container, true, true);
 }
 

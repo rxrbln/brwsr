@@ -59,10 +59,10 @@ R"JS(
   const _sandboxLists = new WeakMap();
   const _reflected = (name, known, other) => ({
     get() {
-      const v = (this.getAttribute(name) || '').toLowerCase();
+      const v = (_getAttribute(this, name) || '').toLowerCase();
       return known.includes(v) ? v : other;
     },
-    set(v) { this.setAttribute(name, String(v)); }, enumerable: true, configurable: true
+    set(v) { _setAttribute(this, name, String(v)); }, enumerable: true, configurable: true
   });
   Object.defineProperties(G.HTMLIFrameElement.prototype, {
     sandbox: {
@@ -82,14 +82,14 @@ R"JS(
         }
         return list;
       },
-      set(v) { this.setAttribute('sandbox', String(v)); }, enumerable: true, configurable: true
+      set(v) { _setAttribute(this, 'sandbox', String(v)); }, enumerable: true, configurable: true
     },
     referrerPolicy: _reflected('referrerpolicy', ['no-referrer', 'no-referrer-when-downgrade', 'same-origin', 'origin', 'strict-origin',
       'origin-when-cross-origin', 'strict-origin-when-cross-origin', 'unsafe-url'], ''),
     loading: _reflected('loading', ['lazy'], 'eager'),
     allowFullscreen: {
-      get() { return this.hasAttribute('allowfullscreen'); },
-      set(v) { if (v) this.setAttribute('allowfullscreen', ''); else this.removeAttribute('allowfullscreen'); }, enumerable: true, configurable: true
+      get() { return _hasAttribute(this, 'allowfullscreen'); },
+      set(v) { if (v) _setAttribute(this, 'allowfullscreen', ''); else _removeAttribute(this, 'allowfullscreen'); }, enumerable: true, configurable: true
     }
   });
 )JS"
