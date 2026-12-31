@@ -31,8 +31,8 @@
 #include <limits>
 #ifndef BRWSR_KRNL
 #include <mutex>
-#endif
 #include <sys/random.h>
+#endif
 #include <sys/stat.h>
 
 #ifdef BRWSR_HAS_RIVR_JS
@@ -4996,8 +4996,22 @@ constexpr const char* kWebApiPrelude = R"JS(
     reset() { if (typeof _H.__brwsr_reset_form === 'function') _H.__brwsr_reset_form(this); }
   }
   class HTMLTemplateElement extends HTMLElement {}
-  class HTMLStyleElement extends HTMLElement {}
-  class HTMLLinkElement extends HTMLElement {}
+  class HTMLStyleElement extends HTMLElement {
+    get media() { return this.getAttribute('media') || ''; }
+    set media(v) { this.setAttribute('media', String(v == null ? '' : v)); }
+  }
+  class HTMLLinkElement extends HTMLElement {
+    get media() { return this.getAttribute('media') || ''; }
+    set media(v) { this.setAttribute('media', String(v == null ? '' : v)); }
+  }
+  class HTMLSourceElement extends HTMLElement {
+    get media() { return this.getAttribute('media') || ''; }
+    set media(v) { this.setAttribute('media', String(v == null ? '' : v)); }
+    get srcset() { return this.getAttribute('srcset') || ''; }
+    set srcset(v) { this.setAttribute('srcset', String(v == null ? '' : v)); }
+    get sizes() { return this.getAttribute('sizes') || ''; }
+    set sizes(v) { this.setAttribute('sizes', String(v == null ? '' : v)); }
+  }
   class HTMLIFrameElement extends HTMLElement {
     get srcdoc() { return this.getAttribute('srcdoc') || ''; }
     set srcdoc(v) { this.setAttribute('srcdoc', String(v || '')); }
@@ -6798,7 +6812,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   G.HTMLHtmlElement = HTMLHtmlElement; G.HTMLSelectElement = HTMLSelectElement;
   G.HTMLOptionElement = HTMLOptionElement; G.HTMLTextAreaElement = HTMLTextAreaElement;
   G.HTMLMediaElement = HTMLMediaElement; G.HTMLVideoElement = HTMLVideoElement;
-  G.HTMLAudioElement = HTMLAudioElement; G.SVGElement = SVGElement;
+  G.HTMLAudioElement = HTMLAudioElement; G.HTMLSourceElement = HTMLSourceElement; G.SVGElement = SVGElement;
   G.SVGAnimatedString = SVGAnimatedString; G.SVGAnimatedLength = SVGAnimatedLength;
   G.SVGAnimatedNumber = SVGAnimatedNumber; G.SVGAnimatedInteger = SVGAnimatedInteger;
   G.SVGAnimatedBoolean = SVGAnimatedBoolean; G.SVGAnimatedEnumeration = SVGAnimatedEnumeration;
@@ -8043,21 +8057,20 @@ constexpr const char* kWebApiPrelude = R"JS(
       });
     }
     _deliver(msgs) {
-      for (const raw of msgs) {
+      for (const data of msgs) {
         if (!this._id) break;
-        let data = raw;
-        try { data = JSON.parse(raw); } catch (_) {}
         const ev = new G.Event('message');
         ev.data = data;
         this.dispatchEvent(ev);
         if (typeof this.onmessage === 'function') this.onmessage(ev);
       }
     }
-    postMessage(msg) {
+    postMessage(msg, transferOrOpts) {
       if (!this._id || typeof _H.__brwsr_worker_post !== 'function') return;
-      let payload = 'null';
-      try { payload = JSON.stringify(msg === undefined ? null : msg); } catch (_) {}
-      const out = _H.__brwsr_worker_post(this._id, payload);
+      let transfer = undefined;
+      if (Array.isArray(transferOrOpts)) transfer = transferOrOpts;
+      else if (transferOrOpts && Array.isArray(transferOrOpts.transfer)) transfer = transferOrOpts.transfer;
+      const out = _H.__brwsr_worker_post(this._id, msg, transfer);
       if (Array.isArray(out) && out.length > 0) {
         G.queueMicrotask(() => this._deliver(out));
       }
@@ -14854,7 +14867,7 @@ constexpr const char* kLazyMedia = R"JS(
       if (this._ms && this._ms.readyState === 'ended') {
         this._ms.readyState = 'open';
         if (this._ms._mediaEl && typeof this._ms._mediaEl._mop === 'function') {
-          this._ms._mediaEl._mop('mseAttach', '');
+          this._ms._mediaEl._mop('mseAttach', 'reopen');
         }
       }
       this.updating = true;
@@ -18080,7 +18093,6 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     DEF_STR_ATTR(el_proto, "slot", "slot");
     DEF_STR_ATTR(html_proto, "dir", "dir");
     DEF_STR_ATTR(html_proto, "lang", "lang");
-    DEF_STR_ATTR(html_proto, "media", "media");
 #undef DEF_URL_ATTR
 #undef DEF_STR_ATTR
 
@@ -19146,10 +19158,11 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
 [[gnu::noinline]] void deliver_worker_msg_safe(JSRuntime* wrt, JSVal fn, const std::string& payload) {
     JSRuntime* volatile w_vol = wrt;
     ScopedExecDeadline worker_deadline(*w_vol, 2000.0);
+    JSVal arg = JS_UNDEF;
+    if (!clone_read(*w_vol, payload, JS_UNDEF, arg)) return;
     ErrFrame ef;
     w_vol->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
-        JSVal arg = fromPtr(TAG_STR, w_vol->newString(payload));
         GcFrame gf{w_vol->gcTop, &arg, 1};
         w_vol->gcTop = &gf;
         w_vol->runFunc(asPtr<JSClosure>(fn), w_vol->globalThisVal, &arg, 1);
@@ -19159,6 +19172,23 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     } else {
         w_vol->errTop = ef.prev;
     }
+}
+
+JSVal unpack_worker_outbox(JSRuntime* r, const std::vector<std::string>& msgs) {
+    JSArray* arr = r->newArray(static_cast<u32>(msgs.size()));
+    JSVal root = fromPtr(TAG_ARR, arr);
+    GcFrame gf{r->gcTop, &root, 1};
+    r->gcTop = &gf;
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        JSVal val = JS_UNDEF;
+        if (!clone_read(*r, msgs[i], JS_UNDEF, val)) val = JS_UNDEF;
+        arr->data[i] = val;
+        arr->flags |= arrValFlags(val);
+        JSRuntime::wbArrVal(arr, val);
+    }
+    arr->len = static_cast<u32>(msgs.size());
+    r->gcTop = gf.prev;
+    return root;
 }
 
 // (method, url, headers, body, options) of the fetch hooks
@@ -21173,7 +21203,7 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = unwrap_node(r, a[1]);
         if (!n || !br->mse.attach_node(ms_id, n)) return JS_FALSE;
         if (br->media_op_handler && *br->media_op_handler) {
-            (*br->media_op_handler)(n, "mseAttach", "");
+            (*br->media_op_handler)(n, "mseAttach", n->attr("src"));
         }
         auto* ms = br->mse.find_media_source(ms_id);
         if (ms && br->media_append_handler && *br->media_append_handler) {
@@ -22672,8 +22702,18 @@ void init_dom_bindings(DomBridge* b) {
         wrt->globals[wrt->internGlobal("self")] = wrt->globalThisVal;
         wrt->globals[wrt->internGlobal("__w_post")] = make_native_fn(wrt, [](JSRuntime* wr, JSVal, const JSVal* wa, u32 wac) -> JSVal {
             auto it = worker_rt_map().find(wr);
-            if (it != worker_rt_map().end() && it->second && wac >= 1)
-                it->second->outbox.push_back(wr->toString(wa[0]));
+            if (it == worker_rt_map().end() || !it->second || wac < 1) return JS_UNDEF;
+            JSVal xfer = (wac >= 2 && isTag(wa[1], TAG_ARR)) ? wa[1] : JS_UNDEF;
+            if (xfer != JS_UNDEF) check_transfer(wr, xfer);
+            std::string bytes;
+            bool ok = clone_write(*wr, wa[0], JS_UNDEF, bytes);
+            if (!ok) {
+                bytes.clear();
+                bytes.shrink_to_fit();
+                wr->throwVal(wr->thrownVal);
+            }
+            if (xfer != JS_UNDEF) detach_transferred(wr, xfer);
+            it->second->outbox.push_back(std::move(bytes));
             return JS_UNDEF;
         }, "__w_post");
 
@@ -22687,7 +22727,10 @@ void init_dom_bindings(DomBridge* b) {
             "  var _post = G.__w_post, _gl2 = G.__w_has_webgl2, _ua = G.__w_ua;\n"
             "  delete G.__w_post; delete G.__w_has_webgl2; delete G.__w_ua;\n"
             "  G.self = G;\n"
-            "  G.postMessage = function(v){ try { _post(JSON.stringify(v === undefined ? null : v)); } catch(_) { _post('null'); } };\n"
+            "  G.postMessage = function(v, x){\n"
+            "    var t = Array.isArray(x) ? x : (x && Array.isArray(x.transfer) ? x.transfer : undefined);\n"
+            "    _post(v, t);\n"
+            "  };\n"
             "  G.onmessage = null;\n"
             "  G.onerror = null;\n"
             "  G.close = function(){};\n"
@@ -22725,8 +22768,7 @@ void init_dom_bindings(DomBridge* b) {
             "      return null;\n"
             "    }\n"
             "  };\n"
-            "  G.__w_deliver = function(raw){\n"
-            "    var d = raw; try { d = JSON.parse(raw); } catch(_){}\n"
+            "  G.__w_deliver = function(d){\n"
             "    var ev = { type: 'message', data: d, target: G, currentTarget: G };\n"
             "    G.dispatchEvent(ev);\n"
             "    if (typeof G.onmessage === 'function') G.onmessage(ev);\n"
@@ -22745,15 +22787,10 @@ void init_dom_bindings(DomBridge* b) {
         br->workers[id] = std::move(ws);
 
         JSObject* o = r->newObject(0, r->objProto);
-        JSArray* arr = r->newArray(static_cast<u32>(msgs.size()));
-        JSVal roots[2] = { fromPtr(TAG_OBJ, o), fromPtr(TAG_ARR, arr) };
+        JSVal roots[2] = { fromPtr(TAG_OBJ, o), JS_UNDEF };
         GcFrame gf{r->gcTop, roots, 2};
         r->gcTop = &gf;
-        for (size_t i = 0; i < msgs.size(); ++i) {
-            arr->data[i] = fromPtr(TAG_STR, r->newString(msgs[i]));
-            arr->flags |= ARR_HAS_HEAP;
-        }
-        arr->len = static_cast<u32>(msgs.size());
+        roots[1] = unpack_worker_outbox(r, msgs);
         r->setObjProp(o, r->internProp("id"), fromNum(static_cast<double>(id)));
         r->setObjProp(o, r->internProp("messages"), roots[1]);
         r->gcTop = gf.prev;
@@ -22767,26 +22804,24 @@ void init_dom_bindings(DomBridge* b) {
         auto it = br->workers.find(id);
         if (it == br->workers.end() || !it->second || !it->second->rt || it->second->terminated)
             return fromPtr(TAG_ARR, r->newArray(0));
+        JSVal xfer = (argc >= 3 && isTag(a[2], TAG_ARR)) ? a[2] : JS_UNDEF;
+        if (xfer != JS_UNDEF) check_transfer(r, xfer);
         auto* ws = it->second.get();
         JSRuntime* wrt = ws->rt.get();
-        std::string payload = r->toString(a[1]);
+        std::string payload;
+        if (!clone_write(*r, a[1], JS_UNDEF, payload)) {
+            payload.clear();
+            payload.shrink_to_fit();
+            r->throwVal(r->thrownVal);
+        }
+        if (xfer != JS_UNDEF) detach_transferred(r, xfer);
         JSVal fn = wrt->globals[wrt->internGlobal("__w_deliver")];
         if (isTag(fn, TAG_FUNC)) {
             deliver_worker_msg_safe(wrt, fn, payload);
         }
         std::vector<std::string> msgs = std::move(ws->outbox);
         ws->outbox.clear();
-        JSArray* arr = r->newArray(static_cast<u32>(msgs.size()));
-        JSVal root = fromPtr(TAG_ARR, arr);
-        GcFrame gf{r->gcTop, &root, 1};
-        r->gcTop = &gf;
-        for (size_t i = 0; i < msgs.size(); ++i) {
-            arr->data[i] = fromPtr(TAG_STR, r->newString(msgs[i]));
-            arr->flags |= ARR_HAS_HEAP;
-        }
-        arr->len = static_cast<u32>(msgs.size());
-        r->gcTop = gf.prev;
-        return root;
+        return unpack_worker_outbox(r, msgs);
     }, "__brwsr_worker_post"));
 
     set_hook(b, rt, "__brwsr_worker_terminate", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -23515,7 +23550,7 @@ void init_dom_bindings(DomBridge* b) {
         {"iframe", "HTMLIFrameElement"}, {"canvas", "HTMLCanvasElement"}, {"meta", "HTMLMetaElement"},
         {"head", "HTMLHeadElement"}, {"body", "HTMLBodyElement"}, {"html", "HTMLHtmlElement"},
         {"select", "HTMLSelectElement"}, {"option", "HTMLOptionElement"}, {"textarea", "HTMLTextAreaElement"},
-        {"video", "HTMLVideoElement"}, {"audio", "HTMLAudioElement"}, {"svg", "SVGSVGElement"},
+        {"video", "HTMLVideoElement"}, {"audio", "HTMLAudioElement"}, {"source", "HTMLSourceElement"}, {"svg", "SVGSVGElement"},
         {"dialog", "HTMLDialogElement"},
     };
     b->tag_protos.clear();

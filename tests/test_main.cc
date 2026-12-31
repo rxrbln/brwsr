@@ -10384,6 +10384,33 @@ static void test_web_audio_dsp_and_mse_streaming() {
         CHECK(b.js_engine().eval("String(window.__aud.ended)", &s) && s == "true");
         CHECK(b.js_engine().eval("window.__mseEv.includes('ms:sourceended:ended') && window.__mseEv.includes('audio:ended')", &s) &&
               s == "true");
+
+        // Verify fresh MediaSource re-attach on an already-played element resets currentTime/readyState/currentSrc
+        CHECK(b.js_engine().eval(
+            "const ms2 = new MediaSource();"
+            "const u2 = URL.createObjectURL(ms2);"
+            "window.__aud.src = u2;"
+            "[window.__aud.currentSrc === u2, window.__aud.currentTime, window.__aud.readyState, window.__aud.ended].join(',')", &s) &&
+              s == "true,0,0,false");
+
+        // Verify 'media' reflected property only exists on link/style/source (not video/audio/div — required by hls.js attachMedia)
+        CHECK(b.js_engine().eval(
+            "['video','audio','div','link','style','source'].map(t => ('media' in document.createElement(t))).join(',') + '|' +"
+            "(document.createElement('source') instanceof HTMLSourceElement)", &s) &&
+              s == "false,false,false,true,true,true|true");
+
+        // Verify Dedicated Web Worker binary structured-clone round-trip with Uint8Array + ArrayBuffer transfer
+        CHECK(b.js_engine().eval(
+            "window.__wbin = '';"
+            "const wsrc = 'self.onmessage = e => { const u = e.data.u; const out = new Uint8Array(u.length); for (let i = 0; i < u.length; i++) out[i] = u[i] ^ 0x55; self.postMessage({ ok: u instanceof Uint8Array, buf: out.buffer, view: out }, [out.buffer]); };';"
+            "const wb = new Worker(URL.createObjectURL(new Blob([wsrc])));"
+            "wb.onmessage = e => { const d = e.data; window.__wbin = [d.ok, d.buf instanceof ArrayBuffer, d.view instanceof Uint8Array, d.view.length, d.view[0], d.view[3]].join(','); };"
+            "const srcBuf = new Uint8Array([0x11, 0x22, 0x33, 0x44]);"
+            "wb.postMessage({ u: srcBuf }, [srcBuf.buffer]);"
+            "String(srcBuf.buffer.byteLength) + ',' + String(srcBuf.length)", &s) &&
+              s == "0,0");
+        b.js_engine().tick_timers(10.0);
+        CHECK(b.js_engine().eval("window.__wbin", &s) && s == "true,true,true,4,68,17");
     }
 
     // 5. Incremental fMP4 (ftyp+moov init segment -> moof+mdat AAC media segment) in MediaElementPlayer

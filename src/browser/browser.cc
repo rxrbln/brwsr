@@ -1558,7 +1558,18 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (op == "getNetworkState") return std::to_string(mp->network_state);
         if (op == "getVideoWidth") return std::to_string(mp->video_width);
         if (op == "getVideoHeight") return std::to_string(mp->video_height);
-        if (op == "mseAttach") { mp->set_mse_mode(true); return "1"; }
+        if (op == "mseAttach") {
+            if (arg != "reopen") {
+                mp->pause();
+                mp->clear();
+                if (!_headless) _audio.clear();
+                mp->current_src = arg.empty() ? std::string(n->attr("src")) : std::string(arg);
+                mp->sync_node_ui(n);
+                if (_doc) _doc->dirty_paint = true;
+            }
+            mp->set_mse_mode(true);
+            return "1";
+        }
         if (op == "mseEndOfStream") { mp->mse_end_of_stream(); return "1"; }
         if (op == "mseSetDuration") {
             float d = 0.0f;
