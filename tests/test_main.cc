@@ -4278,6 +4278,23 @@ void test_agent3_web_platform_apis() {
         return true;
     });
 
+    {
+        std::string res, err;
+        CHECK(js.eval(R"JS(
+            (function() {
+                const el = document.createElement('div');
+                const legacy = document.all;
+                if (legacy === undefined || legacy !== document.all) return false;
+                el.id = 'collection-probe';
+                document.body.appendChild(el);
+                if (legacy.namedItem(el.id) !== el) return false;
+                el.remove();
+                if (legacy.namedItem(el.id) !== null) return false;
+                return true;
+            })()
+        )JS", &res, &err) && res == "true");
+    }
+
     // Capture HTTP requests for FormData multipart + Cache.add/addAll + ServiceWorker tests
     std::vector<brwsr::JsHttpRequest> captured_reqs;
     js.set_http_fetcher([&](const brwsr::JsHttpRequest& req, brwsr::JsHttpResponse& res) -> bool {

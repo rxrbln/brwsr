@@ -11400,6 +11400,39 @@ R"JS(
         },
         enumerable: true, configurable: true
       },
+      // Legacy collection. Keep a stable identity and defer the tree walk:
+      // frameworks compare values against document.all on every binding.
+      all: {
+        get() {
+          const owner = this;
+          const elements = () => owner.getElementsByTagName('*');
+          const named = key => {
+            if (!key) return null;
+            const matches = new HTMLCollection();
+            for (const el of elements()) {
+              if (el.id === key || el.getAttribute('name') === key) matches.push(el);
+            }
+            return matches.length > 1 ? matches : matches[0] || null;
+          };
+          const item = key => {
+            if (key === undefined) return null;
+            const str = String(key);
+            return /^(0|[1-9][0-9]*)$/.test(str) ? elements()[Number(str)] || null : named(str);
+          };
+          const collection = new Proxy(item, {
+            get(target, key) {
+              if (key === 'length') return elements().length;
+              if (key === 'item') return item;
+              if (key === 'namedItem') return named;
+              if (key === Symbol.iterator) return function() { return elements()[Symbol.iterator](); };
+              if (typeof key === 'string') return item(key) || undefined;
+              return target[key];
+            }
+          });
+          Object.defineProperty(owner, 'all', {value: collection, configurable: true});
+          return collection;
+        }, configurable: true
+      },
       scripts: { get() { return this.getElementsByTagName('script'); }, enumerable: true, configurable: true },
       links: { get() { return this.querySelectorAll('a[href]'); }, enumerable: true, configurable: true },
       images: { get() { return this.getElementsByTagName('img'); }, enumerable: true, configurable: true },
