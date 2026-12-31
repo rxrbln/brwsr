@@ -75,7 +75,11 @@ struct ContainerUnits {
     const ComputedStyle* own;
     void (*sizes)(const ContainerUnits& u, float& w, float& h);
 };
+#ifndef BRWSR_KRNL
 thread_local const ContainerUnits* g_container_units = nullptr;
+#else
+const ContainerUnits* g_container_units = nullptr;
+#endif
 
 struct ContainerUnitsScope {
     const ContainerUnits* outer;

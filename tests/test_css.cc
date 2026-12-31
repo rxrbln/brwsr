@@ -3161,6 +3161,18 @@ void test_static_positions_and_svg() {
     if (red.find("48") == std::string::npos) std::fprintf(stderr, "%s\n", red.c_str());
 }
 
+// CSS Namespaces 3: an undeclared prefix makes the selector invalid; a namespace weighs nothing
+void test_namespaces() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!DOCTYPE html><style>#h :not(svg|*){color:red}</style><style>@namespace svg "http://www.w3.org/2000/svg";#h :not(svg|*){color:red}#h b{color:blue}svg|a{color:lime}*|u{color:lime}</style>
+        <style>@namespace url(http://www.w3.org/2000/svg);a,.s{color:blue}</style><div id=h><b>x</b><i class=s>x</i></div><u>x</u><a>x</a><svg><a class=s>x</a></svg>)_", Url::parse("https://ns.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval("[...document.querySelectorAll('b,i,u,a')].map(e => getComputedStyle(e).color.slice(4, -1)).join(' ')", &r, &e);
+    CHECK(r == "0, 0, 255 255, 0, 0 0, 255, 0 0, 0, 0 0, 0, 255");
+    if (r != "0, 0, 255 255, 0, 0 0, 255, 0 0, 0, 0 0, 0, 255") std::fprintf(stderr, "%s %s\n", r.c_str(), e.c_str());
+}
+
 // HTML 6.6: what can take the focus, and what loses it; answers of the reference engine
 void test_focusable() {
     Browser b(1280, 800, true);
@@ -3468,6 +3480,7 @@ void run_css_tests() {
     test_container_queries();
     test_text_balance();
     test_focusable();
+    test_namespaces();
     test_static_positions_and_svg();
     test_letter_spacing();
     test_floats_in_inline_elements();

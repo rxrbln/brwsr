@@ -26,10 +26,15 @@ namespace {
 
 std::atomic<uint64_t> g_next_sheet_id{1};
 
+// Of the style sheet that is being parsed: @namespace prefix -> URL
+using NamespaceMap = std::unordered_map<std::string, std::string>;
+
 #ifndef BRWSR_KRNL
 thread_local MatchMemo* g_match_memo = nullptr;
+thread_local NamespaceMap* g_namespaces = nullptr;
 #else
 MatchMemo* g_match_memo = nullptr;
+NamespaceMap* g_namespaces = nullptr;
 #endif
 
 bool parse_strict_an_plus_b_int(std::string_view s, int& out) {
@@ -364,8 +369,8 @@ bool read_ident_token(std::string_view s, size_t& pos, std::string& out) {
     return !out.empty();
 }
 
-// `prefix|` before a type or attribute name: 0 = none, 1 = any or no namespace, 2 = a named one (not supported).
-int read_namespace_prefix(std::string_view s, size_t& pos) {
+// `prefix|` before a type or attribute name: 0 = none, 1 = any, 2 = none allowed, 3 = that of `url`, -1 = not declared.
+int read_namespace_prefix(std::string_view s, size_t& pos, std::string& url) {
     size_t p = pos;
     std::string name;
     const bool any = p < s.size() && s[p] == '*';
@@ -373,7 +378,21 @@ int read_namespace_prefix(std::string_view s, size_t& pos) {
     else read_ident_token(s, p, name);
     if (p >= s.size() || s[p] != '|' || (p + 1 < s.size() && (s[p + 1] == '=' || s[p + 1] == '|'))) return 0;
     pos = p + 1;
-    return name.empty() ? 1 : 2;
+    if (name.empty()) return any ? 1 : 2;
+    const auto it = g_namespaces ? g_namespaces->find(name) : NamespaceMap::iterator{};
+    if (!g_namespaces || it == g_namespaces->end()) return -1;
+    url = it->second;
+    return 3;
+}
+
+// The parser puts elements in their namespace by the tag
+std::string_view element_namespace(const Node* node) {
+    for (const Node* n = node; n; n = n->parent) {
+        if (n->tag == "svg") return "http://www.w3.org/2000/svg";
+        if (n->tag == "math") return "http://www.w3.org/1998/Math/MathML";
+        if (n != node && n->tag == "foreignobject") break;
+    }
+    return "http://www.w3.org/1999/xhtml";
 }
 
 constexpr std::string_view kNestPseudo = "is(&)";
@@ -387,9 +406,17 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
         out.parsed_pseudos.emplace_back().kind = ParsedPseudo::Kind::Never;
         out.pseudos.emplace_back();
     };
-    std::string name;
-    const int ns = read_namespace_prefix(s, pos);
+    std::string name, url;
+    int ns = read_namespace_prefix(s, pos, url);
+    if (ns < 0) return false;
+    if (ns == 0 && g_namespaces && pos < n && (s[pos] == '*' || !nested)) // the default one, also of a compound without a type
+        if (const auto it = g_namespaces->find(std::string()); it != g_namespaces->end()) url = it->second;
     if (ns == 2) never();
+    if (!url.empty()) {
+        out.parsed_pseudos.emplace_back().kind = ParsedPseudo::Kind::Namespace;
+        out.parsed_pseudos.back().arg = url;
+        out.pseudos.emplace_back();
+    }
     if (pos < n && s[pos] == '*') {
         out.tag = "*";
         ++pos;
@@ -426,7 +453,9 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
             ++pos;
             while (pos < n && is_ascii_space(s[pos])) ++pos;
             AttrMatcher am;
-            if (read_namespace_prefix(s, pos) == 2) never();
+            const int attr_ns = read_namespace_prefix(s, pos, url);
+            if (attr_ns < 0) return false;
+            if (attr_ns == 3) never(); // such attributes have their prefix in the name
             if (!read_ident_token(s, pos, name)) return false;
             am.name = ascii_lower(name);
             while (pos < n && is_ascii_space(s[pos])) ++pos;
@@ -623,6 +652,7 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
         ss.pseudo_selectors.resize(ss.pseudos.size());
         for (size_t pi = 0; pi < ss.pseudos.size(); ++pi) {
             const auto& p = ss.pseudos[pi];
+            if (ss.parsed_pseudos[pi].kind == ParsedPseudo::Kind::Namespace) continue; // weighs nothing
             if (nest && p == kNestPseudo) {
                 ss.pseudo_selectors[pi] = *nest;
                 const Specificity best = max_specificity(**nest);
@@ -1548,6 +1578,40 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
     }
 }
 
+// A string or url() at the start of `rest`; where it ends, or npos
+size_t read_css_url(std::string_view rest, std::string& raw_url) {
+    size_t after = std::string_view::npos;
+    if (!rest.empty() && (rest[0] == '"' || rest[0] == '\'')) {
+        char q = rest[0];
+        size_t p = 1;
+        while (p < rest.size() && rest[p] != q) {
+            if (rest[p] == '\\' && p + 1 < rest.size()) ++p;
+            raw_url.push_back(rest[p++]);
+        }
+        if (p < rest.size()) after = p + 1;
+    } else if (ascii_istarts_with(rest, "url(")) {
+        size_t p = 4;
+        while (p < rest.size() && is_ascii_space(rest[p])) ++p;
+        if (p < rest.size() && (rest[p] == '"' || rest[p] == '\'')) {
+            char q = rest[p++];
+            while (p < rest.size() && rest[p] != q) {
+                if (rest[p] == '\\' && p + 1 < rest.size()) ++p;
+                raw_url.push_back(rest[p++]);
+            }
+            if (p < rest.size()) ++p;
+            while (p < rest.size() && is_ascii_space(rest[p])) ++p;
+            if (p < rest.size() && rest[p] == ')') after = p + 1;
+        } else {
+            size_t close = rest.find(')', p);
+            if (close != std::string_view::npos) {
+                raw_url.assign(trim_view(rest.substr(p, close - p)));
+                after = close + 1;
+            }
+        }
+    }
+    return after;
+}
+
 void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, const MediaEnv& env,
                       int depth, const std::string& cur_layer, uint32_t& anon_layer_id,
                       const std::vector<ScopeCondition>& cur_scopes, const ContainerConditions& cur_containers, const Url& base) {
@@ -1592,6 +1656,14 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             }
             if (s[i] == ';') {
                 ++i;
+                if (depth == 0 && sheet.rules.empty() && g_namespaces && ascii_istarts_with(prelude, "@namespace")) {
+                    std::string_view rest = trim_view(prelude.substr(10));
+                    std::string prefix, url;
+                    size_t p = 0;
+                    if (!ascii_istarts_with(rest, "url(") && read_ident_token(rest, p, prefix)) rest = trim_view(rest.substr(p));
+                    if (read_css_url(rest, url) != std::string_view::npos) g_namespaces->insert_or_assign(prefix, url);
+                    continue;
+                }
                 // CSS Cascade L5: `@import "url" [supports(...)] [media];` (valid before style rules)
                 if (depth == 0 && sheet.rules.empty() &&
                     ascii_istarts_with(prelude, "@import") &&
@@ -1599,35 +1671,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                                             prelude[7] == '\'' || prelude[7] == '('))) {
                     std::string_view rest = trim_view(prelude.substr(7));
                     std::string raw_url;
-                    size_t after = std::string_view::npos;
-                    if (!rest.empty() && (rest[0] == '"' || rest[0] == '\'')) {
-                        char q = rest[0];
-                        size_t p = 1;
-                        while (p < rest.size() && rest[p] != q) {
-                            if (rest[p] == '\\' && p + 1 < rest.size()) ++p;
-                            raw_url.push_back(rest[p++]);
-                        }
-                        if (p < rest.size()) after = p + 1;
-                    } else if (ascii_istarts_with(rest, "url(")) {
-                        size_t p = 4;
-                        while (p < rest.size() && is_ascii_space(rest[p])) ++p;
-                        if (p < rest.size() && (rest[p] == '"' || rest[p] == '\'')) {
-                            char q = rest[p++];
-                            while (p < rest.size() && rest[p] != q) {
-                                if (rest[p] == '\\' && p + 1 < rest.size()) ++p;
-                                raw_url.push_back(rest[p++]);
-                            }
-                            if (p < rest.size()) ++p;
-                            while (p < rest.size() && is_ascii_space(rest[p])) ++p;
-                            if (p < rest.size() && rest[p] == ')') after = p + 1;
-                        } else {
-                            size_t close = rest.find(')', p);
-                            if (close != std::string_view::npos) {
-                                raw_url.assign(trim_view(rest.substr(p, close - p)));
-                                after = close + 1;
-                            }
-                        }
-                    }
+                    const size_t after = read_css_url(rest, raw_url);
                     if (!raw_url.empty() && after != std::string_view::npos) {
                         std::string_view tail = trim_view(rest.substr(after));
                         bool cond_ok = true;
@@ -2431,6 +2475,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!match_an_plus_b(pp.nth_a, pp.nth_b, idx)) return false;
             break;
         }
+        case ParsedPseudo::Kind::Namespace:
+            if (element_namespace(node) != pp.arg) return false;
+            break;
         case ParsedPseudo::Kind::Never:
         case ParsedPseudo::Kind::Unknown:
             return false;
@@ -2497,7 +2544,7 @@ SelectorListPtr parse_selector_list_cached(std::string_view input, int depth, co
     if (trimmed.find("/*") != std::string_view::npos)
         if (const std::string clean = strip_comments(trimmed); clean.size() < trimmed.size()) return parse_selector_list_cached(clean, depth, nest, forgiving);
     const bool uses_nest = nest && has_nest_selector(trimmed);
-    if (uses_nest || trimmed.size() > kMaxCachedSelectorLen) {
+    if (uses_nest || trimmed.size() > kMaxCachedSelectorLen || (g_namespaces && !g_namespaces->empty())) {
         return std::make_shared<const std::vector<ComplexSelector>>(
             parse_selector_list_uncached(trimmed, depth, nest, forgiving));
     }
@@ -3097,7 +3144,10 @@ Stylesheet parse_css(std::string_view css, const MediaEnv& env, std::string_view
     uint32_t order = 0;
     uint32_t anon_layer_id = 0;
     std::vector<ScopeCondition> scopes;
+    NamespaceMap namespaces;
+    NamespaceMap* const outer = std::exchange(g_namespaces, &namespaces);
     parse_rules_into(css, sheet, order, env, 0, {}, anon_layer_id, scopes, {}, base);
+    g_namespaces = outer;
     return sheet;
 }
 

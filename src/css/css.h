@@ -368,6 +368,7 @@ struct ParsedPseudo {
         DirLtr,
         DirRtl,
         Never, // valid, but matches nothing here
+        Namespace, // `arg` is its URL
         Lang,
         Has,
         Not,
