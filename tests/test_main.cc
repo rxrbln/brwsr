@@ -256,6 +256,14 @@ void test_html_dom() {
     CHECK(ps[0]->text_content() == "One & Two");
     auto lis = doc->get_elements_by_tag("li");
     CHECK(lis.size() == 2);
+
+    auto menu = brwsr::parse_html(
+        "<ul id=nav><li id=parent>Labs<ul id=sub><li>One</li></li><li id=two>Two</li></ul></li>"
+        "<li id=next>About</li></ul>");
+    auto* two = menu->get_element_by_id("two");
+    auto* next = menu->get_element_by_id("next");
+    CHECK(two && two->parent == menu->get_element_by_id("sub"));
+    CHECK(next && next->parent == menu->get_element_by_id("nav"));
 }
 
 void test_css_cascade() {

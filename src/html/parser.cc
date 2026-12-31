@@ -754,6 +754,13 @@ struct HtmlParser {
                 stack.resize(i);
                 return;
             }
+            // A stray </li> inside a nested list cannot close an outer list item.
+            if (tag == "li") {
+                const auto& t = stack[i]->tag;
+                if (t == "ul" || t == "ol" || t == "table" || t == "td" || t == "th" ||
+                    t == "caption" || t == "template" || t == "object" || t == "applet" ||
+                    t == "marquee" || t == "html") return;
+            }
         }
     }
 };
