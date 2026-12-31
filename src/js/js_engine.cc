@@ -10660,6 +10660,7 @@ R"JS(
     }
     observe(target) {
       if (!target) return;
+      if (this._targets.has(target)) return;
       this._targets.set(target, { had: false, isIntersecting: false, ratio: -1, thresholdIndex: -1 });
       _intersectionObservers.add(this);
       G.queueMicrotask(() => _evalIntersection(this, G.innerWidth || 0, G.innerHeight || 0, false));
@@ -10742,6 +10743,7 @@ R"JS(
     }
     observe(target) {
       if (!target) return;
+      if (this._targets.has(target)) return;
       this._targets.set(target, { had: false, w: -1, h: -1 });
       _resizeObservers.add(this);
       G.queueMicrotask(() => _evalResize(this));

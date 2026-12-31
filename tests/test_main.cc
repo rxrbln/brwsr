@@ -1589,6 +1589,9 @@ void test_observers_webfonts_and_iframes() {
         "ro.observe(box);"
         "const io = new IntersectionObserver(es => { for (const e of es) window.__io.push(e.target.id + ':' + e.isIntersecting); });"
         "io.observe(below);"
+        "window.__again = [0, 0];" // a target that is observed already is not reported again, also not from the callback
+        "const ro2 = new ResizeObserver(() => { if (++window.__again[0] < 50) ro2.observe(box); }); ro2.observe(box); ro2.observe(box);"
+        "const io2 = new IntersectionObserver(() => { if (++window.__again[1] < 50) io2.observe(box); }); io2.observe(box); io2.observe(box);"
         "const fr = document.getElementById('fr');"
         "window.addEventListener('load', () => { window.__ifText = (fr.contentDocument && fr.contentDocument.getElementById('inner')) ? fr.contentDocument.getElementById('inner').textContent : ''; });"
         "</script></body></html>",
@@ -1598,6 +1601,8 @@ void test_observers_webfonts_and_iframes() {
     const brwsr::Node* fr = b.document()->get_element_by_id("fr");
     CHECK(fr && fr->media_image && fr->media_image->valid() && fr->media_image->width == 100 && fr->media_image->height == 50);
     CHECK(fr->media_image->rgba[0] == 0x10 && fr->media_image->rgba[1] == 0xb9 && fr->media_image->rgba[2] == 0x81);
+
+    if (std::string s; b.js_engine().available()) CHECK(b.js_engine().eval("window.__again.join()", &s) && s == "1,1");
 
     // Scroll down to bring #below into view -> IntersectionObserver fires true
     b.set_scroll_y(350.0f);
