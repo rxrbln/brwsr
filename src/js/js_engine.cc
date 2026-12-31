@@ -14272,7 +14272,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
     if (id === undefined) throw _idbError('SecurityError', "Failed to execute '" + what + "' on 'IDBFactory': access to the Indexed Database API is denied in this context.");
     let area = _idbAreas.get(id);
     if (!area) {
-      _idbAreas.set(id, area = { id, dbs: new Map(), txs: [], waiting: [], todo: [], armed: false, writer: null, retry: false, persistent: true });
+      _idbAreas.set(id, area = { id, dbs: new Map(), txs: [], waiting: [], todo: [], turn: 0, armed: false, writer: null, retry: false, persistent: true });
       _idbSync(area);
     }
     return area;
@@ -14281,13 +14281,14 @@ constexpr const char* kLazyIndexedDB = R"JS(
   function _idbSoon(area, fn) {
     area.todo.push(_bind(fn));
     _idbArm(area);
-    G.queueMicrotask(() => _idbDrain(area));
+    if (area.turn < _idbTurn) G.queueMicrotask(() => _idbDrain(area));
   }
-  function _idbDrain(area) { while (area.todo.length) area.todo.shift()(); }
+  const _idbTurn = 100; // then the timers and events of the page have their turn, long transactions go on after them
+  function _idbDrain(area) { while (area.turn < _idbTurn && area.todo.length) { area.turn++; area.todo.shift()(); } }
   function _idbArm(area) {
     if (area.armed) return;
     area.armed = true;
-    _later(() => { area.armed = false; if (area.todo.length) { _idbArm(area); _idbDrain(area); } }, 0);
+    _later(() => { area.armed = false; area.turn = 0; if (area.todo.length) { _idbArm(area); _idbDrain(area); } }, 0);
   }
   // Takes over what is in the file if that is not what was read or written last
   function _idbSync(area) {

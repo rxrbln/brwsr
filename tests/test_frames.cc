@@ -429,6 +429,22 @@ void test_idb_transactions() {
     }
 }
 
+// A transaction without an end, with callbacks or promises, holds nobody up and is not cut
+void test_idb_long_transaction() {
+    for (const char* more : {"(function more() { s.count().onsuccess = () => { n++; if (go) more(); }; })();", "(async () => { while (go) { await wait(s.count()); n++; } })();"}) {
+        IdbPage p;
+        p.run("await open(1, d => d.createObjectStore('s'));");
+        p.take();
+        p.eval("var go = true, n = 0, timers = 0, t = rw('s'), s = t.objectStore('s'); t.oncomplete = () => log.push('complete'); t.onabort = () => log.push('abort');"
+               "s.put('v', 'k'); setInterval(() => timers++, 1);" + std::string(more) + " 0");
+        for (int i = 0; i < 20; ++i) p.js.tick_timers(1.0, 5);
+        CHECK(p.expect("[timers > 5, n > 500, log.length].join()", "true,true,0"));
+        p.eval("go = false");
+        for (int i = 0; i < 20; ++i) p.js.tick_timers(1.0, 5);
+        CHECK(same_text(p.take(), "complete"));
+    }
+}
+
 void test_idb_files() {
     const TestDir dir("idb_files");
     ::setenv("BRWSR_STORAGE_DIR", dir.path.c_str(), 1);
@@ -1048,6 +1064,7 @@ void run_frame_tests() {
     test_storage_objects();
     test_idb_place();
     test_idb_transactions();
+    test_idb_long_transaction();
     test_idb_files();
     test_body_handlers();
     test_first_window();
