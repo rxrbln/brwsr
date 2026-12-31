@@ -8914,7 +8914,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
                     Url u = Url::resolve(document_base(*cand), cand->attr("src"));
                     def_uri = u.valid ? u.str() : std::string(cand->attr("src"));
                 }
-                _js.begin_drag_session(def_text, def_uri);
+                _js.begin_drag_session(cand, def_text, def_uri);
                 auto pe_ds = make_pointer_event(cand, static_cast<float>(mx), static_cast<float>(my), dx, dy,
                                                 0, btns, 1, "mouse", ctrl, shift, alt, meta, 0, nullptr);
                 bool start_ok = _js.dispatch_drag_event(cand, "dragstart", pe_ds);

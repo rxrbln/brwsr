@@ -234,7 +234,7 @@ public:
     void set_selection(Node* anchor_node, size_t anchor_offset, Node* focus_node, size_t focus_offset,
                        bool fire_selectionchange = true);
     void clear_selection(bool fire_selectionchange = true);
-    void begin_drag_session(std::string_view default_text = {}, std::string_view default_uri = {});
+    void begin_drag_session(const Node* source, std::string_view default_text = {}, std::string_view default_uri = {});
     bool dispatch_drag_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
     void end_drag_session();
     // Same, for a target an earlier handler may have destroyed: nothing is dispatched once it is gone.

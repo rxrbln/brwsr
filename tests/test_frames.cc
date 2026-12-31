@@ -764,6 +764,19 @@ void test_frame_router() {
     CHECK(!r.page() && !r.of(1));
 }
 
+// The next page can get the address of this one, for which rivr still knows that exec() was the built-in one
+void test_runtime_address() {
+    const char* use = "[/x/.test('x'), hits].join()";
+    for (int i = 0; i < 8; ++i) {
+        Page p("<body></body>");
+        p.eval("var hits = 0; RegExp.prototype.other = 1; 0");
+        CHECK(p.expect(use, "true,0"));
+        p.js.attach(p.doc.get(), "https://example.com/next", 1280, 900);
+        p.eval("var hits = 0; RegExp.prototype.exec = () => { hits++; return null; }; 0");
+        CHECK(p.expect(use, "false,1"));
+    }
+}
+
 } // namespace
 
 void run_frame_tests() {
@@ -781,4 +794,5 @@ void run_frame_tests() {
     test_idb_files();
     test_clone_values();
     test_clone_robustness();
+    test_runtime_address();
 }

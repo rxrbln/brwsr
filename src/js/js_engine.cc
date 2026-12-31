@@ -38,6 +38,7 @@
 
 #include <optional>
 #include "common/image_png.h"
+#include "js/frame_runtime.h"
 #include "js/web_storage.h"
 #include "net/http.h"
 #include "net/public_suffix.h"
@@ -117,6 +118,15 @@ struct LiveList {
 };
 using ListenerList = std::vector<std::shared_ptr<EventListener>>;
 
+struct DomBridge;
+
+// What the runtimes of an engine have in common
+struct EngineState {
+    std::deque<std::string> console;
+    DomBridge* running = nullptr; // whose scripts run now
+    DomBridge* page = nullptr;    // null between the pages
+};
+
 struct DomBridge {
     Document*   doc = nullptr;
     std::string url;
@@ -155,6 +165,7 @@ struct DomBridge {
     JSObject*   touch_event_proto = nullptr;
     JSObject*   drag_event_proto = nullptr;
     JSVal       active_data_transfer = JS_NULL;
+    bool        host_selection = false; // the user selected something in a document of this runtime
     JSObject*   wheel_event_proto = nullptr;
     JSObject*   touch_proto = nullptr;
     JSObject*   html_collection_proto = nullptr;
@@ -321,6 +332,7 @@ struct DomBridge {
     double   next_frame_ms = 0.0;               // same clock as JSTimer::fireAtMs
     bool     virtual_time = true;
     double   clock_offset_ms = 0.0;             // virtual time which passed without waiting
+    double   missed_ms = 0.0;                   // virtual time of ticks that had no budget left for this runtime
     std::vector<JSVal> deferred_errors; // thrown near the stack limit, reported after unwinding
     std::unordered_map<std::string, uint32_t> listener_type_counts;
     std::unordered_map<uint32_t, std::unique_ptr<Node>> detached_nodes;
@@ -333,7 +345,8 @@ struct DomBridge {
     std::unordered_set<uint32_t> dirty_webgl_nodes;
     std::shared_ptr<FontEngine> canvas_fonts;
     static constexpr size_t kMaxConsoleRing = 256;
-    std::deque<std::string> console_ring;
+    EngineState* engine = nullptr;
+    uint32_t root_document = 0; // id of `doc`: 0 for the page, otherwise that of its root node
     std::unordered_map<uint32_t, std::unique_ptr<WebSocketClient>> websockets;
     uint32_t next_ws_id = 1;
     std::unordered_map<uint32_t, std::unique_ptr<WebAudioContext>> audio_contexts;
@@ -542,6 +555,12 @@ static void sandbox_js_runtime(JSRuntime* rt) {
         }
     }
     rt->lazyGlobalsReady = prev_lazy;
+    // rivr caches facts about RegExp.prototype and match arrays by the address of a runtime, which a later one can get:
+    // epochs that no other runtime has, and the shape as the cache expects it
+    static std::atomic<u64> serial{0};
+    rt->protoEpoch += ++serial << 32;
+    const u32 match = rt->transitionShape(rt->transitionShape(rt->transitionShape(0, rt->internProp("index")), rt->internProp("input")), rt->internProp("groups"));
+    rt->shapes[match].nonNumMask |= 6;
 }
 
 static bool is_inherits_origin_url(std::string_view s) {
@@ -616,13 +635,13 @@ static uint32_t blank_document_owner(const DomBridge* b, const Node* iframe);
 static std::string document_url(const DomBridge* b, uint32_t id);
 uint32_t responsible_document_id(const DomBridge* b, uint32_t id);
 
-// Whether the document of a frame has the origin of the page
+// Whether the document of a frame has the origin of the one the runtime was made for
 static bool is_iframe_same_origin(const DomBridge* b, const Node* iframe, std::string_view url_override = {}) {
     if (!b || !iframe) return false;
     // A loaded document keeps its origin, whatever the attributes of the element say by now
     if (const Document* doc = iframe->iframe_doc.get(); doc && doc->root && b->document_url && *b->document_url) {
         const uint32_t id = responsible_document_id(b, doc->root->id);
-        if (id == 0) return true;
+        if (id == b->root_document) return true;
         const std::string url = (*b->document_url)(id);
         if (url == "null") return false;
         if (!url.empty()) return url == b->url || same_origin(b->url, url);
@@ -631,7 +650,7 @@ static bool is_iframe_same_origin(const DomBridge* b, const Node* iframe, std::s
     std::string eff = iframe_effective_url(b, iframe, url_override);
     if (is_inherits_origin_url(eff)) {
         const uint32_t owner = blank_document_owner(b, iframe);
-        if (owner == 0) return true;
+        if (owner == b->root_document) return true;
         eff = document_url(b, owner);
         if (eff.empty()) return false;
     }
@@ -3000,6 +3019,16 @@ struct ContextScope {
     ContextScope& operator=(const ContextScope&) = delete;
 };
 
+// Scripts of this runtime run now, until the host or another runtime goes on
+struct RunningScope {
+    DomBridge** const slot;
+    DomBridge* const prev;
+    explicit RunningScope(DomBridge& b) : slot(&b.engine->running), prev(*slot) { *slot = &b; }
+    ~RunningScope() { *slot = prev; }
+    RunningScope(const RunningScope&) = delete;
+    RunningScope& operator=(const RunningScope&) = delete;
+};
+
 // Any property of a page can be a getter that throws: ends fn then, and leaves the runtime as it was
 template <typename F> [[gnu::noinline]] void run_guarded(JSRuntime& rt, DomBridge& br, F&& fn) {
     const JSVal context = rt.alsContext;
@@ -3356,7 +3385,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
 }
 
 // The document that runs is kept in the async context, which promises, microtasks and timers capture
-// and restore: the root node id of a frame's document, or undefined for the page.
+// and restore: the root node id of a frame's document, or undefined for the document the runtime was made for.
 JSVal document_context(const DomBridge* b, const Document* doc) {
     if (!doc || !doc->root || doc == b->doc) return JS_UNDEF;
     return fromNum(static_cast<double>(static_cast<uint32_t>(doc->root->id)));
@@ -3369,7 +3398,7 @@ uint32_t responsible_document_id(const DomBridge* b, uint32_t id) {
 }
 
 uint32_t context_document_id(const JSRuntime* rt, const DomBridge* b) {
-    if (rt->alsContext == JS_UNDEF) return 0;
+    if (rt->alsContext == JS_UNDEF) return b->root_document;
     if (!isNum(rt->alsContext)) return ~0u; // not one of ours: nobody's document, never the page
     return responsible_document_id(b, static_cast<uint32_t>(toNumber(rt->alsContext)));
 }
@@ -3378,7 +3407,7 @@ uint32_t context_document_id(const JSRuntime* rt, const DomBridge* b) {
 uint32_t embedding_document_id(const DomBridge* b, const Node* iframe) {
     const Node* top = iframe;
     while (const Node* up = top->parent ? top->parent : top->shadow_host) top = up;
-    if (b->doc && top == b->doc->root.get()) return 0;
+    if (b->doc && top == b->doc->root.get()) return b->root_document;
     if (b->iframe_root_to_el.count(top->id)) return responsible_document_id(b, top->id);
     return context_document_id(b->rt, b);
 }
@@ -3395,7 +3424,7 @@ static uint32_t blank_document_owner(const DomBridge* b, const Node* iframe) {
 
 // Empty for sandboxed and unknown documents: they share their origin with nobody
 static std::string document_url(const DomBridge* b, uint32_t id) {
-    if (id == 0) return b->url;
+    if (id == 0) return !b->root_document ? b->url : b->engine->page ? b->engine->page->url : std::string();
     std::string url = b->document_url && *b->document_url ? (*b->document_url)(id) : std::string();
     return url == "null" ? std::string() : url;
 }
@@ -3406,7 +3435,7 @@ Document* creating_document(DomBridge* b) {
     if (!b || !b->doc || b->rt->alsContext == JS_UNDEF) return b ? b->doc : nullptr;
     const uint32_t caller = context_document_id(b->rt, b);
     const std::string url = document_url(b, caller);
-    if (caller == 0 || (!url.empty() && same_origin(b->url, url))) return b->doc;
+    if (caller == b->root_document || (!url.empty() && same_origin(b->url, url))) return b->doc;
     if (!isNum(b->rt->alsContext)) return nullptr;
     const uint32_t root_id = static_cast<uint32_t>(toNumber(b->rt->alsContext));
     auto it = b->iframe_root_to_el.find(root_id);
@@ -3424,7 +3453,7 @@ bool caller_can_access_frame(const JSRuntime* rt, const DomBridge* b, const Node
     if (doc && doc->root) target = responsible_document_id(b, doc->root->id);
     else if (iframe_sandbox_allows_same_origin(iframe) && is_inherits_origin_url(iframe_effective_url(b, iframe)))
         target = embedding_document_id(b, iframe); // its blank document will belong to it
-    if (caller == 0) return is_iframe_same_origin(b, iframe);
+    if (caller == b->root_document) return is_iframe_same_origin(b, iframe);
     if (caller == target && caller != ~0u) return true;
     const std::string url = document_url(b, caller);
     if (url.empty()) return false;
@@ -3454,7 +3483,7 @@ std::string origin_key(const DomBridge* b, uint32_t id) {
 // Empty for opaque origins; local files share theirs.
 StorageKey storage_key(const DomBridge* b, uint32_t id) {
     std::string key = origin_key(b, id);
-    const Url page = Url::parse(b->url), url = Url::parse(id == ~0u ? std::string() : known_document_url(b, id));
+    const Url page = Url::parse(document_url(b, 0)), url = Url::parse(id == ~0u ? std::string() : known_document_url(b, id));
     if (key.empty() || key.starts_with("null")) return {url.valid && url.scheme == "file" ? "file:///" : "", {}};
     if (id == 0 || urls_same_site(page, url.scheme == "blob" ? Url::parse(key) : url)) return {key, {}};
     const std::string domain = registrable_domain(page.host);
@@ -23512,8 +23541,8 @@ void init_dom_bindings(DomBridge* b) {
         rt->setObjProp(con, rt->internProp("log"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
             std::string s = formatConsoleArgs(r, a, argc, false);
             if (auto* br = get_bridge(r)) {
-                if (br->console_ring.size() >= DomBridge::kMaxConsoleRing) br->console_ring.pop_front();
-                br->console_ring.push_back("[log] " + s);
+                if (br->engine->console.size() >= DomBridge::kMaxConsoleRing) br->engine->console.pop_front();
+                br->engine->console.push_back("[log] " + s);
             }
             fwrite(s.data(), 1, s.size(), stdout);
             fputc('\n', stdout);
@@ -23522,8 +23551,8 @@ void init_dom_bindings(DomBridge* b) {
         rt->setObjProp(con, rt->internProp("info"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
             std::string s = formatConsoleArgs(r, a, argc, false);
             if (auto* br = get_bridge(r)) {
-                if (br->console_ring.size() >= DomBridge::kMaxConsoleRing) br->console_ring.pop_front();
-                br->console_ring.push_back("[info] " + s);
+                if (br->engine->console.size() >= DomBridge::kMaxConsoleRing) br->engine->console.pop_front();
+                br->engine->console.push_back("[info] " + s);
             }
             fwrite(s.data(), 1, s.size(), stdout);
             fputc('\n', stdout);
@@ -23532,8 +23561,8 @@ void init_dom_bindings(DomBridge* b) {
         rt->setObjProp(con, rt->internProp("warn"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
             std::string s = formatConsoleArgs(r, a, argc, true);
             if (auto* br = get_bridge(r)) {
-                if (br->console_ring.size() >= DomBridge::kMaxConsoleRing) br->console_ring.pop_front();
-                br->console_ring.push_back("[warn] " + s);
+                if (br->engine->console.size() >= DomBridge::kMaxConsoleRing) br->engine->console.pop_front();
+                br->engine->console.push_back("[warn] " + s);
             }
             fwrite(s.data(), 1, s.size(), stderr);
             fputc('\n', stderr);
@@ -23542,8 +23571,8 @@ void init_dom_bindings(DomBridge* b) {
         rt->setObjProp(con, rt->internProp("error"), make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
             std::string s = formatConsoleArgs(r, a, argc, true);
             if (auto* br = get_bridge(r)) {
-                if (br->console_ring.size() >= DomBridge::kMaxConsoleRing) br->console_ring.pop_front();
-                br->console_ring.push_back("[error] " + s);
+                if (br->engine->console.size() >= DomBridge::kMaxConsoleRing) br->engine->console.pop_front();
+                br->engine->console.push_back("[error] " + s);
             }
             fwrite(s.data(), 1, s.size(), stderr);
             fputc('\n', stderr);
@@ -23611,7 +23640,8 @@ struct JsEngine::Impl {
         }
     };
 
-    std::shared_ptr<RuntimeState> active;
+    FrameRouter<RuntimeState> runtimes;
+    EngineState state;
     bool bootstrap_gc_mode = false;
     JsEngine::ModuleFetcher module_fetcher;
     JsEngine::ModuleBatchPrefetcher module_batch_prefetcher;
@@ -23648,16 +23678,22 @@ struct JsEngine::Impl {
     std::shared_ptr<SessionAreas>     session; // of the tab, for the next page
     JsEngine::CookieSetterHandler     cookie_setter;
 
-    void detach() {
-        if (!active) return;
-        DomBridge& b = active->bridge;
+    // The one that has the node's document
+    std::shared_ptr<RuntimeState> of(const Node* n) const {
+        const Document* doc = n ? static_cast<Document*>(n->owner_doc) : nullptr;
+        const auto own = doc && doc->root ? runtimes.of(static_cast<uint32_t>(doc->root->id)) : nullptr;
+        return own ? own : runtimes.page();
+    }
+
+    std::shared_ptr<RuntimeState> create(Document* doc, const std::string& url, int vw, int vh, float dpr, bool coarse_pointer, std::shared_ptr<FontEngine> fonts);
+
+    static void end(RuntimeState& state) {
+        DomBridge& b = state.bridge;
         b.detached = true;
         if (b.http_transport)
             for (const auto& kv : b.fetch_waiters) b.http_transport->cancel(kv.first, kv.second.keepalive);
         b.fetch_waiters.clear();
         b.idb_areas.clear(); // and the locks of transactions in progress
-        storage.flush();
-        storage.close();
         b.doc = nullptr;
         b.node_ptrs.clear();
         b.iframe_root_to_el.clear();
@@ -23665,7 +23701,17 @@ struct JsEngine::Impl {
         b.blank_doc_creator.clear();
         b.frame_navigators.clear();
         b.detached_nodes.clear();
-        active.reset();
+    }
+
+    void detach() {
+        const auto all = runtimes.all();
+        if (all.empty()) return;
+        for (const auto& state : all) end(*state);
+        storage.flush();
+        storage.close();
+        runtimes.clear();
+        state.console.clear();
+        state.page = nullptr;
     }
 
     ~Impl() { detach(); }
@@ -23889,25 +23935,29 @@ JsEngine::~JsEngine() = default;
 
 bool JsEngine::available() const { return true; }
 uint32_t JsEngine::active_document_id() const {
-    const auto& st = _impl->active;
-    return st && st->rt ? context_document_id(st->rt.get(), &st->bridge) : 0u;
+    const DomBridge* b = _impl->state.running;
+    if (!b) return 0;
+    return b->detached ? ~0u : context_document_id(b->rt, b); // a script that outlives its page is nobody's
 }
 
 Node* JsEngine::frame_element(const Document& doc) const {
-    const auto& st = _impl->active;
-    if (!st || !doc.root) return nullptr;
-    const auto it = st->bridge.iframe_root_to_el.find(doc.root->id);
-    return it != st->bridge.iframe_root_to_el.end() && it->second && it->second->iframe_doc.get() == &doc ? it->second : nullptr;
+    Node* frame = nullptr;
+    if (doc.root) _impl->runtimes.each([&](const Impl::RuntimeState& st) {
+        const auto it = st.bridge.iframe_root_to_el.find(doc.root->id);
+        if (it != st.bridge.iframe_root_to_el.end() && it->second && it->second->iframe_doc.get() == &doc) frame = it->second;
+    });
+    return frame;
 }
 
 uint32_t JsEngine::blank_frame_owner(const Node& iframe) const {
-    const auto& st = _impl->active;
+    const auto st = _impl->of(&iframe);
     return st && st->bridge.doc ? blank_document_owner(&st->bridge, &iframe) : 0;
 }
 
 uint32_t JsEngine::responsible_document_id(const Document& doc) const {
-    const auto& st = _impl->active;
-    if (!doc.root || (st && &doc == st->bridge.doc)) return 0;
+    const auto st = _impl->of(doc.root.get());
+    if (!doc.root || !st) return doc.root ? static_cast<uint32_t>(doc.root->id) : 0u;
+    if (&doc == st->bridge.doc) return st->bridge.root_document;
     return st ? ::brwsr::responsible_document_id(&st->bridge, doc.root->id) : static_cast<uint32_t>(doc.root->id);
 }
 
@@ -23915,24 +23965,17 @@ void JsEngine::detach() { _impl->detach(); }
 
 void JsEngine::set_module_fetcher(ModuleFetcher fn) {
     _impl->module_fetcher = std::move(fn);
-    if (_impl->active) _impl->active->bridge.module_fetcher = &_impl->module_fetcher;
 }
 
 void JsEngine::set_module_batch_prefetcher(ModuleBatchPrefetcher fn) {
     _impl->module_batch_prefetcher = std::move(fn);
-    if (_impl->active) _impl->active->bridge.module_batch_prefetcher = &_impl->module_batch_prefetcher;
 }
 
 void JsEngine::set_bootstrap_gc_mode(bool on) {
     _impl->bootstrap_gc_mode = on;
-    if (_impl->active && _impl->active->rt) {
-        const MemoryProfile mp = active_memory_profile();
-        if (on) {
-            _impl->active->rt->setGcProfile(mp.js_gc_obj_threshold * 3u, mp.js_gc_byte_threshold * 3u, mp.js_gc_max_objs);
-        } else {
-            _impl->active->rt->setGcProfile(mp.js_gc_obj_threshold, mp.js_gc_byte_threshold, mp.js_gc_max_objs);
-        }
-    }
+    const MemoryProfile mp = active_memory_profile();
+    const unsigned scale = on ? 3 : 1;
+    for (const auto& st : _impl->runtimes.all()) st->rt->setGcProfile(mp.js_gc_obj_threshold * scale, mp.js_gc_byte_threshold * scale, mp.js_gc_max_objs);
 }
 
 void JsEngine::set_user_agent(std::string ua) { _impl->user_agent = std::move(ua); }
@@ -23943,131 +23986,105 @@ void JsEngine::set_session(std::shared_ptr<SessionAreas> session) { _impl->sessi
 void JsEngine::set_http_fetcher(HttpFetcher fn) {
     _impl->http_fetcher = std::move(fn);
     set_http_transport({});
-    if (_impl->active) _impl->active->bridge.http_fetcher = &_impl->http_fetcher;
 }
 void JsEngine::set_http_transport(JsHttpTransport t) {
     _impl->http_transport = std::move(t);
-    if (_impl->active) _impl->active->bridge.http_transport = &_impl->http_transport;
 }
 
 void JsEngine::set_focus_handler(FocusHandler fn) {
     _impl->focus_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.focus_handler = &_impl->focus_handler;
 }
 
 void JsEngine::set_submit_handler(SubmitHandler fn) {
     _impl->submit_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.submit_handler = &_impl->submit_handler;
 }
 
 void JsEngine::set_frame_fragment_handler(FrameFragmentHandler fn) {
     _impl->frame_fragment_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.frame_fragment_handler = &_impl->frame_fragment_handler;
 }
 
 void JsEngine::set_link_handler(LinkHandler fn) {
     _impl->link_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.link_handler = &_impl->link_handler;
 }
 
 void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
-    if (_impl->active) _impl->active->bridge.history = &_impl->history;
 }
 
 void JsEngine::set_url_handler(UrlHandler fn) {
     _impl->url_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.url_handler = &_impl->url_handler;
 }
 
 void JsEngine::set_navigate_handler(NavigateHandler fn) {
     _impl->navigate_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.navigate_handler = &_impl->navigate_handler;
 }
 
 void JsEngine::set_media_op_handler(MediaOpHandler fn) {
     _impl->media_op_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.media_op_handler = &_impl->media_op_handler;
 }
 
 void JsEngine::set_layout_rect_query(LayoutRectQuery fn) {
     _impl->layout_rect_query = std::move(fn);
-    if (_impl->active) _impl->active->bridge.layout_rect_query = &_impl->layout_rect_query;
 }
 
 void JsEngine::set_computed_style_query(ComputedStyleQuery fn) {
     _impl->computed_style_query = std::move(fn);
-    if (_impl->active) _impl->active->bridge.computed_style_query = &_impl->computed_style_query;
 }
 
 void JsEngine::set_enumerate_devices_handler(EnumerateDevicesHandler fn) {
     _impl->enumerate_devices_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.enumerate_devices_handler = &_impl->enumerate_devices_handler;
 }
 
 void JsEngine::set_capture_open_handler(CaptureOpenHandler fn) {
     _impl->capture_open_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.capture_open_handler = &_impl->capture_open_handler;
 }
 
 void JsEngine::set_attach_stream_handler(AttachStreamHandler fn) {
     _impl->attach_stream_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.attach_stream_handler = &_impl->attach_stream_handler;
 }
 
 void JsEngine::set_recorder_chunk_handler(RecorderChunkHandler fn) {
     _impl->recorder_chunk_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.recorder_chunk_handler = &_impl->recorder_chunk_handler;
 }
 
 void JsEngine::set_rtc_offer_handler(RtcOfferHandler fn) {
     _impl->rtc_offer_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.rtc_offer_handler = &_impl->rtc_offer_handler;
 }
 
 void JsEngine::set_rtc_answer_handler(RtcAnswerHandler fn) {
     _impl->rtc_answer_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.rtc_answer_handler = &_impl->rtc_answer_handler;
 }
 
 void JsEngine::set_image_loader_handler(ImageLoaderHandler fn) {
     _impl->image_loader = std::move(fn);
-    if (_impl->active) _impl->active->bridge.image_loader = &_impl->image_loader;
 }
 
 void JsEngine::set_clipboard_read_handler(ClipboardReadHandler fn) {
     _impl->clipboard_read_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.clipboard_read_handler = &_impl->clipboard_read_handler;
 }
 
 void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler fn) {
     _impl->clipboard_write_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.clipboard_write_handler = &_impl->clipboard_write_handler;
 }
 
 void JsEngine::set_fullscreen_handler(FullscreenHandler fn) {
     _impl->fullscreen_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.fullscreen_handler = &_impl->fullscreen_handler;
 }
 
 void JsEngine::set_document_url_handler(DocumentUrlHandler h) {
     _impl->document_url = std::move(h);
-    if (_impl->active) _impl->active->bridge.document_url = &_impl->document_url;
 }
 
 void JsEngine::set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter) {
     _impl->cookie_getter = std::move(getter);
     _impl->cookie_setter = std::move(setter);
-    if (_impl->active) {
-        _impl->active->bridge.cookie_getter = &_impl->cookie_getter;
-        _impl->active->bridge.cookie_setter = &_impl->cookie_setter;
-    }
 }
 
 void JsEngine::notify_layout_and_scroll(float scroll_x, float scroll_y, float vw, float vh) {
-    auto state = _impl->active;
+    const auto state = _impl->runtimes.page();
     if (!state || !state->rt || state->bridge.detached) return;
     JSRuntime* volatile rt_ptr = state->rt.get();
+    const RunningScope running(state->bridge);
     ScopedExecDeadline deadline_guard(*rt_ptr, 3000.0);
     JSVal fn = get_hook(&state->bridge, rt_ptr, "__brwsr_check_observers");
     if (!isTag(fn, TAG_FUNC)) return;
@@ -24085,31 +24102,25 @@ void JsEngine::notify_layout_and_scroll(float scroll_x, float scroll_y, float vw
 
 void JsEngine::set_media_append_handler(MediaAppendHandler fn) {
     _impl->media_append_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.media_append_handler = &_impl->media_append_handler;
 }
 
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler fn) {
     _impl->audio_decode_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.audio_decode_handler = &_impl->audio_decode_handler;
 }
 
 void JsEngine::set_audio_push_handler(AudioPushHandler fn) {
     _impl->audio_push_handler = std::move(fn);
-    if (_impl->active) _impl->active->bridge.audio_push_handler = &_impl->audio_push_handler;
 }
 
-void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
-                      float dpr, bool coarse_pointer,
-                      std::shared_ptr<FontEngine> shared_fonts) {
-    _impl->detach();
-    _impl->storage.open(_impl->session);
-    auto st = std::make_shared<Impl::RuntimeState>();
+std::shared_ptr<JsEngine::Impl::RuntimeState> JsEngine::Impl::create(Document* doc, const std::string& url, int vw, int vh,
+                                                                     float dpr, bool coarse_pointer, std::shared_ptr<FontEngine> fonts) {
+    auto st = std::make_shared<RuntimeState>();
     st->rt = std::make_unique<JSRuntime>();
     st->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
     sandbox_js_runtime(st->rt.get());
     {
         const MemoryProfile mp = active_memory_profile();
-        if (_impl->bootstrap_gc_mode) {
+        if (bootstrap_gc_mode) {
             st->rt->setGcProfile(mp.js_gc_obj_threshold * 3u, mp.js_gc_byte_threshold * 3u, mp.js_gc_max_objs);
         } else {
             st->rt->setGcProfile(mp.js_gc_obj_threshold, mp.js_gc_byte_threshold, mp.js_gc_max_objs);
@@ -24121,41 +24132,41 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     st->bridge.vh = vh;
     st->bridge.dpr = (dpr > 0.1f) ? dpr : 1.0f;
     st->bridge.coarse_pointer = coarse_pointer;
-    st->bridge.user_agent = !_impl->user_agent.empty() ? _impl->user_agent : (coarse_pointer ? kUserAgentMobile : kUserAgentDesktop);
+    st->bridge.user_agent = !user_agent.empty() ? user_agent : (coarse_pointer ? kUserAgentMobile : kUserAgentDesktop);
     st->bridge.rt = st->rt.get();
-    st->bridge.canvas_fonts = std::move(shared_fonts);
-    st->bridge.module_fetcher = &_impl->module_fetcher;
-    st->bridge.module_batch_prefetcher = &_impl->module_batch_prefetcher;
-    st->bridge.http_fetcher = &_impl->http_fetcher;
-    st->bridge.http_transport = &_impl->http_transport;
-    st->bridge.focus_handler = &_impl->focus_handler;
-    st->bridge.submit_handler = &_impl->submit_handler;
-    st->bridge.navigate_handler = &_impl->navigate_handler;
-    st->bridge.url_handler = &_impl->url_handler;
-    st->bridge.link_handler = &_impl->link_handler;
-    st->bridge.frame_fragment_handler = &_impl->frame_fragment_handler;
-    st->bridge.history = &_impl->history;
-    st->bridge.media_op_handler = &_impl->media_op_handler;
-    st->bridge.media_append_handler = &_impl->media_append_handler;
-    st->bridge.audio_decode_handler = &_impl->audio_decode_handler;
-    st->bridge.audio_push_handler = &_impl->audio_push_handler;
-    st->bridge.layout_rect_query = &_impl->layout_rect_query;
-    st->bridge.computed_style_query = &_impl->computed_style_query;
-    st->bridge.virtual_time = _impl->virtual_time;
-    st->bridge.enumerate_devices_handler = &_impl->enumerate_devices_handler;
-    st->bridge.capture_open_handler = &_impl->capture_open_handler;
-    st->bridge.attach_stream_handler = &_impl->attach_stream_handler;
-    st->bridge.recorder_chunk_handler = &_impl->recorder_chunk_handler;
-    st->bridge.rtc_offer_handler = &_impl->rtc_offer_handler;
-    st->bridge.rtc_answer_handler = &_impl->rtc_answer_handler;
-    st->bridge.image_loader = &_impl->image_loader;
-    st->bridge.clipboard_read_handler = &_impl->clipboard_read_handler;
-    st->bridge.clipboard_write_handler = &_impl->clipboard_write_handler;
-    st->bridge.fullscreen_handler = &_impl->fullscreen_handler;
-    st->bridge.document_url = &_impl->document_url;
-    st->bridge.cookie_getter = &_impl->cookie_getter;
-    st->bridge.storage = &_impl->storage;
-    st->bridge.cookie_setter = &_impl->cookie_setter;
+    st->bridge.canvas_fonts = std::move(fonts);
+    st->bridge.module_fetcher = &module_fetcher;
+    st->bridge.module_batch_prefetcher = &module_batch_prefetcher;
+    st->bridge.http_fetcher = &http_fetcher;
+    st->bridge.http_transport = &http_transport;
+    st->bridge.focus_handler = &focus_handler;
+    st->bridge.submit_handler = &submit_handler;
+    st->bridge.navigate_handler = &navigate_handler;
+    st->bridge.url_handler = &url_handler;
+    st->bridge.link_handler = &link_handler;
+    st->bridge.frame_fragment_handler = &frame_fragment_handler;
+    st->bridge.history = &history;
+    st->bridge.media_op_handler = &media_op_handler;
+    st->bridge.media_append_handler = &media_append_handler;
+    st->bridge.audio_decode_handler = &audio_decode_handler;
+    st->bridge.audio_push_handler = &audio_push_handler;
+    st->bridge.layout_rect_query = &layout_rect_query;
+    st->bridge.computed_style_query = &computed_style_query;
+    st->bridge.virtual_time = virtual_time;
+    st->bridge.enumerate_devices_handler = &enumerate_devices_handler;
+    st->bridge.capture_open_handler = &capture_open_handler;
+    st->bridge.attach_stream_handler = &attach_stream_handler;
+    st->bridge.recorder_chunk_handler = &recorder_chunk_handler;
+    st->bridge.rtc_offer_handler = &rtc_offer_handler;
+    st->bridge.rtc_answer_handler = &rtc_answer_handler;
+    st->bridge.image_loader = &image_loader;
+    st->bridge.clipboard_read_handler = &clipboard_read_handler;
+    st->bridge.clipboard_write_handler = &clipboard_write_handler;
+    st->bridge.fullscreen_handler = &fullscreen_handler;
+    st->bridge.document_url = &document_url;
+    st->bridge.cookie_getter = &cookie_getter;
+    st->bridge.storage = &storage;
+    st->bridge.cookie_setter = &cookie_setter;
     st->rt->hostMarkRoots = mark_dom_bridge_roots;
     st->rt->hostPostGcSweep = sweep_dom_bridge_weak_refs;
     st->rt->hostUnhandledRejection = report_unhandled_rejection;
@@ -24164,17 +24175,25 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
         global_thread_pool().submit(std::move(work));
     };
     st->rt->hostScheduleAsyncData = nullptr;
-    _impl->active = st;
+    st->bridge.engine = &state;
+    return st;
+}
+
+void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
+                      float dpr, bool coarse_pointer,
+                      std::shared_ptr<FontEngine> shared_fonts) {
+    _impl->detach();
+    _impl->storage.open(_impl->session);
+    const auto st = _impl->create(doc, url, vw, vh, dpr, coarse_pointer, std::move(shared_fonts));
+    _impl->runtimes.open_page(doc && doc->root ? static_cast<uint32_t>(doc->root->id) : 0u, st);
+    _impl->state.page = &st->bridge;
+    const RunningScope running(st->bridge);
     init_dom_bindings(&st->bridge);
 }
 
 void JsEngine::drain_console_logs(std::vector<std::string>& out) {
-    auto state = _impl->active;
-    if (!state || state->bridge.detached || state->bridge.console_ring.empty()) return;
-    out.reserve(out.size() + state->bridge.console_ring.size());
-    for (auto& line : state->bridge.console_ring)
-        out.push_back(std::move(line));
-    state->bridge.console_ring.clear();
+    std::move(_impl->state.console.begin(), _impl->state.console.end(), std::back_inserter(out));
+    _impl->state.console.clear();
 }
 
 namespace {
@@ -24202,9 +24221,10 @@ namespace {
 
 bool JsEngine::eval(std::string_view code, std::string* out_result, std::string* out_error,
                     std::string_view script_url) {
-    auto state = _impl->active;
+    const auto state = _impl->runtimes.page();
     if (!state || !state->rt || state->bridge.detached) return false;
     JSRuntime* volatile rt_ptr = state->rt.get();
+    const RunningScope running(state->bridge);
     const char* volatile code_data = code.data();
     size_t volatile code_size = code.size();
     // Scale execution budget for large bundles and exclude parse/compile time so
@@ -24271,9 +24291,10 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
 
 bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
                            std::string* out_result, std::string* out_error) {
-    auto state = _impl->active;
+    const auto state = _impl->runtimes.page();
     if (!state || !state->rt || state->bridge.detached) return false;
     JSRuntime* volatile rt_ptr = state->rt.get();
+    const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
     std::string resolved_url = module_url.empty() ? b->url : std::string(module_url);
     bool should_cache = !module_url.empty() && resolved_url != b->url && b->module_cache != nullptr;
@@ -24344,12 +24365,8 @@ bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
     }
 }
 
-void JsEngine::notify_node_destroyed(const Node* n) {
-    if (!n || n->id == 0) return;
-    auto state = _impl->active;
-    if (!state || state->bridge.detached) return;
-    DomBridge& b = state->bridge;
-    const uint32_t id = n->id;
+static void forget_node(DomBridge& b, const Node* n, uint32_t id) {
+    if (b.detached) return;
     b.node_ptrs.erase(id);
     b.node_wrappers.erase(id);
     b.crypto_nonces.erase(id);
@@ -24378,11 +24395,18 @@ void JsEngine::notify_node_destroyed(const Node* n) {
     b.mse.detach_node(n);
 }
 
+void JsEngine::notify_node_destroyed(const Node* n) {
+    if (!n || n->id == 0) return;
+    const uint32_t id = n->id;
+    _impl->runtimes.each([&](Impl::RuntimeState& state) { forget_node(state.bridge, n, id); });
+}
+
 bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
                               std::string* out_error, bool is_module) {
-    auto state = _impl->active;
+    const auto state = _impl->of(iframe && iframe->iframe_doc ? iframe->iframe_doc->root.get() : nullptr);
     if (!state || !state->rt || state->bridge.detached || !iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return false;
     JSRuntime* volatile rt_ptr = state->rt.get();
+    const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
 
     if (!base_url.empty() && !iframe->has_attr_lower("srcdoc")) {
@@ -24648,9 +24672,10 @@ bool JsEngine::dispatch_iframe_window_event(Node* iframe, std::string_view event
 }
 
 bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std::string_view old_url, std::string_view new_url, float scroll_y) {
-    auto state = _impl->active;
+    const auto state = _impl->of(iframe && iframe->iframe_doc ? iframe->iframe_doc->root.get() : nullptr);
     if (!state || !state->rt || state->bridge.detached || !iframe || !iframe->iframe_doc) return false;
     JSRuntime* volatile rt_ptr = state->rt.get();
+    const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
     ScopedExecDeadline deadline_guard(*rt_ptr, 2000.0);
     JSVal roots[3] = { JS_UNDEF, JS_UNDEF, JS_UNDEF }; // iframe_val, iwin, ev_val
@@ -24706,11 +24731,10 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     }
 }
 
-bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
-    auto state = _impl->active;
-    if (!state || !state->rt || !ascii_istarts_with(url, "blob:")) return false;
-    JSRuntime* volatile rt_ptr = state->rt.get();
-    DomBridge* b = &state->bridge;
+static bool blob_of_runtime(DomBridge* b, std::string_view url, std::string& out_data) {
+    if (b->detached) return false;
+    JSRuntime* volatile rt_ptr = b->rt;
+    const RunningScope running(*b);
     ErrFrame ef;
     rt_ptr->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -24749,6 +24773,13 @@ bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
     } else {
         rt_ptr->errTop = ef.prev;
     }
+    return false;
+}
+
+bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
+    if (!ascii_istarts_with(url, "blob:")) return false;
+    for (const auto& state : _impl->runtimes.all())
+        if (blob_of_runtime(&state->bridge, url, out_data)) return true;
     return false;
 }
 
@@ -25203,6 +25234,7 @@ template <typename State, typename F>
 bool host_call(const std::shared_ptr<State> state, double budget_ms, bool fallback, F&& fn) {
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return fallback;
     JSRuntime& rt = *state->rt;
+    const RunningScope running(state->bridge);
     ScopedExecDeadline deadline_guard(rt, budget_ms);
     bool res = fallback;
     run_guarded(rt, state->bridge, [&] { res = fn(state->bridge, rt); });
@@ -25210,9 +25242,9 @@ bool host_call(const std::shared_ptr<State> state, double budget_ms, bool fallba
 }
 
 // Tells every document that has the area, except the one that made the change
-template <typename State> void dispatch_storage_events(const std::shared_ptr<State> state) {
+template <typename State> void dispatch_storage_events(const std::shared_ptr<State> state, const std::vector<WebStorage::Event>& events) {
     DomBridge& b = state->bridge;
-    for (const WebStorage::Event& e : b.storage->take_events()) {
+    for (const WebStorage::Event& e : events) {
         std::vector<uint32_t> documents{0};
         for (const auto& kv : b.iframe_root_to_el) documents.push_back(kv.first);
         for (const uint32_t id : documents) {
@@ -25244,14 +25276,14 @@ template <typename State> void dispatch_storage_events(const std::shared_ptr<Sta
 } // namespace
 
 void JsEngine::set_current_script(Node* script_node) {
-    host_call(_impl->active, 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(script_node), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
         if (br.doc_obj) rt.setObjProp(br.doc_obj, rt.internProp("_currentScript"), script_node ? wrap_node(&br, script_node) : JS_NULL);
         return true;
     });
 }
 
 bool JsEngine::traverse_history(std::string_view url, uint32_t state_key) {
-    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->runtimes.page(), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         br.url = std::string(url);
         JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_traverse"), JS_UNDEF, fromNum(state_key)};
         if (!isTag(roots[0], TAG_FUNC)) return true;
@@ -25267,36 +25299,39 @@ bool JsEngine::traverse_history(std::string_view url, uint32_t state_key) {
 
 bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
     if (out_default_prevented) *out_default_prevented = false;
-    return host_call(_impl->active, 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
         return fire_event(br, rt, target, event_type, out_default_prevented);
     });
 }
 
 bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_mouse_event(br, rt, target, event_type, info);
     });
 }
 
 bool JsEngine::dispatch_wheel_event(Node* target, const DomWheelEvent& info) {
-    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_mouse_event(br, rt, target, "wheel", info, &info);
     });
 }
 
 uint64_t JsEngine::scroll_listeners_version() const {
-    return _impl->active ? _impl->active->bridge.scroll_listeners_version : 0;
+    uint64_t newest = 0;
+    _impl->runtimes.each([&](const Impl::RuntimeState& state) { newest = std::max(newest, state.bridge.scroll_listeners_version); });
+    return newest;
 }
 
-bool JsEngine::blocking_listeners(std::string_view type, std::vector<Node*>& nodes) {
-    const auto state = _impl->active;
-    if (!state || !state->rt || !state->bridge.doc || state->bridge.detached || !state->bridge.scroll_listeners_version) return false;
+// Returns whether the document of the runtime itself has one
+template <typename State>
+static bool blocking_listeners_of(const std::shared_ptr<State>& state, std::string_view type, std::vector<Node*>& nodes) {
+    if (!state->rt || !state->bridge.doc || state->bridge.detached || !state->bridge.scroll_listeners_version) return false;
     DomBridge& br = state->bridge;
-    bool page = false;
+    bool own = false;
     std::vector<uint32_t> ids;
     for (const auto& [id, list] : br.listeners_by_node) {
         if (std::none_of(list.begin(), list.end(), [&](const auto& l) { return !l->passive && l->type == type; })) continue;
-        if (id == kWinNodeId || id == kDocNodeId) page = true;
+        if (id == kWinNodeId || id == kDocNodeId) own = true;
         else ids.push_back(id);
     }
     for (auto it = br.frame_window_blocks.begin(); it != br.frame_window_blocks.end();) {
@@ -25321,48 +25356,58 @@ bool JsEngine::blocking_listeners(std::string_view type, std::vector<Node*>& nod
     }
     for (const uint32_t id : ids)
         if (Node* n = find_node(&br, id); n && n->connected) nodes.push_back(n);
+    return own;
+}
+
+bool JsEngine::blocking_listeners(std::string_view type, std::vector<Node*>& nodes) {
+    bool page = false;
+    for (const auto& state : _impl->runtimes.all()) {
+        if (!blocking_listeners_of(state, type, nodes)) continue;
+        if (state->bridge.root_document == 0) page = true;
+        else nodes.push_back(state->bridge.doc->root.get());
+    }
     return page;
 }
 
 bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_pointer_event(br, rt, target, event_type, info);
     });
 }
 
 bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info) {
-    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_keyboard_event(br, rt, target, event_type, info);
     });
 }
 
 bool JsEngine::dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target) {
-    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_focus_event(br, rt, target, event_type, related_target);
     });
 }
 
 bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info) {
-    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_input_event(br, rt, target, event_type, info);
     });
 }
 
 bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
     if (!form) return true;
-    return host_call(_impl->active, 3000.0, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(form), 3000.0, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_submit_event(br, rt, form, submitter);
     });
 }
 
 bool JsEngine::dispatch_touch_event(std::string_view event_type, const DomTouchEvent& info) {
-    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(info.changed.target.get()), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_touch_event(br, rt, event_type, info);
     });
 }
 
 bool JsEngine::dispatch_window_event(std::string_view event_type) {
-    return host_call(_impl->active, 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->runtimes.page(), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
         return fire_window_event(br, rt, event_type);
     });
 }
@@ -25401,7 +25446,8 @@ void JsEngine::set_selection(Node* anchor_node, size_t anchor_offset, Node* focu
         clear_selection(fire_selectionchange);
         return;
     }
-    host_call(_impl->active, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(anchor_node), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        br.host_selection = true;
         JSVal get_sel = rt.globals[rt.internGlobal("getSelection")];
         if (!isTag(get_sel, TAG_FUNC)) return false;
         JSVal roots[4] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
@@ -25427,7 +25473,9 @@ void JsEngine::set_selection(Node* anchor_node, size_t anchor_offset, Node* focu
 }
 
 void JsEngine::clear_selection(bool fire_selectionchange) {
-    host_call(_impl->active, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+    for (const auto& state : _impl->runtimes.all()) host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        // The scripts of a frame do not hear of a selection elsewhere
+        if (!std::exchange(br.host_selection, false) && br.root_document != 0) return false;
         JSVal get_sel = rt.globals[rt.internGlobal("getSelection")];
         if (!isTag(get_sel, TAG_FUNC)) return false;
         JSVal roots[2] = {JS_UNDEF, JS_UNDEF};
@@ -25446,8 +25494,8 @@ void JsEngine::clear_selection(bool fire_selectionchange) {
     });
 }
 
-void JsEngine::begin_drag_session(std::string_view default_text, std::string_view default_uri) {
-    host_call(_impl->active, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+void JsEngine::begin_drag_session(const Node* source, std::string_view default_text, std::string_view default_uri) {
+    host_call(_impl->of(source), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
         JSVal dt_ctor = rt.globals[rt.internGlobal("DataTransfer")];
         if (!isTag(dt_ctor, TAG_FUNC)) {
             br.active_data_transfer = JS_NULL;
@@ -25480,7 +25528,7 @@ void JsEngine::begin_drag_session(std::string_view default_text, std::string_vie
 }
 
 bool JsEngine::dispatch_drag_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
         const bool cancelable = !(event_type == "dragleave" || event_type == "dragend");
         JSObject* proto = br.drag_event_proto ? br.drag_event_proto
                         : (br.mouse_event_proto ? br.mouse_event_proto
@@ -25526,14 +25574,12 @@ bool JsEngine::dispatch_drag_event(Node* target, std::string_view event_type, co
 }
 
 void JsEngine::end_drag_session() {
-    if (_impl->active && !_impl->active->bridge.detached) {
-        _impl->active->bridge.active_data_transfer = JS_NULL;
-    }
+    for (const auto& state : _impl->runtimes.all()) state->bridge.active_data_transfer = JS_NULL;
 }
 
 void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                                     float width, float height, float scale) {
-    host_call(_impl->active, 3000.0, false, [&](DomBridge&, JSRuntime& rt) {
+    host_call(_impl->runtimes.page(), 3000.0, false, [&](DomBridge&, JSRuntime& rt) {
         sync_viewport(rt, offset_x, offset_y, page_x, page_y, width, height, scale);
         return true;
     });
@@ -25625,7 +25671,7 @@ double fetch_wait_ms(const DomBridge& br, double now) {
 } // namespace
 
 void JsEngine::tree_changed_by_host() {
-    host_call(_impl->active, 3000.0, false, [](DomBridge& br, JSRuntime&) {
+    for (const auto& state : _impl->runtimes.all()) host_call(state, 3000.0, false, [](DomBridge& br, JSRuntime&) {
         br.import_maps_stale = true;
         std::vector<uint32_t> roots;
         for (const auto& kv : br.live_lists) roots.push_back(kv.first);
@@ -25635,12 +25681,9 @@ void JsEngine::tree_changed_by_host() {
     });
 }
 
-bool JsEngine::has_pending_work() const {
-    auto state = _impl->active;
-    if (!state || !state->rt || state->bridge.detached) return false;
-    const JSRuntime& rt = *state->rt;
-    const DomBridge& br = state->bridge;
-    if (!rt.microtasks.empty() || !rt.nextTicks.empty() || br.storage->has_events()) return true;
+static bool runtime_has_work(const JSRuntime& rt, const DomBridge& br) {
+    if (br.detached) return false;
+    if (!rt.microtasks.empty() || !rt.nextTicks.empty()) return true;
     if (rt.hasActiveTimers() || !br.frame_callbacks.empty()) return true;
     if (!br.websockets.empty() || !br.dirty_webgl_nodes.empty()) return true;
     if (rt.hasPendingWasmAsync()) return true;
@@ -25648,36 +25691,41 @@ bool JsEngine::has_pending_work() const {
     return br.virtual_time && fetch_wait_ms(br, vmNowMs()) > 0.0;
 }
 
+bool JsEngine::has_pending_work() const {
+    const auto all = _impl->runtimes.all();
+    if (!all.empty() && _impl->storage.has_events()) return true;
+    return std::any_of(all.begin(), all.end(), [](const auto& st) { return runtime_has_work(*st->rt, st->bridge); });
+}
+
 void JsEngine::set_virtual_time(bool on) {
     _impl->virtual_time = on;
-    if (_impl->active) _impl->active->bridge.virtual_time = on;
+    for (const auto& st : _impl->runtimes.all()) st->bridge.virtual_time = on;
 }
 
 void JsEngine::run_animation_frame() {
-    auto state = _impl->active;
-    if (!state || !state->rt || state->bridge.detached) return;
-    // Input can cause more ticks than frames; 2 ms of slack absorb the jitter of the frame timer
-    if (!state->bridge.virtual_time && vmNowMs() + 2.0 < state->bridge.next_frame_ms) return;
-    run_frame_callbacks(*state->rt, state->bridge);
+    for (const auto& state : _impl->runtimes.all()) {
+        DomBridge& br = state->bridge;
+        // Input can cause more ticks than frames; 2 ms of slack absorb the jitter of the frame timer
+        if (br.detached || (!br.virtual_time && vmNowMs() + 2.0 < br.next_frame_ms)) continue;
+        const RunningScope running(br);
+        run_frame_callbacks(*state->rt, br);
+    }
 }
 
 double JsEngine::next_wakeup_ms() const {
-    auto state = _impl->active;
-    if (!state || !state->rt || state->bridge.detached) return -1.0;
-    const JSRuntime& rt = *state->rt;
-    if (state->bridge.storage->has_events()) return 0.0;
+    const auto all = _impl->runtimes.all();
+    if (all.empty()) return -1.0;
+    if (_impl->storage.has_events()) return 0.0;
     double due = std::numeric_limits<double>::infinity();
-    if (!rt.timers.empty()) due = rt.timers.front().fireAtMs;
-    if (!state->bridge.frame_callbacks.empty()) due = std::min(due, state->bridge.next_frame_ms);
-    if (const double retry = state->bridge.storage->retry_ms(); retry > 0.0) due = std::min(due, vmNowMs() + retry);
-    if (!state->bridge.virtual_time) {
-        for (const auto& kv : state->bridge.audio_contexts) {
-            if (kv.second && kv.second->has_active_sources()) {
-                due = std::min(due, vmNowMs() + 10.0);
-                break;
-            }
-        }
+    for (const auto& state : all) {
+        if (state->bridge.detached) continue;
+        if (!state->rt->timers.empty()) due = std::min(due, state->rt->timers.front().fireAtMs);
+        if (!state->bridge.frame_callbacks.empty()) due = std::min(due, state->bridge.next_frame_ms);
+        const auto& audio = state->bridge.audio_contexts;
+        if (!state->bridge.virtual_time && std::any_of(audio.begin(), audio.end(), [](const auto& kv) { return kv.second && kv.second->has_active_sources(); }))
+            due = std::min(due, vmNowMs() + 10.0);
     }
+    if (const double retry = _impl->storage.retry_ms(); retry > 0.0) due = std::min(due, vmNowMs() + retry);
     return std::isfinite(due) ? std::max(0.0, due - vmNowMs()) : -1.0;
 }
 
@@ -25721,16 +25769,11 @@ static void step_live_web_audio(JSRuntime* rt_ptr, DomBridge& br, double dt_sec)
     }
 }
 
-void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
-    auto state = _impl->active;
-    if (!state || !state->rt || state->bridge.detached) return;
-    _impl->storage.flush();
-    if (_impl->storage.has_events()) {
-        dispatch_storage_events(state);
-        if (state->bridge.detached) return;
-    }
-    JSRuntime* volatile rt_ptr = state->rt.get();
-    DomBridge& br = state->bridge;
+static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bool run_frames) {
+    if (br.detached) return;
+    JSRuntime* volatile rt_ptr = br.rt;
+    const RunningScope running(br);
+    advance_ms += std::exchange(br.missed_ms, 0.0);
 
     // Step active live Web Audio contexts (silent/headless-safe when audio_push_handler ignores headless)
     if (!br.audio_contexts.empty()) {
@@ -25907,6 +25950,23 @@ void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames
     sync_dirty_webgl(&br);
 }
 
+void JsEngine::tick_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
+    const auto all = _impl->runtimes.next_turn();
+    if (all.empty()) return;
+    _impl->storage.flush();
+    if (_impl->storage.has_events()) {
+        const auto events = _impl->storage.take_events();
+        for (const auto& state : all) dispatch_storage_events(state, events);
+    }
+    // The page first, then its frames in turn with what is left of the budget: the first of them always gets a little
+    const double end = vmNowMs() + static_cast<double>(budget_ms);
+    for (size_t i = 0; i < all.size(); ++i) {
+        const auto left = budget_ms > 0 && i > 0 ? static_cast<int64_t>(end - vmNowMs()) : budget_ms;
+        if (budget_ms > 0 && i > 1 && left < 1) all[i]->bridge.missed_ms += advance_ms;
+        else tick_runtime(all[i]->bridge, advance_ms, budget_ms > 0 ? std::max<int64_t>(left, 1) : budget_ms, run_frames);
+    }
+}
+
 } // namespace brwsr
 
 #else
@@ -25982,7 +26042,7 @@ bool JsEngine::dispatch_submit_event(Node*, Node*) { return true; }
 bool JsEngine::dispatch_touch_event(std::string_view, const DomTouchEvent&) { return true; }
 void JsEngine::set_selection(Node*, size_t, Node*, size_t, bool) {}
 void JsEngine::clear_selection(bool) {}
-void JsEngine::begin_drag_session(std::string_view, std::string_view) {}
+void JsEngine::begin_drag_session(const Node*, std::string_view, std::string_view) {}
 bool JsEngine::dispatch_drag_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
 void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
