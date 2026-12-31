@@ -970,10 +970,26 @@ bool subtree_has_slot(const Node* n) {
     return find_in_tree(n, false, [](const Node* c) { return is_real_element(c) && c->tag == "slot"; }) != nullptr;
 }
 
-// The shadow root around parent, if inserting or removing child there can change its slots
+// The shadow root around parent, if inserting or removing child there can change its slots.
+// Looks upwards and through child in turn: the shorter way decides, however deep or large the other is.
 Node* slot_shadow_root(Node* parent, const Node* child) {
-    const bool slots = (is_real_element(parent) && parent->tag == "slot") || subtree_has_slot(child);
-    return slots ? find_enclosing_shadow_root(parent) : nullptr;
+    bool slots = is_real_element(parent) && parent->tag == "slot";
+    Node* up = parent;
+    const Node* n = child;
+    while (!slots || !up->shadow_host) {
+        if (!up->shadow_host && !(up = up->parent)) return nullptr;
+        if (slots) continue;
+        if (is_real_element(n) && n->tag == "slot") {
+            slots = true;
+        } else if (!n->children.empty()) {
+            n = n->children[0].get();
+        } else {
+            while (n != child && !n->next_sibling) n = n->parent;
+            if (n == child) return nullptr;
+            n = n->next_sibling;
+        }
+    }
+    return up;
 }
 
 void notify_slot_change(DomBridge* br, JSRuntime* r, Node* sr) {
