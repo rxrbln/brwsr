@@ -1078,6 +1078,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _overscroll_x = _overscroll_y = 0.0f;
     _scroll_dir = 1;
     _touches.clear();
+    _pan_target = nullptr;
+    _pan_in_container = false;
     _touch_dragging = false;
     _pinch_active = false;
     _zoom_animating = false;
@@ -1106,6 +1108,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _page_dl_snap.reset();
     _scrollable_regions_snap.reset();
     _wheel_blocking.reset();
+    _touch_blocking.reset();
     _images.clear();
     _has_deferred_lazy_images = false;
     _last_lazy_check_scroll_y = 0.0f;
@@ -2721,23 +2724,32 @@ float Browser::user_scroll_range(const Node& frame, const IframeState& st) const
 
 void Browser::rebuild_scrollable_regions() {
     auto regs = std::make_shared<std::vector<ScrollableRegion>>();
-    BlockingRegions wheel;
-    std::vector<Node*> found;
-    wheel.page = _js.blocking_listeners("wheel", found);
-    const std::unordered_set<const Node*> listening(found.begin(), found.end());
-    std::unordered_set<const Node*> seen;
-    for (const Node* n : found)
-        wheel.page |= _doc && (n == _doc->root.get() || n == _doc->document_element() || n == _doc->body());
+    // One for the wheel, one for touch
+    struct Blocking {
+        std::vector<Node*> found;
+        std::unordered_set<const Node*> listening, seen;
+        BlockingRegions regions;
+    };
+    Blocking kinds[2];
+    kinds[0].regions.page = _js.blocking_listeners("wheel", kinds[0].found);
+    for (const char* type : {"touchstart", "touchmove"}) kinds[1].regions.page |= _js.blocking_listeners(type, kinds[1].found);
+    for (Blocking& k : kinds) {
+        k.listening.insert(k.found.begin(), k.found.end());
+        for (const Node* n : k.found)
+            k.regions.page |= _doc && (n == _doc->root.get() || n == _doc->document_element() || n == _doc->body());
+    }
 
     struct Around {
         float x = 0.0f, y = 0.0f;   // moves into the page
         const Rect* clip = nullptr; // what a frame shows
-        bool listening = false;     // an ancestor has a listener
+        bool listening[2] = {};     // an ancestor has a listener
         bool moving = false;        // an ancestor is not where its box says: fixed, sticky or transformed
     };
-    const auto listens = [&](const Node* n) {
-        if (listening.contains(n)) seen.insert(n);
-        return listening.contains(n) || (n->has_attr("onwheel") && n->tag != "html" && n->tag != "body");
+    const auto listens = [&](const Node* n, size_t kind) {
+        Blocking& k = kinds[kind];
+        if (k.listening.contains(n)) return k.seen.insert(n), true;
+        if (n->tag == "html" || n->tag == "body") return false;
+        return kind ? n->has_attr("ontouchstart") || n->has_attr("ontouchmove") : n->has_attr("onwheel");
     };
     const auto on_page = [](Rect r, const Around& at) {
         r.x += at.x;
@@ -2753,13 +2765,17 @@ void Browser::rebuild_scrollable_regions() {
         in.moving |= pinned || (lb.style.has_any_transform() &&
                                 lb.style.compute_transform_matrix(lb.border_box.x, lb.border_box.y, lb.border_box.w, lb.border_box.h, m) &&
                                 !ComputedStyle::is_pure_translation(m));
-        in.listening |= element && listens(lb.node);
-        if (in.listening && (pinned || (!around.listening && in.moving))) wheel.page = true;
-        if (in.listening && !around.listening) wheel.rects.push_back(on_page(lb.visual_bounds, around));
+        for (size_t k = 0; k < std::size(kinds); ++k) {
+            BlockingRegions& to = kinds[k].regions;
+            in.listening[k] |= element && listens(lb.node, k);
+            if (in.listening[k] && (pinned || (!around.listening[k] && in.moving))) to.page = true;
+            if (in.listening[k] && !around.listening[k]) to.rects.push_back(on_page(lb.visual_bounds, around));
+        }
         const Node* last = lb.node;
         for (const auto& run : lb.inline_runs) { // inline elements have no box
             for (const Node* n = run.node == last ? nullptr : run.node; n && n != lb.node; n = n->parent ? n->parent : n->shadow_host)
-                if (n->is_element() && listens(n) && !in.listening) wheel.rects.push_back(on_page(run.rect, around));
+                for (size_t k = 0; k < std::size(kinds) && n->is_element(); ++k)
+                    if (listens(n, k) && !in.listening[k]) kinds[k].regions.rects.push_back(on_page(run.rect, around));
             last = run.node;
         }
         for (const auto& ch : lb.children)
@@ -2777,38 +2793,47 @@ void Browser::rebuild_scrollable_regions() {
             const IframeState& st = it->second;
             const Rect shown = on_page(lb.content_box, around);
             for (const Node* n : {static_cast<const Node*>(doc->root.get()), static_cast<const Node*>(doc->document_element()), static_cast<const Node*>(doc->body())}) {
-                if (!n || !listening.contains(n)) continue;
-                if (seen.insert(n).second) wheel.rects.push_back(shown);
-                wheel.page |= in.moving;
+                for (Blocking& k : kinds) {
+                    if (!n || !k.listening.contains(n)) continue;
+                    if (k.seen.insert(n).second) k.regions.rects.push_back(shown);
+                    k.regions.page |= in.moving;
+                }
             }
-            walk(*st.layout, {around.x + lb.content_box.x, around.y + lb.content_box.y - st.scroll_y, &shown, false, in.moving});
+            walk(*st.layout, {around.x + lb.content_box.x, around.y + lb.content_box.y - st.scroll_y, &shown, {}, in.moving});
             add(lb.content_box, {0.0f, user_scroll_range(*lb.node, st)}, 0.0f, st.scroll_y);
             return;
         }
         add(lb.border_box, scroll_range(lb), lb.node->scroll_left, lb.node->scroll_top);
     };
     if (_layout) walk(*_layout, {});
-    for (const Node* n : found) {
-        if (seen.contains(n)) continue;
-        // No box of its own, but its content may have one (display: contents)
-        const IframeState* fr = frame_of(n);
-        const StyleMap& styles = fr ? fr->styles : _styles;
-        bool hidden = !fr && n->owner_doc != _doc.get();
-        for (const Node* up = n; up && !hidden; up = up->parent ? up->parent : up->shadow_host) {
-            const auto it = styles.find(up);
-            hidden = it != styles.end() && it->second.display == Display::None;
+    const auto finish = [&](Blocking& k, std::shared_ptr<const BlockingRegions>& out) {
+        for (const Node* n : k.found) {
+            if (k.seen.contains(n)) continue;
+            // No box of its own, but its content may have one (display: contents)
+            const IframeState* fr = frame_of(n);
+            const StyleMap& styles = fr ? fr->styles : _styles;
+            bool hidden = !fr && n->owner_doc != _doc.get();
+            for (const Node* up = n; up && !hidden; up = up->parent ? up->parent : up->shadow_host) {
+                const auto it = styles.find(up);
+                hidden = it != styles.end() && it->second.display == Display::None;
+            }
+            if (!hidden) k.regions.page = true;
         }
-        if (!hidden) wheel.page = true;
-    }
-    if (!wheel.page && wheel.rects.empty()) _wheel_blocking.reset();
-    else if (!_wheel_blocking || *_wheel_blocking != wheel) _wheel_blocking = std::make_shared<BlockingRegions>(std::move(wheel));
+        if (!k.regions.page && k.regions.rects.empty()) out.reset();
+        else if (!out || *out != k.regions) out = std::make_shared<BlockingRegions>(std::move(k.regions));
+    };
+    finish(kinds[0], _wheel_blocking);
+    finish(kinds[1], _touch_blocking);
     _scrollable_regions_snap = std::move(regs);
     _regions_listeners = _js.scroll_listeners_version();
     _regions_dirty = false;
 }
 
 bool Browser::scroll_at(float doc_x, float doc_y, float dx, float dy) {
-    Node* cur = hit_test_page(doc_x, doc_y);
+    return scroll_from(hit_test_page(doc_x, doc_y), dx, dy, 0.5f);
+}
+
+bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
     while (cur && _layout && _doc) {
         Node* element = nullptr;
         frame_of(cur, &element);
@@ -2818,7 +2843,7 @@ bool Browser::scroll_at(float doc_x, float doc_y, float dx, float dy) {
                 const ScrollRange range = scroll_range(*lb);
                 const float left = range.x > 0.0f ? std::clamp(cur->scroll_left + dx, 0.0f, range.x) : cur->scroll_left;
                 const float top = range.y > 0.0f ? std::clamp(cur->scroll_top + dy, 0.0f, range.y) : cur->scroll_top;
-                if (std::fabs(top - cur->scroll_top) > 0.5f || std::fabs(left - cur->scroll_left) > 0.5f) {
+                if (std::fabs(top - cur->scroll_top) > least || std::fabs(left - cur->scroll_left) > least) {
                     cur->scroll_left = left;
                     cur->scroll_top = top;
                     cur->owner_doc->dirty_layout = cur->owner_doc->dirty_paint = true;
@@ -2834,7 +2859,7 @@ bool Browser::scroll_at(float doc_x, float doc_y, float dx, float dy) {
         IframeState& st = _iframes[element->id];
         const float range = user_scroll_range(*element, st);
         const float to = range > 0.0f ? std::clamp(st.scroll_y + dy, 0.0f, range) : st.scroll_y;
-        if (std::fabs(to - st.scroll_y) > 0.5f) {
+        if (std::fabs(to - st.scroll_y) > least) {
             st.scroll_y = to;
             element->iframe_doc->dirty_paint = true;
             return true;
@@ -4441,7 +4466,13 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     }
 
     // 2. Kinetic touch inertial fling physics (when no finger is currently touching)
-    if (_touches.empty() && std::hypot(_vel_x, _vel_y) >= 12.0f) {
+    if (_touches.empty() && _pan_in_container && std::hypot(_vel_x, _vel_y) >= 12.0f) {
+        const float friction = std::exp(-dt * 4.5f);
+        const bool moving = pan_container(_vel_x * dt, _vel_y * dt);
+        _vel_x *= moving ? friction : 0.0f;
+        _vel_y *= moving ? friction : 0.0f;
+        moved = true;
+    } else if (_touches.empty() && std::hypot(_vel_x, _vel_y) >= 12.0f) {
         const float z = std::max(0.1f, _zoom);
         const float vis_w = static_cast<float>(std::max(1, _w)) / z;
         const float vis_h = std::max(1.0f, static_cast<float>(_h) - chrome_height()) / z;
@@ -9223,7 +9254,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
     auto pe = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
                                  ev.button, _pointer_buttons, 1, "mouse",
                                  ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
-    bool pd_ok = _js.dispatch_pointer_event(hit, "pointerdown", pe);
+    bool pd_ok = ev.from_touch || _js.dispatch_pointer_event(hit, "pointerdown", pe);
     if (has_pending_navigation()) return;
     bool md_ok = _js.dispatch_mouse_event(hit, "mousedown", pe);
     if (has_pending_navigation()) return;
@@ -9426,7 +9457,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
         auto pe = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
                                      ev.button, _pointer_buttons, 1, "mouse",
                                      ev.ctrl, ev.shift, ev.alt, ev.meta, _click_detail, nullptr);
-        _js.dispatch_pointer_event(hit, "pointerup", pe);
+        if (!ev.from_touch) _js.dispatch_pointer_event(hit, "pointerup", pe);
         if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
         _js.dispatch_mouse_event(hit, "mouseup", pe);
         if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
@@ -9465,12 +9496,14 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     }
 }
 
-void Browser::handle_click(int mx, int my) {
+void Browser::handle_click(int mx, int my, bool from_touch) {
     InputEvent md{};
+    md.from_touch = from_touch;
     md.type = EventType::MouseDown; md.x = mx; md.y = my; md.button = 0; md.buttons_mask = 1;
     handle_mouse_down(md);
     if (flush_pending_navigation()) return;
     InputEvent mu{};
+    mu.from_touch = from_touch;
     mu.type = EventType::MouseUp; mu.x = mx; mu.y = my; mu.button = 0; mu.buttons_mask = 0;
     handle_mouse_up(mu);
     flush_pending_navigation();
@@ -10428,6 +10461,91 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
     else if (ev.key == KeyCode::End) { _scroll_dir = 1; _target_scroll_y = _content_h; clamp_scroll(); _dirty_present = true; }
 }
 
+Browser::ActiveTouch* Browser::find_touch(int64_t id) {
+    auto it = std::find_if(_touches.begin(), _touches.end(), [&](const ActiveTouch& t) { return t.id == id; });
+    return it == _touches.end() ? nullptr : &*it;
+}
+
+// The pointer and the touch event of a finger, to where it came down. Handlers may change _touches.
+bool Browser::send_touch(int64_t id, std::string_view type, std::string_view pointer_type, const InputEvent& ev, bool cancelable) {
+    const ActiveTouch* touch = find_touch(id);
+    if (!touch) return true;
+    const NodeRef target = touch->target;
+    if (!target || !_doc) return !touch->stopped;
+    const bool ends = type == "touchend" || type == "touchcancel";
+    const auto pointer = [&](const ActiveTouch& t) {
+        float x = 0.0f, y = 0.0f;
+        screen_to_doc(t.cur_x, t.cur_y, x, y);
+        return make_pointer_event(target, t.cur_x, t.cur_y, x, y, 0, ends ? 0 : 1, t.id, "touch", ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
+    };
+    DomTouchEvent te;
+    for (const ActiveTouch& t : _touches) {
+        if (!t.target || t.target->owner_doc != target->owner_doc) continue;
+        const DomPointerEvent pe = pointer(t);
+        const DomTouch point{t.id, pe.client_x, pe.client_y, pe.page_x, pe.page_y, t.target};
+        if (t.id == id) te.changed = point;
+        if (t.id != id || !ends) te.touches.push_back(point);
+    }
+    te.cancelable = cancelable;
+    te.ctrl = ev.ctrl;
+    te.shift = ev.shift;
+    te.alt = ev.alt;
+    te.meta = ev.meta;
+    if (!touch->panning) _js.dispatch_pointer_event(target, pointer_type, pointer(*touch));
+    const bool allowed = !target || _js.dispatch_touch_event(type, te);
+    ActiveTouch* now = find_touch(id);
+    if (now && !allowed) now->stopped = true;
+    return allowed && (!now || !now->stopped);
+}
+
+void Browser::start_panning(int64_t id, const InputEvent& ev) {
+    ActiveTouch* t = find_touch(id);
+    if (!t || t->panning) return;
+    t->panning = true;
+    const NodeRef target = t->target;
+    if (!target) return;
+    float x = 0.0f, y = 0.0f;
+    screen_to_doc(t->cur_x, t->cur_y, x, y);
+    _js.dispatch_pointer_event(target, "pointercancel", make_pointer_event(target, t->cur_x, t->cur_y, x, y, 0, 0, id, "touch",
+                                                                           ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr));
+}
+
+bool Browser::track_touch(const InputEvent& ev, bool cancelable, bool panning) {
+    ActiveTouch* t = find_touch(ev.finger_id);
+    if (ev.type == EventType::TouchDown) {
+        if (!t) t = &_touches.emplace_back();
+        *t = ActiveTouch{};
+        t->id = ev.finger_id;
+        t->start_x = t->cur_x = ev.fx;
+        t->start_y = t->cur_y = ev.fy;
+        float x = 0.0f, y = 0.0f;
+        screen_to_doc(ev.fx, ev.fy, x, y);
+        Node* hit = hit_test_page(x, y);
+        t->target = hit ? hit : _doc ? _doc->document_element() : nullptr;
+        if (_touches.size() == 1) _pan_target = t->target;
+        return send_touch(ev.finger_id, "touchstart", "pointerdown", ev, cancelable);
+    }
+    if (!t) return true;
+    t->cur_x = ev.fx;
+    t->cur_y = ev.fy;
+    if (panning) start_panning(ev.finger_id, ev);
+    if (ev.type == EventType::TouchMove) return send_touch(ev.finger_id, "touchmove", "pointermove", ev, cancelable);
+    const bool cancelled = ev.type == EventType::TouchCancel;
+    const bool allowed = send_touch(ev.finger_id, cancelled ? "touchcancel" : "touchend", cancelled ? "pointercancel" : "pointerup", ev, cancelable);
+    if (const ActiveTouch* done = find_touch(ev.finger_id)) _touches.erase(_touches.begin() + (done - _touches.data()));
+    return allowed;
+}
+
+bool Browser::pan_container(float dx, float dy) {
+    if (!_pan_target || !_layout || !scroll_from(_pan_target, dx, dy, 0.0f)) return false;
+    _dirty_present = true;
+    return true;
+}
+
+void Browser::tap(float x, float y) {
+    handle_click(static_cast<int>(std::round(x)), static_cast<int>(std::round(y)), true);
+}
+
 void Browser::handle_touch_down(const InputEvent& ev) {
     const uint64_t ts = ev.timestamp_ms ? ev.timestamp_ms : (_synthetic_ms += 16);
     const float sx = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fx : static_cast<float>(ev.x);
@@ -10439,7 +10557,7 @@ void Browser::handle_touch_down(const InputEvent& ev) {
 
     auto it = std::find_if(_touches.begin(), _touches.end(), [&](const ActiveTouch& t) { return t.id == ev.finger_id; });
     if (it == _touches.end()) {
-        _touches.push_back({ev.finger_id, sx, sy, sx, sy, sx, sy, ts, ts});
+        _touches.push_back({ev.finger_id, sx, sy, sx, sy, sx, sy, ts, ts, {}, false, false});
     } else {
         it->start_x = it->cur_x = it->prev_x = sx;
         it->start_y = it->cur_y = it->prev_y = sy;
@@ -10459,16 +10577,19 @@ void Browser::handle_touch_down(const InputEvent& ev) {
         _pinch_prev_mid_y = (a.cur_y + b.cur_y) * 0.5f;
     }
 
+    ActiveTouch* t = find_touch(ev.finger_id);
+    t->target = nullptr;
+    t->stopped = t->panning = false;
     if (_layout && _doc && sy >= chrome_height()) {
         float dx = 0.0f, dy = 0.0f;
         screen_to_doc(sx, sy, dx, dy);
-        if (const NodeRef hit = hit_node(dx, dy)) {
-            auto pe = make_pointer_event(hit, sx, sy, dx, dy, 0, 1, ev.finger_id, "touch",
-                                         ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
-            _js.dispatch_pointer_event(hit, "pointerdown", pe);
-            _js.dispatch_touch_event(hit, "touchstart", dx, dy, ev.finger_id);
-        }
+        t->target = hit_test_page(dx, dy);
     }
+    if (_touches.size() == 1) {
+        _pan_target = t->target;
+        _pan_in_container = false;
+    }
+    send_touch(ev.finger_id, "touchstart", "pointerdown", ev, true);
 }
 
 void Browser::handle_touch_move(const InputEvent& ev) {
@@ -10486,7 +10607,18 @@ void Browser::handle_touch_move(const InputEvent& ev) {
     it->cur_y = sy;
     it->last_ms = ts;
 
+    // The script first: it may stop what follows
+    const bool goes_on = send_touch(ev.finger_id, "touchmove", "pointermove", ev, !it->panning);
+    ActiveTouch* t = find_touch(ev.finger_id);
+    if (!t || (!goes_on && !t->panning)) return;
+
     if (_touches.size() >= 2) {
+        if (std::any_of(_touches.begin(), _touches.end(), [](const ActiveTouch& f) { return f.stopped && !f.panning; })) return;
+        const int64_t first = _touches[0].id, second = _touches[1].id;
+        start_panning(first, ev);
+        start_panning(second, ev);
+        if (_touches.size() < 2) return;
+
         // Two-finger focal-point pinch-to-zoom + simultaneous two-finger pan
         _pinch_active = true;
         _touch_dragging = true;
@@ -10517,22 +10649,26 @@ void Browser::handle_touch_move(const InputEvent& ev) {
     }
 
     // Single-finger 1:1 pan + velocity tracking + rubber-band overscroll
-    const float moved_dist = std::hypot(it->cur_x - it->start_x, it->cur_y - it->start_y);
+    const float moved_dist = std::hypot(t->cur_x - t->start_x, t->cur_y - t->start_y);
     if (!_touch_dragging && moved_dist >= 6.0f) {
         _touch_dragging = true;
     }
     if (_touch_dragging) {
         const float z = std::max(0.1f, _zoom);
-        const float d_css_x = (it->prev_x - it->cur_x) / z;
-        const float d_css_y = (it->prev_y - it->cur_y) / z;
+        const float d_css_x = (t->prev_x - t->cur_x) / z;
+        const float d_css_y = (t->prev_y - t->cur_y) / z;
         if (d_css_y > 0.0f) _scroll_dir = 1;
         else if (d_css_y < 0.0f) _scroll_dir = -1;
+        start_panning(ev.finger_id, ev);
 
-        _scroll_x += d_css_x;
-        _scroll_y += d_css_y;
-        clamp_scroll(true);
-        _target_scroll_x = _scroll_x;
-        _target_scroll_y = _scroll_y;
+        _pan_in_container = pan_container(d_css_x, d_css_y);
+        if (!_pan_in_container) {
+            _scroll_x += d_css_x;
+            _scroll_y += d_css_y;
+            clamp_scroll(true);
+            _target_scroll_x = _scroll_x;
+            _target_scroll_y = _scroll_y;
+        }
 
         // Exponentially smoothed velocity sample for crisp inertial fling on release
         const float inst_vx = std::clamp(d_css_x / dt, -3500.0f, 3500.0f);
@@ -10542,17 +10678,6 @@ void Browser::handle_touch_move(const InputEvent& ev) {
         _dirty_present = true;
         sync_js_visual_viewport();
     }
-
-    if (_layout && _doc && sy >= chrome_height()) {
-        float dx = 0.0f, dy = 0.0f;
-        screen_to_doc(sx, sy, dx, dy);
-        if (const NodeRef hit = hit_node(dx, dy)) {
-            auto pe = make_pointer_event(hit, sx, sy, dx, dy, 0, 1, ev.finger_id, "touch",
-                                         ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
-            _js.dispatch_pointer_event(hit, "pointermove", pe);
-            _js.dispatch_touch_event(hit, "touchmove", dx, dy, ev.finger_id);
-        }
-    }
 }
 
 void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
@@ -10560,20 +10685,15 @@ void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
     const float sx = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fx : static_cast<float>(ev.x);
     const float sy = (ev.fx != 0.0f || ev.fy != 0.0f) ? ev.fy : static_cast<float>(ev.y);
 
-    auto it = std::find_if(_touches.begin(), _touches.end(), [&](const ActiveTouch& t) { return t.id == ev.finger_id; });
+    ActiveTouch* t = find_touch(ev.finger_id);
+    if (!t) return;
     const bool was_single_tap = (!cancelled && !_touch_dragging && !_pinch_active && _touches.size() == 1);
-    if (it != _touches.end()) _touches.erase(it);
-
-    if (_layout && _doc && sy >= chrome_height()) {
-        float dx = 0.0f, dy = 0.0f;
-        screen_to_doc(sx, sy, dx, dy);
-        if (const NodeRef hit = hit_node(dx, dy)) {
-            auto pe = make_pointer_event(hit, sx, sy, dx, dy, 0, 0, ev.finger_id, "touch",
-                                         ev.ctrl, ev.shift, ev.alt, ev.meta, 0, nullptr);
-            _js.dispatch_pointer_event(hit, cancelled ? "pointercancel" : "pointerup", pe);
-            _js.dispatch_touch_event(hit, cancelled ? "touchcancel" : "touchend", dx, dy, ev.finger_id);
-        }
-    }
+    t->cur_x = sx;
+    t->cur_y = sy;
+    const bool goes_on = send_touch(ev.finger_id, cancelled ? "touchcancel" : "touchend", cancelled ? "pointercancel" : "pointerup", ev, !cancelled && !t->panning);
+    t = find_touch(ev.finger_id);
+    const bool stopped = !goes_on && !(t && t->panning);
+    if (const ActiveTouch* done = find_touch(ev.finger_id)) _touches.erase(_touches.begin() + (done - _touches.data()));
 
     if (_touches.size() < 2 && _pinch_active) {
         _pinch_active = false;
@@ -10587,7 +10707,9 @@ void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
     }
 
     if (_touches.empty()) {
-        if (was_single_tap) {
+        if (stopped) {
+            _vel_x = _vel_y = 0.0f;
+        } else if (was_single_tap) {
             _vel_x = _vel_y = 0.0f;
             const bool is_double_tap = (_last_tap_ms > 0 && ts >= _last_tap_ms &&
                                         (ts - _last_tap_ms) <= 320 &&
@@ -10603,7 +10725,7 @@ void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
                 _last_tap_ms = ts;
                 _last_tap_x = sx;
                 _last_tap_y = sy;
-                handle_click(static_cast<int>(std::round(sx)), static_cast<int>(std::round(sy)));
+                tap(sx, sy);
             }
         } else if (cancelled) {
             _vel_x = _vel_y = 0.0f;
@@ -10654,7 +10776,7 @@ bool Browser::handle_event(const InputEvent& ev) {
         handle_touch_up(ev, true);
         break;
     case EventType::PinchZoom:
-        if (_user_scalable && ev.pinch_scale > 0.05f) {
+        if (_touches.size() < 2 && _user_scalable && ev.pinch_scale > 0.05f) { // tracked fingers zoom by themselves
             float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
             float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
             zoom_at(_zoom * ev.pinch_scale, fx, fy, false);

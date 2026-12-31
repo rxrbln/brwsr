@@ -49,7 +49,7 @@ struct WindowState {
     uint64_t scroll_requests = 0;
     std::shared_ptr<const std::vector<BookmarkEntry>> bookmarks;
     std::shared_ptr<const std::vector<HistoryEntry>> recent_history;
-    std::shared_ptr<const BlockingRegions> wheel_blocking;
+    std::shared_ptr<const BlockingRegions> wheel_blocking, touch_blocking;
 
     bool operator==(const WindowState&) const = default;
 };
@@ -82,8 +82,8 @@ public:
 
     void set_dpr(float dpr);
     void set_initial_zoom(float zoom);
-    // A pause this long ends a wheel gesture; the longest wait for a script that may stop it
-    void set_wheel_timing(int64_t gesture_gap_ms, int64_t max_wait_ms) { _wheel_gap_ms = gesture_gap_ms; _wheel_wait_ms = max_wait_ms; }
+    // A pause this long ends a wheel gesture; the longest wait for a script that may stop it or a touch
+    void set_input_timing(int64_t gesture_gap_ms, int64_t max_wait_ms) { _wheel_gap_ms = gesture_gap_ms; _input_wait_ms = max_wait_ms; }
     void navigate(std::string_view url);
     void stop_load();
 
@@ -96,6 +96,7 @@ public:
     const SoftwareRenderer& software_renderer() const { return _sw; }
     std::string window_title() const;
     float scroll_y() const { return _scroll_y; }
+    float zoom_scale() const { return _zoom; }
     uint64_t published_snapshots() const { return _n_published.load(std::memory_order_acquire); }
     std::shared_ptr<const FrameSnapshot> latest_snapshot() const;
 
@@ -113,6 +114,8 @@ private:
         SetZoom,
         ForwardEvent,
         Wheel,
+        Touch,
+        Pan,
         NewTab,
         CloseTab,
         SwitchTab,
@@ -124,8 +127,8 @@ private:
         FindNext,
         ToggleDevTools,
     };
-    // Who scrolls for a wheel event that a script may stop. The window takes it back when the script is slow.
-    struct WheelTicket {
+    // Who scrolls for a wheel or touch event that a script may stop. The window takes it back when the script is slow.
+    struct InputTicket {
         enum State : uint8_t { Waiting, Deciding, Stopped, Container, Page, TakenBack, Late };
         std::atomic<uint8_t> state{Waiting};
         bool take(State to) {
@@ -134,10 +137,17 @@ private:
         }
     };
     struct WaitingWheel {
-        std::shared_ptr<WheelTicket> ticket;
+        std::shared_ptr<InputTicket> ticket;
         InputEvent ev;
         int64_t since_ms = 0;
     };
+    struct WaitingTouch {
+        std::shared_ptr<InputTicket> ticket;
+        bool    decides = false; // the first move that scrolls
+        int64_t since_ms = 0;
+    };
+    // Of the first finger on the page: may the browser scroll and zoom?
+    enum class Gesture : uint8_t { Undecided, Flows, Stopped };
     struct UiCmd {
         CmdKind    kind = CmdKind::ForwardEvent;
         std::string text;
@@ -145,8 +155,10 @@ private:
         float      fx = 0.0f, fy = 0.0f, fz = 1.0f;
         uint64_t   gen = 0;
         InputEvent ev;
-        std::shared_ptr<WheelTicket> ticket; // Wheel: null if nobody waits
-        bool       scrolled = false;         // Wheel: the window did it already, only scripts want to know
+        std::shared_ptr<InputTicket> ticket; // Wheel, Touch: null if nobody waits
+        bool       scrolled = false;         // Wheel, Touch: the window did it already, only scripts want to know
+        bool       cancelable = false;       // Touch
+        bool       tap = false;              // Touch: a click follows, unless a script stops it
     };
     struct ActiveTouch {
         int64_t  id = 0;
@@ -155,6 +167,7 @@ private:
         float    prev_x = 0.0f, prev_y = 0.0f;
         uint64_t start_ms = 0;
         uint64_t last_ms = 0;
+        bool     on_page = false;
     };
 
     struct EngineSnapCache {
@@ -186,8 +199,14 @@ private:
     bool handle_chrome_key(const InputEvent& ev);
     void handle_wheel(const InputEvent& ev);
     void settle_wheels();
-    void send_wheel(const InputEvent& ev, bool scrolled, std::shared_ptr<WheelTicket> ticket);
+    void send_wheel(const InputEvent& ev, bool scrolled, std::shared_ptr<InputTicket> ticket);
     bool container_takes_wheel(const InputEvent& ev) const;
+    bool container_takes(float x, float y, float dx, float dy) const;
+    void send_touch(const InputEvent& ev, bool panning, std::shared_ptr<InputTicket> ticket, bool tap = false);
+    void wait_for_touch(const InputEvent& ev, bool dragging);
+    void settle_touches();
+    void zoom_by_double_tap();
+    void pan_by(float dx, float dy);
     void scroll_by_wheel(const InputEvent& ev);
     void handle_touch_down(const InputEvent& ev);
     void handle_touch_move(const InputEvent& ev);
@@ -239,11 +258,19 @@ private:
     bool        _scroll_sync_pending = false;
 
     std::deque<WaitingWheel>     _wheels;     // in order, until the engine answers
-    std::shared_ptr<WheelTicket> _late_wheel; // taken back, the engine is still busy with it
+    std::shared_ptr<InputTicket> _late_wheel; // taken back, the engine is still busy with it
     bool     _wheel_flows = false; // the scripts let this gesture scroll: no more waiting
     bool     _wheel_ctrl = false;
     int64_t  _last_wheel_ms = 0;
-    int64_t  _wheel_gap_ms = 500, _wheel_wait_ms = 200;
+    int64_t  _wheel_gap_ms = 500, _input_wait_ms = 200;
+
+    std::deque<WaitingTouch>     _waiting_touches;
+    std::shared_ptr<InputTicket> _late_touch;
+    Gesture  _gesture = Gesture::Flows;
+    float    _held_x = 0.0f, _held_y = 0.0f; // moved while waiting
+    bool     _held_zoom = false;             // a double tap while waiting
+    float    _pan_x = 0.0f, _pan_y = 0.0f;   // where the gesture began, on the page
+    bool     _pan_in_container = false;
 
     std::vector<ActiveTouch> _touches;
     bool     _touch_dragging = false;

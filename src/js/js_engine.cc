@@ -156,6 +156,7 @@ struct DomBridge {
     JSObject*   drag_event_proto = nullptr;
     JSVal       active_data_transfer = JS_NULL;
     JSObject*   wheel_event_proto = nullptr;
+    JSObject*   touch_proto = nullptr;
     JSObject*   html_collection_proto = nullptr;
     JSObject*   node_list_proto = nullptr;
     JSObject*   doc_obj = nullptr;
@@ -12130,6 +12131,7 @@ R"JS(
       'unhandledrejection','unload'
     ];
     const _docExtraEventNames = ['readystatechange','visibilitychange'];
+    if (_coarse) _globalEventNames.push('touchcancel', 'touchend', 'touchmove', 'touchstart');
     const _defEvProp = (proto, ev, compileAttr) => {
       const prop = 'on' + ev;
       if (Object.prototype.hasOwnProperty.call(proto, prop)) return;
@@ -12147,7 +12149,7 @@ R"JS(
         },
         set(v) {
           this[slot] = (typeof v === 'function') ? v : null;
-          if (ev === 'wheel') _H.__brwsr_scroll_listener(_nodeId(this), ev);
+          if (ev === 'wheel' || ev === 'touchstart' || ev === 'touchmove') _H.__brwsr_scroll_listener(_nodeId(this), ev);
         },
         enumerable: true,
         configurable: true
@@ -23092,6 +23094,7 @@ void init_dom_bindings(DomBridge* b) {
     b->touch_event_proto = get_ctor_proto("TouchEvent");
     b->drag_event_proto = get_ctor_proto("DragEvent");
     b->wheel_event_proto = get_ctor_proto("WheelEvent");
+    b->touch_proto = get_ctor_proto("Touch");
     b->html_collection_proto = get_ctor_proto("HTMLCollection");
     b->node_list_proto = get_ctor_proto("NodeList");
     if (b->html_collection_proto) rt->markProtoChain(b->html_collection_proto);
@@ -23506,6 +23509,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->drag_event_proto) rt->markObj(b->drag_event_proto);
     if (b->active_data_transfer != JS_NULL) rt->markVal(b->active_data_transfer);
     if (b->wheel_event_proto) rt->markObj(b->wheel_event_proto);
+    if (b->touch_proto) rt->markObj(b->touch_proto);
     if (b->html_collection_proto) rt->markObj(b->html_collection_proto);
     if (b->node_list_proto) rt->markObj(b->node_list_proto);
     rt->markVal(b->ce_upgrade_fn);
@@ -24823,53 +24827,67 @@ bool fire_submit_event(DomBridge& br, JSRuntime& rt, Node* form, Node* submitter
     return allowed;
 }
 
-bool fire_touch_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, float client_x, float client_y, int64_t touch_id) {
-    JSVal roots[5] = { JS_NULL, JS_NULL, JS_NULL, JS_NULL, JS_NULL }; // target, pt, changed, active, ev
+bool fire_touch_event(DomBridge& br, JSRuntime& rt, std::string_view event_type, const DomTouchEvent& info) {
+    Node* target = info.changed.target.get();
+    if (!target || !has_mouse_or_pointer_listener(br, rt, target, event_type)) return true;
+    JSVal roots[5] = { JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF }; // touches, targetTouches, changedTouches, ev, touch
     GcFrame gf{rt.gcTop, roots, 5};
     rt.gcTop = &gf;
-    roots[0] = target ? wrap_node(&br, target) : fromPtr(TAG_OBJ, br.doc_obj);
-    JSObject* pt = rt.newObject(0, rt.objProto);
-    roots[1] = fromPtr(TAG_OBJ, pt);
-    rt.setObjProp(pt, rt.internProp("identifier"), fromNum(static_cast<double>(touch_id)));
-    rt.setObjProp(pt, rt.internProp("target"), roots[0]);
-    rt.setObjProp(pt, rt.internProp("clientX"), fromNum(client_x));
-    rt.setObjProp(pt, rt.internProp("clientY"), fromNum(client_y));
-    rt.setObjProp(pt, rt.internProp("pageX"), fromNum(client_x));
-    rt.setObjProp(pt, rt.internProp("pageY"), fromNum(client_y));
+    const auto make = [&](const DomTouch& t) {
+        JSObject* o = rt.newObject(0, br.touch_proto ? br.touch_proto : rt.objProto);
+        roots[4] = fromPtr(TAG_OBJ, o);
+        rt.setObjProp(o, rt.internProp("identifier"), fromNum(static_cast<double>(t.id)));
+        rt.setObjProp(o, rt.internProp("target"), wrap_node(&br, t.target.get()));
+        const std::pair<const char*, float> values[] = {{"clientX", t.client_x}, {"clientY", t.client_y}, {"pageX", t.page_x}, {"pageY", t.page_y},
+                                                        {"screenX", t.client_x}, {"screenY", t.client_y}, {"radiusX", 12.0f}, {"radiusY", 12.0f},
+                                                        {"rotationAngle", 0.0f}, {"force", 1.0f}};
+        for (const auto& [name, value] : values) rt.setObjProp(o, rt.internProp(name), fromNum(value));
+    };
+    std::vector<const DomTouch*> all, same;
+    for (const DomTouch& t : info.touches) {
+        if (!t.target) continue;
+        all.push_back(&t);
+        if (t.target.get() == target) same.push_back(&t);
+    }
+    const auto list = [&](JSVal& root, const std::vector<const DomTouch*>& of) {
+        JSArray* arr = rt.newArray(static_cast<u32>(of.size()));
+        root = fromPtr(TAG_ARR, arr);
+        for (size_t i = 0; i < of.size(); ++i) {
+            make(*of[i]);
+            arr->data[i] = roots[4];
+            arr->flags |= ARR_HAS_HEAP;
+        }
+    };
+    list(roots[0], all);
+    list(roots[1], same);
+    list(roots[2], {&info.changed});
 
-    JSArray* changed = rt.newArray(1);
-    roots[2] = fromPtr(TAG_ARR, changed);
-    changed->data[0] = roots[1];
-    changed->flags |= ARR_HAS_HEAP;
-    JSArray* active = (event_type == "touchend" || event_type == "touchcancel") ? rt.newArray(0) : changed;
-    roots[3] = fromPtr(TAG_ARR, active);
-
-    JSObject* proto = br.touch_event_proto ? br.touch_event_proto
-                    : (rt.eventProto ? rt.eventProto : rt.objProto);
-    JSObject* ev = rt.newObject(0, proto);
-    roots[4] = fromPtr(TAG_OBJ, ev);
-    rt.setObjProp(ev, rt.internProp("type"), fromPtr(TAG_STR, rt.newString(event_type)));
-    rt.setObjProp(ev, rt.internProp("bubbles"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("cancelable"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("composed"), JS_TRUE);
-    rt.setObjProp(ev, rt.internProp("defaultPrevented"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("target"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("currentTarget"), JS_NULL);
-    rt.setObjProp(ev, rt.internProp("touches"), roots[3]);
-    rt.setObjProp(ev, rt.internProp("targetTouches"), roots[3]);
+    JSObject* ev = rt.newObject(0, br.touch_event_proto ? br.touch_event_proto : (rt.eventProto ? rt.eventProto : rt.objProto));
+    roots[3] = fromPtr(TAG_OBJ, ev);
+    rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
+    rt.setObjProp(ev, br.pid_ev_bubbles, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_cancelable, info.cancelable ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
+    rt.setObjProp(ev, br.pid_ev_view, rt.globalThisVal);
+    rt.setObjProp(ev, br.pid_ev_detail, fromNum(0.0));
+    rt.setObjProp(ev, rt.internProp("touches"), roots[0]);
+    rt.setObjProp(ev, rt.internProp("targetTouches"), roots[1]);
     rt.setObjProp(ev, rt.internProp("changedTouches"), roots[2]);
-    rt.setObjProp(ev, rt.internProp("clientX"), fromNum(client_x));
-    rt.setObjProp(ev, rt.internProp("clientY"), fromNum(client_y));
-    rt.setObjProp(ev, rt.internProp("pointerId"), fromNum(static_cast<double>(touch_id)));
-    rt.setObjProp(ev, rt.internProp("pointerType"), fromPtr(TAG_STR, rt.newString("touch")));
-    rt.setObjProp(ev, rt.internProp("timeStamp"), fromNum(vmNowMs() - rt.startTimeMs));
-    rt.setObjProp(ev, rt.internProp("__stopProp"), JS_FALSE);
-    rt.setObjProp(ev, rt.internProp("__stopImm"), JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_ctrlKey, info.ctrl ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_shiftKey, info.shift ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_altKey, info.alt ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_metaKey, info.meta ? JS_TRUE : JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_timeStamp, fromNum(vmNowMs() - rt.startTimeMs));
+    rt.setObjProp(ev, br.pid_ev_stopProp, JS_FALSE);
+    rt.setObjProp(ev, br.pid_ev_stopImm, JS_FALSE);
 
-    uint32_t start_nid = target ? target->id : kDocNodeId;
-    bool handled = dispatch_event_internal(&br, start_nid, roots[4], true);
+    dispatch_event_internal(&br, target->id, roots[3], true);
+    const bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
     rt.gcTop = gf.prev;
-    return handled;
+    return allowed;
 }
 
 bool fire_window_event(DomBridge& br, JSRuntime& rt, std::string_view event_type) {
@@ -25092,10 +25110,9 @@ bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
     });
 }
 
-bool JsEngine::dispatch_touch_event(Node* target, std::string_view event_type,
-                                    float client_x, float client_y, int64_t touch_id) {
-    return host_call(_impl->active, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
-        return fire_touch_event(br, rt, target, event_type, client_x, client_y, touch_id);
+bool JsEngine::dispatch_touch_event(std::string_view event_type, const DomTouchEvent& info) {
+    return host_call(_impl->active, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        return fire_touch_event(br, rt, event_type, info);
     });
 }
 
@@ -25717,7 +25734,7 @@ bool JsEngine::dispatch_keyboard_event(Node*, std::string_view, const DomKeyboar
 bool JsEngine::dispatch_focus_event(Node*, std::string_view, Node*) { return true; }
 bool JsEngine::dispatch_input_event(Node*, std::string_view, const DomInputEvent&) { return true; }
 bool JsEngine::dispatch_submit_event(Node*, Node*) { return true; }
-bool JsEngine::dispatch_touch_event(Node*, std::string_view, float, float, int64_t) { return false; }
+bool JsEngine::dispatch_touch_event(std::string_view, const DomTouchEvent&) { return true; }
 void JsEngine::set_selection(Node*, size_t, Node*, size_t, bool) {}
 void JsEngine::clear_selection(bool) {}
 void JsEngine::begin_drag_session(std::string_view, std::string_view) {}

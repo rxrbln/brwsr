@@ -1532,7 +1532,7 @@ void test_wheel_waits_for_scripts() {
     struct Host {
         AsyncBrowserHost h{400, 300};
         explicit Host(const std::string& script, bool patient = true) {
-            if (patient) h.set_wheel_timing(60000, 60000);
+            if (patient) h.set_input_timing(60000, 60000);
             h.navigate("data:text/html,<html><head><title>start</title></head><body style='margin:0'><div id=d style='height:200px'></div><p style='margin:0;height:3000px'></p>"
                        "<script>var d = document.getElementById('d'), n = 0; function busy(ms) { for (var t = Date.now(); Date.now() - t < ms;); } " + script + "</script></body></html>");
             CHECK(wait([&] { first = h.latest_snapshot(); return title(first) == "ready"; }, 10000));
@@ -1665,6 +1665,298 @@ void test_frame_location_changes() {
     settle();
     CHECK(eval("document.getElementById('f') === null") == "true");
 }
+
+InputEvent touch_event(EventType type, float x, float y, int64_t finger, uint64_t ms) {
+    InputEvent ev{};
+    ev.type = type;
+    ev.fx = x;
+    ev.fy = y;
+    ev.x = static_cast<int>(x);
+    ev.y = static_cast<int>(y);
+    ev.finger_id = finger;
+    ev.timestamp_ms = ms;
+    return ev;
+}
+
+const char kTouchPage[] =
+    "<html><head><style>html,body{margin:0}p{margin:0;height:1000px}</style></head><body>"
+    "<div id=box style='overflow:auto;height:60px'><p id=in></p></div>"
+    "<iframe id=f style='display:block;border:0;width:300px;height:100px' srcdoc=\"<html><head><style>html,body{margin:0}p{margin:0;height:1000px}</style></head>"
+    "<body><p id=q></p></body></html>\"></iframe><p id=far></p><p></p></body></html>";
+
+// Fingers scroll what they are on, and scripts get touch events in the document in which the finger came down.
+void test_touch_input() {
+    struct Page {
+        Browser b{400, 300, true};
+        uint64_t ms = 1000;
+        explicit Page(const std::string& html = kTouchPage) {
+            b.load_html(html, Url::parse("http://127.0.0.1:1/"));
+            settle();
+        }
+        void settle(int frames = 5) {
+            for (int i = 0; i < frames; ++i) b.tick_frame(true, 0.016f);
+            b.update();
+        }
+        std::string eval(const std::string& c) {
+            std::string r, e;
+            return b.js_engine().eval(c, &r, &e) ? r : "error: " + e;
+        }
+        void frame(const std::string& c) { b.js_engine().eval_in_iframe(b.document()->get_element_by_id("f"), c, "http://127.0.0.1:1/"); }
+        void send(EventType type, float x, float y, int64_t finger = 1) {
+            b.handle_event(touch_event(type, x, y + b.chrome_height(), finger, ms += 16));
+            b.update();
+        }
+        void drag(float y, float to) {
+            send(EventType::TouchDown, 20, y);
+            for (int i = 1; i <= 5; ++i) send(EventType::TouchMove, 20, y + (to - y) * static_cast<float>(i) / 5.0f);
+            for (int i = 0; i < 12; ++i) send(EventType::TouchMove, 20, to); // at rest: no fling
+            send(EventType::TouchUp, 20, to);
+            settle();
+        }
+        float box_top() { return b.document()->get_element_by_id("box")->scroll_top; }
+        float frame_top() {
+            for (const auto& r : *b.scrollable_regions_snapshot())
+                if (r.rect.h == 100.0f) return r.scroll_y;
+            return -1.0f;
+        }
+        std::string place() { return std::to_string(b.scroll_y()) + " " + std::to_string(box_top()) + " " + std::to_string(frame_top()); }
+    };
+    const std::string note = "function(e) { var t = e.changedTouches[0]; top.log.push([e.type, e instanceof TouchEvent && t instanceof Touch, e.target.id, t.target.id, t.identifier, "
+                             "t.clientX, t.clientY, t.pageY, e.touches.length, e.targetTouches.length, e.cancelable].join()) }";
+    const std::string listen = "var note = " + note + "; for (var type of ['touchstart', 'touchmove', 'touchend']) addEventListener(type, note);";
+    {
+        Page p;
+        p.eval("var log = [];" + listen);
+        p.send(EventType::TouchDown, 20, 200);
+        p.send(EventType::TouchMove, 20, 203);
+        p.send(EventType::TouchDown, 30, 30, 7);
+        p.send(EventType::TouchUp, 30, 30, 7);
+        p.send(EventType::TouchUp, 20, 203);
+        CHECK(p.eval("log.join(' ')") == "touchstart,true,far,far,1,20,200,200,1,1,true touchmove,true,far,far,1,20,203,203,1,1,true "
+                                         "touchstart,true,in,in,7,30,30,30,2,1,true touchend,true,in,in,7,30,30,30,1,0,true touchend,true,far,far,1,20,203,203,0,0,true");
+        CHECK(p.b.zoom_scale() == 1.0f);
+        // Two fingers zoom, unless a script wants them
+        for (const bool stop : {false, true}) {
+            if (stop) p.eval("document.getElementById('far').addEventListener('touchstart', function(e) { e.preventDefault() })");
+            p.send(EventType::TouchDown, 100, 180);
+            p.send(EventType::TouchDown, 200, 180, 7);
+            const float before = p.b.zoom_scale();
+            p.send(EventType::TouchMove, 260, 180, 7);
+            CHECK((p.b.zoom_scale() > before) == !stop);
+            p.send(EventType::TouchUp, 260, 180, 7);
+            p.send(EventType::TouchUp, 100, 180);
+            p.b.set_zoom(1.0f);
+            p.b.set_scroll_y(0.0f);
+            p.settle();
+        }
+    }
+    {
+        // In a frame: scrolls it, then the page; the finger keeps its target outside of the frame
+        Page p;
+        p.eval("var log = [], page = 0; addEventListener('touchstart', function() { ++page })");
+        p.frame("window." + listen.substr(4));
+        p.drag(150, 100);
+        CHECK(p.frame_top() == 50.0f && p.b.scroll_y() == 0.0f && p.box_top() == 0.0f);
+        CHECK(p.eval("page + log[0] + ' ' + log[1] + ' ' + log[log.length - 1]") ==
+              "0touchstart,true,q,q,1,20,90,90,1,1,true touchmove,true,q,q,1,20,80,80,1,1,true touchend,true,q,q,1,20,40,90,0,0,false");
+        p.drag(150, 250);
+        CHECK(p.frame_top() == 0.0f);
+        p.drag(30, 10);
+        CHECK(p.box_top() > 0.0f && p.b.scroll_y() == 0.0f);
+        p.drag(250, 200);
+        CHECK(p.b.scroll_y() > 0.0f);
+    }
+    {
+        // Let go while moving: the frame goes on, not the page
+        Page p;
+        p.send(EventType::TouchDown, 20, 150);
+        for (int i = 1; i <= 5; ++i) p.send(EventType::TouchMove, 20, 150.0f - 10.0f * static_cast<float>(i));
+        p.send(EventType::TouchUp, 20, 100);
+        const float at = p.frame_top();
+        p.settle(60);
+        CHECK(p.frame_top() > at + 20.0f && p.b.scroll_y() == 0.0f);
+    }
+    struct Case {
+        const char* script;
+        bool in_frame;
+        float y;
+        bool stops;
+    };
+    const Case cases[] = {
+        {"addEventListener('touchstart', stop)", false, 200, false},
+        {"document.addEventListener('touchmove', stop)", false, 200, false},
+        {"document.body.addEventListener('touchmove', stop)", false, 200, false},
+        {"addEventListener('touchmove', stop, {passive: false})", false, 200, true},
+        {"document.getElementById('far').addEventListener('touchstart', stop)", false, 200, true},
+        {"document.getElementById('far').addEventListener('touchmove', stop)", false, 200, true},
+        {"document.getElementById('far').addEventListener('touchmove', stop, {passive: true})", false, 200, false},
+        {"document.getElementById('far').addEventListener('touchmove', stop)", false, 30, false},
+        {"document.getElementById('far').setAttribute('ontouchmove', 'return false')", false, 200, true},
+        {"document.getElementById('box').addEventListener('touchmove', stop)", false, 30, true},
+        {"addEventListener('touchmove', stop)", true, 140, false},
+        {"window.addEventListener('touchmove', stop, {passive: false})", true, 140, true},
+        {"document.getElementById('q').addEventListener('touchstart', stop)", true, 140, true},
+        {"document.getElementById('q').addEventListener('touchstart', stop)", true, 200, false},
+    };
+    for (const Case& c : cases) {
+        Page p;
+        const std::string code = std::string("var stop = window.stop = function(e) { e.preventDefault() }; ") + c.script;
+        if (c.in_frame) p.frame(code);
+        else p.eval(code);
+        p.settle();
+        const std::string before = p.place();
+        const auto regions = p.b.touch_blocking_regions();
+        const bool waits = regions && regions->contains(20.0f, c.y);
+        p.drag(c.y, c.y - 30.0f);
+        const bool ok = (p.place() == before) == c.stops && waits == c.stops && !p.b.wheel_blocking_regions();
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  %s%s\n", c.in_frame ? "frame: " : "", c.script);
+    }
+    {
+        // A tap is one click with one set of pointer events; touchend may stop it
+        Page p("<html><body style='margin:0'><button id=k style='display:block;width:200px;height:100px'>k</button><p style='height:2000px'></p></body></html>");
+        p.eval("var log = [], k = document.getElementById('k'); for (var t of ['pointerdown', 'pointerup', 'pointercancel', 'touchend', 'mousedown', 'mouseup', 'click'])"
+               " addEventListener(t, function(e) { log.push(e.type + (e.pointerType || '')) })");
+        const auto tap = [&] {
+            p.ms += 1000;
+            p.send(EventType::TouchDown, 50, 50);
+            p.send(EventType::TouchUp, 50, 50);
+            return p.eval("log.splice(0).join()");
+        };
+        CHECK(tap() == "pointerdowntouch,pointeruptouch,touchend,mousedown,mouseup,click");
+        p.eval("k.addEventListener('touchend', function(e) { e.preventDefault() })");
+        CHECK(tap() == "pointerdowntouch,pointeruptouch,touchend");
+        // The browser takes over a drag: the pointer ends
+        p.drag(90, 40);
+        CHECK(p.eval("log.join()") == "pointerdowntouch,pointercanceltouch,touchend" && p.b.scroll_y() > 0.0f);
+    }
+    for (const char* type : {"touchstart", "touchmove", "pointercancel", "touchend"}) {
+        // Handlers may destroy the target, the container or the frame of the finger
+        for (const char* victim : {"in", "box", "f"}) {
+            Page p;
+            const std::string code = std::string("addEventListener('") + type + "', function() { var v = top.document.getElementById('" + victim + "'); if (v) v.remove() })";
+            if (*victim == 'f') p.frame("window." + code);
+            else p.eval(code);
+            p.drag(*victim == 'f' ? 140.0f : 30.0f, 5.0f);
+            p.drag(140, 100);
+            CHECK(p.eval(std::string("document.getElementById('") + victim + "') === null") == "true");
+        }
+    }
+}
+
+#ifndef BRWSR_KRNL
+// In the window: fingers move the page at once, and scripts only hold it where they may stop it.
+void test_touch_in_window() {
+    struct Host {
+        AsyncBrowserHost h{400, 300};
+        uint64_t ms = 1000;
+        explicit Host(const std::string& script, bool patient = true) {
+            if (patient) h.set_input_timing(60000, 60000);
+            std::string html = kTouchPage;
+            const size_t end = html.rfind("</body>");
+            html.insert(end, "<script>var far = document.getElementById('far'), n = 0; function busy(ms) { for (var t = Date.now(); Date.now() - t < ms;); } " + script +
+                             "; document.title = 'ready'</script>");
+            h.navigate("data:text/html," + html);
+            CHECK(wait([&] { return title() == "ready"; }));
+            h.tick_compositor(false, 0.01f);
+        }
+        ~Host() { h.shutdown(); }
+        std::string title() {
+            const auto s = h.latest_snapshot();
+            return s && !s->loading ? s->title.substr(0, s->title.find(" \xE2\x80\x94")) : std::string();
+        }
+        float frame_top() {
+            const auto s = h.latest_snapshot();
+            for (const auto& r : *s->scrollable_regions)
+                if (r.rect.h == 100.0f) return r.scroll_y;
+            return -1.0f;
+        }
+        bool wait(const std::function<bool()>& done, int max_ms = 20000) {
+            const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(max_ms);
+            while (!done()) {
+                if (std::chrono::steady_clock::now() >= end) return false;
+                h.tick_compositor(false, 0.01f);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return true;
+        }
+        void send(EventType type, float y) { h.handle_event(touch_event(type, 20, y + Browser::kChromeHeight, 1, ms += 16)); }
+        void drag(float y, float to) {
+            send(EventType::TouchDown, y);
+            for (int i = 1; i <= 5; ++i) send(EventType::TouchMove, y + (to - y) * static_cast<float>(i) / 5.0f);
+            for (int i = 0; i < 12; ++i) send(EventType::TouchMove, to);
+        }
+    };
+    {
+        Host p("addEventListener('touchmove', function(e) { document.title = 'moved ' + e.cancelable + e.changedTouches[0].clientY }); addEventListener('click', function() { document.title = 'click ' + ++n })");
+        p.drag(250, 200);
+        CHECK(p.h.scroll_y() == 50.0f); // before any script ran
+        CHECK(p.wait([&] { return p.title() == "moved false200"; }));
+        p.send(EventType::TouchUp, 200);
+        p.ms += 1000;
+        p.send(EventType::TouchDown, 200);
+        p.send(EventType::TouchUp, 200);
+        CHECK(p.wait([&] { return p.title() == "click 1"; }));
+        CHECK(!p.wait([&] { return p.title() != "click 1"; }, 100));
+    }
+    {
+        Host p("");
+        p.drag(150, 100);
+        CHECK(p.wait([&] { return p.frame_top() == 50.0f; }) && p.h.scroll_y() == 0.0f);
+    }
+    {
+        Host p("far.addEventListener('touchmove', function(e) { e.preventDefault(); document.title = 'stopped ' + e.changedTouches[0].clientY })");
+        p.drag(250, 200);
+        CHECK(p.h.scroll_y() == 0.0f);
+        CHECK(p.wait([&] { return p.title() == "stopped 200"; }));
+        CHECK(!p.wait([&] { return p.h.scroll_y() > 0.0f; }, 100));
+    }
+    {
+        Host p("far.addEventListener('touchmove', function(e) { document.title = 'seen' })");
+        p.drag(250, 200);
+        CHECK(p.wait([&] { return p.h.scroll_y() == 50.0f; }) && p.title() == "seen"); // nothing of the way is lost
+    }
+    for (const bool stop : {false, true}) {
+        // A double tap zooms, but not where a script wants it
+        Host p(std::string("far.addEventListener('touchend', function(e) { document.title = 'taps ' + ++n") + (stop ? "; e.preventDefault()" : "") +
+               " }); far.addEventListener('touchstart', function(e) {" + (stop ? " e.preventDefault() " : "") + "})");
+        const float before = p.h.zoom_scale();
+        for (int i = 0; i < 2; ++i) {
+            p.send(EventType::TouchDown, 200);
+            p.send(EventType::TouchUp, 200);
+        }
+        CHECK(p.wait([&] { return p.title() == "taps 2"; }));
+        CHECK(p.wait([&] { return p.h.zoom_scale() > before; }, stop ? 200 : 20000) == !stop);
+    }
+    for (const bool stop : {false, true}) {
+        // Two fingers zoom once, though the system reports a pinch as well, and not where a script wants them
+        Host p(std::string("far.addEventListener('touchstart', function(e) { ") + (stop ? "e.preventDefault()" : "") + " }); addEventListener('touchend', function() { document.title = 'up' })");
+        const float before = p.h.zoom_scale(), y = Browser::kChromeHeight + 200.0f;
+        p.h.handle_event(touch_event(EventType::TouchDown, 100, y, 1, p.ms += 16));
+        p.h.handle_event(touch_event(EventType::TouchDown, 200, y, 2, p.ms += 16));
+        for (int i = 1; i <= 5; ++i) {
+            p.h.handle_event(touch_event(EventType::TouchMove, 200.0f + 10.0f * static_cast<float>(i), y, 2, p.ms += 16));
+            InputEvent pinch = touch_event(EventType::PinchZoom, 150, y, 0, p.ms);
+            pinch.pinch_scale = 1.1f;
+            p.h.handle_event(pinch);
+        }
+        const float to = stop ? before : before * 1.5f;
+        CHECK(p.wait([&] {
+            p.h.handle_event(touch_event(EventType::TouchMove, 250, y, 2, p.ms += 16));
+            return std::fabs(p.h.zoom_scale() - to) < 0.01f;
+        }));
+        p.h.handle_event(touch_event(EventType::TouchUp, 250, y, 2, p.ms += 16));
+        p.h.handle_event(touch_event(EventType::TouchUp, 100, y, 1, p.ms += 16));
+        CHECK(p.wait([&] { return p.title() == "up"; }) && std::fabs(p.h.zoom_scale() - to) < 0.01f);
+    }
+    {
+        Host p("far.addEventListener('touchstart', function(e) { busy(3000); e.preventDefault(); document.title = 'done' })", false);
+        p.drag(250, 200);
+        CHECK(p.wait([&] { return p.h.scroll_y() == 50.0f; }) && p.title() == "ready");
+        CHECK(p.wait([&] { return p.title() == "done"; }) && p.h.scroll_y() == 50.0f);
+    }
+}
+#endif
 
 // A load that stops at any of its cancel points leaves a browser that can go on.
 void test_cancelled_load() {
@@ -1945,8 +2237,10 @@ void run_life_tests() {
     test_refused_address_changes();
     test_wheel_in_frames();
     test_wheel_events();
+    test_touch_input();
 #ifndef BRWSR_KRNL
     test_wheel_waits_for_scripts();
+    test_touch_in_window();
 #endif
     test_cancelled_load();
     test_handlers_destroy_target();

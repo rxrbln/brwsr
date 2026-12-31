@@ -247,10 +247,17 @@ public:
     void sync_scroll_regions(); // before the regions are published
     // The same object until something changes; null if there are none
     std::shared_ptr<const BlockingRegions> wheel_blocking_regions() const { return _wheel_blocking; }
+    std::shared_ptr<const BlockingRegions> touch_blocking_regions() const { return _touch_blocking; }
     // Sends the wheel event to the scripts; false if one stopped its default action
     bool send_wheel(const InputEvent& ev, bool cancelable);
     // Scrolls the container or frame under the pointer; false if it is up to the page
     bool scroll_wheel_container(const InputEvent& ev);
+    // Touch input for a window that scrolls the page and recognizes taps itself. Sends the events of the finger;
+    // false once a script stopped the gesture.
+    bool track_touch(const InputEvent& ev, bool cancelable, bool panning);
+    // Scrolls the container or frame in which the last touch began
+    bool pan_container(float dx, float dy);
+    void tap(float x, float y);
 
     // Multi-Tab UI
     size_t tab_count() const { return _tabs.size(); }
@@ -346,6 +353,9 @@ private:
         float    prev_x = 0.0f, prev_y = 0.0f;
         uint64_t start_ms = 0;
         uint64_t last_ms = 0;
+        NodeRef  target;         // where it came down: gets all its events and scrolls first
+        bool     stopped = false; // a script wants no scrolling, zooming or click
+        bool     panning = false; // the browser scrolls: pointer events have ended
     };
 
     // Drops the document after everything that points into it: scripts, layout, styles, frames, node handles.
@@ -361,6 +371,7 @@ private:
     float user_scroll_range(const Node& frame, const IframeState& st) const;
     // Scrolls the innermost container or frame there that can still go that way
     bool scroll_at(float doc_x, float doc_y, float dx, float dy);
+    bool scroll_from(Node* start, float dx, float dy, float least);
     void collect_resources(Node* node);
     bool sync_stylesheets();
     void load_web_fonts();
@@ -413,7 +424,7 @@ private:
     bool _scroll_to_fragment = false; // at the next layout
     bool _regions_dirty = false;       // a frame or listener changed since the last layout
     uint64_t _regions_listeners = 0;   // JsEngine::scroll_listeners_version() of the regions
-    std::shared_ptr<const BlockingRegions> _wheel_blocking;
+    std::shared_ptr<const BlockingRegions> _wheel_blocking, _touch_blocking;
     std::vector<NodeRef> _scrolled_frames; // their windows do not know yet
     uint64_t _scroll_requests = 0;
     void save_active_tab_state();
@@ -465,7 +476,7 @@ private:
     void update_hover(int mx, int my, const InputEvent* src_ev = nullptr);
     void handle_mouse_down(const InputEvent& ev);
     void handle_mouse_up(const InputEvent& ev);
-    void handle_click(int mx, int my);
+    void handle_click(int mx, int my, bool from_touch = false);
     void activate_element(NodeRef hit, const InputEvent& ev, float dx, float dy);
     void handle_key_event(const InputEvent& ev, bool is_down);
     void handle_text_input(const InputEvent& ev);
@@ -533,6 +544,9 @@ private:
     void handle_touch_down(const InputEvent& ev);
     void handle_touch_move(const InputEvent& ev);
     void handle_touch_up(const InputEvent& ev, bool cancelled);
+    ActiveTouch* find_touch(int64_t id);
+    bool send_touch(int64_t id, std::string_view type, std::string_view pointer_type, const InputEvent& ev, bool cancelable);
+    void start_panning(int64_t id, const InputEvent& ev);
 
     int  _w = 1280, _h = 800;
     bool  _headless = false;
@@ -832,6 +846,8 @@ private:
     // Multi-touch gesture state (pan, kinetic fling, pinch-to-zoom, double-tap)
     std::vector<ActiveTouch> _touches;
     bool     _touch_dragging = false;
+    NodeRef  _pan_target;            // where the last touch began
+    bool     _pan_in_container = false;
     bool     _pinch_active = false;
     float    _pinch_prev_dist = 0.0f;
     float    _pinch_prev_mid_x = 0.0f, _pinch_prev_mid_y = 0.0f;

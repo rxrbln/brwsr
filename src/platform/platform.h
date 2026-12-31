@@ -82,6 +82,7 @@ struct InputEvent {
     bool      alt = false;
     bool      meta = false;
     bool      repeat = false;
+    bool      from_touch = false;   // a mouse event made for a tap: its pointer events were sent already
     int       dom_key_code = 0; // legacy KeyboardEvent.keyCode / which
     std::string key_name;       // W3C KeyboardEvent.key (e.g. "Enter", "a", "ArrowDown")
     std::string key_code;       // W3C KeyboardEvent.code (e.g. "Enter", "KeyA", "ArrowDown")

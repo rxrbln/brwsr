@@ -77,6 +77,20 @@ struct DomWheelEvent : DomPointerEvent {
     bool cancelable = true;
 };
 
+struct DomTouch {
+    int64_t id = 0;
+    float client_x = 0.0f, client_y = 0.0f; // in the document of the target
+    float page_x = 0.0f, page_y = 0.0f;
+    NodeRef target;                         // where it came down
+};
+
+struct DomTouchEvent {
+    std::vector<DomTouch> touches; // on the screen, with a target in the same document
+    DomTouch changed;
+    bool cancelable = true;
+    bool ctrl = false, shift = false, alt = false, meta = false;
+};
+
 struct DomKeyboardEvent {
     std::string key;
     std::string code;
@@ -214,7 +228,8 @@ public:
     bool dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target = nullptr);
     bool dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info);
     bool dispatch_submit_event(Node* form, Node* submitter = nullptr);
-    bool dispatch_touch_event(Node* target, std::string_view event_type, float client_x, float client_y, int64_t touch_id);
+    // To the target of info.changed; false if a script stopped the default action
+    bool dispatch_touch_event(std::string_view event_type, const DomTouchEvent& info);
     // Selection & HTML Drag-and-Drop host bridge helpers
     void set_selection(Node* anchor_node, size_t anchor_offset, Node* focus_node, size_t focus_offset,
                        bool fire_selectionchange = true);
@@ -241,9 +256,6 @@ public:
     }
     bool dispatch_input_event(const NodeRef& t, std::string_view type, const DomInputEvent& info) {
         return !t || dispatch_input_event(t.get(), type, info);
-    }
-    bool dispatch_touch_event(const NodeRef& t, std::string_view type, float client_x, float client_y, int64_t touch_id) {
-        return !t || dispatch_touch_event(t.get(), type, client_x, client_y, touch_id);
     }
     bool dispatch_window_event(std::string_view event_type);
     // Call after the host itself inserted or removed nodes: updates the live collections scripts hold

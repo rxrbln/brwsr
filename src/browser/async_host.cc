@@ -112,6 +112,19 @@ void AsyncBrowserHost::enqueue(UiCmd cmd) {
                 _cmd_cv.notify_one();
                 return;
             }
+            if (cmd.kind == CmdKind::Pan && back.kind == CmdKind::Pan) {
+                back.fx += cmd.fx;
+                back.fy += cmd.fy;
+                _cmd_cv.notify_one();
+                return;
+            }
+            if (cmd.kind == CmdKind::Touch && back.kind == CmdKind::Touch && !cmd.ticket && !back.ticket &&
+                cmd.ev.type == EventType::TouchMove && back.ev.type == EventType::TouchMove &&
+                cmd.ev.finger_id == back.ev.finger_id && cmd.scrolled == back.scrolled) {
+                back = std::move(cmd);
+                _cmd_cv.notify_one();
+                return;
+            }
         }
         _cmds.push_back(std::move(cmd));
     }
@@ -182,6 +195,7 @@ WindowState AsyncBrowserHost::window_state(const Browser& browser, const WindowS
     st.find_active = browser.find_active_index();
     st.scroll_requests = browser.scroll_requests();
     st.wheel_blocking = browser.wheel_blocking_regions();
+    st.touch_blocking = browser.touch_blocking_regions();
 
     std::vector<std::string> titles;
     titles.reserve(browser.tabs().size());
@@ -447,19 +461,19 @@ void AsyncBrowserHost::engine_loop() {
                 active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
                 browser->sync_scroll_from_compositor(cmd.fx, cmd.fy, cmd.fz);
-                const bool waits = cmd.ticket && cmd.ticket->state.load(std::memory_order_acquire) == WheelTicket::Waiting;
+                const bool waits = cmd.ticket && cmd.ticket->state.load(std::memory_order_acquire) == InputTicket::Waiting;
                 const bool allowed = browser->send_wheel(cmd.ev, waits);
                 bool container = false;
                 if (!cmd.ticket) {
                     container = !cmd.scrolled;
                     if (container) browser->scroll_wheel_container(cmd.ev);
-                } else if (cmd.ticket->take(WheelTicket::Deciding)) {
+                } else if (cmd.ticket->take(InputTicket::Deciding)) {
                     container = allowed && !cmd.ev.ctrl && browser->scroll_wheel_container(cmd.ev);
-                    cmd.ticket->state.store(!allowed ? WheelTicket::Stopped : container ? WheelTicket::Container : WheelTicket::Page,
+                    cmd.ticket->state.store(!allowed ? InputTicket::Stopped : container ? InputTicket::Container : InputTicket::Page,
                                             std::memory_order_release);
                     PlatformWindow::wake_event_loop();
                 } else {
-                    cmd.ticket->state.store(WheelTicket::Late, std::memory_order_release);
+                    cmd.ticket->state.store(InputTicket::Late, std::memory_order_release);
                 }
                 if (container && _cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
                     batch_needs_update = true;
@@ -467,6 +481,32 @@ void AsyncBrowserHost::engine_loop() {
                 }
                 break;
             }
+            case CmdKind::Touch: {
+                active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                browser->sync_scroll_from_compositor(cmd.fx, cmd.fy, cmd.fz);
+                const bool waits = !cmd.ticket || cmd.ticket->state.load(std::memory_order_acquire) == InputTicket::Waiting;
+                const bool allowed = browser->track_touch(cmd.ev, cmd.cancelable && waits, cmd.scrolled);
+                if (cmd.ticket) {
+                    const bool answers = cmd.ticket->take(allowed ? InputTicket::Page : InputTicket::Stopped);
+                    if (!answers) cmd.ticket->state.store(InputTicket::Late, std::memory_order_release);
+                    PlatformWindow::wake_event_loop();
+                }
+                if (cmd.tap && allowed) {
+                    browser->tap(cmd.ev.fx, cmd.ev.fy);
+                    if (_cancel_gen.load(std::memory_order_acquire) == active_nav_gen) {
+                        batch_needs_update = true;
+                        force_publish = true;
+                    }
+                }
+                break;
+            }
+            case CmdKind::Pan:
+                if (browser->pan_container(cmd.fx, cmd.fy)) {
+                    batch_needs_update = true;
+                    force_publish = true;
+                }
+                break;
             case CmdKind::NewTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
@@ -591,6 +631,12 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
         _zoom_animating = false;
         _wheels.clear();
         _late_wheel.reset();
+        _waiting_touches.clear();
+        _late_touch.reset();
+        _gesture = Gesture::Flows;
+        _held_x = _held_y = 0.0f;
+        _held_zoom = false;
+        _pan_in_container = false;
         _tiles.clear();
     }
     if (_active_snap->scroll_requests != _last_scroll_request) {
@@ -1316,7 +1362,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
     return false;
 }
 
-void AsyncBrowserHost::send_wheel(const InputEvent& ev, bool scrolled, std::shared_ptr<WheelTicket> ticket) {
+void AsyncBrowserHost::send_wheel(const InputEvent& ev, bool scrolled, std::shared_ptr<InputTicket> ticket) {
     UiCmd c;
     c.kind = CmdKind::Wheel;
     c.ev = ev;
@@ -1330,16 +1376,18 @@ void AsyncBrowserHost::send_wheel(const InputEvent& ev, bool scrolled, std::shar
     _scroll_sync_pending = false;
 }
 
-bool AsyncBrowserHost::container_takes_wheel(const InputEvent& ev) const {
-    if (ev.ctrl || !_active_snap || !_active_snap->scrollable_regions) return false;
-    const float z = std::max(0.1f, _zoom);
-    const float x = _scroll_x + static_cast<float>(ev.x) / z;
-    const float y = _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z;
+bool AsyncBrowserHost::container_takes(float x, float y, float dx, float dy) const {
+    if (!_active_snap || !_active_snap->scrollable_regions) return false;
     return std::any_of(_active_snap->scrollable_regions->begin(), _active_snap->scrollable_regions->end(), [&](const ScrollableRegion& r) {
-        return r.rect.contains(x, y) &&
-               ((r.can_y && ((ev.wheel_y < 0 && r.scroll_y < r.max_y - 0.5f) || (ev.wheel_y > 0 && r.scroll_y > 0.5f))) ||
-                (r.can_x && ((ev.wheel_x > 0 && r.scroll_x < r.max_x - 0.5f) || (ev.wheel_x < 0 && r.scroll_x > 0.5f))));
+        return r.rect.contains(x, y) && ((r.can_y && ((dy > 0.0f && r.scroll_y < r.max_y - 0.5f) || (dy < 0.0f && r.scroll_y > 0.5f))) ||
+                                         (r.can_x && ((dx > 0.0f && r.scroll_x < r.max_x - 0.5f) || (dx < 0.0f && r.scroll_x > 0.5f))));
     });
+}
+
+bool AsyncBrowserHost::container_takes_wheel(const InputEvent& ev) const {
+    const float z = std::max(0.1f, _zoom);
+    return !ev.ctrl && container_takes(_scroll_x + static_cast<float>(ev.x) / z, _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z,
+                                       static_cast<float>(ev.wheel_x), -static_cast<float>(ev.wheel_y));
 }
 
 void AsyncBrowserHost::scroll_by_wheel(const InputEvent& ev) {
@@ -1367,13 +1415,13 @@ void AsyncBrowserHost::handle_wheel(const InputEvent& ev) {
     _last_wheel_ms = now;
     _wheel_ctrl = ev.ctrl;
 
-    const bool busy = _late_wheel && _late_wheel->state.load(std::memory_order_acquire) != WheelTicket::Late;
+    const bool busy = _late_wheel && _late_wheel->state.load(std::memory_order_acquire) != InputTicket::Late;
     const float z = std::max(0.1f, _zoom);
     const bool blocks = _active_snap && _active_snap->wheel_blocking &&
                         _active_snap->wheel_blocking->contains(_scroll_x + static_cast<float>(ev.x) / z,
                                                                _scroll_y + (static_cast<float>(ev.y) - chrome_height()) / z);
     if (!_wheels.empty() || (blocks && !_wheel_flows && !busy)) {
-        _wheels.push_back({std::make_shared<WheelTicket>(), ev, now});
+        _wheels.push_back({std::make_shared<InputTicket>(), ev, now});
         return send_wheel(ev, false, _wheels.back().ticket);
     }
     const bool container = container_takes_wheel(ev);
@@ -1386,18 +1434,93 @@ void AsyncBrowserHost::settle_wheels() {
     while (!_wheels.empty()) {
         const WaitingWheel w = _wheels.front();
         uint8_t state = w.ticket->state.load(std::memory_order_acquire);
-        if (state == WheelTicket::Waiting) {
+        if (state == InputTicket::Waiting) {
             // Only the engine can scroll a container
-            const bool give_up = _wheel_flows || now_monotonic_ms() - w.since_ms >= _wheel_wait_ms;
-            if (!give_up || container_takes_wheel(w.ev) || !w.ticket->take(WheelTicket::TakenBack)) return;
+            const bool give_up = _wheel_flows || now_monotonic_ms() - w.since_ms >= _input_wait_ms;
+            if (!give_up || container_takes_wheel(w.ev) || !w.ticket->take(InputTicket::TakenBack)) return;
             _late_wheel = w.ticket;
-            state = WheelTicket::Page;
+            state = InputTicket::Page;
         }
-        if (state == WheelTicket::Deciding) return;
-        _wheel_flows = state != WheelTicket::Stopped;
-        if (state == WheelTicket::Page) scroll_by_wheel(w.ev);
+        if (state == InputTicket::Deciding) return;
+        _wheel_flows = state != InputTicket::Stopped;
+        if (state == InputTicket::Page) scroll_by_wheel(w.ev);
         _wheels.pop_front();
     }
+}
+
+void AsyncBrowserHost::send_touch(const InputEvent& ev, bool panning, std::shared_ptr<InputTicket> ticket, bool tap) {
+    UiCmd c;
+    c.kind = CmdKind::Touch;
+    c.ev = ev;
+    c.fx = _scroll_x;
+    c.fy = _scroll_y;
+    c.fz = _zoom;
+    c.scrolled = panning;
+    c.cancelable = !panning && ev.type != EventType::TouchCancel && (_gesture != Gesture::Flows || ev.type == EventType::TouchUp);
+    c.ticket = std::move(ticket);
+    c.tap = tap;
+    enqueue(std::move(c));
+    _last_scroll_sync_ms = now_monotonic_ms();
+    _scroll_sync_pending = false;
+}
+
+// Tells the scripts; as long as they may stop the gesture their answer is waited for
+void AsyncBrowserHost::wait_for_touch(const InputEvent& ev, bool dragging) {
+    std::shared_ptr<InputTicket> ticket;
+    if (_gesture == Gesture::Undecided) {
+        ticket = std::make_shared<InputTicket>();
+        _waiting_touches.push_back({ticket, dragging, now_monotonic_ms()});
+    }
+    send_touch(ev, _gesture == Gesture::Flows && dragging, std::move(ticket));
+}
+
+void AsyncBrowserHost::pan_by(float dx, float dy) {
+    if (dy > 0.5f) _scroll_dir = 1;
+    else if (dy < -0.5f) _scroll_dir = -1;
+    _pan_in_container = container_takes(_pan_x, _pan_y, dx, dy);
+    if (_pan_in_container) {
+        UiCmd c;
+        c.kind = CmdKind::Pan;
+        c.fx = dx;
+        c.fy = dy;
+        return enqueue(std::move(c));
+    }
+    _scroll_x += dx;
+    _scroll_y += dy;
+    clamp_scroll(true);
+    _dirty_present = true;
+    _scroll_sync_pending = true;
+}
+
+// Ends the waiting when a script has answered for the first move that scrolls, stopped the gesture or is too slow
+void AsyncBrowserHost::settle_touches() {
+    while (_gesture == Gesture::Undecided && !_waiting_touches.empty()) {
+        const WaitingTouch& w = _waiting_touches.front();
+        const uint8_t state = w.ticket->state.load(std::memory_order_acquire);
+        if (state == InputTicket::Stopped) {
+            _gesture = Gesture::Stopped;
+        } else if (state == InputTicket::Page) {
+            if (w.decides) _gesture = Gesture::Flows;
+            _waiting_touches.pop_front();
+        } else {
+            if (now_monotonic_ms() - w.since_ms < _input_wait_ms || !w.ticket->take(InputTicket::TakenBack)) return;
+            for (const WaitingTouch& other : _waiting_touches) other.ticket->take(InputTicket::TakenBack);
+            _late_touch = _waiting_touches.back().ticket;
+            _gesture = Gesture::Flows;
+        }
+    }
+    if (_gesture == Gesture::Undecided) return;
+    _waiting_touches.clear();
+    const float x = std::exchange(_held_x, 0.0f), y = std::exchange(_held_y, 0.0f);
+    const bool zoom = std::exchange(_held_zoom, false);
+    if (_gesture == Gesture::Stopped) _vel_x = _vel_y = 0.0f;
+    else if (zoom) zoom_by_double_tap();
+    else if (x != 0.0f || y != 0.0f) pan_by(x, y);
+}
+
+void AsyncBrowserHost::zoom_by_double_tap() {
+    const float target = (std::fabs(_zoom - _base_zoom) < 0.15f) ? std::min(_zoom_max, _base_zoom * 2.0f) : _base_zoom;
+    zoom_at(target, _last_tap_x, _last_tap_y, true);
 }
 
 void AsyncBrowserHost::handle_touch_down(const InputEvent& ev) {
@@ -1406,9 +1529,23 @@ void AsyncBrowserHost::handle_touch_down(const InputEvent& ev) {
     t.start_x = t.cur_x = t.prev_x = ev.fx;
     t.start_y = t.cur_y = t.prev_y = ev.fy;
     t.start_ms = t.last_ms = ev.timestamp_ms;
+    t.on_page = ev.fy >= chrome_height();
     _touches.push_back(t);
     _vel_x = _vel_y = 0.0f;
     _zoom_animating = false;
+    if (_touches.size() == 1) {
+        const float z = std::max(0.1f, _zoom);
+        _pan_x = _scroll_x + ev.fx / z;
+        _pan_y = _scroll_y + (ev.fy - chrome_height()) / z;
+        _pan_in_container = false;
+        _held_x = _held_y = 0.0f;
+        _held_zoom = false;
+        _waiting_touches.clear();
+        const bool busy = _late_touch && _late_touch->state.load(std::memory_order_acquire) != InputTicket::Late;
+        const bool blocks = t.on_page && _active_snap && _active_snap->touch_blocking && _active_snap->touch_blocking->contains(_pan_x, _pan_y);
+        _gesture = blocks && !busy ? Gesture::Undecided : Gesture::Flows;
+    }
+    if (t.on_page) wait_for_touch(ev, false);
     if (_touches.size() == 2) {
         _pinch_active = true;
         _pinch_prev_dist = std::hypot(_touches[1].cur_x - _touches[0].cur_x, _touches[1].cur_y - _touches[0].cur_y);
@@ -1430,7 +1567,12 @@ void AsyncBrowserHost::handle_touch_move(const InputEvent& ev) {
     const uint64_t dt_ms = (ev.timestamp_ms > cur->last_ms) ? (ev.timestamp_ms - cur->last_ms) : 16;
     cur->last_ms = ev.timestamp_ms;
 
+    const bool dragging = _touch_dragging || _touches.size() >= 2 || std::hypot(cur->cur_x - cur->start_x, cur->cur_y - cur->start_y) > 8.0f;
+    if (cur->on_page) wait_for_touch(ev, dragging);
+    if (_gesture == Gesture::Stopped) return;
+
     if (_touches.size() >= 2 && _user_scalable) {
+        if (_gesture != Gesture::Flows) return; // the first pinch after the answer has it all
         float dist = std::hypot(_touches[1].cur_x - _touches[0].cur_x, _touches[1].cur_y - _touches[0].cur_y);
         float mid_x = (_touches[0].cur_x + _touches[1].cur_x) * 0.5f;
         float mid_y = (_touches[0].cur_y + _touches[1].cur_y) * 0.5f;
@@ -1455,16 +1597,15 @@ void AsyncBrowserHost::handle_touch_move(const InputEvent& ev) {
         _touch_dragging = true;
     if (_touch_dragging) {
         float z = std::max(0.1f, _zoom);
-        _scroll_x -= dx / z;
-        _scroll_y -= dy / z;
-        if (dy < -0.5f) _scroll_dir = 1;
-        else if (dy > 0.5f) _scroll_dir = -1;
-        clamp_scroll(true);
+        if (_gesture == Gesture::Flows) {
+            pan_by(-dx / z, -dy / z);
+        } else {
+            _held_x -= dx / z;
+            _held_y -= dy / z;
+        }
         float dt_s = std::max(0.004f, static_cast<float>(dt_ms) * 0.001f);
         _vel_x = _vel_x * 0.4f + (-dx / z / dt_s) * 0.6f;
         _vel_y = _vel_y * 0.4f + (-dy / z / dt_s) * 0.6f;
-        _dirty_present = true;
-        _scroll_sync_pending = true;
     }
 }
 
@@ -1479,6 +1620,12 @@ void AsyncBrowserHost::handle_touch_up(const InputEvent& ev, bool cancelled) {
             break;
         }
     }
+    if (!found) return;
+    const uint64_t since_tap = (ev.timestamp_ms > _last_tap_ms) ? (ev.timestamp_ms - _last_tap_ms) : 9999;
+    const bool tap = !cancelled && _touches.empty() && !_touch_dragging && !_pinch_active && ended.on_page && ended.cur_y >= chrome_height();
+    const bool double_tap = tap && _user_scalable && since_tap < 300 && std::hypot(ended.cur_x - _last_tap_x, ended.cur_y - _last_tap_y) < 36.0f;
+    if (double_tap && _gesture == Gesture::Undecided) wait_for_touch(ev, true); // the last event decides about the zoom
+    else if (ended.on_page) send_touch(ev, _gesture == Gesture::Flows && (_touch_dragging || _pinch_active), nullptr, tap && !double_tap);
     if (_touches.size() < 2 && _pinch_active) {
         _pinch_active = false;
         float settled = std::clamp(_zoom, 0.25f, 3.0f);
@@ -1486,35 +1633,21 @@ void AsyncBrowserHost::handle_touch_up(const InputEvent& ev, bool cancelled) {
         _dirty_present = true;
     }
     if (_touches.empty()) {
-        if (!cancelled && found && !_touch_dragging) {
-            if (ended.cur_y < chrome_height()) {
-                InputEvent click_ev;
-                click_ev.type = EventType::MouseDown;
-                click_ev.x = static_cast<int>(ended.cur_x);
-                click_ev.y = static_cast<int>(ended.cur_y);
-                handle_chrome_mousedown(click_ev);
-            } else {
-                const uint64_t since_tap = (ev.timestamp_ms > _last_tap_ms) ? (ev.timestamp_ms - _last_tap_ms) : 9999;
-                if (_user_scalable && since_tap < 300 && std::hypot(ended.cur_x - _last_tap_x, ended.cur_y - _last_tap_y) < 36.0f) {
-                    float target = (std::fabs(_zoom - _base_zoom) < 0.15f) ? std::min(_zoom_max, _base_zoom * 2.0f) : _base_zoom;
-                    zoom_at(target, ended.cur_x, ended.cur_y, true);
-                    _last_tap_ms = 0;
-                } else {
-                    _last_tap_ms = ev.timestamp_ms;
-                    _last_tap_x = ended.cur_x;
-                    _last_tap_y = ended.cur_y;
-                    InputEvent md;
-                    md.type = EventType::MouseDown;
-                    md.x = static_cast<int>(ended.cur_x);
-                    md.y = static_cast<int>(ended.cur_y);
-                    UiCmd c1; c1.kind = CmdKind::ForwardEvent; c1.ev = md;
-                    enqueue(std::move(c1));
-                    md.type = EventType::MouseUp;
-                    UiCmd c2; c2.kind = CmdKind::ForwardEvent; c2.ev = md;
-                    enqueue(std::move(c2));
-                }
-            }
+        if (tap) {
+            _last_tap_ms = double_tap ? 0 : ev.timestamp_ms;
+            _last_tap_x = ended.cur_x;
+            _last_tap_y = ended.cur_y;
+            _held_zoom = double_tap && _gesture == Gesture::Undecided;
+            if (double_tap && _gesture == Gesture::Flows) zoom_by_double_tap();
+        } else if (!cancelled && !_touch_dragging && ended.cur_y < chrome_height()) {
+            InputEvent click_ev;
+            click_ev.type = EventType::MouseDown;
+            click_ev.x = static_cast<int>(ended.cur_x);
+            click_ev.y = static_cast<int>(ended.cur_y);
+            handle_chrome_mousedown(click_ev);
         }
+        if (_gesture == Gesture::Undecided && !_touch_dragging && !_held_zoom) _waiting_touches.clear();
+        if (cancelled || _gesture == Gesture::Stopped) _vel_x = _vel_y = 0.0f;
         _touch_dragging = false;
     }
 }
@@ -1541,7 +1674,7 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
         handle_wheel(ev);
         break;
     case EventType::PinchZoom:
-        if (_user_scalable && ev.pinch_scale > 0.05f) {
+        if (_touches.size() < 2 && _user_scalable && ev.pinch_scale > 0.05f) { // tracked fingers zoom by themselves
             float fx = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fx : static_cast<float>(_w) * 0.5f;
             float fy = (ev.fx > 0.0f || ev.fy > 0.0f) ? ev.fy : static_cast<float>(_h) * 0.5f;
             zoom_at(_zoom * ev.pinch_scale, fx, fy, false);
@@ -1623,6 +1756,7 @@ bool AsyncBrowserHost::handle_event(const InputEvent& ev) {
 bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) {
     sync_snapshot_on_main();
     settle_wheels();
+    settle_touches();
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
     bool moved = false;
 
@@ -1660,7 +1794,17 @@ bool AsyncBrowserHost::tick_compositor(bool allow_idle_prerender, float dt_sec) 
         moved = true;
     }
 
-    if (_touches.empty() && std::hypot(_vel_x, _vel_y) >= 12.0f) {
+    const bool fling = _touches.empty() && _gesture == Gesture::Flows && std::hypot(_vel_x, _vel_y) >= 12.0f;
+    if (fling && _pan_in_container) {
+        const float friction = std::exp(-dt * 4.5f);
+        if (container_takes(_pan_x, _pan_y, _vel_x, _vel_y)) {
+            pan_by(_vel_x * dt, _vel_y * dt);
+            _vel_x *= friction;
+            _vel_y *= friction;
+        } else {
+            _vel_x = _vel_y = 0.0f;
+        }
+    } else if (fling) {
         const float z = std::max(0.1f, _zoom);
         const float layout_w = _active_snap ? _active_snap->layout_w : static_cast<float>(_w);
         const float content_w = _active_snap ? _active_snap->content_w : layout_w;
@@ -1756,7 +1900,7 @@ int AsyncBrowserHost::idle_wait_ms() const {
         std::fabs(_overscroll_y) >= 0.25f) {
         return 0;
     }
-    if (_scroll_sync_pending || !_wheels.empty()) return 16;
+    if (_scroll_sync_pending || !_wheels.empty() || !_waiting_touches.empty()) return 16;
     if (_local_loading) return 66;
     return 250;
 }

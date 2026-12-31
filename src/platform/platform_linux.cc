@@ -42,6 +42,7 @@ bool PlatformWindow::create(const std::string& title, int width, int height, boo
     _impl->w = width;
     _impl->h = height;
 #ifdef BRWSR_HAS_SDL2
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0"); // taps become clicks here, not twice
     if (SDL_Init(SDL_INIT_VIDEO) != 0) return false;
     uint32_t flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN;
     if (want_gl) {
