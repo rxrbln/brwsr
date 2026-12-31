@@ -766,6 +766,41 @@ void test_handlers_destroy_target() {
     CHECK(fired > 300);
 }
 
+std::shared_ptr<Image> painted_image(Browser& b) {
+    const auto dl = b.page_display_list_snapshot();
+    for (const auto& c : dl->cmds)
+        if (c.op == DrawOp::Image) return c.image;
+    return nullptr;
+}
+
+// A frame in a published display list never changes; later drawing shows in the next list.
+void test_canvas_frames() {
+    InputPage p("<canvas id=c width=40 height=30></canvas><script>var c = document.getElementById('c'), x = c.getContext('2d');"
+                "function fill(s) { x.fillStyle = s; x.fillRect(0, 0, 40, 30); } fill('#ff0000');</script>");
+    auto frame = [&] { p.b.update(); return painted_image(p.b); };
+    auto js = [&](const char* code) { return p.b.js_engine().eval(code); };
+    const auto red = frame();
+    CHECK(red && red->valid() && red->rgba[0] == 255);
+    if (!red) return;
+    const auto before = red->rgba;
+    const char* draws[] = {"fill('#0000ff')", "x.clearRect(0, 0, 40, 30)", "x.beginPath(); x.rect(0, 0, 40, 30); x.fill()",
+                           "x.putImageData(x.createImageData(40, 30), 0, 0)", "fill('#00ff00')", "x.drawImage(c, 5, 5)",
+                           "x.fillStyle = '#123456'; x.fillText('MMMM', 2, 20)", "c.width = 20", "fill('#ffffff')"};
+    auto last = red;
+    for (const char* d : draws) {
+        const auto kept = last->rgba;
+        js(d);
+        const auto now = frame();
+        CHECK(now && now != last);
+        CHECK(last->rgba == kept);
+        if (now) last = now;
+    }
+    CHECK(red->rgba == before);
+    CHECK(last->width == 20 && last->rgba[0] == 255 && last->rgba[1] == 255);
+    js("document.body.style.color = 'red'; x.getImageData(0, 0, 1, 1)");
+    CHECK(frame() == last);
+}
+
 // Boxes are laid out as deep as the stack allows. The page works on without the rest.
 void deep_layout(int levels, bool complete = false) {
     InputPage p("<div id=r></div><p id=after>after</p><script>var leaf = document.createElement('p'), e = leaf; leaf.textContent = 'x';"
@@ -1159,6 +1194,7 @@ void run_life_tests() {
     test_deep_script_tree();
     test_deep_live_list();
     test_deep_tree_in_browser();
+    test_canvas_frames();
     test_deep_layout();
     test_deep_frame_reads();
     test_deep_layout_on_engine_thread();

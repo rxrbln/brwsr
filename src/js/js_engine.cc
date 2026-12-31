@@ -19032,6 +19032,7 @@ void init_dom_bindings(DomBridge* b) {
             return fromPtr(TAG_STR, r->newString(c.to_data_url_png()));
         }
         if (mutated) {
+            n->media_image = c.image();
             br->doc->dirty_paint = true;
             if (created) br->doc->dirty_layout = true;
         }

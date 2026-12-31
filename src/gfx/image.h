@@ -66,6 +66,7 @@ struct Image {
     uint64_t gl_tex_version = 0;    // tracks GPU texture sync for glTexSubImage2D
     uint64_t gl_mip_version = 0;    // gl_tex_version + 1 for which the mip levels were built
     bool     svg_ratio_only = false; // true when decoded from SVG with viewBox only (no intrinsic width/height attrs)
+    bool     published = false;      // a display list holds it: a canvas must continue on a copy (page thread only)
     std::atomic<bool> has_deferred_svg{false}; // true while deferred_svg awaits materialization
     std::shared_ptr<const DeferredSvgSpec> deferred_svg; // guarded by pixels_mu when has_deferred_svg is set
 #ifndef BRWSR_KRNL

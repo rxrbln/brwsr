@@ -63,7 +63,7 @@ void Canvas2D::resize(int width, int height) {
         static_cast<int64_t>(w) * h > kMaxPixels) {
         w = h = 0;
     }
-    if (!_img) _img = std::make_shared<Image>();
+    if (!_img || _img->published) _img = std::make_shared<Image>();
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_img->pixels_mu);
@@ -87,6 +87,11 @@ void Canvas2D::mark_mutated() {
         _img->anim_version.fetch_add(1u, std::memory_order_release);
         _img->content_version.fetch_add(1u, std::memory_order_release);
     }
+}
+
+// The frame on screen stays complete while a script draws the next one.
+void Canvas2D::make_writable() {
+    if (_img && _img->published) _img = std::make_shared<Image>(*_img);
 }
 
 void Canvas2D::save() {
@@ -530,6 +535,7 @@ void Canvas2D::composite(const Shape& shape, const PixelRect& area, const PaintS
 
 void Canvas2D::paint(const Shape& shape, const PixelRect& bounds, const PaintSource& src) {
     if (!_img || src.kind == PaintSource::Kind::Nothing) return;
+    make_writable();
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_img->pixels_mu);
@@ -586,6 +592,7 @@ std::vector<Subpath> Canvas2D::outline(const std::vector<Subpath>& polys) const 
 
 void Canvas2D::clear_rect(float x, float y, float w, float h) {
     if (!_img || !all_finite({x, y, w, h}) || w == 0.0f || h == 0.0f) return;
+    make_writable();
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_img->pixels_mu);
@@ -990,6 +997,7 @@ void Canvas2D::get_image_data(int x, int y, int w, int h, std::vector<uint8_t>& 
 
 void Canvas2D::put_image_data(const uint8_t* rgba, int w, int h, int dx, int dy) {
     if (!_img || !rgba || w <= 0 || h <= 0) return;
+    make_writable();
     {
 #ifndef BRWSR_KRNL
         std::lock_guard<std::mutex> lk(_img->pixels_mu);

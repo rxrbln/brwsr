@@ -5796,16 +5796,11 @@ bool Browser::tick_media_players(float dt_sec) {
         if (!n) continue;
         media::VideoFrame vf;
         if (_media_session.capture_stream_video_frame(kv.second, vf) && vf.valid()) {
-            if (!n->media_image || n->media_image->width != static_cast<int>(vf.width) ||
-                n->media_image->height != static_cast<int>(vf.height)) {
-                auto img = std::make_shared<Image>();
-                img->width = static_cast<int>(vf.width);
-                img->height = static_cast<int>(vf.height);
-                img->rgba = std::move(vf.rgba);
-                n->media_image = std::move(img);
-            } else {
-                n->media_image->rgba = std::move(vf.rgba);
-            }
+            auto img = std::make_shared<Image>();
+            img->width = static_cast<int>(vf.width);
+            img->height = static_cast<int>(vf.height);
+            img->rgba = std::move(vf.rgba);
+            n->media_image = std::move(img);
             any_dirty = true;
         }
     }

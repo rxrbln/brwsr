@@ -174,6 +174,7 @@ private:
     };
 
     void mark_mutated();
+    void make_writable();
     PixelRect clip_box() const;
     Affine path_transform() const { return _path_xf.empty() ? _state.xf : _state.xf.mul(_path_xf.back()); }
     std::pair<float, float> last_point() const; // in pixels

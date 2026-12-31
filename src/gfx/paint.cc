@@ -972,6 +972,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         draw_img = box.node->media_image;
     }
     if (st.visible && draw_img && draw_img->has_content()) {
+        if (box.node && box.node->tag == "canvas" && draw_img == box.node->media_image) draw_img->published = true;
         DrawCmd cmd;
         cmd.op = DrawOp::Image;
         cmd.rect = cb;
