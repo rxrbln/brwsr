@@ -234,6 +234,15 @@ void test_document_members() {
     CHECK(p.expect("document.body.appendChild(d.createElement('i')).ownerDocument === document", "true"));
 }
 
+// Consent tools replace setAttribute() and write the attribute through its accessor from there
+void test_replaced_attribute_methods() {
+    Page p("<html><body><iframe id='f'></iframe><a id='a'></a><input id='i'></body></html>");
+    p.eval("var calls = 0; Element.prototype.setAttribute = function(k, v) { calls++; this[k] = v; }; Element.prototype.getAttribute = Element.prototype.hasAttribute = () => { throw 'called'; };");
+    CHECK(p.expect("const f = document.getElementById('f'), a = document.getElementById('a'), i = document.getElementById('i');"
+                   "f.srcdoc = '<p>'; a.title = 't'; a.target = '_top'; i.placeholder = 'x'; [f.srcdoc, a.title, a.target, i.placeholder, calls].join()", "<p>,t,_top,x,0"));
+    CHECK(p.expect("a.setAttribute('rel', 'next'); a.rel + calls", "next1"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -246,4 +255,5 @@ void run_web_api_tests() {
     test_fetch_body();
     test_style_names();
     test_document_members();
+    test_replaced_attribute_methods();
 }

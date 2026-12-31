@@ -4864,14 +4864,14 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLScriptElement extends HTMLElement {
     get text() { return this.textContent || ''; }
     set text(v) { this.textContent = (v === null || v === undefined) ? '' : String(v); }
-    get noModule() { return this.hasAttribute('nomodule'); }
-    set noModule(v) { if (v) this.setAttribute('nomodule', ''); else this.removeAttribute('nomodule'); }
-    get crossOrigin() { return this.getAttribute('crossorigin'); }
-    set crossOrigin(v) { if (v === null || v === undefined) this.removeAttribute('crossorigin'); else this.setAttribute('crossorigin', String(v)); }
-    get integrity() { return this.getAttribute('integrity') || ''; }
-    set integrity(v) { this.setAttribute('integrity', String(v || '')); }
-    get referrerPolicy() { return this.getAttribute('referrerpolicy') || ''; }
-    set referrerPolicy(v) { this.setAttribute('referrerpolicy', String(v || '')); }
+    get noModule() { return _hasAttribute(this, 'nomodule'); }
+    set noModule(v) { if (v) _setAttribute(this, 'nomodule', ''); else _removeAttribute(this, 'nomodule'); }
+    get crossOrigin() { return _getAttribute(this, 'crossorigin'); }
+    set crossOrigin(v) { if (v === null || v === undefined) _removeAttribute(this, 'crossorigin'); else _setAttribute(this, 'crossorigin', String(v)); }
+    get integrity() { return _getAttribute(this, 'integrity') || ''; }
+    set integrity(v) { _setAttribute(this, 'integrity', String(v || '')); }
+    get referrerPolicy() { return _getAttribute(this, 'referrerpolicy') || ''; }
+    set referrerPolicy(v) { _setAttribute(this, 'referrerpolicy', String(v || '')); }
   }
   HTMLScriptElement.supports = function(type) {
     const t = String(type || '').toLowerCase();
@@ -4902,15 +4902,15 @@ constexpr const char* kWebApiPrelude = R"JS(
     set hash(v) { const u = this._urlObj(); if (u) { u.hash = String(v); this.href = u.href; } }
     get username() { const u = this._urlObj(); return u ? (u.username || '') : ''; }
     get password() { const u = this._urlObj(); return u ? (u.password || '') : ''; }
-    get download() { return this.getAttribute('download') || ''; }
-    set download(v) { this.setAttribute('download', String(v || '')); }
-    get ping() { return this.getAttribute('ping') || ''; }
-    set ping(v) { this.setAttribute('ping', String(v || '')); }
+    get download() { return _getAttribute(this, 'download') || ''; }
+    set download(v) { _setAttribute(this, 'download', String(v || '')); }
+    get ping() { return _getAttribute(this, 'ping') || ''; }
+    set ping(v) { _setAttribute(this, 'ping', String(v || '')); }
     toString() { return this.href || ''; }
   }
   class HTMLBaseElement extends HTMLElement {
-    get target() { return this.getAttribute('target') || ''; }
-    set target(v) { this.setAttribute('target', String(v || '')); }
+    get target() { return _getAttribute(this, 'target') || ''; }
+    set target(v) { _setAttribute(this, 'target', String(v || '')); }
   }
   class ValidityState {
     constructor(el) { this._el = el || null; }
@@ -4965,11 +4965,11 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (v instanceof G.FileList) this._files = v;
     }
     get formAction() {
-      const a = this.getAttribute('formaction');
+      const a = _getAttribute(this, 'formaction');
       if (!a) return (G.location && G.location.href) || '';
       try { return new G.URL(a, (G.document && G.document.baseURI) || G.location.href).href; } catch (_) { return a; }
     }
-    set formAction(v) { this.setAttribute('formaction', String(v || '')); }
+    set formAction(v) { _setAttribute(this, 'formaction', String(v || '')); }
     get validity() {
       if (!this._validity) this._validity = new ValidityState(this);
       return this._validity;
@@ -4981,7 +4981,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     get popoverTargetAction() { return _getPopoverTargetAction(this); }
     set popoverTargetAction(v) { _setPopoverTargetAction(this, v); }
     get list() {
-      const id = this.getAttribute('list');
+      const id = _getAttribute(this, 'list');
       if (!id || !G.document) return null;
       const el = G.document.getElementById(id);
       return (el && el.localName === 'datalist') ? el : null;
@@ -4989,11 +4989,11 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   class HTMLButtonElement extends HTMLElement {
     get formAction() {
-      const a = this.getAttribute('formaction');
+      const a = _getAttribute(this, 'formaction');
       if (!a) return (G.location && G.location.href) || '';
       try { return new G.URL(a, (G.document && G.document.baseURI) || G.location.href).href; } catch (_) { return a; }
     }
-    set formAction(v) { this.setAttribute('formaction', String(v || '')); }
+    set formAction(v) { _setAttribute(this, 'formaction', String(v || '')); }
     get validity() {
       if (!this._validity) this._validity = new ValidityState(this);
       return this._validity;
@@ -5040,12 +5040,12 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
   }
   class HTMLDialogElement extends HTMLElement {
-    get open() { return this.hasAttribute('open'); }
+    get open() { return _hasAttribute(this, 'open'); }
     set open(v) {
       if (v) {
-        this.setAttribute('open', '');
+        _setAttribute(this, 'open', '');
       } else {
-        this.removeAttribute('open');
+        _removeAttribute(this, 'open');
         if (this._isModal) {
           this._isModal = false;
           const idx = _modalDialogs.indexOf(this);
@@ -5058,18 +5058,18 @@ constexpr const char* kWebApiPrelude = R"JS(
     get returnValue() { return this._returnValue !== undefined ? this._returnValue : ''; }
     set returnValue(v) { this._returnValue = String(v); }
     show() {
-      if (this.hasAttribute('open')) return;
+      if (_hasAttribute(this, 'open')) return;
       this._isModal = false;
-      this.setAttribute('open', '');
+      _setAttribute(this, 'open', '');
     }
     showModal() {
-      if (this.hasAttribute('open')) {
+      if (_hasAttribute(this, 'open')) {
         throw new G.DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element already has an 'open' attribute, and therefore cannot be opened modally.", 'InvalidStateError');
       }
       if (!this.isConnected) {
         throw new G.DOMException("Failed to execute 'showModal' on 'HTMLDialogElement': The element is not in a Document.", 'InvalidStateError');
       }
-      this.setAttribute('open', '');
+      _setAttribute(this, 'open', '');
       this._isModal = true;
       const idx = _modalDialogs.indexOf(this);
       if (idx >= 0) _modalDialogs.splice(idx, 1);
@@ -5081,9 +5081,9 @@ constexpr const char* kWebApiPrelude = R"JS(
       else if (typeof this.focus === 'function') this.focus();
     }
     close(returnValue) {
-      if (!this.hasAttribute('open')) return;
+      if (!_hasAttribute(this, 'open')) return;
       if (returnValue !== undefined) this._returnValue = String(returnValue);
-      this.removeAttribute('open');
+      _removeAttribute(this, 'open');
       if (this._isModal) {
         this._isModal = false;
         const idx = _modalDialogs.indexOf(this);
@@ -5094,7 +5094,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.dispatchEvent(new G.Event('close', { bubbles: false, cancelable: false }));
     }
     requestClose(returnValue) {
-      if (!this.hasAttribute('open')) return;
+      if (!_hasAttribute(this, 'open')) return;
       const ev = new G.Event('cancel', { bubbles: false, cancelable: true });
       this.dispatchEvent(ev);
       if (!ev.defaultPrevented) this.close(returnValue);
@@ -5102,13 +5102,13 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   class HTMLImageElement extends HTMLElement {
     get src() {
-      const raw = this.getAttribute('src');
+      const raw = _getAttribute(this, 'src');
       if (!raw) return '';
       try { return new G.URL(raw, (G.document && G.document.baseURI) || G.location.href).href; } catch (_) { return raw; }
     }
     set src(v) {
       const s = (v === null || v === undefined) ? '' : String(v);
-      this.setAttribute('src', s);
+      _setAttribute(this, 'src', s);
       const gen = (this.__brwsr_img_gen = (this.__brwsr_img_gen || 0) + 1);
       if (!s) {
         this.__brwsr_img_complete = false;
@@ -5145,7 +5145,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     get complete() {
       if (this.__brwsr_img_complete) return true;
       if (typeof _H.__brwsr_img_dims === 'function' && _H.__brwsr_img_dims(this)) return true;
-      return !this.hasAttribute('src') || this.getAttribute('src') === '';
+      return !_hasAttribute(this, 'src') || _getAttribute(this, 'src') === '';
     }
     get naturalWidth() {
       if (this.__brwsr_img_w) return this.__brwsr_img_w;
@@ -5164,26 +5164,26 @@ constexpr const char* kWebApiPrelude = R"JS(
       return 0;
     }
     get width() {
-      const a = this.getAttribute('width');
+      const a = _getAttribute(this, 'width');
       if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
       return this.naturalWidth;
     }
-    set width(v) { this.setAttribute('width', String(Math.max(0, v | 0))); }
+    set width(v) { _setAttribute(this, 'width', String(Math.max(0, v | 0))); }
     get height() {
-      const a = this.getAttribute('height');
+      const a = _getAttribute(this, 'height');
       if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
       return this.naturalHeight;
     }
-    set height(v) { this.setAttribute('height', String(Math.max(0, v | 0))); }
+    set height(v) { _setAttribute(this, 'height', String(Math.max(0, v | 0))); }
     get currentSrc() { return this.src; }
-    get srcset() { return this.getAttribute('srcset') || ''; }
-    set srcset(v) { this.setAttribute('srcset', String(v || '')); }
-    get sizes() { return this.getAttribute('sizes') || ''; }
-    set sizes(v) { this.setAttribute('sizes', String(v || '')); }
-    get crossOrigin() { return this.getAttribute('crossorigin'); }
-    set crossOrigin(v) { if (v === null || v === undefined) this.removeAttribute('crossorigin'); else this.setAttribute('crossorigin', String(v)); }
-    get decoding() { return this.getAttribute('decoding') || 'auto'; }
-    set decoding(v) { this.setAttribute('decoding', String(v || 'auto')); }
+    get srcset() { return _getAttribute(this, 'srcset') || ''; }
+    set srcset(v) { _setAttribute(this, 'srcset', String(v || '')); }
+    get sizes() { return _getAttribute(this, 'sizes') || ''; }
+    set sizes(v) { _setAttribute(this, 'sizes', String(v || '')); }
+    get crossOrigin() { return _getAttribute(this, 'crossorigin'); }
+    set crossOrigin(v) { if (v === null || v === undefined) _removeAttribute(this, 'crossorigin'); else _setAttribute(this, 'crossorigin', String(v)); }
+    get decoding() { return _getAttribute(this, 'decoding') || 'auto'; }
+    set decoding(v) { _setAttribute(this, 'decoding', String(v || 'auto')); }
     decode() { return Promise.resolve(); }
   }
   class HTMLFormElement extends HTMLElement {
@@ -5199,14 +5199,14 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     get length() { return this.elements.length; }
     submit() {
-      if (String(this.getAttribute('method') || '').toLowerCase() === 'dialog') {
+      if (String(_getAttribute(this, 'method') || '').toLowerCase() === 'dialog') {
         const dlg = this.closest ? this.closest('dialog[open]') : null;
         if (dlg && typeof dlg.close === 'function') { dlg.close(); return; }
       }
       if (typeof _H.__brwsr_submit === 'function') _H.__brwsr_submit(this, null, false);
     }
     requestSubmit(submitter) {
-      if (String(this.getAttribute('method') || '').toLowerCase() === 'dialog') {
+      if (String(_getAttribute(this, 'method') || '').toLowerCase() === 'dialog') {
         const dlg = this.closest ? this.closest('dialog[open]') : null;
         if (dlg && typeof dlg.close === 'function') {
           const rv = (submitter && submitter.value !== undefined) ? submitter.value : undefined;
@@ -5220,28 +5220,28 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   class HTMLTemplateElement extends HTMLElement {}
   class HTMLStyleElement extends HTMLElement {
-    get media() { return this.getAttribute('media') || ''; }
-    set media(v) { this.setAttribute('media', String(v == null ? '' : v)); }
+    get media() { return _getAttribute(this, 'media') || ''; }
+    set media(v) { _setAttribute(this, 'media', String(v == null ? '' : v)); }
   }
   class HTMLLinkElement extends HTMLElement {
-    get media() { return this.getAttribute('media') || ''; }
-    set media(v) { this.setAttribute('media', String(v == null ? '' : v)); }
+    get media() { return _getAttribute(this, 'media') || ''; }
+    set media(v) { _setAttribute(this, 'media', String(v == null ? '' : v)); }
   }
   class HTMLSourceElement extends HTMLElement {
-    get media() { return this.getAttribute('media') || ''; }
-    set media(v) { this.setAttribute('media', String(v == null ? '' : v)); }
-    get srcset() { return this.getAttribute('srcset') || ''; }
-    set srcset(v) { this.setAttribute('srcset', String(v == null ? '' : v)); }
-    get sizes() { return this.getAttribute('sizes') || ''; }
-    set sizes(v) { this.setAttribute('sizes', String(v == null ? '' : v)); }
+    get media() { return _getAttribute(this, 'media') || ''; }
+    set media(v) { _setAttribute(this, 'media', String(v == null ? '' : v)); }
+    get srcset() { return _getAttribute(this, 'srcset') || ''; }
+    set srcset(v) { _setAttribute(this, 'srcset', String(v == null ? '' : v)); }
+    get sizes() { return _getAttribute(this, 'sizes') || ''; }
+    set sizes(v) { _setAttribute(this, 'sizes', String(v == null ? '' : v)); }
   }
   class HTMLIFrameElement extends HTMLElement {
-    get srcdoc() { return this.getAttribute('srcdoc') || ''; }
-    set srcdoc(v) { this.setAttribute('srcdoc', String(v || '')); }
-    get credentialless() { return this.hasAttribute('credentialless'); }
-    set credentialless(v) { if (v) this.setAttribute('credentialless', ''); else this.removeAttribute('credentialless'); }
-    get allow() { return this.getAttribute('allow') || ''; }
-    set allow(v) { this.setAttribute('allow', String(v || '')); }
+    get srcdoc() { return _getAttribute(this, 'srcdoc') || ''; }
+    set srcdoc(v) { _setAttribute(this, 'srcdoc', String(v || '')); }
+    get credentialless() { return _hasAttribute(this, 'credentialless'); }
+    set credentialless(v) { if (v) _setAttribute(this, 'credentialless', ''); else _removeAttribute(this, 'credentialless'); }
+    get allow() { return _getAttribute(this, 'allow') || ''; }
+    set allow(v) { _setAttribute(this, 'allow', String(v || '')); }
     get contentDocument() {
       const d = (typeof _H.__brwsr_iframe_doc === 'function') ? _H.__brwsr_iframe_doc(this) : null;
       if (d && !d.defaultView) _H.__brwsr_iframe_window(this); // completes a new blank document
@@ -5277,10 +5277,10 @@ constexpr const char* kWebApiPrelude = R"JS(
     get selectedOptions() { return this.options.filter(o => o.selected); }
   }
   class HTMLOptionElement extends HTMLElement {
-    get selected() { return this.hasAttribute('selected'); }
-    set selected(v) { if (v) this.setAttribute('selected', ''); else this.removeAttribute('selected'); }
-    get defaultSelected() { return this.hasAttribute('selected'); }
-    set defaultSelected(v) { if (v) this.setAttribute('selected', ''); else this.removeAttribute('selected'); }
+    get selected() { return _hasAttribute(this, 'selected'); }
+    set selected(v) { if (v) _setAttribute(this, 'selected', ''); else _removeAttribute(this, 'selected'); }
+    get defaultSelected() { return _hasAttribute(this, 'selected'); }
+    set defaultSelected(v) { if (v) _setAttribute(this, 'selected', ''); else _removeAttribute(this, 'selected'); }
     get text() { return this.textContent || ''; }
     set text(v) { this.textContent = String(v); }
   }
@@ -5308,10 +5308,10 @@ constexpr const char* kWebApiPrelude = R"JS(
     canPlayType(mime) {
       return typeof _H.__brwsr_can_play_type === 'function' ? _H.__brwsr_can_play_type(String(mime ?? '')) : '';
     }
-    get src() { return this.getAttribute('src') || ''; }
+    get src() { return _getAttribute(this, 'src') || ''; }
     set src(v) {
       const s = String(v || '');
-      this.setAttribute('src', s);
+      _setAttribute(this, 'src', s);
       let ms = null;
       if (_H.__brwsr_media_sources && _H.__brwsr_media_sources.has(s)) {
         ms = _H.__brwsr_media_sources.get(s);
@@ -5341,24 +5341,24 @@ constexpr const char* kWebApiPrelude = R"JS(
     get seeking() { return false; }
     get muted() { return this._mop('getMuted') === '1'; }
     set muted(v) { this._mop('setMuted', v ? '1' : '0'); this.dispatchEvent(new G.Event('volumechange')); }
-    get defaultMuted() { return this.hasAttribute('muted'); }
-    set defaultMuted(v) { if (v) this.setAttribute('muted', ''); else this.removeAttribute('muted'); }
+    get defaultMuted() { return _hasAttribute(this, 'muted'); }
+    set defaultMuted(v) { if (v) _setAttribute(this, 'muted', ''); else _removeAttribute(this, 'muted'); }
     get volume() { const v = parseFloat(this._mop('getVolume')); return isFinite(v) ? v : 1; }
     set volume(v) { this._mop('setVolume', Math.max(0, Math.min(1, +v))); this.dispatchEvent(new G.Event('volumechange')); }
     get playbackRate() { const v = parseFloat(this._mop('getPlaybackRate')); return isFinite(v) ? v : 1; }
     set playbackRate(v) { this._mop('setPlaybackRate', +v || 1); }
     get defaultPlaybackRate() { return this._defPlaybackRate !== undefined ? this._defPlaybackRate : 1; }
     set defaultPlaybackRate(v) { this._defPlaybackRate = +v || 1; }
-    get preload() { return this.getAttribute('preload') || 'auto'; }
-    set preload(v) { this.setAttribute('preload', String(v || '')); }
-    get crossOrigin() { return this.getAttribute('crossorigin'); }
-    set crossOrigin(v) { if (v === null || v === undefined) this.removeAttribute('crossorigin'); else this.setAttribute('crossorigin', String(v)); }
-    get loop() { return this.hasAttribute('loop'); }
-    set loop(v) { if (v) this.setAttribute('loop', ''); else this.removeAttribute('loop'); this._mop('setLoop', v ? '1' : '0'); }
-    get autoplay() { return this.hasAttribute('autoplay'); }
-    set autoplay(v) { if (v) this.setAttribute('autoplay', ''); else this.removeAttribute('autoplay'); }
-    get controls() { return this.hasAttribute('controls'); }
-    set controls(v) { if (v) this.setAttribute('controls', ''); else this.removeAttribute('controls'); }
+    get preload() { return _getAttribute(this, 'preload') || 'auto'; }
+    set preload(v) { _setAttribute(this, 'preload', String(v || '')); }
+    get crossOrigin() { return _getAttribute(this, 'crossorigin'); }
+    set crossOrigin(v) { if (v === null || v === undefined) _removeAttribute(this, 'crossorigin'); else _setAttribute(this, 'crossorigin', String(v)); }
+    get loop() { return _hasAttribute(this, 'loop'); }
+    set loop(v) { if (v) _setAttribute(this, 'loop', ''); else _removeAttribute(this, 'loop'); this._mop('setLoop', v ? '1' : '0'); }
+    get autoplay() { return _hasAttribute(this, 'autoplay'); }
+    set autoplay(v) { if (v) _setAttribute(this, 'autoplay', ''); else _removeAttribute(this, 'autoplay'); }
+    get controls() { return _hasAttribute(this, 'controls'); }
+    set controls(v) { if (v) _setAttribute(this, 'controls', ''); else _removeAttribute(this, 'controls'); }
     get readyState() { return parseInt(this._mop('getReadyState'), 10) || 0; }
     get networkState() { return parseInt(this._mop('getNetworkState'), 10) || 0; }
     get error() { return null; }
@@ -5442,10 +5442,10 @@ constexpr const char* kWebApiPrelude = R"JS(
   class HTMLVideoElement extends HTMLMediaElement {
     get videoWidth() { return parseInt(this._mop('getVideoWidth'), 10) || 0; }
     get videoHeight() { return parseInt(this._mop('getVideoHeight'), 10) || 0; }
-    get playsInline() { return this.hasAttribute('playsinline'); }
-    set playsInline(v) { if (v) this.setAttribute('playsinline', ''); else this.removeAttribute('playsinline'); }
-    get disablePictureInPicture() { return this.hasAttribute('disablepictureinpicture'); }
-    set disablePictureInPicture(v) { if (v) this.setAttribute('disablepictureinpicture', ''); else this.removeAttribute('disablepictureinpicture'); }
+    get playsInline() { return _hasAttribute(this, 'playsinline'); }
+    set playsInline(v) { if (v) _setAttribute(this, 'playsinline', ''); else _removeAttribute(this, 'playsinline'); }
+    get disablePictureInPicture() { return _hasAttribute(this, 'disablepictureinpicture'); }
+    set disablePictureInPicture(v) { if (v) _setAttribute(this, 'disablepictureinpicture', ''); else _removeAttribute(this, 'disablepictureinpicture'); }
     requestPictureInPicture() {
       if (this.disablePictureInPicture) {
         return Promise.reject(new G.DOMException('Picture-in-Picture is disabled for this video element.', 'InvalidStateError'));
@@ -5504,10 +5504,10 @@ constexpr const char* kWebApiPrelude = R"JS(
       return anim;
     }
     set className(v) {
-      this.setAttribute('class', String(v === null || v === undefined ? '' : v));
+      _setAttribute(this, 'class', String(v === null || v === undefined ? '' : v));
     }
     getBBox() {
-      const f = (k) => { const v = parseFloat(this.getAttribute(k)); return isFinite(v) ? v : 0; };
+      const f = (k) => { const v = parseFloat(_getAttribute(this, k)); return isFinite(v) ? v : 0; };
       if (this.localName === 'circle') {
         const cx = f('cx'), cy = f('cy'), r = f('r');
         return { x: cx - r, y: cy - r, width: r * 2, height: r * 2 };
@@ -5516,7 +5516,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         const cx = f('cx'), cy = f('cy'), rx = f('rx'), ry = f('ry');
         return { x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2 };
       }
-      const vb = this.getAttribute('viewBox');
+      const vb = _getAttribute(this, 'viewBox');
       if (vb) {
         const p = vb.trim().split(/[\s,]+/).map(Number);
         if (p.length >= 4 && p.every(isFinite)) return { x: p[0], y: p[1], width: p[2], height: p[3] };
@@ -5580,6 +5580,11 @@ constexpr const char* kWebApiPrelude = R"JS(
   class XMLDocument extends Document {}
   class Window extends G.EventTarget {}
   _H.__brwsr_active_iframe_own = null;
+  // Accessors of elements work without the public methods, which pages replace
+  function _getAttribute(el, name) { return _H.__brwsr_raw_get_attribute.call(el, name); }
+  function _setAttribute(el, name, value) { _H.__brwsr_raw_set_attribute.call(el, name, value); }
+  function _removeAttribute(el, name) { _H.__brwsr_raw_remove_attribute.call(el, name); }
+  function _hasAttribute(el, name) { return _H.__brwsr_raw_has_attribute.call(el, name); }
   const _setDocument = _H.__brwsr_set_document;
   const _bindContext = _H.__brwsr_bind_context;
   // Console Standard 1.1.10: a table where the data has rows, else a plain log
@@ -6101,17 +6106,17 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.setAttributeNS = function(_ns, name, value) {
     const k = String(name || '');
     const ci = k.indexOf(':');
-    this.setAttribute(ci >= 0 ? k.slice(ci + 1) : k, value !== undefined ? String(value) : '');
+    _setAttribute(this, ci >= 0 ? k.slice(ci + 1) : k, value !== undefined ? String(value) : '');
   };
   Element.prototype.getAttributeNS = function(_ns, localName) {
     const k = String(localName || '');
-    return this.getAttribute(k);
+    return _getAttribute(this, k);
   };
   Element.prototype.removeAttributeNS = function(_ns, localName) {
-    this.removeAttribute(String(localName || ''));
+    _removeAttribute(this, String(localName || ''));
   };
   Element.prototype.hasAttributeNS = function(_ns, localName) {
-    return this.hasAttribute(String(localName || ''));
+    return _hasAttribute(this, String(localName || ''));
   };
   function _makeAttrNode(el, name) {
     const k = String(name || '');
@@ -6125,7 +6130,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   Element.prototype.getAttributeNode = function(name) {
     const k = String(name || '');
-    if (!this.hasAttribute(k)) return null;
+    if (!_hasAttribute(this, k)) return null;
     return _makeAttrNode(this, k);
   };
   Element.prototype.getAttributeNodeNS = function(_ns, localName) {
@@ -6134,18 +6139,18 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.setAttributeNode = function(attr) {
     if (!attr || typeof attr !== 'object' || !attr.name) return null;
     const old = this.getAttributeNode(attr.name);
-    this.setAttribute(attr.name, attr.value !== undefined ? String(attr.value) : '');
+    _setAttribute(this, attr.name, attr.value !== undefined ? String(attr.value) : '');
     return old;
   };
   Element.prototype.setAttributeNodeNS = function(attr) {
     return this.setAttributeNode(attr);
   };
   Element.prototype.removeAttributeNode = function(attr) {
-    if (!attr || typeof attr !== 'object' || !attr.name || !this.hasAttribute(attr.name)) {
+    if (!attr || typeof attr !== 'object' || !attr.name || !_hasAttribute(this, attr.name)) {
       throw new G.DOMException('The node to be removed is not an attribute of this element.', 'NotFoundError');
     }
-    const oldVal = this.getAttribute(attr.name);
-    this.removeAttribute(attr.name);
+    const oldVal = _getAttribute(this, attr.name);
+    _removeAttribute(this, attr.name);
     if (typeof attr.__brwsr_detach === 'function') attr.__brwsr_detach(oldVal);
     return attr;
   };
@@ -6342,8 +6347,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.assignedNodes = function(opts) { return _slotAssignedNodes(this, opts); };
   Element.prototype.assignedElements = function(opts) { return _slotAssignedElements(this, opts); };
   Object.defineProperty(Element.prototype, 'slot', {
-    get() { return this.getAttribute('slot') || ''; },
-    set(v) { this.setAttribute('slot', String(v)); },
+    get() { return _getAttribute(this, 'slot') || ''; },
+    set(v) { _setAttribute(this, 'slot', String(v)); },
     configurable: true
   });
   function _findAssignedSlot(node) {
@@ -6366,8 +6371,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     configurable: true
   });
   class HTMLSlotElement extends HTMLElement {
-    get name() { return this.getAttribute('name') || ''; }
-    set name(v) { this.setAttribute('name', String(v)); }
+    get name() { return _getAttribute(this, 'name') || ''; }
+    set name(v) { _setAttribute(this, 'name', String(v)); }
     assignedNodes(opts) { return _slotAssignedNodes(this, opts); }
     assignedElements(opts) { return _slotAssignedElements(this, opts); }
   }
@@ -6705,8 +6710,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     if (this.localName !== 'canvas') throw new G.DOMException('Not a canvas', 'InvalidStateError');
     if (this.__brwsr_transferred) throw new G.DOMException('Already transferred', 'InvalidStateError');
     this.__brwsr_transferred = true;
-    const w = parseInt(this.getAttribute('width') || '300', 10) || 300;
-    const h = parseInt(this.getAttribute('height') || '150', 10) || 150;
+    const w = parseInt(_getAttribute(this, 'width') || '300', 10) || 300;
+    const h = parseInt(_getAttribute(this, 'height') || '150', 10) || 150;
     const oc = Object.create(G.OffscreenCanvas.prototype);
     oc.__brwsr_node = this;
     oc._w = w;
@@ -6807,26 +6812,26 @@ constexpr const char* kWebApiPrelude = R"JS(
   };
   Object.defineProperty(HTMLElement.prototype, 'width', {
     get() {
-      const a = this.getAttribute('width');
+      const a = _getAttribute(this, 'width');
       if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
       if (this.localName === 'img') return this.naturalWidth || 0;
       return this.localName === 'canvas' ? 300 : 0;
     },
     set(v) {
-      this.setAttribute('width', String(Math.max(0, v | 0)));
+      _setAttribute(this, 'width', String(Math.max(0, v | 0)));
       if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset(); // also for the same size
     },
     configurable: true
   });
   Object.defineProperty(HTMLElement.prototype, 'height', {
     get() {
-      const a = this.getAttribute('height');
+      const a = _getAttribute(this, 'height');
       if (a !== null && a !== '') { const n = Number(a); return isFinite(n) && n >= 0 ? (n | 0) : 0; }
       if (this.localName === 'img') return this.naturalHeight || 0;
       return this.localName === 'canvas' ? 150 : 0;
     },
     set(v) {
-      this.setAttribute('height', String(Math.max(0, v | 0)));
+      _setAttribute(this, 'height', String(Math.max(0, v | 0)));
       if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset(); // also for the same size
     },
     configurable: true
@@ -6863,17 +6868,17 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   Object.defineProperty(HTMLElement.prototype, 'popover', {
     get() {
-      if (!this.hasAttribute('popover')) return null;
-      const v = String(this.getAttribute('popover') || '').toLowerCase();
+      if (!_hasAttribute(this, 'popover')) return null;
+      const v = String(_getAttribute(this, 'popover') || '').toLowerCase();
       if (v === '' || v === 'auto') return 'auto';
       return 'manual';
     },
     set(v) {
       if (v === null) {
         if (this.__brwsr_popover_open) this.hidePopover();
-        this.removeAttribute('popover');
+        _removeAttribute(this, 'popover');
       } else {
-        this.setAttribute('popover', String(v));
+        _setAttribute(this, 'popover', String(v));
       }
     },
     configurable: true
@@ -6985,8 +6990,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   // --- contentEditable, isContentEditable & draggable (HTML §6.6, §6.11) ---
   Object.defineProperty(HTMLElement.prototype, 'contentEditable', {
     get() {
-      if (!this.hasAttribute('contenteditable')) return 'inherit';
-      const v = String(this.getAttribute('contenteditable') || '').toLowerCase();
+      if (!_hasAttribute(this, 'contenteditable')) return 'inherit';
+      const v = String(_getAttribute(this, 'contenteditable') || '').toLowerCase();
       if (v === '' || v === 'true') return 'true';
       if (v === 'false') return 'false';
       if (v === 'plaintext-only') return 'plaintext-only';
@@ -6994,10 +6999,10 @@ constexpr const char* kWebApiPrelude = R"JS(
     },
     set(v) {
       const s = String(v).toLowerCase();
-      if (s === '' || s === 'true') this.setAttribute('contenteditable', 'true');
-      else if (s === 'false') this.setAttribute('contenteditable', 'false');
-      else if (s === 'plaintext-only') this.setAttribute('contenteditable', 'plaintext-only');
-      else if (s === 'inherit') this.removeAttribute('contenteditable');
+      if (s === '' || s === 'true') _setAttribute(this, 'contenteditable', 'true');
+      else if (s === 'false') _setAttribute(this, 'contenteditable', 'false');
+      else if (s === 'plaintext-only') _setAttribute(this, 'contenteditable', 'plaintext-only');
+      else if (s === 'inherit') _removeAttribute(this, 'contenteditable');
       else throw new G.DOMException("The value provided ('" + v + "') is not one of 'true', 'false', 'plaintext-only', or 'inherit'.", 'SyntaxError');
     },
     configurable: true
@@ -7016,14 +7021,14 @@ constexpr const char* kWebApiPrelude = R"JS(
   });
   Object.defineProperty(HTMLElement.prototype, 'draggable', {
     get() {
-      if (this.hasAttribute('draggable')) {
-        const v = String(this.getAttribute('draggable') || '').toLowerCase();
+      if (_hasAttribute(this, 'draggable')) {
+        const v = String(_getAttribute(this, 'draggable') || '').toLowerCase();
         if (v === 'true') return true;
         if (v === 'false') return false;
       }
-      return (this.localName === 'img') || (this.localName === 'a' && this.hasAttribute('href'));
+      return (this.localName === 'img') || (this.localName === 'a' && _hasAttribute(this, 'href'));
     },
-    set(v) { this.setAttribute('draggable', v ? 'true' : 'false'); },
+    set(v) { _setAttribute(this, 'draggable', v ? 'true' : 'false'); },
     configurable: true
   });
 
@@ -7213,10 +7218,10 @@ constexpr const char* kWebApiPrelude = R"JS(
     };
     const put = (el, attr, v) => { el.setAttribute(attr, String(v)); };
     const kinds = {
-      s: (a) => [function() { return this.getAttribute(a) || ''; }, function(v) { put(this, a, v); }],
-      n: (a) => [function() { return this.getAttribute(a); }, function(v) { if (v === null || v === undefined) this.removeAttribute(a); else put(this, a, v); }],
-      b: (a) => [function() { return this.hasAttribute(a); }, function(v) { if (v) this.setAttribute(a, ''); else this.removeAttribute(a); }],
-      u: (a, def) => [function() { const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(this.getAttribute(a) || ''); return m && +m[1] <= 2147483647 && (+m[1] || def <= 0) ? +m[1] : def; },
+      s: (a) => [function() { return _getAttribute(this, a) || ''; }, function(v) { put(this, a, v); }],
+      n: (a) => [function() { return _getAttribute(this, a); }, function(v) { if (v === null || v === undefined) _removeAttribute(this, a); else put(this, a, v); }],
+      b: (a) => [function() { return _hasAttribute(this, a); }, function(v) { if (v) _setAttribute(this, a, ''); else _removeAttribute(this, a); }],
+      u: (a, def) => [function() { const m = /^[\t\n\f\r ]*\+?(\d+)/.exec(_getAttribute(this, a) || ''); return m && +m[1] <= 2147483647 && (+m[1] || def <= 0) ? +m[1] : def; },
         function(v) { v = Math.trunc(+v) || 0; if (v < 0 && def < 0) throw new G.DOMException('The value provided (' + v + ') is negative.', 'IndexSizeError'); put(this, a, v < 0 || v > 2147483647 ? Math.max(def, 0) : v); }],
       t: (a) => [function() { return tokens(this, a); }, function(v) { put(this, a, v); }],
     };
@@ -7264,7 +7269,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     reflect('TextArea', 's', 'wrap');
     accessor(HTMLAnchorElement.prototype, 'text', function() { return this.textContent; }, function(v) { this.textContent = v; });
     for (const c of ['Image', 'IFrame'])
-      accessor(G['HTML' + c + 'Element'].prototype, 'loading', function() { return String(this.getAttribute('loading')).toLowerCase() === 'lazy' ? 'lazy' : 'eager'; }, function(v) { put(this, 'loading', v); });
+      accessor(G['HTML' + c + 'Element'].prototype, 'loading', function() { return String(_getAttribute(this, 'loading')).toLowerCase() === 'lazy' ? 'lazy' : 'eager'; }, function(v) { put(this, 'loading', v); });
     for (const n of ['x', 'y'])
       accessor(HTMLImageElement.prototype, n, function() { const r = this.getBoundingClientRect(); return Math.round(n === 'x' ? r.left + (G.scrollX || 0) : r.top + (G.scrollY || 0)); }, undefined);
     const spell = (el) => { for (let e = el; e; e = e.parentElement) { const v = e.getAttribute('spellcheck'); if (v !== null) return v.toLowerCase() !== 'false'; } return true; };
@@ -7282,7 +7287,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     const labelable = 'button,input:not([type=hidden]),meter,output,progress,select,textarea';
     for (const c of ['Input', 'Button', 'Select', 'TextArea', 'Output', 'Progress', 'Meter']) accessor(G['HTML' + c + 'Element'].prototype, 'labels', labels, undefined);
     accessor(G.HTMLLabelElement.prototype, 'control', function() {
-      const id = this.getAttribute('for');
+      const id = _getAttribute(this, 'for');
       if (id === null) return this.querySelector(labelable);
       const root = this.getRootNode(), el = root.getElementById ? root.getElementById(id) : null;
       return el && el.matches(labelable) ? el : null;
@@ -7361,7 +7366,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     method(HTMLFormElement.prototype, 'checkValidity', valid);
     method(HTMLFormElement.prototype, 'reportValidity', valid);
     for (const n of ['enctype', 'encoding'])
-      accessor(HTMLFormElement.prototype, n, function() { const v = String(this.getAttribute('enctype')).toLowerCase(); return v === 'multipart/form-data' || v === 'text/plain' ? v : 'application/x-www-form-urlencoded'; }, function(v) { put(this, 'enctype', v); });
+      accessor(HTMLFormElement.prototype, n, function() { const v = String(_getAttribute(this, 'enctype')).toLowerCase(); return v === 'multipart/form-data' || v === 'text/plain' ? v : 'application/x-www-form-urlencoded'; }, function(v) { put(this, 'enctype', v); });
     method(HTMLSelectElement.prototype, 'item', function(i) { return this.options[i >>> 0] || null; });
     method(HTMLSelectElement.prototype, 'namedItem', function(n) { return Array.prototype.find.call(this.options, (o) => o.id === String(n) || o.getAttribute('name') === String(n)) || null; });
     method(HTMLSelectElement.prototype, 'add', function(el, before) {
@@ -12554,7 +12559,7 @@ R"JS(
         get() {
           if (Object.prototype.hasOwnProperty.call(this, slot)) return this[slot];
           if (compileAttr && typeof this.getAttribute === 'function') {
-            const code = this.getAttribute(prop);
+            const code = _getAttribute(this, prop);
             if (code !== null) {
               try { return _H.__brwsr_inline_handler(this, prop, code); } catch (_) { return null; }
             }
@@ -24252,6 +24257,9 @@ void init_dom_bindings(DomBridge* b) {
         set_hook(b, rt, "__brwsr_raw_append_child", ac_fn);
     if (JSVal ib_fn = rt->getObjProp(node_proto, rt->internProp("insertBefore")); ib_fn != JS_UNDEF)
         set_hook(b, rt, "__brwsr_raw_insert_before", ib_fn);
+    for (const auto& [method, hook] : {std::pair{"getAttribute", "__brwsr_raw_get_attribute"}, {"setAttribute", "__brwsr_raw_set_attribute"},
+                                       {"removeAttribute", "__brwsr_raw_remove_attribute"}, {"hasAttribute", "__brwsr_raw_has_attribute"}})
+        set_hook(b, rt, hook, rt->getObjProp(el_proto, rt->internProp(method)));
     b->elem_proto = html_proto;
     b->text_proto = get_ctor_proto("Text");
     b->comment_proto = get_ctor_proto("Comment");
