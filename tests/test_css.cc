@@ -60,6 +60,27 @@ struct Styled {
     }
 };
 
+// CSS Generated Content: escapes, attributes and quotes; escapes of symbols are what icon fonts need
+void test_generated_text() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!doctype html><style>#a::before{content:'\2039'}#b::before{content:"\f101 \0041x\-\62"}#c::before{content:"\0"}
+        #d::before{content:'[' attr(data-x) ']' attr(nix, "none")}#e{--v:attr(title)}#e b::before{content:var(--v) "."}
+        s::before{content:open-quote}s::after{content:close-quote}</style>
+        <p id=a></p><p id=b></p><p id=c></p><p id=d data-x=one></p><p id=e><b id=f title=t1></b></p><s id=g>x<s id=h>y</s></s>)_", Url::parse("https://content.test/"));
+    b.update();
+    std::string out, err;
+    auto text = [&](const std::string& id, bool after = false) {
+        CHECK(b.js_engine().eval("getComputedStyle(document.getElementById('" + id + "'),'::" + (after ? "after" : "before") + "').content", &out, &err));
+        return out;
+    };
+    CHECK(text("a") == "\"\u2039\"" && text("b") == "\"\uF101Ax-b\"" && text("c") == "\"\uFFFD\"");
+    CHECK(text("d") == "\"[one]none\"" && text("f") == "\"t1.\"");
+    CHECK(text("g") == "\"\u201C\"" && text("g", true) == "\"\u201D\"" && text("h") == "\"\u2018\"" && text("h", true) == "\"\u2019\"");
+    CHECK(b.js_engine().eval("d.dataset.x = 'two'; f.title = 't2'", &out, &err));
+    b.update();
+    CHECK(text("d") == "\"[two]none\"" && text("f") == "\"t2.\"");
+}
+
 // Tears a deep tree down from the leaf so the test does not depend on the DOM destructor.
 void unnest(std::vector<Node*>& chain) {
     while (!chain.empty()) {
@@ -1894,6 +1915,7 @@ void test_animated_text_color() {
 } // namespace
 
 void run_css_tests() {
+    test_generated_text();
     test_an_plus_b_range();
     test_condition_grammar();
     test_parser_recursion();

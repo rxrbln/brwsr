@@ -514,7 +514,9 @@ std::string unescape_css_string(std::string_view s) {
     while (i < n) {
         if (s[i] == '\\' && i + 1 < n) {
             ++i;
-            if (is_ascii_hex(s[i])) {
+            if (s[i] == '\n') { // the string goes on in the next line
+                ++i;
+            } else if (is_ascii_hex(s[i])) {
                 uint32_t cp = 0;
                 int digits = 0;
                 while (i < n && digits < 6 && is_ascii_hex(s[i])) {
@@ -969,6 +971,7 @@ struct CounterSave {
 
 struct CounterEnv {
     std::unordered_map<std::string, int> values;
+    int quotes = 0; // open ones
 };
 
 void parse_counter_list(std::string_view val, int default_num,
@@ -1022,7 +1025,7 @@ ListStyle parse_list_style_shorthand(std::string_view val) {
     return none && !image ? ListStyle::None : ListStyle::Disc;
 }
 
-void eval_content_value(std::string_view raw, const CounterEnv& env, bool& has_content, std::string& out) {
+void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, bool& has_content, std::string& out) {
     std::string_view v = trim_view(raw);
     if (v.empty() || ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
         has_content = false;
@@ -1044,15 +1047,7 @@ void eval_content_value(std::string_view raw, const CounterEnv& env, bool& has_c
             }
             std::string_view seg = v.substr(start, i - start);
             if (i < n && v[i] == q) ++i;
-            for (size_t k = 0; k < seg.size(); ++k) {
-                if (seg[k] == '\\' && k + 1 < seg.size()) {
-                    ++k;
-                    if (seg[k] == 'a' || seg[k] == 'A') res.push_back('\n');
-                    else res.push_back(seg[k]);
-                } else {
-                    res.push_back(seg[k]);
-                }
-            }
+            res += unescape_css_string(seg);
             any = true;
         } else if (ascii_istarts_with(v.substr(i), "counter(") || ascii_istarts_with(v.substr(i), "counters(")) {
             bool is_plural = ascii_istarts_with(v.substr(i), "counters(");
@@ -1093,6 +1088,27 @@ void eval_content_value(std::string_view raw, const CounterEnv& env, bool& has_c
                 res += format_counter(cval, cstyle.empty() ? ListStyle::Decimal : parse_list_style(trim_view(cstyle)));
                 any = true;
             }
+        } else if (ascii_istarts_with(v.substr(i), "attr(")) {
+            const std::string_view rest = v.substr(i + 5);
+            const std::string_view arg = trim_view(rest.substr(0, rest.find(')')));
+            const std::string name = ascii_lower(arg.substr(0, arg.find_first_of(", \t\n")));
+            const std::string* value = node ? node->find_attr_lower(name) : nullptr;
+            const size_t comma = arg.find(',');
+            if (value) res += *value;
+            else if (comma != std::string_view::npos)
+                if (const std::string_view other = trim_view(arg.substr(comma + 1)); other.size() > 1 && (other[0] == '"' || other[0] == '\'')) res += unescape_css_string(other.substr(1, other.size() - 2));
+            i = std::min(n, i + 6 + std::min(rest.size(), rest.find(')')));
+            any = true;
+        } else if (const std::string_view word = v.substr(i, v.find_first_of(" \t\n\"'", i) - i); ascii_ieq(word, "open-quote") || ascii_ieq(word, "no-open-quote")) {
+            if (word.size() == 10) res += env.quotes % 2 ? "\u2018" : "\u201C";
+            ++env.quotes;
+            i += word.size();
+            any = true;
+        } else if (ascii_ieq(word, "close-quote") || ascii_ieq(word, "no-close-quote")) {
+            if (env.quotes > 0) --env.quotes;
+            if (word.size() == 11) res += env.quotes % 2 ? "\u2019" : "\u201D";
+            i += word.size();
+            any = true;
         } else {
             // Skip unrecognized token (e.g. / "alt text")
             if (v[i] == '/') break;
@@ -2425,7 +2441,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.content.clear();
         } else if (!out_content_expr) {
             CounterEnv empty_env;
-            eval_content_value(v, empty_env, st.has_content, st.content);
+            eval_content_value(v, empty_env, nullptr, st.has_content, st.content);
         }
         break;
     }
@@ -4711,6 +4727,7 @@ struct WalkFrame {
     bool check_slots = false;
     std::unique_ptr<TagCounters> tag_counts; // only when :*-of-type rules exist
     std::vector<CounterSave> saves;
+    int quotes_after = -1; // open quotes behind the element; -1: another frame of it tells
 };
 
 // The id that :target stands for: the fragment as it is written, or else what it encodes
@@ -4748,6 +4765,7 @@ struct StyleWalker {
 void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
                              std::vector<CounterSave>& parent_saves, uint64_t ancestor_bloom,
                              const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info) {
+    int quotes_after = counters.quotes;
     const auto& sheets = *rules.sheets;
     const auto& sheet_ranks = *rules.ranks;
     const auto& rule_index = *rules.index;
@@ -5247,7 +5265,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
-                eval_content_value(content_expr, counters, st.has_content, st.content);
+                eval_content_value(content_expr, counters, node, st.has_content, st.content);
 
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
             emit_hits(scratch.hits_before, matched_before, false);
@@ -5293,16 +5311,18 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
                     if (!pcontent_expr.empty())
-                        eval_content_value(pcontent_expr, counters, ps->has_content, ps->content);
+                        eval_content_value(pcontent_expr, counters, node, ps->has_content, ps->content);
                     if (!pseudo_saves.empty()) restore_counters(counters, pseudo_saves);
                 } else if (!pcontent_expr.empty()) {
-                    eval_content_value(pcontent_expr, counters, ps->has_content, ps->content);
+                    eval_content_value(pcontent_expr, counters, node, ps->has_content, ps->content);
                 }
                 if (!ps->has_content) return nullptr;
                 return ps;
             };
             st.before_style = build_pseudo(matched_before);
+            const int inside = counters.quotes;
             st.after_style = build_pseudo(matched_after);
+            quotes_after = std::exchange(counters.quotes, inside);
         }
         matched.clear();
         matched_before.clear();
@@ -5332,6 +5352,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     it->second = std::move(st);
     const ComputedStyle* self_st = &it->second;
     if (self_st->display == Display::None) return; // skip subtree styling for display:none
+    const size_t outer_frames = stack.size();
 
     const uint64_t self_bloom = node_bloom_bits(node);
     const uint64_t child_bloom = ancestor_bloom | self_bloom;
@@ -5348,6 +5369,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         push_children(node, self_st, node->shadow_root->children, {&sc.key_sheets, &sc.ranks, &sc.index, node},
                       root_font, self_bloom, false);
     }
+    if (stack.size() > outer_frames) stack[outer_frames].quotes_after = quotes_after;
+    else counters.quotes = quotes_after;
 }
 
 void StyleWalker::push_children(const Node* node, const ComputedStyle* st, const decltype(Node::children)& list,
@@ -5378,6 +5401,7 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
         WalkFrame& f = stack.back();
         if (f.next == f.list->size()) {
             if (!f.saves.empty()) restore_counters(counters, f.saves);
+            if (f.quotes_after >= 0) counters.quotes = f.quotes_after;
             stack.pop_back();
             continue;
         }
