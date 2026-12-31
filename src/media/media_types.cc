@@ -18,7 +18,7 @@ struct Decoder { CodecId id; bool video; bool good; };
 constexpr Decoder kDecoders[] = {
     {CodecId::H264, true, true},   {CodecId::Mjpeg, true, true}, {CodecId::Jpeg, true, true},
     {CodecId::Vp8, true, false},   // key frames only
-    {CodecId::Vp9, true, false},   // wrong from the first frame on
+    {CodecId::Vp9, true, true},
     {CodecId::Av1, true, false},   // no inter frames
     {CodecId::Aac, false, true},   {CodecId::Opus, false, true}, {CodecId::Flac, false, true},
     {CodecId::Mp3, false, true},   {CodecId::PcmS16LE, false, true},

@@ -2528,19 +2528,23 @@ void test_image_events() {
 
 // Only what decodes right is announced, and a <source> that cannot be played hands over to the next
 void test_media_sources() {
-    const std::string webm = std::string("data:video/webm;base64,") + kVp9Webm;
+    const std::string vp9 = std::string("data:video/webm;base64,") + kVp9Webm;
+    std::string webm = vp9;
+    webm[webm.find("VlA5g4") + 3] = '4'; // V_VP8
     const std::string mp4 = std::string("data:video/mp4;base64,") + kH264Mp4;
     const std::string poster = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='32'%3E"
                                "%3Crect width='32' height='32' fill='red'/%3E%3C/svg%3E";
     const std::string video = "<video muted style=\"display:block;width:100px;height:100px\" ";
-    Page p(video + ">" "<source src='" + webm + "' type='video/webm; codecs=vp9'><source src='" + mp4 + "' type='video/mp4'></video>" +
+    Page p(video + ">" "<source src='" + webm + "' type='video/webm; codecs=vp8'><source src='" + mp4 + "' type='video/mp4'></video>" +
            video + "><source src='" + webm + "'><source src='" + mp4 + "'></video>" +
            video + "poster=\"" + poster + "\"><source src='" + webm + "'></video>" +
-           video + "poster=\"" + poster + "\" src='" + webm + "'></video>");
+           video + "poster=\"" + poster + "\" src='" + webm + "'></video>" +
+           video + "><source src='" + vp9 + "' type='video/webm; codecs=vp9'><source src='" + mp4 + "'></video>");
     CHECK(p.is(50, 50, 48, 192, 64, 6));
     CHECK(p.is(50, 150, 48, 192, 64, 6));
     CHECK(p.is(50, 250, 255, 0, 0));
     CHECK(p.is(50, 350, 255, 0, 0));
+    CHECK(p.is(50, 450, 48, 63, 191, 3)); // as Chromium shows it
 
     const struct { const char* type; MediaSupport play; bool mse, record; } types[] = {
         {"video/mp4", MediaSupport::Maybe, true, true},
@@ -2550,8 +2554,8 @@ void test_media_sources() {
         {"video/mp4; codecs=\"av01.0.04M.08\"", MediaSupport::No, false, false},
         {"video/mp4; codecs=\"hvc1.1.6.L93.B0\"", MediaSupport::No, false, false},
         {"video/mp4; codecs=\"avc1.64001F, ec-3\"", MediaSupport::No, false, false},
-        {"video/webm", MediaSupport::No, false, true},
-        {"video/webm; codecs=\"vp09.00.10.08\"", MediaSupport::No, false, false},
+        {"video/webm", MediaSupport::Maybe, true, true},
+        {"video/webm; codecs=\"vp09.00.10.08\"", MediaSupport::Probably, true, false},
         {"video/webm;codecs=vp8,opus", MediaSupport::No, false, false},
         {"video/webm;codecs=h264,opus", MediaSupport::Probably, true, true},
         {"audio/webm; codecs=opus", MediaSupport::Probably, true, true},
@@ -2573,7 +2577,7 @@ void test_media_sources() {
                                    " MediaSource.isTypeSupported('video/mp4; codecs=av01.0.04M.08'),"
                                    " MediaRecorder.isTypeSupported('video/webm;codecs=vp9'),"
                                    " MediaRecorder.isTypeSupported(new MediaRecorder(new MediaStream()).mimeType)].join()", &s) &&
-              s == ",maybe,probably,false,false,true");
+              s == "probably,maybe,probably,false,false,true");
     }
 }
 

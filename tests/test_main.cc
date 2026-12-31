@@ -2074,7 +2074,7 @@ void test_rivr_media_jit_and_binary_streaming() {
         CHECK(b.js_engine().eval("window.__fetchAb", &s) && s == "0,1,127,128,254,255");
         CHECK(b.js_engine().eval("window.__stream", &s) && s == "false:0,1,127,128,254,255");
         CHECK(b.js_engine().eval("window.__xhrAb", &s) && s == "0,1,127,128,254,255");
-        CHECK(b.js_engine().eval("window.__mseCodecs", &s) && s == "true,false,false,true,true");
+        CHECK(b.js_engine().eval("window.__mseCodecs", &s) && s == "true,true,false,true,true");
     }
 
     // 3. End-to-end dual-track MSE playback in MediaElementPlayer with rivr JIT DSP active:
