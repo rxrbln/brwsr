@@ -3324,8 +3324,8 @@ void Browser::collect_visible_images() {
         return ascii_istarts_with(u, "data:image/gif;base64,") && u.size() < 96;
     };
 
-    auto pick_srcset_url = [target_w, target_dpr, &is_tiny_gif_placeholder](
-                               std::string_view srcset, std::string_view fallback_src) -> SrcsetPick {
+    auto pick_srcset_url = [&menv, target_w, target_dpr, &is_tiny_gif_placeholder](
+                               std::string_view srcset, std::string_view fallback_src, std::string_view sizes) -> SrcsetPick {
         // HTML5 §4.8.4.3.1 & §4.8.4.3.6: parse srcset candidates, include non-empty src as an
         // implicit 1x candidate for density descriptors, and return both URL and chosen density.
         struct Candidate {
@@ -3417,23 +3417,17 @@ void Browser::collect_visible_images() {
             cands.push_back(Candidate{fb, 0.0f, 1.0f, false});
         }
 
+        // The lowest density that is enough for the screen, else the highest
         SrcsetPick best;
-        float best_score = -1e9f;
+        const float slot = has_width_desc ? std::max(1.0f, source_size(sizes, menv)) : 1.0f;
+        const float enough = has_width_desc ? std::min(target_dpr, target_w / slot) : target_dpr;
         for (const auto& c : cands) {
-            float score = 0.0f;
-            if (has_width_desc) {
-                if (!c.is_width) continue;
-                score = (c.width <= target_w) ? c.width : (target_w - (c.width - target_w) * 0.15f);
-            } else {
-                score = (c.density >= target_dpr)
-                    ? (1000.0f + 1000.0f / (1.0f + (c.density - target_dpr)))
-                    : (1000.0f * (c.density / std::max(0.1f, target_dpr)));
-            }
-            if (score > best_score) {
-                best_score = score;
-                best.url = std::string(c.url);
-                best.density = c.is_width ? 1.0f : c.density;
-            }
+            if (c.is_width != has_width_desc) continue;
+            const float density = c.is_width ? c.width / slot : c.density;
+            const bool better = best.url.empty() || (best.density < enough ? density > best.density : density >= enough && density < best.density);
+            if (!better) continue;
+            best.url = std::string(c.url);
+            best.density = density;
         }
         return best;
     };
@@ -3448,7 +3442,7 @@ void Browser::collect_visible_images() {
             if (ch->has_attr("type") && !is_supported_image_type(ch->attr("type"))) continue;
             std::string_view ss = ch->has_attr("srcset") ? ch->attr("srcset") : ch->attr("data-srcset");
             if (!ss.empty()) {
-                SrcsetPick p = pick_srcset_url(ss, {});
+                SrcsetPick p = pick_srcset_url(ss, {}, ch->attr("sizes"));
                 if (p.url.empty()) continue;
                 // Do not let a lazy 1x1 GIF placeholder <source> shadow a real <img src>
                 if (img_has_real_src && is_tiny_gif_placeholder(p.url)) continue;
@@ -3456,6 +3450,24 @@ void Browser::collect_visible_images() {
             }
         }
         return {};
+    };
+
+    auto select_source = [&](Node* node) {
+        SrcsetPick pick;
+        if (node->tag == "img") pick = pick_picture_src(node);
+        if (pick.url.empty()) {
+            std::string_view fallback_src = trim_view(node->attr("src"));
+            if (fallback_src.empty()) fallback_src = node->attr("data-src");
+            const char* set = node->has_attr("srcset") ? "srcset" : "data-srcset";
+            if (node->has_attr(set)) pick = pick_srcset_url(node->attr(set), fallback_src, node->attr("sizes"));
+            if (pick.url.empty() && !fallback_src.empty()) pick = {std::string(fallback_src), 1.0f};
+        }
+        if (node->tag == "img") {
+            node->img_density = pick.density;
+            if (!pick.url.empty() && pick.url != node->attr("src")) node->set_attr("data-resolved-src", pick.url);
+            else if (node->has_attr("data-resolved-src")) node->remove_attr("data-resolved-src");
+        }
+        return pick;
     };
 
     std::vector<std::pair<std::string, HttpRequest>> img_reqs;
@@ -3519,29 +3531,7 @@ void Browser::collect_visible_images() {
                     queue_img(sit->second.after_style->background_image, true);
             }
             if (node->tag == "img" || node->tag == "a-img") {
-                SrcsetPick pick;
-                if (node->tag == "img") pick = pick_picture_src(node);
-                if (pick.url.empty()) {
-                    std::string_view fallback_src = node->attr("src");
-                    if (fallback_src.empty()) fallback_src = node->attr("data-src");
-                    if (node->has_attr("srcset")) {
-                        pick = pick_srcset_url(node->attr("srcset"), fallback_src);
-                    } else if (node->has_attr("data-srcset")) {
-                        pick = pick_srcset_url(node->attr("data-srcset"), fallback_src);
-                    }
-                    if (pick.url.empty() && !fallback_src.empty()) {
-                        pick.url = std::string(fallback_src);
-                        pick.density = 1.0f;
-                    }
-                }
-                if (node->tag == "img") {
-                    node->img_density = pick.density;
-                    if (!pick.url.empty() && pick.url != node->attr("src")) {
-                        node->set_attr("data-resolved-src", pick.url);
-                    } else if (node->has_attr("data-resolved-src")) {
-                        node->remove_attr("data-resolved-src");
-                    }
-                }
+                const SrcsetPick pick = select_source(node);
                 bool skip_placeholder = (node->tag == "img" && ascii_istarts_with(pick.url, "data:image/svg+xml") &&
                                          node->parent && node->parent->is_element() && node->parent->tag == "a-img" &&
                                          node->parent->has_attr("src"));
@@ -3573,6 +3563,18 @@ void Browser::collect_visible_images() {
         return true;
     }, false);
     _has_deferred_lazy_images = any_deferred_lazy;
+    // Those that are not displayed, if a script waits for them
+    walk_nodes(_doc->root.get(), true, [&](Node* node) {
+        if (!node->is_element()) return true;
+        if (node->tag == "noscript" || node->tag == "template") return false;
+        if (node->tag != "img" || !_js.awaits_event(node, "load")) return true;
+        const std::string url = select_source(node).url;
+        if (_images.count(url) || _attempted_image_keys.count(url) || seen_keys.count(url)) return true;
+        if (ascii_ieq(node->attr("loading"), "lazy") && !_headless) return true;
+        queue_img(url, false, node);
+        return true;
+    }, false);
+    _image_events_due = true;
 
     if (!img_reqs.empty()) {
         // Mark keys attempted immediately so failed/in-flight URLs never stall future hover/style passes
@@ -3797,6 +3799,7 @@ bool Browser::drain_async_fetches() {
             }
         } else {
             if (!pif.resolved_url.empty()) _failed_image_urls.insert(pif.resolved_url);
+            _image_events_due = true;
             if (pif.js_node_id != 0) failed_js_imgs.push_back({pif.js_node_id, std::move(pif.raw_key)});
         }
     }
@@ -3832,6 +3835,7 @@ bool Browser::drain_async_fetches() {
     }
 
     bool any_new = false;
+    if (!jobs.empty() || !failed_js_imgs.empty()) _image_events_due = true;
     std::unordered_set<std::string> new_img_keys;
     for (auto& j : jobs) {
         if (j.decoded) {
@@ -5285,6 +5289,37 @@ bool Browser::tick_css_transitions(float dt_sec) {
 
 void Browser::update() {
     update_page(/*load_page_iframes=*/true);
+    if (fire_image_events() && _doc && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint || _doc->resources_dirty))
+        update_page(/*load_page_iframes=*/true);
+}
+
+// Tells the page about each <img> whose picture came or failed (HTML 4.8.4.3.5). new Image() reports by itself.
+bool Browser::fire_image_events() {
+    if (!_image_events_due || !_doc || !_doc->root) return false;
+    _image_events_due = false;
+    std::unordered_set<std::string_view> pending;
+    for (const auto& [id, fetch] : _pending_async_images) pending.insert(fetch.raw_key);
+    struct Event { NodeRef node; std::string url; std::shared_ptr<Image> image; };
+    std::vector<Event> events;
+    walk_nodes(_doc->root.get(), true, [&](Node* node) {
+        if (!node->is_element() || node->tag != "img") return true;
+        std::string_view url = node->attr("data-resolved-src");
+        if (url.empty()) url = trim_view(node->attr("src"));
+        const uint32_t hash = image_url_hash(url);
+        if (url.empty() || node->img_announced == hash) return true;
+        const std::string key(url);
+        const auto it = _images.find(key);
+        const bool loaded = it != _images.end() && it->second && it->second->valid();
+        if (!loaded && (pending.count(url) || !_attempted_image_keys.count(key))) return true;
+        node->img_announced = hash;
+        events.push_back({node, key, loaded ? it->second : nullptr});
+        return true;
+    }, false);
+    for (Event& e : events) {
+        const bool ok = e.image != nullptr;
+        if (e.node && _doc) _js.notify_image_loaded(e.node->id, {}, std::move(e.image), ok);
+    }
+    return !events.empty();
 }
 
 void Browser::update_page(bool load_page_iframes) {

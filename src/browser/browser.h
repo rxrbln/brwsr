@@ -384,6 +384,7 @@ private:
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
     void flush_iframe_layout_if_dirty(Node* target_node);
     void collect_visible_images();
+    bool fire_image_events();
     bool drain_async_fetches();
     void run_scripts(Node* node);
     bool run_inline_script(Node* script);
@@ -688,6 +689,7 @@ private:
     std::unordered_map<std::string, CachedImageEntry> _cross_nav_images;
     size_t _cross_nav_img_bytes = 0;
     bool _has_deferred_lazy_images = false;
+    bool _image_events_due = false;
     float _last_lazy_check_scroll_y = 0.0f;
     std::unique_ptr<LayoutBox> _layout;
     std::shared_ptr<DisplayList> _page_dl = std::make_shared<DisplayList>();

@@ -2084,6 +2084,47 @@ constexpr const char* kH264Mp4 =
     "AAAAAAABAAAAAQAAAAEAAAABAAAAFHN0c3oAAAAAAAAAHwAAAAEAAAAUc3RjbwAAAAAAAAABAAADJwAAAD11ZHRhAAAANW1ldGEAAAAAAAAAIWhk"
     "bHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3QAAAAIZnJlZQAAACdtZGF0AAAAG2WIgQAFf/7ugr4FNDPd8IhRCx7+Fc+OT1xH/Q==";
 
+// Every <img> tells the page when its picture is there, however it got its URL
+void test_image_events() {
+    auto svg = [](const char* color, int w) {
+        return "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='" + std::to_string(w) + "'%20height='10'%3E%3Crect%20width='" +
+               std::to_string(w) + "'%20height='10'%20fill='" + color + "'/%3E%3C/svg%3E";
+    };
+    Browser b(400, 300, true);
+    b.load_html("<!DOCTYPE html><body style='margin:0'><script>const log=[];"
+                "document.addEventListener('load',e=>{if(e.target.id=='cap')log.push('cap')},true);</script>"
+                "<img id=a onload=\"log.push('a')\" onerror=\"log.push('bad a')\" src=\"" + svg("red", 20) + "\">"
+                "<img id=cap src=\"" + svg("lime", 20) + "\"><img id=b><img id=c style='display:none'>"
+                "<img id=bad onerror=\"log.push('bad')\" onload=\"log.push('good')\" src='data:image/png;base64,AAAA'>"
+                "<img id=set sizes='(min-width: 300px) calc(50vw - 100px), 7px' srcset=\"" + svg("red", 50) + " 50w, " + svg("blue", 200) + " 200w, " +
+                svg("green", 400) + " 400w\"><script>"
+                "const on=i=>{const e=document.getElementById(i);e.addEventListener('load',()=>log.push(i));return e};"
+                "on('b').setAttribute('src',\"" + svg("blue", 30) + "\");on('c').setAttribute('src',\"" + svg("teal", 30) + "\");"
+                "const n=new Image;n.id='n';n.onload=()=>log.push('n');n.src=\"" + svg("pink", 30) + "\";document.body.appendChild(n);log.push('end');"
+                "</script>", Url{});
+    b.update();
+    b.update();
+    auto js = [&](const char* code) {
+        std::string res, err;
+        b.js_engine().eval(code, &res, &err);
+        return err.empty() ? res : "error: " + err;
+    };
+    const std::string log = js("log[0] + '|' + log.slice(1).sort().join()");
+    CHECK(log == "end|a,b,bad,c,cap,n");
+    if (log != "end|a,b,bad,c,cap,n") std::printf("  image events: %s\n", log.c_str());
+    // 100px wide by `sizes`: the picture of 200 pixels is enough up to a screen of 2x, and it has that size
+    const std::string set = js("const s=document.getElementById('set');[s.naturalWidth,s.getBoundingClientRect().width,document.getElementById('a').naturalWidth].join()");
+    CHECK(set == "100,100,20");
+    if (set != "100,100,20") std::printf("  sizes: %s\n", set.c_str());
+    js("document.getElementById('b').setAttribute('src',document.getElementById('a').src)");
+    b.update();
+    CHECK(js("log.filter(x=>x=='b').length") == "2");
+    b.update();
+    CHECK(js("log.length") == "8");
+    CHECK(js("const l=new Image,e=l.loading;l.loading='LAZY';('loading' in HTMLImageElement.prototype)+e+l.loading+l.getAttribute('loading')") == "trueeagerlazyLAZY");
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 // Only what decodes right is announced, and a <source> that cannot be played hands over to the next
 void test_media_sources() {
     const std::string webm = std::string("data:video/webm;base64,") + kVp9Webm;
@@ -2182,6 +2223,7 @@ void run_gfx_tests() {
     test_svg_fill_change();
     test_canvas_size();
     test_media_sources();
+    test_image_events();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {

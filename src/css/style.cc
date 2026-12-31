@@ -6150,4 +6150,22 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     }
 }
 
+float source_size(std::string_view sizes, const MediaEnv& env) {
+    for (size_t i = 0; i < sizes.size();) {
+        size_t end = i;
+        for (int depth = 0; end < sizes.size() && (depth > 0 || sizes[end] != ','); ++end) depth += sizes[end] == '(' ? 1 : sizes[end] == ')' ? -1 : 0;
+        const std::string_view item = trim_view(sizes.substr(i, end - i));
+        i = end + 1;
+        // The last component is the length, all before it the condition
+        size_t at = item.size();
+        for (int depth = 0; at > 0 && (depth > 0 || !is_ascii_space(item[at - 1])); --at) depth += item[at - 1] == ')' ? 1 : item[at - 1] == '(' ? -1 : 0;
+        const std::string_view condition = trim_view(item.substr(0, at));
+        Length len;
+        if (!parse_length(item.substr(at), len, 16.0f, 16.0f, env.vw, env.vh) || !is_fixed_size(len) || len.unit == Length::Unit::Percent) continue;
+        const float px = len.resolve(0.0f, 16.0f, 16.0f, env.vw, env.vh);
+        if (px >= 0.0f && (condition.empty() || eval_media_query(condition, env))) return px;
+    }
+    return env.vw;
+}
+
 } // namespace brwsr

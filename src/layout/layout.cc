@@ -1917,7 +1917,7 @@ struct LayoutCtx {
             float iw = 0.0f, ih = 0.0f;
             bool img_ratio_only = false;
             if (auto img = find_img_for(node)) {
-                const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
+                const float density = (node->tag == "img") ? node->img_density : 1.0f;
                 iw = static_cast<float>(img->width) / density;
                 ih = static_cast<float>(img->height) / density;
                 if (node->tag == "img" && img->svg_ratio_only && !node->has_attr("width") && !node->has_attr("height")) {
@@ -4264,7 +4264,7 @@ struct LayoutCtx {
             if (node->tag == "svg") {
                 get_svg_intrinsic(node, iw, ih, &svg_ratio_only);
             } else if (auto img = find_img_for(node)) {
-                const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
+                const float density = (node->tag == "img") ? node->img_density : 1.0f;
                 iw = static_cast<float>(img->width) / density;
                 ih = static_cast<float>(img->height) / density;
                 if (node->tag == "img" && img->svg_ratio_only && !node->has_attr("width") && !node->has_attr("height")) {
@@ -4364,7 +4364,7 @@ struct LayoutCtx {
             bool def_h = has_definite_h(st.height, containing_h);
             if (auto img = find_img_for(node)) {
                 box->image = std::move(img);
-                const float density = (node->tag == "img") ? std::max(1.0f, node->img_density) : 1.0f;
+                const float density = (node->tag == "img") ? node->img_density : 1.0f;
                 float ih = static_cast<float>(box->image->height) / density;
                 float iw = static_cast<float>(box->image->width) / density;
                 if (def_h) {
