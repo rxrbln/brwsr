@@ -1452,7 +1452,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::WordBreak:
     case PropId::OverflowWrap:
     case PropId::WordWrap: inherit(&S::word_break); break;
-    case PropId::VerticalAlign: reset(&S::vertical_align); break;
+    case PropId::VerticalAlign: reset(&S::vertical_align, &S::vertical_align_len); break;
     case PropId::TextTransform: inherit(&S::text_transform); break;
     case PropId::TextIndent: inherit(&S::text_indent); break;
     case PropId::TextDecoration:
@@ -3754,12 +3754,18 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.word_break = WordBreak::Normal;
         break;
     case PropId::VerticalAlign:
-        if (ascii_ieq(val, "top") || ascii_ieq(val, "text-top")) st.vertical_align = VerticalAlign::Top;
+        if (ascii_ieq(val, "top")) st.vertical_align = VerticalAlign::Top;
         else if (ascii_ieq(val, "middle")) st.vertical_align = VerticalAlign::Middle;
-        else if (ascii_ieq(val, "bottom") || ascii_ieq(val, "text-bottom")) st.vertical_align = VerticalAlign::Bottom;
+        else if (ascii_ieq(val, "bottom")) st.vertical_align = VerticalAlign::Bottom;
+        else if (ascii_ieq(val, "text-top")) st.vertical_align = VerticalAlign::TextTop;
+        else if (ascii_ieq(val, "text-bottom")) st.vertical_align = VerticalAlign::TextBottom;
         else if (ascii_ieq(val, "sub")) st.vertical_align = VerticalAlign::Sub;
         else if (ascii_ieq(val, "super")) st.vertical_align = VerticalAlign::Super;
-        else st.vertical_align = VerticalAlign::Baseline;
+        else if (ascii_ieq(val, "baseline")) st.vertical_align = VerticalAlign::Baseline;
+        else if (Length l; parse_length(val, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic()) {
+            st.vertical_align = VerticalAlign::Length;
+            st.vertical_align_len = l;
+        }
         break;
     case PropId::TextTransform:
         if (ascii_ieq(val, "uppercase")) st.text_transform = TextTransform::Uppercase;

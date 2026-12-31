@@ -159,7 +159,7 @@ enum class BgRepeat : uint8_t { Repeat, NoRepeat, RepeatX, RepeatY };
 enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };
-enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super };
+enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super, TextTop, TextBottom, Length };
 enum class BorderStyle : uint8_t { Solid, Dashed, Dotted, None };
 enum class BlendMode : uint8_t {
     Normal, Multiply, Screen, Overlay, Darken, Lighten,
@@ -636,6 +636,7 @@ struct ComputedStyle {
     Direction     direction = Direction::Ltr;
     WritingMode   writing_mode = WritingMode::HorizontalTb;
     VerticalAlign vertical_align = VerticalAlign::Baseline;
+    Length vertical_align_len = Length::px(0); // with VerticalAlign::Length
 
     // Flexbox & Grid alignment
     FlexDir        flex_dir = FlexDir::Row;

@@ -1584,29 +1584,31 @@ void test_repaint_without_layout() {
                            "background:#00f;mask-image:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><circle cx='4' cy='4' r='4'/></svg>\")",
                            "padding-left:9px", "font-size:30px", "display:none", "transform:scale(2)", "visibility:hidden"};
     const size_t n_paint = 12;
-    std::string css = "body{margin:0} div,p{border:1px solid #999} #f,#g{display:flex} #q::before{content:'x'} #w{writing-mode:vertical-rl;height:80px} #z,#k{display:contents}";
+    std::string css = "body{margin:0} p i{padding:1px} div,p{border:1px solid #999} #f,#g{display:flex} #q::before{content:'x'} #w{writing-mode:vertical-rl;height:80px} #z,#k{display:contents}";
     for (size_t k = 0; k < std::size(decls); ++k) css += " .k" + std::to_string(k) + "{" + decls[k] + "}";
     Browser b(600, 500, true);
     b.load_html("<html><head><style>" + css + "</style></head><body id=y><div id=a>text <span id=s>inline <i id=i>nested</i> <b>b</b></span> tail</div>"
                 "<ul><li id=l>item</li><li id=m><p>block</p></li></ul><a id=f>flex text<b>b</b></a><div id=g><p id=p>x</p></div>"
                 "<table id=t><tr id=r><td id=c>cell</td></tr></table><input id=n value=v><input id=o type=checkbox checked><svg id=v width=10 height=10></svg>"
                 "<div id=j0>1<span id=j>a<div>b</div>c</span>2</div><div><s id=k>d<p>e</p>f</s></div><div id=e style='display:table'>g<em id=d>h <b>i</b></em>j</div>"
-                "<div id=q>pseudo</div><div id=h>light</div><button id=u>btn</button><div id=w>vert</div><s id=z>contents <u id=x>u</u></s></body></html>",
+                "<div id=q>pseudo</div><div id=h>light</div><button id=u>btn</button><div id=w>vert</div><p style='width:60px'>w <b>o <i id=ii>several lines of <u>text</u> here</i></b> r</p><s id=z>contents <u id=x>u</u></s></body></html>",
                 Url::parse("http://127.0.0.1:1/"));
     CHECK(b.js_engine().eval("document.getElementById('h').attachShadow({mode:'open'}).innerHTML='<p>in shadow</p><slot></slot>'"));
     b.update();
     Document& d = *b.document()->root->owner_doc;
-    const std::string_view plain = " a i p r c u j0 j "; // nothing here may force a layout
-    const char* ids[] = {"y", "a", "s", "i", "l", "m", "f", "g", "p", "t", "r", "c", "n", "o", "v", "q", "h", "u", "w", "z", "x", "j0", "j", "k", "e", "d"};
+    const std::string_view plain = " a i ii p r c u j0 j "; // nothing here may force a layout
+    const char* ids[] = {"y", "a", "s", "i", "ii", "l", "m", "f", "g", "p", "t", "r", "c", "n", "o", "v", "q", "h", "u", "w", "z", "x", "j0", "j", "k", "e", "d"};
     size_t n_kept = 0;
     // Whether the boxes were kept; `same` tells if they look like those of a complete layout
     auto change = [&](const char* id, const std::string& cls, bool& same) {
-        const LayoutBox* before = b.layout_root();
+        auto order = [&]() -> uint32_t& { return const_cast<LayoutBox*>(b.layout_root())->dom_order; };
+        const uint32_t was = std::exchange(order(), ~0u); // new boxes may get the address of the old ones
         Node* n = d.get_element_by_id(id);
         n->set_attr("class", cls);
         mark_attr_mutated(&d, n, "class");
         b.update();
-        const bool kept = b.layout_root() == before;
+        const bool kept = order() == ~0u;
+        if (kept) order() = was;
         const std::string got = painted_text(*b.layout_root());
         d.dirty_layout = true;
         b.update();
@@ -1620,7 +1622,8 @@ void test_repaint_without_layout() {
                 bool ok = false;
                 const bool kept = change(id, cls, ok);
                 if (k >= n_paint && plain.find(" " + std::string(id) + " ") != std::string_view::npos) ok &= !kept;
-                if (k < 3 && plain.find(" " + std::string(id) + " ") != std::string_view::npos) ok &= kept;
+                const bool new_box = k == 1 && std::string_view(id) == "i"; // for the background
+                if (k < 3 && !new_box && plain.find(" " + std::string(id) + " ") != std::string_view::npos) ok &= kept;
                 if (!ok) std::fprintf(stderr, "repaint: #%s {%s} '%s' kept=%d\n", id, decls[k], cls.c_str(), kept);
                 CHECK(ok);
             }
@@ -1785,6 +1788,41 @@ void test_tables() {
     CHECK(style("q").font_size == 16.0f && style("q").text_align == TextAlign::Left);
     load("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">" + font);
     CHECK(style("q").font_size == 30.0f && style("q").text_align == TextAlign::Center);
+}
+
+// Inline boxes have margins, borders and padding on their own sides, generated content and a baseline
+void test_inline_boxes() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0; font: 20px/30px sans-serif } p, div { margin: 0; width: 600px }
+        .i { display: inline-block; width: 10px; height: 40px } .e::before { content: ''; display: inline-block; width: 12px; height: 12px }
+        .r { position: relative; top: 5px } .r i { position: absolute; left: 0; top: 0; width: 3px; height: 3px }</style>
+        <p><i class=i id=a0></i><a id=a style="margin-left:7px;padding:2px 5px 3px 11px;border:1px solid red;background:blue">text</a><i class=i id=a1></i></p>
+        <p>x<b class=i id=b1></b></p>
+        <p id=c><span class=e id=c1></span><i class=i id=c2></i></p>
+        <p>word <span class=r id=d>rel<i id=d1></i></span></p>
+        <p><b>one</b><i class=i id=e1 style="position:absolute"></i> two</p>
+        <p style="width:60px"><span id=f style="background:red;padding:0 4px">aaaa bbbb cccc</span></p>
+        <p>x<i class=i id=g1 style="height:10px;vertical-align:6px"></i><i class=i id=g2 style="height:10px"></i></p>
+        <p id=h style="display:inline-block;width:auto"><u style="padding:0 9px 0 0">ab</u><u style="margin-left:4px">cd</u></p>)", Url::parse("https://inline.test/"));
+    b.update();
+    auto rect = [&](const char* id) {
+        Rect r;
+        CHECK(b.layout_root()->node_rect(b.document()->get_element_by_id(id), r));
+        return r;
+    };
+    auto near = [](float x, float y) { return std::fabs(x - y) < 0.1f; };
+    const LayoutBox* a = b.layout_root()->find_box(b.document()->get_element_by_id("a"));
+    CHECK(a && near(a->border_box.x, 17.0f) && near(a->content_box.x, 29.0f) && a->inline_runs.size() == 1);
+    CHECK(a && near(a->inline_runs[0].rect.x, 29.0f) && near(a->border_box.w, a->inline_runs[0].rect.w + 18.0f) && near(a->border_box.h, a->content_box.h + 7.0f));
+    CHECK(near(rect("a1").x, rect("a").x + rect("a").w));
+    CHECK(b.layout_root()->find_box(b.document()->get_element_by_id("b1"))->border_box.y >= 40.0f); // the box stands on the baseline
+    CHECK(near(rect("c1").w, 12.0f) && near(rect("c2").x, 12.0f));
+    CHECK(near(rect("d1").x, rect("d").x) && near(rect("d1").y, rect("d").y) && rect("d").x > 40.0f);
+    CHECK(rect("e1").x > 20.0f);
+    CHECK(rect("f").h > 60.0f && rect("f").w <= 60.0f);
+    CHECK(near(rect("g2").y - rect("g1").y, 6.0f));
+    const Rect h = rect("h");
+    CHECK(h.h < 31.0f && h.w > 13.0f);
 }
 
 // The shorthands of the grid give the same tracks as the single properties
@@ -1974,6 +2012,7 @@ void run_css_tests() {
     test_controls_and_stretching();
     test_tables();
     test_grid_shorthands();
+    test_inline_boxes();
     test_many_style_sheets();
     test_animated_text_color();
     test_hover_events();
