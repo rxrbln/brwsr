@@ -1,15 +1,23 @@
 # Cross-build from the project root using make -f windows/Makefile.
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
+WINDOWS_JIT ?= 1
+WINDOWS_DEPS := build/win
+ifeq ($(WINDOWS_JIT),0)
+BUILD := build/win-nojit
+PACKAGE := brwsr-windows-x64-nojit
+else
 BUILD := build/win
+PACKAGE := brwsr-windows-x64
+endif
 include windows/rivr.mk
 # Reuse the browser source list, dependency files and compilation rule.
 include Makefile
 .DEFAULT_GOAL := windows
 
-SDL ?= $(BUILD)/SDL2-2.32.4/x86_64-w64-mingw32
-OPENSSL ?= $(BUILD)/mingw64
-ANGLE ?= $(BUILD)/angle
+SDL ?= $(WINDOWS_DEPS)/SDL2-2.32.4/x86_64-w64-mingw32
+OPENSSL ?= $(WINDOWS_DEPS)/mingw64
+ANGLE ?= $(WINDOWS_DEPS)/angle
 DIST := $(BUILD)/dist
 RUNTIME_DLLS := $(DIST)/av_libglesv2.dll $(DIST)/SDL2.dll $(DIST)/libssl-3-x64.dll $(DIST)/libcrypto-3-x64.dll
 HOST_CXXFLAGS := -O2 -g1 -std=c++20 -fno-exceptions -fno-rtti -MMD -MP \
@@ -17,7 +25,7 @@ HOST_CXXFLAGS := -O2 -g1 -std=c++20 -fno-exceptions -fno-rtti -MMD -MP \
     -DBRWSR_HAS_SDL2 -DSDL_MAIN_HANDLED -DBRWSR_HAS_OPENSSL
 # Desktop OpenGL for SDL, ANGLE (EGL/GLES) for canvas contexts.
 $(BUILD)/host/src/gfx/gl_renderer.o $(BUILD)/host/src/gfx/webgl.o: HOST_CXXFLAGS += -DBRWSR_HAS_GL
-$(TEST_OBJ): HOST_CXXFLAGS += -DBRWSR_HAS_RIVR_JS -DBRWSR_HAS_GL
+$(TEST_OBJ): HOST_CXXFLAGS += -DBRWSR_HAS_RIVR_JS -DBRWSR_HAS_GL $(WINDOWS_VM_FLAGS)
 $(BUILD)/host/src/gfx/webgl.o $(TEST_OBJ): windows/Makefile
 
 WIN_OBJ := $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/platform/platform_linux.o \
@@ -52,5 +60,5 @@ package: windows $(RUNTIME_DLLS)
 	cp $(SDL)/../LICENSE.txt $(DIST)/SDL2-LICENSE.txt
 	cp $(OPENSSL)/share/licenses/openssl/LICENSE $(DIST)/OpenSSL-LICENSE.txt
 	cp /usr/share/common-licenses/GPL-2 $(DIST)/GPL-2.txt
-	cd $(DIST) && zip -q - brwsr.exe webgl2.html test-webgl2.cmd $(notdir $(RUNTIME_DLLS)) ANGLE-LICENSE.txt SDL2-LICENSE.txt OpenSSL-LICENSE.txt GPL-2.txt > ../brwsr-windows-x64.tmp
-	mv $(BUILD)/brwsr-windows-x64.tmp $(BUILD)/brwsr-windows-x64.zip
+	cd $(DIST) && zip -q - brwsr.exe webgl2.html test-webgl2.cmd $(notdir $(RUNTIME_DLLS)) ANGLE-LICENSE.txt SDL2-LICENSE.txt OpenSSL-LICENSE.txt GPL-2.txt > ../$(PACKAGE).tmp
+	mv $(BUILD)/$(PACKAGE).tmp $(BUILD)/$(PACKAGE).zip

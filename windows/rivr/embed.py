@@ -89,6 +89,11 @@ for reason in ('Uncaught exception', 'Uncaught [exception]'):
 js = replace_once(js, '    exit(1);\n  }\n  void expect(int k)',
                   '    report_windows_js_error("Parser error", msg, true);\n    exit(1);\n  }\n  void expect(int k)')
 
+# Regular expressions have a native compiler independent of the JS tiering flag.
+regex_jit = section(js, '    if (jitProg.supported && maxGrps >= ngrps) {', '    if (isPureLit) {')
+js = replace_once(js, regex_jit, '#ifndef BRWSR_NO_NATIVE_JIT\n' + regex_jit + '#endif\n')
+compile_start = section(js, '[[gnu::cold]] bool JSRuntime::jitCompileBatch(', '\n')
+js = replace_once(js, compile_start, compile_start + '\n#ifdef BRWSR_NO_NATIVE_JIT\n  return false;\n#endif')
 # The existing --stats flag prints compilation details. Trace the first
 # completed native invocation as well so code generation and execution are
 # independently observable with BRWSR_JIT_STATS=1.

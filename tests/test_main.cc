@@ -1839,7 +1839,9 @@ void test_webgl_rendering_context(bool webgl2) {
 void test_rivr_media_jit_and_binary_streaming() {
     // 1. Verify rivr SSA/SIMD JIT media DSP kernels match scalar reference bit-for-bit
     bool jit_ok = brwsr::init_rivr_media_jit();
-#ifdef BRWSR_HAS_RIVR_JS
+#ifdef BRWSR_NO_NATIVE_JIT
+    CHECK(!jit_ok && !brwsr::rivr_media_jit_active());
+#elif defined(BRWSR_HAS_RIVR_JS)
     CHECK(jit_ok && brwsr::rivr_media_jit_active());
 #else
     (void)jit_ok;
@@ -6354,6 +6356,7 @@ void test_rivr_wasm_jit_and_regressions() {
         CHECK(b.scroll_y() >= 1199.0f);
     }
 
+#ifndef BRWSR_NO_NATIVE_JIT
     // 2. rivr Wasm 2.0 + 128-bit SIMD SSA JIT integration in JS (live zero-copy Memory, i64 BigInt, multi-value, SIMD)
     {
         brwsr::Browser b(320, 200, true);
@@ -6429,6 +6432,7 @@ void test_rivr_wasm_jit_and_regressions() {
             CHECK(res == "true|add64,swap,simd,bump|1000000000234|42:9|33|107|107|1|true|131072|12|true");
         }
     }
+#endif
 
     // 3. Interactive <input type="range"> drag (horizontal & vertical, input + change events, CSS --position update)
     {

@@ -72,6 +72,14 @@ constexpr int kMaxLoadedModules = 1024;
 constexpr int kMaxHttpFetches = 1024;
 constexpr int kMaxHttpFetchAttempts = 2048;
 
+bool js_jit_enabled() {
+#ifdef BRWSR_NO_NATIVE_JIT
+    return false;
+#else
+    return std::getenv("BRWSR_NO_JIT") == nullptr;
+#endif
+}
+
 struct EventListener {
     uint64_t    seq = 0;
     std::string type;
@@ -20040,7 +20048,7 @@ void init_dom_bindings(DomBridge* b) {
         std::string code = r->toString(a[0]);
         auto ws = std::make_unique<DomBridge::WorkerState>();
         ws->rt = std::make_unique<JSRuntime>();
-        ws->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
+        ws->rt->jitEnabled = js_jit_enabled();
         JSRuntime* wrt = ws->rt.get();
         // Close Node.js RCE in Web Workers: disable host APIs & strip all Node globals
         sandbox_js_runtime(wrt);
@@ -21410,7 +21418,7 @@ void JsEngine::attach(Document* doc, const std::string& url, int vw, int vh,
     _impl->detach();
     auto st = std::make_shared<Impl::RuntimeState>();
     st->rt = std::make_unique<JSRuntime>();
-    st->rt->jitEnabled = (std::getenv("BRWSR_NO_JIT") == nullptr);
+    st->rt->jitEnabled = js_jit_enabled();
     sandbox_js_runtime(st->rt.get());
     {
         const MemoryProfile mp = active_memory_profile();

@@ -58,7 +58,7 @@ For an online smoke test, open these pages in the address bar.
 
 ### JavaScript and diagnostics
 
-The Windows build requires the embedded rivr JIT. The adapter in
+The default Windows build enables the embedded rivr JIT. The adapter in
 `windows/rivr/embed.py` generates a browser VM under `build/win/generated`
 without the POSIX Node.js shell and event loop. It depends on the source
 layout of the pinned rivr revision. The Windows adapter applies
@@ -97,3 +97,10 @@ The launcher sets Linux's OOM score adjustment to 1000 before executing
 Wine. This makes the browser a preferred target under memory pressure.
 It does not limit memory use. Set `WINE` or `BRWSR_EXE` to select a different
 Wine loader or browser executable.
+
+## Interpreter build
+
+Run `make -f windows/Makefile WINDOWS_JIT=0 package windows-tests` with the same dependencies.
+The interpreter build disables JavaScript, regex and media DSP native compilation and omits the Wasm JIT.
+The archive is `build/win-nojit/brwsr-windows-x64-nojit.zip`. Run
+`wine build/win-nojit/dist/test_brwsr.exe` to check this configuration.
