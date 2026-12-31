@@ -1419,26 +1419,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h) -> bool {
         if (!n) return false;
-        if (!_in_layout_query && _doc && (_doc->needs_style_recompute() || _doc->dirty_layout || !_layout)) {
-            const LayoutBox* existing = _layout ? _layout->find_box(n) : nullptr;
-            // Only bypass throttle if the node is connected & visible (not display:none / detached)
-            bool connected = false;
-            for (const Node* p = n; p; p = p->parent) {
-                if (p == _doc->root.get()) { connected = true; break; }
-            }
-            bool known_hidden = false;
-            if (auto sit = _styles.find(n); sit != _styles.end() && sit->second.display == Display::None) {
-                known_hidden = true;
-            }
-            const bool missing_visible = connected && !known_hidden && !existing && !_layout;
-            const int64_t now_ms = mono_ms();
-            const int64_t min_interval = (!_initial_load_done && _styles.size() > 1000)
-                ? std::clamp<int64_t>(_last_layout_flush_dur_ms * 4, 80, 1500)
-                : 80;
-            if (missing_visible || (now_ms - _last_layout_flush_ms) >= min_interval) {
-                flush_layout();
-            }
-        }
+        if (!n->connected) return false; // no box, whatever the last layout says
+        flush_layout();
         if (n->owner_doc && n->owner_doc != _doc.get()) {
             flush_iframe_layout_if_dirty(n);
             for (const auto& kv : _iframes) {
@@ -1479,23 +1461,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
+        // The used width and height come from the layout box
+        if (n->connected && (prop == "width" || prop == "height")) flush_layout();
         if (_doc->needs_style_recompute() || _styles.empty()) {
-            const int64_t min_interval = (!_initial_load_done && _styles.size() > 1000)
-                ? std::clamp<int64_t>(_last_layout_flush_dur_ms * 4, 80, 1500)
-                : 80;
-            const bool can_throttle = !_styles.empty() && _styles.size() > 1000 &&
-                                      _doc->dirty_style &&
-                                      (!_initial_load_done || !_doc->stylesheets_dirty) &&
-                                      _styles.count(n) > 0 &&
-                                      (mono_ms() - _last_layout_flush_ms) < min_interval;
-            if (!can_throttle) {
-                const int64_t t0 = mono_ms();
-                recompute_styles();
-                const int64_t t1 = mono_ms();
-                _last_layout_flush_ms = t1;
-                _last_layout_flush_dur_ms = std::max<int64_t>(_last_layout_flush_dur_ms, t1 - t0);
-                _doc->dirty_paint = true;
-            }
+            recompute_styles();
+            _doc->dirty_paint = true;
         }
         const ComputedStyle* base_st = nullptr;
         const LayoutBox* box = nullptr;
@@ -2540,10 +2510,11 @@ void Browser::preload_html_subresources(std::string_view html) {
     }
 }
 
+// Brings style and layout up to date if, and only if, something changed
 void Browser::flush_layout() {
-    if (!_doc) return;
+    if (_in_layout_query || !_doc) return;
+    if (!_doc->needs_style_recompute() && !_doc->dirty_layout && _layout) return;
     _in_layout_query = true;
-    const int64_t t0 = mono_ms();
     if (_doc->needs_style_recompute() || _styles.empty()) {
         recompute_styles();
     }
@@ -2556,8 +2527,6 @@ void Browser::flush_layout() {
         _layout_notified = false;
         _layout_node_died = false;
     }
-    _last_layout_flush_ms = mono_ms();
-    _last_layout_flush_dur_ms = std::max<int64_t>(0, _last_layout_flush_ms - t0);
     _in_layout_query = false;
 }
 

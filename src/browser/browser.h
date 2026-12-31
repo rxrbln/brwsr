@@ -394,8 +394,6 @@ private:
     bool  _destroying = false;
     bool _in_layout_query = false;
     bool _layout_node_died = false;
-    int64_t _last_layout_flush_ms = 0;
-    int64_t _last_layout_flush_dur_ms = 0;
     DeviceProfile _profile = DeviceProfile::Desktop;
     float _dpr = 1.0f;
     ViewportMeta _viewport_meta;

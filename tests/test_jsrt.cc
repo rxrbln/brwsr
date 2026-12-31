@@ -330,6 +330,54 @@ void test_real_time_pacing() {
 #endif
 }
 
+// Every read of the layout sees the writes before it, however short ago the last layout was
+void test_layout_reads() {
+    brwsr::Browser b(800, 600, true);
+    CHECK(b.load_html("<html><body style='margin:0'><div id=d style='height:10px'></div><div id=e style='height:5px'>x</div>"
+                      "<div id=w><p id=i style='height:20px;margin:0'>in</p></div><div id=v style='height:10px'></div>"
+                      "<iframe id=f style='border:0;width:400px' srcdoc='<!doctype html><html><body style=\"margin:0\"><div id=g style=\"height:7px\"></div>'></iframe></body></html>",
+                      brwsr::Url::parse("http://127.0.0.1:1/")));
+    b.update();
+    auto expect = [&](const char* code, const char* want) {
+        std::string got, err;
+        if (!b.js_engine().eval(code, &got, &err)) got = "error: " + err;
+        if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want);
+        return got == want;
+    };
+    CHECK(expect("var $ = i => document.getElementById(i), d = $('d'), e = $('e'), v = $('v'), r = [], top_ = n => n.getBoundingClientRect().top;"
+                 "for (let i = 1; i <= 5; i++) { d.style.height = i * 10 + 'px';"
+                 "  r.push([d.getBoundingClientRect().height, d.offsetHeight, top_(e), getComputedStyle(d).height].join(':')); } r.join()",
+                 "10:10:10:10px,20:20:20:20px,30:30:30:30px,40:40:40:40px,50:50:50:50px"));
+    CHECK(expect("r = []; for (const w of [100, 200, 300]) { d.style.width = w + 'px'; r.push(getComputedStyle(d).width); } r.join()", "100px,200px,300px"));
+    CHECK(expect("r = []; for (let i = 0; i < 4; i++) { d.hidden = !d.hidden; r.push(top_(e)); } r.join()", "0,50,0,50"));
+    CHECK(expect("r = []; for (let i = 0; i < 3; i++) { const n = document.createElement('div'); n.style.height = '4px'; d.before(n); r.push(top_(d)); } r.join()",
+                 "4,8,12"));
+
+    // Inside an iframe, also when the page resizes the frame
+    CHECK(expect("var g = $('f').contentDocument.getElementById('g'); r = [];"
+                 "for (const h of [11, 22, 33]) { g.style.height = h + 'px'; r.push(g.getBoundingClientRect().height); }"
+                 "for (const w of [300, 200]) { $('f').style.width = w + 'px'; r.push(g.getBoundingClientRect().width); } r.join()", "11,22,33,300,200"));
+
+    // Reads without a change in between do not lay out again; every layout sets dirty_paint
+    auto* doc = const_cast<brwsr::Document*>(b.document());
+    brwsr::Document* frame = doc->get_element_by_id("f")->iframe_doc.get();
+    CHECK(expect("d.style.height = '60px'; g.style.height = '44px'; [d.offsetHeight, g.offsetHeight].join()", "60,44"));
+    CHECK(doc->dirty_paint && frame->dirty_paint);
+    doc->dirty_paint = frame->dirty_paint = false;
+    CHECK(expect("var sum = 0; for (let i = 0; i < 500; i++) sum += d.offsetHeight + g.offsetHeight + parseInt(getComputedStyle(d).height); sum", "82000"));
+    CHECK(!doc->dirty_paint && !frame->dirty_paint);
+
+    // Elements outside the document have no box
+    CHECK(expect("var n = document.createElement('div'); n.style.height = '9px'; n.innerHTML = '<b>x</b>'; const box = x => [x.getBoundingClientRect().height, x.offsetHeight].join(':');"
+                 "r = [box(n)]; document.body.prepend(n); r.push(box(n)); n.remove(); r.push(box(n), box(n.firstChild)); r.join()", "0:0,9:9,0:0,0:0"));
+
+    // A handler removes nodes of the last layout and reads; then they are destroyed
+    CHECK(expect("r = []; d.remove(); for (const x of [...document.body.children]) if (!x.id) x.remove();"
+                 "$('w').addEventListener('click', () => { r.push(top_(v)); $('w').innerHTML = ''; r.push(top_(v), $('w').offsetHeight); }); top_($('w'))", "5"));
+    b.click_at(5, 15);
+    CHECK(expect("r.join() + ' ' + top_(v)", "25,5,0 5"));
+}
+
 } // namespace
 
 void run_jsrt_tests() {
@@ -340,4 +388,5 @@ void run_jsrt_tests() {
     test_insertion_errors();
     test_timers_and_frames();
     test_real_time_pacing();
+    test_layout_reads();
 }
