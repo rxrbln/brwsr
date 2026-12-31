@@ -112,6 +112,34 @@ private:
     std::thread _thread;
 };
 
+void test_text_decoder_utf8() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("new TextDecoder().decode(new Uint8Array([65,226,130,172]))", "A€"));
+    CHECK(p.expect("(() => { const decoder = new TextDecoder();"
+                   "return decoder.decode(new Uint8Array([226,130]), {stream:true}) + "
+                   "decoder.decode(new Uint8Array([172])); })()", "€"));
+}
+
+void test_class_and_style_rules() {
+    Page p("<html><head></head><body></body></html>");
+    CHECK(p.expect(R"JS((() => {
+        const C = class { constructor(value) { this.value = value; } read() { return this.value; } };
+        const c = new C(42);
+        return c.read();
+    })())JS", "42"));
+    CHECK(p.expect(R"JS((() => {
+        const doc = document.implementation.createHTMLDocument('');
+        const style = doc.createElement('style');
+        doc.head.appendChild(style);
+        const sheet = style.sheet;
+        sheet.insertRule(':where(.item) { color: red; }', 0);
+        const rule = sheet.cssRules[0];
+        return rule instanceof CSSStyleRule && rule instanceof CSSRule &&
+               rule.style instanceof CSSStyleDeclaration && rule.parentStyleSheet === sheet &&
+               rule.selectorText === ':where(.item)' && rule.cssText.includes('color: red');
+    })())JS", "true"));
+}
+
 void test_event_dispatch() {
     Page p("<html><body><div id=a><p id=p><span id=s>x</span></p></div></body></html>");
     CHECK(p.expect("var $ = i => document.getElementById(i), s = $('s'), pp = $('p'); 1", "1"));
@@ -1085,6 +1113,8 @@ void test_fetch_over_http() {
 
 void run_jsrt_tests() {
     if (!brwsr::JsEngine().available()) return;
+    test_text_decoder_utf8();
+    test_class_and_style_rules();
     test_event_dispatch();
     test_dom_writes();
     test_inline_handler_gc();

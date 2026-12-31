@@ -5407,6 +5407,15 @@ constexpr const char* kWebApiPrelude = R"JS(
       };
       return gr;
     }
+    const brace = t.indexOf('{');
+    if (brace > 0 && !t.startsWith('@') && t.endsWith('}')) {
+      const rule = new CSSStyleRule();
+      rule.cssText = raw;
+      rule.selectorText = t.slice(0, brace).trim();
+      rule.style.cssText = t.slice(brace + 1, -1).trim();
+      rule.parentStyleSheet = parentSheet || null;
+      return rule;
+    }
     return {
       type: 1,
       cssText: raw,
@@ -9189,8 +9198,8 @@ R"JS(
 
   // WHATWG Encoding Standard TextDecoder supporting utf-8, utf-16le, utf-16be, and windows-1252
   (function() {
-    let _NativeTD = null;
-    try { if (typeof TextDecoder === 'function') _NativeTD = TextDecoder; } catch (_) {}
+    // The class below shadows the global constructor throughout this scope.
+    const _NativeTD = typeof G.TextDecoder === 'function' ? G.TextDecoder : null;
     const _w1252 = [
       0x20AC,0x0081,0x201A,0x0192,0x201E,0x2026,0x2020,0x2021,
       0x02C6,0x2030,0x0160,0x2039,0x0152,0x008D,0x017D,0x008F,
