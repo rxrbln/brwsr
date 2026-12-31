@@ -5781,9 +5781,11 @@ constexpr const char* kWebApiPrelude = R"JS(
   };
   const _has = Object.hasOwn, _next = Object.getPrototypeOf;
   let _winProps = null;
-  // A member of all windows, not a name of the document at the top
+  // What the browser defines in each window, as it was before the scripts of the page
+  const _windowMembers = new Map();
   const _isWindowMember = (prop) => {
-    for (let o = G; o; o = _next(o)) {
+    if (_windowMembers.has(prop)) return true;
+    for (let o = _next(G); o; o = _next(o)) {
       if (o === _winProps) o = _next(_winProps);
       if (_has(o, prop)) return true;
     }
@@ -9708,8 +9710,8 @@ R"JS(
       get(target, prop) {
         if (prop in target) return target[prop];
         if (isIndex(prop)) return _windowOf(child(+prop)) || undefined;
-        if (typeof prop === 'string' && !_isWindowMember(prop)) return _windowOf(child(prop)) || _H.__brwsr_window_named(prop, false, d);
-        const v = G[prop];
+        if (!_isWindowMember(prop)) return typeof prop === 'string' ? _windowOf(child(prop)) || _H.__brwsr_window_named(prop, false, d) : undefined;
+        const v = _windowMembers.get(prop) || G[prop];
         if (typeof v === 'function' && !(v.prototype && Object.keys(v.prototype).length >= 0 && /^[A-Z]/.test(String(prop)))) {
           if (prop === 'setTimeout' || prop === 'clearTimeout' || prop === 'setInterval' || prop === 'clearInterval' ||
               prop === 'requestAnimationFrame' || prop === 'cancelAnimationFrame' || prop === 'queueMicrotask' ||
@@ -12970,14 +12972,18 @@ R"JS(
     });
   }
   // WebIDL 3.7.6: the interface prototype object names its interface. Lazy globals stay unread
+  for (const name of Object.getOwnPropertyNames(G)) {
+    const d = Object.getOwnPropertyDescriptor(G, name);
+    _windowMembers.set(name, d && typeof d.value === 'function' ? d.value : undefined);
+  }
   // What ECMAScript defines, and the named constructors, are no interfaces
   const _notInterfaces = new Set(('AggregateError Array ArrayBuffer AsyncDisposableStack BigInt BigInt64Array BigUint64Array Boolean DataView Date DisposableStack Error ' +
     'EvalError FinalizationRegistry Float16Array Float32Array Float64Array Function Int8Array Int16Array Int32Array Iterator Map Number Object Promise Proxy RangeError ' +
     'ReferenceError RegExp Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TypeError Uint8Array Uint8ClampedArray Uint16Array Uint32Array URIError ' +
     'WeakMap WeakRef WeakSet Buffer Image Audio Option').split(' '));
-  for (const name of Object.getOwnPropertyNames(G)) {
+  for (const name of _windowMembers.keys()) {
     if (!/^[A-Z][a-z]|^[A-Z]{2,}[A-Za-z]/.test(name) || _notInterfaces.has(name)) continue;
-    const c = Object.getOwnPropertyDescriptor(G, name), p = c && typeof c.value === 'function' ? c.value.prototype : null;
+    const p = typeof _windowMembers.get(name) === 'function' ? _windowMembers.get(name).prototype : null;
     const d = p && typeof p === 'object' ? Object.getOwnPropertyDescriptor(p, Symbol.toStringTag) : null;
     if (d === undefined || (d && d.value === name)) Object.defineProperty(p, Symbol.toStringTag, { value: name, writable: false, enumerable: false, configurable: true });
   }

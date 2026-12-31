@@ -1051,6 +1051,15 @@ void test_frame_names() {
                    ",true,,undefined"));
 }
 
+// The window of a frame has what the browser defines, not what the scripts of the page made
+void test_frame_globals() {
+    Framed p("<script>var early = Object.getOwnPropertyNames(window).filter(n => n !== 'early'); window.cache = {page: 1}; window.realFetch = fetch; window.fetch = () => 'of the page';</script>" +
+             Framed::box("x", "", "<script>window.cache = window.cache || {frame: 1}; document.title = [JSON.stringify(window.cache), 'realFetch' in window, typeof document.defaultView.early].join()</script>"));
+    CHECK(p.expect(p.eval("var w = x.contentWindow; x.contentDocument.title"), "{\"frame\":1},false,undefined"));
+    CHECK(p.expect(p.eval("[cache.page, w.fetch === fetch, typeof w.fetch, fetch()].join()"), "1,false,function,of the page"));
+    CHECK(p.expect(p.eval("early.filter(n => !(n in w)).join()"), ""));
+}
+
 void test_frame_messages() {
     Framed p("<script>var got = []; addEventListener('message', e => { got.push(e); });</script>" +
              Framed::box("x", "sandbox=allow-scripts", R"HTML(<script>
@@ -1507,6 +1516,7 @@ void run_frame_tests() {
     test_frame_reach();
     test_frame_window_proxy();
     test_frame_names();
+    test_frame_globals();
     test_frame_windows();
     test_ancestor_origins();
     test_filled_blank_frames();
