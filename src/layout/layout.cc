@@ -681,7 +681,7 @@ struct LayoutCtx {
 
     void collect_dom_children(const Node* parent, std::vector<const Node*>& out) const {
         for (const auto& ch : parent->children) {
-            if (ch->type == NodeType::Comment) continue;
+            if (!ch->is_element() && !ch->is_text()) continue;
             if (ch->is_element()) {
                 const auto& cst = style_of(ch.get());
                 if (cst.display == Display::None) continue;
@@ -709,7 +709,7 @@ struct LayoutCtx {
         std::string_view sname = slot_node->attr("name");
         bool matched_any = false;
         for (const auto& lc : host->children) {
-            if (lc->type == NodeType::Comment) continue;
+            if (!lc->is_element() && !lc->is_text()) continue;
             if (lc->is_element()) {
                 if (lc->attr("slot") != sname) continue;
                 matched_any = true;
@@ -740,7 +740,7 @@ struct LayoutCtx {
         }
         const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
         for (const auto& ch : children) {
-            if (ch->type == NodeType::Comment) continue;
+            if (!ch->is_element() && !ch->is_text()) continue;
             if (ch->is_element()) {
                 const auto& cst = style_of(ch.get());
                 if (cst.display == Display::None) continue;

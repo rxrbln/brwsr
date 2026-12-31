@@ -1,4 +1,4 @@
-// Compact live DOM tree (Document, Element, Text, Comment)
+// Compact live DOM tree (Document, DocumentType, Element, Text, Comment)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -124,6 +124,7 @@ enum class NodeType : uint8_t {
     Element,
     Text,
     Comment,
+    DocumentType,
 };
 
 struct StringViewHash {
@@ -165,7 +166,7 @@ struct Node {
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
 
-    std::string tag;       // lowercase tag name for Element
+    std::string tag;       // name for Element / DocumentType
     std::string text;      // data for Text / Comment
     std::vector<std::pair<std::string, std::string>> attrs;
     Node* parent = nullptr;
@@ -207,6 +208,10 @@ struct Node {
         : hovered(false), active(false), focused(false), focus_within(false),
           custom_defined(false), dirty_style_subtree(false), connected(false) {}
 
+    // Only doctypes with identifiers need storage. Reuse the otherwise empty
+    // attribute vector without adding fields to every node.
+    std::string_view public_id() const { return attr("public"); }
+    std::string_view system_id() const { return attr("system"); }
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
     bool is_document() const { return type == NodeType::Document; }
@@ -306,6 +311,9 @@ struct Document {
     std::unique_ptr<Node> create_text(std::string_view text);
     std::unique_ptr<Node> create_comment(std::string_view text);
 
+    std::unique_ptr<Node> create_doctype(std::string_view name, std::string_view public_id,
+                                         std::string_view system_id);
+    Node* doctype() const;
     Node* document_element() const;
     Node* head() const;
     Node* body() const;
