@@ -64,6 +64,7 @@
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #endif
 #include <thread>
 #include <unistd.h>
@@ -227,6 +228,72 @@ void test_html_tokenization() {
     auto* node = nulls->body()->first_element_child();
     CHECK(node && node->attr("x") == "a" + replacement + "b");
     CHECK(node && !node->children.empty() && node->children.front()->text == node->attr("x"));
+}
+
+// The SIMD text scan must agree with the scalar one on every input and never
+// read past the end: each text ends where an inaccessible page begins.
+void test_html_text_scan() {
+#if !defined(BRWSR_KRNL) && !defined(_WIN32)
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    void* map = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    CHECK(map != MAP_FAILED);
+    if (map == MAP_FAILED) return;
+    char* guard = static_cast<char*>(map) + page;
+    CHECK(mprotect(guard, page, PROT_NONE) == 0);
+    size_t checked = 0, wrong = 0;
+    auto check = [&](const std::string& text) {
+        char* at = guard - text.size();
+        std::memcpy(at, text.data(), text.size());
+        const std::string_view view(at, text.size());
+        const size_t expect = std::min(text.find('<'), text.size());
+        const bool expect_special = text.find_first_of("&\r") < expect;
+        bool scalar_special = !expect_special, wide_special = !expect_special;
+        const size_t scalar = brwsr::scan_text_run(view, false, scalar_special);
+        const size_t wide = brwsr::scan_text_run(view, true, wide_special);
+        ++checked;
+        if (scalar != expect || wide != expect || scalar_special != expect_special || wide_special != expect_special) {
+            if (!wrong++) std::fprintf(stderr, "text scan: length %zu expects %zu %d, scalar %zu %d, wide %zu %d\n",
+                                       text.size(), expect, expect_special, scalar, scalar_special, wide, wide_special);
+        }
+    };
+    uint32_t seed = 0x9e3779b9u;
+    auto next = [&] { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
+    auto filler = [&](size_t len) {
+        std::string text(len, 'x');
+        for (auto& c : text) {
+            do c = static_cast<char>(next()); while (c == '<' || c == '&' || c == '\r');
+        }
+        return text;
+    };
+    for (size_t len = 0; len <= 200; ++len) {
+        std::string text = filler(len);
+        check(text);
+        for (size_t at = 0; at < len; ++at) {
+            for (char d : {'<', '&', '\r'}) {
+                std::string hit = text;
+                hit[at] = d;
+                check(hit);
+                if (at + 1 < len) hit[at + 1 + next() % (len - at - 1)] = "<&\r"[next() % 3];
+                check(hit);
+            }
+        }
+    }
+    // Every byte value, also those with the high bit set.
+    for (int b = 0; b < 256; ++b) {
+        for (size_t len : {15u, 16u, 17u, 63u, 64u, 65u, 130u}) {
+            check(std::string(len, static_cast<char>(b)));
+            std::string tail = std::string(len, static_cast<char>(b)) + "<";
+            check(tail);
+        }
+    }
+    for (int i = 0; i < 20000; ++i) {
+        std::string text = filler(next() % 600);
+        for (unsigned n = next() % 3; n > 0 && !text.empty(); --n) text[next() % text.size()] = "<&\r"[next() % 3];
+        check(text);
+    }
+    munmap(map, 2 * page);
+    CHECK(checked > 100000 && wrong == 0);
+#endif
 }
 
 void test_html_dom() {
@@ -11371,6 +11438,7 @@ int main(int argc, char** argv) {
     part(test_color);
     part(test_html_dom);
     part(test_html_tokenization);
+    part(test_html_text_scan);
     part(test_css_cascade);
     part(test_layout_flex_grid);
     part(test_modern_css_layout_quirks);

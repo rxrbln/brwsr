@@ -81,5 +81,8 @@ void parse_html_fragment(Document& doc, Node* container, std::string_view html, 
 // Elements nest as written. Names are in lower case here, too
 // With `dom` for scripts: an element without a namespace has none, otherwise it gets that of its place
 void parse_xml(Document& doc, Node* container, std::string_view xml, bool dom = false);
+// Length of the text before the first '<'; `special` tells whether it holds a '&'
+// or CR. `wide` selects the SIMD scan of the tokenizer, where there is one, for tests.
+size_t scan_text_run(std::string_view text, bool wide, bool& special);
 
 } // namespace brwsr

@@ -14,6 +14,9 @@
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(BRWSR_KRNL) && !defined(_WIN32)
 #include <immintrin.h>
 #define BRWSR_WIDE_TEXT_SCAN
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#define BRWSR_NEON_TEXT_SCAN
 #endif
 
 namespace brwsr {
@@ -95,6 +98,53 @@ size_t plain_text_length(std::string_view s) {
     return i;
 }
 #endif
+
+// Length of the `n` bytes at `p` before the first '<'. `special` tells whether
+// a '&' or CR comes before it, which need entity or newline processing.
+size_t text_run_scalar(const char* p, size_t n, bool& special) {
+    size_t i = 0;
+    special = false;
+    for (; i < n && p[i] != '<'; ++i) special |= p[i] == '&' || p[i] == '\r';
+    return i;
+}
+
+#ifdef BRWSR_NEON_TEXT_SCAN
+// NEON is part of every AArch64 CPU. One pass finds the end of the text and
+// all delimiters in it. Positions come from the minimum of lane indexes, not
+// from bit masks, so lane order does not matter and big-endian works as well.
+size_t text_run_neon(const char* text, size_t n, bool& special) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(text);
+    const uint8x16_t lt = vdupq_n_u8('<'), amp = vdupq_n_u8('&'), cr = vdupq_n_u8('\r');
+    static constexpr uint8_t kLanes[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const uint8x16_t lanes = vld1q_u8(kLanes);
+    uint8x16_t seen = vdupq_n_u8(0);
+    size_t i = 0;
+    for (; n - i >= 16; i += 16) {
+        const uint8x16_t bytes = vld1q_u8(p + i);
+        const uint8x16_t ends = vceqq_u8(bytes, lt);
+        uint8x16_t delims = vorrq_u8(vceqq_u8(bytes, amp), vceqq_u8(bytes, cr));
+        if (vmaxvq_u8(ends)) {
+            const uint8_t first = vminvq_u8(vorrq_u8(vandq_u8(ends, lanes), vmvnq_u8(ends)));
+            delims = vandq_u8(delims, vcltq_u8(lanes, vdupq_n_u8(first)));
+            special = vmaxvq_u8(vorrq_u8(seen, delims)) != 0;
+            return i + first;
+        }
+        seen = vorrq_u8(seen, delims);
+    }
+    bool tail = false;
+    i += text_run_scalar(text + i, n - i, tail);
+    special = tail || vmaxvq_u8(seen) != 0;
+    return i;
+}
+#endif
+
+size_t text_run(std::string_view s, bool& special) {
+#ifdef BRWSR_NEON_TEXT_SCAN
+    return text_run_neon(s.data(), s.size(), special);
+#else
+    return text_run_scalar(s.data(), s.size(), special);
+#endif
+}
 
 struct HtmlParser {
     Document& doc;
@@ -257,6 +307,15 @@ struct HtmlParser {
                     }
                     lt = remaining.find('<', 256);
                 }
+#elif defined(BRWSR_NEON_TEXT_SCAN)
+                bool special;
+                size_t lt = text_run(remaining, special);
+                if (!special) {
+                    append_text(remaining.substr(0, lt));
+                    pos += lt;
+                    continue;
+                }
+                if (lt == remaining.size()) lt = std::string_view::npos;
 #else
                 size_t lt = remaining.find('<');
 #endif
@@ -761,6 +820,11 @@ std::string decode_entities(std::string_view input, bool attribute) {
 
 std::string decode_html_entities(std::string_view input) {
     return decode_entities(input, false);
+}
+
+size_t scan_text_run(std::string_view text, bool wide, bool& special) {
+    if (wide) return text_run(text, special);
+    return text_run_scalar(text.data(), text.size(), special);
 }
 
 #ifdef BRWSR_TEST_TOKENIZER
