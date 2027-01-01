@@ -19,7 +19,7 @@ R"JS(
       const stream = !!(options && options.stream);
       if (input === undefined) input = new Uint8Array(0);
       else if (ArrayBuffer.isView(input)) input = input instanceof Uint8Array ? input : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
-      else if (input instanceof ArrayBuffer || (typeof G.SharedArrayBuffer === 'function' && input instanceof G.SharedArrayBuffer)) input = new Uint8Array(input);
+      else if (_H.__brwsr_is_buffer(input)) input = new Uint8Array(input);
       else throw new TypeError("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.");
       const text = _decodeBytes(input, this.#name, this.#flags | (stream ? 4 : 0), this.#state);
       if (text === null) throw new TypeError("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.");
