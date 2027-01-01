@@ -196,7 +196,23 @@ void TileCache::trim_to_max_tiles() {
     }
 }
 
-uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
+namespace {
+
+uint64_t hash_cmd(uint64_t h, const DrawCmd& cmd, std::vector<Place>* places) {
+    const auto mix_at = [&](float v, Place::Axis axis) {
+        if (places) places->push_back({v, axis});
+        else fnv_mix_float(h, v);
+    };
+    const auto mix_place = [&](const Rect& r) {
+        mix_at(r.x, Place::X);
+        mix_at(r.y, Place::Y);
+        mix_at(r.w, Place::Size);
+        mix_at(r.h, Place::Size);
+    };
+    const auto mix_if_any = [&](const Rect& r) {
+        if (r.empty()) fnv_mix_rect(h, r);
+        else mix_place(r);
+    };
     const auto mix_filters = [&h](const FilterList& filters) {
         for (const FilterOp& f : filters) {
             fnv_mix_u32(h, static_cast<uint32_t>(f.kind));
@@ -207,7 +223,7 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         }
     };
     fnv_mix_u32(h, static_cast<uint32_t>(cmd.op) + 0x300u);
-    fnv_mix_rect(h, cmd.rect);
+    mix_place(cmd.rect);
     fnv_mix_color(h, cmd.color);
     fnv_mix_radii(h, cmd.effective_radii());
     fnv_mix_float(h, cmd.opacity);
@@ -230,7 +246,7 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         fnv_mix_float(h, cmd.shadow_dy);
         fnv_mix_float(h, cmd.shadow_spread);
         fnv_mix_u32(h, cmd.shadow_inset ? 1u : 0u);
-        for (float v : {cmd.shadow_cut.x, cmd.shadow_cut.y, cmd.shadow_cut.w, cmd.shadow_cut.h}) fnv_mix_float(h, v);
+        mix_if_any(cmd.shadow_cut);
         fnv_mix_radii(h, cmd.shadow_cut_radii);
         break;
     case DrawOp::Backdrop:
@@ -280,8 +296,8 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         break;
     case DrawOp::Image:
         fnv_mix_u32(h, (cmd.repeat_x ? 1u : 0u) | (cmd.repeat_y ? 2u : 0u));
-        fnv_mix_rect(h, cmd.object);
-        fnv_mix_rect(h, cmd.tile);
+        mix_if_any(cmd.object);
+        mix_if_any(cmd.tile);
         fnv_mix_float(h, cmd.filter_invert);
         fnv_mix_float(h, cmd.filter_brightness);
         fnv_mix_float(h, cmd.filter_grayscale);
@@ -312,25 +328,37 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
     case DrawOp::PushClip:
         if (cmd.clip_geo) {
             fnv_mix_u32(h, static_cast<uint32_t>(cmd.clip_geo->shape) + (cmd.clip_geo->even_odd ? 0x10u : 0u));
-            fnv_mix_float(h, cmd.clip_geo->cx);
-            fnv_mix_float(h, cmd.clip_geo->cy);
+            mix_at(cmd.clip_geo->cx, Place::X);
+            mix_at(cmd.clip_geo->cy, Place::Y);
             fnv_mix_float(h, cmd.clip_geo->rx);
             fnv_mix_float(h, cmd.clip_geo->ry);
             fnv_mix_u64(h, cmd.clip_geo->poly.size());
             for (const auto& pt : cmd.clip_geo->poly) {
-                fnv_mix_float(h, pt.first);
-                fnv_mix_float(h, pt.second);
+                mix_at(pt.first, Place::X);
+                mix_at(pt.second, Place::Y);
             }
         }
         break;
     case DrawOp::PushTransform:
-        for (float v : cmd.transform.v) fnv_mix_float(h, v);
+        for (int i = 0; i < 9; ++i)
+            if (!places || !cmd.transform.affine() || (i != 4 && i != 5)) fnv_mix_float(h, cmd.transform.v[i]);
+        if (places && cmd.transform.affine()) { // where it puts the corner of its box
+            float x = cmd.rect.x, y = cmd.rect.y;
+            cmd.transform.map(x, y);
+            mix_at(x, Place::X);
+            mix_at(y, Place::Y);
+        }
         break;
     default:
         break;
     }
     return h;
 }
+
+} // namespace
+
+uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) { return hash_cmd(h, cmd, nullptr); }
+uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd, std::vector<Place>& places) { return hash_cmd(h, cmd, &places); }
 
 void TileCache::update_snapshot(const DisplayList& dl, float scale) {
     if (_snapshot && _snapshot->generation == dl.generation && _snapshot->scale == scale) return;

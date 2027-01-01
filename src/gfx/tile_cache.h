@@ -46,6 +46,14 @@ struct SurfaceTile {
 // Continues hash `h` with everything about a command that affects its pixels.
 uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd);
 
+// The same without the places in the page, which go into `places`: what has only moved has the same hash
+struct Place {
+    enum Axis : uint8_t { X, Y, Size };
+    float v = 0.0f;
+    Axis  axis = Size;
+};
+uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd, std::vector<Place>& places);
+
 class TileCache {
 public:
     static constexpr int kTileHeight = 512;

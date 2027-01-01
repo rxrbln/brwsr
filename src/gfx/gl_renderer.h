@@ -27,6 +27,7 @@ public:
     void set_gpu_effects(bool on);
     // Textures of layers that were drawn in memory and uploaded
     uint64_t layers_painted() const;
+    static constexpr size_t kMaxLayerBytes = size_t{128} << 20; // of their textures
     void render(const DisplayList& dl, FontEngine& fonts, int viewport_w, int viewport_h);
     void render_tiled(TileCache& cache, const DisplayList& dl, FontEngine& fonts,
                       float scroll_y, float chrome_y, int scroll_dir,

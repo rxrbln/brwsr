@@ -1568,12 +1568,15 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& out, flo
     if (fixed) out.push_back(push_move_cmd(true));
     else if (sticky) out.push_back(push_move_cmd(false, box.sticky));
     // Inside of that: its own motion is what the layer has
-    const bool own = own_layers && *own_layers && part == PlanePart::None && !is_root && !around.grouped && (box.style->filters || box.style->backdrop_filters) && (*own_layers)(box);
-    if (own) out.push_back(push_own_cmd());
+    const ComputedStyle& st = *box.style;
+    const bool may = own_layers && *own_layers && part == PlanePart::None && !is_root && !around.grouped &&
+                     (st.opacity < 1.0f || st.filters || st.backdrop_filters || st.has_any_transform());
+    const OwnKind own = may ? (*own_layers)(box) : OwnKind::None;
+    if (own != OwnKind::None) out.push_back(push_own_cmd(own));
     around.fixed |= fixed;
     around.sticky |= sticky;
     paint_context_content(box, out, inherited_opacity, around, is_root, scratch, sc_depth, part);
-    if (own) out.push_back(pop_move_cmd());
+    if (own != OwnKind::None) out.push_back(pop_move_cmd());
     if (fixed || sticky) out.push_back(pop_move_cmd());
 }
 

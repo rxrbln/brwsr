@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -428,29 +429,46 @@ struct GlRenderer::Impl {
     std::unordered_map<uint64_t, FallbackGradEntry> fallback_grad_tex;
 
     // Layers of sticky, fixed and chrome content, drawn once by the software rasteriser.
-    static constexpr size_t kMaxLayerTexBytes = size_t{128} << 20;
     struct LayerTex {
         GLuint   tex = 0;
         int      x = 0, y = 0, w = 0, h = 0; // position in the scaled coordinates of the list
         uint64_t last_used = 0;
+        float    at_x = 0.0f, at_y = 0.0f; // where the content was in the page
+        std::vector<Place> places;
         // What the GPU made of it with these filters, for `area` in the same coordinates
         FilterList filters;
         gfx::Area  area;
         gfx::Image filtered;
     };
-    std::unordered_map<uint64_t, LayerTex> layer_tex;
+    using LayerTexes = std::map<std::pair<uint64_t, uint64_t>, LayerTex>; // by hash, with a number for equal ones in other places
+    LayerTexes layer_tex;
     size_t layer_tex_bytes = 0;
     uint64_t layers_painted = 0;
+
+    // Whether it shows the same content, which may have moved since. Between whole pixels only for what goes on moving.
+    static bool shows(const LayerTex& e, const std::vector<Place>& places, const Rect& content, float scale, bool moves) {
+        const float dx = content.x - e.at_x, dy = content.y - e.at_y;
+        const auto whole = [scale](float d) { return std::fabs(d * scale - std::round(d * scale)) < 1.0f / 256.0f; };
+        if (places.size() != e.places.size() || (!moves && !(whole(dx) && whole(dy)))) return false;
+        const float most = moves ? 1.0f / 32.0f : 1.0f / 1024.0f;
+        for (size_t i = 0; i < places.size(); ++i) {
+            const Place &a = e.places[i], &b = places[i];
+            const float moved = a.axis == Place::X ? dx : a.axis == Place::Y ? dy : 0.0f;
+            if (a.axis != b.axis || !(std::fabs(b.v - a.v - moved) <= most)) return false;
+        }
+        return true;
+    }
 
     // Returns the texture of the layer starting at command `push`, or null if nothing is visible. With `on_gpu` its filters
     // are applied by the GPU, which sets `failed` if it can not.
     const LayerTex* ensure_layer_tex(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
-                                     FontEngine& fonts, float scale, Rect visible, int vw, int vh, bool on_gpu, bool& failed) {
+                                     FontEngine& fonts, float scale, Rect visible, int vw, int vh, bool on_gpu, bool moves, bool& failed) {
         const GroupInfo& g = *index.group_at(push);
         const FilterList& filters = cmds[push].layer->filters;
         const auto grown = [](const Rect& r, float by) { return Rect{r.x - by, r.y - by, r.w + by * 2.0f, r.h + by * 2.0f}; };
         const float reach = filter_outset(filters);
         const Rect content = grown(g.content, 1.0f / scale), whole = grown(g.content, reach + 1.0f / scale);
+        if (rect_intersect(whole, visible).empty()) return nullptr;
         // A layer that is not much larger than the window is drawn whole, so scrolling reuses it.
         const float budget = 4.0f * static_cast<float>(vw) * static_cast<float>(vh);
         GLint max_side = 0;
@@ -460,9 +478,9 @@ struct GlRenderer::Impl {
             visible = whole;
         } else {
             const float block = 256.0f / scale;
-            const float x0 = std::floor(visible.x / block) * block, y0 = std::floor(visible.y / block) * block;
-            visible = rect_intersect(whole, {x0, y0, std::ceil((visible.x + visible.w) / block) * block - x0,
-                                             std::ceil((visible.y + visible.h) / block) * block - y0});
+            const float x0 = g.content.x + std::floor((visible.x - g.content.x) / block) * block, y0 = g.content.y + std::floor((visible.y - g.content.y) / block) * block;
+            visible = rect_intersect(whole, {x0, y0, std::ceil((visible.x + visible.w - x0) / block) * block,
+                                             std::ceil((visible.y + visible.h - y0) / block) * block});
             if (visible.empty()) return nullptr;
         }
         const Rect shown = visible;
@@ -475,16 +493,20 @@ struct GlRenderer::Impl {
         head.rect = visible;
         head.blur = scale;
         head.radius = scale;
-        key = hash_draw_cmd(key, head);
-        for (size_t i = push + 1; i < g.end; ++i) key = hash_draw_cmd(key, cmds[i]);
-        auto it = layer_tex.find(key);
-        if (it == layer_tex.end()) {
+        std::vector<Place> places;
+        key = hash_draw_cmd(key, head, places);
+        for (size_t i = push + 1; i < g.end; ++i) key = hash_draw_cmd(key, cmds[i], places);
+        auto it = layer_tex.lower_bound({key, 0});
+        // Two with other filters do not take turns with one result
+        while (it != layer_tex.end() && it->first.first == key && !(shows(it->second, places, g.content, scale, moves) &&
+                                                                    (!on_gpu || it->second.last_used != frame_tick || it->second.filters == filters))) ++it;
+        if (it == layer_tex.end() || it->first.first != key) {
             LayerBitmap bm;
             const auto start = std::chrono::steady_clock::now();
             if (!SoftwareRenderer::render_layer(cmds, index, push, fonts, scale, visible, bm, !on_gpu)) return nullptr;
             if (!on_gpu && !filters.empty()) gpu_accel.add_filter_time(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
             const size_t bytes = bm.rgba.size();
-            while (!layer_tex.empty() && layer_tex_bytes + bytes > kMaxLayerTexBytes) {
+            while (!layer_tex.empty() && layer_tex_bytes + bytes > GlRenderer::kMaxLayerBytes) {
                 auto victim = layer_tex.begin();
                 for (auto lt = layer_tex.begin(); lt != layer_tex.end(); ++lt)
                     if (lt->second.last_used < victim->second.last_used) victim = lt;
@@ -492,6 +514,8 @@ struct GlRenderer::Impl {
             }
             LayerTex e;
             e.x = bm.x; e.y = bm.y; e.w = bm.w; e.h = bm.h;
+            e.at_x = g.content.x; e.at_y = g.content.y;
+            e.places = std::move(places);
             glGenTextures(1, &e.tex);
             glBindTexture(GL_TEXTURE_2D, e.tex);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -502,16 +526,17 @@ struct GlRenderer::Impl {
             if (gpu_accel.available()) gpu_accel.invalidate_tex0();
             layer_tex_bytes += bytes;
             ++layers_painted;
-            it = layer_tex.emplace(key, e).first;
+            it = layer_tex.emplace(std::pair{key, layers_painted}, std::move(e)).first;
         }
         it->second.last_used = frame_tick;
-        if (on_gpu) failed = !filter_layer(it->second, filters, scale, shown);
+        if (on_gpu) failed = !filter_layer(it->second, filters, scale, {shown.x - g.content.x + it->second.at_x, shown.y - g.content.y + it->second.at_y, shown.w, shown.h});
         return &it->second;
     }
 
     bool filter_layer(LayerTex& e, const FilterList& filters, float scale, const Rect& shown) {
-        const gfx::Area want{static_cast<int>(std::floor(shown.x * scale)), static_cast<int>(std::floor(shown.y * scale)),
-                             static_cast<int>(std::ceil((shown.x + shown.w) * scale)), static_cast<int>(std::ceil((shown.y + shown.h) * scale))};
+        constexpr float off = 1.0f / 64.0f; // the places of what moves are not exact
+        const gfx::Area want{static_cast<int>(std::floor(shown.x * scale + off)), static_cast<int>(std::floor(shown.y * scale + off)),
+                             static_cast<int>(std::ceil((shown.x + shown.w) * scale - off)), static_cast<int>(std::ceil((shown.y + shown.h) * scale - off))};
         const bool same = e.filtered.texture && e.filters == filters && e.area.x0 == want.x0 && e.area.y0 == want.y0 &&
                           e.area.x1 == want.x1 && e.area.y1 == want.y1;
         if (same) return true;
@@ -529,8 +554,7 @@ struct GlRenderer::Impl {
         return ok;
     }
 
-    std::unordered_map<uint64_t, LayerTex>::iterator
-    drop_layer_tex(std::unordered_map<uint64_t, LayerTex>::iterator it) {
+    LayerTexes::iterator drop_layer_tex(LayerTexes::iterator it) {
         glDeleteTextures(1, &it->second.tex);
         gpu_accel.release_filtered(it->second.filtered);
         if (gpu_accel.available()) gpu_accel.invalidate_tex0();
@@ -1122,6 +1146,7 @@ struct GlRenderer::Impl {
         std::vector<Inner> groups;
         Planar m; // after adding shift_y
         bool  direct = true;
+        float step = 0.0f;    // of sizes that change: glyphs and layers are kept for steps above this one
         float scale = 1.0f;   // of direct drawing, else 1
         float stretch = 1.0f; // largest scale of what is left to GL
 
@@ -1158,22 +1183,28 @@ struct GlRenderer::Impl {
         float width(float w) const { return direct ? snap_width(w * scale) : w; }
         // Window bounds of a mapped rect.
         Rect bounds(const Rect& r) const { return direct ? r : m.bounds(r); }
+        // Sizes between two steps are made smaller by the GPU, four steps to the double size.
+        float stepped(float s) const {
+            return step > 0.0f && s > 0.0f ? step * std::exp2(std::max(0.0f, std::ceil(std::log2(s / step) * 4.0f - 0.01f)) * 0.25f) : s;
+        }
         // Glyph pixels per mapped unit. Sizes the font engine does not have are drawn from the nearest one.
         float glyph_scale(float font_size) const {
-            const float want = font_size * scale * stretch;
-            if (direct && want >= kMinGlyphPx && want <= kMaxGlyphPx) return 1.0f;
+            const float want = font_size * stepped(scale * stretch);
+            if (direct && want == font_size * scale && want >= kMinGlyphPx && want <= kMaxGlyphPx) return 1.0f;
             return want > 0.0f ? std::clamp(want, kMinGlyphPx, kMaxGlyphPx) / (font_size * scale) : 1.0f;
         }
     };
 
     void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
                      float shift_y, Rect initial_clip, int vw, int vh,
-                     const Planar& base_xform = {}) {
+                     const Planar& base_xform = {}, OwnKind own = OwnKind::None) {
         if (cmds.empty() || initial_clip.empty()) return;
         const bool use_gpu = gpu_accel.available();
 
         // Pre-populate glyph atlas ONLY for visible Text commands intersecting initial_clip +- 48px
         View pre(base_xform, shift_y);
+        const float step = own == OwnKind::Scales ? base_xform.v[0] : 0.0f;
+        pre.step = step;
         for (const auto& cmd : cmds) {
             if (cmd.op == DrawOp::PushTransform) { pre.push(cmd); continue; }
             if (cmd.op == DrawOp::PopTransform) { pre.pop(); continue; }
@@ -1199,6 +1230,7 @@ struct GlRenderer::Impl {
         clip_is_rounded.push_back(false);
 
         View view(base_xform, shift_y);
+        view.step = step;
         auto sync_xform = [&]() {
             if (use_gpu) {
                 if (view.direct) gpu_accel.clear_transform();
@@ -1310,25 +1342,27 @@ struct GlRenderer::Impl {
                 if (!view.m.finite() || !view.m.invert(inv)) break;
                 Rect visible = inv.bounds(clip);
                 const Rect shown = rect_intersect(visible, {g.content.x, g.content.y + shift_y, g.content.w, g.content.h});
-                float scale = view.m.stretch(shown);
+                float scale = view.stepped(view.m.stretch(shown));
                 // Close to the viewer it has no limit
                 if (!view.m.affine() && !shown.empty()) scale = std::min(scale, std::sqrt(4.0f * static_cast<float>(vw) * static_cast<float>(vh) / (shown.w * shown.h)));
                 if (!(scale > 1e-4f)) break;
                 visible.y -= shift_y;
                 bool on_gpu = use_gpu && !cmd.layer->filters.empty() && gpu_accel.has_effects(), failed = false;
-                const LayerTex* lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, on_gpu, failed);
+                const LayerTex* lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, on_gpu, own >= OwnKind::Moves, failed);
                 if (failed) {
                     on_gpu = false;
-                    lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, false, failed);
+                    lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, false, own >= OwnKind::Moves, failed);
                 }
                 if (!lt) break;
                 const float is = 1.0f / scale;
                 const gfx::Area a = on_gpu ? lt->area : gfx::Area{lt->x, lt->y, lt->x + lt->w, lt->y + lt->h};
                 const float aw = static_cast<float>(a.x1 - a.x0), ah = static_cast<float>(a.y1 - a.y0);
-                Rect r{static_cast<float>(a.x0) * is, static_cast<float>(a.y0) * is + shift_y, aw * is, ah * is};
-                const bool aligned = view.direct;
+                Rect r{static_cast<float>(a.x0) * is + g.content.x - lt->at_x, static_cast<float>(a.y0) * is + g.content.y - lt->at_y + shift_y, aw * is, ah * is};
+                const bool aligned = view.direct && scale == view.scale;
                 if (aligned) { // one texel per pixel
                     r = {snap_px(r.x * scale + view.m.v[4]), snap_px(r.y * scale + view.m.v[5]), aw, ah};
+                } else if (view.direct) { // of another size
+                    r = {r.x * view.scale + view.m.v[4], r.y * view.scale + view.m.v[5], r.w * view.scale, r.h * view.scale};
                 }
                 if (on_gpu) {
                     gpu_accel.draw_filtered(lt->filtered, r, cmd.layer->opacity, cmd.layer->blend);
@@ -1795,7 +1829,7 @@ void GlRenderer::render(const DisplayList& dl, FontEngine& fonts, int vw, int vh
             sclip = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
             if (sclip.empty()) return;
         }
-        _impl->render_cmds(sl.cmds, fonts, sl.shift(0.0f), sclip, vw, vh);
+        _impl->render_cmds(sl.cmds, fonts, sl.shift(0.0f), sclip, vw, vh, {}, sl.own);
     };
     for (const auto& sl : dl.layers) draw_layer(sl);
     _impl->render_cmds(dl.chrome_cmds, fonts, 0.0f, full_clip, vw, vh);
@@ -1940,7 +1974,7 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
                 sclip = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
                 if (sclip.empty()) return;
             }
-            _impl->render_cmds(sl.cmds, fonts, sl.shift(vt.scroll_y), sclip, vw, vh, view_xform);
+            _impl->render_cmds(sl.cmds, fonts, sl.shift(vt.scroll_y), sclip, vw, vh, view_xform, sl.own);
         };
         for (const auto& sl : dl.layers) draw_layer(sl);
     } else {
@@ -1956,7 +1990,7 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
                 sclip = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
                 if (sclip.empty()) return;
             }
-            _impl->render_cmds(sl.cmds, fonts, vt.chrome_y + sl.shift(vt.scroll_y), sclip, vw, vh);
+            _impl->render_cmds(sl.cmds, fonts, vt.chrome_y + sl.shift(vt.scroll_y), sclip, vw, vh, {}, sl.own);
         };
         for (const auto& sl : dl.layers) draw_layer(sl);
     }

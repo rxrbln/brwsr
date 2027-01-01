@@ -1910,6 +1910,79 @@ void test_gl_backdrop(Both& t) {
     }
 }
 
+// What moves, fades or turns in a layer of its own keeps its picture, and looks as in the page where it stands still
+void test_gl_changing_layers(Both& t) {
+    struct Look { float x = 0.0f, y = 0.0f, opacity = 1.0f, scale = 1.0f; OwnKind own = OwnKind::Plain; };
+    const auto list = [](const Look& l) {
+        DisplayList dl;
+        dl.fill_rect({0, 0, 640, 420}, Color::rgb(230, 190, 40));
+        std::vector<DrawCmd> c;
+        if (l.scale != 1.0f) {
+            const float m[6] = {l.scale, 0, 0, l.scale, 200 * (1 - l.scale), 150 * (1 - l.scale)};
+            DisplayList::push_transform_into(c, m, {100, 100, 200, 100});
+        }
+        if (l.opacity < 1.0f) c.push_back(layer_cmd(l.opacity, BlendMode::Normal, {}));
+        DisplayList::fill_rect_into(c, {100.3f + l.x, 100.3f + l.y, 200, 100}, Color::rgb(20, 60, 150), 8.0f);
+        for (int i = 0; i < 4; ++i) {
+            DrawCmd text;
+            text.op = DrawOp::Text;
+            text.rect = {110.4f + l.x, 105.6f + l.y + 21.3f * static_cast<float>(i), 180, 20};
+            text.text = "Moving text, 1234";
+            text.font_size = 15.0f;
+            text.color = Color::white();
+            c.push_back(text);
+        }
+        if (l.opacity < 1.0f) DisplayList::pop_layer_into(c);
+        if (l.scale != 1.0f) DisplayList::pop_transform_into(c);
+        if (l.own == OwnKind::None) {
+            dl.cmds.insert(dl.cmds.end(), c.begin(), c.end());
+        } else {
+            MovingLayer own;
+            own.own = l.own;
+            own.cmds = std::move(c);
+            dl.layers.push_back(std::move(own));
+        }
+        return dl;
+    };
+    const auto painted = [&](const Look& l) {
+        const uint64_t before = t.gl.layers_painted();
+        t.draw(list(l));
+        return t.gl.layers_painted() - before;
+    };
+    for (const float opacity : {1.0f, 0.99f, 0.5f})
+        for (const float x : {0.0f, 0.4f, 7.0f, 7.45f}) { // text as in the tiles, which software paints
+            painted({x, -x, opacity});
+            CHECK(t.same(0, 0, kGlW, kGlH, 2));
+        }
+    // Half a pixel further the same picture is used, and for a page that does not move on another one
+    for (int i = 0; i < 30; ++i) CHECK(painted({0.37f * static_cast<float>(i), 1000.0f / 64.0f * static_cast<float>(i % 7), 0.02f * static_cast<float>(i) + 0.1f, 1.0f, OwnKind::Moves}) == 0);
+    CHECK(painted({0.25f, 0.0f, 0.3f, 1.0f, OwnKind::None}) == 1);
+    CHECK(t.same(0, 0, kGlW, kGlH, 2));
+    CHECK(painted({12.25f, 5.0f, 0.3f, 1.0f, OwnKind::None}) == 0);
+    CHECK(t.same(0, 0, kGlW, kGlH, 2));
+    // A few pictures for all sizes
+    uint64_t sizes = 0;
+    for (int i = 0; i <= 40; ++i) {
+        sizes += painted({0, 0, 0.8f, 0.5f + static_cast<float>(i) * 0.03f, OwnKind::Scales});
+        const float s = 0.5f + static_cast<float>(i) * 0.03f; // right of the text
+        CHECK(t.same(200 + static_cast<int>(65 * s), 150 - static_cast<int>(30 * s), 200 + static_cast<int>(85 * s), 150 + static_cast<int>(30 * s), 3));
+    }
+    CHECK(sizes >= 2 && sizes <= 4);
+    painted({0, 0, 0.8f, 1.0f, OwnKind::Scales}); // with the size that it has without the transform
+    CHECK(t.same(0, 0, kGlW, kGlH, 2));
+    CHECK(painted({5000, 0, 0.33f, 1.0f, OwnKind::None}) == 0); // not in the window
+    // The same content in other places shares one picture, unless the filters differ
+    DisplayList dots;
+    for (int i = 0; i < 300; ++i) {
+        dots.cmds.push_back(layer_cmd(0.5f, BlendMode::Normal, {}));
+        DisplayList::fill_rect_into(dots.cmds, {static_cast<float>(i % 30) * 20.0f, static_cast<float>(i / 30) * 30.0f, 12, 12}, Color::rgb(90, 20, 120), 6.0f);
+        DisplayList::pop_layer_into(dots.cmds);
+    }
+    const uint64_t before = t.gl.layers_painted();
+    t.draw(dots);
+    CHECK(t.gl.layers_painted() - before == 1 && t.same(0, 0, kGlW, kGlH, 2));
+}
+
 // Filters of a layer run on the GPU from its content, which stays the same while they are animated
 void test_gl_filtered_layers(Both& t) {
     using K = FilterOp::Kind;
@@ -1952,13 +2025,13 @@ void test_gl_filtered_layers(Both& t) {
     t.gl.set_gpu_effects(true);
     uint64_t painted = t.gl.layers_painted();
     for (int i = 0; i < 40; ++i) {
-        t.draw(list({op(K::Blur, 2.0f + static_cast<float>(i) * 0.7f)}, 1.0f, BlendMode::Normal, 0.0f, 7.0f));
+        t.draw(list({op(K::Blur, 2.0f + static_cast<float>(i) * 0.7f)}, 1.0f, BlendMode::Normal, 0.0f, 7.5f));
         CHECK(t.same(0, 0, kGlW, kGlH, 3));
     }
     CHECK(t.gl.layers_painted() - painted == 1);
     painted = t.gl.layers_painted();
     for (int i = 0; i < 10; ++i) { // so does a shadow that moves
-        t.draw(list({shadow(static_cast<float>(i) * 3.0f, 8, 2.0f + static_cast<float>(i))}, 1.0f, BlendMode::Normal, 0.0f, 7.0f));
+        t.draw(list({shadow(static_cast<float>(i) * 3.0f, 8, 2.0f + static_cast<float>(i))}, 1.0f, BlendMode::Normal, 0.0f, 7.5f));
         CHECK(t.same(0, 0, kGlW, kGlH, 3));
     }
     CHECK(t.gl.layers_painted() == painted); // the content is the one of the blurs
@@ -3530,6 +3603,7 @@ void run_gfx_tests() {
         test_gl_elliptical_radii(t);
         test_gl_same_shapes(t);
         test_gl_backdrop(t);
+        test_gl_changing_layers(t);
         test_gl_filtered_layers(t);
         test_gl_partial_upload(t);
     });
