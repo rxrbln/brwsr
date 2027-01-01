@@ -4692,13 +4692,13 @@ void test_agent3_web_platform_apis() {
 
                 globalThis.__blockPop = true;
                 p1.showPopover();
-                const blockedPop = !p1.__brwsr_popover_open;
+                const blockedPop = !p1.matches(':popover-open');
 
                 globalThis.__blockPop = false;
                 pM.showPopover();
                 const t1 = p1.togglePopover(); // open p1
                 p2.showPopover();              // light-dismisses p1 (auto), keeps pM (manual)
-                const afterLightDismiss = (!p1.__brwsr_popover_open) && (!!p2.__brwsr_popover_open) && (!!pM.__brwsr_popover_open);
+                const afterLightDismiss = (!p1.matches(':popover-open')) && (!!p2.matches(':popover-open')) && (!!pM.matches(':popover-open'));
 
                 // popovertarget button click invocation
                 const btnShow = document.getElementById('pop-show');
@@ -4706,11 +4706,11 @@ void test_agent3_web_platform_apis() {
                 const btnTog = document.getElementById('pop-btn');
                 const targetOk = (btnShow.popoverTargetElement === p1) && (btnShow.popoverTargetAction === 'show');
                 btnShow.click();
-                const shownByBtn = !!p1.__brwsr_popover_open && !p2.__brwsr_popover_open;
+                const shownByBtn = !!p1.matches(':popover-open') && !p2.matches(':popover-open');
                 btnHide.click();
-                const hiddenByBtn = !p1.__brwsr_popover_open;
+                const hiddenByBtn = !p1.matches(':popover-open');
                 btnTog.click();
-                const toggledOn = !!p1.__brwsr_popover_open;
+                const toggledOn = !!p1.matches(':popover-open');
                 p1.hidePopover();
                 pM.hidePopover();
 
@@ -4744,11 +4744,11 @@ void test_agent3_web_platform_apis() {
         // Verify native click dispatch on popovertarget button toggles popover
         CHECK(js.dispatch_event(doc->get_element_by_id("pop-btn"), "click") || true);
         std::string pop_after_native_click;
-        CHECK(js.eval("String(!!document.getElementById('pop1').__brwsr_popover_open)", &pop_after_native_click) &&
+        CHECK(js.eval("String(!!document.getElementById('pop1').matches(':popover-open'))", &pop_after_native_click) &&
               pop_after_native_click == "true");
         // Click outside light-dismisses auto popover
         js.dispatch_event(doc->get_element_by_id("outside"), "click");
-        CHECK(js.eval("String(!!document.getElementById('pop1').__brwsr_popover_open)", &pop_after_native_click) &&
+        CHECK(js.eval("String(!!document.getElementById('pop1').matches(':popover-open'))", &pop_after_native_click) &&
               pop_after_native_click == "false");
     }
 
@@ -8023,19 +8023,19 @@ void test_wave2_speedometer_reddit_spa_js() {
 
                 CHECK(b.js_engine().eval_in_iframe(
                     f2,
-                    "let rafCount = 0;"
-                    "function mockAPIs() { RemoteAPI.tag = 'mocked'; requestAnimationFrame = function(cb){ rafCount++; cb(1); }; }",
+                    "var rafCount = 0; let lexical = 0;"
+                    "function mockAPIs() { RemoteAPI.tag = 'mocked'; requestAnimationFrame = function(cb){ rafCount++; lexical++; cb(1); }; }",
                     "https://example.com/sub/index.html", &err) && err.empty());
                 CHECK(b.js_engine().eval_in_iframe(
                     f2,
-                    "const top = 42; class Base {} const Sub = class extends Base {};"
+                    "const own = 42; class Base {} const Sub = class extends Base {};"
                     "const RemoteAPI = { tag: 'init' };"
                     "mockAPIs();"
                     "requestAnimationFrame(function(){});"
-                    "window.__perfRes = top + '|' + RemoteAPI.tag + '|' + (new Sub() instanceof Base) + '|' + window.rafCount;",
+                    "window.__perfRes = [own, RemoteAPI.tag, new Sub() instanceof Base, window.rafCount, lexical, window.lexical].join('|');",
                     "https://example.com/sub/index.html", &err) && err.empty());
                 CHECK(b.js_engine().eval("document.getElementById('f2').contentWindow.__perfRes", &res) &&
-                      res == "42|mocked|true|1");
+                      res == "42|mocked|true|1|1|");
 
                 CHECK(b.js_engine().eval(
                     "(function(){"

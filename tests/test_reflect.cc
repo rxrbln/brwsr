@@ -235,6 +235,42 @@ void test_members() {
     CHECK(p.expect("blobs.join()", "image/png,true,"));
 }
 
+// What a browser object keeps for itself is not to be seen by a page
+void test_no_own_properties() {
+    Page p("<html><body><p id=e>text</p><iframe id=f srcdoc='<p>x</p>'></iframe></body></html>");
+    p.eval("var own = (o, but = []) => [...Object.getOwnPropertyNames(o), ...Object.getOwnPropertySymbols(o).map(String), ...Object.keys(o)].filter((n) => !but.includes(n)).join();"
+           "e.style.color; e.classList; e.dataset; e.addEventListener('x', () => {}); e.getClientRects();");
+    CHECK(p.expect("own(document, ['location'])", ""));
+    CHECK(p.expect("document.createElement('p'); document.title = 'x'; document.cookie; document.fonts; document.styleSheets; document.adoptedStyleSheets = []; own(document, ['location'])", ""));
+    CHECK(p.expect("own(f.contentDocument, ['location'])", ""));
+    CHECK(p.expect("own(new DOMParser().parseFromString('<p>', 'text/html')) + own(new DOMParser().parseFromString('<p/>', 'text/xml')) + own(document.implementation.createHTMLDocument(''))", ""));
+    CHECK(p.expect("own(e) + own(e.firstChild) + own(document.createComment('')) + own(document.createDocumentFragment()) + own(e.attachShadow({mode: 'open'}))", ""));
+    CHECK(p.expect("var r = document.createRange(); r.selectNode(e); own(r) + own(r.cloneRange()) + own(new StaticRange({startContainer: e, startOffset: 0, endContainer: e, endOffset: 0}))", ""));
+    CHECK(p.expect("own(document.createTreeWalker(e)) + own(document.createNodeIterator(e)) + own(getSelection())", ""));
+    CHECK(p.expect("[r.startContainer === document.body, r.startOffset, r.endOffset, r.collapsed].join()", "true,0,1,false"));
+    CHECK(p.expect("[document, r, document.createTreeWalker(e)].map((o) => JSON.stringify(Object.keys(o))).join()", "[\"location\"],[],[]"));
+    CHECK(p.expect("[[Range, 'startContainer', AbstractRange], [Document, 'hidden', Document], [Document, 'visibilityState', Document], [Document, 'readyState', Document], [TreeWalker, 'currentNode', TreeWalker], [HTMLElement, 'offsetWidth', HTMLElement], [XMLHttpRequest, 'onreadystatechange', XMLHttpRequest], [Screen, 'width', Screen], [History, 'state', History]]"
+                   ".filter(([, name, C]) => !Object.getOwnPropertyDescriptor(C.prototype, name).get).length", "0"));
+    // Everything a script can make, and what the page has
+    CHECK(p.expect(R"JS((() => { const of = (s, ...a) => s.split(' ').filter((n) => typeof window[n] === 'function').map((n) => [n, () => new window[n](...a)]), port = new MessageChannel().port1, tx = { video: 1 };
+        const all = [...of('Headers Blob FileReader XMLHttpRequest MessageChannel MediaSource MediaStream RTCPeerConnection AbortController DataTransfer EventTarget FormData DOMParser XMLSerializer TransformStream TextEncoderStream TextDecoderStream ReadableStream WritableStream URLSearchParams Range Document DocumentFragment Text Comment DOMPoint DOMRect DOMMatrix DOMQuad DOMPointReadOnly DOMRectReadOnly Path2D CSSStyleSheet Image Audio Option AudioContext PerformanceTiming'),
+            ...of('Event CustomEvent MouseEvent KeyboardEvent BroadcastChannel PerformanceMark', 'x'), ...of('PerformanceObserver IntersectionObserver ResizeObserver MutationObserver', () => {}), ...of('CompressionStream DecompressionStream', 'gzip'), ...of('ImageData OffscreenCanvas', 2, 2),
+            ...of('ByteLengthQueuingStrategy CountQueuingStrategy', { highWaterMark: 1 }), ...of('FontFace', 'f', 'url(x)'), ...of('File', [], 'f'), ...of('Request', 'https://example.com/x'), ...of('Response', 'x'), ...of('WebSocket EventSource', 'wss://127.0.0.1:1/'), ...of('ClipboardItem', { 'text/plain': 'x' }),
+            ...of('RTCSessionDescription', { type: 'offer', sdp: '' }), ...of('RTCIceCandidate', { candidate: '' }), ...of('Touch', { identifier: 1, target: e }),
+            ['measure', () => performance.measure('m')], ['navigation', () => performance.getEntriesByType('navigation')[0]], ['performance', () => performance], ['gradient', () => document.createElement('canvas').getContext('2d').createLinearGradient(0, 0, 1, 1)], ['2d', () => document.createElement('canvas').getContext('2d')],
+            ['range', () => IDBKeyRange.only(1)], ['open', () => indexedDB.open('own')], ['viewport', () => visualViewport], ['rect', () => e.getBoundingClientRect()], ['fonts', () => document.fonts], ['file list', () => document.createElement('input').files], ['validity', () => document.createElement('input').validity],
+            ['attribute', () => e.getAttributeNode('id')], ['rule', () => { const s = new CSSStyleSheet(); s.insertRule('a{top:0}'); return s.cssRules[0]; }], ['media list', () => matchMedia('all')], ['port', () => port], ['signal', () => AbortSignal.abort()], ['internals', () => document.createElement('p').attachShadow({ mode: 'open' })]];
+        return all.map(([n, make]) => { const names = own(make(), ['isTrusted']); return names && n + ': ' + names; }).filter(Boolean).join(' | '); })())JS", ""));
+    CHECK(p.expect("var q = new DOMRect(1, 2, -3, 4); q.x = 5; var b = new Blob(['ab'], {type: 't/x'}); b.size = 9; [q.left, q.right, q.bottom, JSON.stringify(q), b.size, b.type, structuredClone(q).x].join('|')",
+                   "2|5|6|{\"x\":5,\"y\":2,\"width\":-3,\"height\":4,\"top\":2,\"right\":5,\"bottom\":6,\"left\":2}|2|t/x|5"));
+    CHECK(p.expect("own(screen) + own(screen.orientation) + own(history) + own(crypto) + own(crypto.subtle) + own(navigator)", ""));
+    CHECK(p.expect("var calls = [], push = History.prototype.pushState; History.prototype.pushState = function(s, t, u) { calls.push(u); return push.apply(this, arguments); }; history.pushState({a: 1}, '', '#k'); history.scrollRestoration = 'x';"
+                   "[calls, location.hash, history.state.a, history.scrollRestoration, screen.width > 0, screen.orientation.angle, screen instanceof Screen, crypto instanceof Crypto, crypto.randomUUID().length].join()", "#k,#k,1,auto,true,0,true,true,36"));
+    CHECK(p.expect("var w = new FileReader(), h = () => 1; w.onload = h; var was = w.onload === h; w.onload = 5; [was, w.onload, w.onerror, 'onload' in w, Object.hasOwn(w, 'onload')].join()", "true,,,true,false"));
+    CHECK(p.expect("[document.readyState, f.contentDocument.doctype, f.contentDocument.defaultView === f.contentWindow, f.contentDocument.URL, f.contentDocument.querySelector('p').textContent, f.contentDocument.hidden].join()",
+                   "interactive,,true,about:srcdoc,x,false"));
+}
+
 } // namespace
 
 void run_reflect_tests() {
@@ -243,4 +279,5 @@ void run_reflect_tests() {
     test_values();
     test_replaced_accessors();
     test_members();
+    test_no_own_properties();
 }

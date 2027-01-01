@@ -297,9 +297,6 @@ struct DomBridge {
     JSObject*   doc_obj = nullptr;
     JSObject*   module_cache = nullptr;
     JSObject*   internal_hooks = nullptr;
-    JSVal       current_iframe_win = JS_UNDEF;
-    JSVal       current_iframe_el = JS_UNDEF;
-    uint32_t    current_iframe_id = 0;
     u32         pid_style = UINT32_MAX;
     u32         pid_classList = UINT32_MAX;
     u32         pid_dataset = UINT32_MAX;
@@ -365,7 +362,6 @@ struct DomBridge {
     u32         gid_proxy = UINT32_MAX;
     u32         pid_ws_dispatch = UINT32_MAX;
     u32         pid_on_mutation = UINT32_MAX;
-    u32         pid_active_iframe_own = UINT32_MAX;
     uint32_t    wrapping_node_id = 0;
     uint32_t    loaded_lazy_mask = 0;
     std::unordered_map<std::string, JSObject*> tag_protos;
@@ -1208,8 +1204,10 @@ JSVal wrap_node(DomBridge* b, Node* n);
 // A node that a method of the document `th` made
 JSVal wrap_new_node(JSRuntime* rt, DomBridge* b, JSVal th, std::unique_ptr<Node> made) {
     Node* n = made.get();
+    const Node* root = document_root(rt, b, th);
+    if (is_inert_document(b, root)) b->made_by[n->id] = root->id;
+    else if (root && root->owner_doc && root->owner_doc != n->owner_doc) root->owner_doc->adopt(n); // of a frame
     b->detached_nodes[n->id] = std::move(made);
-    if (const Node* root = document_root(rt, b, th); is_inert_document(b, root)) b->made_by[n->id] = root->id;
     return wrap_node(b, n);
 }
 
@@ -1259,6 +1257,24 @@ bool mo_matches_mutation(const DomBridge* br, const Node* target, uint8_t kind) 
     for (const Node* cur = target->parent; cur; cur = cur->parent)
         if (watched(cur, true)) return true;
     return false;
+}
+
+// Goes before the names of our own state in objects that scripts can reach. rivr shows such a property to nobody,
+// and as the name is another one in every process, a page can not guess it either
+const std::string& hidden_prefix() {
+    static const std::string prefix = [] {
+        uint8_t raw[16] = {};
+        if (!try_webcrypto_random(raw, sizeof raw)) std::abort();
+        std::string s = "\x01";
+        for (const uint8_t c : raw) s += {"0123456789abcdef"[c >> 4], "0123456789abcdef"[c & 15]};
+        return s;
+    }();
+    return prefix;
+}
+
+// The property that the prelude writes as ._name
+u32 hidden_prop(JSRuntime& rt, std::string_view name) {
+    return rt.internProp((hidden_prefix() + "_").append(name).c_str());
 }
 
 inline void set_hook(DomBridge* b, JSRuntime* rt, const char* name, JSVal val) {
@@ -1862,8 +1878,9 @@ std::string serialize_inner_html(const Node* n) {
     return out;
 }
 
-std::string_view resolve_node_ns(const Node* n, std::string_view prefix) {
-    for (const Node* cur = n; cur; cur = cur->parent) {
+// Declarations above `top` do not count
+std::string_view resolve_node_ns(const Node* n, std::string_view prefix, const Node* top = nullptr) {
+    for (const Node* cur = n; cur; cur = cur == top ? nullptr : cur->parent) {
         if (!cur->is_element()) continue;
         if (prefix.empty()) {
             if (const std::string* v = cur->find_attr("xmlns")) return *v;
@@ -1881,12 +1898,6 @@ std::string_view resolve_node_ns(const Node* n, std::string_view prefix) {
 std::string_view local_name(std::string_view tag) {
     const size_t colon = tag.find(':');
     return colon == std::string_view::npos ? tag : tag.substr(colon + 1);
-}
-
-bool is_inert_xml(const DomBridge* b, const Node* n) {
-    while (n->parent) n = n->parent;
-    const auto it = b->inert_documents.find(n->id);
-    return it != b->inert_documents.end() && it->second;
 }
 
 // Attribute values of XML keep their line breaks as references
@@ -1921,10 +1932,26 @@ std::string namespace_uri(const DomBridge* b, const Node* n) {
     }
 }
 
+// The declarations in the markup tell the namespaces of its elements
+void set_xml_namespaces(DomBridge* b, Node* root) {
+    std::vector<std::pair<Node*, std::string_view>> work{{root, {}}}; // and the default of the place
+    while (!work.empty()) {
+        auto [n, uri] = work.back();
+        work.pop_back();
+        if (n->is_element() && n != root) {
+            if (const std::string* own = n->find_attr("xmlns")) uri = *own;
+            const size_t colon = n->tag.find(':');
+            const std::string_view name = colon == std::string::npos ? uri : resolve_node_ns(n, std::string_view(n->tag).substr(0, colon));
+            n->ns = namespace_named(name);
+            if (n->ns == Node::Ns::Other && !name.empty()) b->other_ns[n->id] = name;
+        }
+        for (const auto& child : n->children) work.emplace_back(child.get(), uri);
+    }
+}
+
 // XMLSerializer (DOM Parsing 3.2)
 std::string serialize_xml(const DomBridge* b, const Node* start) {
     struct Item { const Node* n; std::string ns; bool xlink; bool close; }; // what the place inherits
-    const bool from_xml = is_inert_xml(b, start); // has its declarations
     std::string out;
     std::vector<Item> work{{start, {}, false, false}};
     while (!work.empty()) {
@@ -1948,14 +1975,14 @@ std::string serialize_xml(const DomBridge* b, const Node* start) {
             const Node::Ns ns = namespace_of(n);
             out.append("<").append(foreign_tag_name(ns, n->tag));
             if (const std::string* own = n->find_attr("xmlns")) it.ns = *own;
-            else if (const size_t colon = n->tag.find(':'); !from_xml && colon != std::string::npos) {
+            else if (const size_t colon = n->tag.find(':'); colon != std::string::npos) {
                 const std::string prefix = n->tag.substr(0, colon), uri = namespace_uri(b, n);
-                if (!uri.empty() && resolve_node_ns(n, prefix) != uri) append_xml_attr(out, "xmlns:" + prefix, uri);
-            } else if (const std::string uri = namespace_uri(b, n); !from_xml && uri != it.ns) {
+                if (!uri.empty() && resolve_node_ns(n, prefix, start) != uri) append_xml_attr(out, "xmlns:" + prefix, uri);
+            } else if (const std::string uri = namespace_uri(b, n); uri != it.ns) {
                 append_xml_attr(out, "xmlns", uri);
                 it.ns = uri;
             }
-            it.xlink |= from_xml || n->has_attr("xmlns:xlink");
+            it.xlink |= n->has_attr("xmlns:xlink");
             for (const auto& kv : n->attrs) {
                 if (!it.xlink && kv.first.starts_with("xlink:")) {
                     append_xml_attr(out, "xmlns:xlink", "http://www.w3.org/1999/xlink");
@@ -1963,7 +1990,7 @@ std::string serialize_xml(const DomBridge* b, const Node* start) {
                 }
                 append_xml_attr(out, foreign_attribute_name(ns, kv.first), kv.second);
             }
-            const bool html = ns == Node::Ns::Html && !from_xml;
+            const bool html = ns == Node::Ns::Html;
             if (markup_children(n).empty() && (!html || is_void_tag(n->tag))) {
                 out += html ? " />" : "/>";
                 continue;
@@ -1977,100 +2004,9 @@ std::string serialize_xml(const DomBridge* b, const Node* start) {
     return out;
 }
 
-bool node_in_ns(const Node* n, std::string_view ns) {
-    if (ns == "*") return true;
-    const std::string_view full = n->tag, local = local_name(full);
-    const std::string_view prefix = local.size() < full.size() ? full.substr(0, full.size() - local.size() - 1) : std::string_view{};
-    const std::string_view eff_ns = resolve_node_ns(n, prefix);
-    if (ns.empty() || !eff_ns.empty()) return eff_ns == ns;
-    if (!prefix.empty()) return false;
-    if (ns == "http://www.w3.org/1999/xhtml") return true;
-    if (ns != "http://www.w3.org/2000/svg") return false;
-    for (const Node* p = n; p; p = p->parent)
-        if (p->is_element() && p->tag == "svg") return true;
-    return false;
-}
+bool node_in_ns(const DomBridge* b, const Node* n, std::string_view ns) { return ns == "*" || namespace_uri(b, n) == ns; }
 
 JSVal wrap_node(DomBridge* b, Node* n);
-
-bool is_js_ident_start(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
-}
-bool is_js_ident_part(char c) {
-    return is_js_ident_start(c) || (c >= '0' && c <= '9');
-}
-
-std::vector<std::string> extract_top_level_decls(std::string_view code, bool var_and_fn_only = false, bool skip_iframe_builtins = true) {
-    static const std::unordered_set<std::string_view> kKeywords = {
-        "if", "else", "for", "while", "do", "switch",
-        "case", "break", "continue", "default", "return", "throw", "try", "catch",
-        "finally", "new", "delete", "typeof", "void", "in", "instanceof", "this",
-        "super", "true", "false", "null", "undefined", "var", "let", "const",
-        "function", "class", "extends", "implements", "interface", "package",
-        "private", "protected", "public", "static", "enum", "debugger", "with",
-        "async", "await", "yield", "import", "export", "from", "of"
-    };
-    static const std::unordered_set<std::string_view> kIframeBuiltins = {
-        "window", "self", "globalThis", "document", "location", "parent", "top",
-        "frameElement", "history", "performance", "requestAnimationFrame", "cancelAnimationFrame",
-        "addEventListener", "removeEventListener", "dispatchEvent", "postMessage",
-        "customElements", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask", "fetch"
-    };
-    std::vector<std::string> out;
-    std::unordered_set<std::string> seen;
-    int depth = 0;
-    size_t i = 0, n = code.size();
-    while (i < n) {
-        char c = code[i];
-        if (c == '/' && i + 1 < n && code[i + 1] == '/') {
-            i += 2;
-            while (i < n && code[i] != '\n') ++i;
-            continue;
-        }
-        if (c == '/' && i + 1 < n && code[i + 1] == '*') {
-            i += 2;
-            while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/')) ++i;
-            i = std::min(n, i + 2);
-            continue;
-        }
-        if (c == '\'' || c == '"' || c == '`') {
-            char q = c;
-            ++i;
-            while (i < n && code[i] != q) {
-                if (code[i] == '\\' && i + 1 < n) ++i;
-                ++i;
-            }
-            if (i < n) ++i;
-            continue;
-        }
-        if (c == '{' || c == '(' || c == '[') { ++depth; ++i; continue; }
-        if (c == '}' || c == ')' || c == ']') { if (depth > 0) --depth; ++i; continue; }
-        if (depth == 0 && is_js_ident_start(c)) {
-            size_t st = i;
-            while (i < n && is_js_ident_part(code[i])) ++i;
-            std::string_view kw = code.substr(st, i - st);
-            bool match = (kw == "function" || kw == "var") ||
-                         (!var_and_fn_only && (kw == "class" || kw == "let" || kw == "const"));
-            if (match) {
-                size_t j = i;
-                while (j < n && (code[j] == ' ' || code[j] == '\t' || code[j] == '\r' || code[j] == '\n' || code[j] == '*')) ++j;
-                if (j < n && is_js_ident_start(code[j])) {
-                    size_t id_st = j;
-                    while (j < n && is_js_ident_part(code[j])) ++j;
-                    std::string_view id = code.substr(id_st, j - id_st);
-                    if (!kKeywords.count(id) && (!skip_iframe_builtins || !kIframeBuiltins.count(id))) {
-                        std::string s(id);
-                        if (seen.insert(s).second) out.push_back(std::move(s));
-                    }
-                    i = j;
-                }
-            }
-            continue;
-        }
-        ++i;
-    }
-    return out;
-}
 
 // document.currentScript of the document with this root
 JSVal script_running_in(DomBridge* br, const Node* root) {
@@ -3301,11 +3237,11 @@ JSVal wrap_html_collection(DomBridge* b, const std::vector<Node*>& nodes) {
     return arr_val;
 }
 
-bool live_list_matches(const LiveList& l, const Node* n) {
+bool live_list_matches(const DomBridge* b, const LiveList& l, const Node* n) {
     if (!is_real_element(n)) return false;
     switch (l.kind) {
     case LiveList::Kind::Tag: return l.arg == "*" || n->tag == l.arg;
-    case LiveList::Kind::TagNS: return (l.arg == "*" || local_name(n->tag) == l.arg) && node_in_ns(n, l.ns);
+    case LiveList::Kind::TagNS: return (l.arg == "*" || local_name(n->tag) == l.arg) && node_in_ns(b, n, l.ns);
     case LiveList::Kind::Name: return n->attr("name") == l.arg;
     case LiveList::Kind::ChildTags: {
         const auto tags = split_ws(l.arg);
@@ -3335,13 +3271,13 @@ int table_row_group(const Node* table, const Node* row) {
 }
 
 // The nodes of the subtree of n which belong into the list, in tree order
-void live_list_collect(const LiveList& l, Node* n, std::vector<Node*>& out) {
+void live_list_collect(const DomBridge* b, const LiveList& l, Node* n, std::vector<Node*>& out) {
     if (l.kind == LiveList::Kind::ChildNodes) {
         out.push_back(n);
         return;
     }
     walk_nodes(n, false, [&](Node* c) {
-        if (live_list_matches(l, c)) out.push_back(c);
+        if (live_list_matches(b, l, c)) out.push_back(c);
         if (l.kind == LiveList::Kind::TableRows) return c == n && c->tag != "tr"; // a row, or the rows of a section
         return !is_child_list(l);
     });
@@ -3460,7 +3396,7 @@ void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& n
         for_live_lists(b, root, [&](LiveList& l) {
             if (is_child_list(l) && root != parent) return;
             std::vector<Node*> add;
-            for (Node* n : nodes) live_list_collect(l, n, add);
+            for (Node* n : nodes) live_list_collect(b, l, n, add);
             // Mostly the end, otherwise a binary search in tree order
             auto put = [&](const std::vector<Node*>& run, int group) {
                 if (run.empty()) return;
@@ -3492,7 +3428,7 @@ void live_lists_removed(DomBridge* b, Node* parent, const std::vector<Node*>& no
             std::vector<Node*> gone;
             LiveList any_ns; // a removed node has lost the ancestors that declare its namespace
             any_ns.kind = l.kind, any_ns.arg = l.arg, any_ns.ns = "*";
-            for (Node* n : nodes) live_list_collect(any_ns, n, gone);
+            for (Node* n : nodes) live_list_collect(b, any_ns, n, gone);
             live_list_erase(b, l, gone);
         });
     }
@@ -3506,7 +3442,7 @@ void live_lists_attribute(DomBridge* b, Node* n, std::string_view name, const st
             if ((root == n && !l.self) || (is_child_list(l) && root != n->parent)) return;
             const bool member = std::find(l.ids.begin(), l.ids.end(), n->id) != l.ids.end();
             if ((is_class && l.kind == LiveList::Kind::Class) || (is_name && l.kind == LiveList::Kind::Name)) {
-                const bool match = live_list_matches(l, n);
+                const bool match = live_list_matches(b, l, n);
                 if (member && !match) live_list_erase(b, l, {n});
                 if (!member && match) {
                     size_t pos = 0;
@@ -3528,8 +3464,8 @@ void live_list_rebuild(DomBridge* b, LiveList& l, Node* root) {
     l.ids.clear();
     l.arr->len = 0;
     std::vector<Node*> nodes;
-    if (l.self) live_list_collect(l, root, nodes);
-    else for (const auto& ch : root->children) live_list_collect(l, ch.get(), nodes);
+    if (l.self) live_list_collect(b, l, root, nodes);
+    else for (const auto& ch : root->children) live_list_collect(b, l, ch.get(), nodes);
     if (l.kind == LiveList::Kind::TableRows) {
         std::erase_if(nodes, [&](const Node* n) { return table_row_group(root, n) < 0; });
         std::stable_sort(nodes.begin(), nodes.end(), [&](const Node* x, const Node* y) { return table_row_group(root, x) < table_row_group(root, y); });
@@ -3928,22 +3864,13 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     rt.setObjProp(ev, event_key(br, "error"), roots[0]);
 
     // Invoke window.onerror(message, source, lineno, colno, error) if set
-    JSVal onerr = isTag(rt.globalThisVal, TAG_OBJ)
-        ? rt.getObjProp(asPtr<JSObject>(rt.globalThisVal), rt.internProp("onerror"))
-        : JS_UNDEF;
-    Node* body = br->doc && !isTag(onerr, TAG_FUNC) ? br->doc->body() : nullptr;
-    const bool in_markup = body && body->has_attr("onerror");
-    if (isTag(onerr, TAG_FUNC) || in_markup) {
-        ErrFrame ef;
-        rt.pushErrFrame(ef);
-        if (setjmp(ef.env) == 0) {
-            if (in_markup) onerr = inline_handler(br, body, "onerror", std::string(body->attr("onerror")));
-            if (isTag(onerr, TAG_FUNC) && call_onerror(rt, onerr, rt.globalThisVal, ev) == JS_TRUE) rt.setObjProp(ev, br->pid_ev_defaultPrevented, JS_TRUE);
-            rt.errTop = ef.prev;
-        } else {
-            rt.errTop = ef.prev;
-        }
+    ErrFrame handler_frame;
+    rt.pushErrFrame(handler_frame);
+    if (setjmp(handler_frame.env) == 0) {
+        const JSVal onerr = rt.getProp(rt.globalThisVal, rt.internProp("onerror"));
+        if (isTag(onerr, TAG_FUNC) && call_onerror(rt, onerr, rt.globalThisVal, ev) == JS_TRUE) rt.setObjProp(ev, br->pid_ev_defaultPrevented, JS_TRUE);
     }
+    rt.errTop = handler_frame.prev;
 
     // Dispatch 'error' event to window addEventListener('error', ...) listeners
     if (!br->detached) {
@@ -4059,18 +3986,6 @@ void publish_unhandled_rejection(JSRuntime* rt, DomBridge* br, JSObject* pObj, J
 
 JSVal document_context(const DomBridge* b, const Document* doc);
 
-// Names of `event` handler source that resolve in the window of a frame
-std::vector<std::string> free_names(const Parser& parser) {
-    std::vector<std::string> names;
-    std::unordered_set<std::string_view> seen = {"event", "arguments", "eval", "undefined", "let"};
-    for (const Ast& nd : parser.pool) {
-        bool ident = nd.kind == AstKind::Ident && !nd.str.empty() && !(nd.str[0] >= '0' && nd.str[0] <= '9');
-        for (char c : nd.str) ident = ident && (is_js_ident_part(c) || static_cast<unsigned char>(c) >= 0x80);
-        if (ident && seen.insert(nd.str).second) names.push_back(nd.str);
-    }
-    return names;
-}
-
 // on... attributes of <body> that belong to the window (_bodyWindowEvents in the prelude); all others are its own
 bool is_body_window_event(std::string_view type) {
     static const std::unordered_set<std::string_view> kTypes = {
@@ -4081,20 +3996,22 @@ bool is_body_window_event(std::string_view type) {
 
 // What the source of an on<type> attribute is compiled for
 struct HandlerShape {
-    bool frame = false;   // the names are read from the window of a frame at each call, and what it assigned goes back there
     bool form = false;    // the element has a form owner
     bool on_error = false; // onerror of a window: five arguments
     bool window = false;   // of <body> for the window: sees only global names
 };
 
-// Evaluates to function(window, document, form, element) that returns the handler. Its names are searched in the
+// Evaluates to function(document, form, element) that returns the handler; `own`: global object of a frame. Its names are searched in the
 // element, its form and its document, and then in the window (HTML 8.1.8.1, "get the current value of the event handler").
-JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std::string& code, HandlerShape shape) {
+JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std::string& code, HandlerShape shape, JSVal own) {
     std::string key = type;
-    for (bool flag : {shape.frame, shape.form, shape.on_error, shape.window}) key += flag ? '1' : '0';
+    for (bool flag : {shape.form, shape.on_error, shape.window}) key += flag ? '1' : '0';
     key += code;
-    if (auto it = b->inline_protos.find(key); it != b->inline_protos.end()) return it->second;
     JSRuntime* rt = b->rt;
+    const u32 scope = rt->scriptScopeFor(own, JS_UNDEF);
+    if (auto it = b->inline_protos.find(key); !scope && it != b->inline_protos.end()) return it->second;
+    // import() in it starts from the document, not from the script that runs now; an error frame resets these, too
+    const u32 outer = std::exchange(rt->compileReferrer, rt->internProp("<inline>")), outer_scope = std::exchange(rt->compileScope, scope);
     const std::string handler = "function " + type + (shape.on_error ? "(event, source, lineno, colno, error) {\n" : "(event) {\n") + code + "\n}";
     std::string wrapped = "(" + handler + ")";
     Parser parser(wrapped, rt); // the source alone must be a function body
@@ -4102,28 +4019,15 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std
     if (prog->list.size() != 1 || prog->list[0]->kind != AstKind::ExprStmt || !prog->list[0]->a ||
         prog->list[0]->a->kind != AstKind::Func)
         rt->throwSyntaxError("Event handler is not a function body");
-    const std::string scoped = shape.window ? "return " + handler
-                                            : std::string("with(__brwsr_d)") + (shape.form ? "with(__brwsr_f)" : "") + "with(__brwsr_e)return " + handler;
-    std::string body = scoped;
-    if (shape.frame) {
-        const std::vector<std::string> names = free_names(parser);
-        std::string head = "return function(event){\nvar __brwsr_o={}", tail;
-        for (const std::string& nm : names) {
-            if (nm == type) continue;
-            head += "," + nm + "=__brwsr_o." + nm + "=__brwsr_w." + nm;
-            tail += "if(" + nm + "!==__brwsr_o." + nm + ")__brwsr_w." + nm + "=" + nm + ";";
-        }
-        body = head + ";\ntry{return (function(){" + scoped + "})().apply(this,arguments)}finally{" + tail + "}}";
-    }
-    wrapped = "(function(__brwsr_w,__brwsr_d,__brwsr_f,__brwsr_e){" + body + "})";
+    const std::string scopes = shape.window ? "" : std::string("with(__brwsr_d)") + (shape.form ? "with(__brwsr_f)" : "") + "with(__brwsr_e)";
+    wrapped = "(function(__brwsr_d,__brwsr_f,__brwsr_e){" + scopes + "return " + handler + "})";
     Parser scope_parser(wrapped, rt);
     prog = scope_parser.parseProgram();
-    // import() in it starts from the document, not from the script that runs now; an error frame resets this, too
-    const u32 outer = std::exchange(rt->compileReferrer, rt->internProp("<inline>"));
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(prog, true);
     rt->compileReferrer = outer;
-    b->inline_protos.emplace(key, p);
+    rt->compileScope = outer_scope;
+    if (!scope) b->inline_protos.emplace(key, p); // a frame has few handlers, and goes away
     return p;
 }
 
@@ -4157,17 +4061,17 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
         if (frame) {
             roots[3] = wrap_node(b, doc->root.get());
             if (isTag(roots[3], TAG_OBJ)) roots[3] = rt->getProp(roots[3], rt->internProp("defaultView"));
+            if (isTag(roots[3], TAG_OBJ)) roots[3] = rt->getProp(roots[3], hidden_prop(*rt, "brwsr_own"));
             if (!isTag(roots[3], TAG_OBJ)) { rt->gcTop = gf.prev; return JS_NULL; }
         }
         HandlerShape shape;
-        shape.frame = frame;
-        shape.window = (n->tag == "body" || n->tag == "frameset") && is_body_window_event(attr.substr(2));
-        shape.on_error = shape.window && attr == "onerror";
         Node* form = form_owner(n);
         shape.form = form != nullptr;
         roots[4] = frame ? wrap_node(b, doc->root.get()) : fromPtr(TAG_OBJ, b->doc_obj);
         if (form) roots[5] = wrap_node(b, form);
         roots[6] = roots[0];
+        shape.window = (n->tag == "body" || n->tag == "frameset") && is_body_window_event(attr.substr(2));
+        shape.on_error = shape.window && attr == "onerror";
         roots[2] = fromPtr(TAG_ARR, rt->newArray(0));
         rt->arrAppend(asPtr<JSArray>(roots[2]), fromPtr(TAG_STR, rt->newString(code)));
         rt->arrAppend(asPtr<JSArray>(roots[2]), JS_NULL);
@@ -4175,9 +4079,9 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
         rt->setObjProp(asPtr<JSObject>(roots[1]), pid, roots[2]);
         bool compiled = false;
         run_guarded(*rt, *b, [&] {
-            JSProto* p = compile_inline_handler(b, attr, code, shape);
-            JSVal fn = rt->runFunc(rt->newClosure(p), rt->globalThisVal, nullptr, 0);
-            rt->arrDefineElem(asPtr<JSArray>(roots[2]), 1, rt->call(fn, JS_UNDEF, &roots[3], 4));
+            JSProto* p = compile_inline_handler(b, attr, code, shape, roots[3]);
+            JSVal fn = rt->runFunc(rt->newClosure(p), frame ? roots[3] : rt->globalThisVal, nullptr, 0);
+            rt->arrDefineElem(asPtr<JSArray>(roots[2]), 1, rt->call(fn, JS_UNDEF, &roots[4], 3));
             compiled = true;
         });
         // Once for each element, and it stays null
@@ -4370,11 +4274,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
 
     JSRuntime* rt = b->rt;
     const u32 gid_event = rt->internGlobal("event");
-    const u32 pid_active_iframe_own = (b->pid_active_iframe_own != UINT32_MAX)
-        ? b->pid_active_iframe_own : rt->internProp("__brwsr_active_iframe_own");
-    JSVal prev_iframe_own = get_hook_pid(b, rt, pid_active_iframe_own);
-    if (prev_iframe_own == JS_UNDEF) prev_iframe_own = JS_NULL;
-    JSVal roots[5] = { ev_val, JS_NULL, rt->globals[gid_event], prev_iframe_own, JS_NULL };
+    JSVal roots[5] = { ev_val, JS_NULL, rt->globals[gid_event], JS_NULL, JS_NULL };
     GcFrame gf_ev{rt->gcTop, roots, 5};
     rt->gcTop = &gf_ev;
     storeGlobalSlot(rt, gid_event, ev_val);
@@ -4382,7 +4282,6 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     auto pop_gf = [&]() {
         rt->alsContext = prev_context;
         storeGlobalSlot(rt, gid_event, roots[2]);
-        set_hook_pid(b, rt, pid_active_iframe_own, roots[3]);
         rt->gcTop = gf_ev.prev;
     };
 
@@ -4410,11 +4309,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             JSVal idoc_val = wrap_node(b, n->owner_doc->root.get());
             if (isTag(idoc_val, TAG_OBJ)) {
                 JSVal iwin = rt->getProp(idoc_val, rt->internProp("defaultView"));
-                if (isTag(iwin, TAG_OBJ)) {
-                    roots[4] = iwin;
-                    JSVal iown = rt->getProp(iwin, rt->internProp("_brwsr_own"));
-                    if (isTag(iown, TAG_OBJ)) set_hook_pid(b, rt, pid_active_iframe_own, iown);
-                }
+                if (isTag(iwin, TAG_OBJ)) roots[4] = iwin;
             }
         }
     }
@@ -4497,11 +4392,6 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             if (pnid == kWinNodeId) {
                 if (isTag(rt->getProp(rt->globalThisVal, pid_idl), TAG_FUNC)) {
                     has_any_listener = true; break;
-                }
-                if (b->doc && is_body_window_event(ev_type)) {
-                    if (Node* bd = b->doc->body(); bd && bd->is_element() && bd->has_attr(on_attr_name)) {
-                        has_any_listener = true; break;
-                    }
                 }
             } else if (pnid == kDocNodeId) {
                 if (b->doc_obj && isTag(rt->getProp(fromPtr(TAG_OBJ, b->doc_obj), pid_idl), TAG_FUNC)) {
@@ -4633,11 +4523,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                 else if (v == JS_NULL && nid != kWinNodeId) idl_fn = JS_NULL; // attribute handler was cleared
             }
             if (idl_fn == JS_UNDEF) {
-                if (nid == kWinNodeId) {
-                    if (b->doc && is_body_window_event(ev_type)) attr_node = b->doc->body();
-                } else if (nid != kDocNodeId) {
-                    attr_node = find_node(b, nid);
-                }
+                if (nid != kWinNodeId && nid != kDocNodeId) attr_node = find_node(b, nid);
                 if (attr_node && attr_node->is_element()) {
                     std::string aname = "on" + ev_type;
                     if (attr_node->has_attr(aname)) attr_code = std::string(attr_node->attr(aname));
@@ -4889,6 +4775,8 @@ JSVal dispatch_js_event(JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
     return isTruthy(r->getObjProp(ev, br->pid_ev_defaultPrevented)) ? JS_FALSE : JS_TRUE;
 }
 
+uint32_t listener_id(const DomBridge& b, const Node& n);
+
 // Whose listeners the bridge keeps: the window, its document and all nodes
 std::optional<uint32_t> bridge_target(JSRuntime* r, JSVal th) {
     const DomBridge* br = get_bridge(r);
@@ -4896,7 +4784,7 @@ std::optional<uint32_t> bridge_target(JSRuntime* r, JSVal th) {
     if (th == r->globalThisVal || isNullish(th)) return kWinNodeId;
     if (isTag(th, TAG_OBJ) && asPtr<JSObject>(th) == br->doc_obj) return kDocNodeId;
     const Node* n = unwrap_node(r, th);
-    return n ? std::optional(n->id) : std::nullopt;
+    return n ? std::optional(listener_id(*br, *n)) : std::nullopt;
 }
 
 JSVal event_target_add(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
@@ -4935,6 +4823,16 @@ JSVal event_target_dispatch(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
 constexpr const char* kWebApiPrelude = R"JS(
 (function(G, _H) {
   'use strict';
+  const _hidden = _H.__brwsr_hidden; // goes before a computed name of own state; the parser does it for ._name
+  // Accessors of an interface over own state of the same name; read-only without a conversion for the setter
+  const _members = _H.__brwsr_members = (C, names, convert) => { for (const name of names.split(' ')) {
+    const key = _hidden + name;
+    Object.defineProperty(C.prototype, name, { get() { return this[key]; }, set: convert && function(v) { this[key] = convert(v); }, enumerable: true, configurable: true });
+  } };
+  const _handlers = _H.__brwsr_handlers = (C, types) => { for (const type of types.split(' ')) {
+    const key = _hidden + 'on_' + type;
+    Object.defineProperty(C.prototype, 'on' + type, { get() { return this[key] || null; }, set(v) { this[key] = typeof v === 'function' || (typeof v === 'object' && v) ? v : null; }, enumerable: true, configurable: true });
+  } };
 
   // For the prelude itself: a page may replace those of the window, and build them on postMessage
   const _sys = _H.__brwsr_sys = {
@@ -5023,24 +4921,26 @@ R"JS(
   class PictureInPictureWindow extends G.EventTarget {
     constructor(w, h) {
       super();
-      this.width = (w | 0) > 0 ? (w | 0) : 320;
-      this.height = (h | 0) > 0 ? (h | 0) : 180;
-      this.onresize = null;
+      this._width = (w | 0) > 0 ? (w | 0) : 320;
+      this._height = (h | 0) > 0 ? (h | 0) : 180;
     }
   }
+  _members(PictureInPictureWindow, 'width height');
+  _handlers(PictureInPictureWindow, 'resize');
   class DataTransferItem {
     constructor(kind, type, value) {
-      this.kind = kind;
-      this.type = String(type || '').toLowerCase();
+      this._kind = kind;
+      this._type = String(type || '').toLowerCase();
       this._value = value;
     }
     getAsString(cb) {
-      if (this.kind === 'string' && typeof cb === 'function') cb(String(this._value || ''));
+      if (this._kind === 'string' && typeof cb === 'function') cb(String(this._value || ''));
     }
     getAsFile() {
-      return this.kind === 'file' ? this._value : null;
+      return this._kind === 'file' ? this._value : null;
     }
   }
+  _members(DataTransferItem, 'kind type');
   class DataTransferItemList {
     constructor(owner) {
       this._owner = owner;
@@ -5239,7 +5139,7 @@ R"JS(
         return el;
       }
       const ctor = new.target || this.constructor;
-      const activeOwn = _H.__brwsr_active_iframe_own;
+      const activeOwn = _H.__brwsr_frame_global();
       const activeReg = (activeOwn && activeOwn.customElements) ? activeOwn.customElements : G.customElements;
       let tag = (ctor && activeReg && activeReg._ctorToTag) ? activeReg._ctorToTag.get(ctor) : undefined;
       let targetDoc = tag ? ((activeOwn && activeOwn.document) || G.document) : null;
@@ -5255,7 +5155,7 @@ R"JS(
           if (ctor.prototype && typeof ctor.prototype === 'object') {
             try { Object.setPrototypeOf(el, ctor.prototype); } catch (_) {}
           }
-          el.__brwsr_ce_upgraded = true;
+          el._brwsr_ce_upgraded = true;
           _faceMark(el);
           if (_markNodeDefinedNative) _markNodeDefinedNative(el);
           return el;
@@ -5445,17 +5345,17 @@ R"JS(
     set src(v) {
       const s = (v === null || v === undefined) ? '' : String(v);
       _setAttribute(this, 'src', s);
-      const gen = (this.__brwsr_img_gen = (this.__brwsr_img_gen || 0) + 1);
+      const gen = (this._brwsr_img_gen = (this._brwsr_img_gen || 0) + 1);
       if (!s) {
-        this.__brwsr_img_complete = false;
-        this.__brwsr_img_w = 0;
-        this.__brwsr_img_h = 0;
+        this._brwsr_img_complete = false;
+        this._brwsr_img_w = 0;
+        this._brwsr_img_h = 0;
         return;
       }
       // The browser selects the source and tells when it is there
       if (this.isConnected && (this.hasAttribute('srcset') || (this.parentNode && this.parentNode.localName === 'picture'))) {
-        this.__brwsr_img_complete = false;
-        this.__brwsr_img_w = this.__brwsr_img_h = 0;
+        this._brwsr_img_complete = false;
+        this._brwsr_img_w = this._brwsr_img_h = 0;
         return;
       }
       let ok = false;
@@ -5465,9 +5365,9 @@ R"JS(
         if (Array.isArray(res)) {
           if (res[1] === -1) {
             // Remote image fetch queued asynchronously; notify_image_loaded will complete it.
-            this.__brwsr_img_complete = false;
-            this.__brwsr_img_w = 0;
-            this.__brwsr_img_h = 0;
+            this._brwsr_img_complete = false;
+            this._brwsr_img_w = 0;
+            this._brwsr_img_h = 0;
             return;
           }
           ok = !!res[0];
@@ -5475,22 +5375,22 @@ R"JS(
           h = (res[2] | 0) || 0;
         }
       }
-      this.__brwsr_img_complete = true;
-      this.__brwsr_img_w = ok ? w : 0;
-      this.__brwsr_img_h = ok ? h : 0;
+      this._brwsr_img_complete = true;
+      this._brwsr_img_w = ok ? w : 0;
+      this._brwsr_img_h = ok ? h : 0;
       const self = this;
       Promise.resolve().then(() => {
-        if (self.__brwsr_img_gen !== gen) return;
+        if (self._brwsr_img_gen !== gen) return;
         try { self.dispatchEvent(_own('Event', ok ? 'load' : 'error')); } catch (_) {}
       });
     }
     get complete() {
-      if (this.__brwsr_img_complete) return true;
+      if (this._brwsr_img_complete) return true;
       if (typeof _H.__brwsr_img_dims === 'function' && _H.__brwsr_img_dims(this)) return true;
       return !_hasAttribute(this, 'src') || _getAttribute(this, 'src') === '';
     }
     get naturalWidth() {
-      if (this.__brwsr_img_w) return this.__brwsr_img_w;
+      if (this._brwsr_img_w) return this._brwsr_img_w;
       if (typeof _H.__brwsr_img_dims === 'function') {
         const d = _H.__brwsr_img_dims(this);
         if (d) return d[0] | 0;
@@ -5498,7 +5398,7 @@ R"JS(
       return 0;
     }
     get naturalHeight() {
-      if (this.__brwsr_img_h) return this.__brwsr_img_h;
+      if (this._brwsr_img_h) return this._brwsr_img_h;
       if (typeof _H.__brwsr_img_dims === 'function') {
         const d = _H.__brwsr_img_dims(this);
         if (d) return d[1] | 0;
@@ -5713,10 +5613,11 @@ R"JS(
   }
   class MediaError {
     constructor(code, message) {
-      this.code = code | 0;
-      this.message = message ? String(message) : '';
+      this._code = code | 0;
+      this._message = message ? String(message) : '';
     }
   }
+  _members(MediaError, 'code message');
   MediaError.MEDIA_ERR_ABORTED = MediaError.prototype.MEDIA_ERR_ABORTED = 1;
   MediaError.MEDIA_ERR_NETWORK = MediaError.prototype.MEDIA_ERR_NETWORK = 2;
   MediaError.MEDIA_ERR_DECODE = MediaError.prototype.MEDIA_ERR_DECODE = 3;
@@ -5756,10 +5657,12 @@ R"JS(
   class SVGAnimatedString {
     constructor(v) {
       const s = v === undefined || v === null ? '' : String(v);
-      this.baseVal = s;
-      this.animVal = s;
+      this._baseVal = s;
+      this._animVal = s;
     }
   }
+  _members(SVGAnimatedString, 'animVal');
+  _members(SVGAnimatedString, 'baseVal', String);
   class SVGAnimatedLength { constructor(v) { this.baseVal = { value: +v || 0, valueInSpecifiedUnits: +v || 0, valueAsString: String(v || '0'), unitType: 1 }; this.animVal = this.baseVal; } }
   class SVGAnimatedNumber { constructor(v) { this.baseVal = +v || 0; this.animVal = this.baseVal; } }
   class SVGAnimatedInteger { constructor(v) { this.baseVal = (v | 0); this.animVal = this.baseVal; } }
@@ -5869,7 +5772,7 @@ R"JS(
     set nodeValue(v) { this.value = v; }
     get textContent() { return this.value; }
     set textContent(v) { this.value = v; }
-    __brwsr_detach(v) {
+    _brwsr_detach(v) {
       this._cachedVal = String(v === null || v === undefined ? '' : v);
       this._detached = true;
       if (this._el) _attrNodes.get(this._el).delete(this._name);
@@ -5880,7 +5783,7 @@ R"JS(
     if (Object.getPrototypeOf(node) !== target.prototype) Object.setPrototypeOf(node, target.prototype);
     return node;
   };
-  const _scriptDocument = () => (_H.__brwsr_active_iframe_own && _H.__brwsr_active_iframe_own.document) || G.document;
+  const _scriptDocument = () => (_H.__brwsr_frame_global() || G).document;
   class Text extends CharacterData {
     constructor(data = '') { super(); return _newNode(_scriptDocument().createTextNode(String(data)), new.target); }
     get wholeText() {
@@ -5909,14 +5812,16 @@ R"JS(
   class DocumentFragment extends Node {
     constructor() { super(); return _newNode(_scriptDocument().createDocumentFragment(), new.target); }
   }
-  class ShadowRoot extends DocumentFragment { constructor() { throw new TypeError('Illegal constructor'); } }
+  class ShadowRoot extends DocumentFragment {
+    constructor() { throw new TypeError('Illegal constructor'); }
+  }
+  DocumentFragment.prototype.getElementById = function getElementById(id) { return _H.__brwsr_find_id(this, String(id)); };
   class Document extends Node {
     constructor() { super(); return _newNode(new DOMImplementation().createDocument(null, ''), new.target); }
   }
   class HTMLDocument extends Document { constructor() { throw new TypeError('Illegal constructor'); } }
   class XMLDocument extends Document { constructor() { throw new TypeError('Illegal constructor'); } }
   class Window extends G.EventTarget {}
-  _H.__brwsr_active_iframe_own = null;
   // Accessors of elements work without the public methods, which pages replace
   function _getAttribute(el, name) { return _H.__brwsr_raw_get_attribute.call(el, name); }
   function _setAttribute(el, name, value) { _H.__brwsr_raw_set_attribute.call(el, name, value); }
@@ -5944,46 +5849,29 @@ R"JS(
     const width = lines[0].map((_, i) => lines.reduce((w, l) => Math.max(w, l[i].length), 0));
     G.console.log(lines.map((l) => l.map((c, i) => c.padEnd(width[i])).join(' | ')).join('\n'));
   };
-  // HTML5 §7.3.3 WindowProperties named access on Window.prototype + active iframe realm global fallback
-  // Its elements are those of the document whose script runs
-  const _windowNamed = (prop, probe) => {
-    const own = _H.__brwsr_active_iframe_own;
-    return own ? _H.__brwsr_window_named(prop, probe, own.document) : _H.__brwsr_window_named(prop, probe);
-  };
+  // HTML 7.3.3: named access on Window.prototype
   const _has = Object.hasOwn, _next = Object.getPrototypeOf;
   let _winProps = null;
   // What the browser defines in each window, as it was before the scripts of the page
   const _windowMembers = new Map();
-  const _isWindowMember = (prop) => {
-    if (_windowMembers.has(prop)) return true;
-    for (let o = _next(G); o; o = _next(o)) {
-      if (o === _winProps) o = _next(_winProps);
-      if (_has(o, prop)) return true;
-    }
-    return false;
-  };
   if (typeof Proxy === 'function' && typeof Reflect === 'object') {
     const _winPropsTarget = Object.create(G.EventTarget.prototype);
     _winProps = new Proxy(_winPropsTarget, {
       has(target, prop) {
         if (Reflect.has(target, prop)) return true;
-        if (typeof prop === 'string' && prop.length > 0 && prop.indexOf('__brwsr') !== 0) {
-          const iown = _H.__brwsr_active_iframe_own;
-          if (iown && Object.prototype.hasOwnProperty.call(iown, prop)) return true;
+        if (typeof prop === 'string' && prop.length > 0) {
           if (prop === 'length') return true;
           if (prop[0] >= '0' && prop[0] <= '9') return _windowChild(_ownWindow, +prop) !== undefined;
-          if (_windowNamed(prop, true)) return true;
+          if (_H.__brwsr_window_named(prop, true)) return true;
         }
         return false;
       },
       get(target, prop, receiver) {
         if (Reflect.has(target, prop)) return Reflect.get(target, prop, receiver);
-        if (typeof prop === 'string' && prop.length > 0 && prop.indexOf('__brwsr') !== 0) {
+        if (typeof prop === 'string' && prop.length > 0) {
           if (prop === 'length') return _windowLength(_ownWindow); // of its frames
           if (prop[0] >= '0' && prop[0] <= '9') return _windowOf(_windowChild(_ownWindow, +prop)) || undefined;
-          const iown = _H.__brwsr_active_iframe_own;
-          if (iown && Object.prototype.hasOwnProperty.call(iown, prop)) return iown[prop];
-          const hit = _windowNamed(prop, false);
+          const hit = _H.__brwsr_window_named(prop, false);
           if (hit !== undefined) return hit;
         }
         return undefined;
@@ -6169,8 +6057,8 @@ R"JS(
   class NamedNodeMap {
     item(index) {
       const el = this && this._el;
-      if (!el || typeof el.__brwsr_raw_attrs !== 'function') return null;
-      const names = el.__brwsr_raw_attrs();
+      if (!el || typeof el._brwsr_raw_attrs !== 'function') return null;
+      const names = el._brwsr_raw_attrs();
       const idx = index >>> 0;
       return idx < names.length ? _makeAttrNode(el, names[idx]) : null;
     }
@@ -6227,8 +6115,8 @@ R"JS(
     const target = String(ns);
     let cur = (this.nodeType === 9) ? this.documentElement : ((this.nodeType === 1) ? this : this.parentElement);
     while (cur) {
-      if (typeof cur.__brwsr_raw_attrs === 'function') {
-        const names = cur.__brwsr_raw_attrs();
+      if (typeof cur._brwsr_raw_attrs === 'function') {
+        const names = cur._brwsr_raw_attrs();
         for (let i = 0; i < names.length; i++) {
           if (names[i].startsWith('xmlns:') && cur.getAttribute(names[i]) === target) {
             return names[i].slice(6);
@@ -6242,17 +6130,19 @@ R"JS(
   class StyleSheetList {}
   class CSSStyleDeclaration {}
   class DOMRectReadOnly {
-    constructor(x, y, w, h) {
-      this.x = x || 0; this.y = y || 0; this.width = w || 0; this.height = h || 0;
-      this.top = this.y; this.left = this.x;
-      this.right = this.x + this.width; this.bottom = this.y + this.height;
-    }
+    constructor(x = 0, y = 0, w = 0, h = 0) { this._x = +x; this._y = +y; this._width = +w; this._height = +h; }
+    get top() { return Math.min(this._y, this._y + this._height); }
+    get left() { return Math.min(this._x, this._x + this._width); }
+    get right() { return Math.max(this._x, this._x + this._width); }
+    get bottom() { return Math.max(this._y, this._y + this._height); }
     toJSON() {
-      return { x: this.x, y: this.y, width: this.width, height: this.height,
-               top: this.top, left: this.left, right: this.right, bottom: this.bottom };
+      return { x: this._x, y: this._y, width: this._width, height: this._height,
+               top: this.top, right: this.right, bottom: this.bottom, left: this.left };
     }
   }
   class DOMRect extends DOMRectReadOnly {}
+  _members(DOMRectReadOnly, 'x y width height');
+  _members(DOMRect, 'x y width height', Number);
 
   if (G.document) Object.setPrototypeOf(G.document, HTMLDocument.prototype);
 
@@ -6322,9 +6212,6 @@ R"JS(
   DocumentFragment.prototype.append = Element.prototype.append;
   DocumentFragment.prototype.prepend = Element.prototype.prepend;
   DocumentFragment.prototype.replaceChildren = Element.prototype.replaceChildren;
-  DocumentFragment.prototype.getElementById = function(id) {
-    return this.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
-  };
   const _insertAdjacent = (at, pos, node) => {
     const p = String(pos).toLowerCase();
     if (p === 'afterbegin') at.insertBefore(node, at.firstChild);
@@ -6456,7 +6343,7 @@ R"JS(
     if (owner && owner !== this) throw new G.DOMException('The node provided is an attribute node that is already an attribute of another Element.', 'InUseAttributeError');
     if (owner) return attr;
     const old = this.getAttributeNode(attr.name), value = attr.value;
-    if (old) old.__brwsr_detach(old.value);
+    if (old) old._brwsr_detach(old.value);
     if (!_attrNodes.has(this)) _attrNodes.set(this, new Map());
     _attrNodes.get(this).set(attr.name, attr);
     attr._el = this;
@@ -6470,14 +6357,14 @@ R"JS(
   Element.prototype.removeAttributeNode = function(attr) {
     if (!(attr instanceof Attr) || attr.ownerElement !== this || !_hasAttribute(this, attr.name))
       throw new G.DOMException('The node provided is not an attribute of this element.', 'NotFoundError');
-    attr.__brwsr_detach(attr.value);
+    attr._brwsr_detach(attr.value);
     _removeAttribute(this, attr.name);
     return attr;
   };
   function _createLiveNamedNodeMap(el) {
     const target = Object.create(NamedNodeMap.prototype);
     target._el = el;
-    const getNames = () => (typeof el.__brwsr_raw_attrs === 'function') ? el.__brwsr_raw_attrs() : [];
+    const getNames = () => (typeof el._brwsr_raw_attrs === 'function') ? el._brwsr_raw_attrs() : [];
     target[Symbol.iterator] = function() {
       const names = getNames();
       let i = 0;
@@ -6530,13 +6417,10 @@ R"JS(
   }
   Object.defineProperty(Element.prototype, 'attributes', {
     get() {
-      if (!this.__brwsr_named_node_map) {
-        Object.defineProperty(this, '__brwsr_named_node_map', {
-          value: _createLiveNamedNodeMap(this),
-          writable: false, enumerable: false, configurable: true
-        });
+      if (!this._brwsr_named_node_map) {
+        this._brwsr_named_node_map = _createLiveNamedNodeMap(this);
       }
-      return this.__brwsr_named_node_map;
+      return this._brwsr_named_node_map;
     },
     configurable: true
   });
@@ -6811,8 +6695,8 @@ R"JS(
     }
     return 0;
   }
-  Object.defineProperty(Element.prototype, 'offsetWidth', { get() { return _elemWidth(this); }, configurable: true });
-  Object.defineProperty(Element.prototype, 'offsetHeight', { get() { return _elemHeight(this); }, configurable: true });
+  Object.defineProperty(HTMLElement.prototype, 'offsetWidth', { get() { return _elemWidth(this); }, enumerable: true, configurable: true });
+  Object.defineProperty(HTMLElement.prototype, 'offsetHeight', { get() { return _elemHeight(this); }, enumerable: true, configurable: true });
   // Places in what __brwsr_scroll_metrics() returns; an inline element has no such box, but one that is not laid out yet may have a size
   [['clientLeft', 4], ['clientTop', 5], ['clientWidth', 6, _elemWidth], ['clientHeight', 7, _elemHeight],
    ['scrollWidth', 2, _elemWidth], ['scrollHeight', 3, _elemHeight]].forEach(([name, at, other]) => {
@@ -6882,12 +6766,12 @@ R"JS(
 
   // Canvas2D & OffscreenCanvas lazy-loaded on first access via kLazyCanvas2D
   HTMLCanvasElement.prototype.transferControlToOffscreen = function() {
-    if (this.__brwsr_transferred) throw new G.DOMException('Already transferred', 'InvalidStateError');
-    this.__brwsr_transferred = true;
+    if (this._brwsr_transferred) throw new G.DOMException('Already transferred', 'InvalidStateError');
+    this._brwsr_transferred = true;
     const w = parseInt(_getAttribute(this, 'width') || '300', 10) || 300;
     const h = parseInt(_getAttribute(this, 'height') || '150', 10) || 150;
     const oc = Object.create(G.OffscreenCanvas.prototype);
-    oc.__brwsr_node = this;
+    oc._brwsr_node = this;
     oc._w = w;
     oc._h = h;
     return oc;
@@ -7322,28 +7206,28 @@ R"JS(
   HTMLCanvasElement.prototype.getContext = function(type, attrs) {
     const t = String(type || '').toLowerCase();
     if (t === '2d') {
-      if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== '2d') return null;
-      if (!this.__brwsr_ctx2d) {
-        this.__brwsr_ctx2d = new G.CanvasRenderingContext2D(this);
-        this.__brwsr_ctx_type = '2d';
+      if (this._brwsr_ctx_type && this._brwsr_ctx_type !== '2d') return null;
+      if (!this._brwsr_ctx2d) {
+        this._brwsr_ctx2d = new G.CanvasRenderingContext2D(this);
+        this._brwsr_ctx_type = '2d';
       }
-      return this.__brwsr_ctx2d;
+      return this._brwsr_ctx2d;
     }
     if (t === 'webgl2') {
-      if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== 'webgl2') return null;
-      if (this.__brwsr_ctxgl) return this.__brwsr_ctxgl;
+      if (this._brwsr_ctx_type && this._brwsr_ctx_type !== 'webgl2') return null;
+      if (this._brwsr_ctxgl) return this._brwsr_ctxgl;
       if (typeof _H.__brwsr_webgl_op !== 'function' || !_H.__brwsr_webgl_op(this, 'init', true)) return null;
-      this.__brwsr_ctxgl = new G.WebGL2RenderingContext(this, attrs, this);
-      this.__brwsr_ctx_type = 'webgl2';
-      return this.__brwsr_ctxgl;
+      this._brwsr_ctxgl = new G.WebGL2RenderingContext(this, attrs, this);
+      this._brwsr_ctx_type = 'webgl2';
+      return this._brwsr_ctxgl;
     }
     if (t === 'webgl' || t === 'experimental-webgl') {
-      if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== 'webgl') return null;
-      if (this.__brwsr_ctxgl) return this.__brwsr_ctxgl;
+      if (this._brwsr_ctx_type && this._brwsr_ctx_type !== 'webgl') return null;
+      if (this._brwsr_ctxgl) return this._brwsr_ctxgl;
       if (typeof _H.__brwsr_webgl_op !== 'function' || !_H.__brwsr_webgl_op(this, 'init', false)) return null;
-      this.__brwsr_ctxgl = new G.WebGLRenderingContext(this, attrs, this);
-      this.__brwsr_ctx_type = 'webgl';
-      return this.__brwsr_ctxgl;
+      this._brwsr_ctxgl = new G.WebGLRenderingContext(this, attrs, this);
+      this._brwsr_ctx_type = 'webgl';
+      return this._brwsr_ctxgl;
     }
     return null;
   };
@@ -7364,7 +7248,7 @@ R"JS(
       get() { return read(this) ?? initial; },
       set(v) {
         write(this, v);
-        if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset(); // also for the same size
+        if (this._brwsr_ctx2d) this._brwsr_ctx2d.reset(); // also for the same size
       }, enumerable: true, configurable: true
     });
     // An image has the size of its box as long as it is shown, and <input type=image> alone has one
@@ -7443,7 +7327,7 @@ R"JS(
     },
     set(v) {
       if (v === null) {
-        if (this.__brwsr_popover_open) this.hidePopover();
+        if (this._brwsr_popover_open) this.hidePopover();
         _removeAttribute(this, 'popover');
       } else {
         _setAttribute(this, 'popover', String(v));
@@ -7459,14 +7343,14 @@ R"JS(
     if (!this.isConnected) {
       throw new G.DOMException("Failed to execute 'showPopover' on 'HTMLElement': Cannot show a disconnected popover.", 'InvalidStateError');
     }
-    if (this.__brwsr_popover_open) return;
+    if (this._brwsr_popover_open) return;
     const invoker = (opts && typeof opts === 'object' && opts.source) ? opts.source : null;
     const bt = _own('ToggleEvent', 'beforetoggle', { bubbles: false, cancelable: true, oldState: 'closed', newState: 'open' });
     this.dispatchEvent(bt);
     if (bt.defaultPrevented) return;
     if (mode === 'auto') _hideAutoPopoversExcept(this, invoker);
-    this.__brwsr_popover_open = true;
-    this.__brwsr_popover_invoker = invoker;
+    this._brwsr_popover_open = true;
+    this._brwsr_popover_invoker = invoker;
     const idx = _openPopovers.indexOf(this);
     if (idx >= 0) _openPopovers.splice(idx, 1);
     _openPopovers.push(this);
@@ -7478,11 +7362,11 @@ R"JS(
     if (this.popover === null) {
       throw new G.DOMException("Failed to execute 'hidePopover' on 'HTMLElement': Not supported on elements that are not popovers.", 'NotSupportedError');
     }
-    if (!this.__brwsr_popover_open) return;
+    if (!this._brwsr_popover_open) return;
     const bt = _own('ToggleEvent', 'beforetoggle', { bubbles: false, cancelable: false, oldState: 'open', newState: 'closed' });
     this.dispatchEvent(bt);
-    this.__brwsr_popover_open = false;
-    this.__brwsr_popover_invoker = null;
+    this._brwsr_popover_open = false;
+    this._brwsr_popover_invoker = null;
     const idx = _openPopovers.indexOf(this);
     if (idx >= 0) _openPopovers.splice(idx, 1);
     _H.__brwsr_set_top_layer(this, false);
@@ -7499,13 +7383,13 @@ R"JS(
       forceVal = force.force;
       source = force.source || null;
     }
-    const wantOpen = (forceVal === undefined) ? !this.__brwsr_popover_open : Boolean(forceVal);
+    const wantOpen = (forceVal === undefined) ? !this._brwsr_popover_open : Boolean(forceVal);
     if (wantOpen) {
-      if (!this.__brwsr_popover_open) this.showPopover(source ? { source } : undefined);
+      if (!this._brwsr_popover_open) this.showPopover(source ? { source } : undefined);
     } else {
-      if (this.__brwsr_popover_open) this.hidePopover();
+      if (this._brwsr_popover_open) this.hidePopover();
     }
-    return !!this.__brwsr_popover_open;
+    return !!this._brwsr_popover_open;
   };
   _H.__brwsr_on_click_default = function(target) {
     if (!target || target.nodeType !== 1) return;
@@ -8331,10 +8215,6 @@ R"JS(
   G.getSelection = function() { return _windowSelection; };
   Document.prototype.createRange = function() { const r = new Range(); _rangeSet(r, 2, this, 0, this, 0); return r; };
   Document.prototype.getSelection = function() { return _windowSelection; };
-  if (G.document) {
-    G.document.createRange = Document.prototype.createRange;
-    G.document.getSelection = Document.prototype.getSelection;
-  }
 
   // --- NodeFilter & TreeWalker ---
   const NodeFilter = {
@@ -8360,36 +8240,36 @@ R"JS(
   class TreeWalker {
     constructor(root, whatToShow, filter) {
       _checkNode(root);
-      this.root = root;
-      this.whatToShow = (whatToShow === undefined) ? 0xFFFFFFFF : (whatToShow >>> 0);
-      this.filter = filter || null;
-      this.currentNode = root;
+      this._root = root;
+      this._whatToShow = (whatToShow === undefined) ? 0xFFFFFFFF : (whatToShow >>> 0);
+      this._filter = filter || null;
+      this._currentNode = root;
     }
     _accept(node) {
       const bit = 1 << ((node.nodeType || 1) - 1);
-      if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
-      if (!this.filter) return NodeFilter.FILTER_ACCEPT;
-      if (typeof this.filter === 'function') return this.filter(node);
-      if (typeof this.filter.acceptNode === 'function') return this.filter.acceptNode(node);
+      if ((this._whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
+      if (!this._filter) return NodeFilter.FILTER_ACCEPT;
+      if (typeof this._filter === 'function') return this._filter(node);
+      if (typeof this._filter.acceptNode === 'function') return this._filter.acceptNode(node);
       return NodeFilter.FILTER_ACCEPT;
     }
     parentNode() {
-      let node = this.currentNode;
-      while (node && node !== this.root) {
+      let node = this._currentNode;
+      while (node && node !== this._root) {
         node = node.parentNode;
         if (node && this._accept(node) === NodeFilter.FILTER_ACCEPT) {
-          this.currentNode = node;
+          this._currentNode = node;
           return node;
         }
       }
       return null;
     }
     _traverseChildren(first) {
-      let node = first ? this.currentNode.firstChild : this.currentNode.lastChild;
+      let node = first ? this._currentNode.firstChild : this._currentNode.lastChild;
       while (node) {
         const res = this._accept(node);
         if (res === NodeFilter.FILTER_ACCEPT) {
-          this.currentNode = node;
+          this._currentNode = node;
           return node;
         }
         if (res === NodeFilter.FILTER_SKIP) {
@@ -8400,7 +8280,7 @@ R"JS(
           const sib = first ? node.nextSibling : node.previousSibling;
           if (sib) { node = sib; break; }
           const parent = node.parentNode;
-          if (!parent || parent === this.root || parent === this.currentNode) return null;
+          if (!parent || parent === this._root || parent === this._currentNode) return null;
           node = parent;
         }
       }
@@ -8409,15 +8289,15 @@ R"JS(
     firstChild() { return this._traverseChildren(true); }
     lastChild() { return this._traverseChildren(false); }
     _traverseSiblings(next) {
-      let node = this.currentNode;
-      if (node === this.root) return null;
+      let node = this._currentNode;
+      if (node === this._root) return null;
       while (true) {
         let sib = next ? node.nextSibling : node.previousSibling;
         while (sib) {
           node = sib;
           const res = this._accept(node);
           if (res === NodeFilter.FILTER_ACCEPT) {
-            this.currentNode = node;
+            this._currentNode = node;
             return node;
           }
           sib = next ? node.firstChild : node.lastChild;
@@ -8426,27 +8306,27 @@ R"JS(
           }
         }
         node = node.parentNode;
-        if (!node || node === this.root) return null;
+        if (!node || node === this._root) return null;
         if (this._accept(node) === NodeFilter.FILTER_ACCEPT) return null;
       }
     }
     nextSibling() { return this._traverseSiblings(true); }
     previousSibling() { return this._traverseSiblings(false); }
     nextNode() {
-      let node = this.currentNode;
+      let node = this._currentNode;
       let res = NodeFilter.FILTER_ACCEPT;
       while (true) {
         while (res !== NodeFilter.FILTER_REJECT && node.firstChild) {
           node = node.firstChild;
           res = this._accept(node);
           if (res === NodeFilter.FILTER_ACCEPT) {
-            this.currentNode = node;
+            this._currentNode = node;
             return node;
           }
         }
         let tmp = node, next = null;
         while (tmp) {
-          if (tmp === this.root) return null;
+          if (tmp === this._root) return null;
           if (tmp.nextSibling) { next = tmp.nextSibling; break; }
           tmp = tmp.parentNode;
         }
@@ -8454,14 +8334,14 @@ R"JS(
         node = next;
         res = this._accept(node);
         if (res === NodeFilter.FILTER_ACCEPT) {
-          this.currentNode = node;
+          this._currentNode = node;
           return node;
         }
       }
     }
     previousNode() {
-      let node = this.currentNode;
-      while (node !== this.root) {
+      let node = this._currentNode;
+      while (node !== this._root) {
         let sib = node.previousSibling;
         while (sib) {
           node = sib;
@@ -8471,15 +8351,15 @@ R"JS(
             res = this._accept(node);
           }
           if (res === NodeFilter.FILTER_ACCEPT) {
-            this.currentNode = node;
+            this._currentNode = node;
             return node;
           }
           sib = node.previousSibling;
         }
-        if (node === this.root || !node.parentNode) return null;
+        if (node === this._root || !node.parentNode) return null;
         node = node.parentNode;
         if (this._accept(node) === NodeFilter.FILTER_ACCEPT) {
-          this.currentNode = node;
+          this._currentNode = node;
           return node;
         }
       }
@@ -8491,32 +8371,32 @@ R"JS(
   class NodeIterator {
     constructor(root, whatToShow, filter) {
       _checkNode(root);
-      this.root = root;
-      this.whatToShow = (whatToShow === undefined) ? 0xFFFFFFFF : (whatToShow >>> 0);
-      this.filter = filter || null;
-      this.referenceNode = root;
-      this.pointerBeforeReferenceNode = true;
+      this._root = root;
+      this._whatToShow = (whatToShow === undefined) ? 0xFFFFFFFF : (whatToShow >>> 0);
+      this._filter = filter || null;
+      this._referenceNode = root;
+      this._pointerBeforeReferenceNode = true;
     }
     _accept(node) {
       const bit = 1 << ((node.nodeType || 1) - 1);
-      if ((this.whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
-      if (!this.filter) return NodeFilter.FILTER_ACCEPT;
-      if (typeof this.filter === 'function') return this.filter(node);
-      if (typeof this.filter.acceptNode === 'function') return this.filter.acceptNode(node);
+      if ((this._whatToShow & bit) === 0) return NodeFilter.FILTER_SKIP;
+      if (!this._filter) return NodeFilter.FILTER_ACCEPT;
+      if (typeof this._filter === 'function') return this._filter(node);
+      if (typeof this._filter.acceptNode === 'function') return this._filter.acceptNode(node);
       return NodeFilter.FILTER_ACCEPT;
     }
     _nextInTree(node) {
       if (!node) return null;
       if (node.firstChild) return node.firstChild;
       let cur = node;
-      while (cur && cur !== this.root) {
+      while (cur && cur !== this._root) {
         if (cur.nextSibling) return cur.nextSibling;
         cur = cur.parentNode;
       }
       return null;
     }
     _prevInTree(node) {
-      if (!node || node === this.root) return null;
+      if (!node || node === this._root) return null;
       if (node.previousSibling) {
         let cur = node.previousSibling;
         while (cur.lastChild) cur = cur.lastChild;
@@ -8525,45 +8405,48 @@ R"JS(
       return node.parentNode;
     }
     nextNode() {
-      let node = this.referenceNode;
-      let before = this.pointerBeforeReferenceNode;
+      let node = this._referenceNode;
+      let before = this._pointerBeforeReferenceNode;
       while (true) {
         if (!before) node = this._nextInTree(node);
         else before = false;
         if (!node) return null;
-        this.referenceNode = node;
-        this.pointerBeforeReferenceNode = false;
+        this._referenceNode = node;
+        this._pointerBeforeReferenceNode = false;
         if (this._accept(node) === NodeFilter.FILTER_ACCEPT) return node;
       }
     }
     previousNode() {
-      let node = this.referenceNode;
-      let before = this.pointerBeforeReferenceNode;
+      let node = this._referenceNode;
+      let before = this._pointerBeforeReferenceNode;
       while (true) {
         if (before) node = this._prevInTree(node);
         else before = true;
         if (!node) return null;
-        this.referenceNode = node;
-        this.pointerBeforeReferenceNode = true;
+        this._referenceNode = node;
+        this._pointerBeforeReferenceNode = true;
         if (this._accept(node) === NodeFilter.FILTER_ACCEPT) return node;
       }
     }
     detach() {}
   }
+  _members(TreeWalker, 'root whatToShow filter');
+  _members(TreeWalker, 'currentNode', (node) => { if (!(node instanceof Node)) throw new TypeError("Failed to set the 'currentNode' property on 'TreeWalker': the value is not of type 'Node'."); return node; });
+  _members(NodeIterator, 'root whatToShow filter referenceNode pointerBeforeReferenceNode');
   G.NodeIterator = NodeIterator;
 
   // --- customElements (HTML5 §4.13) ---
   function _ceRegForNode(node) {
     if (node && typeof node === 'object') {
-      if (node.__brwsr_ce_registry) return node.__brwsr_ce_registry;
+      if (node._brwsr_ce_registry) return node._brwsr_ce_registry;
       const od = node.ownerDocument;
-      if (od && od.__brwsr_ce_registry) return od.__brwsr_ce_registry;
+      if (od && od._brwsr_ce_registry) return od._brwsr_ce_registry;
     }
     return G.customElements || null;
   }
   function _upgradeCustomElement(el, ctor, reg) {
-    if (!el || !ctor || el.__brwsr_ce_upgraded || el.__brwsr_ce_upgrading) return;
-    el.__brwsr_ce_upgrading = true;
+    if (!el || !ctor || el._brwsr_ce_upgraded || el._brwsr_ce_upgrading) return;
+    el._brwsr_ce_upgrading = true;
     _faceMark(el);
     if (ctor.prototype && typeof ctor.prototype === 'object') {
       try { Object.setPrototypeOf(el, ctor.prototype); } catch (_) {}
@@ -8573,27 +8456,18 @@ R"JS(
     try {
       if (new ctor() !== el) throw new TypeError('The custom element constructor did not produce the element being upgraded.');
     } catch (e) {
-      el.__brwsr_ce_failed = true;
+      el._brwsr_ce_failed = true;
       if (_faces.delete(el)) _H.__brwsr_face(el, false);
       _reportCeError(e);
     } finally {
       _ceUpgradeTarget = prevTarget;
-      el.__brwsr_ce_upgrading = false;
-      el.__brwsr_ce_upgraded = true;
+      el._brwsr_ce_upgrading = false;
+      el._brwsr_ce_upgraded = true;
     }
-    if (_markNodeDefinedNative) _markNodeDefinedNative(el, !el.__brwsr_ce_failed);
-    if (el.__brwsr_ce_failed) return;
-    const tag = el.localName;
-    const obsMap = (reg && reg._obsLists) ? reg._obsLists : _ceObservedLists;
-    const obs = (tag && obsMap.get(tag)) || (Array.isArray(ctor.observedAttributes) ? ctor.observedAttributes : null);
-    if (obs && typeof el.attributeChangedCallback === 'function') {
-      for (let i = 0; i < obs.length; i++) {
-        const an = String(obs[i]);
-        if (el.hasAttribute(an)) {
-          _ceCall(el, 'attributeChangedCallback', an, null, el.getAttribute(an));
-        }
-      }
-    }
+    if (_markNodeDefinedNative) _markNodeDefinedNative(el, !el._brwsr_ce_failed);
+    if (el._brwsr_ce_failed) return;
+    for (const name of reg._obsLists.get(el.localName) || [])
+      if (_hasAttribute(el, name)) _ceCall(el, 'attributeChangedCallback', name, null, _getAttribute(el, name), null);
   }
   // --- ElementInternals and custom elements in forms (HTML 4.13.5, 4.13.7) ---
   const _faces = new WeakMap(); // form-associated ones
@@ -8720,17 +8594,17 @@ R"JS(
     if (!flags) throw fail('Unable to attach ElementInternals to non-custom elements.');
     if (flags.noInternals) throw fail('ElementInternals is disabled by disabledFeature static field.');
     if (_internalsOf.has(el)) throw fail('ElementInternals for the specified element was already attached.');
-    if (el.__brwsr_ce_failed || !(el.__brwsr_ce_upgraded || el.__brwsr_ce_upgrading)) throw fail('The attachInternals() function cannot be called prior to the execution of the custom element constructor.');
+    if (el._brwsr_ce_failed || !(el._brwsr_ce_upgraded || el._brwsr_ce_upgrading)) throw fail('The attachInternals() function cannot be called prior to the execution of the custom element constructor.');
     _targetOf.making = true;
     try { _internalsOf.set(el, new ElementInternals(el)); } finally { _targetOf.making = false; }
     return _internalsOf.get(el);
   }
   const _labelsOf = (el) => Array.prototype.filter.call(el.getRootNode().querySelectorAll('label'), (l) => l.control === el);
   function _ceReact(el, ctor, reg, callConnected) {
-    if (!el.__brwsr_ce_upgraded) _upgradeCustomElement(el, ctor, reg);
-    if (el.__brwsr_ce_failed) return;
-    if (callConnected && el.isConnected && !el.__brwsr_ce_connected) {
-      el.__brwsr_ce_connected = true;
+    if (!el._brwsr_ce_upgraded) _upgradeCustomElement(el, ctor, reg);
+    if (el._brwsr_ce_failed) return;
+    if (callConnected && el.isConnected && !el._brwsr_ce_connected) {
+      el._brwsr_ce_connected = true;
       _ceCall(el, 'connectedCallback');
     }
     _faceUpdate(el);
@@ -8757,118 +8631,35 @@ R"JS(
     _reportCeError(e);
   };
   function _upgradeSubtree(node, callConnected, onlyTag, regOverride) {
-    if (!node || typeof node !== 'object') return;
     const reg = regOverride || _ceRegForNode(node);
-    const defs = (reg && reg._defs) ? reg._defs : _ceDefs;
-    if (!defs || defs.size === 0) return;
-    const fixedCtor = onlyTag ? defs.get(onlyTag) : null;
-    if (onlyTag && !fixedCtor) return;
-    const prevIframeOwn = _H.__brwsr_active_iframe_own;
-    const regDoc = reg && reg._doc;
-    const regOwn = (regDoc && regDoc.defaultView && regDoc.defaultView._brwsr_own) ? regDoc.defaultView._brwsr_own : null;
+    if (!reg || !reg._defs.size || (onlyTag && !reg._defs.has(onlyTag))) return;
     const prevCtx = _setDocument();
-    _setDocument(regOwn ? _nodeId(regDoc) : prevCtx);
-    if (regOwn) _H.__brwsr_active_iframe_own = regOwn;
+    _setDocument(reg._doc && reg._doc !== G.document && reg._doc.defaultView ? _nodeId(reg._doc) : prevCtx);
     try {
-      if (typeof _collectCeNodesNative === 'function') {
-        const nodes = _collectCeNodesNative(node, onlyTag || '');
-        if (Array.isArray(nodes)) {
-          for (let i = 0; i < nodes.length; i++) {
-            const el = nodes[i];
-            if (!el) continue;
-            const ctor = fixedCtor || defs.get(el.localName);
-            if (!ctor) continue;
-            _ceReact(el, ctor, reg, callConnected);
-          }
-          return;
-        }
-      }
-      if (node.nodeType === 1) {
-        const tag = node.localName;
-        if (tag && tag.indexOf('-') >= 0 && (!onlyTag || tag === onlyTag)) {
-          const ctor = defs.get(tag);
-          if (ctor) _ceReact(node, ctor, reg, callConnected);
-        }
-        const shadow = _shadowOf(node);
-        if (shadow) _upgradeSubtree(shadow, callConnected, onlyTag, reg);
-      }
-      const els = [];
-      if (node.nodeType === 9) {
-        if (node.documentElement) els.push(node.documentElement);
-      } else {
-        for (let c = node.firstElementChild; c; c = c.nextElementSibling) els.push(c);
-      }
-      for (let i = 0; i < els.length; i++) {
-        _upgradeSubtree(els[i], callConnected, onlyTag, reg);
+      for (const el of _collectCeNodesNative(node, onlyTag || '') || []) {
+        const ctor = reg._defs.get(el.localName);
+        if (ctor) _ceReact(el, ctor, reg, callConnected);
       }
     } finally {
-      _H.__brwsr_active_iframe_own = prevIframeOwn;
       _setDocument(prevCtx);
     }
   }
   function _disconnectSubtree(node) {
-    if (!node || typeof node !== 'object') return;
     const reg = _ceRegForNode(node);
-    const defs = (reg && reg._defs) ? reg._defs : _ceDefs;
-    if (!defs || defs.size === 0) return;
-    if (typeof _collectCeNodesNative === 'function') {
-      const nodes = _collectCeNodesNative(node, '');
-      if (Array.isArray(nodes)) {
-        for (let i = 0; i < nodes.length; i++) {
-          const el = nodes[i];
-          if (el && el.__brwsr_ce_connected) {
-            el.__brwsr_ce_connected = false;
-            _ceCall(el, 'disconnectedCallback');
-            _faceUpdate(el);
-          }
-        }
-        return;
-      }
-    }
-    if (node.nodeType === 1) {
-      if (node.__brwsr_ce_connected) {
-        node.__brwsr_ce_connected = false;
-        _ceCall(node, 'disconnectedCallback');
-        _faceUpdate(node);
-      }
-      const shadow = _shadowOf(node);
-      if (shadow) _disconnectSubtree(shadow);
-    }
-    const els = [];
-    if (node.nodeType === 9) {
-      if (node.documentElement) els.push(node.documentElement);
-    } else {
-      for (let c = node.firstElementChild; c; c = c.nextElementSibling) els.push(c);
-    }
-    for (let i = 0; i < els.length; i++) {
-      _disconnectSubtree(els[i]);
+    if (!reg || !reg._defs.size) return;
+    for (const el of _collectCeNodesNative(node, '') || []) {
+      if (!el._brwsr_ce_connected) continue;
+      el._brwsr_ce_connected = false;
+      _ceCall(el, 'disconnectedCallback');
+      _faceUpdate(el);
     }
   }
   function _notifyAttrChanged(el, name, oldVal, newVal) {
-    if (!el) return;
-    if (el.localName === 'fieldset') { for (const inner of _collectCeNodesNative(el, '')) _faceUpdate(inner); return; }
-    if (!el.__brwsr_ce_upgraded || el.__brwsr_ce_failed) return;
-    if (typeof el.attributeChangedCallback === 'function') _tellAttrChanged(el, name, oldVal, newVal);
+    if (el.localName === 'fieldset') { for (const inner of _collectCeNodesNative(el, '') || []) _faceUpdate(inner); return; }
+    if (!el._brwsr_ce_upgraded || el._brwsr_ce_failed) return;
+    const reg = _ceRegForNode(el), observed = reg && reg._obsSets.get(el.localName);
+    if (observed && observed.has(name)) _ceCall(el, 'attributeChangedCallback', name, oldVal, newVal, null);
     if (name === 'form' || name === 'disabled') _faceUpdate(el);
-  }
-  function _tellAttrChanged(el, name, oldVal, newVal) {
-    const tag = el.localName;
-    const reg = _ceRegForNode(el);
-    const obsSets = (reg && reg._obsSets) ? reg._obsSets : _ceObservedSets;
-    const obsSet = tag ? obsSets.get(tag) : null;
-    let observed = false;
-    if (obsSet) {
-      observed = obsSet.has(name);
-    } else {
-      const ctor = el.constructor;
-      const obs = ctor && ctor.observedAttributes;
-      if (Array.isArray(obs)) {
-        for (let i = 0; i < obs.length; i++) {
-          if (String(obs[i]) === name) { observed = true; break; }
-        }
-      }
-    }
-    if (observed) _ceCall(el, 'attributeChangedCallback', name, oldVal, newVal);
   }
   if (typeof _registerCeHooksNative === 'function') {
     _registerCeHooksNative(_upgradeSubtree, _disconnectSubtree, _notifyAttrChanged);
@@ -8937,7 +8728,7 @@ R"JS(
   }
   G.CustomElementRegistry = CustomElementRegistry;
   G.customElements = new CustomElementRegistry(null);
-  if (G.document) G.document.__brwsr_ce_registry = G.customElements;
+  if (G.document) G.document._brwsr_ce_registry = G.customElements;
 
   // --- Storage: the areas are native, one per origin (web_storage.h) ---
   const _areaOf = new WeakMap(); // number of the area by Storage object
@@ -9026,13 +8817,14 @@ R"JS(
   // --- W3C Web Cryptography API (crypto.getRandomValues / randomUUID / crypto.subtle) ---
   class CryptoKey {
     constructor(type, extractable, algorithm, usages, rawBytes) {
-      this.type = type;
-      this.extractable = !!extractable;
-      this.algorithm = algorithm;
-      this.usages = Array.isArray(usages) ? usages.slice() : [];
+      this._type = type;
+      this._extractable = !!extractable;
+      this._algorithm = algorithm;
+      this._usages = Array.isArray(usages) ? usages.slice() : [];
       this._raw = rawBytes;
     }
   }
+  _members(CryptoKey, 'type extractable algorithm usages');
   function _algName(alg) { return (typeof alg === 'string') ? alg : String((alg && alg.name) || ''); }
   const _subtleKeys = /^(?:AES-GCM|AES-CTR|HMAC)$/i; // what the functions below can do
   const _subtle = {
@@ -9113,11 +8905,15 @@ R"JS(
     }
   };
   G.CryptoKey = CryptoKey;
-  G.crypto = {
-    getRandomValues(arr) { _H.__brwsr_crypto_random(arr); return arr; },
-    randomUUID() { return _H.__brwsr_crypto_uuid(); },
-    subtle: _subtle
-  };
+  class Crypto {
+    getRandomValues(arr) { _H.__brwsr_crypto_random(arr); return arr; }
+    randomUUID() { return _H.__brwsr_crypto_uuid(); }
+  }
+  class SubtleCrypto {}
+  for (const name in _subtle) Object.defineProperty(SubtleCrypto.prototype, name, { value: _subtle[name], writable: true, enumerable: true, configurable: true });
+  const _subtleCrypto = Object.create(SubtleCrypto.prototype);
+  Object.defineProperty(Crypto.prototype, 'subtle', { get() { return _subtleCrypto; }, enumerable: true, configurable: true });
+  Object.assign(G, { Crypto, SubtleCrypto, crypto: Object.create(Crypto.prototype) });
 
   _H.__brwsr_new_canvas = () => _rawCreateElement.call(_mainDoc, 'canvas');
   _H.__brwsr_canvas_blob = (canvas, hasPixels, done) => {
@@ -9148,12 +8944,13 @@ R"JS(
   class WasmTableObj {
     constructor(desc) {
       this._elems = new Array((desc && desc.initial) | 0).fill(null);
-      this.length = this._elems.length;
+      this._length = this._elems.length;
     }
     get(i) { return this._elems[i | 0] || null; }
     set(i, v) { this._elems[i | 0] = v; }
-    grow(d) { const old = this._elems.length; for (let i = 0; i < (d | 0); i++) this._elems.push(null); this.length = this._elems.length; return old; }
+    grow(d) { const old = this._elems.length; for (let i = 0; i < (d | 0); i++) this._elems.push(null); this._length = this._elems.length; return old; }
   }
+  _members(WasmTableObj, 'length');
   const _wasmErrors = {};
   for (const name of ['CompileError', 'LinkError', 'RuntimeError']) {
     const C = _wasmErrors[name] = class extends Error {};
@@ -9190,9 +8987,10 @@ R"JS(
           exp[e.name] = { value: e.value };
         }
       }
-      this.exports = exp;
+      this._exports = exp;
     }
   }
+  _members(WasmInstanceObj, 'exports');
   G.WebAssembly = {
     Module: WasmModuleObj,
     Instance: WasmInstanceObj,
@@ -9319,7 +9117,7 @@ R"JS(
     _BrwsrURL.createObjectURL = function(obj) {
       const orig = (G.location && G.location.origin && G.location.origin !== 'null') ? G.location.origin : 'null';
       const u = 'blob:' + orig + '/' + Math.random().toString(36).slice(2) + '-' + Date.now().toString(36);
-      if (obj && obj.__brwsr_is_media_source) {
+      if (obj && obj._brwsr_is_media_source) {
         _H.__brwsr_media_sources.set(u, obj);
         if (obj._id > 0 && typeof _H.__brwsr_mse_register_url === 'function') {
           _H.__brwsr_mse_register_url(u, obj._id);
@@ -9465,16 +9263,21 @@ R"JS(
   function _histGo(delta) {
     if (typeof _H.__brwsr_history_go === 'function') _H.__brwsr_history_go(Math.trunc(+delta) || 0);
   }
-  function _makeHistory(getLen, getState, doPush, doReplace) {
+  Object.defineProperties(History.prototype, Object.getOwnPropertyDescriptors({
+    get length() { return this._ops.length(); },
+    get scrollRestoration() { return this._scroll; },
+    set scrollRestoration(v) { v = String(v); if (v === 'auto' || v === 'manual') this._scroll = v; },
+    get state() { return this._ops.state(); },
+    go(delta) { void this._ops.state; _histGo(delta); },
+    back() { void this._ops.state; _histGo(-1); },
+    forward() { void this._ops.state; _histGo(1); },
+    pushState(state, unused, url) { this._ops.push.call(this, state, unused, url); },
+    replaceState(state, unused, url) { this._ops.replace.call(this, state, unused, url); }
+  }));
+  function _makeHistory(length, state, push, replace) {
     const h = Object.create(History.prototype);
-    Object.defineProperty(h, 'length', { get: getLen, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'state', { get: getState, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'scrollRestoration', { value: 'auto', writable: true, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'pushState', { value: doPush, writable: true, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'replaceState', { value: doReplace, writable: true, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'back', { value: function back() { _histGo(-1); }, writable: true, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'forward', { value: function forward() { _histGo(1); }, writable: true, enumerable: true, configurable: true });
-    Object.defineProperty(h, 'go', { value: function go(delta) { _histGo(delta); }, writable: true, enumerable: true, configurable: true });
+    h._ops = { length, state, push, replace };
+    h._scroll = 'auto';
     return h;
   }
   // The browser decides: without its consent nothing changes here
@@ -9512,15 +9315,6 @@ R"JS(
     if (!_changeUrl(next, state, replace, false))
       throw new G.DOMException("A history state object with URL '" + next.href + "' cannot be created in this document", 'SecurityError');
   }
-  History.prototype.pushState = function(state, _unused, url) {
-    if (this === G.history) _setState(state, url, false);
-  };
-  History.prototype.replaceState = function(state, _unused, url) {
-    if (this === G.history) _setState(state, url, true);
-  };
-  History.prototype.back = function() { _histGo(-1); };
-  History.prototype.forward = function() { _histGo(1); };
-  History.prototype.go = function(delta) { _histGo(delta); };
   G.history = _makeHistory(
     () => typeof _H.__brwsr_history_length === 'function' ? _H.__brwsr_history_length() : _histStates.size + 1,
     () => _histState,
@@ -9538,7 +9332,7 @@ R"JS(
       if (items && typeof items === 'object') {
         for (const k of Object.keys(items)) this._items.set(String(k), items[k]);
       }
-      this.presentationStyle = (options && options.presentationStyle) || 'unspecified';
+      this._presentationStyle = (options && options.presentationStyle) || 'unspecified';
     }
     get types() { return Array.from(this._items.keys()); }
     getType(type) {
@@ -9550,6 +9344,7 @@ R"JS(
       });
     }
   }
+  _members(ClipboardItem, 'presentationStyle');
   G.ClipboardItem = ClipboardItem;
   const _clipboardObj = {
     writeText(text) {
@@ -9575,10 +9370,11 @@ R"JS(
   // --- W3C Web Locks API (navigator.locks) ---
   class Lock {
     constructor(name, mode) {
-      this.name = String(name);
-      this.mode = mode === 'shared' ? 'shared' : 'exclusive';
+      this._name = String(name);
+      this._mode = mode === 'shared' ? 'shared' : 'exclusive';
     }
   }
+  _members(Lock, 'name mode');
   class LockManager {
     constructor() {
       this._held = new Map();
@@ -9880,6 +9676,21 @@ R"JS(
   const _bodyWindowEvents = new Set(['blur','error','focus','load','resize','scroll','afterprint','beforeprint',
     'beforeunload','hashchange','languagechange','message','messageerror','offline','online','pagehide','pageshow',
     'popstate','rejectionhandled','storage','unhandledrejection','unload']);
+  _H.__brwsr_frame_missing = (own, name) => own._missing(name); // value of a name that the global object of a frame does not have
+  // The members that the browser gives to each window, for the global objects of frames to inherit
+  let _frameBase = null;
+  function _makeFrameBase() {
+    const base = Object.create(G.EventTarget.prototype), bound = new Set(['getComputedStyle', 'matchMedia', 'atob', 'btoa']);
+    const add = (name, v) => {
+      if (/^on[a-z]/.test(name)) v = null;
+      if (typeof v === 'function' || v === null) Object.defineProperty(base, name, { value: bound.has(name) ? v.bind(G) : v, writable: true, enumerable: false, configurable: true });
+      else Object.defineProperty(base, name, { get() { return G[name]; }, set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true }); }, enumerable: false, configurable: true });
+    };
+    for (const name of Object.getOwnPropertyNames(Window.prototype)) add(name);
+    for (const [name, v] of _windowMembers) add(name, v);
+    add('constructor', Window);
+    return base;
+  }
   function _getOrCreateIframeWin(iframe, urlOverride, docOverride) {
     if (!iframe) return null;
     const d = docOverride || ((typeof _H.__brwsr_iframe_doc === 'function') ? _H.__brwsr_iframe_doc(iframe) : null);
@@ -9955,21 +9766,17 @@ R"JS(
       get navigation() { return G.performance ? G.performance.navigation : {}; }
     };
     const iCe = new CustomElementRegistry(d);
-    d.__brwsr_ce_registry = iCe;
+    d._brwsr_ce_registry = iCe;
     const docId = _nodeId(d);
-    const _withIframeOwn = (fn) => {
-      if (typeof fn !== 'function') return fn;
-      return function() {
-        const prev = _H.__brwsr_active_iframe_own;
-        const prevCtx = _setDocument(docId);
-        _H.__brwsr_active_iframe_own = own;
-        try { return fn.apply(this, arguments); }
-        finally { _H.__brwsr_active_iframe_own = prev; _setDocument(prevCtx); }
-      };
+    const _inFrame = (fn) => function() {
+      const prevCtx = _setDocument(docId);
+      try { return fn.apply(this, arguments); }
+      finally { _setDocument(prevCtx); }
     };
-    // The frame shares the runtime, so its source text finds its names through its window
-    const _frameSource = (text) => function() { new G.Function('__w', 'with (__w) {' + text + '\n}').call(iwinProxy, iwinProxy); };
-    const own = {
+    const _evalHere = _inFrame((text) => _H.__brwsr_eval_in(own, text));
+    const _task = (cb) => { if (typeof cb === 'function') return _inFrame(cb); const text = String(cb); return () => { _evalHere(text); }; };
+    const _frameEval = { eval(x) { return typeof x === 'string' ? _evalHere(x) : x; } }.eval;
+    const own = { __proto__: _frameBase || (_frameBase = _makeFrameBase()),
       document: d,
       location: ilocObj,
       history: iHist,
@@ -9978,21 +9785,19 @@ R"JS(
       setTimeout(cb, delay) {
         const args = [];
         for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
-        const wrapped = _withIframeOwn(typeof cb === 'function' ? cb : _frameSource(String(cb)));
-        return _H.__brwsr_frame_job(iframe, _sys.setTimeout.apply(G, [wrapped, delay].concat(args)), false);
+        return _H.__brwsr_frame_job(iframe, _sys.setTimeout.apply(G, [_task(cb), delay].concat(args)), false);
       },
       clearTimeout(id) { return _sys.clearTimeout(id); },
       setInterval(cb, delay) {
         const args = [];
         for (let i = 2; i < arguments.length; i++) args.push(arguments[i]);
-        const wrapped = _withIframeOwn(typeof cb === 'function' ? cb : _frameSource(String(cb)));
-        return _H.__brwsr_frame_job(iframe, _sys.setInterval.apply(G, [wrapped, delay].concat(args)), false);
+        return _H.__brwsr_frame_job(iframe, _sys.setInterval.apply(G, [_task(cb), delay].concat(args)), false);
       },
       clearInterval(id) { return _sys.clearInterval(id); },
       queueMicrotask(cb) {
-        if (typeof cb === 'function') return _sys.queueMicrotask(_withIframeOwn(cb));
+        if (typeof cb === 'function') return _sys.queueMicrotask(_inFrame(cb));
       },
-      fetch: _withIframeOwn(function(input, init) {
+      fetch: _inFrame(function(input, init) {
         const base = d.baseURI;
         if (typeof input === 'string' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input) && base) {
           try { input = new G.URL(input, base).href; } catch (_) {}
@@ -10004,7 +9809,7 @@ R"JS(
       }),
       requestAnimationFrame(cb) {
         if (typeof cb !== 'function') return 0;
-        const wrapped = _withIframeOwn(cb);
+        const wrapped = _inFrame(cb);
         const hostRaf = _H.__brwsr_host_raf;
         return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(_iPerf.now())), true);
       },
@@ -10052,15 +9857,13 @@ R"JS(
         const k = String(ev.type || '');
         if (!ev.eventPhase) { _H.__brwsr_event_sent(ev); _evSet(ev, 'target', iwinProxy); }
         _evSet(ev, 'currentTarget', iwinProxy);
-        const prevOwn = _H.__brwsr_active_iframe_own;
         const prevCtx = _setDocument(docId);
-        _H.__brwsr_active_iframe_own = own;
         try {
           let onProp = own['on' + k];
-          const body = onProp === undefined && _bodyWindowEvents.has(k) ? d.body : null;
+          const body = !onProp && !Object.hasOwn(own, 'on' + k) && _bodyWindowEvents.has(k) ? d.body : null;
           if (body) {
             onProp = body['on' + k];
-            const code = onProp === undefined ? body.getAttribute('on' + k) : null;
+            const code = !onProp ? body.getAttribute('on' + k) : null;
             if (code !== null) onProp = _H.__brwsr_inline_handler(body, 'on' + k, code);
           }
           if (typeof onProp === 'function') {
@@ -10080,7 +9883,6 @@ R"JS(
           }
         } finally {
           _evSet(ev, 'inPassive', false);
-          _H.__brwsr_active_iframe_own = prevOwn;
           _setDocument(prevCtx);
         }
         return !ev.defaultPrevented;
@@ -10100,20 +9902,14 @@ R"JS(
     replaceable('length', () => _windowLength(_windowNumber(iframe)), false);
     replaceable('parent', () => _windowOf(_windowParent(_windowNumber(iframe))), true);
     replaceable('top', () => _windowNumber(iframe) === undefined ? null : _windowOf(0), true);
+    const missing = (prop) => _windowOf(child(prop)) || _H.__brwsr_window_named(prop, false, d);
     const iwinProxy = new Proxy(own, {
+      getPrototypeOf() { return Window.prototype; },
       get(target, prop) {
+        if (prop === 'eval' && !Object.hasOwn(target, prop)) return _frameEval; // called from outside it still runs here
         if (prop in target) return target[prop];
         if (isIndex(prop)) return _windowOf(child(+prop)) || undefined;
-        if (!_isWindowMember(prop)) return typeof prop === 'string' ? _windowOf(child(prop)) || _H.__brwsr_window_named(prop, false, d) : undefined;
-        const v = _windowMembers.get(prop) || G[prop];
-        if (typeof v === 'function' && !(v.prototype && Object.keys(v.prototype).length >= 0 && /^[A-Z]/.test(String(prop)))) {
-          if (prop === 'setTimeout' || prop === 'clearTimeout' || prop === 'setInterval' || prop === 'clearInterval' ||
-              prop === 'requestAnimationFrame' || prop === 'cancelAnimationFrame' || prop === 'queueMicrotask' ||
-              prop === 'getComputedStyle' || prop === 'matchMedia' || prop === 'fetch' || prop === 'atob' || prop === 'btoa') {
-            return v.bind(G);
-          }
-        }
-        return v;
+        return typeof prop === 'string' ? missing(prop) : undefined;
       },
       set(target, prop, value) {
         target[prop] = value;
@@ -10122,69 +9918,20 @@ R"JS(
       has(target, prop) {
         if (prop in target) return true;
         if (isIndex(prop)) return child(+prop) !== undefined;
-        return _isWindowMember(prop) || (typeof prop === 'string' && (child(prop) !== undefined || _H.__brwsr_window_named(prop, true, d)));
+        return typeof prop === 'string' && (child(prop) !== undefined || _H.__brwsr_window_named(prop, true, d));
       }
     });
+    own._missing = missing;
+    _H.__brwsr_frame_scope(own, iwinProxy);
     own.window = iwinProxy;
     own.self = iwinProxy;
     own.globalThis = iwinProxy;
     own.frames = iwinProxy;
     try {
-      d.defaultView = iwinProxy;
+      d._defaultView = iwinProxy;
       d.location = ilocObj;
-      d.URL = ilocObj.href;
-      d.documentURI = ilocObj.href;
-      if (!d.readyState) d.readyState = 'interactive';
-      if (!d.visibilityState) d.visibilityState = 'visible';
-      if (d.hidden === undefined) d.hidden = false;
-      if (d._cookie === undefined) d._cookie = '';
-      if (!d.styleSheets) d.styleSheets = [];
-      if (!d.implementation) d.implementation = G.document ? G.document.implementation : {};
-      if (!d.createEvent) d.createEvent = _createEvent;
-      if (!d.createRange) d.createRange = Document.prototype.createRange;
-      if (!d.getSelection) d.getSelection = function() { return G.document ? G.document.getSelection() : null; };
-      if (!d.hasFocus) d.hasFocus = function() { return true; };
-      if (!d.open) d.open = function() {
-        if (d.body) _setRawInnerHtml(d.body, '');
-        return d;
-      };
-      if (!d.close) d.close = function() {};
-      if (!d.write) d.write = function(s) {
-        if (typeof _H.__brwsr_iframe_write === 'function') _H.__brwsr_iframe_write(d, String(s || ''));
-        else if (d.body) d.body.insertAdjacentHTML('beforeend', String(s || ''));
-      };
-      if (!d.writeln) d.writeln = function(s) { d.write(String(s || '') + '\n'); };
-      if (G.HTMLDocument && G.HTMLDocument.prototype) Object.setPrototypeOf(d, G.HTMLDocument.prototype);
-      if (typeof d.createElement === 'function' && !d.__brwsr_ce_wrapped_ce) {
-        const rawCe = d.createElement;
-        d.createElement = function(tag) {
-          const el = rawCe.call(this, tag);
-          if (el) {
-            const k = String(tag || '').toLowerCase();
-            const ctor = iCe._defs.get(k);
-            if (ctor) _upgradeCustomElement(el, ctor, iCe);
-          }
-          return el;
-        };
-        d.__brwsr_ce_wrapped_ce = true;
-      }
-      if (typeof d.createElementNS === 'function' && !d.__brwsr_ce_wrapped_cens) {
-        const rawCens = d.createElementNS;
-        d.createElementNS = function(ns, tag) {
-          const el = rawCens.call(this, ns, tag);
-          if (el) {
-            if (ns === 'http://www.w3.org/1999/xhtml') {
-              const raw = String(tag || '');
-              const ci = raw.indexOf(':');
-              const k = (ci >= 0 ? raw.slice(ci + 1) : raw).toLowerCase();
-              const ctor = iCe._defs.get(k);
-              if (ctor) _upgradeCustomElement(el, ctor, iCe);
-            }
-          }
-          return el;
-        };
-        d.__brwsr_ce_wrapped_cens = true;
-      }
+      d._frameLocation = ilocObj;
+      if (!d._readyState) d._readyState = 'complete';
     } catch (_) {}
     _iframeState.set(iframe, { win: iwinProxy, own, doc: d, loc: ilocObj });
     return iwinProxy;
@@ -10206,40 +9953,50 @@ R"JS(
   }
 
   // --- screen, viewport, visualViewport & matchMedia ---
-  G.screen = {
-    width: _vw, height: _vh,
-    availWidth: _vw, availHeight: _vh,
-    availLeft: 0, availTop: 0,
-    colorDepth: 24, pixelDepth: 24,
-    orientation: { type: _vw >= _vh ? 'landscape-primary' : 'portrait-primary', angle: 0, addEventListener() {}, removeEventListener() {} }
-  };
+  class ScreenOrientation extends G.EventTarget {
+    lock() { return Promise.reject(new G.DOMException('screen.orientation.lock() is not available on this device.', 'NotSupportedError')); }
+    unlock() {}
+  }
+  _members(ScreenOrientation, 'type angle');
+  _handlers(ScreenOrientation, 'change');
+  _members(Screen, 'width height availWidth availHeight availLeft availTop colorDepth pixelDepth orientation');
+  G.ScreenOrientation = ScreenOrientation;
+  G.screen = Object.create(Screen.prototype);
+  {
+    const orientation = new ScreenOrientation(), s = G.screen;
+    orientation._type = _vw >= _vh ? 'landscape-primary' : 'portrait-primary'; orientation._angle = 0;
+    s._width = s._availWidth = _vw; s._height = s._availHeight = _vh; s._availLeft = s._availTop = 0;
+    s._colorDepth = s._pixelDepth = 24; s._orientation = orientation;
+  }
   G.devicePixelRatio = _dpr;
   class VisualViewport extends G.EventTarget {
     constructor(w, h) {
       super();
-      this.offsetLeft = 0; this.offsetTop = 0;
-      this.pageLeft = 0; this.pageTop = 0;
-      this.width = w; this.height = h;
-      this.scale = 1;
-      this.onresize = null; this.onscroll = null;
+      this._offsetLeft = 0; this._offsetTop = 0;
+      this._pageLeft = 0; this._pageTop = 0;
+      this._width = w; this._height = h;
+      this._scale = 1;
     }
   }
+  _members(VisualViewport, 'offsetLeft offsetTop pageLeft pageTop width height scale');
+  _handlers(VisualViewport, 'resize scroll');
   G.VisualViewport = VisualViewport;
   G.visualViewport = new VisualViewport(_vw, _vh);
   class Touch {
     constructor(init) {
       const o = init || {};
-      this.identifier = o.identifier || 0;
-      this.target = o.target || null;
-      this.clientX = o.clientX || 0; this.clientY = o.clientY || 0;
-      this.pageX = o.pageX !== undefined ? o.pageX : this.clientX;
-      this.pageY = o.pageY !== undefined ? o.pageY : this.clientY;
-      this.screenX = o.screenX !== undefined ? o.screenX : this.clientX;
-      this.screenY = o.screenY !== undefined ? o.screenY : this.clientY;
-      this.radiusX = o.radiusX || 12; this.radiusY = o.radiusY || 12;
-      this.rotationAngle = o.rotationAngle || 0; this.force = o.force || 1;
+      this._identifier = o.identifier || 0;
+      this._target = o.target || null;
+      this._clientX = o.clientX || 0; this._clientY = o.clientY || 0;
+      this._pageX = o.pageX !== undefined ? o.pageX : this._clientX;
+      this._pageY = o.pageY !== undefined ? o.pageY : this._clientY;
+      this._screenX = o.screenX !== undefined ? o.screenX : this._clientX;
+      this._screenY = o.screenY !== undefined ? o.screenY : this._clientY;
+      this._radiusX = o.radiusX || 12; this._radiusY = o.radiusY || 12;
+      this._rotationAngle = o.rotationAngle || 0; this._force = o.force || 1;
     }
   }
+  _members(Touch, 'identifier target clientX clientY pageX pageY screenX screenY radiusX radiusY rotationAngle force');
   G.Touch = Touch;
   G.scrollX = 0; G.scrollY = 0; G.pageXOffset = 0; G.pageYOffset = 0;
   G.screenX = 0; G.screenY = 0; G.screenLeft = 0; G.screenTop = 0;
@@ -10297,8 +10054,8 @@ R"JS(
   G.getComputedStyle = function(el, pseudo) {
     if (!(el instanceof G.Element)) throw new TypeError("Failed to execute 'getComputedStyle': parameter 1 is not of type 'Element'");
     const base = Object.create(_ComputedStyleProto);
-    Object.defineProperty(base, '_el', { value: el });
-    Object.defineProperty(base, '_ps', { value: pseudo !== undefined && pseudo !== null ? String(pseudo) : '' });
+    base._el = el;
+    base._ps = pseudo !== undefined && pseudo !== null ? String(pseudo) : '';
     return new Proxy(base, _computedStyleHandler);
   };
   const _mediaLists = new Set(); // with listeners, they live as long as the page
@@ -10335,9 +10092,8 @@ R"JS(
   G.matchMedia = function matchMedia(query) { return new MediaQueryList(_mediaLists, String(query)); };
 
   // --- performance: User Timing 3, Performance Timeline and Navigation Timing 2 ---
-  const _perf = G.performance || { now() { return Date.now(); } };
-  const _timeOrigin = Date.now() - _perf.now();
-  const _perfNow = _perf.now.bind(_perf);
+  const _perfNow = G.performance.now.bind(G.performance);
+  const _timeOrigin = Date.now() - _perfNow();
   const _perfEntries = [], _perfObservers = new Set();
   const _perfError = (name, text) => new G.DOMException(text, name);
   const _entryValues = new WeakMap();
@@ -10382,9 +10138,9 @@ R"JS(
       if (t < 0) throw new TypeError("'" + t + "' is a negative time.");
       return t;
     }
-    if (mark in PerformanceTiming.prototype && mark !== 'toJSON' && mark !== 'constructor') {
+    if (!_H.__brwsr_worker_port && mark in PerformanceTiming.prototype && mark !== 'toJSON' && mark !== 'constructor') {
       if (mark === 'navigationStart') return 0;
-      const t = _perf.timing[mark];
+      const t = _perfTiming[mark];
       if (!t) throw _perfError('InvalidAccessError', "'" + mark + "' has not happened yet.");
       return t - _navStart;
     }
@@ -10396,7 +10152,7 @@ R"JS(
     constructor(name, options) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
       name = String(name);
-      if (name in PerformanceTiming.prototype && name !== 'toJSON' && name !== 'constructor') throw _perfError('SyntaxError', "'" + name + "' is a name of PerformanceTiming.");
+      if (!_H.__brwsr_worker_port && name in PerformanceTiming.prototype && name !== 'toJSON' && name !== 'constructor') throw _perfError('SyntaxError', "'" + name + "' is a name of PerformanceTiming.");
       super(name, 'mark', options && options.startTime !== undefined ? _markTime(Number(options.startTime)) : _perfNow(), 0);
       _entryValues.get(this).detail = _detail(options);
     }
@@ -10426,7 +10182,7 @@ R"JS(
   };
   let _navEntry = null;
   const _navigation = () => {
-    if (!_navEntry) _perfEntries.unshift(_navEntry = new PerformanceNavigationTiming());
+    if (!_navEntry && !_H.__brwsr_worker_port) _perfEntries.unshift(_navEntry = new PerformanceNavigationTiming());
     return _navEntry;
   };
   _H.__brwsr_page_step = function(name) {
@@ -10452,8 +10208,6 @@ R"JS(
     for (const e of keep) _perfEntries.push(e);
   };
   class Performance extends G.EventTarget {
-    get timing() { return _perfTiming; }
-    get navigation() { return _perfNavigation; }
     getEntries() { return _timeline(() => true); }
     getEntriesByType(t) { t = String(t); return _timeline((e) => e.entryType === t); }
     getEntriesByName(n, t) { n = String(n); return _timeline((e) => e.name === n && (t === undefined || e.entryType === String(t))); }
@@ -10482,11 +10236,14 @@ R"JS(
     clearMeasures(name) { _clearEntries('measure', name); }
     setResourceTimingBufferSize() {}
     clearResourceTimings() {}
-    toJSON() { return { timeOrigin: this.timeOrigin, timing: _perfTiming.toJSON(), navigation: _perfNavigation.toJSON() }; }
+    get timeOrigin() { return _timeOrigin; }
+    now() { return _perfNow(); }
+    toJSON() { return _H.__brwsr_worker_port ? { timeOrigin: _timeOrigin } : { timeOrigin: _timeOrigin, timing: _perfTiming.toJSON(), navigation: _perfNavigation.toJSON() }; }
   }
   const _perfTiming = new PerformanceTiming(), _perfNavigation = new PerformanceNavigation();
-  _perf.timeOrigin = _timeOrigin;
-  Object.setPrototypeOf(_perf, Performance.prototype);
+  const _perf = Object.create(Performance.prototype);
+  if (!_H.__brwsr_worker_port) for (const [name, value] of [['timing', _perfTiming], ['navigation', _perfNavigation]])
+    Object.defineProperty(Performance.prototype, name, { get() { return value; }, enumerable: true, configurable: true });
   class PerformanceObserverEntryList {
     #entries;
     constructor(entries) { this.#entries = entries; }
@@ -10565,8 +10322,8 @@ R"JS(
   _hostClasses.get = Map.prototype.get; _hostNames.get = Map.prototype.get;
   const _protoOf = Object.getPrototypeOf, _setProto = Object.setPrototypeOf, _heir = Object.create;
   // state: the fields that make up an instance, or a function that returns its state; null refuses the class.
-  // read makes an instance of a copied state, which is the instance itself if there is no read. Classes with a
-  // release can be transferred as well.
+  // read makes an instance of a copied state, it is not needed for fields. Classes with a release can be
+  // transferred as well.
   _H.__brwsr_cloneable = function(cls, state, read, release) {
     if (typeof cls !== 'function') return;
     const proto = cls.prototype;
@@ -10574,12 +10331,16 @@ R"JS(
     const entry = {
       release,
       name: cls.name,
-      write: typeof state === 'function' ? state : v => {
-        const out = _heir(null);
-        for (let i = 0; i < state.length; i++) out[state[i]] = v[state[i]];
+      write: typeof state === 'function' ? state : v => { // in an array, as hidden names are not copied
+        const out = [];
+        for (let i = 0; i < state.length; i++) out[i] = v[state[i]];
         return out;
       },
-      read: read || (copy => _setProto(copy, proto))
+      read: read || (values => {
+        const out = _heir(proto);
+        for (let i = 0; i < state.length; i++) out[state[i]] = values[i];
+        return out;
+      })
     };
     _hostClasses.set(proto, entry);
     _hostNames.set(entry.name, entry);
@@ -10771,23 +10532,24 @@ R"JS(
   }
   class MessageChannel {
     constructor() {
-      this.port1 = new MessagePort();
-      this.port2 = new MessagePort();
-      this.port1._peer = this.port2;
-      this.port2._peer = this.port1;
+      this._port1 = new MessagePort();
+      this._port2 = new MessagePort();
+      this._port1._peer = this._port2;
+      this._port2._peer = this._port1;
     }
   }
+  _members(MessageChannel, 'port1 port2');
   const _bcRegistry = new Map(); // by origin and name
   const _bcOf = new WeakMap();
   class BroadcastChannel extends G.EventTarget {
     constructor(name) {
       super();
-      this.name = String(name);
+      this._name = String(name);
       this._closed = false;
       this._onmessage = null;
       this._onmessageerror = null;
       const origin = _H.__brwsr_origin_key();
-      const key = origin ? origin + ' ' + this.name : this;
+      const key = origin ? origin + ' ' + this._name : this;
       let set = _bcRegistry.get(key);
       if (!set) { set = new Set(); _bcRegistry.set(key, set); }
       set.add(this);
@@ -10810,7 +10572,7 @@ R"JS(
       const { key, origin } = _bcOf.get(this);
       if (_H.__brwsr_origin_elsewhere()) {
         _writeMessage(msg);
-        _H.__brwsr_message_to_channel(this.name);
+        _H.__brwsr_message_to_channel(this._name);
       }
       const set = _bcRegistry.get(key);
       if (!set) return;
@@ -10835,6 +10597,7 @@ R"JS(
     ref() { return this; }
     unref() { return this; }
   }
+  _members(BroadcastChannel, 'name');
   G.MessagePort = MessagePort;
   G.MessageChannel = MessageChannel;
   G.BroadcastChannel = BroadcastChannel;
@@ -10851,7 +10614,7 @@ R"JS(
       ws.dispatchEvent(ev);
       if (typeof ws.onmessage === 'function') ws.onmessage(ev);
     } else if (kind === 'close') {
-      ws.readyState = 3;
+      ws._readyState = 3;
       _wsRegistry.delete(id);
       const ev = _own('CloseEvent', 'close', { code: code || 1000, reason: reason || '', wasClean: !code || code === 1000 });
       ws.dispatchEvent(ev);
@@ -10866,25 +10629,24 @@ R"JS(
   class WebSocket extends G.EventTarget {
     constructor(url, protocols) {
       super();
-      this.url = String(url || '');
-      this.readyState = 0; // CONNECTING
-      this.bufferedAmount = 0;
-      this.extensions = '';
-      this.protocol = '';
-      this.binaryType = 'arraybuffer';
-      this.onopen = null; this.onmessage = null; this.onerror = null; this.onclose = null;
+      this._url = String(url || '');
+      this._readyState = 0; // CONNECTING
+      this._bufferedAmount = 0;
+      this._extensions = '';
+      this._protocol = '';
+      this._binaryType = 'arraybuffer';
       this._id = 0;
       const prot = Array.isArray(protocols) ? protocols.join(', ') : (protocols ? String(protocols) : '');
       const origin = (G.location && G.location.origin) ? G.location.origin : '';
       if (typeof _H.__brwsr_ws_open === 'function') {
-        const res = _H.__brwsr_ws_open(this.url, origin, prot);
+        const res = _H.__brwsr_ws_open(this._url, origin, prot);
         if (res && res.id > 0) {
           this._id = res.id;
-          this.protocol = res.protocol || '';
+          this._protocol = res.protocol || '';
           _wsRegistry.set(this._id, _bindContext((...ev) => _wsDeliver(this, ...ev)));
           _sys.queueMicrotask(() => {
-            if (this.readyState === 0) {
-              this.readyState = 1; // OPEN
+            if (this._readyState === 0) {
+              this._readyState = 1; // OPEN
               const ev = _own('Event', 'open');
               this.dispatchEvent(ev);
               if (typeof this.onopen === 'function') this.onopen(ev);
@@ -10894,7 +10656,7 @@ R"JS(
         }
       }
       _sys.queueMicrotask(() => {
-        this.readyState = 3; // CLOSED
+        this._readyState = 3; // CLOSED
         const e1 = _own('Event', 'error');
         this.dispatchEvent(e1);
         if (typeof this.onerror === 'function') this.onerror(e1);
@@ -10904,23 +10666,26 @@ R"JS(
       });
     }
     send(data) {
-      if (this.readyState === 0) throw new G.DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
-      if (this.readyState !== 1) return; // the data is lost
+      if (this._readyState === 0) throw new G.DOMException("Failed to execute 'send' on 'WebSocket': Still in CONNECTING state.", 'InvalidStateError');
+      if (this._readyState !== 1) return; // the data is lost
       if (typeof _H.__brwsr_ws_send === 'function') _H.__brwsr_ws_send(this._id, data);
     }
     close(code, reason) {
-      if (this.readyState === 3) return;
-      this.readyState = 2;
+      if (this._readyState === 3) return;
+      this._readyState = 2;
       if (this._id && typeof _H.__brwsr_ws_close === 'function') {
         _H.__brwsr_ws_close(this._id, code !== undefined ? (code | 0) : 1000, reason ? String(reason) : '');
       }
       _wsRegistry.delete(this._id);
-      this.readyState = 3;
+      this._readyState = 3;
       const ev = _own('CloseEvent', 'close', { code: code !== undefined ? (code | 0) : 1000, reason: reason ? String(reason) : '', wasClean: true });
       this.dispatchEvent(ev);
       if (typeof this.onclose === 'function') this.onclose(ev);
     }
   }
+  _members(WebSocket, 'url readyState bufferedAmount extensions protocol');
+  _members(WebSocket, 'binaryType', String);
+  _handlers(WebSocket, 'open message error close');
   WebSocket.CONNECTING = 0; WebSocket.OPEN = 1; WebSocket.CLOSING = 2; WebSocket.CLOSED = 3;
   WebSocket.prototype.CONNECTING = 0; WebSocket.prototype.OPEN = 1; WebSocket.prototype.CLOSING = 2; WebSocket.prototype.CLOSED = 3;
   G.WebSocket = WebSocket;
@@ -10930,16 +10695,15 @@ R"JS(
       super();
       let resolved = String(url || '');
       try { resolved = new URL(resolved, G.location.href).href; } catch (_) {}
-      this.url = resolved;
-      this.withCredentials = !!(init && init.withCredentials);
-      this.readyState = 0; // CONNECTING
-      this.onopen = null; this.onmessage = null; this.onerror = null;
+      this._url = resolved;
+      this._withCredentials = !!(init && init.withCredentials);
+      this._readyState = 0; // CONNECTING
       this._closed = false;
-      this._cancel = _startRequest('GET', this.url, [['Accept', 'text/event-stream']], '',
-                                   { credentials: this.withCredentials ? 'include' : 'same-origin' }, (r) => {
+      this._cancel = _startRequest('GET', this._url, [['Accept', 'text/event-stream']], '',
+                                   { credentials: this._withCredentials ? 'include' : 'same-origin' }, (r) => {
         if (typeof _H.__brwsr_parse_sse === 'function') {
           if (r && r.status >= 200 && r.status < 300) {
-            this.readyState = 1; // OPEN
+            this._readyState = 1; // OPEN
             const oev = _own('Event', 'open');
             this.dispatchEvent(oev);
             if (typeof this.onopen === 'function') this.onopen(oev);
@@ -10947,7 +10711,7 @@ R"JS(
             if (Array.isArray(events)) {
               for (const item of events) {
                 if (this._closed) break;
-                const ev = _own('MessageEvent', item.type || 'message', { data: item.data || '', lastEventId: item.lastEventId || '', origin: new G.URL(this.url).origin });
+                const ev = _own('MessageEvent', item.type || 'message', { data: item.data || '', lastEventId: item.lastEventId || '', origin: new G.URL(this._url).origin });
                 this.dispatchEvent(ev);
                 if (ev.type === 'message' && typeof this.onmessage === 'function') this.onmessage(ev);
               }
@@ -10955,7 +10719,7 @@ R"JS(
             return;
           }
         }
-        this.readyState = 2; // CLOSED
+        this._readyState = 2; // CLOSED
         const eev = _own('Event', 'error');
         this.dispatchEvent(eev);
         if (typeof this.onerror === 'function') this.onerror(eev);
@@ -10964,9 +10728,11 @@ R"JS(
     close() {
       this._closed = true;
       this._cancel();
-      this.readyState = 2;
+      this._readyState = 2;
     }
   }
+  _members(EventSource, 'url withCredentials readyState');
+  _handlers(EventSource, 'open message error');
   EventSource.CONNECTING = 0; EventSource.OPEN = 1; EventSource.CLOSED = 2;
   EventSource.prototype.CONNECTING = 0; EventSource.prototype.OPEN = 1; EventSource.prototype.CLOSED = 2;
   G.EventSource = EventSource;
@@ -10977,15 +10743,8 @@ R"JS(
   let _hostRAF = function(cb) { return typeof cb === 'function' ? _H.__brwsr_request_frame(cb) : 0; };
   _H.__brwsr_host_raf = _hostRAF;
   Object.defineProperty(G, 'requestAnimationFrame', {
-    get() {
-      const iown = _H.__brwsr_active_iframe_own;
-      return (iown && typeof iown.requestAnimationFrame === 'function') ? iown.requestAnimationFrame : _hostRAF;
-    },
-    set(v) {
-      const iown = _H.__brwsr_active_iframe_own;
-      if (iown) iown.requestAnimationFrame = v;
-      else _hostRAF = v;
-    },
+    get() { return _hostRAF; },
+    set(v) { _hostRAF = v; },
     enumerable: true, configurable: true
   });
   G.cancelAnimationFrame = _sys.cancelAnimationFrame = function(id) { _H.__brwsr_cancel_frame(id); };
@@ -11524,19 +11283,20 @@ R"JS(
       this._u8 = out;
       this._ab = out.buffer;
       this._text = (total <= 4 * 1024 * 1024) ? _bytesToUtf8(out) : '';
-      this.size = total;
-      this.type = (opts && opts.type) ? String(opts.type) : '';
+      this._size = total;
+      this._type = (opts && opts.type) ? String(opts.type) : '';
     }
     text() { return Promise.resolve(_bytesToUtf8(this._u8)); }
     arrayBuffer() { return Promise.resolve(_H.__brwsr_crypto_copy_ab(this._u8)); }
     bytes() { return Promise.resolve(new Uint8Array(_H.__brwsr_crypto_copy_ab(this._u8))); }
     stream() { return new G.ReadableStream(this._u8); }
     slice(start, end, type) {
-      const s = start !== undefined ? Math.max(0, start < 0 ? this.size + start : start) : 0;
-      const e = end !== undefined ? Math.min(this.size, end < 0 ? this.size + end : end) : this.size;
-      return new Blob([this._u8.slice(s, Math.max(s, e))], { type: type || this.type });
+      const s = start !== undefined ? Math.max(0, start < 0 ? this._size + start : start) : 0;
+      const e = end !== undefined ? Math.min(this._size, end < 0 ? this._size + end : end) : this._size;
+      return new Blob([this._u8.slice(s, Math.max(s, e))], { type: type || this._type });
     }
   }
+  _members(Blob, 'size type');
   function _u8ToBase64(u8) {
     const tab = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
     let out = '';
@@ -11554,24 +11314,19 @@ R"JS(
   class File extends Blob {
     constructor(parts, name, opts) {
       super(parts, opts);
-      this.name = String(name !== undefined ? name : '');
-      this.lastModified = (opts && opts.lastModified !== undefined) ? Number(opts.lastModified) : Date.now();
-      this.webkitRelativePath = '';
+      this._name = String(name !== undefined ? name : '');
+      this._lastModified = (opts && opts.lastModified !== undefined) ? Number(opts.lastModified) : Date.now();
+      this._webkitRelativePath = '';
     }
-    get lastModifiedDate() { return new Date(this.lastModified); }
+    get lastModifiedDate() { return new Date(this._lastModified); }
   }
+  _members(File, 'name lastModified webkitRelativePath');
   class FileReader extends G.EventTarget {
     constructor() {
       super();
-      this.readyState = 0;
-      this.result = null;
-      this.error = null;
-      this.onloadstart = null;
-      this.onprogress = null;
-      this.onload = null;
-      this.onabort = null;
-      this.onerror = null;
-      this.onloadend = null;
+      this._readyState = 0;
+      this._result = null;
+      this._error = null;
       this._aborted = false;
     }
     _fire(type, loaded, total) {
@@ -11581,15 +11336,15 @@ R"JS(
       if (typeof h === 'function') h.call(this, ev);
     }
     _startRead(blob, mode, encoding) {
-      if (this.readyState === 1) {
+      if (this._readyState === 1) {
         throw new G.DOMException("Failed to execute read on 'FileReader': The object is already busy reading Blobs.", 'InvalidStateError');
       }
       if (!(blob instanceof Blob)) {
         throw new TypeError("Failed to execute read on 'FileReader': parameter 1 is not of type 'Blob'.");
       }
-      this.readyState = 1;
-      this.result = null;
-      this.error = null;
+      this._readyState = 1;
+      this._result = null;
+      this._error = null;
       this._aborted = false;
       const u8 = blob._u8 || _utf8ToBytes(blob._text || '');
       const total = u8.length;
@@ -11614,14 +11369,14 @@ R"JS(
             res = s;
           }
           if (this._aborted) return;
-          this.result = res;
-          this.readyState = 2;
+          this._result = res;
+          this._readyState = 2;
           this._fire('progress', total, total);
           this._fire('load', total, total);
           this._fire('loadend', total, total);
         } catch (err) {
-          this.error = err;
-          this.readyState = 2;
+          this._error = err;
+          this._readyState = 2;
           this._fire('error', 0, total);
           this._fire('loadend', 0, total);
         }
@@ -11632,14 +11387,16 @@ R"JS(
     readAsArrayBuffer(blob) { this._startRead(blob, 'arrayBuffer'); }
     readAsBinaryString(blob) { this._startRead(blob, 'binaryString'); }
     abort() {
-      if (this.readyState !== 1) { this.result = null; return; }
+      if (this._readyState !== 1) { this._result = null; return; }
       this._aborted = true;
-      this.readyState = 2;
-      this.result = null;
+      this._readyState = 2;
+      this._result = null;
       this._fire('abort', 0, 0);
       this._fire('loadend', 0, 0);
     }
   }
+  _members(FileReader, 'readyState result error');
+  _handlers(FileReader, 'loadstart progress load abort error loadend');
   FileReader.EMPTY = FileReader.prototype.EMPTY = 0;
   FileReader.LOADING = FileReader.prototype.LOADING = 1;
   FileReader.DONE = FileReader.prototype.DONE = 2;
@@ -11652,7 +11409,7 @@ R"JS(
         const len = items.length >>> 0;
         for (let i = 0; i < len; i++) this[n++] = items[i];
       }
-      Object.defineProperty(this, '_length', { value: n, writable: false, enumerable: false, configurable: true });
+      this._length = n;
     }
     get length() { return this._length || 0; }
     item(index) {
@@ -11766,7 +11523,7 @@ R"JS(
   };
   // The address that relative URLs of the running script refer to
   function _apiBase() {
-    const own = _H.__brwsr_active_iframe_own;
+    const own = _H.__brwsr_frame_global();
     if (own && own.location && own.location.href && own.location.href !== 'about:blank') return own.location.href;
     return (G.document && G.document.baseURI) || G.location.href;
   }
@@ -11896,7 +11653,7 @@ R"JS(
       if (arguments.length === 0) throw new TypeError('Request needs an address or a Request');
       const o = init === undefined || init === null ? {} : init;
       const base = (input instanceof Request) ? input : null;
-      const pick = (k, d) => o[k] !== undefined ? o[k] : (base ? base['_' + k] : d);
+      const pick = (k, d) => o[k] !== undefined ? o[k] : (base ? base[_hidden + k] : d);
       if (base) this._url = base._url;
       else {
         const u = new G.URL(String(input), _apiBase());
@@ -11916,7 +11673,7 @@ R"JS(
       this._signal = pick('signal', null) || new G.AbortController().signal;
       this._keepalive = !!pick('keepalive', false);
       for (const k in _requestEnums) {
-        if (!_requestEnums[k].includes(this['_' + k])) throw new TypeError("Invalid Request " + k + ": " + this['_' + k]);
+        if (!_requestEnums[k].includes(this[_hidden + k])) throw new TypeError("Invalid Request " + k + ": " + this[_hidden + k]);
       }
       const own = o.body !== undefined && o.body !== null;
       if ((own || (base && base._data !== null)) && /^(?:GET|HEAD)$/.test(this._method))
@@ -11951,7 +11708,7 @@ R"JS(
     clone() {
       if (_bodyUnusable(this)) throw new TypeError('The body was read already');
       const r = Object.create(Request.prototype);
-      for (const k of ['url', 'method', 'mode', 'credentials', 'cache', 'redirect', 'referrer', 'signal', 'keepalive']) r['_' + k] = this['_' + k];
+      for (const k of ['url', 'method', 'mode', 'credentials', 'cache', 'redirect', 'referrer', 'signal', 'keepalive']) r[_hidden + k] = this[_hidden + k];
       r._headers = new Headers(this._headers);
       _setBody(r, null);
       _cloneBody(this, r);
@@ -11986,7 +11743,7 @@ R"JS(
     clone() {
       if (_bodyUnusable(this)) throw new TypeError('The body was read already');
       const r = new Response(null, { headers: this._headers });
-      for (const k of ['status', 'statusText', 'url', 'redirected', 'type']) r['_' + k] = this['_' + k];
+      for (const k of ['status', 'statusText', 'url', 'redirected', 'type']) r[_hidden + k] = this[_hidden + k];
       _cloneBody(this, r);
       return r;
     }
@@ -12432,7 +12189,7 @@ R"JS(
     }
   }
   G.XMLSerializer = XMLSerializer;
-  const _ownDocument = () => (_H.__brwsr_active_iframe_own || G).document;
+  const _ownDocument = () => (_H.__brwsr_frame_global() || G).document;
   G.Image = function(w, h) {
     const img = _ownDocument().createElement('img');
     if (w !== undefined) img.setAttribute('width', String(w));
@@ -12492,32 +12249,20 @@ R"JS(
   const doc = G.document;
   if (doc) {
     const _cookies = new Map();
-    doc.nodeType = 9;
-    doc.nodeName = '#document';
-    doc.parentNode = null;
-    doc.ownerDocument = null;
-    doc.textContent = null;
     doc._readyState = 'interactive';
-    doc.visibilityState = 'visible';
-    doc.hidden = false;
-    doc.contentType = 'text/html';
     doc._defaultView = G;
     doc._xmlVersion = null;
-    // The page and frames set theirs by assignment
+    // Frames have their own value of some
     const _docConstant = (name, get) => ({
-      get() { return get(this); },
-      set(value) { Object.defineProperty(this, name, { value, writable: true, enumerable: true, configurable: true }); },
-      enumerable: true, configurable: true
+      get() { const own = this[_hidden + name]; return own !== undefined ? own : get(this); }, enumerable: true, configurable: true
     });
     Object.defineProperties(Document.prototype, {
       readyState: {
         get() { return this._readyState !== undefined ? this._readyState : 'complete'; },
-        set(v) { this._readyState = String(v); },
         enumerable: true, configurable: true
       },
       defaultView: {
-        get() { return this._defaultView !== undefined ? this._defaultView : null; },
-        set(v) { this._defaultView = v; },
+        get() { return this._defaultView || null; },
         enumerable: true, configurable: true
       },
       referrer: {
@@ -12537,7 +12282,6 @@ R"JS(
           if (!this._implementation) this._implementation = new DOMImplementation();
           return this._implementation;
         },
-        set(v) { this._implementation = v; },
         enumerable: true, configurable: true
       },
       xmlVersion: {
@@ -12578,8 +12322,11 @@ R"JS(
         },
         enumerable: true, configurable: true
       },
-      URL: { get() { return (this === doc) ? locationObj.href : (this._url || 'about:blank'); }, enumerable: true, configurable: true },
-      documentURI: { get() { return (this === doc) ? locationObj.href : (this._url || 'about:blank'); }, enumerable: true, configurable: true },
+      URL: _docConstant('URL', (d) => d === doc ? locationObj.href : d._frameLocation ? d._frameLocation.href : d._url || 'about:blank'),
+      documentURI: _docConstant('URL', (d) => d === doc ? locationObj.href : d._frameLocation ? d._frameLocation.href : d._url || 'about:blank'),
+      referrer: _docConstant('referrer', () => ''),
+      visibilityState: { get() { return this._defaultView ? 'visible' : 'hidden'; }, enumerable: true, configurable: true },
+      hidden: { get() { return !this._defaultView; }, enumerable: true, configurable: true },
       baseURI: {
         get() {
           try {
@@ -12654,10 +12401,6 @@ R"JS(
       embeds: { get() { return this.getElementsByTagName('embed'); }, enumerable: true, configurable: true },
       plugins: { get() { return this.embeds; }, enumerable: true, configurable: true },
       anchors: { get() { return this.querySelectorAll('a[name]'); }, enumerable: true, configurable: true },
-      children: {
-        get() { const c = new HTMLCollection(), root = this.documentElement; if (root) c.push(root); return c; },
-        enumerable: true, configurable: true
-      },
       // CSSOM View 5: in quirks mode the body, null while it scrolls by itself
       scrollingElement: {
         get() { return this.compatMode === 'BackCompat' ? this.body : this.documentElement; },
@@ -12741,10 +12484,9 @@ R"JS(
       });
     };
     const _liveStyleSheets = _makeSheetList(doc), _sheetLists = new WeakMap();
-    Object.defineProperty(doc, 'styleSheets', {
-      get() { return _liveStyleSheets; },
-      configurable: true
-    });
+    const _docAccessor = (name, get, set) => Object.defineProperty(Document.prototype, name, { get, set, enumerable: true, configurable: true });
+    const _docMethod = (name, value) => Object.defineProperty(Document.prototype, name, { value, writable: true, enumerable: true, configurable: true });
+    _docAccessor('styleSheets', function() { return this === doc ? _liveStyleSheets : this._styleSheets || (this._styleSheets = []); });
     Object.defineProperty(ShadowRoot.prototype, 'styleSheets', {
       get() { let list = _sheetLists.get(this); if (!list) _sheetLists.set(this, list = _makeSheetList(this)); return list; },
       enumerable: true, configurable: true
@@ -12844,9 +12586,7 @@ R"JS(
     class FontFaceSet extends G.EventTarget {
       constructor(of) {
         super();
-        Object.assign(this, { _doc: of, _set: new Set(), _faces: new Map(), _ready: null, _done: [], _failed: [] });
-        for (const k of ['_doc', '_set', '_faces', '_ready', '_done', '_failed']) Object.defineProperty(this, k, { enumerable: false });
-        this.onloading = this.onloadingdone = this.onloadingerror = null;
+        this._doc = of; this._set = new Set(); this._faces = new Map(); this._ready = null; this._done = []; this._failed = [];
       }
       _all() { return [..._fontRules(this), ...this._set]; }
       _settle() {
@@ -12895,8 +12635,11 @@ R"JS(
       }
       check(font, text) { return _fontMatches(this, font, text).every(face => face.status === 'loaded'); }
     }
+    _members(FontFaceSet, 'status ready');
+    _handlers(FontFaceSet, 'loading loadingdone loadingerror');
+    _handlers(FontFaceSet, 'loading loadingdone loadingerror');
     G.FontFaceSet = FontFaceSet;
-    Object.defineProperty(Document.prototype, 'fonts', { get() { return _fontSet(this); }, enumerable: true, configurable: true });
+    _docAccessor('fonts', function() { return _fontSet(this); });
     _H.__brwsr_fonts_changed = of => {
       const set = _fontSet(of || doc);
       for (const face of Array.from(set._faces.values())) _fontRefresh(face);
@@ -12907,6 +12650,8 @@ R"JS(
       get() { return _H.__brwsr_base_uri(this) || doc.baseURI; },
       configurable: true
     });
+    for (const name of ['importNode', 'adoptNode']) _docMethod(name, _H['__brwsr_' + name]);
+    const _isFrameDocument = (d) => d !== doc && !!d._defaultView;
     Document.prototype.hasFocus = function() { return true; };
     const _written = new WeakMap(); // script -> the last node that it wrote
     Document.prototype.write = function() {
@@ -12937,19 +12682,16 @@ R"JS(
       args.push('\n');
       return Document.prototype.write.apply(this, args);
     };
-    _H.__brwsr_doc_writeln = Document.prototype.writeln;
-    Document.prototype.open = function() { return this; };
+    Document.prototype.open = function() { if (_isFrameDocument(this) && this.body) _setRawInnerHtml(this.body, ''); return this; };
     Document.prototype.close = function() {};
 
     // --- Fullscreen API on Document ---
-    Object.defineProperty(doc, 'fullscreenEnabled', { get() { return true; }, configurable: true });
-    Object.defineProperty(doc, 'webkitFullscreenEnabled', { get() { return true; }, configurable: true });
-    Object.defineProperty(doc, 'fullscreenElement', { get() { return _fullscreenEl; }, configurable: true });
-    Object.defineProperty(doc, 'webkitFullscreenElement', { get() { return _fullscreenEl; }, configurable: true });
-    Object.defineProperty(doc, 'fullscreen', { get() { return _fullscreenEl !== null; }, configurable: true });
-    doc.onfullscreenchange = null;
-    doc.onfullscreenerror = null;
-    doc.exitFullscreen = function() {
+    _docAccessor('fullscreenEnabled', function() { return this === doc; });
+    _docAccessor('webkitFullscreenEnabled', function() { return this === doc; });
+    _docAccessor('fullscreenElement', function() { return this === doc ? _fullscreenEl : null; });
+    _docAccessor('webkitFullscreenElement', function() { return this === doc ? _fullscreenEl : null; });
+    _docAccessor('fullscreen', function() { return this === doc && _fullscreenEl !== null; });
+    _docMethod('exitFullscreen', function() {
       if (!_fullscreenEl) {
         return Promise.reject(new TypeError('Document not active in fullscreen.'));
       }
@@ -12959,13 +12701,13 @@ R"JS(
       const target = (prev && prev.isConnected) ? prev : doc;
       target.dispatchEvent(_own('Event', 'fullscreenchange', { bubbles: true, cancelable: false }));
       return Promise.resolve();
-    };
-    doc.webkitExitFullscreen = doc.exitFullscreen;
+    });
+    _docMethod('webkitExitFullscreen', doc.exitFullscreen);
 
     // --- Picture-in-Picture API on Document ---
-    Object.defineProperty(doc, 'pictureInPictureEnabled', { get() { return true; }, configurable: true });
-    Object.defineProperty(doc, 'pictureInPictureElement', { get() { return _pipEl; }, configurable: true });
-    doc.exitPictureInPicture = function() {
+    _docAccessor('pictureInPictureEnabled', function() { return this === doc; });
+    _docAccessor('pictureInPictureElement', function() { return this === doc ? _pipEl : null; });
+    _docMethod('exitPictureInPicture', function() {
       if (!_pipEl) {
         return Promise.reject(new G.DOMException('There is no Picture-in-Picture element in this document.', 'InvalidStateError'));
       }
@@ -12974,17 +12716,12 @@ R"JS(
       _pipWin = null;
       prev.dispatchEvent(_own('PictureInPictureEvent', 'leavepictureinpicture', { bubbles: true, pictureInPictureWindow: prevWin }));
       return Promise.resolve();
-    };
+    });
 
     // --- contenteditable & document.execCommand ---
-    let _designMode = 'off';
-    Object.defineProperty(doc, 'designMode', {
-      get() { return _designMode; },
-      set(v) {
-        const s = String(v || '').toLowerCase();
-        if (s === 'on' || s === 'off') _designMode = s;
-      },
-      configurable: true
+    _docAccessor('designMode', function() { return this._designMode || 'off'; }, function(v) {
+      const s = String(v || '').toLowerCase();
+      if (s === 'on' || s === 'off') this._designMode = s;
     });
     function _findEditableHost(node) {
       let cur = (node && node.nodeType === 1) ? node : (node ? node.parentNode : null);
@@ -13013,16 +12750,16 @@ R"JS(
       }
       return null;
     }
-    doc.queryCommandSupported = function(cmd) {
+    _docMethod('queryCommandSupported', function(cmd) {
       const c = String(cmd || '').toLowerCase();
       return c === 'inserttext' || c === 'delete' || c === 'forwarddelete' ||
              c === 'copy' || c === 'cut' || c === 'selectall' ||
              c === 'bold' || c === 'italic' || c === 'underline';
-    };
-    doc.queryCommandEnabled = function(cmd) {
+    });
+    _docMethod('queryCommandEnabled', function(cmd) {
       return doc.queryCommandSupported(cmd);
-    };
-    doc.execCommand = function(commandId, _showUI, value) {
+    });
+    _docMethod('execCommand', function(commandId, _showUI, value) {
       const cmd = String(commandId || '').toLowerCase();
       const ae = _H.__brwsr_active_element(true);
       const isFormText = ae && (ae.localName === 'input' || ae.localName === 'textarea');
@@ -13162,7 +12899,7 @@ R"JS(
         return true;
       }
       return false;
-    };
+    });
 
     // --- Rich Intl enhancements (formatToParts & formatRange for NumberFormat & DateTimeFormat) ---
     if (G.Intl && G.Intl.NumberFormat && G.Intl.NumberFormat.prototype) {
@@ -13333,7 +13070,6 @@ R"JS(
       return new NodeIterator(root, whatToShow, filter);
     };
     Document.prototype.getElementsByName = function(name) { return _H.__brwsr_elements_by_name(this, String(name)); };
-    Document.prototype.execCommand = doc.execCommand;
 
     // HTML §8.1.7.2 GlobalEventHandlers & WindowEventHandlers IDL attributes
     const _globalEventNames = [
@@ -13353,19 +13089,24 @@ R"JS(
       'transitionend','transitionrun','transitionstart','volumechange','waiting','wheel'
     ];
     const _windowExtraEventNames = [
-      'beforeunload','hashchange','message','messageerror','offline','online',
+      'afterprint','beforeprint','beforeunload','hashchange','languagechange','message','messageerror','offline','online',
       'pagehide','pageshow','popstate','rejectionhandled','storage',
       'unhandledrejection','unload'
     ];
-    const _docExtraEventNames = ['readystatechange','visibilitychange'];
+    const _docExtraEventNames = ['readystatechange','visibilitychange','fullscreenchange','fullscreenerror'];
     if (_coarse) _globalEventNames.push('touchcancel', 'touchend', 'touchmove', 'touchstart');
     const _defEvProp = (proto, ev, compileAttr) => {
       const prop = 'on' + ev;
       if (Object.prototype.hasOwnProperty.call(proto, prop)) return;
-      const slot = '__on_' + ev;
+      const slot = _hidden + 'on_' + ev;
       Object.defineProperty(proto, prop, {
         get() {
-          if (Object.prototype.hasOwnProperty.call(this, slot)) return this[slot];
+          const v = this[slot], body = v === undefined && proto === Window.prototype && _bodyWindowEvents.has(ev) ? doc.body : null;
+          if (v !== undefined) return v;
+          if (body) {
+            const code = _getAttribute(body, prop);
+            return code !== null ? _H.__brwsr_inline_handler(body, prop, code) : null;
+          }
           if (compileAttr && typeof this.getAttribute === 'function') {
             const code = _getAttribute(this, prop);
             if (code !== null) {
@@ -13375,6 +13116,7 @@ R"JS(
           return null;
         },
         set(v) {
+          if (this === proto) throw new TypeError('Illegal invocation');
           this[slot] = (typeof v === 'function') ? v : null;
           if (ev === 'wheel' || ev === 'touchstart' || ev === 'touchmove') _H.__brwsr_scroll_listener(_nodeId(this), ev);
         },
@@ -13395,46 +13137,32 @@ R"JS(
     for (let i = 0; i < _docExtraEventNames.length; i++) {
       _defEvProp(Document.prototype, _docExtraEventNames[i], false);
     }
-    // Bind common WindowEventHandlers onto globalThis so bare identifiers like `onload`
-    // evaluate to `null` (HTML §8.1.7.2) instead of throwing ReferenceError.
-    for (const ev of ['load','error','resize','scroll','hashchange','popstate','message',
-                      'messageerror','unload','beforeunload','pageshow','pagehide',
-                      'focus','blur','online','offline','storage','unhandledrejection',
-                      'rejectionhandled','click','keydown','keyup','input','change']) {
+    // Those of the window that <body> and <frameset> show as their own (HTML 8.1.8.2)
+    for (const C of [G.HTMLBodyElement, G.HTMLFrameSetElement]) for (const ev of _bodyWindowEvents) {
       const prop = 'on' + ev;
-      if (!Object.prototype.hasOwnProperty.call(G, prop)) G[prop] = null;
+      Object.defineProperty(C.prototype, prop, {
+        get() {
+          const w = this.ownerDocument.defaultView, fn = w && w[prop], code = w && !fn && w !== G ? _getAttribute(this, prop) : null;
+          return fn || (code !== null ? _H.__brwsr_inline_handler(this, prop, code) : null);
+        },
+        set(v) { const w = this.ownerDocument.defaultView; if (w) w[prop] = v; },
+        enumerable: true, configurable: true
+      });
     }
 
-    const makeCustom = (el, ctor) => {
-      _upgradeCustomElement(el, ctor, G.customElements);
-      if (el.__brwsr_ce_failed) Object.setPrototypeOf(el, G.HTMLUnknownElement.prototype);
+    const _made = (d, el, name) => {
+      const registry = el && d._brwsr_ce_registry;
+      const ctor = registry && registry._defs.size ? registry._defs.get(name.toLowerCase()) : undefined;
+      if (!ctor) return el;
+      _upgradeCustomElement(el, ctor, registry);
+      if (el._brwsr_ce_failed) Object.setPrototypeOf(el, G.HTMLUnknownElement.prototype);
+      return el;
     };
-    if (typeof _rawCreateElement === 'function') {
-      doc.createElement = function(tag) {
-        const el = _rawCreateElement.call(this, tag);
-        if (el) {
-          const k = String(tag || '').toLowerCase();
-          const ctor = _ceDefs.get(k);
-          if (ctor) makeCustom(el, ctor);
-        }
-        return el;
-      };
-    }
-    if (typeof _rawCreateElementNS === 'function') {
-      doc.createElementNS = function(ns, tag) {
-        const el = _rawCreateElementNS.call(this, ns, tag);
-        if (el) {
-          if (ns === 'http://www.w3.org/1999/xhtml') {
-            const raw = String(tag || '');
-            const ci = raw.indexOf(':');
-            const k = (ci >= 0 ? raw.slice(ci + 1) : raw).toLowerCase();
-            const ctor = _ceDefs.get(k);
-            if (ctor) makeCustom(el, ctor);
-          }
-        }
-        return el;
-      };
-    }
+    _docMethod('createElement', function createElement(tag) { return _made(this, _rawCreateElement.call(this, tag), String(tag || '')); });
+    _docMethod('createElementNS', function createElementNS(ns, tag) {
+      const el = _rawCreateElementNS.call(this, ns, tag);
+      return ns === 'http://www.w3.org/1999/xhtml' ? _made(this, el, String(tag || '').replace(/^[^:]*:/, '')) : el;
+    });
     Document.prototype.elementFromPoint = function(x, y) {
       if (typeof _H.__brwsr_elements_from_point === 'function') {
         return _H.__brwsr_elements_from_point(this, +x, +y, true);
@@ -13491,14 +13219,14 @@ R"JS(
         });
       }
     };
-    const blob = ['_u8', '_ab', '_text', 'size', 'type'];
-    _H.__brwsr_cloneable(G.Blob, blob);
-    _H.__brwsr_cloneable(G.File, [...blob, 'name', 'lastModified', 'webkitRelativePath']);
-    _H.__brwsr_cloneable(G.CryptoKey, ['type', 'extractable', 'algorithm', 'usages', '_raw']);
-    for (const c of [G.DOMRectReadOnly, G.DOMRect]) _H.__brwsr_cloneable(c, ['x', 'y', 'width', 'height', 'top', 'left', 'right', 'bottom']);
-    for (const c of [G.DOMPointReadOnly, G.DOMPoint]) _H.__brwsr_cloneable(c, ['x', 'y', 'z', 'w']);
+    const state = (names) => names.split(' ').map((n) => _hidden + n), blob = 'u8 ab text size type';
+    _H.__brwsr_cloneable(G.Blob, state(blob));
+    _H.__brwsr_cloneable(G.File, state(blob + ' name lastModified webkitRelativePath'));
+    _H.__brwsr_cloneable(G.CryptoKey, state('type extractable algorithm usages raw'));
+    for (const c of [G.DOMRectReadOnly, G.DOMRect]) _H.__brwsr_cloneable(c, state('x y width height'));
+    for (const c of [G.DOMPointReadOnly, G.DOMPoint]) _H.__brwsr_cloneable(c, state('x y z w'));
     for (const c of [G.DOMMatrixReadOnly, G.DOMMatrix]) _H.__brwsr_cloneable(c, (v) => v.toJSON(), (v) => c.fromMatrix(v));
-    _H.__brwsr_cloneable(G.DOMQuad, ['p1', 'p2', 'p3', 'p4']);
+    _H.__brwsr_cloneable(G.DOMQuad, state('p1 p2 p3 p4'));
     _H.__brwsr_cloneable(G.FileList, v => Array.from(v), files => new G.FileList(files));
     _H.__brwsr_cloneable(G.DOMException, v => ({ message: String(v.message), name: String(v.name), stack: String(v.stack) }), state => {
       const e = new G.DOMException(state.message, state.name);
@@ -13557,7 +13285,7 @@ R"JS(
 
 constexpr const char* kLazyCanvas2D = R"JS(
 (function(G, _H) {
-  const _own = _H.__brwsr_own_event;
+  const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   const DOMMatrix = G.DOMMatrix;
   // --- HTMLCanvasElement & CanvasRenderingContext2D (real pixel-backed native 2D canvas) ---
   class CanvasGradient {
@@ -13565,16 +13293,16 @@ constexpr const char* kLazyCanvas2D = R"JS(
       const v = [x0, y0, r0, x1, y1, r1].map(Number);
       if (!v.every(isFinite)) throw new TypeError('The gradient needs finite numbers');
       if (type === 'radial') { radiusCheck(v[2]); radiusCheck(v[5]); }
-      this.__grad = type;
-      [this.x0, this.y0, this.r0, this.x1, this.y1, this.r1] = v;
-      this.stops = [];
+      this._grad = type;
+      [this._x0, this._y0, this._r0, this._x1, this._y1, this._r1] = v;
+      this._stops = [];
       this._v = 0;
     }
     addColorStop(offset, color) {
       const o = +offset;
       if (!(o >= 0 && o <= 1)) throw new G.DOMException('The offset is not between 0 and 1', 'IndexSizeError');
       if (!_H.__brwsr_canvas_op(null, 'isColor', String(color))) throw new G.DOMException('Invalid color: ' + color, 'SyntaxError');
-      this.stops.push([o, String(color)]);
+      this._stops.push([o, String(color)]);
       this._v++;
     }
   }
@@ -13585,12 +13313,12 @@ constexpr const char* kLazyCanvas2D = R"JS(
   }
   class CanvasPattern {
     constructor(node, repetition) {
-      this.__brwsr_node = node;
-      this.repetition = repetition;
-      this.m = [1, 0, 0, 1, 0, 0];
+      this._brwsr_node = node;
+      this._repetition = repetition;
+      this._m = [1, 0, 0, 1, 0, 0];
       this._v = 0;
     }
-    setTransform(m) { this.m = matrixOf(m); this._v++; }
+    setTransform(m) { this._m = matrixOf(m); this._v++; }
   }
   const isStyleObject = (v) => v instanceof CanvasGradient || v instanceof CanvasPattern;
   function radiusCheck(r) {
@@ -13665,13 +13393,13 @@ constexpr const char* kLazyCanvas2D = R"JS(
   const isRule = (r) => r === 'evenodd';
   class CanvasRenderingContext2D {
     constructor(canvas) {
-      this.canvas = canvas;
+      this._canvas = canvas;
       this._s = initialState();
       this._stack = [];
       this._op('init');
     }
     _op(name, a, b, c, d, e, f, g, h, i) {
-      return typeof _H.__brwsr_canvas_op === 'function' ? _H.__brwsr_canvas_op(this.canvas, name, a, b, c, d, e, f, g, h, i) : undefined;
+      return typeof _H.__brwsr_canvas_op === 'function' ? _H.__brwsr_canvas_op(this._canvas, name, a, b, c, d, e, f, g, h, i) : undefined;
     }
     _p(name, a, b, c, d, e, f, g, h) { this._op(name, a, b, c, d, e, f, g, h); }
     // Assigns a number the page set if the attribute accepts it.
@@ -13841,7 +13569,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
     strokeText(s, x, y, max) { this._syncStroke(); this._text('strokeText', s, x, y, max); }
     drawImage(src, a, b, c, d, e, f, g, h) {
       if (!src) return;
-      const target = (src && src.__brwsr_node) ? src.__brwsr_node : src;
+      const target = (src && src._brwsr_node) ? src._brwsr_node : src;
       if (arguments.length === 3) this._op('drawImage', target, undefined, undefined, undefined, undefined, +a || 0, +b || 0, undefined, undefined);
       else if (arguments.length === 5) this._op('drawImage', target, undefined, undefined, undefined, undefined, +a || 0, +b || 0, +c || 0, +d || 0);
       else if (arguments.length >= 9) this._op('drawImage', target, +a || 0, +b || 0, +c || 0, +d || 0, +e || 0, +f || 0, +g || 0, +h || 0);
@@ -13881,13 +13609,14 @@ constexpr const char* kLazyCanvas2D = R"JS(
       if (['repeat', 'repeat-x', 'repeat-y', 'no-repeat'].indexOf(rep) < 0) {
         throw new G.DOMException('Invalid repetition: ' + rep, 'SyntaxError');
       }
-      const src = image && image.__brwsr_node ? image.__brwsr_node : image;
+      const src = image && image._brwsr_node ? image._brwsr_node : image;
       if (!src || typeof _H.__brwsr_create_image_bitmap !== 'function') return null;
       this._op('loadImage', src);
       const res = _H.__brwsr_create_image_bitmap(src, false, 0, 0, 0, 0); // the pattern keeps the pixels as they are now
       return (Array.isArray(res) && res[0]) ? new CanvasPattern(res[0], rep) : null;
     }
   }
+  _members(CanvasRenderingContext2D, 'canvas');
   addPathMethods(CanvasRenderingContext2D);
   G.Path2D = Path2D;
   G.CanvasGradient = CanvasGradient;
@@ -13895,16 +13624,17 @@ constexpr const char* kLazyCanvas2D = R"JS(
   G.CanvasRenderingContext2D = CanvasRenderingContext2D;
   class ImageBitmap {
     constructor(node, w, h) {
-      this.__brwsr_node = node || null;
-      this.width = Math.max(0, w | 0);
-      this.height = Math.max(0, h | 0);
+      this._brwsr_node = node || null;
+      this._width = Math.max(0, w | 0);
+      this._height = Math.max(0, h | 0);
     }
     close() {
-      this.__brwsr_node = null;
-      this.width = 0;
-      this.height = 0;
+      this._brwsr_node = null;
+      this._width = 0;
+      this._height = 0;
     }
   }
+  _members(ImageBitmap, 'width height');
   G.ImageBitmap = ImageBitmap;
   // Copied by its pixels; a bitmap that a script may not read cannot be copied either
   _H.__brwsr_cloneable(ImageBitmap, bitmap => {
@@ -13923,8 +13653,8 @@ constexpr const char* kLazyCanvas2D = R"JS(
     if (!source) return Promise.reject(new G.DOMException('Invalid image source', 'InvalidStateError'));
     const hasCrop = arguments.length >= 5;
     let payload = source;
-    if (source instanceof ImageBitmap) payload = source.__brwsr_node;
-    else if (source instanceof OffscreenCanvas) payload = source.__brwsr_node;
+    if (source instanceof ImageBitmap) payload = source._brwsr_node;
+    else if (source instanceof OffscreenCanvas) payload = source._brwsr_node;
     else if (typeof G.Blob === 'function' && source instanceof G.Blob) payload = source._u8;
     if (!payload || typeof _H.__brwsr_create_image_bitmap !== 'function') {
       return Promise.reject(new G.DOMException('Unable to create ImageBitmap', 'InvalidStateError'));
@@ -13950,24 +13680,25 @@ constexpr const char* kLazyCanvas2D = R"JS(
       if (!h) fail('The source height is zero or not a number.', 'IndexSizeError');
       if (given && a.length !== w * h * 4) fail('The input data length is not equal to (4 * width * height).', 'IndexSizeError');
       if (!given) data = new Uint8ClampedArray(w * h * 4);
-      this.width = w;
-      this.height = h;
-      this.data = data;
-      this.colorSpace = 'srgb';
+      this._width = w;
+      this._height = h;
+      this._data = data;
+      this._colorSpace = 'srgb';
     }
   }
+  _members(ImageData, 'width height data colorSpace');
   G.ImageData = ImageData;
-  _H.__brwsr_cloneable(ImageData, ['width', 'height', 'data', 'colorSpace']);
+  _H.__brwsr_cloneable(ImageData, ['width', 'height', 'data', 'colorSpace'].map((n) => _hidden + n));
 
   class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
   class OffscreenCanvas extends G.EventTarget {
     constructor(w, h) {
       super();
       const cw = Math.max(0, w | 0), ch = Math.max(0, h | 0);
-      this.__brwsr_node = _H.__brwsr_new_canvas();
-      if (this.__brwsr_node) {
-        this.__brwsr_node.setAttribute('width', String(cw));
-        this.__brwsr_node.setAttribute('height', String(ch));
+      this._brwsr_node = _H.__brwsr_new_canvas();
+      if (this._brwsr_node) {
+        this._brwsr_node.setAttribute('width', String(cw));
+        this._brwsr_node.setAttribute('height', String(ch));
       }
       this._w = cw;
       this._h = ch;
@@ -13975,54 +13706,54 @@ constexpr const char* kLazyCanvas2D = R"JS(
     get width() { return this._w; }
     set width(v) {
       this._w = Math.max(0, v | 0);
-      if (this.__brwsr_node) this.__brwsr_node.setAttribute('width', String(this._w));
-      if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset();
+      if (this._brwsr_node) this._brwsr_node.setAttribute('width', String(this._w));
+      if (this._brwsr_ctx2d) this._brwsr_ctx2d.reset();
     }
     get height() { return this._h; }
     set height(v) {
       this._h = Math.max(0, v | 0);
-      if (this.__brwsr_node) this.__brwsr_node.setAttribute('height', String(this._h));
-      if (this.__brwsr_ctx2d) this.__brwsr_ctx2d.reset();
+      if (this._brwsr_node) this._brwsr_node.setAttribute('height', String(this._h));
+      if (this._brwsr_ctx2d) this._brwsr_ctx2d.reset();
     }
     getContext(type, attrs) {
-      const target = this.__brwsr_node || this;
+      const target = this._brwsr_node || this;
       const t = String(type || '').toLowerCase();
       if (t === '2d') {
-        if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== '2d') return null;
-        if (!this.__brwsr_ctx2d) {
-          this.__brwsr_ctx2d = new OffscreenCanvasRenderingContext2D(target);
-          this.__brwsr_ctx_type = '2d';
+        if (this._brwsr_ctx_type && this._brwsr_ctx_type !== '2d') return null;
+        if (!this._brwsr_ctx2d) {
+          this._brwsr_ctx2d = new OffscreenCanvasRenderingContext2D(target);
+          this._brwsr_ctx_type = '2d';
         }
-        return this.__brwsr_ctx2d;
+        return this._brwsr_ctx2d;
       }
       if (t === 'webgl2') {
-        if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== 'webgl2') return null;
-        if (this.__brwsr_ctxgl) return this.__brwsr_ctxgl;
+        if (this._brwsr_ctx_type && this._brwsr_ctx_type !== 'webgl2') return null;
+        if (this._brwsr_ctxgl) return this._brwsr_ctxgl;
         if (typeof _H.__brwsr_webgl_op !== 'function' || !_H.__brwsr_webgl_op(target, 'init', true)) return null;
-        this.__brwsr_ctxgl = new G.WebGL2RenderingContext(this, attrs, target);
-        this.__brwsr_ctx_type = 'webgl2';
-        return this.__brwsr_ctxgl;
+        this._brwsr_ctxgl = new G.WebGL2RenderingContext(this, attrs, target);
+        this._brwsr_ctx_type = 'webgl2';
+        return this._brwsr_ctxgl;
       }
       if (t === 'webgl' || t === 'experimental-webgl') {
-        if (this.__brwsr_ctx_type && this.__brwsr_ctx_type !== 'webgl') return null;
-        if (this.__brwsr_ctxgl) return this.__brwsr_ctxgl;
+        if (this._brwsr_ctx_type && this._brwsr_ctx_type !== 'webgl') return null;
+        if (this._brwsr_ctxgl) return this._brwsr_ctxgl;
         if (typeof _H.__brwsr_webgl_op !== 'function' || !_H.__brwsr_webgl_op(target, 'init', false)) return null;
-        this.__brwsr_ctxgl = new G.WebGLRenderingContext(this, attrs, target);
-        this.__brwsr_ctx_type = 'webgl';
-        return this.__brwsr_ctxgl;
+        this._brwsr_ctxgl = new G.WebGLRenderingContext(this, attrs, target);
+        this._brwsr_ctx_type = 'webgl';
+        return this._brwsr_ctxgl;
       }
       return null;
     }
     convertToBlob() {
       if (!this._w || !this._h) return Promise.reject(new G.DOMException('The canvas has no size', 'IndexSizeError'));
-      return new Promise((resolve) => _H.__brwsr_canvas_blob(this.__brwsr_node, true, resolve));
+      return new Promise((resolve) => _H.__brwsr_canvas_blob(this._brwsr_node, true, resolve));
     }
     transferToImageBitmap() {
-      if (this.__brwsr_node && typeof _H.__brwsr_create_image_bitmap === 'function') {
-        const res = _H.__brwsr_create_image_bitmap(this.__brwsr_node, false, 0, 0, 0, 0);
+      if (this._brwsr_node && typeof _H.__brwsr_create_image_bitmap === 'function') {
+        const res = _H.__brwsr_create_image_bitmap(this._brwsr_node, false, 0, 0, 0, 0);
         if (Array.isArray(res) && res[0]) return new ImageBitmap(res[0], res[1] | 0, res[2] | 0);
       }
-      return new ImageBitmap(this.__brwsr_node, this.width, this.height);
+      return new ImageBitmap(this._brwsr_node, this.width, this.height);
     }
   }
   G.OffscreenCanvas = OffscreenCanvas;
@@ -14032,7 +13763,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
 
 constexpr const char* kLazyWebGL = R"JS(
 (function(G, _H) {
-  const _own = _H.__brwsr_own_event;
+  const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   // --- WebGL 1.0 & WebGL 2.0 Rendering Contexts ---
   class WebGLBuffer { constructor(id) { this._id = id | 0; } }
   class WebGLShader { constructor(id) { this._id = id | 0; } }
@@ -14047,22 +13778,24 @@ constexpr const char* kLazyWebGL = R"JS(
   class WebGLUniformLocation { constructor(loc, prog) { this._loc = loc | 0; this._prog = prog | 0; } }
   class WebGLActiveInfo {
     constructor(name, size, type) {
-      this.name = String(name || '');
-      this.size = size | 0;
-      this.type = type >>> 0;
+      this._name = String(name || '');
+      this._size = size | 0;
+      this._type = type >>> 0;
     }
   }
+  _members(WebGLActiveInfo, 'name size type');
   class WebGLShaderPrecisionFormat {
     constructor(rmin, rmax, prec) {
-      this.rangeMin = rmin | 0;
-      this.rangeMax = rmax | 0;
-      this.precision = prec | 0;
+      this._rangeMin = rmin | 0;
+      this._rangeMax = rmax | 0;
+      this._precision = prec | 0;
     }
   }
+  _members(WebGLShaderPrecisionFormat, 'rangeMin rangeMax precision');
   _H.__brwsr_event_class('WebGLContextEvent', { statusMessage: ['', String] });
   class WebGLRenderingContext {
     constructor(canvas, attrs, backingNode) {
-      this.canvas = canvas;
+      this._canvas = canvas;
       this._node = backingNode || canvas;
       const a = attrs || {};
       this._attrs = {
@@ -14101,11 +13834,11 @@ constexpr const char* kLazyWebGL = R"JS(
     }
     get drawingBufferWidth() {
       const w = this._op('drawingBufferWidth');
-      return (typeof w === 'number' && w > 0) ? (w | 0) : (parseInt(this.canvas.getAttribute('width') || '300', 10) || 300);
+      return (typeof w === 'number' && w > 0) ? (w | 0) : (parseInt(this._canvas.getAttribute('width') || '300', 10) || 300);
     }
     get drawingBufferHeight() {
       const h = this._op('drawingBufferHeight');
-      return (typeof h === 'number' && h > 0) ? (h | 0) : (parseInt(this.canvas.getAttribute('height') || '150', 10) || 150);
+      return (typeof h === 'number' && h > 0) ? (h | 0) : (parseInt(this._canvas.getAttribute('height') || '150', 10) || 150);
     }
     getContextAttributes() { return Object.assign({}, this._attrs); }
     isContextLost() { return false; }
@@ -14366,19 +14099,19 @@ constexpr const char* kLazyWebGL = R"JS(
     }
     texImage2D(target, level, internalformat, a, b, c, d, e, f, g) {
       if (arguments.length === 6) {
-        const src = (c && c.__brwsr_node) ? c.__brwsr_node : c;
+        const src = (c && c._brwsr_node) ? c._brwsr_node : c;
         this._op('texImage2DDom', target >>> 0, level | 0, internalformat >>> 0, a >>> 0, b >>> 0, src);
       } else {
-        const src = (f && f.__brwsr_node) ? f.__brwsr_node : f;
+        const src = (f && f._brwsr_node) ? f._brwsr_node : f;
         this._op('texImage2D', target >>> 0, level | 0, internalformat >>> 0, a | 0, b | 0, c | 0, d >>> 0, e >>> 0, src, g !== undefined ? (g >>> 0) : 0);
       }
     }
     texSubImage2D(target, level, xoff, yoff, a, b, c, d, e, f) {
       if (arguments.length === 7) {
-        const src = (c && c.__brwsr_node) ? c.__brwsr_node : c;
+        const src = (c && c._brwsr_node) ? c._brwsr_node : c;
         this._op('texSubImage2DDom', target >>> 0, level | 0, xoff | 0, yoff | 0, a >>> 0, b >>> 0, src);
       } else {
-        const src = (e && e.__brwsr_node) ? e.__brwsr_node : e;
+        const src = (e && e._brwsr_node) ? e._brwsr_node : e;
         this._op('texSubImage2D', target >>> 0, level | 0, xoff | 0, yoff | 0, a | 0, b | 0, c >>> 0, d >>> 0, src, f !== undefined ? (f >>> 0) : 0);
       }
     }
@@ -14558,6 +14291,7 @@ constexpr const char* kLazyWebGL = R"JS(
       }
     }
   }
+  _members(WebGLRenderingContext, 'canvas');
 
   class WebGL2RenderingContext extends WebGLRenderingContext {
     constructor(canvas, attrs, backingNode) {
@@ -14636,11 +14370,11 @@ constexpr const char* kLazyWebGL = R"JS(
       this._op('texStorage3D', target >>> 0, levels | 0, internalformat >>> 0, w | 0, h | 0, depth | 0);
     }
     texImage3D(target, level, internalformat, w, h, depth, border, format, type, src, srcOffset) {
-      const s = (src && src.__brwsr_node) ? src.__brwsr_node : src;
+      const s = (src && src._brwsr_node) ? src._brwsr_node : src;
       this._op('texImage3D', target >>> 0, level | 0, internalformat >>> 0, w | 0, h | 0, depth | 0, border | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0);
     }
     texSubImage3D(target, level, xoff, yoff, zoff, w, h, depth, format, type, src, srcOffset) {
-      const s = (src && src.__brwsr_node) ? src.__brwsr_node : src;
+      const s = (src && src._brwsr_node) ? src._brwsr_node : src;
       this._op('texSubImage3D', target >>> 0, level | 0, xoff | 0, yoff | 0, zoff | 0, w | 0, h | 0, depth | 0, format >>> 0, type >>> 0, s, srcOffset !== undefined ? (srcOffset >>> 0) : 0);
     }
     copyTexSubImage3D(_t, _l, _xo, _yo, _zo, _x, _y, _w, _h) {}
@@ -15004,7 +14738,7 @@ constexpr const char* kLazyWebGL = R"JS(
 
 constexpr const char* kLazyServiceWorker = R"JS(
 (function(G, _H) {
-  const _own = _H.__brwsr_own_event;
+  const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   const Request = G.Request, Response = G.Response, _sys = _H.__brwsr_sys;
   // --- Service Workers & Cache Storage API (W3C Service Workers) ---
   function _resolveCacheUrl(input) {
@@ -15140,14 +14874,12 @@ constexpr const char* kLazyServiceWorker = R"JS(
   class ServiceWorker extends G.EventTarget {
     constructor(scriptURL, state) {
       super();
-      this.scriptURL = String(scriptURL || '');
-      this.state = state || 'parsed';
-      this.onstatechange = null;
-      this.onerror = null;
+      this._scriptURL = String(scriptURL || '');
+      this._state = state || 'parsed';
     }
     _setState(st) {
-      if (this.state === st) return;
-      this.state = st;
+      if (this._state === st) return;
+      this._state = st;
       const ev = _own('Event', 'statechange');
       this.dispatchEvent(ev);
       if (typeof this.onstatechange === 'function') this.onstatechange.call(this, ev);
@@ -15160,23 +14892,24 @@ constexpr const char* kLazyServiceWorker = R"JS(
       });
     }
   }
+  _members(ServiceWorker, 'scriptURL state');
+  _handlers(ServiceWorker, 'statechange error');
   class ServiceWorkerRegistration extends G.EventTarget {
     constructor(container, scope, scriptURL, sw) {
       super();
       this._container = container;
-      this.scope = scope;
+      this._scope = scope;
       this._scriptURL = scriptURL;
-      this.installing = null;
-      this.waiting = null;
-      this.active = sw || null;
-      this.updateViaCache = 'imports';
-      this.navigationPreload = {
+      this._installing = null;
+      this._waiting = null;
+      this._active = sw || null;
+      this._updateViaCache = 'imports';
+      this._navigationPreload = {
         enable() { return Promise.resolve(); },
         disable() { return Promise.resolve(); },
         setHeaderValue() { return Promise.resolve(); },
         getState() { return Promise.resolve({ enabled: false, headerValue: 'true' }); }
       };
-      this.onupdatefound = null;
     }
     update() {
       if (typeof _H.__brwsr_fetch === 'function' && this._scriptURL) {
@@ -15194,27 +14927,26 @@ constexpr const char* kLazyServiceWorker = R"JS(
       return Promise.resolve(this);
     }
     unregister() {
-      if (!this._container || !this._container._regs.has(this.scope)) return Promise.resolve(false);
-      this._container._regs.delete(this.scope);
-      if (this.active) this.active._setState('redundant');
-      if (this._container.controller === this.active) {
-        this._container.controller = null;
+      if (!this._container || !this._container._regs.has(this._scope)) return Promise.resolve(false);
+      this._container._regs.delete(this._scope);
+      if (this._active) this._active._setState('redundant');
+      if (this._container.controller === this._active) {
+        this._container._controller = null;
         const ev = _own('Event', 'controllerchange');
         this._container.dispatchEvent(ev);
         if (typeof this._container.oncontrollerchange === 'function') this._container.oncontrollerchange.call(this._container, ev);
       }
-      this.active = null;
+      this._active = null;
       return Promise.resolve(true);
     }
   }
+  _members(ServiceWorkerRegistration, 'scope installing waiting active updateViaCache navigationPreload');
+  _handlers(ServiceWorkerRegistration, 'updatefound');
   class ServiceWorkerContainer extends G.EventTarget {
     constructor() {
       super();
       this._regs = new Map();
-      this.controller = null;
-      this.oncontrollerchange = null;
-      this.onmessage = null;
-      this.onmessageerror = null;
+      this._controller = null;
       this._readyResolvers = [];
       this._readyPromise = null;
     }
@@ -15265,18 +14997,18 @@ constexpr const char* kLazyServiceWorker = R"JS(
         reg._scriptURL = resolvedScript;
       }
       reg._lastScriptBody = scriptBody;
-      reg.installing = sw;
+      reg._installing = sw;
       sw._setState('installed');
-      reg.installing = null;
-      reg.waiting = sw;
+      reg._installing = null;
+      reg._waiting = sw;
       sw._setState('activating');
-      reg.waiting = null;
-      reg.active = sw;
+      reg._waiting = null;
+      reg._active = sw;
       sw._setState('activated');
       const pageUrl = (G.location && G.location.href) || '';
       if (pageUrl.startsWith(scope)) {
-        const changed = this.controller !== sw;
-        this.controller = sw;
+        const changed = this._controller !== sw;
+        this._controller = sw;
         if (changed) {
           const ev = _own('Event', 'controllerchange');
           this.dispatchEvent(ev);
@@ -15303,6 +15035,8 @@ constexpr const char* kLazyServiceWorker = R"JS(
     }
     startMessages() {}
   }
+  _members(ServiceWorkerContainer, 'controller');
+  _handlers(ServiceWorkerContainer, 'controllerchange message messageerror');
   G.Cache = Cache; G.CacheStorage = CacheStorage;
   G.ServiceWorker = ServiceWorker; G.ServiceWorkerRegistration = ServiceWorkerRegistration;
   G.ServiceWorkerContainer = ServiceWorkerContainer;
@@ -15313,19 +15047,20 @@ constexpr const char* kLazyServiceWorker = R"JS(
 
 constexpr const char* kLazyIndexedDB = R"JS(
 (function(G, _H) {
-  const _own = _H.__brwsr_own_event;
+  const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   class IDBKeyRange {
-    constructor(l, u, lo, uo) { this.lower = l; this.upper = u; this.lowerOpen = !!lo; this.upperOpen = !!uo; }
+    constructor(l, u, lo, uo) { this._lower = l; this._upper = u; this._lowerOpen = !!lo; this._upperOpen = !!uo; }
     static only(v) { return new IDBKeyRange(v, v, false, false); }
     static lowerBound(l, o) { return new IDBKeyRange(l, undefined, !!o, true); }
     static upperBound(u, o) { return new IDBKeyRange(undefined, u, true, !!o); }
     static bound(l, u, lo, uo) { return new IDBKeyRange(l, u, !!lo, !!uo); }
     includes(v) {
-      if (this.lower !== undefined && (this.lowerOpen ? v <= this.lower : v < this.lower)) return false;
-      if (this.upper !== undefined && (this.upperOpen ? v >= this.upper : v > this.upper)) return false;
+      if (this._lower !== undefined && (this._lowerOpen ? v <= this._lower : v < this._lower)) return false;
+      if (this._upper !== undefined && (this._upperOpen ? v >= this._upper : v > this._upper)) return false;
       return true;
     }
   }
+  _members(IDBKeyRange, 'lower upper lowerOpen upperOpen');
   G.IDBKeyRange = IDBKeyRange;
   // --- IndexedDB (W3C IndexedDB 2.0) ---
   // An area has the databases of an origin: { version, stores: { name: { keyPath, autoIncrement, nextKey, items, indexes } } }.
@@ -15525,21 +15260,20 @@ constexpr const char* kLazyIndexedDB = R"JS(
   class IDBRequest extends G.EventTarget {
     constructor(source, tx) {
       super();
-      this.result = undefined; this.error = null;
-      this.source = source || null;
-      this.transaction = tx || null;
-      this.readyState = 'pending';
-      this.onsuccess = null; this.onerror = null;
+      this._result = undefined; this._error = null;
+      this._source = source || null;
+      this._transaction = tx || null;
+      this._readyState = 'pending';
     }
     _resolve(val) {
-      this.result = val; this.error = null; this.readyState = 'done';
-      const tx = this.transaction;
+      this._result = val; this._error = null; this._readyState = 'done';
+      const tx = this._transaction;
       if (_idbThrew(_idbFire(this, 'success')) && tx) tx._abort(_idbError('AbortError', 'A handler has thrown an exception.'));
     }
     // An error that no handler prevents aborts the transaction
     _reject(err) {
-      this.result = undefined; this.error = err; this.readyState = 'done';
-      const tx = this.transaction;
+      this._result = undefined; this._error = err; this._readyState = 'done';
+      const tx = this._transaction;
       let ev = _idbFire(this, 'error', { bubbles: true, cancelable: true });
       if (!tx || tx._state === 'done') return;
       let prevented = ev.defaultPrevented && !_idbThrew(ev);
@@ -15551,31 +15285,34 @@ constexpr const char* kLazyIndexedDB = R"JS(
       if (!prevented) tx._abort(err);
     }
   }
+  _members(IDBRequest, 'result error source transaction readyState');
+  _handlers(IDBRequest, 'success error');
   class IDBOpenDBRequest extends IDBRequest {
-    constructor() { super(null, null); this.onupgradeneeded = null; this.onblocked = null; }
+    constructor() { super(null, null); }
   }
+  _handlers(IDBOpenDBRequest, 'upgradeneeded blocked');
   class IDBCursor {
     constructor(source, direction, entries, withValue, store, req) {
-      this.source = source;
-      this.direction = direction || 'next';
+      this._source = source;
+      this._direction = direction || 'next';
       this._entries = entries;
       this._idx = 0;
       this._withValue = !!withValue;
       this._store = store;
       this._req = req;
-      this.key = undefined;
-      this.primaryKey = undefined;
-      if (this._withValue) this.value = undefined;
+      this._key = undefined;
+      this._primaryKey = undefined;
+      this._value = undefined;
     }
     _sync() {
       const cur = this._entries[this._idx];
-      this.key = cur.indexKey !== undefined ? cur.indexKey : cur.key;
-      this.primaryKey = cur.key;
-      if (this._withValue) this.value = _idbClone(cur.value);
+      this._key = cur.indexKey !== undefined ? cur.indexKey : cur.key;
+      this._primaryKey = cur.key;
+      if (this._withValue) this._value = _idbClone(cur.value);
     }
     _next() {
-      this._req.readyState = 'pending';
-      this._req.transaction._request(this.source, () => {
+      this._req._readyState = 'pending';
+      this._req.transaction._request(this._source, () => {
         if (this._idx >= this._entries.length) return null;
         this._sync();
         return this;
@@ -15583,7 +15320,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
     }
     continue(key) {
       if (key !== undefined) {
-        const rev = this.direction === 'prev' || this.direction === 'prevunique';
+        const rev = this._direction === 'prev' || this._direction === 'prevunique';
         this._idx++;
         while (this._idx < this._entries.length) {
           const k = this._entries[this._idx].indexKey !== undefined ? this._entries[this._idx].indexKey : this._entries[this._idx].key;
@@ -15600,14 +15337,16 @@ constexpr const char* kLazyIndexedDB = R"JS(
       this._idx += n;
       this._next();
     }
-    update(value) { return this._store.put(value, this._store.keyPath ? undefined : this.primaryKey); }
-    delete() { return this._store.delete(this.primaryKey); }
+    update(value) { return this._store.put(value, this._store.keyPath ? undefined : this._primaryKey); }
+    delete() { return this._store.delete(this._primaryKey); }
   }
+  _members(IDBCursor, 'source direction key primaryKey');
   class IDBCursorWithValue extends IDBCursor {
     constructor(source, direction, entries, store, req) {
       super(source, direction, entries, true, store, req);
     }
   }
+  _members(IDBCursorWithValue, 'value');
   const _idbFirst = (es, count) => count !== undefined && count >= 0 ? es.slice(0, count | 0) : es;
   function _idbCursor(cls, source, direction, es, store, req) {
     if (!es.length) return null;
@@ -15617,18 +15356,18 @@ constexpr const char* kLazyIndexedDB = R"JS(
   }
   class IDBIndex {
     constructor(store, def) {
-      this.objectStore = store;
-      this.name = def.name;
-      this.keyPath = def.keyPath;
-      this.unique = !!def.unique;
-      this.multiEntry = !!def.multiEntry;
+      this._objectStore = store;
+      this._name = def.name;
+      this._keyPath = def.keyPath;
+      this._unique = !!def.unique;
+      this._multiEntry = !!def.multiEntry;
     }
     _entries(query, direction) {
       const out = [];
-      for (const e of Object.values(this.objectStore._rec.items)) {
-        const ik = _idbEvalKeyPath(e.value, this.keyPath);
+      for (const e of Object.values(this._objectStore._rec.items)) {
+        const ik = _idbEvalKeyPath(e.value, this._keyPath);
         if (ik === undefined) continue;
-        const keys = (this.multiEntry && Array.isArray(ik)) ? ik : [ik];
+        const keys = (this._multiEntry && Array.isArray(ik)) ? ik : [ik];
         for (const k of keys) {
           if (_idbKeyMatch(query, k)) out.push({ indexKey: k, key: e.key, value: e.value });
         }
@@ -15644,7 +15383,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
       }
       return out;
     }
-    _request(run) { return this.objectStore.transaction._request(this, run); }
+    _request(run) { return this._objectStore.transaction._request(this, run); }
     get(query) {
       return this._request(() => { const es = this._entries(query, 'next'); return es.length ? _idbClone(es[0].value) : undefined; });
     }
@@ -15659,14 +15398,15 @@ constexpr const char* kLazyIndexedDB = R"JS(
     }
     count(query) { return this._request(() => this._entries(query, 'next').length); }
     openCursor(query, direction) {
-      const req = this._request(() => _idbCursor(IDBCursorWithValue, this, direction, this._entries(query, direction || 'next'), this.objectStore, req));
+      const req = this._request(() => _idbCursor(IDBCursorWithValue, this, direction, this._entries(query, direction || 'next'), this._objectStore, req));
       return req;
     }
     openKeyCursor(query, direction) {
-      const req = this._request(() => _idbCursor(IDBCursor, this, direction, this._entries(query, direction || 'next'), this.objectStore, req));
+      const req = this._request(() => _idbCursor(IDBCursor, this, direction, this._entries(query, direction || 'next'), this._objectStore, req));
       return req;
     }
   }
+  _members(IDBIndex, 'objectStore name keyPath unique multiEntry');
   class DOMStringList {
     constructor() { throw new TypeError('Illegal constructor'); }
     item(index) { const i = index >>> 0; return i < this.length ? this[i] : null; }
@@ -15681,24 +15421,24 @@ constexpr const char* kLazyIndexedDB = R"JS(
   }
   class IDBObjectStore {
     constructor(name, rec, tx) {
-      this.name = name;
+      this._name = name;
       this._rec = rec;
-      this.transaction = tx;
-      this.keyPath = rec.keyPath || null;
-      this.autoIncrement = !!rec.autoIncrement;
+      this._transaction = tx;
+      this._keyPath = rec.keyPath || null;
+      this._autoIncrement = !!rec.autoIncrement;
     }
     get indexNames() { return _idbNames(this._rec.indexes || {}); }
     createIndex(name, keyPath, opts) {
       const s = String(name);
-      this.transaction._needUpgrade('createIndex');
+      this._transaction._needUpgrade('createIndex');
       if (Object.hasOwn(this._rec.indexes || {}, s)) throw _idbError('ConstraintError', 'An index with the specified name already exists: ' + s);
       const def = { name: s, keyPath: keyPath, unique: !!(opts && opts.unique), multiEntry: !!(opts && opts.multiEntry) };
-      this.transaction._change({ op: 'index', store: this.name, key: s, value: def });
+      this._transaction._change({ op: 'index', store: this._name, key: s, value: def });
       return new IDBIndex(this, def);
     }
     deleteIndex(name) {
-      this.transaction._needUpgrade('deleteIndex');
-      this.transaction._change({ op: 'index', store: this.name, key: String(name) });
+      this._transaction._needUpgrade('deleteIndex');
+      this._transaction._change({ op: 'index', store: this._name, key: String(name) });
     }
     index(name) {
       const def = (this._rec.indexes || {})[String(name)];
@@ -15708,13 +15448,13 @@ constexpr const char* kLazyIndexedDB = R"JS(
     // [key, next key to generate]
     _keyFor(val, explicitKey) {
       let k = explicitKey;
-      if (k === undefined && this.keyPath) k = _idbEvalKeyPath(val, this.keyPath);
+      if (k === undefined && this._keyPath) k = _idbEvalKeyPath(val, this._keyPath);
       const next = this._rec.nextKey;
       if (k === undefined) {
-        if (this.autoIncrement && this.keyPath) _idbSetKeyPath(val, this.keyPath, next);
+        if (this._autoIncrement && this._keyPath) _idbSetKeyPath(val, this._keyPath, next);
         return [next, next + 1];
       }
-      return [k, this.autoIncrement && typeof k === 'number' && k >= next ? Math.floor(k) + 1 : next];
+      return [k, this._autoIncrement && typeof k === 'number' && k >= next ? Math.floor(k) + 1 : next];
     }
     _sortedEntries(query, direction) {
       const out = [];
@@ -15725,9 +15465,9 @@ constexpr const char* kLazyIndexedDB = R"JS(
       if (direction === 'prev' || direction === 'prevunique') out.reverse();
       return out;
     }
-    _request(run) { return this.transaction._request(this, run); }
+    _request(run) { return this._transaction._request(this, run); }
     _write(what, run) {
-      if (!this.transaction._writes) throw _idbError('ReadOnlyError', "Failed to execute '" + what + "' on 'IDBObjectStore': The transaction is read-only.");
+      if (!this._transaction._writes) throw _idbError('ReadOnlyError', "Failed to execute '" + what + "' on 'IDBObjectStore': The transaction is read-only.");
       return this._request(run);
     }
     _store(what, val, key, replace) {
@@ -15735,7 +15475,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
       return this._write(what, () => {
         const [k, nextKey] = this._keyFor(stored, key), ks = JSON.stringify(k);
         if (!replace && Object.hasOwn(this._rec.items, ks)) throw _idbError('ConstraintError', 'Key already exists in the object store.');
-        this.transaction._change({ op: 'item', store: this.name, key: ks, value: { key: k, value: stored }, nextKey });
+        this._transaction._change({ op: 'item', store: this._name, key: ks, value: { key: k, value: stored }, nextKey });
         return k;
       });
     }
@@ -15763,10 +15503,10 @@ constexpr const char* kLazyIndexedDB = R"JS(
     delete(query) {
       return this._write('delete', () => {
         const all = query instanceof IDBKeyRange ? Object.keys(this._rec.items).filter(ks => _idbKeyMatch(query, this._rec.items[ks].key)) : [JSON.stringify(query)];
-        for (const ks of all) this.transaction._change({ op: 'item', store: this.name, key: ks });
+        for (const ks of all) this._transaction._change({ op: 'item', store: this._name, key: ks });
       });
     }
-    clear() { return this._write('clear', () => { this.transaction._change({ op: 'clear', store: this.name }); }); }
+    clear() { return this._write('clear', () => { this._transaction._change({ op: 'clear', store: this._name }); }); }
     count(query) {
       return this._request(() => query === undefined || query === null ? Object.keys(this._rec.items).length : this._sortedEntries(query, 'next').length);
     }
@@ -15779,13 +15519,13 @@ constexpr const char* kLazyIndexedDB = R"JS(
       return req;
     }
   }
+  _members(IDBObjectStore, 'name transaction keyPath autoIncrement');
   class IDBTransaction extends G.EventTarget {
     constructor(db, scope, mode) {
       super();
-      this.db = db;
-      this.mode = mode;
-      this.error = null;
-      this.oncomplete = null; this.onerror = null; this.onabort = null;
+      this._db = db;
+      this._mode = mode;
+      this._error = null;
       this._area = db._area;
       this._scope = scope;
       this._writes = mode !== 'readonly';
@@ -15802,22 +15542,22 @@ constexpr const char* kLazyIndexedDB = R"JS(
       _idbSoon(this._area, () => _idbPump(this._area));
     }
     get objectStoreNames() {
-      const all = this.db.objectStoreNames;
+      const all = this._db.objectStoreNames;
       return this._scope ? _idbNames(Object.fromEntries(this._scope.map(n => [n, 1]))) : all;
     }
     objectStore(name) {
       const s = String(name);
       if (this._state === 'done') throw _idbError('InvalidStateError', 'The transaction has finished.');
-      const rec = !this._scope || this._scope.includes(s) ? this.db._meta.stores[s] : undefined;
+      const rec = !this._scope || this._scope.includes(s) ? this._db._meta.stores[s] : undefined;
       if (!rec) throw _idbError('NotFoundError', 'Object store not found: ' + s);
       return new IDBObjectStore(s, rec, this);
     }
     _needUpgrade(what) {
-      if (this.mode !== 'versionchange' || this._state !== 'active')
+      if (this._mode !== 'versionchange' || this._state !== 'active')
         throw _idbError('InvalidStateError', "Failed to execute '" + what + "': the database is not running a version change transaction.");
     }
     _change(c) {
-      c.db = this.db.name;
+      c.db = this._db.name;
       c.undo = _idbApply(this._area, c);
       this._changes.push(c);
     }
@@ -15905,7 +15645,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
       const area = this._area, open = this._ops, gone = this._gone(); // nobody is told then
       this._state = 'done';
       this._ops = [];
-      this.error = error || null;
+      this._error = error || null;
       area.txs.splice(area.txs.indexOf(this), 1);
       if (area.writer === this) {
         area.writer = null;
@@ -15920,14 +15660,15 @@ constexpr const char* kLazyIndexedDB = R"JS(
       _idbSoon(area, () => _idbPump(area));
     }
   }
+  _members(IDBTransaction, 'db mode error');
+  _handlers(IDBTransaction, 'complete error abort');
   class IDBDatabase extends G.EventTarget {
     constructor(area, name, meta) {
       super();
-      this.name = name;
+      this._name = name;
       this._area = area;
       this._meta = meta;
-      this.version = meta.version;
-      this.onabort = null; this.onclose = null; this.onerror = null; this.onversionchange = null;
+      this._version = meta.version;
       this._upgradeTx = null;
     }
     get objectStoreNames() { return _idbNames(this._meta.stores); }
@@ -15955,6 +15696,8 @@ constexpr const char* kLazyIndexedDB = R"JS(
     }
     close() {}
   }
+  _members(IDBDatabase, 'name version');
+  _handlers(IDBDatabase, 'abort close error versionchange');
   G.IDBRequest = IDBRequest;
   G.IDBOpenDBRequest = IDBOpenDBRequest;
   G.IDBObjectStore = IDBObjectStore;
@@ -15980,15 +15723,15 @@ constexpr const char* kLazyIndexedDB = R"JS(
           if (now) db._meta = now;
           if (oldVersion >= wanted) return; // another process was faster
           tx._change({ op: 'open', version: wanted, meta: db._meta });
-          db.version = wanted;
+          db._version = wanted;
           db._upgradeTx = tx;
-          req.transaction = tx; req.result = db; req.readyState = 'done';
+          req._transaction = tx; req._result = db; req._readyState = 'done';
           if (_idbThrew(_idbFire(req, 'upgradeneeded', { oldVersion, newVersion: wanted }))) tx._abort(_idbError('AbortError', 'A handler has thrown an exception.'));
         };
         tx._ondone = failed => {
-          db._upgradeTx = null; req.transaction = null;
+          db._upgradeTx = null; req._transaction = null;
           if (failed) { req._reject(failed); return; }
-          db.version = db._meta.version;
+          db._version = db._meta.version;
           req._resolve(db);
         };
       });
@@ -16019,7 +15762,7 @@ constexpr const char* kLazyIndexedDB = R"JS(
 
 constexpr const char* kLazyMedia = R"JS(
 (function(G, _H) {
-  const _own = _H.__brwsr_own_event;
+  const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   const _sys = _H.__brwsr_sys;
   // --- MediaSource Extensions (MSE) backed by native C++ MseRegistry & MediaElementPlayer ---
   _H.__brwsr_event_class('OfflineAudioCompletionEvent', { renderedBuffer: [null, (v) => v] });
@@ -16063,53 +15806,48 @@ constexpr const char* kLazyMedia = R"JS(
       super();
       this._ms = ms;
       this._id = sbId | 0;
-      this.mimeType = String(mime || '');
-      this.updating = false;
-      this.mode = 'segments';
-      this.timestampOffset = 0;
-      this.appendWindowStart = 0;
-      this.appendWindowEnd = Infinity;
-      this.onupdatestart = null;
-      this.onupdate = null;
-      this.onupdateend = null;
-      this.onerror = null;
-      this.onabort = null;
+      this._mimeType = String(mime || '');
+      this._updating = false;
+      this._mode = 'segments';
+      this._timestampOffset = 0;
+      this._appendWindowStart = 0;
+      this._appendWindowEnd = Infinity;
     }
     get buffered() {
       const el = this._ms && this._ms._mediaEl;
       if (el && typeof el._mop === 'function') {
-        return _parseTimeRanges(el._mop('getBuffered', this.mimeType));
+        return _parseTimeRanges(el._mop('getBuffered', this._mimeType));
       }
       return new TimeRanges([]);
     }
     appendBuffer(data) {
       if (!data) return;
-      if (this.updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
+      if (this._updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
       const bytes = ArrayBuffer.isView(data)
         ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice()
         : new Uint8Array(data).slice();
       if (this._ms && this._ms.readyState === 'ended') {
-        this._ms.readyState = 'open';
+        this._ms._readyState = 'open';
         if (this._ms._mediaEl && typeof this._ms._mediaEl._mop === 'function') {
           this._ms._mediaEl._mop('mseAttach', 'reopen');
         }
       }
-      this.updating = true;
+      this._updating = true;
       const _st = _sys.setTimeout;
       let task = 0;
       task = _st(() => {
-        if (!this.updating || this._pendingTask !== task) return;
+        if (!this._updating || this._pendingTask !== task) return;
         _fireEv(this, _own('Event', 'updatestart'));
-        if (!this.updating || this._pendingTask !== task) return;
+        if (!this._updating || this._pendingTask !== task) return;
         let ok = false;
         if (typeof _H.__brwsr_mse_append === 'function') {
           ok = !!_H.__brwsr_mse_append(this._ms._id, this._id, bytes);
         } else if (this._ms._mediaEl && typeof _H.__brwsr_media_append === 'function') {
-          ok = !!_H.__brwsr_media_append(this._ms._mediaEl, bytes, this.mimeType);
+          ok = !!_H.__brwsr_media_append(this._ms._mediaEl, bytes, this._mimeType);
         }
-        if (!this.updating || this._pendingTask !== task) return;
+        if (!this._updating || this._pendingTask !== task) return;
         this._pendingTask = 0;
-        this.updating = false;
+        this._updating = false;
         if (ok || !this._ms._mediaEl) {
           _fireEv(this, _own('Event', 'update'));
         } else {
@@ -16122,54 +15860,55 @@ constexpr const char* kLazyMedia = R"JS(
     remove(start, end) {
       const s = Number(start), e = Number(end);
       if (!isFinite(s) || !isFinite(e) || s < 0 || e <= s) return;
-      if (this.updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
-      this.updating = true;
+      if (this._updating) throw new G.DOMException('SourceBuffer is updating', 'InvalidStateError');
+      this._updating = true;
       const _st = _sys.setTimeout;
       let task = 0;
       task = _st(() => {
-        if (!this.updating || this._pendingTask !== task) return;
+        if (!this._updating || this._pendingTask !== task) return;
         _fireEv(this, _own('Event', 'updatestart'));
-        if (!this.updating || this._pendingTask !== task) return;
+        if (!this._updating || this._pendingTask !== task) return;
         if (typeof _H.__brwsr_mse_remove === 'function') {
           _H.__brwsr_mse_remove(this._ms._id, this._id, s, e);
         } else if (this._ms._mediaEl && typeof this._ms._mediaEl._mop === 'function') {
-          this._ms._mediaEl._mop('mseRemove', s + ',' + e + ',' + this.mimeType);
+          this._ms._mediaEl._mop('mseRemove', s + ',' + e + ',' + this._mimeType);
         }
-        if (!this.updating || this._pendingTask !== task) return;
+        if (!this._updating || this._pendingTask !== task) return;
         this._pendingTask = 0;
-        this.updating = false;
+        this._updating = false;
         _fireEv(this, _own('Event', 'update'));
         _fireEv(this, _own('Event', 'updateend'));
       }, 0);
       this._pendingTask = task;
     }
-    changeType(mime) { this.mimeType = String(mime || ''); }
+    changeType(mime) { this._mimeType = String(mime || ''); }
     abort() {
-      if (!this.updating) return;
+      if (!this._updating) return;
       if (this._pendingTask) {
         _sys.clearTimeout(this._pendingTask);
         this._pendingTask = 0;
       }
-      this.updating = false;
+      this._updating = false;
       _sys.setTimeout(() => {
         _fireEv(this, _own('Event', 'abort'));
         _fireEv(this, _own('Event', 'updateend'));
       }, 0);
     }
   }
+  _members(SourceBuffer, 'updating');
+  _members(SourceBuffer, 'mode', String);
+  _members(SourceBuffer, 'timestampOffset appendWindowStart appendWindowEnd', Number);
+  _handlers(SourceBuffer, 'updatestart update updateend error abort');
   class MediaSource extends G.EventTarget {
     constructor() {
       super();
       this._id = typeof _H.__brwsr_mse_create === 'function' ? (_H.__brwsr_mse_create() | 0) : 0;
-      this.readyState = 'closed';
+      this._readyState = 'closed';
       this._duration = NaN;
-      this.sourceBuffers = [];
-      this.activeSourceBuffers = [];
+      this._sourceBuffers = [];
+      this._activeSourceBuffers = [];
       this._mediaEl = null;
-      this.onsourceopen = null;
-      this.onsourceended = null;
-      this.onsourceclose = null;
-      this.__brwsr_is_media_source = true;
+      this._brwsr_is_media_source = true;
       if (this._id > 0 && _H.__brwsr_mse_objs) _H.__brwsr_mse_objs.set(this._id, this);
     }
     get duration() {
@@ -16188,7 +15927,7 @@ constexpr const char* kLazyMedia = R"JS(
     }
     _attach(el) {
       this._mediaEl = el;
-      this.readyState = 'open';
+      this._readyState = 'open';
       if (typeof _H.__brwsr_mse_attach === 'function') {
         _H.__brwsr_mse_attach(this._id, el);
       }
@@ -16204,27 +15943,29 @@ constexpr const char* kLazyMedia = R"JS(
       }
       const sbId = typeof _H.__brwsr_mse_add_sb === 'function' ? (_H.__brwsr_mse_add_sb(this._id, m) | 0) : 0;
       const sb = new SourceBuffer(this, m, sbId);
-      this.sourceBuffers.push(sb);
-      this.activeSourceBuffers.push(sb);
+      this._sourceBuffers.push(sb);
+      this._activeSourceBuffers.push(sb);
       return sb;
     }
     removeSourceBuffer(sb) {
-      const i = this.sourceBuffers.indexOf(sb);
-      if (i >= 0) this.sourceBuffers.splice(i, 1);
-      const j = this.activeSourceBuffers.indexOf(sb);
-      if (j >= 0) this.activeSourceBuffers.splice(j, 1);
+      const i = this._sourceBuffers.indexOf(sb);
+      if (i >= 0) this._sourceBuffers.splice(i, 1);
+      const j = this._activeSourceBuffers.indexOf(sb);
+      if (j >= 0) this._activeSourceBuffers.splice(j, 1);
       if (sb && sb._id > 0 && typeof _H.__brwsr_mse_remove_sb === 'function') {
         _H.__brwsr_mse_remove_sb(this._id, sb._id);
       }
     }
     endOfStream() {
-      this.readyState = 'ended';
+      this._readyState = 'ended';
       if (typeof _H.__brwsr_mse_eos === 'function') {
         _H.__brwsr_mse_eos(this._id);
       }
       _fireEv(this, _own('Event', 'sourceended'));
     }
   }
+  _members(MediaSource, 'readyState sourceBuffers activeSourceBuffers');
+  _handlers(MediaSource, 'sourceopen sourceended sourceclose');
   MediaSource.isTypeSupported = function(mime) {
     if (typeof _H.__brwsr_mse_is_supported === 'function') {
       return !!_H.__brwsr_mse_is_supported(String(mime || ''));
@@ -16242,17 +15983,16 @@ constexpr const char* kLazyMedia = R"JS(
   class MediaStreamTrack extends G.EventTarget {
     constructor(kind, label, deviceId, settings) {
       super();
-      this.id = 'track-' + (_nextTrackId++);
-      this.kind = String(kind || 'video');
-      this.label = String(label || (this.kind === 'video' ? 'Camera' : 'Microphone'));
-      this.enabled = true;
-      this.muted = false;
-      this.readyState = 'live';
-      this.contentHint = '';
-      this.onended = null; this.onmute = null; this.onunmute = null;
+      this._id = 'track-' + (_nextTrackId++);
+      this._kind = String(kind || 'video');
+      this._label = String(label || (this._kind === 'video' ? 'Camera' : 'Microphone'));
+      this._enabled = true;
+      this._muted = false;
+      this._readyState = 'live';
+      this._contentHint = '';
       this._deviceId = String(deviceId || '');
       this._settings = Object.assign(
-        this.kind === 'video'
+        this._kind === 'video'
           ? { width: 640, height: 480, frameRate: 30, deviceId: this._deviceId, facingMode: 'user' }
           : { sampleRate: 48000, channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true, deviceId: this._deviceId },
         settings || {}
@@ -16261,25 +16001,29 @@ constexpr const char* kLazyMedia = R"JS(
     }
     getSettings() { return Object.assign({}, this._settings); }
     getCapabilities() {
-      return this.kind === 'video'
+      return this._kind === 'video'
         ? { width: { min: 160, max: 1920 }, height: { min: 120, max: 1080 }, frameRate: { min: 1, max: 60 }, deviceId: this._deviceId }
         : { sampleRate: { min: 8000, max: 48000 }, channelCount: { min: 1, max: 2 }, deviceId: this._deviceId };
     }
     getConstraints() { return Object.assign({}, this._constraints); }
     applyConstraints(c) { this._constraints = Object.assign({}, c || {}); return Promise.resolve(); }
-    clone() { return new MediaStreamTrack(this.kind, this.label, this._deviceId, this._settings); }
+    clone() { return new MediaStreamTrack(this._kind, this._label, this._deviceId, this._settings); }
     stop() {
-      if (this.readyState === 'ended') return;
-      this.readyState = 'ended';
+      if (this._readyState === 'ended') return;
+      this._readyState = 'ended';
       const ev = _own('Event', 'ended');
       if (typeof this.onended === 'function') this.onended(ev);
       this.dispatchEvent(ev);
     }
   }
+  _members(MediaStreamTrack, 'id kind label muted readyState');
+  _members(MediaStreamTrack, 'enabled', Boolean);
+  _members(MediaStreamTrack, 'contentHint', String);
+  _handlers(MediaStreamTrack, 'ended mute unmute');
   class MediaStream extends G.EventTarget {
     constructor(tracks) {
       super();
-      this.id = 'stream-' + (_nextStreamId++);
+      this._id = 'stream-' + (_nextStreamId++);
       this._tracks = [];
       if (tracks instanceof MediaStream) this._tracks = tracks.getTracks().slice();
       else if (Array.isArray(tracks)) this._tracks = tracks.slice();
@@ -16293,15 +16037,18 @@ constexpr const char* kLazyMedia = R"JS(
     removeTrack(t) { const i = this._tracks.indexOf(t); if (i >= 0) { this._tracks.splice(i, 1); this.dispatchEvent(_own('Event', 'removetrack')); } }
     clone() { return new MediaStream(this._tracks.map(t => t.clone())); }
   }
+  _members(MediaStream, 'id');
+  _handlers(MediaStream, 'addtrack removetrack');
   class MediaDeviceInfo {
     constructor(d) {
-      this.deviceId = String((d && d.deviceId) || '');
-      this.groupId = String((d && d.groupId) || 'default');
-      this.kind = String((d && d.kind) || 'videoinput');
-      this.label = String((d && d.label) || '');
+      this._deviceId = String((d && d.deviceId) || '');
+      this._groupId = String((d && d.groupId) || 'default');
+      this._kind = String((d && d.kind) || 'videoinput');
+      this._label = String((d && d.label) || '');
     }
-    toJSON() { return { deviceId: this.deviceId, groupId: this.groupId, kind: this.kind, label: this.label }; }
+    toJSON() { return { deviceId: this._deviceId, groupId: this._groupId, kind: this._kind, label: this._label }; }
   }
+  _members(MediaDeviceInfo, 'deviceId groupId kind label');
   class MediaDevices extends G.EventTarget {
     enumerateDevices() {
       let raw = null;
@@ -16359,18 +16106,17 @@ constexpr const char* kLazyMedia = R"JS(
   class MediaRecorder extends G.EventTarget {
     constructor(stream, opts) {
       super();
-      this.stream = stream;
-      this.mimeType = (opts && opts.mimeType) || 'video/webm;codecs=h264,opus';
-      this.state = 'inactive';
-      this.videoBitsPerSecond = (opts && opts.videoBitsPerSecond) || 2500000;
-      this.audioBitsPerSecond = (opts && opts.audioBitsPerSecond) || 128000;
-      this.ondataavailable = null; this.onstart = null; this.onstop = null; this.onerror = null;
+      this._stream = stream;
+      this._mimeType = (opts && opts.mimeType) || 'video/webm;codecs=h264,opus';
+      this._state = 'inactive';
+      this._videoBitsPerSecond = (opts && opts.videoBitsPerSecond) || 2500000;
+      this._audioBitsPerSecond = (opts && opts.audioBitsPerSecond) || 128000;
     }
     static isTypeSupported(mime) {
       return typeof _H.__brwsr_recorder_is_supported === 'function' && _H.__brwsr_recorder_is_supported(String(mime ?? ''));
     }
     start() {
-      this.state = 'recording';
+      this._state = 'recording';
       const ev = _own('Event', 'start');
       if (typeof this.onstart === 'function') this.onstart(ev);
       this.dispatchEvent(ev);
@@ -16379,111 +16125,118 @@ constexpr const char* kLazyMedia = R"JS(
       let bytes = new Uint8Array(0);
       if (typeof _H.__brwsr_recorder_chunk === 'function') {
         try {
-          const ab = _H.__brwsr_recorder_chunk(this.stream ? this.stream.id : '', this.mimeType);
+          const ab = _H.__brwsr_recorder_chunk(this._stream ? this._stream.id : '', this._mimeType);
           if (ab && ab.byteLength) bytes = new Uint8Array(ab);
         } catch (_) {}
       }
-      const ev = _own('BlobEvent', 'dataavailable', { data: new G.Blob([bytes], { type: this.mimeType }), timecode: G.performance.now() });
+      const ev = _own('BlobEvent', 'dataavailable', { data: new G.Blob([bytes], { type: this._mimeType }), timecode: G.performance.now() });
       if (typeof this.ondataavailable === 'function') this.ondataavailable(ev);
       this.dispatchEvent(ev);
     }
     stop() {
-      if (this.state === 'inactive') return;
+      if (this._state === 'inactive') return;
       this.requestData();
-      this.state = 'inactive';
+      this._state = 'inactive';
       const ev = _own('Event', 'stop');
       if (typeof this.onstop === 'function') this.onstop(ev);
       this.dispatchEvent(ev);
     }
-    pause() { if (this.state === 'recording') this.state = 'paused'; }
-    resume() { if (this.state === 'paused') this.state = 'recording'; }
+    pause() { if (this._state === 'recording') this._state = 'paused'; }
+    resume() { if (this._state === 'paused') this._state = 'recording'; }
   }
+  _members(MediaRecorder, 'stream mimeType state videoBitsPerSecond audioBitsPerSecond');
+  _handlers(MediaRecorder, 'dataavailable start stop error');
   class RTCSessionDescription {
     constructor(init) {
-      this.type = String((init && init.type) || 'offer');
-      this.sdp = String((init && init.sdp) || '');
+      this._type = String((init && init.type) || 'offer');
+      this._sdp = String((init && init.sdp) || '');
     }
-    toJSON() { return { type: this.type, sdp: this.sdp }; }
+    toJSON() { return { type: this._type, sdp: this._sdp }; }
   }
+  _members(RTCSessionDescription, 'type sdp');
   class RTCIceCandidate {
     constructor(init) {
       const o = init || {};
-      this.candidate = String(o.candidate || '');
-      this.sdpMid = o.sdpMid !== undefined ? o.sdpMid : '0';
-      this.sdpMLineIndex = o.sdpMLineIndex !== undefined ? o.sdpMLineIndex : 0;
-      this.usernameFragment = o.usernameFragment || null;
+      this._candidate = String(o.candidate || '');
+      this._sdpMid = o.sdpMid !== undefined ? o.sdpMid : '0';
+      this._sdpMLineIndex = o.sdpMLineIndex !== undefined ? o.sdpMLineIndex : 0;
+      this._usernameFragment = o.usernameFragment || null;
     }
-    toJSON() { return { candidate: this.candidate, sdpMid: this.sdpMid, sdpMLineIndex: this.sdpMLineIndex, usernameFragment: this.usernameFragment }; }
+    toJSON() { return { candidate: this._candidate, sdpMid: this._sdpMid, sdpMLineIndex: this._sdpMLineIndex, usernameFragment: this._usernameFragment }; }
   }
+  _members(RTCIceCandidate, 'candidate sdpMid sdpMLineIndex usernameFragment');
   class RTCDataChannel extends G.EventTarget {
     constructor(label, opts) {
       super();
-      this.label = String(label || '');
-      this.ordered = (opts && opts.ordered !== undefined) ? !!opts.ordered : true;
-      this.id = (opts && opts.id !== undefined) ? opts.id : 0;
-      this.readyState = 'open';
-      this.bufferedAmount = 0;
-      this.binaryType = 'arraybuffer';
-      this.onopen = null; this.onmessage = null; this.onclose = null; this.onerror = null;
+      this._label = String(label || '');
+      this._ordered = (opts && opts.ordered !== undefined) ? !!opts.ordered : true;
+      this._id = (opts && opts.id !== undefined) ? opts.id : 0;
+      this._readyState = 'open';
+      this._bufferedAmount = 0;
+      this._binaryType = 'arraybuffer';
       this._sent = [];
     }
     send(data) { this._sent.push(data); }
     close() {
-      this.readyState = 'closed';
+      this._readyState = 'closed';
       const ev = _own('Event', 'close');
       if (typeof this.onclose === 'function') this.onclose(ev);
       this.dispatchEvent(ev);
     }
   }
+  _members(RTCDataChannel, 'label ordered id readyState bufferedAmount');
+  _members(RTCDataChannel, 'binaryType', String);
+  _handlers(RTCDataChannel, 'open message close error');
   class RTCRtpSender {
     constructor(track, streams) {
-      this.track = track || null;
+      this._track = track || null;
       this._streams = streams || [];
       this._params = { encodings: [{}], codecs: [], headerExtensions: [] };
     }
     getParameters() { return this._params; }
     setParameters(p) { this._params = Object.assign(this._params, p || {}); return Promise.resolve(); }
-    replaceTrack(t) { this.track = t || null; return Promise.resolve(); }
+    replaceTrack(t) { this._track = t || null; return Promise.resolve(); }
     getStats() { return Promise.resolve(new Map()); }
   }
+  _members(RTCRtpSender, 'track');
   class RTCRtpReceiver {
-    constructor(track) { this.track = track || null; }
+    constructor(track) { this._track = track || null; }
     getParameters() { return { codecs: [], headerExtensions: [] }; }
     getStats() { return Promise.resolve(new Map()); }
   }
+  _members(RTCRtpReceiver, 'track');
   class RTCRtpTransceiver {
     constructor(kind, sender, receiver, dir) {
-      this.mid = null;
-      this.sender = sender;
-      this.receiver = receiver;
-      this.direction = dir || 'sendrecv';
-      this.currentDirection = null;
-      this.stopped = false;
+      this._mid = null;
+      this._sender = sender;
+      this._receiver = receiver;
+      this._direction = dir || 'sendrecv';
+      this._currentDirection = null;
+      this._stopped = false;
       this._kind = kind;
     }
-    stop() { this.stopped = true; this.direction = 'stopped'; }
+    stop() { this._stopped = true; this._direction = 'stopped'; }
     setCodecPreferences() {}
   }
+  _members(RTCRtpTransceiver, 'mid sender receiver currentDirection stopped');
+  _members(RTCRtpTransceiver, 'direction', String);
   class RTCPeerConnection extends G.EventTarget {
     constructor(cfg) {
       super();
       this._config = cfg || {};
-      this.signalingState = 'stable';
-      this.iceGatheringState = 'new';
-      this.iceConnectionState = 'new';
-      this.connectionState = 'new';
-      this.localDescription = null;
-      this.remoteDescription = null;
-      this.currentLocalDescription = null;
-      this.currentRemoteDescription = null;
+      this._signalingState = 'stable';
+      this._iceGatheringState = 'new';
+      this._iceConnectionState = 'new';
+      this._connectionState = 'new';
+      this._localDescription = null;
+      this._remoteDescription = null;
+      this._currentLocalDescription = null;
+      this._currentRemoteDescription = null;
       this._senders = [];
       this._receivers = [];
       this._transceivers = [];
       this._channels = [];
       this._iceCandidates = [];
-      this.onicecandidate = null; this.ontrack = null; this.ondatachannel = null;
-      this.onconnectionstatechange = null; this.oniceconnectionstatechange = null;
-      this.onsignalingstatechange = null; this.onnegotiationneeded = null;
     }
     static generateCertificate() { return Promise.resolve({ expires: Date.now() + 86400000, getFingerprints: () => [] }); }
     getConfiguration() { return Object.assign({}, this._config); }
@@ -16536,7 +16289,7 @@ constexpr const char* kLazyMedia = R"JS(
       return Promise.resolve(new RTCSessionDescription({ type: 'offer', sdp }));
     }
     createAnswer() {
-      const remoteSdp = this.remoteDescription ? this.remoteDescription.sdp : '';
+      const remoteSdp = this._remoteDescription ? this._remoteDescription.sdp : '';
       let sdp = '';
       if (typeof _H.__brwsr_rtc_create_answer === 'function') {
         sdp = String(_H.__brwsr_rtc_create_answer(remoteSdp) || '');
@@ -16545,10 +16298,10 @@ constexpr const char* kLazyMedia = R"JS(
       return Promise.resolve(new RTCSessionDescription({ type: 'answer', sdp }));
     }
     setLocalDescription(desc) {
-      this.localDescription = desc ? new RTCSessionDescription(desc) : null;
-      this.currentLocalDescription = this.localDescription;
-      this.signalingState = (desc && desc.type === 'offer') ? 'have-local-offer' : 'stable';
-      this.iceGatheringState = 'complete';
+      this._localDescription = desc ? new RTCSessionDescription(desc) : null;
+      this._currentLocalDescription = this._localDescription;
+      this._signalingState = (desc && desc.type === 'offer') ? 'have-local-offer' : 'stable';
+      this._iceGatheringState = 'complete';
       Promise.resolve().then(() => {
         const ev = _own('RTCPeerConnectionIceEvent', 'icecandidate');
         if (typeof this.onicecandidate === 'function') this.onicecandidate(ev);
@@ -16557,12 +16310,12 @@ constexpr const char* kLazyMedia = R"JS(
       return Promise.resolve();
     }
     setRemoteDescription(desc) {
-      this.remoteDescription = desc ? new RTCSessionDescription(desc) : null;
-      this.currentRemoteDescription = this.remoteDescription;
-      this.signalingState = (desc && desc.type === 'offer') ? 'have-remote-offer' : 'stable';
-      if (this.signalingState === 'stable') {
-        this.iceConnectionState = 'connected';
-        this.connectionState = 'connected';
+      this._remoteDescription = desc ? new RTCSessionDescription(desc) : null;
+      this._currentRemoteDescription = this._remoteDescription;
+      this._signalingState = (desc && desc.type === 'offer') ? 'have-remote-offer' : 'stable';
+      if (this._signalingState === 'stable') {
+        this._iceConnectionState = 'connected';
+        this._connectionState = 'connected';
       }
       return Promise.resolve();
     }
@@ -16572,12 +16325,14 @@ constexpr const char* kLazyMedia = R"JS(
     }
     getStats() { return Promise.resolve(new Map()); }
     close() {
-      this.signalingState = 'closed';
-      this.iceConnectionState = 'closed';
-      this.connectionState = 'closed';
+      this._signalingState = 'closed';
+      this._iceConnectionState = 'closed';
+      this._connectionState = 'closed';
       for (const dc of this._channels) dc.close();
     }
   }
+  _members(RTCPeerConnection, 'signalingState iceGatheringState iceConnectionState connectionState localDescription remoteDescription currentLocalDescription currentRemoteDescription');
+  _handlers(RTCPeerConnection, 'icecandidate track datachannel connectionstatechange iceconnectionstatechange signalingstatechange negotiationneeded');
   G.MediaStreamTrack = MediaStreamTrack; G.MediaStream = MediaStream;
   G.MediaDeviceInfo = MediaDeviceInfo; G.MediaDevices = MediaDevices;
   G.MediaRecorder = MediaRecorder;
@@ -16589,15 +16344,15 @@ constexpr const char* kLazyMedia = R"JS(
   // --- Real Web Audio API Engine backed by native C++ WebAudioContext (128-sample DSP graph) ---
   class AudioBuffer {
     constructor(opts) {
-      this.numberOfChannels = Math.max(1, (opts && opts.numberOfChannels) | 0);
-      this.length = Math.max(0, (opts && opts.length) | 0);
-      this.sampleRate = (opts && opts.sampleRate) || 48000;
-      this.duration = this.length / this.sampleRate;
-      if (opts && Array.isArray(opts._preallocChannels) && opts._preallocChannels.length === this.numberOfChannels) {
+      this._numberOfChannels = Math.max(1, (opts && opts.numberOfChannels) | 0);
+      this._length = Math.max(0, (opts && opts.length) | 0);
+      this._sampleRate = (opts && opts.sampleRate) || 48000;
+      this._duration = this._length / this._sampleRate;
+      if (opts && Array.isArray(opts._preallocChannels) && opts._preallocChannels.length === this._numberOfChannels) {
         this._ch = opts._preallocChannels;
       } else {
         this._ch = [];
-        for (let c = 0; c < this.numberOfChannels; c++) this._ch.push(new Float32Array(this.length));
+        for (let c = 0; c < this._numberOfChannels; c++) this._ch.push(new Float32Array(this._length));
       }
     }
     getChannelData(c) {
@@ -16616,15 +16371,16 @@ constexpr const char* kLazyMedia = R"JS(
       for (let i = 0; i < src.length && off + i < dst.length; i++) dst[off + i] = src[i];
     }
   }
+  _members(AudioBuffer, 'numberOfChannels length sampleRate duration');
   class AudioParam {
     constructor(ctx, nodeId, paramName, defVal, minVal, maxVal) {
       this._ctx = ctx;
       this._nodeId = nodeId | 0;
       this._paramName = String(paramName || '');
-      this.defaultValue = defVal;
-      this.minValue = minVal !== undefined ? minVal : -3.402823466e38;
-      this.maxValue = maxVal !== undefined ? maxVal : 3.402823466e38;
-      this.__brwsr_is_audio_param = true;
+      this._defaultValue = defVal;
+      this._minValue = minVal !== undefined ? minVal : -3.402823466e38;
+      this._maxValue = maxVal !== undefined ? maxVal : 3.402823466e38;
+      this._brwsr_is_audio_param = true;
     }
     get value() {
       return _H.__brwsr_wa_param(this._ctx._id, this._nodeId, this._paramName, 'get', 0, 0, 0);
@@ -16653,16 +16409,17 @@ constexpr const char* kLazyMedia = R"JS(
       return this;
     }
   }
+  _members(AudioParam, 'defaultValue minValue maxValue');
   class AudioNode extends G.EventTarget {
     constructor(ctx, nodeId, numIn, numOut) {
       super();
-      this.context = ctx;
+      this._context = ctx;
       this._id = nodeId | 0;
-      this.numberOfInputs = numIn !== undefined ? numIn : 1;
-      this.numberOfOutputs = numOut !== undefined ? numOut : 1;
-      this.channelCount = 2;
-      this.channelCountMode = 'max';
-      this.channelInterpretation = 'speakers';
+      this._numberOfInputs = numIn !== undefined ? numIn : 1;
+      this._numberOfOutputs = numOut !== undefined ? numOut : 1;
+      this._channelCount = 2;
+      this._channelCountMode = 'max';
+      this._channelInterpretation = 'speakers';
       if (ctx && ctx._id > 0 && this._id > 0 && _H.__brwsr_wa_nodes) {
         _H.__brwsr_wa_nodes.set(ctx._id + ':' + this._id, this);
       }
@@ -16671,48 +16428,52 @@ constexpr const char* kLazyMedia = R"JS(
       if (!dest) return dest;
       const outIdx = outputIndex !== undefined ? (outputIndex | 0) : 0;
       const inIdx = inputIndex !== undefined ? (inputIndex | 0) : 0;
-      if (dest.__brwsr_is_audio_param) {
-        _H.__brwsr_wa_connect_param(this.context._id, this._id, dest._nodeId, dest._paramName, outIdx);
+      if (dest._brwsr_is_audio_param) {
+        _H.__brwsr_wa_connect_param(this._context._id, this._id, dest._nodeId, dest._paramName, outIdx);
         return undefined;
       }
       if (dest._id > 0) {
-        _H.__brwsr_wa_connect(this.context._id, this._id, dest._id, outIdx, inIdx);
+        _H.__brwsr_wa_connect(this._context._id, this._id, dest._id, outIdx, inIdx);
       }
       return dest;
     }
     disconnect(dest) {
       const dstId = (dest && dest._id > 0) ? dest._id : 0;
-      _H.__brwsr_wa_disconnect(this.context._id, this._id, dstId);
+      _H.__brwsr_wa_disconnect(this._context._id, this._id, dstId);
     }
   }
+  _members(AudioNode, 'context numberOfInputs numberOfOutputs');
+  _members(AudioNode, 'channelCount', Number);
+  _members(AudioNode, 'channelCountMode channelInterpretation', String);
   class AudioDestinationNode extends AudioNode {
     constructor(ctx, nodeId, maxCh) {
       super(ctx, nodeId, 1, 0);
-      this.maxChannelCount = maxCh || 2;
-      this.channelCount = this.maxChannelCount;
+      this._maxChannelCount = maxCh || 2;
+      this.channelCount = this._maxChannelCount;
     }
   }
+  _members(AudioDestinationNode, 'maxChannelCount');
   class GainNode extends AudioNode {
     constructor(ctx, opts) {
       const id = _H.__brwsr_wa_node(ctx._id, 'gain', 0);
       super(ctx, id, 1, 1);
-      this.gain = new AudioParam(ctx, id, 'gain', 1);
-      if (opts && opts.gain !== undefined) this.gain.value = opts.gain;
+      this._gain = new AudioParam(ctx, id, 'gain', 1);
+      if (opts && opts.gain !== undefined) this._gain.value = opts.gain;
     }
   }
+  _members(GainNode, 'gain');
   class OscillatorNode extends AudioNode {
     constructor(ctx, opts) {
       const id = _H.__brwsr_wa_node(ctx._id, 'osc', 0);
       super(ctx, id, 0, 1);
       this._type = 'sine';
-      this.onended = null;
       const nyq = (ctx.sampleRate || 48000) * 0.5;
-      this.frequency = new AudioParam(ctx, id, 'frequency', 440, -nyq, nyq);
-      this.detune = new AudioParam(ctx, id, 'detune', 0, -153600, 153600);
+      this._frequency = new AudioParam(ctx, id, 'frequency', 440, -nyq, nyq);
+      this._detune = new AudioParam(ctx, id, 'detune', 0, -153600, 153600);
       if (opts) {
         if (opts.type !== undefined) this.type = opts.type;
-        if (opts.frequency !== undefined) this.frequency.value = opts.frequency;
-        if (opts.detune !== undefined) this.detune.value = opts.detune;
+        if (opts.frequency !== undefined) this._frequency.value = opts.frequency;
+        if (opts.detune !== undefined) this._detune.value = opts.detune;
       }
     }
     get type() { return this._type; }
@@ -16730,6 +16491,8 @@ constexpr const char* kLazyMedia = R"JS(
       _H.__brwsr_wa_cfg(this.context._id, this._id, 'stop', when !== undefined ? Number(when) : 0, 0, 0);
     }
   }
+  _members(OscillatorNode, 'frequency detune');
+  _handlers(OscillatorNode, 'ended');
   class AudioBufferSourceNode extends AudioNode {
     constructor(ctx, opts) {
       const id = _H.__brwsr_wa_node(ctx._id, 'bufsrc', 0);
@@ -16738,15 +16501,14 @@ constexpr const char* kLazyMedia = R"JS(
       this._loop = false;
       this._loopStart = 0;
       this._loopEnd = 0;
-      this.onended = null;
-      this.playbackRate = new AudioParam(ctx, id, 'playbackRate', 1);
-      this.detune = new AudioParam(ctx, id, 'detune', 0);
+      this._playbackRate = new AudioParam(ctx, id, 'playbackRate', 1);
+      this._detune = new AudioParam(ctx, id, 'detune', 0);
       if (opts) {
         if (opts.buffer) this.buffer = opts.buffer;
         if (opts.loop !== undefined) this.loop = opts.loop;
         if (opts.loopStart !== undefined) this.loopStart = opts.loopStart;
         if (opts.loopEnd !== undefined) this.loopEnd = opts.loopEnd;
-        if (opts.playbackRate !== undefined) this.playbackRate.value = opts.playbackRate;
+        if (opts.playbackRate !== undefined) this._playbackRate.value = opts.playbackRate;
       }
     }
     get buffer() { return this._buffer; }
@@ -16774,22 +16536,24 @@ constexpr const char* kLazyMedia = R"JS(
       _H.__brwsr_wa_cfg(this.context._id, this._id, 'stop', when !== undefined ? Number(when) : 0, 0, 0);
     }
   }
+  _members(AudioBufferSourceNode, 'playbackRate detune');
+  _handlers(AudioBufferSourceNode, 'ended');
   class BiquadFilterNode extends AudioNode {
     constructor(ctx, opts) {
       const id = _H.__brwsr_wa_node(ctx._id, 'biquad', 0);
       super(ctx, id, 1, 1);
       this._type = 'lowpass';
       const nyq = (ctx.sampleRate || 48000) * 0.5;
-      this.frequency = new AudioParam(ctx, id, 'frequency', 350, 0, nyq);
-      this.detune = new AudioParam(ctx, id, 'detune', 0);
-      this.Q = new AudioParam(ctx, id, 'Q', 1);
-      this.gain = new AudioParam(ctx, id, 'gain', 0, -40, 40);
+      this._frequency = new AudioParam(ctx, id, 'frequency', 350, 0, nyq);
+      this._detune = new AudioParam(ctx, id, 'detune', 0);
+      this._Q = new AudioParam(ctx, id, 'Q', 1);
+      this._gain = new AudioParam(ctx, id, 'gain', 0, -40, 40);
       if (opts) {
         if (opts.type !== undefined) this.type = opts.type;
-        if (opts.frequency !== undefined) this.frequency.value = opts.frequency;
-        if (opts.detune !== undefined) this.detune.value = opts.detune;
-        if (opts.Q !== undefined) this.Q.value = opts.Q;
-        if (opts.gain !== undefined) this.gain.value = opts.gain;
+        if (opts.frequency !== undefined) this._frequency.value = opts.frequency;
+        if (opts.detune !== undefined) this._detune.value = opts.detune;
+        if (opts.Q !== undefined) this._Q.value = opts.Q;
+        if (opts.gain !== undefined) this._gain.value = opts.gain;
       }
     }
     get type() { return this._type; }
@@ -16802,25 +16566,28 @@ constexpr const char* kLazyMedia = R"JS(
       _H.__brwsr_wa_biquad_resp(this.context._id, this._id, freqs, mag, phase);
     }
   }
+  _members(BiquadFilterNode, 'frequency detune Q gain');
   class StereoPannerNode extends AudioNode {
     constructor(ctx, opts) {
       const id = _H.__brwsr_wa_node(ctx._id, 'panner', 0);
       super(ctx, id, 1, 1);
-      this.pan = new AudioParam(ctx, id, 'pan', 0, -1, 1);
-      if (opts && opts.pan !== undefined) this.pan.value = opts.pan;
+      this._pan = new AudioParam(ctx, id, 'pan', 0, -1, 1);
+      if (opts && opts.pan !== undefined) this._pan.value = opts.pan;
     }
   }
+  _members(StereoPannerNode, 'pan');
   class DelayNode extends AudioNode {
     constructor(ctx, optsOrMax) {
       const maxD = (typeof optsOrMax === 'number') ? optsOrMax : ((optsOrMax && optsOrMax.maxDelayTime !== undefined) ? Number(optsOrMax.maxDelayTime) : 1.0);
       const id = _H.__brwsr_wa_node(ctx._id, 'delay', maxD);
       super(ctx, id, 1, 1);
-      this.delayTime = new AudioParam(ctx, id, 'delayTime', 0, 0, maxD);
+      this._delayTime = new AudioParam(ctx, id, 'delayTime', 0, 0, maxD);
       if (optsOrMax && typeof optsOrMax === 'object' && optsOrMax.delayTime !== undefined) {
-        this.delayTime.value = optsOrMax.delayTime;
+        this._delayTime.value = optsOrMax.delayTime;
       }
     }
   }
+  _members(DelayNode, 'delayTime');
   class AnalyserNode extends AudioNode {
     constructor(ctx, opts) {
       const id = _H.__brwsr_wa_node(ctx._id, 'analyser', 0);
@@ -16857,21 +16624,22 @@ constexpr const char* kLazyMedia = R"JS(
     constructor(ctx, opts) {
       const id = _H.__brwsr_wa_node(ctx._id, 'comp', 0);
       super(ctx, id, 1, 1);
-      this.threshold = new AudioParam(ctx, id, 'threshold', -24, -100, 0);
-      this.knee = new AudioParam(ctx, id, 'knee', 30, 0, 40);
-      this.ratio = new AudioParam(ctx, id, 'ratio', 12, 1, 20);
-      this.attack = new AudioParam(ctx, id, 'attack', 0.003, 0, 1);
-      this.release = new AudioParam(ctx, id, 'release', 0.25, 0, 1);
+      this._threshold = new AudioParam(ctx, id, 'threshold', -24, -100, 0);
+      this._knee = new AudioParam(ctx, id, 'knee', 30, 0, 40);
+      this._ratio = new AudioParam(ctx, id, 'ratio', 12, 1, 20);
+      this._attack = new AudioParam(ctx, id, 'attack', 0.003, 0, 1);
+      this._release = new AudioParam(ctx, id, 'release', 0.25, 0, 1);
       if (opts) {
-        if (opts.threshold !== undefined) this.threshold.value = opts.threshold;
-        if (opts.knee !== undefined) this.knee.value = opts.knee;
-        if (opts.ratio !== undefined) this.ratio.value = opts.ratio;
-        if (opts.attack !== undefined) this.attack.value = opts.attack;
-        if (opts.release !== undefined) this.release.value = opts.release;
+        if (opts.threshold !== undefined) this._threshold.value = opts.threshold;
+        if (opts.knee !== undefined) this._knee.value = opts.knee;
+        if (opts.ratio !== undefined) this._ratio.value = opts.ratio;
+        if (opts.attack !== undefined) this._attack.value = opts.attack;
+        if (opts.release !== undefined) this._release.value = opts.release;
       }
     }
     get reduction() { return _H.__brwsr_wa_cfg(this.context._id, this._id, 'reduction', 0, 0, 0); }
   }
+  _members(DynamicsCompressorNode, 'threshold knee ratio attack release');
   class ChannelSplitterNode extends AudioNode {
     constructor(ctx, numOutputs) {
       const n = (typeof numOutputs === 'object' && numOutputs) ? (numOutputs.numberOfOutputs || 6) : (numOutputs || 6);
@@ -16890,16 +16658,15 @@ constexpr const char* kLazyMedia = R"JS(
     constructor(sr, ch, offlineLen) {
       super();
       this._id = _H.__brwsr_wa_create(sr || 48000, ch || 2, offlineLen || 0) | 0;
-      this.sampleRate = _H.__brwsr_wa_state(this._id, 'sr') || (sr || 48000);
+      this._sampleRate = _H.__brwsr_wa_state(this._id, 'sr') || (sr || 48000);
       const destId = _H.__brwsr_wa_state(this._id, 'dest') | 0;
-      this.destination = new AudioDestinationNode(this, destId, ch || 2);
-      this.onstatechange = null;
+      this._destination = new AudioDestinationNode(this, destId, ch || 2);
     }
     get currentTime() { return _H.__brwsr_wa_state(this._id, 'time'); }
     get state() { return _H.__brwsr_wa_state(this._id, 'state'); }
     createGain() { return new GainNode(this); }
     createOscillator() { return new OscillatorNode(this); }
-    createBuffer(ch, len, sr) { return new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: sr || this.sampleRate }); }
+    createBuffer(ch, len, sr) { return new AudioBuffer({ numberOfChannels: ch, length: len, sampleRate: sr || this._sampleRate }); }
     createBufferSource() { return new AudioBufferSourceNode(this); }
     createBiquadFilter() { return new BiquadFilterNode(this); }
     createStereoPanner() { return new StereoPannerNode(this); }
@@ -16925,6 +16692,8 @@ constexpr const char* kLazyMedia = R"JS(
       return Promise.reject(err);
     }
   }
+  _members(BaseAudioContext, 'sampleRate destination');
+  _handlers(BaseAudioContext, 'statechange');
   class AudioContext extends BaseAudioContext {
     constructor(opts) {
       const sr = (opts && opts.sampleRate) ? Number(opts.sampleRate) : 48000;
@@ -16959,8 +16728,7 @@ constexpr const char* kLazyMedia = R"JS(
         sr = sampleRate || 48000;
       }
       super(sr, ch, len);
-      this.length = len | 0;
-      this.oncomplete = null;
+      this._length = len | 0;
     }
     startRendering() {
       const res = _H.__brwsr_wa_render_offline(this._id);
@@ -16983,6 +16751,8 @@ constexpr const char* kLazyMedia = R"JS(
       return Promise.resolve(ab);
     }
   }
+  _members(OfflineAudioContext, 'length');
+  _handlers(OfflineAudioContext, 'complete');
   _H.__brwsr_wa_on_ended = function(ctxId, nodeId) {
     const node = _H.__brwsr_wa_nodes && _H.__brwsr_wa_nodes.get(ctxId + ':' + nodeId);
     if (node) _fireEv(node, _own('Event', 'ended'));
@@ -17012,18 +16782,20 @@ constexpr const char* kLazyMedia = R"JS(
 
 constexpr const char* kLazyStreams = R"JS(
 (function(G, _H) {
-  const _own = _H.__brwsr_own_event;
+  const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
   const _bytesToUtf8 = _H.__brwsr_bytes_to_utf8;
   const _utf8ToBytes = _H.__brwsr_utf8_to_bytes;
   // --- Full WHATWG Streams (ReadableStream, WritableStream, TransformStream, TextEncoder/DecoderStream) ---
   class ByteLengthQueuingStrategy {
-    constructor(init) { this.highWaterMark = init && init.highWaterMark !== undefined ? Number(init.highWaterMark) : 0; }
+    constructor(init) { this._highWaterMark = init && init.highWaterMark !== undefined ? Number(init.highWaterMark) : 0; }
     size(chunk) { return chunk && chunk.byteLength !== undefined ? chunk.byteLength : 0; }
   }
+  _members(ByteLengthQueuingStrategy, 'highWaterMark');
   class CountQueuingStrategy {
-    constructor(init) { this.highWaterMark = init && init.highWaterMark !== undefined ? Number(init.highWaterMark) : 1; }
+    constructor(init) { this._highWaterMark = init && init.highWaterMark !== undefined ? Number(init.highWaterMark) : 1; }
     size() { return 1; }
   }
+  _members(CountQueuingStrategy, 'highWaterMark');
   class ReadableStream {
     constructor(underlyingSource, strategy) {
       this._queue = [];
@@ -17458,14 +17230,14 @@ constexpr const char* kLazyStreams = R"JS(
     constructor(transformer, writableStrategy, readableStrategy) {
       const tr = (transformer && typeof transformer === 'object') ? transformer : {};
       let rCtrl = null;
-      this.readable = new ReadableStream({ start(c) { rCtrl = c; } }, readableStrategy);
+      this._readable = new ReadableStream({ start(c) { rCtrl = c; } }, readableStrategy);
       const tCtrl = {
         get desiredSize() { return rCtrl ? rCtrl.desiredSize : 0; },
         enqueue(chunk) { if (rCtrl) rCtrl.enqueue(chunk); },
         error(e) { if (rCtrl) rCtrl.error(e); },
         terminate() { if (rCtrl) rCtrl.close(); }
       };
-      this.writable = new WritableStream({
+      this._writable = new WritableStream({
         start() {
           if (typeof tr.start === 'function') return tr.start(tCtrl);
         },
@@ -17483,9 +17255,10 @@ constexpr const char* kLazyStreams = R"JS(
       }, writableStrategy);
     }
   }
+  _members(TransformStream, 'readable writable');
   class TextEncoderStream {
     constructor() {
-      this.encoding = 'utf-8';
+      this._encoding = 'utf-8';
       const enc = (typeof G.TextEncoder === 'function') ? new G.TextEncoder() : null;
       const ts = new TransformStream({
         transform(chunk, controller) {
@@ -17493,17 +17266,18 @@ constexpr const char* kLazyStreams = R"JS(
           controller.enqueue(enc ? enc.encode(s) : _utf8ToBytes(s));
         }
       });
-      this.readable = ts.readable;
-      this.writable = ts.writable;
+      this._readable = ts.readable;
+      this._writable = ts.writable;
     }
   }
+  _members(TextEncoderStream, 'encoding readable writable');
   class TextDecoderStream {
     constructor(label, options) {
       const opts = options || {};
       const dec = new G.TextDecoder(label, opts);
-      this.encoding = dec.encoding;
-      this.fatal = dec.fatal;
-      this.ignoreBOM = dec.ignoreBOM;
+      this._encoding = dec.encoding;
+      this._fatal = dec.fatal;
+      this._ignoreBOM = dec.ignoreBOM;
       const ts = new TransformStream({
         transform(chunk, controller) {
           const u8 = (chunk instanceof Uint8Array) ? chunk
@@ -17517,13 +17291,14 @@ constexpr const char* kLazyStreams = R"JS(
           if (s.length > 0) controller.enqueue(s);
         }
       });
-      this.readable = ts.readable;
-      this.writable = ts.writable;
+      this._readable = ts.readable;
+      this._writable = ts.writable;
     }
   }
+  _members(TextDecoderStream, 'encoding fatal ignoreBOM readable writable');
   class DecompressionStream {
     constructor(format) {
-      this.format = String(format || 'deflate').toLowerCase();
+      this._format = String(format || 'deflate').toLowerCase();
       const chunks = [];
       let total = 0;
       const self = this;
@@ -17542,17 +17317,18 @@ constexpr const char* kLazyStreams = R"JS(
           if (out && out.length > 0) controller.enqueue(out);
         }
       });
-      this.readable = ts.readable;
-      this.writable = ts.writable;
+      this._readable = ts.readable;
+      this._writable = ts.writable;
     }
     _transformBytes(u8) {
       if (typeof _H.__brwsr_inflate === 'function') {
-        const ab = _H.__brwsr_inflate(u8, this.format);
+        const ab = _H.__brwsr_inflate(u8, this._format);
         if (ab && ab.byteLength) return new Uint8Array(ab);
       }
       return u8;
     }
   }
+  _members(DecompressionStream, 'readable writable');
   function _crc32(u8) {
     let crc = 0xFFFFFFFF;
     for (let i = 0; i < u8.length; i++) {
@@ -17592,7 +17368,7 @@ constexpr const char* kLazyStreams = R"JS(
   }
   class CompressionStream {
     constructor(format) {
-      this.format = String(format || 'deflate').toLowerCase();
+      this._format = String(format || 'deflate').toLowerCase();
       const chunks = [];
       let total = 0;
       const self = this;
@@ -17611,13 +17387,13 @@ constexpr const char* kLazyStreams = R"JS(
           if (out && out.length > 0) controller.enqueue(out);
         }
       });
-      this.readable = ts.readable;
-      this.writable = ts.writable;
+      this._readable = ts.readable;
+      this._writable = ts.writable;
     }
     _transformBytes(u8) {
       const raw = _deflateStored(u8);
-      if (this.format === 'deflate-raw') return raw;
-      if (this.format === 'gzip') {
+      if (this._format === 'deflate-raw') return raw;
+      if (this._format === 'gzip') {
         const out = new Uint8Array(10 + raw.length + 8);
         out[0] = 0x1F; out[1] = 0x8B; out[2] = 0x08; out[9] = 0xFF;
         out.set(raw, 10);
@@ -17637,6 +17413,7 @@ constexpr const char* kLazyStreams = R"JS(
       return out;
     }
   }
+  _members(CompressionStream, 'readable writable');
   G.ReadableStream = ReadableStream;
   G.WritableStream = WritableStream;
   G.TransformStream = TransformStream;
@@ -17679,6 +17456,8 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
     auto init_one = [&]() {
         auto* ca = new CachedPreludeAst();
         ca->parser = std::make_unique<Parser>(std::string_view(kSources[slot_id]), nullptr);
+        ca->parser->hiddenPrefix = hidden_prefix();
+        ca->parser->hostScript = true; // its functions work for the window of their caller
         Ast* root = ca->parser->parseProgram();
         Compiler::precomputeAstFlags(root);
         ca->prog = root;
@@ -18295,7 +18074,7 @@ JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
     return meta_v;
 }
 
-JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base, std::string_view spec, JSVal* out_eval_ret);
+JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base, std::string_view spec, JSVal* out_eval_ret, JSVal own);
 JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base, JSVal spec_val);
 
 std::string reflected_url(DomBridge* br, const Node* n, std::string_view raw);
@@ -18309,12 +18088,30 @@ void reject_module_syntax(JSRuntime* rt, const Ast* program) {
 
 bool is_promise(JSVal v) { return isTag(v, TAG_OBJ) && asNative<JSPromise, NK_PROMISE>(asPtr<JSObject>(v)); }
 
+// Global object of the frame whose code runs, undefined in the page
+JSVal frame_global(JSRuntime* rt) {
+    const JSVal global = rt->activeGlobal();
+    return global == rt->globalThisVal ? JS_UNDEF : global;
+}
+
+// Address -> module, of the page or of a frame with the global object `own`
+JSObject* module_map(DomBridge* b, JSVal own) {
+    if (!isTag(own, TAG_OBJ)) return b->module_cache;
+    const u32 pid = b->rt->hideProp("__brwsr_modules");
+    JSVal map = b->rt->getObjProp(asPtr<JSObject>(own), pid);
+    if (!isTag(map, TAG_OBJ)) {
+        map = fromPtr(TAG_OBJ, b->rt->newObject(0, nullptr));
+        b->rt->setObjProp(asPtr<JSObject>(own), pid, map);
+    }
+    return asPtr<JSObject>(map);
+}
+
 // Runs a module that another one imports. `pending`, which is rooted: the promise of all that are not through yet
-void import_dependency(JSRuntime* rt, const std::string& importer, JSVal spec, JSVal& pending) {
+void import_dependency(JSRuntime* rt, const std::string& importer, JSVal spec, JSVal& pending, JSVal own) {
     JSVal evaluation = JS_UNDEF;
     GcFrame gf{rt->gcTop, &evaluation, 1};
     rt->gcTop = &gf;
-    brwsr_esm_import_with_base(rt, importer, strView(asPtr<JSString>(spec)), &evaluation);
+    brwsr_esm_import_with_base(rt, importer, strView(asPtr<JSString>(spec)), &evaluation, own);
     if (is_promise(evaluation) && asNative<JSPromise, NK_PROMISE>(asPtr<JSObject>(evaluation))->state != JSPromise::P_FULFILLED) {
         if (pending == JS_UNDEF) pending = evaluation;
         else {
@@ -18365,10 +18162,10 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
 }
 
 [[gnu::noinline]] JSVal eval_wrapped_module(DomBridge* b, std::string_view src, const std::string& resolved_url,
-                                            bool cache_in_map, JSVal* out_eval_ret) {
+                                            bool cache_in_map, JSVal* out_eval_ret, JSVal own) {
     JSRuntime* rt = b->rt;
-    JSVal roots[7] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
-    GcFrame gf{rt->gcTop, roots, 7};
+    JSVal roots[8] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, own};
+    GcFrame gf{rt->gcTop, roots, 8};
     rt->gcTop = &gf;
     JSVal &deps = roots[6], &pending = roots[5]; // what it imports, in order, and what of that is not through yet
     JSObject* exp_obj = rt->newObject(0, nullptr); // becomes the namespace object
@@ -18384,12 +18181,8 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
     rt->setObjProp(exp_obj, rt->propSymToStringTag, fromPtr(TAG_STR, rt->newString("Module", true)));
     rt->propMeta[exp_obj][rt->propSymToStringTag] = PropMeta{false, false, false};
     rt->setObjProp(mod_obj, rt->internProp("exports"), exp_v);
-    const bool in_iframe = (b->current_iframe_id != 0 && isTag(b->current_iframe_win, TAG_OBJ));
-    std::string cache_key = in_iframe
-        ? ("if:" + std::to_string(b->current_iframe_id) + "|" + resolved_url)
-        : resolved_url;
     if (cache_in_map && b->module_cache) {
-        rt->setObjProp(b->module_cache, rt->internProp(cache_key), mod_v);
+        rt->setObjProp(module_map(b, own), rt->internProp(resolved_url), mod_v);
     }
 
     roots[2] = make_import_meta_obj(rt, resolved_url);
@@ -18399,7 +18192,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
         if (argc == 0) r->throwTypeError("import requires a module specifier");
         std::string cap_url = r->toString(r->curNativeCl->upvals[0]->val);
         std::string sp = r->toString(a[0]);
-        return brwsr_esm_import_with_base(r, cap_url, sp, nullptr);
+        return brwsr_esm_import_with_base(r, cap_url, sp, nullptr, frame_global(r));
     }, 1);
     mod_esm_cl->upvals[0] = rt->newUpval(fromPtr(TAG_STR, rt->newString(resolved_url)));
     roots[4] = fromPtr(TAG_FUNC, mod_esm_cl);
@@ -18418,40 +18211,17 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
         }
         // No names of CommonJS: libraries that find `module` or `exports` would export there and not here
         static constexpr std::string_view kWrapAsync =
-            "(async function(__rv_exports, __import_meta, __rv_esm_import) {\"use strict\";\n";
+            "(async function(__rv_exports, __import_meta, __rv_esm_import, __rv_defGetter, __rv_exportStar) {\"use strict\";\n";
         static constexpr std::string_view kWrapSync =
-            "(function(__rv_exports, __import_meta, __rv_esm_import) {\"use strict\";\n";
-        static constexpr const char* kIframeModParamNames[] = {
-            "window", "self", "globalThis", "document", "location", "parent", "top",
-            "frameElement", "history", "performance", "requestAnimationFrame", "cancelAnimationFrame",
-            "addEventListener", "removeEventListener", "dispatchEvent", "postMessage",
-            "customElements", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask", "fetch"
-        };
-        std::vector<int> kept_iframe_params;
-        std::string iframe_prefix;
-        if (in_iframe) {
-            auto mod_decls = extract_top_level_decls(src, false, false);
-            std::unordered_set<std::string> mod_decl_set(mod_decls.begin(), mod_decls.end());
-            iframe_prefix = is_tla
-                ? "(async function(__rv_exports, __import_meta, __rv_esm_import"
-                : "(function(__rv_exports, __import_meta, __rv_esm_import";
-            for (int pi = 0; pi < 23; ++pi) {
-                if (mod_decl_set.count(kIframeModParamNames[pi])) continue;
-                kept_iframe_params.push_back(pi);
-                iframe_prefix += ", ";
-                iframe_prefix += kIframeModParamNames[pi];
-            }
-            iframe_prefix += ") {\"use strict\";\n";
-        }
-        const std::string_view prefix = in_iframe
-            ? std::string_view(iframe_prefix)
-            : (is_tla ? kWrapAsync : kWrapSync);
+            "(function(__rv_exports, __import_meta, __rv_esm_import, __rv_defGetter, __rv_exportStar) {\"use strict\";\n";
+        const std::string_view prefix = is_tla ? kWrapAsync : kWrapSync;
         std::string wrapped;
         wrapped.reserve(prefix.size() + src.size() + 4);
         wrapped.append(prefix);
         wrapped.append(src);
         wrapped.append("\n})");
 
+        const u32 outer_scope = std::exchange(rt->compileScope, rt->scriptScopeFor(roots[7], JS_UNDEF)); // an error frame resets it, too
         Parser parser(wrapped, rt);
         Ast* prog = parser.parseProgram();
         const bool has_import_kw = (src.find("import") != std::string_view::npos);
@@ -18477,10 +18247,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
                     if (body_blk) rt->arrAppend(asPtr<JSArray>(deps), fromPtr(TAG_STR, rt->newString(node->str)));
                     if (!node->str.empty() && resolve_esm_specifier(b, node->str, resolved_url, dep_url)) {
                         if (b->module_cache) {
-                            std::string dk = in_iframe
-                                ? ("if:" + std::to_string(b->current_iframe_id) + "|" + dep_url)
-                                : dep_url;
-                            JSVal cached = rt->getObjProp(b->module_cache, rt->internProp(dk));
+                            JSVal cached = rt->getObjProp(module_map(b, roots[7]), rt->internProp(dep_url));
                             if (isTag(cached, TAG_OBJ)) return;
                         }
                         if (seen_urls.insert(dep_url).second) dep_urls.push_back(std::move(dep_url));
@@ -18502,56 +18269,22 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
 
         Compiler comp(*rt);
         JSProto* p = comp.compileProgram(prog, true);
+        rt->compileScope = outer_scope;
         rt->currentParseFile = prev_parse_file;
         JSClosure* cl = rt->newClosure(p);
         roots[3] = fromPtr(TAG_FUNC, cl);
-        JSVal fn = rt->runFunc(cl, rt->globalThisVal, nullptr, 0);
+        JSVal fn = rt->runFunc(cl, isTag(roots[7], TAG_OBJ) ? roots[7] : rt->globalThisVal, nullptr, 0); // `this` is where its names are
         roots[3] = fn;
 
         // The modules it imports run first; it waits for those with an await at their top
-        for (u32 i = 0; i < asPtr<JSArray>(deps)->len; ++i) import_dependency(rt, resolved_url, rt->arrGetAt(asPtr<JSArray>(deps), i), pending);
+        for (u32 i = 0; i < asPtr<JSArray>(deps)->len; ++i) import_dependency(rt, resolved_url, rt->arrGetAt(asPtr<JSArray>(deps), i), pending, roots[7]);
         JSVal eval_ret = JS_UNDEF;
-        if (in_iframe) {
-            JSVal iwin = b->current_iframe_win;
-            const u32 pid_active_own = (b->pid_active_iframe_own != UINT32_MAX)
-                ? b->pid_active_iframe_own : rt->internProp("__brwsr_active_iframe_own");
-            JSVal prev_own = get_hook_pid(b, rt, pid_active_own);
-            if (prev_own == JS_UNDEF) prev_own = JS_NULL;
-            JSVal args[34];
-            for (auto& v : args) v = JS_UNDEF;
-            args[32] = prev_own;
-            args[33] = iwin;
-            GcFrame gf_args{rt->gcTop, args, 34};
-            rt->gcTop = &gf_args;
-            args[31] = rt->getProp(args[33], rt->internProp("_brwsr_own"));
-            static constexpr const char* kIframeModPropNames[23] = {
-                nullptr, nullptr, nullptr,
-                "document", "location", "parent", "top", "frameElement", "history",
-                "performance", "requestAnimationFrame", "cancelAnimationFrame",
-                "addEventListener", "removeEventListener", "dispatchEvent", "postMessage",
-                "customElements", "setTimeout", "clearTimeout", "setInterval",
-                "clearInterval", "queueMicrotask", "fetch"
-            };
-            u32 nargs = 0;
-            args[nargs++] = roots[0];
-            args[nargs++] = roots[2];
-            args[nargs++] = roots[4];
-            for (int pi : kept_iframe_params) {
-                args[nargs++] = kIframeModPropNames[pi]
-                    ? rt->getProp(args[33], rt->internProp(kIframeModPropNames[pi]))
-                    : args[33];
-            }
-            if (isTag(args[31], TAG_OBJ)) set_hook_pid(b, rt, pid_active_own, args[31]);
-            eval_ret = pending == JS_UNDEF ? rt->call(roots[3], JS_UNDEF, args, nargs) : call_when_fulfilled(rt, pending, roots[3], args, nargs);
-            set_hook_pid(b, rt, pid_active_own, args[32]);
-            rt->gcTop = gf_args.prev;
-        } else {
-            JSVal args[3] = {roots[0], roots[2], roots[4]};
-            GcFrame gf_args{rt->gcTop, args, 3};
-            rt->gcTop = &gf_args;
-            eval_ret = pending == JS_UNDEF ? rt->call(roots[3], JS_UNDEF, args, 3) : call_when_fulfilled(rt, pending, roots[3], args, 3);
-            rt->gcTop = gf_args.prev;
-        }
+        // the last two are helpers of the engine, which the global object of a frame does not have
+        JSVal args[5] = {roots[0], roots[2], roots[4], rt->globals[rt->internGlobal("__rv_defGetter")], rt->globals[rt->internGlobal("__rv_exportStar")]};
+        GcFrame gf_args{rt->gcTop, args, 5};
+        rt->gcTop = &gf_args;
+        eval_ret = pending == JS_UNDEF ? rt->call(roots[3], JS_UNDEF, args, 5) : call_when_fulfilled(rt, pending, roots[3], args, 5);
+        rt->gcTop = gf_args.prev;
         rt->errTop = ef.prev;
         roots[3] = eval_ret;
         if (is_promise(eval_ret)) rt->setObjProp(asPtr<JSObject>(roots[1]), rt->internProp("__rv_evaluation"), eval_ret);
@@ -18576,18 +18309,14 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
 
 bool load_module_source(DomBridge* b, const std::string& url, std::string& src);
 
-JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base, std::string_view spec, JSVal* out_eval_ret) {
+JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base, std::string_view spec, JSVal* out_eval_ret, JSVal own) {
     DomBridge* b = get_bridge(rt);
     std::string resolved_url;
     if (!b || !b->module_cache || !resolve_esm_specifier(b, spec, base, resolved_url)) {
         rt->throwVal(rt->newErrorObj("TypeError", "Failed to resolve module specifier \"" + std::string(spec) + "\". Relative references must start with either \"/\", \"./\", or \"../\"."));
     }
 
-    std::string cache_key = (b->current_iframe_id != 0 && isTag(b->current_iframe_win, TAG_OBJ))
-        ? ("if:" + std::to_string(b->current_iframe_id) + "|" + resolved_url)
-        : resolved_url;
-    u32 cache_pid = rt->internProp(cache_key);
-    JSVal cached = rt->getObjProp(b->module_cache, cache_pid);
+    JSVal cached = rt->getObjProp(module_map(b, own), rt->internProp(resolved_url));
     if (isTag(cached, TAG_OBJ)) {
         JSObject* cobj = asPtr<JSObject>(cached);
         if (rt->getObjProp(cobj, rt->internProp("__rv_failed")) == JS_TRUE) {
@@ -18601,7 +18330,7 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base, std::st
     if (!load_module_source(b, resolved_url, src))
         rt->throwVal(rt->newErrorObj("TypeError", "Failed to fetch dynamically imported module: " + resolved_url));
 
-    return eval_wrapped_module(b, src, resolved_url, true, out_eval_ret);
+    return eval_wrapped_module(b, src, resolved_url, true, out_eval_ret, own);
 }
 
 JSVal wrap_module_namespace(JSRuntime* rt, JSVal m) {
@@ -18642,7 +18371,7 @@ JSVal wrap_module_namespace(JSRuntime* rt, JSVal m) {
     if (setjmp(ef.env) == 0) {
         std::string spec = rt->toString(roots[1]);
         JSVal eval_ret = JS_UNDEF;
-        JSVal exp = brwsr_esm_import_with_base(rt, base, spec, &eval_ret);
+        JSVal exp = brwsr_esm_import_with_base(rt, base, spec, &eval_ret, frame_global(rt));
         roots[2] = exp;
         roots[3] = eval_ret;
         rt->errTop = ef.prev;
@@ -18927,6 +18656,11 @@ JSVal set_title(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
 
 #include "js/reflect.h"
 
+// The number that the listeners of a node are kept under
+uint32_t listener_id(const DomBridge& b, const Node& n) {
+    return b.doc && b.doc->root.get() == &n ? kDocNodeId : static_cast<uint32_t>(n.id);
+}
+
 // The element that an accessor of its interface is called on
 Node* this_control(JSRuntime* r, JSVal th) {
     Node* n = get_bridge(r) ? unwrap_node(r, th) : nullptr;
@@ -19180,7 +18914,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     def_acc(node_proto, "textContent",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            if (n && (n->type == NodeType::DocumentType || is_inert_document(get_bridge(r), n))) return JS_NULL;
+            if (n && (n->type == NodeType::DocumentType || n->is_document() || is_inert_document(get_bridge(r), n))) return JS_NULL;
             return fromPtr(TAG_STR, n ? r->newString(n->text_content()) : r->emptyStr);
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -19563,13 +19297,11 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return wrap_node(br, n->parent);
         }, nullptr);
 
-    for (JSObject* obj : {el_proto, b->doc_obj}) {
-        def_acc(obj, "children",
-            [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-                Node* n = unwrap_node(r, th);
-                return n ? live_list(get_bridge(r), n, LiveList::Kind::Children) : wrap_html_collection(get_bridge(r), {});
-            }, nullptr);
-    }
+    def_acc(el_proto, "children",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            Node* n = unwrap_node(r, th);
+            return n ? live_list(get_bridge(r), n, LiveList::Kind::Children) : wrap_html_collection(get_bridge(r), {});
+        }, nullptr);
 
     def_acc(node_proto, "childNodes",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
@@ -19652,7 +19384,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             }, nullptr);
     }
 
-    rt->setObjProp(el_proto, rt->internProp("__brwsr_raw_attrs"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+    rt->setObjProp(el_proto, hidden_prop(*rt, "brwsr_raw_attrs"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         Node* n = unwrap_node(r, th);
         JSArray* arr = r->newArray(0);
         JSVal arr_v = fromPtr(TAG_ARR, arr);
@@ -20248,322 +19980,44 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     if (cached != br->iframe_doc_wrappers.end() && cached->second) {
         return fromPtr(TAG_OBJ, cached->second);
     }
-    JSObject* dobj = r->newObject(0, r->objProto);
+    JSObject* dobj = r->newObject(0, br->html_document_proto ? br->html_document_proto : r->objProto);
     JSVal root_val = fromPtr(TAG_OBJ, dobj);
     GcFrame gf{r->gcTop, &root_val, 1};
     r->gcTop = &gf;
     br->iframe_doc_wrappers[root_id] = dobj;
     br->node_wrappers.erase(root_id);
-    r->setObjProp(dobj, r->internProp("nodeType"), fromNum(9));
-    r->setObjProp(dobj, r->internProp("nodeName"), fromPtr(TAG_STR, r->newString("#document")));
     br->bind(dobj, root_id, DomBridge::Bound::Node);
-
-    auto def_get = [&](const char* name, JSNativeFn fn) {
-        r->defineAccessor(dobj, r->internProp(name), make_native_fn(r, fn, name), false);
-    };
-    def_get("doctype", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* rn = unwrap_node(rr, th);
-        return (b2 && rn && rn->owner_doc) ? wrap_node(b2, rn->owner_doc->doctype()) : JS_NULL;
-    });
-    def_get("documentElement", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* rn = unwrap_node(rr, th);
-        if (!b2 || !rn) return JS_NULL;
-        for (const auto& ch : rn->children)
-            if (ch->is_element() && ch->tag == "html") return wrap_node(b2, ch.get());
-        return wrap_node(b2, rn->first_element_child());
-    });
-    def_get("head", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* rn = unwrap_node(rr, th);
-        if (!b2 || !rn) return JS_NULL;
-        Node* html = nullptr;
-        for (const auto& ch : rn->children) if (ch->is_element() && ch->tag == "html") { html = ch.get(); break; }
-        if (!html) html = rn->first_element_child();
-        if (!html) return JS_NULL;
-        for (const auto& ch : html->children) if (ch->is_element() && ch->tag == "head") return wrap_node(b2, ch.get());
-        return JS_NULL;
-    });
-    r->defineAccessor(dobj, r->internProp("body"), make_native_fn(r, get_document_body, "body"), false);
-    r->defineAccessor(dobj, r->internProp("body"), make_native_fn(r, set_document_body, "body"), true);
-    def_get("currentScript", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        return b2 ? script_running_in(b2, unwrap_node(rr, th)) : JS_NULL;
-    });
-    def_get("activeElement", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* rn = unwrap_node(rr, th);
-        if (!b2 || !rn) return JS_NULL;
-        if (Node* active = seen_from(focused_in(b2, rn->owner_doc), rn)) return wrap_node(b2, active);
-        Node* html = rn->first_element_child();
-        if (html) {
-            for (const auto& ch : html->children) if (ch->is_element() && ch->tag == "body") return wrap_node(b2, ch.get());
-        }
-        return wrap_node(b2, html);
-    });
-    def_get("firstChild", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* rn = unwrap_node(rr, th);
-        return (b2 && rn && !rn->children.empty()) ? wrap_node(b2, rn->children.front().get()) : JS_NULL;
-    });
-    def_get("lastChild", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* rn = unwrap_node(rr, th);
-        return (b2 && rn && !rn->children.empty()) ? wrap_node(b2, rn->children.back().get()) : JS_NULL;
-    });
-    def_get("childNodes", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* rn = unwrap_node(rr, th);
-        return b2 && rn ? live_list(b2, rn, LiveList::Kind::ChildNodes) : fromPtr(TAG_ARR, rr->newArray(0));
-    });
-    def_get("children", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* rn = unwrap_node(rr, th);
-        return b2 && rn ? live_list(b2, rn, LiveList::Kind::Children) : fromPtr(TAG_ARR, rr->newArray(0));
-    });
-
-    def_get("title", get_title);
-    r->defineAccessor(dobj, r->internProp("title"), make_native_fn(r, set_title, "title"), true);
-    r->setObjProp(dobj, r->internProp("getElementById"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* root = unwrap_node(rr, th);
-        if (!b2 || !root || ac < 1) return JS_NULL;
-        std::string id = rr->toString(aa[0]);
-        return wrap_node(b2, find_in_tree(root, false, [&](Node* cur) {
-            return cur->is_element() && cur->attr("id") == id;
-        }));
-    }, "getElementById"));
-    r->setObjProp(dobj, r->internProp("getElementsByTagName"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* root = unwrap_node(rr, th);
-        if (!b2 || !root || ac < 1) return wrap_html_collection(b2, {});
-        return live_list(b2, root, LiveList::Kind::Tag, ascii_lower(rr->toString(aa[0])), true);
-    }, "getElementsByTagName"));
-    r->setObjProp(dobj, r->internProp("getElementsByClassName"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* root = unwrap_node(rr, th);
-        if (!b2 || !root || ac < 1) return wrap_html_collection(b2, {});
-        return live_list(b2, root, LiveList::Kind::Class, rr->toString(aa[0]), true);
-    }, "getElementsByClassName"));
-    r->setObjProp(dobj, r->internProp("getElementsByName"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* root = unwrap_node(rr, th);
-        if (!b2 || !root || ac < 1) return wrap_node_list(b2, {});
-        return live_list(b2, root, LiveList::Kind::Name, rr->toString(aa[0]), true);
-    }, "getElementsByName"));
-    r->setObjProp(dobj, r->internProp("querySelector"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* root = unwrap_node(rr, th);
-        if (!b2 || !root || ac < 1) return JS_NULL;
-        const JSVal arg = selector_arg(rr, aa[0]);
-        return wrap_node(b2, query_selector(root, rr->toString(arg)));
-    }, "querySelector"));
-    r->setObjProp(dobj, r->internProp("querySelectorAll"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* root = unwrap_node(rr, th);
-        if (!b2 || !root || ac < 1) return wrap_node_list(b2, {});
-        const JSVal arg = selector_arg(rr, aa[0]);
-        return wrap_node_list(b2, query_selector_all(root, rr->toString(arg)));
-    }, "querySelectorAll"));
-    r->setObjProp(dobj, r->internProp("createElement"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        if (!b2 || !b2->doc || ac < 1) return JS_NULL;
-        Node* droot = unwrap_node(rr, th);
-        require_dom_name(rr, aa[0], true);
-        auto el = b2->doc->create_element(rr->toString(aa[0]));
-        Node* raw = el.get();
-        raw->ns = Node::Ns::Html;
-        if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
-        b2->detached_nodes[raw->id] = std::move(el);
-        return wrap_node(b2, raw);
-    }, "createElement"));
-    r->setObjProp(dobj, r->internProp("createElementNS"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        if (!b2 || !b2->doc || ac < 2) return JS_NULL;
-        Node* droot = unwrap_node(rr, th);
-        require_dom_name(rr, aa[1], true, true);
-        auto el = b2->doc->create_element(rr->toString(aa[1]));
-        Node* raw = el.get();
-        set_namespace(b2, raw, aa[0]);
-        if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
-        b2->detached_nodes[raw->id] = std::move(el);
-        return wrap_node(b2, raw);
-    }, "createElementNS"));
-    r->setObjProp(dobj, r->internProp("createTextNode"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        if (!b2 || !b2->doc) return JS_NULL;
-        Node* droot = unwrap_node(rr, th);
-        auto tn = b2->doc->create_text(ac > 0 ? rr->toString(aa[0]) : std::string{});
-        Node* raw = tn.get();
-        if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
-        b2->detached_nodes[raw->id] = std::move(tn);
-        return wrap_node(b2, raw);
-    }, "createTextNode"));
-    r->setObjProp(dobj, r->internProp("createComment"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        if (!b2 || !b2->doc) return JS_NULL;
-        Node* droot = unwrap_node(rr, th);
-        auto cn = b2->doc->create_comment(ac > 0 ? rr->toString(aa[0]) : std::string{});
-        Node* raw = cn.get();
-        if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
-        b2->detached_nodes[raw->id] = std::move(cn);
-        return wrap_node(b2, raw);
-    }, "createComment"));
-    r->setObjProp(dobj, r->internProp("createDocumentFragment"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        if (!b2 || !b2->doc) return JS_NULL;
-        Node* droot = unwrap_node(rr, th);
-        auto frag = b2->doc->create_element("#document-fragment");
-        Node* raw = frag.get();
-        if (droot && droot->owner_doc) droot->owner_doc->adopt(raw);
-        b2->detached_nodes[raw->id] = std::move(frag);
-        return wrap_node(b2, raw);
-    }, "createDocumentFragment"));
-    r->setObjProp(dobj, r->internProp("importNode"), make_native_fn(r, import_node, "importNode"));
-    r->setObjProp(dobj, r->internProp("adoptNode"), make_native_fn(r, adopt_node, "adoptNode"));
-    r->setObjProp(dobj, r->internProp("contains"), make_native_fn(r, document_contains, "contains"));
-    r->setObjProp(dobj, r->internProp("open"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        Node* root = unwrap_node(rr, th);
-        if (root) {
-            for (const auto& ch : root->children) {
-                if (ch->is_element() && ch->tag == "html") {
-                    for (const auto& hch : ch->children) {
-                        if (!hch->is_element() || hch->tag != "body") continue;
-                        live_lists_removed(get_bridge(rr), hch.get(), child_ptrs(hch.get()));
-                        hch->clear_children();
-                    }
-                }
-            }
-        }
-        return th;
-    }, "open"));
-    r->setObjProp(dobj, r->internProp("close"), make_native_fn(r, [](JSRuntime*, JSVal, const JSVal*, u32) -> JSVal {
-        return JS_UNDEF;
-    }, "close"));
-    r->setObjProp(dobj, r->internProp("getElementsByTagNameNS"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* root = unwrap_node(rr, th);
-        if (!b2 || !root || ac < 2) return wrap_html_collection(b2, {});
-        std::string ns = (aa[0] == JS_NULL || aa[0] == JS_UNDEF) ? std::string() : rr->toString(aa[0]);
-        return live_list(b2, root, LiveList::Kind::TagNS, ascii_lower(rr->toString(aa[1])), false, ns);
-    }, "getElementsByTagNameNS"));
-    r->setObjProp(dobj, r->internProp("write"), get_hook(br, r, "__brwsr_doc_write"));
-    r->setObjProp(dobj, r->internProp("writeln"), get_hook(br, r, "__brwsr_doc_writeln"));
-    r->setObjProp(dobj, r->internProp("hasFocus"), make_native_fn(r, [](JSRuntime*, JSVal, const JSVal*, u32) -> JSVal {
-        return JS_TRUE;
-    }, "hasFocus"));
-    r->setObjProp(dobj, r->internProp("readyState"), fromPtr(TAG_STR, r->newString("complete")));
-    r->setObjProp(dobj, r->internProp("visibilityState"), fromPtr(TAG_STR, r->newString("visible")));
-    r->setObjProp(dobj, r->internProp("hidden"), JS_FALSE);
     r->gcTop = gf.prev;
     return root_val;
 }
 
-[[gnu::noinline]] void eval_iframe_write_script_safe(JSRuntime* r, JSVal iwin, JSVal idoc,
-                                                     JSVal iloc, JSVal ihist, JSVal iown,
-                                                     const std::string& code) {
-    JSRuntime* volatile r_vol = r;
-    JSVal base_roots[6] = { iwin, idoc, iloc, ihist, iown, JS_UNDEF };
-    GcFrame gf_base{r_vol->gcTop, base_roots, 6};
-    r_vol->gcTop = &gf_base;
-    auto new_decls = extract_top_level_decls(code);
-    std::unordered_set<std::string> new_decl_set(new_decls.begin(), new_decls.end());
-    std::string wrapped = "(function(window,self,globalThis,document,location,parent,top,frameElement,history,addEventListener,removeEventListener,dispatchEvent,postMessage";
-    std::vector<std::string> extra_names;
-    if (isTag(base_roots[4], TAG_OBJ)) {
-        JSVal obj_ctor = r_vol->globals[r_vol->internGlobal("Object")];
-        JSVal keys_fn = isTag(obj_ctor, TAG_FUNC) ? r_vol->getProp(obj_ctor, r_vol->internProp("keys")) : JS_UNDEF;
-        if (isTag(keys_fn, TAG_FUNC)) {
-            JSVal karr = r_vol->call(keys_fn, obj_ctor, &base_roots[4], 1);
-            if (isTag(karr, TAG_ARR)) {
-                JSVal karr_root = karr;
-                GcFrame gf_k{r_vol->gcTop, &karr_root, 1};
-                r_vol->gcTop = &gf_k;
-                JSArray* arr = asPtr<JSArray>(karr_root);
-                const u32 klen = std::min<u32>(arr->len, 65536u);
-                std::vector<JSVal> key_snap;
-                key_snap.reserve(klen);
-                for (u32 ki = 0; ki < klen; ++ki) key_snap.push_back(r_vol->arrGetAt(arr, ki));
-                GcFrame gf_ks{r_vol->gcTop, key_snap.data(), key_snap.size()};
-                r_vol->gcTop = &gf_ks;
-                for (size_t ki = 0; ki < key_snap.size(); ++ki) {
-                    std::string nm = r_vol->toString(key_snap[ki]);
-                    if (nm.empty() || new_decl_set.count(nm) || nm == "window" || nm == "self" || nm == "globalThis" ||
-                        nm == "document" || nm == "location" || nm == "parent" || nm == "top" ||
-                        nm == "frameElement" || nm == "history" || nm == "frames" || nm == "name" ||
-                        nm == "innerWidth" || nm == "innerHeight" || nm == "outerWidth" || nm == "outerHeight" ||
-                        nm == "devicePixelRatio" || nm == "scrollX" || nm == "scrollY" ||
-                        nm == "pageXOffset" || nm == "pageYOffset" || nm == "scrollTo" ||
-                        nm == "scrollBy" || nm == "scroll" || nm == "focus" || nm == "blur" ||
-                        nm == "close" || nm == "addEventListener" || nm == "removeEventListener" ||
-                        nm == "dispatchEvent" || nm == "postMessage" || nm == "_brwsr_own") continue;
-                    bool ok = (nm[0] >= 'a' && nm[0] <= 'z') || (nm[0] >= 'A' && nm[0] <= 'Z') || nm[0] == '_' || nm[0] == '$';
-                    for (size_t k = 1; ok && k < nm.size(); ++k) {
-                        char c = nm[k];
-                        ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$';
-                    }
-                    if (!ok) continue;
-                    wrapped += ',';
-                    wrapped += nm;
-                    extra_names.push_back(std::move(nm));
-                }
-                r_vol->gcTop = gf_k.prev;
-            }
-        }
-    }
-    std::vector<JSVal> arg_vals(13 + extra_names.size(), JS_UNDEF);
-    GcFrame gf2{r_vol->gcTop, arg_vals.data(), arg_vals.size()};
-    r_vol->gcTop = &gf2;
-    arg_vals[0] = base_roots[0];
-    arg_vals[1] = base_roots[0];
-    arg_vals[2] = base_roots[0];
-    arg_vals[3] = base_roots[1];
-    arg_vals[4] = base_roots[2];
-    arg_vals[5] = r_vol->getProp(base_roots[0], r_vol->internProp("parent"));
-    arg_vals[6] = r_vol->getProp(base_roots[0], r_vol->internProp("top"));
-    arg_vals[7] = r_vol->getProp(base_roots[0], r_vol->internProp("frameElement"));
-    arg_vals[8] = base_roots[3];
-    arg_vals[9] = r_vol->getProp(base_roots[0], r_vol->internProp("addEventListener"));
-    arg_vals[10] = r_vol->getProp(base_roots[0], r_vol->internProp("removeEventListener"));
-    arg_vals[11] = r_vol->getProp(base_roots[0], r_vol->internProp("dispatchEvent"));
-    arg_vals[12] = r_vol->getProp(base_roots[0], r_vol->internProp("postMessage"));
-    for (size_t ei = 0; ei < extra_names.size(); ++ei) {
-        arg_vals[13 + ei] = r_vol->getObjProp(asPtr<JSObject>(base_roots[4]), r_vol->internProp(extra_names[ei]));
-    }
-    wrapped += "){\n";
-    wrapped += code;
-    wrapped += "\n";
-    for (const auto& nm : new_decls) {
-        wrapped += "try{if(typeof ";
-        wrapped += nm;
-        wrapped += "!=='undefined')window.";
-        wrapped += nm;
-        wrapped += "=";
-        wrapped += nm;
-        wrapped += ";}catch(_){}\n";
-    }
-    wrapped += "})";
+// A script that document.write() of another document has put into a frame
+[[gnu::noinline]] void run_written_script(JSRuntime* r, JSVal own, const std::string& code, const std::string& url) {
+    JSRuntime* volatile rt = r;
+    const std::string outer = std::exchange(r->currentParseFile, url);
     ErrFrame ef;
-    r_vol->pushErrFrame(ef);
+    rt->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
-        Parser parser(wrapped, r_vol);
-        Ast* prog = parser.parseProgram();
-        Compiler comp(*r_vol);
-        JSProto* p = comp.compileProgram(prog, true);
-        JSClosure* outer = r_vol->newClosure(p);
-        base_roots[5] = fromPtr(TAG_FUNC, outer);
-        JSVal fn_val = r_vol->runFunc(outer, r_vol->globalThisVal, nullptr, 0);
-        base_roots[5] = fn_val;
-        if (isTag(fn_val, TAG_FUNC)) {
-            r_vol->call(fn_val, base_roots[0], arg_vals.data(), static_cast<u32>(arg_vals.size()));
-        }
-        if (r_vol->callDepth == 0) r_vol->drainMicrotasks();
-        r_vol->errTop = ef.prev;
+        rt->evalSource(code, false, url, own);
+        if (rt->callDepth == 0) rt->drainMicrotasks();
+        rt->errTop = ef.prev;
     } else {
-        r_vol->errTop = ef.prev;
+        rt->errTop = ef.prev;
+        report_uncaught_error(*rt, rt->thrownVal);
     }
-    r_vol->gcTop = gf_base.prev;
+    rt->currentParseFile = outer;
+}
+
+// A name that neither the scripts of a frame nor its global object have: a frame in it, or a named element
+bool frame_missing_global(JSRuntime* rt, JSVal own, JSVal name, JSVal& out) {
+    DomBridge* b = get_bridge(rt);
+    if (!b || b->detached) return false;
+    JSVal args[3] = {own, name, get_hook(b, rt, "__brwsr_frame_missing")};
+    GcFrame gf{rt->gcTop, args, 3};
+    rt->gcTop = &gf;
+    if (isTag(args[2], TAG_FUNC)) out = rt->call(args[2], JS_UNDEF, args, 2);
+    rt->gcTop = gf.prev;
+    return out != JS_UNDEF && out != JS_NULL;
 }
 
 #ifndef RIVR_JS_WASM
@@ -20936,14 +20390,15 @@ void init_dom_bindings(DomBridge* b) {
     JSRuntime* rt = b->rt;
     bool prev_gc_enabled = rt->gcEnabled;
     rt->gcEnabled = false;
-    b->pid_style     = rt->internProp("__brwsr_style");
-    b->pid_classList = rt->internProp("__brwsr_classList");
-    b->pid_dataset   = rt->internProp("__brwsr_dataset");
+    b->pid_style     = hidden_prop(*rt, "brwsr_style");
+    b->pid_classList = hidden_prop(*rt, "brwsr_classList");
+    b->pid_dataset   = hidden_prop(*rt, "brwsr_dataset");
     // Security M-2: Install all internal host hooks on a private GC-rooted null-prototype
     // object passed exclusively to the trusted prelude & lazy chunks — NEVER on globalThis/window.
     b->internal_hooks = rt->newObject(0, nullptr);
     b->internal_hooks->flags |= GC_PIN;
     ObjSlabPool::markSlow(b->internal_hooks);
+    set_hook(b, rt, "__brwsr_hidden", fromPtr(TAG_STR, rt->newString(hidden_prefix() + "_")));
     init_event_hooks(b);
     b->pid_ev_view = event_key(b, "view");
     b->pid_ev_detail = event_key(b, "detail");
@@ -20960,7 +20415,7 @@ void init_dom_bindings(DomBridge* b) {
     b->pid_ev_altKey = event_key(b, "altKey");
     b->pid_ev_metaKey = event_key(b, "metaKey");
     b->pid_ev_relatedTarget = event_key(b, "relatedTarget");
-    b->pid_inline              = rt->internProp("__brwsr_inline");
+    b->pid_inline              = hidden_prop(*rt, "brwsr_inline");
     b->pid_ev_pointerId = event_key(b, "pointerId");
     b->pid_ev_pointerType = event_key(b, "pointerType");
     b->pid_ev_isPrimary = event_key(b, "isPrimary");
@@ -20995,7 +20450,6 @@ void init_dom_bindings(DomBridge* b) {
 
     b->pid_ws_dispatch = rt->internProp("__brwsr_ws_dispatch");
     b->pid_on_mutation = rt->internProp("__brwsr_on_mutation");
-    b->pid_active_iframe_own = rt->internProp("__brwsr_active_iframe_own");
 
     set_hook(b, rt, "__brwsr_register_iframe_factory", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -21174,6 +20628,24 @@ void init_dom_bindings(DomBridge* b) {
     ObjSlabPool::markSlow(b->module_cache);
     rt->hostImport = host_import;
     rt->hostAllowsEval = host_allows_eval;
+    rt->hostMissingGlobal = frame_missing_global;
+    // (global object, window): scripts run with that object are those of a frame
+    set_hook(b, rt, "__brwsr_frame_scope", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc > 1) r->scriptScopeFor(a[0], a[1]);
+        return JS_UNDEF;
+    }, "__brwsr_frame_scope"));
+    set_hook(b, rt, "__brwsr_frame_global", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal { return frame_global(r); }, "__brwsr_frame_global"));
+    // (global object, text): what eval() of that frame does
+    set_hook(b, rt, "__brwsr_eval_in", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 2 || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
+        JSVal text = fromPtr(TAG_STR, r->newString(r->toString(a[1])));
+        GcFrame gf{r->gcTop, &text, 1};
+        r->gcTop = &gf;
+        r->checkEvalAllowed(strView(asPtr<JSString>(text)));
+        const JSVal res = r->evalSource(strView(asPtr<JSString>(text)), true, {}, a[0]);
+        r->gcTop = gf.prev;
+        return res;
+    }, "__brwsr_eval_in"));
     // (context, markup): a fragment with what the markup is inside of the context; <body> without one and for <html>
     set_hook(b, rt, "__brwsr_parse_fragment", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -21656,6 +21128,7 @@ void init_dom_bindings(DomBridge* b) {
         br->inert_documents[root->id] = xml;
         if (xml) {
             parse_xml(*br->doc, root, markup);
+            set_xml_namespaces(br, root);
         } else if (auto parsed = parse_html(markup); parsed && parsed->root) {
             parsed->join_page(*br->doc);
             for (auto& ch : parsed->root->children) root->append_child(std::move(ch));
@@ -21691,6 +21164,15 @@ void init_dom_bindings(DomBridge* b) {
         Node* const seen = root ? seen_from(focused, root) : focused ? focused->retarget(nullptr) : nullptr;
         return seen ? wrap_node(br, seen) : JS_NULL;
     }, "__brwsr_active_element"));
+    set_hook(b, rt, "__brwsr_find_id", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 2) return JS_NULL;
+        const std::string id = r->toString(a[1]);
+        Node* root = unwrap_node(r, a[0]);
+        return root && !id.empty() ? wrap_node(br, find_in_tree(root, false, [&](Node* n) { return n->is_element() && n->attr("id") == id; })) : JS_NULL;
+    }, "__brwsr_find_id"));
+    set_hook(b, rt, "__brwsr_importNode", make_native_fn(rt, import_node, "importNode"));
+    set_hook(b, rt, "__brwsr_adoptNode", make_native_fn(rt, adopt_node, "adoptNode"));
 
     set_hook(b, rt, "__brwsr_focus", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -21854,7 +21336,7 @@ void init_dom_bindings(DomBridge* b) {
             }
             return fromPtr(TAG_STR, r->newString(buf));
         };
-        auto prop_num = [&](JSVal o, const char* name) { return static_cast<float>(toNumber(r->getProp(o, r->internProp(name)))); };
+        auto prop_num = [&](JSVal o, const char* name) { return static_cast<float>(toNumber(r->getProp(o, hidden_prop(*r, name)))); };
         auto parse_style = [&](JSVal v, bool is_fill) -> JSVal {
             if (!isTag(v, TAG_OBJ)) {
                 Color col;
@@ -21867,7 +21349,7 @@ void init_dom_bindings(DomBridge* b) {
                 return text;
             }
             auto sh = std::make_shared<CanvasShader>();
-            const JSVal gt = r->getProp(v, r->internProp("__grad"));
+            const JSVal gt = r->getProp(v, hidden_prop(*r, "grad"));
             if (isTag(gt, TAG_STR)) {
                 const std::string kind = r->toString(gt);
                 sh->type = kind == "radial" ? CanvasShader::Type::Radial
@@ -21878,7 +21360,7 @@ void init_dom_bindings(DomBridge* b) {
                 sh->x1 = prop_num(v, "x1");
                 sh->y1 = prop_num(v, "y1");
                 sh->r1 = prop_num(v, "r1");
-                const JSVal sv = r->getProp(v, r->internProp("stops"));
+                const JSVal sv = r->getProp(v, hidden_prop(*r, "stops"));
                 if (isTag(sv, TAG_ARR)) {
                     JSVal sv_roots[2] = { sv, JS_UNDEF };
                     GcFrame gf_sv{r->gcTop, sv_roots, 2};
@@ -21898,13 +21380,13 @@ void init_dom_bindings(DomBridge* b) {
                 }
                 std::stable_sort(sh->stops.begin(), sh->stops.end(),
                                  [](const auto& x, const auto& y) { return x.position < y.position; });
-            } else if (Node* pn = unwrap_node(r, r->getProp(v, r->internProp("__brwsr_node"))); pn && pn->media_image) {
+            } else if (Node* pn = unwrap_node(r, r->getProp(v, hidden_prop(*r, "brwsr_node"))); pn && pn->media_image) {
                 sh->type = CanvasShader::Type::Pattern;
                 sh->image = pn->media_image;
-                const std::string rep = r->toString(r->getProp(v, r->internProp("repetition")));
+                const std::string rep = r->toString(r->getProp(v, hidden_prop(*r, "repetition")));
                 sh->repeat_x = rep == "repeat" || rep == "repeat-x";
                 sh->repeat_y = rep == "repeat" || rep == "repeat-y";
-                const JSVal mv = r->getProp(v, r->internProp("m"));
+                const JSVal mv = r->getProp(v, hidden_prop(*r, "m"));
                 if (isTag(mv, TAG_ARR) && asPtr<JSArray>(mv)->len >= 6) {
                     JSArray* ma = asPtr<JSArray>(mv);
                     auto at = [&](u32 i) { return static_cast<float>(toNumber(r->arrGetAt(ma, i))); };
@@ -22063,7 +21545,7 @@ void init_dom_bindings(DomBridge* b) {
         } else if (op == "drawImage" && argc >= 11) {
             Node* src_node = unwrap_node(r, a[2]);
             if (!src_node && isTag(a[2], TAG_OBJ)) {
-                JSVal inner = r->getProp(a[2], r->internProp("__brwsr_node"));
+                JSVal inner = r->getProp(a[2], hidden_prop(*r, "brwsr_node"));
                 src_node = unwrap_node(r, inner);
             }
             NodeRef src_ref(src_node);
@@ -22225,8 +21707,8 @@ void init_dom_bindings(DomBridge* b) {
                 return (std::isfinite(d) && d > 0.0) ? static_cast<uint32_t>(d) : 0u;
             }
             if (isTag(v, TAG_OBJ)) {
-                JSVal iv = r->getProp(v, r->internProp("_id"));
-                if (iv == JS_UNDEF) iv = r->getProp(v, r->internProp("_glId"));
+                JSVal iv = r->getProp(v, hidden_prop(*r, "id"));
+                if (iv == JS_UNDEF) iv = r->getProp(v, hidden_prop(*r, "glId"));
                 if (isNum(iv)) {
                     double d = asNum(iv);
                     return (std::isfinite(d) && d > 0.0) ? static_cast<uint32_t>(d) : 0u;
@@ -22239,7 +21721,7 @@ void init_dom_bindings(DomBridge* b) {
             JSVal v = a[idx];
             if (isNum(v)) return static_cast<int>(asNum(v));
             if (isTag(v, TAG_OBJ)) {
-                JSVal lv = r->getProp(v, r->internProp("_loc"));
+                JSVal lv = r->getProp(v, hidden_prop(*r, "loc"));
                 if (isNum(lv)) return static_cast<int>(asNum(lv));
             }
             return -1;
@@ -22466,7 +21948,7 @@ void init_dom_bindings(DomBridge* b) {
             out_w = 0; out_h = 0; out_rgba = nullptr;
             Node* sn = unwrap_node(r, src);
             if (!sn && isTag(src, TAG_OBJ)) {
-                JSVal inner = r->getProp(src, r->internProp("__brwsr_node"));
+                JSVal inner = r->getProp(src, hidden_prop(*r, "brwsr_node"));
                 sn = unwrap_node(r, inner);
             }
             if (sn) {
@@ -24001,7 +23483,7 @@ void init_dom_bindings(DomBridge* b) {
                 if (isTag(roots[1], TAG_FUNC)) {
                     JSVal bobj = r->call(roots[1], roots[0], &roots[2], 1);
                     if (isTag(bobj, TAG_OBJ)) {
-                        JSVal u8 = r->getProp(bobj, r->internProp("_u8"));
+                        JSVal u8 = r->getProp(bobj, hidden_prop(*r, "u8"));
                         got_bytes = extract_bytes_val(r, u8, bytes) && !bytes.empty();
                     }
                 }
@@ -24754,11 +24236,8 @@ void init_dom_bindings(DomBridge* b) {
             Url u = Url::resolve(Url::parse(br->url), live_el->attr("src"));
             if (u.valid) base_url = u.str();
         }
-        JSVal roots[10] = {
-            JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF,
-            JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF
-        }; // blob_map, blob_get, iframe_val, url_val, doc_val, iwin, idoc, iloc, ihist, iown
-        GcFrame gf{r->gcTop, roots, 10};
+        JSVal roots[7] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF}; // blob_map, blob_get, iframe_val, url_val, doc_val, iwin, iown
+        GcFrame gf{r->gcTop, roots, 7};
         r->gcTop = &gf;
         roots[0] = get_hook(br, r, "__brwsr_blob_urls");
         roots[1] = isTag(roots[0], TAG_OBJ) ? r->getProp(roots[0], r->internProp("get")) : JS_UNDEF;
@@ -24779,10 +24258,7 @@ void init_dom_bindings(DomBridge* b) {
             roots[5] = r->call(get_win, r->globalThisVal, gargs, 2);
         }
         if (!isTag(roots[5], TAG_OBJ)) { r->gcTop = gf.prev; return JS_UNDEF; }
-        roots[6] = r->getProp(roots[5], r->internProp("document"));
-        roots[7] = r->getProp(roots[5], r->internProp("location"));
-        roots[8] = r->getProp(roots[5], r->internProp("history"));
-        roots[9] = r->getProp(roots[5], r->internProp("_brwsr_own"));
+        roots[6] = r->getProp(roots[5], hidden_prop(*r, "brwsr_own"));
 
         for (size_t si = 0; si < scripts.size(); ++si) {
             const auto& script = scripts[si];
@@ -24830,7 +24306,7 @@ void init_dom_bindings(DomBridge* b) {
 
             // Execute inside the iframe's Window/Document realm
             ContextScope context(*r, document_context(br, written.get()));
-            eval_iframe_write_script_safe(r, roots[5], roots[6], roots[7], roots[8], roots[9], code);
+            run_written_script(r, roots[6], code, script.has_src ? script.src : base_url);
         }
         r->gcTop = gf.prev;
         return JS_UNDEF;
@@ -25196,7 +24672,7 @@ void init_dom_bindings(DomBridge* b) {
                         return wasm_call_host_fn(r, cl, ft, wargs, wres, b_now ? &b_now->wasm_host_threw : nullptr);
                     };
                 } else if (imp.kind == 2 && isTag(fval, TAG_OBJ)) {
-                    JSVal mid = r->getProp(fval, r->internProp("_id"));
+                    JSVal mid = r->getProp(fval, hidden_prop(*r, "id"));
                     if (isNum(mid)) {
                         auto memit = br->wasm_memories.find(static_cast<uint32_t>(asNum(mid)));
                         if (memit != br->wasm_memories.end()) ext_mem = memit->second;
@@ -25742,6 +25218,7 @@ void init_dom_bindings(DomBridge* b) {
         // Standard WebIDL accessors & methods on Document.prototype (supporting both
         // the primary document and subdocuments from DOMParser/DOMImplementation/iframes)
         if (JSObject* doc_proto = get_ctor_proto("Document")) {
+            copy_prop(doc_proto, el_proto, "children"); // the same list each time
             auto def_doc_acc = [&](const char* name, JSNativeFn get_fn, JSNativeFn set_fn) {
                 u32 pid = rt->internProp(name);
                 if (get_fn) rt->defineAccessor(doc_proto, pid, make_native_fn(rt, get_fn, name), false);
@@ -25758,6 +25235,7 @@ void init_dom_bindings(DomBridge* b) {
                 [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
                     auto* br = get_bridge(r);
                     if (Node* root = inert_root(r, br, th)) {
+                        if (root->is_document() && root->owner_doc) return wrap_node(br, root->owner_doc->doctype());
                         for (const auto& ch : root->children)
                             if (ch->type == NodeType::DocumentType) return wrap_node(br, ch.get());
                         return JS_NULL;
@@ -25776,10 +25254,13 @@ void init_dom_bindings(DomBridge* b) {
             }
             for (const char* nm : {"getElementById", "querySelector", "querySelectorAll",
                                    "getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName",
-                                   "createElement", "createElementNS", "createTextNode",
-                                   "createComment", "createDocumentFragment", "contains", "importNode", "adoptNode"}) {
+                                   "createTextNode", "createComment", "createDocumentFragment", "contains"}) {
                 copy_prop(doc_proto, b->doc_obj, nm);
+                rt->delProp(fromPtr(TAG_OBJ, b->doc_obj), rt->internProp(nm), false);
             }
+            for (const char* nm : {"title", "body", "head", "doctype", "documentElement", "addEventListener", "removeEventListener", "dispatchEvent",
+                                   "createElement", "createElementNS", "importNode", "adoptNode"}) // the prelude has those of the prototype
+                rt->delProp(fromPtr(TAG_OBJ, b->doc_obj), rt->internProp(nm), false);
         }
     }
     static const std::pair<const char*, const char*> kTagCtors[] = {
@@ -25945,10 +25426,11 @@ struct JsEngine::Impl {
     void leave_closed();
     void tick(double advance_ms, int64_t budget_ms, bool run_frames);
 
+    // `own`: global object of a frame, undefined for the page; the caller keeps it
     static bool eval(std::shared_ptr<RuntimeState> state, std::string_view code, std::string* out_result, std::string* out_error,
-                     std::string_view script_url);
+                     std::string_view script_url, JSVal own = JS_UNDEF);
     static bool eval_module(std::shared_ptr<RuntimeState> state, std::string_view code, std::string_view module_url,
-                            std::string* out_result, std::string* out_error);
+                            std::string* out_result, std::string* out_error, JSVal own = JS_UNDEF);
 
     static void end(RuntimeState& state) {
         DomBridge& b = state.bridge;
@@ -26110,8 +25592,6 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->doc_obj) rt->markObj(b->doc_obj);
     if (b->module_cache) rt->markObj(b->module_cache);
     if (b->internal_hooks) rt->markObj(b->internal_hooks);
-    if (b->current_iframe_win != JS_UNDEF) rt->markVal(b->current_iframe_win);
-    if (b->current_iframe_el != JS_UNDEF) rt->markVal(b->current_iframe_el);
 
     mark_nodes(rt, *b);
     for (JSVal v : b->deferred_errors) rt->markVal(v);
@@ -26409,11 +25889,19 @@ bool JsEngine::runtimes_are_separate() {
     return true;
 }
 
-void JsEngine::set_ready_state(Node* iframe, std::string_view state, std::string_view url) {
-    if (!iframe || !iframe->iframe_doc || !iframe->iframe_doc->root || !_impl->of(iframe->iframe_doc->root.get())) return;
-    const NodeRef frame = iframe;
-    eval_in_iframe(iframe, "if (document) document.readyState = '" + std::string(state) + "';", url);
-    if (state != "loading" && frame && frame->iframe_doc && frame->iframe_doc->root) dispatch_event(frame->iframe_doc->root.get(), "readystatechange");
+void JsEngine::set_ready_state(Node* iframe, std::string_view state) {
+    Document* doc = iframe ? iframe->iframe_doc.get() : nullptr;
+    if (iframe && (!doc || !doc->root)) return;
+    const auto st = iframe ? _impl->of(doc->root.get()) : _impl->runtimes.page();
+    if (!st || !st->rt || !st->bridge.doc || st->bridge.detached) return;
+    JSRuntime& rt = *st->rt;
+    JSVal roots[2] = {iframe ? wrap_node(&st->bridge, doc->root.get()) : fromPtr(TAG_OBJ, st->bridge.doc_obj), JS_UNDEF};
+    GcFrame gf{rt.gcTop, roots, 2};
+    rt.gcTop = &gf;
+    roots[1] = fromPtr(TAG_STR, rt.newString(state));
+    if (isTag(roots[0], TAG_OBJ)) rt.setObjProp(asPtr<JSObject>(roots[0]), hidden_prop(rt, "readyState"), roots[1]);
+    rt.gcTop = gf.prev;
+    if (iframe && state != "loading") dispatch_event(doc->root.get(), "readystatechange");
 }
 
 void JsEngine::set_url_handler(UrlHandler fn) {
@@ -26500,10 +25988,10 @@ void JsEngine::notify_image_loaded(uint32_t node_id, std::string_view expected_s
         JSVal ov = fromPtr(TAG_OBJ, o);
         GcFrame gf{r->gcTop, &ov, 1};
         r->gcTop = &gf;
-        r->setObjProp(o, r->internProp("__brwsr_img_complete"), JS_TRUE);
+        r->setObjProp(o, hidden_prop(*r, "brwsr_img_complete"), JS_TRUE);
         const double density = n->img_density > 0.0f ? static_cast<double>(n->img_density) : 1.0;
-        r->setObjProp(o, r->internProp("__brwsr_img_w"), fromNum(ok && img ? std::round(img->width / density) : 0.0));
-        r->setObjProp(o, r->internProp("__brwsr_img_h"), fromNum(ok && img ? std::round(img->height / density) : 0.0));
+        r->setObjProp(o, hidden_prop(*r, "brwsr_img_w"), fromNum(ok && img ? std::round(img->width / density) : 0.0));
+        r->setObjProp(o, hidden_prop(*r, "brwsr_img_h"), fromNum(ok && img ? std::round(img->height / density) : 0.0));
         r->gcTop = gf.prev;
     }
     dispatch_event(n, ok ? "load" : "error");
@@ -26520,7 +26008,7 @@ bool JsEngine::awaits_event(const Node* node, std::string_view type) const {
     };
     if (node->has_attr("on" + std::string(type)) || listens(node->id, true) || listens(kDocNodeId, false)) return true;
     if (const auto it = b.node_wrappers.find(node->id); it != b.node_wrappers.end() && it->second) {
-        const JSVal handler = b.rt->getProp(fromPtr(TAG_OBJ, it->second), b.rt->internProp(("__on_" + std::string(type)).c_str()));
+        const JSVal handler = b.rt->getProp(fromPtr(TAG_OBJ, it->second), hidden_prop(*b.rt, "on_" + std::string(type)));
         if (isTag(handler, TAG_FUNC)) return true;
     }
     for (const Node* p = node->parent; p; p = p->parent) if (listens(p->id, false)) return true;
@@ -26567,6 +26055,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
                                                                      float dpr, bool coarse_pointer, std::shared_ptr<FontEngine> fonts) {
     auto st = std::make_shared<RuntimeState>();
     st->rt = std::make_unique<JSRuntime>();
+    st->rt->hiddenPrefix = hidden_prefix();
     st->rt->jitEnabled = js_jit_enabled();
     sandbox_js_runtime(st->rt.get());
     {
@@ -26711,9 +26200,8 @@ void JsEngine::drain_console_logs(std::vector<std::string>& out) {
 }
 
 namespace {
-[[gnu::noinline]] void fire_vv_event_safe(JSRuntime* rt_ptr, JSObject* o, JSVal vv, JSVal fn, JSVal arg, u32 on_pid) {
+[[gnu::noinline]] void fire_vv_event_safe(JSRuntime* rt_ptr, JSVal vv, JSVal fn, JSVal arg, u32 on_pid) {
     JSRuntime* volatile r = rt_ptr;
-    JSObject* volatile ov = o;
     JSVal volatile vv_v = vv;
     JSVal volatile fn_v = fn;
     JSVal volatile arg_v = arg;
@@ -26723,7 +26211,7 @@ namespace {
     if (setjmp(ef.env) == 0) {
         JSVal a = arg_v;
         r->call(fn_v, vv_v, &a, 1);
-        JSVal h = r->getObjProp(ov, pid_v);
+        JSVal h = r->getProp(vv_v, pid_v);
         if (isTag(h, TAG_FUNC)) r->call(h, vv_v, &a, 1);
         r->drainMicrotasks();
         r->errTop = ef.prev;
@@ -26768,7 +26256,7 @@ bool JsEngine::eval(std::string_view code, std::string* out_result, std::string*
 }
 
 bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string_view code, std::string* out_result,
-                          std::string* out_error, std::string_view script_url) {
+                          std::string* out_error, std::string_view script_url, JSVal own) {
     if (!state || !state->rt || state->bridge.detached) return false;
     JSRuntime* volatile rt_ptr = state->rt.get();
     const RunningScope running(state->bridge);
@@ -26795,11 +26283,13 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
     rt_ptr->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
         std::string_view code_sv(code_data, code_size);
+        const u32 outer_scope = std::exchange(rt_ptr->compileScope, rt_ptr->scriptScopeFor(own, JS_UNDEF)); // an error frame resets it, too
         Parser parser(code_sv, rt_ptr);
         Ast* prog = parser.parseProgram();
         reject_module_syntax(rt_ptr, prog);
         Compiler comp(*rt_ptr);
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
+        rt_ptr->compileScope = outer_scope;
         JSClosure* cl = rt_ptr->newClosure(p);
         JSVal res = JS_UNDEF;
         GcFrame res_gf{rt_ptr->gcTop, &res, 1};
@@ -26810,7 +26300,7 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         if (code_size >= 1024 * 1024) rt_ptr->jitEnabled = false;
 #endif
         deadline.start(exec_budget_ms);
-        res = rt_ptr->runFunc(cl, rt_ptr->globalThisVal, nullptr, 0);
+        res = rt_ptr->runFunc(cl, isTag(own, TAG_OBJ) ? own : rt_ptr->globalThisVal, nullptr, 0);
         if (!state->bridge.detached && rt_ptr->callDepth == 0) { // else the script around this one goes on
             deadline.start(5000.0);
             rt_ptr->drainMicrotasks();
@@ -26860,16 +26350,16 @@ bool JsEngine::eval_module(std::string_view code, std::string_view module_url,
 }
 
 bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std::string_view code, std::string_view module_url,
-                                 std::string* out_result, std::string* out_error) {
+                                 std::string* out_result, std::string* out_error, JSVal own) {
     if (!state || !state->rt || state->bridge.detached) return false;
     JSRuntime* volatile rt_ptr = state->rt.get();
     const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
     std::string resolved_url = module_url.empty() ? b->url : std::string(module_url);
-    bool should_cache = !module_url.empty() && resolved_url != b->url && b->module_cache != nullptr;
+    bool should_cache = !module_url.empty() && b->module_cache != nullptr && resolved_url != (isTag(own, TAG_OBJ) ? running_base_url(rt_ptr, b) : b->url);
 
     if (should_cache) {
-        JSVal cached = rt_ptr->getObjProp(b->module_cache, rt_ptr->internProp(resolved_url));
+        JSVal cached = rt_ptr->getObjProp(module_map(b, own), rt_ptr->internProp(resolved_url));
         if (isTag(cached, TAG_OBJ)) {
             JSObject* cobj = asPtr<JSObject>(cached);
             if (rt_ptr->getObjProp(cobj, rt_ptr->internProp("__rv_failed")) == JS_TRUE) {
@@ -26899,7 +26389,7 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
         JSVal eval_ret = JS_UNDEF;
         GcFrame ret_gf{rt_ptr->gcTop, &eval_ret, 1};
         rt_ptr->gcTop = &ret_gf;
-        eval_wrapped_module(b, code, resolved_url, should_cache, &eval_ret);
+        eval_wrapped_module(b, code, resolved_url, should_cache, &eval_ret, own);
         report_when_rejected(rt_ptr, eval_ret);
         rt_ptr->drainMicrotasks();
         if (out_result) {
@@ -26956,6 +26446,30 @@ void JsEngine::notify_node_destroyed(const Node* n) {
     _impl->runtimes.each([&](RuntimeState& state) { forget_node(state.bridge, n, id); });
 }
 
+// The global object of the scripts of a frame in this runtime. `url`: address of its document, if the caller knows it
+[[gnu::noinline]] static bool frame_own_global(DomBridge* b, Node* iframe, std::string_view url, JSVal& own) {
+    JSRuntime* volatile rt_ptr = b->rt;
+    JSVal roots[4] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF}; // element, address, document, window
+    GcFrame gf{rt_ptr->gcTop, roots, 4};
+    rt_ptr->gcTop = &gf;
+    ErrFrame ef;
+    rt_ptr->pushErrFrame(ef);
+    const bool ok = setjmp(ef.env) == 0;
+    if (ok) {
+        JSRuntime& rt = *rt_ptr;
+        roots[0] = wrap_node(b, iframe);
+        if (!url.empty()) roots[1] = fromPtr(TAG_STR, rt.newString(url));
+        roots[2] = get_or_create_iframe_doc_obj(b, &rt, iframe);
+        b->placing_frame = true;
+        roots[3] = isTag(b->iframe_win_factory, TAG_FUNC) ? rt.call(b->iframe_win_factory, rt.globalThisVal, roots, 3) : JS_UNDEF;
+        if (isTag(roots[3], TAG_OBJ)) own = rt.getProp(roots[3], hidden_prop(rt, "brwsr_own"));
+    }
+    b->placing_frame = false;
+    rt_ptr->errTop = ef.prev;
+    rt_ptr->gcTop = gf.prev;
+    return ok && isTag(own, TAG_OBJ);
+}
+
 bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
                               std::string* out_error, bool is_module) {
     if (!iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return false;
@@ -26963,247 +26477,33 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
     if (!state || !state->rt || state->bridge.detached) return false;
     if (state->bridge.doc == iframe->iframe_doc.get())
         return is_module ? Impl::eval_module(state, code, base_url, nullptr, out_error) : Impl::eval(state, code, nullptr, out_error, base_url);
-    JSRuntime* volatile rt_ptr = state->rt.get();
     const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
-
-    if (!base_url.empty() && !iframe->has_attr_lower("srcdoc")) {
+    const std::string_view document_url = is_module ? std::string_view() : base_url;
+    if (!document_url.empty() && !iframe->has_attr_lower("srcdoc")) {
         auto it = b->iframe_doc_urls.find(iframe->id);
         if (it == b->iframe_doc_urls.end() || it->second.nav_gen != iframe->iframe_nav_gen) {
-            b->iframe_doc_urls[iframe->id] = DomBridge::IframeDocUrlEntry{iframe->iframe_nav_gen, std::string(base_url)};
+            b->iframe_doc_urls[iframe->id] = DomBridge::IframeDocUrlEntry{iframe->iframe_nav_gen, std::string(document_url)};
         }
     }
-    if (!is_iframe_same_origin(b, iframe, base_url)) return false; // never without a runtime of its own
+    if (!is_iframe_same_origin(b, iframe, document_url)) return false; // never without a runtime of its own
 
-    ScopedExecDeadline deadline_guard(*rt_ptr, is_module ? 15000.0 : 3000.0);
-    uint32_t prev_iframe_id = b->current_iframe_id;
-    u32 volatile pid_active_own = (b->pid_active_iframe_own != UINT32_MAX)
-        ? b->pid_active_iframe_own : rt_ptr->internProp("__brwsr_active_iframe_own");
-    JSVal prev_active_raw = get_hook_pid(b, rt_ptr, pid_active_own);
-    if (prev_active_raw == JS_UNDEF) prev_active_raw = JS_NULL;
-    JSVal saved_outer[3] = { b->current_iframe_win, b->current_iframe_el, prev_active_raw };
-    GcFrame gf_outer{rt_ptr->gcTop, saved_outer, 3};
-    rt_ptr->gcTop = &gf_outer;
-    ContextScope context(*rt_ptr, document_context(b, iframe->iframe_doc.get()));
-    ErrFrame ef;
-    rt_ptr->pushErrFrame(ef);
-    if (setjmp(ef.env) == 0) {
-        JSRuntime& rt = *rt_ptr;
-        JSVal init_roots[4] = { JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF }; // iframe_val, url_val, doc_val, iwin
-        GcFrame gf_init{rt.gcTop, init_roots, 4};
-        rt.gcTop = &gf_init;
-        init_roots[0] = wrap_node(b, iframe);
-        init_roots[1] = fromPtr(TAG_STR, rt.newString(base_url));
-        init_roots[2] = get_or_create_iframe_doc_obj(b, &rt, iframe);
-        const uint32_t iframe_id = iframe->id ? iframe->id : 1u;
-        if (isTag(b->iframe_win_factory, TAG_FUNC)) {
-            b->placing_frame = true;
-            init_roots[3] = rt.call(b->iframe_win_factory, rt.globalThisVal, init_roots, 3);
-            b->placing_frame = false;
-        } else {
-            JSVal get_win = get_hook(b, &rt, "__brwsr_iframe_window");
-            if (isTag(get_win, TAG_FUNC)) init_roots[3] = rt.call(get_win, rt.globalThisVal, init_roots, 2);
-        }
-        if (!isTag(init_roots[3], TAG_OBJ)) {
-            rt.gcTop = gf_outer.prev;
-            rt.errTop = ef.prev;
-            return false;
-        }
-        if (is_module) {
-            b->current_iframe_win = init_roots[3];
-            b->current_iframe_el = init_roots[0];
-            b->current_iframe_id = iframe_id;
-            JSVal iown_m = rt.getProp(init_roots[3], rt.internProp("_brwsr_own"));
-            if (isTag(iown_m, TAG_OBJ)) set_hook_pid(b, &rt, pid_active_own, iown_m);
-            std::string mod_url = base_url.empty() ? b->url : std::string(base_url);
-            JSVal eval_ret = JS_UNDEF;
-            eval_wrapped_module(b, code, mod_url, !base_url.empty(), &eval_ret);
-            report_when_rejected(&rt, eval_ret);
-            rt.drainMicrotasks();
-            set_hook_pid(b, &rt, pid_active_own, saved_outer[2]);
-            b->current_iframe_win = saved_outer[0];
-            b->current_iframe_el = saved_outer[1];
-            b->current_iframe_id = prev_iframe_id;
-            rt.gcTop = gf_outer.prev;
-            rt.errTop = ef.prev;
-            return true;
-        }
-        JSVal frame_roots[5] = { JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF }; // idoc, iloc, ihist, iown, fn_val
-        GcFrame gf_frame{rt.gcTop, frame_roots, 5};
-        rt.gcTop = &gf_frame;
-        frame_roots[0] = rt.getProp(init_roots[3], rt.internProp("document"));
-        frame_roots[1] = rt.getProp(init_roots[3], rt.internProp("location"));
-        frame_roots[2] = rt.getProp(init_roots[3], rt.internProp("history"));
-        frame_roots[3] = rt.getProp(init_roots[3], rt.internProp("_brwsr_own"));
-
-        // Collect existing custom globals already published on this iframe's window
-        static const std::unordered_set<std::string_view> kBuiltins = {
-            "window", "self", "globalThis", "document", "location", "parent", "top",
-            "frameElement", "history", "performance", "requestAnimationFrame", "cancelAnimationFrame",
-            "customElements", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask", "fetch",
-            "name", "innerWidth", "innerHeight",
-            "outerWidth", "outerHeight", "devicePixelRatio", "scrollX", "scrollY",
-            "pageXOffset", "pageYOffset", "scrollTo", "scrollBy", "scroll",
-            "focus", "blur", "close", "addEventListener", "removeEventListener",
-            "dispatchEvent", "postMessage", "_brwsr_own"
-        };
-        auto new_decls = extract_top_level_decls(code, false, true);
-        auto var_decls = extract_top_level_decls(code, true, true);
-        auto all_decls = extract_top_level_decls(code, false, false);
-        std::unordered_set<std::string> new_decl_set(new_decls.begin(), new_decls.end());
-        std::unordered_set<std::string> var_decl_set(var_decls.begin(), var_decls.end());
-        std::unordered_set<std::string> all_decl_set(all_decls.begin(), all_decls.end());
-
-        static constexpr const char* kClassicParamNames[22] = {
-            "window", "self", "globalThis", "document", "location", "parent", "top",
-            "frameElement", "history", "performance", "cancelAnimationFrame",
-            "addEventListener", "removeEventListener", "dispatchEvent", "postMessage",
-            "customElements", "setTimeout", "clearTimeout", "setInterval", "clearInterval", "queueMicrotask", "fetch"
-        };
-        std::vector<int> kept_classic;
-        std::vector<std::string> param_names;
-        for (int pi = 0; pi < 22; ++pi) {
-            if (pi > 0 && all_decl_set.count(kClassicParamNames[pi])) continue;
-            kept_classic.push_back(pi);
-            param_names.emplace_back(kClassicParamNames[pi]);
-        }
-
-        std::vector<std::string> extra_names;
-        if (isTag(frame_roots[3], TAG_OBJ)) {
-            JSVal obj_ctor = rt.globals[rt.internGlobal("Object")];
-            JSVal keys_fn = isTag(obj_ctor, TAG_FUNC) ? rt.getProp(obj_ctor, rt.internProp("keys")) : JS_UNDEF;
-            if (isTag(keys_fn, TAG_FUNC)) {
-                JSVal karr = rt.call(keys_fn, obj_ctor, &frame_roots[3], 1);
-                if (isTag(karr, TAG_ARR)) {
-                    JSVal karr_root = karr;
-                    GcFrame gf_k{rt.gcTop, &karr_root, 1};
-                    rt.gcTop = &gf_k;
-                    JSArray* arr = asPtr<JSArray>(karr_root);
-                    const u32 klen = std::min<u32>(arr->len, 65536u);
-                    std::vector<JSVal> key_snap;
-                    key_snap.reserve(klen);
-                    for (u32 ki = 0; ki < klen; ++ki) key_snap.push_back(rt.arrGetAt(arr, ki));
-                    GcFrame gf_ks{rt.gcTop, key_snap.data(), key_snap.size()};
-                    rt.gcTop = &gf_ks;
-                    for (size_t ki = 0; ki < key_snap.size(); ++ki) {
-                        std::string nm = rt.toString(key_snap[ki]);
-                        if (nm.empty() || kBuiltins.count(nm) || all_decl_set.count(nm)) continue;
-                        bool ok = is_js_ident_start(nm[0]);
-                        for (size_t k = 1; ok && k < nm.size(); ++k) ok = is_js_ident_part(nm[k]);
-                        if (!ok) continue;
-                        param_names.push_back(nm);
-                        extra_names.push_back(std::move(nm));
-                    }
-                    rt.gcTop = gf_k.prev;
-                }
-            }
-        }
-
-        std::vector<JSVal> arg_vals(param_names.size(), JS_UNDEF);
-        GcFrame gf{rt.gcTop, arg_vals.data(), arg_vals.size()};
-        rt.gcTop = &gf;
-        size_t ai = 0;
-        for (int pi : kept_classic) {
-            if (pi <= 2) arg_vals[ai++] = init_roots[3];
-            else if (pi == 3) arg_vals[ai++] = frame_roots[0];
-            else if (pi == 4) arg_vals[ai++] = frame_roots[1];
-            else if (pi == 8) arg_vals[ai++] = frame_roots[2];
-            else arg_vals[ai++] = rt.getProp(init_roots[3], rt.internProp(kClassicParamNames[pi]));
-        }
-        for (const auto& nm : extra_names) {
-            arg_vals[ai++] = rt.getObjProp(asPtr<JSObject>(frame_roots[3]), rt.internProp(nm));
-        }
-
-        std::string wrapped = "(function(";
-        for (size_t pi = 0; pi < param_names.size(); ++pi) {
-            if (pi > 0) wrapped += ',';
-            wrapped += param_names[pi];
-        }
-        wrapped += "){\n";
-        // Live-alias hoisted top-level `var` and `function` declarations onto iframe `window`
-        // BEFORE script execution so patterns like `var ytcfg={...}; window.ytcfg.x=1;` work
-        // identically to top-level global execution.
-        for (const auto& nm : var_decls) {
-            wrapped += "try{void ";
-            wrapped += nm;
-            wrapped += ";var __p_";
-            wrapped += nm;
-            wrapped += "=window.";
-            wrapped += nm;
-            wrapped += ";if(typeof ";
-            wrapped += nm;
-            wrapped += "==='undefined'&&__p_";
-            wrapped += nm;
-            wrapped += "!==undefined)";
-            wrapped += nm;
-            wrapped += "=__p_";
-            wrapped += nm;
-            wrapped += ";Object.defineProperty(window,'";
-            wrapped += nm;
-            wrapped += "',{configurable:true,enumerable:true,get:function(){return ";
-            wrapped += nm;
-            wrapped += ";},set:function(v){";
-            wrapped += nm;
-            wrapped += "=v;}});}catch(_){}\n";
-        }
-        // Live-alias top-level `const`/`let`/`class` declarations onto iframe `window` BEFORE
-        // script execution so helper functions defined in earlier <script> tags (e.g. Perf-Dashboard
-        // mockAPIs() referencing RemoteAPI/AsyncTask) see them as soon as they are initialized.
-        for (const auto& nm : new_decls) {
-            if (var_decl_set.count(nm)) continue;
-            wrapped += "try{Object.defineProperty(window,'";
-            wrapped += nm;
-            wrapped += "',{configurable:true,enumerable:true,get:function(){try{return ";
-            wrapped += nm;
-            wrapped += ";}catch(_){return undefined;}},set:function(v){try{";
-            wrapped += nm;
-            wrapped += "=v;}catch(_){}}});}catch(_){}\n";
-        }
-        wrapped.append(code.data(), code.size());
-        wrapped += "\n";
-        wrapped += "})";
-
-        b->current_iframe_win = init_roots[3];
-        b->current_iframe_el = init_roots[0];
-        b->current_iframe_id = iframe_id;
-        if (isTag(frame_roots[3], TAG_OBJ)) set_hook_pid(b, &rt, pid_active_own, frame_roots[3]);
-        Parser parser(wrapped, &rt);
-        Ast* prog = parser.parseProgram();
-        Compiler comp(rt);
-        JSProto* p = comp.compileProgram(prog, true);
-        JSClosure* outer = rt.newClosure(p);
-        frame_roots[4] = fromPtr(TAG_FUNC, outer);
-        JSVal fn_val = rt.runFunc(outer, rt.globalThisVal, nullptr, 0);
-        frame_roots[4] = fn_val;
-        if (isTag(fn_val, TAG_FUNC)) {
-            rt.call(fn_val, init_roots[3], arg_vals.data(), static_cast<u32>(arg_vals.size()));
-        }
-        if (rt.callDepth == 0) rt.drainMicrotasks();
-        set_hook_pid(b, &rt, pid_active_own, saved_outer[2]);
-        b->current_iframe_win = saved_outer[0];
-        b->current_iframe_el = saved_outer[1];
-        b->current_iframe_id = prev_iframe_id;
-        rt.gcTop = gf_outer.prev;
-        rt.errTop = ef.prev;
-        return true;
-    } else {
-        b->placing_frame = false;
-        set_hook_pid(b, rt_ptr, pid_active_own, saved_outer[2]);
-        b->current_iframe_win = saved_outer[0];
-        b->current_iframe_el = saved_outer[1];
-        b->current_iframe_id = prev_iframe_id;
-        rt_ptr->gcTop = gf_outer.prev;
-        rt_ptr->errTop = ef.prev;
-        if (out_error) describe_eval_error(*rt_ptr, base_url, *out_error);
-        return false;
-    }
+    JSRuntime& rt = *state->rt;
+    JSVal own = JS_UNDEF;
+    GcFrame gf{rt.gcTop, &own, 1};
+    rt.gcTop = &gf;
+    bool ok = false;
+    const ContextScope context(rt, document_context(b, iframe->iframe_doc.get()));
+    if (frame_own_global(b, iframe, document_url, own))
+        ok = is_module ? Impl::eval_module(state, code, base_url, nullptr, out_error, own) : Impl::eval(state, code, nullptr, out_error, base_url, own);
+    rt.gcTop = gf.prev;
+    return ok;
 }
 
 namespace {
 template <typename State, typename F> bool host_call(const std::shared_ptr<State> state, double budget_ms, bool fallback, F&& fn);
 bool fire_window_event(DomBridge& br, JSRuntime& rt, std::string_view event_type);
 } // namespace
-
 
 void JsEngine::set_frame_scroll(Node* iframe, float y) { send_iframe_window(iframe, {}, {}, {}, y); }
 
@@ -27263,7 +26563,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
         }
         if (!isTag(roots[1], TAG_OBJ)) { rt.errTop = ef.prev; rt.gcTop = gf.prev; return false; }
         if (scroll_y >= 0.0f) {
-            const JSVal own = rt.getProp(roots[1], rt.internProp("_brwsr_own"));
+            const JSVal own = rt.getProp(roots[1], hidden_prop(rt, "brwsr_own"));
             for (const char* name : {"scrollY", "pageYOffset"})
                 if (isTag(own, TAG_OBJ)) rt.setObjProp(asPtr<JSObject>(own), rt.internProp(name), fromNum(scroll_y));
         }
@@ -27609,12 +26909,12 @@ bool fire_touch_event(DomBridge& br, JSRuntime& rt, std::string_view event_type,
     const auto make = [&](const DomTouch& t) {
         JSObject* o = rt.newObject(0, br.touch_proto ? br.touch_proto : rt.objProto);
         roots[4] = fromPtr(TAG_OBJ, o);
-        rt.setObjProp(o, rt.internProp("identifier"), fromNum(static_cast<double>(t.id)));
-        rt.setObjProp(o, rt.internProp("target"), wrap_node(&br, t.target.get()));
+        rt.setObjProp(o, hidden_prop(rt, "identifier"), fromNum(static_cast<double>(t.id)));
+        rt.setObjProp(o, hidden_prop(rt, "target"), wrap_node(&br, t.target.get()));
         const std::pair<const char*, float> values[] = {{"clientX", t.client_x}, {"clientY", t.client_y}, {"pageX", t.page_x}, {"pageY", t.page_y},
                                                         {"screenX", t.client_x}, {"screenY", t.client_y}, {"radiusX", 12.0f}, {"radiusY", 12.0f},
                                                         {"rotationAngle", 0.0f}, {"force", 1.0f}};
-        for (const auto& [name, value] : values) rt.setObjProp(o, rt.internProp(name), fromNum(value));
+        for (const auto& [name, value] : values) rt.setObjProp(o, hidden_prop(rt, name), fromNum(value));
     };
     std::vector<const DomTouch*> all, same;
     for (const DomTouch& t : info.touches) {
@@ -27671,7 +26971,7 @@ void fire_visual_viewport_event(JSRuntime& rt, const char* type) {
     const JSVal fn = rt.getObjProp(o, rt.internProp("dispatchEvent"));
     if (!isTag(fn, TAG_FUNC)) return;
     JSObject* ev = new_event(*get_bridge(&rt), nullptr, type, 0);
-    fire_vv_event_safe(&rt, o, vv, fn, fromPtr(TAG_OBJ, ev), rt.internProp(std::string("on") + type));
+    fire_vv_event_safe(&rt, vv, fn, fromPtr(TAG_OBJ, ev), rt.internProp(std::string("on") + type));
 }
 
 // in_script: the events wait for the next frame
@@ -27680,18 +26980,18 @@ void sync_viewport(DomBridge& br, JSRuntime& rt, bool in_script, float offset_x,
     JSVal vv = rt.globals[rt.internGlobal("visualViewport")];
     if (!isTag(vv, TAG_OBJ)) return;
     JSObject* o = asPtr<JSObject>(vv);
-    double prev_s = toNumber(rt.getObjProp(o, rt.internProp("scale")));
-    double prev_w = toNumber(rt.getObjProp(o, rt.internProp("width")));
-    double prev_h = toNumber(rt.getObjProp(o, rt.internProp("height")));
-    double prev_px = toNumber(rt.getObjProp(o, rt.internProp("pageLeft")));
-    double prev_py = toNumber(rt.getObjProp(o, rt.internProp("pageTop")));
-    rt.setObjProp(o, rt.internProp("offsetLeft"), fromNum(offset_x));
-    rt.setObjProp(o, rt.internProp("offsetTop"), fromNum(offset_y));
-    rt.setObjProp(o, rt.internProp("pageLeft"), fromNum(page_x));
-    rt.setObjProp(o, rt.internProp("pageTop"), fromNum(page_y));
-    rt.setObjProp(o, rt.internProp("width"), fromNum(width));
-    rt.setObjProp(o, rt.internProp("height"), fromNum(height));
-    rt.setObjProp(o, rt.internProp("scale"), fromNum(scale));
+    double prev_s = toNumber(rt.getObjProp(o, hidden_prop(rt, "scale")));
+    double prev_w = toNumber(rt.getObjProp(o, hidden_prop(rt, "width")));
+    double prev_h = toNumber(rt.getObjProp(o, hidden_prop(rt, "height")));
+    double prev_px = toNumber(rt.getObjProp(o, hidden_prop(rt, "pageLeft")));
+    double prev_py = toNumber(rt.getObjProp(o, hidden_prop(rt, "pageTop")));
+    rt.setObjProp(o, hidden_prop(rt, "offsetLeft"), fromNum(offset_x));
+    rt.setObjProp(o, hidden_prop(rt, "offsetTop"), fromNum(offset_y));
+    rt.setObjProp(o, hidden_prop(rt, "pageLeft"), fromNum(page_x));
+    rt.setObjProp(o, hidden_prop(rt, "pageTop"), fromNum(page_y));
+    rt.setObjProp(o, hidden_prop(rt, "width"), fromNum(width));
+    rt.setObjProp(o, hidden_prop(rt, "height"), fromNum(height));
+    rt.setObjProp(o, hidden_prop(rt, "scale"), fromNum(scale));
     storeGlobalSlot(&rt, rt.internGlobal("scrollX"), fromNum(page_x));
     storeGlobalSlot(&rt, rt.internGlobal("scrollY"), fromNum(page_y));
     storeGlobalSlot(&rt, rt.internGlobal("pageXOffset"), fromNum(page_x));
@@ -28269,7 +27569,7 @@ bool drag_write(DomBridge& br, JSRuntime& rt, const std::vector<std::string>& da
 
 bool drag_effect(DomBridge& br, JSRuntime& rt, const std::string& effect) {
     if (!isTag(br.active_data_transfer, TAG_OBJ)) return false;
-    rt.setObjProp(asPtr<JSObject>(br.active_data_transfer), rt.internProp("_dropEffect"), fromPtr(TAG_STR, rt.newString(effect)));
+    rt.setObjProp(asPtr<JSObject>(br.active_data_transfer), hidden_prop(rt, "dropEffect"), fromPtr(TAG_STR, rt.newString(effect)));
     return true;
 }
 
@@ -28332,6 +27632,16 @@ void JsEngine::end_drag_session() {
         state->bridge.active_data_transfer = JS_NULL;
         state->bridge.drag_source = false;
     }
+}
+
+void JsEngine::page_resized(int vw, int vh) {
+    host_call(_impl->runtimes.page(), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        br.vw = vw;
+        br.vh = vh;
+        for (const char* name : {"innerWidth", "outerWidth"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(vw));
+        for (const char* name : {"innerHeight", "outerHeight"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(vh));
+        return true;
+    });
 }
 
 void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
@@ -28910,7 +28220,7 @@ void JsEngine::start_frame(Node*) {}
 void JsEngine::frame_resized(const Node&, int, int) {}
 bool JsEngine::runtimes_are_separate() { return true; }
 JsEngine::Census JsEngine::census() const { return {}; }
-void JsEngine::set_ready_state(Node*, std::string_view, std::string_view) {}
+void JsEngine::set_ready_state(Node*, std::string_view) {}
 void JsEngine::set_url_handler(UrlHandler) {}
 void JsEngine::set_history_handlers(HistoryHandlers) {}
 void JsEngine::set_scroll_handlers(ScrollHandlers) {}
@@ -28955,6 +28265,7 @@ void JsEngine::run_observers() {}
 void JsEngine::attach(Document*, const std::string&, int, int, float, bool, std::shared_ptr<FontEngine>) {}
 void JsEngine::drain_console_logs(std::vector<std::string>&) {}
 void JsEngine::sync_visual_viewport(float, float, float, float, float, float, float) {}
+void JsEngine::page_resized(int, int) {}
 bool JsEngine::eval(std::string_view, std::string*, std::string*, std::string_view) { return false; }
 bool JsEngine::eval_module(std::string_view, std::string_view, std::string*, std::string*) { return false; }
 bool JsEngine::eval_in_iframe(Node*, std::string_view, std::string_view, std::string*, bool) { return false; }

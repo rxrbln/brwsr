@@ -675,12 +675,12 @@ void test_live_collections() {
 }
 
 void test_namespace_lists() {
-    Page p("<html><body><div id=u xmlns:q='urn:q'><q:a id=a></q:a><a id=b></a></div></body></html>");
-    p.eval("var u = document.getElementById('u'), H = 'http://www.w3.org/1999/xhtml', q = u.getElementsByTagNameNS('urn:q', 'a'), h = u.getElementsByTagNameNS(H, 'a'),"
+    Page p("<html><body><div id=u><a id=b></a></div></body></html>");
+    p.eval("var u = document.getElementById('u'), x = document.createElementNS('urn:q', 'q:a'); x.id = 'a'; u.prepend(x); var H = 'http://www.w3.org/1999/xhtml', q = u.getElementsByTagNameNS('urn:q', 'a'), h = u.getElementsByTagNameNS(H, 'a'),"
            "any = document.getElementsByTagNameNS('*', 'A'), ids = () => [q, h, any].map(l => [...l].map(e => e.id).join('')).join()");
     CHECK(p.expect("[q === u.getElementsByTagNameNS('urn:q', 'a'), q !== h, q instanceof HTMLCollection, ids()].join()", "true,true,true,a,b,ab"));
     CHECK(p.expect("var c = document.createElement('a'); c.id = 'c'; u.prepend(c); ids()", "a,cb,cab"));
-    // Without its parent the element's prefix has no namespace any more
+    // An element leaves and joins the lists of its namespace
     CHECK(p.expect("var a = document.getElementById('a'); a.remove(); ids()", ",cb,cb"));
     CHECK(p.expect("u.append(a); ids()", "a,cb,cba"));
     CHECK(p.expect("u.innerHTML = ''; [ids(), q.length + h.length + any.length].join()", ",,,0"));

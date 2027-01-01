@@ -2524,7 +2524,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                _dpr, is_touch_device(), _fonts_holder);
     _js.page_step(std::exchange(_nav_kind, "navigate"));
     _parsing = true;
-    _js.eval("if (document) document.readyState = 'loading';");
+    _js.set_ready_state(nullptr, "loading");
     // The initial paint could not notify the newly attached runtime.
     _layout_notified = false;
     sync_js_visual_viewport();
@@ -2735,7 +2735,7 @@ bool Browser::load_event_delayed() const {
 // HTML 13.2.7: the document is interactive before the scripts with defer run
 void Browser::end_parsing() {
     if (!std::exchange(_parsing, false)) return;
-    _js.eval("if (document) document.readyState = 'interactive';");
+    _js.set_ready_state(nullptr, "interactive");
     _js.page_step("domInteractive");
     _js.dispatch_event(_doc->root.get(), "readystatechange");
 }
@@ -2745,7 +2745,7 @@ void Browser::finish_document_load() {
     if (!_load_event_pending || load_event_delayed()) return;
     if (fire_image_events() && (load_event_delayed() || has_pending_navigation())) return; // the pictures tell first
     _load_event_pending = false;
-    _js.eval("if (document) document.readyState = 'complete';");
+    _js.set_ready_state(nullptr, "complete");
     _js.page_step("domComplete");
     _js.dispatch_event(_doc->root.get(), "readystatechange");
     if (has_pending_navigation()) return;
@@ -5776,6 +5776,7 @@ void Browser::resize(int width, int height) {
     _dirty_chrome = true;
     _dirty_present = true;
     if (_doc) _doc->mark_dirty();
+    _js.page_resized(static_cast<int>(std::round(_layout_w)), static_cast<int>(std::round(_layout_h)));
     sync_js_visual_viewport();
     _js.dispatch_window_event("resize");
 }
@@ -7512,7 +7513,10 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
 
     const int64_t script_deadline = item.need_fetch ? deadline : mono_ms() + kPerIframeScriptBudgetMs;
     run_frame_markup(id, script_deadline, allow_remote || !item.need_fetch);
-    if (Node* shown = shown_frame(id, doc.get())) _js.set_ready_state(shown, "interactive", _iframes.at(id).url.str());
+    if (Node* shown = shown_frame(id, doc.get())) {
+        _js.set_ready_state(shown, "interactive");
+        _js.dispatch_event(doc->root.get(), "readystatechange");
+    }
     run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
     if (shown_frame(id, doc.get())) _js.dispatch_event(doc->root.get(), "DOMContentLoaded");
     run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
@@ -7526,8 +7530,10 @@ Node* Browser::shown_frame(uint32_t id, const Document* doc) const {
 }
 
 void Browser::finish_frame(const FrameHost& host) {
-    const auto state = _iframes.find(host.frame); // scripts may have changed the address
-    if (Node* n = shown_frame(host.frame, host.doc.get())) _js.set_ready_state(n, "complete", state->second.url.str());
+    if (Node* n = shown_frame(host.frame, host.doc.get())) {
+        _js.set_ready_state(n, "complete");
+        _js.dispatch_event(host.doc->root.get(), "readystatechange");
+    }
     if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_iframe_window_event(n, "load");
     if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_event(n, "load");
     // Drawn again with what the scripts did

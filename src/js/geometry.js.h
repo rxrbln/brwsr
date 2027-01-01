@@ -5,12 +5,14 @@
 
 R"JS(
   class DOMPointReadOnly {
-    constructor(x = 0, y = 0, z = 0, w = 1) { this.x = +x; this.y = +y; this.z = +z; this.w = +w; }
+    constructor(x = 0, y = 0, z = 0, w = 1) { this._x = +x; this._y = +y; this._z = +z; this._w = +w; }
     static fromPoint(o) { return new this(o?.x, o?.y, o?.z, o?.w); }
     matrixTransform(m) { return DOMMatrixReadOnly.fromMatrix(m).transformPoint(this); }
     toJSON() { return { x: this.x, y: this.y, z: this.z, w: this.w }; }
   }
   class DOMPoint extends DOMPointReadOnly {}
+  _members(DOMPointReadOnly, 'x y z w');
+  _members(DOMPoint, 'x y z w', Number);
 
   let _mxOf, _mxSet; // the 16 numbers in columns, and whether the matrix is a 2D one
   class DOMMatrixReadOnly {
@@ -170,7 +172,11 @@ R"JS(
   Object.defineProperty(DOMMatrixReadOnly.prototype, 'inverse', { value: function inverse() { return DOMMatrix.fromMatrix(this).invertSelf(); }, writable: true, configurable: true });
 
   class DOMQuad {
-    constructor(p1, p2, p3, p4) { [this.p1, this.p2, this.p3, this.p4] = [p1, p2, p3, p4].map((p) => DOMPoint.fromPoint(p)); }
+    constructor(p1, p2, p3, p4) { [this._p1, this._p2, this._p3, this._p4] = [p1, p2, p3, p4].map((p) => DOMPoint.fromPoint(p)); }
+    get p1() { return this._p1; }
+    get p2() { return this._p2; }
+    get p3() { return this._p3; }
+    get p4() { return this._p4; }
     static fromRect(r) {
       const x = +(r?.x ?? 0), y = +(r?.y ?? 0), w = +(r?.width ?? 0), h = +(r?.height ?? 0);
       return new DOMQuad({ x, y }, { x: x + w, y }, { x: x + w, y: y + h }, { x, y: y + h });

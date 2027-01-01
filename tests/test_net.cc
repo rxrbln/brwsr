@@ -2215,17 +2215,20 @@ void test_ready_states() {
         const std::string js = "Content-Type: text/javascript\r\n";
         for (const char* name : {"ext", "defer", "module", "last"})
             if (is(("/" + std::string(name) + ".js").c_str())) return http_ok("say('" + std::string(name) + "');", js);
+        if (is("/around ")) return html("<iframe src='/page'></iframe>");
         return html("<script>const say = (s) => console.log(s + ' ' + document.readyState); say('head'); Promise.resolve().then(() => say('micro'));"
                     "document.addEventListener('readystatechange', () => say('state')); document.addEventListener('DOMContentLoaded', () => say('content')); onload = () => say('load');</script>"
                     "<script defer src='/defer.js'></script><script type=module src='/module.js'></script><script src='/ext.js'></script><p>x</p><script>say('body')</script><script src='/last.js'></script>");
     });
-    Browser b(800, 600, true);
-    if (!b.js_engine().available()) return;
-    CHECK(b.navigate(srv.url("/page")));
-    const std::string got = console_until(b, "\nload complete\n");
-    CHECK(got.find("head loading\nmicro loading\next loading\nbody loading\nlast loading\nstate interactive\ndefer interactive\nmodule interactive\ncontent interactive\n") != std::string::npos);
-    CHECK(got.find("\nstate complete\nload complete\n") != std::string::npos);
-    if (got.find("head loading\n") == std::string::npos) std::fprintf(stderr, "%s\n", got.c_str());
+    for (const char* path : {"/page", "/around"}) {
+        Browser b(800, 600, true);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url(path)));
+        const std::string got = console_until(b, "\nload complete\n");
+        CHECK(got.find("head loading\nmicro loading\next loading\nbody loading\nlast loading\nstate interactive\ndefer interactive\nmodule interactive\ncontent interactive\n") != std::string::npos);
+        CHECK(got.find("\nstate complete\nload complete\n") != std::string::npos);
+        if (got.find("head loading\n") == std::string::npos) std::fprintf(stderr, "%s\n", got.c_str());
+    }
 }
 
 // By HTML an image delays the load event of its document, also one of a script; timers run on meanwhile.

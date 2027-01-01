@@ -355,6 +355,7 @@ public:
     void frame_loaded(Node* iframe, std::string_view url, int viewport_w, int viewport_h);
     void start_frame(Node* iframe); // its runtime, if what is parsed so far has scripts
     void frame_resized(const Node& iframe, int viewport_w, int viewport_h); // its scripts hear of it with the next tick
+    void page_resized(int viewport_w, int viewport_h); // before the resize event
     // For tests, slow: nothing that a runtime can reach belongs to another one
     bool runtimes_are_separate();
     // For tests: what is alive in the runtimes of the page and its frames
@@ -363,7 +364,7 @@ public:
         bool operator==(const Census&) const = default;
     };
     Census census() const;
-    void set_ready_state(Node* iframe, std::string_view state, std::string_view url);
+    void set_ready_state(Node* iframe, std::string_view state); // iframe is null for the page
     bool eval_in_iframe(Node* iframe, std::string_view code, std::string_view base_url,
                         std::string* out_error = nullptr, bool is_module = false);
     // The URLs are those of a hashchange; new_url becomes the location of the frame's window

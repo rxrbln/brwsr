@@ -1161,6 +1161,49 @@ void test_frame_globals() {
     CHECK(p.expect(p.eval("early.filter(n => !(n in w)).join()"), ""));
 }
 
+// HTML 7.2: the scripts of a frame have a global object of their own, also in the runtime of the page
+void test_frame_scope() {
+    const std::string first = R"HTML(<p id=named></p><script>
+        const a = 1, b = 2; let c = 3, {d, e: [e]} = {d: 4, e: [5]}; class K {} var v = 6; function f() { return [a, b, c, d, e, v, typeof K].join(''); }
+        implied = 7; Array.kept = 1; globalThis.g = 8; this.h = 9; var name2 = typeof pageConst + typeof pageVar;
+        onmessage = ev => top.got.push('bare ' + ev.data + ' ' + (ev.source === top)); onload = () => top.got.push('loaded ' + document.URL);
+        var seen = []; setTimeout("seen.push('text ' + v + typeof pageVar); var made = 1"); setTimeout(() => seen.push('call ' + v + (self === window) + (this === window)));
+    </script>)HTML";
+    const std::string second = R"HTML(<script>c++; v++; const say = () => [f(), c, v, implied, g, h, window.g, window.a, window.v, 'K' in window, named.id, frames === window, parent === top].join();
+        const evals = () => [eval('typeof pageVar + v'), (0, eval)('typeof pageVar + v'), new Function('return typeof pageVar + v')(), Function('return this === window')(), (function() { return this === window; })()].join();
+        const strict = (function() { 'use strict'; return this === undefined; })();
+        document.title = [say(), evals(), strict, name2].join('|');</script><button id=go onclick="v += 10; clicked = typeof pageVar + (this === go) + (self === window)"></button>)HTML";
+    Framed p("<script>var got = [], pageVar = 1, v = 100, c = 200; const pageConst = 1, a = 300; function f() { return 'page'; } onmessage = e => got.push('page ' + e.data);</script>" +
+             Framed::box("x", "", first + second) + Framed::box("y", "", "<script>const a = 'y'; var v = a; document.title = [a, v, typeof b, typeof f].join()</script>"));
+    p.settle();
+    CHECK(p.expect(p.eval("var w = x.contentWindow; x.contentDocument.title"),
+                   "124457function,4,7,7,8,9,8,,7,false,named,true,true|undefined7,undefined7,undefined7,true,true|true|undefinedundefined"));
+    CHECK(p.expect(p.eval("y.contentDocument.title"), "y,y,undefined,undefined"));
+    CHECK(p.expect(p.eval("[a, v, c, f(), typeof implied, typeof b, 'g' in window, w.v, w.f(), w.a, w.seen.join()].join('|')"), "300|100|200|page|undefined|undefined|false|7|124457function||text 7undefined,call 7truetrue"));
+    // A bare handler is that of the frame
+    p.eval("w.postMessage('one', '*'); postMessage('two', '*'); 0");
+    p.settle();
+    CHECK(p.expect(p.eval("got.sort().join()"), "bare one true,loaded about:srcdoc,page two"));
+    CHECK(p.expect(p.eval("[typeof w.onmessage, w.onmessage === onmessage, w.onclick, 'onclick' in w, Object.keys(w).includes('onclick')].join()"), "function,false,,true,false"));
+    // Handlers in attributes, text for the frame from the page, and names that come later
+    CHECK(p.expect(p.eval("w.go.click(); w.go.click(); [w.v, v, w.clicked, typeof clicked].join()"), "27,100,undefinedtruetrue,undefined"));
+    CHECK(p.expect(p.eval("[w.eval('a + v'), w.eval('var late = a; typeof pageVar'), w.late, typeof late, w.made, w.Function === Function, w.eval(5)].join()"), "28,undefined,1,undefined,1,true,5"));
+    CHECK(p.expect(p.in_frame("x", "pageVar2 = 1; return [late, typeof pageVar2, typeof top.pageVar2, delete window.late, typeof late].join()"), "1,number,undefined,true,undefined"));
+    // An error names what is missing, and a second declaration is one
+    CHECK(p.expect(p.in_frame("x", "try { return pageVar; } catch (e) { return e; }"), "ReferenceError: pageVar is not defined"));
+    std::string err;
+    CHECK(!p.browser.js_engine().eval_in_iframe(p.browser.document()->get_element_by_id("x"), "const a = 5; window.ran = 1", "", &err) && err.find("already been declared") != std::string::npos);
+    CHECK(p.expect(p.eval("[w.ran, w.eval('a')].join()"), ",1"));
+    // Functions of the browser work for the document of their caller
+    CHECK(p.expect(p.in_frame("x", "return [new Image().ownerDocument === document, new Text('t').ownerDocument === document, new URL('q', document.baseURI).href, document.defaultView === window].join()"), "true,true,http://127.0.0.1:1/q,true"));
+    CHECK(p.expect(p.in_frame("x", "class El extends HTMLElement {} customElements.define('x-el', El); return [new El().ownerDocument === document, top.customElements.get('x-el'), customElements.get('x-el') === El].join()"), "true,,true"));
+    // What the page changes in its window does not reach the frame, nor the other way round
+    p.eval("window.setTimeout = window.getComputedStyle = window.innerWidth = () => 'page'; 0");
+    p.in_frame("x", "window.requestAnimationFrame = window.fetch = () => 'frame'");
+    CHECK(p.expect(p.in_frame("x", "return [typeof setTimeout(() => {}), getComputedStyle(document.body).display, typeof innerWidth, requestAnimationFrame(), fetch()].join()"), "number,block,number,frame,frame"));
+    CHECK(p.expect(p.eval("[setTimeout(), typeof requestAnimationFrame(() => {})].join()"), "page,number"));
+}
+
 void test_frame_messages() {
     Framed p("<script>var got = []; addEventListener('message', e => { got.push(e); });</script>" +
              Framed::box("x", "sandbox=allow-scripts", R"HTML(<script>
@@ -1363,22 +1406,22 @@ bool collected(Framed& p) {
 }
 
 // What a page keeps of a frame that it removed goes on, and a frame in the page needs nobody who refers to it
-void test_kept_parts_of_frames() {
+void test_kept_parts_of_frames() { // whose `parent` is null then
     struct Case { const char *name, *script, *after, *want; };
     const Case cases[] = {
-        {"function", "var n = 0; parent.keep = () => ++n + document.getElementById('p').textContent + window.mine;", "log.push(keep(), keep())", "1text7,2text7"},
-        {"timer", "setInterval(() => { parent.ticks++; parent.seen = document.getElementById('p').textContent + window.mine; }, 1);", "ticks = 0; seen = ''; setTimeout(() => log.push(ticks > 0, seen), 20)", "false,"}, // ends with the document
-        {"promise", "new Promise(r => parent.keep = r).then(v => parent.log.push(v + document.getElementById('p').textContent + window.mine));", "keep('kept ')", "kept text7"},
-        {"async function", "(async () => { const p = document.getElementById('p'); await new Promise(r => parent.keep = r); parent.log.push(p.ownerDocument === document, p.textContent); })();", "keep()", "true,text"},
-        {"fetch", "parent.start = () => fetch('data:text/plain,body').then(r => r.text()).then(t => parent.log.push(t + document.getElementById('p').textContent + window.mine), e => parent.log.push('failed'));", "", "bodytext7"},
-        {"observer", "new MutationObserver(() => parent.log.push(document.getElementById('p').textContent + window.mine)).observe(parent.document.body, { childList: true });", "document.body.append('new')", "text7"},
-        {"listener", "parent.document.addEventListener('ping', () => parent.log.push(document.getElementById('p').textContent + window.mine));", "document.dispatchEvent(new Event('ping'))", "text7"},
-        {"port", "const c = new MessageChannel(); parent.keep = c.port2; c.port1.onmessage = e => c.port1.postMessage(e.data + document.getElementById('p').textContent + window.mine);", "keep.onmessage = e => log.push(e.data); keep.postMessage('got ')", "got text7"},
-        {"document", "document.mine = 5; parent.keep = document;", "log.push(keep.mine, keep.getElementById('p').textContent, keep.defaultView.mine)", "5,text,7"},
-        {"node", "parent.keep = document.getElementById('p');", "log.push(keep.textContent, keep.ownerDocument.body.contains(keep), keep.nextSibling === null)", "text,true,false"},
+        {"function", "var n = 0; P.keep = () => ++n + document.getElementById('p').textContent + window.mine;", "log.push(keep(), keep())", "1text7,2text7"},
+        {"timer", "setInterval(() => { P.ticks++; P.seen = document.getElementById('p').textContent + window.mine; }, 1);", "ticks = 0; seen = ''; setTimeout(() => log.push(ticks > 0, seen), 20)", "false,"}, // ends with the document
+        {"promise", "new Promise(r => P.keep = r).then(v => P.log.push(v + document.getElementById('p').textContent + window.mine));", "keep('kept ')", "kept text7"},
+        {"async function", "(async () => { const p = document.getElementById('p'); await new Promise(r => P.keep = r); P.log.push(p.ownerDocument === document, p.textContent); })();", "keep()", "true,text"},
+        {"fetch", "P.start = () => fetch('data:text/plain,body').then(r => r.text()).then(t => P.log.push(t + document.getElementById('p').textContent + window.mine), e => P.log.push('failed'));", "", "bodytext7"},
+        {"observer", "new MutationObserver(() => P.log.push(document.getElementById('p').textContent + window.mine)).observe(P.document.body, { childList: true });", "document.body.append('new')", "text7"},
+        {"listener", "P.document.addEventListener('ping', () => P.log.push(document.getElementById('p').textContent + window.mine));", "document.dispatchEvent(new Event('ping'))", "text7"},
+        {"port", "const c = new MessageChannel(); P.keep = c.port2; c.port1.onmessage = e => c.port1.postMessage(e.data + document.getElementById('p').textContent + window.mine);", "keep.onmessage = e => log.push(e.data); keep.postMessage('got ')", "got text7"},
+        {"document", "document.mine = 5; P.keep = document;", "log.push(keep.mine, keep.getElementById('p').textContent, keep.defaultView.mine)", "5,text,7"},
+        {"node", "P.keep = document.getElementById('p');", "log.push(keep.textContent, keep.ownerDocument.body.contains(keep), keep.nextSibling === null)", "text,true,false"},
     };
     for (const Case& c : cases) {
-        Framed p("<script>var log = [], keep, start, ticks = 0, seen = '';</script>" + Framed::box("f", "", "<p id=p>text</p><script>window.mine = 7; " + std::string(c.script) + "</script>"));
+        Framed p("<script>var log = [], keep, start, ticks = 0, seen = '';</script>" + Framed::box("f", "", "<p id=p>text</p><script>window.mine = 7; const P = parent; " + std::string(c.script) + "</script>"));
         p.eval("if (start) start(); start = null; document.getElementById('f').remove(); 0");
         CHECK(collected(p));
         p.settle();
@@ -1702,6 +1745,7 @@ void run_frame_tests() {
     test_frame_window_proxy();
     test_frame_names();
     test_frame_globals();
+    test_frame_scope();
     test_frame_windows();
     test_ancestor_origins();
     test_nested_frames();

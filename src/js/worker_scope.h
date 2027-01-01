@@ -24,7 +24,7 @@
                 roots[2] = fromPtr(TAG_STR, rt.newString(url));
                 roots[3] = rt.call(roots[1], roots[0], &roots[2], 1);
                 if (isTag(roots[3], TAG_OBJ)) {
-                    JSVal u8 = rt.getProp(roots[3], rt.internProp("_u8"));
+                    JSVal u8 = rt.getProp(roots[3], hidden_prop(rt, "u8"));
                     std::vector<uint8_t> bytes;
                     if (extract_bytes_val(&rt, u8, bytes)) {
                         out_data.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());

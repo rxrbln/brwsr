@@ -49,7 +49,7 @@ bool window_open(const EngineState& e, uint32_t window) {
 JSVal own_frame_job(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     DomBridge* b = get_bridge(r);
     if (!b || !b->engine || argc < 3) return argc > 1 ? a[1] : JS_UNDEF;
-    const JSVal number = isTag(a[1], TAG_OBJ) ? r->getObjProp(asPtr<JSObject>(a[1]), r->internProp("_id")) : a[1];
+    const JSVal number = isTag(a[1], TAG_OBJ) ? r->getObjProp(asPtr<JSObject>(a[1]), hidden_prop(*r, "id")) : a[1];
     const double value = isNum(number) ? toNumber(number) : 0.0;
     if (!(value >= 1.0)) return a[1];
     const uint32_t id = static_cast<uint32_t>(value);

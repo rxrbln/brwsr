@@ -115,8 +115,8 @@ R"JS(
   _H.__brwsr_frame_resized = function(w, h) {
     G.innerWidth = G.outerWidth = w;
     G.innerHeight = G.outerHeight = h;
-    G.visualViewport.width = w;
-    G.visualViewport.height = h;
+    G.visualViewport._width = w;
+    G.visualViewport._height = h;
     _fireWindow(_own('Event', 'resize'));
   };
 

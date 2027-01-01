@@ -1225,12 +1225,17 @@ void test_element_namespaces() {
 
 // HTML 8.1.8.1: a handler sees the members of its element, its form and its document before the globals
 void test_handler_scope() {
-    Page p("<!doctype html><html><head><title>t</title></head><body><script>var got = [], value = 'global', own = 5, set = '';</script>"
+    Page p("<!doctype html><html><head><title>t</title></head><body onerror=\"got.push(typeof title, event === 'one', error, arguments.length); return true\">"
            "<form id=f action=/to name=fo><input id=i name=in value=v title=mine onclick=\"got.push(value, title, action, in2.id, URL === document.URL, own, this === i, event.type); value = 'new'; set = 'global'\"><input id=in2></form>"
            "<img id=m src=/p.png onerror=\"got.push(src, typeof action)\"><p id=p onclick=\"got.push(typeof value, typeof eval)\"></p></body></html>");
+    p.eval("var got = [], value = 'global', own = 5, set = '';");
     CHECK(p.expect("i.click(); [got.splice(0).join(), i.value, value, set, 'set' in i].join(' ')",
                    "v,mine,https://example.com/to,in2,true,5,true,click new global global false"));
     CHECK(p.expect("m.dispatchEvent(new Event('error')); p.click(); got.splice(0).join()", "https://example.com/p.png,undefined,string,function"));
+    // The window and <body> share some
+    CHECK(p.expect("const f1 = () => {}; document.body.onload = f1; window.onresize = f1; [window.onerror === document.body.onerror, window.onerror('one', 2, 3, 4, 5), got.splice(0).join(), window.onload === f1, document.body.onresize === f1, document.body.onclick, typeof onafterprint].join()",
+                   "true,true,undefined,true,5,5,true,true,,object"));
+    CHECK(p.expect("window.onerror = null; [document.body.onerror, document.body.hasAttribute('onerror')].join()", ",true"));
     // The same source in another element has other names
     CHECK(p.expect("const q = document.createElement('p'); q.setAttribute('onclick', i.getAttribute('onclick')); document.body.append(q); let e1 = 0; window.onerror = (m) => { e1 = m; return true; }; window.action = 'w'; q.click(); got.splice(0).slice(0, 3).join() + ' ' + value", "global,,w new"));
 }
@@ -1244,6 +1249,7 @@ void test_media_query_lists() {
     CHECK(run("String(m.matches)") == "false");
     b.resize(800, 400);
     b.resize(900, 400);
+    CHECK(run("[innerWidth, outerWidth].join()") == "900,900");
     const std::string got = run("m.matches + ' ' + got.join()");
     if (got != "true on true,(min-width: 700px),change,true,true") std::fprintf(stderr, "  got:  %s\n", got.c_str());
     CHECK(got == "true on true,(min-width: 700px),change,true,true");

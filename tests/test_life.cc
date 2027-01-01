@@ -937,7 +937,7 @@ void test_errors_in_host_calls() {
         {"Object.defineProperty(window, 'onpointermove', {get() { ++n; throw 1; }})", "true"},
         {"Object.defineProperty(document, 'onmousemove', {get() { ++n; throw 2; }})", "true"},
         {"Object.defineProperty(Event.prototype, 'view', {set() { ++n; throw 3; }}); onmousemove = onkeydown = function() {}", "false"}, // not asked
-        {"Object.defineProperty(visualViewport, 'scale', {get() { ++n; throw 4; }})", "true"},
+        {"Object.defineProperty(visualViewport, 'scale', {get() { ++n; throw 4; }})", "false"},
         {"onmousemove = function() { ++n; throw 5; }", "true"},
     };
     for (const auto& c : cases) {
