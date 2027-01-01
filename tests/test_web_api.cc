@@ -698,6 +698,16 @@ void test_module_names() {
     CHECK(p.expect("seen + lib", "undefined,undefined,undefined,undefined,undefinedumd"));
 }
 
+// Two changed elements with slots below an element that changed as well
+void test_restyle_inside_changed_host() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body><div id=h><i>x</i><b slot=n>y</b></div><script>var s = h.attachShadow({mode: 'open'}); s.innerHTML = '<div><p><slot></slot></p><p><slot name=n></slot></p></div>';"
+                      "var [p, q] = s.querySelectorAll('p'), c = (e) => getComputedStyle(e).color; c(p); h.style.color = 'red'; p.style.color = 'lime'; q.style.color = 'blue';"
+                      "var R = [c(h), c(p), c(q), c(h.firstChild), c(h.lastChild), c(p.parentNode)].join(' ');</script></body>", brwsr::Url::parse("https://example.com/")));
+    std::string res;
+    CHECK(b.js_engine().eval("R", &res) && res == "rgb(255, 0, 0) rgb(0, 255, 0) rgb(0, 0, 255) rgb(0, 255, 0) rgb(0, 0, 255) rgb(255, 0, 0)");
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -727,4 +737,5 @@ void run_web_api_tests() {
     test_xml_http_request();
     test_event_handler_scopes();
     test_module_names();
+    test_restyle_inside_changed_host();
 }

@@ -1347,14 +1347,24 @@ void Document::note_dirty_subtree(Node* n) {
 
 std::vector<Node*> Document::dirty_subtrees() const {
     std::vector<Node*> out;
-    std::unordered_set<const Node*> clean; // and all around them
+    std::unordered_map<const Node*, bool> inside; // whether a node is in one of the subtrees
+    std::vector<const Node*> way;
     for (const NodeRef& ref : _dirty_subtrees) {
         Node* const n = ref.get();
         if (!n || n->owner_doc != this || !n->connected || !n->dirty_style_subtree) continue;
-        const Node* p = n->parent ? n->parent : n->shadow_host;
-        while (p && !(p->dirty_style_subtree && p->dirty_style_listed))
-            p = !clean.insert(p).second ? nullptr : p->parent ? p->parent : p->shadow_host;
-        if (!p) out.push_back(n);
+        bool found = false;
+        way.clear();
+        for (const Node* p = n->parent ? n->parent : n->shadow_host; p; p = p->parent ? p->parent : p->shadow_host) {
+            if (const auto it = inside.find(p); it != inside.end()) found = it->second;
+            else if (p->dirty_style_subtree && p->dirty_style_listed) found = true;
+            else {
+                way.push_back(p);
+                continue;
+            }
+            break;
+        }
+        for (const Node* p : way) inside.emplace(p, found);
+        if (!found) out.push_back(n);
     }
     return out;
 }
