@@ -171,8 +171,10 @@ def worse(old, new):
     if old["rc"] == 0 and new["rc"] != 0:
         out.append("timeout" if new["timeout"] else f"ends with {new['signal'] or new['rc']}")
     kind = re.compile(r"\b\w*Error: [^\n]{0,80}")
-    known = {k for ln in old["js_errors"] for k in kind.findall(ln)}
-    for k in dict.fromkeys(k for ln in new["js_errors"] for k in kind.findall(ln)):
+    # A line and column move with each edition of a page
+    kinds = lambda r: dict.fromkeys(re.sub(r":\d+:\d+|\s+\|.*", "", k) for ln in r["js_errors"] for k in kind.findall(ln))
+    known = kinds(old)
+    for k in kinds(new):
         if k not in known:
             out.append("new " + k)
     if new["rc"] == 0:
