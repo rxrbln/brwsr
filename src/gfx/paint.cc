@@ -1086,6 +1086,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         box.node->media_image && box.node->media_image->has_content()) {
         draw_img = box.node->media_image;
     }
+    if (const FillStyleRef* fill = box.node && box.node->shows_image && !box.generated && st.visible ? st.content_gradient() : nullptr)
+        paint_fill_layers(out, FillArea(box), *fill, {}, op);
     if (st.visible && draw_img && draw_img->has_content()) {
         if (box.node && box.node->tag == "canvas" && draw_img == box.node->media_image) draw_img->published = true;
         DrawCmd cmd;

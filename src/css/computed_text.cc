@@ -82,7 +82,7 @@ std::string list(const std::vector<T>& items, std::string_view separator, F text
     return out;
 }
 
-std::string gradient(const CssGradient& g, float font) {
+std::string gradient_of(const CssGradient& g, float font) {
     using Type = CssGradient::Type;
     std::string out = g.repeating ? "repeating-" : "", line;
     auto word = [&](const std::string& s) { line += (line.empty() ? "" : " ") + s; };
@@ -111,7 +111,7 @@ std::string gradient(const CssGradient& g, float font) {
 }
 
 std::string image(const FillImage& i, float font, const std::function<std::string(std::string_view)>& absolute) {
-    if (i.gradient.type != CssGradient::Type::None) return gradient(i.gradient, font);
+    if (i.gradient.type != CssGradient::Type::None) return gradient_of(i.gradient, font);
     if (!i.element.empty()) return "url(" + quoted("#" + i.element) + ")";
     return i.url.empty() ? "none" : "url(" + quoted(absolute(i.url)) + ")";
 }
@@ -463,10 +463,13 @@ static std::string with_absolute_urls(const std::string& text, const std::functi
     return out + text.substr(from);
 }
 
+std::string gradient_text(const CssGradient& g, float font) { return gradient_of(g, font); }
+
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
     const float font = st.font_size;
     if (prop == "list-style-image") {
-        out = st.list_image ? "url(" + quoted(absolute(*st.list_image)) + ")" : "none";
+        const auto& own = st.list_image;
+        out = !own ? "none" : own->fill ? gradient_of(own->fill->images[0].gradient, font) : "url(" + quoted(absolute(own->url)) + ")";
         return true;
     }
     if (const bool fill = prop == "fill"; fill || is_svg_property(prop)) {

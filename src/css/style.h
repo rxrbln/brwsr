@@ -730,7 +730,16 @@ struct ComputedStyle {
     std::shared_ptr<const std::vector<std::string>> container_names;
     ListStyle list_style = ListStyle::Disc; // list-style-type
     bool list_style_inside = false;
-    std::shared_ptr<const std::string> list_string, list_image; // a string as type (list_style is Decimal then); the address of the image
+    struct ContentPart {
+        std::string text, url;
+        bool list_item = false, nested = false; // counter(list-item) or counters(list-item, text) in `number`, known to the layout
+        ListStyle number = ListStyle::Decimal;
+        FillStyleRef fill = {}; // a gradient in place of the picture at `url`
+        bool picture() const { return !url.empty() || fill; }
+        bool operator==(const ContentPart&) const = default;
+    };
+    std::shared_ptr<const std::string> list_string; // a string as type, list_style is Decimal then
+    std::shared_ptr<const ContentPart> list_image;
     bool appearance_none = false;
     int       z_index = 0;
     bool      z_index_auto = true;
@@ -739,15 +748,11 @@ struct ComputedStyle {
     bool      ratio_of_border_box() const { return box_sizing == BoxSizing::BorderBox && !aspect_ratio_auto; }
     bool      has_content = false;
     std::string content; // its text
-    struct ContentPart {
-        std::string text, url;
-        bool list_item = false, nested = false; // counter(list-item) or counters(list-item, text) in `number`, known to the layout
-        ListStyle number = ListStyle::Decimal;
-        bool operator==(const ContentPart&) const = default;
-    };
     std::shared_ptr<const std::vector<ContentPart>> content_parts; // if there are pictures or numbers of list items in it
     std::shared_ptr<const std::string> written_content; // if it is more than one string
     std::shared_ptr<const std::string> counted_content; // the same with the quotes, if it depends on what is before the element
+    // A gradient in place of the element
+    const FillStyleRef* content_gradient() const { return content_parts && content_parts->size() == 1 && content_parts->front().fill ? &content_parts->front().fill : nullptr; }
     const std::string* content_image() const { return content_parts && content_parts->size() == 1 && !content_parts->front().list_item ? &content_parts->front().url : nullptr; }
 
     Length width = Length::auto_len();
@@ -995,7 +1000,7 @@ struct SvgFont {
 
 // The content is the icon that stands for a missing picture, and perhaps its text
 bool shows_missing_icon(const ComputedStyle& st);
-std::string content_text(std::string_view written, const Node* node); // the computed value of content
+std::string content_text(const ComputedStyle& st, const Node* node); // the computed value of content
 // All inherited properties but the custom ones
 void inherit_style(ComputedStyle& st, const ComputedStyle& from);
 ComputedStyle style_without_rules(const ComputedStyle& parent);
@@ -1003,6 +1008,7 @@ ComputedStyle style_without_rules(const ComputedStyle& parent);
 std::string computed_length_text(const Length& l, float font, float root, float vw, float vh);
 // grid-template-rows or -columns; `sizes`: what the box has of them
 std::string grid_tracks_text(const ComputedStyle& st, bool rows, const std::vector<float>* sizes);
+std::string gradient_text(const CssGradient& g, float font);
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box,
                            const std::function<std::string(std::string_view)>& absolute, std::string& out);
 void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env);

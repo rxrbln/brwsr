@@ -80,10 +80,11 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `getClientRects()` of an inline element gives one rectangle for each line as long as its parts touch, Chromium one for each run of text, also for plain text from left to right.
 - [ ] Absolutely placed boxes in a grid use the whole padding box, `grid-column` and `grid-row` have no effect on them.
 - [ ] Collapsed borders of a table: neighbours overlap by the narrower border, Chromium gives each cell half of the wider one. Backgrounds of `<col>` are not painted.
-- [ ] `background-attachment: fixed` is painted like `scroll`.
+- [ ] `background-attachment: fixed` is painted like `scroll`. A moving layer can already be fixed and have a clip that scrolls, the painter has to make such layers.
 - [ ] Scroll bars take no width, so `scrollbar-gutter` has no effect. Frames do not scroll sideways.
 - [ ] Anchor positioning: no `@position-try`, no `position-visibility`, no implicit anchor of popovers, no `anchor-size()` in minimum and maximum sizes.
-- [ ] Gradients do not work in `list-style-image` and `content`.
+- [ ] [checked] `height: 100%` of an inline-block in a stretched flex or grid item is 0 if the item is as high as the row without stretching.
+- [ ] `getComputedStyle(e, "::before")` gives `auto` and percentages for `width` and `height`, not the used sizes.
 - [ ] `clip-path`: an animated `path()` jumps, boxes such as `padding-box` are ignored, `min()` and `max()` do not work inside `rect()` and `xywh()`.
 - [ ] Counters have no styles `armenian`, `hebrew` and `cjk-decimal`; `counter-reset` and `counter-increment` of `list-item` by a page are ignored.
 - [ ] `attr()` in a custom property is read at the element that uses the variable; Chromium reads it where the variable is set.

@@ -1066,6 +1066,13 @@ struct CounterSave {
     std::string name;
 };
 
+struct ValueContext {
+    Color color;
+    float font, root_font, vw, vh;
+};
+
+bool parse_fill_image(std::string_view v, const ValueContext& cx, FillImage& out);
+
 struct CounterEnv {
     std::unordered_map<std::string, std::vector<int>> values; // of the scopes around, the innermost is the last
     int quotes = 0; // open ones
@@ -1182,25 +1189,40 @@ void set_list_type(ComputedStyle& st, std::string_view val) {
 }
 
 // Gradients are not supported, they count as an image that is not there
-bool set_list_image(ComputedStyle& st, std::string_view val) {
+bool is_gradient(std::string_view val) {
     const std::string_view name = val.substr(0, val.find('('));
-    if (name.size() == val.size()) return false;
-    const bool gradient = name.size() > 8 && ascii_ieq(name.substr(name.size() - 8), "gradient");
-    st.list_image = gradient ? nullptr : std::make_shared<const std::string>(extract_css_url(val));
+    return name.size() < val.size() && name.size() > 8 && ascii_ieq(name.substr(name.size() - 8), "gradient");
+}
+
+// A gradient that fills the content of a box
+FillStyleRef content_gradient(std::string_view val, const ValueContext& cx) {
+    FillStyle fill;
+    if (!parse_fill_image(val, cx, fill.images.emplace_back())) return {};
+    fill.origins = fill.clips = {FillBox::Content};
+    return {std::make_shared<const FillStyle>(std::move(fill))};
+}
+
+bool set_list_image(ComputedStyle& st, std::string_view val, const ValueContext& cx) {
+    if (val.find('(') == std::string_view::npos) return false;
+    ComputedStyle::ContentPart image;
+    if (is_gradient(val)) image.fill = content_gradient(val, cx);
+    else image.url = extract_css_url(val);
+    st.list_image = std::make_shared<const ComputedStyle::ContentPart>(std::move(image));
     return true;
 }
 
 // `none` stands for the image, and for the type unless there is another one
-void apply_list_style(ComputedStyle& st, std::string_view val) {
+void apply_list_style(ComputedStyle& st, std::string_view val, const ValueContext& cx) {
     bool none = false, type = false;
     st.list_style = ListStyle::Disc;
-    st.list_string = st.list_image = nullptr;
+    st.list_string = nullptr;
+    st.list_image = nullptr;
     st.list_style_inside = false;
     for (const std::string_view t : split_css_tokens(val)) {
         if (ascii_ieq(t, "none")) none = true;
         else if (ascii_ieq(t, "inside")) st.list_style_inside = true;
         else if (ascii_ieq(t, "outside")) st.list_style_inside = false;
-        else if (set_list_image(st, t)) continue;
+        else if (set_list_image(st, t, cx)) continue;
         else { set_list_type(st, t); type = true; }
     }
     if (none && !type) st.list_style = ListStyle::None;
@@ -1215,7 +1237,7 @@ std::string attr_text(std::string_view v, size_t len, const Node* node) {
     return other.size() > 1 && (other[0] == '"' || other[0] == '\'') ? unescape_css_string(other.substr(1, other.size() - 2)) : std::string();
 }
 
-void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, ComputedStyle& st) {
+void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, ComputedStyle& st, const ValueContext& cx) {
     std::string_view v = trim_view(raw);
     if (v.empty() || ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
         st.has_content = false;
@@ -1319,6 +1341,12 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
             parts.push_back({{}, extract_css_url(v.substr(i, len))});
             i += len;
             any = true;
+        } else if (is_gradient(v.substr(i))) {
+            const size_t end = function_length(v.substr(i));
+            end_text();
+            parts.emplace_back().fill = content_gradient(v.substr(i, end), cx);
+            i += end;
+            any = true;
         } else {
             // Skip unrecognized token (e.g. / "alt text")
             if (v[i] == '/') break;
@@ -1330,7 +1358,7 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
         const size_t end = v[0] == '"' || v[0] == '\'' ? v.find(v[0], 1) : 0; // most are one short string
         st.written_content = end + 1 == v.size() ? nullptr : std::make_shared<const std::string>(v);
         st.content_parts.reset();
-        if (numbered || std::any_of(parts.begin(), parts.end(), [](const auto& p) { return !p.url.empty(); })) {
+        if (numbered || std::any_of(parts.begin(), parts.end(), [](const auto& p) { return p.picture(); })) {
             end_text();
             st.content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(std::move(parts));
         }
@@ -2285,11 +2313,6 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
 }
 
 // What lengths and colours in a value refer to
-struct ValueContext {
-    Color color;
-    float font, root_font, vw, vh;
-};
-
 bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueContext& cx, Length& x, Length& y, int axis = 0);
 bool parse_css_angle(std::string_view s, float& radians) {
     float deg = 0.0f;
@@ -3582,8 +3605,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.pointer_events_none = false;
         break;
     }
-    case PropId::ListStyle: apply_list_style(st, val); break;
-    case PropId::ListStyleImage: if (!set_list_image(st, val)) st.list_image = nullptr; break;
+    case PropId::ListStyle: apply_list_style(st, val, {st.color, fp, root_font, vw, vh}); break;
+    case PropId::ListStyleImage: if (!set_list_image(st, val, {st.color, fp, root_font, vw, vh})) st.list_image = nullptr; break;
     case PropId::ListStylePosition: st.list_style_inside = ascii_ieq(val, "inside"); break;
     case PropId::Appearance: st.appearance_none = ascii_ieq(val, "none"); break;
     case PropId::ListStyleType: set_list_type(st, val); break;
@@ -3992,7 +4015,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.written_content.reset();
         } else if (!out_content_expr) {
             CounterEnv empty_env;
-            eval_content_value(v, empty_env, nullptr, st);
+            eval_content_value(v, empty_env, nullptr, st, {st.color, fp, root_font, vw, vh});
         }
         break;
     }
@@ -5798,9 +5821,9 @@ struct StyleWalker {
     ExpansionBudget budget;
     const StyleObserver* before_replace = nullptr;
     // Content with counters or quotes. A restyle of a part of the page does not know them, but what has the same text as before is the same
-    void set_content(std::string_view raw, const Node* node, ComputedStyle& st, std::shared_ptr<ComputedStyle> ComputedStyle::*pseudo) {
+    void set_content(std::string_view raw, const Node* node, ComputedStyle& st, float root_font, std::shared_ptr<ComputedStyle> ComputedStyle::*pseudo) {
         const bool asked = std::exchange(counters.asked, false);
-        eval_content_value(raw, counters, node, st);
+        eval_content_value(raw, counters, node, st, {st.color, st.font_size, root_font, env.vw, env.vh});
         if (std::exchange(counters.asked, asked) && !sprites) {
             std::string text(raw);
             if (text.find("quote") != std::string::npos) {
@@ -6667,7 +6690,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty() || !st.counter_set.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
-                set_content(content_expr, node, st, nullptr);
+                set_content(content_expr, node, st, root_font, nullptr);
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
             if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
             node->shows_alt = show_missing_picture(*node, st, parent);
@@ -6735,7 +6758,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (ps->display == Display::Inline && node->tag == "input" && ascii_ieq(node->attr("type"), "range")) ps->display = Display::InlineBlock; // beside the track
                 if (pe == PseudoElement::FileButton) ps->native_frame = system_frame(*ps, pdecls, true);
                 if (pe == PseudoElement::Marker) {
-                    set_content(pcontent_expr, node, *ps, &ComputedStyle::marker_style);
+                    set_content(pcontent_expr, node, *ps, root_font, &ComputedStyle::marker_style);
                     ps->display = ascii_ieq(trim_view(pcontent_expr), "none") ? Display::None : Display::Inline;
                 }
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
@@ -6745,10 +6768,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
                     if (!pcontent_expr.empty())
-                        set_content(pcontent_expr, node, *ps, place);
+                        set_content(pcontent_expr, node, *ps, root_font, place);
                     if (!pseudo_saves.empty()) restore_counters(counters, pseudo_saves);
                 } else if (!pcontent_expr.empty()) {
-                    set_content(pcontent_expr, node, *ps, place);
+                    set_content(pcontent_expr, node, *ps, root_font, place);
                 }
                 return ps->has_content || keep ? ps : nullptr;
             };
@@ -6956,8 +6979,11 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
 } // namespace
 
 // CSS Content 3: strings and attributes that follow each other are one string, the other functions stay
-std::string content_text(std::string_view v, const Node* node) {
+std::string content_text(const ComputedStyle& st, const Node* node) {
+    if (!st.written_content) return css_string_text(st.content);
+    const std::string_view v = *st.written_content;
     std::string out, text;
+    size_t part = 0;
     bool has_text = false;
     const auto add = [&](std::string_view part) { out.append(out.empty() ? "" : " ").append(part); };
     const auto end_text = [&] {
@@ -6993,6 +7019,9 @@ std::string content_text(std::string_view v, const Node* node) {
                 add(name);
             } else if (name == "url") {
                 add("url(" + css_string_text(extract_css_url(rest.substr(0, len))) + ")");
+            } else if (is_gradient(rest) && st.content_parts) {
+                while (part < st.content_parts->size() && !(*st.content_parts)[part].fill) ++part;
+                if (part < st.content_parts->size()) add(gradient_text((*st.content_parts)[part++].fill->images[0].gradient, st.font_size));
             } else if (name == "counter" || name == "counters") {
                 const auto args = split_top_level(rest.substr(name_end + 1, len - name_end - 2), ',');
                 const size_t style = name == "counter" ? 1 : 2;

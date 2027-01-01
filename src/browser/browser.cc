@@ -2492,7 +2492,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "flex-grow") { out = fmt_num(st.flex_grow); return true; }
         if (prop == "flex-shrink") { out = fmt_num(st.flex_shrink); return true; }
         if (prop == "content") {
-            out = !st.has_content ? (pseudo.empty() ? "normal" : "none") : st.written_content ? content_text(*st.written_content, n) : css_string_text(st.content);
+            out = !st.has_content ? (pseudo.empty() ? "normal" : "none") : content_text(st, n);
             return true;
         }
         if (prop == "transform") {
@@ -4846,7 +4846,7 @@ void Browser::collect_images(const ResourceScope& scope) {
         if (st.mask) for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, nullptr, true);
         if (st.border_image && !st.border_image.p->source.url.empty()) queue_img(st.border_image.p->source.url);
         if (st.content_parts) for (const auto& p : *st.content_parts) if (!p.url.empty()) queue_img(p.url);
-        if (st.list_image && st.display == Display::ListItem) queue_img(*st.list_image);
+        if (st.list_image && st.display == Display::ListItem && !st.list_image->url.empty()) queue_img(st.list_image->url);
     };
 
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
@@ -6573,7 +6573,7 @@ bool Browser::wants_images(const Node* n, const ComputedStyle* old_style, const 
         for (const FillStyleRef* fill : {&s.bg, &s.mask})
             if (*fill) for (const FillImage& i : (*fill)->images) if (missing(i.url)) return true;
         if (s.border_image && missing(s.border_image.p->source.url)) return true;
-        if (s.list_image && s.display == Display::ListItem && missing(*s.list_image)) return true;
+        if (s.list_image && s.display == Display::ListItem && missing(s.list_image->url)) return true;
         return s.content_parts && std::any_of(s.content_parts->begin(), s.content_parts->end(), [&](const auto& p) { return missing(p.url); });
     };
     if (any(st)) return true;

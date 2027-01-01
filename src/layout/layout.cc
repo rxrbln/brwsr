@@ -900,9 +900,24 @@ struct LayoutCtx {
         if (!pst.content_parts || which == StandIn::Letter || which == StandIn::Backdrop) {
             if (!content.empty()) add(NodeType::Text).text = content;
         } else for (const auto& part : *pst.content_parts) {
-            if (part.url.empty()) {
+            if (part.fill) {
+                // Without a size of its own it fills the box; an image of a list is half as high as the letters (Chromium)
+                Node& area = add(NodeType::Element);
+                area.tag = "::gradient";
+                StandIn in;
+                ComputedStyle& own = in.style.edit();
+                own.display = Display::InlineBlock;
+                own.visible = pst.visible;
+                own.bg = part.fill;
+                const ComputedStyle& from = style_of(owner);
+                const bool of_list = which == StandIn::Marker && !(from.marker_style && from.marker_style->has_content);
+                own.width = own.height = of_list ? Length::px(std::floor(std::round(metrics_of(pst).ascent) / 2.0f)) : Length::pct(100.0f);
+                in.owner = owner;
+                in.which = which;
+                stand_ins.emplace(&area, std::move(in));
+            } else if (part.url.empty()) {
                 add(NodeType::Text).text = part.list_item ? list_item_text(owner, part) : part.text;
-            } else if (const auto it = images.find(part.url); it != images.end() && it->second && it->second->has_content()) {
+            } else if (has_picture(part.url)) {
                 Node& img = add(NodeType::Element);
                 img.tag = "img";
                 img.set_attr("src", part.url);
@@ -1078,6 +1093,11 @@ struct LayoutCtx {
         return text_lines_of.emplace(key, text_lines(styles, n, pseudo)).first->second;
     }
 
+    bool has_picture(const std::string& url) const {
+        const auto it = images.find(url);
+        return it != images.end() && it->second && it->second->has_content();
+    }
+
     // Widths of Chromium: a disc is a third of the ascent wide, with a room of 1em behind it inside, and 8px outside
     const ComputedStyle* marker_of(const Node* item) {
         const auto [it, fresh] = marker_styles.try_emplace(item);
@@ -1097,13 +1117,13 @@ struct LayoutCtx {
             m->content = own->content;
             m->content_parts = own->content_parts;
             // Without pictures it is a text
-            if (const auto& parts = own->content_parts; parts && std::all_of(parts->begin(), parts->end(), [](const auto& p) { return p.url.empty(); })) {
+            if (const auto& parts = own->content_parts; parts && std::all_of(parts->begin(), parts->end(), [](const auto& p) { return !p.picture(); })) {
                 m->content.clear();
                 for (const auto& p : *parts) m->content += p.list_item ? list_item_text(item, p) : p.text;
                 m->content_parts = nullptr;
             }
-        } else if (const auto img = st.list_image ? images.find(*st.list_image) : images.end(); img != images.end() && img->second && img->second->has_content()) {
-            m->content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(1, ComputedStyle::ContentPart{{}, *st.list_image});
+        } else if (st.list_image && (st.list_image->fill || has_picture(st.list_image->url))) {
+            m->content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(1, *st.list_image);
             after = Length::px(7.0f);
         } else if (st.list_style == ListStyle::None) {
             return nullptr;
@@ -1423,6 +1443,7 @@ struct LayoutCtx {
         };
         if (const std::string* own = is_img(node) ? style_of(node).content_image() : nullptr)
             if (auto p = try_key(*own)) return p;
+        if (node->is_element() && is_img(node) && style_of(node).content_gradient()) return nullptr;
         if (node->shows_image) return node->tag == "object" ? try_key(trim_view(node->attr("data"))) : node->tag == "embed" ? try_key(trim_view(node->attr("src"))) : nullptr;
         // Prefer parent <a-img src="..."> over gray SVG data-URI placeholders
         if (node->tag == "img" && node->parent && node->parent->is_element() && node->parent->tag == "a-img") {
