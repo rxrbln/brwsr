@@ -249,6 +249,7 @@ public:
         std::function<bool(Node& target, Node* root, const RootMargin (&margins)[4], Intersection& out)> intersection;
     };
     using ComputedStyleQuery = std::function<bool(Node* n, std::string_view prop, std::string_view pseudo, std::string& out_value)>;
+    using RenderedTextQuery = std::function<bool(Node* n, std::string& out)>; // false if the element is not rendered
     using EnumerateDevicesHandler = std::function<std::string()>;
     using CaptureOpenHandler = std::function<bool(std::string_view stream_id, bool want_video, bool want_audio, bool is_screen)>;
     using AttachStreamHandler = std::function<void(Node* media_node, std::string_view stream_id)>;
@@ -309,6 +310,7 @@ public:
     void set_font_handler(FontHandler fn);
     void set_observer_handlers(ObserverHandlers handlers);
     void set_computed_style_query(ComputedStyleQuery fn);
+    void set_rendered_text_query(RenderedTextQuery fn);
     void set_enumerate_devices_handler(EnumerateDevicesHandler fn);
     void set_capture_open_handler(CaptureOpenHandler fn);
     void set_attach_stream_handler(AttachStreamHandler fn);

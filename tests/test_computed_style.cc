@@ -514,6 +514,108 @@ void test_textarea_scroll_height() {
     CHECK(p.is("t.style.height = 'auto'; t.rows = 3; t.offsetHeight + ' ' + t.scrollHeight", "82 82"));
 }
 
+// HTML 3.2.7: innerText is the text as rendered. Values of Chromium
+void test_inner_text() {
+    const struct { const char* html; const char* of; const char* text; } cases[] = {
+        {"<p>a</p><p>b<br>c</p>", "", "a\n\nb\nc"},
+        {"<p>x</p><p>y</p>z<div>q</div>", "", "x\n\ny\n\nz\nq"},
+        {"a<span class=hid>h</span>b", "", "ab"},
+        {"a<div class=hid>h</div>b", "", "ab"},
+        {"<div class=hid><b>x</b></div>y", "", "y"},
+        {"a <b> b </b> c", "", "a b c"},
+        {"a<span class=ib> b </span>c", "", "abc"},
+        {"a <span class=ib> b </span> c", "", "a b c"},
+        {"<span class=cap>abc</span>d", "", "ABCd"},
+        {"<span class=pre> a  b\n c </span>d", "", " a  b\n c d"},
+        {"<div class=pre>a\n\nb\n</div>c", "", "a\n\nb\n\nc"},
+        {"<div class=pl>a   b \n  c</div>d", "", "a b\nc\nd"},
+        {"<div class=pw>a  b </div>c", "", "a  b \nc"},
+        {"<table><tr><td>a<td>b<tr><td>c<td>d</table>", "", "a\tb\nc\td"},
+        {"<table><thead><tr><th>h<th>i<tbody><tr><td>1<td>2</table>e", "", "h\ti\n1\t2\ne"},
+        {"<table><caption>cc</caption><tr><td>a</table>", "", "cc\na"},
+        {"<table><tr><td><p>a</p><td>b</table>", "", "a\n\n\tb"},
+        {"x<table><tr><td>a<td><tr><td><td></table>y", "", "x\na\t\n\t\ny"},
+        {"<div class=fx><span>a</span><span>b</span></div>", "", "a\nb"},
+        {"<div class=fx><span>a</span> <b>b</b></div>c", "", "a\nb\nc"},
+        {"a<span class=fl>b</span>c", "", "a\nb\nc"},
+        {"a<span class=ab>b</span>c", "", "a\nb\nc"},
+        {"a<span class=iv>b<i class=vi>c</i></span>d", "", "acd"},
+        {"<div class=ct>a<p>b</p></div>c", "", "a\n\nb\n\nc"},
+        {"<ul><li>a<li>b</ul>", "", "a\nb"},
+        {"a<br>", "", "a\n"},
+        {"<br>a", "", "\na"},
+        {"a<br><br>b", "", "a\n\nb"},
+        {"a <br> b", "", "a\nb"},
+        {"<div>a</div><br><div>b</div>", "", "a\n\n\nb"},
+        {"<div></div>a<div></div>b", "", "a\nb"},
+        {"<h1>a</h1><h2>b</h2>", "", "a\nb"},
+        {"<textarea>abc</textarea>x", "", "x"},
+        {"<select><option>a<option>b</select>x", "", "a\nb\nx"},
+        {"<select><optgroup label=L><option>a</optgroup><option>b</select>", "", "a\nb"},
+        {"<button>a b</button>c", "", "a bc"},
+        {"<input value=q>x", "", "x"},
+        {"<img alt=abc>x", "", "x"},
+        {"a <img> b", "", "a  b"},
+        {"<video>v</video><audio>a</audio><canvas>c</canvas><iframe></iframe>x", "", "x"},
+        {"<progress>p</progress><meter>m</meter>x", "", "x"},
+        {"<object>ob</object>x", "", "x"},
+        {"<svg><text>abc</text><title>t</title></svg>x", "", "abc\nx"},
+        {"<script>s</script><style>t</style><template>u</template><noscript>n</noscript>x", "", "x"},
+        {"<details><summary>s</summary>d</details>x", "", "s\nx"},
+        {"<details>a<summary>s</summary>b<summary>t</summary></details>x", "", "s\nx"},
+        {"<details open><summary>s</summary>d</details>x", "", "s\nd\nx"},
+        {"<ruby>a<rp>(</rp><rt>b</rt><rp>)</rp></ruby>c", "", "abc"},
+        {"<fieldset><legend>l</legend>f</fieldset>g", "", "l\nf\ng"},
+        {"a&nbsp; b", "", "a  b"},
+        {"a​b c­c", "", "a​b c­c"},
+        {"<hr>a<hr>b", "", "a\nb"},
+        {"<dl><dt>a<dd>b</dl>", "", "a\nb"},
+        {"<span class=bl>a</span>b", "", "a\nb"},
+        {"<pre>a\nb</pre>c", "", "a\nb\nc"},
+        {" <p> a </p> ", "", "a"},
+        {"<label>a</label> <b>b</b>", "", "a b"},
+        {"a<wbr>b", "", "ab"},
+        {"<center>a</center>b", "", "a\nb"},
+        {"<div hidden>a</div>b", "", "b"},
+        {"<div><div><p>a</p></div></div>b", "", "a\n\nb"},
+        {"<p>a</p><div>b</div>", "", "a\n\nb"},
+        {"a\n<!-- c -->\nb", "", "a b"},
+        {"<q>a</q>", "", "a"},
+        {"<p class=hid>a<b>b</b></p>", "p", "ab"},
+        {"<div class=hid><p>a</p><p>b</p></div>", "p", "a"},
+        {"<div class=hid><p>a</p><p>b</p></div>", "div", "ab"},
+        {"<div class=ct><p>a</p><p>b</p></div>", "div", "a\n\nb"},
+        {"<textarea>abc</textarea>", "textarea", ""},
+        {"<select><option>a<option>b</select>", "select", "a\nb"},
+        {"<button><p>a</p>b</button>", "button", "a\n\nb"},
+        {"<table><tr><td>a<td>b</table>", "tr", "a\tb"},
+        {"<table><tr><td>a<td>b</table>", "td", "a"},
+        {"<script>a  b</script>", "script", "a  b"},
+        {"<pre>  a\n</pre>", "pre", "  a\n"},
+        {"<video>v</video>", "video", ""},
+        {"<div class=iv>a</div>", "div", ""},
+        {"<details>x<summary>s</summary></details>", "details", "s"},
+        {"<style>a  b</style>", "style", "a  b"},
+        {"<canvas>a  b</canvas>", "canvas", ""},
+        {"<div class=fx><span>a <b>c</b></span></div>", "span", "a c"},
+        {"<span class=cap>a</span>", "span", "A"},
+    };
+    for (const char* in : {"document", "f.contentDocument"}) {
+        Page p("<body><iframe id=f></iframe></body>");
+        p.is(("const css = '.hid{display:none}.cap{text-transform:uppercase}.pre{white-space:pre}.pl{white-space:pre-line}.pw{white-space:pre-wrap}.ib{display:inline-block}.fx{display:flex}.fl{float:left}"
+              ".ab{position:absolute}.iv{visibility:hidden}.vi{visibility:visible}.ct{display:contents}.bl{display:block}'; var doc = " + std::string(in) + ", d = doc.createElement('div'), s = doc.createElement('style');"
+              "s.textContent = css; doc.head.append(s); doc.body.append(d); 1").c_str(), "1");
+        for (const auto& c : cases) {
+            p.is((std::string("d.innerHTML = `") + c.html + "`; 1").c_str(), "1");
+            const bool ok = p.is(*c.of ? ("d.querySelector('" + std::string(c.of) + "').innerText").c_str() : "d.innerText", c.text);
+            if (!ok) std::fprintf(stderr, "  %s: %s of %s\n", in, c.of, c.html);
+            CHECK(ok);
+        }
+        CHECK(p.is("d.innerHTML = 'x'; d.style.whiteSpace = 'pre'; d.append(' y  z'); d.innerText", "x y  z"));
+        CHECK(p.is("d.innerHTML = '<p>a</p><p class=hid>b  c</p>'; d.remove(); d.innerText", "ab  c"));
+    }
+}
+
 } // namespace
 
 void run_computed_style_tests() {
@@ -534,4 +636,5 @@ void run_computed_style_tests() {
     test_lines_beside_floats();
     test_flex_sides();
     test_textarea_scroll_height();
+    test_inner_text();
 }

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "browser/rendered_text.h"
 #include "layout/field_text.h"
 #include "layout/space3d.h"
 #include "core/file_name.h"
@@ -2368,6 +2369,18 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     };
     _js.set_computed_style_query([longhand](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         return computed_text(prop, [&](std::string_view part, std::string& text) { return longhand(n, part, pseudo, text); }, out);
+    });
+    _js.set_rendered_text_query([this](Node* n, std::string& out) -> bool {
+        if (!_doc || !n->connected) return false;
+        if (_doc->needs_style_recompute() || _styles.empty()) {
+            recompute_styles();
+            _doc->dirty_paint = true;
+        }
+        if (!n->owner_doc || n->owner_doc == _doc.get()) return rendered_text(*n, _styles, out);
+        flush_iframe_layout_if_dirty(n);
+        for (const auto& [id, frame] : _iframes)
+            if (frame.doc_keepalive.get() == n->owner_doc) return rendered_text(*n, frame.styles, out);
+        return false;
     });
     _js.set_enumerate_devices_handler([this]() -> std::string {
         return _media_session.enumerate_devices_json();

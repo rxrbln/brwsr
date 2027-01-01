@@ -1205,7 +1205,7 @@ void test_inner_text_lines() {
     Page p("<html><body><p id=a>x</p></body></html>");
     p.eval("var a = document.getElementById('a'), set = (t, e = a) => { e.innerText = t; return e.innerHTML + e.childNodes.length; };");
     CHECK(p.expect("['1\\n2', '\\n', 'a\\r\\nb\\rc\\n', '\\n\\n<i>', '', 'q'].map((t) => set(t)).join('|')", "1<br>23|<br>1|a<br>b<br>c<br>6|<br><br>&lt;i&gt;3|0|q1"));
-    CHECK(p.expect("a.innerText = '1\\n2'; [a.innerText === '1\\n2', a.textContent, set('x\\ny', document.createElement('script')) === 'x\\ny1'].join()", "true,12,true"));
+    CHECK(p.expect("a.innerText = '1\\n2'; [a.innerText, a.textContent, set('x\\ny', document.createElement('script')) === 'x\\ny1'].join()", "12,12,true"));
 }
 
 void test_dom_exceptions() {

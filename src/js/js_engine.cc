@@ -406,6 +406,7 @@ struct DomBridge {
     JsEngine::HitQuery*         hit_query = nullptr;
     JsEngine::TextRectsQuery*   text_rects_query = nullptr;
     JsEngine::ComputedStyleQuery* computed_style_query = nullptr;
+    JsEngine::RenderedTextQuery* rendered_text_query = nullptr;
     JsEngine::EnumerateDevicesHandler* enumerate_devices_handler = nullptr;
     JsEngine::CaptureOpenHandler*      capture_open_handler = nullptr;
     JsEngine::AttachStreamHandler*     attach_stream_handler = nullptr;
@@ -18424,98 +18425,14 @@ JSVal host_import(JSRuntime* rt, JSVal spec, const std::string& referrer) {
     return brwsr_dyn_import_with_base(rt, has_address ? referrer : b ? running_base_url(rt, b) : std::string(), spec);
 }
 
-static std::string collect_inner_text(const Node* root) {
-    if (!root) return {};
-    if (root->is_text()) return root->text;
-    auto is_non_rendered_tag = [](std::string_view tag) -> bool {
-        return tag == "script" || tag == "style" || tag == "noscript" || tag == "template" ||
-               tag == "head" || tag == "title" || tag == "meta" || tag == "link" || tag == "base" ||
-               tag == "iframe" || tag == "noembed" || tag == "noframes";
-    };
-    auto is_block_tag = [](std::string_view tag) -> bool {
-        return tag == "div" || tag == "p" || tag == "li" || tag == "tr" || tag == "blockquote" ||
-               tag == "pre" || tag == "section" || tag == "article" || tag == "header" || tag == "footer" ||
-               tag == "nav" || tag == "main" || tag == "aside" || tag == "hr" || tag == "dt" || tag == "dd" ||
-               tag == "figcaption" || tag == "address" || tag == "table" || tag == "ul" || tag == "ol" ||
-               tag == "dl" || tag == "form" || tag == "fieldset" ||
-               (tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6');
-    };
-    auto has_display_none = [](const Node* el) -> bool {
-        if (!el->has_attr("style")) return false;
-        std::string dv = get_inline_style_prop(el, "display");
-        if (dv.empty()) return false;
-        size_t b = 0, e = dv.size();
-        while (b < e && (dv[b] == ' ' || dv[b] == '\t' || dv[b] == '\r' || dv[b] == '\n')) ++b;
-        while (e > b && (dv[e - 1] == ' ' || dv[e - 1] == '\t' || dv[e - 1] == '\r' || dv[e - 1] == '\n')) --e;
-        std::string low;
-        low.reserve(e - b);
-        for (size_t i = b; i < e; ++i) {
-            char c = dv[i];
-            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
-            low.push_back(c);
-        }
-        if (low == "none") return true;
-        if (low.size() > 4 && low.compare(0, 4, "none") == 0 &&
-            (low[4] == ' ' || low[4] == '\t' || low[4] == '!')) return true;
-        return false;
-    };
-    std::string out;
-    auto push_break = [&]() {
-        while (!out.empty() && out.back() == ' ') out.pop_back();
-        if (!out.empty() && out.back() != '\n') out.push_back('\n');
-    };
-    struct Level { const Node* node; size_t next; bool in_pre; bool blk; size_t before; };
-    std::vector<Level> levels;
-    auto walk = [&](const Node* top, bool top_pre) {
-        levels.push_back({top, 0, top_pre, false, 0});
-        while (!levels.empty()) {
-            auto [node, next, in_pre, node_blk, node_before] = levels.back();
-            if (next == node->children.size()) {
-                levels.pop_back();
-                if (node_blk && out.size() > node_before) push_break();
-                continue;
-            }
-            ++levels.back().next;
-            const Node* ch = node->children[next].get();
-            if (!ch) continue;
-            if (ch->is_text()) {
-                if (in_pre) {
-                    out.append(ch->text);
-                } else {
-                    for (char c : ch->text) {
-                        bool ws = (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f');
-                        if (ws) {
-                            if (!out.empty() && out.back() != ' ' && out.back() != '\n')
-                                out.push_back(' ');
-                        } else {
-                            out.push_back(c);
-                        }
-                    }
-                }
-                continue;
-            }
-            if (!ch->is_element()) continue;
-            if (is_non_rendered_tag(ch->tag) || ch->has_attr("hidden") || has_display_none(ch))
-                continue;
-            if (ch->tag == "br") {
-                while (!out.empty() && out.back() == ' ') out.pop_back();
-                out.push_back('\n');
-                continue;
-            }
-            bool blk = is_block_tag(ch->tag);
-            if (blk) push_break();
-            levels.push_back({ch, 0, in_pre || ch->tag == "pre", blk, out.size()});
-        }
-    };
-    bool root_pre = (root->is_element() && root->tag == "pre");
-    walk(root, root_pre);
-    if (!root_pre) {
-        while (!out.empty() && (out.back() == ' ' || out.back() == '\n')) out.pop_back();
-        size_t start = 0;
-        while (start < out.size() && (out[start] == ' ' || out[start] == '\n')) ++start;
-        if (start > 0) out.erase(0, start);
+// HTML 3.2.7: an element that is not rendered has its textContent
+std::string inner_text(JSRuntime* rt, Node* n) {
+    DomBridge* br = get_bridge(rt);
+    std::string text;
+    if (n->is_element() && n->connected && br && br->rendered_text_query && *br->rendered_text_query) {
+        if (with_layout_grace(*rt, *br, [&] { return (*br->rendered_text_query)(n, text); })) return text;
     }
-    return out;
+    return n->text_content();
 }
 
 std::vector<std::string> string_list(JSRuntime* rt, JSVal array) {
@@ -18938,7 +18855,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     def_acc(html_proto, "innerText",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            return fromPtr(TAG_STR, n ? r->newString(collect_inner_text(n)) : r->emptyStr);
+            return fromPtr(TAG_STR, n ? r->newString(inner_text(r, n)) : r->emptyStr);
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             auto* br = get_bridge(r);
@@ -24160,21 +24077,7 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = n_ref.get();
         if (!n) return JS_NULL;
         std::string val;
-        const double t0 = vmNowMs();
-        const bool ok = (*br->computed_style_query)(n, prop, pseudo, val);
-        const double dt = vmNowMs() - t0;
-        if (r->execDeadlineMs > 0.0 && dt > 5.0) {
-            if (r->execDeadlineMs != br->layout_grace_deadline_ms) {
-                br->layout_grace_deadline_ms = r->execDeadlineMs;
-                br->layout_grace_used_ms = 0.0;
-            }
-            const double add = std::min(dt, std::max(0.0, 1200.0 - br->layout_grace_used_ms));
-            if (add > 0.0) {
-                r->execDeadlineMs += add;
-                br->layout_grace_deadline_ms = r->execDeadlineMs;
-                br->layout_grace_used_ms += add;
-            }
-        }
+        const bool ok = with_layout_grace(*r, *br, [&] { return (*br->computed_style_query)(n, prop, pseudo, val); });
         if (!ok) return JS_NULL;
         return fromPtr(TAG_STR, r->newString(val));
     }, "__brwsr_computed_style"));
@@ -25286,6 +25189,7 @@ struct JsEngine::Impl {
     JsEngine::HitQuery         hit_query;
     JsEngine::TextRectsQuery   text_rects_query;
     JsEngine::ComputedStyleQuery computed_style_query;
+    JsEngine::RenderedTextQuery rendered_text_query;
     bool virtual_time = true;
     JsEngine::EnumerateDevicesHandler enumerate_devices_handler;
     JsEngine::CaptureOpenHandler      capture_open_handler;
@@ -25849,6 +25753,9 @@ void JsEngine::set_layout_rect_query(LayoutRectQuery fn) {
     _impl->layout_rect_query = std::move(fn);
 }
 
+void JsEngine::set_rendered_text_query(RenderedTextQuery fn) {
+    _impl->rendered_text_query = std::move(fn);
+}
 void JsEngine::set_computed_style_query(ComputedStyleQuery fn) {
     _impl->computed_style_query = std::move(fn);
 }
@@ -26019,6 +25926,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.hit_query = &hit_query;
     st->bridge.text_rects_query = &text_rects_query;
     st->bridge.computed_style_query = &computed_style_query;
+    st->bridge.rendered_text_query = &rendered_text_query;
     st->bridge.virtual_time = virtual_time;
     st->bridge.enumerate_devices_handler = &enumerate_devices_handler;
     st->bridge.capture_open_handler = &capture_open_handler;
@@ -28193,6 +28101,7 @@ void JsEngine::set_layout_rect_query(LayoutRectQuery) {}
 void JsEngine::set_hit_query(HitQuery) {}
 void JsEngine::set_text_rects_query(TextRectsQuery) {}
 void JsEngine::set_computed_style_query(ComputedStyleQuery) {}
+void JsEngine::set_rendered_text_query(RenderedTextQuery) {}
 void JsEngine::set_enumerate_devices_handler(EnumerateDevicesHandler) {}
 void JsEngine::set_capture_open_handler(CaptureOpenHandler) {}
 void JsEngine::set_attach_stream_handler(AttachStreamHandler) {}
