@@ -6,6 +6,7 @@
 #include "browser/rendered_text.h"
 #include "layout/field_text.h"
 #include "layout/space3d.h"
+#include "core/bytes.h"
 #include "core/file_name.h"
 #include "core/memory_profile.h"
 #include "core/stack.h"
@@ -1651,7 +1652,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             res.handle = c.id;
             res.part = c.part;
             res.timing = std::move(c.response.timing);
-            res.ok = convert_page_response(std::move(c.response), res.response);
+            if (c.part == FetchPart::Data || c.part == FetchPart::End) {
+                res.ok = c.response.error.empty();
+                res.data = std::move(c.response.body);
+            } else {
+                res.ok = convert_page_response(std::move(c.response), res.response);
+            }
             out.push_back(std::move(res));
         }
         return !(_is_cancelled && _is_cancelled());
@@ -8574,7 +8580,7 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
                 const size_t avail = (streamed_bytes.size() < kMaxHeadlessMediaBytes)
                     ? (kMaxHeadlessMediaBytes - streamed_bytes.size()) : 0u;
                 const size_t take = std::min(len, avail);
-                if (take > 0) streamed_bytes.insert(streamed_bytes.end(), data, data + take);
+                append_bytes(streamed_bytes, data, take);
                 return streamed_bytes.size() < kMaxHeadlessMediaBytes && mono_ms() < media_deadline;
             },
             6, {}, 3500);

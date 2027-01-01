@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net/fetch_queue.h"
+#include "core/bytes.h"
 
 #include <algorithm>
 #include <chrono>
@@ -194,7 +195,7 @@ HttpResponse FetchQueue::send_in_parts(const std::shared_ptr<Job>& job, const Ca
         auto& body = job->response.body;
         _taken_cv.wait(lk, [&] { return gone() || job->want == FetchWant::Rest || body.size() < kMaxWaiting; });
         if (gone() || n > limit - std::min(limit, body.size())) return false;
-        body.insert(body.end(), p, p + n);
+        append_bytes(body, p, n);
         const bool known = job->ready != 0;
         if (note_ready(*job) && !known) wake(lk);
         return true;

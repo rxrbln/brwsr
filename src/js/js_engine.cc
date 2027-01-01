@@ -12060,6 +12060,10 @@ R"JS(
     o._used = true;
     return _bodyBytes(o).then(convert);
   }
+  function _ownBytes(o, convert) {
+    const alone = o._data instanceof _LiveBody && o._stream === null; // nobody else has these bytes
+    return _consumeBody(o, u => convert(alone ? u : new Uint8Array(_H.__brwsr_crypto_copy_ab(u))));
+  }
   const _abortReason = (signal) => signal.reason || new G.DOMException('The operation was aborted.', 'AbortError');
   function _cloneBody(from, to) {
     to._abortedBy = from._abortedBy;
@@ -12089,8 +12093,8 @@ R"JS(
       return _consumeBody(this, known === null ? _bytesToUtf8 : () => known);
     }
     json() { return this.text().then(t => JSON.parse(t)); }
-    arrayBuffer() { return _consumeBody(this, u => _H.__brwsr_crypto_copy_ab(u)); }
-    bytes() { return _consumeBody(this, u => new Uint8Array(_H.__brwsr_crypto_copy_ab(u))); }
+    arrayBuffer() { return _ownBytes(this, u => u.buffer); }
+    bytes() { return _ownBytes(this, u => u); }
     blob() { return _consumeBody(this, u => new Blob([u], { type: this.headers.get('content-type') || '' })); }
     formData() {
       const type = this.headers.get('content-type') || '';
@@ -28242,15 +28246,15 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
 }
 
 // A response that the engine cannot hold is a failed request: nothing catches its error outside a script
-[[gnu::noinline]] JSVal make_http_response_safe(JSRuntime& rt, const JsHttpResponse& res, FetchPart part) {
+[[gnu::noinline]] JSVal make_http_response_safe(JSRuntime& rt, const JsHttpCompletion& c) {
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) != 0) {
         rt.errTop = ef.prev;
         return JS_NULL;
     }
-    const bool data = part == FetchPart::Data || part == FetchPart::End;
-    const JSVal out = data ? make_array_buffer(&rt, reinterpret_cast<const uint8_t*>(res.body.data()), res.body.size()) : make_http_response(&rt, res);
+    const bool data = c.part == FetchPart::Data || c.part == FetchPart::End;
+    const JSVal out = data ? make_array_buffer(&rt, c.data.data(), c.data.size()) : make_http_response(&rt, c.response);
     rt.errTop = ef.prev;
     return out;
 }
@@ -28301,7 +28305,7 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
         }
         GcFrame gf{rt.gcTop, v, 6};
         rt.gcTop = &gf;
-        if (c.ok) v[1] = make_http_response_safe(rt, c.response, c.part);
+        if (c.ok) v[1] = make_http_response_safe(rt, c);
         if (c.timing && br.engine && (c.timing->document ? br.engine->bridge_of(c.timing->document) : br.engine->page) == &br)
             run_guarded(rt, br, [&] { v[3] = resource_values(&rt, &br, *c.timing); });
         ScopedExecDeadline guard(rt, 60000.0);
