@@ -10,6 +10,7 @@
 #include "gfx/image.h"
 #include "html/dom.h"
 
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -35,6 +36,8 @@ struct InlineRun {
     float       letter_spacing = 0.0f;
     TextLines   lines;
     bool        visible = true;
+
+    Rect text_rect() const { return text_h > 0.0f ? Rect{rect.x, rect.y + std::floor((rect.h - text_h) * 0.5f), rect.w, text_h} : rect; }
 };
 
 struct ColumnRuleLine {

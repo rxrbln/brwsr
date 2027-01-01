@@ -7831,8 +7831,9 @@ void Browser::text_rects(const LayoutBox& layout, const Node& text, size_t from,
             const size_t in_run = map_text_byte_to_run_byte(text.text, m.text_byte_start, m.text_byte_end, slice, at);
             return in_run >= slice.size() ? m.rect.w : in_run ? measure_run(slice.substr(0, in_run), *m.run, _fonts) : 0.0f;
         };
-        const float h = m.run->text_h > 0.0f ? m.run->text_h : m.rect.h, x = x_of(a);
-        out.push_back({m.rect.x + x, m.rect.y + (m.rect.h - h) * 0.5f, x_of(b) - x, h});
+        const Rect r = m.run->text_rect();
+        const float x = x_of(a);
+        out.push_back({m.rect.x + x, r.y, x_of(b) - x, r.h});
         if (from == to) break;
     }
 }

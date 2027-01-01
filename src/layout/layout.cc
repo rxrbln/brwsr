@@ -1326,7 +1326,7 @@ struct LayoutCtx {
     void text_extent(const ComputedStyle& st, float& above, float& below) const {
         const FontMetrics m = metrics_of(st);
         const float lh = line_height_of(st);
-        above = (lh - (m.ascent + m.descent)) * 0.5f + m.ascent;
+        above = std::floor((lh - (m.ascent + m.descent)) * 0.5f) + m.ascent;
         below = lh - above;
     }
 
@@ -1347,7 +1347,7 @@ struct LayoutCtx {
         };
         for (const auto& run : b.inline_runs) {
             const FontMetrics m = metrics_of(FontKey{run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get()});
-            add(run.rect.y + (run.rect.h - (m.ascent + m.descent)) * 0.5f + m.ascent);
+            add(run.rect.y + std::floor((run.rect.h - (m.ascent + m.descent)) * 0.5f) + m.ascent);
         }
         for (const auto& ch : b.children) {
             float v = 0.0f;
@@ -6776,7 +6776,7 @@ const Node* take_hit(const Node* n, HitList* all) {
 const Node* hit_test_self_runs(const LayoutBox& box, float px, float py, HitList* all) {
     if (!box.style.visible || box.style.pointer_events_none) return nullptr;
     for (size_t i = box.inline_runs.size(); i-- > 0;) {
-        if (!box.inline_runs[i].rect.contains(px, py)) continue;
+        if (!box.inline_runs[i].text_rect().contains(px, py)) continue;
         if (!all) return box.inline_runs[i].node;
         for (const Node* n = box.inline_runs[i].node; n && n != box.node; n = n->parent) take_hit(n, all);
     }
@@ -6994,9 +6994,7 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         todo.pop_back();
         if (!own) for (const InlineRun& run : b->inline_runs) {
             if (!inside(run.node)) continue;
-            Rect r = run.rect;
-            if (run.text_h > 0.0f) r = {r.x, r.y + std::floor((r.h - run.text_h) * 0.5f), r.w, run.text_h};
-            add(r);
+            add(run.text_rect());
         }
         for (const auto& ch : b->children) {
             if (own ? ch->inline_fragment && ch->node == target : ch->node != block->node && inside(ch->node)) add(ch->border_box);

@@ -720,7 +720,9 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
 
     const FontMetrics fm = fonts.metrics(cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                          cmd.font_families.get());
-    const float baseline = r.y + (r.h - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
+    float leading = (r.h - (fm.ascent + fm.descent)) * 0.5f;
+    if (sf.scale == 1.0f) leading = std::floor(leading); // as in the layout
+    const float baseline = r.y + leading + fm.ascent;
     const int baseline_i = static_cast<int>(snap_px(baseline));
     const bool has_rclip = !sf.rclips.empty();
     float spacing = 0.0f, span_w = 0.0f;

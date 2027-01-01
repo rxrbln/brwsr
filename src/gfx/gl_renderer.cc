@@ -1775,7 +1775,9 @@ struct GlRenderer::Impl {
                                                      cmd.font_families.get());
                 const bool snap = view.direct && gs == 1.0f;
                 const float x0 = r.x * gs;
-                const float baseline = r.y * gs + (r.h * gs - (fm.ascent + fm.descent)) * 0.5f + fm.ascent;
+                float leading = (r.h * gs - (fm.ascent + fm.descent)) * 0.5f;
+                if (line_scale == 1.0f) leading = std::floor(leading); // as in the layout
+                const float baseline = r.y * gs + leading + fm.ascent;
                 const float spacing = cmd.letter_spacing * line_scale;
                 const uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
                 float spaced = 0.0f, x1 = x0;
