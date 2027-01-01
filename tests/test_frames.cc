@@ -1573,6 +1573,20 @@ void test_frame_script_address() {
     }
 }
 
+// What one script of a frame declares the next one sees, by the rules of the language, and the page does not
+void test_frame_declarations() {
+    const std::string scripts = "<body><script>var log = []; var a = 1, b = 2; let c = 3, d = 4; function f() { return a + b; } { function g() { return 7; } } for (var i = 0, n = 5; i < n; ++i); "
+                                "const { e, h: [k] } = { e: 8, h: [9] }; class K {} if (0) { var hoisted = 1, twice; }</script>"
+                                "<script>log.push(a, b, c, d, f(), g(), i, n, e, k, typeof K, typeof hoisted, 'hoisted' in window, 'twice' in self, window.b, window.c, this === window, Object.keys(window).includes('b'));"
+                                "b = 20; c = 30; window.a = 10; implicit = 1;</script><script>log.push(f(), c, window.implicit, delete window.b, delete window.implicit)</script>";
+    const char* const want = "1,2,3,4,3,7,5,5,8,9,function,undefined,true,true,2,,true,true,30,30,1,false,true";
+    const char* const others = "['a', 'b', 'c', 'f', 'g', 'i', 'n', 'K', 'hoisted', 'implicit'].filter(x => x in window).join()";
+    Framed p(Framed::box("x", "", scripts) + Framed::box("y", "sandbox=allow-scripts", scripts));
+    CHECK(p.expect(p.in_frame("x", "return log.join()"), want));
+    CHECK(p.expect(p.in_frame("y", "return log.join()"), want));
+    CHECK(p.expect(p.eval(others), ""));
+}
+
 void test_frame_jobs_end() {
     const std::string head = "<div id=box></div><script>var log = [], n = {}; var count = k => { n[k] = (n[k] || 0) + 1; }; const ran = () => { const s = Object.keys(n).sort().join(); n = {}; return s; };</script>";
     const std::string jobs = "w.setInterval(() => count('NAMEinterval'), 1); (function chain() { count('NAMEchain'); w.setTimeout(chain, 1); })(); (function draw() { count('NAMEdraw'); w.requestAnimationFrame(draw); })();";
@@ -1886,6 +1900,7 @@ void run_frame_tests() {
     test_kept_parts_of_frames();
     test_errors_of_frames();
     test_document_open();
+    test_frame_declarations();
     test_frame_script_address();
     test_frame_jobs_end();
     test_frame_removal_cases();
