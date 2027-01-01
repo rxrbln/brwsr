@@ -1364,6 +1364,10 @@ struct H2Session::Impl {
         while (!stop.load(std::memory_order_acquire)) {
             process_cancellations();
             start_queued_streams();
+            if (!preface_sent) { // comes before any answer to the server, also without a request
+                append_preface_and_settings(tx_buf);
+                preface_sent = true;
+            }
             pump_stream_window_updates();
             pump_upload_data();
 

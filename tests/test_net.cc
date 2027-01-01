@@ -631,8 +631,15 @@ private:
     }
     void serve(SSL* ssl) {
         HpackCodec dec;
-        std::string in, reply = h2_frame(H2FrameType::Settings, 0, 0, "");
-        if (!read_exact(ssl, in, 24)) return; // connection preface
+        std::string in, reply = h2_frame(H2FrameType::Settings, 0, 0, ""); // may come before the client says anything
+        if (SSL_write(ssl, reply.data(), static_cast<int>(reply.size())) <= 0) return;
+        reply.clear();
+        if (!read_exact(ssl, in, 24)) return;
+        if (in != "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n") {
+            reply = h2_frame(H2FrameType::GoAway, 0, 0, std::string("\0\0\0\0\0\0\0\1", 8)); // PROTOCOL_ERROR
+            SSL_write(ssl, reply.data(), static_cast<int>(reply.size()));
+            return;
+        }
         for (;;) {
             if (!reply.empty() && SSL_write(ssl, reply.data(), static_cast<int>(reply.size())) <= 0) return;
             reply.clear();
@@ -739,6 +746,17 @@ void test_http2_responses() {
             CHECK(!r.error.empty());
         }
         CHECK(srv.connections() == 1); // one multiplexed session, so this was HTTP/2
+
+        // A connection made ahead: the server speaks first, and the first request is not one to repeat
+        H2TestServer ahead(cert, h2_test_reply);
+        c.preconnect(ahead.url("/").str());
+        for (int i = 0; i < 200 && ahead.connections() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        HttpRequest post;
+        post.url = ahead.url("/ok");
+        post.method = "POST";
+        post.body = "x";
+        CHECK(c.send(post).body_text() == "complete" && ahead.connections() == 1);
 
         HttpResponse r = c.fetch(srv.url("/hints"));
         CHECK(r.status == 200 && r.body_text() == "final" && r.headers.count("x-final") && !r.headers.count("link"));
