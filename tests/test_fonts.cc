@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <initializer_list>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -536,6 +537,36 @@ void test_own_style() {
         const auto plain = shape(400, false);
         CHECK(!plain.empty() && (shape(700, false) == plain) == ((style & 1) != 0) && (shape(400, true) == plain) == ((style & 2) != 0));
     }
+}
+
+// A list remembers its key for one engine in one state of its fonts only
+void test_font_key_memo() {
+    const Bytes f = make_font({{'A', 1000, 900, 800}});
+    const auto list = make_font_family_list({"memo", "second"}, true);
+    FontEngine a, b;
+    const auto fresh = [&](const FontEngine& e, FontFamily fam) { return e.font_cache_key(fam, 400, false, std::make_shared<FontFamilyList>(*list).get()); };
+    const auto right = [&](const FontEngine& e) {
+        bool ok = true;
+        for (const FontFamily fam : {FontFamily::Sans, FontFamily::Mono, FontFamily::Mono, FontFamily::Sans})
+            ok = ok && e.font_cache_key(fam, 400, false, list.get()) == fresh(e, fam);
+        return ok;
+    };
+    std::set<uint64_t> keys;
+    const auto note = [&] { return keys.insert(a.font_cache_key(FontFamily::Sans, 400, false, list.get())).second; };
+    CHECK(right(a) && right(b) && note());
+    CHECK(a.register_web_font("memo", 400, false, f.data(), f.size()));
+    CHECK(right(a) && right(b) && right(a) && note());
+    CHECK(a.register_web_font("memo", 700, false, f.data(), f.size()) && right(a) && note());
+    CHECK(a.register_web_font("second", 400, false, f.data(), f.size()) && right(a) && note());
+    FontFaceDecl d;
+    d.family = "memo";
+    d.urls = {"http://127.0.0.1/f.ttf"};
+    a.add_font(d);
+    CHECK(right(a) && note());
+    CHECK(a.declare_fonts({}) && right(a) && note());
+    auto other = std::make_shared<FontFamilyList>(*list);
+    other->scope = 7; // a frame does not see the fonts of the page
+    CHECK(a.font_cache_key(FontFamily::Sans, 400, false, other.get()) != a.font_cache_key(FontFamily::Sans, 400, false, list.get()));
 }
 
 // CSS Fonts 4 4.4, 7.2: without a descriptor, or with auto, text has the whole axis of a file. Bold is made for a file without
@@ -1449,6 +1480,7 @@ void run_font_tests() {
     test_font_overrides();
     test_standard_font();
     test_own_style();
+    test_font_key_memo();
     test_auto_descriptors();
     test_svg_text_path();
     test_font_dirs();

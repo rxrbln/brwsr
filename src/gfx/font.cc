@@ -1136,6 +1136,27 @@ struct FontEngine::Impl {
         return it == web_families.end() ? nullptr : &it->second;
     }
 
+    // Another number for each state of the web fonts, in any engine; never 0
+    static uint64_t next_state() {
+        static std::atomic<uint64_t> last{0};
+        return last.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+    uint64_t state = next_state();
+    void families_changed() { // needs the exclusive lock
+        state = next_state();
+        web_font_gen.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    uint64_t stack_sig_locked(FontFamily fam, const FontFamilyList* families) const {
+        if (!families) return compute_stack_sig_locked(fam, nullptr);
+        const uint64_t tag = state << 8 | static_cast<uint8_t>(fam);
+        uint64_t sig = 0;
+        if (families->engine_key.get(tag, sig)) return sig;
+        sig = compute_stack_sig_locked(fam, families);
+        families->engine_key.set(tag, sig);
+        return sig;
+    }
+
     uint64_t compute_stack_sig_locked(FontFamily fam, const FontFamilyList* families) const {
         if (web_families.empty() && !families) return 0;
         uint64_t sig = 0;
@@ -1573,7 +1594,7 @@ struct FontEngine::Impl {
                                                         float size_px, int weight, bool italic,
                                                         const FontFamilyList* families) {
         const int px = to_glyph_px(size_px);
-        const uint64_t sig = compute_stack_sig_locked(fam, families);
+        const uint64_t sig = stack_sig_locked(fam, families);
         const GlyphCacheKey key{sig, cp, make_face_px(fam, px, weight, italic, sig)};
         auto it = cache.find(key);
         if (it != cache.end()) {
@@ -1591,7 +1612,7 @@ struct FontEngine::Impl {
     }
 
     const AsciiMetricsTable* find_ascii_table(FontFamily fam, float size_px, int weight, bool italic, const FontFamilyList* families) const {
-        const uint64_t sig = compute_stack_sig_locked(fam, families);
+        const uint64_t sig = stack_sig_locked(fam, families);
         const auto it = ascii_tables.find({sig, make_face_px(fam, to_px(size_px), weight, italic, sig)});
         return it == ascii_tables.end() ? nullptr : &it->second;
     }
@@ -1599,7 +1620,7 @@ struct FontEngine::Impl {
     AsciiMetricsTable& get_ascii_table_locked(FontFamily fam, float size_px, int weight, bool italic,
                                               const FontFamilyList* families) {
         const int px = to_px(size_px);
-        const uint64_t sig = compute_stack_sig_locked(fam, families);
+        const uint64_t sig = stack_sig_locked(fam, families);
         const FaceSizeKey key{sig, make_face_px(fam, px, weight, italic, sig)};
         auto it = ascii_tables.find(key);
         if (it != ascii_tables.end()) return it->second;
@@ -1663,7 +1684,7 @@ struct FontEngine::Impl {
             char_tables.clear();
             char_count = 0;
         }
-        const uint64_t sig = compute_stack_sig_locked(fam, families);
+        const uint64_t sig = stack_sig_locked(fam, families);
         const auto [it, fresh] = char_tables.try_emplace({sig, make_face_px(fam, to_px(size_px), weight, italic, sig)});
         char_count += fresh;
         return it->second;
@@ -1800,7 +1821,7 @@ struct FontEngine::Impl {
     void bump_families(const std::unordered_set<const WebFace*>& changed) {
         for (auto& [name, fam] : web_families)
             if (std::any_of(fam.faces.begin(), fam.faces.end(), [&](const WebFaceRef& f) { return changed.count(f.get()) != 0; })) ++fam.version;
-        web_font_gen.fetch_add(1u, std::memory_order_relaxed);
+        families_changed();
     }
 
     // What is loaded from there already
@@ -1855,14 +1876,14 @@ FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool 
 #ifndef BRWSR_KRNL
     {
         std::shared_lock<std::shared_mutex> slk(_impl->mu);
-        const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
+        const uint64_t sig = _impl->stack_sig_locked(fam, families);
         const Impl::FaceSizeKey key{sig, Impl::make_face_px(fam, px, weight, italic, sig)};
         auto it = _impl->metrics_cache.find(key);
         if (it != _impl->metrics_cache.end()) return it->second;
     }
     std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
-    const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
+    const uint64_t sig = _impl->stack_sig_locked(fam, families);
     const Impl::FaceSizeKey key{sig, Impl::make_face_px(fam, px, weight, italic, sig)};
     auto it = _impl->metrics_cache.find(key);
     if (it != _impl->metrics_cache.end()) return it->second;
@@ -1907,14 +1928,14 @@ TextExtent FontEngine::extent(std::string_view text, FontFamily fam, float size_
     };
     {
         std::shared_lock<std::shared_mutex> slk(_impl->mu);
-        const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
+        const uint64_t sig = _impl->stack_sig_locked(fam, families);
         const auto it = _impl->extent_cache.find({sig, Impl::make_face_px(fam, px, weight, italic, sig)});
         TextExtent out;
         if (it != _impl->extent_cache.end() && read(it->second, out)) return out;
     }
     std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
-    const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
+    const uint64_t sig = _impl->stack_sig_locked(fam, families);
     const Impl::FaceSizeKey key{sig, Impl::make_face_px(fam, px, weight, italic, sig)};
     if (_impl->extent_cache.size() >= 512u && !_impl->extent_cache.count(key)) _impl->extent_cache.clear();
     Impl::ExtentTable& table = _impl->extent_cache[key];
@@ -1949,7 +1970,7 @@ std::shared_ptr<const GlyphBitmap> FontEngine::glyph_shared(uint32_t cp, FontFam
     const int px = Impl::to_glyph_px(size_px);
     {
         std::shared_lock<std::shared_mutex> slk(_impl->mu);
-        const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
+        const uint64_t sig = _impl->stack_sig_locked(fam, families);
         const Impl::GlyphCacheKey key{sig, cp, Impl::make_face_px(fam, px, weight, italic, sig)};
         auto it = _impl->cache.find(key);
         if (it != _impl->cache.end()) {
@@ -2166,7 +2187,7 @@ void FontEngine::fill_ascii_snapshot(FontFamily fam, float size_px, int weight, 
 void FontEngine::prewarm_glyphs(const std::vector<PrewarmGlyphReq>& reqs) {
     if (reqs.empty()) return;
     auto key_of = [&](const PrewarmGlyphReq& r) {
-        const uint64_t sig = _impl->compute_stack_sig_locked(r.family, r.families.get());
+        const uint64_t sig = _impl->stack_sig_locked(r.family, r.families.get());
         return Impl::GlyphCacheKey{sig, r.codepoint, Impl::make_face_px(r.family, Impl::to_glyph_px(r.size_px), r.weight, r.italic, sig)};
     };
     std::vector<const PrewarmGlyphReq*> missing;
@@ -2266,7 +2287,7 @@ bool FontEngine::declare_fonts(std::vector<FontFaceDecl> decls) {
         else face->state = (*old)->state;
     }
     _impl->declared = std::move(decls);
-    _impl->web_font_gen.fetch_add(1u, std::memory_order_relaxed);
+    _impl->families_changed();
     return true;
 }
 
@@ -2279,7 +2300,7 @@ void FontEngine::add_font(const FontFaceDecl& d) {
     const auto face = _impl->add_declared(d);
     if (font) _impl->set_font(face, std::move(font));
     _impl->declared.push_back(d);
-    _impl->web_font_gen.fetch_add(1u, std::memory_order_relaxed);
+    _impl->families_changed();
 }
 
 FontLoad FontEngine::font_load(const FontFaceDecl& d) const {
@@ -2423,7 +2444,7 @@ uint64_t FontEngine::font_cache_key(FontFamily fam, int weight, bool italic,
 #ifndef BRWSR_KRNL
     std::shared_lock<std::shared_mutex> slk(_impl->mu);
 #endif
-    const uint64_t sig = _impl->compute_stack_sig_locked(fam, families);
+    const uint64_t sig = _impl->stack_sig_locked(fam, families);
     const uint32_t w = (sig == 0)
         ? static_cast<uint32_t>(Impl::system_weight(weight))
         : static_cast<uint32_t>(std::clamp(weight, 1, 1000));

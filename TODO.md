@@ -19,7 +19,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] **Shared styles.** `ComputedStyle` has about 1.8 KB and is copied into every `LayoutBox`. The copies with their memory management are 25 to 35 % of a relayout; a table of 8,000 rows needs 303 MB. In work, first step: a shared reference. Then rare groups (grid, animation, mask, shadows, counters) behind copy-on-write pointers.
 - [ ] **Incremental layout.** Every change that may move something lays out the whole page: 14,000 instructions for each element, about 140 M for 10,000 elements, more than the time of a frame. Scripts that change and measure in turn suffer most. Comes after the shared styles, in steps, each compared box by box with a full layout.
 - [ ] [checked] Changes of `lang`, `dir`, `accesskey`, `draggable`, `onclick` and unknown attributes lay out the whole page, although no rule asks for them. Needs a list of the attributes that layout does read.
-- [ ] `compute_stack_sig_locked()` in `font.cc` builds the key of the font list again for each text: 4.8 % of the main thread on rakuten.
 - [ ] The cache of font metrics (512 entries) is emptied as a whole when it is full.
 - [ ] Limits that no saved page reached: 64 parsed sheets, 8 compiled rule sets, 24 connections (8 per origin), 128 timers per tick, frames of 16,384 px height, search for early files in the first 512 KB.
 

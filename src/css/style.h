@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -171,6 +172,25 @@ inline constexpr FontNumeric kFontNumeric[] = {{"lining-nums", "lnum"}, {"oldsty
 
 // Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
 
+// The last key that a font engine made of a list, for the state of its fonts that `tag` stands for. Threads may
+// share a list: halves of two writers do not match. A copy starts without one, as it is there to be changed.
+class FontKeyMemo {
+public:
+    FontKeyMemo() = default;
+    FontKeyMemo(const FontKeyMemo&) noexcept {}
+    FontKeyMemo& operator=(const FontKeyMemo&) noexcept { return set(0, 0), *this; }
+    bool get(uint64_t tag, uint64_t& key) const noexcept {
+        key = _key.load(std::memory_order_relaxed);
+        return (_check.load(std::memory_order_relaxed) ^ key) == tag;
+    }
+    void set(uint64_t tag, uint64_t key) const noexcept {
+        _key.store(key, std::memory_order_relaxed);
+        _check.store(tag ^ key, std::memory_order_relaxed);
+    }
+private:
+    mutable std::atomic<uint64_t> _key{0}, _check{0};
+};
+
 struct FontFamilyList {
     std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order
     bool generic = false;           // a generic family follows them
@@ -183,6 +203,7 @@ struct FontFamilyList {
     bool kerning = true;
     uint32_t scope = 0;             // the <iframe> whose @font-face rules count, 0 for the page
     std::string text;               // computed value of font-family
+    FontKeyMemo engine_key;
 
     bool empty() const noexcept { return names.empty(); }
     uint32_t key() const noexcept { return hash ^ no_synthesis ^ axes.hash ^ feature_hash ^ (kerning ? 0u : 0x9E3779B9u); }
