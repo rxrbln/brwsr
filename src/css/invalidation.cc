@@ -216,6 +216,9 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         case K::HostFn:
             if (inner) add_list(*inner, reach, has, true);
             break;
+        case K::HostContextFn: // the argument is for something around the host
+            if (inner) add_list(*inner, Reach{Reach::Self | Reach::Subtree, 0}, has, true);
+            break;
         case K::SlottedFn:
             // The argument is matched against the slotted element itself
             if (inner) add_list(*inner, Reach{Reach::Self, 0}, has, true);

@@ -4386,6 +4386,66 @@ void test_floats_without_room() {
 90 23 b 200 0 50 20 of 40)_");
 }
 
+// CSS Scoping 1 3.1; the answers are those of Chromium
+void test_host_context() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}</style><div id=z class=q><div class=t></div><section class=k><div class=t></div></section><div class=t id=o></div><div class="t k"></div></div><script>
+const S=[':host-context(.k) p{margin:3px}',':host-context(body) p{margin:3px}',':host-context(.q .k) p{margin:3px}',':host-context(.k){padding:1px}',':host-context(#y) p{margin:3px}',':host-context(.w) p{margin:3px}',':is(:host-context(.k)) p{margin:3px}',':host-context(.k) ::slotted(b){color:red}',':host-context(.k) p{color:red}:host p{color:blue}',':host(.k) p{color:red}:host-context(.k) p{color:blue}',':host-context(.k,.q) p{margin:3px}',':host-context(.k):hover p{margin:3px}',':host-context(slot) p{margin:3px}'];
+const all=[];document.querySelectorAll('.t').forEach((h,i)=>S.forEach(c=>{const e=document.createElement('div');e.className=h.className;e.innerHTML='<b>b</b>';e.attachShadow({mode:'open'}).innerHTML='<style>'+c+'</style><p>a</p><slot></slot>';all.push(e);if(h.id=='o'){if(!h.shadowRoot)h.attachShadow({mode:'open'}).innerHTML='<div class="w"><slot></slot></div>';(all.length%2?h:h.shadowRoot.firstChild).append(e)}else h.append(e)}));
+</script>)_",
+        R"_((()=>{const z=document.querySelector('body>div'),o=document.querySelectorAll('.t')[0].ownerDocument.getElementById('o');const g=()=>all.map(e=>{const p=getComputedStyle(e.shadowRoot.querySelector('p'));return [getComputedStyle(e).paddingTop,p.marginTop,p.color,getComputedStyle(e.firstChild).color].join(' ')});const a=g();z.classList.add('k');const b=g();z.classList.remove('k');z.id='y';const c=g();z.id='z';o.shadowRoot.firstChild.className='';const d=g();return a.map((x,i)=>i+' '+[x,b[i],c[i],d[i]].join(' | ')).join('\n')})())_", R"_(0 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+1 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+2 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+3 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+4 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+5 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+6 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+7 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+8 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0)
+9 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+10 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+11 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+12 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+13 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+14 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+15 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+16 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+17 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+18 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+19 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+20 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0)
+21 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0)
+22 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0)
+23 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+24 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+25 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+26 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+27 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+28 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+29 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+30 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+31 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+32 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+33 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+34 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0)
+35 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+36 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+37 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+38 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+39 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+40 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+41 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+42 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 1px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+43 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+44 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+45 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 3px rgb(0, 0, 0) rgb(0, 0, 0)
+46 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(255, 0, 0)
+47 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(255, 0, 0) rgb(0, 0, 0)
+48 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 255) rgb(0, 0, 0)
+49 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+50 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0)
+51 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0))_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -12414,6 +12474,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_host_context();
     test_floats_without_room();
     test_rects_of_slots();
     test_old_boxes_with_lines();
