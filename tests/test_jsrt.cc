@@ -780,12 +780,12 @@ void test_hostile_error_reports() {
     throws();
     CHECK(p.expect("log.sort().join()", "job,late"));
 
-    // The browser sets document.currentScript around each script
+    // Nor does one that replaces what the browser keeps around each script
     brwsr::Browser b(800, 600, true);
-    CHECK(b.load_html("<body><script>var n = 0; Object.defineProperty(document, '_currentScript', { set() { ++n; throw 1; } })</script><script>var after = 1</script></body>",
+    CHECK(b.load_html("<body><script>var n = 0; Object.defineProperty(document, 'currentScript', { get() { ++n; throw 1; }, set() { ++n; throw 1; } })</script><script>var after = 1</script></body>",
                       brwsr::Url::parse("http://127.0.0.1:1/")));
     std::string got;
-    CHECK(b.js_engine().eval("n > 1 && after", &got) && got == "1");
+    CHECK(b.js_engine().eval("n + after", &got) && got == "1");
 }
 
 // Every callback runs as the document whose script registered it, whoever causes the event

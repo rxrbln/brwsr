@@ -1300,7 +1300,7 @@ void test_frame_jobs_end() {
     {
         // Of the frame, of a frame in it, set by the page on its window, and those it set on the window of the page
         Framed p(head);
-        p.eval("box.innerHTML = " + quoted(Framed::box("x", "", "<script>var count = parent.count; { const w = window; " + named("x", jobs) + " } parent.setInterval(() => count('page'), 1);"
+        p.eval("box.innerHTML = " + quoted(Framed::box("x", "", "<body><script>var count = parent.count; { const w = window; " + named("x", jobs) + " } parent.setInterval(() => count('page'), 1);"
                                                                     "{ const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow; " + named("k", jobs) + " }</script>")) + "; 0");
         p.settle();
         p.eval("var x = document.getElementById('x'), w = x.contentWindow; w.setInterval(() => count('set'), 1); w.requestAnimationFrame(function f() { count('setdraw'); w.requestAnimationFrame(f); }); 0");
@@ -1344,7 +1344,7 @@ void test_frame_jobs_end() {
     {
         // In a frame with a runtime of its own
         Framed p(head + "<script>onmessage = e => count(e.data);</script>" +
-                 Framed::box("x", "sandbox=allow-scripts", "<script>const count = d => parent.postMessage(d, '*'); { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow;"
+                 Framed::box("x", "sandbox=allow-scripts", "<body><script>const count = d => parent.postMessage(d, '*'); { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow;"
                                                            "w.setInterval(() => count('inner'), 1); setInterval(() => count('outer'), 1); onmessage = () => k.remove(); }</script>"));
         CHECK(p.expect(rest(p), "inner,outer"));
         p.eval("document.getElementById('x').contentWindow.postMessage(1, '*'); 0");
@@ -1401,8 +1401,8 @@ void test_frame_removal_cases() {
     // By its own handlers: a frame of the page's origin, and one that a sandboxed frame has made
     for (const char* own : {"w.addEventListener('message', () => { w.frameElement.remove(); top.postMessage('after ' + d.body.localName, '*'); }); w.postMessage(1, '*');",
                             "w.setTimeout(() => { w.frameElement.remove(); top.postMessage('after ' + d.body.localName, '*'); }, 1);"}) {
-        Framed p(head + Framed::box("x", "", "<script>const w = window, d = document; " + std::string(own) + "</script>") +
-                 Framed::box("y", "sandbox=allow-scripts", "<script>(() => { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow, d = k.contentDocument; " + std::string(own) + " })();</script>"));
+        Framed p(head + Framed::box("x", "", "<body><script>const w = window, d = document; " + std::string(own) + "</script>") +
+                 Framed::box("y", "sandbox=allow-scripts", "<body><script>(() => { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow, d = k.contentDocument; " + std::string(own) + " })();</script>"));
         p.settle(10);
         CHECK(p.expect(p.eval("[log.join(), document.getElementById('x'), document.getElementById('y').contentWindow.length].join()"), "after body,after body,,0"));
         p.eval("document.getElementById('y').remove(); 0");
@@ -1421,7 +1421,7 @@ void test_frame_removal_cases() {
 }
 
 void test_frame_lifetime() {
-    const std::string busy = "<script>setInterval(() => parent.postMessage('tick', '*'), 1); const c = new MessageChannel(); parent.postMessage('port', '*', [c.port2]); c.port1.onmessage = () => {}; "
+    const std::string busy = "<body><script>setInterval(() => parent.postMessage('tick', '*'), 1); const c = new MessageChannel(); parent.postMessage('port', '*', [c.port2]); c.port1.onmessage = () => {}; "
                              "requestAnimationFrame(function f() { requestAnimationFrame(f); }); new Promise(() => {}); document.body.onclick = () => {};</script><p>x</p>";
     for (const char* end : {"x.remove()", "x.srcdoc = '<p>next</p>'", "x.parentNode.innerHTML = ''", "x.remove(); document.body.append(x)", "x.contentWindow.postMessage(1, '*'); x.remove()"}) {
         Framed p("<script>var n = 0, ports = []; onmessage = e => { n++; ports.push(...e.ports); };</script><div>" + Framed::box("x", "sandbox=allow-scripts", busy) + "</div>");
