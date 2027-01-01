@@ -113,7 +113,7 @@ void prewarm_areas(const DisplayList& dl, const PaintSnapshot& snap, FontEngine&
         if (!svg && (cmd.op != DrawOp::Text || cmd.text.empty())) continue;
         if (std::none_of(areas.begin(), areas.end(), [&](const PixelRect& a) { return touches(item.bounds, a); })) continue;
         if (svg) {
-            materialize_deferred_svg(*cmd.image, &fonts);
+            materialize_deferred_svg(*cmd.image, fonts);
             continue;
         }
         const float fsz = std::max(1.0f, cmd.font_size * item.scale);

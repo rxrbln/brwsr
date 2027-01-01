@@ -455,11 +455,12 @@ bool parse_viewbox(std::string_view vb, float& x, float& y, float& w, float& h) 
     return false;
 }
 
-bool parse_svg_px_length(std::string_view raw, float& out) {
+// `em` is the size of the font, that of the initial one where no style is known
+bool parse_svg_px_length(std::string_view raw, float& out, float em = 16.0f) {
     raw = trim_view(raw);
     if (raw.empty() || raw.back() == '%') return false;
     float v = 0.0f;
-    if (!parse_float(raw, v) || v <= 0.0f) return false;
+    if (!parse_float(raw, v)) return false;
 
     size_t u = 0;
     while (u < raw.size() && (is_ascii_digit(raw[u]) || raw[u] == '.' || raw[u] == '-' || raw[u] == '+')) ++u;
@@ -473,9 +474,9 @@ bool parse_svg_px_length(std::string_view raw, float& out) {
     if (ascii_ieq(unit, "pt")) { out = v * (96.0f / 72.0f); return true; }
     if (ascii_ieq(unit, "pc")) { out = v * 16.0f; return true; }
     if (ascii_ieq(unit, "q"))  { out = v * (96.0f / 101.6f); return true; }
-    // Of the initial font: no style reaches this place
-    if (ascii_ieq(unit, "em") || ascii_ieq(unit, "rem")) { out = v * 16.0f; return true; }
-    if (ascii_ieq(unit, "ex") || ascii_ieq(unit, "ch")) { out = v * 8.0f; return true; }
+    if (ascii_ieq(unit, "em")) { out = v * em; return true; }
+    if (ascii_ieq(unit, "rem")) { out = v * 16.0f; return true; }
+    if (ascii_ieq(unit, "ex") || ascii_ieq(unit, "ch")) { out = v * em * 0.5f; return true; }
     return false;
 }
 
@@ -1098,8 +1099,62 @@ float svg_length(const Node* n, std::string_view key, const SvgContext& ctx, flo
         const bool down = key == "height" || key == "y" || key == "y1" || key == "y2" || key == "cy" || key == "ry" || key == "dy";
         return v * 0.01f * (key == "r" ? std::hypot(ctx.vb_w, ctx.vb_h) * 0.70710678f : down ? ctx.vb_h : ctx.vb_w);
     }
-    parse_svg_px_length(raw, v);
+    parse_svg_px_length(raw, v, n->svg_font ? n->svg_font->size : 16.0f);
     return v;
+}
+
+// The geometry of a shape in user units, fine enough for a picture of this scale; none for other elements
+std::vector<Subpath> shape_outline(const Node* n, float scale, const SvgContext& ctx) {
+    std::vector<Subpath> polys;
+    const auto attr_f = [&](std::string_view k) { return svg_length(n, k, ctx, 0.0f); };
+    if (n->tag == "path" && n->has_attr("d")) {
+        parse_path_d(n->attr("d"), scale, polys);
+    } else if (n->tag == "rect") {
+        float x = attr_f("x"), y = attr_f("y"), rw = attr_f("width"), rh = attr_f("height");
+        if (rw > 0.0f && rh > 0.0f) {
+            bool has_rx = n->has_attr("rx"), has_ry = n->has_attr("ry");
+            float rx = has_rx ? std::max(0.0f, attr_f("rx")) : 0.0f;
+            float ry = has_ry ? std::max(0.0f, attr_f("ry")) : 0.0f;
+            if (has_rx && !has_ry) ry = rx;
+            else if (has_ry && !has_rx) rx = ry;
+            build_rounded_rect(x, y, rw, rh, rx, ry, scale, polys);
+        }
+    } else if (n->tag == "circle" || n->tag == "ellipse") {
+        float cx = attr_f("cx"), cy = attr_f("cy");
+        float rx = (n->tag == "circle") ? attr_f("r") : attr_f("rx");
+        float ry = (n->tag == "circle") ? rx : attr_f("ry");
+        if (rx > 0.0f && ry > 0.0f) {
+            const int segs = std::max(8, arc_segments(std::max(rx, ry) * scale, 2.0f * kSvgPi));
+            Subpath sp;
+            sp.closed = true;
+            sp.pts.reserve(static_cast<size_t>(segs));
+            for (int k = 0; k < segs; ++k) {
+                float a = 2.0f * kSvgPi * static_cast<float>(k) / static_cast<float>(segs);
+                sp.pts.emplace_back(cx + std::cos(a) * rx, cy + std::sin(a) * ry);
+            }
+            polys.push_back(std::move(sp));
+        }
+    } else if (n->tag == "polygon" || n->tag == "polyline") {
+        std::string_view pts_s = n->attr("points");
+        Subpath sp;
+        sp.closed = (n->tag == "polygon");
+        size_t p = 0;
+        auto next_f = [&](float& out) -> bool {
+            while (p < pts_s.size() && (is_ascii_space(pts_s[p]) || pts_s[p] == ',')) ++p;
+            size_t stp = p;
+            while (p < pts_s.size() && !is_ascii_space(pts_s[p]) && pts_s[p] != ',') ++p;
+            return p > stp && parse_float(pts_s.substr(stp, p - stp), out);
+        };
+        float x = 0, y = 0;
+        while (next_f(x) && next_f(y)) sp.pts.emplace_back(x, y);
+        if (sp.pts.size() >= 2) polys.push_back(std::move(sp));
+    } else if (n->tag == "line") {
+        Subpath sp;
+        sp.closed = false;
+        sp.pts = {{attr_f("x1"), attr_f("y1")}, {attr_f("x2"), attr_f("y2")}};
+        polys.push_back(std::move(sp));
+    }
+    return polys;
 }
 
 // The viewport of a nested <svg> or of a <symbol> that a <use> shows, for as long as its content is drawn
@@ -1190,6 +1245,10 @@ struct SvgTextRun {
     float x = 0.0f, y = 0.0f, w = 0.0f;
     float px = 1.0f; // pixels of the glyphs to a user unit
     SvgStyle st;
+    float cos = 1.0f, sin = 0.0f; // turned around its place, on a path
+
+    bool turned() const { return cos != 1.0f || sin != 0.0f; }
+    Mat2D turn() const { return {cos, sin, -sin, cos, x - cos * x + sin * y, y - sin * x - cos * y}; }
 
     float glyph_px() const { return st.font.size * px; }
     FontMetrics metrics(SvgContext& ctx) const { return ctx.fonts->metrics(st.font.family, glyph_px(), st.font.weight, st.font.italic, st.font.families.get()); }
@@ -1214,12 +1273,20 @@ SvgStyle svg_style_of(const Node* n, SvgContext& ctx) {
     return st;
 }
 
+bool is_text_part(const Node* n) { return n->is_element() && (n->tag == "tspan" || n->tag == "a" || n->tag == "textpath"); }
+
 // SVG 2, 11: lays out a <text>. `scale` is that of the picture
 std::vector<SvgTextRun> svg_text_runs(const Node* text, SvgStyle top, SvgContext& ctx, float scale) {
     std::vector<SvgTextRun> out;
     float x = 0.0f, y = 0.0f;
     size_t chunk = 0;
     bool space = true; // the last character, or the start
+    size_t to_come = 0; // characters that are not spaces
+    std::function<void(const Node*)> count = [&](const Node* n) {
+        if (n->is_text()) to_come += static_cast<size_t>(std::count_if(n->text.begin(), n->text.end(), [](char c) { return !is_ascii_space(c); }));
+        if (n == text || is_text_part(n)) for (const auto& ch : n->children) count(ch.get());
+    };
+    count(text);
     const auto end_chunk = [&] {
         if (chunk == out.size()) return;
         const std::string anchor = out[chunk].st.anchor;
@@ -1228,7 +1295,7 @@ std::vector<SvgTextRun> svg_text_runs(const Node* text, SvgStyle top, SvgContext
         for (size_t i = chunk; i < out.size(); ++i) out[i].x -= shift;
         chunk = out.size();
     };
-    const auto numbers = [&](const Node* n, std::string_view key) {
+    const auto numbers = [&](const Node* n, std::string_view key, float em) {
         std::vector<float> v;
         std::string_view s = n->attr(key);
         for (size_t p = 0; p < s.size();) {
@@ -1239,10 +1306,45 @@ std::vector<SvgTextRun> svg_text_runs(const Node* text, SvgStyle top, SvgContext
             const std::string_view one = s.substr(from, p - from);
             float f = 0.0f;
             if (one.back() == '%' && parse_float(one.substr(0, one.size() - 1), f)) f *= (key.back() == 'x' ? ctx.vb_w : ctx.vb_h) * 0.01f;
-            else if (!parse_svg_px_length(one, f)) break;
+            else if (!parse_svg_px_length(one, f, em)) break;
             v.push_back(f);
         }
         return v;
+    };
+    // A space at the end counts for nothing
+    const auto trim = [&] {
+        if (out.empty() || !out.back().text.ends_with(" ")) return;
+        SvgTextRun& last = out.back();
+        last.text.pop_back();
+        x -= last.w;
+        last.w = last.measure(ctx, last.text);
+        x += last.w;
+    };
+    // SVG 2, 11.8: what was laid out from `first` on goes along the path, a character at a time and by its middle
+    const auto bend = [&](size_t first, const PathTrack& track, const Mat2D& placed) {
+        std::vector<SvgTextRun> flat(std::make_move_iterator(out.begin() + static_cast<ptrdiff_t>(first)), std::make_move_iterator(out.end()));
+        out.resize(first);
+        for (const SvgTextRun& run : flat) {
+            float before = 0.0f;
+            for (size_t i = 0, next; i < run.text.size(); i = next) {
+                next = next_grapheme(run.text, i);
+                const float after = run.measure(ctx, std::string_view(run.text).substr(0, next)), middle = run.x + (before + after) * 0.5f;
+                const float w = after - before;
+                before = after;
+                if (middle < 0.0f || middle > track.length()) continue;
+                const PathTrack::Place at = track.at(middle);
+                const float dx = placed.a * at.cos + placed.c * at.sin, dy = placed.b * at.cos + placed.d * at.sin, len = std::hypot(dx, dy);
+                SvgTextRun one = run;
+                one.text = run.text.substr(i, next - i);
+                one.w = w;
+                if (len > 0.0f) one.cos = dx / len, one.sin = dy / len;
+                const auto [px, py] = placed.apply(at.x, at.y);
+                one.x = px - one.cos * w * 0.5f - one.sin * run.y;
+                one.y = py - one.sin * w * 0.5f + one.cos * run.y;
+                out.push_back(std::move(one));
+            }
+        }
+        chunk = out.size();
     };
     std::function<void(const Node*, SvgStyle, int)> walk = [&](const Node* n, SvgStyle st, int depth) {
         if (depth > 64 || stack_low()) return;
@@ -1250,7 +1352,9 @@ std::vector<SvgTextRun> svg_text_runs(const Node* text, SvgStyle top, SvgContext
         if (depth) apply_svg_style(n, st, ctx, fx);
         if (fx.display_none) return;
         st.opacity *= fx.opacity;
-        const std::vector<float> xs = numbers(n, "x"), ys = numbers(n, "y"), dx = numbers(n, "dx"), dy = numbers(n, "dy");
+        const bool on_path = n->tag == "textpath"; // and has no place of its own
+        const auto places = [&](std::string_view key) { return on_path ? std::vector<float>{} : numbers(n, key, st.font.size); };
+        const std::vector<float> xs = places("x"), ys = places("y"), dx = places("dx"), dy = places("dy");
         const size_t placed = std::max({xs.size(), ys.size(), dx.size(), dy.size()});
         size_t at = 0; // characters of this element so far
         const auto place = [&](size_t i) {
@@ -1274,11 +1378,32 @@ std::vector<SvgTextRun> svg_text_runs(const Node* text, SvgStyle top, SvgContext
             else if (b == "text-after-edge" || b == "after-edge" || b == "ideographic") run.y -= down;
             run.w = run.measure(ctx, part);
             x += run.w;
+            to_come -= std::min(to_come, static_cast<size_t>(std::count_if(part.begin(), part.end(), [](char c) { return c != ' '; })));
             out.push_back(std::move(run));
         };
         for (const auto& ch : n->children) {
             if (ch->is_element()) {
-                if (ch->tag == "tspan" || ch->tag == "a" || ch->tag == "textpath") walk(ch.get(), st, depth + 1);
+                if (ch->tag != "textpath" || on_path) {
+                    if (is_text_part(ch.get()) && ch->tag != "textpath") walk(ch.get(), st, depth + 1);
+                    continue;
+                }
+                const Node* path = ctx.find_by_id(extract_ref_id(ch->has_attr("href") ? ch->attr("href") : ch->attr("xlink:href")));
+                if (!path || !path->is_element()) continue;
+                const PathTrack track(shape_outline(path, 16.0f * std::max(1e-3f, scale), ctx));
+                if (!(track.length() > 0.0f)) continue;
+                end_chunk();
+                const size_t first = out.size();
+                x = svg_length(ch.get(), "startoffset", ctx);
+                if (std::string_view raw = trim_view(ch->attr("startoffset")); raw.ends_with("%") && parse_float(raw, x)) x *= track.length() * 0.01f;
+                else if (float all = 0.0f; parse_float(path->attr("pathlength"), all) && all > 0.0f) x *= track.length() / all;
+                y = 0.0f;
+                walk(ch.get(), st, depth + 1);
+                if (!to_come && out.size() > first) trim();
+                end_chunk();
+                const Mat2D placed = own_transform(path, ctx);
+                bend(first, track, placed);
+                const PathTrack::Place end = track.at(track.length());
+                std::tie(x, y) = placed.apply(end.x, end.y);
                 continue;
             }
             if (!ch->is_text()) continue;
@@ -1299,14 +1424,7 @@ std::vector<SvgTextRun> svg_text_runs(const Node* text, SvgStyle top, SvgContext
         }
     };
     walk(text, std::move(top), 0);
-    // A space at the end counts for nothing
-    if (!out.empty() && out.back().text.ends_with(" ")) {
-        SvgTextRun& last = out.back();
-        last.text.pop_back();
-        x -= last.w;
-        last.w = last.measure(ctx, last.text);
-        x += last.w;
-    }
+    trim();
     end_chunk();
     return out;
 }
@@ -1368,7 +1486,12 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
         }
         for (const SvgTextRun& r : svg_text_runs(n, svg_style_of(n, ctx), ctx, m.scale_factor() * exact_scale)) {
             const FontMetrics fm = r.metrics(ctx);
-            expand_local_rect(r.x, r.y - fm.ascent / r.px, r.w, (fm.ascent + fm.descent) / r.px);
+            const float top = r.y - fm.ascent / r.px, high = (fm.ascent + fm.descent) / r.px;
+            const Mat2D turn = r.turn();
+            for (const auto& [x, y] : {std::pair{r.x, top}, {r.x + r.w, top}, {r.x + r.w, top + high}, {r.x, top + high}}) {
+                const auto at = turn.apply(x, y);
+                expand_pt(at.first, at.second);
+            }
         }
         return;
     } else if (n->tag == "use") {
@@ -1811,7 +1934,8 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
     raster_polys(rgba, w, h, rect_poly({x0, y0, x1 - x0, y1 - y0}, m), Color::white(), opacity, false, nullptr, &tile);
 }
 
-void draw_svg_text(const SvgTextRun& run, const Node* site, const Mat2D& m, SvgContext& ctx, uint8_t* rgba, int w, int h) {
+void draw_svg_text(const SvgTextRun& run, const Node* site, const Mat2D& place, SvgContext& ctx, uint8_t* rgba, int w, int h) {
+    const Mat2D m = run.turned() ? place.mul(run.turn()) : place;
     const SvgStyle& st = run.st;
     const SvgFont& f = st.font;
     if (!st.visible) return;
@@ -1847,8 +1971,8 @@ void draw_svg_text(const SvgTextRun& run, const Node* site, const Mat2D& m, SvgC
         outline = stroke_outline(shapes, line, m, {0, 0, w, h});
     }
     for (Subpath& sp : shapes) for (auto& pt : sp.pts) pt = m.apply(pt.first, pt.second);
-    if (st.has_fill) paint_polys(rgba, w, h, shapes, site, st.fill_grad, st.fill, eff_op, false, m, box, st.current_color, ctx);
-    if (!outline.empty()) paint_polys(rgba, w, h, outline, site, st.stroke_grad, st.stroke, st.opacity * st.stroke_opacity, false, m, box, st.current_color, ctx);
+    if (st.has_fill) paint_polys(rgba, w, h, shapes, site, st.fill_grad, st.fill, eff_op, false, place, box, st.current_color, ctx);
+    if (!outline.empty()) paint_polys(rgba, w, h, outline, site, st.stroke_grad, st.stroke, st.opacity * st.stroke_opacity, false, place, box, st.current_color, ctx);
 }
 
 void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
@@ -1992,56 +2116,11 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             draw_image(n, m, st.opacity, ctx, rgba, w, h);
             return;
         }
-        if (n->tag == "path" && n->has_attr("d")) {
-            parse_path_d(n->attr("d"), scale, polys);
-        } else if (n->tag == "rect") {
-            float x = attr_f("x"), y = attr_f("y"), rw = attr_f("width"), rh = attr_f("height");
-            if (rw > 0.0f && rh > 0.0f) {
-                bool has_rx = n->has_attr("rx"), has_ry = n->has_attr("ry");
-                float rx = has_rx ? std::max(0.0f, attr_f("rx")) : 0.0f;
-                float ry = has_ry ? std::max(0.0f, attr_f("ry")) : 0.0f;
-                if (has_rx && !has_ry) ry = rx;
-                else if (has_ry && !has_rx) rx = ry;
-                build_rounded_rect(x, y, rw, rh, rx, ry, scale, polys);
-            }
-        } else if (n->tag == "circle" || n->tag == "ellipse") {
-            float cx = attr_f("cx"), cy = attr_f("cy");
-            float rx = (n->tag == "circle") ? attr_f("r") : attr_f("rx");
-            float ry = (n->tag == "circle") ? rx : attr_f("ry");
-            if (rx > 0.0f && ry > 0.0f) {
-                const int segs = std::max(8, arc_segments(std::max(rx, ry) * scale, 2.0f * kSvgPi));
-                Subpath sp;
-                sp.closed = true;
-                sp.pts.reserve(static_cast<size_t>(segs));
-                for (int k = 0; k < segs; ++k) {
-                    float a = 2.0f * kSvgPi * static_cast<float>(k) / static_cast<float>(segs);
-                    sp.pts.emplace_back(cx + std::cos(a) * rx, cy + std::sin(a) * ry);
-                }
-                polys.push_back(std::move(sp));
-            }
-        } else if (n->tag == "polygon" || n->tag == "polyline") {
-            std::string_view pts_s = n->attr("points");
-            Subpath sp;
-            sp.closed = (n->tag == "polygon");
-            size_t p = 0;
-            auto next_f = [&](float& out) -> bool {
-                while (p < pts_s.size() && (is_ascii_space(pts_s[p]) || pts_s[p] == ',')) ++p;
-                size_t stp = p;
-                while (p < pts_s.size() && !is_ascii_space(pts_s[p]) && pts_s[p] != ',') ++p;
-                return p > stp && parse_float(pts_s.substr(stp, p - stp), out);
-            };
-            float x = 0, y = 0;
-            while (next_f(x) && next_f(y)) sp.pts.emplace_back(x, y);
-            if (sp.pts.size() >= 2) polys.push_back(std::move(sp));
-        } else if (n->tag == "line") {
-            Subpath sp;
-            sp.closed = false;
-            sp.pts = {{attr_f("x1"), attr_f("y1")}, {attr_f("x2"), attr_f("y2")}};
-            polys.push_back(std::move(sp));
-        } else if (n->tag == "text" && ctx.fonts) {
+        if (n->tag == "text" && ctx.fonts) {
             for (const SvgTextRun& run : svg_text_runs(n, st, ctx, scale)) draw_svg_text(run, n, m, ctx, rgba, w, h);
             return;
         }
+        polys = shape_outline(n, scale, ctx);
 
         if (!polys.empty()) {
             float bx0 = 0, by0 = 0, bx1 = 0, by1 = 0;
@@ -2052,6 +2131,12 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             std::vector<Subpath> outline;
             if (st.has_stroke && st.stroke_w > 0.0f) {
                 st.line.width = st.stroke_w;
+                // Dashes are in the units that the author gave the path
+                if (float all = 0.0f; !st.line.dash.empty() && parse_float(n->attr("pathlength"), all) && all > 0.0f) {
+                    const float k = PathTrack(polys).length() / all;
+                    for (float& d : st.line.dash) d *= k;
+                    st.line.dash_offset *= k;
+                }
                 outline = stroke_outline(polys, st.line, m, {0, 0, w, h});
             }
 
@@ -2191,8 +2276,8 @@ struct SvgPicture {
         }
 
         float attr_w = 0, attr_h = 0;
-        bool has_aw = svg_node->has_attr("width") && parse_svg_px_length(svg_node->attr("width"), attr_w);
-        bool has_ah = svg_node->has_attr("height") && parse_svg_px_length(svg_node->attr("height"), attr_h);
+        bool has_aw = svg_node->has_attr("width") && parse_svg_px_length(svg_node->attr("width"), attr_w) && attr_w > 0.0f;
+        bool has_ah = svg_node->has_attr("height") && parse_svg_px_length(svg_node->attr("height"), attr_h) && attr_h > 0.0f;
 
         natural = {has_aw, has_ah, has_aw && has_ah};
         const float vb_ratio = has_vb && ascii_lower(trim_view(svg_node->attr("preserveaspectratio"))).find("none") == std::string::npos ? vbw / vbh : 0.0f;

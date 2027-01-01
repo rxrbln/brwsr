@@ -9554,7 +9554,7 @@ void test_phase1_gfx_webgl_svg_avif_woff_security() {
             CHECK(deferred_img->deferred_svg->node->owner_doc == nullptr);
         }
         // Original Document, StyleMap, and LayoutBox are now completely destroyed!
-        CHECK(materialize_deferred_svg(*deferred_img, &fonts));
+        CHECK(materialize_deferred_svg(*deferred_img, fonts));
         CHECK(deferred_img->valid());
         CHECK(!deferred_img->has_deferred_svg.load(std::memory_order_acquire));
         CHECK(deferred_img->width == 32 && deferred_img->height == 32);

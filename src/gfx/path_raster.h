@@ -92,6 +92,20 @@ using CoverageRow = std::function<void(int y, int x0, int x1, const uint8_t* cov
 // Scan-converts polygons with exact area coverage.
 void fill_path(const std::vector<Subpath>& polys, bool evenodd, const PixelRect& clip, const CoverageRow& row);
 
+// Places by their distance along a path, over all of its parts
+class PathTrack {
+public:
+    struct Place { float x = 0.0f, y = 0.0f, cos = 1.0f, sin = 0.0f; }; // and the direction there
+    explicit PathTrack(const std::vector<Subpath>& polys);
+    float length() const { return _pieces.empty() ? 0.0f : static_cast<float>(_pieces.back().from + _pieces.back().len); }
+    Place at(float distance) const; // the nearest end outside of the path
+
+private:
+    struct Piece { double from, len; Place start; };
+    std::vector<Piece> _pieces;
+    Place _start; // of a path without a length
+};
+
 bool point_in_path(const std::vector<Subpath>& polys, bool evenodd, float x, float y);
 
 } // namespace brwsr

@@ -1286,7 +1286,7 @@ private:
             break;
         case DrawOp::Image:
             if (cmd.image && cmd.image->has_deferred_svg.load(std::memory_order_acquire))
-                materialize_deferred_svg(*cmd.image, &_fonts);
+                materialize_deferred_svg(*cmd.image, _fonts);
             draw_image(sf, cmd, r, cr);
             break;
         case DrawOp::PushClip:

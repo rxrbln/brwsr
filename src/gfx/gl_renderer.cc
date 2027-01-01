@@ -1573,7 +1573,7 @@ struct GlRenderer::Impl {
                 Rect r = view.map(cmd.rect);
                 if (!cmd.image || !visible(r, clips.back(), 1.0f)) break;
                 if (cmd.image->has_deferred_svg.load(std::memory_order_acquire)) {
-                    materialize_deferred_svg(*cmd.image, &fonts);
+                    materialize_deferred_svg(*cmd.image, fonts);
                 }
                 int img_w = 0, img_h = 0;
                 {

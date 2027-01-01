@@ -222,7 +222,7 @@ void Browser::note_svg_values(const Node* n, const StyleMap& styles) {
 bool Browser::mark_svg(const Node* n) {
     const Node* svg = outer_svg(n);
     if (!_layout || !svg) return false;
-    if (!_svg_users) _svg_users = std::make_unique<SvgUsers>(svg_users(*_layout));
+    if (!_svg_users) _svg_users = std::make_unique<SvgUsers>(svg_users(*_layout, _fonts));
     if (_svg_users->masks.count(svg)) return false;
     _marked_svgs.insert(svg);
     if (const auto it = _svg_users->by_svg.find(svg); it != _svg_users->by_svg.end()) _marked_svgs.insert(it->second.begin(), it->second.end());

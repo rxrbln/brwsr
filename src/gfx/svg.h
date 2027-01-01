@@ -50,6 +50,6 @@ std::shared_ptr<Image> draw_svg_mask(const SvgMaskUse& use, FontEngine* fonts, R
 std::shared_ptr<Image> svg_at_size(const std::shared_ptr<Image>& img, float w, float h);
 
 // Materializes a deferred below-the-fold inline <svg> Image on demand (thread-safe).
-bool materialize_deferred_svg(Image& img, FontEngine* fonts = nullptr);
+bool materialize_deferred_svg(Image& img, FontEngine& fonts);
 
 } // namespace brwsr

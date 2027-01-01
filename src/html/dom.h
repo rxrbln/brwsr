@@ -421,7 +421,7 @@ struct Document {
     uint64_t _svg_gen = 1;   // raised when something in an <svg> or the rules for it change, or an <svg> joins or leaves
     // Hashes of what each <svg> draws, by node id, as long as both counts stay
     struct SvgHashes {
-        uint64_t svg_gen = 0, names_gen = 0;
+        uint64_t svg_gen = 0, names_gen = 0, fonts_gen = 0;
         std::unordered_map<uint32_t, uint64_t> of;
     };
     mutable SvgHashes _svg_hashes;

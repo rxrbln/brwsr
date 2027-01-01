@@ -578,6 +578,45 @@ void test_auto_descriptors() {
     }
 }
 
+// SVG 2, 11.8: text along a path, and places of text in units of its font; its web font comes late. Values of Chromium
+void test_svg_text_path() {
+    struct Case { const char* svg; int box[4], ink; }; // left, right, top, bottom and the dark pixels
+    const std::vector<Case> cases = {
+        {R"_(<path id=a1 d='M10,50 H190'/><text><textPath href='#a1' startOffset='50%' text-anchor=middle>AAA</textPath></text>)_", {79, 119, 34, 50}, 576},
+        {R"_(<path id=a2 d='M10,40 H70 V85'/><text><textPath xlink:href='#a2'>AAAAAAAAAAAAA</textPath></text>)_", {10, 86, 24, 90}, 1536},
+        {R"_(<path id=a3 d='M10,40 H100' transform='translate(20 10) rotate(20)'/><text><textPath href='#a3'>AAA</textPath></text>)_", {16, 58, 36, 64}, 575},
+        {R"_(<path id=a4 d='M10,50 H190' pathLength=10 /><text text-anchor=end><textPath href='#a4' startOffset=5> AA </textPath> </text>)_", {72, 98, 34, 50}, 384},
+        {R"_(<path id=a5 d='M10,50 H90'/><text><textPath href='#a5'>A<tspan dy=-10>A</tspan>A</textPath>A</text>)_", {10, 102, 24, 50}, 768},
+        {R"_(<text x=10 y=50>A<textPath href='#none'>AAA</textPath></text>)_", {10, 22, 34, 50}, 192},
+        {R"_(<path id=a7 d='M50,50 H10'/><text><textPath href='#a7' startOffset=-20>AAA</textPath></text>)_", {30, 56, 50, 66}, 384},
+        {R"_(<text x='-5' y=50 dy='-.5em'>AA</text>)_", {0, 21, 24, 40}, 304},
+        {R"_(<text x='20 60 0' y=50 dy='0 5 -1em'>AAA</text>)_", {0, 72, 19, 55}, 576},
+        {R"_(<line x1=10 y1=50 x2=190 y2=50 pathLength=100 stroke=black stroke-width=6 stroke-dasharray=25 stroke-dashoffset=-25 />)_", {55, 190, 47, 53}, 540},
+        {R"_(<circle cx=100 cy=50 r=40 pathLength=4 fill=none stroke=black stroke-width=6 stroke-dasharray='1 3' />)_", {100, 143, 50, 93}, 378},
+    };
+    std::string body;
+    for (size_t i = 0; i < cases.size(); ++i) body += "<svg width=200 height=100 style='top:" + std::to_string(i * 100) + "px'>" + cases[i].svg + "</svg>";
+    const int height = static_cast<int>(cases.size()) * 100;
+    Browser b(200, height, true);
+    b.load_html("<!doctype html><style>@font-face{font-family:F;src:url(" + data_url(make_font({{'A', 700, 600, 800}})) + ")}body{margin:0;background:#fff}svg{position:absolute;left:0;font:20px F}path{fill:none}</style>" + body,
+                Url::parse("https://path.test/"));
+    for (int i = 0; i < 3; ++i) {
+        b.update();
+        b.render_software();
+    }
+    for (size_t i = 0; i < cases.size(); ++i) {
+        int box[4] = {200, 0, 100, 0}, ink = 0;
+        for (int y = 0; y < 100; ++y) for (int x = 0; x < 200; ++x) {
+            if (b.software_renderer().pixels()[((i * 100 + static_cast<size_t>(y)) * 200 + static_cast<size_t>(x)) * 4] >= 128) continue;
+            box[0] = std::min(box[0], x), box[1] = std::max(box[1], x + 1), box[2] = std::min(box[2], y), box[3] = std::max(box[3], y + 1);
+            ++ink;
+        }
+        const bool same = std::equal(box, box + 4, cases[i].box, [](int a, int o) { return std::abs(a - o) <= 1; }) && std::abs(ink - cases[i].ink) <= cases[i].ink / 50;
+        if (!same) std::fprintf(stderr, "  %s: got %d.%d.%d.%d %d\n", cases[i].svg, box[0], box[1], box[2], box[3], ink);
+        CHECK(same);
+    }
+}
+
 // local() takes an installed font by its full or its PostScript name; without one the next source is used
 void test_local_fonts() {
     for (const SystemFont& f : system_fonts()) {
@@ -1247,6 +1286,7 @@ void run_font_tests() {
     test_standard_font();
     test_own_style();
     test_auto_descriptors();
+    test_svg_text_path();
     test_local_fonts();
     test_early_layout();
     test_script_fonts();

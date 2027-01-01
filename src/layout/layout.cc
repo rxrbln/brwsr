@@ -181,7 +181,7 @@ void collect_svg_refs(const Node* n, const std::shared_ptr<const Image>& file, s
 }
 
 // Returns whether it is the same for all variables, and no other file has a part of it
-bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, const CustomPropMap* vars, uint64_t& h, std::vector<SvgRef>& refs,
+bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, const CustomPropMap* vars, const FontEngine& fonts, uint64_t& h, std::vector<SvgRef>& refs,
                    std::unordered_set<const Node*>& seen) {
     bool fixed = true;
     std::string value;
@@ -207,6 +207,7 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
                 for (const float v : {f->size, f->spacing.letter, f->spacing.word, static_cast<float>(f->weight), static_cast<float>(f->italic), static_cast<float>(f->family)})
                     hash_fnv1a_bytes(h, std::string_view(reinterpret_cast<const char*>(&v), sizeof v));
                 h = (h ^ (f->families ? f->families->key() : 0u)) * 1099511628211ull;
+                h = (h ^ fonts.font_cache_key(f->family, f->weight, f->italic, f->families.get())) * 1099511628211ull;
             }
         } else if (n->is_text()) {
             hash_fnv1a_bytes(h, n->text);
@@ -216,23 +217,24 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
 }
 
 // Everything that decides what an <svg> looks like, with what it refers to elsewhere; `files` tells if that is in other files
-uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, bool* files = nullptr, std::unordered_set<const Node*>* targets = nullptr) {
+uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, const FontEngine& fonts, bool* files = nullptr, std::unordered_set<const Node*>* targets = nullptr) {
     const Document* const doc = svg->connected ? svg->owner_doc : nullptr;
     if (doc) {
         auto& kept = doc->_svg_hashes;
-        if (kept.svg_gen != doc->_svg_gen || kept.names_gen != doc->_names_gen) kept = {doc->_svg_gen, doc->_names_gen, {}};
+        const uint64_t fonts_gen = fonts.web_font_generation();
+        if (kept.svg_gen != doc->_svg_gen || kept.names_gen != doc->_names_gen || kept.fonts_gen != fonts_gen) kept = {doc->_svg_gen, doc->_names_gen, fonts_gen, {}};
         else if (const auto it = kept.of.find(svg->id); it != kept.of.end() && !targets) return it->second;
     }
     uint64_t h = 14695981039346656037ull;
     std::vector<SvgRef> refs;
     std::unordered_set<const Node*> seen;
-    bool keep = hash_svg_tree(svg, nullptr, vars, h, refs, seen);
+    bool keep = hash_svg_tree(svg, nullptr, vars, fonts, h, refs, seen);
     for (size_t i = 0; i < refs.size(); ++i) {
         const SvgRef ref = refs[i]; // the list grows
         if (files && (ref.file || ref.own_page)) *files = true;
         const Node* target = ref.target(svg->owner_doc);
         if (targets && target && !ref.file) targets->insert(target);
-        if (target && seen.insert(target).second) keep = hash_svg_tree(target, ref.file, vars, h, refs, seen) && in_svg(target) && keep;
+        if (target && seen.insert(target).second) keep = hash_svg_tree(target, ref.file, vars, fonts, h, refs, seen) && in_svg(target) && keep;
     }
     if (doc && keep) doc->_svg_hashes.of.emplace(svg->id, h);
     return h;
@@ -318,8 +320,8 @@ std::mutex g_svg_cache_mu;
 #endif
 SvgRasterCache* g_svg_cache = nullptr;
 
-std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, bool open, const SvgColors& colors, const CustomPropMap* vars) {
-    const uint64_t chash = hash_svg(node, vars);
+std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, bool open, const SvgColors& colors, const CustomPropMap* vars, const FontEngine& fonts) {
+    const uint64_t chash = hash_svg(node, vars, fonts);
     const SvgCacheKey key{chash, tw, th, open, colors};
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(g_svg_cache_mu);
@@ -364,9 +366,9 @@ std::shared_ptr<Image> store_svg(const SvgCacheKey& key, std::shared_ptr<Image> 
     return raw->img;
 }
 
-std::shared_ptr<Image> draw_svg_mask_cached(const SvgMaskUse& use, FontEngine* fonts, Rect& at) {
+std::shared_ptr<Image> draw_svg_mask_cached(const SvgMaskUse& use, FontEngine& fonts, Rect& at) {
     if (!use.mask) return nullptr;
-    uint64_t h = hash_svg(use.mask, use.vars.get());
+    uint64_t h = hash_svg(use.mask, use.vars.get(), fonts);
     for (const float v : {use.box.w, use.box.h, use.limit.x, use.limit.y, use.limit.w, use.limit.h, static_cast<float>(use.mode)}) {
         uint32_t bits = 0;
         std::memcpy(&bits, &v, sizeof bits);
@@ -383,7 +385,7 @@ std::shared_ptr<Image> draw_svg_mask_cached(const SvgMaskUse& use, FontEngine* f
             return it->second->img;
         }
     }
-    auto img = draw_svg_mask(use, fonts, at);
+    auto img = draw_svg_mask(use, &fonts, at);
     return img ? store_svg(key, std::move(img), at) : nullptr;
 }
 
@@ -391,9 +393,9 @@ std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node);
 
 // `keep`: the same picture may be wanted again, unlike one step of an animation
 std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, bool open, const SvgColors& colors,
-                                             const std::shared_ptr<const CustomPropMap>& vars, FontEngine* fonts, bool keep = true) {
+                                             const std::shared_ptr<const CustomPropMap>& vars, FontEngine& fonts, bool keep = true) {
     bool files = false;
-    const uint64_t chash = hash_svg(node, vars.get(), &files);
+    const uint64_t chash = hash_svg(node, vars.get(), fonts, &files);
     const SvgCacheKey key{chash, tw, th, open, colors};
     {
 #ifndef BRWSR_KRNL
@@ -410,7 +412,7 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, bo
     auto svg_img = std::make_shared<Image>();
     std::shared_ptr<const Node> copy; // has the parts of other files in it
     if (files && (copy = clone_svg_subtree_detached(node))) node = copy.get();
-    if (!rasterize_svg_node(node, tw, th, colors, *svg_img, fonts, vars, false, open)) return nullptr;
+    if (!rasterize_svg_node(node, tw, th, colors, *svg_img, &fonts, vars, false, open)) return nullptr;
     return keep ? store_svg(key, std::move(svg_img)) : svg_img;
 }
 
@@ -7920,10 +7922,10 @@ void draw_svg_box(LayoutBox& b, FontEngine& fonts, SvgDrawing how) {
     const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current, b.style.dark, b.style.svg};
     const bool open = b.style.overflow_x == Overflow::Visible && b.style.overflow_y == Overflow::Visible;
     if (how != SvgDrawing::Later) {
-        b.image = rasterize_svg_cached(b.node, tw, th, open, colors, b.style.custom_props, &fonts, how == SvgDrawing::Now);
+        b.image = rasterize_svg_cached(b.node, tw, th, open, colors, b.style.custom_props, fonts, how == SvgDrawing::Now);
         return;
     }
-    if (auto cached = lookup_svg_cached(b.node, tw, th, open, colors, b.style.custom_props.get())) {
+    if (auto cached = lookup_svg_cached(b.node, tw, th, open, colors, b.style.custom_props.get(), fonts)) {
         b.image = std::move(cached);
         return;
     }
@@ -7950,7 +7952,7 @@ const Node* outer_svg(const Node* n) {
     return svg;
 }
 
-SvgUsers svg_users(const LayoutBox& root) {
+SvgUsers svg_users(const LayoutBox& root, const FontEngine& fonts) {
     SvgUsers out;
     std::unordered_set<const Node*> targets;
     std::vector<const LayoutBox*> todo{&root};
@@ -7961,7 +7963,7 @@ SvgUsers svg_users(const LayoutBox& root) {
         if (!b->node || !b->node->is_element()) continue;
         targets.clear();
         const bool picture = b->node->tag == "svg";
-        if (picture) hash_svg(b->node, b->style.custom_props.get(), nullptr, &targets);
+        if (picture) hash_svg(b->node, b->style.custom_props.get(), fonts, nullptr, &targets);
         if (b->style.mask)
             for (const FillImage& i : b->style.mask->images)
                 if (const Node* m = i.element.empty() ? nullptr : b->node->owner_doc->get_element_by_id(i.element)) out.masks.insert(outer_svg(m));
@@ -7978,7 +7980,7 @@ void clear_svg_raster_cache() {
     if (g_svg_cache) g_svg_cache->clear();
 }
 
-bool materialize_deferred_svg(Image& img, FontEngine* fonts) {
+bool materialize_deferred_svg(Image& img, FontEngine& fonts) {
     if (!img.has_deferred_svg.load(std::memory_order_acquire)) {
         return img.valid();
     }
@@ -8233,7 +8235,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                         use.current = of->second.color;
                         use.vars = of->second.custom_props;
                     }
-                    b.mask_images[i] = draw_svg_mask_cached(use, &fonts, b.mask_areas[i]);
+                    b.mask_images[i] = draw_svg_mask_cached(use, fonts, b.mask_areas[i]);
                 }
             }
         };

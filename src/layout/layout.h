@@ -190,7 +190,7 @@ struct SvgUsers {
     std::unordered_map<const Node*, std::unordered_set<const Node*>> by_svg;
     std::unordered_set<const Node*> masks;
 };
-SvgUsers svg_users(const LayoutBox& root);
+SvgUsers svg_users(const LayoutBox& root, const FontEngine& fonts);
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts); // in px
 float tab_width(const ComputedStyle& st, float space, float from); // of a tab that begins `from` the edge of the block

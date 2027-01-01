@@ -713,4 +713,32 @@ bool point_in_path(const std::vector<Subpath>& polys, bool evenodd, float x, flo
     return evenodd ? (winding & 1) != 0 : winding != 0;
 }
 
+PathTrack::PathTrack(const std::vector<Subpath>& polys) {
+    double from = 0.0;
+    for (const Subpath& p : polys) {
+        if (p.pts.empty()) continue;
+        if (&p == &polys.front()) _start = {p.pts[0].first, p.pts[0].second};
+        for (size_t i = 0, n = p.pts.size(); i + (p.closed ? 0 : 1) < n; ++i) {
+            const auto& [x, y] = p.pts[i];
+            const auto& to = p.pts[(i + 1) % n];
+            const double dx = static_cast<double>(to.first) - static_cast<double>(x), dy = static_cast<double>(to.second) - static_cast<double>(y), len = std::hypot(dx, dy);
+            if (!(len > 0.0)) continue;
+            _pieces.push_back({from, len, {x, y, static_cast<float>(dx / len), static_cast<float>(dy / len)}});
+            from += len;
+        }
+    }
+}
+
+PathTrack::Place PathTrack::at(float distance) const {
+    if (_pieces.empty()) return _start;
+    const double want = static_cast<double>(distance);
+    auto p = std::upper_bound(_pieces.begin(), _pieces.end(), want, [](double v, const Piece& o) { return v < o.from; });
+    if (p != _pieces.begin()) --p;
+    const float along = static_cast<float>(std::clamp(want - p->from, 0.0, p->len));
+    Place out = p->start;
+    out.x += out.cos * along;
+    out.y += out.sin * along;
+    return out;
+}
+
 } // namespace brwsr
