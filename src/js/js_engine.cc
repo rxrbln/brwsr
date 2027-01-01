@@ -385,6 +385,7 @@ struct DomBridge {
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::FrameNavigateHandler* frame_navigate_handler = nullptr;
     JsEngine::FrameUrlHandler* frame_url_handler = nullptr;
+    JsEngine::WindowTargetHandler* window_target_handler = nullptr;
     JsEngine::UrlHandler* url_handler = nullptr;
     JsEngine::ActivationHandlers* activation = nullptr;
     JsEngine::EvalPolicy* eval_policy = nullptr;
@@ -10061,7 +10062,7 @@ R"JS(
   G.scroll = function scroll(x, y) { _H.__brwsr_scroll_call(G.document, arguments, false); };
   G.scrollTo = function scrollTo(x, y) { _H.__brwsr_scroll_call(G.document, arguments, false); };
   G.scrollBy = function scrollBy(x, y) { _H.__brwsr_scroll_call(G.document, arguments, true); };
-  G.open = function() { return null; }; G.close = function() {};
+  G.open = _openWindow; G.close = function() {};
   G.focus = function() {}; G.blur = function() {};
   G.alert = function() {}; G.confirm = function() { return false; };
   G.prompt = function() { return null; }; G.print = function() {};
@@ -25463,6 +25464,7 @@ struct JsEngine::Impl {
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::FrameNavigateHandler frame_navigate_handler;
     JsEngine::FrameUrlHandler frame_url_handler;
+    JsEngine::WindowTargetHandler window_target_handler;
     JsEngine::UrlHandler url_handler;
     JsEngine::ActivationHandlers activation;
     JsEngine::EvalPolicy eval_policy;
@@ -25886,9 +25888,10 @@ void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
 }
 
-void JsEngine::set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url) {
+void JsEngine::set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url, WindowTargetHandler target) {
     _impl->frame_navigate_handler = std::move(navigate);
     _impl->frame_url_handler = std::move(url);
+    _impl->window_target_handler = std::move(target);
 }
 
 // Attributes with scripts and links to them count, an element made later needs a script first
@@ -26173,6 +26176,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.pointers = &pointers;
     st->bridge.navigate_handler = &navigate_handler;
     st->bridge.frame_navigate_handler = &frame_navigate_handler;
+    st->bridge.window_target_handler = &window_target_handler;
     st->bridge.frame_url_handler = &frame_url_handler;
     st->bridge.url_handler = &url_handler;
     st->bridge.activation = &activation;
@@ -28413,7 +28417,7 @@ NodeRef JsEngine::pointer_target(const NodeRef& hit, const DomPointerEvent&) { r
 void JsEngine::pointer_up(const DomPointerEvent&) {}
 bool JsEngine::validate_form(Node* form) { return !form || !is_invalid(*form); }
 void JsEngine::set_navigate_handler(NavigateHandler) {}
-void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler) {}
+void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler, WindowTargetHandler) {}
 void JsEngine::frame_loaded(Node*, std::string_view, int, int) {}
 void JsEngine::start_frame(Node*) {}
 void JsEngine::frame_resized(const Node&, int, int) {}

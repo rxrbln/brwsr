@@ -242,6 +242,15 @@ void init_frame_windows(DomBridge* b) {
         if (!frame->iframe_doc) return JS_UNDEF;
         return in_runtime(br, frame->iframe_doc.get()) && is_iframe_same_origin(br, frame) ? JS_UNDEF : fromNum(enter_window(*br->engine, frame));
     });
+    // The window that a target means for the running document, undefined if it is not there yet
+    hook("__brwsr_window_target", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const Node* from = br && !br->detached && argc ? find_node(br, running_document_id(r, br)) : nullptr;
+        if (!from && br && br->doc) from = br->doc->root.get();
+        Node* frame = nullptr;
+        if (!from || br->detached || !argc || !br->window_target_handler || !*br->window_target_handler || !(*br->window_target_handler)(*from, r->toString(a[0]), frame)) return JS_UNDEF;
+        return fromNum(frame ? enter_window(*br->engine, frame) : 0);
+    });
     // (window, url, replace, reload)
     hook("__brwsr_window_navigate", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);

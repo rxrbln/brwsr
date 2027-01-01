@@ -103,6 +103,14 @@ R"JS(
     if (here === true) return G;
     return here ? _H.__brwsr_iframe_window(here) : _farWindow(w);
   }
+  // Reaches the windows that are there; the browser opens no new ones for scripts
+  function _openWindow(url = '', target = '_blank', features = '') {
+    const href = String(url) && _navigationUrl(url), name = String(target) || '_blank';
+    const own = _H.__brwsr_running_window(), w = _windowOf(own)?.name === name ? own : _H.__brwsr_window_target(name);
+    const win = _windowOf(w);
+    if (win && href) win.location = href;
+    return w !== own && /(?:^|[\s,])no(?:opener|referrer)(?!\s*=\s*(?:0|no|false)\s*(?:,|$))/i.test(features) ? null : win;
+  }
   if (_ownWindow) { // the document of a frame; its place among the windows never changes
     G.parent = _windowOf(_windowParent(_ownWindow));
     G.top = _windowOf(0);

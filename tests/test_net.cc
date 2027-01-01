@@ -2690,6 +2690,46 @@ void test_frame_location() {
     }
 }
 
+// window.open() reaches the windows that are there; it opens no new ones
+void test_open_named_window() {
+    std::string other;
+    TestServer srv([&](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4);
+        if (path.rfind("/foreign", 0) == 0) return html("<script>addEventListener('message', e => { const w = open(e.data[0], e.data[1]); parent.postMessage(w === null ? 'null' : w === window ? 'self' : w === top ? 'top' : 'other', '*'); }); parent.postMessage('foreign ' + location.search, '*');</script>");
+        if (path.rfind("/inner", 0) == 0) return html("doc" + path.substr(std::min(path.size(), std::strlen("/inner?"))));
+        if (path != "/") return html("other " + path);
+        return html("<iframe id=a name=one src='/inner?0'></iframe><iframe id=f name=far src='" + other + "/foreign?0'></iframe><iframe id=s name=boxed sandbox='allow-scripts' src='/foreign?box'></iframe><script>const OTHER = '" + other + R"HTML(';
+            const loaded = (f, go) => new Promise(r => { let w; f.onload = () => r(w); w = go(); }), told = () => new Promise(r => addEventListener('message', e => r(e.data), { once: true }));
+            const show = (n) => console.log(n + ': ' + a.contentWindow.location.search + ' ' + a.contentDocument.body.textContent);
+            onload = async () => {
+              let same; await loaded(a, () => { same = open('/inner?1', 'one') === a.contentWindow; }); show('named ' + same);
+              console.log('empty ' + (open('', 'one') === a.contentWindow) + ' ' + a.contentWindow.location.search);
+              console.log('noopener ' + await loaded(a, () => open('/inner?2', 'one', 'noopener=yes'))); show('then');
+              console.log('not noopener ' + (await loaded(a, () => open('/inner?3', 'one', 'noopener=0,width=5')) !== null));
+              console.log('unknown ' + [open('/inner?x', 'ONE'), open('/inner?x'), open('/inner?x', ''), open('/inner?x', '_blank'), open()]);
+              try { open('http://[', 'one'); } catch (e) { console.log('bad ' + e.name); }
+              console.log('self ' + (open('#part', '_self', 'noopener') === window) + ' ' + location.hash);
+              name = 'me'; console.log('own name ' + (open('#me', 'me') === window) + ' ' + location.hash);
+              await loaded(a, () => a.contentWindow.eval("same = open('/inner?4', '_self') === window")); show('inside');
+              console.log('top ' + a.contentWindow.eval("open('', '_top') === top && open('', '_parent') === parent && top !== window"));
+              let t = told(); console.log('far ' + (open(OTHER + '/foreign?1', 'far') === f.contentWindow) + ' ' + await t);
+              t = told(); f.contentWindow.postMessage(['', '_parent'], '*'); console.log('far to parent ' + await t);
+              t = told(); f.contentWindow.postMessage(['', 'far'], '*'); console.log('far to itself ' + await t);
+              t = told(); s.contentWindow.postMessage(['/inner?stolen', 'one'], '*'); console.log('sandbox ' + await t);
+              t = told(); s.contentWindow.postMessage(['/stolen', '_top'], '*'); console.log('sandbox to top ' + await t);
+              setTimeout(() => { show('end ' + location.pathname); console.log('finished'); }, 200);
+            };</script>)HTML");
+    });
+    other = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"named true: ?1 doc1", "empty true ?1", "noopener null", "then: ?2 doc2", "not noopener true", "unknown ,,,,", "bad SyntaxError", "self true #part", "own name true #me", "inside: ?4 doc4", "top true",
+                             "far true foreign ?1", "far to parent top", "far to itself self", "sandbox null", "sandbox to top null", "end /: ?4 doc4", "finished"})
+        CHECK(line_in(got, line));
+}
+
 // fetch() and XMLHttpRequest of a page on 127.0.0.1 to a server on localhost
 void test_page_fetch() {
     TestServer other(cors_site);
@@ -4784,6 +4824,7 @@ void run_net_tests() {
     test_frame_navigation_targets();
     test_blank_navigation_owner();
     test_frame_location();
+    test_open_named_window();
     test_blank_link_owner();
     test_page_fetch();
     test_resource_entries();

@@ -1686,6 +1686,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (nav.url.valid && !is_javascript_url(url)) navigate_frame(frame, nav, client);
     }, [this](Node& frame, std::string_view url) {
         if (auto it = _iframes.find(frame.id); it != _iframes.end()) it->second.url = Url::parse(url);
+    }, [this](const Node& document, std::string_view target, Node*& frame) {
+        const Navigable to = choose_navigable(document, target, frame);
+        // A link opens what is new in the page itself; for a script that is no window
+        return to == Navigable::Frame || (to == Navigable::Page && (ascii_ieq(target, "_self") || ascii_ieq(target, "_parent") || ascii_ieq(target, "_top")));
     });
     _js.set_activation_handlers({[this](Node* hit, bool bubbles, bool composed) { return begin_activation(hit, bubbles, composed); },
                                  [this](ClickActivation& act, bool prevented) { end_activation(act, prevented, true); }});
