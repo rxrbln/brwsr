@@ -3366,17 +3366,18 @@ bool& Browser::compares_layouts() {
     return on;
 }
 
-void Browser::compare_layout(const Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, const LayoutBox& root) {
-    const auto whole = compute_layout(doc, styles, _fonts, images, w, h, nullptr, true);
-    const std::string found = whole ? layout_difference(*whole, root) : "";
+void Browser::note_difference(const LayoutBox& whole, const LayoutBox& kept) {
+    const std::string found = layout_difference(whole, kept);
     if (found.empty()) return;
     ++_layout_stats.differences;
     std::fprintf(stderr, "layout differs at %s\n", found.c_str());
 }
 
 std::unique_ptr<LayoutBox> Browser::make_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox> last) {
+    // Both from here: a page that is too deep for the stack ends where that does
+    const auto whole = compares_layouts() ? compute_layout(doc, styles, _fonts, images, w, h, nullptr, true) : nullptr;
     auto root = compute_layout(doc, styles, _fonts, images, w, h, last.get());
-    if (compares_layouts() && root) compare_layout(doc, styles, images, w, h, *root);
+    if (whole && root) note_difference(*whole, *root);
     doc.layout_round += 2;
     ++_layout_stats.layouts;
     _has_active_animations |= _scroll_driven; // the ranges may be others now

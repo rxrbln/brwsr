@@ -610,7 +610,8 @@ void Browser::move_animated_boxes(const std::vector<BoxMove>& moves) {
         own.bottom = st.bottom;
     }
     move_boxes(moves);
-    if (compares_layouts() && std::all_of(moves.begin(), moves.end(), [](const BoxMove& m) { return m.placed; })) compare_layout(*_doc, _styles, _images, _layout_w, _layout_h, *_layout);
+    if (compares_layouts() && !_layout->truncated && std::all_of(moves.begin(), moves.end(), [](const BoxMove& m) { return m.placed; }))
+        if (const auto whole = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h, nullptr, true)) note_difference(*whole, *_layout);
     _content_w = std::max(_layout->border_box.w, _layout->scroll_w);
     _content_h = std::max(_layout->border_box.h, _layout->scroll_h);
     _layout_notified = false; // observers and regions that scroll go by the new places
