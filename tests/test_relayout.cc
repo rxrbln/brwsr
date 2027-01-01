@@ -61,12 +61,33 @@ void test_kept_blocks() {
     CHECK(p.after("at('list').style.width = ''; document.body.style.fontSize = '20px'") > 100);
 }
 
+// Of a table only the changed cell, as long as its columns stay as wide
+void test_kept_cells() {
+    std::string html = "<style>td { padding: 2px; height: 30px }</style><table id=t><tr><td style='width: 200px'>first<td style='width: 200px'>row</tr>";
+    for (int i = 0; i < 300; ++i) html += "<tr id=r" + std::to_string(i) + "><td>row " + std::to_string(i) + "<td><p>value</p></tr>";
+    Page p(html + "</table>");
+    CHECK(p.b.layout_root()->laid_out > 900);
+    CHECK(p.after("at('r7').cells[0].textContent = 'new'") < 12);
+    CHECK(p.after("at('r7').cells[1].firstChild.style.height = '90px'") < 12);
+    CHECK(p.after("at('r8').remove()") < 12);
+    CHECK(p.after("at('r9').after(at('r200'))") < 20);
+    CHECK(p.after("at('r0').cells[0].textContent = 'aVeryLongWordThatMakesTheWholeColumnWiderThanBefore'") > 300);
+}
+
 void test_cases() {
     struct Case { const char* name; std::string html; std::vector<std::string> steps; };
     const std::string filler = "<div id=x>before</div><div><p>some <i>text</i> here</p></div>";
     const std::vector<std::string> usual = {"at('x').textContent = 'a\\nb'; at('x').style.whiteSpace = 'pre'", "at('x').style.height = '77.3px'", "at('x').style.margin = '11px 0 31px'", "at('x').remove()"};
     const std::vector<Case> cases = {
         {"margins that meet", "<style>p { margin: 20px 0 } .in { margin: 30px 0 -5px }</style>" + filler + "<div class=in><div id=t><p>one</p></div></div><div></div><p id=u>two</p>", {"at('t').firstChild.style.marginTop = '50px'", "at('u').style.marginTop = '90px'", "at('t').style.paddingTop = '1px'"}},
+        {"cells", "<style>td { border: 1px solid; padding: 3px } .m { vertical-align: middle } .b { vertical-align: bottom } .l { vertical-align: baseline; font-size: 30px }</style>" + filler +
+                      "<table id=t><caption>over it</caption><thead><tr><th>a<th>b<th>c<th>d</thead><tr id=u><td id=c>one<td class=m>two<td class=b>three<td class=l>four</tr>"
+                      "<tr id=v><td rowspan=2 class=m>tall<td colspan=2><ul><li>item</ul><td>x</tr><tr id=w><td class=m><p>five</p><td>six<td style='position: relative'><i style='position: absolute; bottom: 2px'>out</i></tr></table>",
+         {"at('c').innerHTML = 'one<br>more<br>lines'", "at('c').textContent = 'one'", "at('u').style.height = '77.7px'", "at('v').cells[2].style.height = '120px'", "at('w').cells[0].className = 'b'",
+          "at('u').cells[3].style.fontSize = '50px'", "at('u').style.fontSize = '21px'", "at('t').style.borderCollapse = 'collapse'", "at('c').style.borderWidth = '9px'", "at('t').style.width = '700px'",
+          "at('t').style.width = '60%'; at('c').style.width = '25%'", "at('t').style.direction = 'rtl'", "at('v').style.display = 'none'", "at('t').cellPadding = 11", "at('t').style.height = '640px'", "at('t').caption.remove()"}},
+        {"tables in tables", "<style>.h { height: 50% }</style>" + filler + "<table id=t><tr><td><table id=n><tr><td id=c>in<td>side</table><td><div class=h id=h>half</div><td style='writing-mode: vertical-rl'>up</table><div style='display: table-cell' id=l>loose</div>",
+         {"at('c').textContent = 'longer than it was'", "at('n').rows[0].cells[1].style.height = '90px'", "at('h').style.height = '30%'", "at('l').textContent = 'changed'", "at('n').style.width = '100%'", "at('t').rows[0].append(document.createElement('td'))"}},
         {"floats", "<style>.f { float: left; width: 90px; height: 70px } .c { clear: left }</style>" + filler + "<div><div class=f id=f></div><p>beside</p></div><p>also beside</p><div class=c><p>below</p></div><div style='overflow: hidden'><p>alone</p></div>",
          {"at('f').style.height = '10px'", "at('f').style.cssFloat = 'right'", "at('f').style.height = '300px'", "at('f').remove()"}},
         {"positioned", "<style>.a { position: absolute; right: 3px; bottom: 5px } .r { position: relative; top: 4px }</style>" + filler + "<div class=r><p>in <span class=a>out</span></p></div><div><p class=a id=a>page</p>text</div><div style='position: fixed; top: 9px'>fixed</div><p>end</p>",
@@ -196,6 +217,7 @@ void test_many_rounds() {
 void run_relayout_tests() {
     Browser::compares_layouts() = true;
     test_kept_blocks();
+    test_kept_cells();
     test_cases();
     test_any_changes();
     test_many_moves();
