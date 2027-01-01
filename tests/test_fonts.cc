@@ -20,6 +20,7 @@
 #include <vector>
 
 void run_font_tests();
+void run_font_layout_tests();
 extern int g_font_pass, g_font_fail;
 int g_font_pass = 0, g_font_fail = 0;
 
@@ -1460,6 +1461,7 @@ void run_font_tests() {
     test_script_font_policies();
     test_script_font_lifetime();
     test_font_of_same_widths();
+    run_font_layout_tests();
     test_font_sizes();
     test_font_synthesis();
     test_font_axes();

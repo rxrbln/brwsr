@@ -38,7 +38,7 @@ CORE_SRC := \
 	src/css/computed_text.cc src/css/computed_names.cc src/css/declaration_text.cc src/css/svg_values.cc \
 	src/layout/layout.cc src/layout/columns.cc src/layout/field_text.cc src/layout/space3d.cc \
 	src/gfx/font.cc \
-	src/gfx/font_file.cc src/gfx/font_color.cc src/gfx/moving_layers.cc \
+	src/gfx/font_file.cc src/gfx/font_color.cc src/gfx/font_layout.cc src/gfx/moving_layers.cc \
 	src/gfx/system_fonts.cc \
 	src/gfx/image.cc \
 	src/gfx/canvas.cc \
