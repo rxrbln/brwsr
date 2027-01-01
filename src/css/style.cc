@@ -2894,6 +2894,10 @@ bool known_keyword(PropId pid, std::string_view val) {
         GridAreas areas;
         return parse_grid_areas(val, areas);
     }
+    case PropId::TextIndent: {
+        Length l;
+        return has_plain_number(val) || (parse_length(val, l) && !l.is_auto() && !l.is_intrinsic());
+    }
     case PropId::TextBox: case PropId::TextBoxTrim: case PropId::TextBoxEdge: {
         uint8_t trim;
         TextBoxEdge edge;
@@ -4160,8 +4164,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.text_transform = TextTransform::None;
         break;
     case PropId::TextIndent:
-        if (parse_length(val, st.text_indent, fp, root_font, vw, vh) && st.text_indent.unit != Length::Unit::Percent && st.text_indent.unit != Length::Unit::Calc)
-            st.text_indent = Length::px(st.text_indent.resolve(0.0f, fp, root_font, vw, vh)); // it is inherited
+        if (Length l; parse_length(val, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic())
+            st.text_indent = l.unit == Length::Unit::Percent || l.unit == Length::Unit::Calc ? l : Length::px(l.resolve(0.0f, fp, root_font, vw, vh)); // it is inherited
         break;
     case PropId::TabSize: {
         float n = 0.0f;

@@ -5,6 +5,7 @@
 #include "browser/browser.h"
 
 #include <cstdio>
+#include <cmath>
 #include <string>
 #include <string_view>
 
@@ -381,6 +382,17 @@ void test_grid_areas() {
     CHECK(p.is("b.offsetLeft + ' ' + b.offsetWidth + ' ' + getComputedStyle(g).gridTemplateColumns", "25 25 25px 25px 25px 25px"));
 }
 
+// An indent is inherited as a length, and a field takes rem from the root; values are those of Chromium
+void test_text_indent_units() {
+    Page p("<style>html { font-size: 10px } body { margin: 0 } p { margin: 0 } input { font-size: 20px; text-indent: 4rem; padding: 0; border: 0; width: 200px }</style>"
+           "<div id=a style='text-indent: 2em; font-size: 20px'><p id=b style='font-size: 10px'>x</p></div><div style='text-indent: 5rem; font-size: 20px'><p id=c>x</p></div><input id=f value=x>");
+    CHECK(p.is("const at = e => { const r = document.createRange(); r.selectNodeContents(e); return getComputedStyle(e).textIndent + ' ' + r.getBoundingClientRect().x }; [b, c].map(at).join()", "40px 40,50px 50"));
+    CHECK(p.is("getComputedStyle(f).textIndent", "40px"));
+    const LayoutBox* field = p.b.layout_root()->find_box(p.b.document()->get_element_by_id("f"));
+    CHECK(field && !field->inline_runs.empty() && std::fabs(field->inline_runs[0].rect.x - 40.0f) < 0.5f);
+    CHECK(p.is("a.style.textIndent = 'auto'; getComputedStyle(a).textIndent", "40px"));
+}
+
 } // namespace
 
 void run_computed_style_tests() {
@@ -392,4 +404,5 @@ void run_computed_style_tests() {
     test_svg_sizes();
     test_svg_width_from_height();
     test_grid_areas();
+    test_text_indent_units();
 }
