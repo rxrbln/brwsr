@@ -5277,17 +5277,18 @@ void Browser::run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allo
     if (!state()) return;
     const std::shared_ptr<Document> doc = state()->doc_keepalive;
     const std::shared_ptr<DocumentParser> parser = state()->parser;
-    const auto shown = [&] { return state() && state()->doc_keepalive == doc; };
+    const auto shown = [&] { return shown_frame(frame_id, doc.get()); };
     bool started = false;
     for (bool more = true; more && shown();) {
         auto& noted = doc->inserted_scripts;
         if (std::any_of(noted.begin(), noted.end(), blocks_parser)) {
             if (!std::exchange(started, true)) {
-                _js.start_frame(_doc->find_by_node_id(frame_id));
-                _js.set_ready_state(_doc->find_by_node_id(frame_id), "loading", state()->url.str());
+                _js.start_frame(shown());
+                if (!shown()) break;
+                _js.set_ready_state(shown(), "loading", state()->url.str());
                 if (!shown()) break;
             }
-            sync_iframe_stylesheets(_doc->find_by_node_id(frame_id), *state(), deadline_ms);
+            sync_iframe_stylesheets(shown(), *state(), deadline_ms);
             run_iframe_scripts(frame_id, deadline_ms, allow_remote, true);
             if (!shown()) break;
         }
@@ -5296,7 +5297,7 @@ void Browser::run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allo
     }
     if (!shown()) return;
     state()->parser.reset();
-    if (!started) _js.start_frame(_doc->find_by_node_id(frame_id));
+    if (!started) _js.start_frame(shown());
 }
 
 // document.write(): true if the parser took the text
@@ -7335,8 +7336,8 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
         return true;
     });
     for (const NodeRef& n : blank_loaded) {
-        if (n) _js.dispatch_iframe_window_event(n, "load");
-        if (n) _js.dispatch_event(n, "load");
+        if (n && n->connected) _js.dispatch_iframe_window_event(n, "load");
+        if (n && n->connected) _js.dispatch_event(n, "load");
     }
 
     std::stable_sort(host.pending.begin(), host.pending.end(), [](const PendingFrame& a, const PendingFrame& b) { return a.priority < b.priority; });
@@ -7392,7 +7393,7 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
         }
     }
     Node* n = item.node;
-    if (!n) return false;
+    if (!n || !in_page(*n)) return false;
     auto sdoc = std::make_unique<Document>();
     sdoc->url_hash = item.url.fragment;
     sdoc->encoding = item.encoding;
@@ -7464,10 +7465,10 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
     return shown_frame(id, doc.get());
 }
 
-// The element of a frame, if that still shows this document
+// The element of a frame, if that still shows this document. One that a script took out of the page shows none
 Node* Browser::shown_frame(uint32_t id, const Document* doc) const {
     Node* n = _doc ? _doc->find_by_node_id(id) : nullptr;
-    return n && n->iframe_doc.get() == doc && doc->root && _iframes.count(id) ? n : nullptr;
+    return n && n->iframe_doc.get() == doc && doc->root && _iframes.count(id) && in_page(*n) ? n : nullptr;
 }
 
 void Browser::finish_frame(const FrameHost& host) {
