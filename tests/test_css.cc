@@ -3326,6 +3326,82 @@ void test_rects_around_blocks() {
 16 0 321 300 42 | 0,321,300,42 | 0 321 5 17, 0 340 300 5, 0 346 5 17)_");
 }
 
+// CSS Flexbox 9.2.3; the answers are those of Chromium
+void test_wide_items_of_rows() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:200px;margin-bottom:5px}i{display:inline-block;width:40px;height:10px}</style>
+<div class=f><div><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=f><div style="min-width:45%"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div style="min-width:45%"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=f><div style="min-width:45%"><p><i></i><i></i><i></i><i></i><i></i><i></i><i></i></p></div><div style="min-width:45%"><p><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></p></div></div>
+<div class=f><div style="max-width:150%"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div style="padding:0 2%"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=f><div style="width:max-content"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=f>aaa bbb ccc ddd eee fff ggg hhh iii jjj kkk lll mmm nnn ooo<div><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=f><div style="width:fit-content"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=f style="flex-wrap:wrap"><div><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div><i></i><i></i></div><div><i></i></div></div>
+<div class=f><div style="display:flex"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div><i></i><i></i><i></i></div></div>
+<div class=f><div style="display:grid;grid-template-columns:1fr 1fr"><div><i></i><i></i><i></i><i></i></div><div><i></i></div></div><div><i></i><i></i><i></i></div></div>
+<div class=f><div><div style="width:100%"><i></i><i></i><i></i><i></i><i></i><i></i></div></div><div><i style="width:100%"></i><i></i><i></i></div></div>
+<div class=f><div style="margin-right:10px"><div style="max-width:60px"><i></i><i></i></div><i></i><i></i><i></i><i></i><i></i><i></i></div><div style="flex:0 1 auto;min-width:0;overflow:hidden;white-space:nowrap">aaaaaaaa bbbbbbbbbbbbb ccccccccccccc ddddddddddddd eeeeeeeeeee</div></div>
+<div class=f><div style="float:left"><table cellspacing=0 cellpadding=0><tr><td><i></i><i></i><i></i><i></i><i></i></table></div><div><i></i><i></i><i></i></div></div>
+<div class=f><div style="columns:2;column-gap:10px"><i></i><i></i><i></i><i></i></div><div><i></i><i></i><i></i></div></div>
+<div class=f style="justify-content:space-between">aaaaaa bbbbbb cccccc dddddd eeeeee ffff<div><i></i><i></i></div><div><i></i></div></div><div class=f style="text-align:center">aaaaaa bbbbbb cccccc dddddd<div><i></i><i></i><i></i></div>x</div><div class=f style="justify-content:flex-end">ab<div><i></i></div></div><div class=f dir=rtl>aaaaaa bbbbbb cccccc dddddd eeeeee ffff<div><i></i><i></i></div></div>)_",
+        R"_((()=>{const t=document.createTreeWalker(document.body,4),o=[];while(t.nextNode()){const r=document.createRange();r.selectNode(t.currentNode);for(const b of r.getClientRects())if(b.width)o.push([b.x,b.y,b.width].map(Math.round).join(' '))}return o.join(', ')+'\n'})()+[...document.querySelectorAll('div')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 798 86, 0 818 106, 0 838 100, 0 858 102, 70 1308 522, 0 1603 111, 0 1623 106, 0 1643 75, 7 1668 111, 9 1688 106, 192 1668 8, 142 1733 18, 89 1758 111, 94 1778 106, 125 1798 75
+0 DIV f 0 0 200 140
+1 DIV  0 0 73.7 140
+2 DIV  73.7 0 126.3 140
+3 DIV f 0 145 200 160
+4 DIV  0 145 90 160
+5 DIV  90 145 110 160
+6 DIV f 0 310 200 192
+7 DIV  0 310 90 192
+8 DIV  90 310 110 192
+9 DIV f 0 507 200 140
+10 DIV  0 507 61.1 140
+11 DIV  61.1 507 138.9 140
+12 DIV f 0 652 200 140
+13 DIV  0 652 77.8 140
+14 DIV  77.8 652 122.2 140
+15 DIV f 0 797 200 80
+16 DIV  112.2 797 87.8 80
+17 DIV f 0 882 200 140
+18 DIV  0 882 62.5 140
+19 DIV  62.5 882 137.5 140
+20 DIV f 0 1027 200 60
+21 DIV  0 1027 200 40
+22 DIV  0 1067 80 20
+23 DIV  80 1067 40 20
+24 DIV f 0 1092 200 60
+25 DIV  0 1092 280 60
+26 DIV  280 1092 40 60
+27 DIV f 0 1157 200 80
+28 DIV  0 1157 145.5 80
+29 DIV  0 1157 72.7 80
+30 DIV  72.7 1157 72.7 80
+31 DIV  145.5 1157 54.5 80
+32 DIV f 0 1242 200 60
+33 DIV  0 1242 150 60
+34 DIV  0 1242 150 40
+35 DIV  150 1242 50 60
+36 DIV f 0 1307 200 160
+37 DIV  0 1307 59.8 160
+38 DIV  0 1307 59.8 40
+39 DIV  69.8 1307 130.2 160
+40 DIV f 0 1472 200 60
+41 DIV  0 1472 125 60
+42 DIV  125 1472 75 60
+43 DIV f 0 1537 200 60
+44 DIV  0 1537 146.7 60
+45 DIV  146.7 1537 53.3 60
+46 DIV f 0 1602 200 60
+47 DIV  120 1602 40 60
+48 DIV  160 1602 40 60
+49 DIV f 0 1667 200 60
+50 DIV  124.5 1667 67.5 60
+51 DIV f 0 1732 200 20
+52 DIV  160 1732 40 20
+53 DIV f 0 1757 200 60
+54 DIV  0 1757 42 60)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11350,6 +11426,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_wide_items_of_rows();
     test_used_sizes();
     test_offsets_in_scrollers();
     test_zoom();

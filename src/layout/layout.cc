@@ -4621,7 +4621,7 @@ struct LayoutCtx {
             fi.node = n;
             if (n->is_text()) {
                 fi.min_w = compute_min_content_width(n, content_w);
-                fi.basis = std::max(fi.min_w, std::min(content_w, text_item_width(n)));
+                fi.basis = std::max(fi.min_w, text_item_width(n));
                 fi.hypo = fi.basis;
             } else {
                 const auto& cst = style_of(n);
@@ -4684,8 +4684,6 @@ struct LayoutCtx {
                 fi.min_w = std::max(fi.min_w, hpb);
                 if (fi.max_w < fi.min_w) fi.max_w = fi.min_w;
 
-                const bool unc_basis = (cst.flex_shrink <= 0.0f) ||
-                                       (cst.flex_basis.is_auto() && cst.width.unit == Length::Unit::MaxContent);
                 if (!cst.flex_basis.is_auto() && !cst.flex_basis.is_intrinsic()) {
                     fi.basis = len(cst.flex_basis, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.basis += hpb;
@@ -4697,7 +4695,7 @@ struct LayoutCtx {
                 } else if (cst.width.unit == Length::Unit::MinContent) {
                     fi.basis = compute_min_content_width(n, content_w);
                 } else {
-                    fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : fills_room(n, cst) ? filled_width(n, cst, content_w, base_h, hpb) : compute_intrinsic_width(n, content_w, 0, unc_basis);
+                    fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : fills_room(n, cst) ? filled_width(n, cst, content_w, base_h, hpb) : compute_intrinsic_width(n, content_w, 0, cst.width.unit != Length::Unit::FitContent); // 9.2.3: also if it does not fit
                 }
                 fi.basis = std::max(hpb, fi.basis);
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
@@ -4729,7 +4727,7 @@ struct LayoutCtx {
             for (size_t i = 0; i < line.size(); ++i) {
                 auto& fi = line[i];
                 if (fi.node->is_text()) {
-                    fi.laid = text_item_box(st, fi.node, std::max(1.0f, target_w[i]), false);
+                    fi.laid = text_item_box(st, fi.node, std::max(1.0f, target_w[i]), true);
                 } else {
                     // CSS Flexbox L1 §9.8: single-line flex container with definite cross size gives
                     // stretched auto-height items a definite cross size before laying out their children.
