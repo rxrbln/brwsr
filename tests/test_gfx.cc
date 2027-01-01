@@ -2253,6 +2253,24 @@ void test_svg_sizes() {
     CHECK(small == std::pair(1024, 1024));
 }
 
+// References that multiply come to an end, always with the same picture, and what follows them is drawn
+void test_svg_multiplied_references() {
+    const std::pair<const char*, const char*> cases[] = {{"<rect width='1' height='1'/>", "#b7"}, {"<rect width='64' height='64'/>", "#b7"}, {"<path d='M0 0h64v64h-64z' fill='url(#p)'/>", "#b5"}};
+    for (const auto& [leaf, top] : cases) {
+        std::string svg = "<svg viewBox='0 0 64 64'><defs><pattern id='p' width='.5' height='.5'><rect width='9' height='9'/></pattern><g id='b0'>" + std::string(leaf) + "</g>";
+        for (int level = 1; level < 9; ++level) {
+            svg += "<g id='b" + std::to_string(level) + "'>";
+            for (int i = 0; i < 10; ++i) svg += "<use href='#b" + std::to_string(level - 1) + "' x='" + std::to_string(i) + "'/>";
+            svg += "</g>";
+        }
+        svg += "</defs><use href='" + std::string(top) + "'/><rect x='60' y='60' width='4' height='4' fill='#0f0'/></svg>";
+        Image a, b;
+        CHECK(decode_svg(svg, 64, 64, Color::black(), a) && decode_svg(svg, 64, 64, Color::black(), b) && a.rgba == b.rgba);
+        const uint8_t* last = a.rgba.data() + (62 * 64 + 62) * 4;
+        CHECK(last[0] == 0 && last[1] == 255 && last[3] == 255 && a.rgba[3] > 0);
+    }
+}
+
 // The rules of the page and its variables reach the parts of an inline <svg>, also those <use> refers to
 void test_svg_page_styles() {
     const std::string css = "<style>:root{--a:#f00}svg{display:block;width:40px;height:40px}.g{fill:#0f0}.s{fill:none;stroke:var(--a);stroke-width:20}"
@@ -2642,6 +2660,7 @@ void run_gfx_tests() {
     test_svg_page_styles();
     test_svg_image();
     test_svg_sizes();
+    test_svg_multiplied_references();
     {
         Browser probe(64, 64, true);
         if (probe.js_engine().available()) {

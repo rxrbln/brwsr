@@ -17,7 +17,6 @@
 #include "html/parser.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <deque>
 #include <cstdlib>
@@ -156,9 +155,7 @@ struct SvgContext {
     float vb_h = 24.0f;
     size_t elements = 0;              // of the tree itself
     size_t bbox_visits = 0;
-    size_t repeated = 0;              // elements drawn once more by a reference
-    bool   out_of_time = false;
-    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+    int64_t repeated = 0;             // work for what references draw once more, about a microsecond each
     std::vector<Stylesheet> sheets;
     bool spreads = false;             // a filter or marker may draw outside the shapes
     std::vector<const Node*> active;  // masks, patterns and markers being drawn
@@ -186,10 +183,14 @@ struct SvgContext {
         for (const auto& ch : n->children) index_tree(ch.get(), collect_styles);
     }
 
-    // References to references multiply without end: past the first ones only time limits them.
-    bool may_repeat() {
-        if (++repeated > 20000 && repeated % 256 == 0 && std::chrono::steady_clock::now() - start > std::chrono::seconds(1)) out_of_time = true;
-        return !out_of_time;
+    // References to references multiply without end. The bound counts work, so that the picture is always the same.
+    bool may_repeat(const Node* n) {
+        if (repeated > 500000 + canvas_px / 2) return false;
+        repeated += 1 + static_cast<int64_t>((n->attr("d").size() + n->attr("points").size()) / 64);
+        return true;
+    }
+    void add_repeated_area(float w, float h) {
+        if (w > 0.0f && h > 0.0f) repeated += static_cast<int64_t>(w * h / 512.0f);
     }
 
     const Node* find_by_id(std::string_view id) {
@@ -1294,6 +1295,11 @@ bool resolve_pattern(const Node* node, const Mat2D& m, const Rect& box, SvgConte
 void paint_polys(uint8_t* rgba, int w, int h, const std::vector<Subpath>& polys, const Node* server, Color color,
                  float opacity, bool evenodd, const Mat2D& m, const Rect& box, Color current_color, SvgContext& ctx,
                  int use_depth) {
+    if (use_depth > 0) {
+        float x0, y0, x1, y1;
+        compute_polys_bbox(polys, x0, y0, x1, y1);
+        ctx.add_repeated_area(std::min(x1, static_cast<float>(w)) - std::max(x0, 0.0f), std::min(y1, static_cast<float>(h)) - std::max(y0, 0.0f));
+    }
     if (server && server->tag == "pattern") {
         PatternTile tile;
         if (resolve_pattern(server, m, box, ctx, current_color, use_depth, tile))
@@ -1451,7 +1457,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                     uint8_t* rgba, int w, int h, int use_depth,
                     bool is_ref_root, uint8_t done) {
     if (!n || !n->is_element() || use_depth > 8 || stack_low()) return;
-    if (use_depth > 0 && !ctx.may_repeat()) return;
+    if (use_depth > 0 && !ctx.may_repeat(n)) return;
 
     if (!is_ref_root) {
         if (n->tag == "defs" || n->tag == "symbol" || n->tag == "title" || n->tag == "desc" ||
@@ -1604,6 +1610,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
 
     if (st.visible) {
         if (n->tag == "image") {
+            if (use_depth > 0) ctx.add_repeated_area(static_cast<float>(w), static_cast<float>(h));
             draw_image(n, m, st.opacity, ctx, rgba, w, h);
             return;
         }
