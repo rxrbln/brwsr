@@ -4270,6 +4270,11 @@ async function steps(log, w) {
       const v = await (await get('p')).bytes(), b = await (await get('q')).arrayBuffer();
       return str(u) + ' ' + await c.text() + ' ' + str(v) + v.buffer.byteLength + ' ' + b.constructor.name + str(new Uint8Array(b));
     },
+    async byob() { // into a buffer of the page
+      const r = await fetch('/drip?' + w + 'n'), rd = r.body.getReader({ mode: 'byob' }), out = []; let buffer = new ArrayBuffer(4); go(w + 'n', 3);
+      for (let s; !(s = await rd.read(new Uint8Array(buffer, 1, 2))).done; buffer = s.value.buffer) out.push(str(s.value));
+      return out.join('') + ' ' + buffer.detached + ' ' + r.bodyUsed;
+    },
     async iterate() {
       const r = await fetch('/drip?' + w + 'i'); go(w + 'i', 3); let all = '';
       const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -4422,6 +4427,7 @@ void test_streamed_answers() {
                                      "text: onetwo true true TypeError",
                                      "clone: onetwo,6",
                                      "owned: Anetwo onetwo onetwo6 ArrayBufferonetwo",
+                                     "byob: onetwo true true",
                                      "iterate: onetwo",
                                      "abort: one AbortError AbortError gone",
                                      "unread: why gone",
