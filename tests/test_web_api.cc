@@ -352,7 +352,7 @@ void test_attribute_and_text_nodes() {
 void test_performance() {
     static const char* const kCode = R"JS(var err = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } }, P = performance;
 var R = [
- (() => { const m = P.mark('a', { startTime: 5, detail: { x: 1 } }); return [m instanceof PerformanceMark, m instanceof PerformanceEntry, m.name, m.entryType, m.startTime, m.duration, m.detail.x, P.mark('b').detail].join(); })(),
+ (() => { const m = P.mark('a', { startTime: 5, detail: { x: 1 } }); return [m instanceof PerformanceMark, m instanceof PerformanceEntry, m.name, m.entryType, m.startTime, m.duration, m.detail.x, P.mark('b', { startTime: 9e5 }).detail].join(); })(),
  (() => { const m = P.measure('m', { start: 'a', end: 12, detail: 7 }); return [m instanceof PerformanceMeasure, m.startTime, m.duration, m.detail].join(); })(),
  (() => { P.mark('a', { startTime: 20 }); return [P.measure('n', 'a').startTime, P.measure('o', { start: 3, duration: 4 }).duration, P.measure('q', { end: 9, duration: 4 }).startTime, P.measure('r').startTime].join(); })(),
  [err(() => P.measure('m', 'none')), err(() => P.mark('x', { startTime: -1 })), err(() => P.mark('loadEventEnd')), err(() => P.measure('m', 'loadEventEnd')), err(() => P.measure('m', { detail: 1 })), err(() => P.measure('m', { start: 1 }, 'a')), err(() => P.measure('m', { start: 1, end: 2, duration: 1 })), err(() => P.mark())].join(),
@@ -377,7 +377,7 @@ ob.observe({ type: 'mark', buffered: true }); P.mark('c'); P.measure('no'); ob.o
                "true,true,a,mark,5,0,1, ; true,5,7,7 ; 20,4,5,0 ; SyntaxError,TypeError,SyntaxError,InvalidAccessError,TypeError,TypeError,TypeError,TypeError ; a5,a20|2|0 ; b0 ; "
                "1,true,navigate,navigation,0,0,0,true,0,0 ; TypeError,TypeError,TypeError,none,InvalidModificationError ; 0"));
     for (int i = 0; i < 4; ++i) b.tick_frame(false, 0.02f);
-    CHECK(same(eval("seen.join()"), "yes+b+ctrue2"));
+    CHECK(same(eval("seen.join()"), "yes+c+btrue2"));
     CHECK(same(eval("var n = performance.getEntriesByType('navigation')[0], t = performance.timing; [n.domInteractive > 0, n.domInteractive <= n.domContentLoadedEventStart, n.domContentLoadedEventStart <= n.domContentLoadedEventEnd,"
                     "n.domContentLoadedEventEnd <= n.domComplete, n.domComplete <= n.loadEventStart, n.loadEventStart <= n.loadEventEnd, n.duration === n.loadEventEnd, t.loadEventEnd >= t.navigationStart, t.domComplete > 1e12].join()"),
                "true,true,true,true,true,true,true,true,true"));
