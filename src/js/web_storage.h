@@ -209,6 +209,7 @@ public:
     std::optional<std::string> get(std::string_view key) const;
     std::optional<std::string> key(size_t index) const;
     size_t size() const;
+    size_t bytes_used() const; // of kQuotaBytes
     bool set(std::string_view key, std::string_view value, const StorageWriter& by = {}); // false: over the quota, nothing has changed
     void remove(std::string_view key, const StorageWriter& by = {});
     void clear(const StorageWriter& by = {});

@@ -76,6 +76,11 @@ const timespec& modified(const struct stat& st) {
 
 } // namespace
 
+int64_t OriginFile::size() const {
+    struct stat now {};
+    return *this && ::stat(_place.path.c_str(), &now) == 0 ? static_cast<int64_t>(now.st_size) : -1;
+}
+
 bool OriginFile::changed() const {
     struct stat now {};
     if (::stat(_place.path.c_str(), &now) != 0) return _stamp.st_ino != 0;

@@ -120,7 +120,7 @@ R"JS(
     };
     const own = {
       self: G, location: place, navigator, name: _H.__brwsr_worker_name, importScripts, WorkerGlobalScope, DedicatedWorkerGlobalScope, WorkerLocation, WorkerNavigator,
-      isSecureContext: G.isSecureContext || /^https:/.test(_originKey()), origin: /^null/.test(_originKey()) ? 'null' : _originKey(), crossOriginIsolated: false,
+      isSecureContext: _secure, origin: /^null/.test(_originKey()) ? 'null' : _originKey(), crossOriginIsolated: false,
       postMessage(message, transfer) { port.postMessage([message], transfer); },
       close() { _H.__brwsr_worker_close(); }
     };
