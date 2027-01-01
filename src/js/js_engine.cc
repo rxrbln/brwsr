@@ -18653,7 +18653,8 @@ void notify_slot_change_by_id(DomBridge* br, JSRuntime* r, uint32_t sr_id) {
     if (Node* sr = find_node(br, sr_id)) notify_slot_change(br, r, sr);
 }
 
-void replace_children_with_text(DomBridge* br, Node* n, const std::string& text) {
+// With `lines`, a <br> stands for each line end
+void replace_children_with_text(DomBridge* br, Node* n, std::string_view text, bool lines = false) {
     if (!br || !n || (text.empty() && n->children.empty())) return;
     JSRuntime* r = br->rt;
     ChildListRecord rec(br, n);
@@ -18666,7 +18667,14 @@ void replace_children_with_text(DomBridge* br, Node* n, const std::string& text)
     live_lists_removed(br, n, child_ptrs(n));
     detach_and_collect_ce_children(br, n, old_ce);
     untrack_children(br, n);
-    n->set_text_content(text);
+    size_t end = lines ? text.find_first_of("\r\n") : std::string_view::npos;
+    n->set_text_content(text.substr(0, end));
+    while (end != std::string_view::npos) {
+        n->append_child(br->doc->create_element("br"));
+        text.remove_prefix(end + (text.substr(end, 2) == "\r\n" ? 2 : 1));
+        end = text.find_first_of("\r\n");
+        if (end != 0 && !text.empty()) n->append_child(br->doc->create_text(text.substr(0, end)));
+    }
     if (n->tag == "textarea" && !n->has_changed_value()) n->select_text(0, 0);
     live_lists_inserted(br, n, child_ptrs(n));
     mark_dom_mutated(br->doc, n, true, true);
@@ -18910,7 +18918,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             if (n->type == NodeType::Text || n->type == NodeType::Comment)
                 change_character_data(br, n, std::move(text));
             else
-                replace_children_with_text(br, n, text);
+                replace_children_with_text(br, n, text, n->tag != "script");
             run_inserted_scripts(br, nid);
             return JS_UNDEF;
         });

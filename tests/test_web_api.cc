@@ -1011,6 +1011,13 @@ void test_disabled_sheets() {
     CHECK(same("const ks = new CSSStyleSheet(); ks.replaceSync('@media print{} @keyframes k{from{top:0}}'); [ks.cssRules[0].media[0], ks.cssRules[0].media[1], ks.cssRules[1][0].keyText].join()", "print,,0%"));
 }
 
+void test_inner_text_lines() {
+    Page p("<html><body><p id=a>x</p></body></html>");
+    p.eval("var a = document.getElementById('a'), set = (t, e = a) => { e.innerText = t; return e.innerHTML + e.childNodes.length; };");
+    CHECK(p.expect("['1\\n2', '\\n', 'a\\r\\nb\\rc\\n', '\\n\\n<i>', '', 'q'].map((t) => set(t)).join('|')", "1<br>23|<br>1|a<br>b<br>c<br>6|<br><br>&lt;i&gt;3|0|q1"));
+    CHECK(p.expect("a.innerText = '1\\n2'; [a.innerText === '1\\n2', a.textContent, set('x\\ny', document.createElement('script')) === 'x\\ny1'].join()", "true,12,true"));
+}
+
 void test_dom_exceptions() {
     Page p("<html><body><div id=a class=x>text</div><canvas id=c></canvas></body></html>");
     p.eval("var why = (...l) => l.map((f) => { try { f(); return 'none'; } catch (e) { return e instanceof DOMException ? e.name : 'no DOMException ' + e; } }).join()");
@@ -1126,6 +1133,7 @@ void run_web_api_tests() {
     test_adopted_sheets();
     test_shared_sheet();
     test_disabled_sheets();
+    test_inner_text_lines();
     test_dom_exceptions();
     test_geometry();
     test_element_namespaces();
