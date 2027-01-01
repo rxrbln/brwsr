@@ -812,6 +812,8 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
 // reusing cached RuleIndex and all StyleMap entries outside the dirty subtree.
 // The styles in the subtree of a display:none element around `n`, which are not in `styles`; empty if there is none
 StyleMap compute_hidden_styles(const Document& doc, const Node* n, const std::vector<Stylesheet>& author_sheets, const MediaEnv& env, const StyleMap& styles, StyleRuleCache* cache);
+// The style of `n` with those of its ::before and ::after, also if they make no box
+StyleMap compute_boxless_pseudos(const Document& doc, const Node* n, const std::vector<Stylesheet>& author_sheets, const MediaEnv& env, const ComputedStyle* parent, float root_font, StyleRuleCache* cache);
 
 void compute_styles_subtree(const Document& doc, const Node* subtree_root,
                             const std::vector<Stylesheet>& author_sheets,

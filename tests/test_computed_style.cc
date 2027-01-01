@@ -298,9 +298,17 @@ void test_plain_elements() {
     CHECK(p.is("const t = getComputedStyle(b); [t.cursor, t.textAlign, t.appearance, t.boxSizing, t.display, getComputedStyle(a).cursor, getComputedStyle(a).textDecorationLine].join('|')", "default|center|auto|border-box|inline-block|pointer|underline"));
 }
 
+// CSS Pseudo-Elements 4, 4.1: without a box they still have a style
+void test_boxless_pseudo_elements() {
+    Page p("<style>#d::before { color: red; --x: 1; width: 10% } #e::after { content: none; display: block } #f { display: none } #f::before { content: 'x'; margin: 3px }</style><div id=d></div><div id=e></div><div id=f></div>");
+    CHECK(p.is("const a = getComputedStyle(d, '::before'); [a.color, a.content, a.getPropertyValue('--x'), a.display, a.width].join('|')", "rgb(255, 0, 0)|none|1|inline|10%"));
+    CHECK(p.is("const b = getComputedStyle(e, '::after'), c = getComputedStyle(f, '::before'); [b.content, b.display, c.content, c.marginLeft].join('|')", "none|block|\"x\"|3px"));
+}
+
 } // namespace
 
 void run_computed_style_tests() {
     test_values();
     test_plain_elements();
+    test_boxless_pseudo_elements();
 }

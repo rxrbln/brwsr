@@ -1837,25 +1837,37 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         const ComputedStyle* base_st = nullptr;
         const LayoutBox* box = nullptr;
-        StyleMap hidden; // of a frame
         const StyleMap* shown = &_styles;
         const StyleMap* not_shown = &_hidden_styles;
+        StyleMap hidden, boxless; // of a frame
+        const bool before = ascii_ieq(pseudo, "::before") || ascii_ieq(pseudo, ":before"), after = ascii_ieq(pseudo, "::after") || ascii_ieq(pseudo, ":after");
+        const auto lacks_pseudo = [&] { return base_st && (before || after) && !(before ? base_st->before_style : base_st->after_style); };
+        const auto boxless_pseudos = [&](const Document& doc, const std::vector<Stylesheet>& sheets, const MediaEnv& env, StyleRuleCache* cache) {
+            const auto style_of = [&](const Node* of) -> const ComputedStyle* {
+                for (const StyleMap* styles : {shown, not_shown})
+                    if (auto it = styles->find(of); it != styles->end()) return &it->second;
+                return nullptr;
+            };
+            const ComputedStyle* root = style_of(doc.document_element());
+            return compute_boxless_pseudos(doc, n, sheets, env, style_of(flat_parent(n)), root ? root->font_size : 16.0f, cache);
+        };
         if (n->owner_doc && n->owner_doc != _doc.get()) {
             flush_iframe_layout_if_dirty(n);
             for (const auto& kv : _iframes) {
                 if (kv.second.doc_keepalive.get() == n->owner_doc) {
                     shown = &kv.second.styles;
                     not_shown = &hidden;
+                    const MediaEnv env{static_cast<float>(kv.second.width), static_cast<float>(kv.second.height), _dpr, is_touch_device(), kv.first};
                     if (kv.second.layout) box = kv.second.layout->find_box(n);
                     if (auto iit = kv.second.styles.find(n); iit != kv.second.styles.end()) {
                         base_st = &iit->second;
                     } else if (box) {
                         base_st = &box->style;
                     } else {
-                        const MediaEnv env{static_cast<float>(kv.second.width), static_cast<float>(kv.second.height), _dpr, is_touch_device(), kv.first};
                         hidden = compute_hidden_styles(*n->owner_doc, n, kv.second.sheets, env, kv.second.styles, nullptr);
                         if (auto it = hidden.find(n); it != hidden.end()) base_st = &it->second;
                     }
+                    if (lacks_pseudo()) boxless = boxless_pseudos(*n->owner_doc, kv.second.sheets, env, nullptr);
                     break;
                 }
             }
@@ -1868,24 +1880,24 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                     for (auto& [node, style] : compute_hidden_styles(*_doc, n, _author_sheets, media_env(), _styles, &_style_rule_cache)) _hidden_styles[node] = std::move(style);
                 if (auto hit = _hidden_styles.find(n); hit != _hidden_styles.end()) base_st = &hit->second;
             }
+            if (lacks_pseudo() && !_boxless_styles.count(n))
+                for (auto& [node, style] : boxless_pseudos(*_doc, _author_sheets, media_env(), &_style_rule_cache)) _boxless_styles[node] = std::move(style);
         }
         if (!base_st) return false;
 
         const ComputedStyle* st_ptr = base_st;
+        bool boxed = true;
         if (!pseudo.empty()) {
-            if (ascii_ieq(pseudo, "::before") || ascii_ieq(pseudo, ":before")) {
-                if (!base_st->before_style) {
-                    if (prop == "content") { out = "none"; return true; }
-                    return false;
+            if (before || after) {
+                st_ptr = (before ? base_st->before_style : base_st->after_style).get();
+                if (!st_ptr) {
+                    const StyleMap& own = n->owner_doc && n->owner_doc != _doc.get() ? boxless : _boxless_styles;
+                    const auto it = own.find(n);
+                    if (it == own.end()) return false;
+                    st_ptr = (before ? it->second.before_style : it->second.after_style).get();
+                    boxed = false;
                 }
-                st_ptr = base_st->before_style.get();
-                box = nullptr;
-            } else if (ascii_ieq(pseudo, "::after") || ascii_ieq(pseudo, ":after")) {
-                if (!base_st->after_style) {
-                    if (prop == "content") { out = "none"; return true; }
-                    return false;
-                }
-                st_ptr = base_st->after_style.get();
+                if (!st_ptr) return false;
                 box = nullptr;
             } else if (ascii_ieq(pseudo, "::backdrop") && base_st->backdrop_style) {
                 st_ptr = base_st->backdrop_style.get();
@@ -1895,7 +1907,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
         }
         const ComputedStyle& st = *st_ptr;
-        const bool rendered = box || (shown->count(n) && st.display != Display::None && st.display != Display::Contents);
+        const bool rendered = box || (boxed && shown->count(n) && st.display != Display::None && st.display != Display::Contents);
 
         // CSS Custom Properties (--*)
         if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') {
@@ -6058,6 +6070,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
 
 void Browser::recompute_styles() {
     _hidden_styles.clear();
+    _boxless_styles.clear();
     if (!_doc) return;
     if (_doc->stylesheets_dirty || !_sheets_synced) {
         if (sync_stylesheets()) {

@@ -903,6 +903,7 @@ private:
     bool _layout_notified = false;
     StyleMap _styles;
     StyleMap _hidden_styles; // below display: none, for scripts that ask; until styles change
+    StyleMap _boxless_styles; // the same with the pseudo-elements that have no box
     StyleRuleCache _style_rule_cache;
     ImageCache _images;
     struct CachedImageEntry {

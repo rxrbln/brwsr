@@ -5124,6 +5124,7 @@ struct StyleWalker {
     bool counters_touched = false; // counters of an element (or its old style) reach past its subtree
     bool sprites = false;          // styles only what <use> may refer to
     bool hidden_too = false;       // goes on below display: none
+    bool boxless_too = false;      // ::before and ::after have a style also if they make no box
     std::deque<ComputedStyle> sprite_styles = {};
 
     // Finds the rules for the parts of each <svg> with ids in a subtree that is not displayed.
@@ -5785,7 +5786,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_font_list(st, env);
         if (const std::string& t = node->tag; t != "img" && t != "video" && t != "canvas" && t != "iframe" && t != "svg" && t != "input") finalize_ratio(st);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
-        if (st.display != Display::None && !sprites) {
+        if ((st.display != Display::None || boxless_too) && !sprites) {
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
@@ -5802,7 +5803,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
             auto build_pseudo = [&](PseudoElement pe) -> std::shared_ptr<ComputedStyle> {
                 auto& pdecls = matched_pseudo[pseudo_index(pe)];
-                if (pdecls.empty()) return nullptr;
+                const bool keep = boxless_too && (pe == PseudoElement::Before || pe == PseudoElement::After);
+                if (pdecls.empty() && !keep) return nullptr;
                 sort_decls(pdecls);
                 const std::string_view pseudo_reset = undo_reverted(pdecls);
                 auto ps = std::make_shared<ComputedStyle>();
@@ -5841,7 +5843,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 finalize_font_list(*ps, env);
                 finalize_ratio(*ps);
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
-                if (ps->display == Display::None) return nullptr;
+                if (ps->display == Display::None && !keep) return nullptr;
                 if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
@@ -5851,8 +5853,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 } else if (!pcontent_expr.empty()) {
                     eval_content_value(pcontent_expr, counters, node, *ps);
                 }
-                if (!ps->has_content) return nullptr;
-                return ps;
+                return ps->has_content || keep ? ps : nullptr;
             };
             if (node->tag == "input" || node->tag == "textarea") st.placeholder_style = build_pseudo(PseudoElement::Placeholder);
             st.first_letter_style = build_pseudo(PseudoElement::FirstLetter);
@@ -6617,6 +6618,23 @@ StyleMap compute_hidden_styles(const Document& doc, const Node* n, const std::ve
     AncestorFilterPtr above;
     const TreeRules rules = rules_at(walker, doc, root, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
     walker.run(root, &known->second, root_font, rules, above, nullptr);
+    return out;
+}
+
+StyleMap compute_boxless_pseudos(const Document& doc, const Node* n, const std::vector<Stylesheet>& author_sheets, const MediaEnv& env, const ComputedStyle* parent, float root_font, StyleRuleCache* cache) {
+    StyleMap out;
+    std::vector<const Stylesheet*> all;
+    build_light_doc_sheets(doc, author_sheets, all);
+    const auto compiled = get_or_build_compiled(all, cache);
+    ScopedMatchMemo match_memo;
+    const std::string target = target_id(doc);
+    StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, target,
+                       sync_selector_deps(doc, all, compiled, false), shadow_sheet_store(doc, env), {}, {}, {}, {}, {}, {}};
+    walker.boxless_too = true;
+    AncestorFilterPtr above;
+    const TreeRules rules = rules_at(walker, doc, n, env, {&all, &compiled->ranks, &compiled->rule_index, nullptr}, above);
+    std::vector<CounterSave> saves;
+    walker.style_node(n, parent, root_font, rules, saves, above, nullptr, nullptr); // without its children
     return out;
 }
 
