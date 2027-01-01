@@ -1042,6 +1042,7 @@ void test_fragment_navigation() {
     };
     const Document* doc = b.document();
     eval("document.title = 'kept'");
+    CHECK(eval("location.hash = ''; location.href") == at && !b.can_go_back()); // without a fragment there is nothing to empty
     click(20);
     CHECK(b.document() == doc && b.document()->title() == "kept");
     CHECK(b.current_url().str() == at + "#%C3%A4" && eval("location.href") == at + "#%C3%A4");
@@ -1059,6 +1060,13 @@ void test_fragment_navigation() {
     eval("location.hash = 'ä'");
     b.update();
     CHECK(b.scroll_y() == 2120.0f);
+    b.set_scroll_y(0.0f);
+    eval("log = ''; location.hash = 'ä'"); // the same one is no navigation, but a link to it is
+    b.update();
+    CHECK(b.scroll_y() == 0.0f);
+    click(20);
+    b.update();
+    CHECK(b.scroll_y() == 2120.0f && eval("log") == "");
 
     // The address of pushState() is what links and the address bar go by; it moves nothing
     b.set_scroll_y(0.0f);
@@ -1644,7 +1652,8 @@ void test_frame_location_changes() {
     const Case cases[] = {
         {"location.hash = '#%C3%A4'", "#%C3%A4", 2000, "true#b>#%C3%A4 "},
         {"location.hash = 'b'", "#b", 1000, "true#%C3%A4>#b "},
-        {"scrolled = 1; location.hash = 'b'", "#b", 1000, ""},
+        {"scrolled = 1; location.hash = 'b'", "#b", -1, ""}, // stays where the user went
+        {"scrolled = 1; location.assign('#b')", "#b", 1000, ""},
         {"location.href = '#top'", "#top", 0, "true#b>#top "},
         {"location.assign('#b')", "#b", 1000, "true#top>#b "},
         {"location.replace(location.href.replace('#b', '#%C3%A4'))", "#%C3%A4", 2000, "true#b>#%C3%A4 "},
@@ -1656,17 +1665,19 @@ void test_frame_location_changes() {
         eval("w.location.hash = 'b'");
         settle();
         for (const Case& c : cases) {
+            std::string y = std::to_string(c.y);
             if (std::string_view(c.code).starts_with("scrolled")) { // the user went away: the same place again
                 b.handle_event(wheel_event(20, static_cast<int>(b.chrome_height()) + 50, 3));
                 settle();
                 CHECK(eval("w.scrollY") != "1000");
+                if (c.y < 0) y = eval("w.scrollY");
             }
             eval("log = ''");
             if (own) b.js_engine().eval_in_iframe(f, c.code, eval("w.location.href"));
             else eval(std::string("(function(location, document) { ") + c.code + " })(w.location, w.document)");
             settle();
             const std::string got = eval("w.location.hash + ' ' + w.scrollY + ' ' + log");
-            const bool ok = got == std::string(c.hash) + " " + std::to_string(c.y) + " " + c.log;
+            const bool ok = got == std::string(c.hash) + " " + y + " " + c.log;
             CHECK(ok);
             if (!ok) std::fprintf(stderr, "  %s: %s\n", c.code, got.c_str());
         }

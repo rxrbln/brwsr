@@ -9166,8 +9166,8 @@ R"JS(
     get hash() { return _loc.hash; },
     set hash(v) {
       const prev = _loc.href;
-      const next = parseUrlParts(_urlWith(prev, 'hash', String(v) || '#')), same = next.hash === _loc.hash;
-      if (_changeUrl(same ? _loc : next, same ? _histState : null, same, true) && !same) {
+      const next = parseUrlParts(_urlWith(prev, 'hash', String(v) || '#'));
+      if (next.hash !== _loc.hash && _changeUrl(next, null, false, true)) { // the same place: no scrolling
         _fireWindow(_own('HashChangeEvent', 'hashchange', { oldURL: prev, newURL: _loc.href }));
       }
     },
@@ -9706,7 +9706,7 @@ R"JS(
       get hash() { return iloc.hash; },
       set hash(v) {
         const href = _urlWith(iloc.href, 'hash', String(v) || '#');
-        iGo(parseUrlParts(href).hash === iloc.hash ? iloc.href : href, true);
+        if (parseUrlParts(href).hash !== iloc.hash) iGo(href, true);
       },
       get origin() { return iloc.origin; },
       get ancestorOrigins() { return _ancestorOrigins(iloc, iframe); },
