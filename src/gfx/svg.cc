@@ -168,6 +168,8 @@ struct SvgContext {
     size_t bbox_visits = 0;
     int64_t repeated = 0;             // work for what references draw once more, about a microsecond each
     std::vector<Stylesheet> sheets;
+    bool has_box = false;             // the root is an element of a page
+    const SvgValues* values = nullptr; // which has these
     bool spreads = false;             // a filter or marker may draw outside the shapes
     std::vector<const Node*> active;  // elements whose references are being followed
     std::unordered_map<const Node*, std::shared_ptr<Image>> images; // decoded <image> elements
@@ -798,18 +800,16 @@ struct SvgRule {
 std::vector<SvgRule> svg_rules(const Node* node, const SvgContext& ctx, std::vector<Declaration>& inline_decls) {
     std::vector<SvgRule> entries;
     uint32_t seq = 0;
-    for (const auto& kv : node->attrs) {
-        if (ascii_ieq(kv.first, "style")) continue;
-        entries.push_back({0, 0, seq++, kv.first, kv.second});
-    }
-
-    if (node->svg_css) {
-        for (const auto& kv : *node->svg_css) {
-            // The box of the <svg> has these
-            if (node == ctx.svg_root && (kv.first == "opacity" || kv.first == "display" || kv.first == "visibility" || kv.first.find("mask") != std::string::npos)) continue;
-            entries.push_back({1, 0, seq++, kv.first, kv.second});
-        }
-    }
+    auto add = [&](int tier, const std::pair<std::string, std::string>& kv) {
+        if (ascii_ieq(kv.first, "style")) return;
+        // The box of the <svg> has these
+        if (node == ctx.svg_root && ctx.has_box && (kv.first == "opacity" || kv.first == "display" || kv.first == "visibility" || kv.first.find("mask") != std::string::npos)) return;
+        entries.push_back({tier, 0, seq++, kv.first, kv.second});
+    };
+    if (node == ctx.svg_root && ctx.values) for (const auto& v : ctx.values->list) entries.push_back({-1, 0, seq++, v.first, v.second});
+    // The rules of a page come with the attributes, apart from transform-origin, where numbers are lengths
+    for (const auto& kv : node->attrs) if (!node->svg_css || kv.first == "transform-origin") add(0, kv);
+    if (node->svg_css) for (const auto& kv : *node->svg_css) add(1, kv);
     if (!node->svg_css) for (const auto& sheet : ctx.sheets) {
         for (const auto& rule : sheet.rules) {
             uint32_t best_spec = 0;
@@ -1955,6 +1955,8 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
     SvgContext ctx;
     ctx.svg_root = svg_node;
     ctx.fonts = fonts;
+    ctx.has_box = !as_image;
+    ctx.values = colors.values.p.get();
     ctx.vars = vars;
     ctx.vb_w = vbw;
     ctx.vb_h = vbh;

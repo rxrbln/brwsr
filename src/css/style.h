@@ -333,6 +333,7 @@ struct CssGradient {
 } // namespace brwsr
 
 #include "css/fill_style.h"
+#include "css/svg_values.h"
 #include "css/animation.h"
 
 namespace brwsr {
@@ -614,6 +615,7 @@ struct ComputedStyle {
     Color       svg_fill = Color::black(); // CSS `fill` for SVG, clear for `none`
     bool        svg_fill_current = false;  // fill: currentColor
     bool        in_svg = false;            // an <svg> or a part of it
+    SvgValuesRef svg;                      // other properties of SVG, and `fill` with an url()
     uint64_t    svg_rules = 0;             // hash of Node::svg_css with its variables
     float       opacity = 1.0f;
     std::vector<BoxShadow> shadows; // the first one is on top

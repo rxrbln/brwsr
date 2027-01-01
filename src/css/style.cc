@@ -1147,13 +1147,15 @@ uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPr
     const auto before = std::move(node->svg_css);
     uint64_t h = 0;
     std::string value;
-    for (const auto& m : matched) {
+    // The attributes alone are read from the element
+    const bool rules = std::any_of(matched.begin(), matched.end(), [](const auto& m) { return m.origin != 0 && !m.is_attribute(); });
+    if (rules) for (const auto& m : matched) {
         const PropId id = m.decl->prop_id;
         const bool drawing = id == PropId::Fill || id == PropId::Color || id == PropId::Opacity || id == PropId::Display || id == PropId::Visibility ||
                              id == PropId::ClipPath || id == PropId::Filter || id == PropId::Custom || id == PropId::SvgStyle || id == PropId::Overflow;
         // The box of the outermost <svg> has its transform
         const bool transform = inner && (id == PropId::Transform || id == PropId::TransformOrigin || id == PropId::Translate || id == PropId::Rotate || id == PropId::Scale);
-        if (m.origin == 0 || (!drawing && !transform)) continue;
+        if (m.origin == 0 || (!drawing && !(transform && !m.is_attribute()))) continue;
         if (!node->svg_css) node->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>();
         value.clear();
         substitute_vars(m.decl->value, props, value);
@@ -1871,7 +1873,13 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Background: reset(&S::background, &S::bg); break;
     case PropId::BackgroundColor: reset(&S::background); break;
     case PropId::Color: inherit(&S::color); break;
-    case PropId::Fill: inherit(&S::svg_fill, &S::svg_fill_current); break;
+    case PropId::Fill: {
+        inherit(&S::svg_fill, &S::svg_fill_current);
+        const std::string* url = kw != CssWideKw::Initial && parent ? parent->svg.find("fill") : nullptr;
+        const std::string value = url ? *url : std::string();
+        st.svg.set("fill", url ? &value : nullptr);
+        break;
+    }
     case PropId::AnimationName:
     case PropId::AnimationDuration:
     case PropId::AnimationDelay:
@@ -2579,10 +2587,49 @@ void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view n
 }
 
 // Applies the properties of CSS Masking 1 with their -webkit- names.
+bool is_unitless(std::string_view v);
+
+// `val` has no var() and is no keyword for all properties
+bool parse_svg_property(std::string_view prop, std::string_view val, float font_px, float root_px, float vw, float vh, std::string& out) {
+    const SvgLengthText length = [&](std::string_view v, std::string& text) {
+        const UnitlessScope unitless(is_unitless(v));
+        Length l;
+        if (!parse_length(v, l, font_px, root_px, vw, vh) || l.is_auto() || l.is_intrinsic()) return false;
+        const bool percent = l.unit == Length::Unit::Percent && !l.math;
+        char buf[40];
+        std::snprintf(buf, sizeof buf, "%.6g", static_cast<double>(percent ? l.value : l.resolve(0.0f, font_px, root_px, vw, vh)));
+        text = std::string(buf) + (percent ? "%" : "px");
+        return true;
+    };
+    return parse_svg_value(prop, val, length, out);
+}
+
+void apply_svg_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop, std::string_view val, float root_font, float vw, float vh) {
+    if (prop == "marker") {
+        for (const char* part : {"marker-start", "marker-mid", "marker-end"}) apply_svg_decl(st, parent, part, val, root_font, vw, vh);
+        return;
+    }
+    const bool unset = ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer");
+    if (ascii_ieq(val, "inherit") || unset) {
+        const std::string* from = !parent ? nullptr : unset ? parent->svg.inherited().find(prop) : parent->svg.find(prop);
+        const std::string value = from ? *from : std::string();
+        return st.svg.set(prop, from ? &value : nullptr);
+    }
+    std::string value;
+    if (!ascii_ieq(val, "initial") && !parse_svg_property(prop, val, st.font_size, root_font, vw, vh, value)) return;
+    st.svg.set(prop, value.empty() || value == svg_initial_value(prop) ? nullptr : &value);
+}
+
+// Masks, and the properties of SVG that have no id of their own
 void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop,
                      std::string_view raw_val, float root_font, float vw, float vh, ExpansionBudget* budget) {
     if (ascii_istarts_with(prop, "-webkit-")) prop.remove_prefix(8);
-    if (!prop.starts_with("mask")) return; // SVG properties
+    if (!prop.starts_with("mask") || prop == "mask-type") {
+        std::string resolved;
+        if (!contains_var(raw_val)) return apply_svg_decl(st, parent, prop, trim_view(raw_val), root_font, vw, vh);
+        const bool valid = substitute_vars(raw_val, st.custom_props.get(), resolved) && (resolved.size() <= 4096 || !budget || budget->take(resolved.size()));
+        return apply_svg_decl(st, parent, prop, valid && !trim_view(resolved).empty() ? trim_view(resolved) : "unset", root_font, vw, vh);
+    }
     static const FillStyle initial;
     FillStyle m = st.mask.p ? *st.mask.p : initial;
     std::string resolved;
@@ -3786,9 +3833,15 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::Fill: {
         Color c;
         const bool current = ascii_ieq(val, "currentColor"), none = ascii_ieq(val, "none");
+        std::string paint;
+        if (ascii_istarts_with(val, "url(") && parse_svg_property("stroke", val, st.font_size, root_font, vw, vh, paint)) {
+            st.svg.set("fill", &paint);
+            break;
+        }
         if (!current && !none && !parse_color_or_current(val, st.color, c)) break;
         st.svg_fill = none ? Color::clear() : c;
         st.svg_fill_current = current;
+        st.svg.set("fill", nullptr);
         break;
     }
     case PropId::AnimationName:
@@ -4490,13 +4543,29 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
 struct MatchedDecl {
     const Declaration* decl;
     uint8_t origin; // 0=UA, 1=author, 2=inline
-    uint32_t layer_rank; // 0..N-1 for declared cascade layers, UINT32_MAX for unlayered
+    uint32_t layer_rank; // 0 for presentation attributes, then the declared cascade layers, UINT32_MAX for unlayered
     uint32_t specificity;
     uint32_t scope_prox; // @scope root hops (0 = root itself, UINT32_MAX = unscoped)
     uint32_t sheet_idx;
     uint32_t order;
     uint32_t decl_idx;   // monotonic insertion index for allocation-free std::sort tiebreaking
+
+    bool is_attribute() const { return origin == 1 && layer_rank == 0; }
 };
+
+// SVG 2 6.6: attributes of SVG elements that are declarations
+bool is_presentation_attribute(std::string_view name) {
+    static constexpr std::string_view kNames[] = {
+        "alignment-baseline", "baseline-shift", "clip-path", "clip-rule", "color", "color-interpolation", "color-interpolation-filters", "cursor",
+        "direction", "display", "dominant-baseline", "fill", "fill-opacity", "fill-rule", "filter", "flood-color", "flood-opacity", "font-family",
+        "font-size", "font-size-adjust", "font-stretch", "font-style", "font-variant", "font-weight", "image-rendering", "letter-spacing",
+        "lighting-color", "marker-end", "marker-mid", "marker-start", "mask", "mask-type", "opacity", "overflow", "paint-order", "pointer-events",
+        "shape-rendering", "stop-color", "stop-opacity", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin",
+        "stroke-miterlimit", "stroke-opacity", "stroke-width", "text-anchor", "text-decoration", "text-overflow", "text-rendering", "transform-origin",
+        "unicode-bidi", "vector-effect", "visibility", "white-space", "word-spacing", "writing-mode"};
+    static_assert(std::is_sorted(std::begin(kNames), std::end(kNames)));
+    return std::binary_search(std::begin(kNames), std::end(kNames), name);
+}
 
 // CSS Cascade 5 7.3: takes out what `all`, `revert` and `revert-layer` undo. `decls` is in cascade order.
 // Returns the keyword of the last `all` that leaves nothing of the origins before it, or nothing
@@ -5141,6 +5210,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.color = parent->color;
         st.svg_fill = parent->svg_fill;
         st.svg_fill_current = parent->svg_fill_current;
+        st.svg = parent->svg.inherited();
         st.font_size = parent->font_size;
         st.font_size_absolute = parent->font_size_absolute;
         st.font_mono_only = parent->font_mono_only;
@@ -5347,7 +5417,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 prev_s = h.sheet_idx;
                 prev_r = h.rule_idx;
                 const uint8_t origin = (h.sheet_idx == 0) ? 0 : 1;
-                const uint32_t lrank = sheet_ranks[h.sheet_idx][h.rule_idx];
+                const uint32_t rank = sheet_ranks[h.sheet_idx][h.rule_idx], lrank = rank == UINT32_MAX ? rank : rank + 1;
                 const auto& rule = sheets[h.sheet_idx]->rules[h.rule_idx];
                 const uint32_t eff_sheet = h.sheet_idx + 1u;
                 for (const auto& d : rule.declarations) {
@@ -5357,6 +5427,20 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         };
         emit_hits(scratch.hits_none, matched);
 
+        std::vector<Declaration> attribute_decls;
+        if (st.in_svg) {
+            for (const auto& kv : node->attrs) {
+                if (!is_presentation_attribute(kv.first)) continue;
+                Declaration& d = attribute_decls.emplace_back();
+                d.property = kv.first;
+                d.value = trim_view(kv.second);
+                d.prop_id = lookup_prop_id(kv.first);
+                float number = 0.0f; // stands for px
+                if (kv.first == "font-size" || kv.first.ends_with("-spacing"))
+                    if (const size_t n = scan_css_number(d.value, number); n != 0 && n == d.value.size()) d.value += "px";
+            }
+            for (const Declaration& d : attribute_decls) matched.push_back({&d, 1, 0, 0, 0, 0, 0, static_cast<uint32_t>(matched.size())});
+        }
         std::vector<Declaration> inline_decls;
         if (const std::string* sval = node->find_attr_lower("style")) {
             inline_decls = parse_inline_style(*sval, /*drop_unknown=*/true);
@@ -6616,6 +6700,7 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.color = from.color;
     to.svg_fill = from.svg_fill;
     to.svg_fill_current = from.svg_fill_current;
+    to.svg = from.svg;
     to.underline = from.underline;
     to.line_through = from.line_through;
     to.decoration_color_set = from.decoration_color_set;
@@ -6925,6 +7010,10 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     if (pid == PropId::Unknown || prop.starts_with("-moz-") || prop.starts_with("-ms-")) return false;
     const auto one_of = [&](std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), val) != words.end(); };
     if (one_of({"inherit", "initial", "unset", "revert", "revert-layer"}) || val.find("var(") != std::string_view::npos) return true;
+    if (pid == PropId::SvgStyle && (prop == "marker" || is_svg_property(prop))) {
+        std::string text;
+        return parse_svg_property(prop == "marker" ? "marker-start" : prop, val, 16.0f, 16.0f, 1280.0f, 800.0f, text);
+    }
     if (lacks_unit(prop, val)) return false;
     const auto color = [&] {
         Color c;

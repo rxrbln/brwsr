@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/color.h"
+#include "css/svg_values.h"
 #include "gfx/gl_tex_retire.h"
 
 #include <atomic>
@@ -34,6 +35,7 @@ struct SvgColors {
     Color current = Color::black();
     Color fill = Color::black(); // clear for `none`
     bool  fill_is_current = false;
+    SvgValuesRef values = {}; // strokes and the rest
     bool  operator==(const SvgColors&) const = default;
 };
 

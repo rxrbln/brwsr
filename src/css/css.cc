@@ -2743,9 +2743,16 @@ static bool is_mask_property(std::string_view p) {
     return std::find(std::begin(kNames), std::end(kNames), p) != std::end(kNames);
 }
 
+static PropId lookup_box_prop_id(std::string_view p);
+
 PropId lookup_prop_id(std::string_view p) {
     if (p.empty()) return PropId::Unknown;
     if (p.size() >= 2 && p[0] == '-' && p[1] == '-') return PropId::Custom;
+    const PropId id = lookup_box_prop_id(p);
+    return id == PropId::Unknown && is_svg_property(p) ? PropId::SvgStyle : id;
+}
+
+static PropId lookup_box_prop_id(std::string_view p) {
     switch (p[0]) {
     case '-':
         if (p == "-webkit-appearance") return PropId::Appearance;
@@ -2893,7 +2900,6 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "flex-basis") return PropId::FlexBasis;
         if (p == "float") return PropId::Float;
         if (p == "fill") return PropId::Fill;
-        if (p == "fill-opacity" || p == "fill-rule") return PropId::SvgStyle;
         if (p == "filter") return PropId::Filter;
         return PropId::Unknown;
     case 'g':
@@ -3023,10 +3029,6 @@ PropId lookup_prop_id(std::string_view p) {
             const auto at = it - std::begin(kEdges);
             return static_cast<PropId>(static_cast<int>(margin ? PropId::ScrollMargin : PropId::ScrollPadding) + (at < 7 ? at : at - 6));
         }
-        if (p == "stroke" || p == "stroke-width" || p == "stroke-opacity" ||
-            p == "stroke-linecap" || p == "stroke-linejoin" ||
-            p == "stroke-dasharray" || p == "stroke-dashoffset" || p == "stroke-miterlimit" ||
-            p == "stop-color" || p == "stop-opacity") return PropId::SvgStyle;
         return PropId::Unknown;
     case 't':
         if (p == "top") return PropId::Top;

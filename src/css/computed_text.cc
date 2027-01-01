@@ -237,6 +237,22 @@ std::string css_color_text(Color c) {
 
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
     const float font = st.font_size;
+    if (const bool fill = prop == "fill"; fill || is_svg_property(prop)) {
+        const std::string* value = st.svg.find(prop);
+        if (value || !fill) {
+            out = value ? *value : std::string(svg_initial_value(prop));
+            if (const size_t at = out.size() >= 12 ? out.size() - 12 : 0; std::string_view(out).substr(at) == "currentcolor") out.replace(at, 12, css_color_text(st.color));
+            return true;
+        }
+    }
+    if (prop == "marker") {
+        const std::string* a = st.svg.find("marker-start");
+        const std::string* b = st.svg.find("marker-mid");
+        const std::string* c = st.svg.find("marker-end");
+        const auto same = [](const std::string* x, const std::string* y) { return x == y || (x && y && *x == *y); };
+        out = !same(a, b) || !same(a, c) ? "" : a ? *a : "none";
+        return true;
+    }
     for (std::string_view prefix : {"-webkit-", "-moz-"}) if (prop.substr(0, prefix.size()) == prefix) prop.remove_prefix(prefix.size());
     if (prop.substr(0, 11) == "background-") return fill_text(st.bg, false, prop.substr(11), font, absolute, out);
     if (prop.substr(0, 5) == "mask-") return fill_text(st.mask, true, prop.substr(5), font, absolute, out);

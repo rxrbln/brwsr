@@ -4845,6 +4845,204 @@ void test_empty_button_baseline() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Presentation attributes of SVG are author rules without specificity (SVG 2, 6.6)
+void test_svg_attributes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;color:#123456;font:16px serif} .f path{fill:#00f} #w *{fill:#0a0} :where(#z){fill:#0f0} @layer l{#ly{fill:#0ff}} #rv{fill:revert} #rl{fill:revert-layer} #un{fill:unset} u{fill:#111}</style>
+<svg id=a fill="#FF6200" width=20 height=20 stroke="red" stroke-width="3" color="#abc"><g id=b><path id=c d="M0 0h9v9z"/><path id=d fill="currentColor"/><path id=e fill="none" stroke="none"/></g></svg>
+<svg class=f><path id=f fill="red"/></svg><svg id=w><path id=g fill="red" style="stroke:blue"/></svg>
+<svg fill=red><path id=z fill="red"/><path id=ly fill="red"/><path id=rv fill="lime"/><path id=rl fill="lime"/><path id=un fill="lime"/><path id=bad fill="nonsense"/><path id=inh fill="inherit"/><path id=sty fill=lime style="fill:#010203"/><path id=var fill="var(--q,#040506)"/></svg>
+<svg id=dn display=none></svg><svg id=op opacity=.5></svg><svg id=vi visibility=hidden><g id=vc></g></svg>
+<svg><text id=t font-size="20" font-weight="700" font-family="monospace" letter-spacing="2" text-anchor="middle" font-style="italic" text-decoration="underline">x</text><text id=t2 font-size="2em" font-size="5">x</text><g id=m fill-opacity=".3" fill-rule="evenodd" stroke-dasharray="1 2" stroke-linecap="round" stroke-linejoin="bevel" stroke-miterlimit="7" stroke-dashoffset="3" stroke-opacity="40%" clip-rule="evenodd" opacity=".2" pointer-events="none" cursor="pointer" overflow="hidden" stop-color="red" stop-opacity=".5" flood-color="blue" paint-order="stroke" vector-effect="non-scaling-stroke" mask="url(#q)" filter="url(#q)" clip-path="url(#q)" marker-end="url(#q)" shape-rendering="crispEdges" transform="translate(3 4)" dominant-baseline="middle"><path id=mc /></g>
+<linearGradient><stop id=st stop-color="#123" offset=1 /></linearGradient><foreignObject><p id=fo fill=red color=red>x<u id=u fill=red>y</u></p></foreignObject><rect id=r /><g id=gw width=30 x=4></g></svg>
+<div id=h fill=red color=red display=none opacity=.5>x</div><svg id=s1 width=50 font-size=30><g id=s2 font-size="1.5em"></g><g id=s3 color="red"><path id=s4 fill=currentColor /></g></svg>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const P=['fill','stroke','stroke-width','color','opacity','visibility','font-size','font-weight','font-family','letter-spacing','text-anchor','font-style','text-decoration-line','fill-opacity','fill-rule','stroke-dasharray','stroke-linecap','stroke-linejoin','stroke-miterlimit','stroke-dashoffset','stroke-opacity','clip-rule','pointer-events','stop-color','stop-opacity','flood-color','flood-opacity','paint-order','vector-effect','marker-end','shape-rendering','dominant-baseline'];
+const base={};const q=document.createElementNS('http://www.w3.org/2000/svg','svg');const g=q.appendChild(document.createElementNS('http://www.w3.org/2000/svg','path'));document.body.append(q);const cs=getComputedStyle(g);for(const p of P)base[p]=cs.getPropertyValue(p);
+const o=['base '+P.map(p=>p+'='+base[p]).join('; ')];q.remove();
+for(const e of document.querySelectorAll('[id]')){const c=getComputedStyle(e);o.push(e.id+' '+P.filter(p=>c.getPropertyValue(p)!==base[p]).map(p=>p+'='+c.getPropertyValue(p)).join('; '))}return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(base fill=rgb(0, 0, 0); stroke=none; stroke-width=1px; color=rgb(18, 52, 86); opacity=1; visibility=visible; font-size=16px; font-weight=400; font-family=serif; letter-spacing=normal; text-anchor=start; font-style=normal; text-decoration-line=none; fill-opacity=1; fill-rule=nonzero; stroke-dasharray=none; stroke-linecap=butt; stroke-linejoin=miter; stroke-miterlimit=4; stroke-dashoffset=0px; stroke-opacity=1; clip-rule=nonzero; pointer-events=auto; stop-color=rgb(0, 0, 0); stop-opacity=1; flood-color=rgb(0, 0, 0); flood-opacity=1; paint-order=normal; vector-effect=none; marker-end=none; shape-rendering=auto; dominant-baseline=auto
+a fill=rgb(255, 98, 0); stroke=rgb(255, 0, 0); stroke-width=3px; color=rgb(170, 187, 204)
+b fill=rgb(255, 98, 0); stroke=rgb(255, 0, 0); stroke-width=3px; color=rgb(170, 187, 204)
+c fill=rgb(255, 98, 0); stroke=rgb(255, 0, 0); stroke-width=3px; color=rgb(170, 187, 204)
+d fill=rgb(170, 187, 204); stroke=rgb(255, 0, 0); stroke-width=3px; color=rgb(170, 187, 204)
+e fill=none; stroke-width=3px; color=rgb(170, 187, 204)
+f fill=rgb(0, 0, 255)
+w 
+g fill=rgb(0, 170, 0); stroke=rgb(0, 0, 255)
+z fill=rgb(0, 255, 0)
+ly fill=rgb(0, 255, 255)
+rv fill=rgb(255, 0, 0)
+rl fill=rgb(0, 255, 0)
+un fill=rgb(255, 0, 0)
+bad fill=rgb(255, 0, 0)
+inh fill=rgb(255, 0, 0)
+sty fill=rgb(1, 2, 3)
+var fill=rgb(4, 5, 6)
+dn 
+op opacity=0.5
+vi visibility=hidden
+vc visibility=hidden
+t font-size=20px; font-weight=700; font-family=monospace; letter-spacing=2px; text-anchor=middle; font-style=italic; text-decoration-line=underline
+t2 font-size=32px
+m opacity=0.2; fill-opacity=0.3; fill-rule=evenodd; stroke-dasharray=1px, 2px; stroke-linecap=round; stroke-linejoin=bevel; stroke-miterlimit=7; stroke-dashoffset=3px; stroke-opacity=0.4; clip-rule=evenodd; pointer-events=none; stop-color=rgb(255, 0, 0); stop-opacity=0.5; flood-color=rgb(0, 0, 255); paint-order=stroke; vector-effect=non-scaling-stroke; marker-end=url("#q"); shape-rendering=crispedges; dominant-baseline=middle
+mc fill-opacity=0.3; fill-rule=evenodd; stroke-dasharray=1px, 2px; stroke-linecap=round; stroke-linejoin=bevel; stroke-miterlimit=7; stroke-dashoffset=3px; stroke-opacity=0.4; clip-rule=evenodd; pointer-events=none; paint-order=stroke; marker-end=url("#q"); shape-rendering=crispedges; dominant-baseline=middle
+st stop-color=rgb(17, 34, 51)
+fo 
+u fill=rgb(17, 17, 17); text-decoration-line=underline
+r 
+gw 
+h 
+s1 font-size=30px
+s2 font-size=45px
+s3 color=rgb(255, 0, 0); font-size=30px
+s4 fill=rgb(255, 0, 0); color=rgb(255, 0, 0); font-size=30px)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// Valid values and computed text of the properties of SVG
+void test_svg_values() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{color:#123456}</style>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[];const e=document.createElementNS('http://www.w3.org/2000/svg','path');document.body.append(e);const t=(p,...v)=>{for(const x of v){e.setAttribute('style','');e.style.setProperty(p,x);o.push(p+': '+x+' -> '+getComputedStyle(e).getPropertyValue(p)+' '+CSS.supports(p,x))}};
+t('paint-order','fill','stroke','markers','fill stroke','fill markers','stroke fill','stroke markers','markers fill','markers stroke','fill stroke markers','fill markers stroke','stroke fill markers','stroke markers fill','markers fill stroke','markers stroke fill','fill fill','normal','normal fill');
+t('stroke','red','RED','none','currentColor','url(#a)','url(#a) red','url("#a") none','url( #a )','context-fill','transparent','foo','rgb(1 2 3 / .5)');
+t('stroke-width','3','3px','2em','10%','-1','calc(1px + 2px)','.5','1foo','0');t('stroke-dasharray','1','1 2','1,2','1, 2 3','none','5%','-1','1,,2','1,','0','1em 2');t('stroke-dashoffset','-3','3','5%','2em');
+t('stroke-miterlimit','0','1','2.5','-1','4px');t('stroke-opacity','.5','50%','2','-1','1px');t('fill-rule','evenodd','EvenOdd','x');t('color-interpolation','linearRGB','auto','sRGB');t('color-interpolation-filters','sRGB','auto');
+t('text-rendering','optimizeLegibility','geometricPrecision','auto');t('image-rendering','-webkit-optimize-contrast','crisp-edges','pixelated','smooth');t('shape-rendering','crispEdges');t('vector-effect','non-scaling-stroke','fixed-position');
+t('alignment-baseline','middle','central','baseline','text-top','hanging','bottom','center');t('dominant-baseline','middle','central','text-top','hanging','ideographic','use-script','baseline');t('marker-start','url(#a)','none','x');t('marker','url(#a)','none');t('stop-color','currentColor','red','none');t('flood-color','currentColor');t('lighting-color','initial','red');
+t('clip-rule','evenodd');t('text-anchor','middle','center');t('mask-type','alpha','luminance');t('baseline-shift','sub','super','3px','baseline');t('fill','red','url(#a)','url(#a) red','none','currentcolor','foo');
+return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(paint-order: fill -> fill true
+paint-order: stroke -> stroke true
+paint-order: markers -> markers true
+paint-order: fill stroke -> fill true
+paint-order: fill markers -> fill markers true
+paint-order: stroke fill -> stroke true
+paint-order: stroke markers -> stroke markers true
+paint-order: markers fill -> markers true
+paint-order: markers stroke -> markers stroke true
+paint-order: fill stroke markers -> fill true
+paint-order: fill markers stroke -> fill markers true
+paint-order: stroke fill markers -> stroke true
+paint-order: stroke markers fill -> stroke markers true
+paint-order: markers fill stroke -> markers true
+paint-order: markers stroke fill -> markers stroke true
+paint-order: fill fill -> normal false
+paint-order: normal -> normal true
+paint-order: normal fill -> normal false
+stroke: red -> rgb(255, 0, 0) true
+stroke: RED -> rgb(255, 0, 0) true
+stroke: none -> none true
+stroke: currentColor -> rgb(18, 52, 86) true
+stroke: url(#a) -> url("#a") true
+stroke: url(#a) red -> url("#a") rgb(255, 0, 0) true
+stroke: url("#a") none -> url("#a") none true
+stroke: url( #a ) -> url("#a") true
+stroke: context-fill -> context-fill true
+stroke: transparent -> rgba(0, 0, 0, 0) true
+stroke: foo -> none false
+stroke: rgb(1 2 3 / .5) -> rgba(1, 2, 3, 0.5) true
+stroke-width: 3 -> 3px true
+stroke-width: 3px -> 3px true
+stroke-width: 2em -> 32px true
+stroke-width: 10% -> 10% true
+stroke-width: -1 -> 1px false
+stroke-width: calc(1px + 2px) -> 3px true
+stroke-width: .5 -> 0.5px true
+stroke-width: 1foo -> 1px false
+stroke-width: 0 -> 0px true
+stroke-dasharray: 1 -> 1px true
+stroke-dasharray: 1 2 -> 1px, 2px true
+stroke-dasharray: 1,2 -> 1px, 2px true
+stroke-dasharray: 1, 2 3 -> 1px, 2px, 3px true
+stroke-dasharray: none -> none true
+stroke-dasharray: 5% -> 5% true
+stroke-dasharray: -1 -> none false
+stroke-dasharray: 1,,2 -> none false
+stroke-dasharray: 1, -> none false
+stroke-dasharray: 0 -> 0px true
+stroke-dasharray: 1em 2 -> 16px, 2px true
+stroke-dashoffset: -3 -> -3px true
+stroke-dashoffset: 3 -> 3px true
+stroke-dashoffset: 5% -> 5% true
+stroke-dashoffset: 2em -> 32px true
+stroke-miterlimit: 0 -> 0 true
+stroke-miterlimit: 1 -> 1 true
+stroke-miterlimit: 2.5 -> 2.5 true
+stroke-miterlimit: -1 -> 4 false
+stroke-miterlimit: 4px -> 4 false
+stroke-opacity: .5 -> 0.5 true
+stroke-opacity: 50% -> 0.5 true
+stroke-opacity: 2 -> 1 true
+stroke-opacity: -1 -> 0 true
+stroke-opacity: 1px -> 1 false
+fill-rule: evenodd -> evenodd true
+fill-rule: EvenOdd -> evenodd true
+fill-rule: x -> nonzero false
+color-interpolation: linearRGB -> linearrgb true
+color-interpolation: auto -> auto true
+color-interpolation: sRGB -> srgb true
+color-interpolation-filters: sRGB -> srgb true
+color-interpolation-filters: auto -> auto true
+text-rendering: optimizeLegibility -> optimizelegibility true
+text-rendering: geometricPrecision -> geometricprecision true
+text-rendering: auto -> auto true
+image-rendering: -webkit-optimize-contrast -> -webkit-optimize-contrast true
+image-rendering: crisp-edges -> auto false
+image-rendering: pixelated -> pixelated true
+image-rendering: smooth -> auto false
+shape-rendering: crispEdges -> crispedges true
+vector-effect: non-scaling-stroke -> non-scaling-stroke true
+vector-effect: fixed-position -> none false
+alignment-baseline: middle -> middle true
+alignment-baseline: central -> central true
+alignment-baseline: baseline -> baseline true
+alignment-baseline: text-top -> auto false
+alignment-baseline: hanging -> hanging true
+alignment-baseline: bottom -> auto false
+alignment-baseline: center -> auto false
+dominant-baseline: middle -> middle true
+dominant-baseline: central -> central true
+dominant-baseline: text-top -> auto false
+dominant-baseline: hanging -> hanging true
+dominant-baseline: ideographic -> ideographic true
+dominant-baseline: use-script -> use-script true
+dominant-baseline: baseline -> auto false
+marker-start: url(#a) -> url("#a") true
+marker-start: none -> none true
+marker-start: x -> none false
+marker: url(#a) -> url("#a") true
+marker: none -> none true
+stop-color: currentColor -> rgb(18, 52, 86) true
+stop-color: red -> rgb(255, 0, 0) true
+stop-color: none -> rgb(0, 0, 0) false
+flood-color: currentColor -> rgb(18, 52, 86) true
+lighting-color: initial -> rgb(255, 255, 255) true
+lighting-color: red -> rgb(255, 0, 0) true
+clip-rule: evenodd -> evenodd true
+text-anchor: middle -> middle true
+text-anchor: center -> start false
+mask-type: alpha -> alpha true
+mask-type: luminance -> luminance true
+baseline-shift: sub -> sub true
+baseline-shift: super -> super true
+baseline-shift: 3px -> 3px true
+baseline-shift: baseline -> 0px true
+fill: red -> rgb(255, 0, 0) true
+fill: url(#a) -> url("#a") true
+fill: url(#a) red -> url("#a") rgb(255, 0, 0) true
+fill: none -> none true
+fill: currentcolor -> rgb(18, 52, 86) true
+fill: foo -> rgb(0, 0, 0) false)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -5125,6 +5323,8 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_svg_values();
+    test_svg_attributes();
     test_relative_limits_by_content();
     test_display_and_white_space_parts();
     test_used_insets();

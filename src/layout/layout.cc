@@ -467,7 +467,10 @@ private:
             collect_svg_refs(src, file, _refs);
             if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
             if (in) {
-                if (!dst->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(); // no rules of the page
+                if (!dst->svg_css) { // the attributes alone, no rules of the page
+                    dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>();
+                    for (const auto& kv : src->attrs) if (kv.first != "style" && !kv.first.starts_with("transform")) dst->svg_css->emplace_back(kv);
+                }
                 for (auto* list : {&dst->attrs, dst->svg_css.get()}) for (auto& [name, value] : *list) value = renamed(in, name, value);
             }
             if (const auto other = svg_file_of(src, in)) {
@@ -7764,7 +7767,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 b.style.visible && !b.style.visually_hidden &&
                 b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {
                 const int tw = static_cast<int>(std::lround(std::min(b.content_box.w, 1e6f))), th = static_cast<int>(std::lround(std::min(b.content_box.h, 1e6f)));
-                const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current};
+                const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current, b.style.svg};
                 if (auto cached = lookup_svg_cached(b.node, tw, th, colors, b.style.custom_props.get())) {
                     b.image = std::move(cached);
                 } else {
