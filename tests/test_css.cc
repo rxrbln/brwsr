@@ -4662,6 +4662,28 @@ void test_relative_limits_by_content() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// A button without text stands on the lower edge of its content, other controls where their text would be
+void test_empty_button_baseline() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/30px serif}p{margin:0}</style><p>x<button></button></p><p>x<button style="height:20px"></button></p><p>x<button style="padding:5px 0 9px;border:0"></button></p><p>x<button><i style="display:block;height:9px"></i></button></p><p>x<button><i style="display:inline-block;height:9px"></i></button></p><p>x<input type=submit value=""></p><p>x<input type=button></p><p>x<select></select></p><p>x<button><svg width=9 height=9></svg></button></p><p>x<button style="height:40px"><i style="display:block;height:9px"></i></button></p><p>x<button style="overflow:hidden">x</button></p>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('p')].map(p=>{const r=p.getBoundingClientRect(),q=p.children[0].getBoundingClientRect();return r.height+' '+(q.y-r.y).toFixed(1)+' '+q.height.toFixed(1)}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(30 17.0 6.0
+30 3.0 20.0
+30 15.0 14.0
+30 8.0 15.0
+30 5.0 21.0
+30 5.0 21.0
+30 5.0 21.0
+30 6.0 19.0
+30 5.0 21.0
+47 0.0 40.0
+30 5.0 21.0)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -4939,6 +4961,7 @@ void run_css_tests() {
     test_scrollable_overflow();
     test_blocks_in_inline_elements();
     test_widths_by_content();
+    test_empty_button_baseline();
     test_relative_limits_by_content();
     test_display_and_white_space_parts();
     test_used_insets();

@@ -1411,6 +1411,7 @@ struct LayoutCtx {
             const FontMetrics m = metrics_of(style_of(n));
             return b.content_box.y - b.border_box.y + b.mar_t + (b.content_box.h - m.ascent - m.descent) * 0.5f + m.ascent;
         }
+        if (n && n->is_element() && n->tag == "button") return b.mar_t + b.border_box.h - b.style.border_bottom - b.pad_b; // one without text stands on the edge of its content
         return bottom;
     }
 
