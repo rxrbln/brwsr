@@ -2,7 +2,7 @@
 
 Copyright (C) 2026 René Rebe <rene@exactco.de>, GPL-2.0-only
 
-State: 1 January 2027, brwsr `df86a5348`, rivr `2c02a985`, krnl `2beb1bfdb`.
+State: 1 January 2027, brwsr `d8c0854fe`, rivr `2c02a985`, krnl `2beb1bfdb`.
 
 - **[checked]**: seen or measured again on 1 January 2027 with a build of this day.
 - **[fix written]**: there is a commit that is not in `main` yet.
@@ -24,7 +24,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 
 ### Loading
 - [ ] **rakuten, 35 s:** 18 s are requests one after the other on the main thread (scripts put in by scripts, scripts and pictures of frames). They should be fetched in parallel. 27 % of the computing is layout and style asked for by scripts.
-- [ ] **kick.com, 39.8 s:** without a window the clock stands still for a request that never ends. [fix written] 21.6 s; not measured with a window.
+- [ ] kick.com, 21.6 s without a window, 17 s of it computing (compiling scripts and WebAssembly, styles). Not measured with a window.
 - [ ] `fetch()` gives the script no `Response` before the whole body is there. Event streams never arrive; needs bodies as streams (HTTP/1.1, HTTP/2, Workers, progress of XHR).
 - [ ] [checked] Requests that are silent for 10 s are ended (`kIdleStallMs`, `http.cc`). Breaks long polling.
 - [ ] `new WebSocket()` holds up the main thread while it connects: 370 to 760 ms, four times on kick.com.
@@ -52,7 +52,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] A script cannot navigate a frame of its own origin (`contentWindow.location.href = …`, `assign()`, `replace()`): the address changes, nothing is loaded. [fix written]
 - [ ] [checked] `window.open()` returns `null`: no new windows, no sign-in in popups. Into frames and windows that exist: [fix written].
 - [ ] [checked] `alert()`, `confirm()`, `prompt()` and `print()` do nothing.
-- [ ] `beforeunload` is not sent. `pagehide`, `visibilitychange` and `unload` are [fix written]; nothing is sent when the program ends.
+- [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
 - [ ] [checked] `onclick` and other handlers run before all listeners, whatever was set first.
 - [ ] [checked] A second `addRange()` adds a range, it has to be ignored. A selection made by a script is not shown.
 - [ ] [checked] `:root` never matches in XML documents: crates.io shows no posts.
@@ -76,7 +76,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] No line breaks by dictionary for Thai, Lao, Khmer and Burmese; `text-transform` ignores `lang`.
 
 ### Drawing, SVG and forms
-- [ ] `backdrop-filter: blur()` is half as strong as it should be (threads.com). [fix written]
+- [ ] Other functions of `backdrop-filter` than `blur()`. In work.
 - [ ] [checked] Canvas 2D has no `filter`, `letterSpacing`, `direction`, `fontKerning`.
 - [ ] Missing SVG filters: turbulence, image, tile, lighting, displacement, convolution.
 - [ ] `<foreignObject>` is drawn above the whole SVG, and not inside `<use>` or SVG files of `<img>`.
@@ -84,10 +84,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] No input methods (IME) for Chinese, Japanese and others.
 
 ### Single sites
-- [ ] telegram.org: the pattern behind the chat and "LOG IN BY PASSKEY" are missing, cause open.
-- [ ] theguardian.com: no consent dialog, our block list refused its host. [fix written], not seen on the site yet.
+- [ ] Solved on own pages, not seen on the site yet: consent dialog of theguardian.com, pattern of telegram.org, messages of vimeo.com, glass of threads, ring of immoscout24.
+- [ ] telegram.org: "LOG IN BY PASSKEY" is missing, cause open.
 - [ ] gsmarena.com: no consent dialog, it comes with Google's advertising script, which we block.
-- [ ] vimeo.com: 15 messages too many for videos that fail. [fix written]
 - [ ] vercel.com: a WebGL canvas stays transparent. windy.com: black map, the state of vertex array objects is lost (`webgl.cc`).
 - [ ] uber.com: the arrow of the location is red, black in Chromium.
 - [ ] stepstone.de: new script errors in the last run, could not be repeated. bild.de: its own script against ad blockers.
