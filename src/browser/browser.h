@@ -417,6 +417,13 @@ private:
     void declare_script_fonts(std::vector<FontFaceDecl>& decls);
     void step_script_fonts();
     // Loads the fonts that text needs, true if one of them is there now.
+    struct FontLoad {
+        std::string key;
+        HttpRequest req;
+    };
+    std::vector<FontLoad> _requested_fonts; // headless: under way, load_wanted_fonts() waits for them
+    void take_wanted_fonts(std::vector<FontLoad>& loads);
+    void request_wanted_fonts();
     bool load_wanted_fonts();
     void load_iframes(bool allow_remote = true);
     int64_t load_tick_budget_ms() const;

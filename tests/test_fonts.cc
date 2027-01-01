@@ -779,6 +779,28 @@ void test_font_policies() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// A script that measures starts the requests of the fonts that its text needs, and sees the other font until they are there
+void test_fonts_of_forced_layout() {
+    const Bytes wide = make_font({{'A', 1000, 900, 800}});
+    const std::string file(wide.begin(), wide.end());
+    const std::string rules = "<!doctype html><style>@font-face{font-family:N;src:url(needed.ttf)}@font-face{font-family:U;src:url(unused.ttf)}b{font:400 20px N,monospace}</style><b id=b>AAAA</b>";
+    const std::string script = "<script>const width = () => Math.round(b.getBoundingClientRect().width), first = width();"
+                               "const asked = () => { const x = new XMLHttpRequest(); x.open('GET', 'asked?' + Math.random(), false); x.send(); return x.responseText; };"
+                               "const end = Date.now() + 5000; let paths; do paths = asked(); while (!paths.includes('needed') && Date.now() < end);"
+                               "window.seen = [paths.includes('needed'), first < 80, width() === first].join();</script>";
+    for (const bool framed : {false, true}) {
+        const FileServer server({{"/needed.ttf", {"font/ttf", file}}, {"/unused.ttf", {"font/ttf", file}}, {"/frame.html", {"text/html", rules + script}}});
+        Browser b(600, 300, true);
+        b.load_html(framed ? "<!doctype html><iframe id=f src=frame.html></iframe>" : rules + script, Url::parse(server.origin + "/"));
+        for (int i = 0; i < 4; ++i) { b.tick_frame(false, 0.016f); b.update(); }
+        std::string out, err;
+        b.js_engine().eval(std::string("(w => [w.seen, Math.round(w.document.getElementById('b').getBoundingClientRect().width), (() => { const x = new XMLHttpRequest(); x.open('GET', '/asked?end', false); x.send();"
+                                       "return x.responseText.split('\\n').filter(p => p.includes('ttf')); })()].join())(") + (framed ? "f.contentWindow" : "window") + ")", &out, &err);
+        CHECK(out == "true,true,true,80,/needed.ttf");
+        if (out != "true,true,true,80,/needed.ttf") std::fprintf(stderr, "  %d: %s %s\n", framed, out.c_str(), err.c_str());
+    }
+}
+
 // A file is decoded once for a document, and leaves the memory with it
 void test_font_lifetime() {
     auto font = [](int advance) { return make_font({{'A', advance, advance, 800}, {0x416, advance, advance, 800}}); };
@@ -1392,6 +1414,7 @@ void run_font_tests() {
     test_light_system_font();
     test_frame_fonts();
     test_font_policies();
+    test_fonts_of_forced_layout();
     test_font_lifetime();
     test_kerning();
     std::fprintf(stderr, "font tests: %d passed, %d failed\n", g_font_pass, g_font_fail);

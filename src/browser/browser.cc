@@ -1371,6 +1371,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _failed_image_urls.clear();
     _pending_async_images.clear();
     _pending_async_fonts.clear();
+    _requested_fonts.clear();
     _pending_async_scripts.clear();
     _pending_async_media.clear();
     _http.cancel_pending_async();
@@ -3178,6 +3179,7 @@ void Browser::flush_layout() {
         _doc->dirty_paint = true;
         _layout_notified = false;
         _layout_node_died = false;
+        request_wanted_fonts();
     }
     _in_layout_query = false;
 }
@@ -3941,6 +3943,7 @@ bool Browser::sync_stylesheets() {
     sheet_cache_trim(_author_sheets.size()); // the sheets of the page were used last
     _fonts_synced = false;
     if (_doc) _doc->resources_dirty = true;
+    declare_web_fonts(); // also for a layout before the first drawing
     return true;
 }
 
@@ -7024,37 +7027,52 @@ void Browser::declare_web_fonts() {
     for (const ResourceScope& scope : resource_scopes()) scope.doc->dirty_layout = true;
 }
 
-bool Browser::load_wanted_fonts() {
-    if (!_fonts.wants_fonts() || (!_initial_load_done && initial_load_remaining_ms() < 3000)) return false;
-    std::vector<std::string> urls;
-    std::vector<HttpRequest> reqs;
+// Takes the fonts that text needs, with their requests
+void Browser::take_wanted_fonts(std::vector<FontLoad>& loads) {
+    if (!_initial_load_done && initial_load_remaining_ms() < 3000) return;
     while (_fonts.wants_fonts()) { // a refused one is replaced by the next of its rule
         for (std::string& key : _fonts.take_wanted_fonts()) {
             const auto of = _font_sources.find(key);
             const ResourceScope scope = of == _font_sources.end() ? ResourceScope{} : resource_scope(of->second.frame);
             HttpRequest req;
-            if (scope.doc && scoped_request(scope, Url::parse(of->second.url), RequestDestination::Font, RequestMode::Cors, req)) {
-                reqs.push_back(std::move(req));
-                urls.push_back(std::move(key));
-            } else {
-                _fonts.finish_font(key, nullptr);
-            }
+            if (scope.doc && scoped_request(scope, Url::parse(of->second.url), RequestDestination::Font, RequestMode::Cors, req)) loads.push_back({std::move(key), std::move(req)});
+            else _fonts.finish_font(key, nullptr);
         }
     }
+}
+
+// A layout for a script starts the requests and does not wait for them
+void Browser::request_wanted_fonts() {
+#ifndef BRWSR_KRNL
+    if (!_headless) {
+        load_wanted_fonts();
+        return;
+    }
+    const size_t before = _requested_fonts.size();
+    take_wanted_fonts(_requested_fonts);
+    for (size_t i = before; i < _requested_fonts.size(); ++i) _http.prefetch(_requested_fonts[i].req);
+#endif
+}
+
+bool Browser::load_wanted_fonts() {
+    std::vector<FontLoad> loads = std::exchange(_requested_fonts, {});
+    take_wanted_fonts(loads);
     if (!_headless) {
         // The text is shown in another font until its own arrives
-        for (size_t i = 0; i < reqs.size(); ++i) _pending_async_fonts[_http.fetch_async_shared(reqs[i], 6)] = std::move(urls[i]);
+        for (FontLoad& l : loads) _pending_async_fonts[_http.fetch_async_shared(l.req, 6)] = std::move(l.key);
         return false;
     }
-    if (reqs.empty()) return false;
+    if (loads.empty()) return false;
+    std::vector<HttpRequest> reqs;
+    for (FontLoad& l : loads) reqs.push_back(std::move(l.req));
     const auto fetched = _http.fetch_batch_shared(reqs, 8);
     std::vector<std::shared_ptr<const PreparedFont>> fonts(reqs.size());
     global_thread_pool().parallel_for(reqs.size(), [&](size_t i) {
         if (fetched[i] && fetched[i]->ok()) fonts[i] = FontEngine::prepare_font(fetched[i]->body.data(), fetched[i]->body.size());
     }, 4);
     for (size_t i = 0; i < reqs.size(); ++i) {
-        if (!fonts[i]) log_console("[fonts] Not loaded: " + urls[i].substr(urls[i].find(' ') + 1, 200));
-        _fonts.finish_font(urls[i], std::move(fonts[i]));
+        if (!fonts[i]) log_console("[fonts] Not loaded: " + loads[i].key.substr(loads[i].key.find(' ') + 1, 200));
+        _fonts.finish_font(loads[i].key, std::move(fonts[i]));
     }
     return true;
 }
@@ -7415,6 +7433,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node, bool styles_only) 
                 st.retry_truncated_layout = st.layout && st.layout->truncated;
                 target_doc->dirty_layout = false;
                 target_doc->dirty_paint = true;
+                request_wanted_fonts();
             }
         }
         return;
@@ -13488,7 +13507,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 
 bool Browser::has_active_work() const {
     if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
-    if (_fonts.wants_fonts() && !_font_watch.empty()) return true;
+    if ((_fonts.wants_fonts() || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;
     if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||
         !_pending_async_scripts.empty() || !_pending_async_media.empty() ||

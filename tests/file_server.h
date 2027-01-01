@@ -50,7 +50,9 @@ private:
             }
             const size_t at = req.find(' ') + 1;
             const auto f = _files.find(req.substr(at, req.find_first_of(" ?", at) - at));
-            const File none, request{"text/plain", req}, &file = req.starts_with("GET /request ") ? request : f == _files.end() ? none : f->second;
+            const File none, request{"text/plain", req}, asked{"text/plain", _asked};
+            const File& file = req.starts_with("GET /request ") ? request : req.starts_with("GET /asked?") ? asked : f == _files.end() ? none : f->second;
+            if (&file != &asked) _asked += req.substr(at, req.find(' ', at) - at) + '\n';
             std::string res = std::string("HTTP/1.1 ") + (&file == &none ? "404 Not Found" : "200 OK") + "\r\nConnection: close\r\n";
             if (!file.type.empty()) res += "Content-Type: " + file.type + "\r\n";
             res += "Content-Length: " + std::to_string(file.body.size()) + "\r\n\r\n" + file.body;
@@ -63,6 +65,7 @@ private:
     }
 
     Files _files;
+    std::string _asked; // the paths so far, for /asked?
     int _fd;
     std::atomic<bool> _stop{false};
     std::thread _thread;
