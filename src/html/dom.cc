@@ -1017,9 +1017,7 @@ Node* Node::retarget(const Node* against) {
 
 Node* Node::event_parent() const {
     if (!parent) return shadow_host;
-    if (!parent->shadow_root) return parent;
-    const std::string_view name = is_element() ? attr_lower("slot") : std::string_view();
-    Node* slot = find_in_tree(parent->shadow_root.get(), false, [&](const Node* n) { return n->is_element() && n->tag == "slot" && n->attr_lower("name") == name; });
+    Node* slot = parent->shadow_root ? find_assigned_slot(parent, this) : nullptr;
     return slot ? slot : parent;
 }
 
@@ -1919,6 +1917,12 @@ std::unique_ptr<Node> Document::create_doctype(std::string_view name, std::strin
     if (!system_id.empty()) n->attrs.emplace_back("system", system_id);
     adopt_one(n.get());
     return n;
+}
+
+Node* find_assigned_slot(const Node* host, const Node* child) {
+    if (!host || !host->shadow_root || !child || !(child->is_element() || child->is_text())) return nullptr;
+    const std::string_view name = child->is_element() ? child->attr("slot") : std::string_view();
+    return find_in_tree(host->shadow_root.get(), false, [&](const Node* n) { return n->is_element() && n->tag == "slot" && n->attr("name") == name; });
 }
 
 Node* Document::doctype() const {

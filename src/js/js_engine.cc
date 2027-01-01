@@ -4367,10 +4367,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             }
         }
     }
-    JSVal cur_target = rt->getObjProp(ev, b->pid_ev_target);
-    if (cur_target == JS_NULL || cur_target == JS_UNDEF) {
-        rt->setObjProp(ev, b->pid_ev_target, target_val);
-    }
+    rt->setObjProp(ev, b->pid_ev_target, target_val);
 
     // Build full ancestor propagation path: [target, parent, ..., document, window]
     // WHATWG DOM Standard §4.5: Document's "get the parent" algorithm returns null when
@@ -4399,6 +4396,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             path.push_back(kDocNodeId);
             if (include_win) path.push_back(kWinNodeId);
         } else {
+            if (related && related != start_node && related->retarget(start_node) == start_node) start_node = nullptr; // DOM 2.9: a move within the target
             const Node* const start_root = start_node ? start_node->tree_root() : nullptr;
             bool scoped = start_root && (start_root->shadow_host || (related && related->tree_root()->shadow_host));
             for (const Node* cur = start_node; cur && !scoped; cur = cur->parent) scoped = cur->parent && cur->parent->shadow_root;
@@ -4603,6 +4601,10 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
 
         if (!seen.empty() && seen[step].at_target) phase = 2;
         show_targets(step);
+        if (!seen.empty()) { // DOM 2.9: no window.event for listeners in a shadow tree
+            const Node* const here = nid == kWinNodeId || nid == kDocNodeId ? nullptr : find_node(b, nid);
+            storeGlobalSlot(rt, gid_event, here && here->tree_root()->shadow_host ? JS_UNDEF : roots[0]);
+        }
         rt->setObjProp(ev, pid_phase, fromNum(static_cast<double>(phase)));
         rt->setObjProp(ev, pid_curr, this_val);
 
@@ -6614,7 +6616,7 @@ R"JS(
   function _findAssignedSlot(node) {
     const p = node && node.parentNode;
     const sr = _shadowOf(p);
-    if (!sr || sr.mode !== 'open') return null;
+    if (!sr || _shadowFlag(sr, 2)) return null;
     const sname = (node.nodeType === 1) ? (node.getAttribute('slot') || '') : '';
     const slots = sr.querySelectorAll('slot');
     for (let i = 0; i < slots.length; i++) {
@@ -6636,55 +6638,32 @@ R"JS(
   }
   G.HTMLSlotElement = HTMLSlotElement;
 
+  const _shadowFlag = (sr, flag) => (_H.__brwsr_shadow_flags(sr) & flag) !== 0;
+  const _keepHost = (sr, host) => { if (sr && !_shadowHosts.has(sr)) _shadowHosts.set(sr, host); return sr; };
+  for (const [name, get] of Object.entries({
+    host() { return _H.__brwsr_shadow_host(this); },
+    mode() { return _shadowFlag(this, 2) ? 'closed' : 'open'; },
+    delegatesFocus() { return _shadowFlag(this, 4); },
+    activeElement() { return _H.__brwsr_active_element(this); }
+  })) Object.defineProperty(ShadowRoot.prototype, name, { get, enumerable: true, configurable: true });
   Object.defineProperty(Element.prototype, 'shadowRoot', {
     get() {
-      const sr = _shadowOf(this);
-      if (sr && !_shadowHosts.has(sr)) _adoptShadow(this, sr);
-      return (sr && sr.mode === 'open') ? sr : null;
+      const sr = _keepHost(_shadowOf(this), this);
+      return sr && !_shadowFlag(sr, 2) ? sr : null;
     },
-    configurable: true
+    enumerable: true, configurable: true
   });
-  // A root of the parser gets its properties when something asks for it
-  const _adoptShadow = (host, sr) => {
-    const flags = _H.__brwsr_shadow_flags(sr);
-    return _setUpShadow(host, sr, flags & 2 ? 'closed' : 'open', !!(flags & 4));
-  };
-  for (const name of ['host', 'mode', 'delegatesFocus']) Object.defineProperty(ShadowRoot.prototype, name, {
-    get() {
-      const host = _H.__brwsr_shadow_host(this);
-      if (!host || _shadowHosts.has(this)) return undefined;
-      return _adoptShadow(host, this)[name];
-    },
-    set(v) {
-      const host = _H.__brwsr_shadow_host(this);
-      if (host && !_shadowHosts.has(this)) _adoptShadow(host, this)[name] = v;
-    },
-    configurable: true
-  });
-  Object.defineProperty(ShadowRoot.prototype, 'activeElement', { get() { return _H.__brwsr_active_element(this); }, enumerable: true, configurable: true });
   Element.prototype.attachShadow = function(init) {
-    const attached = _shadowOf(this), mode = init && init.mode === 'closed' ? 'closed' : 'open', flags = _ceFlagsOf(this);
+    const attached = _keepHost(_shadowOf(this), this), closed = !!init && init.mode === 'closed';
+    const flags = _ceFlagsOf(this);
     if (flags && flags.noShadow) throw new G.DOMException("Failed to execute 'attachShadow' on 'Element': attachShadow() is disabled by disabledFeatures static field.", 'NotSupportedError');
-    if (attached && _H.__brwsr_shadow_flags(attached) & 1) {
-      if (!_shadowHosts.has(attached)) _adoptShadow(this, attached);
-      if (attached.mode !== mode) throw new G.DOMException("Failed to execute 'attachShadow' on 'Element': the declared shadow root has another mode.", 'NotSupportedError');
-      _H.__brwsr_shadow_flags(attached, true);
-      while (attached.firstChild) attached.removeChild(attached.firstChild);
-      return attached;
-    }
-    if (attached && _shadowHosts.has(attached)) return attached;
-    return _setUpShadow(this, _H.__brwsr_attach_shadow(this, mode === 'closed', !!(init && init.delegatesFocus)), mode, !!(init && init.delegatesFocus));
-  };
-  const _setUpShadow = (host, sr, mode, delegatesFocus) => {
-    const own = (name, value) => Object.defineProperty(sr, name, { value, writable: true, enumerable: true, configurable: true });
-    own('host', host);
-    own('mode', mode);
-    own('delegatesFocus', delegatesFocus);
-    sr.getElementById = function(id) {
-      return sr.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
-    };
-    _shadowHosts.set(sr, host);
-    return sr;
+    if (!attached) return _keepHost(_H.__brwsr_attach_shadow(this, closed, !!(init && init.delegatesFocus)), this);
+    if (!_shadowFlag(attached, 1)) throw new G.DOMException("Failed to execute 'attachShadow' on 'Element': Shadow root cannot be created on a host which already hosts a shadow tree.", 'NotSupportedError');
+    // one of the parser
+    if (_shadowFlag(attached, 2) !== closed) throw new G.DOMException("Failed to execute 'attachShadow' on 'Element': the declared shadow root has another mode.", 'NotSupportedError');
+    _H.__brwsr_shadow_flags(attached, true);
+    while (attached.firstChild) attached.removeChild(attached.firstChild);
+    return attached;
   };
 
 )JS"
@@ -12552,8 +12531,7 @@ R"JS(
       domain: { get() { return locationObj.hostname; }, set() {}, enumerable: true, configurable: true },
       activeElement: {
         get() {
-          const ae = (this === doc && typeof _H.__brwsr_active_element === 'function') ? _H.__brwsr_active_element() : null;
-          return ae || this.body || this.documentElement || null;
+          return _H.__brwsr_active_element(this) || this.body || this.documentElement || null;
         },
         enumerable: true, configurable: true
       },
@@ -21267,8 +21245,8 @@ void init_dom_bindings(DomBridge* b) {
             host->shadow_root = target_doc->create_element("#document-fragment");
             host->shadow_root->shadow_host = host;
             host->shadow_root->shadow_closed = argc > 1 && isTruthy(a[1]);
+            host->shadow_root->shadow_delegates_focus = argc > 2 && isTruthy(a[2]);
             host->shadow_root->set_connected_recursive(host->connected);
-            host->shadow_root->shadow_delegates_focus = argc > 2 && a[2] == JS_TRUE;
             mark_dom_mutated(target_doc, host, true, true);
         }
         return wrap_node(br, host->shadow_root.get());
@@ -27317,6 +27295,15 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
     return found;
 }
 
+// Events of the UI Events, Pointer, Touch, Clipboard and Drag standards leave shadow trees; the others do not
+bool is_composed_event(std::string_view type) {
+    static const std::unordered_set<std::string_view> kTypes = {
+        "click", "auxclick", "dblclick", "contextmenu", "input", "beforeinput", "focus", "blur", "focusin", "focusout", "copy", "cut", "paste", "wheel",
+        "keydown", "keyup", "keypress", "compositionstart", "compositionupdate", "compositionend", "drag", "dragstart", "dragend", "dragenter", "dragleave",
+        "dragover", "drop", "gotpointercapture", "lostpointercapture"};
+    return kTypes.contains(type) || type.starts_with("mouse") || type.starts_with("pointer") || type.starts_with("touch");
+}
+
 bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, bool* out_default_prevented,
                 const char* interface = nullptr, const std::function<void(JSObject*)>& extend = {}) {
     const bool scroll = event_type == "scroll" || event_type == "scrollend";
@@ -27325,7 +27312,7 @@ bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view eve
                      event_type == "resize" || event_type == "mouseenter" || event_type == "mouseleave" ||
                      event_type == "pointerenter" || event_type == "pointerleave");
 
-    JSObject* ev = new_event(br, interface ? event_proto(br, interface) : nullptr, event_type, (bubbles ? kEventBubbles : 0) | (scroll ? 0 : kEventCancelable));
+    JSObject* ev = new_event(br, interface ? event_proto(br, interface) : nullptr, event_type, (bubbles ? kEventBubbles : 0) | (scroll ? 0 : kEventCancelable) | (is_composed_event(event_type) ? kEventComposed : 0));
     JSVal ev_root = fromPtr(TAG_OBJ, ev);
     GcFrame gf{rt.gcTop, &ev_root, 1};
     rt.gcTop = &gf;

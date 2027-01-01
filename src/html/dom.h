@@ -601,6 +601,9 @@ void walk_nodes(N* start, bool deep, F&& f, bool templates = true) {
     }
 }
 
+// The slot in the shadow tree of `host` that shows its child, or null (DOM 4.2.2.3)
+Node* find_assigned_slot(const Node* host, const Node* child);
+
 // First node in walk_nodes() order that satisfies `pred`, or null.
 template <class N, class P>
 N* find_in_tree(N* start, bool deep, P&& pred) {

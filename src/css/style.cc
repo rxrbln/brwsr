@@ -5065,26 +5065,6 @@ struct SlotProjection {
     const Node* shadow_host = nullptr;
 };
 
-const Node* find_slot_in_tree(const Node* root, std::string_view slot_name) {
-    const Node* hit = nullptr;
-    walk_nodes(root, false, [&](const Node* n) {
-        if (hit) return false;
-        if (n != root && !n->is_element()) return false;
-        if (n != root && n->tag == "slot" && n->attr("name") == slot_name) hit = n;
-        return !hit;
-    });
-    return hit;
-}
-
-const Node* find_assigned_slot(const Node* host, const Node* light_child) {
-    if (!host || !host->shadow_root || !light_child) return nullptr;
-    std::string_view req;
-    if (light_child->is_element()) req = light_child->attr("slot");
-    else if (light_child->is_text()) req = {};
-    else return nullptr;
-    return find_slot_in_tree(host->shadow_root.get(), req);
-}
-
 std::string disambiguate_anon_layer(const std::string& name, size_t sheet_idx) {
     if (name.find("#anon") == std::string::npos) return name;
     std::string out;

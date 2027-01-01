@@ -349,6 +349,88 @@ void test_svg_names() {
     CHECK(p.expect("try { S({}); } catch (e) { e.name }", "TypeError"));
 }
 
+// DOM 2.9: target and relatedTarget as the tree of each listener sees them; the wanted values are those of Chromium
+void test_retargeting() {
+    brwsr::Browser b(600, 400, true);
+    b.load_html("<!DOCTYPE html><div id=h></div><div id=k></div>", brwsr::Url::parse("https://example.com/"));
+    const auto run = [&](const char* code) {
+        std::string out, err;
+        return b.js_engine().eval(code, &out, &err) ? out : "error: " + err;
+    };
+    const auto same = [&](const char* code, const char* want) {
+        const std::string got = run(code);
+        if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want);
+        return got == want;
+    };
+    CHECK(same(R"JS((()=>{const h=document.getElementById("h");const o=[];const S=h.attachShadow({mode:'open'});S.innerHTML='<section id=s tabindex=-1><button id=b>x</button></section><input id=i>';const d=S.getElementById('s'),b=S.getElementById('b'),i=S.getElementById('i');
+for(const t of ['focusin','focusout','click','keydown','input','blur','focus','pointerdown'])for(const [n,x] of [['doc',document],['host',h],['root',S],['win',window]])x.addEventListener(t,e=>o.push(t+' '+n+' target='+(e.target.id||e.target.nodeName)+' rel='+(e.relatedTarget&&(e.relatedTarget.id||e.relatedTarget.nodeName))+' path='+e.composedPath().length+' ph='+e.eventPhase+' comp='+e.composed),t=='blur'||t=='focus');
+d.focus();o.push('-- active '+document.activeElement.id+' '+S.activeElement.id);b.focus();o.push('--');i.focus();o.push('--');i.blur();o.push('--');b.click();o.push('--');d.dispatchEvent(new FocusEvent('focusin',{bubbles:true,composed:true}));o.push('--');d.dispatchEvent(new Event('click',{bubbles:true}));return o.join('\n')})())JS", R"(
+focus win target=h rel=null path=7 ph=1 comp=true
+focus doc target=h rel=null path=7 ph=1 comp=true
+focus host target=h rel=null path=7 ph=2 comp=true
+focus root target=s rel=null path=7 ph=1 comp=true
+focusin root target=s rel=null path=7 ph=3 comp=true
+focusin host target=h rel=null path=7 ph=2 comp=true
+focusin doc target=h rel=null path=7 ph=3 comp=true
+focusin win target=h rel=null path=7 ph=3 comp=true
+-- active h s
+blur root target=s rel=b path=2 ph=1 comp=true
+focusout root target=s rel=b path=2 ph=3 comp=true
+focus root target=b rel=s path=3 ph=1 comp=true
+focusin root target=b rel=s path=3 ph=3 comp=true
+--
+blur root target=b rel=i path=3 ph=1 comp=true
+focusout root target=b rel=i path=3 ph=3 comp=true
+focus root target=i rel=b path=2 ph=1 comp=true
+focusin root target=i rel=b path=2 ph=3 comp=true
+--
+blur win target=h rel=null path=7 ph=1 comp=true
+blur doc target=h rel=null path=7 ph=1 comp=true
+blur host target=h rel=null path=7 ph=2 comp=true
+blur root target=i rel=null path=7 ph=1 comp=true
+focusout root target=i rel=null path=7 ph=3 comp=true
+focusout host target=h rel=null path=7 ph=2 comp=true
+focusout doc target=h rel=null path=7 ph=3 comp=true
+focusout win target=h rel=null path=7 ph=3 comp=true
+--
+click root target=b rel=null path=8 ph=3 comp=true
+click host target=h rel=null path=8 ph=2 comp=true
+click doc target=h rel=null path=8 ph=3 comp=true
+click win target=h rel=null path=8 ph=3 comp=true
+--
+focusin root target=s rel=null path=7 ph=3 comp=true
+focusin host target=h rel=null path=7 ph=2 comp=true
+focusin doc target=h rel=null path=7 ph=3 comp=true
+focusin win target=h rel=null path=7 ph=3 comp=true
+--
+click root target=s rel=undefined path=2 ph=3 comp=false)" + 1));
+}
+
+// Slots, closed trees and what is left when the event is over
+void test_event_paths() {
+    Page p("<!doctype html><html><body><div id=h><b id=l>x</b></div></body></html>");
+    p.eval("var S = h.attachShadow({mode: 'closed'}), T, o = []; S.innerHTML = '<div id=w><slot id=sl></slot></div><i id=in></i>'; const q = S.getElementById('w'); T = q.attachShadow({mode: 'open'}); T.innerHTML = '<p id=pp><slot id=s2></slot></p>';"
+           "var n = (x) => x === window ? 'win' : x && (x.id || x.nodeName), names = (e) => e.composedPath().map(n).join(' '), at = (x, t, c) => x.addEventListener(t, (e) => o.push(n(e.currentTarget) + e.eventPhase + ':' + n(e.target) + ' ' + names(e)), c), take = () => o.splice(0).join(' | ');");
+    // Through the slot of a closed tree, in which there is an open one; the page sees neither
+    CHECK(p.expect("for (const x of [l, S, T, document]) at(x, 'a'); l.dispatchEvent(new Event('a', {bubbles: true})); take()",
+                   "l2:l l h BODY HTML #document win | #document-fragment3:l l sl s2 pp #document-fragment w #document-fragment h BODY HTML #document win | "
+                   "#document-fragment3:l l sl s2 pp #document-fragment w #document-fragment h BODY HTML #document win | #document3:l l h BODY HTML #document win"));
+    // Out of a closed tree only when composed, and the host is a target
+    CHECK(p.expect("const inner = S.getElementById('in'); for (const x of [inner, h, document]) at(x, 'c'); at(h, 'c', true); var e = new Event('c', {composed: true}); inner.dispatchEvent(e); take() + ' / ' + [e.target, e.composedPath().length, e.eventPhase]",
+                   "h2:h h BODY HTML #document win | in2:in in #document-fragment h BODY HTML #document win | h2:h h BODY HTML #document win / [object HTMLDivElement],0,0"));
+    CHECK(p.expect("inner.dispatchEvent(e = new Event('c', {bubbles: true})); take() + ' / ' + e.target", "in2:in in #document-fragment / null"));
+    CHECK(p.expect("var seen = []; for (const x of [inner, h]) x.addEventListener('g', (e) => seen.push(window.event === e, window.event === undefined)); inner.dispatchEvent(new Event('g', {composed: true, bubbles: true})); [seen, window.event].join()", "false,true,true,false,"));
+    // relatedTarget: nobody outside hears of a move inside, others get the host
+    CHECK(p.expect("var r = []; for (const x of [S, h, document]) x.addEventListener('mouseover', (e) => r.push(n(x) + ' ' + n(e.target) + ' ' + n(e.relatedTarget))); const move = (a, b) => { a.dispatchEvent(new MouseEvent('mouseover', {bubbles: true, composed: true, relatedTarget: b})); return r.splice(0).join(); };"
+                   "[move(inner, q), move(inner, document.body), move(document.body, inner), move(h, inner)].join(' | ')",
+                   "#document-fragment in w | #document-fragment in BODY,h h BODY,#document h BODY | #document BODY h | "));
+    CHECK(p.expect("const d = document.createElement('div'), c = d.appendChild(document.createElement('p')); at(d, 'z'); at(document, 'z'); c.dispatchEvent(new Event('z', {bubbles: true})); take()", "DIV3:P P DIV"));
+    CHECK(p.expect("const two = new Event('z', {bubbles: true}); d.dispatchEvent(two); const first = two.target === d; c.dispatchEvent(two); o = []; [first, two.target === c].join()", "true,true"));
+    // The state of the root
+    CHECK(p.expect("[h.shadowRoot, S.mode, S.host === h, S.delegatesFocus, S.activeElement, T.mode, q.shadowRoot === T, Object.hasOwn(S, 'mode'), T.adoptedStyleSheets.length].join()", ",closed,true,false,,open,true,false,0"));
+    CHECK(p.expect("document.body.focus(); [l.assignedSlot, q.firstChild.assignedSlot === T.getElementById('s2')].join()", ",true"));
+}
+
 // HTML 4.10.5.4: the value of a button, a hidden field or a checkbox is its attribute
 void test_input_values() {
     Page p("<html><body><form id=f><input id=c type=checkbox name=c checked><input id=r type=radio name=r value=1 checked><input id=h type=hidden name=h value=x><input id=t name=t value=y></form></body></html>");
@@ -1138,6 +1220,8 @@ void run_web_api_tests() {
     test_select();
     test_checked_state();
     test_input_values();
+    test_retargeting();
+    test_event_paths();
     test_svg_names();
     test_attribute_and_text_nodes();
     test_performance();
