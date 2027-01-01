@@ -339,6 +339,8 @@ bool parse_referrer_policy(std::string_view header, ReferrerPolicy& out);
 ReferrerPolicy parse_referrer_policy(std::string_view header);
 
 // Compute the sanitized Referer header value (empty string = omit Referer header).
+// document.referrer of a document that no server sent (data:, blob:, about:srcdoc)
+std::string local_document_referrer(std::string_view referrer_url, ReferrerPolicy policy);
 std::string compute_referer(std::string_view referrer_url,
                             const Url& target_url,
                             ReferrerPolicy policy = ReferrerPolicy::StrictOriginWhenCrossOrigin);

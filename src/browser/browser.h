@@ -65,6 +65,7 @@ struct SessionEntry {
     uint64_t document = 0;
     uint32_t state_key = 0; // of the page's script
     float scroll_y = 0.0f;
+    std::string referrer; // as its document shows it
 };
 
 struct TabState {
@@ -184,11 +185,13 @@ public:
     bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {});
     bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {},
                    ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin,
-                   Encoding encoding = Encoding::Utf8); // what the bytes had, `html` is UTF-8
+                   Encoding encoding = Encoding::Utf8, // what the bytes had, `html` is UTF-8
+                   std::string_view referrer = {});
     const DocumentCsp& csp_policy() { return csp_of(0u); }
     void go_back();
     void go_forward();
-    void reload();
+    void reload(bool from_page = false);
+    RequestPolicy history_policy() const;
 
     void resize(int width, int height);
     bool handle_event(const InputEvent& ev);
@@ -858,6 +861,7 @@ private:
     Url _base_url;
     DocumentPolicies _csp; // of the page, without the <meta> elements not taken in yet: see policies_of()
     ReferrerPolicy _referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
+    std::string _referrer; // of the document that is loaded
     std::vector<SessionEntry> _history;
     int _history_idx = -1;
     uint64_t _last_document = 0;
@@ -1100,7 +1104,7 @@ private:
         bool new_tab = false;
         bool in_frame = false; // `client` is the URL of the frame document that navigates, maybe invalid
         Url client;
-        ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin; // of that document
+        std::optional<ReferrerPolicy> referrer_policy; // of that document or its link
     };
     PendingNavigation _pending_nav;
     int _pending_nav_depth = 0;

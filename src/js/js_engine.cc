@@ -9717,9 +9717,8 @@ R"JS(
     G.origin = own.startsWith('http') ? own : 'null';
   }
 
-  // window.postMessage() of the document that runs. receiver() returns [window, its origin, the sender as that window
-  // sees it] for the document that is shown now, or null: a message never reaches the next document of a frame
-  const _originKey = _H.__brwsr_origin_key, _urlOrigin = _H.__brwsr_url_origin;
+  // window.postMessage() of the document that runs. receiver() returns [window, its origin] for the document that is shown now, or null: a message never reaches the next document of a frame
+  const _runningWindow = _H.__brwsr_running_window, _originKey = _H.__brwsr_origin_key, _urlOrigin = _H.__brwsr_url_origin;
   function _postWindowMessage(data, target, transfer, receiver) {
     if (target === undefined || target === null || typeof target === 'object') {
       transfer = target ? target.transfer : null;
@@ -9734,18 +9733,18 @@ R"JS(
         throw new G.DOMException("Failed to execute 'postMessage' on 'Window': Invalid target origin '" + target + "' in a call to 'postMessage'.", 'SyntaxError');
     }
     const [cloned, ports] = _cloneMessage(data, transfer);
-    const at = receiver();
+    const at = receiver(), source = _windowOf(_runningWindow()) || G;
     if (!at) return;
     _sys.setTimeout(() => {
       const r = receiver();
       if (!r || r[0] !== at[0] || (wanted !== '*' && (!wanted || wanted !== r[1]))) return;
-      r[0].dispatchEvent(new G.MessageEvent('message', { data: cloned, origin: sender.startsWith('null') ? 'null' : sender, source: r[2], ports }));
+      r[0].dispatchEvent(new G.MessageEvent('message', { data: cloned, origin: sender.startsWith('null') ? 'null' : sender, source, ports }));
     }, 0);
   }
   const _pageOrigin = _originKey();
   G.postMessage = function(message, targetOrigin, transfer) {
     const targetWin = (this && typeof this.dispatchEvent === 'function') ? this : G;
-    _postWindowMessage(message, targetOrigin, transfer, () => [targetWin, _pageOrigin, G]);
+    _postWindowMessage(message, targetOrigin, transfer, () => [targetWin, _pageOrigin]);
   };
   if (G.Window && G.Window.prototype) {
     G.Window.prototype.postMessage = G.postMessage;
@@ -10383,7 +10382,7 @@ R"JS(
         _postWindowMessage(data, targetOrigin, transfer, () => {
           const cur = _iframeState.get(iframe);
           const origin = cur ? _originKey(iframe, cur.doc) : '';
-          return origin ? [cur.win, origin, G] : null;
+          return origin ? [cur.win, origin] : null;
         });
       }
     };
@@ -12923,7 +12922,6 @@ R"JS(
     doc._readyState = 'interactive';
     doc.visibilityState = 'visible';
     doc.hidden = false;
-    doc.referrer = '';
     doc.compatMode = 'CSS1Compat';
     doc.contentType = 'text/html';
     doc._defaultView = G;
@@ -12943,6 +12941,10 @@ R"JS(
       defaultView: {
         get() { return this._defaultView !== undefined ? this._defaultView : null; },
         set(v) { this._defaultView = v; },
+        enumerable: true, configurable: true
+      },
+      referrer: {
+        get() { return _H.__brwsr_referrer(this); },
         enumerable: true, configurable: true
       },
       currentScript: {
@@ -20493,6 +20495,8 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
             // A sandboxed frame stays unknown to the browser, which gives it an opaque origin
             if (iframe_sandbox_allows_same_origin(n)) br->blank_doc_creator[blank->root->id] = embedding_document_id(br, n);
             blank->sandbox = sandbox_of(*n);
+            if (const Url maker = Url::parse(document_url(br, embedding_document_id(br, n))); maker.scheme == "http" || maker.scheme == "https")
+                blank->referrer = maker.str();
             n->iframe_doc = std::shared_ptr<Document>(std::move(blank));
             br->doc->resources_dirty = true; // the browser has to show it
         }
@@ -21540,6 +21544,11 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         return br && argc ? script_running_in(br, unwrap_node(r, a[0])) : JS_NULL;
     }, "__brwsr_current_script"));
+    set_hook(b, rt, "__brwsr_referrer", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* root = argc ? unwrap_node(r, a[0]) : nullptr;
+        const auto* doc = root ? static_cast<const Document*>(root->owner_doc) : nullptr;
+        return doc ? fromPtr(TAG_STR, r->newString(doc->referrer)) : fromPtr(TAG_STR, r->emptyStr);
+    }, "__brwsr_referrer"));
     set_hook(b, rt, "__brwsr_write_markup", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         const Node* root = br && argc > 1 ? unwrap_node(r, a[0]) : nullptr;

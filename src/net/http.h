@@ -107,6 +107,7 @@ struct HttpResponse {
     std::vector<uint8_t> body;
     std::string content_type;
     std::string error;
+    std::string referrer;                    // what its server was told, for navigations
     ResponseType type = ResponseType::Basic; // set by fetch_for_page()
     bool redirected = false;                 // set by fetch_for_page()
 

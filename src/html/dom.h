@@ -421,6 +421,7 @@ struct Document {
     uint32_t policy_count = 0;                    // all that came so far
     std::unordered_set<std::string> defined_custom_elements;
     std::vector<std::string> adopted_css; // CSS text from document.adoptedStyleSheets
+    std::string referrer;                 // document.referrer
     std::string url_hash;                 // URL fragment (without leading '#') for :target
     // Selectors of the rules last applied; decide what a change restyles (css/invalidation.h)
     mutable std::shared_ptr<SelectorDeps> selector_deps;

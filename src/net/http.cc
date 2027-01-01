@@ -3473,6 +3473,7 @@ struct HttpClient::FetchState {
 
         hop.headers = headers;
         if (policy.origin.empty()) {
+            if (!policy.referrer.empty()) add_referrer(); // from the session history
             hop.credentials = policy.credentials != CredentialsMode::Omit;
             return true;
         }
@@ -3516,6 +3517,16 @@ struct HttpClient::FetchState {
         drop_headers(hop.headers, [](const auto& kv) { return ascii_ieq(kv.first, "referer"); });
         std::string ref = compute_referer(policy.referrer, hop.url, policy.referrer_policy);
         if (!ref.empty()) hop.headers.emplace_back("Referer", std::move(ref));
+    }
+
+    // Responses are shared, but a document has to know the referrer of its own request
+    std::shared_ptr<const HttpResponse> with_referrer(std::shared_ptr<const HttpResponse> resp) const {
+        if (policy.mode != RequestMode::Navigate || !resp->error.empty()) return resp;
+        std::string ref = compute_referer(policy.referrer, hop.url, policy.referrer_policy);
+        if (ref == resp->referrer) return resp;
+        auto own = std::make_shared<HttpResponse>(*resp);
+        own->referrer = std::move(ref);
+        return own;
     }
 
     bool needs_preflight() const {
@@ -4120,7 +4131,7 @@ std::shared_ptr<const HttpResponse> HttpClient::run_request(FetchState& st, cons
                 is_nosniff_blocked(resp->headers, st.hop.destination)) {
                 return failed_response(st.hop.url, "Blocked by X-Content-Type-Options: nosniff");
             }
-            return resp;
+            return st.with_referrer(std::move(resp));
         }
         if (auto rpit = resp->headers.find("referrer-policy"); rpit != resp->headers.end()) {
             ReferrerPolicy rp{};
@@ -4397,7 +4408,7 @@ std::vector<std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(
                    is_nosniff_blocked(resp->headers, st.hop.destination)) {
             resp = failed_response(st.hop.url, "Blocked by X-Content-Type-Options: nosniff");
         }
-        results[i] = std::move(resp);
+        results[i] = st.with_referrer(std::move(resp));
         return true;
     };
 

@@ -1488,6 +1488,75 @@ void test_frame_images() {
     CHECK(js("log.includes('late')") == "true" && shows(10, 35, {0, 0, 0}) && shows(10, 45, {0, 128, 128}));
     const_cast<brwsr::Document*>(b.document())->on_node_destroyed = nullptr;
 }
+
+// document.referrer and the referrerpolicy of elements; the expected values are those of Chromium
+void test_referrer() {
+    const File doc{"text/html", "<script>if (parent !== window) parent.postMessage(document.referrer, '*')</script><a id=plain href='/next?1'>a</a><a id=hidden rel=noreferrer href='/next?2'>a</a><a id=short referrerpolicy=origin href='/next?3'>a</a>"};
+    const FileServer other({{"/doc", doc}});
+    auto frame = [](const char* id, const std::string& attributes) { return std::string("<iframe id=") + id + " " + attributes + "></iframe>"; };
+    const std::string inner = "srcdoc=\"<script>parent.postMessage(document.referrer, '*')</script>\"";
+    const FileServer server({
+        {"/doc", doc}, {"/next", doc},
+        {"/hidden", {"text/html\r\nReferrer-Policy: no-referrer", "<iframe id=f></iframe><a id=plain href='/next?4'>a</a><a id=own referrerpolicy=unsafe-url href='/next?5'>a</a>"}},
+        {"/page", {"text/html", "<script>const got = {}; onmessage = e => { for (const f of document.querySelectorAll('iframe')) if (f.contentWindow === e.source) got[f.id] = e.data }</script>" +
+                                    frame("same", "src=/doc") + frame("cross", "src=" + other.origin + "/doc") + frame("origin", "referrerpolicy=origin src=/doc") +
+                                    frame("none", "referrerpolicy=no-referrer src=/doc") + frame("full", "referrerpolicy=unsafe-url src=" + other.origin + "/doc") +
+                                    frame("text", inner) + frame("closed", "sandbox=allow-scripts " + inner) + frame("silent", "referrerpolicy=no-referrer " + inner) + frame("blank", "")}}});
+    brwsr::Browser b(400, 300, true);
+    auto js = [&](const std::string& code) {
+        std::string res, err;
+        return b.js_engine().eval(code, &res, &err) ? res : "error: " + err;
+    };
+    auto expect = [&](const std::string& code, const std::string& want) {
+        const std::string got = js(code);
+        if (got != want) std::fprintf(stderr, "  referrer: %s\n    got:  %s\n    want: %s\n", code.c_str(), got.c_str(), want.c_str());
+        return got == want;
+    };
+    const std::string page = server.origin + "/page?a=1", root = server.origin + "/";
+    b.navigate(page + "#part");
+    for (int i = 0; i < 1000 && js("Object.keys(got).length") != "8"; ++i) {
+        b.tick_frame(true, 0.016f);
+        b.update();
+        ::usleep(2000);
+    }
+    CHECK(expect("document.referrer = 'x'; document.referrer", ""));
+    for (const auto& [id, want] : std::initializer_list<std::pair<const char*, std::string>>{
+             {"same", page}, {"cross", root}, {"origin", root}, {"none", ""}, {"full", page}, {"text", root}, {"closed", root}, {"silent", ""}})
+        CHECK(expect(std::string("got.") + id, want));
+    CHECK(expect("document.getElementById('blank').contentDocument.referrer", page + "#part"));
+    CHECK(expect("document.implementation.createHTMLDocument('').referrer", ""));
+
+    auto follow = [&](const std::string& code) {
+        js(code);
+        b.flush_pending_navigation();
+    };
+    const std::string from = server.origin + "/doc?x";
+    for (const auto& [id, want] : std::initializer_list<std::pair<const char*, std::string>>{{"plain", from}, {"hidden", ""}, {"short", root}}) {
+        b.navigate(from);
+        follow(std::string("document.getElementById('") + id + "').click()");
+        CHECK(expect("location.pathname + document.referrer", "/next" + want));
+    }
+    b.reload(); // by the user
+    CHECK(expect("document.referrer", root));
+    follow("location.href = '/doc?y'");
+    CHECK(expect("document.referrer", server.origin + "/next?3"));
+    b.go_back();
+    CHECK(expect("location.pathname + document.referrer", "/next" + root));
+    follow("location.reload()");
+    CHECK(expect("document.referrer", server.origin + "/next?3"));
+    b.navigate(server.origin + "/hidden");
+    CHECK(expect("document.referrer", ""));
+    follow("document.getElementById('plain').click()");
+    CHECK(expect("location.search + document.referrer", "?4"));
+    b.navigate(server.origin + "/hidden");
+    follow("document.getElementById('own').click()");
+    CHECK(expect("location.search + document.referrer", "?5" + server.origin + "/hidden"));
+    b.navigate(from);
+    follow("location.href = '/request'"); // shows what the server was told
+    CHECK(js("document.documentElement.textContent").find("Referer: " + from + "\r\n") != std::string::npos ||
+          js("document.documentElement.textContent").find("Referer: " + from + "\n") != std::string::npos);
+    const_cast<brwsr::Document*>(b.document())->on_node_destroyed = nullptr;
+}
 #endif
 
 } // namespace
@@ -1532,5 +1601,6 @@ void run_frame_tests() {
     test_frame_lifetime();
 #ifndef _WIN32
     test_frame_images();
+    test_referrer();
 #endif
 }

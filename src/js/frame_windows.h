@@ -186,6 +186,12 @@ void init_frame_windows(DomBridge* b) {
         if (w) window_parent(*br->engine, w, w);
         return fromNum(w);
     });
+    // Of the document that runs
+    hook("__brwsr_running_window", [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        const auto* br = get_bridge(r);
+        const auto it = br ? br->engine->window_of.find(running_document_id(r, br)) : decltype(br->engine->window_of.end()){};
+        return br ? fromNum(it == br->engine->window_of.end() ? br->window : it->second) : JS_UNDEF;
+    });
     hook("__brwsr_window_length", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const auto* br = get_bridge(r);
         const Document* doc = br ? window_document(*br->engine, window_argument(a, argc)) : nullptr;

@@ -1650,11 +1650,9 @@ ReferrerPolicy parse_referrer_policy(std::string_view header) {
     return pol;
 }
 
-std::string compute_referer(std::string_view referrer_url,
-                            const Url& target_url,
-                            ReferrerPolicy policy) {
+// `target` is null for an address without a server: another origin, but no less secure
+static std::string trim_referrer(std::string_view referrer_url, const Url* target, ReferrerPolicy policy) {
     if (policy == ReferrerPolicy::NoReferrer) return {};
-    if (!target_url.valid || (target_url.scheme != "http" && target_url.scheme != "https")) return {};
     Url ref = Url::parse(referrer_url);
     if (!ref.valid || (ref.scheme != "http" && ref.scheme != "https")) return {};
 
@@ -1664,8 +1662,8 @@ std::string compute_referer(std::string_view referrer_url,
     std::string full = ref.str();
     if (full.size() > 4096) full = origin_only;
 
-    const bool same_origin = (ref.origin() == target_url.origin());
-    const bool is_downgrade = (ref.scheme == "https" && target_url.scheme == "http");
+    const bool same_origin = target && ref.origin() == target->origin();
+    const bool is_downgrade = target && ref.scheme == "https" && target->scheme == "http";
 
     switch (policy) {
     case ReferrerPolicy::NoReferrer:
@@ -1687,6 +1685,15 @@ std::string compute_referer(std::string_view referrer_url,
         return full;
     }
     return {};
+}
+
+std::string local_document_referrer(std::string_view referrer_url, ReferrerPolicy policy) {
+    return trim_referrer(referrer_url, nullptr, policy);
+}
+
+std::string compute_referer(std::string_view referrer_url, const Url& target_url, ReferrerPolicy policy) {
+    if (!target_url.valid || (target_url.scheme != "http" && target_url.scheme != "https")) return {};
+    return trim_referrer(referrer_url, &target_url, policy);
 }
 
 // ---------------------------------------------------------------------------
