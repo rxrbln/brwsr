@@ -13,6 +13,8 @@
 #include <cmath>
 #include <memory>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace brwsr {
@@ -141,6 +143,17 @@ struct BoxMove {
 void move_boxes(const std::vector<BoxMove>& moves);
 
 void clear_svg_raster_cache();
+
+// Draws the picture of the box of an <svg>: now, now and not to be kept, or when it gets visible
+enum class SvgDrawing : uint8_t { Now, Once, Later };
+void draw_svg_box(LayoutBox& b, FontEngine& fonts, SvgDrawing how);
+const Node* outer_svg(const Node* n); // the outermost one around it, or itself
+// Which <svg> show parts of another one, and those with a <mask> of a box
+struct SvgUsers {
+    std::unordered_map<const Node*, std::unordered_set<const Node*>> by_svg;
+    std::unordered_set<const Node*> masks;
+};
+SvgUsers svg_users(const LayoutBox& root);
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts); // in px
 std::string apply_text_transform(std::string s, TextTransform tt);

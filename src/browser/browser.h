@@ -152,6 +152,8 @@ struct BlockingRegions {
     bool operator==(const BlockingRegions&) const = default;
 };
 
+// How far scrolling to (sx, sy) moves what a node shows: fixed boxes stay, sticky ones partly
+void scrolled_by(const LayoutBox& root, const StyleMap& styles, const Node* node, float& sx, float& sy);
 class DocumentParser;
 
 class Browser {
@@ -578,7 +580,7 @@ private:
     };
     struct AnimatedPart {
         ComputedStyle base; // without animations
-        uint64_t fields = 0; // that differ from it
+        FieldSet fields; // that differ from it
         std::vector<RunningAnimation> running;
     };
     struct AnimatedElement {
@@ -634,6 +636,11 @@ private:
     bool is_in_transition(const Node* n, std::string_view property) const;
     void show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font) const;
     void send_animation_events();
+    // Elements inside an <svg> have no box: the picture around them is drawn again
+    bool is_svg_part(const Node* n) const;
+    void note_svg_values(const Node* n);
+    bool mark_svg(const Node* n);
+    bool draw_marked_svgs();
     void pass_load_time(double ms, int64_t budget_ms = 0);
     bool tick_css_transitions();
     bool tick_media_players(float dt_sec);
@@ -932,6 +939,9 @@ private:
     uint64_t _script_animation_id = 0;
     std::vector<AnimationEvent> _animation_events;
     std::unordered_map<const Node*, ElementTransitions> _transitions;
+    std::unordered_set<const Node*> _svg_shown;   // those with Node::svg_shown
+    std::unordered_set<const Node*> _marked_svgs; // whose picture is not up to date
+    std::unique_ptr<SvgUsers> _svg_users;         // of the current layout
 
     struct PendingImageFetch {
         std::string raw_key;

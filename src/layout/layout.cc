@@ -142,6 +142,7 @@ template <class F>
 void for_each_svg_property(const Node* n, F&& f) {
     for (const auto& kv : n->attrs) f(kv.first, kv.second);
     if (n->svg_css) for (const auto& kv : *n->svg_css) f(kv.first, kv.second);
+    if (n->svg_shown) for (const auto& kv : *n->svg_shown) f(kv.first, kv.second);
 }
 
 bool is_svg_href(std::string_view name) { return ascii_ieq(name, "href") || ascii_ieq(name, "xlink:href"); }
@@ -207,12 +208,12 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
 }
 
 // Everything that decides what an <svg> looks like, with what it refers to elsewhere; `files` tells if that is in other files
-uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, bool* files = nullptr) {
+uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, bool* files = nullptr, std::unordered_set<const Node*>* targets = nullptr) {
     const Document* const doc = svg->connected ? svg->owner_doc : nullptr;
     if (doc) {
         auto& kept = doc->_svg_hashes;
         if (kept.svg_gen != doc->_svg_gen || kept.names_gen != doc->_names_gen) kept = {doc->_svg_gen, doc->_names_gen, {}};
-        else if (const auto it = kept.of.find(svg->id); it != kept.of.end()) return it->second;
+        else if (const auto it = kept.of.find(svg->id); it != kept.of.end() && !targets) return it->second;
     }
     uint64_t h = 14695981039346656037ull;
     std::vector<SvgRef> refs;
@@ -222,6 +223,7 @@ uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, bool* files = null
         const SvgRef ref = refs[i]; // the list grows
         if (files && ref.file) *files = true;
         const Node* target = ref.target(svg->owner_doc);
+        if (targets && target && !ref.file) targets->insert(target);
         if (target && seen.insert(target).second) keep = hash_svg_tree(target, ref.file, vars, h, refs, seen) && in_svg(target) && keep;
     }
     if (doc && keep) doc->_svg_hashes.of.emplace(svg->id, h);
@@ -379,8 +381,9 @@ std::shared_ptr<Image> draw_svg_mask_cached(const SvgMaskUse& use, FontEngine* f
 
 std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node);
 
+// `keep`: the same picture may be wanted again, unlike one step of an animation
 std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, bool open, const SvgColors& colors,
-                                             const std::shared_ptr<const CustomPropMap>& vars, FontEngine* fonts) {
+                                             const std::shared_ptr<const CustomPropMap>& vars, FontEngine* fonts, bool keep = true) {
     bool files = false;
     const uint64_t chash = hash_svg(node, vars.get(), &files);
     const SvgCacheKey key{chash, tw, th, open, colors};
@@ -400,7 +403,7 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, bo
     std::shared_ptr<const Node> copy; // has the parts of other files in it
     if (files && (copy = clone_svg_subtree_detached(node))) node = copy.get();
     if (!rasterize_svg_node(node, tw, th, colors, *svg_img, fonts, vars, false, open)) return nullptr;
-    return store_svg(key, std::move(svg_img));
+    return keep ? store_svg(key, std::move(svg_img)) : svg_img;
 }
 
 // Copies an <svg> with all that it refers to, which goes into a <defs> of its own. IDs of files get the number of the file
@@ -473,6 +476,7 @@ private:
             collect_svg_refs(src, file, _refs);
             dst->svg_font = src->svg_font;
             if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
+            if (src->svg_shown) dst->svg_shown = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_shown);
             if (in) {
                 if (!dst->svg_css) { // the attributes alone, no rules of the page
                     dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>();
@@ -7789,6 +7793,63 @@ const LayoutBox* LayoutBox::find_box(const Node* target) const {
     return nullptr;
 }
 
+void draw_svg_box(LayoutBox& b, FontEngine& fonts, SvgDrawing how) {
+    if (!b.node || !b.style.visible || b.style.visually_hidden || b.content_box.w < 1.0f || b.content_box.h < 1.0f) return;
+    const int tw = static_cast<int>(std::lround(std::min(b.content_box.w, 1e6f))), th = static_cast<int>(std::lround(std::min(b.content_box.h, 1e6f)));
+    const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current, b.style.svg};
+    const bool open = b.style.overflow_x == Overflow::Visible && b.style.overflow_y == Overflow::Visible;
+    if (how != SvgDrawing::Later) {
+        b.image = rasterize_svg_cached(b.node, tw, th, open, colors, b.style.custom_props, &fonts, how == SvgDrawing::Now);
+        return;
+    }
+    if (auto cached = lookup_svg_cached(b.node, tw, th, open, colors, b.style.custom_props.get())) {
+        b.image = std::move(cached);
+        return;
+    }
+    auto spec = std::make_shared<DeferredSvgSpec>();
+    spec->node = clone_svg_subtree_detached(b.node);
+    if (!spec->node) return;
+    spec->target_w = tw;
+    spec->target_h = th;
+    spec->open = open;
+    spec->colors = colors;
+    spec->vars = b.style.custom_props;
+    auto stub = std::make_shared<Image>();
+    if (open) stub->svg_reach = svg_reach(b.node, tw, th, colors, &fonts, b.style.custom_props);
+    stub->width = tw + stub->svg_reach.left + stub->svg_reach.right;
+    stub->height = th + stub->svg_reach.top + stub->svg_reach.bottom;
+    stub->deferred_svg = std::move(spec);
+    stub->has_deferred_svg.store(true, std::memory_order_release);
+    b.image = std::move(stub);
+}
+
+const Node* outer_svg(const Node* n) {
+    const Node* svg = nullptr;
+    for (; n && n->is_element(); n = n->parent) if (n->tag == "svg") svg = n;
+    return svg;
+}
+
+SvgUsers svg_users(const LayoutBox& root) {
+    SvgUsers out;
+    std::unordered_set<const Node*> targets;
+    std::vector<const LayoutBox*> todo{&root};
+    while (!todo.empty()) {
+        const LayoutBox* b = todo.back();
+        todo.pop_back();
+        for (const auto& ch : b->children) todo.push_back(ch.get());
+        if (!b->node || !b->node->is_element()) continue;
+        targets.clear();
+        const bool picture = b->node->tag == "svg";
+        if (picture) hash_svg(b->node, b->style.custom_props.get(), nullptr, &targets);
+        if (b->style.mask)
+            for (const FillImage& i : b->style.mask->images)
+                if (const Node* m = i.element.empty() ? nullptr : b->node->owner_doc->get_element_by_id(i.element)) out.masks.insert(outer_svg(m));
+        for (const Node* t : targets)
+            if (const Node* of = outer_svg(t); of && of != b->node) out.by_svg[of].insert(b->node);
+    }
+    return out;
+}
+
 void clear_svg_raster_cache() {
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(g_svg_cache_mu);
@@ -8007,34 +8068,8 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
                 b.style.visible && !b.style.visually_hidden &&
                 b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {
-                const int tw = static_cast<int>(std::lround(std::min(b.content_box.w, 1e6f))), th = static_cast<int>(std::lround(std::min(b.content_box.h, 1e6f)));
-                const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current, b.style.svg};
-                const bool open = b.style.overflow_x == Overflow::Visible && b.style.overflow_y == Overflow::Visible;
-                if (auto cached = lookup_svg_cached(b.node, tw, th, open, colors, b.style.custom_props.get())) {
-                    b.image = std::move(cached);
-                } else {
-                    const bool near_fold = (b.border_box.y < viewport_h * 1.5f) ||
-                                           (b.style.position == Position::Fixed) ||
-                                           b.is_sticky;
-                    if (near_fold) {
-                        b.image = rasterize_svg_cached(b.node, tw, th, open, colors, b.style.custom_props, &fonts);
-                    } else if (auto cloned = clone_svg_subtree_detached(b.node)) {
-                        auto stub = std::make_shared<Image>();
-                        if (open) stub->svg_reach = svg_reach(b.node, tw, th, colors, &fonts, b.style.custom_props);
-                        stub->width = tw + stub->svg_reach.left + stub->svg_reach.right;
-                        stub->height = th + stub->svg_reach.top + stub->svg_reach.bottom;
-                        auto spec = std::make_shared<DeferredSvgSpec>();
-                        spec->node = std::move(cloned);
-                        spec->target_w = tw;
-                        spec->target_h = th;
-                        spec->open = open;
-                        spec->colors = colors;
-                        spec->vars = b.style.custom_props;
-                        stub->deferred_svg = std::move(spec);
-                        stub->has_deferred_svg.store(true, std::memory_order_release);
-                        b.image = std::move(stub);
-                    }
-                }
+                const bool near_fold = b.border_box.y < viewport_h * 1.5f || b.style.position == Position::Fixed || b.is_sticky;
+                draw_svg_box(b, fonts, near_fold ? SvgDrawing::Now : SvgDrawing::Later);
             }
             if (b.image && b.image->svg_doc) b.image->svg_doc->use_fonts(&fonts);
             for (const auto* list : {&b.bg_images, &b.mask_images}) for (const auto& img : *list) if (img && img->svg_doc) img->svg_doc->use_fonts(&fonts);

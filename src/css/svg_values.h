@@ -34,6 +34,9 @@ struct SvgValuesRef {
 };
 
 bool is_svg_property(std::string_view name);
+size_t text_property_count();
+std::string_view text_property_name(size_t index);
+size_t text_property_index(std::string_view name); // the count if there is no such property
 void add_text_properties(std::vector<std::string_view>& names); // all that the table has
 std::string_view svg_initial_value(std::string_view name); // empty if there is no such property
 

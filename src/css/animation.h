@@ -94,34 +94,49 @@ struct AnimationMoment {
 };
 AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards = false); // `backwards`: time goes to 0
 
+// A set of numbered parts of a style: its fields, and from kTextField on the properties of svg_values.h
+struct FieldSet {
+    static constexpr size_t kTextField = 64, kSize = 128;
+    uint64_t bits[2] = {};
+
+    static constexpr FieldSet of(size_t f) { FieldSet s; s.bits[f / 64] = uint64_t{1} << (f % 64); return s; }
+    constexpr bool has(size_t f) const { return bits[f / 64] >> (f % 64) & 1u; }
+    constexpr explicit operator bool() const { return bits[0] || bits[1]; }
+    constexpr FieldSet operator|(const FieldSet& o) const { FieldSet s; s.bits[0] = bits[0] | o.bits[0]; s.bits[1] = bits[1] | o.bits[1]; return s; }
+    constexpr FieldSet operator&(const FieldSet& o) const { FieldSet s; s.bits[0] = bits[0] & o.bits[0]; s.bits[1] = bits[1] & o.bits[1]; return s; }
+    constexpr FieldSet& operator|=(const FieldSet& o) { return *this = *this | o; }
+};
+
 // What the keyframes make of the style of one element
 struct KeyframeEffect {
     struct Stop {
         float offset = 0.0f;
-        uint64_t fields = 0; // what it sets
+        FieldSet fields; // what it sets
         TimingFunction timing;
         std::shared_ptr<const ComputedStyle> style;
     };
     TimingFunction timing; // up to the first stop
     std::vector<Stop> stops;
-    uint64_t fields = 0;
+    FieldSet fields;
 };
 KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunction& timing, const ComputedStyle& base, const ComputedStyle* parent,
                                     float root_font, const MediaEnv& env);
 void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const ComputedStyle& base, float progress, float root_font, const MediaEnv& env);
 // Takes the values that were animated from `base`.
-void reset_animated(ComputedStyle& st, const ComputedStyle& base, uint64_t fields);
+void reset_animated(ComputedStyle& st, const ComputedStyle& base, const FieldSet& fields);
 // Opacity and transforms: they show the same box in another way
-bool are_effects(uint64_t fields);
+bool are_effects(const FieldSet& fields);
 void copy_effects(ComputedStyle& to, const ComputedStyle& from);
 bool same_transform(const ComputedStyle& a, const ComputedStyle& b);
 
 // The parts of a style that change over time are numbered; those of a property that `transition-property` names.
-uint64_t transition_fields(std::string_view property);
-uint64_t differing_fields(const ComputedStyle& a, const ComputedStyle& b);
-const char* field_name(size_t field);
+FieldSet transition_fields(std::string_view property);
+FieldSet differing_fields(const ComputedStyle& a, const ComputedStyle& b);
+std::string_view field_name(size_t field);
 // Sets the fields to a value between two styles; false if there is none, so that one of both was taken.
-bool mix_fields(ComputedStyle& st, const ComputedStyle& from, const ComputedStyle& to, uint64_t fields, float t, float root_font, const MediaEnv& env);
+bool mix_fields(ComputedStyle& st, const ComputedStyle& from, const ComputedStyle& to, const FieldSet& fields, float t, float root_font, const MediaEnv& env);
+// The values of some fields as an element inside an <svg> is painted with them
+void svg_field_values(const ComputedStyle& st, const FieldSet& fields, std::vector<std::pair<std::string, std::string>>& out);
 // Whether children that inherit get other values
 bool inherited_values_differ(const ComputedStyle& a, const ComputedStyle& b);
 

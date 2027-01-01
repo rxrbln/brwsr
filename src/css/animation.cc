@@ -722,6 +722,133 @@ void mix_clip_path(S& out, const S& a, const S& b, float t, const MixContext& c)
     out.clip_path = std::move(to);
 }
 
+bool same_fill(const S& a, const S& b) {
+    const std::string *x = a.svg.find("fill"), *y = b.svg.find("fill");
+    return same_members<&S::svg_fill, &S::svg_fill_current>(a, b) && (x == y || (x && y && *x == *y));
+}
+
+// A gradient, a pattern or `none` has nothing between it and something else
+void mix_fill(S& out, const S& a, const S& b, float t, const MixContext& c) {
+    const auto plain = [](const S& s) { return !s.svg.find("fill") && (s.svg_fill_current || !s.svg_fill.transparent()); };
+    if (t != 0.0f && t != 1.0f && plain(a) && plain(b) && !same_fill(a, b)) {
+        out.svg_fill = mix(a.svg_fill_current ? a.color : a.svg_fill, b.svg_fill_current ? b.color : b.svg_fill, t, c);
+        out.svg_fill_current = false;
+        out.svg.set("fill", nullptr);
+        return;
+    }
+    if (!same_fill(a, b)) c.jump();
+    const S& s = t < 0.5f ? a : b;
+    const std::string* of = s.svg.find("fill");
+    const std::string url = of ? *of : std::string(); // `out` may be one of both
+    out.svg_fill = s.svg_fill;
+    out.svg_fill_current = s.svg_fill_current;
+    out.svg.set("fill", url.empty() ? nullptr : &url);
+}
+
+std::string length_text(const Length& l, float font) { return computed_length_text(l, font, 16.0f, 0.0f, 0.0f); }
+
+// One value of a property that is kept as text: a color, a number or a length
+bool mix_item(std::string_view a, std::string_view b, float t, const MixContext& c, std::string& out) {
+    Color x, y;
+    if (parse_css_color_with_current(a, Color::black(), x) && parse_css_color_with_current(b, Color::black(), y)) {
+        out = css_color_text(mix(x, y, t, c));
+        return true;
+    }
+    float v = 0.0f, w = 0.0f;
+    if (parse_number(a, v) && parse_number(b, w)) {
+        out = number_text(mix(v, w, t, c));
+        return true;
+    }
+    Length l, m;
+    if (!parse_css_length(a, l) || !parse_css_length(b, m) || l.is_auto() || m.is_auto()) return false;
+    out = length_text(mix(l, m, t, c), c.font);
+    return true;
+}
+
+size_t common_multiple(size_t a, size_t b) {
+    size_t x = a, y = b;
+    while (y) x = std::exchange(y, x % y);
+    return a / x * b;
+}
+
+void mix_text(std::string_view name, S& out, const S& a, const S& b, float t, const MixContext& c) {
+    const std::string *x = a.svg.find(name), *y = b.svg.find(name);
+    const auto take = [&](const std::string* from) {
+        const std::string copy = from ? *from : std::string(); // `out` may be one of both
+        out.svg.set(name, from ? &copy : nullptr);
+    };
+    if (t == 0.0f || t == 1.0f || x == y || (x && y && *x == *y)) return take(t < 1.0f ? x : y);
+    const auto value = [&](const S& s, const std::string* own) { // the current color is another one on each side
+        std::string text = own ? *own : std::string(svg_initial_value(name));
+        return text == "currentcolor" ? css_color_text(s.color) : text;
+    };
+    const std::string from = value(a, x), to = value(b, y);
+    const auto p = split_items(from, ','), q = split_items(to, ',');
+    const bool dashes = name == "stroke-dasharray"; // both start again until they end together
+    std::string mixed, valid;
+    bool ok = dashes || p.size() == q.size();
+    for (size_t i = 0, n = dashes ? common_multiple(p.size(), q.size()) : p.size(); ok && i < n; ++i) {
+        std::string one;
+        ok = mix_item(p[i % p.size()], q[i % q.size()], t, c, one);
+        mixed += (i ? ", " : "") + one;
+    }
+    const SvgLengthText length = [&](std::string_view s, std::string& text) {
+        Length l;
+        if (!parse_css_length(s, l)) return false;
+        text = length_text(l, c.font);
+        return true;
+    };
+    if (!ok) c.jump();
+    else if (parse_svg_value(name, mixed, length, valid)) return out.svg.set(name, &valid);
+    take(t < 0.5f ? x : y); // easing may also leave the range of the property
+}
+
+// Transforms as text: a matrix would only be right for one size of the box
+std::string angle_text(float rad) { return number_text(rad * 180.0f / kPi) + "deg"; }
+
+template <typename T>
+std::string numbers_text(const T* v, size_t n, const char* sep) {
+    std::string out;
+    for (size_t i = 0; i < n; ++i) out += (i ? sep : "") + number_text(static_cast<float>(v[i]));
+    return out;
+}
+
+std::string transform_list_text(const std::vector<TransformOp>& ops, float font) {
+    using K = TransformOp::Kind;
+    std::string out;
+    for (const TransformOp& op : ops) {
+        out += out.empty() ? "" : " ";
+        switch (op.kind) {
+        case K::Translate: out += "translate3d(" + length_text(op.tx, font) + ", " + length_text(op.ty, font) + ", " + number_text(op.v[2]) + "px)"; break;
+        case K::Scale: out += "scale3d(" + numbers_text(op.v, 3, ", ") + ")"; break;
+        case K::Rotate: out += "rotate(" + angle_text(op.v[0]) + ")"; break;
+        case K::Skew: out += "skew(" + angle_text(op.v[0]) + ", " + angle_text(op.v[1]) + ")"; break;
+        case K::Matrix: out += "matrix(" + numbers_text(op.v, 6, ", ") + ")"; break;
+        case K::Rotate3d: out += "rotate3d(" + numbers_text(op.v, 3, ", ") + ", " + angle_text(op.v[3]) + ")"; break;
+        case K::Perspective: out += std::isfinite(op.v[0]) ? "perspective(" + number_text(op.v[0]) + "px)" : std::string("perspective(none)"); break;
+        case K::Matrix3d: {
+            double m[16] = {1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0};
+            if (op.m4) for (size_t i = 0; i < 16; ++i) m[i] = op.m4->m[i % 4][i / 4]; // by columns
+            out += "matrix3d(" + numbers_text(m, 16, ", ") + ")";
+            break;
+        }
+        }
+    }
+    return out.empty() ? "none" : out;
+}
+
+std::string translate_text(const std::vector<TransformOp>& ops, float font) {
+    return ops.empty() ? "none" : length_text(ops[0].tx, font) + " " + length_text(ops[0].ty, font) + " " + number_text(ops[0].v[2]) + "px";
+}
+
+std::string rotate_text(const std::vector<TransformOp>& ops) {
+    if (ops.empty()) return "none";
+    const TransformOp& op = ops[0];
+    return op.kind == TransformOp::Kind::Rotate3d ? numbers_text(op.v, 3, " ") + " " + angle_text(op.v[3]) : angle_text(op.v[0]);
+}
+
+std::string scale_text(const std::vector<TransformOp>& ops) { return ops.empty() ? "none" : numbers_text(ops[0].v, 3, " "); }
+
 struct FieldOps {
     const char* name; // the property, or one of several, as events tell it
     void (*mix)(S&, const S&, const S&, float, const MixContext&);
@@ -746,7 +873,7 @@ enum Field : uint8_t {
     kVisibility, kLetterSpacing, kTextIndent, kFontSize, kLineHeight, kFontWeight, kZIndex, kFill, kFlexGrow, kFlexShrink,
     kFlexBasis, kRowGap, kColGap, kPointerEvents, kFields
 };
-static_assert(kFields <= 64);
+static_assert(kFields <= FieldSet::kTextField);
 
 constexpr FieldOps kOps[] = {
     {"opacity", mix_opacity, same_members<&S::opacity>},
@@ -803,7 +930,7 @@ constexpr FieldOps kOps[] = {
     {"line-height", mix_line_height, same_members<&S::line_height, &S::line_height_px>},
     field<&S::font_weight>("font-weight"),
     field<&S::z_index, &S::z_index_auto>("z-index"),
-    field<&S::svg_fill, &S::svg_fill_current>("fill"),
+    {"fill", mix_fill, same_fill},
     field<&S::flex_grow>("flex-grow"),
     field<&S::flex_shrink>("flex-shrink"),
     field<&S::flex_basis>("flex-basis"),
@@ -813,8 +940,29 @@ constexpr FieldOps kOps[] = {
 };
 static_assert(std::size(kOps) == kFields);
 
-uint64_t fields_of(PropId pid) {
-    auto bits = [](auto... f) { return ((uint64_t{1} << f) | ...); };
+void mix_field(size_t f, S& out, const S& a, const S& b, float t, const MixContext& c) {
+    if (f < kFields) kOps[f].mix(out, a, b, t, c);
+    else mix_text(text_property_name(f - FieldSet::kTextField), out, a, b, t, c);
+}
+
+bool same_field(size_t f, const S& a, const S& b) {
+    if (f < kFields) return kOps[f].same(a, b);
+    if (a.svg.p == b.svg.p) return true;
+    const std::string_view name = text_property_name(f - FieldSet::kTextField);
+    const std::string *x = a.svg.find(name), *y = b.svg.find(name);
+    return x == y || (x && y && *x == *y);
+}
+
+template <typename F>
+void for_each_field(const FieldSet& fields, F&& f) {
+    for (size_t i = 0; i < std::size(fields.bits); ++i)
+        for (uint64_t left = fields.bits[i]; left; left &= left - 1) f(i * 64 + static_cast<size_t>(__builtin_ctzll(left)));
+}
+
+FieldSet fields_of(PropId pid, std::string_view name) {
+    if (const size_t text = text_property_index(name); text < text_property_count() && pid != PropId::Visibility && pid != PropId::PointerEvents)
+        return FieldSet::of(FieldSet::kTextField + text);
+    auto bits = [](auto... f) { return (FieldSet::of(f) | ...); };
     using P = PropId;
     switch (pid) {
     case P::Opacity: return bits(kOpacity);
@@ -908,7 +1056,7 @@ uint64_t fields_of(PropId pid) {
     case P::RowGap: case P::GridRowGap: return bits(kRowGap);
     case P::ColumnGap: case P::GridColumnGap: return bits(kColGap);
     case P::PointerEvents: return bits(kPointerEvents);
-    default: return 0;
+    default: return {};
     }
 }
 
@@ -921,14 +1069,14 @@ KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunct
     for (const KeyframeStop& s : rule.stops) {
         // Rules for the same place add up
         const bool more = !out.stops.empty() && out.stops.back().offset == s.offset;
-        KeyframeEffect::Stop stop = more ? out.stops.back() : KeyframeEffect::Stop{s.offset, 0, timing, nullptr};
+        KeyframeEffect::Stop stop = more ? out.stops.back() : KeyframeEffect::Stop{s.offset, {}, timing, nullptr};
         ComputedStyle st = more ? *stop.style : base;
         std::vector<const Declaration*> decls;
         for (const Declaration& d : s.declarations) {
             if (d.important) continue;
             if (d.prop_id == PropId::AnimationTimingFunction) {
                 parse_timing_function(trim_view(d.value), stop.timing);
-            } else if (const uint64_t f = d.prop_id == PropId::SvgStyle && d.property.find("mask") == std::string::npos ? 0 : fields_of(d.prop_id)) {
+            } else if (const FieldSet f = fields_of(d.prop_id, d.property)) {
                 stop.fields |= f;
                 decls.push_back(&d);
             }
@@ -944,13 +1092,11 @@ KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunct
 
 void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const ComputedStyle& base, float progress, float root_font, const MediaEnv& env) {
     const MixContext c{base.font_size, root_font, env.vw, env.vh};
-    for (size_t f = 0; f < kFields; ++f) {
-        const uint64_t bit = uint64_t{1} << f;
-        if (!(effect.fields & bit)) continue;
+    for_each_field(effect.fields, [&](size_t f) {
         // The neighbours that set this property; without one it is the style without the animation
         const KeyframeEffect::Stop *from = nullptr, *to = nullptr;
         for (const KeyframeEffect::Stop& s : effect.stops) {
-            if (!(s.fields & bit)) continue;
+            if (!s.fields.has(f)) continue;
             if (s.offset <= std::max(progress, 0.0f) && s.offset < 1.0f) from = &s;
             else if (!to) to = &s;
         }
@@ -959,17 +1105,17 @@ void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const Comp
         // The easing of a whole animation may leave its range
         const float way = (progress - x0) / (x1 - x0);
         const float t = progress < 0.0f || progress > 1.0f ? way : timing.at(std::clamp(way, 0.0f, 1.0f));
-        kOps[f].mix(st, from ? *from->style : base, to ? *to->style : base, t, c);
-    }
+        mix_field(f, st, from ? *from->style : base, to ? *to->style : base, t, c);
+    });
 }
 
-void reset_animated(ComputedStyle& st, const ComputedStyle& base, uint64_t fields) {
-    for (size_t f = 0; f < kFields; ++f) if (fields >> f & 1u) kOps[f].mix(st, base, base, 0.0f, {});
+void reset_animated(ComputedStyle& st, const ComputedStyle& base, const FieldSet& fields) {
+    for_each_field(fields, [&](size_t f) { mix_field(f, st, base, base, 0.0f, {}); });
 }
 
-bool are_effects(uint64_t fields) {
+bool are_effects(const FieldSet& fields) {
     constexpr uint64_t effects = uint64_t{1} << kOpacity | uint64_t{1} << kTransform | uint64_t{1} << kTranslate | uint64_t{1} << kRotate | uint64_t{1} << kScale;
-    return !(fields & ~effects);
+    return !(fields.bits[0] & ~effects) && !fields.bits[1];
 }
 
 void copy_effects(ComputedStyle& to, const ComputedStyle& from) {
@@ -982,30 +1128,60 @@ bool same_transform(const ComputedStyle& a, const ComputedStyle& b) {
     return true;
 }
 
-uint64_t transition_fields(std::string_view property) {
-    if (ascii_ieq(property, "all")) return (uint64_t{1} << kFields) - 1;
-    return fields_of(lookup_prop_id(ascii_lower(property)));
+FieldSet transition_fields(std::string_view property) {
+    if (ascii_ieq(property, "all")) return {{~uint64_t{0}, ~uint64_t{0}}};
+    const std::string name = ascii_lower(property);
+    return fields_of(lookup_prop_id(name), name);
 }
 
-uint64_t differing_fields(const ComputedStyle& a, const ComputedStyle& b) {
-    uint64_t out = 0;
-    for (size_t f = 0; f < kFields; ++f) if (!kOps[f].same(a, b)) out |= uint64_t{1} << f;
+FieldSet differing_fields(const ComputedStyle& a, const ComputedStyle& b) {
+    FieldSet out;
+    for (size_t f = 0; f < kFields; ++f) if (!kOps[f].same(a, b)) out |= FieldSet::of(f);
+    if (a.svg.p != b.svg.p)
+        for (size_t f = FieldSet::kTextField; f < FieldSet::kTextField + text_property_count(); ++f) if (!same_field(f, a, b)) out |= FieldSet::of(f);
     return out;
 }
 
-const char* field_name(size_t field) { return kOps[field].name; }
+std::string_view field_name(size_t field) { return field < kFields ? kOps[field].name : text_property_name(field - FieldSet::kTextField); }
 
-bool mix_fields(ComputedStyle& st, const ComputedStyle& from, const ComputedStyle& to, uint64_t fields, float t, float root_font, const MediaEnv& env) {
+bool mix_fields(ComputedStyle& st, const ComputedStyle& from, const ComputedStyle& to, const FieldSet& fields, float t, float root_font, const MediaEnv& env) {
     bool discrete = false;
     const MixContext c{to.font_size, root_font, env.vw, env.vh, &discrete};
-    for (size_t f = 0; f < kFields; ++f) if (fields >> f & 1u) kOps[f].mix(st, from, to, t, c);
+    for_each_field(fields, [&](size_t f) { mix_field(f, st, from, to, t, c); });
     return !discrete;
+}
+
+void svg_field_values(const ComputedStyle& st, const FieldSet& fields, std::vector<std::pair<std::string, std::string>>& out) {
+    const auto length = [&](const Length& l) { return length_text(l, st.font_size); };
+    for_each_field(fields, [&](size_t f) {
+        std::string value;
+        switch (f) {
+        case kOpacity: value = number_text(st.opacity); break;
+        case kColor: value = css_color_text(st.color); break;
+        case kTransform: value = transform_list_text(st.transforms, st.font_size); break;
+        case kTranslate: value = translate_text(st.own_translate, st.font_size); break;
+        case kRotate: value = rotate_text(st.own_rotate); break;
+        case kScale: value = scale_text(st.own_scale); break;
+        case kTransformOrigin: value = length(st.transform_origin_x) + " " + length(st.transform_origin_y); break;
+        case kVisibility: value = st.visible ? "visible" : "hidden"; break;
+        case kFill:
+            if (const std::string* url = st.svg.find("fill")) value = *url;
+            else value = st.svg_fill_current ? "currentcolor" : st.svg_fill.transparent() ? "none" : css_color_text(st.svg_fill);
+            break;
+        default: {
+            if (f < kFields) return; // nothing that is painted there
+            const std::string* own = st.svg.find(field_name(f));
+            value = own ? *own : std::string(svg_initial_value(field_name(f)));
+        }
+        }
+        out.emplace_back(field_name(f), std::move(value));
+    });
 }
 
 bool inherited_values_differ(const ComputedStyle& a, const ComputedStyle& b) {
     return a.visible != b.visible || a.letter_spacing != b.letter_spacing || a.text_indent != b.text_indent || a.font_size != b.font_size ||
            a.line_height != b.line_height || a.line_height_px != b.line_height_px || a.font_weight != b.font_weight ||
-           a.svg_fill != b.svg_fill || a.svg_fill_current != b.svg_fill_current;
+           a.svg_fill != b.svg_fill || a.svg_fill_current != b.svg_fill_current || (a.svg.p != b.svg.p && a.svg.inherited() != b.svg.inherited());
 }
 
 } // namespace brwsr

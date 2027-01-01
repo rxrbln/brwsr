@@ -800,7 +800,7 @@ struct SvgRule {
 
 // The declarations for an element in cascade order:
 // 0: presentation attributes, 1: <style> normal, 2: inline normal,
-// 3: <style> !important, 4: inline !important.
+// 3: <style> !important, 4: inline !important, 5: animations.
 // The page's rules are in this order already and come with `style`.
 std::vector<SvgRule> svg_rules(const Node* node, const SvgContext& ctx, std::vector<Declaration>& inline_decls) {
     std::vector<SvgRule> entries;
@@ -832,6 +832,7 @@ std::vector<SvgRule> svg_rules(const Node* node, const SvgContext& ctx, std::vec
             }
         }
     }
+    if (node->svg_shown) for (const auto& kv : *node->svg_shown) add(5, kv);
 
     if (!node->svg_css && node->has_attr("style")) {
         inline_decls = parse_inline_style(node->attr("style"));
@@ -1103,6 +1104,7 @@ Mat2D own_transform(const Node* n, SvgContext& ctx) {
     bool css = n->has_attr("transform-origin");
     if (n->svg_css) css = css || std::any_of(n->svg_css->begin(), n->svg_css->end(), [](const auto& kv) { return is_transform_property(kv.first); });
     else css = css || ctx.css_transforms;
+    if (n->svg_shown) css = css || std::any_of(n->svg_shown->begin(), n->svg_shown->end(), [](const auto& kv) { return is_transform_property(kv.first); });
     if (!css || n == ctx.svg_root) return attr.empty() ? Mat2D{} : parse_transform(attr);
 
     std::vector<Declaration> inline_decls, decls;

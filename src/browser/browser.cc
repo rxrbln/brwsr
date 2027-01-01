@@ -407,7 +407,8 @@ bool ensure_dir_recursive(const std::string& path) {
 }
 #endif
 
-// How far scrolling to (sx, sy) moves what a node shows: fixed boxes stay, sticky ones partly
+} // namespace
+
 void scrolled_by(const LayoutBox& root, const StyleMap& styles, const Node* node, float& sx, float& sy) {
     for (const Node* n = node; n; n = n->parent ? n->parent : n->shadow_host) {
         const auto it = styles.find(n);
@@ -419,8 +420,6 @@ void scrolled_by(const LayoutBox& root, const StyleMap& styles, const Node* node
         return;
     }
 }
-
-} // namespace
 
 int64_t Browser::initial_load_elapsed_ms() const {
     return (_load_start_ms > 0) ? (mono_ms() - _load_start_ms) : 0;
@@ -556,6 +555,9 @@ void Browser::close_document() {
     _ce_caret_rect = {};
     _dnd = {};
     _transitions.clear();
+    _svg_shown.clear();
+    _marked_svgs.clear();
+    _svg_users = nullptr;
     ++_page_number;
     _find_matches.clear();
     _find_active = -1;
@@ -3081,6 +3083,8 @@ void Browser::layout_page() {
         _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
     }
     _fresh_containers = false;
+    _marked_svgs.clear();
+    _svg_users = nullptr;
     _js.layout_changed();
 }
 
@@ -4979,6 +4983,9 @@ void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
         if (_dnd.source.get() == n) { _dnd.source = nullptr; _dnd.active = false; }
         if (_dnd.current_target.get() == n) { _dnd.current_target = nullptr; _dnd.drop_accepted = false; }
         _transitions.erase(n);
+        _svg_shown.erase(n);
+        _marked_svgs.erase(n);
+        _svg_users = nullptr;
         forget_script_animations(n);
         if (_animations.erase(n) > 0) _animated_nodes.erase(std::remove(_animated_nodes.begin(), _animated_nodes.end(), n), _animated_nodes.end());
         if (n->owner_doc && n->owner_doc != _doc.get()) {
@@ -5949,7 +5956,12 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
                               std::vector<const Node*>& repaint) const {
     const StyleChange change = compare_styles(old_style, new_style);
     if (change == StyleChange::None) return true;
-    if (change == StyleChange::Layout || !n->is_element()) return false;
+    if (!n->is_element()) return false;
+    if (is_svg_part(n)) {
+        repaint.push_back(n);
+        return true;
+    }
+    if (change == StyleChange::Layout) return false;
     const std::string& t = n->tag;
     // Layout gives these boxes or their contents a style of their own
     if (t == "input" || t == "select" || t == "textarea" || t == "svg" || new_style.display == Display::Table) return false;
@@ -6031,6 +6043,10 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
         const auto it = _styles.find(n);
         if (it == _styles.end()) return false;
         const ComputedStyle& st = it->second;
+        if (is_svg_part(n)) {
+            if (!mark_svg(n)) return false;
+            continue;
+        }
         LayoutBox* box = box_of(n);
         if (box && box->inline_fragment) {
             for (LayoutBox* f : fragments_of(n)) {
@@ -6141,6 +6157,9 @@ void Browser::recompute_styles() {
         need_layout = true;
         all = !restyled.empty() && restyled.front() == _doc->root.get();
     }
+    for (const Node* n : std::vector<const Node*>(_svg_shown.begin(), _svg_shown.end())) note_svg_values(n);
+    for (const Node* n : _animated_nodes) note_svg_values(n);
+    for (const auto& t : _transitions) note_svg_values(t.first);
     for (const auto& [n, old_style] : shown_before) {
         if (need_layout) break;
         const auto it = _styles.find(n);
@@ -6377,6 +6396,7 @@ void Browser::update_page(bool load_page_iframes) {
     sync_scroll_regions();
     if (_restore_scroll_y >= 0.0f) scroll_view_to(std::exchange(_restore_scroll_y, -1.0f));
     if (_scroll_to_fragment) scroll_to_fragment();
+    if (draw_marked_svgs()) _doc->dirty_paint = true;
     if (_doc->dirty_paint) {
         // Build viewport-independent DisplayList directly into a fresh shared_ptr
         // so page_display_list_snapshot() is truly zero-copy with no concurrent mutation!

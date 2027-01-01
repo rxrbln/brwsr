@@ -93,7 +93,7 @@ AnimationMoment Browser::moment_of(const AnimatedPart& part, const RunningAnimat
 // Puts the current values of all animations of a part into its style; later ones win.
 void Browser::sample_animations(AnimatedPart& part, ComputedStyle& st, float root_font) const {
     reset_animated(st, part.base, part.fields);
-    part.fields = 0;
+    part.fields = {};
     std::erase_if(part.running, [&](const RunningAnimation& r) { return r.script && !_script_animations.count(r.script); });
     for (RunningAnimation& r : part.running) {
         r.shown = moment_of(part, r);
@@ -150,6 +150,70 @@ const KeyframesRule* Browser::find_keyframes(const Node* n, const std::string& n
     return found;
 }
 
+// Inside of the outermost <svg>, and not in a <foreignObject>
+bool Browser::is_svg_part(const Node* n) const {
+    const auto inside = [&](const Node* e) {
+        const auto it = e ? _styles.find(e) : _styles.end();
+        return it != _styles.end() && it->second.in_svg;
+    };
+    return inside(n) && inside(n->parent);
+}
+
+// Hands the values that animations and transitions give an element to the painting of the picture
+void Browser::note_svg_values(const Node* n) {
+    FieldSet fields;
+    if (const auto it = _animations.find(n); it != _animations.end() && it->second.parts[kElement]) fields = it->second.parts[kElement]->fields;
+    if (const auto it = _transitions.find(n); it != _transitions.end()) for (const auto& t : it->second) fields |= FieldSet::of(t.first);
+    const auto sit = _styles.find(n);
+    if (!fields || sit == _styles.end() || !is_svg_part(n)) {
+        if (n->svg_shown && n->owner_doc) ++n->owner_doc->_svg_gen;
+        n->svg_shown.reset();
+        _svg_shown.erase(n);
+        return;
+    }
+    if (n->owner_doc) ++n->owner_doc->_svg_gen;
+    if (!n->svg_shown) n->svg_shown = std::make_unique<std::vector<std::pair<std::string, std::string>>>();
+    n->svg_shown->clear();
+    svg_field_values(sit->second, fields, *n->svg_shown);
+    _svg_shown.insert(n);
+}
+
+// The picture around a changed element is to be drawn again, and those that refer to it. False if that takes a layout.
+bool Browser::mark_svg(const Node* n) {
+    const Node* svg = outer_svg(n);
+    if (!_layout || !svg) return false;
+    if (!_svg_users) _svg_users = std::make_unique<SvgUsers>(svg_users(*_layout));
+    if (_svg_users->masks.count(svg)) return false;
+    _marked_svgs.insert(svg);
+    if (const auto it = _svg_users->by_svg.find(svg); it != _svg_users->by_svg.end()) _marked_svgs.insert(it->second.begin(), it->second.end());
+    return true;
+}
+
+// Draws those near the view. The others wait for it, and for the end of the animations.
+bool Browser::draw_marked_svgs() {
+    if (_marked_svgs.empty() || !_layout || _layout_node_died || _doc->dirty_layout) return false;
+    const float w = static_cast<float>(_layout_w), h = static_cast<float>(_layout_h);
+    const bool running = _has_active_animations || !_transitions.empty();
+    bool drawn = false;
+    for (auto it = _marked_svgs.begin(); it != _marked_svgs.end();) {
+        auto* box = const_cast<LayoutBox*>(_layout->find_box(*it));
+        bool near = false;
+        if (Rect r; box && _layout->screen_rect(*it, r)) {
+            float sx = _scroll_x, sy = _scroll_y;
+            scrolled_by(*_layout, _styles, *it, sx, sy);
+            near = r.x + r.w > sx - w && r.x < sx + 2.0f * w && r.y + r.h > sy - h && r.y < sy + 2.0f * h;
+        }
+        if (box && !near && running) {
+            ++it;
+            continue;
+        }
+        if (box) draw_svg_box(*box, _fonts, !near ? SvgDrawing::Later : running ? SvgDrawing::Once : SvgDrawing::Now);
+        drawn |= box != nullptr;
+        it = _marked_svgs.erase(it);
+    }
+    return drawn;
+}
+
 // Starts, keeps or stops the animations of an element after a restyle and shows their values.
 // Returns whether something changed that its children inherit.
 bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored) {
@@ -179,7 +243,7 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOf
             if (!part) part = std::make_unique<AnimatedPart>();
             part->base = *base;
             part->running.clear();
-            part->fields = 0;
+            part->fields = {};
             static const AnimationStyle none;
             const AnimationStyle& a = base->animation ? *base->animation.p : none;
             const ComputedStyle* above = i != kElement ? &before : pit != _styles.end() ? &pit->second : nullptr;
@@ -312,7 +376,7 @@ bool Browser::tick_css_animations(float dt_sec) {
     _anim_time_sec += dt_sec;
     _timeline_ms = _js.page_time_ms() + (_headless ? dt_sec * 1000.0 : 0.0); // virtual time goes on behind this
     if (!_doc || !_has_active_animations) return false;
-    bool any_changed = false, running = false;
+    bool any_changed = false, svg_changed = false, running = false;
     bool keep_layout = _layout && !_layout_node_died && !_doc->dirty_layout;
     std::vector<const Node*> repaint;
     Recolored recolored;
@@ -336,9 +400,18 @@ bool Browser::tick_css_animations(float dt_sec) {
                 running |= !r.script && !r.paused && m.phase != AnimationMoment::Phase::After;
                 moved |= m.in_effect != r.shown.in_effect || m.phase != r.shown.phase || m.iteration != r.shown.iteration || (m.in_effect && m.progress != r.shown.progress);
             }
-            uint64_t fields = part->fields;
+            FieldSet fields = part->fields;
             for (const RunningAnimation& r : part->running) fields |= r.effect.fields;
-            if (moved && i == kElement && are_effects(fields)) {
+            if (moved && i == kElement && is_svg_part(n)) {
+                const ComputedStyle old = st;
+                sample_animations(*part, st, root_font);
+                if (st != old) {
+                    note_svg_values(n);
+                    svg_changed = true;
+                    keep_layout = keep_layout && mark_svg(n);
+                    if (inherited_values_differ(old, st) || old.color != st.color) restyle_children(n);
+                }
+            } else if (moved && i == kElement && are_effects(fields)) {
                 copy_effects(_old_effects, st);
                 sample_animations(*part, st, root_font);
                 if (st.opacity != _old_effects.opacity || !same_transform(st, _old_effects)) {
@@ -375,6 +448,7 @@ bool Browser::tick_css_animations(float dt_sec) {
         running = true;
     }
     _has_active_animations = running;
+    if (keep_layout ? draw_marked_svgs() : svg_changed) any_changed = true;
     if (any_changed) {
         if (!keep_layout || !repaint_in_place(repaint) || !recolor_boxes(recolored)) _doc->dirty_layout = true;
         else move_animated_boxes();
@@ -419,13 +493,14 @@ void Browser::pass_load_time(double ms, int64_t budget_ms) {
 }
 
 void Browser::note_transition_event(const Node* n, size_t field, const char* type, double elapsed, double due) {
-    _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, field_name(field), elapsed, due, ""});
+    _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, std::string(field_name(field)), elapsed, due, ""});
 }
 
 bool Browser::is_in_transition(const Node* n, std::string_view property) const {
     const auto it = _transitions.find(n);
-    const uint64_t fields = it == _transitions.end() ? 0 : transition_fields(property);
-    return fields && std::any_of(it->second.begin(), it->second.end(), [&](const auto& t) { return fields >> t.first & 1u; });
+    if (it == _transitions.end()) return false;
+    const FieldSet fields = transition_fields(property);
+    return std::any_of(it->second.begin(), it->second.end(), [&](const auto& t) { return fields.has(t.first); });
 }
 
 // Starts, keeps, turns or ends the transitions of an element after a restyle (CSS Transitions 1, 3)
@@ -449,22 +524,22 @@ void Browser::update_transitions_of(const Node* n, const ComputedStyle& before, 
     std::shared_ptr<const ComputedStyle> from;
     static const TransitionStyle none;
     const TransitionStyle& list = after->transition.p ? *after->transition.p : none;
-    std::vector<uint64_t> covers; // by the items of the list
+    std::vector<FieldSet> covers; // by the items of the list
     for (const std::string& p : list.properties) covers.push_back(transition_fields(p));
     if (list.properties.empty()) covers.push_back(transition_fields("all"));
 
     const float root_font = root_font_size();
-    const uint64_t differing = differing_fields(before, *after);
-    uint64_t todo = differing;
-    for (const auto& [field, t] : running) todo |= uint64_t{1} << field;
-    for (size_t field = 0; todo >> field; ++field) {
-        const uint64_t bit = uint64_t{1} << field;
-        if (!(todo & bit)) continue;
+    const FieldSet differing = differing_fields(before, *after);
+    FieldSet todo = differing;
+    for (const auto& [field, t] : running) todo |= FieldSet::of(field);
+    for (size_t field = 0; field < FieldSet::kSize; ++field) {
+        const FieldSet bit = FieldSet::of(field);
+        if (!todo.has(field)) continue;
         size_t item = covers.size();
-        while (item > 0 && !(covers[item - 1] & bit)) --item; // the last one counts
+        while (item > 0 && !(covers[item - 1].has(field))) --item; // the last one counts
         const auto old = running.find(field);
         const bool was_running = old != running.end();
-        if (was_running && item > 0 && !(differing_fields(*old->second.to, *after) & bit)) continue; // same goal
+        if (was_running && item > 0 && !differing_fields(*old->second.to, *after).has(field)) continue; // same goal
         RunningTransition t;
         double delay = 0.0;
         if (item > 0) {
@@ -473,8 +548,8 @@ void Browser::update_transitions_of(const Node* n, const ComputedStyle& before, 
             t.timing = AnimationStyle::at(list.timings, item - 1, TimingFunction{});
         }
         ComputedStyle probe = *after;
-        const bool starts = (differing & bit) && t.duration + delay > 0.0 && mix_fields(probe, before, *after, bit, 0.5f, root_font, media_env());
-        if (starts && was_running && !(differing_fields(*old->second.from, *after) & bit)) {
+        const bool starts = differing.has(field) && t.duration + delay > 0.0 && mix_fields(probe, before, *after, bit, 0.5f, root_font, media_env());
+        if (starts && was_running && !differing_fields(*old->second.from, *after).has(field)) {
             // Back to where it came from: only as long as it was on the way
             const RunningTransition& o = old->second;
             const double way = o.duration > 0.0 ? o.timing.at(static_cast<float>(std::clamp((_anim_time_sec - o.start) / o.duration, 0.0, 1.0))) : 1.0;
@@ -509,13 +584,13 @@ void Browser::show_transitions(ComputedStyle& st, const ElementTransitions& runn
     for (const auto& [field, t] : running) {
         const double passed = _anim_time_sec - t.start;
         const float way = passed < 0.0 ? 0.0f : passed >= t.duration ? 1.0f : t.timing.at(static_cast<float>(passed / t.duration));
-        mix_fields(st, *t.from, *t.to, uint64_t{1} << field, way, root_font, media_env());
+        mix_fields(st, *t.from, *t.to, FieldSet::of(field), way, root_font, media_env());
     }
 }
 
 bool Browser::tick_css_transitions() {
     if (!_doc || _transitions.empty()) return false;
-    bool any_changed = false, keep_layout = _layout && !_layout_node_died && !_doc->dirty_layout;
+    bool any_changed = false, svg_changed = false, keep_layout = _layout && !_layout_node_died && !_doc->dirty_layout;
     std::vector<const Node*> repaint;
     Recolored recolored;
     const float root_font = root_font_size();
@@ -527,9 +602,18 @@ bool Browser::tick_css_transitions() {
             continue;
         }
         ComputedStyle& st = sit->second;
-        uint64_t fields = 0;
-        for (const auto& entry : it->second) fields |= uint64_t{1} << entry.first;
-        if (are_effects(fields)) {
+        FieldSet fields;
+        for (const auto& entry : it->second) fields |= FieldSet::of(entry.first);
+        const bool svg_part = is_svg_part(n);
+        if (svg_part) {
+            const ComputedStyle old = st;
+            show_transitions(st, it->second, root_font);
+            if (st != old) {
+                svg_changed = true;
+                keep_layout = keep_layout && mark_svg(n);
+                if (inherited_values_differ(old, st) || old.color != st.color) restyle_children(n);
+            }
+        } else if (are_effects(fields)) {
             copy_effects(_old_effects, st);
             show_transitions(st, it->second, root_font);
             if (st.opacity != _old_effects.opacity || !same_transform(st, _old_effects)) {
@@ -555,7 +639,9 @@ bool Browser::tick_css_transitions() {
             entry = ended ? it->second.erase(entry) : std::next(entry);
         }
         it = it->second.empty() ? _transitions.erase(it) : std::next(it);
+        if (svg_part) note_svg_values(n);
     }
+    if (keep_layout ? draw_marked_svgs() : svg_changed) any_changed = true;
     if (any_changed) {
         if (!keep_layout || !repaint_in_place(repaint) || !recolor_boxes(recolored)) _doc->dirty_layout = true;
         else move_animated_boxes();

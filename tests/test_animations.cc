@@ -273,6 +273,83 @@ void test_keyframes_in_shadow_trees() {
     CHECK(p.expect(p.eval("[a.host, ...['p', 'q', 'r'].map(i => a.getElementById(i)), b.host, c.getElementById('t')].map(e => getComputedStyle(e).opacity).join()"), "0.1,0.3,0.2,0.4,0.4,0.4"));
 }
 
+// Elements inside an <svg>: values as in Chromium, painted without a new layout, also where a <use> shows them
+void test_svg_animations() {
+    Animated p("<style>body { margin: 0 } svg { display: block; width: 100px; height: 20px } @keyframes dash { from { stroke-dashoffset: 0 } to { stroke-dashoffset: 100px } }"
+               "@keyframes paint { from { stroke: #f00; stroke-width: 2px } to { stroke: #00f; stroke-width: 12px } } @keyframes move { from { transform: translate(0, 0) } to { transform: translate(40px, 20px) rotate(90deg) } }"
+               "@keyframes fade { from { opacity: 0 } to { opacity: 1 } } @keyframes fillc { from { fill: #0f0 } to { fill: #f0f } } @keyframes late { 0% { stroke-dashoffset: 0 } 50% { stroke: #0f0 } 100% { stroke-dashoffset: 40px } }"
+               "@keyframes arr { from { stroke-dasharray: 10px 5px } to { stroke-dasharray: 20px 10px 6px } } .a { animation: 1s linear -.5s both paused }"
+               "#t { fill: #f00; transition: fill .2s linear, stroke-dashoffset .1s linear } #t.o { fill: #00f; stroke-dashoffset: 10px } @keyframes go { from { transform: translateX(0) } to { transform: translateX(80px) } }</style>"
+               "<svg viewBox='0 0 100 20'><path id=p1 class=a style='animation-name: dash' d='M0 10H100' stroke='#000' stroke-width=10 stroke-dasharray=100 /></svg>"
+               "<svg viewBox='0 0 100 20'><path id=p2 class=a style='animation-name: paint' d='M0 10H100'/></svg>"
+               "<svg viewBox='0 0 100 20'><rect id=p3 class=a style='animation-name: move' width=20 height=10 transform='scale(9)'/></svg>"
+               "<svg viewBox='0 0 100 20'><g id=p4 class=a style='animation-name: fade'><rect width=50 height=50 /></g></svg>"
+               "<svg viewBox='0 0 100 20'><g id=p5 class=a style='animation-name: fillc'><rect id=p5b width=50 height=50 /></g></svg>"
+               "<svg viewBox='0 0 100 20'><path id=p6 class=a style='animation-name: late' d='M0 10H100' stroke='#000' stroke-width=10 stroke-dasharray=40 /></svg>"
+               "<svg viewBox='0 0 100 20'><path id=p7 class=a style='animation-name: arr' d='M0 10H100' stroke='#000' stroke-width=10 /></svg>"
+               "<svg viewBox='0 0 100 20'><rect id=t width=50 height=20 /></svg>"
+               "<svg viewBox='0 0 100 20'><g id=run><rect id=r width=20 height=20 fill='#00f'/></g></svg><svg viewBox='0 0 100 20'><use href='#run'/></svg>");
+    const auto& sw = p.b.software_renderer();
+    const auto at = [&](int x, int y) {
+        const uint8_t* c = sw.pixels() + (static_cast<size_t>(y) * sw.width() + static_cast<size_t>(x)) * 4u;
+        char buf[8];
+        std::snprintf(buf, sizeof buf, "%02x%02x%02x", c[0], c[1], c[2]);
+        return std::string(buf);
+    };
+    const auto css = [&](const char* id, const char* prop) { return p.eval("getComputedStyle(" + std::string(id) + ").getPropertyValue('" + prop + "')"); };
+    CHECK(p.expect(css("p1", "stroke-dashoffset"), "50px") && p.expect(css("p2", "stroke") + " " + css("p2", "stroke-width"), "rgb(128, 0, 128) 7px"));
+    CHECK(p.expect(css("p3", "transform"), "matrix(0.707107, 0.707107, -0.707107, 0.707107, 20, 10)") && p.expect(css("p4", "opacity"), "0.5"));
+    CHECK(p.expect(css("p5", "fill") + " " + css("p5b", "fill"), "rgb(128, 128, 128) rgb(128, 128, 128)"));
+    CHECK(p.expect(css("p6", "stroke") + " " + css("p6", "stroke-dashoffset"), "rgb(0, 255, 0) 20px"));
+    CHECK(p.expect(css("p7", "stroke-dasharray"), "15px, 7.5px, 8px, 12.5px, 10px, 5.5px"));
+    p.b.render_software();
+    CHECK(p.expect(at(25, 10) + at(75, 10), "000000ffffff"));                     // half of the dash
+    CHECK(p.expect(at(50, 30) + at(50, 34), "800080ffffff"));                     // 7 wide
+    CHECK(p.expect(at(20, 54) + at(20, 59) + at(60, 50), "000000000000ffffff"));  // turned, and not scaled by the attribute
+    CHECK(p.expect(at(20, 70) + at(20, 90), "808080808080") || p.expect(at(20, 70) + at(20, 90), "7f7f7f808080"));
+    CHECK(p.expect(at(10, 110) + at(30, 110) + at(70, 110), "00ff00ffffff00ff00"));
+
+    // It runs: the picture follows and the layout stays; the other <svg> too
+    p.eval("r.style.animation = 'go 1s steps(8) both'; t.setAttribute('class', 'o')");
+    p.run(0.02);
+    const LayoutBox* layout = p.b.layout_root();
+    for (const int step : {1, 3, 6}) {
+        for (int n = 0; n < 200 && std::atof(p.eval("getComputedStyle(r).transform.split(',')[4]").c_str()) < step * 10.0 - 1.0; ++n) p.run(0.01);
+        p.b.render_software();
+        const int x = step * 10;
+        CHECK(p.expect(at(x - 5, 170) + at(x + 5, 170) + at(x + 15, 170) + at(x + 25, 170), "ffffff0000ff0000ffffffff"));
+        CHECK(p.expect(at(x - 5, 190) + at(x + 5, 190) + at(x + 15, 190) + at(x + 25, 190), "ffffff0000ff0000ffffffff"));
+        const std::vector<uint8_t> picture(sw.pixels(), sw.pixels() + static_cast<size_t>(sw.width()) * sw.height() * 4u);
+        CHECK(p.b.layout_root() == layout);
+        const_cast<Document*>(p.b.document())->dirty_layout = true;
+        p.b.update();
+        layout = p.b.layout_root();
+        p.b.render_software();
+        CHECK(std::equal(picture.begin(), picture.end(), sw.pixels()));
+    }
+    CHECK(p.expect(p.eval("log.filter(l => / t /.test(l)).join()"), "t-run t fill 0,t-run t stroke-dashoffset 0,t-start t fill 0,t-start t stroke-dashoffset 0,t-end t stroke-dashoffset 0.1,t-end t fill 0.2"));
+    CHECK(p.expect(at(25, 150), "0000ff"));
+    // At the end the rules count again
+    p.eval("r.style.animation = ''");
+    p.b.render_software();
+    CHECK(p.expect(at(10, 170) + at(70, 170) + at(10, 190) + at(70, 190), "0000ffffffff0000ffffffff"));
+}
+
+// What is far from the view waits, and is right once it gets there
+void test_svg_animation_out_of_view() {
+    Animated p("<style>body { margin: 0; height: 9000px } svg { position: absolute; top: 5000px; width: 100px; height: 20px } rect { transition: transform .1s linear } .o { transform: translateX(60px) }</style>"
+               "<svg viewBox='0 0 100 20'><rect id=r width=20 height=20 fill='#00f'/></svg>");
+    p.eval("r.setAttribute('class', 'o')");
+    p.run(0.2);
+    const LayoutBox* layout = p.b.layout_root();
+    p.eval("scrollTo(0, 5000)");
+    p.run(0.02);
+    p.b.render_software();
+    const auto& sw = p.b.software_renderer();
+    const uint8_t* line = sw.pixels() + static_cast<size_t>(sw.width()) * 10u * 4u;
+    CHECK(line[10 * 4] == 255 && line[70 * 4] == 0 && line[70 * 4 + 2] == 255 && p.b.layout_root() == layout);
+}
+
 } // namespace
 
 void run_animation_tests() {
@@ -286,4 +363,6 @@ void run_animation_tests() {
     test_script_animations();
     test_animation_timeline();
     test_keyframes_in_shadow_trees();
+    test_svg_animations();
+    test_svg_animation_out_of_view();
 }

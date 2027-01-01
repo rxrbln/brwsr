@@ -338,6 +338,15 @@ void add_text_properties(std::vector<std::string_view>& names) {
     for (const Property& p : kProperties) names.push_back(p.name);
 }
 
+static_assert(std::size(kProperties) <= FieldSet::kSize - FieldSet::kTextField);
+size_t text_property_count() { return std::size(kProperties); }
+std::string_view text_property_name(size_t index) { return kProperties[index].name; }
+
+size_t text_property_index(std::string_view name) {
+    const Property* p = find_property(name);
+    return p ? static_cast<size_t>(p - kProperties) : std::size(kProperties);
+}
+
 bool is_svg_property(std::string_view name) { return find_property(name) != nullptr; }
 
 std::string_view svg_initial_value(std::string_view name) {
