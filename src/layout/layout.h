@@ -108,8 +108,10 @@ struct LayoutBox {
     Rect content_extent() const;
     Rect padding_box() const;
     Rect containing_block(float vw, float vh) const; // in a view of this size; for position: sticky the scroller
-    // The positions that a box with scroll_w and scroll_h can scroll to; x is below 0 from right to left
+    // The positions that a box with scroll_w and scroll_h can scroll to; below 0 where the content begins at the other end
     Rect scroll_range() const;
+    bool scrolls_back_x() const;
+    bool scrolls_back_y() const;
     bool node_rect(const Node* target, Rect& out, std::vector<Rect>* lines = nullptr) const; // border box, also of inline elements; `lines`: one for each line
     bool screen_rect(const Node* target, Rect& out, std::vector<Rect>* lines = nullptr) const; // the same, after the transforms
     void to_screen(const Node* target, Rect& all, std::vector<Rect>* rects = nullptr) const; // applies them to parts of the element

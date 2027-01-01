@@ -47,8 +47,12 @@ enum class ClearMode : uint8_t { None, Left, Right, Both };
 enum class BoxSizing : uint8_t { ContentBox, BorderBox };
 enum class FlexDir : uint8_t { Row, RowReverse, Column, ColumnReverse };
 enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
-enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly, Stretch }; // Stretch: the initial value, `normal`; the start in flex boxes
-enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto, Baseline };
+enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly, Stretch, Start, End, Left, Right }; // Stretch: the initial value, `normal`; the start in flex boxes
+enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto, Baseline, LastBaseline, Start, End, SelfStart, SelfEnd };
+// CSS Align 4.4: `safe` is a bit beside the value
+template <typename T> constexpr T safe_align(T v) { return static_cast<T>(static_cast<uint8_t>(v) | 0x80); }
+template <typename T> constexpr bool is_safe_align(T v) { return static_cast<uint8_t>(v) & 0x80; }
+template <typename T> constexpr T plain_align(T v) { return static_cast<T>(static_cast<uint8_t>(v) & 0x7f); }
 enum class TextAlign : uint8_t { Left, Center, Right, Justify, Auto };
 enum class BlockAlign : uint8_t { None, Left, Center, Right }; // of the children, from text-align: -webkit-*
 enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };

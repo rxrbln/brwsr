@@ -361,7 +361,7 @@ void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float
         if (ov_v && box.scroll_h > 0.0f) {
             const float thumb_h = std::clamp(track_h * (client_h / box.scroll_h), std::min(16.0f, track_h), track_h);
             const float max_sy = std::max(1.0f, box.scroll_h - client_h);
-            const float frac = std::clamp(box.scroll_top / max_sy, 0.0f, 1.0f);
+            const float frac = std::clamp(box.scroll_top / max_sy + (box.scrolls_back_y() ? 1.0f : 0.0f), 0.0f, 1.0f);
             const float thumb_y = ty + (track_h - thumb_h) * frac;
             DisplayList::fill_rect_into(out, {tx, thumb_y, kBar, thumb_h}, thumb_col, kBar * 0.5f, op);
         }
@@ -374,7 +374,7 @@ void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float
         if (ov_h && box.scroll_w > 0.0f) {
             const float thumb_w = std::clamp(track_w * (client_w / box.scroll_w), std::min(16.0f, track_w), track_w);
             const float max_sx = std::max(1.0f, box.scroll_w - client_w);
-            const float frac = std::clamp(box.scroll_left / max_sx + (st.direction == Direction::Rtl ? 1.0f : 0.0f), 0.0f, 1.0f);
+            const float frac = std::clamp(box.scroll_left / max_sx + (box.scrolls_back_x() ? 1.0f : 0.0f), 0.0f, 1.0f);
             const float thumb_x = tx + (track_w - thumb_w) * frac;
             DisplayList::fill_rect_into(out, {thumb_x, ty, thumb_w, kBar}, thumb_col, kBar * 0.5f, op);
         }

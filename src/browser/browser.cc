@@ -2045,26 +2045,39 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (prop == "flex-wrap") { out = st.flex_wrap == FlexWrap::Wrap ? "wrap" : st.flex_wrap == FlexWrap::WrapReverse ? "wrap-reverse" : "nowrap"; return true; }
         if (prop == "justify-content" || prop == "align-content") {
-            switch (prop == "align-content" ? st.align_content : st.justify_content) {
+            const JustifyContent v = prop == "align-content" ? st.align_content : st.justify_content;
+            switch (plain_align(v)) {
             case JustifyContent::Stretch:      out = "normal"; break;
             case JustifyContent::FlexStart:    out = "flex-start"; break;
             case JustifyContent::FlexEnd:      out = "flex-end"; break;
+            case JustifyContent::Start:        out = "start"; break;
+            case JustifyContent::End:          out = "end"; break;
+            case JustifyContent::Left:         out = "left"; break;
+            case JustifyContent::Right:        out = "right"; break;
             case JustifyContent::Center:       out = "center"; break;
             case JustifyContent::SpaceBetween: out = "space-between"; break;
             case JustifyContent::SpaceAround:  out = "space-around"; break;
             case JustifyContent::SpaceEvenly:  out = "space-evenly"; break;
             }
+            if (is_safe_align(v)) out = "safe " + out;
             return true;
         }
         if (prop == "align-items" || prop == "align-self" || prop == "justify-items" || prop == "justify-self") {
-            switch (prop == "align-self" ? st.align_self : prop == "justify-items" ? st.justify_items : prop == "justify-self" ? st.justify_self : st.align_items) {
-            case AlignItems::Stretch:   out = "stretch"; break;
-            case AlignItems::FlexStart: out = "flex-start"; break;
-            case AlignItems::FlexEnd:   out = "flex-end"; break;
-            case AlignItems::Center:    out = "center"; break;
-            case AlignItems::Baseline:  out = "baseline"; break;
-            case AlignItems::Auto:      out = prop.ends_with("-self") ? "auto" : "normal"; break;
+            const AlignItems v = prop == "align-self" ? st.align_self : prop == "justify-items" ? st.justify_items : prop == "justify-self" ? st.justify_self : st.align_items;
+            switch (plain_align(v)) {
+            case AlignItems::Stretch:      out = "stretch"; break;
+            case AlignItems::FlexStart:    out = "flex-start"; break;
+            case AlignItems::FlexEnd:      out = "flex-end"; break;
+            case AlignItems::Start:        out = "start"; break;
+            case AlignItems::End:          out = "end"; break;
+            case AlignItems::SelfStart:    out = "self-start"; break;
+            case AlignItems::SelfEnd:      out = "self-end"; break;
+            case AlignItems::Center:       out = "center"; break;
+            case AlignItems::Baseline:     out = "baseline"; break;
+            case AlignItems::LastBaseline: out = "last baseline"; break;
+            case AlignItems::Auto:         out = prop.ends_with("-self") ? "auto" : "normal"; break;
             }
+            if (is_safe_align(v)) out = "safe " + out;
             return true;
         }
         if (prop == "text-align") {
@@ -3178,7 +3191,7 @@ void Browser::rebuild_scrollable_regions() {
         if (!element || lb.node->tag == "html" || lb.node->tag == "body") return;
         const auto add = [&](const Rect& box, const Rect& range, float x, float y) {
             const Rect r = on_page(box, around);
-            if ((range.w > 0.0f || range.h > 0.0f) && !r.empty()) regs->push_back({r, range.w > 0.0f, range.h > 0.0f, x - range.x, y, range.w, range.h});
+            if ((range.w > 0.0f || range.h > 0.0f) && !r.empty()) regs->push_back({r, range.w > 0.0f, range.h > 0.0f, x - range.x, y - range.y, range.w, range.h});
         };
         if (lb.node->tag == "iframe") {
             const auto it = _iframes.find(lb.node->id);
@@ -3237,7 +3250,7 @@ bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
             if (const LayoutBox* lb = box_of(cur, x, y)) {
                 const Rect range = user_range(*lb);
                 const float left = range.w > 0.0f ? std::clamp(cur->scroll_left + dx, range.x, range.x + range.w) : cur->scroll_left;
-                const float top = range.h > 0.0f ? std::clamp(cur->scroll_top + dy, 0.0f, range.h) : cur->scroll_top;
+                const float top = range.h > 0.0f ? std::clamp(cur->scroll_top + dy, range.y, range.y + range.h) : cur->scroll_top;
                 if (std::fabs(top - cur->scroll_top) > least || std::fabs(left - cur->scroll_left) > least) {
                     stop_smooth_scroll(cur);
                     set_scroll_position(*cur, nullptr, left, top, _headless);
@@ -3356,9 +3369,10 @@ bool Browser::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
         out.height = box->scroll_h;
         return true;
     }
-    const Rect all = box->content_extent();
-    out.width = std::max(port.w, box->style.direction == Direction::Rtl ? port.x + port.w - all.x : all.x + all.w - port.x);
-    out.height = std::max(port.h, all.y + all.h - port.y);
+    Rect all = box->content_extent();
+    if (all.empty()) all = port;
+    out.width = std::max(port.w, box->scrolls_back_x() ? port.x + port.w - all.x : all.x + all.w - port.x);
+    out.height = std::max(port.h, box->scrolls_back_y() ? port.y + port.h - all.y : all.y + all.h - port.y);
     return true;
 }
 

@@ -977,7 +977,7 @@ struct LayoutCtx {
             if (b.has_abs_children || has_scroll_overflow(s) || has_pct_height_descendant(b) ||
                 s.display == Display::Grid || s.display == Display::InlineGrid) return false;
             if (flex && row && s.flex_wrap != FlexWrap::NoWrap) return false;
-            if (flex && !row && (s.flex_dir != FlexDir::Column || s.justify_content == JustifyContent::SpaceBetween ||
+            if (flex && !row && (s.flex_dir != FlexDir::Column || is_safe_align(s.justify_content) || s.justify_content == JustifyContent::SpaceBetween ||
                                  s.justify_content == JustifyContent::SpaceAround || s.justify_content == JustifyContent::SpaceEvenly)) return false;
         }
         for (auto& ch : b.children) {
@@ -988,9 +988,10 @@ struct LayoutCtx {
             if (!apply && !text && (cs.margin.top.is_auto() || cs.margin.bottom.is_auto() || (!row && cs.flex_grow > 0.0f))) return false;
             const AlignItems al = (!text && cs.align_self != AlignItems::Auto) ? cs.align_self : s.align_items;
             float dy = 0.0f;
-            if (!row) dy = s.justify_content == JustifyContent::Center ? dh * 0.5f : s.justify_content == JustifyContent::FlexEnd ? dh : 0.0f;
+            if (!row) dy = s.justify_content == JustifyContent::Center ? dh * 0.5f : s.justify_content == JustifyContent::FlexEnd || s.justify_content == JustifyContent::End ? dh : 0.0f;
+            else if (is_safe_align(al)) return false;
             else if (al == AlignItems::Center) dy = dh * 0.5f;
-            else if (al == AlignItems::FlexEnd) dy = dh;
+            else if (used_align(al, 0.0f) == AlignItems::FlexEnd) dy = dh;
             else if (al == AlignItems::Stretch && !text && cs.height.is_auto() &&
                      (!cs.max_height.is_auto() || !grow_box_h(*ch, dh, apply))) return false;
             if (apply && dy != 0.0f) offset_tree(*ch, 0.0f, dy);
@@ -1151,11 +1152,10 @@ struct LayoutCtx {
         return true;
     }
 
-    // CSS 2.1 §9.2.1.1: detect inline elements wrapping block/flex/grid/positioned/float children
-    // (common with HTML custom elements like <react-partial>, <a-menu>, <turbo-frame>, <shreddit-app>)
-    bool inline_has_block_descendant(const Node* node, int depth = 0, bool* hit_limit = nullptr) const {
+    // CSS 2.1 9.2.1.1: an inline element with a block in it, also as generated content
+    bool inline_has_block_descendant(const Node* node, bool* hit_limit = nullptr) const {
         if (!node || !node->is_element()) return false;
-        if (depth > 8) {
+        if (stack_low()) {
             if (hit_limit) *hit_limit = true;
             return false;
         }
@@ -1164,8 +1164,8 @@ struct LayoutCtx {
         bool result = false;
         bool local_limit = false;
         const auto& st = style_of(node);
-        if (st.display == Display::Inline) {
-            if (st.overflow != Overflow::Visible && !st.height.is_auto()) {
+        if (st.display == Display::Inline && !is_atomic_inline(node)) {
+            if (is_block_content(st.before_style) || is_block_content(st.after_style)) {
                 result = true;
             } else {
                 std::vector<const Node*> chs;
@@ -1180,7 +1180,7 @@ struct LayoutCtx {
                         break;
                     }
                     if (cst.display == Display::Contents || cst.display == Display::Inline) {
-                        if (inline_has_block_descendant(ch, depth + 1, &local_limit)) {
+                        if (inline_has_block_descendant(ch, &local_limit)) {
                             result = true;
                             break;
                         }
@@ -1246,11 +1246,16 @@ struct LayoutCtx {
         return ratio_only;
     }
 
+    struct DividedInline;
+
     // A child in an inline formatting context, or generated content of the node
     struct InlineNode {
+        enum class Edge : uint8_t { None, Open, Close };
         const Node* node;
         const ComputedStyle* pseudo;
-        InlineNode(const Node* n, const ComputedStyle* p = nullptr) : node(n), pseudo(p) {}
+        DividedInline* in; // the innermost one around; itself for its edges
+        Edge edge = Edge::None;
+        InlineNode(const Node* n, const ComputedStyle* p = nullptr, DividedInline* d = nullptr, Edge e = Edge::None) : node(n), pseudo(p), in(d), edge(e) {}
     };
 
     // A part of an inline formatting context, in document order
@@ -1268,7 +1273,34 @@ struct LayoutCtx {
         float opacity = 1.0f;
         bool wrap = true;     // Box: lines may break around it
         bool after = false;   // pseudo is ::after
+        bool boxes = false;   // Open: with a box on each line
+        bool lasting = false; // Open: whatever the style is
         std::shared_ptr<std::vector<PendingOof>> pending; // Open: absolute boxes that the element contains
+        DividedInline* divided = nullptr; // Open: blocks interrupt the element
+    };
+
+    // CSS 2.1 9.2.1.1: an inline element with blocks in it. Its lines are above, between and below them, in groups of their own
+    struct DividedInline {
+        InlinePiece open; // stands for the element in the groups that it goes on in
+        DividedInline* outer = nullptr;
+        float right = 0.0f, opacity = 1.0f; // the edge at its end; of the text inside
+        bool closed = false;
+        LayoutBox* part = nullptr;  // around the blocks since the last line
+        LayoutBox* last = nullptr;  // of its boxes
+        Rect from, to;              // padding boxes of the first and the last one
+
+        void note(LayoutBox& b) {
+            const Rect port = b.padding_box();
+            if (!last) from = port;
+            last = &b;
+            to = port;
+        }
+    };
+    // Those of a block
+    struct Divided {
+        std::vector<std::unique_ptr<DividedInline>> all; // until their absolute boxes are laid out
+        std::vector<DividedInline*> open;    // from the outermost one to the innermost one
+        std::vector<DividedInline*> carried; // those that were open before the batch
     };
 
     FontMetrics metrics_of(const ComputedStyle& st) const {
@@ -3089,11 +3121,7 @@ struct LayoutCtx {
         const bool is_row = (st.flex_dir == FlexDir::Row || st.flex_dir == FlexDir::RowReverse);
         const bool reversed = (st.flex_dir == FlexDir::RowReverse || st.flex_dir == FlexDir::ColumnReverse);
 
-        JustifyContent eff_jc = st.justify_content == JustifyContent::Stretch ? JustifyContent::FlexStart : st.justify_content;
-        if (reversed && !is_row) {
-            if (eff_jc == JustifyContent::FlexStart) eff_jc = JustifyContent::FlexEnd;
-            else if (eff_jc == JustifyContent::FlexEnd) eff_jc = JustifyContent::FlexStart;
-        }
+        const bool rtl = st.direction == Direction::Rtl;
 
         std::vector<const Node*> raw_children;
         collect_flow_children(box.node, raw_children);
@@ -3121,7 +3149,7 @@ struct LayoutCtx {
             return style_of(a).order < style_of(b).order;
         });
         if (reversed && !is_row) std::reverse(items.begin(), items.end());
-        const bool mirrored = is_row && reversed != (st.direction == Direction::Rtl); // rows are laid out from the left and mirrored
+        const bool mirrored = is_row && reversed != rtl; // rows are laid out from the left and mirrored
 
         // Column flex layout (CSS Flexbox L1 §9.2-9.7)
         if (!is_row) {
@@ -3313,24 +3341,17 @@ struct LayoutCtx {
                     if (ci.mar_t_auto) ++auto_margins;
                     if (ci.mar_b_auto) ++auto_margins;
                 }
-                float rem = (eff_main_h > 0.0f) ? std::max(0.0f, eff_main_h - used_h) : 0.0f;
-                float auto_m_share = (auto_margins > 0) ? (rem / static_cast<float>(auto_margins)) : 0.0f;
+                const float rem = (eff_main_h > 0.0f) ? eff_main_h - used_h : 0.0f;
+                const float auto_m_share = (auto_margins > 0) ? std::max(0.0f, rem) / static_cast<float>(auto_margins) : 0.0f;
 
-                float y = content_y;
-                float extra_gap = 0.0f;
-                if (auto_margins == 0 && rem > 0.0f) {
-                    if (eff_jc == JustifyContent::Center) y += rem * 0.5f;
-                    else if (eff_jc == JustifyContent::FlexEnd) y += rem;
-                    else if (eff_jc == JustifyContent::SpaceBetween && citems.size() > 1)
-                        extra_gap = rem / static_cast<float>(citems.size() - 1);
-                    else if (eff_jc == JustifyContent::SpaceAround && !citems.empty()) {
-                        extra_gap = rem / static_cast<float>(citems.size());
-                        y += extra_gap * 0.5f;
-                    } else if (eff_jc == JustifyContent::SpaceEvenly && !citems.empty()) {
-                        extra_gap = rem / static_cast<float>(citems.size() + 1);
-                        y += extra_gap;
-                    }
+                float before = 0.0f, extra_gap = 0.0f;
+                if (auto_margins == 0 || rem < 0.0f) { // without room automatic margins are 0
+                    JustifyContent how = used_content(st.justify_content, rem, citems.size(), reversed, false);
+                    if (reversed && how == JustifyContent::FlexStart) how = JustifyContent::FlexEnd; // placed from the top
+                    else if (reversed && how == JustifyContent::FlexEnd) how = JustifyContent::FlexStart;
+                    share_free_space(how, rem, citems.size(), before, extra_gap);
                 }
+                float y = content_y + before;
 
                 for (size_t i = 0; i < citems.size(); ++i) {
                     auto& ci = citems[i];
@@ -3344,10 +3365,13 @@ struct LayoutCtx {
                         if (ci.mar_l_auto && ci.mar_r_auto) ix = line_x + free_x * 0.5f;
                         else if (ci.mar_l_auto) ix = line_x + free_x;
                         else ix = line_x + ci.mar_l;
-                    } else if (ci.align == AlignItems::Center) {
-                        ix = line_x + (line_w - item_w) * 0.5f + ci.mar_l;
-                    } else if (ci.align == AlignItems::FlexEnd) {
-                        ix = line_x + (line_w - item_w) + ci.mar_l;
+                    } else {
+                        // `start` is at the left here, or at the right from right to left
+                        const float free_x = line_w - item_w;
+                        AlignItems al = used_align(ci.align, free_x, st.flex_wrap == FlexWrap::WrapReverse);
+                        if (al == AlignItems::Stretch && st.flex_wrap == FlexWrap::WrapReverse && !ci.node->is_text() && !ci.laid->style.width.is_auto()) al = AlignItems::FlexEnd;
+                        const float off = al == AlignItems::Center ? free_x * 0.5f : al == AlignItems::FlexEnd ? free_x : 0.0f;
+                        ix = line_x + (rtl ? free_x - off : off) + ci.mar_l;
                     }
                     float iy = y + mt;
                     place_at(*ci.laid, ix, iy);
@@ -3386,7 +3410,7 @@ struct LayoutCtx {
             if (st.align_content == JustifyContent::Stretch) {
                 for (Line& l : lines) l.w += std::max(0.0f, space) / static_cast<float>(lines.size());
             } else {
-                share_free_space(st.align_content, space, lines.size(), before, between);
+                share_free_space(used_content(st.align_content, space, lines.size(), st.flex_wrap == FlexWrap::WrapReverse, rtl), space, lines.size(), before, between);
             }
             float x = before;
             for (Line& l : lines) {
@@ -3400,7 +3424,7 @@ struct LayoutCtx {
                         ci.pending_fixed.clear();
                     }
                 }
-                const float at = st.flex_wrap == FlexWrap::WrapReverse ? content_w - x - l.w : x;
+                const float at = (st.flex_wrap == FlexWrap::WrapReverse) != rtl ? content_w - x - l.w : x;
                 box.content_box.h = std::max(box.content_box.h, lay_line(l.items, l.solve, main_h, content_x + at, l.w));
                 x += l.w + st.col_gap + between;
             }
@@ -3596,7 +3620,7 @@ struct LayoutCtx {
             if (st.align_content == JustifyContent::Stretch) {
                 for (LineSize& l : sizes) l.h += std::max(0.0f, space) / static_cast<float>(lines.size());
             } else {
-                share_free_space(st.align_content, space, lines.size(), first, between);
+                share_free_space(used_content(st.align_content, space, lines.size(), back, rtl), space, lines.size(), first, between);
             }
             float y = first;
             for (LineSize& l : sizes) {
@@ -3617,24 +3641,13 @@ struct LayoutCtx {
                 if (fi.mar_l_auto) ++auto_margins;
                 if (fi.mar_r_auto) ++auto_margins;
             }
-            float rem = std::max(0.0f, content_w - used_w);
-            float auto_m_share = (auto_margins > 0) ? (rem / static_cast<float>(auto_margins)) : 0.0f;
+            const float rem = content_w - used_w;
+            const float auto_m_share = (auto_margins > 0) ? std::max(0.0f, rem) / static_cast<float>(auto_margins) : 0.0f;
 
-            float x = content_x;
-            float extra_gap = 0.0f;
-            if (auto_margins == 0) {
-                if (eff_jc == JustifyContent::Center) x += rem * 0.5f;
-                else if (eff_jc == JustifyContent::FlexEnd) x += rem;
-                else if (eff_jc == JustifyContent::SpaceBetween && line.size() > 1)
-                    extra_gap = rem / static_cast<float>(line.size() - 1);
-                else if (eff_jc == JustifyContent::SpaceAround && !line.empty()) {
-                    extra_gap = rem / static_cast<float>(line.size());
-                    x += extra_gap * 0.5f;
-                } else if (eff_jc == JustifyContent::SpaceEvenly && !line.empty()) {
-                    extra_gap = rem / static_cast<float>(line.size() + 1);
-                    x += extra_gap;
-                }
-            }
+            float before = 0.0f, extra_gap = 0.0f;
+            if (auto_margins == 0 || rem < 0.0f) // without room automatic margins are 0
+                share_free_space(used_content(st.justify_content, rem, line.size(), reversed, rtl, true), rem, line.size(), before, extra_gap);
+            float x = content_x + before;
 
             for (size_t i = 0; i < line.size(); ++i) {
                 auto& fi = line[i];
@@ -3646,8 +3659,8 @@ struct LayoutCtx {
                 bool mb_auto = !fi.node->is_text() && fi.laid->style.margin.bottom.is_auto();
                 AlignItems al = (!fi.node->is_text() && fi.laid->style.align_self != AlignItems::Auto)
                     ? fi.laid->style.align_self : st.align_items;
-                if (back && al == AlignItems::FlexEnd) al = AlignItems::FlexStart;
-                else if (back && (al == AlignItems::FlexStart || (al == AlignItems::Stretch && !fi.node->is_text() && !fi.laid->style.height.is_auto()))) al = AlignItems::FlexEnd;
+                if (back && al == AlignItems::Stretch && !fi.node->is_text() && !fi.laid->style.height.is_auto()) al = AlignItems::FlexStart;
+                al = used_align(al, line_cross_h - item_h, back);
                 float iy = cur_y + fi.laid->mar_t;
                 if (mt_auto || mb_auto) {
                     float free_y = std::max(0.0f, line_cross_h - item_h);
@@ -3755,6 +3768,30 @@ struct LayoutCtx {
         }
         top_margins_of.emplace(n, m);
         return m;
+    }
+
+    // CSS Align 4.4, 5.3: what a value means for this space. FlexStart is where the items or lines begin; `turned`: that is the end.
+    // `across`: left and right are on this axis
+    static JustifyContent used_content(JustifyContent val, float space, size_t n, bool turned, bool rtl, bool across = false) {
+        JustifyContent how = plain_align(val);
+        if (how == JustifyContent::Left || how == JustifyContent::Right)
+            how = across && (how == JustifyContent::Right) != rtl ? JustifyContent::End : JustifyContent::Start;
+        if (space < 0.0f && (is_safe_align(val) || how == JustifyContent::SpaceAround || how == JustifyContent::SpaceEvenly)) how = JustifyContent::Start;
+        if (how == JustifyContent::Stretch || (how == JustifyContent::SpaceBetween && (space < 0.0f || n < 2))) return JustifyContent::FlexStart;
+        if (how == JustifyContent::Start || how == JustifyContent::End)
+            return (how == JustifyContent::End) != turned ? JustifyContent::FlexEnd : JustifyContent::FlexStart;
+        return how;
+    }
+
+    // The same for an item: FlexStart is the start of the line here, whichever side the items begin at
+    static AlignItems used_align(AlignItems val, float space, bool turned = false) {
+        const AlignItems al = plain_align(val);
+        if (is_safe_align(val) && space < 0.0f) return AlignItems::FlexStart;
+        if (al == AlignItems::Start || al == AlignItems::SelfStart) return AlignItems::FlexStart;
+        if (al == AlignItems::End || al == AlignItems::SelfEnd || al == AlignItems::LastBaseline) return AlignItems::FlexEnd;
+        if (turned && al == AlignItems::FlexStart) return AlignItems::FlexEnd;
+        if (turned && al == AlignItems::FlexEnd) return AlignItems::FlexStart;
+        return al;
     }
 
     // CSS Align 5.3: the space before the first and between all of `n` lines or tracks
@@ -4228,7 +4265,7 @@ struct LayoutCtx {
             float free_w = content_w - eff_col_gap * static_cast<float>(ncols - 1);
             for (float w : col_w) free_w -= w;
             float before = 0.0f;
-            share_free_space(st.justify_content, free_w, ncols, before, extra_cgap);
+            share_free_space(used_content(st.justify_content, free_w, ncols, false, false, true), free_w, ncols, before, extra_cgap);
             col_x[0] += before;
         }
         for (size_t c = 1; c < ncols; ++c) col_x[c] = col_x[c - 1] + col_w[c - 1] + eff_col_gap + extra_cgap;
@@ -4399,7 +4436,8 @@ struct LayoutCtx {
         float extra_rgap = 0.0f;
         if (!sg_rows) {
             float before = 0.0f;
-            share_free_space(st.align_content, (content_h >= 0.0f ? content_h : std::max(min_content_h, total_rows_h)) - total_rows_h, nrows, before, extra_rgap);
+            const float free_h = (content_h >= 0.0f ? content_h : std::max(min_content_h, total_rows_h)) - total_rows_h;
+            share_free_space(used_content(st.align_content, free_h, nrows, false, false), free_h, nrows, before, extra_rgap);
             row_start_y += before;
         }
         std::vector<float> row_y(nrows, row_start_y);
@@ -4493,6 +4531,7 @@ struct LayoutCtx {
             AlignItems jal = (own.justify_self != AlignItems::Auto) ? own.justify_self : st.justify_items;
             float ix = col_x[pl.col] + ch.mar_l;
             float iw = ch.border_box.w + ch.mar_l + ch.mar_r;
+            jal = used_align(jal, cell_w - iw);
             if (own.margin.left.is_auto() && own.margin.right.is_auto() && iw < cell_w) {
                 ix = col_x[pl.col] + (cell_w - iw) * 0.5f;
             } else if (own.margin.left.is_auto() && iw < cell_w) {
@@ -4507,7 +4546,7 @@ struct LayoutCtx {
 
             float iy = row_y[pl.row] + ch.mar_t + pl.shim;
             float ih = ch.border_box.h + ch.mar_t + ch.mar_b;
-            AlignItems al = (own.align_self != AlignItems::Auto) ? own.align_self : st.align_items;
+            const AlignItems al = used_align((own.align_self != AlignItems::Auto) ? own.align_self : st.align_items, cell_h - ih);
             if (own.margin.top.is_auto() && own.margin.bottom.is_auto() && ih < cell_h) {
                 iy = row_y[pl.row] + (cell_h - ih) * 0.5f;
             } else if (own.margin.top.is_auto() && ih < cell_h) {
@@ -5508,21 +5547,20 @@ struct LayoutCtx {
                 const float main_size = is_row ? ow : oh;
                 const float cross_size = is_row ? oh : ow;
 
-                JustifyContent jc = pbox.style.justify_content == JustifyContent::Stretch ? JustifyContent::FlexStart : pbox.style.justify_content;
-                if (reversed) {
-                    if (jc == JustifyContent::FlexStart || jc == JustifyContent::SpaceBetween) jc = JustifyContent::FlexEnd;
-                    else if (jc == JustifyContent::FlexEnd) jc = JustifyContent::FlexStart;
-                }
+                const bool prtl = pbox.style.direction == Direction::Rtl;
+                // Here `safe` changes nothing, and spaces around one item center it
+                const JustifyContent jc = used_content(plain_align(pbox.style.justify_content), 0.0f, 1, reversed, prtl, is_row);
+                const float main_free = main_avail - main_size, cross_free = cross_avail - cross_size;
                 float main_off = 0.0f;
-                if (jc == JustifyContent::Center || jc == JustifyContent::SpaceAround || jc == JustifyContent::SpaceEvenly)
-                    main_off = (main_avail - main_size) * 0.5f;
-                else if (jc == JustifyContent::FlexEnd)
-                    main_off = main_avail - main_size;
+                if (jc == JustifyContent::Center || jc == JustifyContent::SpaceAround || jc == JustifyContent::SpaceEvenly) main_off = main_free * 0.5f;
+                else if (jc == JustifyContent::FlexEnd) main_off = main_free;
+                if (reversed != (is_row && prtl)) main_off = main_free - main_off;
 
-                AlignItems al = (ost.align_self != AlignItems::Auto) ? ost.align_self : pbox.style.align_items;
+                const AlignItems al = used_align(plain_align((ost.align_self != AlignItems::Auto) ? ost.align_self : pbox.style.align_items), 0.0f, pbox.style.flex_wrap == FlexWrap::WrapReverse);
                 float cross_off = 0.0f;
-                if (al == AlignItems::Center) cross_off = (cross_avail - cross_size) * 0.5f;
-                else if (al == AlignItems::FlexEnd) cross_off = cross_avail - cross_size;
+                if (al == AlignItems::Center) cross_off = cross_free * 0.5f;
+                else if (al == AlignItems::FlexEnd) cross_off = cross_free;
+                if (!is_row && prtl) cross_off = cross_free - cross_off;
 
                 if (auto_x) nx = pbox.content_box.x + (is_row ? main_off : cross_off) + ob->mar_l;
                 if (auto_y) ny = pbox.content_box.y + (is_row ? cross_off : main_off) + ob->mar_t;
@@ -5531,7 +5569,7 @@ struct LayoutCtx {
             // CSS Grid 9: in a grid box as if it were the only item
             if (pbox.style.display == Display::Grid || pbox.style.display == Display::InlineGrid) {
                 auto shift = [](AlignItems self, AlignItems items, float space) {
-                    const AlignItems al = self != AlignItems::Auto ? self : items;
+                    const AlignItems al = used_align(plain_align(self != AlignItems::Auto ? self : items), 0.0f);
                     return al == AlignItems::Center ? space * 0.5f : al == AlignItems::FlexEnd ? space : 0.0f;
                 };
                 Rect area = pbox.content_box;
@@ -6473,7 +6511,7 @@ struct LayoutCtx {
             const Rect view = scroller ? scroller->content_box : Rect{0.0f, 0.0f, vw, vh};
             Rect area = block->content_box;
             if (block == scroller) {
-                area = {view.x - scroller->scroll_left + scroller->scroll_range().x, view.y - scroller->scroll_top, scroller->scroll_w - scroller->pad_l - scroller->pad_r,
+                area = {view.x - scroller->scroll_left + scroller->scroll_range().x, view.y - scroller->scroll_top + scroller->scroll_range().y, scroller->scroll_w - scroller->pad_l - scroller->pad_r,
                         scroller->scroll_h - scroller->pad_t - scroller->pad_b};
             }
             auto axis = [&](const Length& near, const Length& far, float pos, float size, float from, float to, float extent) {
@@ -7077,8 +7115,22 @@ Rect LayoutBox::scroll_range() const {
     const auto over = [](Overflow o, float inner, float outer) {
         return o == Overflow::Visible || o == Overflow::Clip ? 0.0f : std::max(0.0f, std::round(inner) - std::round(outer));
     };
-    const float w = over(style.overflow_x, scroll_w, port.w);
-    return {style.direction == Direction::Rtl ? -w : 0.0f, 0.0f, w, over(style.overflow_y, scroll_h, port.h)};
+    const float w = over(style.overflow_x, scroll_w, port.w), h = over(style.overflow_y, scroll_h, port.h);
+    return {scrolls_back_x() ? -w : 0.0f, scrolls_back_y() ? -h : 0.0f, w, h};
+}
+
+// The content begins at the right from right to left, and where the items or lines of a flex box are turned round
+bool LayoutBox::scrolls_back_x() const {
+    const bool flex = style.display == Display::Flex || style.display == Display::InlineFlex;
+    const bool row = style.flex_dir == FlexDir::Row || style.flex_dir == FlexDir::RowReverse;
+    const bool turned = flex && (row ? style.flex_dir == FlexDir::RowReverse : style.flex_wrap == FlexWrap::WrapReverse);
+    return turned != (style.direction == Direction::Rtl);
+}
+
+bool LayoutBox::scrolls_back_y() const {
+    const bool flex = style.display == Display::Flex || style.display == Display::InlineFlex;
+    const bool row = style.flex_dir == FlexDir::Row || style.flex_dir == FlexDir::RowReverse;
+    return flex && (row ? style.flex_wrap == FlexWrap::WrapReverse : style.flex_dir == FlexDir::ColumnReverse);
 }
 
 bool LayoutBox::screen_rect(const Node* target, Rect& out, std::vector<Rect>* lines) const {

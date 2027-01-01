@@ -1416,18 +1416,99 @@ bool validate_property_syntax(std::string_view syntax, std::string_view val, Col
 
 enum class CssWideKw : uint8_t { Unset, Initial, Inherit };
 
-// Applies CSS-wide keywords (`inherit`, `initial`, `unset`) to any property per CSS Cascade L4 §7.3.
-// CSS Align 4: one value of align-items, justify-self and so on; `other` for auto and normal
-AlignItems parse_alignment(std::string_view val, AlignItems other) {
+// CSS Align 4: one value of align-items, justify-self and so on; `other` for auto and normal. False: not a value
+bool parse_alignment(std::string_view val, AlignItems other, bool inline_axis, AlignItems& out) {
+    auto toks = split_css_tokens(val);
+    if (toks.empty() || toks.size() > 2) return false;
+    const auto is = [&](size_t i, const char* word) { return ascii_ieq(toks[i], word); };
+    const size_t n = toks.size() - 1;
+    if (is(n, "baseline")) {
+        if (n && !is(0, "first") && !is(0, "last")) return false;
+        out = is(0, "last") ? AlignItems::LastBaseline : AlignItems::Baseline;
+        return true;
+    }
+    const bool safe = n && is(0, "safe");
+    if (n && !safe && !is(0, "unsafe") && !(is(0, "legacy") && inline_axis)) return false;
+    if (is(n, "center")) out = AlignItems::Center;
+    else if (is(n, "flex-start")) out = AlignItems::FlexStart;
+    else if (is(n, "flex-end")) out = AlignItems::FlexEnd;
+    else if (is(n, "start") || (inline_axis && is(n, "left"))) out = AlignItems::Start;
+    else if (is(n, "end") || (inline_axis && is(n, "right"))) out = AlignItems::End;
+    else if (is(n, "self-start")) out = AlignItems::SelfStart;
+    else if (is(n, "self-end")) out = AlignItems::SelfEnd;
+    else if (n) return false;
+    else if (is(n, "stretch")) out = AlignItems::Stretch;
+    else if (is(n, "normal") || is(n, other == AlignItems::Auto ? "auto" : inline_axis ? "legacy" : "normal")) out = other;
+    else return false;
+    if (safe) out = safe_align(out);
+    return true;
+}
+
+// The same of justify-content and align-content
+bool parse_distribution(std::string_view val, bool inline_axis, JustifyContent& out) {
+    auto toks = split_css_tokens(val);
+    if (toks.empty() || toks.size() > 2) return false;
+    const auto is = [&](size_t i, const char* word) { return ascii_ieq(toks[i], word); };
+    const size_t n = toks.size() - 1;
+    const bool safe = n && is(0, "safe");
+    if (n && !safe && !is(0, "unsafe")) return false;
+    if (is(n, "center")) out = JustifyContent::Center;
+    else if (is(n, "flex-start")) out = JustifyContent::FlexStart;
+    else if (is(n, "flex-end")) out = JustifyContent::FlexEnd;
+    else if (is(n, "start")) out = JustifyContent::Start;
+    else if (is(n, "end")) out = JustifyContent::End;
+    else if (inline_axis && is(n, "left")) out = JustifyContent::Left;
+    else if (inline_axis && is(n, "right")) out = JustifyContent::Right;
+    else if (n) return false;
+    else if (is(n, "space-between")) out = JustifyContent::SpaceBetween;
+    else if (is(n, "space-around")) out = JustifyContent::SpaceAround;
+    else if (is(n, "space-evenly")) out = JustifyContent::SpaceEvenly;
+    else if (is(n, "normal") || is(n, "stretch")) out = JustifyContent::Stretch;
+    else return false;
+    if (safe) out = safe_align(out);
+    return true;
+}
+
+// The two halves of place-items and its like: align-* takes the first, justify-* the second. One value is for both
+std::pair<std::string_view, std::string_view> split_placement(std::string_view val) {
+    val = trim_view(val);
     const auto toks = split_css_tokens(val);
-    if (toks.empty()) return other;
-    const std::string_view t = toks[toks.size() - 1];
-    if (ascii_ieq(t, "stretch")) return AlignItems::Stretch;
-    if (ascii_ieq(t, "center")) return AlignItems::Center;
-    if (ascii_ieq(t, "flex-start") || ascii_ieq(t, "start") || ascii_ieq(t, "self-start") || ascii_ieq(t, "left")) return AlignItems::FlexStart;
-    if (ascii_ieq(t, "flex-end") || ascii_ieq(t, "end") || ascii_ieq(t, "self-end") || ascii_ieq(t, "right")) return AlignItems::FlexEnd;
-    if (ascii_ieq(t, "baseline")) return ascii_ieq(toks[0], "last") ? AlignItems::FlexEnd : AlignItems::Baseline;
-    return other;
+    if (toks.empty()) return {val, val};
+    const std::string_view f = toks[0];
+    const bool two = ascii_ieq(f, "first") || ascii_ieq(f, "last") || ascii_ieq(f, "safe") || ascii_ieq(f, "unsafe") || ascii_ieq(f, "legacy");
+    const size_t n = two && toks.size() > 1 ? 2 : 1;
+    if (toks.size() <= n) return {val, val};
+    const size_t at = static_cast<size_t>(toks[n].data() - val.data());
+    return {trim_view(val.substr(0, at)), val.substr(at)};
+}
+
+// False when the value is not one of the property; the style is as before then
+bool apply_alignment(PropId pid, std::string_view val, ComputedStyle& st) {
+    const auto [a, j] = split_placement(val);
+    switch (pid) {
+    case PropId::JustifyContent: return parse_distribution(val, true, st.justify_content);
+    case PropId::AlignContent: return parse_distribution(val, false, st.align_content);
+    case PropId::AlignItems: return parse_alignment(val, AlignItems::Stretch, false, st.align_items);
+    case PropId::JustifyItems: return parse_alignment(val, AlignItems::Stretch, true, st.justify_items);
+    case PropId::AlignSelf: return parse_alignment(val, AlignItems::Auto, false, st.align_self);
+    case PropId::JustifySelf: return parse_alignment(val, AlignItems::Auto, true, st.justify_self);
+    case PropId::PlaceContent: {
+        JustifyContent ac = st.align_content, jc = st.justify_content;
+        if (!parse_distribution(a, false, ac) || !parse_distribution(j, true, jc)) return false;
+        st.align_content = ac;
+        st.justify_content = jc;
+        return true;
+    }
+    default: {
+        const bool self = pid == PropId::PlaceSelf;
+        const AlignItems other = self ? AlignItems::Auto : AlignItems::Stretch;
+        AlignItems al = other, ju = other;
+        if (!parse_alignment(a, other, false, al) || !parse_alignment(j, other, true, ju)) return false;
+        (self ? st.align_self : st.align_items) = al;
+        (self ? st.justify_self : st.justify_items) = ju;
+        return true;
+    }
+    }
 }
 
 // CSS Logical 1: the property that a logical one means with this direction, or the two of a pair
@@ -1479,6 +1560,7 @@ PhysicalProp physical_prop(PropId id, const ComputedStyle& st) {
     }
 }
 
+// Applies CSS-wide keywords (`inherit`, `initial`, `unset`) to any property per CSS Cascade L4 §7.3.
 void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, PropId pid, CssWideKw kw) {
     const PhysicalProp physical = physical_prop(pid, st);
     if (physical.second != PropId::Unknown) apply_css_wide_keyword(st, parent, physical.second, kw);
@@ -4044,52 +4126,13 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::JustifyContent:
     case PropId::AlignContent:
-    case PropId::PlaceContent: {
-        auto parse_jc = [](std::string_view t) {
-            if (ascii_ieq(t, "center")) return JustifyContent::Center;
-            if (ascii_ieq(t, "flex-end") || ascii_ieq(t, "end") || ascii_ieq(t, "right")) return JustifyContent::FlexEnd;
-            if (ascii_ieq(t, "space-between")) return JustifyContent::SpaceBetween;
-            if (ascii_ieq(t, "space-around")) return JustifyContent::SpaceAround;
-            if (ascii_ieq(t, "space-evenly")) return JustifyContent::SpaceEvenly;
-            return ascii_ieq(t, "normal") || ascii_ieq(t, "stretch") ? JustifyContent::Stretch : JustifyContent::FlexStart;
-        };
-        if (pid == PropId::JustifyContent) st.justify_content = parse_jc(val);
-        else if (pid == PropId::AlignContent) st.align_content = parse_jc(val);
-        else {
-            auto toks = split_css_tokens(val);
-            if (!toks.empty()) {
-                st.align_content = parse_jc(toks[0]);
-                st.justify_content = parse_jc(toks[toks.size() - 1]);
-            }
-        }
-        break;
-    }
-    case PropId::AlignItems: st.align_items = parse_alignment(val, AlignItems::Stretch); break;
-    case PropId::JustifyItems: st.justify_items = parse_alignment(val, AlignItems::Stretch); break;
-    case PropId::PlaceItems: {
-        const auto toks = split_css_tokens(val);
-        if (toks.empty()) break;
-        // "first baseline", "safe center": the first word belongs to the second
-        const bool one = toks.size() < 2 || ascii_ieq(toks[0], "first") || ascii_ieq(toks[0], "last") || ascii_ieq(toks[0], "safe") || ascii_ieq(toks[0], "unsafe");
-        st.align_items = parse_alignment(one ? val : toks[0], AlignItems::Stretch);
-        st.justify_items = one ? st.align_items : parse_alignment(toks[toks.size() - 1], AlignItems::Stretch);
-        break;
-    }
+    case PropId::PlaceContent:
+    case PropId::AlignItems:
+    case PropId::JustifyItems:
     case PropId::AlignSelf:
     case PropId::JustifySelf:
-    case PropId::PlaceSelf: {
-        auto parse_as = [](std::string_view t) { return parse_alignment(t, AlignItems::Auto); };
-        if (pid == PropId::AlignSelf) st.align_self = parse_as(val);
-        else if (pid == PropId::JustifySelf) st.justify_self = parse_as(val);
-        else {
-            auto toks = split_css_tokens(val);
-            if (!toks.empty()) {
-                st.align_self = parse_as(toks[0]);
-                st.justify_self = (toks.size() >= 2) ? parse_as(toks[1]) : st.align_self;
-            }
-        }
-        break;
-    }
+    case PropId::PlaceItems:
+    case PropId::PlaceSelf: apply_alignment(pid, val, st); break;
     case PropId::Order:
         parse_int(val, st.order);
         break;
@@ -6946,6 +6989,18 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     case PropId::Right:
     case PropId::Bottom:
     case PropId::Left: return size();
+    case PropId::JustifyContent:
+    case PropId::AlignContent:
+    case PropId::PlaceContent:
+    case PropId::AlignItems:
+    case PropId::JustifyItems:
+    case PropId::AlignSelf:
+    case PropId::JustifySelf:
+    case PropId::PlaceItems:
+    case PropId::PlaceSelf: {
+        ComputedStyle st;
+        return apply_alignment(pid, val, st);
+    }
     default: return known_keyword(pid, val);
     }
 }

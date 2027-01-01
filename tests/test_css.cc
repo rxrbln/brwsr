@@ -3604,6 +3604,146 @@ for(const v of ['white-space-collapse:preserve','white-space-collapse:preserve;t
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
+// CSS Align 4.4, 5.3, CSS Flexbox 8, 9: places and scroll ranges of the reference engine
+void test_alignment_without_room() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}.f{display:flex;height:50px;width:100px;margin:40px 60px;overflow:auto;scrollbar-width:none}i{height:40px;width:75px;flex:none}</style>
+<div class="f" style="justify-content:flex-end"><i></i><i></i></div>
+<div class="f" style="justify-content:center"><i></i><i></i></div>
+<div class="f" style="justify-content:space-around"><i></i><i></i></div>
+<div class="f" style="justify-content:space-between"><i></i><i></i></div>
+<div class="f" style="justify-content:safe center"><i></i><i></i></div>
+<div class="f" style="justify-content:right"><i></i><i></i></div>
+<div class="f" style="gap:10px;justify-content:flex-end"><i></i><i></i></div>
+<div class="f" style="padding:10px;justify-content:center"><i></i><i></i></div>
+<div class="f" style="flex-direction:row-reverse;"><i></i><i></i></div>
+<div class="f" style="flex-direction:row-reverse;justify-content:start"><i></i><i></i></div>
+<div class="f" style="flex-direction:row-reverse;justify-content:end"><i></i><i></i></div>
+<div class="f" style="flex-direction:row-reverse;justify-content:center"><i></i><i></i></div>
+<div class="f" style="flex-direction:column;justify-content:flex-end"><i></i><i></i></div>
+<div class="f" style="flex-direction:column;justify-content:center"><i></i><i></i></div>
+<div class="f" style="flex-direction:column;justify-content:safe end"><i></i><i></i></div>
+<div class="f" style="flex-direction:column;height:auto;max-height:50px;justify-content:flex-end"><i></i><i></i></div>
+<div class="f" style="flex-direction:column-reverse;"><i></i><i></i></div>
+<div class="f" style="flex-direction:column-reverse;justify-content:flex-end"><i></i><i></i></div>
+<div class="f" style="flex-direction:column-reverse;justify-content:center"><i></i><i></i></div>
+<div class="f" style="flex-direction:column-reverse;justify-content:space-around"><i></i><i></i></div>
+<div class="f" style="flex-wrap:wrap;align-content:flex-end"><i></i><i></i></div>
+<div class="f" style="flex-wrap:wrap;align-content:space-around"><i></i><i></i></div>
+<div class="f" style="flex-wrap:wrap-reverse;"><i></i><i></i></div>
+<div class="f" style="flex-wrap:wrap-reverse;align-content:start"><i></i><i></i></div>
+<div class="f" style="flex-wrap:wrap-reverse;align-content:end"><i></i><i></i></div>
+<div class="f" style="flex-wrap:wrap-reverse;align-content:center"><i></i><i></i></div>
+<div class="f" style="direction:rtl;justify-content:center"><i></i><i></i></div>
+<div class="f" style="direction:rtl;justify-content:flex-end"><i></i><i></i></div>
+<div class="f" style="direction:rtl;flex-direction:row-reverse;"><i></i><i></i></div>
+<div class="f" style="flex-direction:row-reverse;justify-content:left"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="flex-direction:row-reverse;justify-content:end"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="flex-direction:column-reverse;justify-content:space-between"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="flex-direction:column-reverse;justify-content:start"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="direction:rtl;justify-content:left"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="flex-wrap:wrap-reverse;align-items:start"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="flex-wrap:wrap-reverse;align-items:end"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="flex-direction:column;direction:rtl;align-items:start"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="flex-direction:column;direction:rtl;align-items:flex-end"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="align-items:right"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="align-items:last baseline"><i style="width:30px;height:20px"></i></div>
+<div class="f" style="align-items:flex-end"><i style="width:150px;height:80px"></i></div>
+<div class="f" style="align-items:safe flex-end"><i style="width:150px;height:80px"></i></div>
+<div class="f" style="flex-direction:column;align-items:safe center"><i style="width:150px;height:80px"></i></div>
+<div class="f" style="justify-content:flex-end"><i style="width:150px;height:80px;margin:auto"></i></div>
+<div class="f" style=""><i style="width:150px;height:80px;margin:auto"></i></div>
+<div class="f" style="display:grid;grid-template:80px/150px;justify-content:unsafe center;align-content:unsafe flex-end"><i style="width:150px;height:80px"></i></div>
+<div class="f" style="display:grid;grid-template:80px/150px;justify-content:safe center"><i style="width:150px;height:80px"></i></div>
+<div class="f" style="display:grid;grid-template:50px/100px;place-items:safe center"><i style="width:150px;height:80px"></i></div>
+<div class="f" style="display:grid;grid-template:50px/100px;place-items:end center"><i style="width:150px;height:80px"></i></div>
+<div class="f" style="display:grid;grid-template:50px/100px;place-items:safe end unsafe end"><i style="width:150px;height:80px"></i></div>)_", Url::parse("https://align.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.f')].map(p=>{const q=p.getBoundingClientRect(),a=[...p.children].map(e=>{const r=e.getBoundingClientRect();return (r.x-q.x)+','+(r.y-q.y)}).join(' ')+' | '+p.scrollWidth+'x'+p.scrollHeight;p.scrollTo(-999,-999);const l=p.scrollLeft+','+p.scrollTop;p.scrollTo(999,999);return a+' | '+l+' '+p.scrollLeft+','+p.scrollTop}).join('\n'))_", &r, &e);
+    const char* const want = R"_(-50,0 25,0 | 100x50 | 0,0 0,0
+-25,0 50,0 | 125x50 | 0,0 25,0
+0,0 75,0 | 150x50 | 0,0 50,0
+0,0 75,0 | 150x50 | 0,0 50,0
+0,0 75,0 | 150x50 | 0,0 50,0
+-50,0 25,0 | 100x50 | 0,0 0,0
+-60,0 25,0 | 100x50 | 0,0 0,0
+-15,10 60,10 | 145x70 | 0,0 25,0
+25,0 -50,0 | 150x50 | -50,0 0,0
+75,0 0,0 | 100x50 | 0,0 0,0
+25,0 -50,0 | 150x50 | -50,0 0,0
+50,0 -25,0 | 125x50 | -25,0 0,0
+0,-30 0,10 | 100x50 | 0,0 0,0
+0,-15 0,25 | 100x65 | 0,0 0,15
+0,0 0,40 | 100x80 | 0,0 0,30
+0,-30 0,10 | 100x50 | 0,0 0,0
+0,10 0,-30 | 100x80 | 0,-30 0,0
+0,40 0,0 | 100x50 | 0,0 0,0
+0,25 0,-15 | 100x65 | 0,-15 0,0
+0,40 0,0 | 100x50 | 0,0 0,0
+0,-30 0,10 | 100x50 | 0,0 0,0
+0,0 0,40 | 100x80 | 0,0 0,30
+0,10 0,-30 | 100x80 | 0,-30 0,0
+0,40 0,0 | 100x50 | 0,0 0,0
+0,10 0,-30 | 100x80 | 0,-30 0,0
+0,25 0,-15 | 100x65 | 0,-15 0,0
+50,0 -25,0 | 125x50 | -25,0 0,0
+75,0 0,0 | 100x50 | 0,0 0,0
+0,0 75,0 | 150x50 | 0,0 50,0
+0,0 | 100x50 | 0,0 0,0
+70,0 | 100x50 | 0,0 0,0
+0,30 | 100x50 | 0,0 0,0
+0,0 | 100x50 | 0,0 0,0
+0,0 | 100x50 | 0,0 0,0
+0,0 | 100x50 | 0,0 0,0
+0,30 | 100x50 | 0,0 0,0
+70,0 | 100x50 | 0,0 0,0
+0,0 | 100x50 | 0,0 0,0
+0,0 | 100x50 | 0,0 0,0
+0,30 | 100x50 | 0,0 0,0
+0,-30 | 150x50 | 0,0 50,0
+0,0 | 150x80 | 0,0 50,30
+0,0 | 150x80 | 0,0 50,30
+-50,0 | 100x80 | 0,0 0,30
+0,0 | 150x80 | 0,0 50,30
+-25,-30 | 125x50 | 0,0 25,0
+0,0 | 150x80 | 0,0 50,30
+0,0 | 150x80 | 0,0 50,30
+-25,-30 | 125x50 | 0,0 25,0
+-50,0 | 100x80 | 0,0 0,30)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
+// CSS Align 4: which values there are
+void test_alignment_values() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><div></div>)_", Url::parse("https://avals.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_((()=>{const d=document.querySelector('div'),o=[];for(const [p,v] of [['justify-content','safe center'],['justify-content','right'],['justify-content','first baseline'],['justify-content','center center'],['align-content','last baseline'],['align-content','left'],['align-items','left'],['align-items','unsafe end'],['align-items','first baseline'],['align-self','safe self-end'],['justify-items','left'],['justify-self','auto'],['place-items','last baseline safe end'],['place-items','safe center'],['place-content','center'],['place-content','start right'],['place-self','auto end'],['place-self','end bogus']]){d.style.cssText=p+':'+v;const c=getComputedStyle(d);o.push(p+':'+v+' '+(d.style.length>0)+' '+[c.alignContent,c.justifyContent,c.alignSelf].join())}return o.join('\n')})())_", &r, &e);
+    const char* const want = R"_(justify-content:safe center true normal,safe center,auto
+justify-content:right true normal,right,auto
+justify-content:first baseline false normal,normal,auto
+justify-content:center center false normal,normal,auto
+align-content:last baseline false normal,normal,auto
+align-content:left false normal,normal,auto
+align-items:left false normal,normal,auto
+align-items:unsafe end true normal,normal,auto
+align-items:first baseline true normal,normal,auto
+align-self:safe self-end true normal,normal,safe self-end
+justify-items:left true normal,normal,auto
+justify-self:auto true normal,normal,auto
+place-items:last baseline safe end true normal,normal,auto
+place-items:safe center true normal,normal,auto
+place-content:center true center,center,auto
+place-content:start right true start,right,auto
+place-self:auto end true normal,normal,auto
+place-self:end bogus false normal,normal,auto)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 // CSS Text 3 4.2, CSS 2.1 17.4.1: places of the reference engine
 void test_tabs_and_captions() {
     Browser b(1280, 744, true);
@@ -4235,6 +4375,8 @@ void run_css_tests() {
     test_justified_text();
     test_logical_properties();
     test_tabs_and_captions();
+    test_alignment_without_room();
+    test_alignment_values();
     test_display_and_white_space_parts();
     test_used_insets();
     test_extent_of_other_fonts();
