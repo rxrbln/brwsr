@@ -976,6 +976,66 @@ void build_rounded_rect(float x, float y, float rw, float rh, float rx, float ry
     polys.push_back(std::move(sp));
 }
 
+// preserveAspectRatio: [none | x(Min|Mid|Max)Y(Min|Mid|Max)] [meet | slice]. Where a content of cw x ch is put in `box`.
+Rect aspect_fit(std::string_view par, const Rect& box, float cw, float ch) {
+    const std::string fit = ascii_lower(trim_view(par));
+    auto has = [&](std::string_view word) { return std::string_view(fit).find(word) != std::string_view::npos; };
+    if (has("none")) return box;
+    const float k = has("slice") ? std::max(box.w / cw, box.h / ch) : std::min(box.w / cw, box.h / ch);
+    Rect at{box.x, box.y, cw * k, ch * k};
+    at.x += (box.w - at.w) * (has("xmin") ? 0.0f : has("xmax") ? 1.0f : 0.5f);
+    at.y += (box.h - at.h) * (has("ymin") ? 0.0f : has("ymax") ? 1.0f : 0.5f);
+    return at;
+}
+
+// Maps the viewBox of an element to a viewport of w x h at the origin.
+Mat2D viewbox_fit(const Node* n, float w, float h) {
+    float vx = 0, vy = 0, vw = 0, vh = 0;
+    if (!n->has_attr("viewbox") || !parse_viewbox(n->attr("viewbox"), vx, vy, vw, vh)) return {};
+    const Rect at = aspect_fit(n->attr("preserveaspectratio"), {0.0f, 0.0f, w, h}, vw, vh);
+    const float sx = at.w / vw, sy = at.h / vh;
+    return {sx, 0, 0, sy, at.x - vx * sx, at.y - vy * sy};
+}
+
+// A length in user units; percentages are of the nearest viewport (SVG 2, 8.9)
+float svg_length(const Node* n, std::string_view key, const SvgContext& ctx, float def = 0.0f) {
+    const std::string_view raw = trim_view(n->attr(key));
+    float v = def;
+    if (raw.empty() || !parse_float(raw, v)) return def;
+    if (raw.back() == '%') {
+        const bool down = key == "height" || key == "y" || key == "y1" || key == "y2" || key == "cy" || key == "ry" || key == "dy";
+        return v * 0.01f * (key == "r" ? std::hypot(ctx.vb_w, ctx.vb_h) * 0.70710678f : down ? ctx.vb_h : ctx.vb_w);
+    }
+    parse_svg_px_length(raw, v);
+    return v;
+}
+
+// The viewport of a nested <svg> or of a <symbol> that a <use> shows, for as long as its content is drawn
+struct SvgViewport {
+    SvgContext& ctx;
+    const float w = ctx.vb_w, h = ctx.vb_h;
+    explicit SvgViewport(SvgContext& c) : ctx(c) {}
+    ~SvgViewport() { ctx.vb_w = w; ctx.vb_h = h; }
+    SvgViewport(const SvgViewport&) = delete;
+    SvgViewport& operator=(const SvgViewport&) = delete;
+
+    // Without a size they are as large as the one around (SVG 2, 5.5 and 8.2)
+    Mat2D enter(const Node* frame, const Node* use) {
+        auto size = [&](std::string_view key) {
+            for (const Node* n : {use, frame})
+                if (n && n->has_attr(key)) if (const float v = svg_length(n, key, ctx, -1.0f); v >= 0.0f) return v;
+            return key == "width" ? w : h;
+        };
+        const float nw = size("width"), nh = size("height");
+        const Mat2D m = viewbox_fit(frame, nw, nh);
+        float x = 0, y = 0, vw = nw, vh = nh;
+        if (frame->has_attr("viewbox")) parse_viewbox(frame->attr("viewbox"), x, y, vw, vh);
+        ctx.vb_w = vw;
+        ctx.vb_h = vh;
+        return m;
+    }
+};
+
 void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
                            bool& bounded, bool& has_any,
                            float& min_x, float& min_y, float& max_x, float& max_y,
@@ -1023,12 +1083,9 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
         expand_pt(x + rw, y + rh);
         expand_pt(x, y + rh);
     };
-    auto attr_f = [&](std::string_view k, float def = 0.0f) {
-        float v = def;
-        if (n->has_attr(k)) parse_float(n->attr(k), v);
-        return v;
-    };
+    auto attr_f = [&](std::string_view k, float def = 0.0f) { return svg_length(n, k, ctx, def); };
 
+    SvgViewport viewport(ctx);
     if (n->tag == "text") {
         const std::string txt(trim_view(n->text_content()));
         if (exact_scale > 0.0f && ctx.fonts && !txt.empty()) {
@@ -1050,35 +1107,14 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
         if (const Node* ref = ctx.find_by_id(rid)) {
             float ux = attr_f("x"), uy = attr_f("y");
             Mat2D um = (ux != 0.0f || uy != 0.0f) ? m.mul(Mat2D{1, 0, 0, 1, ux, uy}) : m;
-            if ((ref->tag == "symbol" || ref->tag == "svg") && ref->has_attr("viewbox")) {
-                float vbx = 0, vby = 0, vbw = 0, vbh = 0;
-                if (parse_viewbox(ref->attr("viewbox"), vbx, vby, vbw, vbh)) {
-                    float uw = 0, uh = 0;
-                    if (!n->has_attr("width") || !parse_svg_px_length(n->attr("width"), uw)) uw = vbw;
-                    if (!n->has_attr("height") || !parse_svg_px_length(n->attr("height"), uh)) uh = vbh;
-                    float sx = uw / vbw, sy = uh / vbh;
-                    if (ascii_ieq(trim_view(ref->attr("preserveaspectratio")), "none")) {
-                        um = um.mul(Mat2D{sx, 0, 0, sy, -vbx * sx, -vby * sy});
-                    } else {
-                        float s = std::min(sx, sy);
-                        um = um.mul(Mat2D{s, 0, 0, s, (uw - vbw * s) * 0.5f - vbx * s, (uh - vbh * s) * 0.5f - vby * s});
-                    }
-                }
-            }
+            if (ref->tag == "symbol" || ref->tag == "svg") um = um.mul(viewport.enter(ref, n));
             estimate_svg_bbox_rec(ref, um, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, use_depth + 1, true, exact_scale);
         }
         return;
     } else if (n->tag == "svg" && n != ctx.svg_root && !is_ref_root) {
         float nx = attr_f("x"), ny = attr_f("y");
         if (nx != 0.0f || ny != 0.0f) m = m.mul(Mat2D{1, 0, 0, 1, nx, ny});
-        float vbx = 0, vby = 0, vbw = 0, vbh = 0;
-        if (n->has_attr("viewbox") && parse_viewbox(n->attr("viewbox"), vbx, vby, vbw, vbh)) {
-            float nw = 0, nh = 0;
-            if (!n->has_attr("width") || !parse_svg_px_length(n->attr("width"), nw)) nw = vbw;
-            if (!n->has_attr("height") || !parse_svg_px_length(n->attr("height"), nh)) nh = vbh;
-            float s = std::min(nw / vbw, nh / vbh);
-            m = m.mul(Mat2D{s, 0, 0, s, (nw - vbw * s) * 0.5f - vbx * s, (nh - vbh * s) * 0.5f - vby * s});
-        }
+        m = m.mul(viewport.enter(n, nullptr));
     } else if (n->tag == "rect" || n->tag == "image") {
         if (n->tag == "image" && (!n->has_attr("width") || !n->has_attr("height"))) {
             bounded = false;
@@ -1164,16 +1200,6 @@ float region_length(std::string_view raw, bool user_space, float view, float box
     float v = def;
     if (raw.empty() || !parse_grad_coord(raw, user_space, view, v)) return def * box + origin;
     return user_space ? v : v * box + origin;
-}
-
-// Maps the viewBox of a marker or pattern to a viewport of w x h at the origin.
-Mat2D viewbox_fit(const Node* n, float w, float h) {
-    float vx = 0, vy = 0, vw = 0, vh = 0;
-    if (!n->has_attr("viewbox") || !parse_viewbox(n->attr("viewbox"), vx, vy, vw, vh)) return {};
-    const float sx = w / vw, sy = h / vh;
-    if (ascii_ieq(trim_view(n->attr("preserveaspectratio")), "none")) return {sx, 0, 0, sy, -vx * sx, -vy * sy};
-    const float s = std::min(sx, sy);
-    return {s, 0, 0, s, (w - vw * s) * 0.5f - vx * s, (h - vh * s) * 0.5f - vy * s};
 }
 
 std::vector<Subpath> rect_poly(const Rect& r, const Mat2D& m) {
@@ -1417,27 +1443,14 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
     const Image& img = *cached;
     if (!img.valid()) return;
     const float iw = static_cast<float>(img.width), ih = static_cast<float>(img.height);
-    float x = 0, y = 0, bw = 0, bh = 0;
-    parse_svg_px_length(n->attr("x"), x);
-    parse_svg_px_length(n->attr("y"), y);
-    const bool has_w = parse_svg_px_length(n->attr("width"), bw), has_h = parse_svg_px_length(n->attr("height"), bh);
+    const float x = svg_length(n, "x", ctx), y = svg_length(n, "y", ctx);
+    float bw = svg_length(n, "width", ctx), bh = svg_length(n, "height", ctx);
+    const bool has_w = bw > 0.0f, has_h = bh > 0.0f;
     if (!has_w) bw = has_h ? bh * iw / ih : iw;
     if (!has_h) bh = has_w ? bw * ih / iw : ih;
     if (!(bw > 0.0f) || !(bh > 0.0f)) return;
 
-    // preserveAspectRatio: [none | x(Min|Mid|Max)Y(Min|Mid|Max)] [meet | slice]
-    const std::string_view par = trim_view(n->attr("preserveaspectratio"));
-    const std::string fit = ascii_lower(par);
-    auto has = [&](std::string_view word) { return std::string_view(fit).find(word) != std::string_view::npos; };
-    Rect at{x, y, bw, bh};
-    if (!ascii_istarts_with(par, "none")) {
-        const bool slice = has("slice");
-        const float k = slice ? std::max(bw / iw, bh / ih) : std::min(bw / iw, bh / ih);
-        at.w = iw * k;
-        at.h = ih * k;
-        at.x += (bw - at.w) * (has("xmin") ? 0.0f : has("xmax") ? 1.0f : 0.5f);
-        at.y += (bh - at.h) * (has("ymin") ? 0.0f : has("ymax") ? 1.0f : 0.5f);
-    }
+    const Rect at = aspect_fit(n->attr("preserveaspectratio"), {x, y, bw, bh}, iw, ih);
     PatternTile tile;
     tile.repeat = false;
     tile.premul = true;
@@ -1548,39 +1561,16 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
         return;
     }
 
-    auto attr_f = [&](std::string_view k, float def = 0.0f) {
-        float v = def;
-        if (n->has_attr(k)) parse_float(n->attr(k), v);
-        return v;
-    };
+    auto attr_f = [&](std::string_view k, float def = 0.0f) { return svg_length(n, k, ctx, def); };
 
+    SvgViewport viewport(ctx);
     if (n->tag == "use") {
         std::string_view href = n->has_attr("href") ? n->attr("href") : n->attr("xlink:href");
         std::string_view rid = extract_ref_id(href);
         if (const Node* ref = ctx.find_by_id(rid)) {
             float ux = attr_f("x"), uy = attr_f("y");
             Mat2D um = (ux != 0.0f || uy != 0.0f) ? m.mul(Mat2D{1, 0, 0, 1, ux, uy}) : m;
-
-            if ((ref->tag == "symbol" || ref->tag == "svg") && ref->has_attr("viewbox")) {
-                float vbx = 0, vby = 0, vbw = 0, vbh = 0;
-                if (parse_viewbox(ref->attr("viewbox"), vbx, vby, vbw, vbh)) {
-                    float uw = 0, uh = 0;
-                    bool has_uw = n->has_attr("width") && parse_svg_px_length(n->attr("width"), uw);
-                    bool has_uh = n->has_attr("height") && parse_svg_px_length(n->attr("height"), uh);
-                    if (!has_uw) uw = vbw;
-                    if (!has_uh) uh = vbh;
-                    float sx = uw / vbw, sy = uh / vbh;
-                    bool stretch = ascii_ieq(trim_view(ref->attr("preserveaspectratio")), "none");
-                    if (stretch) {
-                        um = um.mul(Mat2D{sx, 0, 0, sy, -vbx * sx, -vby * sy});
-                    } else {
-                        float s = std::min(sx, sy);
-                        float ox = (uw - vbw * s) * 0.5f - vbx * s;
-                        float oy = (uh - vbh * s) * 0.5f - vby * s;
-                        um = um.mul(Mat2D{s, 0, 0, s, ox, oy});
-                    }
-                }
-            }
+            if (ref->tag == "symbol" || ref->tag == "svg") um = um.mul(viewport.enter(ref, n));
             render_svg_rec(ref, um, st, ctx, rgba, w, h, use_depth + 1, true, 0);
         }
         return;
@@ -1590,19 +1580,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     if (n->tag == "svg" && n != ctx.svg_root && !is_ref_root) {
         float nx = attr_f("x"), ny = attr_f("y");
         if (nx != 0.0f || ny != 0.0f) m = m.mul(Mat2D{1, 0, 0, 1, nx, ny});
-        float vbx = 0, vby = 0, vbw = 0, vbh = 0;
-        if (n->has_attr("viewbox") && parse_viewbox(n->attr("viewbox"), vbx, vby, vbw, vbh)) {
-            float nw = 0, nh = 0;
-            bool has_nw = n->has_attr("width") && parse_svg_px_length(n->attr("width"), nw);
-            bool has_nh = n->has_attr("height") && parse_svg_px_length(n->attr("height"), nh);
-            if (!has_nw) nw = vbw;
-            if (!has_nh) nh = vbh;
-            float sx = nw / vbw, sy = nh / vbh;
-            float s = std::min(sx, sy);
-            float ox = (nw - vbw * s) * 0.5f - vbx * s;
-            float oy = (nh - vbh * s) * 0.5f - vby * s;
-            m = m.mul(Mat2D{s, 0, 0, s, ox, oy});
-        }
+        m = m.mul(viewport.enter(n, nullptr));
     }
 
     float scale = m.scale_factor();
@@ -1760,7 +1738,7 @@ void fit_svg_picture(float& w, float& h) {
 }
 
 bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
-                        Image& out, FontEngine* fonts, const std::shared_ptr<const CustomPropMap>& vars) {
+                        Image& out, FontEngine* fonts, const std::shared_ptr<const CustomPropMap>& vars, bool as_image) {
     if (!svg_node || !svg_node->is_element()) return false;
 
     float vbx = 0, vby = 0, vbw = 0, vbh = 0;
@@ -1779,9 +1757,9 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
     bool has_aw = svg_node->has_attr("width") && parse_svg_px_length(svg_node->attr("width"), attr_w);
     bool has_ah = svg_node->has_attr("height") && parse_svg_px_length(svg_node->attr("height"), attr_h);
 
-    if (!has_vb) {
-        vbw = has_aw ? attr_w : 24.0f;
-        vbh = has_ah ? attr_h : 24.0f;
+    if (!has_vb) { // user units are pixels of the box; a picture with a size of its own is scaled
+        vbw = has_aw && (as_image || target_w <= 0) ? attr_w : target_w > 0 ? static_cast<float>(target_w) : 24.0f;
+        vbh = has_ah && (as_image || target_h <= 0) ? attr_h : target_h > 0 ? static_cast<float>(target_h) : 24.0f;
     }
 
     float fw = static_cast<float>(target_w), fh = static_cast<float>(target_h);
@@ -1801,18 +1779,9 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
     out.svg_ratio_only = (has_vb && !has_aw && !has_ah);
     out.rgba.assign(static_cast<size_t>(w) * h * 4u, 0);
 
-    float sx = static_cast<float>(w) / vbw;
-    float sy = static_cast<float>(h) / vbh;
-    bool stretch = ascii_ieq(trim_view(svg_node->attr("preserveaspectratio")), "none");
-    Mat2D root_xf;
-    if (stretch) {
-        root_xf = {sx, 0, 0, sy, -vbx * sx, -vby * sy};
-    } else {
-        float s = std::min(sx, sy);
-        float ox = (static_cast<float>(w) - vbw * s) * 0.5f - vbx * s;
-        float oy = (static_cast<float>(h) - vbh * s) * 0.5f - vby * s;
-        root_xf = {s, 0, 0, s, ox, oy};
-    }
+    const Rect at = aspect_fit(svg_node->attr("preserveaspectratio"), {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)}, vbw, vbh);
+    const float sx = at.w / vbw, sy = at.h / vbh;
+    const Mat2D root_xf{sx, 0, 0, sy, at.x - vbx * sx, at.y - vby * sy};
 
     SvgContext ctx;
     ctx.svg_root = svg_node;
@@ -1842,7 +1811,7 @@ bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color curr
     if (!doc) return false;
     auto svgs = doc->get_elements_by_tag("svg");
     if (svgs.empty()) return false;
-    return rasterize_svg_node(svgs[0], target_w, target_h, {.current = current_color}, out, fonts);
+    return rasterize_svg_node(svgs[0], target_w, target_h, {.current = current_color}, out, fonts, nullptr, true);
 }
 
 std::shared_ptr<Image> svg_at_size(const std::shared_ptr<Image>& img, float w, float h) {

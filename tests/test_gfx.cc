@@ -2601,6 +2601,24 @@ void test_media_sources() {
     }
 }
 
+// Parts of an SVG without a size are as large as the viewport around; percentages are of it (SVG 2, 5.5, 8.2, 8.9)
+void test_svg_viewports() {
+    Page p(R"HTML(<style>svg { position: absolute }</style>
+        <svg style="left:0;top:0;width:192px;height:48px"><symbol id=a viewBox="0 0 400 100"><rect width=400 height=100 fill=red /></symbol><use href="#a"/></svg>
+        <svg style="left:0;top:100px;width:100px;height:50px" viewBox="0 0 200 100"><symbol id=b><svg viewBox="0 0 10 5"><rect width="100%" height="50%" fill="#00f"/></svg></symbol><use href="#b"/></svg>
+        <svg style="left:0;top:200px;width:200px;height:50px" viewBox="0 0 10 10" preserveAspectRatio="xMinYMid"><rect width=10 height=10 fill="#0f0"/></svg>
+        <svg style="left:300px;top:0;width:100px;height:100px" width=50 height=50><rect width=50 height=50 fill="#f0f"/><use href="#a" x="50%" y=50 width="25%"/></svg>
+        <svg style="left:300px;top:200px;width:100px;height:50px" viewBox="0 0 10 10" preserveAspectRatio="xMidYMin slice"><rect width=10 height=5 fill="#0ff"/></svg>
+        <svg style="left:500px;top:0;width:100px;height:100px" viewBox="0 0 100 100"><circle cx="50%" cy="50%" r="25%" fill="#f00"/><line x1=0 y1="90%" x2="100%" y2="90%" stroke="#00f" stroke-width=10 /></svg>)HTML");
+    CHECK(p.is(5, 5, 255, 0, 0) && p.is(189, 44, 255, 0, 0) && p.is(195, 5, 255, 255, 255));
+    CHECK(p.is(3, 103, 0, 0, 255) && p.is(97, 122, 0, 0, 255) && p.is(50, 130, 255, 255, 255));
+    CHECK(p.is(3, 225, 0, 255, 0) && p.is(47, 225, 0, 255, 0) && p.is(100, 225, 255, 255, 255));
+    CHECK(p.is(345, 45, 255, 0, 255) && p.is(355, 45, 255, 255, 255)); // not stretched to the box
+    CHECK(p.is(345, 98, 255, 255, 255) && p.is(352, 98, 255, 0, 0) && p.is(372, 98, 255, 0, 0) && p.is(378, 98, 255, 255, 255)); // 25 wide, and 100 high: in the middle
+    CHECK(p.is(302, 202, 0, 255, 255) && p.is(397, 247, 0, 255, 255));
+    CHECK(p.is(527, 50, 255, 0, 0) && p.is(573, 50, 255, 0, 0) && p.is(522, 50, 255, 255, 255) && p.is(597, 90, 0, 0, 255));
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -2621,6 +2639,7 @@ void run_gfx_tests() {
     test_per_corner_border_radius_css();
     test_per_corner_border_radius_pixels();
     test_css_svg_mask_icons();
+    test_svg_viewports();
     test_css_masks();
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();

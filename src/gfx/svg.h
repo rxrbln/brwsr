@@ -19,9 +19,9 @@ size_t svg_picture_bytes();
 // Rounds a size to pixels. One that needs more memory than that is made smaller in the same ratio.
 void fit_svg_picture(float& w, float& h);
 
-// Rasterizes an inline <svg> DOM subtree into an RGBA8 Image at target pixel size.
+// Rasterizes an inline <svg> DOM subtree into an RGBA8 Image for a box of this size. Very large ones get fewer pixels.
 bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const SvgColors& colors,
-                        Image& out, FontEngine* fonts = nullptr, const std::shared_ptr<const CustomPropMap>& vars = nullptr);
+                        Image& out, FontEngine* fonts = nullptr, const std::shared_ptr<const CustomPropMap>& vars = nullptr, bool as_image = false);
 
 // Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,

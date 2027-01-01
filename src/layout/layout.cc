@@ -7001,9 +7001,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             if (b.node && b.node->is_element() && b.node->tag == "svg" && !b.image &&
                 b.style.visible && !b.style.visually_hidden &&
                 b.content_box.w >= 1.0f && b.content_box.h >= 1.0f) {
-                float pw = b.content_box.w, ph = b.content_box.h;
-                fit_svg_picture(pw, ph);
-                const int tw = static_cast<int>(pw), th = static_cast<int>(ph);
+                const int tw = static_cast<int>(std::lround(std::min(b.content_box.w, 1e6f))), th = static_cast<int>(std::lround(std::min(b.content_box.h, 1e6f)));
                 const SvgColors colors{b.style.color, b.style.svg_fill, b.style.svg_fill_current};
                 if (auto cached = lookup_svg_cached(b.node, tw, th, colors, b.style.custom_props.get())) {
                     b.image = std::move(cached);
