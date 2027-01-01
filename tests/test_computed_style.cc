@@ -420,6 +420,19 @@ void test_least_widths() {
                      "a:100 b:100 c:100 d:100 e:100 f:200 h:40"));
 }
 
+// CSS 2.1 9.5: a line is as short as all floats beside it allow, also those that begin below its top. Values of Chromium
+void test_lines_beside_floats() {
+    CHECK(same_boxes(boxes_of("<style>body { margin: 0; font: 16px/20px monospace; width: 400px } .a, .b { float: left; width: 100px; height: 30px } .b { clear: both; width: 200px; height: 60px } i { display: inline-block; width: 60px; height: 10px }"
+                              ".k { clear: both; display: flow-root; width: 400px; margin-bottom: 10px } .r { float: right; width: 150px; height: 25px } .s { float: right; clear: right; width: 250px; height: 40px }</style>"
+                              "<div class=k><div class=a></div><div class=b></div><i id=a></i> <i id=b style='height: 40px'></i> <i id=c></i></div>"
+                              "<div class=k><div class=a></div><div class=b></div><i id=d></i> <i id=e></i> <i id=f></i> <i id=g style='height: 40px; width: 180px'></i> <i id=h></i></div>"
+                              "<div class=k><div class=r></div><div class=s></div><span id=s>aaaa bbbb cccc dddd eeee ffff gggg hhhh iiii jjjj kkkk llll mmmm</span></div>"
+                              "<div class=k style='text-indent: 30px'><div class=a></div><div class=b></div><i id=i style='width: 150px; height: 35px'></i></div>"
+                              "<div class=k style='text-indent: 30px'><div class=a></div><div class=b></div><i id=j style='width: 180px; height: 35px'></i></div>"
+                              "<div class=k><div class=a></div><div class=b style='height: 30px'></div><i id=k style='width: 390px; height: 35px'></i></div>", "[r.left, r.top - y, r.width]"),
+                     "a:200,30,60 b:269.6,0,60 c:339.3,30,60 d:100,5,60 e:169.6,5,60 f:239.3,5,60 g:200,20,180 h:200,70,60 s:0,0,231.2/0,20,134.9/0,40,134.9/0,60,86.7 i:230,0,150 j:30,90,180 k:0,60,390"));
+}
+
 // CSS Flexbox 9.7: items shrink by their content, not by padding and border. Values of Chromium
 void test_flex_sides() {
     Browser b(1200, 800, true);
@@ -473,6 +486,7 @@ void run_computed_style_tests() {
     test_text_indent_units();
     test_joined_texts();
     test_least_widths();
+    test_lines_beside_floats();
     test_flex_sides();
     test_textarea_scroll_height();
 }

@@ -573,22 +573,24 @@ public:
         _reach.resize(std::min(first, _reach.size()));
         for (size_t i = _reach.size(); i < _v.size(); ++i) extend(i);
     }
-    // Makes the room from left to right at y smaller
-    void narrow(float y, float& left, float& right) const {
+    // Makes the room from left to right at y, or for a line of the height h there, smaller
+    void narrow(float y, float& left, float& right, float h = 0.0f) const {
         below(y, [&](const FloatRect& f) {
-            if (y < f.y) return;
+            if (!beside(f, y, h)) return;
             if (f.side == FloatMode::Left) left = std::max(left, f.x + f.w);
             else right = std::min(right, f.x);
         });
     }
-    // The next end of a float under y, infinite if there is none; `beside`: only of those at y
-    float next_bottom(float y, bool beside) const {
+    // The next end of a float under y, infinite if there is none; `near`: only of those at y
+    float next_bottom(float y, bool near, float h = 0.0f) const {
         float next = -kNone;
-        below(y, [&](const FloatRect& f) { if (!beside || f.y <= y) next = std::min(next, f.bottom()); });
+        below(y, [&](const FloatRect& f) { if (!near || beside(f, y, h)) next = std::min(next, f.bottom()); });
         return next;
     }
 
 private:
+    static bool beside(const FloatRect& f, float y, float h) { return f.y <= y || f.y < y + h - 0.01f; }
+
     static constexpr float kNone = -std::numeric_limits<float>::infinity();
     struct Reach { float top, left, right; }; // lowest top, and lowest bottoms by side, up to an index
 
@@ -2199,12 +2201,12 @@ struct LayoutCtx {
         if (visible && !end_of && carried) for (size_t i = carried->open.size(); i-- > 0;) end_block_part(*carried->open[i], containing_w, containing_h);
 
         const bool use_floats = floats && !floats->empty() && box_right > box_left;
-        auto line_bounds_at = [&](float y, float& lx, float& lw) {
+        auto line_bounds_at = [&](float y, float& lx, float& lw, float h = 0.0f) {
             float l = start_x, r = start_x + avail_w;
             if (use_floats) {
                 l = box_left;
                 r = box_right;
-                floats->narrow(y, l, r);
+                floats->narrow(y, l, r, h);
             }
             lx = l;
             lw = std::max(1.0f, r - l);
@@ -2352,6 +2354,22 @@ struct LayoutCtx {
             return u;
         };
 
+        // What a line with these tokens has at least
+        const auto unit_height = [&](size_t from, size_t to) {
+            float h = strut_h;
+            for (const Tok* t = &toks[from]; t != toks.data() + to; ++t) {
+                if (t->piece->kind == Kind::Box) h = std::max(h, t->piece->box->border_box.h + t->piece->box->mar_t + t->piece->box->mar_b);
+                else if (t->piece->kind == Kind::Text) h = std::max(h, line_height_of(*t->piece->style));
+            }
+            return h;
+        };
+        const auto bounds_of_line = [&](float h, float& lx, float& lw) {
+            line_bounds_at(cur_y, lx, lw, h);
+            if (lines.size() > 1 || indent <= -500.0f) return;
+            lx += indent;
+            lw -= indent;
+        };
+
         std::vector<size_t> balanced; // the tokens that begin a line
         size_t text_end = toks.size();
         while (text_end > 0 && (toks[text_end - 1].newline || toks[text_end - 1].space || toks[text_end - 1].piece->kind == Kind::Close)) --text_end;
@@ -2377,14 +2395,23 @@ struct LayoutCtx {
             const bool collapsible = first.space && collapses_spaces(*first.piece->style);
             const bool breaks_all = first.piece->kind == Kind::Text && !first.space && first.piece->style->word_break == WordBreak::BreakAll;
             const bool begins = std::binary_search(balanced.begin(), balanced.end(), ti);
-            if (content && !collapsible && !breaks_all && (begins || (unit.fit_w > 0.0f && cur_x + unit.fit_w > lines.back().avail + kFitTolerance))) wrap_line();
+            const float unit_h = use_floats && !collapsible ? unit_height(ti, unit.end) : 0.0f;
+            bool fits = cur_x + unit.fit_w <= lines.back().avail + kFitTolerance;
+            if (fits && content && unit_h > 0.0f) { // a higher line may be beside more floats
+                float lx = 0.0f, lw = 0.0f;
+                bounds_of_line(std::max(unit_h, line_height()), lx, lw);
+                fits = cur_x + unit.fit_w <= lw + kFitTolerance;
+                if (fits || breaks_all) lines.back().lx = lx, lines.back().avail = lw;
+            }
+            if (content && !collapsible && !breaks_all && (begins || (unit.fit_w > 0.0f && !fits))) wrap_line();
             // CSS 2.1 9.5: a line that is too short beside a float moves down
-            while (use_floats && !content && !collapsible && unit.fit_w > lines.back().avail + kFitTolerance) {
-                const float next = floats->next_bottom(cur_y, true);
+            while (unit_h > 0.0f && !content) {
+                bounds_of_line(unit_h, lines.back().lx, lines.back().avail);
+                if (unit.fit_w <= lines.back().avail + kFitTolerance) break;
+                const float next = floats->next_bottom(cur_y, true, unit_h);
                 if (next >= 1e9f) break;
                 lines.back().skip += next - cur_y;
                 cur_y = next;
-                line_bounds_at(cur_y, lines.back().lx, lines.back().avail);
             }
             for (; ti < unit.end; ++ti) {
                 const Tok& t = toks[ti];
@@ -6447,6 +6474,7 @@ struct LayoutCtx {
             if (st.display == Display::Table && !(st.table_layout_fixed && !st.width.is_auto()))
                 border_w = std::max(border_w, table_min_width(node, st, std::max(0.0f, border_w - horiz_pb)) + horiz_pb);
         }
+        border_w = std::max(border_w, horiz_pb);
 
         float bx = x + box->mar_l;
         if (!has_forced_w && !shrink_to_fit && st.margin.left.is_auto() && st.margin.right.is_auto() && border_w < containing_w) {
@@ -6474,7 +6502,6 @@ struct LayoutCtx {
             child_ch = within_min_max_h(st, child_ch, containing_h, st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f);
         }
         // CSS Sizing 4, 5.1: the height by the ratio is definite, but the box still grows with its content
-        border_w = std::max(border_w, horiz_pb);
         const bool grid = st.display == Display::Grid || st.display == Display::InlineGrid, flex = st.display == Display::Flex || st.display == Display::InlineFlex;
         const bool by_ratio = child_ch < 0.0f && !is_replaced && (st.display == Display::Block || st.display == Display::ListItem || st.display == Display::InlineBlock ||
                                                                  grid || (flex && !grows_over_ratio(st)));
