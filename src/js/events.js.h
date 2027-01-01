@@ -176,13 +176,13 @@ R"JS(
   {
     const reader = (C, name, get) => Object.defineProperty(C.prototype, name, { get, enumerable: true, configurable: true });
     const method = (C, name, value) => Object.defineProperty(C.prototype, name, { value, writable: true, enumerable: true, configurable: true });
-    const inTarget = (ev, point, edge) => { const t = ev.target; return t && t.getBoundingClientRect ? point - t.getBoundingClientRect()[edge] : point; };
+    const inTarget = (ev, at) => { const t = ev.target, p = t && _H.__brwsr_local_point(t, ev.clientX, ev.clientY); return p ? Math.round(p[at]) : at ? ev.clientY : ev.clientX; };
     reader(MouseEvent, 'x', function() { return this.clientX; });
     reader(MouseEvent, 'y', function() { return this.clientY; });
     reader(MouseEvent, 'pageX', function() { return _evGet(this, 'pageX') ?? this.clientX + (G.scrollX || 0); });
     reader(MouseEvent, 'pageY', function() { return _evGet(this, 'pageY') ?? this.clientY + (G.scrollY || 0); });
-    reader(MouseEvent, 'offsetX', function() { return inTarget(this, this.clientX, 'left'); });
-    reader(MouseEvent, 'offsetY', function() { return inTarget(this, this.clientY, 'top'); });
+    reader(MouseEvent, 'offsetX', function() { return inTarget(this, 0); });
+    reader(MouseEvent, 'offsetY', function() { return inTarget(this, 1); });
     reader(UIEvent, 'which', function() {
       if (this instanceof KeyboardEvent) return this.keyCode;
       if (!(this instanceof MouseEvent)) return 0;

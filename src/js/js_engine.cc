@@ -6782,6 +6782,14 @@ R"JS(
       enumerable: true, configurable: true
     });
   });
+  Object.defineProperty(Element.prototype, 'currentCSSZoom', {
+    get() {
+      let el = this;
+      while (_svgInner(el)) el = el.parentNode; // these have that of the picture
+      return typeof _H.__brwsr_computed_style === 'function' && this.isConnected && Number(_H.__brwsr_computed_style(el, '-brwsr-zoom', '')) || 1;
+    },
+    enumerable: true, configurable: true
+  });
   function _offsetOf(el, at) {
     if (typeof _H.__brwsr_offset !== 'function' || !el.isConnected || el === el.ownerDocument.body) return 0;
     const parent = el.offsetParent;
@@ -6813,10 +6821,12 @@ R"JS(
       const selfPos = _compPropFast(this, 'position');
       if (selfPos === 'fixed') return null;
       const selfStatic = (!selfPos || selfPos === 'static');
+      const zoom = _compPropFast(this, '-brwsr-zoom'); // empty if the page has none
       let p = this.parentElement;
       while (p) {
         if (_compPropFast(p, 'display') === 'none') return null;
         if (p === body || p === root) return p;
+        if (zoom && _compPropFast(p, '-brwsr-zoom') !== zoom) return p;
         const pos = _compPropFast(p, 'position');
         if ((pos && pos !== 'static') || !/^(?:none)?$/.test(_compPropFast(p, 'transform'))) return p;
         if (selfStatic) {
@@ -24581,6 +24591,18 @@ void init_dom_bindings(DomBridge* b) {
         arr->data[1] = fromNum(y);
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_offset"));
+    // (element, x, y in the window) -> [x, y] or null
+    set_hook(b, rt, "__brwsr_local_point", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && br->scrolling && br->scrolling->to_local && argc > 2 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !isNum(a[1]) || !isNum(a[2])) return JS_NULL;
+        float x = static_cast<float>(asNum(a[1])), y = static_cast<float>(asNum(a[2]));
+        if (!with_layout_grace(*r, *br, [&] { return br->scrolling->to_local(*n, x, y); })) return JS_NULL;
+        JSArray* arr = r->newArray(2);
+        arr->data[0] = fromNum(x);
+        arr->data[1] = fromNum(y);
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_local_point"));
     // (element or document, x, y, behavior); NaN stays as it is
     set_hook(b, rt, "__brwsr_scroll_to", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);

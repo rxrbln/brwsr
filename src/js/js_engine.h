@@ -200,6 +200,7 @@ public:
         std::function<bool(Node& n, Node* parent, float& x, float& y)> offset; // from the padding edge of the parent; null = from the page
         std::function<void(Node& n, float x, float y, ScrollBehavior how)> scroll_to;
         std::function<void(Node& n, ScrollAlign block, ScrollAlign inline_, ScrollBehavior how)> into_view;
+        std::function<bool(Node& n, float& x, float& y)> to_local; // a point of the window as seen from the padding edge
     };
     // What animate() makes (Web Animations 1); times are in ms on the clock of the animations
     struct ScriptAnimation {

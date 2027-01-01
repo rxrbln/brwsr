@@ -2199,6 +2199,197 @@ void test_boxes_right_to_left() {
     if (out != want) std::fprintf(stderr, "boxes: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
 }
 
+// CSS Grid 9: the lines of an absolute box give its containing block; places of Chromium
+void test_absolute_in_grid_area() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;width:500px;font:16px/20px Arial}div{display:grid;position:relative;grid-template:20px 30px/100px [m] 50px [n] 60px;gap:5px 10px;padding:3px 4px 5px 6px;border:1px solid;margin-bottom:5px}i{position:absolute}.f{inset:0}.s{width:10px;height:5px}</style>
+<div><i class=f style="grid-column:2/3"></i><i class=f style="grid-column:2"></i><i class=f style="grid-column:auto/2"></i><i class=f style="grid-column:m/n;grid-row:2"></i><i class=f style="grid-area:1/1/2/3"></i></div>
+<div><i class=f style="grid-column:3/1"></i><i class=f style="grid-column:2/2"></i><i class=f style="grid-column:7/9"></i><i class=f style="grid-column:2/9"></i><i class=f style="grid-column:span 2/4"></i><i class=f style="grid-column:2/span 2"></i><i class=f style="grid-column:span 2"></i><i class=f style="grid-column:-2/-1"></i><i class=f style="grid-column:4"></i><i class=f style="grid-row:1/2"></i></div>
+<div><i class=s style="grid-column:2/4"></i><i class=s style="grid-area:2/2/3/3;justify-self:end;align-self:end"></i><i class=s style="grid-area:2/2/3/3;place-self:center"></i><i class=s style="grid-column:2;left:3px"></i><i class=s style="grid-area:2/2/3/3;right:3px;bottom:2px"></i><i class=s style="grid-column:2/3;width:50%;height:100%"></i></div>
+<div style="grid-template-areas:'a b b' 'c b b';justify-content:end;align-content:center;height:100px"><i class=f style="grid-area:b"></i><i class=f style="grid-area:c"></i><i class=f style="grid-column:b-start"></i><i class=f style="grid-area:zz"></i></div>
+<div dir=rtl><i class=f style="grid-column:2/3"></i><i class=f style="grid-column:2"></i><i class=s style="grid-column:1/2"></i><i class=s style="grid-column:2/4;justify-self:end"></i></div>
+<div style="position:static"><i class=s style="grid-area:2/2/3/3"></i></div>
+<div><section style="display:grid;grid-template-columns:subgrid;grid-column:2/4;position:relative"><i class=f style="grid-column:2/3"></i></section></div>
+<div style="grid-auto-rows:15px;grid-auto-columns:25px"><b style="grid-area:4/5"></b><i class=f style="grid-area:3/4/5/6"></i></div>
+<div><i style="grid-column:2/3;padding:0 3px">a b c d e f g h i j</i></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('i')].map((e,n)=>{const r=e.getBoundingClientRect(),p=e.closest('div').getBoundingClientRect();return [r.x-p.x,r.y-p.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' '))_", &out, &err));
+    const std::string want = "117,1,50,63 117,1,382,63 1,1,106,63 117,29,50,35 7,4,160,20 7,1,160,63 117,1,50,63 1,1,498,63 117,1,382,63 117,1,120,63 117,1,120,63 1,1,498,63 177,1,60,63 237,1,262,63 1,4,498,20 117,1,10,5 157,54,10,5 137,41.5,10,5 120,1,10,5 154,52,10,5 117,1,25,63 375,26.5,120,55 265,51.5,100,30 375,1,50,108 1,1,498,108 335,1,50,63 1,1,384,63 485,1,10,5 265,1,10,5 7,4,10,5 177,4,60,20 247,64,60,35 117,1,50,60";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "areas: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
+}
+
+// offsetTop does not depend on how far boxes below the offsetParent are scrolled; the answers of Chromium
+void test_offsets_in_scrollers() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}div.s{width:200px;height:60px;overflow:hidden}p{margin:0;height:150px;width:300px}</style>
+<div class=s><p><i>a</i></p></div><div class=s style="position:relative"><p><i>a</i></p></div><div style="position:relative;padding:5px"><div class=s><p><i>a</i></p><i style="position:absolute;top:7px">x</i><i style="position:relative;top:3px">x</i><div class=s><b>b</b><p></p></div></div></div>
+<hr size=10><hr size=1><hr size=2 noshade><hr size=7 color=red><hr size=0><hr size=1 noshade><hr style="height:5px">)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('.s')].forEach(s=>{s.scrollTop=30;s.scrollLeft=11}),[...document.querySelectorAll('p,i,b,hr,div')].map((e,n)=>{const c=getComputedStyle(e);return [n,e.tagName,e.offsetLeft,e.offsetTop,e.offsetHeight,c.height,c.borderTopWidth,c.borderBottomWidth,c.borderTopStyle].join(' ')}).join('\n'))_", &out, &err));
+    const std::string want = R"_(0 DIV 0 0 60 60px 0px 0px none
+1 P 0 0 150 150px 0px 0px none
+2 I 0 1 17 auto 0px 0px none
+3 DIV 0 60 60 60px 0px 0px none
+4 P 0 0 150 150px 0px 0px none
+5 I 0 1 17 auto 0px 0px none
+6 DIV 0 120 70 60px 0px 0px none
+7 DIV 5 5 60 60px 0px 0px none
+8 P 5 5 150 150px 0px 0px none
+9 I 5 6 17 auto 0px 0px none
+10 I 5 7 20 20px 0px 0px none
+11 I 5 159 17 auto 0px 0px none
+12 DIV 5 175 60 60px 0px 0px none
+13 B 5 176 17 auto 0px 0px none
+14 P 5 195 150 150px 0px 0px none
+15 HR 0 198 10 8px 1px 1px inset
+16 HR 0 216 1 0px 1px 0px inset
+17 HR 0 225 2 0px 1px 1px solid
+18 HR 0 235 7 5px 1px 1px solid
+19 HR 0 250 1 0px 1px 0px inset
+20 HR 0 259 1 0px 1px 0px solid
+21 HR 0 268 7 5px 1px 1px inset)_";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "offsets: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
+}
+
+// Lengths, places and sizes for scripts inside of `zoom`; the answers of Chromium
+void test_zoom() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><meta charset=utf-8><style>html{font-size:20px}body{margin:0;width:800px;font:16px/20px Arial}.z{zoom:.5}.z::before{content:"";display:block;width:30px;height:2rem;border:medium solid}svg.z::before{display:none}svg{display:block}td{width:40px;height:20px}.v{--z:200%;zoom:var(--z)}@property --l{syntax:"<length>";inherits:false;initial-value:0px}</style>
+<div class=z style="width:10rem;height:min(50px,3em);border:medium solid;box-shadow:2px 4px 6px 8px #000;text-shadow:1px 2px 3px red;letter-spacing:2px;transform:translate(10px,20px);font-size:large;--l:2em;margin-left:var(--l);border-radius:7px;background:linear-gradient(red 3px,blue 9px)"><p style="zoom:2;margin:0">a<b style="letter-spacing:inherit">b</b></p></div>
+<div class=z style="width:200px;height:80px;overflow:hidden"><div style="width:400px;height:300px"></div></div>
+<svg class=z width=100 height=60><rect x=10 y=10 width=40 height=20 stroke-width=4 /></svg>
+<svg class=z width=100 height=60 viewBox="0 0 50 30"><rect x=10 y=10 width=20 height=10 /></svg>
+<div class=v style="width:50px;height:20px"><i style="zoom:inherit;display:block;width:10px;height:5px"></i></div>
+<div style="zoom:0.25;width:80px"><div style="width:inherit;height:40px;zoom:2"></div></div>
+<div style="zoom:-1;height:7px"></div><div style="zoom:reset;height:7px"></div><div style="zoom:50%;all:initial;display:block;height:10px;font-size:1em"></div>
+<input type=checkbox class=z><hr class=z size=10><font size=5 class=z>f</font>
+<div style="display:grid;grid:40px/40px 1fr;gap:10px;position:relative" class=z><i style="position:absolute;inset:4px;grid-column:1/2"></i></div>
+<div class=z style="line-height:2;font-size:30px">l<span style="font-size:smaller">m</span></div><div class=z style="columns:2;column-rule:thick solid;column-gap:1em;text-indent:3em;outline:thin solid;outline-offset:4px">c</div>
+<script>{const s=document.querySelectorAll(".z")[1];s.scrollTop=30;s.scrollLeft=11}</script>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('body *:not(script)')].map(e=>{const r=e.getBoundingClientRect(),c=getComputedStyle(e),f=v=>+(+v).toFixed(1);return [f(r.x),f(r.y),f(r.width),f(r.height),e.offsetWidth,e.offsetHeight,e.offsetLeft,e.offsetTop,e.clientWidth,e.scrollWidth,e.scrollTop,e.currentCSSZoom,c.zoom,c.fontSize,c.lineHeight,c.borderTopWidth,c.letterSpacing,c.marginLeft,c.boxShadow,c.textShadow,c.transform,c.borderRadius,c.outlineWidth,c.outlineOffset,c.columnRuleWidth,c.textIndent,c.getPropertyValue('--l'),c.gridTemplateColumns,c.backgroundImage].map(v=>v===undefined?'-':v).join(' ').replace(/( (none|0px|0|normal))+$/,'').replace(/( 0px| none)+/g,'~')}).join('\n'))_", &out, &err));
+    const std::string want = R"_(23 10 102 27 204 54 36 0 200 200 0 0.5 0.5 18px 20px 2px 2px 36px rgb(0, 0, 0) 2px 4px 6px 8px rgb(255, 0, 0) 1px 2px 3px matrix(1, 0, 0, 1, 10, 20) 7px~ 36px~ linear-gradient(rgb(255, 0, 0) 3px, rgb(0, 0, 255) 9px)
+24 33 100 20 100 20 0 22 100 100 0 1 2 18px 20px~ 2px~ rgb(255, 0, 0) 1px 2px 3px
+36 33 13 20 13 20 12 22 0 0 0 1 1 18px 20px~ 2px~ rgb(255, 0, 0) 1px 2px 3px
+0 27 100 40 200 80 0 54 200 400 30 0.5 0.5 16px 20px
+-6 34 200 150 400 300 0 98 400 400 0 0.5 1 16px 20px
+0 67 50 30 - - - - 100 100 0 0.5 0.5 16px 20px
+5 72 20 10 - - - - 0 0 0 0.5 1 16px 20px
+0 97 50 30 - - - - 100 100 0 0.5 0.5 16px 20px
+10 107 20 10 - - - - 0 0 0 0.5 1 16px 20px
+0 127 100 40 50 20 0 64 50 50 0 2 2 16px 20px
+0 127 40 20 10 5 0 0 10 10 0 4 2 16px 20px
+0 167 20 20 80 80 0 668 80 160 0 0.25 0.25 16px 20px
+0 167 40 20 80 40 0 0 80 80 0 0.5 2 16px 20px
+0 187 800 7 800 7 0 187 800 800 0 1 1 16px 20px
+0 194 800 7 800 7 0 194 800 800 0 1 1 16px 20px
+0 201 800 10 800 10 0 201 800 800 0 1 1 16px
+2 219.5 6.5 6.5 13 13 4 439 13 34 0 0.5 0.5 13.3333px normal~ normal 4px
+0 235 800 6 1600 12 0 470 1596 1596 0 0.5 0.5 16px 20px 2px
+0 245 800 40 1600 80 0 490 0 0 0 0.5 0.5 24px 20px
+0 287 800 20 1600 40 0 574 1600 1600 0 0.5 0.5 16px 20px~ normal~ 40px 1550px
+2 289 16 16 32 32 4 4 32 32 0 0.5 1 16px 20px
+0 307 800 52 1600 104 0 614 1600 1600 0 0.5 0.5 30px 60px
+3.3 338 10.4 14 21 28 7 676 0 0 0 0.5 1 25px 50px
+0 359 800 16 1600 32 0 718 1600 1600 0 0.5 0.5 16px 20px~ normal~ 2px 4px 4px 48px)_";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "zoom: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
+}
+
+// The same for more kinds of boxes
+void test_zoom_places() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><meta charset=utf-8><style>body{margin:0;font:16px/20px Arial}section{float:left;width:300px;height:110px;position:relative}.z{zoom:.5}p{margin:0}</style>
+<section><div class=z style="width:200px;height:100px;border:4px solid;padding:10px"><p style="width:5em;height:2rem;background:#ccc;margin:10px">ab</p></div></section>
+<section><div style="width:200px;height:100px"><p class=z style="width:50%;height:40px;background:#ccc">text</p></div></section>
+<section><img class=z width=100 height=60></section><section><canvas class=z width=100 height=60></canvas></section>
+<section><div class=z><div class=z style="width:200px;height:100px"></div></div></section><section style="line-height:30px;letter-spacing:4px"><div class=z>abc</div></section>
+<section><div class=z style="position:absolute;left:40px;top:20px;width:100px;height:100px"></div></section><section><div class=z style="width:10vw;height:calc(50px + 1em)"></div></section>
+<section><div class=z style="display:grid;grid:40px/40px 1fr;gap:10px;width:200px"><i></i><i></i></div></section><section><input class=z></section><section><div style="zoom:150%;width:100px;height:20px"></div></section>
+<section style="font-size:20px"><div class=z style="font-size:1em;width:1em;height:2em"></div></section><section style="font-size:20px"><div class=z style="height:1em"></div></section><section><div style="zoom:normal;height:5px"></div></section><section><div style="zoom:0;height:5px"></div></section>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('section > *, p, .z .z, i')].map((e,i)=>{const r=e.getBoundingClientRect(),q=e.parentNode.getBoundingClientRect(),s=getComputedStyle(e);return [i,e.tagName,(r.x-q.x).toFixed(1),(r.y-q.y).toFixed(1),r.width.toFixed(1),r.height.toFixed(1),e.offsetWidth,e.offsetHeight,e.offsetLeft,e.clientWidth,s.width,s.fontSize,s.lineHeight,s.zoom,s.marginTop,s.borderTopWidth,e.currentCSSZoom].join(' ')}).join('\n'))_", &out, &err));
+    const std::string want = R"_(0 DIV 0.0 0.0 114.0 64.0 228 128 0 220 200px 16px 20px 0.5 0px 4px 0.5
+1 P 12.0 12.0 40.0 16.0 80 32 24 80 80px 16px 20px 1 10px 0px 0.5
+2 DIV 0.0 0.0 200.0 100.0 200 100 0 200 200px 16px 20px 1 0px 0px 1
+3 P 0.0 0.0 100.0 20.0 200 40 0 200 200px 16px 20px 0.5 0px 0px 0.5
+4 IMG 0.0 0.0 50.0 30.0 100 60 0 100 100px 16px 20px 0.5 0px 0px 0.5
+5 CANVAS 0.0 0.0 50.0 30.0 100 60 0 100 100px 16px 20px 0.5 0px 0px 0.5
+6 DIV 0.0 0.0 300.0 25.0 600 50 0 600 600px 16px 20px 0.5 0px 0px 0.5
+7 DIV 0.0 0.0 50.0 25.0 200 100 0 200 200px 16px 20px 0.5 0px 0px 0.25
+8 DIV 0.0 0.0 300.0 15.0 600 30 0 600 600px 16px 30px 0.5 0px 0px 0.5
+9 DIV 20.0 10.0 50.0 50.0 100 100 40 100 100px 16px 20px 0.5 0px 0px 0.5
+10 DIV 0.0 0.0 64.0 33.0 128 66 0 128 128px 16px 20px 0.5 0px 0px 0.5
+11 DIV 0.0 0.0 100.0 20.0 200 40 0 200 200px 16px 20px 0.5 0px 0px 0.5
+12 I 0.0 0.0 20.0 20.0 40 40 0 40 40px 16px 20px 1 0px 0px 0.5
+13 I 25.0 0.0 75.0 20.0 150 40 50 150 150px 16px 20px 1 0px 0px 0.5
+14 INPUT 0.0 7.5 92.0 10.0 184 20 0 180 176px 13.3333px normal 0.5 0px 2px 0.5
+15 DIV 0.0 0.0 150.0 30.0 100 20 0 100 100px 16px 20px 1.5 0px 0px 1.5
+16 DIV 0.0 0.0 10.0 20.0 20 40 0 20 20px 20px 20px 0.5 0px 0px 0.5
+17 DIV 0.0 0.0 300.0 10.0 600 20 0 600 600px 20px 20px 0.5 0px 0px 0.5
+18 DIV 0.0 0.0 300.0 5.0 300 5 0 300 300px 16px 20px 1 0px 0px 1
+19 DIV 0.0 0.0 300.0 5.0 300 5 0 300 300px 16px 20px 1 0px 0px 1)_";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "zoomed: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
+}
+
+// offsetX of events; places of boxes that stick, and scrollIntoView(), also in a zoom; the answers of Chromium
+void test_places_for_scripts() {
+    struct Case { const char *page, *script, *want; };
+    for (const Case& c : {
+             Case{R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}#p{width:100px;height:50px;padding:5px;border:3px solid;margin:10px}#q{width:40px;height:20px;border:1px solid}#r{border:4px solid;padding:2px}#t{width:50px;height:30px;border:2px solid;transform:translate(7px,5px) scale(2);transform-origin:0 0}#u{width:60px;height:40px;overflow:scroll;border:3px solid}#u div{height:200px}</style><div id=p><div id=q></div></div><div id=t></div><div style="height:60px"></div><div id=u><div id=v></div></div><svg id=w width=60 height=40 style="border:2px solid"><rect id=x x=5 y=6 width=20 height=20 /></svg>)_", R"_((()=>{const o=[];document.getElementById('u').scrollTop=15;for(const i of 'pqtuvwx'){const e=document.getElementById(i),r=e.getBoundingClientRect(),f=v=>{if(v.target===e)o.push([i,(v.clientX-r.x).toFixed(0),(v.clientY-r.y).toFixed(0),v.offsetX,v.offsetY].join(' '))};document.addEventListener('mousemove',f);
+e.dispatchEvent(new MouseEvent('mousemove',{clientX:Math.round(r.x)+10,clientY:Math.round(r.y)+9,bubbles:true}));document.removeEventListener('mousemove',f)}
+document.onmousemove=v=>o.push('doc '+v.offsetX);document.dispatchEvent(new MouseEvent('mousemove',{clientX:33,clientY:4}));return o.map((v,n)=>n+' '+v).join('\n')})())_", R"_(0 p 10 9 7 6
+1 q 10 9 9 8
+2 t 10 9 3 3
+3 u 10 9 7 6
+4 v 10 9 10 9
+5 w 10 9 8 7
+6 x 10 9 15 15
+7 doc 33)_"},
+             Case{R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}#p{zoom:2;width:100px;height:50px;padding:5px;border:3px solid;margin:10px}#q{width:40px;height:20px;border:1px solid}</style><div id=p><div id=q></div></div>)_", R"_((()=>{const o=[],p=document.getElementById('p'),q=document.getElementById('q');for(const e of [p,q])e.addEventListener('mousemove',v=>o.push([v.currentTarget.id,v.target.id,v.clientX,v.clientY,v.pageX,v.offsetX,v.offsetY,v.screenX].join(' ')));
+q.dispatchEvent(new MouseEvent('mousemove',{clientX:60,clientY:50,bubbles:true}));const r=q.getBoundingClientRect(),c=getComputedStyle(q),l=q.getClientRects()[0];
+o.push([r.x,r.y,r.width,r.height,l.width,q.offsetWidth,q.clientWidth,q.clientLeft,q.offsetLeft,c.width,c.borderTopWidth,document.elementFromPoint(60,50).id,document.elementFromPoint(25,20).id,document.elementFromPoint(250,125)?.id].join(' '));return o.map((v,i)=>i+' '+v).join('\n')})())_", R"_(0 q q 60 50 60 22 12 0
+1 p q 60 50 60 22 12 0
+2 36 36 84 44 84 42 40 1 18 40px 1px q p p)_"},
+             Case{R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial;height:3000px}.s{width:200px;height:100px;overflow:auto;scrollbar-width:none}.s>p{margin:0;height:80px}h4{margin:0;height:20px;position:sticky;top:0}</style>
+<div style="height:50px"></div>
+<div class=s id=a><p>1</p><h4 id=h1>x</h4><p id=t1>2</p><h4 id=h2>y</h4><p id=t2>3</p><p>4</p></div>
+<div class=s id=b style="position:relative"><p>1</p><h4 id=h3>x</h4><p id=t3>2</p><p>4</p><div class=s id=c><p>5</p><p id=t4>6</p></div><p>7</p></div>
+<div class=s id=z style="zoom:.5"><p>1</p><h4 id=h5>x</h4><p id=t5>2</p><p>3</p><p>4</p></div>
+<div id=m style="zoom:2;width:50px;height:30px;padding:3px"><b id=mb>m</b></div>
+<h4 id=h6 style="top:7px">page</h4><div style="height:900px"></div><p id=t6>far</p>)_", R"_((()=>{const o=[],all=['a','h1','t1','h2','t2','h3','t3','c','t4','h5','t5','m','mb','h6','t6'].map(i=>document.getElementById(i)),$=i=>document.getElementById(i);
+const say=w=>o.push(w+' '+all.map(e=>{const r=e.getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(v=>+v.toFixed(1)).join()+'/'+e.offsetTop+','+e.offsetLeft}).join(' ')+' | '+['a','b','c','z'].map(i=>$(i).scrollTop).join()+','+scrollY);
+say('0');$('a').scrollTop=90;say('1');$('b').scrollTop=60;say('2');$('t4').scrollIntoView();say('3');$('t2').scrollIntoView({block:'nearest'});say('4');$('t5').scrollIntoView({block:'center'});say('5');$('z').scrollTop=35;say('6');
+scrollTo(0,500);say('7');$('a').scrollTop=$('t1').offsetTop-$('a').offsetTop;say('8');$('z').scrollTop=$('t5').offsetTop-$('z').offsetTop;say('9');$('t6').scrollIntoView();say('10');scrollTo(0,0);
+return o.join('\n')})())_", R"_(0 0,50,200,100/50,0 0,130,200,20/130,0 0,150,200,80/150,0 0,230,200,20/230,0 0,250,200,80/250,0 0,230,200,20/80,0 0,250,200,80/100,0 0,410,200,100/260,0 0,490,200,80/340,0 0,290,100,10/580,0 0,300,100,40/600,0 0,300,112,72/150,0 6,308,28.5,36/154,3 0,372,1265,20/372,0 0,1308,1265,20/1308,0 | 0,0,0,0,0
+1 0,50,200,100/50,0 0,50,200,20/140,0 0,60,200,80/150,0 0,140,200,20/230,0 0,160,200,80/250,0 0,230,200,20/80,0 0,250,200,80/100,0 0,410,200,100/260,0 0,490,200,80/340,0 0,290,100,10/580,0 0,300,100,40/600,0 0,300,112,72/150,0 6,308,28.5,36/154,3 0,372,1265,20/372,0 0,1308,1265,20/1308,0 | 90,0,0,0,0
+2 0,50,200,100/50,0 0,50,200,20/140,0 0,60,200,80/150,0 0,140,200,20/230,0 0,160,200,80/250,0 0,170,200,20/80,0 0,190,200,80/100,0 0,350,200,100/260,0 0,430,200,80/340,0 0,290,100,10/580,0 0,300,100,40/600,0 0,300,112,72/150,0 6,308,28.5,36/154,3 0,372,1265,20/372,0 0,1308,1265,20/1308,0 | 90,60,0,0,0
+3 0,-100,200,100/50,0 0,-100,200,20/140,0 0,-90,200,80/150,0 0,-10,200,20/230,0 0,10,200,80/250,0 0,0,200,20/280,0 0,-180,200,80/100,0 0,-20,200,100/260,0 0,0,200,80/340,0 0,140,100,10/580,0 0,150,100,40/600,0 0,150,112,72/150,0 6,158,28.5,36/154,3 0,222,1265,20/372,0 0,1158,1265,20/1308,0 | 90,280,60,0,150
+4 0,-20,200,100/50,0 0,-20,200,20/230,0 0,-100,200,80/150,0 0,-20,200,20/230,0 0,0,200,80/250,0 0,80,200,20/280,0 0,-100,200,80/100,0 0,60,200,100/260,0 0,80,200,80/340,0 0,220,100,10/580,0 0,230,100,40/600,0 0,230,112,72/150,0 6,238,28.5,36/154,3 0,302,1265,20/372,0 0,1238,1265,20/1308,0 | 180,280,60,0,70
+5 0,50,200,100/50,0 0,50,200,20/230,0 0,-30,200,80/150,0 0,50,200,20/230,0 0,70,200,80/250,0 0,150,200,20/280,0 0,-30,200,80/100,0 0,130,200,100/260,0 0,150,200,80/340,0 0,250,100,10/590,0 0,255,100,40/600,0 0,300,112,72/150,0 6,308,28.5,36/154,3 0,372,1265,20/372,0 0,1308,1265,20/1308,0 | 180,280,60,90,0
+6 0,50,200,100/50,0 0,50,200,20/230,0 0,-30,200,80/150,0 0,50,200,20/230,0 0,70,200,80/250,0 0,150,200,20/280,0 0,-30,200,80/100,0 0,130,200,100/260,0 0,150,200,80/340,0 0,272,100,10/580,0 0,282,100,40/600,0 0,300,112,72/150,0 6,308,28.5,36/154,3 0,372,1265,20/372,0 0,1308,1265,20/1308,0 | 180,280,60,36,0
+7 0,-450,200,100/50,0 0,-450,200,20/230,0 0,-530,200,80/150,0 0,-450,200,20/230,0 0,-430,200,80/250,0 0,-350,200,20/280,0 0,-530,200,80/100,0 0,-370,200,100/260,0 0,-350,200,80/340,0 0,-228,100,10/580,0 0,-218,100,40/600,0 0,-200,112,72/150,0 6,-192,28.5,36/154,3 0,7,1265,20/507,0 0,808,1265,20/1308,0 | 180,280,60,36,500
+8 0,-450,200,100/50,0 0,-450,200,20/150,0 0,-450,200,80/150,0 0,-370,200,20/230,0 0,-350,200,80/250,0 0,-350,200,20/280,0 0,-530,200,80/100,0 0,-370,200,100/260,0 0,-350,200,80/340,0 0,-228,100,10/580,0 0,-218,100,40/600,0 0,-200,112,72/150,0 6,-192,28.5,36/154,3 0,7,1265,20/507,0 0,808,1265,20/1308,0 | 100,280,60,36,500
+9 0,-450,200,100/50,0 0,-450,200,20/150,0 0,-450,200,80/150,0 0,-370,200,20/230,0 0,-350,200,80/250,0 0,-350,200,20/280,0 0,-530,200,80/100,0 0,-370,200,100/260,0 0,-350,200,80/340,0 0,-250,100,10/600,0 0,-250,100,40/600,0 0,-200,112,72/150,0 6,-192,28.5,36/154,3 0,7,1265,20/507,0 0,808,1265,20/1308,0 | 100,280,60,100,500
+10 0,-1258,200,100/50,0 0,-1258,200,20/150,0 0,-1258,200,80/150,0 0,-1178,200,20/230,0 0,-1158,200,80/250,0 0,-1158,200,20/280,0 0,-1338,200,80/100,0 0,-1178,200,100/260,0 0,-1158,200,80/340,0 0,-1058,100,10/600,0 0,-1058,100,40/600,0 0,-1008,112,72/150,0 6,-1000,28.5,36/154,3 0,7,1265,20/1315,0 0,0,1265,20/1308,0 | 100,280,60,100,1308)_"},
+         }) {
+        Browser b(1265, 744, true);
+        b.load_html(c.page, Url::parse("https://builtin.test/"));
+        b.update();
+        std::string out, err;
+        CHECK(b.js_engine().eval(c.script, &out, &err));
+        CHECK(out == c.want);
+        if (out != c.want) std::fprintf(stderr, "places: %s\n  want: %s\n%s\n", out.c_str(), c.want, err.c_str());
+    }
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9903,6 +10094,11 @@ void run_css_tests() {
     test_line_order();
     test_static_positions_rtl();
     test_boxes_right_to_left();
+    test_absolute_in_grid_area();
+    test_offsets_in_scrollers();
+    test_zoom();
+    test_zoom_places();
+    test_places_for_scripts();
     test_text_direction();
     test_space_kerning();
     test_anchors();

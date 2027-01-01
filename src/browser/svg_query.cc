@@ -34,7 +34,7 @@ bool Browser::svg_query(Node& n, int what, float at, std::vector<float>& out) {
         view.w = box->content_box.w;
         view.h = box->content_box.h;
         view.shown = true;
-        view.colors = {box->style->color, box->style->svg_fill, box->style->svg_fill_current, box->style->dark, box->style->svg};
+        view.colors = {box->style->color, box->style->svg_fill, box->style->svg_fill_current, box->style->dark, box->style->svg, box->style->zoom};
         view.vars = box->style->custom_props;
     }
     if (!svg_geometry(&n, ask, at, view, &_fonts, out)) return false;

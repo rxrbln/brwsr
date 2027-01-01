@@ -468,13 +468,13 @@ Rect fill_box_rect(const LayoutBox& box, FillBox which) {
 
 struct FillArea {
     Rect border, padding, content;
-    float font_size = 16.0f;
+    float font_size = 16.0f, zoom = 1.0f;
     CornerRadii radii; // of the border box
     const LayoutBox* sliced = nullptr; // a part of a box
     Rect scrolled; // all that scrolls in it, for background-attachment: local
 
     explicit FillArea(const LayoutBox& box)
-        : border(box.border_box), padding(fill_box_rect(box, FillBox::Padding)), content(box.content_box), font_size(box.style->font_size),
+        : border(box.border_box), padding(fill_box_rect(box, FillBox::Padding)), content(box.content_box), font_size(box.style->font_size), zoom(box.style->zoom),
           radii(box.style->resolve_border_radii(border.w, border.h)), sliced(box.slice ? &box : nullptr) {
         const Rect range = box.scroll_range();
         if (range.w > 0.0f || range.h > 0.0f) scrolled = {padding.x + range.x - box.scroll_left, padding.y + range.y - box.scroll_top, padding.w + range.w, padding.h + range.h};
@@ -516,8 +516,8 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const Fill
 
     // A gradient has neither size nor ratio, an SVG may lack them; the area is in place of a missing size
     const NaturalSize natural = gradient ? NaturalSize{false, false, false} : loaded->natural;
-    const float nw = natural.w || natural.ratio ? static_cast<float>(loaded->width) : area.w;
-    const float nh = natural.h || natural.ratio ? static_cast<float>(loaded->height) : area.h;
+    const float nw = natural.w || natural.ratio ? static_cast<float>(loaded->width) * box.zoom : area.w;
+    const float nh = natural.h || natural.ratio ? static_cast<float>(loaded->height) * box.zoom : area.h;
     const FillSize size = FillStyle::at(fs.sizes, i, FillSize{});
     auto length = [&](const Length& l, float ref) { return std::max(0.0f, l.resolve(ref, box.font_size, 16.0f, area.w, area.h)); };
     const bool has_w = size.kind == BgSize::Explicit && !size.w.is_auto(), has_h = size.kind == BgSize::Explicit && !size.h.is_auto();
@@ -858,8 +858,8 @@ bool paint_border_image(const LayoutBox& box, const Rect& bb, float op, std::vec
         image = gradient_tile(full, static_cast<int>(std::ceil(iw)), static_cast<int>(std::ceil(ih)));
     } else {
         const NaturalSize& natural = box.border_image->natural;
-        if (natural.w || natural.ratio) iw = static_cast<float>(box.border_image->width);
-        if (natural.h || natural.ratio) ih = static_cast<float>(box.border_image->height);
+        if (natural.w || natural.ratio) iw = static_cast<float>(box.border_image->width) * st.zoom;
+        if (natural.h || natural.ratio) ih = static_cast<float>(box.border_image->height) * st.zoom;
         image = svg_at_size(box.border_image, iw, ih);
     }
     if (!image || iw <= 0.0f || ih <= 0.0f) return false;
@@ -1095,7 +1095,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         const bool beyond = draw_img == box.image && draw_img->svg_reach != SvgReach{};
         cmd.rect = beyond ? box.picture_rect() : cb;
         cmd.image = std::move(draw_img);
-        const float density = box.node && box.node->tag == "img" ? std::max(1e-3f, box.node->img_density) : 1.0f;
+        const float density = (box.node && box.node->tag == "img" ? std::max(1e-3f, box.node->img_density) : 1.0f) / st.zoom;
         cmd.object = fit_object(st, cb, static_cast<float>(cmd.image->width) / density, static_cast<float>(cmd.image->height) / density, cmd.image->natural);
         if (const Rect& o = cmd.object.empty() ? cb : cmd.object; cmd.image->svg_doc) cmd.image = svg_at_size(cmd.image, o.w, o.h);
         if (beyond) cmd.object = cmd.rect;

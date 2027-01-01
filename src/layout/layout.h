@@ -149,7 +149,8 @@ struct LayoutBox {
     // Of many children in the order of painting: around 16 in the first level, around 16 of those in the next
     struct HitArea { float l, t, r, b; };
     mutable std::unique_ptr<std::vector<std::vector<HitArea>>> hit_areas; // made by the first hit test
-    std::unique_ptr<std::pair<std::vector<float>, std::vector<float>>> grid_tracks; // used columns and rows of a grid
+    struct GridTracks { std::vector<float> cols, rows, col_at, row_at; }; // sizes, and distances from the start of the content box
+    std::unique_ptr<GridTracks> grid_tracks; // the used ones of a grid
     std::vector<const LayoutBox*> top_layer_boxes() const; // of a root box, from the lowest
     std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
 

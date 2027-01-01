@@ -425,7 +425,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "scroll-padding-block-start", "scroll-padding-inline-end", "scroll-padding-inline-start", "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type", "resize", "scrollbar-color", "scrollbar-gutter", "scrollbar-width", "tab-size", "table-layout", "text-align",
             "text-align-last", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-indent", "text-overflow", "text-shadow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
             "transform", "transform-origin", "transform-style", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
-            "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "word-spacing", "writing-mode", "z-index", "-webkit-border-image", "-webkit-line-clamp", "-webkit-text-fill-color",
+            "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "word-spacing", "writing-mode", "z-index", "zoom", "-webkit-border-image", "-webkit-line-clamp", "-webkit-text-fill-color",
             "-webkit-text-stroke-color", "-webkit-text-stroke-width"};
         add_text_properties(v);
         // What the cascade keeps as text comes in between

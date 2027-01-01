@@ -663,7 +663,7 @@ std::vector<size_t> balance_lines(const std::vector<BreakUnit>& units, float fir
 
 constexpr float kCheckSize = 13.0f; // of check boxes and radio buttons
 
-SvgColors svg_colors(const ComputedStyle& st) { return {st.color, st.svg_fill, st.svg_fill_current, st.dark, st.svg.drawn()}; }
+SvgColors svg_colors(const ComputedStyle& st) { return {st.color, st.svg_fill, st.svg_fill_current, st.dark, st.svg.drawn(), st.zoom}; }
 
 struct LayoutCtx {
     const StyleMap&   styles;
@@ -1278,7 +1278,7 @@ struct LayoutCtx {
 
     // Room beside the text of a <select>: its inner padding and the arrow, or the scrollbar of a list
     static float select_room(const Node* n, const ComputedStyle& st) {
-        return n->list_rows() > 0 ? 19.0f : st.appearance_none ? 0.0f : 20.0f;
+        return n->list_rows() > 0 ? 19.0f * st.zoom : st.appearance_none ? 0.0f : 20.0f * st.zoom;
     }
 
     static bool is_flex_or_grid(Display d) {
@@ -1576,6 +1576,8 @@ struct LayoutCtx {
     bool natural_size(const Node* n, float& w, float& h, bool& ratio_only) const {
         const bool own = own_size(n, w, h, ratio_only);
         const ComputedStyle& st = style_of(n);
+        w *= st.zoom;
+        h *= st.zoom;
         if (st.aspect_ratio <= 0.0f || (st.aspect_ratio_auto && own && w > 0.0f && h > 0.0f)) return own;
         if (w <= 0.0f) w = h > 0.0f ? h * st.aspect_ratio : 1e-3f * st.aspect_ratio; // without a size almost none, but the ratio
         h = w / st.aspect_ratio;
@@ -3873,7 +3875,7 @@ struct LayoutCtx {
         }
         if (node->is_element() && (node->tag == "input" || node->tag == "select") && !(is_checkbox(node) && st.appearance_none)) {
             std::string_view type = node->attr("type");
-            if (is_checkbox(node) && !st.appearance_none) return clamp_intrinsic_w(node, st, kCheckSize, pad, max_w, unconstrained, depth > 0);
+            if (is_checkbox(node) && !st.appearance_none) return clamp_intrinsic_w(node, st, kCheckSize * st.zoom, pad, max_w, unconstrained, depth > 0);
             if (is_file_field(node)) return clamp_intrinsic_w(node, st, std::ceil(34.0f * measure_text_spaced("0", st)) + pad, pad, max_w, unconstrained, depth > 0); // as in other browsers
             if (is_input_button(node)) {
                 return clamp_intrinsic_w(node, st, measure_text_spaced(apply_text_transform(button_label(node), st.text_transform), st) + len(st.text_indent, 0.0f, st.font_size) + pad, pad, max_w, unconstrained, depth > 0);
@@ -5801,7 +5803,10 @@ struct LayoutCtx {
                         pl.pending_fixed.clear();
                         auto* saved_a = std::exchange(cur_pending_abs, &pl.pending_abs);
                         auto* saved_f = std::exchange(cur_pending_fixed, &pl.pending_fixed);
+                        SubgridTracks same;
+                        if (build_child_subgrid(pl, own, cell_w, ch.mar_l, ch.mar_r, true, eff_row_gap + extra_rgap, same)) pending_subgrid = &same;
                         auto relaid = layout_element_impl(pl.node, cell_w, cell_h, 0.0f, 0.0f, false, ch.border_box.w, ch.border_box.h + dh);
+                        pending_subgrid = nullptr;
                         cur_pending_abs = saved_a;
                         cur_pending_fixed = saved_f;
                         if (relaid) pl.box = std::move(relaid);
@@ -5820,7 +5825,9 @@ struct LayoutCtx {
         }
 
         box.content_box.h = own_h;
-        box.grid_tracks = std::make_unique<std::pair<std::vector<float>, std::vector<float>>>(col_w, row_h);
+        for (float& x : col_x) x -= content_x;
+        for (float& y : row_y) y -= content_y;
+        box.grid_tracks = std::make_unique<LayoutBox::GridTracks>(LayoutBox::GridTracks{col_w, row_h, std::move(col_x), std::move(row_y)});
         last_grid_row_h = std::move(row_h);
     }
 
@@ -7217,6 +7224,35 @@ struct LayoutCtx {
         return al == AlignItems::FlexEnd || (normal && first == 0) ? from + free : from;
     }
 
+    // CSS Grid 9: the area of an absolute box between two lines; `auto` and lines that are not there stay at the padding edges
+    static void narrow_to_lines(const GridLine& a, const GridLine& b, const GridAxisLines& axis, const std::vector<float>& at, const std::vector<float>& size, float& from, float& to) {
+        const int n = static_cast<int>(size.size());
+        int s = a.is_line() ? axis.resolve_line(a, false) : 0, e = b.is_line() ? axis.resolve_line(b, true) : 0;
+        if (s > 0 && b.is_span()) e = axis.span_forward(s, b.span, b.name);
+        else if (e > 0 && a.is_span()) s = axis.span_backward(e, a.span, a.name);
+        if (s > 0 && e > 0 && e < s) std::swap(s, e);
+        if (s > 0 && s == e) e = s + 1;
+        const auto end_of = [&](int track) { return at[static_cast<size_t>(track)] + size[static_cast<size_t>(track)]; };
+        if (n > 0 && s > 0 && s <= n + 1) from = s <= n ? at[static_cast<size_t>(s - 1)] : end_of(n - 1);
+        if (n > 0 && e > 0 && e <= n + 1) to = e > 1 ? end_of(e - 2) : at[0];
+    }
+
+    __attribute__((noinline)) static Rect grid_area_of(const LayoutBox& grid, const ComputedStyle& st, const Rect& padding_box) {
+        const ComputedStyle& gs = *grid.style;
+        const LayoutBox::GridTracks& t = *grid.grid_tracks;
+        const auto axis = [&](bool cols) {
+            const size_t listed = std::max((cols ? gs.grid->cols : gs.grid->rows).size(), static_cast<size_t>(cols ? gs.grid->areas.cols : gs.grid->areas.rows));
+            return GridAxisLines{cols ? &gs.grid->col_lines : &gs.grid->row_lines, &gs.grid->areas, cols, static_cast<int>(is_subgrid(gs, cols) ? (cols ? t.cols : t.rows).size() : listed)};
+        };
+        const Rect& in = grid.content_box;
+        const bool rtl = gs.direction == Direction::Rtl;
+        float x0 = rtl ? in.x + in.w - padding_box.x - padding_box.w : padding_box.x - in.x, x1 = x0 + padding_box.w;
+        float y0 = padding_box.y - in.y, y1 = y0 + padding_box.h;
+        narrow_to_lines(st.grid->col_start, st.grid->col_end, axis(true), t.col_at, t.cols, x0, x1);
+        narrow_to_lines(st.grid->row_start, st.grid->row_end, axis(false), t.row_at, t.rows, y0, y1);
+        return {rtl ? in.x + in.w - x1 : in.x + x0, in.y + y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+    }
+
     void resolve_pending_oof(std::vector<PendingOof>& items, const Rect& cb_rect, bool is_fixed_pass, const LayoutBox* block = nullptr) {
         std::vector<LayoutBox*> touched;
         Anchors anchors;
@@ -7228,8 +7264,10 @@ struct LayoutCtx {
                 if (std::find(top_nodes.begin(), top_nodes.end(), item.node) == top_nodes.end()) top_nodes.push_back(item.node);
                 continue;
             }
-            const Rect whole = is_fixed_pass ? Rect{0.0f, 0.0f, vw, vh} : Rect{cb_rect.x, cb_rect.y, std::max(cb_rect.w, 0.0f), std::max(cb_rect.h, 0.0f)};
+            Rect whole = is_fixed_pass ? Rect{0.0f, 0.0f, vw, vh} : Rect{cb_rect.x, cb_rect.y, std::max(cb_rect.w, 0.0f), std::max(cb_rect.h, 0.0f)};
             const ComputedStyle& own = style_of(item.node);
+            const bool in_area = block == item.parent_box && block->grid_tracks;
+            if (in_area) whole = grid_area_of(*block, own, whole);
             const bool anchored = own.anchor && own.anchor->places();
             if (anchored && !std::exchange(anchors_known, true)) find_anchors(block ? *block : *item.parent_box, is_fixed_pass && !block, anchors);
             // Without a try that fits it is the first one
@@ -7317,8 +7355,8 @@ struct LayoutCtx {
                     const AlignItems al = used_align(plain_align(self != AlignItems::Auto ? self : items), 0.0f);
                     return al == AlignItems::Center ? space * 0.5f : al == AlignItems::FlexEnd ? space : 0.0f;
                 };
-                Rect area = pbox.content_box;
-                if (pbox.style->position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
+                Rect area = in_area ? whole : pbox.content_box;
+                if (!in_area && pbox.style->position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
                     area = {area.x - pbox.pad_l, area.y - pbox.pad_t, area.w + pbox.pad_l + pbox.pad_r, area.h + pbox.pad_t + pbox.pad_b};
                 if (auto_x) {
                     const AlignItems al = justify_at(plain_align(ost.justify_self != AlignItems::Auto ? ost.justify_self : pbox.style->justify_items), 0.0f, pbox.style->direction == Direction::Rtl);
@@ -7788,7 +7826,7 @@ struct LayoutCtx {
             box->content_box.h = 16.0f;
             if (st.before_style || st.after_style) move_to_ends(*box);
         }
-        else if (is_checkbox(node) && !st.appearance_none) box->content_box.h = kCheckSize;
+        else if (is_checkbox(node) && !st.appearance_none) box->content_box.h = kCheckSize * st.zoom;
         else if (is_file_field(node)) fit_file_name(*box);
 
         if (const float h = contained_h(node, st); h >= 0.0f) box->content_box.h = h;
@@ -9138,7 +9176,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         }
     }
 
-    ctx.root_font = ctx.style_of(root_elem).font_size;
+    ctx.root_font = ctx.style_of(root_elem).root_size();
     ctx.page_x = doc.page_x;
     ctx.page_y = doc.page_y;
     auto root_box = ctx.layout_element(root_elem, viewport_w, viewport_h, 0.0f, 0.0f, false);

@@ -37,6 +37,7 @@ struct SvgColors {
     bool  fill_is_current = false;
     bool  dark = false; // the color scheme
     SvgValuesRef values = {}; // strokes and the rest
+    float zoom = 1.0f; // pixels for a user unit, if nothing else gives the scale
     bool  operator==(const SvgColors&) const = default;
 };
 
