@@ -1987,7 +1987,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                              },
                              [this](Node& n, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how) {
                                  scroll_into_view(n, block, inline_, how);
-                             }});
+                             },
+                             [this](Node& n, float& x, float& y) { return point_in(n, x, y); }});
     _js.set_animation_handlers({[this] { return timeline_ms(); },
                                 [this](uint64_t id, JsEngine::ScriptAnimation&& a) { return set_script_animation(id, std::move(a)); },
                                 [this](uint64_t id) { drop_script_animation(id); },
@@ -3797,7 +3798,8 @@ bool Browser::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
 
 bool Browser::offset_from(Node& n, Node* parent, float& x, float& y) {
     if (n.connected) show_content_of(n);
-    const LayoutBox* layout = n.connected ? flushed_layout(n) : nullptr;
+    IframeState* fr = nullptr;
+    const LayoutBox* layout = n.connected ? flushed_layout(n, &fr) : nullptr;
     Rect r;
     std::vector<Rect> lines;
     if (const auto st = _styles.find(&n); st != _styles.end() && st->second.display == Display::Contents) return false; // no box
@@ -3817,10 +3819,35 @@ bool Browser::offset_from(Node& n, Node* parent, float& x, float& y) {
         }
         r.x -= b->moved_x;
         r.y -= b->moved_y;
+        if (b->is_sticky) r.y += b->sticky.at(fr ? fr->scroll_y : _scroll_y) - b->sticky.orig;
     }
     const Rect from = outer ? outer->padding_box() : Rect{};
     x = r.x - from.x + (outer ? outer->scroll_left : 0.0f);
     y = r.y - from.y + (outer ? outer->scroll_top : 0.0f);
+    return true;
+}
+
+// CSSOM View 9: a place in the window, in the coordinates of a box from its padding edge
+bool Browser::point_in(Node& n, float& x, float& y) {
+    const Node* shown = &n;
+    for (const Node* p = &n; p && p->is_element() && (p == &n || in_svg(p)); p = p->parent) if (p->tag == "svg") shown = p; // its parts have no boxes
+    IframeState* fr = nullptr;
+    const LayoutBox* layout = n.connected ? flushed_layout(n, &fr) : nullptr;
+    const LayoutBox* box = layout ? layout->find_box(shown) : nullptr;
+    Rect r;
+    if (!layout || (!box && !layout->screen_rect(shown, r))) return false;
+    float sx = fr ? 0.0f : _scroll_x, sy = fr ? fr->scroll_y : _scroll_y;
+    scrolled_by(*layout, fr ? fr->styles : _styles, shown, sx, sy);
+    x += sx;
+    y += sy;
+    if (box) {
+        Planar back;
+        if (!page_mapping(*box).invert(back) || !back.map(x, y)) return false;
+        r = box->border_box;
+    }
+    const ComputedStyle* st = style_of(*shown);
+    x -= r.x + (st ? st->border_left : 0.0f);
+    y -= r.y + (st ? st->border_top : 0.0f);
     return true;
 }
 

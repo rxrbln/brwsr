@@ -24927,6 +24927,18 @@ void init_dom_bindings(DomBridge* b) {
         arr->data[1] = fromNum(y);
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_offset"));
+    // (element, x, y in the window) -> [x, y] or null
+    set_hook(b, rt, "__brwsr_local_point", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && br->scrolling && br->scrolling->to_local && argc > 2 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !isNum(a[1]) || !isNum(a[2])) return JS_NULL;
+        float x = static_cast<float>(asNum(a[1])), y = static_cast<float>(asNum(a[2]));
+        if (!with_layout_grace(*r, *br, [&] { return br->scrolling->to_local(*n, x, y); })) return JS_NULL;
+        JSArray* arr = r->newArray(2);
+        arr->data[0] = fromNum(x);
+        arr->data[1] = fromNum(y);
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_local_point"));
     // (element or document, x, y, behavior); NaN stays as it is
     set_hook(b, rt, "__brwsr_scroll_to", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
