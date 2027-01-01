@@ -431,6 +431,42 @@ void test_event_paths() {
     CHECK(p.expect("document.body.focus(); [l.assignedSlot, q.firstChild.assignedSlot === T.getElementById('s2')].join()", ",true"));
 }
 
+// DOM 4.2.3, 4.4, 5: what is no node, and what does not fit at its place
+void test_node_arguments() {
+    Page p("<!doctype html><html><head></head><body><p id=a>x<b id=b></b></p><i id=c></i></body></html>");
+    p.eval("var $ = (i) => document.getElementById(i), a = $('a'), b = $('b'), c = $('c'), fails = (f) => { try { f(); return 'none'; } catch (e) { return e instanceof DOMException ? e.name : e.constructor.name; } },"
+           "all = (...f) => f.map(fails).join(), r = document.createRange(), attr = a.getAttributeNode('id'), text = () => document.createTextNode('t'), frag = (...n) => { const f = document.createDocumentFragment(); f.append(...n); return f; }; 0");
+    CHECK(p.expect("['x', 5, {}, null, undefined, {nodeType: 1}, window].map(v => all(() => a.appendChild(v), () => a.insertBefore(v, null), () => a.removeChild(v), () => a.replaceChild(v, b), () => a.replaceChild(b, v),"
+                   "() => document.adoptNode(v), () => document.importNode(v), () => a.compareDocumentPosition(v), () => r.selectNode(v), () => r.setStart(v, 0), () => r.insertNode(v), () => r.surroundContents(v), () => r.intersectsNode(v),"
+                   "() => r.isPointInRange(v, 0), () => document.createTreeWalker(v), () => getSelection().containsNode(v), () => a.insertAdjacentElement('beforeend', v))).join('|').split(/[,|]/).filter(n => n !== 'TypeError').length", "0"));
+    CHECK(p.expect("all(() => a.appendChild(), () => a.insertBefore(b), () => a.insertBefore(b, 'x'), () => a.contains('x'), () => a.contains(), () => document.contains(5), () => a.isSameNode({}), () => a.isEqualNode('x'), () => Node.prototype.appendChild.call({}, b))",
+                   "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError"));
+    CHECK(p.expect("[a.contains(null), a.contains(undefined), a.isSameNode(null), a.isEqualNode(null), a.insertBefore(b, undefined) === b, a.contains(b), document.contains(a), a.compareDocumentPosition(b), a.innerHTML].join()",
+                   "false,false,false,false,true,true,true,20,x<b id=\"b\"></b>"));
+    // Nodes that do not fit
+    CHECK(p.expect("all(() => b.appendChild(a), () => a.appendChild(document), () => a.firstChild.appendChild(c), () => a.appendChild(attr), () => a.appendChild(document.doctype), () => a.insertBefore(b, c), () => a.removeChild(c), () => a.replaceChild(b, c), () => a.removeChild(attr))",
+                   "HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,NotFoundError,NotFoundError,NotFoundError,NotFoundError"));
+    for (const char* doc : {"document", "document.implementation.createHTMLDocument('t')"})
+        CHECK(p.expect(("var d = " + std::string(doc) + ", h = d.documentElement; all(() => d.appendChild(text()), () => d.appendChild(document.createElement('p')), () => d.append('x'), () => d.insertBefore(d.createComment('k'), h), () => d.insertBefore(frag(text()), h),"
+                       "() => d.insertBefore(document.implementation.createDocumentType('html', '', ''), h), () => d.replaceChild(frag(document.createElement('i'), document.createElement('u')), h), () => d.replaceChild(text(), h), () => d.replaceChild(h, d.doctype), () => d.appendChild(frag()))"
+                       " + [...d.childNodes].map(n => n.nodeType)").c_str(), "HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,none,HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,HierarchyRequestError,none10,8,1"));
+    CHECK(p.expect("h.remove(); var o = d.appendChild(document.createElement('o')); d.doctype.remove(); const t = document.implementation.createDocumentType('o:x', 'p', 's'); d.insertBefore(t, o);"
+                   "[d.doctype === t, t.name, t.publicId, t.systemId, t.nodeType, t.parentNode === d, fails(() => d.appendChild(document.implementation.createDocumentType('y', '', ''))), d.replaceChild(h, o) === o, d.documentElement === h].join()",
+                   "true,o:x,p,s,10,true,HierarchyRequestError,true,true"));
+    CHECK(p.expect("const x = document.implementation.createDocument('urn:n', 'root', document.implementation.createDocumentType('root', '', 'r.dtd'));"
+                   "[x.doctype.systemId, x.documentElement.localName, x.childNodes.length, new XMLSerializer().serializeToString(x), all(() => document.implementation.createDocumentType('a b', '', ''), () => document.implementation.createDocumentType('a'), () => document.implementation.createDocument('', '', 'x'))].join('|')",
+                   "r.dtd|root|2|<!DOCTYPE root SYSTEM \"r.dtd\"><root xmlns=\"urn:n\"/>|InvalidCharacterError,TypeError,TypeError"));
+    // Another document
+    CHECK(p.expect("var e = document.implementation.createHTMLDocument('e'), m = e.createElement('div'); m.innerHTML = '<s>1</s>'; e.body.append(m); const k = document.importNode(m), l = document.importNode(m, true);"
+                   "[k.ownerDocument === document, k.childNodes.length, l.innerHTML, m.parentNode === e.body, document.adoptNode(m) === m, m.parentNode, m.ownerDocument === document, m.firstChild.ownerDocument === document, e.body.childNodes.length].join()",
+                   "true,0,<s>1</s>,true,true,,true,true,0"));
+    CHECK(p.expect("all(() => document.adoptNode(document), () => document.importNode(e), () => document.adoptNode(m.attachShadow({mode: 'open'})), () => document.importNode(m.shadowRoot)) + (document.adoptNode(attr) === attr)",
+                   "NotSupportedError,NotSupportedError,HierarchyRequestError,NotSupportedErrortrue"));
+    CHECK(p.expect("r.selectNodeContents(a); all(() => r.compareBoundaryPoints(0, {}), () => r.compareBoundaryPoints(4, r), () => r.comparePoint(m, 0), () => r.comparePoint(a, 9), () => r.surroundContents(document), () => r.setStart(a, 9))"
+                   " + [r.isPointInRange(m, 0), r.isPointInRange(a, 1), r.intersectsNode(m), r.intersectsNode(b), r.compareBoundaryPoints(0, r)]",
+                   "TypeError,NotSupportedError,WrongDocumentError,IndexSizeError,InvalidNodeTypeError,IndexSizeErrorfalse,true,false,true,0"));
+}
+
 // HTML 4.10.5.4: the value of a button, a hidden field or a checkbox is its attribute
 void test_input_values() {
     Page p("<html><body><form id=f><input id=c type=checkbox name=c checked><input id=r type=radio name=r value=1 checked><input id=h type=hidden name=h value=x><input id=t name=t value=y></form></body></html>");
@@ -1248,6 +1284,7 @@ void run_web_api_tests() {
     test_input_values();
     test_retargeting();
     test_event_paths();
+    test_node_arguments();
     test_svg_names();
     test_attribute_and_text_nodes();
     test_performance();

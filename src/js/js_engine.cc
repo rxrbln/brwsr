@@ -268,6 +268,7 @@ struct DomBridge {
     JSObject*   text_proto = nullptr;
     JSObject*   comment_proto = nullptr;
     JSObject*   doctype_proto = nullptr;
+    JSObject*   node_proto = nullptr;
     JSObject*   fragment_proto = nullptr;
     JSObject*   html_document_proto = nullptr;
     JSObject*   xml_document_proto = nullptr;
@@ -2306,11 +2307,59 @@ bool detach_to_bridge(DomBridge* br, Node* n) {
 }
 
 // DOM "ensure pre-insertion validity"; throws, so call it before anything with a destructor is alive
-void check_insertion(JSRuntime* r, const Node* parent, const Node* child, const Node* ref) {
-    if (is_host_including_ancestor(get_bridge(r), child, parent))
-        r->throwVal(makeDomError(r, "HierarchyRequestError", "The new child node contains the parent"));
+// Argument `i` of a method, which has to be a node. Null for null, if that may be, and for an Attr, which has no Node
+Node* node_arg(JSRuntime* r, const JSVal* a, u32 argc, u32 i, bool nullable = false) {
+    if (argc <= i) r->throwTypeError(std::to_string(i + 1) + (i ? " arguments" : " argument") + " required, but only " + std::to_string(argc) + " present.");
+    if (nullable && (a[i] == JS_NULL || a[i] == JS_UNDEF)) return nullptr;
+    Node* n = unwrap_node(r, a[i]);
+    if (n) return n;
+    const auto* b = get_bridge(r);
+    const JSObject* o = b && isTag(a[i], TAG_OBJ) ? asPtr<JSObject>(a[i]) : nullptr;
+    while (o && o != b->node_proto) o = o->proto;
+    if (!o) r->throwTypeError("parameter " + std::to_string(i + 1) + " is not of type 'Node'.");
+    return nullptr;
+}
+
+Node* this_node(JSRuntime* r, JSVal th) {
+    Node* n = unwrap_node(r, th);
+    if (!n) r->throwTypeError("Illegal invocation");
+    return n;
+}
+
+bool is_any_document(const DomBridge* b, const Node* n) { return n->is_document() || is_inert_document(b, n); }
+
+// Whether a document can have `child` before `ref`, or in the place of `replaced`: one doctype, then one element, no text
+bool fits_in_document(const Node* document, const Node* child, const Node* ref, const Node* replaced) {
+    if (child->is_text()) return false;
+    const auto count = [](const Node* of, auto pred) { return std::count_if(of->children.begin(), of->children.end(), [&](const auto& c) { return pred(c.get()); }); };
+    const auto is_doctype = [](const Node* n) { return n->type == NodeType::DocumentType; };
+    const bool doctype = is_doctype(child);
+    if (is_fragment(child)) {
+        if (count(child, [](const Node* n) { return n->is_text(); })) return false;
+        const auto elements = count(child, is_real_element);
+        if (elements != 1) return elements == 0;
+    } else if (!doctype && !is_real_element(child)) return true;
+    if (count(document, [&](const Node* n) { return n != replaced && (doctype ? is_doctype(n) : is_real_element(n)); })) return false;
+    // The other kind has to be on its side of the place
+    bool before = true;
+    for (const auto& c : document->children) {
+        if (c.get() == ref) before = false;
+        if (c.get() != replaced && (doctype ? before && is_real_element(c.get()) : !before && is_doctype(c.get()))) return false;
+    }
+    return true;
+}
+
+// DOM 4.2.3 "ensure pre-insertion validity", and that of replaceChild() with `replaced`
+void check_insertion(JSRuntime* r, const Node* parent, const Node* child, const Node* ref, const Node* replaced = nullptr) {
+    const auto* b = get_bridge(r);
+    const auto refuse = [&](const char* why) { r->throwVal(makeDomError(r, "HierarchyRequestError", why)); };
+    const bool to_document = is_any_document(b, parent);
+    if (!to_document && !parent->is_element()) refuse("This node type does not support this method.");
+    if (child && is_host_including_ancestor(b, child, parent)) refuse("The new child node contains the parent");
     if (ref && ref->parent != parent)
         r->throwVal(makeDomError(r, "NotFoundError", "The reference node is not a child of this node"));
+    if (!child || is_any_document(b, child) || (to_document ? !fits_in_document(parent, child, ref, replaced) : child->type == NodeType::DocumentType))
+        refuse("Nodes of this type may not be inserted here.");
 }
 
 // Converts a selector argument once; throws for an invalid one, so call it before anything with a destructor is alive
@@ -5137,9 +5186,12 @@ R"JS(
     Node[k] = nodeConsts[k];
     Node.prototype[k] = nodeConsts[k];
   }
+  const _checkNode = (v, type = Node, i = 1) => {
+    if (!(v instanceof type)) throw new TypeError('parameter ' + i + " is not of type '" + type.name + "'.");
+    return v;
+  };
   Node.prototype.compareDocumentPosition = function(other) {
-    if (this === other) return 0;
-    if (!other || typeof other !== 'object') return 33; // DISCONNECTED | IMPLEMENTATION_SPECIFIC
+    if (this === _checkNode(other)) return 0;
     const aPath = [];
     for (let n = this; n; n = n.parentNode) aPath.push(n);
     const bPath = [];
@@ -6273,24 +6325,25 @@ R"JS(
   DocumentFragment.prototype.getElementById = function(id) {
     return this.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
   };
-  Element.prototype.insertAdjacentElement = function(pos, el) {
+  const _insertAdjacent = (at, pos, node) => {
     const p = String(pos).toLowerCase();
-    if (p === 'afterbegin') this.insertBefore(el, this.firstChild);
-    else if (p === 'beforeend') this.appendChild(el);
+    if (p === 'afterbegin') at.insertBefore(node, at.firstChild);
+    else if (p === 'beforeend') at.appendChild(node);
     else if (p !== 'beforebegin' && p !== 'afterend') throw new G.DOMException("The value provided ('" + pos + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.", 'SyntaxError');
-    else if (!this.parentNode) return null;
-    else this.parentNode.insertBefore(el, p === 'afterend' ? this.nextSibling : this);
-    return el;
+    else if (!at.parentNode) return null;
+    else at.parentNode.insertBefore(node, p === 'afterend' ? at.nextSibling : at);
+    return node;
   };
+  Element.prototype.insertAdjacentElement = function(pos, el) { return _insertAdjacent(this, pos, _checkNode(el, Element, 2)); };
   Element.prototype.insertAdjacentText = function(pos, text) {
-    this.insertAdjacentElement(pos, G.document.createTextNode(String(text)));
+    _insertAdjacent(this, pos, G.document.createTextNode(String(text)));
   };
   Element.prototype.insertAdjacentHTML = function(pos, html) {
     if (!/^(?:beforebegin|afterbegin|beforeend|afterend)$/i.test(pos))
       throw new G.DOMException("The value provided ('" + pos + "') is not one of 'beforeBegin', 'afterBegin', 'beforeEnd', or 'afterEnd'.", 'SyntaxError');
     if (/^(?:beforebegin|afterend)$/i.test(pos) && (!this.parentNode || this.parentNode.nodeType === 9))
       throw new G.DOMException('The element has no parent.', 'NoModificationAllowedError');
-    this.insertAdjacentElement(pos, _H.__brwsr_parse_fragment(/^(?:afterbegin|beforeend)$/i.test(pos) ? this : this.parentNode, String(html)));
+    _insertAdjacent(this, pos, _H.__brwsr_parse_fragment(/^(?:afterbegin|beforeend)$/i.test(pos) ? this : this.parentNode, String(html)));
   };
   Element.prototype.webkitMatchesSelector = function(sel) { return this.matches(sel); };
   Element.prototype.getBoundingClientRect = function() {
@@ -7925,16 +7978,16 @@ R"JS(
     }
   }
   // Offset of a boundary point; throws as the DOM standard says
+  const _rootOf = (node) => { while (node.parentNode) node = node.parentNode; return node; };
   function _boundary(node, offset) {
-    if (!node || !node.nodeType) throw new TypeError("parameter 1 is not of type 'Node'.");
+    _checkNode(node);
     if (node.nodeType === 10) throw new G.DOMException('The node provided is a doctype.', 'InvalidNodeTypeError');
     const n = offset >>> 0, length = _nodeLength(node);
     if (n > length) throw new G.DOMException('The offset ' + n + " is larger than the node's length (" + length + ').', 'IndexSizeError');
     return n;
   }
   function _parentOf(node) {
-    if (!node || !node.nodeType) throw new TypeError("parameter 1 is not of type 'Node'.");
-    if (!node.parentNode) throw new G.DOMException('the given Node has no parent.', 'InvalidNodeTypeError');
+    if (!_checkNode(node).parentNode) throw new G.DOMException('the given Node has no parent.', 'InvalidNodeTypeError');
     return node.parentNode;
   }
   class Range extends AbstractRange {
@@ -7980,7 +8033,10 @@ R"JS(
       _rangeSet(this, 2, node, 0, node, _nodeLength(node));
     }
     compareBoundaryPoints(how, sourceRange) {
-      if (!sourceRange) return 0;
+      _checkNode(sourceRange, Range, 2);
+      how &= 65535;
+      if (how > 3) throw new G.DOMException('The comparison method provided must be one of START_TO_START, START_TO_END, END_TO_END, or END_TO_START.', 'NotSupportedError');
+      if (_rootOf(this.startContainer) !== _rootOf(sourceRange.startContainer)) throw new G.DOMException('The two Ranges are not in the same tree.', 'WrongDocumentError');
       if (how === Range.START_TO_START) return _comparePoints(this.startContainer, this.startOffset, sourceRange.startContainer, sourceRange.startOffset);
       if (how === Range.START_TO_END) return _comparePoints(this.endContainer, this.endOffset, sourceRange.startContainer, sourceRange.startOffset);
       if (how === Range.END_TO_END) return _comparePoints(this.endContainer, this.endOffset, sourceRange.endContainer, sourceRange.endOffset);
@@ -7988,16 +8044,21 @@ R"JS(
       return 0;
     }
     isPointInRange(node, offset) {
+      if (_rootOf(_checkNode(node)) !== _rootOf(this.startContainer)) return false;
+      _boundary(node, offset);
       return _comparePoints(node, offset | 0, this.startContainer, this.startOffset) >= 0 &&
              _comparePoints(node, offset | 0, this.endContainer, this.endOffset) <= 0;
     }
     comparePoint(node, offset) {
+      if (_rootOf(_checkNode(node)) !== _rootOf(this.startContainer)) throw new G.DOMException('The node provided is not in the same tree as the Range.', 'WrongDocumentError');
+      _boundary(node, offset);
       if (_comparePoints(node, offset | 0, this.startContainer, this.startOffset) < 0) return -1;
       if (_comparePoints(node, offset | 0, this.endContainer, this.endOffset) > 0) return 1;
       return 0;
     }
     intersectsNode(node) {
-      if (!node || !node.parentNode) return false;
+      if (_rootOf(_checkNode(node)) !== _rootOf(this.startContainer)) return false;
+      if (!node.parentNode) return true;
       const idx = _nodeIndex(node);
       return _comparePoints(node.parentNode, idx, this.endContainer, this.endOffset) < 0 &&
              _comparePoints(node.parentNode, idx + 1, this.startContainer, this.startOffset) > 0;
@@ -8131,7 +8192,7 @@ R"JS(
     extractContents() { return this._extractOrClone(true, false); }
     cloneContents() { return this._extractOrClone(false, false); }
     insertNode(node) {
-      if (!node || !this.startContainer) return;
+      _checkNode(node);
       const sc = this.startContainer, so = this.startOffset, isText = sc.nodeType === 3, parent = isText ? sc.parentNode : sc;
       if (!parent || sc === node || sc.nodeType === 8 || sc.nodeType === 7)
         throw new G.DOMException('The start of the range is not a place for this node', 'HierarchyRequestError');
@@ -8144,7 +8205,7 @@ R"JS(
       if (collapsed) this.setEnd(parent, at);
     }
     surroundContents(newParent) {
-      if (!newParent) return;
+      if ([9, 10, 11].includes(_checkNode(newParent).nodeType)) throw new G.DOMException('The node provided is a ' + newParent.nodeName + '.', 'InvalidNodeTypeError');
       const frag = this.extractContents();
       while (newParent.firstChild) newParent.removeChild(newParent.firstChild);
       this.insertNode(newParent);
@@ -8257,6 +8318,7 @@ R"JS(
     selectAllChildren(node) { const r = new Range(); r.selectNodeContents(node); this._select(r); }
     deleteFromDocument() { if (this._ranges.length) this._ranges[0].deleteContents(); }
     containsNode(node, partial) {
+      _checkNode(node);
       return this._ranges.some(r => partial ? r.intersectsNode(node) : (r._isContained(node) || r.startContainer === node || r.endContainer === node));
     }
     toString() {
@@ -8297,7 +8359,7 @@ R"JS(
 
   class TreeWalker {
     constructor(root, whatToShow, filter) {
-      if (!root || typeof root !== 'object') throw new TypeError('TreeWalker root must be a Node');
+      _checkNode(root);
       this.root = root;
       this.whatToShow = (whatToShow === undefined) ? 0xFFFFFFFF : (whatToShow >>> 0);
       this.filter = filter || null;
@@ -8428,7 +8490,7 @@ R"JS(
 
   class NodeIterator {
     constructor(root, whatToShow, filter) {
-      if (!root || typeof root !== 'object') throw new TypeError('NodeIterator root must be a Node');
+      _checkNode(root);
       this.root = root;
       this.whatToShow = (whatToShow === undefined) ? 0xFFFFFFFF : (whatToShow >>> 0);
       this.filter = filter || null;
@@ -12337,18 +12399,18 @@ R"JS(
     }
     createDocument(ns, qn, doctype) {
       const d = _H.__brwsr_new_document(true, '');
+      if (doctype !== null && doctype !== undefined) {
+        if (!(doctype instanceof DocumentType)) throw new TypeError("Failed to execute 'createDocument' on 'DOMImplementation': parameter 3 is not of type 'DocumentType'.");
+        _doRawAppend(d, doctype);
+      }
       if (qn) _doRawAppend(d, G.document.createElementNS(ns, qn));
-      if (doctype) d._doctype = doctype;
       return d;
     }
     createDocumentType(name, pub, sys) {
-      const dt = Object.create(DocumentType.prototype);
-      Object.defineProperty(dt, 'nodeType', { value: 10, enumerable: true, configurable: true });
-      Object.defineProperty(dt, 'nodeName', { value: String(name || ''), enumerable: true, configurable: true });
-      Object.defineProperty(dt, 'name', { value: String(name || ''), enumerable: true, configurable: true });
-      Object.defineProperty(dt, 'publicId', { value: String(pub || ''), enumerable: true, configurable: true });
-      Object.defineProperty(dt, 'systemId', { value: String(sys || ''), enumerable: true, configurable: true });
-      return dt;
+      if (arguments.length < 3) throw new TypeError("Failed to execute 'createDocumentType' on 'DOMImplementation': 3 arguments required, but only " + arguments.length + ' present.');
+      name = String(name);
+      if (/[\0\t\n\f\r >]/.test(name)) throw new G.DOMException("The qualified name provided ('" + name + "') is not valid.", 'InvalidCharacterError');
+      return _H.__brwsr_new_doctype(name, String(pub), String(sys));
     }
     hasFeature() { return true; }
   }
@@ -12845,8 +12907,6 @@ R"JS(
       get() { return _H.__brwsr_base_uri(this) || doc.baseURI; },
       configurable: true
     });
-    Document.prototype.adoptNode = function(n) { return n; };
-    Document.prototype.importNode = function(n, deep) { return (n && typeof n.cloneNode === 'function') ? n.cloneNode(!!deep) : n; };
     Document.prototype.hasFocus = function() { return true; };
     const _written = new WeakMap(); // script -> the last node that it wrote
     Document.prototype.write = function() {
@@ -18883,6 +18943,84 @@ void reset_outputs(DomBridge* br, const Node* form) {
     }
 }
 
+JSVal remove_child(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    Node* parent = this_node(r, th);
+    Node* child = node_arg(r, a, argc, 0);
+    auto* br = get_bridge(r);
+    if (!child || child->parent != parent)
+        r->throwVal(makeDomError(r, "NotFoundError", "The node to be removed is not a child of this node"));
+    Node* enc_sr = slot_shadow_root(parent, child);
+    const uint32_t parent_sr_id = parent->shadow_root ? parent->shadow_root->id : 0;
+    const uint32_t enc_sr_id = enc_sr ? enc_sr->id : 0;
+    const bool removed_slot = enc_sr && (subtree_has_slot(child) || (is_real_element(parent) && parent->tag == "slot"));
+    const bool was_connected_ce = br->has_custom_elements && br->doc &&
+                                  is_connected_node(br->doc->root.get(), child) &&
+                                  subtree_has_custom_tag(child, br->doc);
+    if (remove_node_notify(br, child)) {
+        JSVal ret = a[0];
+        GcFrame gf_ret{r->gcTop, &ret, 1};
+        r->gcTop = &gf_ret;
+        if (parent_sr_id) notify_slot_change_by_id(br, r, parent_sr_id);
+        if (removed_slot && enc_sr_id) notify_slot_change_by_id(br, r, enc_sr_id);
+        if (was_connected_ce) notify_ce_disconnect(br, r, ret);
+        r->gcTop = gf_ret.prev;
+        return ret;
+    }
+    return JS_NULL;
+}
+
+void no_document(JSRuntime* r, const Node* n) {
+    if (is_any_document(get_bridge(r), n)) r->throwVal(makeDomError(r, "NotSupportedError", "The node provided is a document, which may not be adopted or imported."));
+}
+
+JSVal adopt_node(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    Node* n = node_arg(r, a, argc, 0);
+    if (!n) return a[0];
+    no_document(r, n);
+    if (n->shadow_host) r->throwVal(makeDomError(r, "HierarchyRequestError", "The node provided is a shadow root, which may not be adopted."));
+    JSVal roots[3] = {a[0], th, JS_UNDEF};
+    GcFrame gf{r->gcTop, roots, 3};
+    r->gcTop = &gf;
+    auto* br = get_bridge(r);
+    if (n->parent) {
+        roots[2] = wrap_node(br, n->parent);
+        remove_child(r, roots[2], roots, 1);
+        n = unwrap_node(r, roots[0]);
+    }
+    if (const Node* root = document_root(r, br, roots[1]); n && !n->parent && root) {
+        if (root->owner_doc && n->owner_doc != root->owner_doc) root->owner_doc->adopt(n);
+        if (is_inert_document(br, root)) br->made_by[n->id] = root->id;
+        else br->made_by.erase(n->id);
+    }
+    r->gcTop = gf.prev;
+    return roots[0];
+}
+
+JSVal import_node(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    Node* n = node_arg(r, a, argc, 0);
+    if (!n) return a[0];
+    no_document(r, n);
+    if (n->shadow_host) r->throwVal(makeDomError(r, "NotSupportedError", "The node provided is a shadow root, which may not be imported."));
+    auto* br = get_bridge(r);
+    const Node* root = document_root(r, br, th);
+    Document* to = root && root->owner_doc ? static_cast<Document*>(root->owner_doc) : br->doc;
+    auto copy = clone_node(br, to, to, n, argc > 1 && isTruthy(a[1]));
+    Node* made = copy.get();
+    JSVal res = wrap_new_node(r, br, th, std::move(copy));
+    if (br->has_custom_elements && !is_inert_document(br, root) && !(made->is_element() && made->tag == "template") && subtree_has_custom_tag(made, br->doc)) {
+        GcFrame gf{r->gcTop, &res, 1};
+        r->gcTop = &gf;
+        notify_ce_upgrade(br, r, res, false);
+        r->gcTop = gf.prev;
+    }
+    return res;
+}
+
+JSVal document_contains(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    const Node* other = node_arg(r, a, argc, 0, true);
+    return other && is_ancestor(document_root(r, get_bridge(r), th), other) ? JS_TRUE : JS_FALSE;
+}
+
 template <typename ProtoOf>
 void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject* el_proto, JSObject* html_proto, JSObject* data_proto, const ProtoOf& proto_of) {
     JSRuntime* rt = b->rt;
@@ -19614,10 +19752,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     }, "getAttributeNames"));
 
     rt->setObjProp(node_proto, rt->internProp("appendChild"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        Node* parent = this_node(r, th);
+        Node* child = node_arg(r, a, argc, 0);
         auto* br = get_bridge(r);
-        Node* parent = unwrap_node(r, th);
-        Node* child = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
-        if (!br || !parent || !child) return JS_NULL;
         check_insertion(r, parent, child, nullptr);
         const uint32_t parent_id = parent->id;
         const bool track_ce = br->has_custom_elements && br->doc != nullptr;
@@ -19668,11 +19805,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     }, "appendChild"));
 
     rt->setObjProp(node_proto, rt->internProp("insertBefore"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        Node* parent = this_node(r, th);
+        Node* ref = node_arg(r, a, argc, 1, true);
+        Node* child = node_arg(r, a, argc, 0);
         auto* br = get_bridge(r);
-        Node* parent = unwrap_node(r, th);
-        Node* child = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
-        Node* ref = (argc > 1 && a[1] != JS_NULL && a[1] != JS_UNDEF) ? unwrap_node(r, a[1]) : nullptr;
-        if (!br || !parent || !child) return JS_NULL;
         check_insertion(r, parent, child, ref);
         const uint32_t parent_id = parent->id;
         const bool same_as_ref = (child == ref);
@@ -19723,41 +19859,15 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         return ret;
     }, "insertBefore"));
 
-    rt->setObjProp(node_proto, rt->internProp("removeChild"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        Node* parent = unwrap_node(r, th);
-        Node* child = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
-        if (br && parent && child) {
-            if (child->parent != parent)
-                r->throwVal(makeDomError(r, "NotFoundError", "The node to be removed is not a child of this node"));
-            Node* enc_sr = slot_shadow_root(parent, child);
-            const uint32_t parent_sr_id = parent->shadow_root ? parent->shadow_root->id : 0;
-            const uint32_t enc_sr_id = enc_sr ? enc_sr->id : 0;
-            const bool removed_slot = enc_sr && (subtree_has_slot(child) || (is_real_element(parent) && parent->tag == "slot"));
-            const bool was_connected_ce = br->has_custom_elements && br->doc &&
-                                          is_connected_node(br->doc->root.get(), child) &&
-                                          subtree_has_custom_tag(child, br->doc);
-            if (remove_node_notify(br, child)) {
-                JSVal ret = a[0];
-                GcFrame gf_ret{r->gcTop, &ret, 1};
-                r->gcTop = &gf_ret;
-                if (parent_sr_id) notify_slot_change_by_id(br, r, parent_sr_id);
-                if (removed_slot && enc_sr_id) notify_slot_change_by_id(br, r, enc_sr_id);
-                if (was_connected_ce) notify_ce_disconnect(br, r, ret);
-                r->gcTop = gf_ret.prev;
-                return ret;
-            }
-        }
-        return JS_NULL;
-    }, "removeChild"));
+    rt->setObjProp(node_proto, rt->internProp("removeChild"), make_native_fn(rt, remove_child, "removeChild"));
 
     rt->setObjProp(node_proto, rt->internProp("replaceChild"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+        Node* parent = this_node(r, th);
+        Node* old = node_arg(r, a, argc, 1);
+        Node* nw = node_arg(r, a, argc, 0);
         auto* br = get_bridge(r);
-        Node* parent = unwrap_node(r, th);
-        Node* nw = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
-        Node* old = (argc > 1) ? unwrap_node(r, a[1]) : nullptr;
-        if (!br || !parent || !nw || !old) return JS_NULL;
-        check_insertion(r, parent, nw, old);
+        if (!old) r->throwVal(makeDomError(r, "NotFoundError", "The node to be replaced is not a child of this node"));
+        check_insertion(r, parent, nw, old, old);
         if (nw == old) return a[1];
         const uint32_t parent_id = parent->id;
         const bool track_ce = br->has_custom_elements && br->doc != nullptr;
@@ -19855,24 +19965,23 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     }, "cloneNode"));
 
     rt->setObjProp(node_proto, rt->internProp("contains"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        Node* n = unwrap_node(r, th);
-        Node* other = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
+        const Node* other = node_arg(r, a, argc, 0, true);
+        const Node* n = unwrap_node(r, th);
         return (n && other && is_ancestor(n, other)) ? JS_TRUE : JS_FALSE;
     }, "contains"));
 
     rt->setObjProp(node_proto, rt->internProp("isSameNode"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        if (argc == 0 || a[0] == JS_NULL || a[0] == JS_UNDEF) return JS_FALSE;
+        const Node* nb = node_arg(r, a, argc, 0, true);
         if (th == a[0]) return JS_TRUE;
-        Node* na = unwrap_node(r, th);
-        Node* nb = unwrap_node(r, a[0]);
+        const Node* na = unwrap_node(r, th);
         return (na && na == nb) ? JS_TRUE : JS_FALSE;
     }, "isSameNode"));
 
     rt->setObjProp(node_proto, rt->internProp("isEqualNode"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        if (argc == 0 || a[0] == JS_NULL || a[0] == JS_UNDEF || !isTag(a[0], TAG_OBJ)) return JS_FALSE;
+        Node* nb = node_arg(r, a, argc, 0, true);
+        if (!isTag(a[0], TAG_OBJ)) return JS_FALSE;
         if (th == a[0]) return JS_TRUE;
         Node* na = unwrap_node(r, th);
-        Node* nb = unwrap_node(r, a[0]);
         if (na && nb) return nodes_equal(na, nb) ? JS_TRUE : JS_FALSE;
         return nodes_equal_js(r, th, a[0], 0) ? JS_TRUE : JS_FALSE;
     }, "isEqualNode"));
@@ -20311,27 +20420,9 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         b2->detached_nodes[raw->id] = std::move(frag);
         return wrap_node(b2, raw);
     }, "createDocumentFragment"));
-    r->setObjProp(dobj, r->internProp("importNode"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        if (!b2 || !b2->doc || ac < 1) return JS_NULL;
-        Node* droot = unwrap_node(rr, th);
-        Document* target_doc = (droot && droot->owner_doc) ? static_cast<Document*>(droot->owner_doc) : b2->doc;
-        Node* src = unwrap_node(rr, aa[0]);
-        if (!src) return JS_NULL;
-        bool deep = (ac >= 2) ? isTruthy(aa[1]) : false;
-        auto cl = clone_node(b2, target_doc, target_doc, src, deep);
-        Node* raw = cl.get();
-        b2->detached_nodes[raw->id] = std::move(cl);
-        return wrap_node(b2, raw);
-    }, "importNode"));
-    r->setObjProp(dobj, r->internProp("adoptNode"), make_native_fn(r, [](JSRuntime*, JSVal, const JSVal* aa, u32 ac) -> JSVal {
-        return (ac > 0) ? aa[0] : JS_NULL;
-    }, "adoptNode"));
-    r->setObjProp(dobj, r->internProp("contains"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
-        Node* root = unwrap_node(rr, th);
-        Node* other = (ac > 0) ? unwrap_node(rr, aa[0]) : nullptr;
-        return (root && other && is_ancestor(root, other)) ? JS_TRUE : JS_FALSE;
-    }, "contains"));
+    r->setObjProp(dobj, r->internProp("importNode"), make_native_fn(r, import_node, "importNode"));
+    r->setObjProp(dobj, r->internProp("adoptNode"), make_native_fn(r, adopt_node, "adoptNode"));
+    r->setObjProp(dobj, r->internProp("contains"), make_native_fn(r, document_contains, "contains"));
     r->setObjProp(dobj, r->internProp("open"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
         Node* root = unwrap_node(rr, th);
         if (root) {
@@ -21539,12 +21630,9 @@ void init_dom_bindings(DomBridge* b) {
         return wrap_new_node(r, br, th, std::move(frag));
     }, "createDocumentFragment"));
 
-    rt->setObjProp(b->doc_obj, rt->internProp("contains"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        auto* br = get_bridge(r);
-        Node* other = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
-        if (!br || !br->doc || !other) return JS_FALSE;
-        return is_ancestor(document_root(r, br, th), other) ? JS_TRUE : JS_FALSE;
-    }, "contains"));
+    rt->setObjProp(b->doc_obj, rt->internProp("contains"), make_native_fn(rt, document_contains, "contains"));
+    rt->setObjProp(b->doc_obj, rt->internProp("importNode"), make_native_fn(rt, import_node, "importNode"));
+    rt->setObjProp(b->doc_obj, rt->internProp("adoptNode"), make_native_fn(rt, adopt_node, "adoptNode"));
 
     // Window & core globals
     rt->globals[rt->internGlobal("document")] = fromPtr(TAG_OBJ, b->doc_obj);
@@ -21575,6 +21663,13 @@ void init_dom_bindings(DomBridge* b) {
         }
         return wrap_node(br, root);
     }, "__brwsr_new_document"));
+
+    set_hook(b, rt, "__brwsr_new_doctype", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 3) return JS_NULL;
+        const std::string name = r->toString(a[0]), pub = r->toString(a[1]), sys = r->toString(a[2]);
+        auto* br = get_bridge(r);
+        return br && br->doc ? wrap_new_node(r, br, JS_UNDEF, br->doc->create_doctype(name, pub, sys)) : JS_NULL;
+    }, "__brwsr_new_doctype"));
 
     // The hooks serve the prelude, whatever a page makes of EventTarget.prototype
     for (const auto& [name, hook, method] : {std::tuple{"addEventListener", "__brwsr_listen", &event_target_add}, {"removeEventListener", "__brwsr_unlisten", &event_target_remove},
@@ -25592,6 +25687,7 @@ void init_dom_bindings(DomBridge* b) {
     b->text_proto = get_ctor_proto("Text");
     b->comment_proto = get_ctor_proto("Comment");
     b->doctype_proto = get_ctor_proto("DocumentType");
+    b->node_proto = get_ctor_proto("Node");
     b->fragment_proto = get_ctor_proto("DocumentFragment");
     b->html_document_proto = get_ctor_proto("HTMLDocument");
     b->xml_document_proto = get_ctor_proto("XMLDocument");
@@ -25664,8 +25760,7 @@ void init_dom_bindings(DomBridge* b) {
                     if (Node* root = inert_root(r, br, th)) {
                         for (const auto& ch : root->children)
                             if (ch->type == NodeType::DocumentType) return wrap_node(br, ch.get());
-                        const JSVal v = r->getObjProp(asPtr<JSObject>(th), r->internProp("_doctype"));
-                        return v != JS_UNDEF ? v : JS_NULL;
+                        return JS_NULL;
                     }
                     return (br && br->doc) ? wrap_node(br, br->doc->doctype()) : JS_NULL;
                 }, nullptr);
@@ -25682,7 +25777,7 @@ void init_dom_bindings(DomBridge* b) {
             for (const char* nm : {"getElementById", "querySelector", "querySelectorAll",
                                    "getElementsByTagName", "getElementsByTagNameNS", "getElementsByClassName",
                                    "createElement", "createElementNS", "createTextNode",
-                                   "createComment", "createDocumentFragment", "contains"}) {
+                                   "createComment", "createDocumentFragment", "contains", "importNode", "adoptNode"}) {
                 copy_prop(doc_proto, b->doc_obj, nm);
             }
         }
@@ -25980,6 +26075,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->text_proto) rt->markObj(b->text_proto);
     if (b->comment_proto) rt->markObj(b->comment_proto);
     if (b->doctype_proto) rt->markObj(b->doctype_proto);
+    if (b->node_proto) rt->markObj(b->node_proto);
     if (b->fragment_proto) rt->markObj(b->fragment_proto);
     if (b->html_document_proto) rt->markObj(b->html_document_proto);
     if (b->xml_document_proto) rt->markObj(b->xml_document_proto);
