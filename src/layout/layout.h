@@ -85,8 +85,11 @@ struct LayoutBox {
     std::shared_ptr<Image> image;
     std::vector<std::shared_ptr<Image>> bg_images, mask_images; // of style.bg and style.mask, null without a loaded one
     std::vector<Rect> mask_areas; // places of those from a <mask>, from the corner of border_box
-    bool has_caret = false;
-    Rect caret_rect;
+    struct FieldMarks {
+        Rect caret; // without a width if it is not shown
+        std::vector<Rect> selected;
+    };
+    std::unique_ptr<FieldMarks> marks; // of a text field
 
     LayoutBox* parent = nullptr;
     float moved_x = 0.0f, moved_y = 0.0f; // by a transform that only translates; part of all positions

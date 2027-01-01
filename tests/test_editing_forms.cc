@@ -6,6 +6,7 @@
 #include "browser/browser.h"
 #include "platform/platform.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <string>
@@ -462,6 +463,7 @@ void test_datalist_interactive_dropdown() {
 
     // Reopen by clearing and clicking the first option in the dropdown popup ("Apple")
     b.click_at(ix, iy);
+    send_key(b, KeyCode::CharA, true);
     send_key(b, KeyCode::CharX, true); // clears input value
     b.update();
     CHECK(b.open_datalist_node() == b.document()->get_element_by_id("fruit"));
@@ -470,6 +472,222 @@ void test_datalist_interactive_dropdown() {
     b.update();
     CHECK(b.open_datalist_node() == nullptr);
     CHECK(b.document()->get_element_by_id("fruit")->get_control_value() == "Apple");
+}
+
+// Selections of text fields by script: the answers of Chromium. A position inside a surrogate pair is left out, we have none
+constexpr const char* kSelectionPage = R"JS(function selt(){ const R={}, h=document.createElement('div'); document.body.appendChild(h); const t=(n,f)=>{ let v; try { v=f(); } catch(e) { v='!'+e.name; } R[n]=v===undefined?'undefined':v; };
+const S=(e)=>[e.selectionStart,e.selectionEnd,e.selectionDirection];
+h.innerHTML='<input id=a value="h\u00e4llo \ud83d\ude00 w"><textarea id=b>one\ntwo</textarea><input id=c><input id=p type=password value=abc><input id=n type=number value=12><input id=m type=email value=a@b><input id=k type=checkbox><input id=u type=url value=x><input id=se type=search value=abc><input id=te type=tel value=1><input id=bt type=button value=x>';
+const $=(x)=>h.querySelector('#'+x), a=$('a'), b=$('b'), c=$('c');
+t('initial',()=>[S(a),S(b),S(c)]); t('focus',()=>{a.focus(); b.focus(); return [S(a),S(b)];});
+t('range',()=>{a.setSelectionRange(1,3); return S(a);}); t('backward',()=>{a.setSelectionRange(1,3,'backward'); return S(a);}); t('bad dir',()=>{a.setSelectionRange(1,3,'x'); return S(a);});
+t('beyond',()=>{a.setSelectionRange(4,99); return S(a);}); t('swapped',()=>{a.setSelectionRange(5,2); return S(a);}); t('negative',()=>{a.setSelectionRange(-1,-1); return S(a);}); t('null',()=>{a.setSelectionRange(null,null); return S(a);});
+t('start set',()=>{a.setSelectionRange(2,4); a.selectionStart=6; const r=[S(a)]; a.selectionEnd=3; r.push(S(a)); a.selectionStart=1; r.push(S(a)); a.selectionEnd=5; r.push(S(a)); return r;});
+t('dir set',()=>{a.selectionDirection='backward'; const r=[S(a)]; a.selectionStart=2; r.push(S(a)); a.selectionDirection='none'; r.push(S(a)); return r;});
+t('value set',()=>{a.setSelectionRange(1,2); a.value='changed'; const r=[S(a)]; a.setSelectionRange(1,2); a.value='changed'; r.push(S(a)); a.value='c'; r.push(S(a)); return r;});
+t('default value',()=>{c.defaultValue='abcdef'; const r=[S(c)]; c.setAttribute('value','xy'); r.push(S(c)); return r;});
+t('select',()=>{b.select(); const r=[S(b)]; a.select(); r.push(S(a)); return r;});
+t('ta set',()=>{b.setSelectionRange(2,5); b.value='one\ntwo\r\nthree'; return [S(b),b.value.length];});
+t('ta text',()=>{const d=document.createElement('textarea'); d.textContent='abc'; const r=[S(d)]; d.setSelectionRange(1,2); d.textContent='abcd'; r.push(S(d)); return r;});
+for (const i of ['p','n','m','k','u','se','te','bt']) t(i,()=>{ const r=[S($(i))]; try { $(i).setSelectionRange(0,1); r.push(S($(i))); } catch(e) { r.push(e.name); } try { $(i).selectionStart=0; r.push('ok'); } catch(e) { r.push(e.name); } try { $(i).select(); r.push('ok'); } catch(e) { r.push(e.name); } try { $(i).setRangeText('q'); r.push($(i).value); } catch(e) { r.push(e.name); } return r; });
+t('rangetext',()=>{const r=[]; for (const m of ['select','start','end','preserve',undefined]) { a.value='0123456789'; a.setSelectionRange(3,6); a.setRangeText('ABC\u00e4',2,4,m); r.push(a.value,S(a)); } a.setSelectionRange(2,4); a.setRangeText('-'); r.push(a.value,S(a)); return r;});
+t('rangetext bad',()=>{a.setRangeText('x',5,2);}); t('rangetext mode',()=>{a.setRangeText('x',1,2,'bad');});
+t('type change',()=>{const d=document.createElement('input'); d.value='abc'; d.setSelectionRange(1,2); d.type='number'; const r=[S(d)]; d.type='text'; r.push(S(d),d.value); return r;});
+t('reset',()=>{const f=document.createElement('form'), d=document.createElement('input'); d.defaultValue='ab'; f.append(d); d.value='long text'; d.setSelectionRange(1,5); f.reset(); return S(d);});
+t('detached',()=>{const d=document.createElement('input'); d.value='abcdef'; d.setSelectionRange(1,4); return S(d);});
+t('newlines',()=>{const d=document.createElement('textarea'); d.value='a\r\nb'; d.setSelectionRange(1,3); return [S(d), d.value.length];});
+t('desc',()=>['selectionStart','selectionEnd','selectionDirection','setSelectionRange'].map((k)=>{const d=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,k); return d&&typeof d.set+d.enumerable;}));
+t('getSelection',()=>{b.value='text'; b.focus(); b.setSelectionRange(1,3); return [String(getSelection()),document.activeElement.id,getSelection().type];});
+h.remove(); return R; })JS";
+constexpr std::string_view kSelections = R"TXT(initial [[0,0,"forward"],[0,0,"forward"],[0,0,"forward"]]
+focus [[0,0,"forward"],[0,0,"forward"]]
+range [1,3,"forward"]
+backward [1,3,"backward"]
+bad dir [1,3,"forward"]
+beyond [4,10,"forward"]
+swapped [2,2,"forward"]
+negative [10,10,"forward"]
+null [0,0,"forward"]
+start set [[6,6,"forward"],[3,3,"forward"],[1,3,"forward"],[1,5,"forward"]]
+dir set [[1,5,"backward"],[2,5,"backward"],[2,5,"forward"]]
+value set [[7,7,"forward"],[1,2,"forward"],[1,1,"forward"]]
+default value [[0,0,"forward"],[0,0,"forward"]]
+select [[0,7,"forward"],[0,1,"forward"]]
+ta set [[13,13,"forward"],13]
+ta text [[0,0,"forward"],[0,0,"forward"]]
+p [[0,0,"forward"],[0,1,"forward"],"ok","ok","q"]
+n [[null,null,null],"InvalidStateError","InvalidStateError","ok","InvalidStateError"]
+m [[null,null,null],"InvalidStateError","InvalidStateError","ok","InvalidStateError"]
+k [[null,null,null],"InvalidStateError","InvalidStateError","ok","InvalidStateError"]
+u [[0,0,"forward"],[0,1,"forward"],"ok","ok","q"]
+se [[0,0,"forward"],[0,1,"forward"],"ok","ok","q"]
+te [[0,0,"forward"],[0,1,"forward"],"ok","ok","q"]
+bt [[null,null,null],"InvalidStateError","InvalidStateError","ok","InvalidStateError"]
+rangetext ["01ABC\u00e4456789",[2,6,"forward"],"01ABC\u00e4456789",[2,2,"forward"],"01ABC\u00e4456789",[6,6,"forward"],"01ABC\u00e4456789",[2,8,"forward"],"01ABC\u00e4456789",[2,8,"forward"],"01-C\u00e4456789",[2,3,"forward"]]
+rangetext bad "!IndexSizeError"
+rangetext mode "!TypeError"
+type change [[null,null,null],[0,0,"forward"],""]
+reset [2,2,"forward"]
+detached [1,4,"forward"]
+newlines [[1,3,"forward"],3]
+desc ["functiontrue","functiontrue","functiontrue","undefinedtrue"]
+getSelection ["ex","b","Range"]
+)TXT";
+
+void test_field_selections_by_script() {
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.load_html("<!doctype html><body><script>" + std::string(kSelectionPage) + "</script>", Url::parse("https://example.test/sel")));
+    b.update();
+    std::string res;
+    CHECK(b.js_engine().eval("const R = selt(); Object.keys(R).map(k => k + ' ' + JSON.stringify(R[k]).replace(/[^ -~]/g, c => '\\\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')) + '\\n').join('')", &res));
+    std::string_view got = res, want = kSelections;
+    while (!want.empty()) {
+        const auto line = [](std::string_view& s) {
+            const std::string_view l = s.substr(0, s.find('\n'));
+            s.remove_prefix(std::min(s.size(), l.size() + 1));
+            return l;
+        };
+        const std::string_view g = line(got), w = line(want);
+        if (g != w) std::fprintf(stderr, "  got:  %.*s\n  want: %.*s\n", static_cast<int>(g.size()), g.data(), static_cast<int>(w.size()), w.data());
+        CHECK(g == w);
+    }
+    CHECK(got.empty());
+    CHECK(b.js_engine().eval("var ev = [], i = document.body.appendChild(document.createElement('input')); i.value = 'hello'; for (const k of ['select', 'selectionchange']) document.addEventListener(k, e => ev.push(k[6] || 's', e.target === i, e.bubbles)); i.setSelectionRange(1, 3); ev.push('now')", nullptr));
+    for (int n = 0; n < 5; ++n) b.js_engine().tick_timers(4.0);
+    CHECK(b.js_engine().eval("i.setSelectionRange(1, 3); ev.join()", &res) && res == "now,i,true,true,s,true,true");
+}
+
+// The same by keys and mouse
+void test_field_selections_by_hand() {
+    Browser b(800, 600, true);
+    CHECK(b.load_html("<!doctype html><style>body { margin: 0 } input, textarea { display: block; margin: 0; border: 0; padding: 0; font: 16px monospace; width: 200px } textarea { height: 60px }</style>"
+                      "<input id=i><textarea id=t></textarea><input id=p type=password><input id=c style='text-align: center'>", Url::parse("https://example.test/hand")));
+    b.update();
+    const auto node = [&](const char* id) { return b.document()->get_element_by_id(id); };
+    const auto at = [&](const char* id) { const Node* n = node(id); return std::to_string(n->selection_anchor) + "-" + std::to_string(n->caret); };
+    Node* i = node("i");
+    const Rect box = b.layout_root()->find_box(i)->content_box;
+    const int top = static_cast<int>(b.chrome_height()), y = top + static_cast<int>(box.y + box.h / 2);
+    FontEngine fonts;
+    const float ch = fonts.measure_text("0", FontFamily::Mono, 16.0f, 400, false);
+    const auto x = [&](float chars) { return static_cast<int>(std::lround(chars * ch)); };
+    uint64_t now = 1000;
+    const auto press = [&](int px, int py, bool shift = false) { send_mouse(b, EventType::MouseDown, px, py, 0, 1, shift, now += 1000); };
+    const auto drag = [&](int px, int py) { send_mouse(b, EventType::MouseMove, px, py, 0, 1, false, now += 10); };
+    const auto release = [&](int px, int py) { send_mouse(b, EventType::MouseUp, px, py, 0, 0, false, now += 10); };
+
+    const auto click_into = [&](const char* id) {
+        const Rect r = b.layout_root()->find_box(node(id))->content_box;
+        press(static_cast<int>(r.x + r.w / 2), top + static_cast<int>(r.y + r.h / 2));
+        release(static_cast<int>(r.x + r.w / 2), top + static_cast<int>(r.y + r.h / 2));
+    };
+
+    press(x(0), y);
+    release(x(0), y);
+    send_text(b, "one two, th\xC3\xA4t");
+    CHECK(at("i") == "14-14");
+    send_key(b, KeyCode::Left, false, true);
+    send_key(b, KeyCode::Left, false, true);
+    CHECK(at("i") == "14-11");
+    send_key(b, KeyCode::CharC, true);
+    send_key(b, KeyCode::Left); // to the left end of the selection
+    CHECK(at("i") == "11-11");
+    send_key(b, KeyCode::Left, true);
+    CHECK(at("i") == "9-9");
+    send_key(b, KeyCode::Left, true, true);
+    CHECK(at("i") == "9-4");
+    send_text(b, "2");
+    CHECK(i->get_control_value() == "one 2th\xC3\xA4t" && at("i") == "5-5");
+    send_key(b, KeyCode::CharV, true);
+    CHECK(i->get_control_value() == "one 2\xC3\xA4tth\xC3\xA4t");
+    send_key(b, KeyCode::Backspace, true);
+    CHECK(i->get_control_value() == "one th\xC3\xA4t");
+    send_key(b, KeyCode::CharA, true);
+    CHECK(at("i") == "0-9");
+    send_key(b, KeyCode::Delete);
+    CHECK(i->get_control_value().empty());
+
+    send_text(b, "abc def ghi");
+    b.update();
+    press(x(1), y);
+    drag(x(5), y);
+    b.update();
+    release(x(5), y);
+    CHECK(at("i") == "1-5");
+    const auto* marks = b.layout_root()->find_box(i)->marks.get();
+    CHECK(marks && marks->selected.size() == 1 && std::fabs(marks->selected[0].x - ch) < 1.0f && std::fabs(marks->selected[0].w - 4 * ch) < 1.0f && marks->caret.w == 0.0f);
+    press(x(9), y, true);
+    release(x(9), y);
+    CHECK(at("i") == "1-9");
+    const auto clicks = [&](int count, int px, int py) {
+        now += 1000;
+        for (int n = 0; n < count; ++n) {
+            send_mouse(b, EventType::MouseDown, px, py, 0, 1, false, now += 50);
+            if (n + 1 < count) send_mouse(b, EventType::MouseUp, px, py, 0, 0, false, now += 10);
+        }
+    };
+    clicks(2, x(5.3f), y);
+    CHECK(at("i") == "4-7");
+    drag(x(1), y);
+    CHECK(at("i") == "7-0"); // by words, with the one that was clicked
+    release(x(1), y);
+    clicks(3, x(5.3f), y);
+    release(x(5.3f), y);
+    CHECK(at("i") == "0-11");
+
+    // A long text scrolls with its caret
+    send_text(b, std::string(60, 'x'));
+    b.update();
+    CHECK(i->scroll_left > 30 * ch);
+    send_key(b, KeyCode::Home);
+    CHECK(i->scroll_left == 0.0f);
+
+    // Lines are wrapped between words; Up and Down keep the column
+    Node* t = node("t");
+    click_into("t");
+    const size_t fits = static_cast<size_t>(200.0f / ch);
+    const std::string first = std::string(fits - 4, 'a') + " ";
+    send_text(b, first + "bbbbbb\ncc");
+    b.update();
+    CHECK(b.layout_root()->find_box(t)->inline_runs.size() == 3);
+    send_key(b, KeyCode::Up);
+    CHECK(t->caret == first.size() + 2);
+    send_key(b, KeyCode::Up);
+    CHECK(t->caret == 2);
+    send_key(b, KeyCode::End);
+    CHECK(t->caret == first.size() - 1);
+    send_key(b, KeyCode::Down);
+    CHECK(t->caret == first.size() + 6);
+    send_key(b, KeyCode::Home, false, true);
+    CHECK(t->selection_anchor == first.size() + 6 && t->caret == first.size());
+    send_key(b, KeyCode::End, true);
+    for (int n = 0; n < 6; ++n) send_key(b, KeyCode::Return);
+    b.update();
+    CHECK(t->scroll_top > 0.0f && std::fabs(b.layout_root()->find_box(t)->content_box.h - 60.0f) < 1.0f);
+
+    // What a password is must not reach the clipboard
+    click_into("p");
+    PlatformWindow::set_clipboard_text("before");
+    send_text(b, "secret word");
+    send_key(b, KeyCode::Left, true, true);
+    CHECK(at("p") == "11-0");
+    send_key(b, KeyCode::CharC, true);
+    CHECK(PlatformWindow::get_clipboard_text() == "before");
+
+    // Centered text: its marks and its places for the mouse
+    Node* c = node("c");
+    click_into("c");
+    send_text(b, "abcd");
+    b.update();
+    const Rect cb = b.layout_root()->find_box(c)->content_box;
+    press(static_cast<int>(100.0f - ch), top + static_cast<int>(cb.y + cb.h / 2));
+    release(static_cast<int>(100.0f - ch), top + static_cast<int>(cb.y + cb.h / 2));
+    CHECK(at("c") == "1-1");
+
+    // Tab selects what is in an <input>
+    send_key(b, KeyCode::Tab, false, true);
+    CHECK(b.focused_node() == node("p") && at("p") == "0-11");
 }
 
 void test_modern_inputs_color_date_time() {
@@ -601,5 +819,7 @@ void run_editing_forms_tests() {
     test_multinode_text_selection_and_highlights();
     test_html_drag_and_drop();
     test_datalist_interactive_dropdown();
+    test_field_selections_by_script();
+    test_field_selections_by_hand();
     test_modern_inputs_color_date_time();
 }

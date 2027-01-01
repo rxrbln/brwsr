@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "layout/field_text.h"
 #include "layout/space3d.h"
 #include "core/file_name.h"
 #include "core/memory_profile.h"
@@ -9690,6 +9691,8 @@ void Browser::focus_node(NodeRef target) {
     _picker_type_buf.clear();
 
     _doc->set_focused(target);
+    if (prev && prev->tag == "input") prev->scroll_left = 0.0f; // shows its beginning again
+    _dragging_field = nullptr;
     for (const NodeRef& n : {prev, target}) {
         if (n && n->owner_doc != _doc.get()) n->owner_doc->dirty_layout = n->owner_doc->dirty_paint = true;
     }
@@ -9697,7 +9700,7 @@ void Browser::focus_node(NodeRef target) {
         if (_url_focused) { _url_focused = false; _dirty_chrome = true; }
         _focus_initial_value = (is_text_editable_input(target) || is_modern_picker_input(target))
                                    ? target->get_control_value() : std::string{};
-        target->caret_pos = _focus_initial_value.size();
+        _caret_column = -1.0f;
         if (is_modern_picker_input(target)) {
             std::string_view t = target->attr("type");
             _picker_segment = ascii_ieq(t, "date") ? 2 : (ascii_ieq(t, "time") ? 1 : 0);
@@ -9746,50 +9749,207 @@ void Browser::set_active_state(Node* node) {
     _active_node = node;
 }
 
-void Browser::position_caret_at(Node* node, float doc_x, float doc_y) {
-    if (!node || !_layout || !is_text_editable_input(node)) return;
-    const LayoutBox* box = box_of(node, doc_x, doc_y);
+namespace {
+
+// Where the word ends or begins that Ctrl with an arrow goes to
+size_t word_end_after(std::string_view text, size_t pos) {
+    while (pos < text.size()) {
+        const WordSpan word = word_at(text, pos);
+        if (word.to <= pos) break;
+        pos = word.to;
+        if (word.letters) break;
+    }
+    return pos;
+}
+
+size_t word_start_before(std::string_view text, size_t pos) {
+    while (pos > 0) {
+        const WordSpan word = word_at(text, previous_grapheme(text, pos));
+        if (word.from >= pos) break;
+        pos = word.from;
+        if (word.letters) break;
+    }
+    return pos;
+}
+
+bool is_password(const Node& field) { return field.tag == "input" && input_type(field) == InputType::Password; }
+
+} // namespace
+
+std::string Browser::selected_field_text() const {
+    const Node* field = _doc ? _doc->focused_node : nullptr;
+    if (!field || !is_text_editable_input(field) || is_password(*field)) return {};
+    const size_t from = std::min(field->selection_anchor, field->caret), to = std::max(field->selection_anchor, field->caret);
+    const std::string value = field->get_control_value();
+    return from < value.size() ? value.substr(from, to - from) : std::string();
+}
+
+size_t Browser::field_position(Node* field, float x, float y) {
+    const LayoutBox* box = field && _layout ? box_of(field, x, y) : nullptr;
+    if (!box) return 0;
+    const Rect& at = box->content_box;
+    return FieldText(*field, box->style, _fonts, at.w).position_at(x - at.x + field->scroll_left, field->tag == "textarea" ? y - at.y + field->scroll_top : 0.0f);
+}
+
+// Scrolls a field so that its caret is in view
+void Browser::reveal_caret(Node& field) {
+    float x = 0.0f, y = 0.0f;
+    const LayoutBox* box = _layout ? box_of(&field, x, y) : nullptr;
     if (!box) return;
-    const std::string val = node->get_control_value();
-    const bool is_pw = (node->tag == "input" && ascii_ieq(node->attr("type"), "password"));
-    const auto& st = box->style;
-    const float lh = used_line_height(st, _fonts);
-    const float rel_x = std::max(0.0f, doc_x - box->content_box.x);
+    const FieldText text(field, box->style, _fonts, box->content_box.w);
+    const Rect caret = text.caret(field.caret);
+    if (field.tag == "textarea") {
+        const float top = caret.y - 1.0f, h = box->content_box.h;
+        const float to = std::max(0.0f, std::clamp(field.scroll_top, top + text.line_h - h, std::max(top, top + text.line_h - h)));
+        set_scroll_position(field, nullptr, field.scroll_left, to, true);
+        return;
+    }
+    const float w = box->content_box.w, most = std::max(0.0f, text.lines[0].w + 2.0f - w);
+    field.scroll_left = std::clamp(std::clamp(field.scroll_left, std::min(caret.x, caret.x + caret.w - w), std::max(0.0f, caret.x)), 0.0f, most);
+}
 
-    size_t line_start = 0, line_end = val.size();
-    if (node->tag == "textarea") {
-        int target_line = std::max(0, static_cast<int>(std::floor((doc_y - box->content_box.y) / std::max(1.0f, lh))));
-        int cur_line = 0;
-        size_t pos = 0;
-        while (true) {
-            size_t nl = val.find('\n', pos);
-            size_t end = (nl == std::string::npos) ? val.size() : nl;
-            line_start = pos;
-            line_end = end;
-            if (cur_line >= target_line || nl == std::string::npos) break;
-            pos = nl + 1;
-            ++cur_line;
+void Browser::select_in_field(NodeRef field, size_t anchor, size_t caret) {
+    const auto before = std::pair(field->selection_anchor, field->caret);
+    field->select_text(anchor, caret);
+    reveal_caret(*field);
+    field->owner_doc->dirty_layout = field->owner_doc->dirty_paint = true;
+    if (before != std::pair(field->selection_anchor, field->caret)) _js.field_selected(field, field->selection_anchor != field->caret);
+}
+
+void Browser::drag_in_field(float x, float y) {
+    const NodeRef field = _dragging_field;
+    const size_t pos = field_position(field, x, y);
+    size_t from = pos, to = pos;
+    if (_field_unit != SelectBy::Character) {
+        const std::string value = field->get_control_value();
+        if (_field_unit == SelectBy::Word && !is_password(*field)) {
+            const WordSpan word = clicked_word(value, pos);
+            from = word.from;
+            to = word.to;
+        } else if (field->tag == "textarea") {
+            from = pos ? value.rfind('\n', pos - 1) + 1 : 0;
+            to = std::min(value.find('\n', pos), value.size() - 1) + 1;
+        } else {
+            from = 0;
+            to = value.size();
         }
     }
+    if (from < _field_from) select_in_field(field, _field_to, from);
+    else select_in_field(field, _field_from, std::max(_field_to, to));
+}
 
-    size_t best = line_start;
-    float best_dist = rel_x;
-    size_t cur = line_start;
-    size_t cp_count = 0;
-    while (cur < line_end) {
-        size_t next = next_grapheme(val, cur);
-        ++cp_count;
-        std::string prefix = is_pw ? std::string(cp_count, '*') : val.substr(line_start, next - line_start);
-        float w = _fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic);
-        float d = std::fabs(w - rel_x);
-        if (d <= best_dist) {
-            best_dist = d;
-            best = next;
-        }
-        cur = next;
+// Replaces a part of a field's value; false if the page does not want it
+bool Browser::edit_field(NodeRef field, size_t from, size_t to, std::string_view text, const char* input_type) {
+    const DomInputEvent event{std::string(text), input_type};
+    if (!_js.dispatch_input_event(field, "beforeinput", event) || !field) return false;
+    std::string value = field->get_control_value();
+    const auto character = [&](size_t at) { // the page may have changed the value
+        at = std::min(at, value.size());
+        while (at > 0 && at < value.size() && (static_cast<unsigned char>(value[at]) & 0xC0) == 0x80) --at;
+        return at;
+    };
+    from = character(from);
+    to = std::max(from, character(to));
+    std::string insert;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;
+        const bool newline = text[i] == '\r' || text[i] == '\n';
+        insert += newline ? (field->tag == "input" ? ' ' : '\n') : text[i];
     }
-    node->caret_pos = best;
-    if (_doc) _doc->dirty_layout = true;
+    const bool removed = to > from;
+    value.erase(from, to - from);
+    insert = room_for(*field, value, insert);
+    if (insert.empty() && !removed) return false;
+    value.insert(from, insert);
+    field->set_user_value(value);
+    field->select_text(from + insert.size(), from + insert.size());
+    _caret_column = -1.0f;
+    reveal_caret(*field);
+    field->owner_doc->mark_dirty();
+    if (field->tag == "input" && field->has_attr("list")) refresh_datalist_popup(field);
+    _js.field_selected(field, false);
+    _js.dispatch_input_event(field, "input", event);
+    return true;
+}
+
+void Browser::handle_field_key(NodeRef foc, const InputEvent& ev) {
+    const bool editable = !foc->has_attr("disabled") && !foc->has_attr("readonly"), area = foc->tag == "textarea";
+    const std::string val = foc->get_control_value();
+    const size_t pos = std::min<size_t>(foc->caret, val.size()), anchor = std::min<size_t>(foc->selection_anchor, val.size());
+    const size_t from = std::min(pos, anchor), to = std::max(pos, anchor);
+    const bool secret = is_password(*foc);
+    const auto word_before = [&] { return secret ? 0 : word_start_before(val, pos); };
+    const auto word_after = [&] { return secret ? val.size() : word_end_after(val, pos); };
+    const auto move = [&](size_t at, bool keep_column = false) {
+        if (!keep_column) _caret_column = -1.0f;
+        select_in_field(foc, ev.shift ? anchor : at, at);
+    };
+
+    if (ev.ctrl && ev.key == KeyCode::CharA) return select_in_field(foc, 0, val.size());
+    if (ev.ctrl && (ev.key == KeyCode::CharC || ev.key == KeyCode::CharX)) {
+        if (from == to || secret) return;
+        PlatformWindow::set_clipboard_text(val.substr(from, to - from));
+        if (ev.key == KeyCode::CharX && editable) edit_field(foc, from, to, "", "deleteByCut");
+        return;
+    }
+    if (ev.ctrl && ev.key == KeyCode::CharV) {
+        const std::string clip = PlatformWindow::get_clipboard_text();
+        if (editable && !clip.empty()) edit_field(foc, from, to, clip, "insertFromPaste");
+        return;
+    }
+    switch (ev.key) {
+        case KeyCode::Backspace:
+            if (!editable) return;
+            if (from < to) edit_field(foc, from, to, "", "deleteContentBackward");
+            else if (pos > 0) edit_field(foc, ev.ctrl ? word_before() : previous_grapheme(val, pos), pos, "", ev.ctrl ? "deleteWordBackward" : "deleteContentBackward");
+            return;
+        case KeyCode::Delete:
+            if (!editable) return;
+            if (from < to) edit_field(foc, from, to, "", "deleteContentForward");
+            else if (pos < val.size()) edit_field(foc, pos, ev.ctrl ? word_after() : next_grapheme(val, pos), "", ev.ctrl ? "deleteWordForward" : "deleteContentForward");
+            return;
+        case KeyCode::Left:
+            return move(ev.ctrl ? word_before() : from < to && !ev.shift ? from : pos > 0 ? previous_grapheme(val, pos) : 0);
+        case KeyCode::Right:
+            return move(ev.ctrl ? word_after() : from < to && !ev.shift ? to : pos < val.size() ? next_grapheme(val, pos) : pos);
+        case KeyCode::Home:
+        case KeyCode::End:
+        case KeyCode::Up:
+        case KeyCode::Down:
+        case KeyCode::PageUp:
+        case KeyCode::PageDown: {
+            const bool back = ev.key == KeyCode::Home || ev.key == KeyCode::Up || ev.key == KeyCode::PageUp;
+            const bool in_line = ev.key == KeyCode::Home || ev.key == KeyCode::End;
+            float x = 0.0f, y = 0.0f;
+            const LayoutBox* box = area && !(in_line && ev.ctrl) && _layout ? box_of(foc, x, y) : nullptr;
+            if (!box) {
+                if (in_line) move(back ? 0 : val.size());
+                return;
+            }
+            const FieldText text(*foc, box->style, _fonts, box->content_box.w);
+            const size_t line = text.line_of(pos);
+            if (in_line) return move(back ? text.line_start(line) : text.position_in(line, 1e9f));
+            const bool page = ev.key == KeyCode::PageUp || ev.key == KeyCode::PageDown;
+            const size_t by = page ? std::max<size_t>(1, static_cast<size_t>(box->content_box.h / std::max(1.0f, text.line_h))) : 1;
+            const size_t next = back ? line - std::min(line, by) : std::min(line + by, text.lines.size() - 1);
+            if (_caret_column < 0.0f) _caret_column = text.x_of(pos);
+            if (next != line) move(text.position_in(next, _caret_column), true);
+            return;
+        }
+        case KeyCode::Return:
+            if (area) {
+                if (editable) edit_field(foc, from, to, "\n", "insertLineBreak");
+                return;
+            }
+            if (val != _focus_initial_value) {
+                _focus_initial_value = val;
+                commit_change(foc);
+            }
+            if (Node* form = foc ? form_owner(foc) : nullptr) submit_form(form, foc, true);
+            return;
+        case KeyCode::Escape: return focus_node(nullptr);
+        default: return;
+    }
 }
 
 bool Browser::update_range_from_pointer(NodeRef n, float doc_x, float doc_y, bool fire_change) {
@@ -9995,6 +10155,8 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
         return;
     }
 
+    if (_dragging_field && (btns & 1u) && _layout) drag_in_field(dx, dy);
+
     // Live mouse drag text selection across inline text nodes
     if (_selection.dragging && (btns & 1u) && _layout) {
         Node* scope = (_selection.anchor.node && editable_host(_selection.anchor.node.get()))
@@ -10127,7 +10289,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
             if (inp) {
                 bool changed = (inp->get_control_value() != chosen);
                 inp->set_user_value(chosen);
-                inp->caret_pos = chosen.size();
+                inp->select_text(chosen.size(), chosen.size());
                 if (inp->owner_doc) inp->owner_doc->mark_dirty();
                 if (changed) {
                     _focus_initial_value = chosen;
@@ -10305,7 +10467,19 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
         const NodeRef foc = nearest_focusable(hit);
         focus_node(foc);
         if (foc && is_text_editable_input(foc)) {
-            position_caret_at(foc, dx, dy);
+            const size_t pos = field_position(foc, dx, dy);
+            _dragging_field = foc;
+            _caret_column = -1.0f;
+            _field_unit = _click_detail == 1 ? SelectBy::Character : _click_detail == 2 ? SelectBy::Word : SelectBy::Line;
+            _field_from = _field_to = ev.shift ? std::min<size_t>(foc->selection_anchor, foc->get_control_value().size()) : pos;
+            if (_field_unit != SelectBy::Character && !ev.shift) { // the word or line itself is what a drag begins with
+                _field_from = SIZE_MAX;
+                _field_to = 0;
+                drag_in_field(dx, dy);
+                _field_from = std::min(foc->selection_anchor, foc->caret);
+                _field_to = std::max(foc->selection_anchor, foc->caret);
+                select_in_field(foc, _field_from, _field_to);
+            } else drag_in_field(dx, dy);
             if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
             clear_page_selection(true);
         } else if (foc && editable_host(foc)) {
@@ -10473,6 +10647,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
         _dnd = {};
     }
 
+    if (ev.button == 0) _dragging_field = nullptr;
     bool finished_text_drag = false;
     if (_selection.dragging && ev.button == 0) {
         const float drag_dist = std::hypot(static_cast<float>(ev.x) - _selection.drag_start_x,
@@ -10839,6 +11014,7 @@ void Browser::cycle_focus(bool backwards) {
     }
     const NodeRef chosen = focusables[next_idx];
     focus_node(chosen);
+    if (chosen && chosen->tag == "input" && is_text_editable_input(chosen)) select_in_field(chosen, 0, chosen->get_control_value().size());
     if (_doc) _doc->dirty_paint = true;
     // Scroll newly focused element into view if off-screen
     if (chosen && _layout) {
@@ -11027,19 +11203,7 @@ void Browser::handle_text_input(const InputEvent& ev) {
     }
     if (!is_text_editable_input(foc) || foc->has_attr("disabled") || foc->has_attr("readonly")) return;
 
-    DomInputEvent bi{ev.text, "insertText"};
-    if (!_js.dispatch_input_event(foc, "beforeinput", bi) || !foc) return;
-
-    std::string val = foc->get_control_value();
-    size_t pos = std::min(foc->caret_pos, val.size());
-    const std::string ins(room_for(*foc, val, ev.text));
-    if (ins.empty() && !ev.text.empty()) return;
-    val.insert(pos, ins);
-    foc->caret_pos = pos + ins.size();
-    foc->set_user_value(val);
-    foc->owner_doc->mark_dirty();
-    if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
-    _js.dispatch_input_event(foc, "input", bi);
+    edit_field(foc, std::min(foc->selection_anchor, foc->caret), std::max(foc->selection_anchor, foc->caret), ev.text, "insertText");
 }
 
 void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
@@ -11229,7 +11393,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 _dirty_chrome = true;
                 bool changed = (inp->get_control_value() != chosen);
                 inp->set_user_value(chosen);
-                inp->caret_pos = chosen.size();
+                inp->select_text(chosen.size(), chosen.size());
                 if (inp->owner_doc) inp->owner_doc->mark_dirty();
                 if (changed) {
                     _focus_initial_value = chosen;
@@ -11255,104 +11419,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
         if (Node* ce_host = editable_host(foc)) {
             if (handle_contenteditable_key(ce_host, ev)) return;
         }
-        if (is_text_editable_input(foc)) {
-            const bool editable = !foc->has_attr("disabled") && !foc->has_attr("readonly");
-            std::string val = foc->get_control_value();
-            size_t pos = std::min(foc->caret_pos, val.size());
-
-            if (ev.ctrl && ev.key == KeyCode::CharC) {
-                PlatformWindow::set_clipboard_text(val);
-                return;
-            }
-            if (ev.ctrl && ev.key == KeyCode::CharX && editable) {
-                PlatformWindow::set_clipboard_text(val);
-                if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteByCut"}) && foc) {
-                    foc->caret_pos = 0;
-                    foc->set_user_value("");
-                    foc->owner_doc->mark_dirty();
-                    if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
-                    _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteByCut"});
-                }
-                return;
-            }
-            if (ev.ctrl && ev.key == KeyCode::CharV && editable) {
-                std::string clip = PlatformWindow::get_clipboard_text();
-                if (!clip.empty()) {
-                    InputEvent ti{};
-                    ti.type = EventType::TextInput;
-                    ti.text = std::move(clip);
-                    handle_text_input(ti);
-                }
-                return;
-            }
-            if (ev.key == KeyCode::Backspace && editable) {
-                if (pos > 0 && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentBackward"}) && foc) {
-                    size_t prev = previous_grapheme(val, pos);
-                    val.erase(prev, pos - prev);
-                    foc->caret_pos = prev;
-                    foc->set_user_value(val);
-                    foc->owner_doc->mark_dirty();
-                    if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
-                    _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteContentBackward"});
-                }
-                return;
-            }
-            if (ev.key == KeyCode::Delete && editable) {
-                if (pos < val.size() && _js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteContentForward"}) && foc) {
-                    size_t next = next_grapheme(val, pos);
-                    val.erase(pos, next - pos);
-                    foc->caret_pos = pos;
-                    foc->set_user_value(val);
-                    foc->owner_doc->mark_dirty();
-                    if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
-                    _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteContentForward"});
-                }
-                return;
-            }
-            if (ev.key == KeyCode::Left) {
-                foc->caret_pos = previous_grapheme(val, pos);
-                foc->owner_doc->dirty_layout = true;
-                return;
-            }
-            if (ev.key == KeyCode::Right) {
-                foc->caret_pos = next_grapheme(val, pos);
-                foc->owner_doc->dirty_layout = true;
-                return;
-            }
-            if (ev.key == KeyCode::Home) {
-                foc->caret_pos = 0;
-                foc->owner_doc->dirty_layout = true;
-                return;
-            }
-            if (ev.key == KeyCode::End) {
-                foc->caret_pos = val.size();
-                foc->owner_doc->dirty_layout = true;
-                return;
-            }
-            if (ev.key == KeyCode::Return) {
-                if (foc->tag == "textarea" && editable) {
-                    if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"\n", "insertLineBreak"}) && foc) {
-                        val.insert(pos, "\n");
-                        foc->caret_pos = pos + 1;
-                        foc->set_user_value(val);
-                        foc->owner_doc->mark_dirty();
-                        _js.dispatch_input_event(foc, "input", DomInputEvent{"\n", "insertLineBreak"});
-                    }
-                } else if (foc->tag == "input") {
-                    if (val != _focus_initial_value) {
-                        _focus_initial_value = val;
-                        commit_change(foc);
-                    }
-                    if (Node* form = foc ? form_owner(foc) : nullptr) submit_form(form, foc, true);
-                }
-                return;
-            }
-            if (ev.key == KeyCode::Escape) {
-                focus_node(nullptr);
-                return;
-            }
-            return;
-        }
+        if (is_text_editable_input(foc)) return handle_field_key(foc, ev);
 
         if (foc->tag == "select") {
             std::vector<Node*> opts;
@@ -12408,7 +12475,7 @@ void Browser::open_context_menu(int mx, int my, Node* hit) {
     if (!sel_txt.empty()) {
         _ctx_copy_text = std::move(sel_txt);
     } else if (_doc && _doc->focused_node && is_text_editable_input(_doc->focused_node)) {
-        _ctx_copy_text = _doc->focused_node->get_control_value();
+        _ctx_copy_text = selected_field_text();
     } else if (!_ctx_link_url.empty()) {
         _ctx_copy_text = _ctx_link_url;
     } else if (hit) {

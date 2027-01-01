@@ -8056,21 +8056,49 @@ constexpr const char* kWebApiPrelude = R"JS(
       return el && takesLabel(el) ? el : null;
     }, undefined);
     accessor(G.HTMLLabelElement.prototype, 'form', function() { const c = this.control; return c ? c.form : null; }, undefined);
+    // Selections of text fields (HTML 4.10.20)
+    const selectionOf = (el, op) => {
+      const s = _H.__brwsr_field_selection(el);
+      if (!s && op) throw new G.DOMException("Failed to " + op + " on '" + el.constructor.name + "': The input element's type ('" + el.type + "') does not support selection.", 'InvalidStateError');
+      return s;
+    };
+    const announceSelection = _H.__brwsr_field_selected = (el, some) => {
+      _sys.setTimeout(() => { for (const type of some ? ['selectionchange', 'select'] : ['selectionchange']) HTMLElement.prototype.dispatchEvent.call(el, new G.Event(type, { bubbles: true })); }, 0);
+    };
+    const selectText = (el, start, end, backward) => {
+      const old = _H.__brwsr_field_selection(el);
+      if (!old) return;
+      start = Math.min(start, end);
+      if (backward) _H.__brwsr_field_selection(el, end, start); else _H.__brwsr_field_selection(el, start, end);
+      const now = _H.__brwsr_field_selection(el);
+      if (now.every((v, i) => v === old[i])) return;
+      announceSelection(el, true);
+    };
     for (const C of [HTMLInputElement, HTMLTextAreaElement]) {
-      method(C.prototype, 'select', function() { try { this.setSelectionRange(0, String(this.value).length); } catch (_) {} });
-      method(C.prototype, 'setRangeText', function(text, start, end, mode) {
-        const v = String(this.value), n = v.length;
-        const from = arguments.length > 1 ? Math.min(start >>> 0, n) : this.selectionStart, to = arguments.length > 1 ? Math.min(end >>> 0, n) : this.selectionEnd;
-        if (from > to) throw new G.DOMException('The start is after the end.', 'IndexSizeError');
-        let s0 = this.selectionStart, s1 = this.selectionEnd;
+      const P = C.prototype;
+      accessor(P, 'selectionStart', function() { const s = selectionOf(this); return s && s[0]; }, function(v) { const s = selectionOf(this, "set the 'selectionStart' property"); v >>>= 0; selectText(this, v, Math.max(v, s[1]), s[2]); });
+      accessor(P, 'selectionEnd', function() { const s = selectionOf(this); return s && s[1]; }, function(v) { const s = selectionOf(this, "set the 'selectionEnd' property"); selectText(this, s[0], v >>> 0, s[2]); });
+      accessor(P, 'selectionDirection', function() { const s = selectionOf(this); return s && (s[2] ? 'backward' : 'forward'); }, function(v) { const s = selectionOf(this, "set the 'selectionDirection' property"); selectText(this, s[0], s[1], String(v) === 'backward'); });
+      method(P, 'setSelectionRange', function(start, end, direction) {
+        selectionOf(this, "execute 'setSelectionRange'");
+        selectText(this, start >>> 0, end >>> 0, direction !== undefined && String(direction) === 'backward');
+      });
+      method(P, 'select', function() { selectText(this, 0, 4294967295, false); });
+      method(P, 'setRangeText', function(text, start, end, mode = 'preserve') {
+        const sel = selectionOf(this, "execute 'setRangeText'"), v = String(this.value), n = v.length;
+        if (!['select', 'start', 'end', 'preserve'].includes(mode = String(mode))) throw new TypeError("Failed to execute 'setRangeText' on '" + C.name + "': The provided value '" + mode + "' is not a valid enum value of type SelectionMode.");
+        if (arguments.length === 1) [start, end] = sel;
+        start >>>= 0;
+        end >>>= 0;
+        if (start > end) throw new G.DOMException("Failed to execute 'setRangeText' on '" + C.name + "': The provided start value (" + start + ") is larger than the provided end value (" + end + ").", 'IndexSizeError');
+        start = Math.min(start, n);
+        end = Math.min(end, n);
         text = String(text);
-        const last = from + text.length, move = (p) => p > to ? p + text.length - (to - from) : p > from ? (mode === 'keep' ? from : last) : p;
-        this.value = v.slice(0, from) + text + v.slice(to);
-        if (mode === 'select') { s0 = from; s1 = last; }
-        else if (mode === 'start') s0 = s1 = from;
-        else if (mode === 'end') s0 = s1 = last;
-        else { s0 = s0 > to ? s0 + text.length - (to - from) : s0 > from ? from : s0; s1 = s1 > to ? s1 + text.length - (to - from) : s1 > from ? last : s1; }
-        this.setSelectionRange(s0, s1);
+        const last = start + text.length, moved = text.length - (end - start);
+        this.value = v.slice(0, start) + text + v.slice(end);
+        if (mode === 'select') selectText(this, start, last);
+        else if (mode !== 'preserve') selectText(this, mode === 'start' ? start : last, mode === 'start' ? start : last);
+        else selectText(this, sel[0] > end ? sel[0] + moved : sel[0] > start ? start : sel[0], sel[1] > end ? sel[1] + moved : sel[1] > start ? last : sel[1]);
       });
     }
     accessor(HTMLTextAreaElement.prototype, 'textLength', function() { return String(this.value).length; }, undefined);
@@ -8556,7 +8584,10 @@ constexpr const char* kWebApiPrelude = R"JS(
     containsNode(node, partial) {
       return this._ranges.some(r => partial ? r.intersectsNode(node) : (r._isContained(node) || r.startContainer === node || r.endContainer === node));
     }
-    toString() { return this._ranges.map(r => r.toString()).join(''); }
+    toString() {
+      const el = G.document && G.document.activeElement, s = el && el.type !== 'password' && typeof _H.__brwsr_field_selection === 'function' && _H.__brwsr_field_selection(el);
+      return s ? el.value.slice(s[0], s[1]) : this._ranges.map(r => r.toString()).join('');
+    }
   }
   const _windowSelection = new Selection();
   G.AbstractRange = AbstractRange; G.StaticRange = StaticRange; G.Range = Range; G.Selection = Selection;
@@ -13455,7 +13486,7 @@ R"JS(
           const v = String(ae.value || '');
           const s0 = Math.min(ae.selectionStart || 0, ae.selectionEnd || 0);
           const s1 = Math.max(ae.selectionStart || 0, ae.selectionEnd || 0);
-          selected = s1 > s0 ? v.slice(s0, s1) : v;
+          selected = v.slice(s0, s1);
         } else {
           selected = G.getSelection().toString();
         }
@@ -19644,46 +19675,6 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             return JS_UNDEF;
         });
 
-    def_acc(html_proto, "selectionStart",
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            return n ? fromNum(static_cast<double>(n->caret_pos)) : fromNum(0.0);
-        },
-        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-            if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                size_t len = n->get_control_value().size();
-                double v = toNumber(a[0]);
-                n->caret_pos = (v <= 0.0) ? 0 : std::min(len, static_cast<size_t>(v));
-                if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, false, false);
-            }
-            return JS_UNDEF;
-        });
-
-    def_acc(html_proto, "selectionEnd",
-        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            return n ? fromNum(static_cast<double>(n->caret_pos)) : fromNum(0.0);
-        },
-        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-            if (Node* n = unwrap_node(r, th); n && argc > 0) {
-                size_t len = n->get_control_value().size();
-                double v = toNumber(a[0]);
-                n->caret_pos = (v <= 0.0) ? 0 : std::min(len, static_cast<size_t>(v));
-                if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, false, false);
-            }
-            return JS_UNDEF;
-        });
-
-    rt->setObjProp(html_proto, rt->internProp("setSelectionRange"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-        if (Node* n = unwrap_node(r, th); n && argc > 0) {
-            size_t len = n->get_control_value().size();
-            double v = toNumber(a[0]);
-            n->caret_pos = (v <= 0.0) ? 0 : std::min(len, static_cast<size_t>(v));
-            if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, false, false);
-        }
-        return JS_UNDEF;
-    }, "setSelectionRange"));
-
     def_acc(html_proto, "form",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             auto* br = get_bridge(r);
@@ -21552,6 +21543,28 @@ void init_dom_bindings(DomBridge* b) {
         const Node* form = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
         return wrap_node_list(br, form ? form_controls(form) : std::vector<Node*>());
     }, "__brwsr_form_controls"));
+    // Of a text field, in UTF-16 units: returns [start, end, backward] or null if its type has none; (field, anchor, caret) sets it
+    set_hook(b, rt, "__brwsr_field_selection", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && argc ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !(n->tag == "textarea" || (n->tag == "input" && has_text_selection(input_type(*n))))) return JS_NULL;
+        const std::string value = n->get_control_value();
+        if (argc > 2) {
+            n->select_text(byte_of_unit(value, toNumber(a[1])), byte_of_unit(value, toNumber(a[2])));
+            if (n->focused && br->doc) mark_dom_mutated(br->doc, n, false, false);
+            return JS_UNDEF;
+        }
+        const size_t from = std::min(n->selection_anchor, n->caret), to = std::max(n->selection_anchor, n->caret);
+        JSArray* arr = r->newArray(0);
+        JSVal arr_v = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &arr_v, 1};
+        r->gcTop = &gf;
+        r->arrAppend(arr, fromNum(static_cast<double>(utf16_units(std::string_view(value).substr(0, from)))));
+        r->arrAppend(arr, fromNum(static_cast<double>(utf16_units(std::string_view(value).substr(0, to)))));
+        r->arrAppend(arr, n->caret < n->selection_anchor ? JS_TRUE : JS_FALSE);
+        r->gcTop = gf.prev;
+        return arr_v;
+    }, "__brwsr_field_selection"));
     // (form, submitter, charset) returns [name, value or element, ...]
     set_hook(b, rt, "__brwsr_form_items", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -28696,6 +28709,19 @@ void JsEngine::close_dialog_of(Node* form, Node* submitter) {
     });
 }
 
+void JsEngine::field_selected(Node* field, bool some) {
+    if (!field) return;
+    host_call(_impl->of(field), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_field_selected"), JS_UNDEF, some ? JS_TRUE : JS_FALSE};
+        GcFrame gf{rt.gcTop, roots, 3};
+        rt.gcTop = &gf;
+        roots[1] = wrap_node(&br, field);
+        if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
 void JsEngine::form_was_reset(Node* form) {
     if (!form) return;
     host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
@@ -29587,6 +29613,7 @@ bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::page_step(std::string_view) {}
 void JsEngine::form_was_reset(Node*) {}
 void JsEngine::close_dialog_of(Node*, Node*) {}
+void JsEngine::field_selected(Node*, bool) {}
 bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out) {
     for (FormItem& item : form_items(*form, submitter, charset))
         if (!item.of) out.push_back({std::move(item.name), std::move(item.value), false, {}, {}});

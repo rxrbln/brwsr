@@ -218,7 +218,8 @@ struct Node {
     // Live HTML5 form control state (allocated on demand to keep non-form Nodes slim)
     std::unique_ptr<FormControlState> _form_state;
     std::unique_ptr<CustomElementState> custom;
-    size_t caret_pos = 0;
+    // Selection in the value of a text field, in bytes: where it began, and its other end with the caret
+    uint32_t selection_anchor = 0, caret = 0;
 
     // Shadow DOM v1 & HTML <template> content (DOM Living Standard)
     Node* shadow_host = nullptr; // non-null on a ShadowRoot node (points to its host element)
@@ -298,6 +299,7 @@ struct Node {
     std::string get_control_value() const; // as it is shown
     std::string control_value() const; // as scripts and servers see it: none if the user typed something wrong
     void set_control_value(std::string_view v);
+    void select_text(size_t anchor, size_t end);
     void set_user_value(std::string_view v);
     void store_value(std::string v);
     void set_user_interacted();

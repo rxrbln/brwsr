@@ -36,7 +36,7 @@ CORE_SRC := \
 	src/css/style.cc \
 	src/css/animation.cc src/css/transform.cc \
 	src/css/computed_text.cc src/css/declaration_text.cc \
-	src/layout/layout.cc src/layout/space3d.cc \
+	src/layout/layout.cc src/layout/field_text.cc src/layout/space3d.cc \
 	src/gfx/font.cc \
 	src/gfx/font_file.cc \
 	src/gfx/system_fonts.cc \

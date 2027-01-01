@@ -983,6 +983,9 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
     }
 
+    if (st.visible && box.marks)
+        for (const Rect& r : box.marks->selected) DisplayList::fill_rect_into(out, r, Color::rgba(59, 130, 246, 95), 0.0f, op);
+
     // 6. Inline text runs
     for (const auto& run : box.inline_runs) {
         if (!run.visible || run.opacity <= 0.0f || run.font_size <= 0.0f) continue;
@@ -993,9 +996,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     }
 
     // 7. Focused text input / textarea caret
-    if (st.visible && box.has_caret) {
-        DisplayList::fill_rect_into(out, box.caret_rect, st.color, 0.0f, op);
-    }
+    if (st.visible && box.marks && box.marks->caret.w > 0.0f) DisplayList::fill_rect_into(out, box.marks->caret, st.color, 0.0f, op);
 
     // 8. Built-in <video controls> / <audio controls> overlay bar
     if (st.visible && box.node && box.node->is_element() &&
