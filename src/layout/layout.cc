@@ -1814,7 +1814,8 @@ struct LayoutCtx {
             break_after = st.white_space == WhiteSpace::PreWrap;
             return i + 1;
         }
-        if (st.white_space == WhiteSpace::NoWrap || st.white_space == WhiteSpace::Pre) return keep_nl ? std::min(t.find_first_of("\n\t", i), t.size()) : t.size();
+        if (st.white_space == WhiteSpace::Pre) return std::min(t.find_first_of("\n\t", i), t.size());
+        if (st.white_space == WhiteSpace::NoWrap) return t[i] == ' ' ? i + 1 : t.find_last_not_of(" ") + 1; // spaces at its ends can be at those of a line
         if (t[i] == ' ') {
             break_after = !breaks.used || base + i + 1 >= breaks.size || breaks.has(base + i + 1);
             return i + 1;

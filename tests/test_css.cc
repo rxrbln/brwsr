@@ -5435,6 +5435,39 @@ rgba(0, 0, 0, 0)
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Spaces at the ends of nowrap text are not at the ends of a line
+void test_nowrap_ends() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}div{margin-bottom:4px}span,.n{white-space:nowrap}.w{width:max-content}.e{overflow:hidden;text-overflow:ellipsis}</style>
+<div class="n w"> Mein Konto </div><div class="n w e"> Mein Konto </div><div class="n w e" style="text-align:center">
+Mein Konto
+</div><div class="n w"> Mein <b> Konto </b> </div><div class="n w"><b> Mein </b> Konto</div><div class="n" style="width:60px"> Mein Konto </div>
+<div style="width:72px">aaaa <span>bbbb </span>cccc</div><div style="width:72px">aaaa <span> bbbb </span></div><div style="width:72px">aaaa<span> bbbb </span>cc</div><div style="width:110px">aaaa <span>bbbb </span>cccc</div><div style="width:74px">aaaa <span>bbbb </span> cccc</div>
+<div style="width:40px"><span> </span>aaaa<span> </span>bbbb</div><div style="width:40px">aaaa<span> </span>bbbb</div><div style="width:60px;text-align:right"><span> aaaa bb cc </span></div><div class="n w">a <br> b </div><div class="n w"> </div><div class="n w">a<i> </i><i> </i>b</div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map((e,i)=>{const r=document.createRange();r.selectNodeContents(e);const a=e.getBoundingClientRect(),b=r.getBoundingClientRect();return [i,a.width.toFixed(0),a.height.toFixed(0),b.x.toFixed(0),b.width.toFixed(0),e.scrollWidth].join(' ')}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 81 20 0 81 81
+1 81 20 0 81 81
+2 81 20 0 81 81
+3 85 20 0 85 85
+4 83 20 0 83 83
+5 60 20 0 81 81
+6 72 40 0 72 72
+7 72 40 0 36 72
+8 72 20 0 96 96
+9 110 40 0 72 110
+10 74 40 0 72 74
+11 40 20 0 76 76
+12 40 20 0 76 76
+13 60 20 0 78 78
+14 9 40 0 9 9
+15 0 0 0 0 0
+16 22 20 0 22 22)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -5715,6 +5748,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_nowrap_ends();
     test_length_functions();
     test_svg_attribute_painting();
     test_top_layer();
