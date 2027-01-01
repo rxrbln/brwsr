@@ -1584,7 +1584,7 @@ std::string display_text(const LayoutBox& root) {
             rect(c.tile);
             radii(c.radii);
             for (Color k : {c.color, c.ct, c.cr, c.cb, c.cl}) color(k);
-            for (float f : c.transform) num(f);
+            for (float f : c.transform.v) num(f);
             if (c.image) num(c.image->width, c.image->height, std::hash<std::string_view>{}({reinterpret_cast<const char*>(c.image->rgba.data()), c.image->rgba.size()}) % 1000000);
             if (c.layer) num(c.layer->opacity, static_cast<int>(c.layer->blend), c.layer->filters.size());
             if (c.gradient) {
@@ -3050,8 +3050,8 @@ void test_css_animations() {
     CHECK(run("getComputedStyle(document.getElementById('c')).visibility") == "visible");
     const LayoutBox& before = *box("g").children.front();
     CHECK(near(before.style.width.value, 35.0f) && before.style.own_translate.size() == 1 && near(before.style.own_translate[0].tx.value, 6.25f) && near(before.style.own_scale[0].v[0], 1.625f));
-    float m[6];
-    CHECK(box("still").style.compute_transform_matrix(0, 0, 100, 20, m) && near(m[0], 0.0f) && near(m[1], 0.5f) && near(m[2], -2.0f) && near(m[4], 50 + 30 + 20) && near(m[5], 10 + 5 - 25));
+    const Planar m(box("still").style.transform_matrix(0, 0, 100, 20));
+    CHECK(near(m.v[0], 0.0f) && near(m.v[1], 0.5f) && near(m.v[2], -2.0f) && near(m.v[4], 50 + 30 + 20) && near(m.v[5], 10 + 5 - 25));
 
     // Paused, and events with their data
     load(".e { animation: hide .2s linear .1s 2 } .p { animation-play-state: paused }",

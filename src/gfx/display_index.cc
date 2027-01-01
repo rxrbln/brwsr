@@ -88,8 +88,8 @@ void DisplayIndex::build(const std::vector<DrawCmd>& cmds) {
         clips.resize(clip_base);
         clip_base = o.clip_base;
         if (open.empty() || (cmds[g.start].layer && cmds[g.start].layer->composite == LayerComposite::DstIn)) return;
-        const float* m = cmds[g.start].transform; // identity for layers
-        Rect r = rect_transform(m, g.content);
+        const Planar& m = cmds[g.start].transform; // identity for layers
+        Rect r = m.bounds(g.content);
         if (cmds[g.start].layer && !r.empty()) {
             const float o = filter_outset(cmds[g.start].layer->filters);
             r = {r.x - o, r.y - o, r.w + o * 2.0f, r.h + o * 2.0f};
@@ -97,7 +97,7 @@ void DisplayIndex::build(const std::vector<DrawCmd>& cmds) {
         if (clips.size() > clip_base) r = rect_intersect(r, clips.back());
         GroupInfo& parent = _groups[open.back().group];
         parent.content = rect_union(parent.content, r);
-        const float s = std::max(std::hypot(m[0], m[1]), std::hypot(m[2], m[3]));
+        const float s = m.stretch(g.content);
         add_font(parent, g.min_font * s);
         add_font(parent, g.max_font * s);
     };

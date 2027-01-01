@@ -318,7 +318,7 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         }
         break;
     case DrawOp::PushTransform:
-        for (float v : cmd.transform) fnv_mix_float(h, v);
+        for (float v : cmd.transform.v) fnv_mix_float(h, v);
         break;
     default:
         break;

@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "layout/layout.h"
+#include "layout/space3d.h"
 #include "abi/utf8.h"
 #include "core/memory_profile.h"
 #include "core/segment.h"
@@ -3509,11 +3510,7 @@ struct LayoutCtx {
         tb->style.overflow = Overflow::Visible;
         tb->style.overflow_x = Overflow::Visible;
         tb->style.overflow_y = Overflow::Visible;
-        tb->style.translate_x = Length::px(0);
-        tb->style.translate_y = Length::px(0);
-        tb->style.scale_x = tb->style.scale_y = 1.0f;
-        tb->style.rotate_deg = 0.0f;
-        tb->style.transforms.clear();
+        tb->style.clear_transform();
         tb->style.background = Color::clear();
         tb->style.bg = {};
         tb->style.shadows.clear();
@@ -5503,10 +5500,14 @@ struct LayoutCtx {
         // CSS 2.1 §10.1: any positioned element establishes the absolute containing block for
         // all positioned descendants (including grandchildren nested inside static children).
         // Defer their layout until THIS containing block's final dimensions are known.
-        const bool is_abs_cb = (st.position != Position::Static);
+        // Transforms and filters do so for fixed ones, too (CSS Transforms 2, 3; Filter Effects 1, 5)
+        const bool is_fixed_cb = node->tag != "html" && (st.has_any_transform() || st.makes_3d_space() || st.filters || st.backdrop_blur > 0.0f || st.contain_layout);
+        const bool is_abs_cb = is_fixed_cb || st.position != Position::Static;
         std::vector<PendingOof> local_pending_abs;
         std::vector<PendingOof>* saved_pending_abs = cur_pending_abs;
         if (is_abs_cb) cur_pending_abs = &local_pending_abs;
+        std::vector<PendingOof>* saved_pending_fixed = cur_pending_fixed;
+        if (is_fixed_cb) cur_pending_fixed = &local_pending_abs;
 
         std::vector<DeferredOof> deferred_out_of_flow;
         bool pseudos_placed = false; // those out of flow
@@ -6155,6 +6156,7 @@ struct LayoutCtx {
         }
 
         cur_pending_abs = saved_pending_abs;
+        cur_pending_fixed = saved_pending_fixed;
         // Resolve all `position: absolute` descendants whose containing block is THIS box now that
         // our final padding box (after height/min-height/max-height) is complete (CSS 2.1 §10.1).
         if (is_abs_cb && !local_pending_abs.empty()) {
@@ -6213,13 +6215,15 @@ struct LayoutCtx {
     // non-translation 2D affine transforms (rotate/scale/skew/matrix) are emitted via PushTransform in paint.
     void apply_transforms(LayoutBox& box) const {
         const auto& st = box.style;
-        float m[6];
-        if (st.compute_transform_matrix(box.border_box.x, box.border_box.y,
-                                        box.border_box.w, box.border_box.h, m) &&
-            ComputedStyle::is_pure_translation(m)) {
-            offset_tree(box, m[4], m[5]);
-            box.moved_x = m[4];
-            box.moved_y = m[5];
+        if (st.has_any_transform()) {
+            const Rect& r = box.border_box;
+            const Mat4 m = st.transform_matrix(r.x, r.y, r.w, r.h);
+            if (ComputedStyle::is_pure_translation(m)) {
+                const float dx = static_cast<float>(m.m[0][3]), dy = static_cast<float>(m.m[1][3]);
+                offset_tree(box, dx, dy);
+                box.moved_x = dx;
+                box.moved_y = dy;
+            }
         }
         for (auto& ch : box.children) apply_transforms(*ch);
     }
@@ -6372,8 +6376,7 @@ bool hit_establishes_stacking_context(const LayoutBox& box, bool is_root, bool p
         st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
         st.filters || st.mask)
         return true;
-    if (st.has_any_transform()) return true;
-    return false;
+    return has_3d_context(box);
 }
 
 struct HitClip {
@@ -6414,7 +6417,7 @@ bool hit_point_blocked_by_clips(const std::vector<HitClip>& clips, Position pos,
 }
 
 bool hit_visual_bounds_may_hit(const LayoutBox& b, float px, float py, float sx, float sy, bool in_fixed) {
-    if (b.style.has_any_transform() || b.is_sticky) return true;
+    if (has_3d_context(b) || b.is_sticky) return true;
     const Rect& vb = b.visual_bounds;
     if (px >= vb.x && px <= vb.x + vb.w && py >= vb.y && py <= vb.y + vb.h) return true;
     if (!in_fixed && (sx != 0.0f || sy != 0.0f)) {
@@ -6565,7 +6568,7 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
 }
 
 const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, float sy,
-                        bool in_fixed, bool is_root) {
+                        bool in_fixed, bool is_root, bool as_plane = false) {
     if (box.style.visually_hidden || stack_low()) return nullptr;
     const bool enter_fixed = (!in_fixed && is_root && box.style.position == Position::Fixed);
     if (enter_fixed) {
@@ -6574,17 +6577,23 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
         in_fixed = true;
     }
     if (box.is_sticky) py -= box.sticky.at(sy) - box.sticky.orig;
-    float m[6];
-    if (box.style.compute_transform_matrix(box.border_box.x, box.border_box.y,
-                                           box.border_box.w, box.border_box.h, m) &&
-        !ComputedStyle::is_pure_translation(m)) {
-        float det = m[0] * m[3] - m[1] * m[2];
-        if (std::fabs(det) < 1e-6f) return nullptr;
-        float inv_det = 1.0f / det;
-        float dx = px - m[4];
-        float dy = py - m[5];
-        px = ( m[3] * dx - m[2] * dy) * inv_det;
-        py = (-m[1] * dx + m[0] * dy) * inv_det;
+    if (!as_plane && box.style.shares_3d_space()) {
+        const std::vector<Plane3d> planes = planes_of(box);
+        for (size_t i = planes.size(); i-- > 0;) {
+            Planar back;
+            float x = px, y = py;
+            if (!Planar(planes[i].m).invert(back) || !back.map(x, y)) continue;
+            if (const Node* hit = hit_test_sc(*planes[i].box, x, y, sx, sy, in_fixed, is_root && planes[i].box == &box, true)) return hit;
+        }
+        return nullptr;
+    }
+    if (!as_plane && has_3d_context(box)) {
+        const Mat4 m = box_matrix(box);
+        if (box.style.backface_hidden && m.shows_back()) return nullptr;
+        if (const Planar to(m); to != Planar()) {
+            Planar back;
+            if (!to.invert(back) || !back.map(px, py)) return nullptr;
+        }
     }
     if (box.style.clip_path.kind != ClipPath::Kind::None &&
         !point_in_clip_path(px, py, box.border_box, box.style))
@@ -6596,7 +6605,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
     const bool self_clipped = has_self_clip && hit_clipped_by(self_clip, px, py);
 
     // If clipped and not root SC (where fixed descendants escape non-transform clips), stop early.
-    const bool is_fixed_cb = box.style.has_any_transform() || box.style.backdrop_blur > 0.0f ||
+    const bool is_fixed_cb = has_3d_context(box) || box.style.backdrop_blur > 0.0f ||
                              box.style.filters || box.style.isolate;
     if (self_clipped && (!is_root || is_fixed_cb)) return nullptr;
 
@@ -6607,6 +6616,9 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
         uint32_t seq = 0;
         collect_hit_layers(box, px, py, sx, sy, in_fixed, is_root && !is_fixed_cb,
                            active_clips, seq, neg_sc, zero_pos, pos_sc);
+        if (as_plane && box.style.shares_3d_space())
+            for (auto* list : {&neg_sc, &zero_pos, &pos_sc})
+                list->erase(std::remove_if(list->begin(), list->end(), [](const HitLayer& l) { return is_plane(*l.box); }), list->end());
 
         auto by_z_desc = [](const HitLayer& a, const HitLayer& b) {
             if (a.z_index != b.z_index) return a.z_index > b.z_index;
@@ -6791,6 +6803,22 @@ Rect LayoutBox::scroll_range() const {
     return {style.direction == Direction::Rtl ? -w : 0.0f, 0.0f, w, over(style.overflow_y, scroll_h, port.h)};
 }
 
+bool LayoutBox::screen_rect(const Node* target, Rect& out) const {
+    if (!node_rect(target, out)) return false;
+    const LayoutBox* box = nullptr;
+    for (const Node* n = target; n && !box; n = n->parent ? n->parent : n->shadow_host) box = find_box(n);
+    if (!box) return true;
+    const Planar to = page_mapping(*box);
+    if (to == Planar()) return true;
+    const Rect from = out;
+    out = to.bounds(from);
+    if (out.empty()) { // without a size it still has a place
+        float x = from.x, y = from.y;
+        if (to.map(x, y)) out.x = x, out.y = y;
+    }
+    return true;
+}
+
 const LayoutBox* LayoutBox::find_box(const Node* target) const {
     if (!target) return nullptr;
     if (box_index && !box_index->empty()) {
@@ -6896,6 +6924,12 @@ void update_bounds(LayoutBox& b) {
         // Conservative bounds when the child has a transform
         const float more_w = ch->style.has_any_transform() ? v.w : 0.0f, more_h = ch->style.has_any_transform() ? v.h : 0.0f;
         include(v.x - more_w, v.y - more_h, v.x + v.w + more_w, v.y + v.h + more_h);
+        auto include_mapped = [&](const Mat4& m, const Rect& from) {
+            const Rect r = Planar(m).bounds(from);
+            if (!r.empty()) include(r.x, r.y, r.x + r.w, r.y + r.h);
+        };
+        if (ch->style.shares_3d_space() && !is_plane(*ch)) for (const Plane3d& p : planes_of(*ch)) include_mapped(p.m, p.box->visual_bounds);
+        else if (has_3d_context(*ch)) include_mapped(box_matrix(*ch), v);
         if (counts && !clips_y) reach(ch->reach_r, ch->reach_b);
     }
     b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};

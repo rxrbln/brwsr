@@ -105,6 +105,7 @@ struct LayoutBox {
     // The positions that a box with scroll_w and scroll_h can scroll to; x is below 0 from right to left
     Rect scroll_range() const;
     bool node_rect(const Node* target, Rect& out) const; // border box, also of inline elements
+    bool screen_rect(const Node* target, Rect& out) const; // the same, after the transforms
 };
 
 struct BoxMove {

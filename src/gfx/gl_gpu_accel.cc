@@ -2135,25 +2135,18 @@ void GlGpuAccel::begin_frame(int viewport_w, int viewport_h, bool save_restore_s
 #endif
 }
 
-void GlGpuAccel::set_transform_2d(const float m[6]) {
+void GlGpuAccel::set_transform(const Planar& p) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    if (!_impl->ready || !m) return;
-    float* xm = _impl->xform_mat;
-    if (_impl->has_xform &&
-        xm[0] == m[0] && xm[1] == m[1] &&
-        xm[4] == m[2] && xm[5] == m[3] &&
-        xm[12] == m[4] && xm[13] == m[5]) {
-        return;
-    }
+    if (!_impl->ready) return;
+    const float* m = p.v;
+    const float next[16] = {m[0], m[1], 0.0f, m[6], m[2], m[3], 0.0f, m[7], 0.0f, 0.0f, 1.0f, 0.0f, m[4], m[5], 0.0f, m[8]};
+    if (_impl->has_xform && std::equal(next, next + 16, _impl->xform_mat)) return;
     _impl->flush_batch();
     _impl->has_xform = true;
-    xm[0] = m[0]; xm[1] = m[1]; xm[2]  = 0.0f; xm[3]  = 0.0f;
-    xm[4] = m[2]; xm[5] = m[3]; xm[6]  = 0.0f; xm[7]  = 0.0f;
-    xm[8] = 0.0f; xm[9] = 0.0f; xm[10] = 1.0f; xm[11] = 0.0f;
-    xm[12] = m[4]; xm[13] = m[5]; xm[14] = 0.0f; xm[15] = 1.0f;
+    std::copy(next, next + 16, _impl->xform_mat);
     _impl->recompute_mvp();
 #else
-    (void)m;
+    (void)p;
 #endif
 }
 

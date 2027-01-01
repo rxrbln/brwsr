@@ -180,14 +180,27 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     }
     if (prop == "translate") {
         if (st.own_translate.empty()) return "none";
-        const std::string y = length(st.own_translate[0].ty, font);
-        return length(st.own_translate[0].tx, font) + (y == "0px" ? "" : " " + y);
+        const TransformOp& op = st.own_translate[0];
+        const std::string y = length(op.ty, font);
+        return length(op.tx, font) + (op.v[2] != 0.0f ? " " + y + " " + px(op.v[2]) : y == "0px" ? "" : " " + y);
     }
-    if (prop == "rotate") return st.own_rotate.empty() ? "none" : number(st.own_rotate[0].v[0] * 57.29577951308232f) + "deg";
+    if (prop == "rotate") {
+        if (st.own_rotate.empty()) return "none";
+        const TransformOp& op = st.own_rotate[0];
+        const float* v = op.v;
+        if (op.kind == TransformOp::Kind::Rotate) return number(v[0] * 57.29577951308232f) + "deg";
+        const std::string angle = number(v[3] * 57.29577951308232f) + "deg";
+        if (v[2] == 0.0f && (v[0] == 0.0f || v[1] == 0.0f) && v[0] + v[1] > 0.0f) return (v[0] > 0.0f ? "x " : "y ") + angle;
+        return number(v[0]) + " " + number(v[1]) + " " + number(v[2]) + " " + angle;
+    }
+    if (prop == "transform-style") return st.preserve_3d ? "preserve-3d" : "flat";
+    if (prop == "backface-visibility") return st.backface_hidden ? "hidden" : "visible";
+    if (prop == "perspective") return st.perspective < 0.0f ? "none" : px(st.perspective);
     if (prop == "scale") {
         if (st.own_scale.empty()) return "none";
         const float x = st.own_scale[0].v[0], y = st.own_scale[0].v[1];
-        return number(x) + (x == y ? "" : " " + number(y));
+        const float z = st.own_scale[0].v[2];
+        return number(x) + (z != 1.0f ? " " + number(y) + " " + number(z) : x == y ? "" : " " + number(y));
     }
     if (prop == "mix-blend-mode") {
         static constexpr const char* kNames[] = {"normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light",
@@ -233,7 +246,12 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, float
         static constexpr const char* kNames[] = {"fill", "cover", "contain", "none", "scale-down"};
         out = kNames[static_cast<size_t>(st.object_fit)];
     } else if (prop == "object-position") out = length(st.object_x, font) + " " + length(st.object_y, font);
-    else if (prop == "transform-origin") out = px(st.transform_origin_x.resolve(box_w, font, 16.0f, box_w, box_h)) + " " + px(st.transform_origin_y.resolve(box_h, font, 16.0f, box_w, box_h));
+    else if (prop == "transform-origin" || prop == "perspective-origin") {
+        const bool own = prop == "transform-origin";
+        out = px((own ? st.transform_origin_x : st.perspective_origin_x).resolve(box_w, font, 16.0f, box_w, box_h)) + " " +
+              px((own ? st.transform_origin_y : st.perspective_origin_y).resolve(box_h, font, 16.0f, box_w, box_h));
+        if (own && st.transform_origin_z != 0.0f) out += " " + px(st.transform_origin_z);
+    }
     else if (prop == "letter-spacing") out = st.letter_spacing == 0.0f ? "normal" : px(st.letter_spacing);
     else if (prop == "font-family") {
         const char* generic = st.font_family == FontFamily::Serif ? "serif" : st.font_family == FontFamily::Mono ? "monospace" : "sans-serif";

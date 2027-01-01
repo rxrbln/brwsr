@@ -278,7 +278,7 @@ struct Surface {
     std::vector<bool>  clip_has_rc;
     // Where a finished offscreen surface goes in its parent.
     IClip  target{0, 0, 0, 0};
-    double inv[6] = {1, 0, 0, 1, 0, 0}; // parent pixel -> own pixel
+    double inv[9] = {1, 0, 0, 1, 0, 0, 0, 0, 1}; // parent pixel -> own pixel, as in Planar
     std::shared_ptr<const LayerParams> layer; // effects for the finished surface
     int    reduce = 1; // factor by which the surface is larger than the output needs
 
@@ -847,6 +847,75 @@ void composite_row(uint8_t* row, const RowClipper& rc, const uint8_t* src, uint3
     }
 }
 
+// Reads premultiplied pixels seen in perspective. Farther parts come from smaller copies.
+class TiltedSampler {
+public:
+    TiltedSampler(const std::vector<uint8_t>& px, int w, int h, const double inv[9]) : _inv(inv) { _levels.push_back({&px, {}, w, h}); }
+
+    bool row(double px, double py, int n, uint8_t* out) {
+        constexpr int kSpan = 16; // straight between its ends, after a check
+        bool opaque = true;
+        for (int i = 0; i < n;) {
+            int len = std::min(kSpan, n - i);
+            Point a, b, mid;
+            const bool seen = at(px + i, py, a);
+            while (len > 1 && seen) {
+                if (at(px + i + len, py, b) && at(px + i + len * 0.5, py, mid) &&
+                    std::fabs((a.x + b.x) * 0.5 - mid.x) < 0.1 && std::fabs((a.y + b.y) * 0.5 - mid.y) < 0.1) break;
+                len /= 2;
+            }
+            uint8_t* to = out + static_cast<size_t>(i) * 4u;
+            if (!seen) {
+                std::memset(to, 0, 4);
+                opaque = false;
+                ++i;
+                continue;
+            }
+            if (len == 1 && !at(px + i + 1, py, b)) b = a;
+            const double dx = (b.x - a.x) / len, dy = (b.y - a.y) / len;
+            Point down;
+            double step = std::hypot(dx, dy);
+            if (at(px + i, py + 1.0, down)) step = std::max(step, std::hypot(down.x - a.x, down.y - a.y));
+            const Level& l = level(ImageSampler::level_for(step));
+            const double fx = static_cast<double>(l.w) / _levels[0].w, fy = static_cast<double>(l.h) / _levels[0].h;
+            ImageSampler smp(l.px->data(), l.w, l.h, true);
+            smp.set_edges(ImageSampler::Edge::Transparent, ImageSampler::Edge::Transparent);
+            opaque &= smp.row(a.x * fx, a.y * fy, dx * fx, dy * fy, len, to);
+            i += len;
+        }
+        return opaque;
+    }
+
+private:
+    struct Point { double x = 0.0, y = 0.0; };
+    struct Level {
+        const std::vector<uint8_t>* px = nullptr;
+        std::shared_ptr<const std::vector<uint8_t>> own;
+        int w = 0, h = 0;
+    };
+
+    bool at(double x, double y, Point& p) const {
+        const double w = _inv[6] * x + _inv[7] * y + _inv[8];
+        if (!(w > 0.0)) return false; // behind the viewer
+        p = {(_inv[0] * x + _inv[2] * y + _inv[4]) / w, (_inv[1] * x + _inv[3] * y + _inv[5]) / w};
+        return std::fabs(p.x) < 1e6 && std::fabs(p.y) < 1e6;
+    }
+
+    const Level& level(int n) {
+        while (static_cast<int>(_levels.size()) <= n && (_levels.back().w > 1 || _levels.back().h > 1)) {
+            const Level& last = _levels.back();
+            const int w = std::max(1, last.w / 2), h = std::max(1, last.h / 2);
+            auto px = std::make_shared<const std::vector<uint8_t>>(area_downscale_premul(last.px->data(), last.w, last.h, true, w, h));
+            const auto* raw = px.get();
+            _levels.push_back({raw, std::move(px), w, h});
+        }
+        return _levels[std::min(static_cast<size_t>(n), _levels.size() - 1)];
+    }
+
+    const double* _inv;
+    std::vector<Level> _levels;
+};
+
 // Rasterises command lists. Offscreen groups live on a heap stack, so nesting depth is unlimited.
 class Interpreter {
 public:
@@ -931,11 +1000,12 @@ private:
 
     bool push_transform(const DrawCmd& cmd, const GroupInfo& g) {
         Surface& sf = top();
-        const float* m = cmd.transform;
-        for (int k = 0; k < 6; ++k) if (!std::isfinite(m[k])) return false;
-        const double det = static_cast<double>(m[0]) * m[3] - static_cast<double>(m[1]) * m[2];
-        if (std::fabs(det) < 1e-9 || g.content.empty() || sf.clip().empty()) return false;
-        const Rect dst = sf.map(rect_transform(m, g.content));
+        const float* m = cmd.transform.v;
+        Planar to_local;
+        if (!cmd.transform.finite() || !cmd.transform.invert(to_local) || g.content.empty() || sf.clip().empty()) return false;
+        const Rect mapped = cmd.transform.bounds(g.content);
+        if (mapped.empty()) return false;
+        const Rect dst = sf.map(mapped);
         IClip target = sf.clip().intersect(pixel_bounds({dst.x - 1.0f, dst.y - 1.0f, dst.w + 2.0f, dst.h + 2.0f}));
         if (target.empty()) return false;
 
@@ -944,7 +1014,7 @@ private:
         grp.scale = sf.scale;
         grp.shift_x = sf.shift_x;
         grp.shift_y = sf.shift_y;
-        const bool uniform = m[0] > 0.0f && std::fabs(m[1]) < 1e-6f && std::fabs(m[2]) < 1e-6f &&
+        const bool uniform = cmd.transform.affine() && m[0] > 0.0f && std::fabs(m[1]) < 1e-6f && std::fabs(m[2]) < 1e-6f &&
                              std::fabs(m[0] - m[3]) < 1e-6f * m[0];
         const float direct = m[0] * sf.scale;
         const bool text_fits = g.max_font <= 0.0f ||
@@ -958,19 +1028,14 @@ private:
         }
 
         // Only the part of the content that ends up inside the target is rasterised.
-        const double inv_det = 1.0 / det;
-        const double ia = m[3] * inv_det, ib = -m[1] * inv_det, ic = -m[2] * inv_det, id = m[0] * inv_det;
-        const double itx = -(ia * m[4] + ic * m[5]), ity = -(ib * m[4] + id * m[5]);
-        const float to_local[6] = {static_cast<float>(ia), static_cast<float>(ib), static_cast<float>(ic),
-                                   static_cast<float>(id), static_cast<float>(itx), static_cast<float>(ity)};
         const Rect parent{(static_cast<float>(target.x0) - sf.shift_x) / sf.scale,
                           (static_cast<float>(target.y0) - sf.shift_y) / sf.scale,
                           static_cast<float>(target.x1 - target.x0) / sf.scale,
                           static_cast<float>(target.y1 - target.y0) / sf.scale};
-        const Rect local = rect_intersect(rect_transform(to_local, parent), g.content);
+        const Rect local = rect_intersect(to_local.bounds(parent), g.content);
         if (local.empty()) return false;
 
-        const double output = sf.scale * std::max(std::hypot(m[0], m[1]), std::hypot(m[2], m[3]));
+        const double output = sf.scale * cmd.transform.stretch(local);
         double s = output;
         if (g.max_font > 0.0f) {
             s = std::max(s, static_cast<double>(kMinGlyphPx / g.min_font));
@@ -994,11 +1059,17 @@ private:
         off.shift_y = static_cast<float>(-oy);
         off.target = target;
         off.reduce = reduce;
-        const double k = s / sf.scale;
-        off.inv[0] = ia * k; off.inv[1] = ib * k;
-        off.inv[2] = ic * k; off.inv[3] = id * k;
-        off.inv[4] = itx * s - ox - (off.inv[0] * sf.shift_x + off.inv[2] * sf.shift_y);
-        off.inv[5] = ity * s - oy - (off.inv[1] * sf.shift_x + off.inv[3] * sf.shift_y);
+        // Parent pixel -> parent coordinates -> local coordinates -> pixel of the surface
+        const double row_x[3] = {to_local.v[0] * s - to_local.v[6] * ox, to_local.v[2] * s - to_local.v[7] * ox, to_local.v[4] * s - to_local.v[8] * ox};
+        const double row_y[3] = {to_local.v[1] * s - to_local.v[6] * oy, to_local.v[3] * s - to_local.v[7] * oy, to_local.v[5] * s - to_local.v[8] * oy};
+        const double row_w[3] = {to_local.v[6], to_local.v[7], to_local.v[8]};
+        const double* rows[3] = {row_x, row_y, row_w};
+        const int at[3][3] = {{0, 2, 4}, {1, 3, 5}, {6, 7, 8}};
+        for (int i = 0; i < 3; ++i) {
+            off.inv[at[i][0]] = rows[i][0] / sf.scale;
+            off.inv[at[i][1]] = rows[i][1] / sf.scale;
+            off.inv[at[i][2]] = rows[i][2] - (rows[i][0] * sf.shift_x + rows[i][1] * sf.shift_y) / sf.scale;
+        }
         push_surface(std::move(off));
         return true;
     }
@@ -1113,6 +1184,8 @@ private:
         }
         ImageSampler smp(off.own.data(), off.w, off.h, true);
         smp.set_edges(ImageSampler::Edge::Transparent, ImageSampler::Edge::Transparent);
+        const bool flat = off.inv[6] == 0.0 && off.inv[7] == 0.0;
+        TiltedSampler tilted(off.own, off.w, off.h, off.inv);
         RowClipper rc(off.target, sf.rclips);
         uint32_t opacity = 255u;
         BlendMode blend = BlendMode::Normal;
@@ -1130,9 +1203,10 @@ private:
         for (int y = off.target.y0; y < off.target.y1; ++y) {
             if (!rc.row(y)) continue;
             const double px = rc.x0 + 0.5, py = y + 0.5;
-            const bool opaque = smp.row(off.inv[0] * px + off.inv[2] * py + off.inv[4],
-                                        off.inv[1] * px + off.inv[3] * py + off.inv[5],
-                                        off.inv[0], off.inv[1], rc.x1 - rc.x0, line.data());
+            const bool opaque = flat ? smp.row(off.inv[0] * px + off.inv[2] * py + off.inv[4],
+                                               off.inv[1] * px + off.inv[3] * py + off.inv[5],
+                                               off.inv[0], off.inv[1], rc.x1 - rc.x0, line.data())
+                                     : tilted.row(px, py, rc.x1 - rc.x0, line.data());
             if (composite != LayerComposite::SrcOver) {
                 composite_row(sf.px_row(y), rc, line.data(), opacity, composite);
                 continue;

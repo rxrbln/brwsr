@@ -34,9 +34,9 @@ CORE_SRC := \
 	src/css/css.cc \
 	src/css/invalidation.cc src/css/length_math.cc \
 	src/css/style.cc \
-	src/css/animation.cc \
+	src/css/animation.cc src/css/transform.cc \
 	src/css/computed_text.cc \
-	src/layout/layout.cc \
+	src/layout/layout.cc src/layout/space3d.cc \
 	src/gfx/font.cc \
 	src/gfx/font_file.cc \
 	src/gfx/system_fonts.cc \
@@ -48,7 +48,7 @@ CORE_SRC := \
 	src/gfx/paint.cc \
 	src/gfx/sw_raster.cc \
 	src/gfx/blur.cc \
-	src/gfx/display_index.cc \
+	src/gfx/display_index.cc src/gfx/matrix.cc \
 	src/gfx/gradient_ramp.cc \
 	src/gfx/path_raster.cc \
 	src/gfx/glyph_outline.cc \

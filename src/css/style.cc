@@ -8,6 +8,7 @@
 #include "core/url.h"
 
 #include <algorithm>
+#include <limits>
 #include <cmath>
 #include <deque>
 #ifndef BRWSR_KRNL
@@ -1512,12 +1513,16 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::OutlineColor: st.outline_color = (kw == CssWideKw::Inherit) ? inh.outline_color : st.color; break;
     case PropId::OutlineOffset: reset(&S::outline_offset); break;
     case PropId::Transform:
-        reset(&S::transforms, &S::translate_x, &S::translate_y, &S::scale_x, &S::scale_y, &S::rotate_deg);
+        reset(&S::transforms);
         break;
     case PropId::Translate: reset(&S::own_translate); break;
     case PropId::Rotate: reset(&S::own_rotate); break;
     case PropId::Scale: reset(&S::own_scale); break;
-    case PropId::TransformOrigin: reset(&S::transform_origin_x, &S::transform_origin_y); break;
+    case PropId::TransformOrigin: reset(&S::transform_origin_x, &S::transform_origin_y, &S::transform_origin_z); break;
+    case PropId::TransformStyle: reset(&S::preserve_3d); break;
+    case PropId::Perspective: reset(&S::perspective); break;
+    case PropId::PerspectiveOrigin: reset(&S::perspective_origin_x, &S::perspective_origin_y); break;
+    case PropId::BackfaceVisibility: reset(&S::backface_hidden); break;
     case PropId::BackgroundImage:
     case PropId::BackgroundSize:
     case PropId::BackgroundRepeat:
@@ -1697,6 +1702,135 @@ bool parse_css_angle(std::string_view s, float& radians) {
     if (!parse_degrees(s, deg)) return false;
     radians = deg * 0.017453292519943295f;
     return true;
+}
+
+// A length that needs no box, in px
+bool plain_length(std::string_view s, const ValueContext& cx, Length& out) {
+    Length l;
+    if (!parse_length(s, l, cx.font, cx.root_font, cx.vw, cx.vh) || l.is_auto() || l.is_intrinsic() || l.unit == Length::Unit::Percent ||
+        l.calc_pct != 0.0f) return false;
+    out = Length::px(l.resolve(0.0f, cx.font, cx.root_font, cx.vw, cx.vh));
+    return std::isfinite(out.value);
+}
+
+TransformOp rotation_about(float x, float y, float z, float angle) {
+    TransformOp op;
+    const bool flat = x == 0.0f && y == 0.0f;
+    op.kind = flat ? TransformOp::Kind::Rotate : TransformOp::Kind::Rotate3d;
+    if (flat) {
+        op.v[0] = z > 0.0f ? angle : z < 0.0f ? -angle : 0.0f;
+        return op;
+    }
+    const float v[4] = {x, y, z, angle};
+    std::copy(v, v + 4, op.v);
+    return op;
+}
+
+// One to three lengths; z takes no percentage
+bool parse_translation(const std::vector<std::string_view>& args, const ValueContext& cx, TransformOp& op) {
+    op.kind = TransformOp::Kind::Translate;
+    Length* to[2] = {&op.tx, &op.ty};
+    for (size_t i = 0; i < args.size() && i < 2; ++i) {
+        Length l;
+        if (!parse_length(args[i], l, cx.font, cx.root_font, cx.vw, cx.vh) || l.is_auto() || l.is_intrinsic()) return false;
+        // em, vw etc. are known here, a percentage is not
+        *to[i] = l.unit == Length::Unit::Percent || l.unit == Length::Unit::Calc || l.calc_pct != 0.0f || l.math
+                     ? l : Length::px(l.resolve(0.0f, cx.font, cx.root_font, cx.vw, cx.vh));
+    }
+    Length z;
+    if (args.size() == 3 && !plain_length(args[2], cx, z)) return false;
+    op.v[2] = args.size() == 3 ? z.value : 0.0f;
+    return !args.empty() && args.size() <= 3;
+}
+
+bool parse_scale(const std::vector<std::string_view>& args, TransformOp& op) {
+    op.kind = TransformOp::Kind::Scale;
+    if (args.empty() || args.size() > 3) return false;
+    for (size_t i = 0; i < args.size(); ++i) if (!parse_number_or_percent(args[i], op.v[i])) return false;
+    if (args.size() < 2) op.v[1] = op.v[0];
+    if (args.size() < 3) op.v[2] = 1.0f;
+    return true;
+}
+
+// False, if any of the functions is not valid
+bool parse_transform_list(std::string_view val, const ValueContext& cx, std::vector<TransformOp>& out) {
+    using K = TransformOp::Kind;
+    size_t pos = 0;
+    while (true) {
+        while (pos < val.size() && is_ascii_space(val[pos])) ++pos;
+        if (pos >= val.size()) return !out.empty();
+        const size_t open = val.find('(', pos);
+        if (open == std::string_view::npos) return false;
+        const std::string fn = ascii_lower(val.substr(pos, open - pos));
+        size_t end = open + 1;
+        for (int depth = 1; end < val.size(); ++end) {
+            if (val[end] == '(') ++depth;
+            else if (val[end] == ')' && --depth == 0) break;
+        }
+        if (end >= val.size()) return false;
+        std::vector<std::string_view> args = split_top_level(val.substr(open + 1, end - open - 1), ',');
+        for (std::string_view& a : args) a = trim_view(a);
+        pos = end + 1;
+        const size_t n = args.size();
+        const char last = fn.back();
+        TransformOp op;
+        float angle = 0.0f;
+        if (fn == "translate" || fn == "translate3d") {
+            if (n != (last == 'd' ? 3u : std::clamp<size_t>(n, 1, 2)) || !parse_translation(args, cx, op)) return false;
+        } else if (fn == "translatex" || fn == "translatey" || fn == "translatez") {
+            std::vector<std::string_view> three = {"0px", "0px", "0px"};
+            three[static_cast<size_t>(last - 'x')] = args[0];
+            if (n != 1 || !parse_translation(three, cx, op)) return false;
+        } else if (fn == "scale" || fn == "scale3d") {
+            if (n != (last == 'd' ? 3u : std::clamp<size_t>(n, 1, 2)) || !parse_scale(args, op)) return false;
+        } else if (fn == "scalex" || fn == "scaley" || fn == "scalez") {
+            std::vector<std::string_view> three = {"1", "1", "1"};
+            three[static_cast<size_t>(last - 'x')] = args[0];
+            if (n != 1 || !parse_scale(three, op)) return false;
+        } else if (fn == "rotate" || fn == "rotatex" || fn == "rotatey" || fn == "rotatez") {
+            if (n != 1 || !parse_css_angle(args[0], angle)) return false;
+            op = rotation_about(last == 'x', last == 'y', last != 'x' && last != 'y', angle);
+        } else if (fn == "rotate3d") {
+            float v[3];
+            if (n != 4 || !parse_number(args[0], v[0]) || !parse_number(args[1], v[1]) || !parse_number(args[2], v[2]) || !parse_css_angle(args[3], angle)) return false;
+            op = rotation_about(v[0], v[1], v[2], angle);
+        } else if (fn == "skew" || fn == "skewx" || fn == "skewy") {
+            op.kind = K::Skew;
+            if (n != (last == 'w' ? std::clamp<size_t>(n, 1, 2) : 1u)) return false;
+            for (size_t i = 0; i < n; ++i) if (!parse_css_angle(args[i], op.v[i])) return false;
+            if (last == 'y') std::swap(op.v[0], op.v[1]);
+        } else if (fn == "matrix") {
+            op.kind = K::Matrix;
+            if (n != 6) return false;
+            for (size_t i = 0; i < 6; ++i) if (!parse_number(args[i], op.v[i])) return false;
+        } else if (fn == "matrix3d") {
+            if (n != 16) return false;
+            Mat4 m;
+            for (size_t i = 0; i < 16; ++i) {
+                float f = 0.0f;
+                if (!parse_number(args[i], f)) return false;
+                m.m[i % 4][i / 4] = f;
+            }
+            if (m.is_2d()) {
+                const Planar flat(m);
+                op.kind = K::Matrix;
+                std::copy(flat.v, flat.v + 6, op.v);
+            } else {
+                op.kind = K::Matrix3d;
+                op.m4 = std::make_shared<const Mat4>(m);
+            }
+        } else if (fn == "perspective") {
+            op.kind = K::Perspective;
+            Length d;
+            if (n != 1) return false;
+            if (ascii_ieq(args[0], "none")) op.v[0] = std::numeric_limits<float>::infinity();
+            else if (plain_length(args[0], cx, d) && d.value >= 0.0f) op.v[0] = d.value;
+            else return false;
+        } else {
+            return false;
+        }
+        out.push_back(std::move(op));
+    }
 }
 
 // An argument before the first color of a gradient, with the number of those before. False if it is invalid;
@@ -2702,19 +2836,20 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Isolation: {
-        if (ascii_ieq(val, "isolate")) st.isolate = true;
-        else if (ascii_ieq(val, "auto")) st.isolate = false;
+        if (ascii_ieq(val, "isolate")) st.isolate = st.flat_group = true;
+        else if (ascii_ieq(val, "auto")) st.isolate = st.flat_group = false;
         break;
     }
     case PropId::Contain: {
         st.contain_layout = false;
         if (ascii_ieq(val, "none")) {
-            st.isolate = false;
+            st.isolate = st.flat_group = false;
         } else {
             for (auto tok : split_css_tokens(val)) {
                 if (ascii_ieq(tok, "layout") || ascii_ieq(tok, "paint") ||
                     ascii_ieq(tok, "strict") || ascii_ieq(tok, "content")) {
                     st.isolate = st.contain_layout = true;
+                    st.flat_group |= !ascii_ieq(tok, "layout");
                 }
             }
         }
@@ -3317,183 +3452,42 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.outline_offset = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
         break;
     case PropId::Transform: {
-        st.transforms.clear();
-        st.translate_x = Length::px(0);
-        st.translate_y = Length::px(0);
-        st.scale_x = st.scale_y = 1.0f;
-        st.rotate_deg = 0.0f;
-        if (!ascii_ieq(val, "none")) {
-            auto split_args = [](std::string_view inner) -> std::vector<std::string_view> {
-                std::vector<std::string_view> args;
-                size_t a0 = 0;
-                int d = 0;
-                for (size_t k = 0; k <= inner.size(); ++k) {
-                    if (k < inner.size()) {
-                        if (inner[k] == '(') ++d;
-                        else if (inner[k] == ')' && d > 0) --d;
-                    }
-                    if (k == inner.size() || (inner[k] == ',' && d == 0)) {
-                        args.push_back(trim_view(inner.substr(a0, k - a0)));
-                        a0 = k + 1;
-                    }
-                }
-                return args;
-            };
-            size_t pos = 0, n = val.size();
-            while (pos < n) {
-                while (pos < n && is_ascii_space(val[pos])) ++pos;
-                if (pos >= n) break;
-                size_t fn_start = pos;
-                while (pos < n && (is_ascii_alpha(val[pos]) || is_ascii_digit(val[pos]) || val[pos] == '-')) ++pos;
-                if (pos >= n || val[pos] != '(') break;
-                std::string fn = ascii_lower(val.substr(fn_start, pos - fn_start));
-                size_t open = ++pos;
-                int depth = 1;
-                while (pos < n && depth > 0) {
-                    if (val[pos] == '(') ++depth;
-                    else if (val[pos] == ')') --depth;
-                    ++pos;
-                }
-                if (depth != 0) break;
-                std::string_view inner = val.substr(open, pos - open - 1);
-                auto args = split_args(inner);
-                if (args.empty()) continue;
-
-                if (fn == "translate" || fn == "translate3d") {
-                    TransformOp op;
-                    op.kind = TransformOp::Kind::Translate;
-                    Length lx, ly;
-                    if (parse_length(args[0], lx, fp, root_font, vw, vh) && !lx.is_auto())
-                        op.tx = transform_length(lx);
-                    if (args.size() >= 2 && parse_length(args[1], ly, fp, root_font, vw, vh) && !ly.is_auto())
-                        op.ty = transform_length(ly);
-                    st.transforms.push_back(op);
-                } else if (fn == "translatex") {
-                    Length lx;
-                    if (parse_length(args[0], lx, fp, root_font, vw, vh) && !lx.is_auto()) {
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Translate;
-                        op.tx = transform_length(lx);
-                        st.transforms.push_back(op);
-                    }
-                } else if (fn == "translatey") {
-                    Length ly;
-                    if (parse_length(args[0], ly, fp, root_font, vw, vh) && !ly.is_auto()) {
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Translate;
-                        op.ty = transform_length(ly);
-                        st.transforms.push_back(op);
-                    }
-                } else if (fn == "scale" || fn == "scale3d") {
-                    float sx = 1.0f, sy = 1.0f;
-                    if (parse_number_or_percent(args[0], sx)) {
-                        sy = sx;
-                        if (args.size() >= 2) parse_number_or_percent(args[1], sy);
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Scale;
-                        op.v[0] = sx; op.v[1] = sy;
-                        st.transforms.push_back(op);
-                    }
-                } else if (fn == "scalex") {
-                    float sx = 1.0f;
-                    if (parse_number_or_percent(args[0], sx)) {
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Scale;
-                        op.v[0] = sx; op.v[1] = 1.0f;
-                        st.transforms.push_back(op);
-                    }
-                } else if (fn == "scaley") {
-                    float sy = 1.0f;
-                    if (parse_number_or_percent(args[0], sy)) {
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Scale;
-                        op.v[0] = 1.0f; op.v[1] = sy;
-                        st.transforms.push_back(op);
-                    }
-                } else if (fn == "rotate" || fn == "rotatez") {
-                    float rad = 0.0f;
-                    if (parse_css_angle(args[0], rad)) {
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Rotate;
-                        op.v[0] = rad;
-                        st.transforms.push_back(op);
-                    }
-                } else if (fn == "skew") {
-                    float ax = 0.0f, ay = 0.0f;
-                    if (parse_css_angle(args[0], ax)) {
-                        if (args.size() >= 2) parse_css_angle(args[1], ay);
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Skew;
-                        op.v[0] = ax; op.v[1] = ay;
-                        st.transforms.push_back(op);
-                    }
-                } else if (fn == "skewx") {
-                    float ax = 0.0f;
-                    if (parse_css_angle(args[0], ax)) {
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Skew;
-                        op.v[0] = ax; op.v[1] = 0.0f;
-                        st.transforms.push_back(op);
-                    }
-                } else if (fn == "skewy") {
-                    float ay = 0.0f;
-                    if (parse_css_angle(args[0], ay)) {
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Skew;
-                        op.v[0] = 0.0f; op.v[1] = ay;
-                        st.transforms.push_back(op);
-                    }
-                } else if (fn == "matrix" && args.size() >= 6) {
-                    TransformOp op;
-                    op.kind = TransformOp::Kind::Matrix;
-                    bool ok = true;
-                    for (int k = 0; k < 6; ++k) ok = ok && parse_number(args[k], op.v[k]);
-                    if (ok) st.transforms.push_back(op);
-                } else if (fn == "matrix3d" && args.size() >= 16) {
-                    float m16[16];
-                    bool ok = true;
-                    for (int k = 0; k < 16; ++k) ok = ok && parse_number(args[k], m16[k]);
-                    if (ok) {
-                        TransformOp op;
-                        op.kind = TransformOp::Kind::Matrix;
-                        op.v[0] = m16[0]; op.v[1] = m16[1];
-                        op.v[2] = m16[4]; op.v[3] = m16[5];
-                        op.v[4] = m16[12]; op.v[5] = m16[13];
-                        st.transforms.push_back(op);
-                    }
-                }
-            }
-        }
+        std::vector<TransformOp> ops;
+        if (ascii_ieq(val, "none") || parse_transform_list(val, {st.color, fp, root_font, vw, vh}, ops)) st.transforms = std::move(ops);
         break;
     }
     case PropId::Translate: {
         const auto toks = split_css_tokens(val);
         TransformOp op;
-        op.kind = TransformOp::Kind::Translate;
-        const bool none = ascii_ieq(val, "none");
-        if (!none && (toks.size() > 3 || !parse_length(toks[0], op.tx, fp, root_font, vw, vh) || op.tx.is_auto() ||
-                      (toks.size() > 1 && (!parse_length(toks[1], op.ty, fp, root_font, vw, vh) || op.ty.is_auto())))) break;
-        op.tx = transform_length(op.tx);
-        op.ty = transform_length(op.ty);
-        st.own_translate.assign(none ? 0 : 1, op);
+        if (!ascii_ieq(val, "none") && (toks.size() > 3 || !parse_translation({toks.begin(), toks.end()}, {st.color, fp, root_font, vw, vh}, op))) break;
+        st.own_translate.assign(ascii_ieq(val, "none") ? 0 : 1, op);
         break;
     }
     case PropId::Rotate: {
         const auto toks = split_css_tokens(val);
         TransformOp op;
         op.kind = TransformOp::Kind::Rotate;
-        op.v[0] = 0.0f;
-        const bool none = ascii_ieq(val, "none");
         std::vector<std::string_view> axis;
+        float angle = 0.0f;
         bool has_angle = false;
         for (const auto tok : toks) {
-            if (!has_angle && parse_css_angle(tok, op.v[0]) && (toks.size() == 1 || tok != "0")) has_angle = true;
+            if (!has_angle && parse_css_angle(tok, angle) && (toks.size() == 1 || tok != "0")) has_angle = true;
             else axis.push_back(tok);
         }
+        const bool none = ascii_ieq(val, "none");
         if (!none && !has_angle) break;
-        // Turns out of the plane are not drawn
-        if (axis.size() == 1 && (ascii_ieq(axis[0], "x") || ascii_ieq(axis[0], "y"))) op.v[0] = 0.0f;
-        st.own_rotate.assign(none ? 0 : 1, op);
+        float v[3] = {0.0f, 0.0f, 1.0f};
+        if (axis.size() == 1 && !none) {
+            if (ascii_ieq(axis[0], "x")) v[0] = 1.0f;
+            else if (ascii_ieq(axis[0], "y")) v[1] = 1.0f;
+            else if (!ascii_ieq(axis[0], "z")) break;
+            if (v[0] != 0.0f || v[1] != 0.0f) v[2] = 0.0f;
+        } else if (axis.size() == 3) {
+            if (!parse_number(axis[0], v[0]) || !parse_number(axis[1], v[1]) || !parse_number(axis[2], v[2])) break;
+        } else if (!axis.empty() && !none) {
+            break;
+        }
+        st.own_rotate.assign(none ? 0 : 1, rotation_about(v[0], v[1], v[2], angle));
         break;
     }
     case PropId::Scale: {
@@ -3501,16 +3495,34 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         TransformOp op;
         op.kind = TransformOp::Kind::Scale;
         const bool none = ascii_ieq(val, "none");
-        if (!none) {
-            if (toks.size() > 3 || !parse_number_or_percent(toks[0], op.v[0])) break;
-            op.v[1] = op.v[0];
-            if (toks.size() > 1 && !parse_number_or_percent(toks[1], op.v[1])) break;
-        }
+        if (!none && !parse_scale({toks.begin(), toks.end()}, op)) break;
         st.own_scale.assign(none ? 0 : 1, op);
+        break;
+    }
+    case PropId::TransformStyle:
+        if (ascii_ieq(val, "preserve-3d") || ascii_ieq(val, "flat")) st.preserve_3d = ascii_ieq(val, "preserve-3d");
+        break;
+    case PropId::BackfaceVisibility:
+        if (ascii_ieq(val, "hidden") || ascii_ieq(val, "visible")) st.backface_hidden = ascii_ieq(val, "hidden");
+        break;
+    case PropId::Perspective: {
+        Length l;
+        if (ascii_ieq(val, "none")) st.perspective = -1.0f;
+        else if (plain_length(val, {st.color, fp, root_font, vw, vh}, l) && l.value >= 0.0f) st.perspective = l.value;
+        break;
+    }
+    case PropId::PerspectiveOrigin: {
+        const auto toks = split_css_tokens(val);
+        Length x, y;
+        if (!parse_fill_position({toks.begin(), toks.end()}, {st.color, fp, root_font, vw, vh}, x, y)) break;
+        st.perspective_origin_x = transform_length(x);
+        st.perspective_origin_y = transform_length(y);
         break;
     }
     case PropId::TransformOrigin: {
         auto toks = split_css_tokens(val);
+        st.transform_origin_z = 0.0f;
+        if (Length z; toks.size() == 3 && plain_length(toks[2], {st.color, fp, root_font, vw, vh}, z)) st.transform_origin_z = z.value;
         auto parse_origin_tok = [&](std::string_view t, Length& out, int& axis) -> bool {
             axis = 0; // 0 = either, 1 = X-only, 2 = Y-only
             if (ascii_ieq(t, "left"))   { out = Length::pct(0.0f);   axis = 1; return true; }

@@ -193,13 +193,12 @@ bool Browser::show_effects(const Node* n, const ComputedStyle& old, const Comput
     if (!box || box->inline_fragment || !same_transform(box->style, old)) return false;
     if (!same_transform(old, st)) {
         const Rect& r = box->border_box;
-        float to[6];
         if (!box->style.has_any_transform() || !st.has_any_transform()) return false; // it contains fixed boxes, or not
-        st.compute_transform_matrix(r.x, r.y, r.w, r.h, to);
+        const Mat4 to = st.transform_matrix(r.x, r.y, r.w, r.h);
         const bool moves = ComputedStyle::is_pure_translation(to);
         // Steps of 1/64 px, which floats add without an error that grows from frame to frame
-        const float dx = std::round(((moves ? to[4] : 0.0f) - box->moved_x) * 64.0f) / 64.0f;
-        const float dy = std::round(((moves ? to[5] : 0.0f) - box->moved_y) * 64.0f) / 64.0f;
+        const float dx = std::round(((moves ? static_cast<float>(to.m[0][3]) : 0.0f) - box->moved_x) * 64.0f) / 64.0f;
+        const float dy = std::round(((moves ? static_cast<float>(to.m[1][3]) : 0.0f) - box->moved_y) * 64.0f) / 64.0f;
         if (dx != 0.0f || dy != 0.0f) {
             if (box->is_sticky) return false;
             _box_moves.push_back({box, dx, dy});

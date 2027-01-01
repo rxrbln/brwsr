@@ -85,7 +85,7 @@ public:
     // restores cleanly on end_frame; pass save_restore_state=false when caller manages its own GL
     // state to eliminate 18x per-frame glGet* stalls).
     void begin_frame(int viewport_w, int viewport_h, bool save_restore_state = true);
-    void set_transform_2d(const float m[6]);
+    void set_transform(const Planar& m);
     void clear_transform();
     void set_scissor(const Rect& clip_rect);
     void invalidate_tex0();

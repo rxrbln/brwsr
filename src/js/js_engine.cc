@@ -6244,7 +6244,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   Element.prototype.msMatchesSelector = function(sel) { return this.matches(sel); };
   Element.prototype.getBoundingClientRect = function() {
     if (typeof _H.__brwsr_layout_rect === 'function') {
-      const r = _H.__brwsr_layout_rect(this);
+      const r = _H.__brwsr_layout_rect(this, true);
       if (r) return new DOMRect(r[0], r[1], r[2], r[3]);
     }
     return new DOMRect(0, 0, this.offsetWidth || 0, this.offsetHeight || 0);
@@ -10663,7 +10663,7 @@ R"JS(
     let baseRect;
     const hasElemRoot = !!(obs.root && obs.root !== G.document);
     if (hasElemRoot) {
-      const rawRoot = _H.__brwsr_layout_rect(obs.root);
+      const rawRoot = _H.__brwsr_layout_rect(obs.root, true);
       if (!rawRoot) return;
       baseRect = new DOMRect(rawRoot[0], rawRoot[1], rawRoot[2], rawRoot[3]);
     } else {
@@ -10678,7 +10678,7 @@ R"JS(
     const rootValid = (rr >= rl && rb >= rt);
     const entries = [];
     for (const [target, state] of Array.from(obs._targets.entries())) {
-      const raw = _H.__brwsr_layout_rect(target);
+      const raw = _H.__brwsr_layout_rect(target, true);
       if (!raw) {
         if (!fromLayout) continue;
         if (!state.had || state.isIntersecting) {
@@ -23260,7 +23260,7 @@ void init_dom_bindings(DomBridge* b) {
                 }
                 if (!is_real_element(cur)) continue;
                 float rx = 0, ry = 0, rw = 0, rh = 0;
-                if ((*br->layout_rect_query)(cur, rx, ry, rw, rh) &&
+                if ((*br->layout_rect_query)(cur, rx, ry, rw, rh, true) &&
                     rw > 0.0f && rh > 0.0f &&
                     x >= static_cast<double>(rx) && x <= static_cast<double>(rx + rw) &&
                     y >= static_cast<double>(ry) && y <= static_cast<double>(ry + rh)) {
@@ -23288,7 +23288,7 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = unwrap_node(r, a[0]);
         if (!n) return JS_NULL;
         float x = 0, y = 0, w = 0, h = 0;
-        const bool ok = with_layout_grace(*r, *br, [&] { return (*br->layout_rect_query)(n, x, y, w, h); });
+        const bool ok = with_layout_grace(*r, *br, [&] { return (*br->layout_rect_query)(n, x, y, w, h, argc >= 2 && isTruthy(a[1])); });
         if (!ok) return JS_NULL;
         JSArray* arr = r->newArray(4);
         arr->data[0] = fromNum(x);

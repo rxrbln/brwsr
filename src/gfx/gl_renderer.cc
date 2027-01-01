@@ -66,7 +66,7 @@ struct AtlasGlyphKeyHash {
 };
 
 struct GlVert {
-    float   x, y, u, v;
+    float   x, y, z, w, u, v;
     uint8_t r, g, b, a;
 };
 
@@ -74,25 +74,19 @@ struct GlBatch {
     std::vector<GlVert> verts;
     GLuint cur_tex = 0;
     bool   has_xform = false;
-    float  xform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    Planar xform;
 
-    void set_transform(const float m[6]) {
-        for (int i = 0; i < 6; ++i) xform[i] = m[i];
+    void set_transform(const Planar& m) {
+        xform = m;
         has_xform = true;
     }
 
-    void clear_transform() {
-        xform[0] = 1.0f; xform[1] = 0.0f;
-        xform[2] = 0.0f; xform[3] = 1.0f;
-        xform[4] = 0.0f; xform[5] = 0.0f;
-        has_xform = false;
-    }
+    void clear_transform() { has_xform = false; }
 
-    void map_pt(float& x, float& y) const {
-        if (!has_xform) return;
-        float nx = xform[0] * x + xform[2] * y + xform[4];
-        float ny = xform[1] * x + xform[3] * y + xform[5];
-        x = nx; y = ny;
+    void vertex(float x, float y, float u, float v, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        const float* m = xform.v;
+        if (has_xform) verts.push_back({m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5], 0.0f, m[6] * x + m[7] * y + m[8], u, v, r, g, b, a});
+        else verts.push_back({x, y, 0.0f, 1.0f, u, v, r, g, b, a});
     }
 
     void set_tex(GLuint tex) {
@@ -112,7 +106,7 @@ struct GlBatch {
 
         glEnableClientState(GL_VERTEX_ARRAY);
         glEnableClientState(GL_COLOR_ARRAY);
-        glVertexPointer(2, GL_FLOAT, static_cast<GLsizei>(sizeof(GlVert)), &verts[0].x);
+        glVertexPointer(4, GL_FLOAT, static_cast<GLsizei>(sizeof(GlVert)), &verts[0].x);
         glColorPointer(4, GL_UNSIGNED_BYTE, static_cast<GLsizei>(sizeof(GlVert)), &verts[0].r);
 
         if (cur_tex != 0) {
@@ -133,38 +127,16 @@ struct GlBatch {
                   float x1, float y1, float u1, float v1,
                   float x2, float y2, float u2, float v2,
                   uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        if (has_xform) {
-            map_pt(x0, y0);
-            map_pt(x1, y1);
-            map_pt(x2, y2);
-        }
-        verts.push_back({x0, y0, u0, v0, r, g, b, a});
-        verts.push_back({x1, y1, u1, v1, r, g, b, a});
-        verts.push_back({x2, y2, u2, v2, r, g, b, a});
+        vertex(x0, y0, u0, v0, r, g, b, a);
+        vertex(x1, y1, u1, v1, r, g, b, a);
+        vertex(x2, y2, u2, v2, r, g, b, a);
     }
 
     void push_quad(float x0, float y0, float x1, float y1,
                    float u0, float v0, float u1, float v1,
                    uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-        if (!has_xform) {
-            verts.push_back({x0, y0, u0, v0, r, g, b, a});
-            verts.push_back({x1, y0, u1, v0, r, g, b, a});
-            verts.push_back({x1, y1, u1, v1, r, g, b, a});
-            verts.push_back({x0, y0, u0, v0, r, g, b, a});
-            verts.push_back({x1, y1, u1, v1, r, g, b, a});
-            verts.push_back({x0, y1, u0, v1, r, g, b, a});
-            return;
-        }
-        float ax0 = x0, ay0 = y0; map_pt(ax0, ay0);
-        float ax1 = x1, ay1 = y0; map_pt(ax1, ay1);
-        float ax2 = x1, ay2 = y1; map_pt(ax2, ay2);
-        float ax3 = x0, ay3 = y1; map_pt(ax3, ay3);
-        verts.push_back({ax0, ay0, u0, v0, r, g, b, a});
-        verts.push_back({ax1, ay1, u1, v0, r, g, b, a});
-        verts.push_back({ax2, ay2, u1, v1, r, g, b, a});
-        verts.push_back({ax0, ay0, u0, v0, r, g, b, a});
-        verts.push_back({ax2, ay2, u1, v1, r, g, b, a});
-        verts.push_back({ax3, ay3, u0, v1, r, g, b, a});
+        push_tri(x0, y0, u0, v0, x1, y0, u1, v0, x1, y1, u1, v1, r, g, b, a);
+        push_tri(x0, y0, u0, v0, x1, y1, u1, v1, x0, y1, u0, v1, r, g, b, a);
     }
 
     void push_clip_geo(const ClipGeo& geo, float shift_y,
@@ -1372,21 +1344,19 @@ struct GlRenderer::Impl {
     // Maps command coordinates to the window. With a uniform scale, shapes are drawn in window pixels and
     // snapped to them like in the software renderer; other transforms are left to GL.
     struct View {
-        const float* base = nullptr;
+        struct Inner { Planar m; Rect rect; }; // and the box it is for
+        Planar base;
         float shift_y = 0.0f;
-        std::vector<std::array<float, 6>> groups;
-        float m[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f}; // after adding shift_y
+        std::vector<Inner> groups;
+        Planar m; // after adding shift_y
         bool  direct = true;
         float scale = 1.0f;   // of direct drawing, else 1
         float stretch = 1.0f; // largest scale of what is left to GL
 
-        View(const float* base_xform, float shift) : base(base_xform), shift_y(shift) { update(); }
+        View(const Planar& base_xform, float shift) : base(base_xform), shift_y(shift) { update(); }
 
-        void push(const float t[6]) {
-            std::array<float, 6> next;
-            if (groups.empty()) std::copy(t, t + 6, next.begin());
-            else ComputedStyle::mul_affine(groups.back().data(), t, next.data());
-            groups.push_back(next);
+        void push(const DrawCmd& cmd) {
+            groups.push_back({groups.empty() ? cmd.transform : groups.back().m * cmd.transform, cmd.rect});
             update();
         }
         void pop() {
@@ -1394,27 +1364,28 @@ struct GlRenderer::Impl {
             update();
         }
         void update() {
-            float g[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+            m = base;
             if (!groups.empty()) {
-                std::copy(groups.back().begin(), groups.back().end(), g);
-                g[4] -= g[2] * shift_y;
-                g[5] += shift_y - g[3] * shift_y;
+                Planar down, up;
+                down.v[5] = shift_y;
+                up.v[5] = -shift_y;
+                m = base * (down * groups.back().m * up);
             }
-            if (base) ComputedStyle::mul_affine(base, g, m);
-            else std::copy(g, g + 6, m);
-            direct = m[0] > 0.0f && std::fabs(m[1]) < 1e-6f && std::fabs(m[2]) < 1e-6f && std::fabs(m[0] - m[3]) < 1e-6f * m[0];
-            const float s = std::max(std::hypot(m[0], m[1]), std::hypot(m[2], m[3]));
-            scale = direct ? m[0] : 1.0f;
-            stretch = direct ? 1.0f : s;
+            const float* v = m.v;
+            direct = m.affine() && v[0] > 0.0f && std::fabs(v[1]) < 1e-6f && std::fabs(v[2]) < 1e-6f && std::fabs(v[0] - v[3]) < 1e-6f * v[0];
+            scale = direct ? v[0] : 1.0f;
+            Rect r = groups.empty() ? Rect{} : groups.back().rect;
+            r.y += shift_y;
+            stretch = direct ? 1.0f : m.stretch(r);
         }
         Rect map(const Rect& r) const {
             if (!direct) return {r.x, r.y + shift_y, r.w, r.h};
-            return {r.x * scale + m[4], (r.y + shift_y) * scale + m[5], r.w * scale, r.h * scale};
+            return {r.x * scale + m.v[4], (r.y + shift_y) * scale + m.v[5], r.w * scale, r.h * scale};
         }
         Rect snap(const Rect& r) const { return direct ? snap_rect(r) : r; }
         float width(float w) const { return direct ? snap_width(w * scale) : w; }
         // Window bounds of a mapped rect.
-        Rect bounds(const Rect& r) const { return direct ? r : rect_transform(m, r); }
+        Rect bounds(const Rect& r) const { return direct ? r : m.bounds(r); }
         // Glyph pixels per mapped unit. Sizes the font engine does not have are drawn from the nearest one.
         float glyph_scale(float font_size) const {
             const float want = font_size * scale * stretch;
@@ -1425,14 +1396,14 @@ struct GlRenderer::Impl {
 
     void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
                      float shift_y, Rect initial_clip, int vw, int vh,
-                     const float* base_xform = nullptr) {
+                     const Planar& base_xform = {}) {
         if (cmds.empty() || initial_clip.empty()) return;
         const bool use_gpu = gpu_accel.available();
 
         // Pre-populate glyph atlas ONLY for visible Text commands intersecting initial_clip +- 48px
         View pre(base_xform, shift_y);
         for (const auto& cmd : cmds) {
-            if (cmd.op == DrawOp::PushTransform) { pre.push(cmd.transform); continue; }
+            if (cmd.op == DrawOp::PushTransform) { pre.push(cmd); continue; }
             if (cmd.op == DrawOp::PopTransform) { pre.pop(); continue; }
             if (cmd.op != DrawOp::Text) continue;
             const Rect r = pre.bounds(pre.map(cmd.rect));
@@ -1459,7 +1430,7 @@ struct GlRenderer::Impl {
         auto sync_xform = [&]() {
             if (use_gpu) {
                 if (view.direct) gpu_accel.clear_transform();
-                else gpu_accel.set_transform_2d(view.m);
+                else gpu_accel.set_transform(view.m);
             } else {
                 if (view.direct) batch.clear_transform();
                 else batch.set_transform(view.m);
@@ -1488,7 +1459,7 @@ struct GlRenderer::Impl {
                     ? &get_polygon_tris(*geo)
                     : nullptr;
             if (use_gpu) {
-                if (geo) gpu_accel.set_transform_2d(view.m); // its points are not mapped
+                if (geo) gpu_accel.set_transform(view.m); // its points are not mapped
                 tri_scratch.clear();
                 if (geo) emit_clip_geo_tris(tri_scratch, *geo, shift_y, pre_tris);
                 else emit_rounded_rect_tris(tri_scratch, shape.rect, shape.radii);
@@ -1561,13 +1532,14 @@ struct GlRenderer::Impl {
                 ci = g.end;
                 if (clip.empty() || g.content.empty() || !cmd.layer || cmd.layer->opacity <= 0.0f) break;
                 // Resolution of the texture: the largest stretch of the transform in effect.
-                const float* m = view.m;
-                const float scale = std::max(std::hypot(m[0], m[1]), std::hypot(m[2], m[3]));
-                const float det = m[0] * m[3] - m[1] * m[2];
-                if (!(scale > 1e-4f) || !(std::fabs(det) > 1e-9f)) break;
-                const float inv[6] = {m[3] / det, -m[1] / det, -m[2] / det, m[0] / det,
-                                      (m[2] * m[5] - m[3] * m[4]) / det, (m[1] * m[4] - m[0] * m[5]) / det};
-                Rect visible = rect_transform(inv, clip);
+                Planar inv;
+                if (!view.m.finite() || !view.m.invert(inv)) break;
+                Rect visible = inv.bounds(clip);
+                const Rect shown = rect_intersect(visible, {g.content.x, g.content.y + shift_y, g.content.w, g.content.h});
+                float scale = view.m.stretch(shown);
+                // Close to the viewer it has no limit
+                if (!view.m.affine() && !shown.empty()) scale = std::min(scale, std::sqrt(4.0f * static_cast<float>(vw) * static_cast<float>(vh) / (shown.w * shown.h)));
+                if (!(scale > 1e-4f)) break;
                 visible.y -= shift_y;
                 const LayerTex* lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh);
                 if (!lt) break;
@@ -1576,7 +1548,7 @@ struct GlRenderer::Impl {
                        static_cast<float>(lt->w) * is, static_cast<float>(lt->h) * is};
                 const bool aligned = view.direct;
                 if (aligned) { // one texel per pixel
-                    r = {snap_px(r.x * scale + m[4]), snap_px(r.y * scale + m[5]),
+                    r = {snap_px(r.x * scale + view.m.v[4]), snap_px(r.y * scale + view.m.v[5]),
                          static_cast<float>(lt->w), static_cast<float>(lt->h)};
                 }
                 if (use_gpu) {
@@ -1594,7 +1566,7 @@ struct GlRenderer::Impl {
                 break;
             }
             case DrawOp::PushTransform:
-                view.push(cmd.transform);
+                view.push(cmd);
                 sync_xform();
                 break;
             case DrawOp::PopTransform:
@@ -1885,8 +1857,9 @@ struct GlRenderer::Impl {
                 const float du = (pl.u1 - pl.u0) / pl.cell.w, dv = (pl.v1 - pl.v0) / pl.cell.h;
                 const float u0 = pl.u0 + (r.x - pl.cell.x) * du, u1 = u0 + r.w * du;
                 const float v0 = pl.v0 + (r.y - pl.cell.y) * dv, v1 = v0 + r.h * dv;
-                const float px_scale = view.direct
-                    ? 1.0f : std::max(1e-6f, std::sqrt(std::fabs(view.m[0] * view.m[3] - view.m[1] * view.m[2])));
+                const float* vm = view.m.v;
+                const float px_scale = view.direct ? 1.0f : !view.m.affine() ? std::max(1e-6f, view.stretch)
+                                     : std::max(1e-6f, std::sqrt(std::fabs(vm[0] * vm[3] - vm[1] * vm[2])));
                 const CornerRadii cr = fit_radii(scaled(cmd.effective_radii(), view.scale), r.w, r.h);
                 const float src_per_dst = std::max(du * static_cast<float>(img_w),
                                                    dv * static_cast<float>(img_h)) / px_scale;
@@ -2155,11 +2128,10 @@ void GlRenderer::render_tiled(TileCache& cache, const DisplayList& dl, FontEngin
     // 5. Render position:sticky and position:fixed overlays scaled & shifted by visual viewport
     if (std::fabs(zoom - 1.0f) > 1e-3f || std::fabs(vt.scroll_x) > 0.25f ||
         std::fabs(vt.overscroll_x) > 0.25f || std::fabs(vt.overscroll_y) > 0.25f) {
-        const float view_xform[6] = {
-            zoom, 0.0f, 0.0f, zoom,
-            vt.overscroll_x - vt.scroll_x * zoom,
-            vt.chrome_y + vt.overscroll_y
-        };
+        Planar view_xform;
+        view_xform.v[0] = view_xform.v[3] = zoom;
+        view_xform.v[4] = vt.overscroll_x - vt.scroll_x * zoom;
+        view_xform.v[5] = vt.chrome_y + vt.overscroll_y;
         for (const auto& sl : dl.sticky_layers) {
             Rect sclip = page_clip;
             if (sl.has_clip) {

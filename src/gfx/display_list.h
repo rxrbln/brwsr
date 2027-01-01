@@ -7,6 +7,7 @@
 #include "core/color.h"
 #include "css/style.h"
 #include "gfx/image.h"
+#include "gfx/matrix.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -152,9 +153,7 @@ struct DrawCmd {
     // Optional analytical gradient payload for DrawOp::Gradient
     std::shared_ptr<const GpuGradientParams> gradient;
 
-    // 2D affine transform [a, b, c, d, tx, ty] for PushTransform:
-    // maps (x, y) -> (a*x + c*y + tx, b*x + d*y + ty) in document coordinates.
-    float     transform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    Planar    transform; // for PushTransform, in document coordinates
 };
 
 // One axis of a position: sticky box, CSS Positioned Layout 3 §3.4
@@ -241,11 +240,11 @@ struct DisplayList {
         cmd.op = DrawOp::PopClip;
         dst.push_back(std::move(cmd));
     }
-    static void push_transform_into(std::vector<DrawCmd>& dst, const float m[6], Rect bounds = {}) {
+    static void push_transform_into(std::vector<DrawCmd>& dst, const Planar& m, Rect bounds = {}) {
         DrawCmd cmd;
         cmd.op = DrawOp::PushTransform;
         cmd.rect = bounds;
-        for (int i = 0; i < 6; ++i) cmd.transform[i] = m[i];
+        cmd.transform = m;
         dst.push_back(std::move(cmd));
     }
     static void pop_transform_into(std::vector<DrawCmd>& dst) {

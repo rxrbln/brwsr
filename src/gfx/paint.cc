@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/paint.h"
+#include "layout/space3d.h"
 #include "core/stack.h"
 #include "core/str.h"
 #include "core/url.h"
@@ -43,8 +44,7 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
         st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
         st.filters || st.mask)
         return true;
-    if (st.has_any_transform()) return true;
-    return false;
+    return has_3d_context(box);
 }
 
 struct ClipEntry {
@@ -1030,7 +1030,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
                             bool in_fixed_layer, bool in_sticky_layer, bool is_root,
                             PaintScratch& scratch, std::vector<LayerPtr>& effects, size_t sc_depth = 0,
-                            bool has_clip = false, Rect clip_rect = {});
+                            bool has_clip = false, Rect clip_rect = {}, bool as_plane = false);
 
 void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in_fixed_layer,
                        bool in_sticky_layer, bool parent_is_root_sc,
@@ -1152,7 +1152,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
                             bool in_fixed_layer, bool in_sticky_layer, bool is_root,
                             PaintScratch& scratch, std::vector<LayerPtr>& effects, size_t sc_depth,
-                            bool has_clip, Rect clip_rect) {
+                            bool has_clip, Rect clip_rect, bool as_plane) {
     const auto& st = box.style;
     if (st.visually_hidden || stack_low()) return;
     if (inherited_opacity * st.opacity <= 0.0f) return;
@@ -1162,14 +1162,25 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     std::vector<DrawCmd>& out = enter_fixed ? fixed_out : target;
     const bool now_fixed = in_fixed_layer || enter_fixed;
 
-    float xform_m[6];
-    const bool pushed_transform =
-        st.compute_transform_matrix(box.border_box.x, box.border_box.y,
-                                    box.border_box.w, box.border_box.h, xform_m) &&
-        !ComputedStyle::is_pure_translation(xform_m);
-    if (pushed_transform) {
-        DisplayList::push_transform_into(out, xform_m, box.border_box);
+    if (!as_plane && st.shares_3d_space()) {
+        for (const Plane3d& p : planes_of(box)) {
+            const Planar to(p.m);
+            const bool moved = to != Planar();
+            if (moved) DisplayList::push_transform_into(out, to, p.box->border_box);
+            paint_stacking_context(*p.box, out, sticky_out, fixed_out, op, now_fixed, in_sticky_layer, is_root && p.box == &box, scratch, effects,
+                                   sc_depth + 1, has_clip, clip_rect, true);
+            if (moved) DisplayList::pop_transform_into(out);
+        }
+        return;
     }
+    Planar xform;
+    if (!as_plane && has_3d_context(box)) {
+        const Mat4 m = box_matrix(box);
+        if (st.backface_hidden && m.shows_back()) return;
+        xform = Planar(m);
+    }
+    const bool pushed_transform = xform != Planar();
+    if (pushed_transform) DisplayList::push_transform_into(out, xform, box.border_box);
 
     const bool pushed_clip_path = push_clip_path_if_any(box, out);
 
@@ -1214,7 +1225,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             intersect_clip_rect(child_has_clip, child_clip, box.border_box);
         }
     }
-    const bool is_fixed_cb = st.has_any_transform() || st.backdrop_blur > 0.0f ||
+    const bool is_fixed_cb = has_3d_context(box) || st.backdrop_blur > 0.0f ||
                              st.filters ||
                              st.isolate;
 
@@ -1228,6 +1239,9 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     uint32_t visit_seq = 0;
     collect_sc_layers(box, op, now_fixed, in_sticky_layer, is_root,
                       root_clips, visit_seq, neg_sc, zero_pos, pos_sc, sticky_sc, fixed_sc);
+    if (as_plane && st.shares_3d_space()) // painted in the order of their depth
+        for (auto* list : {&neg_sc, &zero_pos, &pos_sc})
+            list->erase(std::remove_if(list->begin(), list->end(), [](const ScLayer& sc) { return is_plane(*sc.box); }), list->end());
 
     // CSS 2.1 Appendix E: if a root-level position:fixed layer is overlapped by a non-fixed
     // layer that paints after it (higher z-index, or equal z-index with later paint order),

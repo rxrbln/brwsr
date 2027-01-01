@@ -91,7 +91,7 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
     struct Group {
         State  outer;
         size_t clip_base;
-        float  m[6];
+        Planar m;
         float  scale;
         float  spread;
         size_t item;
@@ -99,7 +99,8 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
         int    layer;
     };
     State st;
-    float m[6] = {raster_scale, 0.0f, 0.0f, raster_scale, 0.0f, 0.0f};
+    Planar m;
+    m.v[0] = m.v[3] = raster_scale;
     float unit = raster_scale; // largest scale of `m`
     float spread = 0.0f;       // how far the filters of the open layers carry content, in pixels
     std::vector<State> clips;
@@ -108,7 +109,7 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
     items.reserve(dl.cmds.size());
 
     auto extent = [&](const Rect& r) -> Rect {
-        const Rect d = rect_transform(m, r);
+        const Rect d = m.bounds(r);
         return {d.x - spread, d.y - spread, d.w + spread * 2.0f, d.h + spread * 2.0f};
     };
     auto visible = [&](const Rect& r) { return rect_intersect(extent(r), st.clip); };
@@ -117,7 +118,7 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
         groups.pop_back();
         clips.resize(g.clip_base);
         st = g.outer;
-        std::copy(g.m, g.m + 6, m);
+        m = g.m;
         unit = g.scale;
         spread = g.spread;
         layer = g.layer;
@@ -146,7 +147,7 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
             Group g{st, clips.size(), {}, unit, spread, items.size(), {}, layer};
             // These layers change all that the group has painted so far
             if (cmd.layer && cmd.layer->covers_group() && !groups.empty()) g.bounds = groups.back().bounds;
-            std::copy(m, m + 6, g.m);
+            g.m = m;
             groups.push_back(g);
             st.context = hash_draw_cmd(st.context, cmd);
             items.push_back({st.context, {}, static_cast<uint32_t>(i), unit});
@@ -156,16 +157,12 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
                 layer = static_cast<int>(layers.size()) - 1;
                 continue;
             }
-            const float* t = cmd.transform;
-            if (!std::all_of(t, t + 6, [](float v) { return std::isfinite(v); })) {
+            if (!cmd.transform.finite()) {
                 st.clip = {}; // not drawn
                 continue;
             }
-            const float n[6] = {m[0] * t[0] + m[2] * t[1], m[1] * t[0] + m[3] * t[1],
-                                m[0] * t[2] + m[2] * t[3], m[1] * t[2] + m[3] * t[3],
-                                m[0] * t[4] + m[2] * t[5] + m[4], m[1] * t[4] + m[3] * t[5] + m[5]};
-            std::copy(n, n + 6, m);
-            unit = std::max(std::hypot(m[0], m[1]), std::hypot(m[2], m[3]));
+            m = m * cmd.transform;
+            unit = m.stretch(cmd.rect);
             continue;
         }
         case DrawOp::PopTransform:

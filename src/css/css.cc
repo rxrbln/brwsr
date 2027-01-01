@@ -2695,7 +2695,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
         if (p == "-webkit-column-break-inside") return PropId::BreakInside;
-        for (const std::string_view same : {"-webkit-animation", "-webkit-transform", "-webkit-transition"})
+        for (const std::string_view same : {"-webkit-animation", "-webkit-transform", "-webkit-transition", "-webkit-perspective", "-webkit-backface-visibility"})
             if (p.starts_with(same)) return lookup_prop_id(p.substr(8));
         if (p.starts_with("-webkit-mask") && is_mask_property(p.substr(8))) return PropId::SvgStyle;
         return PropId::Unknown;
@@ -2717,6 +2717,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "animation-timing-function") return PropId::AnimationTimingFunction;
         return PropId::Unknown;
     case 'b':
+        if (p == "backface-visibility") return PropId::BackfaceVisibility;
         if (p == "background") return PropId::Background;
         if (p == "background-color") return PropId::BackgroundColor;
         if (p == "background-image") return PropId::BackgroundImage;
@@ -2903,6 +2904,8 @@ PropId lookup_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 'p':
         if (p == "padding") return PropId::Padding;
+        if (p == "perspective") return PropId::Perspective;
+        if (p == "perspective-origin") return PropId::PerspectiveOrigin;
         if (p == "padding-top") return PropId::PaddingTop;
         if (p == "padding-right") return PropId::PaddingRight;
         if (p == "padding-bottom") return PropId::PaddingBottom;
@@ -2959,6 +2962,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "transform") return PropId::Transform;
         if (p == "translate") return PropId::Translate;
         if (p == "transform-origin") return PropId::TransformOrigin;
+        if (p == "transform-style") return PropId::TransformStyle;
         if (p == "transition") return PropId::Transition;
         if (p == "transition-duration") return PropId::TransitionDuration;
         if (p == "transition-delay") return PropId::TransitionDelay;

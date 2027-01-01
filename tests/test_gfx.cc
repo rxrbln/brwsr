@@ -519,6 +519,49 @@ void test_gl_layers(Both& t) {
     CHECK(t.same(0, 0, kGlW, kGlH, 4));
 }
 
+// Planes that are turned away, and what they do to shapes, pictures, clips and layers
+void test_gl_perspective(Both& t) {
+    DisplayList dl;
+    const Mat4 turned = Mat4::perspective(400) * Mat4::rotate(0, 1, 0, 0.9), tilted = Mat4::perspective(300) * Mat4::rotate(1, 0, 0, -1.0);
+    DisplayList::push_transform_into(dl.cmds, Planar(turned.around(110, 110, 0)), {10, 10, 200, 200});
+    DisplayList::fill_rect_into(dl.cmds, {10, 10, 200, 200}, Color::rgb(200, 40, 40));
+    DisplayList::fill_rect_into(dl.cmds, {30, 30, 100, 60}, Color::rgb(40, 200, 40), 16.0f);
+    dl.cmds.push_back(image_cmd({40, 110, 140, 80}, make_image(14, 8, [](int x, int y) { return (x / 2 + y / 2) % 2 ? Color::rgb(20, 20, 220) : Color::rgb(240, 240, 20); })));
+    DisplayList::pop_transform_into(dl.cmds);
+    DisplayList::push_transform_into(dl.cmds, Planar(tilted.around(420, 110, 0)), {320, 10, 200, 200});
+    dl.cmds.push_back(gradient_cmd({320, 10, 200, 200}, GpuGradientKind::Linear, {{Color::rgb(230, 60, 20), 0.0f}, {Color::rgb(10, 200, 240), 1.0f}}, 320, 10, 520, 210));
+    dl.cmds.push_back(layer_cmd(0.5f, BlendMode::Normal));
+    DisplayList::fill_rect_into(dl.cmds, {360, 50, 80, 80}, Color::black());
+    DisplayList::pop_layer_into(dl.cmds);
+    DisplayList::pop_transform_into(dl.cmds);
+    // One that reaches behind the viewer
+    DisplayList::push_transform_into(dl.cmds, Planar((Mat4::perspective(100) * Mat4::rotate(1, 0, 0, 1.2)).around(320, 300, 0)), {220, 240, 200, 300});
+    DisplayList::fill_rect_into(dl.cmds, {220, 240, 200, 300}, Color::rgb(90, 90, 200));
+    DisplayList::pop_transform_into(dl.cmds);
+    t.draw(dl);
+    CHECK(t.is(138, 64, 200, 40, 40) && t.is(5, 110, 255, 255, 255) && t.is(320, 400, 90, 90, 200));
+    // Only edges differ: the software renderer smooths them
+    auto even = [&](const uint8_t* px, int cx, int cy) {
+        for (int k = 0; k < 3; ++k) {
+            int lo = 255, hi = 0;
+            for (int y = std::max(0, cy - 2); y <= std::min(kGlH - 1, cy + 2); ++y) for (int x = std::max(0, cx - 2); x <= std::min(kGlW - 1, cx + 2); ++x) {
+                lo = std::min<int>(lo, t.at(px, x, y)[k]);
+                hi = std::max<int>(hi, t.at(px, x, y)[k]);
+            }
+            if (hi - lo > 24) return false;
+        }
+        return true;
+    };
+    size_t other = 0;
+    for (int y = 0; y < kGlH; ++y) for (int x = 0; x < kGlW; ++x) {
+        int d = 0;
+        for (int k = 0; k < 3; ++k) d = std::max(d, std::abs(t.at(t.sw.pixels(), x, y)[k] - t.at(t.gl_px.data(), x, y)[k]));
+        other += d > 12 && even(t.gl_px.data(), x, y);
+    }
+    if (other) std::fprintf(stderr, "  %zu pixels differ\n", other);
+    CHECK(other == 0);
+}
+
 // A page painted in narrow bands looks like the page painted at once.
 void test_band_independence() {
     constexpr int W = 240, H = 900, kBand = 37;
@@ -2627,6 +2670,7 @@ void run_gfx_tests() {
         test_gl_gradients(t);
         test_gl_huge_blur(t);
         test_gl_layers(t);
+        test_gl_perspective(t);
         test_gl_masks(t);
         test_gl_per_corner_radii(t);
         test_gl_same_shapes(t);

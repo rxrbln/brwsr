@@ -7,6 +7,7 @@
 #include "css/style.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <iterator>
@@ -483,8 +484,14 @@ std::vector<BoxShadow> mix(const std::vector<BoxShadow>& a, const std::vector<Bo
 TransformOp identity_of(const TransformOp& op) {
     TransformOp id;
     id.kind = op.kind;
-    if (op.kind == TransformOp::Kind::Scale) id.v[0] = id.v[1] = 1.0f;
-    else if (op.kind == TransformOp::Kind::Rotate || op.kind == TransformOp::Kind::Skew) id.v[0] = id.v[1] = 0.0f;
+    switch (op.kind) {
+    case TransformOp::Kind::Scale: id.v[0] = id.v[1] = id.v[2] = 1.0f; break;
+    case TransformOp::Kind::Matrix: id.v[0] = id.v[3] = 1.0f; break;
+    case TransformOp::Kind::Rotate3d: std::copy(op.v, op.v + 3, id.v); break;
+    case TransformOp::Kind::Matrix3d: id.m4 = std::make_shared<const Mat4>(); break;
+    case TransformOp::Kind::Perspective: id.v[0] = std::numeric_limits<float>::infinity(); break;
+    default: break;
+    }
     return id;
 }
 
@@ -532,13 +539,60 @@ TransformOp mix_matrix(const float a[6], const float b[6], float t, const MixCon
     return op;
 }
 
+TransformOp matrix3d_op(const Mat4& m) {
+    TransformOp op;
+    op.kind = TransformOp::Kind::Matrix3d;
+    op.m4 = std::make_shared<const Mat4>(m);
+    return op;
+}
+
+// Turns around one axis are mixed by their angle, others through their matrices
+TransformOp mix_turns(const TransformOp& a, const TransformOp& b, float t, const MixContext& c) {
+    auto unit = [](const TransformOp& op) {
+        std::array<float, 4> v = {0.0f, 0.0f, 1.0f, op.v[0]};
+        if (op.kind == TransformOp::Kind::Rotate) return v;
+        const float len = std::sqrt(op.v[0] * op.v[0] + op.v[1] * op.v[1] + op.v[2] * op.v[2]);
+        for (size_t i = 0; i < 3; ++i) v[i] = op.v[i] / len;
+        v[3] = op.v[3];
+        return v;
+    };
+    const auto x = unit(a), y = unit(b);
+    const auto& axis = x[3] == 0.0f ? y : x;
+    const float same = x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+    if (same > 0.99999f || x[3] == 0.0f || y[3] == 0.0f) {
+        TransformOp op;
+        op.kind = TransformOp::Kind::Rotate3d;
+        std::copy(axis.begin(), axis.begin() + 3, op.v);
+        op.v[3] = mix(x[3], y[3], t, c);
+        return op;
+    }
+    return matrix3d_op(mix_matrices(Mat4::rotate(x[0], x[1], x[2], x[3]), Mat4::rotate(y[0], y[1], y[2], y[3]), t));
+}
+
 std::vector<TransformOp> mix(const std::vector<TransformOp>& a, const std::vector<TransformOp>& b, float t, const MixContext& c) {
+    using K = TransformOp::Kind;
     const size_t n = std::max(a.size(), b.size());
     std::vector<TransformOp> out;
     size_t i = 0;
     for (; i < n; ++i) {
         const TransformOp from = i < a.size() ? a[i] : identity_of(b[i]), to = i < b.size() ? b[i] : identity_of(a[i]);
+        const bool turns = (from.kind == K::Rotate3d || to.kind == K::Rotate3d) && (from.kind == K::Rotate || to.kind == K::Rotate || from.kind == to.kind);
+        if (turns) {
+            out.push_back(mix_turns(from, to, t, c));
+            continue;
+        }
         if (from.kind != to.kind) break;
+        if (from.kind == K::Matrix3d) {
+            out.push_back(matrix3d_op(mix_matrices(*from.m4, *to.m4, t)));
+            continue;
+        }
+        if (from.kind == K::Perspective) {
+            TransformOp op = from;
+            const float near = mix(1.0f / std::max(1.0f, from.v[0]), 1.0f / std::max(1.0f, to.v[0]), t, c);
+            op.v[0] = near > 0.0f ? 1.0f / near : std::numeric_limits<float>::infinity();
+            out.push_back(op);
+            continue;
+        }
         if (from.kind == TransformOp::Kind::Matrix) {
             out.push_back(mix_matrix(from.v, to.v, t, c));
             continue;
@@ -546,21 +600,18 @@ std::vector<TransformOp> mix(const std::vector<TransformOp>& a, const std::vecto
         TransformOp op = from;
         op.tx = mix(from.tx, to.tx, t, c);
         op.ty = mix(from.ty, to.ty, t, c);
-        for (int k = 0; k < 2; ++k) op.v[k] = mix(from.v[k], to.v[k], t, c);
+        for (int k = 0; k < 3; ++k) op.v[k] = mix(from.v[k], to.v[k], t, c);
         out.push_back(op);
     }
     if (i == n) return out;
     // From the first difference on as one matrix; percentages have no box here
-    auto rest = [&](const std::vector<TransformOp>& ops, float m[6]) {
+    auto rest = [&](const std::vector<TransformOp>& ops) {
         ComputedStyle st;
         st.font_size = c.font;
-        st.transforms.assign(ops.begin() + static_cast<ptrdiff_t>(std::min(i, ops.size())), ops.end());
-        st.compute_transform_matrix(0.0f, 0.0f, 0.0f, 0.0f, m);
+        return st.ops_matrix({ops.begin() + static_cast<ptrdiff_t>(std::min(i, ops.size())), ops.end()}, 0.0f, 0.0f);
     };
-    float from[6], to[6];
-    rest(a, from);
-    rest(b, to);
-    out.push_back(mix_matrix(from, to, t, c));
+    const Mat4 from = rest(a), to = rest(b);
+    out.push_back(from.is_2d() && to.is_2d() ? mix_matrix(Planar(from).v, Planar(to).v, t, c) : matrix3d_op(mix_matrices(from, to, t)));
     return out;
 }
 
@@ -645,6 +696,11 @@ void mix_line_height(S& out, const S& a, const S& b, float t, const MixContext& 
     out.line_height_px = a.line_height_px < 0.0f ? -1.0f : mix(a.line_height_px, b.line_height_px, t, c);
 }
 
+void mix_perspective(S& out, const S& a, const S& b, float t, const MixContext& c) {
+    if (a.perspective < 0.0f || b.perspective < 0.0f) out.perspective = c.jump() && t < 0.5f ? a.perspective : b.perspective;
+    else out.perspective = std::max(0.0f, mix(a.perspective, b.perspective, t, c));
+}
+
 // Visible as long as one of both is
 void mix_visibility(S& out, const S& a, const S& b, float t, const MixContext&) {
     out.visible = (t < 1.0f && a.visible) || (t > 0.0f && b.visible);
@@ -681,7 +737,7 @@ constexpr FieldOps edge(const char* name) {
 
 // Properties that only make sense together share a field
 enum Field : uint8_t {
-    kOpacity, kBackgroundColor, kBackgroundImage, kColor, kTransform, kTranslate, kRotate, kScale, kTransformOrigin, kClipPath, kFilter, kBackdrop, kMask,
+    kOpacity, kBackgroundColor, kBackgroundImage, kColor, kTransform, kTranslate, kRotate, kScale, kTransformOrigin, kPerspective, kPerspectiveOrigin, kClipPath, kFilter, kBackdrop, kMask,
     kShadow, kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor, kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth,
     kBorderLeftWidth, kRadius, kOutline, kOutlineWidth, kOutlineOffset, kWidth, kHeight, kMinWidth, kMaxWidth, kMinHeight, kMaxHeight, kTop, kRight, kBottom, kLeft,
     kMarginTop, kMarginRight, kMarginBottom, kMarginLeft, kPaddingTop, kPaddingRight, kPaddingBottom, kPaddingLeft,
@@ -695,11 +751,13 @@ constexpr FieldOps kOps[] = {
     field<&S::background>("background-color"),
     field<&S::bg>("background-image"),
     field<&S::color>("color"),
-    field<&S::transforms, &S::translate_x, &S::translate_y, &S::scale_x, &S::scale_y, &S::rotate_deg>("transform"),
+    field<&S::transforms>("transform"),
     field<&S::own_translate>("translate"),
     field<&S::own_rotate>("rotate"),
     field<&S::own_scale>("scale"),
-    field<&S::transform_origin_x, &S::transform_origin_y>("transform-origin"),
+    field<&S::transform_origin_x, &S::transform_origin_y, &S::transform_origin_z>("transform-origin"),
+    {"perspective", mix_perspective, same_members<&S::perspective>},
+    field<&S::perspective_origin_x, &S::perspective_origin_y>("perspective-origin"),
     {"clip-path", mix_clip_path, same_members<&S::clip_path>},
     {"filter", mix_members<&S::filters>, [](const S& a, const S& b) { return a.filters == b.filters || (a.filters && b.filters && *a.filters == *b.filters); }},
     field<&S::backdrop_blur>("backdrop-filter"),
@@ -768,6 +826,8 @@ uint64_t fields_of(PropId pid) {
     case P::Rotate: return bits(kRotate);
     case P::Scale: return bits(kScale);
     case P::TransformOrigin: return bits(kTransformOrigin);
+    case P::Perspective: return bits(kPerspective);
+    case P::PerspectiveOrigin: return bits(kPerspectiveOrigin);
     case P::ClipPath: return bits(kClipPath);
     case P::Filter: return bits(kFilter);
     case P::BackdropFilter: case P::WebkitBackdropFilter: return bits(kBackdrop);

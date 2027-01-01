@@ -8,8 +8,10 @@
 #include "css/filter_ops.h"
 #include "css/css.h"
 #include "css/length_math.h"
+#include "gfx/matrix.h"
 #include "html/dom.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -348,18 +350,24 @@ struct ClipPath {
 
 struct TransformOp {
     enum class Kind : uint8_t {
-        Translate,
-        Scale,
-        Rotate, // v[0] = radians
-        Skew,   // v[0] = ax radians, v[1] = ay radians
-        Matrix, // v[0..5] = [a, b, c, d, tx, ty]
+        Translate,   // tx, ty and v[2] in px
+        Scale,       // v[0..2]
+        Rotate,      // v[0] = radians
+        Skew,        // v[0] = ax radians, v[1] = ay radians
+        Matrix,      // v[0..5] = [a, b, c, d, tx, ty]
+        Rotate3d,    // v[0..2] = axis, v[3] = radians
+        Matrix3d,    // m4
+        Perspective, // v[0] = distance in px, infinite for none
     };
     Kind   kind = Kind::Translate;
     Length tx = Length::px(0);
     Length ty = Length::px(0);
-    float  v[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    float  v[6] = {};
+    std::shared_ptr<const Mat4> m4;
 
-    bool operator==(const TransformOp&) const = default;
+    bool operator==(const TransformOp& o) const {
+        return kind == o.kind && tx == o.tx && ty == o.ty && std::equal(v, v + 6, o.v) && (m4 == o.m4 || (m4 && o.m4 && *m4 == *o.m4));
+    }
 };
 
 // Parent-pointer layered custom property map: O(1) child overrides without cloning :root vars,
@@ -542,127 +550,43 @@ struct ComputedStyle {
     BorderStyle outline_style = BorderStyle::None;
     float outline_offset = 0.0f;
 
-    Length translate_x = Length::px(0);
-    Length translate_y = Length::px(0);
-    float  scale_x = 1.0f;
-    float  scale_y = 1.0f;
-    float  rotate_deg = 0.0f;
     std::vector<TransformOp> transforms;
     std::vector<TransformOp> own_translate, own_rotate, own_scale; // of the properties with these names, none or one
     Length transform_origin_x = Length::pct(50.0f);
     Length transform_origin_y = Length::pct(50.0f);
-
-    static void mul_affine(const float a[6], const float b[6], float out[6]) {
-        float r[6];
-        r[0] = a[0] * b[0] + a[2] * b[1];
-        r[1] = a[1] * b[0] + a[3] * b[1];
-        r[2] = a[0] * b[2] + a[2] * b[3];
-        r[3] = a[1] * b[2] + a[3] * b[3];
-        r[4] = a[0] * b[4] + a[2] * b[5] + a[4];
-        r[5] = a[1] * b[4] + a[3] * b[5] + a[5];
-        for (int i = 0; i < 6; ++i) out[i] = r[i];
-    }
-
-    bool has_legacy_transform() const {
-        return translate_x.value != 0.0f || translate_x.calc_pct != 0.0f ||
-               translate_y.value != 0.0f || translate_y.calc_pct != 0.0f ||
-               std::fabs(scale_x - 1.0f) > 1e-4f || std::fabs(scale_y - 1.0f) > 1e-4f ||
-               std::fabs(rotate_deg) > 1e-3f;
-    }
+    float  transform_origin_z = 0.0f;
+    float  perspective = -1.0f; // in px, below 0 for none
+    Length perspective_origin_x = Length::pct(50.0f);
+    Length perspective_origin_y = Length::pct(50.0f);
+    bool   preserve_3d = false;
+    bool   backface_hidden = false;
+    bool   flat_group = false; // isolation and containment, which end a 3D context
 
     bool has_any_transform() const {
-        return !transforms.empty() || !own_translate.empty() || !own_rotate.empty() || !own_scale.empty() || has_legacy_transform();
+        return !transforms.empty() || !own_translate.empty() || !own_rotate.empty() || !own_scale.empty();
     }
+
+    // Like a transform it is a stacking context and contains the boxes with a fixed position
+    bool makes_3d_space() const { return perspective >= 0.0f || preserve_3d; }
 
     void clear_transform() {
         transforms.clear();
         own_translate.clear();
         own_rotate.clear();
         own_scale.clear();
-        translate_x = translate_y = Length::px(0);
-        scale_x = scale_y = 1.0f;
-        rotate_deg = 0.0f;
+        perspective = -1.0f;
+        preserve_3d = backface_hidden = false;
     }
 
-    static bool is_pure_translation(const float m[6]) {
-        return std::fabs(m[0] - 1.0f) <= 1e-4f && std::fabs(m[1]) <= 1e-4f &&
-               std::fabs(m[2]) <= 1e-4f && std::fabs(m[3] - 1.0f) <= 1e-4f;
-    }
-
-    void apply_ops(const std::vector<TransformOp>& ops, float bw, float bh, float t[6]) const {
-        for (const auto& op : ops) {
-            float step[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-            switch (op.kind) {
-            case TransformOp::Kind::Translate:
-                step[4] = op.tx.resolve(bw, font_size, 16.0f, bw, bh);
-                step[5] = op.ty.resolve(bh, font_size, 16.0f, bw, bh);
-                break;
-            case TransformOp::Kind::Scale:
-                step[0] = op.v[0];
-                step[3] = op.v[1];
-                break;
-            case TransformOp::Kind::Rotate: {
-                float c = std::cos(op.v[0]), s = std::sin(op.v[0]);
-                step[0] = c; step[1] = s; step[2] = -s; step[3] = c;
-                break;
-            }
-            case TransformOp::Kind::Skew:
-                step[1] = std::tan(op.v[1]);
-                step[2] = std::tan(op.v[0]);
-                break;
-            case TransformOp::Kind::Matrix:
-                for (int k = 0; k < 6; ++k) step[k] = op.v[k];
-                break;
-            }
-            mul_affine(t, step, t);
-        }
-    }
-
-    // CSS Transforms L1: compute 2x3 page-space affine matrix [a, b, c, d, tx, ty]
-    // around (bx + origin_x, by + origin_y). Returns true if non-identity.
-    bool compute_transform_matrix(float bx, float by, float bw, float bh, float out_m[6]) const {
-        out_m[0] = 1.0f; out_m[1] = 0.0f;
-        out_m[2] = 0.0f; out_m[3] = 1.0f;
-        out_m[4] = 0.0f; out_m[5] = 0.0f;
-        if (!has_any_transform()) return false;
-
-        float t[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-        for (const auto* own : {&own_translate, &own_rotate, &own_scale}) apply_ops(*own, bw, bh, t);
-        if (has_legacy_transform()) {
-            float dx = translate_x.resolve(bw, font_size, 16.0f, bw, bh);
-            float dy = translate_y.resolve(bh, font_size, 16.0f, bw, bh);
-            if (dx != 0.0f || dy != 0.0f) {
-                float tr[6] = {1.0f, 0.0f, 0.0f, 1.0f, dx, dy};
-                mul_affine(t, tr, t);
-            }
-            if (std::fabs(rotate_deg) > 1e-4f) {
-                float rad = rotate_deg * 0.017453292519943295f;
-                float c = std::cos(rad), s = std::sin(rad);
-                float rm[6] = {c, s, -s, c, 0.0f, 0.0f};
-                mul_affine(t, rm, t);
-            }
-            if (std::fabs(scale_x - 1.0f) > 1e-4f || std::fabs(scale_y - 1.0f) > 1e-4f) {
-                float sm[6] = {scale_x, 0.0f, 0.0f, scale_y, 0.0f, 0.0f};
-                mul_affine(t, sm, t);
-            }
-        } else {
-            apply_ops(transforms, bw, bh, t);
-        }
-
-        float ox = transform_origin_x.resolve(bw, font_size, 16.0f, bw, bh);
-        float oy = transform_origin_y.resolve(bh, font_size, 16.0f, bw, bh);
-        float px = bx + ox;
-        float py = by + oy;
-        float pre[6]  = {1.0f, 0.0f, 0.0f, 1.0f,  px,  py};
-        float post[6] = {1.0f, 0.0f, 0.0f, 1.0f, -px, -py};
-        float tmp[6];
-        mul_affine(pre, t, tmp);
-        mul_affine(tmp, post, out_m);
-
-        return std::fabs(out_m[0] - 1.0f) > 1e-4f || std::fabs(out_m[1]) > 1e-4f ||
-               std::fabs(out_m[2]) > 1e-4f || std::fabs(out_m[3] - 1.0f) > 1e-4f ||
-               std::fabs(out_m[4]) > 1e-3f || std::fabs(out_m[5]) > 1e-3f;
-    }
+    // Whether the children are in the same 3D space (CSS Transforms 2, 4.1)
+    bool shares_3d_space() const;
+    Mat4 ops_matrix(const std::vector<TransformOp>& ops, float bw, float bh) const;
+    // Of a border box, around its transform-origin
+    Mat4 transform_matrix(float bx, float by, float bw, float bh) const;
+    // For the children of this border box
+    Mat4 perspective_matrix(float bx, float by, float bw, float bh) const;
+    // Layout places boxes that only move in their plane
+    static bool is_pure_translation(const Mat4& m);
 
     Color       background = Color::clear();
     FillStyleRef bg; // background images

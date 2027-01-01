@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "layout/space3d.h"
 #include "core/file_name.h"
 #include "core/memory_profile.h"
 #include "core/segment.h"
@@ -1741,7 +1742,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!_audio.is_open()) _audio.open(rate, ch);
         if (_audio.is_open()) _audio.queue_f32(pcm, samples);
     });
-    _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h) -> bool {
+    _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h, bool on_screen) -> bool {
+        auto rect_of = [&](const LayoutBox& layout, Rect& r) { return on_screen ? layout.screen_rect(n, r) : layout.node_rect(n, r); };
         if (!n) return false;
         if (!n->connected) return false; // no box, whatever the last layout says
         flush_layout();
@@ -1749,7 +1751,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             flush_iframe_layout_if_dirty(n);
             for (const auto& kv : _iframes) {
                 if (kv.second.doc_keepalive.get() == n->owner_doc && kv.second.layout) {
-                    if (Rect r; kv.second.layout->node_rect(n, r)) {
+                    if (Rect r; rect_of(*kv.second.layout, r)) {
                         float sx = 0.0f, sy = kv.second.scroll_y;
                         scrolled_by(*kv.second.layout, kv.second.styles, n, sx, sy);
                         x = r.x - sx;
@@ -1764,7 +1766,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return false;
         }
         if (_layout) {
-            if (Rect r; _layout->node_rect(n, r)) {
+            if (Rect r; rect_of(*_layout, r)) {
                 float sx = _scroll_x, sy = _scroll_y;
                 scrolled_by(*_layout, _styles, n, sx, sy);
                 x = r.x - sx;
@@ -1776,7 +1778,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         for (const auto& kv : _iframes) {
             if (kv.second.layout) {
-                if (Rect r; kv.second.layout->node_rect(n, r)) {
+                if (Rect r; rect_of(*kv.second.layout, r)) {
                     x = r.x;
                     y = r.y;
                     w = r.w;
@@ -2232,35 +2234,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "flex-shrink") { out = fmt_num(st.flex_shrink); return true; }
         if (prop == "content") { out = st.has_content ? ("\"" + st.content + "\"") : "none"; return true; }
         if (prop == "transform") {
-            if (st.transforms.empty() && !st.has_legacy_transform()) {
+            if (st.transforms.empty()) {
                 out = "none";
                 return true;
             }
-            const float bw = box ? box->border_box.w : vw;
-            const float bh = box ? box->border_box.h : vh;
-            float t[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
-            if (st.has_legacy_transform()) {
-                float dx = st.translate_x.resolve(bw, st.font_size, root_font_px, vw, vh);
-                float dy = st.translate_y.resolve(bh, st.font_size, root_font_px, vw, vh);
-                if (dx != 0.0f || dy != 0.0f) {
-                    float tr[6] = {1.0f, 0.0f, 0.0f, 1.0f, dx, dy};
-                    ComputedStyle::mul_affine(t, tr, t);
-                }
-                if (std::fabs(st.rotate_deg) > 1e-4f) {
-                    float rad = st.rotate_deg * 0.017453292519943295f;
-                    float c = std::cos(rad), s = std::sin(rad);
-                    float rm[6] = {c, s, -s, c, 0.0f, 0.0f};
-                    ComputedStyle::mul_affine(t, rm, t);
-                }
-                if (std::fabs(st.scale_x - 1.0f) > 1e-4f || std::fabs(st.scale_y - 1.0f) > 1e-4f) {
-                    float sm[6] = {st.scale_x, 0.0f, 0.0f, st.scale_y, 0.0f, 0.0f};
-                    ComputedStyle::mul_affine(t, sm, t);
-                }
-            } else {
-                st.apply_ops(st.transforms, bw, bh, t);
-            }
-            out = "matrix(" + fmt_num(t[0]) + ", " + fmt_num(t[1]) + ", " + fmt_num(t[2]) + ", " +
-                  fmt_num(t[3]) + ", " + fmt_num(t[4]) + ", " + fmt_num(t[5]) + ")";
+            const Mat4 m = st.ops_matrix(st.transforms, box ? box->border_box.w : vw, box ? box->border_box.h : vh);
+            const bool flat = m.is_2d();
+            out = flat ? "matrix(" : "matrix3d(";
+            for (int c = 0; c < 4; ++c) for (int row = 0; row < 4; ++row)
+                if (!flat || (c != 2 && row < 2)) out += (out.back() == '(' ? "" : ", ") + fmt_num(static_cast<float>(m.m[row][c]));
+            out += ")";
             return true;
         }
         return false;
@@ -3099,10 +3082,7 @@ void Browser::rebuild_scrollable_regions() {
         const bool element = lb.node && lb.node->is_element();
         Around in = around;
         const bool pinned = lb.is_sticky || lb.style.position == Position::Fixed;
-        float m[6];
-        in.moving |= pinned || (lb.style.has_any_transform() &&
-                                lb.style.compute_transform_matrix(lb.border_box.x, lb.border_box.y, lb.border_box.w, lb.border_box.h, m) &&
-                                !ComputedStyle::is_pure_translation(m));
+        in.moving |= pinned || (has_3d_context(lb) && Planar(box_matrix(lb)) != Planar());
         for (size_t k = 0; k < std::size(kinds); ++k) {
             BlockingRegions& to = kinds[k].regions;
             in.listening[k] |= element && listens(lb.node, k);
@@ -3313,12 +3293,9 @@ bool Browser::offset_from(Node& n, Node* parent, float& x, float& y) {
     // Transforms do not count, but those that only move are in the boxes
     for (const Node* cur = &n; cur && cur != parent; cur = cur->parent ? cur->parent : cur->shadow_host) {
         const LayoutBox* b = layout->find_box(cur);
-        float m[6];
-        if (!b || !b->style.has_any_transform()) continue;
-        const Rect& bb = b->border_box;
-        if (!b->style.compute_transform_matrix(bb.x, bb.y, bb.w, bb.h, m) || !ComputedStyle::is_pure_translation(m)) continue;
-        r.x -= m[4];
-        r.y -= m[5];
+        if (!b) continue;
+        r.x -= b->moved_x;
+        r.y -= b->moved_y;
     }
     const Rect from = outer ? outer->padding_box() : Rect{};
     x = r.x - from.x + (outer ? outer->scroll_left : 0.0f);
