@@ -1578,8 +1578,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
     _js.set_markup_writer([this](Document& doc, std::string_view text) { return write_markup(doc, text); });
     _js.set_script_policy([this](const Node& script, std::string_view url, std::string_view text) { return script_allowed(script, url, text); });
-    _js.set_focus_handler([this](Node* target) {
-        if (!target || can_focus(target)) focus_node(target);
+    _js.set_focus_handler([this](Node* target, bool dialog) {
+        if (!target) return focus_node(nullptr);
+        Node* inside = target->shadow_root && target->shadow_root->shadow_delegates_focus && !can_focus(target) ? focus_delegate(*target->shadow_root, false) : nullptr;
+        if (dialog && !target->has_attr("autofocus")) inside = focus_delegate(*target, true);
+        if (inside || can_focus(target)) focus_node(inside ? inside : target);
     });
     _js.set_invalid_handler([this](Node* control, const std::string& message) {
         const NodeRef keep = control;
@@ -8000,7 +8003,7 @@ bool is_focusable_node(const Node* n) {
     if (n->tag == "input" || n->tag == "textarea" || n->tag == "select" || n->tag == "button") return true;
     if ((n->tag == "video" || n->tag == "audio") && n->has_attr("controls")) return true;
     if ((n->tag == "a" && n->has_attr("href")) || n->summarized_details()) return true;
-    if (n->has_attr("tabindex")) return true;
+    if (n->has_attr("tabindex") || (n->tag == "dialog" && n->has_attr("open"))) return true;
     if (n->has_attr("contenteditable") && !ascii_ieq(n->attr("contenteditable"), "false")) return true;
     return false;
 }
@@ -8012,7 +8015,7 @@ bool is_tab_focusable(const Node* n, const StyleMap& styles) {
     if (n->has_attr("tabindex")) {
         float ti = 0.0f;
         if (parse_float(n->attr("tabindex"), ti) && ti < 0.0f) return false;
-    }
+    } else if (n->tag == "dialog") return false;
     return true;
 }
 
@@ -9905,9 +9908,30 @@ void Browser::apply_autofocus() {
     }
 }
 
+// HTML 6.6.3: the first one inside that asks for the focus, or else that can have it. In dialogs also in all shadow trees
+Node* Browser::focus_delegate(Node& root, bool dialog) {
+    for (const bool asked : {true, false}) {
+        std::vector<Node*> todo(1, &root);
+        while (!todo.empty()) {
+            Node* n = todo.back();
+            todo.pop_back();
+            if (n != &root && n->is_element() && (!asked || n->has_attr("autofocus")) && can_focus(n)) return n;
+            for (size_t i = n->children.size(); i-- > 0;) todo.push_back(n->children[i].get());
+            if (n != &root && n->shadow_root && (dialog || n->shadow_root->shadow_delegates_focus)) todo.push_back(n->shadow_root.get());
+        }
+    }
+    return nullptr;
+}
+
 bool Browser::can_focus(const Node* n) {
     if (!_doc || !is_focusable_node(n) || !n->connected || !n->owner_doc) return false;
-    for (const Node* p = n; p; p = p->parent ? p->parent : p->shadow_host) if (p->has_attr("inert")) return false;
+    const Node* modal = nullptr; // all outside of it is inert
+    for (const NodeRef& d : n->owner_doc->modal_dialogs) if (d && d->connected && d->top_layer) modal = d;
+    for (const Node* p = n; p; p = p->parent ? p->parent : p->shadow_host) {
+        if (p->has_attr("inert")) return false;
+        if (p == modal) modal = nullptr;
+    }
+    if (modal) return false;
     const StyleMap* styles = &_styles;
     if (n->owner_doc == _doc.get()) {
         if ((_doc->needs_style_recompute() || _styles.empty()) && !_in_layout_query) recompute_styles();

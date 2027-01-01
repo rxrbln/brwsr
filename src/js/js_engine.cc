@@ -1205,6 +1205,12 @@ Node* child_of_html(Node* root, std::initializer_list<std::string_view> tags) {
     return nullptr;
 }
 
+// What the tree of `root` sees of a node, itself or a host around it; null if it is not inside
+Node* seen_from(Node* node, const Node* root) {
+    Node* const seen = node ? node->retarget(root) : nullptr;
+    return seen && seen->tree_root() == root ? seen : nullptr;
+}
+
 bool is_ancestor(const Node* anc, const Node* node) {
     for (const Node* cur = node; cur; cur = cur->parent) {
         if (cur == anc) return true;
@@ -5400,6 +5406,21 @@ constexpr const char* kWebApiPrelude = R"JS(
       _H.__brwsr_set_top_layer_open(_modalDialogs.length > 0 || _openPopovers.length > 0);
     }
   }
+  const _activeIn = (el) => { // what its tree sees of the focus
+    const root = el.getRootNode();
+    return root.host ? _H.__brwsr_active_element(root) : el.ownerDocument.activeElement;
+  };
+  const _focusIn = new WeakMap(); // of an open dialog: what had the focus before
+  const _focusDialog = (dialog) => {
+    _focusIn.set(dialog, _H.__brwsr_active_element(true));
+    _H.__brwsr_focus(dialog, true);
+  };
+  // HTML 4.11.4: gives the focus back if it is in the dialog, or nothing else could have it
+  const _leaveDialog = (dialog, modal) => {
+    const old = _focusIn.get(dialog), now = _activeIn(dialog);
+    _focusIn.delete(dialog);
+    if (old && (modal || (now && dialog.contains(now)))) old.focus({ preventScroll: true });
+  };
   class HTMLDialogElement extends HTMLElement {
     get open() { return _hasAttribute(this, 'open'); }
     set open(v) {
@@ -5422,6 +5443,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (_hasAttribute(this, 'open')) return;
       this._isModal = false;
       _setAttribute(this, 'open', '');
+      _focusDialog(this);
     }
     showModal() {
       if (_hasAttribute(this, 'open')) {
@@ -5437,21 +5459,21 @@ constexpr const char* kWebApiPrelude = R"JS(
       _modalDialogs.push(this);
       _H.__brwsr_set_top_layer(this, true);
       _syncTopLayerFlag();
-      const autoEl = this.querySelector ? this.querySelector('[autofocus]') : null;
-      if (autoEl && typeof autoEl.focus === 'function') autoEl.focus();
-      else if (typeof this.focus === 'function') this.focus();
+      _focusDialog(this);
     }
     close(returnValue) {
       if (!_hasAttribute(this, 'open')) return;
       if (returnValue !== undefined) this._returnValue = String(returnValue);
       _removeAttribute(this, 'open');
-      if (this._isModal) {
+      const modal = !!this._isModal;
+      if (modal) {
         this._isModal = false;
         const idx = _modalDialogs.indexOf(this);
         if (idx >= 0) _modalDialogs.splice(idx, 1);
         _H.__brwsr_set_top_layer(this, false);
         _syncTopLayerFlag();
       }
+      _leaveDialog(this, modal);
       setTimeout(() => { HTMLElement.prototype.dispatchEvent.call(this, new G.Event('close')); }, 0);
     }
     requestClose(returnValue) {
@@ -6880,7 +6902,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       return attached;
     }
     if (attached && _shadowHosts.has(attached)) return attached;
-    return _setUpShadow(this, _H.__brwsr_attach_shadow(this, mode === 'closed'), mode, !!(init && init.delegatesFocus));
+    return _setUpShadow(this, _H.__brwsr_attach_shadow(this, mode === 'closed', !!(init && init.delegatesFocus)), mode, !!(init && init.delegatesFocus));
   };
   const _setUpShadow = (host, sr, mode, delegatesFocus) => {
     const own = (name, value) => Object.defineProperty(sr, name, { value, writable: true, enumerable: true, configurable: true });
@@ -7727,7 +7749,7 @@ constexpr const char* kWebApiPrelude = R"JS(
 
   HTMLElement.prototype.focus = function(options) {
     if (typeof _H.__brwsr_focus === 'function') _H.__brwsr_focus(this);
-    if (!(options && options.preventScroll) && this.isConnected && this.ownerDocument.activeElement === this &&
+    if (!(options && options.preventScroll) && this.isConnected && _activeIn(this) === this &&
         typeof _H.__brwsr_scroll_into_view === 'function') _H.__brwsr_scroll_into_view(this, 4, 4, 0);
   };
   HTMLElement.prototype.blur = function() {
@@ -8691,7 +8713,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
   const _fieldSelection = () => { // of the text field that has the focus
-    const el = G.document && G.document.activeElement;
+    const el = _H.__brwsr_active_element(true);
     return el ? _H.__brwsr_field_selection(el) : null;
   };
   class Selection {
@@ -8747,7 +8769,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       return this._ranges.some(r => partial ? r.intersectsNode(node) : (r._isContained(node) || r.startContainer === node || r.endContainer === node));
     }
     toString() {
-      const el = G.document && G.document.activeElement, s = _fieldSelection();
+      const el = _H.__brwsr_active_element(true), s = _fieldSelection();
       return s ? (_H.__brwsr_input_type(el) === 'password' ? '' : _value(el).slice(s[0], s[1])) : this._ranges.map(r => r.toString()).join('');
     }
   }
@@ -13574,7 +13596,7 @@ R"JS(
         const host = _findEditableHost(r.startContainer);
         if (host) return { sel, r, host };
       }
-      const ae = doc.activeElement;
+      const ae = _H.__brwsr_active_element(true);
       if (ae && ae.isContentEditable) {
         const r = doc.createRange();
         r.selectNodeContents(ae);
@@ -13595,7 +13617,7 @@ R"JS(
     };
     doc.execCommand = function(commandId, _showUI, value) {
       const cmd = String(commandId || '').toLowerCase();
-      const ae = doc.activeElement;
+      const ae = _H.__brwsr_active_element(true);
       const isFormText = ae && (ae.localName === 'input' || ae.localName === 'textarea');
       if (cmd === 'selectall') {
         if (isFormText) {
@@ -20721,7 +20743,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         auto* b2 = get_bridge(rr);
         Node* rn = unwrap_node(rr, th);
         if (!b2 || !rn) return JS_NULL;
-        if (Node* focused = focused_in(b2, rn->owner_doc); focused && is_ancestor(rn, focused)) return wrap_node(b2, focused->retarget(rn));
+        if (Node* active = seen_from(focused_in(b2, rn->owner_doc), rn)) return wrap_node(b2, active);
         Node* html = rn->first_element_child();
         if (html) {
             for (const auto& ch : html->children) if (ch->is_element() && ch->tag == "body") return wrap_node(b2, ch.get());
@@ -21872,6 +21894,7 @@ void init_dom_bindings(DomBridge* b) {
             host->shadow_root->shadow_host = host;
             host->shadow_root->shadow_closed = argc > 1 && isTruthy(a[1]);
             host->shadow_root->set_connected_recursive(host->connected);
+            host->shadow_root->shadow_delegates_focus = argc > 2 && a[2] == JS_TRUE;
             mark_dom_mutated(target_doc, host, true, true);
         }
         return wrap_node(br, host->shadow_root.get());
@@ -22177,10 +22200,14 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_active_element", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc) return JS_NULL;
+        if (argc && a[0] == JS_TRUE) { // also in shadow trees
+            Node* const inner = focused_in(br, br->doc);
+            return inner ? wrap_node(br, inner) : JS_NULL;
+        }
         const Node* const root = argc ? unwrap_node(r, a[0]) : nullptr; // of a shadow tree
         Node* const focused = focused_in(br, root ? root->owner_doc : br->doc);
-        Node* const seen = focused ? focused->retarget(root) : nullptr;
-        return !seen || (root && seen->tree_root() != root) ? JS_NULL : wrap_node(br, seen);
+        Node* const seen = root ? seen_from(focused, root) : focused ? focused->retarget(nullptr) : nullptr;
+        return seen ? wrap_node(br, seen) : JS_NULL;
     }, "__brwsr_active_element"));
 
     set_hook(b, rt, "__brwsr_focus", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -22188,7 +22215,7 @@ void init_dom_bindings(DomBridge* b) {
         Node* target = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (!br || !br->doc || !target) return JS_UNDEF;
         if (br->focus_handler && *br->focus_handler) {
-            (*br->focus_handler)(target);
+            (*br->focus_handler)(target, argc > 1 && a[1] == JS_TRUE);
         } else {
             br->doc->set_focused(target);
         }
@@ -22199,9 +22226,9 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         Node* target = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (!br || !br->doc) return JS_UNDEF;
-        if (target && br->doc->focused_node != target) return JS_UNDEF;
+        if (target && seen_from(focused_in(br, target->owner_doc), target->tree_root()) != target) return JS_UNDEF; // or it is in its shadow tree
         if (br->focus_handler && *br->focus_handler) {
-            (*br->focus_handler)(nullptr);
+            (*br->focus_handler)(nullptr, false);
         } else {
             br->doc->set_focused(nullptr);
         }

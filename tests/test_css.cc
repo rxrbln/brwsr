@@ -6771,6 +6771,108 @@ void test_unknown_grid_areas() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Scoping 3.5: @keyframes of a shadow tree are for the rules of that tree
+void test_scoped_keyframes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>@keyframes page{to{opacity:.5}}@keyframes wide{to{width:10px}}.o{animation:in .01s forwards,wide .01s forwards}</style>
+<x-a id=a></x-a><x-a id=b></x-a><div class=o id=o>o</div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const css='@keyframes in{from{opacity:0}to{opacity:.25}}@keyframes wide{to{width:20px}}:host{display:block;animation:wide .01s forwards}'+
+'#s{opacity:0;animation:in .01s forwards}#s::before{content:"x";display:block;animation:wide .01s forwards}';
+window.r=a.attachShadow({mode:'open'});r.innerHTML='<style>'+css+'</style><section id=s>x</section>';
+window.q=document.getElementById('b').attachShadow({mode:'open'});const c=new CSSStyleSheet();c.replaceSync(css);q.adoptedStyleSheets=[c];q.innerHTML='<section id=s>x</section>'})())_", &got, &e);
+    const std::string_view want = "0.25 20px 20px|0.25 20px 20px|1 10px";
+    for (int i = 0; i < 10 && got != want; ++i) {
+        b.tick_frame(false, 0.05f);
+        b.update();
+        b.js_engine().eval(R"_([r,q].map(t=>{const s=t.getElementById('s');return [getComputedStyle(s).opacity,getComputedStyle(s,'::before').width,getComputedStyle(t.host).width].join(' ')}).join('|')+'|'+
+getComputedStyle(o).opacity+' '+getComputedStyle(o).width)_", &got, &e);
+    }
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// HTML 4.11.4: what a dialog focuses, and where the focus goes back to
+void test_dialog_focus() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}</style><input id=out>
+<dialog id=d1><p>text</p></dialog>
+<dialog id=d2><a id=no>no</a><button id=dis disabled>x</button><div style="display:none"><button>y</button></div><p tabindex=-1 id=p2>p</p><button id=b2>b</button></dialog>
+<dialog id=d3><button>a</button><div><input id=i3 autofocus></div></dialog>
+<dialog id=d4 autofocus><button>a</button></dialog>
+<dialog id=d5><div id=h5></div><button>z</button></dialog>
+<dialog id=d6 tabindex=0><button id=b6>z</button></dialog>
+<dialog id=d7><div id=e7 contenteditable>q</div></dialog>
+<dialog id=d8><button id=b8 autofocus style="display:none">z</button><button id=c8>z</button></dialog>
+<dialog id=d9><details><summary id=s9>s</summary><button>in</button></details></dialog>
+<div id=x1></div><div id=x2></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_(((()=>{const r=h5.attachShadow({mode:'open'});r.innerHTML='<i>t</i><button id=in5>s</button>';
+const o=[],ev=[],A=()=>{const a=document.activeElement;return (a.id||a.localName)+(a.shadowRoot&&a.shadowRoot.activeElement?'>'+a.shadowRoot.activeElement.id:'')};
+document.addEventListener('focusin',e=>ev.push('+'+e.target.id));document.addEventListener('focusout',e=>ev.push('-'+e.target.id));
+for(const how of ['showModal','show']){for(let i=1;i<10;i++){const d=document.getElementById('d'+i);out.focus();ev.length=0;d[how]();const a=A();d.close();o.push(how+' '+d.id+' '+a+' '+A()+' '+ev.join())}}
+out.focus();d2.showModal();out.focus();o.push('modal, outside '+A());d2.close();o.push(A());
+out.blur();d2.show();o.push(A());d2.close();o.push(A());
+out.focus();d2.show();out.blur();d2.close();o.push('away '+A());out.focus();d2.showModal();document.activeElement.blur();d2.close();o.push('modal away '+A());
+d1.show();d1.focus();o.push('own '+A());d1.close();d2.show();d2.focus();o.push('own '+A());d2.close();
+for(const [x,del,h] of [[x1,true,'<i>t</i><button id=q disabled>1</button><button id=w>2</button>'],[x2,false,'<button id=w>2</button>']]){x.attachShadow({mode:'open',delegatesFocus:del}).innerHTML=h;out.focus();x.focus();o.push('host '+A()+' '+x.matches(':focus')+' '+x.matches(':focus-within'));}
+return o.join('\n')})()).split('\n').filter((_,i)=>![3,4,9,12,13].includes(i)).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(showModal d1 d1 out -out,+d1,-d1,+out
+showModal d2 p2 out -out,+p2,-p2,+out
+showModal d3 i3 out -out,+i3,-i3,+out
+showModal d6 b6 out -out,+b6,-b6,+out
+showModal d7 e7 out -out,+e7,-e7,+out
+showModal d8 c8 out -out,+c8,-c8,+out
+showModal d9 s9 out -out,+s9,-s9,+out
+show d2 p2 out -out,+p2,-p2,+out
+show d3 i3 out -out,+i3,-i3,+out
+show d6 b6 out -out,+b6,-b6,+out
+show d7 e7 out -out,+e7,-e7,+out
+show d8 c8 out -out,+c8,-c8,+out
+show d9 s9 out -out,+s9,-s9,+out
+modal, outside p2
+out
+p2
+p2
+away out
+modal away out
+own d1
+own d2
+host x1>w true true
+host out false false)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// The focused element as seen from each tree; :focus and :focus-within of hosts
+void test_focus_in_shadow_trees() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;height:4000px}#a:focus-within{outline:3px solid red}#a:focus{color:blue}#c:focus{color:blue}</style><x-a id=a></x-a><x-a id=c></x-a><input id=o>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[],R=(h,d,m)=>{const r=h.attachShadow({mode:m,delegatesFocus:d});r.innerHTML='<style>:host(:focus-within){width:9px;display:block}</style><p>t</p><input id=i value=v><x-b id=n></x-b>';const q=r.getElementById('n').attachShadow({mode:'open',delegatesFocus:d});q.innerHTML='<button id=b>b</button>';return [r,q]};
+const [r,q]=R(a,false,'open'),[s,t]=R(c,true,'closed'),d=x=>x?x.id||x.localName:'null',S=w=>o.push([w,d(document.activeElement),d(r.activeElement),d(q.activeElement),d(s.activeElement),d(t.activeElement),[a,c,r.getElementById('n'),s.getElementById('n')].map(e=>(e.matches(':focus')?'F':'-')+(e.matches(':focus-within')?'W':'-')+(e.matches(':focus-visible')?'V':'-')).join(' '),getComputedStyle(a).width].join(' '));
+S('none');r.getElementById('i').focus();S('a>i');q.getElementById('b').focus();S('a>n>b');s.getElementById('i').focus();S('c>i');t.getElementById('b').focus();S('c>n>b');
+o.push(document.activeElement===c);c.blur();S('host blur');t.getElementById('b').blur();S('blur');c.focus();S('c');a.focus();S('a no');document.activeElement.blur();S('active blur');s.getElementById('n').focus();S('c>n');o.focus;document.getElementById('o').focus();S('out');return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(none body null null null null --- --- --- --- auto
+a>i a i null null null FW- --- --- --- 9px
+a>n>b a n b null null FW- --- FW- --- 9px
+c>i c null null i null --- FW- --- --- auto
+c>n>b c null null n b --- FW- --- FW- auto
+true
+host blur body null null null null --- --- --- --- auto
+blur body null null null null --- --- --- --- auto
+c c null null i null --- FW- --- --- auto
+a no c null null i null --- FW- --- --- auto
+active blur body null null null null --- --- --- --- auto
+c>n c null null n b --- FW- --- FW- auto
+out o null null null null --- --- --- --- auto)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7087,6 +7189,9 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_focus_in_shadow_trees();
+    test_dialog_focus();
+    test_scoped_keyframes();
     test_unknown_grid_areas();
     test_grid_area_strings();
     test_picture_limits();

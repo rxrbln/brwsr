@@ -474,6 +474,7 @@ struct Document {
     void set_focused(Node* node);
     void set_top_layer(Node* node, bool on);
     uint32_t top_order = 0; // the last one given
+    std::vector<NodeRef> modal_dialogs; // from the first to the last one opened
     bool pointer_input = false; // the last input was made with a pointer, not with the keyboard
 
     void define_custom_element(std::string_view tag);
@@ -520,6 +521,7 @@ private:
 
     std::shared_ptr<NodeTable> _table;
     size_t _owned = 0; // nodes whose owner_doc is this document
+    std::vector<NodeRef> _focus_hosts; // shadow hosts around the focused element
     std::vector<NodeRef> _focus_path; // where focus_within is set
     std::vector<NodeRef> _dirty_subtrees;
 };

@@ -1700,7 +1700,7 @@ void Document::_on_subtree_detached(Node* subtree) const {
 
 std::vector<NodeRef> node_path(Node* leaf) {
     std::vector<NodeRef> path;
-    for (Node* p = leaf; p; p = p->parent) path.emplace_back(p);
+    for (Node* p = leaf; p; p = p->parent ? p->parent : p->shadow_host) path.emplace_back(p);
     return path;
 }
 
@@ -1725,13 +1725,24 @@ void Document::set_focused(Node* node) {
         node->focus_visible = !pointer_input || is_text_editable_input(node) || is_contenteditable(node);
         set_state(node, StyleState::Focus, true);
     }
-    move_path_state(_focus_path, node_path(node), StyleState::FocusWithin);
+    std::vector<NodeRef> path = node_path(node), hosts;
+    for (Node* p : path) {
+        if (!p->shadow_host) continue;
+        p->shadow_host->focus_visible = false;
+        hosts.emplace_back(p->shadow_host);
+    }
+    move_path_state(_focus_hosts, std::move(hosts), StyleState::Focus);
+    move_path_state(_focus_path, std::move(path), StyleState::FocusWithin);
     dirty_layout = true; // carets and control borders
     dirty_paint = true;
 }
 
 void Document::set_top_layer(Node* node, bool on) {
     if (on) node->top_order = ++top_order;
+    if (node->tag == "dialog") {
+        modal_dialogs.erase(std::remove_if(modal_dialogs.begin(), modal_dialogs.end(), [&](const NodeRef& d) { return !d || d == node; }), modal_dialogs.end());
+        if (on) modal_dialogs.emplace_back(node);
+    }
     if (on != node->top_layer && node->connected) dirty_layout = dirty_paint = true;
     set_state(node, StyleState::TopLayer, on);
 }

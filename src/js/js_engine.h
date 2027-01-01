@@ -134,7 +134,7 @@ public:
     using ModuleFetcher = std::function<bool(std::string_view url, std::string& out_code)>;
     using ModuleBatchPrefetcher = std::function<void(const std::vector<std::string>&)>;
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
-    using FocusHandler = std::function<void(Node* target)>;
+    using FocusHandler = std::function<void(Node* target, bool dialog)>; // dialog: it opens, and what is inside comes first
     using InvalidHandler = std::function<void(Node* control, const std::string& message)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
     using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
