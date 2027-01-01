@@ -5593,6 +5593,37 @@ void StyleWalker::match_parts(const Node* node, const TreeRules& own, float root
     }
 }
 
+// Shown for missing pictures
+constexpr std::string_view kNoPicture = "data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2716%27 height=%2716%27%3E%3Cpath fill=%27%23fff%27 stroke=%27%23999%27 d=%27M1.5 1.5h9l4 4v9h-13z%27/%3E%3Cpath fill=%27none%27 stroke=%27%23999%27 d=%27M10.5 1.5v4h4%27/%3E%3Cpath fill=%27%2374b566%27 d=%27M3 12l3-4 2 2 2-2 3 4z%27/%3E%3Ccircle cx=%275%27 cy=%275%27 r=%271.5%27 fill=%27%23e0c34c%27/%3E%3C/svg%3E";
+
+// HTML 15.4.2: whether a missing picture is a box with ordinary content, its text or the icon. Else it has a size of its own
+static bool show_missing_picture(const Node& node, ComputedStyle& st, const ComputedStyle* parent) {
+    if (!node.lacks_picture() || st.content_image()) return false;
+    const bool alt = node.has_attr("alt");
+    if (alt ? node.attr("alt").empty() : !node.has_attr("src")) return false;
+    if (!alt && !st.width.is_auto() && !st.height.is_auto()) {
+        if (node.attr("src").empty()) return false;
+        st.content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(1, ComputedStyle::ContentPart{{}, std::string(kNoPicture)});
+        st.object_fit = ObjectFit::None;
+        st.object_x = st.object_y = Length::px(0.0f);
+        return false;
+    }
+    const bool block = st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed ||
+                       (parent && (parent->display == Display::Flex || parent->display == Display::InlineFlex || parent->display == Display::Grid || parent->display == Display::InlineGrid));
+    if (!alt && !block && st.display == Display::Inline) { // only as large as the icon
+        st.display = Display::InlineBlock;
+        st.width = st.height = Length::auto_len();
+        return true;
+    }
+    float w = 0.0f, h = 0.0f;
+    const auto pixels = [&](const char* name, float& out) { return node.attr(name).find('%') == std::string::npos && parse_float(node.attr(name), out) && out > 0.0f; };
+    if (st.aspect_ratio <= 0.0f && pixels("width", w) && pixels("height", h)) {
+        st.aspect_ratio = w / h;
+        st.aspect_ratio_auto = true;
+    }
+    return true;
+}
+
 void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
                              std::vector<CounterSave>& parent_saves, const AncestorFilterPtr& above,
                              const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info) {
@@ -6270,7 +6301,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 eval_content_value(content_expr, counters, node, st);
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
             if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
-            node->shows_alt = node->lacks_picture() && !node->attr("alt").empty() && !st.content_image();
+            node->shows_alt = show_missing_picture(*node, st, parent);
+            if (node->shows_alt) finalize_ratio(st);
 
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
             // The element itself is a container for them
@@ -6858,9 +6890,9 @@ constexpr std::string_view kUaCss = R"CSS(
         fieldset { margin: 0 2px; border: 2px groove ThreeDFace; padding: .35em .75em .625em; }
         legend { padding: 0 2px; }
         img, svg, video, canvas, iframe, progress, meter { display: inline-block; }
-        img:-brwsr-no-picture[alt]:not([alt=""]) { display: inline; }
-        img:-brwsr-no-picture[alt]:not([alt=""])::before { content: url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2716%27 height=%2716%27%3E%3Cpath fill=%27%23fff%27 stroke=%27%23999%27 d=%27M1.5 1.5h9l4 4v9h-13z%27/%3E%3Cpath fill=%27none%27 stroke=%27%23999%27 d=%27M10.5 1.5v4h4%27/%3E%3Cpath fill=%27%2374b566%27 d=%27M3 12l3-4 2 2 2-2 3 4z%27/%3E%3Ccircle cx=%275%27 cy=%275%27 r=%271.5%27 fill=%27%23e0c34c%27/%3E%3C/svg%3E") attr(alt); }
-        img[src]:-brwsr-no-picture:not([alt]) { content: url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2716%27 height=%2716%27%3E%3Cpath fill=%27%23fff%27 stroke=%27%23999%27 d=%27M1.5 1.5h9l4 4v9h-13z%27/%3E%3Cpath fill=%27none%27 stroke=%27%23999%27 d=%27M10.5 1.5v4h4%27/%3E%3Cpath fill=%27%2374b566%27 d=%27M3 12l3-4 2 2 2-2 3 4z%27/%3E%3Ccircle cx=%275%27 cy=%275%27 r=%271.5%27 fill=%27%23e0c34c%27/%3E%3C/svg%3E"); object-fit: none !important; object-position: 0 0 !important; }
+        img[src]:-brwsr-no-picture:not([alt=""]), img[alt]:-brwsr-no-picture:not([alt=""]) { display: inline; }
+        img[alt]:-brwsr-no-picture:not([alt=""])::before { content: url("-brwsr-no-picture") attr(alt); }
+        img[src]:-brwsr-no-picture:not([alt], [src=""])::before { content: url("-brwsr-no-picture"); display: block; line-height: 0; }
         svg, foreignobject { overflow: hidden; }
         progress, meter { box-sizing: border-box; width: 10em; height: 1em; vertical-align: -.2em; }
         meter { width: 5em; }
@@ -6907,8 +6939,14 @@ constexpr std::string_view kUaQuirksCss = R"CSS(
 )CSS";
 
 const Stylesheet& default_ua_stylesheet(bool quirks) {
-    static const Stylesheet kStandard = parse_css(kUaCss);
-    static const Stylesheet kQuirks = parse_css(std::string(kUaCss).append(kUaQuirksCss));
+    static const std::string kText = [] {
+        const std::string name = "-brwsr-no-picture\"";
+        std::string text(kUaCss);
+        for (size_t at = 0; (at = text.find(name, at)) != std::string::npos; at += kNoPicture.size()) text = text.substr(0, at).append(kNoPicture) + text.substr(at + name.size() - 1);
+        return text;
+    }();
+    static const Stylesheet kStandard = parse_css(kText);
+    static const Stylesheet kQuirks = parse_css(kText + std::string(kUaQuirksCss));
     return quirks ? kQuirks : kStandard;
 }
 

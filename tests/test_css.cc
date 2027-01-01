@@ -8082,6 +8082,69 @@ void test_pictures_of_new_styles() {
     if (pictures() != 5) std::fprintf(stderr, "  %d %s\n", static_cast<int>(pictures()), e.c_str());
 }
 
+// Missing pictures without text: the icon or nothing in a box of the usual kind, but one of their own with both sizes
+void test_sizes_of_missing_pictures() {
+    struct Case { std::string_view page, want; };
+    const Case cases[] = {
+        {R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px monospace}.f{display:flex;flex-direction:column;width:300px}.r{display:flex;width:300px;height:80px}.g{display:grid;width:300px}.b{width:300px}</style>
+<div class=f><img src=""><p>a</div><div class=f><img src="data:image/png;base64,xx"><p>a</div><div class=f><img><p>a</div><div class=f><img src="" alt=""><p>a</div>
+<div class=r><img src=""></div><div class=r><img src="data:image/png;base64,xx"></div><div class=r><img></div>
+<div class=g><img src=""></div><div class=g><img src="data:image/png;base64,xx"></div><div class=g><img></div>
+<div class=b><img src="" style="display:block"></div><div class=b><img src="data:image/png;base64,xx" style="display:block"></div><div class=b><img src="" style="display:block;width:100%"></div><div class=b><img src="" style="width:50px"></div><div class=b><img src="" style="position:relative"></div><div class=f><img src="" style="align-items:center;width:100px"></div><div class=f><img src="" width=40 height=30></div><div class=f><img src="" style="align-self:center"></div>)_",
+         R"_(0 300x0
+1 300x16
+2 300x0
+3 300x0
+4 0x80
+5 16x80
+6 0x80
+7 300x0
+8 300x16
+9 0x0
+10 300x0
+11 300x16
+12 300x0
+13 0x0
+14 0x0
+15 100x0
+16 40x30
+17 0x0)_"},
+        {R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px monospace}div{width:300px}</style>
+<div><img src="data:image/png;base64,xx" style="width:50px"></div><div><img src="data:image/png;base64,xx" style="height:50px"></div><div><img src="data:image/png;base64,xx" style="width:50px;height:30px"></div><div><img src="data:image/png;base64,xx" width=50></div><div><img src="data:image/png;base64,xx" width=50 height=40></div><div><img src="" width=50 height=40></div><div><img src="" style="width:50px;height:30px"></div><div><img src="" style="display:inline-block;width:50px"></div><div><img src="data:image/png;base64,xx" style="display:block;width:50px"></div><div><img src="data:image/png;base64,xx" style="display:block;aspect-ratio:2/1"></div><div><img src="" style="display:block;aspect-ratio:2/1"></div><div><img src="data:image/png;base64,xx" style="float:left"></div><div style="clear:both"><img src="" style="position:absolute"></div><div><img src="data:image/png;base64,xx" style="max-width:100%"></div><div><img src="" style="padding:5px;border:1px solid"></div><div><img src="data:image/png;base64,xx" style="padding:5px;border:1px solid"></div><div><img style="display:block;width:100px"></div><div><img style="width:100px;height:20px"></div><div><img alt="" src="data:image/png;base64,xx" style="display:block;width:100px"></div><div><img alt="" src="data:image/png;base64,xx" style="width:100px;height:50px"></div><div><img src="data:image/png;base64,xx" width=50 height=40 style="display:block;width:100%;height:auto"></div><div><img src="" width=50 height=40 style="display:block;width:100%;height:auto"></div>)_",
+         R"_(0 16x16
+1 16x16
+2 50x30
+3 16x16
+4 50x40
+5 50x40
+6 50x30
+7 50x0
+8 50x16
+9 300x150
+10 300x150
+11 16x16
+12 0x0
+13 16x16
+14 12x12
+15 28x28
+16 100x0
+17 100x20
+18 100x0
+19 100x50
+20 300x240
+21 300x240)_"},
+    };
+    for (const Case& c : cases) {
+        Browser b(1280, 744, true);
+        b.load_html(std::string(c.page), Url::parse("https://css.test/"));
+        for (int i = 0; i < 3; ++i) b.update();
+        std::string got, e;
+        b.js_engine().eval(R"_([...document.images].map((e,i)=>{const r=e.getBoundingClientRect();return i+' '+r.width+'x'+r.height}).join('\n'))_", &got, &e);
+        CHECK(got == c.want);
+        if (got != c.want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+    }
+}
+
 // getComputedStyle() has the properties of border images
 void test_border_image_names() {
     Browser b(1280, 744, true);
@@ -8439,6 +8502,7 @@ void run_css_tests() {
     test_extreme_columns();
     test_border_image_names();
     test_missing_pictures();
+    test_sizes_of_missing_pictures();
     test_pictures_of_new_styles();
     test_lines_in_columns();
     test_box_decoration_break();

@@ -249,7 +249,7 @@ struct Node {
     mutable std::shared_ptr<const struct SvgFont> svg_font; // and the font of its text
     mutable std::unique_ptr<std::vector<std::pair<std::string, std::string>>> svg_shown; // what its animations and transitions show at the moment
     mutable bool shows_image = false; // instead of its children: content: url(), <object>
-    mutable bool shows_alt = false;   // an <img> that is an inline element with its alternative text
+    mutable bool shows_alt = false;   // an <img> without a picture that is a box with ordinary content
     bool lacks_picture() const;       // an <img> that will show none: HTML 15.4.2
 
     // Sub-container scroll offset (overflow: auto | scroll)
