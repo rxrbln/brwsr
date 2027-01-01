@@ -6318,6 +6318,7 @@ struct LayoutCtx {
 
         std::vector<DeferredOof> deferred_out_of_flow;
         bool pseudos_placed = false; // those out of flow
+        float lines_h = 0.0f; // of the text in a <textarea>, which is as high as its rows
         if (node->is_element() && node->tag == "svg") {
             float iw = 0, ih = 0;
             const bool ratio = get_svg_intrinsic(node, iw, ih);
@@ -6464,6 +6465,7 @@ struct LayoutCtx {
                 float rows = area ? 2.0f : 1.0f;
                 if (area && (!parse_float(node->attr("rows"), rows) || rows < 1.0f)) rows = 2.0f;
                 box->content_box.h = line_height_of(st) * std::floor(rows);
+                if (area) lines_h = field.line_h * static_cast<float>(field.lines.size());
             }
             }();
         } else if (is_gauge(node)) {
@@ -6893,6 +6895,7 @@ struct LayoutCtx {
         if (st.container_type == ContainerType::Size && !is_control(node) && !replaced(node)) box->content_box.h = 0.0f; // as if it was empty
         const float natural_h = box->content_box.h;
         finish_height(*box, containing_h, forced_border_h, fills ? child_ch : 0.0f);
+        if (lines_h > 0.0f) box->flow_h = lines_h;
         if (is_control(node) && !is_flex_or_grid(st.display) && box->content_box.h != natural_h) {
             center_content(*box, natural_h, deferred_out_of_flow);
         }

@@ -6250,6 +6250,47 @@ div 0,60,10)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Pictures by their height in flex boxes; the scrolled height of text areas is that of the text
+void test_textarea_scroll_size() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.c{display:flex;justify-content:center;width:600px}.a{display:flex}svg{display:block}textarea{display:block;box-sizing:border-box;border:0;padding:8px 5px;font:16px/22px Arial;width:200px;resize:none}</style>
+<div class=c><a class=a><svg id=s1 viewBox="0 0 295 45" style="height:45px"><path d="M0 0h9v9z"/></svg></a></div>
+<div class=c><a class=a><svg id=s2 viewBox="0 0 295 45" height=45><path d="M0 0h9v9z"/></svg></a></div>
+<div class=c><a class=a><svg id=s3 viewBox="0 0 295 45" style="height:45px;max-width:100%"><path d="M0 0h9v9z"/></svg></a></div>
+<div class=c><a class=a><svg id=s4 viewBox="0 0 295 45" style="height:45px;width:auto;flex-shrink:0"><path d="M0 0h9v9z"/></svg></a></div>
+<div class=c id=h></div>
+<textarea id=t1 style="height:38px"></textarea><textarea id=t2 style="height:38px" rows=1></textarea><textarea id=t3 style="height:38px" placeholder="a b"></textarea><textarea id=t4 style="height:38px">a
+b
+c</textarea><textarea id=t5></textarea><textarea id=t6 style="height:20px"></textarea><textarea id=t7 style="height:38px">a
+</textarea><textarea id=t8 style="height:38px" placeholder="long words that wrap in the field for sure yes"></textarea>
+<div class=c><a class=a style="display:inline-flex;height:45px"><svg id=s7 viewBox="0 0 295 45" style="height:100%;object-fit:contain"><path d="M0 0h9v9z"/></svg></a></div>
+<div style="display:flex;align-items:center;flex-direction:column"><a class=a style="display:inline-flex;height:45px;margin:10px 0 25px;align-items:center;justify-content:center"><svg id=s8 viewBox="0 0 295 45" style="height:100%"><path d="M0 0h9v9z"/></svg></a></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{h.innerHTML='<a class=a><svg id=s5 viewBox="0 0 295 45" style="height:45px"><path d="M0 0h9v9z"/></svg></a>';
+const s=document.createElementNS('http://www.w3.org/2000/svg','svg');s.id='s6';s.setAttribute('viewBox','0 0 295 45');s.style.height='45px';const a=document.createElement('a');a.className='a';a.append(s);h.append(a);
+const o=[];for(const e of document.querySelectorAll('svg')){const r=e.getBoundingClientRect();o.push(e.id+' '+[r.x,r.width,r.height])}
+for(const e of document.querySelectorAll('textarea'))o.push(e.id+' '+[e.offsetHeight,e.clientHeight,e.scrollHeight]);return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(s1 152.5,295,45
+s2 152.5,295,45
+s3 152.5,295,45
+s4 152.5,295,45
+s5 5,295,45
+s6 300,295,45
+s7 152.5,295,45
+s8 492.5,295,45
+t1 38,38,38
+t2 38,38,38
+t3 38,38,38
+t4 38,38,82
+t5 60,60,60
+t6 20,20,38
+t7 38,38,60
+t8 38,38,60)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -6566,6 +6607,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_textarea_scroll_size();
     test_standard_names();
     test_element_as_image();
     test_percent_in_ratio_flex();
