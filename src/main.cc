@@ -368,6 +368,11 @@ int main(int argc, char** argv) {
     host.shutdown();
 #else
     brwsr::Browser browser(win.width(), win.height(), false, profile);
+    std::vector<brwsr::InputEvent> early; // came while the page was busy
+    browser.set_cancel_check([&] {
+        win.poll_events(early);
+        return std::any_of(early.begin(), early.end(), [](const auto& ev) { return ev.type == brwsr::EventType::Quit; });
+    });
     if (dpr_override > 0.0f) browser.set_dpr(dpr_override);
     browser.navigate(url);
     if (zoom_override > 0.0f) browser.set_zoom(zoom_override, false);
@@ -384,8 +389,8 @@ int main(int argc, char** argv) {
     bool wait_next = false;
     bool running = true;
     while (running) {
-        events.clear();
-        if (wait_next) {
+        events = std::exchange(early, {});
+        if (wait_next && events.empty()) {
             win.wait_events(events, 16);
             wait_next = false;
         } else {

@@ -1790,6 +1790,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_busy_nodes_handler([this](std::vector<uint32_t>& ids) { busy_nodes(ids); });
     _js.set_task_handler([this] { pause_removed_media(); });
+    _js.set_cancel_check([this] { return (_is_cancelled && _is_cancelled()) || (_page_is_left && _page_is_left()); });
     _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) -> std::string {
         if (!n) return {};
         MediaElementPlayer* mp = ensure_media_player(n);

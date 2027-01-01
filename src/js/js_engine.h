@@ -5,6 +5,7 @@
 #pragma once
 
 #include "css/animation.h"
+#include "core/defaults.h"
 #include "gfx/display_list.h"
 #include "core/url.h"
 #include "html/dom.h"
@@ -522,8 +523,11 @@ public:
     double page_time_ms() const; // performance.now() of the page
     // Runs in each new window before its own scripts, to look into pages
     void set_start_script(std::string code);
-    // Ends a script that runs longer without a pause; 60 s by default
+    // Ends a task that runs longer, see kScriptTaskMs
     void set_task_limit(double ms);
+    // Asked again and again once a task has run for after_ms: true ends it, because the user closes or leaves the page
+    using CancelCheck = std::function<bool()>;
+    void set_cancel_check(CancelCheck fn, double after_ms = kScriptPatienceMs);
     void set_resource_log(std::shared_ptr<ResourceLog> log); // of the page that is attached
     // How long virtual time may still stand idle for requests, all of them together; no limit by default
     void set_fetch_patience(double ms);

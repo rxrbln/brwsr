@@ -696,7 +696,8 @@ struct InputPage {
     Browser b{800, 600, true};
     uint64_t now = 1000;
 
-    explicit InputPage(const std::string& body) {
+    explicit InputPage(const std::string& body, double script_ms = kScriptTaskMs) {
+        b.js_engine().set_task_limit(script_ms);
         b.load_html("<html><head><style>body,p{margin:0}#w>*{display:block;width:200px;height:60px;margin:0}</style>"
                     "</head><body>" + body + "</body></html>", Url::parse("http://127.0.0.1:1/"));
         b.update();
@@ -958,7 +959,7 @@ void test_errors_in_host_calls() {
 
 // The time limit of one script does not stay for what runs after it. Building a tree from the inside is linear.
 void test_time_limit_ends_with_script() {
-    InputPage p("<p id=q>q</p><script>var moves = 0; onpointermove = function() { ++moves; }; while (true) {}</script>");
+    InputPage p("<p id=q>q</p><script>var moves = 0; onpointermove = function() { ++moves; }; while (true) {}</script>", 500.0);
     p.send(EventType::MouseMove, 5, 5);
     p.send(EventType::MouseMove, 9, 9);
     CHECK(p.eval("moves > 0") == "true");
@@ -1553,6 +1554,41 @@ void test_wheel_events() {
 }
 
 #ifndef BRWSR_KRNL
+// A page whose script does not end can be left, closed and stopped
+void test_endless_scripts() {
+    struct Host {
+        AsyncBrowserHost h{400, 300};
+        std::string title() {
+            const auto s = h.latest_snapshot();
+            return s ? s->title.substr(0, s->title.find(" \xE2\x80\x94")) : std::string();
+        }
+        bool wait(const std::function<bool()>& done) {
+            for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20); !done(); std::this_thread::sleep_for(std::chrono::milliseconds(2))) {
+                if (std::chrono::steady_clock::now() >= end) return false;
+                h.tick_compositor(false, 0.01f);
+            }
+            return true;
+        }
+    } left, tab, stopped, closed;
+    for (Host* p : {&left, &tab, &stopped, &closed})
+        p->h.navigate("data:text/html,<title>start</title><script>var n = 0; setTimeout(() => { document.title = 'locked'; setTimeout(() => { setInterval(() => document.title = 'goes on ' + ++n, 10); for (;;); }, 200); }, 100)</script>");
+    for (Host* p : {&left, &tab, &stopped, &closed}) CHECK(p->wait([&] { return p->title() == "locked"; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    left.h.navigate("data:text/html,<title>next</title>");
+    InputEvent key{};
+    key.type = EventType::KeyDown;
+    key.ctrl = true;
+    key.key = KeyCode::CharT;
+    tab.h.handle_event(key);
+    stopped.h.stop_load();
+    CHECK(left.wait([&] { return left.title() == "next"; }));
+    CHECK(tab.wait([&] { const auto s = tab.h.latest_snapshot(); return s && s->tab_titles && s->tab_titles->size() == 2; }));
+    CHECK(stopped.wait([&] { return stopped.title().compare(0, 8, "goes on ") == 0 && std::stoi(stopped.title().substr(8)) > 20; }));
+    const auto start = std::chrono::steady_clock::now();
+    closed.h.shutdown();
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(10));
+}
+
 // The window scrolls on its own; it waits for a script only where that may stop the scroll, and not for long.
 void test_wheel_waits_for_scripts() {
     struct Host {
@@ -2417,6 +2453,7 @@ void run_life_tests() {
     test_touch_input();
     test_slider_starts_no_drag();
 #ifndef BRWSR_KRNL
+    test_endless_scripts();
     test_wheel_waits_for_scripts();
     test_touch_in_window();
 #endif

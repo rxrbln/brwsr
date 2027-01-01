@@ -242,6 +242,8 @@ public:
     void set_progress_callback(ProgressCallback cb) { _on_progress = std::move(cb); }
     void set_begin_navigation_callback(BeginNavigationCallback cb) { _on_begin_navigation = std::move(cb); }
     void set_cancel_check(CancelCheck cb) { _is_cancelled = std::move(cb); }
+    // Ends a script that keeps the user from another tab; the load of the page goes on
+    void set_leave_check(CancelCheck cb) { _page_is_left = std::move(cb); }
     void set_async_wakeup_callback(AsyncWakeupCallback cb);
     // One that leaves the document; history.back() to another entry of it does not, and scripts go on
     bool has_pending_navigation() const;
@@ -1294,7 +1296,7 @@ private:
     const char* _nav_kind = "navigate"; // of the load that begins, as performance names it
     ProgressCallback _on_progress;
     BeginNavigationCallback _on_begin_navigation;
-    CancelCheck      _is_cancelled;
+    CancelCheck      _is_cancelled, _page_is_left;
 };
 
 } // namespace brwsr

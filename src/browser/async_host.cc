@@ -90,6 +90,10 @@ void AsyncBrowserHost::update_autocomplete() {
     if (_autocomplete_idx >= static_cast<int>(_autocomplete_items.size())) _autocomplete_idx = -1;
 }
 
+bool AsyncBrowserHost::changes_tab(const UiCmd& cmd) {
+    return cmd.kind == CmdKind::NewTab || cmd.kind == CmdKind::CloseTab || cmd.kind == CmdKind::SwitchTab || cmd.kind == CmdKind::CycleTab;
+}
+
 void AsyncBrowserHost::enqueue(UiCmd cmd) {
     {
         std::lock_guard<std::mutex> lk(_cmd_mu);
@@ -127,6 +131,7 @@ void AsyncBrowserHost::enqueue(UiCmd cmd) {
                 return;
             }
         }
+        if (changes_tab(cmd)) ++_tab_commands;
         _cmds.push_back(std::move(cmd));
     }
     _cmd_cv.notify_one();
@@ -167,7 +172,10 @@ void AsyncBrowserHost::navigate(std::string_view url) {
 }
 
 void AsyncBrowserHost::stop_load() {
-    _cancel_gen.fetch_add(1, std::memory_order_acq_rel);
+    UiCmd c;
+    c.kind = CmdKind::Stop;
+    c.gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    enqueue(std::move(c));
     _local_loading = false;
     _local_progress = 0.0f;
     _dirty_chrome = true;
@@ -287,6 +295,7 @@ void AsyncBrowserHost::engine_loop() {
         return _quit.load(std::memory_order_acquire) ||
                _cancel_gen.load(std::memory_order_acquire) != active_nav_gen;
     });
+    browser->set_leave_check([this] { return _tab_commands.load(std::memory_order_relaxed) > 0; });
     browser->set_begin_navigation_callback([this, &browser, &snap_cache, &active_nav_gen, &last_pub_loading, &last_pub_nav_gen](std::string_view url) {
         if (_quit.load(std::memory_order_acquire)) return;
         active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -371,8 +380,14 @@ void AsyncBrowserHost::engine_loop() {
         while (!batch.empty() && !_quit.load(std::memory_order_acquire)) {
             UiCmd cmd = std::move(batch.front());
             batch.pop_front();
+            if (changes_tab(cmd)) --_tab_commands;
 
             switch (cmd.kind) {
+            case CmdKind::Stop: // the page stays, its scripts and requests go on
+                if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
+                active_nav_gen = cmd.gen;
+                browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
+                break;
             case CmdKind::SetDpr:
                 browser->set_dpr(cmd.fx);
                 break;

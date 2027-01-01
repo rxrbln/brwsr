@@ -354,7 +354,7 @@ void init_frame_windows(DomBridge* b) {
 // Runs one task of the runtime: a hook of the prelude and the microtasks after it
 void run_message_task(DomBridge& b, const char* hook, JSVal* args, u32 argc) {
     JSRuntime& rt = *b.rt;
-    const ScopedExecDeadline deadline(rt, 10000.0);
+    const ScopedExecDeadline deadline(rt);
     GcFrame gf{rt.gcTop, args, argc};
     rt.gcTop = &gf;
     run_guarded(rt, b, [&] {

@@ -113,6 +113,7 @@ private:
         Back,
         Forward,
         Reload,
+        Stop,
         Resize,
         ScrollSync,
         SetDpr,
@@ -187,6 +188,7 @@ private:
     static WindowState window_state(const Browser& browser, const WindowState& last);
     void publish(std::shared_ptr<const FrameSnapshot> snap);
     void publish_snapshot(Browser& browser, EngineSnapCache& cache, bool loading, float progress, uint64_t nav_gen);
+    static bool changes_tab(const UiCmd& cmd);
     void enqueue(UiCmd cmd);
     void sync_snapshot_on_main();
     void clamp_scroll(bool allow_overscroll = false);
@@ -296,6 +298,7 @@ private:
     std::atomic<bool>       _async_wakeup{false};
     std::atomic<bool>       _on_gpu{false}; // render_gl() draws the window
     std::atomic<uint64_t>   _cancel_gen{0};
+    std::atomic<int>        _tab_commands{0}; // that wait for the engine
     std::atomic<bool>       _quit{false};
     std::thread             _engine_thread;
 };

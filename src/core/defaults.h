@@ -50,6 +50,14 @@ inline constexpr const char* kHomePage = "about:home"; // of a new window or tab
 inline constexpr const char* kNewTabTitle = "New Tab";
 inline constexpr int kWindowWidth = 1280, kWindowHeight = 800;
 
+// The time of a script: a task, its microtasks and all that it calls have one limit together. No browser ends a script by
+// itself, so the limit is only for a page that nobody closes. Once a task takes longer than the patience of the user,
+// it ends when the window is closed or the page is left.
+inline constexpr double kScriptTaskMs = 10.0 * 60.0 * 1000.0;
+inline constexpr double kScriptPatienceMs = 3000.0;
+// Of a Worker, as long as it runs on the thread of its page, which waits for it
+inline constexpr double kWorkerTaskMs = 60.0 * 1000.0;
+
 // Parts of host names that are never asked: advertising and counting. Consent services are not, pages wait for the answer
 inline constexpr std::string_view kBlockedHosts[] = {
     "googletagmanager.com", "google-analytics.com", "doubleclick.net",

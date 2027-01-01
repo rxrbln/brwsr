@@ -1392,8 +1392,38 @@ void test_listener_time() {
     p.js.set_task_limit(60000.0);
 }
 
+// A task, its microtasks and what it calls have one limit; the host can end a task that takes too long for it
+void test_script_time() {
+    Page p("<body></body>", false);
+    const auto quick = [&](const char* code, const char* want) { // without the limits of 2 to 18 s that parts of a task had
+        const auto start = std::chrono::steady_clock::now();
+        const std::string got = p.eval(code);
+        const bool good = got.compare(0, std::strlen(want), want) == 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(3);
+        if (!good) std::fprintf(stderr, "  %s: %s\n", code, got.c_str());
+        return good;
+    };
+    p.eval("var done = '', spin = ms => { for (const t = performance.now(); performance.now() - t < ms;); }; 0");
+    p.js.set_task_limit(300.0);
+    CHECK(quick("for (;;);", "error: RangeError: Script execution timed out"));
+    CHECK(quick("spin(200); Promise.resolve().then(() => { done += 'a'; spin(200); done += 'b'; }); 0", ""));
+    CHECK(p.expect("done", "a"));
+    p.eval("setTimeout(() => { spin(200); Promise.resolve().then(() => { done += 'c'; spin(200); done += 'd'; }); }); 0");
+    for (int i = 0; i < 5; ++i) p.js.tick_timers(1.0, 5), ::usleep(2000);
+    CHECK(p.expect("done", "ac"));
+    p.js.set_task_limit(60000.0);
+
+    int asked = 0;
+    p.js.set_cancel_check([&] { return ++asked % 3 == 0; }, 50.0);
+    CHECK(quick("for (;;);", "error: RangeError: Script execution timed out") && asked == 3);
+    CHECK(quick("(function more() { done = 'x'; Promise.resolve().then(more); })(); 0", "") && asked == 6);
+    CHECK(quick("try { for (;;); } catch (e) { done = 'caught'; } finally { done += ' on'; }", "error: RangeError") && asked == 9);
+    CHECK(p.expect("done", "x") && p.expect("spin(20), 1 + 1", "2") && asked == 9);
+    p.js.set_cancel_check(nullptr);
+}
+
 void run_jsrt_tests() {
     test_listener_time();
+    test_script_time();
     test_script_errors();
     test_form_into_new_frame();
     test_random_differs_between_starts();

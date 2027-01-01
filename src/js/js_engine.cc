@@ -585,6 +585,7 @@ struct RuntimeState {
             rt->hostMarkStep = nullptr;
             rt->hostPostGcSweep = nullptr;
             rt->hostUnhandledRejection = nullptr;
+            rt->hostPoll = nullptr;
             rt->hostMarkData = nullptr;
             rt->hostScheduleAsync = nullptr;
             rt->hostScheduleAsyncData = nullptr;
@@ -616,7 +617,8 @@ struct EngineState {
     std::optional<InlineScript> inline_script; // whose text is evaluated next
     DomBridge* running = nullptr; // whose scripts run now
     DomBridge* page = nullptr;    // null between the pages
-    double task_limit_ms = 60000.0;
+    double task_limit_ms = kScriptTaskMs, patience_ms = kScriptPatienceMs;
+    JsEngine::CancelCheck cancel_check;
     double fetch_patience_ms = std::numeric_limits<double>::infinity();
     uint64_t layout_serial = 1; // raised by each layout and scrolling
     FrameRouter<RuntimeState> runtimes;
@@ -761,22 +763,21 @@ static OriginPlace origin_place(const StorageKey& key, const char* kind) {
     return {file + group, group};
 }
 
+inline DomBridge* get_bridge(JSRuntime* rt);
+double task_limit(JSRuntime& rt);
+double task_patience(JSRuntime& rt);
+
+// One task of a script; within another one it shares the time of that
 struct ScopedExecDeadline {
     JSRuntime& rt;
     double prev_deadline;
     bool prev_timed_out;
     // Only restores at its end; an error that leaves a frame with longjmp() skips the guards inside
-    explicit ScopedExecDeadline(JSRuntime& r) : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {}
-    ScopedExecDeadline(JSRuntime& r, double budget_ms) : ScopedExecDeadline(r) {
-        start(budget_ms);
-    }
-    void start(double budget_ms) const {
+    explicit ScopedExecDeadline(JSRuntime& r) : rt(r), prev_deadline(r.execDeadlineMs), prev_timed_out(r.execTimedOut) {
         const double now = vmNowMs();
-        const double target = now + budget_ms;
-        if (prev_deadline <= now || target < prev_deadline) {
-            rt.execDeadlineMs = target;
-        } else {
-            rt.execDeadlineMs = prev_deadline;
+        if (prev_deadline <= now) {
+            rt.execDeadlineMs = now + task_limit(rt);
+            rt.hostPollAtMs = now + task_patience(rt);
         }
         rt.execTimedOut = false;
     }
@@ -1066,6 +1067,17 @@ struct DispatchDepthGuard {
 // Fast O(1) JSRuntime* -> DomBridge* lookup via hostMarkData (zero global hash lookup)
 inline DomBridge* get_bridge(JSRuntime* rt) {
     return rt ? static_cast<DomBridge*>(rt->hostMarkData) : nullptr;
+}
+
+double task_limit(JSRuntime& rt) {
+    const DomBridge* b = get_bridge(&rt);
+    const double limit = b && b->engine ? b->engine->task_limit_ms : kScriptTaskMs;
+    return b && b->worker ? std::min(limit, kWorkerTaskMs) : limit;
+}
+
+double task_patience(JSRuntime& rt) {
+    const DomBridge* b = get_bridge(&rt);
+    return b && b->engine ? b->engine->patience_ms : kScriptPatienceMs;
 }
 
 double virtual_utc_ms(JSRuntime* rt) {
@@ -26855,6 +26867,11 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->rt->hostMarkStep = [](JSRuntime* rt, void* bridge) { return bridge && mark_reached_trees(rt, *static_cast<DomBridge*>(bridge)); };
     st->rt->hostPostGcSweep = sweep_dom_bridge_weak_refs;
     st->rt->hostUnhandledRejection = report_unhandled_rejection;
+    st->rt->hostPoll = [](JSRuntime* rt) {
+        rt->hostPollAtMs = vmNowMs() + 100.0;
+        const DomBridge* b = get_bridge(rt);
+        if (b && b->engine && b->engine->cancel_check && b->engine->cancel_check()) rt->execTimedOut = true;
+    };
     st->rt->hostMarkData = &st->bridge;
     st->rt->hostScheduleAsync = [](std::function<void()> work, void*) {
         global_thread_pool().submit(std::move(work));
@@ -26992,17 +27009,8 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
     const RunningScope running(state->bridge);
     const char* volatile code_data = code.data();
     size_t volatile code_size = code.size();
-    // Scale execution budget for large bundles and exclude parse/compile time so
-    // multi-MB SPA bundles (e.g. Polymer/React apps) aren't aborted mid-init.
 #ifdef _WIN32
-    // A small inline launcher can synchronously initialize a large, already
-    // compiled application. Include the loaded runtime in its bounded budget.
-    const bool large_app = rt_ptr->protos.size() >= 10000;
-    const double exec_budget_ms = large_app ? 30000.0 :
-        std::clamp(6000.0 + static_cast<double>(code_size) * 0.003, 6000.0, 30000.0);
     const bool volatile previous_jit = rt_ptr->jitEnabled;
-#else
-    const double exec_budget_ms = std::clamp(6000.0 + static_cast<double>(code_size) * 0.001, 6000.0, 18000.0);
 #endif
     const std::string outer_file = rt_ptr->currentParseFile;
     const u32 outer_referrer = rt_ptr->compileReferrer;
@@ -27012,9 +27020,7 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         rt_ptr->compileReferrer = rt_ptr->internProp(script_url); // where import() starts from
     }
     volatile bool parsing = true;
-    // A VM throw longjmps to ef, skipping destructors inside the success branch.
-    // Save the outer budget before setjmp, but start timing only after compilation.
-    ScopedExecDeadline deadline(*rt_ptr);
+    const ScopedExecDeadline deadline(*rt_ptr); // before setjmp(): a throw skips the destructors inside
     ErrFrame ef;
     rt_ptr->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -27039,17 +27045,10 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         // event handlers and hot loops still use the configured JIT tier.
         if (code_size >= 1024 * 1024) rt_ptr->jitEnabled = false;
 #endif
-        deadline.start(exec_budget_ms);
         res = rt_ptr->runFunc(cl, isTag(own, TAG_OBJ) ? own : rt_ptr->globalThisVal, nullptr, 0);
-        if (!state->bridge.detached && rt_ptr->callDepth == 0) { // else the script around this one goes on
-            deadline.start(5000.0);
-            rt_ptr->drainMicrotasks();
-        }
+        if (!state->bridge.detached && rt_ptr->callDepth == 0) rt_ptr->drainMicrotasks(); // else the script around this one goes on
         if (out_is_string) *out_is_string = isTag(res, TAG_STR);
-        if (out_result) {
-            deadline.start(5000.0);
-            *out_result = rt_ptr->toString(res);
-        }
+        if (out_result) *out_result = rt_ptr->toString(res);
         rt_ptr->gcTop = res_gf.prev;
         deadline.restore();
 #ifdef _WIN32
@@ -27102,7 +27101,7 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
     const std::string resolved_url = module_url.empty() ? b->url : std::string(module_url);
     const SourceStart start = next_start(b, came_from.empty() ? std::string_view(resolved_url) : came_from);
     const bool in_map = !module_url.empty() && resolved_url != (isTag(own, TAG_OBJ) ? running_base_url(rt_ptr, b) : b->url);
-    ScopedExecDeadline deadline_guard(*rt_ptr, 60000.0);
+    ScopedExecDeadline deadline_guard(*rt_ptr);
     ErrFrame ef;
     rt_ptr->pushErrFrame(ef);
     if (setjmp(ef.env) == 0) {
@@ -27245,7 +27244,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
 }
 
 namespace {
-template <typename State, typename F> bool host_call(const std::shared_ptr<State> state, double budget_ms, bool fallback, F&& fn);
+template <typename State, typename F> bool host_call(const std::shared_ptr<State> state, bool fallback, F&& fn);
 bool fire_window_event(DomBridge& br, JSRuntime& rt, std::string_view event_type);
 } // namespace
 
@@ -27259,7 +27258,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     const auto state = _impl->of(iframe && iframe->iframe_doc ? iframe->iframe_doc->root.get() : nullptr);
     if (!state || !state->rt || state->bridge.detached || !iframe || !iframe->iframe_doc) return false;
     if (state->bridge.doc == iframe->iframe_doc.get())
-        return host_call(state, 2000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        return host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
             if (event_type.empty()) {
                 for (const char* name : {"scrollY", "pageYOffset"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(scroll_y));
                 return true;
@@ -27281,7 +27280,7 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
     if (!is_iframe_same_origin(b, iframe)) return false;
-    ScopedExecDeadline deadline_guard(*rt_ptr, 2000.0);
+    ScopedExecDeadline deadline_guard(*rt_ptr);
     JSVal roots[3] = { JS_UNDEF, JS_UNDEF, JS_UNDEF }; // iframe_val, iwin, ev_val
     GcFrame gf{rt_ptr->gcTop, roots, 3};
     rt_ptr->gcTop = &gf;
@@ -27759,16 +27758,14 @@ void sync_viewport(DomBridge& br, JSRuntime& rt, bool in_script, float offset_x,
     if (scrolled) fire_visual_viewport_event(rt, "scroll");
 }
 
-constexpr double kHandlerBudgetMs = 60000.0; // as for a timer
-
 // Runs fn for the host. Any property of a page can be a getter or setter that throws, and an error
 // without a frame that takes it ends the process.
 template <typename State, typename F>
-bool host_call(const std::shared_ptr<State> state, double budget_ms, bool fallback, F&& fn) {
+bool host_call(const std::shared_ptr<State> state, bool fallback, F&& fn) {
     if (!state || !state->rt || !state->bridge.doc || state->bridge.detached) return fallback;
     JSRuntime& rt = *state->rt;
     const RunningScope running(state->bridge);
-    ScopedExecDeadline deadline_guard(rt, budget_ms);
+    const ScopedExecDeadline task(rt);
     bool res = fallback;
     run_guarded(rt, state->bridge, [&] { res = fn(state->bridge, rt); });
     return res;
@@ -27781,7 +27778,7 @@ bool event_call(const std::shared_ptr<State> state, bool fallback, F&& fn) {
     DomBridge& b = state->bridge;
     const double limit = b.engine->task_limit_ms, around = b.listener_limit_ms;
     b.listener_limit_ms = limit;
-    const bool res = host_call(state, limit, fallback, fn);
+    const bool res = host_call(state, fallback, fn);
     b.listener_limit_ms = around;
     return res;
 }
@@ -27794,7 +27791,7 @@ template <typename State> void dispatch_storage_events(const std::shared_ptr<Sta
         for (const auto& kv : b.iframe_root_to_el) documents.push_back(kv.first);
         for (const uint32_t id : documents) {
             if (e.source == id) continue;
-            host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+            host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
                 if (!document_shown(&br, id)) return false;
                 Node* const frame = id != br.root_document ? br.iframe_root_to_el.find(id)->second : nullptr;
                 {
@@ -27827,7 +27824,7 @@ std::string JsEngine::element_nonce(const Node& element) const {
 
 void JsEngine::settle_play(Node* media, std::string_view error) {
     if (!media) return;
-    host_call(_impl->of(media), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(media), false, [&](DomBridge& br, JSRuntime& rt) {
         JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_media_settle"), wrap_node(&br, media), JS_UNDEF};
         if (!isTag(roots[0], TAG_FUNC)) return false;
         GcFrame gf{rt.gcTop, roots, 3};
@@ -27842,7 +27839,7 @@ void JsEngine::settle_play(Node* media, std::string_view error) {
 
 // `value`, or the text if there is one, goes to a hook for an image
 template <typename State> static void image_call(const std::shared_ptr<State> state, Node* img, const char* hook, JSVal value, const std::string_view* text = nullptr) {
-    host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
         JSVal roots[3] = {get_hook(&br, &rt, hook), wrap_node(&br, img), value};
         if (!isTag(roots[0], TAG_FUNC)) return false;
         GcFrame gf{rt.gcTop, roots, 3};
@@ -27909,7 +27906,7 @@ void JsEngine::empty_document(Document& doc) {
 }
 
 void JsEngine::markup_added(Document& doc, const ParsedNodes& parsed) {
-    host_call(_impl->of(doc.root.get()), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(doc.root.get()), true, [&](DomBridge& br, JSRuntime& rt) {
         if (parsed.moved) rebuild_live_lists(br);
         if (!br.mo_targets.empty()) {
             for (const uint32_t id : parsed.all) {
@@ -27942,7 +27939,7 @@ void JsEngine::markup_added(Document& doc, const ParsedNodes& parsed) {
 }
 
 void JsEngine::set_inline_style(Node* n, const std::string& prop, const std::string& value) {
-    host_call(_impl->of(n), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime&) {
+    host_call(_impl->of(n), false, [&](DomBridge& br, JSRuntime&) {
         set_inline_style_prop(&br, n, prop, value);
         return true;
     });
@@ -27955,7 +27952,7 @@ Node* JsEngine::current_script() const { return _impl->state.current_script; }
 void JsEngine::set_current_script(Node* script) { _impl->state.current_script = script; }
 
 bool JsEngine::traverse_history(std::string_view url, uint32_t state_key) {
-    return host_call(_impl->runtimes.page(), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->runtimes.page(), true, [&](DomBridge& br, JSRuntime& rt) {
         br.url = std::string(url);
         JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_traverse"), JS_UNDEF, fromNum(state_key)};
         if (!isTag(roots[0], TAG_FUNC)) return true;
@@ -27978,7 +27975,7 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
 
 void JsEngine::script_animation_ended(Node* target, uint64_t id, bool canceled) {
     const auto state = _impl->of(target);
-    for (const uint64_t step : {id, uint64_t{0}}) host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+    for (const uint64_t step : {id, uint64_t{0}}) host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
         JSVal args[2] = {fromNum(static_cast<double>(step)), canceled ? JS_TRUE : JS_FALSE};
         rt.call(get_hook(&br, &rt, "__brwsr_animation_ended"), JS_UNDEF, args, 2);
         if (rt.callDepth == 0) rt.drainMicrotasks();
@@ -27987,7 +27984,7 @@ void JsEngine::script_animation_ended(Node* target, uint64_t id, bool canceled) 
 }
 
 void JsEngine::fonts_changed(Node* root) {
-    host_call(_impl->of(root), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(root), false, [&](DomBridge& br, JSRuntime& rt) {
         JSVal of = br.iframe_root_to_el.count(root->id) ? wrap_node(&br, root) : JS_UNDEF;
         GcFrame gf{rt.gcTop, &of, 1};
         rt.gcTop = &gf;
@@ -28010,13 +28007,13 @@ bool JsEngine::dispatch_animation_event(Node* target, std::string_view event_typ
 }
 
 bool JsEngine::dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_mouse_event(br, rt, target, event_type, info);
     });
 }
 
 bool JsEngine::dispatch_wheel_event(Node* target, const DomWheelEvent& info) {
-    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_mouse_event(br, rt, target, "wheel", info, &info);
     });
 }
@@ -28049,7 +28046,7 @@ static bool blocking_listeners_of(const std::shared_ptr<State>& state, std::stri
     }
     if (!br.scroll_handler_nodes.empty()) {
         const std::vector<uint32_t> set(br.scroll_handler_nodes.begin(), br.scroll_handler_nodes.end());
-        host_call(state, 1000.0, false, [&](DomBridge& b, JSRuntime& rt) {
+        host_call(state, false, [&](DomBridge& b, JSRuntime& rt) {
             const u32 pid = rt.internProp("on" + std::string(type));
             for (const uint32_t id : set) {
                 const auto w = b.node_wrappers.find(id);
@@ -28075,7 +28072,7 @@ bool JsEngine::blocking_listeners(std::string_view type, std::vector<Node*>& nod
 }
 
 bool JsEngine::dispatch_pointer_event(Node* target, std::string_view event_type, const DomPointerEvent& info) {
-    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_pointer_event(br, rt, target, event_type, info);
     });
 }
@@ -28111,19 +28108,19 @@ void JsEngine::pointer_up(const DomPointerEvent& info) {
 }
 
 bool JsEngine::dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info) {
-    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_keyboard_event(br, rt, target, event_type, info);
     });
 }
 
 bool JsEngine::dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target) {
-    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_focus_event(br, rt, target, event_type, related_target);
     });
 }
 
 bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info) {
-    return host_call(_impl->of(target), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(target), true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_input_event(br, rt, target, event_type, info);
     });
 }
@@ -28132,7 +28129,7 @@ bool JsEngine::validate_form(Node* form) {
     if (!form) return true;
     const NodeRef keep = form;
     bool valid = true;
-    const bool ran = host_call(_impl->of(form), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    const bool ran = host_call(_impl->of(form), false, [&](DomBridge& br, JSRuntime& rt) {
         valid = validate_controls(br, rt, form, true);
         return true;
     });
@@ -28147,7 +28144,7 @@ bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
 }
 
 bool JsEngine::dispatch_touch_event(std::string_view event_type, const DomTouchEvent& info) {
-    return host_call(_impl->of(info.changed.target.get()), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    return host_call(_impl->of(info.changed.target.get()), true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_touch_event(br, rt, event_type, info);
     });
 }
@@ -28155,7 +28152,7 @@ bool JsEngine::dispatch_touch_event(std::string_view event_type, const DomTouchE
 void JsEngine::change_attribute(Node* n, std::string_view name, const std::string_view* value) {
     if (!n) return;
     const NodeRef keep = n;
-    const bool done = host_call(_impl->of(n), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime&) {
+    const bool done = host_call(_impl->of(n), false, [&](DomBridge& br, JSRuntime&) {
         write_attribute(&br, n, name, value);
         return true;
     });
@@ -28167,7 +28164,7 @@ void JsEngine::change_attribute(Node* n, std::string_view name, const std::strin
 bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out) {
     if (!form) return false;
     bool asked = false;
-    const bool listed = host_call(_impl->of(form), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    const bool listed = host_call(_impl->of(form), false, [&](DomBridge& br, JSRuntime& rt) {
         asked = true;
         JSVal roots[5] = {get_hook(&br, &rt, "__brwsr_form_entries"), JS_UNDEF, JS_NULL, JS_UNDEF, JS_UNDEF};
         GcFrame gf{rt.gcTop, roots, 5};
@@ -28200,7 +28197,7 @@ bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charse
 
 void JsEngine::close_dialog_of(Node* form, Node* submitter) {
     if (!form) return;
-    host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(form), true, [&](DomBridge& br, JSRuntime& rt) {
         JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_close_dialog_of"), JS_UNDEF, JS_NULL};
         GcFrame gf{rt.gcTop, roots, 3};
         rt.gcTop = &gf;
@@ -28214,7 +28211,7 @@ void JsEngine::close_dialog_of(Node* form, Node* submitter) {
 
 void JsEngine::field_selected(Node* field, bool some) {
     if (!field) return;
-    host_call(_impl->of(field), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(field), true, [&](DomBridge& br, JSRuntime& rt) {
         JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_field_selected"), JS_UNDEF, some ? JS_TRUE : JS_FALSE};
         GcFrame gf{rt.gcTop, roots, 3};
         rt.gcTop = &gf;
@@ -28227,7 +28224,7 @@ void JsEngine::field_selected(Node* field, bool some) {
 
 void JsEngine::choice_changed(Node* select) {
     if (!select || !select->owner_doc || !select->owner_doc->has_selected_content) return;
-    host_call(_impl->of(select), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime&) {
+    host_call(_impl->of(select), true, [&](DomBridge& br, JSRuntime&) {
         show_choice(&br, select);
         return true;
     });
@@ -28235,7 +28232,7 @@ void JsEngine::choice_changed(Node* select) {
 
 void JsEngine::form_was_reset(Node* form) {
     if (!form) return;
-    host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(form), true, [&](DomBridge& br, JSRuntime& rt) {
         const NodeRef form_ref(form);
         reset_outputs(&br, form);
         if (form_ref) show_choices_of(&br, form);
@@ -28255,7 +28252,7 @@ void JsEngine::page_step(std::string_view step, Node* iframe) {
     const auto state = iframe ? _impl->of(iframe->iframe_doc->root.get()) : _impl->runtimes.page();
     if (!state || !state->rt) return;
     if (iframe && state->bridge.doc == iframe->iframe_doc.get()) iframe = nullptr; // the page of its own runtime
-    host_call(state, 1000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
         JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_page_step"), JS_UNDEF, JS_UNDEF};
         GcFrame gf{rt.gcTop, roots, 3};
         rt.gcTop = &gf;
@@ -28280,7 +28277,7 @@ void JsEngine::set_selection(Node* anchor_node, size_t anchor_offset, Node* focu
         clear_selection(fire_selectionchange);
         return;
     }
-    host_call(_impl->of(anchor_node), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(anchor_node), false, [&](DomBridge& br, JSRuntime& rt) {
         br.host_selection = true;
         JSVal args[5] = {fire_selectionchange ? JS_TRUE : JS_FALSE, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
         GcFrame gf{rt.gcTop, args, 5};
@@ -28298,7 +28295,7 @@ void JsEngine::set_selection(Node* anchor_node, size_t anchor_offset, Node* focu
 }
 
 void JsEngine::clear_selection(bool fire_selectionchange) {
-    for (const auto& state : _impl->runtimes.all()) host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+    for (const auto& state : _impl->runtimes.all()) host_call(state, false, [&](DomBridge& br, JSRuntime& rt) {
         // The scripts of a frame do not hear of a selection elsewhere
         if (!std::exchange(br.host_selection, false) && br.root_document != 0) return false;
         const JSVal tell = fire_selectionchange ? JS_TRUE : JS_FALSE;
@@ -28308,7 +28305,7 @@ void JsEngine::clear_selection(bool fire_selectionchange) {
 }
 
 void JsEngine::begin_drag_session(const Node* source, std::string_view default_text, std::string_view default_uri) {
-    host_call(_impl->of(source), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->of(source), false, [&](DomBridge& br, JSRuntime& rt) {
         JSVal dt_ctor = rt.globals[rt.internGlobal("DataTransfer")];
         if (!isTag(dt_ctor, TAG_FUNC)) {
             br.active_data_transfer = JS_NULL;
@@ -28389,10 +28386,10 @@ bool JsEngine::dispatch_drag_event(Node* target, std::string_view event_type, co
         if (st->bridge.drag_source && st != state) source = st;
     std::vector<std::string> data;
     if (source) {
-        host_call(source, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) { return drag_read(br, rt, data); });
-        host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) { return drag_write(br, rt, data, event_type == "drop"); });
+        host_call(source, false, [&](DomBridge& br, JSRuntime& rt) { return drag_read(br, rt, data); });
+        host_call(state, false, [&](DomBridge& br, JSRuntime& rt) { return drag_write(br, rt, data, event_type == "drop"); });
     }
-    const bool allowed = host_call(state, kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+    const bool allowed = host_call(state, true, [&](DomBridge& br, JSRuntime& rt) {
         const bool cancelable = !(event_type == "dragleave" || event_type == "dragend");
         JSObject* proto = br.drag_event_proto ? br.drag_event_proto
                         : (br.mouse_event_proto ? br.mouse_event_proto
@@ -28427,8 +28424,8 @@ bool JsEngine::dispatch_drag_event(Node* target, std::string_view event_type, co
     });
     if (source && state) {
         data.clear();
-        host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) { return drag_read(br, rt, data); });
-        host_call(source, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) { return data.size() > 1 && drag_effect(br, rt, data[1]); });
+        host_call(state, false, [&](DomBridge& br, JSRuntime& rt) { return drag_read(br, rt, data); });
+        host_call(source, false, [&](DomBridge& br, JSRuntime& rt) { return data.size() > 1 && drag_effect(br, rt, data[1]); });
         state->bridge.active_data_transfer = JS_NULL;
     }
     return allowed;
@@ -28442,7 +28439,7 @@ void JsEngine::end_drag_session() {
 }
 
 void JsEngine::page_resized(int vw, int vh) {
-    host_call(_impl->runtimes.page(), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
         br.vw = vw;
         br.vh = vh;
         for (const char* name : {"innerWidth", "outerWidth"}) storeGlobalSlot(&rt, rt.internGlobal(name), fromNum(vw));
@@ -28454,7 +28451,7 @@ void JsEngine::page_resized(int vw, int vh) {
 void JsEngine::sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                                     float width, float height, float scale) {
     const bool in_script = script_running();
-    host_call(_impl->runtimes.page(), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    host_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
         sync_viewport(br, rt, in_script, offset_x, offset_y, page_x, page_y, width, height, scale);
         return true;
     });
@@ -28508,7 +28505,7 @@ void run_observers(JSRuntime& rt, DomBridge& br) {
     br.observers_fresh = false;
     for (bool more = true; more && !br.detached;) {
         more = false;
-        ScopedExecDeadline guard(rt, br.engine->task_limit_ms);
+        ScopedExecDeadline guard(rt);
         run_guarded(rt, br, [&] {
             const JSVal fn = get_hook(&br, &rt, "__brwsr_next_observer");
             if (isTag(fn, TAG_FUNC)) more = isTruthy(rt.runFunc(asPtr<JSClosure>(fn), rt.globalThisVal, nullptr, 0));
@@ -28535,7 +28532,7 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
         if (!is_callable(v[0])) continue; // cancelled by an earlier callback
         GcFrame gf{rt.gcTop, v, 3};
         rt.gcTop = &gf;
-        ScopedExecDeadline guard(rt, 60000.0);
+        ScopedExecDeadline guard(rt);
         rt.alsContext = br.frame_running[i].als;
         call_timer_safe(rt, v[0], &v[1], 1);
         rt.alsContext = v[2];
@@ -28584,7 +28581,7 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
         auto it = br.fetch_waiters.find(c.handle);
         if (it == br.fetch_waiters.end()) continue; // cancelled by an earlier callback
         if (const auto module = it->second.module) {
-            ScopedExecDeadline guard(rt, 60000.0);
+            ScopedExecDeadline guard(rt);
             JSVal outer = std::exchange(rt.alsContext, it->second.als);
             GcFrame gf{rt.gcTop, &outer, 1};
             rt.gcTop = &gf;
@@ -28609,7 +28606,7 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
         if (c.ok) v[1] = make_http_response_safe(rt, c);
         if (c.timing && br.engine && (c.timing->document ? br.engine->bridge_of(c.timing->document) : br.engine->page) == &br)
             run_guarded(rt, br, [&] { v[3] = resource_values(&rt, &br, *c.timing); });
-        ScopedExecDeadline guard(rt, 60000.0);
+        ScopedExecDeadline guard(rt);
         rt.alsContext = v[4];
         call_timer_safe(rt, v[0], &v[1], 3);
         rt.alsContext = v[5];
@@ -28646,7 +28643,7 @@ void JsEngine::run_observers() {
 }
 
 void JsEngine::tree_changed_by_host() {
-    for (const auto& state : _impl->runtimes.all()) host_call(state, 3000.0, false, [](DomBridge& br, JSRuntime&) {
+    for (const auto& state : _impl->runtimes.all()) host_call(state, false, [](DomBridge& br, JSRuntime&) {
         rebuild_live_lists(br);
         return true;
     });
@@ -28671,6 +28668,10 @@ bool JsEngine::has_pending_work() const {
 
 void JsEngine::set_start_script(std::string code) { _impl->start_script = std::move(code); }
 void JsEngine::set_task_limit(double ms) { _impl->state.task_limit_ms = ms; }
+void JsEngine::set_cancel_check(CancelCheck fn, double after_ms) {
+    _impl->state.cancel_check = std::move(fn);
+    _impl->state.patience_ms = after_ms;
+}
 void JsEngine::set_resource_log(std::shared_ptr<ResourceLog> log) { _impl->state.resources = std::move(log); }
 void JsEngine::set_fetch_patience(double ms) { _impl->state.fetch_patience_ms = ms; }
 
@@ -28718,7 +28719,7 @@ void JsEngine::run_scroll_steps() {
     for (const auto& state : _impl->runtimes.all()) {
         if (!state->rt || state->bridge.detached) continue;
         const RunningScope running(state->bridge);
-        const ScopedExecDeadline guard(*state->rt, 60000.0);
+        const ScopedExecDeadline guard(*state->rt);
         brwsr::run_scroll_steps(*state->rt, state->bridge);
     }
 }
@@ -28880,9 +28881,8 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
     if (br.detached) return;
     JSRuntime& rt = *rt_ptr;
     const double advance = advance_vol;
-    const double task_limit = br.engine->task_limit_ms; // the budget ends a tick between two tasks, never within one
     if (!rt.microtasks.empty() || !rt.nextTicks.empty()) {
-        ScopedExecDeadline micro_guard(rt, task_limit);
+        ScopedExecDeadline micro_guard(rt);
         drain_microtasks_safe(rt);
     }
     poll_fetches(rt, br, 0);
@@ -28941,10 +28941,8 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
             JSVal prev_als = rt.alsContext;
             rt.alsContext = tm.alsSnap;
 
-            {
-                ScopedExecDeadline per_timer_guard(rt, task_limit);
-                call_timer_safe(rt, tm.fn, tm.args.empty() ? nullptr : tm.args.data(), static_cast<u32>(tm.args.size()));
-            }
+            const ScopedExecDeadline task(rt);
+            call_timer_safe(rt, tm.fn, tm.args.empty() ? nullptr : tm.args.data(), static_cast<u32>(tm.args.size()));
 
             rt.alsContext = prev_als;
             rt.gcTop = gf.prev;
@@ -28958,10 +28956,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
             } else {
                 rt.cancelledTimers.erase(tm.id);
             }
-            if (!rt.microtasks.empty() || !rt.nextTicks.empty()) {
-                ScopedExecDeadline micro_guard(rt, task_limit);
-                drain_microtasks_safe(rt);
-            }
+            if (!rt.microtasks.empty() || !rt.nextTicks.empty()) drain_microtasks_safe(rt);
         }
     }
     sync_dirty_webgl(&br);
@@ -28988,7 +28983,7 @@ void JsEngine::Impl::tick(double advance_ms, int64_t budget_ms, bool run_frames)
     sort_resources(state);
     for (const auto& st : all) {
         if (st->bridge.resources.empty()) continue;
-        host_call(st, 1000.0, false, [](DomBridge& br, JSRuntime& rt) {
+        host_call(st, false, [](DomBridge& br, JSRuntime& rt) {
             deliver_resources(rt, br);
             return true;
         });
@@ -29187,6 +29182,7 @@ void JsEngine::set_virtual_time(bool) {}
 double JsEngine::page_time_ms() const { return 0.0; }
 void JsEngine::set_start_script(std::string) {}
 void JsEngine::set_task_limit(double) {}
+void JsEngine::set_cancel_check(CancelCheck, double) {}
 void JsEngine::set_resource_log(std::shared_ptr<ResourceLog>) {}
 void JsEngine::set_fetch_patience(double) {}
 void JsEngine::tree_changed_by_host() {}
