@@ -1720,7 +1720,7 @@ void test_counter_scopes_and_quotes() {
     CHECK(shown(b, "q") == "‘");
     // Neither does one of an element with counters, and its boxes stay
     Browser k(800, 600, true);
-    k.load_html("<!doctype html><style>p{counter-increment:n}b::before{content:'a' counter(n)}</style><p>x<p>y <b id=e>z</b>", Url::parse("https://builtin.test/"));
+    k.load_html("<!doctype html><style>p{counter-increment:n}b::before{content:url(a.png) counter(n)}</style><p>x<p>y <b id=e>z</b>", Url::parse("https://builtin.test/"));
     k.update();
     const LayoutBox* const was = k.layout_root();
     for (const char* change : {"e.style.setProperty('--other', 1)", "e.title = 'x'"}) {
@@ -1728,12 +1728,12 @@ void test_counter_scopes_and_quotes() {
         k.update();
         CHECK(k.layout_root() == was);
     }
-    CHECK(shown(k, "e") == "a2");
+    CHECK(shown(k, "e") == "2");
     k.js_engine().eval("document.querySelector('p').style.counterSet = 'n 6'");
     CHECK(k.js_engine().eval("getComputedStyle(e, '::before').content", &out, &err));
-    CHECK(out == "\"a\" counter(n)");
+    CHECK(out == "url(\"https://builtin.test/a.png\") counter(n)");
     k.update();
-    CHECK(shown(k, "e") == "a7");
+    CHECK(shown(k, "e") == "7");
     // A title is laid out only if a rule asks for it
     k.js_engine().eval("document.querySelector('style').append('b[title=wide]{padding-left:9px}i::before{content:attr(title)}'); e.insertAdjacentHTML('afterend', '<i id=i>x</i>')");
     k.update();
