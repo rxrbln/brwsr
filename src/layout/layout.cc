@@ -5504,6 +5504,8 @@ struct LayoutCtx {
         if (st.box_sizing != BoxSizing::BorderBox) return box.content_box.w / st.aspect_ratio;
         return std::max(0.0f, box.border_box.w / st.aspect_ratio - box.pad_t - box.pad_b - st.border_top - st.border_bottom);
     }
+    // CSS Sizing 4, 5.1.1: with an automatic minimum the height by the ratio grows with the content
+    static bool grows_over_ratio(const ComputedStyle& st) { return st.min_height.is_auto() && !has_scroll_overflow(st); }
     // The used height, when content_box.h is that of the content
     __attribute__((noinline)) void finish_height(LayoutBox& box, float containing_h, float forced_border_h, float least) const {
         const ComputedStyle& st = style_of(box.node);
@@ -5512,7 +5514,7 @@ struct LayoutCtx {
         const float pb = whole ? vert_pb : 0.0f;
         const bool definite = has_definite_h(st.height, containing_h);
         float h = box.flow_h = natural_h;
-        if (!definite) h = std::max(h, ratio_height(box, st));
+        if (const float r = definite ? -1.0f : ratio_height(box, st); r >= 0.0f) h = grows_over_ratio(st) ? std::max(h, r) : r;
         if (forced_border_h >= 0.0f) {
             h = std::max(0.0f, forced_border_h - vert_pb);
         } else if (definite) {
@@ -6166,7 +6168,9 @@ struct LayoutCtx {
             child_ch = within_min_max_h(st, child_ch, containing_h, st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f);
         }
         // CSS Sizing 4, 5.1: the height by the ratio is definite, but the box still grows with its content
-        const bool by_ratio = child_ch < 0.0f && !is_replaced && (st.display == Display::Block || st.display == Display::ListItem || st.display == Display::InlineBlock);
+        const bool grid = st.display == Display::Grid || st.display == Display::InlineGrid, flex = st.display == Display::Flex || st.display == Display::InlineFlex;
+        const bool by_ratio = child_ch < 0.0f && !is_replaced && (st.display == Display::Block || st.display == Display::ListItem || st.display == Display::InlineBlock ||
+                                                                 grid || (flex && !grows_over_ratio(st)));
         if (by_ratio) child_ch = ratio_height(*box, st);
         if (by_ratio && child_ch >= 0.0f) child_ch = within_min_max_h(st, child_ch, containing_h, st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f);
         const bool ratio_h = by_ratio && child_ch >= 0.0f;
@@ -6345,7 +6349,7 @@ struct LayoutCtx {
         } else if (st.display == Display::Flex || st.display == Display::InlineFlex) {
             layout_flex(*box, content_x, content_y, content_w, child_ch, deferred_out_of_flow, containing_h);
         } else if (st.display == Display::Grid || st.display == Display::InlineGrid) {
-            const bool known_h = forced_border_h >= 0.0f || has_definite_h(st.height, containing_h);
+            const bool known_h = ratio_h || forced_border_h >= 0.0f || has_definite_h(st.height, containing_h);
             float min_h = 0.0f;
             if (has_definite_h(st.min_height, containing_h))
                 min_h = std::max(0.0f, len(st.min_height, std::max(0.0f, containing_h), st.font_size) - (st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f));

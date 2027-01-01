@@ -5505,6 +5505,33 @@ h6 109 20 109 17 h6)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// The height that aspect-ratio gives to grid and flex boxes
+void test_ratio_in_boxes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}body>div{margin-bottom:10px;width:300px;aspect-ratio:3/2}.g{display:grid;align-items:center}.f{display:flex;align-items:center}</style>
+<div class=g><b>x</b></div><div class=g style="max-height:150px"><b>x</b></div><div class=g style="min-height:250px"><b>x</b></div><div class=g style="max-height:150px;min-height:50px;container-type:size"><b>x</b></div><div class=g style="grid-template-rows:1fr auto"><b>x</b><b>y</b></div><div class=g style="grid-template-rows:50% 1fr"><b>x</b><b>y</b></div><div class=f><b>x</b></div><div class=f style="max-height:150px"><b>x</b></div><div class=f style="flex-direction:column;justify-content:center;max-height:100px"><b>x</b></div><div class=f style="flex-direction:column"><b style="flex:1">x</b></div><div class=f style="flex-wrap:wrap;align-content:center"><b>x</b></div><div class=g style="aspect-ratio:30/1"><b style="height:50px">x</b></div><div class=g style="aspect-ratio:30/1;min-height:0"><b style="height:50px">x</b></div><div class=g style="box-sizing:border-box;padding:10px;max-height:150px"><b>x</b></div><div class=g style="max-height:100px"><b style="height:50%">x</b></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('body>div')].map(e=>{const r=e.getBoundingClientRect(),b=e.firstChild.getBoundingClientRect();return e.className+(e.getAttribute('style')||'')+' '+r.height.toFixed(0)+' '+getComputedStyle(e).gridTemplateRows+' '+(b.y-r.y).toFixed(0)+' '+b.height}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(g 200 200px 90 20
+gmax-height:150px 150 150px 65 20
+gmin-height:250px 250 250px 115 20
+gmax-height:150px;min-height:50px;container-type:size 150 150px 65 20
+ggrid-template-rows:1fr auto 200 180px 20px 80 20
+ggrid-template-rows:50% 1fr 200 100px 100px 40 20
+f 200 none 90 20
+fmax-height:150px 150 none 65 20
+fflex-direction:column;justify-content:center;max-height:100px 100 none 40 20
+fflex-direction:column 200 none 0 200
+fflex-wrap:wrap;align-content:center 200 none 90 20
+gaspect-ratio:30/1 50 50px 0 50
+gaspect-ratio:30/1;min-height:0 10 50px 0 50
+gbox-sizing:border-box;padding:10px;max-height:150px 150 130px 65 20
+gmax-height:100px 100 100px 25 50)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Pseudo-elements inherit every inherited property, and their lengths are of themselves
 void test_pseudo_inheritance() {
     Browser b(1280, 744, true);
@@ -5887,6 +5914,7 @@ void run_css_tests() {
     test_nowrap_ends();
     test_indent_by_content();
     test_pseudo_inheritance();
+    test_ratio_in_boxes();
     test_slotted_text();
     test_field_text();
     test_length_functions();
