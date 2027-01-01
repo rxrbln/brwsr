@@ -20,7 +20,7 @@ const LayoutBox* box_around(const LayoutBox& b) {
 
 Mat4 perspective_of(const LayoutBox& b) {
     const Rect& r = b.border_box;
-    return b.style.perspective_matrix(r.x, r.y, r.w, r.h);
+    return b.style->perspective_matrix(r.x, r.y, r.w, r.h);
 }
 
 using Shape = std::vector<std::pair<float, float>>;
@@ -115,23 +115,23 @@ void sort_by_depth(std::vector<Plane3d>& planes) {
 } // namespace
 
 bool is_plane(const LayoutBox& b) {
-    if (!b.style.has_any_transform() && !b.style.makes_3d_space() && !b.style.backface_hidden) return false;
+    if (!b.style->has_any_transform() && !b.style->makes_3d_space() && !b.style->backface_hidden) return false;
     const LayoutBox* p = box_around(b);
-    return p && p->style.shares_3d_space();
+    return p && p->style->shares_3d_space();
 }
 
 bool has_3d_context(const LayoutBox& b) {
-    return b.style.has_any_transform() || b.style.makes_3d_space() || is_plane(b);
+    return b.style->has_any_transform() || b.style->makes_3d_space() || is_plane(b);
 }
 
 Mat4 box_matrix(const LayoutBox& b) {
     Mat4 m;
-    if (b.style.has_any_transform()) {
+    if (b.style->has_any_transform()) {
         const Rect& r = b.border_box;
-        m = b.style.transform_matrix(r.x, r.y, r.w, r.h);
+        m = b.style->transform_matrix(r.x, r.y, r.w, r.h);
         if (ComputedStyle::is_pure_translation(m)) m = {};
     }
-    if (const LayoutBox* p = box_around(b); p && p->style.perspective >= 0.0f) m = perspective_of(*p) * m;
+    if (const LayoutBox* p = box_around(b); p && p->style->perspective >= 0.0f) m = perspective_of(*p) * m;
     return m;
 }
 
@@ -142,8 +142,8 @@ std::vector<Plane3d> planes_of(const LayoutBox& root) {
     while (!work.empty()) {
         const Item it = work.back();
         work.pop_back();
-        if (it.part != PlanePart::None || !it.box->style.shares_3d_space()) {
-            if (!it.box->style.visually_hidden && !(it.box->style.backface_hidden && it.m.shows_back()))
+        if (it.part != PlanePart::None || !it.box->style->shares_3d_space()) {
+            if (!it.box->style->visually_hidden && !(it.box->style->backface_hidden && it.m.shows_back()))
                 out.push_back({it.box, it.m, it.part == PlanePart::None ? PlanePart::Whole : it.part});
             continue;
         }
@@ -156,7 +156,7 @@ std::vector<Plane3d> planes_of(const LayoutBox& root) {
                 else if (!ch->node || ch->node == it.box->node) look.push_back(ch.get());
             }
         }
-        auto z = [](const LayoutBox* b) { return b->style.z_index_auto ? 0 : b->style.z_index; };
+        auto z = [](const LayoutBox* b) { return b->style->z_index_auto ? 0 : b->style->z_index; };
         std::sort(inner.begin(), inner.end(), [&](const LayoutBox* a, const LayoutBox* b) { return z(a) != z(b) ? z(a) < z(b) : a->dom_order < b->dom_order; });
         const bool divided = !inner.empty() && z(inner.front()) < 0;
         bool placed = !divided;

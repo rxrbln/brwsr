@@ -37,9 +37,9 @@ void dump_layout_rec(const brwsr::Browser& browser, const brwsr::LayoutBox* b, i
     std::printf("<%s%s%s%s%s> [%.0f,%.0f %.0fx%.0f] disp=%d pos=%d fl=%d op=%.1f vis=%d bg=#%02x%02x%02x%02x m=%g,%g,%g,%g p=%g,%g,%g,%g runs=%zu ch=%zu%s%s\n",
                 tag, id.empty() ? "" : "#", id.c_str(), cls.empty() ? "" : ".", cls.c_str(),
                 b->border_box.x, b->border_box.y, b->border_box.w, b->border_box.h,
-                static_cast<int>(b->style.display), static_cast<int>(b->style.position),
-                static_cast<int>(b->style.float_mode), b->style.opacity, b->style.visible ? 1 : 0,
-                b->style.background.r, b->style.background.g, b->style.background.b, b->style.background.a,
+                static_cast<int>(b->style->display), static_cast<int>(b->style->position),
+                static_cast<int>(b->style->float_mode), b->style->opacity, b->style->visible ? 1 : 0,
+                b->style->background.r, b->style->background.g, b->style->background.b, b->style->background.a,
                 b->mar_t, b->mar_r, b->mar_b, b->mar_l, b->pad_t, b->pad_r, b->pad_b, b->pad_l, b->inline_runs.size(), b->children.size(),
                 style.empty() ? "" : " style=", style.c_str());
     for (const auto& ch : b->children) dump_layout_rec(browser, ch.get(), depth + 1);

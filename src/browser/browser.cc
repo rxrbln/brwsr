@@ -858,7 +858,7 @@ bool Browser::start_resizing(Node* hit, float x, float y) {
         const LayoutBox* box = n->is_element() ? box_of(n, px, py) : nullptr;
         bool wide = false, high = false;
         if (!box || !box->resize_grip(wide, high).contains(px, py)) continue;
-        const Rect& size = box->style.box_sizing == BoxSizing::BorderBox ? box->border_box : box->content_box;
+        const Rect& size = box->style->box_sizing == BoxSizing::BorderBox ? box->border_box : box->content_box;
         _resizing = {n, x, y, wide ? size.w : -1.0f, high ? size.h : -1.0f};
         return true;
     }
@@ -2007,7 +2007,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                     if (auto iit = kv.second.styles.find(n); iit != kv.second.styles.end()) {
                         base_st = &iit->second;
                     } else if (box) {
-                        base_st = &box->style;
+                        base_st = &*box->style;
                     } else {
                         hidden = compute_hidden_styles(*n->owner_doc, n, kv.second.sheets, env, kv.second.styles, nullptr);
                         if (auto it = hidden.find(n); it != hidden.end()) base_st = &it->second;
@@ -2022,11 +2022,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 base_st = &it->second;
             } else {
                 if (!_hidden_styles.count(n))
-                    for (auto& [node, style] : compute_hidden_styles(*_doc, n, _author_sheets, media_env(), _styles, &_style_rule_cache)) _hidden_styles[node] = std::move(style);
+                    _hidden_styles.take(compute_hidden_styles(*_doc, n, _author_sheets, media_env(), _styles, &_style_rule_cache));
                 if (auto hit = _hidden_styles.find(n); hit != _hidden_styles.end()) base_st = &hit->second;
             }
             if (lacks_pseudo() && !_boxless_styles.count(n))
-                for (auto& [node, style] : boxless_pseudos(*_doc, _author_sheets, media_env(), &_style_rule_cache)) _boxless_styles[node] = std::move(style);
+                _boxless_styles.take(boxless_pseudos(*_doc, _author_sheets, media_env(), &_style_rule_cache));
         }
         if (!base_st) return false;
 
@@ -3308,7 +3308,7 @@ bool Browser::show_near_content() {
     const float vis_h = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom)), margin = std::max(vis_h * 1.5f, 600.0f);
     bool more = false;
     for (const auto& [n, box] : *_layout->box_index) {
-        if (box->style.content_visibility != ContentVisibility::Auto || n->near_view) continue;
+        if (box->style->content_visibility != ContentVisibility::Auto || n->near_view) continue;
         Rect r;
         if (!_layout->screen_rect(n, r)) continue;
         float sx = _scroll_x, sy = _scroll_y;
@@ -3388,8 +3388,8 @@ Rect common_part(const Rect& a, const Rect& b) {
 Rect user_range(const LayoutBox& lb) {
     Rect r = lb.scroll_range();
     const auto allowed = [](Overflow o) { return o == Overflow::Auto || o == Overflow::Scroll; };
-    if (!allowed(lb.style.overflow_x)) r.w = 0.0f;
-    if (!allowed(lb.style.overflow_y)) r.h = 0.0f;
+    if (!allowed(lb.style->overflow_x)) r.w = 0.0f;
+    if (!allowed(lb.style->overflow_y)) r.h = 0.0f;
     return r;
 }
 
@@ -3446,7 +3446,7 @@ void Browser::rebuild_scrollable_regions() {
     std::function<void(const LayoutBox&, const Around&)> walk = [&](const LayoutBox& lb, const Around& around) {
         const bool element = lb.node && lb.node->is_element();
         Around in = around;
-        const bool pinned = lb.is_sticky || lb.style.position == Position::Fixed;
+        const bool pinned = lb.is_sticky || lb.style->position == Position::Fixed;
         in.moving |= pinned || (has_3d_context(lb) && Planar(box_matrix(lb)) != Planar());
         for (size_t k = 0; k < std::size(kinds); ++k) {
             BlockingRegions& to = kinds[k].regions;
@@ -3466,7 +3466,7 @@ void Browser::rebuild_scrollable_regions() {
         if (!element || lb.node->is_root_or_body()) return;
         const auto add = [&](const Rect& box, const Rect& range, float x, float y) {
             const Rect r = on_page(box, around);
-            const ScrollStyle* s = lb.style.scroll.get();
+            const ScrollStyle* s = lb.style->scroll.get();
             if ((range.w > 0.0f || range.h > 0.0f) && !r.empty())
                 regs->push_back({r, range.w > 0.0f, range.h > 0.0f, x - range.x, y - range.y, range.w, range.h, s && s->over_x != Overscroll::Auto, s && s->over_y != Overscroll::Auto});
         };
@@ -3533,7 +3533,7 @@ bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
                     set_scroll_position(*cur, nullptr, left, top, _headless);
                     return true;
                 }
-                if (const ScrollStyle* s = lb->style.scroll.get(); s && (range.w > 0.0f || range.h > 0.0f) &&
+                if (const ScrollStyle* s = lb->style->scroll.get(); s && (range.w > 0.0f || range.h > 0.0f) &&
                     ((dx != 0.0f && s->over_x != Overscroll::Auto) || (dy != 0.0f && s->over_y != Overscroll::Auto))) return true;
             }
         }
@@ -3611,7 +3611,7 @@ bool Browser::box_sizes(Node& n, JsEngine::BoxSizes& out) {
     const LayoutBox* layout = n.connected ? flushed_layout(n) : nullptr;
     const LayoutBox* box = layout ? layout->find_box(&n) : nullptr;
     if (!box || box->inline_fragment) return false;
-    out = {box->pad_l, box->pad_t, box->content_box.w, box->content_box.h, box->border_box.w, box->border_box.h, box->style.writing_mode != WritingMode::HorizontalTb};
+    out = {box->pad_l, box->pad_t, box->content_box.w, box->content_box.h, box->border_box.w, box->border_box.h, box->style->writing_mode != WritingMode::HorizontalTb};
     return true;
 }
 
@@ -3663,7 +3663,7 @@ bool Browser::intersection(Node& target, Node* root, const JsEngine::RootMargin 
                 if (place == Position::Absolute && ps && ps->position != Position::Static) place = ps->position;
                 continue;
             }
-            const bool holds = (place != Position::Fixed && (place != Position::Absolute || box->style.position != Position::Static)) || contains_fixed(p, box->style);
+            const bool holds = (place != Position::Fixed && (place != Position::Absolute || box->style->position != Position::Static)) || contains_fixed(p, box->style);
             if (!holds) {
                 if (p == root) return false;
                 continue;
@@ -3675,7 +3675,7 @@ bool Browser::intersection(Node& target, Node* root, const JsEngine::RootMargin 
                 return true;
             }
             if (clips) clip(in_view(page_mapping(*box).bounds(r), p));
-            place = box->style.position;
+            place = box->style->position;
         }
         if (root) {
             if (root != root->owner_doc->root.get()) return false;
@@ -3736,8 +3736,8 @@ bool Browser::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
     const LayoutBox* box = layout->find_box(&n);
     if (!box || box->inline_fragment) return false;
     const Rect port = box->padding_box();
-    out.left = box->style.border_left;
-    out.top = box->style.border_top;
+    out.left = box->style->border_left;
+    out.top = box->style->border_top;
     out.view_w = port.w;
     out.view_h = port.h;
     const bool page = n.is_root_or_body();
@@ -3839,7 +3839,7 @@ void Browser::scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how)
         const LayoutBox* box = layout->find_box(&target);
         if (!box || box->inline_fragment || target.is_root_or_body()) return;
         range = box->scroll_range();
-        st = &box->style;
+        st = &*box->style;
     }
     // Whole pixels of the screen, a half goes up
     const auto place = [&](float to, float at, float from, float size) {
@@ -3893,17 +3893,17 @@ bool Browser::snap(const LayoutBox& scroller, const ScrollStyle& how, Rect port,
         const LayoutBox* const b = todo.back();
         todo.pop_back();
         if (b != &scroller) {
-            if (const ScrollStyle* s = b->style.scroll.get(); s && (s->snap_block != SnapAlign::None || s->snap_inline != SnapAlign::None)) {
+            if (const ScrollStyle* s = b->style->scroll.get(); s && (s->snap_block != SnapAlign::None || s->snap_inline != SnapAlign::None)) {
                 const Edges& m = s->margin;
                 const float l = edge(m.left, b->style, 0.0f), t = edge(m.top, b->style, 0.0f);
                 const Rect r{b->border_box.x + scroller.scroll_left - l, b->border_box.y + scroller.scroll_top - t, b->border_box.w + l + edge(m.right, b->style, 0.0f), b->border_box.h + t + edge(m.bottom, b->style, 0.0f)};
                 SnapAlign across = s->snap_inline;
-                if (scroller.style.direction == Direction::Rtl && (across == SnapAlign::Start || across == SnapAlign::End)) across = across == SnapAlign::Start ? SnapAlign::End : SnapAlign::Start;
+                if (scroller.style->direction == Direction::Rtl && (across == SnapAlign::Start || across == SnapAlign::End)) across = across == SnapAlign::Start ? SnapAlign::End : SnapAlign::Start;
                 if (how.snap_x) ax.meet(r.x, r.w, across);
                 if (how.snap_y) ay.meet(r.y, r.h, s->snap_block);
             }
             const auto scrolls = [](Overflow o) { return o == Overflow::Auto || o == Overflow::Scroll || o == Overflow::Hidden; };
-            if (!b->node || (!b->node->is_root_or_body() && (scrolls(b->style.overflow_x) || scrolls(b->style.overflow_y)))) continue; // what is inside snaps there
+            if (!b->node || (!b->node->is_root_or_body() && (scrolls(b->style->overflow_x) || scrolls(b->style->overflow_y)))) continue; // what is inside snaps there
         }
         for (const auto& ch : b->children) todo.push_back(ch.get());
     }
@@ -3920,7 +3920,7 @@ bool Browser::snap_after_layout() {
     if (!_doc->has_snap || !_layout || !_layout->box_index) return false;
     bool moved = false;
     for (const auto& [n, box] : *_layout->box_index) {
-        const ScrollStyle* s = box->style.scroll.get();
+        const ScrollStyle* s = box->style->scroll.get();
         if (!s || !(s->snap_x || s->snap_y) || box->inline_fragment || n->is_root_or_body()) continue;
         const auto scrolls = [&](const auto& list, const auto& node) { return std::any_of(list.begin(), list.end(), [&](const auto& e) { return node(e) == n; }); };
         if (scrolls(_scrolling, [](const NodeRef& e) { return e.get(); }) || scrolls(_smooth_scrolls, [](const SmoothScroll& e) { return e.target.get(); })) continue;
@@ -4042,14 +4042,14 @@ void Browser::scroll_into_view(Node& start, JsEngine::ScrollAlign block, JsEngin
             const LayoutBox& b = *seen[at].box;
             const Rect range = b.scroll_range();
             if (&b != box && b.node && b.node->is_element() && !b.node->is_root_or_body() && (range.w > 0.0f || range.h > 0.0f)) {
-                const Rect view = view_of(b.padding_box(), &b.style);
+                const Rect view = view_of(b.padding_box(), &*b.style);
                 const float x = std::clamp(std::round(b.scroll_left + distance(inline_, r.x, r.w, view.x, view.w)), range.x, range.x + range.w);
                 const float y = std::clamp(std::round(b.scroll_top + distance(block, r.y, r.h, view.y, view.h)), range.y, range.y + range.h);
                 r.x -= x - b.scroll_left;
                 r.y -= y - b.scroll_top;
                 moves.push_back({NodeRef(const_cast<Node*>(b.node)), x, y});
             }
-            fixed |= b.style.position == Position::Fixed;
+            fixed |= b.style->position == Position::Fixed;
             if (fixed || at == 0) break;
         }
         const NodeRef root(n->owner_doc->root.get());
@@ -6675,13 +6675,13 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
         LayoutBox* box = box_of(n);
         if (box && box->inline_fragment) {
             for (LayoutBox* f : fragments_of(n)) {
-                copy_paint_style(f->style, st);
-                if (f->block_part) undecorated(f->style);
+                copy_paint_style(f->style.edit(), st);
+                if (f->block_part) undecorated(f->style.edit());
                 f->attach_fill_images(_images);
                 boxes.insert(f);
             }
         } else if (box) {
-            copy_paint_style(box->style, st);
+            copy_paint_style(box->style.edit(), st);
             box->attach_fill_images(_images);
         }
         bool has_text = false;
@@ -6690,13 +6690,14 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
             has_text = true;
             if (LayoutBox* tb = box_of(ch.get())) {
                 // Text directly in a flex or grid container: a box without background and effects
-                ComputedStyle own = tb->style;
-                copy_paint_style(tb->style, st);
-                tb->style.background = own.background;
-                tb->style.bg = own.bg;
-                tb->style.mask = own.mask;
-                tb->style.shadows = std::move(own.shadows);
-                tb->style.opacity = own.opacity;
+                const StyleRef before = tb->style;
+                ComputedStyle& own = tb->style.edit();
+                copy_paint_style(own, st);
+                own.background = before->background;
+                own.bg = before->bg;
+                own.mask = before->mask;
+                own.shadows = before->shadows;
+                own.opacity = before->opacity;
                 boxes.insert(tb);
             }
         }
@@ -6806,10 +6807,11 @@ void Browser::set_animated_color(const Node* n, Color color, Recolored& changed,
             if (is_in_transition(cur, "color")) continue;
         if (const auto an = cur != n ? _animations.find(cur) : _animations.end(); an != _animations.end())
             if (AnimatedPart* own = an->second.parts[0].get(); own && color_eq(own->base.color, before)) own->base.color = color;
-        cit->second.color = color;
-        set_pseudo(cit->second.before_style);
-        set_pseudo(cit->second.after_style);
-        set_pseudo(cit->second.marker_style);
+        ComputedStyle& st = styles.edit(cur);
+        st.color = color;
+        set_pseudo(st.before_style);
+        set_pseudo(st.after_style);
+        set_pseudo(st.marker_style);
         changed.emplace(cur, std::make_pair(before, color)).first->second.second = color; // boxes show the first one
         for (const auto& ch : cur->children)
             if (ch->is_element()) todo.push_back(ch.get());
@@ -6832,7 +6834,9 @@ bool Browser::recolor_boxes(const Recolored& changed) {
             if (n && n->is_text()) n = n->parent;
             if (const auto it = changed.find(n); it != changed.end() && color_eq(c, it->second.first)) c = it->second.second;
         };
-        move(box->node, box->style.color);
+        Color own = box->style->color;
+        move(box->node, own);
+        if (!color_eq(own, box->style->color)) box->style.edit().color = own;
         for (InlineRun& run : box->inline_runs) {
             move(run.node, run.color);
             move(run.lines.under_from, run.lines.under_color);
@@ -6861,8 +6865,9 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
     rest.opacity = st.opacity;
     rest.background = st.background;
     if (compare_styles(rest, st) != StyleChange::None) return false;
-    box->style.opacity = st.opacity;
-    box->style.background = st.background;
+    ComputedStyle& own = box->style.edit();
+    own.opacity = st.opacity;
+    own.background = st.background;
     return true;
 }
 
@@ -8288,7 +8293,7 @@ void Browser::draw_frame(Node& n, IframeState& st) {
     // CSS Color Adjustment 1 §2.4: the canvas is seen through only in the same scheme
     const StyleScope around = style_scope(static_cast<const Document*>(n.owner_doc));
     const auto own = around.styles ? around.styles->find(&n) : _styles.end();
-    const bool same_scheme = st.layout->style.dark == (around.styles && own != around.styles->end() && own->second.dark);
+    const bool same_scheme = st.layout->style->dark == (around.styles && own != around.styles->end() && own->second.dark);
     build_display_list(st.layout.get(), sdl, /*transparent_canvas=*/same_scheme, &_fonts);
     st.sw.resize(st.width, st.height);
     st.sw.render(sdl, _fonts, st.scroll_y);
@@ -9493,7 +9498,7 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
     if (!fn || !node_contains(host, fn)) return false;
 
     const LayoutBox* host_box = _layout->find_box(host);
-    out_color = host_box ? host_box->style.color : Color::rgb(15, 23, 42);
+    out_color = host_box ? host_box->style->color : Color::rgb(15, 23, 42);
     if (out_color.transparent()) out_color = Color::rgb(15, 23, 42);
 
     std::vector<MappedTextRun> runs;
@@ -10451,7 +10456,7 @@ void Browser::paint_modern_input_widgets(std::vector<DrawCmd>& dst) const {
         const LayoutBox* box = stack.back();
         stack.pop_back();
         if (!box) continue;
-        if (box->style.visible && box->node && box->node->is_element() && box->node->tag == "input") {
+        if (box->style->visible && box->node && box->node->is_element() && box->node->tag == "input") {
             std::string_view type = box->node->attr("type");
             const Rect& bb = box->border_box;
             const Rect& cb = box->content_box;
@@ -10462,9 +10467,9 @@ void Browser::paint_modern_input_widgets(std::vector<DrawCmd>& dst) const {
                     ph.rect = cb;
                     ph.text = ascii_ieq(type, "date") ? "yyyy-mm-dd" : "--:--";
                     ph.color = Color::rgb(148, 163, 184);
-                    ph.font_size = box->style.font_size;
-                    ph.font_family = box->style.font_family;
-                    ph.font_families = box->style.font_families;
+                    ph.font_size = box->style->font_size;
+                    ph.font_family = box->style->font_family;
+                    ph.font_families = box->style->font_families;
                     dst.push_back(std::move(ph));
                 }
                 // Subtle right-side indicator glyph (calendar / clock badge)
@@ -13309,7 +13314,7 @@ void Browser::update_find_matches(bool scroll_to_first) {
 
     std::function<void(const LayoutBox*)> walk = [&](const LayoutBox* box) {
         if (!box) return;
-        if (box->style.display == Display::None || !box->style.visible) return;
+        if (box->style->display == Display::None || !box->style->visible) return;
         for (const auto& run : box->inline_runs) {
             if (!run.visible || run.text.empty()) continue;
             const std::string hay = utf8::folded(run.text, places);
@@ -13825,7 +13830,7 @@ std::string Browser::inspector_summary() const {
             std::snprintf(buf, sizeof(buf), " %.0fx%.0f @(%.0f,%.0f) fs=%.0fpx op=%.2f",
                           box->border_box.w, box->border_box.h,
                           box->border_box.x, box->border_box.y,
-                          box->style.font_size, box->style.opacity);
+                          box->style->font_size, box->style->opacity);
             s += buf;
         }
     }

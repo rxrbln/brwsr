@@ -68,6 +68,30 @@ struct Styled {
     }
 };
 
+// A box and the map have one style together, until one of them changes it
+void test_shared_styles() {
+    Styled p("p { color: red; margin: 1px } #g { display: grid; grid-template-columns: repeat(auto-fill, 100px) }",
+             "<p id=a>x</p><p id=b>y</p><div id=g><i>1</i><i>2</i></div><table><tr id=r><td>z</table>");
+    FontEngine fonts;
+    const ImageCache images;
+    const auto root = compute_layout(*p.doc, p.styles, fonts, images, 800.0f, 600.0f);
+    const auto box = [&](const char* id) { return const_cast<LayoutBox*>(root->find_box(p.node(id))); };
+    const auto shares = [&](const char* id) { return box(id)->style.same(p.styles.find(p.node(id)).ref()); };
+    CHECK(shares("a") && shares("b") && shares("r") && !box("a")->style.same(box("b")->style));
+
+    p.styles.edit(p.node("a")).color = Color::rgb(0, 0, 255); // as an animation does
+    CHECK(!shares("a") && box("a")->style->color == Color::rgb(255, 0, 0) && p["a"].color == Color::rgb(0, 0, 255));
+    const ComputedStyle* const own = &p["a"];
+    CHECK(&p.styles.edit(p.node("a")) == own);
+    box("b")->style.edit().opacity = 0.5f;
+    CHECK(!shares("b") && p["b"].opacity == 1.0f && p["b"].color == box("b")->style->color);
+
+    // The columns that fit belong to the box
+    CHECK(!shares("g") && box("g")->style->grid_cols.size() == 7 && p["g"].grid_cols.size() != 7);
+    p.styles.clear();
+    CHECK(box("r")->style->display == Display::TableRow);
+}
+
 // CSS Cascade 5 7.3: `all`, revert and revert-layer; numbers of the reference engine
 void test_all_keyword() {
     Browser b(800, 600, true);
@@ -136,7 +160,7 @@ void test_generated_text() {
     CHECK(text("g") == "open-quote" && text("g", true) == "close-quote" && text("h") == "open-quote" && text("h", true) == "close-quote");
     const auto shown = [&](const char* id) {
         const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(id));
-        return box && box->style.before_style && box->style.after_style ? box->style.before_style->content + box->style.after_style->content : std::string();
+        return box && box->style->before_style && box->style->after_style ? box->style->before_style->content + box->style->after_style->content : std::string();
     };
     CHECK(shown("g") == "\u201C\u201D" && shown("h") == "\u2018\u2019");
     // The computed values of Chromium: strings and attributes become one, the other functions stay
@@ -1505,7 +1529,7 @@ std::string markers(const std::string& page) {
     std::string out;
     walk_nodes(b.document()->root.get(), false, [&](const Node* n) {
         const LayoutBox* box = n->is_element() && b.layout_root() ? b.layout_root()->find_box(n) : nullptr;
-        if (box && box->style.display == Display::ListItem && !box->inline_runs.empty() && box->inline_runs[0].rect.x < box->border_box.x)
+        if (box && box->style->display == Display::ListItem && !box->inline_runs.empty() && box->inline_runs[0].rect.x < box->border_box.x)
             out += box->inline_runs[0].text + "|";
     });
     return out;
@@ -1673,7 +1697,7 @@ void test_counter_scopes_and_quotes() {
         walk_nodes(b.document()->root.get(), false, [&](const Node* n) {
             if (!n->is_element() || n->tag != of) return;
             const LayoutBox* box = b.layout_root() ? b.layout_root()->find_box(n) : nullptr;
-            const auto& st = box ? (after ? box->style.after_style : box->style.before_style) : nullptr;
+            const auto& st = box ? (after ? box->style->after_style : box->style->before_style) : nullptr;
             out += (out.empty() ? "" : "|") + (st ? st->content : std::string("-"));
         });
         return out;
@@ -1715,7 +1739,7 @@ void test_counter_scopes_and_quotes() {
     CHECK(out == "open-quote");
     const auto shown = [](const Browser& of, const char* id) {
         const LayoutBox* box = of.layout_root()->find_box(of.document()->get_element_by_id(id));
-        return box && box->style.before_style ? box->style.before_style->content : std::string();
+        return box && box->style->before_style ? box->style->before_style->content : std::string();
     };
     CHECK(shown(b, "q") == "‘");
     // Neither does one of an element with counters, and its boxes stay
@@ -2011,7 +2035,7 @@ void test_transitions_on_restyle() {
         "<body id=b><i id=i></i><p><b id=t style='display:block'>x</b></p><div id=u>y</div></body></html>";
     auto opacity = [](Browser& b, const char* id) {
         const LayoutBox* box = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id(id)) : nullptr;
-        return box ? box->style.opacity : -1.0f;
+        return box ? box->style->opacity : -1.0f;
     };
     for (const char* js : {"t.className='g'", "t.classList.add('g')", "t.setAttribute('class','g')", "t.dataset.x=1", "t.style.opacity='.2'",
                            "t.setAttribute('style','display:block;opacity:.2')", "document.body.className='on'", "i.className='on'",
@@ -2084,7 +2108,7 @@ void test_hover_events() {
             const Node* n = b.document()->get_element_by_id(c.shadow ? "w" : "x");
             if (c.shadow) n = n->shadow_root->children[n->shadow_root->children.size() - 1].get();
             const LayoutBox* box = b.layout_root()->find_box(n);
-            return box && box->style.color == Color::rgb(255, 0, 0);
+            return box && box->style->color == Color::rgb(255, 0, 0);
         };
         bool ok = !red();
         for (int y : {10, 60, 250}) {
@@ -2342,7 +2366,7 @@ void test_tables() {
     Browser b(1000, 800, true);
     auto load = [&](const std::string& html) { b.load_html(html, Url::parse("https://tables.test/")); b.update(); };
     auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
-    auto style = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->style; };
+    auto style = [&](const char* id) { return *b.layout_root()->find_box(b.document()->get_element_by_id(id))->style; };
     const std::string head = "<!doctype html><style>body{margin:0;font:16px/20px sans-serif}td,th{padding:0}table{border-spacing:0}"
                              ".b{width:100px;height:20px}</style>";
     load(head + R"(
@@ -2406,7 +2430,7 @@ void test_outline_and_focus() {
     };
     CHECK(frames("o", 5.0f) == 1 && frames("n", 3.0f) == 0 && frames("p", 5.0f) == 1);
     const Color lime = Color::rgb(0, 255, 0);
-    auto color = [&](const char* id) { return b.layout_root()->find_box(node(id))->style.color; };
+    auto color = [&](const char* id) { return b.layout_root()->find_box(node(id))->style->color; };
     auto focus = [&](const char* id) {
         b.js_engine().eval(std::string("document.getElementById('") + id + "').focus()");
         b.update();
@@ -2422,7 +2446,7 @@ void test_outline_and_focus() {
     down.buttons_mask = 1;
     b.handle_event(down);
     b.update();
-    CHECK(!(color("b") == lime) && b.layout_root()->find_box(node("b"))->style.background == Color::rgb(255, 0, 0) && frames("b", 2.0f) == 0);
+    CHECK(!(color("b") == lime) && b.layout_root()->find_box(node("b"))->style->background == Color::rgb(255, 0, 0) && frames("b", 2.0f) == 0);
     focus("i"); // text is typed there, so that it shows
     CHECK(frames("i", 2.0f) == 1);
     focus("x");
@@ -4078,7 +4102,7 @@ void test_css_animations() {
     };
     auto ticks = [&](int n) { while (n--) { b.tick_frame(false, 0.05f); b.update(); } };
     auto box = [&](const char* id) -> const LayoutBox& { return *b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
-    auto opacity = [&](const char* id) { return box(id).style.opacity; };
+    auto opacity = [&](const char* id) { return box(id).style->opacity; };
     auto run = [&](const char* js) { std::string out; CHECK(b.js_engine().eval(js, &out)); b.update(); return out; };
     auto near = [](float a, float b) { return std::fabs(a - b) < 0.02f; };
 
@@ -4131,8 +4155,8 @@ void test_css_animations() {
     ticks(3);
     CHECK(run("getComputedStyle(document.getElementById('c')).visibility") == "visible");
     const LayoutBox& before = *box("g").children.front();
-    CHECK(near(before.style.width.value, 35.0f) && before.style.own_translate.size() == 1 && near(before.style.own_translate[0].tx.value, 6.25f) && near(before.style.own_scale[0].v[0], 1.625f));
-    const Planar m(box("still").style.transform_matrix(0, 0, 100, 20));
+    CHECK(near(before.style->width.value, 35.0f) && before.style->own_translate.size() == 1 && near(before.style->own_translate[0].tx.value, 6.25f) && near(before.style->own_scale[0].v[0], 1.625f));
+    const Planar m(box("still").style->transform_matrix(0, 0, 100, 20));
     CHECK(near(m.v[0], 0.0f) && near(m.v[1], 0.5f) && near(m.v[2], -2.0f) && near(m.v[4], 50 + 30 + 20) && near(m.v[5], 10 + 5 - 25));
 
     // Paused, and events with their data
@@ -4386,7 +4410,7 @@ void test_static_positions_and_svg() {
     if (r.find("s20,20 s300,40") == std::string::npos) std::fprintf(stderr, "%s %s\n", r.c_str(), e.c_str());
     std::string red;
     const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
-        if (box.style.background == Color::rgb(255, 0, 0)) red += std::to_string(static_cast<int>(std::lround(box.border_box.x))) + " ";
+        if (box.style->background == Color::rgb(255, 0, 0)) red += std::to_string(static_cast<int>(std::lround(box.border_box.x))) + " ";
         for (const auto& ch : box.children) walk(*ch);
     };
     walk(*b.layout_root());
@@ -4447,7 +4471,7 @@ void test_placeholder_and_scrollbars() {
             std::snprintf(c, sizeof c, "%02x%02x%02x%02x ", run.color.r, run.color.g, run.color.b, run.color.a);
             if (!box.node->attr("class").empty()) colors += c;
         }
-        if (box.node && box.node->tag == "div") bars += box.style.scrollbar_width == ScrollbarWidth::None || box.style.scrollbar_hidden ? "- " : "bar ";
+        if (box.node && box.node->tag == "div") bars += box.style->scrollbar_width == ScrollbarWidth::None || box.style->scrollbar_hidden ? "- " : "bar ";
         for (const auto& ch : box.children) walk(*ch);
     };
     walk(*b.layout_root());
@@ -4975,7 +4999,7 @@ void test_extent_of_other_fonts() {
         if (!box.inline_runs.empty()) {
             h.push_back(box.border_box.h);
             first.push_back(box.inline_runs[0].rect);
-            if (!st) st = &box.style;
+            if (!st) st = &*box.style;
         }
         for (const auto& ch : box.children) walk(*ch);
     };
@@ -5037,7 +5061,7 @@ void test_generated_layout() {
     std::string red;
     const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
         const Rect& at = box.border_box;
-        if (box.style.position == Position::Absolute && box.style.background == Color::rgb(255, 0, 0))
+        if (box.style->position == Position::Absolute && box.style->background == Color::rgb(255, 0, 0))
             for (const float v : {at.x, at.w, at.h}) red += std::to_string(std::lround(v)) + " ";
         for (const auto& ch : box.children) walk(*ch);
     };
@@ -9619,6 +9643,7 @@ void test_ancestor_filter() {
 
 void run_css_tests() {
     test_math_functions();
+    test_shared_styles();
     test_all_keyword();
     test_space_after_nothing();
     test_class_filter();

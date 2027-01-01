@@ -100,7 +100,7 @@ void paint_slider(const LayoutBox& box, const Node& n, Color accent, std::vector
         const float middle = cb.x + cb.w * 0.5f;
         const auto add = [&](const Rect& r) { if (r.x + r.w * 0.5f < middle) from = std::max(from, r.x + r.w); else to = std::min(to, r.x); };
         for (const InlineRun& run : box.inline_runs) add(run.rect);
-        for (const auto& ch : box.children) if (ch->style.position != Position::Absolute && ch->style.position != Position::Fixed) add(ch->border_box);
+        for (const auto& ch : box.children) if (ch->style->position != Position::Absolute && ch->style->position != Position::Fixed) add(ch->border_box);
         cb.x = from;
         cb.w = std::max(0.0f, to - from);
     }
@@ -199,7 +199,7 @@ FrameColors frame_colors(const Node& n, const ComputedStyle& st) {
 
 bool replaces_frame(const LayoutBox& box) {
     const Node* n = box.node;
-    return n && n->is_element() && !box.generated && !box.style.appearance_none && (input_of_type(*n, "checkbox") || input_of_type(*n, "radio") || input_of_type(*n, "range"));
+    return n && n->is_element() && !box.generated && !box.style->appearance_none && (input_of_type(*n, "checkbox") || input_of_type(*n, "radio") || input_of_type(*n, "range"));
 }
 
 Rect color_well(const Rect& c) { return {c.x + 2.0f, c.y + 4.0f, std::max(0.0f, c.w - 4.0f), std::max(0.0f, c.h - 8.0f)}; }

@@ -357,7 +357,7 @@ std::vector<Node*> Browser::update_animations(const std::vector<Node*>& roots, R
             const auto it = at.styles->find(n);
             if (it == at.styles->end() || it->second.display == Display::None) stop_animations(n);
             else if (is_animated(n, &it->second)) {
-                if (update_animations_of(n, it->second, keyframes, recolored, at)) again.push_back(n);
+                if (update_animations_of(n, at.styles->edit(n), keyframes, recolored, at)) again.push_back(n);
                 const auto e = _animations.find(n);
                 bool other = false;
                 for (size_t i = 0; e != _animations.end() && i < std::size(e->second.parts); ++i)
@@ -404,7 +404,7 @@ bool Browser::show_effects(const Node* n, const ComputedStyle& old, const Comput
     if (!box || box->inline_fragment || box->next_part || !same_transform(box->style, old)) return false;
     if (!same_transform(old, st)) {
         const Rect& r = box->border_box;
-        if (!box->style.has_any_transform() || !st.has_any_transform()) return false; // it contains fixed boxes, or not
+        if (!box->style->has_any_transform() || !st.has_any_transform()) return false; // it contains fixed boxes, or not
         const Mat4 to = st.transform_matrix(r.x, r.y, r.w, r.h);
         const bool slides = ComputedStyle::is_pure_translation(to);
         // Steps of 1/64 px, which floats add without an error that grows from frame to frame
@@ -415,7 +415,7 @@ bool Browser::show_effects(const Node* n, const ComputedStyle& old, const Comput
             moves.push_back({box, dx, dy});
         }
     }
-    copy_effects(box->style, st);
+    copy_effects(box->style.edit(), st);
     return true;
 }
 
@@ -505,7 +505,7 @@ bool Browser::tick_css_animations(float dt_sec) {
         if (!tick.at.styles) continue;
         const auto sit = tick.at.styles->find(n);
         if (sit == tick.at.styles->end()) continue;
-        ComputedStyle& st = sit->second;
+        ComputedStyle& st = tick.at.styles->edit(n);
         for (size_t i = 0; i < std::size(it->second.parts); ++i) {
             AnimatedPart* part = it->second.parts[i].get();
             const ComputedStyle* shown = part_style(st, i);
@@ -627,7 +627,7 @@ void Browser::update_transitions_of(const Node* n, const ComputedStyle& before, 
         for (const auto& t : running) cancel(t);
         return;
     }
-    ComputedStyle& st = sit->second;
+    ComputedStyle& st = at.styles->edit(n);
     const auto after = std::make_shared<const ComputedStyle>(st);
     std::shared_ptr<const ComputedStyle> from;
     static const TransitionStyle none;
@@ -708,7 +708,7 @@ bool Browser::tick_css_transitions() {
             it = _transitions.erase(it);
             continue;
         }
-        ComputedStyle& st = sit->second;
+        ComputedStyle& st = tick.at.styles->edit(n);
         FieldSet fields;
         for (const auto& entry : it->second) fields |= FieldSet::of(entry.first);
         const bool svg_part = is_svg_part(n, *tick.at.styles);
@@ -843,8 +843,9 @@ void Browser::steer_style_animation(uint64_t number, const JsEngine::AnimationCl
             const StyleScope at = style_scope(n->owner_doc);
             const auto st = at.styles ? at.styles->find(n) : StyleMap::iterator{};
             if (at.styles && st != at.styles->end()) {
-                if (clock.canceled()) mix_fields(st->second, *t.to, *t.to, FieldSet::of(field), 1.0f, root_font_size(at), at.env);
-                else show_transitions(st->second, it->second, root_font_size(at), at.env);
+                ComputedStyle& own = at.styles->edit(n);
+                if (clock.canceled()) mix_fields(own, *t.to, *t.to, FieldSet::of(field), 1.0f, root_font_size(at), at.env);
+                else show_transitions(own, it->second, root_font_size(at), at.env);
                 n->owner_doc->dirty_layout = n->owner_doc->dirty_paint = true;
             }
             if (clock.canceled()) {

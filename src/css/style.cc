@@ -6786,26 +6786,27 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     if (st.container_type != ContainerType::Normal) node->owner_doc->has_containers = true;
     if (st.content_visibility == ContentVisibility::Auto) node->owner_doc->has_auto_content = true;
     if (st.scroll && (st.scroll->snap_x || st.scroll->snap_y)) node->owner_doc->has_snap = true;
-    const auto [it, fresh] = out.emplace(node, ComputedStyle{});
-    if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &it->second, &st);
+    const auto at = out.find(node);
+    const bool fresh = at == out.end();
+    const StyleRef old_style = fresh ? StyleRef() : at.ref();
+    if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &*old_style, &st);
     if (rule_index.has_counters && !counters_touched) {
         auto uses = [](const ComputedStyle& s) {
             auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty() && c->counter_set.empty()); };
             return own(&s) || own(s.before_style.get()) || own(s.after_style.get());
         };
-        counters_touched = uses(st) || uses(it->second);
+        counters_touched = uses(st) || uses(old_style);
     }
-    if (!fresh && st.display == Display::None && it->second.display != Display::None) {
+    if (!fresh && st.display == Display::None && old_style->display != Display::None) {
         // Nothing below has a style any more
         walk_nodes(node, true, [&](const Node* n) {
             const auto old = n != node ? out.find(n) : out.end();
             if (old == out.end()) return;
             if (before_replace && *before_replace) (*before_replace)(n, &old->second, nullptr);
-            out.erase(old);
+            out.erase(n);
         });
     }
-    it->second = std::move(st);
-    const ComputedStyle* self_st = &it->second;
+    const ComputedStyle* self_st = &out.set(node, std::move(st));
     node->not_shown = self_st->display == Display::None;
     if (self_st->display == Display::None && !hidden_too) { // nothing below gets a style
         style_sprites(node, root_font, rules);
@@ -7546,6 +7547,11 @@ std::vector<const Stylesheet*> shadow_tree_sheets(const Document& doc, const Nod
     if (!doc.shadow_sheet_store) shadow_sheet_store(doc, env);
     collect_shadow_styles(host, *doc.shadow_sheet_store, env, out, nullptr);
     return out;
+}
+
+const std::shared_ptr<ComputedStyle>& StyleRef::initial() {
+    static const auto st = std::make_shared<ComputedStyle>();
+    return st;
 }
 
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,

@@ -2505,8 +2505,8 @@ void test_cssom_grid_typography_clip_and_sticky() {
         b.update();
         const LayoutBox* ba = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("a")) : nullptr;
         const LayoutBox* bb = b.layout_root() ? b.layout_root()->find_box(b.document()->get_element_by_id("b")) : nullptr;
-        CHECK(ba && ba->style.background.g == 255 && ba->style.background.r == 0);
-        CHECK(bb && bb->style.background.b == 255 && bb->style.background.r == 0);
+        CHECK(ba && ba->style->background.g == 255 && ba->style->background.r == 0);
+        CHECK(bb && bb->style->background.b == 255 && bb->style->background.r == 0);
         CHECK(b.document()->get_element_by_id("a")->attr("data-hits") == "1");
     }
     // ECMA-262 §23.1.3.30 generic Array.prototype.splice on Proxy-wrapped arrays & array-likes,
@@ -3309,12 +3309,12 @@ void test_wave13_legacy_and_layout_standards() {
         CHECK(li1 && li2 && li3 && std::fabs(li1->border_box.y - li2->border_box.y) < 1.0f &&
               li3->border_box.x >= li2->border_box.x + 79.0f);
         CHECK(fp && !fp->inline_runs.empty() && fp->inline_runs[0].rect.x >= 59.0f);
-        CHECK(op && op->children.size() == 1 && op->children[0]->inline_runs.size() == 1 && op->children[0]->style.opacity == 0.5f);
-        CHECK(ctr && ctr->style.text_align == brwsr::TextAlign::Center);
-        CHECK(fnt == nullptr || fnt->style.color.r == 255); // inline <font> is merged into inline_runs
+        CHECK(op && op->children.size() == 1 && op->children[0]->inline_runs.size() == 1 && op->children[0]->style->opacity == 0.5f);
+        CHECK(ctr && ctr->style->text_align == brwsr::TextAlign::Center);
+        CHECK(fnt == nullptr || fnt->style->color.r == 255); // inline <font> is merged into inline_runs
         CHECK(ctr && !ctr->inline_runs.empty() && ctr->inline_runs[0].color.r == 255 && ctr->inline_runs[0].font_size == 24.0f);
         CHECK(td1 && td2 && td1->border_box.w >= 139.0f && td2->border_box.w >= 800.0f);
-        CHECK(td2 && td2->style.text_align == brwsr::TextAlign::Right);
+        CHECK(td2 && td2->style->text_align == brwsr::TextAlign::Right);
     }
 }
 
@@ -3396,7 +3396,7 @@ void test_deferred_nav_cookies_and_vstack() {
         const brwsr::LayoutBox* hbox = b.layout_root() ? b.layout_root()->find_box(h1) : nullptr;
         CHECK(hbox != nullptr);
         if (hbox) {
-            CHECK(hbox->style.color.r >= 225 && hbox->style.color.g >= 225 && hbox->style.color.b >= 230);
+            CHECK(hbox->style->color.r >= 225 && hbox->style->color.g >= 225 && hbox->style->color.b >= 230);
         }
     }
 
@@ -4438,7 +4438,7 @@ void test_agent5_browser_ux_transitions() {
         const brwsr::LayoutBox* cbox = b.layout_root() ? b.layout_root()->find_box(card) : nullptr;
         CHECK(cbox != nullptr);
         CHECK(b.active_transition_count() == 0);
-        CHECK(std::fabs(cbox->style.opacity - 1.0f) < 0.02f && cbox->style.background.r == 255);
+        CHECK(std::fabs(cbox->style->opacity - 1.0f) < 0.02f && cbox->style->background.r == 255);
 
         // Hover over #card -> triggers style recalc & starts transition (stays at start value on t=0)
         brwsr::InputEvent mv{}; mv.type = brwsr::EventType::MouseMove; mv.x = 40; mv.y = 30;
@@ -4446,20 +4446,20 @@ void test_agent5_browser_ux_transitions() {
         b.update();
         CHECK(b.active_transition_count() == 1);
         cbox = b.layout_root()->find_box(card);
-        CHECK(cbox && std::fabs(cbox->style.opacity - 1.0f) < 0.02f);
+        CHECK(cbox && std::fabs(cbox->style->opacity - 1.0f) < 0.02f);
 
         // Mid-transition (~0.2s = 50% of 0.4s): smooth intermediate opacity & blended background!
         for (int i = 0; i < 4; ++i) b.tick_frame(false, 0.05f);
         CHECK(b.active_transition_count() == 1);
         cbox = b.layout_root()->find_box(card);
-        CHECK(cbox && cbox->style.opacity > 0.35f && cbox->style.opacity < 0.85f);
-        CHECK(cbox && cbox->style.background.r > 40 && cbox->style.background.b > 40);
+        CHECK(cbox && cbox->style->opacity > 0.35f && cbox->style->opacity < 0.85f);
+        CHECK(cbox && cbox->style->background.r > 40 && cbox->style->background.b > 40);
 
         // Complete transition (another 0.25s) -> reaches target style cleanly
         for (int i = 0; i < 6; ++i) b.tick_frame(false, 0.05f);
         CHECK(b.active_transition_count() == 0);
         cbox = b.layout_root()->find_box(card);
-        CHECK(cbox && std::fabs(cbox->style.opacity - 0.2f) < 0.02f && cbox->style.background.b == 255);
+        CHECK(cbox && std::fabs(cbox->style->opacity - 0.2f) < 0.02f && cbox->style->background.b == 255);
     }
 
     // 9. AsyncBrowserHost propagates right-click, middle-click, Ctrl+T, Ctrl+F, F12 cleanly
@@ -7116,7 +7116,7 @@ void test_class4_gfx_css_layout_regressions() {
             if (lb) {
                 CHECK(lb->border_box.w > 10.0f && lb->border_box.h > 10.0f);
                 CHECK(lb->border_box.x >= 7.5f && lb->border_box.y >= 7.5f);
-                CHECK(lb->style.color.r == 220 && lb->style.color.g == 38 && lb->style.color.b == 38);
+                CHECK(lb->style->color.r == 220 && lb->style->color.g == 38 && lb->style->color.b == 38);
             }
         }
     }

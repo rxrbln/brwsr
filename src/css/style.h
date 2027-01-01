@@ -984,7 +984,75 @@ std::string font_synthesis_text(uint8_t off);
 
 inline constexpr Color kPlaceholderColor = Color::rgb(117, 117, 117);
 
-using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
+// A style that the style map and boxes share. It stays as it is while there are others: who changes it gets an own copy.
+// Styles belong to one thread
+class StyleRef {
+public:
+    StyleRef() : _p(initial()) {}
+    explicit StyleRef(ComputedStyle st) : _p(std::make_shared<ComputedStyle>(std::move(st))) {}
+    StyleRef& operator=(const ComputedStyle& st) { _p = std::make_shared<ComputedStyle>(st); return *this; }
+    const ComputedStyle& operator*() const { return *_p; }
+    const ComputedStyle* operator->() const { return _p.get(); }
+    operator const ComputedStyle&() const { return *_p; }
+    bool same(const StyleRef& o) const { return _p == o._p; }
+    ComputedStyle& edit() {
+        if (_p.use_count() != 1) _p = std::make_shared<ComputedStyle>(*_p);
+        return *_p;
+    }
+
+private:
+    static const std::shared_ptr<ComputedStyle>& initial();
+    std::shared_ptr<ComputedStyle> _p;
+};
+
+// The styles of elements. Iterators only read, edit() is for changes
+class StyleMap {
+    using Map = std::unordered_map<const Node*, StyleRef>;
+
+public:
+    struct Item {
+        const Node* first;
+        const ComputedStyle& second;
+        const Item* operator->() const { return this; }
+    };
+    class iterator {
+    public:
+        iterator() = default;
+        explicit iterator(Map::const_iterator at) : _at(at) {}
+        Item operator*() const { return {_at->first, *_at->second}; }
+        Item operator->() const { return **this; }
+        const StyleRef& ref() const { return _at->second; }
+        iterator& operator++() { ++_at; return *this; }
+        bool operator==(const iterator& o) const { return _at == o._at; }
+        bool operator!=(const iterator& o) const { return !(_at == o._at); }
+
+    private:
+        Map::const_iterator _at;
+    };
+    using const_iterator = iterator;
+
+    iterator begin() const { return iterator(_map.begin()); }
+    iterator end() const { return iterator(_map.end()); }
+    iterator find(const Node* n) const { return iterator(_map.find(n)); }
+    const ComputedStyle& operator[](const Node* n) const { // the initial one if there is none
+        static const StyleRef none;
+        const auto it = _map.find(n);
+        return it == _map.end() ? *none : *it->second;
+    }
+    const ComputedStyle& at(const Node* n) const { return (*this)[n]; }
+    size_t count(const Node* n) const { return _map.count(n); }
+    size_t size() const { return _map.size(); }
+    bool empty() const { return _map.empty(); }
+    void reserve(size_t n) { _map.reserve(n); }
+    void clear() { _map.clear(); }
+    size_t erase(const Node* n) { return _map.erase(n); }
+    const ComputedStyle& set(const Node* n, ComputedStyle st) { return *(_map[n] = StyleRef(std::move(st))); }
+    ComputedStyle& edit(const Node* n) { return _map[n].edit(); }
+    void take(StyleMap from) { for (auto& [n, st] : from._map) _map[n] = std::move(st); }
+
+private:
+    Map _map;
+};
 
 // Lines of the text of `node`; `own` instead of the style of the node, for generated content in it
 TextLines text_lines(const StyleMap& styles, const Node* node, const ComputedStyle* own = nullptr);

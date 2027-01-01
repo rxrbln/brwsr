@@ -65,7 +65,7 @@ bool is_flex_or_grid(Display d) {
     return d == Display::Flex || d == Display::InlineFlex || d == Display::Grid || d == Display::InlineGrid;
 }
 
-bool is_out_of_flow(const LayoutBox& b) { return b.style.position == Position::Absolute || b.style.position == Position::Fixed; }
+bool is_out_of_flow(const LayoutBox& b) { return b.style->position == Position::Absolute || b.style->position == Position::Fixed; }
 
 // Goes to one column as a whole
 bool is_monolithic(const LayoutBox& b) {
@@ -96,8 +96,8 @@ struct Item {
 };
 
 bool in_flow(const LayoutBox& parent, const LayoutBox& ch) {
-    if (is_out_of_flow(ch) || ch.style.float_mode != FloatMode::None || (ch.inline_fragment && !ch.block_part)) return false;
-    return is_flex_or_grid(parent.style.display) || !is_inline_level(ch.style.display) || ch.block_part;
+    if (is_out_of_flow(ch) || ch.style->float_mode != FloatMode::None || (ch.inline_fragment && !ch.block_part)) return false;
+    return is_flex_or_grid(parent.style->display) || !is_inline_level(ch.style->display) || ch.block_part;
 }
 
 std::vector<Item> items_of(const LayoutBox& b) {
@@ -261,7 +261,7 @@ private:
     void collect(const LayoutBox& b, Cost least, bool outer) {
         if (stack_low()) return;
         std::vector<const LayoutBox*> floats;
-        for (const auto& ch : b.children) if (ch->style.float_mode != FloatMode::None && !is_out_of_flow(*ch)) floats.push_back(ch.get());
+        for (const auto& ch : b.children) if (ch->style->float_mode != FloatMode::None && !is_out_of_flow(*ch)) floats.push_back(ch.get());
         size_t next_float = 0;
         const auto add_floats = [&](float above) {
             for (; next_float < floats.size() && flow_top(*floats[next_float]) < above; ++next_float) {
@@ -297,7 +297,7 @@ private:
             }
             if (it.block) {
                 lines = left = 0;
-                if (!it.whole && !is_monolithic(*it.block)) collect(*it.block, it.block->style.break_inside_avoid ? Cost::Avoided : least, false);
+                if (!it.whole && !is_monolithic(*it.block)) collect(*it.block, it.block->style->break_inside_avoid ? Cost::Avoided : least, false);
                 _last = it.bottom;
                 if (outer) rows.back().bottom = std::max(rows.back().bottom, it.bottom);
                 continue;
@@ -309,7 +309,7 @@ private:
             --left;
         }
         add_floats(kInf);
-        const bool high = !outer && (!b.style.height.is_auto() || !b.style.min_height.is_auto());
+        const bool high = !outer && (!b.style->height.is_auto() || !b.style->min_height.is_auto());
         if (high && content_bottom > items.back().bottom + 0.5f) rows.back().breaks.push_back({items.back().bottom, items.back().bottom, content_bottom, least, false});
     }
 
@@ -378,7 +378,7 @@ private:
         size_t first = column_of(on_line ? flow_top(*b) + b->border_box.h * 0.5f : flow_top(*b));
         if (b->spans_columns) first = next_across();
         else if (_to.parts[first].across && first > 0) --first; // it begins above that element
-        size_t last = is_monolithic(*b) || is_out_of_flow(*b) || is_inline_level(b->style.display) || stack_low() ? first : std::max(first, column_of_end(flow_bottom(*b)));
+        size_t last = is_monolithic(*b) || is_out_of_flow(*b) || is_inline_level(b->style->display) || stack_low() ? first : std::max(first, column_of_end(flow_bottom(*b)));
         if (_to.parts[last].across && !b->spans_columns) ++last;
         if (first == last) {
             move_tree(*b, _to.parts[first].dx, _to.parts[first].dy);
@@ -421,7 +421,7 @@ private:
     void move_strays(LayoutBox& b, const ColumnPart& with, bool contains) const {
         if (contains || stack_low()) return;
         for (const auto& ch : b.children) {
-            if (ch->style.position == Position::Absolute) {
+            if (ch->style->position == Position::Absolute) {
                 const ColumnPart& own = _to.at(ch->border_box.y - with.dy);
                 move_tree(*ch, own.dx - with.dx, own.dy - with.dy);
             } else {
@@ -445,20 +445,20 @@ private:
     }
 
     static Rect inner(const LayoutBox& b, float dx) {
-        const float y = b.border_box.y + b.style.border_top + b.pad_t;
-        return {b.content_box.x + dx, y, b.content_box.w, std::max(0.0f, b.border_box.y + b.border_box.h - b.style.border_bottom - b.pad_b - y)};
+        const float y = b.border_box.y + b.style->border_top + b.pad_t;
+        return {b.content_box.x + dx, y, b.content_box.w, std::max(0.0f, b.border_box.y + b.border_box.h - b.style->border_bottom - b.pad_b - y)};
     }
 
     // CSS Fragmentation 3 6.2, box-decoration-break: slice
     static void cut_edges(LayoutBox& b, bool top, bool bottom) {
-        if (b.style.corners) {
-            CornerStyle c = b.style.corners.get();
+        if (b.style->corners) {
+            CornerStyle c = b.style->corners.get();
             for (size_t i : {size_t{0}, size_t{1}}) if (top) c.x[i] = c.y[i] = Length::px(0.0f);
             for (size_t i : {size_t{2}, size_t{3}}) if (bottom) c.x[i] = c.y[i] = Length::px(0.0f);
-            b.style.corners.set(c);
+            b.style.edit().corners.set(c);
         }
-        if (top) b.pad_t = b.mar_t = b.style.border_top = 0.0f;
-        if (bottom) b.pad_b = b.mar_b = b.style.border_bottom = 0.0f;
+        if (top) b.pad_t = b.mar_t = b.style.edit().border_top = 0.0f;
+        if (bottom) b.pad_b = b.mar_b = b.style.edit().border_bottom = 0.0f;
     }
 
     std::unique_ptr<LayoutBox> part_of(const LayoutBox& b, size_t column, bool last) const {

@@ -32,14 +32,14 @@ namespace brwsr {
 namespace {
 
 bool is_flex_or_grid_container(const LayoutBox& box) {
-    Display d = box.style.display;
+    Display d = box.style->display;
     return d == Display::Flex || d == Display::InlineFlex ||
            d == Display::Grid || d == Display::InlineGrid;
 }
 
 bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool parent_flex_or_grid = false) {
     if (is_root) return true;
-    const auto& st = box.style;
+    const auto& st = *box.style;
     if (st.position == Position::Fixed || st.position == Position::Sticky) return true;
     // CSS 2.1 §9.9 + CSS Flexbox L1 §5.4 + CSS Grid L1 §5.4:
     // Positioned boxes OR flex/grid items with non-auto z-index establish stacking contexts.
@@ -60,7 +60,7 @@ struct ClipEntry {
 };
 
 bool box_clip_rect(const LayoutBox& box, Rect& out_pb, CornerRadii& out_radii) {
-    const auto& st = box.style;
+    const auto& st = *box.style;
     const auto of_type = [&](const char* type) { return ascii_ieq(box.node->attr("type"), type); };
     const bool is_form_clip = box.node && box.node->is_element() &&
                               (box.node->tag == "textarea" || box.node->tag == "select" ||
@@ -116,7 +116,7 @@ void accumulate_subtree_bounds(const LayoutBox& box, bool stop_at_positioned,
     }
     const bool pfg = is_flex_or_grid_container(box);
     for (const auto& ch : box.children) {
-        const auto& cst = ch->style;
+        const auto& cst = *ch->style;
         if (cst.visually_hidden || cst.opacity <= 0.0f) continue;
         if (stop_at_positioned && (cst.position != Position::Static || establishes_stacking_context(*ch, false, pfg)))
             continue;
@@ -148,8 +148,8 @@ void sort_children_for_paint(const LayoutBox& parent, std::vector<const LayoutBo
     const bool pfg = is_flex_or_grid_container(parent);
     if (pfg) {
         std::stable_sort(ordered.begin(), ordered.end(), [](const LayoutBox* a, const LayoutBox* b) {
-            int oa = (a->style.position == Position::Absolute || a->style.position == Position::Fixed) ? 0 : a->style.order;
-            int ob = (b->style.position == Position::Absolute || b->style.position == Position::Fixed) ? 0 : b->style.order;
+            int oa = (a->style->position == Position::Absolute || a->style->position == Position::Fixed) ? 0 : a->style->order;
+            int ob = (b->style->position == Position::Absolute || b->style->position == Position::Fixed) ? 0 : b->style->order;
             if (oa != ob) return oa < ob;
             return a->dom_order < b->dom_order;
         });
@@ -270,7 +270,7 @@ std::shared_ptr<GpuGradientParams> build_gpu_gradient_params(const CssGradient& 
 }
 
 bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
-    const auto& st = box.style;
+    const auto& st = *box.style;
     const auto& cp = st.clip_path;
     if (cp.kind == ClipPath::Kind::None) return false;
     const Rect bb = box.border_box;
@@ -365,7 +365,7 @@ void paint_resize_grip(const LayoutBox& box, std::vector<DrawCmd>& out, float op
     const Rect grip = box.resize_grip(x, y);
     if (grip.empty() || op <= 0.001f) return;
     const Rect b = box.border_box;
-    DisplayList::push_clip_into(out, b, box.style.resolve_border_radii(b.w, b.h));
+    DisplayList::push_clip_into(out, b, box.style->resolve_border_radii(b.w, b.h));
     const float right = grip.x + grip.w - 2.0f, bottom = grip.y + grip.h - 2.0f;
     for (const int length : {8, 4}) {
         for (int i = 0; i < length; ++i) {
@@ -378,7 +378,7 @@ void paint_resize_grip(const LayoutBox& box, std::vector<DrawCmd>& out, float op
 }
 
 void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
-    const auto& st = box.style;
+    const auto& st = *box.style;
     if (st.resize != ComputedStyle::Resize::None) paint_resize_grip(box, out, op);
     if (!st.visible || op <= 0.001f || st.scrollbar_width == ScrollbarWidth::None || st.scrollbar_hidden) return;
     if (!box.node || !box.node->is_element()) return;
@@ -455,7 +455,7 @@ std::shared_ptr<Image> gradient_tile(const DrawCmd& cmd, int w, int h) {
 
 // The edge of a box that a layer is clipped to or positioned in.
 Rect fill_box_rect(const LayoutBox& box, FillBox which) {
-    const auto& st = box.style;
+    const auto& st = *box.style;
     Rect r = box.border_box;
     if (which == FillBox::Content) return box.content_box;
     if (which == FillBox::Padding)
@@ -472,8 +472,8 @@ struct FillArea {
     Rect scrolled; // all that scrolls in it, for background-attachment: local
 
     explicit FillArea(const LayoutBox& box)
-        : border(box.border_box), padding(fill_box_rect(box, FillBox::Padding)), content(box.content_box), font_size(box.style.font_size),
-          radii(box.style.resolve_border_radii(border.w, border.h)), sliced(box.slice ? &box : nullptr) {
+        : border(box.border_box), padding(fill_box_rect(box, FillBox::Padding)), content(box.content_box), font_size(box.style->font_size),
+          radii(box.style->resolve_border_radii(border.w, border.h)), sliced(box.slice ? &box : nullptr) {
         const Rect range = box.scroll_range();
         if (range.w > 0.0f || range.h > 0.0f) scrolled = {padding.x + range.x - box.scroll_left, padding.y + range.y - box.scroll_top, padding.w + range.w, padding.h + range.h};
     }
@@ -619,7 +619,7 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const Fill
 
 // Paints the mask of a box as a layer that keeps only the part of its group where the mask is.
 void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
-    const FillStyle& m = *box.style.mask;
+    const FillStyle& m = *box.style->mask;
     const FillArea area(box);
     auto open = [&](LayerComposite how, bool luminance) {
         auto lp = std::make_shared<LayerParams>();
@@ -730,7 +730,7 @@ void paint_text_shape(const LayoutBox& box, std::vector<DrawCmd>& out) {
         out.push_back(text_cmd(run));
         out.back().color = Color::rgb(0, 0, 0);
     }
-    for (const auto& ch : box.children) if (ch->style.visible) paint_text_shape(*ch, out);
+    for (const auto& ch : box.children) if (ch->style->visible) paint_text_shape(*ch, out);
 }
 
 // What `fill` paints, but only where `shape` does
@@ -832,7 +832,7 @@ void add_border_layers(const DrawCmd& all, const std::array<BorderStyle, 4>& sty
 
 // Paints the border-image in place of the styles of the border; false without a picture (CSS Backgrounds 3, 6)
 bool paint_border_image(const LayoutBox& box, const Rect& bb, float op, std::vector<DrawCmd>& out) {
-    const ComputedStyle& st = box.style;
+    const ComputedStyle& st = *box.style;
     if (!st.border_image) return false;
     const BorderImage& b = *st.border_image.p;
     const bool gradient = b.source.url.empty();
@@ -930,7 +930,7 @@ bool paint_border_image(const LayoutBox& box, const Rect& bb, float op, std::vec
 }
 
 void add_borders(const LayoutBox& box, const Rect& bb, const CornerRadii& radii, float op, bool lines, std::vector<DrawCmd>& out) {
-    const ComputedStyle& st = box.style;
+    const ComputedStyle& st = *box.style;
     DrawCmd cmd;
     cmd.op = DrawOp::BorderRect;
     cmd.rect = bb;
@@ -954,7 +954,7 @@ void add_borders(const LayoutBox& box, const Rect& bb, const CornerRadii& radii,
 }
 
 void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip, PlanePart part = PlanePart::Whole) {
-    const auto& st = box.style;
+    const auto& st = *box.style;
     if (op <= 0.001f) return;
     Rect bb = box.border_box;
     bb.y += box.frame_top;
@@ -1212,7 +1212,7 @@ LayerPtr layer_params_for(const ComputedStyle& st) {
 
 // Opens the layer of a box. A mask comes after the filters, which then get a layer of their own.
 void open_layer(std::vector<DrawCmd>& out, const LayoutBox& box, const LayerPtr& layer) {
-    if (!box.style.mask || layer->filters.empty()) { out.push_back(DisplayList::push_layer_cmd(layer)); return; }
+    if (!box.style->mask || layer->filters.empty()) { out.push_back(DisplayList::push_layer_cmd(layer)); return; }
     auto outer = std::make_shared<LayerParams>(*layer), inner = std::make_shared<LayerParams>();
     std::swap(outer->filters, inner->filters);
     out.push_back(DisplayList::push_layer_cmd(std::move(outer)));
@@ -1223,8 +1223,8 @@ void close_layer(std::vector<DrawCmd>& out, size_t start);
 
 // Masks what the box has painted since open_layer() and closes its layer.
 void close_box_layer(std::vector<DrawCmd>& out, size_t start, const LayoutBox& box) {
-    if (!box.style.mask) { close_layer(out, start); return; }
-    const size_t head = box.style.filters && !box.style.filters->empty() ? 2 : 1;
+    if (!box.style->mask) { close_layer(out, start); return; }
+    const size_t head = box.style->filters && !box.style->filters->empty() ? 2 : 1;
     if (out.size() == start + head) { out.resize(start); return; }
     if (head == 2) DisplayList::pop_layer_into(out);
     paint_mask(box, out);
@@ -1302,7 +1302,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity,
     if (stack_low()) return;
     const bool pfg = is_flex_or_grid_container(parent);
     for_each_paint_child(parent, [&](const LayoutBox* ch) {
-        const auto& cst = ch->style;
+        const auto& cst = *ch->style;
         if (cst.visually_hidden || ch->top_layer) return;
         const float op = inherited_opacity * cst.opacity;
         if (op <= 0.0f) return;
@@ -1357,7 +1357,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity,
 
 // CSS UI 4 3: a frame around the border box that takes no room
 void paint_outline(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
-    const auto& st = box.style;
+    const auto& st = *box.style;
     if (!st.visible || st.outline_style == BorderStyle::None || st.outline_width <= 0.0f || st.outline_color.transparent() || box.border_box.empty()) return;
     const float grow = st.outline_width + st.outline_offset;
     const Rect& bb = box.border_box;
@@ -1377,7 +1377,7 @@ void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& o
     if (stack_low()) return;
     const bool pfg = is_flex_or_grid_container(parent);
     for_each_paint_child(parent, [&](const LayoutBox* ch) {
-        const auto& cst = ch->style;
+        const auto& cst = *ch->style;
         if (cst.visually_hidden) return;
         const float op = inherited_opacity * cst.opacity;
         if (op <= 0.0f) return;
@@ -1394,7 +1394,7 @@ void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& o
 void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, float inherited_opacity, Around around, bool is_root,
                            PaintScratch& scratch, size_t sc_depth, PlanePart part) {
     const bool as_plane = part != PlanePart::None;
-    const auto& st = box.style;
+    const auto& st = *box.style;
     if (st.visually_hidden || stack_low()) return;
     if (inherited_opacity * st.opacity <= 0.0f) return;
     const float op = inherited_opacity; // the context's own opacity applies to its layer
@@ -1484,7 +1484,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
     if (!layer && !is_root) {
         auto blends = [](const std::vector<ScLayer>& v) {
             return std::any_of(v.begin(), v.end(), [](const ScLayer& sc) {
-                return sc.is_sc && sc.box->style.mix_blend_mode != BlendMode::Normal;
+                return sc.is_sc && sc.box->style->mix_blend_mode != BlendMode::Normal;
             });
         };
         if (blends(neg_sc) || blends(zero_pos) || blends(pos_sc)) {
@@ -1497,7 +1497,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
         // CSS 2.1 §11.1.1 / CSS Transforms L1: overflow clips only apply to descendants whose
         // containing block chain passes through `box`. Do not clip `position: fixed` descendants
         // (unless `box` establishes a fixed-pos CB) or `position: absolute` descendants of a static box.
-        const Position sc_pos = sc.box->style.position;
+        const Position sc_pos = sc.box->style->position;
         const bool bypass_self_clip = clip && !is_fixed_cb &&
             (sc_pos == Position::Fixed || (sc_pos == Position::Absolute && st.position == Position::Static));
         if (bypass_self_clip) DisplayList::pop_clip_into(out);
@@ -1506,7 +1506,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
         if (sc.is_sc) {
             paint_stacking_context(*sc.box, out, sc.opacity, around, false, scratch, sc_depth + 1);
         } else {
-            const float iop = sc.opacity * sc.box->style.opacity;
+            const float iop = sc.opacity * sc.box->style->opacity;
             bool iclip = false;
             paint_box_self(*sc.box, out, iop, iclip);
             paint_normal_flow_children(*sc.box, out, iop);
@@ -1545,7 +1545,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
 void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& out, float inherited_opacity, Around around, bool is_root,
                             PaintScratch& scratch, size_t sc_depth, PlanePart part) {
     const bool whole = part == PlanePart::None && !around.fixed;
-    const bool fixed = whole && !around.holds_fixed && box.style.position == Position::Fixed;
+    const bool fixed = whole && !around.holds_fixed && box.style->position == Position::Fixed;
     const bool sticky = whole && !fixed && !around.sticky && box.is_sticky;
     if (fixed) out.push_back(push_move_cmd(true));
     else if (sticky) out.push_back(push_move_cmd(false, box.sticky));
@@ -1637,12 +1637,12 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     else
         for (const auto& ch : root->children)
             if (ch->node && ch->node->tag == "body") { if (has_background(ch->style)) canvas_background = ch.get(); break; }
-    Color clear = canvas_background ? canvas_background->style.background : Color::clear();
+    Color clear = canvas_background ? canvas_background->style->background : Color::clear();
     if (!transparent_canvas) {
         if (clear.transparent()) {
-            clear = canvas_color(root->style.dark);
+            clear = canvas_color(root->style->dark);
         } else if (clear.a < 255) {
-            const Color paper = canvas_color(root->style.dark);
+            const Color paper = canvas_color(root->style->dark);
             const uint32_t a = clear.a;
             const uint32_t inv = 255u - a;
             clear = Color::rgb(
@@ -1654,19 +1654,19 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     out.clear_color = clear;
     out.content_height = std::max(root->border_box.h, root->scroll_h);
 
-    if (canvas_background && canvas_background->style.bg.clips_to_text()) canvas_background = nullptr;
-    if (canvas_background && canvas_background->style.bg) {
+    if (canvas_background && canvas_background->style->bg.clips_to_text()) canvas_background = nullptr;
+    if (canvas_background && canvas_background->style->bg) {
         // Placed in the box of the root element, painted on all of the page and what is visible below it
         constexpr float kBelow = 8192.0f;
         const Rect all{0.0f, 0.0f, std::max(root->border_box.x + root->border_box.w, root->scroll_w), out.content_height + kBelow};
         FillArea area(*root);
-        area.font_size = canvas_background->style.font_size;
-        const bool group = blends_layers(canvas_background->style.bg);
+        area.font_size = canvas_background->style->font_size;
+        const bool group = blends_layers(canvas_background->style->bg);
         if (group) {
             open_layer(out.cmds, BlendMode::Normal);
             DisplayList::fill_rect_into(out.cmds, all, out.clear_color, {}, 1.0f);
         }
-        paint_fill_layers(out.cmds, area, canvas_background->style.bg, canvas_background->bg_images, 1.0f, &all);
+        paint_fill_layers(out.cmds, area, canvas_background->style->bg, canvas_background->bg_images, 1.0f, &all);
         if (group) DisplayList::pop_layer_into(out.cmds);
     }
 

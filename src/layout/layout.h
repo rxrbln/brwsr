@@ -72,7 +72,7 @@ struct BoxSlice {
 
 struct LayoutBox {
     const Node*   node = nullptr;
-    ComputedStyle style;
+    StyleRef style;
     uint32_t      dom_order = 0;
     bool          generated = false; // of a pseudo-element of `node`
 
