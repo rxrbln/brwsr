@@ -882,25 +882,44 @@ Node* Node::prev_element_sibling() const {
 }
 
 namespace {
-void collect_select_options(const Node* sel, std::vector<Node*>& out) {
-    walk_nodes(const_cast<Node*>(sel), false, [&](Node* n) {
-        if (n == sel) return true;
-        if (n->is_element() && n->tag == "option") out.push_back(n);
-        return n->is_element() && n->tag == "optgroup";
-    });
+bool is_tag(const Node& n, std::string_view tag) { return n.is_element() && n.tag == tag; }
+
+bool in_group(const Node& n) {
+    for (const Node* p = n.parent; p && p->is_element() && p->tag != "select"; p = p->parent)
+        if (p->tag == "optgroup") return true;
+    return false;
+}
+
+// Whether options inside of this element, which is in a select, can belong to that select
+bool holds_options(const Node& n) {
+    if (!n.is_element() || n.tag == "option" || n.tag == "select" || n.tag == "datalist" || n.tag == "hr") return false;
+    return n.tag != "optgroup" || !in_group(n);
+}
+
+// HTML 4.10.10 "option element nearest ancestor select"
+Node* select_of(const Node& option) {
+    for (Node* p = option.parent; p && p->is_element(); p = p->parent) {
+        if (p->tag == "select") return p;
+        if (!holds_options(*p)) return nullptr;
+    }
+    return nullptr;
 }
 } // namespace
+
+std::vector<Node*> Node::select_options() const {
+    std::vector<Node*> out;
+    walk_nodes(const_cast<Node*>(this), false, [&](Node* n) {
+        if (n == this) return true;
+        if (is_tag(*n, "option")) out.push_back(n);
+        return holds_options(*n);
+    });
+    return out;
+}
 
 // Selectedness of the options of a <select> (HTML 4.10.7 and 4.10.10)
 namespace {
 bool own_selectedness(const Node& option) {
     return option._form_state && option._form_state->checked_dirty ? option._form_state->checked : option.has_attr_lower("selected");
-}
-
-Node* select_of(const Node& option) {
-    Node* p = option.parent;
-    if (p && p->tag == "optgroup") p = p->parent;
-    return p && p->tag == "select" ? p : nullptr;
 }
 
 void store_selectedness(Node& option, bool on) {
@@ -912,28 +931,19 @@ void store_selectedness(Node& option, bool on) {
     if (auto* deps = style_deps(&option)) deps->state_changed(option, StyleState::Checked);
 }
 
-// The next option in the list of the select, or the one before
-const Node* option_beside(const Node* option, bool after) {
-    const auto beside = [&](const Node* n) { return after ? n->next_sibling : n->prev_sibling; };
-    const auto is = [](const Node* n, std::string_view tag) { return n->is_element() && n->tag == tag; };
-    const Node* group = option->parent->tag == "optgroup" ? option->parent : nullptr;
-    for (const Node* n = beside(option);;) {
-        if (!n && !group) return nullptr;
-        if (!n) {
-            n = beside(std::exchange(group, nullptr));
-        } else if (is(n, "option")) {
-            return n;
-        } else if (!group && is(n, "optgroup") && !n->children.empty()) {
-            group = n;
-            n = (after ? n->children.front() : n->children.back()).get();
-        } else {
-            n = beside(n);
-        }
+// The next option of the select, or the one before
+const Node* option_beside(const Node* option, const Node* select, bool after) {
+    const auto beside = [&](const Node* n) -> const Node* { return after ? n->next_sibling : n->prev_sibling; };
+    for (const Node* n = option;;) {
+        while (!beside(n))
+            if ((n = n->parent) == select) return nullptr;
+        for (n = beside(n); holds_options(*n) && !n->children.empty();) n = (after ? n->children.front() : n->children.back()).get();
+        if (is_tag(*n, "option")) return n;
     }
 }
 
 bool can_be_default(const Node& option) {
-    return !option.has_attr_lower("disabled") && !(option.parent->tag == "optgroup" && option.parent->has_attr_lower("disabled"));
+    return !option.has_attr_lower("disabled") && !(option.parent && is_tag(*option.parent, "optgroup") && option.parent->has_attr_lower("disabled"));
 }
 
 size_t options_key(const std::vector<Node*>& opts) {
@@ -949,15 +959,13 @@ static void selected_attr_changed(Node& option, bool on) {
     option._form_state.reset();
     Node* sel = on ? select_of(option) : nullptr;
     if (!sel || sel->has_attr_lower("multiple")) return;
-    std::vector<Node*> opts;
-    collect_select_options(sel, opts);
+    const std::vector<Node*> opts = sel->select_options();
     for (Node* o : opts) if (o != &option && own_selectedness(*o)) store_selectedness(*o, false);
 }
 
 Node* Node::selected_option() const {
     if (!is_element() || tag != "select") return nullptr;
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     if (has_attr_lower("multiple")) {
         for (Node* o : opts) if (own_selectedness(*o)) return o;
         return nullptr;
@@ -974,8 +982,7 @@ Node* Node::selected_option() const {
 int Node::selected_option_index() const {
     const Node* selected = selected_option();
     if (!selected) return -1;
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     return static_cast<int>(std::find(opts.begin(), opts.end(), selected) - opts.begin());
 }
 
@@ -986,7 +993,7 @@ bool Node::option_selected() const {
     if (!sel || sel->has_attr_lower("multiple")) return own;
     // Most options are decided by those beside them: asking all of them stays linear
     if (!own && !can_be_default(*this)) return false;
-    for (const Node* o = option_beside(this, own); o; o = option_beside(o, own)) {
+    for (const Node* o = option_beside(this, sel, own); o; o = option_beside(o, sel, own)) {
         if (own && own_selectedness(*o)) return false;
         if (!own && (own_selectedness(*o) || can_be_default(*o))) return false;
     }
@@ -1002,15 +1009,13 @@ void Node::set_option_selected(bool on) {
     if (auto* deps = style_deps(sel)) deps->state_changed(*sel, StyleState::Value);
     if (sel->_form_state) sel->_form_state->none_of = 0;
     if (!on || sel->has_attr_lower("multiple")) return;
-    std::vector<Node*> opts;
-    collect_select_options(sel, opts);
+    const std::vector<Node*> opts = sel->select_options();
     for (Node* o : opts) if (o != this && own_selectedness(*o)) store_selectedness(*o, false);
 }
 
 void Node::select_option_index(int idx) {
     if (!is_element() || tag != "select") return;
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     for (Node* o : opts) if (own_selectedness(*o)) store_selectedness(*o, false);
     if (!_form_state) _form_state = std::make_unique<FormControlState>();
     _form_state->none_of = options_key(opts);
@@ -1038,14 +1043,11 @@ std::string option_label(const Node& opt) {
 }
 
 std::vector<std::string> Node::selected_values() const {
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     const Node* one = has_attr_lower("multiple") ? nullptr : selected_option();
     std::vector<std::string> values;
-    for (const Node* o : opts) {
-        const bool disabled = o->has_attr_lower("disabled") || (o->parent->tag == "optgroup" && o->parent->has_attr_lower("disabled"));
-        if (!disabled && (one ? o == one : own_selectedness(*o))) values.push_back(option_value(*o));
-    }
+    for (const Node* o : opts)
+        if (can_be_default(*o) && (one ? o == one : own_selectedness(*o))) values.push_back(option_value(*o));
     return values;
 }
 
@@ -1061,7 +1063,7 @@ bool Node::can_be_disabled() const {
 bool Node::is_disabled() const {
     if (!can_be_disabled()) return false;
     if (has_attr("disabled")) return true;
-    if (tag == "option") return parent && parent->tag == "optgroup" && parent->has_attr("disabled");
+    if (tag == "option") return !can_be_default(*this);
     if (tag == "optgroup") return false;
     for (const Node* p = parent, *from = this; p; from = p, p = p->parent) {
         if (p->tag != "fieldset" || !p->has_attr("disabled")) continue;
@@ -1126,8 +1128,7 @@ Node* Node::summarized_details() const {
 }
 
 std::vector<std::string> Node::option_labels() const {
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     std::vector<std::string> labels;
     for (const Node* opt : opts) labels.push_back(option_label(*opt));
     return labels;
@@ -1401,8 +1402,7 @@ void Node::set_control_value(std::string_view v) {
     if (!is_element()) return;
     if (tag == "select") {
         if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Value);
-        std::vector<Node*> opts;
-        collect_select_options(this, opts);
+        const std::vector<Node*> opts = select_options();
         for (size_t i = 0; i < opts.size(); ++i) {
             if (option_value(*opts[i]) == v) {
                 select_option_index(static_cast<int>(i));
@@ -1534,8 +1534,7 @@ bool Node::matches_indeterminate() const {
 
 void Node::reset_control() {
     if (tag == "select") {
-        std::vector<Node*> opts;
-        collect_select_options(this, opts);
+        const std::vector<Node*> opts = select_options();
         for (Node* o : opts) o->_form_state.reset();
     }
     std::string error = _form_state ? std::move(_form_state->custom_error) : std::string(); // a reset leaves it

@@ -543,6 +543,15 @@ void test_input_values() {
     CHECK(p.expect("const b = document.createElement('input'); b.type = 'submit'; const before = b.value; b.value = 'Go'; [before, b.outerHTML].join()", ",<input type=\"submit\" value=\"Go\">"));
 }
 
+// HTML 4.10.10: the options of a <select> can be in other elements; results as in Chromium
+void test_options_inside_elements() {
+    Page p(R"HTML(<form id=f><select id=s name=s><div><option>a</option><span><option>b</option></span></div><optgroup disabled id=g><div><option>c</option></div></optgroup><div><optgroup><option>d</option></optgroup></div></select></form><select id=m name=m multiple><div><option selected>x</option></div><optgroup><optgroup id=i><option selected>y</option></optgroup></optgroup></select>)HTML");
+    p.eval(R"JS(var o=[]; const st=()=>o.push(s.selectedIndex+s.value+Array.from(s.options,x=>+x.selected).join(''));
+st(); s.value='b'; st(); s.selectedIndex=3; st(); s.options[0].selected=true; st(); s.options[0].disabled=true; f.reset(); st(); o.push(s.options[2].matches(':disabled'), new FormData(f).get('s')); s.querySelector('div').remove(); st(); s.options[1].setAttribute('selected',''); st();
+o.push(m.options.length, m.selectedOptions.length, m.innerHTML); const k=document.createElement('select'); k.innerHTML='<div><option>1</option><option selected>2</option></div>'; o.push(k.value, k.options[1].index, k.length);)JS");
+    CHECK(p.expect("o.join('|')", R"(0a1000|1b0100|3d0001|0a1000|1b0100|false|b|0c10|1d01|2|2|<div><option selected="">x</option></div><optgroup></optgroup><optgroup id="i"><option selected="">y</option></optgroup>|2|1|2)"));
+}
+
 void test_select() {
     Page p("<html><body><form id=f><select id=s name=s><option disabled>x</option><option value=a>A</option><optgroup><option value=b>B</option></optgroup></select>"
            "<select id=m name=m multiple><option selected>1</option><option>2</option><option selected>3</option></select>"
@@ -1475,6 +1484,7 @@ void run_web_api_tests() {
     test_navigator();
     test_interface_tags();
     test_select();
+    test_options_inside_elements();
     test_checked_state();
     test_input_values();
     test_retargeting();

@@ -381,6 +381,7 @@ struct Node {
     void reset_control();
     bool is_custom_control() const { return custom && custom->in_form; }
     void set_custom_states(std::vector<std::string> states);
+    std::vector<Node*> select_options() const; // of a <select>, at any depth
     Node* selected_option() const;
     bool option_selected() const;
     void set_option_selected(bool on);
