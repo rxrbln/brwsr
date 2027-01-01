@@ -346,6 +346,9 @@ void test_attribute_and_text_nodes() {
     CHECK(p.expect("var t = p.firstChild; p.append('b', document.createComment('c'), 'd'); [t.wholeText, p.lastChild.wholeText, 'wholeText' in document.createComment('')].join()", "ab,d,false"));
     CHECK(p.expect("t.data = 'hello'; var r = t.splitText(2); [t.data, r.data, t.nextSibling === r].join()", "he,llo,true"));
     CHECK(p.expect("try { t.splitText(9) } catch (e) { e.name }", "IndexSizeError"));
+    // DOM 4.2.7, Lit finds the elements of a page rendered by the server this way
+    CHECK(p.expect("p.innerHTML = '<!--a-->x<i></i>y<!--b--><u></u>z'; [...p.childNodes].map(n => (n.previousElementSibling?.localName ?? '-') + (n.nextElementSibling?.localName ?? '-')).join()", "-i,-i,-u,iu,iu,i-,u-"));
+    CHECK(p.expect("[document.createComment('').nextElementSibling, 'nextElementSibling' in document, 'nextElementSibling' in document.createDocumentFragment()].join()", ",false,false"));
 }
 
 // The wanted values are those of Chromium

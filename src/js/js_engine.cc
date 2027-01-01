@@ -6165,6 +6165,8 @@ constexpr const char* kWebApiPrelude = R"JS(
   CharacterData.prototype.before = Element.prototype.before;
   CharacterData.prototype.after = Element.prototype.after;
   CharacterData.prototype.replaceWith = Element.prototype.replaceWith;
+  for (const k of ['nextElementSibling', 'previousElementSibling'])
+    Object.defineProperty(CharacterData.prototype, k, Object.getOwnPropertyDescriptor(Element.prototype, k));
   CharacterData.prototype.remove = function() {
     if (this.parentNode) this.parentNode.removeChild(this);
   };
