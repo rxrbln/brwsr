@@ -1580,7 +1580,7 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
                     else if (c == '{') ++nbd;
                     else if (c == '}') --nbd;
                 }
-                std::string_view nbody = decl_text.substr(nb_s, (p > nb_s ? p - nb_s - 1 : 0));
+                std::string_view nbody = decl_text.substr(nb_s, nbd > 0 ? dn - nb_s : p - nb_s - 1);
                 if (!nsel.empty() && nsel[0] != '@') {
                     nested_rules.push_back({nsel, nbody});
                 } else if (ascii_istarts_with(nsel, "@media")) {
@@ -1683,28 +1683,37 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
         if (s[i] == '@') {
             size_t start = i;
             char q = 0;
+            int parens = 0;
             while (i < n) {
                 char c = s[i];
                 if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
                 else if (c == '\\' && i + 1 < n) ++i;
                 else if (c == '"' || c == '\'') q = c;
+                else if (c == '(') {
+                    size_t next = i + 1;
+                    while (next < n && is_ascii_space(s[next])) ++next;
+                    const bool raw_url = i - start >= 3 && ascii_ieq(s.substr(i - 3, 3), "url") && next < n && s[next] != '"' && s[next] != '\'';
+                    const size_t close = raw_url ? s.find(')', next) : std::string_view::npos;
+                    if (close == std::string_view::npos) ++parens;
+                    else i = close;
+                }
+                else if (c == ')') parens = std::max(0, parens - 1);
                 else if (c == '/' && i + 1 < n && s[i + 1] == '*') {
                     i += 2;
                     while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
                     i = (i + 1 < n) ? (i + 2) : n;
                     continue;
                 }
-                else if (c == '{' || c == ';') break;
+                else if (c == '{' || (c == ';' && parens == 0)) break;
                 ++i;
             }
-            if (i >= n) break;
             std::string prelude_clean_buf;
             std::string_view prelude = trim_view(s.substr(start, i - start));
             if (prelude.find("/*") != std::string_view::npos) {
                 prelude_clean_buf = strip_comments(prelude, prelude[0] == '@' ? CommentGap::Everywhere : CommentGap::None);
                 prelude = trim_view(prelude_clean_buf);
             }
-            if (s[i] == ';') {
+            if (i >= n || s[i] == ';') { // the end of the sheet closes it, too
                 ++i;
                 if (depth == 0 && sheet.rules.empty() && g_namespaces && ascii_istarts_with(prelude, "@namespace")) {
                     std::string_view rest = trim_view(prelude.substr(10));
@@ -1806,7 +1815,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                 else if (c == '{') ++bd;
                 else if (c == '}') --bd;
             }
-            std::string_view body = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
+            std::string_view body = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1); // the end of the sheet closes it, too
             if (ascii_istarts_with(prelude, "@media")) {
                 if (eval_media_query(prelude.substr(6), env))
                     parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, cur_containers, base);
@@ -1891,7 +1900,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                             else if (body[kp] == '}') --kbd;
                             ++kp;
                         }
-                        std::string_view kdecl = body.substr(kb, (kp > kb ? kp - kb - 1 : 0));
+                        std::string_view kdecl = body.substr(kb, kbd > 0 ? kn - kb : kp - kb - 1);
                         auto decls = parse_declarations(kdecl, /*drop_unknown=*/true);
                         size_t sp = 0;
                         while (sp < sel.size()) {
@@ -1956,7 +1965,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             else if (c == '{') ++bd;
             else if (c == '}') --bd;
         }
-        std::string_view decl_text = s.substr(body_start, (i > body_start ? i - body_start - 1 : 0));
+        std::string_view decl_text = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1);
         parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes, cur_containers, base);
     }
 }

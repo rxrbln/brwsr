@@ -7225,6 +7225,19 @@ r.push(o.filter(x=>x!='+f'&&x!='-f').join(),f.contentWindow.seen.join());return 
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Syntax 3, 5.4: the end of a sheet closes what is open; a semicolon in parentheses or an unquoted URL ends no rule
+void test_ends_of_sheets() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style id=s1>@import url(data:text/css;charset=utf-8,.a%7Bleft:1px%7D);.a{top:1px}</style><style>@import "data:text/css,.b{left:2px}"</style><style>.c{top:3px}@layer x,y</style><style>@layer y{.c{left:3px}}@layer x{.c{left:4px}}</style><style>@media (min-width:1px){.d{left:5px}</style>
+<style>@import url( data:text/css;x=1,.e%7Bleft:6px%7D ) (min-width:1px);.e{top:6px}</style><style>@supports (color:red;){.f{left:7px}}.f{top:7px}</style><style>.g{left:8px;top:8px</style><style>.h{&:is(i){left:9px;top:9px</style><style>.g{bottom:1px;right:</style><i class=a></i><i class=b></i><i class=c></i><i class=d></i><i class=e></i><i class=f></i><i class=g></i><i class=h></i>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('i')].map(e=>{const c=getComputedStyle(e);return e.className+' '+c.left+' '+c.top}).join(', '))_", &got, &e);
+    const std::string_view want = R"_(a 1px 1px, b 2px auto, c 3px 3px, d 5px auto, e 6px 6px, f auto 7px, g 8px 8px, h 9px 9px)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7541,6 +7554,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_ends_of_sheets();
     test_sheets_of_all_trees();
     test_import_layers();
     test_border_image_values();
