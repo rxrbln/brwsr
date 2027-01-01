@@ -104,8 +104,9 @@ struct LayoutBox {
     const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f, std::vector<const Node*>* all = nullptr) const;
     const LayoutBox* find_box(const Node* target) const;
     void attach_fill_images(const ImageCache& images);
-    // Where the content is, also outside of the box; no more than the inner edge at the top
+    // Where the content is, also outside of the box
     Rect content_extent() const;
+    Rect scrolled_extent() const; // the same for a scroller, with the margins in its flow and its padding
     Rect padding_box() const;
     Rect containing_block(float vw, float vh) const; // in a view of this size; for position: sticky the scroller
     // The positions that a box with scroll_w and scroll_h can scroll to; below 0 where the content begins at the other end

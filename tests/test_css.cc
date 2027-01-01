@@ -3744,6 +3744,38 @@ place-self:end bogus false normal,normal,auto)_";
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
+// CSS Overflow 2.2: boxes without a size, padding, margins and transforms
+void test_scrollable_overflow() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}.f{height:30px;width:200px;margin:20px;overflow:auto;scrollbar-width:none;position:relative}</style>
+<div class="f" style=""><div style="width:0;margin-left:190px"><div style="width:48px;height:0"></div></div></div>
+<div class="f" style=""><div style="width:0;margin-left:190px"><div style="width:48px;height:0"><div style="width:90px;height:5px"></div></div></div></div>
+<div class="f" style=""><div style="position:absolute;left:250px;top:70px"></div></div>
+<div class="f" style=""><div style="position:absolute;left:250px;top:10px;height:100px;width:0"></div></div>
+<div class="f" style=""><div style="width:10px;height:0;margin-bottom:50px"></div></div>
+<div class="f" style=""><div style="width:100px;height:0;position:relative;left:150px;top:80px"></div></div>
+<div class="f" style=""><div style="width:100px;height:5px;transform:translateX(150px)"></div></div>
+<div class="f" style=""><div style="width:100px;height:10px;transform-origin:0 0;transform:scale(3,8)"></div></div>
+<div class="f" style=""><div style="overflow-x:clip;width:20px;height:5px"><div style="width:250px;height:60px"></div></div></div>
+<div class="f" style=""><div style="width:20px;height:5px;overflow:hidden"><div style="width:300px;height:90px"></div></div></div>
+<div class="f" style="padding:10px"><div style="width:250px;height:60px;margin:7px"></div></div>
+<div class="f" style="padding:10px"><div style="width:250px;height:60px;position:absolute"></div></div>
+<div class="f" style="padding:10px"><div style="height:5px;width:5px"><div style="width:250px;height:60px"></div></div></div>
+<div class="f" style="padding:10px"><div style="width:250px;height:60px;position:relative;left:20px;top:30px"></div></div>
+<div class="f" style="padding:10px"><div style="width:250px;height:60px;margin-bottom:-40px;margin-right:-30px"></div></div>
+<div class="f" style="padding:10px"><div style="width:0;height:0;margin:0 0 50px 240px"></div></div>
+<div class="f" style="padding:10px;display:flex"><div style="flex:none;width:250px;height:60px;margin:7px"></div></div>
+<div class="f" style="overflow:visible;padding:10px"><div style="width:250px;height:60px;margin:7px"></div></div>
+<div class="f" style="overflow:visible"><div style="width:0;height:0;margin:0 0 50px 240px"></div></div>
+<div class="f" style="direction:rtl;padding:10px"><div style="height:5px;width:5px"><div style="width:250px;height:60px"></div></div></div>)_", Url::parse("https://overflow.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.f')].map(p=>p.scrollWidth+'x'+p.scrollHeight).join(' '))_", &r, &e);
+    const char* const want = R"_(200x30 280x30 200x30 200x30 200x50 200x30 250x30 300x80 200x60 200x30 284x94 260x70 260x70 280x100 260x70 260x70 284x94 267x77 200x30 260x70)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 // CSS Text 3 4.2, CSS 2.1 17.4.1: places of the reference engine
 void test_tabs_and_captions() {
     Browser b(1280, 744, true);
@@ -4377,6 +4409,7 @@ void run_css_tests() {
     test_tabs_and_captions();
     test_alignment_without_room();
     test_alignment_values();
+    test_scrollable_overflow();
     test_display_and_white_space_parts();
     test_used_insets();
     test_extent_of_other_fonts();

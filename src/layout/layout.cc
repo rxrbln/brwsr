@@ -6450,11 +6450,10 @@ struct LayoutCtx {
             const float pb_y = box->border_box.y + st.border_top;
             const float client_w = std::max(0.0f, box->border_box.w - st.border_left - st.border_right);
             const float client_h = std::max(0.0f, box->border_box.h - st.border_top - st.border_bottom);
-            const Rect all = box->content_extent();
-            const bool rtl = st.direction == Direction::Rtl; // it begins at the right and scrolls to the left
-            float over_x = rtl ? pb_x - all.x : all.x + all.w - pb_x - client_w;
-            if (all.w > 0.0f) over_x += rtl ? box->pad_l : box->pad_r;
-            const float over_y = all.y + all.h - pb_y - client_h + (all.h > 0.0f ? box->pad_b : 0.0f);
+            const Rect all = box->scrolled_extent();
+            const bool some = all.w > 0.0f || all.h > 0.0f;
+            const float over_x = !some ? 0.0f : box->scrolls_back_x() ? pb_x - all.x : all.x + all.w - pb_x - client_w;
+            const float over_y = !some ? 0.0f : box->scrolls_back_y() ? pb_y - all.y : all.y + all.h - pb_y - client_h;
             box->scroll_w = client_w + std::max(0.0f, over_x);
             box->scroll_h = client_h + std::max(0.0f, over_y);
 
@@ -7066,27 +7065,96 @@ bool update_containers(Document& doc, const LayoutBox& root, bool& fresh) {
     return changed;
 }
 
-Rect LayoutBox::content_extent() const {
-    const Rect port = padding_box();
-    float l = port.x + port.w, t = port.y, r = port.x, b = port.y;
-    const auto add = [&](float x0, float x1, float y1) {
+namespace {
+
+struct Extent {
+    float l = std::numeric_limits<float>::max(), t = l, r = -l, b = -l;
+
+    bool any() const { return l <= r; }
+    void add(float x0, float y0, float x1, float y1) {
         l = std::min(l, x0);
+        t = std::min(t, y0);
         r = std::max(r, x1);
         b = std::max(b, y1);
-    };
-    std::vector<const LayoutBox*> todo{this};
-    while (!todo.empty()) {
-        const LayoutBox& box = *todo.back();
-        todo.pop_back();
-        for (const auto& run : box.inline_runs) add(run.rect.x, run.rect.x + run.rect.w, run.rect.y + run.rect.h);
-        for (const auto& ch : box.children) {
-            if (ch->style.position == Position::Fixed) continue;
-            const Rect& c = ch->border_box;
-            add(c.x - ch->mar_l, c.x + c.w + ch->mar_r, c.y + c.h + ch->mar_b);
-            if (ch->style.overflow_x == Overflow::Visible && ch->style.overflow_y == Overflow::Visible) todo.push_back(ch.get());
-        }
     }
-    return {std::min(l, r), t, std::max(0.0f, r - l), b - t};
+    void add(const Rect& x) { if (!x.empty()) add(x.x, x.y, x.x + x.w, x.y + x.h); }
+    Rect rect() const { return any() ? Rect{l, t, r - l, b - t} : Rect{}; }
+};
+
+// CSS Overflow 2.2: what the content of a box takes up with that of its descendants; boxes without a size take nothing
+void add_overflow(const LayoutBox& box, Extent& to) {
+    if (stack_low()) return;
+    for (const InlineRun& run : box.inline_runs) to.add(run.rect);
+    for (const auto& ch : box.children) {
+        const ComputedStyle& st = ch->style;
+        if (st.position == Position::Fixed) continue;
+        Extent own;
+        const bool open_x = st.overflow_x == Overflow::Visible, open_y = st.overflow_y == Overflow::Visible;
+        if (open_x || open_y) add_overflow(*ch, own);
+        if (own.any()) {
+            const Rect port = ch->padding_box();
+            if (!open_x) own.l = std::max(own.l, port.x), own.r = std::min(own.r, port.x + port.w);
+            if (!open_y) own.t = std::max(own.t, port.y), own.b = std::min(own.b, port.y + port.h);
+            if (own.l > own.r || own.t > own.b) own = {};
+        }
+        const Rect& edge = ch->border_box;
+        if (own.any()) own.add(edge.x, edge.y, edge.x + edge.w, edge.y + edge.h);
+        else own.add(edge);
+        if (!own.any()) continue;
+        Rect r = own.rect();
+        if (st.has_any_transform()) {
+            const Rect& bb = ch->border_box;
+            const Mat4 m = st.transform_matrix(bb.x, bb.y, bb.w, bb.h);
+            if (ComputedStyle::is_pure_translation(m)) { // may be in the positions already
+                r.x += static_cast<float>(m.m[0][3]) - ch->moved_x;
+                r.y += static_cast<float>(m.m[1][3]) - ch->moved_y;
+            } else {
+                r = Planar(box_matrix(*ch)).bounds(r);
+            }
+        }
+        to.add(r);
+    }
+}
+
+// The places of the children in the flow with their margins; for those a scroller also has its padding at the end
+void add_flow(const LayoutBox& box, const Node* of, Extent& to) {
+    for (const InlineRun& run : box.inline_runs) to.add(run.rect);
+    for (const auto& ch : box.children) {
+        if (ch->inline_fragment || !ch->node || ch->node == of) {
+            add_flow(*ch, of, to);
+            const float y = ch->content_box.y - ch->rel_y; // its edges are in the line, above and below they are not
+            if (ch->inline_fragment) to.add(ch->border_box.x - ch->rel_x, y, ch->border_box.x - ch->rel_x + ch->border_box.w, y);
+            continue;
+        }
+        if (ch->style.position == Position::Absolute || ch->style.position == Position::Fixed) continue;
+        const Rect& c = ch->border_box;
+        const float x = c.x - ch->rel_x, y = c.y - ch->rel_y;
+        to.add(x - ch->mar_l, y - ch->mar_t, x + c.w + ch->mar_r, y + c.h + ch->mar_b);
+    }
+}
+
+} // namespace
+
+Rect LayoutBox::content_extent() const {
+    Extent all;
+    add_overflow(*this, all);
+    return all.rect();
+}
+
+Rect LayoutBox::scrolled_extent() const {
+    Extent flow, all;
+    add_flow(*this, node, flow);
+    const bool lines = style.display != Display::Flex && style.display != Display::InlineFlex && style.display != Display::Grid && style.display != Display::InlineGrid;
+    if (lines && flow_h > 0.0f) flow.add(content_box.x, content_box.y, content_box.x, content_box.y + flow_h);
+    if (flow.any()) {
+        if (scrolls_back_x()) flow.l -= pad_l;
+        else flow.r += pad_r;
+        if (scrolls_back_y()) flow.t -= pad_t;
+        else flow.b += pad_b;
+        all = flow;
+    }
+    add_overflow(*this, all);
+    return all.rect();
 }
 
 Rect LayoutBox::padding_box() const {
