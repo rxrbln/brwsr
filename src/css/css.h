@@ -328,6 +328,7 @@ enum class PropId : uint16_t {
 };
 
 PropId lookup_prop_id(std::string_view prop);
+std::string_view separate_tokens(std::string_view value, std::string& buf); // puts spaces where they were left out
 
 inline uint64_t selector_bloom_bits(char kind, std::string_view s) {
     uint64_t h = 14695981039346656037ull ^ static_cast<unsigned char>(kind);

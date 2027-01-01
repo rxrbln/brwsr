@@ -2463,13 +2463,13 @@ void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string
     }
     static const FillStyle initial;
     FillStyle m = st.mask.p ? *st.mask.p : initial;
-    std::string resolved;
+    std::string resolved, tokens_buf;
     std::string_view val = trim_view(raw_val);
     if (contains_var(raw_val)) {
         val = {}; // invalid at computed-value time: unset
         if (substitute_vars(raw_val, st.custom_props.get(), resolved) &&
             (resolved.size() <= 4096 || !budget || budget->take(resolved.size())))
-            val = trim_view(resolved);
+            val = separate_tokens(trim_view(resolved), tokens_buf);
         if (val.empty()) val = "unset";
     }
     if (val.empty()) return;
@@ -2635,10 +2635,13 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
             const char c = val[pos];
             if (c == '\\' && pos + 1 < val.size()) ++pos;
             else if (quote) quote = c == quote ? 0 : quote;
-            else if (c == '"' || c == '\'') quote = c;
-            else if (c == '(') ++depth;
-            else if (c == ')') --depth;
-            else if (depth <= 0 && (is_ascii_space(c) || c == '/')) break;
+            else if (c == '"' || c == '\'') {
+                if (depth <= 0 && pos > start) break;
+                quote = c;
+            } else if (c == '(') ++depth;
+            else if (c == ')') {
+                if (--depth <= 0) { ++pos; break; }
+            } else if (depth <= 0 && (is_ascii_space(c) || c == '/')) break;
         }
         return val.substr(start, pos - start);
     };
@@ -2747,7 +2750,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 ExpansionBudget* budget = nullptr) {
     if (pid == PropId::Unknown || pid == PropId::SvgStyle || pid == PropId::Custom || pid == PropId::All) return;
 
-    std::string resolved_buf;
+    std::string resolved_buf, tokens_buf;
     std::string_view val = trim_view(raw_val);
     if (contains_var(raw_val)) {
         // A value that turns out to be invalid now computes to `unset`; earlier declarations already lost.
@@ -2756,7 +2759,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (!substitute_vars(raw_val, st.custom_props.get(), resolved_buf)) return;
         // Ordinary values are parsed into small fields; only large ones may be kept as strings
         if (resolved_buf.size() > 4096 && budget && !budget->take(resolved_buf.size())) return;
-        val = trim_view(resolved_buf);
+        val = separate_tokens(trim_view(resolved_buf), tokens_buf);
     }
     if (val.empty()) return;
     if (const PhysicalProp physical = physical_prop(pid, st); physical.first != pid) {
@@ -6896,6 +6899,8 @@ bool lacks_unit(std::string_view prop, std::string_view val) {
 }
 
 bool supports_declaration(std::string_view prop, std::string_view val) {
+    std::string tokens_buf;
+    if (!prop.starts_with("--")) val = separate_tokens(val, tokens_buf);
     if (prop.empty() || val.empty()) return false;
     if (prop.starts_with("--")) return true;
     const PropId pid = lookup_prop_id(prop);

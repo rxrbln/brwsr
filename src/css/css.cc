@@ -307,7 +307,10 @@ std::vector<ComplexSelector> parse_selector_list_uncached(std::string_view input
                                                           const SelectorListPtr* nest = nullptr, bool forgiving = false);
 ComplexSelector parse_complex_selector(std::string_view raw, int depth = 0, const SelectorListPtr* nest = nullptr);
 
-std::string strip_comments(std::string_view css) {
+// A comment parts two tokens, as in 1px/**/2px; in selectors a space would be a combinator
+enum class CommentGap : uint8_t { None, InValues, Everywhere };
+std::string strip_comments(std::string_view css, CommentGap gap = CommentGap::None) {
+    bool spaced = gap == CommentGap::Everywhere;
     std::string out;
     out.reserve(css.size());
     size_t i = 0, n = css.size();
@@ -334,8 +337,10 @@ std::string strip_comments(std::string_view css) {
             i += 2;
             while (i + 1 < n && !(css[i] == '*' && css[i + 1] == '/')) ++i;
             i = (i + 1 < n) ? (i + 2) : n;
+            if (spaced) out.push_back(' ');
             continue;
         }
+        if (gap == CommentGap::InValues) spaced = css[i] == ':' || (spaced && css[i] != ';' && css[i] != '{' && css[i] != '}');
         out.push_back(css[i++]);
     }
     return out;
@@ -1498,7 +1503,7 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
     }
     std::string decl_clean_buf;
     if (decl_text.find("/*") != std::string_view::npos) {
-        decl_clean_buf = strip_comments(decl_text);
+        decl_clean_buf = strip_comments(decl_text, CommentGap::InValues);
         decl_text = decl_clean_buf;
     }
     SelectorListPtr selectors = nest;
@@ -1670,7 +1675,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             std::string prelude_clean_buf;
             std::string_view prelude = trim_view(s.substr(start, i - start));
             if (prelude.find("/*") != std::string_view::npos) {
-                prelude_clean_buf = strip_comments(prelude);
+                prelude_clean_buf = strip_comments(prelude, prelude[0] == '@' ? CommentGap::Everywhere : CommentGap::None);
                 prelude = trim_view(prelude_clean_buf);
             }
             if (s[i] == ';') {
@@ -3109,11 +3114,57 @@ std::string_view close_blocks(std::string_view s, std::string& buf) {
     return buf;
 }
 
+// CSS Syntax 3: a token may begin right after another one, as in url(a)no-repeat, 20px"Arial" or solid#fff
+std::string_view separate_tokens(std::string_view s, std::string& buf) {
+    if (s.find_first_of(")\"'%#[]") == std::string_view::npos) return s;
+    const auto word = [](char c) { return is_ascii_alpha(c) || is_ascii_digit(c) || c == '_' || c == '\\' || static_cast<unsigned char>(c) >= 0x80; };
+    std::string out;
+    size_t from = 0; // copied up to here
+    int depth = 0;
+    enum class End : uint8_t { Other, Word, Closed, Percent } end = End::Other; // of the character before
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        const char next = i + 1 < s.size() ? s[i + 1] : 0;
+        const bool quote = c == '"' || c == '\'';
+        const bool number = is_ascii_digit(c) || (c == '.' && is_ascii_digit(next));
+        const bool minus = (c == '-' || c == '+') && depth == 0 && (is_ascii_digit(next) || next == '.');
+        if (((quote || c == '#' || c == '[') && end != End::Other) || ((end == End::Closed || end == End::Percent) && (word(c) || number || minus || (c == '-' && word(next) && !is_ascii_digit(next))))) {
+            out.append(s.substr(from, i - from)).append(" ");
+            from = i;
+        }
+        end = End::Other;
+        if (quote) {
+            for (++i; i < s.size() && s[i] != c; ++i) if (s[i] == '\\') ++i;
+            end = End::Closed;
+        } else if (c == '(') {
+            ++depth;
+            if (i < 3 || !ascii_ieq(s.substr(i - 3, 3), "url")) continue;
+            size_t k = i + 1;
+            while (k < s.size() && is_ascii_space(s[k])) ++k;
+            if (k < s.size() && (s[k] == '"' || s[k] == '\'')) continue;
+            while (k < s.size() && s[k] != ')') k += s[k] == '\\' ? 2 : 1;
+            i = k - 1;
+        } else if (c == ')' || c == ']') {
+            depth -= c == ')';
+            end = End::Closed;
+        } else if (c == '%') {
+            end = End::Percent;
+        } else if (word(c) || c == '-') {
+            if (c == '\\') ++i;
+            end = End::Word;
+        }
+    }
+    if (from == 0) return s;
+    buf = std::move(out.append(s.substr(from)));
+    return buf;
+}
+
 std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_unknown) {
     std::vector<Declaration> out;
+    std::string tokens_buf;
     std::string clean_buf;
     if (decls.find("/*") != std::string_view::npos) {
-        clean_buf = strip_comments(decls);
+        clean_buf = strip_comments(decls, CommentGap::InValues);
         decls = clean_buf;
     }
     size_t i = 0, n = decls.size();
@@ -3171,6 +3222,7 @@ std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_un
 
         std::string_view val = trim_view(item.substr(colon + 1));
         const bool imp = cut_important(val);
+        if (pid != PropId::Custom) val = separate_tokens(val, tokens_buf);
         if (!val.empty() || pid == PropId::Custom) { // `--x:;` declares an empty value
             out.push_back({std::string(prop_sv), std::string(val), imp, pid});
         }

@@ -5815,6 +5815,109 @@ Mein Konto
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Syntax 3: values without spaces between their tokens
+void test_joined_tokens() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>@counter-style z{system:cyclic;symbols:"x"}div{width:300px}</style><div id=t></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const T=[['border','1px solid#fff'],['border','1px solid#123'],['box-shadow','0 0 3px#000'],['background','#fff url(a%20b.png)repeat-x'],['background-image','url(a#b.png)'],['margin','calc(1px)-2px'],['margin','calc((4px) - 2px)'],['width','calc((1px)-2px)'],['width','calc(10%+2px)'],['background','url("a)b.png")no-repeat'],['background','conic-gradient(red 20%,blue 20%30%)'],['background-image','linear-gradient(90deg,red 10%,#fff0 20%)'],['content','"a%b"'],['font','400 16px/24px"Macan",Arial'],['font','italic 16px"M"'],['font','bold calc(10px + 6px)/calc(20px)Arial'],['font','16px/1.5Arial'],['font','12px/normal"A"'],['font','oblique 10deg 12px/2 "A"'],['background','url(x.png)no-repeat'],['background','url(x.png)0 0/cover red'],['background','linear-gradient(red,blue)fixed'],['background','rgb(1,2,3)url(x.png)'],['background','url("x.png")center/10px 20px no-repeat,#fff'],['margin','calc(1px)2px'],['padding','calc(1px)calc(2px)'],['inset','calc(1px)2px'],['border','1px solid rgb(1,2,3)'],['border','rgb(1,2,3)1px solid'],['border-color','rgb(1,2,3)red'],['border-width','calc(1px)2px'],['outline','rgb(1,2,3)solid 1px'],['animation','x 1s cubic-bezier(0,0,1,1)infinite'],['animation','x 1s steps(2)2s'],['transition','all .3s cubic-bezier(0,0,1,1).1s'],['transition','opacity 1s,transform 2s ease-in'],['grid-template-columns','minmax(0,1fr)20px'],['grid-template-columns','repeat(2,1fr)10px'],['grid-template-rows','fit-content(10px)auto'],['box-shadow','rgba(0,0,0,.5)0 0 3px'],['box-shadow','0 0 3px rgba(0,0,0,.5),inset 0 1px rgb(1,2,3)'],['box-shadow','inset 0 0 calc(3px)red'],['filter','blur(1px)brightness(2)'],['filter','drop-shadow(0 0 3px rgb(1,2,3))blur(2px)'],['transform','translate(1px)scale(2)'],['content','"a""b"'],['content','attr(id)"b"'],['flex','1 1 calc(10px)'],['flex','calc(1)calc(2)10px'],['gap','calc(1px)2px'],['background-position','calc(1px)2px'],['background-size','calc(1px)2px'],['object-position','calc(1px)2px'],['transform-origin','calc(1px)2px'],['mask','url(x.png)0 0/cover'],['clip-path','polygon(0 0,1px 1px,0 3px)'],['aspect-ratio','calc(2)/1'],['translate','calc(1px)2px'],['scale','calc(1)2'],['font-family','"a",b'],['overflow','hidden/**/auto'],['margin','1px/**/2px'],['background','#fff url(x.png)repeat-x 0 0'],['background-image','url(a.png),linear-gradient(red,blue)'],['color','rgb(1 2 3/.5)'],['color','rgb(1 2 3/50%)'],['color','hsl(10deg 20%30%)'],['color','rgb(10%20%30%)'],['width','calc((1px + 2px)*3)'],['width','calc(2*(3px))'],['width','min(1px,2px)']];
+const P={font:['fontWeight','fontSize','lineHeight'],animation:['animationName','animationDuration','animationDelay','animationTimingFunction','animationIterationCount'],transition:['transitionProperty','transitionDuration','transitionDelay','transitionTimingFunction'],background:['backgroundImage','backgroundRepeat','backgroundPosition','backgroundSize','backgroundColor'],'border-image':['borderImageSlice','borderImageWidth','borderImageRepeat'],border:['borderTopWidth','borderTopStyle','borderTopColor'],outline:['outlineWidth','outlineStyle','outlineColor'],'list-style':['listStyleType','listStyleImage','listStylePosition'],flex:['flexGrow','flexShrink','flexBasis'],columns:['columnCount','columnWidth'],'column-rule':['columnRuleWidth','columnRuleColor'],'grid-template':['gridTemplateAreas','gridTemplateRows','gridTemplateColumns'],mask:['maskImage','maskPosition','maskSize'],'text-decoration':['textDecorationLine','textDecorationStyle','textDecorationColor']};
+return T.map(([p,v])=>{const s=document.createElement('style');s.textContent='#t{display:'+(/^(grid|gap|place)/.test(p)?'grid':'block')+';position:relative;border-style:solid;'+p+':'+v+'}';document.head.append(s);const c=getComputedStyle(t);const r=p+':'+v+' | '+(P[p]||[p]).map(k=>c[k]).join(' ; ').replace(/(file|https):[^")]*\//g,'')+' | '+CSS.supports(p,v);s.remove();return r}).join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(border:1px solid#fff | 1px ; solid ; rgb(255, 255, 255) | true
+border:1px solid#123 | 1px ; solid ; rgb(17, 34, 51) | true
+box-shadow:0 0 3px#000 | rgb(0, 0, 0) 0px 0px 3px 0px | true
+background:#fff url(a%20b.png)repeat-x | url("a%20b.png") ; repeat-x ; 0% 0% ; auto ; rgb(255, 255, 255) | true
+background-image:url(a#b.png) | url("a#b.png") | true
+margin:calc(1px)-2px | 1px -2px | true
+margin:calc((4px) - 2px) | 2px | true
+width:calc((1px)-2px) | 300px | false
+width:calc(10%+2px) | 300px | false
+background:url("a)b.png")no-repeat | url("a)b.png") ; no-repeat ; 0% 0% ; auto ; rgba(0, 0, 0, 0) | true
+background:conic-gradient(red 20%,blue 20%30%) | conic-gradient(rgb(255, 0, 0) 20%, rgb(0, 0, 255) 20%, rgb(0, 0, 255) 30%) ; repeat ; 0% 0% ; auto ; rgba(0, 0, 0, 0) | true
+background-image:linear-gradient(90deg,red 10%,#fff0 20%) | linear-gradient(90deg, rgb(255, 0, 0) 10%, rgba(255, 255, 255, 0) 20%) | true
+content:"a%b" | "a%b" | true
+font:400 16px/24px"Macan",Arial | 400 ; 16px ; 24px | true
+font:italic 16px"M" | 400 ; 16px ; normal | true
+font:bold calc(10px + 6px)/calc(20px)Arial | 700 ; 16px ; 20px | true
+font:16px/1.5Arial | 400 ; 16px ; normal | false
+font:12px/normal"A" | 400 ; 12px ; normal | true
+font:oblique 10deg 12px/2 "A" | 400 ; 12px ; 24px | true
+background:url(x.png)no-repeat | url("x.png") ; no-repeat ; 0% 0% ; auto ; rgba(0, 0, 0, 0) | true
+background:url(x.png)0 0/cover red | url("x.png") ; repeat ; 0px 0px ; cover ; rgb(255, 0, 0) | true
+background:linear-gradient(red,blue)fixed | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) ; repeat ; 0% 0% ; auto ; rgba(0, 0, 0, 0) | true
+background:rgb(1,2,3)url(x.png) | url("x.png") ; repeat ; 0% 0% ; auto ; rgb(1, 2, 3) | true
+background:url("x.png")center/10px 20px no-repeat,#fff | url("x.png"), none ; no-repeat, repeat ; 50% 50%, 0% 0% ; 10px 20px, auto ; rgb(255, 255, 255) | true
+margin:calc(1px)2px | 1px 2px | true
+padding:calc(1px)calc(2px) | 1px 2px | true
+inset:calc(1px)2px | 1px 2px | true
+border:1px solid rgb(1,2,3) | 1px ; solid ; rgb(1, 2, 3) | true
+border:rgb(1,2,3)1px solid | 1px ; solid ; rgb(1, 2, 3) | true
+border-color:rgb(1,2,3)red | rgb(1, 2, 3) rgb(255, 0, 0) | true
+border-width:calc(1px)2px | 1px 2px | true
+outline:rgb(1,2,3)solid 1px | 1px ; solid ; rgb(1, 2, 3) | true
+animation:x 1s cubic-bezier(0,0,1,1)infinite | x ; 1s ; 0s ; cubic-bezier(0, 0, 1, 1) ; infinite | true
+animation:x 1s steps(2)2s | x ; 1s ; 2s ; steps(2) ; 1 | true
+transition:all .3s cubic-bezier(0,0,1,1).1s | all ; 0.3s ; 0.1s ; cubic-bezier(0, 0, 1, 1) | true
+transition:opacity 1s,transform 2s ease-in | opacity, transform ; 1s, 2s ; 0s, 0s ; ease, ease-in | true
+grid-template-columns:minmax(0,1fr)20px | 280px 20px | true
+grid-template-columns:repeat(2,1fr)10px | 145px 145px 10px | true
+grid-template-rows:fit-content(10px)auto | 0px 0px | true
+box-shadow:rgba(0,0,0,.5)0 0 3px | rgba(0, 0, 0, 0.5) 0px 0px 3px 0px | true
+box-shadow:0 0 3px rgba(0,0,0,.5),inset 0 1px rgb(1,2,3) | rgba(0, 0, 0, 0.5) 0px 0px 3px 0px, rgb(1, 2, 3) 0px 1px 0px 0px inset | true
+box-shadow:inset 0 0 calc(3px)red | rgb(255, 0, 0) 0px 0px 3px 0px inset | true
+filter:blur(1px)brightness(2) | blur(1px) brightness(2) | true
+filter:drop-shadow(0 0 3px rgb(1,2,3))blur(2px) | drop-shadow(rgb(1, 2, 3) 0px 0px 3px) blur(2px) | true
+transform:translate(1px)scale(2) | matrix(2, 0, 0, 2, 1, 0) | true
+content:"a""b" | "ab" | true
+content:attr(id)"b" | "tb" | true
+flex:1 1 calc(10px) | 1 ; 1 ; 10px | true
+flex:calc(1)calc(2)10px | 1 ; 2 ; 10px | true
+gap:calc(1px)2px | 1px 2px | true
+background-position:calc(1px)2px | 1px 2px | true
+background-size:calc(1px)2px | 1px 2px | true
+object-position:calc(1px)2px | 1px 2px | true
+transform-origin:calc(1px)2px | 1px 2px | true
+mask:url(x.png)0 0/cover | url("x.png") ; 0px 0px ; cover | true
+clip-path:polygon(0 0,1px 1px,0 3px) | polygon(0px 0px, 1px 1px, 0px 3px) | true
+aspect-ratio:calc(2)/1 | 2 / 1 | true
+translate:calc(1px)2px | 1px 2px | true
+scale:calc(1)2 | 1 2 | true
+font-family:"a",b | a, b | true
+overflow:hidden/**/auto | hidden auto | true
+margin:1px/**/2px | 1px 2px | true
+background:#fff url(x.png)repeat-x 0 0 | url("x.png") ; repeat-x ; 0px 0px ; auto ; rgb(255, 255, 255) | true
+background-image:url(a.png),linear-gradient(red,blue) | url("a.png"), linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | true
+color:rgb(1 2 3/.5) | rgba(1, 2, 3, 0.5) | true
+color:rgb(1 2 3/50%) | rgba(1, 2, 3, 0.5) | true
+color:hsl(10deg 20%30%) | rgb(92, 66, 61) | true
+color:rgb(10%20%30%) | rgb(26, 51, 77) | true
+width:calc((1px + 2px)*3) | 9px | true
+width:calc(2*(3px)) | 6px | true
+width:min(1px,2px) | 1px | true)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// Tokens after var(), comments in values and in the heads of at-rules
+void test_joined_tokens_in_sheets() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>@font-face{font-family:F;src:url(a%20b.woff2)format("woff2"),url(b.woff)format("woff")}body{margin:0;font:16px/20px Arial}:root{--b:url(x.png)no-repeat;--s:1px;--q:"Arial";--c:#f00;--p:20%;--t:a/**/b}
+#a{background:var(--b)red;margin:var(--s)var(--s)}#b{font:16px/24px var(--q)}#c{border:var(--s)solid var(--c)}#d{/*x*/color/**/:/**/lime/**/;width:1px/**/;height:/* ; */7px}#e/**/.f{color:red}#e{margin:1px/**/2px;&:not(/**/.g){padding:3px}}#g{width:var(--p)}@media screen/**/and (min-width:1px){#g{height:9px}}</style><div id=a>a</div><div id=b>b</div><div id=c>c</div><div id=d>d</div><div id=e class=f>e</div><div id=g></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const g=(e,...p)=>e.id+' '+p.map(k=>getComputedStyle(e)[k]).join(' ; ').replace(/(file|https):[^")]*\//g,'');return [g(a,'backgroundImage','backgroundRepeat','backgroundColor','marginTop','marginLeft'),g(b,'fontSize','lineHeight'),g(c,'borderTopWidth','borderTopStyle','borderTopColor'),g(d,'color','width','height'),g(e,'color','marginTop','marginLeft','paddingTop'),g(document.getElementById('g'),'width','height'),[...document.fonts].map(f=>f.family+f.status).join()].join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(a url("x.png") ; no-repeat ; rgb(255, 0, 0) ; 1px ; 1px
+b 16px ; 24px
+c 1px ; solid ; rgb(255, 0, 0)
+d rgb(0, 255, 0) ; 1px ; 7px
+e rgb(255, 0, 0) ; 1px ; 2px ; 3px
+g 256px ; 9px
+Funloaded)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -6095,6 +6198,8 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_joined_tokens_in_sheets();
+    test_joined_tokens();
     test_nowrap_ends();
     test_indent_by_content();
     test_pseudo_inheritance();
