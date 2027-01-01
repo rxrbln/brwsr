@@ -7509,9 +7509,24 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     return compute_styles(doc, author_sheets, env, nullptr);
 }
 
+// Of the scripts whose letters are not spaced (CSS Text 4, 8.2.1)
+static bool joined_letter(uint32_t c) {
+    using enum utf8::Script;
+    if (c < 0x600u) return false;
+    const utf8::Script s = utf8::script(c);
+    return s == Arabic || s == Syriac || s == Mongolian || s == Nko || s == Mandaic || s == Phags_Pa || s == Hanifi_Rohingya;
+}
+
 float TextSpacing::of(std::string_view text) const {
     float w = 0.0f;
-    utf8::decode(text.data(), text.size(), [&](uint32_t c) { w += after(c); });
+    if (std::none_of(text.begin(), text.end(), [](char c) { return static_cast<uint8_t>(c) >= 0x80u; })) {
+        for (const char c : text) w += after(static_cast<uint8_t>(c));
+        return w;
+    }
+    for (size_t i = 0; i < text.size(); i = next_grapheme(text, i)) {
+        const char* p = text.data() + i;
+        if (const uint32_t c = utf8::take_wtf(p, text.data() + text.size()); !utf8::has(c, utf8::Property::Default_Ignorable)) w += after(c) - (joined_letter(c) ? letter : 0.0f);
+    }
     return w;
 }
 

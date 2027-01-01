@@ -47,6 +47,23 @@ struct ShapedGlyph {
 // Sizes in which glyph() draws; the caller scales for others. Advances and metrics know no limit.
 constexpr float kMinGlyphPx = 1.0f, kMaxGlyphPx = 256.0f;
 
+// All that the places of letters in a run depend on
+struct TextFont {
+    FontFamily family = FontFamily::Sans;
+    float size_px = 16.0f;
+    int weight = 400;
+    bool italic = false;
+    const FontFamilyList* families = nullptr;
+    TextSpacing spacing{};
+    TextFlow flow{};
+};
+template <class Run> TextFont text_font(const Run& r) {
+    return {r.font_family, r.font_size, r.font_weight, r.font_italic, r.font_families.get(), r.spacing(), r.flow};
+}
+
+// Adds letter and word spacing to the places of the glyphs of the text, `scale` pixels for one of CSS
+void space_glyphs(std::vector<ShapedGlyph>& glyphs, std::string_view text, const TextSpacing& spacing, float scale = 1.0f);
+
 struct GlyphBitmap {
     int width = 0;
     int height = 0;
@@ -143,6 +160,12 @@ public:
                                          const FontFamilyList* families = nullptr);
     std::vector<ShapedGlyph> shape_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic,
                                         const FontFamilyList* families = nullptr, TextFlow flow = {});
+    // Where the caret stands before the letter at this byte, or at the end of the text
+    float text_x(std::string_view text, size_t byte, const TextFont& font);
+    // The byte at which the caret stands that is closest to x, or where the letter begins that is there
+    size_t text_at(std::string_view text, float x, const TextFont& font, bool letter = false);
+    // Left and right end of the letters from `from` up to `to`, one after the other: several in mixed text
+    std::vector<std::pair<float, float>> text_parts(std::string_view text, size_t from, size_t to, const TextFont& font);
     void fill_ascii_snapshot(FontFamily family, float size_px, int weight, bool italic,
                              AsciiMetricsSnapshot& out,
                              const FontFamilyList* families = nullptr);
@@ -176,6 +199,8 @@ public:
 
 private:
     struct Impl;
+    struct Cluster; // a letter as readers see it
+    std::vector<Cluster> clusters(std::string_view text, const TextFont& font);
     std::unique_ptr<Impl> _impl;
     std::atomic<bool> _wanted{false};
 };

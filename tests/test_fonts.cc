@@ -449,6 +449,51 @@ void test_fallback_fonts() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// Runs in a font that has joined letters only as the old characters, and where their letters are
+void test_runs() {
+    FontEngine e;
+    // beh: alone, at the end, at the start, in the middle; lam with alef; a letter of Hebrew, a mark
+    const Bytes b = make_font({{' ', 250, 0, 0}, {'(', 300, 300, 800}, {')', 350, 300, 800}, {'A', 1000, 800, 800}, {0x301, 400, 200, 900}, {0x5D0, 600, 600, 800},
+                               {0x627, 200, 100, 800}, {0x628, 900, 100, 800}, {0x644, 800, 100, 800}, {0xFE8F, 910, 100, 800}, {0xFE90, 920, 100, 800},
+                               {0xFE91, 410, 100, 800}, {0xFE92, 420, 100, 800}, {0xFEFB, 500, 100, 800}});
+    CHECK(e.register_web_font("runs", 400, false, b.data(), b.size()));
+    const auto list = make_font_family_list({"runs"});
+    const TextFlow right{TextDirection::Rtl}, left{TextDirection::Ltr};
+    const auto width = [&](std::string_view text, TextFlow flow) { return e.measure_text(text, FontFamily::Sans, 100.0f, 400, false, list.get(), flow); };
+    CHECK(near(width("\u0628", right), 91) && near(width("\u0628\u0628", right), 41 + 92) && near(width("\u0628\u0628\u0628", {}), 41 + 42 + 92));
+    CHECK(near(width("\u0628", {TextDirection::Rtl, false, true}), 41) && near(width("\u0628", {TextDirection::Rtl, true, true}), 42) && near(width("\u0628", {TextDirection::Rtl, true, false}), 92));
+    CHECK(near(width("\u0628\u200C\u0628", right), 91 + 91)); // the non-joiner
+    CHECK(near(width("\u0644\u0627", right), 50) && near(width("\u0644\u0627\u0628", right), 50 + 91));
+    CHECK(near(width("A\u0301", left), 100)); // a mark is as wide as nothing
+
+    const std::string word = "\u0628\u0628 \u0628";
+    const TextFlow a = text_flow(word, 0, 2, true), c = text_flow(word, 2, 4, true), d = text_flow(word, 5, 7, true);
+    CHECK(a == (TextFlow{TextDirection::Rtl, false, true}) && c == (TextFlow{TextDirection::Rtl, true, false}) && d == right && text_flow("ab", 0, 1, false) == left);
+
+    // A (beh beh) A, where the part in the middle goes to the left: 100 | 92 41 | 100
+    const auto at = [&](TextFlow flow, TextSpacing spacing = {}) { return TextFont{FontFamily::Sans, 100.0f, 400, false, list.get(), spacing, flow}; };
+    const std::string_view mixed = "A\u0628\u0628A";
+    CHECK(near(e.text_x(mixed, 0, at({})), 0) && near(e.text_x(mixed, 1, at({})), 233) && near(e.text_x(mixed, 3, at({})), 192) && near(e.text_x(mixed, 5, at({})), 233) && near(e.text_x(mixed, 6, at({})), 333));
+    CHECK(e.text_at(mixed, 220, at({})) == 1 && e.text_at(mixed, 195, at({})) == 3 && e.text_at(mixed, 110, at({})) == 5 && e.text_at(mixed, 110, at({}), true) == 3 && e.text_at(mixed, -5, at({})) == 0 && e.text_at(mixed, 999, at({})) == 6);
+    const auto parts = e.text_parts(mixed, 0, 3, at({}));
+    CHECK(parts.size() == 2 && near(parts[0].first, 0) && near(parts[0].second, 100) && near(parts[1].first, 192) && near(parts[1].second, 233));
+    CHECK(e.text_parts(mixed, 0, 6, at({})).size() == 1);
+    // Two letters in one glyph share it
+    CHECK(near(e.text_x("\u0644\u0627", 2, at(right)), 25) && near(e.text_x("\u0644\u0627", 4, at(right)), 0) && near(e.text_x("\u0644\u0627", 0, at(right)), 50));
+
+    // Spaces between letters as readers see them, and none between joined ones
+    const TextSpacing wide{10, 5};
+    CHECK(near(wide.of("A\u0301A"), 20) && near(wide.of("A A"), 35) && near(wide.of("\u0628\u0628"), 0) && near(wide.of("\u05D0\u05D0"), 20) && near(wide.of("\U0001F468\u200D\U0001F469"), 10));
+    CHECK(near(e.text_x("A\u0301A", 3, at(left, wide)), 110) && near(e.text_x("\u05D0\u05D0", 2, at(right, wide)), 70));
+
+    // A mark without rules is in the middle of its letter
+    const auto marked = e.shape_text("A\u0301", FontFamily::Sans, 100.0f, 400, false, list.get(), left);
+    CHECK(marked.size() == 2 && near(marked[1].x + marked[1].dx, 30) && marked[1].advance == 0.0f);
+    // Brackets are mirrored with their widths
+    const auto run = e.shape_text("\u05D0(", FontFamily::Sans, 100.0f, 400, false, list.get(), right);
+    CHECK(run.size() == 2 && run[0].codepoint == ')' && near(run[1].x, 35) && run[0].at == 2);
+}
+
 void test_fonts_on_page() {
     const std::vector<Glyph> box = {{'A', 1000, 1000, 800}, {'B', 300, 300, 800}};
     FontOptions variable;
@@ -1446,6 +1491,7 @@ void run_font_tests() {
     test_font_face_rules();
     test_font_loading();
     test_fallback_fonts();
+    test_runs();
     test_fonts_on_page();
     test_font_overrides();
     test_standard_font();

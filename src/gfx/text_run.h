@@ -34,4 +34,7 @@ private:
     std::map<std::tuple<uint64_t, utf8::Script, bool, bool>, LayoutPlan> _plans;
 };
 
+// Width of a glyph in font units
+int32_t glyph_units(const FontFile& font, uint32_t gid);
+
 } // namespace brwsr

@@ -2,8 +2,10 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "core/str.h"
 #include "gfx/font_file.h"
 #include "gfx/font_layout.h"
+#include "gfx/text_run.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -160,6 +162,16 @@ Bytes make_font(const std::vector<std::pair<const char*, Bytes>>& layout) {
 }
 
 // Glyphs from left to right with offsets and advances, in the way of hb-shape --no-glyph-names --no-clusters
+std::string listed(const std::vector<RunGlyph>& run) {
+    std::string out;
+    for (size_t i = run.size(); i-- > 0;) {
+        out += (out.empty() ? "" : "|") + std::to_string(run[i].gid);
+        if (run[i].x || run[i].y) out += "@" + std::to_string(run[i].x) + "," + std::to_string(run[i].y);
+        out += "+" + std::to_string(run[i].advance);
+    }
+    return out;
+}
+
 std::string shape(const FontFile& font, const std::u32string& text) {
     enum : uint32_t { kFina = 2, kMedi = 4, kInit = 8 };
     const FontLayoutTables tables = font.layout_tables();
@@ -185,13 +197,18 @@ std::string shape(const FontFile& font, const std::u32string& text) {
     substitute_glyphs(tables, plan, run);
     for (RunGlyph& g : run) g.advance = static_cast<int32_t>(font.advance(g.gid, 1.0f / font.scale(1.0f)) + 0.5f);
     place_glyphs(tables, plan, run, true);
-    std::string out;
-    for (size_t i = run.size(); i-- > 0;) {
-        out += (out.empty() ? "" : "|") + std::to_string(run[i].gid);
-        if (run[i].x || run[i].y) out += "@" + std::to_string(run[i].x) + "," + std::to_string(run[i].y);
-        out += "+" + std::to_string(run[i].advance);
-    }
-    return out;
+    return listed(run);
+}
+
+// The same for a run that is shaped as text of a page
+std::string shape_run(const FontFile& font, const std::u32string& text) {
+    std::string bytes;
+    for (const char32_t c : text) append_utf8(bytes, c);
+    std::vector<RunCharacter> run;
+    utf8::joined_forms(bytes.data(), bytes.size(), 0, bytes.size(), [&](size_t, uint32_t c, utf8::JoinedForm form) { run.push_back({c, font.glyph_index(c), form}); });
+    std::vector<RunGlyph> glyphs;
+    RunShaper().shape(font, {utf8::Script::Arabic, true, true, true}, run, glyphs);
+    return listed(glyphs);
 }
 
 void test_shaping() {
@@ -223,9 +240,10 @@ void test_shaping() {
         {U"\u0644\u0644\u0627", "13+530|9+490"},
     };
     for (const auto& [text, want] : cases) {
-        const std::string got = shape(*font, text);
-        CHECK(got == want);
-        if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want);
+        for (const std::string& got : {shape(*font, text), shape_run(*font, text)}) {
+            CHECK(got == want);
+            if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want);
+        }
     }
 }
 

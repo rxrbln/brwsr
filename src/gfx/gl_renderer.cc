@@ -1520,7 +1520,6 @@ struct GlRenderer::Impl {
                     for (const LinePiece& p : pieces) fill({p.rect.x * ig, p.rect.y * ig, p.rect.w * ig, p.rect.h * ig}, p.color, CornerRadii::uniform(p.radius * ig), cmd.opacity);
                 };
                 fill_lines(lines.below);
-                float spaced = 0.0f;
                 auto flush_glyphs = [&]() {
                     if (glyph_quad_scratch.empty()) return;
                     gpu_accel.draw_glyph_quads(atlas_tex, glyph_quad_scratch.data(), glyph_quad_scratch.size(), atlas_r8, cmd.opacity);
@@ -1528,10 +1527,10 @@ struct GlRenderer::Impl {
                 };
                 if (use_gpu) glyph_quad_scratch.clear();
                 else batch.set_tex(atlas_tex);
-                for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
-                                                              cmd.font_families.get(), cmd.flow)) {
-                    const float pen_x = x0 + sg.x + spaced;
-                    spaced += cmd.spacing().after(sg.codepoint) * line_scale;
+                auto glyphs = fonts.shape_text(cmd.text, cmd.font_family, size, cmd.font_weight, cmd.font_italic, cmd.font_families.get(), cmd.flow);
+                space_glyphs(glyphs, cmd.text, cmd.spacing(), line_scale);
+                for (const ShapedGlyph& sg : glyphs) {
+                    const float pen_x = x0 + sg.x + sg.dx, base = baseline - sg.dy;
                     const AtlasEntry& e = get_glyph(fonts, sg.codepoint, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
                                                     cmd.font_families.get());
                     if (atlas_dirty) {
@@ -1547,7 +1546,7 @@ struct GlRenderer::Impl {
                     }
                     if (e.w > 0 && e.h > 0) {
                         const float gx = (snap ? snap_px(pen_x) : pen_x) + static_cast<float>(e.bx);
-                        const float gy = (snap ? snap_px(baseline) : baseline) - static_cast<float>(e.by);
+                        const float gy = (snap ? snap_px(base) : base) - static_cast<float>(e.by);
                         const float gx1 = (gx + static_cast<float>(e.w)) * ig, gy1 = (gy + static_cast<float>(e.h)) * ig;
                         if (e.color) {
                             const GLuint tex = ensure_image_tex(*e.color, 0.0f, 0.0f, 1.0f);

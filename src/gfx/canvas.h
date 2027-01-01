@@ -99,6 +99,8 @@ public:
         _state.font_family = family, _state.font_families = std::move(families), _state.font_size = size, _state.font_weight = weight, _state.font_italic = italic;
     }
     void set_text_align(std::string_view align);
+    // For a run of a page; else text is a paragraph from left to right
+    void set_run(const TextSpacing& spacing, TextFlow flow) { _state.run = true, _state.spacing = spacing, _state.flow = flow; }
     void set_text_baseline(std::string_view baseline);
 
     // Rectangles
@@ -175,6 +177,9 @@ private:
         std::shared_ptr<const FontFamilyList> font_families;
         std::string text_align = "start";
         std::string text_baseline = "alphabetic";
+        bool run = false;
+        TextSpacing spacing;
+        TextFlow flow;
     };
 
     void mark_mutated();

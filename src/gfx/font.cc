@@ -7,6 +7,7 @@
 #include "gfx/font_file.h"
 #include "gfx/image.h"
 #include "gfx/system_fonts.h"
+#include "gfx/text_run.h"
 #include "gfx/woff2.h"
 #include "abi/endian.h"
 #include "unicode/bidi.h"
@@ -15,6 +16,7 @@
 #include "common/decompress.h"
 #include "core/memory_profile.h"
 #include "core/str.h"
+#include "core/text.h"
 #include "core/thread_pool.h"
 
 #ifdef _WIN32
@@ -800,6 +802,7 @@ struct FontEngine::Impl {
     static constexpr uint32_t kFirstSequence = 0x110000u;
     std::vector<Sequence> sequences;
     std::map<Sequence, uint32_t> sequence_number;
+    RunShaper shaper;
 
     uint32_t number_of(Sequence seq) {
         if (const auto it = sequence_number.find(seq); it != sequence_number.end()) return it->second;
@@ -1518,7 +1521,8 @@ struct FontEngine::Impl {
 
     // `text` is a paragraph that runs from `base`, or a run of one direction if `one` says so
     std::vector<ShapedGlyph> shape_locked(std::string_view text, FontFamily fam, float size_px, int weight, bool italic,
-                                          const FontFamilyList* families, TextDirection base, bool one) {
+                                          const FontFamilyList* families, TextFlow flow, bool one) {
+        const TextDirection base = flow.direction;
         std::vector<ShapedGlyph> out;
         if (base != TextDirection::Rtl) {
             auto& tbl = get_ascii_table_locked(fam, size_px, weight, italic, families);
@@ -1529,7 +1533,8 @@ struct FontEngine::Impl {
         std::vector<TextItem> items;
         const auto part = [&](size_t from, size_t to, bool right) {
             read_locked(text, from, to, right, items);
-            place_locked(items, fam, size_px, weight, italic, families, pen, out);
+            if (needs_rules(items)) place_by_rules_locked(text, flow, from, to, items, fam, size_px, weight, italic, families, pen, out);
+            else place_locked(items, fam, size_px, weight, italic, families, pen, out);
         };
         if (one && base != TextDirection::Auto) part(0, text.size(), base == TextDirection::Rtl);
         else if (base != TextDirection::Rtl && utf8::data::all_left(text.data(), text.size())) part(0, text.size(), false);
@@ -1538,13 +1543,117 @@ struct FontEngine::Impl {
         return out;
     }
 
+    // Joined letters, marks, and text from right to left
+    static bool needs_rules(const std::vector<TextItem>& items) {
+        return std::any_of(items.begin(), items.end(), [](const TextItem& t) {
+            return t.right || (t.cp >= 0x300u && t.cp < kFirstSequence && !default_ignorable(t.cp) && (utf8::is_mark(t.cp) || utf8::joining(t.cp) != utf8::Join::U));
+        });
+    }
+
+    // For text[from, to), which has one direction
+    void place_by_rules_locked(std::string_view text, TextFlow flow, size_t from, size_t to, const std::vector<TextItem>& items, FontFamily fam, float size_px,
+                               int weight, bool italic, const FontFamilyList* families, float& pen_x, std::vector<ShapedGlyph>& out) {
+        if (items.empty()) return;
+        const bool right = items[0].right;
+        std::vector<utf8::JoinedForm> forms(items.size());
+        if (std::any_of(items.begin(), items.end(), [](const TextItem& t) { return t.cp >= 0x600u && t.cp < kFirstSequence && utf8::joining(t.cp) != utf8::Join::U; })) {
+            constexpr std::string_view joiner = "\u200D"; // stands for the letter beyond the end
+            std::string around;
+            if (flow.joins_before) around += joiner;
+            const size_t before = around.size();
+            if (flow.joins_before || flow.joins_after) around += text;
+            if (flow.joins_after) around += joiner;
+            const std::string_view whole = around.empty() ? text : std::string_view(around);
+            size_t i = 0;
+            utf8::joined_forms(whole.data(), whole.size(), from + before, to + before, [&](size_t at, uint32_t, utf8::JoinedForm form) {
+                while (i < items.size() && items[i].at + before < at) ++i;
+                if (i < items.size() && items[i].at + before == at) forms[i] = form;
+            });
+        }
+
+        struct Laid {
+            ShapedGlyph glyph;
+            CharMetrics m;
+            bool mark = false;
+        };
+        std::vector<Laid> laid; // in the order of the text
+        CharTable& table = get_char_table_locked(fam, size_px, weight, italic, families);
+        const int px = to_px(size_px);
+        const auto metrics = [&](uint32_t cp) { return char_locked(table, cp, fam, size_px, weight, italic, families); };
+        FaceRef face;
+        std::vector<RunCharacter> run;
+        std::vector<uint32_t> places;
+        std::vector<RunGlyph> glyphs;
+        const auto flush = [&](utf8::Script script) {
+            if (!run.empty()) {
+                const FontFile& file = *face->file;
+                const float scale = file.scale(face->em(px));
+                shaper.shape(file, {script, right, !families || families->ligatures, kerns(families)}, run, glyphs);
+                for (const RunGlyph& g : glyphs) {
+                    const RunCharacter& c = run[g.from];
+                    uint32_t code = c.cp;
+                    CharMetrics m = metrics(code);
+                    if (m.face != face || m.gid != g.gid) {
+                        Sequence seq{{}, g.gid, file.identity()};
+                        if (m.face != face) seq.characters.push_back(run[0].cp); // which leads to the font
+                        seq.characters.push_back(c.cp);
+                        code = number_of(std::move(seq));
+                        m = metrics(code);
+                    }
+                    const bool mark = g.kind == 3;
+                    const float advance = mark ? 0.0f : m.advance + static_cast<float>(g.advance - glyph_units(file, g.gid)) * scale;
+                    laid.push_back({{code, 0.0f, advance, static_cast<float>(g.x) * scale, static_cast<float>(g.y) * scale, places[g.from], right}, std::move(m), mark});
+                }
+            }
+            run.clear();
+            places.clear();
+            face = nullptr;
+        };
+        size_t i = 0;
+        utf8::script_runs(text.data() + from, to - from, [&](size_t, size_t end, utf8::Script script) {
+            for (; i < items.size() && items[i].at < from + end; ++i) {
+                const uint32_t cp = right && items[i].cp < kFirstSequence ? utf8::mirrored(items[i].cp) : items[i].cp;
+                if (face && cp < kFirstSequence) {
+                    const bool hidden = default_ignorable(cp);
+                    const uint32_t gid = hidden || utf8::is_mark(cp) ? face->file->glyph_index(cp) : 0;
+                    if (gid || hidden) { // in the font of the letter before
+                        run.push_back({cp, gid, forms[i]});
+                        places.push_back(items[i].at);
+                        continue;
+                    }
+                }
+                CharMetrics m = metrics(cp);
+                if (cp >= kFirstSequence || !m.face || !m.gid) {
+                    flush(script);
+                    laid.push_back({{cp, 0.0f, m.advance, 0.0f, 0.0f, items[i].at, right}, std::move(m), false});
+                    continue;
+                }
+                if (m.face != face) {
+                    flush(script);
+                    face = m.face;
+                }
+                run.push_back({cp, m.gid, forms[i]});
+                places.push_back(items[i].at);
+            }
+            flush(script);
+        });
+
+        if (right) std::reverse(laid.begin(), laid.end());
+        const Laid* prev = nullptr;
+        for (const Laid& l : laid) { // fonts without GPOS have pairs from left to right
+            if (!l.mark) {
+                if (prev && kerns(families) && l.m.face && !l.m.face->kern->gpos) pen_x += pair_kerning(prev->m, l.m, px);
+                prev = &l;
+            }
+            out.push_back(l.glyph);
+            out.back().x = pen_x;
+            pen_x += l.glyph.advance;
+        }
+    }
+
     void place_locked(std::vector<TextItem>& items, FontFamily fam, float size_px, int weight, bool italic,
                       const FontFamilyList* families, float& pen_x, std::vector<ShapedGlyph>& out) {
         if (joins(families)) join_ligatures_locked(items, fam, size_px, weight, italic, families);
-        if (!items.empty() && items[0].right) {
-            std::reverse(items.begin(), items.end());
-            for (TextItem& item : items) if (item.cp < kFirstSequence) item.cp = utf8::mirrored(item.cp);
-        }
         const auto& ascii = get_ascii_table_locked(fam, size_px, weight, italic, families);
         CharTable& table = get_char_table_locked(fam, size_px, weight, italic, families);
         const int px = to_px(size_px);
@@ -1802,7 +1911,7 @@ std::vector<ShapedGlyph> FontEngine::layout_text(std::string_view utf8_text, Fon
     }
     std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
-    return _impl->shape_locked(utf8_text, fam, size_px, weight, italic, families, base_dir, false);
+    return _impl->shape_locked(utf8_text, fam, size_px, weight, italic, families, {base_dir}, false);
 }
 
 float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float size_px, int weight, bool italic,
@@ -1826,7 +1935,7 @@ float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float
     const float w = Impl::ascii_width(tbl, utf8_text, i);
     if (i == n && !right) return w;
 
-    const auto laid = _impl->shape_locked(utf8_text, fam, size_px, weight, italic, families, flow.direction, true);
+    const auto laid = _impl->shape_locked(utf8_text, fam, size_px, weight, italic, families, flow, true);
     return laid.empty() ? 0.0f : laid.back().x + laid.back().advance;
 }
 
@@ -1842,7 +1951,105 @@ std::vector<ShapedGlyph> FontEngine::shape_text(std::string_view text, FontFamil
     }
     std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
-    return _impl->shape_locked(text, fam, size_px, weight, italic, families, flow.direction, true);
+    return _impl->shape_locked(text, fam, size_px, weight, italic, families, flow, true);
+}
+
+void space_glyphs(std::vector<ShapedGlyph>& glyphs, std::string_view text, const TextSpacing& spacing, float scale) {
+    if (!spacing.any() || glyphs.empty()) return;
+    std::vector<size_t> order(glyphs.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return glyphs[a].at < glyphs[b].at; });
+    // Each letter as readers see it is spaced once, also if several are one glyph
+    std::vector<float> more(glyphs.size(), 0.0f);
+    size_t at = 0;
+    for (size_t k = 0; k < order.size(); ++k) {
+        const size_t end = k + 1 < order.size() ? glyphs[order[k + 1]].at : text.size();
+        size_t next = at;
+        for (; next < end; next = next_grapheme(text, next));
+        more[order[k]] = spacing.of(text.substr(at, next - at)) * scale;
+        at = next;
+    }
+    float moved = 0.0f;
+    for (size_t i = 0; i < glyphs.size(); ++i) {
+        glyphs[i].x += moved;
+        moved += more[i];
+    }
+}
+
+struct FontEngine::Cluster {
+    size_t from = 0, to = 0;
+    float left = 0.0f, right = 0.0f;
+    bool rtl = false;
+};
+
+std::vector<FontEngine::Cluster> FontEngine::clusters(std::string_view text, const TextFont& font) {
+    std::vector<Cluster> out;
+    auto glyphs = shape_text(text, font.family, font.size_px, font.weight, font.italic, font.families, font.flow);
+    if (glyphs.empty()) return out;
+    const float end = glyphs.back().x + glyphs.back().advance + (font.spacing.any() ? font.spacing.of(text) : 0.0f);
+    space_glyphs(glyphs, text, font.spacing);
+    struct Part { size_t at; float left, right; bool rtl; };
+    std::vector<Part> parts;
+    for (size_t i = 0; i < glyphs.size(); ++i) {
+        const float right = i + 1 < glyphs.size() ? glyphs[i + 1].x : end;
+        if (right > glyphs[i].x) parts.push_back({glyphs[i].at, glyphs[i].x, right, glyphs[i].rtl});
+    }
+    std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.at < b.at; });
+    size_t k = 0, first = 0; // `first`: the cluster whose glyphs the following ones share
+    const auto share = [&] {
+        const size_t n = out.size() - first;
+        if (n < 2) return;
+        const Cluster all = out[first];
+        const float w = (all.right - all.left) / static_cast<float>(n);
+        for (size_t i = 0; i < n; ++i) {
+            Cluster& c = out[first + i];
+            c.rtl = all.rtl;
+            c.left = all.left + w * static_cast<float>(all.rtl ? n - 1 - i : i);
+            c.right = c.left + w;
+        }
+    };
+    for (size_t at = 0; at < text.size();) {
+        Cluster c{at, next_grapheme(text, at)};
+        if (k < parts.size() && parts[k].at < c.to) {
+            share();
+            first = out.size();
+            c.left = parts[k].left, c.right = parts[k].right, c.rtl = parts[k].rtl;
+            for (; k < parts.size() && parts[k].at < c.to; ++k) c.left = std::min(c.left, parts[k].left), c.right = std::max(c.right, parts[k].right);
+        }
+        at = c.to;
+        out.push_back(c);
+    }
+    share();
+    return out;
+}
+
+float FontEngine::text_x(std::string_view text, size_t byte, const TextFont& font) {
+    const auto all = clusters(text, font);
+    for (const Cluster& c : all) if (byte < c.to) return c.rtl ? c.right : c.left;
+    return all.empty() ? 0.0f : all.back().rtl ? all.back().left : all.back().right;
+}
+
+size_t FontEngine::text_at(std::string_view text, float x, const TextFont& font, bool letter) {
+    const Cluster* best = nullptr;
+    float away = 0.0f;
+    const auto all = clusters(text, font);
+    for (const Cluster& c : all) {
+        const float d = std::max({0.0f, c.left - x, x - c.right});
+        if (!best || d < away) best = &c, away = d;
+    }
+    if (!best) return 0;
+    return letter || (x < (best->left + best->right) * 0.5f) != best->rtl ? best->from : best->to;
+}
+
+std::vector<std::pair<float, float>> FontEngine::text_parts(std::string_view text, size_t from, size_t to, const TextFont& font) {
+    std::vector<std::pair<float, float>> out, all;
+    for (const Cluster& c : clusters(text, font)) if (c.to > from && c.from < to && c.right > c.left) all.emplace_back(c.left, c.right);
+    std::sort(all.begin(), all.end());
+    for (const auto& [l, r] : all) {
+        if (!out.empty() && l <= out.back().second + 0.01f) out.back().second = std::max(out.back().second, r);
+        else out.emplace_back(l, r);
+    }
+    return out;
 }
 
 namespace {

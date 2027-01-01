@@ -76,14 +76,28 @@ struct Letter {
     bool mark;
 };
 
+// The old character for a Hebrew letter with a point, which Unicode does not compose, or 0
+uint32_t pointed_letter(uint32_t letter, uint32_t point) {
+    std::vector<uint32_t> want, parts;
+    utf8::decompose(letter, false, [&](uint32_t c) { want.push_back(c); });
+    want.push_back(point);
+    for (uint32_t c = 0xFB1Du; c <= 0xFB4Eu; ++c) {
+        parts.clear();
+        utf8::decompose(c, false, [&](uint32_t p) { parts.push_back(p); });
+        if (parts == want) return c;
+    }
+    return 0;
+}
+
 // A letter and its mark become one where the font has it (UAX 15)
-void compose(const FontFile& font, std::vector<Letter>& text) {
+void compose(const FontFile& font, bool places_marks, std::vector<Letter>& text) {
     size_t w = 0, base = SIZE_MAX;
     uint8_t last = 0;
     for (const Letter& l : text) {
         const uint8_t order = utf8::combining_class(l.cp);
         if (l.mark && base != SIZE_MAX && (last == 0 || last < order)) {
-            const uint32_t both = utf8::compose(text[base].cp, l.cp);
+            uint32_t both = utf8::compose(text[base].cp, l.cp);
+            if (!both && !places_marks && utf8::script(l.cp) == utf8::Script::Hebrew) both = pointed_letter(text[base].cp, l.cp);
             if (const uint32_t gid = both ? font.glyph_index(both) : 0) {
                 text[base].cp = both;
                 text[base].gid = gid;
@@ -153,6 +167,8 @@ void center_marks(const FontFile& font, std::vector<RunGlyph>& run, bool right) 
 
 } // namespace
 
+int32_t glyph_units(const FontFile& font, uint32_t gid) { return static_cast<int32_t>(std::lround(font.advance(gid, 1.0f) / font.scale(1.0f))); }
+
 void RunShaper::shape(const FontFile& font, const RunStyle& style, const std::vector<RunCharacter>& text, std::vector<RunGlyph>& out) {
     out.clear();
     const auto key = std::make_tuple(font.identity(), style.script, style.ligatures, style.kerning);
@@ -163,7 +179,7 @@ void RunShaper::shape(const FontFile& font, const RunStyle& style, const std::ve
     std::vector<Letter> letters;
     letters.reserve(text.size());
     for (size_t i = 0; i < text.size(); ++i) letters.push_back({text[i].cp, text[i].gid, static_cast<uint32_t>(i), text[i].form, utf8::is_mark(text[i].cp)});
-    compose(font, letters);
+    compose(font, plan.marks, letters);
     if (style.script == utf8::Script::Arabic) order_marks(letters);
     if (joined_script(style.script) && !has_forms(plan)) use_old_forms(font, letters);
 
@@ -181,7 +197,7 @@ void RunShaper::shape(const FontFile& font, const RunStyle& style, const std::ve
     }
     substitute_glyphs(tables, plan, out);
     std::erase_if(out, [](const RunGlyph& g) { return g.ignorable; });
-    for (RunGlyph& g : out) g.advance = static_cast<int32_t>(std::lround(font.advance(g.gid, 1.0f) / font.scale(1.0f)));
+    for (RunGlyph& g : out) g.advance = glyph_units(font, g.gid);
     place_glyphs(tables, plan, out, style.right);
     if (!plan.marks) center_marks(font, out, style.right);
 }

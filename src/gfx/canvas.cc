@@ -803,7 +803,9 @@ Canvas2D::TextRun Canvas2D::layout(std::string_view text, FontEngine& fonts) con
     TextRun run;
     const float size = std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx);
     run.unit = _state.font_size / size;
-    run.glyphs = fonts.layout_text(text, _state.font_family, size, _state.font_weight, _state.font_italic, TextDirection::Auto, _state.font_families.get());
+    run.glyphs = _state.run ? fonts.shape_text(text, _state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get(), _state.flow)
+                            : fonts.layout_text(text, _state.font_family, size, _state.font_weight, _state.font_italic, TextDirection::Ltr, _state.font_families.get());
+    space_glyphs(run.glyphs, text, _state.spacing, 1.0f / run.unit);
     for (const ShapedGlyph& g : run.glyphs) run.width = std::max(run.width, (g.x + g.advance) * run.unit);
     run.fm = fonts.metrics(_state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get());
     run.fm.ascent *= run.unit;
@@ -829,7 +831,7 @@ CanvasTextMetrics Canvas2D::measure_text(std::string_view text, FontEngine& font
     for (const ShapedGlyph& sg : run.glyphs) {
         const auto g = fonts.glyph_shared(sg.codepoint, _state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get());
         if (!g || g->width <= 0 || g->height <= 0) continue;
-        const float gx = sg.x + static_cast<float>(g->bearing_x), gy = -static_cast<float>(g->bearing_y);
+        const float gx = sg.x + sg.dx + static_cast<float>(g->bearing_x), gy = -sg.dy - static_cast<float>(g->bearing_y);
         x0 = any ? std::min(x0, gx) : gx;
         y0 = any ? std::min(y0, gy) : gy;
         x1 = any ? std::max(x1, gx + static_cast<float>(g->width)) : gx + static_cast<float>(g->width);
@@ -859,7 +861,7 @@ std::vector<Subpath> Canvas2D::text_paths(const TextRun& run, float x, float y, 
         }
         for (const Subpath& sp : *slot) {
             Subpath o = sp;
-            for (auto& p : o.pts) p = {x + (g.x * run.unit + p.first * k) * squeeze, y + p.second * k};
+            for (auto& p : o.pts) p = {x + ((g.x + g.dx) * run.unit + p.first * k) * squeeze, y - g.dy * run.unit + p.second * k};
             out.push_back(std::move(o));
         }
     }
@@ -911,8 +913,8 @@ void Canvas2D::draw_text(std::string_view text, float x, float y, FontEngine& fo
     for (const ShapedGlyph& sg : run.glyphs) {
         Placed p{fonts.glyph_shared(sg.codepoint, _state.font_family, px, _state.font_weight, _state.font_italic, _state.font_families.get()), 0, 0};
         if (!p.g || p.g->width <= 0 || p.g->height <= 0 || p.g->color) continue;
-        p.x = whole(pen.first + sg.x * run.unit * m.a) + p.g->bearing_x;
-        p.y = whole(pen.second) - p.g->bearing_y;
+        p.x = whole(pen.first + (sg.x + sg.dx) * run.unit * m.a) + p.g->bearing_x;
+        p.y = whole(pen.second - sg.dy * run.unit * m.a) - p.g->bearing_y;
         bounds = {std::min(bounds.x0, p.x), std::min(bounds.y0, p.y),
                   std::max(bounds.x1, p.x + p.g->width), std::max(bounds.y1, p.y + p.g->height)};
         glyphs.push_back(std::move(p));
