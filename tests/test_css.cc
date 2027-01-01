@@ -4625,6 +4625,43 @@ void test_frame_media_queries() {
 
 } // namespace
 
+// CSS Sizing 3, 5.2.1: a percentage in min-width is nothing and in max-width no limit when a box is measured for its parent
+void test_relative_limits_by_content() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:10px/10px monospace;width:420px}.g{display:flex;flex-flow:wrap;gap:8px;width:fit-content;border:1px solid}.g>*{flex:1 1 auto;height:10px;background:#ccc}.g i{display:block;width:80px}</style><body>
+<div class=g style="min-width:300px"><b style="min-width:calc(50% - 4px)"><i></i></b><b style="min-width:calc(50% - 4px)"><i></i></b></div>
+<div class=g><b style="min-width:calc(50% - 4px)"><i></i></b><b style="min-width:calc(50% - 4px)"><i></i></b></div>
+<div class=g><b style="min-width:50%"><i></i></b><b style="min-width:50%"><i></i></b></div>
+<div class=g><b style="min-width:calc(10% + 100px)"><i></i></b><b><i></i></b></div>
+<div class=g><b style="max-width:50%"><i></i></b><b><i></i></b></div>
+<div class=g><b style="max-width:calc(10% + 20px)"><i></i></b><b><i></i></b></div>
+<div class=g style="flex-wrap:nowrap"><b style="min-width:calc(50% - 4px)"><i></i></b><b style="min-width:calc(50% + 4px)"><i></i></b></div>
+<div class=g style="display:block"><b style="display:block;min-width:calc(50% + 100px)"><i></i></b></div>
+<div class=g style="display:block"><b style="display:inline-block;min-width:calc(50% + 100px)"><i></i></b></div>
+<div class=g style="display:inline-block"><b style="display:inline-block;min-width:calc(50% - 4px)"><i></i></b><b style="display:inline-block;min-width:50%"><i></i></b></div>
+<div class=g style="display:grid"><b style="min-width:calc(50% + 100px)"><i></i></b></div>
+<div class=g><b style="width:50%"><i></i></b><b style="width:calc(50% + 10px)"><i></i></b></div>
+<div class=g><b style="flex-basis:50%"><i></i></b><b style="flex-basis:calc(50% + 10px)"><i></i></b></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.g')].map((e,i)=>i+': '+[e,...e.children].map(x=>x.offsetLeft+','+(x.offsetTop-e.offsetTop)+' '+x.getBoundingClientRect().width.toFixed(1)+'x'+x.offsetHeight).join(' | ')).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0: 0,0 302.0x12 | 1,1 146.0x10 | 155,1 146.0x10
+1: 0,0 170.0x12 | 1,1 80.0x10 | 89,1 80.0x10
+2: 0,0 170.0x30 | 1,1 168.0x10 | 1,19 168.0x10
+3: 0,0 190.0x30 | 1,1 188.0x10 | 1,19 188.0x10
+4: 0,0 170.0x12 | 1,1 80.0x10 | 89,1 80.0x10
+5: 0,0 170.0x12 | 1,1 36.8x10 | 46,1 123.2x10
+6: 0,0 170.0x12 | 1,1 80.0x10 | 89,1 88.0x10
+7: 0,0 102.0x12 | 1,1 150.0x10
+8: 0,0 102.0x14 | 1,1 150.0x10
+9: 0,0 162.0x14 | 1,1 80.0x10 | 81,1 80.0x10
+10: 0,0 102.0x12 | 1,1 150.0x10
+11: 0,0 170.0x30 | 1,1 168.0x10 | 1,19 168.0x10
+12: 0,0 170.0x30 | 1,1 168.0x10 | 1,19 168.0x10)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -4902,6 +4939,7 @@ void run_css_tests() {
     test_scrollable_overflow();
     test_blocks_in_inline_elements();
     test_widths_by_content();
+    test_relative_limits_by_content();
     test_display_and_white_space_parts();
     test_used_insets();
     test_extent_of_other_fonts();
