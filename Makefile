@@ -118,6 +118,11 @@ endif
 
 all: $(BUILD)/brwsr
 
+# The objects of rivr are made with its own copy of krnl's text library: both have to be the same
+ifneq ($(if $(filter 1,$(USE_RIVR_JS)),$(shell cmp krnl/lib/unicode/copy.h rivr/lib/unicode/copy.h 2>&1)),)
+$(error krnl and rivr have two versions of lib/unicode)
+endif
+
 # rivr's Makefile knows its sources: always ask it, an unchanged library causes no further work
 FORCE:
 rivr/$(RIVR_BUILD)/librivr-host.a: FORCE
