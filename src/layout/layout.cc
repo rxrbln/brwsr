@@ -2820,6 +2820,24 @@ struct LayoutCtx {
         return l.unit == Length::Unit::MaxContent || widest <= room ? widest : std::max(room, measure(false));
     }
 
+    // CSS Flexbox 9.9.3: what a flex item adds to the width of its row by the content. `w` is its own contribution; a length
+    // as flex basis is the most if it cannot grow, and the least if it cannot shrink
+    __attribute__((noinline)) float flex_contribution(const Node* k, const ComputedStyle& st, float w, float room, int depth) {
+        const Length& basis = st.flex_basis;
+        if ((st.flex_grow > 0.0f && st.flex_shrink > 0.0f) || basis.is_auto() || basis.is_intrinsic() || is_pct_len(basis)) return w;
+        const float pad = paddings_w(st, 0.0f) + st.border_left + st.border_right, own = w;
+        const auto px = [&](const Length& l) { return std::max(0.0f, len(l, room, st.font_size)) + (st.box_sizing == BoxSizing::ContentBox ? pad : 0.0f); };
+        if (st.flex_grow <= 0.0f) w = std::min(w, px(basis));
+        if (st.flex_shrink <= 0.0f) w = std::max(w, px(basis));
+        const auto scrolls = [](Overflow o) { return o != Overflow::Visible && o != Overflow::Clip; };
+        if (w < own && st.min_width.is_auto() && !scrolls(st.overflow_x) && !scrolls(st.overflow_y)) { // 4.5: the automatic minimum
+            float least = st.width.is_auto() ? compute_min_content_width(k, room, depth) : width_by_content(k, {0.0f, 0.0f, Length::Unit::MinContent}, room);
+            if (!st.width.is_auto() && !st.width.is_intrinsic() && !is_pct_len(st.width)) least = std::min(least, px(st.width));
+            w = std::max(w, std::min(least, own));
+        }
+        return clamp_intrinsic_w(k, st, w, pad, room, true, true);
+    }
+
     // CSS Grid L1 §7.3 & §8.3: axis line-name lookup combining explicit `[line-name]` tracks
     // and implicit `<area-name>-start` / `<area-name>-end` lines from `grid-template-areas`.
     struct GridAxisLines {
@@ -3091,6 +3109,7 @@ struct LayoutCtx {
             return clamp_intrinsic_w(node, st, w, pad, max_w, true, depth > 0);
         }
         if (atomic) return compute_intrinsic_width(node, max_w, depth, true);
+        if (!ignore_own_width && node != bare && st.width.unit == Length::Unit::MaxContent) return clamp_intrinsic_w(node, st, width_by_content(node, st.width, max_w), pad, max_w, true, depth > 0);
         if (st.container_type != ContainerType::Normal) return clamp_intrinsic_w(node, st, pad, pad, max_w, true, depth > 0);
         float inner_max = std::max(0.0f, max_w - pad);
         if (st.display == Display::Table) return measure_table(build_table(node), st, inner_max).min_sum + pad;
@@ -3113,7 +3132,9 @@ struct LayoutCtx {
                     const auto& kst = style_of(k);
                     if (kst.display == Display::None) continue;
                     float kmar = margins_w(kst);
-                    kw = compute_min_content_width(k, inner_max, depth + 1) + kmar;
+                    kw = compute_min_content_width(k, inner_max, depth + 1);
+                    if (is_row && nowrap) kw = flex_contribution(k, kst, kw, inner_max, depth + 1);
+                    kw += kmar;
                 }
                 if (is_row && nowrap) {
                     if (cnt > 0) res += gap_of(st.col_gap, 0.0f, st);
@@ -3264,6 +3285,8 @@ struct LayoutCtx {
                 return clamp_intrinsic_w(node, st, w, pad, max_w, unconstrained, depth > 0);
             }
         }
+        if (node != bare && st.width.unit == Length::Unit::MinContent && !replaced(node) && !is_control(node))
+            return clamp_intrinsic_w(node, st, width_by_content(node, st.width, max_w), pad, max_w, unconstrained, depth > 0);
         // CSS Containment 3: the size of a container does not depend on what is in it
         if (st.container_type != ContainerType::Normal && !replaced(node) && !is_control(node)) return clamp_intrinsic_w(node, st, pad, pad, max_w, unconstrained, depth > 0);
         if (node->is_element() && (is_img(node) || node->tag == "svg" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
@@ -3317,7 +3340,7 @@ struct LayoutCtx {
         if (st.display == Display::Flex || st.display == Display::InlineFlex) {
             std::vector<const Node*> kids;
             collect_flow_children(node, kids);
-            float content_sum = 0.0f;
+            float content_sum = 0.0f, widest = 0.0f;
             bool is_row = (st.flex_dir == FlexDir::Row || st.flex_dir == FlexDir::RowReverse);
             size_t cnt = 0;
             for (const Node* k : kids) {
@@ -3336,16 +3359,11 @@ struct LayoutCtx {
                     float kmar = margins_w(kst);
                     bool child_unc = unconstrained || (is_row && kst.flex_shrink <= 0.0f);
                     bool c_indep = true;
-                    float kiw = compute_intrinsic_width(k, inner_max, depth + 1, child_unc, &c_indep);
+                    const float own = compute_intrinsic_width(k, inner_max, depth + 1, child_unc, &c_indep);
                     if (!c_indep) indep = false;
-                    if (is_row && !kst.flex_basis.is_auto() && !kst.flex_basis.is_intrinsic() &&
-                        kst.flex_basis.unit != Length::Unit::Percent && kst.flex_basis.unit != Length::Unit::Calc) {
-                        const float khpb = paddings_w(kst, 0.0f) + kst.border_left + kst.border_right;
-                        float fb = len(kst.flex_basis, inner_max, kst.font_size);
-                        if (kst.box_sizing == BoxSizing::ContentBox) fb += khpb;
-                        fb = clamp_intrinsic_w(k, kst, fb, khpb, inner_max, child_unc, true);
-                        kiw = (kst.flex_grow > 0.0f) ? std::max(kiw, fb) : fb;
-                    }
+                    const float kiw = is_row ? flex_contribution(k, kst, own, inner_max, depth + 1) : own;
+                    // More than one line is never narrower than the widest item
+                    if (kiw < own && st.flex_wrap != FlexWrap::NoWrap) widest = std::max(widest, compute_min_content_width(k, inner_max, depth + 1) + kmar);
                     kw = kiw + kmar;
                 }
                 if (is_row) {
@@ -3356,7 +3374,7 @@ struct LayoutCtx {
                 }
                 ++cnt;
             }
-            return clamp_intrinsic_w(node, st, pad + std::max(0.0f, content_sum), pad, max_w, unconstrained, depth > 0);
+            return clamp_intrinsic_w(node, st, pad + std::max(widest, content_sum), pad, max_w, unconstrained, depth > 0);
         }
 
         // For grid / inline-grid containers, estimate shrink-to-fit width from column tracks & children
@@ -4066,15 +4084,12 @@ struct LayoutCtx {
                 if (fi.max_w < fi.min_w) fi.max_w = fi.min_w;
 
                 const bool unc_basis = (cst.flex_shrink <= 0.0f) ||
-                                       (cst.flex_basis.unit == Length::Unit::MaxContent) ||
                                        (cst.flex_basis.is_auto() && cst.width.unit == Length::Unit::MaxContent);
                 if (!cst.flex_basis.is_auto() && !cst.flex_basis.is_intrinsic()) {
                     fi.basis = len(cst.flex_basis, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.basis += hpb;
-                } else if (cst.flex_basis.unit == Length::Unit::MinContent) {
-                    fi.basis = compute_min_content_width(n, content_w);
-                } else if (cst.flex_basis.unit == Length::Unit::MaxContent) {
-                    fi.basis = compute_intrinsic_width(n, content_w, 0, true);
+                } else if (cst.flex_basis.is_intrinsic()) {
+                    fi.basis = width_by_content(n, cst.flex_basis, content_w);
                 } else if (!cst.width.is_auto() && !cst.width.is_intrinsic()) {
                     fi.basis = len(cst.width, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.basis += hpb;

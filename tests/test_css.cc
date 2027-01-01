@@ -8145,6 +8145,77 @@ void test_sizes_of_missing_pictures() {
     }
 }
 
+// CSS Flexbox 9.9.3: the width of a row by its content, and the widths of its items. The values are those of Chromium
+void test_flex_rows_by_content() {
+    Browser b(1280, 744, true);
+    b.load_html("<!DOCTYPE html><style>body{margin:0;font:16px/20px monospace;width:1000px}p{margin:0}</style><div id=d></div>", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{
+const T={'flex:1 1 200px':'106,58,48 106,106,106 77,58,19 58,58,58',
+'flex:0 0 200px':'400,200,200 400,200,200 400,200,200 58,200,200',
+'flex:0 1 200px':'106,58,48 106,106,106 77,58,19 58,58,58',
+'flex:1 0 200px':'400,200,200 400,200,200 400,200,200 58,200,200',
+'flex:1 1 20px':'106,58,48 106,58,48 77,58,19 58,58,58',
+'flex:0 0 20px':'78,58,20 78,58,20 78,58,20 58,58,20',
+'flex:0 1 20px':'77,58,19 77,58,20 77,58,19 58,58,20',
+'flex:1 0 20px':'107,58,49 107,58,49 78,58,20 58,58,58',
+'flex:1':'106,58,48 106,58,48 77,58,19 58,58,58',
+'flex:0 0 50%':'106,58,53 106,58,53 77,58,39 58,58,29',
+'flex:1 1 200px;width:90px':'180,90,90 180,180,180 180,90,90 90,90,90',
+'flex:0 0 200px;min-width:0':'400,200,200 400,200,200 400,200,200 58,200,200',
+'flex:1 1 200px;min-width:250px':'500,250,250 500,250,250 500,250,250 250,250,250',
+'flex:1 1 200px;max-width:100px':'106,58,48 106,100,100 77,58,19 58,58,58',
+'flex:0 0 200px;max-width:100px':'200,100,100 200,100,100 200,100,100 58,100,100',
+'flex:1 1 200px;padding:0 5px;box-sizing:border-box':'126,68,58 126,126,126 97,68,29 68,68,68',
+'flex:0 0 200px;padding:0 5px':'420,210,210 420,210,210 420,210,210 68,210,210',
+'flex:1 1 auto;width:150px':'300,150,150 300,150,150 300,150,150 150,150,150',
+'flex:0 1 20px;overflow:hidden':'39,20,20 58,20,20 39,20,20 58,20,20',
+'flex:0 0 content;width:150px':'300,87,19 300,87,19 300,87,19 150,87,19',
+'flex:0 0 max-content;width:20px':'40,87,19 40,87,19 40,87,19 20,87,19',
+'flex:0 1 0;min-width:0':'0,0,0 58,0,0 0,0,0 58,0,0',
+'flex:1 1 0':'106,58,48 106,58,48 77,58,19 58,58,58'};
+const U={'flex:none':'109,87,19 109,87,19 80,87,19 58,87,19',
+'flex:0 1 auto':'109,87,19 109,87,19 80,58,19 58,58,19',
+'flex:0 0 content':'109,87,19 109,87,19 80,87,19 58,87,19',
+'flex:1 0 content;width:30px':'63,87,19 63,87,63 63,87,19 30,87,30',
+'flex:0 1 max-content;width:30px':'63,41,19 63,63,19 63,41,19 30,30,19',
+'flex:0 1 min-content':'109,58,19 109,58,19 80,58,19 58,58,19',
+'flex:0 0 min-content':'109,58,19 109,58,19 80,58,19 58,58,19',
+'flex:1 1 min-content;width:200px':'403,219,181 403,219,181 403,219,181 200,118,79',
+'flex:0 0 50%':'109,58,54 109,58,54 80,58,40 58,58,29',
+'flex:1 0 50%':'109,58,54 109,109,109 80,58,40 58,58,58',
+'flex:1 1 50%':'109,58,48 109,109,109 80,58,19 58,58,58',
+'flex:0 1 30%;width:50px':'103,50,31 103,50,31 103,50,31 50,50,19',
+'flex:0 0 200px;min-width:250px':'503,250,250 503,250,250 503,250,250 250,250,250',
+'flex:0 1 200px;max-width:150px;min-width:0':'109,53,53 109,109,109 80,39,39 58,58,58',
+'flex:1 1 0;min-width:30px':'120,58,58 120,58,58 91,44,44 58,58,58',
+'flex:1 0 0':'109,58,48 109,58,48 80,58,19 58,58,58',
+'flex:0 0 0;min-width:0':'3,0,0 58,0,0 3,0,0 58,0,0',
+'flex:0 1 200px;margin:0 7px':'137,58,48 137,123,123 108,58,19 72,58,58',
+'flex:0 1 calc(100px + 20px)':'109,58,48 109,109,109 80,58,19 58,58,58',
+'flex:0 1 calc(100% - 20px)':'109,58,48 109,89,89 80,58,19 58,58,38',
+'flex:0 0 5em;overflow:auto':'163,80,80 163,80,80 163,80,80 58,80,80',
+'flex:1 1 200px;white-space:nowrap':'109,87,19 109,109,109 109,87,19 87,87,87',
+'width:60px;flex-shrink:0':'123,60,60 123,60,60 123,60,60 60,60,60',
+'width:60px;flex-grow:1':'123,60,60 123,60,60 123,60,60 60,60,60',
+'width:50%':'109,54,51 109,54,54 80,40,37 58,29,29',
+'flex:0 0 200px;width:50%':'403,200,200 403,200,200 403,200,200 58,200,200',
+'min-width:40%':'109,62,44 109,87,44 80,45,32 58,58,23',
+'flex:0 0 auto;max-width:50%':'109,54,19 109,54,19 80,40,19 58,29,19',
+'flex:0 1 300px;width:max-content':'109,58,48 109,109,109 109,58,48 87,87,87',
+'flex:0 1 20px;width:max-content':'80,58,19 87,58,20 80,58,19 87,58,20'};
+const bad=[];
+const run=(t,gap)=>{for(const k in t)t[k].split(' ').forEach((w,i)=>{
+d.style.cssText=i<2?'float:left':'width:min-content';
+d.innerHTML='<div style="display:flex;gap:'+gap+'px'+(i%2?';flex-wrap:wrap':'')+'"><p style="'+k+'">ab cdefgh</p><p style="'+k+'">xy</p></div>';
+const got=[d,...d.querySelectorAll('p')].map(x=>x.getBoundingClientRect().width);
+if(w.split(',').some((v,n)=>Math.abs(v-got[n])>1.1))bad.push(k+' '+i+' '+got+' not '+w)})};
+run(T,0);run(U,3);return bad.join('\n')})())_", &got, &e);
+    CHECK(got.empty() && e.empty());
+    if (!got.empty() || !e.empty()) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // getComputedStyle() has the properties of border images
 void test_border_image_names() {
     Browser b(1280, 744, true);
@@ -8502,6 +8573,7 @@ void run_css_tests() {
     test_extreme_columns();
     test_border_image_names();
     test_missing_pictures();
+    test_flex_rows_by_content();
     test_sizes_of_missing_pictures();
     test_pictures_of_new_styles();
     test_lines_in_columns();
