@@ -1322,7 +1322,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _meta_refresh = {};
     if (!_js.available()) open_document(parse_html(html, true), encoding);
     else if (_on_progress) show_preview(html, encoding);
-    if (_is_cancelled && _is_cancelled()) return false;
     bool more = false;
     if (!_doc) {
         open_document(std::make_unique<Document>(), encoding);
@@ -2741,6 +2740,8 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
     const Url& own = frame ? frame->url : _current_url; // what <base> is relative to
     const uint32_t client_id = frame ? _js.responsible_document_id(*static_cast<const Document*>(frame_root->owner_doc)) : 0u;
     const Url& client = frame ? client_url(client_id) : _current_url;
+    DocumentCsp csp = csp_of(document);
+    ReferrerPolicy referrer_policy = client_referrer_policy(client_id);
 
     const size_t scan_limit = std::min(html.size(), kMaxScanBytes);
 
@@ -2889,12 +2890,12 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
         const std::string_view csp_dir = dest == RequestDestination::Script  ? "script-src-elem"
                                          : dest == RequestDestination::Style ? "style-src-elem"
                                          : dest == RequestDestination::Image ? "img-src" : "";
-        if (!csp_dir.empty() && !csp_of(document).allows(csp_dir, u.str())) return false;
+        if (!csp_dir.empty() && !csp.allows(csp_dir, u.str())) return false;
         std::string k = u.str();
         if (!seen_res.insert(k).second) return false;
         const RequestMode mode = cors ? RequestMode::Cors : RequestMode::NoCors;
-        HttpRequest req = frame ? page_request(u, dest, mode, client, client_referrer_policy(client_id)) : page_request(u, dest, mode);
-        if (frame) req.policy.csp = redirect_csp(csp_of(document), dest);
+        HttpRequest req = page_request(u, dest, mode, client, referrer_policy);
+        req.policy.csp = redirect_csp(csp, dest);
         bool has_crossorigin = false;
         const std::string_view crossorigin = extract_attr(attrs, "crossorigin", &has_crossorigin);
         apply_crossorigin(req.policy, has_crossorigin, crossorigin);
@@ -2936,6 +2937,13 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
         }
         if (template_depth > 0) continue;
 
+        if (ascii_ieq(tname, "meta")) { // counts for what comes after it
+            const std::string_view rest = inner.substr(ne);
+            const std::string content = decode_html_entities(extract_attr(rest, "content"));
+            if (ascii_ieq(extract_attr(rest, "http-equiv"), "content-security-policy")) csp.append(content);
+            else if (ReferrerPolicy found{}; ascii_ieq(extract_attr(rest, "name"), "referrer") && parse_referrer_policy(content, found)) referrer_policy = found;
+            continue;
+        }
         if (ascii_ieq(tname, "style")) {
             pos = find_close_tag_icase(pos, "style");
             continue;
@@ -4844,15 +4852,13 @@ bool Browser::run_inline_script(Node* script) {
     if (!script_allowed(*script, {}, code)) return true;
     std::string err;
     bool ok;
+    const NodeRef around = _js.current_script();
+    _js.set_current_script(script);
     if (frame) {
         const std::string url = shown->url.str(); // the script can remove the frame
         ok = _js.eval_in_iframe(frame, code, url, &err);
-    } else {
-        const NodeRef around = _js.current_script();
-        _js.set_current_script(script);
-        ok = _js.eval(code, nullptr, &err, "<inline>");
-        _js.set_current_script(around);
-    }
+    } else ok = _js.eval(code, nullptr, &err, "<inline>");
+    _js.set_current_script(around);
     if (!ok && !err.empty()) {
         if (!frame) script_failed("<inline>", err, false);
         else std::fprintf(stderr, "[js-iframe] <inline>: %s\n", err.c_str());
@@ -5038,9 +5044,15 @@ void Browser::run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allo
     const std::shared_ptr<Document> doc = state()->doc_keepalive;
     const std::shared_ptr<DocumentParser> parser = state()->parser;
     const auto shown = [&] { return state() && state()->doc_keepalive == doc; };
+    bool started = false;
     for (bool more = true; more && shown();) {
         auto& noted = doc->inserted_scripts;
         if (std::any_of(noted.begin(), noted.end(), blocks_parser)) {
+            if (!std::exchange(started, true)) {
+                _js.start_frame(_doc->find_by_node_id(frame_id));
+                _js.set_ready_state(_doc->find_by_node_id(frame_id), "loading", state()->url.str());
+                if (!shown()) break;
+            }
             sync_iframe_stylesheets(_doc->find_by_node_id(frame_id), *state(), deadline_ms);
             run_iframe_scripts(frame_id, deadline_ms, allow_remote, true);
             if (!shown()) break;
@@ -5048,7 +5060,9 @@ void Browser::run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allo
         more = parser->next();
         note_markup(*doc, *parser);
     }
-    if (shown()) state()->parser.reset();
+    if (!shown()) return;
+    state()->parser.reset();
+    if (!started) _js.start_frame(_doc->find_by_node_id(frame_id));
 }
 
 // document.write(): true if the parser took the text
@@ -6868,7 +6882,9 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             const std::shared_ptr<DocumentParser> parser = blocking_only ? sit->second.parser : nullptr;
             std::optional<DocumentParser::ScriptRun> written;
             if (parser) written.emplace(*parser);
+            _js.set_current_script(is_module ? nullptr : sc);
             const bool ok = _js.eval_in_iframe(rn, code, eval_url, &err, is_module);
+            _js.set_current_script(nullptr);
             written.reset();
             if (!ok && !err.empty()) {
                 std::fprintf(stderr, "[js-iframe] %s: %s\n", sc_url.str().c_str(), err.c_str());
@@ -7199,7 +7215,6 @@ void Browser::load_iframes(bool allow_remote) {
         }
         const Url iframe_doc_url = saved.url;
         _js.frame_loaded(n, iframe_doc_url.str(), saved.width, saved.height);
-        _js.set_ready_state(n, "loading", iframe_doc_url.str());
 
         // Execute inline, external, and dynamically-inserted <script> tags inside this iframe's
         // Window/Document realm (bounded rounds + per-iframe budget).

@@ -321,6 +321,7 @@ public:
     Node* frame_element(const Document& doc) const;
     // The browser has put a document into the frame. Its first script comes after this.
     void frame_loaded(Node* iframe, std::string_view url, int viewport_w, int viewport_h);
+    void start_frame(Node* iframe); // its runtime, if what is parsed so far has scripts
     void frame_resized(const Node& iframe, int viewport_w, int viewport_h); // its scripts hear of it with the next tick
     // For tests, slow: nothing that a runtime can reach belongs to another one
     bool runtimes_are_separate();

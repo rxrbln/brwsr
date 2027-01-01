@@ -1919,6 +1919,18 @@ std::vector<std::string> extract_top_level_decls(std::string_view code, bool var
     return out;
 }
 
+// document.currentScript of the document with this root
+JSVal script_running_in(DomBridge* br, const Node* root) {
+    Node* script = br->engine->current_script;
+    return script && root && script->owner_doc && script->owner_doc->root.get() == root ? wrap_node(br, script) : JS_NULL;
+}
+
+// Null before the parser has come to it
+Node* body_element(const Document& doc) {
+    Node* body = doc.body();
+    return body && body != doc.document_element() ? body : nullptr;
+}
+
 JSVal make_native_fn(JSRuntime* rt, JSNativeFn fn, const char* name, bool pin = false) {
     JSClosure* cl = rt->newClosure(nullptr, fn);
     cl->nativeName = name;
@@ -9233,8 +9245,8 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
       const off = new Set(Array.from(ctor.disabledFeatures || [], String));
       this._flags.set(k, { form: !!ctor.formAssociated, noInternals: off.has('internals'), noShadow: off.has('shadow') });
-      if (_markDefinedNative) _markDefinedNative(k);
       const targetDoc = this._doc || G.document;
+      if (_markDefinedNative) _markDefinedNative(k, targetDoc);
       if (targetDoc) {
         _upgradeSubtree(targetDoc, true, k, this);
       }
@@ -13001,7 +13013,6 @@ R"JS(
     doc.compatMode = 'CSS1Compat';
     doc.contentType = 'text/html';
     doc._defaultView = G;
-    doc._currentScript = null;
     doc._xmlVersion = null;
     // The page and frames set theirs by assignment
     const _docConstant = (name, get) => ({
@@ -13021,8 +13032,7 @@ R"JS(
         enumerable: true, configurable: true
       },
       currentScript: {
-        get() { return this._currentScript !== undefined ? this._currentScript : null; },
-        set(v) { this._currentScript = v; },
+        get() { return _H.__brwsr_current_script(this); },
         enumerable: true, configurable: true
       },
       doctype: {
@@ -20684,7 +20694,11 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         if (!html) html = rn->first_element_child();
         if (!html) return JS_NULL;
         for (const auto& ch : html->children) if (ch->is_element() && ch->tag == "body") return wrap_node(b2, ch.get());
-        return wrap_node(b2, html);
+        return JS_NULL;
+    });
+    def_get("currentScript", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
+        auto* b2 = get_bridge(rr);
+        return b2 ? script_running_in(b2, unwrap_node(rr, th)) : JS_NULL;
     });
     def_get("activeElement", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
         auto* b2 = get_bridge(rr);
@@ -20719,7 +20733,16 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         return b2 && rn ? live_list(b2, rn, LiveList::Kind::Children) : fromPtr(TAG_ARR, rr->newArray(0));
     });
 
-    r->setObjProp(dobj, r->internProp("title"), fromPtr(TAG_STR, r->newString(sdoc->title)));
+    const auto title = [](JSRuntime* rr, JSVal th, const JSVal* a, u32 argc) -> JSVal { // reads without an argument
+        Node* rn = unwrap_node(rr, th);
+        auto* doc = rn ? static_cast<Document*>(rn->owner_doc) : nullptr;
+        if (!doc) return fromPtr(TAG_STR, rr->emptyStr);
+        if (!argc) return fromPtr(TAG_STR, rr->newString(doc->title));
+        doc->title = rr->toString(a[0]);
+        return JS_UNDEF;
+    };
+    r->defineAccessor(dobj, r->internProp("title"), make_native_fn(r, title, "title"), false);
+    r->defineAccessor(dobj, r->internProp("title"), make_native_fn(r, title, "title"), true);
     r->setObjProp(dobj, r->internProp("getElementById"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
         auto* b2 = get_bridge(rr);
         Node* root = unwrap_node(rr, th);
@@ -21662,6 +21685,10 @@ void init_dom_bindings(DomBridge* b) {
         return argc > 1 ? live_list(br, n, LiveList::Kind::ChildTags, r->toString(a[1])) : live_list(br, n, LiveList::Kind::TableRows);
     }, "__brwsr_table_list"));
     // document.write() and createContextualFragment() parse like innerHTML, but their scripts run
+    set_hook(b, rt, "__brwsr_current_script", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        return br && argc ? script_running_in(br, unwrap_node(r, a[0])) : JS_NULL;
+    }, "__brwsr_current_script"));
     set_hook(b, rt, "__brwsr_write_markup", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         const Node* root = br && argc > 1 ? unwrap_node(r, a[0]) : nullptr;
@@ -21812,7 +21839,7 @@ void init_dom_bindings(DomBridge* b) {
     def_acc(b->doc_obj, "body",
         [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
             auto* br = get_bridge(r);
-            return (br && br->doc) ? wrap_node(br, br->doc->body()) : JS_NULL;
+            return (br && br->doc) ? wrap_node(br, body_element(*br->doc)) : JS_NULL;
         }, nullptr);
 
     def_acc(b->doc_obj, "head",
@@ -24094,6 +24121,8 @@ void init_dom_bindings(DomBridge* b) {
             br->has_custom_elements = true;
             std::string low = ascii_lower(r->toString(a[0]));
             br->doc->define_custom_element(low);
+            const Node* root = argc > 1 ? unwrap_node(r, a[1]) : nullptr; // of a frame that shares the runtime
+            if (root && root->owner_doc && root->owner_doc != br->doc) static_cast<Document*>(root->owner_doc)->define_custom_element(low);
         }
         return JS_UNDEF;
     }, "__brwsr_mark_defined"));
@@ -26399,7 +26428,7 @@ void init_dom_bindings(DomBridge* b) {
                 [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
                     auto* br = get_bridge(r);
                     if (Node* root = inert_root(r, br, th)) return wrap_node(br, child_of_html(root, {"body", "frameset"}));
-                    return (br && br->doc) ? wrap_node(br, br->doc->body()) : JS_NULL;
+                    return (br && br->doc) ? wrap_node(br, body_element(*br->doc)) : JS_NULL;
                 },
                 [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
                     auto* br = get_bridge(r);
@@ -27028,6 +27057,10 @@ void JsEngine::frame_loaded(Node* iframe, std::string_view url, int vw, int vh) 
     w.url = std::string(url);
     w.vw = vw;
     w.vh = vh;
+}
+
+void JsEngine::start_frame(Node* iframe) {
+    if (!iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return;
     const Document& doc = *iframe->iframe_doc;
     if (doc.sandbox.allows("allow-scripts") && has_scripts(doc)) _impl->start(iframe);
 }
@@ -27105,7 +27138,9 @@ bool JsEngine::runtimes_are_separate() {
 
 void JsEngine::set_ready_state(Node* iframe, std::string_view state, std::string_view url) {
     if (!iframe || !iframe->iframe_doc || !iframe->iframe_doc->root || !_impl->of(iframe->iframe_doc->root.get())) return;
+    const NodeRef frame = iframe;
     eval_in_iframe(iframe, "if (document) document.readyState = '" + std::string(state) + "';", url);
+    if (state != "loading" && frame && frame->iframe_doc && frame->iframe_doc->root) dispatch_event(frame->iframe_doc->root.get(), "readystatechange");
 }
 
 void JsEngine::set_url_handler(UrlHandler fn) {
@@ -28606,6 +28641,7 @@ void JsEngine::markup_added(Document& doc, const ParsedNodes& parsed) {
         }
         tell_lists();
         if (!custom.empty()) notify_ce_upgrade_list(&br, &rt, resolve_live_nodes(&br, custom), true);
+        if (rt.callDepth == 0) drain_microtasks_safe(rt); // the next script sees what observers did
         return true;
     });
 }
@@ -28615,13 +28651,7 @@ void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_vie
 
 Node* JsEngine::current_script() const { return _impl->state.current_script; }
 
-void JsEngine::set_current_script(Node* script_node) {
-    _impl->state.current_script = script_node;
-    host_call(_impl->of(script_node), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
-        if (br.doc_obj) rt.setObjProp(br.doc_obj, rt.internProp("_currentScript"), script_node ? wrap_node(&br, script_node) : JS_NULL);
-        return true;
-    });
-}
+void JsEngine::set_current_script(Node* script) { _impl->state.current_script = script; }
 
 bool JsEngine::traverse_history(std::string_view url, uint32_t state_key) {
     return host_call(_impl->runtimes.page(), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
@@ -29670,6 +29700,7 @@ bool JsEngine::validate_form(Node* form) { return !form || !is_invalid(*form); }
 void JsEngine::set_navigate_handler(NavigateHandler) {}
 void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler) {}
 void JsEngine::frame_loaded(Node*, std::string_view, int, int) {}
+void JsEngine::start_frame(Node*) {}
 void JsEngine::frame_resized(const Node&, int, int) {}
 bool JsEngine::runtimes_are_separate() { return true; }
 JsEngine::Census JsEngine::census() const { return {}; }

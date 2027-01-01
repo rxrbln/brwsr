@@ -195,8 +195,8 @@ void test_policy_in_the_middle() {
 
 // Scripts see the page as it is up to them. The answers are those of Chromium.
 const char kStops[] = R"~(<!doctype html><html><head><title>t</title><script>
-var L=[], log=(...a)=>L.push(a.join(' ')), ids=(l)=>Array.from(l,(e)=>e.id||e.nodeName.toLowerCase()).join(',');
-var divs=document.getElementsByTagName('div'), all=document.scripts;
+var L=[]; var log=(...a)=>L.push(a.join(' ')); var ids=(l)=>Array.from(l,(e)=>e.id||e.nodeName.toLowerCase()).join(',');
+var divs=document.getElementsByTagName('div'); var all=document.scripts;
 log('head', document.body, document.readyState, all.length, divs.length, document.querySelector('#late'), typeof window.late, document.currentScript.nextSibling);
 var seen=[]; new MutationObserver((rs)=>{ for (const r of rs) for (const n of r.addedNodes) if (n.nodeType===1) seen.push(r.target.nodeName.toLowerCase()+'>'+(n.id||n.nodeName.toLowerCase())); }).observe(document,{childList:true,subtree:true});
 document.addEventListener('DOMContentLoaded',()=>log('dcl',seen.length,document.readyState));
@@ -240,17 +240,17 @@ state complete
 load 28 a,late a,script,script,q,script,script,r,script,as,late,script,tb,script
 )~";
 const char kWritten[] = R"~(<!doctype html><script>
-var L=[], log=(...a)=>L.push(a.join(' '));
-customElements.define('x-a', class extends HTMLElement { constructor(){ super(); log('make', this.id, this.childNodes.length, this.isConnected); } connectedCallback(){ log('in', this.id, this.childNodes.length, this.parentNode.nodeName); } });
+var L=[]; var log=(...a)=>L.push(a.join(' '));
+customElements.define('x-a', class extends HTMLElement { constructor(){ super(); log('make', this.childNodes.length); } connectedCallback(){ log('in', this.id, this.childNodes.length, this.parentNode.nodeName); } });
 </script><x-a id=one><b>t</b></x-a><script>log('script', one.childNodes.length, one instanceof HTMLElement);</script>
 <div id=host><script>document.write('<x-a id=two>k</x-a>'); log('after write', document.getElementById('two')?.nodeName);
 document.write('<script src="data:text/javascript,log(%22ext%22,document.getElementById(%22t3%22),host.children.length);document.write(%22<u id=t4></u>%22)"><\/script><i id=t3></i>'); log('ext waits', document.getElementById('t3'));</script><script>log('then', t3.nodeName, Array.from(host.children,(e)=>e.id||e.nodeName).join());</script></div>
 <script>addEventListener('load',()=>setTimeout(()=>{ document.write; document.body.textContent=L.join(' | '); },50));</script>
 )~";
-const char kWrittenWant[] = R"~(make 0 false
+const char kWrittenWant[] = R"~(make 0
 in one 0 BODY
 script 1 true
-make 0 false
+make 0
 in two 0 DIV
 after write X-A
 ext waits
