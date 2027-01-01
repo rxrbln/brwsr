@@ -6897,6 +6897,7 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
 }
 
 bool takes_lengths(PropId id) { return length_use(id) != LengthUse::Other; }
+bool has_length_quirk(PropId id) { return length_use(id) == LengthUse::Quirky; }
 
 bool lacks_unit(std::string_view prop, std::string_view val) {
     return length_use(lookup_prop_id(prop)) != LengthUse::Other && !contains_var(val) && has_plain_number(val);

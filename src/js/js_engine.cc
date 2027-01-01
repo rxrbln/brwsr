@@ -2089,10 +2089,7 @@ bool inline_prop_matches(std::string_view raw_prop, std::string_view norm_prop, 
 }
 
 std::string_view strip_important_view(std::string_view val) {
-    val = trim_view(val);
-    if (val.size() >= 10 && ascii_ieq(val.substr(val.size() - 10), "!important")) {
-        val = trim_view(val.substr(0, val.size() - 10));
-    }
+    cut_important(val);
     return val;
 }
 
@@ -8013,7 +8010,11 @@ constexpr const char* kWebApiPrelude = R"JS(
           if (!inside.has(n.parentNode)) for (const r of n.getClientRects()) out.push(r);
         } else if (n.nodeType === 3) {
           const t = n.data, from = n === sc ? this.startOffset : 0;
-          const r = _H.__brwsr_text_rects(n, t.slice(0, from), t.slice(from, n === ec ? this.endOffset : t.length)) || [];
+          const r = _H.__brwsr_text_rects(n, t.slice(0, from), t.slice(from, n === ec ? this.endOffset : t.length));
+          if (!r) { // without a layout of the text: where its element is
+            if (n.parentElement) out.push(n.parentElement.getBoundingClientRect());
+            continue;
+          }
           for (let i = 0; i < r.length; i += 4) out.push(new DOMRect(r[i], r[i + 1], r[i + 2], r[i + 3]));
         }
       }
@@ -23477,10 +23478,10 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_text_rects", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = br && argc > 2 ? unwrap_node(r, a[0]) : nullptr;
-        if (!n || !n->is_text() || !br->text_rects_query || !*br->text_rects_query) return JS_NULL;
+        if (!n || !n->is_text() || !br->text_rects_query || !*br->text_rects_query) return JS_NULL; // not known
         const size_t from = r->toString(a[1]).size(), to = from + r->toString(a[2]).size();
         std::vector<Rect> rects;
-        if (!with_layout_grace(*r, *br, [&] { return (*br->text_rects_query)(n, from, to, rects); })) return JS_NULL;
+        if (!with_layout_grace(*r, *br, [&] { return (*br->text_rects_query)(n, from, to, rects); })) rects.clear();
         JSArray* arr = r->newArray(static_cast<u32>(rects.size() * 4));
         for (size_t i = 0; i < rects.size(); ++i) {
             const float v[4] = {rects[i].x, rects[i].y, rects[i].w, rects[i].h};

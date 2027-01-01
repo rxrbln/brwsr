@@ -591,7 +591,7 @@ void test_js_dom_integration() {
     auto* out = doc->get_element_by_id("out");
     CHECK(out && out->text_content() == "updated:42");
     CHECK(out && out->has_class("active"));
-    CHECK(out && out->attr("style").find("background-color:#10b981") != std::string_view::npos);
+    CHECK(out && out->attr("style").find("background-color: rgb(16, 185, 129)") != std::string_view::npos);
     CHECK(brwsr::query_selector(doc->root.get(), "body > span") != nullptr);
 
     auto* btn = doc->get_element_by_id("btn");

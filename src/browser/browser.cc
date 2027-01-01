@@ -1842,7 +1842,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!n->connected) return false;
         // The used width and height come from the layout box
         const bool tracks = prop == "grid-template-columns" || prop == "grid-template-rows";
-        if (prop == "width" || prop == "height" || tracks) flush_layout();
+        if (prop == "width" || prop == "height" || tracks || prop.starts_with("margin") || prop.starts_with("padding")) flush_layout();
         if (_doc->needs_style_recompute() || _styles.empty()) {
             recompute_styles();
             _doc->dirty_paint = true;
@@ -1850,10 +1850,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         const ComputedStyle* base_st = nullptr;
         const LayoutBox* box = nullptr;
         StyleMap hidden; // of a frame
+        const StyleMap* shown = &_styles;
+        const StyleMap* not_shown = &_hidden_styles;
         if (n->owner_doc && n->owner_doc != _doc.get()) {
             flush_iframe_layout_if_dirty(n);
             for (const auto& kv : _iframes) {
                 if (kv.second.doc_keepalive.get() == n->owner_doc) {
+                    shown = &kv.second.styles;
+                    not_shown = &hidden;
                     if (kv.second.layout) box = kv.second.layout->find_box(n);
                     if (auto iit = kv.second.styles.find(n); iit != kv.second.styles.end()) {
                         base_st = &iit->second;
@@ -1965,7 +1969,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             // CSS Display 3 2.7: boxes that leave the lines, and items of flex and grid, are blocks
             const ComputedStyle* up = pseudo.empty() ? nullptr : base_st;
             if (pseudo.empty())
-                if (auto it = _styles.find(n->parent); it != _styles.end()) up = &it->second;
+                for (const StyleMap* styles : {shown, not_shown})
+                    if (auto it = styles->find(n->parent); it != styles->end()) up = &it->second;
             if (st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed ||
                 (up && (up->display == Display::Flex || up->display == Display::InlineFlex || up->display == Display::Grid || up->display == Display::InlineGrid))) {
                 if (out == "inline" || out == "inline-block") out = "block";
@@ -2227,9 +2232,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = st.left.is_auto() ? "auto" : fmt_px(st.left.resolve(vw, st.font_size, root_font_px, vw, vh));
             return true;
         }
-        if (prop == "margin-top")    { out = fmt_px(box ? box->mar_t : st.margin.top.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "margin-top")    { out = fmt_px(box && st.display != Display::Table ? box->mar_t : st.margin.top.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
         if (prop == "margin-right")  { out = fmt_px(box ? box->mar_r : st.margin.right.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
-        if (prop == "margin-bottom") { out = fmt_px(box ? box->mar_b : st.margin.bottom.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "margin-bottom") { out = fmt_px(box && st.display != Display::Table ? box->mar_b : st.margin.bottom.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
         if (prop == "margin-left")   { out = fmt_px(box ? box->mar_l : st.margin.left.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
         if (prop == "padding-top")    { out = fmt_px(box ? box->pad_t : st.padding.top.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
         if (prop == "padding-right")  { out = fmt_px(box ? box->pad_r : st.padding.right.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
@@ -7698,6 +7703,16 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
                         }
                         char rc = run.text[run_pos];
                         char nc = nt[try_bo];
+                        // The space at the end of a line is not shown: this one is of the next text
+                        if (rc == ' ' && run_pos + 1 < run.text.size() && trim_view(std::string_view(nt).substr(try_bo)).empty()) {
+                            size_t next = scan_ci + 1;
+                            while (next < nch && !(parent->children[next]->is_text() && !parent->children[next]->text.empty())) ++next;
+                            if (next < nch && is_ascii_space(parent->children[next]->text[0])) {
+                                scan_ci = next;
+                                scan_bo = 0;
+                                continue;
+                            }
+                        }
                         const bool first_match = (rc == nc) ||
                                                  (to_lower_char(rc) == to_lower_char(nc)) ||
                                                  (rc == ' ' && is_ascii_space(nc));

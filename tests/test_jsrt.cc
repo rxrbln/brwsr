@@ -292,7 +292,7 @@ void test_dom_writes() {
                    "a.class:x y a.title:t a.hidden:null a.hidden: a.class:z a.class:z k a.class:k a.class:m"));
     CHECK(p.expect("log(() => { a.dataset.fooBar = 1; delete a.dataset.fooBar; delete a.dataset.nope; a.style.color = 'red'; a.style.cssText = 'top:0';"
                    "a.toggleAttribute('open'); a.toggleAttribute('open'); a.tabIndex = 3; b.id = 'b2'; b.id = 'b'; a.lang = 'en'; })",
-                   "a.data-foo-bar:null a.data-foo-bar:1 a.style:null a.style:color:red; a.open:null a.open: a.tabindex:null b.id:b b.id:b2 a.lang:null"));
+                   "a.data-foo-bar:null a.data-foo-bar:1 a.style:null a.style:color: red; a.open:null a.open: a.tabindex:null b.id:b b.id:b2 a.lang:null"));
     // Writes without an effect: no record for absent or unchanged tokens, a record with the same value for assignments
     CHECK(p.expect("log(() => { a.removeAttribute('nope'); a.hidden = false; a.classList.toggle('q', false); a.className = ''; })", "a.class:"));
     CHECK(p.expect("a.className = ' x  y x '; a.classList.add('y', 'w'); a.className", "x y w"));

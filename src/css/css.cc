@@ -3105,19 +3105,22 @@ std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_un
         }
 
         std::string_view val = trim_view(item.substr(colon + 1));
-        bool imp = false;
-        if (val.size() >= 10) {
-            std::string_view tail = val.substr(val.size() - 10);
-            if (ascii_ieq(tail, "!important")) {
-                imp = true;
-                val = trim_view(val.substr(0, val.size() - 10));
-            }
-        }
+        const bool imp = cut_important(val);
         if (!val.empty() || pid == PropId::Custom) { // `--x:;` declares an empty value
             out.push_back({std::string(prop_sv), std::string(val), imp, pid});
         }
     }
     return out;
+}
+
+bool cut_important(std::string_view& val) {
+    val = trim_view(val);
+    constexpr std::string_view kWord = "important";
+    if (val.size() <= kWord.size() || !ascii_ieq(val.substr(val.size() - kWord.size()), kWord)) return false;
+    const std::string_view before = trim_view(val.substr(0, val.size() - kWord.size()));
+    if (before.empty() || before.back() != '!') return false;
+    val = trim_view(before.substr(0, before.size() - 1));
+    return true;
 }
 
 std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown) {

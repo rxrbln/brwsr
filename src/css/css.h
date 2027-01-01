@@ -560,6 +560,7 @@ bool eval_supports_condition(std::string_view cond);
 // A length other than 0 without a unit, which is valid in quirks mode only
 bool lacks_unit(std::string_view prop, std::string_view val);
 bool takes_lengths(PropId id); // and no numbers
+bool has_length_quirk(PropId id); // a number is a length in quirks mode
 bool supports_declaration(std::string_view prop, std::string_view val);
 
 // `custom` gives the value of a custom property of the container, or null
@@ -581,6 +582,7 @@ Stylesheet parse_css(std::string_view css, float viewport_w = 1280.0f, float vie
 // Ends the strings and functions that are still open at the end of `s`, as CSS Syntax does; `buf` holds a changed text.
 std::string_view close_blocks(std::string_view s, std::string& buf);
 std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_unknown); // of a rule
+bool cut_important(std::string_view& val); // takes the priority off the value
 std::vector<Declaration> parse_inline_style(std::string_view decls);
 std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown);
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);
