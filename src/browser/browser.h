@@ -151,6 +151,8 @@ struct BlockingRegions {
     bool operator==(const BlockingRegions&) const = default;
 };
 
+class DocumentParser;
+
 class Browser {
 public:
     static constexpr float kChromeHeight = 44.0f;
@@ -443,7 +445,14 @@ private:
     void finish_initial_load();
     bool fire_image_events();
     bool drain_async_fetches();
-    void run_scripts(Node* node);
+    void run_scripts(Node* node, bool blocking_only = false); // those that the parser waits for, or all
+    void open_document(std::unique_ptr<Document> doc, Encoding encoding);
+    void show_preview(std::string_view html, Encoding encoding);
+    void read_meta(const Node& meta);
+    void take_base();
+    void note_markup();
+    void run_markup(bool more);
+    bool write_markup(const Document& doc, std::string_view text);
     bool script_allowed(const Node& script, std::string_view url, std::string_view text); // by the policies of its document
     bool run_inline_script(Node* script);
     bool script_error_readable(const Node* script, const std::string& url) const;
@@ -1072,6 +1081,8 @@ private:
     bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
     bool _frames_left = false; // load_iframes() had no time for all of them, or put them off until the page is there
+    std::unique_ptr<DocumentParser> _parser; // while the page's markup is read
+    Url _meta_refresh;
     bool _parsing = false;            // scripts of the markup without defer are still due
     bool _load_event_pending = false; // the document is parsed, its load event is still due
     struct PendingNavigation {

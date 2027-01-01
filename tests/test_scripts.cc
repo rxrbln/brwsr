@@ -8,6 +8,7 @@
 #include <initializer_list>
 #include <string>
 #include <unistd.h>
+#include <utility>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
 void run_script_tests();
@@ -192,9 +193,91 @@ void test_policy_in_the_middle() {
     CHECK(added == "1 rgb(0, 0, 0),1px,0px,0px");
 }
 
+// Scripts see the page as it is up to them. The answers are those of Chromium.
+const char kStops[] = R"~(<!doctype html><html><head><title>t</title><script>
+var L=[], log=(...a)=>L.push(a.join(' ')), ids=(l)=>Array.from(l,(e)=>e.id||e.nodeName.toLowerCase()).join(',');
+var divs=document.getElementsByTagName('div'), all=document.scripts;
+log('head', document.body, document.readyState, all.length, divs.length, document.querySelector('#late'), typeof window.late, document.currentScript.nextSibling);
+var seen=[]; new MutationObserver((rs)=>{ for (const r of rs) for (const n of r.addedNodes) if (n.nodeType===1) seen.push(r.target.nodeName.toLowerCase()+'>'+(n.id||n.nodeName.toLowerCase())); }).observe(document,{childList:true,subtree:true});
+document.addEventListener('DOMContentLoaded',()=>log('dcl',seen.length,document.readyState));
+document.addEventListener('readystatechange',()=>log('state',document.readyState));
+</script><style>div{height:10px}</style><meta name=x content=y></head><body id=bd><div id=a>1</div><script>
+log('one', document.body.id, ids(divs), ids(document.body.children), document.body.offsetHeight, seen.join(' ')); seen.length=0;
+window.conf = window.late || {run:[]}; conf.run.push(1);
+</script><div id=b>2<p id=p><b id=bb>3<script>
+log('two', ids(divs), b.childNodes.length, p.innerHTML.length, b.offsetHeight, document.body.offsetHeight);
+document.write('<i id=w1>x'); log('wrote', p.querySelector('i').textContent, ids(p.querySelectorAll('*')));
+document.write('y</i><script>log("inner", ids(document.querySelectorAll("#p *")), document.currentScript.textContent.length); document.write("<u id=w2>z</u>")<\/script><s id=w3>after</s><em id=op>'); log('wrote2', ids(p.querySelectorAll('*')), w3.previousSibling.id);
+</script>rest</em></b></p>tail</div><script>
+log('three', p.textContent.replace(/log.*?\n|\s+/g,'').slice(-9), ids(op.childNodes), bb.lastChild.id||bb.lastChild.nodeName, b.lastChild.data); b.remove(); log('gone', ids(divs));
+</script><div id=c><span id=s>in<script>c.remove(); log('removed', ids(divs), document.currentScript.isConnected);</script>lost</span>lost too<script>log('never')</script></div><p id=q>kept</p><script>
+log('four', ids(document.body.children), typeof c, q.previousElementSibling.nodeName);
+document.write('<scr'); document.write('ipt>log("split", document.currentScript.nextSibling)</scr'); document.write('ipt><p id=r'); log('tag', document.getElementById('r')); document.write('>end</p>'); log('tag2', r.textContent);
+</script><script defer src="data:text/javascript,log('defer',document.readyState,ids(divs),!!window.late)"></script><script async id=as></script><div id=late></div><script>log('last', ids(divs), all.length, q.nextSibling.nodeName, late.nextSibling.nodeName)</script>
+<table id=tb><tr id=tr><td id=td>1<script>log('cell', tb.rows.length, td.parentNode.id, tb.tBodies.length)</script></td></tr><script>log('tbl', document.currentScript.parentNode.nodeName)</script></table></body></html>
+<script>addEventListener('load',()=>setTimeout(()=>{ log('load', seen.length, ids(divs), ids(document.body.children)); window.result=L.join(' | '); document.body.textContent=result; },50));</script>
+)~";
+const char kStopsWant[] = R"~(head loading 1 0 undefined
+one bd a a,script 10 head>style head>meta html>bd body>a body>script
+two a,b 2 518 10 20
+wrote x bb,script,w1
+inner bb,script,w1,script 129
+wrote2 bb,script,w1,script,w2,w3,op w2
+three afterrest #text op tail
+gone a
+removed a false
+four a,script,script,q,script undefined SCRIPT
+split
+tag
+tag2 end
+last a,late 8 SCRIPT SCRIPT
+cell 1 tr 1
+tbl TBODY
+state interactive
+defer interactive a,late true
+dcl 28 interactive
+state complete
+load 28 a,late a,script,script,q,script,script,r,script,as,late,script,tb,script
+)~";
+const char kWritten[] = R"~(<!doctype html><script>
+var L=[], log=(...a)=>L.push(a.join(' '));
+customElements.define('x-a', class extends HTMLElement { constructor(){ super(); log('make', this.id, this.childNodes.length, this.isConnected); } connectedCallback(){ log('in', this.id, this.childNodes.length, this.parentNode.nodeName); } });
+</script><x-a id=one><b>t</b></x-a><script>log('script', one.childNodes.length, one instanceof HTMLElement);</script>
+<div id=host><script>document.write('<x-a id=two>k</x-a>'); log('after write', document.getElementById('two')?.nodeName);
+document.write('<script src="data:text/javascript,log(%22ext%22,document.getElementById(%22t3%22),host.children.length);document.write(%22<u id=t4></u>%22)"><\/script><i id=t3></i>'); log('ext waits', document.getElementById('t3'));</script><script>log('then', t3.nodeName, Array.from(host.children,(e)=>e.id||e.nodeName).join());</script></div>
+<script>addEventListener('load',()=>setTimeout(()=>{ document.write; document.body.textContent=L.join(' | '); },50));</script>
+)~";
+const char kWrittenWant[] = R"~(make 0 false
+in one 0 BODY
+script 1 true
+make 0 false
+in two 0 DIV
+after write X-A
+ext waits
+ext 3
+then I SCRIPT,two,SCRIPT,t4,t3,SCRIPT
+)~";
+
+void test_markup_stops_at_scripts() {
+    for (const auto& [page, want] : {std::pair(kStops, kStopsWant), std::pair(kWritten, kWrittenWant)}) {
+        for (const bool window : {false, true}) { // which shows the page before its scripts run
+            Browser b(1280, 744, true);
+            if (!b.js_engine().available()) return;
+            if (window) b.set_progress_callback([](float, bool) {});
+            CHECK(b.load_html(page, Url::parse("https://example.test/stops")));
+            std::string got;
+            for (int n = 0; n < 40; ++n) b.update(), b.js_engine().tick_timers(10.0);
+            CHECK(b.js_engine().eval("L.join('\\n').replace(/ +/g, ' ').replace(/ (?=\\n|$)/g, '') + '\\n'", &got));
+            if (got != want) std::fprintf(stderr, "  got:\n%s  want:\n%s", got.c_str(), want);
+            CHECK(got == want);
+        }
+    }
+}
+
 } // namespace
 
 void run_script_tests() {
+    test_markup_stops_at_scripts();
     test_inserted_scripts();
     test_scripts_from_strings();
     test_script_policy();

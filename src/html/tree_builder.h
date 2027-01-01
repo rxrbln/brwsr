@@ -5,6 +5,7 @@
 #pragma once
 
 #include "html/dom.h"
+#include "html/parser.h"
 
 #include <initializer_list>
 #include <memory>
@@ -40,6 +41,11 @@ public:
     void end();
 
     bool in_foreign_content() const; // where CDATA sections exist
+
+    // What came into the tree since the last call, if `noting` is set
+    bool noting = false;
+    bool met_custom = false; // one of them is a custom element that is defined
+    ParsedNodes take_added();
 
     // Around scripts, which may destroy elements that are still open
     void hold();
@@ -140,8 +146,14 @@ private:
     void reopen_formatting();
     void clear_formatting();
 
+    Node* note(Node* n) {
+        if (noting) added.all.push_back(n->id);
+        return n;
+    }
+
     Document& doc;
     const bool scripting;
+    ParsedNodes added;
     bool fragment = false;
     bool frameset_ok = true;
     bool foster = false; // what does not belong in a table goes before it

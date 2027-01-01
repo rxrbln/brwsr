@@ -124,7 +124,7 @@ struct HtmlParser {
         return storage;
     }
 
-    bool stops = false;   // after scripts that the document noted
+    bool stops = false;   // after scripts that the document noted and at custom elements
     bool partial = false; // more text may come behind src
     bool measuring = false; // read_text() only looks for the end
 
@@ -165,12 +165,13 @@ struct HtmlParser {
         return text;
     }
 
-    // True after a script
+    // True if it stopped
     bool run() {
         const size_t noted = doc.inserted_scripts.size();
         bool ended_script = false;
         while (pos < src.size()) {
             if (stops && std::exchange(ended_script, false) && doc.inserted_scripts.size() > noted) return true;
+            if (stops && std::exchange(tree.met_custom, false)) return true;
             if (partial && !complete()) return false;
             if (stops && src[pos] == '<') {
                 const std::string_view name = src.substr(pos + (src.substr(pos, 2) == "</" ? 2 : 1), 6);
@@ -738,6 +739,7 @@ DocumentParser::DocumentParser(Document& doc, std::string html, bool scripting)
     : _state(new State{{.doc = doc, .src = {}, .scripting = scripting}}), _text(std::move(html)) {
     doc.quirks = true; // until a doctype says otherwise
     _state->parser.stops = true;
+    _state->parser.tree.noting = true;
     _state->parser.tree.start_document();
 }
 
@@ -749,15 +751,18 @@ bool DocumentParser::read(size_t end) {
     p.src = std::string_view(_text).substr(0, end);
     p.pos = _pos;
     p.partial = end < _text.size() || takes_text();
-    const bool script = p.run();
+    p.tree.met_custom = false;
+    const bool stopped = p.run();
     _pos = p.pos;
-    if (!script && !p.partial && !_done) {
+    if (!stopped && !p.partial && !_done) {
         _done = true;
         p.tree.end();
     }
     p.tree.hold();
-    return script;
+    return stopped;
 }
+
+ParsedNodes DocumentParser::take_added() { return _state->parser.tree.take_added(); }
 
 bool DocumentParser::next() { return !_done && read(_text.size()); }
 

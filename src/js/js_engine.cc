@@ -557,6 +557,7 @@ struct EngineState {
     std::deque<std::string> console;
     uint32_t console_groups = 0; // the open console.group()s
     std::function<bool(Node*)> inline_script_runner;
+    std::function<bool(const Document&, std::string_view)> markup_writer;
     std::function<bool(const Node&, std::string_view, std::string_view)> script_policy;
     NodeRef current_script;
     DomBridge* running = nullptr; // whose scripts run now
@@ -3253,6 +3254,14 @@ void live_list_rebuild(DomBridge* b, LiveList& l, Node* root) {
         std::stable_sort(nodes.begin(), nodes.end(), [&](const Node* x, const Node* y) { return table_row_group(root, x) < table_row_group(root, y); });
     }
     if (!nodes.empty()) live_list_insert(b, l, 0, nodes);
+}
+
+void rebuild_live_lists(DomBridge& br) {
+    br.import_maps_stale = true;
+    std::vector<uint32_t> roots;
+    for (const auto& kv : br.live_lists) roots.push_back(kv.first);
+    for (uint32_t id : roots)
+        if (Node* root = find_node(&br, id)) for_live_lists(&br, root, [&](LiveList& l) { live_list_rebuild(&br, l, root); });
 }
 
 // The same object for the same arguments as long as a script can see it
@@ -13405,7 +13414,7 @@ R"JS(
     Document.prototype.write = function() {
       let html = '';
       for (let i = 0; i < arguments.length; i++) html += String(arguments[i]);
-      if (!html) return;
+      if (!html || _H.__brwsr_write_markup(this, html)) return;
       const cur = this.currentScript;
       const frag = _H.__brwsr_parse_fragment(cur && cur.parentNode, html), lastNode = frag.lastChild;
       if (!lastNode) return;
@@ -21653,6 +21662,13 @@ void init_dom_bindings(DomBridge* b) {
         return argc > 1 ? live_list(br, n, LiveList::Kind::ChildTags, r->toString(a[1])) : live_list(br, n, LiveList::Kind::TableRows);
     }, "__brwsr_table_list"));
     // document.write() and createContextualFragment() parse like innerHTML, but their scripts run
+    set_hook(b, rt, "__brwsr_write_markup", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const Node* root = br && argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!root || !root->owner_doc || !br->engine->markup_writer) return JS_FALSE;
+        const std::string text = r->toString(a[1]);
+        return br->engine->markup_writer(*static_cast<const Document*>(root->owner_doc), text) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_write_markup"));
     set_hook(b, rt, "__brwsr_scripts_run", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (Node* top = argc > 0 ? unwrap_node(r, a[0]) : nullptr) {
             const bool by_parser = argc > 1 && a[1] == JS_TRUE;
@@ -28560,6 +28576,39 @@ std::string JsEngine::element_nonce(const Node& element) const {
     return r ? nonce_of(r->bridge, element) : std::string(element.attr("nonce"));
 }
 
+void JsEngine::set_markup_writer(std::function<bool(const Document&, std::string_view)> write) { _impl->state.markup_writer = std::move(write); }
+
+void JsEngine::markup_added(Document& doc, const ParsedNodes& parsed) {
+    host_call(_impl->of(doc.root.get()), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        if (parsed.moved) rebuild_live_lists(br);
+        if (!br.mo_targets.empty()) {
+            for (const uint32_t id : parsed.all) {
+                Node* n = find_node(&br, id);
+                if (!n || !n->parent) continue;
+                ChildListRecord record(&br, n->parent);
+                record.added({n});
+                record.queue();
+            }
+        }
+        std::vector<uint32_t> custom;
+        std::vector<Node*> run; // new ones in a row
+        const auto tell_lists = [&] {
+            if (!run.empty() && !parsed.moved) live_lists_inserted(&br, run.front()->parent, run);
+            run.clear();
+        };
+        for (const uint32_t id : parsed.top) {
+            Node* n = find_node(&br, id);
+            if (!n || !n->parent) continue;
+            if (!run.empty() && run.back()->next_sibling != n) tell_lists();
+            run.push_back(n);
+            if (br.has_custom_elements && subtree_has_custom_tag(n, &doc)) custom.push_back(id);
+        }
+        tell_lists();
+        if (!custom.empty()) notify_ce_upgrade_list(&br, &rt, resolve_live_nodes(&br, custom), true);
+        return true;
+    });
+}
+
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)> run) { _impl->state.inline_script_runner = std::move(run); }
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)> allows) { _impl->state.script_policy = std::move(allows); }
 
@@ -29234,11 +29283,7 @@ void JsEngine::run_observers() {
 
 void JsEngine::tree_changed_by_host() {
     for (const auto& state : _impl->runtimes.all()) host_call(state, 3000.0, false, [](DomBridge& br, JSRuntime&) {
-        br.import_maps_stale = true;
-        std::vector<uint32_t> roots;
-        for (const auto& kv : br.live_lists) roots.push_back(kv.first);
-        for (uint32_t id : roots)
-            if (Node* root = find_node(&br, id)) for_live_lists(&br, root, [&](LiveList& l) { live_list_rebuild(&br, l, root); });
+        rebuild_live_lists(br);
         return true;
     });
 }
@@ -29682,6 +29727,8 @@ void JsEngine::set_current_script(Node*) {}
 void JsEngine::report_script_error(bool) {}
 Node* JsEngine::current_script() const { return nullptr; }
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
+void JsEngine::set_markup_writer(std::function<bool(const Document&, std::string_view)>) {}
+void JsEngine::markup_added(Document&, const ParsedNodes&) {}
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)>) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}

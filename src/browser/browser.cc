@@ -522,6 +522,7 @@ Browser::~Browser() {
 }
 
 void Browser::close_document() {
+    _parser.reset();
     if (_doc) _doc->on_node_destroyed = nullptr;
     _js.detach();
     _hovered_node = nullptr;
@@ -1318,93 +1319,19 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _dirty_chrome = true;
     _dirty_present = true;
 
-    _doc = parse_html(html, true);
-    if (!_doc) return false;
-    _doc->encoding = encoding;
-    _doc->url_hash = _current_url.fragment;
-    _scroll_to_fragment = !_doc->url_hash.empty();
-    _autofocus_done = false;
-    _restore_scroll_y = -1.0f;
-    if (_history_idx >= 0 && static_cast<size_t>(_history_idx) < _history.size()) {
-        _history[static_cast<size_t>(_history_idx)].document = ++_last_document;
-        _history[static_cast<size_t>(_history_idx)].state_key = 0;
+    _meta_refresh = {};
+    if (!_js.available()) open_document(parse_html(html, true), encoding);
+    else if (_on_progress) show_preview(html, encoding);
+    if (_is_cancelled && _is_cancelled()) return false;
+    bool more = false;
+    if (!_doc) {
+        open_document(std::make_unique<Document>(), encoding);
+        _parser = std::make_unique<DocumentParser>(*_doc, std::string(html), true);
+        more = _parser->next();
+        note_markup();
     }
-    _doc->on_node_destroyed = [this](Node* n) {
-        if (_destroying) return;
-        if (_doc && _doc->focused_node == n) _doc->focused_node = nullptr;
-        if (_hovered_node == n) _hovered_node = nullptr;
-        if (_active_node == n) _active_node = nullptr;
-        if (_mousedown_node == n) _mousedown_node = nullptr;
-        if (_scrubbing_media == n) _scrubbing_media = nullptr;
-        if (_dragging_range == n) _dragging_range = nullptr;
-        if (_open_select == n) { _open_select = nullptr; _open_select_hover = -1; }
-        if (_open_datalist == n) { _open_datalist = nullptr; _open_datalist_hover = -1; }
-        if (_open_picker == n) { _open_picker = nullptr; _picker_type_buf.clear(); }
-        if (_selection.anchor.node.get() == n || _selection.focus.node.get() == n) {
-            _selection = {};
-            _selection_rects.clear();
-            _has_ce_caret = false;
-        }
-        if (_dnd.candidate.get() == n) { _dnd.candidate = nullptr; _dnd.pending = false; }
-        if (_dnd.source.get() == n) { _dnd.source = nullptr; _dnd.active = false; }
-        if (_dnd.current_target.get() == n) { _dnd.current_target = nullptr; _dnd.drop_accepted = false; }
-        _transitions.erase(n);
-        forget_script_animations(n);
-        if (_animations.erase(n) > 0) _animated_nodes.erase(std::remove(_animated_nodes.begin(), _animated_nodes.end(), n), _animated_nodes.end());
-        if (n->owner_doc && n->owner_doc != _doc.get()) {
-            for (auto& kv : _iframes) {
-                if (kv.second.doc_keepalive.get() == n->owner_doc) {
-                    kv.second.styles.erase(n);
-                    break;
-                }
-            }
-            n->owner_doc->dirty_layout = true;
-        }
-        if (_styles.erase(n) > 0) {
-            _layout_node_died = true;
-            _doc->dirty_layout = true;
-        } else if (!n->is_element() && (!n->owner_doc || n->owner_doc == _doc.get())) {
-            _layout_node_died = true;
-        }
-        _js.notify_node_destroyed(n);
-    };
-
-    // Respect <base href="..."> (without mutating document URL / location.href),
-    // <meta name="viewport" content="...">, and immediate <meta http-equiv="refresh" content="0; url=...">
-    // (skipping inert <noscript> / <template> subtrees).
-    if (std::string_view bh = find_first_base_href(_doc->root.get()); !bh.empty()) {
-        Url bu = Url::resolve(_current_url, bh);
-        if (bu.valid) {
-            _base_url = std::move(bu);
-            _base_url.query_encoding = encoding;
-        }
-    }
-    Url meta_refresh_url;
-    {
-        walk_nodes(_doc->root.get(), false, [&](Node* n) {
-            if (n->is_element()) {
-                if (n->tag == "noscript" || n->tag == "template") return false;
-                if (n->tag == "meta" && n->has_attr("content")) {
-                    if (!_viewport_meta.present && ascii_ieq(n->attr("name"), "viewport")) {
-                        _viewport_meta = parse_viewport_meta(n->attr("content"));
-                    }
-                    if (ascii_ieq(n->attr("name"), "referrer")) parse_referrer_meta(*n, _referrer_policy);
-                    if (!meta_refresh_url.valid && ascii_ieq(n->attr("http-equiv"), "refresh")) {
-                        int delay_sec = -1;
-                        std::string target_raw;
-                        if (parse_meta_refresh(n->attr("content"), delay_sec, target_raw) && delay_sec == 0 && !target_raw.empty()) {
-                            Url ru = Url::resolve(this->base_url(), target_raw);
-                            if (ru.valid && !is_javascript_url(target_raw) && is_url_allowed_from(_current_url, ru) && ru.str() != _current_url.str()) {
-                                meta_refresh_url = std::move(ru);
-                            }
-                        }
-                    }
-                }
-            }
-            return true;
-        });
-    }
-    if (_current_url.scheme == "http" || _current_url.scheme == "https") {
+    const bool previewed = _on_progress && _js.available();
+    if (!previewed && (_current_url.scheme == "http" || _current_url.scheme == "https")) {
         preload_html_subresources(html);
     }
     const float prev_layout_w = _layout_w;
@@ -1414,18 +1341,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         sheet_cache_clear();
     }
 
-    collect_resources(_doc->root.get());
+    if (!_parser) collect_resources(_doc->root.get());
     if (_is_cancelled && _is_cancelled()) return false;
-
-    // Interactive First Contentful Paint: publish styled/laid-out HTML immediately
-    // BEFORE heavy JS bundles execute so the user can read and scroll at 120 FPS right away.
-    if (_on_progress) {
-        _doc->mark_dirty();
-        // Loading srcdoc now would cache the frame before its scripts can run.
-        update_page(/*load_page_iframes=*/false);
-        _on_progress(0.48f, true);
-        if (_is_cancelled && _is_cancelled()) return false;
-    }
 
     _js.set_module_fetcher([this](std::string_view url_str, std::string& out_code) -> bool {
         if (ascii_istarts_with(url_str, "blob:"))
@@ -1616,6 +1533,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             _http.set_cookie_from_js(u, cookie);
         });
     _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
+    _js.set_markup_writer([this](const Document& doc, std::string_view text) { return write_markup(doc, text); });
     _js.set_script_policy([this](const Node& script, std::string_view url, std::string_view text) { return script_allowed(script, url, text); });
     _js.set_focus_handler([this](Node* target) {
         if (!target || can_focus(target)) focus_node(target);
@@ -2554,6 +2472,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     };
 
     _js.set_bootstrap_gc_mode(true);
+    if (_parser) run_markup(more);
     run_scripts(_doc->root.get());
     if (_is_cancelled && _is_cancelled()) { _js.set_bootstrap_gc_mode(false); return false; }
     if (try_flush_initial_nav()) return true;
@@ -2594,10 +2513,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         drain_async_fetches();
         if (!(_is_cancelled && _is_cancelled())) run_scripts(_doc->root.get());
         if (try_flush_initial_nav()) return true;
-        if (!has_pending_navigation() && meta_refresh_url.valid && _pending_nav_depth < kMaxInitialNavHops) {
+        if (!has_pending_navigation() && _meta_refresh.valid && _pending_nav_depth < kMaxInitialNavHops) {
             _pending_nav = {};
             _pending_nav.kind = PendingNavigation::Kind::Get;
-            _pending_nav.url = meta_refresh_url;
+            _pending_nav.url = _meta_refresh;
             _pending_nav.push_history = false;
             if (try_flush_initial_nav()) return true;
         }
@@ -2712,10 +2631,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             update();
         }
     }
-    if (!has_pending_navigation() && meta_refresh_url.valid && _pending_nav_depth < kMaxInitialNavHops) {
+    if (!has_pending_navigation() && _meta_refresh.valid && _pending_nav_depth < kMaxInitialNavHops) {
         _pending_nav = {};
         _pending_nav.kind = PendingNavigation::Kind::Get;
-        _pending_nav.url = meta_refresh_url;
+        _pending_nav.url = _meta_refresh;
         _pending_nav.push_history = false;
         if (try_flush_initial_nav()) return true;
     }
@@ -2811,11 +2730,11 @@ void Browser::preload_html_subresources(std::string_view html) {
     // elements (<script>, <style>, <template>, <noscript>), triggers DNS/preconnect resource
     // hints, and prefetches critical stylesheets, scripts, and above-the-fold images directly
     // into HttpClient's cache/inflight table without leaving orphaned async completions.
-    constexpr size_t kMaxPreload = 32;
+    constexpr size_t kMaxPreload = 128;
     constexpr size_t kMaxPreloadImages = 8;
     constexpr size_t kMaxPreconnect = 8;
     constexpr size_t kMaxDnsPrefetch = 12;
-    constexpr size_t kMaxScanBytes = 512u * 1024u;
+    constexpr size_t kMaxScanBytes = 4u * 1024u * 1024u;
 
     const size_t scan_limit = std::min(html.size(), kMaxScanBytes);
 
@@ -4933,7 +4852,183 @@ bool Browser::run_inline_script(Node* script) {
     return true;
 }
 
-void Browser::run_scripts(Node* root) {
+// HTML 4.12.1.1, "pending parsing-blocking script": one of the markup that the parser waits for
+static bool blocks_parser(const Document::InsertedScript& s) {
+    const Node* n = s.node;
+    return n && n->parser_inserted && !s.is_module && !(s.has_src && (n->has_attr("async") || n->has_attr("defer")));
+}
+
+void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
+    _doc = std::move(doc);
+    _doc->encoding = encoding;
+    _doc->url_hash = _current_url.fragment;
+    _scroll_to_fragment = !_doc->url_hash.empty();
+    _autofocus_done = false;
+    _restore_scroll_y = -1.0f;
+    if (_history_idx >= 0 && static_cast<size_t>(_history_idx) < _history.size()) {
+        _history[static_cast<size_t>(_history_idx)].document = ++_last_document;
+        _history[static_cast<size_t>(_history_idx)].state_key = 0;
+    }
+    _doc->on_node_destroyed = [this](Node* n) {
+        if (_destroying) return;
+        if (_doc && _doc->focused_node == n) _doc->focused_node = nullptr;
+        if (_hovered_node == n) _hovered_node = nullptr;
+        if (_active_node == n) _active_node = nullptr;
+        if (_mousedown_node == n) _mousedown_node = nullptr;
+        if (_scrubbing_media == n) _scrubbing_media = nullptr;
+        if (_dragging_range == n) _dragging_range = nullptr;
+        if (_open_select == n) { _open_select = nullptr; _open_select_hover = -1; }
+        if (_open_datalist == n) { _open_datalist = nullptr; _open_datalist_hover = -1; }
+        if (_open_picker == n) { _open_picker = nullptr; _picker_type_buf.clear(); }
+        if (_selection.anchor.node.get() == n || _selection.focus.node.get() == n) {
+            _selection = {};
+            _selection_rects.clear();
+            _has_ce_caret = false;
+        }
+        if (_dnd.candidate.get() == n) { _dnd.candidate = nullptr; _dnd.pending = false; }
+        if (_dnd.source.get() == n) { _dnd.source = nullptr; _dnd.active = false; }
+        if (_dnd.current_target.get() == n) { _dnd.current_target = nullptr; _dnd.drop_accepted = false; }
+        _transitions.erase(n);
+        forget_script_animations(n);
+        if (_animations.erase(n) > 0) _animated_nodes.erase(std::remove(_animated_nodes.begin(), _animated_nodes.end(), n), _animated_nodes.end());
+        if (n->owner_doc && n->owner_doc != _doc.get()) {
+            for (auto& kv : _iframes) {
+                if (kv.second.doc_keepalive.get() == n->owner_doc) {
+                    kv.second.styles.erase(n);
+                    break;
+                }
+            }
+            n->owner_doc->dirty_layout = true;
+        }
+        if (_styles.erase(n) > 0) {
+            _layout_node_died = true;
+            _doc->dirty_layout = true;
+        } else if (!n->is_element() && (!n->owner_doc || n->owner_doc == _doc.get())) {
+            _layout_node_died = true;
+        }
+        _js.notify_node_destroyed(n);
+    };
+    if (!_doc->body()) return; // the parser tells the rest
+    walk_nodes(_doc->root.get(), false, [&](Node* n) {
+        if (n->tag == "template") return false;
+        if (n->tag == "meta") read_meta(*n);
+        return true;
+    });
+    take_base();
+}
+
+// A window shows the page before its scripts run, which then have a document of their own that grows with the parser
+void Browser::show_preview(std::string_view html, Encoding encoding) {
+    const DocumentPolicies policies = _csp;
+    auto whole = parse_html(html, true);
+    const bool final = whole->inserted_scripts.empty();
+    open_document(std::move(whole), encoding);
+    if (_current_url.scheme == "http" || _current_url.scheme == "https") preload_html_subresources(html);
+    update_viewport_metrics();
+    sheet_cache_clear();
+    collect_resources(_doc->root.get());
+    if (_is_cancelled && _is_cancelled()) return;
+    _doc->mark_dirty();
+    update_page(/*load_page_iframes=*/false); // srcdoc now would keep the frame without its scripts
+    _on_progress(0.48f, true);
+    if (final || (_is_cancelled && _is_cancelled())) return;
+
+    close_document();
+    _csp = policies;
+    _base_url = _current_url;
+    _media_players.clear();
+    _author_sheets.clear();
+    _loaded_sheet_keys.clear();
+    _sheets_synced = _fonts_synced = _layout_notified = false;
+    for (auto& [id, image] : _pending_async_images) image.js_node_id = 0;
+}
+
+void Browser::take_base() {
+    const std::string_view href = find_first_base_href(_doc->root.get());
+    if (href.empty()) return;
+    Url base = Url::resolve(_current_url, href);
+    if (!base.valid) return;
+    _base_url = std::move(base);
+    _base_url.query_encoding = _doc->encoding;
+}
+
+void Browser::read_meta(const Node& meta) {
+    if (!meta.has_attr("content")) return;
+    const std::string_view content = meta.attr("content");
+    if (!_viewport_meta.present && ascii_ieq(meta.attr("name"), "viewport")) {
+        _viewport_meta = parse_viewport_meta(content);
+        const float w = _layout_w, h = _layout_h;
+        update_viewport_metrics();
+        if (std::fabs(_layout_w - w) > 0.5f || std::fabs(_layout_h - h) > 0.5f) {
+            sheet_cache_clear();
+            _doc->mark_dirty();
+        }
+    }
+    if (ascii_ieq(meta.attr("name"), "referrer")) parse_referrer_meta(meta, _referrer_policy);
+    if (_meta_refresh.valid || !ascii_ieq(meta.attr("http-equiv"), "refresh")) return;
+    int delay_sec = -1;
+    std::string target;
+    if (!parse_meta_refresh(content, delay_sec, target) || delay_sec != 0 || target.empty()) return;
+    Url to = Url::resolve(base_url(), target);
+    if (to.valid && !is_javascript_url(target) && is_url_allowed_from(_current_url, to) && to.str() != _current_url.str()) _meta_refresh = std::move(to);
+}
+
+// Takes in what the parser has added
+void Browser::note_markup() {
+    const ParsedNodes parsed = _parser->take_added();
+    bool base = false;
+    for (const uint32_t id : parsed.all) {
+        const Node* n = _doc->find_by_node_id(id);
+        if (!n || !n->is_element() || !n->connected) continue;
+        if (n->tag == "meta") read_meta(*n);
+        else if (n->tag == "base") base = true;
+    }
+    if (base) take_base();
+    const Node* last = nullptr;
+    for (const auto* ids : {&parsed.top, &parsed.longer}) {
+        for (const uint32_t id : *ids) {
+            const Node* n = _doc->find_by_node_id(id);
+            if (n && n->parent != last) mark_dom_mutated(_doc.get(), n->parent, true, true), last = n->parent;
+        }
+    }
+    if (parsed.moved) _doc->mark_dirty();
+    if (!parsed.all.empty()) _js.markup_added(*_doc, parsed);
+}
+
+// Each script of the markup runs with the document as it is up to there (HTML 13.2.6.4.8)
+void Browser::run_markup(bool more) {
+    bool runs = true; // a page that is being left reads the rest without them
+    while (more) {
+        runs = runs && !(_is_cancelled && _is_cancelled()) && !has_pending_navigation();
+        if (runs) run_scripts(_doc->root.get(), true);
+        more = _parser->next();
+        note_markup();
+    }
+    _parser.reset();
+    if (!(_is_cancelled && _is_cancelled())) collect_resources(_doc->root.get());
+}
+
+// document.write(): true if the parser took the text
+bool Browser::write_markup(const Document& doc, std::string_view text) {
+    if (&doc != _doc.get() || !_parser || !_parser->takes_text()) return false;
+    _parser->write(text);
+    auto& noted = _doc->inserted_scripts;
+    while (std::none_of(noted.begin(), noted.end(), blocks_parser)) {
+        const bool more = _parser->next_written();
+        note_markup();
+        if (!more) break;
+        // One with an address runs when this script has ended, and the text behind it waits
+        const auto it = std::find_if(noted.begin(), noted.end(), blocks_parser);
+        if (it == noted.end() || it->has_src) continue;
+        const NodeRef node = it->node;
+        noted.erase(it);
+        const DocumentParser::ScriptRun running(*_parser);
+        run_inline_script(node);
+    }
+    return true;
+}
+
+void Browser::run_scripts(Node* root, bool blocking_only) {
     if (!root || !_js.available()) return;
 
     constexpr size_t kExtFetchBatchSize = 128;
@@ -4961,7 +5056,7 @@ void Browser::run_scripts(Node* root) {
         std::vector<NodeRef> onload_links;
         bool hit_batch_limit = false;
 
-        walk_nodes(root, false, [&](Node* node) {
+        if (!blocking_only) walk_nodes(root, false, [&](Node* node) {
             if (node->is_element()) {
                 if (node->tag == "noscript" || node->tag == "template") return false;
                 if (node->tag == "link" && node->has_attr("href")) {
@@ -4974,7 +5069,13 @@ void Browser::run_scripts(Node* root) {
             }
             return true;
         });
-        const auto scripts = std::exchange(_doc->inserted_scripts, {});
+        auto scripts = std::exchange(_doc->inserted_scripts, {});
+        if (blocking_only) {
+            const auto later = std::stable_partition(scripts.begin(), scripts.end(), blocks_parser);
+            _doc->inserted_scripts.assign(later, scripts.end());
+            scripts.erase(later, scripts.end());
+            if (sync_stylesheets()) _doc->mark_dirty(); // those before a script block it
+        }
         for (size_t si = 0; si < scripts.size(); ++si) {
             const auto& s = scripts[si];
             Node* node = s.node;
@@ -5156,9 +5257,12 @@ void Browser::run_scripts(Node* root) {
                 ++ran;
                 std::string err;
                 _js.set_current_script(slot.is_module ? nullptr : cur_node);
+                std::optional<DocumentParser::ScriptRun> written;
+                if (blocking_only) written.emplace(*_parser);
                 bool ok = slot.is_module
                     ? _js.eval_module(code, slot.url, nullptr, &err)
                     : _js.eval(code, nullptr, &err, slot.is_inline ? std::string_view("<inline>") : std::string_view(slot.url));
+                written.reset();
                 _js.set_current_script(nullptr);
                 if (!ok && !err.empty()) {
                     script_failed(slot.is_inline ? "<inline>" : slot.url, err, !slot.is_inline && !slot.is_module && !script_error_readable(cur_node, came_from));
@@ -5170,6 +5274,7 @@ void Browser::run_scripts(Node* root) {
         };
 
         exec_phase(0u, phase0_reqs);
+        if (blocking_only) return RoundResult{ran, hit_batch_limit};
         if (!hit_batch_limit && !has_pending_navigation()) end_parsing();
         exec_phase(1u, phase1_reqs);
         exec_phase(2u, phase2_reqs);
@@ -5181,6 +5286,12 @@ void Browser::run_scripts(Node* root) {
     int64_t last_progress_update_ms = t_start_ms;
     const bool interactive_tick = _initial_load_done && !_headless;
     const int max_rounds = interactive_tick ? 3 : 10;
+    if (blocking_only) { // what one of them writes may have more
+        const auto& noted = _doc->inserted_scripts;
+        while (std::any_of(noted.begin(), noted.end(), blocks_parser) && !(_is_cancelled && _is_cancelled()) &&
+               !has_pending_navigation() && initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs) run_round();
+        return;
+    }
     for (int round = 0; round < max_rounds; ++round) {
         if ((_is_cancelled && _is_cancelled()) || has_pending_navigation()) break;
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) {

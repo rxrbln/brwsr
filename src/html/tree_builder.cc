@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace brwsr {
 
@@ -310,6 +311,7 @@ bool TreeBuilder::adopt(Tag tag) {
         const Open ancestor = open[at - 2];
         size_t bookmark = f;
         if (!furthest->parent) return true;
+        added.moved = true;
         std::unique_ptr<Node> last = furthest->parent->remove_child(furthest);
         int inner = 0;
         for (size_t i = block; --i >= at;) {
@@ -362,7 +364,7 @@ TreeBuilder::Place TreeBuilder::place(const Open& target) const {
 }
 
 Node* TreeBuilder::insert_at(const Place& p, std::unique_ptr<Node> n) {
-    return p.before ? p.parent->insert_child_before(std::move(n), p.parent->children.index_of(p.before)) : p.parent->append_child(std::move(n));
+    return note(p.before ? p.parent->insert_child_before(std::move(n), p.parent->children.index_of(p.before)) : p.parent->append_child(std::move(n)));
 }
 
 Node* TreeBuilder::insert(std::unique_ptr<Node> element, Tag tag, Node::Ns ns) {
@@ -374,6 +376,7 @@ Node* TreeBuilder::insert(std::unique_ptr<Node> element, Tag tag, Node::Ns ns) {
     if (!p.before && open.size() > kMaxDepth) p.parent = content_of(open[kMaxDepth - 1].node);
     Node* n = insert_at(p, std::move(element));
     open.push_back({n, tag, ns});
+    if (noting && tag == Tag::other && ns == Node::Ns::Html && n->connected && doc.defined_custom_elements.contains(n->tag)) met_custom = true;
     if (form && ns == Node::Ns::Html && Tags::form_controls.has(tag)) note_form(n);
     return n;
 }
@@ -398,8 +401,10 @@ void TreeBuilder::insert_chars(std::string_view chars) {
     if (chars.empty()) return;
     const Place p = place(current());
     Node* before = p.before ? p.before->prev_sibling : p.parent->children.empty() ? nullptr : p.parent->children.back().get();
-    if (before && before->is_text()) before->text += chars;
-    else insert_at(p, doc.create_text(chars));
+    if (before && before->is_text()) {
+        before->text += chars;
+        if (noting && (added.longer.empty() || added.longer.back() != before->id)) added.longer.push_back(before->id);
+    } else insert_at(p, doc.create_text(chars));
 }
 
 // 4.10.18.3: a control belongs to the open form also where it is not inside of it
@@ -425,7 +430,7 @@ void TreeBuilder::doctype(std::string_view name, std::string_view pub, std::stri
     flush_table_text();
     skip_newline = false;
     if (mode != Mode::Initial || fragment) return;
-    doc.root->append_child(doc.create_doctype(name, pub, sys));
+    note(doc.root->append_child(doc.create_doctype(name, pub, sys)));
     doc.quirks = quirks;
     mode = Mode::BeforeHtml;
 }
@@ -435,10 +440,10 @@ void TreeBuilder::comment(std::string_view data) {
     skip_newline = false;
     switch (mode) {
     case Mode::Initial: case Mode::BeforeHtml: case Mode::AfterAfterBody: case Mode::AfterAfterFrameset:
-        if (!fragment) doc.root->append_child(doc.create_comment(data));
+        if (!fragment) note(doc.root->append_child(doc.create_comment(data)));
         return;
     case Mode::AfterBody:
-        open[0].node->append_child(doc.create_comment(data));
+        note(open[0].node->append_child(doc.create_comment(data)));
         return;
     default:
         insert_at(place(current()), doc.create_comment(data));
@@ -450,7 +455,7 @@ void TreeBuilder::raw_text(std::string_view content) {
     std::string storage;
     if (current().is({textarea_, listing_, pre_}) && content.starts_with("\n")) content.remove_prefix(1);
     content = handle_nulls(content, "\xEF\xBF\xBD", storage);
-    if (!content.empty()) current().node->append_child(doc.create_text(content));
+    if (!content.empty()) note(current().node->append_child(doc.create_text(content)));
     // The name of the page, not that of a drawing
     if (current().is(title_) && doc.title.empty() && !has_open(template_)) doc.title = trim(content);
     if (open.size() > 1) open.pop_back();
@@ -816,6 +821,7 @@ bool TreeBuilder::start_in_body(Start& t) {
         open.resize(1);
         formatting.clear();
         form = nullptr;
+        added.moved = true;
         if (body->parent) body->parent->remove_child(body);
         insert(t);
         mode = Mode::InFrameset;
@@ -1264,6 +1270,15 @@ void TreeBuilder::end_template() {
     clear_formatting();
     template_modes.pop_back();
     reset_mode();
+}
+
+ParsedNodes TreeBuilder::take_added() {
+    ParsedNodes nodes = std::exchange(added, {});
+    const std::unordered_set<uint32_t> now(nodes.all.begin(), nodes.all.end());
+    for (const uint32_t id : nodes.all)
+        if (const Node* n = doc.find_by_node_id(id); n && n->parent && !now.contains(n->parent->id)) nodes.top.push_back(id);
+    std::erase_if(nodes.longer, [&](uint32_t id) { return now.contains(id); });
+    return nodes;
 }
 
 void TreeBuilder::hold() {

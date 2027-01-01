@@ -7,9 +7,11 @@
 #include "html/dom.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace brwsr {
 
@@ -17,7 +19,16 @@ std::string decode_html_entities(std::string_view input);
 // With `scripting` the content of <noscript> is text
 std::unique_ptr<Document> parse_html(std::string_view html, bool scripting = false);
 
-// Reads a document up to the end of each script, as scripts must not see what comes after them (HTML 13.2.6.4.8)
+// What the parser put into a document, by node id
+struct ParsedNodes {
+    std::vector<uint32_t> all;    // in the order of their insertion
+    std::vector<uint32_t> top;    // those of them in a parent that was there before
+    std::vector<uint32_t> longer; // text that was there and goes on
+    bool moved = false;           // it also moved or removed some
+};
+
+// Reads a document up to the end of each script, as scripts must not see what comes after them (HTML 13.2.6.4.8),
+// and up to the start of each custom element that is defined, which gets its class before its content
 class DocumentParser {
 public:
     DocumentParser(Document& doc, std::string html, bool scripting);
@@ -25,8 +36,9 @@ public:
     DocumentParser(const DocumentParser&) = delete;
     DocumentParser& operator=(const DocumentParser&) = delete;
 
-    // Reads on. True after a script that the document has noted in inserted_scripts; false at the end, where the document is complete
+    // Reads on. True if it stopped, with a script in the inserted_scripts of the document; false at the end, where the document is complete
     bool next();
+    ParsedNodes take_added(); // since the last call
 
     // While a script of the markup runs, document.write() adds to the text behind it
     class ScriptRun {
@@ -41,7 +53,7 @@ public:
     };
     bool takes_text() const { return _behind != kNowhere; }
     void write(std::string_view text);
-    // Reads what was written so far, without what is not complete yet. True after a script, as next()
+    // Reads what was written so far, without what is not complete yet. True if it stopped, as next()
     bool next_written();
 
 private:
