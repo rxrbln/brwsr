@@ -2280,6 +2280,8 @@ void test_blank_navigation_owner() {
     Browser b(800, 600, true);
     if (!b.js_engine().available()) return;
     CHECK(b.navigate(page_url + "/page"));
+    std::string state;
+    CHECK(b.js_engine().eval("document.readyState", &state) && state == "complete"); // not held up by frames that go elsewhere
     const std::string got = console_until(b, "\nfinished\n");
     for (const char* line : {"before false false", "by page true own=1", "navigated", "by other false"}) CHECK(line_in(got, line));
 }

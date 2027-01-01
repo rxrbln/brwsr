@@ -2518,6 +2518,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         drain_async_fetches();
         run_scripts(_doc->root.get());
         if (try_flush_initial_nav()) return true;
+        if (std::exchange(_pending_interactive_iframes, false)) load_iframes(true); // a script has sent a frame elsewhere
+        if (try_flush_initial_nav()) return true;
         finish_document_load();
         if (try_flush_initial_nav()) return true;
         if (!_load_event_pending || mono_ms() >= end || (_is_cancelled && _is_cancelled())) break;
