@@ -414,6 +414,64 @@ std::string apply_text_transform(std::string s, TextTransform tt) {
 struct FloatRect {
     float x, y, w, h;
     FloatMode side;
+    float bottom() const { return y + h; }
+};
+
+// The floats of a block formatting context in tree order. What ends above a place is skipped.
+class FloatList {
+public:
+    bool empty() const { return _v.empty(); }
+    size_t size() const { return _v.size(); }
+    float lowest_top() const { return _v.empty() ? kNone : _reach.back().top; }
+    float lowest_bottom(ClearMode side) const {
+        if (_v.empty() || side == ClearMode::None) return kNone;
+        const Reach& r = _reach.back();
+        return side == ClearMode::Left ? r.left : side == ClearMode::Right ? r.right : std::max(r.left, r.right);
+    }
+    void add(const FloatRect& f) {
+        _v.push_back(f);
+        extend(_v.size() - 1);
+    }
+    // Moves those from `first` on down
+    void shift_from(size_t first, float dy) {
+        for (size_t i = first; i < _v.size(); ++i) _v[i].y += dy;
+        _reach.resize(std::min(first, _reach.size()));
+        for (size_t i = _reach.size(); i < _v.size(); ++i) extend(i);
+    }
+    // Makes the room from left to right at y smaller
+    void narrow(float y, float& left, float& right) const {
+        below(y, [&](const FloatRect& f) {
+            if (y < f.y) return;
+            if (f.side == FloatMode::Left) left = std::max(left, f.x + f.w);
+            else right = std::min(right, f.x);
+        });
+    }
+    // The next end of a float under y, infinite if there is none; `beside`: only of those at y
+    float next_bottom(float y, bool beside) const {
+        float next = -kNone;
+        below(y, [&](const FloatRect& f) { if (!beside || f.y <= y) next = std::min(next, f.bottom()); });
+        return next;
+    }
+
+private:
+    static constexpr float kNone = -std::numeric_limits<float>::infinity();
+    struct Reach { float top, left, right; }; // lowest top, and lowest bottoms by side, up to an index
+
+    void extend(size_t i) {
+        Reach r = i ? _reach[i - 1] : Reach{kNone, kNone, kNone};
+        r.top = std::max(r.top, _v[i].y);
+        float& side = _v[i].side == FloatMode::Left ? r.left : r.right;
+        side = std::max(side, _v[i].bottom());
+        _reach.push_back(r);
+    }
+    template <class F>
+    void below(float y, F&& f) const {
+        for (size_t i = _v.size(); i-- > 0 && std::max(_reach[i].left, _reach[i].right) > y;)
+            if (_v[i].bottom() > y) f(_v[i]);
+    }
+
+    std::vector<FloatRect> _v;
+    std::vector<Reach> _reach;
 };
 
 struct DeferredOof {
@@ -1555,7 +1613,7 @@ struct LayoutCtx {
     // `earlier` keeps what calls with `end_of` have collected; those lay out nothing yet
     float layout_inline_group(LayoutBox& parent, const std::vector<InlineNode>& nodes,
                               float start_x, float start_y, float avail_w, float containing_h = -1.0f,
-                              const std::vector<FloatRect>* floats = nullptr,
+                              const FloatList* floats = nullptr,
                               float box_left = 0.0f, float box_right = 0.0f,
                               std::vector<InlinePiece>* earlier = nullptr, LineEnd* end_of = nullptr) {
         using Kind = InlinePiece::Kind;
@@ -1578,11 +1636,7 @@ struct LayoutCtx {
             if (use_floats) {
                 l = box_left;
                 r = box_right;
-                for (const auto& fl : *floats) {
-                    if (y < fl.y || y >= fl.y + fl.h) continue;
-                    if (fl.side == FloatMode::Left) l = std::max(l, fl.x + fl.w);
-                    else r = std::min(r, fl.x);
-                }
+                floats->narrow(y, l, r);
             }
             lx = l;
             lw = std::max(1.0f, r - l);
@@ -1779,8 +1833,7 @@ struct LayoutCtx {
             if (content && !collapsible && !breaks_all && cur_x + unit.fit_w > lines.back().avail - narrower + kFitTolerance) wrap_line();
             // CSS 2.1 9.5: a line that is too short beside a float moves down
             while (use_floats && !content && !collapsible && unit.fit_w > lines.back().avail + kFitTolerance) {
-                float next = 1e9f;
-                for (const auto& fl : *floats) if (fl.y + fl.h > cur_y && fl.y <= cur_y) next = std::min(next, fl.y + fl.h);
+                const float next = floats->next_bottom(cur_y, true);
                 if (next >= 1e9f) break;
                 lines.back().skip += next - cur_y;
                 cur_y = next;
@@ -4857,28 +4910,24 @@ struct LayoutCtx {
         return *it;
     }
     // The room beside the floats at y
-    __attribute__((noinline)) static void float_bounds(const std::vector<FloatRect>& floats, const Rect& in, float y, float& left, float& right) {
+    __attribute__((noinline)) static void float_bounds(const FloatList& floats, const Rect& in, float y, float& left, float& right) {
         left = in.x;
         right = in.x + in.w;
-        for (const auto& fl : floats) {
-            if (y < fl.y || y >= fl.y + fl.h) continue;
-            if (fl.side == FloatMode::Left) left = std::max(left, fl.x + fl.w);
-            else right = std::min(right, fl.x);
-        }
+        floats.narrow(y, left, right);
     }
     // CSS 2.1 9.5: a block with a context of its own stands beside the floats, or below if it is too wide
-    __attribute__((noinline)) void beside_floats(const Node* ch, const std::vector<FloatRect>& floats, const Rect& in, float& top, float& bx, float& bw) {
+    __attribute__((noinline)) void beside_floats(const Node* ch, const FloatList& floats, const Rect& in, float& top, float& bx, float& bw) {
         const ComputedStyle& cst = style_of(ch);
         const bool fixed_w = has_forced_width(ch, cst);
         const float ml = cst.margin.left.is_auto() ? 0.0f : len(cst.margin.left, in.w, cst.font_size);
         const float mr = cst.margin.right.is_auto() ? 0.0f : len(cst.margin.right, in.w, cst.font_size);
         const float need = fixed_w || cst.display == Display::Table ? compute_min_content_width(ch, in.w) : 1.0f;
         constexpr float kNone = std::numeric_limits<float>::infinity();
-        for (float below = kNone, lx, rx;; top = below, below = kNone) {
+        for (float below = kNone, lx, rx;; top = below) {
             float_bounds(floats, in, top, lx, rx);
             bx = std::max(in.x, lx - std::max(0.0f, ml));
             const float room = std::min(in.x + in.w, rx + std::max(0.0f, mr)) - bx;
-            for (const auto& fl : floats) if (fl.y <= top && fl.y + fl.h > top) below = std::min(below, fl.y + fl.h);
+            below = floats.next_bottom(top, true);
             if (room - ml - mr < need - 0.5f && below != kNone) continue;
             if (!fixed_w) bw = room;
             return;
@@ -4926,8 +4975,8 @@ struct LayoutCtx {
         LayoutCtx& ctx;
         LayoutBox& box;
         const float child_ch;
-        std::vector<FloatRect> own_floats;
-        std::vector<FloatRect>& floats;
+        FloatList own_floats;
+        FloatList& floats;
         std::vector<InlineNode> batch;
         std::vector<InlinePiece> pieces; // of the batch, before floats in it
         float cur_y;
@@ -4935,7 +4984,7 @@ struct LayoutCtx {
         MarginSet mar;
         bool at_top;
 
-        BlockFlow(LayoutCtx& c, LayoutBox& b, std::vector<FloatRect>* shared, float ch)
+        BlockFlow(LayoutCtx& c, LayoutBox& b, FloatList* shared, float ch)
             : ctx(c), box(b), child_ch(ch), floats(shared ? *shared : own_floats), cur_y(b.content_box.y),
               at_top(shared && b.pad_t == 0.0f && b.style.border_top == 0.0f) {}
 
@@ -4952,10 +5001,7 @@ struct LayoutCtx {
             mar = {};
         }
         float clear_y(ClearMode cm, float y) const {
-            for (const auto& fl : floats)
-                if (cm == ClearMode::Both || (cm == ClearMode::Left && fl.side == FloatMode::Left) || (cm == ClearMode::Right && fl.side == FloatMode::Right))
-                    y = std::max(y, fl.y + fl.h);
-            return y;
+            return std::max(y, floats.lowest_bottom(cm));
         }
 
         __attribute__((noinline)) void flush(LineEnd* end_of = nullptr) {
@@ -4984,8 +5030,7 @@ struct LayoutCtx {
             LineEnd line;
             line.y = cur_y + gap_with({});
             flush(&line);
-            float fy = clear_y(cst.clear_mode, line.y);
-            for (const auto& fl : floats) fy = std::max(fy, fl.y);
+            float fy = std::max(clear_y(cst.clear_mode, line.y), floats.lowest_top());
             auto fbox = ctx.layout_element(ch, in.w, -1.0f, 0.0f, 0.0f, cst.width.is_auto());
             if (!fbox) return;
             const float fw = fbox->border_box.w + fbox->mar_l + fbox->mar_r, fh = fbox->border_box.h + fbox->mar_t + fbox->mar_b;
@@ -4998,16 +5043,13 @@ struct LayoutCtx {
                     continue;
                 }
                 if (rx - lx >= fw - 0.5f || (lx == in.x && rx == in.x + in.w)) break;
-                constexpr float kNone = std::numeric_limits<float>::infinity();
-                float below = kNone;
-                for (const auto& fl : floats)
-                    if (fl.y + fl.h > fy) below = std::min(below, fl.y + fl.h);
-                if (below == kNone) break;
+                const float below = floats.next_bottom(fy, false);
+                if (below == std::numeric_limits<float>::infinity()) break;
                 fy = below;
             }
             const float fx = cst.float_mode == FloatMode::Left ? lx : std::max(lx, rx - fw);
             ctx.offset_tree(*fbox, fx + fbox->mar_l - fbox->border_box.x, fy + fbox->mar_t - fbox->border_box.y);
-            floats.push_back({fx, fy, fw, fh, cst.float_mode});
+            floats.add({fx, fy, fw, fh, cst.float_mode});
             box.children.push_back(std::move(fbox));
         }
 
@@ -5020,7 +5062,7 @@ struct LayoutCtx {
             const float want = at.cleared ? at.top : cur_y + gap_with(b->top_mar), dy = want - at.top;
             if (dy != 0.0f) {
                 ctx.offset_tree(*b, 0.0f, dy);
-                for (size_t i = at.floats; i < floats.size(); ++i) floats[i].y += dy;
+                floats.shift_from(at.floats, dy);
             }
             if (b->collapses) {
                 if (!at.cleared) mar.add(b->top_mar);
@@ -5133,7 +5175,7 @@ struct LayoutCtx {
             } else {
                 cur_y += mar.sum();
             }
-            for (const auto& fl : own_floats) cur_y = std::max(cur_y, fl.y + fl.h);
+            cur_y = std::max(cur_y, own_floats.lowest_bottom(ClearMode::Both));
             box.content_box.h = std::max(0.0f, cur_y - box.content_box.y);
         }
     };
@@ -5365,7 +5407,7 @@ struct LayoutCtx {
     std::unique_ptr<LayoutBox> layout_element_impl(const Node* node, float containing_w, float containing_h, float x, float y,
                                                    bool shrink_to_fit, float forced_border_w,
                                                    float forced_border_h = -1.0f,
-                                                   std::vector<FloatRect>* bfc_floats = nullptr) {
+                                                   FloatList* bfc_floats = nullptr) {
         const SubgridTracks* subgrid = pending_subgrid;
         pending_subgrid = nullptr;
         if (!node) return nullptr;

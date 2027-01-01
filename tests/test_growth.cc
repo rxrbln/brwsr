@@ -4,7 +4,9 @@
 
 #include "browser/browser.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <ctime>
 #include <string>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
@@ -33,6 +35,18 @@ struct Page {
         return got == want;
     }
 };
+
+// Processor time of f(n), best of three
+template <class F>
+double best_ms(int n, F&& f) {
+    double ms = 1e30;
+    for (int round = 0; round < 3; ++round) {
+        const std::clock_t t0 = std::clock();
+        f(n);
+        ms = std::min(ms, static_cast<double>(std::clock() - t0) * 1000.0 / CLOCKS_PER_SEC);
+    }
+    return ms;
+}
 
 void test_observed_once() {
     for (const char* type : {"IntersectionObserver", "ResizeObserver"}) {
@@ -88,9 +102,27 @@ void test_mutation_observers() {
     CHECK(p.expect("n", "300"));
 }
 
+void test_floats() {
+    const std::string place = "[...document.querySelectorAll('.f, .b')].map(e => { const r = e.getBoundingClientRect(); return [r.left, r.top].join(); }).join(' ')";
+    Page p("<style>.f { float: left; width: 100px; height: 20px } .r { float: right } .t { height: 50px } .b { overflow: hidden; height: 10px }</style>"
+           "<div class='f t'></div><div class='f r'></div><div class='f'></div><div class=f></div><div class='f' style='width: 250px'></div><div class='f r' style='clear: left'></div><div class=b></div>"
+           "<div style='margin-top: 100px'><div class=f></div><div class=b style='clear: both'></div></div>");
+    CHECK(p.expect(place, "0,0 300,0 100,0 200,0 100,20 300,50 350,20 0,130 0,150"));
+    // Lines beside floats, and below when they are too narrow
+    Page q("<style>.f { float: left; width: 350px; height: 30px } i { display: inline-block; width: 60px; height: 10px }</style><div class=f></div><div class=f></div><i id=w></i>");
+    CHECK(q.expect("w.getBoundingClientRect().left + ' ' + (w.getBoundingClientRect().top >= 60)", "0 true"));
+    const auto lay = [](int n) {
+        std::string html = "<style>.f { float: left; width: 50px; height: 20px }</style>";
+        for (int i = 0; i < n; ++i) html += "<div class=f>x</div>";
+        Page page(html);
+    };
+    CHECK(best_ms(8000, lay) < best_ms(1000, lay) * 24 + 20); // quadratic: 64
+}
+
 } // namespace
 
 void run_growth_tests() {
     test_observed_once();
     test_mutation_observers();
+    test_floats();
 }
