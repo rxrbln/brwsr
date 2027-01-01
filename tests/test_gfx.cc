@@ -1959,6 +1959,10 @@ void test_gl_changing_layers(Both& t) {
             painted({x, -x, opacity});
             CHECK(t.same(0, 0, kGlW, kGlH, 2));
         }
+    for (int i = 1; i < 4; ++i) { // by whole pixels from a place between two
+        painted({0.45f + 3.0f * static_cast<float>(i), static_cast<float>(i), 1.0f, 1.0f, OwnKind::Moves});
+        CHECK(t.same(0, 0, kGlW, kGlH, 2));
+    }
     // Half a pixel further the same picture is used, and for a page that does not move on another one
     for (int i = 0; i < 30; ++i) CHECK(painted({0.37f * static_cast<float>(i), 1000.0f / 64.0f * static_cast<float>(i % 7), 0.02f * static_cast<float>(i) + 0.1f, 1.0f, OwnKind::Moves}) == 0);
     CHECK(painted({0.25f, 0.0f, 0.3f, 1.0f, OwnKind::None}) == 1);

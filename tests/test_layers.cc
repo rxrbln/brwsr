@@ -219,6 +219,49 @@ void test_changing_boxes() {
     for (const int x : {5, 20, 40, 100}) CHECK(many.is(x, 20, std::min(x, 59)) && many.is(x, 70, std::min(x, 59) << 8));
 }
 
+void test_changing_places() {
+    Scrolled p("<style>#t::before { content: ''; position: absolute; left: 0; top: 180px; width: 20px; height: 20px; background: #0ff }</style>"
+               "<div style='overflow: hidden; width: 100px; height: 50px'><div id=s style='width: 300px; height: 50px; background: linear-gradient(90deg, #00f 50%, #0f0 50%)'></div></div>"
+               "<div id=a style='position: absolute; left: 0; top: 60px; width: 100px; height: 40px; background: #00f'><div id=i style='width: 10px; height: 10px; background: #f00'></div></div>"
+               "<div id=w style='width: 50px; height: 30px; margin-top: 60px; background: #f0f'></div>"
+               "<div id=f style='float: left; width: 30px; height: 30px; background: #ff0'></div><div id=t></div>");
+    if (!p.b.js_engine().available()) return;
+    const auto run = [&](const std::string& js) {
+        p.b.js_engine().eval(js);
+        p.b.update();
+        size_t own = 0;
+        for (const MovingLayer& l : p.b.display_list().layers) own += l.own == OwnKind::Moves;
+        return own;
+    };
+    const auto rest = [&] {
+        for (int i = 0; i < 12; ++i) p.b.tick_frame(false, 0.05f);
+        return run("");
+    };
+    p.b.update();
+    run("a.style.left = '1px'");
+    CHECK(run("a.style.left = '2px'") == 0); // not without OpenGL
+    p.b.set_on_gpu(true);
+    CHECK(rest() == 0 && run("a.style.left = '10px'") == 0 && rest() == 0);
+    run("a.style.left = '20px'");
+    CHECK(run("a.style.left = '50px'") == 1 && p.is(55, 65, 0xFF0000) && p.is(145, 95, 0x0000FF) && p.is(45, 65, 0xFFFFFF));
+    CHECK(run("i.style.color = '#123'") == 1 && rest() == 0 && p.is(145, 95, 0x0000FF) && !p.b.has_active_work());
+    // In the flow, cut by the box around it
+    run("s.style.marginLeft = '-50px'");
+    CHECK(run("s.style.marginLeft = '-100px'") == 1 && p.is(40, 20, 0x0000FF) && p.is(60, 20, 0x00FF00) && p.is(110, 20, 0xFFFFFF));
+    CHECK(rest() == 0 && p.is(60, 20, 0x00FF00));
+    run("w.style.width = '60px'; f.style.marginLeft = '5px'");
+    CHECK(run("w.style.width = '90px'; f.style.marginLeft = '9px'") > 0 && p.is(85, 125, 0xFF00FF) && p.is(95, 125, 0xFFFFFF) && p.is(5, 150, 0xFFFFFF) && p.is(36, 150, 0xFFFF00));
+    CHECK(rest() == 0);
+    // Generated boxes, and what a transition changes
+    run("document.head.append(Object.assign(document.createElement('style'), { textContent: '#t::before { left: var(--x, 0) }' })); t.style.setProperty('--x', '10px')");
+    run("t.style.setProperty('--x', '20px')");
+    CHECK(run("t.style.setProperty('--x', '40px')") == 1 && p.is(55, 190, 0x00FFFF) && p.is(35, 190, 0xFFFFFF) && rest() == 0);
+    run("a.style.transition = 'left 10s linear'");
+    run("a.style.left = '250px'");
+    for (int i = 0; i < 4; ++i) p.b.tick_frame(false, 0.016f);
+    CHECK(run("") == 1);
+}
+
 } // namespace
 
 void run_layer_tests() {
@@ -230,4 +273,5 @@ void run_layer_tests() {
     test_sticky_in_contexts();
     test_changing_filters();
     test_changing_boxes();
+    test_changing_places();
 }

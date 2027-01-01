@@ -16,8 +16,12 @@ namespace brwsr {
 // When `transparent_canvas` is true (nested browsing contexts such as <iframe>),
 // transparent root/body backgrounds preserve a transparent canvas per HTML §15.3.2
 // and CSS Backgrounds & Borders L3 §2.11.2 instead of defaulting to opaque white.
-// Asked for boxes with effects or transforms: what is not None is kept out of out.cmds like boxes that move.
-using OwnLayer = std::function<OwnKind(const LayoutBox&)>;
+// Asked for boxes with effects or transforms, and for all others too if some changed their place:
+// what is not None is kept out of out.cmds like boxes that move.
+struct OwnLayer {
+    std::function<OwnKind(const LayoutBox&)> kind;
+    bool places = false;
+};
 void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas = false, FontEngine* fonts = nullptr, const OwnLayer& own_layer = {});
 
 // A picture of w x h pixels of a box and all in it, as it stands on `area` of the page

@@ -1372,6 +1372,11 @@ bool same_transform(const ComputedStyle& a, const ComputedStyle& b) {
     return true;
 }
 
+bool same_place(const ComputedStyle& a, const ComputedStyle& b) {
+    for (size_t f = kWidth; f <= kPaddingLeft; ++f) if (!kOps[f].same(a, b)) return false;
+    return kOps[kFlexBasis].same(a, b);
+}
+
 FieldSet transition_fields(std::string_view property) {
     if (ascii_ieq(property, "all")) return {{~uint64_t{0}, ~uint64_t{0}}};
     const std::string name = ascii_lower(property);

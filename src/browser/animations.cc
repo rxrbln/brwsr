@@ -630,8 +630,20 @@ void Browser::show_animated_effects(AnimationTick& t, const Node* n, const Compu
     t.keep_layout = t.keep_layout && show_effects(n, _old_effects, st, *t.at.layout, t.moves);
 }
 
+// Boxes of frames are drawn into the page
+void Browser::note_placed(const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
+    if (!_on_gpu || n->owner_doc != _doc.get()) return;
+    if (!same_place(old, st)) _effect_watch.placed(n->id, LayoutBox::NotGenerated);
+    const auto part = [&](const auto& before, const auto& now, LayoutBox::Generated which) {
+        if (before && now && before != now && !same_place(*before, *now)) _effect_watch.placed(n->id, which);
+    };
+    part(old.before_style, st.before_style, LayoutBox::Before);
+    part(old.after_style, st.after_style, LayoutBox::After);
+}
+
 void Browser::show_animated(AnimationTick& t, const Node* n, const ComputedStyle& old, ComputedStyle& st) {
     if (st == old) return;
+    note_placed(n, old, st);
     t.changed = true;
     const Color color = st.color;
     st.color = old.color;

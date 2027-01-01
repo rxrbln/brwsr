@@ -157,6 +157,7 @@ void reset_animated(ComputedStyle& st, const ComputedStyle& base, const FieldSet
 bool are_effects(const FieldSet& fields);
 void copy_effects(ComputedStyle& to, const ComputedStyle& from);
 bool same_transform(const ComputedStyle& a, const ComputedStyle& b);
+bool same_place(const ComputedStyle& a, const ComputedStyle& b); // and size
 
 // The parts of a style that change over time are numbered; those of a property that `transition-property` names.
 FieldSet transition_fields(std::string_view property);

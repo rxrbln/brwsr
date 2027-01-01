@@ -6917,6 +6917,7 @@ void Browser::recompute_styles() {
                 need_layout = lines(old_style) || lines(new_style); // all text inside shows them
             }
         }
+        if (old_style && new_style) note_placed(n, *old_style, *new_style);
         // A style sheet that arrives must not fade in what had no transition before
         const bool fades = new_style && new_style->transition && !_fresh_containers && !(sheets_came && old_style && !old_style->transition);
         if (old_style && (fades || _transitions.count(n))) snap(n, *old_style);
