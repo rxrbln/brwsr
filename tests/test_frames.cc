@@ -1135,8 +1135,8 @@ void test_frame_window_proxy() {
                    "true,true,true,true,1,3,,,true,true"));
     CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [parent === top, parent !== window, self === window, frameElement, length, frames[0].parent === window, parent[1] === window, parent[2] === parent.frames[2], parent[2].parent === parent, t(() => parent[3])].join()"),
                    "true,true,true,,1,true,true,true,true,SecurityError"));
-    CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [t(() => parent[2].second), t(() => parent.plain === parent[0] && 'plain' in parent && parent.frames.plain.parent === parent), t(() => parent.boxed), t(() => parent.nothing), t(() => parent[0].document)].join()"),
-                   "SecurityError,true,SecurityError,SecurityError,SecurityError"));
+    CHECK(p.expect(p.in_frame("x", std::string(kTry) + "return [t(() => parent[2].second), t(() => parent.plain === parent[0] && 'plain' in parent && parent.frames.plain.parent === parent), t(() => parent.boxed === window && parent.other === parent[2]), t(() => parent.nothing), t(() => parent[0].document)].join()"),
+                   "SecurityError,true,true,SecurityError,SecurityError"));
     // The window outlives its frame, closed
     CHECK(p.expect(p.eval("x.remove(); [w.closed, w.length, w.parent, w.top].join()"), "true,0,,"));
 }
@@ -1590,6 +1590,15 @@ void test_frame_window_events() {
 
 // HTML 7.2.2.3: a frame finds its siblings by name in the window around it, and its own name in `name`
 void test_named_siblings() {
+    // On a page of another origin: the window, but nothing of it that is not for all
+    Framed o("<script>var got = []; onmessage = (e) => got.push(e.data)</script>" + Framed::box("x", "name=a-1 sandbox=allow-scripts", "<script>onmessage = (e) => e.source.postMessage('pong', '*')</script>") +
+             Framed::box("y", "name=b-1", "b") + Framed::box("z", "name=c-1 sandbox=allow-scripts",
+             "<script>var t = (f) => { try { var v = f(); return v && typeof v === 'object' ? typeof v.postMessage : String(v); } catch (e) { return e.name; } }; onmessage = (e) => parent.postMessage(e.data + (e.source === parent.frames['a-1']), '*');"
+             "parent.postMessage(['a-1', 'b-1', 'c-1', 'd-1'].map((n) => t(() => parent.frames[n])).concat(t(() => parent['c-1'] === window), t(() => parent['a-1'].document), t(() => parent['b-1'].document)).join(), '*');"
+             "parent.frames['a-1'].postMessage('ping', '*')</script>"));
+    o.settle();
+    CHECK(o.expect(o.eval("got.join(' ')"), "function,function,function,SecurityError,true,SecurityError,SecurityError pongtrue"));
+
     const auto probe = [](const std::string& who) {
         return "<script>var w = parent.frames['a-1']; parent.seen.push(['" + who + "', typeof w, typeof (w && w.postMessage), parent.frames['a-1'] === parent['a-1'], 'a-1' in parent,"
                "parent.frames[name] === window, 'a-1' in window, name].join(' '))</script>";

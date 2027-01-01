@@ -197,7 +197,8 @@ void init_frame_windows(DomBridge* b) {
         const Document* doc = br ? window_document(*br->engine, window_argument(a, argc)) : nullptr;
         return fromNum(static_cast<double>(child_frames(doc).size()));
     });
-    // (window, index or name): number of a child. Names only of children with the origin of the window.
+    // (window, index or name): number of a child. HTML 7.2.3.5 names only those with the origin of the window, but all
+    // browsers name the others too, and frames find their siblings on a page of another site by it.
     hook("__brwsr_window_child", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         const Document* doc = br && argc >= 2 ? window_document(*br->engine, window_argument(a, argc)) : nullptr;
@@ -208,13 +209,10 @@ void init_frame_windows(DomBridge* b) {
             return i >= 0 && i < static_cast<double>(frames.size()) ? fromNum(enter_window(*br->engine, frames[static_cast<size_t>(i)])) : JS_UNDEF;
         }
         if (!isTag(a[1], TAG_STR)) return JS_UNDEF;
-        const std::string name = r->toString(a[1]), origin = origin_of_document(*br->engine, doc);
-        if (name.empty() || origin.empty()) return JS_UNDEF;
+        const std::string name = r->toString(a[1]);
+        if (name.empty()) return JS_UNDEF;
         for (Node* f : frames)
-            if (f->attr("name") == name)
-                // Without a document yet it has the blank one that it starts with
-                return (f->iframe_doc ? origin_of_document(*br->engine, f->iframe_doc.get()) == origin : iframe_sandbox_allows_same_origin(f))
-                           ? fromNum(enter_window(*br->engine, f)) : JS_UNDEF;
+            if (f->attr("name") == name) return fromNum(enter_window(*br->engine, f));
         return JS_UNDEF;
     });
     // The iframe of a window that scripts of this runtime may reach, true for the window of the runtime itself
