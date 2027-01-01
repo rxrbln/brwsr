@@ -6250,6 +6250,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         if (node->tag == "input" && !st.appearance_none && (ascii_ieq(node->attr("type"), "checkbox") || ascii_ieq(node->attr("type"), "radio"))) {
             st.padding = {};
             st.border_top_style = st.border_right_style = st.border_bottom_style = st.border_left_style = BorderStyle::None;
+            st.box_sizing = BoxSizing::BorderBox;
         }
         // CSS Position 4 4.1
         if (node->top_layer && st.position != Position::Fixed) st.position = Position::Absolute;

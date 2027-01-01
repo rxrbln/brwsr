@@ -7716,6 +7716,34 @@ void test_head_of_sheet() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// A check box in the way of the system has neither padding nor borders
+void test_check_box_sizes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px monospace}div{margin:2px 0}</style>
+<div><input type=radio style="padding:5px 7px"></div><div><input type=checkbox style="padding:5px 7px"></div><div><input type=checkbox style="padding:5px 7px;width:30px;height:20px"></div><div><input type=checkbox style="padding:5px 7px;box-sizing:content-box"></div><div><input type=checkbox style="border:4px solid red"></div><div><input type=checkbox style="padding:5px;min-height:25px;min-width:18px"></div><div style="display:flex"><input type=checkbox style="padding:5px 7px"></div><div style="display:grid"><input type=radio style="padding:5px 7px"></div><div><input type=checkbox style="padding:5px 7px;appearance:none;background:red"></div><div><input type=checkbox style="padding:20px"></div><div><input type=checkbox style="padding:5px;height:4px;width:50%"></div><div><input type=checkbox style="padding:5px;float:left"></div><div style="clear:both"><input type=checkbox style="padding:5px;position:absolute"></div>
+<div><input type=checkbox style="padding:5px;display:block"></div><div><input type=checkbox style="box-sizing:content-box;padding:5px;border:3px solid;width:20px"></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('input')].map(e=>{const b=e.getBoundingClientRect(),c=getComputedStyle(e);return [b.width,b.height,e.parentNode.offsetHeight].map(v=>+v.toFixed(1)).join(' ')+' '+[c.width,c.height,c.padding,c.borderTopWidth].join(' ')}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(13 13 21 13px 13px 0px 0px
+13 13 21 13px 13px 0px 0px
+30 20 28 30px 20px 0px 0px
+13 13 21 13px 13px 0px 0px
+13 13 21 13px 13px 0px 0px
+18 25 33 18px 25px 0px 0px
+13 13 19 13px 13px 0px 0px
+1272 13 16 1272px 13px 0px 0px
+14 10 21 14px 10px 5px 7px 0px
+13 13 21 13px 13px 0px 0px
+640 4 20 640px 4px 0px 0px
+13 13 0 13px 13px 0px 0px
+13 13 0 13px 13px 0px 0px
+13 13 13 13px 13px 0px 0px
+20 13 21 20px 13px 0px 0px)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -8034,6 +8062,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_check_box_sizes();
     test_head_of_sheet();
     test_fr_grids_by_content();
     test_limits_by_content();
