@@ -8027,6 +8027,21 @@ void test_missing_pictures() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Orphans and widows count the lines in each column
+void test_lines_in_columns() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px monospace}div{columns:20px 8;width:800px;column-gap:10px;column-fill:auto;margin:5px}p{margin:0}</style>)_", Url::parse("https://css.test/"));
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[];
+for(let n=3;n<11;n++)for(const h of [40,60,80])for(const s of ['','orphans:1','widows:3','orphans:3','orphans:1;widows:1']){
+const d=document.createElement('div');d.style.height=h+'px';d.innerHTML='<p style="'+s+'">'+Array(n).fill('a').join('<br>')+'</p>';document.body.append(d);
+o.push([...d.firstChild.getClientRects()].map(r=>Math.round(r.height/20)).join(''));d.remove()}
+return o.join(' ')})())_", &got, &e);
+    const std::string_view want = "21 22 21 21 21 3 3 3 3 3 3 3 3 3 3 22 22 22 22 22 32 32 32 31 31 4 4 4 4 4 221 222 221 221 221 32 32 33 32 32 42 42 43 42 41 222 222 222 222 222 33 33 33 33 33 42 42 43 42 42 2221 2222 2221 2221 2221 332 332 332 331 331 43 43 43 43 43 2222 2222 2222 2222 2222 332 332 333 332 332 44 44 44 44 44 22221 22222 22221 22221 22221 333 333 333 333 333 442 442 443 442 441 22222 22222 22222 22222 22222 3332 3332 3332 3331 3331 442 442 443 442 442";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // The parts of a box share one background, or have their own edges each
 void test_box_decoration_break() {
     Browser b(1280, 744, true);
@@ -8406,6 +8421,7 @@ void run_css_tests() {
     test_extreme_columns();
     test_border_image_names();
     test_missing_pictures();
+    test_lines_in_columns();
     test_box_decoration_break();
     test_check_box_sizes();
     test_hidden_overflow_baselines();

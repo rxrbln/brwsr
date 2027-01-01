@@ -30,6 +30,16 @@ struct Break {
     float end = 0.0f, start = 0.0f, until = 0.0f;
     Cost cost = Cost::None;
     bool forced = false;
+    // Between lines: those of the same run above and below it, and how many there should be
+    int above = 0, below = 0, orphans = 0, widows = 0;
+    size_t run = 0;
+
+    // With `gone` lines of them in columns before. Too few for both: those above count more
+    Cost cost_after(int gone) const {
+        const int here = above - gone;
+        const bool few = here > 0 && below > 0 && (here < orphans || (below < widows && here > orphans));
+        return few ? std::max(cost, Cost::FewLines) : cost;
+    }
 };
 
 struct Cut {
@@ -134,7 +144,7 @@ struct Row {
         end = std::max(end_y, bottom);
         for (Break& b : breaks) {
             const auto in_float = [&](const Cut& f) { return b.end > f.start + kEps && b.end < f.end - kEps; };
-            if (b.cost == Cost::None && !b.forced && std::any_of(floats.begin(), floats.end(), in_float)) b.cost = Cost::FewLines;
+            if (b.cost_after(0) == Cost::None && !b.forced && std::any_of(floats.begin(), floats.end(), in_float)) b.cost = Cost::FewLines;
         }
     }
 
@@ -143,6 +153,9 @@ struct Row {
         std::vector<Cut> cuts;
         more = kInf;
         float from = top;
+        const Break* last = nullptr;
+        // The cost of each depends on the cut before it
+        const auto cost_of = [&](const Break& b) { return b.cost_after(last && last->run == b.run ? last->above : 0); };
         for (size_t i = 0;;) {
             const Break* best = nullptr;
             size_t j = i;
@@ -152,7 +165,7 @@ struct Row {
                 if (b.end > from + h + kEps) break;
                 const float here = std::max(b.end, std::min(b.until, from + h));
                 if (!b.forced && here <= from + kEps) continue;
-                if (b.forced || !best || b.cost <= best->cost) best = &b, end = here;
+                if (b.forced || !best || cost_of(b) <= cost_of(*best)) best = &b, end = here;
                 if (b.forced) break;
             }
             if (!(best && best->forced) && j == breaks.size() && bottom <= from + h + kEps) break;
@@ -164,12 +177,13 @@ struct Row {
                 if (end < best->until - kEps) {
                     more = std::min(more, 1.0f);
                 } else {
-                    while (k < breaks.size() && (breaks[k].cost != Cost::None || breaks[k].until <= from + h + kEps)) ++k;
+                    while (k < breaks.size() && (cost_of(breaks[k]) != Cost::None || breaks[k].until <= from + h + kEps)) ++k;
                     more = std::min(more, std::max(0.0f, (k < breaks.size() ? breaks[k].end : bottom) - from - h));
                 }
             }
             cuts.push_back({from, end});
             i = static_cast<size_t>(best - breaks.data());
+            last = best;
             if (end < best->until - kEps) {
                 from = end;
             } else {
@@ -187,7 +201,7 @@ struct Row {
         std::vector<float> runs; // between forced breaks
         for (const Break& b : breaks) {
             if (b.forced) runs.push_back(b.end - std::exchange(begin, b.start));
-            if (b.cost != Cost::None && !b.forced) continue;
+            if (b.cost_after(0) != Cost::None && !b.forced) continue;
             highest = std::max(highest, b.end - from);
             from = b.end < b.until ? b.until : b.start;
         }
@@ -242,6 +256,7 @@ public:
 
 private:
     float _last = -kInf; // where the last line or block ends
+    size_t _runs = 0;    // of lines
 
     void collect(const LayoutBox& b, Cost least, bool outer) {
         if (stack_low()) return;
@@ -265,8 +280,6 @@ private:
         }
         const int orphans = lines_of(b.style, "orphans"), widows = lines_of(b.style, "widows");
         int lines = 0, left = 0; // above and below, without a block between
-        // Too few lines for both: those above count more
-        const auto few = [&](int above, int below) { return above > 0 && below > 0 && (above < orphans || (below < widows && above > orphans)); };
         for (size_t i = 0; i < items.size(); ++i) {
             const Item& it = items[i];
             if (it.block && it.block->spans_columns) {
@@ -275,7 +288,13 @@ private:
                 start_row(*it.block);
                 continue;
             }
-            if (i > 0 && !(items[i - 1].block && items[i - 1].block->spans_columns)) between(items[i - 1], it, few(lines, left) ? std::max(least, Cost::FewLines) : least);
+            if (i > 0 && !(items[i - 1].block && items[i - 1].block->spans_columns)) {
+                between(items[i - 1], it, least);
+                if (Break& at = rows.back().breaks.back(); lines > 0 && left > 0 && !at.forced) {
+                    at.above = lines, at.below = left, at.orphans = orphans, at.widows = widows;
+                    at.run = _runs;
+                }
+            }
             if (it.block) {
                 lines = left = 0;
                 if (!it.whole && !is_monolithic(*it.block)) collect(*it.block, it.block->style.break_inside_avoid ? Cost::Avoided : least, false);
@@ -285,6 +304,7 @@ private:
             }
             _last = it.bottom;
             if (outer) rows.back().bottom = std::max(rows.back().bottom, it.bottom);
+            if (lines == 0) ++_runs;
             if (lines++ == 0) for (size_t k = i; k < items.size() && !items[k].block; ++k) ++left;
             --left;
         }
