@@ -3504,10 +3504,12 @@ void test_extent_of_other_fonts() {
     b.load_html(R"_(<!DOCTYPE html><meta charset=utf-8><style>body{margin:0;font-family:serif}</style><p>abc</p><p>abc 天地</p><p style="line-height:20px">天地</p><p>abc<br>天地<br>abc</p>)_", Url::parse("https://extent.test/"));
     b.update();
     std::vector<float> h;
+    std::vector<Rect> first; // run of each box, drawn in the middle of its rectangle
     const ComputedStyle* st = nullptr;
     const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
         if (!box.inline_runs.empty()) {
             h.push_back(box.border_box.h);
+            first.push_back(box.inline_runs[0].rect);
             if (!st) st = &box.style;
         }
         for (const auto& ch : box.children) walk(*ch);
@@ -3522,6 +3524,7 @@ void test_extent_of_other_fonts() {
     CHECK(h[0] == m.line_height);
     CHECK(h[1] == std::max(h[0], e.above + e.below));
     CHECK(h[2] == 20.0f);
+    CHECK(first[0].h == m.line_height && first[1].h == m.line_height && first[2].h == 20.0f);
     CHECK(h[3] == h[0] * 2.0f + h[1]);
     CHECK(fonts.extent("abc", st->font_family, st->font_size, st->font_weight, st->font_italic, nullptr).above == 0.0f);
 }

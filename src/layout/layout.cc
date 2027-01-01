@@ -2180,7 +2180,9 @@ struct LayoutCtx {
                     if (list) list->push_back({&into, p.pseudo ? stand_in_for(p.node, *p.pseudo, p.after, false) : p.node,
                                                (block ? bl.lx : x) - into.content_box.x, (below ? y + line_h : y) - into.content_box.y});
                 } else if (it.is_text() && indent > -500.0f) {
-                    it.run.rect = {x, top, it.w, it.above + it.below};
+                    float up = 0.0f, down = 0.0f; // of its own font, in the middle of which it is drawn
+                    text_extent(*p.style, up, down);
+                    it.run.rect = {x, top + it.above - up, it.w, up + down};
                     into.inline_runs.push_back(std::move(it.run));
                 }
                 x += it.w;
