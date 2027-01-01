@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "core/defaults.h"
 #include "css/rules.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
@@ -981,6 +982,31 @@ void test_worker_options() {
                    "TypeError,TypeError,SyntaxError!,TypeError,TypeError,SyntaxError!,RangeError,0"));
 }
 
+// A Worker says of the browser what its page says, and both say what core/defaults.h has
+void test_navigator_of_workers() {
+    for (const bool touch : {false, true}) {
+        brwsr::Browser b(400, 300, true, touch ? brwsr::DeviceProfile::Mobile : brwsr::DeviceProfile::Desktop);
+        CHECK(b.load_html(R"HTML(<script>var got = '', names = ['appCodeName', 'appName', 'appVersion', 'platform', 'product', 'userAgent', 'language', 'languages', 'onLine', 'hardwareConcurrency', 'deviceMemory', 'userAgentData'];
+const all = "async (n, names) => JSON.stringify([...names.map((k) => [k, n[k]]), await n.userAgentData.getHighEntropyValues([]), Intl.DateTimeFormat().resolvedOptions().locale])";
+const w = new Worker(URL.createObjectURL(new Blob(["(" + all + ")(navigator, " + JSON.stringify(names) + ").then((s) => postMessage([s, Object.keys(Object.getPrototypeOf(navigator)).join()]))"])));
+w.onmessage = async (e) => { const more = e.data[1].split(',').filter((k) => !names.includes(k));
+  got = [e.data[0] === await (0, eval)(all)(navigator, names), names.every((k) => navigator[k] !== undefined), more.filter((k) => !(k in navigator)).join(), navigator.userAgent, navigator.platform, navigator.userAgentData.platform,
+    navigator.languages, navigator.language, navigator.hardwareConcurrency, navigator.deviceMemory, navigator.vendor, navigator.userAgentData.brands.some((b) => b.brand === 'Chromium' && b.version === ')HTML"
+            BRWSR_CHROME_MAJOR R"HTML('), navigator.appCodeName, navigator.product, navigator.productSub, navigator.vendorSub].join('|'); };</script>)HTML", brwsr::Url::parse("https://example.com/")));
+        std::string res;
+        for (int i = 0; i < 300 && res.empty(); ++i) {
+            b.tick_frame(false, 1.0f / 60.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            b.js_engine().eval("got", &res);
+        }
+        const std::string want = std::string("true|true||") + (touch ? std::string(brwsr::kUserAgentMobile) + "|" BRWSR_MOBILE_NAVIGATOR_PLATFORM "|" BRWSR_MOBILE_UADATA_PLATFORM
+                                                                     : std::string(brwsr::kUserAgentDesktop) + "|" BRWSR_NAVIGATOR_PLATFORM "|" BRWSR_UADATA_PLATFORM) +
+                                 "|" BRWSR_LANGUAGES "|" BRWSR_LANGUAGE "|" BRWSR_CPU_CORES "|" BRWSR_MEMORY_GB "|" BRWSR_VENDOR "|true|Mozilla|Gecko|20030107|";
+        if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+        CHECK(res == want);
+    }
+}
+
 // Scripts of Workers as blob: addresses; what they send comes into `got`
 void test_worker_scope() {
     Page p("<html><body></body></html>");
@@ -1429,6 +1455,7 @@ void run_web_api_tests() {
     test_worker_options();
     test_worker_scope();
     test_file_reader_sync();
+    test_navigator_of_workers();
     test_canvas_to_blob();
     test_event_fields();
     test_module_code();

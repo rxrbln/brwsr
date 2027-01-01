@@ -9638,6 +9638,12 @@ R"JS(
   Object.defineProperties(Navigator.prototype, {
     userAgent: { get() { return _ua; }, enumerable: true, configurable: true },
     appName: { get() { return 'Netscape'; }, enumerable: true, configurable: true },
+    // The constants of HTML "client identification"
+    appCodeName: { get() { return 'Mozilla'; }, enumerable: true, configurable: true },
+    product: { get() { return 'Gecko'; }, enumerable: true, configurable: true },
+    productSub: { get() { return '20030107'; }, enumerable: true, configurable: true },
+    vendorSub: { get() { return ''; }, enumerable: true, configurable: true },
+    pdfViewerEnabled: { get() { return false; }, enumerable: true, configurable: true },
     appVersion: { get() { return _ua.slice(8); }, enumerable: true, configurable: true },
     vendor: { get() { return _navVendor; }, enumerable: true, configurable: true },
     language: { get() { return _navLanguages[0]; }, enumerable: true, configurable: true },
