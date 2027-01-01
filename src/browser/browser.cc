@@ -6281,6 +6281,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
         }
     }
     const LayoutBox* box = _layout->find_box(n);
+    if (box && box->next_part) return false;
     if (box && box->inline_fragment && (new_style.before_style || new_style.after_style || (!box->lasting && !needs_inline_box(new_style)))) return false;
     if (!box) {
         // Inline text: the runs have a copy of the color and decoration only
@@ -6518,7 +6519,7 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
     if (can_keep_layout(n, old_style, st, repaint)) return true;
     auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
     const bool marker = st.display == Display::ListItem && st.list_style != ListStyle::None;
-    if (!box || box->inline_fragment || (marker && !color_eq(old_style.background, st.background))) return false;
+    if (!box || box->inline_fragment || box->next_part || (marker && !color_eq(old_style.background, st.background))) return false;
     ComputedStyle rest = old_style;
     rest.opacity = st.opacity;
     rest.background = st.background;

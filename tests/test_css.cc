@@ -7725,6 +7725,164 @@ void test_head_of_sheet() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Multi-column 1, CSS Fragmentation 3: lists, blocks, tables and floats go on in the next column
+void test_divided_columns() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.c{width:210px;column-count:2;column-gap:10px;margin-bottom:10px}ul,ol{margin:0;padding:0 0 0 20px}p{margin:10px 0}</style>
+<div class=c><ul><li>a<li>b<li>c<li>d</ul></div>
+<div class=c><ol><li>a<br>b<li>c<br>d<li>e<br>f</ol></div>
+<div class=c><section style="background:#ddd;border:2px solid red;padding:5px"><p>a<p>b<p>c<p>d</section></div>
+<div class=c><p>a<br>b<br>c<br>d<br>e<br>f<p>g</div>
+<div class=c><p>a<p>b<p>c<p>d<p>e</div>
+<div class=c><div><div><p>a<p>b</div><p>c</div><p>d<p>e</div>
+<div class=c style="height:60px"><p>a<p>b<p>c<p>d<p>e<p>f<p>g<p>h</div>
+<div class=c style="column-count:3"><div style="height:100px;background:red"></div></div>
+<div class=c><div style="height:30px;background:red"></div><div style="height:70px;break-inside:avoid;background:blue"></div><div style="height:20px"></div></div>
+<div class=c><p>a<h2 style="column-span:all;margin:5px 0;font-size:20px;line-height:24px">T</h2><p>b<p>c<p>d</div>
+<div class=c><table cellspacing=0 cellpadding=0><tr><td>a<tr><td>b<tr><td>c<tr><td>d</table></div>
+<div class=c><div style="float:left;width:30px;height:50px;background:red"></div>a<br>b<br>c<br>d<br>e<br>f</div>
+<div class=c><p style="break-before:column">a<p>b<p style="break-before:column">c</div>
+<div class=c><p style="break-after:avoid">a<p>b<p>c</div>
+<div class=c style="column-fill:auto;height:60px"><p>a<p>b<p>c<p>d</div>
+<div class=c style="max-height:50px"><p>a<p>b<p>c<p>d<p>e</div>
+<div class=c><div style="display:flex"><span>a</span><span>b<br>c<br>d</span></div>x<br>y</div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.c')].map((c,n)=>{const o=c.getBoundingClientRect(),f=r=>[r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join(',');return n+' h'+o.height+' '+c.scrollWidth+' '+[...c.querySelectorAll('*')].filter(e=>e.localName!='br').map(e=>e.localName+':'+[...e.getClientRects()].map(f).join(' ')+(e.getClientRects().length>1?' ='+f(e.getBoundingClientRect())+' '+e.offsetHeight:'')).join('; ')}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 h40 210 ul:0,0,100,40 110,0,100,40 =0,0,210,40 40; li:20,0,80,20; li:20,20,80,20; li:130,0,80,20; li:130,20,80,20
+1 h80 210 ol:0,0,100,80 110,0,100,40 =0,0,210,80 80; li:20,0,80,40; li:20,40,80,40; li:130,0,80,40
+2 h72 210 section:0,0,100,72 110,0,100,67 =0,0,210,72 72; p:7,17,86,20; p:7,47,86,20; p:117,0,86,20; p:117,30,86,20
+3 h90 210 p:0,10,100,80 110,0,100,40 =0,0,210,90 90; p:110,50,100,20
+4 h80 210 p:0,10,100,20; p:0,40,100,20; p:110,0,100,20; p:110,30,100,20; p:110,60,100,20
+5 h80 210 div:0,10,100,70 110,0,100,20 =0,0,210,80 80; div:0,10,100,50; p:0,10,100,20; p:0,40,100,20; p:110,0,100,20; p:110,30,100,20; p:110,60,100,20
+6 h60 430 p:0,10,100,20; p:0,40,100,20; p:110,0,100,20; p:110,30,100,20; p:220,0,100,20; p:220,30,100,20; p:330,0,100,20; p:330,30,100,20
+7 h33.34375 210 div:0,0,63.3,33.3 73.3,0,63.3,33.3 146.7,0,63.3,33.3 =0,0,210,33.3 33
+8 h90 210 div:0,0,100,30; div:110,0,100,70; div:110,70,100,20
+9 h114 210 p:0,10,100,20; h2:0,35,210,24; p:0,74,100,20; p:110,64,100,20; p:110,94,100,20
+10 h40 210 table:0,0,8.9,40 110,0,8.9,40 =0,0,118.9,40 40; tbody:0,0,8.9,40 110,0,8.9,40 =0,0,118.9,40 40; tr:0,0,8.9,20; td:0,0,8.9,20; tr:0,20,8.9,20; td:0,20,8.9,20; tr:110,0,8.9,20; td:110,0,8.9,20; tr:110,20,8.9,20; td:110,20,8.9,20
+11 h60 210 div:0,0,30,50
+12 h70 210 p:0,10,100,20; p:0,40,100,20; p:110,10,100,20
+13 h60 210 p:0,10,100,20; p:0,40,100,20; p:110,0,100,20
+14 h60 210 p:0,10,100,20; p:0,40,100,20; p:110,0,100,20; p:110,30,100,20
+15 h50 320 p:0,10,100,20; p:110,0,100,20; p:110,30,100,20; p:220,0,100,20; p:220,30,100,20
+16 h60 210 div:0,0,100,60; span:0,0,8.9,60; span:8.9,0,8.9,60)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// Elements across all columns at any depth, and what else is between two breaks
+void test_column_rows() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.c{width:210px;column-count:2;column-gap:10px;margin-bottom:10px}ul,ol{margin:0;padding:0 0 0 20px}p{margin:10px 0}</style>
+<div class=c dir=rtl><p>a<p>b<p>c<p>d</div>
+<div class=c><div style="position:relative;padding:4px"><p>a<p>b<b style="position:absolute;right:0;bottom:0;width:10px;height:10px"></b><p>c<p>d</div></div>
+<div class=c><p>a<br>b<br>c<br>d<br>e</div>
+<div class=c style="orphans:1;widows:1"><p>a<br>b<br>c</div>
+<div class=c><p>a<br>b<br>c</div>
+<div class=c><ol style="border-left:3px solid"><li><p>a<p>b<li><p>c<p>d<li><p>e</ol></div>
+<div class=c><div style="display:grid;grid-template-columns:1fr 1fr"><i>a</i><i>b</i><i>c</i><i>d</i><i>e</i><i>f</i></div></div>
+<div class=c><div style="height:50px;overflow:auto;border:1px solid"></div><div style="height:50px;overflow:hidden;border:1px solid"></div><p>x</div>
+<div class=c><div style="break-inside:avoid"><p>a<p>b</div><div style="break-inside:avoid"><p>c<p>d</div><div style="break-inside:avoid"><p>e<p>f</div></div>
+<div class=c><p style="break-before:avoid">a<p style="break-before:avoid">b<p style="break-before:avoid">c<p>d</div>
+<div class=c style="columns:60px"><p>a<p>b<p>c<p>d<p>e</div>
+<div class=c><div style="padding:10px;min-height:80px;background:#ddd">a</div></div>
+<div class=c><section><div style="column-span:all;height:10px"></div><p>a<p>b</section></div>
+<div class=c><span style="display:inline-block;width:90px;height:30px"></span> <span style="display:inline-block;width:90px;height:30px"></span> <span style="display:inline-block;width:90px;height:30px"></span></div>
+<div class=c><p style="position:relative;top:5px">a<p style="position:relative;left:3px">b<p>c</div>
+<div class=c><div style="column-count:2;column-gap:0"><p>a<p>b<p>c</div><p>d</div>
+<div class=c style="border:3px solid;padding:5px;min-height:90px"><p>a<p>b</div>
+<div class=c style="column-fill:auto"><p>a<p>b</div>
+<div class=c><div><p style="column-span:all">only</div></div>
+<div class=c><p>a<p>b<u style="position:absolute;width:5px;height:5px"></u><p>c<p>d</div>
+<div class=c><section style="padding:5px 0"><p>a<article style="column-span:all;margin:4px 0;height:9px"></article><p>b<p>c<article style="column-span:all;height:9px"></article></section><p>d<p>e</div>
+<div class=c><section style="overflow:hidden"><div style="column-span:all;height:10px"></div><p>a</section></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.c')].map((c,n)=>{const o=c.getBoundingClientRect(),f=r=>[r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join(',');return n+' h'+o.height+' '+c.scrollWidth+' '+[...c.querySelectorAll('*')].filter(e=>e.localName!='br').map(e=>e.localName+':'+[...e.getClientRects()].map(f).join(' ')+(e.getClientRects().length>1?' ='+f(e.getBoundingClientRect()):'')).join('; ')}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 h65 210 p:110,10,100,20; p:110,40,100,20; p:0,0,100,20; p:0,30,100,20
+1 h69 210 div:0,0,100,69 110,0,100,64 =0,0,210,69; p:4,14,92,20; p:4,44,92,20; b:200,54,10,10; p:114,0,92,20; p:114,30,92,20
+2 h60 210 p:0,10,100,50 110,0,100,60 =0,0,210,60
+3 h40 210 p:0,10,100,30 110,0,100,40 =0,0,210,40
+4 h50 210 p:0,10,100,40 110,0,100,20 =0,0,210,50
+5 h80 210 ol:0,10,100,70 110,0,100,80 =0,0,210,80; li:23,10,77,50; p:23,10,77,20; p:23,40,77,20; li:133,0,77,50; p:133,0,77,20; p:133,30,77,20; li:133,60,77,20; p:133,60,77,20
+6 h40 210 div:0,0,100,40 110,0,100,20 =0,0,210,40; i:0,0,50,20; i:50,0,50,20; i:0,20,50,20; i:50,20,50,20; i:110,0,50,20; i:160,0,50,20
+7 h82 210 div:0,0,100,52; div:110,0,100,52; p:110,62,100,20
+8 h110 210 div:0,10,100,50; p:0,10,100,20; p:0,40,100,20; div:110,0,100,50; p:110,0,100,20; p:110,30,100,20; div:110,60,100,50; p:110,60,100,20; p:110,90,100,20
+9 h90 210 p:0,10,100,20; p:0,40,100,20; p:0,70,100,20; p:110,0,100,20
+10 h53.34375 210 p:0,10,63.3,20; p:73.3,0,63.3,20; p:73.3,30,63.3,20; p:146.7,0,63.3,20; p:146.7,30,63.3,20
+11 h50 210 div:0,0,100,50 110,0,100,50 =0,0,210,50
+12 h45 210 section:0,0,100,0 0,10,100,35 110,10,100,20 =0,10,210,35; div:0,0,210,10; p:0,20,100,20; p:110,10,100,20
+13 h70 210 span:0,0,90,30; span:0,35,90,30; span:110,0,90,30
+14 h50 213 p:0,15,100,20; p:113,0,100,20; p:110,30,100,20
+15 h50 210 div:0,0,100,50; p:0,10,50,20; p:50,0,50,20; p:50,30,50,20; p:110,0,100,20
+16 h106 220 p:8,18,100,20; p:118,8,100,20
+17 h70 210 p:0,10,100,20; p:0,40,100,20
+18 h40 210 div:0,0,100,0 0,40,100,0 =0,40,100,0; p:0,10,210,20
+19 h65 210 p:0,10,100,20; p:0,40,100,20; u:8.9,40,5,5; p:110,0,100,20; p:110,30,100,20
+20 h133.5 210 section:0,0,100,35 0,52,100,35 110,52,100,30 0,96,100,5 =0,0,210,101; p:0,15,100,20; article:0,39,210,9; p:0,62,100,20; p:110,52,100,20; article:0,87,210,9; p:0,111,100,20; p:110,96,100,20
+21 h50 210 section:0,0,100,50; div:0,0,100,10; p:0,20,100,20)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// Scrollers are not divided; orphans come before widows
+void test_whole_boxes_in_columns() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.c{width:210px;column-count:2;column-gap:10px;margin-bottom:10px}p{margin:0}</style>
+<div class=c><p style="overflow:hidden">a<br>b<br>c<br>d<br>e<br>f</p></div>
+<div class=c><p style="overflow:clip">a<br>b<br>c<br>d<br>e<br>f</p></div>
+<div class=c><p style="overflow:hidden;max-height:200px">a<br>b<br>c<br>d<br>e<br>f</p></div>
+<div class=c><p style="overflow-x:auto">a<br>b<br>c<br>d<br>e<br>f</p></div>
+<div class=c><p style="overflow:hidden;height:100px">a<br>b<br>c<br>d<br>e<br>f</p></div>
+<div class=c><p style="contain:paint">a<br>b<br>c<br>d<br>e<br>f</p></div>
+<div class=c><p style="contain:size;height:100px">a<br>b<br>c<br>d<br>e<br>f</p></div>
+<div class=c><p style="transform:rotate(0)">a<br>b<br>c<br>d<br>e<br>f</p></div>
+<div class=c><p>a<br>b<br>c<br>d<br>e</p><p>a<br>b<br>c</p></div>
+<div class=c><p style="orphans:3;widows:3">a<br>b<br>c<br>d<br>e</p></div>
+<div class=c><p style="widows:4">a<br>b<br>c<br>d<br>e</p></div>
+<div class=c><p>a<br>b</p><p>c<br>d</p><p>e<br>f</p></div>
+<div class=c><p style="display:table;width:100%">a<br>b<br>c<br>d</p></div>
+<div class=c><p style="display:inline-block;width:100%">a<br>b<br>c<br>d</p></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.c')].map((c,n)=>{const o=c.getBoundingClientRect(),f=r=>[r.x-o.x,r.y-o.y,r.width,r.height].map(v=>+v.toFixed(1)).join(',');return n+' h'+o.height+' '+c.scrollWidth+' '+[...c.querySelectorAll('*')].filter(e=>e.localName!='br').map(e=>e.localName+':'+[...e.getClientRects()].map(f).join(' ')+(e.getClientRects().length>1?' ='+f(e.getBoundingClientRect())+' '+e.offsetHeight:'')).join('; ')}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 h120 210 p:0,0,100,120
+1 h60 210 p:0,0,100,60 110,0,100,60 =0,0,210,60 60
+2 h120 210 p:0,0,100,120
+3 h120 210 p:0,0,100,120
+4 h100 210 p:0,0,100,100
+5 h60 210 p:0,0,100,60 110,0,100,60 =0,0,210,60 60
+6 h100 210 p:0,0,100,100
+7 h60 210 p:0,0,100,60 110,0,100,60 =0,0,210,60 60
+8 h100 210 p:0,0,100,100; p:110,0,100,60
+9 h60 210 p:0,0,100,60 110,0,100,40 =0,0,210,60 60
+10 h60 210 p:0,0,100,60 110,0,100,60 =0,0,210,60 60
+11 h80 210 p:0,0,100,40; p:0,40,100,40; p:110,0,100,40
+12 h40 210 p:0,0,100,40 110,0,100,40 =0,0,210,40 40
+13 h80 210 p:0,0,100,80)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// Computed values of the break properties, and their old names
+void test_break_properties() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>p{break-before:column;break-after:avoid-column;break-inside:avoid-page;column-fill:auto;orphans:3;widows:4}p b{}</style><p><b></b></p>
+<p style="page-break-before:always;page-break-after:avoid;page-break-inside:avoid;orphans:0;widows:1.5"></p><p style="-webkit-column-break-before:always;-webkit-column-break-after:avoid;orphans:calc(1.6);widows:-1"></p><p style="break-before:always;break-after:foo;column-fill:none;orphans:1e1"></p><p style="all:initial"></p>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('p,b')].map(e=>{const s=getComputedStyle(e);return ['break-before','break-after','break-inside','column-fill','orphans','widows'].map(p=>s.getPropertyValue(p)).join(' ')+' | '+e.style.cssText}).join('\n')+'\n'+[['page-break-before','always'],['-webkit-column-break-before','always'],['break-before','always'],['break-before','recto'],['orphans','0'],['column-fill','balance']].map(a=>CSS.supports(...a)).join()+' '+(()=>{const e=document.createElement('p');e.style.pageBreakBefore='always';e.style.setProperty('-webkit-column-break-after','always');return e.style.cssText})())_", &got, &e);
+    const std::string_view want = R"_(column avoid-column avoid-page auto 3 4 | 
+auto auto auto balance 3 4 | 
+page avoid avoid auto 3 4 | break-before: page; break-after: avoid; break-inside: avoid;
+column avoid avoid-page auto 2 4 | break-before: column; break-after: avoid; orphans: calc(1.6);
+column avoid-column avoid-page auto 3 4 | 
+auto auto auto balance 2 2 | all: initial;
+true,true,false,true,false,true break-before: page; break-after: column;)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // CSS Grid 6.2: percentages refer to the row, which is as high as the content asks
 void test_percent_heights_in_grid() {
     Browser b(1280, 744, true);
@@ -7840,6 +7998,18 @@ void test_check_box_sizes() {
 13 13 0 13px 13px 0px 0px
 13 13 13 13px 13px 0px 0px
 20 13 21 20px 13px 0px 0px)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// Very many, very narrow and very low columns
+void test_extreme_columns() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>div{width:200px;column-gap:0}</style><div style="column-count:1000000000"><p>a<p>b</div><div style="column-width:0.001px"><p>a</div><div style="column-count:3;column-gap:10000px"><p>a</div><div style="columns:3;height:0"><p>a<p>b<p style="break-before:column">c</div><div style="columns:2"></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map(d=>d.offsetHeight).join())_", &got, &e);
+    const std::string_view want = R"_(35,35,35,0,0)_";
     CHECK(got == want);
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
@@ -8162,10 +8332,15 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_extreme_columns();
     test_check_box_sizes();
     test_hidden_overflow_baselines();
     test_line_baselines();
     test_percent_heights_in_grid();
+    test_break_properties();
+    test_whole_boxes_in_columns();
+    test_column_rows();
+    test_divided_columns();
     test_head_of_sheet();
     test_fr_grids_by_content();
     test_limits_by_content();

@@ -2887,6 +2887,13 @@ std::string_view standard_name(std::string_view p) {
     return renamed(kWebkit, name);
 }
 
+// CSS Fragmentation 3 3.4
+std::string_view standard_value(std::string_view old_prop, std::string_view val) {
+    if (!ascii_ieq(val, "always")) return val;
+    if (old_prop == "page-break-before" || old_prop == "page-break-after") return "page";
+    return old_prop == "-webkit-column-break-before" || old_prop == "-webkit-column-break-after" ? "column" : val;
+}
+
 PropId lookup_prop_id(std::string_view p) {
     if (p.size() >= 2 && p[0] == '-' && p[1] == '-') return PropId::Custom;
     p = standard_name(p);
@@ -3342,7 +3349,7 @@ std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_un
         PropId pid = PropId::Unknown;
         char low_buf[64];
         std::string prop_heap;
-        std::string_view prop_sv;
+        std::string_view prop_sv, old_prop;
         if (raw_prop.size() >= 2 && raw_prop[0] == '-' && raw_prop[1] == '-') {
             pid = PropId::Custom;
             prop_sv = raw_prop;
@@ -3357,6 +3364,7 @@ std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_un
             } else {
                 prop_sv = raw_prop;
             }
+            old_prop = prop_sv;
             prop_sv = standard_name(prop_sv);
             pid = lookup_prop_id(prop_sv);
             if (drop_unknown && pid == PropId::Unknown) continue;
@@ -3369,7 +3377,7 @@ std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_un
 
         std::string_view val = trim_view(item.substr(colon + 1));
         const bool imp = cut_important(val);
-        if (pid != PropId::Custom) val = separate_tokens(val, tokens_buf);
+        if (pid != PropId::Custom) val = standard_value(old_prop, separate_tokens(val, tokens_buf));
         if (!val.empty() || pid == PropId::Custom) { // `--x:;` declares an empty value
             out.push_back({std::string(prop_sv), std::string(val), imp, pid});
         }

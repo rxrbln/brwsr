@@ -7697,8 +7697,8 @@ bool lacks_unit(std::string_view prop, std::string_view val) {
 
 bool supports_declaration(std::string_view prop, std::string_view val) {
     std::string tokens_buf;
+    if (!prop.starts_with("--")) val = standard_value(prop, separate_tokens(val, tokens_buf));
     prop = standard_name(prop);
-    if (!prop.starts_with("--")) val = separate_tokens(val, tokens_buf);
     if (prop.empty() || val.empty()) return false;
     if (prop.starts_with("--")) return true;
     const PropId pid = lookup_prop_id(prop);

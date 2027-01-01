@@ -2458,7 +2458,8 @@ void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, co
     const bool is_custom = (prop_in.size() >= 2 && prop_in[0] == '-' && prop_in[1] == '-');
     std::string prop = is_custom ? prop_in : std::string(standard_name(ascii_lower(prop_in)));
     std::string val_buf, style_buf;
-    std::string_view val = close_blocks(trim_view(val_in), val_buf);
+    const std::string old_prop = ascii_lower(prop_in);
+    std::string_view val = standard_value(old_prop, close_blocks(trim_view(val_in), val_buf));
     const bool quirks = in_quirks_mode(n);
     if (strip_important_view(val).size() != val.size()) return; // the priority is not a part of the value
     if (!val.empty() && !is_valid_declaration(prop, val, quirks)) return; // the old value stays

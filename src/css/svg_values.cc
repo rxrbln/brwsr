@@ -9,6 +9,7 @@
 #include "css/style.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <iterator>
 #include <utility>
@@ -17,7 +18,7 @@ namespace brwsr {
 
 namespace {
 
-enum class Kind : uint8_t { Keyword, Paint, Color, Alpha, Number, Length, Dashes, Reference, Order, Ratio, Rect, Contain, Cursor, Features, Names };
+enum class Kind : uint8_t { Keyword, Paint, Color, Alpha, Number, Count, Length, Dashes, Reference, Order, Ratio, Rect, Contain, Cursor, Features, Names };
 
 struct Property {
     std::string_view name;
@@ -41,12 +42,15 @@ constexpr Property kProperties[] = {
                                                 "slider-horizontal square-button textarea textfield "},
     {"aspect-ratio", Kind::Ratio, false, "auto"},
     {"baseline-shift", Kind::Length, false, "0px", "sub super "},
+    {"break-after", Kind::Keyword, false, "auto", "avoid avoid-column avoid-page column left page recto right verso "},
+    {"break-before", Kind::Keyword, false, "auto", "avoid avoid-column avoid-page column left page recto right verso "},
     {"break-inside", Kind::Keyword, false, "auto", "avoid avoid-column avoid-page "},
     {"caret-color", Kind::Color, true, "auto"},
     {"clip", Kind::Rect, false, "auto"},
     {"clip-rule", Kind::Keyword, true, "nonzero", "evenodd "},
     {"color-interpolation", Kind::Keyword, true, "srgb", "auto linearrgb "},
     {"color-interpolation-filters", Kind::Keyword, true, "linearrgb", "auto srgb "},
+    {"column-fill", Kind::Keyword, false, "balance", "auto "},
     {"contain", Kind::Contain, false, "none"},
     {"cursor", Kind::Cursor, true, "auto", "alias all-scroll cell col-resize context-menu copy crosshair default e-resize ew-resize grab grabbing help move n-resize ne-resize "
                                            "nesw-resize no-drop none not-allowed ns-resize nw-resize nwse-resize pointer progress row-resize s-resize se-resize sw-resize text "
@@ -65,6 +69,7 @@ constexpr Property kProperties[] = {
     {"marker-mid", Kind::Reference, true, "none"},
     {"marker-start", Kind::Reference, true, "none"},
     {"mask-type", Kind::Keyword, false, "luminance", "alpha "},
+    {"orphans", Kind::Count, true, "2"},
     {"paint-order", Kind::Order, true, "normal"},
     {"pointer-events", Kind::Keyword, true, "auto", "all bounding-box fill none painted stroke visible visiblefill visiblepainted visiblestroke "},
     {"shape-rendering", Kind::Keyword, true, "auto", "optimizespeed crispedges geometricprecision "},
@@ -83,6 +88,7 @@ constexpr Property kProperties[] = {
     {"transform-box", Kind::Keyword, false, "view-box", "border-box content-box fill-box stroke-box "},
     {"vector-effect", Kind::Keyword, false, "none", "non-scaling-stroke "},
     {"visibility", Kind::Keyword, true, "visible", "collapse "},
+    {"widows", Kind::Count, true, "2"},
     {"will-change", Kind::Names, false, "auto"},
 };
 
@@ -407,6 +413,12 @@ bool parse_svg_value(std::string_view name, std::string_view val, const SvgLengt
         if (!whole_number(val, false, v) || v < 0.0f) return false;
         out = number_text(v);
         return true;
+    case Kind::Count: {
+        const bool math = is_math_function(val);
+        if (!whole_number(val, false, v) || (!math && (v < 1.0f || v != std::floor(v) || val.find_first_of(".eE") != std::string_view::npos))) return false;
+        out = number_text(math ? std::max(1.0f, std::round(v)) : v);
+        return true;
+    }
     case Kind::Length:
         if (has_word(p->words, out = ascii_lower(val))) return true;
         if (name == "baseline-shift" && out == "baseline") return length("0", out);

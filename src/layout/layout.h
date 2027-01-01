@@ -59,6 +59,10 @@ struct MarginSet {
     float sum() const { return pos + neg; }
 };
 
+struct LineSpan {
+    float top = 0.0f, bottom = 0.0f;
+};
+
 struct LayoutBox {
     const Node*   node = nullptr;
     ComputedStyle style;
@@ -113,6 +117,10 @@ struct LayoutBox {
     };
     std::unique_ptr<FieldMarks> marks; // of a text field
 
+    LayoutBox* next_part = nullptr; // of a box that is divided between columns
+    std::vector<LineSpan> line_spans; // while its columns are made
+    bool spans_columns = false;
+
     LayoutBox* parent = nullptr;
     float moved_x = 0.0f, moved_y = 0.0f; // by a transform that only translates; part of all positions
     float reach_r = 0.0f, reach_b = 0.0f; // right and bottom end of what this subtree adds to the page
@@ -156,6 +164,9 @@ struct BoxMove {
     LayoutBox* box = nullptr;
     float dx = 0.0f, dy = 0.0f;
 };
+
+// During the layout: with all that is in it
+void move_tree(LayoutBox& box, float dx, float dy);
 
 // Moves boxes of a finished layout with all that is in them
 void move_boxes(const std::vector<BoxMove>& moves);

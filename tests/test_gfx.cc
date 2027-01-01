@@ -2134,7 +2134,7 @@ void test_multicol_layout() {
                 column-gap: 20px;
                 column-rule: 4px solid #ff0000;
             }
-            .blk { height: 40px; background: #2060e0; }
+            .blk { height: 40px; background: #2060e0; break-inside: avoid; }
             #spanner { column-span: all; height: 30px; background: #00aa00; }
         </style></head><body>
             <div id="mc">
@@ -2225,9 +2225,11 @@ void test_multicol_layout() {
         CHECK(txtcol != nullptr);
         if (txtcol) {
             bool has_col0 = false, has_col1 = false;
-            for (const auto& r : txtcol->inline_runs) {
-                if (r.rect.x < 150.0f) has_col0 = true;
-                if (r.rect.x >= 165.0f) has_col1 = true;
+            for (const auto& part : txtcol->children) {
+                for (const auto& r : part->inline_runs) {
+                    if (r.rect.x < 150.0f) has_col0 = true;
+                    if (r.rect.x >= 165.0f) has_col1 = true;
+                }
             }
             CHECK(has_col0 && has_col1);
         }

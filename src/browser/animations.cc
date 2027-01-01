@@ -401,7 +401,7 @@ void Browser::note_animation_progress(const Node* n, size_t part_index, const An
 // Shows new opacity and transforms without layout. Boxes that are only translated are moved by move_animated_boxes().
 bool Browser::show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st, const LayoutBox& layout, std::vector<BoxMove>& moves) {
     LayoutBox* box = const_cast<LayoutBox*>(layout.find_box(n));
-    if (!box || box->inline_fragment || !same_transform(box->style, old)) return false;
+    if (!box || box->inline_fragment || box->next_part || !same_transform(box->style, old)) return false;
     if (!same_transform(old, st)) {
         const Rect& r = box->border_box;
         if (!box->style.has_any_transform() || !st.has_any_transform()) return false; // it contains fixed boxes, or not
