@@ -485,6 +485,75 @@ var S=R.join(' ').replace(/ \[/g,'\n[');
     CHECK(same("[...xb.shadowRoot.styleSheets].length + ' ' + (xb.shadowRoot.append(Object.assign(document.createElement('style'), { textContent: 'i { top: 1px }' })), xb.shadowRoot.styleSheets[0].cssRules[0].selectorText)", "0 i"));
 }
 
+// The XMLHttpRequest Standard, with a class of the page that replaces its members; the values are those of Chromium
+void test_xml_http_request() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html(R"HTML(<!doctype html><script>var DONE=0;var R=[];const u='data:text/plain,abc',J='data:application/json,{"a":1}';
+const t=(n,f)=>{try{const v=f();R.push(n+'='+String(v))}catch(e){R.push(n+'!'+e.name)}};
+const x=new XMLHttpRequest;t('send0',()=>x.send());t('hdr0',()=>x.setRequestHeader('a','b'));t('txt0',()=>'['+x.responseText+']'+'['+x.response+']'+x.status);
+t('bad',()=>x.open('GET','http://['));t('badm',()=>x.open('G T','/'));t('trace',()=>x.open('TRACE','/'));
+t('ro',()=>{'use strict';x.status=5;return x.status});t('ro2',()=>{x.readyState=3;return x.readyState});
+t('rt',()=>{x.responseType='foo';return '['+x.responseType+']'});t('rt2',()=>{x.responseType='json';return x.responseType+x.response});t('rtt',()=>x.responseText);t('rxml',()=>x.responseXML);
+t('hdrname',()=>{x.open('GET',u);x.setRequestHeader('a b','c')});t('all',()=>'['+x.getAllResponseHeaders()+']'+x.getResponseHeader('x'));
+class S extends XMLHttpRequest{constructor(){super();this.s=[]}get readyState(){return super.readyState}set readyState(v){this.s.push('set'+v)}get status(){return 7}set status(v){this.s.push('st'+v)}get responseText(){return 'mine'}}
+const ev=(x,n)=>{const l=[];for(const k of ['readystatechange','loadstart','progress','load','loadend','error','abort','timeout'])x.addEventListener(k,e=>l.push(k+(k=='readystatechange'?x.readyState:k=='loadstart'||k=='error'?'':e.loaded+'/'+e.total+e.lengthComputable)));x.onload=e=>l.push('on'+e.target.status);return l};
+const go=(n,x,f)=>new Promise(ok=>{const l=ev(x);x.addEventListener('loadend',()=>{t(n,()=>l.join()+'|'+x.status+x.statusText+'|'+(x.responseType&&x.responseType!='text'?x.response instanceof Blob?'{}':JSON.stringify(x.response):x.responseText));ok()});f(x)});
+(async()=>{
+await go('sub',new S,x=>{x.open('GET',u);x.setRequestHeader('a','b');x.send();R.push('own'+x.s.join())});
+await go('json',new XMLHttpRequest,x=>{x.open('GET',J);x.responseType='json';x.send();});
+await go('blob',new XMLHttpRequest,x=>{x.open('GET',J);x.responseType='blob';x.send();});
+await go('abort',new XMLHttpRequest,x=>{x.open('GET',u);x.send();x.abort();t('ab',()=>x.readyState)});
+await go('empty',new XMLHttpRequest,x=>{x.open('GET','data:,');x.send()});
+await go('err',new XMLHttpRequest,x=>{x.open('GET','blob:nothing');x.send()});
+t('late',()=>{const y=new XMLHttpRequest,l=ev(y);y.open('GET',u,false);y.send();const a=l.join()+y.responseText;try{y.responseType='json'}catch(e){return a+e.name}return a});
+t('syncerr',()=>{const y=new XMLHttpRequest;y.open('GET','blob:nothing',false);y.send()});
+t('synctype',()=>{const y=new XMLHttpRequest;y.open('GET',u,false);y.responseType='json'});
+t('reopen',()=>{const y=new XMLHttpRequest,l=ev(y);y.open('GET',u);y.open('GET',u);return l.join()});
+t('mime',()=>{const y=new XMLHttpRequest;y.open('GET',u,false);y.overrideMimeType('text/x');y.send();y.overrideMimeType('a')});
+t('xml',()=>{const y=new XMLHttpRequest;y.open('GET','data:text/xml,<a><b/></a>',false);y.send();return y.responseXML.documentElement.localName});
+DONE=1})();
+</script>)HTML", brwsr::Url::parse("https://example.com/")));
+    std::string res, err;
+    for (int i = 0; i < 400 && (!b.js_engine().eval("String(DONE)", &res, &err) || res != "1"); ++i) {
+        b.js_engine().tick_timers(4.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    CHECK(b.js_engine().eval("R.join('\\n')", &res, &err));
+    const std::string want = R"(send0!InvalidStateError
+hdr0!InvalidStateError
+txt0=[][]0
+bad!SyntaxError
+badm!SyntaxError
+trace!SecurityError
+ro!TypeError
+ro2=0
+rt=[]
+rt2=jsonnull
+rtt!InvalidStateError
+rxml!InvalidStateError
+hdrname!SyntaxError
+all=[]null
+own
+sub=readystatechange1,loadstart,readystatechange2,readystatechange3,progress3/3true,readystatechange4,load3/3true,on7,loadend3/3true|7OK|mine
+json=readystatechange1,loadstart,readystatechange2,readystatechange3,progress7/7true,readystatechange4,load7/7true,on200,loadend7/7true|200OK|{"a":1}
+blob=readystatechange1,loadstart,readystatechange2,readystatechange3,progress7/7true,readystatechange4,load7/7true,on200,loadend7/7true|200OK|{}
+abort=readystatechange1,loadstart,readystatechange4,abort0/0false,loadend0/0false|0|
+ab=0
+empty=readystatechange1,loadstart,readystatechange2,readystatechange4,load0/0false,on200,loadend0/0false|200OK|
+err=readystatechange1,loadstart,readystatechange4,error,loadend0/0false|0|
+late=readystatechange1,readystatechange4,load3/3true,on200,loadend3/3trueabcInvalidStateError
+syncerr!NetworkError
+synctype!InvalidAccessError
+reopen=readystatechange1
+mime!InvalidStateError
+xml=a)";
+    if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+    CHECK(res == want);
+    CHECK(b.js_engine().eval("{ const x = new XMLHttpRequest(), log = []; x.onload = null; x.addEventListener('a', () => log.push(2)); x.onload = () => log.push(1); x.addEventListener('load', () => log.push(3));"
+                             "x.onload = () => log.push(4); x.dispatchEvent(new Event('load')); x.onload = null; x.dispatchEvent(new Event('load')); [log, x.onload, Object.keys(x).length].join('|') }", &res, &err));
+    CHECK(res == "4,3,3||0");
+}
+
 // HTML 4.13.5 and 4.13.7; the values are those of Chromium
 void test_element_internals() {
     brwsr::Browser b(400, 300, true);
@@ -608,4 +677,5 @@ void run_web_api_tests() {
     test_dynamic_import();
     test_element_internals();
     test_script_clicks();
+    test_xml_http_request();
 }

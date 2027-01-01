@@ -1093,7 +1093,7 @@ void test_async_xhr() {
     CHECK(net.cancelled.size() == 2 && net.pending.size() == 1);
     net.finish(net.last, "d");
     tick();
-    CHECK(p.expect("log.join() + x.responseText", "1,loadstart,1,loadstart,2,3,4,load,loadendd"));
+    CHECK(p.expect("log.join() + x.responseText", "1,loadstart,loadstart,2,3,4,load,loadendd"));
 
     p.eval("start('/slow', 20)");
     for (int i = 0; i < 2000 && !net.pending.empty(); ++i) {

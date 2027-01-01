@@ -12292,205 +12292,270 @@ R"JS(
     });
   };
 
+  // Event handler attributes: each is a listener from the time it was first set (HTML 8.1.8.1)
+  const _handlersOf = new WeakMap();
+  const _addListener = G.EventTarget.prototype.addEventListener, _dropListener = G.EventTarget.prototype.removeEventListener, _dispatch = G.EventTarget.prototype.dispatchEvent;
+  const _onAttributes = (proto, types) => {
+    for (const type of types) Object.defineProperty(proto, 'on' + type, {
+      get() { const all = _handlersOf.get(this); return all && all[type] ? all[type].fn : null; },
+      set(v) {
+        let all = _handlersOf.get(this);
+        if (v === null || (typeof v !== 'function' && typeof v !== 'object')) {
+          if (!all || !all[type]) return;
+          _dropListener.call(this, type, all[type].run);
+          all[type] = null;
+          return;
+        }
+        if (!all) _handlersOf.set(this, all = {});
+        if (all[type]) { all[type].fn = v; return; }
+        const h = all[type] = { fn: v, run: function(ev) { if (typeof h.fn === 'function' && h.fn.call(this, ev) === false) ev.preventDefault(); } };
+        _addListener.call(this, type, h.run);
+      },
+      enumerable: true, configurable: true
+    });
+  };
   class XMLHttpRequestEventTarget extends G.EventTarget {}
+  _onAttributes(XMLHttpRequestEventTarget.prototype, ['loadstart', 'progress', 'abort', 'error', 'load', 'timeout', 'loadend']);
   class XMLHttpRequestUpload extends XMLHttpRequestEventTarget {}
   G.XMLHttpRequestEventTarget = XMLHttpRequestEventTarget;
   G.XMLHttpRequestUpload = XMLHttpRequestUpload;
+  // The XMLHttpRequest Standard. Classes of a page that extend it may replace every public member: nothing here uses those
   class XMLHttpRequest extends XMLHttpRequestEventTarget {
-    constructor() {
-      super();
-      this._readyState = 0; this._status = 0; this._statusText = '';
-      this._responseText = ''; this._response = ''; this._responseType = '';
-      this._responseURL = '';
-      this._withCredentials = false; this._timeout = 0;
-      this._upload = new XMLHttpRequestUpload();
-      this.onreadystatechange = null; this.onload = null; this.onloadend = null;
-      this.onloadstart = null; this.onprogress = null; this.onerror = null;
-      this.onabort = null; this.ontimeout = null;
-      this._method = 'GET'; this._url = ''; this._async = true;
-      this._sent = false;   // from send() to the last event
-      this._sendId = 0;     // tells whether an event handler has started something else
-      this._cancel = null; this._timer = 0; this._startMs = 0;
-      this._reqHeaders = []; this._respHeaders = new Headers();
-      this._overrideMimeType = '';
-    }
-    get readyState() { return this._readyState; }
-    set readyState(v) { this._readyState = v; }
-    get status() { return this._status; }
-    set status(v) { this._status = v; }
-    get statusText() { return this._statusText; }
-    set statusText(v) { this._statusText = v; }
-    get response() { return this._response; }
-    set response(v) { this._response = v; }
-    get responseText() { return this._responseText; }
-    set responseText(v) { this._responseText = v; }
-    get responseType() { return this._responseType; }
-    set responseType(v) { this._responseType = String(v || ''); }
-    get responseURL() { return this._responseURL; }
-    set responseURL(v) { this._responseURL = v; }
-    get withCredentials() { return this._withCredentials; }
-    set withCredentials(v) { this._withCredentials = !!v; }
-    get timeout() { return this._timeout; }
+    #x = {
+      state: 0, sent: false, async: true, method: 'GET', url: '', headers: [], mime: '', type: '', credentials: false, timeout: 0,
+      status: 0, statusText: '', responseURL: '', responseHeaders: new Headers(), body: null, text: null, object: undefined, // the answer
+      upload: new XMLHttpRequestUpload(), uploading: 0,
+      id: 0, // tells whether an event handler has started something else
+      cancel: null, timer: 0, start: 0
+    };
+    get readyState() { return this.#x.state; }
+    get timeout() { return this.#x.timeout; }
     set timeout(v) {
-      this._timeout = Number(v) || 0;
-      if (this._cancel) this._armTimeout();
+      const x = this.#x;
+      if (!x.async && G.document) throw new G.DOMException('Timeouts cannot be set for synchronous requests made from a document.', 'InvalidAccessError');
+      x.timeout = v >>> 0;
+      if (x.cancel) this.#armTimeout();
     }
-    get upload() { return this._upload; }
-    _fire(type, isProgress, loaded, total) {
-      const ev = isProgress
-        ? new ProgressEvent(type, { lengthComputable: total > 0, loaded: loaded || 0, total: total || 0 })
-        : new G.Event(type);
-      this.dispatchEvent(ev);
-      const h = this['on' + type];
-      if (typeof h === 'function') h.call(this, ev);
+    get withCredentials() { return this.#x.credentials; }
+    set withCredentials(v) {
+      const x = this.#x;
+      if (x.state > 1 || x.sent) throw new G.DOMException('The value may only be set if the object\'s state is UNSENT or OPENED.', 'InvalidStateError');
+      x.credentials = !!v;
     }
-    _armTimeout() {
-      if (this._timer) { _sys.clearTimeout(this._timer); this._timer = 0; }
-      if (this._timeout > 0)
-        this._timer = _sys.setTimeout(() => this._fail('timeout'), Math.max(0, this._startMs + this._timeout - _perf.now()));
+    get upload() { return this.#x.upload; }
+    get responseURL() { return this.#x.responseURL; }
+    get status() { return this.#x.status; }
+    get statusText() { return this.#x.statusText; }
+    get responseType() { return this.#x.type; }
+    set responseType(v) {
+      const x = this.#x;
+      if (x.state >= 3) throw new G.DOMException('The response type cannot be set if the object\'s state is LOADING or DONE.', 'InvalidStateError');
+      if (!x.async && G.document) throw new G.DOMException('The response type cannot be changed for synchronous requests made from a document.', 'InvalidAccessError');
+      v = String(v);
+      if (/^(?:|arraybuffer|blob|document|json|text)$/.test(v)) x.type = v;
+    }
+    get response() {
+      const x = this.#x;
+      if (x.type === '' || x.type === 'text') return x.state >= 3 ? this.#text() : '';
+      if (x.state !== 4 || !x.body) return null;
+      if (x.object === undefined) x.object = this.#object();
+      return x.object;
+    }
+    get responseText() {
+      const x = this.#x;
+      if (x.type !== '' && x.type !== 'text') throw new G.DOMException("The value is only accessible if the object's 'responseType' is '' or 'text' (was '" + x.type + "').", 'InvalidStateError');
+      return x.state >= 3 ? this.#text() : '';
+    }
+    get responseXML() {
+      const x = this.#x;
+      if (x.type !== '' && x.type !== 'document') throw new G.DOMException("The value is only accessible if the object's 'responseType' is '' or 'document' (was '" + x.type + "').", 'InvalidStateError');
+      if (x.state !== 4 || !x.body) return null;
+      if (x.object === undefined) x.object = this.#document();
+      return x.object;
+    }
+    #mime() { return (this.#x.mime || this.#x.responseHeaders.get('content-type') || 'text/xml').split(';')[0].trim().toLowerCase(); }
+    #text(kind) {
+      const x = this.#x;
+      if (!x.body) return '';
+      if (x.text === null || kind !== undefined) {
+        const as = kind !== undefined ? kind : x.type === '' && /^(?:text|application)\/xml$|\+xml$/.test(this.#mime()) ? 'xml' : '';
+        const text = x.body.bodyBuffer ? _H.__brwsr_decode_text(x.body.bodyBuffer, as, '', x.mime, x.responseHeaders.get('content-type') || '') : x.body.body || '';
+        if (kind !== undefined) return text;
+        x.text = text;
+      }
+      return x.text;
+    }
+    #document() {
+      const mime = this.#mime(), xml = /^(?:text|application)\/xml$|\+xml$/.test(mime);
+      if (!xml && (mime !== 'text/html' || this.#x.type === '')) return null;
+      const d = new G.DOMParser().parseFromString(this.#text(xml ? 'xml' : 'html'), xml ? 'application/xml' : 'text/html');
+      return xml && (!d.documentElement || d.getElementsByTagName('parsererror').length) ? null : d;
+    }
+    #object() {
+      const x = this.#x, r = x.body;
+      if (x.type === 'document') return this.#document();
+      if (x.type === 'json') { try { return JSON.parse(r.bodyBuffer ? _bytesToUtf8(new Uint8Array(r.bodyBuffer)) : r.body || ''); } catch (_) { return null; } }
+      const bytes = r.bodyBuffer || new TextEncoder().encode(r.body || '').buffer;
+      if (x.type === 'arraybuffer') return bytes;
+      const b = new Blob([new Uint8Array(bytes)], { type: x.mime || x.responseHeaders.get('content-type') || 'text/xml' });
+      b._ab = bytes;
+      return b;
+    }
+    #fire(type, loaded, total) { _dispatch.call(this, loaded === undefined ? new G.Event(type) : new ProgressEvent(type, { lengthComputable: total > 0, loaded, total })); }
+    #to(state) { this.#x.state = state; this.#fire('readystatechange'); }
+    #uploaded(types) {
+      const x = this.#x, size = x.uploading;
+      x.uploading = 0;
+      for (const type of types) _dispatch.call(x.upload, new ProgressEvent(type, { lengthComputable: size > 0, loaded: size, total: size }));
+    }
+    #armTimeout() {
+      const x = this.#x;
+      if (x.timer) { _sys.clearTimeout(x.timer); x.timer = 0; }
+      if (x.timeout > 0) x.timer = _sys.setTimeout(() => this.#fail('timeout'), Math.max(0, x.start + x.timeout - _perf.now()));
     }
     // Forgets the running request; nothing of it is reported any more
-    _stop() {
-      if (this._cancel) this._cancel();
-      if (this._timer) _sys.clearTimeout(this._timer);
-      this._cancel = null; this._timer = 0; this._sent = false;
-      return ++this._sendId;
+    #stop() {
+      const x = this.#x;
+      if (x.cancel) x.cancel();
+      if (x.timer) _sys.clearTimeout(x.timer);
+      x.cancel = null; x.timer = 0; x.sent = false;
+      return ++x.id;
     }
-    // XHR Standard, "request error steps"
-    _fail(type) {
-      const id = this._stop();
-      this.status = 0; this.statusText = ''; this.responseText = ''; this.response = ''; this.responseURL = '';
-      this._respHeaders = new Headers();
-      this.readyState = 4;
-      this._fire('readystatechange', false, 0, 0);
-      if (this._sendId === id) this._fire(type, true, 0, 0);
-      if (this._sendId === id) this._fire('loadend', true, 0, 0);
+    #clear() {
+      const x = this.#x;
+      x.status = 0; x.statusText = ''; x.responseURL = ''; x.responseHeaders = new Headers();
+      x.body = null; x.text = null; x.object = undefined;
     }
-    open(method, url, asyncFlag) {
-      this._stop();
-      this._method = _normalizeMethod(String(method || 'GET'));
-      this._url = String(url || '');
-      this._async = (asyncFlag === undefined) ? true : Boolean(asyncFlag);
-      this._reqHeaders = [];
-      this._respHeaders = new Headers();
-      this.status = 0; this.statusText = '';
-      this.responseText = ''; this.response = ''; this.responseURL = '';
-      this.readyState = 1;
-      this._fire('readystatechange', false, 0, 0);
+    // "request error steps"
+    #fail(type) {
+      const x = this.#x, id = this.#stop();
+      this.#clear();
+      if (!x.async) { x.state = 4; throw new G.DOMException("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '" + x.url + "'.", 'NetworkError'); }
+      this.#to(4);
+      if (x.id === id && x.uploading) { x.uploading = 0; for (const t of [type, 'loadend']) _dispatch.call(x.upload, new ProgressEvent(t)); }
+      if (x.id === id) this.#fire(type, 0, 0);
+      if (x.id === id) this.#fire('loadend', 0, 0);
     }
-    _requireOpened() {
-      if (this._readyState !== 1 || this._sent) throw new G.DOMException('The object must be opened and not sent.', 'InvalidStateError');
-    }
-    setRequestHeader(k, v) { this._requireOpened(); this._reqHeaders.push([String(k), _byteString(v)]); }
-    send(body) {
-      this._requireOpened();
-      let url = this._url;
-      const iown = _H.__brwsr_active_iframe_own;
-      const baseHref = (iown && iown.location && iown.location.href && iown.location.href !== 'about:blank')
-        ? iown.location.href
-        : ((G.document && G.document.baseURI) || G.location.href);
-      if (!/^(?:blob|data):/i.test(url)) {
-        try { url = new URL(url, baseHref).href; } catch (_) {}
+    open(method, url, async, user, password) {
+      if (arguments.length < 2) throw new TypeError("Failed to execute 'open' on 'XMLHttpRequest': 2 arguments required, but only " + arguments.length + ' present.');
+      const x = this.#x, bad = (why, name) => { throw new G.DOMException("Failed to execute 'open' on 'XMLHttpRequest': " + why, name); };
+      method = String(method);
+      url = String(url);
+      if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/i.test(method)) bad("'" + method + "' is not a valid HTTP method.", 'SyntaxError');
+      if (/^(?:connect|trace|track)$/i.test(method)) bad("'" + method + "' HTTP method is unsupported.", 'SecurityError');
+      let to;
+      try { to = new URL(url, _apiBase()); } catch (_) { bad('Invalid URL', 'SyntaxError'); }
+      if (to.host) {
+        if (user !== undefined && user !== null) to.username = String(user);
+        if (password !== undefined && password !== null) to.password = String(password);
       }
-      const hdrs = this._reqHeaders.slice();
-      const data = _serializeBody(/^(?:GET|HEAD)$/.test(this._method) ? null : body, hdrs);
-      this._sent = true;
-      const id = ++this._sendId;
-      const stale = () => this._sendId !== id;
+      to.hash = '';
+      async = arguments.length < 3 || Boolean(async);
+      if (!async && G.document && (x.timeout || x.type !== '')) bad('Synchronous requests from a document must not set a ' + (x.timeout ? 'timeout.' : 'response type.'), 'InvalidAccessError');
+      this.#stop();
+      this.#clear();
+      x.method = _normalizeMethod(method); x.url = to.href; x.async = async; x.headers = []; x.uploading = 0;
+      if (x.state !== 1) this.#to(1);
+    }
+    #requireOpened(what) {
+      const x = this.#x;
+      if (x.state !== 1 || x.sent) throw new G.DOMException("Failed to execute '" + what + "' on 'XMLHttpRequest': The object's state must be OPENED.", 'InvalidStateError');
+      return x;
+    }
+    setRequestHeader(name, value) {
+      const x = this.#requireOpened('setRequestHeader');
+      name = String(name);
+      try { value = _headerValue(value); _headerName(name); } catch (e) { throw new G.DOMException("Failed to execute 'setRequestHeader' on 'XMLHttpRequest': " + e.message, 'SyntaxError'); }
+      const same = x.headers.find((h) => h[0].toLowerCase() === name.toLowerCase());
+      if (same) same[1] += ', ' + value;
+      else x.headers.push([name, value]);
+    }
+    send(body) {
+      const x = this.#requireOpened('send'), url = x.url, headers = x.headers.map((h) => h.slice());
+      if (/^(?:GET|HEAD)$/.test(x.method)) body = null;
+      if (body && body.nodeType === 9) {
+        headers.push(['Content-Type', (body.contentType || 'text/html') + ';charset=UTF-8']);
+        body = new XMLSerializer().serializeToString(body);
+      }
+      const data = _serializeBody(body, headers);
+      const id = ++x.id, stale = () => x.id !== id;
+      x.uploading = data.length;
+      x.sent = true;
       const local = () => {
         if (_H.__brwsr_blob_objs && _H.__brwsr_blob_objs.has(url)) {
           const b = _H.__brwsr_blob_objs.get(url);
-          const ab = (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(b._u8) : b._ab;
-          return { status: 200, statusText: 'OK', url, headers: [['content-type', b.type || 'application/octet-stream']], body: b._text || _bytesToUtf8(b._u8), bodyBuffer: ab };
+          const bodyBuffer = (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(b._u8) : b._ab;
+          return { status: 200, statusText: 'OK', url, headers: [['content-type', b.type || 'application/octet-stream']], body: b._text || '', bodyBuffer };
         }
         if (_H.__brwsr_blob_urls && _H.__brwsr_blob_urls.has(url)) {
-          const txt = _H.__brwsr_blob_urls.get(url);
-          return { status: 200, statusText: 'OK', url, headers: [], body: txt, bodyBuffer: (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(txt) : null };
+          const body = _H.__brwsr_blob_urls.get(url);
+          return { status: 200, statusText: 'OK', url, headers: [], body, bodyBuffer: (typeof _H.__brwsr_crypto_copy_ab === 'function') ? _H.__brwsr_crypto_copy_ab(body) : null };
         }
         return /^data:/i.test(url) ? _decodeDataUrl(url) : undefined;
       };
       const finish = (r) => {
         if (stale()) return;
-        this._cancel = null;
-        if (this._timer) { _sys.clearTimeout(this._timer); this._timer = 0; }
-        if (!r || r.status === 0) { this._fail('error'); return; }
-        this.status = r.status;
-        this.statusText = r.statusText || '';
-        this.responseURL = r.url || url;
-        this._respHeaders = new Headers(r.headers);
-        this.readyState = 2;
-        this._fire('readystatechange', false, 0, 0);
+        x.cancel = null;
+        if (x.timer) { _sys.clearTimeout(x.timer); x.timer = 0; }
+        if (!r || r.status === 0) { this.#fail('error'); return; }
+        if (x.async && x.uploading) this.#uploaded(['progress', 'load', 'loadend']);
         if (stale()) return;
-        const effectiveMime = this._overrideMimeType || (this._respHeaders ? (this._respHeaders.get('content-type') || '') : '');
-        const isText = this.responseType === '' || this.responseType === 'text', isDoc = this.responseType === 'document';
-        this.responseText = r.body || '';
-        if (r.bodyBuffer && (isText || isDoc)) {
-          const isXml = /^\s*(text\/xml|application\/xml|[^;]*\+xml)\s*(;|$)/i.test(effectiveMime);
-          this.responseText = _H.__brwsr_decode_text(r.bodyBuffer, isXml && this.responseType !== 'text' ? 'xml' : isDoc ? 'html' : '', '',
-            this._overrideMimeType || '', this._respHeaders.get('content-type') || '');
+        x.status = r.status; x.statusText = r.statusText || ''; x.responseURL = r.url || url;
+        x.responseHeaders = new Headers(r.headers);
+        x.body = r;
+        const size = r.bodyBuffer ? r.bodyBuffer.byteLength : /[^\0-\x7f]/.test(r.body || '') ? new TextEncoder().encode(r.body).length : (r.body || '').length;
+        const total = x.responseHeaders.has('content-encoding') ? 0 : size;
+        if (x.async) {
+          this.#to(2);
+          if (!stale() && size) this.#to(3);
+          if (!stale() && size) this.#fire('progress', size, total);
+          if (stale()) return;
         }
-        const byteLen = (r.bodyBuffer && r.bodyBuffer.byteLength) ? r.bodyBuffer.byteLength : this.responseText.length;
-        if (this.responseType === 'json') {
-          try { this.response = JSON.parse(this.responseText); } catch (_) { this.response = null; }
-        } else if (this.responseType === 'arraybuffer') {
-          this.response = r.bodyBuffer || new ArrayBuffer(0);
-        } else if (this.responseType === 'blob') {
-          const ctype = effectiveMime;
-          const b = r.bodyBuffer
-            ? new Blob([new Uint8Array(r.bodyBuffer)], { type: ctype })
-            : new Blob([this.responseText], { type: ctype });
-          if (r.bodyBuffer) b._ab = r.bodyBuffer;
-          this.response = b;
-        } else if (this.responseType === 'document') {
-          this.response = new G.DOMParser().parseFromString(this.responseText, effectiveMime || 'text/html');
-        } else {
-          this.response = this.responseText;
-        }
-        this.readyState = 3;
-        this._fire('readystatechange', false, byteLen, byteLen);
-        if (stale()) return;
-        this.readyState = 4;
-        this._sent = false;
-        this._fire('readystatechange', false, byteLen, byteLen);
-        if (!stale()) this._fire('load', true, byteLen, byteLen);
-        if (!stale()) this._fire('loadend', true, byteLen, byteLen);
+        x.sent = false;
+        this.#to(4);
+        if (!stale()) this.#fire('load', size, total);
+        if (!stale()) this.#fire('loadend', size, total);
       };
-      const opts = { credentials: this._withCredentials ? 'include' : 'same-origin' };
-      if (!this._async) {
+      const opts = { credentials: x.credentials ? 'include' : 'same-origin' };
+      if (!x.async) {
         const r = local();
-        finish(r !== undefined ? r : _H.__brwsr_fetch(this._method, url, hdrs, data, opts));
+        finish(r !== undefined ? r : _H.__brwsr_fetch(x.method, url, headers, data, opts));
         return;
       }
-      this._fire('loadstart', true, 0, 0);
+      this.#fire('loadstart', 0, 0);
+      if (!stale() && x.uploading) _dispatch.call(x.upload, new ProgressEvent('loadstart', { lengthComputable: true, loaded: 0, total: x.uploading }));
       if (stale()) return;
       const r = local();
       if (r !== undefined) { Promise.resolve().then(() => finish(r)); return; }
-      this._startMs = _perf.now();
-      this._cancel = _startRequest(this._method, url, hdrs, data, opts, finish);
-      this._armTimeout();
+      x.start = _perf.now();
+      x.cancel = _startRequest(x.method, url, headers, data, opts, finish);
+      this.#armTimeout();
     }
     abort() {
-      if (this._sent) this._fail('abort');
-      if (this._readyState === 4) { this._stop(); this.readyState = 0; this.status = 0; this.statusText = ''; }
+      const x = this.#x;
+      if (x.sent || x.state === 2 || x.state === 3) this.#fail('abort');
+      if (x.state === 4) { this.#stop(); this.#clear(); x.state = 0; }
     }
-    getResponseHeader(k) { return this._respHeaders.get(k); }
+    getResponseHeader(name) {
+      name = String(name);
+      return /^[!#$%&'*+\-.^_`|~0-9a-z]+$/i.test(name) && !/^set-cookie2?$/i.test(name) ? this.#x.responseHeaders.get(name) : null;
+    }
     getAllResponseHeaders() {
       let out = '';
-      this._respHeaders.forEach((v, k) => { out += k + ': ' + v + '\r\n'; });
+      this.#x.responseHeaders.forEach((v, k) => { if (k !== 'set-cookie' && k !== 'set-cookie2') out += k + ': ' + v + '\r\n'; });
       return out;
     }
     overrideMimeType(mime) {
-      if (this.readyState === 3 || this.readyState === 4) {
-        throw new G.DOMException('Cannot call overrideMimeType() in LOADING or DONE state', 'InvalidStateError');
-      }
-      this._overrideMimeType = String(mime || '');
+      if (this.#x.state >= 3) throw new G.DOMException("Failed to execute 'overrideMimeType' on 'XMLHttpRequest': MimeType cannot be overridden when the state is LOADING or DONE.", 'InvalidStateError');
+      mime = String(mime);
+      this.#x.mime = /^[^\s\/;]+\/[^\s\/;]+\s*(?:;|$)/.test(mime) ? mime : 'application/octet-stream';
     }
   }
-  XMLHttpRequest.UNSENT = XMLHttpRequest.prototype.UNSENT = 0;
-  XMLHttpRequest.OPENED = XMLHttpRequest.prototype.OPENED = 1;
-  XMLHttpRequest.HEADERS_RECEIVED = XMLHttpRequest.prototype.HEADERS_RECEIVED = 2;
-  XMLHttpRequest.LOADING = XMLHttpRequest.prototype.LOADING = 3;
-  XMLHttpRequest.DONE = XMLHttpRequest.prototype.DONE = 4;
+  _onAttributes(XMLHttpRequest.prototype, ['readystatechange']);
+  for (const k of Object.getOwnPropertyNames(XMLHttpRequest.prototype)) if (k !== 'constructor') Object.defineProperty(XMLHttpRequest.prototype, k, { enumerable: true });
+  ['UNSENT', 'OPENED', 'HEADERS_RECEIVED', 'LOADING', 'DONE'].forEach((name, value) => {
+    for (const o of [XMLHttpRequest, XMLHttpRequest.prototype]) Object.defineProperty(o, name, { value, enumerable: true });
+  });
   G.XMLHttpRequest = XMLHttpRequest;
 
   class DOMImplementation {
