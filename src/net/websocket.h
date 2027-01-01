@@ -114,7 +114,9 @@ class SseParser {
 public:
     void feed(std::string_view chunk, std::vector<SseEvent>& out_events);
     void flush(std::vector<SseEvent>& out_events);
-    const std::string& last_event_id() const { return _last_id; }
+    void reset(); // for a new connection: what was not complete is lost
+    const std::string& last_event_id() const { return _event_id; } // of the last complete block
+    int reconnect_ms() const { return _reconnect_ms; } // -1 if the server did not say it
 
 private:
     void process_line(std::string_view line, std::vector<SseEvent>& out_events);
@@ -123,8 +125,8 @@ private:
     std::string _pending_line;
     std::string _event_type;
     std::string _data;
-    std::string _last_id;
-    int _retry_ms = -1;
+    std::string _last_id, _event_id;
+    int _retry_ms = -1, _reconnect_ms = -1;
     bool _has_data = false;
     bool _bom_checked = false;
     bool _prev_cr = false;

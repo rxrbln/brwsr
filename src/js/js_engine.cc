@@ -137,6 +137,7 @@ std::string script_value(const Node& n) {
 
 constexpr uint32_t kDocNodeId = 0;
 constexpr uint32_t kWinNodeId = UINT32_MAX;
+constexpr double kStreamWaitMs = 1000.0; // nor for the next part of an answer that a script reads while it arrives
 constexpr double kFetchWaitMs = 10000.0; // virtual time does not wait longer for one request
 
 bool js_jit_enabled() {
@@ -174,6 +175,9 @@ struct FetchWaiter { // a request of the transport that is not finished
     std::string fail_key;
     double      start_ms = 0.0;
     bool        keepalive = false;
+    bool        has_head = false;
+    FetchWant   want = FetchWant::None;
+    double      last_ms = 0.0; // when a part came or was asked for
 };
 // A live HTMLCollection or NodeList. Scripts read its array directly, so the engine updates it with every change of
 // the tree. The registry does not keep the array alive.
@@ -491,6 +495,8 @@ struct DomBridge {
     bool import_maps_stale = true; // the tree changed since the last search for import maps
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::unordered_map<uint64_t, FetchWaiter> fetch_waiters; // by handle of the transport
+    std::unordered_map<uint32_t, SseParser> sse_parsers;     // of the EventSources
+    uint32_t next_sse_id = 1;
     std::vector<FrameCallback> frame_running;   // callbacks of the frame which runs right now
     std::unordered_map<uint32_t, uint32_t> frame_timers; // timers set on windows of frames that share the runtime
     uint32_t next_frame_id = 1;
@@ -10855,36 +10861,67 @@ R"JS(
       this._url = resolved;
       this._withCredentials = !!(init && init.withCredentials);
       this._readyState = 0; // CONNECTING
-      this._closed = false;
-      this._cancel = _startRequest('GET', this._url, [['Accept', 'text/event-stream']], '',
-                                   { credentials: this._withCredentials ? 'include' : 'same-origin' }, (r) => {
-        if (typeof _H.__brwsr_parse_sse === 'function') {
-          if (r && r.status >= 200 && r.status < 300) {
-            this._readyState = 1; // OPEN
-            const oev = _own('Event', 'open');
-            this.dispatchEvent(oev);
-            if (typeof this.onopen === 'function') this.onopen(oev);
-            const events = _H.__brwsr_parse_sse(r.body || '');
-            if (Array.isArray(events)) {
-              for (const item of events) {
-                if (this._closed) break;
-                const ev = _own('MessageEvent', item.type || 'message', { data: item.data || '', lastEventId: item.lastEventId || '', origin: new G.URL(this._url).origin });
-                this.dispatchEvent(ev);
-                if (ev.type === 'message' && typeof this.onmessage === 'function') this.onmessage(ev);
-              }
-            }
-            return;
-          }
+      this._reconnectMs = 3000;
+      this._lastId = '';
+      this._timer = 0;
+      this._parser = _H.__brwsr_sse(0);
+      this._cancel = () => {};
+      this._connect();
+    }
+    _tell(ev) {
+      this.dispatchEvent(ev);
+      const f = this['on' + ev.type];
+      if ((ev.type === 'open' || ev.type === 'error' || ev.type === 'message') && typeof f === 'function') f.call(this, ev);
+    }
+    _connect() {
+      const parser = this._parser;
+      let origin = '', cancel = null, over = false;
+      _H.__brwsr_sse(parser, null);
+      const stop = () => {
+        over = true;
+        if (cancel) cancel();
+      };
+      const ends = (again) => {
+        stop();
+        this._readyState = again ? 0 : 2;
+        if (!again) _H.__brwsr_sse(parser);
+        else this._timer = _sys.setTimeout(() => { this._connect(); }, this._reconnectMs);
+        this._tell(_own('Event', 'error'));
+      };
+      const take = (buffer) => {
+        const list = _H.__brwsr_sse(parser, buffer);
+        if (!list) return;
+        if (list[0] >= 0) this._reconnectMs = list[0];
+        this._lastId = list[1];
+        for (let i = 2; i < list.length && !over; i += 3)
+          this._tell(_own('MessageEvent', list[i], { data: list[i + 1], lastEventId: list[i + 2], origin }));
+      };
+      const headers = [['Accept', 'text/event-stream'], ['Cache-Control', 'no-cache']];
+      if (this._lastId) headers.push(['Last-Event-ID', Array.from(_utf8ToBytes(this._lastId), (b) => String.fromCharCode(b)).join('')]);
+      this._cancel = stop;
+      const local = _localResource(this._url);
+      const answer = (r, part, refused) => {
+        if (over) return;
+        if (part < 2) {
+          if (!r) { ends(!refused); return; }
+          if (r.status !== 200 || !/^\s*text\/event-stream\s*(?:;|$)/i.test(new Headers(r.headers).get('content-type') || '')) { ends(false); return; }
+          origin = new G.URL(r.url || this._url).origin;
+          this._readyState = 1; // OPEN
+          this._tell(_own('Event', 'open'));
+          if (over || part === 1) return;
+          r = r.bodyBuffer;
         }
-        this._readyState = 2; // CLOSED
-        const eev = _own('Event', 'error');
-        this.dispatchEvent(eev);
-        if (typeof this.onerror === 'function') this.onerror(eev);
-      });
+        if (r) take(r);
+        if (!over && part !== 2) ends(true);
+      };
+      if (local !== undefined) { Promise.resolve().then(() => answer(local, 0, true)); return; }
+      cancel = _startRequest('GET', this._url, headers, '', { credentials: this._withCredentials ? 'include' : 'same-origin', parts: true, eventStream: true }, answer);
+      cancel.want(2);
     }
     close() {
-      this._closed = true;
       this._cancel();
+      _H.__brwsr_sse(this._parser);
+      _sys.clearTimeout(this._timer);
       this._readyState = 2;
     }
   }
@@ -11748,7 +11785,86 @@ R"JS(
     }
     return fd;
   }
-  // Body mixin of the Fetch Standard. _data: null without a body, else a string, an Uint8Array or a stream
+  // The body of an answer while it arrives. The engine holds this object until the end, the page only its _LiveBody
+  class _Incoming {
+    constructor(request) { this._request = request; this._data = null; this._ended = false; this._broken = this._error = null; this._reader = null; this._body = null; }
+    take(buffer, last) {
+      if (this._error || this._ended) return;
+      if (!buffer) {
+        this._broken = new TypeError('network error');
+        if (!this._data) this.fail(this._broken); // else the page reads first what came
+        return;
+      }
+      if (buffer.byteLength) this._data = new Uint8Array(buffer);
+      this._ended = last;
+      if (this._reader && (this._data || last)) this._give(this._reader);
+      else this.settle();
+    }
+    fail(error) {
+      if (this._error || (this._ended && !this._data)) return;
+      this._error = { error };
+      this._data = null;
+      const reader = this._reader;
+      this._reader = null;
+      if (reader) reader.reject(error);
+      this._tell('onerror', error);
+    }
+    cancel() { this._request(); this._ended = true; this._data = null; }
+    // The next bytes, null at the end; with `all` the whole rest
+    read(all) {
+      return new Promise((resolve, reject) => {
+        const reader = { all, resolve, reject };
+        if (all && this._broken) this.fail(this._broken);
+        if (this._error) reject(this._error.error);
+        else if (this._ended || (this._data && !all)) this._give(reader);
+        else {
+          this._reader = reader;
+          this._request.want(all ? 3 : 1);
+        }
+      });
+    }
+    _give(reader) {
+      const data = this._data;
+      this._data = this._reader = null;
+      reader.resolve(data || (reader.all ? new Uint8Array(0) : null));
+    }
+    // After the page got the bytes of a read(): nothing may follow
+    settle() {
+      if (this._data) return;
+      if (this._broken) this.fail(this._broken);
+      else if (this._ended) this._tell('onend');
+    }
+    _tell(what, value) {
+      const body = this._body && this._body.deref();
+      if (body && body[what]) body[what](value);
+    }
+  }
+  const _unread = new FinalizationRegistry((incoming) => { if (!incoming._ended && !incoming._error) incoming.cancel(); });
+  class _LiveBody {
+    constructor(incoming) {
+      this._incoming = incoming;
+      this.onend = this.onerror = null;
+      incoming._body = new WeakRef(this);
+      _unread.register(this, incoming);
+    }
+    stream() {
+      const incoming = this._incoming;
+      return new G.ReadableStream({
+        start: (c) => {
+          this.onend = () => c.close();
+          this.onerror = (e) => c.error(e);
+          if (incoming._error) c.error(incoming._error.error);
+          else if (incoming._ended && !incoming._data) c.close();
+        },
+        pull: (c) => incoming.read(false).then((u) => {
+          if (u) c.enqueue(u);
+          incoming.settle();
+        }, () => {}),
+        cancel: () => { this.onend = this.onerror = null; incoming.cancel(); }
+      }, { highWaterMark: 0 });
+    }
+  }
+  // Body mixin of the Fetch Standard. _data: null without a body, else a string, an Uint8Array, a stream or a _LiveBody
   function _setBody(o, body, hdrs) {
     o._used = false; o._stream = null; o._data = null;
     if (body === null || body === undefined) return;
@@ -11762,14 +11878,21 @@ R"JS(
   }
   const _bodyUnusable = (o) => o._used || (o._stream !== null && !!(o._stream.locked || o._stream._disturbed));
   const _dataBytes = (d) => typeof d === 'string' ? _utf8ToBytes(d) : d;
-  function _bodyBytes(o) { return _isStream(o._data) ? _readStream(o._data) : Promise.resolve(_dataBytes(o._data)); }
+  function _bodyBytes(o) {
+    if (o._data instanceof _LiveBody) return o._stream ? _readStream(o._stream) : o._data._incoming.read(true);
+    return _isStream(o._data) ? _readStream(o._data) : Promise.resolve(_dataBytes(o._data));
+  }
   function _consumeBody(o, convert) {
     if (o._data === null) return new Promise(resolve => resolve(convert(new Uint8Array(0))));
     if (_bodyUnusable(o)) return Promise.reject(new TypeError('The body was read already'));
+    if (o._abortedBy && o._abortedBy.aborted) return Promise.reject(_abortReason(o._abortedBy));
     o._used = true;
     return _bodyBytes(o).then(convert);
   }
+  const _abortReason = (signal) => signal.reason || new G.DOMException('The operation was aborted.', 'AbortError');
   function _cloneBody(from, to) {
+    to._abortedBy = from._abortedBy;
+    if (from._data instanceof _LiveBody) from._data = from.body;
     if (_isStream(from._data)) {
       const pair = from._data.tee();
       from._data = from._stream = pair[0];
@@ -11781,7 +11904,12 @@ R"JS(
   }
   class _Body {
     get body() {
-      if (this._data !== null && this._stream === null) this._stream = new G.ReadableStream(_dataBytes(this._data).slice());
+      if (this._data !== null && this._stream === null) {
+        if (this._used) { // text() and the others have read it
+          this._stream = new G.ReadableStream(new Uint8Array(0));
+          this._stream._locked = this._stream._disturbed = true;
+        } else this._stream = this._data instanceof _LiveBody ? this._data.stream() : new G.ReadableStream(_dataBytes(this._data).slice());
+      }
       return this._stream;
     }
     get bodyUsed() { return this._used || (this._stream !== null && !!this._stream._disturbed); }
@@ -11927,14 +12055,15 @@ R"JS(
     }
   }
   _mixBody(Response);
-  // A response with any status, from { status, statusText, url, headers, type, redirected, body: text, bodyBuffer }
+  // A response with any status, from { status, statusText, url, headers, type, redirected, body: text, bodyBuffer, live: _Incoming }
   function _netResponse(f) {
     const r = new Response(null);
     for (const [k, v] of f.headers || []) { try { r._headers.append(k, v); } catch (_) {} } // a server may send others
     r._status = f.status; r._statusText = f.statusText || ''; r._url = f.url || '';
     r._type = f.type || 'basic'; r._redirected = !!f.redirected;
     if (r._type !== 'opaque' && r._type !== 'opaqueredirect' && r._type !== 'error' && !/^(?:101|103|204|205|304)$/.test(String(f.status))) {
-      if (f.bodyBuffer) {
+      if (f.live) r._data = new _LiveBody(f.live);
+      else if (f.bodyBuffer) {
         r._data = new Uint8Array(f.bodyBuffer);
         if (typeof f.body === 'string' && f.body.charCodeAt(0) !== 0xFEFF) r._text = f.body;
       } else r._data = f.body ? String(f.body) : '';
@@ -11989,19 +12118,27 @@ R"JS(
     return String(body);
   }
 
-  // Requests without blocking the page, then calls done(response or null). Returns the function that cancels it.
+  // Requests without blocking the page, then calls done(response or null, 0, whether it was refused). With opts.parts the
+  // answer may also come as done(response, 1), done(buffer, 2) ..., done(buffer or null, 3). Returns the function that
+  // cancels it; its want() tells which data to send, see FetchWant.
   function _startRequest(method, url, hdrs, body, opts, done) {
     let handle = 0, live = true;
-    const finish = (r) => { if (live) { live = false; done(r); } };
-    handle = _H.__brwsr_fetch_start(method, url, hdrs, body, opts, finish);
+    const take = (r, part, refused) => {
+      if (!live) return;
+      if (part !== 1 && part !== 2) live = false;
+      done(r, part || 0, refused);
+    };
+    handle = _H.__brwsr_fetch_start(method, url, hdrs, body, opts, take);
     if (!handle) {
       const blocking = handle === null; // no transport
-      Promise.resolve().then(() => { if (live) finish(blocking ? _H.__brwsr_fetch(method, url, hdrs, body, opts) : null); });
+      Promise.resolve().then(() => { if (live) take(blocking ? _H.__brwsr_fetch(method, url, hdrs, body, opts) : null, 0, handle === 0); });
     }
-    return () => {
+    const cancel = () => {
       if (live && handle) _H.__brwsr_fetch_cancel(handle);
       live = false;
     };
+    cancel.want = (what) => { if (live && handle) _H.__brwsr_fetch_want(handle, what); };
+    return cancel;
   }
 
   const _dataUrl = _H.__brwsr_data_url;
@@ -12023,25 +12160,29 @@ R"JS(
     let req;
     try { req = new Request(input, init); } catch (e) { return Promise.reject(e); }
     const url = req._url, signal = req._signal;
-    const aborted = () => signal.reason || new G.DOMException('The operation was aborted.', 'AbortError');
-    if (signal.aborted) return Promise.reject(aborted());
+    if (signal.aborted) return Promise.reject(_abortReason(signal));
     const local = _localResource(url);
     if (local !== undefined) return local ? Promise.resolve(_netResponse(local)) : Promise.reject(new TypeError('Failed to fetch'));
     return new Promise((resolve, reject) => {
       const hdrs = req._headers._list().map(([k, v]) => [req._headers._as.get(k), v]);
-      let cancel = null, over = false;
+      let cancel = null, over = false, incoming = null;
       const onAbort = () => {
         over = true;
         if (cancel) cancel();
-        reject(aborted());
+        if (incoming) incoming.fail(_abortReason(signal));
+        reject(_abortReason(signal));
       };
       const start = (body) => {
         if (over) return;
         cancel = _startRequest(req._method, url, hdrs, body,
-                               { mode: req._mode, credentials: req._credentials, redirect: req._redirect, keepalive: req._keepalive }, (r) => {
-          signal.removeEventListener('abort', onAbort);
-          if (!r) { reject(new TypeError('Failed to fetch')); return; }
-          resolve(_netResponse(Object.assign({}, r, { url: r.type === 'opaque' ? '' : (r.url || url) })));
+                               { mode: req._mode, credentials: req._credentials, redirect: req._redirect, keepalive: req._keepalive, parts: true }, (r, part) => {
+          if (part !== 1 && part !== 2) signal.removeEventListener('abort', onAbort);
+          if (part > 1) { incoming.take(r, part === 3); return; }
+          if (!r) { cancel(); reject(new TypeError('Failed to fetch')); return; }
+          if (part === 1) incoming = new _Incoming(cancel);
+          const response = _netResponse(Object.assign({}, r, { url: r.type === 'opaque' ? '' : (r.url || url), live: incoming }));
+          response._abortedBy = signal;
+          resolve(response);
         });
       };
       signal.addEventListener('abort', onAbort, { once: true });
@@ -12077,6 +12218,7 @@ R"JS(
     #x = {
       state: 0, sent: false, async: true, method: 'GET', url: '', headers: [], mime: '', type: '', credentials: false, timeout: 0,
       status: 0, statusText: '', responseURL: '', responseHeaders: new Headers(), body: null, text: null, object: undefined, // the answer
+      parts: [], size: 0, decoder: null, // what came of it so far
       upload: new XMLHttpRequestUpload(), uploading: 0,
       id: 0, // tells whether an event handler has started something else
       cancel: null, timer: 0, start: 0
@@ -12130,6 +12272,13 @@ R"JS(
     #text(kind) {
       const x = this.#x;
       if (!x.body) return '';
+      if (x.decoder && kind === undefined) {
+        const last = x.state === 4;
+        for (const part of x.parts.splice(0)) x.text += x.decoder.decode(part, { stream: true });
+        if (last) { x.text += x.decoder.decode(); x.decoder = null; }
+        return x.text;
+      }
+      this.#gather();
       if (x.text === null || kind !== undefined) {
         const as = kind !== undefined ? kind : x.type === '' && /^(?:text|application)\/xml$|\+xml$/.test(this.#mime()) ? 'xml' : '';
         const text = x.body.bodyBuffer ? _H.__brwsr_decode_text(x.body.bodyBuffer, as, '', x.mime, x.responseHeaders.get('content-type') || '') : x.body.body || '';
@@ -12178,6 +12327,33 @@ R"JS(
       const x = this.#x;
       x.status = 0; x.statusText = ''; x.responseURL = ''; x.responseHeaders = new Headers();
       x.body = null; x.text = null; x.object = undefined;
+      x.parts = []; x.size = 0; x.decoder = null;
+    }
+    #answer(r, url) {
+      const x = this.#x;
+      x.status = r.status; x.statusText = r.statusText || ''; x.responseURL = r.url || url;
+      x.responseHeaders = new Headers(r.headers);
+      x.body = r;
+    }
+    #add(buffer) {
+      const x = this.#x;
+      if (!buffer.byteLength) return;
+      const part = new Uint8Array(buffer);
+      if (!x.size && /^(?:|text)$/.test(x.type) && part[0] < 0xFE && !/;\s*charset\s*=\s*"?(?!utf-?8\b)/i.test(x.mime || x.responseHeaders.get('content-type') || '') &&
+          !(x.type === '' && /^(?:text|application)\/xml$|\+xml$/.test(this.#mime()))) {
+        x.decoder = new G.TextDecoder();
+        x.text = '';
+      }
+      x.size += part.length;
+      x.parts.push(part);
+    }
+    // Puts the parts together; text that is no UTF-8 is decoded anew then
+    #gather() {
+      const x = this.#x, old = x.body.bodyBuffer;
+      if (!x.parts.length) return;
+      const parts = old ? [new Uint8Array(old), ...x.parts] : x.parts;
+      x.body = { bodyBuffer: _concatBytes(parts, x.size).buffer };
+      x.parts = []; x.text = null;
     }
     // "request error steps"
     #fail(type) {
@@ -12235,23 +12411,35 @@ R"JS(
       x.uploading = data.length;
       x.sent = true;
       const local = () => _localResource(url);
-      const finish = (r) => {
+      const finish = (r, part) => { // the parts of _startRequest
         if (stale()) return;
-        x.cancel = null;
-        if (x.timer) { _sys.clearTimeout(x.timer); x.timer = 0; }
+        if (part !== 1 && part !== 2) {
+          x.cancel = null;
+          if (x.timer) { _sys.clearTimeout(x.timer); x.timer = 0; }
+        }
         if (!r || r.status === 0) { this.#fail('error'); return; }
-        if (x.async && x.uploading) this.#uploaded(['progress', 'load', 'loadend']);
-        if (stale()) return;
-        x.status = r.status; x.statusText = r.statusText || ''; x.responseURL = r.url || url;
-        x.responseHeaders = new Headers(r.headers);
-        x.body = r;
-        const size = r.bodyBuffer ? r.bodyBuffer.byteLength : /[^\0-\x7f]/.test(r.body || '') ? new TextEncoder().encode(r.body).length : (r.body || '').length;
-        const total = x.responseHeaders.has('content-encoding') ? 0 : size;
-        if (x.async) {
-          this.#to(2);
-          if (!stale() && size) this.#to(3);
-          if (!stale() && size) this.#fire('progress', size, total);
+        let size;
+        if (part > 1) {
+          const before = x.size;
+          this.#add(r);
+          size = x.size > before ? x.size : 0; // 0: nothing new to tell
+        } else {
+          if (x.async && x.uploading) this.#uploaded(['progress', 'load', 'loadend']);
           if (stale()) return;
+          this.#answer(r, url);
+          if (x.async) this.#to(2);
+          if (stale() || part === 1) return;
+          size = r.bodyBuffer ? r.bodyBuffer.byteLength : /[^\0-\x7f]/.test(r.body || '') ? new TextEncoder().encode(r.body).length : (r.body || '').length;
+        }
+        const total = x.responseHeaders.has('content-encoding') ? 0 : part > 1 ? Number(x.responseHeaders.get('content-length')) || 0 : size;
+        if (x.async) {
+          if (size) this.#to(3);
+          if (!stale() && size) this.#fire('progress', size, total);
+          if (stale() || part === 2) return;
+        }
+        if (part === 3) {
+          size = x.size;
+          if (!x.decoder) this.#gather();
         }
         x.sent = false;
         this.#to(4);
@@ -12270,7 +12458,9 @@ R"JS(
       const r = local();
       if (r !== undefined) { Promise.resolve().then(() => finish(r)); return; }
       x.start = _perf.now();
+      opts.parts = true;
       x.cancel = _startRequest(x.method, url, headers, data, opts, finish);
+      x.cancel.want(2);
       this.#armTimeout();
     }
     abort() {
@@ -20199,6 +20389,8 @@ JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* 
     }
     if (argc >= 5 && isTag(a[4], TAG_OBJ)) {
         req.keepalive = isTruthy(r->getProp(a[4], r->internProp("keepalive")));
+        req.in_parts = isTruthy(r->getProp(a[4], r->internProp("parts")));
+        req.event_stream = isTruthy(r->getProp(a[4], r->internProp("eventStream")));
         for (auto [name, field] : {std::pair<const char*, std::string*>{"mode", &req.mode},
                                    {"credentials", &req.credentials}, {"redirect", &req.redirect}, {"initiator", &req.initiator}}) {
             JSVal v = r->getProp(a[4], r->internProp(name));
@@ -23875,14 +24067,16 @@ void init_dom_bindings(DomBridge* b) {
         r->gcTop = gf.prev;
         return roots[0];
     }, "__brwsr_resources"));
-    // Same arguments and done(response or null), called from a later tick. Returns a handle, 0 if refused, null without a transport.
+    // Same arguments and done(value, part), called from later ticks: the response, null if it failed; an ArrayBuffer for Data
+    // and End. Returns a handle, 0 if refused, false if it failed too often lately, null without a transport.
     set_hook(b, rt, "__brwsr_fetch_start", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->http_transport || !br->http_transport->start) return JS_NULL;
         if (argc < 6 || !isTag(a[5], TAG_FUNC)) return fromNum(0);
         const JsHttpRequest req = read_http_request(r, br, a, argc);
-        FetchWaiter w{a[5], r->alsContext, fetch_fail_key(req), vmNowMs(), req.keepalive};
-        if (fetch_is_backed_off(br, w.fail_key, req)) return fromNum(0);
+        FetchWaiter w;
+        w.done = a[5], w.als = r->alsContext, w.fail_key = fetch_fail_key(req), w.start_ms = vmNowMs(), w.keepalive = req.keepalive;
+        if (fetch_is_backed_off(br, w.fail_key, req)) return JS_FALSE;
         const uint64_t handle = br->http_transport->start(br->runtime_id, req);
         if (handle) br->fetch_waiters.emplace(handle, std::move(w));
         else note_fetch_result(br, w.fail_key, false);
@@ -23894,6 +24088,16 @@ void init_dom_bindings(DomBridge* b) {
         if (br && br->http_transport && br->fetch_waiters.erase(handle)) br->http_transport->cancel(handle, false);
         return JS_UNDEF;
     }, "__brwsr_fetch_cancel"));
+    set_hook(b, rt, "__brwsr_fetch_want", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal { // a FetchWant
+        auto* br = get_bridge(r);
+        if (!br || !br->http_transport || !br->http_transport->want || argc < 2 || !isNum(a[0])) return JS_UNDEF;
+        const auto it = br->fetch_waiters.find(static_cast<uint64_t>(toNumber(a[0])));
+        if (it == br->fetch_waiters.end()) return JS_UNDEF;
+        it->second.want = static_cast<FetchWant>(std::clamp(toNumber(a[1]), 0.0, 3.0));
+        it->second.last_ms = vmNowMs();
+        br->http_transport->want(it->first, it->second.want);
+        return JS_UNDEF;
+    }, "__brwsr_fetch_want"));
 
     set_hook(b, rt, "__brwsr_node_id", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -24495,32 +24699,45 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_ws_close"));
 
-    set_hook(b, rt, "__brwsr_parse_sse", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (argc < 1) return fromPtr(TAG_ARR, r->newArray(0));
-        std::string body = r->toString(a[0]);
-        SseParser parser;
-        std::vector<SseEvent> evs;
-        parser.feed(body, evs);
-        parser.flush(evs);
-        JSArray* arr = r->newArray(0);
-        JSVal arr_root = fromPtr(TAG_ARR, arr);
-        GcFrame gf{r->gcTop, &arr_root, 1};
-        r->gcTop = &gf;
-        r->arrEnsure(arr, static_cast<u32>(evs.size()));
-        for (size_t i = 0; i < evs.size(); ++i) {
-            JSObject* o = r->newObject(0, r->objProto);
-            JSVal oroot = fromPtr(TAG_OBJ, o);
-            GcFrame gf2{r->gcTop, &oroot, 1};
-            r->gcTop = &gf2;
-            r->setObjProp(o, r->internProp("type"), fromPtr(TAG_STR, r->newString(evs[i].event_type)));
-            r->setObjProp(o, r->internProp("data"), fromPtr(TAG_STR, r->newString(evs[i].data)));
-            r->setObjProp(o, r->internProp("lastEventId"), fromPtr(TAG_STR, r->newString(evs[i].last_event_id)));
-            r->arrAppend(arr, oroot);
-            r->gcTop = gf2.prev;
+    // (0): a new parser, its id. (id): it goes. (id, null): for the next connection. (id, bytes): [time to reconnect in ms or -1, last event id, type, data and id of each event ...]
+    set_hook(b, rt, "__brwsr_sse", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || argc < 1 || !isNum(a[0])) return JS_NULL;
+        const auto id = static_cast<uint32_t>(toNumber(a[0]));
+        if (id == 0) {
+            br->sse_parsers.try_emplace(br->next_sse_id);
+            return fromNum(br->next_sse_id++);
         }
+        const auto it = br->sse_parsers.find(id);
+        if (argc < 2 || it == br->sse_parsers.end()) {
+            br->sse_parsers.erase(id);
+            return JS_NULL;
+        }
+        if (a[1] == JS_NULL) {
+            it->second.reset();
+            return JS_NULL;
+        }
+        std::vector<SseEvent> events;
+        it->second.feed(byte_arg(a + 1, argc - 1), events);
+        const int reconnect_ms = it->second.reconnect_ms();
+        const std::string last_id = it->second.last_event_id();
+        JSVal list = fromPtr(TAG_ARR, r->newArray(0));
+        GcFrame gf{r->gcTop, &list, 1};
+        r->gcTop = &gf;
+        const auto add = [&](const std::string& bytes) {
+            std::string text;
+            JSVal v = fromPtr(TAG_STR, r->newString(decode_view(bytes, Encoding::Utf8, text)));
+            GcFrame gf2{r->gcTop, &v, 1};
+            r->gcTop = &gf2;
+            r->arrAppend(asPtr<JSArray>(list), v);
+            r->gcTop = gf2.prev;
+        };
+        r->arrAppend(asPtr<JSArray>(list), fromNum(reconnect_ms));
+        add(last_id);
+        for (const SseEvent& e : events) add(e.event_type), add(e.data), add(e.last_event_id);
         r->gcTop = gf.prev;
-        return arr_root;
-    }, "__brwsr_parse_sse"));
+        return list;
+    }, "__brwsr_sse"));
 
     // --- Web storage by origin, and the file of IndexedDB ---
     set_hook(b, rt, "__brwsr_storage_open", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -27956,14 +28173,15 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
 }
 
 // A response that the engine cannot hold is a failed request: nothing catches its error outside a script
-[[gnu::noinline]] JSVal make_http_response_safe(JSRuntime& rt, const JsHttpResponse& res) {
+[[gnu::noinline]] JSVal make_http_response_safe(JSRuntime& rt, const JsHttpResponse& res, FetchPart part) {
     ErrFrame ef;
     rt.pushErrFrame(ef);
     if (setjmp(ef.env) != 0) {
         rt.errTop = ef.prev;
         return JS_NULL;
     }
-    const JSVal out = make_http_response(&rt, res);
+    const bool data = part == FetchPart::Data || part == FetchPart::End;
+    const JSVal out = data ? make_array_buffer(&rt, reinterpret_cast<const uint8_t*>(res.body.data()), res.body.size()) : make_http_response(&rt, res);
     rt.errTop = ef.prev;
     return out;
 }
@@ -27978,7 +28196,7 @@ void deliver_resources(JSRuntime& rt, DomBridge& br) {
     br.resources.clear();
 }
 
-// Hands finished requests to their scripts; waits up to wait_ms for the first one. False: the host gives up waiting.
+// Hands what has arrived to the scripts; waits up to wait_ms for the first one. False: the host gives up waiting.
 bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = nullptr) {
     if (br.fetch_waiters.empty()) return true;
     if (!br.http_transport || !br.http_transport->poll) return false;
@@ -27991,17 +28209,22 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
         if (br.detached) return false;
         auto it = br.fetch_waiters.find(c.handle);
         if (it == br.fetch_waiters.end()) continue; // cancelled by an earlier callback
-        const FetchWaiter w = std::move(it->second);
-        br.fetch_waiters.erase(it);
-        note_fetch_result(&br, w.fail_key, c.ok);
-        JSVal v[4] = { w.done, JS_NULL, w.als, rt.alsContext };
-        GcFrame gf{rt.gcTop, v, 4};
+        if (c.part != FetchPart::Data) note_fetch_result(&br, it->second.fail_key, c.ok);
+        JSVal v[5] = { it->second.done, JS_NULL, fromNum(static_cast<double>(c.part)), it->second.als, rt.alsContext };
+        if (c.part == FetchPart::Whole || c.part == FetchPart::End) {
+            br.fetch_waiters.erase(it);
+        } else {
+            it->second.has_head = true;
+            it->second.last_ms = vmNowMs();
+            if (it->second.want == FetchWant::Next) it->second.want = FetchWant::None;
+        }
+        GcFrame gf{rt.gcTop, v, 5};
         rt.gcTop = &gf;
-        if (c.ok) v[1] = make_http_response_safe(rt, c.response);
+        if (c.ok) v[1] = make_http_response_safe(rt, c.response, c.part);
         ScopedExecDeadline guard(rt, 60000.0);
-        rt.alsContext = v[2];
-        call_timer_safe(rt, v[0], &v[1], 1);
         rt.alsContext = v[3];
+        call_timer_safe(rt, v[0], &v[1], 2);
+        rt.alsContext = v[4];
         if (!br.detached && (!rt.microtasks.empty() || !rt.nextTicks.empty())) drain_microtasks_safe(rt);
         rt.gcTop = gf.prev;
     }
@@ -28011,7 +28234,13 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
 // How long virtual time may stand still for the requests on the wire; 0 = nothing to wait for
 double fetch_wait_ms(const DomBridge& br, double now) {
     double wait = 0.0;
-    for (const auto& kv : br.fetch_waiters) wait = std::max(wait, kv.second.start_ms + kFetchWaitMs - now);
+    for (const auto& kv : br.fetch_waiters) {
+        const FetchWaiter& w = kv.second;
+        double until = w.start_ms + kFetchWaitMs;
+        if (w.has_head && w.want == FetchWant::None) continue; // the script does not read it now
+        if (w.has_head && w.want != FetchWant::Rest) until = std::min(until, w.last_ms + kStreamWaitMs);
+        wait = std::max(wait, until - now);
+    }
     return std::min(wait, br.engine->fetch_patience_ms);
 }
 

@@ -10,6 +10,7 @@
 #include "html/dom.h"
 #include "html/form_values.h"
 #include "html/parser.h"
+#include "net/fetch_part.h"
 #include "net/resource_log.h"
 
 #include <cmath>
@@ -50,6 +51,8 @@ struct JsHttpRequest {
     uint32_t document = 0;        // of the one that asks itself, maybe a blank one of it: its policies hold
     uint32_t meta_policies = UINT32_MAX; // Node::meta_policies of a <script>
     bool keepalive = false;       // the server gets it even if the page goes away
+    bool in_parts = false;        // the answer comes as it arrives, see FetchPart
+    bool event_stream = false;    // of an EventSource
     const JsWorkerClient* worker = nullptr; // during the call
 };
 
@@ -66,7 +69,8 @@ struct JsHttpResponse {
 struct JsHttpCompletion {
     uint64_t handle = 0;
     bool ok = false; // false = network error
-    JsHttpResponse response;
+    JsHttpResponse response; // the body holds the data of this part
+    FetchPart part = FetchPart::Whole;
 };
 
 // Requests that do not block the page. All functions are called on the engine thread. One transport serves any number
@@ -75,7 +79,8 @@ struct JsHttpTransport {
     std::function<uint64_t(uint64_t runtime, const JsHttpRequest& req)> start; // returns a handle, 0 = refused
     // No completion follows; let_finish: the server still gets the request
     std::function<void(uint64_t handle, bool let_finish)> cancel;
-    // Appends what has finished for this runtime, waits up to wait_ms for the first one.
+    std::function<void(uint64_t handle, FetchWant what)> want; // may be empty, then all answers come whole
+    // Appends what has arrived for this runtime, waits up to wait_ms for the first one.
     // False: stop waiting, the host has other plans.
     std::function<bool(uint64_t runtime, std::vector<JsHttpCompletion>& out, int wait_ms)> poll;
 };

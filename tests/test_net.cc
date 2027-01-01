@@ -4172,6 +4172,201 @@ void test_play_before_data() {
     }
 }
 
+// Answers reach the scripts of pages and Workers as they arrive; the values are those of
+// Chromium, but for state 2 of XMLHttpRequest and the reason of abort(), which are those of the standards
+constexpr const char* kStreamSteps = R"STREAM(
+const go = (k, n = 1) => fetch('/go?' + k).then((r) => r.text()).then(() => n > 1 ? go(k, n - 1) : 0); // the server sends the next part
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms)), said = async (r) => (await r).text();
+const name = (p) => p.then((v) => 'no error ' + v, (e) => e.name), str = (u) => new TextDecoder().decode(u);
+async function steps(log, w) {
+  const part = {
+    async reader() {
+      const r = await fetch('/drip?' + w + 'a'), rd = r.body.getReader(), out = [r.status, r.bodyUsed];
+      for (let i = 0; i < 3; i++) { const p = rd.read(); go(w + 'a'); const s = await p; out.push(s.done ? 'done' : str(s.value)); }
+      await rd.closed;
+      return out + ' ' + r.bodyUsed;
+    },
+    async text() {
+      const r = await fetch('/drip?' + w + 'b'), p = r.text(); go(w + 'b', 3);
+      return await p + ' ' + r.bodyUsed + ' ' + r.body.locked + ' ' + await name(r.text());
+    },
+    async clone() {
+      const r = await fetch('/drip?' + w + 'c'), c = r.clone(); go(w + 'c', 3);
+      return (await Promise.all([r.text(), c.blob().then((b) => b.size)])).join();
+    },
+    async iterate() {
+      const r = await fetch('/drip?' + w + 'i'); go(w + 'i', 3); let all = '';
+      const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
+      for (let s; !(s = await rd.read()).done;) all += s.value;
+      return all;
+    },
+    async abort() {
+      const ac = new AbortController(), r = await fetch('/drip?' + w + 'd', { signal: ac.signal }), rd = r.body.getReader();
+      go(w + 'd'); const one = str((await rd.read()).value), p = name(rd.read()), closed = name(rd.closed);
+      ac.abort();
+      return one + ' ' + await p + ' ' + await closed + ' ' + await said(fetch('/gone?' + w + 'd'));
+    },
+    async unread() {
+      const ac = new AbortController(), r = await fetch('/drip?' + w + 'e', { signal: ac.signal });
+      ac.abort('why');
+      return await r.text().catch((e) => e) + ' ' + await said(fetch('/gone?' + w + 'e'));
+    },
+    async cancel() {
+      const r = await fetch('/drip?' + w + 'f'), rd = r.body.getReader(); go(w + 'f'); await rd.read();
+      return await rd.cancel() + ' ' + (await rd.read()).done + ' ' + await said(fetch('/gone?' + w + 'f'));
+    },
+    async short() {
+      const r = await fetch('/short?' + w);
+      return r.status + ' ' + await name(r.text());
+    },
+    async late() { // all of it was there before anybody read
+      const r = await fetch('/drip?' + w + 'g'); await go(w + 'g', 3); await sleep(50);
+      const rd = r.body.getReader(); let all = '';
+      for (let s; !(s = await rd.read()).done;) all += str(s.value);
+      return all;
+    },
+    async tail() { // the last bytes and the end at once, while a read waits
+      const rd = (await fetch('/tail?' + w + 'h')).body.getReader(), p = rd.read(); go(w + 'h');
+      return str((await p).value) + ' ' + (await rd.read()).done;
+    },
+    async broken() {
+      const rd = (await fetch('/short?' + w + 'r')).body.getReader(), first = str((await rd.read()).value);
+      return first + ' ' + await name(rd.read()) + ' ' + await name(rd.closed);
+    },
+    async empty() { const r = await fetch('/empty'); return r.status + ' ' + (r.body === null) + ' [' + await r.text() + ']'; },
+    async flood() {
+      const r = await fetch('/flood?' + w); await sleep(400);
+      const sent = await said(fetch('/sent?' + w)), rd = r.body.getReader(), first = (await rd.read()).value;
+      await rd.cancel();
+      return (sent > 0 && sent < 40e6) + ' ' + (first.length > 0 && first instanceof Uint8Array);
+    },
+    xhr(path = '/drip?' + w + 'x', type = '', stop = '') {
+      return new Promise((done) => {
+        const x = new XMLHttpRequest(), out = [], k = path.split('?')[1]; x.open('GET', path); x.responseType = type;
+        let state = 0;
+        x.onreadystatechange = () => { if (state !== x.readyState) out.push((state = x.readyState) + ':' + (type ? x.response && x.response.byteLength : x.responseText)); };
+        x.onprogress = (e) => { out.push('p' + e.loaded + '/' + e.total + e.lengthComputable); if (stop) x.abort(); else go(k); };
+        for (const t of ['load', 'error', 'abort']) x['on' + t] = (e) => out.push(t + e.loaded);
+        x.onloadend = () => done(out.join(' ')); x.send(); go(k);
+      });
+    },
+    split() { return part.xhr('/split?' + w + 's'); },
+    latin() { return part.xhr('/latin?' + w + 'l'); },
+    bytes() { return part.xhr('/drip?' + w + 'y', 'arraybuffer'); },
+    stopped() { return part.xhr('/drip?' + w + 'z', '', 'stop'); },
+    cut() { return part.xhr('/short?' + w + 'q'); },
+    events() {
+      return new Promise((done) => {
+        const k = w + 'v', es = new EventSource('/events?' + k), out = [es.readyState];
+        const take = (e) => { out.push(e.type + '=' + e.data + '/' + e.lastEventId + (e.origin === location.origin)); if (e.data === 'end') { es.close(); out.push(es.readyState); done(out.join(' ')); } else go(k); };
+        es.onopen = () => out.push('open' + es.readyState); es.onmessage = take; es.addEventListener('ping', take);
+        es.onerror = () => out.push('error' + es.readyState);
+      });
+    },
+    wrong() {
+      return new Promise((done) => { const es = new EventSource('/empty'), out = []; es.onopen = () => out.push('open'); es.onerror = () => { out.push('error' + es.readyState); setTimeout(() => done(out.join(' ')), 50); }; });
+    }
+  };
+  for (const k in part) log(w + k + ': ' + await part[k]());
+}
+)STREAM";
+
+void test_streamed_answers() {
+    struct State { int go = 0; bool gone = false; size_t sent = 0; };
+    std::mutex mu;
+    std::map<std::string, State> states;
+    const auto key = [](const std::string& req) { return req.substr(req.find('?') + 1, req.find(" HTTP/") - req.find('?') - 1); };
+    TestServer srv([&](const std::string& req) {
+        if (has(req, "GET /steps.js ")) return http_ok(kStreamSteps, "Content-Type: text/javascript\r\n");
+        if (has(req, "GET /work.js ")) return http_ok("importScripts('/steps.js'); steps(postMessage, 'w-').then(() => postMessage('finished'), (e) => postMessage(String(e)));", "Content-Type: text/javascript\r\n");
+        if (has(req, "GET /empty ")) return http_ok("");
+        if (has(req, "GET /page ")) return html("<script src=/steps.js></script><script>const held = fetch('/drip?held'); addEventListener('load', () => console.log('loaded'));"
+                                                "steps((t) => console.log(t), '').catch((e) => console.log(String(e))).then(() => { const w = new Worker('/work.js'); w.onerror = (e) => console.log('bad ' + e.message); w.onmessage = (e) => console.log(e.data); });</script>");
+        const std::lock_guard held(mu);
+        if (has(req, "GET /go?")) ++states[key(req)].go;
+        return http_ok(has(req, "GET /sent?") ? std::to_string(states[key(req)].sent) : std::string());
+    }, [&](const std::string& req, const TestServer::Send& send) {
+        const std::string k = key(req);
+        const auto wait = [&](int n) { // until the page has asked for part n
+            for (;; std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
+                if (!send("")) return false;
+                const std::lock_guard held(mu);
+                if (states[k].go >= n) return true;
+            }
+        };
+        const std::string chunked = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\nContent-Type: ";
+        if (has(req, "GET /drip?")) {
+            const bool all = send(chunked + "text/plain\r\n\r\n") && wait(1) && send("3\r\none\r\n") && wait(2) && send("3\r\ntwo\r\n") && wait(3) && send("0\r\n\r\n");
+            const std::lock_guard held(mu);
+            states[k].gone = !all;
+        } else if (has(req, "GET /tail?")) {
+            send(chunked + "text/plain\r\n\r\n") && wait(1) && send("3\r\nend\r\n0\r\n\r\n");
+        } else if (has(req, "GET /split?")) {
+            send("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\n") && wait(1) && send("a\xe2\x82") && wait(2) && send("\xac!");
+        } else if (has(req, "GET /latin?")) {
+            send("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Length: 2\r\n\r\n") && wait(1) && send("\xe4") && wait(2) && send("\xf6");
+        } else if (has(req, "GET /short?")) {
+            send("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 100\r\n\r\npartial");
+        } else if (has(req, "GET /flood?")) {
+            for (bool on = send("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"); on; on = send(std::string(65536, 'x'))) {
+                const std::lock_guard held(mu);
+                states[k].sent += 65536;
+            }
+        } else if (has(req, "GET /events?")) {
+            const size_t at = req.find("Last-Event-ID: ");
+            const std::string head = chunked + "text/event-stream\r\nConnection: close\r\n\r\n", last = at == std::string::npos ? "" : req.substr(at + 15, req.find("\r\n", at) - at - 15);
+            const auto chunk = [&](const std::string& s) { std::ostringstream n; n << std::hex << s.size(); return send(n.str() + "\r\n" + s + "\r\n"); };
+            if (last.empty()) send(head) && chunk("retry: 50\n\n: nothing\nid: 7\xc3\xa4\ndata: a\ndata: b\n") && chunk("\n") && wait(1) && chunk("event: ping\r\ndata: c\r\n\r") && wait(2) && chunk("\ndata: lost") && send("0\r\n\r\n");
+            else send(head) && chunk("data: " + last + "\n\ndata: end\n\n") && wait(100);
+        } else if (has(req, "GET /gone?")) {
+            bool gone = false;
+            for (int i = 0; i < 5000 && !gone; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const std::lock_guard held(mu);
+                gone = states[k].gone;
+            }
+            send(http_ok(gone ? "gone" : "still there"));
+        } else return false;
+        return true;
+    });
+    for (const bool headless : {false, true}) {
+        {
+            const std::lock_guard held(mu);
+            states.clear();
+        }
+        Browser b(800, 600, headless);
+        if (!b.js_engine().available()) return;
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(b.navigate(srv.url("/page")));
+        if (!headless) CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(5)); // one answer stays open all the time
+        const std::string got = console_until(b, "\nfinished\n");
+        for (const std::string w : {"", "w-"})
+            for (const char* line : {"reader: 200,false,one,two,done true",
+                                     "text: onetwo true true TypeError",
+                                     "clone: onetwo,6",
+                                     "iterate: onetwo",
+                                     "abort: one AbortError AbortError gone",
+                                     "unread: why gone",
+                                     "cancel: undefined true gone",
+                                     "short: 200 TypeError",
+                                     "late: onetwo",
+                                     "tail: end true",
+                                     "broken: partial TypeError TypeError",
+                                     "empty: 200 false []",
+                                     "flood: true true",
+                                     "xhr: 2: 3:one p3/0false p6/0false 4:onetwo load6",
+                                     "split: 2: 3:a p3/5true p5/5true 4:a\xe2\x82\xac! load5",
+                                     "latin: 2: 3:\xc3\xa4 p1/2true p2/2true 4:\xc3\xa4\xc3\xb6 load2",
+                                     "bytes: 2:null 3:null p3/0false p6/0false 4:6 load6",
+                                     "stopped: 2: 3:one p3/0false 4: abort0",
+                                     "cut: 2: 3:partial p7/100true 4: error0",
+                                     "events: 0 open1 message=a\nb/7\xc3\xa4" "true ping=c/7\xc3\xa4" "true error0 open1 message=7\xc3\xa4/7\xc3\xa4" "true message=end/7\xc3\xa4" "true 2",
+                                     "wrong: error2"})
+                CHECK(line_in(got, w + line));
+        CHECK(line_in(got, "loaded"));
+    }
+}
+
 // preload=none: nothing is asked for until a script wants it; the values are those of Chromium
 void test_preload_none() {
     std::string wav("RIFF\x24\x1f\0\0WAVEfmt \x10\0\0\0\1\0\1\0\x40\x1f\0\0\x40\x1f\0\0\1\0\x08\0data\0\x1f\0\0", 44);
@@ -5096,6 +5291,7 @@ void run_net_tests() {
     test_media_errors();
     test_play_before_data();
     test_preload_none();
+    test_streamed_answers();
     test_script_removed_at_once();
     test_loading_elements_stay();
     test_inserted_media();
