@@ -132,6 +132,23 @@ void test_floats() {
     CHECK(best_ms(8000, lay) < best_ms(1000, lay) * 24 + 20); // quadratic: 64
 }
 
+// The index of named elements lives until one of them comes or goes
+void test_window_names() {
+    Page p("<div id=box><b id=foo>x</b></div><form id=f><input name=q></form><p id=t>text</p>");
+    CHECK(p.expect("const t = document.getElementById('t'), box = document.getElementById('box'), o = [foo.textContent, f.q.name]; t.textContent = 'a'; o.push(foo.localName); box.textContent = 'y'; o.push(typeof foo, window.foo, 'foo' in window);"
+                   "box.innerHTML = '<i id=foo></i><i id=foo></i>'; o.push(foo.length); foo[0].remove(); o.push(foo.localName); f.innerHTML = '<input name=r>'; o.push(f.q, f.r.name); foo.id = 'bar'; o.push(typeof foo, bar.localName); o.join()",
+                   "x,q,b,undefined,,false,2,i,,r,undefined,i"));
+    std::map<int, std::unique_ptr<Page>> pages;
+    const auto ask = [&](int n) {
+        auto& page = pages[n];
+        if (!page) page = std::make_unique<Page>("<p id=t>x</p>");
+        if (page->eval("document.getElementById('big') ? 1 : 0") == "0")
+            page->eval("const d = document.createElement('div'); d.id = 'big'; d.innerHTML = '<i></i>'.repeat(" + std::to_string(n) + "); document.body.append(d)");
+        page->eval("{ const t = document.getElementById('t'); let n = 0; for (let i = 0; i < 400; i++) { t.textContent = 'y' + i; if (window.nothing) n++; } }");
+    };
+    CHECK(best_ms(32000, ask) < best_ms(2000, ask) * 4 + 5); // once for the whole page in each round: 16
+}
+
 void test_dense_grid() {
     Page p("<style>p { margin: 0 } #g { display: grid; grid-template-columns: repeat(3, 10px); grid-auto-rows: 10px; grid-auto-flow: dense } .w { grid-column: span 2 } .e { grid-column: 3 }</style>"
            "<div id=g><p class=w></p><p class=w></p><p></p><p></p><p class=e></p><p class=w></p><p></p><p></p></div>");
@@ -301,6 +318,7 @@ void run_growth_tests() {
     test_observed_once();
     test_mutation_observers();
     test_floats();
+    test_window_names();
     test_dense_grid();
     test_first_match();
     test_shared_sheet_text();

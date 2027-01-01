@@ -26252,8 +26252,13 @@ static void forget_node(DomBridge& b, const Node* n, uint32_t id) {
             if (fp == n) { b.doc->focused_node = nullptr; break; }
         }
     }
-    b.window_names.clear();
-    b.form_names.clear();
+    // What left the page has raised _names_gen, so only a node that is destroyed in its place can still be in a list
+    if (n->connected && !(n->id_attr().empty() && n->attr("name").empty())) {
+        b.window_names.clear();
+        b.form_names.clear();
+    }
+    b.window_names.erase(id);
+    b.form_names.erase(id);
     observe_mutations(b, id, 0, 0);
     b.mse.detach_node(n);
 }
