@@ -4358,6 +4358,164 @@ void test_frame_media_queries() {
 
 } // namespace
 
+// Negative margins, percentages, floats and generated content in the width that the content gives
+void test_widths_by_content() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:10px/20px monospace}p{margin:0;height:10px}i{height:5px}.r{position:relative;width:400px;height:30px}.q::before{content:"abcd";padding:3px}.u::after{content:"";display:inline-block;width:70px}.v::before{content:"x";display:block;width:60px}</style>
+<div class=r><div class=t title="abs block" style="position:absolute;right:0"><p style="width:44px;padding-right:24px;margin-right:-24px"></p></div></div>
+<div class=r><div class=t title="abs auto" style="position:absolute;right:0"><p style="margin:0 -10px">text</p></div></div>
+<div class=r><div class=t title="abs inline" style="position:absolute;right:0"><span style="margin-right:-10px">abcdef</span></div></div>
+<div class=r><div class=t title="abs pct" style="position:absolute;right:0"><p style="width:50%;margin-right:-10px">abcdefgh</p></div></div>
+<div class=r><div class=t title="min block" style="width:min-content"><p style="width:44px;padding-right:24px;margin-right:-24px"></p></div></div>
+<div class=r><div class=t title="min auto" style="width:min-content"><p style="margin:0 -10px">text</p></div></div>
+<div class=r><div class=t title="min ib" style="width:min-content"><i style="display:inline-block;width:50px;margin-right:-20px"></i></div></div>
+<div class=r><div class=t title="min 2ib" style="width:min-content"><i style="display:inline-block;width:50px;margin-right:-20px"></i><i style="display:inline-block;width:50px"></i></div></div>
+<div class=r><div class=t title="min floats" style="width:min-content"><i style="float:left;width:50px;margin-right:-20px"></i><i style="float:left;width:50px;margin-left:-5px"></i></div></div>
+<div class=r><div class=t title="min deep" style="width:min-content"><div><p style="width:44px;margin-left:-24px"></p></div></div></div>
+<div class=r><div class=t title="min inline" style="width:min-content"><span style="margin-right:-10px">abcdef</span></div></div>
+<div class=r><div class=t title="min inline2" style="width:min-content"><span style="margin:0 -10px">abcdef</span>gh</div></div>
+<div class=r><div class=t title="min neg" style="width:min-content"><p style="width:10px;margin-left:-24px"></p></div></div>
+<div class=r><div class=t title="min pct" style="width:min-content"><p style="width:50%;margin-right:-10px">abcdefgh</p></div></div>
+<div class=r><div class=t title="min content" style="width:min-content"><p style="display:flow-root;margin:0 -7px"><i style="display:inline-block;width:30px"></i></p></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem block"><p style="width:44px;padding-right:24px;margin-right:-24px"></p></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem flexkid"><p style="display:flex;width:44px;padding-right:24px;margin-right:-24px"><i></i></p></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem auto"><p style="margin:0 -10px">text</p></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem ib"><i style="display:inline-block;width:50px;margin-right:-20px"></i></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem 2ib"><i style="display:inline-block;width:50px;margin-right:-20px"></i><i style="display:inline-block;width:50px"></i></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem float"><i style="float:left;width:50px;margin-right:-20px"></i></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem floats"><i style="float:left;width:50px;margin-right:-20px"></i><i style="float:left;width:50px;margin-left:-5px"></i></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem table"><table style="margin-right:-20px;width:80px"></table></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem deep"><div><p style="width:44px;margin-left:-24px"></p></div></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem inline"><span style="margin-right:-10px">abcdef</span></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem inline2"><span style="margin:0 -10px">abcdef</span>gh</div></div>
+<div class=r style="display:flex"><div class=t title="flexitem img"><svg width=50 height=5 style="margin-left:-20px"></svg></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem neg"><p style="width:10px;margin-left:-24px"></p></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem bigger"><p style="width:10px;margin-left:-24px">x</p><p style="width:8px"></p></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem pct"><p style="width:50%;margin-right:-10px">abcdefgh</p></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem content"><p style="display:flow-root;margin:0 -7px"><i style="display:inline-block;width:30px"></i></p></div></div>
+<div class=r style="display:flex"><div class=t title="flexitem oof"><p style="display:grid;grid-template-columns:40px;margin-right:-10px"><i></i></p></div></div>
+<div class=r style="display:flex"><div class=t title="flex block" style="display:flex"><p style="width:44px;padding-right:24px;margin-right:-24px"></p></div></div><div class=r><div class=t title="flexc block" style="display:inline-flex;flex-direction:column"><p style="width:44px;padding-right:24px;margin-right:-24px"></p></div></div>
+<div class=r style="display:flex"><div class=t title="flex auto" style="display:flex"><p style="margin:0 -10px">text</p></div></div><div class=r><div class=t title="flexc auto" style="display:inline-flex;flex-direction:column"><p style="margin:0 -10px">text</p></div></div>
+<div class=r style="display:flex"><div class=t title="flex float" style="display:flex"><i style="float:left;width:50px;margin-right:-20px"></i></div></div><div class=r><div class=t title="flexc float" style="display:inline-flex;flex-direction:column"><i style="float:left;width:50px;margin-right:-20px"></i></div></div>
+<div class=r style="display:flex"><div class=t title="flex bigger" style="display:flex"><p style="width:10px;margin-left:-24px">x</p><p style="width:8px"></p></div></div><div class=r><div class=t title="flexc bigger" style="display:inline-flex;flex-direction:column"><p style="width:10px;margin-left:-24px">x</p><p style="width:8px"></p></div></div>
+<div class=r style="display:flex"><div class=t title="flex pct" style="display:flex"><p style="width:50%;margin-right:-10px">abcdefgh</p></div></div><div class=r><div class=t title="flexc pct" style="display:inline-flex;flex-direction:column"><p style="width:50%;margin-right:-10px">abcdefgh</p></div></div>
+<div class=r style="display:grid;justify-items:start"><div class=t title="grid block" style="display:grid"><p style="width:44px;padding-right:24px;margin-right:-24px"></p></div></div>
+<div class=r style="display:grid;justify-items:start"><div class=t title="grid auto" style="display:grid"><p style="margin:0 -10px">text</p></div></div>
+<div class=r style="display:grid;justify-items:start"><div class=t title="grid float" style="display:grid"><i style="float:left;width:50px;margin-right:-20px"></i></div></div>
+<div class=r style="display:grid;justify-items:start"><div class=t title="grid bigger" style="display:grid"><p style="width:10px;margin-left:-24px">x</p><p style="width:8px"></p></div></div>
+<div class=r style="display:grid;justify-items:start"><div class=t title="grid pct" style="display:grid"><p style="width:50%;margin-right:-10px">abcdefgh</p></div></div>
+<div class=r><div class=t title="abs mpct" style="position:absolute;right:0"><p style="margin-left:20%">abcdef</p></div></div>
+<div class=r><div class=t title="abs ppct" style="position:absolute;right:0"><p style="padding:0 10%">abcdef</p></div></div>
+<div class=r><div class=t title="abs allneg" style="position:absolute;right:0"><p style="margin:0 -200px">abc def</p></div></div>
+<div class=r><div class=t title="min mpct" style="width:min-content"><p style="margin-left:20%">abcdef</p></div></div>
+<div class=r><div class=t title="min ppct" style="width:min-content"><p style="padding:0 10%">abcdef</p></div></div>
+<div class=r><div class=t title="min allneg" style="width:min-content"><p style="margin:0 -200px">abc def</p></div></div>
+<div class=r style="width:100px;"><div class=t title="abs before" style="position:absolute;right:0"><span class=q>ab</span></div></div>
+<div class=r style="width:100px;"><div class=t title="abs ownpct" style="position:absolute;right:0"><p style="padding:0 10%">abc</p></div></div>
+<div class=r style="width:100px;"><div class=t title="abs after" style="position:absolute;right:0"><span class=u>ab cd</span></div></div>
+<div class=r style="width:100px;"><div class=t title="abs blockbefore" style="position:absolute;right:0"><p class=v>ab</p></div></div>
+<div class=r style="width:100px;"><div class=t title="abs padinl" style="position:absolute;right:0"><a style="padding:0 5px">ab</a>, <a style="padding:0 5px">cdefgh</a></div></div>
+<div class=r style="width:100px;"><div class=t title="abs pctinput" style="position:absolute;right:0"><input style="width:100%;padding:0 5%"></div></div>
+<div class=r style="width:100px;"><div class=t title="abs fl" style="position:absolute;right:0">a<i style="float:right;width:30px"></i>bc</div></div>
+<div class=r style="width:100px;"><div class=t title="min before" style="width:min-content"><span class=q>ab</span></div></div>
+<div class=r style="width:100px;"><div class=t title="min ownpct" style="width:min-content"><p style="padding:0 10%">abc</p></div></div>
+<div class=r style="width:100px;"><div class=t title="min after" style="width:min-content"><span class=u>ab cd</span></div></div>
+<div class=r style="width:100px;"><div class=t title="min blockbefore" style="width:min-content"><p class=v>ab</p></div></div>
+<div class=r style="width:100px;"><div class=t title="min padinl" style="width:min-content"><a style="padding:0 5px">ab</a>, <a style="padding:0 5px">cdefgh</a></div></div>
+<div class=r style="width:100px;"><div class=t title="min pctw" style="width:min-content"><p style="width:50%;padding:0 5%">abc def</p></div></div>
+<div class=r style="width:100px;"><div class=t title="min pctinput" style="width:min-content"><input style="width:100%;padding:0 5%"></div></div>
+<div class=r style="width:100px;"><div class=t title="min fl" style="width:min-content">a<i style="float:right;width:30px"></i>bc</div></div>
+<div class=r style="width:100px;display:flex"><div class=t title="flexitem before" style=""><span class=q>ab</span></div><b style=flex:none;width:90px></b></div>
+<div class=r style="width:100px;display:flex"><div class=t title="flexitem ownpct" style=""><p style="padding:0 10%">abc</p></div><b style=flex:none;width:90px></b></div>
+<div class=r style="width:100px;display:flex"><div class=t title="flexitem after" style=""><span class=u>ab cd</span></div><b style=flex:none;width:90px></b></div>
+<div class=r style="width:100px;display:flex"><div class=t title="flexitem blockbefore" style=""><p class=v>ab</p></div><b style=flex:none;width:90px></b></div>
+<div class=r style="width:100px;display:flex"><div class=t title="flexitem padinl" style=""><a style="padding:0 5px">ab</a>, <a style="padding:0 5px">cdefgh</a></div><b style=flex:none;width:90px></b></div>
+<div class=r style="width:100px;display:flex"><div class=t title="flexitem pctw" style=""><p style="width:50%;padding:0 5%">abc def</p></div><b style=flex:none;width:90px></b></div>
+<div class=r style="width:100px;display:flex"><div class=t title="flexitem pctinput" style=""><input style="width:100%;padding:0 5%"></div><b style=flex:none;width:90px></b></div>
+<div class=r style="width:100px;display:flex"><div class=t title="flexitem fl" style="">a<i style="float:right;width:30px"></i>bc</div><b style=flex:none;width:90px></b></div>)_", Url::parse("https://widths.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.t')].map(e=>{const f=x=>{const r=x.getBoundingClientRect();return [Math.round(r.x*10)/10,Math.round(r.width*10)/10]};return e.title+' '+f(e)+' '+[...e.children].map(f).join(' ')}).join('\n'))_", &r, &e);
+    const char* const want = R"_(abs block 356,44 356,68
+abs auto 395.9,4.1 385.9,24.1
+abs inline 373.9,26.1 373.9,36.1
+abs pct 361.8,38.2 361.8,19.1
+min block 0,44 0,68
+min auto 0,4.1 -10,24.1
+min ib 0,30 0,50
+min 2ib 0,50 0,50 0,50
+min floats 0,45 0,50 -5,50
+min deep 0,20 0,20
+min inline 0,26.1 0,36.1
+min inline2 0,28.2 -10,36.1
+min neg 0,0 -24,10
+min pct 0,38.2 0,19.1
+min content 0,16 -7,30
+flexitem block 0,44 0,68
+flexitem flexkid 0,44 0,68
+flexitem auto 0,4.1 -10,24.1
+flexitem ib 0,30 0,50
+flexitem 2ib 0,80 0,50 30,50
+flexitem float 0,30 0,50
+flexitem floats 0,75 0,50 25,50
+flexitem table 0,60 0,80
+flexitem deep 0,20 0,20
+flexitem inline 0,26.1 0,36.1
+flexitem inline2 0,28.2 -10,36.1
+flexitem img 0,30 -20,50
+flexitem neg 0,0 -24,10
+flexitem bigger 0,8 -24,10 0,8
+flexitem pct 0,38.2 0,19.1
+flexitem content 0,16 -7,30
+flexitem oof 0,30 0,40
+flex block 0,44 0,68
+flexc block 0,44 0,68
+flex auto 0,4.1 -10,24.1
+flexc auto 0,4.1 -10,24.1
+flex float 0,30 0,50
+flexc float 0,30 0,50
+flex bigger 0,0 -24,10 -14,8
+flexc bigger 0,8 -24,10 0,8
+flex pct 0,38.2 0,19.1
+flexc pct 0,38.2 0,19.1
+grid block 0,44 0,68
+grid auto 0,4.1 -10,24.1
+grid float 0,30 0,50
+grid bigger 0,8 -24,10 0,8
+grid pct 0,38.2 0,19.1
+abs mpct 363.9,36.1 371.1,28.9
+abs ppct 363.9,36.1 363.9,36.1
+abs allneg 400,0 200,400
+min mpct 0,36.1 7.2,28.9
+min ppct 0,36.1 0,36.1
+min allneg 0,0 -200,400
+abs before 57.9,42.1 57.9,42.1
+abs ownpct 81.9,18.1 81.9,18.1
+abs after 0,100 0,70
+abs blockbefore 40,60 40,60
+abs padinl 19.8,80.2 19.8,22 53.9,46.1
+abs pctinput 0,100 0,114
+abs fl 51.9,48.1 70,30
+min before 0,42.1 0,42.1
+min ownpct 0,18.1 0,18.1
+min after 0,70 0,70
+min blockbefore 0,60 0,60
+min padinl 0,46.1 0,22 0,46.1
+min pctw 0,18.1 0,10.8
+min pctinput 0,4 0,8.4
+min fl 0,30 0,30
+flexitem before 0,42.1 0,42.1
+flexitem ownpct 0,18.1 0,18.1
+flexitem after 0,70 0,70
+flexitem blockbefore 0,60 0,60
+flexitem padinl 0,46.1 0,22 0,46.1
+flexitem pctw 0,18.1 0,10.8
+flexitem pctinput 0,10 0,15
+flexitem fl 0,30 0,30)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 void run_css_tests() {
     test_math_functions();
     test_all_keyword();
@@ -4472,6 +4630,7 @@ void run_css_tests() {
     test_alignment_values();
     test_scrollable_overflow();
     test_blocks_in_inline_elements();
+    test_widths_by_content();
     test_display_and_white_space_parts();
     test_used_insets();
     test_extent_of_other_fonts();
