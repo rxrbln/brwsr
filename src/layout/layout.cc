@@ -3347,11 +3347,12 @@ struct LayoutCtx {
                         sum_hypo += h + ci.mar_t + ci.mar_b;
                     }
                     const float vpb = box.pad_t + box.pad_b + st.border_top + st.border_bottom;
-                    float clamped_h = -1.0f;
+                    float clamped_h = ratio_height(box, st);
+                    if (clamped_h <= sum_hypo + 0.5f) clamped_h = -1.0f;
                     if (has_definite_h(st.max_height, container_containing_h)) {
                         float mh = len(st.max_height, std::max(0.0f, container_containing_h), st.font_size);
                         if (st.box_sizing == BoxSizing::BorderBox) mh = std::max(0.0f, mh - vpb);
-                        if (sum_hypo > mh + 0.5f) clamped_h = mh;
+                        if (std::max(sum_hypo, clamped_h) > mh + 0.5f) clamped_h = mh;
                     }
                     if (has_definite_h(st.min_height, container_containing_h)) {
                         float minh = len(st.min_height, std::max(0.0f, container_containing_h), st.font_size);
@@ -3681,13 +3682,14 @@ struct LayoutCtx {
             float& h = sizes[0].h;
             if (known_h) h = content_h;
             else {
+                h = std::max(h, ratio_height(box, st));
                 if (has_definite_h(st.max_height, container_containing_h)) h = std::min(h, std::max(0.0f, len(st.max_height, ch, st.font_size) - vpb));
                 if (has_definite_h(st.min_height, container_containing_h)) h = std::max(h, len(st.min_height, ch, st.font_size) - vpb);
             }
             lines_h = h;
         } else {
             for (const LineSize& l : sizes) lines_h += l.h;
-            float inner_h = known_h ? content_h : lines_h, first = 0.0f, between = 0.0f;
+            float inner_h = known_h ? content_h : std::max(lines_h, ratio_height(box, st)), first = 0.0f, between = 0.0f;
             if (!known_h && has_definite_h(st.max_height, container_containing_h)) inner_h = std::min(inner_h, std::max(0.0f, len(st.max_height, ch, st.font_size) - vpb));
             if (!known_h && has_definite_h(st.min_height, container_containing_h)) inner_h = std::max(inner_h, len(st.min_height, ch, st.font_size) - vpb);
             const float space = inner_h - lines_h;
@@ -5312,6 +5314,12 @@ struct LayoutCtx {
         }
         return y - from;
     }
+    // The height of the content box by aspect-ratio and the width of the box, < 0 without one
+    float ratio_height(const LayoutBox& box, const ComputedStyle& st) const {
+        if (st.aspect_ratio <= 0.0f || box.content_box.w <= 0.0f) return -1.0f;
+        if (st.box_sizing != BoxSizing::BorderBox) return box.content_box.w / st.aspect_ratio;
+        return std::max(0.0f, box.border_box.w / st.aspect_ratio - box.pad_t - box.pad_b - st.border_top - st.border_bottom);
+    }
     // The used height, when content_box.h is that of the content
     __attribute__((noinline)) void finish_height(LayoutBox& box, float containing_h, float forced_border_h, float least) const {
         const ComputedStyle& st = style_of(box.node);
@@ -5320,8 +5328,7 @@ struct LayoutCtx {
         const float pb = whole ? vert_pb : 0.0f;
         const bool definite = has_definite_h(st.height, containing_h);
         float h = box.flow_h = natural_h;
-        if (st.aspect_ratio > 0.0f && box.content_box.w > 0.0f && !definite)
-            h = std::max(h, (whole ? box.border_box.w : box.content_box.w) / st.aspect_ratio - pb);
+        if (!definite) h = std::max(h, ratio_height(box, st));
         if (forced_border_h >= 0.0f) {
             h = std::max(0.0f, forced_border_h - vert_pb);
         } else if (definite) {
@@ -5966,6 +5973,11 @@ struct LayoutCtx {
             child_ch = (st.box_sizing == BoxSizing::BorderBox) ? std::max(0.0f, dh - vert_pb) : dh;
             child_ch = within_min_max_h(st, child_ch, containing_h, st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f);
         }
+        // CSS Sizing 4, 5.1: the height by the ratio is definite, but the box still grows with its content
+        const bool by_ratio = child_ch < 0.0f && !is_replaced && (st.display == Display::Block || st.display == Display::ListItem || st.display == Display::InlineBlock);
+        if (by_ratio) child_ch = ratio_height(*box, st);
+        if (by_ratio && child_ch >= 0.0f) child_ch = within_min_max_h(st, child_ch, containing_h, st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f);
+        const bool ratio_h = by_ratio && child_ch >= 0.0f;
         // Quirks 3.5-3.7: percentages look past boxes of automatic height up to the window, which html and body fill
         const bool quirky_h = child_ch < 0.0f && st.height.is_auto() && containing_h >= 0.0f && node->owner_doc && node->owner_doc->quirks &&
                               !is_out_of_flow(st) && (st.display == Display::Block || st.display == Display::ListItem || st.display == Display::InlineBlock);
@@ -6497,7 +6509,7 @@ struct LayoutCtx {
             float cursor_x = is_rl ? (content_x + content_w) : content_x;
             float max_used_h = 0.0f;
             float total_used_w = 0.0f;
-            const float col_limit_h = (child_ch > 0.0f && !quirky_h) ? child_ch : 1e6f;
+            const float col_limit_h = (child_ch > 0.0f && !quirky_h && !ratio_h) ? child_ch : 1e6f;
 
             auto emit_vertical_text = [&](const Node* tnode, std::string_view txt, const ComputedStyle& tst) {
                 std::string clean = trim(collapse_whitespace(txt));

@@ -2737,6 +2737,21 @@ void test_flex_row_limit() {
     CHECK(h("b1") == 100.0f && h("b2") == 150.0f && h("b3") == 120.0f && h("c1") == 400.0f && h("d1") == 400.0f);
 }
 
+// CSS Sizing 4, 5.1: a height by aspect-ratio is definite for the percentages inside
+void test_ratio_height() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0; width: 200px } .p { height: 100% }</style>
+        <div style="aspect-ratio:44/32;width:22px" id=f><div id=g class=p></div></div>
+        <div style="aspect-ratio:2;width:100px;display:flex" id=h><div id=i><div id=j style="height:50%"></div></div></div>
+        <div style="aspect-ratio:2;min-height:150px" id=k><div id=l class=p></div></div><div style="aspect-ratio:2;max-height:50px" id=m><div id=n class=p></div></div>
+        <div style="aspect-ratio:4" id=o><div id=p class=p></div><div style="height:90px"></div></div>
+        <div style="aspect-ratio:2;display:flex;flex-direction:column" id=q><div id=r style="flex:1"></div></div>)", Url::parse("https://ratio.test/"));
+    b.update();
+    std::string got;
+    for (char id = 'f'; id <= 'r'; ++id) got += std::to_string(static_cast<int>(b.layout_root()->find_box(b.document()->get_element_by_id(std::string(1, id)))->border_box.h)) + " ";
+    CHECK(got == "16 16 50 50 25 150 150 50 50 140 50 100 100 ");
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -4839,6 +4854,7 @@ void run_css_tests() {
     test_containing_block();
     test_flex_column_minimum();
     test_flex_row_limit();
+    test_ratio_height();
     test_grid_item_percentages();
     test_open_functions();
     test_inline_priority();
