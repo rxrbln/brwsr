@@ -1776,6 +1776,27 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 return const_cast<Node*>(kv.second.layout->hit_test(x, y + kv.second.scroll_y, 0.0f, kv.second.scroll_y));
         return nullptr;
     });
+    _js.set_text_rects_query([this](Node* n, size_t from, size_t to, std::vector<Rect>& out) {
+        if (!n->connected) return false;
+        flush_layout();
+        const auto in = [&](const LayoutBox* layout, const StyleMap& styles, float sx, float sy) {
+            if (!layout) return false;
+            text_rects(*layout, *n, from, to, out);
+            Rect all;
+            layout->to_screen(n, all, &out);
+            scrolled_by(*layout, styles, n, sx, sy);
+            for (Rect& r : out) {
+                r.x -= sx;
+                r.y -= sy;
+            }
+            return true;
+        };
+        if (!n->owner_doc || n->owner_doc == _doc.get()) return in(_layout.get(), _styles, _scroll_x, _scroll_y);
+        flush_iframe_layout_if_dirty(n);
+        for (const auto& kv : _iframes)
+            if (kv.second.doc_keepalive.get() == n->owner_doc) return in(kv.second.layout.get(), kv.second.styles, 0.0f, kv.second.scroll_y);
+        return false;
+    });
     _js.set_layout_rect_query([this](Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines) -> bool {
         if (!n || !n->connected) return false; // no box, whatever the last layout says
         flush_layout();
@@ -7608,21 +7629,18 @@ bool Browser::select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) co
 // Text Run Mapping, Multi-Node Text Selection & Contenteditable Editing
 // ---------------------------------------------------------------------------
 
-void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const Node* scope) const {
+void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const Node* scope, const LayoutBox* from) const {
     out.clear();
-    if (!_layout || !_doc) return;
+    if (!from) from = _layout.get();
+    if (!from || !_doc) return;
     struct ParentCursor {
         size_t child_idx = 0;
         size_t byte_off = 0;
     };
     std::unordered_map<const Node*, ParentCursor> cursors;
 
-    auto measure_run = [&](const InlineRun& r, std::string_view sv) -> float {
-        return _fonts.measure_text(sv, r.font_family, r.font_size, r.font_weight, r.font_italic, r.font_families.get());
-    };
-
     std::vector<const LayoutBox*> stack;
-    stack.push_back(_layout.get());
+    stack.push_back(from);
     while (!stack.empty()) {
         const LayoutBox* box = stack.back();
         stack.pop_back();
@@ -7703,7 +7721,7 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
                             std::string_view matched_sv = std::string_view(run.text).substr(r0, r1 - r0);
                             float slice_w = (r0 == 0 && r1 == run.text.size())
                                                 ? std::max(1.0f, run.rect.w - run.pad_x * 2.0f)
-                                                : std::max(1.0f, measure_run(run, matched_sv));
+                                                : std::max(1.0f, measure_run(matched_sv, run, _fonts));
                             MappedTextRun mr;
                             mr.run = &run;
                             mr.box = box;
@@ -7739,6 +7757,28 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
         for (size_t i = box->children.size(); i-- > 0;) {
             stack.push_back(box->children[i].get());
         }
+    }
+}
+
+void Browser::text_rects(const LayoutBox& layout, const Node& text, size_t from, size_t to, std::vector<Rect>& out) const {
+    const LayoutBox* block = nullptr;
+    for (const Node* up = text.parent; up; up = up->parent ? up->parent : up->shadow_host)
+        if ((block = layout.find_box(up)) && !block->inline_fragment) break;
+    if (!block || block->inline_fragment) return;
+    std::vector<MappedTextRun> runs;
+    collect_mapped_text_runs(runs, text.parent, block);
+    for (const MappedTextRun& m : runs) {
+        if (m.text_node != &text || to < m.text_byte_start || from > m.text_byte_end) continue;
+        const size_t a = std::max(from, m.text_byte_start), b = std::min(to, m.text_byte_end);
+        if (a == b && from != to) continue;
+        const std::string_view slice = std::string_view(m.run->text).substr(m.run_byte_start, m.run_byte_end - m.run_byte_start);
+        const auto x_of = [&](size_t at) {
+            const size_t in_run = map_text_byte_to_run_byte(text.text, m.text_byte_start, m.text_byte_end, slice, at);
+            return in_run >= slice.size() ? m.rect.w : in_run ? measure_run(slice.substr(0, in_run), *m.run, _fonts) : 0.0f;
+        };
+        const float h = m.run->text_h > 0.0f ? m.run->text_h : m.rect.h, x = x_of(a);
+        out.push_back({m.rect.x + x, m.rect.y + (m.rect.h - h) * 0.5f, x_of(b) - x, h});
+        if (from == to) break;
     }
 }
 

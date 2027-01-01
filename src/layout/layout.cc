@@ -1719,10 +1719,7 @@ struct LayoutCtx {
         bool has_content() const { return std::any_of(items.begin(), items.end(), [](const LineItem& it) { return it.is_content(); }); }
     };
 
-    float measure_run(std::string_view text, const InlineRun& run) const {
-        float w = fonts.measure_text(text, run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get());
-        return run.letter_spacing != 0.0f ? w + run.letter_spacing * static_cast<float>(utf8_codepoint_count(text)) : w;
-    }
+    float measure_run(std::string_view text, const InlineRun& run) const { return brwsr::measure_run(text, run, fonts); }
 
     // Cuts a line that is too wide, or any line with `always`, and ends it with an ellipsis
     void ellipsize_line(BuiltLine& bl, bool always) const {
@@ -6808,6 +6805,11 @@ bool needs_inline_box(const ComputedStyle& st) {
     return !st.background.transparent() || st.bg || st.mask ||
            st.border_top > 0.0f || st.border_right > 0.0f || st.border_bottom > 0.0f || st.border_left > 0.0f ||
            (st.outline_width > 0.0f && st.outline_style != BorderStyle::None) || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !st.shadows.empty();
+}
+
+float measure_run(std::string_view text, const InlineRun& run, FontEngine& fonts) {
+    const float w = fonts.measure_text(text, run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get());
+    return run.letter_spacing != 0.0f ? w + run.letter_spacing * static_cast<float>(utf8_codepoint_count(text)) : w;
 }
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts) {

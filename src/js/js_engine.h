@@ -141,6 +141,8 @@ public:
     using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
     using HitQuery = std::function<Node*(Node* root, float x, float y)>; // what is drawn on top there, in the document of root
     using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines)>;
+    // The lines of a part of a text node, in bytes, as rectangles in the view
+    using TextRectsQuery = std::function<bool(Node* text, size_t from, size_t to, std::vector<Rect>& out)>;
     struct ScrollMetrics {
         float x = 0.0f, y = 0.0f;               // where it is scrolled to
         float width = 0.0f, height = 0.0f;      // with all that can be scrolled to
@@ -204,6 +206,7 @@ public:
     void set_audio_push_handler(AudioPushHandler fn);
     void set_layout_rect_query(LayoutRectQuery fn);
     void set_hit_query(HitQuery fn);
+    void set_text_rects_query(TextRectsQuery fn);
     void set_scroll_handlers(ScrollHandlers handlers);
     void set_computed_style_query(ComputedStyleQuery fn);
     void set_enumerate_devices_handler(EnumerateDevicesHandler fn);

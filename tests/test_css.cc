@@ -3420,6 +3420,37 @@ void test_placeholder_and_scrollbars() {
     CHECK(b.js_engine().eval("[...document.querySelectorAll('div')].map(d => getComputedStyle(d).scrollbarWidth).join() + CSS.supports('scrollbar-width: wide') + CSS.supports('selector(::-webkit-scrollbar)')", &r, &e) && r == "none,auto,auto,thin,autofalsetrue");
 }
 
+// CSSOM View 7: the rectangles of ranges are those of the reference engine
+void test_range_rects() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/30px monospace;width:240px}p{margin:0}.l{letter-spacing:5px}.u{text-transform:uppercase}</style>
+<p id=a>one   two
+ three four <b>five</b> six</p><p id=b class=l>abcdef</p><p id=c class=u>strasse x</p><p id=d>äöü €uro</p><p id=e style="display:none">gone</p><p id=f><i></i></p><div id=g><p>in</p><p>ner</p></div>)_", Url::parse("https://range.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_((()=>{const o=[],q=s=>document.querySelector(s),f=(name,a,i,b,j)=>{const r=document.createRange();r.setStart(a,i);r.setEnd(b,j);const s=x=>[x.x,x.y,x.width,x.height].map(Math.round).join(',');o.push(name+' '+[...r.getClientRects()].map(s).join(' ')+' | '+s(r.getBoundingClientRect()))};
+const a=q('#a'),t=a.firstChild;f('word1',t,0,t,3);f('word2',t,6,t,9);f('spaces',t,3,t,6);f('two-three',t,6,t,16);f('collapsed',t,7,t,7);f('all',a,0,a,a.childNodes.length);f('b',a,1,a,2);f('into b',t,11,a.querySelector('b').firstChild,2);
+const b=q('#b').firstChild;f('spaced',b,1,b,3);const c=q('#c').firstChild;f('upper',c,4,c,8);const d=q('#d').firstChild;f('euro',d,1,d,5);const e=q('#e').firstChild;f('hidden',e,0,e,2);f('empty',q('#f'),0,q('#f'),1);f('divs',q('#g'),0,q('#g'),2);f('across',q('#g').firstChild.firstChild,1,q('#g').lastChild.firstChild,1);f('el collapsed',a,0,a,0);return o.join('\n')})())_", &r, &e);
+    const char* const want = R"_(word1 0,3,36,24 | 0,3,36,24
+word2 48,3,36,24 | 48,3,36,24
+spaces 36,3,12,24 | 36,3,12,24
+two-three 48,3,108,24 | 48,3,108,24
+collapsed 60,3,0,24 | 60,3,0,24
+all 0,3,217,24 0,33,48,24 0,33,48,24 48,33,48,24 | 0,3,217,54
+b 0,33,48,24 0,33,48,24 | 0,33,48,24
+into b 96,3,120,24 0,33,24,24 | 0,3,217,54
+spaced 17,63,34,24 | 17,63,34,24
+upper 48,93,48,24 | 48,93,48,24
+euro 12,123,48,24 | 12,123,48,24
+hidden  | 0,0,0,0
+empty 0,150,0,0 | 0,150,0,0
+divs 0,150,240,30 0,153,24,24 0,180,240,30 0,183,36,24 | 0,150,240,60
+across 12,153,12,24 0,183,12,24 | 0,153,24,54
+el collapsed  | 0,0,0,0)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 // CSS Text 4 6.2: the lines of the reference engine
 void test_balanced_lines() {
     Browser b(1280, 744, true);
@@ -4008,6 +4039,7 @@ void run_css_tests() {
     test_hidden_computed_styles();
     test_placeholder_and_scrollbars();
     test_first_letter();
+    test_range_rects();
     test_balanced_lines();
     test_extent_of_other_fonts();
     test_generated_layout();

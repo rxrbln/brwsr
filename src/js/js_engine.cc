@@ -285,6 +285,7 @@ struct DomBridge {
     JsEngine::AudioPushHandler* audio_push_handler = nullptr;
     JsEngine::LayoutRectQuery*  layout_rect_query = nullptr;
     JsEngine::HitQuery*         hit_query = nullptr;
+    JsEngine::TextRectsQuery*   text_rects_query = nullptr;
     JsEngine::ComputedStyleQuery* computed_style_query = nullptr;
     JsEngine::EnumerateDevicesHandler* enumerate_devices_handler = nullptr;
     JsEngine::CaptureOpenHandler*      capture_open_handler = nullptr;
@@ -7971,51 +7972,32 @@ constexpr const char* kWebApiPrelude = R"JS(
       _H.__brwsr_scripts_run(frag);
       return frag;
     }
+    // CSSOM View 7: the elements that are all inside, and the lines of the text
     getClientRects() {
-      const rects = [];
-      const seen = new Set();
-      const addNodeRect = (n) => {
-        const el = (n && n.nodeType === 1) ? n : (n && n.parentNode && n.parentNode.nodeType === 1 ? n.parentNode : null);
-        if (el && !seen.has(el) && typeof el.getBoundingClientRect === 'function') {
-          seen.add(el);
-          rects.push(el.getBoundingClientRect());
+      const out = new G.DOMRectList(), sc = this.startContainer, ec = this.endContainer;
+      if (!sc || !ec) return out;
+      const behind = (n) => { while (n && !n.nextSibling) n = n.parentNode; return n ? n.nextSibling : null; };
+      const has = (n) => n.nodeType === 1 || n.nodeType === 9 || n.nodeType === 11;
+      const first = has(sc) ? sc.childNodes[this.startOffset] || behind(sc.lastChild || sc) : sc;
+      const stop = has(ec) ? ec.childNodes[this.endOffset] || behind(ec) : behind(ec);
+      const inside = new Set();
+      for (let n = first; n && n !== stop; n = n.firstChild || behind(n)) {
+        if (n.nodeType === 1 && !n.contains(ec)) {
+          inside.add(n);
+          if (!inside.has(n.parentNode)) for (const r of n.getClientRects()) out.push(r);
+        } else if (n.nodeType === 3) {
+          const t = n.data, from = n === sc ? this.startOffset : 0;
+          const r = _H.__brwsr_text_rects(n, t.slice(0, from), t.slice(from, n === ec ? this.endOffset : t.length)) || [];
+          for (let i = 0; i < r.length; i += 4) out.push(new DOMRect(r[i], r[i + 1], r[i + 2], r[i + 3]));
         }
-      };
-      if (this.startContainer === this.endContainer) {
-        if (this.startContainer && this.startContainer.nodeType === 1 && !this.collapsed) {
-          const kids = this.startContainer.childNodes || [];
-          for (let i = this.startOffset; i < this.endOffset && i < kids.length; i++) addNodeRect(kids[i]);
-        }
-        if (rects.length === 0) addNodeRect(this.startContainer);
-      } else {
-        const ca = this.commonAncestorContainer;
-        let cur = this.startContainer;
-        let guard = 0;
-        while (cur && guard++ < 256) {
-          if (cur === this.startContainer || cur === this.endContainer ||
-              (cur.nodeType === 1 && this.intersectsNode(cur))) {
-            addNodeRect(cur);
-          }
-          if (cur === this.endContainer) break;
-          cur = _nextTreeNode(cur, ca);
-        }
-        if (rects.length === 0) addNodeRect(this.startContainer);
       }
-      return rects.length ? rects : [new DOMRect(0, 0, 0, 0)];
+      return out;
     }
     getBoundingClientRect() {
-      const rects = this.getClientRects();
-      if (!rects || rects.length === 0) return new DOMRect(0, 0, 0, 0);
-      if (rects.length === 1) return rects[0];
-      let l = Infinity, t = Infinity, r = -Infinity, b = -Infinity;
-      for (const rc of rects) {
-        if (rc.left < l) l = rc.left;
-        if (rc.top < t) t = rc.top;
-        if (rc.right > r) r = rc.right;
-        if (rc.bottom > b) b = rc.bottom;
-      }
-      if (!isFinite(l)) return new DOMRect(0, 0, 0, 0);
-      return new DOMRect(l, t, Math.max(0, r - l), Math.max(0, b - t));
+      const all = this.getClientRects(), rects = all.filter((r) => r.width || r.height);
+      if (!rects.length) return all[0] || new DOMRect(0, 0, 0, 0);
+      const l = Math.min(...rects.map((r) => r.left)), t = Math.min(...rects.map((r) => r.top));
+      return new DOMRect(l, t, Math.max(...rects.map((r) => r.right)) - l, Math.max(...rects.map((r) => r.bottom)) - t);
     }
     toString() {
       if (!this.startContainer || !this.endContainer || this.collapsed) return '';
@@ -23449,6 +23431,23 @@ void init_dom_bindings(DomBridge* b) {
         return arr_val;
     }, "__brwsr_elements_from_point"));
 
+    // (text node, its text before the part, the part) -> [x, y, width, height, ...]
+    set_hook(b, rt, "__brwsr_text_rects", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && argc > 2 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !n->is_text() || !br->text_rects_query || !*br->text_rects_query) return JS_NULL;
+        const size_t from = r->toString(a[1]).size(), to = from + r->toString(a[2]).size();
+        std::vector<Rect> rects;
+        if (!with_layout_grace(*r, *br, [&] { return (*br->text_rects_query)(n, from, to, rects); })) return JS_NULL;
+        JSArray* arr = r->newArray(static_cast<u32>(rects.size() * 4));
+        for (size_t i = 0; i < rects.size(); ++i) {
+            const float v[4] = {rects[i].x, rects[i].y, rects[i].w, rects[i].h};
+            for (size_t k = 0; k < 4; ++k) arr->data[i * 4 + k] = fromNum(v[k]);
+        }
+        arr->len = static_cast<u32>(rects.size() * 4);
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_text_rects"));
+
     set_hook(b, rt, "__brwsr_layout_rect", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->layout_rect_query || !(*br->layout_rect_query) || argc < 1) return JS_NULL;
@@ -25200,6 +25199,7 @@ struct JsEngine::Impl {
     JsEngine::AudioPushHandler audio_push_handler;
     JsEngine::LayoutRectQuery  layout_rect_query;
     JsEngine::HitQuery         hit_query;
+    JsEngine::TextRectsQuery   text_rects_query;
     JsEngine::ComputedStyleQuery computed_style_query;
     bool virtual_time = true;
     JsEngine::EnumerateDevicesHandler enumerate_devices_handler;
@@ -25717,6 +25717,9 @@ void JsEngine::set_media_op_handler(MediaOpHandler fn) {
     _impl->media_op_handler = std::move(fn);
 }
 
+void JsEngine::set_text_rects_query(TextRectsQuery fn) {
+    _impl->text_rects_query = std::move(fn);
+}
 void JsEngine::set_hit_query(HitQuery fn) {
     _impl->hit_query = std::move(fn);
 }
@@ -25899,6 +25902,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.audio_push_handler = &audio_push_handler;
     st->bridge.layout_rect_query = &layout_rect_query;
     st->bridge.hit_query = &hit_query;
+    st->bridge.text_rects_query = &text_rects_query;
     st->bridge.computed_style_query = &computed_style_query;
     st->bridge.virtual_time = virtual_time;
     st->bridge.enumerate_devices_handler = &enumerate_devices_handler;
@@ -28058,6 +28062,7 @@ void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}
 void JsEngine::set_audio_push_handler(AudioPushHandler) {}
 void JsEngine::set_layout_rect_query(LayoutRectQuery) {}
 void JsEngine::set_hit_query(HitQuery) {}
+void JsEngine::set_text_rects_query(TextRectsQuery) {}
 void JsEngine::set_computed_style_query(ComputedStyleQuery) {}
 void JsEngine::set_enumerate_devices_handler(EnumerateDevicesHandler) {}
 void JsEngine::set_capture_open_handler(CaptureOpenHandler) {}
