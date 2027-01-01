@@ -17,7 +17,7 @@ USE_OPENSSL  ?= 1
 USE_RIVR_JS  ?= 1
 
 CORE_SRC := \
-	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc krnl/lib/encoding/encoding.cc krnl/lib/gfx/blur.cc krnl/lib/gfx/matrix.cc krnl/lib/gfx/gl.cc \
+	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc krnl/lib/encoding/encoding.cc krnl/lib/gfx/blur.cc krnl/lib/gfx/pixel.cc krnl/lib/gfx/gl.cc \
 	src/core/url.cc \
 	src/net/tls.cc \
 	src/net/http2.cc \
@@ -137,6 +137,13 @@ $(BUILD)/host/src/media/jit_dsp.o: src/media/jit_dsp.cc $(RIVR_LIB)
 $(BUILD)/host/src/net/public_suffix.o: src/net/public_suffix_list.dat
 $(BUILD)/host/krnl/lib/encoding/encoding.o: krnl/lib/encoding/indexes.dat
 
+# Effects of single pixels have one source, GLSL: krnl's tool makes the C++ for rows of pixels from it
+PIXEL_GEN := $(BUILD)/gen/pixel_gen.h
+$(PIXEL_GEN): FORCE
+	@$(MAKE) -s -C krnl -f lib/gfx/tool/tool.mk O="$(abspath $(BUILD)/gen)" HOSTCXX="$(CXX)"
+$(BUILD)/host/krnl/lib/gfx/pixel.o $(BUILD)/host/krnl/lib/gfx/gl.o: $(PIXEL_GEN)
+$(BUILD)/host/krnl/lib/gfx/pixel.o $(BUILD)/host/krnl/lib/gfx/gl.o: HOST_CXXFLAGS += -I$(BUILD)/gen
+
 $(BUILD)/host/%.o: %.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(HOST_CXXFLAGS) -c -o $@ $<
@@ -198,6 +205,8 @@ endif
 
 $(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
 $(KRNL_DIR)/krnl/lib/encoding/encoding.o: krnl/lib/encoding/indexes.dat
+$(KRNL_DIR)/krnl/lib/gfx/pixel.o $(KRNL_DIR)/krnl/lib/gfx/gl.o: $(PIXEL_GEN)
+$(KRNL_DIR)/krnl/lib/gfx/pixel.o $(KRNL_DIR)/krnl/lib/gfx/gl.o: KRNL_APP_CXXFLAGS += -I$(BUILD)/gen
 
 $(KRNL_DIR)/%.o: %.cc
 	@mkdir -p $(dir $@)
@@ -214,7 +223,7 @@ krnl-link: $(KRNL_OBJ)
 KRNL_RIVR ?= rivr
 KRNL_RIVR_DIR := $(BUILD)/krnl-rivr$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
 KRNL_RIVR_FLAGS := --target x86-64-krnl -ffreestanding -std=c++20 -O2 -fno-exceptions -DBRWSR_HAS_GL -DBRWSR_KRNL \
-	-Isrc -isystem krnl/include/c++ -isystem krnl/include/libc -isystem krnl/include -isystem krnl/user -isystem krnl/lib -isystem rivr/lib
+	-Isrc -isystem krnl/include/c++ -isystem krnl/include/libc -isystem krnl/include -isystem krnl/user -isystem krnl/lib -isystem rivr/lib -I$(BUILD)/gen
 KRNL_RIVR_OBJ := $(KRNL_SRC:%.cc=$(KRNL_RIVR_DIR)/%.o)
 KRNL_GUEST_DIR ?= obj$(if $(filter 1,$(KRNL_JS)),-js)
 krnl_rivr_flags = $(KRNL_RIVR_FLAGS) $(if $(filter src/js/js_engine.cc,$(1)),$(KRNL_JS_FLAGS))
@@ -238,10 +247,11 @@ krnl-rivr krnl-rivr-link:
 	$(MAKE) -C krnl ARCH=$(ARCH) sdk
 	$(MAKE) ARCH=$(ARCH) KRNL_JS=$(KRNL_JS) $(if $(filter krnl-rivr,$@),krnl-rivr-build,krnl-rivr-guest-link)
 
+$(KRNL_RIVR_DIR)/krnl/lib/gfx/pixel.o $(KRNL_RIVR_DIR)/krnl/lib/gfx/gl.o: $(PIXEL_GEN)
 krnl-rivr-build: $(KRNL_RIVR_OBJ)
 	$(KRNL_LD) $(KRNL_LDFLAGS) -o $(KRNL_RIVR_DIR)/brwsr.elf $(KRNL_RIVR_OBJ) $(KRNL_LIBS)
 
-krnl-rivr-script:
+krnl-rivr-script: $(PIXEL_GEN)
 	@echo 'mkdir -p $(KRNL_GUEST_DIR) || exit 1'
 	@$(foreach src,$(KRNL_SRC),echo 'rivr $(call krnl_rivr_flags,$(src)) -isystem /lib/rivr/c -c $(src) -o $(call guest_obj,$(src)) || exit 1';)
 

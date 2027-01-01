@@ -77,9 +77,6 @@ void set_mat4_rgb(float m[16],
     m[2] = b0; m[6] = b1; m[10] = b2;
 }
 
-// Making and trying the programs takes about so long, more with OpenGL in software
-constexpr double kEffectsStartMs = 50.0;
-
 } // namespace
 
 // ============================================================================
@@ -1782,7 +1779,7 @@ struct GlGpuAccel::Impl {
 
     bool has_effects() {
         if (effects_asked || effects_off) return !effects_off;
-        if (!effects_forced && cpp_filter_ms < kEffectsStartMs) return false;
+        if (!effects_forced && cpp_filter_ms < gfx::kStartMs) return false;
         effects_asked = true;
         flush_batch();
         const OffscreenPass offscreen(*this);
