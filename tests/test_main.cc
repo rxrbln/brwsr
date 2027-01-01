@@ -2186,7 +2186,7 @@ void test_hit_test_live_stream_webrtc_and_benchmarks() {
             "<script>"
             "window.__hc=0; window.addEventListener('hashchange', ()=>{ window.__hc++; }); location.hash='#done';"
             "const bl=document.getElementById('blank');"
-            "bl.contentDocument.open(); bl.contentDocument.write('<html><body><script>var k=7;<\\/script><script>window.__w=k*6;<\\/script></body></html>');"
+            "bl.contentDocument.open(); bl.contentDocument.write('<html><body><script>var k=7;<\\/script><script>window.__w=k*6;<\\/script></body></html>'); bl.contentDocument.close();"
             "</script></body></html>",
             brwsr::Url::parse("https://example.com/iframe"));
         b.update();

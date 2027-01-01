@@ -496,6 +496,7 @@ public:
     bool available() const;
 
 private:
+    bool set_document_state(const Node* iframe, std::string_view name, std::string_view value);
     // scroll_y below 0: no change
     bool send_iframe_window(Node* iframe, std::string_view event_type, std::string_view old_url, std::string_view new_url, float scroll_y);
     struct Impl;

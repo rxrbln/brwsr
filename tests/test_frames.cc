@@ -1497,7 +1497,8 @@ void test_document_open() {
         p.eval("d.write('<p>c'); d.close(); 0");
         p.settle();
         CHECK(p.expect(p.eval("[d.body.textContent, d.readyState].join()"), "abc,complete"));
-        p.eval("d.writeln('<pre>e'); d.write('f'); d.close(); 0");
+        CHECK(p.expect(p.eval("var li = d.getElementsByTagName('p'), n0 = li.length; d.open(); var n1 = li.length; d.write('<p><p>'); [n0, n1, li.length, li === d.getElementsByTagName('p')].join()"), "3,0,2,true"));
+        p.eval("d.close(); d.writeln('<pre>e'); d.write('f'); d.close(); 0");
         p.settle();
         CHECK(p.expect(p.eval("JSON.stringify([d.body.textContent, d.readyState])"), "[\"e\\nf\",\"complete\"]"));
     }
@@ -1529,10 +1530,10 @@ void test_document_open() {
     {
         // A frame that its written script removes, and one that goes while it is open
         Framed p(log);
-        p.eval("d.open(); d.write('<p>1</p><script>parent.f.remove(); parent.log.push(1); document.write(2)</script><p>3</p>'); d.write('4'); d.close();"
+        p.eval("d.open(); d.write('<p>1</p><script>const l = parent.log; parent.f.remove(); l.push(1, parent); document.write(2)</script><p>3</p>'); d.write('4'); d.close();"
                "const g = document.createElement('iframe'); document.body.append(g); g.contentDocument.write('<p>'); g.remove(); log.push(f.contentDocument, document.readyState); 0");
         p.settle();
-        CHECK(p.expect(p.eval("log.join()"), "1,,complete"));
+        CHECK(p.expect(p.eval("log.join()"), "1,,,complete"));
     }
     {
         Framed p("");
@@ -1567,10 +1568,24 @@ void test_frame_script_address() {
         Framed p(head + frame("a", "javascript:parent.log.push(1);frameElement.remove();'<p>'"));
         p.settle();
         CHECK(p.expect(p.eval("[log, document.getElementById('a'), loads.a].join()"), "1,,"));
-        Framed q("<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n'\"><body><iframe id=a src=\"javascript:parent.document.title=1;'<p>1'\"></iframe>");
+        Framed q("");
+        q.browser.load_html("<iframe id=a src=\"javascript:parent.document.title=1;'<p>1'\"></iframe>", brwsr::Url::parse("http://127.0.0.1:1/page"), "script-src 'nonce-n'");
         q.settle();
         CHECK(q.expect(q.eval("document.title + a.contentDocument.body.textContent"), ""));
     }
+}
+
+// The window of a frame hears events of its nodes in both phases, and its first handler needs no script before it
+void test_frame_window_events() {
+    Framed p("<script>var log = [];</script>" +
+             Framed::box("x", "", "<body><p id=q><i>x</i></p><script>const log = parent.log, note = n => e => log.push(n + e.eventPhase + e.type + (e.target === window ? 'W' : e.target.localName));"
+                                  "for (const c of [true, false]) { addEventListener('x', note('w' + c), c); document.addEventListener('x', note('d' + c), c); q.addEventListener('x', note('q' + c), { capture: c }); }"
+                                  "const both = note('both'); addEventListener('y', both, true); addEventListener('y', both); removeEventListener('y', both);</script>") +
+             Framed::box("y", "", "<head><script src='blob:none' onerror=\"parent.log.push('first ' + (document === this.ownerDocument))\"></script></head>"));
+    CHECK(p.expect(p.eval("log.splice(0).join()"), "first true"));
+    CHECK(p.expect(p.in_frame("x", "q.dispatchEvent(new Event('x', { bubbles: true })); return log.splice(0).join()"), "wtrue1xp,dtrue1xp,qtrue2xp,qfalse2xp,dfalse3xp,wfalse3xp"));
+    CHECK(p.expect(p.in_frame("x", "q.dispatchEvent(new Event('x')); q.dispatchEvent(new Event('y')); dispatchEvent(new Event('y')); return log.splice(0).join()"), "wtrue1xp,dtrue1xp,qtrue2xp,qfalse2xp,both1yp,both0yW"));
+    CHECK(p.expect(p.in_frame("x", "addEventListener('z', e => e.stopPropagation(), true); q.addEventListener('z', note('no')); q.dispatchEvent(new Event('z', { bubbles: true })); return log.length"), "0"));
 }
 
 // What one script of a frame declares the next one sees, by the rules of the language, and the page does not
@@ -1578,8 +1593,8 @@ void test_frame_declarations() {
     const std::string scripts = "<body><script>var log = []; var a = 1, b = 2; let c = 3, d = 4; function f() { return a + b; } { function g() { return 7; } } for (var i = 0, n = 5; i < n; ++i); "
                                 "const { e, h: [k] } = { e: 8, h: [9] }; class K {} if (0) { var hoisted = 1, twice; }</script>"
                                 "<script>log.push(a, b, c, d, f(), g(), i, n, e, k, typeof K, typeof hoisted, 'hoisted' in window, 'twice' in self, window.b, window.c, this === window, Object.keys(window).includes('b'));"
-                                "b = 20; c = 30; window.a = 10; implicit = 1;</script><script>log.push(f(), c, window.implicit, delete window.b, delete window.implicit)</script>";
-    const char* const want = "1,2,3,4,3,7,5,5,8,9,function,undefined,true,true,2,,true,true,30,30,1,false,true";
+                                "b = 20; c = 30; window.a = 10; implicit = 1;</script><script>log.push(f(), c, window.implicit, delete window.implicit, [Infinity, NaN, undefined, 'NaN' in window]); Infinity = 1; log.push(1 / 0 === Infinity)</script>";
+    const char* const want = "1,2,3,4,3,7,5,5,8,9,function,undefined,true,true,2,,true,true,30,30,1,true,Infinity,NaN,,true,true";
     const char* const others = "['a', 'b', 'c', 'f', 'g', 'i', 'n', 'K', 'hoisted', 'implicit'].filter(x => x in window).join()";
     Framed p(Framed::box("x", "", scripts) + Framed::box("y", "sandbox=allow-scripts", scripts));
     CHECK(p.expect(p.in_frame("x", "return log.join()"), want));
@@ -1900,6 +1915,7 @@ void run_frame_tests() {
     test_kept_parts_of_frames();
     test_errors_of_frames();
     test_document_open();
+    test_frame_window_events();
     test_frame_declarations();
     test_frame_script_address();
     test_frame_jobs_end();

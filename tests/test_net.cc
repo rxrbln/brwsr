@@ -2754,7 +2754,7 @@ void test_import() {
                                   "say('direct', () => eval('import(\"./m.js\")')); say('arrow', () => (() => import('./m.js'))()); say('data', () => import('data:text/javascript,export default 5'));"
                                   "say('blob', () => import(URL.createObjectURL(new Blob(['export default 6'], { type: 'text/javascript' })))); say('bare', () => import('m.js')); say('node', () => import('node:fs'));"
                                   "say('file', () => import('file:///etc/hostname')); say('gone', () => import('./gone.js')); say('foreign', () => import('" + other + "/closed.js')); say('empty', async () => ({ default: Object.keys(await import('/empty.js')).length }));"
-                                  "said.push(new Promise(r => { globalThis.fromTimer = m => r(log('timer ' + m.default)); setTimeout('import(\"./m.js\").then(fromTimer)', 0); }));";
+                                  "said.push(new Promise(r => { const key = 't' + (globalThis.timers = (globalThis.timers || 0) + 1); globalThis[key] = m => r(log('timer ' + m.default)); setTimeout('import(\"./m.js\").then(' + key + ')', 0); }));";
         if (is("/dir/m.js")) return http_ok("export default 'dir';", js);
         if (is("/m.js")) return http_ok("export default 'root';", js);
         if (is("/base/m.js")) return http_ok("export default 'base';", js);
@@ -3321,7 +3321,7 @@ void test_closed_shadow_root() {
                     "const seen = []; for (let x = c; x; x = Object.getPrototypeOf(x)) for (const k of Reflect.ownKeys(x)) {"
                     "let v; try { v = c[k]; } catch (_) {} if (v === src || v instanceof ShadowRoot) seen.push(String(k)); }"
                     "console.log('closed ' + [c.shadowRoot, c.__brwsr_shadowRoot, seen.length]);"
-                    "console.log('open ' + [o.shadowRoot === sro, sro.host === o, src.host === c, o.attachShadow({ mode: 'open' }) === sro]);"
+                    "console.log('open ' + [o.shadowRoot === sro, sro.host === o, src.host === c, (() => { try { o.attachShadow({ mode: 'open' }); } catch (e) { return e.name; } })()]);"
                     "c.__brwsr_shadowRoot = sro; console.log('set ' + (c.shadowRoot === null)); delete c.__brwsr_shadowRoot;"
                     "let ends = 0; class H extends HTMLElement { constructor() { super(); } hi() { return 'class'; } } customElements.define('h-h', H);"
                     "class I extends HTMLElement { connectedCallback() { ++ends; } disconnectedCallback() { ++ends; } } customElements.define('i-i', I);"
@@ -3334,7 +3334,7 @@ void test_closed_shadow_root() {
     if (!b.js_engine().available()) return;
     CHECK(b.navigate(srv.url("/page")));
     const std::string got = console_until(b, "\nfinished\n");
-    for (const char* line : {"closed ,,0", "open true,true,true,true", "set true", "inner 2", "host class"}) CHECK(line_in(got, line));
+    for (const char* line : {"closed ,,0", "open true,true,true,NotSupportedError", "set true", "inner 2", "host class"}) CHECK(line_in(got, line));
 }
 
 // A script that is taken out again in the task that put it in loads and runs all the same

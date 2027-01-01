@@ -7657,10 +7657,7 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
 
     const int64_t script_deadline = item.need_fetch ? deadline : mono_ms() + kPerIframeScriptBudgetMs;
     run_frame_markup(id, script_deadline, allow_remote || !item.need_fetch);
-    if (Node* shown = shown_frame(id, doc.get())) {
-        _js.set_ready_state(shown, "interactive");
-        _js.dispatch_event(doc->root.get(), "readystatechange");
-    }
+    if (Node* shown = shown_frame(id, doc.get())) _js.set_ready_state(shown, "interactive");
     run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
     if (shown_frame(id, doc.get())) _js.dispatch_event(doc->root.get(), "DOMContentLoaded");
     run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
@@ -7674,10 +7671,7 @@ Node* Browser::shown_frame(uint32_t id, const Document* doc) const {
 }
 
 void Browser::finish_frame(const FrameHost& host) {
-    if (Node* n = shown_frame(host.frame, host.doc.get())) {
-        _js.set_ready_state(n, "complete");
-        _js.dispatch_event(host.doc->root.get(), "readystatechange");
-    }
+    if (Node* n = shown_frame(host.frame, host.doc.get())) _js.set_ready_state(n, "complete");
     if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_iframe_window_event(n, "load");
     if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_event(n, "load");
     // Drawn again with what the scripts did

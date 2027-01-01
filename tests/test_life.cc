@@ -1449,7 +1449,7 @@ void test_wheel_events() {
         p.eval("log = []");
         p.wheel(140, -1);
         CHECK(p.frame_top() == 96.0f && p.eval("log.length") == "0");
-        p.frame("top.log = []; document.getElementById('q').addEventListener('wheel', " + note + "); window.addEventListener('wheel', function(e) { top.log.push(e.target.id + e.pageY) })");
+        p.frame("var log = top.log = []; document.getElementById('q').addEventListener('wheel', " + note + "); window.addEventListener('wheel', function(e) { top.log.push(e.target.id + e.pageY) })");
         p.wheel(140, -1);
         CHECK(p.eval("log.join(' ')") == "wheel,true,q,q,0,96,0,0,20,80,176,false,false,true,true q176");
         CHECK(p.frame_top() == 192.0f);

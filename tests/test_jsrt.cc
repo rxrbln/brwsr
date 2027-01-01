@@ -693,9 +693,6 @@ void test_live_collections() {
     ul->append_child(p.doc->create_element("li"));
     p.js.tree_changed_by_host();
     CHECK(p.expect("[hn, ch.length + ':' + all.length, ch === u.children, ch.v1, ch.v2 === ch[0], tag[1] === u.lastChild].join()", "1:2,2:3,true,,true,true"));
-    // document.open() and write() of a frame
-    CHECK(p.expect("var fr = document.createElement('iframe'); document.body.append(fr); var fd = fr.contentDocument, fl = fd.getElementsByTagName('i'), n0 = fl.length;"
-                   "fd.write('<i></i><i></i>'); var n1 = fl.length; fd.open(); [n0, n1, fl.length, fl === fd.getElementsByTagName('i')].join()", "0,2,0,true"));
     // Random changes give the same lists as a new search
     CHECK(p.expect("let seed = 7, bad = 0; const rnd = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n, box = document.createElement('div'); document.body.append(box);"
                    "const L = [box.getElementsByTagName('i'), box.getElementsByClassName('k'), box.getElementsByTagName('*'), document.getElementsByTagName('i')];"

@@ -263,7 +263,7 @@ Url base_of_document(DomBridge* br, const Node* n) {
     const Node* own = doc && doc->root ? doc->base_element() : nullptr;
     Url base;
     const bool shown = doc == br->doc || (doc && doc->root && br->iframe_root_to_el.count(doc->root->id));
-    if (shown && br->document_base && *br->document_base) base = (*br->document_base)(*n, own != n);
+    if (shown && !br->worker && br->document_base && *br->document_base) base = (*br->document_base)(*n, own != n);
     if (base.valid) return base;
     base = address_of_document(br, n);
     if (own && own != n)
