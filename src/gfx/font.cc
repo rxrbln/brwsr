@@ -7,12 +7,16 @@
 #include "gfx/font_file.h"
 #include "gfx/image.h"
 #include "gfx/system_fonts.h"
+#include "gfx/text_run.h"
 #include "gfx/woff2.h"
 #include "abi/endian.h"
+#include "unicode/bidi.h"
+#include "unicode/shaping.h"
 #include "unicode/utf8.h"
 #include "common/decompress.h"
 #include "core/memory_profile.h"
 #include "core/str.h"
+#include "core/text.h"
 #include "core/thread_pool.h"
 
 #ifdef _WIN32
@@ -415,226 +419,28 @@ void parse_sfnt_kern(const uint8_t* data, size_t len, KernTable& out) {
     }
 }
 
-// Lightweight UAX #9 Unicode BiDi classification and visual reordering
-enum class BidiType : uint8_t { L = 0, R, AL, EN, AN, ES, CS, ET, WS, N };
-
-BidiType classify_bidi(uint32_t cp) {
-    if (cp > 0x10FFFFu) return BidiType::N; // emoji sequence
-    // Explicit directional marks
-    if (cp == 0x200Eu) return BidiType::L;  // LRM
-    if (cp == 0x200Fu) return BidiType::R;  // RLM
-    if (cp == 0x061Cu) return BidiType::AL; // ALM
-
-    // Digits & numeric separators
-    if (cp >= '0' && cp <= '9') return BidiType::EN;
-    if (cp >= 0x0660u && cp <= 0x0669u) return BidiType::AN; // Arabic-Indic digits
-    if (cp >= 0x06F0u && cp <= 0x06F9u) return BidiType::EN; // Extended Arabic-Indic digits
-    if (cp == '+' || cp == '-') return BidiType::ES;
-    if (cp == '.' || cp == ',' || cp == ':' || cp == 0x060Cu) return BidiType::CS;
-    if (cp == '%' || cp == '$' || cp == '#') return BidiType::ET;
-
-    // Whitespace
-    if (cp == ' ' || cp == '\t' || cp == 0x00A0u) return BidiType::WS;
-
-    // Hebrew (U+0590..05FF) & Hebrew Presentation Forms (U+FB1D..FB4F)
-    if ((cp >= 0x0590u && cp <= 0x05FFu) || (cp >= 0xFB1Du && cp <= 0xFB4Fu)) return BidiType::R;
-
-    // Arabic (U+0600..06FF), Syriac (U+0700..074F), Arabic Supplement (U+0750..077F),
-    // Thaana (U+0780..07BF), Arabic Extended-A/B (U+0860..08FF),
-    // Arabic Presentation Forms A/B (U+FB50..FDFF, U+FE70..FEFE)
-    if ((cp >= 0x0600u && cp <= 0x06FFu) ||
-        (cp >= 0x0700u && cp <= 0x07BFu) ||
-        (cp >= 0x0860u && cp <= 0x08FFu) ||
-        (cp >= 0xFB50u && cp <= 0xFDFFu) ||
-        (cp >= 0xFE70u && cp <= 0xFEFEu))
-        return BidiType::AL;
-
-    // NKo, Samaritan, Mandaic (U+07C0..085F) & RTL SMP scripts (Cypriot, Phoenician, etc.)
-    if ((cp >= 0x07C0u && cp <= 0x085Fu) || (cp >= 0x10800u && cp <= 0x10FFFu))
-        return BidiType::R;
-
-    // ASCII punctuation & common neutrals
-    if ((cp >= 0x21u && cp <= 0x2Fu) || (cp >= 0x3Au && cp <= 0x40u) ||
-        (cp >= 0x5Bu && cp <= 0x60u) || (cp >= 0x7Bu && cp <= 0x7Eu) ||
-        (cp >= 0x00A1u && cp <= 0x00BFu) || (cp >= 0x2000u && cp <= 0x206Fu))
-        return BidiType::N;
-
-    return BidiType::L;
-}
-
-uint32_t bidi_mirror(uint32_t cp) {
-    switch (cp) {
-    case '(': return ')';
-    case ')': return '(';
-    case '[': return ']';
-    case ']': return '[';
-    case '{': return '}';
-    case '}': return '{';
-    case '<': return '>';
-    case '>': return '<';
-    case 0x00ABu: return 0x00BBu; // « -> »
-    case 0x00BBu: return 0x00ABu; // » -> «
-    default: return cp;
-    }
-}
-
-struct BidiVisualItem {
+// A character of a run, or several that one picture stands for
+struct TextItem {
     uint32_t cp = 0;
-    uint8_t  level = 0;
+    uint32_t at = 0; // its first byte
+    bool     right = false;
 };
-
-void bidi_resolve_visual(const std::vector<uint32_t>& logical, TextDirection base_dir,
-                         std::vector<BidiVisualItem>& out) {
-    const size_t n = logical.size();
-    out.resize(n);
-    if (n == 0) return;
-
-    std::vector<BidiType> orig(n);
-    bool any_rtl = false;
-    uint8_t base_level = (base_dir == TextDirection::Rtl) ? 1u : 0u;
-    bool found_strong = (base_dir != TextDirection::Auto);
-
-    for (size_t i = 0; i < n; ++i) {
-        BidiType t = classify_bidi(logical[i]);
-        orig[i] = t;
-        if (t == BidiType::R || t == BidiType::AL) {
-            any_rtl = true;
-            if (!found_strong) { base_level = 1u; found_strong = true; }
-        } else if (t == BidiType::L) {
-            if (!found_strong) { base_level = 0u; found_strong = true; }
-        }
-    }
-
-    // Fast path: pure LTR text requires zero reordering
-    if (base_level == 0u && !any_rtl) {
-        for (size_t i = 0; i < n; ++i) out[i] = {logical[i], 0u};
-        return;
-    }
-
-    std::vector<BidiType> types = orig;
-    const BidiType sos = (base_level & 1u) ? BidiType::R : BidiType::L;
-
-    // W2: EN following AL becomes AN
-    BidiType last_strong = sos;
-    for (size_t i = 0; i < n; ++i) {
-        if (types[i] == BidiType::L || types[i] == BidiType::R || types[i] == BidiType::AL) {
-            last_strong = types[i];
-        } else if (types[i] == BidiType::EN && last_strong == BidiType::AL) {
-            types[i] = BidiType::AN;
-        }
-    }
-
-    // W3: AL -> R
-    for (size_t i = 0; i < n; ++i) {
-        if (types[i] == BidiType::AL) types[i] = BidiType::R;
-    }
-
-    // W4: Single ES between EN..EN -> EN; single CS between EN..EN -> EN or AN..AN -> AN
-    for (size_t i = 1; i + 1 < n; ++i) {
-        if (types[i] == BidiType::ES && types[i - 1] == BidiType::EN && types[i + 1] == BidiType::EN) {
-            types[i] = BidiType::EN;
-        } else if (types[i] == BidiType::CS) {
-            if (types[i - 1] == BidiType::EN && types[i + 1] == BidiType::EN) types[i] = BidiType::EN;
-            else if (types[i - 1] == BidiType::AN && types[i + 1] == BidiType::AN) types[i] = BidiType::AN;
-        }
-    }
-
-    // W5/W6: ET adjacent to EN becomes EN; remaining ES/CS/ET become N
-    for (size_t i = 0; i < n; ++i) {
-        if (types[i] == BidiType::ET) {
-            bool adj_en = (i > 0 && types[i - 1] == BidiType::EN) ||
-                          (i + 1 < n && types[i + 1] == BidiType::EN);
-            types[i] = adj_en ? BidiType::EN : BidiType::N;
-        } else if (types[i] == BidiType::ES || types[i] == BidiType::CS) {
-            types[i] = BidiType::N;
-        }
-    }
-
-    // W7: EN following strong L becomes L
-    last_strong = sos;
-    for (size_t i = 0; i < n; ++i) {
-        if (types[i] == BidiType::L || types[i] == BidiType::R) last_strong = types[i];
-        else if (types[i] == BidiType::EN && last_strong == BidiType::L) types[i] = BidiType::L;
-    }
-
-    // N1 / N2: Resolve neutrals and whitespace
-    auto strong_for_neutral = [](BidiType t) -> BidiType {
-        if (t == BidiType::L) return BidiType::L;
-        if (t == BidiType::R || t == BidiType::EN || t == BidiType::AN) return BidiType::R;
-        return BidiType::N;
-    };
-    for (size_t i = 0; i < n; ) {
-        if (types[i] != BidiType::N && types[i] != BidiType::WS) { ++i; continue; }
-        size_t j = i;
-        while (j < n && (types[j] == BidiType::N || types[j] == BidiType::WS)) ++j;
-        BidiType prev_s = (i > 0) ? strong_for_neutral(types[i - 1]) : sos;
-        BidiType next_s = (j < n) ? strong_for_neutral(types[j]) : sos;
-        BidiType resolved = (prev_s == next_s && prev_s != BidiType::N) ? prev_s : sos;
-        for (size_t k = i; k < j; ++k) types[k] = resolved;
-        i = j;
-    }
-
-    // I1 / I2: Implicit embedding levels
-    uint8_t max_level = base_level;
-    for (size_t i = 0; i < n; ++i) {
-        uint8_t lvl = base_level;
-        if (base_level == 0u) {
-            if (types[i] == BidiType::R) lvl = 1u;
-            else if (types[i] == BidiType::EN || types[i] == BidiType::AN) lvl = 2u;
-        } else {
-            if (types[i] == BidiType::L || types[i] == BidiType::EN || types[i] == BidiType::AN) lvl = 2u;
-        }
-        if (lvl > max_level) max_level = lvl;
-        uint32_t cp = (lvl & 1u) ? bidi_mirror(logical[i]) : logical[i];
-        out[i] = {cp, lvl};
-    }
-
-    // L1: Reset trailing whitespace to paragraph base level
-    for (size_t i = n; i > 0; --i) {
-        if (orig[i - 1] == BidiType::WS) out[i - 1].level = base_level;
-        else break;
-    }
-
-    // L2: Reverse contiguous runs at each level from max_level down to 1
-    for (uint8_t lvl = max_level; lvl >= 1u; --lvl) {
-        size_t i = 0;
-        while (i < n) {
-            while (i < n && out[i].level < lvl) ++i;
-            size_t start = i;
-            while (i < n && out[i].level >= lvl) ++i;
-            if (i > start + 1u) {
-                std::reverse(out.begin() + static_cast<ptrdiff_t>(start),
-                             out.begin() + static_cast<ptrdiff_t>(i));
-            }
-        }
-    }
-}
 
 } // namespace
 
-bool is_rtl_codepoint(uint32_t cp) {
-    BidiType t = classify_bidi(cp);
-    return t == BidiType::R || t == BidiType::AL;
-}
-
-std::vector<uint32_t> bidi_reorder_visual(const std::vector<uint32_t>& logical, TextDirection base_dir) {
-    std::vector<BidiVisualItem> items;
-    bidi_resolve_visual(logical, base_dir, items);
-    std::vector<uint32_t> result;
-    result.reserve(items.size());
-    for (const auto& it : items) result.push_back(it.cp);
-    return result;
-}
-
-std::string bidi_reorder_utf8(std::string_view utf8_text, TextDirection base_dir) {
-    std::vector<uint32_t> logical;
-    utf8::decode_shown(utf8_text.data(), utf8_text.size(), [&](uint32_t cp) { logical.push_back(cp); });
-    std::vector<BidiVisualItem> items;
-    bidi_resolve_visual(logical, base_dir, items);
-    std::string out;
-    out.reserve(utf8_text.size());
-    for (const auto& it : items) append_utf8(out, it.cp);
-    return out;
+TextFlow text_flow(std::string_view paragraph, size_t from, size_t to, bool right) {
+    TextFlow flow;
+    flow.direction = right ? TextDirection::Rtl : TextDirection::Ltr;
+    if (std::none_of(paragraph.begin() + static_cast<ptrdiff_t>(from), paragraph.begin() + static_cast<ptrdiff_t>(to),
+                     [](char c) { return static_cast<uint8_t>(c) >= 0xD8u; })) return flow; // joined letters begin with U+0600
+    bool first = true;
+    utf8::joined_forms(paragraph.data(), paragraph.size(), from, to, [&](size_t, uint32_t c, utf8::JoinedForm form) {
+        if (utf8::joining(c) == utf8::Join::T) return;
+        if (first) flow.joins_before = form == utf8::JoinedForm::Final || form == utf8::JoinedForm::Medial;
+        flow.joins_after = form == utf8::JoinedForm::Initial || form == utf8::JoinedForm::Medial;
+        first = false;
+    });
+    return flow;
 }
 
 // A font in one style, immutable
@@ -996,6 +802,7 @@ struct FontEngine::Impl {
     static constexpr uint32_t kFirstSequence = 0x110000u;
     std::vector<Sequence> sequences;
     std::map<Sequence, uint32_t> sequence_number;
+    RunShaper shaper;
 
     uint32_t number_of(Sequence seq) {
         if (const auto it = sequence_number.find(seq); it != sequence_number.end()) return it->second;
@@ -1240,45 +1047,55 @@ struct FontEngine::Impl {
         return out = face->font ? face.get() : nullptr;
     }
 
-    // Replaces emoji sequences by one number each, above the characters.
-    void join_emoji_locked(std::vector<uint32_t>& text) {
-        size_t w = 0;
-        for (size_t i = 0; i < text.size();) {
-            const size_t end = emoji_sequence_end(text, i);
-            const size_t len = end - i;
-            const bool as_text = len > 1 && text[end - 1] == 0xFE0Eu;
-            WebFace* face = len > 1 && !as_text ? fallback_locked(text[i], 400, false, true) : nullptr;
+    // The characters of text[from, to), with one number above them for each emoji sequence.
+    void read_locked(std::string_view text, size_t from, size_t to, bool right, std::vector<TextItem>& out) {
+        std::vector<uint32_t> cps, places;
+        for (const char *p = text.data() + from, *const end = text.data() + to; p < end;) {
+            places.push_back(static_cast<uint32_t>(p - text.data()));
+            const char* const start = p;
+            utf8::take_wtf(p, end);
+            const char* two = p; // halves that met are one character
+            if (two < end) utf8::take_wtf(two, end);
+            size_t n = 0;
+            utf8::decode_shown(start, static_cast<size_t>(two - start), [&](uint32_t cp) {
+                if (!n++) cps.push_back(cp);
+            });
+            if (n == 1) p = two;
+        }
+        out.clear();
+        for (size_t i = 0; i < cps.size();) {
+            const size_t end = emoji_sequence_end(cps, i), len = end - i;
+            const bool as_text = len > 1 && cps[end - 1] == 0xFE0Eu;
+            WebFace* face = len > 1 && !as_text ? fallback_locked(cps[i], 400, false, true) : nullptr;
             uint32_t gid = 0;
             if (face) {
                 const FontFile& font = *face->font->file;
                 std::vector<uint32_t> gids;
-                for (size_t k = i; k < end; ++k) if (text[k] != 0xFE0Fu) gids.push_back(font.glyph_index(text[k]));
+                for (size_t k = i; k < end; ++k) if (cps[k] != 0xFE0Fu) gids.push_back(font.glyph_index(cps[k]));
                 gid = gids.size() == 1 ? gids[0] : font.ligature(std::move(gids));
             }
             if (!gid && !as_text) { // each on its own
-                for (; i < end; ++i) text[w++] = text[i];
+                for (; i < end; ++i) out.push_back({cps[i], places[i], right});
                 continue;
             }
-            text[w++] = number_of({{text.begin() + static_cast<ptrdiff_t>(i), text.begin() + static_cast<ptrdiff_t>(end)}, gid});
+            out.push_back({number_of({{cps.begin() + static_cast<ptrdiff_t>(i), cps.begin() + static_cast<ptrdiff_t>(end)}, gid}), places[i], right});
             i = end;
         }
-        text.resize(w);
     }
 
     static bool kerns(const FontFamilyList* families) { return !families || families->kerning; }
     static bool joins(const FontFamilyList* families) { return families && families->ligatures; }
 
     // Replaces the ligatures of web and named fonts by one number each.
-    void join_ligatures_locked(std::vector<BidiVisualItem>& items, FontFamily fam, float size_px, int weight, bool italic, const FontFamilyList* families) {
+    void join_ligatures_locked(std::vector<TextItem>& items, FontFamily fam, float size_px, int weight, bool italic, const FontFamilyList* families) {
         const int px = to_px(size_px);
         std::vector<uint32_t> gids, lengths;
         size_t w = 0;
         for (size_t i = 0; i < items.size();) {
-            const uint8_t level = items[i].level;
             const FontFile* font = nullptr;
             size_t end = i;
             gids.clear();
-            for (; end < items.size() && items[end].level == level && !(level & 1u) && items[end].cp < kFirstSequence && !default_ignorable(items[end].cp); ++end) {
+            for (; end < items.size() && !items[end].right && items[end].cp < kFirstSequence && !default_ignorable(items[end].cp); ++end) {
                 const Resolved r = resolve_locked(items[end].cp, fam, families, weight, italic, px, false);
                 const FontFile* f = r.face && r.gid ? (*r.face)->file.get() : nullptr;
                 if (!f || !f->has_ligatures() || (font && f != font)) break;
@@ -1292,7 +1109,7 @@ struct FontEngine::Impl {
             lengths.assign(gids.size(), 1);
             font->join(gids, lengths);
             for (size_t k = 0; k < gids.size(); ++k) {
-                BidiVisualItem item = items[i];
+                TextItem item = items[i];
                 if (lengths[k] > 1) {
                     Sequence seq{{}, gids[k], font->identity()};
                     for (size_t c = i; c < i + lengths[k]; ++c) seq.characters.push_back(items[c].cp);
@@ -1723,67 +1540,154 @@ struct FontEngine::Impl {
         return pair_kerning(l, char_locked(table, right_cp, fam, size_px, weight, italic, families), to_px(size_px));
     }
 
-    std::vector<ShapedGlyph> layout_text_locked(std::string_view utf8_text, FontFamily fam,
-                                                float size_px, int weight, bool italic,
-                                                TextDirection base_dir,
-                                                const FontFamilyList* families) {
-        const size_t n = utf8_text.size();
-        if (n == 0) return {};
-
-        // Fast path: pure ASCII LTR text (zero BiDi, zero UTF-8 decoding, O(1) table lookup)
-        if (base_dir != TextDirection::Rtl) {
+    std::vector<ShapedGlyph> shape_locked(std::string_view text, FontFamily fam, float size_px, int weight, bool italic,
+                                          const FontFamilyList* families, TextFlow flow) {
+        const TextDirection way = flow.direction;
+        std::vector<ShapedGlyph> out;
+        if (flow.fast()) {
             auto& tbl = get_ascii_table_locked(fam, size_px, weight, italic, families);
-            want_ascii_locked(tbl, utf8_text, fam, size_px, weight, italic, families);
-            std::vector<ShapedGlyph> out;
-            if (ascii_layout(tbl, utf8_text, out)) return out;
+            want_ascii_locked(tbl, text, fam, size_px, weight, italic, families);
+            if (ascii_layout(tbl, text, out)) return out;
         }
-
-        std::vector<uint32_t> logical = decode_locked(utf8_text);
-        std::vector<BidiVisualItem> visual;
-        bidi_resolve_visual(logical, base_dir, visual);
-        return place_locked(std::move(visual), fam, size_px, weight, italic, families);
-    }
-
-    std::vector<uint32_t> decode_locked(std::string_view text) {
-        std::vector<uint32_t> out;
-        out.reserve(text.size());
-        utf8::decode_shown(text.data(), text.size(), [&](uint32_t cp) { out.push_back(cp); });
-        join_emoji_locked(out);
+        float pen = 0.0f;
+        std::vector<TextItem> items;
+        const auto part = [&](size_t from, size_t to, bool right) {
+            read_locked(text, from, to, right, items);
+            if (needs_rules(items)) place_by_rules_locked(text, flow, from, to, items, fam, size_px, weight, italic, families, pen, out);
+            else place_locked(items, fam, size_px, weight, italic, families, pen, out);
+        };
+        if (way == TextDirection::Ltr || way == TextDirection::Rtl) part(0, text.size(), way == TextDirection::Rtl);
+        else if (way != TextDirection::FromRight && utf8::data::all_left(text.data(), text.size())) part(0, text.size(), false);
+        else utf8::Paragraph(text, way == TextDirection::Auto ? utf8::Direction::Auto : way == TextDirection::FromRight ? utf8::Direction::Right : utf8::Direction::Left)
+                 .line(0, text.size(), [&](const utf8::Paragraph::Run& r) { part(r.from, r.to, r.right()); });
         return out;
     }
 
-    std::vector<ShapedGlyph> place_locked(std::vector<BidiVisualItem> visual, FontFamily fam, float size_px, int weight, bool italic,
-                                          const FontFamilyList* families) {
-        if (joins(families)) join_ligatures_locked(visual, fam, size_px, weight, italic, families);
-        std::vector<ShapedGlyph> out;
-        out.reserve(visual.size());
+    // Joined letters, marks, and text from right to left
+    static bool needs_rules(const std::vector<TextItem>& items) {
+        return std::any_of(items.begin(), items.end(), [](const TextItem& t) {
+            return t.right || (t.cp >= 0x300u && t.cp < kFirstSequence && !default_ignorable(t.cp) && (utf8::is_mark(t.cp) || utf8::joining(t.cp) != utf8::Join::U));
+        });
+    }
+
+    // For text[from, to), which has one direction
+    void place_by_rules_locked(std::string_view text, TextFlow flow, size_t from, size_t to, const std::vector<TextItem>& items, FontFamily fam, float size_px,
+                               int weight, bool italic, const FontFamilyList* families, float& pen_x, std::vector<ShapedGlyph>& out) {
+        if (items.empty()) return;
+        const bool right = items[0].right;
+        std::vector<utf8::JoinedForm> forms(items.size());
+        if (std::any_of(items.begin(), items.end(), [](const TextItem& t) { return t.cp >= 0x600u && t.cp < kFirstSequence && utf8::joining(t.cp) != utf8::Join::U; })) {
+            constexpr std::string_view joiner = "\u200D"; // stands for the letter beyond the end
+            std::string around;
+            if (flow.joins_before) around += joiner;
+            const size_t before = around.size();
+            if (flow.joins_before || flow.joins_after) around += text;
+            if (flow.joins_after) around += joiner;
+            const std::string_view whole = around.empty() ? text : std::string_view(around);
+            size_t i = 0;
+            utf8::joined_forms(whole.data(), whole.size(), from + before, to + before, [&](size_t at, uint32_t, utf8::JoinedForm form) {
+                while (i < items.size() && items[i].at + before < at) ++i;
+                if (i < items.size() && items[i].at + before == at) forms[i] = form;
+            });
+        }
+
+        struct Laid {
+            ShapedGlyph glyph;
+            CharMetrics m;
+            bool mark = false;
+        };
+        std::vector<Laid> laid; // in the order of the text
+        CharTable& table = get_char_table_locked(fam, size_px, weight, italic, families);
+        const int px = to_px(size_px);
+        const auto metrics = [&](uint32_t cp) { return char_locked(table, cp, fam, size_px, weight, italic, families); };
+        FaceRef face;
+        std::vector<RunCharacter> run;
+        std::vector<uint32_t> places;
+        std::vector<RunGlyph> glyphs;
+        const auto flush = [&](utf8::Script script) {
+            if (!run.empty()) {
+                const FontFile& file = *face->file;
+                const float scale = file.scale(face->em(px));
+                shaper.shape(file, {script, right, !families || families->ligatures, kerns(families)}, run, glyphs);
+                for (const RunGlyph& g : glyphs) {
+                    const RunCharacter& c = run[g.from];
+                    uint32_t code = c.cp;
+                    CharMetrics m = metrics(code);
+                    if (m.face != face || m.gid != g.gid) {
+                        Sequence seq{{}, g.gid, file.identity()};
+                        if (m.face != face) seq.characters.push_back(run[0].cp); // which leads to the font
+                        seq.characters.push_back(c.cp);
+                        code = number_of(std::move(seq));
+                        m = metrics(code);
+                    }
+                    const bool mark = g.kind == 3;
+                    const float advance = mark ? 0.0f : m.advance + static_cast<float>(g.advance - glyph_units(file, g.gid)) * scale;
+                    laid.push_back({{code, 0.0f, advance, static_cast<float>(g.x) * scale, static_cast<float>(g.y) * scale, places[g.from], right}, std::move(m), mark});
+                }
+            }
+            run.clear();
+            places.clear();
+            face = nullptr;
+        };
+        size_t i = 0;
+        utf8::script_runs(text.data() + from, to - from, [&](size_t, size_t end, utf8::Script script) {
+            for (; i < items.size() && items[i].at < from + end; ++i) {
+                const uint32_t cp = right && items[i].cp < kFirstSequence ? utf8::mirrored(items[i].cp) : items[i].cp;
+                if (face && cp < kFirstSequence) {
+                    const bool hidden = default_ignorable(cp);
+                    const uint32_t gid = hidden || utf8::is_mark(cp) ? face->file->glyph_index(cp) : 0;
+                    if (gid || hidden) { // in the font of the letter before
+                        run.push_back({cp, gid, forms[i]});
+                        places.push_back(items[i].at);
+                        continue;
+                    }
+                }
+                CharMetrics m = metrics(cp);
+                if (cp >= kFirstSequence || !m.face || !m.gid) {
+                    flush(script);
+                    laid.push_back({{cp, 0.0f, m.advance, 0.0f, 0.0f, items[i].at, right}, std::move(m), false});
+                    continue;
+                }
+                if (m.face != face) {
+                    flush(script);
+                    face = m.face;
+                }
+                run.push_back({cp, m.gid, forms[i]});
+                places.push_back(items[i].at);
+            }
+            flush(script);
+        });
+
+        if (right) std::reverse(laid.begin(), laid.end());
+        const Laid* prev = nullptr;
+        for (const Laid& l : laid) { // fonts without GPOS have pairs from left to right
+            if (!l.mark) {
+                if (prev && kerns(families) && l.m.face && !l.m.face->kern->gpos) pen_x += pair_kerning(prev->m, l.m, px);
+                prev = &l;
+            }
+            out.push_back(l.glyph);
+            out.back().x = pen_x;
+            pen_x += l.glyph.advance;
+        }
+    }
+
+    void place_locked(std::vector<TextItem>& items, FontFamily fam, float size_px, int weight, bool italic,
+                      const FontFamilyList* families, float& pen_x, std::vector<ShapedGlyph>& out) {
+        if (joins(families)) join_ligatures_locked(items, fam, size_px, weight, italic, families);
         const auto& ascii = get_ascii_table_locked(fam, size_px, weight, italic, families);
         CharTable& table = get_char_table_locked(fam, size_px, weight, italic, families);
         const int px = to_px(size_px);
-        float pen_x = 0.0f;
         uint32_t prev_cp = 0;
         CharMetrics prev;
-        for (const BidiVisualItem& item : visual) {
+        for (const TextItem& item : items) {
             CharMetrics m = char_locked(table, item.cp, fam, size_px, weight, italic, families);
             if (prev_cp && prev_cp < 128u && item.cp < 128u && !ascii.may_join(static_cast<uint8_t>(prev_cp), static_cast<uint8_t>(item.cp))) pen_x += ascii.kerning(prev_cp, item.cp);
             else if (prev_cp && kerns(families)) pen_x += pair_kerning(prev, m, px);
-            out.push_back({item.cp, pen_x, m.advance, (item.level & 1u) != 0});
+            out.push_back({item.cp, pen_x, m.advance, 0.0f, 0.0f, item.at, item.right});
             pen_x += m.advance;
             prev_cp = item.cp;
             prev = std::move(m);
         }
-        return out;
-    }
-
-    std::vector<ShapedGlyph> shape_text_locked(std::string_view text, FontFamily fam, float size_px, int weight, bool italic,
-                                               const FontFamilyList* families) {
-        auto& tbl = get_ascii_table_locked(fam, size_px, weight, italic, families);
-        want_ascii_locked(tbl, text, fam, size_px, weight, italic, families);
-        std::vector<ShapedGlyph> out;
-        if (ascii_layout(tbl, text, out)) return out;
-        std::vector<BidiVisualItem> items;
-        for (const uint32_t cp : decode_locked(text)) items.push_back({cp, 0u});
-        return place_locked(std::move(items), fam, size_px, weight, italic, families);
     }
 
     // False if the text has other characters or ligatures, or needs a font that is not loaded.
@@ -1798,7 +1702,7 @@ struct FontEngine::Impl {
         for (const char c : text) {
             const uint8_t ch = static_cast<uint8_t>(c);
             pen_x += tbl.kerning(prev, ch);
-            out.push_back({ch, pen_x, tbl.advance[ch], false});
+            out.push_back({ch, pen_x, tbl.advance[ch], 0.0f, 0.0f, static_cast<uint32_t>(out.size()), false});
             pen_x += tbl.advance[ch];
             prev = ch;
         }
@@ -1996,9 +1900,11 @@ const GlyphBitmap& FontEngine::glyph(uint32_t cp, FontFamily fam, float size_px,
 #endif
 }
 
-float FontEngine::kerning(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
+float FontEngine::kerning(uint32_t first_cp, uint32_t second_cp, FontFamily fam,
                           float size_px, int weight, bool italic,
-                          const FontFamilyList* families) {
+                          const FontFamilyList* families, TextFlow flow) {
+    const bool right = flow.direction == TextDirection::Rtl;
+    const uint32_t left_cp = right ? utf8::mirrored(second_cp) : first_cp, right_cp = right ? utf8::mirrored(first_cp) : second_cp;
     if (left_cp == 0 || right_cp == 0) return 0.0f;
 #ifndef BRWSR_KRNL
     if (left_cp < 128u && right_cp < 128u) {
@@ -2011,30 +1917,13 @@ float FontEngine::kerning(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
     return _impl->kerning_locked(left_cp, right_cp, fam, size_px, weight, italic, families);
 }
 
-std::vector<ShapedGlyph> FontEngine::layout_text(std::string_view utf8_text, FontFamily fam,
-                                                 float size_px, int weight, bool italic,
-                                                 TextDirection base_dir,
-                                                 const FontFamilyList* families) {
-    if (utf8_text.empty()) return {};
-#ifndef BRWSR_KRNL
-    if (base_dir != TextDirection::Rtl) {
-        std::shared_lock<std::shared_mutex> slk(_impl->mu);
-        std::vector<ShapedGlyph> out;
-        const auto* tbl = _impl->find_ascii_table(fam, size_px, weight, italic, families);
-        if (tbl && Impl::ascii_layout(*tbl, utf8_text, out)) return out;
-    }
-    std::unique_lock<std::shared_mutex> ulk(_impl->mu);
-#endif
-    return _impl->layout_text_locked(utf8_text, fam, size_px, weight, italic, base_dir, families);
-}
-
 float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float size_px, int weight, bool italic,
-                               const FontFamilyList* families) {
+                               const FontFamilyList* families, TextFlow flow) {
     const size_t n = utf8_text.size();
     if (n == 0 || size_px <= 0.0f) return 0.0f;
     size_t i = 0;
 #ifndef BRWSR_KRNL
-    {
+    if (flow.fast()) {
         std::shared_lock<std::shared_mutex> slk(_impl->mu);
         if (const auto* tbl = _impl->find_ascii_table(fam, size_px, weight, italic, families)) {
             const float w = Impl::ascii_width(*tbl, utf8_text, i);
@@ -2045,21 +1934,18 @@ float FontEngine::measure_text(std::string_view utf8_text, FontFamily fam, float
 #endif
     auto& tbl = _impl->get_ascii_table_locked(fam, size_px, weight, italic, families);
     _impl->want_ascii_locked(tbl, utf8_text, fam, size_px, weight, italic, families);
-    float w = Impl::ascii_width(tbl, utf8_text, i);
-    if (i == n) return w;
+    const float w = Impl::ascii_width(tbl, utf8_text, i);
+    if (i == n && flow.fast()) return w;
 
-    bool has_rtl = false;
-    utf8::decode_shown(utf8_text.data() + i, n - i, [&](uint32_t cp) { has_rtl = has_rtl || is_rtl_codepoint(cp); });
-    const auto laid = has_rtl ? _impl->layout_text_locked(utf8_text, fam, size_px, weight, italic, TextDirection::Auto, families)
-                              : _impl->shape_text_locked(utf8_text, fam, size_px, weight, italic, families);
+    const auto laid = _impl->shape_locked(utf8_text, fam, size_px, weight, italic, families, flow);
     return laid.empty() ? 0.0f : laid.back().x + laid.back().advance;
 }
 
 std::vector<ShapedGlyph> FontEngine::shape_text(std::string_view text, FontFamily fam, float size_px, int weight, bool italic,
-                                                const FontFamilyList* families) {
+                                                const FontFamilyList* families, TextFlow flow) {
     if (text.empty()) return {};
 #ifndef BRWSR_KRNL
-    {
+    if (flow.fast()) {
         std::shared_lock<std::shared_mutex> slk(_impl->mu);
         std::vector<ShapedGlyph> out;
         const auto* tbl = _impl->find_ascii_table(fam, size_px, weight, italic, families);
@@ -2067,7 +1953,105 @@ std::vector<ShapedGlyph> FontEngine::shape_text(std::string_view text, FontFamil
     }
     std::unique_lock<std::shared_mutex> ulk(_impl->mu);
 #endif
-    return _impl->shape_text_locked(text, fam, size_px, weight, italic, families);
+    return _impl->shape_locked(text, fam, size_px, weight, italic, families, flow);
+}
+
+void space_glyphs(std::vector<ShapedGlyph>& glyphs, std::string_view text, const TextSpacing& spacing, float scale) {
+    if (!spacing.any() || glyphs.empty()) return;
+    std::vector<size_t> order(glyphs.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return glyphs[a].at < glyphs[b].at; });
+    // Each letter as readers see it is spaced once, also if several are one glyph
+    std::vector<float> more(glyphs.size(), 0.0f);
+    size_t at = 0;
+    for (size_t k = 0; k < order.size(); ++k) {
+        const size_t end = k + 1 < order.size() ? glyphs[order[k + 1]].at : text.size();
+        size_t next = at;
+        for (; next < end; next = next_grapheme(text, next));
+        more[order[k]] = spacing.of(text.substr(at, next - at)) * scale;
+        at = next;
+    }
+    float moved = 0.0f;
+    for (size_t i = 0; i < glyphs.size(); ++i) {
+        glyphs[i].x += moved;
+        moved += more[i];
+    }
+}
+
+struct FontEngine::Cluster {
+    size_t from = 0, to = 0;
+    float left = 0.0f, right = 0.0f;
+    bool rtl = false;
+};
+
+std::vector<FontEngine::Cluster> FontEngine::clusters(std::string_view text, const TextFont& font) {
+    std::vector<Cluster> out;
+    auto glyphs = shape_text(text, font.family, font.size_px, font.weight, font.italic, font.families, font.flow);
+    if (glyphs.empty()) return out;
+    const float end = glyphs.back().x + glyphs.back().advance + (font.spacing.any() ? font.spacing.of(text) : 0.0f);
+    space_glyphs(glyphs, text, font.spacing);
+    struct Part { size_t at; float left, right; bool rtl; };
+    std::vector<Part> parts;
+    for (size_t i = 0; i < glyphs.size(); ++i) {
+        const float right = i + 1 < glyphs.size() ? glyphs[i + 1].x : end;
+        if (right > glyphs[i].x) parts.push_back({glyphs[i].at, glyphs[i].x, right, glyphs[i].rtl});
+    }
+    std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.at < b.at; });
+    size_t k = 0, first = 0; // `first`: the cluster whose glyphs the following ones share
+    const auto share = [&] {
+        const size_t n = out.size() - first;
+        if (n < 2) return;
+        const Cluster all = out[first];
+        const float w = (all.right - all.left) / static_cast<float>(n);
+        for (size_t i = 0; i < n; ++i) {
+            Cluster& c = out[first + i];
+            c.rtl = all.rtl;
+            c.left = all.left + w * static_cast<float>(all.rtl ? n - 1 - i : i);
+            c.right = c.left + w;
+        }
+    };
+    for (size_t at = 0; at < text.size();) {
+        Cluster c{at, next_grapheme(text, at)};
+        if (k < parts.size() && parts[k].at < c.to) {
+            share();
+            first = out.size();
+            c.left = parts[k].left, c.right = parts[k].right, c.rtl = parts[k].rtl;
+            for (; k < parts.size() && parts[k].at < c.to; ++k) c.left = std::min(c.left, parts[k].left), c.right = std::max(c.right, parts[k].right);
+        }
+        at = c.to;
+        out.push_back(c);
+    }
+    share();
+    return out;
+}
+
+float FontEngine::text_x(std::string_view text, size_t byte, const TextFont& font) {
+    const auto all = clusters(text, font);
+    for (const Cluster& c : all) if (byte < c.to) return c.rtl ? c.right : c.left;
+    return all.empty() ? 0.0f : all.back().rtl ? all.back().left : all.back().right;
+}
+
+size_t FontEngine::text_at(std::string_view text, float x, const TextFont& font, bool letter) {
+    const Cluster* best = nullptr;
+    float away = 0.0f;
+    const auto all = clusters(text, font);
+    for (const Cluster& c : all) {
+        const float d = std::max({0.0f, c.left - x, x - c.right});
+        if (!best || d < away) best = &c, away = d;
+    }
+    if (!best) return 0;
+    return letter || (x < (best->left + best->right) * 0.5f) != best->rtl ? best->from : best->to;
+}
+
+std::vector<std::pair<float, float>> FontEngine::text_parts(std::string_view text, size_t from, size_t to, const TextFont& font) {
+    std::vector<std::pair<float, float>> out, all;
+    for (const Cluster& c : clusters(text, font)) if (c.to > from && c.from < to && c.right > c.left) all.emplace_back(c.left, c.right);
+    std::sort(all.begin(), all.end());
+    for (const auto& [l, r] : all) {
+        if (!out.empty() && l <= out.back().second + 0.01f) out.back().second = std::max(out.back().second, r);
+        else out.emplace_back(l, r);
+    }
+    return out;
 }
 
 namespace {

@@ -150,13 +150,11 @@ public:
         // Keep the first press on a long URL anchored to the visible text.
         const float offset = !focused ? 0 : (pressed && !dragging ? scroll_x : scroll(fonts, box.w));
         if (focused) {
-            const float x = box.x + measure(fonts, caret) - offset;
-            const float other = box.x + measure(fonts, anchor) - offset;
             if (anchor != caret) {
-                DisplayList::fill_rect_into(dst, {std::min(x, other), box.y + 4, std::max(x, other) - std::min(x, other), 20},
-                                            Color::rgb(29, 78, 160));
+                for (const auto& [left, right] : fonts.text_parts(value, std::min(anchor, caret), std::max(anchor, caret), font()))
+                    DisplayList::fill_rect_into(dst, {box.x + left - offset, box.y + 4, right - left, 20}, Color::rgb(29, 78, 160));
             } else {
-                DisplayList::fill_rect_into(dst, {x, box.y + 5, 1, 18}, Color::rgb(241, 245, 249));
+                DisplayList::fill_rect_into(dst, {box.x + fonts.text_x(value, caret, font()) - offset, box.y + 5, 1, 18}, Color::rgb(241, 245, 249));
             }
         }
         DrawCmd cmd;
@@ -166,6 +164,7 @@ public:
         cmd.color = Color::rgb(241, 245, 249);
         cmd.font_size = font_size;
         cmd.font_family = FontFamily::Mono;
+        cmd.flow = font().flow;
         dst.push_back(std::move(cmd));
         DisplayList::pop_clip_into(dst);
     }
@@ -284,32 +283,19 @@ private:
     }
 
     size_t hit_test(FontEngine& fonts, float window_x, bool character = false) const {
-        const float x = window_x - bounds.x - 10 + scroll_x;
-        size_t pos = 0;
-        float left = 0;
-        while (pos < value.size()) {
-            const size_t right = next(pos);
-            const float advance = fonts.measure_text(std::string_view(value).substr(pos, right - pos),
-                                                     FontFamily::Mono, font_size, 400, false);
-            if (x < left + advance * (character ? 1.0f : 0.5f)) break;
-            left += advance;
-            pos = right;
-        }
-        return pos;
+        return fonts.text_at(value, window_x - bounds.x - 10 + scroll_x, font(), character);
     }
 
     size_t previous(size_t i) const { return previous_grapheme(value, i); }
     size_t next(size_t i) const { return next_grapheme(value, i); }
-    float measure(FontEngine& fonts, size_t pos) const {
-        return fonts.measure_text(std::string_view(value).substr(0, pos), FontFamily::Mono, font_size, 400, false);
-    }
+    TextFont font() const { return {FontFamily::Mono, font_size, 400, false, nullptr, {}, {TextDirection::FromLeft}}; }
     float scroll(FontEngine& fonts, float width) const {
         // Keep the text stationary while the caret moves inside the viewport.
-        const float x = measure(fonts, caret);
+        const float x = fonts.text_x(value, caret, font());
         const float visible = std::max(0.0f, width - 2);
         scroll_x = std::clamp(scroll_x, std::max(0.0f, x - visible), x);
         if (scroll_x > 0)
-            scroll_x = std::min(scroll_x, std::max(0.0f, measure(fonts, value.size()) - visible));
+            scroll_x = std::min(scroll_x, std::max(0.0f, fonts.measure_text(value, FontFamily::Mono, font_size, 400, false, nullptr, font().flow) - visible));
         return scroll_x;
     }
 };

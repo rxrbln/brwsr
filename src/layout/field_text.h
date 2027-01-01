@@ -38,6 +38,7 @@ public:
     std::vector<Part> parts() const; // what is drawn: the lines without their tabs
 
     const ComputedStyle& style() const { return _st; } // that of the placeholder if it is shown
+    TextFlow flow() const { return {_st.direction == Direction::Rtl ? TextDirection::FromRight : TextDirection::FromLeft}; }
     float widest() const;
     float end() const { return lines[0].x + lines[0].w; }
     size_t line_of(size_t pos) const;
@@ -52,6 +53,9 @@ public:
 private:
     float measure(size_t from, size_t to, float at = 0.0f) const; // `at`: from the edge that tabs count from
     float from_start(const Line& line, size_t to) const { return measure(line.from, to, line.from == 0 ? _indent : 0.0f); }
+    std::vector<Part> parts_of(size_t line) const;
+    TextFont font() const;
+    float place(size_t line, size_t at) const; // of the caret in `shown`
     size_t in_shown(size_t pos) const;
     size_t in_value(size_t pos) const;
     std::pair<size_t, size_t> walk(size_t shown_to, size_t value_to) const;

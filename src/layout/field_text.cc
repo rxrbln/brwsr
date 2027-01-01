@@ -53,7 +53,7 @@ float FieldText::widest() const {
 float FieldText::measure(size_t from, size_t to, float at) const {
     const auto width = [&](std::string_view text) {
         if (text.empty()) return 0.0f;
-        const float w = _fonts.measure_text(text, _st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get());
+        const float w = _fonts.measure_text(text, _st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get(), flow());
         return _st.spacing().any() ? std::max(0.0f, w + _st.spacing().of(text)) : w;
     };
     std::string_view text = std::string_view(shown).substr(from, to - from);
@@ -68,15 +68,32 @@ float FieldText::measure(size_t from, size_t to, float at) const {
 std::vector<FieldText::Part> FieldText::parts() const {
     std::vector<Part> out;
     for (size_t i = 0; i < lines.size(); ++i) {
-        const Line& l = lines[i];
-        for (size_t from = l.from; from < l.to;) {
-            const size_t to = std::min(shown.find('\t', from), l.to);
-            const float x = from_start(l, from);
-            if (to > from) out.push_back({i, from, to, l.x + x, from == l.from && to == l.to ? l.w : from_start(l, to) - x});
-            from = to + 1;
-        }
+        const auto of = parts_of(i);
+        out.insert(out.end(), of.begin(), of.end());
     }
     return out;
+}
+
+std::vector<FieldText::Part> FieldText::parts_of(size_t line) const {
+    std::vector<Part> out;
+    const Line& l = lines[line];
+    for (size_t from = l.from; from < l.to;) {
+        const size_t to = std::min(shown.find('\t', from), l.to);
+        const float x = from_start(l, from);
+        if (to > from) out.push_back({line, from, to, l.x + x, from == l.from && to == l.to ? l.w : from_start(l, to) - x});
+        from = to + 1;
+    }
+    return out;
+}
+
+TextFont FieldText::font() const {
+    return {_st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get(), _st.spacing(), flow()};
+}
+
+float FieldText::place(size_t line, size_t at) const {
+    for (const Part& p : parts_of(line))
+        if (at >= p.from && at <= p.to) return p.x + _fonts.text_x(std::string_view(shown).substr(p.from, p.to - p.from), at - p.from, font());
+    return lines[line].x + from_start(lines[line], at); // at a tab
 }
 
 // Spaces at the end of a line hang; a word that is wider than the field is cut between characters
@@ -160,24 +177,30 @@ size_t FieldText::line_of(size_t pos) const {
 
 float FieldText::x_of(size_t pos) const {
     if (placeholder) return _empty_x;
-    const Line& line = lines[line_of(pos)];
-    return line.x + from_start(line, std::min(in_shown(pos), line.to));
+    const size_t line = line_of(pos);
+    return place(line, std::min(in_shown(pos), lines[line].to));
 }
 
 size_t FieldText::position_in(size_t index, float x) const {
     if (placeholder) return 0;
-    const Line& line = lines[std::min(index, lines.size() - 1)];
-    std::vector<size_t> stops{line.from};
-    while (stops.back() < line.to) stops.push_back(next_grapheme(shown, stops.back()));
-    // The end of a wrapped line is where the next one begins: stay before its last character
-    if (stops.size() > 1 && index + 1 < lines.size() && lines[index + 1].from == line.to) stops.pop_back();
-    size_t low = 0, high = stops.size() - 1;
-    while (low < high) {
-        const size_t mid = (low + high) / 2;
-        if (x < line.x + (from_start(line, stops[mid]) + from_start(line, stops[mid + 1])) * 0.5f) high = mid;
-        else low = mid + 1;
+    index = std::min(index, lines.size() - 1);
+    const Line& line = lines[index];
+    size_t at = line.from;
+    float away = std::fabs(x - place(index, at));
+    const auto nearer = [&](size_t pos, float px) { if (const float d = std::fabs(x - px); d < away) at = pos, away = d; };
+    for (const Part& p : parts_of(index)) {
+        const std::string_view text = std::string_view(shown).substr(p.from, p.to - p.from);
+        if (x >= p.x && x < p.x + p.w) {
+            at = p.from + _fonts.text_at(text, x - p.x, font());
+            break;
+        }
+        const size_t end = p.from + _fonts.text_at(text, x - p.x, font());
+        nearer(end, x < p.x ? p.x : p.x + p.w);
     }
-    return in_value(stops[low]);
+    for (size_t tab = line.from; (tab = shown.find('\t', tab)) < line.to; ++tab) nearer(tab, place(index, tab)), nearer(tab + 1, place(index, tab + 1));
+    // The end of a wrapped line is where the next one begins: stay before its last character
+    if (at == line.to && at > line.from && index + 1 < lines.size() && lines[index + 1].from == line.to) at = previous_grapheme(shown, at);
+    return in_value(at);
 }
 
 size_t FieldText::position_at(float x, float y) const {
@@ -198,10 +221,21 @@ std::vector<Rect> FieldText::marks(size_t from, size_t to) const {
         const Line& line = lines[i];
         const size_t a = std::max(from, line.from), b = std::min(to, line.to);
         if (a > b || line.from >= to) continue;
-        const float x0 = from_start(line, a);
-        float w = from_start(line, b) - x0;
-        if (to > line.to && i + 1 < lines.size() && lines[i + 1].from > line.to) w += line_h * 0.25f; // the end of the line is selected too
-        if (w > 0.0f) rects.push_back({line.x + x0, static_cast<float>(i) * line_h, w, line_h});
+        const float y = static_cast<float>(i) * line_h;
+        std::vector<Rect> row;
+        for (const Part& p : parts_of(i)) {
+            if (p.to <= a || p.from >= b) continue;
+            for (const auto& [l, r] : _fonts.text_parts(std::string_view(shown).substr(p.from, p.to - p.from), std::max(a, p.from) - p.from, std::min(b, p.to) - p.from, font()))
+                row.push_back({p.x + l, y, r - l, line_h});
+        }
+        for (size_t tab = a; (tab = shown.find('\t', tab)) < b; ++tab) row.push_back({place(i, tab), y, from_start(line, tab + 1) - from_start(line, tab), line_h});
+        if (to > line.to && i + 1 < lines.size() && lines[i + 1].from > line.to) row.push_back({line.x + line.w, y, line_h * 0.25f, line_h}); // the end of the line is selected too
+        std::sort(row.begin(), row.end(), [](const Rect& p, const Rect& q) { return p.x < q.x; });
+        const size_t first = rects.size();
+        for (const Rect& r : row) {
+            if (rects.size() > first && r.x <= rects.back().x + rects.back().w + 0.01f) rects.back().w = std::max(rects.back().w, r.x + r.w - rects.back().x);
+            else if (r.w > 0.0f) rects.push_back(r);
+        }
     }
     return rects;
 }

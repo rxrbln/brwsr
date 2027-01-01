@@ -53,54 +53,6 @@ std::string collapse_spaces_keep_newlines(std::string_view s) {
     return out;
 }
 
-bool is_rtl_codepoint(uint32_t cp) {
-    return (cp >= 0x0590u && cp <= 0x08FFu) ||
-           (cp >= 0xFB50u && cp <= 0xFDFFu) ||
-           (cp >= 0xFE70u && cp <= 0xFEFFu);
-}
-
-bool has_non_ascii(std::string_view s) {
-    for (unsigned char c : s) {
-        if (c >= 0x80u) return true;
-    }
-    return false;
-}
-
-// Basic UAX #9 BiDi visual reordering for RTL scripts (Hebrew/Arabic).
-// Mutates in-place ONLY when RTL codepoints are actually present; pure ASCII/LTR does zero work & zero allocations.
-void reorder_rtl_text_in_place(std::string& s) {
-    if (s.size() <= 1 || !has_non_ascii(s)) return;
-    std::vector<uint32_t> cps;
-    cps.reserve(s.size());
-    bool has_rtl = false;
-    utf8::decode_shown(s.data(), s.size(), [&](uint32_t cp) {
-        if (is_rtl_codepoint(cp)) has_rtl = true;
-        cps.push_back(cp);
-    });
-    if (!has_rtl || cps.size() <= 1) return;
-
-    // Reverse overall sequence, then restore contiguous LTR/digit sub-runs to logical order
-    std::reverse(cps.begin(), cps.end());
-    size_t i = 0, n = cps.size();
-    while (i < n) {
-        auto is_ltr_alnum = [](uint32_t c) {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-        };
-        if (is_ltr_alnum(cps[i])) {
-            size_t j = i + 1;
-            while (j < n && (is_ltr_alnum(cps[j]) || cps[j] == '.' || cps[j] == '-' || cps[j] == '_')) ++j;
-            std::reverse(cps.begin() + static_cast<ptrdiff_t>(i), cps.begin() + static_cast<ptrdiff_t>(j));
-            i = j;
-        } else {
-            ++i;
-        }
-    }
-    std::string out;
-    out.reserve(s.size());
-    for (uint32_t cp : cps) append_utf8(out, cp);
-    s = std::move(out);
-}
-
 // Where characters as users see them begin: out[0] = 0, out[k] = end of the k-th one
 void collect_clusters(std::string_view s, std::vector<size_t>& out) {
     out.assign(1, 0);
@@ -2767,7 +2719,6 @@ struct LayoutCtx {
             auto& line = bl.items;
             y += bl.skip;
             if (ps.text_ellipsis && ps.overflow_x != Overflow::Visible) ellipsize_line(bl, false);
-            for (auto& it : line) if (it.is_text()) reorder_rtl_text_in_place(it.run.text);
             if (rtl && line.size() > 1) {
                 std::reverse(line.begin(), line.end());
                 for (auto& it : line) it.kind = it.kind == Kind::Open ? Kind::Close : it.kind == Kind::Close ? Kind::Open : it.kind;
@@ -7241,6 +7192,7 @@ struct LayoutCtx {
                     r.font_size = shown.font_size;
                     r.font_weight = shown.font_weight;
                     r.font_italic = shown.font_italic;
+                    r.flow = field.flow();
                     r.letter_spacing = shown.letter_spacing;
                     r.word_spacing = shown.word_spacing;
                     r.font_family = shown.font_family;

@@ -5415,7 +5415,7 @@ void test_agent1_woff2_avif_typo() {
         float w_ae = fe.measure_text("Ae", brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
         CHECK(std::fabs(w_av - (gA.advance + gV.advance + k_av)) < 0.05f);
         CHECK(std::fabs(w_ae - (gA.advance + ge.advance + k_ae)) < 0.05f);
-        auto laid = fe.layout_text("AVe", brwsr::FontFamily::Sans, 32.0f, 400, false, brwsr::TextDirection::Auto, woff2_stack.get());
+        auto laid = fe.shape_text("AVe", brwsr::FontFamily::Sans, 32.0f, 400, false, woff2_stack.get());
         CHECK(laid.size() == 3);
         CHECK(std::fabs(laid[1].x - (gA.advance + k_av)) < 0.05f);
 
@@ -5463,49 +5463,26 @@ void test_agent1_woff2_avif_typo() {
 
     // 4. Lightweight Unicode BiDi / RTL visual reordering (UAX #9 subset)
     {
-        CHECK(brwsr::is_rtl_codepoint(0x05D0u)); // Hebrew Alef
-        CHECK(brwsr::is_rtl_codepoint(0x0627u)); // Arabic Alef
-        CHECK(!brwsr::is_rtl_codepoint('A'));
-        CHECK(!brwsr::is_rtl_codepoint('5'));
-
-        // Pure LTR unchanged
-        CHECK(brwsr::bidi_reorder_utf8("Hello World 123") == "Hello World 123");
-
-        // Pure Hebrew RTL reverses visually: ש ל ו ם -> ם ו ל ש
-        std::vector<uint32_t> heb = {0x05E9u, 0x05DCu, 0x05D5u, 0x05DDu};
-        auto heb_vis = brwsr::bidi_reorder_visual(heb);
-        CHECK(heb_vis.size() == 4 && heb_vis[0] == 0x05DDu && heb_vis[1] == 0x05D5u &&
-              heb_vis[2] == 0x05DCu && heb_vis[3] == 0x05E9u);
-
-        // Arabic + European digits: "م ر 123" -> "123 ر م" (digits stay LTR!)
-        std::vector<uint32_t> ar_num = {0x0645u, 0x0631u, ' ', '1', '2', '3'};
-        auto ar_vis = brwsr::bidi_reorder_visual(ar_num);
-        CHECK(ar_vis.size() == 6 && ar_vis[0] == '1' && ar_vis[1] == '2' && ar_vis[2] == '3' &&
-              ar_vis[3] == ' ' && ar_vis[4] == 0x0631u && ar_vis[5] == 0x0645u);
-
-        // Mixed LTR sentence with embedded Hebrew word: "Hi שלום!" -> "Hi םולש!"
-        std::vector<uint32_t> mix_ltr = {'H', 'i', ' ', 0x05E9u, 0x05DCu, 0x05D5u, 0x05DDu, '!'};
-        auto mix_vis = brwsr::bidi_reorder_visual(mix_ltr);
-        CHECK(mix_vis.size() == 8 && mix_vis[0] == 'H' && mix_vis[1] == 'i' && mix_vis[2] == ' ' &&
-              mix_vis[3] == 0x05DDu && mix_vis[4] == 0x05D5u && mix_vis[5] == 0x05DCu &&
-              mix_vis[6] == 0x05E9u && mix_vis[7] == '!');
-
-        // RTL paragraph with embedded English word: "אב Hi גד" -> "דג Hi בא"
-        std::vector<uint32_t> mix_rtl = {0x05D0u, 0x05D1u, ' ', 'H', 'i', ' ', 0x05D2u, 0x05D3u};
-        auto mrtl_vis = brwsr::bidi_reorder_visual(mix_rtl);
-        CHECK(mrtl_vis.size() == 8 && mrtl_vis[0] == 0x05D3u && mrtl_vis[1] == 0x05D2u &&
-              mrtl_vis[2] == ' ' && mrtl_vis[3] == 'H' && mrtl_vis[4] == 'i' &&
-              mrtl_vis[5] == ' ' && mrtl_vis[6] == 0x05D1u && mrtl_vis[7] == 0x05D0u);
-
-        // Bracket mirroring in RTL: "א (ב)" -> "(ב) א"
-        std::vector<uint32_t> brk = {0x05D0u, ' ', '(', 0x05D1u, ')'};
-        auto brk_vis = brwsr::bidi_reorder_visual(brk);
-        CHECK(brk_vis.size() == 5 && brk_vis[0] == '(' && brk_vis[1] == 0x05D1u &&
-              brk_vis[2] == ')' && brk_vis[3] == ' ' && brk_vis[4] == 0x05D0u);
+        brwsr::FontEngine order;
+        using brwsr::TextDirection;
+        const auto seen = [&](std::string_view text, TextDirection base) {
+            std::vector<uint32_t> out;
+            for (const auto& g : order.shape_text(text, brwsr::FontFamily::Sans, 16.0f, 400, false, nullptr, {base})) out.push_back(g.codepoint);
+            return out;
+        };
+        using Seen = std::vector<uint32_t>;
+        CHECK(seen("Hi \u05E9\u05DC\u05D5\u05DD!", TextDirection::Auto) == (Seen{'H', 'i', ' ', 0x05DD, 0x05D5, 0x05DC, 0x05E9, '!'}));
+        CHECK(seen("\u05D0\u05D1 Hi \u05D2\u05D3", TextDirection::Auto) == (Seen{0x05D3, 0x05D2, ' ', 'H', 'i', ' ', 0x05D1, 0x05D0}));
+        CHECK(seen("\u05D0 (\u05D1)", TextDirection::Auto) == (Seen{'(', 0x05D1, ')', ' ', 0x05D0})); // mirrored
+        CHECK(seen("\u05D0 123", TextDirection::Auto) == (Seen{'1', '2', '3', ' ', 0x05D0}));
+        CHECK(seen("\u05D0!", TextDirection::FromLeft) == (Seen{0x05D0, '!'}) && seen("\u05D0!", TextDirection::FromRight) == (Seen{'!', 0x05D0}));
+        CHECK(seen("ab!", TextDirection::FromRight) == (Seen{'!', 'a', 'b'}));
+        const auto run = order.shape_text("\u05D0\u05D1)", brwsr::FontFamily::Sans, 16.0f, 400, false, nullptr, {TextDirection::Rtl});
+        CHECK(run.size() == 3 && run[0].codepoint == '(' && run[0].at == 4 && run[1].at == 2 && run[2].at == 0 && run[2].rtl);
 
         // FontEngine::layout_text on RTL UTF-8 string
         brwsr::FontEngine fe_bidi;
-        auto rtl_glyphs = fe_bidi.layout_text("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D",
+        auto rtl_glyphs = fe_bidi.shape_text("\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D",
                                               brwsr::FontFamily::Sans, 16.0f, 400, false);
         CHECK(rtl_glyphs.size() == 4 && rtl_glyphs[0].codepoint == 0x05DDu && rtl_glyphs[0].rtl &&
               rtl_glyphs[3].codepoint == 0x05E9u && rtl_glyphs[3].x > rtl_glyphs[0].x);

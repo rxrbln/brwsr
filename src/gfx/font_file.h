@@ -17,6 +17,7 @@ namespace brwsr {
 struct Color;
 struct GlyphBitmap;
 struct Subpath;
+struct FontLayoutTables;
 
 // Part of a font file; reading behind its end gives 0.
 struct FontBytes {
@@ -80,6 +81,7 @@ public:
     void join(std::vector<uint32_t>& gids, std::vector<uint32_t>& lengths) const;
     // Adds the glyphs that may follow this one in a ligature.
     void ligature_starts(uint32_t gid, std::vector<uint32_t>& second) const;
+    FontLayoutTables layout_tables() const;
     // The same for all instances of a font, and whenever the same file is loaded again
     uint64_t identity() const;
     static size_t count(); // of the files in memory

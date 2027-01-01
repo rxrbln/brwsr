@@ -852,6 +852,7 @@ private:
 
     // With a scope only the text in it; `from` is a box that has all of that, else the whole page
     void collect_mapped_text_runs(std::vector<MappedTextRun>& out, const Node* scope = nullptr, const LayoutBox* from = nullptr) const;
+    static size_t run_byte(const MappedTextRun& m, size_t at);
     void text_rects(const LayoutBox& layout, const Node& text, size_t from, size_t to, std::vector<Rect>& out) const;
     bool hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const Node* scope = nullptr);
     void sync_selection_to_js(bool fire_selectionchange = true);

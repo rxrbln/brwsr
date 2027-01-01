@@ -28,11 +28,11 @@ public:
         const float css = cmd.lines.thickness == TextLines::kAuto ? cmd.font_size * 0.1f : cmd.lines.thickness;
         _raw = std::max(1.0f, css) * at.scale;
         _solid = std::max(1.0f, std::round(cmd.lines.used_thickness(cmd.font_size) * at.scale));
-        float spacing = 0.0f;
-        for (const ShapedGlyph& g : fonts.shape_text(cmd.text, cmd.font_family, at.font_px, cmd.font_weight, cmd.font_italic, cmd.font_families.get())) {
-            _glyphs.push_back({g.codepoint, at.x + g.x + spacing});
-            _end = std::max(at.x, at.x + g.x + spacing + g.advance);
-            spacing += cmd.spacing().after(g.codepoint) * at.scale;
+        auto glyphs = fonts.shape_text(cmd.text, cmd.font_family, at.font_px, cmd.font_weight, cmd.font_italic, cmd.font_families.get(), cmd.flow);
+        space_glyphs(glyphs, cmd.text, cmd.spacing(), at.scale);
+        for (const ShapedGlyph& g : glyphs) {
+            _glyphs.push_back({g.codepoint, at.x + g.x + g.dx, g.dy});
+            _end = std::max(at.x, at.x + g.x + g.advance);
         }
     }
 
@@ -59,7 +59,7 @@ public:
     float raw() const { return _raw; }
 
 private:
-    struct Glyph { uint32_t cp; float x; };
+    struct Glyph { uint32_t cp; float x, dy; };
 
     float place(float y) const { return _at.whole ? std::floor(y + 0.5f) : y; }
 
@@ -71,7 +71,7 @@ private:
             if (is_ideographic(at.cp)) continue;
             const GlyphBitmap& g = _fonts.glyph(at.cp, _cmd.font_family, _at.font_px, _cmd.font_weight, _cmd.font_italic, _cmd.font_families.get());
             if (g.alpha.empty()) continue;
-            const float top = place(_at.baseline) - static_cast<float>(g.bearing_y) * k;
+            const float top = place(_at.baseline - at.dy) - static_cast<float>(g.bearing_y) * k;
             const int r0 = std::clamp(static_cast<int>(std::floor((y0 - top) / k + 0.5f)), 0, g.height), r1 = std::clamp(static_cast<int>(std::ceil((y1 - top) / k - 0.5f)), r0, g.height);
             int from = -1, to = -1;
             uint8_t most = 0, left = 0, right = 0;
