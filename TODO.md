@@ -64,7 +64,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] SVG: animations (`<animate>`, `SVGAnimateElement` and others) are missing, and `calc()` in lengths that scripts read.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
 - [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.
-- [ ] [checked] A rejected promise that nobody handles is not written to the console.
 - [ ] [checked] `document.lastModified` and `clientInformation` are missing; `el.onclick = { handleEvent() {} }` reads back as something else.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lacks the classes that are made with their first use (`ReadableStream`, `SVGLength` and others).
 - [ ] `document.open()` does not take the address of its caller; a frame that changes its own `window.name` is still found by the `name` of its element.
@@ -85,6 +84,10 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Places of errors differ from Chromium for attributes set by scripts, in `eval` and with `//# sourceURL`.
 - [ ] Resource timing has no entries for Workers, media streams, cancelled requests and unused preloads.
 - [ ] `importScripts()` runs on the engine thread and holds up the page.
+- [ ] A Worker runs on the thread of its page, in turn with it (`JsEngine::Impl::tick`). Several Workers never run at the same time: JetStream's bomb-workers
+      did not end within 100 s. A Worker that computes holds up timers, events and drawing of its page, so its tasks end after `kWorkerTaskMs` (1 minute; 10 for a page).
+      In the way of a thread of its own: the message hub (`realm_hub.h`), the list of runtimes, storage and the request queue have no locks; a Worker reads
+      `blob:` addresses right in the heap of the page (`blob_of_runtime`); leaving a page would have to end its threads and wait for them.
 - [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, CookieStore, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Scheduler, URLPattern, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU, Trusted Types, StorageManager.
 
 ### CSS and layout
