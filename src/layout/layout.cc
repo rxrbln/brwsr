@@ -2489,6 +2489,7 @@ struct LayoutCtx {
         if (carried) for (DividedInline* d : carried->carried) open.push_back({&d->open, nullptr, 0.0f});
         struct Contained { InlinePiece* piece; LayoutBox* last; Rect area; };
         std::vector<Contained> contained;
+        std::vector<std::pair<const InlinePiece*, LayoutBox*>> slices;
         float y = start_y;
         for (BuiltLine& bl : lines) {
             auto& line = bl.items;
@@ -2585,6 +2586,7 @@ struct LayoutCtx {
                     const ComputedStyle& st = b.style;
                     offset_relative(b, st, containing_w, containing_h);
                 }
+                if (lines.size() > 1 && !o.piece->divided) slices.emplace_back(o.piece, &b);
                 if (o.piece->divided) {
                     o.piece->divided->note(b);
                 } else if (o.piece->pending) {
@@ -2663,12 +2665,38 @@ struct LayoutCtx {
             for (Contained& c : contained) drop_pending(*p.box, *c.piece->pending);
             if (carried) for (DividedInline* d : carried->carried) if (d->open.pending) drop_pending(*p.box, *d->open.pending);
         }
+        std::stable_sort(slices.begin(), slices.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t i = 0, end; i < slices.size(); i = end) {
+            for (end = i + 1; end < slices.size() && slices[end].first == slices[i].first;) ++end;
+            if (end - i > 1) join_slices(slices.data() + i, end - i);
+        }
         for (Contained& c : contained) {
             if (c.piece->pending->empty()) continue;
             move_to_last(*c.piece->pending, c.piece->node, *c.last, nullptr);
             resolve_pending_oof(*c.piece->pending, c.area, false);
         }
         return y - start_y;
+    }
+
+    // CSS Fragmentation 3, 5.4: the lines of an element are cut out of one box
+    template <class Part>
+    static void join_slices(const Part* parts, size_t n) {
+        const LayoutBox &first = *parts[0].second, &last = *parts[n - 1].second;
+        LayoutBox::Slice s{0.0f, 0.0f, first.style.border_left, last.style.border_right, first.pad_l, last.pad_r};
+        for (size_t i = 1; i < n; ++i) s.after += parts[i].second->border_box.w;
+        for (size_t i = 0; i < n; ++i) {
+            LayoutBox& b = *parts[i].second;
+            b.slice = std::make_unique<LayoutBox::Slice>(s);
+            s.before += b.border_box.w;
+            if (i + 1 < n) s.after -= parts[i + 1].second->border_box.w;
+            if (!b.style.corners) continue;
+            CornerStyle c = b.style.corners.get();
+            for (size_t k = 0; k < 4; ++k) {
+                const bool left = k == 0 || k == 3;
+                if (left ? i > 0 : i + 1 < n) c.x[k] = c.y[k] = Length::px(0.0f);
+            }
+            b.style.corners.set(c);
+        }
     }
 
     // CSS 2.1 E.2: what is absolute in an element is drawn after all of its lines. Those found before its first box are in `block`

@@ -91,6 +91,11 @@ struct LayoutBox {
     std::shared_ptr<Image> image;
     std::vector<std::shared_ptr<Image>> bg_images, mask_images; // of style.bg and style.mask, null without a loaded one
     std::shared_ptr<Image> border_image; // of style.border_image, null without a loaded one
+    struct Slice {
+        float before = 0.0f, after = 0.0f;                                    // widths of the other lines
+        float border_l = 0.0f, border_r = 0.0f, pad_l = 0.0f, pad_r = 0.0f;   // on the first and the last line
+    };
+    std::unique_ptr<Slice> slice; // of an inline element on several lines: its background is that of one long line
     std::vector<Rect> mask_areas; // places of those from a <mask>, from the corner of border_box
     struct FieldMarks {
         Rect caret; // without a width if it is not shown

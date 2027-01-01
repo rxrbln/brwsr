@@ -143,6 +143,15 @@ void test_word_spacing() {
     CHECK(p.says("['x', '10%', 'normal', '1em'].map(v => CSS.supports('word-spacing', v)).join()", "false,false,true,true"));
 }
 
+// The lines of an inline element have one background, with corners at its ends. The places are those of Chromium
+void test_sliced_background() {
+    Page p("<style>body { margin: 0; width: 100px; font: 20px/40px monospace } i { display: inline-block; width: 80px; height: 10px }"
+           "a { border-radius: 10px; padding-right: 10px; background: linear-gradient(#0f0, #0f0) right / 10px 100% no-repeat, linear-gradient(90deg, #f00 120px, #00f 120px) }</style><a><i></i> <i></i> <i></i></a>");
+    CHECK(p.is(1, 9, 0xFFFFFF) && p.is(40, 20, 0xFF0000) && p.is(78, 10, 0xFF0000) && p.is(78, 20, 0xFF0000) && p.is(82, 20, 0xFFFFFF));
+    CHECK(p.is(1, 50, 0xFF0000) && p.is(37, 60, 0xFF0000) && p.is(42, 60, 0x0000FF) && p.is(78, 50, 0x0000FF) && p.is(82, 60, 0xFFFFFF));
+    CHECK(p.is(1, 90, 0x0000FF) && p.is(78, 100, 0x0000FF) && p.is(82, 100, 0x00FF00) && p.is(88, 100, 0x00FF00) && p.is(88, 89, 0xFFFFFF) && p.is(92, 100, 0xFFFFFF));
+}
+
 } // namespace
 
 void run_text_paint_tests() {
@@ -151,4 +160,5 @@ void run_text_paint_tests() {
     test_lines();
     test_line_values();
     test_word_spacing();
+    test_sliced_background();
 }
