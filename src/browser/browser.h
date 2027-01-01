@@ -521,6 +521,7 @@ private:
         size_t index = 0;    // in the lists of the style
         double time = 0.0;   // when it started, or what had passed when it was paused
         bool   paused = false;
+        uint64_t script = 0; // number of the one from animate() that it belongs to
         KeyframeEffect effect;
         AnimationMoment shown;
         AnimationMoment::Phase told = AnimationMoment::Phase::Before; // of the last events
@@ -542,6 +543,17 @@ private:
         double due = 0.0; // on the clock of the animations
         std::string pseudo;
     };
+    struct ScriptAnimation : JsEngine::ScriptAnimation {
+        NodeRef node;
+        bool told = false; // that it came to its end
+
+        double current(double now_ms) const { return std::isnan(hold) ? (now_ms - start) * rate : hold; }
+        bool runs() const { return std::isnan(hold) && !told; }
+    };
+    uint64_t set_script_animation(uint64_t id, JsEngine::ScriptAnimation&& a);
+    void drop_script_animation(uint64_t id);
+    void forget_script_animations(const Node* n);
+    const AnimationStyle& times_of(const AnimatedPart& part, const RunningAnimation& r) const;
     using KeyframesByName = std::unordered_map<std::string_view, const KeyframesRule*>;
     bool is_animated(const Node* n, const ComputedStyle* st) const;
     ComputedStyle unanimated_style(const Node* n, const ComputedStyle& shown) const;
@@ -829,6 +841,10 @@ private:
     std::shared_ptr<const std::vector<ScrollableRegion>> _scrollable_regions_snap;
     std::vector<const Node*> _animated_nodes; // outer ones first
     std::unordered_map<const Node*, AnimatedElement> _animations;
+    std::map<uint64_t, ScriptAnimation> _script_animations; // later ones win
+    std::unordered_map<const Node*, std::vector<uint64_t>> _script_animated;
+    std::vector<uint64_t> _script_ends; // to be told to the page
+    uint64_t _script_animation_id = 0;
     std::vector<AnimationEvent> _animation_events;
     std::unordered_map<const Node*, ElementTransitions> _transitions;
 

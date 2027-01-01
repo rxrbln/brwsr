@@ -92,7 +92,7 @@ struct AnimationMoment {
     float iteration = 0.0f;
     double elapsed = 0.0;
 };
-AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local);
+AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards = false); // `backwards`: time goes to 0
 
 // What the keyframes make of the style of one element
 struct KeyframeEffect {

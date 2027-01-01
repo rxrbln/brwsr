@@ -279,6 +279,7 @@ struct DomBridge {
     bool placing_frame = false; // the browser sets the address of a frame
     JsEngine::HistoryHandlers* history = nullptr;
     JsEngine::ScrollHandlers* scrolling = nullptr;
+    JsEngine::AnimationHandlers* animations = nullptr;
     struct Scrolled { NodeRef target; bool moved, ended; };
     std::vector<Scrolled> scrolled; // for the next frame
     bool viewport_resized = false, viewport_scrolled = false; // events of visualViewport for the next frame
@@ -6945,59 +6946,369 @@ constexpr const char* kWebApiPrelude = R"JS(
     return oc;
   };
 
-  // --- W3C Web Animations API Level 1 ---
-  class KeyframeEffect {
-    constructor(target, keyframes, options) {
-      this.target = target || null;
-      this._keyframes = keyframes || null;
-      this._timing = (typeof options === 'number') ? { duration: options } : (options || {});
+  // --- Web Animations 1 ---
+  class AnimationPlaybackEvent extends G.Event {
+    constructor(type, init) {
+      super(type, init);
+      this.currentTime = (init && init.currentTime) ?? null; this.timelineTime = (init && init.timelineTime) ?? null;
     }
-    getKeyframes() { return Array.isArray(this._keyframes) ? this._keyframes : []; }
-    getTiming() { return Object.assign({ duration: 0, delay: 0, iterations: 1, fill: 'auto', easing: 'linear' }, this._timing); }
-    getComputedTiming() { return Object.assign(this.getTiming(), { progress: 1, currentIteration: 0 }); }
   }
+  const _animTold = [];
+  const _animClock = () => typeof _H.__brwsr_animation_clock === 'function' ? _H.__brwsr_animation_clock() : 0;
+  class AnimationTimeline { get currentTime() { return _animClock(); } }
+  class DocumentTimeline extends AnimationTimeline {}
+  const _animTimeline = new DocumentTimeline();
+  Object.defineProperty(Document.prototype, 'timeline', { get() { return _animTimeline; }, enumerable: true, configurable: true });
+  const _animFills = ['none', 'forwards', 'backwards', 'both'], _animDirections = ['normal', 'reverse', 'alternate', 'alternate-reverse'];
+  const _animNumber = (v, name) => {
+    v = +v;
+    if (v !== v) throw new TypeError(name + ' is not a number');
+    return v;
+  };
+  function _animTiming(old, t) {
+    const o = Object.assign({}, old);
+    if (typeof t === 'number') t = { duration: t };
+    for (const k in o) if (t && t[k] !== undefined) o[k] = t[k];
+    for (const k of ['delay', 'endDelay', 'iterationStart', 'iterations']) o[k] = _animNumber(o[k], k);
+    if (typeof o.duration !== 'string') o.duration = _animNumber(o.duration, 'duration');
+    if ((typeof o.duration === 'string' ? o.duration !== 'auto' : o.duration < 0) || o.iterations < 0 || o.iterationStart < 0 || ![o.delay, o.endDelay].every(isFinite)) throw new TypeError('Invalid timing');
+    if ((o.fill !== 'auto' && !_animFills.includes(o.fill)) || !_animDirections.includes(o.direction)) throw new TypeError('Invalid timing');
+    return o;
+  }
+  // Keyframes in one of both forms as a list, in order
+  function _animKeyframes(src) {
+    if (src === null || src === undefined) return [];
+    if (typeof src !== 'object') throw new TypeError('Keyframes must be an object');
+    let list = [];
+    const own = ['offset', 'easing', 'composite'];
+    if (typeof src[Symbol.iterator] === 'function') {
+      for (const k of src) {
+        const f = { offset: null, easing: 'linear', composite: 'auto' };
+        for (const name in k || {}) {
+          if (name === 'offset') f.offset = k.offset === null || k.offset === undefined ? null : _animNumber(k.offset, 'offset');
+          else if (own.includes(name)) f[name] = String(k[name]);
+          else if (k[name] !== undefined && k[name] !== null) f[name] = String(k[name]);
+        }
+        list.push(f);
+      }
+      let last = 0;
+      for (const f of list) {
+        if (f.offset === null) continue;
+        if (f.offset < last || f.offset > 1) throw new TypeError('Offsets must be in order, from 0 to 1');
+        last = f.offset;
+      }
+    } else {
+      const at = new Map(), many = v => Array.isArray(v) ? v : v === undefined || v === null ? [] : [v];
+      for (const name in src) {
+        if (own.includes(name)) continue;
+        const values = many(src[name]);
+        values.forEach((v, i) => {
+          const offset = values.length > 1 ? i / (values.length - 1) : 1;
+          if (!at.has(offset)) at.set(offset, { offset: null, computedOffset: offset, easing: 'linear', composite: 'auto' });
+          at.get(offset)[name] = String(v);
+        });
+      }
+      list = [...at.values()].sort((a, b) => a.computedOffset - b.computedOffset);
+      const offsets = many(src.offset), easings = many(src.easing), composites = many(src.composite);
+      list.forEach((f, i) => {
+        if (i < offsets.length && offsets[i] !== null) f.offset = _animNumber(offsets[i], 'offset');
+        if (easings.length) f.easing = String(easings[i % easings.length]);
+        if (composites.length) f.composite = String(composites[i % composites.length]);
+      });
+    }
+    if (list.some(f => f.offset !== null && !(f.offset >= 0 && f.offset <= 1))) throw new TypeError('Offsets must be from 0 to 1');
+    list.forEach(f => { f.computedOffset = f.offset; });
+    if (list.length && list[list.length - 1].computedOffset === null) list[list.length - 1].computedOffset = 1;
+    if (list.length > 1 && list[0].computedOffset === null) list[0].computedOffset = 0;
+    for (let i = 0; i < list.length; ++i) {
+      if (list[i].computedOffset !== null) continue;
+      let to = i;
+      while (list[to].computedOffset === null) ++to;
+      const from = list[i - 1].computedOffset, step = (list[to].computedOffset - from) / (to - i + 1);
+      for (let n = 1; i < to; ++i, ++n) list[i].computedOffset = from + step * n;
+    }
+    return list;
+  }
+  class AnimationEffect {
+    getTiming() { return Object.assign({}, this._timing); }
+    updateTiming(t) {
+      this._timing = _animTiming(this._timing, t);
+      if (this._animation) this._animation._changed(false);
+    }
+    _active() { const t = this._timing; return t.duration === 'auto' || !t.duration || !t.iterations ? 0 : t.duration * t.iterations; }
+    _end() { return Math.max(0, this._timing.delay + this._active() + this._timing.endDelay); }
+    getComputedTiming() {
+      const t = this.getTiming(), local = this._animation ? this._animation.currentTime : null, active = this._active(), end = this._end();
+      if (t.fill === 'auto') t.fill = 'none';
+      if (t.duration === 'auto') t.duration = 0;
+      const o = Object.assign(t, { activeDuration: active, endTime: end, localTime: local, progress: null, currentIteration: null });
+      if (local === null) return o;
+      const back = this._animation.playbackRate < 0, at = local - t.delay;
+      const before = at < 0 || (back && at === 0), after = !before && (at > active || (!back && at === active));
+      if ((before && !/backwards|both/.test(t.fill)) || (after && !/forwards|both/.test(t.fill))) return o;
+      const overall = (before ? 0 : after ? t.iterations : t.duration ? at / t.duration : 0) + t.iterationStart;
+      let it = Math.floor(overall), p = overall === Infinity ? 1 : overall - it;
+      if ((after || at === active) && !before && p === 0 && t.iterations > 0) { p = 1; --it; }
+      const turned = t.direction === 'reverse' || (t.direction === 'alternate' && it % 2 === 1) || (t.direction === 'alternate-reverse' && it % 2 === 0);
+      o.currentIteration = it;
+      o.progress = turned ? 1 - p : p;
+      return o;
+    }
+  }
+  class KeyframeEffect extends AnimationEffect {
+    constructor(target, keyframes, options) {
+      super();
+      if (target instanceof KeyframeEffect) {
+        keyframes = target._frames; options = target._timing; target = target._target;
+      }
+      const o = options !== null && typeof options === 'object' ? options : {};
+      this._target = target || null;
+      this._pseudo = o.pseudoElement || null;
+      this.composite = o.composite || 'replace';
+      this.iterationComposite = o.iterationComposite || 'replace';
+      this._timing = _animTiming({ delay: 0, endDelay: 0, fill: 'auto', iterationStart: 0, iterations: 1, duration: 'auto', direction: 'normal', easing: 'linear' }, options);
+      this._frames = _animKeyframes(keyframes);
+    }
+    get target() { return this._target; }
+    set target(v) {
+      const a = this._animation;
+      if (a) a._leave();
+      this._target = v || null;
+      if (a) a._changed(false);
+    }
+    get pseudoElement() { return this._pseudo; }
+    set pseudoElement(v) {
+      if (this._animation) this._animation._leave();
+      this._pseudo = v || null;
+      if (this._animation) this._animation._changed(false);
+    }
+    getKeyframes() { return this._frames.map(f => Object.assign({}, f)); }
+    setKeyframes(k) {
+      this._frames = _animKeyframes(k);
+      if (this._animation) { this._animation._leave(); this._animation._changed(false); }
+    }
+    _names() {
+      const s = new Set();
+      for (const f of this._frames) for (const k in f) if (k !== 'offset' && k !== 'computedOffset' && k !== 'easing' && k !== 'composite') s.add(k);
+      return s;
+    }
+  }
+  const _animRunning = new Map(); // by number, as long as the end is still to come
+  const _animOf = new WeakMap();  // those of an element that run or still have an effect
+  const _animLater = () => {
+    const d = { done: false };
+    d.promise = new Promise((resolve, reject) => { d.resolve = resolve; d.reject = reject; });
+    d.promise.catch(() => {});
+    return d;
+  };
   class Animation extends G.EventTarget {
     constructor(effect, timeline) {
       super();
-      this.effect = effect || null;
-      this.timeline = timeline || null;
       this.id = '';
-      this.playState = 'finished';
-      this.playbackRate = 1;
-      this.startTime = 0;
-      this.currentTime = 0;
-      this.onfinish = null;
-      this.oncancel = null;
-      this.finished = Promise.resolve(this);
-      this.ready = Promise.resolve(this);
+      this.timeline = timeline === undefined ? _animTimeline : timeline;
+      this.replaceState = 'active';
+      this.onfinish = this.oncancel = this.onremove = null;
+      this._start = this._hold = null;
+      this._rate = 1;
+      this._number = 0;
+      this._ready = Promise.resolve(this);
+      this._finished = _animLater();
+      this._effect = null;
+      this.effect = effect === undefined ? null : effect;
     }
-    play() { this.playState = 'running'; }
-    pause() { this.playState = 'paused'; }
+    get effect() { return this._effect; }
+    set effect(e) {
+      if (this._effect) { this._leave(); this._effect._animation = null; }
+      if (e && e._animation && e._animation !== this) e._animation.effect = null;
+      this._effect = e || null;
+      if (e) e._animation = this;
+      this._changed(false);
+    }
+    get ready() { return this._ready; }
+    get finished() { return this._finished.promise; }
+    get pending() { return false; }
+    _end() { return this._effect ? this._effect._end() : 0; }
+    get currentTime() { return this._hold !== null ? this._hold : this._start === null ? null : (_animClock() - this._start) * this._rate; }
+    set currentTime(v) {
+      if (v === null) {
+        if (this.currentTime !== null) throw new TypeError('The time cannot be unset');
+        return;
+      }
+      v = _animNumber(v, 'currentTime');
+      if (this._hold !== null || this._start === null || !this._rate) this._hold = v;
+      else this._start = _animClock() - v / this._rate;
+      this._changed(true);
+    }
+    get startTime() { return this._start; }
+    set startTime(v) {
+      const now = this.currentTime;
+      this._start = v === null ? null : _animNumber(v, 'startTime');
+      this._hold = v === null || !this._rate ? now : null;
+      this._changed(true);
+    }
+    get playbackRate() { return this._rate; }
+    set playbackRate(v) {
+      const now = this.currentTime;
+      this._rate = _animNumber(v, 'playbackRate');
+      if (now !== null) this.currentTime = now;
+    }
+    updatePlaybackRate(v) { this.playbackRate = v; }
+    get playState() {
+      const now = this.currentTime;
+      if (now === null) return 'idle';
+      if (this._start === null) return 'paused';
+      return (this._rate > 0 && now >= this._end()) || (this._rate < 0 && now <= 0) ? 'finished' : 'running';
+    }
+    play() {
+      const end = this._end(), rate = this._rate;
+      let now = this.currentTime;
+      if (rate >= 0 && (now === null || now < 0 || now >= end)) now = 0;
+      else if (rate < 0 && (now === null || now <= 0 || now > end)) {
+        if (end === Infinity) throw new G.DOMException('The animation has no end', 'InvalidStateError');
+        now = end;
+      }
+      this._start = rate ? _animClock() - now / rate : _animClock();
+      this._hold = rate ? null : now;
+      this._changed(false);
+    }
+    pause() {
+      if (this.playState === 'paused') return;
+      let now = this.currentTime;
+      if (now === null) {
+        now = this._rate >= 0 ? 0 : this._end();
+        if (now === Infinity) throw new G.DOMException('The animation has no end', 'InvalidStateError');
+      }
+      this._hold = now;
+      this._start = null;
+      this._changed(false);
+    }
+    reverse() {
+      const rate = this._rate;
+      this._rate = -rate;
+      if (this.currentTime !== null && this._start !== null && this._hold === null) this._start = _animClock() - (_animClock() - this._start) * rate / this._rate;
+      try { this.play(); } catch (e) { this._rate = rate; throw e; }
+    }
     finish() {
-      this.playState = 'finished';
-      const ev = new G.Event('finish');
-      if (typeof this.onfinish === 'function') this.onfinish(ev);
-      this.dispatchEvent(ev);
+      const end = this._end();
+      if (!this._rate || (this._rate > 0 && end === Infinity)) throw new G.DOMException('The animation has no end', 'InvalidStateError');
+      this._hold = this._rate > 0 ? end : 0;
+      this._start = _animClock() - this._hold / this._rate;
+      this._changed(true);
     }
     cancel() {
-      this.playState = 'idle';
-      const ev = new G.Event('cancel');
-      if (typeof this.oncancel === 'function') this.oncancel(ev);
-      this.dispatchEvent(ev);
+      if (this.currentTime !== null) {
+        if (!this._finished.done) this._finished.reject(new G.DOMException('The animation was canceled', 'AbortError'));
+        this._finished = _animLater();
+        this._tell('cancel', null);
+      }
+      this._start = this._hold = null;
+      this._show('idle');
     }
-    reverse() { this.playbackRate = -this.playbackRate; }
-    commitStyles() {}
-    persist() {}
+    commitStyles() {
+      const e = this._effect, t = e && e._target;
+      if (!t || !t.style || e._pseudo) throw new G.DOMException('There is no element with styles', 'NoModificationAllowedError');
+      const now = G.getComputedStyle(t);
+      for (const k of e._names()) { const v = k.startsWith('--') ? now.getPropertyValue(k) : now[k]; if (v) k.startsWith('--') ? t.style.setProperty(k, v) : (t.style[k] = v); }
+    }
+    persist() { this.replaceState = 'persisted'; }
+    _tell(type, time) {
+      const ev = new AnimationPlaybackEvent(type, { currentTime: time, timelineTime: _animClock() });
+      const send = () => {
+        if (typeof this['on' + type] === 'function') this['on' + type](ev);
+        this.dispatchEvent(ev);
+      };
+      if (this._due) _animTold.push(send); else G.setTimeout(send, 0);
+    }
+    // Brings the state of the promise and of what is shown in line with the times
+    _changed(seek) {
+      const rate = this._rate, end = this._end();
+      if (this._start !== null) {
+        const now = seek && this._hold !== null ? this._hold : (_animClock() - this._start) * rate;
+        if (rate > 0 && (now >= end || this._due)) this._hold = seek ? now : Math.max(this._hold ?? end, end);
+        else if (rate < 0 && (now <= 0 || this._due)) this._hold = seek ? now : Math.min(this._hold ?? 0, 0);
+        else if (rate) {
+          if (seek && this._hold !== null) this._start = _animClock() - this._hold / rate;
+          this._hold = null;
+        }
+      }
+      const state = this._start !== null && this._hold !== null && rate ? 'finished' : this.playState;
+      if (state === 'finished' && !this._finished.done) {
+        this._finished.done = true;
+        this._finished.resolve(this);
+        this._tell('finish', this.currentTime);
+      } else if (state !== 'finished' && this._finished.done) {
+        this._finished = _animLater();
+      }
+      this._show(state);
+    }
+    // Earlier ones that this one covers completely have no effect any more
+    _cover() {
+      const e = this._effect, set = e && _animOf.get(e._target);
+      if (!set || !this._number || this.playState !== 'finished') return;
+      const names = e._names();
+      for (const a of [...set]) {
+        if (a._number >= this._number || a.playState !== 'finished' || a.replaceState !== 'active' || a._effect._pseudo !== e._pseudo || [...a._effect._names()].some(k => !names.has(k))) continue;
+        a.replaceState = 'removed';
+        a._leave();
+        a._tell('remove', a.currentTime);
+      }
+    }
+    _leave() {
+      const t = this._effect && this._effect._target, set = t && _animOf.get(t);
+      if (this._number) { _H.__brwsr_animation_drop(this._number); _animRunning.delete(this._number); }
+      if (set) set.delete(this);
+      this._number = 0;
+    }
+    _show(state) {
+      const e = this._effect, t = e && e._target, fill = e ? e._timing.fill : '';
+      const kept = !e || state !== 'finished' || fill === 'both' || fill === (this._rate < 0 ? 'backwards' : 'forwards') ||
+        (this._rate < 0 ? this.currentTime > e._timing.delay : this.currentTime < e._timing.delay + e._active());
+      if (state === 'idle' || !t || !kept || this.replaceState === 'removed' || typeof _H.__brwsr_animation_set !== 'function') return this._leave();
+      const o = e._timing, first = !this._number;
+      const frames = first ? e._frames.map(f => {
+        const out = [f.computedOffset, f.easing];
+        for (const k in f) if (k !== 'offset' && k !== 'computedOffset' && k !== 'easing' && k !== 'composite') out.push(k, f[k]);
+        return out;
+      }) : null;
+      const pseudo = e._pseudo ? String(e._pseudo).replace(/^:(?!:)/, '::') : '';
+      const number = _H.__brwsr_animation_set(this._number, t, pseudo, frames,
+        [o.duration === 'auto' ? 0 : o.duration, o.delay, o.iterations, _animDirections.indexOf(o.direction), Math.max(0, _animFills.indexOf(o.fill))], String(o.easing),
+        [this._hold === null ? this._start : NaN, this._hold === null ? NaN : this._hold, this._rate, e._end()]);
+      if (!number) return;
+      this._number = number;
+      if (state === 'running') _animRunning.set(number, this); else _animRunning.delete(number);
+      let set = _animOf.get(t);
+      if (!set) _animOf.set(t, set = new Set());
+      set.add(this);
+      if (state === 'finished' && set.size > 1) G.setTimeout(() => this._cover(), 0);
+    }
   }
-  G.KeyframeEffect = KeyframeEffect;
-  G.Animation = Animation;
-  Element.prototype.animate = function(keyframes, options) {
-    const anim = new Animation(new KeyframeEffect(this, keyframes, options), null);
-    Promise.resolve().then(() => anim.finish());
-    return anim;
+  // First each one that ended; then 0, when the promises are through, for the events
+  _H.__brwsr_animation_ended = number => {
+    if (!number) { for (const send of _animTold.splice(0)) send(); return; }
+    const a = _animRunning.get(number);
+    if (!a) return;
+    a._due = true;
+    try { a._changed(false); } finally { a._due = false; }
   };
-  Element.prototype.getAnimations = function() { return []; };
-  Document.prototype.getAnimations = function() { return []; };
+  Object.assign(G, { KeyframeEffect, AnimationEffect, Animation, AnimationPlaybackEvent, AnimationTimeline, DocumentTimeline });
+  Element.prototype.animate = function(keyframes, options) {
+    const a = new Animation(new KeyframeEffect(this, keyframes, options), options && options.timeline !== undefined ? options.timeline : undefined);
+    if (options && options.id !== undefined) a.id = String(options.id);
+    a.play();
+    return a;
+  };
+  const _animSorted = list => list.sort((a, b) => a._number - b._number);
+  Element.prototype.getAnimations = function(options) {
+    const of = el => [...(_animOf.get(el) || [])];
+    let list = of(this);
+    if (options && options.subtree) for (const el of this.querySelectorAll('*')) list = list.concat(of(el));
+    else list = list.filter(a => !a._effect._pseudo);
+    return _animSorted(list);
+  };
+  Document.prototype.getAnimations = function() {
+    return _animSorted([...this.querySelectorAll('*')].flatMap(el => [...(_animOf.get(el) || [])]));
+  };
 
   // WebGL 1.0 & 2.0 lazy-loaded on first access via kLazyWebGL
   HTMLElement.prototype.getContext = function(type, attrs) {
@@ -20253,6 +20564,46 @@ std::string_view byte_arg(const JSVal* a, u32 argc) {
 }
 
 // (bytes, name, flags, state): the text, null if it is fatal. Flags: 1 = fatal, 2 = keep a byte order mark, 4 = more follows
+JSVal js_set_animation(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
+    auto* br = get_bridge(r);
+    Node* target = br && br->animations && br->animations->set && argc > 6 ? unwrap_node(r, a[1]) : nullptr;
+    if (!target || !target->is_element() || !isNum(a[0]) || !isTag(a[4], TAG_ARR) || !isTag(a[6], TAG_ARR)) return fromNum(0);
+    auto number = [&](JSVal list, u32 i) { const JSVal v = r->arrGetAt(asPtr<JSArray>(list), i); return isNum(v) ? asNum(v) : 0.0; };
+    JsEngine::ScriptAnimation out;
+    out.target = target;
+    out.pseudo = r->toString(a[2]);
+    if (isTag(a[3], TAG_ARR)) {
+        KeyframesRule rule;
+        for (u32 i = 0; i < asPtr<JSArray>(a[3])->len; ++i) {
+            const JSVal frame = r->arrGetAt(asPtr<JSArray>(a[3]), i);
+            if (!isTag(frame, TAG_ARR)) continue;
+            KeyframeStop& stop = rule.stops.emplace_back();
+            stop.offset = static_cast<float>(number(frame, 0));
+            std::string css = "animation-timing-function:" + r->toString(r->arrGetAt(asPtr<JSArray>(frame), 1));
+            for (u32 k = 2; k + 1 < asPtr<JSArray>(frame)->len; k += 2) {
+                const std::string name = r->toString(r->arrGetAt(asPtr<JSArray>(frame), k));
+                css += ";" + (name == "cssOffset" ? std::string("offset") : style_key_to_css(name)) + ":" + r->toString(r->arrGetAt(asPtr<JSArray>(frame), k + 1));
+            }
+            stop.declarations = parse_inline_style(css);
+        }
+        out.keyframes = std::make_shared<const KeyframesRule>(std::move(rule));
+    }
+    AnimationStyle t;
+    t.durations = {static_cast<float>(number(a[4], 0) * 0.001)};
+    t.delays = {static_cast<float>(number(a[4], 1) * 0.001)};
+    t.iterations = {static_cast<float>(number(a[4], 2))};
+    t.directions = {static_cast<AnimationDirection>(std::clamp(number(a[4], 3), 0.0, 3.0))};
+    t.fills = {static_cast<AnimationFill>(std::clamp(number(a[4], 4), 0.0, 3.0))};
+    t.timings.emplace_back().kind = TimingFunction::Kind::Linear;
+    parse_timing_function(trim_view(r->toString(a[5])), t.timings[0]);
+    out.timing = std::make_shared<const AnimationStyle>(std::move(t));
+    out.start = number(a[6], 0);
+    out.hold = number(a[6], 1);
+    out.rate = number(a[6], 2);
+    out.end = number(a[6], 3);
+    return fromNum(static_cast<double>(br->animations->set(static_cast<uint64_t>(std::max(0.0, asNum(a[0]))), std::move(out))));
+}
+
 JSVal js_decode_bytes(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     uint8_t* saved = nullptr;
     size_t size = 0;
@@ -23638,6 +23989,17 @@ void init_dom_bindings(DomBridge* b) {
         for (const float v : {m.x, m.y, m.width, m.height, m.left, m.top, m.view_w, m.view_h}) arr->data[at++] = fromNum(v);
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_scroll_metrics"));
+    set_hook(b, rt, "__brwsr_animation_clock", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        return fromNum(br && br->animations && br->animations->clock ? br->animations->clock() : 0.0);
+    }, "__brwsr_animation_clock"));
+    set_hook(b, rt, "__brwsr_animation_drop", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (br && br->animations && br->animations->drop && argc > 0 && isNum(a[0])) br->animations->drop(static_cast<uint64_t>(asNum(a[0])));
+        return JS_UNDEF;
+    }, "__brwsr_animation_drop"));
+    // (number or 0, element, pseudo-element, keyframes or null, timing, easing, [start, hold, rate, end]) -> number
+    set_hook(b, rt, "__brwsr_animation_set", make_native_fn(rt, js_set_animation, "__brwsr_animation_set"));
     // (element, offset parent or null) -> [x, y] or null
     set_hook(b, rt, "__brwsr_offset", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -25343,6 +25705,7 @@ struct JsEngine::Impl {
     JsEngine::FrameFragmentHandler frame_fragment_handler;
     JsEngine::HistoryHandlers history;
     JsEngine::ScrollHandlers scrolling;
+    JsEngine::AnimationHandlers animations;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
@@ -25742,6 +26105,8 @@ void JsEngine::set_link_handler(LinkHandler fn) {
 
 void JsEngine::set_scroll_handlers(ScrollHandlers handlers) { _impl->scrolling = std::move(handlers); }
 
+void JsEngine::set_animation_handlers(AnimationHandlers handlers) { _impl->animations = std::move(handlers); }
+
 void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
 }
@@ -26046,6 +26411,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.frame_fragment_handler = &frame_fragment_handler;
     st->bridge.history = &history;
     st->bridge.scrolling = &scrolling;
+    st->bridge.animations = &animations;
     st->bridge.media_op_handler = &media_op_handler;
     st->bridge.media_append_handler = &media_append_handler;
     st->bridge.audio_decode_handler = &audio_decode_handler;
@@ -27340,6 +27706,16 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
     });
 }
 
+void JsEngine::script_animation_ended(Node* target, uint64_t id) {
+    const auto state = _impl->of(target);
+    for (const uint64_t step : {id, uint64_t{0}}) host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal arg = fromNum(static_cast<double>(step));
+        rt.call(get_hook(&br, &rt, "__brwsr_animation_ended"), JS_UNDEF, &arg, 1);
+        if (rt.callDepth == 0) rt.drainMicrotasks();
+        return true;
+    });
+}
+
 bool JsEngine::dispatch_animation_event(Node* target, std::string_view event_type, std::string_view name, double elapsed, std::string_view pseudo) {
     const bool transition = event_type.starts_with("transition");
     return host_call(_impl->of(target), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
@@ -28215,6 +28591,7 @@ void JsEngine::set_ready_state(Node*, std::string_view, std::string_view) {}
 void JsEngine::set_url_handler(UrlHandler) {}
 void JsEngine::set_history_handlers(HistoryHandlers) {}
 void JsEngine::set_scroll_handlers(ScrollHandlers) {}
+void JsEngine::set_animation_handlers(AnimationHandlers) {}
 void JsEngine::set_link_handler(LinkHandler) {}
 void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
@@ -28261,6 +28638,7 @@ void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }
+void JsEngine::script_animation_ended(Node*, uint64_t) {}
 bool JsEngine::dispatch_animation_event(Node*, std::string_view, std::string_view, double, std::string_view) { return false; }
 bool JsEngine::dispatch_mouse_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
 bool JsEngine::dispatch_wheel_event(Node*, const DomWheelEvent&) { return true; }

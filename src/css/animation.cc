@@ -391,19 +391,20 @@ bool animation_property_text(const ComputedStyle& st, PropId pid, std::string& o
     return true;
 }
 
-AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local) {
+AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards) {
     AnimationMoment m;
     m.elapsed = std::max(0.0, local);
     const double duration = AnimationStyle::at(a.durations, index, 0.0f), iterations = AnimationStyle::at(a.iterations, index, 1.0f);
     const AnimationFill fill = AnimationStyle::at(a.fills, index, AnimationFill::None);
     const double end = duration > 0.0 && iterations > 0.0 ? duration * iterations : 0.0;
     double overall = 0.0;
-    if (local < 0.0) {
+    const double edge = backwards ? 1e-6 : 0.0; // the ends belong to what comes next
+    if (local < 0.0 || (backwards && local <= edge)) {
         m.in_effect = fill == AnimationFill::Backwards || fill == AnimationFill::Both;
-    } else if (local < end) {
+    } else if (local < end + edge) {
         m.phase = AnimationMoment::Phase::Active;
         m.in_effect = true;
-        overall = local / duration;
+        overall = std::min(local / duration, iterations);
     } else {
         m.phase = AnimationMoment::Phase::After;
         m.in_effect = fill == AnimationFill::Forwards || fill == AnimationFill::Both;
@@ -413,7 +414,7 @@ AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double l
     if (std::isinf(overall)) {
         iteration = 0.0;
         progress = 1.0;
-    } else if (m.phase == AnimationMoment::Phase::After && progress == 0.0 && iteration > 0.0) {
+    } else if (overall == iterations && progress == 0.0 && iteration > 0.0) {
         iteration -= 1.0;
         progress = 1.0;
     }
@@ -949,12 +950,14 @@ void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const Comp
         const KeyframeEffect::Stop *from = nullptr, *to = nullptr;
         for (const KeyframeEffect::Stop& s : effect.stops) {
             if (!(s.fields & bit)) continue;
-            if (s.offset <= progress && s.offset < 1.0f) from = &s;
+            if (s.offset <= std::max(progress, 0.0f) && s.offset < 1.0f) from = &s;
             else if (!to) to = &s;
         }
         const float x0 = from ? from->offset : 0.0f, x1 = to ? to->offset : 1.0f;
         const TimingFunction& timing = from ? from->timing : effect.timing;
-        const float t = timing.at(std::clamp((progress - x0) / (x1 - x0), 0.0f, 1.0f));
+        // The easing of a whole animation may leave its range
+        const float way = (progress - x0) / (x1 - x0);
+        const float t = progress < 0.0f || progress > 1.0f ? way : timing.at(std::clamp(way, 0.0f, 1.0f));
         kOps[f].mix(st, from ? *from->style : base, to ? *to->style : base, t, c);
     }
 }

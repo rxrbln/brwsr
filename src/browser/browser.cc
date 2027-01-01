@@ -536,6 +536,9 @@ void Browser::close_document() {
     _find_active = -1;
     _animated_nodes.clear();
     _animations.clear();
+    _script_animations.clear();
+    _script_animated.clear();
+    _script_ends.clear();
     _animation_events.clear();
     _layout.reset();
     _truncated_layout_reported = _retry_truncated_layout = false;
@@ -1304,6 +1307,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (_dnd.source.get() == n) { _dnd.source = nullptr; _dnd.active = false; }
         if (_dnd.current_target.get() == n) { _dnd.current_target = nullptr; _dnd.drop_accepted = false; }
         _transitions.erase(n);
+        forget_script_animations(n);
         if (_animations.erase(n) > 0) _animated_nodes.erase(std::remove(_animated_nodes.begin(), _animated_nodes.end(), n), _animated_nodes.end());
         if (n->owner_doc && n->owner_doc != _doc.get()) {
             for (auto& kv : _iframes) {
@@ -1838,6 +1842,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                              [this](Node& n, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how) {
                                  scroll_into_view(n, block, inline_, how);
                              }});
+    _js.set_animation_handlers({[this] { return _anim_time_sec * 1000.0; },
+                                [this](uint64_t id, JsEngine::ScriptAnimation&& a) { return set_script_animation(id, std::move(a)); },
+                                [this](uint64_t id) { drop_script_animation(id); }});
     _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
         // Disconnected elements have no rendered box or document style; never trigger a full restyle for them.

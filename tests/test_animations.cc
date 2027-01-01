@@ -202,6 +202,52 @@ void test_loader_goes_away() {
     CHECK(p.expect(p.css("loader", "visibility"), "hidden") && near(p.number("first", "opacity"), 1.0f));
 }
 
+// Web Animations 1: what animate() shows, its times, events and promises. The values are those of Chromium.
+void test_script_animations() {
+    Animated p("<style>body { margin: 0 } #d { width: 50px; height: 20px }</style><div id=d></div><div id=e></div><script>var ev = [];"
+               "const op = () => (+getComputedStyle(d).opacity).toFixed(2), paused = (k, o) => { const a = d.animate(k, o); a.pause(); return a; }</script>");
+    auto is = [&](const char* js, const char* want) { return p.expect(p.eval(js), want); };
+    CHECK(is("a = d.animate({opacity: [0, 0]}, {duration: 0, fill: 'forwards'}); r = [op(), d.getAnimations().length, a.playState, a.currentTime, a.replaceState]; a.cancel(); r + ' ' + [op(), a.playState, a.currentTime, d.getAnimations().length]",
+             "0.00,1,finished,0,active 1.00,idle,,0"));
+    CHECK(is("a = paused([{opacity: 0}, {opacity: 1}], {duration: 1000}); a.currentTime = 250; r = [op(), a.playState, a.effect.getComputedTiming().progress, a.effect.getComputedTiming().endTime]; a.playbackRate = 2; r.push(a.currentTime);"
+             "a.finish(); r.push(op(), a.playState, a.currentTime, d.getAnimations().length); r + ''", "0.25,paused,0.25,1000,250,1.00,finished,1000,0"));
+    CHECK(is("a = paused([{opacity: 0}, {opacity: .5, offset: .25}, {opacity: 1}], {duration: 100, iterations: 3, direction: 'alternate', delay: 50, fill: 'both'});"
+             "r = [0, 50, 75, 160, 175, 260, 350, 500].map(x => { a.currentTime = x; return op() + '/' + a.effect.getComputedTiming().currentIteration; }).join(' '); a.cancel(); r",
+             "0.00/0 0.00/0 0.50/0 0.93/1 0.83/1 0.20/2 1.00/2 1.00/2"));
+    CHECK(is("a = paused({opacity: [0, 1], easing: 'steps(2)'}, {duration: 100, easing: 'cubic-bezier(0, 0, 1, 1)'}); a.currentTime = 60; r = op(); a.cancel(); r", "0.50"));
+    CHECK(is("a = paused({width: ['0px', '100px']}, {duration: 100, easing: 'cubic-bezier(.3, 2, .6, 2)'}); a.currentTime = 60; r = parseFloat(getComputedStyle(d).width).toFixed(0); a.cancel(); r", "165"));
+    CHECK(is("['none', 'forwards', 'backwards', 'both'].map(fill => { a = paused({opacity: [.1, .7]}, {duration: 100, fill}); a.playbackRate = -1;"
+             "r = [-10, 0, 50, 100, 110].map(t => { a.currentTime = t; return op() + '/' + a.effect.getComputedTiming().progress; }); a.cancel(); return r; }).join(' ')",
+             "1.00/null,1.00/null,0.40/0.5,0.70/1,1.00/null 1.00/null,1.00/null,0.40/0.5,0.70/1,0.70/1 0.10/0,0.10/0,0.40/0.5,0.70/1,1.00/null 0.10/0,0.10/0,0.40/0.5,0.70/1,0.70/1"));
+    CHECK(is("a = paused({opacity: 0}, 100); a.currentTime = 50; r = op() + a.effect.getKeyframes()[0].computedOffset; a.cancel(); r", "0.501"));
+    CHECK(is("new KeyframeEffect(d, [{left: '1px'}, {left: '2px', marginTop: '3px'}, {left: '4px', offset: .9, easing: 'ease'}, {left: '5px'}], 5).getKeyframes().map(k => [k.offset, k.computedOffset, k.easing, k.left, k.marginTop]).join(' ')",
+             ",0,linear,1px, ,0.45,linear,2px,3px 0.9,0.9,ease,4px, ,1,linear,5px,"));
+    CHECK(is("new KeyframeEffect(d, {left: ['1px', '2px', '3px'], opacity: [0, 1], offset: [0, .2]}, 5).getKeyframes().map(k => [k.computedOffset, k.left, k.opacity]).join(' ')", "0,1px,0 0.2,2px, 1,3px,1"));
+    CHECK(is("[() => d.animate([{offset: 2}], 1), () => d.animate([{offset: .5}, {offset: .2}], 1), () => d.animate(null, -1), () => d.animate(null, {iterations: -1}),"
+             "() => { a = d.animate([], {duration: 1, iterations: Infinity}); try { a.finish(); } finally { a.cancel(); } }, () => d.animate(5), () => d.animate([], {fill: 'x'})].map(f => { try { f(); return 'ok'; } catch (e) { return e.name; } }).join()",
+             "TypeError,TypeError,TypeError,TypeError,InvalidStateError,TypeError,TypeError"));
+    CHECK(is("a = d.animate({opacity: [.2, .2]}, {duration: 0, fill: 'forwards'}); b = d.animate({opacity: [.4, .4]}, {duration: 0, fill: 'forwards'}); r = [op(), d.getAnimations().length]; b.cancel(); r.push(op(), d.getAnimations().length, a.replaceState);"
+             "a.commitStyles(); a.cancel(); r.push(d.style.opacity); d.style.opacity = ''; r + ''", "0.40,2,0.20,1,active,0.2"));
+    CHECK(is("a = paused({transform: ['translateX(0)', 'translateX(100px)'], backgroundColor: ['#000', '#fff']}, 100); a.currentTime = 50; r = [getComputedStyle(d).transform, getComputedStyle(d).backgroundColor, d.getBoundingClientRect().x].join(' '); a.cancel(); r",
+             "matrix(1, 0, 0, 1, 50, 0) rgb(128, 128, 128) 50"));
+
+    p.eval("x = d.animate({opacity: [1, 0]}, {duration: 200, fill: 'forwards'}); x.onfinish = v => ev.push('on ' + v.constructor.name + v.currentTime); x.addEventListener('finish', () => ev.push('finish')); x.finished.then(a => ev.push('then ' + (a === x)));"
+           "y = e.animate({opacity: [1, 0]}, 5000); y.finished.catch(v => ev.push(v.name)); y.oncancel = v => ev.push('cancel ' + v.currentTime); z = e.animate([], {duration: 150}); z.onfinish = () => ev.push('empty')");
+    p.run(0.1);
+    CHECK(near(p.number("d", "opacity"), 0.5f, 0.06f) && is("[x.playState, document.getAnimations().length]", "running,3"));
+    p.eval("y.cancel()");
+    p.run(0.15);
+    CHECK(is("ev.join()", "AbortError,cancel null,empty,then true,on AnimationPlaybackEvent200,finish") && is("[op(), x.playState, d.getAnimations().length]", "0.00,finished,1"));
+    // A later one that covers it takes its place
+    p.eval("w = d.animate({opacity: [0, .7]}, {duration: 50, fill: 'forwards'}); x.onremove = () => ev.push('removed')");
+    p.run(0.1);
+    CHECK(is("[x.replaceState, w.replaceState, ev.pop(), d.getAnimations().length, op()]", "removed,active,removed,1,0.70"));
+    // Backwards, and away from the page
+    p.eval("ev = []; w.reverse(); w.onfinish = () => ev.push('back ' + w.currentTime); q = document.createElement('p'); q.animate([], 30).onfinish = () => ev.push('alone')");
+    p.run(0.1);
+    CHECK(is("[ev.sort().join(), op(), d.getAnimations().length]", "alone,back 0,1.00,0"));
+}
+
 } // namespace
 
 void run_animation_tests() {
@@ -212,4 +258,5 @@ void run_animation_tests() {
     test_size_transitions();
     test_inherited_effects();
     test_loader_goes_away();
+    test_script_animations();
 }

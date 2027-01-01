@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "css/animation.h"
 #include "gfx/display_list.h"
 #include "html/dom.h"
 
@@ -159,6 +160,19 @@ public:
         std::function<void(Node& n, float x, float y, ScrollBehavior how)> scroll_to;
         std::function<void(Node& n, ScrollAlign block, ScrollAlign inline_, ScrollBehavior how)> into_view;
     };
+    // What animate() makes (Web Animations 1); times are in ms on the clock of the animations
+    struct ScriptAnimation {
+        Node* target = nullptr;
+        std::string pseudo;
+        std::shared_ptr<const KeyframesRule> keyframes; // null = as before
+        std::shared_ptr<const AnimationStyle> timing;
+        double start = 0.0, hold = 0.0, rate = 1.0, end = 0.0; // one of start and hold is NaN
+    };
+    struct AnimationHandlers {
+        std::function<double()> clock;
+        std::function<uint64_t(uint64_t id, ScriptAnimation&& a)> set; // 0 = a new one; returns its number
+        std::function<void(uint64_t id)> drop;
+    };
     using ComputedStyleQuery = std::function<bool(Node* n, std::string_view prop, std::string_view pseudo, std::string& out_value)>;
     using EnumerateDevicesHandler = std::function<std::string()>;
     using CaptureOpenHandler = std::function<bool(std::string_view stream_id, bool want_video, bool want_audio, bool is_screen)>;
@@ -209,6 +223,7 @@ public:
     void set_hit_query(HitQuery fn);
     void set_text_rects_query(TextRectsQuery fn);
     void set_scroll_handlers(ScrollHandlers handlers);
+    void set_animation_handlers(AnimationHandlers handlers);
     void set_computed_style_query(ComputedStyleQuery fn);
     void set_enumerate_devices_handler(EnumerateDevicesHandler fn);
     void set_capture_open_handler(CaptureOpenHandler fn);
@@ -280,6 +295,7 @@ public:
     std::string element_nonce(const Node& element) const; // its [[CryptographicNonce]]
     void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);
+    void script_animation_ended(Node* target, uint64_t id);
     bool dispatch_animation_event(Node* target, std::string_view event_type, std::string_view name, double elapsed, std::string_view pseudo);
     bool dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
     // Returns false if a script stopped the scroll

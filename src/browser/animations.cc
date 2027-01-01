@@ -27,7 +27,49 @@ const Node* parent_of(const Node* n) { return n->parent ? n->parent : n->shadow_
 
 } // namespace
 
-bool Browser::is_animated(const Node* n, const ComputedStyle* st) const { return (st && wants_animation(*st)) || _animations.count(n) > 0; }
+bool Browser::is_animated(const Node* n, const ComputedStyle* st) const { return (st && wants_animation(*st)) || _animations.count(n) > 0 || _script_animated.count(n) > 0; }
+
+// A new number starts an animation, a known one changes its times
+uint64_t Browser::set_script_animation(uint64_t id, JsEngine::ScriptAnimation&& a) {
+    if (!a.target || !a.timing) return 0;
+    auto it = _script_animations.find(id);
+    if (it == _script_animations.end()) {
+        if (!a.keyframes) return 0;
+        it = _script_animations.emplace(++_script_animation_id, ScriptAnimation{}).first;
+        it->second.node = NodeRef(a.target);
+        _script_animated[a.target].push_back(it->first);
+    }
+    ScriptAnimation& e = it->second;
+    if (!a.keyframes) a.keyframes = std::move(e.keyframes);
+    static_cast<JsEngine::ScriptAnimation&>(e) = std::move(a);
+    e.told = false;
+    if (Node* n = e.node.get(); n && n->connected && n->owner_doc) n->owner_doc->mark_style_dirty(n, false);
+    _has_active_animations = true;
+    return it->first;
+}
+
+void Browser::drop_script_animation(uint64_t id) {
+    const auto it = _script_animations.find(id);
+    if (it == _script_animations.end()) return;
+    Node* n = it->second.node.get();
+    _script_animations.erase(it);
+    if (const auto of = n ? _script_animated.find(n) : _script_animated.end(); of != _script_animated.end()) {
+        std::erase(of->second, id);
+        if (of->second.empty()) _script_animated.erase(of);
+    }
+    if (n && n->connected && n->owner_doc) n->owner_doc->mark_style_dirty(n, false);
+}
+
+void Browser::forget_script_animations(const Node* n) {
+    const auto it = _script_animated.find(n);
+    if (it == _script_animated.end()) return;
+    for (const uint64_t id : it->second) _script_animations.erase(id);
+    _script_animated.erase(it);
+}
+
+const AnimationStyle& Browser::times_of(const AnimatedPart& part, const RunningAnimation& r) const {
+    return r.script ? *_script_animations.find(r.script)->second.timing : *part.base.animation.p;
+}
 
 // The style of the element as it would be without its animations
 ComputedStyle Browser::unanimated_style(const Node* n, const ComputedStyle& shown) const {
@@ -38,7 +80,13 @@ ComputedStyle Browser::unanimated_style(const Node* n, const ComputedStyle& show
 }
 
 AnimationMoment Browser::moment_of(const AnimatedPart& part, const RunningAnimation& r) const {
-    const AnimationStyle& a = *part.base.animation.p;
+    const AnimationStyle& a = times_of(part, r);
+    if (r.script) {
+        const ScriptAnimation& s = _script_animations.find(r.script)->second;
+        AnimationMoment m = animation_moment(a, 0, s.current(_anim_time_sec * 1000.0) * 0.001 - a.delays[0], s.rate < 0.0);
+        m.progress = a.timings[0].at(m.progress);
+        return m;
+    }
     return animation_moment(a, r.index, (r.paused ? r.time : _anim_time_sec - r.time) - AnimationStyle::at(a.delays, r.index, 0.0f));
 }
 
@@ -46,6 +94,7 @@ AnimationMoment Browser::moment_of(const AnimatedPart& part, const RunningAnimat
 void Browser::sample_animations(AnimatedPart& part, ComputedStyle& st, float root_font) const {
     reset_animated(st, part.base, part.fields);
     part.fields = 0;
+    std::erase_if(part.running, [&](const RunningAnimation& r) { return r.script && !_script_animations.count(r.script); });
     for (RunningAnimation& r : part.running) {
         r.shown = moment_of(part, r);
         if (!r.shown.in_effect) continue;
@@ -75,14 +124,15 @@ void Browser::stop_animations(const Node* n) {
 }
 
 void Browser::note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due) {
-    if (type == std::string_view("animationcancel") && r.told != AnimationMoment::Phase::Active) return;
+    if (r.script || (type == std::string_view("animationcancel") && r.told != AnimationMoment::Phase::Active)) return;
     _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, r.name, elapsed, due, part == kElement ? "" : part == kBefore ? "::before" : "::after"});
 }
 
 // Starts, keeps or stops the animations of an element after a restyle and shows their values.
 // Returns whether something changed that its children inherit.
 bool Browser::update_animations_of(const Node* n, ComputedStyle& st, const KeyframesByName& keyframes, Recolored& recolored) {
-    if (!wants_animation(st)) {
+    const auto scripted = _script_animated.find(n);
+    if (!wants_animation(st) && scripted == _script_animated.end()) {
         stop_animations(n);
         return false;
     }
@@ -99,12 +149,17 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, const Keyfr
         const ComputedStyle* base = part_style(before, i);
         std::vector<RunningAnimation> old;
         if (part) old = std::move(part->running);
-        if (base && base->animation) {
+        std::vector<uint64_t> scripts;
+        if (base && scripted != _script_animated.end())
+            for (const uint64_t id : scripted->second)
+                if (_script_animations.find(id)->second.pseudo == (i == kElement ? "" : i == kBefore ? "::before" : "::after")) scripts.push_back(id);
+        if (base && (base->animation || !scripts.empty())) {
             if (!part) part = std::make_unique<AnimatedPart>();
             part->base = *base;
             part->running.clear();
             part->fields = 0;
-            const AnimationStyle& a = *base->animation.p;
+            static const AnimationStyle none;
+            const AnimationStyle& a = base->animation ? *base->animation.p : none;
             const ComputedStyle* above = i != kElement ? &before : pit != _styles.end() ? &pit->second : nullptr;
             for (size_t k = 0; k < a.names.size(); ++k) {
                 const auto rule = keyframes.find(a.names[k]);
@@ -123,6 +178,14 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, const Keyfr
                 r.paused = paused;
                 r.index = k;
                 r.effect = make_keyframe_effect(*rule->second, AnimationStyle::at(a.timings, k, TimingFunction{}), *base, above, root_font, media_env());
+                part->running.push_back(std::move(r));
+            }
+            for (const uint64_t id : scripts) {
+                RunningAnimation r;
+                r.script = id;
+                TimingFunction even;
+                even.kind = TimingFunction::Kind::Linear;
+                r.effect = make_keyframe_effect(*_script_animations.find(id)->second.keyframes, even, *base, above, root_font, media_env());
                 part->running.push_back(std::move(r));
             }
         } else {
@@ -170,6 +233,7 @@ std::vector<Node*> Browser::update_animations(const std::vector<Node*>& roots, R
 
 // Notes the events for what happened since the last ones (CSS Animations 1, 4.2)
 void Browser::note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r) {
+    if (r.script) return;
     using Phase = AnimationMoment::Phase;
     const AnimationStyle& a = *part.base.animation.p;
     const double duration = AnimationStyle::at(a.durations, r.index, 0.0f), iterations = AnimationStyle::at(a.iterations, r.index, 1.0f);
@@ -235,8 +299,12 @@ bool Browser::tick_css_animations(float dt_sec) {
             if (!part || !shown) continue;
             bool moved = false;
             for (const RunningAnimation& r : part->running) {
+                if (r.script && !_script_animations.count(r.script)) { // the next restyle takes it out
+                    moved = true;
+                    continue;
+                }
                 const AnimationMoment m = moment_of(*part, r);
-                running |= !r.paused && m.phase != AnimationMoment::Phase::After;
+                running |= !r.script && !r.paused && m.phase != AnimationMoment::Phase::After;
                 moved |= m.in_effect != r.shown.in_effect || m.phase != r.shown.phase || m.iteration != r.shown.iteration || (m.in_effect && m.progress != r.shown.progress);
             }
             uint64_t fields = part->fields;
@@ -269,6 +337,14 @@ bool Browser::tick_css_animations(float dt_sec) {
             for (RunningAnimation& r : part->running) note_animation_progress(n, i, *part, r);
         }
     }
+    // With or without a box, each one comes to its end
+    for (auto& [id, a] : _script_animations) {
+        if (!a.runs()) continue;
+        const double now = a.current(_anim_time_sec * 1000.0);
+        a.told = a.rate > 0.0 ? now >= a.end : a.rate < 0.0 && now <= 0.0;
+        if (a.told) _script_ends.push_back(id);
+        running = true;
+    }
     _has_active_animations = running;
     if (any_changed) {
         if (!keep_layout || !repaint_in_place(repaint) || !recolor_boxes(recolored)) _doc->dirty_layout = true;
@@ -281,6 +357,8 @@ bool Browser::tick_css_animations(float dt_sec) {
 
 // By the time when they were due, then in tree order; a transition runs a frame before it starts
 void Browser::send_animation_events() {
+    for (const uint64_t id : std::exchange(_script_ends, {}))
+        if (const auto it = _script_animations.find(id); it != _script_animations.end() && it->second.told && it->second.node) _js.script_animation_ended(it->second.node.get(), id);
     if (_animation_events.empty()) return;
     std::vector<AnimationEvent> events = std::exchange(_animation_events, {});
     std::vector<std::pair<const AnimationEvent*, std::vector<size_t>>> order; // with the way from the root
