@@ -133,6 +133,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 
 ## 3. rivr (JavaScript engine)
 
+- [ ] [checked] A C++ table of the engine that finds no memory (`std::bad_alloc`) ends the program. Cells, strings and arrays report a RangeError, and the collector has a reserve.
+- [ ] [checked] After the memory ran out and was given up, a script gets less of it: chunks of cells are not returned to the system, so large arrays find no room to grow. With a limit of 700 MB 524,288 objects instead of 995,044.
+- [ ] [checked] A function that stands before a top-level `let`, `const` or `class` of a classic script does not know the declaration: reading it too early gives `undefined`, writing to the `const` is not refused.
 - [ ] [checked] `sort()` ignores elements of the prototype in holes.
 - [ ] [checked] `queueMicrotask()` refuses a proxy of a function.
 - [ ] [checked] `this` before `super()` is not refused. A missing or second `super()` neither.
