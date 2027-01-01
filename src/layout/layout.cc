@@ -8470,6 +8470,22 @@ void cut_corners(ComputedStyle& st, bool top, bool right, bool bottom, bool left
     st.corners.set(c);
 }
 
+LayoutBox::~LayoutBox() {
+    // Scripts replace deep trees from a stack that is nearly used up
+    std::vector<std::unique_ptr<LayoutBox>> work;
+    const auto take = [&work](LayoutBox& box) {
+        for (auto& child : box.children)
+            if (child && !child->children.empty()) work.push_back(std::move(child));
+    };
+    take(*this);
+    while (!work.empty()) {
+        const std::unique_ptr<LayoutBox> box = std::move(work.back());
+        work.pop_back();
+        take(*box);
+        box->children.clear();
+    }
+}
+
 const LayoutBox* LayoutBox::find_box(const Node* target) const {
     if (!target) return nullptr;
     if (box_index && !box_index->empty()) {

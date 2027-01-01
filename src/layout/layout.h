@@ -71,6 +71,11 @@ struct BoxSlice {
 };
 
 struct LayoutBox {
+    LayoutBox() = default;
+    ~LayoutBox(); // without recursion
+    LayoutBox(LayoutBox&&) = default;
+    LayoutBox& operator=(LayoutBox&&) = default;
+
     const Node*   node = nullptr;
     StyleRef style;
     uint32_t      dom_order = 0;
