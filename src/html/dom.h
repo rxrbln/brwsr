@@ -242,9 +242,20 @@ struct Node {
     bool img_settled = false;   // it came or failed: HTMLImageElement.complete
     bool img_awaited = false;   // by decode()
 
+    // What the lower case names in `tag` and `attrs` do not tell
+    struct Names {
+        struct Attr { std::string key, shown, uri; }; // in `attrs`, as written, its namespace
+        std::string local;  // as written
+        std::string prefix;
+        std::string uri;    // of Ns::Other
+        std::vector<Attr> attrs;
+        const Attr* find(std::string_view key) const;
+    };
+
     std::string tag;       // name for Element / DocumentType
     std::string text;      // data for Text / Comment
     std::vector<std::pair<std::string, std::string>> attrs;
+    std::unique_ptr<Names> names;
     mutable uint64_t style_bits = 0; // node_bloom_bits(), 0: a change of the attributes made it unknown
     Node* parent = nullptr;
     Node* prev_sibling = nullptr;
@@ -333,6 +344,17 @@ struct Node {
     void set_attr(std::string_view name, std::string_view value);
     void append_attr_initial(std::string_view name, std::string_view value);
     void remove_attr(std::string_view name);
+
+    void set_name(std::string_view qualified, std::string_view uri);
+    void set_attr_name(std::string_view qualified, std::string_view uri); // before or after its value
+    std::string_view local_name() const;
+    std::string qualified_name() const;
+    std::string_view namespace_uri() const;
+    std::string_view attr_name(std::string_view key) const;
+    std::string_view attr_namespace(std::string_view key) const;
+    std::string_view attr_local_name(std::string_view key) const;
+    const std::string* find_attr_ns(std::string_view uri, std::string_view local) const; // its key
+    std::string_view declared_namespace(std::string_view prefix, const Node* top = nullptr) const; // not above `top`
 
     std::string_view id_attr() const { return attr_lower("id"); }
     bool has_class(std::string_view cls) const;
@@ -633,6 +655,8 @@ std::vector<NodeRef> node_path(Node* leaf);
 void move_path_state(std::vector<NodeRef>& path, std::vector<NodeRef> to, StyleState state);
 
 bool is_css_style(const Node& n); // a <style> whose type is CSS
+inline constexpr std::string_view kHtmlNs = "http://www.w3.org/1999/xhtml", kSvgNs = "http://www.w3.org/2000/svg", kMathMlNs = "http://www.w3.org/1998/Math/MathML",
+    kXmlNs = "http://www.w3.org/XML/1998/namespace", kXmlnsNs = "http://www.w3.org/2000/xmlns/", kXlinkNs = "http://www.w3.org/1999/xlink";
 // Names are kept in lower case; these are the ones SVG and MathML have (HTML 13.2.6.5 and 13.2.6.1)
 std::string_view foreign_tag_name(Node::Ns ns, std::string_view lower);
 std::string_view foreign_attribute_name(Node::Ns ns, std::string_view lower);

@@ -1454,6 +1454,56 @@ void test_element_namespaces() {
     CHECK(p.expect("ns(g) + ns(g.firstChild)", "svgsvg"));
 }
 
+// DOM 4.9: names with their case, their prefix and their namespace, from the markup and from scripts. The results are Chromium's
+void test_qualified_names() {
+    Page p("<html><body><p id=h xlink:href=h xml:lang=de></p><svg id=v xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' viewBox='0 0 1 1'>"
+           "<use id=u xlink:href='#a' xml:space=preserve foo:bar=1 xlink:foo=2 /></svg><x:y id=xy></x:y></body></html>");
+    p.eval("var X = 'http://www.w3.org/1999/xlink', S = 'http://www.w3.org/2000/svg', H = 'http://www.w3.org/1999/xhtml', A = a => a && [a.name, a.localName, a.prefix, a.namespaceURI && a.namespaceURI.slice(-6), a.value].join(),"
+           " all = e => Array.from(e.attributes, A).join(';'), E = e => [e.tagName, e.localName, e.prefix, e.namespaceURI && e.namespaceURI.slice(-6)].join(), N = (n, ns) => document.createElementNS(ns === undefined ? S : ns, n),"
+           " h = document.getElementById('h'), v = document.getElementById('v'), u = document.getElementById('u'), why = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };");
+    CHECK(p.expect("all(h)", "id,id,,,h;xlink:href,xlink:href,,,h;xml:lang,xml:lang,,,de"));
+    CHECK(p.expect("all(v)", "id,id,,,v;xmlns,xmlns,,xmlns/,http://www.w3.org/2000/svg;xmlns:xlink,xlink,xmlns,xmlns/,http://www.w3.org/1999/xlink;viewBox,viewBox,,,0 0 1 1"));
+    CHECK(p.expect("all(u) + '|' + E(document.getElementById('xy'))", "id,id,,,u;xlink:href,href,xlink,/xlink,#a;xml:space,space,xml,espace,preserve;foo:bar,foo:bar,,,1;xlink:foo,xlink:foo,,,2|X:Y,x:y,,/xhtml"));
+    CHECK(p.expect("[u.getAttributeNS(X, 'href'), u.getAttributeNS(null, 'href'), u.getAttributeNS(null, 'xlink:href'), h.getAttributeNS(X, 'href'), h.getAttributeNS('', 'xlink:href'), u.hasAttributeNS(X, 'href')].join()", "#a,,,,h,true"));
+    // The plain attribute is another one
+    CHECK(p.expect("u.setAttributeNS(X, 'href', '#b'); u.setAttribute('href', '#c'); u.setAttributeNS(null, 'href', '#d'); [u.getAttribute('href'), u.getAttributeNS(X, 'href'), (u.removeAttributeNS(X, 'href'), all(u))].join('|')",
+                   "#d|#b|id,id,,,u;xml:space,space,xml,espace,preserve;foo:bar,foo:bar,,,1;xlink:foo,xlink:foo,,,2;href,href,,,#d"));
+    CHECK(p.expect("var e = N('use'), f = N('use'), g = N('use'); e.setAttributeNS(X, 'xlink:href', '#1'); f.setAttributeNS(X, 'href', '#1'); g.setAttribute('xlink:href', '#1'); [e, f, g].map(x => x.outerHTML + all(x)).join('|') + g.getAttributeNS(X, 'href')",
+                   "<use xlink:href=\"#1\"></use>xlink:href,href,xlink,/xlink,#1|<use xlink:href=\"#1\"></use>href,href,,/xlink,#1|<use xlink:href=\"#1\"></use>xlink:href,xlink:href,,,#1null"));
+    CHECK(p.expect("e = document.createElement('p'); e.setAttributeNS('urn:x', 'k:Abc', '1'); e.setAttributeNS('urn:y', 'abc', '2'); all(e) + '|' + all(e.cloneNode()) + '|' + e.outerHTML",
+                   "k:Abc,Abc,k,urn:x,1;abc,abc,,urn:y,2|k:Abc,Abc,k,urn:x,1;abc,abc,,urn:y,2|<p k:Abc=\"1\" abc=\"2\"></p>"));
+    CHECK(p.expect("[N('a:B', 'urn:x'), N('svg:rect'), N('h:DIV', H), N('DIV', H), document.createElement('a:B'), N('X', null)].map(E).join('|')",
+                   "a:B,B,a,urn:x|svg:rect,rect,svg,00/svg|H:DIV,DIV,h,/xhtml|DIV,DIV,,/xhtml|A:B,a:b,,/xhtml|X,X,,"));
+    CHECK(p.expect("[N('svg:rect') instanceof SVGRectElement, N('h:div', H) instanceof HTMLDivElement].join()", "true,true"));
+    p.eval("var bad = [[null, 'a:b'], ['u', 'xml:a'], ['u', 'xmlns'], ['http://www.w3.org/2000/xmlns/', 'a'], ['', 'a:b'], ['u', 'a b'], ['u', ':a'], ['u', 'a']];");
+    CHECK(p.expect("bad.map(([n, q]) => why(() => h.cloneNode().setAttributeNS(n, q, ''))).join()", "NamespaceError,NamespaceError,NamespaceError,NamespaceError,NamespaceError,InvalidCharacterError,InvalidCharacterError,ok"));
+    CHECK(p.expect("bad.map(([n, q]) => why(() => N(q, n))).join()", "NamespaceError,NamespaceError,NamespaceError,NamespaceError,NamespaceError,InvalidCharacterError,InvalidCharacterError,ok"));
+    CHECK(p.expect("var a = document.createAttributeNS(X, 'xlink:href'); a.value = 'z'; e = N('use'); e.setAttributeNodeNS(a); [A(a), all(e), e.getAttributeNodeNS(X, 'href') === a, e.attributes.getNamedItemNS(X, 'href') === a, e.removeAttributeNode(a) === a, A(a), all(e)].join('|')",
+                   "xlink:href,href,xlink,/xlink,z|xlink:href,href,xlink,/xlink,z|true|true|true|xlink:href,href,xlink,/xlink,z|"));
+    CHECK(p.expect("var mo = new MutationObserver(() => {}); mo.observe(v, { attributes: true }); v.setAttributeNS(X, 'xlink:href', 1); v.setAttribute('viewBox', ''); v.removeAttributeNS(X, 'href');"
+                   " mo.takeRecords().map(r => [r.attributeName, String(r.attributeNamespace).slice(-6)].join()).join('|')", "href,/xlink|viewBox,null|href,/xlink"));
+}
+
+void test_xml_names() {
+    Page p("<html><body></body></html>");
+    p.eval("var P = s => new DOMParser().parseFromString(s, 'text/xml'), out = d => new XMLSerializer().serializeToString(d), E = e => [e.tagName, e.localName, e.prefix, e.namespaceURI].join(), A = e => Array.from(e.attributes, a => [a.name, a.localName, a.prefix, a.namespaceURI, a.value].join()).join(';'),"
+           " M = '<r xmlns=\"urn:d\" xmlns:m=\"urn:m\" m:a=\"1\" b=\"2\"><m:c xml:lang=\"x\" m:d=\"3\"/><c/><s:svg xmlns:s=\"http://www.w3.org/2000/svg\"><s:g/></s:svg></r>', d = P(M), R = d.documentElement;");
+    CHECK(p.expect("[R, ...R.children].map(E).join('|')", "r,r,,urn:d|m:c,c,m,urn:m|c,c,,urn:d|s:svg,svg,s,http://www.w3.org/2000/svg"));
+    CHECK(p.expect("A(R) + '|' + A(R.firstChild)", "xmlns,xmlns,,http://www.w3.org/2000/xmlns/,urn:d;xmlns:m,m,xmlns,http://www.w3.org/2000/xmlns/,urn:m;m:a,a,m,urn:m,1;b,b,,,2|"
+                   "xml:lang,lang,xml,http://www.w3.org/XML/1998/namespace,x;m:d,d,m,urn:m,3"));
+    CHECK(p.expect("[R.getElementsByTagName('m:c').length, R.getElementsByTagName('c').length, R.getElementsByTagNameNS('urn:m', 'c').length, R.getElementsByTagNameNS('*', 'c').length, R.querySelectorAll('c').length, R.getAttributeNS('urn:m', 'a'), R.getElementsByTagNameNS('http://www.w3.org/2000/svg', '*').length].join()",
+                   "1,1,1,2,2,1,2"));
+    CHECK(p.expect("out(d) === M && R.children[2] instanceof SVGSVGElement", "true"));
+    CHECK(p.expect("[R.lookupNamespaceURI('m'), R.lookupPrefix('urn:m'), R.isDefaultNamespace('urn:d'), R.lastChild.lookupNamespaceURI(null), document.lookupNamespaceURI(null)].join()", "urn:m,m,true,urn:d,http://www.w3.org/1999/xhtml"));
+    // Feeds have names like these
+    CHECK(p.expect("d = P('<Rss><pubDate Foo=\"x\">1</pubDate><pubdate/></Rss>'); R = d.documentElement; var q = R.firstChild; [R.nodeName, q.tagName, q.localName, d.getElementsByTagName('pubDate').length, d.getElementsByTagName('pubdate').length, d.getElementsByTagName('PUBDATE').length, q.textContent, q.getAttribute('Foo'), out(d)].join('|')",
+                   "Rss|pubDate|pubDate|1|1|0|1|x|<Rss><pubDate Foo=\"x\">1</pubDate><pubdate/></Rss>"));
+    CHECK(p.expect("d = document.implementation.createDocument('urn:q', 'Root'); d.documentElement.append(d.createElement('Kid')); out(d)", "<Root xmlns=\"urn:q\"><Kid xmlns=\"\"/></Root>"));
+    // What scripts put in gets the declarations that it needs
+    CHECK(p.expect("d = P('<a/>'); q = d.createElementNS('urn:p', 'p:b'); q.setAttributeNS('urn:k', 'k:c', '1'); q.append(d.createElementNS('urn:p', 'p:d')); d.documentElement.append(q); out(d)",
+                   "<a><p:b xmlns:p=\"urn:p\" xmlns:k=\"urn:k\" k:c=\"1\"><p:d/></p:b></a>"));
+}
+
 // HTML 8.1.8.1: a handler sees the members of its element, its form and its document before the globals
 void test_handler_scope() {
     Page p("<!doctype html><html><head><title>t</title></head><body onerror=\"got.push(typeof title, event === 'one', error, arguments.length); return true\">"
@@ -1565,6 +1615,8 @@ void run_web_api_tests() {
     test_dom_exceptions();
     test_geometry();
     test_element_namespaces();
+    test_qualified_names();
+    test_xml_names();
     test_handler_scope();
     test_media_query_lists();
     test_document_mode_and_pageshow();

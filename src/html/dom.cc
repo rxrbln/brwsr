@@ -499,6 +499,7 @@ void Node::remove_attr(std::string_view name) {
         if (ascii_ieq(it->first, name)) {
             const auto [key, old] = std::move(*it);
             attrs.erase(it);
+            if (names) std::erase_if(names->attrs, [&](const Names::Attr& a) { return a.key == key; });
             if (names_source(key)) meet_policies(*this);
             if (is_selected) selected_attr_changed(*this, false);
             if (is_id && owner_doc && !old.empty()) owner_doc->_on_id_changed(this, old, {});
@@ -1486,6 +1487,81 @@ std::string_view foreign_attribute_name(Node::Ns ns, std::string_view lower) {
     return name_in(map, lower);
 }
 
+const Node::Names::Attr* Node::Names::find(std::string_view key) const {
+    const auto it = std::find_if(attrs.begin(), attrs.end(), [&](const Attr& a) { return a.key == key; });
+    return it == attrs.end() ? nullptr : &*it;
+}
+
+void Node::set_name(std::string_view qualified, std::string_view uri) {
+    ns = uri == kSvgNs ? Ns::Svg : uri == kMathMlNs ? Ns::MathMl : uri == kHtmlNs ? Ns::Html : Ns::Other;
+    const size_t colon = qualified.find(':');
+    const std::string_view local = colon == std::string_view::npos ? qualified : qualified.substr(colon + 1);
+    tag = ascii_lower(local);
+    const bool exact = foreign_tag_name(ns, tag) != local, other = ns == Ns::Other && !uri.empty();
+    if (!names && (exact || other || local.size() != qualified.size())) names = std::make_unique<Names>();
+    if (!names) return;
+    names->local = exact ? local : std::string_view();
+    names->prefix = qualified.substr(0, colon == std::string_view::npos ? 0 : colon);
+    names->uri = other ? uri : std::string_view();
+}
+
+void Node::set_attr_name(std::string_view qualified, std::string_view uri) {
+    const std::string key = ascii_lower(qualified);
+    const bool plain = uri.empty() && foreign_attribute_name(brwsr::namespace_of(this), key) == qualified;
+    if (plain && !names) return;
+    if (!names) names = std::make_unique<Names>();
+    std::erase_if(names->attrs, [&](const Names::Attr& a) { return a.key == key; });
+    if (!plain) names->attrs.push_back({key, std::string(qualified), std::string(uri)});
+}
+
+std::string_view Node::local_name() const {
+    return names && !names->local.empty() ? std::string_view(names->local) : foreign_tag_name(brwsr::namespace_of(this), tag);
+}
+
+std::string Node::qualified_name() const {
+    const std::string_view local = local_name();
+    return names && !names->prefix.empty() ? (names->prefix + ":").append(local) : std::string(local);
+}
+
+std::string_view Node::namespace_uri() const {
+    switch (brwsr::namespace_of(this)) {
+    case Ns::Svg: return kSvgNs;
+    case Ns::MathMl: return kMathMlNs;
+    case Ns::Other: return names ? std::string_view(names->uri) : std::string_view();
+    default: return kHtmlNs;
+    }
+}
+
+std::string_view Node::attr_name(std::string_view key) const {
+    const Names::Attr* a = names ? names->find(key) : nullptr;
+    return a ? std::string_view(a->shown) : foreign_attribute_name(brwsr::namespace_of(this), key);
+}
+
+std::string_view Node::attr_namespace(std::string_view key) const {
+    const Names::Attr* a = names ? names->find(key) : nullptr;
+    return a ? std::string_view(a->uri) : std::string_view();
+}
+
+std::string_view Node::attr_local_name(std::string_view key) const {
+    const std::string_view name = attr_name(key);
+    return attr_namespace(key).empty() ? name : name.substr(name.find(':') + 1);
+}
+
+const std::string* Node::find_attr_ns(std::string_view uri, std::string_view local) const {
+    for (const auto& [key, value] : attrs)
+        if (attr_local_name(key) == local && attr_namespace(key) == uri) return &key;
+    return nullptr;
+}
+
+std::string_view Node::declared_namespace(std::string_view prefix, const Node* top) const {
+    if (prefix == "xml") return kXmlNs;
+    if (prefix == "xmlns") return kXmlnsNs;
+    const std::string name = prefix.empty() ? "xmlns" : "xmlns:" + ascii_lower(prefix);
+    for (const Node* n = this; n; n = n == top ? nullptr : n->parent)
+        if (const std::string* uri = n->is_element() ? n->find_attr_lower(name) : nullptr) return *uri;
+    return {};
+}
+
 static bool is_input_of_type(const Node* n, std::string_view type) {
     return n->is_element() && n->tag == "input" && ascii_ieq(n->attr_lower("type"), type);
 }
@@ -1604,6 +1680,7 @@ std::unique_ptr<Node> Document::clone(const Node& src, bool deep, const std::fun
         copy->ns = from.ns;
         copy->text = from.text;
         copy->attrs = from.attrs;
+        if (from.names) copy->names = std::make_unique<Node::Names>(*from.names);
         copy->script_started = from.script_started;
         adopt(copy.get());
         if (each) each(from, *copy);

@@ -186,6 +186,7 @@ struct LiveList {
     Kind        kind = Kind::Children;
     bool        self = false; // the root itself may be in the list
     std::string arg, ns;
+    std::string lower; // arg, for the names of HTML elements
     mutable std::vector<std::string> classes; // those of arg, taken apart at the first use
     mutable uint64_t bits = 0;                // selector_bloom_bits() of them all
     JSArray*    arr = nullptr;
@@ -537,7 +538,6 @@ struct DomBridge {
     std::vector<float> audio_step_scratch;
     MseRegistry mse;
     std::unique_ptr<WorkerScope> worker; // null for documents
-    std::unordered_map<uint32_t, std::string> other_ns; // namespace of elements with Ns::Other, empty = null
     std::unordered_map<uint32_t, JSVal> port_contexts; // alsContext of the frame that made a Worker, by its port
     double layout_grace_deadline_ms = 0.0;
     double layout_grace_used_ms = 0.0;
@@ -1148,18 +1148,6 @@ uint32_t bound_id(const DomBridge* b, JSVal v, DomBridge::Bound kind) {
     return it != b->bound_objects.end() && it->second.kind == kind ? it->second.nid : 0;
 }
 
-constexpr std::string_view kSvgNs = "http://www.w3.org/2000/svg", kMathMlNs = "http://www.w3.org/1998/Math/MathML", kHtmlNs = "http://www.w3.org/1999/xhtml";
-
-Node::Ns namespace_named(std::string_view uri) {
-    return uri == kSvgNs ? Node::Ns::Svg : uri == kMathMlNs ? Node::Ns::MathMl : uri == kHtmlNs ? Node::Ns::Html : Node::Ns::Other;
-}
-
-void set_namespace(DomBridge* b, Node* n, JSVal uri) {
-    const std::string text = uri == JS_NULL || uri == JS_UNDEF ? std::string() : b->rt->toString(uri);
-    n->ns = namespace_named(text);
-    if (n->ns == Node::Ns::Other) b->other_ns[n->id] = text;
-}
-
 Node* bound_node(DomBridge* b, JSVal v, DomBridge::Bound kind) {
     const uint32_t id = bound_id(b, v, kind);
     return id ? find_node(b, id) : nullptr;
@@ -1655,7 +1643,6 @@ std::unique_ptr<Node> clone_node(DomBridge& br, Document& owner, const Node& src
         map[to] = std::move(value);
     };
     return owner.clone(src, deep, [&](const Node& from, Node& copy) {
-        take(br.other_ns, from.id, copy.id);
         take(br.crypto_nonces, from.id, copy.id);
     });
 }
@@ -1839,14 +1826,13 @@ bool has_raw_text(const Node* n) {
 }
 
 // Element.tagName: only HTML elements are in upper case
-std::string qualified_tag(const Node* n) {
-    const Node::Ns ns = namespace_of(n);
-    std::string name(foreign_tag_name(ns, n->tag));
-    if (ns == Node::Ns::Html) for (char& c : name) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+std::string shown_name(const Node* n) {
+    std::string name = n->qualified_name();
+    if (namespace_of(n) == Node::Ns::Html) for (char& c : name) c = c >= 'a' && c <= 'z' ? static_cast<char>(c - 32) : c;
     return name;
 }
 
-std::string_view shown_tag(const Node* n) { return foreign_tag_name(namespace_of(n), n->tag); }
+std::string markup_name(const Node* n) { return namespace_of(n) == Node::Ns::Other ? n->qualified_name() : std::string(n->local_name()); }
 
 void serialize_html_node(const Node* start, std::string& out, bool start_raw = false) {
     struct Item { const Node* n; bool raw; bool close; };
@@ -1856,9 +1842,7 @@ void serialize_html_node(const Node* start, std::string& out, bool start_raw = f
         work.pop_back();
         if (!n) continue;
         if (close) {
-            out += "</";
-            out += shown_tag(n);
-            out.push_back('>');
+            out.append("</").append(markup_name(n)).push_back('>');
             continue;
         }
         if (n->type == NodeType::Text) {
@@ -1880,13 +1864,10 @@ void serialize_html_node(const Node* start, std::string& out, bool start_raw = f
         }
         bool child_raw = false;
         if (n->type != NodeType::Document && !is_fragment(n)) {
-            const Node::Ns ns = namespace_of(n);
-            out.push_back('<');
-            out += foreign_tag_name(ns, n->tag);
+            out.append("<").append(markup_name(n));
             for (const auto& kv : n->attrs) {
-                out.push_back(' ');
-                out += foreign_attribute_name(ns, kv.first);
-                out += "=\"";
+                const std::string_view uri = n->attr_namespace(kv.first), prefix = uri == kXmlNs ? "xml:" : uri == kXlinkNs ? "xlink:" : "";
+                out.append(" ").append(prefix).append(prefix.empty() ? n->attr_name(kv.first) : n->attr_local_name(kv.first)).append("=\"");
                 append_escaped_attr(out, kv.second);
                 out.push_back('"');
             }
@@ -1906,28 +1887,6 @@ std::string serialize_inner_html(const Node* n) {
     bool raw = is_real_element(n) && has_raw_text(n);
     for (const auto& ch : markup_children(n)) serialize_html_node(ch.get(), out, raw);
     return out;
-}
-
-// Declarations above `top` do not count
-std::string_view resolve_node_ns(const Node* n, std::string_view prefix, const Node* top = nullptr) {
-    for (const Node* cur = n; cur; cur = cur == top ? nullptr : cur->parent) {
-        if (!cur->is_element()) continue;
-        if (prefix.empty()) {
-            if (const std::string* v = cur->find_attr("xmlns")) return *v;
-        } else {
-            std::string attr = "xmlns:";
-            attr.append(prefix.data(), prefix.size());
-            if (const std::string* v = cur->find_attr(attr)) return *v;
-        }
-    }
-    if (prefix == "xml") return "http://www.w3.org/XML/1998/namespace";
-    if (prefix == "xmlns") return "http://www.w3.org/2000/xmlns/";
-    return {};
-}
-
-std::string_view local_name(std::string_view tag) {
-    const size_t colon = tag.find(':');
-    return colon == std::string_view::npos ? tag : tag.substr(colon + 1);
 }
 
 // Attribute values of XML keep their line breaks as references
@@ -1950,46 +1909,17 @@ void append_xml_attr(std::string& out, std::string_view name, std::string_view v
     out.push_back('"');
 }
 
-std::string namespace_uri(const DomBridge* b, const Node* n) {
-    switch (namespace_of(n)) {
-    case Node::Ns::Svg: return std::string(kSvgNs);
-    case Node::Ns::MathMl: return std::string(kMathMlNs);
-    case Node::Ns::Other: {
-        const auto it = b->other_ns.find(n->id);
-        return it == b->other_ns.end() ? std::string() : it->second;
-    }
-    default: return std::string(kHtmlNs);
-    }
-}
-
-// The declarations in the markup tell the namespaces of its elements
-void set_xml_namespaces(DomBridge* b, Node* root) {
-    std::vector<std::pair<Node*, std::string_view>> work{{root, {}}}; // and the default of the place
-    while (!work.empty()) {
-        auto [n, uri] = work.back();
-        work.pop_back();
-        if (n->is_element() && n != root) {
-            if (const std::string* own = n->find_attr("xmlns")) uri = *own;
-            const size_t colon = n->tag.find(':');
-            const std::string_view name = colon == std::string::npos ? uri : resolve_node_ns(n, std::string_view(n->tag).substr(0, colon));
-            n->ns = namespace_named(name);
-            if (n->ns == Node::Ns::Other && !name.empty()) b->other_ns[n->id] = name;
-        }
-        for (const auto& child : n->children) work.emplace_back(child.get(), uri);
-    }
-}
-
 // XMLSerializer (DOM Parsing 3.2)
-std::string serialize_xml(const DomBridge* b, const Node* start) {
-    struct Item { const Node* n; std::string ns; bool xlink; bool close; }; // what the place inherits
+std::string serialize_xml(const Node* start) {
+    struct Item { const Node* n; std::string ns; std::vector<std::pair<std::string, std::string>> added; bool close; }; // what the place inherits
     std::string out;
-    std::vector<Item> work{{start, {}, false, false}};
+    std::vector<Item> work{{start, {}, {}, false}};
     while (!work.empty()) {
         Item it = std::move(work.back());
         work.pop_back();
         const Node* n = it.n;
         if (it.close) {
-            out.append("</").append(shown_tag(n)).push_back('>');
+            out.append("</").append(n->qualified_name()).push_back('>');
             continue;
         }
         if (n->type == NodeType::Text) append_escaped_text(out, n->text);
@@ -2002,39 +1932,45 @@ std::string serialize_xml(const DomBridge* b, const Node* start) {
             out.push_back('>');
         }
         if (is_real_element(n)) {
-            const Node::Ns ns = namespace_of(n);
-            out.append("<").append(foreign_tag_name(ns, n->tag));
+            const auto declare = [&](const std::string& prefix, std::string_view uri) {
+                if (uri.empty() || n->declared_namespace(prefix, start) == uri) return;
+                for (size_t i = it.added.size(); i-- > 0;)
+                    if (it.added[i].first == prefix && it.added[i].second == uri) return;
+                append_xml_attr(out, "xmlns:" + prefix, uri);
+                it.added.emplace_back(prefix, uri);
+            };
+            const std::string_view uri = n->namespace_uri();
+            out.append("<").append(n->qualified_name());
             if (const std::string* own = n->find_attr("xmlns")) it.ns = *own;
-            else if (const size_t colon = n->tag.find(':'); colon != std::string::npos) {
-                const std::string prefix = n->tag.substr(0, colon), uri = namespace_uri(b, n);
-                if (!uri.empty() && resolve_node_ns(n, prefix, start) != uri) append_xml_attr(out, "xmlns:" + prefix, uri);
-            } else if (const std::string uri = namespace_uri(b, n); uri != it.ns) {
+            else if (n->names && !n->names->prefix.empty()) declare(n->names->prefix, uri);
+            else if (uri != it.ns) {
                 append_xml_attr(out, "xmlns", uri);
                 it.ns = uri;
             }
-            it.xlink |= n->has_attr("xmlns:xlink");
-            for (const auto& kv : n->attrs) {
-                if (!it.xlink && kv.first.starts_with("xlink:")) {
-                    append_xml_attr(out, "xmlns:xlink", "http://www.w3.org/1999/xlink");
-                    it.xlink = true;
+            for (const auto& [key, value] : n->attrs) {
+                std::string name(n->attr_name(key));
+                const std::string_view of = n->attr_namespace(key);
+                const size_t colon = name.find(':');
+                if (!of.empty() && of != kXmlnsNs) {
+                    const std::string prefix = colon != std::string::npos ? name.substr(0, colon) : of == kXlinkNs ? "xlink" : "ns" + std::to_string(it.added.size() + 1);
+                    if (colon == std::string::npos) name = prefix + ":" + name;
+                    declare(prefix, of);
                 }
-                append_xml_attr(out, foreign_attribute_name(ns, kv.first), kv.second);
+                append_xml_attr(out, name, value);
             }
-            const bool html = ns == Node::Ns::Html;
+            const bool html = namespace_of(n) == Node::Ns::Html;
             if (markup_children(n).empty() && (!html || is_void_tag(n->tag))) {
                 out += html ? " />" : "/>";
                 continue;
             }
             out.push_back('>');
-            work.push_back({n, {}, false, true});
+            work.push_back({n, {}, {}, true});
         } else if (!is_fragment(n) && n->type != NodeType::Document) continue;
         const ChildList& children = markup_children(n);
-        for (size_t i = children.size(); i-- > 0;) work.push_back({children[i].get(), it.ns, it.xlink, false});
+        for (size_t i = children.size(); i-- > 0;) work.push_back({children[i].get(), it.ns, it.added, false});
     }
     return out;
 }
-
-bool node_in_ns(const DomBridge* b, const Node* n, std::string_view ns) { return ns == "*" || namespace_uri(b, n) == ns; }
 
 JSVal wrap_node(DomBridge* b, Node* n);
 
@@ -2109,18 +2045,19 @@ JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes);
 
 void queue_mutation_record(DomBridge* br, const char* type, Node* target, std::string_view attr,
                            const std::string* old_value,
-                           JSVal added = JS_NULL, JSVal removed = JS_NULL, JSVal prev = JS_NULL, JSVal next = JS_NULL) {
+                           JSVal added = JS_NULL, JSVal removed = JS_NULL, JSVal prev = JS_NULL, JSVal next = JS_NULL, std::string_view attr_ns = {}) {
     JSRuntime* r = br->rt;
     JSVal fn = get_mo_callback(r, br);
     if (!isTag(fn, TAG_FUNC)) return;
-    JSVal args[8] = { JS_NULL, JS_NULL, JS_NULL, JS_NULL, added, removed, prev, next };
-    GcFrame gf{r->gcTop, args, 8};
+    JSVal args[9] = { JS_NULL, JS_NULL, JS_NULL, JS_NULL, added, removed, prev, next, JS_NULL };
+    GcFrame gf{r->gcTop, args, 9};
     r->gcTop = &gf;
     args[0] = fromPtr(TAG_STR, r->newString(type));
     args[1] = wrap_node(br, target);
-    if (!attr.empty()) args[2] = fromPtr(TAG_STR, r->newString(ascii_lower(attr)));
+    if (!attr.empty()) args[2] = fromPtr(TAG_STR, r->newString(attr));
+    if (!attr_ns.empty()) args[8] = fromPtr(TAG_STR, r->newString(attr_ns));
     if (old_value) args[3] = fromPtr(TAG_STR, r->newString(*old_value));
-    r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 8);
+    r->runFunc(asPtr<JSClosure>(fn), r->globalThisVal, args, 9);
     r->gcTop = gf.prev;
 }
 
@@ -2129,9 +2066,9 @@ bool attributes_observed(const DomBridge* br, const Node* n) {
     return mo_matches_mutation(br, n, 1) || (br->has_custom_elements && (n->tag.find('-') != std::string::npos || disables_controls(br, n, "disabled")));
 }
 
-void notify_attribute_changed(DomBridge* br, Node* n, std::string_view name,
-                              const std::string* old_v, const std::string* new_v) {
-    if (mo_matches_mutation(br, n, 1)) queue_mutation_record(br, "attributes", n, name, old_v);
+void notify_attribute_changed(DomBridge* br, Node* n, std::string_view name, const std::string* old_v, const std::string* new_v,
+                              const std::string& shown = {}, const std::string& uri = {}) {
+    if (mo_matches_mutation(br, n, 1)) queue_mutation_record(br, "attributes", n, shown.empty() ? ascii_lower(name) : shown, old_v, JS_NULL, JS_NULL, JS_NULL, JS_NULL, uri);
     notify_ce_attr_changed(br, br->rt, wrap_node(br, n), n, name, old_v != nullptr, old_v ? *old_v : std::string{},
                            new_v != nullptr, new_v ? *new_v : std::string{});
 }
@@ -2187,9 +2124,13 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
     const bool changed = !cur || !value || *cur != *value;
     const bool observed = attributes_observed(br, n);
     const bool had = cur != nullptr;
-    std::string old_v, new_v;
+    std::string old_v, new_v, shown, uri;
     if (observed && cur) old_v = *cur;
     if (observed && value) new_v = std::string(*value);
+    if (observed) {
+        const std::string key = ascii_lower(name);
+        shown = n->attr_local_name(key), uri = n->attr_namespace(key);
+    }
     // Assigning the same URL again starts a new load
     const bool reload = ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset");
     if (changed || reload) {
@@ -2207,7 +2148,7 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
         if (n->tag == "details" && had != (value != nullptr) && ascii_ieq(name, "open")) notify_details(br, n, value != nullptr);
         if (n->tag == "option" ? ascii_ieq(name, "selected") : n->tag == "select" && ascii_ieq(name, "multiple")) show_choice_soon(br, select_around(n));
     }
-    if (observed) notify_attribute_changed(br, n, name, had ? &old_v : nullptr, value ? &new_v : nullptr);
+    if (observed) notify_attribute_changed(br, n, name, had ? &old_v : nullptr, value ? &new_v : nullptr, shown, uri);
     notify_attr_slot_change(br, br->rt, n, name, changed);
 }
 
@@ -2488,6 +2429,22 @@ void require_dom_name(JSRuntime* r, JSVal name, bool element, bool qualified = f
         const size_t colon = qualified ? text.find(':') : std::string::npos;
         if (!valid_dom_name(colon == std::string::npos ? std::string_view(text) : std::string_view(text).substr(colon + 1), element))
             error = makeDomError(r, "InvalidCharacterError", "'" + text + "' is not a valid name.");
+    }
+    if (error != JS_UNDEF) r->throwVal(error);
+}
+
+// DOM 1.4 "validate and extract", after the check of the local name
+void check_namespace(JSRuntime* r, JSVal uri, JSVal name) {
+    JSVal error = JS_UNDEF;
+    {
+        const std::string ns = uri == JS_NULL || uri == JS_UNDEF ? std::string() : r->toString(uri), text = r->toString(name);
+        const size_t colon = text.find(':');
+        const std::string_view prefix = std::string_view(text).substr(0, colon == std::string::npos ? 0 : colon);
+        const bool xmlns = prefix == "xmlns" || text == "xmlns";
+        if (colon != std::string::npos && (prefix.empty() || prefix.find_first_of(std::string_view("\t\n\f\r \0/>", 8)) != std::string_view::npos))
+            error = makeDomError(r, "InvalidCharacterError", "'" + text + "' is not a valid name.");
+        else if ((!prefix.empty() && ns.empty()) || (prefix == "xml" && ns != kXmlNs) || xmlns != (ns == kXmlnsNs))
+            error = makeDomError(r, "NamespaceError", "The namespace '" + ns + "' does not fit the name '" + text + "'.");
     }
     if (error != JS_UNDEF) r->throwVal(error);
 }
@@ -3325,11 +3282,15 @@ JSVal wrap_html_collection(DomBridge* b, const std::vector<Node*>& nodes) {
     return list;
 }
 
-bool live_list_matches(const DomBridge* b, const LiveList& l, const Node* n) {
+bool live_list_matches(const LiveList& l, const Node* n) {
     if (!is_real_element(n)) return false;
     switch (l.kind) {
-    case LiveList::Kind::Tag: return l.arg == "*" || n->tag == l.arg;
-    case LiveList::Kind::TagNS: return (l.arg == "*" || local_name(n->tag) == l.arg) && node_in_ns(b, n, l.ns);
+    case LiveList::Kind::Tag:
+        if (l.arg == "*") return true;
+        if (!n->names && n->tag != l.lower) return false;
+        if (namespace_of(n) == Node::Ns::Html && (!n->names || n->names->prefix.empty())) return n->tag == l.lower;
+        return n->qualified_name() == l.arg;
+    case LiveList::Kind::TagNS: return (l.arg == "*" || n->local_name() == l.arg) && (l.ns == "*" || n->namespace_uri() == l.ns);
     case LiveList::Kind::Name: return n->attr("name") == l.arg;
     case LiveList::Kind::ChildTags: {
         const auto tags = split_ws(l.arg);
@@ -3359,13 +3320,13 @@ int table_row_group(const Node* table, const Node* row) {
 }
 
 // The nodes of the subtree of n which belong into the list, in tree order
-void live_list_collect(const DomBridge* b, const LiveList& l, Node* n, std::vector<Node*>& out) {
+void live_list_collect(const LiveList& l, Node* n, std::vector<Node*>& out) {
     if (l.kind == LiveList::Kind::ChildNodes) {
         out.push_back(n);
         return;
     }
     walk_nodes(n, false, [&](Node* c) {
-        if (live_list_matches(b, l, c)) out.push_back(c);
+        if (live_list_matches(l, c)) out.push_back(c);
         if (l.kind == LiveList::Kind::TableRows) return c == n && c->tag != "tr"; // a row, or the rows of a section
         return !is_child_list(l);
     });
@@ -3477,7 +3438,7 @@ void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& n
         for_live_lists(b, root, [&](LiveList& l) {
             if (is_child_list(l) && root != parent) return;
             std::vector<Node*> add;
-            for (Node* n : nodes) live_list_collect(b, l, n, add);
+            for (Node* n : nodes) live_list_collect(l, n, add);
             // Mostly the end, otherwise a binary search in tree order
             auto put = [&](const std::vector<Node*>& run, int group) {
                 if (run.empty()) return;
@@ -3509,8 +3470,8 @@ void live_lists_removed(DomBridge* b, Node* parent, const std::vector<Node*>& no
             if (is_child_list(l) && root != parent) return;
             std::vector<Node*> gone;
             LiveList any_ns; // a removed node has lost the ancestors that declare its namespace
-            any_ns.kind = l.kind, any_ns.arg = l.arg, any_ns.ns = "*";
-            for (Node* n : nodes) live_list_collect(b, any_ns, n, gone);
+            any_ns.kind = l.kind, any_ns.arg = l.arg, any_ns.lower = l.lower, any_ns.ns = "*";
+            for (Node* n : nodes) live_list_collect(any_ns, n, gone);
             live_list_erase(b, l, gone);
         });
     }
@@ -3524,7 +3485,7 @@ void live_lists_attribute(DomBridge* b, Node* n, std::string_view name, const st
             if ((root == n && !l.self) || (is_child_list(l) && root != n->parent)) return;
             const bool member = std::find(l.ids.begin(), l.ids.end(), n->id) != l.ids.end();
             if ((is_class && l.kind == LiveList::Kind::Class) || (is_name && l.kind == LiveList::Kind::Name)) {
-                const bool match = live_list_matches(b, l, n);
+                const bool match = live_list_matches(l, n);
                 if (member && !match) live_list_erase(b, l, {n});
                 if (!member && match) {
                     size_t pos = 0;
@@ -3546,8 +3507,8 @@ void live_list_rebuild(DomBridge* b, LiveList& l, Node* root) {
     l.ids.clear();
     l.arr->len = 0;
     std::vector<Node*> nodes;
-    if (l.self) live_list_collect(b, l, root, nodes);
-    else for (const auto& ch : root->children) live_list_collect(b, l, ch.get(), nodes);
+    if (l.self) live_list_collect(l, root, nodes);
+    else for (const auto& ch : root->children) live_list_collect(l, ch.get(), nodes);
     if (l.kind == LiveList::Kind::TableRows) {
         std::erase_if(nodes, [&](const Node* n) { return table_row_group(root, n) < 0; });
         std::stable_sort(nodes.begin(), nodes.end(), [&](const Node* x, const Node* y) { return table_row_group(root, x) < table_row_group(root, y); });
@@ -3581,6 +3542,7 @@ JSVal live_list(DomBridge* b, Node* root, LiveList::Kind kind, std::string arg =
         l->kind = kind;
         l->self = self;
         l->arg = std::move(arg);
+        l->lower = ascii_lower(l->arg);
         l->ns = std::move(ns);
         l->arr = rt->newArray(0);
         rt->arrSetHostList(l->arr, l->named() ? b->html_collection_proto : b->node_list_proto);
@@ -5866,11 +5828,11 @@ R"JS(
   }
   class Attr extends Node {
     get nodeType() { return 2; }
-    get name() { return this._el ? _H.__brwsr_attr_name(this._el, this._name) : this._name || ''; }
-    get localName() { const name = this.name; return this._ns ? name.replace(/^[^:]*:/, '') : name; }
+    get name() { return this.ownerElement ? _H.__brwsr_attr_name(this._el, this._name) : this._shown; }
+    get localName() { const name = this.name; return this.namespaceURI ? name.replace(/^[^:]*:/, '') : name; }
     get nodeName() { return this.name; }
-    get namespaceURI() { return this._ns || null; }
-    get prefix() { return this._ns && this._name.includes(':') ? this._name.split(':')[0] : null; }
+    get namespaceURI() { return this.ownerElement ? _H.__brwsr_attr_namespace(this._el, this._name) : this._ns; }
+    get prefix() { const name = this.name; return this.namespaceURI && name.includes(':') ? name.split(':')[0] : null; }
     get specified() { return true; }
     get ownerElement() { return !this._detached && this._el && _hasAttribute(this._el, this._name) ? this._el : null; }
     get value() {
@@ -5887,7 +5849,10 @@ R"JS(
     get textContent() { return this.value; }
     set textContent(v) { this.value = v; }
     _brwsr_detach(v) {
+      const name = this.name, ns = this.namespaceURI;
       this._cachedVal = String(v === null || v === undefined ? '' : v);
+      this._shown = name;
+      this._ns = ns;
       this._detached = true;
       if (this._el) _attrNodes.get(this._el).delete(this._name);
     }
@@ -6170,37 +6135,23 @@ R"JS(
       if (!a) throw new G.DOMException('The named item was not found.', 'NotFoundError');
       return el.removeAttributeNode(a);
     }
-    removeNamedItemNS(ns, name) { return this.removeNamedItem(name); }
+    removeNamedItemNS(ns, name) {
+      const el = this && this._el, a = el ? el.getAttributeNodeNS(ns, name) : null;
+      if (!a) throw new G.DOMException('The named item was not found.', 'NotFoundError');
+      return el.removeAttributeNode(a);
+    }
   }
   Node.prototype.lookupNamespaceURI = function(prefix) {
     const p = (prefix === null || prefix === undefined || prefix === '') ? null : String(prefix);
     if (this.nodeType === 9) {
       return this.documentElement ? this.documentElement.lookupNamespaceURI(p) : null;
     }
-    let cur = (this.nodeType === 1) ? this : this.parentElement;
-    if (!cur) return null;
-    if (p === null) {
-      if (cur.namespaceURI) return cur.namespaceURI;
-      let el = cur;
-      while (el) {
-        if (typeof el.getAttribute === 'function') {
-          const v = el.getAttribute('xmlns');
-          if (v !== null) return v || null;
-        }
-        el = el.parentElement;
-      }
-      return null;
-    }
     if (p === 'xml') return 'http://www.w3.org/XML/1998/namespace';
     if (p === 'xmlns') return 'http://www.w3.org/2000/xmlns/';
-    const attr = 'xmlns:' + p;
-    let el = cur;
-    while (el) {
-      if (typeof el.getAttribute === 'function') {
-        const v = el.getAttribute(attr);
-        if (v !== null) return v || null;
-      }
-      el = el.parentElement;
+    for (let el = this.nodeType === 1 ? this : this.parentElement; el; el = el.parentElement) {
+      if (el.namespaceURI && el.prefix === p) return el.namespaceURI;
+      const uri = _getAttribute(el, p === null ? 'xmlns' : 'xmlns:' + p);
+      if (uri !== null) return uri || null;
     }
     return null;
   };
@@ -6213,6 +6164,7 @@ R"JS(
     const target = String(ns);
     let cur = (this.nodeType === 9) ? this.documentElement : ((this.nodeType === 1) ? this : this.parentElement);
     while (cur) {
+      if (cur.prefix && cur.namespaceURI === target) return cur.prefix;
       if (typeof cur._brwsr_raw_attrs === 'function') {
         const names = cur._brwsr_raw_attrs();
         for (let i = 0; i < names.length; i++) {
@@ -6391,26 +6343,23 @@ R"JS(
       if (typeof _H.__brwsr_scroll_into_view === 'function') _H.__brwsr_scroll_into_view(this, how, how, 0);
     }
   });
-  Element.prototype.setAttributeNS = function(_ns, name, value) {
-    const k = String(name || '');
-    const ci = k.indexOf(':');
-    _setAttribute(this, ci >= 0 ? k.slice(ci + 1) : k, value !== undefined ? String(value) : '');
+  const _findAttr = (el, ns, local) => _H.__brwsr_find_attribute_ns(el, ns, local); // its name in lower case
+  Element.prototype.setAttributeNS = function(ns, name, value) { _H.__brwsr_set_attribute_ns(this, ns, name, value); };
+  Element.prototype.getAttributeNS = function(ns, localName) {
+    const key = _findAttr(this, ns, localName);
+    return key === null ? null : _getAttribute(this, key);
   };
-  Element.prototype.getAttributeNS = function(_ns, localName) {
-    const k = String(localName || '');
-    return _getAttribute(this, k);
+  Element.prototype.removeAttributeNS = function(ns, localName) {
+    const key = _findAttr(this, ns, localName);
+    if (key !== null) _removeAttribute(this, key);
   };
-  Element.prototype.removeAttributeNS = function(_ns, localName) {
-    _removeAttribute(this, String(localName || ''));
-  };
-  Element.prototype.hasAttributeNS = function(_ns, localName) {
-    return _hasAttribute(this, String(localName || ''));
-  };
-  const _attrNodes = new WeakMap(); // of an element: its nodes by name
+  Element.prototype.hasAttributeNS = function(ns, localName) { return _findAttr(this, ns, localName) !== null; };
+  const _attrNodes = new WeakMap(); // of an element: its nodes by name in lower case
   function _newAttrNode(name, ns) {
     if (!name || /[\t\n\f\r \0/=>]/.test(name)) throw new G.DOMException("'" + name + "' is not a valid attribute name.", 'InvalidCharacterError');
     const attr = _makeAttrNode(null, name);
     attr._ns = ns;
+    attr._shown = name;
     return attr;
   }
   Document.prototype.createAttribute = function createAttribute(name) {
@@ -6419,7 +6368,7 @@ R"JS(
   };
   Document.prototype.createAttributeNS = function createAttributeNS(ns, name) { return _newAttrNode(String(name), ns === null || ns === undefined || ns === '' ? null : String(ns)); };
   function _makeAttrNode(el, name) {
-    const k = String(name || '');
+    const k = String(name || '').replace(/[A-Z]+/g, (c) => c.toLowerCase());
     let known = el && _attrNodes.get(el);
     if (known && known.has(k)) return known.get(k);
     const attr = Object.create(Attr.prototype);
@@ -6430,6 +6379,7 @@ R"JS(
     attr._el = el;
     attr._name = k;
     attr._ns = null;
+    attr._shown = k;
     attr._detached = false;
     attr._cachedVal = '';
     return attr;
@@ -6439,21 +6389,23 @@ R"JS(
     if (this instanceof HTMLElement) k = k.toLowerCase();
     return _hasAttribute(this, k) ? _makeAttrNode(this, k) : null;
   };
-  Element.prototype.getAttributeNodeNS = function(_ns, localName) {
-    return this.getAttributeNode(localName);
+  Element.prototype.getAttributeNodeNS = function(ns, localName) {
+    const key = _findAttr(this, ns, localName);
+    return key === null ? null : _makeAttrNode(this, key);
   };
   Element.prototype.setAttributeNode = function(attr) {
     if (!(attr instanceof Attr)) throw new TypeError("Failed to execute 'setAttributeNode' on 'Element': parameter 1 is not of type 'Attr'.");
     const owner = attr.ownerElement;
     if (owner && owner !== this) throw new G.DOMException('The node provided is an attribute node that is already an attribute of another Element.', 'InUseAttributeError');
     if (owner) return attr;
-    const old = this.getAttributeNode(attr.name), value = attr.value;
+    const old = this.getAttributeNodeNS(attr.namespaceURI, attr.localName), value = attr.value;
     if (old) old._brwsr_detach(old.value);
+    const key = _H.__brwsr_set_attribute_ns(this, attr._ns, attr._shown, value);
     if (!_attrNodes.has(this)) _attrNodes.set(this, new Map());
-    _attrNodes.get(this).set(attr.name, attr);
+    _attrNodes.get(this).set(key, attr);
+    attr._name = key;
     attr._el = this;
     attr._detached = false;
-    _setAttribute(this, attr.name, value);
     return old;
   };
   Element.prototype.setAttributeNodeNS = function(attr) {
@@ -11014,7 +10966,7 @@ R"JS(
     }
   }
 
-  _H.__brwsr_on_mutation = function(type, target, attrName, oldValue, addedNodes, removedNodes, previousSibling, nextSibling) {
+  _H.__brwsr_on_mutation = function(type, target, attrName, oldValue, addedNodes, removedNodes, previousSibling, nextSibling, attrNamespace) {
     if (_observedNodes.size === 0 || !target) return;
     const mutation = ++_mutation;
     let above = _subtreeRegs; // not met yet
@@ -11050,7 +11002,7 @@ R"JS(
           previousSibling: previousSibling,
           nextSibling: nextSibling,
           attributeName: type === 'attributes' ? attrName : null,
-          attributeNamespace: null,
+          attributeNamespace: type === 'attributes' ? attrNamespace : null,
           oldValue: wantOld ? oldValue : null
         });
         if (obs._pending) continue;
@@ -18987,13 +18939,19 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     def_acc(el_proto, "tagName",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            return is_real_element(n) ? fromPtr(TAG_STR, r->newString(qualified_tag(n))) : JS_UNDEF;
+            return is_real_element(n) ? fromPtr(TAG_STR, r->newString(shown_name(n))) : JS_UNDEF;
+        }, nullptr);
+
+    def_acc(el_proto, "prefix",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            const Node* n = unwrap_node(r, th);
+            return n && n->names && !n->names->prefix.empty() ? fromPtr(TAG_STR, r->newString(n->names->prefix)) : JS_NULL;
         }, nullptr);
 
     def_acc(el_proto, "localName",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            return is_real_element(n) ? fromPtr(TAG_STR, r->newString(shown_tag(n))) : JS_UNDEF;
+            return is_real_element(n) ? fromPtr(TAG_STR, r->newString(n->local_name())) : JS_UNDEF;
         }, nullptr);
 
     // Node.prototype accessors
@@ -19007,7 +18965,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             case NodeType::Comment: return fromPtr(TAG_STR, r->newString("#comment"));
             case NodeType::DocumentType: return fromPtr(TAG_STR, r->newString(n->tag));
             case NodeType::Document: return fromPtr(TAG_STR, r->newString("#document"));
-            case NodeType::Element: return fromPtr(TAG_STR, r->newString(qualified_tag(n)));
+            case NodeType::Element: return fromPtr(TAG_STR, r->newString(shown_name(n)));
             }
             return fromPtr(TAG_STR, r->emptyStr);
         }, nullptr);
@@ -19079,7 +19037,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     def_acc(el_proto, "namespaceURI",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             const Node* n = unwrap_node(r, th);
-            const std::string uri = n && n->is_element() ? namespace_uri(get_bridge(r), n) : std::string();
+            const std::string_view uri = n && n->is_element() ? n->namespace_uri() : std::string_view();
             return uri.empty() ? JS_NULL : fromPtr(TAG_STR, r->newString(uri));
         }, nullptr);
 
@@ -19612,7 +19570,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             const uint32_t nid = n0->id;
             std::string k = r->toString(a[0]);
             std::string new_v = r->toString(a[1]);
-            if (Node* n = find_node(br, nid)) change_attribute(br, n, k, new_v);
+            if (Node* n = find_node(br, nid)) {
+                if (namespace_of(n) != Node::Ns::Html && !n->has_attr(k)) n->set_attr_name(k, {});
+                change_attribute(br, n, k, new_v);
+            }
         }
         return JS_UNDEF;
     }, "setAttribute"));
@@ -19668,10 +19629,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         GcFrame gf{r->gcTop, &arr_v, 1};
         r->gcTop = &gf;
         if (n) {
-            const Node::Ns ns = namespace_of(n);
             r->arrEnsure(arr, static_cast<u32>(n->attrs.size()));
             for (size_t i = 0; i < n->attrs.size(); ++i)
-                r->arrAppend(arr, fromPtr(TAG_STR, r->newString(foreign_attribute_name(ns, n->attrs[i].first))));
+                r->arrAppend(arr, fromPtr(TAG_STR, r->newString(n->attr_name(n->attrs[i].first))));
         }
         r->gcTop = gf.prev;
         return arr_v;
@@ -19990,7 +19950,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         auto* br = get_bridge(r);
         NodeRef n_ref(unwrap_node(r, th));
         if (!br || !n_ref.get() || argc == 0) return wrap_html_collection(br, {});
-        std::string tag = ascii_lower(r->toString(a[0]));
+        std::string tag = r->toString(a[0]);
         Node* n = n_ref.get();
         return n ? live_list(br, n, LiveList::Kind::Tag, tag) : wrap_html_collection(br, {});
     }, "getElementsByTagName"));
@@ -20000,7 +19960,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         NodeRef n_ref(unwrap_node(r, th));
         if (!br || !n_ref.get() || argc < 2) return wrap_html_collection(br, {});
         std::string ns = (a[0] == JS_NULL || a[0] == JS_UNDEF) ? std::string() : r->toString(a[0]);
-        std::string local = ascii_lower(r->toString(a[1]));
+        std::string local = r->toString(a[1]);
         Node* n = n_ref.get();
         return n ? live_list(br, n, LiveList::Kind::TagNS, local, false, ns) : wrap_html_collection(br, {});
     }, "getElementsByTagNameNS"));
@@ -21137,15 +21097,40 @@ void init_dom_bindings(DomBridge* b) {
         if (argc > 1 && isTruthy(a[1])) root->shadow_declared = false;
         return fromNum(static_cast<double>(flags));
     }, "__brwsr_shadow_flags"));
+    // (element, namespace, local name): the name in lower case of the attribute, or null
+    set_hook(b, rt, "__brwsr_find_attribute_ns", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 3) return JS_NULL;
+        const std::string uri = a[1] == JS_NULL || a[1] == JS_UNDEF ? std::string() : r->toString(a[1]), local = r->toString(a[2]);
+        const std::string* key = this_control(r, a[0])->find_attr_ns(uri, local);
+        return key ? fromPtr(TAG_STR, r->newString(*key)) : JS_NULL;
+    }, "__brwsr_find_attribute_ns"));
+    // (element, namespace, name, value): the name in lower case of the attribute that has the value now
+    set_hook(b, rt, "__brwsr_set_attribute_ns", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 4) return JS_NULL;
+        require_dom_name(r, a[2], false, true);
+        check_namespace(r, a[1], a[2]);
+        const std::string uri = a[1] == JS_NULL || a[1] == JS_UNDEF ? std::string() : r->toString(a[1]), name = r->toString(a[2]), value = r->toString(a[3]);
+        Node* n = this_control(r, a[0]);
+        const std::string* known = n->find_attr_ns(uri, std::string_view(name).substr(name.find(':') + 1));
+        const std::string key = known ? *known : ascii_lower(name);
+        if (!known) n->set_attr_name(name, uri);
+        change_attribute(get_bridge(r), n, key, value);
+        return fromPtr(TAG_STR, r->newString(key));
+    }, "__brwsr_set_attribute_ns"));
+    set_hook(b, rt, "__brwsr_attr_namespace", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = this_control(r, argc ? a[0] : JS_UNDEF);
+        const std::string_view uri = n->attr_namespace(argc > 1 ? r->toString(a[1]) : std::string());
+        return uri.empty() ? JS_NULL : fromPtr(TAG_STR, r->newString(uri));
+    }, "__brwsr_attr_namespace"));
     // (element, name in lower case): the name an attribute has there
     set_hook(b, rt, "__brwsr_attr_name", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const Node* n = this_control(r, argc ? a[0] : JS_UNDEF);
         const std::string name = argc > 1 ? r->toString(a[1]) : std::string();
-        return fromPtr(TAG_STR, r->newString(foreign_attribute_name(namespace_of(n), name)));
+        return fromPtr(TAG_STR, r->newString(n->attr_name(name)));
     }, "__brwsr_attr_name"));
     set_hook(b, rt, "__brwsr_serialize_xml", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
-        return fromPtr(TAG_STR, n ? r->newString(serialize_xml(get_bridge(r), n)) : r->emptyStr);
+        return fromPtr(TAG_STR, n ? r->newString(serialize_xml(n)) : r->emptyStr);
     }, "__brwsr_serialize_xml"));
     // Web IDL 3.7: attributes and operations of an interface are enumerable, unlike those of a class
     set_hook(b, rt, "__brwsr_interface", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -21349,7 +21334,7 @@ void init_dom_bindings(DomBridge* b) {
     rt->setObjProp(b->doc_obj, rt->internProp("getElementsByTagName"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || !br->doc->root || argc == 0) return wrap_html_collection(br, {});
-        const std::string name = ascii_lower(r->toString(a[0]));
+        const std::string name = r->toString(a[0]);
         return live_list(br, document_root(r, br, th), LiveList::Kind::Tag, name, true);
     }, "getElementsByTagName"));
 
@@ -21357,7 +21342,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         if (!br || !br->doc || !br->doc->root || argc < 2) return wrap_html_collection(br, {});
         std::string ns = (a[0] == JS_NULL || a[0] == JS_UNDEF) ? std::string() : r->toString(a[0]);
-        const std::string name = ascii_lower(r->toString(a[1]));
+        const std::string name = r->toString(a[1]);
         return live_list(br, document_root(r, br, th), LiveList::Kind::TagNS, name, false, ns);
     }, "getElementsByTagNameNS"));
 
@@ -21373,8 +21358,12 @@ void init_dom_bindings(DomBridge* b) {
         Document* doc = br ? br->doc : nullptr;
         if (!doc || argc == 0) return JS_NULL;
         require_dom_name(r, a[0], true);
-        auto el = doc->create_element(r->toString(a[0]));
-        el->ns = Node::Ns::Html;
+        const std::string name = r->toString(a[0]);
+        auto el = doc->create_element(name);
+        const auto it = br->inert_documents.empty() ? br->inert_documents.end() : br->inert_documents.find(document_root(r, br, th)->id);
+        const bool xml = it != br->inert_documents.end() && it->second;
+        el->ns = xml ? Node::Ns::Other : Node::Ns::Html;
+        if (xml && el->tag != name) el->names = std::make_unique<Node::Names>(Node::Names{.local = name, .prefix = {}, .uri = {}, .attrs = {}});
         return wrap_new_node(r, br, th, std::move(el));
     }, "createElement"));
 
@@ -21383,8 +21372,10 @@ void init_dom_bindings(DomBridge* b) {
         Document* doc = br ? br->doc : nullptr;
         if (!doc || argc < 2) return JS_NULL;
         require_dom_name(r, a[1], true, true);
-        auto el = doc->create_element(r->toString(a[1]));
-        set_namespace(br, el.get(), a[0]);
+        check_namespace(r, a[0], a[1]);
+        const std::string uri = a[0] == JS_NULL || a[0] == JS_UNDEF ? std::string() : r->toString(a[0]), name = r->toString(a[1]);
+        auto el = doc->create_element(std::string_view(name).substr(name.find(':') + 1));
+        el->set_name(name, uri);
         return wrap_new_node(r, br, th, std::move(el));
     }, "createElementNS"));
 
@@ -21438,8 +21429,7 @@ void init_dom_bindings(DomBridge* b) {
         br->inert_documents[root->id] = xml;
         root->other_document = true;
         if (xml) {
-            parse_xml(*br->doc, root, markup);
-            set_xml_namespaces(br, root);
+            parse_xml(*br->doc, root, markup, true);
         } else if (auto parsed = parse_html(markup); parsed && parsed->root) {
             parsed->join_page(*br->doc);
             for (auto& ch : parsed->root->children) root->append_child(std::move(ch));
@@ -26695,7 +26685,6 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
 }
 
 static void forget_node(DomBridge& b, const Node* n, uint32_t id) {
-    b.other_ns.erase(id);
     if (b.detached) return;
     forget_listeners(b, id);
     b.node_ptrs.erase(id);

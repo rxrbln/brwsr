@@ -645,7 +645,7 @@ void test_live_collections() {
            "var ch = u.children, cn = u.childNodes, tag = u.getElementsByTagName('li'), all = document.getElementsByTagName('LI'), cls = document.getElementsByClassName('x'), star = u.getElementsByTagName('*');"
            "var ids = l => [...l].map(e => e.id || e.nodeName).join('')");
     // One object per element and argument, with the right type
-    CHECK(p.expect("[ch === u.children, cn === u.childNodes, tag === u.getElementsByTagName('LI'), all === document.getElementsByTagName('li'), tag !== all, ch !== o.children].join()",
+    CHECK(p.expect("[ch === u.children, cn === u.childNodes, tag === u.getElementsByTagName('li'), all === document.getElementsByTagName('LI'), tag !== all, ch !== o.children].join()",
                    "true,true,true,true,true,true"));
     CHECK(p.expect("[ch instanceof HTMLCollection, cn instanceof NodeList, tag instanceof HTMLCollection, ch.item(1).id, ch.item(9), ch.b === $('b'), ch.namedItem('a') === $('a')].join()",
                    "true,true,true,b,,true,true"));
@@ -709,7 +709,7 @@ void test_live_collections() {
 void test_namespace_lists() {
     Page p("<html><body><div id=u><a id=b></a></div></body></html>");
     p.eval("var u = document.getElementById('u'), x = document.createElementNS('urn:q', 'q:a'); x.id = 'a'; u.prepend(x); var H = 'http://www.w3.org/1999/xhtml', q = u.getElementsByTagNameNS('urn:q', 'a'), h = u.getElementsByTagNameNS(H, 'a'),"
-           "any = document.getElementsByTagNameNS('*', 'A'), ids = () => [q, h, any].map(l => [...l].map(e => e.id).join('')).join()");
+           "any = document.getElementsByTagNameNS('*', 'a'), ids = () => [q, h, any].map(l => [...l].map(e => e.id).join('')).join()");
     CHECK(p.expect("[q === u.getElementsByTagNameNS('urn:q', 'a'), q !== h, q instanceof HTMLCollection, ids()].join()", "true,true,true,a,b,ab"));
     CHECK(p.expect("var c = document.createElement('a'); c.id = 'c'; u.prepend(c); ids()", "a,cb,cab"));
     // An element leaves and joins the lists of its namespace

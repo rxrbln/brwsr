@@ -367,11 +367,24 @@ Node* TreeBuilder::insert_at(const Place& p, std::unique_ptr<Node> n) {
     return note(p.before ? p.parent->insert_child_before(std::move(n), p.parent->children.index_of(p.before)) : p.parent->append_child(std::move(n)));
 }
 
+// 13.2.6.1: the ones that have a namespace
+static void adjust_foreign_attributes(Node& n) {
+    static constexpr std::string_view kXlink = " actuate arcrole href role show title type ";
+    for (const auto& [name, value] : n.attrs) {
+        const std::string_view key = name;
+        if (key[0] != 'x') continue;
+        if (key == "xmlns" || key == "xmlns:xlink") n.set_attr_name(key, kXmlnsNs);
+        else if (key == "xml:lang" || key == "xml:space") n.set_attr_name(key, kXmlNs);
+        else if (key.starts_with("xlink:") && kXlink.find(" " + name.substr(6) + " ") != std::string_view::npos) n.set_attr_name(key, kXlinkNs);
+    }
+}
+
 Node* TreeBuilder::insert(std::unique_ptr<Node> element, Tag tag, Node::Ns ns) {
     element->ns = ns;
     element->script_started = fragment;
     element->force_async = false;
     element->parser_inserted = !fragment;
+    if (ns != Node::Ns::Html) adjust_foreign_attributes(*element);
     if (tag == Tag::template_) {
         element->template_content = doc.create_element("#document-fragment");
         element->template_content->template_host = element.get();

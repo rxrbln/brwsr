@@ -55,7 +55,11 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `alert()`, `confirm()`, `prompt()` and `print()` do nothing.
 - [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
 - [ ] [checked] A second `addRange()` adds a range, it has to be ignored. A selection made by a script is not shown.
-- [ ] [checked] `viewBox` and `viewbox` on one element are one attribute.
+- [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
+- [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.
+- [ ] [checked] `MutationObserver.observe()` without options or with a target that is no node gives no error; `VTTCue` is missing.
+- [ ] [checked] Hidden names on the global object are listed by `Object.keys(window)`; `window.x = v` passes an inherited setter (rivr, reported).
+- [ ] Workers lack `Notification`, `scheduler` and `webkitRequestFileSystem`; modules have no check of their type; `location = 'javascript:…'` is ignored.
 - [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
 - [ ] [checked] `Image.prototype` is not `HTMLImageElement.prototype`.
 - [ ] [checked] `indexedDB.open()` with an older version succeeds, a `VersionError` is right.
