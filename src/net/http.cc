@@ -5578,7 +5578,6 @@ HttpHeaderList HttpClient::build_request_headers(const Hop& hop) {
         std::string cookies = build_cookie_header(hop.url, false, hop.same_site, allows_lax_cookies(hop));
         if (!cookies.empty()) add("Cookie", std::move(cookies));
     }
-    if (!hop.body.empty()) add("Content-Type", hop.stream ? "application/octet-stream" : "text/plain;charset=UTF-8");
     out.insert(out.end(), std::make_move_iterator(custom.begin()), std::make_move_iterator(custom.end()));
     if (!hop.body.empty() || hop.method == "POST" || hop.method == "PUT" || hop.method == "PATCH")
         out.emplace_back("Content-Length", std::to_string(hop.body.size()));

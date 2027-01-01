@@ -9630,18 +9630,6 @@ R"JS(
     }
   });
   Navigator.prototype.javaEnabled = function() { return false; };
-  Navigator.prototype.sendBeacon = function(url, _data) {
-    if (url === undefined || url === null) return false;
-    const s = String(url).trim();
-    if (!s) return false;
-    try {
-      const base = (G.document && G.document.baseURI) || _loc.href || 'http://localhost/';
-      const parsed = new G.URL(s, base);
-      return parsed.protocol === 'http:' || parsed.protocol === 'https:';
-    } catch (_) {
-      return false;
-    }
-  };
   G.navigator = Object.create(Navigator.prototype);
 
   // --- Per-iframe Window Proxy factory (for live scripted <iframe>s) ---
@@ -11997,6 +11985,22 @@ R"JS(
       if (_isStream(req._data)) _readStream(req._data).then(start, reject);
       else start(req._data === null ? '' : req._data);
     });
+  };
+
+  // Beacon 3.1: the server gets it also if the page goes away. All that are on their way have 64 KiB together
+  let _beaconBytes = 0;
+  if (!_H.__brwsr_worker_port) G.Navigator.prototype.sendBeacon = function sendBeacon(url, data = null) {
+    if (arguments.length === 0) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': 1 argument required, but only 0 present.");
+    let to;
+    try { to = new URL(String(url), _apiBase()); } catch (_) { throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': The URL argument is ill-formed or unsupported."); }
+    if (!/^https?:$/.test(to.protocol)) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S).");
+    if (_isStream(data)) throw new TypeError("Failed to execute 'sendBeacon' on 'Navigator': sendBeacon cannot have a ReadableStream body.");
+    const hdrs = [], text = _serializeBody(data, hdrs), body = typeof text === 'string' ? _H.__brwsr_utf8_to_bytes(text) : text, size = body.length;
+    if (_beaconBytes + size > 65536) return false;
+    _beaconBytes += size;
+    const simple = hdrs.every(([, type]) => /^\s*(?:application\/x-www-form-urlencoded|multipart\/form-data|text\/plain)\s*(?:;|$)/i.test(type));
+    _startRequest('POST', to.href, hdrs, body, { mode: simple ? 'no-cors' : 'cors', credentials: 'include', keepalive: true, initiator: 'beacon' }, () => { _beaconBytes -= size; });
+    return true;
   };
 
   const _dispatch = _H.__brwsr_dispatch;

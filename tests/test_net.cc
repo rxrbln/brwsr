@@ -2664,6 +2664,44 @@ onload = async () => {
     CHECK(has(got, "/f=iframe,200,"));
 }
 
+// Beacon 3.1
+void test_beacons() {
+    TestServer other([](const std::string& req) {
+        const std::string origin = header_of(req, "Origin");
+        return http_ok("", "Access-Control-Allow-Origin: " + origin + "\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Headers: content-type\r\n");
+    });
+    std::string script = R"JS(<script>const O = 'OTHER', err = (f) => { try { return f(); } catch (e) { return e.name; } }, B = (...a) => err(() => navigator.sendBeacon(...a));
+const form = new FormData(); form.append('k', 'v');
+console.log('got ' + [B(O + '/text', 'h\u00e4'), B(O + '/params', new URLSearchParams({a: 'b c'})), B(O + '/form', form), B(O + '/json', new Blob(['{}'], {type: 'application/json'})), B(O + '/bytes', new Uint8Array([65, 66])),
+  B('/none'), B(), B('ftp://localhost/'), B('http://'), B(O + '/stream', new ReadableStream()), B(O + '/large', 'x'.repeat(65537))].join());
+setTimeout(() => { console.log('again ' + B(O + '/full', 'x'.repeat(65536))); console.log('entries ' + performance.getEntriesByType('resource').filter(e => e.initiatorType === 'beacon').length); }, 200);
+setTimeout(() => console.log('finished'), 300);</script>)JS";
+    script.replace(script.find("OTHER"), 5, other.url("", "localhost"));
+    TestServer page([&](const std::string& req) {
+        if (req.starts_with("GET /next ")) return html("<script>navigator.sendBeacon('" + other.url("/hide", "localhost") + "', 'bye'); location = '/last';</script>");
+        return req.starts_with("GET /page ") ? html(script) : http_ok("");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    CHECK(line_in(got, "got true,true,true,true,true,true,TypeError,TypeError,TypeError,TypeError,false") && line_in(got, "again true") && line_in(got, "entries 6"));
+    const auto sent = [&](const char* path, const char* type, const char* body) {
+        const std::string req = other.last(std::string("POST ") + path + " ");
+        const bool ok = header_of(req, "Content-Type").starts_with(type) && has(req, body);
+        if (!ok) std::fprintf(stderr, "  got:  %s\n", req.c_str());
+        return ok;
+    };
+    CHECK(sent("/text", "text/plain;charset=UTF-8", "\r\n\r\nh\xC3\xA4"));
+    CHECK(sent("/params", "application/x-www-form-urlencoded", "\r\n\r\na=b+c"));
+    CHECK(sent("/form", "multipart/form-data; boundary=", "name=\"k\"\r\n\r\nv"));
+    CHECK(sent("/json", "application/json", "\r\n\r\n{}") && sent("/bytes", "(none)", "\r\n\r\nAB"));
+    CHECK(other.requests("OPTIONS ").size() == 1 && other.requests("POST /large").empty() && page.requests("POST /none").size() == 1);
+    CHECK(b.navigate(page.url("/next"))); // sends one more and leaves at once
+    for (int i = 0; i < 300 && other.requests("POST /hide").empty(); ++i) ::usleep(10000);
+    CHECK(sent("/hide", "text/plain", "\r\n\r\nbye"));
+}
+
 // Scripts see a TypeError only, the console says why a request failed
 void test_failed_fetch_cause() {
     std::string own, other;
@@ -4506,6 +4544,7 @@ void run_net_tests() {
     test_blank_link_owner();
     test_page_fetch();
     test_resource_entries();
+    test_beacons();
     test_failed_fetch_cause();
     test_fetch_omit_and_worker_origin();
     test_worker_requests();

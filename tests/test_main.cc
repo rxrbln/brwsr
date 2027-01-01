@@ -7229,7 +7229,7 @@ void test_top201_web_api_and_spa_fixes() {
                 "  var subOk = (sub instanceof Document) && (sub.nodeType === 9) && (ni instanceof NodeIterator) && (ni.nextNode() === sub.body);"
                 "  var nsOk = (document.getElementById('sv').namespaceURI === 'http://www.w3.org/2000/svg') && (document.body.namespaceURI === 'http://www.w3.org/1999/xhtml');"
                 "  var valOk = (document.getElementById('inp').validity.valid === false);"
-                "  var beaconOk = (navigator.sendBeacon('https://example.com/b', 'x') === true) && (navigator.sendBeacon('') === false);"
+                "  var beaconOk = (navigator.sendBeacon('https://example.com/b', 'x') === true) && (navigator.sendBeacon('') === true);"
                 "  return [descs, closedOk, ser === 'a&amp;b', subOk, nsOk, valOk, beaconOk].join('|');"
                 "})()", &res));
             CHECK(res == "true|true|true|true|true|true|true");
