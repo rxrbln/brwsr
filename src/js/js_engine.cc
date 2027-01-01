@@ -18335,13 +18335,6 @@ bool is_valid_esm_specifier(std::string_view spec) {
            std::all_of(spec.begin(), spec.begin() + static_cast<ptrdiff_t>(colon), [](unsigned char c) { return std::isalnum(c) || c == '+' || c == '-' || c == '.'; });
 }
 
-std::string url_dir_part(std::string_view u) {
-    size_t q = u.find_first_of("?#");
-    std::string_view base = (q == std::string_view::npos) ? u : u.substr(0, q);
-    size_t sl = base.rfind('/');
-    return (sl == std::string_view::npos) ? std::string(base) : std::string(base.substr(0, sl + 1));
-}
-
 struct ImportMapJsonParser {
     std::string_view s;
     size_t pos = 0;
@@ -18715,10 +18708,11 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
             Ast* probe_prog = probe.parseProgram();
             is_tla = Compiler::hasTopLevelAwait(probe_prog);
         }
+        // No names of CommonJS: libraries that find `module` or `exports` would export there and not here
         static constexpr std::string_view kWrapAsync =
-            "(async function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import) {\n";
+            "(async function(__rv_exports, __import_meta, __rv_esm_import) {\n";
         static constexpr std::string_view kWrapSync =
-            "(function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import) {\n";
+            "(function(__rv_exports, __import_meta, __rv_esm_import) {\n";
         static constexpr const char* kIframeModParamNames[] = {
             "window", "self", "globalThis", "document", "location", "parent", "top",
             "frameElement", "history", "performance", "requestAnimationFrame", "cancelAnimationFrame",
@@ -18731,8 +18725,8 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
             auto mod_decls = extract_top_level_decls(src, false, false);
             std::unordered_set<std::string> mod_decl_set(mod_decls.begin(), mod_decls.end());
             iframe_prefix = is_tla
-                ? "(async function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import"
-                : "(function(exports, require, module, __filename, __dirname, __import_meta, __rv_esm_import";
+                ? "(async function(__rv_exports, __import_meta, __rv_esm_import"
+                : "(function(__rv_exports, __import_meta, __rv_esm_import";
             for (int pi = 0; pi < 23; ++pi) {
                 if (mod_decl_set.count(kIframeModParamNames[pi])) continue;
                 kept_iframe_params.push_back(pi);
@@ -18804,7 +18798,6 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
         JSVal fn = rt->runFunc(cl, rt->globalThisVal, nullptr, 0);
         roots[3] = fn;
 
-        std::string mod_dir = url_dir_part(resolved_url);
         JSVal eval_ret = JS_UNDEF;
         if (in_iframe) {
             JSVal iwin = b->current_iframe_win;
@@ -18829,10 +18822,6 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
             };
             u32 nargs = 0;
             args[nargs++] = roots[0];
-            args[nargs++] = JS_UNDEF;
-            args[nargs++] = roots[1];
-            args[nargs++] = fromPtr(TAG_STR, rt->newString(resolved_url));
-            args[nargs++] = fromPtr(TAG_STR, rt->newString(mod_dir));
             args[nargs++] = roots[2];
             args[nargs++] = roots[4];
             for (int pi : kept_iframe_params) {
@@ -18841,24 +18830,14 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
                     : args[33];
             }
             if (isTag(args[31], TAG_OBJ)) set_hook_pid(b, rt, pid_active_own, args[31]);
-            eval_ret = rt->call(roots[3], roots[0], args, nargs);
+            eval_ret = rt->call(roots[3], JS_UNDEF, args, nargs);
             set_hook_pid(b, rt, pid_active_own, args[32]);
             rt->gcTop = gf_args.prev;
         } else {
-            JSVal args[7] = {
-                roots[0],
-                JS_UNDEF,
-                roots[1],
-                JS_UNDEF,
-                JS_UNDEF,
-                roots[2],
-                roots[4],
-            };
-            GcFrame gf_args{rt->gcTop, args, 7};
+            JSVal args[3] = {roots[0], roots[2], roots[4]};
+            GcFrame gf_args{rt->gcTop, args, 3};
             rt->gcTop = &gf_args;
-            args[3] = fromPtr(TAG_STR, rt->newString(resolved_url));
-            args[4] = fromPtr(TAG_STR, rt->newString(mod_dir));
-            eval_ret = rt->call(roots[3], roots[0], args, 7);
+            eval_ret = rt->call(roots[3], JS_UNDEF, args, 3);
             rt->gcTop = gf_args.prev;
         }
         rt->errTop = ef.prev;

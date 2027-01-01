@@ -683,6 +683,21 @@ void test_dynamic_import() {
     CHECK(b.js_engine().eval("got", &res) && res == "blob");
 }
 
+// Libraries look for the names of CommonJS: a module does not have them, and no `this`
+void test_module_names() {
+    Page p("<html><body></body></html>");
+    p.js.set_module_fetcher([&](std::string_view, std::string& code) {
+        code = "export const a = 1; export default class D {} export { f as g }; function f() { return exports; } var exports = 'own';"
+               "!function (t, e) { typeof exports === 'object' && typeof module === 'object' ? module.exports = e() : t ? t.lib = 1 : globalThis.lib = e() }(this, () => 'umd');"
+               "globalThis.seen = [typeof this, typeof module, typeof require, typeof __filename, typeof __dirname].join();";
+        return true;
+    });
+    p.eval("var names; import('./m.js').then(m => { names = Object.keys(m).filter(k => k !== '__esModule').sort().join() + m.a + m.g() + m.default.name; }, e => { names = String(e.stack); });");
+    for (int i = 0; i < 4; ++i) p.js.tick_timers(20.0);
+    CHECK(p.expect("names", "a,default,g1ownD"));
+    CHECK(p.expect("seen + lib", "undefined,undefined,undefined,undefined,undefinedumd"));
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -711,4 +726,5 @@ void run_web_api_tests() {
     test_script_clicks();
     test_xml_http_request();
     test_event_handler_scopes();
+    test_module_names();
 }
