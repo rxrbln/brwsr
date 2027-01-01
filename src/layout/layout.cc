@@ -7894,20 +7894,33 @@ struct Extent {
         b = std::max(b, y1);
     }
     void add(const Rect& x) { if (!x.empty()) add(x.x, x.y, x.x + x.w, x.y + x.h); }
+    void join(const Extent& x) { if (x.any()) add(x.l, x.t, x.r, x.b); }
     Rect rect() const { return any() ? Rect{l, t, r - l, b - t} : Rect{}; }
 };
 
+bool holds_fixed(const LayoutBox& b) { return b.node && contains_fixed(b.node, b.style); }
+bool holds_absolute(const LayoutBox& b) { return b.node && (b.style.position != Position::Static || contains_fixed(b.node, b.style)); }
+
+// Boxes out of flow count where their containing block is; `wanted` if that can be a box that is looked at
+struct OutOfFlow { bool absolute_wanted, fixed_wanted; Extent absolute{}, fixed{}; };
+
 // CSS Overflow 2.2: what the content of a box takes up with that of its descendants; boxes without a size take nothing
-void add_overflow(const LayoutBox& box, Extent& to) {
+void add_overflow(const LayoutBox& box, Extent& to, OutOfFlow& out) {
     if (stack_low()) return;
     for (const InlineRun& run : box.inline_runs) to.add({run.rect.x, run.rect.y, run.rect.w - run.hang, run.rect.h});
     for (const auto& ch : box.children) {
         const ComputedStyle& st = ch->style;
-        if (st.position == Position::Fixed) continue;
+        if ((st.position == Position::Fixed && !out.fixed_wanted) || (st.position == Position::Absolute && !out.absolute_wanted)) continue;
         Extent own;
         const bool contained = st.overflow_x == st.overflow_y && st.overflow != st.overflow_x;
         const bool open_x = st.overflow_x == Overflow::Visible && !contained, open_y = st.overflow_y == Overflow::Visible && !contained;
-        if (open_x || open_y) add_overflow(*ch, own);
+        const bool absolute = holds_absolute(*ch), fixed = holds_fixed(*ch);
+        if (open_x || open_y || (!absolute && out.absolute_wanted) || (!fixed && out.fixed_wanted)) {
+            OutOfFlow in{absolute || out.absolute_wanted, fixed || out.fixed_wanted};
+            add_overflow(*ch, own, in);
+            (absolute ? own : out.absolute).join(in.absolute);
+            (fixed ? own : out.fixed).join(in.fixed);
+        }
         if (own.any()) {
             const Rect port = ch->clip_edge();
             if (!open_x) own.l = std::max(own.l, port.x), own.r = std::min(own.r, port.x + port.w);
@@ -7929,8 +7942,15 @@ void add_overflow(const LayoutBox& box, Extent& to) {
                 r = Planar(box_matrix(*ch)).bounds(r);
             }
         }
-        to.add(r);
+        (st.position == Position::Fixed ? out.fixed : st.position == Position::Absolute ? out.absolute : to).add(r);
     }
+}
+
+void add_overflow(const LayoutBox& box, Extent& to) {
+    OutOfFlow out{holds_absolute(box), holds_fixed(box)};
+    add_overflow(box, to, out);
+    to.join(out.absolute);
+    to.join(out.fixed);
 }
 
 // The places of the children in the flow with their margins; for those a scroller also has its padding at the end

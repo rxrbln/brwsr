@@ -4330,6 +4330,32 @@ void test_scrollable_overflow() {
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
+// CSS Overflow 3, 2.2: boxes out of flow are overflow of their containing block, not of what lies between
+void test_overflow_of_positioned_boxes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px monospace}.c{position:relative;width:500px;height:30px;margin:4px}.b{width:300px;height:20px}a{display:block;height:20px}i{position:absolute;inset:0}a::after{content:""}.p::after{position:absolute;inset:0}.f::after{position:fixed;left:0;top:0;width:900px;height:90px}s{position:absolute;left:0;top:0;width:700px;height:50px}</style>
+<div class=c><div class=b><a><i></i></a></div></div>
+<div class=c><div class=b><a class=p></a></div></div>
+<div class=c><div class=b style="position:relative"><a class=p><s></s></a></div></div>
+<div class=c><div class=b><a class=p style="overflow:hidden"></a></div></div>
+<div class=c><div class=b><a class=f></a></div></div>
+<div class=c><div class=b style="transform:scale(1)"><a class=f></a></div></div>
+<div class=c><div class=b><a><u style="position:relative;left:320px;display:block;width:50px;height:20px"></u></a></div></div>
+<div class=c><div class=b style="overflow:hidden"><a><s></s></a></div></div>
+<div class=c><div class=b style="overflow:auto"><a style="position:relative"><s></s></a></div></div>
+<div class=c><div class=b style="position:relative"><a style="overflow:hidden"><s></s></a></div></div>
+<div class=c><div class=b style="position:relative;overflow:hidden"><a><s></s></a></div></div>
+<div class=c><div class=b><a style="overflow:hidden;position:relative"><s></s></a></div></div>
+<div class=c><div class=b style="filter:blur(0)"><a style="overflow:hidden;position:relative"><s style="position:fixed"></s></a></div></div>)_", Url::parse("https://overflow.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.c')].map(e=>{const b=e.firstElementChild,a=b.firstElementChild;return [e,b,a].map(x=>x.scrollWidth+'x'+x.scrollHeight).join(' ')}).join('|'))_", &r, &e);
+    const char* const want = "500x30 300x20 300x20|500x30 300x20 300x20|700x50 700x50 300x20|500x30 300x20 300x20|500x30 300x20 300x20|900x90 900x90 300x20|500x30 370x20 370x20|"
+                             "700x50 300x20 300x20|500x30 700x50 700x50|700x50 700x50 300x20|500x30 700x50 300x20|500x30 300x20 700x50|700x50 700x50 300x20";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 // CSS 2.2 9.2.1.1: blocks divide the inline element around them; the boxes of inline elements
 void test_blocks_in_inline_elements() {
     Browser b(1280, 744, true);
@@ -9233,6 +9259,7 @@ void run_css_tests() {
     test_alignment_without_room();
     test_alignment_values();
     test_scrollable_overflow();
+    test_overflow_of_positioned_boxes();
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
