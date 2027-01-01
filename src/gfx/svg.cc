@@ -534,7 +534,7 @@ void collect_gradient_stops(const Node* grad, Color current_color, SvgContext& c
         float so = 1.0f;
         std::string resolved;
         auto check_kv = [&](std::string_view k, std::string_view v) {
-            if (v.find("var(") != std::string_view::npos) {
+            if (contains_var(v)) {
                 resolved.clear();
                 if (!replace_vars(v, ctx.vars.get(), resolved)) return;
                 v = resolved;
@@ -853,7 +853,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
     std::shared_ptr<CustomPropMap> own_vars;
     std::deque<std::string> resolved;
     auto resolve = [&](std::string_view& v) {
-        if (v.find("var(") == std::string_view::npos) return true;
+        if (!contains_var(v)) return true;
         std::string& to = resolved.emplace_back();
         if (!replace_vars(v, st.vars.get(), to)) return false;
         v = to;

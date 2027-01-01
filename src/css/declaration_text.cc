@@ -106,7 +106,7 @@ std::string side_name(std::string_view shorthand, size_t side) {
 
 // The value for one side of a shorthand, empty with var()
 std::string side_value(std::string_view value, size_t side) {
-    if (value.find("var(") != std::string_view::npos) return {};
+    if (contains_var(value)) return {};
     std::vector<std::string_view> parts;
     for (size_t i = 0; i < value.size();) {
         size_t end = i;
@@ -147,7 +147,7 @@ bool resets(std::string_view shorthand, std::string_view prop) {
 
 std::string css_value_text(std::string_view prop, std::string_view val) {
     val = trim_view(val);
-    if (prop.starts_with("--") || val.find("var(") != std::string_view::npos || val.find("env(") != std::string_view::npos) return std::string(val);
+    if (prop.starts_with("--") || contains_var(val)) return std::string(val);
     const PropId id = lookup_prop_id(prop);
     const bool own_names = has_own_names(id), length = takes_lengths(id);
     std::string out;
@@ -283,7 +283,7 @@ bool line_value(std::string_view shorthand, std::string_view prop, std::string_v
         return false;
     }
     if (rest != "-width" && rest != "-style" && rest != "-color") return false;
-    out = value.find("var(") != std::string_view::npos ? std::string() : is_wide(value) ? std::string(value) : line_part(value, rest.substr(1));
+    out = contains_var(value) ? std::string() : is_wide(value) ? std::string(value) : line_part(value, rest.substr(1));
     return true;
 }
 

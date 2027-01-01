@@ -1943,7 +1943,7 @@ JSVal make_native_fn(JSRuntime* rt, JSNativeFn fn, const char* name, bool pin = 
 
 bool is_paint_only_style_prop(std::string_view prop, std::string_view val) {
     if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') return false;
-    if (val.find("var(") != std::string_view::npos || val.find("VAR(") != std::string_view::npos)
+    if (contains_var(val))
         return false;
     if (prop == "visibility") return !ascii_ieq(val, "collapse");
     return prop == "color" ||

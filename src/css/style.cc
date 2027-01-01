@@ -1053,7 +1053,7 @@ bool parse_grid_pair(std::string_view val, GridLine& start, GridLine& end) {
 struct VarRef {
     size_t begin = 0, end = 0; // span of the whole function
     std::string_view name, fallback;
-    bool has_fallback = false;
+    bool has_fallback = false, env = false;
 };
 
 bool is_css_ident_char(char c) {
@@ -1076,7 +1076,7 @@ size_t find_block_end(std::string_view s, size_t pos, size_t* comma) {
     return s.size();
 }
 
-// Position after the '(' of the next `var(` outside of strings at or after `pos`, or npos.
+// Position after the '(' of the next `var(` or `env(` outside of strings at or after `pos`, or npos.
 size_t find_var_open(std::string_view s, size_t pos) {
     if (s.find('(', pos) == std::string_view::npos) return std::string_view::npos;
     char q = 0;
@@ -1085,14 +1085,25 @@ size_t find_var_open(std::string_view s, size_t pos) {
         if (c == '\\') { ++i; continue; }
         if (q) { if (c == q) q = 0; continue; }
         if (c == '"' || c == '\'') q = c;
-        else if (c == '(' && i >= pos + 3 && ascii_ieq(s.substr(i - 3, 3), "var") &&
+        else if (c == '(' && i >= pos + 3 && (ascii_ieq(s.substr(i - 3, 3), "var") || ascii_ieq(s.substr(i - 3, 3), "env")) &&
                  (i == 3 || !is_css_ident_char(s[i - 4])))
             return i + 1;
     }
     return std::string_view::npos;
 }
 
-bool contains_var(std::string_view s) { return find_var_open(s, 0) != std::string_view::npos; }
+// CSS Environment Variables 1: nothing covers a part of the window. Null if there is no such variable
+const std::string* env_variable(std::string_view name) {
+    static const std::string zero = "0px", one = "1";
+    if (name == "preferred-text-scale") return &one;
+    for (const std::string_view group : {"safe-area-inset-", "safe-area-max-inset-", "keyboard-inset-"}) {
+        if (!name.starts_with(group)) continue;
+        const std::string_view side = name.substr(group.size());
+        if (side == "top" || side == "right" || side == "bottom" || side == "left") return &zero;
+        if (group[0] == 'k' && (side == "width" || side == "height")) return &zero;
+    }
+    return nullptr;
+}
 
 bool next_var_ref(std::string_view s, size_t pos, VarRef& out) {
     const size_t open = find_var_open(s, pos);
@@ -1100,6 +1111,7 @@ bool next_var_ref(std::string_view s, size_t pos, VarRef& out) {
     size_t comma = std::string_view::npos;
     const size_t close = find_block_end(s, open, &comma);
     out.begin = open - 4;
+    out.env = ascii_ieq(s.substr(open - 4, 3), "env");
     out.end = std::min(close + 1, s.size());
     out.has_fallback = comma != std::string_view::npos;
     out.name = trim_view(s.substr(open, (out.has_fallback ? comma : close) - open));
@@ -1131,7 +1143,7 @@ bool substitute_vars(std::string_view val, const CustomPropMap* props, std::stri
     VarRef ref;
     while (next_var_ref(val, i, ref)) {
         append_tokens(out, val.substr(i, ref.begin - i));
-        const std::string* pv = props ? props->lookup(ref.name) : nullptr;
+        const std::string* pv = ref.env ? env_variable(ref.name) : props ? props->lookup(ref.name) : nullptr;
         if (pv) append_tokens(out, *pv);
         else if (!ref.has_fallback || !substitute_vars(ref.fallback, props, out, depth + 1)) return false;
         if (out.size() > kMaxSubstitutedBytes) return false;
@@ -6085,6 +6097,8 @@ void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const st
     finalize_font_list(st, env);
 }
 
+bool contains_var(std::string_view val) { return find_var_open(val, 0) != std::string_view::npos; }
+
 bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out) {
     return substitute_vars(val, props, out);
 }
@@ -7015,7 +7029,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     const PropId pid = lookup_prop_id(prop);
     if (pid == PropId::Unknown || prop.starts_with("-moz-") || prop.starts_with("-ms-")) return false;
     const auto one_of = [&](std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), val) != words.end(); };
-    if (one_of({"inherit", "initial", "unset", "revert", "revert-layer"}) || val.find("var(") != std::string_view::npos) return true;
+    if (one_of({"inherit", "initial", "unset", "revert", "revert-layer"}) || contains_var(val)) return true;
     if (pid == PropId::SvgStyle && (prop == "marker" || is_svg_property(prop))) {
         std::string text;
         return parse_svg_property(prop == "marker" ? "marker-start" : prop, val, 16.0f, 16.0f, 1280.0f, 800.0f, text);

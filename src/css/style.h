@@ -735,6 +735,7 @@ std::string css_color_text(Color c);
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box,
                            const std::function<std::string(std::string_view)>& absolute, std::string& out);
 void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env);
+bool contains_var(std::string_view val); // or env()
 bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out);
 
 inline constexpr Color kPlaceholderColor = Color::rgb(117, 117, 117);

@@ -4845,6 +4845,52 @@ void test_empty_button_baseline() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// env(): the safe areas of a window are 0, unknown names give the fallback
+void test_env_values() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;--a:env(safe-area-inset-top);--b:max(env(safe-area-inset-left),3px);--c:env(nope,7px);--d:env(nope);--e:env( safe-area-inset-top , 9px );--f:env(nope,var(--b));--g:env(titlebar-area-width,5px)} div{padding-left:1px}</style>
+<div style="padding-left:env(safe-area-inset-top)"></div><div style="padding-left:env(safe-area-inset-top,4px)"></div><div style="padding-left:env(nope,4px)"></div><div style="padding-left:env(nope)"></div><div style="padding-left:max(env(safe-area-inset-left),3px)"></div><div style="padding-left:calc(env(safe-area-inset-left) + 3px)"></div><div style="padding-left:var(--a)"></div><div style="padding-left:var(--b)"></div><div style="padding-left:var(--c)"></div><div style="padding-left:var(--d)"></div><div style="padding-left:var(--e)"></div><div style="padding-left:var(--f)"></div><div style="padding-left:var(--g)"></div><div style="padding-left:env(nope,var(--b))"></div><div style="padding-left:env(nope,env(nope2,6px))"></div><div style="padding-left:env(keyboard-inset-height,6px)"></div><div style="padding-left:env(safe-area-max-inset-bottom,6px)"></div><div style="padding-left:ENV(Safe-area-inset-top,6px)"></div><div style="padding-left:env(safe-area-inset-top 1,6px)"></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map(e=>e.getAttribute('style')+' -> '+e.style.paddingLeft+' -> '+getComputedStyle(e).paddingLeft).join('\n')+'\n'+['a','b','c','d','e','f','g'].map(p=>p+'='+getComputedStyle(document.body).getPropertyValue('--'+p)).join('\n')+'\n'+['safe-area-inset-top','safe-area-inset-right','viewport-segment-width 0 0','safe-area-max-inset-top','keyboard-inset-top','keyboard-inset-width','titlebar-area-x','preferred-text-scale'].map(n=>{document.body.style.setProperty('--x','env('+n+',none)');return n+': '+getComputedStyle(document.body).getPropertyValue('--x')}).join('\n')+CSS.supports('padding','env(x)')+CSS.supports('padding-left','max(env(x),1px)'))_", &got, &e);
+    const std::string_view want = R"_(padding-left:env(safe-area-inset-top) -> env(safe-area-inset-top) -> 0px
+padding-left:env(safe-area-inset-top,4px) -> env(safe-area-inset-top,4px) -> 0px
+padding-left:env(nope,4px) -> env(nope,4px) -> 4px
+padding-left:env(nope) -> env(nope) -> 0px
+padding-left:max(env(safe-area-inset-left),3px) -> max(env(safe-area-inset-left),3px) -> 3px
+padding-left:calc(env(safe-area-inset-left) + 3px) -> calc(env(safe-area-inset-left) + 3px) -> 3px
+padding-left:var(--a) -> var(--a) -> 0px
+padding-left:var(--b) -> var(--b) -> 3px
+padding-left:var(--c) -> var(--c) -> 7px
+padding-left:var(--d) -> var(--d) -> 0px
+padding-left:var(--e) -> var(--e) -> 0px
+padding-left:var(--f) -> var(--f) -> 3px
+padding-left:var(--g) -> var(--g) -> 5px
+padding-left:env(nope,var(--b)) -> env(nope,var(--b)) -> 3px
+padding-left:env(nope,env(nope2,6px)) -> env(nope,env(nope2,6px)) -> 6px
+padding-left:env(keyboard-inset-height,6px) -> env(keyboard-inset-height,6px) -> 0px
+padding-left:env(safe-area-max-inset-bottom,6px) -> env(safe-area-max-inset-bottom,6px) -> 0px
+padding-left:ENV(Safe-area-inset-top,6px) -> ENV(Safe-area-inset-top,6px) -> 6px
+padding-left:env(safe-area-inset-top 1,6px) -> env(safe-area-inset-top 1,6px) -> 6px
+a=0px
+b=max(0px,3px)
+c=7px
+d=
+e=0px
+f=max(0px,3px)
+g=5px
+safe-area-inset-top: 0px
+safe-area-inset-right: 0px
+viewport-segment-width 0 0: none
+safe-area-max-inset-top: 0px
+keyboard-inset-top: 0px
+keyboard-inset-width: 0px
+titlebar-area-x: none
+preferred-text-scale: 1truetrue)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Presentation attributes of SVG are author rules without specificity (SVG 2, 6.6)
 void test_svg_attributes() {
     Browser b(1280, 744, true);
@@ -5408,6 +5454,7 @@ void run_css_tests() {
     test_top_layer();
     test_svg_values();
     test_svg_attributes();
+    test_env_values();
     test_relative_limits_by_content();
     test_display_and_white_space_parts();
     test_used_insets();

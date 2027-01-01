@@ -186,7 +186,7 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
             for_each_svg_property(n, [&](const std::string& name, const std::string& text) {
                 hash_fnv1a_bytes(h, name);
                 hash_fnv1a_bytes(h, text);
-                if (text.find("var(") != std::string::npos) {
+                if (contains_var(text)) {
                     fixed = false;
                     value.clear();
                     replace_vars(text, vars, value);
