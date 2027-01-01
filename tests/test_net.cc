@@ -1144,8 +1144,9 @@ void test_request_headers() {
     CHECK(has(got, "X-Good: 1\r\n") && has(got, "Accept: x/y\r\n") && !has(got, "*/*"));
     CHECK(!has(got, "Injected") && !has(got, "Bad Name") && !has(got, "evil") && !has(got, "chunked"));
     CHECK(!has(got, "X-Requested-With"));
-    req.headers.clear();
-    c.send(req);
+    HttpRequest plain = req;
+    plain.headers.clear();
+    c.send(plain);
     CHECK(has(srv.requests().back(), "\r\nAccept: */*\r\n")); // fetch() and XMLHttpRequest of a script that names none
 
     // HTTP/2 uses the same validated list, in lower case and without connection-level fields
