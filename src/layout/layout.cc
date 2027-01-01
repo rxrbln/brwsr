@@ -557,9 +557,11 @@ public:
     bool empty() const { return _v.empty(); }
     size_t size() const { return _v.size(); }
     float lowest_top() const { return _v.empty() ? kNone : _reach.back().top; }
-    float lowest_bottom(ClearMode side) const {
-        if (_v.empty() || side == ClearMode::None) return kNone;
-        const Reach& r = _reach.back();
+    // Of the first `count`
+    float lowest_bottom(ClearMode side, size_t count = SIZE_MAX) const {
+        count = std::min(count, _v.size());
+        if (!count || side == ClearMode::None) return kNone;
+        const Reach& r = _reach[count - 1];
         return side == ClearMode::Left ? r.left : side == ClearMode::Right ? r.right : std::max(r.left, r.right);
     }
     void add(const FloatRect& f) {
@@ -1564,6 +1566,7 @@ struct LayoutCtx {
         float opacity = 1.0f;
         bool wrap = true;     // Box: lines may break around it
         bool after = false;   // pseudo is ::after
+        size_t floats = SIZE_MAX; // Br: those before it
         bool boxes = false;   // Open: with a box on each line
         bool lasting = false; // Open: whatever the style is
         std::shared_ptr<std::vector<PendingOof>> pending; // Open: absolute boxes that the element contains
@@ -1902,7 +1905,8 @@ struct LayoutCtx {
             return;
         }
         if (node->tag == "br" || node->tag == "wbr") {
-            add(node->tag == "br" ? InlinePiece::Kind::Br : InlinePiece::Kind::Wbr, node, st);
+            const size_t before = float_sink && &float_sink->pieces == &out ? float_sink->floats.size() : SIZE_MAX;
+            add(node->tag == "br" ? InlinePiece::Kind::Br : InlinePiece::Kind::Wbr, node, st).floats = before;
             return;
         }
         const bool line_aligned = st.vertical_align == VerticalAlign::Top || st.vertical_align == VerticalAlign::Bottom;
@@ -2110,6 +2114,7 @@ struct LayoutCtx {
     struct BuiltLine {
         float lx = 0.0f, avail = 0.0f;
         float skip = 0.0f; // room above, to get past floats
+        float clear = -1e9f; // a <br> ends the line below the floats
         float lead = 0.0f, tail = 0.0f; // edges that box-decoration-break: clone adds
         std::vector<LineItem> items;
         float width() const { float w = 0.0f; for (const auto& it : items) w += it.w; return w; }
@@ -2469,7 +2474,13 @@ struct LayoutCtx {
         for (size_t ti = 0; visible && ti < toks.size();) {
             if (toks[ti].newline) {
                 place(*toks[ti].piece, 0.0f).kind = Kind::Br;
+                if (floats) lines.back().clear = floats->lowest_bottom(toks[ti].piece->style->clear_mode, toks[ti].piece->floats);
+                const float clear = lines.back().clear;
                 flush_line();
+                if (clear > cur_y) {
+                    cur_y = clear;
+                    bounds_of_line(line_height(), lines.back().lx, lines.back().avail);
+                }
                 ++ti;
                 continue;
             }
@@ -2778,7 +2789,7 @@ struct LayoutCtx {
                 if (&bl == &lines.back()) join(open[i]);
             }
             if (notes_lines && any) parent.line_spans.push_back({y, y + line_h});
-            y += line_h;
+            y = std::max(y + line_h, bl.clear);
             if (any && (trim & kTrimEnd) && &bl == &lines.back()) y -= trimmed(ps, below, false);
             if (clamp && clamp->left == 0 && &bl == &lines[clamp_line - 1]) {
                 clamp->in = &parent;

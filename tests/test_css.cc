@@ -2115,6 +2115,28 @@ void test_overflow_wrap() {
     CHECK(rect("u").w == rect("v").w && rect("u").h > 40.0f && rect("w").w == rect("x").w && rect("w").h == 60.0f && rect("y").h == 20.0f);
 }
 
+// A <br> with clear ends its line below the floats. As in Chromium
+void test_line_break_clear() {
+    Browser b(200, 400, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;width:200px;font:10px/20px monospace}section{display:flow-root;background:#eee}i{float:left;width:50px;height:50px}.r{float:right;height:70px}u{display:inline-block;width:10px;height:10px;vertical-align:top}</style>
+<section><i></i><br clear=all><i></i></section>
+<section><i></i><u></u><br clear=all><u></u></section>
+<section><i></i><i class=r></i><u></u><br clear=left><u></u></section>
+<section><i></i><i class=r></i><u></u><br style="clear:right"><u></u></section>
+<section><i></i><u></u><br clear=all></section>
+<section><i></i><u></u><br clear=none><u></u><i></i></section>
+<section><i></i><u></u><br style="clear:both"><div><u></u></div></section>
+<section><u></u><br clear=all><u></u></section>
+<section><i></i><span><u></u><br clear=all><u></u></span><br><u></u></section>
+<section><u></u><br><br clear=all><i></i><u></u><br clear=both><u></u></section>)_", Url::parse("https://clear.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('section')].map(s => { const t = s.getBoundingClientRect().top; return s.offsetHeight + [...s.querySelectorAll('i, u')].map(e => { const r = e.getBoundingClientRect(); return ' ' + r.left + ',' + (r.top - t) }).join('') }).join('|')", &out, &err));
+    const std::string want = "100 0,0 0,50|70 0,0 50,0 0,50|70 0,0 150,0 50,0 0,50|90 0,0 150,0 50,0 0,70|50 0,0 50,0|70 0,0 50,0 100,20 50,20|70 0,0 50,0 0,50|40 0,0 0,20|90 0,0 50,0 0,50 0,70|110 0,0 0,40 50,40 0,90";
+    if (out != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", out.c_str(), err.c_str(), want.c_str());
+    CHECK(out == want);
+}
+
 // Floats shorten the lines, not the block that percentages refer to; offsets in percent of an auto height are auto
 void test_containing_block() {
     Browser b(800, 600, true);
@@ -8612,6 +8634,7 @@ void run_css_tests() {
     test_text_lines();
     test_replaced_gives_way();
     test_sticky();
+    test_line_break_clear();
     test_containing_block();
     test_flex_column_minimum();
     test_flex_row_limit();
