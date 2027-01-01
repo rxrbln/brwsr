@@ -170,11 +170,24 @@ void test_other_view() {
 
 } // namespace
 
+// Far down a page a float has coarse steps, and the roundings of many moves must not add up
+void test_many_moves() {
+    std::string html = "<style>.r { padding: 3.3px 0; font: 13.7px/1.37 sans-serif }</style><div id=m></div>";
+    for (int i = 0; i < 1500; ++i) html += "<div class=r><p>row " + std::to_string(i) + " <b>b</b></p></div>";
+    Page p(html);
+    std::string res, err;
+    Browser::compares_layouts() = false;
+    CHECK(p.b.js_engine().eval("for (let i = 0; i < 1000; ++i) { at('m').style.height = (20 + i * 0.37) + 'px'; document.body.offsetHeight }", &res, &err));
+    Browser::compares_layouts() = true;
+    CHECK(p.after("at('m').style.height = '33.3px'") < 12);
+}
+
 void run_relayout_tests() {
     Browser::compares_layouts() = true;
     test_kept_blocks();
     test_cases();
     test_any_changes();
+    test_many_moves();
     test_typing();
     test_other_view();
 }

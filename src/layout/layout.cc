@@ -1247,15 +1247,34 @@ struct LayoutCtx {
         box.bot_mar.add(box.mar_b);
     }
 
-    static void offset_tree(LayoutBox& box, float dx, float dy) {
-        if (dx == 0.0f && dy == 0.0f) return;
-        box.border_box.x += dx;
-        box.border_box.y += dy;
-        box.content_box.x += dx;
-        box.content_box.y += dy;
-        for (auto& run : box.inline_runs) {
-            run.rect.x += dx;
-            run.rect.y += dy;
+    // With `kept` for boxes of the last layout, whose moves are added up from now on
+    static void offset_tree(LayoutBox& box, double by_x, double by_y, bool kept = false) {
+        if (by_x == 0.0 && by_y == 0.0) return;
+        LayoutBox::Shift& s = box.shift;
+        if (kept && !s.on) {
+            s = {box.border_box.x, box.border_box.y, box.content_box.x, box.content_box.y, 0.0, 0.0, true};
+            for (auto& run : box.inline_runs) run.from_x = run.rect.x, run.from_y = run.rect.y;
+        }
+        const float dx = static_cast<float>(by_x), dy = static_cast<float>(by_y);
+        if (s.on) {
+            s.dx += by_x;
+            s.dy += by_y;
+            const auto x = [&s](float from) { return static_cast<float>(from + s.dx); };
+            const auto y = [&s](float from) { return static_cast<float>(from + s.dy); };
+            box.border_box.x = x(s.border_x);
+            box.border_box.y = y(s.border_y);
+            box.content_box.x = x(s.content_x);
+            box.content_box.y = y(s.content_y);
+            for (auto& run : box.inline_runs) run.rect.x = x(run.from_x), run.rect.y = y(run.from_y);
+        } else {
+            box.border_box.x += dx;
+            box.border_box.y += dy;
+            box.content_box.x += dx;
+            box.content_box.y += dy;
+            for (auto& run : box.inline_runs) {
+                run.rect.x += dx;
+                run.rect.y += dy;
+            }
         }
         for (auto& rule : box.column_rules) {
             rule.x += dx;
@@ -1263,7 +1282,7 @@ struct LayoutCtx {
         }
         for (LineSpan& l : box.line_spans) l.top += dy, l.bottom += dy;
         move_marks(box, dx, dy);
-        for (auto& ch : box.children) offset_tree(*ch, dx, dy);
+        for (auto& ch : box.children) offset_tree(*ch, by_x, by_y, kept);
     }
 
     static void move_marks(LayoutBox& box, float dx, float dy) {
@@ -7696,11 +7715,10 @@ struct LayoutCtx {
                                std::any_of(old.children.begin(), old.children.end(), [](const auto& ch) { return ch->open_items; }))) return nullptr;
         auto box = std::make_unique<LayoutBox>(std::move(old));
         old.closed = false;
-        offset_tree(*box, at.x - was.x + was.box.x - box->border_box.x, at.y - was.y + was.box.y - box->border_box.y);
+        const LayoutBox::Shift& s = box->shift;
+        const double to_x = static_cast<double>(at.x) - box->origin.x + box->origin.box.x, to_y = static_cast<double>(at.y) - box->origin.y + box->origin.box.y;
+        offset_tree(*box, s.on ? to_x - s.border_x - s.dx : to_x - box->border_box.x, s.on ? to_y - s.border_y - s.dy : to_y - box->border_box.y, true);
         if (const uint32_t order = order_of(node); order != box->dom_order) renumber(*box, order - box->dom_order);
-        box->origin.x = at.x;
-        box->origin.y = at.y;
-        box->origin.box = box->border_box;
         return box;
     }
 
@@ -9368,7 +9386,9 @@ Rect LayoutBox::picture_rect() const {
 }
 
 std::string layout_difference(const LayoutBox& a, const LayoutBox& b) {
-    const auto near = [](float x, float y) { return std::fabs(x - y) <= 0.01f || x == y; };
+    // Two to four steps of a float where the box is, as both layouts round there
+    const float steps = std::max(std::fabs(a.border_box.x) + a.border_box.w, std::fabs(a.border_box.y) + a.border_box.h) / (1 << 22);
+    const auto near = [steps](float x, float y) { return std::fabs(x - y) <= 0.01f + steps || x == y; };
     const auto same = [&](const Rect& x, const Rect& y) { return near(x.x, y.x) && near(x.y, y.y) && near(x.w, y.w) && near(x.h, y.h); };
     const auto sums = [&](const MarginSet& x, const MarginSet& y) { return near(x.pos, y.pos) && near(x.neg, y.neg); };
     const auto value = [](const auto& x, const auto& y) { return x == y || (x && y && *x == *y); };
