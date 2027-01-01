@@ -4443,7 +4443,7 @@ struct LayoutCtx {
         for (const TrackNeed& need : needs) {
             if (need.span != 1) continue;
             Track& k = t[need.at];
-            if (k.lo != Kind::Fixed) k.base = std::max(k.base, k.lo == Kind::Max ? need.max : k.lo == Kind::Min || tight ? need.min : need.least);
+            if (k.lo != Kind::Fixed) k.base = std::max(k.base, k.lo == Kind::Max ? need.max : k.lo == Kind::Min || (tight && k.fr < 0.0f) ? need.min : need.least);
             if (k.hi != Kind::Fixed) k.limit = std::max(k.limit == kInf ? 0.0f : k.limit, k.hi == Kind::Min ? need.min : std::min(need.max, k.fit));
         }
         for (Track& k : t) k.limit = std::max(k.limit, k.base);
@@ -4464,7 +4464,7 @@ struct LayoutCtx {
                 for (size_t j = first; j < end; ++j) {
                     const TrackNeed& need = needs[j];
                     std::vector<size_t> to, beyond;
-                    float extra = (pass == 0 ? (tight ? need.min : need.least) : pass == 1 || pass == 3 ? need.min : need.max) - gaps_in(need.span);
+                    float extra = (pass == 0 ? (tight && !fr ? need.min : need.least) : pass == 1 || pass == 3 ? need.min : need.max) - gaps_in(need.span);
                     for (size_t i = need.at; i < need.at + need.span; ++i) {
                         const Track& k = t[i];
                         extra -= limits && k.limit != kInf ? k.limit : k.base;
@@ -4527,6 +4527,7 @@ struct LayoutCtx {
                     if (t[i].fr < 0.0f || stiff[i - first]) rest -= t[i].base;
                     else sum += t[i].fr;
                 }
+                if (sum <= 0.0f) return 0.0f; // as Blink; only tracks of 0fr
                 const float size = std::max(0.0f, rest) / std::max(1.0f, sum);
                 bool again = false;
                 for (size_t i = first; i < end; ++i) {

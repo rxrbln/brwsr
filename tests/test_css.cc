@@ -7504,6 +7504,132 @@ grid max-width:fit-content;padding:0 5px;box-sizing:border-box = 114x20)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// fr tracks of a grid whose width comes from its content
+void test_fr_grids_by_content() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;width:400px;font:16px/20px Arial}.f{display:flex}.g{display:grid}i{display:inline-block;width:100px;height:10px}</style><div id=r></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[],r=document.getElementById('r');for(const wrap of ['display:flex','display:block;float:left','display:inline-block'])for(const c of ['0fr','0.5fr','1fr','2fr','0fr 1fr','minmax(0,1fr)','minmax(0,0fr)','0fr 0fr','0.25fr 0.25fr'])for(const it of ['','min-width:0','overflow:hidden','overflow:hidden;min-width:0;padding:0 3px']){r.innerHTML=`<div style="${wrap}"><div class=g style="grid-template-columns:${c}"><div style="${it}"><i></i></div></div></div>`;const g=r.firstChild.firstChild,b=g.getBoundingClientRect(),x=g.firstChild.getBoundingClientRect();const t=[wrap,c,it,'=',b.width,x.width,getComputedStyle(g).gridTemplateColumns].join(' ');o.push(t)}
+for(const c of ['0fr','1fr'])for(const it of ['','min-height:0','overflow:hidden']){r.innerHTML=`<div class=g style="grid-template-rows:${c}"><div style="${it}"><i></i></div></div>`;const t='rows '+c+' '+it+' = '+r.firstChild.offsetHeight;o.push(t)}r.innerHTML='';return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(display:flex 0fr  = 100 100 100px
+display:flex 0fr min-width:0 = 0 0 0px
+display:flex 0fr overflow:hidden = 0 0 0px
+display:flex 0fr overflow:hidden;min-width:0;padding:0 3px = 6 6 6px
+display:flex 0.5fr  = 100 100 100px
+display:flex 0.5fr min-width:0 = 50 25 25px
+display:flex 0.5fr overflow:hidden = 50 25 25px
+display:flex 0.5fr overflow:hidden;min-width:0;padding:0 3px = 53 26.5 26.5px
+display:flex 1fr  = 100 100 100px
+display:flex 1fr min-width:0 = 100 100 100px
+display:flex 1fr overflow:hidden = 100 100 100px
+display:flex 1fr overflow:hidden;min-width:0;padding:0 3px = 106 106 106px
+display:flex 2fr  = 100 100 100px
+display:flex 2fr min-width:0 = 100 100 100px
+display:flex 2fr overflow:hidden = 100 100 100px
+display:flex 2fr overflow:hidden;min-width:0;padding:0 3px = 106 106 106px
+display:flex 0fr 1fr  = 200 100 100px 100px
+display:flex 0fr 1fr min-width:0 = 0 0 0px 0px
+display:flex 0fr 1fr overflow:hidden = 0 0 0px 0px
+display:flex 0fr 1fr overflow:hidden;min-width:0;padding:0 3px = 12 6 6px 6px
+display:flex minmax(0,1fr)  = 100 100 100px
+display:flex minmax(0,1fr) min-width:0 = 100 100 100px
+display:flex minmax(0,1fr) overflow:hidden = 100 100 100px
+display:flex minmax(0,1fr) overflow:hidden;min-width:0;padding:0 3px = 106 106 106px
+display:flex minmax(0,0fr)  = 0 0 0px
+display:flex minmax(0,0fr) min-width:0 = 0 0 0px
+display:flex minmax(0,0fr) overflow:hidden = 0 0 0px
+display:flex minmax(0,0fr) overflow:hidden;min-width:0;padding:0 3px = 0 6 0px
+display:flex 0fr 0fr  = 100 100 100px 0px
+display:flex 0fr 0fr min-width:0 = 0 0 0px 0px
+display:flex 0fr 0fr overflow:hidden = 0 0 0px 0px
+display:flex 0fr 0fr overflow:hidden;min-width:0;padding:0 3px = 6 6 6px 0px
+display:flex 0.25fr 0.25fr  = 125 100 100px 6.25px
+display:flex 0.25fr 0.25fr min-width:0 = 50 12.5 12.5px 12.5px
+display:flex 0.25fr 0.25fr overflow:hidden = 50 12.5 12.5px 12.5px
+display:flex 0.25fr 0.25fr overflow:hidden;min-width:0;padding:0 3px = 53 13.25 13.25px 13.25px
+display:block;float:left 0fr  = 100 100 100px
+display:block;float:left 0fr min-width:0 = 0 0 0px
+display:block;float:left 0fr overflow:hidden = 0 0 0px
+display:block;float:left 0fr overflow:hidden;min-width:0;padding:0 3px = 6 6 6px
+display:block;float:left 0.5fr  = 100 100 100px
+display:block;float:left 0.5fr min-width:0 = 50 25 25px
+display:block;float:left 0.5fr overflow:hidden = 50 25 25px
+display:block;float:left 0.5fr overflow:hidden;min-width:0;padding:0 3px = 53 26.5 26.5px
+display:block;float:left 1fr  = 100 100 100px
+display:block;float:left 1fr min-width:0 = 100 100 100px
+display:block;float:left 1fr overflow:hidden = 100 100 100px
+display:block;float:left 1fr overflow:hidden;min-width:0;padding:0 3px = 106 106 106px
+display:block;float:left 2fr  = 100 100 100px
+display:block;float:left 2fr min-width:0 = 100 100 100px
+display:block;float:left 2fr overflow:hidden = 100 100 100px
+display:block;float:left 2fr overflow:hidden;min-width:0;padding:0 3px = 106 106 106px
+display:block;float:left 0fr 1fr  = 200 100 100px 100px
+display:block;float:left 0fr 1fr min-width:0 = 0 0 0px 0px
+display:block;float:left 0fr 1fr overflow:hidden = 0 0 0px 0px
+display:block;float:left 0fr 1fr overflow:hidden;min-width:0;padding:0 3px = 12 6 6px 6px
+display:block;float:left minmax(0,1fr)  = 100 100 100px
+display:block;float:left minmax(0,1fr) min-width:0 = 100 100 100px
+display:block;float:left minmax(0,1fr) overflow:hidden = 100 100 100px
+display:block;float:left minmax(0,1fr) overflow:hidden;min-width:0;padding:0 3px = 106 106 106px
+display:block;float:left minmax(0,0fr)  = 0 0 0px
+display:block;float:left minmax(0,0fr) min-width:0 = 0 0 0px
+display:block;float:left minmax(0,0fr) overflow:hidden = 0 0 0px
+display:block;float:left minmax(0,0fr) overflow:hidden;min-width:0;padding:0 3px = 0 6 0px
+display:block;float:left 0fr 0fr  = 100 100 100px 0px
+display:block;float:left 0fr 0fr min-width:0 = 0 0 0px 0px
+display:block;float:left 0fr 0fr overflow:hidden = 0 0 0px 0px
+display:block;float:left 0fr 0fr overflow:hidden;min-width:0;padding:0 3px = 6 6 6px 0px
+display:block;float:left 0.25fr 0.25fr  = 125 100 100px 6.25px
+display:block;float:left 0.25fr 0.25fr min-width:0 = 50 12.5 12.5px 12.5px
+display:block;float:left 0.25fr 0.25fr overflow:hidden = 50 12.5 12.5px 12.5px
+display:block;float:left 0.25fr 0.25fr overflow:hidden;min-width:0;padding:0 3px = 53 13.25 13.25px 13.25px
+display:inline-block 0fr  = 100 100 100px
+display:inline-block 0fr min-width:0 = 0 0 0px
+display:inline-block 0fr overflow:hidden = 0 0 0px
+display:inline-block 0fr overflow:hidden;min-width:0;padding:0 3px = 6 6 6px
+display:inline-block 0.5fr  = 100 100 100px
+display:inline-block 0.5fr min-width:0 = 50 25 25px
+display:inline-block 0.5fr overflow:hidden = 50 25 25px
+display:inline-block 0.5fr overflow:hidden;min-width:0;padding:0 3px = 53 26.5 26.5px
+display:inline-block 1fr  = 100 100 100px
+display:inline-block 1fr min-width:0 = 100 100 100px
+display:inline-block 1fr overflow:hidden = 100 100 100px
+display:inline-block 1fr overflow:hidden;min-width:0;padding:0 3px = 106 106 106px
+display:inline-block 2fr  = 100 100 100px
+display:inline-block 2fr min-width:0 = 100 100 100px
+display:inline-block 2fr overflow:hidden = 100 100 100px
+display:inline-block 2fr overflow:hidden;min-width:0;padding:0 3px = 106 106 106px
+display:inline-block 0fr 1fr  = 200 100 100px 100px
+display:inline-block 0fr 1fr min-width:0 = 0 0 0px 0px
+display:inline-block 0fr 1fr overflow:hidden = 0 0 0px 0px
+display:inline-block 0fr 1fr overflow:hidden;min-width:0;padding:0 3px = 12 6 6px 6px
+display:inline-block minmax(0,1fr)  = 100 100 100px
+display:inline-block minmax(0,1fr) min-width:0 = 100 100 100px
+display:inline-block minmax(0,1fr) overflow:hidden = 100 100 100px
+display:inline-block minmax(0,1fr) overflow:hidden;min-width:0;padding:0 3px = 106 106 106px
+display:inline-block minmax(0,0fr)  = 0 0 0px
+display:inline-block minmax(0,0fr) min-width:0 = 0 0 0px
+display:inline-block minmax(0,0fr) overflow:hidden = 0 0 0px
+display:inline-block minmax(0,0fr) overflow:hidden;min-width:0;padding:0 3px = 0 6 0px
+display:inline-block 0fr 0fr  = 100 100 100px 0px
+display:inline-block 0fr 0fr min-width:0 = 0 0 0px 0px
+display:inline-block 0fr 0fr overflow:hidden = 0 0 0px 0px
+display:inline-block 0fr 0fr overflow:hidden;min-width:0;padding:0 3px = 6 6 6px 0px
+display:inline-block 0.25fr 0.25fr  = 125 100 100px 6.25px
+display:inline-block 0.25fr 0.25fr min-width:0 = 50 12.5 12.5px 12.5px
+display:inline-block 0.25fr 0.25fr overflow:hidden = 50 12.5 12.5px 12.5px
+display:inline-block 0.25fr 0.25fr overflow:hidden;min-width:0;padding:0 3px = 53 13.25 13.25px 13.25px
+rows 0fr  = 20
+rows 0fr min-height:0 = 0
+rows 0fr overflow:hidden = 0
+rows 1fr  = 20
+rows 1fr min-height:0 = 20
+rows 1fr overflow:hidden = 20)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7820,6 +7946,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_fr_grids_by_content();
     test_limits_by_content();
     test_inherited_text_indent();
     test_keyframes_by_tree_of_rule();
