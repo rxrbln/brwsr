@@ -260,13 +260,13 @@ bool update_containers(Document& doc, const LayoutBox& root, bool& fresh);
 std::string layout_difference(const LayoutBox& a, const LayoutBox& b);
 
 // `last`: the previous layout in a view of the same size, with the same fonts and images. What did not change since then is
-// taken out of it: Document::layout_changed()
+// taken out of it: Document::layout_changed(). With `afresh` no box is used twice, for the comparison
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const StyleMap& styles,
                                           FontEngine& fonts,
                                           const ImageCache& images,
                                           float viewport_w,
                                           float viewport_h,
-                                          LayoutBox* last = nullptr);
+                                          LayoutBox* last = nullptr, bool afresh = false);
 
 } // namespace brwsr

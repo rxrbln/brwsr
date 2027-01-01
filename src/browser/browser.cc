@@ -3367,7 +3367,7 @@ bool& Browser::compares_layouts() {
 }
 
 std::unique_ptr<LayoutBox> Browser::make_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox> last) {
-    const auto whole = compares_layouts() && last ? compute_layout(doc, styles, _fonts, images, w, h) : nullptr;
+    const auto whole = compares_layouts() ? compute_layout(doc, styles, _fonts, images, w, h, nullptr, true) : nullptr;
     auto root = compute_layout(doc, styles, _fonts, images, w, h, last.get());
     if (whole && root) {
         if (const std::string found = layout_difference(*whole, *root); !found.empty()) {
