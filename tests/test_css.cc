@@ -6291,6 +6291,432 @@ t8 38,38,60)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// The content width of pictures by their height
+void test_picture_by_height() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}div{display:flex}span{display:block;flex:none}.a svg{height:20px;width:auto}.b svg{height:20px;width:20px}.c svg{height:100%;width:auto}.c span{height:20px}.d svg{width:auto}.e svg{height:20px}.f svg{max-height:20px;width:auto}.g svg{height:20px;max-width:100%}.h span{width:max-content}.h svg{height:20px;width:auto}.i span{width:min-content}.i svg{height:20px;width:auto}</style><div class=a><span><svg viewBox="0 0 24 24" width="50px"></svg></span><i>x</i></div><div class=a><span><svg viewBox="0 0 24 12" width="50" height="10"></svg></span><i>x</i></div><div class=a><span><svg viewBox="0 0 24 24" height="50"></svg></span><i>x</i></div><div class=a><span><svg viewBox="0 0 24 12"></svg></span><i>x</i></div><div class=a><span><svg width="50" height="10"></svg></span><i>x</i></div><div class=a><span><svg width="50px"></svg></span><i>x</i></div><div class=b><span><svg viewBox="0 0 24 24" width="50px"></svg></span><i>x</i></div><div class=b><span><svg viewBox="0 0 24 12" width="50" height="10"></svg></span><i>x</i></div><div class=b><span><svg viewBox="0 0 24 24" height="50"></svg></span><i>x</i></div><div class=b><span><svg viewBox="0 0 24 12"></svg></span><i>x</i></div><div class=b><span><svg width="50" height="10"></svg></span><i>x</i></div><div class=b><span><svg width="50px"></svg></span><i>x</i></div><div class=c><span><svg viewBox="0 0 24 24" width="50px"></svg></span><i>x</i></div><div class=c><span><svg viewBox="0 0 24 12" width="50" height="10"></svg></span><i>x</i></div><div class=c><span><svg viewBox="0 0 24 24" height="50"></svg></span><i>x</i></div><div class=c><span><svg viewBox="0 0 24 12"></svg></span><i>x</i></div><div class=c><span><svg width="50" height="10"></svg></span><i>x</i></div><div class=c><span><svg width="50px"></svg></span><i>x</i></div><div class=d><span><svg viewBox="0 0 24 24" width="50px"></svg></span><i>x</i></div><div class=d><span><svg viewBox="0 0 24 12" width="50" height="10"></svg></span><i>x</i></div><div class=d><span><svg viewBox="0 0 24 24" height="50"></svg></span><i>x</i></div><div class=d><span><svg viewBox="0 0 24 12"></svg></span><i>x</i></div><div class=d><span><svg width="50" height="10"></svg></span><i>x</i></div><div class=d><span><svg width="50px"></svg></span><i>x</i></div><div class=e><span><svg viewBox="0 0 24 24" width="50px"></svg></span><i>x</i></div><div class=e><span><svg viewBox="0 0 24 12" width="50" height="10"></svg></span><i>x</i></div><div class=e><span><svg viewBox="0 0 24 24" height="50"></svg></span><i>x</i></div><div class=e><span><svg viewBox="0 0 24 12"></svg></span><i>x</i></div><div class=e><span><svg width="50" height="10"></svg></span><i>x</i></div><div class=e><span><svg width="50px"></svg></span><i>x</i></div><div class=f><span><svg viewBox="0 0 24 24" width="50px"></svg></span><i>x</i></div><div class=f><span><svg viewBox="0 0 24 12" width="50" height="10"></svg></span><i>x</i></div><div class=f><span><svg viewBox="0 0 24 24" height="50"></svg></span><i>x</i></div><div class=f><span><svg viewBox="0 0 24 12"></svg></span><i>x</i></div><div class=f><span><svg width="50" height="10"></svg></span><i>x</i></div><div class=f><span><svg width="50px"></svg></span><i>x</i></div><div class=g><span><svg viewBox="0 0 24 24" width="50px"></svg></span><i>x</i></div><div class=g><span><svg viewBox="0 0 24 12" width="50" height="10"></svg></span><i>x</i></div><div class=g><span><svg viewBox="0 0 24 24" height="50"></svg></span><i>x</i></div><div class=g><span><svg viewBox="0 0 24 12"></svg></span><i>x</i></div><div class=g><span><svg width="50" height="10"></svg></span><i>x</i></div><div class=g><span><svg width="50px"></svg></span><i>x</i></div><div class=h><span><svg viewBox="0 0 24 24" width="50px"></svg></span><i>x</i></div><div class=h><span><svg viewBox="0 0 24 12" width="50" height="10"></svg></span><i>x</i></div><div class=h><span><svg viewBox="0 0 24 24" height="50"></svg></span><i>x</i></div><div class=h><span><svg viewBox="0 0 24 12"></svg></span><i>x</i></div><div class=h><span><svg width="50" height="10"></svg></span><i>x</i></div><div class=h><span><svg width="50px"></svg></span><i>x</i></div><div class=i><span><svg viewBox="0 0 24 24" width="50px"></svg></span><i>x</i></div><div class=i><span><svg viewBox="0 0 24 12" width="50" height="10"></svg></span><i>x</i></div><div class=i><span><svg viewBox="0 0 24 24" height="50"></svg></span><i>x</i></div><div class=i><span><svg viewBox="0 0 24 12"></svg></span><i>x</i></div><div class=i><span><svg width="50" height="10"></svg></span><i>x</i></div><div class=i><span><svg width="50px"></svg></span><i>x</i></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_(([...document.querySelectorAll('div')].map(d=>{const a=d.firstChild.getBoundingClientRect(),b=d.firstChild.firstChild.getBoundingClientRect();return d.className+' '+[a.width,b.width,b.height].map(v=>v.toFixed(0)).join()}).join('\n')).split('\n').filter((_,i)=>![21,33].includes(i)).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(a 20,20,20
+a 100,100,20
+a 20,20,20
+a 40,40,20
+a 100,100,20
+a 50,50,20
+b 20,20,20
+b 20,20,20
+b 20,20,20
+b 20,20,20
+b 20,20,20
+b 20,20,20
+c 20,20,20
+c 100,100,20
+c 20,20,20
+c 40,40,20
+c 100,100,20
+c 50,50,20
+d 50,50,50
+d 50,50,10
+d 50,50,50
+d 50,50,10
+d 50,50,150
+e 50,50,20
+e 50,50,20
+e 20,20,20
+e 40,40,20
+e 50,50,20
+e 50,50,20
+f 20,20,20
+f 50,50,10
+f 20,20,20
+f 50,50,10
+f 50,50,20
+g 50,50,20
+g 50,50,20
+g 20,20,20
+g 40,40,20
+g 50,50,20
+g 50,50,20
+h 20,20,20
+h 100,100,20
+h 20,20,20
+h 40,40,20
+h 100,100,20
+h 50,50,20
+i 20,20,20
+i 100,100,20
+i 20,20,20
+i 40,40,20
+i 100,100,20
+i 50,50,20)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// CSS 2.1 10.4: limits of the width and the height of pictures
+void test_picture_limits() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}section{width:160px;height:90px;overflow:hidden}img,svg{vertical-align:top}.f{display:flex}.b img,.b svg{display:block}.s{float:left}.s div{float:left}.a{position:relative}.a img,.a svg{position:absolute}.g{display:grid;justify-items:start;align-items:start}</style>
+<section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="max-height:50px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="max-width:50px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px;max-height:40px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px;max-height:40px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="max-width:50px;max-height:40px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:60px;max-height:10px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:60px;max-height:10px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="max-width:60px;max-height:10px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="min-width:300px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:300px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:300px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="min-height:300px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px;max-height:120px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px;max-height:120px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="min-width:300px;max-height:120px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:120px;max-width:180px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:120px;max-width:180px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="min-height:120px;max-width:180px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:210px;min-height:130px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:210px;min-height:130px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="min-width:210px;min-height:130px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50%"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50%"></svg></section><section class=i><svg viewBox="0 0 4 2" style="max-width:50%"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px;box-sizing:border-box"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=i><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:100%;max-height:50px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="width:100%;max-height:50px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="width:100%;max-height:50px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:30px;max-width:20px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="height:30px;max-width:20px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="height:30px;max-width:20px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50%"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50%"></svg></section><section class=i><svg viewBox="0 0 4 2" style="max-height:50%"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:auto;height:auto;max-width:100%;max-height:100%"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=i><svg viewBox="0 0 4 2" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;min-width:150px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;min-width:150px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="max-height:50px;min-width:150px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:20px;max-height:10px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:20px;max-height:10px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="min-height:20px;max-height:10px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:80px;max-height:10px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="width:80px;max-height:10px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="width:80px;max-height:10px"></svg></section><section class=i><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:150px;max-height:70px"></section><section class=i><svg viewBox="0 0 4 2" width="200" height="100" style="height:150px;max-height:70px"></svg></section><section class=i><svg viewBox="0 0 4 2" style="height:150px;max-height:70px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="max-height:50px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="max-width:50px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px;max-height:40px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px;max-height:40px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="max-width:50px;max-height:40px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:60px;max-height:10px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:60px;max-height:10px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="max-width:60px;max-height:10px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="min-width:300px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:300px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:300px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="min-height:300px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px;max-height:120px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px;max-height:120px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="min-width:300px;max-height:120px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:120px;max-width:180px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:120px;max-width:180px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="min-height:120px;max-width:180px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:210px;min-height:130px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:210px;min-height:130px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="min-width:210px;min-height:130px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50%"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50%"></svg></section><section class=b><svg viewBox="0 0 4 2" style="max-width:50%"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px;box-sizing:border-box"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=b><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:100%;max-height:50px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="width:100%;max-height:50px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="width:100%;max-height:50px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:30px;max-width:20px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="height:30px;max-width:20px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="height:30px;max-width:20px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50%"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50%"></svg></section><section class=b><svg viewBox="0 0 4 2" style="max-height:50%"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:auto;height:auto;max-width:100%;max-height:100%"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=b><svg viewBox="0 0 4 2" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;min-width:150px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;min-width:150px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="max-height:50px;min-width:150px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:20px;max-height:10px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:20px;max-height:10px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="min-height:20px;max-height:10px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:80px;max-height:10px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="width:80px;max-height:10px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="width:80px;max-height:10px"></svg></section><section class=b><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:150px;max-height:70px"></section><section class=b><svg viewBox="0 0 4 2" width="200" height="100" style="height:150px;max-height:70px"></svg></section><section class=b><svg viewBox="0 0 4 2" style="height:150px;max-height:70px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="max-height:50px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="max-width:50px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px;max-height:40px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px;max-height:40px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="max-width:50px;max-height:40px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:60px;max-height:10px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:60px;max-height:10px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="max-width:60px;max-height:10px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="min-width:300px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:300px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:300px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="min-height:300px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px;max-height:120px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px;max-height:120px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="min-width:300px;max-height:120px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:120px;max-width:180px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:120px;max-width:180px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="min-height:120px;max-width:180px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:210px;min-height:130px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:210px;min-height:130px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="min-width:210px;min-height:130px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50%"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50%"></svg></section><section class=f><svg viewBox="0 0 4 2" style="max-width:50%"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px;box-sizing:border-box"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=f><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:100%;max-height:50px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="width:100%;max-height:50px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="width:100%;max-height:50px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:30px;max-width:20px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="height:30px;max-width:20px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="height:30px;max-width:20px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50%"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50%"></svg></section><section class=f><svg viewBox="0 0 4 2" style="max-height:50%"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:auto;height:auto;max-width:100%;max-height:100%"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=f><svg viewBox="0 0 4 2" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;min-width:150px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;min-width:150px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="max-height:50px;min-width:150px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:20px;max-height:10px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:20px;max-height:10px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="min-height:20px;max-height:10px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:80px;max-height:10px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="width:80px;max-height:10px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="width:80px;max-height:10px"></svg></section><section class=f><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:150px;max-height:70px"></section><section class=f><svg viewBox="0 0 4 2" width="200" height="100" style="height:150px;max-height:70px"></svg></section><section class=f><svg viewBox="0 0 4 2" style="height:150px;max-height:70px"></svg></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="max-height:50px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="max-width:50px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px;max-height:40px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px;max-height:40px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="max-width:50px;max-height:40px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:60px;max-height:10px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:60px;max-height:10px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="max-width:60px;max-height:10px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="min-width:300px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:300px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:300px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="min-height:300px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px;max-height:120px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px;max-height:120px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="min-width:300px;max-height:120px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:120px;max-width:180px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:120px;max-width:180px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="min-height:120px;max-width:180px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:210px;min-height:130px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:210px;min-height:130px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="min-width:210px;min-height:130px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50%"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50%"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="max-width:50%"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px;box-sizing:border-box"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:100%;max-height:50px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="width:100%;max-height:50px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="width:100%;max-height:50px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:30px;max-width:20px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="height:30px;max-width:20px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="height:30px;max-width:20px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50%"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50%"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="max-height:50%"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:auto;height:auto;max-width:100%;max-height:100%"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;min-width:150px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;min-width:150px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="max-height:50px;min-width:150px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:20px;max-height:10px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:20px;max-height:10px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="min-height:20px;max-height:10px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:80px;max-height:10px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="width:80px;max-height:10px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="width:80px;max-height:10px"></svg></div></section><section class=s><div><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:150px;max-height:70px"></div></section><section class=s><div><svg viewBox="0 0 4 2" width="200" height="100" style="height:150px;max-height:70px"></svg></div></section><section class=s><div><svg viewBox="0 0 4 2" style="height:150px;max-height:70px"></svg></div></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="max-height:50px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="max-width:50px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px;max-height:40px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px;max-height:40px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="max-width:50px;max-height:40px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:60px;max-height:10px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:60px;max-height:10px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="max-width:60px;max-height:10px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="min-width:300px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:300px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:300px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="min-height:300px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px;max-height:120px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px;max-height:120px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="min-width:300px;max-height:120px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:120px;max-width:180px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:120px;max-width:180px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="min-height:120px;max-width:180px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:210px;min-height:130px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:210px;min-height:130px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="min-width:210px;min-height:130px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50%"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50%"></svg></section><section class=a><svg viewBox="0 0 4 2" style="max-width:50%"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px;box-sizing:border-box"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=a><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:100%;max-height:50px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="width:100%;max-height:50px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="width:100%;max-height:50px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:30px;max-width:20px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="height:30px;max-width:20px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="height:30px;max-width:20px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50%"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50%"></svg></section><section class=a><svg viewBox="0 0 4 2" style="max-height:50%"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:auto;height:auto;max-width:100%;max-height:100%"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=a><svg viewBox="0 0 4 2" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;min-width:150px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;min-width:150px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="max-height:50px;min-width:150px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:20px;max-height:10px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:20px;max-height:10px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="min-height:20px;max-height:10px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:80px;max-height:10px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="width:80px;max-height:10px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="width:80px;max-height:10px"></svg></section><section class=a><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:150px;max-height:70px"></section><section class=a><svg viewBox="0 0 4 2" width="200" height="100" style="height:150px;max-height:70px"></svg></section><section class=a><svg viewBox="0 0 4 2" style="height:150px;max-height:70px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="max-height:50px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="max-width:50px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50px;max-height:40px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50px;max-height:40px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="max-width:50px;max-height:40px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:60px;max-height:10px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:60px;max-height:10px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="max-width:60px;max-height:10px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="min-width:300px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:300px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:300px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="min-height:300px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:300px;max-height:120px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:300px;max-height:120px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="min-width:300px;max-height:120px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:120px;max-width:180px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:120px;max-width:180px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="min-height:120px;max-width:180px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-width:210px;min-height:130px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="min-width:210px;min-height:130px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="min-width:210px;min-height:130px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-width:50%"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="max-width:50%"></svg></section><section class=g><svg viewBox="0 0 4 2" style="max-width:50%"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px;box-sizing:border-box"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=g><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px;box-sizing:border-box"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;padding:5px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;padding:5px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="max-height:50px;padding:5px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:100%;max-height:50px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="width:100%;max-height:50px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="width:100%;max-height:50px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:30px;max-width:20px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="height:30px;max-width:20px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="height:30px;max-width:20px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50%"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50%"></svg></section><section class=g><svg viewBox="0 0 4 2" style="max-height:50%"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:auto;height:auto;max-width:100%;max-height:100%"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=g><svg viewBox="0 0 4 2" style="width:auto;height:auto;max-width:100%;max-height:100%"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="max-height:50px;min-width:150px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="max-height:50px;min-width:150px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="max-height:50px;min-width:150px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="min-height:20px;max-height:10px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="min-height:20px;max-height:10px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="min-height:20px;max-height:10px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="width:80px;max-height:10px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="width:80px;max-height:10px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="width:80px;max-height:10px"></svg></section><section class=g><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'%3E%3Crect width='200' height='100' fill='red'/%3E%3C/svg%3E" style="height:150px;max-height:70px"></section><section class=g><svg viewBox="0 0 4 2" width="200" height="100" style="height:150px;max-height:70px"></svg></section><section class=g><svg viewBox="0 0 4 2" style="height:150px;max-height:70px"></svg></section>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_(([...document.querySelectorAll('section')].map((d,i)=>{const e=d.querySelector('img,svg'),a=e.getBoundingClientRect(),b=e.parentElement.getBoundingClientRect();return d.className+' '+e.localName+(i%3)+' '+[a.width,a.height,d.className=='s'?b.width:0].map(v=>v.toFixed(0)).join()+' '+e.style.cssText.replace(/ /g,'')}).join('\n')).split('\n').filter((_,i)=>![171,182,185,188,191,224,227,342,343].includes(i)).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(i img0 100,50,0 max-height:50px;
+i svg1 200,50,0 max-height:50px;
+i svg2 100,50,0 max-height:50px;
+i img0 50,25,0 max-width:50px;
+i svg1 50,100,0 max-width:50px;
+i svg2 50,25,0 max-width:50px;
+i img0 50,25,0 max-width:50px;max-height:40px;
+i svg1 50,40,0 max-width:50px;max-height:40px;
+i svg2 50,25,0 max-width:50px;max-height:40px;
+i img0 20,10,0 max-width:60px;max-height:10px;
+i svg1 60,10,0 max-width:60px;max-height:10px;
+i svg2 20,10,0 max-width:60px;max-height:10px;
+i img0 300,150,0 min-width:300px;
+i svg1 300,100,0 min-width:300px;
+i svg2 300,150,0 min-width:300px;
+i img0 600,300,0 min-height:300px;
+i svg1 200,300,0 min-height:300px;
+i svg2 600,300,0 min-height:300px;
+i img0 300,120,0 min-width:300px;max-height:120px;
+i svg1 300,100,0 min-width:300px;max-height:120px;
+i svg2 300,120,0 min-width:300px;max-height:120px;
+i img0 180,120,0 min-height:120px;max-width:180px;
+i svg1 180,120,0 min-height:120px;max-width:180px;
+i svg2 180,120,0 min-height:120px;max-width:180px;
+i img0 260,130,0 min-width:210px;min-height:130px;
+i svg1 210,130,0 min-width:210px;min-height:130px;
+i svg2 260,130,0 min-width:210px;min-height:130px;
+i img0 80,40,0 max-width:50%;
+i svg1 80,100,0 max-width:50%;
+i svg2 80,40,0 max-width:50%;
+i img0 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+i svg1 200,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+i svg2 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+i img0 110,60,0 max-height:50px;padding:5px;
+i svg1 210,60,0 max-height:50px;padding:5px;
+i svg2 110,60,0 max-height:50px;padding:5px;
+i img0 160,50,0 width:100%;max-height:50px;
+i svg1 160,50,0 width:100%;max-height:50px;
+i svg2 160,50,0 width:100%;max-height:50px;
+i img0 20,30,0 height:30px;max-width:20px;
+i svg1 20,30,0 height:30px;max-width:20px;
+i svg2 20,30,0 height:30px;max-width:20px;
+i img0 90,45,0 max-height:50%;
+i svg1 200,45,0 max-height:50%;
+i svg2 90,45,0 max-height:50%;
+i img0 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+i svg1 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+i svg2 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+i img0 150,50,0 max-height:50px;min-width:150px;
+i svg1 200,50,0 max-height:50px;min-width:150px;
+i svg2 150,50,0 max-height:50px;min-width:150px;
+i img0 40,20,0 min-height:20px;max-height:10px;
+i svg1 200,20,0 min-height:20px;max-height:10px;
+i svg2 40,20,0 min-height:20px;max-height:10px;
+i img0 80,10,0 width:80px;max-height:10px;
+i svg1 80,10,0 width:80px;max-height:10px;
+i svg2 80,10,0 width:80px;max-height:10px;
+i img0 140,70,0 height:150px;max-height:70px;
+i svg1 200,70,0 height:150px;max-height:70px;
+i svg2 140,70,0 height:150px;max-height:70px;
+b img0 100,50,0 max-height:50px;
+b svg1 200,50,0 max-height:50px;
+b svg2 100,50,0 max-height:50px;
+b img0 50,25,0 max-width:50px;
+b svg1 50,100,0 max-width:50px;
+b svg2 50,25,0 max-width:50px;
+b img0 50,25,0 max-width:50px;max-height:40px;
+b svg1 50,40,0 max-width:50px;max-height:40px;
+b svg2 50,25,0 max-width:50px;max-height:40px;
+b img0 20,10,0 max-width:60px;max-height:10px;
+b svg1 60,10,0 max-width:60px;max-height:10px;
+b svg2 20,10,0 max-width:60px;max-height:10px;
+b img0 300,150,0 min-width:300px;
+b svg1 300,100,0 min-width:300px;
+b svg2 300,150,0 min-width:300px;
+b img0 600,300,0 min-height:300px;
+b svg1 200,300,0 min-height:300px;
+b svg2 600,300,0 min-height:300px;
+b img0 300,120,0 min-width:300px;max-height:120px;
+b svg1 300,100,0 min-width:300px;max-height:120px;
+b svg2 300,120,0 min-width:300px;max-height:120px;
+b img0 180,120,0 min-height:120px;max-width:180px;
+b svg1 180,120,0 min-height:120px;max-width:180px;
+b svg2 180,120,0 min-height:120px;max-width:180px;
+b img0 260,130,0 min-width:210px;min-height:130px;
+b svg1 210,130,0 min-width:210px;min-height:130px;
+b svg2 260,130,0 min-width:210px;min-height:130px;
+b img0 80,40,0 max-width:50%;
+b svg1 80,100,0 max-width:50%;
+b svg2 80,40,0 max-width:50%;
+b img0 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+b svg1 200,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+b svg2 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+b img0 110,60,0 max-height:50px;padding:5px;
+b svg1 210,60,0 max-height:50px;padding:5px;
+b svg2 110,60,0 max-height:50px;padding:5px;
+b img0 160,50,0 width:100%;max-height:50px;
+b svg1 160,50,0 width:100%;max-height:50px;
+b svg2 160,50,0 width:100%;max-height:50px;
+b img0 20,30,0 height:30px;max-width:20px;
+b svg1 20,30,0 height:30px;max-width:20px;
+b svg2 20,30,0 height:30px;max-width:20px;
+b img0 90,45,0 max-height:50%;
+b svg1 200,45,0 max-height:50%;
+b svg2 90,45,0 max-height:50%;
+b img0 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+b svg1 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+b svg2 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+b img0 150,50,0 max-height:50px;min-width:150px;
+b svg1 200,50,0 max-height:50px;min-width:150px;
+b svg2 150,50,0 max-height:50px;min-width:150px;
+b img0 40,20,0 min-height:20px;max-height:10px;
+b svg1 200,20,0 min-height:20px;max-height:10px;
+b svg2 40,20,0 min-height:20px;max-height:10px;
+b img0 80,10,0 width:80px;max-height:10px;
+b svg1 80,10,0 width:80px;max-height:10px;
+b svg2 80,10,0 width:80px;max-height:10px;
+b img0 140,70,0 height:150px;max-height:70px;
+b svg1 200,70,0 height:150px;max-height:70px;
+b svg2 140,70,0 height:150px;max-height:70px;
+f img0 100,50,0 max-height:50px;
+f svg1 160,50,0 max-height:50px;
+f svg2 100,50,0 max-height:50px;
+f img0 50,90,0 max-width:50px;
+f svg1 50,100,0 max-width:50px;
+f svg2 50,90,0 max-width:50px;
+f img0 50,40,0 max-width:50px;max-height:40px;
+f svg1 50,40,0 max-width:50px;max-height:40px;
+f svg2 50,40,0 max-width:50px;max-height:40px;
+f img0 20,10,0 max-width:60px;max-height:10px;
+f svg1 60,10,0 max-width:60px;max-height:10px;
+f svg2 20,10,0 max-width:60px;max-height:10px;
+f img0 300,90,0 min-width:300px;
+f svg1 300,100,0 min-width:300px;
+f svg2 300,90,0 min-width:300px;
+f img0 600,300,0 min-height:300px;
+f svg1 160,300,0 min-height:300px;
+f svg2 160,300,0 min-height:300px;
+f img0 300,90,0 min-width:300px;max-height:120px;
+f svg1 300,100,0 min-width:300px;max-height:120px;
+f svg2 300,90,0 min-width:300px;max-height:120px;
+f img0 180,120,0 min-height:120px;max-width:180px;
+f svg1 160,120,0 min-height:120px;max-width:180px;
+f svg2 160,120,0 min-height:120px;max-width:180px;
+f img0 210,130,0 min-width:210px;min-height:130px;
+f svg1 210,130,0 min-width:210px;min-height:130px;
+f svg2 210,130,0 min-width:210px;min-height:130px;
+f img0 80,90,0 max-width:50%;
+f svg1 80,100,0 max-width:50%;
+f svg2 80,90,0 max-width:50%;
+f img0 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+f svg1 160,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+f svg2 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+f img0 110,60,0 max-height:50px;padding:5px;
+f svg1 160,60,0 max-height:50px;padding:5px;
+f svg2 110,60,0 max-height:50px;padding:5px;
+f img0 160,50,0 width:100%;max-height:50px;
+f svg1 160,50,0 width:100%;max-height:50px;
+f svg2 160,50,0 width:100%;max-height:50px;
+f img0 20,30,0 height:30px;max-width:20px;
+f svg1 20,30,0 height:30px;max-width:20px;
+f svg2 20,30,0 height:30px;max-width:20px;
+f img0 90,45,0 max-height:50%;
+f svg1 160,45,0 max-height:50%;
+f svg2 90,45,0 max-height:50%;
+f img0 160,90,0 width:auto;height:auto;max-width:100%;max-height:100%;
+f svg1 160,90,0 width:auto;height:auto;max-width:100%;max-height:100%;
+f svg2 160,90,0 width:auto;height:auto;max-width:100%;max-height:100%;
+f img0 150,50,0 max-height:50px;min-width:150px;
+f svg1 160,50,0 max-height:50px;min-width:150px;
+f svg2 150,50,0 max-height:50px;min-width:150px;
+f svg1 160,20,0 min-height:20px;max-height:10px;
+f svg2 40,20,0 min-height:20px;max-height:10px;
+f img0 80,10,0 width:80px;max-height:10px;
+f svg1 80,10,0 width:80px;max-height:10px;
+f svg2 80,10,0 width:80px;max-height:10px;
+f img0 140,70,0 height:150px;max-height:70px;
+f svg1 160,70,0 height:150px;max-height:70px;
+f svg2 140,70,0 height:150px;max-height:70px;
+s img0 100,50,100 max-height:50px;
+s svg1 200,50,200 max-height:50px;
+s img0 50,25,50 max-width:50px;
+s svg1 50,100,50 max-width:50px;
+s img0 50,25,50 max-width:50px;max-height:40px;
+s svg1 50,40,50 max-width:50px;max-height:40px;
+s img0 20,10,20 max-width:60px;max-height:10px;
+s svg1 60,10,60 max-width:60px;max-height:10px;
+s img0 300,150,300 min-width:300px;
+s svg1 300,100,300 min-width:300px;
+s svg2 300,150,300 min-width:300px;
+s img0 600,300,600 min-height:300px;
+s svg1 200,300,200 min-height:300px;
+s svg2 600,300,600 min-height:300px;
+s img0 300,120,300 min-width:300px;max-height:120px;
+s svg1 300,100,300 min-width:300px;max-height:120px;
+s svg2 300,120,300 min-width:300px;max-height:120px;
+s img0 180,120,180 min-height:120px;max-width:180px;
+s svg1 180,120,180 min-height:120px;max-width:180px;
+s svg2 180,120,180 min-height:120px;max-width:180px;
+s img0 260,130,260 min-width:210px;min-height:130px;
+s svg1 210,130,210 min-width:210px;min-height:130px;
+s svg2 260,130,260 min-width:210px;min-height:130px;
+s img0 80,40,160 max-width:50%;
+s svg1 80,100,160 max-width:50%;
+s svg2 0,0,0 max-width:50%;
+s img0 90,50,90 max-height:50px;padding:5px;box-sizing:border-box;
+s svg1 200,50,200 max-height:50px;padding:5px;box-sizing:border-box;
+s svg2 10,10,10 max-height:50px;padding:5px;box-sizing:border-box;
+s img0 110,60,110 max-height:50px;padding:5px;
+s svg1 210,60,210 max-height:50px;padding:5px;
+s svg2 10,10,10 max-height:50px;padding:5px;
+s img0 100,50,100 width:100%;max-height:50px;
+s svg1 100,50,100 width:100%;max-height:50px;
+s svg2 100,50,100 width:100%;max-height:50px;
+s img0 20,30,20 height:30px;max-width:20px;
+s svg1 20,30,20 height:30px;max-width:20px;
+s svg2 20,30,20 height:30px;max-width:20px;
+s img0 200,100,200 max-height:50%;
+s svg1 200,100,200 max-height:50%;
+s img0 160,80,160 width:auto;height:auto;max-width:100%;max-height:100%;
+s svg1 160,80,160 width:auto;height:auto;max-width:100%;max-height:100%;
+s img0 150,50,150 max-height:50px;min-width:150px;
+s svg1 200,50,200 max-height:50px;min-width:150px;
+s svg2 150,50,150 max-height:50px;min-width:150px;
+s img0 40,20,40 min-height:20px;max-height:10px;
+s svg1 200,20,200 min-height:20px;max-height:10px;
+s svg2 40,20,40 min-height:20px;max-height:10px;
+s img0 80,10,80 width:80px;max-height:10px;
+s svg1 80,10,80 width:80px;max-height:10px;
+s svg2 80,10,80 width:80px;max-height:10px;
+s img0 140,70,140 height:150px;max-height:70px;
+s svg1 200,70,200 height:150px;max-height:70px;
+s svg2 140,70,140 height:150px;max-height:70px;
+a img0 100,50,0 max-height:50px;
+a svg1 200,50,0 max-height:50px;
+a svg2 100,50,0 max-height:50px;
+a img0 50,25,0 max-width:50px;
+a svg1 50,100,0 max-width:50px;
+a svg2 50,25,0 max-width:50px;
+a img0 50,25,0 max-width:50px;max-height:40px;
+a svg1 50,40,0 max-width:50px;max-height:40px;
+a svg2 50,25,0 max-width:50px;max-height:40px;
+a img0 20,10,0 max-width:60px;max-height:10px;
+a svg1 60,10,0 max-width:60px;max-height:10px;
+a svg2 20,10,0 max-width:60px;max-height:10px;
+a img0 300,150,0 min-width:300px;
+a svg1 300,100,0 min-width:300px;
+a svg2 300,150,0 min-width:300px;
+a img0 600,300,0 min-height:300px;
+a svg1 200,300,0 min-height:300px;
+a svg2 600,300,0 min-height:300px;
+a img0 300,120,0 min-width:300px;max-height:120px;
+a svg1 300,100,0 min-width:300px;max-height:120px;
+a svg2 300,120,0 min-width:300px;max-height:120px;
+a img0 180,120,0 min-height:120px;max-width:180px;
+a svg1 180,120,0 min-height:120px;max-width:180px;
+a svg2 180,120,0 min-height:120px;max-width:180px;
+a img0 260,130,0 min-width:210px;min-height:130px;
+a svg1 210,130,0 min-width:210px;min-height:130px;
+a svg2 260,130,0 min-width:210px;min-height:130px;
+a img0 80,40,0 max-width:50%;
+a svg1 80,100,0 max-width:50%;
+a svg2 80,40,0 max-width:50%;
+a img0 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+a svg1 200,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+a svg2 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+a img0 110,60,0 max-height:50px;padding:5px;
+a svg1 210,60,0 max-height:50px;padding:5px;
+a svg2 110,60,0 max-height:50px;padding:5px;
+a img0 160,50,0 width:100%;max-height:50px;
+a svg1 160,50,0 width:100%;max-height:50px;
+a svg2 160,50,0 width:100%;max-height:50px;
+a img0 20,30,0 height:30px;max-width:20px;
+a svg1 20,30,0 height:30px;max-width:20px;
+a svg2 20,30,0 height:30px;max-width:20px;
+a img0 90,45,0 max-height:50%;
+a svg1 200,45,0 max-height:50%;
+a svg2 90,45,0 max-height:50%;
+a img0 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+a svg1 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+a svg2 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+a img0 150,50,0 max-height:50px;min-width:150px;
+a svg1 200,50,0 max-height:50px;min-width:150px;
+a svg2 150,50,0 max-height:50px;min-width:150px;
+a img0 40,20,0 min-height:20px;max-height:10px;
+a svg1 200,20,0 min-height:20px;max-height:10px;
+a svg2 40,20,0 min-height:20px;max-height:10px;
+a img0 80,10,0 width:80px;max-height:10px;
+a svg1 80,10,0 width:80px;max-height:10px;
+a svg2 80,10,0 width:80px;max-height:10px;
+a img0 140,70,0 height:150px;max-height:70px;
+a svg1 200,70,0 height:150px;max-height:70px;
+a svg2 140,70,0 height:150px;max-height:70px;
+g img0 100,50,0 max-height:50px;
+g svg1 200,50,0 max-height:50px;
+g svg2 100,50,0 max-height:50px;
+g img0 50,25,0 max-width:50px;
+g svg1 50,100,0 max-width:50px;
+g svg2 50,25,0 max-width:50px;
+g img0 50,25,0 max-width:50px;max-height:40px;
+g svg1 50,40,0 max-width:50px;max-height:40px;
+g svg2 50,25,0 max-width:50px;max-height:40px;
+g img0 20,10,0 max-width:60px;max-height:10px;
+g svg1 60,10,0 max-width:60px;max-height:10px;
+g svg2 20,10,0 max-width:60px;max-height:10px;
+g img0 300,150,0 min-width:300px;
+g svg1 300,100,0 min-width:300px;
+g svg2 300,150,0 min-width:300px;
+g img0 600,300,0 min-height:300px;
+g svg1 200,300,0 min-height:300px;
+g svg2 600,300,0 min-height:300px;
+g img0 300,120,0 min-width:300px;max-height:120px;
+g svg1 300,100,0 min-width:300px;max-height:120px;
+g svg2 300,120,0 min-width:300px;max-height:120px;
+g img0 180,120,0 min-height:120px;max-width:180px;
+g svg1 180,120,0 min-height:120px;max-width:180px;
+g svg2 180,120,0 min-height:120px;max-width:180px;
+g img0 260,130,0 min-width:210px;min-height:130px;
+g svg1 210,130,0 min-width:210px;min-height:130px;
+g svg2 260,130,0 min-width:210px;min-height:130px;
+g img0 80,40,0 max-width:50%;
+g svg1 80,100,0 max-width:50%;
+g svg2 80,40,0 max-width:50%;
+g img0 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+g svg1 200,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+g svg2 90,50,0 max-height:50px;padding:5px;box-sizing:border-box;
+g img0 110,60,0 max-height:50px;padding:5px;
+g svg1 210,60,0 max-height:50px;padding:5px;
+g svg2 110,60,0 max-height:50px;padding:5px;
+g img0 160,50,0 width:100%;max-height:50px;
+g svg1 160,50,0 width:100%;max-height:50px;
+g svg2 160,50,0 width:100%;max-height:50px;
+g img0 20,30,0 height:30px;max-width:20px;
+g svg1 20,30,0 height:30px;max-width:20px;
+g svg2 20,30,0 height:30px;max-width:20px;
+g svg2 90,45,0 max-height:50%;
+g img0 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+g svg1 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+g svg2 160,80,0 width:auto;height:auto;max-width:100%;max-height:100%;
+g img0 150,50,0 max-height:50px;min-width:150px;
+g svg1 200,50,0 max-height:50px;min-width:150px;
+g svg2 150,50,0 max-height:50px;min-width:150px;
+g img0 40,20,0 min-height:20px;max-height:10px;
+g svg1 200,20,0 min-height:20px;max-height:10px;
+g svg2 40,20,0 min-height:20px;max-height:10px;
+g img0 80,10,0 width:80px;max-height:10px;
+g svg1 80,10,0 width:80px;max-height:10px;
+g svg2 80,10,0 width:80px;max-height:10px;
+g img0 140,70,0 height:150px;max-height:70px;
+g svg1 200,70,0 height:150px;max-height:70px;
+g svg2 140,70,0 height:150px;max-height:70px;)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -6607,6 +7033,8 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_picture_limits();
+    test_picture_by_height();
     test_textarea_scroll_size();
     test_standard_names();
     test_element_as_image();
