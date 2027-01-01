@@ -559,7 +559,7 @@ public:
     }
 
 private:
-    static bool beside(const FloatRect& f, float y, float h) { return f.y <= y || f.y < y + h - 0.01f; }
+    static bool beside(const FloatRect& f, float y, float h) { return f.w > 0.0f && (f.y <= y || f.y < y + h - 0.01f); }
 
     static constexpr float kNone = -std::numeric_limits<float>::infinity();
     struct Reach { float top, left, right; }; // lowest top, and lowest bottoms by side, up to an index
@@ -7651,9 +7651,9 @@ struct LayoutCtx {
             border_w = forced_width_clamp(node, forced_border_w, st, containing_w);
         } else if (st.width.is_intrinsic()) {
             float avail_w = std::max(0.0f, room_w - box->mar_l - box->mar_r);
-            border_w = (st.width.unit == Length::Unit::MinContent)
-                ? compute_min_content_width(node, avail_w)
-                : compute_intrinsic_width(node, avail_w, 0, st.width.unit == Length::Unit::MaxContent);
+            const bool least = st.width.unit == Length::Unit::MinContent;
+            border_w = least && !is_replaced ? compute_min_content_width(node, avail_w)
+                                             : compute_intrinsic_width(node, avail_w, 0, least || st.width.unit == Length::Unit::MaxContent);
         } else if (!st.width.is_auto()) {
             float w = len(st.width, containing_w, st.font_size);
             border_w = (st.box_sizing == BoxSizing::BorderBox) ? w : (w + horiz_pb);
@@ -7775,7 +7775,7 @@ struct LayoutCtx {
             const bool ratio = natural_size(node, w, h, ratio_only);
             if (has_definite_h(st.height, containing_h)) {
                 h = std::max(0.0f, len(st.height, std::max(0.0f, containing_h), st.font_size) - (st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f));
-            } else if (ratio && w > 0.0f && content_w > 0.0f) {
+            } else if (ratio && w > 0.0f) {
                 h = st.aspect_ratio > 0.0f && st.ratio_of_border_box() ? ratio_height(*box, st) : content_w * h / w;
             }
             box->content_box.h = h;

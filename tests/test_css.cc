@@ -3088,6 +3088,82 @@ void test_baselines_of_boxes() {
 24 svg [object SVGAnimatedString] 0 262 24 24)_");
 }
 
+// Pictures with <source>, and as wide as their content or nothing
+void test_picture_boxes() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}div{margin-bottom:5px}.f{display:flex;gap:8px;align-items:center}img{display:block;width:20px;height:20px}.z{width:0}</style>
+<div class=f><picture><source media="(prefers-color-scheme:dark)"><img></picture><span>x</span></div><div><picture><source><img></picture><span>x</span></div><div class=f><source><span>x</span></div><div class=f><video style="display:inline"><source></video><audio><source></audio><span>x</span></div><div class=f><param><track><embed hidden><span>x</span></div>
+<div>a<picture><img style="display:inline"></picture></div><div style="display:grid;grid-auto-flow:column;gap:5px"><picture><source><img></picture><picture><img></picture></div><div style="text-align:center"><picture><source><img></picture></div><div><picture style="display:block"><source><img></picture></div><div class=f><picture class=f style="margin:0"><source><source><img></picture></div><div><span>a<img>b</span></div><div><span><img></span></div><div><span><img><img style="width:50px"></span></div><div style="padding-left:9px"><span><i></i><p style="margin:3px;width:40px;height:5px"></p></span></div>
+<div class=z><img style="width:min-content;max-width:100%"></div><div class=z><img style="width:100%"></div><div style="width:200px"><div style="width:min-content"><img src='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="70" height="40"/>' style="width:auto;height:auto;max-width:100%"></div><img src='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="70" height="40"/>' style="width:min-content;height:auto;max-width:50%"><img src='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="70" height="40"/>' style="width:min-content;height:auto;max-width:100%"><img src='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" width="70" height="40"/>' style="width:max-content;height:auto;max-width:20px"></div>)_",
+        R"_([...document.querySelectorAll('div,picture,source,img,span,video,audio,track,param,p')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 DIV f 0 0 1280 20
+1 PICTURE  0 0 20 20
+2 SOURCE  0 0 0 0
+3 IMG  0 0 20 20
+4 SPAN  28 0 8 20
+5 DIV  0 25 1280 40
+6 PICTURE  0 25 1280 20
+7 SOURCE  0 25 0 0
+8 IMG  0 25 20 20
+9 SPAN  0 46 8 17
+10 DIV f 0 70 1280 20
+11 SOURCE  0 80 0 0
+12 SPAN  8 70 8 20
+13 DIV f 0 95 1280 150
+14 VIDEO  0 95 300 150
+15 SOURCE  0 0 0 0
+16 AUDIO  0 0 0 0
+17 SOURCE  0 0 0 0
+18 SPAN  308 160 8 20
+19 DIV f 0 250 1280 20
+20 PARAM  0 0 0 0
+21 TRACK  0 260 0 0
+22 SPAN  8 250 8 20
+23 DIV  0 275 1280 25
+24 PICTURE  8.9 281 20 17
+25 IMG  8.9 275 20 20
+26 DIV  0 305 1280 20
+27 PICTURE  0 305 637.5 20
+28 SOURCE  0 305 0 0
+29 IMG  0 305 20 20
+30 PICTURE  642.5 305 637.5 20
+31 IMG  642.5 305 20 20
+32 DIV  0 330 1280 20
+33 PICTURE  0 330 1280 20
+34 SOURCE  640 330 0 0
+35 IMG  0 330 20 20
+36 DIV  0 355 1280 20
+37 PICTURE  0 355 1280 20
+38 SOURCE  0 355 0 0
+39 IMG  0 355 20 20
+40 DIV f 0 380 1280 20
+41 PICTURE f 0 380 36 20
+42 SOURCE  0 390 0 0
+43 SOURCE  8 390 0 0
+44 IMG  16 380 20 20
+45 DIV  0 405 1280 60
+46 SPAN  0 406 1280 57
+47 IMG  0 425 20 20
+48 DIV  0 470 1280 20
+49 SPAN  0 470 1280 20
+50 IMG  0 470 20 20
+51 DIV  0 495 1280 40
+52 SPAN  0 495 1280 40
+53 IMG  0 495 20 20
+54 IMG  0 515 50 20
+55 DIV  0 540 1280 5
+56 SPAN  9 540 1271 5
+57 P  12 540 40 5
+58 DIV z 0 550 0 20
+59 IMG  0 550 0 20
+60 DIV z 0 575 0 20
+61 IMG  0 575 0 20
+62 DIV  0 600 200 96.4
+63 DIV  0 600 0 0
+64 IMG  0 600 0 0
+65 IMG  0 605 70 40
+66 IMG  0 645 70 40
+67 IMG  0 685 20 11.4)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11109,6 +11185,7 @@ void run_css_tests() {
     test_row_heights();
     test_widths_of_columns();
     test_baselines_of_boxes();
+    test_picture_boxes();
     test_used_sizes();
     test_offsets_in_scrollers();
     test_zoom();
