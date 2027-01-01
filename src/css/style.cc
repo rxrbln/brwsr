@@ -6288,7 +6288,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (!content_expr.empty())
                 eval_content_value(content_expr, counters, node, st);
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
-            node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
+            if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
 
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
             // The element itself is a container for them

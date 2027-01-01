@@ -4177,6 +4177,18 @@ bool Browser::scoped_request(const ResourceScope& scope, Url url, RequestDestina
     return csp_admits(csp, req);
 }
 
+// The picture that an <object> or <embed> shows by its type or, without one, by the name of the file; empty for others
+static std::string_view object_image(const Node& n) {
+    if (n.tag != "object" && n.tag != "embed") return {};
+    const std::string_view url = trim_view(n.attr(n.tag == "object" ? "data" : "src"));
+    if (const std::string_view type = trim_view(n.attr("type")); !type.empty()) return ascii_istarts_with(type, "image/") ? url : std::string_view{};
+    if (ascii_istarts_with(url, "data:image/")) return url;
+    const std::string_view path = url.substr(0, url.find_first_of("?#"));
+    for (const std::string_view ext : {".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp"})
+        if (path.size() > ext.size() && ascii_ieq(path.substr(path.size() - ext.size()), ext)) return url;
+    return {};
+}
+
 bool Browser::image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req) {
     if (!scoped_request(scope, Url::resolve(scope.base, raw), RequestDestination::Image, RequestMode::NoCors, req)) return false;
     if (img) req.policy.referrer_policy = element_referrer_policy(*img, req.policy.referrer_policy);
@@ -4539,6 +4551,11 @@ void Browser::collect_images(const ResourceScope& scope) {
                 }
             } else if (node->tag == "video" && node->has_attr("poster")) {
                 queue_img(std::string(node->attr("poster")));
+            } else if (const std::string url(object_image(*node)); !url.empty() && csp_of(*scope.doc).allows("object-src", Url::resolve(scope.base, url).str())) {
+                queue_img(url);
+                // What is inside is only for the case that it fails
+                const auto it = images.find(url);
+                if (it != images.end() ? it->second && it->second->has_content() : !attempted.count(url)) return false;
             }
         }
         return true;
@@ -6420,8 +6437,11 @@ bool Browser::fire_image_events() {
     std::vector<Event> events;
     for (const ResourceScope& scope : resource_scopes()) {
         walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
-            if (!node->is_element() || (node->tag != "img" && node->tag != "use")) return true;
-            std::string_view url = node->attr("data-resolved-src");
+            if (!node->is_element()) return true;
+            std::string_view url = object_image(*node);
+            const bool object = !url.empty();
+            if (!object && node->tag != "img" && node->tag != "use") return true;
+            if (!object) url = node->attr("data-resolved-src");
             if (url.empty()) url = trim_view(node->attr("src"));
             const std::string file = node->tag == "use" ? svg_file_key(scope.base, svg_href(node)) : std::string();
             if (node->tag == "use") url = file;
@@ -6432,13 +6452,14 @@ bool Browser::fire_image_events() {
             const bool loaded = it != scope.images->end() && it->second && it->second->has_content();
             if (!loaded && (pending.count({scope.frame, url}) || !scope.attempted->count(key))) return true;
             node->img_announced = hash;
+            if (object && node->shows_image != loaded) node->shows_image = loaded, scope.doc->dirty_layout = true;
             events.push_back({node, loaded ? it->second : nullptr});
             return true;
         }, false);
     }
     for (Event& e : events) {
         const bool ok = e.image != nullptr;
-        if (e.node && _doc && e.node->tag == "use") _js.dispatch_event(e.node, ok ? "load" : "error");
+        if (e.node && _doc && e.node->tag != "img") _js.dispatch_event(e.node, ok ? "load" : "error");
         else if (e.node && _doc) _js.notify_image_loaded(e.node->id, {}, std::move(e.image), ok);
     }
     return !events.empty();

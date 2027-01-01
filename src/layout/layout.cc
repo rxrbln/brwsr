@@ -1318,7 +1318,7 @@ struct LayoutCtx {
         };
         if (const std::string* own = is_img(node) ? style_of(node).content_image() : nullptr)
             if (auto p = try_key(*own)) return p;
-        if (node->shows_image) return nullptr;
+        if (node->shows_image) return node->tag == "object" ? try_key(trim_view(node->attr("data"))) : node->tag == "embed" ? try_key(trim_view(node->attr("src"))) : nullptr;
         // Prefer parent <a-img src="..."> over gray SVG data-URI placeholders
         if (node->tag == "img" && node->parent && node->parent->is_element() && node->parent->tag == "a-img") {
             std::string_view own = node->attr("src");

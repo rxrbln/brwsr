@@ -459,6 +459,23 @@ void test_space_before_end() {
     CHECK(same_boxes(boxes_of(style + fixed, "[x.firstChild.getClientRects().length]"), "a:1 a:2 a:2 a:1 a:2"));
 }
 
+// HTML 4.8.7: an <object> shows its picture, and what is inside if there is none. Sizes of Chromium
+void test_object_images() {
+    const auto svg = [](const char* size) { return "'data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 " + std::string(size) + "></svg>'"; };
+    const std::string own = svg("width=%2240%22 height=%2220%22");
+    for (const bool refused : {false, true}) {
+        Browser b(1200, 800, true);
+        b.load_html(std::string("<!doctype html>") + (refused ? "<meta http-equiv=content-security-policy content=\"object-src 'none'\">" : "") + "<style>body { margin: 0; font: 20px/20px monospace }</style><script>const ev = [], got = e => ev.push(e.type + e.target.id)</script>"
+                    "<object id=a type=image/svg+xml data=" + own + " onload=got(event)><i id=b>x</i></object><br><object id=c width=80 data=" + svg("viewBox=%220 0 40 20%22") + "></object><br>"
+                    "<object id=d type=image/png data='data:image/png;base64,AAAA' onerror=got(event)><i id=e>xy</i></object><br><object id=f type=text/html data=" + own + "><i id=g>x</i></object><br>"
+                    "<embed id=h type=image/svg+xml src=" + own + "><br><object id=i style='display: block; width: 60px; height: 30px' data=" + own + "></object>", Url::parse("https://object.test/"));
+        b.update();
+        std::string out, err;
+        CHECK(b.js_engine().eval("[...document.querySelectorAll('body [id]')].map(x => { const r = x.getBoundingClientRect(); return x.id + (r.width > 30 ? Math.round(r.width) + 'x' + r.height : r.width > 0 ? '+' : '-') }).join(' ') + ' ' + ev", &out, &err));
+        CHECK(same_boxes(out, refused ? "a+ b+ c- d+ e+ f+ g+ h- i60x30 " : "a40x20 b- c80x40 d+ e+ f+ g+ h40x20 i60x30 loada,errord"));
+    }
+}
+
 // CSS Flexbox 4: text nodes next to each other are one item, and stay nodes of their own; sizes by those of one node
 void test_joined_texts() {
     for (const char* css : {"display:flex", "display:inline-flex;gap:10px", "display:grid;gap:10px", "display:flex;flex-direction:column;gap:5px"}) {
@@ -497,6 +514,7 @@ void run_computed_style_tests() {
     test_joined_texts();
     test_least_widths();
     test_space_before_end();
+    test_object_images();
     test_lines_beside_floats();
     test_flex_sides();
     test_textarea_scroll_height();
