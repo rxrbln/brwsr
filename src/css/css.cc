@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/css.h"
+#include "css/rules.h"
 #include "css/invalidation.h"
 #include "css/style.h"
 #include "core/str.h"
@@ -315,23 +316,11 @@ std::string strip_comments(std::string_view css, CommentGap gap = CommentGap::No
     std::string out;
     out.reserve(css.size());
     size_t i = 0, n = css.size();
-    char quote = 0;
     while (i < n) {
-        if (quote) {
-            char c = css[i++];
-            out.push_back(c);
-            if (c == '\\' && i < n) out.push_back(css[i++]);
-            else if (c == quote) quote = 0;
-            continue;
-        }
-        if (css[i] == '\\' && i + 1 < n) {
-            out.push_back(css[i++]);
-            out.push_back(css[i++]);
-            continue;
-        }
-        if (css[i] == '"' || css[i] == '\'') {
-            quote = css[i];
-            out.push_back(css[i++]);
+        if (css[i] == '\\' || css[i] == '"' || css[i] == '\'' || css[i] == '(') {
+            const size_t end = css_token_end(css, i);
+            out.append(css.substr(i, end - i));
+            i = end;
             continue;
         }
         if (i + 1 < n && css[i] == '/' && css[i + 1] == '*') {
@@ -1598,33 +1587,25 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
             while (p < dn && (is_ascii_space(decl_text[p]) || decl_text[p] == ';')) ++p;
             if (p >= dn) break;
             size_t seg_s = p;
-            int par = 0;
-            char nq = 0;
-            while (p < dn) {
-                char c = decl_text[p];
-                if (nq) { if (c == '\\' && p + 1 < dn) ++p; else if (c == nq) nq = 0; }
-                else if (c == '\\' && p + 1 < dn) ++p;
-                else if (c == '"' || c == '\'') nq = c;
-                else if (c == '(') ++par;
+            bool bad = false;
+            for (int par = 0; p < dn; p = css_token_end(decl_text, p, &bad)) {
+                const char c = decl_text[p];
+                if (par == 0 && (c == ';' || c == '{')) break;
+                if (c == '(') ++par;
                 else if (c == ')' && par > 0) --par;
-                else if (par == 0 && (c == ';' || c == '{')) break;
-                ++p;
             }
             if (p < dn && decl_text[p] == '{') {
                 std::string_view nsel = trim_view(decl_text.substr(seg_s, p - seg_s));
                 ++p;
                 size_t nb_s = p;
                 int nbd = 1;
-                char bq = 0;
                 while (p < dn && nbd > 0) {
-                    char c = decl_text[p++];
-                    if (bq) { if (c == '\\' && p < dn) ++p; else if (c == bq) bq = 0; }
-                    else if (c == '\\' && p < dn) ++p;
-                    else if (c == '"' || c == '\'') bq = c;
-                    else if (c == '{') ++nbd;
-                    else if (c == '}') --nbd;
+                    const char c = decl_text[p];
+                    p = css_token_end(decl_text, p);
+                    nbd += (c == '{') - (c == '}');
                 }
                 std::string_view nbody = decl_text.substr(nb_s, nbd > 0 ? dn - nb_s : p - nb_s - 1);
+                if (bad && !nsel.starts_with("@")) continue;
                 if (!nsel.empty() && nsel[0] != '@') {
                     nested_rules.push_back({nsel, nbody});
                 } else if (ascii_istarts_with(nsel, "@media")) {
@@ -1732,30 +1713,11 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
 
         if (s[i] == '@') {
             size_t start = i;
-            char q = 0;
-            int parens = 0;
-            while (i < n) {
-                char c = s[i];
-                if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
-                else if (c == '\\' && i + 1 < n) ++i;
-                else if (c == '"' || c == '\'') q = c;
-                else if (c == '(') {
-                    size_t next = i + 1;
-                    while (next < n && is_ascii_space(s[next])) ++next;
-                    const bool raw_url = i - start >= 3 && ascii_ieq(s.substr(i - 3, 3), "url") && next < n && s[next] != '"' && s[next] != '\'';
-                    const size_t close = raw_url ? s.find(')', next) : std::string_view::npos;
-                    if (close == std::string_view::npos) ++parens;
-                    else i = close;
-                }
-                else if (c == ')') parens = std::max(0, parens - 1);
-                else if (c == '/' && i + 1 < n && s[i + 1] == '*') {
-                    i += 2;
-                    while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
-                    i = (i + 1 < n) ? (i + 2) : n;
-                    continue;
-                }
-                else if (c == '{' || (c == ';' && parens == 0)) break;
-                ++i;
+            for (int parens = 0; i < n; i = css_token_end(s, i)) {
+                const char c = s[i];
+                if (c == '{' || (c == ';' && parens == 0)) break;
+                if (c == '(') ++parens;
+                else if (c == ')' && parens > 0) --parens;
             }
             std::string prelude_clean_buf;
             std::string_view prelude = trim_view(s.substr(start, i - start));
@@ -1856,19 +1818,10 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             ++i;
             size_t body_start = i;
             int bd = 1;
-            q = 0;
             while (i < n && bd > 0) {
-                char c = s[i++];
-                if (q) { if (c == '\\' && i < n) ++i; else if (c == q) q = 0; }
-                else if (c == '\\' && i < n) ++i;
-                else if (c == '"' || c == '\'') q = c;
-                else if (c == '/' && i < n && s[i] == '*') {
-                    ++i;
-                    while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
-                    i = (i + 1 < n) ? (i + 2) : n;
-                }
-                else if (c == '{') ++bd;
-                else if (c == '}') --bd;
+                const char c = s[i];
+                i = css_token_end(s, i);
+                bd += (c == '{') - (c == '}');
             }
             std::string_view body = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1); // the end of the sheet closes it, too
             if (head != Head::Rules) {
@@ -1993,41 +1946,20 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
         }
 
         size_t sel_start = i;
-        char q = 0;
-        while (i < n) {
-            char c = s[i];
-            if (q) { if (c == '\\' && i + 1 < n) ++i; else if (c == q) q = 0; }
-            else if (c == '\\' && i + 1 < n) ++i;
-            else if (c == '"' || c == '\'') q = c;
-            else if (c == '/' && i + 1 < n && s[i + 1] == '*') {
-                i += 2;
-                while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
-                i = (i + 1 < n) ? (i + 2) : n;
-                continue;
-            }
-            else if (c == '{' || c == '}') break;
-            ++i;
-        }
+        bool bad = false;
+        while (i < n && s[i] != '{' && s[i] != '}') i = css_token_end(s, i, &bad);
         if (i >= n || s[i] == '}') { if (i < n) ++i; continue; }
         std::string_view sel_text = s.substr(sel_start, i - sel_start);
         ++i;
         size_t body_start = i;
         int bd = 1;
-        q = 0;
         while (i < n && bd > 0) {
-            char c = s[i++];
-            if (q) { if (c == '\\' && i < n) ++i; else if (c == q) q = 0; }
-            else if (c == '\\' && i < n) ++i;
-            else if (c == '"' || c == '\'') q = c;
-            else if (c == '/' && i < n && s[i] == '*') {
-                ++i;
-                while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
-                i = (i + 1 < n) ? (i + 2) : n;
-            }
-            else if (c == '{') ++bd;
-            else if (c == '}') --bd;
+            const char c = s[i];
+            i = css_token_end(s, i);
+            bd += (c == '{') - (c == '}');
         }
         std::string_view decl_text = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1);
+        if (bad) continue;
         if (head != Head::Rules && is_valid_selector(sel_text)) head = Head::Rules;
         parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes, cur_containers, base, around);
     }
@@ -3266,7 +3198,7 @@ std::string_view close_blocks(std::string_view s, std::string& buf) {
         const bool quoted = !open.empty() && (open.back() == '"' || open.back() == '\'');
         if (c == '\\') {
             if (++i == s.size()) s.remove_suffix(1);
-        } else if (!open.empty() && c == open.back()) {
+        } else if (!open.empty() && (c == open.back() || (quoted && (c == '\n' || c == '\f')))) {
             open.pop_back();
         } else if (!quoted && (c == '"' || c == '\'')) {
             open.push_back(c);
@@ -3340,26 +3272,17 @@ std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_un
     size_t i = 0, n = decls.size();
     while (i < n) {
         size_t semi = i;
-        int paren = 0;
-        char quote = 0;
-        while (semi < n) {
-            char c = decls[semi];
-            if (quote) {
-                if (c == '\\' && semi + 1 < n) ++semi;
-                else if (c == quote) quote = 0;
-            } else {
-                if (c == '\\' && semi + 1 < n) ++semi;
-                else if (c == '"' || c == '\'') quote = c;
-                else if (c == '(') ++paren;
-                else if (c == ')' && paren > 0) --paren;
-                else if (c == ';' && paren == 0) break;
-            }
-            ++semi;
+        bool bad = false; // CSS Syntax 3 §8.1: a bad string or url makes a declaration invalid
+        for (int paren = 0; semi < n; semi = css_token_end(decls, semi, &bad)) {
+            const char c = decls[semi];
+            if (c == ';' && paren == 0) break;
+            if (c == '(') ++paren;
+            else if (c == ')' && paren > 0) --paren;
         }
         std::string_view item = trim_view(decls.substr(i, semi - i));
         i = (semi < n) ? (semi + 1) : n;
         size_t colon = item.find(':');
-        if (colon == std::string_view::npos) continue;
+        if (colon == std::string_view::npos || bad) continue;
         std::string_view raw_prop = trim_view(item.substr(0, colon));
         if (raw_prop.empty()) continue;
 

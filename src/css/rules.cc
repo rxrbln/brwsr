@@ -11,7 +11,7 @@ namespace brwsr {
 namespace {
 
 // Position behind the comment, string, escape or character at i
-size_t skip_token(std::string_view s, size_t i, std::string& open) {
+size_t skip_token(std::string_view s, size_t i, std::string& open, bool* bad = nullptr) {
     const char c = s[i];
     if (c == '\\') return std::min(i + 2, s.size());
     if (c == '/' && i + 1 < s.size() && s[i + 1] == '*') {
@@ -20,7 +20,10 @@ size_t skip_token(std::string_view s, size_t i, std::string& open) {
     }
     if (c == '"' || c == '\'') {
         for (++i; i < s.size() && s[i] != c; ++i) {
-            if (s[i] == '\n') return i; // a bad string ends with its line
+            if (s[i] == '\n' || s[i] == '\f') { // a bad string ends with its line
+                if (bad) *bad = true;
+                return i;
+            }
             if (s[i] == '\\') ++i;
         }
         if (i >= s.size()) open += c;
@@ -30,7 +33,10 @@ size_t skip_token(std::string_view s, size_t i, std::string& open) {
         size_t p = i + 1;
         while (p < s.size() && is_ascii_space(s[p])) ++p;
         if (p < s.size() && (s[p] == '"' || s[p] == '\'')) return i + 1;
-        while (p < s.size() && s[p] != ')') p += s[p] == '\\' ? 2 : 1;
+        for (bool blank = false; p < s.size() && s[p] != ')'; p += s[p] == '\\' ? 2 : 1) {
+            if (is_ascii_space(s[p])) blank = true;
+            else if (bad && (blank || s[p] == '"' || s[p] == '\'' || s[p] == '(')) *bad = true;
+        }
         return std::min(p, s.size()); // the bracket closes like any other
     }
     return i + 1;
@@ -50,9 +56,9 @@ size_t skip_blank(std::string_view s, size_t i) {
 
 } // namespace
 
-size_t css_token_end(std::string_view s, size_t i) {
+size_t css_long_token_end(std::string_view s, size_t i, bool* bad) {
     std::string open;
-    return skip_token(s, i, open);
+    return skip_token(s, i, open, bad);
 }
 
 std::vector<CssItem> css_items(std::string_view s, bool in_block) {
@@ -61,10 +67,10 @@ std::vector<CssItem> css_items(std::string_view s, bool in_block) {
         const size_t start = i;
         size_t brace = std::string_view::npos, end = i;
         std::string open; // what closes the brackets around i
-        bool done = false;
+        bool done = false, bad = false;
         while (i < s.size() && !done) {
             const char c = s[i];
-            const size_t next = skip_token(s, i, open);
+            const size_t next = skip_token(s, i, open, brace == std::string_view::npos ? &bad : nullptr);
             if (c == '(' || c == '[' || c == '{') {
                 if (c == '{' && open.empty() && brace == std::string_view::npos) brace = i;
                 open += c == '(' ? ')' : c == '[' ? ']' : '}';
@@ -78,6 +84,7 @@ std::vector<CssItem> css_items(std::string_view s, bool in_block) {
             i = next;
             if (!done) end = i;
         }
+        if (bad && (s[start] != '@' || brace == std::string_view::npos)) continue; // invalid, CSS Syntax 3 §8.1
         CssItem item;
         item.has_block = brace != std::string_view::npos;
         item.head = trim_view(s.substr(start, (item.has_block ? brace : end) - start));

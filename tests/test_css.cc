@@ -2728,6 +2728,37 @@ void test_sticky() {
     CHECK(b.js_engine().eval("i.getBoundingClientRect().y", &out, &err) && out == "5");
 }
 
+// A string ends with its line (CSS Syntax 3 4.3.5), and only its own rule or declaration is invalid. Values of Chromium
+void test_unclosed_strings() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!doctype html><style>#a{display:flex;justify-content:space-between'
+}
+#a{width:60px;background-image:url(x y);height:7px;--u:url(a"b)}
+@media (min-width:1px){#a{max-width:50px}}
+#b{font-family:'x
+;color:red;
+margin-left:3px;--v:"q
+;--w:1;& i{color:"
+}&:not(c){width:9px}& i[title="
+],& i{height:5px}}
+#c[title="
+],#c{width:1px}
+#c{width:4px;background:url({);background-image:url(//x/*y);height:3px}
+@import "x
+;
+#e{width:6px}</style><div id=a></div><div id=b><i id=i></i></div><div id=c></div><div id=e></div><div id=f style="width:8px;color:red;font-family:'x
+;color:lime;height:2px"></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval(R"_((() => { const q = (e, ...p) => p.map(k => getComputedStyle(e).getPropertyValue(k)).join();
+        return [q(a, 'width', 'max-width', 'height', 'background-image', '--u'), q(b, 'color', 'margin-left', '--v', '--w', 'width'), q(i, 'color', 'height'), q(c, 'width', 'height', 'background-image'),
+            q(e, 'width'), q(f, 'width', 'color', 'height')].join('|') + ' ' + [...document.styleSheets[0].cssRules].map(r => r.selectorText || r.media.mediaText) + ' ' + document.styleSheets[0].cssRules[3].style.length; })())_", &out, &err);
+    const std::string want = "50px,50px,7px,none,|rgb(255, 0, 0),3px,,1,9px|rgb(255, 0, 0),auto|4px,3px,url(\"https://x/*y\")|6px|8px,rgb(0, 255, 0),2px "
+                             "#a,#a,(min-width: 1px),#b,#c,#e 3";
+    if (out != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", out.c_str(), err.c_str(), want.c_str());
+    CHECK(out == want);
+}
+
 // An invalid list leaves the one before in place; values are those of Chromium
 void test_font_family_grammar() {
     Browser b(300, 200, true);
@@ -9132,6 +9163,7 @@ void run_css_tests() {
     test_text_lines();
     test_replaced_gives_way();
     test_sticky();
+    test_unclosed_strings();
     test_line_break_clear();
     test_containing_block();
     test_flex_column_minimum();
