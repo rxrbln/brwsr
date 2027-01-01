@@ -991,6 +991,7 @@ void test_worker_scope() {
     CHECK(result("run('postMessage(1); throw new Error(\"bad\")'); run('self.onerror = () => true; throw 1'); run('onmessage = () => x.y').postMessage(0); new Worker('blob:none').onerror = (e) => { got.push(e.constructor.name); setTimeout(() => got.sort(), 100); }",
                  "1|Event|error Uncaught Error: bad|error Uncaught ReferenceError: x is not defined"));
     CHECK(result("const w = run('onmessage = () => postMessage(1)'); w.postMessage(0); w.terminate(); w.postMessage(0)", ""));
+    CHECK(result("run('const c = new OffscreenCanvas(3, 2), x = c.getContext(\"2d\"); postMessage([x.canvas === c, x.canvas.width, x.getImageData(0, 0, x.canvas.width, x.canvas.height).data.length].join())')", "true,3,24"));
     CHECK(result("run('const c = new OffscreenCanvas(2, 2), x = c.getContext(\"2d\"); x.fillStyle = \"#102030\"; x.fillRect(0, 0, 2, 2); postMessage(x.getImageData(1, 1, 1, 1).data.join()); c.convertToBlob().then((b) => postMessage(b.type + (b.size > 50)))')",
                  "16,32,48,255|image/pngtrue"));
     CHECK(result("run('fetch(\"' + blob('text') + '\").then((r) => r.text()).then((t) => { postMessage(t); const x = new XMLHttpRequest(); x.open(\"GET\", \"data:,xhr\"); x.onload = () => postMessage(x.responseText); x.send(); })')", "text|xhr"));

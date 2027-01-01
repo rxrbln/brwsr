@@ -13792,7 +13792,13 @@ constexpr const char* kLazyCanvas2D = R"JS(
   G.ImageData = ImageData;
   _H.__brwsr_cloneable(ImageData, ['width', 'height', 'data', 'colorSpace'].map((n) => _hidden + n));
 
-  class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {}
+  class OffscreenCanvasRenderingContext2D extends CanvasRenderingContext2D {
+    constructor(canvas, node) {
+      super(node);
+      this._offscreen = canvas;
+    }
+    get canvas() { return this._offscreen; }
+  }
   class OffscreenCanvas extends G.EventTarget {
     constructor(w, h) {
       super();
@@ -13823,7 +13829,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
       if (t === '2d') {
         if (this._brwsr_ctx_type && this._brwsr_ctx_type !== '2d') return null;
         if (!this._brwsr_ctx2d) {
-          this._brwsr_ctx2d = new OffscreenCanvasRenderingContext2D(target);
+          this._brwsr_ctx2d = new OffscreenCanvasRenderingContext2D(this, target);
           this._brwsr_ctx_type = '2d';
         }
         return this._brwsr_ctx2d;
