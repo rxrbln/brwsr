@@ -1357,7 +1357,9 @@ void test_frame_leaves_nothing() {
 // Also frames that share the runtime of the page are collected, unless a script still has something of them
 void test_shared_frames_are_collected() {
     for (const char* inner : {"<p>x</p>", "<script>var a = 1; window.kept = document; document.expando = window</script>", "<script>window.onmessage = () => {}; document.addEventListener('click', () => {})</script>",
-                              "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; parent.postMessage(1, '*', [c.port2])</script>", "<iframe srcdoc='<script>window.deep = parent.document</script>'></iframe>"})
+                              "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; parent.postMessage(1, '*', [c.port2])</script>",
+                              "<script>(win => { class A { get of() { return win; } } class B extends A {} B.prototype.kind = [Array, Map, Set, Date, RegExp, Promise][parent.turn = (parent.turn | 0) + 1]; })(window)</script>", // a function does not keep what it is put on
+                              "<iframe srcdoc='<script>window.deep = parent.document</script>'></iframe>"})
         for (const char* use : {"", "f.contentWindow.seen = f", "f.contentDocument.body.append('text')"}) {
             Framed p("<div id=box></div><script>var refs = [];</script>");
             // The first frame that a page loads stays with it, one and no more; the others count
