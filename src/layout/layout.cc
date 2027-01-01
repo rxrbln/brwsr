@@ -1708,7 +1708,7 @@ struct LayoutCtx {
     };
 
     FontMetrics metrics_of(const ComputedStyle& st) const {
-        if (st.font_size <= 0.0f) return {0.0f, 0.0f, 0.0f};
+        if (st.font_size <= 0.0f) return {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         return metrics_of(FontKey{st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()});
     }
     // Width of a character for `size` and `cols`, as in Chromium
@@ -1755,7 +1755,7 @@ struct LayoutCtx {
         switch (st.vertical_align) {
         case VerticalAlign::Sub: return -parent.font_size * 0.2f;
         case VerticalAlign::Super: return parent.font_size / 3.0f;
-        case VerticalAlign::Middle: return parent.font_size * 0.25f - (above - below) * 0.5f;
+        case VerticalAlign::Middle: return metrics_of(parent).ex * 0.5f - (above - below) * 0.5f;
         case VerticalAlign::TextTop: return metrics_of(parent).ascent - above;
         case VerticalAlign::TextBottom: return below - metrics_of(parent).descent;
         case VerticalAlign::Length: return len(st.vertical_align_len, line_height_of(st), st.font_size);

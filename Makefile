@@ -48,7 +48,7 @@ CORE_SRC := \
 	src/gfx/svg_filter.cc \
 	src/gfx/paint.cc src/gfx/form_controls.cc src/gfx/text_lines.cc \
 	src/gfx/sw_raster.cc \
-	src/gfx/blur.cc \
+	src/gfx/blur.cc src/gfx/glyph_units.cc \
 	src/gfx/display_index.cc src/gfx/matrix.cc \
 	src/gfx/gradient_ramp.cc \
 	src/gfx/path_raster.cc \

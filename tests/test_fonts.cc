@@ -1047,6 +1047,36 @@ void test_font_axes() {
     CHECK(is("t('font-optical-sizing', 'none') + t('font', 'condensed expanded 16px serif') + t('font', 'italic bold semi-expanded 16px x')", "none|none||16px serif|italic bold semi-expanded 16px x|italic 700 semi-expanded 16px x|italic 700 semi-expanded "));
 }
 
+// CSS Values 4 6.1.1: ch is the width of 0 in the font of the element, also of one that comes later
+void test_glyph_units() {
+    Browser b(600, 300, true);
+    const std::string z = data_url(make_font({{'0', 800, 700, 700}, {'A', 1000, 900, 800}, {'x', 500, 400, 600}})), late = data_url(make_font({{'0', 300, 200, 700}}));
+    const std::string face = "@font-face{font-family:Z;src:url(" + z + ")}";
+    b.load_html("<!doctype html><style>" + face + R"(body { font: 20px Z } div { width: 10ch } @keyframes k { to { width: 5ch } }
+#b { width: 10ch; font-family: Z; font-size: 10px } #c { font-size: 2ch; width: 1ch } #d { width: calc(1px + 2ch); --f: 30px Z; font: var(--f) } #e::before { content: ''; display: block; width: 3ch; font: 50px Z }
+#f { animation: k 1ms forwards } #g { font-family: Late, Z } #h { zoom: 2; width: 10ch } #k { font-size: 0; width: 10ch } #l { font: 100px Z } #l b { display: inline-block; height: 10px; vertical-align: middle }</style>
+<div id=a>A</div><div id=b></div><div id=c></div><div id=d></div><div id=e></div><div id=f></div><div id=g></div><div id=h></div><div id=k></div><div id=l>x<u style="display:inline-block"></u><b id=m></b></div><iframe id=i srcdoc="<!doctype html><style>)" +
+                    face + R"(div { font: 20px Z; width: 10ch }</style><div>A</div>"></iframe>
+<script>const w = (e, p) => parseFloat(getComputedStyle(e, p).width), all = () => [a, b, c, d, f, g, h, k].map(e => w(e)).join() + ',' + w(e, '::before') + ',' + w(i.contentDocument.querySelector('div'));
+const arrive = () => new FontFace('Late', 'url()" + late + ")').load().then(f => { document.fonts.add(f); out = 'in'; }); let out = '';</script>)", Url::parse("https://fonts.test/"));
+    std::string out, err;
+    for (int i = 0; i < 20; ++i) b.update(), b.tick_frame(false, 0.016f);
+    const auto is = [&](const char* js, const std::string& want) {
+        CHECK(b.js_engine().eval(js, &out, &err));
+        if (out != want || !err.empty()) std::fprintf(stderr, "  got %s %s want %s\n", out.c_str(), err.c_str(), want.c_str());
+        return out == want;
+    };
+    CHECK(is("all()", "160,80,25.6,49,80,160,160,0,120,160"));
+    // The middle of a box is half the height of an x over the baseline
+    CHECK(is("String(Math.round(l.querySelector('u').getBoundingClientRect().bottom - m.getBoundingClientRect().top - 5))", "30"));
+    CHECK(is("arrive(); ''", ""));
+    for (int i = 0; i < 100 && out != "in"; ++i) {
+        b.update(), b.tick_frame(false, 0.016f);
+        CHECK(b.js_engine().eval("out", &out, &err));
+    }
+    CHECK(is("all()", "160,80,25.6,49,80,60,160,0,120,160"));
+}
+
 // CSS Font Loading 3: what scripts see of fonts, and the ones that they bring; wanted values from Chromium
 void test_script_fonts() {
     Browser b(400, 300, true);
@@ -1571,6 +1601,7 @@ void run_font_tests() {
     test_local_fonts();
     test_early_layout();
     test_script_fonts();
+    test_glyph_units();
     test_script_font_policies();
     test_script_font_lifetime();
     test_font_of_same_widths();

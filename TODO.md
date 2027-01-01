@@ -40,9 +40,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Some programs of the random test reach the time limit, 5 of 600; one cause is known (section 3).
 
 ### Drawing
-- [ ] **Drawing on the GPU.** SVG, its filters and the tiles of the page are drawn by the CPU and uploaded. Goal: each effect written once as a shader, run by OpenGL where the driver can do it, else by krnl's shader front end and rivr as machine code, else in plain C++. Generic code goes to `krnl/lib/gfx`. [checked] 1280x744 in software: a blurred SVG of which one circle moves takes 120 ms a frame, 28 ms in Chromium; 1,000 shapes 17 ms.
+- [ ] **Drawing on the GPU.** SVG, its filters and the tiles of the page are drawn by the CPU and uploaded. Goal: each effect written once as a shader, run by OpenGL where the driver can do it, else by krnl's shader front end and rivr as machine code, else in plain C++. Generic code goes to `krnl/lib/gfx`. [checked] 1280x744 in software: a blurred SVG of which one circle moves takes 44 ms a frame, 28 ms in Chromium; 1,000 shapes 21 ms.
 - [ ] [checked] A script that sets `style.transform` on an `<svg>` makes it draw all of its content again (20 ms a frame for 1,000 shapes); by `@keyframes` or on an element around it under 2 ms. `hash_svg_tree()` takes in the whole attribute.
-- [ ] Filters convert sRGB to linear light with `powf` for each pixel, 18 % of a blur.
 - [ ] Arabic text takes three times as long as Latin text to load: 0.23 s against 0.08 s for 40,000 words (new code, [fix written] for the joined letters themselves).
 - [ ] A backdrop blur that reaches more than 512 px can leave old pixels at the edges of tiles after a change.
 - [ ] Four nested filter groups of 2000x2000 px need about 1 GB.
@@ -91,6 +90,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `getComputedStyle(e, "::before")` gives `auto` and percentages for `width` and `height`, not the used sizes.
 - [ ] `clip-path`: an animated `path()` jumps, boxes such as `padding-box` are ignored, `min()` and `max()` do not work inside `rect()` and `xywh()`.
 - [ ] Counters have no styles `armenian`, `hebrew` and `cjk-decimal`; `counter-reset` and `counter-increment` of `list-item` by a page are ignored.
+- [ ] `rch`, `rex`, `rcap` and `ric` are those of an ordinary font, as are `ch` and `ex` in SVG.
 - [ ] `attr()` in a custom property is read at the element that uses the variable; Chromium reads it where the variable is set.
 - [ ] `content-visibility: auto`: no event `contentvisibilityautostatechange`; frames always count as visible.
 - [ ] `scroll-snap-type: inline` has the computed value `x`.
@@ -108,15 +108,15 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] No input methods (IME) for Chinese, Japanese and others.
 
 ### Single sites
-- [ ] Solved on own pages, not seen on the site yet: pattern of telegram.org, messages of vimeo.com, glass of threads, ring of immoscout24, line breaks of flickr.com and espn.com, text of the consent dialog of dropbox.com.
+- [ ] Solved on own pages, not seen on the site yet: pattern of telegram.org, messages of vimeo.com, glass of threads.
 - [ ] disneyplus.com was empty in one of two runs (1,408 elements, no text), cause open.
-- [ ] Only the first screen of the sites was compared with Chromium; there are no reference pictures of what is further down.
+- [ ] The first three screens of 160 sites were compared with Chromium on 1 January. Open from it, causes not known: lwn.net (division of the two columns: 485 px, 432 in Chromium), t-online.de (the first slide is as wide as the page, 646 px in Chromium), nvidia.com (gaps around the cards too large), zoom.us (the chat button is cut off at the right), audible.com (three cards missing).
+- [ ] No reference picture of stackoverflow, amazon, tumblr, cloudflare, netlify, stripe, roblox and target; none of ours of soundcloud and patreon.
 - [ ] telegram.org: "LOG IN BY PASSKEY" is missing, cause open.
 - [ ] gsmarena.com: no consent dialog, it comes with Google's advertising script, which we block.
 - [ ] vercel.com: a WebGL canvas stays transparent. windy.com: black map, the state of vertex array objects is lost (`webgl.cc`).
 - [ ] uber.com: the arrow of the location is red, black in Chromium. The page sets the colour itself (`rgb(225, 25, 0)` by a class); likely because we answer "denied" for the permission `geolocation`, not proven.
 - [ ] stepstone.de: new script errors in the last run, could not be repeated. bild.de: its own script against ad blockers.
-- [ ] Seen on 1 January, not looked at since: a row on wise.com, cards on kayak.com, icons on idealo.de, menu of allrecipes.com.
 - [ ] 40 of the 202 sites show us a bot check or a block page. We do not work around these.
 
 ## 3. rivr (JavaScript engine)
@@ -138,6 +138,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] H.264 interlaced: every frame is wrong.
 - [ ] [checked] VP8: only the first frame is decoded.
 - [ ] [checked] AV1: only key frames, enough for AVIF pictures; brwsr says no to AV1 video.
+- [ ] WebM with transparency (`BlockAdditions`, `alpha_mode`): the second picture of each frame is ignored, so that what should be clear is black. Seen on shopify.com.
 - [ ] A damaged AV1 stream can hold about 2 GB of reference pictures (estimate).
 
 ## 5. krnl
