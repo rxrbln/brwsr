@@ -6171,6 +6171,85 @@ void test_element_as_image() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Old names of properties and values (Compatibility Standard 3)
+void test_standard_names() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}#u>div{outline:1px solid}</style><div id=t></div>
+<div id=u><div style="display:-webkit-flex;-webkit-justify-content:center;-webkit-align-items:center;height:60px;width:200px"><i style="-webkit-order:2">a</i><b style="-webkit-flex:0 0 50px">b</b></div>
+<div style="display:-webkit-inline-flex;-webkit-flex-direction:column">c<i>d</i></div><div style="-webkit-box-sizing:border-box;width:100px;padding:10px"></div><div style="width:-webkit-max-content;-webkit-padding-start:7px">two words</div>
+<div style="width:-webkit-min-content;-webkit-margin-start:9px">two words</div><div style="width:-webkit-calc(10px + 20px)"></div><div style="-webkit-logical-width:33px;-webkit-padding-before:5px"></div><div style="-webkit-columns:2;width:200px;-webkit-column-gap:10px">x<br>y<br>x<br>y</div>
+<div style="display:flex;display:-webkit-flex;width:100px"><i style="-webkit-flex-grow:1">z</i></div><div style="box-sizing:content-box;-webkit-box-sizing:border-box;width:50px;padding:5px"></div><div style="-webkit-box-sizing:border-box;box-sizing:content-box;width:50px;padding:5px"></div></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const T=[['display','-webkit-flex'],['display','-webkit-inline-flex'],['display','-ms-flexbox'],['display','-moz-box'],['-webkit-align-items','center'],['-webkit-flex','1 2 30px'],['-webkit-flex-flow','column wrap'],['-webkit-box-sizing','border-box'],['-webkit-border-radius','4px'],['-webkit-border-top-left-radius','4px'],['-webkit-box-shadow','1px 1px red'],['-webkit-transform','scale(2)'],['-webkit-transition-duration','2s'],['-webkit-animation-name','y'],['-webkit-background-size','10px'],['-webkit-background-clip','text'],['-webkit-filter','blur(1px)'],['-webkit-opacity','0.5'],['-webkit-clip-path','circle(5px)'],['-webkit-mask-size','10px'],['-webkit-appearance','none'],['-webkit-column-count','2'],['-webkit-margin-before','3px'],['-webkit-margin-after','3px'],['-webkit-padding-end','4px'],['-webkit-border-start','1px solid red'],['-webkit-logical-height','44px'],['-webkit-max-logical-width','44px'],['-webkit-text-fill-color','red'],['-webkit-line-clamp','2'],['width','-webkit-fit-content'],['width','-webkit-max-content'],['width','-webkit-calc(1px + 2px)'],['text-align','-webkit-auto'],['-moz-box-sizing','border-box'],['-ms-flex','1'],['-webkit-grid-gap','1px'],['word-wrap','break-word'],['grid-gap','1px'],['page-break-inside','avoid'],['-epub-word-break','break-all']];
+const o=T.map(([p,v])=>{t.style.cssText='';t.style.setProperty(p,v);return p+': '+v+' | '+CSS.supports(p,v)+' | '+(CSS.supports(p,v)?t.style.cssText.split(':')[0]+' '+(t.style.getPropertyValue(p)!==''):'')});
+t.style.cssText='-webkit-filter:blur(1px);-webkit-box-sizing:border-box';o.push([t.style.filter,t.style.webkitFilter,t.style.length,getComputedStyle(t).webkitBoxSizing,getComputedStyle(t).getPropertyValue('-webkit-filter'),'webkitAlignItems' in t.style].join(' '));
+t.style.removeProperty('-webkit-filter');o.push(t.style.cssText);t.style.webkitTransform='none';o.push(t.style.transform+t.style.length);
+for(const e of document.querySelectorAll('#u div, #u i, #u b')){const r=e.getBoundingClientRect();o.push(e.localName+' '+[r.x,r.width,r.height].map(x=>x.toFixed(0)).join())}
+return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(display: -webkit-flex | true | display true
+display: -webkit-inline-flex | true | display true
+display: -ms-flexbox | false | 
+display: -moz-box | false | 
+-webkit-align-items: center | true | align-items true
+-webkit-flex: 1 2 30px | true | flex true
+-webkit-flex-flow: column wrap | true | flex-flow true
+-webkit-box-sizing: border-box | true | box-sizing true
+-webkit-border-radius: 4px | true | border-radius true
+-webkit-border-top-left-radius: 4px | true | border-top-left-radius true
+-webkit-box-shadow: 1px 1px red | true | box-shadow true
+-webkit-transform: scale(2) | true | transform true
+-webkit-transition-duration: 2s | true | transition-duration true
+-webkit-animation-name: y | true | animation-name true
+-webkit-background-size: 10px | true | background-size true
+-webkit-background-clip: text | true | background-clip true
+-webkit-filter: blur(1px) | true | filter true
+-webkit-opacity: 0.5 | true | opacity true
+-webkit-clip-path: circle(5px) | true | clip-path true
+-webkit-mask-size: 10px | true | mask-size true
+-webkit-appearance: none | true | appearance true
+-webkit-column-count: 2 | true | column-count true
+-webkit-margin-before: 3px | true | margin-block-start true
+-webkit-margin-after: 3px | true | margin-block-end true
+-webkit-padding-end: 4px | true | padding-inline-end true
+-webkit-border-start: 1px solid red | true | border-inline-start true
+-webkit-logical-height: 44px | true | block-size true
+-webkit-max-logical-width: 44px | true | max-inline-size true
+-webkit-text-fill-color: red | true | -webkit-text-fill-color true
+-webkit-line-clamp: 2 | true | -webkit-line-clamp true
+width: -webkit-fit-content | true | width true
+width: -webkit-max-content | true | width true
+width: -webkit-calc(1px + 2px) | true | width true
+text-align: -webkit-auto | true | text-align true
+-moz-box-sizing: border-box | false | 
+-ms-flex: 1 | false | 
+-webkit-grid-gap: 1px | false | 
+word-wrap: break-word | true | overflow-wrap true
+grid-gap: 1px | true | gap true
+page-break-inside: avoid | true | break-inside true
+-epub-word-break: break-all | true | word-break true
+blur(1px) blur(1px) 2 border-box blur(1px) true
+box-sizing: border-box;
+none2
+div 0,200,60
+i 121,9,20
+b 71,50,20
+div 0,9,40
+i 0,9,20
+div 0,100,20
+div 0,79,20
+div 9,43,40
+div 0,30,0
+div 0,33,5
+div 0,200,40
+div 0,100,20
+i 0,100,20
+div 0,50,10
+div 0,60,10)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -6487,6 +6566,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_standard_names();
     test_element_as_image();
     test_percent_in_ratio_flex();
     test_svg_clip_shapes();

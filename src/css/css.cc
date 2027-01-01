@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/css.h"
-#include "css/computed_names.h"
 #include "css/invalidation.h"
 #include "css/style.h"
 #include "core/str.h"
@@ -2779,9 +2778,48 @@ static bool is_mask_property(std::string_view p) {
 
 static PropId lookup_box_prop_id(std::string_view p);
 
+// Compatibility Standard 3 and CSS Cascade 2.1: old names of properties of today
+std::string_view standard_name(std::string_view p) {
+    static constexpr std::pair<std::string_view, std::string_view> kRenamed[] = {
+        {"word-wrap", "overflow-wrap"}, {"grid-gap", "gap"}, {"grid-row-gap", "row-gap"}, {"grid-column-gap", "column-gap"},
+        {"page-break-after", "break-after"}, {"page-break-before", "break-before"}, {"page-break-inside", "break-inside"}};
+    static constexpr std::pair<std::string_view, std::string_view> kWebkit[] = {
+        {"border-after", "border-block-end"}, {"border-after-color", "border-block-end-color"}, {"border-after-style", "border-block-end-style"}, {"border-after-width", "border-block-end-width"},
+        {"border-before", "border-block-start"}, {"border-before-color", "border-block-start-color"}, {"border-before-style", "border-block-start-style"}, {"border-before-width", "border-block-start-width"},
+        {"border-end", "border-inline-end"}, {"border-end-color", "border-inline-end-color"}, {"border-end-style", "border-inline-end-style"}, {"border-end-width", "border-inline-end-width"},
+        {"border-start", "border-inline-start"}, {"border-start-color", "border-inline-start-color"}, {"border-start-style", "border-inline-start-style"}, {"border-start-width", "border-inline-start-width"},
+        {"column-break-after", "break-after"}, {"column-break-before", "break-before"}, {"column-break-inside", "break-inside"},
+        {"logical-height", "block-size"}, {"logical-width", "inline-size"}, {"max-logical-height", "max-block-size"}, {"max-logical-width", "max-inline-size"},
+        {"min-logical-height", "min-block-size"}, {"min-logical-width", "min-inline-size"},
+        {"margin-after", "margin-block-end"}, {"margin-before", "margin-block-start"}, {"margin-end", "margin-inline-end"}, {"margin-start", "margin-inline-start"},
+        {"padding-after", "padding-block-end"}, {"padding-before", "padding-block-start"}, {"padding-end", "padding-inline-end"}, {"padding-start", "padding-inline-start"}};
+    static constexpr std::string_view kSame[] = {
+        "align-content", "align-items", "align-self", "app-region", "appearance", "backface-visibility", "background-clip", "background-origin", "background-size",
+        "border-bottom-left-radius", "border-bottom-right-radius", "border-radius", "border-top-left-radius", "border-top-right-radius", "box-shadow", "box-sizing", "clip-path",
+        "column-count", "column-gap", "column-rule", "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "columns", "filter",
+        "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap", "font-feature-settings", "hyphenate-character", "justify-content",
+        "opacity", "order", "perspective", "perspective-origin", "print-color-adjust", "shape-image-threshold", "shape-margin", "shape-outside",
+        "text-emphasis", "text-emphasis-color", "text-emphasis-position", "text-emphasis-style", "text-size-adjust", "transform", "transform-origin", "transform-style", "user-select"};
+    if (p.size() < 8 || (p[0] != '-' && p[0] != 'g' && p[0] != 'p' && p[0] != 'w')) return p;
+    const auto renamed = [&](const auto& names, std::string_view name) {
+        const auto it = std::find_if(std::begin(names), std::end(names), [&](const auto& n) { return n.first == name; });
+        return it == std::end(names) ? p : it->second;
+    };
+    if (p[0] != '-') return renamed(kRenamed, p);
+    if (p.starts_with("-epub-")) {
+        const std::string_view name = p.substr(6);
+        return name == "caption-side" || name == "text-transform" || name == "word-break" || name.starts_with("text-emphasis") ? name : p;
+    }
+    if (!p.starts_with("-webkit-")) return p;
+    const std::string_view name = p.substr(8);
+    if (name.starts_with("animation") || name.starts_with("transition") || is_mask_property(name) || std::find(std::begin(kSame), std::end(kSame), name) != std::end(kSame)) return name;
+    return renamed(kWebkit, name);
+}
+
 PropId lookup_prop_id(std::string_view p) {
-    if (p.empty()) return PropId::Unknown;
     if (p.size() >= 2 && p[0] == '-' && p[1] == '-') return PropId::Custom;
+    p = standard_name(p);
+    if (p.empty()) return PropId::Unknown;
     const PropId id = lookup_box_prop_id(p);
     return id == PropId::Unknown && is_svg_property(p) ? PropId::SvgStyle : id;
 }
@@ -2789,11 +2827,9 @@ PropId lookup_prop_id(std::string_view p) {
 static PropId lookup_box_prop_id(std::string_view p) {
     switch (p[0]) {
     case '-':
-        if (p == "-webkit-background-clip") return PropId::WebkitBackgroundClip;
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
         if (p == "-moz-tab-size") return PropId::TabSize;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
-        if (const std::string_view name = property_name(p); name != p) return lookup_prop_id(name);
         return PropId::Unknown;
     case 'a':
         if (p == "align-items") return PropId::AlignItems;
@@ -2950,9 +2986,6 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "grid-area") return PropId::GridArea;
         if (p == "grid-auto-flow") return PropId::GridAutoFlow;
         if (p == "grid-auto-columns") return PropId::GridAutoColumns;
-        if (p == "grid-gap") return PropId::GridGap;
-        if (p == "grid-row-gap") return PropId::GridRowGap;
-        if (p == "grid-column-gap") return PropId::GridColumnGap;
         return PropId::Unknown;
     case 'h':
         if (p == "height") return PropId::Height;
@@ -3040,7 +3073,6 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "place-items") return PropId::PlaceItems;
         if (p == "place-content") return PropId::PlaceContent;
         if (p == "place-self") return PropId::PlaceSelf;
-        if (p == "page-break-inside") return PropId::BreakInside;
         return PropId::Unknown;
     case 'r':
         if (p == "right") return PropId::Right;
@@ -3100,7 +3132,6 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "white-space") return PropId::WhiteSpace;
         if (p == "white-space-collapse") return PropId::WhiteSpaceCollapse;
         if (p == "word-break") return PropId::WordBreak;
-        if (p == "word-wrap") return PropId::WordWrap;
         if (p == "writing-mode") return PropId::WritingMode;
         if (p == "will-change") return PropId::WillChange;
         return PropId::Unknown;
@@ -3234,6 +3265,7 @@ std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_un
             } else {
                 prop_sv = raw_prop;
             }
+            prop_sv = standard_name(prop_sv);
             pid = lookup_prop_id(prop_sv);
             if (drop_unknown && pid == PropId::Unknown) continue;
         } else {

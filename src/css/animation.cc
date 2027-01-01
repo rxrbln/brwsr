@@ -1112,7 +1112,7 @@ FieldSet fields_of(PropId pid, std::string_view name) {
     case P::Background: return bits(kBackgroundColor, kBackgroundImage);
     case P::BackgroundColor: return bits(kBackgroundColor);
     case P::BackgroundImage: case P::BackgroundSize: case P::BackgroundPosition: case P::BackgroundPositionX: case P::BackgroundPositionY:
-    case P::BackgroundRepeat: case P::BackgroundOrigin: case P::BackgroundClip: case P::WebkitBackgroundClip: return bits(kBackgroundImage);
+    case P::BackgroundRepeat: case P::BackgroundOrigin: case P::BackgroundClip: return bits(kBackgroundImage);
     case P::Color: case P::WebkitTextFillColor: return bits(kColor);
     case P::Transform: return bits(kTransform);
     case P::Translate: return bits(kTranslate);
@@ -1195,9 +1195,9 @@ FieldSet fields_of(PropId pid, std::string_view name) {
     case P::FlexGrow: return bits(kFlexGrow);
     case P::FlexShrink: return bits(kFlexShrink);
     case P::FlexBasis: return bits(kFlexBasis);
-    case P::Gap: case P::GridGap: return bits(kRowGap, kColGap);
-    case P::RowGap: case P::GridRowGap: return bits(kRowGap);
-    case P::ColumnGap: case P::GridColumnGap: return bits(kColGap);
+    case P::Gap: return bits(kRowGap, kColGap);
+    case P::RowGap: return bits(kRowGap);
+    case P::ColumnGap: return bits(kColGap);
     case P::PointerEvents: return bits(kPointerEvents);
     default: return {};
     }

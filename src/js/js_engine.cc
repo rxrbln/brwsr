@@ -2291,13 +2291,13 @@ bool in_quirks_mode(const Node* n) { return n->owner_doc && n->owner_doc->quirks
 
 std::string get_inline_style_prop(const Node* n, std::string_view prop, bool* important = nullptr) {
     if (!n || prop.empty() || n->attr("style").empty()) return {};
-    return declared_value(n->attr("style"), prop.starts_with("--") ? std::string(prop) : ascii_lower(prop), in_quirks_mode(n), important);
+    return declared_value(n->attr("style"), prop.starts_with("--") ? std::string(prop) : std::string(standard_name(ascii_lower(prop))), in_quirks_mode(n), important);
 }
 
 void set_inline_style_prop(DomBridge* b, Node* n, const std::string& prop_in, const std::string& val_in, bool important = false) {
     if (!n || prop_in.empty()) return;
     const bool is_custom = (prop_in.size() >= 2 && prop_in[0] == '-' && prop_in[1] == '-');
-    std::string prop = is_custom ? prop_in : ascii_lower(prop_in);
+    std::string prop = is_custom ? prop_in : std::string(standard_name(ascii_lower(prop_in)));
     std::string val_buf, style_buf;
     std::string_view val = close_blocks(trim_view(val_in), val_buf);
     const bool quirks = in_quirks_mode(n);

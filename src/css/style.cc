@@ -121,7 +121,7 @@ LengthUse length_use(PropId id) {
     case P::BorderRadius: case P::BorderTopLeftRadius: case P::BorderTopRightRadius: case P::BorderBottomLeftRadius: case P::BorderBottomRightRadius:
     case P::Outline: case P::OutlineWidth: case P::OutlineOffset: case P::TransformOrigin: case P::ObjectPosition:
     case P::BackgroundSize: case P::BackgroundPositionX: case P::BackgroundPositionY: case P::TextDecorationThickness: case P::TextUnderlineOffset:
-    case P::Gap: case P::GridGap: case P::RowGap: case P::GridRowGap: case P::ColumnGap: case P::GridColumnGap: case P::ColumnWidth: case P::ColumnRule: case P::ColumnRuleWidth:
+    case P::Gap: case P::RowGap: case P::ColumnGap: case P::ColumnWidth: case P::ColumnRule: case P::ColumnRuleWidth:
     case P::ScrollPadding: case P::ScrollPaddingTop: case P::ScrollPaddingRight: case P::ScrollPaddingBottom: case P::ScrollPaddingLeft: case P::ScrollPaddingBlock: case P::ScrollPaddingInline:
     case P::ScrollMargin: case P::ScrollMarginTop: case P::ScrollMarginRight: case P::ScrollMarginBottom: case P::ScrollMarginLeft: case P::ScrollMarginBlock: case P::ScrollMarginInline:
         return LengthUse::Length;
@@ -223,6 +223,7 @@ bool has_matching_outer_paren(std::string_view s, size_t open_pos) {
 bool parse_length(std::string_view raw, Length& out, float font_px, float root_px, float vw, float vh) {
     std::string_view s = trim_view(raw);
     if (s.empty()) return false;
+    if (ascii_istarts_with(s, "-webkit-") && (s.ends_with("-content") || ascii_istarts_with(s.substr(8), "calc("))) s.remove_prefix(8);
     if (ascii_ieq(s, "auto") || ascii_ieq(s, "none") || ascii_ieq(s, "initial") ||
         ascii_ieq(s, "unset") || ascii_ieq(s, "revert") || ascii_ieq(s, "revert-layer")) {
         out = Length::auto_len();
@@ -1778,7 +1779,6 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::BackgroundRepeat:
     case PropId::BackgroundOrigin:
     case PropId::BackgroundClip:
-    case PropId::WebkitBackgroundClip:
     case PropId::BackgroundPosition:
     case PropId::BackgroundPositionX:
     case PropId::BackgroundPositionY: {
@@ -1851,8 +1851,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::FontVariant:
     case PropId::FontFeatureSettings: inherit(&S::no_ligatures); break;
     case PropId::WordBreak: inherit(&S::word_break); break;
-    case PropId::OverflowWrap:
-    case PropId::WordWrap: inherit(&S::overflow_wrap); break;
+    case PropId::OverflowWrap: inherit(&S::overflow_wrap); break;
     case PropId::VerticalAlign: reset(&S::vertical_align, &S::vertical_align_len); break;
     case PropId::TextTransform: inherit(&S::text_transform); break;
     case PropId::TextIndent: inherit(&S::text_indent); break;
@@ -1891,12 +1890,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::FlexGrow: reset(&S::flex_grow); break;
     case PropId::FlexShrink: reset(&S::flex_shrink); break;
     case PropId::FlexBasis: reset(&S::flex_basis); break;
-    case PropId::Gap:
-    case PropId::GridGap: reset(&S::row_gap, &S::col_gap, &S::row_gap_explicit, &S::col_gap_explicit); break;
-    case PropId::RowGap:
-    case PropId::GridRowGap: reset(&S::row_gap, &S::row_gap_explicit); break;
-    case PropId::ColumnGap:
-    case PropId::GridColumnGap: reset(&S::col_gap, &S::col_gap_explicit); break;
+    case PropId::Gap: reset(&S::row_gap, &S::col_gap, &S::row_gap_explicit, &S::col_gap_explicit); break;
+    case PropId::RowGap: reset(&S::row_gap, &S::row_gap_explicit); break;
+    case PropId::ColumnGap: reset(&S::col_gap, &S::col_gap_explicit); break;
     case PropId::ColumnCount: reset(&S::column_count); break;
     case PropId::ColumnWidth: reset(&S::column_width); break;
     case PropId::Columns: reset(&S::column_count, &S::column_width); break;
@@ -2492,8 +2488,7 @@ std::string_view background_part(PropId pid) {
     case PropId::BackgroundSize: return "size";
     case PropId::BackgroundRepeat: return "repeat";
     case PropId::BackgroundOrigin: return "origin";
-    case PropId::BackgroundClip:
-    case PropId::WebkitBackgroundClip: return "clip";
+    case PropId::BackgroundClip: return "clip";
     case PropId::BackgroundPositionX: return "position-x";
     case PropId::BackgroundPositionY: return "position-y";
     default: return "position";
@@ -2826,7 +2821,7 @@ bool known_keyword(PropId pid, std::string_view val) {
     case PropId::Visibility: return any({"visible", "hidden", "collapse"});
     case PropId::PointerEvents: return any({"auto", "none", "all", "bounding-box", "visible", "visiblepainted", "visiblefill", "visiblestroke", "painted", "fill", "stroke"});
     case PropId::ObjectFit: return any({"fill", "contain", "cover", "none", "scale-down"});
-    case PropId::TextAlign: return any({"left", "right", "center", "justify", "start", "end", "match-parent", "-webkit-left", "-webkit-right", "-webkit-center",
+    case PropId::TextAlign: return any({"left", "right", "center", "justify", "start", "end", "match-parent", "-webkit-auto", "-webkit-left", "-webkit-right", "-webkit-center",
                                         "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center"});
     case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end", "match-parent"});
     case PropId::CaptionSide: return any({"top", "bottom"});
@@ -2838,8 +2833,7 @@ bool known_keyword(PropId pid, std::string_view val) {
     case PropId::TextWrapMode: return any({"wrap", "nowrap"});
     case PropId::WhiteSpaceCollapse: return any({"collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"});
     case PropId::WordBreak: return any({"normal", "break-all", "keep-all", "break-word", "auto-phrase"});
-    case PropId::OverflowWrap:
-    case PropId::WordWrap: return any({"normal", "break-word", "anywhere"});
+    case PropId::OverflowWrap: return any({"normal", "break-word", "anywhere"});
     case PropId::FlexDirection: return any({"row", "row-reverse", "column", "column-reverse"});
     case PropId::ScrollBehavior: return any({"auto", "smooth"});
     case PropId::ScrollbarWidth: return any({"auto", "thin", "none"});
@@ -3766,7 +3760,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::BackgroundRepeat:
     case PropId::BackgroundOrigin:
     case PropId::BackgroundClip:
-    case PropId::WebkitBackgroundClip:
     case PropId::BackgroundPosition:
     case PropId::BackgroundPositionX:
     case PropId::BackgroundPositionY: {
@@ -4007,7 +4000,6 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.word_break = ascii_ieq(val, "keep-all") ? WordBreak::KeepAll : WordBreak::Normal;
         break;
     case PropId::OverflowWrap:
-    case PropId::WordWrap:
         st.overflow_wrap = ascii_ieq(val, "anywhere") ? OverflowWrap::Anywhere : ascii_ieq(val, "break-word") ? OverflowWrap::BreakWord : OverflowWrap::Normal;
         break;
     case PropId::VerticalAlign:
@@ -4202,13 +4194,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         parse_flex_basis(val, st.flex_basis, fp, root_font, vw, vh);
         break;
     case PropId::Gap:
-    case PropId::GridGap:
     case PropId::RowGap:
-    case PropId::GridRowGap:
-    case PropId::ColumnGap:
-    case PropId::GridColumnGap: {
+    case PropId::ColumnGap: {
         const auto toks = split_css_tokens(val);
-        const bool both = pid == PropId::Gap || pid == PropId::GridGap, row = pid == PropId::RowGap || pid == PropId::GridRowGap;
+        const bool both = pid == PropId::Gap, row = pid == PropId::RowGap;
         Length v[2];
         bool given[2] = {};
         if (toks.size() == 0 || toks.size() > (both ? 2u : 1u)) break;
@@ -7145,6 +7134,7 @@ bool lacks_unit(std::string_view prop, std::string_view val) {
 
 bool supports_declaration(std::string_view prop, std::string_view val) {
     std::string tokens_buf;
+    prop = standard_name(prop);
     if (!prop.starts_with("--")) val = separate_tokens(val, tokens_buf);
     if (prop.empty() || val.empty()) return false;
     if (prop.starts_with("--")) return true;

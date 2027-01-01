@@ -1848,6 +1848,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                                [this](Node& n, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out) { return intersection(n, root, margins, out); }});
     auto longhand = [this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
+        prop = standard_name(prop);
         // Disconnected elements have no rendered box or document style; never trigger a full restyle for them.
         if (!n->connected) return false;
         // The used width and height come from the layout box

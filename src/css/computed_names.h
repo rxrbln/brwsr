@@ -10,9 +10,6 @@
 
 namespace brwsr {
 
-// The property that an alias like word-wrap or -webkit-box-shadow means, else `prop`
-std::string_view property_name(std::string_view prop);
-
 using PropertyText = std::function<bool(std::string_view, std::string&)>;
 // The value of any property, made of those that `longhand` answers
 bool computed_text(std::string_view prop, const PropertyText& longhand, std::string& out);

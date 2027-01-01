@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "css/computed_names.h"
 
+#include "css/css.h"
 #include "css/svg_values.h"
 
 #include <algorithm>
@@ -14,34 +15,6 @@ namespace brwsr {
 namespace {
 
 constexpr std::string_view kSides[] = {"top", "right", "bottom", "left"};
-
-// The other names of CSS Logical 1, CSSOM and Chromium; sorted
-constexpr std::pair<std::string_view, std::string_view> kAliases[] = {
-    {"-webkit-border-after", "border-block-end"}, {"-webkit-border-after-color", "border-block-end-color"}, {"-webkit-border-after-style", "border-block-end-style"},
-    {"-webkit-border-after-width", "border-block-end-width"}, {"-webkit-border-before", "border-block-start"}, {"-webkit-border-before-color", "border-block-start-color"},
-    {"-webkit-border-before-style", "border-block-start-style"}, {"-webkit-border-before-width", "border-block-start-width"}, {"-webkit-border-end", "border-inline-end"},
-    {"-webkit-border-end-color", "border-inline-end-color"}, {"-webkit-border-end-style", "border-inline-end-style"}, {"-webkit-border-end-width", "border-inline-end-width"},
-    {"-webkit-border-start", "border-inline-start"}, {"-webkit-border-start-color", "border-inline-start-color"}, {"-webkit-border-start-style", "border-inline-start-style"},
-    {"-webkit-border-start-width", "border-inline-start-width"}, {"-webkit-column-break-inside", "break-inside"}, {"-webkit-logical-height", "block-size"},
-    {"-webkit-logical-width", "inline-size"}, {"-webkit-margin-after", "margin-block-end"}, {"-webkit-margin-before", "margin-block-start"},
-    {"-webkit-margin-end", "margin-inline-end"}, {"-webkit-margin-start", "margin-inline-start"}, {"-webkit-max-logical-height", "max-block-size"},
-    {"-webkit-max-logical-width", "max-inline-size"}, {"-webkit-min-logical-height", "min-block-size"}, {"-webkit-min-logical-width", "min-inline-size"},
-    {"-webkit-padding-after", "padding-block-end"}, {"-webkit-padding-before", "padding-block-start"}, {"-webkit-padding-end", "padding-inline-end"},
-    {"-webkit-padding-start", "padding-inline-start"}, {"grid-column-gap", "column-gap"}, {"grid-gap", "gap"}, {"grid-row-gap", "row-gap"},
-    {"page-break-inside", "break-inside"}, {"word-wrap", "overflow-wrap"},
-};
-
-// What has the same name without -webkit-; sorted
-constexpr std::string_view kPrefixed[] = {
-    "align-content", "align-items", "align-self", "animation", "animation-delay", "animation-direction", "animation-duration", "animation-fill-mode",
-    "animation-iteration-count", "animation-name", "animation-play-state", "animation-timing-function", "appearance", "backface-visibility", "background-clip",
-    "background-origin", "background-size", "border-bottom-left-radius", "border-bottom-right-radius", "border-radius", "border-top-left-radius",
-    "border-top-right-radius", "box-shadow", "box-sizing", "clip-path", "column-count", "column-gap", "column-rule", "column-rule-color", "column-rule-style",
-    "column-rule-width", "column-span", "column-width", "columns", "filter", "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink",
-    "flex-wrap", "font-feature-settings", "justify-content", "mask", "mask-clip", "mask-composite", "mask-image", "mask-origin", "mask-position", "mask-position-x",
-    "mask-position-y", "mask-repeat", "mask-size", "opacity", "order", "perspective", "perspective-origin", "transform", "transform-origin", "transform-style",
-    "transition", "transition-delay", "transition-duration", "transition-property", "transition-timing-function",
-};
 
 // The values of the longhands, in this order
 struct Shorthand {
@@ -107,7 +80,7 @@ public:
     explicit Names(const PropertyText& longhand) : _longhand(longhand) {}
 
     bool text(std::string_view prop, std::string& out) const {
-        prop = property_name(prop);
+        prop = standard_name(prop);
         if (const std::string physical = physical_name(prop); !physical.empty()) return text(physical, out);
         const bool known = pair_text(prop, out) || listed(prop, out) || sides(prop, out) || special(prop, out);
         return known || _longhand(prop, out);
@@ -411,14 +384,6 @@ private:
 };
 
 } // namespace
-
-std::string_view property_name(std::string_view prop) {
-    const auto it = std::lower_bound(std::begin(kAliases), std::end(kAliases), prop, [](const auto& a, std::string_view p) { return a.first < p; });
-    if (it != std::end(kAliases) && it->first == prop) return it->second;
-    if (!prop.starts_with("-webkit-")) return prop;
-    const std::string_view plain = prop.substr(8);
-    return std::binary_search(std::begin(kPrefixed), std::end(kPrefixed), plain) ? plain : prop;
-}
 
 bool computed_text(std::string_view prop, const PropertyText& longhand, std::string& out) { return Names(longhand).text(prop, out); }
 
