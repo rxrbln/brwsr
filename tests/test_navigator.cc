@@ -213,6 +213,21 @@ void test_missing_devices() {
     CHECK(open.says("say(() => ['wakeLock', 'mediaSession', 'mediaCapabilities', 'vibrate'].map((k) => typeof navigator[k]))", "undefined,object,object,function"));
 }
 
+void test_refused_requests() {
+    Page p("https://example.com/");
+    CHECK(p.says("say(() => ['registerProtocolHandler', 'unregisterProtocolHandler', 'requestMediaKeySystemAccess', 'requestMIDIAccess'].map((k) => navigator[k].length + k.slice(0, 4) + Object.keys(Navigator.prototype).includes(k)));"
+                 "say(() => ['setAppBadge', 'clearAppBadge'].filter((k) => k in navigator).length)", "2regitrue,2unretrue,2requtrue,0requtrue|0"));
+    for (const char* name : {"registerProtocolHandler", "unregisterProtocolHandler"})
+        CHECK(p.says(std::string("for (const a of [['web+soup', 'soup?url=%s'], ['WEB+Soup', '/s?%s'], ['mailto', '/m?%s'], ['http', '/%s'], ['mailto:', '/%s'], ['web+', '/%s'], ['web+a1', '/%s'], ['web+a', '/x'], ['web+a', 'http://%s/'],"
+                                 "['web+a', 'https://other.example/%s'], ['web+a', 'https://example.com:1/%s'], ['web+a', 'javascript:%s'], ['http', '/x'], [], ['web+a']]) say(() => navigator.") + name + "(...a))",
+                     "undefined|undefined|undefined|SecurityError|SecurityError|SecurityError|SecurityError|SyntaxError|SyntaxError|SecurityError|SecurityError|SecurityError|SecurityError|TypeError|TypeError"));
+    CHECK(p.says("for (const a of [['com.widevine.alpha', [{}]], ['', [{}]], ['x.y', []], [], ['x.y'], ['x.y', 5], ['x.y', [5]]]) say(() => navigator.requestMediaKeySystemAccess(...a)); say(() => navigator.requestMIDIAccess()); say(() => navigator.requestMIDIAccess(5));"
+                 "say(() => navigator.requestMIDIAccess() instanceof Promise)",
+                 "NotSupportedError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|NotSupportedError|TypeError|true"));
+    Page open("http://example.com/");
+    CHECK(open.says("say(() => ['registerProtocolHandler', 'unregisterProtocolHandler', 'requestMediaKeySystemAccess', 'requestMIDIAccess'].filter((k) => k in navigator).length)", "0"));
+}
+
 } // namespace
 
 void run_navigator_tests() {
@@ -223,4 +238,5 @@ void run_navigator_tests() {
     test_media_session();
     test_media_capabilities();
     test_missing_devices();
+    test_refused_requests();
 }

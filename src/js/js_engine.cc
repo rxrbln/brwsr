@@ -9898,6 +9898,7 @@ R"JS(
 )JS"
 #include "navigator.js.h"
 #include "navigator_media.js.h"
+#include "navigator_requests.js.h"
 R"JS(
   G.navigator = Object.create(Navigator.prototype);
 
