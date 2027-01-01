@@ -1598,6 +1598,12 @@ struct LayoutCtx {
         if (st.font_size <= 0.0f) return {0.0f, 0.0f, 0.0f};
         return metrics_of(FontKey{st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()});
     }
+    // Width of a character for `size` and `cols`, as in Chromium
+    float average_character(const ComputedStyle& st) const {
+        const float w = metrics_of(st).average;
+        return std::max(w, std::round(w));
+    }
+
     FontMetrics metrics_of(const FontKey& k) const {
         if (!last_metrics || last_metrics->first.families != k.families || !(last_metrics->first == k)) {
             auto it = font_metrics.find(k);
@@ -3363,13 +3369,16 @@ struct LayoutCtx {
                 return clamp_intrinsic_w(node, st, w + select_room(node, st) + pad, pad, max_w, unconstrained, depth > 0);
             }
             float cols = 20.0f;
-            if (node->has_attr("size") && (!parse_float(node->attr("size"), cols) || cols < 1.0f)) cols = 20.0f;
-            return clamp_intrinsic_w(node, st, std::floor(cols) * st.font_size * 0.55f + pad, pad, max_w, unconstrained, depth > 0);
+            const bool sized = !(ascii_ieq(type, "number") || ascii_ieq(type, "date") || ascii_ieq(type, "time") || ascii_ieq(type, "month") || ascii_ieq(type, "week") || ascii_ieq(type, "datetime-local"));
+            if (sized && (!parse_float(node->attr("size"), cols) || cols < 1.0f)) cols = 20.0f;
+            // HTML 15.5.1: one character of the largest width, the others of the average width
+            const float most = std::round(metrics_of(st).most);
+            return clamp_intrinsic_w(node, st, std::ceil((std::floor(cols) - 1.0f) * average_character(st) + most) + pad, pad, max_w, unconstrained, depth > 0);
         }
         if (node->is_element() && node->tag == "textarea") {
             float cols = 20.0f;
             if (!parse_float(node->attr("cols"), cols) || cols < 1.0f) cols = 20.0f;
-            return clamp_intrinsic_w(node, st, std::floor(cols) * measure_text_spaced("0", st) + pad, pad, max_w, unconstrained, depth > 0);
+            return clamp_intrinsic_w(node, st, std::ceil(std::floor(cols) * average_character(st)) + pad, pad, max_w, unconstrained, depth > 0);
         }
 
         const float inner_max = std::max(0.0f, max_w - pad);

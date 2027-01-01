@@ -1837,10 +1837,13 @@ FontMetrics FontEngine::metrics(FontFamily fam, float size_px, int weight, bool 
     m.line_height = fpx * 1.3f;
     m.cap = fpx * 0.7f;
     m.ex = fpx * 0.5f;
+    m.average = fpx * 0.5f;
+    m.most = fpx;
     if (const FaceRef& face = _impl->primary_face_locked(fam, families, weight, italic, px)) {
         float gap = 0.0f;
         face->vmetrics(px, m.ascent, m.descent, gap);
         face->file->letter_heights(face->em(px), m.cap, m.ex);
+        face->file->letter_widths(face->em(px), m.average, m.most);
         // Whole pixels, so that all lines have the same height
         m.ascent = std::round(m.ascent);
         m.descent = std::round(m.descent);

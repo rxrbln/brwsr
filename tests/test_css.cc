@@ -2227,7 +2227,7 @@ void test_control_sizes() {
     auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
     auto size = [&](const char* id) { return box(id)->border_box; };
     auto near = [](float a, float c) { return std::fabs(a - c) < 0.6f; };
-    CHECK(size("t").w > 100.0f && near(size("t2").w, size("t").w * 2.0f) && near(size("t2").h, size("t").h * 2.0f));
+    CHECK(size("t").w > 100.0f && std::fabs(size("t2").w - size("t").w * 2.0f) <= 1.0f && near(size("t2").h, size("t").h * 2.0f)); // whole pixels
     CHECK(near(size("t3").w, size("t").w));
     CHECK(size("s2").w > 10.0f && near(size("s").w, size("s2").w + 20.0f) && near(size("s").h, size("s2").h + 2.0f));
     CHECK(near(size("l").w, size("s2").w + 19.0f));

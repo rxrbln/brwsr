@@ -959,6 +959,12 @@ void FontFile::letter_heights(float em_px, float& cap, float& ex) const {
     if (const int h = _t->os2.s16(88); h > 0) cap = static_cast<float>(h) * s;
 }
 
+void FontFile::letter_widths(float em_px, float& average, float& most) const {
+    const float s = scale(em_px);
+    if (const int w = _t->os2.n >= 4 ? _t->os2.s16(2) : 0; w > 0) average = static_cast<float>(w) * s;
+    if (const int w = _t->head.n >= 44 ? _t->head.s16(40) - _t->head.s16(36) : 0; w > 0) most = static_cast<float>(w) * s;
+}
+
 uint32_t FontFile::glyph_index(uint32_t cp) const {
     uint32_t g = _t->lookup(cp);
     if (g == 0 && _t->symbol && cp < 256) g = _t->lookup(0xF000u + cp);

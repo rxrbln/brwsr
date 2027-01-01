@@ -61,6 +61,7 @@ public:
     float scale(float em_px) const { return em_px / _upem; }
     void vmetrics(float em_px, float& ascent, float& descent, float& line_gap) const;
     void letter_heights(float em_px, float& cap, float& ex) const; // unchanged when the file does not tell
+    void letter_widths(float em_px, float& average, float& most) const; // the same
     uint32_t glyph_index(uint32_t cp) const;
     float advance(uint32_t gid, float em_px) const;
     void rasterize(uint32_t gid, float em_px, FontSynthesis synth, GlyphBitmap& out) const;

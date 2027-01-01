@@ -53,6 +53,7 @@ struct FontOptions {
     Bytes gsub = {};
     Bytes colr = {}, cpal = {};
     int mac_style = 0; // 1 bold, 2 italic
+    int average = 0, most = 0; // widths of its characters
 };
 
 Bytes cff_index(const std::vector<Bytes>& items) {
@@ -111,6 +112,7 @@ Bytes make_font(const std::vector<Glyph>& glyphs, const FontOptions& opt = {}) {
     head[51] = 1; // long offsets
     head[45] = static_cast<uint8_t>(opt.mac_style);
     auto put = [](Bytes& b, size_t at, int v) { b[at] = static_cast<uint8_t>(v >> 8); b[at + 1] = static_cast<uint8_t>(v); };
+    put(head, 40, opt.most);
     put(hhea, 4, opt.ascent);
     put(hhea, 6, opt.descent);
     put(hhea, 34, count);
@@ -161,6 +163,7 @@ Bytes make_font(const std::vector<Glyph>& glyphs, const FontOptions& opt = {}) {
         tables.push_back({"fvar", fvar});
         tables.push_back({"gvar", gvar});
     }
+    if (opt.average) tables.push_back({"OS/2", {0, 0, static_cast<uint8_t>(opt.average >> 8), static_cast<uint8_t>(opt.average)}});
     if (!opt.gpos.empty()) tables.push_back({"GPOS", opt.gpos});
     if (!opt.gsub.empty()) tables.push_back({"GSUB", opt.gsub});
     if (!opt.colr.empty()) tables.insert(tables.begin(), {"COLR", opt.colr});
@@ -667,6 +670,21 @@ void test_svg_text_path() {
         if (!same) std::fprintf(stderr, "  %s: got %d.%d.%d.%d %d\n", cases[i].svg, box[0], box[1], box[2], box[3], ink);
         CHECK(same);
     }
+}
+
+// HTML 15.5: `size` and `cols` count characters of the average width, the first one of a field has the largest
+void test_field_widths() {
+    FontOptions opt;
+    opt.average = 600;
+    opt.most = 1500;
+    Browser b(400, 400, true);
+    b.load_html("<!doctype html><style>@font-face{font-family:F;src:url(" + data_url(make_font({{'A', 700, 600, 800}, {' ', 300, 0, 0}}, opt)) + ")}body{margin:0}input,textarea{font:20px F;border:0;padding:0}</style>"
+                "<b style='font:20px F'>A</b><input><input size=1><input size=2 type=password><input size=0><input size=5 type=number><textarea></textarea><textarea cols=10></textarea>", Url::parse("https://fields.test/"));
+    for (int i = 0; i < 3; ++i) b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('input, textarea')].map(e => e.offsetWidth).join(' ')", &out, &err));
+    if (out != "258 30 42 258 258 240 120") std::fprintf(stderr, "  %s %s\n", out.c_str(), err.c_str());
+    CHECK(out == "258 30 42 258 258 240 120");
 }
 
 // local() takes an installed font by its full or its PostScript name; without one the next source is used
@@ -1340,6 +1358,7 @@ void run_font_tests() {
     test_auto_descriptors();
     test_svg_text_path();
     test_font_dirs();
+    test_field_widths();
     test_local_fonts();
     test_early_layout();
     test_script_fonts();
