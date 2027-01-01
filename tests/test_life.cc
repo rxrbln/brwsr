@@ -1649,8 +1649,8 @@ void test_frame_location_changes() {
         {"location.assign('#b')", "#b", 1000, "true#top>#b "},
         {"location.replace(location.href.replace('#b', '#%C3%A4'))", "#%C3%A4", 2000, "true#b>#%C3%A4 "},
         {"location.hash = 'nowhere'", "#nowhere", 2000, "true#%C3%A4>#nowhere "},
-        {"location.hash = ''", "", 0, "true#nowhere> "},
-        {"document.location.hash = 'b'", "#b", 1000, "true>#b "},
+        {"location.hash = ''", "", 0, "true#nowhere># "}, // the fragment is empty, not away
+        {"document.location.hash = 'b'", "#b", 1000, "true#>#b "},
     };
     for (const bool own : {true, false}) {
         eval("w.location.hash = 'b'");
@@ -1676,7 +1676,7 @@ void test_frame_location_changes() {
     eval("w.location.hash = ''; log = ''; w.addEventListener('hashchange', function() { if (w.location.hash === '#b') w.location.hash = 'top'; })");
     eval("w.location.hash = 'b'");
     settle();
-    CHECK(eval("w.location.hash + w.scrollY + log") == "#top0true>#b true#b>#top ");
+    CHECK(eval("w.location.hash + w.scrollY + log") == "#top0true#>#b true#b>#top ");
     eval("w.addEventListener('hashchange', function() { var v = document.getElementById('f'); if (v) v.remove() }); w.location.hash = 'b'");
     settle();
     CHECK(eval("document.getElementById('f') === null") == "true");
