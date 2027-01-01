@@ -1766,6 +1766,17 @@ void test_hyphens() {
     CHECK(!last.empty() && last[0].text.ends_with("="));
 }
 
+void test_scrollbar_and_background_values() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><body style="color:#123"><p style="scrollbar-color:red blue;scrollbar-gutter:both-edges stable"><i></i></p><p style="scrollbar-color:red;scrollbar-gutter:both-edges"></p>
+        <p style="background-blend-mode:multiply;background:red local;scrollbar-color:currentcolor #fff"></p><p style="background:linear-gradient(red,blue) fixed,linear-gradient(red,blue);background-blend-mode:multiply,foo"></p>)_", Url::parse("https://builtin.test/"));
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('p,i')].map(e=>{const s=getComputedStyle(e);return [s.scrollbarColor,s.scrollbarGutter,s.backgroundBlendMode,s.backgroundAttachment].join('/')}).join('\n'))_", &out, &err));
+    CHECK(out == "rgb(255, 0, 0) rgb(0, 0, 255)/stable both-edges/normal/scroll\nrgb(255, 0, 0) rgb(0, 0, 255)/auto/normal/scroll\nauto/auto/normal/scroll\n"
+                 "rgb(17, 34, 51) rgb(255, 255, 255)/auto/multiply/local\nauto/auto/normal/fixed, scroll");
+    if (!err.empty() || out.find("fixed, scroll") == std::string::npos) std::fprintf(stderr, "values: %s %s\n", out.c_str(), err.c_str());
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9424,6 +9435,7 @@ void run_css_tests() {
     test_counter_scopes_and_quotes();
     test_scroll_snap();
     test_hyphens();
+    test_scrollbar_and_background_values();
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();
     test_controls_and_stretching();

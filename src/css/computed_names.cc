@@ -235,13 +235,13 @@ private:
     }
 
     std::string background() const {
-        const Lists l(*this, {"background-image", "background-repeat", "background-position", "background-size", "background-origin", "background-clip"});
+        const Lists l(*this, {"background-image", "background-repeat", "background-position", "background-size", "background-origin", "background-clip", "background-attachment"});
         std::string out;
         for (size_t i = 0, n = l.items[0].size(); i < n; ++i) {
             std::string line = i + 1 == n ? get("background-color") : std::string();
             add(line, l.at(0, i));
             add(line, l.at(1, i));
-            add(line, "scroll");
+            add(line, l.at(6, i));
             add(line, l.at(2, i));
             line += " / " + std::string(l.at(3, i));
             add(line, l.at(4, i));
@@ -399,7 +399,7 @@ const std::vector<std::string_view>& computed_longhands() {
         std::vector<std::string_view> v = {
             "align-content", "align-items", "align-self", "animation-delay", "animation-direction", "animation-duration", "animation-fill-mode", "animation-iteration-count",
             "animation-name", "animation-play-state", "animation-timing-function", "appearance", "aspect-ratio", "backdrop-filter", "backface-visibility", "background-clip",
-            "background-color", "background-image", "background-origin", "background-position", "background-repeat", "background-size", "block-size", "border-block-end-color",
+            "background-attachment", "background-blend-mode", "background-color", "background-image", "background-origin", "background-position", "background-repeat", "background-size", "block-size", "border-block-end-color",
             "border-block-end-style", "border-block-end-width", "border-block-start-color", "border-block-start-style", "border-block-start-width", "border-bottom-color",
             "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style", "border-bottom-width", "border-collapse", "border-end-end-radius",
             "border-end-start-radius", "border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source", "border-image-width",
@@ -419,7 +419,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "overflow-x", "overflow-y", "overscroll-behavior-block", "overscroll-behavior-inline", "padding-block-end", "padding-block-start", "padding-bottom", "padding-inline-end", "padding-inline-start", "padding-left",
             "padding-right", "padding-top", "perspective", "perspective-origin", "pointer-events", "position", "right", "rotate", "row-gap", "scale", "scroll-behavior",
             "scroll-margin-block-end", "scroll-margin-block-start", "scroll-margin-inline-end", "scroll-margin-inline-start", "scroll-padding-block-end",
-            "scroll-padding-block-start", "scroll-padding-inline-end", "scroll-padding-inline-start", "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type", "scrollbar-width", "tab-size", "table-layout", "text-align",
+            "scroll-padding-block-start", "scroll-padding-inline-end", "scroll-padding-inline-start", "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type", "scrollbar-color", "scrollbar-gutter", "scrollbar-width", "tab-size", "table-layout", "text-align",
             "text-align-last", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-indent", "text-overflow", "text-shadow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
             "transform", "transform-origin", "transform-style", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
             "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "word-spacing", "writing-mode", "z-index", "-webkit-border-image", "-webkit-line-clamp", "-webkit-text-fill-color",

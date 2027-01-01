@@ -2887,6 +2887,8 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "background-repeat") return PropId::BackgroundRepeat;
         if (p == "background-clip") return PropId::BackgroundClip;
         if (p == "background-origin") return PropId::BackgroundOrigin;
+        if (p == "background-attachment") return PropId::BackgroundAttachment;
+        if (p == "background-blend-mode") return PropId::BackgroundBlendMode;
         if (p == "border") return PropId::Border;
         if (p == "border-radius") return PropId::BorderRadius;
         if (p == "border-color") return PropId::BorderColor;
@@ -3136,6 +3138,8 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "scale") return PropId::Scale;
         if (p == "scroll-behavior") return PropId::ScrollBehavior;
         if (p == "scrollbar-width") return PropId::ScrollbarWidth;
+        if (p == "scrollbar-color") return PropId::ScrollbarColor;
+        if (p == "scrollbar-gutter") return PropId::ScrollbarGutter;
         if (p == "scroll-snap-type") return PropId::ScrollSnapType;
         if (p == "scroll-snap-align") return PropId::ScrollSnapAlign;
         if (p == "scroll-snap-stop") return PropId::ScrollSnapStop;

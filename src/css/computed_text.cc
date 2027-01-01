@@ -204,6 +204,11 @@ bool fill_text(const FillStyleRef& ref, bool mask, std::string_view name, float 
     if (name == "clip") return text(f.clips, "border-box", box);
     if (name == "position-x") return text(f.pos_x, "0%", [&](const Length& l) { return length(l, font); });
     if (name == "position-y") return text(f.pos_y, "0%", [&](const Length& l) { return length(l, font); });
+    if (name == "blend-mode") return text(f.blends, "normal", [](BlendMode m) { return std::string(kBlendModeNames[static_cast<size_t>(m)]); });
+    if (name == "attachment") {
+        static constexpr const char* kNames[] = {"scroll", "fixed", "local"};
+        return text(f.attachments, "scroll", [](FillAttachment a) { return std::string(kNames[static_cast<size_t>(a)]); });
+    }
     if (name == "composite") {
         static constexpr const char* kNames[] = {"add", "subtract", "intersect", "exclude"};
         return text(f.composites, "add", [](MaskComposite c) { return std::string(kNames[static_cast<size_t>(c)]); });
@@ -332,10 +337,11 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
         const float z = st.own_scale[0].v[2];
         return number(x) + (z != 1.0f ? " " + number(y) + " " + number(z) : x == y ? "" : " " + number(y));
     }
-    if (prop == "mix-blend-mode") {
-        static constexpr const char* kNames[] = {"normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light",
-                                                 "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"};
-        return kNames[static_cast<size_t>(st.mix_blend_mode)];
+    if (prop == "mix-blend-mode") return std::string(kBlendModeNames[static_cast<size_t>(st.mix_blend_mode)]);
+    if (prop == "scrollbar-color") return st.scrollbar_colors ? css_color_text(st.scrollbar_colors->thumb) + " " + css_color_text(st.scrollbar_colors->track) : "auto";
+    if (prop == "scrollbar-gutter") {
+        static constexpr const char* kNames[] = {"auto", "stable", "stable both-edges"};
+        return kNames[static_cast<size_t>(st.scrollbar_gutter)];
     }
     if (prop == "clear") {
         static constexpr const char* kNames[] = {"none", "left", "right", "both"};

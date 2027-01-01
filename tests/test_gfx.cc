@@ -344,6 +344,27 @@ void test_rounded_clip() {
     CHECK(p.is(50, 250, 0, 170, 0) && p.is(150, 380, 255, 255, 255));
 }
 
+// Boxes of 100 x 100 in a row, each in 120
+void test_background_blend_and_attachment() {
+    Page p(R"HTML(<style>body{margin:0}div{width:100px;height:100px;float:left;margin:10px}</style>
+        <div style="background:linear-gradient(90deg,#f00 50%,#00f 50%) #0f8;background-blend-mode:multiply"></div>
+        <div style="background:linear-gradient(#888,#888) 0 0/100% 50% no-repeat,linear-gradient(90deg,#f00 50%,#00f 50%) #ff0;background-blend-mode:difference,screen"></div>
+        <div style="background-blend-mode:multiply;background:linear-gradient(#f80,#f80) #08f"></div>
+        <div style="background:linear-gradient(#f80,#f80);background-blend-mode:multiply"></div>)HTML");
+    CHECK(p.is(30, 60, 0, 0, 0) && p.is(90, 60, 0, 0, 136));
+    CHECK(p.is(150, 30, 119, 119, 136) && p.is(210, 30, 119, 119, 119) && p.is(150, 90, 255, 255, 0) && p.is(210, 90, 255, 255, 255));
+    CHECK(p.is(300, 60, 0, 73, 0) && p.is(420, 60, 255, 136, 0));
+
+    Page l(R"HTML(<style>body{margin:0}div{width:110px;height:100px;float:left;margin:5px;overflow:auto;scrollbar-width:none;background:linear-gradient(#f00 50%,#00f 50%) local}u{display:block;height:300px}</style>
+        <div><u></u></div><div style="overflow:visible"><u></u></div><div style="background-attachment:scroll"><u></u></div>)HTML");
+    CHECK(l.is(60, 90, 255, 0, 0) && l.is(180, 90, 0, 0, 255) && l.is(300, 90, 0, 0, 255));
+
+    Page b(R"HTML(<style>body{margin:0}div{width:100px;height:100px;float:left;overflow:auto;scrollbar-color:#f00 #0f0}u{display:block;height:300px}</style>
+        <div><u></u></div><div style="scrollbar-color:auto"><u></u></div>)HTML");
+    CHECK(b.is(95, 20, 255, 0, 0) && b.is(95, 80, 0, 255, 0));
+    CHECK(!b.is(195, 20, 255, 0, 0) && !b.is(195, 80, 0, 255, 0));
+}
+
 // Boxes of 100 x 80 in a row, each in 120 x 100
 void test_clip_path_shapes() {
     Page p(R"HTML(<style>div{width:100px;height:80px;background:#0a0;float:left;margin:10px}</style>
@@ -3219,6 +3240,7 @@ void run_gfx_tests() {
     test_transforms();
     test_rounded_clip();
     test_clip_path_shapes();
+    test_background_blend_and_attachment();
     test_per_corner_border_radius_css();
     test_per_corner_border_radius_pixels();
     test_elliptical_radius_pixels();

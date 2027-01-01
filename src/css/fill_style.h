@@ -7,6 +7,7 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -16,6 +17,14 @@ enum class FillRepeat : uint8_t { Repeat, NoRepeat, Space, Round };
 enum class FillBox : uint8_t { Border, Padding, Content, None, Text };
 enum class MaskComposite : uint8_t { Add, Subtract, Intersect, Exclude };
 enum class MaskMode : uint8_t { MatchSource, Alpha, Luminance };
+enum class FillAttachment : uint8_t { Scroll, Fixed, Local };
+enum class BlendMode : uint8_t {
+    Normal, Multiply, Screen, Overlay, Darken, Lighten,
+    ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion,
+    Hue, Saturation, Color, Luminosity, PlusLighter
+};
+inline constexpr std::string_view kBlendModeNames[] = {"normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light",
+                                                       "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"};
 
 struct FillImage {
     std::string url;
@@ -42,6 +51,8 @@ struct FillStyle {
     std::vector<FillBox> origins, clips;
     std::vector<MaskComposite> composites;
     std::vector<MaskMode> modes;
+    std::vector<BlendMode> blends;
+    std::vector<FillAttachment> attachments;
 
     bool any() const {
         for (const FillImage& i : images) if (!i.none()) return true;

@@ -1997,6 +1997,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::BackgroundRepeat:
     case PropId::BackgroundOrigin:
     case PropId::BackgroundClip:
+    case PropId::BackgroundAttachment:
+    case PropId::BackgroundBlendMode:
     case PropId::BackgroundPosition:
     case PropId::BackgroundPositionX:
     case PropId::BackgroundPositionY: {
@@ -2150,6 +2152,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ColumnSpan: reset(&S::column_span_all); break;
     case PropId::BreakInside: reset(&S::break_inside_avoid); break;
     case PropId::ScrollbarWidth: reset(&S::scrollbar_width); break;
+    case PropId::ScrollbarColor: inherit(&S::scrollbar_colors); break;
+    case PropId::ScrollbarGutter: reset(&S::scrollbar_gutter); break;
     case PropId::ScrollBehavior: {
         ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
         s.smooth = reset_src.scroll && reset_src.scroll->smooth;
@@ -2604,6 +2608,7 @@ constexpr std::pair<std::string_view, MaskComposite> kMaskComposites[] = {
     {"add", MaskComposite::Add}, {"subtract", MaskComposite::Subtract}, {"intersect", MaskComposite::Intersect},
     {"exclude", MaskComposite::Exclude}, {"source-over", MaskComposite::Add}, {"source-out", MaskComposite::Subtract},
     {"source-in", MaskComposite::Intersect}, {"xor", MaskComposite::Exclude}};
+constexpr std::pair<std::string_view, FillAttachment> kFillAttachments[] = {{"scroll", FillAttachment::Scroll}, {"fixed", FillAttachment::Fixed}, {"local", FillAttachment::Local}};
 constexpr std::pair<std::string_view, MaskMode> kMaskModes[] = {{"alpha", MaskMode::Alpha}, {"luminance", MaskMode::Luminance}, {"match-source", MaskMode::MatchSource}};
 
 struct LayerColor {
@@ -2622,6 +2627,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
     std::vector<FillBox> boxes;
     MaskComposite composite = MaskComposite::Add;
     MaskMode mode = MaskMode::MatchSource;
+    FillAttachment attachment = FillAttachment::Scroll;
     std::vector<std::string_view> repeats, position, sizes;
     for (size_t h = 0; h < halves.size(); ++h) {
         bool in_size = h == 1; // the size comes first behind the slash
@@ -2638,7 +2644,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
             Color c;
             if (parse_keyword(t, kFillBoxes, fb)) boxes.push_back(fb);
             else if (color && ascii_ieq(t, "text")) boxes.push_back(FillBox::Text);
-            else if (color && (ascii_ieq(t, "scroll") || ascii_ieq(t, "fixed") || ascii_ieq(t, "local"))) continue;
+            else if (color && parse_keyword(t, kFillAttachments, attachment)) continue;
             else if (color && !color->set && parse_color_or_current(t, cx.color, c)) *color = {c, true};
             else if (!color && ascii_ieq(t, "no-clip")) boxes.push_back(FillBox::None);
             else if (!color && (parse_keyword(t, kMaskComposites, composite) || parse_keyword(t, kMaskModes, mode))) continue;
@@ -2658,6 +2664,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
     out.pos_x.push_back(x);
     out.pos_y.push_back(y);
     const bool no_origin = boxes.empty() || boxes[0] == FillBox::None || boxes[0] == FillBox::Text;
+    out.attachments.push_back(attachment);
     out.origins.push_back(!no_origin ? boxes[0] : color ? FillBox::Padding : FillBox::Border);
     out.clips.push_back(boxes.empty() ? FillBox::Border : boxes.back());
     out.composites.push_back(composite);
@@ -2723,6 +2730,11 @@ bool parse_background_property(FillStyle& b, std::string_view name, std::string_
         else if (name == "clip") {
             FillBox& c = n.clips.emplace_back(FillBox::Text);
             ok = toks.size() == 1 && (ascii_ieq(toks[0], "text") || parse_keyword(toks[0], kFillBoxes, c));
+        } else if (name == "attachment") ok = toks.size() == 1 && parse_keyword(toks[0], kFillAttachments, n.attachments.emplace_back());
+        else if (name == "blend-mode") {
+            const auto* mode = std::find_if(std::begin(kBlendModeNames), std::end(kBlendModeNames), [&](std::string_view m) { return ascii_ieq(m, toks[0]); });
+            ok = toks.size() == 1 && mode < std::begin(kBlendModeNames) + static_cast<size_t>(BlendMode::PlusLighter);
+            if (ok) n.blends.push_back(static_cast<BlendMode>(mode - std::begin(kBlendModeNames)));
         }
         if (!ok) return false;
     }
@@ -2731,6 +2743,8 @@ bool parse_background_property(FillStyle& b, std::string_view name, std::string_
     else if (name == "repeat") b.repeats = std::move(n.repeats);
     else if (name == "origin") b.origins = std::move(n.origins);
     else if (name == "clip") b.clips = std::move(n.clips);
+    else if (name == "attachment") b.attachments = std::move(n.attachments);
+    else if (name == "blend-mode") b.blends = std::move(n.blends);
     else {
         if (name != "position-y") b.pos_x = std::move(n.pos_x);
         if (name != "position-x") b.pos_y = std::move(n.pos_y);
@@ -2746,6 +2760,8 @@ std::string_view background_part(PropId pid) {
     case PropId::BackgroundRepeat: return "repeat";
     case PropId::BackgroundOrigin: return "origin";
     case PropId::BackgroundClip: return "clip";
+    case PropId::BackgroundAttachment: return "attachment";
+    case PropId::BackgroundBlendMode: return "blend-mode";
     case PropId::BackgroundPositionX: return "position-x";
     case PropId::BackgroundPositionY: return "position-y";
     default: return "position";
@@ -2764,6 +2780,8 @@ void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view n
     if (all || name == "mask-clip") to.clips = from.clips;
     if (all || name == "mask-composite") to.composites = from.composites;
     if (all || name == "mask-mode") to.modes = from.modes;
+    if (name == "mask-attachment") to.attachments = from.attachments;
+    if (name == "mask-blend-mode") to.blends = from.blends;
 }
 
 // Applies the properties of CSS Masking 1 with their -webkit- names.
@@ -3762,23 +3780,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::MixBlendMode: {
-        if (ascii_ieq(val, "normal")) st.mix_blend_mode = BlendMode::Normal;
-        else if (ascii_ieq(val, "multiply")) st.mix_blend_mode = BlendMode::Multiply;
-        else if (ascii_ieq(val, "screen")) st.mix_blend_mode = BlendMode::Screen;
-        else if (ascii_ieq(val, "overlay")) st.mix_blend_mode = BlendMode::Overlay;
-        else if (ascii_ieq(val, "darken")) st.mix_blend_mode = BlendMode::Darken;
-        else if (ascii_ieq(val, "lighten")) st.mix_blend_mode = BlendMode::Lighten;
-        else if (ascii_ieq(val, "color-dodge")) st.mix_blend_mode = BlendMode::ColorDodge;
-        else if (ascii_ieq(val, "color-burn")) st.mix_blend_mode = BlendMode::ColorBurn;
-        else if (ascii_ieq(val, "hard-light")) st.mix_blend_mode = BlendMode::HardLight;
-        else if (ascii_ieq(val, "soft-light")) st.mix_blend_mode = BlendMode::SoftLight;
-        else if (ascii_ieq(val, "difference")) st.mix_blend_mode = BlendMode::Difference;
-        else if (ascii_ieq(val, "exclusion")) st.mix_blend_mode = BlendMode::Exclusion;
-        else if (ascii_ieq(val, "hue")) st.mix_blend_mode = BlendMode::Hue;
-        else if (ascii_ieq(val, "saturation")) st.mix_blend_mode = BlendMode::Saturation;
-        else if (ascii_ieq(val, "color")) st.mix_blend_mode = BlendMode::Color;
-        else if (ascii_ieq(val, "luminosity")) st.mix_blend_mode = BlendMode::Luminosity;
-        else if (ascii_ieq(val, "plus-lighter")) st.mix_blend_mode = BlendMode::PlusLighter;
+        const auto* name = std::find_if(std::begin(kBlendModeNames), std::end(kBlendModeNames), [&](std::string_view n) { return ascii_ieq(n, val); });
+        if (name != std::end(kBlendModeNames)) st.mix_blend_mode = static_cast<BlendMode>(name - std::begin(kBlendModeNames));
         break;
     }
     case PropId::Isolation: {
@@ -4220,6 +4223,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::BackgroundRepeat:
     case PropId::BackgroundOrigin:
     case PropId::BackgroundClip:
+    case PropId::BackgroundAttachment:
+    case PropId::BackgroundBlendMode:
     case PropId::BackgroundPosition:
     case PropId::BackgroundPositionX:
     case PropId::BackgroundPositionY: {
@@ -4274,13 +4279,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Background: {
+        FillStyle b;
+        if (st.bg.p) b.blends = st.bg.p->blends; // is no part of the shorthand
         Color c;
         if (parse_color_or_current(val, st.color, c)) {
             st.background = c;
-            st.bg = {};
+            st.bg.p = b.blends.empty() ? nullptr : std::make_shared<const FillStyle>(std::move(b));
             break;
         }
-        FillStyle b;
         LayerColor color;
         bool ok = true;
         for (std::string_view layer : split_top_level(val, ',')) {
@@ -4291,7 +4297,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.background = color.value;
         st.bg = {};
         const bool clips = std::any_of(b.clips.begin(), b.clips.end(), [](FillBox f) { return f != FillBox::Border; });
-        if (b.any() || clips) st.bg.p = std::make_shared<const FillStyle>(std::move(b));
+        const bool attached = std::any_of(b.attachments.begin(), b.attachments.end(), [](FillAttachment f) { return f != FillAttachment::Scroll; });
+        if (b.any() || clips || attached || !b.blends.empty()) st.bg.p = std::make_shared<const FillStyle>(std::move(b));
         break;
     }
     case PropId::BackgroundColor: {
@@ -4817,6 +4824,21 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "all")) st.column_span_all = true;
         else if (ascii_ieq(val, "none")) st.column_span_all = false;
         break;
+    case PropId::ScrollbarGutter: {
+        using Gutter = ComputedStyle::ScrollbarGutter;
+        const auto words = split_css_tokens(val);
+        if (words.size() == 1 && !ascii_ieq(val, "auto") && !ascii_ieq(val, "stable")) break;
+        st.scrollbar_gutter = words.size() > 1 ? Gutter::BothEdges : ascii_ieq(val, "auto") ? Gutter::Auto : Gutter::Stable;
+        break;
+    }
+    case PropId::ScrollbarColor: {
+        const SmallTokens<8> toks = split_css_tokens(val);
+        ScrollbarColors c;
+        if (toks.size() == 1 && ascii_ieq(toks[0], "auto")) st.scrollbar_colors = nullptr;
+        else if (toks.size() == 2 && parse_color_or_current(toks[0], st.color, c.thumb) && parse_color_or_current(toks[1], st.color, c.track))
+            st.scrollbar_colors = std::make_shared<const ScrollbarColors>(c);
+        break;
+    }
     case PropId::ScrollbarWidth:
         st.scrollbar_width = ascii_ieq(val, "none") ? ScrollbarWidth::None : ascii_ieq(val, "thin") ? ScrollbarWidth::Thin : ScrollbarWidth::Auto;
         break;
@@ -6594,7 +6616,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (st.display == Display::ListItem) st.marker_style = build_pseudo(PseudoElement::Marker);
             if (node->top_layer) st.backdrop_style = build_pseudo(PseudoElement::Backdrop);
             if (node->tag == "input" && ascii_ieq(node->attr("type"), "file")) st.file_button_style = build_pseudo(PseudoElement::FileButton);
-            if (const auto bar = build_pseudo(PseudoElement::Scrollbar)) {
+            if (const auto bar = st.scrollbar_colors || st.scrollbar_width != ScrollbarWidth::Auto ? nullptr : build_pseudo(PseudoElement::Scrollbar)) { // the standard has precedence
                 const auto none = [](const Length& l) { return !l.is_auto() && l.value == 0.0f; };
                 st.scrollbar_hidden = bar->display == Display::None || none(bar->width) || none(bar->height);
             }
@@ -6852,6 +6874,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.quotes = from.quotes;
     st.hyphens = from.hyphens;
     st.hyphen = from.hyphen;
+    st.scrollbar_colors = from.scrollbar_colors;
 }
 
 std::string color_scheme_text(std::string_view val) {
@@ -7663,6 +7686,8 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.background = from.background;
     to.bg = from.bg;
     to.mask = from.mask;
+    to.scrollbar_colors = from.scrollbar_colors;
+    to.scrollbar_gutter = from.scrollbar_gutter;
     to.border_image = from.border_image;
     for (const BorderSide& side : kBorderSides) {
         to.*side.color = from.*side.color;
@@ -7748,6 +7773,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     by_value(t.list_image, b.list_image);
     by_value(t.quotes, b.quotes);
     by_value(t.hyphen, b.hyphen);
+    by_value(t.scrollbar_colors, b.scrollbar_colors);
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {
         return x == y || (x && y && compare_styles(*x, *y) == StyleChange::None);
     };

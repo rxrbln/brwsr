@@ -1126,7 +1126,7 @@ FieldSet fields_of(PropId pid, std::string_view name) {
     case P::Background: return bits(kBackgroundColor, kBackgroundImage);
     case P::BackgroundColor: return bits(kBackgroundColor);
     case P::BackgroundImage: case P::BackgroundSize: case P::BackgroundPosition: case P::BackgroundPositionX: case P::BackgroundPositionY:
-    case P::BackgroundRepeat: case P::BackgroundOrigin: case P::BackgroundClip: return bits(kBackgroundImage);
+    case P::BackgroundRepeat: case P::BackgroundOrigin: case P::BackgroundClip: case P::BackgroundAttachment: case P::BackgroundBlendMode: return bits(kBackgroundImage);
     case P::Color: return bits(kColor);
     case P::Transform: return bits(kTransform);
     case P::Translate: return bits(kTranslate);

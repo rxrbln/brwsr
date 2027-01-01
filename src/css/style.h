@@ -258,12 +258,6 @@ constexpr float kNormalLineHeight = -1.0f; // `normal`: the font decides
 
 enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super, TextTop, TextBottom, Length };
 enum class BorderStyle : uint8_t { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset, Auto }; // Auto for outlines
-enum class BlendMode : uint8_t {
-    Normal, Multiply, Screen, Overlay, Darken, Lighten,
-    ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion,
-    Hue, Saturation, Color, Luminosity, PlusLighter
-};
-
 struct GridAreaRect {
     int row_start = 1; // 1-based
     int row_span = 1;
@@ -398,6 +392,11 @@ struct Edges {
 enum class ContainerType : uint8_t { Normal, InlineSize, Size };
 
 enum class ScrollbarWidth : uint8_t { Auto, Thin, None };
+
+struct ScrollbarColors {
+    Color thumb, track;
+    bool operator==(const ScrollbarColors&) const = default;
+};
 
 enum class Hyphens : uint8_t { Manual, None, Auto }; // without dictionaries, auto is like manual
 
@@ -879,6 +878,8 @@ struct ComputedStyle {
     std::shared_ptr<ComputedStyle> file_button_style; // of an <input type=file>
 
     ScrollbarWidth scrollbar_width = ScrollbarWidth::Auto;
+    std::shared_ptr<const ScrollbarColors> scrollbar_colors; // null: auto
+    enum class ScrollbarGutter : uint8_t { Auto, Stable, BothEdges } scrollbar_gutter = ScrollbarGutter::Auto; // the bars take no room
     bool scrollbar_hidden = false; // by ::-webkit-scrollbar
 
     bool operator==(const ComputedStyle&) const = default;

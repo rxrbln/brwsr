@@ -380,8 +380,8 @@ void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float
 
     constexpr float kBar = 6.0f;
     constexpr float kPad = 2.0f;
-    const Color track_col = Color::rgba(15, 23, 42, 24);
-    const Color thumb_col = Color::rgba(71, 85, 105, 136);
+    const Color track_col = st.scrollbar_colors ? st.scrollbar_colors->track : Color::rgba(15, 23, 42, 24);
+    const Color thumb_col = st.scrollbar_colors ? st.scrollbar_colors->thumb : Color::rgba(71, 85, 105, 136);
 
     if (show_v) {
         const float track_h = std::max(8.0f, client_h - kPad * 2.0f - (show_h ? (kBar + kPad) : 0.0f));
@@ -450,10 +450,14 @@ struct FillArea {
     float font_size = 16.0f;
     CornerRadii radii; // of the border box
     const LayoutBox* sliced = nullptr; // a part of a box
+    Rect scrolled; // all that scrolls in it, for background-attachment: local
 
     explicit FillArea(const LayoutBox& box)
         : border(box.border_box), padding(fill_box_rect(box, FillBox::Padding)), content(box.content_box), font_size(box.style.font_size),
-          radii(box.style.resolve_border_radii(border.w, border.h)), sliced(box.slice ? &box : nullptr) {}
+          radii(box.style.resolve_border_radii(border.w, border.h)), sliced(box.slice ? &box : nullptr) {
+        const Rect range = box.scroll_range();
+        if (range.w > 0.0f || range.h > 0.0f) scrolled = {padding.x + range.x - box.scroll_left, padding.y + range.y - box.scroll_top, padding.w + range.w, padding.h + range.h};
+    }
     FillArea(const Rect& r, const CornerRadii& corners) : border(r), padding(r), content(r), radii(corners) {}
 
     const Rect& rect(FillBox which) const { return which == FillBox::Padding ? padding : which == FillBox::Content ? content : border; }
@@ -481,8 +485,10 @@ struct FillArea {
 void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const FillStyle& fs, size_t i, const std::shared_ptr<Image>& loaded,
                       float op, FillBox default_origin, const Rect* clip_all = nullptr) {
     const FillImage& fi = fs.images[i];
-    const Rect area = box.origin(FillStyle::at(fs.origins, i, default_origin));
-    const FillBox clip_to = FillStyle::at(fs.clips, i, FillBox::Border);
+    const bool local = FillStyle::at(fs.attachments, i, FillAttachment::Scroll) == FillAttachment::Local && !clip_all && !box.scrolled.empty();
+    const Rect area = local ? box.scrolled : box.origin(FillStyle::at(fs.origins, i, default_origin));
+    const FillBox clip_set = FillStyle::at(fs.clips, i, FillBox::Border);
+    const FillBox clip_to = local && clip_set == FillBox::Border ? FillBox::Padding : clip_set;
     const Rect clip = clip_all ? *clip_all : box.rect(clip_to);
     const bool gradient = !fi.gradient.stops.empty();
     if (clip.empty() || (!gradient && (!loaded || !loaded->has_content()))) return;
@@ -633,11 +639,27 @@ void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
 // The box whose background is that of the canvas (CSS Backgrounds 3 §2.11), while a list is built
 thread_local const LayoutBox* canvas_background = nullptr;
 
+void open_layer(std::vector<DrawCmd>& out, BlendMode blend, float opacity = 1.0f) {
+    auto lp = std::make_shared<LayerParams>();
+    lp->blend = blend;
+    lp->opacity = opacity;
+    out.push_back(DisplayList::push_layer_cmd(std::move(lp)));
+}
+
+// Blend modes see what is below them in the same background only (Compositing 1, 6)
+bool blends_layers(const FillStyleRef& bg) {
+    return bg && std::any_of(bg->blends.begin(), bg->blends.end(), [](BlendMode m) { return m != BlendMode::Normal; });
+}
+
 void paint_fill_layers(std::vector<DrawCmd>& out, const FillArea& area, const FillStyleRef& bg, const std::vector<std::shared_ptr<Image>>& images,
                        float op, const Rect* clip_all = nullptr) {
     if (!bg || area.border.empty()) return;
-    for (size_t i = bg->images.size(); i-- > 0;)
+    for (size_t i = bg->images.size(); i-- > 0;) {
+        const BlendMode blend = FillStyle::at(bg->blends, i, BlendMode::Normal);
+        if (blend != BlendMode::Normal) open_layer(out, blend);
         paint_fill_layer(out, area, *bg, i, i < images.size() ? images[i] : nullptr, op, FillBox::Padding, clip_all);
+        if (blend != BlendMode::Normal) DisplayList::pop_layer_into(out);
+    }
 }
 
 DrawCmd text_cmd(const InlineRun& run) {
@@ -954,9 +976,13 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                 // The color goes as far as the image below all others
                 const FillBox clip = st.bg.p && !st.bg->clips.empty() ? FillStyle::at(st.bg->clips, std::max<size_t>(st.bg->images.size(), 1) - 1, FillBox::Border)
                                                                        : FillBox::Border;
+                const bool group = blends_layers(st.bg);
+                if (group) open_layer(out, BlendMode::Normal, op);
+                const float own = group ? 1.0f : op;
                 if (!st.background.transparent() && !area.rect(clip).empty())
-                    DisplayList::fill_rect_into(out, area.rect(clip), st.background, area.corners(clip), op);
-                paint_fill_layers(out, area, st.bg, box.bg_images, op);
+                    DisplayList::fill_rect_into(out, area.rect(clip), st.background, area.corners(clip), own);
+                paint_fill_layers(out, area, st.bg, box.bg_images, own);
+                if (group) DisplayList::pop_layer_into(out);
             };
             if (st.bg.clips_to_text()) paint_clipped(out, fill, [&] { paint_text_shape(box, out); });
             else fill();
@@ -1615,7 +1641,13 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
         const Rect all{0.0f, 0.0f, std::max(root->border_box.x + root->border_box.w, root->scroll_w), out.content_height + kBelow};
         FillArea area(*root);
         area.font_size = canvas_background->style.font_size;
+        const bool group = blends_layers(canvas_background->style.bg);
+        if (group) {
+            open_layer(out.cmds, BlendMode::Normal);
+            DisplayList::fill_rect_into(out.cmds, all, out.clear_color, {}, 1.0f);
+        }
         paint_fill_layers(out.cmds, area, canvas_background->style.bg, canvas_background->bg_images, 1.0f, &all);
+        if (group) DisplayList::pop_layer_into(out.cmds);
     }
 
     PaintScratch scratch;
