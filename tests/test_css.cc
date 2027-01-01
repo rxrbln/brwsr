@@ -3420,6 +3420,63 @@ void test_placeholder_and_scrollbars() {
     CHECK(b.js_engine().eval("[...document.querySelectorAll('div')].map(d => getComputedStyle(d).scrollbarWidth).join() + CSS.supports('scrollbar-width: wide') + CSS.supports('selector(::-webkit-scrollbar)')", &r, &e) && r == "none,auto,auto,thin,autofalsetrue");
 }
 
+// CSS Text 4 6.2: the lines of the reference engine
+void test_balanced_lines() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;width:600px;font:16px monospace}p{text-wrap:balance}</style><p>over while every a sleeping a over a animal while the other in over jumps dog</p>
+        <p>while other sleeping dog forest dog while every over quietly the forest sleeping dog every dog the while continues other other dog other in other over the other every continues jumps continues over a</p>
+        <p>brown quietly a lazy other the other animal dog in fox sleeping other quick sleeping while fox while sleeping continues every quietly while other jumps in in quietly sleeping other the jumps over animal quietly forest a jumps brown other</p>
+        <p>the animal fox every quietly sleeping jumps every quietly animal in in lazy forest while forest animal animal over dog while forest dog in the every while forest while jumps forest the fox the lazy while quick jumps animal the forest sleeping sleeping</p>
+        <p>the the fox a jumps over brown other animal forest jumps sleeping dog fox dog over while lazy quick forest quick other other every quick the the forest jumps fox every while the lazy over quick a the quietly lazy brown animal other while over the other while brown the over lazy over a quick in dog the</p>
+        <p>fox the a over fox brown every jumps other fox quietly the every over sleeping quietly fox other fox brown a a every other over the brown lazy animal sleeping the animal the fox other jumps the forest animal every brown forest while the fox forest other a every animal jumps while forest brown quietly fox while in every brown continues in quick lazy in lazy dog brown jumps dog fox sleeping forest in over sleeping</p>)_", Url::parse("https://balance.test/"));
+    b.update();
+    std::string r;
+    const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+        float y = -1e9f;
+        size_t n = 0;
+        std::string ends;
+        for (const auto& run : box.inline_runs) {
+            if (run.rect.y > y + 5.0f) { ++n; y = run.rect.y; ends += "/"; }
+            else ends.erase(ends.rfind('/') + 1);
+            ends += std::to_string(std::lround(run.rect.x + run.rect.w));
+        }
+        if (n) r += (r.empty() ? "" : " ") + std::to_string(n) + ":" + ends.substr(1);
+        for (const auto& ch : box.children) walk(*ch);
+    };
+    walk(*b.layout_root());
+    const char* const want = "2:347/385 4:453/482/491/462 5:453/443/482/424/443 5:472/501/491/462/453 6:482/462/491/453/501/472 7:559/549/578/597/578/578/501";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", r.c_str(), want);
+}
+
+// CSS 2.1 10.8.1: fonts that stand in for missing characters make a line of normal height larger
+void test_extent_of_other_fonts() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><meta charset=utf-8><style>body{margin:0;font-family:serif}</style><p>abc</p><p>abc 天地</p><p style="line-height:20px">天地</p><p>abc<br>天地<br>abc</p>)_", Url::parse("https://extent.test/"));
+    b.update();
+    std::vector<float> h;
+    const ComputedStyle* st = nullptr;
+    const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+        if (!box.inline_runs.empty()) {
+            h.push_back(box.border_box.h);
+            if (!st) st = &box.style;
+        }
+        for (const auto& ch : box.children) walk(*ch);
+    };
+    walk(*b.layout_root());
+    CHECK(h.size() == 4 && st);
+    if (h.size() != 4 || !st) return;
+    FontEngine fonts;
+    const FontMetrics m = fonts.metrics(st->font_family, st->font_size, st->font_weight, st->font_italic, st->font_families.get());
+    TextExtent e = fonts.extent("天地", st->font_family, st->font_size, st->font_weight, st->font_italic, st->font_families.get());
+    e.add({m.ascent, m.descent});
+    CHECK(h[0] == m.line_height);
+    CHECK(h[1] == std::max(h[0], e.above + e.below));
+    CHECK(h[2] == 20.0f);
+    CHECK(h[3] == h[0] * 2.0f + h[1]);
+    CHECK(fonts.extent("abc", st->font_family, st->font_size, st->font_weight, st->font_italic, nullptr).above == 0.0f);
+}
+
 // CSS Pseudo 4 2.2: numbers of the reference engine
 void test_first_letter() {
     Browser b(1280, 744, true);
@@ -3951,6 +4008,8 @@ void run_css_tests() {
     test_hidden_computed_styles();
     test_placeholder_and_scrollbars();
     test_first_letter();
+    test_balanced_lines();
+    test_extent_of_other_fonts();
     test_generated_layout();
     test_relative_places();
     test_column_stretch();

@@ -498,13 +498,60 @@ struct SubgridTracks {
     float row_gap = 0.0f;
 };
 
+constexpr size_t kMaxBalancedLines = 6; // more are not balanced, as in other browsers
+// Float sums of padding and text may exceed a width measured from the same content
+constexpr float kFitTolerance = 1.0f / 64.0f;
+
+struct BreakUnit {
+    size_t at;    // its first token
+    float w, fit; // without the spaces at the end
+};
+
+// CSS Text 4 6.2 text-wrap: balance: no more lines than needed, with the least sum of the squares of their free space.
+// Returns where the lines after the first one begin; nothing for long or unbreakable text.
+std::vector<size_t> balance_lines(const std::vector<BreakUnit>& units, float first_room, float room) {
+    const size_t n = units.size();
+    const auto room_of = [&](size_t from) { return (from ? room : first_room) + kFitTolerance; };
+    size_t need = 1;
+    float x = 0.0f;
+    for (size_t i = 0, from = 0; i < n; ++i) {
+        if (units[i].fit > room_of(1) || units[i].fit > room_of(0)) return {};
+        if (x > 0.0f && x + units[i].fit > room_of(from)) {
+            if (++need > kMaxBalancedLines) return {};
+            x = 0.0f;
+            from = i;
+        }
+        if (x > 0.0f || units[i].fit > 0.0f) x += units[i].w;
+    }
+    if (need < 2) return {};
+    // The best way to end line k before unit i, and the begin of that line
+    struct Way { double cost = std::numeric_limits<double>::infinity(); size_t from = 0; };
+    std::vector<Way> ways((need + 1) * (n + 1));
+    const auto way = [&](size_t k, size_t i) -> Way& { return ways[k * (n + 1) + i]; };
+    way(0, 0).cost = 0.0;
+    for (size_t end = 1; end <= n; ++end) {
+        float w = units[end - 1].fit;
+        for (size_t from = end; from-- > 0;) {
+            if (from + 1 < end) w += units[from].w;
+            if (w > room_of(from)) break;
+            const double left = room_of(from) - w;
+            for (size_t k = 1; k <= need; ++k) {
+                const double cost = way(k - 1, from).cost + left * left;
+                if (cost < way(k, end).cost) way(k, end) = {cost, from};
+            }
+        }
+    }
+    if (way(need, n).cost == std::numeric_limits<double>::infinity()) return {};
+    std::vector<size_t> out;
+    for (size_t k = need, i = n; k > 1; --k) out.push_back(units[i = way(k, i).from].at);
+    std::reverse(out.begin(), out.end());
+    return out;
+}
+
 // Keeps the locals of rare branches out of the frame of recursive functions.
 #define NOINLINE_LAMBDA __attribute__((noinline))
 
 constexpr float kCheckSize = 13.0f; // of check boxes and radio buttons
-constexpr size_t kMaxBalancedLines = 6; // more are not balanced, as in other browsers
-// Float sums of padding and text may exceed a width measured from the same content
-constexpr float kFitTolerance = 1.0f / 64.0f;
 
 struct LayoutCtx {
     const StyleMap&   styles;
@@ -1283,6 +1330,14 @@ struct LayoutCtx {
         below = lh - above;
     }
 
+    // CSS 2.1 10.8.1: with a normal line height, also the fonts that stand in for missing characters make room
+    void add_text_extent(std::string_view text, const ComputedStyle& st, float& above, float& below) const {
+        if (st.line_height_px >= 0.0f || st.line_height >= 0.0f || st.font_size <= 0.0f || is_ascii(text)) return;
+        const TextExtent e = fonts.extent(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+        above = std::max(above, e.above);
+        below = std::max(below, e.below);
+    }
+
     // First or last baseline of the lines in a box
     bool find_baseline(const LayoutBox& b, bool last, float& y) const {
         bool found = false;
@@ -1330,14 +1385,6 @@ struct LayoutCtx {
     // Appends text with its white space collapsed; CSS Text 3 4.1.1: also with that of the pieces before
     static std::string inline_text(std::string_view text, const ComputedStyle& st, const std::vector<InlinePiece>& out) {
         std::string txt = !collapses_spaces(st) ? std::string(text)
-    // CSS 2.1 10.8.1: with a normal line height, also the fonts that stand in for missing characters make room
-    void add_text_extent(std::string_view text, const ComputedStyle& st, float& above, float& below) const {
-        if (st.line_height_px >= 0.0f || st.line_height >= 0.0f || st.font_size <= 0.0f || is_ascii(text)) return;
-        const TextExtent e = fonts.extent(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
-        above = std::max(above, e.above);
-        below = std::max(below, e.below);
-    }
-
                         : st.white_space == WhiteSpace::PreLine ? collapse_spaces_keep_newlines(text) : collapse_whitespace(text);
         if (collapses_spaces(st) && !txt.empty() && txt.front() == ' ') {
             for (size_t i = out.size(); i-- > 0;) {
@@ -1798,6 +1845,7 @@ struct LayoutCtx {
                 LineItem& prev = lines.back().items.back();
                 if (prev.is_text() && prev.piece->style == p.style && prev.piece->shift == p.shift && prev.piece->valign == p.valign && prev.piece->opacity == p.opacity) {
                     prev.run.text.append(word);
+                    add_text_extent(word, st, prev.above, prev.below);
                     prev.w += w;
                     cur_x += w;
                     return;
@@ -1806,6 +1854,7 @@ struct LayoutCtx {
             LineItem& it = place(p, w);
             it.space_w = space_w;
             text_extent(st, it.above, it.below);
+            add_text_extent(word, st, it.above, it.below);
             InlineRun& run = it.run;
             const FontMetrics m = metrics_of(st);
             run.node = p.node;
@@ -1845,7 +1894,6 @@ struct LayoutCtx {
         bool can_break = false; // before the next token
         // Words go on through inline elements, so the breaks are those of the whole text
         std::string all;
-                    add_text_extent(word, st, prev.above, prev.below);
         if (std::any_of(pieces.begin(), pieces.end(), [](const InlinePiece& p) { return p.kind == Kind::Text && !is_ascii(p.text); }))
             for (const InlinePiece& p : pieces) all += p.kind == Kind::Text ? std::string_view(p.text) : p.kind == Kind::Box ? "\xEF\xBF\xBC" : p.kind == Kind::Br ? "\n" : "";
         const TextBreaks breaks(all);
@@ -1854,7 +1902,6 @@ struct LayoutCtx {
             if (p.kind == Kind::Text) {
                 const ComputedStyle& st = *p.style;
                 const float space_w = space_width(st);
-            add_text_extent(word, st, it.above, it.below);
                 for (size_t i = 0; i < p.text.size();) {
                     bool after = false;
                     const size_t end = next_token(p.text, i, st, after, breaks, base);
@@ -1897,45 +1944,17 @@ struct LayoutCtx {
             return u;
         };
 
-        // CSS Text 4 6.2 text-wrap: balance: the narrowest lines that are not more of them
-        float narrower = 0.0f;
+        std::vector<size_t> balanced; // the tokens that begin a line
         size_t text_end = toks.size();
         while (text_end > 0 && (toks[text_end - 1].newline || toks[text_end - 1].space || toks[text_end - 1].piece->kind == Kind::Close)) --text_end;
         if (ps.text_balance && visible && !end_of && !use_floats && ps.line_clamp <= 0 && std::none_of(toks.begin(), toks.begin() + static_cast<std::ptrdiff_t>(text_end), [](const Tok& t) { return t.newline; })) {
-            std::vector<std::pair<float, float>> units; // width, width without the spaces at the end
-            float widest = 0.0f;
+            std::vector<BreakUnit> units;
             for (size_t at = 0; at < text_end;) {
                 const Unit u = unit_at(at);
-                units.emplace_back(u.w, u.fit_w);
-                widest = std::max(widest, u.fit_w);
+                units.push_back({at, u.w, u.fit_w});
                 at = u.end;
             }
-            const float full = lines[0].avail, less = avail_w - full;
-            const auto count = [&](float width) {
-                size_t n = 1;
-                float x = less; // text-indent
-                bool any = false;
-                for (const auto& [w, fit] : units) {
-                    if (any && x + fit > width + kFitTolerance) {
-                        ++n;
-                        x = 0.0f;
-                        any = false;
-                    }
-                    if (!any && fit == 0.0f) continue;
-                    x += w;
-                    any = true;
-                }
-                return n;
-            };
-            const size_t need = widest <= std::min(full, avail_w) ? count(avail_w) : 1;
-            if (need > 1 && need <= kMaxBalancedLines) {
-                float lo = widest, hi = avail_w;
-                while (hi - lo > 0.5f) {
-                    const float mid = (lo + hi) * 0.5f;
-                    (count(mid) <= need ? hi : lo) = mid;
-                }
-                narrower = avail_w - hi;
-            }
+            balanced = balance_lines(units, lines[0].avail, avail_w);
         }
 
         for (size_t ti = 0; visible && ti < toks.size();) {
@@ -1949,7 +1968,8 @@ struct LayoutCtx {
             const Tok& first = toks[ti];
             const bool collapsible = first.space && collapses_spaces(*first.piece->style);
             const bool breaks_all = first.piece->kind == Kind::Text && !first.space && first.piece->style->word_break == WordBreak::BreakAll;
-            if (content && !collapsible && !breaks_all && cur_x + unit.fit_w > lines.back().avail - narrower + kFitTolerance) wrap_line();
+            const bool begins = std::binary_search(balanced.begin(), balanced.end(), ti);
+            if (content && !collapsible && !breaks_all && (begins || cur_x + unit.fit_w > lines.back().avail + kFitTolerance)) wrap_line();
             // CSS 2.1 9.5: a line that is too short beside a float moves down
             while (use_floats && !content && !collapsible && unit.fit_w > lines.back().avail + kFitTolerance) {
                 const float next = floats->next_bottom(cur_y, true);
