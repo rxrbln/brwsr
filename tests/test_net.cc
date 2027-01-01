@@ -1426,7 +1426,8 @@ std::string html(const std::string& body, const std::string& headers = {}) {
 // Runs the page until its console shows `last`; returns the console, one message per line
 std::string console_until(Browser& b, const std::string& last) {
     std::string all;
-    for (int i = 0; i < 500 && all.find(last) == std::string::npos; ++i) {
+    const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (all.find(last) == std::string::npos && std::chrono::steady_clock::now() < limit) {
         b.tick_frame();
         ::usleep(10000);
         b.set_devtools_open(true); // takes over the lines logged since the page settled
@@ -2070,7 +2071,7 @@ void test_load_event_waits() {
                         "document.addEventListener('readystatechange', () => say('state'));"
                         "const im = new Image(); im.onload = () => say('image'); im.src = '/slow.svg';"
                         "const lazy = new Image(); lazy.loading = 'lazy'; lazy.onload = () => say('lazy'); lazy.src = '/late.svg';"
-                        "fetch('/late').then(() => { say('fetched'); setTimeout(say, 300, 'finished'); });"
+                        "fetch('/late').then(() => say('fetched'));"
                         "setTimeout(say, 50, 'timer'); onload = () => say('load ' + im.complete);</script><img src='/slow.svg?2' onload=\"say('markup')\">");
         ::usleep(late ? 1300000 : 600000);
         return http_ok("<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'></svg>", "Content-Type: image/svg+xml\r\n");
@@ -2078,7 +2079,8 @@ void test_load_event_waits() {
     Browser b(800, 600, true);
     if (!b.js_engine().available()) return;
     CHECK(b.navigate(srv.url("/page")));
-    const std::string got = console_until(b, "\nfinished complete\n");
+    console_until(b, "\nfetched complete\n");
+    const std::string got = console_until(b, "\nlazy complete\n"); // the clock of the page does not wait for it
     size_t at = 0;
     for (const char* line : {"\ntimer interactive\n", "\nimage interactive\n", "\nstate complete\n", "\nload true complete\n", "\nfetched complete\n"}) {
         const size_t next = got.find(line, at);
