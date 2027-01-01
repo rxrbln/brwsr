@@ -13361,9 +13361,7 @@ std::string Browser::inspector_summary() const {
         s = "<" + target->tag;
         if (target->has_attr("id")) s += "#" + std::string(target->id_attr());
         if (target->has_attr("class")) {
-            std::string cls(target->attr("class"));
-            if (cls.size() > 28) cls.resize(28);
-            s += "." + cls;
+            s += "." + std::string(cut_text(target->attr("class"), 28));
         }
         s += ">";
     } else {

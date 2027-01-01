@@ -25,6 +25,12 @@ inline utf8::Word word_at(std::string_view s, size_t pos) { return utf8::word_at
 // Ideographs and what is set like them (line breaking class ID)
 inline bool is_ideographic(uint32_t c) { return utf8::data::segment(c).line == utf8::data::Line::ID; }
 
+// The border to scripts, which count in units of UTF-16
+inline size_t utf16_length(std::string_view s) { return utf8::units(s.data(), s.size()); }
+inline size_t utf16_offset(std::string_view s, size_t byte) { return utf8::byte_to_unit(s.data(), s.size(), byte); }
+// Where the character begins that has this unit; the end of the text if there are fewer
+inline size_t byte_offset(std::string_view s, size_t unit) { return utf8::unit_to_byte(s.data(), s.size(), unit).byte; }
+
 // Empty if this is no name of a host
 inline std::string host_to_ascii(std::string_view host) {
     std::string out;

@@ -6,6 +6,7 @@
 #include "core/color.h"
 #include "core/memory_profile.h"
 #include "core/str.h"
+#include "core/text.h"
 #include "core/thread_pool.h"
 #include "core/url.h"
 #include "css/computed_names.h"
@@ -19979,7 +19980,7 @@ JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* 
     if (argc >= 4 && a[3] != JS_UNDEF && a[3] != JS_NULL) {
         uint8_t* p = nullptr;
         size_t n = 0;
-        if (!isTag(a[3], TAG_TYPED)) req.body = r->toString(a[3]);
+        if (!isTag(a[3], TAG_TYPED)) req.body = utf8::well_formed(r->toString(a[3]));
         else if (ta_valid_bytes(asPtr<JSTypedArray>(a[3]), p, n)) req.body.assign(reinterpret_cast<const char*>(p), n);
     }
     if (argc >= 5 && isTag(a[4], TAG_OBJ)) {
@@ -20493,8 +20494,8 @@ void init_dom_bindings(DomBridge* b) {
         std::string next = r->toString(a[1]);
         TextChange change;
         if (n->live_points) {
-            const size_t length = utf16_units(n->text), from = std::min(unit(2), length), count = std::min(unit(3), length - from);
-            change = {from, count, utf16_units(next) + count - length};
+            const size_t length = utf16_length(n->text), from = std::min(unit(2), length), count = std::min(unit(3), length - from);
+            change = {from, count, utf16_length(next) + count - length};
         }
         change_character_data(get_bridge(r), n, std::move(next), change);
         return JS_UNDEF;
@@ -20581,7 +20582,8 @@ void init_dom_bindings(DomBridge* b) {
         if (!n || !(n->tag == "textarea" || (n->tag == "input" && has_text_selection(input_type(*n))))) return JS_NULL;
         const std::string value = n->get_control_value();
         if (argc > 2) {
-            n->select_text(byte_of_unit(value, toNumber(a[1])), byte_of_unit(value, toNumber(a[2])));
+            const auto at = [&](JSVal unit) { return byte_offset(value, static_cast<size_t>(std::clamp(toNumber(unit), 0.0, static_cast<double>(value.size())))); };
+            n->select_text(at(a[1]), at(a[2]));
             if (n->focused && br->doc) mark_dom_mutated(br->doc, n, false, false);
             return JS_UNDEF;
         }
@@ -20590,8 +20592,8 @@ void init_dom_bindings(DomBridge* b) {
         JSVal arr_v = fromPtr(TAG_ARR, arr);
         GcFrame gf{r->gcTop, &arr_v, 1};
         r->gcTop = &gf;
-        r->arrAppend(arr, fromNum(static_cast<double>(utf16_units(std::string_view(value).substr(0, from)))));
-        r->arrAppend(arr, fromNum(static_cast<double>(utf16_units(std::string_view(value).substr(0, to)))));
+        r->arrAppend(arr, fromNum(static_cast<double>(utf16_offset(value, from))));
+        r->arrAppend(arr, fromNum(static_cast<double>(utf16_offset(value, to))));
         r->arrAppend(arr, n->caret < n->selection_anchor ? JS_TRUE : JS_FALSE);
         r->gcTop = gf.prev;
         return arr_v;
@@ -24138,7 +24140,7 @@ void init_dom_bindings(DomBridge* b) {
         std::string text = r->toString(a[1]);
         auto it = br->websockets.find(id);
         if (it == br->websockets.end() || !it->second) return JS_FALSE;
-        return it->second->send_text(text) ? JS_TRUE : JS_FALSE;
+        return it->second->send_text(utf8::well_formed(text)) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_ws_send"));
 
     set_hook(b, rt, "__brwsr_ws_close", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -27259,34 +27261,6 @@ bool JsEngine::dispatch_window_event(std::string_view event_type) {
     });
 }
 
-namespace {
-size_t utf8_byte_to_utf16_off(std::string_view s, size_t byte_off) {
-    const size_t limit = std::min(byte_off, s.size());
-    size_t u16 = 0;
-    size_t i = 0;
-    while (i < limit) {
-        unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c < 0x80u) {
-            ++u16;
-            ++i;
-        } else if ((c & 0xE0u) == 0xC0u) {
-            ++u16;
-            i += 2;
-        } else if ((c & 0xF0u) == 0xE0u) {
-            ++u16;
-            i += 3;
-        } else if ((c & 0xF8u) == 0xF0u) {
-            u16 += 2; // surrogate pair in UTF-16
-            i += 4;
-        } else {
-            ++u16;
-            ++i;
-        }
-    }
-    return u16;
-}
-} // namespace
-
 void JsEngine::set_selection(Node* anchor_node, size_t anchor_offset, Node* focus_node, size_t focus_offset,
                              bool fire_selectionchange) {
     if (!anchor_node || !focus_node) {
@@ -27307,8 +27281,8 @@ void JsEngine::set_selection(Node* anchor_node, size_t anchor_offset, Node* focu
         if (!isTag(roots[1], TAG_FUNC)) { rt.gcTop = gf.prev; return false; }
         roots[2] = wrap_node(&br, anchor_node);
         roots[3] = wrap_node(&br, focus_node);
-        size_t ao = anchor_node->is_text() ? utf8_byte_to_utf16_off(anchor_node->text, anchor_offset) : anchor_offset;
-        size_t fo = focus_node->is_text() ? utf8_byte_to_utf16_off(focus_node->text, focus_offset) : focus_offset;
+        size_t ao = anchor_node->is_text() ? utf16_offset(anchor_node->text, anchor_offset) : anchor_offset;
+        size_t fo = focus_node->is_text() ? utf16_offset(focus_node->text, focus_offset) : focus_offset;
         JSVal args[4] = {roots[2], fromNum(static_cast<double>(ao)), roots[3], fromNum(static_cast<double>(fo))};
         rt.call(roots[1], roots[0], args, 4);
         rt.gcTop = gf.prev;

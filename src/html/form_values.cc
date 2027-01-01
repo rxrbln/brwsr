@@ -4,6 +4,7 @@
 
 #include "html/form_values.h"
 #include "core/str.h"
+#include "core/text.h"
 #include "core/url.h"
 #include "html/dom.h"
 
@@ -532,7 +533,7 @@ uint16_t validity(const Node& n) {
 
     if (area || is_texty(type)) {
         if (n._form_state && n._form_state->user_edited) {
-            const size_t length = utf16_units(value);
+            const size_t length = utf16_length(value);
             if (const auto max = length_attr(n, "maxlength"); max && length > *max) flags |= kTooLong;
             if (const auto min = length_attr(n, "minlength"); min && length < *min) flags |= kTooShort;
         }
@@ -574,28 +575,6 @@ bool is_invalid(const Node& n) {
     return any;
 }
 
-size_t utf16_units(std::string_view s) {
-    size_t n = 0;
-    for (const char c : s) {
-        const auto u = static_cast<unsigned char>(c);
-        n += (u & 0xC0) != 0x80;
-        n += u >= 0xF0;
-    }
-    return n;
-}
-
-size_t byte_of_unit(std::string_view s, double unit) {
-    double at = 0.0;
-    size_t i = 0;
-    while (i < s.size()) {
-        const std::string_view c = char_at(s, i);
-        at += c.size() == 4 ? 2.0 : 1.0;
-        if (at > unit) break;
-        i += c.size();
-    }
-    return i;
-}
-
 bool has_text_selection(InputType type) {
     return type == InputType::Text || type == InputType::Search || type == InputType::Url || type == InputType::Tel || type == InputType::Password;
 }
@@ -603,15 +582,7 @@ bool has_text_selection(InputType type) {
 std::string_view room_for(const Node& control, std::string_view value, std::string_view text) {
     const auto max = length_attr(control, "maxlength");
     if (!max) return text;
-    size_t left = *max - std::min(*max, utf16_units(value)), n = 0;
-    while (n < text.size()) {
-        const std::string_view c = char_at(text, n);
-        const size_t units = c.size() == 4 ? 2 : 1;
-        if (units > left) break;
-        left -= units;
-        n += c.size();
-    }
-    return text.substr(0, n);
+    return cut_text(text, byte_offset(text, *max - std::min(*max, utf16_length(value))));
 }
 
 bool has_range(const Node& n) {
@@ -636,9 +607,9 @@ std::string validation_message(const Node& n) {
     if (flags & kTypeMismatch) return type == InputType::Email ? email_error(n, value) : std::string("Please enter a URL.");
     if (flags & kPatternMismatch) return "Please match the format requested.";
     if (flags & kTooLong)
-        return format("Please shorten this text to %zu characters or less (you are currently using %zu characters).", length_attr(n, "maxlength").value_or(0), utf16_units(value));
+        return format("Please shorten this text to %zu characters or less (you are currently using %zu characters).", length_attr(n, "maxlength").value_or(0), utf16_length(value));
     if (flags & kTooShort)
-        return format("Please lengthen this text to %zu characters or more (you are currently using %zu characters).", length_attr(n, "minlength").value_or(0), utf16_units(value));
+        return format("Please lengthen this text to %zu characters or more (you are currently using %zu characters).", length_attr(n, "minlength").value_or(0), utf16_length(value));
     if (flags & kBadInput) return "Please enter a number.";
 
     const Limits l = limits_of(n, type);

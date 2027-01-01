@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "platform/platform.h"
+#include "core/encoding.h"
+#include "unicode/text.h"
 
 #ifdef BRWSR_HAS_SDL2
 #include <SDL2/SDL.h>
@@ -148,7 +150,7 @@ void PlatformWindow::destroy() {
 
 void PlatformWindow::set_title(const std::string& title) {
 #ifdef BRWSR_HAS_SDL2
-    if (_impl->win) SDL_SetWindowTitle(_impl->win, title.c_str());
+    if (_impl->win) SDL_SetWindowTitle(_impl->win, utf8::well_formed(title).c_str());
 #else
     (void)title;
 #endif
@@ -503,7 +505,7 @@ std::string PlatformWindow::get_clipboard_text() {
         }
         char* s = SDL_GetClipboardText();
         if (s) {
-            std::string out(s);
+            std::string out = decode_text(s, Encoding::Utf8); // from any program
             SDL_free(s);
             std::lock_guard<std::mutex> lk(g_clipboard_mu);
             if (!g_clipboard_pending_sdl_sync) g_fallback_clipboard = out;
@@ -522,7 +524,7 @@ void PlatformWindow::set_clipboard_text(std::string_view text) {
     std::string copy;
     {
         std::lock_guard<std::mutex> lk(g_clipboard_mu);
-        g_fallback_clipboard.assign(text.data(), text.size());
+        g_fallback_clipboard = utf8::well_formed(text);
         if (g_has_sdl_main_thread) {
             if (std::this_thread::get_id() == g_sdl_main_thread) {
                 g_clipboard_pending_sdl_sync = false;
@@ -541,7 +543,7 @@ void PlatformWindow::set_clipboard_text(std::string_view text) {
     }
 #else
     std::lock_guard<std::mutex> lk(g_clipboard_mu);
-    g_fallback_clipboard.assign(text.data(), text.size());
+    g_fallback_clipboard = utf8::well_formed(text);
 #endif
 }
 

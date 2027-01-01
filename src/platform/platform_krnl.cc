@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "platform/platform.h"
+#include "unicode/text.h"
 
 #include <algorithm>
 #include <atomic>
@@ -276,7 +277,7 @@ std::string g_krnl_clipboard;
 
 std::string PlatformWindow::get_clipboard_text() { return g_krnl_clipboard; }
 void PlatformWindow::set_clipboard_text(std::string_view text) {
-    g_krnl_clipboard.assign(text.data(), text.size());
+    g_krnl_clipboard = utf8::well_formed(text);
 }
 
 struct PlatformAudio::Impl {

@@ -46,8 +46,6 @@ bool will_validate(const Node& control);
 bool is_invalid(const Node& n); // a control, or a <form> or <fieldset> that has an invalid one
 // The part of `text` that a user may still add to `value`, by maxlength
 bool has_text_selection(InputType type); // text, search, url, tel and password
-size_t utf16_units(std::string_view s);
-size_t byte_of_unit(std::string_view s, double unit); // where this UTF-16 unit is, or the character that it is in
 std::string_view room_for(const Node& control, std::string_view value, std::string_view text);
 bool has_range(const Node& n);  // for :in-range and :out-of-range
 std::string validation_message(const Node& control);

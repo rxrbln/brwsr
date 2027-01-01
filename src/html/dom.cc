@@ -4,6 +4,7 @@
 
 #include "html/dom.h"
 #include "core/str.h"
+#include "core/text.h"
 #include "css/invalidation.h"
 #include "html/form_values.h"
 
@@ -625,7 +626,7 @@ void Node::replace_text(size_t from, size_t count, std::string_view with) {
     const std::string_view old = text;
     std::string next(old.substr(0, from));
     next.append(with).append(old.substr(from + count));
-    set_data(std::move(next), {utf16_units(old.substr(0, from)), utf16_units(old.substr(from, count)), utf16_units(with)});
+    set_data(std::move(next), {utf16_length(old.substr(0, from)), utf16_length(old.substr(from, count)), utf16_length(with)});
 }
 
 void Node::set_text_content(std::string_view s) {
@@ -1341,9 +1342,9 @@ void Node::store_value(std::string v) {
 }
 
 void Node::select_text(size_t anchor, size_t end) {
-    const size_t size = get_control_value().size();
-    selection_anchor = static_cast<uint32_t>(std::min(anchor, size));
-    caret = static_cast<uint32_t>(std::min(end, size));
+    const std::string value = get_control_value();
+    selection_anchor = static_cast<uint32_t>(utf8::start(value.data(), value.size(), anchor));
+    caret = static_cast<uint32_t>(utf8::start(value.data(), value.size(), end));
 }
 
 bool Node::is_checked() const {

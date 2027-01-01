@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "html/live_point.h"
+#include "core/text.h"
 #include "html/dom.h"
-#include "html/form_values.h"
 
 #include <algorithm>
 #include <string>
@@ -48,7 +48,7 @@ std::vector<Node*> with_points(Node& top, bool itself) {
 LivePoint& LivePoint::operator=(const LivePoint& o) {
     if (this == &o) return *this;
     if (_unit == o._unit) place(o._node, o._before, o._at);
-    else set(o._node, !o._node || !is_data(*o._node) ? o.offset() : _unit == Unit::Bytes ? byte_of_unit(o._node->text, static_cast<double>(o._at)) : utf16_units(std::string_view(o._node->text).substr(0, o._at)));
+    else set(o._node, !o._node || !is_data(*o._node) ? o.offset() : _unit == Unit::Bytes ? byte_offset(o._node->text, o._at) : utf16_offset(o._node->text, o._at));
     return *this;
 }
 
@@ -62,7 +62,7 @@ void LivePoint::set(Node* node, size_t offset) {
     if (is_data(*node)) {
         const size_t bytes = node->text.size();
         // A unit has at most three bytes, so only what is near the end needs a count
-        const size_t end = _unit == Unit::Bytes || offset <= bytes / 3 ? bytes : utf16_units(node->text);
+        const size_t end = _unit == Unit::Bytes || offset <= bytes / 3 ? bytes : utf16_length(node->text);
         return place(node, nullptr, std::min(offset, end));
     }
     offset = std::min(offset, node->children.size());
@@ -134,16 +134,16 @@ void LivePoints::text_changes(Node& n, std::string_view next, const TextChange& 
     for (LivePoint* p = n.owner_doc->_live_points.find(&n)->second; p; p = p->_next) {
         if (p->_node != &n) continue; // it is behind this text
         const bool bytes = p->_unit == LivePoint::Unit::Bytes;
-        size_t unit = bytes ? utf16_units(std::string_view(n.text).substr(0, p->_at)) : p->_at;
+        size_t unit = bytes ? utf16_offset(n.text, p->_at) : p->_at;
         if (unit <= change.from) continue;
         unit = unit - change.from <= change.count ? change.from : unit - change.count + change.added;
-        p->_at = bytes ? byte_of_unit(next, static_cast<double>(unit)) : unit;
+        p->_at = bytes ? byte_offset(next, unit) : unit;
     }
 }
 
 void LivePoints::split(Node& text, size_t unit, Node& rest) {
     if (!text.live_points) return;
-    const size_t byte = byte_of_unit(text.text, static_cast<double>(unit));
+    const size_t byte = byte_offset(text.text, unit);
     for (LivePoint *p = text.owner_doc->_live_points.find(&text)->second, *next; p; p = next) {
         next = p->_next;
         const size_t at = p->_unit == LivePoint::Unit::Bytes ? byte : unit;
@@ -153,7 +153,7 @@ void LivePoints::split(Node& text, size_t unit, Node& rest) {
 }
 
 void LivePoints::join(Node& text, size_t unit, Node& from) {
-    const size_t byte = text.live_points || from.live_points ? byte_of_unit(text.text, static_cast<double>(unit)) : 0;
+    const size_t byte = text.live_points || from.live_points ? byte_offset(text.text, unit) : 0;
     for (Node* n : {&text, &from}) {
         if (!n->live_points) continue;
         for (LivePoint *p = n->owner_doc->_live_points.find(n)->second, *next; p; p = next) {

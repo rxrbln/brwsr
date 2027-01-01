@@ -134,6 +134,53 @@ void test_case_in_page() {
     check(__LINE__, std::to_string(b.find_match_count()), "10");
 }
 
+void test_offsets() {
+    const std::string text = "aя€😀b";
+    CHECK(utf16_length(text) == 6 && utf16_offset(text, 0) == 0 && utf16_offset(text, 3) == 2 && utf16_offset(text, 10) == 5 && utf16_offset(text, 99) == 6);
+    CHECK(byte_offset(text, 2) == 3 && byte_offset(text, 3) == 6 && byte_offset(text, 4) == 6 && byte_offset(text, 5) == 10 && byte_offset(text, 99) == 11);
+    CHECK(utf8::well_formed("a\xED\xA0\x80z\xED\xB0\x80") == "a\uFFFDz\uFFFD" && utf8::well_formed("\xED\xA0\xBD\xED\xB8\x80") == "😀" && utf8::well_formed(text) == text);
+}
+
+// Scripts count in UTF-16 code units
+void test_offsets_in_page() {
+    Browser b(800, 600, true);
+    b.load_html("<input id=i maxlength=8 value='aя😀b'><p id=p style='font:20px sans-serif'>я😀 word</p>", Url::parse("http://127.0.0.1:1/page"));
+    const auto eval = [&](const char* script) {
+        std::string out;
+        b.js_engine().eval(script, &out);
+        return out;
+    };
+    const auto type = [&](const char* text) {
+        InputEvent ev{};
+        ev.type = EventType::TextInput;
+        ev.text = text;
+        b.handle_event(ev);
+    };
+    eval("i.focus(); 0");
+    check(__LINE__, eval("i.setSelectionRange(4, 4); [i.selectionStart, i.selectionEnd].join()"), "4,4");
+    type("ж");
+    check(__LINE__, eval("[i.value, i.selectionStart].join()"), "aя😀жb,5");
+    check(__LINE__, eval("i.selectionStart = 3; String(i.selectionStart)"), "2"); // not between the halves
+    check(__LINE__, eval("i.selectionStart = 99; String(i.selectionStart)"), "6");
+    type("€😀x"); // there is room for one more and half of the next
+    check(__LINE__, eval("i.value"), "aя😀жb€");
+    eval("i.value = 'ab'; i.setSelectionRange(1, 1); i.value = 'я'"); // moves the cursor behind the text
+    type("x");
+    check(__LINE__, eval("i.value"), "яx");
+    b.set_find_query("word");
+    CHECK(b.find_match_count() == 1);
+    if (b.find_match_count() != 1) return;
+    const Rect r = b.find_matches()[0].rect;
+    for (int i = 0; i < 4; ++i) {
+        InputEvent ev{};
+        ev.type = i % 2 ? EventType::MouseUp : EventType::MouseDown;
+        ev.x = static_cast<int>(r.x + r.w / 2), ev.y = static_cast<int>(r.y + r.h / 2);
+        ev.buttons_mask = i % 2 ? 0 : 1;
+        b.handle_event(ev);
+    }
+    check(__LINE__, eval("{ const s = getSelection(); [s.toString(), s.anchorOffset, s.focusOffset].join() }"), "word,4,8");
+}
+
 } // namespace
 
 void run_segment_tests() {
@@ -142,4 +189,6 @@ void run_segment_tests() {
     test_editing();
     test_case();
     test_case_in_page();
+    test_offsets();
+    test_offsets_in_page();
 }
