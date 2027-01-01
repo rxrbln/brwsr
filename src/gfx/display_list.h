@@ -167,11 +167,15 @@ struct StickyRange {
     float at(float scroll) const { return std::min(std::max(std::max(std::min(orig, scroll + far), min), scroll + near), max); }
 };
 
+// What moves in its own way when the page scrolls
 struct StickyLayer {
     StickyRange y;           // document space
     bool  has_clip = false;  // true if enclosed by an ancestor overflow clip
     Rect  clip_rect;         // enclosing overflow clip in document coordinates
+    bool  fixed = false;
     std::vector<DrawCmd> cmds;
+
+    float shift(float scroll) const { return fixed ? 0.0f : y.at(scroll) - y.orig - scroll; }
 };
 
 struct DisplayList {
@@ -181,12 +185,14 @@ struct DisplayList {
     std::vector<DrawCmd> cmds;       // scrollable document commands (document-space Y)
     std::vector<StickyLayer> sticky_layers; // position:sticky layers clamped at composite time
     std::vector<DrawCmd> fixed_cmds; // position:fixed overlay commands (viewport-space Y)
+    std::vector<StickyLayer> top_layers; // above the fixed overlay: modal dialogs, popovers and their backdrops
     std::vector<DrawCmd> chrome_cmds; // browser UI chrome commands (window-space Y)
 
     void clear() {
         cmds.clear();
         sticky_layers.clear();
         fixed_cmds.clear();
+        top_layers.clear();
         chrome_cmds.clear();
     }
     void fill_rect(Rect r, Color c, float radius = 0.0f, float opacity = 1.0f) {

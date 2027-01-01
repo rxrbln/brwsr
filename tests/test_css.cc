@@ -5043,6 +5043,87 @@ fill: foo -> rgb(0, 0, 0) false)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Dialogs and popovers in the top layer, with their backdrop and what a click finds
+void test_top_layer() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>::-webkit-scrollbar{display:none} body{margin:0;height:3000px} .abs{position:absolute} .st{position:static} .rel{position:relative} #t{transform:translate(50px,60px);opacity:.5;overflow:hidden;width:200px;height:100px;margin:100px 0 0 70px;padding:9px}
+#d2::backdrop{background:#0f08;opacity:.5} #d3::backdrop{display:none} .ia{inset:auto;margin:0} #p1::backdrop{background:#00f4;inset:10px 20px} dialog,[popover]{width:50px;height:20px}</style>
+<div id=t>x<dialog id=d1 class=abs>1</dialog><dialog id=d2>2</dialog><dialog id=d3 class=st>3</dialog><dialog id=d4 class=ia>4</dialog><dialog id=d5 class="ia abs">5</dialog><div id=p1 popover=manual>p</div><div id=p2 popover=manual class=ia>p</div><div id=p3 popover=manual class="abs ia">p</div><span id=p4 popover=manual class="rel">p</span><div id=p5 popover=manual style="position:absolute;top:400px;left:300px;margin:0">p</div><dialog id=n1 open>n</dialog></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[];const f=(e,ps)=>{scrollTo(0,40);const c=getComputedStyle(e,ps),r=ps?0:e.getBoundingClientRect();o.push(e.id+(ps||'')+' '+['display','position','top','right','bottom','left','z-index','background-color','opacity','width','height','overflow','max-width'].filter(p=>!ps||p[0]!='w'&&p!='height').map(p=>c.getPropertyValue(p)).join('|')+(r?' '+[r.x,r.y,r.width,r.height].join():'')+' style='+e.getAttribute('style'))};
+scrollTo(0,40);for(const e of document.querySelectorAll('dialog:not([open]),[popover]')){f(e);e.showModal?e.showModal():e.showPopover();f(e);f(e,'::backdrop');o.push('hit '+[[640,372],[5,5],[130,170]].map(p=>{const h=document.elementFromPoint(...p);return h&&(h.id||h.tagName)}).join());if(e.id[1]<'5'&&e.id[0]=='d'){e.close()}else if(e.id[0]=='p'&&e.id!='p1')e.hidePopover()}f(n1);return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(d1 none|absolute|auto|0px|auto|0px|auto|rgb(255, 255, 255)|1|50px|20px|visible|none 0,0,0,0 style=null
+d1 block|absolute|0px|0px|0px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|calc(100% - 38px) 596,303,88,58 style=null
+d1::backdrop block|fixed|0px|0px|0px|0px|auto|rgba(0, 0, 0, 0.1)|1|visible|none style=null
+hit d1,d1,d1
+d2 none|absolute|auto|0px|auto|0px|auto|rgb(255, 255, 255)|1|50px|20px|visible|none 0,0,0,0 style=null
+d2 block|fixed|0px|0px|0px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|calc(100% - 38px) 596,343,88,58 style=null
+d2::backdrop block|fixed|0px|0px|0px|0px|auto|rgba(0, 255, 0, 0.533)|0.5|visible|none style=null
+hit d2,d2,d2
+d3 none|static|auto|0px|auto|0px|auto|rgb(255, 255, 255)|1|50px|20px|visible|none 0,0,0,0 style=null
+d3 block|absolute|0px|0px|0px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|calc(100% - 38px) 596,303,88,58 style=null
+d3::backdrop none|fixed|0px|0px|0px|0px|auto|rgba(0, 0, 0, 0.1)|1|visible|none style=null
+hit HTML,HTML,HTML
+d4 none|absolute|auto|auto|auto|auto|auto|rgb(255, 255, 255)|1|50px|20px|visible|none 0,0,0,0 style=null
+d4 block|fixed|0px|1192px|686px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|calc(100% - 38px) 0,0,88,58 style=null
+d4::backdrop block|fixed|0px|0px|0px|0px|auto|rgba(0, 0, 0, 0.1)|1|visible|none style=null
+hit d4,d4,d4
+d5 none|absolute|auto|auto|auto|auto|auto|rgb(255, 255, 255)|1|50px|20px|visible|none 0,0,0,0 style=null
+d5 block|absolute|0px|1192px|686px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|calc(100% - 38px) 0,-40,88,58 style=null
+d5::backdrop block|fixed|0px|0px|0px|0px|auto|rgba(0, 0, 0, 0.1)|1|visible|none style=null
+hit d5,d5,d5
+p1 none|fixed|0px|0px|0px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 0,0,0,0 style=null
+p1 block|fixed|0px|0px|0px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 608,355,64,34 style=null
+p1::backdrop block|fixed|10px|20px|10px|20px|auto|rgba(0, 0, 255, 0.267)|1|visible|none style=null
+hit d5,d5,d5
+p2 none|fixed|auto|auto|auto|auto|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 0,0,0,0 style=null
+p2 block|fixed|0px|1216px|710px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 0,0,64,34 style=null
+p2::backdrop block|fixed|0px|0px|0px|0px|auto|rgba(0, 0, 0, 0)|1|visible|none style=null
+hit d5,d5,d5
+p3 none|absolute|auto|auto|auto|auto|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 0,0,0,0 style=null
+p3 block|absolute|0px|1216px|710px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 0,-40,64,34 style=null
+p3::backdrop block|fixed|0px|0px|0px|0px|auto|rgba(0, 0, 0, 0)|1|visible|none style=null
+hit d5,d5,d5
+p4 none|relative|0px|0px|0px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 0,0,0,0 style=null
+p4 block|absolute|0px|0px|0px|0px|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 608,315,64,34 style=null
+p4::backdrop block|fixed|0px|0px|0px|0px|auto|rgba(0, 0, 0, 0)|1|visible|none style=null
+hit d5,d5,d5
+p5 none|absolute|400px|0px|0px|300px|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 0,0,0,0 style=position:absolute;top:400px;left:300px;margin:0
+p5 block|absolute|400px|0px|0px|300px|auto|rgb(255, 255, 255)|1|50px|20px|auto|none 300,360,64,34 style=position:absolute;top:400px;left:300px;margin:0
+p5::backdrop block|fixed|0px|0px|0px|0px|auto|rgba(0, 0, 0, 0)|1|visible|none style=position:absolute;top:400px;left:300px;margin:0
+hit d5,d5,d5
+n1 block|absolute|28px|0px|32px|0px|auto|rgb(255, 255, 255)|1|50px|20px|visible|none 185,148,88,58 style=null)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// What is drawn by attributes, by values from HTML elements, and behind a modal dialog
+void test_svg_attribute_painting() {
+    Browser b(200, 100, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;background:#fff} svg{position:absolute;top:0} #b{stroke:#00f;stroke-width:6px;fill:none} #c{stroke:currentcolor;color:#080;stroke-width:6} #c svg{color:#f0f}</style>
+<svg style="left:0" width=20 height=20 opacity=.5><rect width=20 height=20 /></svg>
+<div id=b><svg style="left:30px" width=20 height=20><rect x=3 y=3 width=14 height=14 /></svg></div>
+<div id=c><svg style="left:60px" width=20 height=20><rect x=3 y=3 width=14 height=14 /></svg></div>
+<svg style="left:90px" width=20 height=20 visibility=hidden><rect width=20 height=20 /></svg><svg style="left:120px" width=20 height=20 display=none><rect width=20 height=20 /></svg>
+<svg style="left:150px" width=20 height=20 fill=red><g fill="#0f0"><rect width=20 height=20 /></g></svg><dialog style="margin:60px 0 0 20px;padding:0;border:0;width:30px;height:20px;background:#0f0"></dialog>)_", Url::parse("https://css.test/"));
+    b.update();
+    b.render_software();
+    const auto at = [&](int x, int y) { const uint8_t* p = b.software_renderer().pixels() + (y * 200 + x) * 4; return p[0] << 16 | p[1] << 8 | p[2]; };
+    const auto near = [&](int x, int y, int v) { const int d = (at(x, y) & 255) - v; return d >= -1 && d <= 1; };
+    CHECK(near(10, 10, 127) && at(33, 10) == 0x0000ff && at(40, 10) == 0xffffff && at(63, 10) == 0xff00ff && at(70, 10) == 0);
+    CHECK(at(100, 10) == 0xffffff && at(130, 10) == 0xffffff && at(160, 10) == 0x00ff00 && at(30, 70) == 0xffffff);
+    std::string got, e;
+    b.js_engine().eval("document.querySelector('dialog').showModal()", &got, &e);
+    b.update();
+    b.render_software();
+    CHECK(near(100, 50, 230) && near(190, 95, 230) && at(30, 70) == 0x00ff00);
+    b.js_engine().eval("document.querySelector('dialog').close()", &got, &e);
+    b.update();
+    b.render_software();
+    CHECK(at(100, 50) == 0xffffff && at(30, 70) == 0xffffff);
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -5323,6 +5404,8 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_svg_attribute_painting();
+    test_top_layer();
     test_svg_values();
     test_svg_attributes();
     test_relative_limits_by_content();

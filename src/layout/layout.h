@@ -68,6 +68,7 @@ struct LayoutBox {
     float flow_h = 0.0f;     // height of the content, whatever the height of the box
     float frame_top = 0.0f, frame_gap_x = 0.0f, frame_gap_w = 0.0f; // <fieldset>: the frame begins below the top and has a gap for the legend
 
+    uint32_t top_layer = 0;  // place in the top layer; a child of the root box
     bool  is_sticky = false; // it moves with the scrolling of the page, not of a box in it
     StickyRange sticky;
 
@@ -107,6 +108,7 @@ struct LayoutBox {
     struct HitArea { float l, t, r, b; };
     mutable std::unique_ptr<std::vector<std::vector<HitArea>>> hit_areas; // made by the first hit test
     std::unique_ptr<std::pair<std::vector<float>, std::vector<float>>> grid_tracks; // used columns and rows of a grid
+    std::vector<const LayoutBox*> top_layer_boxes() const; // of a root box, from the lowest
     std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
 
     // The element drawn on top; with `all` every one there from the top to the bottom, and no result

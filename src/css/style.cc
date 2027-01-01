@@ -5477,7 +5477,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
             s.custom_props = std::move(custom);
             s.direction = direction;
-            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = nullptr;
+            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = s.backdrop_style = nullptr;
             s.has_content = false;
             s.content.clear();
             s.content_parts.reset();
@@ -5802,6 +5802,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             const bool lines = node->tag == "hr" || node->tag == "iframe";
             st.native_frame = !st.appearance_none && std::none_of(matched.begin(), matched.end(), [&](const MatchedDecl& m) { return m.origin != 0 && is_frame_prop(m.decl->prop_id, !lines); });
         }
+        // CSS Position 4 4.1
+        if (node->top_layer && st.position != Position::Fixed) st.position = Position::Absolute;
         finalize_borders(st, env);
         finalize_overflow(st);
         finalize_line_height(st);
@@ -5887,6 +5889,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             };
             if (node->tag == "input" || node->tag == "textarea") st.placeholder_style = build_pseudo(PseudoElement::Placeholder);
             st.first_letter_style = build_pseudo(PseudoElement::FirstLetter);
+            if (node->top_layer) st.backdrop_style = build_pseudo(PseudoElement::Backdrop);
             if (const auto bar = build_pseudo(PseudoElement::Scrollbar)) {
                 const auto none = [](const Length& l) { return !l.is_auto() && l.value == 0.0f; };
                 st.scrollbar_hidden = bar->display == Display::None || none(bar->width) || none(bar->height);
@@ -6253,6 +6256,8 @@ constexpr std::string_view kUaCss = R"CSS(
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
         dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: white; color: black; }
         dialog:modal { position: fixed; top: 0; bottom: 0; overflow: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
+        dialog::backdrop, [popover]::backdrop { display: block; position: fixed; top: 0; right: 0; bottom: 0; left: 0; }
+        dialog:modal::backdrop { background-color: rgba(0, 0, 0, .1); }
         [popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: .25em; overflow: auto; background-color: white; color: black; }
 
         input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: black; letter-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; }
@@ -6791,6 +6796,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     if (same(a.after_style, b.after_style)) t.after_style = b.after_style;
     if (same(a.placeholder_style, b.placeholder_style)) t.placeholder_style = b.placeholder_style;
     if (same(a.first_letter_style, b.first_letter_style)) t.first_letter_style = b.first_letter_style;
+    if (same(a.backdrop_style, b.backdrop_style)) t.backdrop_style = b.backdrop_style;
     t.scrollbar_width = b.scrollbar_width;
     t.scrollbar_hidden = b.scrollbar_hidden;
     if (t == b) return StyleChange::None;

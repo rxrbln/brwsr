@@ -538,6 +538,8 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                 out.pseudo_element = PseudoElement::Placeholder;
             } else if (pname == "first-letter") {
                 out.pseudo_element = PseudoElement::FirstLetter;
+            } else if (dbl && pname == "backdrop") {
+                out.pseudo_element = PseudoElement::Backdrop;
             } else if (dbl && pname == "-webkit-scrollbar") {
                 out.pseudo_element = PseudoElement::Scrollbar;
             } else if (dbl && pname.rfind("slotted(", 0) == 0) {

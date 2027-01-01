@@ -1410,18 +1410,20 @@ void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts, float sc
     clear_rows(_fb.data(), _w, 0, _h, dl.clear_color);
     const IClip full{0, 0, _w, _h};
     render_cmds(dl.cmds, fonts, _fb.data(), _w, _h, -scroll_y, full);
-    for (const auto& sl : dl.sticky_layers) {
+    const auto draw_layer = [&](const StickyLayer& sl) {
         IClip sclip = full;
         if (sl.has_clip) {
             sclip = full.intersect({static_cast<int>(std::floor(sl.clip_rect.x)),
                                     static_cast<int>(std::floor(sl.clip_rect.y - scroll_y)),
                                     static_cast<int>(std::ceil(sl.clip_rect.x + sl.clip_rect.w)),
                                     static_cast<int>(std::ceil(sl.clip_rect.y - scroll_y + sl.clip_rect.h))});
-            if (sclip.empty()) continue;
+            if (sclip.empty()) return;
         }
-        render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, sl.y.at(scroll_y) - sl.y.orig - scroll_y, sclip);
-    }
+        render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, sl.shift(scroll_y), sclip);
+    };
+    for (const auto& sl : dl.sticky_layers) draw_layer(sl);
     render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
+    for (const auto& sl : dl.top_layers) draw_layer(sl);
     render_cmds(dl.chrome_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
 }
 
@@ -1534,7 +1536,7 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
             }
         }
 
-        for (const auto& sl : dl.sticky_layers) {
+        const auto draw_layer = [&](const StickyLayer& sl) {
             IClip sclip{0, page_y0, _w, _h};
             if (sl.has_clip) {
                 float sx0 = sl.clip_rect.x * zoom - vt.scroll_x * zoom + vt.overscroll_x;
@@ -1543,15 +1545,17 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
                                          static_cast<int>(std::floor(sy0)),
                                          static_cast<int>(std::ceil(sx0 + sl.clip_rect.w * zoom)),
                                          static_cast<int>(std::ceil(sy0 + sl.clip_rect.h * zoom))});
-                if (sclip.empty()) continue;
+                if (sclip.empty()) return;
             }
-            float sticky_shift_y = (sl.y.at(vt.scroll_y) - sl.y.orig - vt.scroll_y) * zoom + vt.chrome_y + vt.overscroll_y;
+            float sticky_shift_y = sl.shift(vt.scroll_y) * zoom + vt.chrome_y + vt.overscroll_y;
             render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, sticky_shift_y,
                         sclip, zoom, -vt.scroll_x * zoom + vt.overscroll_x);
-        }
+        };
+        for (const auto& sl : dl.sticky_layers) draw_layer(sl);
 
         render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, vt.chrome_y + vt.overscroll_y,
                     {0, page_y0, _w, _h}, zoom, -vt.scroll_x * zoom + vt.overscroll_x);
+        for (const auto& sl : dl.top_layers) draw_layer(sl);
     }
 
     const std::vector<DrawCmd>& chrome_list = chrome_override ? *chrome_override : dl.chrome_cmds;

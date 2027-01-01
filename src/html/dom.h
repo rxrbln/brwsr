@@ -178,6 +178,7 @@ inline uint32_t image_url_hash(std::string_view url) { return static_cast<uint32
 struct Node {
     NodeId id;
     uint32_t _child_slot = 0; // maintained by ChildList
+    uint32_t top_order = 0;   // in the top layer, the last one is above
     NodeType type = NodeType::Element;
     // Interactive, custom-element & fine-grained dirty flags (bit-packed into 1 byte)
     bool hovered : 1;
@@ -444,6 +445,7 @@ struct Document {
 
     void set_focused(Node* node);
     void set_top_layer(Node* node, bool on);
+    uint32_t top_order = 0; // the last one given
     bool pointer_input = false; // the last input was made with a pointer, not with the keyboard
 
     void define_custom_element(std::string_view tag);

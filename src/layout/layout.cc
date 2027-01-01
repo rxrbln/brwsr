@@ -861,10 +861,10 @@ struct LayoutCtx {
         std::unique_ptr<Node> node{}; // empty if it is inside of another one
         ComputedStyle style{};
         const Node* owner = nullptr;
-        enum Which : uint8_t { Before, After, Letter } which = Before;
+        enum Which : uint8_t { Before, After, Letter, Backdrop } which = Before;
     };
     mutable std::unordered_map<const Node*, StandIn> stand_ins{};
-    mutable std::unordered_map<const Node*, const Node*> stand_in_of[3]{}; // [which]
+    mutable std::unordered_map<const Node*, const Node*> stand_in_of[4]{}; // [which]
 
     const StandIn* stand_in(const Node* n) const {
         if (stand_ins.empty() || !n) return nullptr;
@@ -879,7 +879,7 @@ struct LayoutCtx {
         StandIn s;
         s.node = std::make_unique<Node>();
         s.node->type = NodeType::Element;
-        s.node->tag = which == StandIn::After ? "::after" : which == StandIn::Before ? "::before" : "::first-letter";
+        s.node->tag = which == StandIn::After ? "::after" : which == StandIn::Before ? "::before" : which == StandIn::Letter ? "::first-letter" : "::backdrop";
         s.node->parent = const_cast<Node*>(owner);
         auto add = [&](NodeType type) -> Node& {
             auto n = std::make_unique<Node>();
@@ -888,7 +888,7 @@ struct LayoutCtx {
             s.node->children.push_back(std::move(n));
             return *s.node->children.back();
         };
-        if (!pst.content_parts || which == StandIn::Letter) {
+        if (!pst.content_parts || which == StandIn::Letter || which == StandIn::Backdrop) {
             if (!content.empty()) add(NodeType::Text).text = content;
         } else for (const auto& part : *pst.content_parts) {
             if (part.url.empty()) {
@@ -5811,11 +5811,34 @@ struct LayoutCtx {
     // CSS 2.1 §10.1 & §10.6.4: resolve deferred out-of-flow boxes against their true finalized
     // containing block (nearest positioned ancestor's padding box for `absolute`, viewport for `fixed`),
     // attaching each box to its DOM parent in exact document tree order.
+    std::vector<const Node*> top_nodes{}; // found so far
+    const Node* top_now = nullptr;        // gets its box
+
+    // CSS Position 4 4: its elements are beside the root, whatever contains them
+    void place_top_layer(LayoutBox& root, const Rect& icb) {
+        auto place = [&](const Node* n, const ComputedStyle& st, uint32_t at) {
+            std::vector<PendingOof> one{{&root, n, -root.content_box.x, -root.content_box.y}};
+            top_now = n;
+            resolve_pending_oof(one, icb, st.position == Position::Fixed);
+            for (auto& ch : root.children) if (ch->node == n) ch->top_layer = at;
+        };
+        for (size_t i = 0; i < top_nodes.size(); ++i) { // grows
+            const Node* n = top_nodes[i];
+            const ComputedStyle& st = style_of(n);
+            place(n, st, 2 * n->top_order + 1);
+            if (const auto& back = st.backdrop_style; back && back->display != Display::None) place(stand_in_for(n, *back, StandIn::Backdrop, false, {}), *back, 2 * n->top_order);
+        }
+    }
+
     void resolve_pending_oof(std::vector<PendingOof>& items, const Rect& cb_rect, bool is_fixed_pass) {
         std::vector<LayoutBox*> touched;
         for (size_t idx = 0; idx < items.size(); ++idx) {
             const PendingOof item = items[idx]; // copy by value: layout may append to `items`
             if (!item.parent_box) continue;
+            if (item.node->top_layer && item.node != top_now) {
+                if (std::find(top_nodes.begin(), top_nodes.end(), item.node) == top_nodes.end()) top_nodes.push_back(item.node);
+                continue;
+            }
             const float ref_x = is_fixed_pass ? 0.0f : cb_rect.x;
             const float ref_y = is_fixed_pass ? 0.0f : cb_rect.y;
             const float ref_w = is_fixed_pass ? vw : std::max(cb_rect.w, 0.0f);
@@ -7043,7 +7066,7 @@ void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, f
     if (stack_low()) return;
     const bool pfg = hit_is_flex_or_grid(parent);
     hit_for_each_child(parent, px, py, sx, sy, in_fixed, false, [&](const LayoutBox* ch) -> bool {
-        if (!ch || ch->style.visually_hidden) return false;
+        if (!ch || ch->style.visually_hidden || ch->top_layer) return false;
         if (!hit_visual_bounds_may_hit(*ch, px, py, sx, sy, in_fixed)) return false;
 
         const auto& cst = ch->style;
@@ -7258,7 +7281,28 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
 
 } // namespace
 
+std::vector<const LayoutBox*> LayoutBox::top_layer_boxes() const {
+    std::vector<const LayoutBox*> out;
+    for (const auto& ch : children) if (ch->top_layer) out.push_back(ch.get());
+    std::sort(out.begin(), out.end(), [](const LayoutBox* a, const LayoutBox* b) { return a->top_layer < b->top_layer; });
+    return out;
+}
+
 const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll_y, std::vector<const Node*>* all) const {
+    const std::vector<const LayoutBox*> top = top_layer_boxes();
+    // HTML 6.3.1: a modal dialog makes everything else inert
+    const Node* modal = nullptr;
+    for (const LayoutBox* b : top) if (b->node && b->node->tag == "dialog" && !b->node->has_attr("popover")) modal = b->node;
+    const auto inside = [&](const Node* n) {
+        while (n && n != modal) n = n->parent ? n->parent : n->shadow_host;
+        return n != nullptr;
+    };
+    for (size_t i = top.size(); i-- > 0;) {
+        if (modal && !inside(top[i]->node)) continue;
+        const bool fixed = top[i]->style.position == Position::Fixed;
+        if (const Node* hit = hit_test_sc(*top[i], fixed ? px - scroll_x : px, fixed ? py - scroll_y : py, scroll_x, scroll_y, true, false, all)) return hit;
+    }
+    if (modal) return take_hit(node, all);
     return hit_test_sc(*this, px, py, scroll_x, scroll_y, false, true, all);
 }
 
@@ -7746,6 +7790,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         const Rect icb{0.0f, 0.0f, viewport_w, viewport_h};
         if (!root_pending_abs.empty()) ctx.resolve_pending_oof(root_pending_abs, icb, false);
         if (!root_pending_fixed.empty()) ctx.resolve_pending_oof(root_pending_fixed, icb, true);
+        ctx.place_top_layer(*root_box, icb);
         ctx.release_stand_ins(*root_box);
         ctx.apply_transforms(*root_box);
         ctx.place_sticky(*root_box, nullptr, nullptr, false);

@@ -350,6 +350,7 @@ enum class PseudoElement : uint8_t {
     After,
     Placeholder,
     FirstLetter,
+    Backdrop,
     Scrollbar, // ::-webkit-scrollbar
     Slotted,
     Other,

@@ -1864,6 +1864,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 }
                 st_ptr = base_st->after_style.get();
                 box = nullptr;
+            } else if (ascii_ieq(pseudo, "::backdrop") && base_st->backdrop_style) {
+                st_ptr = base_st->backdrop_style.get();
+                box = nullptr;
             } else {
                 return false;
             }
@@ -4295,7 +4298,7 @@ void Browser::collect_images(const ResourceScope& scope) {
             if (sit != scope.styles->end()) {
                 if (sit->second.display == Display::None) return false;
                 queue_fills(sit->second);
-                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style})
+                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style, sit->second.backdrop_style})
                     if (pseudo && pseudo->display != Display::None) queue_fills(*pseudo);
             }
             if (node->tag == "img" || node->tag == "a-img") {

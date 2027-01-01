@@ -1155,7 +1155,7 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
     const bool pfg = is_flex_or_grid_container(parent);
     for_each_paint_child(parent, [&](const LayoutBox* ch) {
         const auto& cst = ch->style;
-        if (cst.visually_hidden) return;
+        if (cst.visually_hidden || ch->top_layer) return;
         const float op = inherited_opacity * cst.opacity;
         if (op <= 0.0f) return;
 
@@ -1590,6 +1590,7 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     out.cmds.clear();
     out.sticky_layers.clear();
     out.fixed_cmds.clear();
+    out.top_layers.clear();
     ++out.generation;
     if (!root) {
         out.content_height = 0.0f;
@@ -1633,6 +1634,12 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     PaintScratch scratch;
     std::vector<LayerPtr> effects;
     paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true, scratch, effects, 0);
+    for (const LayoutBox* b : root->top_layer_boxes()) {
+        StickyLayer layer;
+        layer.fixed = b->style.position == Position::Fixed;
+        paint_stacking_context(*b, layer.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, layer.fixed, !layer.fixed, false, scratch, effects, 0);
+        if (!layer.cmds.empty()) out.top_layers.push_back(std::move(layer));
+    }
     canvas_background = nullptr;
     if (!fonts) return;
     note_fonts(out.cmds, *fonts);

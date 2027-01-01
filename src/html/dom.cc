@@ -513,6 +513,8 @@ void Node::set_connected_recursive(bool val) {
                 note_script(n);
                 meet_policies(*n);
                 policies |= is_policy(*n);
+            } else {
+                n->top_layer = false;
             }
             if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
             if (n->owner_doc && has_name(*n)) ++n->owner_doc->_names_gen;
@@ -1658,7 +1660,11 @@ void Document::set_focused(Node* node) {
     dirty_paint = true;
 }
 
-void Document::set_top_layer(Node* node, bool on) { set_state(node, StyleState::TopLayer, on); }
+void Document::set_top_layer(Node* node, bool on) {
+    if (on) node->top_order = ++top_order;
+    if (on != node->top_layer && node->connected) dirty_layout = dirty_paint = true;
+    set_state(node, StyleState::TopLayer, on);
+}
 
 void Document::define_custom_element(std::string_view tag) {
     std::string low = ascii_lower(tag);

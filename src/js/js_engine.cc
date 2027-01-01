@@ -5314,32 +5314,6 @@ constexpr const char* kWebApiPrelude = R"JS(
       _H.__brwsr_set_top_layer_open(_modalDialogs.length > 0 || _openPopovers.length > 0);
     }
   }
-  function _applyTopLayerStyle(el, zIndex) {
-    _H.__brwsr_set_top_layer(el, true);
-    if (!el._brwsr_saved_tl) {
-      el._brwsr_saved_tl = {
-        position: el.style ? el.style.position : '',
-        zIndex: el.style ? el.style.zIndex : '',
-        display: el.style ? el.style.display : ''
-      };
-    }
-    if (el.style) {
-      if (!el.style.position) el.style.position = 'fixed';
-      if (!el.style.zIndex) el.style.zIndex = String(zIndex);
-      if (el.style.display === 'none') el.style.display = 'block';
-    }
-  }
-  function _restoreTopLayerStyle(el) {
-    _H.__brwsr_set_top_layer(el, false);
-    const sv = el._brwsr_saved_tl;
-    if (!sv) return;
-    el._brwsr_saved_tl = null;
-    if (el.style) {
-      el.style.position = sv.position || '';
-      el.style.zIndex = sv.zIndex || '';
-      if (sv.display === 'none') el.style.display = 'none';
-    }
-  }
   class HTMLDialogElement extends HTMLElement {
     get open() { return _hasAttribute(this, 'open'); }
     set open(v) {
@@ -5351,7 +5325,7 @@ constexpr const char* kWebApiPrelude = R"JS(
           this._isModal = false;
           const idx = _modalDialogs.indexOf(this);
           if (idx >= 0) _modalDialogs.splice(idx, 1);
-          _restoreTopLayerStyle(this);
+          _H.__brwsr_set_top_layer(this, false);
           _syncTopLayerFlag();
         }
       }
@@ -5375,7 +5349,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       const idx = _modalDialogs.indexOf(this);
       if (idx >= 0) _modalDialogs.splice(idx, 1);
       _modalDialogs.push(this);
-      _applyTopLayerStyle(this, 2147483647);
+      _H.__brwsr_set_top_layer(this, true);
       _syncTopLayerFlag();
       const autoEl = this.querySelector ? this.querySelector('[autofocus]') : null;
       if (autoEl && typeof autoEl.focus === 'function') autoEl.focus();
@@ -5389,7 +5363,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         this._isModal = false;
         const idx = _modalDialogs.indexOf(this);
         if (idx >= 0) _modalDialogs.splice(idx, 1);
-        _restoreTopLayerStyle(this);
+        _H.__brwsr_set_top_layer(this, false);
         _syncTopLayerFlag();
       }
       setTimeout(() => { HTMLElement.prototype.dispatchEvent.call(this, new G.Event('close')); }, 0);
@@ -7679,7 +7653,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     const idx = _openPopovers.indexOf(this);
     if (idx >= 0) _openPopovers.splice(idx, 1);
     _openPopovers.push(this);
-    _applyTopLayerStyle(this, 2147483646);
+    _H.__brwsr_set_top_layer(this, true);
     _syncTopLayerFlag();
     this.dispatchEvent(new ToggleEvent('toggle', { bubbles: false, cancelable: false, oldState: 'closed', newState: 'open' }));
   };
@@ -7694,7 +7668,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     this.__brwsr_popover_invoker = null;
     const idx = _openPopovers.indexOf(this);
     if (idx >= 0) _openPopovers.splice(idx, 1);
-    _restoreTopLayerStyle(this);
+    _H.__brwsr_set_top_layer(this, false);
     _syncTopLayerFlag();
     this.dispatchEvent(new ToggleEvent('toggle', { bubbles: false, cancelable: false, oldState: 'open', newState: 'closed' }));
   };

@@ -4658,7 +4658,7 @@ void test_agent3_web_platform_apis() {
                 const closedAfterClose = !dlg.open && dlg.returnValue === 'first';
 
                 dlg.showModal();
-                const modalStyleOk = dlg.open && dlg.style.position === 'fixed' && dlg.style.zIndex === '2147483647';
+                const modalStyleOk = dlg.open && !dlg.hasAttribute('style');
                 let dupModalThrew = false;
                 try { dlg.showModal(); } catch (e) { dupModalThrew = (e.name === 'InvalidStateError'); }
 
