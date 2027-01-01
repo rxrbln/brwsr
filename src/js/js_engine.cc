@@ -5804,7 +5804,13 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   const _bBox = SVGElement.prototype.getBBox;
   class SVGGraphicsElement extends SVGElement {}
-  class SVGSVGElement extends SVGGraphicsElement {}
+  // SVG 2, 5.11.1: new objects that belong to no element
+  class SVGSVGElement extends SVGGraphicsElement {
+    createSVGRect() { return new G.DOMRect(0, 0, 0, 0); }
+    createSVGPoint() { return new G.DOMPoint(0, 0); }
+    createSVGMatrix() { return new G.DOMMatrix(); }
+    getElementById(id) { return this.querySelector('[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'); }
+  }
   const _dataOffset = (d, at) => {
     at >>>= 0;
     if (at > d.length) throw new G.DOMException('The offset ' + at + ' is larger than the length ' + d.length + '.', 'IndexSizeError');
@@ -7851,6 +7857,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     static fromPoint(o) { return new this(o && o.x, o && o.y, o && o.z, o && o.w); }
     toJSON() { return { x: this.x, y: this.y, z: this.z, w: this.w }; }
+    matrixTransform(m) { return (m instanceof DOMMatrixReadOnly ? m : DOMMatrixReadOnly.fromMatrix(m)).transformPoint(this); }
   }
   class DOMPoint extends DOMPointReadOnly {}
   class DOMMatrixReadOnly {
@@ -7865,6 +7872,17 @@ constexpr const char* kWebApiPrelude = R"JS(
         this.c = this.m21 = +init[2]; this.d = this.m22 = +init[3];
         this.e = this.m41 = +init[4]; this.f = this.m42 = +init[5];
       }
+    }
+    // Members that are missing are those of the identity, a and m11 etc. are the same
+    static fromMatrix(o) {
+      const src = o || {}, r = new this();
+      for (const k of ['m13', 'm14', 'm23', 'm24', 'm31', 'm32', 'm33', 'm34', 'm43', 'm44']) if (src[k] !== undefined) r[k] = +src[k];
+      for (const [s, l] of [['a', 'm11'], ['b', 'm12'], ['c', 'm21'], ['d', 'm22'], ['e', 'm41'], ['f', 'm42']]) {
+        const v = src[l] !== undefined ? src[l] : src[s];
+        if (v !== undefined) r[s] = r[l] = +v;
+      }
+      r.is2D = src.is2D !== undefined ? !!src.is2D : !r.m13 && !r.m14 && !r.m23 && !r.m24 && !r.m31 && !r.m32 && r.m33 === 1 && !r.m34 && !r.m43 && r.m44 === 1;
+      return r;
     }
     get isIdentity() { return this.a === 1 && this.b === 0 && this.c === 0 && this.d === 1 && this.e === 0 && this.f === 0; }
     translate(tx, ty) {

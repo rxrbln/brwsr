@@ -5667,6 +5667,18 @@ IMG true true 1 true true BODY)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// What an <svg> element creates
+void test_svg_objects() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><svg id=s><g id='a"b\c'></g></svg>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const r=s.createSVGRect(),p=s.createSVGPoint();p.x=3;p.y=4;const q=p.matrixTransform(s.createSVGMatrix().translate(10,20));return [r.x,r.width,q.x,q.y,s.getElementById('a"b\\c')===s.firstChild,s.getElementById('x'),new DOMPoint(1,2).matrixTransform({a:2,f:5}).x,new DOMPoint(1,2).matrixTransform({m11:2,m42:5}).y].join()})())_", &got, &e);
+    const std::string_view want = R"_(0,0,13,24,true,,2,7)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Pseudo-elements inherit every inherited property, and their lengths are of themselves
 void test_pseudo_inheritance() {
     Browser b(1280, 744, true);
@@ -6049,6 +6061,7 @@ void run_css_tests() {
     test_nowrap_ends();
     test_indent_by_content();
     test_pseudo_inheritance();
+    test_svg_objects();
     test_no_size_hidden();
     test_replaced_in_flex();
     test_ratio_in_boxes();
