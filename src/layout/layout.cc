@@ -559,7 +559,7 @@ public:
     }
 
 private:
-    static bool beside(const FloatRect& f, float y, float h) { return f.y <= y || f.y < y + h - 0.01f; }
+    static bool beside(const FloatRect& f, float y, float h) { return f.w > 0.0f && (f.y <= y || f.y < y + h - 0.01f); }
 
     static constexpr float kNone = -std::numeric_limits<float>::infinity();
     struct Reach { float top, left, right; }; // lowest top, and lowest bottoms by side, up to an index
@@ -805,16 +805,13 @@ struct LayoutCtx {
     }
 
     static bool has_pct_height(const ComputedStyle& s) {
-        auto is_pct = [](const Length& l) {
-            return l.unit == Length::Unit::Percent || (l.unit == Length::Unit::Calc && l.calc_pct != 0.0f);
-        };
-        return is_pct(s.height) || is_pct(s.min_height) || is_pct(s.max_height);
+        return is_pct_len(s.height) || is_pct_len(s.min_height) || is_pct_len(s.max_height);
     }
 
     static bool has_pct_height_descendant(const LayoutBox& b, int depth = 0) {
         if (depth > 8) return false;
         for (const auto& ch : b.children) {
-            if (has_pct_height(ch->style)) return true;
+            if (has_pct_height(ch->style) || has_pct_offset(ch->style)) return true;
             if ((ch->style->height.is_auto() || ch->style->display == Display::Flex ||
                  ch->style->display == Display::InlineFlex || ch->style->display == Display::Grid ||
                  ch->style->display == Display::InlineGrid) &&
@@ -825,12 +822,16 @@ struct LayoutCtx {
         return false;
     }
 
+    static bool has_pct_offset(const ComputedStyle& s) {
+        return s.position == Position::Relative && (is_pct_len(s.top) || is_pct_len(s.bottom));
+    }
+
     // Percentages that were auto, and are not when b is stretched even if that leaves it as high as it is
     bool awaits_height(const LayoutBox& b) const {
         const bool items = is_flex_or_grid(b.style->display);
         for (const auto& ch : b.children) {
             if (is_out_of_flow(ch->style)) continue;
-            if (!ch->inline_fragment && has_pct_height(ch->style)) return true;
+            if ((!ch->inline_fragment && has_pct_height(ch->style)) || has_pct_offset(ch->style)) return true;
             if ((ch->inline_fragment || (items && ch->style->height.is_auto())) && awaits_height(*ch)) return true;
         }
         return false;
@@ -859,7 +860,7 @@ struct LayoutCtx {
              b.node->tag == "canvas" || b.node->tag == "iframe"))
             return true;
         for (const auto& ch : b.children) {
-            if (has_pct_height(ch->style)) return true;
+            if (has_pct_height(ch->style) || has_pct_offset(ch->style)) return true;
         }
         return false;
     }
@@ -1839,7 +1840,8 @@ struct LayoutCtx {
             if (atomic && in_lines) continue;
             if (atomic && d != Display::Inline && is_flex_or_grid(b.style->display)) add(find_baseline(*ch, last, v) ? v : ch->border_box.y + ch->border_box.h); // blocks there
             else if (atomic) add(ch->border_box.y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
-            else if (last && has_scroll_overflow(ch->style)) add(ch->border_box.y + ch->border_box.h); // CSS Align 9.1
+            else if (ch->node && ch->node->is_element() && replaced(ch->node)) continue;
+            else if (last && has_scroll_overflow(ch->style)) add(ch->border_box.y + ch->border_box.h + ch->mar_b); // CSS Align 9.1
             else if (find_baseline(*ch, last, v)) add(v);
         }
         return found;
@@ -3110,7 +3112,7 @@ struct LayoutCtx {
             ellipsize_line(lines.back(), true);
         }
 
-        const bool quirks = parent.node && parent.node->owner_doc && parent.node->owner_doc->quirks;
+        const bool quirks = parent.node && parent.node->owner_doc && parent.node->owner_doc->quirks && ps.display != Display::ListItem;
         // Inline elements that are open, with their box on the current line; none goes on between lines with an order
         struct OpenBox { InlinePiece* piece; LayoutBox* box; float x; };
         std::vector<OpenBox> open;
@@ -3734,7 +3736,7 @@ struct LayoutCtx {
             }
             return clamp_intrinsic_w(node, st, std::max(0.0f, res) + pad, pad, max_w, true, depth > 0);
         }
-        float best = 0.0f;
+        float best = 0.0f, best_across = 0.0f; // the other one of elements across all columns
         float cur_word_w = 0.0f;
         float indent = content_indent(node); // of the first line, until something is in it
         auto flush_word = [&]() {
@@ -3777,7 +3779,8 @@ struct LayoutCtx {
                 const float in = std::exchange(indent, 0.0f);
                 if (!is_block_level(nst.display)) w += in;
             }
-            best = std::max(best, w);
+            float& to = nst.column_span_all && n->parent == node && has_columns(st) ? best_across : best;
+            to = std::max(to, w);
         };
         auto add_generated = [&](const Node* owner, const std::shared_ptr<ComputedStyle>& pst, int d) {
             if (is_inline_content(pst) && pst->display == Display::Inline && !pst->content_parts) {
@@ -3819,7 +3822,7 @@ struct LayoutCtx {
         for (const Node* ch : root_chs) walk(ch, depth + 1);
         add_generated(node, st.after_style, depth);
         flush_word();
-        return clamp_intrinsic_w(node, st, best + pad, pad, max_w, true, depth > 0);
+        return clamp_intrinsic_w(node, st, std::max(columns_width(st, best, true), best_across) + pad, pad, max_w, true, depth > 0);
     }
 
     float compute_intrinsic_width(const Node* node, float max_w, int depth = 0, bool unconstrained = false,
@@ -3985,7 +3988,7 @@ struct LayoutCtx {
 
         // General block / inline-block / table-cell / inline intrinsic max-content width:
         // stack block children vertically (max) and accumulate inline siblings horizontally (sum), breaking on <br> / '\n'.
-        float max_line_w = 0.0f;
+        float max_line_w = 0.0f, across_w = 0.0f; // the other one of elements across all columns
         float cur_line_w = 0.0f;
         float end_space_w = -1.0f; // of a collapsible space at the end of the line so far
         bool line_begins = true;    // nothing is in the line that keeps a space, not even without a width
@@ -4108,7 +4111,8 @@ struct LayoutCtx {
                     cw = compute_intrinsic_width(n, avail_c, d + 1, unconstrained, &c_indep);
                     if (!c_indep) indep = false;
                 }
-                max_line_w = std::max(max_line_w, cw + nmar);
+                float& to = nst.column_span_all && n->parent == node && has_columns(st) ? across_w : max_line_w;
+                to = std::max(to, cw + nmar);
                 return;
             }
 
@@ -4140,7 +4144,7 @@ struct LayoutCtx {
         for (const Node* ch : root_chs) measure_rec(ch, depth + 1);
         measure_generated(node, st.after_style);
         flush_line();
-        float total = max_line_w + pad;
+        float total = std::max(columns_width(st, max_line_w, false), across_w) + pad;
         return clamp_intrinsic_w(node, st, total, pad, max_w, unconstrained, depth > 0);
     }
 
@@ -4453,9 +4457,9 @@ struct LayoutCtx {
                     if (ci.node->is_text()) continue;
                     // When inflexible (grow==0 && shrink==0) and already laid out at natural height,
                     // skip any redundant forced-height pass.
-                    if (ci.laid && !ci.has_def_basis && ci.grow == 0.0f && ci.shrink == 0.0f) continue;
+                    if (ci.laid && !ci.has_def_basis && ci.grow == 0.0f && ci.shrink == 0.0f && !(base_h >= 0.0f && awaits_height(*ci.laid))) continue;
                     bool needs_forced = (has_main_h || ci.has_def_basis) &&
-                                        (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f);
+                                        (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f || (base_h >= 0.0f && awaits_height(*ci.laid)));
                     if (needs_forced) {
                         if (ci.laid && target_h[i] >= ci.laid->border_box.h && !box_depends_on_forced_h(*ci.laid)) {
                             // Growing block/leaf box whose layout does not depend on forced height: stretch in-place
@@ -4618,7 +4622,7 @@ struct LayoutCtx {
             fi.node = n;
             if (n->is_text()) {
                 fi.min_w = compute_min_content_width(n, content_w);
-                fi.basis = std::max(fi.min_w, std::min(content_w, text_item_width(n)));
+                fi.basis = std::max(fi.min_w, text_item_width(n));
                 fi.hypo = fi.basis;
             } else {
                 const auto& cst = style_of(n);
@@ -4681,8 +4685,6 @@ struct LayoutCtx {
                 fi.min_w = std::max(fi.min_w, hpb);
                 if (fi.max_w < fi.min_w) fi.max_w = fi.min_w;
 
-                const bool unc_basis = (cst.flex_shrink <= 0.0f) ||
-                                       (cst.flex_basis.is_auto() && cst.width.unit == Length::Unit::MaxContent);
                 if (!cst.flex_basis.is_auto() && !cst.flex_basis.is_intrinsic()) {
                     fi.basis = len(cst.flex_basis, content_w, cst.font_size);
                     if (cst.box_sizing == BoxSizing::ContentBox) fi.basis += hpb;
@@ -4694,7 +4696,7 @@ struct LayoutCtx {
                 } else if (cst.width.unit == Length::Unit::MinContent) {
                     fi.basis = compute_min_content_width(n, content_w);
                 } else {
-                    fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : fills_room(n, cst) ? filled_width(n, cst, content_w, base_h, hpb) : compute_intrinsic_width(n, content_w, 0, unc_basis);
+                    fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : fills_room(n, cst) ? filled_width(n, cst, content_w, base_h, hpb) : compute_intrinsic_width(n, content_w, 0, cst.width.unit != Length::Unit::FitContent); // 9.2.3: also if it does not fit
                 }
                 fi.basis = std::max(hpb, fi.basis);
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
@@ -4726,7 +4728,7 @@ struct LayoutCtx {
             for (size_t i = 0; i < line.size(); ++i) {
                 auto& fi = line[i];
                 if (fi.node->is_text()) {
-                    fi.laid = text_item_box(st, fi.node, std::max(1.0f, target_w[i]), false);
+                    fi.laid = text_item_box(st, fi.node, std::max(1.0f, target_w[i]), true);
                 } else {
                     // CSS Flexbox L1 §9.8: single-line flex container with definite cross size gives
                     // stretched auto-height items a definite cross size before laying out their children.
@@ -5247,7 +5249,7 @@ struct LayoutCtx {
         for (const TrackNeed& need : needs) {
             if (need.span != 1) continue;
             Track& k = t[need.at];
-            if (k.lo != Kind::Fixed) k.base = std::max(k.base, k.lo == Kind::Max ? need.max : k.lo == Kind::Min || (tight && k.fr < 0.0f) ? need.min : need.least);
+            if (k.lo != Kind::Fixed) k.base = std::max(k.base, k.lo == Kind::Max ? need.max : k.lo == Kind::Min ? need.min : need.least);
             if (k.hi != Kind::Fixed) k.limit = std::max(k.limit == kInf ? 0.0f : k.limit, k.hi == Kind::Min ? need.min : std::min(need.max, k.fit));
         }
         for (Track& k : t) k.limit = std::max(k.limit, k.base);
@@ -5268,7 +5270,7 @@ struct LayoutCtx {
                 for (size_t j = first; j < end; ++j) {
                     const TrackNeed& need = needs[j];
                     std::vector<size_t> to, beyond;
-                    float extra = (pass == 0 ? (tight && !fr ? need.min : need.least) : pass == 1 || pass == 3 ? need.min : need.max) - gaps_in(need.span);
+                    float extra = (pass == 0 ? need.least : pass == 1 || pass == 3 ? need.min : need.max) - gaps_in(need.span);
                     for (size_t i = need.at; i < need.at + need.span; ++i) {
                         const Track& k = t[i];
                         extra -= limits && k.limit != kInf ? k.limit : k.base;
@@ -5767,7 +5769,7 @@ struct LayoutCtx {
             }
             // CSS Grid 6.2: percentages refer to the area once its height is known
             const ComputedStyle& own = style_of(pl.node);
-            if (!pl.needs_sg_row_pass2 && std::fabs(pl.given_h - cell_h) > 0.5f && (relative_to_container(own.height) || relative_to_container(own.min_height) || relative_to_container(own.max_height))) {
+            if (!pl.needs_sg_row_pass2 && std::fabs(pl.given_h - cell_h) > 0.5f && (relative_to_container(own.height) || relative_to_container(own.min_height) || relative_to_container(own.max_height) || has_pct_offset(own))) {
                 pl.pending_abs.clear();
                 pl.pending_fixed.clear();
                 auto* saved_a = std::exchange(cur_pending_abs, &pl.pending_abs);
@@ -5880,6 +5882,7 @@ struct LayoutCtx {
         std::vector<TableCell> cells; // by row
         std::vector<const Node*> captions, columns; // columns: the <col> of each column that has one
         std::vector<std::pair<const Node*, size_t>> empty; // sections without rows, and the row that follows
+        const Node *head = nullptr, *foot = nullptr;
         size_t ncols = 0;
     };
 
@@ -5984,6 +5987,8 @@ struct LayoutCtx {
             else if (d == Display::TableRowGroup && n->tag == "tfoot" && !foot) foot = n;
             else body.push_back(n);
         }
+        g.head = head;
+        g.foot = foot;
         if (head) body.insert(body.begin(), head);
         if (foot) body.push_back(foot);
         add_section(body, nullptr);
@@ -6065,9 +6070,12 @@ struct LayoutCtx {
                 for (const Node* cn : cell.nodes) {
                     if (cn->is_element() && is_out_of_flow(style_of(cn))) continue;
                     mn = std::max(mn, compute_min_content_width(cn, avail));
-                    const float w = compute_intrinsic_width(cn, avail, 0, true);
-                    if (cn->is_element() && is_block_level(style_of(cn).display)) { mx = std::max(mx, w); line = 0.0f; }
-                    else mx = std::max(mx, line += w);
+                    const ComputedStyle* es = cn->is_element() ? &style_of(cn) : nullptr;
+                    const float w = compute_intrinsic_width(cn, avail, 0, true) + (es ? margins_w(*es) : 0.0f);
+                    const bool floats = es && es->float_mode != FloatMode::None;
+                    if (es && (floats ? es->clear_mode != ClearMode::None : is_block_level(es->display) || cn->tag == "br")) line = 0.0f;
+                    mx = std::max(mx, line += w);
+                    if (es && !floats && is_block_level(es->display)) line = 0.0f;
                 }
                 mx = std::max(mn, mx);
             }
@@ -6197,31 +6205,21 @@ struct LayoutCtx {
         s.after_style.reset();
     }
 
-    std::unique_ptr<LayoutBox> layout_anonymous_cell(const LayoutBox& table, const TableCell& c, float cw) {
+    // Not inlined: it has a BlockFlow
+    __attribute__((noinline)) std::unique_ptr<LayoutBox> layout_anonymous_cell(const LayoutBox& table, const TableCell& c, float cw, float h) {
         auto cell = std::make_unique<LayoutBox>();
         cell->node = table.node;
         anonymous_style(cell->style.edit(), table.style, Display::TableCell);
         cell->border_box = cell->content_box = {0.0f, 0.0f, cw, 0.0f};
-        float cy = 0.0f;
-        std::vector<InlineNode> batch;
-        auto flush = [&]() {
-            if (!batch.empty()) cy += layout_inline_group(*cell, batch, 0.0f, cy, cw, -1.0f);
-            batch.clear();
-        };
-        for (const Node* cn : c.nodes) {
-            const auto& cst = style_of(cn);
-            if (!cn->is_element() || is_out_of_flow(cst) || !(is_block_level(cst.display) || cst.float_mode != FloatMode::None || inline_has_block_descendant(cn))) {
-                batch.push_back(cn);
-                continue;
-            }
-            flush();
-            auto cb = layout_element_impl(cn, cw, -1.0f, 0.0f, cy, cst.float_mode != FloatMode::None, -1.0f);
-            if (!cb) continue;
-            cy = std::max(cy, cb->border_box.y + cb->border_box.h + cb->mar_b);
-            cell->children.push_back(std::move(cb));
+        std::vector<DeferredOof> deferred;
+        BlockFlow flow(*this, *cell, nullptr, h);
+        for (size_t i = 0; i < c.nodes.size(); ++i) flow.add_child(c.nodes, i, deferred);
+        flow.end_anonymous();
+        cell->border_box.h = cell->content_box.h = std::max(cell->content_box.h, h);
+        for (const DeferredOof& oof : deferred) {
+            auto* const to = style_of(oof.node).position == Position::Fixed ? cur_pending_fixed : cur_pending_abs;
+            if (to) to->push_back({cell.get(), oof.node, oof.static_dx, oof.static_dy, oof.right});
         }
-        flush();
-        cell->content_box.h = cell->border_box.h = cy;
         return cell;
     }
 
@@ -6243,9 +6241,34 @@ struct LayoutCtx {
             ctx.resolve_pending_oof(items, part->border_box, false, part);
         }
     };
+    float own_percent(const Node* part) const {
+        const Length h = part ? style_of(part).height : Length{};
+        return h.unit == Length::Unit::Percent ? std::max(0.0f, h.value / 100.0f) : 0.0f;
+    }
     float own_height(const Node* part) const {
         const ComputedStyle& st = style_of(part);
         return has_definite_h(st.height, -1.0f) ? std::max(0.0f, len(st.height, 0.0f, st.font_size)) : 0.0f;
+    }
+
+    struct Section { size_t first, end; float rows, h, own, pct; bool body; };
+    // Percentages come first, then the bodies, and of these the ones without a height
+    __attribute__((noinline)) static void raise_sections(std::vector<Section>& parts, float extra, float whole) {
+        float lack = 0.0f;
+        bool body = false;
+        for (const Section& p : parts) lack += std::max(0.0f, p.pct * whole - p.h);
+        const float part = lack > extra ? extra / lack : 1.0f;
+        for (Section& p : parts) p.h += std::max(0.0f, p.pct * whole - p.h) * part;
+        extra -= lack * part;
+        if (extra <= 0.0f) return;
+        for (const Section& p : parts) body = body || p.body;
+        // 2: no height of its own, 1: a length, 0: a percentage
+        const auto rank = [&](const Section& p) { return body && !p.body ? -1 : p.pct > 0.0f ? 0 : p.own > 0.0f ? 1 : 2; };
+        int best = -1;
+        for (const Section& p : parts) best = std::max(best, rank(p));
+        float sum = 0.0f;
+        size_t n = 0;
+        for (const Section& p : parts) if (rank(p) == best) sum += p.h, ++n;
+        for (Section& p : parts) if (rank(p) == best) p.h += extra * (sum > 0.0f ? p.h / sum : 1.0f / static_cast<float>(n));
     }
 
     // Lays the grid out in the content box; content_h is the height of the table, or negative
@@ -6294,9 +6317,11 @@ struct LayoutCtx {
         struct Laid { std::unique_ptr<LayoutBox> box; float w = 0.0f; std::vector<PendingOof> abs, fixed; };
         std::vector<Laid> laid(g.cells.size());
         std::vector<float> row_h(nrows, 0.0f), row_y(nrows);
+        std::vector<float> row_pct(nrows, 0.0f);
         std::vector<bool> row_set(nrows, false);
         for (size_t r = 0; r < nrows; ++r) {
             if (!g.rows[r].node) continue;
+            row_pct[r] = own_percent(g.rows[r].node);
             const auto& rst = style_of(g.rows[r].node);
             if (!has_definite_h(rst.height, -1.0f)) continue;
             row_h[r] = std::max(0.0f, len(rst.height, 0.0f, rst.font_size));
@@ -6309,7 +6334,7 @@ struct LayoutCtx {
             auto* saved_abs = std::exchange(cur_pending_abs, &l.abs);
             auto* saved_fixed = std::exchange(cur_pending_fixed, &l.fixed);
             l.box = g.cells[i].is_explicit ? layout_element_impl(g.cells[i].nodes[0], l.w, -1.0f, 0.0f, 0.0f, false, l.w, h)
-                                           : layout_anonymous_cell(box, g.cells[i], l.w);
+                                           : layout_anonymous_cell(box, g.cells[i], l.w, h);
             cur_pending_abs = saved_abs;
             cur_pending_fixed = saved_fixed;
         };
@@ -6328,18 +6353,40 @@ struct LayoutCtx {
             const TableCell& c = g.cells[i];
             if (!laid[i].box) continue;
             if (c.rowspan > 1) { tall.push_back(i); continue; }
+            if (c.is_explicit) row_pct[c.row] = std::max(row_pct[c.row], own_percent(c.nodes[0]));
             if (c.is_explicit && has_definite_h(laid[i].box->style->height, -1.0f) && len(laid[i].box->style->height, 0.0f, 16.0f) > 0.0f) row_set[c.row] = true;
             row_h[c.row] = std::max(row_h[c.row], laid[i].box->border_box.h + (by_line(i) ? std::max(0.0f, base[c.row] - item_baseline(*laid[i].box)) : 0.0f));
         }
-        // Adds `extra` to rows [first, end): to those without a height of their own, by their heights
-        auto raise_rows = [&](size_t first, size_t end, float extra) {
-            float weight = 0.0f;
-            size_t open = 0;
-            for (size_t r = first; r < end; ++r) open += !row_set[r];
-            const size_t n = open ? open : end - first;
-            for (size_t r = first; r < end; ++r) if (!open || !row_set[r]) weight += row_h[r];
-            for (size_t r = first; r < end; ++r)
-                if (!open || !row_set[r]) row_h[r] += extra * (weight > 0.0f ? row_h[r] / weight : 1.0f / static_cast<float>(n));
+        // Adds `extra` to rows [first, end), those with percentages first; `whole`: what these refer to, negative if nothing
+        auto raise_rows = [&](size_t first, size_t end, float extra, float whole) {
+            if (whole >= 0.0f) {
+                std::vector<float> lack(end - first, 0.0f);
+                float sum = 0.0f, left = 1.0f;
+                for (size_t r = first; r < end; ++r) {
+                    const float pct = std::min(left, row_pct[r]);
+                    left -= pct;
+                    sum += lack[r - first] = std::max(0.0f, pct * whole - row_h[r]);
+                }
+                const float part = sum > extra ? extra / sum : 1.0f;
+                for (size_t r = first; r < end; ++r) row_h[r] += lack[r - first] * part;
+                extra -= sum * part;
+                if (extra <= 0.0f) return;
+            }
+            const auto open = [&](size_t r) { return !row_set[r] && (whole < 0.0f || row_pct[r] <= 0.0f); };
+            float all = 0.0f, flexible = 0.0f;
+            size_t empty = 0;
+            for (size_t r = first; r < end; ++r) {
+                all += row_h[r];
+                if (open(r)) flexible += row_h[r];
+                empty += open(r) && row_h[r] <= 0.0f;
+            }
+            if (whole < 0.0f && all <= 0.0f) row_h[end - 1] += extra; // only cells over more rows
+            else if (flexible <= 0.0f && empty)
+                for (size_t r = first; r < end; ++r) row_h[r] += open(r) && row_h[r] <= 0.0f ? extra / static_cast<float>(empty) : 0.0f;
+            else
+                for (size_t r = first; r < end; ++r)
+                    if (all <= 0.0f) row_h[r] += extra / static_cast<float>(end - first);
+                    else if (flexible <= 0.0f || open(r)) row_h[r] += extra * row_h[r] / (flexible > 0.0f ? flexible : all);
         };
         auto span_h = [&](const TableCell& c) {
             float h = 0.0f;
@@ -6349,29 +6396,26 @@ struct LayoutCtx {
         std::stable_sort(tall.begin(), tall.end(), [&](size_t a, size_t b) { return g.cells[a].rowspan < g.cells[b].rowspan; });
         for (size_t i : tall) {
             const float extra = laid[i].box->border_box.h - span_h(g.cells[i]);
-            if (extra > 0.0f) raise_rows(g.cells[i].row, g.cells[i].row + g.cells[i].rowspan, extra);
+            if (extra > 0.0f) raise_rows(g.cells[i].row, g.cells[i].row + g.cells[i].rowspan, extra, -1.0f);
         }
-        // CSS Tables 3 9.3: the height of a section is for all of its rows
-        bool sized = false, flexible = false; // some sections have a height; some rows are in none of these
+        // CSS Tables 3 9.3: the height of a table is for its sections, and that of a section for all of its rows
+        std::vector<Section> sections;
+        float total = nrows ? t.gap_y[nrows] : 0.0f;
         for (size_t r = 0, end; r < nrows; r = end) {
+            const Node* const part = g.rows[r].section;
             float h = row_h[r];
-            for (end = r + 1; end < nrows && g.rows[end].section == g.rows[r].section; ++end) h += row_h[end] + t.gap_y[end];
-            const float own = g.rows[r].section ? own_height(g.rows[r].section) : 0.0f;
-            (own > 0.0f ? sized : flexible) = true;
-            if (own <= h) continue;
-            std::fill(row_set.begin() + static_cast<ptrdiff_t>(r), row_set.begin() + static_cast<ptrdiff_t>(end), true);
-            raise_rows(r, end, own - h);
+            for (end = r + 1; end < nrows && g.rows[end].section == part; ++end) h += row_h[end] + t.gap_y[end];
+            const float own = part ? own_height(part) : 0.0f;
+            sections.push_back({r, end, h, std::max(h, own), own, own_percent(part), !part || (part != g.head && part != g.foot)});
+            total += t.gap_y[r] + sections.back().h;
         }
-        if (sized && flexible)
-            for (size_t r = 0; r < nrows; ++r) row_set[r] = g.rows[r].section && own_height(g.rows[r].section) > 0.0f;
-        float total = 0.0f;
-        for (float h : row_h) total += h;
-        for (float gap : t.gap_y) total += gap;
         for (const auto& [n, before] : g.empty) total += own_height(n);
-        if (content_h > total) {
-            raise_rows(0, nrows, content_h - total);
+        if (float extra = content_h - total; content_h >= 0.0f && extra > 0.0f && nrows) {
+            raise_sections(sections, extra, content_h - t.gap_y[0] - t.gap_y[nrows]);
             total = content_h;
         }
+        for (const Section& part : sections)
+            if (part.h > part.rows) raise_rows(part.first, part.end, part.h - part.rows, content_h >= 0.0f || part.own > 0.0f ? part.h : -1.0f);
         float y = content_y;
         std::vector<float> empty_y;
         const auto pass_empty = [&](size_t r) {
@@ -6439,7 +6483,7 @@ struct LayoutCtx {
                 if (!l.box) continue;
                 const float h = span_h(c), extra = h - l.box->border_box.h;
                 if (extra > 0.0f) {
-                    if (c.is_explicit && (l.box->has_abs_children || has_pct_height_descendant(*l.box))) lay_cell(cell, h);
+                    if ((c.is_explicit && l.box->has_abs_children) || has_pct_height_descendant(*l.box)) lay_cell(cell, h);
                     else { l.box->border_box.h += extra; l.box->content_box.h += extra; }
                 }
                 if (c.is_explicit) {
@@ -6500,16 +6544,21 @@ struct LayoutCtx {
     __attribute__((noinline)) void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
         if ((is_inline_content(pst) && !is_table_part(pst->display)) || is_oof_content(pst)) batch.push_back({node, pst.get()});
     }
-    // A control has its content in the middle of its height
+    // A control has its content in the middle of its height, or from its top on if it is higher
     __attribute__((noinline)) void center_content(LayoutBox& box, float natural_h, std::vector<DeferredOof>& deferred) const {
-        const float dy = (box.content_box.h - natural_h) * 0.5f;
+        const float dy = std::max(0.0f, box.content_box.h - natural_h) * 0.5f;
         shift_content(box, dy);
         for (auto& oof : deferred) oof.static_dy += dy;
     }
     __attribute__((noinline)) float table_min_width(const Node* table, const ComputedStyle& st, float avail) {
         return measure_table(build_table(table), st, avail).min_sum;
     }
-    __attribute__((noinline)) void layout_table_of(LayoutBox& box, const Node* table, float x, float y, float w, float h) {
+    __attribute__((noinline)) void layout_table_of(LayoutBox& box, const Node* table, float x, float y, float w, float h, float containing_h) {
+        const ComputedStyle& st = box.style;
+        if (has_definite_h(st.min_height, containing_h)) {
+            const float edges = st.box_sizing == BoxSizing::BorderBox ? box.pad_t + box.pad_b + st.border_top + st.border_bottom : 0.0f;
+            h = std::max(h, len(st.min_height, std::max(0.0f, containing_h), st.font_size) - edges);
+        }
         layout_table(box, build_table(table), x, y, w, h);
     }
     // The parts of a table from children[i] on, up to the last one; returns the y below them
@@ -6551,29 +6600,66 @@ struct LayoutCtx {
         box.children.push_back(std::move(lb));
         return *it;
     }
-    // The room beside the floats at y
-    __attribute__((noinline)) static void float_bounds(const FloatList& floats, const Rect& in, float y, float& left, float& right) {
+    // The room beside the floats at y, or for the height h from there
+    __attribute__((noinline)) static void float_bounds(const FloatList& floats, const Rect& in, float y, float& left, float& right, float h = 0.0f) {
         left = in.x;
         right = in.x + in.w;
-        floats.narrow(y, left, right);
+        floats.narrow(y, left, right, h);
     }
     // CSS 2.1 9.5: a block with a context of its own stands beside the floats, or below if it is too wide
-    __attribute__((noinline)) void beside_floats(const Node* ch, const FloatList& floats, const Rect& in, float& top, float& bx, float& bw) {
+    __attribute__((noinline)) void beside_floats(const Node* ch, const FloatList& floats, const Rect& in, float child_ch, float& top, float& bx, float& bw) {
         const ComputedStyle& cst = style_of(ch);
-        const bool fixed_w = has_forced_width(ch, cst);
+        const bool fixed_w = has_forced_width(ch, cst) && cst.width.unit != Length::Unit::FitContent, centred = cst.margin.right.is_auto();
         const float ml = cst.margin.left.is_auto() ? 0.0f : len(cst.margin.left, in.w, cst.font_size);
-        const float mr = cst.margin.right.is_auto() ? 0.0f : len(cst.margin.right, in.w, cst.font_size);
-        const float need = fixed_w || cst.display == Display::Table ? compute_min_content_width(ch, in.w) : 1.0f;
+        const float mr = centred ? 0.0f : len(cst.margin.right, in.w, cst.font_size);
+        const float need = least_width(ch, in.w);
         constexpr float kNone = std::numeric_limits<float>::infinity();
-        for (float below = kNone, lx, rx;; top = below) {
-            float_bounds(floats, in, top, lx, rx);
-            bx = std::max(in.x, lx - std::max(0.0f, ml));
-            const float room = std::min(in.x + in.w, rx + std::max(0.0f, mr)) - bx;
-            below = floats.next_bottom(top, true);
-            if (room - ml - mr < need - 0.5f && below != kNone) continue;
-            if (!fixed_w) bw = room;
-            return;
+        const float x = bx, w = bw;
+        for (float h = 0.0f, lx, rx, llx, lrx;;) {
+            float_bounds(floats, in, top, lx, rx, h);
+            bx = x;
+            bw = w;
+            if (lx > in.x || rx < in.x + in.w) {
+                const float from = std::max(lx, in.x + ml), room = std::max(0.0f, std::min(rx, in.x + in.w - mr) - from);
+                const float below = floats.next_bottom(top, true, h);
+                if (room < need - 0.5f && below != kNone) {
+                    top = below;
+                    continue;
+                }
+                bx = from - ml;
+                if (!fixed_w) bw = room + ml + mr;
+                else if (cst.margin.left.is_auto()) bx -= (in.w - room) * (centred ? 0.5f : 1.0f); // it is put into in.w
+            }
+            // Its height tells whether it reaches floats further down that leave less room
+            float_bounds(floats, in, top, llx, lrx, kNone);
+            if (llx <= lx && lrx >= rx) return;
+            const float high = trial_height(ch, bw, child_ch, bx, top);
+            float_bounds(floats, in, top, llx, lrx, high);
+            if (high <= h || (llx <= lx && lrx >= rx)) return;
+            h = high;
         }
+    }
+    // The least border box that a block needs in in_w
+    float least_width(const Node* n, float in_w) {
+        const ComputedStyle& st = style_of(n);
+        const float pb = len(st.padding.left, in_w, st.font_size) + len(st.padding.right, in_w, st.font_size) + st.border_left + st.border_right;
+        const float sides = st.box_sizing == BoxSizing::ContentBox ? pb : 0.0f;
+        const auto given = [](const Length& l) { return !l.is_auto() && !l.is_intrinsic(); };
+        float w = st.display == Display::Table || (!given(st.width) && has_forced_width(n, st)) ? compute_min_content_width(n, in_w) : pb;
+        if (given(st.width)) w = std::max(w, len(st.width, in_w, st.font_size) + sides);
+        if (given(st.max_width) && st.display != Display::Table) w = std::min(w, len(st.max_width, in_w, st.font_size) + sides);
+        if (given(st.min_width)) w = std::max(w, len(st.min_width, in_w, st.font_size) + sides);
+        return std::max(w, pb);
+    }
+    __attribute__((noinline)) float trial_height(const Node* ch, float w, float child_ch, float x, float y) {
+        std::vector<PendingOof> unused;
+        auto* const abs = std::exchange(cur_pending_abs, &unused);
+        auto* const fixed = std::exchange(cur_pending_fixed, &unused);
+        FloatList none;
+        const auto b = layout_element_impl(ch, w, child_ch, x, y, false, -1.0f, -1.0f, &none);
+        cur_pending_abs = abs;
+        cur_pending_fixed = fixed;
+        return b ? b->border_box.h : 0.0f;
     }
     float place_captions_below(LayoutBox& box) const {
         const float from = box.border_box.y + box.border_box.h;
@@ -6900,7 +6986,7 @@ struct LayoutCtx {
             const MarginSet margins = ctx.top_margins(ch, box.content_box.w);
             const float hypo = cur_y + gap_with(margins);
             BlockPlace at = place(cst, &margins);
-            if (!floats.empty() && ctx.is_bfc_root(ch, cst)) ctx.beside_floats(ch, floats, box.content_box, at.top, at.x, at.w);
+            if (!floats.empty() && ctx.is_bfc_root(ch, cst)) ctx.beside_floats(ch, floats, box.content_box, child_ch, at.top, at.x, at.w);
             at.cleared = at.top > hypo;
             hand_trim(ch);
             trim_first = false;
@@ -7043,6 +7129,13 @@ struct LayoutCtx {
             offset_tree(*b, x - b->border_box.x, y);
             box.children.push_back(std::move(b));
         }
+        // Of an anonymous box, whose node is that of another one
+        void end_anonymous() {
+            flush(nullptr, true);
+            end_margins();
+            cur_y = std::max(cur_y, own_floats.lowest_bottom(ClearMode::Both));
+            box.content_box.h = std::max(0.0f, cur_y - box.content_box.y);
+        }
         // ::after, and the margins at the end; `open`: nothing keeps them inside
         __attribute__((noinline)) void end(bool open) {
             const ComputedStyle& st = style();
@@ -7074,6 +7167,19 @@ struct LayoutCtx {
         const float gap = column_gap_of(st, content_w), w = std::max(1.0f, len(st.column_width, content_w, st.font_size));
         const int fit = static_cast<int>(std::max(1.0f, std::floor((content_w + gap + 0.01f) / (w + gap))));
         return st.column_count > 0 ? std::min(st.column_count, fit) : fit;
+    }
+    static bool has_columns(const ComputedStyle& st) {
+        return (st.column_count > 0 || !st.column_width.is_auto()) && st.writing_mode == WritingMode::HorizontalTb &&
+               (st.display == Display::Block || st.display == Display::InlineBlock || st.display == Display::ListItem || st.display == Display::TableCell);
+    }
+    // Width of all columns when one is as wide as its content, w; a column-width is taken as far as it helps
+    float columns_width(const ComputedStyle& st, float w, bool min) const {
+        if (!has_columns(st)) return w;
+        const int count = std::max(1, st.column_count);
+        const float all = static_cast<float>(count) * w + static_cast<float>(count - 1) * column_gap_of(st, 0.0f);
+        if (st.column_width.is_auto()) return all;
+        const float own = len(st.column_width, 0.0f, st.font_size);
+        return min ? std::min(w, own) : all + static_cast<float>(count) * std::max(0.0f, own - w);
     }
     float column_gap_of(const ComputedStyle& st, float content_w) const { return st.col_gap_explicit ? gap_of(st.col_gap, content_w, st) : st.font_size; }
 
@@ -7581,9 +7687,9 @@ struct LayoutCtx {
             border_w = forced_width_clamp(node, forced_border_w, st, containing_w);
         } else if (st.width.is_intrinsic()) {
             float avail_w = std::max(0.0f, room_w - box->mar_l - box->mar_r);
-            border_w = (st.width.unit == Length::Unit::MinContent)
-                ? compute_min_content_width(node, avail_w)
-                : compute_intrinsic_width(node, avail_w, 0, st.width.unit == Length::Unit::MaxContent);
+            const Length::Unit by = st.width.unit;
+            border_w = by == Length::Unit::MaxContent || is_replaced ? compute_intrinsic_width(node, avail_w, 0, true)
+                     : by == Length::Unit::MinContent ? compute_min_content_width(node, avail_w) : fit_content_width(node, avail_w);
         } else if (!st.width.is_auto()) {
             float w = len(st.width, containing_w, st.font_size);
             border_w = (st.box_sizing == BoxSizing::BorderBox) ? w : (w + horiz_pb);
@@ -7705,7 +7811,7 @@ struct LayoutCtx {
             const bool ratio = natural_size(node, w, h, ratio_only);
             if (has_definite_h(st.height, containing_h)) {
                 h = std::max(0.0f, len(st.height, std::max(0.0f, containing_h), st.font_size) - (st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f));
-            } else if (ratio && w > 0.0f && content_w > 0.0f) {
+            } else if (ratio && w > 0.0f) {
                 h = st.aspect_ratio > 0.0f && st.ratio_of_border_box() ? ratio_height(*box, st) : content_w * h / w;
             }
             box->content_box.h = h;
@@ -7806,7 +7912,7 @@ struct LayoutCtx {
                 min_h = std::max(0.0f, len(st.min_height, std::max(0.0f, containing_h), st.font_size) - (st.box_sizing == BoxSizing::BorderBox ? vert_pb : 0.0f));
             layout_grid(*box, content_x, content_y, content_w, known_h ? child_ch : -1.0f, min_h, deferred_out_of_flow, subgrid);
         } else if (st.display == Display::Table) {
-            layout_table_of(*box, node, content_x, content_y, content_w, child_ch);
+            layout_table_of(*box, node, content_x, content_y, content_w, child_ch, containing_h);
         } else if (const int columns = st.display == Display::Block || st.display == Display::InlineBlock || st.display == Display::ListItem || st.display == Display::TableCell
                                            ? column_count_of(st, content_w) : 1; columns > 1) {
             const bool known_h = ratio_h || forced_border_h >= 0.0f || has_definite_h(st.height, containing_h);
@@ -8678,7 +8784,7 @@ float normal_line_height(const FontMetrics& m) {
     return std::round(m.ascent) + std::round(m.descent) + std::max(0.0f, m.line_height - m.ascent - m.descent);
 }
 
-bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* lines) const {
+bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* lines, bool whole) const {
     const auto unite = [](Rect& out, const Rect& r, bool found) {
         const float x1 = found ? std::max(out.x + out.w, r.x + r.w) : r.x + r.w, y1 = found ? std::max(out.y + out.h, r.y + r.h) : r.y + r.h;
         out.x = found ? std::min(out.x, r.x) : r.x;
@@ -8718,7 +8824,7 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
     };
     bool found = false;
     auto add = [&](const Rect& r) {
-        if (!found || out.empty() || !r.empty()) unite(out, r, found && !out.empty()); // CSSOM View 6: those without a size do not count
+        if (!found || whole || out.empty() || !r.empty()) unite(out, r, found && (whole || !out.empty())); // CSSOM View 6: those without a size do not count
         found = true;
         if (!lines) return;
         // The same line: they overlap by more than half of the lower one
@@ -8728,6 +8834,14 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         else if (last->w <= 0.0f) *last = r;
         else if (r.w > 0.0f && r.x < last->x + last->w + 0.5f && r.x + r.w > last->x - 0.5f) unite(*last, r, true);
         else if (r.w > 0.0f) lines->push_back(r); // other text is between them
+    };
+    // An element has a line before and after each group of blocks in it, if only an empty one
+    bool on_line = false;
+    const LayoutBox* blocks = nullptr;
+    const auto add_empty = [&](const LayoutBox& b, bool under) {
+        const TextAlign align = used_text_align(block->style->text_align, block->style->direction);
+        const float at = align == TextAlign::Center ? 0.5f : align == TextAlign::Right ? 1.0f : 0.0f;
+        add({b.border_box.x + b.border_box.w * at, b.border_box.y + (under ? b.border_box.h : 0.0f), 0.0f, 0.0f});
     };
     std::vector<const LayoutBox*> todo;
     for (const LayoutBox* p = block; p; p = p->next_part) todo.push_back(p);
@@ -8741,11 +8855,17 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         }
         const size_t next = todo.size();
         for (const auto& ch : b->children) {
-            if (own || ch->block_part ? ch->inline_fragment && ch->node == target : ch->node != block->node && inside(ch->node)) add(ch->border_box);
+            if (own || ch->block_part ? ch->inline_fragment && ch->node == target : ch->node != block->node && inside(ch->node)) {
+                if (ch->block_part && !on_line) add_empty(*ch, false);
+                on_line = !ch->block_part;
+                blocks = ch->block_part ? ch.get() : nullptr;
+                add(ch->border_box);
+            }
             else if (ch->inline_fragment || ch->node == block->node || ch->style->display == Display::TableRow || ch->style->display == Display::TableRowGroup) todo.push_back(ch.get());
         }
         std::reverse(todo.begin() + static_cast<std::ptrdiff_t>(next), todo.end());
     }
+    if (blocks) add_empty(*blocks, true);
     return found;
 }
 

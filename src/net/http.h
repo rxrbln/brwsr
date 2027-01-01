@@ -11,6 +11,7 @@
 #include "net/tls.h"
 #include "core/defaults.h"
 
+#include <atomic>
 #include <cstdint>
 #include <deque>
 #include <climits>
@@ -25,7 +26,6 @@
 #include <vector>
 
 #ifndef BRWSR_KRNL
-#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -265,7 +265,7 @@ public:
     // Speculative resource hints & zero-latency async completion wakeup callback.
     void prefetch_dns(const std::string& host);
     void preconnect(const std::string& url);
-    void prefetch(HttpRequest req);
+    std::shared_ptr<const std::atomic<bool>> prefetch(HttpRequest req); // true once the answer is there or will not come
     void set_async_complete_callback(std::function<void()> cb);
 
     // For tests: called between the look at an idle HTTP/1 connection and its use; set before the first request
@@ -361,6 +361,7 @@ private:
         AsyncJobKind kind = AsyncJobKind::Normal;
         std::string cache_key;
         Hop hop; // Revalidate only
+        std::shared_ptr<std::atomic<bool>> done; // Prefetch only
     };
     struct CacheEntry {
         std::shared_ptr<const HttpResponse> response;

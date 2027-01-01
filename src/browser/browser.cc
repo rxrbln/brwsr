@@ -1966,7 +1966,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         auto in = [&](const LayoutBox* layout, const StyleMap& styles, float sx, float sy) {
             Rect r;
             if (const auto st = styles.find(n); st != styles.end() && st->second.display == Display::Contents) return false; // no box
-            if (!layout || !(on_screen ? layout->screen_rect(n, r, lines) : layout->node_rect(n, r, lines))) return false;
+            if (!layout || !(on_screen ? layout->screen_rect(n, r, lines) : layout->node_rect(n, r, lines, true))) return false;
             scrolled_by(*layout, styles, n, sx, sy);
             x = r.x - sx;
             y = r.y - sy;
@@ -5117,6 +5117,7 @@ void Browser::start_loose_images() {
 
 bool Browser::drain_async_fetches() {
     start_loose_images();
+    take_arrived_fonts();
     bool any_download_done = false;
     if (_bg_downloads) {
         std::vector<DownloadRecord> bg_done;
@@ -6101,6 +6102,7 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
                     continue;
                 }
                 ++ran;
+                take_arrived_fonts();
                 std::string err;
                 std::optional<JsEngine::RunningScript> running(std::in_place, _js, cur_node, slot.is_module);
                 std::optional<DocumentParser::ScriptRun> written;
@@ -7495,8 +7497,16 @@ void Browser::request_wanted_fonts() {
     }
     const size_t before = _requested_fonts.size();
     take_wanted_fonts(_requested_fonts);
-    for (size_t i = before; i < _requested_fonts.size(); ++i) _http.prefetch(_requested_fonts[i].req);
+    for (size_t i = before; i < _requested_fonts.size(); ++i) _requested_fonts[i].done = _http.prefetch(_requested_fonts[i].req);
 #endif
+}
+
+// Those whose requests have ended are for the next script, as they are in a window
+void Browser::take_arrived_fonts() {
+    std::vector<FontLoad> arrived, rest;
+    for (FontLoad& l : _requested_fonts) (l.done && l.done->load(std::memory_order_acquire) ? arrived : rest).push_back(std::move(l));
+    _requested_fonts = std::move(rest);
+    if (!arrived.empty()) load_fonts(arrived);
 }
 
 bool Browser::load_wanted_fonts() {
@@ -7508,6 +7518,11 @@ bool Browser::load_wanted_fonts() {
         return false;
     }
     if (loads.empty()) return false;
+    load_fonts(loads);
+    return true;
+}
+
+void Browser::load_fonts(std::vector<FontLoad>& loads) {
     std::vector<HttpRequest> reqs;
     for (FontLoad& l : loads) reqs.push_back(std::move(l.req));
     const auto fetched = _http.fetch_batch_shared(reqs, 8);
@@ -7523,7 +7538,6 @@ bool Browser::load_wanted_fonts() {
             if (const ResourceScope scope = resource_scope(of->second.frame); scope.doc) scope.doc->dirty_layout = true;
     }
     note_glyph_units();
-    return true;
 }
 
 namespace {

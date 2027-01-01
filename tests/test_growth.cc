@@ -120,7 +120,7 @@ void test_floats() {
     Page p("<style>.f { float: left; width: 100px; height: 20px } .r { float: right } .t { height: 50px } .b { overflow: hidden; height: 10px }</style>"
            "<div class='f t'></div><div class='f r'></div><div class='f'></div><div class=f></div><div class='f' style='width: 250px'></div><div class='f r' style='clear: left'></div><div class=b></div>"
            "<div style='margin-top: 100px'><div class=f></div><div class=b style='clear: both'></div></div>");
-    CHECK(p.expect(place, "0,0 300,0 100,0 200,0 100,20 300,50 350,20 0,130 0,150"));
+    CHECK(p.expect(place, "0,0 300,0 100,0 200,0 100,20 300,50 300,0 0,110 0,130"));
     // Lines beside floats, and below when they are too narrow
     Page q("<style>.f { float: left; width: 350px; height: 30px } i { display: inline-block; width: 60px; height: 10px }</style><div class=f></div><div class=f></div><i id=w></i>");
     CHECK(q.expect("w.getBoundingClientRect().left + ' ' + (w.getBoundingClientRect().top >= 60)", "0 true"));

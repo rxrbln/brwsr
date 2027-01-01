@@ -61,6 +61,18 @@ size_t css_long_token_end(std::string_view s, size_t i, bool* bad) {
     return skip_token(s, i, open, bad);
 }
 
+size_t css_block_end(std::string_view s, size_t i, bool* closed, bool* bad) {
+    std::string open;
+    do {
+        const char c = s[i];
+        if (c == '(' || c == '[' || c == '{') open += c == '(' ? ')' : c == '[' ? ']' : '}';
+        else if (!open.empty() && c == open.back()) open.pop_back();
+        i = css_token_end(s, i, bad);
+    } while (i < s.size() && !open.empty());
+    if (closed) *closed = open.empty();
+    return i;
+}
+
 std::vector<CssItem> css_items(std::string_view s, bool in_block) {
     std::vector<CssItem> out;
     for (size_t i = skip_blank(s, 0); i < s.size(); i = skip_blank(s, i)) {

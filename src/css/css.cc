@@ -655,6 +655,17 @@ void note_inner_list(ComplexSelector& cs, ParsedPseudo& pp, const std::vector<Co
     }
 }
 
+// Whether a compound with :is(), :where() or `&` may match the shadow host, and whether nothing else
+void note_host(SimpleSelector& ss, const std::vector<ComplexSelector>& list) {
+    bool any = false, all = !list.empty();
+    for (const auto& isel : list) {
+        any |= isel.parts.back().has_host_pseudo;
+        all &= isel.parts.back().host_only;
+    }
+    ss.has_host_pseudo |= any;
+    ss.host_only |= all;
+}
+
 // Calls f with each trimmed part between top-level commas until it returns false; returns whether all passed.
 template <class F>
 bool split_selector_list(std::string_view input, F&& f) {
@@ -735,14 +746,8 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             if (nest && p == kNestPseudo) {
                 ss.pseudo_selectors[pi] = *nest;
                 const Specificity best = max_specificity(**nest);
-                bool any_host = false, all_host = true;
-                for (const auto& isel : **nest) {
-                    any_host |= isel.parts.back().has_host_pseudo;
-                    all_host &= isel.parts.back().host_only;
-                }
                 note_inner_list(cs, ss.parsed_pseudos[pi], **nest);
-                if (any_host) ss.has_host_pseudo = true;
-                if (all_host) ss.host_only = true;
+                note_host(ss, **nest);
                 for (int k = std::clamp<int>(ss.nest_refs, 1, 1023); k-- > 0;) spec.add(best);
                 cs.has_nest_ref = true;
                 continue;
@@ -750,7 +755,10 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             if (p.rfind("where(", 0) == 0 && p.back() == ')') {
                 // :where() has zero specificity; still pre-parse inner selector list once
                 ss.pseudo_selectors[pi] = parse_selector_list_cached(std::string_view(p).substr(6, p.size() - 7), depth + 1, nest, true);
-                if (ss.pseudo_selectors[pi]) note_inner_list(cs, ss.parsed_pseudos[pi], *ss.pseudo_selectors[pi]);
+                if (ss.pseudo_selectors[pi]) {
+                    note_inner_list(cs, ss.parsed_pseudos[pi], *ss.pseudo_selectors[pi]);
+                    note_host(ss, *ss.pseudo_selectors[pi]);
+                }
                 continue;
             }
             if ((p.rfind("not(", 0) == 0 || p.rfind("is(", 0) == 0) && p.back() == ')') {
@@ -762,6 +770,9 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
                     ss.pseudo_selectors[pi] = inner;
                     spec.add(max_specificity(*inner));
                     note_inner_list(cs, ss.parsed_pseudos[pi], *inner);
+                    SimpleSelector of_not;
+                    note_host(forgiving ? ss : of_not, *inner);
+                    ss.has_host_pseudo |= of_not.has_host_pseudo; // :not(:host(.x)) matches one without the class
                 }
                 continue;
             }
@@ -1600,15 +1611,10 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
             }
             if (p < dn && decl_text[p] == '{') {
                 std::string_view nsel = trim_view(decl_text.substr(seg_s, p - seg_s));
-                ++p;
-                size_t nb_s = p;
-                int nbd = 1;
-                while (p < dn && nbd > 0) {
-                    const char c = decl_text[p];
-                    p = css_token_end(decl_text, p);
-                    nbd += (c == '{') - (c == '}');
-                }
-                std::string_view nbody = decl_text.substr(nb_s, nbd > 0 ? dn - nb_s : p - nb_s - 1);
+                const size_t nb_s = p + 1;
+                bool closed = false;
+                p = css_block_end(decl_text, p, &closed);
+                std::string_view nbody = decl_text.substr(nb_s, p - nb_s - closed);
                 if (bad && !nsel.starts_with("@")) continue;
                 if (!nsel.empty() && nsel[0] != '@') {
                     nested_rules.push_back({nsel, nbody});
@@ -1702,7 +1708,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
     enum class Head : uint8_t { Layers, Imports, Namespaces, Rules } head = depth == 0 ? Head::Layers : Head::Rules;
     while (i < n) {
         while (i < n) {
-            if (is_ascii_space(s[i]) || s[i] == ';') { ++i; continue; }
+            if (is_ascii_space(s[i])) { ++i; continue; }
             if (depth == 0 && s[i] == '<' && s.substr(i, 4) == "<!--") { i += 4; continue; } // CSS Syntax 3 5.4.1
             if (depth == 0 && s[i] == '-' && s.substr(i, 3) == "-->") { i += 3; continue; }
             if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
@@ -1717,12 +1723,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
 
         if (s[i] == '@') {
             size_t start = i;
-            for (int parens = 0; i < n; i = css_token_end(s, i)) {
-                const char c = s[i];
-                if (c == '{' || (c == ';' && parens == 0)) break;
-                if (c == '(') ++parens;
-                else if (c == ')' && parens > 0) --parens;
-            }
+            while (i < n && s[i] != '{' && s[i] != ';') i = s[i] == '(' || s[i] == '[' ? css_block_end(s, i) : css_token_end(s, i);
             std::string prelude_clean_buf;
             std::string_view prelude = trim_view(s.substr(start, i - start));
             if (prelude.find("/*") != std::string_view::npos) {
@@ -1819,15 +1820,10 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                 }
                 continue;
             }
-            ++i;
-            size_t body_start = i;
-            int bd = 1;
-            while (i < n && bd > 0) {
-                const char c = s[i];
-                i = css_token_end(s, i);
-                bd += (c == '{') - (c == '}');
-            }
-            std::string_view body = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1); // the end of the sheet closes it, too
+            const size_t body_start = i + 1;
+            bool closed = false;
+            i = css_block_end(s, i, &closed);
+            std::string_view body = s.substr(body_start, i - body_start - closed); // the end of the sheet closes it, too
             if (head != Head::Rules) {
                 static constexpr std::string_view kBlocks[] = {"@media", "@supports", "@layer", "@font-face", "@keyframes", "@-webkit-keyframes", "@container", "@scope", "@property", "@page",
                                                                "@counter-style", "@font-feature-values", "@font-palette-values", "@starting-style", "@view-transition", "@position-try", "@function"};
@@ -1951,18 +1947,14 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
 
         size_t sel_start = i;
         bool bad = false;
-        while (i < n && s[i] != '{' && s[i] != '}') i = css_token_end(s, i, &bad);
-        if (i >= n || s[i] == '}') { if (i < n) ++i; continue; }
+        // CSS Syntax 3 5.5.3: everything up to the block, also a stray brace or semicolon, which makes it invalid
+        while (i < n && s[i] != '{') i = s[i] == '(' || s[i] == '[' ? css_block_end(s, i, nullptr, &bad) : css_token_end(s, i, &bad);
+        if (i >= n) break;
         std::string_view sel_text = s.substr(sel_start, i - sel_start);
-        ++i;
-        size_t body_start = i;
-        int bd = 1;
-        while (i < n && bd > 0) {
-            const char c = s[i];
-            i = css_token_end(s, i);
-            bd += (c == '{') - (c == '}');
-        }
-        std::string_view decl_text = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1);
+        const size_t body_start = i + 1;
+        bool closed = false;
+        i = css_block_end(s, i, &closed);
+        std::string_view decl_text = s.substr(body_start, i - body_start - closed);
         if (bad) continue;
         if (head != Head::Rules && is_valid_selector(sel_text)) head = Head::Rules;
         parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes, cur_containers, base, around);
@@ -3551,6 +3543,8 @@ bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
                               std::string_view doc_hash) {
     if (!slotted_node || !slotted_node->is_element() || !slot_node || sel.parts.empty()) return false;
     if (sel.parts.back().pseudo_element != PseudoElement::Slotted) return false;
+    // CSS Scoping 3.2.3: the nodes after flattening, so what is in a <slot> and not that itself
+    if (slotted_node->tag == "slot" && slotted_node->tree_root()->shadow_host) return false;
     return match_from(slot_node, sel, sel.parts.size() - 1, PseudoElement::Slotted,
                       {shadow_host, doc_hash, nullptr, slotted_node}) == Match::Yes;
 }

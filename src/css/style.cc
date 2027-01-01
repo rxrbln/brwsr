@@ -7458,7 +7458,7 @@ constexpr std::string_view kUaCss = R"CSS(
         area, base, basefont, datalist, head, link, meta, noembed, noframes, param, rp, script, style, template, title { display: none; }
         noscript, input[type="hidden" i], audio:not([controls]) { display: none !important; }
         [hidden], dialog:not([open]), [popover]:not(:popover-open) { display: none; }
-        picture, slot { display: contents; }
+        slot { display: contents; }
         html, body, address, article, aside, blockquote, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption, figure,
         footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, menu, nav, ol, optgroup, option, p, plaintext,
         pre, search, section, summary, ul, xmp { display: block; }
