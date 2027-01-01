@@ -35,6 +35,7 @@ R"JS(
     static fromMatrix(o) { const [m, flat] = _mxInit(o); return _mxSet(new this(), m, flat); }
     static fromFloat32Array(v) { return new this(v); }
     static fromFloat64Array(v) { return new this(v); }
+    scaleNonUniform(sx = 1, sy = 1) { return this.scale(sx, sy, 1); }
     flipX() { return this.multiply({ a: -1 }); }
     flipY() { return this.multiply({ d: -1 }); }
     transformPoint(p) {

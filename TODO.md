@@ -52,6 +52,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `window.open()` returns `null`: no new windows, no sign-in in popups. Only frames and windows that exist are reached.
 - [ ] [checked] `alert()`, `confirm()`, `prompt()` and `print()` do nothing.
 - [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
+- [ ] [checked] SVG: the interfaces of animations and filters (`SVGAnimateElement`, `SVGFE…`, `SVGViewElement`) are missing, and `calc()` in lengths that scripts read.
 - [ ] [checked] A second `addRange()` adds a range, it has to be ignored. A selection made by a script is not shown.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
 - [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.
