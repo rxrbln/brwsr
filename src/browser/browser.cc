@@ -1231,7 +1231,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _pointer_buttons = 0;
     _click_detail = 0;
     _last_tap_ms = 0;
-    _anim_time_sec = 0.0;
+    _anim_time_sec = _timeline_ms = 0.0;
     _has_active_animations = false;
     _ctx_open = false;
     _ctx_hover = -1;
@@ -1849,7 +1849,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                              [this](Node& n, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how) {
                                  scroll_into_view(n, block, inline_, how);
                              }});
-    _js.set_animation_handlers({[this] { return _anim_time_sec * 1000.0; },
+    _js.set_animation_handlers({[this] { return timeline_ms(); },
                                 [this](uint64_t id, JsEngine::ScriptAnimation&& a) { return set_script_animation(id, std::move(a)); },
                                 [this](uint64_t id) { drop_script_animation(id); }});
     _js.set_font_handler([this](Document& doc, JsEngine::FontQuery& q) { return script_font(doc, q); });

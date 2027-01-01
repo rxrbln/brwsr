@@ -20630,6 +20630,9 @@ std::string_view byte_arg(const JSVal* a, u32 argc) {
 }
 
 // (bytes, name, flags, state): the text, null if it is fatal. Flags: 1 = fatal, 2 = keep a byte order mark, 4 = more follows
+// The clock of a frame with an engine of its own started later than that of the page
+double after_page_ms(const JSRuntime& rt, const DomBridge& br) { return br.animations->origin() - rt.startTimeMs; }
+
 JSVal js_set_animation(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     auto* br = get_bridge(r);
     Node* target = br && br->animations && br->animations->set && argc > 6 ? unwrap_node(r, a[1]) : nullptr;
@@ -20663,7 +20666,7 @@ JSVal js_set_animation(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     t.timings.emplace_back().kind = TimingFunction::Kind::Linear;
     parse_timing_function(trim_view(r->toString(a[5])), t.timings[0]);
     out.timing = std::make_shared<const AnimationStyle>(std::move(t));
-    out.start = number(a[6], 0);
+    out.start = number(a[6], 0) - after_page_ms(*r, *br);
     out.hold = number(a[6], 1);
     out.rate = number(a[6], 2);
     out.end = number(a[6], 3);
@@ -24108,7 +24111,7 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_fonts", make_native_fn(rt, js_fonts, "__brwsr_fonts"));
     set_hook(b, rt, "__brwsr_animation_clock", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
-        return fromNum(br && br->animations && br->animations->clock ? br->animations->clock() : 0.0);
+        return fromNum(br && br->animations && br->animations->clock ? br->animations->clock() + after_page_ms(*r, *br) : 0.0);
     }, "__brwsr_animation_clock"));
     set_hook(b, rt, "__brwsr_animation_drop", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -26224,7 +26227,13 @@ void JsEngine::set_link_handler(LinkHandler fn) {
 
 void JsEngine::set_scroll_handlers(ScrollHandlers handlers) { _impl->scrolling = std::move(handlers); }
 
-void JsEngine::set_animation_handlers(AnimationHandlers handlers) { _impl->animations = std::move(handlers); }
+void JsEngine::set_animation_handlers(AnimationHandlers handlers) {
+    _impl->animations = std::move(handlers);
+    _impl->animations.origin = [this] {
+        const auto page = _impl->runtimes.page();
+        return page && page->rt ? page->rt->startTimeMs : vmNowMs();
+    };
+}
 
 void JsEngine::set_font_handler(FontHandler fn) { _impl->font_handler = std::move(fn); }
 
@@ -28362,6 +28371,11 @@ bool JsEngine::has_pending_work() const {
 void JsEngine::set_start_script(std::string code) { _impl->start_script = std::move(code); }
 void JsEngine::set_task_limit(double ms) { _impl->state.task_limit_ms = ms; }
 
+double JsEngine::page_time_ms() const {
+    const auto page = _impl->runtimes.page();
+    return page && page->rt ? vmNowMs() - page->rt->startTimeMs : 0.0;
+}
+
 void JsEngine::set_virtual_time(bool on) {
     _impl->virtual_time = on;
     for (const auto& st : _impl->runtimes.all()) st->bridge.virtual_time = on;
@@ -28792,6 +28806,7 @@ bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::page_step(std::string_view) {}
 void JsEngine::tick_timers(double, int64_t, bool) {}
 void JsEngine::set_virtual_time(bool) {}
+double JsEngine::page_time_ms() const { return 0.0; }
 void JsEngine::set_start_script(std::string) {}
 void JsEngine::set_task_limit(double) {}
 void JsEngine::tree_changed_by_host() {}

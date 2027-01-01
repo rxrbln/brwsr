@@ -170,9 +170,10 @@ public:
         double start = 0.0, hold = 0.0, rate = 1.0, end = 0.0; // one of start and hold is NaN
     };
     struct AnimationHandlers {
-        std::function<double()> clock;
+        std::function<double()> clock; // of document.timeline, on the page clock
         std::function<uint64_t(uint64_t id, ScriptAnimation&& a)> set; // 0 = a new one; returns its number
         std::function<void(uint64_t id)> drop;
+        std::function<double()> origin{}; // of the page clock, set by the engine
     };
     // What a script wants to know of the fonts of its document, or to do with them
     struct FontQuery {
@@ -364,6 +365,7 @@ public:
     // Virtual time (default, headless): a tick moves the page clock by advance_ms without waiting. Timers and
     // animation frames run at their own times on it. Real time: advance_ms is ignored, only due timers fire.
     void set_virtual_time(bool on);
+    double page_time_ms() const; // performance.now() of the page
     // Runs in each new window before its own scripts, to look into pages
     void set_start_script(std::string code);
     // Ends a script that runs longer without a pause; 60 s by default

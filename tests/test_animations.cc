@@ -231,13 +231,13 @@ void test_script_animations() {
     CHECK(is("a = paused({transform: ['translateX(0)', 'translateX(100px)'], backgroundColor: ['#000', '#fff']}, 100); a.currentTime = 50; r = [getComputedStyle(d).transform, getComputedStyle(d).backgroundColor, d.getBoundingClientRect().x].join(' '); a.cancel(); r",
              "matrix(1, 0, 0, 1, 50, 0) rgb(128, 128, 128) 50"));
 
-    p.eval("x = d.animate({opacity: [1, 0]}, {duration: 200, fill: 'forwards'}); x.onfinish = v => ev.push('on ' + v.constructor.name + v.currentTime); x.addEventListener('finish', () => ev.push('finish')); x.finished.then(a => ev.push('then ' + (a === x)));"
-           "y = e.animate({opacity: [1, 0]}, 5000); y.finished.catch(v => ev.push(v.name)); y.oncancel = v => ev.push('cancel ' + v.currentTime); z = e.animate([], {duration: 150}); z.onfinish = () => ev.push('empty')");
-    p.run(0.1);
+    p.eval("x = d.animate({opacity: [1, 0]}, {duration: 4000, fill: 'forwards'}); x.onfinish = v => ev.push('on ' + v.constructor.name + v.currentTime); x.addEventListener('finish', () => ev.push('finish')); x.finished.then(a => ev.push('then ' + (a === x)));"
+           "y = e.animate({opacity: [1, 0]}, 100000); y.finished.catch(v => ev.push(v.name)); y.oncancel = v => ev.push('cancel ' + v.currentTime); z = e.animate([], {duration: 3000}); z.onfinish = () => ev.push('empty')");
+    p.run(2.0);
     CHECK(near(p.number("d", "opacity"), 0.5f, 0.06f) && is("[x.playState, document.getAnimations().length]", "running,3"));
     p.eval("y.cancel()");
-    p.run(0.15);
-    CHECK(is("ev.join()", "AbortError,cancel null,empty,then true,on AnimationPlaybackEvent200,finish") && is("[op(), x.playState, d.getAnimations().length]", "0.00,finished,1"));
+    p.run(2.1);
+    CHECK(is("ev.join()", "AbortError,cancel null,empty,then true,on AnimationPlaybackEvent4000,finish") && is("[op(), x.playState, d.getAnimations().length]", "0.00,finished,1"));
     // A later one that covers it takes its place
     p.eval("w = d.animate({opacity: [0, .7]}, {duration: 50, fill: 'forwards'}); x.onremove = () => ev.push('removed')");
     p.run(0.1);
@@ -246,6 +246,21 @@ void test_script_animations() {
     p.eval("ev = []; w.reverse(); w.onfinish = () => ev.push('back ' + w.currentTime); q = document.createElement('p'); q.animate([], 30).onfinish = () => ev.push('alone')");
     p.run(0.1);
     CHECK(is("[ev.sort().join(), op(), d.getAnimations().length]", "alone,back 0,1.00,0"));
+}
+
+// document.timeline is the clock of performance.now() and of animation frames, also when scripts took their time
+void test_animation_timeline() {
+    Animated p("<div id=d>x</div><div id=e>y</div><iframe id=f srcdoc='<p>z'></iframe><script>const wait = ms => { for (const t = performance.now(); performance.now() - t < ms;); };"
+               "const near = (w, by) => { const t = w.performance.now(); return w.document.timeline.currentTime - t > -by; };</script>");
+    auto is = [&](const char* js, const char* want) { return p.expect(p.eval(js), want); };
+    CHECK(is("wait(400); [near(window, 17), near(f.contentWindow, 17), document.timeline.currentTime === document.timeline.currentTime]", "true,true,true"));
+    // As the logo of a page: shown at once after the delay, from the time of the page
+    p.eval("a = d.animate({opacity: [0, 1]}, {delay: 100, duration: 1, fill: 'both'}); a.startTime = performance.now(); requestAnimationFrame(t => { b = e.animate({opacity: [0, 1]}, {duration: 1, fill: 'both'}); b.startTime = t; })");
+    CHECK(p.expect(p.css("d", "opacity"), "0"));
+    p.run(0.3);
+    CHECK(is("[a.playState, b.playState]", "finished,finished") && p.expect(p.css("d", "opacity") + p.css("e", "opacity"), "11"));
+    // The time goes on while a script runs
+    CHECK(is("a = d.animate({opacity: [0, 0]}, 1e6); wait(200); a.currentTime >= 180", "true"));
 }
 
 } // namespace
@@ -259,4 +274,5 @@ void run_animation_tests() {
     test_inherited_effects();
     test_loader_goes_away();
     test_script_animations();
+    test_animation_timeline();
 }

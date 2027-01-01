@@ -83,7 +83,7 @@ AnimationMoment Browser::moment_of(const AnimatedPart& part, const RunningAnimat
     const AnimationStyle& a = times_of(part, r);
     if (r.script) {
         const ScriptAnimation& s = _script_animations.find(r.script)->second;
-        AnimationMoment m = animation_moment(a, 0, s.current(_anim_time_sec * 1000.0) * 0.001 - a.delays[0], s.rate < 0.0);
+        AnimationMoment m = animation_moment(a, 0, s.current(_timeline_ms) * 0.001 - a.delays[0], s.rate < 0.0);
         m.progress = a.timings[0].at(m.progress);
         return m;
     }
@@ -280,8 +280,15 @@ void Browser::move_animated_boxes() {
     _layout_notified = false; // observers and regions that scroll go by the new places
 }
 
+// Stands still within a frame, but does not stay behind when there was none for long
+double Browser::timeline_ms() {
+    if (const double now = _js.page_time_ms(); now > _timeline_ms + 1000.0 / 60.0) _timeline_ms = now;
+    return _timeline_ms;
+}
+
 bool Browser::tick_css_animations(float dt_sec) {
     _anim_time_sec += dt_sec;
+    _timeline_ms = _js.page_time_ms() + (_headless ? dt_sec * 1000.0 : 0.0); // virtual time goes on behind this
     if (!_doc || !_has_active_animations) return false;
     bool any_changed = false, running = false;
     bool keep_layout = _layout && !_layout_node_died && !_doc->dirty_layout;
@@ -340,7 +347,7 @@ bool Browser::tick_css_animations(float dt_sec) {
     // With or without a box, each one comes to its end
     for (auto& [id, a] : _script_animations) {
         if (!a.runs()) continue;
-        const double now = a.current(_anim_time_sec * 1000.0);
+        const double now = a.current(_timeline_ms);
         a.told = a.rate > 0.0 ? now >= a.end : a.rate < 0.0 && now <= 0.0;
         if (a.told) _script_ends.push_back(id);
         running = true;

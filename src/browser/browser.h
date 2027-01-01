@@ -1028,6 +1028,8 @@ private:
     float    _last_tap_x = 0.0f, _last_tap_y = 0.0f;
     uint64_t _synthetic_ms = 0;
     double   _anim_time_sec = 0.0;
+    double   _timeline_ms = 0.0; // of document.timeline, performance.now() at the last frame
+    double   timeline_ms();
     bool     _has_active_animations = false;
     bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
