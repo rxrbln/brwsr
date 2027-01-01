@@ -2342,14 +2342,24 @@ struct LayoutCtx {
 
         // Tokens up to the next break opportunity stay together
         struct Unit { size_t end; float w, fit_w; }; // spaces at the end hang
+        const auto more_follows = [&](size_t at) {
+            while (at < toks.size() && !toks[at].newline && (toks[at].space || (toks[at].piece->kind != Kind::Text && toks[at].piece->kind != Kind::Box))) ++at;
+            return at < toks.size() && !toks[at].newline;
+        };
         const auto unit_at = [&](size_t at) {
             Unit u{at, 0.0f, 0.0f};
+            float hang = 0.0f, words = 0.0f; // of spaces in front of ends of elements, and of what is before them
             do {
                 const Tok& t = toks[u.end];
+                if (t.space && hang == 0.0f) words = u.fit_w;
                 u.w += t.w;
-                if (!t.space && t.w != 0.0f) u.fit_w = u.w;
+                if (t.space) hang += t.w;
+                else if (t.piece->kind != Kind::Close) hang = 0.0f;
+                if (!t.space && t.w != 0.0f) u.fit_w = u.w - hang;
                 ++u.end;
             } while (u.end < toks.size() && !toks[u.end].break_before);
+            // The line may end at the space if more comes, the ends of the elements behind it go with it
+            if (hang > 0.0f && more_follows(u.end)) u.fit_w = words;
             if (const Tok& last = toks[u.end - 1]; u.end < toks.size() && soft_hyphen(last.word)) u.fit_w += measure_text_spaced("-", *last.piece->style);
             return u;
         };

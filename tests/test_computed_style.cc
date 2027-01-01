@@ -449,6 +449,16 @@ void test_flex_sides() {
     CHECK(out == want);
 }
 
+// A space in front of the end of an inline element hangs as well; padding and margin behind it only count if nothing follows
+void test_space_before_end() {
+    const std::string style = "<style>body { margin: 0; font: 20px/20px monospace } div { float: left; clear: both } b { font-weight: 400; padding: 0 5px; margin-right: 2px }</style>";
+    std::string widths, fixed;
+    for (const char* s : {"<b> aa bb </b>", "<b> aa bb </b> ", "<b><b> aa bb </b> </b>", "<b> aa bb </b><i> c</i>"}) widths += std::string("<div id=a>") + s + "</div>";
+    CHECK(same_boxes(boxes_of(style + widths, "[x.offsetHeight]"), "a:20 a:20 a:20 a:20"));
+    for (const char* s : {"<b>aa bb </b>c", "<b>aa bb </b>", "<b>aa bb</b> c", "<b>aa bb </b> c", "<b>aa bb </b><br>c"}) fixed += std::string("<div id=a style='width: 66px'>") + s + "</div>";
+    CHECK(same_boxes(boxes_of(style + fixed, "[x.firstChild.getClientRects().length]"), "a:1 a:2 a:2 a:1 a:2"));
+}
+
 // CSS Flexbox 4: text nodes next to each other are one item, and stay nodes of their own; sizes by those of one node
 void test_joined_texts() {
     for (const char* css : {"display:flex", "display:inline-flex;gap:10px", "display:grid;gap:10px", "display:flex;flex-direction:column;gap:5px"}) {
@@ -486,6 +496,7 @@ void run_computed_style_tests() {
     test_text_indent_units();
     test_joined_texts();
     test_least_widths();
+    test_space_before_end();
     test_lines_beside_floats();
     test_flex_sides();
     test_textarea_scroll_height();
