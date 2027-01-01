@@ -14,6 +14,7 @@
 #include "gfx/tile_cache.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -651,6 +652,104 @@ Rect fit_object(const ComputedStyle& st, const Rect& box, float w, float h, bool
     return {box.x + st.object_x.resolve(box.w - w, st.font_size, 16.0f, box.w, box.h), box.y + st.object_y.resolve(box.h - h, st.font_size, 16.0f, box.w, box.h), w, h};
 }
 
+// The dark edge of a border with relief, and a lighter one where that would not be seen beside it
+Color shade(Color c, bool dark) {
+    const float most = static_cast<float>(std::max({c.r, c.g, c.b})) / 255.0f;
+    const auto scaled = [&](float k) {
+        const auto part = [&](uint8_t v) { return static_cast<uint8_t>(std::min(255.0f, static_cast<float>(v) / 255.0f * k * 255.99998f)); };
+        return Color::rgba(part(c.r), part(c.g), part(c.b), c.a);
+    };
+    const Color darker = most > 0.0f ? scaled(std::max(0.0f, most - 0.33f) / most) : c;
+    if (dark) return darker;
+    const auto luminance = [](Color v) {
+        const auto lin = [](uint8_t x) { const float f = static_cast<float>(x) / 255.0f; return f <= 0.04045f ? f / 12.92f : std::pow((f + 0.055f) / 1.055f, 2.4f); };
+        return 0.2126f * lin(v.r) + 0.7152f * lin(v.g) + 0.0722f * lin(v.b);
+    };
+    if ((luminance(c) + 0.05f) / (luminance(darker) + 0.05f) >= 1.75f) return c;
+    return most > 0.0f ? scaled(std::min(1.0f, most + 0.33f) / most) : Color::rgba(84, 84, 84, c.a);
+}
+
+// CSS Backgrounds 3, 4.2: a border as rings of plain, dashed and dotted lines. Each ring has the widths of all sides, so that the
+// corners are right, and only the colors of its own. `all` has the widths and the colors
+void add_border_layers(const DrawCmd& all, const std::array<BorderStyle, 4>& styles, std::vector<DrawCmd>& out) {
+    const float widths[4] = {all.bt, all.br, all.bb, all.bl};
+    const Color colors[4] = {all.ct, all.cr, all.cb, all.cl};
+    enum Ring : uint8_t { Plain, Dashes, Dots, OuterHalf, InnerHalf, OuterThird, InnerThird, kRings };
+    for (uint8_t ring = Plain; ring < kRings; ++ring) {
+        Color c[4];
+        bool any = false;
+        for (size_t i = 0; i < 4; ++i) {
+            BorderStyle s = styles[i];
+            const float w = widths[i];
+            if (w <= 0.0f || s <= BorderStyle::Hidden || colors[i].transparent()) continue;
+            if ((s == BorderStyle::Double && w < 3.0f) || ((s == BorderStyle::Groove || s == BorderStyle::Ridge) && w < 2.0f)) s = BorderStyle::Solid;
+            const bool begin = i == 0 || i == 3; // lit from the top left
+            switch (s) {
+            case BorderStyle::Dashed: if (ring != Dashes) continue; c[i] = colors[i]; break;
+            case BorderStyle::Dotted: if (ring != Dots) continue; c[i] = colors[i]; break;
+            case BorderStyle::Double: if (ring != OuterThird && ring != InnerThird) continue; c[i] = colors[i]; break;
+            case BorderStyle::Groove:
+            case BorderStyle::Ridge:
+                if (ring != OuterHalf && ring != InnerHalf) continue;
+                c[i] = shade(colors[i], (begin == (s == BorderStyle::Groove)) == (ring == OuterHalf));
+                break;
+            case BorderStyle::Inset:
+            case BorderStyle::Outset: if (ring != Plain) continue; c[i] = shade(colors[i], begin == (s == BorderStyle::Inset)); break;
+            default: if (ring != Plain) continue; c[i] = colors[i]; break;
+            }
+            any = true;
+        }
+        if (!any) continue;
+        float from[4]{}, w[4];
+        for (size_t i = 0; i < 4; ++i) {
+            w[i] = widths[i];
+            const float half = std::ceil(w[i] * 0.5f), third = std::floor((w[i] + 1.0f) / 3.0f);
+            if (ring == OuterHalf) w[i] = half;
+            else if (ring == OuterThird) w[i] = third;
+            else if (ring == InnerHalf) { from[i] = half; w[i] -= half; }
+            else if (ring == InnerThird) { from[i] = w[i] - third; w[i] = third; }
+        }
+        DrawCmd cmd = all;
+        cmd.border_style = ring == Dashes ? BorderStyle::Dashed : ring == Dots ? BorderStyle::Dotted : BorderStyle::Solid;
+        cmd.rect = {all.rect.x + from[3], all.rect.y + from[0], all.rect.w - from[1] - from[3], all.rect.h - from[0] - from[2]};
+        if (cmd.rect.w <= 0.0f || cmd.rect.h <= 0.0f) continue;
+        const auto inner = [](float r, float a, float b) { return r > 0.0f ? std::max(0.0f, r - std::max(a, b)) : 0.0f; };
+        cmd.radii = {inner(all.radii.tl, from[0], from[3]), inner(all.radii.tr, from[0], from[1]), inner(all.radii.br, from[2], from[1]), inner(all.radii.bl, from[2], from[3])};
+        cmd.bt = w[0]; cmd.br = w[1]; cmd.bb = w[2]; cmd.bl = w[3];
+        cmd.ct = c[0]; cmd.cr = c[1]; cmd.cb = c[2]; cmd.cl = c[3];
+        out.push_back(std::move(cmd));
+    }
+}
+
+bool is_push_button(const Node& n) {
+    if (n.tag == "button") return true;
+    const std::string_view type = n.tag == "input" ? n.attr("type") : std::string_view();
+    return ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset");
+}
+
+void add_borders(const ComputedStyle& st, const Rect& bb, const CornerRadii& radii, float op, bool lines, std::vector<DrawCmd>& out) {
+    DrawCmd cmd;
+    cmd.op = DrawOp::BorderRect;
+    cmd.rect = bb;
+    cmd.radii = radii;
+    cmd.opacity = op;
+    cmd.bt = st.border_top; cmd.br = st.border_right; cmd.bb = st.border_bottom; cmd.bl = st.border_left;
+    cmd.ct = st.border_top_color; cmd.cr = st.border_right_color; cmd.cb = st.border_bottom_color; cmd.cl = st.border_left_color;
+    if (st.native_frame && st.border_top_style == BorderStyle::Inset && lines) { // <hr> and <iframe>
+        cmd.ct = cmd.cl = Color::rgb(154, 154, 154);
+        cmd.cb = cmd.cr = Color::rgb(238, 238, 238);
+        add_border_layers(cmd, {BorderStyle::Solid, BorderStyle::Solid, BorderStyle::Solid, BorderStyle::Solid}, out);
+        return;
+    }
+    if (st.native_frame && !lines) { // controls: one thin line, whatever width the layout has for it
+        cmd.bt = cmd.br = cmd.bb = cmd.bl = std::min(1.0f, st.border_top);
+        cmd.ct = cmd.cr = cmd.cb = cmd.cl = Color::rgba(118, 118, 118, st.border_top_color.a);
+        add_border_layers(cmd, {BorderStyle::Solid, BorderStyle::Solid, BorderStyle::Solid, BorderStyle::Solid}, out);
+        return;
+    }
+    add_border_layers(cmd, {st.border_top_style, st.border_right_style, st.border_bottom_style, st.border_left_style}, out);
+}
+
 void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip, PlanePart part = PlanePart::Whole) {
     const auto& st = box.style;
     if (op <= 0.001f) return;
@@ -659,7 +758,9 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     bb.h -= box.frame_top;
     Rect cb = box.content_box;
 
-    const CornerRadii radii = st.resolve_border_radii(bb.w, bb.h);
+    const bool lines = box.node && (box.node->tag == "hr" || box.node->tag == "iframe");
+    const bool control = st.native_frame && box.node && !lines && st.border_top > 0.0f;
+    const CornerRadii radii = control ? CornerRadii::uniform(is_push_button(*box.node) ? 3.0f : 1.5f) : st.resolve_border_radii(bb.w, bb.h);
 
     if (st.visible && part != PlanePart::Content) {
         // 1. Outset box shadows, the first on top; nothing of them is seen through the box
@@ -683,7 +784,11 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
 
         // 2. Background color and images
-        if (&box != canvas_background && (!st.background.transparent() || st.bg)) {
+        if (control) {
+            // The own colors of a menu and of a disabled button are for the frames of pages
+            const bool field = box.node->tag == "select" && st.background.a == 255, disabled = is_push_button(*box.node) && st.background.a < 255;
+            DisplayList::fill_rect_into(out, bb, field ? Color::white() : disabled ? Color::rgb(238, 238, 238) : st.background, radii, op);
+        } else if (&box != canvas_background && (!st.background.transparent() || st.bg)) {
             const FillArea area(box);
             auto fill = [&] {
                 // The color goes as far as the image below all others
@@ -720,26 +825,18 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
 
         // 3. Borders
         if (st.border_top > 0 || st.border_right > 0 || st.border_bottom > 0 || st.border_left > 0) {
-            DrawCmd cmd;
-            cmd.op = DrawOp::BorderRect;
-            cmd.rect = bb;
-            cmd.radii = radii;
-            cmd.opacity = op;
-            cmd.bt = st.border_top; cmd.br = st.border_right;
-            cmd.bb = st.border_bottom; cmd.bl = st.border_left;
-            cmd.ct = st.border_top_color; cmd.cr = st.border_right_color;
-            cmd.cb = st.border_bottom_color; cmd.cl = st.border_left_color;
-            cmd.border_style = st.border_style;
+            std::vector<DrawCmd> borders;
+            add_borders(st, bb, radii, op, lines, borders);
             if (box.frame_gap_w > 0.0f) { // left of the legend, right of it and below
                 const float x0 = bb.x + box.frame_gap_x, x1 = x0 + box.frame_gap_w, y1 = bb.y + st.border_top;
                 for (const Rect& part : {Rect{bb.x, bb.y, x0 - bb.x, st.border_top}, Rect{x1, bb.y, bb.x + bb.w - x1, st.border_top}, Rect{bb.x, y1, bb.w, bb.h - st.border_top}}) {
                     if (part.w <= 0.0f || part.h <= 0.0f) continue;
                     DisplayList::push_clip_into(out, part, CornerRadii::zero());
-                    out.push_back(cmd);
+                    out.insert(out.end(), borders.begin(), borders.end());
                     DisplayList::pop_clip_into(out);
                 }
             } else {
-                out.push_back(std::move(cmd));
+                std::move(borders.begin(), borders.end(), std::back_inserter(out));
             }
         }
     }
@@ -755,25 +852,21 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     }
 
     // 4b. CSS Multi-column vertical column-rule lines (inside overflow clip, below column content)
-    if (st.visible && !box.column_rules.empty() && st.column_rule_style != BorderStyle::None && st.column_rule_width > 0.0f) {
+    if (st.visible && !box.column_rules.empty() && st.column_rule_style > BorderStyle::Hidden && st.column_rule_width > 0.0f) {
         const Color rc = st.column_rule_color_set ? st.column_rule_color : st.color;
         const float rw = st.column_rule_width;
         if (!rc.transparent()) {
             for (const ColumnRuleLine& rule : box.column_rules) {
                 if (rule.h <= 0.0f) continue;
                 const Rect rr{rule.x - rw * 0.5f, rule.y, rw, rule.h};
-                if (st.column_rule_style == BorderStyle::Solid) {
-                    DisplayList::fill_rect_into(out, rr, rc, 0.0f, op);
-                } else {
-                    DrawCmd cmd;
-                    cmd.op = DrawOp::BorderRect;
-                    cmd.rect = rr;
-                    cmd.opacity = op;
-                    cmd.bl = rw;
-                    cmd.cl = rc;
-                    cmd.border_style = st.column_rule_style;
-                    out.push_back(std::move(cmd));
-                }
+                DrawCmd cmd;
+                cmd.op = DrawOp::BorderRect;
+                cmd.rect = rr;
+                cmd.opacity = op;
+                cmd.bl = rw;
+                cmd.cl = rc;
+                const BorderStyle none = BorderStyle::None;
+                add_border_layers(cmd, {none, none, none, st.column_rule_style}, out);
             }
         }
     }
@@ -1126,9 +1219,9 @@ void paint_outline(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
     cmd.radii = {corner(r.tl), corner(r.tr), corner(r.br), corner(r.bl)};
     cmd.bt = cmd.br = cmd.bb = cmd.bl = st.outline_width;
     cmd.ct = cmd.cr = cmd.cb = cmd.cl = st.outline_color;
-    cmd.border_style = st.outline_style;
     cmd.opacity = op;
-    out.push_back(std::move(cmd));
+    const BorderStyle how = st.outline_style;
+    add_border_layers(cmd, {how, how, how, how}, out);
 }
 
 void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& out, float inherited_opacity) {

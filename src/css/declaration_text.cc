@@ -261,6 +261,32 @@ std::string declarations_text(const std::vector<Declaration>& decls) {
     return out;
 }
 
+bool is_wide(std::string_view v) {
+    for (std::string_view w : {"inherit", "initial", "unset", "revert", "revert-layer"}) if (ascii_ieq(v, w)) return true;
+    return false;
+}
+
+// The value that a shorthand with a width, a style and a color has for `prop`, false if it does not set it
+bool line_value(std::string_view shorthand, std::string_view prop, std::string_view value, std::string& out) {
+    const bool border = shorthand.starts_with("border");
+    if (!border && shorthand != "outline" && shorthand != "column-rule") return false;
+    if (!prop.starts_with(shorthand) || prop.size() <= shorthand.size()) return false;
+    std::string_view rest = prop.substr(shorthand.size());
+    if (shorthand == "border") {
+        for (std::string_view side : kSides) {
+            if (!rest.starts_with(side)) continue;
+            rest.remove_prefix(side.size());
+            break;
+        }
+        if (rest.empty()) { out = value; return true; }
+    } else if (border && std::find(std::begin(kSides), std::end(kSides), shorthand.substr(6)) == std::end(kSides)) {
+        return false;
+    }
+    if (rest != "-width" && rest != "-style" && rest != "-color") return false;
+    out = value.find("var(") != std::string_view::npos ? std::string() : is_wide(value) ? std::string(value) : line_part(value, rest.substr(1));
+    return true;
+}
+
 std::string declared_value(std::string_view style, std::string_view prop, bool quirks, bool* important) {
     std::string shorthand, value;
     size_t side = 0;
@@ -268,6 +294,11 @@ std::string declared_value(std::string_view style, std::string_view prop, bool q
     const bool sided = side_of(prop, shorthand, side);
     for (const Declaration& d : parse_inline_style(style)) {
         const bool own = d.property == prop;
+        if (std::string part; !own && !(found_important && !d.important) && line_value(d.property, prop, d.value, part) && is_valid_declaration(d.property, d.value, quirks)) {
+            value = std::move(part);
+            found_important = d.important;
+            continue;
+        }
         if ((!own && (!sided || d.property != shorthand)) || (found_important && !d.important) || !is_valid_declaration(d.property, d.value, quirks)) continue;
         value = css_value_text(d.property, d.value);
         if (!own) value = side_value(value, side);

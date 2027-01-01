@@ -564,6 +564,8 @@ bool lacks_unit(std::string_view prop, std::string_view val);
 bool takes_lengths(PropId id); // and no numbers
 bool has_length_quirk(PropId id); // a number is a length in quirks mode
 bool supports_declaration(std::string_view prop, std::string_view val);
+// The "width", "style" or "color" in the value of a border, an outline or a column rule; "initial" without one, empty if invalid
+std::string line_part(std::string_view value, std::string_view part);
 
 // `custom` gives the value of a custom property of the container, or null
 bool eval_container_condition(const ContainerCondition& c, const MediaEnv& size, const std::function<const std::string*(std::string_view)>& custom);

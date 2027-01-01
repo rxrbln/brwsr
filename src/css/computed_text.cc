@@ -163,15 +163,19 @@ std::string clip_path(const ClipPath& c, float font) {
 }
 
 const char* style_name(BorderStyle s) {
-    static constexpr const char* kNames[] = {"solid", "dashed", "dotted", "none"};
+    static constexpr const char* kNames[] = {"none", "hidden", "solid", "dashed", "dotted", "double", "groove", "ridge", "inset", "outset", "auto"};
     return kNames[static_cast<size_t>(s)];
 }
 
 // Values that are one keyword, a number or a length of the style
 std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     const float font = st.font_size;
+    if (prop == "border-top-style") return style_name(st.border_top_style);
+    if (prop == "border-right-style") return style_name(st.border_right_style);
+    if (prop == "border-bottom-style") return style_name(st.border_bottom_style);
+    if (prop == "border-left-style") return style_name(st.border_left_style);
     if (prop == "outline-style") return style_name(st.outline_style);
-    if (prop == "outline-width") return px(st.outline_style == BorderStyle::None ? 0.0f : st.outline_width);
+    if (prop == "outline-width") return px(st.outline_width);
     if (prop == "outline-color") return css_color_text(st.outline_color.transparent() ? st.color : st.outline_color);
     if (prop == "outline-offset") return px(st.outline_offset);
     if (prop == "text-overflow") return st.text_ellipsis ? "ellipsis" : "clip";

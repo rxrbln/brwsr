@@ -3226,6 +3226,162 @@ AccentColor => -
     if (e.size() || r.find("true") == std::string::npos) std::fprintf(stderr, "  %s %s\n", r.c_str(), e.c_str());
 }
 
+// Borders, outlines and column rules: styles by side, widths in whole pixels, what attributes of HTML set
+void test_border_sides() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:10px/10px monospace;color:rgb(10,20,30)}.t{width:20px;height:10px;margin:3px}</style><body><table border><tr><td>x</table><table border=5 cellspacing=4><tr><td>x<th>y</table><table border=0><tr><td>x</table><table border=2 bordercolor=red><tr><td>x</table><img border=3 width=5 height=5><img border=0 width=5 height=5><hr><hr size=5 color=red><hr noshade><fieldset>f</fieldset><button>b</button><input><textarea></textarea><iframe width=9 height=9></iframe><iframe frameborder=0 width=9 height=9></iframe><select><option>x</select><div id=d class=t></div>)_",
+                Url::parse("https://border.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((() => {
+        const S = ['top', 'right', 'bottom', 'left'], o = [], d = document.getElementById('d');
+        const f = e => { const c = getComputedStyle(e), q = p => { const v = S.map(s => c.getPropertyValue('border-' + s + '-' + p)); return v.every(x => x == v[0]) ? v[0] : v.join(' ') };
+            return q('width') + ' | ' + q('style') + ' | ' + q('color') };
+        for (const e of document.querySelectorAll('table,td,th,img,hr,fieldset,button,input,textarea,iframe,select')) o.push(e.localName + ' => ' + f(e));
+        window.check = t => { d.style.cssText = t; const c = getComputedStyle(d); return f(d) + (t.startsWith('outline') ? ' # ' + [c.outlineWidth, c.outlineStyle, c.outlineColor].join() : '') + ' ' + d.offsetWidth + 'x' + d.offsetHeight };
+        return o.join('\n') })())_", &got, &e);
+    const std::string_view elements = R"_(table => 1px | outset | rgb(128, 128, 128)
+td => 1px | inset | rgb(128, 128, 128)
+table => 5px | outset | rgb(128, 128, 128)
+td => 1px | inset | rgb(128, 128, 128)
+th => 1px | inset | rgb(128, 128, 128)
+table => 0px | none | rgb(128, 128, 128)
+td => 0px | none | rgb(10, 20, 30)
+table => 2px | solid | rgb(255, 0, 0)
+td => 1px | solid | rgb(255, 0, 0)
+img => 3px | solid | rgb(10, 20, 30)
+img => 0px | solid | rgb(10, 20, 30)
+hr => 1px | inset | rgb(128, 128, 128)
+hr => 1px | solid | rgb(255, 0, 0)
+hr => 1px | solid | rgb(128, 128, 128)
+fieldset => 2px | groove | rgb(239, 239, 239)
+button => 2px | outset | rgb(0, 0, 0)
+input => 2px | inset | rgb(118, 118, 118)
+textarea => 1px | solid | rgb(118, 118, 118)
+iframe => 2px | inset | rgb(10, 20, 30)
+iframe => 0px | inset | rgb(10, 20, 30)
+select => 1px | solid | rgb(118, 118, 118))_";
+    CHECK(got == elements);
+    if (got != elements) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+    const std::string_view cases = R"_(border:1px => 0px | none | rgb(10, 20, 30) 20x10
+border:red => 0px | none | rgb(255, 0, 0) 20x10
+border:1px red => 0px | none | rgb(255, 0, 0) 20x10
+border:solid => 3px | solid | rgb(10, 20, 30) 26x16
+border:solid red => 3px | solid | rgb(255, 0, 0) 26x16
+border:dashed => 3px | dashed | rgb(10, 20, 30) 26x16
+border:0 => 0px | none | rgb(10, 20, 30) 20x10
+border:0 solid => 0px | solid | rgb(10, 20, 30) 20x10
+border:none => 0px | none | rgb(10, 20, 30) 20x10
+border:hidden => 0px | hidden | rgb(10, 20, 30) 20x10
+border:1px solid transparent => 1px | solid | rgba(0, 0, 0, 0) 22x12
+border:1px solid currentColor => 1px | solid | rgb(10, 20, 30) 22x12
+border:thin solid => 1px | solid | rgb(10, 20, 30) 22x12
+border:medium dotted => 3px | dotted | rgb(10, 20, 30) 26x16
+border:thick double => 5px | double | rgb(10, 20, 30) 30x20
+border:1px solid 2px => 0px | none | rgb(10, 20, 30) 20x10
+border:1px solid solid => 0px | none | rgb(10, 20, 30) 20x10
+border:1px foo => 0px | none | rgb(10, 20, 30) 20x10
+border:-1px solid => 0px | none | rgb(10, 20, 30) 20x10
+border:10% solid => 0px | none | rgb(10, 20, 30) 20x10
+border:solid 1px red;border-top:none => 0px 1px 1px 1px | none solid solid solid | rgb(10, 20, 30) rgb(255, 0, 0) rgb(255, 0, 0) rgb(255, 0, 0) 22x11
+border:solid 1px red;border-top:0 => 0px 1px 1px 1px | none solid solid solid | rgb(10, 20, 30) rgb(255, 0, 0) rgb(255, 0, 0) rgb(255, 0, 0) 22x11
+border:solid 1px red;border-top:blue => 0px 1px 1px 1px | none solid solid solid | rgb(0, 0, 255) rgb(255, 0, 0) rgb(255, 0, 0) rgb(255, 0, 0) 22x11
+border:solid 1px red;border-top:dashed => 3px 1px 1px 1px | dashed solid solid solid | rgb(10, 20, 30) rgb(255, 0, 0) rgb(255, 0, 0) rgb(255, 0, 0) 22x14
+border:solid 1px red;border-top:2px => 0px 1px 1px 1px | none solid solid solid | rgb(10, 20, 30) rgb(255, 0, 0) rgb(255, 0, 0) rgb(255, 0, 0) 22x11
+border-width:1px => 0px | none | rgb(10, 20, 30) 20x10
+border-width:1px 2px 3px 4px;border-style:solid => 1px 2px 3px 4px | solid | rgb(10, 20, 30) 26x14
+border-width:1px 2px;border-style:solid dashed => 1px 2px 1px 2px | solid dashed solid dashed | rgb(10, 20, 30) 24x12
+border-style:solid => 3px | solid | rgb(10, 20, 30) 26x16
+border-style:solid none => 3px 0px 3px 0px | solid none solid none | rgb(10, 20, 30) 20x16
+border-style:solid dashed dotted double => 3px | solid dashed dotted double | rgb(10, 20, 30) 26x16
+border-style:groove ridge inset outset => 3px | groove ridge inset outset | rgb(10, 20, 30) 26x16
+border-style:solid foo => 0px | none | rgb(10, 20, 30) 20x10
+border-style:solid;border-width:0 0 1px => 0px 0px 1px 0px | solid | rgb(10, 20, 30) 20x11
+border-style:none;border-width:5px => 0px | none | rgb(10, 20, 30) 20x10
+border-width:5px;border-style:none;border-style:solid => 5px | solid | rgb(10, 20, 30) 30x20
+border:5px none red;border-style:solid => 5px | solid | rgb(255, 0, 0) 30x20
+border-bottom-style:solid => 0px 0px 3px 0px | none none solid none | rgb(10, 20, 30) 20x13
+border-bottom:1px solid;border-color:red => 0px 0px 1px 0px | none none solid none | rgb(255, 0, 0) 20x11
+border-color:red => 0px | none | rgb(255, 0, 0) 20x10
+border-color:red blue => 0px | none | rgb(255, 0, 0) rgb(0, 0, 255) rgb(255, 0, 0) rgb(0, 0, 255) 20x10
+border-color:red blue lime => 0px | none | rgb(255, 0, 0) rgb(0, 0, 255) rgb(0, 255, 0) rgb(0, 0, 255) 20x10
+border-color:red foo => 0px | none | rgb(10, 20, 30) 20x10
+border:1px solid;color:red => 1px | solid | rgb(255, 0, 0) 22x12
+border-top-width:2px;border-top-style:dashed => 2px 0px 0px 0px | dashed none none none | rgb(10, 20, 30) 20x12
+border-top:2px dashed red;border-style:solid => 2px 3px 3px 3px | solid | rgb(255, 0, 0) rgb(10, 20, 30) rgb(10, 20, 30) rgb(10, 20, 30) 26x15
+border:1px solid red;border-width:initial => 3px | solid | rgb(255, 0, 0) 26x16
+border:1px solid red;border-style:initial => 0px | none | rgb(255, 0, 0) 20x10
+border:1px solid red;border-color:initial => 1px | solid | rgb(10, 20, 30) 22x12
+border:1px solid red;border:initial => 0px | none | rgb(10, 20, 30) 20x10
+border:1px solid red;border-top:inherit => 0px 1px 1px 1px | none solid solid solid | rgb(10, 20, 30) rgb(255, 0, 0) rgb(255, 0, 0) rgb(255, 0, 0) 22x11
+border:1px solid red;border-top:unset => 0px 1px 1px 1px | none solid solid solid | rgb(10, 20, 30) rgb(255, 0, 0) rgb(255, 0, 0) rgb(255, 0, 0) 22x11
+border-width:1.5px;border-style:solid => 1px | solid | rgb(10, 20, 30) 22x12
+border-width:0.4px;border-style:solid => 1px | solid | rgb(10, 20, 30) 22x12
+border-width:.9px;border-style:solid => 1px | solid | rgb(10, 20, 30) 22x12
+border:1.99px solid => 1px | solid | rgb(10, 20, 30) 22x12
+border:calc(1px + 1px) solid => 2px | solid | rgb(10, 20, 30) 24x14
+border:.1em solid => 1px | solid | rgb(10, 20, 30) 22x12
+border-image:none => 0px | none | rgb(10, 20, 30) 20x10
+border-block:1px solid red => 1px 0px 1px 0px | solid none solid none | rgb(255, 0, 0) rgb(10, 20, 30) rgb(255, 0, 0) rgb(10, 20, 30) 20x12
+border-inline-start:2px dotted blue => 0px 0px 0px 2px | none none none dotted | rgb(10, 20, 30) rgb(10, 20, 30) rgb(10, 20, 30) rgb(0, 0, 255) 22x10
+border-block-style:dashed => 3px 0px 3px 0px | dashed none dashed none | rgb(10, 20, 30) 20x16
+border-inline-width:2px 3px;border-style:solid => 3px 3px 3px 2px | solid | rgb(10, 20, 30) 25x16
+border-block-color:red blue => 0px | none | rgb(255, 0, 0) rgb(10, 20, 30) rgb(0, 0, 255) rgb(10, 20, 30) 20x10
+outline:1px => 0px | none | rgb(10, 20, 30) # 0px,none,rgb(10, 20, 30) 20x10
+outline:solid => 0px | none | rgb(10, 20, 30) # 3px,solid,rgb(10, 20, 30) 20x10
+outline:red => 0px | none | rgb(10, 20, 30) # 0px,none,rgb(255, 0, 0) 20x10
+outline:solid red => 0px | none | rgb(10, 20, 30) # 3px,solid,rgb(255, 0, 0) 20x10
+outline:0 => 0px | none | rgb(10, 20, 30) # 0px,none,rgb(10, 20, 30) 20x10
+outline-style:solid => 0px | none | rgb(10, 20, 30) # 3px,solid,rgb(10, 20, 30) 20x10
+outline-style:auto => 0px | none | rgb(10, 20, 30) # 3px,auto,rgb(10, 20, 30) 20x10
+outline-width:5px => 0px | none | rgb(10, 20, 30) # 0px,none,rgb(10, 20, 30) 20x10
+outline-width:0.5px;outline-style:dashed => 0px | none | rgb(10, 20, 30) # 1px,dashed,rgb(10, 20, 30) 20x10
+outline:auto => 0px | none | rgb(10, 20, 30) # 3px,auto,rgb(10, 20, 30) 20x10
+outline:5px auto red => 0px | none | rgb(10, 20, 30) # 5px,auto,rgb(255, 0, 0) 20x10
+outline:thick double => 0px | none | rgb(10, 20, 30) # 5px,double,rgb(10, 20, 30) 20x10
+outline-style:hidden => 0px | none | rgb(10, 20, 30) # 0px,none,rgb(10, 20, 30) 20x10
+outline-color:red => 0px | none | rgb(10, 20, 30) # 0px,none,rgb(255, 0, 0) 20x10
+)_";
+    for (size_t at = 0; at < cases.size();) {
+        const size_t end = cases.find('\n', at), sep = cases.find(" => ", at);
+        const std::string text(cases.substr(at, sep - at)), want(cases.substr(sep + 4, end - sep - 4));
+        at = end + 1;
+        b.js_engine().eval("check('" + text + "')", &got, &e);
+        CHECK(got == want);
+        if (got != want) std::fprintf(stderr, "  %s gives %s %s, not %s\n", text.c_str(), got.c_str(), e.c_str(), want.c_str());
+    }
+    b.js_engine().eval("d.style.cssText = 'border:solid'; const w = d.style.borderTopWidth + d.style.borderLeftStyle; d.style.border = '1px foo'; w + d.style.border + CSS.supports('border', '1px solid solid') + CSS.supports('border-style', 'solid double')", &got, &e);
+    CHECK(got == "initialsolidsolidfalsetrue");
+}
+
+// CSS Backgrounds 3, 4.2: edges that are lit from the top left, two lines, and sides with styles of their own
+void test_border_painting() {
+    Browser b(400, 100, true);
+    b.load_html("<!DOCTYPE html><style>body{margin:0}div{position:absolute;box-sizing:border-box;top:0;width:40px;height:40px;border:8px solid red}</style>"
+                "<div style='border-style:inset'></div><div style='left:50px;border-style:outset'></div><div style='left:100px;border-style:groove'></div>"
+                "<div style='left:150px;border-style:ridge'></div><div style='left:200px;border-style:double'></div><div style='left:250px;border-style:inset;border-color:#000'></div>"
+                "<div style='left:300px;border-style:solid double'></div><div style='left:350px;border:5px groove red'></div>"
+                "<style>section>*{position:absolute;box-sizing:border-box;top:60px;width:40px;height:30px;margin:0}</style><section><button></button><button style='left:50px;border-width:2px'></button>"
+                "<input style='left:100px'><select style='left:150px'></select><select style='left:200px;border-color:red'></select><hr style='left:250px'><hr noshade style='left:300px'></section>",
+                Url::parse("https://border.test/"));
+    b.update();
+    b.render_software();
+    const auto at = [&](int x, int y) { const uint8_t* p = b.software_renderer().pixels() + (y * 400 + x) * 4; return p[0] << 16 | p[1] << 8 | p[2]; };
+    constexpr int dark = 0xab0000, red = 0xff0000, white = 0xffffff;
+    CHECK(at(20, 1) == dark && at(1, 20) == dark && at(20, 38) == red && at(38, 20) == red);
+    CHECK(at(70, 1) == red && at(51, 20) == red && at(70, 38) == dark && at(88, 20) == dark);
+    CHECK(at(120, 3) == dark && at(120, 4) == red && at(138, 20) == red && at(133, 20) == dark);
+    CHECK(at(170, 3) == red && at(170, 4) == dark && at(188, 20) == dark && at(183, 20) == red);
+    CHECK(at(220, 2) == red && at(220, 3) == white && at(220, 4) == white && at(220, 5) == red && at(220, 8) == white);
+    CHECK(at(270, 1) == 0 && at(288, 20) == 0x545454);
+    CHECK(at(320, 4) == red && at(304, 20) == white && at(301, 20) == red);
+    CHECK(at(370, 2) == dark && at(370, 3) == red);
+    // Controls and lines look like those of the system until the page sets a frame or a background
+    CHECK(at(20, 60) == 0x767676 && at(20, 61) == 0xefefef && at(70, 60) == 0x545454 && at(70, 89) == 0);
+    CHECK(at(120, 60) == 0x767676 && at(120, 61) == white && at(170, 70) == white && at(220, 60) == red && at(220, 70) == 0xefefef);
+    CHECK(at(270, 60) == 0x9a9a9a && at(270, 89) == 0xeeeeee && at(320, 60) == 0x808080 && at(320, 75) == 0x808080);
+}
+
 // getComputedStyle() tells what a box paints
 void test_painted_texts() {
     const std::pair<const char*, const char*> cases[] = {
@@ -4922,6 +5078,8 @@ void run_css_tests() {
     test_animated_text_color();
     test_colors();
     test_color_syntax();
+    test_border_sides();
+    test_border_painting();
     test_painted_texts();
     test_timing_functions();
     test_css_animations();

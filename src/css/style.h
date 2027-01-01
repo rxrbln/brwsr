@@ -174,7 +174,7 @@ enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };
 constexpr float kNormalLineHeight = -1.0f; // `normal`: the font decides
 
 enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super, TextTop, TextBottom, Length };
-enum class BorderStyle : uint8_t { Solid, Dashed, Dotted, None };
+enum class BorderStyle : uint8_t { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset, Auto }; // Auto for outlines
 enum class BlendMode : uint8_t {
     Normal, Multiply, Screen, Overlay, Darken, Lighten,
     ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion,
@@ -502,7 +502,10 @@ struct ComputedStyle {
     Color border_right_color = Color::clear();
     Color border_bottom_color = Color::clear();
     Color border_left_color = Color::clear();
-    BorderStyle border_style = BorderStyle::Solid;
+    BorderStyle border_top_style = BorderStyle::None, border_right_style = BorderStyle::None;
+    BorderStyle border_bottom_style = BorderStyle::None, border_left_style = BorderStyle::None;
+    uint8_t border_color_unset = 0; // in the cascade: a bit for each side, and 16 for the outline, that has the color of the text
+    bool    native_frame = false;   // a control or line that the page gives no border or background: drawn in the way of the system
     float border_radius = 0.0f;
     bool  border_radius_pct = false;
     float border_radius_tl = 0.0f;
@@ -557,7 +560,7 @@ struct ComputedStyle {
         }
         return r;
     }
-    float outline_width = 0.0f;
+    float outline_width = 3.0f; // `medium`; 0 when computed without a style
     Color outline_color = Color::clear();
     BorderStyle outline_style = BorderStyle::None;
     float outline_offset = 0.0f;
@@ -780,6 +783,18 @@ enum class StyleChange : uint8_t { None, Paint, Layout };
 StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b);
 // Copies everything that compare_styles() counts as Paint; not the radii, as layout computes those of text runs.
 void copy_paint_style(ComputedStyle& to, const ComputedStyle& from);
+
+// The parts of a border by side: top, right, bottom, left
+struct BorderSide {
+    float       ComputedStyle::*width;
+    Color       ComputedStyle::*color;
+    BorderStyle ComputedStyle::*style;
+};
+inline constexpr BorderSide kBorderSides[4] = {
+    {&ComputedStyle::border_top, &ComputedStyle::border_top_color, &ComputedStyle::border_top_style},
+    {&ComputedStyle::border_right, &ComputedStyle::border_right_color, &ComputedStyle::border_right_style},
+    {&ComputedStyle::border_bottom, &ComputedStyle::border_bottom_color, &ComputedStyle::border_bottom_style},
+    {&ComputedStyle::border_left, &ComputedStyle::border_left_color, &ComputedStyle::border_left_style}};
 
 // Smart incremental style update: handles full dirty (`doc.dirty_style` or empty `styles`)
 // or subtree-only dirty (`doc.has_subtree_dirty_style`) automatically and clears dirty flags.

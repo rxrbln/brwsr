@@ -622,34 +622,155 @@ bool parse_filter_list(std::string_view val, FilterList& out, Color current_colo
     return true;
 }
 
-void parse_border_side(std::string_view val, float& w, Color& c, float font_px, float root_px, float vw, float vh, Color current_color, BorderStyle* out_style = nullptr) {
-    auto toks = split_css_tokens(val);
-    bool none = false, got_w = false, got_c = false;
-    for (auto t : toks) {
-        if (ascii_ieq(t, "none") || ascii_ieq(t, "hidden")) { none = true; if (out_style) *out_style = BorderStyle::None; continue; }
-        if (t == "0") { w = 0.0f; got_w = true; continue; }
-        if (ascii_ieq(t, "dashed")) { if (out_style) *out_style = BorderStyle::Dashed; continue; }
-        if (ascii_ieq(t, "dotted")) { if (out_style) *out_style = BorderStyle::Dotted; continue; }
-        if (ascii_ieq(t, "solid") || ascii_ieq(t, "double") || ascii_ieq(t, "inset") || ascii_ieq(t, "outset") ||
-            ascii_ieq(t, "groove") || ascii_ieq(t, "ridge")) {
-            if (out_style) *out_style = BorderStyle::Solid;
-            continue;
-        }
-        if (ascii_ieq(t, "thin")) { w = 1.0f; got_w = true; continue; }
-        if (ascii_ieq(t, "medium")) { w = 3.0f; got_w = true; continue; }
-        if (ascii_ieq(t, "thick")) { w = 5.0f; got_w = true; continue; }
-        Length l;
-        if (!got_w && parse_length(t, l, font_px, root_px, vw, vh) && !l.is_auto()) {
-            w = std::max(0.0f, l.resolve(0.0f, font_px, root_px, vw, vh));
-            got_w = true;
-            continue;
-        }
-        Color col;
-        if (parse_color_or_current(t, current_color, col)) { c = col; got_c = true; }
+bool is_fixed_size(const Length& l) { return !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Fr; }
+
+// CSS Backgrounds 3: a width, a style and a color of a border, an outline or a column rule
+constexpr float kMediumLine = 3.0f;
+struct LineParts {
+    float width = kMediumLine;
+    Color color;
+    BorderStyle style = BorderStyle::None;
+    bool has_width = false, has_color = false, has_style = false;
+};
+
+bool parse_line_style(std::string_view t, BorderStyle& out, bool outline = false) {
+    static constexpr std::pair<const char*, BorderStyle> kNames[] = {
+        {"none", BorderStyle::None}, {"solid", BorderStyle::Solid}, {"dashed", BorderStyle::Dashed}, {"dotted", BorderStyle::Dotted}, {"double", BorderStyle::Double},
+        {"groove", BorderStyle::Groove}, {"ridge", BorderStyle::Ridge}, {"inset", BorderStyle::Inset}, {"outset", BorderStyle::Outset}};
+    for (const auto& [name, style] : kNames) if (ascii_ieq(t, name)) { out = style; return true; }
+    if (!ascii_ieq(t, outline ? "auto" : "hidden")) return false;
+    out = outline ? BorderStyle::Auto : BorderStyle::Hidden;
+    return true;
+}
+
+bool parse_line_width(std::string_view t, float& out, float font_px, float root_px, float vw, float vh) {
+    static constexpr std::pair<const char*, float> kNames[] = {{"thin", 1.0f}, {"medium", kMediumLine}, {"thick", 5.0f}};
+    for (const auto& [name, width] : kNames) if (ascii_ieq(t, name)) { out = width; return true; }
+    Length l;
+    if (!parse_length(t, l, font_px, root_px, vw, vh) || !is_fixed_size(l) || l.unit == Length::Unit::Percent) return false;
+    const float w = l.resolve(0.0f, font_px, root_px, vw, vh);
+    if (w < 0.0f && l.unit != Length::Unit::Calc) return false;
+    out = std::max(0.0f, w);
+    return true;
+}
+
+bool parse_line(std::string_view val, LineParts& out, float font_px, float root_px, float vw, float vh, Color current_color, bool outline = false) {
+    const auto toks = split_css_tokens(val);
+    if (toks.empty() || toks.size() > 3) return false;
+    for (std::string_view t : toks) {
+        if (!out.has_style && parse_line_style(t, out.style, outline)) out.has_style = true;
+        else if (!out.has_width && parse_line_width(t, out.width, font_px, root_px, vw, vh)) out.has_width = true;
+        else if (!out.has_color && parse_color_or_current(t, current_color, out.color)) out.has_color = true;
+        else return false;
     }
-    if (none) { w = 0.0f; return; }
-    if (!got_w && !toks.empty()) w = 1.0f;
-    if (!got_c && c.transparent()) c = current_color;
+    return true;
+}
+
+// Which side a property of a border is for, or -1 for all
+int border_side(PropId pid) {
+    switch (pid) {
+    case PropId::BorderTop:
+    case PropId::BorderTopWidth:
+    case PropId::BorderTopStyle:
+    case PropId::BorderTopColor: return 0;
+    case PropId::BorderRight:
+    case PropId::BorderRightWidth:
+    case PropId::BorderRightStyle:
+    case PropId::BorderRightColor: return 1;
+    case PropId::BorderBottom:
+    case PropId::BorderBottomWidth:
+    case PropId::BorderBottomStyle:
+    case PropId::BorderBottomColor: return 2;
+    case PropId::BorderLeft:
+    case PropId::BorderLeftWidth:
+    case PropId::BorderLeftStyle:
+    case PropId::BorderLeftColor: return 3;
+    default: return -1;
+    }
+}
+
+// Values for one side or, one to four of them, for all; `set` gets the side and the value
+template <typename T, typename Parse, typename Set>
+void set_border_sides(PropId pid, std::string_view val, Parse parse, Set set) {
+    const auto toks = split_css_tokens(val);
+    const int only = border_side(pid);
+    T v[4]{};
+    if (toks.empty() || toks.size() > (only < 0 ? 4u : 1u)) return;
+    for (size_t i = 0; i < toks.size(); ++i) if (!parse(toks[i], v[i])) return;
+    for (size_t i = 0; i < 4; ++i)
+        if (only < 0 || static_cast<size_t>(only) == i) set(i, v[only >= 0 ? 0 : i < toks.size() ? i : i == 3 && toks.size() > 1 ? 1 : 0]);
+}
+
+// Elements that are drawn in the way of the system as long as the page leaves their frame alone
+bool has_native_frame(const Node& n) {
+    return n.tag == "button" || n.tag == "input" || n.tag == "select" || n.tag == "textarea" || n.tag == "hr" || n.tag == "iframe";
+}
+
+bool is_frame_prop(PropId pid, bool background) {
+    if (pid >= PropId::Border && pid <= PropId::BorderBottomRightRadius) return true;
+    return background && (pid == PropId::Background || pid == PropId::BackgroundColor || pid == PropId::BackgroundImage);
+}
+
+// Whether a value of a border, an outline or a column rule is one, true for all other properties
+bool valid_line(PropId pid, std::string_view val) {
+    bool ok = false;
+    const auto four = [&](auto v, auto parse) { set_border_sides<decltype(v)>(pid, val, parse, [&](size_t, auto) { ok = true; }); return ok; };
+    LineParts line;
+    const auto width = [](std::string_view t, float& out) { return parse_line_width(t, out, 16.0f, 16.0f, 0.0f, 0.0f); };
+    const auto style = [](std::string_view t, BorderStyle& out) { return parse_line_style(t, out); };
+    switch (pid) {
+    case PropId::Border:
+    case PropId::BorderTop:
+    case PropId::BorderRight:
+    case PropId::BorderBottom:
+    case PropId::BorderLeft:
+    case PropId::ColumnRule: return parse_line(val, line, 16.0f, 16.0f, 0.0f, 0.0f, Color::black());
+    case PropId::BorderWidth:
+    case PropId::BorderTopWidth:
+    case PropId::BorderRightWidth:
+    case PropId::BorderBottomWidth:
+    case PropId::BorderLeftWidth: return four(0.0f, width);
+    case PropId::BorderStyle:
+    case PropId::BorderTopStyle:
+    case PropId::BorderRightStyle:
+    case PropId::BorderBottomStyle:
+    case PropId::BorderLeftStyle: return four(BorderStyle::None, style);
+    case PropId::BorderColor: return four(Color(), [](std::string_view t, Color& out) { return parse_color_or_current(t, Color::black(), out); });
+    case PropId::OutlineWidth:
+    case PropId::ColumnRuleWidth: return width(val, line.width);
+    case PropId::OutlineStyle: return parse_line_style(val, line.style, true);
+    case PropId::ColumnRuleStyle: return style(val, line.style);
+    default: return true;
+    }
+}
+
+constexpr uint8_t kOutlineColorUnset = 16;
+
+// What borders begin with in the cascade; computed widths without a style are 0
+void begin_borders(ComputedStyle& st) {
+    for (const BorderSide& side : kBorderSides) {
+        st.*side.width = kMediumLine;
+        st.*side.style = BorderStyle::None;
+    }
+    st.border_color_unset = 15 | kOutlineColorUnset;
+}
+
+// Lines are whole pixels of the device, at least one
+float line_width(float w, float dpr) {
+    const float k = dpr > 0.0f ? dpr : 1.0f;
+    return w <= 0.0f ? 0.0f : std::max(1.0f, std::floor(w * k + 1e-3f)) / k;
+}
+
+void finalize_borders(ComputedStyle& st, const MediaEnv& env) {
+    for (size_t i = 0; i < 4; ++i) {
+        const BorderSide& side = kBorderSides[i];
+        if (st.border_color_unset & (1u << i)) st.*side.color = st.color;
+        st.*side.width = st.*side.style <= BorderStyle::Hidden ? 0.0f : line_width(st.*side.width, env.dpr);
+    }
+    if (st.border_color_unset & kOutlineColorUnset) st.outline_color = st.color;
+    st.border_color_unset = 0;
+    st.outline_width = st.outline_style == BorderStyle::None ? 0.0f : line_width(st.outline_width, env.dpr);
+    st.column_rule_width = st.column_rule_style <= BorderStyle::Hidden ? 0.0f : line_width(st.column_rule_width, env.dpr);
 }
 
 std::string extract_css_url(std::string_view val) {
@@ -706,7 +827,6 @@ struct ExpansionBudget {
 // Tracks per declaration that repeat() may produce; the count is clamped (CSS Grid L1 §7.2.3.4).
 constexpr size_t kMaxRepeatTracks = 10000;
 
-bool is_fixed_size(const Length& l) { return !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Fr; }
 
 // Returns false when the list is invalid, e.g. for a repeat() inside of repeat().
 bool parse_grid_tracks(std::string_view raw, float font_px, float root_px, float vw, float vh,
@@ -1574,6 +1694,19 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     auto reset = [&](auto... f) { ((st.*f = reset_src.*f), ...); };
     auto inherit = [&](auto... f) { ((st.*f = inh_src.*f), ...); };
     using S = ComputedStyle;
+    const auto reset_border = [&](bool width, bool style, bool color) {
+        const bool inherited = kw == CssWideKw::Inherit;
+        for (size_t i = 0; i < 4; ++i) {
+            if (const int only = border_side(pid); only >= 0 && static_cast<size_t>(only) != i) continue;
+            const BorderSide& side = kBorderSides[i];
+            const unsigned bit = 1u << i;
+            if (width) st.*side.width = inherited ? inh.*side.width : kMediumLine;
+            if (style) st.*side.style = inherited ? inh.*side.style : BorderStyle::None;
+            if (!color) continue;
+            st.*side.color = inh.*side.color;
+            st.border_color_unset = static_cast<uint8_t>(inherited ? st.border_color_unset & ~bit : st.border_color_unset | bit);
+        }
+    };
 
     switch (pid) {
     case PropId::Display: reset(&S::display, &S::flow_root); break;
@@ -1648,39 +1781,25 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::PaddingBottom: st.padding.bottom = reset_src.padding.bottom; break;
     case PropId::PaddingLeft: st.padding.left = reset_src.padding.left; break;
     case PropId::Border:
-        reset(&S::border_top, &S::border_right, &S::border_bottom, &S::border_left, &S::border_style,
-              &S::border_top_color, &S::border_right_color, &S::border_bottom_color, &S::border_left_color);
-        break;
-    case PropId::BorderTop: reset(&S::border_top, &S::border_top_color); break;
-    case PropId::BorderRight: reset(&S::border_right, &S::border_right_color); break;
-    case PropId::BorderBottom: reset(&S::border_bottom, &S::border_bottom_color); break;
-    case PropId::BorderLeft: reset(&S::border_left, &S::border_left_color); break;
+    case PropId::BorderTop:
+    case PropId::BorderRight:
+    case PropId::BorderBottom:
+    case PropId::BorderLeft: reset_border(true, true, true); break;
     case PropId::BorderStyle:
     case PropId::BorderTopStyle:
     case PropId::BorderRightStyle:
     case PropId::BorderBottomStyle:
-    case PropId::BorderLeftStyle:
-        reset(&S::border_style);
-        break;
+    case PropId::BorderLeftStyle: reset_border(false, true, false); break;
     case PropId::BorderColor:
-        if (kw == CssWideKw::Inherit) {
-            st.border_top_color = inh.border_top_color;
-            st.border_right_color = inh.border_right_color;
-            st.border_bottom_color = inh.border_bottom_color;
-            st.border_left_color = inh.border_left_color;
-        } else {
-            st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = st.color;
-        }
-        break;
-    case PropId::BorderTopColor: st.border_top_color = (kw == CssWideKw::Inherit) ? inh.border_top_color : st.color; break;
-    case PropId::BorderRightColor: st.border_right_color = (kw == CssWideKw::Inherit) ? inh.border_right_color : st.color; break;
-    case PropId::BorderBottomColor: st.border_bottom_color = (kw == CssWideKw::Inherit) ? inh.border_bottom_color : st.color; break;
-    case PropId::BorderLeftColor: st.border_left_color = (kw == CssWideKw::Inherit) ? inh.border_left_color : st.color; break;
-    case PropId::BorderWidth: reset(&S::border_top, &S::border_right, &S::border_bottom, &S::border_left); break;
-    case PropId::BorderTopWidth: reset(&S::border_top); break;
-    case PropId::BorderRightWidth: reset(&S::border_right); break;
-    case PropId::BorderBottomWidth: reset(&S::border_bottom); break;
-    case PropId::BorderLeftWidth: reset(&S::border_left); break;
+    case PropId::BorderTopColor:
+    case PropId::BorderRightColor:
+    case PropId::BorderBottomColor:
+    case PropId::BorderLeftColor: reset_border(false, false, true); break;
+    case PropId::BorderWidth:
+    case PropId::BorderTopWidth:
+    case PropId::BorderRightWidth:
+    case PropId::BorderBottomWidth:
+    case PropId::BorderLeftWidth: reset_border(true, false, false); break;
     case PropId::BorderRadius:
         reset(&S::border_radius, &S::border_radius_pct,
               &S::border_radius_tl, &S::border_radius_tr, &S::border_radius_br, &S::border_radius_bl,
@@ -1705,10 +1824,16 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::BorderSpacing: inherit(&S::border_spacing); break;
     case PropId::BorderCollapse: inherit(&S::border_collapse); break;
     case PropId::TableLayout: reset(&S::table_layout_fixed); break;
-    case PropId::Outline: reset(&S::outline_width, &S::outline_style, &S::outline_color); break;
+    case PropId::Outline:
+        reset(&S::outline_width, &S::outline_style, &S::outline_color);
+        st.border_color_unset = static_cast<uint8_t>(kw == CssWideKw::Inherit ? st.border_color_unset & ~kOutlineColorUnset : st.border_color_unset | kOutlineColorUnset);
+        break;
     case PropId::OutlineWidth: reset(&S::outline_width); break;
     case PropId::OutlineStyle: reset(&S::outline_style); break;
-    case PropId::OutlineColor: st.outline_color = (kw == CssWideKw::Inherit) ? inh.outline_color : st.color; break;
+    case PropId::OutlineColor:
+        st.outline_color = inh.outline_color;
+        st.border_color_unset = static_cast<uint8_t>(kw == CssWideKw::Inherit ? st.border_color_unset & ~kOutlineColorUnset : st.border_color_unset | kOutlineColorUnset);
+        break;
     case PropId::OutlineOffset: reset(&S::outline_offset); break;
     case PropId::Transform:
         reset(&S::transforms);
@@ -3308,159 +3433,48 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else
             parse_length(val, st.padding.left, fp, root_font, vw, vh);
         break;
-    case PropId::Border: {
-        float w = 0; Color c = st.color;
-        parse_border_side(val, w, c, fp, root_font, vw, vh, st.color, &st.border_style);
-        st.border_top = st.border_right = st.border_bottom = st.border_left = w;
-        st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = c;
+    case PropId::Border:
+    case PropId::BorderTop:
+    case PropId::BorderRight:
+    case PropId::BorderBottom:
+    case PropId::BorderLeft: {
+        LineParts line;
+        if (!parse_line(val, line, fp, root_font, vw, vh, st.color)) break;
+        for (size_t i = 0; i < 4; ++i) {
+            if (const int only = border_side(pid); only >= 0 && static_cast<size_t>(only) != i) continue;
+            st.*kBorderSides[i].width = line.width;
+            st.*kBorderSides[i].style = line.style;
+            st.*kBorderSides[i].color = line.color;
+            st.border_color_unset = static_cast<uint8_t>((st.border_color_unset & ~(1u << i)) | (line.has_color ? 0u : 1u << i));
+        }
         break;
     }
-    case PropId::BorderTop:
-        parse_border_side(val, st.border_top, st.border_top_color, fp, root_font, vw, vh, st.color, &st.border_style);
-        break;
-    case PropId::BorderRight:
-        parse_border_side(val, st.border_right, st.border_right_color, fp, root_font, vw, vh, st.color, &st.border_style);
-        break;
-    case PropId::BorderBottom:
-        parse_border_side(val, st.border_bottom, st.border_bottom_color, fp, root_font, vw, vh, st.color, &st.border_style);
-        break;
-    case PropId::BorderLeft:
-        parse_border_side(val, st.border_left, st.border_left_color, fp, root_font, vw, vh, st.color, &st.border_style);
-        break;
     case PropId::BorderStyle:
     case PropId::BorderTopStyle:
     case PropId::BorderRightStyle:
     case PropId::BorderBottomStyle:
-    case PropId::BorderLeftStyle: {
-        auto toks = split_css_tokens(val);
-        std::string_view s = toks.empty() ? val : toks[0];
-        if (ascii_ieq(s, "none") || ascii_ieq(s, "hidden")) {
-            st.border_style = BorderStyle::None;
-            if (pid == PropId::BorderStyle) st.border_top = st.border_right = st.border_bottom = st.border_left = 0.0f;
-            else if (pid == PropId::BorderTopStyle) st.border_top = 0.0f;
-            else if (pid == PropId::BorderRightStyle) st.border_right = 0.0f;
-            else if (pid == PropId::BorderBottomStyle) st.border_bottom = 0.0f;
-            else if (pid == PropId::BorderLeftStyle) st.border_left = 0.0f;
-        } else if (ascii_ieq(s, "dashed")) {
-            st.border_style = BorderStyle::Dashed;
-        } else if (ascii_ieq(s, "dotted")) {
-            st.border_style = BorderStyle::Dotted;
-        } else {
-            st.border_style = BorderStyle::Solid;
-        }
+    case PropId::BorderLeftStyle:
+        set_border_sides<BorderStyle>(pid, val, [](std::string_view t, BorderStyle& out) { return parse_line_style(t, out); },
+                                      [&](size_t i, BorderStyle v) { st.*kBorderSides[i].style = v; });
         break;
-    }
-    case PropId::BorderColor: {
-        auto toks = split_css_tokens(val);
-        if (!toks.empty() && toks.size() <= 4) {
-            Color cols[4];
-            bool ok = true;
-            for (size_t i = 0; i < toks.size(); ++i) {
-                if (!parse_color_or_current(toks[i], st.color, cols[i])) { ok = false; break; }
-            }
-            if (ok) {
-                if (toks.size() == 1) {
-                    st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = cols[0];
-                } else if (toks.size() == 2) {
-                    st.border_top_color = st.border_bottom_color = cols[0];
-                    st.border_right_color = st.border_left_color = cols[1];
-                } else if (toks.size() == 3) {
-                    st.border_top_color = cols[0];
-                    st.border_right_color = st.border_left_color = cols[1];
-                    st.border_bottom_color = cols[2];
-                } else {
-                    st.border_top_color = cols[0];
-                    st.border_right_color = cols[1];
-                    st.border_bottom_color = cols[2];
-                    st.border_left_color = cols[3];
-                }
-            }
-        }
+    case PropId::BorderColor:
+    case PropId::BorderTopColor:
+    case PropId::BorderRightColor:
+    case PropId::BorderBottomColor:
+    case PropId::BorderLeftColor:
+        set_border_sides<Color>(pid, val, [&](std::string_view t, Color& out) { return parse_color_or_current(t, st.color, out); }, [&](size_t i, Color v) {
+            st.*kBorderSides[i].color = v;
+            st.border_color_unset = static_cast<uint8_t>(st.border_color_unset & ~(1u << i));
+        });
         break;
-    }
-    case PropId::BorderTopColor: {
-        Color c; if (parse_color_or_current(val, st.color, c)) st.border_top_color = c;
-        break;
-    }
-    case PropId::BorderRightColor: {
-        Color c; if (parse_color_or_current(val, st.color, c)) st.border_right_color = c;
-        break;
-    }
-    case PropId::BorderBottomColor: {
-        Color c; if (parse_color_or_current(val, st.color, c)) st.border_bottom_color = c;
-        break;
-    }
-    case PropId::BorderLeftColor: {
-        Color c; if (parse_color_or_current(val, st.color, c)) st.border_left_color = c;
-        break;
-    }
-    case PropId::BorderWidth: {
-        auto parse_bw = [&](std::string_view tok, float& out) -> bool {
-            if (ascii_ieq(tok, "thin")) { out = 1.0f; return true; }
-            if (ascii_ieq(tok, "medium")) { out = 3.0f; return true; }
-            if (ascii_ieq(tok, "thick")) { out = 5.0f; return true; }
-            Length l;
-            if (parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto()) {
-                out = std::max(0.0f, l.resolve(0.0f, fp, root_font, vw, vh));
-                return true;
-            }
-            return false;
-        };
-        auto toks = split_css_tokens(val);
-        if (!toks.empty() && toks.size() <= 4) {
-            float ws[4]{};
-            bool ok = true;
-            for (size_t i = 0; i < toks.size(); ++i) {
-                if (!parse_bw(toks[i], ws[i])) { ok = false; break; }
-            }
-            if (ok) {
-                if (toks.size() == 1) {
-                    st.border_top = st.border_right = st.border_bottom = st.border_left = ws[0];
-                } else if (toks.size() == 2) {
-                    st.border_top = st.border_bottom = ws[0];
-                    st.border_right = st.border_left = ws[1];
-                } else if (toks.size() == 3) {
-                    st.border_top = ws[0];
-                    st.border_right = st.border_left = ws[1];
-                    st.border_bottom = ws[2];
-                } else {
-                    st.border_top = ws[0];
-                    st.border_right = ws[1];
-                    st.border_bottom = ws[2];
-                    st.border_left = ws[3];
-                }
-                if (st.border_top > 0 && st.border_top_color.transparent()) st.border_top_color = st.color;
-                if (st.border_right > 0 && st.border_right_color.transparent()) st.border_right_color = st.color;
-                if (st.border_bottom > 0 && st.border_bottom_color.transparent()) st.border_bottom_color = st.color;
-                if (st.border_left > 0 && st.border_left_color.transparent()) st.border_left_color = st.color;
-            }
-        }
-        break;
-    }
+    case PropId::BorderWidth:
     case PropId::BorderTopWidth:
     case PropId::BorderRightWidth:
     case PropId::BorderBottomWidth:
-    case PropId::BorderLeftWidth: {
-        float bw = 0.0f;
-        if (ascii_ieq(val, "thin")) bw = 1.0f;
-        else if (ascii_ieq(val, "medium")) bw = 3.0f;
-        else if (ascii_ieq(val, "thick")) bw = 5.0f;
-        else bw = std::max(0.0f, parse_px_val(val, fp, root_font, vw, vh, 0.0f));
-        if (pid == PropId::BorderTopWidth) {
-            st.border_top = bw;
-            if (st.border_top > 0 && st.border_top_color.transparent()) st.border_top_color = st.color;
-        } else if (pid == PropId::BorderRightWidth) {
-            st.border_right = bw;
-            if (st.border_right > 0 && st.border_right_color.transparent()) st.border_right_color = st.color;
-        } else if (pid == PropId::BorderBottomWidth) {
-            st.border_bottom = bw;
-            if (st.border_bottom > 0 && st.border_bottom_color.transparent()) st.border_bottom_color = st.color;
-        } else {
-            st.border_left = bw;
-            if (st.border_left > 0 && st.border_left_color.transparent()) st.border_left_color = st.color;
-        }
+    case PropId::BorderLeftWidth:
+        set_border_sides<float>(pid, val, [&](std::string_view t, float& out) { return parse_line_width(t, out, fp, root_font, vw, vh); },
+                                [&](size_t i, float v) { st.*kBorderSides[i].width = v; });
         break;
-    }
     case PropId::BorderRadius:
     case PropId::BorderTopLeftRadius:
     case PropId::BorderTopRightRadius:
@@ -3574,67 +3588,27 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Outline: {
-        auto toks = split_css_tokens(val);
-        bool none = false, got_w = false, got_s = false, got_c = false;
-        float w = 3.0f; // CSS UI initial outline-width: medium (3px)
-        Color c = st.color;
-        BorderStyle bs = BorderStyle::None;
-        for (auto t : toks) {
-            if (ascii_ieq(t, "none") || ascii_ieq(t, "hidden")) { none = true; bs = BorderStyle::None; got_s = true; continue; }
-            if (t == "0") { w = 0.0f; got_w = true; continue; }
-            if (ascii_ieq(t, "dashed")) { bs = BorderStyle::Dashed; got_s = true; continue; }
-            if (ascii_ieq(t, "dotted")) { bs = BorderStyle::Dotted; got_s = true; continue; }
-            if (ascii_ieq(t, "auto") && !got_c) c = kFocusRing;
-            if (ascii_ieq(t, "solid") || ascii_ieq(t, "double") || ascii_ieq(t, "auto") ||
-                ascii_ieq(t, "groove") || ascii_ieq(t, "ridge") || ascii_ieq(t, "inset") || ascii_ieq(t, "outset")) {
-                bs = BorderStyle::Solid; got_s = true; continue;
-            }
-            if (ascii_ieq(t, "thin")) { w = 1.0f; got_w = true; continue; }
-            if (ascii_ieq(t, "medium")) { w = 3.0f; got_w = true; continue; }
-            if (ascii_ieq(t, "thick")) { w = 5.0f; got_w = true; continue; }
-            if (ascii_ieq(t, "invert")) { c = st.color; got_c = true; continue; }
-            if (ascii_ieq(t, "-webkit-focus-ring-color")) { c = kFocusRing; got_c = true; continue; }
-            Length l;
-            if (!got_w && parse_length(t, l, fp, root_font, vw, vh) && !l.is_auto()) {
-                w = std::max(0.0f, l.resolve(0.0f, fp, root_font, vw, vh));
-                got_w = true;
-                continue;
-            }
-            Color col;
-            if (parse_color_or_current(t, st.color, col)) { c = col; got_c = true; }
+        LineParts line;
+        const auto ring = split_css_tokens(val);
+        const bool system = std::any_of(ring.begin(), ring.end(), [](std::string_view t) { return ascii_ieq(t, "-webkit-focus-ring-color"); });
+        std::string rest;
+        if (system) { // the one word that is a color only here
+            for (std::string_view t : ring) if (!ascii_ieq(t, "-webkit-focus-ring-color")) rest.append(rest.empty() ? "" : " ").append(t);
         }
-        if (none || (got_w && w == 0.0f && !got_s)) {
-            st.outline_width = 0.0f;
-            st.outline_style = BorderStyle::None;
-        } else {
-            st.outline_width = w;
-            st.outline_style = got_s ? bs : BorderStyle::None;
-            st.outline_color = c;
-        }
+        if (!(system && rest.empty()) && !parse_line(system ? std::string_view(rest) : val, line, fp, root_font, vw, vh, st.color, true)) break;
+        st.outline_width = line.width;
+        st.outline_style = line.style;
+        st.outline_color = system ? kFocusRing : line.color;
+        st.border_color_unset = static_cast<uint8_t>((st.border_color_unset & ~kOutlineColorUnset) | (system || line.has_color ? 0 : kOutlineColorUnset));
         break;
     }
-    case PropId::OutlineWidth:
-        if (ascii_ieq(val, "thin")) st.outline_width = 1.0f;
-        else if (ascii_ieq(val, "medium")) st.outline_width = 3.0f;
-        else if (ascii_ieq(val, "thick")) st.outline_width = 5.0f;
-        else st.outline_width = std::max(0.0f, parse_px_val(val, fp, root_font, vw, vh, 0.0f));
-        break;
-    case PropId::OutlineStyle:
-        if (ascii_ieq(val, "none") || ascii_ieq(val, "hidden")) {
-            st.outline_style = BorderStyle::None;
-            st.outline_width = 0.0f;
-        } else if (ascii_ieq(val, "dashed")) st.outline_style = BorderStyle::Dashed;
-        else if (ascii_ieq(val, "dotted")) st.outline_style = BorderStyle::Dotted;
-        else if (ascii_ieq(val, "solid") || ascii_ieq(val, "double") || ascii_ieq(val, "auto") ||
-                 ascii_ieq(val, "groove") || ascii_ieq(val, "ridge") || ascii_ieq(val, "inset") || ascii_ieq(val, "outset"))
-            st.outline_style = BorderStyle::Solid;
-        if (st.outline_style != BorderStyle::None && st.outline_width <= 0.0f) st.outline_width = 3.0f;
-        if (st.outline_style != BorderStyle::None && st.outline_color.transparent()) st.outline_color = st.color;
-        break;
+    case PropId::OutlineWidth: parse_line_width(val, st.outline_width, fp, root_font, vw, vh); break;
+    case PropId::OutlineStyle: parse_line_style(val, st.outline_style, true); break;
     case PropId::OutlineColor: {
         Color c;
-        if (ascii_ieq(val, "invert")) st.outline_color = st.color;
-        else if (parse_color_or_current(val, st.color, c)) st.outline_color = c;
+        if (!parse_color_or_current(val, st.color, c)) break;
+        st.outline_color = c;
+        st.border_color_unset = static_cast<uint8_t>(st.border_color_unset & ~kOutlineColorUnset);
         break;
     }
     case PropId::OutlineOffset:
@@ -4253,61 +4227,16 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::ColumnRule: {
-        auto toks = split_css_tokens(val);
-        bool got_w = false, got_s = false, got_c = false;
-        float w = 3.0f;
-        BorderStyle bs = BorderStyle::None;
-        Color c = Color::clear();
-        bool c_set = false;
-        for (auto t : toks) {
-            if (ascii_ieq(t, "none") || ascii_ieq(t, "hidden")) { bs = BorderStyle::None; got_s = true; continue; }
-            if (t == "0") { w = 0.0f; got_w = true; continue; }
-            if (ascii_ieq(t, "dashed")) { bs = BorderStyle::Dashed; got_s = true; continue; }
-            if (ascii_ieq(t, "dotted")) { bs = BorderStyle::Dotted; got_s = true; continue; }
-            if (ascii_ieq(t, "solid") || ascii_ieq(t, "double") || ascii_ieq(t, "groove") ||
-                ascii_ieq(t, "ridge") || ascii_ieq(t, "inset") || ascii_ieq(t, "outset")) {
-                bs = BorderStyle::Solid; got_s = true; continue;
-            }
-            if (ascii_ieq(t, "thin")) { w = 1.0f; got_w = true; continue; }
-            if (ascii_ieq(t, "medium")) { w = 3.0f; got_w = true; continue; }
-            if (ascii_ieq(t, "thick")) { w = 5.0f; got_w = true; continue; }
-            if (ascii_ieq(t, "currentcolor")) { c = Color::clear(); c_set = false; got_c = true; continue; }
-            Length l;
-            if (!got_w && parse_length(t, l, fp, root_font, vw, vh) && !l.is_auto()) {
-                w = std::max(0.0f, l.resolve(0.0f, fp, root_font, vw, vh));
-                got_w = true;
-                continue;
-            }
-            Color col;
-            if (!got_c && parse_color_or_current(t, st.color, col)) { c = col; c_set = true; got_c = true; }
-        }
-        st.column_rule_width = w;
-        st.column_rule_style = got_s ? bs : BorderStyle::None;
-        st.column_rule_color = c_set ? c : Color::clear();
-        st.column_rule_color_set = c_set;
+        LineParts line;
+        if (!parse_line(val, line, fp, root_font, vw, vh, st.color)) break;
+        st.column_rule_width = line.width;
+        st.column_rule_style = line.style;
+        st.column_rule_color = line.color;
+        st.column_rule_color_set = line.has_color;
         break;
     }
-    case PropId::ColumnRuleWidth:
-        if (ascii_ieq(val, "thin")) st.column_rule_width = 1.0f;
-        else if (ascii_ieq(val, "medium")) st.column_rule_width = 3.0f;
-        else if (ascii_ieq(val, "thick")) st.column_rule_width = 5.0f;
-        else {
-            Length l;
-            if (parse_length(val, l, fp, root_font, vw, vh) && !l.is_auto()) {
-                float px = l.resolve(0.0f, fp, root_font, vw, vh);
-                if (px >= 0.0f) st.column_rule_width = px;
-            }
-        }
-        break;
-    case PropId::ColumnRuleStyle:
-        if (ascii_ieq(val, "none") || ascii_ieq(val, "hidden")) st.column_rule_style = BorderStyle::None;
-        else if (ascii_ieq(val, "dashed")) st.column_rule_style = BorderStyle::Dashed;
-        else if (ascii_ieq(val, "dotted")) st.column_rule_style = BorderStyle::Dotted;
-        else if (ascii_ieq(val, "solid") || ascii_ieq(val, "double") || ascii_ieq(val, "groove") ||
-                 ascii_ieq(val, "ridge") || ascii_ieq(val, "inset") || ascii_ieq(val, "outset")) {
-            st.column_rule_style = BorderStyle::Solid;
-        }
-        break;
+    case PropId::ColumnRuleWidth: parse_line_width(val, st.column_rule_width, fp, root_font, vw, vh); break;
+    case PropId::ColumnRuleStyle: parse_line_style(val, st.column_rule_style); break;
     case PropId::ColumnRuleColor:
         if (ascii_ieq(val, "currentcolor")) {
             st.column_rule_color = Color::clear();
@@ -5456,7 +5385,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             auto custom = std::move(s.custom_props);
             const auto direction = s.direction;
             s = inherit ? *par : ComputedStyle{};
-            if (!inherit) s.min_width = s.min_height = Length::auto_len();
+            if (!inherit) {
+                s.min_width = s.min_height = Length::auto_len();
+                begin_borders(s);
+            }
             s.custom_props = std::move(custom);
             s.direction = direction;
             s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = nullptr;
@@ -5465,6 +5397,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             s.content_parts.reset();
         };
         const std::string_view all_reset = undo_reverted(matched);
+        begin_borders(st);
         start_over(st, parent, all_reset);
         const bool hints = all_reset.empty();
 
@@ -5643,8 +5576,12 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 return false;
             };
-            auto set_all_border_colors = [&](Color c) {
-                st.border_top_color = st.border_right_color = st.border_bottom_color = st.border_left_color = c;
+            auto set_border = [&](float w, BorderStyle style) {
+                for (const BorderSide& side : kBorderSides) { st.*side.width = w; st.*side.style = style; }
+            };
+            auto set_border_color = [&](Color c) {
+                for (const BorderSide& side : kBorderSides) st.*side.color = c;
+                st.border_color_unset = 0;
             };
             if ((tag == "body" || tag == "table" || tag == "tr" || tag == "td" || tag == "th" ||
                  tag == "thead" || tag == "tbody" || tag == "tfoot") && node->has_attr("bgcolor")) {
@@ -5674,11 +5611,12 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (node->has_attr("border")) {
                     float bw = 0.0f;
                     std::string_view bv = trim_view(node->attr("border"));
-                    if (bv.empty() || (parse_float(bv, bw) && bw > 0.0f)) {
-                        float w = (bw > 0.0f) ? bw : 1.0f;
-                        st.border_top = st.border_right = st.border_bottom = st.border_left = w;
-                        set_all_border_colors(Color::rgb(148, 163, 184));
-                    }
+                    if (!bv.empty() && parse_float(bv, bw) && bw <= 0.0f) set_border(0.0f, BorderStyle::None);
+                    else set_border(bw > 0.0f ? bw : 1.0f, BorderStyle::Outset);
+                }
+                if (Color c; node->has_attr("bordercolor") && parse_html_color(node->attr("bordercolor"), c)) {
+                    set_border_color(c);
+                    for (const BorderSide& side : kBorderSides) st.*side.style = BorderStyle::Solid;
                 }
             } else if (tag == "td" || tag == "th") {
                 if (node->has_attr("nowrap")) st.white_space = WhiteSpace::NoWrap;
@@ -5695,8 +5633,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                         float bw = 0.0f;
                         std::string_view bv = trim_view(tbl->attr("border"));
                         if (bv.empty() || (parse_float(bv, bw) && bw > 0.0f)) {
-                            st.border_top = st.border_right = st.border_bottom = st.border_left = 1.0f;
-                            set_all_border_colors(Color::rgb(148, 163, 184));
+                            set_border(1.0f, tbl->has_attr("bordercolor") ? BorderStyle::Solid : BorderStyle::Inset);
+                            if (parent) set_border_color(parent->border_top_color);
                         }
                     }
                 }
@@ -5712,11 +5650,17 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (node->has_attr("border")) {
                     float bw = 0.0f;
                     if (parse_float(node->attr("border"), bw) && bw >= 0.0f) {
-                        st.border_top = st.border_right = st.border_bottom = st.border_left = bw;
-                        if (bw > 0.0f) set_all_border_colors(st.color);
+                        set_border(bw, BorderStyle::Solid);
                     }
                 }
+            } else if (tag == "iframe") {
+                float w = 1.0f;
+                const std::string_view v = trim_view(node->attr("frameborder"));
+                if (node->has_attr("frameborder") && (!parse_float(v, w) || w == 0.0f)) set_border(0.0f, BorderStyle::Inset);
             } else if (tag == "hr") {
+                if (node->has_attr("noshade") || node->has_attr("color")) for (const BorderSide& side : kBorderSides) st.*side.style = BorderStyle::Solid;
+                if (Color c; node->has_attr("color") && parse_html_color(node->attr("color"), c)) set_border_color(c);
+                else if (node->has_attr("noshade")) st.background = Color::rgb(128, 128, 128);
                 if (node->has_attr("size")) parse_html_dim(node->attr("size"), st.height);
                 if (node->has_attr("color")) { Color c; if (parse_html_color(node->attr("color"), c)) st.background = c; }
             } else if (tag == "br" && node->has_attr("clear")) {
@@ -5765,6 +5709,11 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (fixed(s.min_height)) h = std::max(h, px(s.min_height));
             s.width = Length::px(h * s.aspect_ratio);
         };
+        if (has_native_frame(*node)) {
+            const bool lines = node->tag == "hr" || node->tag == "iframe";
+            st.native_frame = !st.appearance_none && std::none_of(matched.begin(), matched.end(), [&](const MatchedDecl& m) { return m.origin != 0 && is_frame_prop(m.decl->prop_id, !lines); });
+        }
+        finalize_borders(st, env);
         finalize_overflow(st);
         finalize_line_height(st);
         finalize_clip(st);
@@ -5810,6 +5759,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->writing_mode = st.writing_mode;
                 ps->visible = st.visible;
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
+                begin_borders(*ps);
                 start_over(*ps, &st, pseudo_reset);
                 resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget);
                 float own_font = st.font_size;
@@ -5826,6 +5776,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                     else
                         apply_rest(*ps, &st, *m.decl, own_font, &pcontent_expr);
                 }
+                finalize_borders(*ps, env);
                 finalize_overflow(*ps);
                 finalize_line_height(*ps);
                 finalize_clip(*ps);
@@ -6037,6 +5988,7 @@ void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const st
             else apply_decl(st, parent, d->prop_id, d->value, pfont, root_font, env.vw, env.vh);
         }
     }
+    finalize_borders(st, env);
     finalize_line_height(st);
     finalize_font_list(st, env);
 }
@@ -6173,7 +6125,7 @@ constexpr std::string_view kUaCss = R"CSS(
         mark { background-color: yellow; color: black; }
         q::before { content: "\201C"; }
         q::after { content: "\201D"; }
-        :focus-visible { outline: 2px auto; }
+        :focus-visible { outline: 2px auto -webkit-focus-ring-color; }
 
         li { display: list-item; }
         summary { display: list-item; list-style: disclosure-closed inside; }
@@ -6195,28 +6147,29 @@ constexpr std::string_view kUaCss = R"CSS(
         caption { display: table-caption; text-align: -webkit-center; }
         colgroup, col { display: table-column; }
         thead, tbody, tfoot { display: table-row-group; vertical-align: middle; }
+        thead, tbody, tfoot, tr { border-color: inherit; }
         table > tr { vertical-align: middle; }
         tr { display: table-row; vertical-align: inherit; }
         td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
         th { font-weight: bold; text-align: center; }
 
-        hr { color: gray; border: 1px solid #9a9a9a; border-bottom-color: #eeeeee; border-right-color: #eeeeee; margin: .5em auto; overflow: hidden; }
-        fieldset { margin: 0 2px; border: 2px solid #c0c0c0; padding: .35em .75em .625em; }
+        hr { color: gray; border: 1px inset; margin: .5em auto; overflow: hidden; }
+        fieldset { margin: 0 2px; border: 2px groove #efefef; padding: .35em .75em .625em; }
         legend { padding: 0 2px; }
         img, svg, video, canvas, iframe, progress, meter { display: inline-block; }
         progress, meter { box-sizing: border-box; width: 10em; height: 1em; vertical-align: -.2em; }
         meter { width: 5em; }
         video { object-fit: contain; }
-        iframe { border: 2px solid #9a9a9a; }
+        iframe { border: 2px inset; }
         audio[controls] { display: inline-block; width: 300px; height: 36px; background-color: #0f172a; border-radius: 6px; }
         dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: 1em; background-color: white; color: black; }
         dialog:modal { position: fixed; top: 0; bottom: 0; overflow: auto; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); }
         [popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: .25em; overflow: auto; background-color: white; color: black; }
 
         input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: black; letter-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; }
-        input { padding: 1px 2px; border: 2px solid #767676; background-color: white; white-space: nowrap; }
+        input { padding: 1px 2px; border: 2px inset #767676; background-color: white; white-space: nowrap; }
         input[type="search" i], input[type="checkbox" i], input[type="radio" i], input[type="range" i], input[type="color" i], select, button { box-sizing: border-box; }
-        button, input:is([type="submit" i], [type="reset" i], [type="button" i]) { box-sizing: border-box; padding: 1px 6px; border: 2px solid #767676; background-color: #efefef; text-align: center; }
+        button, input:is([type="submit" i], [type="reset" i], [type="button" i]) { box-sizing: border-box; padding: 1px 6px; border: 2px outset black; background-color: #efefef; text-align: center; }
         input:is([type="submit" i], [type="reset" i], [type="button" i]) { white-space: pre; }
         input[type="checkbox" i] { margin: 3px 3px 3px 4px; }
         input[type="radio" i] { margin: 3px 3px 0 5px; }
@@ -6669,10 +6622,11 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.background = from.background;
     to.bg = from.bg;
     to.mask = from.mask;
-    to.border_top_color = from.border_top_color;
-    to.border_right_color = from.border_right_color;
-    to.border_bottom_color = from.border_bottom_color;
-    to.border_left_color = from.border_left_color;
+    for (const BorderSide& side : kBorderSides) {
+        to.*side.color = from.*side.color;
+        to.*side.style = from.*side.style;
+    }
+    to.native_frame = from.native_frame;
     to.outline_width = from.outline_width;
     to.outline_color = from.outline_color;
     to.outline_style = from.outline_style;
@@ -7008,8 +6962,21 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
         ComputedStyle st;
         return apply_alignment(pid, val, st);
     }
-    default: return known_keyword(pid, val);
+    default: return known_keyword(pid, val) && valid_line(pid, val);
     }
+}
+
+std::string line_part(std::string_view value, std::string_view part) {
+    LineParts line;
+    if (!parse_line(value, line, 16.0f, 16.0f, 0.0f, 0.0f, Color::black(), true) && !parse_line(value, line = {}, 16.0f, 16.0f, 0.0f, 0.0f, Color::black())) return {};
+    for (std::string_view t : split_css_tokens(value)) {
+        BorderStyle style;
+        float w;
+        const bool is_style = parse_line_style(t, style) || parse_line_style(t, style, true);
+        const bool is_width = !is_style && parse_line_width(t, w, 16.0f, 16.0f, 0.0f, 0.0f);
+        if (part == (is_style ? "style" : is_width ? "width" : "color")) return std::string(t);
+    }
+    return "initial";
 }
 
 bool media_length(std::string_view s, const MediaEnv& env, float& px) {

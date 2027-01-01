@@ -6059,9 +6059,12 @@ struct LayoutCtx {
                 box->border_box.w = st.width.is_auto() && !has_forced_w ? kCheckSize : border_w;
                 box->content_box.w = std::max(0.0f, box->border_box.w - 2.0f);
                 box->content_box.h = std::max(0.0f, kCheckSize - vert_pb);
-                box->style.border_top = box->style.border_right = box->style.border_bottom = box->style.border_left = 1.0f;
-                const Color bc = Color::rgb(100, 116, 139);
-                box->style.border_top_color = box->style.border_right_color = box->style.border_bottom_color = box->style.border_left_color = bc;
+                for (const BorderSide& side : kBorderSides) {
+                    box->style.*side.width = 1.0f;
+                    box->style.*side.style = BorderStyle::Solid;
+                    box->style.*side.color = Color::rgb(100, 116, 139);
+                }
+                box->style.native_frame = false; // drawn by these values
                 box->style.set_border_radius_uniform(ascii_ieq(type, "radio") ? 7.0f : 3.0f, false);
                 box->style.background = node->is_checked() ? Color::rgb(37, 99, 235) : Color::white();
             } else if (node->tag == "input" && ascii_ieq(type, "range")) {
@@ -6427,7 +6430,7 @@ struct LayoutCtx {
                 }
 
                 const int used_cols = col + 1;
-                if (used_cols > 1 && st.column_rule_style != BorderStyle::None &&
+                if (used_cols > 1 && st.column_rule_style > BorderStyle::Hidden &&
                     st.column_rule_width > 0.0f && max_col_h > 0.0f) {
                     for (int c = 0; c + 1 < used_cols; ++c) {
                         const float rx = content_x + static_cast<float>(c + 1) * col_w +

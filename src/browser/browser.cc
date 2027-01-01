@@ -2284,16 +2284,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "border-right-width")  { out = fmt_px(st.border_right); return true; }
         if (prop == "border-bottom-width") { out = fmt_px(st.border_bottom); return true; }
         if (prop == "border-left-width")   { out = fmt_px(st.border_left); return true; }
-        for (const auto& [name, w] : {std::pair{"border-top-style", st.border_top}, std::pair{"border-right-style", st.border_right},
-                                      std::pair{"border-bottom-style", st.border_bottom}, std::pair{"border-left-style", st.border_left}}) {
-            if (prop != name) continue;
-            out = w <= 0.0f || st.border_style == BorderStyle::None ? "none" : st.border_style == BorderStyle::Dashed ? "dashed" : st.border_style == BorderStyle::Dotted ? "dotted" : "solid";
-            return true;
-        }
-        if (prop == "border-top-color")    { out = fmt_color(st.border_top <= 0.0f && st.border_top_color.transparent() ? st.color : st.border_top_color); return true; }
-        if (prop == "border-right-color")  { out = fmt_color(st.border_right <= 0.0f && st.border_right_color.transparent() ? st.color : st.border_right_color); return true; }
-        if (prop == "border-bottom-color") { out = fmt_color(st.border_bottom <= 0.0f && st.border_bottom_color.transparent() ? st.color : st.border_bottom_color); return true; }
-        if (prop == "border-left-color")   { out = fmt_color(st.border_left <= 0.0f && st.border_left_color.transparent() ? st.color : st.border_left_color); return true; }
+        if (prop == "border-top-color")    { out = fmt_color(st.border_top_color); return true; }
+        if (prop == "border-right-color")  { out = fmt_color(st.border_right_color); return true; }
+        if (prop == "border-bottom-color") { out = fmt_color(st.border_bottom_color); return true; }
+        if (prop == "border-left-color")   { out = fmt_color(st.border_left_color); return true; }
         auto fmt_corner_rad = [&](float v, bool pct) {
             return pct ? (fmt_num(v) + "%") : fmt_px(v);
         };
@@ -5656,6 +5650,9 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
         rest.decoration_color = new_style.decoration_color;
         rest.decoration_thickness = new_style.decoration_thickness;
         rest.underline_offset = new_style.underline_offset;
+        // Colors of lines that are not there
+        for (const BorderSide& side : kBorderSides) if (new_style.*side.width <= 0.0f) rest.*side.color = new_style.*side.color;
+        if (new_style.outline_style == BorderStyle::None) rest.outline_color = new_style.outline_color;
         if (new_style.before_style || new_style.after_style || compare_styles(rest, new_style) != StyleChange::None) return false;
     }
     repaint.push_back(n);
