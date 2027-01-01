@@ -557,7 +557,7 @@ xml=a)";
 // Scopes of on<type> attributes and onerror; the values are those of Chromium
 void test_event_handler_scopes() {
     brwsr::Browser b(400, 300, true);
-    CHECK(b.load_html(R"HTML(<!doctype html><title>doc</title><body onerror="R.push('body', typeof source, typeof lineno, error && error.message.slice(0, 6), typeof title, String(event).slice(0, 12)); return true"><form id=f name=fo title=form><input id=i name=nm onclick="R.push(typeof nm, type, this === i, form === f, URL === document.URL, typeof forms, event.type, typeof after, typeof remove)"><input name=title2><button type=button id=b2 onclick="R.push(title2.name, name, title, action === f.action, typeof elements)"></button></form><div id=d title=T onclick="title = 'x'; own = 5; var loc = 6; R.push(title, id, tagName, typeof loc)"></div><link id=l rel=x media=print onload="media = 'all'; return false"><p id=p onclick="'use strict'; R.push(this === undefined, arguments.length)"></p><div id=bad onclick="}); R.push('broken'); (function(){"></div>
+    CHECK(b.load_html(R"HTML(<!doctype html><title>doc</title><body onerror="R.push('body', typeof source, typeof lineno, error && error.name, typeof title, String(event).slice(0, 12)); return true"><form id=f name=fo title=form><input id=i name=nm onclick="R.push(typeof nm, type, this === i, form === f, URL === document.URL, typeof forms, event.type, typeof after, typeof remove)"><input name=title2><button type=button id=b2 onclick="R.push(title2.name, name, title, action === f.action, typeof elements)"></button></form><div id=d title=T onclick="title = 'x'; own = 5; var loc = 6; R.push(title, id, tagName, typeof loc)"></div><link id=l rel=x media=print onload="media = 'all'; return false"><p id=p onclick="'use strict'; R.push(this === undefined, arguments.length)"></p><div id=bad onclick="}); R.push('broken'); (function(){"></div>
 <script>var R = [];
 i.dispatchEvent(new Event('click')); d.dispatchEvent(new Event('click')); b2.dispatchEvent(new Event('click')); R.push(d.title, window.title, window.own, window.loc);
 { const e = new Event('load', { cancelable: true }); R.push(l.dispatchEvent(e), l.media); p.dispatchEvent(new Event('click')); }
@@ -575,13 +575,13 @@ R.push('|', typeof Notification, typeof navigator.geolocation.getCurrentPosition
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     CHECK(b.js_engine().eval("R.join(' ').replace(/ +/g, ' ').replace(/ \\| /g, '\\n|\\n')", &res, &err));
-    const std::string want = R"(object text true true true object click undefined undefined x d DIV number title2 true object x 5 false all false 1 onclick 1 function onclick(event) {~title = 'x'; own = 5; var loc = 6; R.push(title, id, tagName, typeof loc)~} true body string number Failed string Uncaught Syn
+    const std::string want = R"(object text true true true object click undefined undefined x d DIV number title2 true object x 5 false all false 1 onclick 1 function onclick(event) {~title = 'x'; own = 5; var loc = 6; R.push(title, id, tagName, typeof loc)~} true body string number SyntaxError undefined Uncaught Syn
 |
-body string number mine string made
+body string number Error undefined made
 |
 after+append+before+prepend+remove+replaceChildren+replaceWith+slot append+prepend+replaceChildren append+prepend+replaceChildren after+before+remove+replaceWith after+before+remove+replaceWith
 |
-function function true on Uncaught Error: first first body string number second string Uncaught Err TypeError)";
+function function true on Uncaught Error: first first body string number Error undefined Uncaught Err TypeError)";
     if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
     CHECK(res == want);
 }
@@ -708,6 +708,21 @@ void test_restyle_inside_changed_host() {
     CHECK(b.js_engine().eval("R", &res) && res == "rgb(255, 0, 0) rgb(0, 255, 0) rgb(0, 0, 255) rgb(0, 255, 0) rgb(0, 0, 255) rgb(255, 0, 0)");
 }
 
+// The values are those of Chromium
+void test_type_property() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<body onerror=\"R.push(this === window, typeof title, error.name); return true\"><div id=bad onclick='foo('></div><input id=i>"
+                      "<script>var R = []; R.push(String(bad.onclick)); R.push(String(bad.onclick)); bad.dispatchEvent(new Event('click')); const e = document.createElement('input');"
+                      "for (const t of ['', 'zzz', 'TEXT', 'image', 'Number', 'week', 'datetime']) { e.setAttribute('type', t); R.push(e.type); } e.type = 'bogus'; R.push(i.type, e.type, e.getAttribute('type'));"
+                      "for (const h of ['<button>', '<button type=zz>', '<button type=RESET>', '<textarea>', '<select>', '<select multiple>', '<fieldset>', '<output>', '<object type=a/b>', '<a type=x>', '<div>', '<ol type=A>', '<style>']) {"
+                      "const d = document.createElement('div'); d.innerHTML = h; R.push(String(d.firstChild.type)); }</script>", brwsr::Url::parse("https://example.com/")));
+    std::string res;
+    CHECK(b.js_engine().eval("R.join(' ')", &res));
+    const std::string want = "true undefined SyntaxError null null text text text image number week text text text bogus submit submit reset textarea select-one select-multiple fieldset output a/b x undefined A ";
+    if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+    CHECK(res == want);
+}
+
 // HTML 4.10.3: the controls of a form by index, id and name; the values are those of Chromium
 void test_form_named_properties() {
     brwsr::Browser b(400, 300, true);
@@ -757,4 +772,5 @@ void run_web_api_tests() {
     test_module_names();
     test_restyle_inside_changed_host();
     test_form_named_properties();
+    test_type_property();
 }

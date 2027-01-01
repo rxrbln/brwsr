@@ -3716,13 +3716,14 @@ struct HandlerShape {
     bool frame = false;   // the names are read from the window of a frame at each call, and what it assigned goes back there
     bool form = false;    // the element has a form owner
     bool on_error = false; // onerror of a window: five arguments
+    bool window = false;   // of <body> for the window: sees only global names
 };
 
 // Evaluates to function(window, document, form, element) that returns the handler. Its names are searched in the
 // element, its form and its document, and then in the window (HTML 8.1.8.1, "get the current value of the event handler").
 JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std::string& code, HandlerShape shape) {
     std::string key = type;
-    for (bool flag : {shape.frame, shape.form, shape.on_error}) key += flag ? '1' : '0';
+    for (bool flag : {shape.frame, shape.form, shape.on_error, shape.window}) key += flag ? '1' : '0';
     key += code;
     if (auto it = b->inline_protos.find(key); it != b->inline_protos.end()) return it->second;
     JSRuntime* rt = b->rt;
@@ -3733,7 +3734,8 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std
     if (prog->list.size() != 1 || prog->list[0]->kind != AstKind::ExprStmt || !prog->list[0]->a ||
         prog->list[0]->a->kind != AstKind::Func)
         rt->throwSyntaxError("Event handler is not a function body");
-    const std::string scoped = std::string("with(__brwsr_d)") + (shape.form ? "with(__brwsr_f)" : "") + "with(__brwsr_e)return " + handler;
+    const std::string scoped = shape.window ? "return " + handler
+                                            : std::string("with(__brwsr_d)") + (shape.form ? "with(__brwsr_f)" : "") + "with(__brwsr_e)return " + handler;
     std::string body = scoped;
     if (shape.frame) {
         const std::vector<std::string> names = free_names(parser);
@@ -3775,6 +3777,23 @@ JSVal get_idl_handler(DomBridge* b, JSObject* wrapper, u32 pid_idl) {
 
 // The function of an on<type> content attribute: one per element and attribute until the source or the
 // document changes. It runs in the window of the node's document, if that has one and allows scripts.
+// The property `type`: of the controls of a form limited to what there is, none for elements that have no such attribute
+std::optional<std::string_view> type_property(const Node& n) {
+    static constexpr std::string_view kInputs[] = {"button", "checkbox", "color", "date", "datetime-local", "email", "file", "hidden", "image", "month", "number",
+                                                   "password", "radio", "range", "reset", "search", "submit", "tel", "text", "time", "url", "week"};
+    const std::string_view type = n.attr("type");
+    if (n.tag == "input") {
+        const auto it = std::find_if(std::begin(kInputs), std::end(kInputs), [&](std::string_view t) { return ascii_ieq(t, type); });
+        return it != std::end(kInputs) ? *it : std::string_view("text");
+    }
+    if (n.tag == "button") return ascii_ieq(type, "reset") ? "reset" : ascii_ieq(type, "button") ? "button" : "submit";
+    if (n.tag == "textarea" || n.tag == "fieldset" || n.tag == "output") return n.tag;
+    if (n.tag == "select") return n.has_attr("multiple") ? "select-multiple" : "select-one";
+    static constexpr std::string_view kTyped[] = {"a", "embed", "li", "link", "menu", "object", "ol", "param", "script", "source", "style", "ul"};
+    if (!n.has_attr("type") && std::find(std::begin(kTyped), std::end(kTyped), n.tag) == std::end(kTyped)) return std::nullopt;
+    return type;
+}
+
 JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::string& code) {
     JSRuntime* rt = b->rt;
     const Document* doc = n->owner_doc;
@@ -3802,20 +3821,27 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
         }
         HandlerShape shape;
         shape.frame = frame;
-        shape.on_error = attr == "onerror" && (n->tag == "body" || n->tag == "frameset");
+        shape.window = (n->tag == "body" || n->tag == "frameset") && is_body_window_event(attr.substr(2));
+        shape.on_error = shape.window && attr == "onerror";
         Node* form = form_owner(n);
         shape.form = form != nullptr;
         roots[4] = frame ? wrap_node(b, doc->root.get()) : fromPtr(TAG_OBJ, b->doc_obj);
         if (form) roots[5] = wrap_node(b, form);
         roots[6] = roots[0];
-        JSProto* p = compile_inline_handler(b, attr, code, shape);
         roots[2] = fromPtr(TAG_ARR, rt->newArray(0));
         rt->arrAppend(asPtr<JSArray>(roots[2]), fromPtr(TAG_STR, rt->newString(code)));
-        JSVal fn = rt->runFunc(rt->newClosure(p), rt->globalThisVal, nullptr, 0);
-        fn = rt->call(fn, JS_UNDEF, &roots[3], 4);
-        rt->arrAppend(asPtr<JSArray>(roots[2]), fn);
+        rt->arrAppend(asPtr<JSArray>(roots[2]), JS_NULL);
         rt->arrAppend(asPtr<JSArray>(roots[2]), doc_key);
         rt->setObjProp(asPtr<JSObject>(roots[1]), pid, roots[2]);
+        bool compiled = false;
+        run_guarded(*rt, *b, [&] {
+            JSProto* p = compile_inline_handler(b, attr, code, shape);
+            JSVal fn = rt->runFunc(rt->newClosure(p), rt->globalThisVal, nullptr, 0);
+            rt->arrDefineElem(asPtr<JSArray>(roots[2]), 1, rt->call(fn, JS_UNDEF, &roots[3], 4));
+            compiled = true;
+        });
+        // Once for each element, and it stays null
+        if (!compiled) report_uncaught_error(*rt, rt->thrownVal);
     }
     JSVal fn = rt->arrGetAt(asPtr<JSArray>(roots[2]), 1);
     rt->gcTop = gf.prev;
@@ -19673,6 +19699,11 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     DEF_URL_ATTR(html_proto, "href", "href");
     DEF_URL_ATTR(html_proto, "src", "src");
     DEF_STR_ATTR(html_proto, "type", "type");
+    def_acc(html_proto, "type", [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+        const Node* n = unwrap_node(r, th);
+        const auto type = n ? type_property(*n) : std::nullopt;
+        return type ? fromPtr(TAG_STR, r->newString(*type)) : JS_UNDEF;
+    }, nullptr);
     DEF_STR_ATTR(html_proto, "name", "name");
     DEF_STR_ATTR(html_proto, "title", "title");
     DEF_STR_ATTR(html_proto, "rel", "rel");
