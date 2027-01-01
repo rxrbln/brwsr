@@ -300,6 +300,7 @@ constexpr Grammar kGrammars[] = {
     {"position-area", "none | <area>{1,2}"},
     {"position-try", "[normal | most-width | most-height | most-block-size | most-inline-size]? [none | [[<dashed> || [flip-block || flip-inline || flip-start]] | <area>{1,2}]#]"},
     {"position-try-fallbacks", "none | [[<dashed> || [flip-block || flip-inline || flip-start]] | <area>{1,2}]#"},
+    {"position-try-order", "normal | most-width | most-height | most-block-size | most-inline-size"},
     {"quotes", "auto | none | [<string> <string>]+"},
     {"resize", "none | both | horizontal | vertical | inline | block"},
     {"right", "<@inset>"},

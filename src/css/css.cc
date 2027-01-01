@@ -125,6 +125,12 @@ bool one_of(std::string_view s, const std::string_view (&names)[N]) {
     return std::find(std::begin(names), std::end(names), s) != std::end(names);
 }
 
+// CSS Anchor Positioning 1 5.4
+bool is_position_try_property(std::string_view p) {
+    static constexpr std::string_view kNames[] = {"left", "right", "top", "bottom", "width", "height", "inline-size", "block-size", "align-self", "justify-self", "place-self", "position-anchor", "position-area"};
+    return p.starts_with("inset") || p.starts_with("margin") || p.starts_with("min-") || p.starts_with("max-") || one_of(p, kNames);
+}
+
 // Pseudo-classes that make a selector valid although no element is ever in that state here.
 bool is_unmatched_pseudo_class(std::string_view p) {
     static constexpr std::string_view kNames[] = {
@@ -1944,6 +1950,12 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             } else if (ascii_istarts_with(prelude, "@font-face")) {
                 FontFaceRule ff = font_face_rule(parse_inline_style(body), base);
                 if (!ff.family.empty() && !ff.src_url.empty()) sheet.font_faces.push_back(std::move(ff)), note_other();
+            } else if (ascii_istarts_with(prelude, "@position-try")) {
+                const std::string_view name = trim_view(prelude.substr(13));
+                if (name.size() < 3 || !name.starts_with("--")) continue;
+                PositionTryRule rule{std::string(name), parse_declarations(body, /*drop_unknown=*/true)};
+                std::erase_if(rule.declarations, [](const Declaration& d) { return d.important || !is_position_try_property(d.property); });
+                sheet.position_tries.push_back(std::move(rule)), note_other();
             }
             continue;
         }
@@ -3127,7 +3139,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "position") return PropId::Position;
         if (p == "position-anchor") return PropId::PositionAnchor;
         if (p == "position-area") return PropId::PositionArea;
-        if (p == "position-try" || p == "position-try-fallbacks") return PropId::PositionTryFallbacks;
+        if (p == "position-try") return PropId::PositionTry;
+        if (p == "position-try-fallbacks") return PropId::PositionTryFallbacks;
+        if (p == "position-try-order") return PropId::PositionTryOrder;
         if (p == "pointer-events") return PropId::PointerEvents;
         if (p == "place-items") return PropId::PlaceItems;
         if (p == "place-content") return PropId::PlaceContent;

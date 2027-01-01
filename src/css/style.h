@@ -719,6 +719,18 @@ struct GridStyle {
     bool operator==(const GridStyle&) const = default;
 };
 
+// What a rule of @position-try can set, as it is for one element
+struct PositionTry {
+    Length left, right, top, bottom, width, height, min_width, max_width, min_height, max_height;
+    Edges margin;
+    AlignItems align_self = AlignItems::Auto, justify_self = AlignItems::Auto;
+    AnchorStyle anchor;
+
+    explicit PositionTry(const ComputedStyle& from);
+    void apply(ComputedStyle& to) const;
+    bool operator==(const PositionTry&) const = default;
+};
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;

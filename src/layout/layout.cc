@@ -887,9 +887,18 @@ struct LayoutCtx {
         return is_scroll_overflow(st.overflow_x) || is_scroll_overflow(st.overflow_y);
     }
 
+    // A box that is placed with the values of @position-try, while it is made
+    struct Trying {
+        const Node* node;
+        StyleRef style;
+        const Trying* outer;
+    };
+    const Trying* trying = nullptr;
+
     const ComputedStyle& style_of(const Node* n) const { return *shared_style(n); }
     const StyleRef& shared_style(const Node* n) const {
         static const StyleRef kDefault;
+        for (const Trying* t = trying; t; t = t->outer) if (t->node == n) return t->style;
         auto it = styles.find(n);
         if (it != styles.end()) return it.ref();
         const StandIn* s = stand_in(n);
@@ -7460,18 +7469,15 @@ struct LayoutCtx {
         ComputedStyle style;   // with the insets in pixels
         Rect in;               // the containing block, or the part of it that position-area selects
         Rect anchor;
-        bool found = false, area = false, flip_x = false, flip_y = false;
+        bool found = false, area = false;
         AreaTracks tracks;
         float width = -1.0f, height = -1.0f; // of the border box, from anchor-size()
     };
 
-    __attribute__((noinline)) std::unique_ptr<AnchorPlace> anchor_place(const Node* node, const ComputedStyle& st, const Rect& block, const Anchors& all, bool fixed, std::string_view attempt) {
+    __attribute__((noinline)) std::unique_ptr<AnchorPlace> anchor_place(const Node* node, const ComputedStyle& st, const Rect& block, const Anchors& all, bool fixed) {
         auto out = std::make_unique<AnchorPlace>();
         out->style = st;
         const AnchorStyle& a = *st.anchor;
-        std::string_view area = a.area;
-        if (attempt.starts_with("flip-")) out->flip_y = attempt.find("flip-block") != std::string_view::npos, out->flip_x = attempt.find("flip-inline") != std::string_view::npos;
-        else if (!attempt.empty()) area = attempt;
         const auto rect_of = [&](const Anchor& of) {
             Rect r = of.at;
             if (of.fixed != fixed) follows_page = true, r.x += fixed ? -page_x : page_x, r.y += fixed ? -page_y : page_y; // what is fixed is placed in the window
@@ -7480,10 +7486,8 @@ struct LayoutCtx {
         if (const Anchor* def = a.target.empty() ? nullptr : anchor_for(all, a.target, node)) out->anchor = rect_of(*def), out->found = true;
         const bool rtl = st.direction == Direction::Rtl;
         out->in = block;
-        if (out->area = !area.empty(); out->area) {
-            AreaTracks& t = out->tracks = area_tracks(area, rtl);
-            if (out->flip_x) t.left = static_cast<uint8_t>(2 - std::exchange(t.right, static_cast<uint8_t>(2 - t.left)));
-            if (out->flip_y) t.top = static_cast<uint8_t>(2 - std::exchange(t.bottom, static_cast<uint8_t>(2 - t.top)));
+        if (out->area = !a.area.empty(); out->area) {
+            AreaTracks& t = out->tracks = area_tracks(a.area, rtl);
             if (out->found) {
                 const Rect& r = out->anchor;
                 const float x[] = {std::min(block.x, r.x), r.x, r.x + r.w, std::max(block.x + block.w, r.x + r.w)}, y[] = {std::min(block.y, r.y), r.y, r.y + r.h, std::max(block.y + block.h, r.y + r.h)};
@@ -7495,7 +7499,7 @@ struct LayoutCtx {
         const auto value = [&](AnchorSlot slot) -> Length {
             const std::string& text = a.values[static_cast<size_t>(slot)];
             const bool across = slot == AnchorSlot::Left || slot == AnchorSlot::Right || slot == AnchorSlot::Width, size = slot == AnchorSlot::Width || slot == AnchorSlot::Height;
-            const bool end = slot == AnchorSlot::Right || slot == AnchorSlot::Bottom, flip = across ? out->flip_x : out->flip_y, back = across && rtl;
+            const bool end = slot == AnchorSlot::Right || slot == AnchorSlot::Bottom, back = across && rtl;
             const std::string plain = replace_anchor_calls(text, [&](const AnchorCall& call) -> std::string {
                 Rect r = out->anchor;
                 if (!call.name.empty()) {
@@ -7518,7 +7522,7 @@ struct LayoutCtx {
                 } else if (side == "center") {
                     part = 0.5f;
                 } else if (side == "inside" || side == "outside") {
-                    part = (side == "inside") == (end != flip) ? 1.0f : 0.0f;
+                    part = (side == "inside") == end ? 1.0f : 0.0f;
                 } else if (side == "start" || side == "end" || side == "self-start" || side == "self-end") {
                     part = side.ends_with("end") != back ? 1.0f : 0.0f;
                 } else if (side.size() > 1 && side.back() == '%' && parse_float(side.substr(0, side.size() - 1), part)) {
@@ -7526,10 +7530,8 @@ struct LayoutCtx {
                 } else {
                     return {};
                 }
-                if (flip) part = 1.0f - part;
                 const float at = across ? r.x + r.w * part : r.y + r.h * part;
-                const bool from_end = end != flip;
-                return std::to_string(across ? (from_end ? in.x + in.w - at : at - in.x) : from_end ? in.y + in.h - at : at - in.y) + "px";
+                return std::to_string(across ? (end ? in.x + in.w - at : at - in.x) : end ? in.y + in.h - at : at - in.y) + "px";
             });
             Length l = Length::auto_len();
             if (plain.empty() || !parse_css_length(plain, l)) return Length::auto_len();
@@ -7540,8 +7542,6 @@ struct LayoutCtx {
         if (given(AnchorSlot::Right)) s.right = value(AnchorSlot::Right);
         if (given(AnchorSlot::Top)) s.top = value(AnchorSlot::Top);
         if (given(AnchorSlot::Bottom)) s.bottom = value(AnchorSlot::Bottom);
-        if (out->flip_x) std::swap(s.left, s.right), std::swap(s.margin.left, s.margin.right);
-        if (out->flip_y) std::swap(s.top, s.bottom), std::swap(s.margin.top, s.margin.bottom);
         // Aligned in the area, automatic insets are zero
         const auto zero = [](Length& l) { if (l.is_auto()) l = Length::px(0.0f); };
         if (out->area || a.center_x) zero(s.left), zero(s.right);
@@ -7556,6 +7556,41 @@ struct LayoutCtx {
         return out;
     }
 
+    // In the order in which they are tried; the last one counts if none fits
+    __attribute__((noinline)) std::vector<StyleRef> tries_of(const Node* node, const StyleRef& base, const Rect& block, const Anchors& all, bool fixed) {
+        std::vector<StyleRef> out{base};
+        const AnchorStyle* a = base->anchor.get();
+        if (!a || a->tries.empty()) return out;
+        for (size_t i = 0; i < a->tries.size(); ++i) {
+            const std::string& how = a->tries[i];
+            const bool named = !try_name(how).empty(), across = try_flips(how, "flip-inline"), down = try_flips(how, "flip-block");
+            if (named && (i >= a->rules.size() || !a->rules[i])) continue;
+            ComputedStyle& s = out.emplace_back(base).edit();
+            if (named) a->rules[i]->apply(s);
+            AnchorStyle own = *s.anchor;
+            if (!named && !across && !down) own.area = position_area_text(how);
+            own.tried = true;
+            s.anchor = std::make_shared<const AnchorStyle>(std::move(own));
+            flip_position(s, across, down);
+        }
+        if (a->order != TryOrder::Normal) {
+            const bool horizontal = base->writing_mode == WritingMode::HorizontalTb;
+            const bool across = a->order == TryOrder::Width || a->order == (horizontal ? TryOrder::InlineSize : TryOrder::BlockSize);
+            std::vector<std::pair<float, StyleRef>> by_room;
+            for (StyleRef& t : out) {
+                const std::unique_ptr<AnchorPlace> spot = anchor_place(node, *t, block, all, fixed);
+                const auto used = [&](const Length& l, float of) { return l.is_auto() ? 0.0f : len(l, of, t->font_size); };
+                const ComputedStyle& s = spot->style;
+                const float room = across ? spot->in.w - used(s.left, spot->in.w) - used(s.right, spot->in.w) : spot->in.h - used(s.top, spot->in.h) - used(s.bottom, spot->in.h);
+                by_room.emplace_back(room, std::move(t));
+            }
+            std::stable_sort(by_room.begin(), by_room.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
+            for (size_t i = 0; i < out.size(); ++i) out[i] = std::move(by_room[i].second);
+        }
+        out.push_back(base);
+        return out;
+    }
+
     // Where the margin box of `size` begins between `from` and `from + room`
     static float aligned_at(AlignItems self, bool to_anchor, bool found, uint8_t first, uint8_t last, float from, float room, float size, float middle) {
         const float free = room - size;
@@ -7565,6 +7600,7 @@ struct LayoutCtx {
             const float at = found ? middle - size * 0.5f : from + free * 0.5f;
             return free < 0.0f ? at : std::clamp(at, from, from + free);
         }
+        if (normal && !found) return from; // nothing to be beside of
         if (al == AlignItems::Center || (normal && first == last && first == 1)) return from + free * 0.5f;
         return al == AlignItems::FlexEnd || (normal && first == 0) ? from + free : from;
     }
@@ -7610,19 +7646,18 @@ struct LayoutCtx {
                 continue;
             }
             Rect whole = is_fixed_pass ? Rect{0.0f, 0.0f, vw, vh} : Rect{cb_rect.x, cb_rect.y, std::max(cb_rect.w, 0.0f), std::max(cb_rect.h, 0.0f)};
-            const ComputedStyle& own = style_of(item.node);
+            const StyleRef base = shared_style(item.node);
             const bool in_area = block == item.parent_box && block->grid_tracks;
-            if (in_area) whole = grid_area_of(*block, own, whole);
-            const bool anchored = own.anchor && own.anchor->places();
+            if (in_area) whole = grid_area_of(*block, *base, whole);
+            const bool anchored = base->anchor && (base->anchor->places() || !base->anchor->tries.empty());
             if (anchored && !std::exchange(anchors_known, true)) find_anchors(block ? *block : *item.parent_box, is_fixed_pass && !block, anchors);
             // Without a try that fits it is the first one
-            const size_t tries = anchored && !own.anchor->tries.empty() ? own.anchor->tries.size() + 2 : 1;
+            const std::vector<StyleRef> tries = tries_of(item.node, base, whole, anchors, is_fixed_pass);
             std::unique_ptr<LayoutBox> ob;
-            for (size_t attempt = 0; attempt < tries; ++attempt) {
-            const bool again = attempt + 1 == tries; // also the only one
-            const std::string_view how = attempt && !again ? std::string_view(own.anchor->tries[attempt - 1]) : std::string_view();
-            if (how.starts_with("--")) continue;
-            const std::unique_ptr<AnchorPlace> spot = anchored ? anchor_place(item.node, own, whole, anchors, is_fixed_pass, how) : nullptr;
+            for (size_t attempt = 0; attempt < tries.size(); ++attempt) {
+            const bool again = attempt + 1 == tries.size(); // also the only one
+            const ComputedStyle& own = *tries[attempt];
+            const std::unique_ptr<AnchorPlace> spot = anchored ? anchor_place(item.node, own, whole, anchors, is_fixed_pass) : nullptr;
             const float ref_x = spot ? spot->in.x : whole.x;
             const float ref_y = spot ? spot->in.y : whole.y;
             const float ref_w = spot ? spot->in.w : whole.w;
@@ -7648,13 +7683,14 @@ struct LayoutCtx {
             const float target_w = std::max(0.0f, room - used(ost.margin.left, ref_w) - used(ost.margin.right, ref_w));
             const float target_h = std::max(0.0f, ref_h - in_t - in_b - used(ost.margin.top, ref_w) - used(ost.margin.bottom, ref_w));
             oof_room = std::max(0.0f, room);
+            const Trying with{item.node, tries[attempt], trying};
+            if (own.anchor && own.anchor->tried) trying = &with;
             ob = layout_element_impl(item.node, ref_w, ref_h,
                                      ref_x, ref_y, !has_lr && ost.width.is_auto(),
                                      has_lr ? target_w : spot ? spot->width : -1.0f,
                                      has_tb ? target_h : spot ? spot->height : -1.0f);
+            trying = with.outer;
             if (!ob) break;
-            if (spot && spot->flip_x) std::swap(ob->mar_l, ob->mar_r);
-            if (spot && spot->flip_y) std::swap(ob->mar_t, ob->mar_b);
             // CSS 2.1 §10.3.7 & §10.6.4 / CSS Position 3: when both insets on an axis are `auto`,
             // both `position: absolute` and `position: fixed` use the box's static position.
             float nx = item.right ? static_x - ob->border_box.w - ob->mar_r : static_x + ob->mar_l, ny = static_y + ob->mar_t;
@@ -7703,7 +7739,7 @@ struct LayoutCtx {
                 Rect area = pbox.content_box;
                 if (pbox.style->position != Position::Static) { // as in its padding box, for a fixed one too
                     area = pbox.padding_box();
-                    if (pbox.grid_tracks) area = grid_area_of(pbox, own, area);
+                    if (pbox.grid_tracks) area = grid_area_of(pbox, *base, area);
                 }
                 if (auto_x) {
                     const AlignItems al = justify_at(plain_align(ost.justify_self != AlignItems::Auto ? ost.justify_self : pbox.style->justify_items), 0.0f, pbox.style->direction == Direction::Rtl);

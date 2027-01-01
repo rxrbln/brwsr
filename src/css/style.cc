@@ -1929,7 +1929,8 @@ void copy_anchor_property(ComputedStyle& st, const ComputedStyle& from, PropId p
         else if (pid == PropId::AnchorScope) a.scope = src.scope, a.scope_all = src.scope_all;
         else if (pid == PropId::PositionAnchor) a.target = src.target;
         else if (pid == PropId::PositionArea) a.area = src.area;
-        else a.tries = src.tries;
+        if (pid == PropId::PositionTry || pid == PropId::PositionTryFallbacks) a.tries = src.tries;
+        if (pid == PropId::PositionTry || pid == PropId::PositionTryOrder) a.order = src.order;
     });
 }
 
@@ -2055,7 +2056,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Top: reset(&S::top); break;
     case PropId::Right: reset(&S::right); break;
     case PropId::Bottom: reset(&S::bottom); break;
-    case PropId::AnchorName: case PropId::AnchorScope: case PropId::PositionAnchor: case PropId::PositionArea: case PropId::PositionTryFallbacks:
+    case PropId::AnchorName: case PropId::AnchorScope: case PropId::PositionAnchor: case PropId::PositionArea: case PropId::PositionTry: case PropId::PositionTryFallbacks: case PropId::PositionTryOrder:
         copy_anchor_property(st, reset_src, pid);
         break;
     case PropId::Left: reset(&S::left); break;
@@ -4034,13 +4035,21 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::AnchorScope:
     case PropId::PositionAnchor:
     case PropId::PositionArea:
+    case PropId::PositionTry:
+    case PropId::PositionTryOrder:
     case PropId::PositionTryFallbacks: {
+        if ((pid == PropId::PositionTry || pid == PropId::PositionTryFallbacks) && !supports_declaration(pid == PropId::PositionTry ? "position-try" : "position-try-fallbacks", ascii_lower(val))) break;
         const bool none = ascii_ieq(val, "none"), all = ascii_ieq(val, "all");
         std::vector<std::string> parts;
+        const size_t word_end = pid == PropId::PositionTry || pid == PropId::PositionTryOrder ? std::min(val.find_first_of(" ,"), val.size()) : 0;
+        const auto order = std::find(std::begin(kTryOrders), std::end(kTryOrders), val.substr(0, word_end));
         if (!none && !all) for (std::string_view part : split_top_level(val, ',')) {
             part = trim_view(part);
-            if (const size_t end = part.find(' '); part.starts_with("most-") || part.starts_with("normal")) part = end == std::string_view::npos ? std::string_view() : trim_view(part.substr(end)); // the order, in position-try
+            if (word_end > 0 && part.data() == val.data() && order != std::end(kTryOrders)) part = trim_view(part.substr(word_end));
             if (!part.empty() && !ascii_ieq(part, "none")) parts.emplace_back(part);
+            // The name of a rule is first
+            if (const std::string_view name = pid == PropId::PositionTry || pid == PropId::PositionTryFallbacks ? try_name(part) : std::string_view(); !name.empty() && name.data() != part.data())
+                parts.back() = std::string(name) + " " + std::string(trim_view(part.substr(0, static_cast<size_t>(name.data() - part.data())))) + std::string(part.substr(static_cast<size_t>(name.data() + name.size() - part.data())));
         }
         const std::string area = pid == PropId::PositionArea && !none ? position_area_text(val) : std::string();
         if (pid == PropId::PositionArea && !none && area.empty()) break;
@@ -4049,7 +4058,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             else if (pid == PropId::AnchorScope) a.scope = std::move(parts), a.scope_all = all;
             else if (pid == PropId::PositionAnchor) a.target = ascii_ieq(val, "auto") ? std::string_view() : val;
             else if (pid == PropId::PositionArea) a.area = area;
-            else a.tries = std::move(parts);
+            if (pid == PropId::PositionTry || pid == PropId::PositionTryFallbacks) a.tries = std::move(parts);
+            if (pid == PropId::PositionTry || pid == PropId::PositionTryOrder) a.order = order == std::end(kTryOrders) ? TryOrder::Normal : static_cast<TryOrder>(order - std::begin(kTryOrders));
         });
         break;
     }
@@ -6407,6 +6417,33 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             s.font_size = size;
             s.font_size_absolute = absolute;
         };
+        // CSS Anchor Positioning 1 5.4: the rules that position-try-fallbacks names, in the tree of its rule
+        const auto set_position_tries = [&](ComputedStyle& s, const std::vector<MatchedDecl>& decls) {
+            const auto by = std::find_if(decls.rbegin(), decls.rend(), [](const MatchedDecl& m) { return m.decl->prop_id == PropId::PositionTry || m.decl->prop_id == PropId::PositionTryFallbacks; });
+            const std::vector<const Stylesheet*>* from = &sheets;
+            std::vector<const Stylesheet*> of_slot;
+            if (by == decls.rend() || by->context == MatchedDecl::kOwnTree) {
+            } else if (by->context > MatchedDecl::kOwnTree) {
+                from = std::find_if(parts.begin(), parts.end(), [&](const PartHits& p) { return p.context == by->context; })->tree.sheets;
+            } else if (by->context > 0) {
+                collect_shadow_styles((*slotted_chain)[MatchedDecl::kOwnTree - by->context - 1].shadow_host, shadow_cache, env, of_slot, &deps);
+                from = &of_slot;
+            } else {
+                from = &own_shadow_sheets;
+            }
+            AnchorStyle a = *s.anchor;
+            a.rules.assign(a.tries.size(), nullptr);
+            for (size_t i = 0; i < a.tries.size(); ++i) {
+                const std::string_view name = try_name(a.tries[i]);
+                const PositionTryRule* rule = nullptr; // the last one counts
+                if (!name.empty()) for (const Stylesheet* sheet : *from) for (const PositionTryRule& r : sheet->position_tries) if (r.name == name) rule = &r;
+                if (!rule) continue;
+                ComputedStyle t = s;
+                for (const Declaration& d : rule->declarations) apply_rest(t, parent, d, pfont, nullptr);
+                a.rules[i] = std::make_shared<const PositionTry>(t);
+            }
+            s.anchor = std::make_shared<const AnchorStyle>(std::move(a));
+        };
         // Before all colors: what light-dark() and the colors of the system are depends on it
         auto set_scheme = [&](ComputedStyle& s, const ComputedStyle* par, const std::vector<MatchedDecl>& decls, bool anew) {
             const bool page = node->owner_doc && node->owner_doc->page_dark;
@@ -6793,6 +6830,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_font_list(st, env);
         if (const std::string_view t = node->tag; t != "img" && t != "video" && t != "canvas" && t != "iframe" && t != "svg" && t != "input") finalize_ratio(st);
         set_animation_tree(st, matched);
+        if (st.anchor && !st.anchor->tries.empty()) set_position_tries(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
         if ((st.display != Display::None || boxless_too) && !sprites) {
             if (rule_index.has_counters || !st.counters->reset.empty() || !st.counters->increment.empty() || !st.counters->set.empty())

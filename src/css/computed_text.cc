@@ -402,6 +402,7 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     if (prop == "text-wrap-mode") return st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::NoWrap ? "nowrap" : "wrap";
     if (prop == "hyphens") return st.hyphens == Hyphens::None ? "none" : st.hyphens == Hyphens::Auto ? "auto" : "manual";
     if (prop == "hyphenate-character") return st.hyphen ? css_string_text(*st.hyphen) : "auto";
+    if (prop == "position-try-order") return std::string(kTryOrders[static_cast<size_t>(st.anchor ? st.anchor->order : TryOrder::Normal)]);
     if (prop == "anchor-name" || prop == "anchor-scope" || prop == "position-anchor" || prop == "position-area" || prop == "position-try-fallbacks") {
         static const AnchorStyle initial;
         const AnchorStyle& a = st.anchor ? *st.anchor : initial;
