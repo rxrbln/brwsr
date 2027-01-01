@@ -4658,7 +4658,7 @@ void test_agent3_web_platform_apis() {
         if (!ok) std::fprintf(stderr, "Agent3 Intl error: %s\n", err.c_str());
         CHECK(ok);
         CHECK(res ==
-            "12,345.60|12.345,60|$99.50|99,50 \xE2\x82\xAC|true|75%|1.5M|true|"
+            "12,345.60|12.345,60|$99.50|99,50\xC2\xA0\xE2\x82\xAC|true|75%|1.5M|true|"
             "currency,integer,group,integer,decimal,fraction|true|May 15, 2026|true|"
             "yesterday/in 3 days|a, b, and c/x or y|one/other/few/few|item1,item2,item10/true|"
             "Hello+world/2/2");
