@@ -1150,7 +1150,7 @@ uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPr
     for (const auto& m : matched) {
         const PropId id = m.decl->prop_id;
         const bool drawing = id == PropId::Fill || id == PropId::Color || id == PropId::Opacity || id == PropId::Display || id == PropId::Visibility ||
-                             id == PropId::ClipPath || id == PropId::Filter || id == PropId::Custom || id == PropId::SvgStyle;
+                             id == PropId::ClipPath || id == PropId::Filter || id == PropId::Custom || id == PropId::SvgStyle || id == PropId::Overflow;
         if (m.origin == 0 || !drawing) continue;
         if (!node->svg_css) node->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>();
         node->svg_css->emplace_back(m.decl->property, m.decl->value);

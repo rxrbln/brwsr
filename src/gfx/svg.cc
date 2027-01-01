@@ -139,6 +139,7 @@ struct SvgStyle {
 // Effects of one element, which are not inherited.
 struct SvgEffects {
     bool  display_none = false;
+    bool  open = false; // overflow
     float opacity = 1.0f;
     std::string clip_path, mask, filter; // IDs
 };
@@ -915,6 +916,8 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
             if (which.empty() || ascii_ieq(which, "-start")) st.markers[0] = mk;
             if (which.empty() || ascii_ieq(which, "-mid")) st.markers[1] = mk;
             if (which.empty() || ascii_ieq(which, "-end")) st.markers[2] = mk;
+        } else if (ascii_ieq(k, "overflow")) {
+            fx.open = ascii_istarts_with(v, "visible") || ascii_istarts_with(v, "auto");
         } else if (ascii_ieq(k, "display")) {
             fx.display_none = ascii_ieq(v, "none");
         } else if (ascii_ieq(k, "visibility")) {
@@ -1007,6 +1010,7 @@ float svg_length(const Node* n, std::string_view key, const SvgContext& ctx, flo
 struct SvgViewport {
     SvgContext& ctx;
     const float w = ctx.vb_w, h = ctx.vb_h;
+    Rect port; // before the viewBox
     explicit SvgViewport(SvgContext& c) : ctx(c) {}
     ~SvgViewport() { ctx.vb_w = w; ctx.vb_h = h; }
     SvgViewport(const SvgViewport&) = delete;
@@ -1020,6 +1024,7 @@ struct SvgViewport {
             return key == "width" ? w : h;
         };
         const float nw = size("width"), nh = size("height");
+        port = {0.0f, 0.0f, nw, nh};
         const Mat2D m = viewbox_fit(frame, nw, nh);
         float x = 0, y = 0, vw = nw, vh = nh;
         if (frame->has_attr("viewbox")) parse_viewbox(frame->attr("viewbox"), x, y, vw, vh);
@@ -1100,6 +1105,7 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
         const Node* ref = ctx.find_by_id(rid);
         if (const ActiveRef followed(ctx, ref, n); ref && followed.ok) {
             float ux = attr_f("x"), uy = attr_f("y");
+            if (ref->tag == "svg") ux += svg_length(ref, "x", ctx, 0.0f), uy += svg_length(ref, "y", ctx, 0.0f);
             Mat2D um = (ux != 0.0f || uy != 0.0f) ? m.mul(Mat2D{1, 0, 0, 1, ux, uy}) : m;
             if (ref->tag == "symbol" || ref->tag == "svg") um = um.mul(viewport.enter(ref, n));
             estimate_svg_bbox_rec(ref, um, ctx, bounded, has_any, min_x, min_y, max_x, max_y, sw, true, exact_scale);
@@ -1176,6 +1182,11 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
                     uint8_t* rgba, int w, int h,
                     bool is_ref_root = false, uint8_t done = 0);
 
+// Draws what `n`, a nested <svg> or a <symbol>, shows in its viewport, which cuts off what reaches over it.
+// `at` maps the viewport to pixels, `m` the content. The elements are drawn by draw(shift, pixels, w, h).
+template <class Draw>
+void draw_in_port(const Node* n, const Rect& port, const Mat2D& at, const Mat2D& m, float stroke_w, SvgContext& ctx, uint8_t* rgba, int w, int h, Draw&& draw);
+
 // Bounding box of an element without strokes, in its own user space; `m` maps that to pixels.
 Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx) {
     Mat2D inv;
@@ -1201,6 +1212,38 @@ std::vector<Subpath> rect_poly(const Rect& r, const Mat2D& m) {
     sp.closed = true;
     sp.pts = {m.apply(r.x, r.y), m.apply(r.x + r.w, r.y), m.apply(r.x + r.w, r.y + r.h), m.apply(r.x, r.y + r.h)};
     return {std::move(sp)};
+}
+
+template <class Draw>
+void draw_in_port(const Node* n, const Rect& port, const Mat2D& at, const Mat2D& m, float stroke_w, SvgContext& ctx, uint8_t* rgba, int w, int h, Draw&& draw) {
+    const std::vector<Subpath> edge = rect_poly(port, at);
+    const PixelRect b = path_bounds(edge).intersect({0, 0, w, h});
+    if (b.empty()) return;
+    bool inside = false;
+    if (at.b == 0.0f && at.c == 0.0f) {
+        const auto [ax, ay] = edge[0].pts[0];
+        const auto [bx, by] = edge[0].pts[2];
+        const float x0 = std::min(ax, bx), y0 = std::min(ay, by), x1 = std::max(ax, bx), y1 = std::max(ay, by);
+        constexpr float kSlack = 0.01f, kPad = 2.0f; // the estimate has that much around
+        inside = x0 <= kSlack && y0 <= kSlack && x1 >= static_cast<float>(w) - kSlack && y1 >= static_cast<float>(h) - kSlack;
+        if (!inside && !ctx.spreads) {
+            bool bounded = true, any = false;
+            float cx0 = 0, cy0 = 0, cx1 = 0, cy1 = 0;
+            for (const auto& ch : n->children)
+                if (bounded) estimate_svg_bbox_rec(ch.get(), m, ctx, bounded, any, cx0, cy0, cx1, cy1, stroke_w, false, 0);
+            if (bounded && !any) return;
+            inside = bounded && cx0 + kPad >= x0 - kSlack && cy0 + kPad >= y0 - kSlack && cx1 - kPad <= x1 + kSlack && cy1 - kPad <= y1 + kSlack;
+        }
+    }
+    if (inside) { draw(Mat2D{}, rgba, w, h); return; }
+    const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+    const LayerScope scope(ctx, bw, bh);
+    if (!scope.ok) return;
+    const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
+    std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u), mask(layer.size());
+    draw(shift, layer.data(), bw, bh);
+    raster_polys(mask.data(), bw, bh, rect_poly(port, shift.mul(at)), Color::white(), 1.0f, false);
+    composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
 }
 
 // Draws element `n` through mask `mk`; `m` includes the transform of `n`, `xf` does not.
@@ -1564,9 +1607,20 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
         const Node* ref = ctx.find_by_id(rid);
         if (const ActiveRef followed(ctx, ref, n); ref && followed.ok) {
             float ux = attr_f("x"), uy = attr_f("y");
+            if (ref->tag == "svg") ux += svg_length(ref, "x", ctx, 0.0f), uy += svg_length(ref, "y", ctx, 0.0f);
             Mat2D um = (ux != 0.0f || uy != 0.0f) ? m.mul(Mat2D{1, 0, 0, 1, ux, uy}) : m;
-            if (ref->tag == "symbol" || ref->tag == "svg") um = um.mul(viewport.enter(ref, n));
-            render_svg_rec(ref, um, st, ctx, rgba, w, h, true, 0);
+            const Mat2D at = um;
+            SvgEffects of;
+            const bool framed = ref->tag == "symbol" || ref->tag == "svg";
+            if (framed) {
+                um = um.mul(viewport.enter(ref, n));
+                SvgStyle own = st;
+                apply_svg_style(ref, own, ctx, of);
+            }
+            if (!framed || of.open) render_svg_rec(ref, um, st, ctx, rgba, w, h, true, 0);
+            else draw_in_port(ref, viewport.port, at, um, st.stroke_w, ctx, rgba, w, h, [&](const Mat2D& shift, uint8_t* to, int tw, int th) {
+                render_svg_rec(ref, shift.mul(um), st, ctx, to, tw, th, true, 0);
+            });
         }
         return;
     }
@@ -1575,7 +1629,14 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     if (n->tag == "svg" && n != ctx.svg_root && !is_ref_root) {
         float nx = attr_f("x"), ny = attr_f("y");
         if (nx != 0.0f || ny != 0.0f) m = m.mul(Mat2D{1, 0, 0, 1, nx, ny});
+        const Mat2D at = m;
         m = m.mul(viewport.enter(n, nullptr));
+        if (!fx.open) {
+            draw_in_port(n, viewport.port, at, m, st.stroke_w, ctx, rgba, w, h, [&](const Mat2D& shift, uint8_t* to, int tw, int th) {
+                for (const auto& ch : n->children) render_svg_rec(ch.get(), shift.mul(m), st, ctx, to, tw, th, false, 0);
+            });
+            return;
+        }
     }
 
     float scale = m.scale_factor();

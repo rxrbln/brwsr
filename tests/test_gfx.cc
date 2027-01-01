@@ -2765,6 +2765,36 @@ void test_svg_viewports() {
     CHECK(p.is(527, 50, 255, 0, 0) && p.is(573, 50, 255, 0, 0) && p.is(522, 50, 255, 255, 255) && p.is(597, 90, 0, 0, 255));
 }
 
+// A nested <svg> and a <symbol> cut off what reaches over them, but not with overflow: visible (SVG 2, 3.5)
+void test_svg_viewport_clip() {
+    const std::string bar = "<rect x='-20' y='10' width='80' height='20' fill='#f00'/>", port = "x='30' y='30' width='40' height='40'";
+    const std::string cells[] = {
+        "<svg x='20' y='20' width='40' height='40'><circle cx='40' cy='20' r='20' fill='#f00'/></svg>",
+        "<svg x='20' y='20' width='40' height='40' overflow='visible'><circle cx='40' cy='20' r='20' fill='#f00'/></svg>",
+        "<svg class='v' x='20' y='20' width='40' height='40'><circle cx='40' cy='20' r='20' fill='#f00'/></svg>",
+        "<symbol id='s' viewBox='0 0 10 10'><rect x='-5' y='2' width='20' height='6' fill='#f00'/></symbol><use href='#s' " + port + "/>",
+        "<symbol id='t' viewBox='0 0 10 10' style='overflow:visible'><rect x='-5' y='2' width='20' height='6' fill='#f00'/></symbol><use href='#t' " + port + "/>",
+        "<symbol id='u' viewBox='0 0 20 10' preserveAspectRatio='xMidYMid slice'><rect width='20' height='10' fill='#f00'/></symbol><use href='#u' " + port + "/>",
+        "<svg " + port + " viewBox='0 0 20 10'><rect y='-20' width='20' height='50' fill='#f00'/></svg>",
+        "<g transform='rotate(45 50 50)'><svg " + port + ">" + bar + "</svg></g>",
+        "<svg " + port + " overflow='scroll'>" + bar + "</svg>",
+        "<svg id='n' " + port + " opacity='.5'><rect x='-20' y='10' width='80' height='20' fill='#f00' stroke='#00f' stroke-width='8'/></svg>",
+        "<use href='#n' x='10'/><svg width='0' height='40'><rect width='40' height='40' fill='#f00'/></svg>",
+    };
+    std::string html = "<style>.v{overflow:visible}</style>";
+    for (size_t i = 0; i < std::size(cells); ++i) html += "<svg style='position:absolute;top:0;left:" + std::to_string(i * 100) + "px' width='100' height='100'>" + cells[i] + "</svg>";
+    Page p(html, 1100, 100);
+    struct Dot { int x, y; Color c; };
+    const Color r = Color::rgb(255, 0, 0), w = Color::white(), pr = Color::rgb(255, 128, 128), pb = Color::rgb(128, 128, 255);
+    for (const Dot& d : {Dot{57, 40, r}, {63, 40, w}, {157, 40, r}, {175, 40, r}, {275, 40, r}, {326, 50, w}, {333, 50, r}, {367, 50, r}, {374, 50, w}, {413, 50, r}, {487, 50, r},
+                         {533, 33, r}, {567, 67, r}, {526, 50, w}, {574, 50, w}, {633, 33, r}, {650, 26, w}, {650, 74, w}, {750, 50, r}, {740, 40, r}, {728, 28, w}, {772, 72, w},
+                         {833, 50, r}, {827, 50, w}, {874, 50, w}, {933, 50, pr}, {933, 40, pb}, {926, 50, w}, {974, 50, w}, {1043, 50, pr}, {1076, 50, pr}, {1036, 50, w}, {1084, 50, w}, {1010, 10, w}}) {
+        const bool ok = p.is(d.x, d.y, d.c.r, d.c.g, d.c.b, 6);
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "viewport: %s\n", cells[d.x / 100].c_str());
+    }
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -2787,6 +2817,7 @@ void run_gfx_tests() {
     test_per_corner_border_radius_pixels();
     test_css_svg_mask_icons();
     test_svg_viewports();
+    test_svg_viewport_clip();
     test_css_masks();
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();
