@@ -983,7 +983,8 @@ void test_module_code() {
 void test_dynamic_import() {
     Page p("<html><head><base href='/base/'></head><body><b id=b onclick=\"got('click', import('./click.js'))\"></b></body></html>");
     std::vector<std::string> urls;
-    p.js.set_module_fetcher([&](std::string_view url, std::string& code) {
+    p.js.set_module_fetcher([&](std::string_view url, brwsr::JsModuleText& out) {
+        std::string& code = out.code;
         urls.emplace_back(url);
         code = "export default 'm'; export const where = import.meta.url; export const next = () => import('./next.js');";
         return url.find("missing") == std::string_view::npos;
@@ -1019,7 +1020,8 @@ void test_dynamic_import() {
 // Libraries look for the names of CommonJS: a module does not have them, and no `this`
 void test_module_names() {
     Page p("<html><body></body></html>");
-    p.js.set_module_fetcher([&](std::string_view, std::string& code) {
+    p.js.set_module_fetcher([&](std::string_view, brwsr::JsModuleText& out) {
+        std::string& code = out.code;
         code = "export const a = 1; export default class D {} export { f as g }; function f() { return exports; } var exports = 'own';"
                "!function (t, e) { typeof exports === 'object' && typeof module === 'object' ? module.exports = e() : t ? t.lib = 1 : globalThis.lib = e() }(this, () => 'umd');"
                "globalThis.seen = [typeof this, typeof module, typeof require, typeof __filename, typeof __dirname].join();";
@@ -1537,6 +1539,15 @@ void test_handler_scope() {
     CHECK(p.expect("const q = document.createElement('p'); q.setAttribute('onclick', i.getAttribute('onclick')); document.body.append(q); let e1 = 0; window.onerror = (m) => { e1 = m; return true; }; window.action = 'w'; q.click(); got.splice(0).slice(0, 3).join() + ' ' + value", "global,,w new"));
 }
 
+// Nothing of ours is seen on the global object, and setters that it inherits run
+void test_names_of_window() {
+    Page p("<!doctype html><p>x</p>");
+    CHECK(p.expect("const ours = (k) => /brwsr|^_(?!_rv_)/.test(String(k)), all = []; for (const k in window) all.push(k);"
+                   "[Object.keys(window), Object.getOwnPropertyNames(window), Reflect.ownKeys(window), all].map((l) => l.filter(ours).join()).join()", ",,,"));
+    CHECK(p.expect("var n = 0; Object.defineProperty(Object.getPrototypeOf(window), 'zz', { get() { return n; }, set(v) { n += v; }, configurable: true });"
+                   "window.zz = 1; zz = 2; globalThis.zz += 4; [n, Object.hasOwn(window, 'zz')].join()", "10,false"));
+}
+
 void test_media_query_lists() {
     brwsr::Browser b(600, 400, true);
     b.load_html("<html><body><script>var got = [], m = matchMedia('(min-width: 700px)'), other = matchMedia('(min-width: 10px)'); m.onchange = (e) => got.push('on ' + e.matches);"
@@ -1635,6 +1646,7 @@ void run_web_api_tests() {
     test_qualified_names();
     test_xml_names();
     test_handler_scope();
+    test_names_of_window();
     test_media_query_lists();
     test_document_mode_and_pageshow();
 }

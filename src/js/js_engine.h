@@ -66,6 +66,13 @@ struct JsHttpResponse {
     bool redirected = false;
 };
 
+// What a module is made of
+struct JsModuleText {
+    std::string code;
+    std::string url;                 // after redirects, empty if it is the one that was asked for
+    std::optional<std::string> type; // as the server said it, if there is one to ask
+};
+
 struct JsHttpCompletion {
     uint64_t handle = 0;
     bool ok = false; // false = network error
@@ -138,7 +145,7 @@ struct DomInputEvent {
 
 class JsEngine {
 public:
-    using ModuleFetcher = std::function<bool(std::string_view url, std::string& out_code)>;
+    using ModuleFetcher = std::function<bool(std::string_view url, JsModuleText& out)>;
     using ModuleBatchPrefetcher = std::function<void(const std::vector<std::string>&)>;
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
     // A script selected from one point to another (bytes in a text, children of an element), or nothing
@@ -362,8 +369,9 @@ public:
     void run_observers();  // ResizeObserver and IntersectionObserver, if something changed since the last time
     bool eval(std::string_view code, std::string* out_result = nullptr, std::string* out_error = nullptr,
               std::string_view script_url = {});
+    // came_from: the address after redirects, if it is another one
     bool eval_module(std::string_view code, std::string_view module_url,
-                     std::string* out_result = nullptr, std::string* out_error = nullptr);
+                     std::string* out_result = nullptr, std::string* out_error = nullptr, std::string_view came_from = {});
     // Root node id of the frame document that runs now, also in its timers and promise jobs; 0 = the page
     uint32_t active_document_id() const;
     uint32_t running_document_id() const; // that document itself, also if it has its origin from another one

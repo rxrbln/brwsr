@@ -1474,9 +1474,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     if (!_parser) collect_resources(_doc->root.get());
     if (_is_cancelled && _is_cancelled()) return false;
 
-    _js.set_module_fetcher([this](std::string_view url_str, std::string& out_code) -> bool {
+    _js.set_module_fetcher([this](std::string_view url_str, JsModuleText& out) -> bool {
         if (ascii_istarts_with(url_str, "blob:"))
-            return csp_of(_js.running_document_id()).allows("script-src-elem", url_str, {}, false) && _js.resolve_blob_url(url_str, out_code);
+            return csp_of(_js.running_document_id()).allows("script-src-elem", url_str, {}, false) && _js.resolve_blob_url(url_str, out.code);
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) return false;
         Url u = Url::parse(url_str);
         const DocumentCsp& csp = csp_of(_js.running_document_id());
@@ -1489,7 +1489,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!csp_admits(csp, mreq, {}, false)) return false;
         auto res = _http.fetch_shared(mreq);
         if (!res || !res->ok()) return false;
-        out_code = decode_text(bytes_of(*res), Encoding::Utf8);
+        out.code = decode_text(bytes_of(*res), Encoding::Utf8);
+        if (res->final_url.valid) out.url = res->final_url.str();
+        out.type = res->content_type;
         return true;
     });
     _js.set_module_batch_prefetcher([this](const std::vector<std::string>& urls) {
@@ -5390,6 +5392,9 @@ bool Browser::drain_async_fetches() {
                     !verify_sri(cur_node->attr("integrity"), eff.body.data(), eff.body.size())) {
                     log_console(std::string("[security] Blocked script failing SRI: ") + rs.meta.url);
                     failed = true;
+                } else if (rs.meta.is_module && !is_valid_script_mime(eff.content_type)) {
+                    log_console("[error] " + rs.meta.url + ": a module with the MIME type \"" + eff.content_type + "\"");
+                    failed = true;
                 } else {
                     code = script_text(eff, cur_node, *_doc, rs.meta.is_module);
                 }
@@ -5410,7 +5415,7 @@ bool Browser::drain_async_fetches() {
             std::string err;
             std::optional<JsEngine::RunningScript> running(std::in_place, _js, cur_node, rs.meta.is_module);
             bool ok = rs.meta.is_module
-                ? _js.eval_module(code, rs.meta.url, nullptr, &err)
+                ? _js.eval_module(code, rs.meta.url, nullptr, &err, came_from)
                 : _js.eval(code, nullptr, &err, std::string_view(rs.meta.url));
             running.reset();
             if (!ok && !err.empty()) script_failed(rs.meta.url, err, !rs.meta.is_module && !script_error_readable(cur_node, came_from, _current_url));
@@ -5959,6 +5964,9 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
                             !verify_sri(cur_node->attr("integrity"), it->second->body.data(), it->second->body.size())) {
                             log_console(std::string("[security] Blocked script failing SRI: ") + slot.url);
                             fetch_failed = true;
+                        } else if (slot.is_module && !is_valid_script_mime(it->second->content_type)) {
+                            log_console("[error] " + slot.url + ": a module with the MIME type \"" + it->second->content_type + "\"");
+                            fetch_failed = true;
                         } else {
                             if (it->second->final_url.valid) came_from = it->second->final_url.str();
                             code = script_text(*it->second, cur_node, *_doc, slot.is_module);
@@ -5992,7 +6000,7 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
                 std::optional<DocumentParser::ScriptRun> written;
                 if (blocking_only) written.emplace(*_parser);
                 bool ok = slot.is_module
-                    ? _js.eval_module(code, slot.url, nullptr, &err)
+                    ? _js.eval_module(code, slot.url, nullptr, &err, slot.is_inline ? std::string_view() : std::string_view(came_from))
                     : _js.eval(code, nullptr, &err, slot.is_inline ? std::string_view("<inline>") : std::string_view(slot.url));
                 written.reset();
                 running.reset();

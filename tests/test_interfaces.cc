@@ -291,6 +291,54 @@ changed true,InvalidStateError,false,4
 invalid true,true,true,false,true,true,true,true,false,true,false
 )_";
 
+// Different: another key than "type" is a SyntaxError (HTML 8.1.6.7.3)
+constexpr const char* k_modules = R"_(<!doctype html><script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
+<script type=module>
+const out={push:l=>said(l)},u=(t,m)=>URL.createObjectURL(new Blob([t],{type:m||'text/javascript'})),t=async(n,f)=>{try{out.push(n+' => '+await f())}catch(e){out.push(n+' => '+e.name)}};
+const js=u('{"a":[1,2]}','application/json'),cs=u('p{color:red}','text/css');
+await t('json',async()=>{const m=await import(js,{with:{type:'json'}});return JSON.stringify(m.default)+Object.keys(m)+(m===await import(js,{with:{type:'json'}}))});
+await t('bad json',()=>import(u('{x','application/json'),{with:{type:'json'}}));
+await t('css',async()=>{const m=await import(cs,{with:{type:'css'}});return [m.default instanceof CSSStyleSheet,m.default.cssRules[0].cssText,Object.keys(m),(document.adoptedStyleSheets=[m.default]).length]});
+await t('type',()=>import(js,{with:{type:'foo'}}));await t('key',()=>import(js,{with:{foo:'json'}}));
+await t('static json',async()=>{const m=await import(u('import d from "'+js+'" with {type:"json"}; export default d.a[1]'));return m.default});
+const c=u('export let n=0; export const up=()=>++n; globalThis.runs=(globalThis.runs||0)+1');
+await t('live',async()=>{const m=await import(u(`import {n,up} from "${c}"; import * as s from "${c}"; export {n as r, up, s}; export const k=typeof s`));m.up();return [m.r,m.s.n,(await import(c)).n,runs,Object.keys(m),Object.isExtensible(m),m[Symbol.toStringTag]]});
+await t('ns set',async()=>{'use strict';(await import(c)).n=3});
+await t('import set',()=>import(u(`import {n} from "${c}"; n=1`)));
+await t('missing export',()=>import(u(`import {zz} from "${c}"`)));
+const bad=u('throw globalThis.badRuns=(globalThis.badRuns||0)+1');
+await t('throws',async()=>{const r=[];for(let i=0;i<2;i++)await import(bad).catch(e=>r.push(e));return r+' '+badRuns});
+const syn=u('let a; let a;');await t('syntax same error',async()=>{const r=[];for(let i=0;i<2;i++)await import(syn).catch(e=>r.push(e));return [r[0].name,r[0]===r[1]]});
+await t('tla',async()=>{const a=u('await 0; globalThis.ord=["a"]'),b=u('import "'+a+'"; ord.push("b"); export default ord');return (await import(u(`import "${a}"; import d from "${b}"; export default d.concat("c")`))).default});
+await t('meta',async()=>[import.meta.url===document.baseURI,import.meta.resolve('x/../y')===undefined]);
+await t('meta2',async()=>[import.meta.resolve('./y.js')===new URL('./y.js',document.baseURI).href,Object.keys(import.meta),Object.getPrototypeOf(import.meta),typeof import.meta.resolve]);
+await t('job',async()=>{const r=[],p=import(u('globalThis.seen=1')).then(()=>r.push('done'));r.push(globalThis.seen);await p;return r+seen});
+await t('hoist',async()=>(await import(u('export default f(); function f(){return this===undefined&&typeof g} class g{}'))).default);
+await t('dup',()=>import(u('export const a=1; export {a}')));await t('with in strict',()=>import(u('with({}){}')));
+await t('arguments',async()=>(await import(u('export default [typeof arguments, typeof module, typeof exports, typeof require, typeof __filename, this]'))).default.map(String));
+</script>)_";
+constexpr const char* k_modules_lines = R"_(json => {"a":[1,2]}defaulttrue
+bad json => SyntaxError
+css => true,p { color: red; },default,1
+type => TypeError
+key => SyntaxError
+static json => 2
+live => 1,1,1,1,k,r,s,up,false,Module
+ns set => TypeError
+import set => TypeError
+missing export => SyntaxError
+throws => 1,1 1
+syntax same error => SyntaxError,true
+tla => a,b,c
+meta => TypeError
+meta2 => true,url,resolve,,function
+job => ,done1
+hoist => ReferenceError
+dup => SyntaxError
+with in strict => SyntaxError
+arguments => undefined,undefined,undefined,undefined,undefined,undefined
+)_";
+
 // Different: removeRange() of another range throws, and an element that is wholly inside is contained (Selection API)
 constexpr const char* k_selection = R"_(<!doctype html><body><p id=p>one two</p><p id=q>three<b id=b>four</b></p><iframe id=f srcdoc="<p id=x>frame</p>"></iframe><div id=h></div>
 <script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
@@ -432,6 +480,7 @@ void compare_lines(const char* name, const char* page, const std::string& want) 
 void run_interface_tests() {
     compare_lines("svg", k_svg, k_svg_lines); // Objects of SVG 2, 4.5, for attributes
     compare_lines("xpath", k_xpath, k_xpath_lines); // XPath 1.0 and DOM 8
+    compare_lines("modules", k_modules, k_modules_lines); // Modules, JSON and CSS as modules
     compare_lines("selection", k_selection, k_selection_lines); // Selection API
     test_selection_and_browser();
 }

@@ -64,8 +64,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
 - [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.
 - [ ] [checked] `MutationObserver.observe()` without options or with a target that is no node gives no error; `VTTCue` is missing.
-- [ ] [checked] Hidden names on the global object are listed by `Object.keys(window)`; `window.x = v` passes an inherited setter (rivr, reported).
-- [ ] Workers lack `Notification`, `scheduler` and `webkitRequestFileSystem`; modules have no check of their type; `location = 'javascript:…'` is ignored.
+- [ ] [checked] `Object.getOwnPropertyNames(window)` lists `__rv_defGetter` and `__rv_exportStar`, which nothing uses any more (rivr, reported).
+- [ ] What a module script of the page imports statically is loaded while the page stands still, and 45 s after the start not at all (`kInitialLoadScriptBudgetMs`).
+- [ ] Workers lack `Notification`, `scheduler` and `webkitRequestFileSystem`; `location = 'javascript:…'` is ignored.
 - [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
 - [ ] [checked] `crypto.subtle` has no HKDF: outlook.com stops with "NotSupportedError: Unrecognized name: HKDF".
 - [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.

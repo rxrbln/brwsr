@@ -80,9 +80,9 @@ bool fetch_now(DomBridge* br, const JsHttpRequest& req, JsHttpResponse& res) {
 }
 
 // Text of a script ("importscripts") or module ("module"). The policy counts for blob: as well, but the text is here.
-bool load_script_text(DomBridge* br, const std::string& url, const char* destination, std::string& code) {
-    std::string bytes;
-    const bool blob = find_blob(br, url, bytes), alone = !br->http_fetcher || !*br->http_fetcher; // an engine without a browser has no policy
+bool load_script_text(DomBridge* br, const std::string& url, const char* destination, JsModuleText& out) {
+    std::string bytes, type;
+    const bool blob = find_blob(br, url, bytes, &type), alone = !br->http_fetcher || !*br->http_fetcher; // an engine without a browser has no policy
     JsHttpRequest req;
     req.url = url;
     req.mode = std::string_view(destination) == "module" ? "cors" : "no-cors";
@@ -92,8 +92,18 @@ bool load_script_text(DomBridge* br, const std::string& url, const char* destina
     if (br->worker) req.worker = &br->worker->client;
     JsHttpResponse res;
     if (!(alone && blob) && !fetch_now(br, req, res)) return false;
-    code = decode_text(blob ? bytes : res.body, Encoding::Utf8);
+    out.code = decode_text(blob ? bytes : res.body, Encoding::Utf8);
+    if (!blob) {
+        out.url = res.final_url;
+        for (const auto& [name, value] : res.headers) if (ascii_ieq(name, "content-type")) type = value;
+    }
+    out.type = std::move(type);
     return true;
+}
+
+// Scripts of Workers from a server need the type of a script
+bool worker_type_fits(const std::string& url, const std::string& type) {
+    return (!ascii_istarts_with(url, "http:") && !ascii_istarts_with(url, "https:")) || is_valid_script_mime(type);
 }
 
 // HTML "run a worker" up to its script
@@ -110,6 +120,9 @@ bool load_worker_script(DomBridge* br, const std::string& url, WorkerScope& ws) 
     JsHttpResponse res;
     const bool alone = !br->http_fetcher || !*br->http_fetcher;
     if (!(alone && blob) && !fetch_now(br, req, res)) return false;
+    std::string type;
+    for (const auto& [name, value] : res.headers) if (ascii_ieq(name, "content-type")) type = value;
+    if (!worker_type_fits(url, type)) return false;
     ws.document = req.document;
     ws.client_document = req.client_document;
     ws.url = blob || res.final_url.empty() ? url : res.final_url;
@@ -196,9 +209,11 @@ void init_worker_hooks(DomBridge* b) {
     });
     hook("__brwsr_worker_load", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        std::string code;
-        if (!br || !br->worker || argc < 1 || !load_script_text(br, r->toString(a[0]), "importscripts", code)) return JS_NULL;
-        return fromPtr(TAG_STR, r->newString(code));
+        JsModuleText text;
+        if (!br || !br->worker || argc < 1) return JS_NULL;
+        const std::string url = r->toString(a[0]);
+        if (!load_script_text(br, url, "importscripts", text) || !worker_type_fits(url, *text.type)) return JS_NULL;
+        return fromPtr(TAG_STR, r->newString(text.code));
     });
     hook("__brwsr_worker_run", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (argc < 1) return JS_UNDEF;

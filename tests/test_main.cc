@@ -996,9 +996,9 @@ void test_shadow_dom_esm_and_standards() {
             "<html><head><style>my-card:not(:defined){display:none}</style></head>"
             "<body><my-card label='ok'><span slot='title'>Hello</span></my-card><svg><path d='M0 0'/></svg></body></html>");
         js.attach(sdoc.get(), "https://example.com/", 1280, 800);
-        js.set_module_fetcher([](std::string_view url, std::string& out) -> bool {
+        js.set_module_fetcher([](std::string_view url, brwsr::JsModuleText& out) -> bool {
             if (url == "https://example.com/dep.js") {
-                out = "export const val = 41;";
+                out.code = "export const val = 41;";
                 return true;
             }
             return false;

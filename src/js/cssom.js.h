@@ -418,6 +418,7 @@ R"JS(
       else { s.sent = true; _H.__brwsr_sheet_rules(s.owner, 0, -1, _sheetSources(s)); }
     }
   }
+  _H.__brwsr_css_module = (text, baseURL) => { const s = new CSSStyleSheet({ baseURL }); s.replaceSync(text); return s; };
   class CSSStyleSheet extends StyleSheet {
     constructor(init) {
       super();

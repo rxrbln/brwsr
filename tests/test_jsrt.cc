@@ -733,7 +733,8 @@ void test_include_fragment() {
 void test_import_maps_after_changes() {
     Page p("<html><head><script type='importmap'>{\"imports\":{\"a\":\"/a1.js\"}}</script></head><body></body></html>");
     std::vector<std::string> urls;
-    p.js.set_module_fetcher([&](std::string_view url, std::string& code) {
+    p.js.set_module_fetcher([&](std::string_view url, brwsr::JsModuleText& out) {
+        std::string& code = out.code;
         urls.emplace_back(url);
         code = "export default 1;";
         return true;

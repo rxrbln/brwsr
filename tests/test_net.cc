@@ -3497,6 +3497,37 @@ void test_import() {
     CHECK(line_in(got, "own yes") && line_in(got, "other TypeError") && line_in(got, "data TypeError"));
 }
 
+// HTML 8.1.4.2: a module starts from its address after redirects, and needs the MIME type that the import asks for
+void test_module_files() {
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        const std::string js = "Content-Type: text/javascript\r\n", json = "Content-Type: application/ld+json; charset=utf-8\r\n", plain = "Content-Type: text/plain\r\n";
+        if (is("/entry.js") || is("/lib.js")) return "HTTP/1.1 302 Found\r\nLocation: /v2/" + req.substr(5, req.find(' ', 5) - 5) + "\r\nContent-Length: 0\r\n\r\n";
+        if (is("/v2/entry.js")) return http_ok("import { at } from './dep.js'; const log = (n, p) => p.then(m => m.at || JSON.stringify(m.default), e => e.name).then(v => console.log(n + ' ' + v)); console.log('entry ' + new URL(import.meta.url).pathname + at);"
+                                               "await log('lib', import('/lib.js')); console.log('once ' + (await import('/lib.js') === await import('/lib.js')) + runs); await log('json', import('/d.json', { with: { type: 'json' } })); await log('json as script', import('/d.json'));"
+                                               "await log('script as json', import('/v2/dep.js', { with: { type: 'json' } })); await log('plain', import('/plain.js')); await log('no type', import(URL.createObjectURL(new Blob(['1'])))); await log('css', import('/c.css', { with: { type: 'css' } }).then(m => ({ at: m.default.cssRules[0].cssText })));"
+                                               "const w = (n, u, type) => new Promise(r => { const k = new Worker(u, { type }); k.onmessage = e => r(console.log(n + ' ' + e.data)); k.onerror = () => r(console.log(n + ' refused')); });"
+                                               "await w('worker', '/plain.js'); await w('module worker', '/plain.js', 'module'); await w('imports', '/w.js'); console.log('ended');", js);
+        if (is("/v2/lib.js")) return http_ok("globalThis.runs = (globalThis.runs || 0) + 1; export * from './dep.js';", js);
+        if (is("/v2/dep.js")) return http_ok("export const at = ' v2';", js);
+        if (is("/d.json")) return http_ok("\xef\xbb\xbf{\"a\": [1, 2]}", json);
+        if (is("/c.css")) return http_ok("p { color: red }", "Content-Type: text/css\r\n");
+        if (is("/plain.js")) return http_ok("postMessage('ran');", plain);
+        if (is("/w.js")) return http_ok("try { importScripts('/plain.js'); } catch (e) { postMessage(e.name); }", js);
+        if (is("/page ")) return html("<script type=module src=/plain.js onerror=\"console.log('plain script refused')\"></script><script type=module src=/entry.js></script>");
+        return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nended\n");
+    for (const char* line : {"plain script refused", "entry /v2/entry.js v2", "lib  v2", "once true1", "json {\"a\":[1,2]}", "json as script TypeError", "script as json TypeError", "plain TypeError",
+                             "no type TypeError", "css p { color: red; }", "worker refused", "module worker refused", "imports NetworkError", "ended"}) {
+        CHECK(line_in(got, line));
+        if (!line_in(got, line)) std::fprintf(stderr, "  no line: %s\n", line);
+    }
+}
+
 // eval(), the constructors of functions and timers with a string need 'unsafe-eval'; functions do not
 void test_eval_policy() {
     struct Case { const char* policy; bool allowed; bool wasm = false; };
@@ -5333,6 +5364,7 @@ void run_net_tests() {
     test_foreign_worker_request();
     test_worker_policy();
     test_import();
+    test_module_files();
     test_eval_policy();
     test_worker_waits();
     test_csp_after_redirects();
