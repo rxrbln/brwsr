@@ -1348,15 +1348,20 @@ std::string font_source(std::string_view item, const Url& base) {
     return ends(".eot") || ends(".svg") ? std::string() : url;
 }
 
-FontFaceRule parse_font_face(std::string_view body, const Url& base) {
+} // namespace
+
+FontFaceRule font_face_rule(std::vector<Declaration> descriptors, const Url& base) {
     FontFaceRule ff;
-    for (const auto& d : parse_inline_style(body)) {
+    for (const auto& d : descriptors) {
         const auto parts = split_descriptor(d.value, ' ');
-        if (parts.empty()) continue;
+        if (parts.empty()) { ff.valid = false; continue; }
         // One or two values, the second one is the end of a range
         auto range = [&](size_t from, auto&& value, float& lo, float& hi) {
             float a = 0.0f, b = 0.0f;
-            if (parts.size() <= from || parts.size() > from + 2 || !value(parts[from], a) || !value(parts.back(), b)) return;
+            if (parts.size() <= from || parts.size() > from + 2 || !value(parts[from], a) || !value(parts.back(), b)) {
+                ff.valid = ff.valid && parts.size() == 1 && ascii_ieq(parts[0], "auto");
+                return;
+            }
             lo = std::min(a, b);
             hi = std::max(a, b);
         };
@@ -1379,8 +1384,9 @@ FontFaceRule parse_font_face(std::string_view body, const Url& base) {
             }, ff.stretch_min, ff.stretch_max);
         } else if (d.property == "font-style") {
             ff.italic = ascii_ieq(parts[0], "italic") || ascii_ieq(parts[0], "oblique");
+            ff.valid = ff.valid && (ff.italic || ascii_ieq(parts[0], "normal") || ascii_ieq(parts[0], "auto"));
             float lo = 14.0f, hi = 14.0f;
-            range(1, [](std::string_view v, float& out) {
+            if (parts.size() > 1) range(1, [](std::string_view v, float& out) {
                 return v.size() > 3 && ascii_ieq(v.substr(v.size() - 3), "deg") && parse_float(v.substr(0, v.size() - 3), out);
             }, lo, hi);
             ff.upright = !ff.italic || (lo <= 0.0f && hi >= 0.0f);
@@ -1394,6 +1400,7 @@ FontFaceRule parse_font_face(std::string_view body, const Url& base) {
                 ranges.push_back(r);
             }
             if (ok) ff.ranges = std::move(ranges);
+            ff.valid = ff.valid && ok;
         } else if (d.property == "src") {
             std::vector<std::string> srcs;
             for (const auto item : split_descriptor(d.value, ','))
@@ -1402,8 +1409,12 @@ FontFaceRule parse_font_face(std::string_view body, const Url& base) {
         }
     }
     if (!ff.srcs.empty()) ff.src_url = ff.srcs.front();
+    std::erase_if(descriptors, [](const Declaration& d) { return d.property == "src"; });
+    ff.descriptors = std::make_shared<const std::vector<Declaration>>(std::move(descriptors));
     return ff;
 }
+
+namespace {
 
 void rewrite_css_urls(std::string& val, const Url& base) {
     if (!base.valid || val.size() < 5) return;
@@ -1835,7 +1846,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     if (!kr.stops.empty()) sheet.keyframes.push_back(std::move(kr));
                 }
             } else if (ascii_istarts_with(prelude, "@font-face")) {
-                FontFaceRule ff = parse_font_face(body, base);
+                FontFaceRule ff = font_face_rule(parse_inline_style(body), base);
                 if (!ff.family.empty() && !ff.src_url.empty()) sheet.font_faces.push_back(std::move(ff));
             }
             continue;

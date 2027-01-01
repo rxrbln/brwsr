@@ -163,6 +163,8 @@ inline bool font_family_lists_equal(const std::shared_ptr<const FontFamilyList>&
 // Parse a CSS font-family declaration value into (generic fallback, normalized named stack).
 void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack);
+struct ComputedStyle;
+bool parse_font_shorthand(std::string_view val, ComputedStyle& st); // false, and no change, if it is not one
 enum class ObjectFit : uint8_t { Fill, Cover, Contain, None, ScaleDown };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
 enum class WordBreak : uint8_t { Normal, KeepAll, BreakAll, BreakWord };

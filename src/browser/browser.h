@@ -388,6 +388,23 @@ private:
     // A font file belongs to one document: another has to ask for it with its own origin and policy
     std::string font_document(uint32_t frame);
     void declare_web_fonts();
+    FontFaceDecl font_decl(const FontFaceRule& rule, const Url& base, bool page_csp, uint32_t frame);
+    // Fonts as scripts see them (script_fonts.cc)
+    struct CssFont { // an @font-face rule
+        uint64_t number = 0; // given when a script asks
+        FontFaceDecl decl;
+        std::shared_ptr<const std::vector<Declaration>> descriptors;
+    };
+    struct ScriptFont { // new FontFace()
+        uint32_t frame = 0;
+        std::string document; // font_document()
+        FontFaceDecl decl;
+        bool used = false;   // in document.fonts
+        bool wanted = false; // on its own
+    };
+    uint64_t script_font(Document& doc, JsEngine::FontQuery& q);
+    void declare_script_fonts(std::vector<FontFaceDecl>& decls);
+    void step_script_fonts();
     // Loads the fonts that text needs, true if one of them is there now.
     bool load_wanted_fonts();
     void load_iframes(bool allow_remote = true);
@@ -890,6 +907,11 @@ private:
     std::unordered_set<std::string> _failed_sheet_urls;
     std::unordered_set<std::string> _prefetched_modulepreload_urls;
     std::unordered_set<std::string> _attempted_image_keys;
+    std::vector<CssFont> _css_fonts;
+    std::unordered_map<std::string, uint64_t> _css_font_numbers; // the same rule keeps its number
+    std::map<uint64_t, ScriptFont> _script_fonts;
+    uint64_t _font_number = 0;
+    std::map<uint32_t, uint64_t> _font_watch; // frames to be told of changes, and the last one told
     struct FontSource { uint32_t frame = 0; std::string url; };
     std::unordered_map<std::string, FontSource> _font_sources; // by what the font engine calls them
     uint64_t _page_number = 0; // of the one that is loaded

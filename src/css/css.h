@@ -531,6 +531,8 @@ struct FontFaceRule {
     float       stretch_min = 100.0f, stretch_max = 100.0f; // percent
     bool        italic = false, upright = true;
     std::vector<std::pair<uint32_t, uint32_t>> ranges; // unicode-range, empty for all characters
+    std::shared_ptr<const std::vector<Declaration>> descriptors; // as written, without `src`
+    bool        valid = true;                          // false if one of them cannot be read
 };
 
 struct Stylesheet {
@@ -584,6 +586,8 @@ std::string_view close_blocks(std::string_view s, std::string& buf);
 std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_unknown); // of a rule
 bool cut_important(std::string_view& val); // takes the priority off the value
 std::vector<Declaration> parse_inline_style(std::string_view decls);
+struct Url;
+FontFaceRule font_face_rule(std::vector<Declaration> descriptors, const Url& base);
 std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown);
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);
 bool is_valid_selector(std::string_view input);

@@ -101,6 +101,8 @@ struct TextExtent {
     }
 };
 
+enum class FontLoad : uint8_t { Unloaded, Loading, Loaded, Failed };
+
 class FontEngine {
 public:
     FontEngine();
@@ -136,6 +138,12 @@ public:
     // The @font-face rules of the page, in the order of the sheets. A file is only wanted once text needs it.
     // True if they differ from the ones before
     bool declare_fonts(std::vector<FontFaceDecl> decls);
+    void add_font(const FontFaceDecl& d); // one more behind them
+    FontLoad font_load(const FontFaceDecl& d) const;
+    void want_font(const FontFaceDecl& d);
+    bool loading_fonts(uint32_t scope) const;
+    // Those that the text needs, loaded or not
+    std::vector<FontFaceDecl> fonts_for(std::string_view utf8_text, int weight, bool italic, const FontFamilyList& families) const;
     bool wants_fonts() const { return _wanted.load(std::memory_order_relaxed); }
     std::vector<std::string> take_wanted_fonts();
     // Decodes a font file, on any thread; null if it cannot be used.

@@ -511,6 +511,14 @@ void test_font_lifetime() {
         CHECK((e.take_wanted_fonts() == std::vector<std::string>{"broken"}));
         e.finish_font("broken", nullptr);
         CHECK(!e.wants_fonts() && near(e.measure_text("A", FontFamily::Sans, 100.0f, 700, false, list.get()), 50.0f));
+        // Another rule leaves the others as they are, the one that failed as well
+        e.declare_fonts({decl(400, {"x"}), decl(300, {"bad"})});
+        e.measure_text("A", FontFamily::Sans, 100.0f, 300, false, list.get());
+        for (const std::string& url : e.take_wanted_fonts()) e.finish_font(url, nullptr);
+        e.declare_fonts({decl(400, {"x"}), decl(300, {"bad"}), decl(900, {"y"})});
+        CHECK(e.font_load(decl(300, {"bad"})) == FontLoad::Failed);
+        e.measure_text("A", FontFamily::Sans, 100.0f, 300, false, list.get());
+        CHECK(!e.wants_fonts());
     }
     Browser b(400, 300, true);
     auto settle = [&] { for (int i = 0; i < 4; ++i) { b.tick_frame(false, 0.016f); b.update(); } };
@@ -536,6 +544,144 @@ void test_font_lifetime() {
     CHECK(b.js_engine().eval("document.getElementById('f').remove()"));
     settle();
     CHECK(FontFile::count() == before + 1);
+    b.load_html(blank, Url::parse("https://font.test/"));
+    settle();
+    CHECK(FontFile::count() == before);
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// CSS Font Loading 3: what scripts see of fonts, and the ones that they bring; wanted values from Chromium
+void test_script_fonts() {
+    Browser b(400, 300, true);
+    const std::string wide = data_url(make_font({{' ', 500, 0, 0}, {'A', 1000, 900, 800}})), narrow = data_url(make_font({{'A', 500, 400, 800}}));
+    b.load_html("<!doctype html><style>@font-face{font-family:\"My Css\";src:url(" + wide + ");font-weight:bold;unicode-range:U+41-5A}@font-face{font-family:bad;src:url(data:font/ttf;base64,AAAA)}"
+                "#s{font:700 20px Mine,monospace;position:absolute}</style><span id=s>AAAA</span><script>"
+                "const W='" + wide + "',N='" + narrow + R"_(';
+const F = document.fonts, s = document.getElementById('s'), log = [], ev = [], say = (...a) => log.push(a.join(' ')), width = () => Math.round(s.getBoundingClientRect().width);
+const tell = p => p.then(v => 'ok ' + (Array.isArray(v) ? v.map(f => f.family + f.weight).join() : v.family), e => 'no ' + e.name);
+for (const t of ['loadingdone', 'loadingerror']) F.addEventListener(t, e => ev.push(t + ':' + e.fontfaces.map(f => f.family)));
+(async () => {
+  say(F.size, F.status, [...F].map(f => [f.family, f.weight, f.style, f.stretch, f.unicodeRange, f.display, f.status].join('/')).join());
+  say(F.check('16px "My Css"', 'A'), F.check('bold 16px "My Css"', 'a'), F.check('16px nofont'), F.check('16px sans-serif'));
+  try { F.check('bogus'); } catch (e) { say(e.name); }
+  say(await tell(F.load('bogus')), await tell(F.load('bold 16px "My Css"', 'a')), await tell(F.load('16px "my css"', 'A')), F.check('16px "My Css"', 'A'));
+  say(await tell(F.load('16px nofont')), await tell(F.load('16px bad')), [...F].map(f => f.status).join());
+  const f = new FontFace('Mine', 'url(' + W + ')', { weight: '700' }), before = width();
+  say(f.status, f.family, f.weight, f.style, f.stretch, f.unicodeRange, f.display, F.has(f), f.load() === f.loaded);
+  say(await tell(f.loaded), f.status, width() === before);
+  F.add(f); say(F.size, F.has(f), width()); F.delete(f); say(F.size, width() === before); F.add(f); say(width()); F.clear(); say(F.size);
+  const bytes = Uint8Array.from(atob(N.slice(N.indexOf(',') + 1)), c => c.charCodeAt(0));
+  const g = new FontFace('Mine', bytes.buffer); say(await tell(g.loaded), g.status); F.add(g); say(width());
+  const h = new FontFace('x', new Uint8Array(40)); say(h.status, await tell(h.loaded));
+  const i = new FontFace('x', 'nonsense'); say(i.status, await tell(i.loaded), await tell(i.load()));
+  const j = new FontFace('x', 'url(data:font/ttf;base64,AAAA)'); say(await tell(j.load()), j.status);
+  say(new FontFace('x', 'url(x)', { weight: 'foo' }).status);
+  const m = new FontFace('Third', 'url(' + W + ')'); F.add(m); s.style.fontFamily = 'Third'; width();
+  say((await F.ready) === F, m.status, width());
+  try { F.add(1); } catch (e) { say(e.name); }
+  try { F.add([...F][0]); } catch (e) { say(e.name, F.delete([...F][0])); }
+  say(ev.join(' ')); log.push('end');
+})().catch(e => log.push('error ' + e));</script>)_", Url::parse("https://fonts.test/"));
+    std::string out, err;
+    for (int i = 0; i < 200 && !out.ends_with("end"); ++i) {
+        b.update();
+        b.tick_frame(false, 0.016f);
+        CHECK(b.js_engine().eval("log.join('\\n')", &out, &err));
+    }
+    const std::string want =
+        "2 loaded My Css/bold/normal/normal/U+41-5A/auto/unloaded,bad/normal/normal/normal/U+0-10FFFF/auto/unloaded\n"
+        "false true true true\nSyntaxError\nno SyntaxError ok  ok My Cssbold true\nok  no NetworkError loaded,error\n"
+        "unloaded Mine 700 normal normal U+0-10FFFF auto false true\nok Mine loaded true\n3 true 80\n2 true\n80\n2\nok Mine loaded\n40\n"
+        "error no SyntaxError\nerror no SyntaxError no SyntaxError\nno NetworkError error\nerror\ntrue loaded 80\nTypeError\nInvalidModificationError false\n";
+    CHECK(out.starts_with(want) && out.find("loadingdone:") != std::string::npos && out.find("loadingerror:bad") != std::string::npos);
+    if (!out.starts_with(want) || !out.ends_with("end")) std::fprintf(stderr, "%s\n%s\n", out.c_str(), err.c_str());
+}
+
+// Fonts of scripts are asked for like those of rules: CORS, font-src, and each document for itself
+void test_script_font_policies() {
+    const Bytes wide = make_font({{'A', 1000, 900, 800}});
+    const std::string file(wide.begin(), wide.end()), open = "font/ttf\r\nAccess-Control-Allow-Origin: *";
+    const FileServer other({{"/open.ttf", {open, file}}, {"/closed.ttf", {"font/ttf", file}},
+                            {"/frame.html", {"text/html", "<!doctype html><style>@font-face{font-family:C;src:url(closed.ttf)}</style><b id=b style='font:400 20px C,monospace'>AAAA</b>"}}});
+    const FileServer own({{"/own.ttf", {"font/ttf", file}}});
+    const std::string fonts = "const S = '" + own.origin + "', O = '" + other.origin + "', B = '" + data_url(wide) + R"_(', log = [];
+const load = async (name, source) => { const f = new FontFace(name, source); await f.load().catch(() => {}); document.fonts.add(f); return f.status; };
+const width = family => { const s = document.createElement('b'); s.style.cssText = `font:400 20px ${family},monospace;position:absolute`; s.textContent = 'AAAA'; document.body.append(s); const w = s.getBoundingClientRect().width; s.remove(); return Math.round(w) === 80; };
+const bytes = Uint8Array.from(atob(B.slice(B.indexOf(',') + 1)), c => c.charCodeAt(0));
+)_";
+    const std::string script = fonts + R"_((async () => {
+  for (const u of [S + '/own.ttf', O + '/open.ttf', O + '/closed.ttf', B]) log.push(await load('n' + log.length, 'url(' + u + ')'));
+  log.push(await load('bytes', bytes), width('n0'), width('n1'), width('n2'), width('n3'), width('bytes'));
+  for (const f of ['C1', 'C2']) log.push(await document.fonts.load('16px ' + f).then(() => 'rule', e => e.name));
+  for (let i = 0; i < 9; ++i) log.push(await load('guess', 'url("' + i + '")'));
+  log.push('end');
+})();)_";
+    const std::string rules = "<style>@font-face{font-family:C1;src:url(" + other.origin + "/open.ttf)}@font-face{font-family:C2;src:url(" + other.origin + "/closed.ttf)}</style>";
+    const std::string guesses = ",error,error,error,error,error,error,error,error,error,end";
+    auto run = [&](Browser& b) {
+        std::string out, err;
+        for (int i = 0; i < 400 && !out.ends_with("end"); ++i) {
+            b.update();
+            b.tick_frame(false, 0.016f);
+            b.js_engine().eval("log.join()", &out, &err);
+        }
+        return out;
+    };
+    auto expect = [](const std::string& got, const std::string& want) {
+        if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
+        return got == want;
+    };
+    const std::string cors = "loaded,loaded,error,loaded,loaded,true,true,false,true,true,rule,NetworkError" + guesses;
+    Browser b(400, 300, true);
+    // The other site has the file already, in a page and then in a frame; that gives nothing to this one
+    b.load_html("<!doctype html><style>@font-face{font-family:C;src:url(closed.ttf)}</style><b id=b style='font:400 20px C,monospace'>AAAA</b>", Url::parse(other.origin + "/"));
+    b.update();
+    std::string out;
+    CHECK(b.js_engine().eval("Math.round(b.getBoundingClientRect().width)", &out) && out == "80");
+    b.load_html("<!doctype html>" + rules + "<body><iframe src='" + other.origin + "/frame.html'></iframe><script>" + script + "</script>", Url::parse(own.origin + "/"));
+    CHECK(expect(run(b), cors));
+    // font-src is for what is fetched, not for bytes that the page has
+    b.load_html("<!doctype html><meta http-equiv=Content-Security-Policy content=\"font-src 'self'\">" + rules + "<body><script>" + script + "</script>", Url::parse(own.origin + "/"));
+    CHECK(expect(run(b), "loaded,error,error,error,loaded,true,false,false,false,true,NetworkError,NetworkError" + guesses));
+    // A frame has fonts of its own, and the font-src of the page that wrote it, also in what it runs later
+    const std::string frame = "<script>const log = parent.log, O = '" + other.origin + "', S = '" + own.origin + R"_(';
+const load = async (when, u) => { const f = new FontFace('Inner', 'url(' + u + ')'); document.fonts.add(f); await f.load().catch(() => {}); log.push(when + f.status); };
+(async () => {
+  await load('now ', O + '/open.ttf'); await load('then ', O + '/open.ttf');
+  setTimeout(async () => { await load('timer ', O + '/open.ttf'); await load('self ', S + '/own.ttf');
+    log.push(document.fonts.size, parent.document.fonts.size, document.fonts === parent.document.fonts, [...document.fonts].map(f => f.family)[0], 'end'); });
+})();</script>)_";
+    std::string quoted;
+    for (const char c : frame) quoted += c == '"' ? "&quot;" : std::string(1, c);
+    for (const bool strict : {false, true}) {
+        b.load_html(std::string("<!doctype html>") + (strict ? "<meta http-equiv=Content-Security-Policy content=\"font-src 'self'\">" : "") + "<body><script>const log = window.log = []; const mine = new FontFace('Outer', 'url(" + other.origin + "/open.ttf)'); document.fonts.add(mine);</script><iframe srcdoc=\"" + quoted + "\"></iframe>", Url::parse(own.origin + "/"));
+        CHECK(expect(run(b), strict ? "now error,then error,timer error,self loaded,4,1,false,Inner,end" : "now loaded,then loaded,timer loaded,self loaded,4,1,false,Inner,end"));
+    }
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// Fonts of scripts leave the memory with the page or frame
+void test_script_font_lifetime() {
+    Browser b(400, 300, true);
+    auto settle = [&] { for (int i = 0; i < 6; ++i) { b.tick_frame(false, 0.016f); b.update(); } };
+    const std::string blank = "<!doctype html><p>A</p>";
+    b.load_html(blank, Url::parse("https://font.test/"));
+    settle();
+    const size_t before = FontFile::count();
+    for (int i = 0; i < 20; ++i) {
+        const auto script = [&](int width) {
+            const std::string url = data_url(make_font({{'A', width, width, 800}}));
+            return "<p style='font-family:U,V'>A</p><script>const u = '" + url + "', bytes = Uint8Array.from(atob(u.slice(u.indexOf(',') + 1)), c => c.charCodeAt(0));"
+                   "for (const f of [new FontFace('U', `url(${u})`), new FontFace('U', `url(${u})`, {weight: '700'}), new FontFace('V', bytes)]) { document.fonts.add(f); f.load(); }</script>";
+        };
+        b.load_html("<!doctype html>" + script(400 + i) + "<iframe id=f srcdoc=\"" + script(600 + i) + "\"></iframe>", Url::parse("https://font.test/"));
+        settle();
+        CHECK(FontFile::count() == before + 4); // the URL and the bytes, here and in the frame
+        if (FontFile::count() != before + 4) std::fprintf(stderr, "  page %d: %zu files, %zu before\n", i, FontFile::count(), before);
+    }
+    CHECK(b.js_engine().eval("document.getElementById('f').remove()"));
+    settle();
+    CHECK(FontFile::count() == before + 2);
     b.load_html(blank, Url::parse("https://font.test/"));
     settle();
     CHECK(FontFile::count() == before);
@@ -692,6 +838,9 @@ void run_font_tests() {
     test_fallback_fonts();
     test_fonts_on_page();
     test_early_layout();
+    test_script_fonts();
+    test_script_font_policies();
+    test_script_font_lifetime();
     test_font_sizes();
     test_frame_fonts();
     test_font_policies();

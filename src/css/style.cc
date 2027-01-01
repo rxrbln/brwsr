@@ -7029,4 +7029,15 @@ float source_size(std::string_view sizes, const MediaEnv& env) {
     return env.vw;
 }
 
+
+bool parse_font_shorthand(std::string_view val, ComputedStyle& st) {
+    ComputedStyle out = st;
+    const ComputedStyle initial;
+    out.font_size = -1.0f;
+    parse_font(out, &initial, trim_view(val), 16.0f, 16.0f, 0.0f, 0.0f);
+    if (!(out.font_size >= 0.0f)) return false;
+    st = std::move(out);
+    return true;
+}
+
 } // namespace brwsr

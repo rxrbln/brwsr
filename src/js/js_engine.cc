@@ -280,6 +280,7 @@ struct DomBridge {
     JsEngine::HistoryHandlers* history = nullptr;
     JsEngine::ScrollHandlers* scrolling = nullptr;
     JsEngine::AnimationHandlers* animations = nullptr;
+    JsEngine::FontHandler* font_handler = nullptr;
     struct Scrolled { NodeRef target; bool moved, ended; };
     std::vector<Scrolled> scrolled; // for the next frame
     bool viewport_resized = false, viewport_scrolled = false; // events of visualViewport for the next frame
@@ -12698,52 +12699,162 @@ R"JS(
       get() { return _liveStyleSheets; },
       configurable: true
     });
+    // CSS Font Loading 3; the browser knows each font by a number.
+    // (operation, document, number or font, ...)
+    const _fontNative = (...a) => typeof _H.__brwsr_fonts === 'function' ? _H.__brwsr_fonts(...a) : 0;
+    const _fontData = new WeakMap(), _fontSets = new WeakMap(); // of FontFace, and by document
+    const _fontSet = d => { let set = _fontSets.get(d); if (!set) _fontSets.set(d, set = new FontFaceSet(d)); return set; };
+    const _fontStates = ['unloaded', 'loading', 'loaded', 'error'];
+    const _fontDescriptors = { style: ['font-style', 'normal'], weight: ['font-weight', 'normal'], stretch: ['font-stretch', 'normal'], unicodeRange: ['unicode-range', 'U+0-10FFFF'],
+      variant: ['font-variant', 'normal'], featureSettings: ['font-feature-settings', 'normal'], variationSettings: ['font-variation-settings', 'normal'], display: ['font-display', 'auto'],
+      ascentOverride: ['ascent-override', 'normal'], descentOverride: ['descent-override', 'normal'], lineGapOverride: ['line-gap-override', 'normal'], sizeAdjust: ['size-adjust', '100%'] };
+    const _fontInit = (face, f) => {
+      f.promise = new Promise((ok, no) => { f.ok = ok; f.no = no; });
+      f.promise.catch(() => {});
+      _fontData.set(face, f);
+      if (f.number) _fontSet(f.doc)._faces.set(f.number, face);
+      return face;
+    };
+    const _fontOf = face => { const f = _fontData.get(face); if (!f) throw new TypeError('Illegal invocation'); return f; };
+    const _fontSettle = (face, state, error) => {
+      const f = _fontData.get(face);
+      if (_fontStates.indexOf(state) <= _fontStates.indexOf(f.state) || f.state === 'loaded') return;
+      f.state = state;
+      if (state === 'loaded') { f.ok(face); _fontSet(f.doc)._done.push(face); }
+      if (state === 'error') { f.no(error || new DOMException('A network error occurred.', 'NetworkError')); _fontSet(f.doc)._failed.push(face); }
+    };
+    const _fontRefresh = face => {
+      const f = _fontData.get(face);
+      if (f.number && (f.state === 'unloaded' || f.state === 'loading')) _fontSettle(face, _fontStates[_fontNative('state', f.doc, f.number)]);
+      return f;
+    };
+    const _fontMake = (f, source, bytes) => {
+      const args = ['font-family', f.family];
+      for (const k in f.d) if (f.d[k] !== _fontDescriptors[k][1]) args.push(_fontDescriptors[k][0], f.d[k]);
+      if (source !== null) args.push('src', source);
+      return _fontNative('make', f.doc, f.number, bytes, args);
+    };
     class FontFace {
       constructor(family, source, descriptors) {
-        const d = descriptors || {};
-        this.family = String(family || '');
-        this._source = source;
-        this.style = d.style || 'normal';
-        this.weight = d.weight || 'normal';
-        this.stretch = d.stretch || 'normal';
-        this.unicodeRange = d.unicodeRange || 'U+0-10FFFF';
-        this.variant = d.variant || 'normal';
-        this.featureSettings = d.featureSettings || 'normal';
-        this.display = d.display || 'auto';
-        this.status = 'unloaded';
-        this.loaded = Promise.resolve(this);
+        if (arguments.length < 2) throw new TypeError("Failed to construct 'FontFace': 2 arguments required, but only " + arguments.length + " present.");
+        const f = { doc: _fontNative('document') || doc, number: 0, state: 'unloaded', family: String(family), d: {}, css: false };
+        for (const k in _fontDescriptors) f.d[k] = descriptors && descriptors[k] !== undefined ? String(descriptors[k]) : _fontDescriptors[k][1];
+        let bytes = null;
+        if (source instanceof ArrayBuffer) bytes = new Uint8Array(source);
+        else if (ArrayBuffer.isView(source)) bytes = new Uint8Array(source.buffer, source.byteOffset, source.byteLength);
+        f.number = _fontMake(f, bytes ? null : String(source), bytes);
+        _fontInit(this, f);
+        if (!f.number) _fontSettle(this, 'error', new DOMException("Failed to construct 'FontFace': The source or a descriptor is not valid.", 'SyntaxError'));
+        else if (bytes) _fontSettle(this, _fontStates[_fontNative('state', f.doc, f.number)], new DOMException('The font data could not be decoded.', 'SyntaxError'));
       }
+      get family() { return _fontOf(this).family; }
+      set family(v) { const f = _fontOf(this); f.family = String(v); if (!f.css && f.number) _fontMake(f, null, null); }
+      get status() { _fontOf(this); return _fontRefresh(this).state; }
+      get loaded() { return _fontOf(this).promise; }
       load() {
-        this.status = 'loaded';
-        return Promise.resolve(this);
+        const f = _fontOf(this);
+        if (_fontRefresh(this).state === 'unloaded') {
+          const state = _fontStates[_fontNative('load', f.doc, f.number)];
+          f.state = 'loading';
+          _fontSet(f.doc).dispatchEvent(new FontFaceSetLoadEvent('loading', { fontfaces: [this] }));
+          _fontSettle(this, state);
+        }
+        return f.promise;
       }
     }
+    for (const k in _fontDescriptors) Object.defineProperty(FontFace.prototype, k, {
+      get() { return _fontOf(this).d[k]; },
+      set(v) { const f = _fontOf(this); f.d[k] = String(v); if (!f.css && f.number) _fontMake(f, null, null); },
+      enumerable: true, configurable: true
+    });
     G.FontFace = FontFace;
-    class FontFaceSet extends G.EventTarget {
-      constructor() {
-        super();
-        this._set = new Set();
-        this.status = 'loaded';
-        this.onloading = null;
-        this.onloadingdone = null;
-        this.onloadingerror = null;
-        this.ready = Promise.resolve(this);
+    class FontFaceSetLoadEvent extends G.Event {
+      constructor(type, init) { super(type, init); this.fontfaces = Array.from((init && init.fontfaces) || []); }
+    }
+    G.FontFaceSetLoadEvent = FontFaceSetLoadEvent;
+    // The @font-face rules of the document
+    const _fontRules = set => (_fontNative('rules', set._doc) || []).map(rule => {
+      let face = set._faces.get(rule[0]);
+      if (!face) {
+        const f = { doc: set._doc, number: rule[0], state: 'unloaded', family: '', d: {}, css: true };
+        for (const k in _fontDescriptors) f.d[k] = _fontDescriptors[k][1];
+        for (let i = 2; i < rule.length; i += 2) {
+          if (rule[i] === 'font-family') f.family = rule[i + 1].trim().replace(/^(["'])(.*)\1$/, '$2');
+          for (const k in _fontDescriptors) if (_fontDescriptors[k][0] === rule[i]) f.d[k] = rule[i + 1];
+        }
+        face = _fontInit(Object.create(FontFace.prototype), f);
       }
-      get size() { return this._set.size; }
-      add(f) { this._set.add(f); return this; }
-      delete(f) { return this._set.delete(f); }
-      clear() { this._set.clear(); }
-      has(f) { return this._set.has(f); }
-      forEach(cb, thisArg) { this._set.forEach((v, k) => cb.call(thisArg, v, k, this)); }
-      entries() { return this._set.entries(); }
-      keys() { return this._set.keys(); }
-      values() { return this._set.values(); }
-      [Symbol.iterator]() { return this._set[Symbol.iterator](); }
-      load() { return Promise.resolve(Array.from(this._set)); }
-      check() { return true; }
+      _fontSettle(face, _fontStates[rule[1]]);
+      return face;
+    });
+    const _fontMatches = (set, font, text) => {
+      const numbers = _fontNative('for', set._doc, String(font), text === undefined ? ' ' : String(text));
+      if (numbers === null) throw new DOMException("Could not resolve '" + font + "' as a font.", 'SyntaxError');
+      if (!numbers) return [];
+      _fontRules(set);
+      return numbers.map(n => set._faces.get(n)).filter(Boolean);
+    };
+    class FontFaceSet extends G.EventTarget {
+      constructor(of) {
+        super();
+        Object.assign(this, { _doc: of, _set: new Set(), _faces: new Map(), _ready: null, _done: [], _failed: [] });
+        for (const k of ['_doc', '_set', '_faces', '_ready', '_done', '_failed']) Object.defineProperty(this, k, { enumerable: false });
+        this.onloading = this.onloadingdone = this.onloadingerror = null;
+      }
+      _all() { return [..._fontRules(this), ...this._set]; }
+      _settle() {
+        const done = this._done.splice(0), failed = this._failed.splice(0);
+        if (done.length || failed.length) this.dispatchEvent(new FontFaceSetLoadEvent('loadingdone', { fontfaces: done }));
+        if (failed.length) this.dispatchEvent(new FontFaceSetLoadEvent('loadingerror', { fontfaces: failed }));
+        if (this._ready && !this._ready.done && this._doc.readyState !== 'loading') { this._ready.done = true; this._ready.ok(this); }
+      }
+      get size() { return this._all().length; }
+      get status() { return _fontNative('watch', this._doc, 0) ? 'loading' : 'loaded'; }
+      get ready() {
+        const loading = _fontNative('watch', this._doc, this._doc.readyState === 'loading' ? 0 : 1);
+        if (!this._ready || (loading && this._ready.done)) {
+          const r = { done: false };
+          r.promise = new Promise(ok => { r.ok = ok; });
+          this._ready = r;
+          if (this._doc.readyState === 'loading') this._doc.addEventListener('DOMContentLoaded', () => { if (!_fontNative('watch', this._doc, 1)) this._settle(); }, { once: true });
+          else if (!loading) this._settle();
+        }
+        return this._ready.promise;
+      }
+      add(face) {
+        if (!(face instanceof FontFace)) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
+        const f = _fontOf(face);
+        if (f.css) throw new DOMException('Cannot add a CSS-connected FontFace.', 'InvalidModificationError');
+        if (this._set.has(face)) return this;
+        this._set.add(face);
+        if (f.number) { this._faces.set(f.number, face); _fontNative('use', this._doc, f.number); _fontNative('watch', this._doc, 0); }
+        return this;
+      }
+      delete(face) {
+        if (!(face instanceof FontFace)) throw new TypeError("Failed to execute 'delete' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
+        if (!this._set.delete(face)) return false;
+        _fontNative('unuse', this._doc, _fontOf(face).number);
+        return true;
+      }
+      clear() { for (const face of Array.from(this._set)) this.delete(face); }
+      has(face) { return this._all().includes(face); }
+      forEach(cb, thisArg) { for (const face of this._all()) cb.call(thisArg, face, face, this); }
+      entries() { return this._all().map(face => [face, face])[Symbol.iterator](); }
+      keys() { return this._all()[Symbol.iterator](); }
+      values() { return this._all()[Symbol.iterator](); }
+      [Symbol.iterator]() { return this._all()[Symbol.iterator](); }
+      load(font, text) {
+        try { return Promise.all(_fontMatches(this, font, text).map(face => face.load())); } catch (e) { return Promise.reject(e); }
+      }
+      check(font, text) { return _fontMatches(this, font, text).every(face => face.status === 'loaded'); }
     }
     G.FontFaceSet = FontFaceSet;
-    doc.fonts = new FontFaceSet();
+    Object.defineProperty(Document.prototype, 'fonts', { get() { return _fontSet(this); }, enumerable: true, configurable: true });
+    _H.__brwsr_fonts_changed = of => {
+      const set = _fontSet(of || doc);
+      for (const face of Array.from(set._faces.values())) _fontRefresh(face);
+      if (!_fontNative('watch', set._doc, 0)) set._settle();
+    };
     Object.defineProperty(doc, 'location', _locationAccessor);
     Object.defineProperty(Node.prototype, 'baseURI', {
       get() { return (doc && doc.baseURI) || locationObj.href; },
@@ -20604,6 +20715,56 @@ JSVal js_set_animation(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     return fromNum(static_cast<double>(br->animations->set(static_cast<uint64_t>(std::max(0.0, asNum(a[0]))), std::move(out))));
 }
 
+// (operation, document, number, bytes or null, [name, value, ...]), or a font and a text, or a number
+JSVal js_fonts(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
+    auto* br = get_bridge(r);
+    if (!br || !br->doc || !br->font_handler || !*br->font_handler || argc < 1) return fromNum(0);
+    using Op = JsEngine::FontQuery::Op;
+    JsEngine::FontQuery q;
+    const std::string op = r->toString(a[0]);
+    if (op == "document") { // the one that runs, also after an await
+        const auto f = br->iframe_root_to_el.find(running_document_id(r, br));
+        return f != br->iframe_root_to_el.end() && f->second && f->second->iframe_doc ? wrap_node(br, f->second->iframe_doc->root.get()) : JS_NULL;
+    }
+    q.op = op == "make" ? Op::Make : op == "use" ? Op::Use : op == "unuse" ? Op::Unuse : op == "load" ? Op::Load : op == "rules" ? Op::Rules : op == "for" ? Op::For : op == "watch" ? Op::Watch : Op::State;
+    if (argc > 2 && isNum(a[2])) q.number = static_cast<uint64_t>(std::max(0.0, asNum(a[2])));
+    Document* of = br->doc;
+    if (Node* n = argc > 1 ? unwrap_node(r, a[1]) : nullptr)
+        if (const auto f = br->iframe_root_to_el.find(n->id); f != br->iframe_root_to_el.end() && f->second && f->second->iframe_doc) of = f->second->iframe_doc.get();
+    if (q.op == Op::Make && argc > 4 && isTag(a[4], TAG_ARR)) {
+        std::vector<uint8_t> bytes;
+        if (isTag(a[3], TAG_TYPED) && extract_bytes_val(r, a[3], bytes)) q.bytes = std::move(bytes);
+        for (u32 i = 0; i + 1 < asPtr<JSArray>(a[4])->len; i += 2) {
+            Declaration& d = q.descriptors.emplace_back();
+            d.property = r->toString(r->arrGetAt(asPtr<JSArray>(a[4]), i));
+            d.value = r->toString(r->arrGetAt(asPtr<JSArray>(a[4]), i + 1));
+        }
+    }
+    if (q.op == Op::For && argc > 3) {
+        q.font = r->toString(a[2]);
+        q.text = r->toString(a[3]);
+    }
+    const uint64_t result = (*br->font_handler)(*of, q);
+    if (q.op != Op::Rules && q.op != Op::For) return fromNum(static_cast<double>(result));
+    if (!result) return JS_NULL;
+    JSVal roots[2] = {fromPtr(TAG_ARR, r->newArray(0)), JS_UNDEF};
+    GcFrame gf{r->gcTop, roots, 2};
+    r->gcTop = &gf;
+    JSArray* out = asPtr<JSArray>(roots[0]);
+    for (const uint64_t n : q.numbers) r->arrAppend(out, fromNum(static_cast<double>(n)));
+    for (const auto& rule : q.rules) {
+        roots[1] = fromPtr(TAG_ARR, r->newArray(0));
+        JSArray* item = asPtr<JSArray>(roots[1]);
+        r->arrAppend(item, fromNum(static_cast<double>(rule.number)));
+        r->arrAppend(item, fromNum(static_cast<double>(rule.state)));
+        if (rule.descriptors) for (const Declaration& d : *rule.descriptors)
+            for (const std::string* text : {&d.property, &d.value}) r->arrAppend(item, fromPtr(TAG_STR, r->newString(*text)));
+        r->arrAppend(out, roots[1]);
+    }
+    r->gcTop = gf.prev;
+    return roots[0];
+}
+
 JSVal js_decode_bytes(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     uint8_t* saved = nullptr;
     size_t size = 0;
@@ -23989,6 +24150,7 @@ void init_dom_bindings(DomBridge* b) {
         for (const float v : {m.x, m.y, m.width, m.height, m.left, m.top, m.view_w, m.view_h}) arr->data[at++] = fromNum(v);
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_scroll_metrics"));
+    set_hook(b, rt, "__brwsr_fonts", make_native_fn(rt, js_fonts, "__brwsr_fonts"));
     set_hook(b, rt, "__brwsr_animation_clock", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         return fromNum(br && br->animations && br->animations->clock ? br->animations->clock() : 0.0);
@@ -25706,6 +25868,7 @@ struct JsEngine::Impl {
     JsEngine::HistoryHandlers history;
     JsEngine::ScrollHandlers scrolling;
     JsEngine::AnimationHandlers animations;
+    JsEngine::FontHandler font_handler;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
@@ -26107,6 +26270,8 @@ void JsEngine::set_scroll_handlers(ScrollHandlers handlers) { _impl->scrolling =
 
 void JsEngine::set_animation_handlers(AnimationHandlers handlers) { _impl->animations = std::move(handlers); }
 
+void JsEngine::set_font_handler(FontHandler fn) { _impl->font_handler = std::move(fn); }
+
 void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
 }
@@ -26412,6 +26577,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.history = &history;
     st->bridge.scrolling = &scrolling;
     st->bridge.animations = &animations;
+    st->bridge.font_handler = &font_handler;
     st->bridge.media_op_handler = &media_op_handler;
     st->bridge.media_append_handler = &media_append_handler;
     st->bridge.audio_decode_handler = &audio_decode_handler;
@@ -27716,6 +27882,17 @@ void JsEngine::script_animation_ended(Node* target, uint64_t id) {
     });
 }
 
+void JsEngine::fonts_changed(Node* root) {
+    host_call(_impl->of(root), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal of = br.iframe_root_to_el.count(root->id) ? wrap_node(&br, root) : JS_UNDEF;
+        GcFrame gf{rt.gcTop, &of, 1};
+        rt.gcTop = &gf;
+        rt.call(get_hook(&br, &rt, "__brwsr_fonts_changed"), JS_UNDEF, &of, 1);
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
 bool JsEngine::dispatch_animation_event(Node* target, std::string_view event_type, std::string_view name, double elapsed, std::string_view pseudo) {
     const bool transition = event_type.starts_with("transition");
     return host_call(_impl->of(target), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
@@ -28592,6 +28769,7 @@ void JsEngine::set_url_handler(UrlHandler) {}
 void JsEngine::set_history_handlers(HistoryHandlers) {}
 void JsEngine::set_scroll_handlers(ScrollHandlers) {}
 void JsEngine::set_animation_handlers(AnimationHandlers) {}
+void JsEngine::set_font_handler(FontHandler) {}
 void JsEngine::set_link_handler(LinkHandler) {}
 void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
@@ -28639,6 +28817,7 @@ std::string JsEngine::element_nonce(const Node& element) const { return std::str
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }
 void JsEngine::script_animation_ended(Node*, uint64_t) {}
+void JsEngine::fonts_changed(Node*) {}
 bool JsEngine::dispatch_animation_event(Node*, std::string_view, std::string_view, double, std::string_view) { return false; }
 bool JsEngine::dispatch_mouse_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
 bool JsEngine::dispatch_wheel_event(Node*, const DomWheelEvent&) { return true; }

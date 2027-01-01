@@ -539,6 +539,11 @@ void Browser::close_document() {
     _script_animations.clear();
     _script_animated.clear();
     _script_ends.clear();
+    ++_page_number;
+    _script_fonts.clear();
+    _css_fonts.clear();
+    _css_font_numbers.clear();
+    _font_watch.clear();
     _animation_events.clear();
     _layout.reset();
     _truncated_layout_reported = _retry_truncated_layout = false;
@@ -1845,6 +1850,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_animation_handlers({[this] { return _anim_time_sec * 1000.0; },
                                 [this](uint64_t id, JsEngine::ScriptAnimation&& a) { return set_script_animation(id, std::move(a)); },
                                 [this](uint64_t id) { drop_script_animation(id); }});
+    _js.set_font_handler([this](Document& doc, JsEngine::FontQuery& q) { return script_font(doc, q); });
     _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
         // Disconnected elements have no rendered box or document style; never trigger a full restyle for them.
@@ -5415,6 +5421,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         moved = true;
     }
     send_animation_events();
+    step_script_fonts();
     if (tick_media_players(dt)) {
         moved = true;
     }
@@ -6159,43 +6166,50 @@ std::string Browser::font_document(uint32_t frame) {
     return scope.doc && scope.doc->root ? std::to_string(_page_number) + '.' + std::to_string(scope.doc->root->id) + ' ' : std::string();
 }
 
+FontFaceDecl Browser::font_decl(const FontFaceRule& rule, const Url& base, bool page_csp, uint32_t frame) {
+    FontFaceDecl d;
+    const std::string document = font_document(frame);
+    if (document.empty()) return d;
+    for (const auto& src : rule.srcs) {
+        Url u = Url::resolve(base, src);
+        if (page_csp && _csp.upgrade_insecure_requests() && u.valid && u.scheme == "http") {
+            u.scheme = "https";
+            if (u.port == 80) u.port = 0;
+        }
+        if (!u.valid) continue;
+        d.urls.push_back(document + u.str());
+        _font_sources.emplace(d.urls.back(), FontSource{frame, u.str()});
+    }
+    d.family = rule.family;
+    d.scope = frame;
+    d.weight_min = rule.weight_min;
+    d.weight_max = rule.weight_max;
+    d.stretch_min = rule.stretch_min;
+    d.stretch_max = rule.stretch_max;
+    d.italic = rule.italic;
+    d.upright = rule.upright;
+    d.ranges = rule.ranges;
+    return d;
+}
+
 void Browser::declare_web_fonts() {
     std::vector<FontFaceDecl> decls;
     _font_sources.clear();
+    _css_fonts.clear();
     auto declare = [&](const std::vector<Stylesheet>& sheets, const Url& doc_base, bool page_csp, uint32_t frame) {
-        const std::string document = font_document(frame);
-        if (document.empty()) return;
         for (const auto& sheet : sheets) {
             const Url sbase = sheet.base_url.empty() ? doc_base : Url::parse(sheet.base_url);
-            const Url& font_base = sbase.valid ? sbase : doc_base;
             for (const auto& ff : sheet.font_faces) {
-                FontFaceDecl d;
-                for (const auto& src : ff.srcs) {
-                    Url u = Url::resolve(font_base, src);
-                    if (page_csp && _csp.upgrade_insecure_requests() && u.valid && u.scheme == "http") {
-                        u.scheme = "https";
-                        if (u.port == 80) u.port = 0;
-                    }
-                    if (!u.valid) continue;
-                    d.urls.push_back(document + u.str());
-                    _font_sources.emplace(d.urls.back(), FontSource{frame, u.str()});
-                }
+                FontFaceDecl d = font_decl(ff, sbase.valid ? sbase : doc_base, page_csp, frame);
                 if (ff.family.empty() || d.urls.empty()) continue;
-                d.family = ff.family;
-                d.scope = frame;
-                d.weight_min = ff.weight_min;
-                d.weight_max = ff.weight_max;
-                d.stretch_min = ff.stretch_min;
-                d.stretch_max = ff.stretch_max;
-                d.italic = ff.italic;
-                d.upright = ff.upright;
-                d.ranges = ff.ranges;
+                _css_fonts.push_back({0, d, ff.descriptors});
                 decls.push_back(std::move(d));
             }
         }
     };
     declare(_author_sheets, base_url(), true, 0);
     for (const auto& [id, st] : _iframes) declare(st.sheets, st.base_url.valid ? st.base_url : st.url, st.page_csp, id);
+    declare_script_fonts(decls);
     if (!_fonts.declare_fonts(std::move(decls))) return;
     for (const ResourceScope& scope : resource_scopes()) scope.doc->dirty_layout = true;
 }
@@ -12404,6 +12418,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 
 bool Browser::has_active_work() const {
     if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
+    if (_fonts.wants_fonts() && !_font_watch.empty()) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;
     if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||
         !_pending_async_scripts.empty() || !_pending_async_media.empty() ||

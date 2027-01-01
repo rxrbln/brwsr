@@ -9,6 +9,7 @@
 #include "html/dom.h"
 
 #include <functional>
+#include <optional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -173,6 +174,21 @@ public:
         std::function<uint64_t(uint64_t id, ScriptAnimation&& a)> set; // 0 = a new one; returns its number
         std::function<void(uint64_t id)> drop;
     };
+    // What a script wants to know of the fonts of its document, or to do with them
+    struct FontQuery {
+        enum class Op : uint8_t { Make, Use, Unuse, Load, State, Rules, For, Watch } op = Op::State;
+        uint64_t number = 0;
+        std::vector<Declaration> descriptors;       // Make
+        std::optional<std::vector<uint8_t>> bytes;  // Make
+        std::string font, text;                     // For
+        struct Rule {
+            uint64_t number = 0, state = 0; // as FontLoad
+            std::shared_ptr<const std::vector<Declaration>> descriptors;
+        };
+        std::vector<Rule> rules;
+        std::vector<uint64_t> numbers;              // For
+    };
+    using FontHandler = std::function<uint64_t(Document& doc, FontQuery& q)>;
     using ComputedStyleQuery = std::function<bool(Node* n, std::string_view prop, std::string_view pseudo, std::string& out_value)>;
     using EnumerateDevicesHandler = std::function<std::string()>;
     using CaptureOpenHandler = std::function<bool(std::string_view stream_id, bool want_video, bool want_audio, bool is_screen)>;
@@ -224,6 +240,7 @@ public:
     void set_text_rects_query(TextRectsQuery fn);
     void set_scroll_handlers(ScrollHandlers handlers);
     void set_animation_handlers(AnimationHandlers handlers);
+    void set_font_handler(FontHandler fn);
     void set_computed_style_query(ComputedStyleQuery fn);
     void set_enumerate_devices_handler(EnumerateDevicesHandler fn);
     void set_capture_open_handler(CaptureOpenHandler fn);
@@ -296,6 +313,7 @@ public:
     void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);
     void script_animation_ended(Node* target, uint64_t id);
+    void fonts_changed(Node* root); // of the document
     bool dispatch_animation_event(Node* target, std::string_view event_type, std::string_view name, double elapsed, std::string_view pseudo);
     bool dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info);
     // Returns false if a script stopped the scroll
