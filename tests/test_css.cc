@@ -1810,6 +1810,87 @@ void test_resize() {
     if (!out.starts_with("both 180px")) std::fprintf(stderr, "resize: %s %s\n", out.c_str(), err.c_str());
 }
 
+// Distances from the upper edge of inline flex boxes and grids to their baseline, from Chromium
+void test_flex_baselines() {
+    static constexpr struct { const char* html; float y; } kCases[] = {
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center"><i style=""></i>)", 26.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center"><i style=""></i>text)", 26.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center">text<i style=""></i>)", 25.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:baseline"><i style=""></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><i style=""></i><u style="align-self:baseline;font-size:30px">b</u>)", 20.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><i style=""></i><u style="align-self:last baseline">b</u>)", 35.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column"><i style=""></i><u style="align-self:baseline">b</u>)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:row-reverse">text<i style=""></i>)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-wrap:wrap-reverse"><i style="margin-right:40px"></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-wrap:wrap"><i style="margin-right:50px"></i>text)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><i style="order:2"></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><i style="position:absolute"></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><input type=checkbox>text)", 37.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><b style="height:20px;overflow:hidden">c</b>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><b style="display:flex;padding:3px"><i style=""></i></b>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><b style="margin:7px;padding:3px;height:9px"></b>text)", 22.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;">)", 40.0f},
+        {R"(<span style="display:inline-flex;padding:6px;border:1px solid">)", 14.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;overflow:hidden"><i style=""></i>)", 12.0f},
+        {R"(<span style="display:inline-grid;height:40px;grid:auto/20px 40px"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-grid;height:40px;grid:20px 20px/20px 40px"><i style="grid-row:2"></i><u>text</u>)", 15.0f},
+        {R"(<span style="display:inline-grid;height:40px;align-items:center"><i style=""></i>)", 26.0f},
+        {R"(<span style="display:inline-grid;height:40px;grid:auto/20px 40px;align-items:baseline"><i style=""></i>text)", 15.0f},
+        {R"(<span style="display:inline-grid;height:40px;grid:40px/20px 40px;align-items:end"><i style=""></i><u style="align-self:start">text</u>)", 40.0f},
+        {R"(<span style="display:inline-grid;height:40px">)", 40.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;direction:rtl"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;direction:rtl;flex-direction:row-reverse"><i style=""></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column-reverse"><i style=""></i>text)", 23.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column-reverse">text<i style=""></i>)", 20.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column;flex-wrap:wrap"><i style="width:12px;height:30px"></i>text)", 30.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column;flex-wrap:wrap-reverse"><i style="width:12px;height:30px"></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column;justify-content:center"><i style=""></i>text)", 16.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column;align-items:baseline"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-grid;grid:auto/20px 40px;direction:rtl"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="grid-row:2"></i>)", 32.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="grid-column:2"></i><u style="grid-column:1;grid-row:1">t</u>)", 15.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="grid-row:1/3"></i>text)", 12.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="order:1"></i>text)", 15.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="grid-column:2;grid-row:1"></i><u style="grid-row:2;align-self:baseline">t</u>)", 12.0f},
+        {R"(<span style="display:inline-block"><b style="display:flex;height:40px"><i style=""></i>text</b>)", 12.0f},
+        {R"(<span style="display:inline-block"><b style="display:flex;height:40px"><i style=""></i></b>)", 12.0f},
+        {R"(<span style="display:inline-block"><b style="display:flex;height:30px"></b>)", 30.0f},
+        {R"(<span style="display:inline-block">aa<b style="display:flex;height:40px"><i style=""></i></b>)", 32.0f},
+        {R"(<span style="display:inline-block"><b style="display:grid;height:40px"><i style=""></i></b><u style="display:block;height:7px"></u>)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center;"><svg width=12 height=12></svg>text)", 26.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center;"><b style="display:flex"></b>text)", 20.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:column"><i style=""></i>text</b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:column">text<i style=""></i></b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:column-reverse"><i style=""></i>text</b>)", 33.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-wrap:wrap"><i style="margin-right:50px"></i>text</b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-wrap:wrap">text<i style="margin-left:40px"></i><u>t</u></b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-wrap:wrap-reverse">text<i style="margin-left:40px"></i></b>)", 21.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:row-reverse"><i style=""></i>text</b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;align-items:center"><i style=""></i><u style="align-self:baseline">t</u></b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><i style=""></i>text<i style=""></i><u>t</u></b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><i style=""></i>text</b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><i style=""></i>text<i style=""></i><u style="align-self:baseline">t</u></b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><u style="grid-row:1/3">t</u><i style=""></i><i style=""></i></b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:column;flex-wrap:wrap"><i style="width:12px;height:40px"></i>text</b>)", 40.0f},
+    };
+    Browser b(1280, 744, true);
+    std::string html = "<!doctype html><style>body{margin:0;font:16px/20px Arial}i{width:12px;height:12px}b,u{text-decoration:none;font-weight:400}section{height:80px;width:200px;float:left}img{width:1px;height:1px}</style>";
+    for (const auto& c : kCases) html += std::string("<section>x<img>") + c.html + "</span></section>";
+    b.load_html(html, Url::parse("https://builtin.test/"));
+    b.update();
+    const Node* section = b.document()->body()->first_element_child();
+    for (const auto& c : kCases) {
+        const Node* img = section->first_element_child();
+        Rect line, box;
+        CHECK(b.layout_root()->node_rect(img, line) && b.layout_root()->node_rect(img->next_element_sibling(), box));
+        const float y = line.y + line.h - box.y;
+        CHECK(std::fabs(y - c.y) < 0.6f);
+        if (std::fabs(y - c.y) >= 0.6f) std::fprintf(stderr, "baseline: %.1f instead of %.1f: %s\n", y, c.y, c.html);
+        section = section->next_element_sibling();
+    }
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9468,6 +9549,7 @@ void run_css_tests() {
     test_counter_scopes_and_quotes();
     test_scroll_snap();
     test_hyphens();
+    test_flex_baselines();
     test_resize();
     test_scrollbar_and_background_values();
     test_transitions_on_restyle();

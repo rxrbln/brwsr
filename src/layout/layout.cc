@@ -1782,6 +1782,12 @@ struct LayoutCtx {
 
     // First or last baseline of the lines in a box
     bool find_baseline(const LayoutBox& b, bool last, float& y) const {
+        // CSS Flexbox 8.5, Grid 10.6: there is always one with an item, the same as first and as last one
+        if (b.baseline_child < b.children.size()) {
+            const LayoutBox& item = *b.children[b.baseline_child];
+            y = item.border_box.y - item.mar_t + item_baseline(item);
+            return true;
+        }
         bool found = false;
         auto add = [&](float v) {
             y = !found ? v : last ? std::max(y, v) : std::min(y, v);
@@ -1811,6 +1817,7 @@ struct LayoutCtx {
     // Baseline of an item of a flex or grid box, from the top of its margin box; the lower edge if it has no text
     float item_baseline(const LayoutBox& b) const {
         float y = 0.0f;
+        if (b.node && b.node->is_element() && is_control(b.node) && b.node->tag != "textarea") return box_baseline(b, false);
         return find_baseline(b, false, y) ? y - b.border_box.y + b.mar_t : b.border_box.h + b.mar_t;
     }
 
@@ -4117,6 +4124,8 @@ struct LayoutCtx {
                 return std::max(used_h, y - content_y);
             };
 
+            // The highest item of the first line, or of the last one from the other side
+            box.baseline_child = box.children.size();
             if (!several) {
                 box.content_box.h = lay_line(citems, solve_items, content_h, content_x, content_w);
                 return;
@@ -4155,7 +4164,9 @@ struct LayoutCtx {
                         ci.pending_fixed.clear();
                     }
                 }
-                const float at = (st.flex_wrap == FlexWrap::WrapReverse) != rtl ? content_w - x - l.w : x;
+                const bool back = st.flex_wrap == FlexWrap::WrapReverse;
+                if (back) box.baseline_child = box.children.size();
+                const float at = back != rtl ? content_w - x - l.w : x;
                 box.content_box.h = std::max(box.content_box.h, lay_line(l.items, l.solve, main_h, content_x + at, l.w));
                 x += l.w + col_gap + between;
             }
@@ -4360,6 +4371,8 @@ struct LayoutCtx {
             }
         }
 
+        box.baseline_child = SIZE_MAX;
+        bool by_line = false; // an item with baseline alignment goes before the others
         for (size_t li = 0; li < lines.size(); ++li) {
             auto& line = lines[li];
             const std::vector<float>& target_w = sizes[li].target_w;
@@ -4449,6 +4462,11 @@ struct LayoutCtx {
                     cur_pending_abs->insert(cur_pending_abs->end(), fi.pending_abs.begin(), fi.pending_abs.end());
                 if (cur_pending_fixed && !fi.pending_fixed.empty())
                     cur_pending_fixed->insert(cur_pending_fixed->end(), fi.pending_fixed.begin(), fi.pending_fixed.end());
+                if (li == (back ? lines.size() - 1 : 0)) {
+                    const bool aligned = by_baseline(fi.node, st) || (!fi.node->is_text() && fi.laid->style.align_self == AlignItems::LastBaseline);
+                    if (box.baseline_child == SIZE_MAX || (!by_line && (aligned || reversed))) box.baseline_child = box.children.size();
+                    by_line |= aligned;
+                }
                 box.children.push_back(std::move(fi.laid));
             }
         }
@@ -5303,6 +5321,8 @@ struct LayoutCtx {
             cur_pending_fixed = saved_f;
         }
 
+        box.baseline_child = SIZE_MAX;
+        std::pair<size_t, std::pair<bool, size_t>> baseline_place;
         for (auto& pl : placed) {
             if (!pl.box) continue;
             float cell_w = 0.0f;
@@ -5394,6 +5414,9 @@ struct LayoutCtx {
                 cur_pending_abs->insert(cur_pending_abs->end(), pl.pending_abs.begin(), pl.pending_abs.end());
             if (cur_pending_fixed && !pl.pending_fixed.empty())
                 cur_pending_fixed->insert(cur_pending_fixed->end(), pl.pending_fixed.begin(), pl.pending_fixed.end());
+            // The first row with items, in it the first one with baseline alignment or else the first column
+            const std::pair<size_t, std::pair<bool, size_t>> place{pl.row, {!by_baseline(pl.node, st), pl.col}};
+            if (box.baseline_child == SIZE_MAX || place < baseline_place) box.baseline_child = box.children.size(), baseline_place = place;
             box.children.push_back(std::move(pl.box));
         }
 

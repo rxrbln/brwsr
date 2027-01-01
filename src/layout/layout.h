@@ -113,6 +113,7 @@ struct LayoutBox {
         }
         void move(float dy) { first += dy, last += dy; } // with the text, in a box that stays
     } baselines;
+    size_t baseline_child = SIZE_MAX; // the item of a flex box or grid whose baseline is that of the box
     std::vector<Rect> mask_areas; // places of those from a <mask>, from the corner of border_box
     struct FieldMarks {
         Rect caret; // without a width if it is not shown
