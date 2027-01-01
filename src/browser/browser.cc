@@ -1309,6 +1309,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _http.cancel_pending_async();
     _initial_load_done = false;
     _pending_interactive_iframes = false;
+    _parsing = false;
     _load_event_pending = false;
     _frames_left = false;
     _load_start_ms = mono_ms();
@@ -2530,6 +2531,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device(), _fonts_holder);
     _js.page_step(std::exchange(_nav_kind, "navigate"));
+    _parsing = true;
+    _js.eval("if (document) document.readyState = 'loading';");
     // The initial paint could not notify the newly attached runtime.
     _layout_notified = false;
     sync_js_visual_viewport();
@@ -2557,7 +2560,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     load_iframes(false); // a frame loads in a task of its own, after the scripts above it
     drain_async_fetches();
     if (try_flush_initial_nav()) return true;
-    _js.page_step("domInteractive");
+    end_parsing();
+    if (try_flush_initial_nav()) return true;
     _js.page_step("domContentLoadedEventStart");
     _js.dispatch_event(_doc->root.get(), "DOMContentLoaded");
     _js.page_step("domContentLoadedEventEnd");
@@ -2735,7 +2739,15 @@ bool Browser::load_event_delayed() const {
            std::any_of(_pending_async_images.begin(), _pending_async_images.end(), [](const auto& kv) { return kv.second.delays_load; });
 }
 
-// HTML 13.2.7: the document is complete once nothing delays its load event any more
+// HTML 13.2.7: the document is interactive before the scripts with defer run
+void Browser::end_parsing() {
+    if (!std::exchange(_parsing, false)) return;
+    _js.eval("if (document) document.readyState = 'interactive';");
+    _js.page_step("domInteractive");
+    _js.dispatch_event(_doc->root.get(), "readystatechange");
+}
+
+// The document is complete once nothing delays its load event any more
 void Browser::finish_document_load() {
     if (!_load_event_pending || load_event_delayed()) return;
     if (fire_image_events() && (load_event_delayed() || has_pending_navigation())) return; // the pictures tell first
@@ -5158,6 +5170,7 @@ void Browser::run_scripts(Node* root) {
         };
 
         exec_phase(0u, phase0_reqs);
+        if (!hit_batch_limit && !has_pending_navigation()) end_parsing();
         exec_phase(1u, phase1_reqs);
         exec_phase(2u, phase2_reqs);
         return RoundResult{ran + onload_links.size(), hit_batch_limit};

@@ -412,6 +412,7 @@ private:
     void load_iframes(bool allow_remote = true);
     int64_t load_tick_budget_ms() const;
     bool load_event_delayed() const;
+    void end_parsing();
     void finish_document_load();
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
@@ -1071,6 +1072,7 @@ private:
     bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
     bool _frames_left = false; // load_iframes() had no time for all of them, or put them off until the page is there
+    bool _parsing = false;            // scripts of the markup without defer are still due
     bool _load_event_pending = false; // the document is parsed, its load event is still due
     struct PendingNavigation {
         enum class Kind { None, Get, PostForm, Reload, Traverse };

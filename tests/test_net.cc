@@ -2174,6 +2174,26 @@ void test_expando_survives_gc() {
     CHECK(line_in(console_until(b, "\nfinished\n"), "expando kept"));
 }
 
+// HTML 13.2.7: a document is loading until its markup is done, then interactive, and complete with its load event
+void test_ready_states() {
+    TestServer srv([](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        const std::string js = "Content-Type: text/javascript\r\n";
+        for (const char* name : {"ext", "defer", "module", "last"})
+            if (is(("/" + std::string(name) + ".js").c_str())) return http_ok("say('" + std::string(name) + "');", js);
+        return html("<script>const say = (s) => console.log(s + ' ' + document.readyState); say('head'); Promise.resolve().then(() => say('micro'));"
+                    "document.addEventListener('readystatechange', () => say('state')); document.addEventListener('DOMContentLoaded', () => say('content')); onload = () => say('load');</script>"
+                    "<script defer src='/defer.js'></script><script type=module src='/module.js'></script><script src='/ext.js'></script><p>x</p><script>say('body')</script><script src='/last.js'></script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nload complete\n");
+    CHECK(got.find("head loading\nmicro loading\next loading\nbody loading\nlast loading\nstate interactive\ndefer interactive\nmodule interactive\ncontent interactive\n") != std::string::npos);
+    CHECK(got.find("\nstate complete\nload complete\n") != std::string::npos);
+    if (got.find("head loading\n") == std::string::npos) std::fprintf(stderr, "%s\n", got.c_str());
+}
+
 // By HTML an image delays the load event of its document, also one of a script; timers run on meanwhile.
 // Lazy images and fetch() do not.
 void test_load_event_waits() {
@@ -4005,6 +4025,7 @@ void run_net_tests() {
     test_script_removed_at_once();
     test_closed_shadow_root();
     test_media_src();
+    test_ready_states();
     test_load_event_waits();
     test_hanging_image();
     test_many_frames();
