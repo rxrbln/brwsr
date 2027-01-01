@@ -828,7 +828,7 @@ ViewTransform Browser::view_transform() const {
 }
 
 std::string Browser::window_title() const {
-    if (_doc && !_doc->title.empty()) return _doc->title + " — brwsr";
+    if (const std::string title = _doc ? _doc->title() : std::string(); !title.empty()) return title + " — brwsr";
     return "brwsr";
 }
 
@@ -2601,7 +2601,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         finish_initial_load();
         _last_load_ms = mono_ms() - _load_start_ms;
         sync_active_tab_meta();
-        record_history(_current_url, _doc ? _doc->title : "");
+        record_history(_current_url, _doc ? _doc->title() : std::string());
         log_console("[load] " + _current_url.str() + " (" + std::to_string(_last_load_ms) + " ms)");
         sync_js_console();
         if (_find_open && !_find_query.empty()) update_find_matches(false);
@@ -2710,7 +2710,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     finish_initial_load();
     _last_load_ms = mono_ms() - _load_start_ms;
     sync_active_tab_meta();
-    record_history(_current_url, _doc ? _doc->title : "");
+    record_history(_current_url, _doc ? _doc->title() : std::string());
     log_console("[load] " + _current_url.str() + " (" + std::to_string(_last_load_ms) + " ms)");
     sync_js_console();
     if (_find_open && !_find_query.empty()) update_find_matches(false);
@@ -5195,7 +5195,7 @@ void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
         if (_styles.erase(n) > 0) {
             _layout_node_died = true;
             _doc->dirty_layout = true;
-        } else if (!n->is_element() && (!n->owner_doc || n->owner_doc == _doc.get())) {
+        } else if (!n->is_element() && !n->not_shown && (!n->owner_doc || n->owner_doc == _doc.get())) {
             _layout_node_died = true;
         }
         _js.notify_node_destroyed(n);
@@ -12486,7 +12486,7 @@ void Browser::copy_page_display_list(DisplayList& out) const {
 std::string Browser::tab_label(size_t index) const {
     const TabState& t = _tabs[index];
     const bool active = static_cast<int>(index) == _active_tab;
-    const std::string& title = active && _doc ? _doc->title : t.title;
+    const std::string title = active && _doc ? _doc->title() : t.title;
     if (!title.empty()) return title;
     const Url& u = active ? _current_url : t.url;
     return !u.valid ? "New Tab" : u.host.empty() ? u.str() : u.host;
@@ -12938,10 +12938,11 @@ bool Browser::toggle_bookmark() {
     }
     BookmarkEntry bm;
     bm.url = ustr;
-    bm.title = (_doc && !_doc->title.empty()) ? _doc->title : ustr;
+    bm.title = _doc ? _doc->title() : std::string();
+    if (bm.title.empty()) bm.title = ustr;
     _bookmarks.insert(_bookmarks.begin(), std::move(bm));
     save_bookmarks();
-    show_banner("Bookmarked: " + (_doc && !_doc->title.empty() ? _doc->title : ustr), 2.5f);
+    show_banner("Bookmarked: " + _bookmarks.front().title, 2.5f);
     _dirty_chrome = true;
     _dirty_present = true;
     return true;

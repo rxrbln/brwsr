@@ -552,6 +552,13 @@ std::string Node::style_text() const {
     return changed ? changed->text() : source;
 }
 
+// A text that leaves the page: whether it had no box in the last layout, as an ancestor is display: none
+static void note_hidden(const Node* text, const Node* up) {
+    if (text->is_element()) return;
+    while (up && !up->not_shown) up = up->parent;
+    text->not_shown = up != nullptr;
+}
+
 void Node::set_connected_recursive(bool val) {
     std::vector<Node*> work;
     bool policies = false;
@@ -564,16 +571,19 @@ void Node::set_connected_recursive(bool val) {
             n->connected = val;
             if (!val) n->sheet_rules.reset();
             if (val) {
+                if (!n->is_element()) n->not_shown = false;
                 note_script(n);
                 meet_policies(*n);
                 policies |= is_policy(*n);
             } else {
                 n->top_layer = false;
+                if (n->parent) note_hidden(n, n->parent);
                 if (n->owner_doc && n->owner_doc->focused_node == n) n->owner_doc->focused_node = nullptr; // HTML 2.1.4, without an event
             }
             if (n->in_page_objects) leave_page_objects(n);
             note_media(n, val);
             if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
+            if (n->owner_doc && n->tag == "title") n->owner_doc->_title_known = false;
             if (n->owner_doc && has_name(*n)) ++n->owner_doc->_names_gen;
             if (n->owner_doc && n->tag == "svg") ++n->owner_doc->_svg_gen;
             if (val && n->owner_doc) {
@@ -742,6 +752,7 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
     children.erase(children.begin() + idx);
     const bool was_connected = connected;
     meet_policies(*this);
+    if (was_connected) note_hidden(owned.get(), this);
     owned->set_connected_recursive(false);
     if (owner_doc && was_connected) {
         if (is_stylesheet_node(owned.get()) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
@@ -773,6 +784,7 @@ void Node::clear_children() {
         ch->parent = nullptr;
         ch->prev_sibling = nullptr;
         ch->next_sibling = nullptr;
+        if (connected) note_hidden(ch.get(), this);
         ch->set_connected_recursive(false);
     }
     children.clear();
@@ -1519,6 +1531,7 @@ void Document::forget(Node* n) {
 void Document::release(Node* n) {
     if (!n || n->owner_doc != this) return;
     if (n == _base) _base_known = false;
+    if (n == _title) _title_known = false;
     if (_table->page && _table->page->on_node_destroyed) _table->page->on_node_destroyed(n);
     LivePoints::drop(*n);
     forget(n);
@@ -1644,6 +1657,11 @@ bool sandbox_allows(const Node& frame, std::string_view token) { return sandbox_
 
 namespace {
 
+bool in_hidden_head(const Node* n) {
+    while (n && n->tag != "head") n = n->parent;
+    return n && n->not_shown;
+}
+
 // `children`: child nodes or text of the target changed, not just its attributes.
 void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout, bool children) {
     if (!target->connected) return; // No-op for detached subtrees & <template> content
@@ -1657,6 +1675,7 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
         doc->mark_stylesheets_dirty();
         return;
     }
+    if (!affects_style && in_hidden_head(target)) return; // like a new title
     if (is_resource_node(target) || (target->is_element() && target->tag == "script")) doc->resources_dirty = true;
     if (doc->stylesheets_dirty) {
         doc->mark_style_dirty();
@@ -1717,6 +1736,28 @@ void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool 
             if (p->shadow_host) { own->mark_style_dirty(p->shadow_host); break; }
     }
 }
+
+Node* find_title(Node* root) {
+    return find_in_tree(root, false, [](const Node* n) {
+        if (!n->is_element() || n->tag != "title") return false;
+        const Node* up = n->parent; // an <svg> has others
+        while (up && up->tag != "svg" && up->tag != "math") up = up->parent;
+        return !up;
+    });
+}
+
+std::string title_text(const Node* title) {
+    std::string text;
+    if (title) for (const auto& ch : title->children) if (ch->type == NodeType::Text) text += ch->text;
+    return collapse_whitespace(trim_view(text));
+}
+
+Node* Document::title_element() const {
+    if (!std::exchange(_title_known, true)) _title = find_title(root.get());
+    return _title;
+}
+
+std::string Document::title() const { return title_text(title_element()); }
 
 Node* Document::base_element() const {
     if (!_base_known) {

@@ -6407,6 +6407,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
     it->second = std::move(st);
     const ComputedStyle* self_st = &it->second;
+    node->not_shown = self_st->display == Display::None;
     if (self_st->display == Display::None && !hidden_too) { // nothing below gets a style
         style_sprites(node, root_font, rules);
         return;

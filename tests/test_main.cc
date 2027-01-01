@@ -265,7 +265,7 @@ void test_html_dom() {
         "<!doctype html><html><head><title>Gr&ouml;&szlig;e &euro;</title></head>"
         "<body><div id='main' class='a b'><p>One &amp; Two<p>Three<ul><li>X<li>Y</ul></div></body></html>");
     CHECK(doc != nullptr);
-    CHECK(doc->title == "Gr\xC3\xB6\xC3\x9F""e \xE2\x82\xAC");
+    CHECK(doc->title() == "Gr\xC3\xB6\xC3\x9F""e \xE2\x82\xAC");
     auto* main = doc->get_element_by_id("main");
     CHECK(main != nullptr);
     CHECK(main->has_class("a") && main->has_class("b") && !main->has_class("c"));
@@ -3440,7 +3440,7 @@ void test_deferred_nav_cookies_and_vstack() {
             int cx = static_cast<int>(btn->border_box.x + btn->border_box.w * 0.5f);
             int cy = static_cast<int>(btn->border_box.y + btn->border_box.h * 0.5f);
             b.click_at(cx, cy);
-            CHECK(b.document() && b.document()->title == "NavigatedOK");
+            CHECK(b.document() && b.document()->title() == "NavigatedOK");
         }
     }
 
@@ -4163,7 +4163,7 @@ void test_agent5_browser_ux_transitions() {
         brwsr::InputEvent ctab{}; ctab.type = brwsr::EventType::KeyDown; ctab.key = brwsr::KeyCode::Tab; ctab.ctrl = true;
         b.handle_event(ctab);
         CHECK(b.active_tab_index() == 0);
-        CHECK(b.document() && b.document()->title == "TabOne");
+        CHECK(b.document() && b.document()->title() == "TabOne");
         CHECK(std::fabs(b.scroll_y() - 180.0f) < 2.0f);
 
         // Ctrl+Shift+Tab cycles backwards to tab 2, then Ctrl+W closes it
@@ -8059,7 +8059,7 @@ void test_wave2_browser_loader_redirects() {
         </body></html>)HTML";
         CHECK(b.load_html(html, Url::parse("https://example.test/start")));
         if (b.js_engine().available()) {
-            CHECK(b.document() && b.document()->title == "RedirectedOK");
+            CHECK(b.document() && b.document()->title() == "RedirectedOK");
             std::string res;
             CHECK(b.js_engine().eval("String(window.__abandoned_ran) + '|' + (document.getElementById('msg') ? document.getElementById('msg').textContent : '')", &res));
             CHECK(res == "undefined|done");
@@ -8077,7 +8077,7 @@ void test_wave2_browser_loader_redirects() {
         CHECK(b.load_html(html, Url::parse("https://app.example.test/page")));
         CHECK(b.current_url().str() == "https://app.example.test/page");
         CHECK(b.base_url().str() == "https://cdn.example.test/assets/");
-        CHECK(b.document() && b.document()->title == "BaseOK");
+        CHECK(b.document() && b.document()->title() == "BaseOK");
         if (b.js_engine().available()) {
             std::string res;
             CHECK(b.js_engine().eval("location.href + '|' + document.baseURI", &res));
@@ -8233,7 +8233,7 @@ void test_wave2_browser_loader_redirects() {
             Browser b(800, 600, true);
             CHECK(b.navigate(base + "/reload-once"));
             if (b.js_engine().available()) {
-                CHECK(b.document() && b.document()->title == "ReloadedOK");
+                CHECK(b.document() && b.document()->title() == "ReloadedOK");
                 CHECK(reload_hits.load() == 2);
             }
         }
@@ -8249,7 +8249,7 @@ void test_wave2_browser_loader_redirects() {
             Browser b(800, 600, true);
             CHECK(b.navigate(base + "/replace-src"));
             if (b.js_engine().available()) {
-                CHECK(b.document() && b.document()->title == "ReplacedOK");
+                CHECK(b.document() && b.document()->title() == "ReplacedOK");
                 CHECK(b.current_url().path == "/replace-dst");
                 CHECK(!b.can_go_back());
             }
@@ -8257,7 +8257,7 @@ void test_wave2_browser_loader_redirects() {
         {
             Browser b(800, 600, true);
             CHECK(b.navigate(base + "/meta-src"));
-            CHECK(b.document() && b.document()->title == "MetaDestOK");
+            CHECK(b.document() && b.document()->title() == "MetaDestOK");
             CHECK(b.current_url().path == "/meta-dst");
         }
         {
@@ -10822,13 +10822,13 @@ static void test_web_audio_dsp_and_mse_streaming() {
         auto d1 = brwsr::parse_html(
             "<!doctype html><html><head><title>Real Page Title</title></head>"
             "<body><svg><title>Chevron down</title></svg><title>Second Title</title></body></html>");
-        CHECK(d1 && d1->title == "Real Page Title");
+        CHECK(d1 && d1->title() == "Real Page Title");
 
         auto d2 = brwsr::parse_html(
             "<!doctype html><html><body><svg><title>Activity Indicator</title></svg>"
             "<template><title>Inside Template</title></template>"
             "<title>Archive Home</title></body></html>");
-        CHECK(d2 && d2->title == "Archive Home");
+        CHECK(d2 && d2->title() == "Archive Home");
     }
 
     // 5. Dedicated Web Worker WorkerGlobalScope Web APIs + ErrorEvent + detached getComputedStyle

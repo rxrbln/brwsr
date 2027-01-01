@@ -460,8 +460,6 @@ void TreeBuilder::raw_text(std::string_view content) {
     if (current().is({textarea_, listing_, pre_}) && content.starts_with("\n")) content.remove_prefix(1);
     content = handle_nulls(content, "\xEF\xBF\xBD", storage);
     if (!content.empty()) note(current().node->append_child(doc.create_text(content)));
-    // The name of the page, not that of a drawing
-    if (current().is(title_) && doc.title.empty() && !has_open(template_)) doc.title = trim(content);
     if (open.size() > 1) open.pop_back();
 }
 

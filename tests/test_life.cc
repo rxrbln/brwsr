@@ -287,7 +287,7 @@ void test_browser_document_swap() {
                 "keep.textContent = 'x'; window.fd = document.getElementById('f').contentDocument;"
                 "window.k2 = fd.createElement('p'); k2.textContent = 'y';</script></body>", u);
     CHECK(b.load_html("<title>two</title><body><p id=p>2</p></body>", u));
-    CHECK(b.document() && b.document()->title == "two" && b.document()->get_element_by_id("p"));
+    CHECK(b.document() && b.document()->title() == "two" && b.document()->get_element_by_id("p"));
 }
 
 // A javascript: address in a frame runs in the frame if its sandbox allows it, and never in the page around it.
@@ -1043,19 +1043,19 @@ void test_fragment_navigation() {
     const Document* doc = b.document();
     eval("document.title = 'kept'");
     click(20);
-    CHECK(b.document() == doc && b.document()->title == "kept");
+    CHECK(b.document() == doc && b.document()->title() == "kept");
     CHECK(b.current_url().str() == at + "#%C3%A4" && eval("location.href") == at + "#%C3%A4");
     CHECK(eval("log") == at + ">" + at + "#%C3%A4 " && eval("hashes") == "1");
     CHECK(b.scroll_y() == 2120.0f && b.can_go_back());
     b.go_back();
     b.update();
-    CHECK(b.document()->title == "kept" && b.current_url().str() == at && b.scroll_y() == 0.0f && b.can_go_forward());
+    CHECK(b.document()->title() == "kept" && b.current_url().str() == at && b.scroll_y() == 0.0f && b.can_go_forward());
     b.go_forward();
     b.update();
-    CHECK(b.document()->title == "kept" && b.scroll_y() == 2120.0f);
+    CHECK(b.document()->title() == "kept" && b.scroll_y() == 2120.0f);
     b.set_scroll_y(0.0f);
     click(60);
-    CHECK(eval("clicks") == "1" && b.document()->title == "kept" && eval("location.hash") == "");
+    CHECK(eval("clicks") == "1" && b.document()->title() == "kept" && eval("location.hash") == "");
     eval("location.hash = 'ä'");
     b.update();
     CHECK(b.scroll_y() == 2120.0f);
@@ -2038,7 +2038,7 @@ void test_cancelled_load() {
             p.b.click_at(10, 10);
         }
         CHECK(p.b.document() && (!ok || p.b.document()->get_element_by_id("two")));
-        CHECK(p.b.load_html("<title>three</title><body></body>", u) && p.b.document()->title == "three");
+        CHECK(p.b.load_html("<title>three</title><body></body>", u) && p.b.document()->title() == "three");
     }
     CHECK(checks > 2);
 }

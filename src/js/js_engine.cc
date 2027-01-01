@@ -18748,6 +18748,7 @@ void notify_slot_change_by_id(DomBridge* br, JSRuntime* r, uint32_t sr_id) {
 void replace_children_with_text(DomBridge* br, Node* n, std::string_view text, bool lines = false) {
     if (!br || !n || (text.empty() && n->children.empty())) return;
     JSRuntime* r = br->rt;
+    const bool only_text = n->children.size() == 1 && n->children[0]->is_text() && !n->children[0]->text.empty() && !text.empty() && !lines;
     ChildListRecord rec(br, n);
     rec.removed(child_ptrs(n));
     Node* enc_sr = find_enclosing_shadow_root(n);
@@ -18768,12 +18769,34 @@ void replace_children_with_text(DomBridge* br, Node* n, std::string_view text, b
     }
     if (n->tag == "textarea" && !n->has_changed_value()) n->select_text(0, 0);
     live_lists_inserted(br, n, child_ptrs(n));
-    mark_dom_mutated(br->doc, n, true, true);
+    mark_dom_mutated(br->doc, n, !only_text, true); // selectors see no other text
     rec.added(child_ptrs(n));
     rec.queue();
     notify_ce_disconnect_list(br, r, old_ce);
     if (host_sr_id) notify_slot_change_by_id(br, r, host_sr_id);
     if (had_slot && enc_sr_id) notify_slot_change_by_id(br, r, enc_sr_id);
+}
+
+// document.title of every kind of document
+JSVal get_title(JSRuntime* r, JSVal th, const JSVal*, u32) {
+    Node* root = document_root(r, get_bridge(r), th);
+    const bool cached = root && root->owner_doc && root->owner_doc->root.get() == root;
+    return fromPtr(TAG_STR, r->newString(cached ? root->owner_doc->title() : title_text(find_title(root))));
+}
+
+JSVal set_title(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    auto* br = get_bridge(r);
+    const std::string text = r->toString(argc ? a[0] : JS_UNDEF);
+    Node* root = document_root(r, br, th);
+    Node* title = find_title(root);
+    if (Node* head = title ? nullptr : child_of_html(root, {"head"})) {
+        auto made = root->owner_doc->create_element("title");
+        title = made.get();
+        br->detached_nodes[title->id] = std::move(made);
+        insert_node_notify(br, head, title, nullptr);
+    }
+    if (title) replace_children_with_text(br, title, text);
+    return JS_UNDEF;
 }
 
 #include "js/reflect.h"
@@ -20123,16 +20146,8 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         return b2 && rn ? live_list(b2, rn, LiveList::Kind::Children) : fromPtr(TAG_ARR, rr->newArray(0));
     });
 
-    const auto title = [](JSRuntime* rr, JSVal th, const JSVal* a, u32 argc) -> JSVal { // reads without an argument
-        Node* rn = unwrap_node(rr, th);
-        auto* doc = rn ? static_cast<Document*>(rn->owner_doc) : nullptr;
-        if (!doc) return fromPtr(TAG_STR, rr->emptyStr);
-        if (!argc) return fromPtr(TAG_STR, rr->newString(doc->title));
-        doc->title = rr->toString(a[0]);
-        return JS_UNDEF;
-    };
-    r->defineAccessor(dobj, r->internProp("title"), make_native_fn(r, title, "title"), false);
-    r->defineAccessor(dobj, r->internProp("title"), make_native_fn(r, title, "title"), true);
+    def_get("title", get_title);
+    r->defineAccessor(dobj, r->internProp("title"), make_native_fn(r, set_title, "title"), true);
     r->setObjProp(dobj, r->internProp("getElementById"), make_native_fn(r, [](JSRuntime* rr, JSVal th, const JSVal* aa, u32 ac) -> JSVal {
         auto* b2 = get_bridge(rr);
         Node* root = unwrap_node(rr, th);
@@ -21200,7 +21215,6 @@ void init_dom_bindings(DomBridge* b) {
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
         return fromPtr(TAG_STR, n ? r->newString(serialize_xml(get_bridge(r), n)) : r->emptyStr);
     }, "__brwsr_serialize_xml"));
-    // cssom.js.h: text -> [head, block or null, ...]
     // Web IDL 3.7: attributes and operations of an interface are enumerable, unlike those of a class
     set_hook(b, rt, "__brwsr_interface", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const auto meta = argc && isTag(a[0], TAG_OBJ) ? r->propMeta.find(asPtr<JSObject>(a[0])) : r->propMeta.end();
@@ -21349,16 +21363,7 @@ void init_dom_bindings(DomBridge* b) {
     b->doc_obj->flags |= GC_PIN;
     ObjSlabPool::markSlow(b->doc_obj);
 
-    def_acc(b->doc_obj, "title",
-        [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
-            auto* br = get_bridge(r);
-            return fromPtr(TAG_STR, (br && br->doc) ? r->newString(br->doc->title) : r->emptyStr);
-        },
-        [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-            if (auto* br = get_bridge(r); br && br->doc && argc > 0)
-                br->doc->title = r->toString(a[0]);
-            return JS_UNDEF;
-        });
+    def_acc(b->doc_obj, "title", get_title, set_title);
 
     def_acc(b->doc_obj, "body", get_document_body, set_document_body);
 
@@ -24583,7 +24588,6 @@ void init_dom_bindings(DomBridge* b) {
             script_refs.emplace_back(script_nodes[i]);
         }
         live_lists_inserted(br, sdoc->root.get(), child_ptrs(sdoc->root.get()));
-        sdoc->title = parsed->title;
         sdoc->mark_dirty();
         br->doc->mark_dirty();
 
@@ -25610,32 +25614,7 @@ void init_dom_bindings(DomBridge* b) {
                     if (Node* root = inert_root(r, br, th)) return wrap_node(br, root->first_element_child());
                     return (br && br->doc) ? wrap_node(br, br->doc->document_element()) : JS_NULL;
                 }, nullptr);
-            def_doc_acc("title",
-                [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-                    auto* br = get_bridge(r);
-                    if (Node* root = inert_root(r, br, th)) {
-                        Node* t = find_in_tree(root, false, [](Node* n) { return n->is_element() && n->tag == "title"; });
-                        const std::string raw = t ? t->text_content() : std::string();
-                        std::string text;
-                        for (auto w : split_ws(raw)) (text += text.empty() ? "" : " ") += w;
-                        return fromPtr(TAG_STR, r->newString(text));
-                    }
-                    return fromPtr(TAG_STR, (br && br->doc) ? r->newString(br->doc->title) : r->emptyStr);
-                },
-                [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-                    auto* br = get_bridge(r);
-                    if (!br || argc == 0) return JS_UNDEF;
-                    const std::string text = r->toString(a[0]);
-                    if (Node* root = inert_root(r, br, th)) {
-                        Node* t = find_in_tree(root, false, [](Node* n) { return n->is_element() && n->tag == "title"; });
-                        Node* head = child_of_html(root, {"head"});
-                        if (!t && head) t = head->append_child(br->doc->create_element("title"));
-                        if (t) replace_children_with_text(br, t, text);
-                        return JS_UNDEF;
-                    }
-                    if (br->doc) br->doc->title = text;
-                    return JS_UNDEF;
-                });
+            def_doc_acc("title", get_title, set_title);
             for (const char* nm : {"firstElementChild", "lastElementChild", "childElementCount"}) {
                 copy_prop(doc_proto, el_proto, nm);
             }

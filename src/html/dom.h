@@ -220,6 +220,7 @@ struct Node {
     bool dirty_style_subtree : 1;
     bool dirty_style_listed : 1; // in the list of its document
     bool connected : 1;
+    mutable bool not_shown : 1; // display: none in the last style pass; of a removed text: it had no box
     bool script_started : 1; // HTML "already started": does not run (again)
     bool in_page_objects : 1; // see DomBridge::page_objects
     bool force_async : 1;     // of a <script>, see HTML 4.12.1; not if a parser made it
@@ -286,7 +287,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), live_points(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), live_points(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -427,6 +428,8 @@ struct Document {
     bool _has_iframes = false;
     mutable bool _base_known = false; // _base is current; cleared when a <base> or its href changes
     mutable Node* _base = nullptr;
+    mutable bool _title_known = false; // the same for the first <title>
+    mutable Node* _title = nullptr;
 
     // Content boxes of the query containers in the last layout, for @container and cqw; the nodes may be gone
     struct ContainerSize { float w = 0.0f, h = 0.0f; };
@@ -439,7 +442,6 @@ struct Document {
 
     std::unordered_map<const Node*, LivePoint*> _live_points; // the first one at each node
     std::unique_ptr<Node> root;
-    std::string title;
     Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8
     bool quirks = false; // HTML quirks mode
     bool dirty_style = true;
@@ -527,6 +529,8 @@ struct Document {
     Node* head() const;
     Node* body() const;
     Node* base_element() const; // first base[href] in tree order
+    Node* title_element() const; // the first of HTML
+    std::string title() const;
     Node* get_element_by_id(std::string_view id) const;
     bool is_unique_id(std::string_view id) const;
     std::vector<Node*> get_elements_by_tag(std::string_view tag) const;
@@ -614,6 +618,8 @@ N* find_in_tree(N* start, bool deep, P&& pred) {
     return nullptr;
 }
 
+Node* find_title(Node* root); // the title element of the tree
+std::string title_text(const Node* title); // as document.title gives it
 Sandbox sandbox_of(const Node& frame);
 // True without a sandbox attribute or if it has this token, e.g. "allow-scripts".
 bool sandbox_allows(const Node& frame, std::string_view token);

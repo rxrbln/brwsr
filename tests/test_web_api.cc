@@ -1029,6 +1029,17 @@ void test_disabled_sheets() {
     CHECK(same("const ks = new CSSStyleSheet(); ks.replaceSync('@media print{} @keyframes k{from{top:0}}'); [ks.cssRules[0].media[0], ks.cssRules[0].media[1], ks.cssRules[1][0].keyText].join()", "print,,0%"));
 }
 
+void test_document_title() {
+    Page p("<!doctype html><html><head><title> a \n b</title></head><body><svg><title>s</title></svg></body></html>");
+    CHECK(p.expect("const t = document.querySelector('title'); const o = [document.title, t.text]; t.textContent = ' c  d '; o.push(document.title); document.title = ' e '; o.push(document.title, t.text, t.childNodes.length); o.join('|')", "a b| a \n b|c d|e| e |1"));
+    CHECK(p.doc->title() == "e");
+    CHECK(p.expect("document.querySelector('head title').remove(); const o = [document.title]; document.title = 'f'; o.push(document.head.innerHTML, document.title); o.join('|')", "|<title>f</title>|f"));
+    CHECK(p.expect("const n = document.createElement('title'); n.append('g', document.createElement('i'), 'h'); document.head.prepend(n); document.title", "gh"));
+    CHECK(p.expect("document.head.remove(); document.title = 'x'; document.title", ""));
+    CHECK(p.expect("const d = document.implementation.createHTMLDocument('q'); d.title += ' r'; [d.title, d.querySelector('title').text, document.implementation.createHTMLDocument().title].join()", "q r,q r,"));
+}
+
+// HTML 3.2.7: line ends become <br>, but not in a script
 void test_inner_text_lines() {
     Page p("<html><body><p id=a>x</p></body></html>");
     p.eval("var a = document.getElementById('a'), set = (t, e = a) => { e.innerText = t; return e.innerHTML + e.childNodes.length; };");
@@ -1152,6 +1163,7 @@ void run_web_api_tests() {
     test_adopted_sheets();
     test_shared_sheet();
     test_disabled_sheets();
+    test_document_title();
     test_inner_text_lines();
     test_dom_exceptions();
     test_geometry();
