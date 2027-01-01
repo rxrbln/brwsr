@@ -2711,7 +2711,6 @@ PropId lookup_prop_id(std::string_view p) {
     if (p.size() >= 2 && p[0] == '-' && p[1] == '-') return PropId::Custom;
     switch (p[0]) {
     case '-':
-        if (p == "-webkit-backdrop-filter") return PropId::WebkitBackdropFilter;
         if (p == "-webkit-appearance") return PropId::Appearance;
         if (p == "-webkit-background-clip") return PropId::WebkitBackgroundClip;
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;

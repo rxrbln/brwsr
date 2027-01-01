@@ -1598,8 +1598,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Filter:
         reset(&S::filters);
         break;
-    case PropId::BackdropFilter:
-    case PropId::WebkitBackdropFilter: reset(&S::backdrop_blur); break;
+    case PropId::BackdropFilter: reset(&S::backdrop_blur); break;
     case PropId::MixBlendMode: reset(&S::mix_blend_mode); break;
     case PropId::Isolation:
     case PropId::WillChange: reset(&S::isolate); break;
@@ -3081,8 +3080,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.filters = list.empty() ? nullptr : std::make_shared<const FilterList>(std::move(list));
         break;
     }
-    case PropId::BackdropFilter:
-    case PropId::WebkitBackdropFilter: {
+    case PropId::BackdropFilter: {
         std::string low = ascii_lower(val);
         if (low == "none") {
             st.backdrop_blur = 0.0f;

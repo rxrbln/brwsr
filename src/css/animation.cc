@@ -832,7 +832,7 @@ uint64_t fields_of(PropId pid) {
     case P::PerspectiveOrigin: return bits(kPerspectiveOrigin);
     case P::ClipPath: return bits(kClipPath);
     case P::Filter: return bits(kFilter);
-    case P::BackdropFilter: case P::WebkitBackdropFilter: return bits(kBackdrop);
+    case P::BackdropFilter: return bits(kBackdrop);
     case P::SvgStyle: return bits(kMask);
     case P::BoxShadow: return bits(kShadow);
     case P::Border: return bits(kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor, kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth,

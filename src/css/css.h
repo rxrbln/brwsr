@@ -69,7 +69,6 @@ enum class PropId : uint16_t {
     ClipPath,
     Filter,
     BackdropFilter,
-    WebkitBackdropFilter,
     MixBlendMode,
     Isolation,
     Contain,

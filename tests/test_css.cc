@@ -4389,7 +4389,7 @@ void test_supports() {
         CHECK(eval_supports_condition("(" + std::string(yes) + ")"));
         CHECK(eval("CSS.supports('" + std::string(yes) + "') && CSS.supports('(" + yes + ")') && CSS.supports(...'" + yes + "'.split(': '))") == "true");
     }
-    for (const char* no : {"color: nonsense", "float: sideways", "width: 1foo", "display: masonry", "anchor-scope: --a", "margin-trim: inline", "-webkit-hyphens: none", "-moz-orient: inline",
+    for (const char* no : {"color: nonsense", "-webkit-backdrop-filter: blur(1px)", "float: sideways", "width: 1foo", "display: masonry", "anchor-scope: --a", "margin-trim: inline", "-webkit-hyphens: none", "-moz-orient: inline",
                            "top: anchor(bottom)", "font: -apple-system-body", "position: -webkit-sticky", "grid-template-rows: masonry", "nonsense: 1"}) {
         CHECK(!eval_supports_condition("(" + std::string(no) + ")") && eval_supports_condition("not (" + std::string(no) + ")"));
         CHECK(eval("CSS.supports('" + std::string(no) + "')") == "false");
