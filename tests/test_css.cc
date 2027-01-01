@@ -1697,16 +1697,16 @@ void test_counter_scopes_and_quotes() {
     k.load_html("<!doctype html><style>p{counter-increment:n}b::before{content:'a' counter(n)}</style><p>x<p>y <b id=e>z</b>", Url::parse("https://builtin.test/"));
     k.update();
     const LayoutBox* const was = k.layout_root();
-    for (const char* change : {"e.style.setProperty('--other', 1)", "e.title = 'x'"}) {
+    for (const char* change : {"e.style.setProperty('--other', 1)", "e.style.setProperty('--other', 2)"}) {
         k.js_engine().eval(change);
         k.update();
         CHECK(k.layout_root() == was);
     }
     CHECK(k.js_engine().eval("getComputedStyle(e, '::before').content", &out, &err));
-    CHECK(out.find("counter(n)") != std::string::npos || out.find("2") != std::string::npos);
+    CHECK(out == "\"a2\"");
     k.js_engine().eval("document.querySelector('p').style.counterSet = 'n 6'");
     CHECK(k.js_engine().eval("getComputedStyle(e, '::before').content", &out, &err));
-    CHECK(out.find("\"7\"") != std::string::npos);
+    CHECK(out == "\"a7\"");
     CHECK(b.js_engine().eval("(s=>{s.quotes='\"a\" \"b\"';s.counterSet='n 3';const c=getComputedStyle(document.body);return c.quotes+c.counterSet})(document.body.style)", &out, &err));
     CHECK(out == "\"a\" \"b\"n 3");
 }
