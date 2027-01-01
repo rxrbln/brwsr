@@ -5483,6 +5483,43 @@ f 1280,20)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// The indent counts in the width by content, as in the reference engine
+void test_indent_by_content() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px Arial}div,button,p{float:left;clear:left;margin:0;padding:0;border:0}p{float:none}</style><div style="text-indent:-9999px">two words</div><div style="text-indent:-20px;width:min-content">two words</div><div style="text-indent:20px;width:min-content;overflow-wrap:anywhere">two words</div><div style="text-indent:20px"><b style="float:left">xy</b></div><div style="text-indent:20px"><b style="float:left">xy</b>Find</div><div style="text-indent:20px"><br>Find</div><div style="text-indent:20px;white-space:pre">a&#10;Find</div><div style="text-indent:36px">Find</div><button style="text-indent:36px">Find</button><div style="text-indent:36px"><p>Find</p></div><div style="text-indent:36px">Find<p>Findings are</p></div><div style="text-indent:36px"><p>Find</p>Findings are</div><div style="text-indent:-9px">Find</div><div style="text-indent:36px">Find<br>Find it all</div><div style="text-indent:36px;width:min-content">Find all</div><div style="text-indent:36px"><b style="display:inline-block">Find</b></div><div style="text-indent:36px"><img width=5 height=5></div><div style="text-indent:10%">Find</div><div style="text-indent:36px"><p style="text-indent:0">Find</p></div><div style="text-indent:-99px">Find</div><div style="text-indent:36px"></div><div style="text-indent:36px;width:min-content">Find<br>wonderful</div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div,button,b')].map(e=>{const r=e.getBoundingClientRect();return e.outerHTML.slice(0,70)+' '+r.x.toFixed(0)+' '+r.width.toFixed(0)}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(<div style="text-indent:-9999px">two words</div> 0 0
+<div style="text-indent:-20px;width:min-content">two words</div> 0 43
+<div style="text-indent:20px;width:min-content;overflow-wrap:anywhere" 0 24
+<div style="text-indent:20px"><b style="float:left">xy</b></div> 0 38
+<b style="float:left">xy</b> 0 38
+<div style="text-indent:20px"><b style="float:left">xy</b>Find</div> 0 89
+<b style="float:left">xy</b> 0 38
+<div style="text-indent:20px"><br>Find</div> 0 31
+<div style="text-indent:20px;white-space:pre">a
+Find</div> 0 31
+<div style="text-indent:36px">Find</div> 0 67
+<button style="text-indent:36px">Find</button> 0 62
+<div style="text-indent:36px"><p>Find</p></div> 0 67
+<div style="text-indent:36px">Find<p>Findings are</p></div> 0 124
+<div style="text-indent:36px"><p>Find</p>Findings are</div> 0 88
+<div style="text-indent:-9px">Find</div> 0 22
+<div style="text-indent:36px">Find<br>Find it all</div> 0 67
+<div style="text-indent:36px;width:min-content">Find all</div> 0 67
+<div style="text-indent:36px"><b style="display:inline-block">Find</b> 0 106
+<b style="display:inline-block">Find</b> 36 70
+<div style="text-indent:36px"><img width="5" height="5"></div> 0 41
+<div style="text-indent:10%">Find</div> 0 31
+<div style="text-indent:36px"><p style="text-indent:0">Find</p></div> 0 31
+<div style="text-indent:-99px">Find</div> 0 0
+<div style="text-indent:36px"></div> 0 0
+<div style="text-indent:36px;width:min-content">Find<br>wonderful</div 0 69)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Spaces at the ends of nowrap text are not at the ends of a line
 void test_nowrap_ends() {
     Browser b(1280, 744, true);
@@ -5797,6 +5834,7 @@ void run_css_tests() {
     test_widths_by_content();
     test_empty_button_baseline();
     test_nowrap_ends();
+    test_indent_by_content();
     test_pseudo_inheritance();
     test_slotted_text();
     test_length_functions();

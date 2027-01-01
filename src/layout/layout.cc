@@ -1887,6 +1887,17 @@ struct LayoutCtx {
         return w;
     }
 
+    // CSS Text 3 8.1: the indent counts in the width by content, its percentages are 0 there
+    float content_indent(const Node* node) {
+        const ComputedStyle& st = node->is_text() ? text_style(node) : style_of(node);
+        return len(st.text_indent, 0.0f, st.font_size);
+    }
+
+    static bool is_input_button(const Node* node) {
+        const std::string_view type = node->attr("type");
+        return node->tag == "input" && (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset"));
+    }
+
     static std::string button_label(const Node* node) {
         std::string label = node->get_control_value();
         if (label.empty() && !node->has_attr("value")) {
@@ -2811,12 +2822,13 @@ struct LayoutCtx {
         }
         float best = 0.0f;
         float cur_word_w = 0.0f;
+        float indent = content_indent(node); // of the first line, until something is in it
         auto flush_word = [&]() {
+            if (cur_word_w > 0.0f) cur_word_w += std::exchange(indent, 0.0f);
             best = std::max(best, cur_word_w);
             cur_word_w = 0.0f;
         };
         auto add_text = [&](const std::string& text, const ComputedStyle& pst) {
-            if (len(pst.text_indent, inner_max, pst.font_size) <= -500.0f) return;
             std::string t = apply_text_transform(collapse_whitespace(text), pst.text_transform);
             if (t.empty()) return;
             if (pst.white_space == WhiteSpace::NoWrap || pst.white_space == WhiteSpace::Pre) {
@@ -2837,7 +2849,7 @@ struct LayoutCtx {
                 pos = end;
                 if (w == " " || w == "\n" || (w == "\t" && after)) flush_word();
                 else if (w == "\t") cur_word_w += tab_width(pst, cur_word_w);
-                else if (any) best = std::max(best, widest_character(w, pst));
+                else if (any) best = std::max({best, widest_character(w, pst), measure_text_spaced(w.substr(0, next_grapheme(w, 0)), pst) + std::exchange(indent, 0.0f)});
                 else cur_word_w += measure_text_spaced(w, pst);
                 if (after && w.ends_with("\xC2\xAD")) cur_word_w += measure_text_spaced("-", pst);
                 if (after) flush_word();
@@ -2845,7 +2857,13 @@ struct LayoutCtx {
         };
         auto add_box = [&](const Node* n, int d) {
             flush_word();
-            best = std::max(best, compute_min_content_width(n, inner_max, d + 1) + margins_w(style_of(n)));
+            const ComputedStyle& nst = style_of(n);
+            float w = compute_min_content_width(n, inner_max, d + 1) + margins_w(nst);
+            if (nst.float_mode == FloatMode::None) {
+                const float in = std::exchange(indent, 0.0f);
+                if (!is_block_level(nst.display)) w += in;
+            }
+            best = std::max(best, w);
         };
         auto add_generated = [&](const Node* owner, const std::shared_ptr<ComputedStyle>& pst, int d) {
             if (is_inline_content(pst) && pst->display == Display::Inline && !pst->content_parts) {
@@ -2862,7 +2880,7 @@ struct LayoutCtx {
             if (!n->is_element()) return;
             const auto& nst = style_of(n);
             if (nst.display == Display::None || is_out_of_flow(nst)) return;
-            if (n->tag == "br") { flush_word(); return; }
+            if (n->tag == "br") { flush_word(); indent = 0.0f; return; }
             if (n != node && (is_block_level(nst.display) || nst.float_mode != FloatMode::None || nst.display == Display::InlineBlock || nst.display == Display::TableCell ||
                               nst.display == Display::InlineFlex || nst.display == Display::InlineGrid ||
                               n->tag == "img" || n->tag == "svg" || n->tag == "video" || n->tag == "input" ||
@@ -2961,8 +2979,8 @@ struct LayoutCtx {
             std::string_view type = node->attr("type");
             if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox")))
                 return clamp_intrinsic_w(st, st.appearance_none ? pad : kCheckSize, pad, max_w, unconstrained, depth > 0);
-            if (node->tag == "input" && (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset"))) {
-                return clamp_intrinsic_w(st, measure_text_spaced(button_label(node), st) + pad, pad, max_w, unconstrained, depth > 0);
+            if (is_input_button(node)) {
+                return clamp_intrinsic_w(st, measure_text_spaced(apply_text_transform(button_label(node), st.text_transform), st) + len(st.text_indent, 0.0f, st.font_size) + pad, pad, max_w, unconstrained, depth > 0);
             }
             if (node->tag == "select") {
                 float w = 0.0f;
@@ -3046,7 +3064,10 @@ struct LayoutCtx {
         float cur_line_w = 0.0f;
         float end_space_w = -1.0f; // of a collapsible space at the end of the line so far
         bool line_begins = true;    // nothing is in the line that keeps a space, not even without a width
-        auto flush_line = [&]() {
+        float indent = content_indent(node); // of the first line
+        auto flush_line = [&](bool ends = true) {
+            if (!line_begins) cur_line_w += indent;
+            if (ends || !line_begins) indent = 0.0f;
             max_line_w = std::max(max_line_w, cur_line_w - std::max(0.0f, end_space_w));
             cur_line_w = 0.0f;
             end_space_w = -1.0f;
@@ -3083,7 +3104,7 @@ struct LayoutCtx {
                         size_t nl = t.find('\n', pos);
                         std::string_view seg(t.data() + pos, (nl == std::string::npos ? t.size() : nl) - pos);
                         if (!seg.empty()) {
-                            cur_line_w += measure_words(seg, pst, cur_line_w);
+                            cur_line_w += measure_words(seg, pst, cur_line_w + indent);
                             end_space_w = -1.0f;
                             line_begins = false;
                         }
@@ -3127,7 +3148,7 @@ struct LayoutCtx {
 
             if (nst.float_mode != FloatMode::None) {
                 // CSS 2.1 §10.3.5 / CSS Sizing L3 §5.2: adjacent floats without clear sit side-by-side in max-content width
-                if (nst.clear_mode != ClearMode::None) flush_line();
+                if (nst.clear_mode != ClearMode::None) flush_line(false);
                 float avail_c = std::max(0.0f, inner_max - nmar);
                 float cw = 0.0f;
                 if (!nst.width.is_auto() && nst.width.unit != Length::Unit::Percent &&
