@@ -1,0 +1,64 @@
+// Form controls that the system draws. The colors are those of Chromium at the same points.
+// Copyright (C) 2027 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "browser/browser.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+void record_test_result(bool ok, const char* file, int line, const char* expr);
+void run_form_control_tests();
+
+using namespace brwsr;
+
+namespace {
+
+#define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
+
+void test_native_controls() {
+    Browser b(300, 240, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0; font: 16px Arial; } body > * { position: absolute; margin: 0 } .s { width: 30px; height: 30px } .p { padding: 5px; border: 5px solid #f00; background: #0f0 }</style>
+        <input type=checkbox class=s style='left: 0; top: 0'><input type=checkbox class=s checked style='left: 40px; top: 0'><input type=checkbox class=s disabled style='left: 80px; top: 0'>
+        <input type=checkbox class=s disabled checked style='left: 120px; top: 0'><input type=checkbox class=s id=half style='left: 160px; top: 0'><input type=checkbox class='s p' checked style='left: 200px; top: 0; accent-color: #f80'>
+        <input type=radio class=s style='left: 0; top: 40px'><input type=radio class=s checked style='left: 40px; top: 40px'><input type=radio class=s checked disabled style='left: 80px; top: 40px'>
+        <input type=radio class='s p' checked style='left: 120px; top: 40px; width: 50px; accent-color: #0a0'><input type=radio class=p checked id=small style='left: 200px; top: 40px'><div style='left: 240px; top: 40px; accent-color: red'><input type=checkbox class=s checked style='margin: 0'></div>
+        <input type=range style='left: 0; top: 80px'><input type=range disabled value=20 style='left: 140px; top: 80px'><input type=range dir=rtl value=20 style='left: 0; top: 100px'><input type=range value=20 style='left: 140px; top: 100px; appearance: none; background: #ff0'>
+        <progress value=.5 style='left: 0; top: 120px'></progress><progress value=.5 style='left: 0; top: 140px; background: #ff0'></progress><progress value=.25 dir=rtl style='left: 0; top: 160px; height: 30px; accent-color: #f00'></progress>
+        <meter value=.4 style='left: 180px; top: 120px'></meter><meter value=.9 low=.3 high=.8 optimum=.2 style='left: 180px; top: 140px'></meter><meter value=.5 low=.3 high=.8 optimum=.2 style='left: 180px; top: 160px'></meter>
+        <select style='left: 0; top: 200px'><option>WWW</select><select style='left: 80px; top: 200px; border: 0; padding: 0; color: #f00'><option>iiii</select>
+        <script>half.indeterminate = true</script>)", Url::parse("https://controls.test/"));
+    b.update();
+    b.render_software();
+    struct Point { int x, y, want; };
+    static constexpr Point kPoints[] = {
+        {0, 15, 0x767676}, {3, 3, 0xffffff}, {41, 3, 0x0075ff}, {52, 21, 0xffffff}, {60, 10, 0xffffff}, {80, 15, 0xd1d1d1}, {95, 15, 0xf8f8f8},
+        {121, 3, 0xd1d1d1}, {132, 21, 0xededed}, {175, 15, 0xffffff}, {190, 3, 0xffffff}, {201, 3, 0xff8800}, {212, 21, 0x3b3b3b}, {225, 20, 0xff8800},
+        {15, 55, 0xffffff}, {47, 55, 0x0075ff}, {55, 55, 0x0075ff}, {95, 55, 0xd1d1d1}, {87, 55, 0xd1d1d1}, {120, 55, 0xffffff}, {145, 55, 0x00aa00},
+        {206, 46, 0x0075ff}, {201, 46, 0xffffff}, {260, 42, 0xff0000}, {20, 88, 0x0075ff}, {20, 84, 0x3b75ba}, {64, 82, 0x0075ff}, {64, 94, 0x0075ff},
+        {75, 88, 0xefefef}, {75, 84, 0xb2b2b2}, {145, 88, 0xcbcbcb}, {220, 88, 0xfafafa}, {20, 108, 0xefefef}, {122, 108, 0x0075ff}, {150, 108, 0xffff00},
+        {168, 108, 0x0075ff}, {168, 102, 0x0075ff}, {260, 102, 0xffff00}, {40, 128, 0x0075ff}, {40, 124, 0x3b75ba}, {100, 128, 0xefefef}, {40, 148, 0x008000},
+        {100, 148, 0x808080}, {20, 175, 0xefefef}, {150, 175, 0xff0000}, {150, 163, 0xffffff}, {190, 128, 0x107c10}, {240, 128, 0xefefef}, {190, 124, 0xcbcbcb},
+        {190, 148, 0xd83b01}, {190, 168, 0xffb900}, {47, 207, 0x000000}, {59, 209, 0x767676}, {85, 201, 0xefefef}, {50, 210, 0x000000}, {51, 210, 0x000000},
+        {50, 206, 0xffffff}, {103, 209, 0xff0000}, {104, 209, 0xff0000}, {103, 205, 0xefefef},
+    };
+    for (const Point& p : kPoints) {
+        const uint8_t* c = b.software_renderer().pixels() + (static_cast<size_t>(p.y) * 300u + static_cast<size_t>(p.x)) * 4u;
+        bool same = true;
+        for (int i = 0; i < 3; ++i) same = same && std::abs(c[i] - ((p.want >> (16 - 8 * i)) & 255)) <= 2;
+        if (!same) std::fprintf(stderr, "  at %d,%d got: %02x%02x%02x, want: %06x\n", p.x, p.y, c[0], c[1], c[2], static_cast<unsigned>(p.want));
+        CHECK(same);
+    }
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('input, select')].map(e => e.offsetWidth + 'x' + e.offsetHeight).join(' ')", &out, &err) &&
+          out == "30x30 30x30 30x30 30x30 30x30 30x30 30x30 30x30 30x30 50x30 13x13 30x30 129x16 129x16 129x16 129x16 60x19 32x17");
+    CHECK(b.js_engine().eval("const s = getComputedStyle(small); [s.padding, s.borderTopWidth, s.accentColor, getComputedStyle(document.querySelector('div input')).accentColor].join()", &out, &err) &&
+          out == "0px,0px,auto,rgb(255, 0, 0)");
+}
+
+} // namespace
+
+void run_form_control_tests() {
+    test_native_controls();
+}

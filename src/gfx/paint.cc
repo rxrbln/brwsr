@@ -8,6 +8,7 @@
 #include "core/str.h"
 #include "core/url.h"
 #include "gfx/display_index.h"
+#include "gfx/form_controls.h"
 #include "gfx/moving_layers.h"
 #include "gfx/gl_tex_retire.h"
 #include "gfx/svg.h"
@@ -885,11 +886,12 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
 
         // 2. Background color and images
-        if (control) {
+        const bool framed = !replaces_frame(box);
+        if (framed && control) {
             // The own colors of a menu and of a disabled button are for the frames of pages
             const bool field = box.node->tag == "select" && st.background.a == 255, disabled = is_push_button(*box.node) && st.background.a < 255;
             DisplayList::fill_rect_into(out, bb, field ? Color::white() : disabled ? Color::rgb(238, 238, 238) : st.background, radii, op);
-        } else if (&box != canvas_background && (!st.background.transparent() || st.bg)) {
+        } else if (framed && &box != canvas_background && (!st.background.transparent() || st.bg)) {
             const FillArea area(box);
             auto fill = [&] {
                 // The color goes as far as the image below all others
@@ -923,7 +925,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
 
         // 3. Borders
-        if (paint_border_image(box, bb, op, out)) {
+        if (!framed || paint_border_image(box, bb, op, out)) {
         } else if (st.border_top > 0 || st.border_right > 0 || st.border_bottom > 0 || st.border_left > 0) {
             std::vector<DrawCmd> borders;
             add_borders(st, bb, radii, op, lines, borders);
@@ -1003,67 +1005,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         if (clip) DisplayList::pop_clip_into(out);
     }
 
-    // 5b. Native form control indicators (checked checkbox/radio, range slider, select chevron)
-    if (st.visible && box.node && box.node->is_element()) {
-        if (box.node->tag == "input" && ascii_ieq(box.node->attr("type"), "range") && bb.w >= 4.0f && bb.h >= 4.0f) {
-            float rmin = 0.0f, rmax = 100.0f;
-            if (box.node->has_attr("min")) parse_float(box.node->attr("min"), rmin);
-            if (box.node->has_attr("max")) parse_float(box.node->attr("max"), rmax);
-            if (rmax <= rmin) rmax = rmin + 100.0f;
-            float rval = (rmin + rmax) * 0.5f;
-            std::string cv = box.node->get_control_value();
-            if (!cv.empty()) parse_float(cv, rval);
-            float frac = std::clamp((rval - rmin) / (rmax - rmin), 0.0f, 1.0f);
-            const Color track_col = Color::rgba(148, 163, 184, 160);
-            const Color fill_col  = Color::rgb(56, 189, 248);
-            const Color thumb_col = Color::white();
-            if (bb.w >= bb.h) {
-                float th = std::clamp(bb.h * 0.25f, 3.0f, 6.0f);
-                float ty = bb.y + (bb.h - th) * 0.5f;
-                DisplayList::fill_rect_into(out, {bb.x, ty, bb.w, th}, track_col, th * 0.5f, op);
-                if (frac > 0.0f) DisplayList::fill_rect_into(out, {bb.x, ty, bb.w * frac, th}, fill_col, th * 0.5f, op);
-                float knob = std::clamp(std::min(bb.h, 14.0f), 8.0f, 16.0f);
-                float kx = bb.x + frac * std::max(0.0f, bb.w - knob);
-                DisplayList::fill_rect_into(out, {kx, bb.y + (bb.h - knob) * 0.5f, knob, knob}, thumb_col, knob * 0.5f, op);
-            } else {
-                float tw = std::clamp(bb.w * 0.45f, 3.0f, 6.0f);
-                float tx = bb.x + (bb.w - tw) * 0.5f;
-                DisplayList::fill_rect_into(out, {tx, bb.y, tw, bb.h}, track_col, tw * 0.5f, op);
-                float knob = std::clamp(std::min(bb.w + 4.0f, 14.0f), 8.0f, 16.0f);
-                float ky = bb.y + (1.0f - frac) * std::max(0.0f, bb.h - knob);
-                DisplayList::fill_rect_into(out, {bb.x + (bb.w - knob) * 0.5f, ky, knob, knob}, thumb_col, knob * 0.5f, op);
-            }
-        } else if (box.node->tag == "input" && box.node->is_checked()) {
-            std::string_view type = box.node->attr("type");
-            if (ascii_ieq(type, "radio")) {
-                float dot = std::max(4.0f, std::min(bb.w, bb.h) * 0.42f);
-                DisplayList::fill_rect_into(out, {bb.x + (bb.w - dot) * 0.5f, bb.y + (bb.h - dot) * 0.5f, dot, dot},
-                                            Color::white(), dot * 0.5f, op);
-            } else if (ascii_ieq(type, "checkbox")) {
-                float cx = bb.x + bb.w * 0.25f;
-                float cy = bb.y + bb.h * 0.25f;
-                DisplayList::fill_rect_into(out, {cx, cy + bb.h * 0.22f, bb.w * 0.22f, bb.h * 0.24f}, Color::white(), 1.0f, op);
-                DisplayList::fill_rect_into(out, {cx + bb.w * 0.18f, cy + bb.h * 0.04f, bb.w * 0.36f, bb.h * 0.42f}, Color::white(), 1.0f, op);
-            }
-        } else if ((box.node->tag == "progress" || box.node->tag == "meter") && bb.w > 0.0f && bb.h > 0.0f) {
-            const bool meter = box.node->tag == "meter";
-            float lo = 0.0f, hi = 1.0f, val = 0.0f;
-            if (meter) parse_float(box.node->attr("min"), lo);
-            if (!parse_float(box.node->attr("max"), hi) || hi <= lo) hi = lo + 1.0f;
-            const float r = st.appearance_none ? 0.0f : bb.h * 0.5f;
-            DisplayList::fill_rect_into(out, bb, st.appearance_none ? Color::rgb(128, 128, 128) : Color::rgb(239, 239, 239), r, op);
-            if (parse_float(box.node->attr("value"), val) && val > lo) {
-                const Color fill = meter ? Color::rgb(16, 124, 16) : st.appearance_none ? Color::rgb(0, 128, 0) : Color::rgb(0, 117, 255);
-                DisplayList::fill_rect_into(out, {bb.x, bb.y, bb.w * std::min(1.0f, (val - lo) / (hi - lo)), bb.h}, fill, r, op);
-            }
-        } else if (box.node->tag == "select" && bb.w > 20.0f && !st.appearance_none && box.node->list_rows() == 0) {
-            float sx = bb.x + bb.w - 14.0f;
-            float sy = bb.y + bb.h * 0.5f - 2.0f;
-            DisplayList::fill_rect_into(out, {sx, sy, 8.0f, 1.5f}, st.color, 0.5f, op);
-            DisplayList::fill_rect_into(out, {sx + 1.5f, sy + 2.0f, 5.0f, 1.5f}, st.color, 0.5f, op);
-            DisplayList::fill_rect_into(out, {sx + 3.0f, sy + 4.0f, 2.0f, 1.5f}, st.color, 0.5f, op);
-        }
-    }
+    // 5b. What the system draws of a control
+    if (st.visible) paint_form_control(box, out, op);
 
     if (st.visible && box.marks)
         for (const Rect& r : box.marks->selected) DisplayList::fill_rect_into(out, r, Color::rgba(59, 130, 246, 95), 0.0f, op);
@@ -1078,7 +1021,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     }
 
     // 7. Focused text input / textarea caret
-    if (st.visible && box.marks && box.marks->caret.w > 0.0f) DisplayList::fill_rect_into(out, box.marks->caret, st.color, 0.0f, op);
+    if (st.visible && box.marks && box.marks->caret.w > 0.0f) DisplayList::fill_rect_into(out, box.marks->caret, color_or(st, "caret-color", st.color), 0.0f, op);
 
     // 8. Built-in <video controls> / <audio controls> overlay bar
     if (st.visible && box.node && box.node->is_element() &&

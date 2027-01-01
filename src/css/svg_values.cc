@@ -35,12 +35,14 @@ constexpr Property kProperties[] = {
     {"-webkit-box-ordinal-group", Kind::Number, false, "1"},
     {"-webkit-box-orient", Kind::Keyword, false, "horizontal", "block-axis inline-axis vertical "},
     {"-webkit-box-pack", Kind::Keyword, false, "start", "center end justify "},
+    {"accent-color", Kind::Color, true, "auto"},
     {"alignment-baseline", Kind::Keyword, false, "auto", "baseline before-edge text-before-edge middle central after-edge text-after-edge ideographic alphabetic hanging mathematical "},
     {"appearance", Kind::Keyword, false, "none", "auto base-select button checkbox listbox menulist menulist-button meter progress-bar push-button radio searchfield "
                                                 "slider-horizontal square-button textarea textfield "},
     {"aspect-ratio", Kind::Ratio, false, "auto"},
     {"baseline-shift", Kind::Length, false, "0px", "sub super "},
     {"break-inside", Kind::Keyword, false, "auto", "avoid avoid-column avoid-page "},
+    {"caret-color", Kind::Color, true, "auto"},
     {"clip", Kind::Rect, false, "auto"},
     {"clip-rule", Kind::Keyword, true, "nonzero", "evenodd "},
     {"color-interpolation", Kind::Keyword, true, "srgb", "auto linearrgb "},
@@ -391,7 +393,12 @@ bool parse_svg_value(std::string_view name, std::string_view val, const SvgLengt
         out = ascii_lower(val);
         return has_word(p->words, out);
     case Kind::Paint: return parse_paint(val, out);
-    case Kind::Color: return parse_color_value(val, out);
+    case Kind::Color:
+        if (p->initial == "auto" && ascii_ieq(val, "auto")) {
+            out = "auto";
+            return true;
+        }
+        return parse_color_value(val, out);
     case Kind::Alpha:
         if (!whole_number(val, true, v)) return false;
         out = number_text(std::clamp(v, 0.0f, 1.0f));

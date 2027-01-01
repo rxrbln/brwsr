@@ -3212,6 +3212,7 @@ struct LayoutCtx {
             if (node->tag == "select") {
                 float w = 0.0f;
                 for (const std::string& label : node->option_labels()) w = std::max(w, measure_text_spaced(label, st));
+                w = std::ceil(w);
                 return clamp_intrinsic_w(node, st, w + select_room(node, st) + pad, pad, max_w, unconstrained, depth > 0);
             }
             float cols = 20.0f;
@@ -6499,18 +6500,8 @@ struct LayoutCtx {
             std::string_view type = node->attr("type");
             if (node->tag == "input" && (ascii_ieq(type, "radio") || ascii_ieq(type, "checkbox"))) {
                 if (st.appearance_none) return;
-                box->pad_t = box->pad_r = box->pad_b = box->pad_l = 0.0f;
-                box->border_box.w = st.width.is_auto() && !has_forced_w ? kCheckSize : border_w;
-                box->content_box.w = std::max(0.0f, box->border_box.w - 2.0f);
-                box->content_box.h = std::max(0.0f, kCheckSize - vert_pb);
-                for (const BorderSide& side : kBorderSides) {
-                    box->style.*side.width = 1.0f;
-                    box->style.*side.style = BorderStyle::Solid;
-                    box->style.*side.color = Color::rgb(100, 116, 139);
-                }
-                box->style.native_frame = false; // drawn by these values
-                box->style.corners.set(CornerStyle::circle(ascii_ieq(type, "radio") ? 7.0f : 3.0f));
-                box->style.background = node->is_checked() ? Color::rgb(37, 99, 235) : Color::white();
+                box->border_box.w = box->content_box.w = st.width.is_auto() && !has_forced_w ? kCheckSize : border_w;
+                box->content_box.h = kCheckSize;
             } else if (node->tag == "input" && ascii_ieq(type, "range")) {
                 // HTML5 §4.10.5.1.13 Range state: track + thumb painted in paint.cc; no text runs
                 box->content_box.h = 16.0f;

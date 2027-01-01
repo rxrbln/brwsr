@@ -518,7 +518,8 @@ void set_border_sides(PropId pid, std::string_view val, Parse parse, Set set) {
 
 // Elements that are drawn in the way of the system as long as the page leaves their frame alone
 bool has_native_frame(const Node& n) {
-    return n.tag == "button" || n.tag == "input" || n.tag == "select" || n.tag == "textarea" || n.tag == "hr" || n.tag == "iframe";
+    return n.tag == "button" || n.tag == "input" || n.tag == "select" || n.tag == "textarea" || n.tag == "hr" || n.tag == "iframe" ||
+           n.tag == "progress" || n.tag == "meter";
 }
 
 bool is_frame_prop(PropId pid, bool background) {
@@ -6013,6 +6014,11 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         if (has_native_frame(*node)) {
             const bool lines = node->tag == "hr" || node->tag == "iframe";
             st.native_frame = !st.appearance_none && std::none_of(matched.begin(), matched.end(), [&](const MatchedDecl& m) { return m.origin != 0 && is_frame_prop(m.decl->prop_id, !lines); });
+        }
+        // No frame of the page around these
+        if (node->tag == "input" && !st.appearance_none && (ascii_ieq(node->attr("type"), "checkbox") || ascii_ieq(node->attr("type"), "radio"))) {
+            st.padding = {};
+            st.border_top_style = st.border_right_style = st.border_bottom_style = st.border_left_style = BorderStyle::None;
         }
         // CSS Position 4 4.1
         if (node->top_layer && st.position != Position::Fixed) st.position = Position::Absolute;
