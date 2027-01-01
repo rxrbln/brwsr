@@ -1147,9 +1147,10 @@ void test_kerning() {
     list.names = {"k"};
     CHECK(near(e.measure_text("AB", FontFamily::Sans, 100.0f, 400, false, &list), 90.0f));
     CHECK(near(e.measure_text("AB\xD0\xAF", FontFamily::Sans, 100.0f, 400, false, &list), 146.0f));
-    list.kerning = false;
-    CHECK(near(e.measure_text("AB", FontFamily::Sans, 100.0f, 400, false, &list), 100.0f));
-    CHECK(near(e.measure_text("AB\xD0\xAF", FontFamily::Sans, 100.0f, 400, false, &list), 150.0f));
+    FontFamilyList plain = list; // a list in use stays as it is
+    plain.kerning = false;
+    CHECK(near(e.measure_text("AB", FontFamily::Sans, 100.0f, 400, false, &plain), 100.0f));
+    CHECK(near(e.measure_text("AB\xD0\xAF", FontFamily::Sans, 100.0f, 400, false, &plain), 150.0f));
 }
 
 // A frame that a script had laid out before its font arrived gets a new layout
