@@ -2558,6 +2558,345 @@ void test_parts_of_tables() {
 110 CAPTION  10 1101 70.9 46)_");
 }
 
+// CSS Tables 3 9.3; the answers of this and the next ones are Chromium's
+void test_row_heights() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}table,.t{border-spacing:0;margin-bottom:5px;display:table}td{padding:0;width:50px}.r{display:table-row}.c{display:table-cell}p{margin:10px 0}i{display:block}</style>
+<table style="height:200px"><tr><td>a<tr style="height:100%"><td>b</table><table style="height:200px"><tr style="height:30%"><td>a<tr style="height:50%"><td>b<tr><td>c</table><table style="height:200px"><tr style="height:30%"><td>a<tr style="height:20%"><td>b</table><table style="height:200px"><tr style="height:60%"><td>a<tr style="height:70%"><td>b<tr><td>c</table><table style="height:200px"><tr><td style="height:100%">a<tr><td>b</table><table style="height:200px"><tr><td height=25%>a<tr style="height:30px"><td>b<tr><td>c</table><table><tr style="height:100%"><td>a<tr><td>b</table><table style="height:200px"><tr style="height:50%"><td>a<br>b<tr style="height:30px"><td>b</table>
+<table style="height:200px"><tbody style="height:50%"><tr><td>a<tr><td>b</tbody><tbody><tr><td>c</table><table style="height:200px"><tbody><tr style="height:50%"><td>a</tbody><tbody><tr><td>c<tr><td>d</table>
+<div style="height:200px"><div class=t style="height:100%"><i>x</i><div class=r style="height:100%"><i style="height:inherit">a</i></div></div></div>
+<div class=t style="height:100px"><div class=r><i style="height:100%">a</i></div></div><div class=t style="height:100px"><div class=c><i style="height:100%">a</i></div></div><div class=t style="height:100px"><div class=c><i style="height:50%">a</i><i style="height:25%">b</i></div></div>
+<div class=t style="height:150px"><p>a</p><p>b</p><i style="float:left;width:20px;height:30px"></i><i style="float:right;width:20px;height:40px"></i><p>c</p><div class=r style="height:inherit"><p>d</p></div></div>
+<div class=t style="height:100px"><div class=r><i style="height:100%">a</i><div class=c>b</div></div><div class=r><div class=c style="height:100%">b</div></div></div>
+<div class=t style="height:100px"><div class=r><div class=c style="height:20%">a</div><div class=c style="height:60%">b</div></div><div class=r><div class=c>b</div></div></div>
+<table style="height:200px;border-spacing:10px"><tr style="height:50%"><td>a<tr><td>b</table><table style="height:200px"><tr style="height:50%"><td>a<td rowspan=2 style="height:150px">x<tr><td>b</table>)_",
+        R"_([...document.querySelectorAll('table,tbody,tr,td,div,i,p')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 TABLE  0 0 50 200
+1 TBODY  0 0 50 200
+2 TR  0 0 50 20
+3 TD  0 0 50 20
+4 TR  0 20 50 180
+5 TD  0 20 50 180
+6 TABLE  0 205 50 200
+7 TBODY  0 205 50 200
+8 TR  0 205 50 60
+9 TD  0 205 50 60
+10 TR  0 265 50 100
+11 TD  0 265 50 100
+12 TR  0 365 50 40
+13 TD  0 365 50 40
+14 TABLE  0 410 50 200
+15 TBODY  0 410 50 200
+16 TR  0 410 50 120
+17 TD  0 410 50 120
+18 TR  0 530 50 80
+19 TD  0 530 50 80
+20 TABLE  0 615 50 200
+21 TBODY  0 615 50 200
+22 TR  0 615 50 107.5
+23 TD  0 615 50 107.5
+24 TR  0 722.5 50 72.5
+25 TD  0 722.5 50 72.5
+26 TR  0 795 50 20
+27 TD  0 795 50 20
+28 TABLE  0 820 50 200
+29 TBODY  0 820 50 200
+30 TR  0 820 50 180
+31 TD  0 820 50 180
+32 TR  0 1000 50 20
+33 TD  0 1000 50 20
+34 TABLE  0 1025 50 200
+35 TBODY  0 1025 50 200
+36 TR  0 1025 50 50
+37 TD  0 1025 50 50
+38 TR  0 1075 50 30
+39 TD  0 1075 50 30
+40 TR  0 1105 50 120
+41 TD  0 1105 50 120
+42 TABLE  0 1230 50 40
+43 TBODY  0 1230 50 40
+44 TR  0 1230 50 20
+45 TD  0 1230 50 20
+46 TR  0 1250 50 20
+47 TD  0 1250 50 20
+48 TABLE  0 1275 50 200
+49 TBODY  0 1275 50 200
+50 TR  0 1275 50 153.8
+51 TD  0 1275 50 153.8
+52 TR  0 1428.8 50 46.2
+53 TD  0 1428.8 50 46.2
+54 TABLE  0 1480 50 200
+55 TBODY  0 1480 50 100
+56 TR  0 1480 50 50
+57 TD  0 1480 50 50
+58 TR  0 1530 50 50
+59 TD  0 1530 50 50
+60 TBODY  0 1580 50 100
+61 TR  0 1580 50 100
+62 TD  0 1580 50 100
+63 TABLE  0 1685 50 200
+64 TBODY  0 1685 50 66.7
+65 TR  0 1685 50 66.7
+66 TD  0 1685 50 66.7
+67 TBODY  0 1751.7 50 133.3
+68 TR  0 1751.7 50 66.7
+69 TD  0 1751.7 50 66.7
+70 TR  0 1818.3 50 66.7
+71 TD  0 1818.3 50 66.7
+72 DIV  0 1890 1280 200
+73 DIV t 0 1890 8.9 200
+74 I  0 1890 8.9 20
+75 DIV r 0 1910 8.9 180
+76 I  0 1910 8.9 180
+77 DIV t 0 2090 8.9 100
+78 DIV r 0 2090 8.9 100
+79 I  0 2090 8.9 100
+80 DIV t 0 2195 8.9 100
+81 DIV c 0 2195 8.9 100
+82 I  0 2195 8.9 100
+83 DIV t 0 2300 8.9 100
+84 DIV c 0 2300 8.9 100
+85 I  0 2300 8.9 50
+86 I  0 2350 8.9 25
+87 DIV t 0 2405 40 280
+88 P  0 2415 40 20
+89 P  0 2445 40 20
+90 I  0 2475 20 30
+91 I  20 2475 20 40
+92 P  0 2475 40 50
+93 DIV r 0 2535 40 150
+94 P  0 2545 40 20
+95 DIV t 0 2690 17.8 100
+96 DIV r 0 2690 17.8 20
+97 I  0 2690 8.9 20
+98 DIV c 8.9 2690 8.9 20
+99 DIV r 0 2710 17.8 80
+100 DIV c 0 2710 8.9 80
+101 DIV t 0 2795 17.8 100
+102 DIV r 0 2795 17.8 60
+103 DIV c 0 2795 8.9 60
+104 DIV c 8.9 2795 8.9 60
+105 DIV r 0 2855 17.8 40
+106 DIV c 0 2855 8.9 40
+107 TABLE  0 2900 70 200
+108 TBODY  10 2910 50 180
+109 TR  10 2910 50 90
+110 TD  10 2910 50 90
+111 TR  10 3010 50 80
+112 TD  10 3010 50 80
+113 TABLE  0 3105 100 200
+114 TBODY  0 3105 100 200
+115 TR  0 3105 100 100
+116 TD  0 3105 50 100
+117 TD  50 3105 50 200
+118 TR  0 3205 100 100
+119 TD  0 3205 50 100)_");
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}table,.t{border-spacing:0;margin-bottom:5px;display:table}td,th{padding:0;width:50px}div.t i{display:block}.r{display:table-row}.c{display:table-cell}</style>
+<table style="height:200px"><tbody><tr style="height:30px"><td>a</tbody><tbody><tr><td>c</table>
+<table style="height:200px"><thead><tr><td>a</thead><tbody><tr><td>b</tbody><tfoot><tr><td>c</tfoot></table>
+<table style="height:200px"><thead><tr><td>a</thead><tfoot><tr><td>c</tfoot></table>
+<table style="height:200px"><thead><tr style="height:30%"><td>a</thead><tbody><tr><td>b<tr style="height:10%"><td>b2</tbody></table>
+<table style="height:200px"><thead style="height:30%"><tr><td>a</thead><tbody><tr><td>b<tr><td>b2</tbody></table>
+<table style="height:200px"><tbody style="height:60px"><tr><td>a<tr><td>a2</tbody><tbody><tr><td>c</tbody><tbody style="height:20%"><tr><td>d</table>
+<table style="height:200px"><tbody style="height:60px"><tr><td>a<tr><td>a2</tbody><tbody style="height:20%"><tr><td>d</table>
+<table style="height:200px"><tbody style="height:60px"><tr><td>a</tbody><tbody style="height:30px"><tr><td>d</table>
+<table style="height:200px"><tbody style="height:100px"><tr style="height:20%"><td>a<tr style="height:30%"><td>b<tr><td>c</tbody></table>
+<table><tbody style="height:100px"><tr style="height:20%"><td>a<tr style="height:30%"><td>b<tr><td>c</tbody></table>
+<table style="height:200px"><tr style="height:30px"><td>a<tr style="height:20%"><td>b</table>
+<table style="height:200px"><tr style="height:30px"><td>a<tr style="height:60px"><td>b</table>
+<table style="height:200px"><tr><td rowspan=2 style="height:120px">a<td>b<tr style="height:60%"><td>c<tr><td>d<td>e</table>
+<table style="height:200px"><tr><td rowspan=2 style="height:70%">a<td>b<tr><td>c<tr><td>d<td>e</table>
+<table style="height:200px"><tr><td><tr><td>b<tr style="height:20px"><td></table>
+<table style="height:200px"><tr><td><tr style="height:30px"><td>b</table>
+<table style="height:200px"><tr><td><tr><td></table>
+<table style="height:200px"><tr><td rowspan=2>a<br>b<br>c<tr></table>
+<table style="min-height:200px"><tr style="height:20%"><td>a<tr><td>b</table>
+<table style="height:100px;border-spacing:10px"><thead style="height:20%"><tr><td>a<tbody><tr style="height:40%"><td>b<tr><td>c</table>
+<div class=t style="height:100px"><thead><tr><td>x</div><div class=t style="height:100px"><div class=r style="height:20%"><div class=c>a</div></div><div class=r><div class=c>a</div></div></div>
+<div class=t style="height:100px"><div class=r><i style="height:50%;width:20px;background:red">a</i><i style="height:25%">b</i></div></div>
+<div class=t><i style="float:left;width:20px;height:30px"></i><i style="float:right;width:20px;height:40px"></i><i>c</i></div>
+<div class=t><i style="float:left;width:20px;height:30px"></i>text here<i style="float:right;width:20px;height:40px"></i><i>c</i></div>
+<div class=t><i style="float:left;width:20px;height:30px"></i><i style="clear:left;float:left;width:30px;height:40px"></i><i>cccccccccccccccc</i></div>)_",
+        R"_([...document.querySelectorAll('table,thead,tfoot,tbody,tr,td,div,i,p')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 TABLE  0 0 50 200
+1 TBODY  0 0 50 120
+2 TR  0 0 50 120
+3 TD  0 0 50 120
+4 TBODY  0 120 50 80
+5 TR  0 120 50 80
+6 TD  0 120 50 80
+7 TABLE  0 205 50 200
+8 THEAD  0 205 50 20
+9 TR  0 205 50 20
+10 TD  0 205 50 20
+11 TBODY  0 225 50 160
+12 TR  0 225 50 160
+13 TD  0 225 50 160
+14 TFOOT  0 385 50 20
+15 TR  0 385 50 20
+16 TD  0 385 50 20
+17 TABLE  0 410 50 200
+18 THEAD  0 410 50 100
+19 TR  0 410 50 100
+20 TD  0 410 50 100
+21 TFOOT  0 510 50 100
+22 TR  0 510 50 100
+23 TD  0 510 50 100
+24 TABLE  0 615 50 200
+25 THEAD  0 615 50 20
+26 TR  0 615 50 20
+27 TD  0 615 50 20
+28 TBODY  0 635 50 180
+29 TR  0 635 50 160
+30 TD  0 635 50 160
+31 TR  0 795 50 20
+32 TD  0 795 50 20
+33 TABLE  0 820 50 200
+34 THEAD  0 820 50 60
+35 TR  0 820 50 60
+36 TD  0 820 50 60
+37 TBODY  0 880 50 140
+38 TR  0 880 50 70
+39 TD  0 880 50 70
+40 TR  0 950 50 70
+41 TD  0 950 50 70
+42 TABLE  0 1025 50 200
+43 TBODY  0 1025 50 60
+44 TR  0 1025 50 30
+45 TD  0 1025 50 30
+46 TR  0 1055 50 30
+47 TD  0 1055 50 30
+48 TBODY  0 1085 50 100
+49 TR  0 1085 50 100
+50 TD  0 1085 50 100
+51 TBODY  0 1185 50 40
+52 TR  0 1185 50 40
+53 TD  0 1185 50 40
+54 TABLE  0 1230 50 200
+55 TBODY  0 1230 50 160
+56 TR  0 1230 50 80
+57 TD  0 1230 50 80
+58 TR  0 1310 50 80
+59 TD  0 1310 50 80
+60 TBODY  0 1390 50 40
+61 TR  0 1390 50 40
+62 TD  0 1390 50 40
+63 TABLE  0 1435 50 200
+64 TBODY  0 1435 50 133.3
+65 TR  0 1435 50 133.3
+66 TD  0 1435 50 133.3
+67 TBODY  0 1568.3 50 66.7
+68 TR  0 1568.3 50 66.7
+69 TD  0 1568.3 50 66.7
+70 TABLE  0 1640 50 200
+71 TBODY  0 1640 50 200
+72 TR  0 1640 50 40
+73 TD  0 1640 50 40
+74 TR  0 1680 50 60
+75 TD  0 1680 50 60
+76 TR  0 1740 50 100
+77 TD  0 1740 50 100
+78 TABLE  0 1845 50 100
+79 TBODY  0 1845 50 100
+80 TR  0 1845 50 20
+81 TD  0 1845 50 20
+82 TR  0 1865 50 30
+83 TD  0 1865 50 30
+84 TR  0 1895 50 50
+85 TD  0 1895 50 50
+86 TABLE  0 1950 50 200
+87 TBODY  0 1950 50 200
+88 TR  0 1950 50 85.7
+89 TD  0 1950 50 85.7
+90 TR  0 2035.7 50 114.3
+91 TD  0 2035.7 50 114.3
+92 TABLE  0 2155 50 200
+93 TBODY  0 2155 50 200
+94 TR  0 2155 50 66.7
+95 TD  0 2155 50 66.7
+96 TR  0 2221.7 50 133.3
+97 TD  0 2221.7 50 133.3
+98 TABLE  0 2360 100 200
+99 TBODY  0 2360 100 200
+100 TR  0 2360 100 60
+101 TD  0 2360 50 180
+102 TD  50 2360 50 60
+103 TR  0 2420 100 120
+104 TD  50 2420 50 120
+105 TR  0 2540 100 20
+106 TD  0 2540 50 20
+107 TD  50 2540 50 20
+108 TABLE  0 2565 100 200
+109 TBODY  0 2565 100 200
+110 TR  0 2565 100 66.7
+111 TD  0 2565 50 133.3
+112 TD  50 2565 50 66.7
+113 TR  0 2631.7 100 66.7
+114 TD  50 2631.7 50 66.7
+115 TR  0 2698.3 100 66.7
+116 TD  0 2698.3 50 66.7
+117 TD  50 2698.3 50 66.7
+118 TABLE  0 2770 50 200
+119 TBODY  0 2770 50 200
+120 TR  0 2770 50 0
+121 TD  0 2770 50 0
+122 TR  0 2770 50 180
+123 TD  0 2770 50 180
+124 TR  0 2950 50 20
+125 TD  0 2950 50 20
+126 TABLE  0 2975 50 200
+127 TBODY  0 2975 50 200
+128 TR  0 2975 50 170
+129 TD  0 2975 50 170
+130 TR  0 3145 50 30
+131 TD  0 3145 50 30
+132 TABLE  0 3180 50 200
+133 TBODY  0 3180 50 200
+134 TR  0 3180 50 100
+135 TD  0 3180 50 100
+136 TR  0 3280 50 100
+137 TD  0 3280 50 100
+138 TABLE  0 3385 50 200
+139 TBODY  0 3385 50 200
+140 TR  0 3385 50 0
+141 TD  0 3385 50 200
+142 TR  0 3385 50 200
+143 TABLE  0 3590 50 200
+144 TBODY  0 3590 50 200
+145 TR  0 3590 50 40
+146 TD  0 3590 50 40
+147 TR  0 3630 50 160
+148 TD  0 3630 50 160
+149 TABLE  0 3795 70 100
+150 THEAD  10 3805 50 20
+151 TR  10 3805 50 20
+152 TD  10 3805 50 20
+153 TBODY  10 3835 50 50
+154 TR  10 3835 50 20
+155 TD  10 3835 50 20
+156 TR  10 3865 50 20
+157 TD  10 3865 50 20
+158 DIV t 0 3900 8 100
+159 DIV t 0 4005 8.9 100
+160 DIV r 0 4005 8.9 20
+161 DIV c 0 4005 8.9 20
+162 DIV r 0 4025 8.9 80
+163 DIV c 0 4025 8.9 80
+164 DIV t 0 4110 20 100
+165 DIV r 0 4110 20 100
+166 I  0 4110 20 50
+167 I  0 4160 20 25
+168 DIV t 0 4215 40 50
+169 I  0 4215 20 30
+170 I  20 4215 20 40
+171 I  0 4215 40 50
+172 DIV t 0 4270 102.3 40
+173 I  0 4270 20 30
+174 I  82.3 4270 20 40
+175 I  0 4290 102.3 20
+176 DIV t 0 4315 128 90
+177 I  0 4315 20 30
+178 I  0 4345 30 40
+179 I  0 4315 128 90)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -10576,6 +10915,7 @@ void run_css_tests() {
     test_absolute_in_grid_area();
     test_parts_of_tables();
     test_percent_height_in_items();
+    test_row_heights();
     test_used_sizes();
     test_offsets_in_scrollers();
     test_zoom();
