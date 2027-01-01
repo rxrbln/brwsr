@@ -27606,7 +27606,7 @@ static bool blocking_listeners_of(const std::shared_ptr<State>& state, std::stri
             for (const uint32_t id : set) {
                 const auto w = b.node_wrappers.find(id);
                 if (w == b.node_wrappers.end() || !w->second) b.scroll_handler_nodes.erase(id);
-                else if (!default_passive(&b, id, type) && isTag(get_idl_handler(&b, w->second, pid), TAG_FUNC)) ids.push_back(id);
+                else if (!default_passive(&b, id, type) && is_callable(get_idl_handler(&b, w->second, pid))) ids.push_back(id);
             }
             return true;
         });
