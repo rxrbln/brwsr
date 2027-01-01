@@ -1031,8 +1031,8 @@ struct LayoutCtx {
         }
     }
 
-    void add_stand_in(const Node* owner, const ComputedStyle* pst, bool after, std::vector<const Node*>& out) const {
-        if (pst && pst->has_content && !is_out_of_flow(*pst)) out.push_back(stand_in_for(owner, *pst, after, true));
+    void add_stand_in(const Node* owner, const ComputedStyle* pst, bool after, bool item, std::vector<const Node*>& out) const {
+        if (pst && pst->has_content && !(item && is_out_of_flow(*pst))) out.push_back(stand_in_for(owner, *pst, after, item));
     }
 
     // CSS Flexbox 4: text without a box in between is one anonymous item
@@ -1418,8 +1418,9 @@ struct LayoutCtx {
             return;
         }
         const ComputedStyle* pst = parent->is_element() ? &style_of(parent) : nullptr;
-        if (pst && !is_flex_or_grid(pst->display)) pst = nullptr;
-        if (pst) add_stand_in(parent, pst->before_style.get(), false, out);
+        const bool items = pst && is_flex_or_grid(pst->display);
+        if (pst && !items && pst->display != Display::Table && pst->display != Display::TableRow && pst->display != Display::TableRowGroup) pst = nullptr;
+        if (pst) add_stand_in(parent, pst->before_style.get(), false, items, out);
         if (parent->shows_alt && shows_missing_icon(style_of(parent))) out.push_back(missing_picture(parent));
         const auto& children = has_renderable_shadow(parent) ? parent->shadow_root->children : parent->children;
         const bool closed = parent->is_element() && parent->tag == "details" && !parent->has_attr("open"); // shows the summary only
@@ -1443,8 +1444,8 @@ struct LayoutCtx {
             }
             out.push_back(ch.get());
         }
-        if (pst) add_stand_in(parent, pst->after_style.get(), true, out);
-        if (pst) join_texts(parent, out, from);
+        if (pst) add_stand_in(parent, pst->after_style.get(), true, items, out);
+        if (items) join_texts(parent, out, from);
     }
 
     std::shared_ptr<Image> find_img_for(const Node* node) const {
@@ -5847,11 +5848,19 @@ struct LayoutCtx {
         std::vector<TableRow> rows;
         std::vector<TableCell> cells; // by row
         std::vector<const Node*> captions, columns; // columns: the <col> of each column that has one
+        std::vector<std::pair<const Node*, size_t>> empty; // sections without rows, and the row that follows
         size_t ncols = 0;
     };
 
+    bool is_part(const Node* n, Display d) const { return style_of(n).display == d && !is_out_of_flow(style_of(n)); }
+    // Its content is a text, if only an empty one, that needs a cell
+    bool is_generated(const Node* n) const {
+        const StandIn* s = stand_in(n);
+        return s && s->which != StandIn::Text;
+    }
+
     // HTML 4.9.12.1 with the anonymous rows and cells of CSS 2.1 17.2.1
-    TableGrid build_table(const std::vector<const Node*>& children) {
+    TableGrid build_table(const std::vector<const Node*>& children, const Node* table = nullptr) {
         TableGrid g;
         std::vector<size_t> busy; // per column: the first row below the cell that covers it
         auto span_of = [](const Node* n, const char* name, int lo, int hi) {
@@ -5863,8 +5872,8 @@ struct LayoutCtx {
             const size_t r = g.rows.size(), first = g.cells.size();
             g.rows.push_back({row, section});
             for (const Node* ch : content) {
-                const bool cell = ch->is_element() && style_of(ch).display == Display::TableCell;
-                if (ch->is_element() && (style_of(ch).display == Display::None || is_out_of_flow(style_of(ch)))) continue;
+                const bool cell = ch->is_element() && is_part(ch, Display::TableCell);
+                if (ch->is_element() && style_of(ch).display == Display::None) continue;
                 if (cell) {
                     g.cells.push_back({{ch}, true, r, 0, span_of(ch, "rowspan", 0, 65534), span_of(ch, "colspan", 1, 1000)});
                 } else if (g.cells.size() > first && !g.cells.back().is_explicit) {
@@ -5873,6 +5882,7 @@ struct LayoutCtx {
                     g.cells.push_back({{ch}, false, r, 0, 1, 1});
                 }
             }
+            if (g.cells.size() == first && (!row || is_generated(row))) g.cells.push_back({{}, false, r, 0, 1, 1});
             size_t col = 0;
             for (size_t i = first; i < g.cells.size(); ++i) {
                 TableCell& c = g.cells[i];
@@ -5886,7 +5896,7 @@ struct LayoutCtx {
         };
         std::function<void(const std::vector<const Node*>&, const Node*)> add_section = [&](const std::vector<const Node*>& nodes, const Node* section) {
             if (stack_low()) { truncated = true; return; }
-            const size_t first_cell = g.cells.size();
+            const size_t first_cell = g.cells.size(), first_row = g.rows.size();
             std::vector<const Node*> loose;
             auto flush = [&]() {
                 bool any = false;
@@ -5895,8 +5905,9 @@ struct LayoutCtx {
                 loose.clear();
             };
             for (const Node* n : nodes) {
-                const Display d = n->is_element() ? style_of(n).display : Display::Inline;
-                if (n->is_element() && (d == Display::None || is_out_of_flow(style_of(n)))) continue;
+                // CSS Tables 3 2.1: a part out of flow is as an inline element
+                const Display d = n->is_element() && (style_of(n).display == Display::None || !is_out_of_flow(style_of(n))) ? style_of(n).display : Display::Inline;
+                if (d == Display::None) continue;
                 if (d == Display::TableRow || (!section && d == Display::TableRowGroup)) {
                     flush();
                     std::vector<const Node*> chs;
@@ -5908,6 +5919,10 @@ struct LayoutCtx {
                 }
             }
             flush();
+            if (g.rows.size() == first_row && (section || table)) {
+                if (is_generated(section ? section : table)) add_row(nullptr, section, {});
+                else if (section) g.empty.emplace_back(section, first_row);
+            }
             // Cells end with their section
             for (size_t i = first_cell; i < g.cells.size(); ++i) {
                 TableCell& c = g.cells[i];
@@ -5922,6 +5937,7 @@ struct LayoutCtx {
         std::vector<const Node*> body;
         for (const Node* n : children) {
             if (!n->is_element()) { body.push_back(n); continue; }
+            if (is_out_of_flow(style_of(n))) { body.push_back(n); continue; }
             const Display d = style_of(n).display;
             if (d == Display::TableCaption) g.captions.push_back(n);
             if (d == Display::TableColumn) {
@@ -5990,6 +6006,7 @@ struct LayoutCtx {
             for (size_t i = 0; i <= n; ++i) t.gap_x[i] = -std::min(before[i], after[i]);
             for (size_t i = 0; i <= g.rows.size(); ++i) t.gap_y[i] = -std::min(above[i], below[i]);
         }
+        if (!n) std::fill(t.gap_x.begin(), t.gap_x.end(), 0.0f), std::fill(t.gap_y.begin(), t.gap_y.end(), 0.0f);
         for (float gap : t.gap_x) t.gaps += gap;
 
         for (size_t c = 0; c < std::min(n, g.columns.size()); ++c) {
@@ -6015,6 +6032,7 @@ struct LayoutCtx {
             } else {
                 float line = 0.0f;
                 for (const Node* cn : cell.nodes) {
+                    if (cn->is_element() && is_out_of_flow(style_of(cn))) continue;
                     mn = std::max(mn, compute_min_content_width(cn, avail));
                     const float w = compute_intrinsic_width(cn, avail, 0, true);
                     if (cn->is_element() && is_block_level(style_of(cn).display)) { mx = std::max(mx, w); line = 0.0f; }
@@ -6064,6 +6082,8 @@ struct LayoutCtx {
             t.max_sum = std::max(t.max_sum, by_pct);
         }
         t.min_sum += t.gaps;
+        for (const Node* cap : g.captions) // CSS Tables 3 9.1: CAPMIN, for the border box
+            t.min_sum = std::max(t.min_sum, compute_min_content_width(cap, avail) + margins_w(style_of(cap)) - paddings_w(st, avail) - st.border_left - st.border_right);
         t.max_sum = std::max(t.max_sum + t.gaps, t.min_sum);
         return t;
     }
@@ -6159,7 +6179,7 @@ struct LayoutCtx {
         };
         for (const Node* cn : c.nodes) {
             const auto& cst = style_of(cn);
-            if (!cn->is_element() || !(is_block_level(cst.display) || cst.float_mode != FloatMode::None || inline_has_block_descendant(cn))) {
+            if (!cn->is_element() || is_out_of_flow(cst) || !(is_block_level(cst.display) || cst.float_mode != FloatMode::None || inline_has_block_descendant(cn))) {
                 batch.push_back(cn);
                 continue;
             }
@@ -6172,6 +6192,29 @@ struct LayoutCtx {
         flush();
         cell->content_box.h = cell->border_box.h = cy;
         return cell;
+    }
+
+    // Boxes out of flow whose containing block is a row or a section
+    struct PartOofs {
+        std::vector<PendingOof> own;
+        std::vector<PendingOof>* abs_to = nullptr;
+        std::vector<PendingOof>* fixed_to = nullptr;
+
+        void start(const Node* part, const ComputedStyle& st, std::vector<PendingOof>* outer_abs, std::vector<PendingOof>* outer_fixed) {
+            const bool all = contains_fixed(part, st);
+            abs_to = all || st.position != Position::Static ? &own : outer_abs;
+            fixed_to = all ? &own : outer_fixed;
+        }
+        void finish(LayoutCtx& ctx, LayoutBox* part) {
+            if (own.empty() || !part) return;
+            part->has_abs_children = true;
+            std::vector<PendingOof> items = std::exchange(own, {});
+            ctx.resolve_pending_oof(items, part->border_box, false, part);
+        }
+    };
+    float own_height(const Node* part) const {
+        const ComputedStyle& st = style_of(part);
+        return has_definite_h(st.height, -1.0f) ? std::max(0.0f, len(st.height, 0.0f, st.font_size)) : 0.0f;
     }
 
     // Lays the grid out in the content box; content_h is the height of the table, or negative
@@ -6200,7 +6243,7 @@ struct LayoutCtx {
         }
         box.content_box.h = 0.0f;
         const size_t nrows = g.rows.size(), ncols = g.ncols;
-        if (!nrows || !ncols) return;
+        if (!nrows && g.empty.empty()) return;
 
         const TableColumns t = measure_table(g, st, content_w);
         const bool fixed_layout = st.table_layout_fixed && !st.width.is_auto() && !st.width.is_intrinsic();
@@ -6212,7 +6255,7 @@ struct LayoutCtx {
             col_x[c] = x;
             x += col_w[c];
         }
-        float row_x = col_x[0];
+        float row_x = ncols ? col_x[0] : content_x;
         const float row_w = std::max(0.0f, x - row_x);
         const bool rtl = st.direction == Direction::Rtl;
         if (rtl) row_x = content_x + t.gap_x[ncols];
@@ -6277,19 +6320,42 @@ struct LayoutCtx {
             const float extra = laid[i].box->border_box.h - span_h(g.cells[i]);
             if (extra > 0.0f) raise_rows(g.cells[i].row, g.cells[i].row + g.cells[i].rowspan, extra);
         }
+        // CSS Tables 3 9.3: the height of a section is for all of its rows
+        bool sized = false, flexible = false; // some sections have a height; some rows are in none of these
+        for (size_t r = 0, end; r < nrows; r = end) {
+            float h = row_h[r];
+            for (end = r + 1; end < nrows && g.rows[end].section == g.rows[r].section; ++end) h += row_h[end] + t.gap_y[end];
+            const float own = g.rows[r].section ? own_height(g.rows[r].section) : 0.0f;
+            (own > 0.0f ? sized : flexible) = true;
+            if (own <= h) continue;
+            std::fill(row_set.begin() + static_cast<ptrdiff_t>(r), row_set.begin() + static_cast<ptrdiff_t>(end), true);
+            raise_rows(r, end, own - h);
+        }
+        if (sized && flexible)
+            for (size_t r = 0; r < nrows; ++r) row_set[r] = g.rows[r].section && own_height(g.rows[r].section) > 0.0f;
         float total = 0.0f;
         for (float h : row_h) total += h;
         for (float gap : t.gap_y) total += gap;
+        for (const auto& [n, before] : g.empty) total += own_height(n);
         if (content_h > total) {
             raise_rows(0, nrows, content_h - total);
             total = content_h;
         }
         float y = content_y;
+        std::vector<float> empty_y;
+        const auto pass_empty = [&](size_t r) {
+            for (size_t e = empty_y.size(); e < g.empty.size() && g.empty[e].second == r; ++e) {
+                empty_y.push_back(y);
+                y += own_height(g.empty[e].first);
+            }
+        };
         for (size_t r = 0; r < nrows; ++r) {
+            pass_empty(r);
             y += t.gap_y[r];
             row_y[r] = y;
             y += row_h[r];
         }
+        pass_empty(nrows);
 
         auto part_box = [&](const Node* n, float top, float h) {
             auto b = std::make_unique<LayoutBox>();
@@ -6306,11 +6372,18 @@ struct LayoutCtx {
             b->border_box = b->content_box = {row_x, top, row_w, h};
             return b;
         };
-        size_t cell = 0;
+        size_t cell = 0, empty = 0;
         LayoutBox* section = nullptr;
         const Node* section_node = nullptr;
+        const auto place_empty = [&](size_t r) {
+            for (; empty < g.empty.size() && g.empty[empty].second == r; ++empty)
+                box.children.push_back(part_box(g.empty[empty].first, empty_y[empty], own_height(g.empty[empty].first)));
+        };
+        PartOofs in_section, in_row;
         for (size_t r = 0; r < nrows; ++r) {
+            place_empty(r);
             if (g.rows[r].section != section_node) {
+                in_section.finish(*this, section);
                 section_node = g.rows[r].section;
                 section = nullptr;
                 if (section_node) {
@@ -6318,13 +6391,17 @@ struct LayoutCtx {
                     while (last + 1 < nrows && g.rows[last + 1].section == section_node) ++last;
                     box.children.push_back(part_box(section_node, row_y[r], row_y[last] + row_h[last] - row_y[r]));
                     section = box.children.back().get();
+                    in_section.start(section_node, *section->style, cur_pending_abs, cur_pending_fixed);
                 }
             }
             LayoutBox* parent = section ? section : &box;
             if (g.rows[r].node) {
                 parent->children.push_back(part_box(g.rows[r].node, row_y[r], row_h[r]));
                 parent = parent->children.back().get();
+                in_row.start(g.rows[r].node, *parent->style, section ? in_section.abs_to : cur_pending_abs, section ? in_section.fixed_to : cur_pending_fixed);
             }
+            auto* const to_abs = g.rows[r].node ? in_row.abs_to : section ? in_section.abs_to : cur_pending_abs;
+            auto* const to_fixed = g.rows[r].node ? in_row.fixed_to : section ? in_section.fixed_to : cur_pending_fixed;
             for (; cell < g.cells.size() && g.cells[cell].row == r; ++cell) {
                 const TableCell& c = g.cells[cell];
                 Laid& l = laid[cell];
@@ -6346,11 +6423,14 @@ struct LayoutCtx {
                     }
                 }
                 place_at(*l.box, rtl ? row_x + x - col_x[c.col] - l.w : col_x[c.col], row_y[r]);
-                if (cur_pending_abs) cur_pending_abs->insert(cur_pending_abs->end(), l.abs.begin(), l.abs.end());
-                if (cur_pending_fixed) cur_pending_fixed->insert(cur_pending_fixed->end(), l.fixed.begin(), l.fixed.end());
+                if (to_abs) to_abs->insert(to_abs->end(), l.abs.begin(), l.abs.end());
+                if (to_fixed) to_fixed->insert(to_fixed->end(), l.fixed.begin(), l.fixed.end());
                 parent->children.push_back(std::move(l.box));
             }
+            if (g.rows[r].node) in_row.finish(*this, parent);
         }
+        in_section.finish(*this, section);
+        place_empty(nrows);
         box.content_box.h = total;
     }
 
@@ -6372,7 +6452,7 @@ struct LayoutCtx {
     TableGrid build_table(const Node* table) {
         std::vector<const Node*> children;
         collect_flow_children(table, children);
-        return build_table(children);
+        return build_table(children, table);
     }
 
     // Not inlined: layout_element_impl() is on the stack once for each level of the page
@@ -6387,7 +6467,7 @@ struct LayoutCtx {
         return h;
     }
     __attribute__((noinline)) void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
-        if (is_inline_content(pst) || is_oof_content(pst)) batch.push_back({node, pst.get()});
+        if ((is_inline_content(pst) && !is_table_part(pst->display)) || is_oof_content(pst)) batch.push_back({node, pst.get()});
     }
     // A control has its content in the middle of its height
     __attribute__((noinline)) void center_content(LayoutBox& box, float natural_h, std::vector<DeferredOof>& deferred) const {
@@ -6796,10 +6876,14 @@ struct LayoutCtx {
             return at;
         }
         void add_inline_generated(const Node* of, const std::shared_ptr<ComputedStyle>& pst) {
-            if (ctx.is_inline_content(pst) || ctx.is_oof_content(pst)) batch.push_back({of, pst.get(), inside()});
+            if ((ctx.is_inline_content(pst) && !is_table_part(pst->display)) || ctx.is_oof_content(pst)) batch.push_back({of, pst.get(), inside()});
         }
         __attribute__((noinline)) void add_generated(const Node* of, const std::shared_ptr<ComputedStyle>& pst, bool after) {
             if (ctx.is_float_content(pst)) return place_float(ctx.stand_in_for(of, *pst, after, false));
+            if (ctx.is_inline_content(pst) && is_table_part(pst->display)) {
+                size_t i = 0;
+                return add_table_parts({ctx.stand_in_for(of, *pst, after, false)}, i);
+            }
             if (!ctx.is_block_content(pst)) return;
             flush();
             const BlockPlace at = place(*pst, nullptr);
@@ -7355,9 +7439,11 @@ struct LayoutCtx {
                     const AlignItems al = used_align(plain_align(self != AlignItems::Auto ? self : items), 0.0f);
                     return al == AlignItems::Center ? space * 0.5f : al == AlignItems::FlexEnd ? space : 0.0f;
                 };
-                Rect area = in_area ? whole : pbox.content_box;
-                if (!in_area && pbox.style->position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
-                    area = {area.x - pbox.pad_l, area.y - pbox.pad_t, area.w + pbox.pad_l + pbox.pad_r, area.h + pbox.pad_t + pbox.pad_b};
+                Rect area = pbox.content_box;
+                if (pbox.style->position != Position::Static) { // as in its padding box, for a fixed one too
+                    area = pbox.padding_box();
+                    if (pbox.grid_tracks) area = grid_area_of(pbox, own, area);
+                }
                 if (auto_x) {
                     const AlignItems al = justify_at(plain_align(ost.justify_self != AlignItems::Auto ? ost.justify_self : pbox.style->justify_items), 0.0f, pbox.style->direction == Direction::Rtl);
                     nx = area.x + ob->mar_l + shift(al, al, area.w - ob->border_box.w - ob->mar_l - ob->mar_r);
@@ -7857,7 +7943,7 @@ struct LayoutCtx {
                 if (cur_pending_abs) cur_pending_abs->push_back(entry);
             }
         };
-        if (!pseudos_placed) {
+        if (!pseudos_placed && st.display != Display::Table) {
             enqueue_oof_pseudo(st.before_style, false);
             enqueue_oof_pseudo(st.after_style, true);
         }
@@ -8593,6 +8679,8 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
     const LayoutBox* block = nullptr;
     for (const Node* n = target; n && (!block || block->inline_fragment); n = n->parent ? n->parent : n->shadow_host) block = find_box(n);
     if (!block) return false;
+    // The cells are in the box of the table, not in those of its rows
+    while (block->parent && (block->style->display == Display::TableRow || block->style->display == Display::TableRowGroup)) block = block->parent;
     auto inside = [&](const Node* n) {
         while (n && n != target && n != block->node) n = n->parent ? n->parent : n->shadow_host;
         return n == target;
@@ -8623,7 +8711,7 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         const size_t next = todo.size();
         for (const auto& ch : b->children) {
             if (own || ch->block_part ? ch->inline_fragment && ch->node == target : ch->node != block->node && inside(ch->node)) add(ch->border_box);
-            else if (ch->inline_fragment || ch->node == block->node) todo.push_back(ch.get());
+            else if (ch->inline_fragment || ch->node == block->node || ch->style->display == Display::TableRow || ch->style->display == Display::TableRowGroup) todo.push_back(ch.get());
         }
         std::reverse(todo.begin() + static_cast<std::ptrdiff_t>(next), todo.end());
     }

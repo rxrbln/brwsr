@@ -7170,6 +7170,8 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.text_align_last = from.text_align_last;
     st.block_align = from.block_align;
     st.border_collapse = from.border_collapse;
+    st.border_spacing = from.border_spacing;
+    st.border_spacing_y = from.border_spacing_y;
     st.text_transform = from.text_transform;
     st.text_indent = from.text_indent;
     st.tab_size = from.tab_size;
