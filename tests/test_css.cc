@@ -8027,6 +8027,19 @@ void test_missing_pictures() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Generated content in a line has a box of its own
+void test_generated_inline_boxes() {
+    Browser b(200, 60, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}div{height:20px}.a::before{content:"\a0\a0\a0";background:#f00}.b::after{content:"\a0";border-left:10px solid #f00}.c::before{content:"";padding-left:12px;background:#f00}</style>
+<div class=a></div><div class=b></div><div class=c></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    b.render_software();
+    for (size_t row = 0; row < 3; ++row) {
+        const uint8_t* c = b.software_renderer().pixels() + ((row * 20u + 10u) * 200u + 5u) * 4u;
+        CHECK(c[0] == 255 && c[1] == 0 && c[2] == 0);
+    }
+}
+
 // Orphans and widows count the lines in each column
 void test_lines_in_columns() {
     Browser b(1280, 744, true);
@@ -8639,6 +8652,7 @@ void run_css_tests() {
     test_extreme_columns();
     test_border_image_names();
     test_missing_pictures();
+    test_generated_inline_boxes();
     test_flex_rows_by_content();
     test_computed_boxes();
     test_clip_edges();

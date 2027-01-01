@@ -1780,8 +1780,12 @@ struct LayoutCtx {
         text_extent(pst, above, below);
         shift += baseline_shift(pst, parent, above, below);
         const float left = inline_edge(pst, true, avail_w), right = inline_edge(pst, false, avail_w);
-        const bool edges = needs_inline_box(pst) || left != 0.0f || right != 0.0f;
-        if (edges) add(InlinePiece::Kind::Open).w = left;
+        const bool boxes = needs_inline_box(pst), edges = boxes || left != 0.0f || right != 0.0f;
+        if (edges) {
+            InlinePiece& p = add(InlinePiece::Kind::Open);
+            p.w = left;
+            p.boxes = boxes;
+        }
         auto add_text = [&](const std::string& text) {
             if (std::string txt = inline_text(text, pst, out); !txt.empty()) add(InlinePiece::Kind::Text).text = std::move(txt);
         };
