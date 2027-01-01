@@ -1,0 +1,151 @@
+# TODO: open performance work and open faults
+
+Copyright (C) 2026 René Rebe <rene@exactco.de>, GPL-2.0-only
+
+State: 1 January 2027, brwsr `df86a5348`, rivr `2c02a985`, krnl `2beb1bfdb`.
+
+- **[checked]**: seen or measured again on 1 January 2027 with a build of this day.
+- **[fix written]**: there is a commit that is not in `main` yet.
+- No mark: reported by a measurement or by reading the code, not repeated since.
+- Who closes a point removes it here, in the same commit.
+
+Line numbers move, search for the names.
+
+## 1. Performance
+
+Costs are instructions of the whole process (M = million, G = billion) or seconds of a load without a window.
+
+### Layout and styles
+- [ ] **Shared styles.** `ComputedStyle` has about 1.8 KB and is copied into every `LayoutBox`. The copies with their memory management are 25 to 35 % of a relayout; a table of 8,000 rows needs 303 MB. In work, first step: a shared reference. Then rare groups (grid, animation, mask, shadows, counters) behind copy-on-write pointers.
+- [ ] **Incremental layout.** Every change that may move something lays out the whole page: 14,000 instructions for each element, about 140 M for 10,000 elements, more than the time of a frame. Scripts that change and measure in turn suffer most. Comes after the shared styles, in steps, each compared box by box with a full layout.
+- [ ] `compute_stack_sig_locked()` in `font.cc` builds the key of the font list again for each text: 4.8 % of the main thread on rakuten.
+- [ ] The cache of font metrics (512 entries) is emptied as a whole when it is full.
+- [ ] Limits that no saved page reached: 64 parsed sheets, 8 compiled rule sets, 24 connections (8 per origin), 128 timers per tick, frames of 16,384 px height, search for early files in the first 512 KB.
+
+### Loading
+- [ ] **rakuten, 35 s:** 18 s are requests one after the other on the main thread (scripts put in by scripts, scripts and pictures of frames). They should be fetched in parallel. 27 % of the computing is layout and style asked for by scripts.
+- [ ] **kick.com, 39.8 s:** without a window the clock stands still for a request that never ends. [fix written] 21.6 s; not measured with a window.
+- [ ] `fetch()` gives the script no `Response` before the whole body is there. Event streams never arrive; needs bodies as streams (HTTP/1.1, HTTP/2, Workers, progress of XHR).
+- [ ] [checked] Requests that are silent for 10 s are ended (`kIdleStallMs`, `http.cc`). Breaks long polling.
+- [ ] `new WebSocket()` holds up the main thread while it connects: 370 to 760 ms, four times on kick.com.
+- [ ] A frame with a runtime of its own costs 8.5 ms and 6.5 MB (31 December), mostly the JavaScript prelude.
+
+### rivr
+- [ ] WebAssembly is compiled again for each instance (`wasm_rt.cc`, `CompiledModule`): 1,440 M for a module of 400 small functions, each time.
+- [ ] zalando: 61 to 65 G with the JIT, 50.7 G without. Functions are compiled more than once; the thresholds are not the cause.
+- [ ] Compiling takes 44 % of all processor time on kick.com, on four helper threads: optimiser 45 %, registers 21 %, code output 10 %.
+- [ ] Some programs of the random test reach the time limit, 5 of 600; one cause is known (section 3).
+
+### Drawing
+- [ ] Arabic text takes three times as long as Latin text to load: 0.23 s against 0.08 s for 40,000 words (new code, [fix written] for the joined letters themselves).
+- [ ] A backdrop blur that reaches more than 512 px can leave old pixels at the edges of tiles after a change.
+- [ ] Four nested filter groups of 2000x2000 px need about 1 GB.
+
+### Size of the code
+- [ ] `js_engine.cc` has 28,247 lines and needs more than 1.5 minutes and 4 GB to compile. About 12,000 lines are JavaScript in string literals, which can move to files of their own first.
+- [ ] Browser and frame keep the same things twice (sheets, styles, layout, images, scroll position), with separate code. Plan: one object for each document.
+- [ ] `browser.cc` (13,687 lines), `layout.cc`, `style.cc` and `test_main.cc` (11,422) should be divided, too.
+
+## 2. Wrong or missing in pages
+
+### Scripts and DOM
+- [ ] A script cannot navigate a frame of its own origin (`contentWindow.location.href = …`, `assign()`, `replace()`): the address changes, nothing is loaded. [fix written]
+- [ ] [checked] `window.open()` returns `null`: no new windows, no sign-in in popups. Into frames and windows that exist: [fix written].
+- [ ] [checked] `alert()`, `confirm()`, `prompt()` and `print()` do nothing.
+- [ ] `beforeunload` is not sent. `pagehide`, `visibilitychange` and `unload` are [fix written]; nothing is sent when the program ends.
+- [ ] [checked] `onclick` and other handlers run before all listeners, whatever was set first.
+- [ ] [checked] A second `addRange()` adds a range, it has to be ignored. A selection made by a script is not shown.
+- [ ] [checked] `:root` never matches in XML documents: crates.io shows no posts.
+- [ ] [checked] `viewBox` and `viewbox` on one element are one attribute.
+- [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
+- [ ] [checked] `Image.prototype` is not `HTMLImageElement.prototype`.
+- [ ] [checked] `indexedDB.open()` with an older version succeeds, a `VersionError` is right.
+- [ ] [checked] `FileReaderSync` is missing in Workers, `blob:` addresses in frames load nothing, `preload="none"` is not followed. [fix written]
+- [ ] [checked] Names of units in `Intl` are English for all languages ("1 hour" for German).
+- [ ] An iframe that is removed and put back within one script keeps its document; it has to load again.
+- [ ] Places of errors differ from Chromium for attributes set by scripts, in `eval` and with `//# sourceURL`.
+- [ ] Resource timing has no entries for Workers, media streams, cancelled requests and unused preloads.
+- [ ] `importScripts()` runs on the engine thread and holds up the page.
+- [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, CookieStore, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Scheduler, URLPattern, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU, Trusted Types, StorageManager.
+
+### CSS and layout
+- [ ] **Text from right to left** (Arabic, Hebrew): joined letters, marks, caret and selection are [fix written]; the order of the runs in a line and `unicode-bidi` are in work. Afterwards: Left and Right keys go by the order of the text, canvas has no `direction`, no reordering for Indic scripts, no special final forms for Syriac.
+- [ ] [checked] Not supported, [fix written]: `overscroll-behavior`, `scroll-snap-*`, `hyphens`, `content-visibility`, `contain-intrinsic-size`, `background-attachment`, `background-blend-mode`, `quotes`, `counter-set`, `field-sizing`, anchor positioning, `font-kerning`, `font-variant-numeric`, `scrollbar-color`, `scrollbar-gutter`, `resize`, `empty-cells`.
+- [ ] [checked] Not supported: `zoom`, `offset-*`, scroll and view timelines, `text-underline-position`, `touch-action`, `initial-letter`, `view-transition-name`, `shape-outside`.
+- [ ] [checked] Nested rules are dropped when they are 10 levels deep or more.
+- [ ] No line breaks by dictionary for Thai, Lao, Khmer and Burmese; `text-transform` ignores `lang`.
+
+### Drawing, SVG and forms
+- [ ] `backdrop-filter: blur()` is half as strong as it should be (threads.com). [fix written]
+- [ ] [checked] Canvas 2D has no `filter`, `letterSpacing`, `direction`, `fontKerning`.
+- [ ] Missing SVG filters: turbulence, image, tile, lighting, displacement, convolution.
+- [ ] `<foreignObject>` is drawn above the whole SVG, and not inside `<use>` or SVG files of `<img>`.
+- [ ] The blue part of a slider with `::before` goes up to the knob, in Chromium it ends before it.
+- [ ] No input methods (IME) for Chinese, Japanese and others.
+
+### Single sites
+- [ ] telegram.org: the pattern behind the chat and "LOG IN BY PASSKEY" are missing, cause open.
+- [ ] theguardian.com: no consent dialog, our block list refused its host. [fix written], not seen on the site yet.
+- [ ] gsmarena.com: no consent dialog, it comes with Google's advertising script, which we block.
+- [ ] vimeo.com: 15 messages too many for videos that fail. [fix written]
+- [ ] vercel.com: a WebGL canvas stays transparent. windy.com: black map, the state of vertex array objects is lost (`webgl.cc`).
+- [ ] uber.com: the arrow of the location is red, black in Chromium.
+- [ ] stepstone.de: new script errors in the last run, could not be repeated. bild.de: its own script against ad blockers.
+- [ ] Seen on 1 January, not looked at since: a row on wise.com, cards on kayak.com, icons on idealo.de, menu of allrecipes.com.
+- [ ] 40 of the 202 sites show us a bot check or a block page. We do not work around these.
+
+## 3. rivr (JavaScript engine)
+
+- [ ] An endless recursion as tail call becomes an endless loop in compiled code, a `RangeError` is right. In work.
+- [ ] [checked] A chain of more than 64 proxies gives a `RangeError`.
+- [ ] [checked] `sort()` ignores elements of the prototype in holes.
+- [ ] [checked] `queueMicrotask()` refuses a proxy of a function.
+- [ ] [checked] `for (let i of []) { var i; }` is accepted, it is a syntax error.
+- [ ] Modules: records by the standard, in work.
+- [ ] WebAssembly `memory.grow()`: views on the old buffer keep their length.
+- [ ] `String.length()` of the Java machine counts bytes. Not part of the browser.
+- [ ] `KRNL_JS=1`: the scripts of the krnl build do not compile with today's rivr (`std::filesystem` in `vm_timezone.h` and others); the default build has no scripts.
+
+## 4. Video and sound (decoders in krnl)
+
+[checked] 20 frames of 640x360 each, compared with ffmpeg: H.264 and VP9 are exact.
+
+- [ ] [checked] H.264 with several slices for each frame: 19 of 20 frames are wrong.
+- [ ] [checked] H.264 interlaced: every frame is wrong.
+- [ ] [checked] VP8: only the first frame is decoded.
+- [ ] [checked] AV1: only key frames, enough for AVIF pictures; brwsr says no to AV1 video.
+- [ ] A damaged AV1 stream can hold about 2 GB of reference pictures (estimate).
+
+## 5. krnl
+
+- [ ] [checked] `test.sh x86_64`: "swapon: open /dev/blk1 failed (errno=16)". Something still holds the device after `swaptest`; the checks behind it do not run.
+- [ ] Host tests that fail: `gcn_pipe_test` (random compute), `gl_glsl_test vmware-svga caps` (null pointer, `svga_test.cc`), `vc4_cg` and `vc4_draw` (leaks in `vecGrow`). `eu_isa` does not compile (`si_addr` is a macro of glibc). The last groups of the host tests did not run within 40 minutes.
+
+## 6. Network, TLS, WebSocket and WebGL
+
+- [ ] WebSocket: text that is not UTF-8 has to close the connection (1007), `connect-src` is not asked, IPv6 addresses stand without brackets, an empty query is dropped.
+- [ ] `upgrade-insecure-requests` does not go on to frames from the network; credentials in addresses are dropped.
+- [ ] Storage: no limit over all sites together, old areas are never removed.
+
+## 7. Tests and tools
+
+- [ ] **Leaks:** all runs with the address sanitizer have `detect_leaks=0`, as the collector of rivr scans the stack. Nothing was checked for leaks in the whole browser. Needs a list of known places or an own check at the end of the program.
+- [ ] rivr itself is built without sanitizers in these runs.
+- [ ] Never tested on a real graphics card (OpenGL only with Mesa in software), a real touch screen, or for hours.
+- [ ] The review of the security of the JavaScript engine and of the drawing code was not finished.
+- [ ] `tests/run_top100.py` counts a bot check as OK, so "202 of 202 OK" only means that nothing crashed or ended by the time limit.
+- [ ] `tests/run_top100.py` takes its picture at once; dialogs that come late (ted.com, dailymotion.com) need `--tick-frames 300`. Its window has 1280x800, the reference pictures 1280x744.
+- [ ] The 202 sites were not run with Chrome 159 yet. Last run (build `e024cbf64`): 0 crashes, 219 script errors on 41 sites, distance to the pictures of Chromium 0.165 on 146 sites.
+- [ ] 25 of the reference pictures show empty or blocked pages and are no basis for a comparison.
+
+## 8. Older notes, not checked again
+
+From 31 December and the night after it. Some of them are probably solved.
+
+- [ ] aws.amazon.com: a scrollbar in the dark bar at the top, an empty area beside the headline.
+- [ ] A Worker's POST fails now and then under load (3 of 48 runs of `test_net.cc`), cause unknown.
+- [ ] `history.state` is lost when its document was left; the address of `pushState()` in a frame is lost at the next script.
+- [ ] Touch: a second finger on an element that blocks stops nothing if the first is not on one; an element that only listens to `touchend` does not stop the zoom by a double tap.
+- [ ] No focus ring in frames. OpenGL: rounded clips in fixed content have rough edges, rotated fixed content differs from the software drawing.
+- [ ] rivr speed: `a[i] < b[i]` in a loop 15 % slower since `0ed740df`, richards 11 % slower than `6bc50d53`.
+- [ ] `IDBTransaction.commit()` only checks the state.
