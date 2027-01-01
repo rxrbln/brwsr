@@ -5239,7 +5239,7 @@ R"JS(
     set files(v) {
       if (!(v instanceof G.FileList)) return;
       this._files = v;
-      _H.__brwsr_files(this, v.length ? String(v[0].name) : null);
+      _H.__brwsr_files(this, v.length ? String(v[0].name) : '', v.length);
     }
     get popoverTargetElement() { return _getPopoverTargetEl(this); }
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
@@ -19022,7 +19022,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             if (n->tag == "input" && value_is_attribute(input_type(*n))) {
                 change_attribute(br, n, "value", s);
             } else if (n->tag == "input" && input_type(*n) == InputType::File) {
-                if (s.empty()) n->set_control_value(s);
+                if (!s.empty()) return JS_UNDEF;
+                n->set_control_value(s);
+                mark_dom_mutated(br->doc, n, true, true);
             } else {
                 const bool same = n->tag != "select" && n->get_control_value() == s;
                 n->set_control_value(s);
@@ -23323,10 +23325,12 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = argc > 1 && br ? unwrap_node(r, a[0]) : nullptr;
         return !n || validate_controls(*br, *r, n, a[1] == JS_TRUE) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_validate"));
-    // (<input type=file>, the name of the first file or null)
+    // (<input type=file>, the name of the first file, how many)
     set_hook(b, rt, "__brwsr_files", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
-        if (n) n->set_control_value(a[1] == JS_NULL ? std::string() : "C:\\fakepath\\" + r->toString(a[1]));
+        Node* n = argc > 2 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n) return JS_UNDEF;
+        n->set_files(r->toString(a[1]), static_cast<size_t>(std::max(0.0, r->toNumberVal(a[2]))));
+        if (auto* br = get_bridge(r)) mark_dom_mutated(br->doc, n, true, true);
         return JS_UNDEF;
     }, "__brwsr_files"));
     set_hook(b, rt, "__brwsr_value_number", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {

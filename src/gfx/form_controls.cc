@@ -93,7 +93,17 @@ void paint_check(const Node& n, const Rect& box, bool dark, Color accent, std::v
 
 void paint_slider(const LayoutBox& box, const Node& n, Color accent, std::vector<DrawCmd>& out, float op) {
     const ComputedStyle& st = box.style;
-    const Rect bb = box.border_box, cb = box.content_box;
+    const Rect bb = box.border_box;
+    Rect cb = box.content_box;
+    if (bb.h <= bb.w) { // between ::before and ::after
+        float from = cb.x, to = cb.x + cb.w;
+        const float middle = cb.x + cb.w * 0.5f;
+        const auto add = [&](const Rect& r) { if (r.x + r.w * 0.5f < middle) from = std::max(from, r.x + r.w); else to = std::min(to, r.x); };
+        for (const InlineRun& run : box.inline_runs) add(run.rect);
+        for (const auto& ch : box.children) if (ch->style.position != Position::Absolute && ch->style.position != Position::Fixed) add(ch->border_box);
+        cb.x = from;
+        cb.w = std::max(0.0f, to - from);
+    }
     const float lo = number_of(n, "min", 0.0f), hi = std::max(lo, number_of(n, "max", 100.0f));
     float value = (lo + hi) * 0.5f;
     parse_float(n.get_control_value(), value);

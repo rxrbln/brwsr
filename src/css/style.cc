@@ -6371,6 +6371,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 finalize_font_list(*ps, env);
                 finalize_ratio(*ps);
                 set_animation_tree(*ps, pdecls);
+                if (ps->display == Display::Inline && node->tag == "input" && ascii_ieq(node->attr("type"), "range")) ps->display = Display::InlineBlock; // beside the track
                 if (pe == PseudoElement::FileButton) ps->native_frame = system_frame(*ps, pdecls, true);
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
                 if (ps->display == Display::None && !keep) return nullptr;
@@ -6944,7 +6945,7 @@ constexpr std::string_view kUaCss = R"CSS(
         input[type="checkbox" i] { margin: 3px 3px 3px 4px; }
         input[type="radio" i] { margin: 3px 3px 0 5px; }
         input:is([type="checkbox" i], [type="radio" i], [type="image" i], [type="file" i], [type="range" i]) { padding: 0; border: 0; background-color: transparent; }
-        input[type="range" i] { width: 129px; height: 16px; margin: 2px; }
+        input[type="range" i] { width: 129px; height: 16px; margin: 2px; color: #9d968e; }
         input[type="color" i] { width: 50px; height: 27px; border: 1px solid ButtonBorder; background-color: ButtonFace; }
         option { padding: 0 2px 1px; }
         select { border: 1px solid light-dark(#767676, #858585); background-color: ButtonFace; white-space: pre; }

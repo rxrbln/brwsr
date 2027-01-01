@@ -105,7 +105,8 @@ void test_fields_with_contents() {
 .s::file-selector-button{border:0;background:#0000ff;padding:8px 16px;margin-right:16px}.g::before{content:"BA"}</style>
 <p><input type=file id=f><p><input type=file id=m multiple style="width:125px"><p><input type=file class=s id=s><p><input type=file class=g style="width:400px">
 <p><input type=checkbox class=g id=c style="margin-right:9px"><input type=checkbox class=g id=d style="appearance:none"><input type=range class=g id=r><b id=n>BA</b>
-<p><input type=color id=k value=#00ff00 style="display:block"><input type=range id=q style="border:1px solid">)_", Url::parse("https://controls.test/"));
+<p><input type=color id=k value=#00ff00 style="display:block"><input type=range id=q style="border:1px solid">
+<style>.e::before,.e::after{content:"";width:20px;height:6px;background:#ff0000}.f::before{content:"";width:30px;height:6px;background:#ff0000}</style><p><input type=range class=e style="width:200px"><p><input type=range class=f dir=rtl style="width:200px">)_", Url::parse("https://controls.test/"));
     b.update();
     b.render_software();
     const std::string texts = shown_texts(b);
@@ -113,6 +114,11 @@ void test_fields_with_contents() {
     CHECK(texts == wanted);
     if (texts != wanted) std::fprintf(stderr, "  got:  %s\n", texts.c_str());
     std::string out, err;
+    b.js_engine().eval("const put = (e, ...names) => { const d = new DataTransfer(); for (const n of names) d.items.add(new File(['x'], n)); e.files = d.files };"
+                       "put(f, 'report.pdf'); put(s, 'a', 'b', 'c'); put(m, 'x'); m.value = ''; [f.value, s.value, m.value].join()", &out, &err);
+    CHECK(out == "C:\\fakepath\\report.pdf,C:\\fakepath\\a,");
+    b.update();
+    CHECK(shown_texts(b).starts_with("report.pdf|Choose file|N\xE2\x80\xA6n|Choose files|3 files|Choose file|BA|No file chosen|"));
     b.js_engine().eval(R"_((() => { const size = e => e.offsetWidth + 'x' + e.offsetHeight, css = getComputedStyle(s, '::file-selector-button');
         return [size(f), size(m), size(s), size(c), Math.abs(d.getBoundingClientRect().width - n.getBoundingClientRect().width) < .1, size(r), size(k), size(q),
                 css.display, css.padding, css.marginRight, css.backgroundColor, CSS.supports('selector(::file-selector-button)')].join(' ') })())_", &out, &err);
@@ -127,6 +133,12 @@ void test_fields_with_contents() {
     bool over = false; // what does not fit into the small box is shown beside it
     for (int y = 200; y < 216; ++y) for (int x = 0; x < 18; ++x) over = over || (x > 13 && at(x, y) != at(599, 0));
     CHECK(over);
+    int first = 0, last = 0; // the knob is in the middle of what ::before and ::after leave, as in Chromium
+    for (int x = 0; x < 200; ++x) if (at(x, 306) == 0xff0000) (x < 100 ? first : last) = x;
+    CHECK(first == 19 && last == 199);
+    first = 600, last = 0;
+    for (int y = 306; y < 400; ++y) for (int x = 0; x < 600; ++x) if (y > 320 && at(x, y) == 0xff0000) first = std::min(first, x), last = std::max(last, x);
+    CHECK(first == 170 && last == 199); // from right to left
     CHECK(at(5, 262) == 0x777777 && at(6, 262) == 0x00ff00 && at(43, 262) == 0x00ff00 && at(4, 262) == 0xefefef && at(46, 262) == 0xefefef && at(25, 255) == 0xefefef); // the color as in Chromium
 }
 

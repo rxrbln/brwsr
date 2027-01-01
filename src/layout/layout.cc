@@ -1000,7 +1000,7 @@ struct LayoutCtx {
         ComputedStyle st;
         inherit_style(st, own);
         st.display = Display::Inline;
-        out.push_back(stand_in_for(field, st, StandIn::FileName, item, "No file chosen"));
+        out.push_back(stand_in_for(field, st, StandIn::FileName, item, field->file_label()));
     }
 
     // Takes letters out of the middle of the name until it fits
@@ -1021,6 +1021,23 @@ struct LayoutCtx {
             }
             run.text = with(few);
             run.rect.w = measure_text_spaced(run.text, s->style);
+        }
+    }
+
+    // ::before and ::after of a slider, whose knob moves between them
+    void move_to_ends(LayoutBox& box) const {
+        const Rect& c = box.content_box;
+        for (const StandIn::Which which : {StandIn::Before, StandIn::After}) {
+            const auto moves = [&](const Node* n) { const StandIn* s = stand_in(n); return s && s->which == which; };
+            float from = c.x + c.w, to = c.x;
+            const auto add = [&](const Rect& r) { from = std::min(from, r.x); to = std::max(to, r.x + r.w); };
+            for (const InlineRun& run : box.inline_runs) if (moves(run.node)) add(run.rect);
+            for (const auto& ch : box.children) if (moves(ch->node)) add(ch->border_box);
+            if (from > to) continue;
+            const bool left = (which == StandIn::Before) != (box.style.direction == Direction::Rtl);
+            const float dx = left ? c.x - from : c.x + c.w - to;
+            for (InlineRun& run : box.inline_runs) if (moves(run.node)) run.rect.x += dx;
+            for (const auto& ch : box.children) if (moves(ch->node)) offset_tree(*ch, dx, 0.0f);
         }
     }
 
@@ -7058,7 +7075,10 @@ struct LayoutCtx {
             pseudos_placed = true;
         }
 
-        if (slider) box->content_box.h = 16.0f;
+        if (slider) {
+            box->content_box.h = 16.0f;
+            if (st.before_style || st.after_style) move_to_ends(*box);
+        }
         else if (is_checkbox(node) && !st.appearance_none) box->content_box.h = kCheckSize;
         else if (is_file_field(node)) fit_file_name(*box);
 

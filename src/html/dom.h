@@ -190,6 +190,7 @@ struct FormControlState {
     std::string custom_error; // of setCustomValidity()
     std::optional<std::string> output_default; // of an <output> whose value a script has set
     size_t none_of = 0;   // of a <select>: the options that were there when a script selected none
+    size_t files = 0;     // of a file field, the value is the path of the first
 };
 
 // What a custom element says of itself by its ElementInternals (HTML 4.13.7)
@@ -359,6 +360,8 @@ struct Node {
     void select_text(size_t anchor, size_t end);
     void type_changed(InputType before);
     void set_user_value(std::string_view v);
+    void set_files(std::string_view first, size_t count);
+    std::string file_label() const; // what a file field shows beside its button
     void store_value(std::string v);
     void set_user_interacted();
     void set_custom_error(std::string_view message);

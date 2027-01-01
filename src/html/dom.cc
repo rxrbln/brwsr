@@ -1309,6 +1309,20 @@ std::string Node::control_value() const {
     return tag == "input" && _form_state && _form_state->user_edited ? sanitize_value(*this, raw) : raw;
 }
 
+constexpr std::string_view kFakePath = "C:\\fakepath\\"; // HTML 4.10.5.4
+
+void Node::set_files(std::string_view first, size_t count) {
+    set_control_value(count ? std::string(kFakePath) + std::string(first) : std::string());
+    _form_state->files = count;
+}
+
+std::string Node::file_label() const {
+    const std::string path = get_control_value();
+    if (!path.starts_with(kFakePath)) return "No file chosen";
+    if (_form_state->files > 1) return std::to_string(_form_state->files) + " files";
+    return path.substr(kFakePath.size());
+}
+
 void Node::set_user_value(std::string_view v) {
     if (!is_element() || tag == "select") return set_control_value(v);
     store_value(std::string(v));
