@@ -1,0 +1,306 @@
+// What getComputedStyle() says, and the boxes and cursors that go with it. The values are those of Chromium.
+// Copyright (C) 2027 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "browser/browser.h"
+
+#include <cstdio>
+#include <string>
+#include <string_view>
+
+void record_test_result(bool ok, const char* file, int line, const char* expr);
+void run_computed_style_tests();
+
+using namespace brwsr;
+
+namespace {
+
+#define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
+
+struct Page {
+    Browser b{800, 600, true};
+    explicit Page(const std::string& html) {
+        b.load_html("<!doctype html>" + html, Url::parse("https://style.test/"));
+        b.update();
+    }
+    std::string eval(const std::string& js) {
+        std::string res, err;
+        if (!b.js_engine().eval(js, &res, &err)) res = "error: " + err;
+        return res;
+    }
+    bool is(const std::string& js, const std::string& want) {
+        const std::string got = eval(js);
+        if (got != want) std::fprintf(stderr, "  %s\n  got:  %s\n  want: %s\n", js.c_str(), got.c_str(), want.c_str());
+        return got == want;
+    }
+};
+
+// A style, and after it a property and its value on each line
+constexpr std::string_view kValues[][2] = {
+    {"margin:1px 2px 3px 4px;padding:5px 6px;direction:rtl",
+     "margin-inline-start: 2px\nmargin-inline-end: 4px\nmargin-inline: 2px 4px\nmargin-block: 1px 3px\nmargin-block-start: 1px\npadding-inline: 6px\n"
+     "padding-block: 5px\npadding-inline-start: 6px\nmargin: 1px 2px 3px 4px\npadding: 5px 6px\n"},
+    {"writing-mode:vertical-rl;margin:1px 2px 3px 4px;width:50px;height:60px;border-left:2px solid red;max-width:90px",
+     "margin-inline-start: 1px\nmargin-inline-end: 3px\nmargin-block-start: 2px\nmargin-block-end: 4px\nmargin-block: 2px 4px\ninline-size: 60px\nblock-size: 50px\n"
+     "max-block-size: 90px\nmax-inline-size: none\nmin-inline-size: 0px\nborder-block-end: 2px solid rgb(255, 0, 0)\nborder-block-start: 0px none rgb(0, 0, 0)\n"
+     "border-inline: 0px none rgb(0, 0, 0)\nborder-block-end-width: 2px\nborder-block-width: 0px 2px\n"},
+    {"writing-mode:vertical-lr;direction:rtl;margin:1px 2px 3px 4px;border-radius:1px 2px 3px 4px",
+     "margin-inline-start: 3px\nmargin-inline-end: 1px\nmargin-block-start: 4px\nmargin-block-end: 2px\nborder-start-start-radius: 4px\n"
+     "border-start-end-radius: 1px\nborder-end-start-radius: 3px\nborder-end-end-radius: 2px\n"},
+    {"border-radius:1px 2px 3px 4px;direction:rtl",
+     "border-start-start-radius: 2px\nborder-start-end-radius: 1px\nborder-end-start-radius: 3px\nborder-end-end-radius: 4px\nborder-radius: 1px 2px 3px 4px\n"},
+    {"border:2px solid red",
+     "border: 2px solid rgb(255, 0, 0)\nborder-width: 2px\nborder-style: solid\nborder-color: rgb(255, 0, 0)\nborder-top: 2px solid rgb(255, 0, 0)\n"
+     "border-inline: 2px solid rgb(255, 0, 0)\nborder-block: 2px solid rgb(255, 0, 0)\nborder-inline-start: 2px solid rgb(255, 0, 0)\n"
+     "border-block-color: rgb(255, 0, 0)\nborder-inline-width: 2px\n"},
+    {"border:2px solid red;border-left-color:blue",
+     "border: \nborder-color: rgb(255, 0, 0) rgb(255, 0, 0) rgb(255, 0, 0) rgb(0, 0, 255)\nborder-inline: \nborder-block: 2px solid rgb(255, 0, 0)\n"
+     "border-inline-color: rgb(0, 0, 255) rgb(255, 0, 0)\nborder-left: 2px solid rgb(0, 0, 255)\n"},
+    {"border-width:1px 2px;border-style:solid dotted",
+     "border: \nborder-width: 1px 2px\nborder-style: solid dotted\nborder-inline: 2px dotted rgb(0, 0, 0)\nborder-block: 1px solid rgb(0, 0, 0)\n"
+     "border-inline-style: dotted\n"},
+    {"position:absolute;top:1px;left:2px;right:3px;bottom:4px",
+     "inset: 1px 3px 4px 2px\ninset-inline: 2px 3px\ninset-block: 1px 4px\ninset-inline-start: 2px\ninset-block-end: 4px\n"},
+    {"position:absolute;inset:5px",
+     "inset: 5px\ninset-inline: 5px\ninset-block: 5px\n"},
+    {"background:red",
+     "background: rgb(255, 0, 0) none repeat scroll 0% 0% / auto padding-box border-box\n"},
+    {"background:url(data:,x) no-repeat 10px 20px / 30px 40px content-box, linear-gradient(red, blue) fixed, green",
+     "background-color: rgb(0, 128, 0)\nbackground-image: url(\"data:,x\"), linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)), none\n"
+     "background-position: 10px 20px, 0% 0%, 0% 0%\nbackground-clip: content-box, border-box, border-box\n"
+     "background-origin: content-box, padding-box, padding-box\n"},
+    {"background:linear-gradient(red, blue)",
+     "background: rgba(0, 0, 0, 0) linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) repeat scroll 0% 0% / auto padding-box border-box\n"},
+    {"background-position:right 10px bottom 20px;background-size:50% auto;background-repeat:repeat-x",
+     "background-size: 50%\nbackground-repeat: repeat-x\nbackground-position-x: calc(100% - 10px)\n"},
+    {"background-position:right 10px top 20%",
+     "background-position-x: calc(100% - 10px)\nbackground-position-y: 20%\n"},
+    {"background:red;background-clip:text;-webkit-text-fill-color:transparent",
+     "background: rgb(255, 0, 0) none repeat scroll 0% 0% / auto padding-box text\n-webkit-text-fill-color: rgba(0, 0, 0, 0)\n-webkit-background-clip: text\n"},
+    {"font:italic 700 18px/24px Arial, sans-serif",
+     "font: italic 700 18px / 24px Arial, sans-serif\nfont-family: Arial, sans-serif\nfont-style: italic\nfont-weight: 700\nfont-size: 18px\nline-height: 24px\n"
+     "font-variant: normal\n"},
+    {"font:16px/1.5 serif;font-family:\"My Font\", system-ui",
+     "font: 16px / 24px \"My Font\", system-ui\nfont-family: \"My Font\", system-ui\nline-height: 24px\n"},
+    {"font:10px monospace;font-variant-ligatures:none",
+     "font: \nfont-family: monospace\nfont-variant: none\nfont-variant-ligatures: none\n"},
+    {"font:10px Arial;font-feature-settings:\"liga\" 0, \"kern\"",
+     "font: \nfont-feature-settings: \"kern\", \"liga\" 0\n"},
+    {"font:oblique 10deg 300 10px a",
+     "font-weight: 300\n"},
+    {"display:grid;grid-template:\"a a\" 10px \"b c\" 20px / 30px 1fr",
+     "grid: 10px 20px / 30px 770px / \"a a\" \"b c\" / row / auto / auto\ngrid-template-areas: \"a a\" \"b c\"\ngrid-template-columns: 30px 770px\n"
+     "grid-template-rows: 10px 20px\ngrid-auto-flow: row\n"},
+    {"display:grid;grid-template-columns:[x] 30px [y z] 40px [w];grid-auto-rows:10px minmax(5px, auto);grid-auto-flow:column dense",
+     "grid: none / [x] 30px [y z] 40px [w] / none / column dense / 10px minmax(5px, auto) / auto\ngrid-template: none / [x] 30px [y z] 40px [w]\n"
+     "grid-template-columns: [x] 30px [y z] 40px [w]\ngrid-template-rows: none\ngrid-auto-rows: 10px minmax(5px, auto)\ngrid-auto-columns: auto\n"
+     "grid-auto-flow: column dense\n"},
+    {"display:grid;grid-auto-flow:dense;grid-auto-columns:1fr min-content fit-content(20%)",
+     "grid-auto-flow: dense\ngrid-auto-columns: 1fr min-content fit-content(20%)\n"},
+    {"grid-area:1 / 2 / span 3 / 4",
+     "grid-area: 1 / 2 / span 3 / 4\ngrid-row: 1 / span 3\ngrid-column: 2 / 4\ngrid-row-start: 1\ngrid-row-end: span 3\ngrid-column-start: 2\ngrid-column-end: 4\n"},
+    {"grid-area:foo",
+     "grid-area: foo\ngrid-row: foo\ngrid-column: foo\ngrid-row-start: foo\ngrid-row-end: foo\ngrid-column-end: foo\n"},
+    {"grid-column:span 2;grid-row:3",
+     "grid-area: 3 / span 2\ngrid-row: 3\ngrid-column: span 2\ngrid-column-start: span 2\ngrid-column-end: auto\n"},
+    {"grid-column:foo 2 / span bar 3",
+     "grid-column: 2 foo / span 3 bar\ngrid-column-start: 2 foo\ngrid-column-end: span 3 bar\n"},
+    {"transition:opacity 1s",
+     "transition: opacity 1s\ntransition-delay: 0s\ntransition-duration: 1s\n"},
+    {"transition:opacity 1s ease-in 2s, width 3s linear allow-discrete",
+     "transition-property: opacity, width\ntransition-timing-function: ease-in, linear\n"},
+    {"transition-duration:1s",
+     "transition: 1s\n"},
+    {"transition:none",
+     "transition: none\ntransition-property: none\n"},
+    {"transition-property:a,b;transition-duration:1s",
+     "transition: a 1s, b 1s\n"},
+    {"animation:foo 1s",
+     "animation: 1s ease 0s 1 normal none running foo\nanimation-name: foo\nanimation-duration: 1s\n"},
+    {"animation:foo 1s ease-in 2s infinite alternate both paused, bar 2s steps(2, end) 3",
+     "animation: 1s ease-in 2s infinite alternate both paused foo, 2s steps(2) 0s 3 normal none running bar\nanimation-timing-function: ease-in, steps(2)\n"},
+    {"animation-duration:1s",
+     "animation: 1s ease 0s 1 normal none running none\n"},
+    {"mask:url(#a) no-repeat 10px 20px / 30px 40px content-box border-box exclude, linear-gradient(red, blue)",
+     "mask: url(\"#a\") 10px 20px / 30px 40px no-repeat content-box border-box exclude, linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))\n"
+     "mask-image: url(\"#a\"), linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))\nmask-composite: exclude, add\nmask-mode: match-source, match-source\n"
+     "mask-clip: border-box, border-box\nmask-origin: content-box, border-box\nmask-position: 10px 20px, 0% 0%\nmask-size: 30px 40px, auto\n"},
+    {"mask:linear-gradient(red, blue)",
+     "mask: linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))\nmask-mode: match-source\nmask-composite: add\n-webkit-mask-composite: add\n"},
+    {"mask-image:linear-gradient(red, blue);mask-mode:luminance;mask-composite:intersect",
+     "mask: linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) intersect luminance\nmask-mode: luminance\nmask-composite: intersect\n"
+     "-webkit-mask-composite: intersect\n"},
+    {"text-decoration:underline",
+     "text-decoration: underline rgb(0, 0, 0)\ntext-decoration-line: underline\ntext-decoration-color: rgb(0, 0, 0)\ntext-decoration-thickness: auto\n"},
+    {"text-decoration:none;color:red",
+     "text-decoration: rgb(255, 0, 0)\n"},
+    {"columns:2 100px;column-rule:3px solid red;column-span:all",
+     "columns: 100px 2\ncolumn-rule: 3px solid rgb(255, 0, 0)\ncolumn-width: 100px\ncolumn-count: 2\ncolumn-rule-width: 3px\ncolumn-rule-style: solid\n"
+     "column-rule-color: rgb(255, 0, 0)\ncolumn-span: all\ncolumn-gap: normal\n"},
+    {"column-count:3;column-rule-width:5px",
+     "columns: auto 3\ncolumn-rule: 0px rgb(0, 0, 0)\ncolumn-rule-width: 0px\n"},
+    {"list-style:square inside",
+     "list-style: inside none square\nlist-style-position: inside\nlist-style-type: square\n"},
+    {"list-style:none",
+     "list-style: outside none none\nlist-style-type: none\n"},
+    {"container:foo bar / inline-size",
+     "container: foo bar / inline-size\ncontainer-name: foo bar\ncontainer-type: inline-size\n"},
+    {"container-type:size",
+     "container: none / size\n"},
+    {"outline:2px dashed red;outline-offset:3px",
+     "outline: rgb(255, 0, 0) dashed 2px\n"},
+    {"outline-style:auto",
+     "outline: rgb(0, 0, 0) auto 3px\noutline-width: 3px\n"},
+    {"overflow:hidden auto",
+     "overflow: hidden auto\noverflow-x: hidden\noverflow-y: auto\n"},
+    {"overflow-x:clip",
+     "overflow-y: visible\n"},
+    {"flex:1",
+     "flex: 1 1 0%\nflex-basis: 0%\nflex-grow: 1\n"},
+    {"flex:auto;flex-flow:column wrap",
+     "flex: 1 1 auto\nflex-flow: column wrap\n"},
+    {"flex:0 0 calc(50% - 10px)",
+     "flex: 0 0 calc(50% - 10px)\nflex-basis: calc(50% - 10px)\n"},
+    {"gap:1px 2px",
+     "gap: 1px 2px\nrow-gap: 1px\ncolumn-gap: 2px\ngrid-gap: 1px 2px\ngrid-row-gap: 1px\n"},
+    {"gap:3px",
+     "gap: 3px\n"},
+    {"gap:normal 3px",
+     "gap: normal 3px\n"},
+    {"display:flex;place-content:center;place-items:center start;place-self:end",
+     "place-content: center\nplace-items: center start\nplace-self: end\nalign-content: center\njustify-content: center\nalign-items: center\njustify-items: start\n"
+     "align-self: end\njustify-self: end\n"},
+    {"align-items:stretch;justify-items:stretch;align-content:stretch;justify-content:stretch;align-self:normal;justify-self:normal",
+     "align-items: stretch\njustify-items: stretch\nalign-content: stretch\njustify-content: stretch\nalign-self: normal\njustify-self: normal\n"
+     "place-items: stretch\nplace-content: stretch\nplace-self: normal\n"},
+    {"align-items:safe center;justify-content:unsafe end;justify-items:legacy center;align-content:first baseline;align-self:last baseline",
+     "align-items: safe center\nalign-self: last baseline\n"},
+    {"word-break:break-all;overflow-wrap:anywhere",
+     "word-break: break-all\noverflow-wrap: anywhere\nword-wrap: anywhere\n"},
+    {"word-break:keep-all;overflow-wrap:break-word",
+     "word-break: keep-all\noverflow-wrap: break-word\nword-wrap: break-word\n"},
+    {"word-break:break-word",
+     "word-break: break-word\noverflow-wrap: normal\n"},
+    {"text-align-last:justify;text-align:center",
+     "text-align-last: justify\ntext-align: center\n"},
+    {"text-align:left",
+     "text-align: left\n"},
+    {"text-align:-webkit-center",
+     "text-align: -webkit-center\n"},
+    {"white-space:pre",
+     "white-space: pre\nwhite-space-collapse: preserve\ntext-wrap-mode: nowrap\ntext-wrap: nowrap\n"},
+    {"white-space:nowrap",
+     "white-space: nowrap\nwhite-space-collapse: collapse\ntext-wrap-mode: nowrap\ntext-wrap: nowrap\n"},
+    {"white-space:pre-wrap",
+     "white-space: pre-wrap\nwhite-space-collapse: preserve\ntext-wrap-mode: wrap\n"},
+    {"white-space:pre-line",
+     "white-space: pre-line\nwhite-space-collapse: preserve-breaks\ntext-wrap-mode: wrap\n"},
+    {"white-space:break-spaces",
+     "text-wrap-mode: wrap\n"},
+    {"cursor:pointer",
+     "cursor: pointer\n"},
+    {"cursor:url(data:,x) 2 3, zoom-in",
+     "cursor: url(\"data:,x\") 2 3, zoom-in\n"},
+    {"cursor:-webkit-grab",
+     "cursor: grab\n"},
+    {"cursor:hand",
+     "cursor: auto\n"},
+    {"break-inside:avoid",
+     "break-inside: avoid\npage-break-inside: avoid\n-webkit-column-break-inside: avoid\n"},
+    {"break-inside:avoid-column",
+     "break-inside: avoid-column\n"},
+    {"contain:content",
+     "contain: content\n"},
+    {"contain:strict",
+     "contain: strict\n"},
+    {"contain:paint layout",
+     "contain: layout paint\n"},
+    {"contain:size layout style paint",
+     "contain: strict\n"},
+    {"will-change:transform, Opacity",
+     "will-change: transform, opacity\n"},
+    {"will-change:scroll-position",
+     "will-change: scroll-position\n"},
+    {"isolation:isolate",
+     "isolation: isolate\n"},
+    {"appearance:none",
+     "appearance: none\n-webkit-appearance: none\n"},
+    {"appearance:auto",
+     "appearance: auto\n-webkit-appearance: auto\n"},
+    {"appearance:button",
+     "appearance: button\n-webkit-appearance: button\n"},
+    {"clip:rect(1px, 2px, 3px, auto)",
+     "clip: rect(1px, 2px, 3px, auto)\n"},
+    {"clip:rect(1px 2px 3px 4px)",
+     "clip: rect(1px, 2px, 3px, 4px)\n"},
+    {"counter-reset:a b 2;counter-increment:a 3 c",
+     "counter-reset: a 0 b 2\n"},
+    {"aspect-ratio:16 / 9",
+     "aspect-ratio: 16 / 9\n"},
+    {"aspect-ratio:auto 1.5",
+     "aspect-ratio: auto 1.5 / 1\n"},
+    {"aspect-ratio:2",
+     "aspect-ratio: 2 / 1\n"},
+    {"aspect-ratio:calc(1/4) / min(2, 3)",
+     "aspect-ratio: 0.25 / 2\n"},
+    {"aspect-ratio:calc(1px)",
+     "aspect-ratio: auto\n"},
+    {"-webkit-line-clamp:3",
+     "-webkit-line-clamp: 3\n"},
+    {"scroll-margin:1px 2px;scroll-padding:3px 4px 5px",
+     "scroll-margin: 1px 2px\nscroll-margin-inline: 2px\nscroll-margin-block: 1px\nscroll-padding: 3px 4px 5px\nscroll-padding-inline: 4px\n"
+     "scroll-padding-block: 3px 5px\n"},
+    {"visibility:collapse",
+     "visibility: collapse\n"},
+    {"z-index:3",
+     "z-index: 3\n"},
+    {"transform-box:fill-box",
+     "transform-box: fill-box\n"},
+    {"pointer-events:all",
+     "pointer-events: all\n"},
+    {"display:flow-root",
+     "display: flow-root\n"},
+    {"display:inline-table",
+     "display: inline-table\n"},
+    {"display:table-header-group",
+     "display: table-header-group\n"},
+    {"display:-webkit-box;-webkit-box-orient:vertical",
+     "display: -webkit-box\n"},
+    {"vertical-align:10%",
+     "vertical-align: 10%\n"},
+    {"letter-spacing:2px;text-indent:10%;line-height:2",
+     "letter-spacing: 2px\ntext-indent: 10%\nline-height: 32px\n"},
+    {"font-size:20px;text-indent:2em;width:3em",
+     "text-indent: 40px\nwidth: 60px\n"},
+};
+
+void test_values() {
+    Page p("<style>body{margin:8px;width:800px;font:16px Arial}</style><body><div id=d></div>");
+    p.eval("const value = (css, name) => { d.style.cssText = css; const v = getComputedStyle(d).getPropertyValue(name); d.style.cssText = ''; return v }");
+    for (const auto& [css, values] : kValues) {
+        std::string quoted;
+        for (const char c : css) (c == '`' || c == '\\' ? quoted += '\\' : quoted) += c;
+        for (size_t at = 0; at < values.size();) {
+            const size_t end = values.find('\n', at), colon = values.find(": ", at) < end ? values.find(": ", at) : values.find(':', at);
+            const std::string name(values.substr(at, colon - at)), want(values.substr(std::min(end, colon + 2), end - std::min(end, colon + 2)));
+            CHECK(p.is("value(`" + quoted + "`, '" + name + "')", want));
+            at = end + 1;
+        }
+    }
+}
+
+// The list of names, and values of elements without a style of their own
+void test_plain_elements() {
+    Page p("<body><div id=d>x</div><a id=a href=x>x</a><button id=b>x</button>");
+    CHECK(p.is("const s = getComputedStyle(d), names = [...s]; [s.length > 240, names.length === s.length, names.every(n => s.getPropertyValue(n) !== undefined), names.includes('gap'), names.includes('row-gap'), names.includes('cursor')].join()",
+               "true,true,true,false,true,true"));
+    CHECK(p.is("[s.fontSize, s.cursor, s.gap, s.alignItems, s.justifyContent, s.appearance, s.content, s.zIndex, s.flex, s.inset].join('|')", "16px|auto|normal|normal|normal|none|normal|auto|0 1 auto|auto"));
+    CHECK(p.is("const t = getComputedStyle(b); [t.cursor, t.textAlign, t.appearance, t.boxSizing, t.display, getComputedStyle(a).cursor, getComputedStyle(a).textDecorationLine].join('|')", "default|center|auto|border-box|inline-block|pointer|underline"));
+}
+
+} // namespace
+
+void run_computed_style_tests() {
+    test_values();
+    test_plain_elements();
+}

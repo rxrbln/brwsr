@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/css.h"
+#include "css/computed_names.h"
 #include "css/invalidation.h"
 #include "css/style.h"
 #include "core/str.h"
@@ -2788,15 +2789,11 @@ PropId lookup_prop_id(std::string_view p) {
 static PropId lookup_box_prop_id(std::string_view p) {
     switch (p[0]) {
     case '-':
-        if (p == "-webkit-appearance") return PropId::Appearance;
         if (p == "-webkit-background-clip") return PropId::WebkitBackgroundClip;
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
         if (p == "-moz-tab-size") return PropId::TabSize;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
-        if (p == "-webkit-column-break-inside") return PropId::BreakInside;
-        for (const std::string_view same : {"-webkit-animation", "-webkit-transform", "-webkit-transition", "-webkit-perspective", "-webkit-backface-visibility"})
-            if (p.starts_with(same)) return lookup_prop_id(p.substr(8));
-        if (p.starts_with("-webkit-mask") && is_mask_property(p.substr(8))) return PropId::SvgStyle;
+        if (const std::string_view name = property_name(p); name != p) return lookup_prop_id(name);
         return PropId::Unknown;
     case 'a':
         if (p == "align-items") return PropId::AlignItems;
@@ -3086,7 +3083,6 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "transform") return PropId::Transform;
         if (p == "translate") return PropId::Translate;
         if (p == "transform-origin") return PropId::TransformOrigin;
-        if (p == "transform-box") return PropId::SvgStyle;
         if (p == "transform-style") return PropId::TransformStyle;
         if (p == "transition") return PropId::Transition;
         if (p == "transition-duration") return PropId::TransitionDuration;

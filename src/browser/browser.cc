@@ -11,6 +11,7 @@
 #include "core/stack.h"
 #include "core/str.h"
 #include "core/thread_pool.h"
+#include "css/computed_names.h"
 #include "gfx/paint.h"
 #include "gfx/svg_file.h"
 #include "html/form_values.h"
@@ -1822,7 +1823,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_font_handler([this](Document& doc, JsEngine::FontQuery& q) { return script_font(doc, q); });
     _js.set_observer_handlers({[this](Node& n, JsEngine::BoxSizes& out) { return box_sizes(n, out); },
                                [this](Node& n, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out) { return intersection(n, root, margins, out); }});
-    _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
+    auto longhand = [this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
         // Disconnected elements have no rendered box or document style; never trigger a full restyle for them.
         if (!n->connected) return false;
@@ -1916,15 +1917,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         const float vh = _layout_h > 0.0f ? _layout_h : static_cast<float>(_h);
 
         auto fmt_num = [](float v) -> std::string {
-            if (!std::isfinite(v) || std::fabs(v) < 1e-4f) return "0";
+            if (!std::isfinite(v) || std::fabs(v) < 1e-6f) return "0";
             float r = std::round(v);
-            if (std::fabs(v - r) < 1e-3f) return std::to_string(static_cast<long long>(r));
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.4f", static_cast<double>(v));
-            std::string s(buf);
-            while (s.size() > 1 && s.back() == '0') s.pop_back();
-            if (!s.empty() && s.back() == '.') s.pop_back();
-            return s;
+            if (std::fabs(v - r) < (std::fabs(v) < 1.0f ? 1e-6f : 1e-3f)) return std::to_string(static_cast<long long>(r));
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), std::fabs(v) < 1e5f ? "%.6g" : "%.0f", static_cast<double>(v));
+            return buf;
         };
         auto fmt_px = [&](float v) -> std::string { return fmt_num(v) + "px"; };
         auto fmt_len = [&](const Length& l) { return computed_length_text(l, st.font_size, root_font_px, vw, vh); };
@@ -1965,6 +1963,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case Display::TableColumn: out = "table-column"; break;
             case Display::ListItem:    out = "list-item"; break;
             }
+            if (const std::string* said = st.svg.find("display")) out = *said;
             // CSS Display 3 2.7: boxes that leave the lines, and items of flex and grid, are blocks
             if (st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed || is_item()) {
                 if (out == "inline" || out == "inline-block") out = "block";
@@ -1973,7 +1972,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
-        if (prop == "visibility") { out = st.visible ? "visible" : "hidden"; return true; }
+        if (prop == "visibility") { out = st.visible ? "visible" : st.svg.find("visibility") ? "collapse" : "hidden"; return true; }
         if (prop == "opacity") { out = fmt_num(st.opacity); return true; }
         if (prop == "position") {
             switch (st.position) {
@@ -1995,13 +1994,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         const Rect whole = box ? box->border_box : Rect{};
         auto absolute = [&](std::string_view url) { return ascii_ieq(url.substr(0, 5), "data:") ? std::string(url) : Url::resolve(this->base_url(), url).str(); };
         if (painted_property_text(st, prop, rendered ? &whole : nullptr, absolute, out)) return true;
-        if (tracks && box && box->grid_tracks) {
-            const std::vector<float>& sizes = prop == "grid-template-columns" ? box->grid_tracks->first : box->grid_tracks->second;
-            for (const float size : sizes) out += (out.empty() ? "" : " ") + fmt_px(size);
-            if (out.empty()) out = "none";
+        if (tracks) {
+            const bool rows = prop == "grid-template-rows";
+            out = grid_tracks_text(st, rows, !box || !box->grid_tracks ? nullptr : rows ? &box->grid_tracks->second : &box->grid_tracks->first);
             return true;
         }
-        if (tracks && (prop == "grid-template-columns" ? st.grid_cols : st.grid_rows).empty()) { out = "none"; return true; }
         if (prop == "font-family") {
             std::string names;
             if (st.font_families)
@@ -2039,7 +2036,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "justify-content" || prop == "align-content") {
             const JustifyContent v = prop == "align-content" ? st.align_content : st.justify_content;
             switch (plain_align(v)) {
-            case JustifyContent::Stretch:      out = "normal"; break;
+            case JustifyContent::Stretch:      out = st.align_words & (prop == "align-content" ? kAlignContentWord : kJustifyContentWord) ? "stretch" : "normal"; break;
             case JustifyContent::FlexStart:    out = "flex-start"; break;
             case JustifyContent::FlexEnd:      out = "flex-end"; break;
             case JustifyContent::Start:        out = "start"; break;
@@ -2056,8 +2053,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (prop == "align-items" || prop == "align-self" || prop == "justify-items" || prop == "justify-self") {
             const AlignItems v = prop == "align-self" ? st.align_self : prop == "justify-items" ? st.justify_items : prop == "justify-self" ? st.justify_self : st.align_items;
+            const bool item = prop.ends_with("-self");
+            const bool word = st.align_words & (prop == "align-self" ? kAlignSelfWord : prop == "justify-items" ? kJustifyItemsWord : prop == "justify-self" ? kJustifySelfWord : kAlignItemsWord);
             switch (plain_align(v)) {
-            case AlignItems::Stretch:      out = "stretch"; break;
+            case AlignItems::Stretch:      out = item || word ? "stretch" : "normal"; break;
             case AlignItems::FlexStart:    out = "flex-start"; break;
             case AlignItems::FlexEnd:      out = "flex-end"; break;
             case AlignItems::Start:        out = "start"; break;
@@ -2067,7 +2066,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case AlignItems::Center:       out = "center"; break;
             case AlignItems::Baseline:     out = "baseline"; break;
             case AlignItems::LastBaseline: out = "last baseline"; break;
-            case AlignItems::Auto:         out = prop.ends_with("-self") ? "auto" : "normal"; break;
+            case AlignItems::Auto:         out = item && !word ? "auto" : "normal"; break;
             }
             if (is_safe_align(v)) out = "safe " + out;
             return true;
@@ -2080,6 +2079,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case TextAlign::Left:
             default:                out = st.text_align_set ? "left" : "start"; break;
             }
+            if (st.block_align != BlockAlign::None) out = "-webkit-" + out;
             return true;
         }
         if (prop == "text-decoration-line") {
@@ -2288,7 +2288,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             for (const auto& p : *st.content_parts) out += (out.empty() ? "" : " ") + (p.url.empty() ? "\"" + p.text + "\"" : "url(\"" + p.url + "\")");
             return true;
         }
-        if (prop == "content") { out = st.has_content ? ("\"" + st.content + "\"") : "none"; return true; }
+        if (prop == "content") { out = st.has_content ? "\"" + st.content + "\"" : pseudo.empty() ? "normal" : "none"; return true; }
         if (prop == "transform") {
             if (st.transforms.empty() || !rendered) {
                 out = "none";
@@ -2303,6 +2303,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return true;
         }
         return false;
+    };
+    _js.set_computed_style_query([longhand](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
+        return computed_text(prop, [&](std::string_view part, std::string& text) { return longhand(n, part, pseudo, text); }, out);
     });
     _js.set_enumerate_devices_handler([this]() -> std::string {
         return _media_session.enumerate_devices_json();

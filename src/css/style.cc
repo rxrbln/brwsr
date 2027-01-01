@@ -1498,18 +1498,28 @@ std::pair<std::string_view, std::string_view> split_placement(std::string_view v
 // False when the value is not one of the property; the style is as before then
 bool apply_alignment(PropId pid, std::string_view val, ComputedStyle& st) {
     const auto [a, j] = split_placement(val);
+    const auto said = [&](uint8_t bit, std::string_view part) {
+        const bool item = bit >= kAlignSelfWord, on = ascii_ieq(part, item ? "normal" : "stretch");
+        st.align_words = static_cast<uint8_t>(on ? st.align_words | bit : st.align_words & ~bit);
+    };
+    const auto one = [&](uint8_t bit, bool valid) {
+        if (valid) said(bit, trim_view(val));
+        return valid;
+    };
     switch (pid) {
-    case PropId::JustifyContent: return parse_distribution(val, true, st.justify_content);
-    case PropId::AlignContent: return parse_distribution(val, false, st.align_content);
-    case PropId::AlignItems: return parse_alignment(val, AlignItems::Stretch, false, st.align_items);
-    case PropId::JustifyItems: return parse_alignment(val, AlignItems::Stretch, true, st.justify_items);
-    case PropId::AlignSelf: return parse_alignment(val, AlignItems::Auto, false, st.align_self);
-    case PropId::JustifySelf: return parse_alignment(val, AlignItems::Auto, true, st.justify_self);
+    case PropId::JustifyContent: return one(kJustifyContentWord, parse_distribution(val, true, st.justify_content));
+    case PropId::AlignContent: return one(kAlignContentWord, parse_distribution(val, false, st.align_content));
+    case PropId::AlignItems: return one(kAlignItemsWord, parse_alignment(val, AlignItems::Stretch, false, st.align_items));
+    case PropId::JustifyItems: return one(kJustifyItemsWord, parse_alignment(val, AlignItems::Stretch, true, st.justify_items));
+    case PropId::AlignSelf: return one(kAlignSelfWord, parse_alignment(val, AlignItems::Auto, false, st.align_self));
+    case PropId::JustifySelf: return one(kJustifySelfWord, parse_alignment(val, AlignItems::Auto, true, st.justify_self));
     case PropId::PlaceContent: {
         JustifyContent ac = st.align_content, jc = st.justify_content;
         if (!parse_distribution(a, false, ac) || !parse_distribution(j, true, jc)) return false;
         st.align_content = ac;
         st.justify_content = jc;
+        said(kAlignContentWord, a);
+        said(kJustifyContentWord, j);
         return true;
     }
     default: {
@@ -1519,10 +1529,31 @@ bool apply_alignment(PropId pid, std::string_view val, ComputedStyle& st) {
         if (!parse_alignment(a, other, false, al) || !parse_alignment(j, other, true, ju)) return false;
         (self ? st.align_self : st.align_items) = al;
         (self ? st.justify_self : st.justify_items) = ju;
+        said(self ? kAlignSelfWord : kAlignItemsWord, a);
+        said(self ? kJustifySelfWord : kJustifyItemsWord, j);
         return true;
     }
     }
 }
+
+// Properties with a field that says less than their text, by their name in the table of texts
+std::string_view text_name(PropId pid) {
+    switch (pid) {
+    case PropId::Appearance: return "appearance";
+    case PropId::AspectRatio: return "aspect-ratio";
+    case PropId::BreakInside: return "break-inside";
+    case PropId::Clip: return "clip";
+    case PropId::Contain: return "contain";
+    case PropId::Display: return "display";
+    case PropId::FontFeatureSettings: return "font-feature-settings";
+    case PropId::Isolation: return "isolation";
+    case PropId::PointerEvents: return "pointer-events";
+    case PropId::Visibility: return "visibility";
+    case PropId::WillChange: return "will-change";
+    default: return {};
+    }
+}
+void apply_svg_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop, std::string_view val, float root_font, float vw, float vh);
 
 // CSS Logical 1: the property that a logical one means with this direction, or the two of a pair
 struct PhysicalProp { PropId first, second = PropId::Unknown; };
@@ -1578,6 +1609,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     const PhysicalProp physical = physical_prop(pid, st);
     if (physical.second != PropId::Unknown) apply_css_wide_keyword(st, parent, physical.second, kw);
     pid = physical.first;
+    if (const std::string_view text = text_name(pid); !text.empty())
+        apply_svg_decl(st, parent, text, kw == CssWideKw::Inherit ? "inherit" : kw == CssWideKw::Initial ? "initial" : "unset", 16.0f, 0.0f, 0.0f);
     static const ComputedStyle initial;
     const ComputedStyle& inh = parent ? *parent : initial;
     const ComputedStyle& reset_src = (kw == CssWideKw::Inherit) ? inh : initial;
@@ -1586,6 +1619,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     auto reset = [&](auto... f) { ((st.*f = reset_src.*f), ...); };
     auto inherit = [&](auto... f) { ((st.*f = inh_src.*f), ...); };
     using S = ComputedStyle;
+    const auto align_word = [&](int bits) { st.align_words = static_cast<uint8_t>((st.align_words & ~bits) | (reset_src.align_words & bits)); };
     const auto reset_border = [&](bool width, bool style, bool color) {
         const bool inherited = kw == CssWideKw::Inherit;
         for (size_t i = 0; i < 4; ++i) {
@@ -1841,15 +1875,15 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::FlexDirection: reset(&S::flex_dir); break;
     case PropId::FlexWrap: reset(&S::flex_wrap); break;
     case PropId::FlexFlow: reset(&S::flex_dir, &S::flex_wrap); break;
-    case PropId::JustifyContent: reset(&S::justify_content); break;
-    case PropId::AlignContent: reset(&S::align_content); break;
-    case PropId::PlaceContent: reset(&S::justify_content, &S::align_content); break;
-    case PropId::AlignItems: reset(&S::align_items); break;
-    case PropId::JustifyItems: reset(&S::justify_items); break;
-    case PropId::PlaceItems: reset(&S::align_items, &S::justify_items); break;
-    case PropId::AlignSelf: reset(&S::align_self); break;
-    case PropId::JustifySelf: reset(&S::justify_self); break;
-    case PropId::PlaceSelf: reset(&S::align_self, &S::justify_self); break;
+    case PropId::JustifyContent: reset(&S::justify_content); align_word(kJustifyContentWord); break;
+    case PropId::AlignContent: reset(&S::align_content); align_word(kAlignContentWord); break;
+    case PropId::PlaceContent: reset(&S::justify_content, &S::align_content); align_word(kAlignContentWord | kJustifyContentWord); break;
+    case PropId::AlignItems: reset(&S::align_items); align_word(kAlignItemsWord); break;
+    case PropId::JustifyItems: reset(&S::justify_items); align_word(kJustifyItemsWord); break;
+    case PropId::PlaceItems: reset(&S::align_items, &S::justify_items); align_word(kAlignItemsWord | kJustifyItemsWord); break;
+    case PropId::AlignSelf: reset(&S::align_self); align_word(kAlignSelfWord); break;
+    case PropId::JustifySelf: reset(&S::justify_self); align_word(kJustifySelfWord); break;
+    case PropId::PlaceSelf: reset(&S::align_self, &S::justify_self); align_word(kAlignSelfWord | kJustifySelfWord); break;
     case PropId::Order: reset(&S::order); break;
     case PropId::Flex: reset(&S::flex_grow, &S::flex_shrink, &S::flex_basis); break;
     case PropId::FlexGrow: reset(&S::flex_grow); break;
@@ -2515,7 +2549,7 @@ void apply_svg_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_
 // Masks, and the properties of SVG that have no id of their own
 void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop,
                      std::string_view raw_val, float root_font, float vw, float vh, ExpansionBudget* budget) {
-    if (ascii_istarts_with(prop, "-webkit-")) prop.remove_prefix(8);
+    if (ascii_istarts_with(prop, "-webkit-mask")) prop.remove_prefix(8);
     if (!prop.starts_with("mask") || prop == "mask-type") {
         std::string resolved;
         if (!contains_var(raw_val)) return apply_svg_decl(st, parent, prop, trim_view(raw_val), root_font, vw, vh);
@@ -2754,7 +2788,13 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
 // The keywords of properties that take nothing else; an unknown one makes the declaration invalid
 // CSS Display 3: the one word that means the same as an outer and an inner kind; empty if they do not go together
 std::string_view single_display(std::string_view val) {
-    if (val.find_first_of(" \t\n\f\r") == std::string_view::npos) return val;
+    if (val.find_first_of(" \t\n\f\r") == std::string_view::npos) {
+        static constexpr std::string_view kWords[] = {"block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "inline-table", "table-row", "table-cell",
+                                                      "table-row-group", "table-header-group", "table-footer-group", "table-column", "table-column-group", "table-caption", "list-item",
+                                                      "flow-root", "contents", "none"};
+        if (ascii_ieq(val, "-webkit-flex") || ascii_ieq(val, "-webkit-inline-flex")) val.remove_prefix(8);
+        return std::any_of(std::begin(kWords), std::end(kWords), [&](std::string_view w) { return ascii_ieq(w, val); }) ? val : std::string_view{};
+    }
     std::string_view outer, inner;
     bool item = false;
     for (auto tok : split_ws(val)) {
@@ -2854,6 +2894,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     const UnitlessScope unitless(use == LengthUse::Quirky && g_container_units && g_container_units->node->owner_doc && g_container_units->node->owner_doc->quirks);
     if (use != LengthUse::Other && !g_unitless_px && has_plain_number(val)) return;
     const float fp = st.font_size;
+    if (const std::string_view name = text_name(pid); !name.empty()) {
+        const bool by_field = pid == PropId::Display || pid == PropId::Visibility; // the table has the words that the field lacks
+        const std::string_view text = pid == PropId::Display ? single_display(val) : val;
+        if (text.empty()) return;
+        std::string rest;
+        if (by_field && !parse_svg_property(name, text, fp, root_font, vw, vh, rest)) st.svg.set(name, nullptr);
+        else apply_svg_decl(st, parent, name, text, root_font, vw, vh);
+    }
     auto transform_length = [&](const Length& l) {
         using U = Length::Unit;
         return l.unit == U::Em || l.unit == U::Rem || l.unit == U::Vw || l.unit == U::Vh ? Length::px(l.resolve(0.0f, fp, root_font, vw, vh)) : l;
@@ -6901,10 +6949,19 @@ void CustomPropMap::erase_local(std::string_view key) {
     }
 }
 
+// A name of font-family as getComputedStyle() gives it: in quotes unless it is one identifier
+static std::string family_text(std::string_view name, bool quoted) {
+    if (quoted) name = trim_view(name.substr(1, name.size() - 2));
+    const auto plain = [](char c) { return is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '_' || static_cast<unsigned char>(c) >= 0x80; };
+    if (!is_ascii_digit(name[0]) && std::all_of(name.begin(), name.end(), plain)) return std::string(name);
+    return '"' + std::string(name) + '"';
+}
+
 void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack) {
     // Split on top-level commas respecting quotes
     std::vector<std::string> names;
+    std::string text;
     bool has_explicit_generic = false;
     bool has_hint_generic = false;
     FontFamily explicit_generic = FontFamily::Sans;
@@ -6937,6 +6994,7 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                                   (trimmed.front() == '\'' && trimmed.back() == '\'')));
         std::string norm = normalize_font_family_name(trimmed);
         if (norm.empty()) continue;
+        text += (text.empty() ? "" : ", ") + family_text(trimmed, was_quoted);
 
         bool is_generic_kw = false;
         if (!was_quoted) {
@@ -6997,7 +7055,9 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     if (names.empty()) {
         out_stack.reset();
     } else {
-        out_stack = make_font_family_list(std::move(names), has_explicit_generic);
+        auto list = std::make_shared<FontFamilyList>(*make_font_family_list(std::move(names), has_explicit_generic));
+        list->text = std::move(text);
+        out_stack = std::move(list);
     }
 }
 
@@ -7032,9 +7092,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     };
     switch (pid) {
     case PropId::Display:
-        val = single_display(val);
-        return one_of({"block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "inline-table", "table-row", "table-cell", "table-row-group",
-                       "table-header-group", "table-footer-group", "table-column", "table-column-group", "table-caption", "list-item", "flow-root", "contents", "none"});
+        return !single_display(val).empty();
     case PropId::Position: return one_of({"static", "relative", "absolute", "fixed", "sticky"});
     case PropId::TextWrap: return one_of({"wrap", "nowrap", "balance"});
     case PropId::ZIndex:

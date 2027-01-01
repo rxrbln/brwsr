@@ -54,7 +54,10 @@ std::string length(const Length& l, float font, float root = 16.0f, float vw = 0
     case Length::Unit::MinContent: return "min-content";
     case Length::Unit::FitContent: return "fit-content";
     case Length::Unit::Percent: return number(l.value) + "%";
-    case Length::Unit::Calc: return math_text(l.math ? l.math.expr() : MathExpr{{MathOp::Kind::Push, 0, l.calc_pct, l.value}});
+    case Length::Unit::Fr: return number(l.value) + "fr";
+    case Length::Unit::Calc:
+        if (!l.math && l.value == 0.0f) return number(l.calc_pct) + "%";
+        return math_text(l.math ? l.math.expr() : MathExpr{{MathOp::Kind::Push, 0, l.calc_pct, l.value}});
     default: return px(l.resolve(0.0f, font, root, vw, vh));
     }
 }
@@ -108,6 +111,7 @@ std::string gradient(const CssGradient& g, float font) {
 
 std::string image(const FillImage& i, float font, const std::function<std::string(std::string_view)>& absolute) {
     if (i.gradient.type != CssGradient::Type::None) return gradient(i.gradient, font);
+    if (!i.element.empty()) return "url(" + quoted("#" + i.element) + ")";
     return i.url.empty() ? "none" : "url(" + quoted(absolute(i.url)) + ")";
 }
 
@@ -131,6 +135,60 @@ std::string box(FillBox b) {
     return kNames[static_cast<size_t>(b)];
 }
 
+std::string track(const GridTrack& t, float font) {
+    if (t.is_minmax) return "minmax(" + length(t.min_len, font) + ", " + length(t.max_len, font) + ")";
+    return t.max_len.unit == Length::Unit::FitContent && !t.min_len.is_auto() && t.min_len != t.max_len ? "fit-content(" + length(t.min_len, font) + ")" : length(t.max_len, font);
+}
+
+std::string line_names(const GridLineNameList& names, size_t i) {
+    if (i >= names.size() || names[i].empty()) return {};
+    return "[" + list(names[i], " ", [](const std::string& n) { return n; }) + "]";
+}
+
+// The tracks that the style gives, or the used `sizes` of the box
+std::string tracks(const std::vector<GridTrack>& own, const GridLineNameList& names, const GridAutoRepeat& repeat, bool subgrid, const std::vector<float>* sizes, float font) {
+    std::string out = subgrid && !sizes ? "subgrid" : "";
+    const auto add = [&](const std::string& s) { if (!s.empty()) out += (out.empty() ? "" : " ") + s; };
+    const size_t n = sizes ? sizes->size() : own.size(), repeated = sizes ? 0 : repeat.tracks.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (repeated && i == repeat.at) {
+            add(std::string("repeat(") + (repeat.fit ? "auto-fit, " : "auto-fill, ") + list(repeat.tracks, " ", [&](const GridTrack& t) { return track(t, font); }) + ")");
+            i += repeated * repeat.count - 1;
+            continue;
+        }
+        add(line_names(names, i));
+        add(sizes ? px((*sizes)[i]) : track(own[i], font));
+    }
+    if (n) add(line_names(names, n));
+    return out.empty() ? "none" : out;
+}
+
+std::string grid_line(const GridLine& l) {
+    if (l.is_auto()) return "auto";
+    std::string out = l.is_span() ? "span" : "";
+    const auto add = [&](const std::string& s) { out += (out.empty() ? "" : " ") + s; };
+    if (l.is_span() && (l.span != 1 || l.name.empty())) add(number(static_cast<float>(l.span)));
+    if (l.is_line() && l.line != 0) add(number(static_cast<float>(l.line)));
+    if (!l.name.empty()) add(l.name);
+    return out;
+}
+
+// A line of names for each row, a dot where there is no area
+std::string grid_areas(const GridAreas& areas) {
+    std::vector<std::vector<std::string>> cells;
+    size_t columns = 0;
+    for (const auto& [name, r] : areas) columns = std::max(columns, static_cast<size_t>(r.col_start - 1 + r.col_span));
+    for (const auto& [name, r] : areas) {
+        const size_t top = static_cast<size_t>(r.row_start - 1), left = static_cast<size_t>(r.col_start - 1);
+        const size_t bottom = top + static_cast<size_t>(r.row_span), right = left + static_cast<size_t>(r.col_span);
+        if (cells.size() < bottom) cells.resize(bottom, std::vector<std::string>(columns, "."));
+        for (size_t y = top; y < bottom; ++y)
+            for (size_t x = left; x < right; ++x) cells[y][x] = name;
+    }
+    if (cells.empty()) return "none";
+    return list(cells, " ", [](const auto& row) { return "\"" + list(row, " ", [](const std::string& n) { return n; }) + "\""; });
+}
+
 // The longhands that background and mask have in common, by the name without its prefix
 bool fill_text(const FillStyleRef& ref, bool mask, std::string_view name, float font, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
     static const FillStyle none;
@@ -148,6 +206,14 @@ bool fill_text(const FillStyleRef& ref, bool mask, std::string_view name, float 
     if (name == "clip") return text(f.clips, "border-box", box);
     if (name == "position-x") return text(f.pos_x, "0%", [&](const Length& l) { return length(l, font); });
     if (name == "position-y") return text(f.pos_y, "0%", [&](const Length& l) { return length(l, font); });
+    if (name == "composite") {
+        static constexpr const char* kNames[] = {"add", "subtract", "intersect", "exclude"};
+        return text(f.composites, "add", [](MaskComposite c) { return std::string(kNames[static_cast<size_t>(c)]); });
+    }
+    if (name == "mode") {
+        static constexpr const char* kNames[] = {"match-source", "alpha", "luminance"};
+        return text(f.modes, "match-source", [](MaskMode m) { return std::string(kNames[static_cast<size_t>(m)]); });
+    }
     if (name != "position") return false;
     out.clear();
     for (size_t i = 0; i < std::max<size_t>(1, std::max(f.pos_x.size(), f.pos_y.size())); ++i)
@@ -243,9 +309,48 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
         static constexpr const char* kNames[] = {"none", "left", "right", "both"};
         return kNames[static_cast<size_t>(st.clear_mode)];
     }
-    if (prop == "aspect-ratio") return st.aspect_ratio > 0.0f ? number(st.aspect_ratio) + " / 1" : "auto";
     if (prop == "table-layout") return st.table_layout_fixed ? "fixed" : "auto";
     if (prop == "column-count") return st.column_count > 0 ? number(static_cast<float>(st.column_count)) : "auto";
+    if (prop == "column-width") return length(st.column_width, font);
+    if (prop == "column-rule-width") return px(st.column_rule_style == BorderStyle::None || st.column_rule_style == BorderStyle::Hidden ? 0.0f : st.column_rule_width);
+    if (prop == "column-rule-style") return style_name(st.column_rule_style);
+    if (prop == "column-rule-color") return css_color_text(st.column_rule_color_set ? st.column_rule_color : st.color);
+    if (prop == "column-span") return st.column_span_all ? "all" : "none";
+    if (prop == "line-clamp") return st.line_clamp > 0 ? std::to_string(st.line_clamp) : "none";
+    if (prop == "text-fill-color") return css_color_text(st.color);
+    if (prop == "list-style-position") return st.list_style_inside ? "inside" : "outside";
+    if (prop == "font-variant-ligatures") return st.no_ligatures & 1 ? "none" : "normal";
+    if (prop == "word-break") {
+        static constexpr const char* kNames[] = {"normal", "keep-all", "break-all", "break-word"};
+        return kNames[static_cast<size_t>(st.word_break)];
+    }
+    if (prop == "overflow-wrap") {
+        static constexpr const char* kNames[] = {"normal", "break-word", "anywhere"};
+        return kNames[static_cast<size_t>(st.overflow_wrap)];
+    }
+    if (prop == "text-align-last") {
+        static constexpr const char* kNames[] = {"left", "center", "right", "justify", "auto"};
+        return kNames[static_cast<size_t>(st.text_align_last)];
+    }
+    if (prop == "white-space-collapse") {
+        const bool keep = st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::PreWrap;
+        return keep ? "preserve" : st.white_space == WhiteSpace::PreLine ? "preserve-breaks" : "collapse";
+    }
+    if (prop == "text-wrap-mode") return st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::NoWrap ? "nowrap" : "wrap";
+    if (prop == "counter-reset" || prop == "counter-increment") {
+        const auto& counters = prop == "counter-reset" ? st.counter_reset : st.counter_increment;
+        return counters.empty() ? "none" : list(counters, " ", [](const auto& c) { return c.first + " " + std::to_string(c.second); });
+    }
+    if (prop == "grid-auto-flow") return st.grid_auto_flow_col ? (st.grid_auto_flow_dense ? "column dense" : "column") : st.grid_auto_flow_dense ? "dense" : "row";
+    if (prop == "grid-auto-rows" || prop == "grid-auto-columns") {
+        const auto& sizes = prop == "grid-auto-rows" ? st.grid_auto_rows : st.grid_auto_cols;
+        return sizes.empty() ? "auto" : list(sizes, " ", [&](const GridTrack& t) { return track(t, font); });
+    }
+    if (prop == "grid-template-areas") return grid_areas(st.grid_areas);
+    if (prop == "grid-row-start") return grid_line(st.grid_row_start);
+    if (prop == "grid-row-end") return grid_line(st.grid_row_end);
+    if (prop == "grid-column-start") return grid_line(st.grid_col_start);
+    if (prop == "grid-column-end") return grid_line(st.grid_col_end);
     if (prop == "fill") return st.svg_fill_current ? css_color_text(st.color) : st.svg_fill.transparent() ? "none" : css_color_text(st.svg_fill);
     return {};
 }
@@ -265,6 +370,11 @@ std::string css_color_text(Color c) {
 }
 
 std::string computed_length_text(const Length& l, float font, float root, float vw, float vh) { return length(l, font, root, vw, vh); }
+
+std::string grid_tracks_text(const ComputedStyle& st, bool rows, const std::vector<float>* sizes) {
+    return rows ? tracks(st.grid_rows, st.grid_row_lines, st.grid_rows_repeat, st.grid_subgrid_rows, sizes, st.font_size)
+                : tracks(st.grid_cols, st.grid_col_lines, st.grid_cols_repeat, st.grid_subgrid_cols, sizes, st.font_size);
+}
 
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
     const float font = st.font_size;
@@ -309,6 +419,10 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, const
     }
     else if (prop == "letter-spacing") out = st.letter_spacing == 0.0f ? "normal" : px(st.letter_spacing);
     else if (prop == "font-family") {
+        if (st.font_families && !st.font_families->text.empty()) {
+            out = st.font_families->text;
+            return true;
+        }
         const char* generic = st.font_family == FontFamily::Serif ? "serif" : st.font_family == FontFamily::Mono ? "monospace" : "sans-serif";
         out = !st.font_families ? generic : list(st.font_families->names, ", ", [](const std::string& n) { return n.find(' ') == std::string::npos ? n : quoted(n); });
         if (st.font_families && st.font_families->generic) out += std::string(", ") + generic;

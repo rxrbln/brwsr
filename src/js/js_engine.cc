@@ -8,6 +8,7 @@
 #include "core/str.h"
 #include "core/thread_pool.h"
 #include "core/url.h"
+#include "css/computed_names.h"
 #include "css/css.h"
 #include "css/declaration_text.h"
 #include "css/invalidation.h"
@@ -10679,44 +10680,8 @@ R"JS(
   G.focus = function() {}; G.blur = function() {};
   G.alert = function() {}; G.confirm = function() { return false; };
   G.prompt = function() { return null; }; G.print = function() {};
-  const _cssInitialDefaults = {
-    'padding': '0px', 'padding-top': '0px', 'padding-right': '0px', 'padding-bottom': '0px', 'padding-left': '0px',
-    'margin': '0px', 'margin-top': '0px', 'margin-right': '0px', 'margin-bottom': '0px', 'margin-left': '0px',
-    'border-top-width': '0px', 'border-right-width': '0px', 'border-bottom-width': '0px', 'border-left-width': '0px',
-    'top': 'auto', 'right': 'auto', 'bottom': 'auto', 'left': 'auto',
-    'position': 'static', 'visibility': 'visible', 'opacity': '1',
-    'background-color': 'rgba(0, 0, 0, 0)', 'color': 'rgb(0, 0, 0)',
-    'font-size': '16px', 'line-height': 'normal', 'transform': 'none', 'z-index': 'auto',
-    'overflow': 'visible', 'overflow-x': 'visible', 'overflow-y': 'visible', 'box-sizing': 'content-box'
-  };
   function _camelToKebab(k) {
     return String(k).replace(/^webkit(?=[A-Z])/, '-webkit').replace(/[A-Z]/g, m => '-' + m.toLowerCase());
-  }
-  // CSSOM 6.7.2: shorthands are made of their parts; sides are left out when they repeat
-  const _cssSides = ['top', 'right', 'bottom', 'left'];
-  const _cssShorthands = {
-    'padding': _cssSides.map(s => 'padding-' + s), 'margin': _cssSides.map(s => 'margin-' + s), 'inset': _cssSides,
-    'scroll-padding': _cssSides.map(s => 'scroll-padding-' + s), 'scroll-margin': _cssSides.map(s => 'scroll-margin-' + s),
-    'border-width': _cssSides.map(s => 'border-' + s + '-width'), 'border-style': _cssSides.map(s => 'border-' + s + '-style'),
-    'border-color': _cssSides.map(s => 'border-' + s + '-color'),
-    'outline': ['outline-color', 'outline-style', 'outline-width'], 'flex-flow': ['flex-direction', 'flex-wrap'],
-    'list-style': ['list-style-position', 'list-style-image', 'list-style-type'], 'columns': ['column-width', 'column-count'],
-    'place-content': ['align-content', 'justify-content'], 'place-items': ['align-items', 'justify-items'], 'place-self': ['align-self', 'justify-self']
-  };
-  for (const s of _cssSides) _cssShorthands['border-' + s] = ['width', 'style', 'color'].map(p => 'border-' + s + '-' + p);
-  function _readCssShorthand(el, ps, k) {
-    if (k === 'border') {
-      const v = _cssSides.map(s => _readCssShorthand(el, ps, 'border-' + s));
-      return v.every(x => x === v[0]) ? v[0] : '';
-    }
-    const parts = _cssShorthands[k].map(p => _readComputedStyleProp(el, ps, p));
-    if (parts.includes('')) return '';
-    if (parts.length === 4) {
-      if (parts[3] === parts[1]) parts.pop();
-      if (parts.length === 3 && parts[2] === parts[0]) parts.pop();
-      if (parts.length === 2 && parts[1] === parts[0]) parts.pop();
-    } else if (k.startsWith('place-') && parts[0] === parts[1]) parts.pop();
-    return parts.join(' ');
   }
   function _readComputedStyleProp(el, ps, rawName) {
     const name = String(rawName || '');
@@ -10724,21 +10689,10 @@ R"JS(
     if (k === 'css-float') k = 'float';
     if (k.startsWith('webkit-')) k = '-' + k;
     if (!el || !el.isConnected) return ''; // CSSOM View 9: no values outside of the document
-    if (k === 'border' || Object.prototype.hasOwnProperty.call(_cssShorthands, k)) return _readCssShorthand(el, ps, k);
-    let cv = '';
-    if (el && typeof _H.__brwsr_computed_style === 'function') {
-      const rawCv = _H.__brwsr_computed_style(el, k, ps);
-      if (rawCv !== undefined && rawCv !== null) cv = String(rawCv);
-    }
-    if (cv !== '') return cv;
-    if (!ps && el && el.style) {
-      const st = el.style;
-      const v = st.getPropertyValue ? st.getPropertyValue(k) : st[rawName];
-      if (v !== undefined && v !== null && v !== '') return String(v);
-    }
-    if (k in _cssInitialDefaults) return _cssInitialDefaults[k];
-    return '';
+    const v = _H.__brwsr_computed_style(el, k, ps);
+    return v === null || v === undefined ? '' : String(v);
   }
+  const _computedNames = _H.__brwsr_computed_names();
   const _ComputedStyleProto = Object.create(CSSStyleDeclaration.prototype);
   _ComputedStyleProto.getPropertyValue = function(name) { return _readComputedStyleProp(this._el, this._ps, name); };
   const _readOnlyStyle = function(name) {
@@ -10747,11 +10701,15 @@ R"JS(
   _ComputedStyleProto.setProperty = function setProperty() { _readOnlyStyle('setProperty'); };
   _ComputedStyleProto.removeProperty = function removeProperty() { _readOnlyStyle('removeProperty'); };
   _ComputedStyleProto.getPropertyPriority = function getPropertyPriority() { return ''; };
-  _ComputedStyleProto.item = function() { return ''; };
+  _ComputedStyleProto.item = function(i) { return this._el.isConnected && _computedNames[i >>> 0] || ''; };
+  Object.defineProperty(_ComputedStyleProto, 'length', { get() { return this._el.isConnected ? _computedNames.length : 0; }, enumerable: true, configurable: true });
+  Object.defineProperty(_ComputedStyleProto, 'cssText', { get() { return ''; }, set() { _readOnlyStyle('cssText'); }, enumerable: true, configurable: true });
+  _ComputedStyleProto[Symbol.iterator] = function*() { for (let i = 0; i < this.length; i++) yield this.item(i); };
   const _computedStyleHandler = {
     get(target, prop) {
       if (prop in target) return target[prop];
       if (typeof prop === 'symbol') return undefined;
+      if (/^\d+$/.test(prop)) return target.item(prop) || undefined;
       const v = _readComputedStyleProp(target._el, target._ps, prop);
       return v === '' && !_H.__brwsr_css_property(prop) ? undefined : v;
     },
@@ -10762,8 +10720,8 @@ R"JS(
   G.getComputedStyle = function(el, pseudo) {
     if (!(el instanceof G.Element)) throw new TypeError("Failed to execute 'getComputedStyle': parameter 1 is not of type 'Element'");
     const base = Object.create(_ComputedStyleProto);
-    base._el = el || null;
-    base._ps = (pseudo !== undefined && pseudo !== null) ? String(pseudo) : '';
+    Object.defineProperty(base, '_el', { value: el });
+    Object.defineProperty(base, '_ps', { value: pseudo !== undefined && pseudo !== null ? String(pseudo) : '' });
     return new Proxy(base, _computedStyleHandler);
   };
   class MediaQueryList extends G.EventTarget {
@@ -25082,6 +25040,17 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_css_property", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         return argc && is_style_property(style_key_to_css(r->toString(a[0]))) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_css_property"));
+    set_hook(b, rt, "__brwsr_computed_names", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        const auto& names = computed_longhands();
+        JSArray* arr = r->newArray(0);
+        JSVal root = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &root, 1};
+        r->gcTop = &gf;
+        r->arrEnsure(arr, static_cast<u32>(names.size()));
+        for (const std::string_view name : names) arr->data[arr->len++] = fromPtr(TAG_STR, r->newString(std::string(name)));
+        r->gcTop = gf.prev;
+        return root;
+    }, "__brwsr_computed_names"));
     set_hook(b, rt, "__brwsr_computed_style", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->computed_style_query || !(*br->computed_style_query) || argc < 2) return JS_NULL;

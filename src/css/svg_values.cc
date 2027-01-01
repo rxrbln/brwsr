@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "css/svg_values.h"
 
+#include "core/css_math.h"
 #include "core/str.h"
 #include "css/css.h"
 #include "css/style.h"
@@ -10,12 +11,13 @@
 #include <algorithm>
 #include <cstdio>
 #include <iterator>
+#include <utility>
 
 namespace brwsr {
 
 namespace {
 
-enum class Kind : uint8_t { Keyword, Paint, Color, Alpha, Number, Length, Dashes, Reference, Order };
+enum class Kind : uint8_t { Keyword, Paint, Color, Alpha, Number, Length, Dashes, Reference, Order, Ratio, Rect, Contain, Cursor, Features, Names };
 
 struct Property {
     std::string_view name;
@@ -25,25 +27,38 @@ struct Property {
     std::string_view words = {}; // other keywords than the initial one, each with a space behind it
 };
 
-// SVG 2, Filter Effects 1 and Masking 1; sorted
+// SVG 2, Filter Effects 1 and Masking 1, and CSS properties whose fields in the style say less than their text; sorted
 constexpr Property kProperties[] = {
     {"alignment-baseline", Kind::Keyword, false, "auto", "baseline before-edge text-before-edge middle central after-edge text-after-edge ideographic alphabetic hanging mathematical "},
+    {"appearance", Kind::Keyword, false, "none", "auto base-select button checkbox listbox menulist menulist-button meter progress-bar push-button radio searchfield "
+                                                "slider-horizontal square-button textarea textfield "},
+    {"aspect-ratio", Kind::Ratio, false, "auto"},
     {"baseline-shift", Kind::Length, false, "0px", "sub super "},
+    {"break-inside", Kind::Keyword, false, "auto", "avoid avoid-column avoid-page "},
+    {"clip", Kind::Rect, false, "auto"},
     {"clip-rule", Kind::Keyword, true, "nonzero", "evenodd "},
     {"color-interpolation", Kind::Keyword, true, "srgb", "auto linearrgb "},
     {"color-interpolation-filters", Kind::Keyword, true, "linearrgb", "auto srgb "},
+    {"contain", Kind::Contain, false, "none"},
+    {"cursor", Kind::Cursor, true, "auto", "alias all-scroll cell col-resize context-menu copy crosshair default e-resize ew-resize grab grabbing help move n-resize ne-resize "
+                                           "nesw-resize no-drop none not-allowed ns-resize nw-resize nwse-resize pointer progress row-resize s-resize se-resize sw-resize text "
+                                           "vertical-text w-resize wait zoom-in zoom-out "},
+    {"display", Kind::Keyword, false, "", "flow-root inline-table table-column-group table-footer-group table-header-group "},
     {"dominant-baseline", Kind::Keyword, true, "auto", "use-script ideographic alphabetic hanging mathematical central middle text-after-edge text-before-edge "},
     {"fill-opacity", Kind::Alpha, true, "1"},
     {"fill-rule", Kind::Keyword, true, "nonzero", "evenodd "},
     {"flood-color", Kind::Color, false, "rgb(0, 0, 0)"},
     {"flood-opacity", Kind::Alpha, false, "1"},
+    {"font-feature-settings", Kind::Features, true, "normal"},
     {"image-rendering", Kind::Keyword, true, "auto", "pixelated -webkit-optimize-contrast "},
+    {"isolation", Kind::Keyword, false, "auto", "isolate "},
     {"lighting-color", Kind::Color, false, "rgb(255, 255, 255)"},
     {"marker-end", Kind::Reference, true, "none"},
     {"marker-mid", Kind::Reference, true, "none"},
     {"marker-start", Kind::Reference, true, "none"},
     {"mask-type", Kind::Keyword, false, "luminance", "alpha "},
     {"paint-order", Kind::Order, true, "normal"},
+    {"pointer-events", Kind::Keyword, true, "auto", "all bounding-box fill none painted stroke visible visiblefill visiblepainted visiblestroke "},
     {"shape-rendering", Kind::Keyword, true, "auto", "optimizespeed crispedges geometricprecision "},
     {"stop-color", Kind::Color, false, "rgb(0, 0, 0)"},
     {"stop-opacity", Kind::Alpha, false, "1"},
@@ -57,7 +72,10 @@ constexpr Property kProperties[] = {
     {"stroke-width", Kind::Length, true, "1px"},
     {"text-anchor", Kind::Keyword, true, "start", "middle end "},
     {"text-rendering", Kind::Keyword, true, "auto", "optimizespeed optimizelegibility geometricprecision "},
+    {"transform-box", Kind::Keyword, false, "view-box", "border-box content-box fill-box stroke-box "},
     {"vector-effect", Kind::Keyword, false, "none", "non-scaling-stroke "},
+    {"visibility", Kind::Keyword, true, "visible", "collapse "},
+    {"will-change", Kind::Names, false, "auto"},
 };
 
 const Property* find_property(std::string_view name) {
@@ -76,6 +94,7 @@ bool has_word(std::string_view words, std::string_view word) {
 
 // A whole number, of CSS or in percent
 bool whole_number(std::string_view val, bool percent, float& out) {
+    if (is_math_function(val)) return parse_number(val, out);
     const size_t n = scan_css_number(val, out);
     if (n == 0) return false;
     if (percent && val.substr(n) == "%") out /= 100.0f;
@@ -169,7 +188,149 @@ bool parse_order(std::string_view val, std::string& out) {
     return true;
 }
 
+std::vector<std::string_view> words_of(std::string_view val) {
+    std::vector<std::string_view> out;
+    for (size_t i = 0; i < val.size();) {
+        while (i < val.size() && is_ascii_space(val[i])) ++i;
+        const size_t from = i;
+        for (int depth = 0; i < val.size() && (depth > 0 || !is_ascii_space(val[i])); ++i) depth += (val[i] == '(') - (val[i] == ')');
+        if (i > from) out.push_back(val.substr(from, i - from));
+    }
+    return out;
+}
+
+// `auto`, a number or two with a slash between them, or both
+bool parse_ratio(std::string_view val, std::string& out) {
+    std::string spaced;
+    int depth = 0;
+    for (const char c : val) {
+        depth += (c == '(') - (c == ')');
+        spaced += c == '/' && depth == 0 ? " / " : std::string(1, c);
+    }
+    bool automatic = false;
+    std::string numbers;
+    const auto words = words_of(spaced);
+    for (size_t i = 0; i < words.size(); ++i) {
+        float a = 0.0f, b = 1.0f;
+        if (ascii_ieq(words[i], "auto") && !automatic) {
+            automatic = true;
+            continue;
+        }
+        if (!numbers.empty() || !whole_number(words[i], false, a) || a < 0.0f) return false;
+        if (i + 1 < words.size() && words[i + 1] == "/") {
+            if (i + 2 == words.size() || !whole_number(words[i + 2], false, b) || b < 0.0f) return false;
+            i += 2;
+        }
+        numbers = number_text(a) + " / " + number_text(b);
+    }
+    out = automatic && !numbers.empty() ? "auto " + numbers : numbers;
+    return !out.empty();
+}
+
+// rect() of CSS 2, with or without commas
+bool parse_rect(std::string_view val, const SvgLengthText& length, std::string& out) {
+    if (!ascii_istarts_with(val, "rect(") || val.back() != ')') return false;
+    std::string edges(val.substr(5, val.size() - 6));
+    std::replace(edges.begin(), edges.end(), ',', ' ');
+    const auto words = words_of(edges);
+    if (words.size() != 4) return false;
+    out = "rect(";
+    for (size_t i = 0; i < 4; ++i) {
+        std::string one = "auto";
+        if (!ascii_ieq(words[i], "auto") && !length(words[i], one)) return false;
+        out += (i ? ", " : "") + one;
+    }
+    out += ")";
+    return true;
+}
+
+bool parse_contain(std::string_view val, std::string& out) {
+    static constexpr std::string_view kParts[] = {"size", "inline-size", "layout", "style", "paint"};
+    bool on[std::size(kParts)] = {};
+    const auto words = words_of(val);
+    if (words.size() == 1 && (ascii_ieq(val, "strict") || ascii_ieq(val, "content"))) {
+        out = ascii_lower(val);
+        return true;
+    }
+    for (const std::string_view w : words) {
+        const auto it = std::find_if(std::begin(kParts), std::end(kParts), [&](std::string_view p) { return ascii_ieq(p, w); });
+        if (it == std::end(kParts) || std::exchange(on[it - std::begin(kParts)], true)) return false;
+    }
+    if (on[0] && on[1]) return false;
+    out.clear();
+    for (size_t i = 0; i < std::size(kParts); ++i)
+        if (on[i]) (out += out.empty() ? "" : " ") += kParts[i];
+    if (out == "size layout style paint") out = "strict";
+    else if (out == "layout style paint") out = "content";
+    return true;
+}
+
+// Pictures with the place of their point, and a keyword behind them
+bool parse_cursor(std::string_view val, std::string_view known, std::string& out) {
+    std::string text;
+    while (ascii_istarts_with(val, "url(")) {
+        std::string one;
+        const size_t n = parse_reference(val, one), comma = val.find(',', n);
+        if (n == 0 || comma == std::string_view::npos) return false;
+        const auto at = words_of(val.substr(n, comma - n));
+        float v = 0.0f;
+        if (!at.empty() && at.size() != 2) return false;
+        for (const std::string_view w : at) {
+            if (!whole_number(w, false, v)) return false;
+            one += " " + number_text(v);
+        }
+        text += one + ", ";
+        val = trim_view(val.substr(comma + 1));
+    }
+    std::string word = ascii_lower(val);
+    for (const std::string_view same : {"-webkit-grab", "-webkit-grabbing", "-webkit-zoom-in", "-webkit-zoom-out"})
+        if (word == same) word.erase(0, 8);
+    if (word != "auto" && !has_word(known, word)) return false;
+    out = text + word;
+    return true;
+}
+
+// Tags of OpenType with their values, in the order of the tags
+bool parse_features(std::string_view val, std::string& out) {
+    std::vector<std::pair<std::string, std::string>> list;
+    for (size_t from = 0; from <= val.size();) {
+        const size_t comma = std::min(val.find(',', from), val.size());
+        const std::string_view one = trim_view(val.substr(from, comma - from));
+        from = comma + 1;
+        if (one.size() < 6 || (one[0] != '"' && one[0] != '\'') || one[5] != one[0]) return false;
+        const std::string_view value = trim_view(one.substr(6));
+        float v = 1.0f;
+        if (ascii_ieq(value, "off")) v = 0.0f;
+        else if (!value.empty() && !ascii_ieq(value, "on") && !whole_number(value, false, v)) return false;
+        const std::string tag(one.substr(1, 4));
+        list.erase(std::remove_if(list.begin(), list.end(), [&](const auto& o) { return o.first == tag; }), list.end());
+        list.emplace_back(tag, v == 1.0f ? "" : " " + number_text(v));
+    }
+    std::sort(list.begin(), list.end());
+    out.clear();
+    for (const auto& [tag, v] : list) out += (out.empty() ? "\"" : ", \"") + tag + "\"" + v;
+    return true;
+}
+
+// Names with commas between them, as they are written
+bool parse_names(std::string_view val, std::string& out) {
+    out.clear();
+    for (size_t from = 0; from <= val.size();) {
+        const size_t comma = std::min(val.find(',', from), val.size());
+        const std::string_view one = trim_view(val.substr(from, comma - from));
+        from = comma + 1;
+        const auto in_name = [](char c) { return is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '_' || static_cast<unsigned char>(c) >= 0x80; };
+        if (one.empty() || !std::all_of(one.begin(), one.end(), in_name)) return false;
+        out += (out.empty() ? "" : ", ") + ascii_lower(one);
+    }
+    return true;
+}
+
 } // namespace
+
+void add_text_properties(std::vector<std::string_view>& names) {
+    for (const Property& p : kProperties) names.push_back(p.name);
+}
 
 bool is_svg_property(std::string_view name) { return find_property(name) != nullptr; }
 
@@ -231,6 +392,12 @@ bool parse_svg_value(std::string_view name, std::string_view val, const SvgLengt
     case Kind::Dashes: return parse_dashes(val, length, out);
     case Kind::Reference: return parse_reference(val, out) == val.size();
     case Kind::Order: return parse_order(val, out);
+    case Kind::Ratio: return parse_ratio(val, out);
+    case Kind::Rect: return parse_rect(val, length, out);
+    case Kind::Contain: return parse_contain(val, out);
+    case Kind::Cursor: return parse_cursor(val, p->words, out);
+    case Kind::Features: return parse_features(val, out);
+    case Kind::Names: return parse_names(val, out);
     }
     return false;
 }

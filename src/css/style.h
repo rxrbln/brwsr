@@ -89,6 +89,7 @@ struct FontFamilyList {
     uint32_t hash = 0;              // non-zero FNV-1a hash of `names`
     bool ligatures = true;          // off for spaced letters, so that each keeps its place
     uint32_t scope = 0;             // the <iframe> whose @font-face rules count, 0 for the page
+    std::string text;               // computed value of font-family
 
     bool empty() const noexcept { return names.empty(); }
     bool operator==(const FontFamilyList& o) const noexcept {
@@ -454,6 +455,8 @@ struct TextBoxEdge {
 };
 inline constexpr uint8_t kTrimStart = 1, kTrimEnd = 2;
 
+enum AlignWord : uint8_t { kJustifyContentWord = 1, kAlignContentWord = 2, kAlignItemsWord = 4, kJustifyItemsWord = 8, kAlignSelfWord = 16, kJustifySelfWord = 32 };
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
@@ -677,6 +680,7 @@ struct ComputedStyle {
     AlignItems     align_items = AlignItems::Stretch;
     AlignItems     align_self = AlignItems::Auto;
     AlignItems     justify_self = AlignItems::Auto;
+    uint8_t        align_words = 0; // a bit of AlignWord where `stretch` was said for a container, or `normal` for an item
     int            order = 0;
     float          flex_grow = 0.0f;
     float          flex_shrink = 1.0f;
@@ -765,6 +769,8 @@ struct SvgFont {
 void inherit_style(ComputedStyle& st, const ComputedStyle& from);
 // A computed length: percentages and functions of them stay as they are
 std::string computed_length_text(const Length& l, float font, float root, float vw, float vh);
+// grid-template-rows or -columns; `sizes`: what the box has of them
+std::string grid_tracks_text(const ComputedStyle& st, bool rows, const std::vector<float>* sizes);
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box,
                            const std::function<std::string(std::string_view)>& absolute, std::string& out);
 void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env);

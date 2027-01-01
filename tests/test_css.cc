@@ -2766,7 +2766,7 @@ void test_computed_answers() {
     std::string out, err;
     b.js_engine().eval("['a','b','c'].map(i=>{const c=getComputedStyle(document.getElementById(i));return [c.fontFamily,c.textTransform,c.textIndent,c.letterSpacing,"
                        "c.textDecorationLine,c.borderTopStyle,c.borderLeftStyle,c.borderLeftColor,c.listStyleType,c.verticalAlign,c.borderCollapse,c.borderSpacing,c.textAlign,c.lineHeight].join('|')}).join('\\n')", &out, &err);
-    CHECK(out == "\"foo bar\", monospace|uppercase|10px|2px|underline|dashed|none|rgb(0, 0, 0)|square|baseline|separate|0px|start|normal\n"
+    CHECK(out == "\"Foo Bar\", monospace|uppercase|10px|2px|underline|dashed|none|rgb(0, 0, 0)|square|baseline|separate|0px|start|normal\n"
                  "serif|none|0px|normal|none|none|none|rgb(0, 255, 0)|disc|sub|collapse|3px|left|normal\n"
                  "serif|none|0px|normal|line-through|none|none|rgb(0, 0, 0)|disc|4px|separate|0px|start|normal");
 }
@@ -3409,7 +3409,7 @@ void test_painted_texts() {
         {"transform-origin:left 25%|transformOrigin", "0px 10px"},
         {"letter-spacing:.1em|letterSpacing", "2px"},
         {"|letterSpacing", "normal"},
-        {"font-family:\\\"My Font\\\",arial,sans-serif|fontFamily", "\"my font\", arial, sans-serif"},
+        {"font-family:\\\"My Font\\\",arial,sans-serif|fontFamily", "\"My Font\", arial, sans-serif"},
         {"outline:3px dotted #00f|outlineColor", "rgb(0, 0, 255)"},
         {"outline:3px dotted #00f|outlineWidth", "3px"},
         {"|outlineWidth", "0px"},
@@ -3421,7 +3421,7 @@ void test_painted_texts() {
         {"scale:.5 2|scale", "0.5 2"},
         {"mix-blend-mode:plus-lighter|mixBlendMode", "plus-lighter"},
         {"clear:both|clear", "both"},
-        {"aspect-ratio:16/8|aspectRatio", "2 / 1"},
+        {"aspect-ratio:16/8|aspectRatio", "16 / 8"},
         {"column-count:3|columnCount", "3"},
         {"color:red;fill:currentColor|fill", "rgb(255, 0, 0)"},
         {"display:grid;grid-template-columns:repeat(2,1fr) 20px;column-gap:10px|gridTemplateColumns", "30px 30px 20px"},
