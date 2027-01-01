@@ -339,6 +339,19 @@ void test_cursors() {
     CHECK(p.is("getComputedStyle(k).cursor", "url(\"https://style.test/a.cur\") 2 3, grab"));
 }
 
+// An <svg> or its picture without a size of its own, in boxes that stretch
+void test_svg_sizes() {
+    const std::string svg = "viewBox='0 0 4 2'", img = "src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 4 2'></svg>\"", rel = "<div style='position:relative;height:30px;width:200px'>",
+                      flex = "<div style='display:flex;width:200px;";
+    Page p("<body style='margin:0;width:800px'>" + rel + "<svg id=s2 " + svg + " style='position:absolute'></svg></div>" + rel + "<svg id=s3 " + svg + " style='position:absolute;left:10px;right:20px'></svg></div>" +
+           rel + "<svg id=s5 " + svg + " style='position:absolute;height:100%'></svg></div>" + flex + "height:40px'><svg id=s6 " + svg + "></svg></div>" + flex + "height:40px'><svg id=s7 " + svg + "></svg><b style='width:50px'>x</b></div>" +
+           flex + "height:40px;align-items:center'><svg id=s8 " + svg + "></svg></div>" + flex + "flex-direction:column'><svg id=s9 " + svg + "></svg></div><div style='display:grid;width:200px;height:50px'><svg id=s13 " + svg + "></svg></div>" +
+           flex + "height:40px'><img id=i7 " + img + "></div>" + flex + "align-items:flex-start'><img id=i8 " + img + "></div>");
+    for (int i = 0; i < 3; ++i) { p.b.tick_frame(true, 0.016f); p.b.update(); }
+    CHECK(p.is("['s2', 's3', 's5', 's6', 's7', 's8', 's9', 's13', 'i7', 'i8'].map(i => { const r = document.getElementById(i).getBoundingClientRect(); return r.width + 'x' + r.height }).join()",
+               "200x100,170x85,60x30,80x40,80x40,200x100,200x100,200x100,80x40,200x100"));
+}
+
 } // namespace
 
 void run_computed_style_tests() {
@@ -347,4 +360,5 @@ void run_computed_style_tests() {
     test_boxless_pseudo_elements();
     test_webkit_box();
     test_cursors();
+    test_svg_sizes();
 }

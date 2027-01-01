@@ -3761,12 +3761,14 @@ struct LayoutCtx {
                                   : st.flex_wrap == FlexWrap::NoWrap ? stretched_h(cst) - vpb : -1.0f;
                     if (h >= 0.0f) ratio_w = h * cst.aspect_ratio + (cst.box_sizing == BoxSizing::BorderBox ? 0.0f : hpb);
                 }
-                if (n->tag == "img" && st.flex_wrap == FlexWrap::NoWrap) {
+                if ((n->tag == "img" || n->tag == "svg") && st.flex_wrap == FlexWrap::NoWrap) {
                     const float h = stretched_h(cst);
-                    if (auto img = h >= 0.0f ? find_img_for(n) : nullptr; img && img->natural.ratio && img->width > 0 && img->height > 0) {
+                    float w = 0.0f, own_h = 0.0f;
+                    bool ratio_only = false;
+                    if (h >= 0.0f && (n->tag == "svg" || find_img_for(n)) && natural_size(n, w, own_h, ratio_only) && w > 0.0f && own_h > 0.0f) {
                         const float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                                           std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom;
-                        by_ratio = hpb + std::max(0.0f, h - vpb) * static_cast<float>(img->width) / static_cast<float>(img->height);
+                        by_ratio = hpb + std::max(0.0f, h - vpb) * w / own_h;
                     }
                 }
                 if (!cst.min_width.is_auto()) {
