@@ -2789,7 +2789,7 @@ struct LayoutCtx {
                 else if (rtl) align = TextAlign::Right;
             }
             if (align == TextAlign::Center && line_w < bl.avail) x += (bl.avail - line_w) * 0.5f;
-            else if (align == TextAlign::Right && line_w < bl.avail) x += bl.avail - line_w;
+            else if ((align == TextAlign::Right && line_w < bl.avail) || (rtl && line_w > bl.avail)) x += bl.avail - line_w; // CSS Text 3 6.1: it overflows at its end
 
             auto open_box = [&](OpenBox& o, bool first) {
                 const ComputedStyle& st = *o.piece->style;

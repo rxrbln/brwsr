@@ -1914,6 +1914,18 @@ four</textarea></section><section><textarea rows=5 cols=10></textarea></section>
     CHECK(out == "82,46");
 }
 
+// A line that is too wide overflows at its end, from right to left at the left
+void test_rtl_overflow() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0}div{width:100px;margin-left:200px;height:20px}b{display:inline-block;width:160px;height:10px}</style>
+        <div dir=rtl><b></b></div><div dir=rtl style="text-align:left"><b></b></div><div dir=rtl style="text-align:center;overflow:auto"><b></b></div><div style="text-align:right"><b></b></div><div dir=rtl><b style="width:60px"></b></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('div')].map(e=>e.firstChild.getBoundingClientRect().left-200+' '+e.scrollWidth).join()", &out, &err));
+    CHECK(out == "-60 160,-60 160,-60 160,0 160,40 100");
+    if (out != "-60 160,-60 160,-60 160,0 160,40 100") std::fprintf(stderr, "rtl: %s\n", out.c_str());
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9572,6 +9584,7 @@ void run_css_tests() {
     test_counter_scopes_and_quotes();
     test_scroll_snap();
     test_hyphens();
+    test_rtl_overflow();
     test_field_sizing();
     test_flex_baselines();
     test_resize();
