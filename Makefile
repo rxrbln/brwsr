@@ -31,7 +31,7 @@ CORE_SRC := \
 	src/js/wasm.cc \
 	src/html/dom.cc src/html/form_values.cc src/html/live_point.cc \
 	src/html/parser.cc src/html/tree_builder.cc \
-	src/css/css.cc src/css/rules.cc src/css/rule_text.cc \
+	src/css/css.cc src/css/grammar.cc src/css/rules.cc src/css/rule_text.cc \
 	src/css/invalidation.cc src/css/length_math.cc \
 	src/css/style.cc \
 	src/css/animation.cc src/css/transform.cc \

@@ -4,6 +4,7 @@
 
 #include "css/style.h"
 #include "core/text.h"
+#include "css/grammar.h"
 #include "css/invalidation.h"
 #include "core/css_math.h"
 #include "core/str.h"
@@ -535,39 +536,6 @@ bool has_native_frame(const Node& n) {
 bool is_frame_prop(PropId pid, bool background) {
     if (pid >= PropId::Border && pid <= PropId::BorderBottomRightRadius) return true;
     return background && (pid == PropId::Background || pid == PropId::BackgroundColor || pid == PropId::BackgroundImage);
-}
-
-// Whether a value of a border, an outline or a column rule is one, true for all other properties
-bool valid_line(PropId pid, std::string_view val) {
-    bool ok = false;
-    const auto four = [&](auto v, auto parse) { set_border_sides<decltype(v)>(pid, val, parse, [&](size_t, auto) { ok = true; }); return ok; };
-    LineParts line;
-    const auto width = [](std::string_view t, float& out) { return parse_line_width(t, out, 16.0f, 16.0f, 0.0f, 0.0f); };
-    const auto style = [](std::string_view t, BorderStyle& out) { return parse_line_style(t, out); };
-    switch (pid) {
-    case PropId::Border:
-    case PropId::BorderTop:
-    case PropId::BorderRight:
-    case PropId::BorderBottom:
-    case PropId::BorderLeft:
-    case PropId::ColumnRule: return parse_line(val, line, 16.0f, 16.0f, 0.0f, 0.0f, Color::black());
-    case PropId::BorderWidth:
-    case PropId::BorderTopWidth:
-    case PropId::BorderRightWidth:
-    case PropId::BorderBottomWidth:
-    case PropId::BorderLeftWidth: return four(0.0f, width);
-    case PropId::BorderStyle:
-    case PropId::BorderTopStyle:
-    case PropId::BorderRightStyle:
-    case PropId::BorderBottomStyle:
-    case PropId::BorderLeftStyle: return four(BorderStyle::None, style);
-    case PropId::BorderColor: return four(Color(), [](std::string_view t, Color& out) { return parse_color_or_current(t, Color::black(), out); });
-    case PropId::OutlineWidth:
-    case PropId::ColumnRuleWidth: return width(val, line.width);
-    case PropId::OutlineStyle: return parse_line_style(val, line.style, true);
-    case PropId::ColumnRuleStyle: return style(val, line.style);
-    default: return true;
-    }
 }
 
 constexpr uint8_t kOutlineColorUnset = 16;
@@ -7777,9 +7745,67 @@ bool lacks_unit(std::string_view prop, std::string_view val) {
     return length_use(lookup_prop_id(prop)) != LengthUse::Other && !contains_var(val) && has_plain_number(val);
 }
 
+// For the grammars; the limits are for plain numbers only, the result of a math function is clamped
+static bool is_value_of(const GrammarType& type, std::string_view s) {
+    using Name = GrammarType::Name;
+    const char c = s[0];
+    const bool plain_number = is_ascii_digit(c) || c == '.' || c == '-' || c == '+', math = !plain_number && s.back() == ')' && is_math_function(s), numeric = math || plain_number;
+    const auto within = [&](double v) { return math || (v >= type.least && v <= type.most); };
+    CssNumber n;
+    const auto number = [&](CssNumber::Type t) { return numeric && parse_css_number(s, n) && n.type == t && within(n.value); };
+    const auto length = [&](bool percent, bool plain) {
+        Length l;
+        if (!numeric || !parse_length(s, l) || l.is_auto() || l.is_intrinsic() || l.unit == Length::Unit::Fr) return false;
+        if (has_plain_number(s) || (math && parse_css_number(s, n) && n.type == CssNumber::Type::Number)) return false;
+        if (math) return percent || (!l.math && l.calc_pct == 0.0f && l.unit != Length::Unit::Percent);
+        return (l.unit == Length::Unit::Percent ? percent : plain) && within(l.value);
+    };
+    switch (type.name) {
+    case Name::Length: return length(false, true);
+    case Name::Percentage: return number(CssNumber::Type::Percent);
+    case Name::LengthPercentage: return length(true, true);
+    case Name::Number: return number(CssNumber::Type::Number);
+    case Name::LineNumber:
+    case Name::Integer: return number(CssNumber::Type::Number) && (math || s.find_first_of(".eE") == std::string_view::npos) && (type.name == Name::Integer || n.value != 0.0);
+    case Name::Angle: {
+        float degrees;
+        return type.least == 0.0 ? numeric && parse_degrees(s, degrees) : number(CssNumber::Type::Angle);
+    }
+    case Name::Time: return number(CssNumber::Type::Time);
+    case Name::Flex: {
+        float v = 0.0f;
+        return numeric && !math && ascii_ieq(s.substr(scan_css_number(s, v)), "fr") && within(v);
+    }
+    case Name::Resolution: {
+        float v = 0.0f;
+        const std::string_view unit = numeric && !math ? s.substr(scan_css_number(s, v)) : std::string_view();
+        return (ascii_ieq(unit, "x") || ascii_ieq(unit, "dppx") || ascii_ieq(unit, "dpi") || ascii_ieq(unit, "dpcm")) && within(v);
+    }
+    case Name::Color: {
+        Color color;
+        return !numeric && parse_css_color_with_current(s, Color::black(), color);
+    }
+    case Name::Url: return ascii_istarts_with(s, "url(") && s.back() == ')';
+    case Name::String: return s.size() > 1 && (c == '"' || c == '\'') && s.back() == c && (type.least < 0.0 || static_cast<double>(s.size() - 2) == type.least);
+    case Name::LineIdent:
+    case Name::Ident:
+        for (const std::string_view word : {"inherit", "initial", "unset", "revert", "revert-layer", "default"}) if (ascii_ieq(s, word)) return false;
+        if (type.name == Name::Ident ? ascii_ieq(s, "none") : ascii_ieq(s, "auto") || ascii_ieq(s, "span")) return false;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '\\') { ++i; continue; }
+            if (!is_ascii_alpha(s[i]) && s[i] != '-' && s[i] != '_' && static_cast<unsigned char>(s[i]) < 0x80 && (!is_ascii_digit(s[i]) || !i || (i == 1 && c == '-'))) return false;
+        }
+        return s != "-";
+    case Name::Any: return true;
+    case Name::LineName: return c == '[' && s.back() == ']';
+    }
+    return false;
+}
+
 bool supports_declaration(std::string_view prop, std::string_view val) {
     std::string tokens_buf;
     if (!prop.starts_with("--")) val = standard_value(prop, separate_tokens(val, tokens_buf));
+    const std::string_view written = prop;
     prop = standard_name(prop);
     if (prop.empty() || val.empty()) return false;
     if (prop.starts_with("--")) return true;
@@ -7787,24 +7813,18 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     if (pid == PropId::Unknown || prop.starts_with("-moz-") || prop.starts_with("-ms-")) return false;
     const auto one_of = [&](std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), val) != words.end(); };
     if (one_of({"inherit", "initial", "unset", "revert", "revert-layer"}) || contains_var(val)) return true;
+    if (lacks_unit(prop, val)) return false;
+    GrammarMatch match = match_property(written, val, is_value_of); // a prefixed name can take more
+    if (match == GrammarMatch::None && written != prop) match = match_property(prop, val, is_value_of);
+    if (match != GrammarMatch::None) return match == GrammarMatch::Yes;
     if (pid == PropId::SvgStyle && (prop == "marker" || is_svg_property(prop))) {
         std::string text;
         return parse_svg_property(prop == "marker" ? "marker-start" : prop, val, 16.0f, 16.0f, 1280.0f, 800.0f, text);
     }
-    if (lacks_unit(prop, val)) return false;
-    const auto color = [&] {
-        Color c;
-        return parse_css_color_with_current(val, Color::black(), c);
-    };
-    const auto size = [&] {
-        Length l;
-        return one_of({"auto", "none", "min-content", "max-content", "fit-content", "stretch", "-webkit-fill-available"}) || val.starts_with("fit-content(") || parse_length(val, l);
-    };
     switch (pid) {
     case PropId::Display:
         return !single_display(val).empty();
     case PropId::Position: return one_of({"static", "relative", "absolute", "fixed", "sticky"});
-    case PropId::TextWrap: return one_of({"wrap", "nowrap", "balance"});
     case PropId::ZIndex:
     case PropId::Order: {
         int n = 0;
@@ -7846,23 +7866,6 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
         ComputedStyle st;
         return parse_font_shorthand(val, st);
     }
-    case PropId::Color:
-    case PropId::BackgroundColor:
-    case PropId::OutlineColor:
-    case PropId::BorderTopColor:
-    case PropId::BorderRightColor:
-    case PropId::BorderBottomColor:
-    case PropId::BorderLeftColor: return color();
-    case PropId::Width:
-    case PropId::Height:
-    case PropId::MinWidth:
-    case PropId::MinHeight:
-    case PropId::MaxWidth:
-    case PropId::MaxHeight:
-    case PropId::Top:
-    case PropId::Right:
-    case PropId::Bottom:
-    case PropId::Left: return size();
     case PropId::JustifyContent:
     case PropId::AlignContent:
     case PropId::PlaceContent:
@@ -7875,7 +7878,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
         ComputedStyle st;
         return apply_alignment(pid, val, st);
     }
-    default: return known_keyword(pid, val) && valid_line(pid, val);
+    default: return known_keyword(pid, val);
     }
 }
 
