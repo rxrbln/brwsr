@@ -32,6 +32,7 @@
 #include <cstdlib>
 #include <deque>
 #include <limits>
+#include <map>
 #ifndef BRWSR_KRNL
 #include <mutex>
 #ifndef _WIN32
@@ -140,7 +141,39 @@ struct LiveList {
 
     bool named() const { return kind != Kind::ChildNodes && kind != Kind::Name; } // an HTMLCollection
 };
-using ListenerList = std::vector<std::shared_ptr<EventListener>>;
+// Listeners of one node in the order of their registration, which their numbers give
+class ListenerList {
+public:
+    using Ptr = std::shared_ptr<EventListener>;
+    bool empty() const { return _by_seq.empty(); }
+    auto begin() const { return _by_seq.begin(); }
+    auto end() const { return _by_seq.end(); }
+
+    const EventListener* find(std::string_view type, JSVal fn, bool capture) const {
+        const auto it = _by_key.find(Key{fn, capture, type});
+        return it == _by_key.end() ? nullptr : it->second;
+    }
+    // Not for one that find() has already
+    void add(Ptr l) {
+        _by_key.emplace(key_of(*l), l.get());
+        const uint64_t seq = l->seq;
+        _by_seq.emplace(seq, std::move(l));
+    }
+    Ptr take(uint64_t seq) {
+        const auto it = _by_seq.find(seq);
+        if (it == _by_seq.end()) return nullptr;
+        Ptr l = std::move(it->second);
+        _by_seq.erase(it);
+        _by_key.erase(key_of(*l));
+        return l;
+    }
+
+private:
+    using Key = std::tuple<JSVal, bool, std::string_view>; // the text belongs to the listener
+    static Key key_of(const EventListener& l) { return Key{l.fn, l.capture, l.type}; }
+    std::map<uint64_t, Ptr> _by_seq;
+    std::map<Key, const EventListener*> _by_key;
+};
 
 struct EngineState;
 
@@ -3310,17 +3343,13 @@ bool form_named_property(JSRuntime* rt, JSObject* o, const std::string& name, JS
 void drop_listener(DomBridge* br, uint32_t nid, uint64_t seq) {
     auto mit = br->listeners_by_node.find(nid);
     if (mit == br->listeners_by_node.end()) return;
-    auto& vec = mit->second;
-    for (auto it = vec.begin(); it != vec.end(); ++it) {
-        if ((*it)->seq != seq) continue;
-        (*it)->removed = true;
-        auto cit = br->listener_type_counts.find((*it)->type);
-        if (cit != br->listener_type_counts.end() && cit->second > 0) --cit->second;
-        if (!(*it)->passive && is_scroll_input((*it)->type)) scroll_listeners_changed(br);
-        vec.erase(it);
-        if (vec.empty()) br->listeners_by_node.erase(mit);
-        return;
-    }
+    const ListenerList::Ptr l = mit->second.take(seq);
+    if (!l) return;
+    l->removed = true;
+    auto cit = br->listener_type_counts.find(l->type);
+    if (cit != br->listener_type_counts.end() && cit->second > 0) --cit->second;
+    if (!l->passive && is_scroll_input(l->type)) scroll_listeners_changed(br);
+    if (mit->second.empty()) br->listeners_by_node.erase(mit);
 }
 
 // Registers `on_abort` with options.signal. Returns false if the signal is already aborted.
@@ -3374,11 +3403,11 @@ void add_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32
         }
     }
     l->passive = (passive == JS_UNDEF) ? default_passive(br, nid, l->type) : isTruthy(passive);
-    if (auto mit = br->listeners_by_node.find(nid); mit != br->listeners_by_node.end()) {
-        for (const auto& o : mit->second) {
-            if (o->type == l->type && o->fn == l->fn && o->capture == l->capture) return;
-        }
-    }
+    const auto registered = [&] {
+        const auto mit = br->listeners_by_node.find(nid);
+        return mit != br->listeners_by_node.end() && mit->second.find(l->type, l->fn, l->capture);
+    };
+    if (registered()) return;
     l->seq = br->next_listener_seq++;
     if (has_signal_option(r, a, argc)) {
         JSClosure* cb = r->newClosure(nullptr, [](JSRuntime* rr, JSVal, const JSVal*, u32) -> JSVal {
@@ -3395,11 +3424,11 @@ void add_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32
         cb->upvals[1] = r->newUpval(fromNum(static_cast<double>(l->seq)));
         const bool live = bind_listener_signal(r, a[2], cb);
         r->gcTop = gf.prev;
-        if (!live) return;
+        if (!live || registered()) return; // the signal is an object of the page
     }
     br->listener_type_counts[l->type] += 1;
     if (!l->passive && is_scroll_input(l->type)) scroll_listeners_changed(br);
-    br->listeners_by_node[nid].push_back(std::move(l));
+    br->listeners_by_node[nid].add(std::move(l));
 }
 
 void remove_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, u32 argc) {
@@ -3412,12 +3441,7 @@ void remove_listener(DomBridge* br, JSRuntime* r, uint32_t nid, const JSVal* a, 
     }
     auto mit = br->listeners_by_node.find(nid);
     if (mit == br->listeners_by_node.end()) return;
-    for (const auto& l : mit->second) {
-        if (l->type == type && l->fn == a[1] && l->capture == capture) {
-            drop_listener(br, nid, l->seq);
-            return;
-        }
-    }
+    if (const EventListener* l = mit->second.find(type, a[1], capture)) drop_listener(br, nid, l->seq);
 }
 
 bool dispatch_event_internal(DomBridge* b, uint32_t start_nid, JSVal ev_val, bool bubbles);
@@ -3575,7 +3599,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     if (!br->detached) {
         std::vector<JSVal> fns; // function and context in turn
         if (auto mit = br->listeners_by_node.find(kWinNodeId); mit != br->listeners_by_node.end()) {
-            for (const auto& l : mit->second) {
+            for (const auto& [seq, l] : mit->second) {
                 if (l->type == "error") fns.insert(fns.end(), {l->fn, l->als});
             }
         }
@@ -4219,10 +4243,10 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
 
     // phase: 1=capture, 2=target, 3=bubble
     auto invoke_at = [&](uint32_t nid, int phase, bool capture) -> bool {
-        ListenerList snap;
+        std::vector<ListenerList::Ptr> snap;
         std::vector<JSVal> fns;
         if (auto mit = b->listeners_by_node.find(nid); mit != b->listeners_by_node.end()) {
-            for (const auto& l : mit->second) {
+            for (const auto& [seq, l] : mit->second) {
                 if (l->capture != capture || l->type != ev_type) continue;
                 snap.push_back(l);
                 fns.push_back(l->fn);
@@ -26642,7 +26666,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
         if (it != b->iframe_doc_wrappers.end() && it->second) rt->markObj(it->second);
     }
     for (const auto& kv : b->listeners_by_node) {
-        for (const auto& l : kv.second) {
+        for (const auto& [seq, l] : kv.second) {
             rt->markVal(l->fn);
             rt->markVal(l->als);
         }
@@ -27015,7 +27039,7 @@ bool JsEngine::awaits_event(const Node* node, std::string_view type) const {
     auto listens = [&](uint32_t id, bool target) {
         const auto it = b.listeners_by_node.find(id);
         return it != b.listeners_by_node.end() &&
-               std::any_of(it->second.begin(), it->second.end(), [&](const auto& l) { return (target || l->capture) && l->type == type; });
+               std::any_of(it->second.begin(), it->second.end(), [&](const auto& l) { return (target || l.second->capture) && l.second->type == type; });
     };
     if (node->has_attr("on" + std::string(type)) || listens(node->id, true) || listens(kDocNodeId, false)) return true;
     if (const auto it = b.node_wrappers.find(node->id); it != b.node_wrappers.end() && it->second) {
@@ -28452,7 +28476,7 @@ static bool blocking_listeners_of(const std::shared_ptr<State>& state, std::stri
     bool own = false;
     std::vector<uint32_t> ids;
     for (const auto& [id, list] : br.listeners_by_node) {
-        if (std::none_of(list.begin(), list.end(), [&](const auto& l) { return !l->passive && l->type == type; })) continue;
+        if (std::none_of(list.begin(), list.end(), [&](const auto& l) { return !l.second->passive && l.second->type == type; })) continue;
         if (id == kWinNodeId || id == kDocNodeId) own = true;
         else ids.push_back(id);
     }

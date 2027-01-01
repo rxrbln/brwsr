@@ -254,6 +254,30 @@ void test_hits() {
     CHECK(best_ms(16000, ask) < best_ms(1000, ask) * 6 + 20); // in proportion to the page: 16
 }
 
+void test_many_listeners() {
+    Page p("<div id=box></div>");
+    p.eval("var log = [], f = Array.from({ length: 200 }, (_, i) => () => log.push(i)), take = () => { const s = log.join(); log = []; return s; };"
+           "var go = () => { box.dispatchEvent(new Event('go')); return take(); };"
+           "for (const g of f) { box.addEventListener('go', g); box.addEventListener('go', g); box.addEventListener('other', g); }");
+    CHECK(p.expect("go() === f.map((_, i) => i).join()", "true"));
+    // One for each phase, and only the named one goes away
+    p.eval("box.addEventListener('go', f[3], true); box.removeEventListener('go', f[3]); box.removeEventListener('go', f[199], true); for (let i = 5; i < 199; i++) box.removeEventListener('go', f[i])");
+    CHECK(p.expect("go()", "3,0,1,2,4,199"));
+    p.eval("box.addEventListener('go', f[1]); box.removeEventListener('go', f[0]); box.addEventListener('go', f[0])");
+    CHECK(p.expect("go()", "3,1,2,4,199,0"));
+    // While they run, and by their options
+    p.eval("var c = new AbortController(); box.addEventListener('go', f[50], { once: true }); box.addEventListener('go', f[51], { signal: c.signal });"
+           "box.addEventListener('go', () => { box.removeEventListener('go', f[52]); box.addEventListener('go', f[53]); }, { once: true }); box.addEventListener('go', f[52])");
+    CHECK(p.expect("go()", "3,1,2,4,199,0,50,51"));
+    CHECK(p.expect("c.abort(); go()", "3,1,2,4,199,0,53"));
+    CHECK(p.expect("box.dispatchEvent(new Event('other')); take().split(',').length", "200"));
+
+    const auto listen = [&](int n) {
+        p.eval("var g = Array.from({ length: " + std::to_string(n) + " }, () => () => 1); for (const h of g) window.addEventListener('many', h); for (const h of g) window.removeEventListener('many', h)");
+    };
+    CHECK(best_ms(16000, listen) < best_ms(2000, listen) * 24 + 20); // quadratic: 64
+}
+
 void test_range_offsets() {
     Page p("<div id=box>a<b id=b>b</b><!--c--><i id=i>i</i></div>");
     CHECK(p.expect("var r = document.createRange(), o = () => r.startContainer.nodeName + r.startOffset + r.endContainer.nodeName + r.endOffset; r.selectNode(i); var s = o();"
@@ -272,6 +296,7 @@ void test_range_offsets() {
 void run_growth_tests() {
     test_same_styles();
     test_hits();
+    test_many_listeners();
     test_range_offsets();
     test_observed_once();
     test_mutation_observers();
