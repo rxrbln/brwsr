@@ -2276,6 +2276,31 @@ void test_many_frames() {
     CHECK(line_in(console_until(b, "\nall\n"), "all"));
 }
 
+// The load event of the page comes after those of its frames, and theirs after their images
+void test_load_event_waits_for_frames() {
+    std::string other;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        if (is("/slow")) ::usleep(500000);
+        if (is("/slow.svg")) return http_ok("<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'></svg>", "Content-Type: image/svg+xml\r\n");
+        if (is("/frame ") || is("/slow/frame ")) return html("<img src=/slow.svg><script>onload = () => { console.log('window of ' + location.hostname + ' ' + document.images[0].naturalWidth); };</script>");
+        if (is("/gone")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        return html("<script>const seen = [], on = (n) => { seen.push(n); console.log(n); }; addEventListener('load', () => { on('page ' + document.readyState); setTimeout(() => console.log('order ' + seen), 300); });</script>"
+                    "<iframe src='" + other + "/slow/frame' onload=\"on('foreign')\"></iframe><iframe src='/frame' onload=\"on('own')\"></iframe><iframe srcdoc='<img src=/slow.svg>' onload=\"on('text')\"></iframe><iframe src='" + other + "/gone' onload=\"on('gone')\"></iframe>"
+                    "<script>const im = new Image(); im.onload = () => on('image'); im.src = '" + other + "/slow.svg';</script>");
+    });
+    other = srv.url("", "localhost");
+    for (const bool headless : {true, false}) {
+        Browser b(800, 600, headless);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/page")));
+        const std::string got = console_until(b, "\norder ");
+        const size_t page = got.find("\npage complete\n");
+        CHECK(page != std::string::npos);
+        for (const char* line : {"foreign", "own", "text", "image", "window of localhost 7", "window of 127.0.0.1 7"}) CHECK(line_in(got, line) && got.find("\n" + std::string(line) + "\n") < page);
+    }
+}
+
 // In a window everything but the load event goes on while an image hangs
 void test_hanging_image() {
     std::atomic<bool> let_go{false};
@@ -4607,6 +4632,7 @@ void run_net_tests() {
     test_media_src();
     test_ready_states();
     test_load_event_waits();
+    test_load_event_waits_for_frames();
     test_hanging_image();
     test_many_frames();
     test_page_requests();

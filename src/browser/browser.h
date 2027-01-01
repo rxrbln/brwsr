@@ -433,6 +433,7 @@ private:
     bool load_event_delayed() const;
     void end_parsing();
     void finish_document_load();
+    void finish_frames();
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only = false);
     void flush_iframe_layout_if_dirty(Node* target_node, bool styles_only = false);
@@ -480,7 +481,7 @@ private:
     bool wants_update() const;
     void trim_images();
     void finish_initial_load();
-    bool fire_image_events();
+    bool fire_image_events(std::optional<uint32_t> only = {}); // the frame, 0 = the page
     bool drain_async_fetches();
     void run_scripts(Node* node, bool blocking_only = false); // those that the parser waits for, or all
     void open_document(std::unique_ptr<Document> doc, Encoding encoding);
@@ -901,6 +902,7 @@ private:
         bool sheets_came = false; // since the last restyle
         size_t sheet_events_seen = 0;
         bool load_event = false; // a blank document with an address fires it once
+        bool load_waits = false; // its document was read, load follows its images and frames
         bool retry_truncated_layout = false; // see _retry_truncated_layout
         bool scroll_to_fragment = false;     // at the next layout
         float scroll_y = 0.0f;

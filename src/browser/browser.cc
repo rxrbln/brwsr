@@ -2830,7 +2830,7 @@ int64_t Browser::load_tick_budget_ms() const {
 bool Browser::load_event_delayed() const {
     const auto open = [](const auto& parser) { return parser && parser->opened(); }; // until document.close()
     return !_pending_async_scripts.empty() || _pending_interactive_iframes || open(_parser) ||
-           std::any_of(_iframes.begin(), _iframes.end(), [&](const auto& kv) { return open(kv.second.parser); }) ||
+           std::any_of(_iframes.begin(), _iframes.end(), [&](const auto& kv) { return kv.second.load_waits || open(kv.second.parser); }) ||
            std::any_of(_pending_async_images.begin(), _pending_async_images.end(), [](const auto& kv) { return kv.second.delays_load; });
 }
 
@@ -2844,6 +2844,7 @@ void Browser::end_parsing() {
 
 // The document is complete once nothing delays its load event any more
 void Browser::finish_document_load() {
+    finish_frames();
     if (!_load_event_pending || load_event_delayed()) return;
     if (fire_image_events() && (load_event_delayed() || has_pending_navigation())) return; // the pictures tell first
     _load_event_pending = false;
@@ -6668,15 +6669,16 @@ void Browser::note_first_paint() {
 }
 
 // Tells the page about each <img> whose picture came or failed (HTML 4.8.4.3.5). new Image() reports by itself.
-bool Browser::fire_image_events() {
+bool Browser::fire_image_events(std::optional<uint32_t> only) {
     if (!_image_events_due || !_doc || !_doc->root) return false;
-    _image_events_due = false;
+    if (!only) _image_events_due = false;
     std::set<std::pair<uint32_t, std::string_view>> pending;
     for (const auto& [id, fetch] : _pending_async_images) pending.emplace(fetch.frame, fetch.raw_key);
     struct Event { NodeRef node; std::shared_ptr<Image> image; };
     std::vector<Event> events;
     bool changed = false;
-    for (const ResourceScope& scope : resource_scopes()) {
+    for (const ResourceScope& scope : only ? std::vector{resource_scope(*only)} : resource_scopes()) {
+        if (!scope.doc) continue;
         walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
             if (!node->is_element()) return true;
             std::string_view url = object_image(*node);
@@ -7904,11 +7906,49 @@ void Browser::load_iframes(bool allow_remote) {
         } else {
             const FrameHost done = std::move(host);
             hosts.pop_back();
-            if (done.loads) finish_frame(done);
+            if (!done.loads || !shown_frame(done.frame, done.doc.get())) continue;
+            _iframes.at(done.frame).load_waits = true;
+            done.doc->resources_dirty = true; // again with the styles of what its scripts did
+            collect_images(resource_scope(done.frame));
+            finish_frames();
         }
     }
     if (loaded && !_initial_load_done) _iframe_load_ms += mono_ms() - start;
     render_dirty_iframes();
+}
+
+// The load event of a frame comes after those of its images and frames
+void Browser::finish_frames() {
+    const auto waits = [&] {
+        std::vector<uint32_t> ids;
+        for (const auto& [id, st] : _iframes) if (st.load_waits) ids.push_back(id);
+        return ids;
+    };
+    for (std::vector<uint32_t> waiting; _doc && !(waiting = waits()).empty() && !has_any_pending_navigation();) {
+        std::unordered_set<uint32_t> held;
+        const auto hold = [&](uint32_t frame) { // and those around it
+            for (const Node* n = _doc->find_by_node_id(frame); n && held.insert(n->id).second; n = containing_frame(n->owner_doc)) {}
+        };
+        for (const auto& [id, image] : _pending_async_images) if (image.frame && image.delays_load) hold(image.frame);
+        for (const uint32_t id : waiting)
+            if (const Node* n = _doc->find_by_node_id(id)) if (const Node* around = containing_frame(n->owner_doc)) hold(around->id);
+        std::vector<Node*> ready;
+        for (const uint32_t id : waiting) {
+            Node* n = _doc->find_by_node_id(id);
+            if (!n) _iframes.at(id).load_waits = false;
+            else if (!held.count(id)) ready.push_back(n);
+        }
+        if (ready.empty()) return;
+        const auto first = *std::min_element(ready.begin(), ready.end(), [](const Node* a, const Node* b) { return a->id < b->id; });
+        FrameHost host;
+        host.frame = first->id;
+        if (fire_image_events(host.frame)) continue; // its handlers may have started others
+        const auto it = _iframes.find(host.frame);
+        if (it == _iframes.end()) continue;
+        it->second.load_waits = false;
+        host.doc = it->second.doc_keepalive;
+        finish_frame(host);
+    }
 }
 
 // Lays out from the page inwards, for the sizes, and draws from the inside outwards: a frame is a picture in what is around it
