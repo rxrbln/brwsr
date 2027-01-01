@@ -6948,8 +6948,17 @@ struct LayoutCtx {
             else if (divides(ch)) divide(ch, deferred);
             else if (!is_block(ch)) add(ch, deferred);
             else if (is_across(ch)) add_across(ch);
-            else if (const BlockPlace at = place_of(ch); auto b = ctx.layout_block(ch, at.w, child_ch, at.x, at.top - at.own, floats))
-                add_block(std::move(b), at);
+            else {
+                const BlockPlace at = place_of(ch);
+                const float top = at.top - at.own;
+                size_t before;
+                auto b = ctx.kept_block(ch, at.w, child_ch, at.x, top, floats, before);
+                if (!b) {
+                    b = ctx.layout_element_impl(ch, at.w, child_ch, at.x, top, false, -1.0f, -1.0f, &floats);
+                    ctx.close_block(b.get(), ch, at.w, child_ch, at.x, top, floats, before);
+                }
+                if (b) add_block(std::move(b), at);
+            }
         }
 
         // CSS 2.1 9.5: beside the current line if there is room, else below it, and not above an earlier float
@@ -7700,9 +7709,14 @@ struct LayoutCtx {
         for (auto& ch : box.children) renumber(*ch, by);
     }
 
-    // The box that a block had in the last layout, if it would become the same one; `at` is the origin of a new one
-    std::unique_ptr<LayoutBox> kept_block(const Node* node, const LayoutBox::Origin& at) {
-        if (!last || doc->layout_changed(node)) return nullptr;
+    size_t waiting() const { return (cur_pending_abs ? cur_pending_abs->size() : 0) + (cur_pending_fixed ? cur_pending_fixed->size() : 0); }
+
+    // The box that a block in the flow of its parent had in the last layout, if it would become the same one. If not, `before` is for
+    // close_block(): how many boxes out of flow wait, or kNotAlone. Neither is inlined, as the callers are on the stack once for each level.
+    static constexpr size_t kNotAlone = SIZE_MAX;
+    __attribute__((noinline)) std::unique_ptr<LayoutBox> kept_block(const Node* node, float w, float h, float x, float y, const FloatList& floats, size_t& before) {
+        before = floats.empty() && !first_letter && !cur_clamp && !across && !notes_lines && !line_trim ? waiting() : kNotAlone;
+        if (before == kNotAlone || !last || doc->layout_changed(node)) return nullptr;
         const Node* const around = node->parent;
         if (!around || around->shadow_host || around->shadow_root) return nullptr;
         for (const Node* p = around; p; p = style_of(p).display == Display::Contents ? p->parent : nullptr) if (p->layout_mark == (doc->layout_round | 1u)) return nullptr;
@@ -7710,32 +7724,23 @@ struct LayoutCtx {
         if (it == last->box_index->end()) return nullptr;
         LayoutBox& old = const_cast<LayoutBox&>(*it->second);
         const LayoutBox::Origin& was = old.origin;
-        if (!old.closed || !old.plain || was.w != at.w || was.h != at.h || old.border_box.w != was.box.w || old.border_box.h != was.box.h) return nullptr;
+        if (!old.closed || !old.plain || was.w != w || was.h != h || old.border_box.w != was.box.w || old.border_box.h != was.box.h) return nullptr;
         if (old.open_items && (old.style->display != Display::ListItem || was.ordinal != list_ordinal(node) ||
                                std::any_of(old.children.begin(), old.children.end(), [](const auto& ch) { return ch->open_items; }))) return nullptr;
         auto box = std::make_unique<LayoutBox>(std::move(old));
         old.closed = false;
         const LayoutBox::Shift& s = box->shift;
-        const double to_x = static_cast<double>(at.x) - box->origin.x + box->origin.box.x, to_y = static_cast<double>(at.y) - box->origin.y + box->origin.box.y;
+        const double to_x = static_cast<double>(x) - box->origin.x + box->origin.box.x, to_y = static_cast<double>(y) - box->origin.y + box->origin.box.y;
         offset_tree(*box, s.on ? to_x - s.border_x - s.dx : to_x - box->border_box.x, s.on ? to_y - s.border_y - s.dy : to_y - box->border_box.y, true);
         if (const uint32_t order = order_of(node); order != box->dom_order) renumber(*box, order - box->dom_order);
         return box;
     }
 
-    // A block in the flow of its parent
-    std::unique_ptr<LayoutBox> layout_block(const Node* node, float w, float h, float x, float y, FloatList& floats) {
-        LayoutBox::Origin at{x, y, w, h, {}, 0};
-        const auto waiting = [&] { return (cur_pending_abs ? cur_pending_abs->size() : 0) + (cur_pending_fixed ? cur_pending_fixed->size() : 0); };
-        const size_t before = waiting();
-        const bool alone = floats.empty() && !first_letter && !cur_clamp && !across && !notes_lines && !line_trim;
-        if (alone) if (auto box = kept_block(node, at)) return box;
-        auto box = layout_element_impl(node, w, h, x, y, false, -1.0f, -1.0f, &floats);
-        if (!box || !alone || !floats.empty() || waiting() != before) return box;
-        if (box->style->display == Display::ListItem) at.ordinal = list_ordinal(node);
-        at.box = box->border_box;
-        box->origin = at;
+    // Notes what a new box was made from, for the next layout
+    __attribute__((noinline)) void close_block(LayoutBox* box, const Node* node, float w, float h, float x, float y, const FloatList& floats, size_t before) const {
+        if (!box || before == kNotAlone || !floats.empty() || waiting() != before) return;
+        box->origin = {x, y, w, h, box->border_box, box->style->display == Display::ListItem ? list_ordinal(node) : 0};
         box->closed = true;
-        return box;
     }
 
     // Whether the box itself is made by layout_element_impl() alone, and from nothing but its own style and place
@@ -8129,8 +8134,17 @@ struct LayoutCtx {
                 else if (flow.divides(ch)) flow.divide(ch, deferred_out_of_flow);
                 else if (!flow.is_block(ch)) flow.add(ch, deferred_out_of_flow);
                 else if (flow.is_across(ch)) flow.add_across(ch);
-                else if (const BlockPlace at = flow.place_of(ch); auto cbox = layout_block(ch, at.w, child_ch, at.x, at.top - at.own, flow.floats))
-                    flow.add_block(std::move(cbox), at);
+                else {
+                    const BlockPlace at = flow.place_of(ch);
+                    const float top = at.top - at.own;
+                    size_t before;
+                    auto cbox = kept_block(ch, at.w, child_ch, at.x, top, flow.floats, before);
+                    if (!cbox) {
+                        cbox = layout_element_impl(ch, at.w, child_ch, at.x, top, false, -1.0f, -1.0f, &flow.floats);
+                        close_block(cbox.get(), ch, at.w, child_ch, at.x, top, flow.floats, before);
+                    }
+                    if (cbox) flow.add_block(std::move(cbox), at);
+                }
             }
             flow.end(!bfc && box->pad_b == 0.0f && st.border_bottom == 0.0f && forced_border_h < 0.0f && !has_definite_h(st.height, containing_h));
             cur_clamp = outer_clamp;
