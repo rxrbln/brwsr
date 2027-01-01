@@ -10068,8 +10068,9 @@ R"JS(
   _ComputedStyleProto.setProperty = function setProperty() { _readOnlyStyle('setProperty'); };
   _ComputedStyleProto.removeProperty = function removeProperty() { _readOnlyStyle('removeProperty'); };
   _ComputedStyleProto.getPropertyPriority = function getPropertyPriority() { return ''; };
-  _ComputedStyleProto.item = function(i) { return this._el.isConnected && _computedNames[i >>> 0] || ''; };
-  Object.defineProperty(_ComputedStyleProto, 'length', { get() { return this._el.isConnected ? _computedNames.length : 0; }, enumerable: true, configurable: true });
+  _ComputedStyleProto.item = function(i) { return _hasComputed(this) && _computedNames[i >>> 0] || ''; };
+  const _hasComputed = s => s._el.isConnected && (!s._ps || _readComputedStyleProp(s._el, s._ps, 'display') !== '');
+  Object.defineProperty(_ComputedStyleProto, 'length', { get() { return _hasComputed(this) ? _computedNames.length : 0; }, enumerable: true, configurable: true });
   Object.defineProperty(_ComputedStyleProto, 'cssText', { get() { return ''; }, set() { _readOnlyStyle('cssText'); }, enumerable: true, configurable: true });
   _ComputedStyleProto[Symbol.iterator] = function*() { for (let i = 0; i < this.length; i++) yield this.item(i); };
   const _computedStyleHandler = {

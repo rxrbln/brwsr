@@ -881,6 +881,7 @@ struct SvgFont {
 bool shows_missing_icon(const ComputedStyle& st);
 // All inherited properties but the custom ones
 void inherit_style(ComputedStyle& st, const ComputedStyle& from);
+ComputedStyle style_without_rules(const ComputedStyle& parent);
 // A computed length: percentages and functions of them stay as they are
 std::string computed_length_text(const Length& l, float font, float root, float vw, float vh);
 // grid-template-rows or -columns; `sizes`: what the box has of them

@@ -6586,6 +6586,14 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
 
 bool shows_missing_icon(const ComputedStyle& st) { return st.content_parts && !st.content_parts->empty() && st.content_parts->front().url == kNoPicture; }
 
+ComputedStyle style_without_rules(const ComputedStyle& parent) {
+    ComputedStyle st;
+    inherit_style(st, parent);
+    st.custom_props = parent.custom_props;
+    st.border_color_unset = 15 | kOutlineColorUnset;
+    return st;
+}
+
 // All inherited properties but the custom ones
 void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.color = from.color;

@@ -306,6 +306,21 @@ void test_boxless_pseudo_elements() {
     CHECK(p.is("const b = getComputedStyle(e, '::after'), c = getComputedStyle(f, '::before'); [b.content, b.display, c.content, c.marginLeft].join('|')", "none|block|\"x\"|3px"));
 }
 
+// CSSOM 7.2: every pseudo element has one, others have none; without a colon it is the element
+void test_other_pseudo_elements() {
+    Page p("<style>body { margin: 0 } input { width: 200px; padding: 2px; color: red; font-size: 20px } #b::placeholder { color: blue; opacity: .5; font-style: italic }</style>"
+           "<input id=a placeholder=x><input id=b placeholder=y><textarea id=t placeholder=z></textarea><div id=d style='--x:1;color:lime;border:1px solid'>x</div>");
+    p.eval("const of = (e, n, ...names) => { const s = getComputedStyle(e, n); return [s.length > 240, ...names.map(k => s[k])].join('|') }");
+    CHECK(p.is("of(a, '::placeholder', 'color', 'opacity', 'fontSize', 'display', 'width', 'whiteSpace', 'overflowX')", "true|rgb(117, 117, 117)|1|20px|block|200px|pre|hidden"));
+    CHECK(p.is("of(b, '::-webkit-input-placeholder', 'color', 'opacity', 'fontStyle', 'width')", "true|rgb(0, 0, 255)|0.5|italic|200px"));
+    CHECK(p.is("of(t, '::placeholder', 'color', 'whiteSpace', 'overflowX')", "true|rgb(117, 117, 117)|pre-wrap|visible"));
+    CHECK(p.is("['::selection', '::first-line', ':first-letter', '::placeholder', '::backdrop'].map(n => of(d, n, 'color', 'display', 'width', 'borderTopWidth', 'borderTopStyle')).join()",
+               "true|rgb(0, 255, 0)|inline|auto|0px|none,true|rgb(0, 255, 0)|inline|auto|0px|none,true|rgb(0, 255, 0)|inline|auto|0px|none,true|rgb(0, 255, 0)|inline|auto|0px|none,true|rgb(0, 255, 0)|block|auto|0px|none"));
+    CHECK(p.is("getComputedStyle(d, '::selection').getPropertyValue('--x')", "1"));
+    CHECK(p.is("['::foo', ':hover', '::part(x)', '::selection:hover'].map(n => of(d, n, 'color')).join()", "false|,false|,false|,false|"));
+    CHECK(p.is("of(d, 'selection', 'color', 'display')", "true|rgb(0, 255, 0)|block"));
+}
+
 // The boxes of display: -webkit-box, and the lines that -webkit-line-clamp leaves
 void test_webkit_box() {
     const std::string clamp = "display:-webkit-box;-webkit-box-orient:vertical;overflow:hidden;-webkit-line-clamp:2", lines = "a<br>b<br>c<br>d";
@@ -622,6 +637,7 @@ void run_computed_style_tests() {
     test_values();
     test_plain_elements();
     test_boxless_pseudo_elements();
+    test_other_pseudo_elements();
     test_webkit_box();
     test_cursors();
     test_svg_sizes();

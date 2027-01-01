@@ -1955,8 +1955,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!base_st) return false;
 
         const ComputedStyle* st_ptr = base_st;
+        ComputedStyle made; // of a pseudo element that has none in the tree
         bool boxed = true;
-        if (!pseudo.empty()) {
+        if (pseudo.starts_with(":")) { // CSSOM 7.2: without a colon it is the element itself
             if (before || after) {
                 st_ptr = (before ? base_st->before_style : base_st->after_style).get();
                 if (!st_ptr) {
@@ -1975,7 +1976,22 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 st_ptr = base_st->backdrop_style.get();
                 box = nullptr;
             } else {
-                return false;
+                const std::string_view name = pseudo.substr(pseudo.starts_with("::") ? 2 : 1);
+                const bool letter = ascii_ieq(name, "first-letter"), hint = ascii_ieq(name, "placeholder") || ascii_ieq(name, "-webkit-input-placeholder");
+                if (!pseudo.starts_with("::") && !letter && !ascii_ieq(name, "first-line")) return false;
+                if (name.find(':') != std::string_view::npos || name.starts_with("part(") || name.starts_with("slotted(") || !is_valid_selector(pseudo)) return false;
+                const ComputedStyle* own = letter ? base_st->first_letter_style.get() : hint ? base_st->placeholder_style.get() : nullptr;
+                made = own ? *own : style_without_rules(*base_st);
+                if (ascii_ieq(name, "backdrop")) made.display = Display::Block;
+                if (hint && (n->tag == "input" || n->tag == "textarea") && n->has_attr_lower("placeholder")) { // its text fills the field
+                    if (!own) made.color = kPlaceholderColor;
+                    made.display = Display::Block;
+                    made.white_space = n->tag == "input" ? WhiteSpace::Pre : WhiteSpace::PreWrap;
+                    if (n->tag == "input") made.overflow = made.overflow_x = made.overflow_y = Overflow::Hidden;
+                    if (box) made.width = Length::px(box->content_box.w);
+                }
+                st_ptr = &made;
+                box = nullptr;
             }
         }
         const ComputedStyle& st = *st_ptr;
