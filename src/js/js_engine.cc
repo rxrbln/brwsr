@@ -7851,6 +7851,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     reflect('Label', 's', 'htmlFor:for');
     reflect('Image', 's', 'useMap align border');
     reflect('Image', 'b', 'isMap');
+    reflect('Meta', 's', 'httpEquiv:http-equiv name media');
     reflect('Input', 's', 'accept max min pattern step');
     reflect('Input TextArea', 'u', 'maxLength minLength', -1);
     reflect('Input', 'u', 'size', 20);
