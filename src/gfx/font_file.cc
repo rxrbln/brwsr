@@ -9,7 +9,9 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstring>
 #include <tuple>
 #include <utility>
 
@@ -426,7 +428,15 @@ struct FontFile::Cff {
     };
 };
 
+static std::atomic<size_t> g_font_files{0};
+
 struct FontFile::Tables {
+    Tables() { g_font_files.fetch_add(1, std::memory_order_relaxed); }
+    ~Tables() { g_font_files.fetch_sub(1, std::memory_order_relaxed); }
+    Tables(const Tables&) = delete;
+    Tables& operator=(const Tables&) = delete;
+
+    uint64_t identity = 0;
     struct Axis { uint32_t tag; float min, def, max; };
 
     std::vector<uint8_t> bytes;
@@ -868,6 +878,14 @@ std::shared_ptr<const FontFile> FontFile::load(std::vector<uint8_t> bytes, uint3
     auto t = std::make_shared<Tables>();
     t->bytes = std::move(bytes);
     if (!t->load(index)) return nullptr;
+    uint64_t hash = t->bytes.size() * 31u + index;
+    for (size_t i = 0; i < t->bytes.size(); i += 8) {
+        uint64_t word = 0;
+        std::memcpy(&word, t->bytes.data() + i, std::min<size_t>(8, t->bytes.size() - i));
+        hash = (hash ^ word) * 0x9E3779B97F4A7C15ull;
+        hash ^= hash >> 32;
+    }
+    t->identity = hash;
     std::shared_ptr<FontFile> f(new FontFile());
     f->_upem = static_cast<float>(t->head.u16(18));
     f->_t = std::move(t);
@@ -965,7 +983,8 @@ uint32_t FontFile::ligature(std::vector<uint32_t> gids) const {
 }
 
 bool FontFile::has_ligatures() const { return !_t->liga_lookups.empty(); }
-const void* FontFile::identity() const { return _t.get(); }
+uint64_t FontFile::identity() const { return _t->identity; }
+size_t FontFile::count() { return g_font_files.load(std::memory_order_relaxed); }
 
 void FontFile::join(std::vector<uint32_t>& gids, std::vector<uint32_t>& lengths) const {
     for (const uint32_t i : _t->liga_lookups) _t->each_ligature_table(i, [&](FontBytes t) { Tables::ligate(t, gids, lengths); });

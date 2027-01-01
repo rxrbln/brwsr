@@ -9,6 +9,7 @@
 #include "gfx/font_file.h"
 #include "gfx/image.h"
 #include "gfx/system_fonts.h"
+#include "file_server.h"
 
 #include <cmath>
 #include <cstdio>
@@ -456,6 +457,91 @@ void test_fonts_on_page() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// Each document asks for its fonts itself, with its origin (CORS) and its policy (font-src), whoever else has them
+void test_font_policies() {
+    const Bytes wide = make_font({{'A', 1000, 900, 800}});
+    const std::string file(wide.begin(), wide.end()), open = "font/ttf\r\nAccess-Control-Allow-Origin: *";
+    const std::string body = "<!doctype html><style>@font-face{font-family:C;src:url(closed.ttf)}</style><b id=b style='font:400 20px C,monospace'>AAAA</b>";
+    const FileServer other({{"/open.ttf", {open, file}}, {"/closed.ttf", {"font/ttf", file}}, {"/frame.html", {"text/html", body}}});
+    const FileServer own({{"/own.ttf", {"font/ttf", file}}});
+    const std::string page = "<style>@font-face{font-family:S;src:url(own.ttf)}@font-face{font-family:O;src:url(" + other.origin + "/open.ttf)}@font-face{font-family:C;src:url(" + other.origin +
+                             "/closed.ttf)}b{font:400 20px monospace}</style><body><b id=s style='font-family:S'>AAAA</b> <b id=o style='font-family:O'>AAAA</b> <b id=c style='font-family:C'>AAAA</b>";
+    Browser b(600, 300, true);
+    auto loaded = [&](const char* ids) { // those with the width of the font
+        for (int i = 0; i < 4; ++i) { b.tick_frame(false, 0.016f); b.update(); }
+        std::string out, err;
+        b.js_engine().eval("[...'" + std::string(ids) + "'].filter(i => Math.round(document.getElementById(i).getBoundingClientRect().width) === 80).join('')", &out, &err);
+        return out;
+    };
+    auto frame_has_font = [&] {
+        Node* f = b.document()->get_element_by_id("f");
+        return f && f->iframe_doc && b.js_engine().eval_in_iframe(f, "document.documentElement.title = Math.round(b.getBoundingClientRect().width)", "", nullptr) &&
+               f->iframe_doc->document_element()->attr("title") == "80";
+    };
+    // The other site had the file in the page before
+    b.load_html(body, Url::parse(other.origin + "/"));
+    CHECK(loaded("b") == "b");
+    b.load_html("<!doctype html>" + page, Url::parse(own.origin + "/"));
+    CHECK(loaded("soc") == "so");
+    b.load_html("<!doctype html><meta http-equiv=Content-Security-Policy content=\"font-src 'self'\">" + page, Url::parse(own.origin + "/"));
+    CHECK(loaded("soc") == "s");
+    // A frame has it, before the page asks and at the same time
+    const std::string frame = "<iframe id=f src='" + other.origin + "/frame.html'></iframe>";
+    b.load_html("<!doctype html><body>" + frame, Url::parse(own.origin + "/"));
+    loaded("");
+    CHECK(frame_has_font());
+    CHECK(b.js_engine().eval("document.body.insertAdjacentHTML('beforeend', `" + page + "`)"));
+    CHECK(loaded("soc") == "so" && frame_has_font());
+    b.load_html("<!doctype html>" + page + frame, Url::parse(own.origin + "/"));
+    CHECK(loaded("soc") == "so" && frame_has_font());
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// A file is decoded once for a document, and leaves the memory with it
+void test_font_lifetime() {
+    auto font = [](int advance) { return make_font({{'A', advance, advance, 800}, {0x416, advance, advance, 800}}); };
+    CHECK(FontFile::load(font(500))->identity() == FontFile::load(font(500))->identity() && FontFile::load(font(500))->identity() != FontFile::load(font(501))->identity());
+    {
+        FontEngine e;
+        const auto list = make_font_family_list({"f"});
+        e.declare_fonts({decl(400, {"x"}), decl(700, {"broken", "x"})});
+        e.measure_text("A", FontFamily::Sans, 100.0f, 400, false, list.get());
+        for (const std::string& url : e.take_wanted_fonts()) { const Bytes f = font(500); e.finish_font(url, FontEngine::prepare_font(f.data(), f.size())); }
+        e.measure_text("A", FontFamily::Sans, 100.0f, 700, false, list.get());
+        CHECK((e.take_wanted_fonts() == std::vector<std::string>{"broken"}));
+        e.finish_font("broken", nullptr);
+        CHECK(!e.wants_fonts() && near(e.measure_text("A", FontFamily::Sans, 100.0f, 700, false, list.get()), 50.0f));
+    }
+    Browser b(400, 300, true);
+    auto settle = [&] { for (int i = 0; i < 4; ++i) { b.tick_frame(false, 0.016f); b.update(); } };
+    const std::string blank = "<!doctype html><p>A \xD0\x96</p>";
+    size_t before = 0;
+    for (int i = 0; i < 30; ++i) {
+        if (i == 1) { // the first page has loaded the installed fonts, which stay
+            b.load_html(blank, Url::parse("https://font.test/"));
+            settle();
+            before = FontFile::count();
+        }
+        const std::string url = data_url(font(400 + i)), inner = data_url(font(600 + i));
+        std::string css;
+        for (const char* rule : {"font-family:F", "font-family:F;font-weight:700", "font-family:G", "font-family:H;font-style:italic"}) css += std::string("@font-face{") + rule + ";src:url(" + url + ")}";
+        css += "@font-face{font-family:K;src:url(data:font/ttf;base64,AAAA),url(" + url + ")}";
+        b.load_html("<!doctype html><style>" + css + "</style><p style='font-family:F'>A \xD0\x96 <b>A</b></p><p style='font-family:G'>A</p><p style='font:italic 16px H'>A</p><p style='font-family:K'>A</p>"
+                    "<iframe id=f srcdoc=\"<style>@font-face{font-family:F;src:url(" + inner + ")}</style><p style='font-family:F'>A</p>\"></iframe>", Url::parse("https://font.test/"));
+        settle();
+        if (!i) continue;
+        CHECK(FontFile::count() == before + 2);
+        if (FontFile::count() != before + 2) std::fprintf(stderr, "  page %d: %zu files, %zu before\n", i, FontFile::count(), before);
+    }
+    CHECK(b.js_engine().eval("document.getElementById('f').remove()"));
+    settle();
+    CHECK(FontFile::count() == before + 1);
+    b.load_html(blank, Url::parse("https://font.test/"));
+    settle();
+    CHECK(FontFile::count() == before);
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 // Kerning by GPOS: single pairs, then classes, both in extension subtables
 void test_kerning() {
     FontOptions opt;
@@ -608,6 +694,8 @@ void run_font_tests() {
     test_early_layout();
     test_font_sizes();
     test_frame_fonts();
+    test_font_policies();
+    test_font_lifetime();
     test_kerning();
     std::fprintf(stderr, "font tests: %d passed, %d failed\n", g_font_pass, g_font_fail);
 }

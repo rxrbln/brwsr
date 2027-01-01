@@ -531,6 +531,7 @@ void Browser::close_document() {
     _ce_caret_rect = {};
     _dnd = {};
     _transitions.clear();
+    ++_page_number;
     _find_matches.clear();
     _find_active = -1;
     _animated_nodes.clear();
@@ -4407,7 +4408,7 @@ bool Browser::drain_async_fetches() {
     else if (!font_jobs.empty()) prepare(0);
     if (!font_jobs.empty()) for (auto& [id, st] : _iframes) if (st.doc_keepalive) st.doc_keepalive->dirty_layout = true;
     for (auto& fj : font_jobs) {
-        if (!fj.prepared) log_console("[fonts] Not loaded: " + fj.url.substr(0, 200));
+        if (!fj.prepared) log_console("[fonts] Not loaded: " + fj.url.substr(fj.url.find(' ') + 1, 200));
         any_font_loaded |= fj.prepared != nullptr;
         _fonts.finish_font(fj.url, std::move(fj.prepared));
     }
@@ -6121,10 +6122,17 @@ void Browser::paint_chrome(std::vector<DrawCmd>& dst) {
     }
 }
 
+std::string Browser::font_document(uint32_t frame) {
+    const ResourceScope scope = resource_scope(frame);
+    return scope.doc && scope.doc->root ? std::to_string(_page_number) + '.' + std::to_string(scope.doc->root->id) + ' ' : std::string();
+}
+
 void Browser::declare_web_fonts() {
     std::vector<FontFaceDecl> decls;
-    _font_scopes.clear();
+    _font_sources.clear();
     auto declare = [&](const std::vector<Stylesheet>& sheets, const Url& doc_base, bool page_csp, uint32_t frame) {
+        const std::string document = font_document(frame);
+        if (document.empty()) return;
         for (const auto& sheet : sheets) {
             const Url sbase = sheet.base_url.empty() ? doc_base : Url::parse(sheet.base_url);
             const Url& font_base = sbase.valid ? sbase : doc_base;
@@ -6136,10 +6144,11 @@ void Browser::declare_web_fonts() {
                         u.scheme = "https";
                         if (u.port == 80) u.port = 0;
                     }
-                    if (u.valid) d.urls.push_back(u.str());
+                    if (!u.valid) continue;
+                    d.urls.push_back(document + u.str());
+                    _font_sources.emplace(d.urls.back(), FontSource{frame, u.str()});
                 }
                 if (ff.family.empty() || d.urls.empty()) continue;
-                for (const std::string& url : d.urls) _font_scopes.emplace(url, frame);
                 d.family = ff.family;
                 d.scope = frame;
                 d.weight_min = ff.weight_min;
@@ -6165,10 +6174,10 @@ bool Browser::load_wanted_fonts() {
     std::vector<HttpRequest> reqs;
     while (_fonts.wants_fonts()) { // a refused one is replaced by the next of its rule
         for (std::string& key : _fonts.take_wanted_fonts()) {
-            const auto of = _font_scopes.find(key);
-            const ResourceScope scope = resource_scope(of == _font_scopes.end() ? 0u : of->second);
+            const auto of = _font_sources.find(key);
+            const ResourceScope scope = of == _font_sources.end() ? ResourceScope{} : resource_scope(of->second.frame);
             HttpRequest req;
-            if (scope.doc && scoped_request(scope, Url::parse(key), RequestDestination::Font, RequestMode::Cors, req)) {
+            if (scope.doc && scoped_request(scope, Url::parse(of->second.url), RequestDestination::Font, RequestMode::Cors, req)) {
                 reqs.push_back(std::move(req));
                 urls.push_back(std::move(key));
             } else {
@@ -6188,7 +6197,7 @@ bool Browser::load_wanted_fonts() {
         if (fetched[i] && fetched[i]->ok()) fonts[i] = FontEngine::prepare_font(fetched[i]->body.data(), fetched[i]->body.size());
     }, 4);
     for (size_t i = 0; i < reqs.size(); ++i) {
-        if (!fonts[i]) log_console("[fonts] Not loaded: " + urls[i].substr(0, 200));
+        if (!fonts[i]) log_console("[fonts] Not loaded: " + urls[i].substr(urls[i].find(' ') + 1, 200));
         _fonts.finish_font(urls[i], std::move(fonts[i]));
     }
     return true;
@@ -6819,6 +6828,7 @@ void Browser::render_dirty_iframes() {
     for (auto it = _iframes.begin(); it != _iframes.end();) {
         Node* n = _doc->find_by_node_id(it->first);
         if (!n || !n->is_element() || n->tag != "iframe" || !n->connected || !n->iframe_doc || !n->iframe_doc->root) {
+            _fonts_synced = false; // without its fonts
             it = _iframes.erase(it); // one that was removed loads again when it is inserted
             continue;
         }

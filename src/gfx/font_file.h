@@ -69,8 +69,9 @@ public:
     void join(std::vector<uint32_t>& gids, std::vector<uint32_t>& lengths) const;
     // Adds the glyphs that may follow this one in a ligature.
     void ligature_starts(uint32_t gid, std::vector<uint32_t>& second) const;
-    // The same for all instances of a font
-    const void* identity() const;
+    // The same for all instances of a font, and whenever the same file is loaded again
+    uint64_t identity() const;
+    static size_t count(); // of the files in memory
     // The picture of a glyph (PNG) in the size that fits best, for `ppem` pixels per em. Empty without one.
     struct Picture {
         FontBytes png;

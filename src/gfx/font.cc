@@ -927,7 +927,7 @@ struct FontEngine::Impl {
     struct Sequence {
         std::vector<uint32_t> characters;
         uint32_t gid = 0; // in the emoji font, 0 for the text style of the first character
-        const void* font = nullptr;
+        uint64_t font = 0; // FontFile::identity()
         bool operator<(const Sequence& o) const { return std::tie(font, gid, characters) < std::tie(o.font, o.gid, o.characters); }
     };
     static constexpr uint32_t kFirstSequence = 0x110000u;
@@ -1702,6 +1702,13 @@ struct FontEngine::Impl {
         web_font_gen.fetch_add(1u, std::memory_order_relaxed);
     }
 
+    // What is loaded from there already
+    std::shared_ptr<const PreparedFont> file_of(const std::string& url) const {
+        for (const auto& [name, fam] : web_families)
+            for (const auto& f : fam.faces) if (f->declared && f->font && f->decl.urls[f->next_url] == url) return f->font;
+        return nullptr;
+    }
+
     void set_font(const WebFaceRef& face, std::shared_ptr<const PreparedFont> font) {
         face->font = std::move(font);
         face->state = WebFace::State::Loaded;
@@ -2163,6 +2170,7 @@ void FontEngine::finish_font(const std::string& url, std::shared_ptr<const Prepa
             if (!f->declared || f->state == State::Loaded || f->state == State::Failed || f->decl.urls[f->next_url] != url) continue;
             if (font) _impl->set_font(f, font);
             else if (++f->next_url == f->decl.urls.size()) f->state = State::Failed;
+            else if (auto known = _impl->file_of(f->decl.urls[f->next_url])) _impl->set_font(f, std::move(known));
             else if (f->state != State::Idle) { f->state = State::Wanted; _wanted.store(true, std::memory_order_relaxed); }
             changed.insert(f.get());
         }

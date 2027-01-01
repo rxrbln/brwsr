@@ -385,6 +385,8 @@ private:
     bool scroll_from(Node* start, float dx, float dy, float least);
     void collect_resources(Node* node);
     bool sync_stylesheets();
+    // A font file belongs to one document: another has to ask for it with its own origin and policy
+    std::string font_document(uint32_t frame);
     void declare_web_fonts();
     // Loads the fonts that text needs, true if one of them is there now.
     bool load_wanted_fonts();
@@ -872,7 +874,9 @@ private:
     std::unordered_set<std::string> _failed_sheet_urls;
     std::unordered_set<std::string> _prefetched_modulepreload_urls;
     std::unordered_set<std::string> _attempted_image_keys;
-    std::unordered_map<std::string, uint32_t> _font_scopes; // the <iframe> that declares a font first, 0 for the page
+    struct FontSource { uint32_t frame = 0; std::string url; };
+    std::unordered_map<std::string, FontSource> _font_sources; // by what the font engine calls them
+    uint64_t _page_number = 0; // of the one that is loaded
     std::unordered_set<std::string> _failed_image_urls;
     std::unordered_set<std::string> _failed_iframe_keys;
     // URL of the document that causes a request: 0 = the page, else the root node id of a frame's document.
