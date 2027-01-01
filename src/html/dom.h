@@ -209,6 +209,7 @@ struct Node {
     NodeId id;
     uint32_t _child_slot = 0; // maintained by ChildList
     uint32_t top_order = 0;   // in the top layer, the last one is above
+    uint32_t layout_mark = 0; // Document::layout_round, if something in this subtree changed since the last layout, and 1 more if its style did
     NodeType type = NodeType::Element;
     // Interactive, custom-element & fine-grained dirty flags (bit-packed into 1 byte)
     bool hovered : 1;
@@ -377,6 +378,7 @@ struct Node {
     std::vector<std::unique_ptr<Node>> take_children();
     void relink_children();
     void set_connected_recursive(bool val);
+    void note_children_changed(); // or its text, for Document::layout_changed(); all that adds or takes one calls it
 
     Node* first_element_child() const;
     Node* next_element_sibling() const;
@@ -517,7 +519,25 @@ struct Document {
         bool _all = true, _sheets = false;
     };
     SheetsFlag dirty_style;
-    SheetsFlag dirty_layout;
+    // Set for everything, or only for the nodes of mark_layout_dirty()
+    class LayoutFlag {
+    public:
+        LayoutFlag& operator=(bool on) {
+            _all = on;
+            if (!on) _nodes = false;
+            return *this;
+        }
+        operator bool() const { return _all || _nodes; }
+        void by_sheets() { _all.by_sheets(); }
+        void sheets_done() { _all.sheets_done(); }
+        void by_nodes() { _nodes = true; }
+        bool all() const { return _all; }
+    private:
+        SheetsFlag _all;
+        bool _nodes = false;
+    };
+    LayoutFlag dirty_layout;
+    uint32_t layout_round = 2; // goes up by 2 with each layout
     bool dirty_paint = true;
     // Counts how often it was set, for what is kept as long as the style sheets are the same
     class CountedFlag {
@@ -630,6 +650,10 @@ struct Document {
     void mark_paint_dirty();
     void mark_stylesheets_dirty(const Node* changed = nullptr); // the <style> or <link>, null for a sheet of the document itself
     void mark_resources_dirty();
+    // `n` or its children changed in a way that only its own layout and that of the boxes around it reads
+    void mark_layout_dirty(const Node* n, bool own_style = false);
+    void note_layout_change(const Node* n, bool own_style = false); // without asking for a layout
+    bool layout_changed(const Node* n) const { return (n->layout_mark | 1u) == (layout_round | 1u); }
     bool needs_style_recompute() const { return dirty_style || has_subtree_dirty_style; }
 
     // Internal incremental #id index maintenance hooks

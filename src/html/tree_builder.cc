@@ -431,6 +431,7 @@ void TreeBuilder::insert_chars(std::string_view chars) {
     Node* before = p.before ? p.before->prev_sibling : p.parent->children.empty() ? nullptr : p.parent->children.back().get();
     if (before && before->is_text()) {
         before->text += chars;
+        before->note_children_changed();
         if (noting && (added.longer.empty() || added.longer.back() != before->id)) added.longer.push_back(before->id);
     } else insert_at(p, doc.create_text(chars));
 }

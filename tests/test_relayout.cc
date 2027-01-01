@@ -1,0 +1,180 @@
+// Layouts that keep what did not change: each one is compared with a full layout, box by box
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "browser/browser.h"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+void record_test_result(bool ok, const char* file, int line, const char* expr);
+void run_relayout_tests();
+
+using namespace brwsr;
+
+namespace {
+
+#define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
+
+struct Page {
+    Browser b{800, 600, true};
+    explicit Page(const std::string& html) {
+        b.load_html("<!doctype html><style>body { margin: 0 }</style><script>const at = id => document.getElementById(id)</script>" + html, Url::parse("https://relayout.test/"));
+        b.update();
+    }
+    // Elements that the layout after the script computed again
+    uint64_t after(const std::string& script) {
+        const uint64_t was = b.layout_stats().elements, differences = b.layout_stats().differences;
+        std::string res, err;
+        const bool ok = b.js_engine().eval(script, &res, &err);
+        if (!ok) std::fprintf(stderr, "  %s: %s\n", script.c_str(), err.c_str());
+        b.update();
+        if (b.layout_stats().differences != differences) std::fprintf(stderr, "  after: %s\n", script.c_str());
+        CHECK(ok && b.layout_stats().differences == differences);
+        return b.layout_stats().elements - was;
+    }
+};
+
+std::string rows(int n) {
+    std::string s;
+    for (int i = 0; i < n; ++i) s += "<div class=row id=r" + std::to_string(i) + "><p>one <b>two</b> three</p><p>four</p></div>";
+    return s;
+}
+
+// Only the way to the change and the changed block itself
+void test_kept_blocks() {
+    Page p("<style>.row { padding: 3px } .big { height: 90px }</style><div id=list>" + rows(50) + "</div>");
+    const uint64_t all = p.b.layout_root()->laid_out;
+    CHECK(all > 150);
+    CHECK(p.after("at('r7').firstChild.firstChild.data = 'much longer text than before'") < 12);
+    CHECK(p.after("at('r0').className = 'row big'") < 12);
+    CHECK(p.after("at('r0').remove()") < 12);
+    CHECK(p.after("at('list').prepend(Object.assign(document.createElement('div'), {className: 'row', textContent: 'new'}))") < 12);
+    CHECK(p.after("at('list').append(at('r3')); at('r5').after(at('r9'))") < 20);
+    CHECK(p.after("const r = at('r20'); r.remove(); r.firstChild.textContent = 'changed while it was away'; at('r30').before(r)") < 20);
+    CHECK(p.after("at('r12').append(at('r13')); at('r14').after(at('r15').firstChild)") < 20);
+    CHECK(p.after("at('r16').innerHTML = '<p>new</p>'") < 12);
+    CHECK(p.after("at('r11').style.display = 'none'") < 12);
+    CHECK(p.after("at('r11').style.display = ''") < 12);
+    CHECK(p.after("at('list').style.width = '300px'") > 100);
+    CHECK(p.after("at('list').style.width = ''; document.body.style.fontSize = '20px'") > 100);
+}
+
+void test_cases() {
+    struct Case { const char* name; std::string html; std::vector<std::string> steps; };
+    const std::string filler = "<div id=x>before</div><div><p>some <i>text</i> here</p></div>";
+    const std::vector<std::string> usual = {"at('x').textContent = 'a\\nb'; at('x').style.whiteSpace = 'pre'", "at('x').style.height = '77.3px'", "at('x').style.margin = '11px 0 31px'", "at('x').remove()"};
+    const std::vector<Case> cases = {
+        {"margins that meet", "<style>p { margin: 20px 0 } .in { margin: 30px 0 -5px }</style>" + filler + "<div class=in><div id=t><p>one</p></div></div><div></div><p id=u>two</p>", {"at('t').firstChild.style.marginTop = '50px'", "at('u').style.marginTop = '90px'", "at('t').style.paddingTop = '1px'"}},
+        {"floats", "<style>.f { float: left; width: 90px; height: 70px } .c { clear: left }</style>" + filler + "<div><div class=f id=f></div><p>beside</p></div><p>also beside</p><div class=c><p>below</p></div><div style='overflow: hidden'><p>alone</p></div>",
+         {"at('f').style.height = '10px'", "at('f').style.cssFloat = 'right'", "at('f').style.height = '300px'", "at('f').remove()"}},
+        {"positioned", "<style>.a { position: absolute; right: 3px; bottom: 5px } .r { position: relative; top: 4px }</style>" + filler + "<div class=r><p>in <span class=a>out</span></p></div><div><p class=a id=a>page</p>text</div><div style='position: fixed; top: 9px'>fixed</div><p>end</p>",
+         {"at('a').style.right = '50px'", "at('a').parentNode.style.position = 'relative'"}},
+        {"percentages of heights", "<style>.h { height: 50% } .m { min-height: 30% }</style>" + filler + "<div id=o><div class=h><p>a</p></div><div class=m>b</div></div>", {"at('o').style.height = '200px'", "at('o').style.height = ''", "document.documentElement.style.height = '100%'; document.body.style.height = '100%'; at('o').style.height = '50%'"}},
+        {"sticky", "<style>.s { position: sticky; top: 0 }</style>" + filler + "<div><p class=s>head</p><p id=t>long</p></div><div style='height: 90px; overflow: auto'><p class=s>in a box</p><p style='height: 300px'>x</p></div>", {"at('t').style.height = '900px'", "scrollTo(0, 120)", "at('t').textContent = 'y'"}},
+        {"columns", "<style>.k { columns: 3; column-rule: 1px solid }</style>" + filler + "<div class=k id=k><p>one two three four five six seven eight</p><p>two</p><p>three</p></div><p>after</p>", {"at('k').firstChild.textContent = 'x '.repeat(200)", "at('k').style.columns = '2'"}},
+        {"lists", filler + "<ol id=l><li>a<li id=m>b<li><p>c</p><ol><li>in</ol></ol><div><div><ul><li>far</ul></div></div>", {"at('m').before(document.createElement('li'))", "at('m').value = 9", "at('l').start = 20", "at('l').reversed = true", "at('m').remove()", "at('l').style.listStyle = 'inside square'"}},
+        {"counters and quotes", "<style>p { counter-increment: n } p::before { content: counter(n) '. ' } q { quotes: '<' '>' }</style>" + filler + "<p id=t>a</p><div><p>b <q>c</q></p></div>", {"at('t').after(document.createElement('p'))", "at('t').style.counterIncrement = 'n 5'"}},
+        {"container queries", "<style>#c { container-type: inline-size; width: 500px } @container (min-width: 400px) { #c p { padding: 20px } }</style>" + filler + "<div id=c><p>in</p></div>", {"at('c').style.width = '300px'", "at('c').firstChild.textContent = 'new'"}},
+        {":has()", "<style>div:has(> .on) { padding: 12px } div:has(.on) + p { margin-top: 40px }</style>" + filler + "<div><b id=t>a</b></div><p>b</p><p>c</p>", {"at('t').className = 'on'", "at('t').className = ''"}},
+        {"flex, grid and tables", "<style>.x { display: flex; gap: 5px } .g { display: grid; grid: auto / 1fr 2fr }</style>" + filler + "<div class=x><p id=t>a</p><p>b</p></div><div class=g><p id=u>a</p><p>b</p><p>c</p></div><table><tr><td id=v>a<td>b<tr><td>c</table><p>end</p>",
+         {"at('t').textContent = 'longer '.repeat(30)", "at('u').textContent = 'longer '.repeat(30)", "at('v').textContent = 'longer '.repeat(30)", "at('v').colSpan = 2"}},
+        {"transforms and scrollers", "<style>.t { transform: translate(5px, 7px) } .s { height: 40px; overflow: auto }</style>" + filler + "<div class=t><p id=t>a</p></div><div><div class=s id=s><p>x</p><p>y</p><p>z</p></div></div>", {"at('s').scrollTop = 20", "at('t').textContent = 'b'", "at('t').parentNode.style.transform = 'translate(50%, 0)'"}},
+        {"lines of text", "<style>.u { text-decoration: underline } .l::first-letter { font-size: 3em }</style>" + filler + "<div id=u><div><p>a</p></div></div><div class=l id=l><p>letter</p></div><div style='-webkit-line-clamp: 2; display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden'><p>a</p><p>b</p><p id=t>c</p></div>",
+         {"at('u').className = 'u'", "at('u').style.textDecorationColor = 'red'", "at('u').className = ''", "at('l').className = ''", "at('t').textContent = 'd'"}},
+        {"divided inline boxes", filler + "<span id=s>a<div id=t>b</div>c</span><p>d</p>", {"at('t').textContent = 'e'", "at('s').style.padding = '9px'", "at('t').style.display = 'inline'"}},
+        {"display: contents", filler + "<div id=c style='display: contents'><p>a</p><p id=t>b</p></div>", {"at('t').textContent = 'c'", "at('c').style.color = 'red'", "at('c').style.display = 'block'"}},
+        {"shadow trees", filler + "<div id=h><p slot=s>a</p><p>b</p></div>", {"at('h').attachShadow({mode: 'open'}).innerHTML = '<div><slot name=s></slot></div><p>c</p>'", "at('h').shadowRoot.lastChild.textContent = 'd'", "at('h').firstChild.textContent = 'e'", "at('h').lastChild.slot = 's'"}},
+        {"deep shadow trees", filler + "<div id=h><div><div><p id=t>a</p><p>b</p></div></div><p slot=s id=s>c</p></div><p>end</p>", {"at('h').attachShadow({mode: 'open'}).innerHTML = '<section><div><div><slot></slot></div></div></section><section><div><div><slot name=s></slot></div></div></section><div><p>x</p></div>'",
+         "at('t').firstChild.data = 'much longer '.repeat(40)", "at('t').style.padding = '9px'", "at('s').append('more')", "at('h').shadowRoot.querySelector('p').textContent = 'y'", "at('h').style.padding = '3px'", "at('s').slot = ''", "at('t').remove()"}},
+        {"parts of pictures", "<svg width=0 height=0><clipPath id=c><rect id=r width=9 height=9 /></clipPath><g id=g><path id=p d='M0 0h9v9z'/></g></svg>" + filler + "<div><div style='clip-path: url(#c)'><p>a</p></div><p><svg width=20 height=20><use href='#g'/></svg></p></div>",
+         {"at('r').setAttribute('width', 30)", "at('p').setAttribute('d', 'M0 0h5v5z')", "at('p').style.fill = 'red'", "at('g').append(at('p').cloneNode())", "at('p').remove()"}},
+        {"forms", filler + "<form><p><input id=i value=a> <select id=s><option>a<option id=o>b</select></p><p><textarea id=t rows=2></textarea></p><details id=d><summary>s</summary><p>in</p></details></form>",
+         {"at('i').value = 'longer'", "at('i').focus()", "at('o').textContent = 'much longer than that'", "at('s').selectedIndex = 1", "at('t').rows = 5", "at('d').open = true"}},
+        {"pictures", filler + "<p><img id=i alt=a width=30 height=20></p><div><svg id=s width=40 height=30><text id=t x=1 y=9>a</text></svg></div>", {"at('i').height = 60", "at('i').alt = 'other'", "at('s').setAttribute('width', 90)", "at('t').textContent = 'b'"}},
+        {"frames", filler + "<div><iframe id=f srcdoc='<p id=x>in<p>two'></iframe></div><p>end</p>", {"at('f').contentDocument.getElementById('x').textContent = 'longer '.repeat(40)", "at('f').style.width = '500px'"}},
+        {"sizes of the root", "<style>body { font: 10px sans-serif } .r { width: 5rem; margin: 1rem 2vw }</style>" + filler + "<div><div class=r><p>one two three four</p></div></div>", {"document.documentElement.style.fontSize = '30px'", "document.documentElement.style.fontSize = ''"}},
+        {"zoom", "<style>.z { zoom: 2 }</style>" + filler + "<div id=z><div><p>one <input type=checkbox> two</p></div></div><p>b</p>", {"at('z').className = 'z'", "at('z').firstChild.firstChild.append('more')", "at('z').className = ''", "document.body.style.zoom = 1.5"}},
+        {"areas and parts", "<style>.g { display: grid; position: relative; grid: 20px 30px / 40px 50px } .a { position: absolute; grid-area: 2 / 2 } .t::before { display: table-row; content: 'x' }</style>" + filler + "<div><div class=g id=g><p>a</p><p class=a>b</p></div></div><table class=t id=t><tr style='position: relative'><td>c<i style='position: absolute; right: 0'>d</i></table>",
+         {"at('g').style.gridTemplateColumns = '90px 10px'", "at('t').rows[0].append(document.createElement('td'))", "at('t').className = ''"}},
+        {"text of the parser", filler + "<p id=p>one<script>document.body.offsetHeight; document.currentScript.remove()</script> two three</p><div>a<script>document.body.offsetHeight; document.write('b<p>c'); document.body.offsetHeight</script>d</div>", {"at('p').firstChild.data += ' four'", "at('p').normalize()"}},
+        {"directions", "<div dir=rtl id=r>" + filler + "<p>a</p><p style='width: 90px'>b</p></div><div style='writing-mode: vertical-rl'><p id=t>c</p></div>", {"at('r').dir = 'ltr'", "at('t').textContent = 'dd'", "at('r').style.justifyItems = 'center'"}},
+    };
+    for (const Case& c : cases) {
+        Page p(c.html);
+        const uint64_t before = 0;
+        CHECK(p.b.layout_stats().differences == before);
+        for (const std::string& step : c.steps) p.after(step);
+        for (const std::string& step : usual) p.after(step);
+        if (p.b.layout_stats().differences != before) std::fprintf(stderr, "  in the case: %s\n", c.name);
+    }
+}
+
+// Changes anywhere in a page with a bit of everything, always the same ones
+void test_any_changes() {
+    std::string html = "<style>.c0 { float: left; width: 30% } .c1 { position: relative } .c2 { position: absolute; top: 3px } .c3 { display: flex } .c4 { margin: 25px 10px } .c5 { overflow: hidden } .c6 { clear: both }"
+                       ".c7 { display: inline-block } .c8 { text-decoration: underline } .c9 { display: list-item } .c10 { height: 40px } .c11 { columns: 2 } .c12 { display: grid } .c13 { display: none } .c14 { padding: 5% }"
+                       ".c15 { display: contents } .c16 { position: sticky; top: 0 } .c17 { overflow: auto; height: 50px } .c18 { transform: translateY(9px) } .c19 { min-height: 50% } .c20::before { content: counter(list-item) ' ' }</style><div id=all>";
+    for (int i = 0; i < 60; ++i) html += std::string(i % 7 == 3 ? "<ul>" : "<div>") + "<p class=c" + std::to_string(i % 21) + ">text " + std::to_string(i) + " <b>bold</b> and <span>more<i>x</i></span></p><li>item<div><p>deep</p></div>" + (i % 7 == 3 ? "</ul>" : "</div>") + (i % 11 == 5 ? "<table><tr><td>a<td><p>b</p></table>" : "");
+    Page p(html + "</div>");
+    p.after(R"JS(
+        var seed = 7, next = n => (seed = (seed * 1103515245 + 12345) % 2147483648) % n;
+        var any = () => { const l = at('all').getElementsByTagName('*'); return l[next(l.length)]; };
+        var change = () => {
+            const e = any(), o = any(), how = next(9);
+            if (how == 0) e.className = 'c' + next(21);
+            else if (how == 1) e.textContent = 'word '.repeat(next(30));
+            else if (how == 2) e.remove();
+            else if (how == 3) { if (!e.contains(o)) o.append(e); }
+            else if (how == 4) { if (!e.contains(o)) o.before(e); }
+            else if (how == 5) e.style.width = next(300) + 'px';
+            else if (how == 6) e.style.color = next(2) ? 'red' : '';
+            else if (how == 7) e.append(Object.assign(document.createElement('div'), {className: 'c' + next(21), innerHTML: '<p>new</p>text'}));
+            else e.style.cssText = '';
+            return how;
+        };
+    )JS");
+    for (int i = 0; i < 400; ++i) p.after(i % 3 ? "change()" : "change(); change(); document.body.offsetHeight; change()");
+}
+
+// The user types into a text deep inside the element that is edited
+void test_typing() {
+    Page p("<div>" + rows(10) + "</div><div id=e contenteditable style='height: 40px'><p>one</p><p>two</p></div>");
+    const Rect at = p.b.layout_root()->find_box(p.b.document()->get_element_by_id("e"))->border_box;
+    p.b.click_at(static_cast<int>(at.x + 2.0f), static_cast<int>(at.y + p.b.chrome_height() + 20.0f));
+    InputEvent ev{};
+    ev.type = EventType::TextInput;
+    ev.text = "new ";
+    p.b.handle_event(ev);
+    p.b.update();
+    CHECK(p.b.layout_stats().differences == 0);
+    CHECK(p.after("if (!at('e').textContent.includes('new')) throw at('e').textContent") == 0);
+}
+
+// Another size or scale of the view lays out everything
+void test_other_view() {
+    Page p(rows(20));
+    const uint64_t all = p.b.layout_root()->laid_out;
+    const auto cost = [&](auto change) {
+        const uint64_t was = p.b.layout_stats().elements;
+        change();
+        p.b.update();
+        return p.b.layout_stats().elements - was;
+    };
+    CHECK(cost([&] { p.b.resize(500, 600); }) >= all);
+    cost([&] { p.b.set_zoom(1.5f); }); // it only scales the picture
+    CHECK(p.b.layout_stats().differences == 0);
+    CHECK(p.after("at('r3').textContent = 'x'") < all / 2);
+}
+
+} // namespace
+
+void run_relayout_tests() {
+    Browser::compares_layouts() = true;
+    test_kept_blocks();
+    test_cases();
+    test_any_changes();
+    test_typing();
+    test_other_view();
+}

@@ -139,6 +139,58 @@ void test_rare_parts() {
     CHECK(q["o"].pseudos->first_letter && !q["b"].pseudos->first_letter && q["c"].pseudos.same(ComputedStyle().pseudos));
 }
 
+// What a change costs, by the number of elements that are laid out again
+void test_layout_counters() {
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><body><div id=a>one</div><div>two</div><p>three<iframe srcdoc='<p>x<p>y'></iframe>", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto count = [&](const char* script) {
+        const Browser::LayoutStats was = b.layout_stats();
+        CHECK(b.js_engine().eval(script));
+        b.update();
+        return std::make_pair(b.layout_stats().layouts - was.layouts, b.layout_stats().elements - was.elements);
+    };
+    using Cost = std::pair<uint64_t, uint64_t>;
+    const uint64_t page = b.layout_root()->laid_out;
+    CHECK(page == 6);
+    CHECK(count("a.offsetWidth; a.style.color = 'red'; a.offsetWidth") == Cost(0, 0));
+    CHECK(count("document.body.style.width = '500px'") == Cost(1, page));
+    CHECK(count("for (const w of [60, 70, 80]) { document.body.style.width = w + 'px'; a.offsetWidth; a.offsetHeight }") == Cost(3, 3 * page));
+}
+
+// What a change marks for the next layout
+void test_layout_marks() {
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><style>.w { width: 50px } .c { color: red }</style><div id=o><div id=a><p id=p>one</p></div><div id=s><p>two</p></div></div><svg id=v><text id=t>x</text></svg>", Url::parse("https://builtin.test/"));
+    const auto marked = [&](const std::string& script) { // the ids, with ! if the style changed, or "all"
+        b.update();
+        CHECK(b.js_engine().eval(script + "; getComputedStyle(document.body).color")); // brings the styles up to date
+        Document& d = *const_cast<Document*>(b.document());
+        std::string out = !d.dirty_layout ? "none " : d.dirty_layout.all() ? "all " : "";
+        if (out.empty()) for (const char* id : {"o", "a", "p", "s"}) if (const Node* n = d.get_element_by_id(id); n && d.layout_changed(n)) out += std::string(id) + (n->layout_mark & 1u ? "! " : " ");
+        return out;
+    };
+    CHECK(marked("p.firstChild.data = 'three'") == "o a p ");
+    CHECK(marked("p.className = 'w'") == "o a p! ");
+    CHECK(marked("a.className = 'c'") == "none ");
+    CHECK(marked("a.className = 'w'; s.append('x')") == "o a! p! s ");
+    CHECK(marked("s.append(p)") == "o a p s ");
+    CHECK(marked("t.firstChild.data = 'y'") == ""); // the picture alone, which is in none of them
+    CHECK(marked("s.firstChild.remove()") == "o s ");
+    CHECK(marked("s.innerHTML = '<b>c</b>'") == "o s ");
+    // Attributes that nothing but selectors can read
+    for (const char* name : {"accesskey", "draggable", "onclick", "foo", "x-bar", "itemprop", "autocomplete", "title"}) CHECK(marked("s.setAttribute('" + std::string(name) + "', 'true')") == "none ");
+    CHECK(marked("s.lang = 'de'") == "none ");
+    Browser c(800, 600, true);
+    c.load_html("<!doctype html><style>b { float: left } .at::before { content: attr(foo) } .q { quotes: auto }</style><b class=at id=x></b><b id=y><q class=q>a</q></b>", Url::parse("https://builtin.test/"));
+    std::string res, err;
+    CHECK(c.js_engine().eval("x.offsetWidth", &res, &err) && res == "0");
+    CHECK(c.js_engine().eval("x.setAttribute('foo', 'long text'); x.offsetWidth > 20", &res, &err) && res == "true");
+    CHECK(c.js_engine().eval("var w = y.offsetWidth; y.lang = 'fr'; y.offsetWidth != w", &res, &err) && res == "true");
+    CHECK(marked("s.setAttribute('align', 'right')") != "none ");
+    CHECK(marked("document.body.dir = 'rtl'").starts_with("o! a! "));
+}
+
 // A box and the map have one style together, until one of them changes it
 void test_shared_styles() {
     Styled p("p { color: red; margin: 1px } #g { display: grid; grid-template-columns: repeat(auto-fill, 100px) }",
@@ -11948,6 +12000,8 @@ void run_css_tests() {
     test_scope_pseudo();
     test_font_lists_by_text();
     test_rare_parts();
+    test_layout_counters();
+    test_layout_marks();
     test_shared_styles();
     test_all_keyword();
     test_space_after_nothing();

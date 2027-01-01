@@ -640,6 +640,7 @@ void Node::set_connected_recursive(bool val) {
             if (!val) n->sheet_rules.reset();
             if (val) {
                 if (!n->is_element()) n->not_shown = false;
+                if (n->owner_doc) n->layout_mark = n->owner_doc->layout_round;
                 note_script(n);
                 meet_policies(*n);
                 policies |= is_policy(*n);
@@ -676,6 +677,7 @@ void Node::set_connected_recursive(bool val) {
 }
 
 std::string Node::set_data(std::string data, const TextChange& change) {
+    note_children_changed();
     LivePoints::text_changes(*this, data, change);
     std::string old = std::exchange(text, std::move(data));
     if (parent) meet_policies(*parent);
@@ -687,6 +689,7 @@ void Node::replace_text(size_t from, size_t count, std::string_view with) {
     from = std::min(from, text.size());
     count = std::min(count, text.size() - from);
     if (!live_points) {
+        note_children_changed();
         text.replace(from, count, with.data(), with.size());
         return;
     }
@@ -715,6 +718,7 @@ void Node::set_text_content(std::string_view s) {
 
 void Node::relink_children() {
     Node* prev = nullptr;
+    note_children_changed();
     children = ChildList(children.take_all());
     for (auto& ch : children) {
         ch->parent = this;
@@ -739,6 +743,7 @@ Node* Node::append_child(std::unique_ptr<Node> child) {
     raw->next_sibling = nullptr;
     if (prev) prev->next_sibling = raw;
     children.push_back(std::move(child));
+    note_children_changed();
     adopt_inserted(this, raw);
     raw->set_connected_recursive(connected);
     note_loose_image(raw);
@@ -766,6 +771,7 @@ Node* Node::insert_child_before(std::unique_ptr<Node> child, size_t pos) {
     if (prev) prev->next_sibling = raw;
     if (next) next->prev_sibling = raw;
     children.insert(children.begin() + pos, std::move(child));
+    note_children_changed();
     adopt_inserted(this, raw);
     raw->set_connected_recursive(connected);
     note_loose_image(raw);
@@ -795,6 +801,7 @@ void Node::insert_children_before(size_t pos, std::vector<std::unique_ptr<Node>>
     if (prev) prev->next_sibling = moved.front().get();
     if (next) next->prev_sibling = moved.back().get();
     children.insert(pos, std::move(moved));
+    note_children_changed();
     for (size_t i = pos; i < pos + count; ++i) {
         Node* raw = children[i].get();
         adopt_inserted(this, raw);
@@ -824,6 +831,7 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
     owned->next_sibling = nullptr;
     owned->parent = nullptr;
     children.erase(children.begin() + idx);
+    note_children_changed();
     const bool was_connected = connected;
     meet_policies(*this);
     if (was_connected) note_hidden(owned.get(), this);
@@ -841,12 +849,14 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
 
 std::vector<std::unique_ptr<Node>> Node::take_children() {
     LivePoints::leave_children(*this);
+    note_children_changed();
     return children.take_all();
 }
 
 void Node::clear_children() {
     if (children.empty()) return;
     LivePoints::leave_children(*this);
+    note_children_changed();
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
         if (owner_doc->_id_map_valid) {
@@ -1837,6 +1847,26 @@ void Document::mark_stylesheets_dirty(const Node* changed) {
     dirty_paint = true;
 }
 
+void Document::mark_layout_dirty(const Node* n, bool own_style) {
+    dirty_layout.by_nodes();
+    dirty_paint = true;
+    note_layout_change(n, own_style);
+    if (own_style && n) const_cast<Node*>(n)->layout_mark = layout_round | 1u;
+}
+
+void Document::note_layout_change(const Node* n, bool own_style) {
+    const Node* from = nullptr;
+    for (; n; from = n, n = n->parent ? n->parent : n->shadow_host) {
+        if (n->shadow_root && from != n->shadow_root.get() && (from || !own_style)) dirty_layout = true; // slots show these children, in boxes that have no mark
+        if (layout_changed(n)) break;
+        const_cast<Node*>(n)->layout_mark = layout_round;
+    }
+}
+
+void Node::note_children_changed() {
+    if (connected && owner_doc) owner_doc->note_layout_change(this);
+}
+
 void Document::mark_resources_dirty() {
     resources_dirty = true;
     dirty_layout = true;
@@ -1875,6 +1905,13 @@ bool in_hidden_head(const Node* n) {
     return n && n->not_shown;
 }
 
+// A layout for a change of this node. Lists are shown by other nodes
+void need_layout(Document* doc, const Node* target) {
+    const Node* const e = target->is_element() ? target : target->parent;
+    if (!e || e->tag == "option" || e->tag == "optgroup") doc->dirty_layout = true;
+    else doc->mark_layout_dirty(e);
+}
+
 // `children`: child nodes or text of the target changed, not just its attributes.
 void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_layout, bool children) {
     if (!target->connected) return; // No-op for detached subtrees & <template> content
@@ -1901,22 +1938,31 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
         if (scope && children)
             if (auto* deps = style_deps(scope)) deps->structure_changed(*scope);
         if (scope && scope->shadow_host) scope = scope->shadow_host;
-        doc->mark_style_dirty(scope, affects_layout);
+        doc->mark_style_dirty(scope, false);
+        if (affects_layout) need_layout(doc, target);
     } else {
-        if (affects_layout) doc->dirty_layout = true;
+        if (affects_layout) need_layout(doc, target);
         doc->dirty_paint = true;
     }
 }
 
-// Attributes that layout, painting and presentational hints never read
+// Attributes of HTML that layout, painting, presentational hints, form controls or the loading of pictures and frames read
+bool is_read_attribute(std::string_view name) {
+    static const auto* names = new std::unordered_set<std::string_view>{
+        "align", "alt", "autoplay", "background", "bgcolor", "border", "bordercolor", "bottommargin", "cellpadding", "cellspacing", "charset", "checked", "clear", "color",
+        "cols", "colspan", "contenteditable", "controls", "crossorigin", "data", "data-resolved-src", "data-src", "data-srcset", "dir", "disabled", "exportparts", "face",
+        "for", "form", "frame", "frameborder", "height", "hidden", "high", "href", "hspace", "http-equiv", "inert", "is", "kind", "label", "lang", "leftmargin", "list",
+        "loading", "loop", "low", "marginheight", "marginwidth", "max", "maxlength", "media", "min", "minlength", "multiple", "muted", "name", "noshade", "nowrap", "open",
+        "optimum", "part", "pattern", "placeholder", "popover", "poster", "preload", "readonly", "referrerpolicy", "rel", "required", "reversed", "rightmargin", "rows",
+        "rowspan", "sandbox", "scrolling", "selected", "size", "sizes", "slot", "span", "src", "srcdoc", "srcset", "start", "step", "style", "summary", "text", "topmargin",
+        "type", "usemap", "valign", "value", "vspace", "width", "wrap"};
+    return names->find(name) != names->end();
+}
+
 bool only_selectors_read(const Node* n, std::string_view name) {
-    if (ascii_istarts_with(name, "data-")) {
-        if (ascii_ieq(name, "data-src") || ascii_ieq(name, "data-srcset") || ascii_ieq(name, "data-resolved-src")) return false;
-    } else if (!ascii_istarts_with(name, "aria-") && !ascii_ieq(name, "class") && !ascii_ieq(name, "id") &&
-               !ascii_ieq(name, "role") && !ascii_ieq(name, "tabindex") && !ascii_ieq(name, "title") && (!ascii_ieq(name, "content") || n->tag == "meta")) { // color-scheme of the page
-        return false;
-    }
-    return !in_svg(n); // references by id
+    if (in_svg(n)) return false; // references by id, and attributes of its own
+    if (ascii_ieq(name, "content")) return n->tag != "meta"; // color-scheme of the page
+    return !is_read_attribute(ascii_lower(name));
 }
 
 } // namespace
@@ -1940,8 +1986,8 @@ void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool 
         if (own != doc && own->needs_style_recompute()) doc->dirty_paint = true;
         return;
     }
-    // Restyling finds out whether an inline style needs a layout
-    if (ascii_ieq(name, "style")) affects_layout = in_svg(target);
+    // Restyling finds out whether these need a layout
+    if (ascii_ieq(name, "style") || ascii_ieq(name, "lang") || ascii_ieq(name, "dir")) affects_layout = in_svg(target);
     mark_mutated(doc, target, true, affects_layout, false);
     // Assignment to another slot changes what nodes elsewhere inherit
     if (ascii_ieq(name, "slot") && target->parent && target->parent->shadow_root) own->mark_style_dirty(target->parent);
