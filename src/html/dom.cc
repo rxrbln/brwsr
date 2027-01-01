@@ -541,6 +541,7 @@ void Node::set_connected_recursive(bool val) {
                 policies |= is_policy(*n);
             } else {
                 n->top_layer = false;
+                if (n->owner_doc && n->owner_doc->focused_node == n) n->owner_doc->focused_node = nullptr; // HTML 2.1.4, without an event
             }
             if (n->in_page_objects) leave_page_objects(n);
             note_media(n, val);

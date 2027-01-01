@@ -22141,7 +22141,8 @@ void init_dom_bindings(DomBridge* b) {
         NodeRef sub_ref((argc > 1) ? unwrap_node(r, a[1]) : nullptr);
         bool fire_ev = (argc > 2) ? isTruthy(a[2]) : false;
         Node* form = form_ref.get();
-        if (!form) return JS_UNDEF;
+        const auto* doc = form ? static_cast<const Document*>(form->owner_doc) : nullptr;
+        if (!doc || !form->connected || (doc != br->doc && !br->iframe_root_to_el.count(doc->root->id))) return JS_UNDEF; // HTML 4.10.21.3: it cannot navigate
         if (fire_ev) {
             const bool unchecked = form->has_attr("novalidate") || (sub_ref && sub_ref->has_attr("formnovalidate"));
             if (!unchecked && (!validate_controls(*br, *r, form, true) || br->detached || !form_ref)) return JS_UNDEF;

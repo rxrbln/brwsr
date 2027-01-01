@@ -795,6 +795,18 @@ void test_handlers_destroy_target() {
     CHECK(fired > 300);
 }
 
+// HTML 2.1.4 and 4.10.21.3: focus does not stay with what is removed, and a form that is not in the page sends nothing
+void test_removed_focus_and_form() {
+    InputPage p("<div id=w><form id=f><input id=i name=a></form></div><script>var w = document.getElementById('w'), f = document.getElementById('f'), i = document.getElementById('i'), log = [];"
+                "f.addEventListener('submit', () => log.push('submit')); i.focus(); log.push(document.activeElement.id); w.remove(); log.push(document.activeElement.localName);"
+                "f.requestSubmit(); f.submit(); document.body.append(w); log.push(document.activeElement.localName); i.focus();"
+                "i.onkeydown = e => { log.push(e.key); if (e.key === 'Enter') w.remove(); };</script>");
+    CHECK(p.eval("log.join()") == "i,body,body");
+    p.key(KeyCode::Return, "Enter");
+    p.b.update();
+    CHECK(p.eval("log.join()") == "i,body,body,Enter");
+}
+
 std::shared_ptr<Image> painted_image(Browser& b) {
     const auto dl = b.page_display_list_snapshot();
     for (const auto& c : dl->cmds)
@@ -2396,6 +2408,7 @@ void run_life_tests() {
 #endif
     test_cancelled_load();
     test_handlers_destroy_target();
+    test_removed_focus_and_form();
     test_hover_path_survives_handlers();
     test_no_default_action_on_destroyed_target();
     test_hit_test_after_destroy();

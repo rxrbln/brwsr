@@ -11562,13 +11562,13 @@ void Browser::commit_change(NodeRef control) {
 }
 
 void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer) {
-    if (!form || !_doc) return;
+    if (!form || !_doc || !in_page(*form)) return; // HTML 4.10.21.3: it cannot navigate
     if (!frame_allows(containing_frame(static_cast<const Document*>(form->owner_doc)), "allow-forms"))
         return log_console("[security] Blocked form submission in a sandboxed frame");
     const bool unchecked = form->has_attr("novalidate") || (submitter && submitter->has_attr("formnovalidate"));
     if (fire_event && !unchecked && (!_js.validate_form(form) || !form || !_doc)) return;
     if (fire_event && !_js.dispatch_submit_event(form, submitter)) return;
-    if (!form || (fire_event && has_pending_navigation())) return;
+    if (!form || !in_page(*form) || (fire_event && has_pending_navigation())) return;
 
     // The button that submits may replace each of the form's own settings
     const auto setting = [&](std::string_view of_button, std::string_view of_form) -> std::string_view {
@@ -12322,6 +12322,7 @@ void Browser::handle_touch_up(const InputEvent& ev, bool cancelled) {
 }
 
 bool Browser::handle_event(const InputEvent& ev) {
+    if (_doc && _doc->focused_node && !in_page(*_doc->focused_node)) _doc->focused_node = nullptr; // its frame is gone
     if (_address.handle_drag(_fonts, ev)) {
         _dirty_chrome = _dirty_present = true;
         return true;
