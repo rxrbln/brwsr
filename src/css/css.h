@@ -60,6 +60,7 @@ enum class PropId : uint16_t {
     ListStyle,
     ListStyleType,
     ListStylePosition,
+    ListStyleImage,
     Appearance,
     BoxSizing,
     Overflow,
@@ -415,6 +416,7 @@ enum class PseudoElement : uint8_t {
     After,
     Placeholder,
     FirstLetter,
+    Marker,
     Backdrop,
     FileButton, // ::file-selector-button
     Scrollbar, // ::-webkit-scrollbar

@@ -910,11 +910,11 @@ struct LayoutCtx {
         std::unique_ptr<Node> node{}; // empty if it is inside of another one
         ComputedStyle style{};
         const Node* owner = nullptr;
-        enum Which : uint8_t { Before, After, Letter, Backdrop, Text, Picture, FileButton, FileName } which = Before;
+        enum Which : uint8_t { Before, After, Letter, Backdrop, Text, Picture, FileButton, FileName, Marker } which = Before;
         std::vector<const Node*> parts{}; // text nodes of the page that are one item
     };
     mutable std::unordered_map<const Node*, StandIn> stand_ins{};
-    mutable std::unordered_map<const Node*, const Node*> stand_in_of[8]{}; // [which]
+    mutable std::unordered_map<const Node*, const Node*> stand_in_of[9]{}; // [which]
 
     const StandIn* stand_in(const Node* n) const {
         if (stand_ins.empty() || !n) return nullptr;
@@ -929,7 +929,7 @@ struct LayoutCtx {
         StandIn s;
         s.node = std::make_unique<Node>();
         s.node->type = NodeType::Element;
-        s.node->tag = which == StandIn::After ? "::after" : which == StandIn::Before ? "::before" : which == StandIn::Letter ? "::first-letter" : which == StandIn::Picture ? "::picture" : which == StandIn::FileButton ? "::file-selector-button" : which == StandIn::FileName ? "::file-name" : "::backdrop";
+        s.node->tag = which == StandIn::After ? "::after" : which == StandIn::Before ? "::before" : which == StandIn::Letter ? "::first-letter" : which == StandIn::Picture ? "::picture" : which == StandIn::Marker ? "::marker" : which == StandIn::FileButton ? "::file-selector-button" : which == StandIn::FileName ? "::file-name" : "::backdrop";
         s.node->parent = const_cast<Node*>(owner);
         auto add = [&](NodeType type) -> Node& {
             auto n = std::make_unique<Node>();
@@ -942,7 +942,7 @@ struct LayoutCtx {
             if (!content.empty()) add(NodeType::Text).text = content;
         } else for (const auto& part : *pst.content_parts) {
             if (part.url.empty()) {
-                add(NodeType::Text).text = part.text;
+                add(NodeType::Text).text = part.list_item ? format_counter(list_item_number(owner), part.number) : part.text;
             } else if (const auto it = images.find(part.url); it != images.end() && it->second && it->second->has_content()) {
                 Node& img = add(NodeType::Element);
                 img.tag = "img";
@@ -966,7 +966,9 @@ struct LayoutCtx {
         return made;
     }
     const Node* stand_in_for(const Node* owner, const ComputedStyle& pst, bool after, bool item) const {
-        return stand_in_for(owner, pst, after ? StandIn::After : StandIn::Before, item, pst.content);
+        const auto marker = marker_styles.find(owner);
+        const bool is_marker = marker != marker_styles.end() && marker->second.get() == &pst;
+        return stand_in_for(owner, pst, is_marker ? StandIn::Marker : after ? StandIn::After : StandIn::Before, item, pst.content);
     }
 
     bool is_after(const Node* owner, const ComputedStyle& pst) const { return style_of(owner).after_style.get() == &pst; }
@@ -1102,9 +1104,9 @@ struct LayoutCtx {
         }
     }
 
-    std::unordered_map<const Node*, int> list_ordinals{};
-
-    std::vector<std::unique_ptr<ComputedStyle>> marker_styles{};
+    mutable std::unordered_map<const Node*, int> list_ordinals{};
+    std::unordered_map<const Node*, std::unique_ptr<ComputedStyle>> marker_styles{}; // null: no marker
+    std::unordered_map<const Node*, ComputedStyle> outside_markers{}; // those with pictures
     std::unordered_map<const Node*, MarginSet> top_margins_of{};
     std::unordered_map<const void*, TextLines> text_lines_of{}; // by node or style of generated content
 
@@ -1116,28 +1118,54 @@ struct LayoutCtx {
         return text_lines_of.emplace(key, text_lines(styles, n, pseudo)).first->second;
     }
 
-    const ComputedStyle* inside_marker(const Node* item) {
+    // Widths of Chromium: a disc is a third of the ascent wide, with a room of 1em behind it inside, and 8px outside
+    const ComputedStyle* marker_of(const Node* item) {
+        const auto [it, fresh] = marker_styles.try_emplace(item);
+        if (!fresh) return it->second.get();
         const ComputedStyle& st = style_of(item);
-        if (st.display != Display::ListItem || st.list_style == ListStyle::None) return nullptr;
+        if (!has_marker(st)) return nullptr;
+        const ComputedStyle* own = st.marker_style.get();
         auto m = std::make_unique<ComputedStyle>();
-        m->color = st.color;
-        m->text_ink = st.text_ink;
-        m->font_size = st.font_size;
-        m->font_weight = st.font_weight;
-        m->font_family = st.font_family;
-        m->font_families = st.font_families;
-        m->line_height = st.line_height;
-        m->visible = st.visible;
-        m->white_space = WhiteSpace::Pre;
+        inherit_style(*m, own ? *own : st);
+        if (!own) m->white_space = WhiteSpace::Pre, m->text_transform = TextTransform::None;
+        m->display = Display::Inline;
         m->has_content = true;
-        m->content = list_marker_text(list_ordinal(item), st.list_style) + (st.list_style < ListStyle::Decimal ? " " : "");
+        if (own && own->has_content) {
+            m->content = own->content;
+            m->content_parts = own->content_parts;
+            // Without pictures it is a text
+            if (const auto& parts = own->content_parts; parts && std::all_of(parts->begin(), parts->end(), [](const auto& p) { return p.url.empty(); })) {
+                m->content.clear();
+                for (const auto& p : *parts) m->content += p.list_item ? list_item_text(item, p) : p.text;
+                m->content_parts = nullptr;
+            }
+        } else if (const auto img = st.list_image ? images.find(*st.list_image) : images.end(); img != images.end() && img->second && img->second->has_content()) {
+            m->content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(1, ComputedStyle::ContentPart{{}, *st.list_image});
+            m->margin.right = Length::px(7.0f);
+        } else if (st.list_style == ListStyle::None) {
+            return nullptr;
+        } else {
+            m->content = list_marker_text(list_ordinal(item), st);
+            if (st.list_style < ListStyle::DisclosureOpen) {
+                m->margin.left = Length::px(-1.0f);
+                m->margin.right = Length::px(std::floor((symbol_offset(*m) + 1.0f) * 0.5f) + 2.0f + m->font_size - measure_text_spaced(m->content, *m));
+            } else if (st.list_style < ListStyle::Decimal) {
+                m->margin.right = Length::px(m->font_size * 0.4f);
+            }
+        }
         text_lines_of.emplace(m.get(), TextLines{}); // markers have none
-        marker_styles.push_back(std::move(m));
-        return marker_styles.back().get();
+        return (marker_styles[item] = std::move(m)).get();
+    }
+    float symbol_offset(const ComputedStyle& st) const { return std::floor(std::round(metrics_of(st).ascent) * 2.0f / 3.0f); }
+
+    // Of the list item that the element is, or is in
+    int list_item_number(const Node* n) const {
+        while (n && !(n->is_element() && style_of(n).display == Display::ListItem)) n = n->parent;
+        return n ? list_ordinal(n) : 0;
     }
 
     // HTML ordinal value of a list item; the first request numbers its whole list.
-    int list_ordinal(const Node* item) {
+    int list_ordinal(const Node* item) const {
         if (auto it = list_ordinals.find(item); it != list_ordinals.end()) return it->second;
         auto is_list = [](const Node* n) { return n->tag == "ol" || n->tag == "ul" || n->tag == "menu"; };
         const Node* owner = item->parent;
@@ -3663,7 +3691,7 @@ struct LayoutCtx {
         };
         std::vector<const Node*> root_chs;
         collect_flow_children(node, root_chs);
-        if (const ComputedStyle* m = st.list_style_inside ? inside_marker(node) : nullptr) measure_pseudo(node, *m);
+        if (const ComputedStyle* m = st.list_style_inside ? marker_of(node) : nullptr) measure_pseudo(node, *m);
         measure_generated(node, st.before_style);
         for (const Node* ch : root_chs) measure_rec(ch, depth + 1);
         measure_generated(node, st.after_style);
@@ -6329,19 +6357,24 @@ struct LayoutCtx {
                 ctx.first_letter = nullptr;
             }
             if (st.list_style_inside) {
-                if (const ComputedStyle* marker = ctx.inside_marker(node)) batch.push_back({node, marker});
-            } else if (st.display == Display::ListItem && st.list_style != ListStyle::None && st.float_mode == FloatMode::None) {
+                if (const ComputedStyle* marker = ctx.marker_of(node)) batch.push_back({node, marker});
+            } else if (const ComputedStyle* m = st.float_mode == FloatMode::None ? ctx.marker_of(node) : nullptr; m && !m->content_parts) {
                 InlineRun bullet;
                 bullet.node = node;
-                bullet.text = list_marker_text(ctx.list_ordinal(node), st.list_style);
-                const float marker_w = st.list_style < ListStyle::Decimal ? 16.0f : ctx.measure_text_spaced(bullet.text, st);
+                bullet.text = m->content;
+                const bool own = st.marker_style && st.marker_style->has_content;
+                const float marker_w = !own && st.list_style < ListStyle::DisclosureOpen ? ctx.symbol_offset(*m) + 7.0f
+                                     : ctx.measure_text_spaced(bullet.text, *m) + (!own && st.list_style < ListStyle::Decimal ? m->font_size * 0.4f : 0.0f);
                 bullet.rect = {box.content_box.x - marker_w, cur_y, marker_w, ctx.line_height_of(st)};
-                bullet.color = st.color;
-                bullet.ink = st.text_ink;
-                bullet.font_size = st.font_size;
-                bullet.font_family = st.font_family;
-                bullet.font_families = st.font_families;
-                bullet.visible = st.visible;
+                bullet.color = m->color;
+                bullet.ink = m->text_ink;
+                bullet.font_size = m->font_size;
+                bullet.font_weight = m->font_weight;
+                bullet.font_italic = m->font_italic;
+                bullet.font_family = m->font_family;
+                bullet.font_families = m->font_families;
+                bullet.letter_spacing = m->letter_spacing;
+                bullet.visible = m->visible;
                 box.inline_runs.push_back(std::move(bullet));
             }
             add_generated(node, st.before_style, false);
@@ -6412,6 +6445,22 @@ struct LayoutCtx {
             grow_parts(top, cur_y);
             into.children.push_back(std::move(b));
         }
+        // A marker with pictures stands on the first line
+        __attribute__((noinline)) void add_outside_pictures() {
+            const ComputedStyle* m = ctx.marker_of(box.node);
+            if (!m || !m->content_parts) return;
+            const auto it = ctx.outside_markers.try_emplace(box.node, *m).first;
+            it->second.display = Display::Block;
+            it->second.position = Position::Absolute;
+            const float top = box.content_box.y;
+            const Node* made = ctx.stand_in_for(box.node, it->second, LayoutCtx::StandIn::Marker, false, {});
+            auto b = ctx.layout_element_impl(made, 10000.0f, 0.0f, 0.0f, top, true, -1.0f);
+            if (!b) return;
+            float line = 0.0f, own = 0.0f;
+            const float y = ctx.find_baseline(box, true, line) && ctx.find_baseline(*b, true, own) ? line - own : 0.0f;
+            offset_tree(*b, box.content_box.x - b->border_box.w - b->mar_r - b->border_box.x, y);
+            box.children.push_back(std::move(b));
+        }
         // ::after, and the margins at the end; `open`: nothing keeps them inside
         __attribute__((noinline)) void end(bool open) {
             const ComputedStyle& st = style();
@@ -6432,6 +6481,7 @@ struct LayoutCtx {
             }
             cur_y = std::max(cur_y, own_floats.lowest_bottom(ClearMode::Both));
             box.content_box.h = std::max(0.0f, cur_y - box.content_box.y);
+            if (st.display == Display::ListItem && !st.list_style_inside && st.float_mode == FloatMode::None) add_outside_pictures();
         }
     };
 

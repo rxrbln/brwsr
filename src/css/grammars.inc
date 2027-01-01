@@ -215,6 +215,7 @@ constexpr Grammar kGrammars[] = {
     {"left", "<@margin>"},
     {"line-height", "normal | <number 0> | <lp 0>"},
     {"list-style", "[none | <@image>] || [inside | outside] || [none | <@counter> | <string>]"},
+    {"list-style-image", "none | <@image>"},
     {"list-style-position", "inside | outside"},
     {"list-style-type", "none | <@counter> | <string>"},
     {"margin", "<@margin>{1,4}"},

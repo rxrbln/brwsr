@@ -622,6 +622,7 @@ struct ComputedStyle {
     std::shared_ptr<const std::vector<std::string>> container_names;
     ListStyle list_style = ListStyle::Disc; // list-style-type
     bool list_style_inside = false;
+    std::shared_ptr<const std::string> list_string, list_image; // a string as type (list_style is Decimal then); the address of the image
     bool appearance_none = false;
     int       z_index = 0;
     bool      z_index_auto = true;
@@ -632,9 +633,11 @@ struct ComputedStyle {
     std::string content; // its text
     struct ContentPart {
         std::string text, url;
+        bool list_item = false; // counter(list-item) in `number`, known to the layout
+        ListStyle number = ListStyle::Decimal;
         bool operator==(const ContentPart&) const = default;
     };
-    std::shared_ptr<const std::vector<ContentPart>> content_parts; // if there are pictures in it
+    std::shared_ptr<const std::vector<ContentPart>> content_parts; // if there are pictures or numbers of list items in it
     const std::string* content_image() const { return content_parts && content_parts->size() == 1 ? &content_parts->front().url : nullptr; }
 
     Length width = Length::auto_len();
@@ -843,7 +846,7 @@ struct ComputedStyle {
     // Generated pseudo-element styles (::before / ::after when content is set)
     std::shared_ptr<ComputedStyle> before_style;
     std::shared_ptr<ComputedStyle> after_style;
-    std::shared_ptr<ComputedStyle> placeholder_style, first_letter_style; // when a rule is for it
+    std::shared_ptr<ComputedStyle> placeholder_style, first_letter_style, marker_style; // when a rule is for it
     std::shared_ptr<ComputedStyle> backdrop_style; // of an element in the top layer
     std::shared_ptr<ComputedStyle> file_button_style; // of an <input type=file>
 
@@ -959,7 +962,8 @@ void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float 
 
 // Counter value or symbol in a list style; a marker also has the separator behind a number.
 std::string format_counter(int value, ListStyle style);
-std::string list_marker_text(int ordinal, ListStyle style);
+std::string list_marker_text(int ordinal, const ComputedStyle& st);
+bool has_marker(const ComputedStyle& st); // of a list item
 
 // The node around it in the flat tree: a slot, or the host of a shadow tree
 const Node* flat_parent(const Node* n);

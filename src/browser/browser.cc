@@ -14,6 +14,7 @@
 #include "core/thread_pool.h"
 #include "css/computed_names.h"
 #include "css/invalidation.h"
+#include "css/rule_text.h"
 #include "gfx/paint.h"
 #include "gfx/svg_file.h"
 #include "html/form_values.h"
@@ -2288,7 +2289,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "list-style-type") {
             static constexpr const char* kNames[] = {"none", "disc", "circle", "square", "disclosure-open", "disclosure-closed", "decimal", "decimal-leading-zero",
                                                      "lower-alpha", "upper-alpha", "lower-roman", "upper-roman", "lower-greek"};
-            out = kNames[static_cast<size_t>(st.list_style)];
+            out = st.list_string ? css_string_text(*st.list_string) : kNames[static_cast<size_t>(st.list_style)];
             return true;
         }
         if (prop == "border-spacing") {
@@ -4641,6 +4642,7 @@ void Browser::collect_images(const ResourceScope& scope) {
         if (st.mask) for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, nullptr, true);
         if (st.border_image && !st.border_image.p->source.url.empty()) queue_img(st.border_image.p->source.url);
         if (st.content_parts) for (const auto& p : *st.content_parts) if (!p.url.empty()) queue_img(p.url);
+        if (st.list_image && st.display == Display::ListItem) queue_img(*st.list_image);
     };
 
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
@@ -4650,7 +4652,7 @@ void Browser::collect_images(const ResourceScope& scope) {
             if (sit != scope.styles->end()) {
                 if (sit->second.display == Display::None) return false;
                 queue_fills(sit->second);
-                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style, sit->second.backdrop_style, sit->second.file_button_style})
+                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style, sit->second.backdrop_style, sit->second.marker_style, sit->second.file_button_style})
                     if (pseudo && pseudo->display != Display::None) queue_fills(*pseudo);
             }
             if (node->tag == "img" || node->tag == "a-img") {
@@ -6370,10 +6372,11 @@ bool Browser::wants_images(const Node* n, const ComputedStyle* old_style, const 
         for (const FillStyleRef* fill : {&s.bg, &s.mask})
             if (*fill) for (const FillImage& i : (*fill)->images) if (missing(i.url)) return true;
         if (s.border_image && missing(s.border_image.p->source.url)) return true;
+        if (s.list_image && s.display == Display::ListItem && missing(*s.list_image)) return true;
         return s.content_parts && std::any_of(s.content_parts->begin(), s.content_parts->end(), [&](const auto& p) { return missing(p.url); });
     };
     if (any(st)) return true;
-    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.backdrop_style, &st.file_button_style}) if (*pseudo && (*pseudo)->display != Display::None && any(**pseudo)) return true;
+    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.backdrop_style, &st.marker_style, &st.file_button_style}) if (*pseudo && (*pseudo)->display != Display::None && any(**pseudo)) return true;
     return false;
 }
 
@@ -6395,7 +6398,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     const bool text = old_style.color != new_style.color || lines;
     // List markers have the color only, vertical text has no background
     const bool background = old_style.background != new_style.background;
-    if (new_style.display == Display::ListItem && new_style.list_style != ListStyle::None &&
+    if (has_marker(new_style) &&
         (!new_style.background.transparent() || text_lines(_styles, n, &new_style).any())) return false;
     if (new_style.mask.refers() && new_style.mask != old_style.mask) return false; // drawn by the layout
     // Images that are not there have to be loaded first
@@ -6403,7 +6406,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
         if (*fill) for (const FillImage& i : (*fill)->images) if (!i.url.empty() && !_images.count(i.url)) return false;
     if (new_style.border_image && !new_style.border_image.p->source.url.empty() && !_images.count(new_style.border_image.p->source.url)) return false;
     if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
-    if (text && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
+    if (text && (new_style.before_style || new_style.after_style || new_style.marker_style || n->shadow_root)) return false;
     // The lines go on in the elements inside, which are repainted along
     std::vector<const Node*> inside;
     if (lines) inside.push_back(n);
@@ -6511,7 +6514,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
         for (const Node* p = n; p && (!box || box->inline_fragment); p = p->parent)
             if (LayoutBox* b = box_of(p)) box = b;
         if (box) boxes.insert(box);
-        if (has_text || (st.display == Display::ListItem && st.list_style != ListStyle::None)) runs_of.emplace(n, &st);
+        if (has_text || has_marker(st)) runs_of.emplace(n, &st);
     }
     std::unordered_set<const Node*> found;
     std::vector<LayoutBox*> todo(boxes.begin(), boxes.end());
@@ -6616,6 +6619,7 @@ void Browser::set_animated_color(const Node* n, Color color, Recolored& changed,
         cit->second.color = color;
         set_pseudo(cit->second.before_style);
         set_pseudo(cit->second.after_style);
+        set_pseudo(cit->second.marker_style);
         changed.emplace(cur, std::make_pair(before, color)).first->second.second = color; // boxes show the first one
         for (const auto& ch : cur->children)
             if (ch->is_element()) todo.push_back(ch.get());
@@ -6661,7 +6665,7 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
     }
     if (can_keep_layout(n, old_style, st, repaint)) return true;
     auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
-    const bool marker = st.display == Display::ListItem && st.list_style != ListStyle::None;
+    const bool marker = has_marker(st);
     if (!box || box->inline_fragment || box->next_part || (marker && !color_eq(old_style.background, st.background))) return false;
     ComputedStyle rest = old_style;
     rest.opacity = st.opacity;

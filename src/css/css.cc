@@ -534,6 +534,8 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                 out.pseudo_element = PseudoElement::Placeholder;
             } else if (pname == "first-letter") {
                 out.pseudo_element = PseudoElement::FirstLetter;
+            } else if (dbl && pname == "marker") {
+                out.pseudo_element = PseudoElement::Marker;
             } else if (dbl && pname == "backdrop") {
                 out.pseudo_element = PseudoElement::Backdrop;
             } else if (dbl && (pname == "file-selector-button" || pname == "-webkit-file-upload-button")) {
@@ -1635,7 +1637,7 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
     if (base.valid) {
         for (auto& d : rule.declarations) {
             if (d.prop_id == PropId::Background || d.prop_id == PropId::BackgroundImage ||
-                d.prop_id == PropId::Content || d.prop_id == PropId::ListStyle ||
+                d.prop_id == PropId::Content || d.prop_id == PropId::ListStyle || d.prop_id == PropId::ListStyleImage ||
                 d.prop_id == PropId::SvgStyle || d.prop_id == PropId::Custom) {
                 rewrite_css_urls(d.value, base);
             }
@@ -3059,6 +3061,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "list-style") return PropId::ListStyle;
         if (p == "list-style-type") return PropId::ListStyleType;
         if (p == "list-style-position") return PropId::ListStylePosition;
+        if (p == "list-style-image") return PropId::ListStyleImage;
         if (p == "line-clamp") return PropId::LineClamp;
         return PropId::Unknown;
     case 'm':

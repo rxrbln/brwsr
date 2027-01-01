@@ -1509,7 +1509,7 @@ void test_list_styles() {
         {"<ul><li>x<ul><li>x<ul><li>x</ul></ul></ul>", "•|◦|▪|"},
         {"<ol type=a><li>x<li type=I>x</ol><ol type=A><li>x</ol><ol type=i><li>x<li>x</ol>", "a. |II. |A. |i. |ii. |"},
         {"<ol style='list-style-type:lower-greek'><li>x</ol><ol style='list-style:inside upper-roman url(none.png)'><li>x</ol>", "α. |"},
-        {"<ul style='list-style:none'><li>x</ul><ul style='list-style:none url(x.png)'><li>x</ul><ul style='list-style:none disc'><li>x</ul>", "•|•|"},
+        {"<ul style='list-style:none'><li>x</ul><ul style='list-style:none url(x.png)'><li>x</ul><ul style='list-style:none disc'><li>x</ul>", "•|"},
         {"<ul style='list-style-type:decimal'><li>x<li style='list-style-type:initial'>x<li style='list-style-type:nonesuch'>x</ul>", "1. |•|3. |"},
         {"<style>li::before{content:counter(n,upper-roman)}li{counter-increment:n 4;list-style:none}</style><ol><li></ol>", ""}};
     for (const auto& c : pages) {
@@ -1534,6 +1534,63 @@ void test_list_styles() {
     CHECK(marker() == "iii. ");
     b.js_engine().eval("l.start = 5; l.setAttribute('start', 5)");
     CHECK(marker() == "vii. ");
+}
+
+// Strings, pictures, ::marker rules and the places of markers
+void test_list_markers() {
+    const std::string svg = "url(\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2212%22 height=%2210%22%3E%3Crect width=%2212%22 height=%2210%22/%3E%3C/svg%3E\")";
+    const struct { const char* page; const char* expect; } pages[] = {
+        {"<ul style='list-style-type:\"- \"'><li>x<li>x</ul>", "- |- |"},
+        {"<ul style='list-style:\"\\2192\" outside'><li>x</ul>", "→|"},
+        {"<ol style='list-style-type:\"\"'><li>x</ol>", ""},
+        {"<style>li::marker{content:'* '}</style><ul><li>x</ul>", "* |"},
+        {"<style>li::marker{content:counter(list-item) ') '}</style><ol><li>x<li value=7>x<li>x</ol>", "1) |7) |8) |"},
+        {"<style>li::marker{content:counter(list-item,upper-roman) '/'}</style><ol start=4><li>x</ol>", "IV/|"},
+        {"<style>li::marker{content:'+'}</style><ul style='list-style:none'><li>x</ul>", "+|"},
+        {"<style>li::marker{content:none}</style><ol><li>x</ol>", ""},
+    };
+    for (const auto& c : pages) {
+        const std::string got = markers(c.page);
+        if (got != c.expect) std::fprintf(stderr, "marker: %s\n  '%s' instead of '%s'\n", c.page, got.c_str(), c.expect);
+        CHECK(got == c.expect);
+    }
+
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><style>body{font:16px/20px Arial}ul{margin:0}#c li::marker{color:red;font-weight:700}#c li{color:blue}#q::before{content:counter(list-item)}</style>"
+                "<ul style='list-style-type:\"- \"'><li id=s>x</ul><ul style='list-style:\"- \" inside'><li id=si>x</ul><span id=w style='white-space:pre'>- </span>"
+                "<ul style='list-style-image:" + svg + "'><li id=p>x</ul><ul style='list-style:inside " + svg + "'><li id=pi>x</ul>"
+                "<ul style='list-style:inside'><li id=d>x</ul><div id=c><ul><li id=m>x</ul></div>"
+                "<ul style='list-style:none'><li id=n>x<li id=q>x</ul>", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto answer = [](Browser& page, const std::string& js) {
+        std::string out, err;
+        CHECK(page.js_engine().eval(js, &out, &err));
+        return out;
+    };
+    // Where the text begins in its item
+    const auto at = [&](const std::string& id) {
+        return std::strtof(answer(b, "(e=>{const r=document.createRange();r.selectNodeContents(e);r.setStart(e.firstChild,0);"
+                                     "return String(r.getClientRects()[0].left-e.getBoundingClientRect().left)})(document.getElementById('" + id + "'))").c_str(), nullptr);
+    };
+    const auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
+    const float w = std::strtof(answer(b, "String(document.getElementById('w').getBoundingClientRect().width)").c_str(), nullptr);
+    CHECK(w > 5.0f && at("s") == 0.0f && std::fabs(at("si") - w) < 0.1f);
+    CHECK(at("p") == 0.0f && std::fabs(at("pi") - 19.0f) < 0.1f);
+    CHECK(std::fabs(at("d") - 22.0f) <= 1.0f);
+    const LayoutBox* p = box("p");
+    CHECK(p && p->children.size() == 1 && std::fabs(p->content_box.x - p->children[0]->border_box.x - 19.0f) < 0.1f);
+    CHECK(p && p->border_box.h == 20.0f);
+    const LayoutBox* m = box("m");
+    CHECK(m && m->inline_runs.size() == 2 && m->inline_runs[0].color.r == 255 && m->inline_runs[0].color.b == 0 && m->inline_runs[0].font_weight == 700);
+    CHECK(m && m->inline_runs.size() == 2 && m->inline_runs[1].color.b == 255 && m->inline_runs[1].font_weight == 400);
+    CHECK(answer(b, "getComputedStyle(document.getElementById('s')).listStyleType") == "\"- \"");
+    CHECK(answer(b, "getComputedStyle(document.getElementById('s')).listStyleImage") == "none");
+    CHECK(answer(b, "getComputedStyle(document.getElementById('p')).listStyleImage.slice(0, 20)") == "url(\"data:image/svg+");
+    CHECK(box("q") && box("q")->inline_runs.size() == 2 && box("q")->inline_runs[0].text == "2");
+    // A marker rule that comes later is shown
+    answer(b, "document.getElementById('n').insertAdjacentHTML('beforebegin','<style>#n::marker{content:\"!\"}</style>')");
+    b.update();
+    CHECK(box("n") && box("n")->inline_runs.size() == 2 && box("n")->inline_runs[0].text == "!");
 }
 
 // Every way to change a style starts a transition; going back or hiding the element ends it
@@ -9172,6 +9229,7 @@ void run_css_tests() {
     test_selector_validity();
     test_selector_errors();
     test_list_styles();
+    test_list_markers();
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();
     test_controls_and_stretching();

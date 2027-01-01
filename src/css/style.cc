@@ -1091,24 +1091,7 @@ ListStyle parse_list_style(std::string_view name) {
         {"lower-roman", ListStyle::LowerRoman}, {"upper-roman", ListStyle::UpperRoman}, {"lower-greek", ListStyle::LowerGreek}};
     for (const auto& s : kStyles)
         if (ascii_ieq(name, s.name)) return s.style;
-    // Strings and symbols() as markers are not supported and get the initial value
-    return name.find_first_of("\"'(") != std::string_view::npos ? ListStyle::Disc : ListStyle::Decimal;
-}
-
-// The position and the image are not supported; `none` stands for the type unless there is another one.
-ListStyle parse_list_style_shorthand(std::string_view val) {
-    bool none = false, image = false;
-    for (size_t i = 0; i < val.size();) {
-        const size_t start = i;
-        int paren = 0;
-        for (; i < val.size() && (paren > 0 || !is_ascii_space(val[i])); ++i) paren += (val[i] == '(') - (val[i] == ')');
-        const std::string_view tok = val.substr(start, i - start);
-        if (tok.empty()) ++i;
-        else if (ascii_ieq(tok, "none")) none = true;
-        else if (tok.find('(') != std::string_view::npos) image = true;
-        else if (!ascii_ieq(tok, "inside") && !ascii_ieq(tok, "outside")) return parse_list_style(tok);
-    }
-    return none && !image ? ListStyle::None : ListStyle::Disc;
+    return ListStyle::Decimal;
 }
 
 // Up to the bracket that closes the function at the start
@@ -1125,6 +1108,37 @@ size_t function_length(std::string_view v) {
     return v.size();
 }
 
+void set_list_type(ComputedStyle& st, std::string_view val) {
+    const bool string = val.size() > 1 && (val[0] == '"' || val[0] == '\'');
+    st.list_string = string ? std::make_shared<const std::string>(unescape_css_string(val.substr(1, val.size() - 2))) : nullptr;
+    st.list_style = string ? ListStyle::Decimal : parse_list_style(val);
+}
+
+// Gradients are not supported, they count as an image that is not there
+bool set_list_image(ComputedStyle& st, std::string_view val) {
+    const std::string_view name = val.substr(0, val.find('('));
+    if (name.size() == val.size()) return false;
+    const bool gradient = name.size() > 8 && ascii_ieq(name.substr(name.size() - 8), "gradient");
+    st.list_image = gradient ? nullptr : std::make_shared<const std::string>(extract_css_url(val));
+    return true;
+}
+
+// `none` stands for the image, and for the type unless there is another one
+void apply_list_style(ComputedStyle& st, std::string_view val) {
+    bool none = false, type = false;
+    st.list_style = ListStyle::Disc;
+    st.list_string = st.list_image = nullptr;
+    st.list_style_inside = false;
+    for (const std::string_view t : split_css_tokens(val)) {
+        if (ascii_ieq(t, "none")) none = true;
+        else if (ascii_ieq(t, "inside")) st.list_style_inside = true;
+        else if (ascii_ieq(t, "outside")) st.list_style_inside = false;
+        else if (set_list_image(st, t)) continue;
+        else { set_list_type(st, t); type = true; }
+    }
+    if (none && !type) st.list_style = ListStyle::None;
+}
+
 void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, ComputedStyle& st) {
     std::string_view v = trim_view(raw);
     if (v.empty() || ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
@@ -1135,6 +1149,7 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
     }
     std::string res;
     std::vector<ComputedStyle::ContentPart> parts;
+    bool numbered = false;
     size_t text_from = 0;
     auto end_text = [&] {
         if (text_from < res.size()) parts.push_back({res.substr(text_from), {}});
@@ -1192,7 +1207,14 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
                 std::string_view cstyle;
                 if (!is_plural && args.size() >= 2) cstyle = args[1];
                 else if (is_plural && args.size() >= 3) cstyle = args[2];
-                res += format_counter(cval, cstyle.empty() ? ListStyle::Decimal : parse_list_style(trim_view(cstyle)));
+                const ListStyle number = cstyle.empty() ? ListStyle::Decimal : parse_list_style(trim_view(cstyle));
+                if (it == env.values.end() && cname == "list-item") {
+                    end_text();
+                    parts.push_back({{}, {}, true, number});
+                    numbered = true;
+                } else {
+                    res += format_counter(cval, number);
+                }
                 any = true;
             }
         } else if (ascii_istarts_with(v.substr(i), "attr(")) {
@@ -1231,7 +1253,7 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
     if (any) {
         st.has_content = true;
         st.content_parts.reset();
-        if (std::any_of(parts.begin(), parts.end(), [](const auto& p) { return !p.url.empty(); })) {
+        if (numbered || std::any_of(parts.begin(), parts.end(), [](const auto& p) { return !p.url.empty(); })) {
             end_text();
             st.content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(std::move(parts));
         }
@@ -1765,8 +1787,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Clear: reset(&S::clear_mode); break;
     case PropId::Visibility: inherit(&S::visible); break;
     case PropId::PointerEvents: inherit(&S::pointer_events_none); break;
-    case PropId::ListStyle: inherit(&S::list_style, &S::list_style_inside); break;
-    case PropId::ListStyleType: inherit(&S::list_style); break;
+    case PropId::ListStyle: inherit(&S::list_style, &S::list_string, &S::list_image, &S::list_style_inside); break;
+    case PropId::ListStyleType: inherit(&S::list_style, &S::list_string); break;
+    case PropId::ListStyleImage: inherit(&S::list_image); break;
     case PropId::ListStylePosition: inherit(&S::list_style_inside); break;
     case PropId::Appearance: reset(&S::appearance_none); break;
     case PropId::BoxSizing: reset(&S::box_sizing); break;
@@ -3344,15 +3367,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.pointer_events_none = false;
         break;
     }
-    case PropId::ListStyle: {
-        st.list_style = parse_list_style_shorthand(val);
-        const auto toks = split_ws(val);
-        st.list_style_inside = std::any_of(toks.begin(), toks.end(), [](std::string_view t) { return ascii_ieq(t, "inside"); });
-        break;
-    }
+    case PropId::ListStyle: apply_list_style(st, val); break;
+    case PropId::ListStyleImage: if (!set_list_image(st, val)) st.list_image = nullptr; break;
     case PropId::ListStylePosition: st.list_style_inside = ascii_ieq(val, "inside"); break;
     case PropId::Appearance: st.appearance_none = ascii_ieq(val, "none"); break;
-    case PropId::ListStyleType: st.list_style = parse_list_style(val); break;
+    case PropId::ListStyleType: set_list_type(st, val); break;
     case PropId::BoxSizing: {
         if (ascii_ieq(val, "border-box")) st.box_sizing = BoxSizing::BorderBox;
         else if (ascii_ieq(val, "content-box") || ascii_ieq(val, "initial")) st.box_sizing = BoxSizing::ContentBox;
@@ -5890,7 +5909,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
             s.custom_props = std::move(custom);
             s.direction = direction;
-            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = s.backdrop_style = s.file_button_style = nullptr;
+            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = s.marker_style = s.backdrop_style = s.file_button_style = nullptr;
             s.has_content = false;
             s.content.clear();
             s.content_parts.reset();
@@ -6337,6 +6356,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->min_height = Length::auto_len();
                 inherit_style(*ps, st);
                 if (pe == PseudoElement::Placeholder) ps->color = kPlaceholderColor;
+                if (pe == PseudoElement::Marker) ps->white_space = WhiteSpace::Pre, ps->text_transform = TextTransform::None;
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
                 begin_borders(*ps);
                 start_over(*ps, &st, pseudo_reset);
@@ -6373,6 +6393,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 set_animation_tree(*ps, pdecls);
                 if (ps->display == Display::Inline && node->tag == "input" && ascii_ieq(node->attr("type"), "range")) ps->display = Display::InlineBlock; // beside the track
                 if (pe == PseudoElement::FileButton) ps->native_frame = system_frame(*ps, pdecls, true);
+                if (pe == PseudoElement::Marker) {
+                    eval_content_value(pcontent_expr, counters, node, *ps);
+                    ps->display = ascii_ieq(trim_view(pcontent_expr), "none") ? Display::None : Display::Inline;
+                }
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
                 if (ps->display == Display::None && !keep) return nullptr;
                 if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
@@ -6388,6 +6412,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             };
             if (node->tag == "input" || node->tag == "textarea") st.placeholder_style = build_pseudo(PseudoElement::Placeholder);
             st.first_letter_style = build_pseudo(PseudoElement::FirstLetter);
+            if (st.display == Display::ListItem) st.marker_style = build_pseudo(PseudoElement::Marker);
             if (node->top_layer) st.backdrop_style = build_pseudo(PseudoElement::Backdrop);
             if (node->tag == "input" && ascii_ieq(node->attr("type"), "file")) st.file_button_style = build_pseudo(PseudoElement::FileButton);
             if (const auto bar = build_pseudo(PseudoElement::Scrollbar)) {
@@ -6641,6 +6666,8 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.pointer_events_none = from.pointer_events_none;
     st.list_style = from.list_style;
     st.list_style_inside = from.list_style_inside;
+    st.list_string = from.list_string;
+    st.list_image = from.list_image;
 }
 
 std::string color_scheme_text(std::string_view val) {
@@ -7509,8 +7536,13 @@ std::string format_counter(int value, ListStyle style) {
     return std::to_string(value);
 }
 
-std::string list_marker_text(int ordinal, ListStyle style) {
-    return format_counter(ordinal, style) + (style >= ListStyle::Decimal ? ". " : "");
+std::string list_marker_text(int ordinal, const ComputedStyle& st) {
+    return st.list_string ? *st.list_string : format_counter(ordinal, st.list_style) + (st.list_style >= ListStyle::Decimal ? ". " : "");
+}
+
+bool has_marker(const ComputedStyle& st) {
+    if (st.display != Display::ListItem || (st.marker_style && st.marker_style->display == Display::None)) return false;
+    return st.list_style != ListStyle::None || st.list_image || (st.marker_style && st.marker_style->has_content);
 }
 
 StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
@@ -7529,6 +7561,8 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     by_value(t.color_scheme, b.color_scheme);
     by_value(t.container_names, b.container_names);
     by_value(t.content_parts, b.content_parts);
+    by_value(t.list_string, b.list_string);
+    by_value(t.list_image, b.list_image);
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {
         return x == y || (x && y && compare_styles(*x, *y) == StyleChange::None);
     };
@@ -7536,6 +7570,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     if (same(a.after_style, b.after_style)) t.after_style = b.after_style;
     if (same(a.placeholder_style, b.placeholder_style)) t.placeholder_style = b.placeholder_style;
     if (same(a.first_letter_style, b.first_letter_style)) t.first_letter_style = b.first_letter_style;
+    if (same(a.marker_style, b.marker_style)) t.marker_style = b.marker_style;
     if (same(a.backdrop_style, b.backdrop_style)) t.backdrop_style = b.backdrop_style;
     if (same(a.file_button_style, b.file_button_style)) t.file_button_style = b.file_button_style;
     t.scrollbar_width = b.scrollbar_width;

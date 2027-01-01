@@ -418,6 +418,10 @@ static std::string with_absolute_urls(const std::string& text, const std::functi
 
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
     const float font = st.font_size;
+    if (prop == "list-style-image") {
+        out = st.list_image ? "url(" + quoted(absolute(*st.list_image)) + ")" : "none";
+        return true;
+    }
     if (const bool fill = prop == "fill"; fill || is_svg_property(prop)) {
         const std::string* value = st.svg.find(prop);
         if (value || !fill) {
