@@ -1753,6 +1753,19 @@ always)_");
     if (out.rfind("a 0,0,0,210,210,540,0\nb 0,0,0,160,370,540", 0) != 0) std::fprintf(stderr, "snap: %s %s\n", out.c_str(), err.c_str());
 }
 
+void test_hyphens() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}p{width:100px;margin:0;border:1px solid}</style>
+        <p>Inter&shy;natio&shy;nali&shy;zation is</p><p style="hyphens:none">Inter&shy;natio&shy;nali&shy;zation is</p><p style="hyphens:auto">Inter&shy;natio&shy;nali&shy;zation is</p>
+        <p style="width:min-content">Inter&shy;natio</p><p style="width:min-content;hyphens:none">Inter&shy;natio</p><p style="hyphenate-character:'='">Inter&shy;natio&shy;nalization</p>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('p')].map(p=>p.offsetHeight).join()+' '+getComputedStyle(document.querySelectorAll('p')[1]).hyphens", &out, &err));
+    CHECK(out == "42,42,42,42,22,42 none");
+    const auto& last = b.layout_root()->find_box(b.document()->body())->children.back()->inline_runs;
+    CHECK(!last.empty() && last[0].text.ends_with("="));
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9410,6 +9423,7 @@ void run_css_tests() {
     test_skipped_contents();
     test_counter_scopes_and_quotes();
     test_scroll_snap();
+    test_hyphens();
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();
     test_controls_and_stretching();

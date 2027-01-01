@@ -3034,6 +3034,8 @@ static PropId lookup_box_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 'h':
         if (p == "height") return PropId::Height;
+        if (p == "hyphens") return PropId::Hyphens;
+        if (p == "hyphenate-character") return PropId::HyphenateCharacter;
         return PropId::Unknown;
     case 'i':
         if (p == "inset") return PropId::Inset;

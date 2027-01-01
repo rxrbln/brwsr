@@ -376,6 +376,8 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
         return keep ? "preserve" : st.white_space == WhiteSpace::PreLine ? "preserve-breaks" : "collapse";
     }
     if (prop == "text-wrap-mode") return st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::NoWrap ? "nowrap" : "wrap";
+    if (prop == "hyphens") return st.hyphens == Hyphens::None ? "none" : st.hyphens == Hyphens::Auto ? "auto" : "manual";
+    if (prop == "hyphenate-character") return st.hyphen ? css_string_text(*st.hyphen) : "auto";
     if (prop == "quotes") return !st.quotes ? "auto" : st.quotes->empty() ? "none" : list(*st.quotes, " ", [](const std::string& q) { return css_string_text(q); });
     if (prop == "counter-reset" || prop == "counter-increment" || prop == "counter-set") {
         const auto& counters = prop == "counter-reset" ? st.counter_reset : prop == "counter-set" ? st.counter_set : st.counter_increment;

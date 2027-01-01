@@ -399,6 +399,8 @@ enum class ContainerType : uint8_t { Normal, InlineSize, Size };
 
 enum class ScrollbarWidth : uint8_t { Auto, Thin, None };
 
+enum class Hyphens : uint8_t { Manual, None, Auto }; // without dictionaries, auto is like manual
+
 enum class SnapAlign : uint8_t { None, Start, End, Center };
 enum class Overscroll : uint8_t { Auto, Contain, None };
 
@@ -790,6 +792,9 @@ struct ComputedStyle {
     uint8_t       text_box_trim = 0; // kTrimStart, kTrimEnd
     WhiteSpace    white_space = WhiteSpace::Normal;
     bool          text_balance = false; // text-wrap-style
+    Hyphens       hyphens = Hyphens::Manual;
+    std::shared_ptr<const std::string> hyphen; // hyphenate-character; null: auto
+    std::string_view shown_hyphen() const { return hyphen ? std::string_view(*hyphen) : std::string_view("-"); }
     bool          text_ellipsis = false;
     int           line_clamp = 0;
     bool          clamps_lines = false; // in a vertical -webkit-box

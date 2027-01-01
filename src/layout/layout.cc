@@ -2121,6 +2121,7 @@ struct LayoutCtx {
             const size_t space = std::min(t.find_first_of(tabs ? " \n\t" : keep_nl ? " \n" : " ", i), t.size());
             size_t end = breaks.behind(base + i);
             while (st.word_break == WordBreak::KeepAll && end != std::string_view::npos && end - base < space && between_letters(t, end - base)) end = breaks.behind(end);
+            while (st.hyphens == Hyphens::None && end != std::string_view::npos && end - base < space && t.substr(0, end - base).ends_with("\xC2\xAD")) end = breaks.behind(end);
             if (end == std::string_view::npos || end - base > space) return space;
             break_after = end - base < space || space == t.size();
             return end - base;
@@ -2475,8 +2476,8 @@ struct LayoutCtx {
             auto& items = lines.back().items;
             const auto last = std::find_if(items.rbegin(), items.rend(), [](const LineItem& it) { return it.is_content(); });
             if (last != items.rend() && last->is_text() && soft_hyphen(last->run.text)) {
-                last->run.text += '-';
-                last->w += measure_text_spaced("-", *last->piece->style);
+                last->run.text += last->piece->style->shown_hyphen();
+                last->w += measure_text_spaced(last->piece->style->shown_hyphen(), *last->piece->style);
             }
             flush_line();
         };
@@ -2551,7 +2552,7 @@ struct LayoutCtx {
             } while (u.end < toks.size() && !toks[u.end].break_before);
             // The line may end at the space if more comes, the ends of the elements behind it go with it
             if (hang > 0.0f && more_follows(u.end)) u.fit_w = words;
-            if (const Tok& last = toks[u.end - 1]; u.end < toks.size() && soft_hyphen(last.word)) u.fit_w += measure_text_spaced("-", *last.piece->style);
+            if (const Tok& last = toks[u.end - 1]; u.end < toks.size() && soft_hyphen(last.word)) u.fit_w += measure_text_spaced(last.piece->style->shown_hyphen(), *last.piece->style);
             if (u.fit_w > 0.0f) u.fit_w += ends;
             return u;
         };
@@ -3347,7 +3348,7 @@ struct LayoutCtx {
                 else if (w == "\t") cur_word_w += tab_width(pst, cur_word_w);
                 else if (any) best = std::max({best, widest_character(w, pst), measure_text_spaced(w.substr(0, next_grapheme(w, 0)), pst) + std::exchange(indent, 0.0f)});
                 else cur_word_w += measure_text_spaced(w, pst);
-                if (after && w.ends_with("\xC2\xAD")) cur_word_w += measure_text_spaced("-", pst);
+                if (after && w.ends_with("\xC2\xAD")) cur_word_w += measure_text_spaced(pst.shown_hyphen(), pst);
                 if (after) flush_word();
             }
         };

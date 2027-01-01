@@ -82,6 +82,8 @@ enum class PropId : uint16_t {
     CounterIncrement,
     CounterSet,
     Quotes,
+    Hyphens,
+    HyphenateCharacter,
     ScrollSnapType,
     ScrollSnapAlign,
     ScrollSnapStop,

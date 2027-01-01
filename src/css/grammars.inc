@@ -210,6 +210,8 @@ constexpr Grammar kGrammars[] = {
     {"grid-template-columns", "<@template>"},
     {"grid-template-rows", "<@template>"},
     {"height", "<@size>"},
+    {"hyphenate-character", "auto | <string>"},
+    {"hyphens", "none | manual | auto"},
     {"inline-size", "<@size>"},
     {"inset", "<@margin>{1,4}"},
     {"inset-block", "<@margin>{1,2}"},

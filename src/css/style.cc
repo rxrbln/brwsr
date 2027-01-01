@@ -1865,6 +1865,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ListStyleImage: inherit(&S::list_image); break;
     case PropId::ListStylePosition: inherit(&S::list_style_inside); break;
     case PropId::Quotes: inherit(&S::quotes); break;
+    case PropId::Hyphens: inherit(&S::hyphens); break;
+    case PropId::HyphenateCharacter: inherit(&S::hyphen); break;
     case PropId::Appearance: reset(&S::appearance_none); break;
     case PropId::BoxSizing: reset(&S::box_sizing); break;
     case PropId::Overflow: reset(&S::overflow, &S::overflow_x, &S::overflow_y); break;
@@ -3862,6 +3864,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::CounterSet: parse_counter_list(val, 0, st.counter_set); break;
     case PropId::Quotes: parse_quotes(st, trim_view(val)); break;
+    case PropId::Hyphens: st.hyphens = ascii_ieq(val, "none") ? Hyphens::None : ascii_ieq(val, "auto") ? Hyphens::Auto : Hyphens::Manual; break;
+    case PropId::HyphenateCharacter:
+        st.hyphen = val.size() > 1 && (val[0] == '"' || val[0] == '\'') ? std::make_shared<const std::string>(unescape_css_string(val.substr(1, val.size() - 2))) : nullptr;
+        break;
     case PropId::Content: {
         std::string_view v = trim_view(val);
         if (out_content_expr) *out_content_expr = std::string(v);
@@ -6844,6 +6850,8 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.list_string = from.list_string;
     st.list_image = from.list_image;
     st.quotes = from.quotes;
+    st.hyphens = from.hyphens;
+    st.hyphen = from.hyphen;
 }
 
 std::string color_scheme_text(std::string_view val) {
@@ -7739,6 +7747,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     by_value(t.list_string, b.list_string);
     by_value(t.list_image, b.list_image);
     by_value(t.quotes, b.quotes);
+    by_value(t.hyphen, b.hyphen);
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {
         return x == y || (x && y && compare_styles(*x, *y) == StyleChange::None);
     };
