@@ -126,6 +126,15 @@ void test_dense_grid() {
                    "0,0 0,1 2,0 2,1 2,2 0,2 0,3 1,3"));
 }
 
+// The same text in the document and in a shadow tree: it counts in both
+void test_shared_sheet_text() {
+    Page p("<style>b { color: rgb(1, 2, 3) }</style><b id=l>l</b><div id=h></div><div id=k></div>");
+    p.eval("h.attachShadow({ mode: 'open' }).innerHTML = '<style>b { color: rgb(1, 2, 3) }</style><b>s</b>'; k.attachShadow({ mode: 'open' }).innerHTML = '<style>b { width: 7px; display: block }</style><b>s</b>'");
+    p.b.update();
+    CHECK(p.expect("[getComputedStyle(l).color, getComputedStyle(l).display, getComputedStyle(h.shadowRoot.querySelector('b')).color, getComputedStyle(k.shadowRoot.querySelector('b')).width].join(' ')",
+                   "rgb(1, 2, 3) inline rgb(1, 2, 3) 7px"));
+}
+
 } // namespace
 
 void run_growth_tests() {
@@ -133,4 +142,5 @@ void run_growth_tests() {
     test_mutation_observers();
     test_floats();
     test_dense_grid();
+    test_shared_sheet_text();
 }

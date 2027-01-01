@@ -6101,8 +6101,7 @@ static void build_light_doc_sheets(const Document& doc,
         return;
     }
 
-    std::unordered_set<uint64_t> shadow_hashes;
-    std::unordered_set<uint64_t> light_hashes;
+    std::vector<const Node*> shadow_styles, light_styles;
     // Iterative traversal to avoid std::function recursion overhead across large DOMs.
     std::vector<std::pair<const Node*, bool>> stack;
     stack.reserve(256);
@@ -6112,20 +6111,24 @@ static void build_light_doc_sheets(const Document& doc,
         stack.pop_back();
         if (!n) continue;
         if (n->is_element() && n->tag == "style" && !n->has_attr("disabled")) {
-            uint64_t h = fnv1a_node_text(n);
-            if (h != 0 && author_hashes.find(h) != author_hashes.end()) {
-                if (in_shadow) shadow_hashes.insert(h);
-                else light_hashes.insert(h);
-            }
+            (in_shadow ? shadow_styles : light_styles).push_back(n);
         }
         if (n->shadow_root) stack.emplace_back(n->shadow_root.get(), true);
         for (const auto& ch : n->children) stack.emplace_back(ch.get(), in_shadow);
     }
 
+    const auto hashes_of = [&](const std::vector<const Node*>& styles) {
+        std::unordered_set<uint64_t> found;
+        for (const Node* n : styles)
+            if (const uint64_t h = fnv1a_node_text(n); h != 0 && author_hashes.count(h)) found.insert(h);
+        return found;
+    };
+    const std::unordered_set<uint64_t> shadow_hashes = hashes_of(shadow_styles);
     if (shadow_hashes.empty()) {
         for (const auto& s : author_sheets) out.push_back(&s);
         return;
     }
+    std::unordered_set<uint64_t> light_hashes = hashes_of(light_styles); // long texts: only when it matters
     for (const auto& acss : doc.adopted_css) {
         uint64_t h = fnv1a_css_source(acss);
         if (h != 0) light_hashes.insert(h);
