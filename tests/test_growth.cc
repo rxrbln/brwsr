@@ -254,11 +254,25 @@ void test_hits() {
     CHECK(best_ms(16000, ask) < best_ms(1000, ask) * 6 + 20); // in proportion to the page: 16
 }
 
+void test_range_offsets() {
+    Page p("<div id=box>a<b id=b>b</b><!--c--><i id=i>i</i></div>");
+    CHECK(p.expect("var r = document.createRange(), o = () => r.startContainer.nodeName + r.startOffset + r.endContainer.nodeName + r.endOffset; r.selectNode(i); var s = o();"
+                   "r.setStartBefore(box.firstChild); r.setEndAfter(b); s + ' ' + o()", "DIV3DIV4 DIV0DIV2"));
+    CHECK(p.expect("r.selectNode(b); [r.comparePoint(box, 0), r.comparePoint(b, 0), r.comparePoint(i, 0), r.intersectsNode(i), r.intersectsNode(b.firstChild)].join()", "-1,0,1,false,true"));
+    CHECK(p.expect("const h = document.createElement('div').attachShadow({ mode: 'open' }); h.innerHTML = '<u></u><s></s>'; r.selectNode(h.lastChild); o()", "#document-fragment1#document-fragment2"));
+
+    const auto select = [&](int n) {
+        p.eval("box.innerHTML = '<p></p>'.repeat(" + std::to_string(n) + "); for (const e of box.children) r.selectNode(e)");
+    };
+    CHECK(best_ms(16000, select) < best_ms(2000, select) * 24 + 20); // quadratic: 64
+}
+
 } // namespace
 
 void run_growth_tests() {
     test_same_styles();
     test_hits();
+    test_range_offsets();
     test_observed_once();
     test_mutation_observers();
     test_floats();

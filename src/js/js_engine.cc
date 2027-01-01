@@ -8159,8 +8159,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     return (n.childNodes && n.childNodes.length) || 0;
   }
   function _nodeIndex(n) {
-    if (!n || !n.parentNode) return -1;
-    return Array.prototype.indexOf.call(n.parentNode.childNodes || [], n);
+    return n ? _H.__brwsr_node_index(n) : -1;
   }
   function _ancestors(n) {
     const out = [];
@@ -21484,6 +21483,11 @@ void init_dom_bindings(DomBridge* b) {
         if (!u.valid || trim_view(text).front() == '/') return JS_UNDEF;
         return fromPtr(TAG_STR, r->newString(u.origin()));
     }, "__brwsr_url_origin"));
+
+    set_hook(b, rt, "__brwsr_node_index", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return fromNum(n && n->parent ? static_cast<double>(n->parent->children.index_of(n)) : -1.0);
+    }, "__brwsr_node_index"));
 
     set_hook(b, rt, "__brwsr_cookie_get", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
