@@ -4191,7 +4191,7 @@ struct HuffTable {
         return true;
     }
 
-    bool decode(BitReader& br, uint16_t& out_sym) const {
+    [[gnu::always_inline]] bool decode(BitReader& br, uint16_t& out_sym) const {
         uint32_t bits = br.peek_bits(15);
         const HuffEntry e = root[bits & (kRootSize - 1u)];
         if (e.bits <= kRootBits) {
@@ -4540,10 +4540,10 @@ private:
     bool read_stream_head(Reader& br);
     bool read_block_head(Reader& br, size_t room);
     bool read_trees(Reader& br);
-    bool read_command(Reader& br);
+    [[gnu::always_inline]] bool read_command(Reader& br); // the inner loop, as the next two and decode()
     bool switch_block(Reader& br, int kind);
-    DecodeStep read_literals(Reader& br, std::vector<uint8_t>& out);
-    bool copy(Reader& br, std::vector<uint8_t>& out, size_t max_out);
+    [[gnu::always_inline]] DecodeStep read_literals(Reader& br, std::vector<uint8_t>& out);
+    [[gnu::always_inline]] bool copy(Reader& br, std::vector<uint8_t>& out, size_t max_out);
     void note_end(const std::vector<uint8_t>& out, size_t added);
     void end_block() { _at = _is_last ? At::End : At::Block; }
 };
