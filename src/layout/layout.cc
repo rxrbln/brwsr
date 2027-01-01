@@ -856,6 +856,12 @@ struct LayoutCtx {
         return s ? s->style : kDefault;
     }
 
+    // Text has the style of its parent, and in a slot that of the slot
+    const ComputedStyle& text_style(const Node* n) const {
+        const Node* p = n->parent && n->parent->shadow_root ? flat_parent(n) : n->parent;
+        return style_of(p ? p : n);
+    }
+
     // Nodes that stand for the boxes of ::before and ::after during layout
     struct StandIn {
         std::unique_ptr<Node> node{}; // empty if it is inside of another one
@@ -1687,7 +1693,7 @@ struct LayoutCtx {
         };
         if (node->is_text()) {
             const Node* pnode = node->parent ? node->parent : node;
-            const auto& pst = style_of(pnode);
+            const auto& pst = text_style(node);
             if (pst.display == Display::None || node->text.empty()) return;
             std::string txt = inline_text(node->text, pst, out);
             if (first_letter && !trim_view(txt).empty()) {
@@ -2852,7 +2858,7 @@ struct LayoutCtx {
         };
         std::function<void(const Node*, int)> walk = [&](const Node* n, int d) {
             if (!n || d > 32) return;
-            if (n->is_text()) return add_text(n->text, style_of(n->parent ? n->parent : n));
+            if (n->is_text()) return add_text(n->text, text_style(n));
             if (!n->is_element()) return;
             const auto& nst = style_of(n);
             if (nst.display == Display::None || is_out_of_flow(nst)) return;
@@ -3065,9 +3071,7 @@ struct LayoutCtx {
         measure_rec = [&](const Node* n, int d) {
             if (!n || d > 32) return;
             if (n->is_text()) {
-                const auto& pst = style_of(n->parent ? n->parent : n);
-                if (is_pct_len(pst.text_indent)) indep = false;
-                if (len(pst.text_indent, inner_max, pst.font_size) <= -500.0f) return;
+                const auto& pst = text_style(n);
                 bool preserve_nl = (pst.white_space == WhiteSpace::Pre || pst.white_space == WhiteSpace::PreWrap ||
                                     pst.white_space == WhiteSpace::PreLine);
                 if (preserve_nl) {
@@ -6655,7 +6659,7 @@ struct LayoutCtx {
 
             std::function<void(const Node*)> walk_vert_inline = [&](const Node* in) {
                 if (in->is_text()) {
-                    emit_vertical_text(in->parent ? in->parent : node, in->text, in->parent ? style_of(in->parent) : st);
+                    emit_vertical_text(in->parent ? in->parent : node, in->text, text_style(in));
                 } else if (in->is_element()) {
                     const auto& ist = style_of(in);
                     if (ist.display == Display::None) return;

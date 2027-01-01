@@ -5435,6 +5435,25 @@ rgba(0, 0, 0, 0)
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Text in a slot has the style of the slot
+void test_slotted_text() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial;color:#333}section{width:max-content}</style><section id=h1>slotted text</section><section id=h2>slotted <i>text</i> here</section><section id=h3>slotted text</section><section id=h4 style="font-size:10px">slotted text</section><section id=h5>slotted text</section><section id=h6>slotted text</section><script>
+const S={h1:'<style>b{font-size:30px;line-height:40px;color:#0a0}</style><b><slot></slot></b>',h2:'<style>b{letter-spacing:4px;text-transform:uppercase}</style><b><slot></slot></b>',h3:'<style>slot{font-size:24px}</style><slot></slot>',h4:'<div style="display:flex;font-size:20px"><slot></slot></div>',h5:'<button style="font-size:30px;border:0;padding:0"><slot></slot></button>',h6:'<style>p{margin:0;font-weight:700;white-space:pre;letter-spacing:2px;width:min-content}</style><p><slot name=x></slot><slot></slot></p>'};
+for (const k in S) document.getElementById(k).attachShadow({mode:'open'}).innerHTML=S[k];</script>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_(['h1','h2','h3','h4','h5','h6'].map(i=>{const h=document.getElementById(i),r=h.getBoundingClientRect(),g=document.createRange();g.selectNodeContents(h);const t=g.getBoundingClientRect();return [i,r.width.toFixed(0),r.height.toFixed(0),t.width.toFixed(0),t.height.toFixed(0),document.elementFromPoint(r.x+5,r.y+5).id].join(' ')}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(h1 160 40 160 33 h1
+h2 237 20 237 17 h2
+h3 116 23 116 27 h3
+h4 97 20 97 22 h4
+h5 145 34 145 33 h5
+h6 109 20 109 17 h6)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Pseudo-elements inherit every inherited property, and their lengths are of themselves
 void test_pseudo_inheritance() {
     Browser b(1280, 744, true);
@@ -5779,6 +5798,7 @@ void run_css_tests() {
     test_empty_button_baseline();
     test_nowrap_ends();
     test_pseudo_inheritance();
+    test_slotted_text();
     test_length_functions();
     test_svg_attribute_painting();
     test_top_layer();
