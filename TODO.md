@@ -79,7 +79,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `crypto.subtle` has no HKDF: outlook.com stops with "NotSupportedError: Unrecognized name: HKDF".
 - [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
 - [ ] Without a window a timer of the page that runs during the load still sees the old document of a frame that was navigated.
-- [ ] [checked] Names of units in `Intl` are English for all languages ("1 hour" for German).
+- [ ] `Intl.Segmenter` splits Chinese, Japanese and Thai words by rules only, without a dictionary; the tailorings for Finnish, Swedish and Greek are missing (rivr).
+- [ ] `Intl.Locale` has no `getCalendars()`, `getCollations()`, `getWeekInfo()` and the like and no `firstDayOfWeek`; the calendars chinese, dangi and the observed Islamic ones are missing (rivr).
 - [ ] An iframe that is removed and put back within one script keeps its document; it has to load again.
 - [ ] Places of errors differ from Chromium for attributes set by scripts, in `eval` and with `//# sourceURL`.
 - [ ] Resource timing has no entries for Workers, media streams, cancelled requests and unused preloads.
@@ -133,6 +134,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `queueMicrotask()` refuses a proxy of a function.
 - [ ] [checked] `this` before `super()` is not refused. A missing or second `super()` neither.
 - [ ] Regular expressions in functions that never run are not checked early.
+- [ ] `src/net/content_decoder.cc` has a loop of its own for the blocks of DEFLATE, since it works in parts; rivr/lib/deflate/inflate.h could offer that.
 - [ ] Modules: records by the standard are there (`js_modules.h`), the browser still uses its own way (`hostImport`).
 - [ ] WebAssembly `memory.grow()`: views on the old buffer keep their length.
 - [ ] `String.length()` of the Java machine counts bytes. Not part of the browser.
