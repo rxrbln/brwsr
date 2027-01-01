@@ -2330,7 +2330,10 @@ bool parse_fill_image(std::string_view v, const ValueContext& cx, FillImage& out
     if (ascii_icontains(v.substr(0, paren), "gradient")) return parse_gradient(v, cx, out.gradient);
     out.url = extract_css_url(v); // also the first one of an image-set()
     if (out.url.empty()) return ascii_ieq(v.substr(0, paren), "url");
-    if (out.url[0] == '#') out.url.clear(); // an element of the page, such as an SVG <mask>, is not supported: no image
+    if (out.url[0] == '#') { // an element of the page; only masks have one
+        out.element = out.url.substr(1);
+        out.url.clear();
+    }
     return true;
 }
 
@@ -2408,7 +2411,7 @@ constexpr std::pair<std::string_view, MaskComposite> kMaskComposites[] = {
     {"add", MaskComposite::Add}, {"subtract", MaskComposite::Subtract}, {"intersect", MaskComposite::Intersect},
     {"exclude", MaskComposite::Exclude}, {"source-over", MaskComposite::Add}, {"source-out", MaskComposite::Subtract},
     {"source-in", MaskComposite::Intersect}, {"xor", MaskComposite::Exclude}};
-constexpr std::pair<std::string_view, bool> kMaskModes[] = {{"alpha", false}, {"luminance", true}, {"match-source", false}};
+constexpr std::pair<std::string_view, MaskMode> kMaskModes[] = {{"alpha", MaskMode::Alpha}, {"luminance", MaskMode::Luminance}, {"match-source", MaskMode::MatchSource}};
 
 struct LayerColor {
     Color value = Color::clear();
@@ -2425,7 +2428,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
     Length x = Length::pct(0.0f), y = Length::pct(0.0f);
     std::vector<FillBox> boxes;
     MaskComposite composite = MaskComposite::Add;
-    bool luminance = false;
+    MaskMode mode = MaskMode::MatchSource;
     std::vector<std::string_view> repeats, position, sizes;
     for (size_t h = 0; h < halves.size(); ++h) {
         bool in_size = h == 1; // the size comes first behind the slash
@@ -2445,7 +2448,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
             else if (color && (ascii_ieq(t, "scroll") || ascii_ieq(t, "fixed") || ascii_ieq(t, "local"))) continue;
             else if (color && !color->set && parse_color_or_current(t, cx.color, c)) *color = {c, true};
             else if (!color && ascii_ieq(t, "no-clip")) boxes.push_back(FillBox::None);
-            else if (!color && (parse_keyword(t, kMaskComposites, composite) || parse_keyword(t, kMaskModes, luminance))) continue;
+            else if (!color && (parse_keyword(t, kMaskComposites, composite) || parse_keyword(t, kMaskModes, mode))) continue;
             else if (parse_fill_repeat({t}, r)) repeats.push_back(t);
             else if (ascii_ieq(t, "none") || t.find('(') != std::string_view::npos) {
                 if (parse_fill_image(t, cx, image)) continue;
@@ -2466,7 +2469,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
     out.origins.push_back(!no_origin ? boxes[0] : color ? FillBox::Padding : FillBox::Border);
     out.clips.push_back(boxes.empty() ? FillBox::Border : boxes.back());
     out.composites.push_back(composite);
-    out.luminance.push_back(luminance);
+    out.modes.push_back(mode);
     return true;
 }
 
@@ -2494,11 +2497,7 @@ bool parse_mask_property(FillStyle& m, std::string_view name, std::string_view v
             FillBox& c = n.clips.emplace_back(FillBox::None);
             ok = one && (ascii_ieq(toks[0], "no-clip") || parse_keyword(toks[0], kFillBoxes, c));
         } else if (name == "mask-composite") ok = one && parse_keyword(toks[0], kMaskComposites, n.composites.emplace_back());
-        else if (name == "mask-mode") {
-            bool lum = false;
-            ok = one && parse_keyword(toks[0], kMaskModes, lum);
-            n.luminance.push_back(lum);
-        }
+        else if (name == "mask-mode") ok = one && parse_keyword(toks[0], kMaskModes, n.modes.emplace_back());
         if (!ok) return false;
     }
     if (all) m = std::move(n);
@@ -2511,7 +2510,7 @@ bool parse_mask_property(FillStyle& m, std::string_view name, std::string_view v
     else if (name == "mask-origin") m.origins = std::move(n.origins);
     else if (name == "mask-clip") m.clips = std::move(n.clips);
     else if (name == "mask-composite") m.composites = std::move(n.composites);
-    else if (name == "mask-mode") m.luminance = std::move(n.luminance);
+    else if (name == "mask-mode") m.modes = std::move(n.modes);
     return true;
 }
 
@@ -2573,7 +2572,7 @@ void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view n
     if (all || name == "mask-origin") to.origins = from.origins;
     if (all || name == "mask-clip") to.clips = from.clips;
     if (all || name == "mask-composite") to.composites = from.composites;
-    if (all || name == "mask-mode") to.luminance = from.luminance;
+    if (all || name == "mask-mode") to.modes = from.modes;
 }
 
 // Applies the properties of CSS Masking 1 with their -webkit- names.

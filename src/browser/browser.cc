@@ -5653,6 +5653,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     const bool background = old_style.background != new_style.background;
     if (new_style.display == Display::ListItem && new_style.list_style != ListStyle::None &&
         (!new_style.background.transparent() || text_lines(_styles, n, &new_style).any())) return false;
+    if (new_style.mask.refers() && new_style.mask != old_style.mask) return false; // drawn by the layout
     // Images that are not there have to be loaded first
     for (const FillStyleRef* fill : {&new_style.bg, &new_style.mask})
         if (*fill) for (const FillImage& i : (*fill)->images) if (!i.url.empty() && !_images.count(i.url)) return false;

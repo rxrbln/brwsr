@@ -142,6 +142,7 @@ struct SvgEffects {
     bool  open = false; // overflow
     float opacity = 1.0f;
     std::string clip_path, mask, filter; // IDs
+    MaskMode mask_mode = MaskMode::MatchSource;
 };
 
 // Effects that a call of render_svg_rec leaves to its caller, from the outermost to the innermost.
@@ -794,7 +795,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
     if (node->svg_css) {
         for (const auto& kv : *node->svg_css) {
             // The box of the <svg> has these
-            if (node == ctx.svg_root && (kv.first == "opacity" || kv.first == "display" || kv.first == "visibility")) continue;
+            if (node == ctx.svg_root && (kv.first == "opacity" || kv.first == "display" || kv.first == "visibility" || kv.first.find("mask") != std::string::npos)) continue;
             entries.push_back({1, 0, seq++, kv.first, kv.second});
         }
     }
@@ -868,6 +869,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
     for (const auto& e : entries) {
         std::string_view k = e.prop;
         std::string_view v = trim_view(e.val);
+        if (ascii_istarts_with(k, "-webkit-mask")) k.remove_prefix(8);
         if (ascii_ieq(k, "fill")) {
             parse_svg_paint(v, st.current_color, ctx, st.fill, st.fill_grad, st.has_fill, st.fill_is_current);
         } else if (ascii_ieq(k, "stroke")) {
@@ -905,8 +907,11 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
             if (!ascii_ieq(v, "inherit") && parse_float(v, d)) st.line.dash_offset = d;
         } else if (ascii_ieq(k, "clip-path")) {
             fx.clip_path = extract_url_or_ref_id(v);
-        } else if (ascii_ieq(k, "mask")) {
+        } else if (ascii_ieq(k, "mask") || ascii_ieq(k, "mask-image")) {
             fx.mask = extract_url_or_ref_id(v);
+            if (k.size() == 4) fx.mask_mode = MaskMode::MatchSource;
+        } else if (ascii_ieq(k, "mask-mode")) {
+            fx.mask_mode = ascii_ieq(v, "alpha") ? MaskMode::Alpha : ascii_ieq(v, "luminance") ? MaskMode::Luminance : MaskMode::MatchSource;
         } else if (ascii_ieq(k, "filter")) {
             fx.filter = extract_url_or_ref_id(v);
         } else if (ascii_istarts_with(k, "marker") && !ascii_ieq(v, "inherit")) {
@@ -1246,29 +1251,30 @@ void draw_in_port(const Node* n, const Rect& port, const Mat2D& at, const Mat2D&
     composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
 }
 
-// Draws element `n` through mask `mk`; `m` includes the transform of `n`, `xf` does not.
-void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
-                   bool is_ref_root, uint8_t done, const Node* mk, const Mat2D& m) {
-    const Rect box = object_bbox(n, m, ctx);
+// Draws mask `mk` for `box`, which `m` maps to pixels: `b` is where it lets something through, inside of the given one.
+// The alpha of `mask` tells how much. False if there is nothing.
+bool draw_mask(const Node* mk, const Node* site, const Rect& box, const Mat2D& m, MaskMode mode, Color current, SvgContext& ctx,
+               PixelRect& b, std::vector<uint8_t>& mask) {
     const bool user = ascii_ieq(trim_view(mk->attr("maskunits")), "userSpaceOnUse");
     const Rect region{region_length(mk->attr("x"), user, ctx.vb_w, box.w, box.x, -0.1f),
                       region_length(mk->attr("y"), user, ctx.vb_h, box.h, box.y, -0.1f),
                       region_length(mk->attr("width"), user, ctx.vb_w, box.w, 0.0f, 1.2f),
                       region_length(mk->attr("height"), user, ctx.vb_h, box.h, 0.0f, 1.2f)};
-    const PixelRect b = path_bounds(rect_poly(region, m)).intersect({0, 0, w, h});
-    if (b.empty()) return;
+    b = path_bounds(rect_poly(region, m)).intersect(b);
+    if (b.empty()) return false;
     const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
     const LayerScope scope(ctx, bw, bh);
-    if (!scope.ok) return;
+    if (!scope.ok) return false;
     const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
-    std::vector<uint8_t> layer(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u), mask(layer.size());
+    mask.assign(static_cast<size_t>(bw) * static_cast<size_t>(bh) * 4u, 0);
     Mat2D content = m;
     if (ascii_ieq(trim_view(mk->attr("maskcontentunits")), "objectBoundingBox")) content = m.mul(box_units(box));
     SvgStyle mst;
-    mst.current_color = st.current_color;
+    mst.current_color = current;
+    mst.vars = ctx.vars;
     {
-        const ActiveRef ref(ctx, mk, n); // only for the mask: the element may use it for its children again
-        if (!ref.ok) return;
+        const ActiveRef ref(ctx, mk, site); // only for the mask: the element may use it for its children again
+        if (!ref.ok) return false;
         render_svg_rec(mk, shift.mul(content), mst, ctx, mask.data(), bw, bh, true, kAllDone);
     }
 
@@ -1276,7 +1282,8 @@ void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContex
     if (mk->has_attr("style"))
         for (const Declaration& d : parse_inline_style(mk->attr("style")))
             if (ascii_ieq(d.property, "mask-type")) type = d.value;
-    const bool alpha = ascii_ieq(trim_view(type), "alpha");
+    if (mk->svg_css) for (const auto& [name, value] : *mk->svg_css) if (ascii_ieq(name, "mask-type")) type = value;
+    const bool alpha = mode == MaskMode::MatchSource ? ascii_ieq(trim_view(type), "alpha") : mode == MaskMode::Alpha;
     std::vector<uint8_t> cov(static_cast<size_t>(bw) * static_cast<size_t>(bh));
     fill_path(rect_poly(region, shift.mul(m)), false, {0, 0, bw, bh}, [&](int y, int x0, int x1, const uint8_t* c) {
         std::copy(c, c + (x1 - x0), cov.begin() + static_cast<ptrdiff_t>(y) * bw + x0);
@@ -1286,6 +1293,20 @@ void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContex
         const uint32_t lum = alpha ? 255u : (54u * p[0] + 183u * p[1] + 19u * p[2] + 128u) >> 8;
         p[3] = div255_round(div255_round(lum * p[3]) * cov[i]);
     }
+    return true;
+}
+
+// Draws element `n` through mask `mk`; `m` includes the transform of `n`, `xf` does not.
+void render_masked(const Node* n, const Mat2D& xf, const SvgStyle& st, SvgContext& ctx, uint8_t* rgba, int w, int h,
+                   bool is_ref_root, uint8_t done, const Node* mk, MaskMode mode, const Mat2D& m) {
+    PixelRect b{0, 0, w, h};
+    std::vector<uint8_t> mask;
+    if (!draw_mask(mk, n, object_bbox(n, m, ctx), m, mode, st.current_color, ctx, b, mask)) return;
+    const int bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+    const LayerScope scope(ctx, bw, bh);
+    if (!scope.ok) return;
+    const Mat2D shift{1.0f, 0.0f, 0.0f, 1.0f, -static_cast<float>(b.x0), -static_cast<float>(b.y0)};
+    std::vector<uint8_t> layer(mask.size());
     render_svg_rec(n, shift.mul(xf), st, ctx, layer.data(), bw, bh, is_ref_root, done | kClipDone | kMaskDone);
     composite_layer_rect(rgba, w, h, b.x0, b.y0, layer.data(), bw, bh, 1.0f, mask.data());
 }
@@ -1565,7 +1586,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     if (!(done & kMaskDone) && !fx.mask.empty()) {
         const Node* mk = ctx.find_by_id(fx.mask);
         if (mk && mk->tag == "mask") {
-            render_masked(n, xf, orig_st, ctx, rgba, w, h, is_ref_root, done, mk, m);
+            render_masked(n, xf, orig_st, ctx, rgba, w, h, is_ref_root, done, mk, fx.mask_mode, m);
             return;
         }
     }
@@ -1880,6 +1901,38 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
     root_st.fill_is_current = colors.fill_is_current;
     render_svg_rec(svg_node, root_xf, root_st, ctx, out.rgba.data(), w, h);
     return true;
+}
+
+std::shared_ptr<Image> draw_svg_mask(const SvgMaskUse& use, FontEngine* fonts, Rect& at) {
+    const Node* mk = use.mask;
+    if (!mk || !mk->is_element() || mk->tag != "mask" || use.limit.empty()) return nullptr;
+    SvgContext ctx;
+    ctx.svg_root = mk;
+    for (const Node* p = mk->parent; p; p = p->parent) if (p->is_element() && p->tag == "svg") ctx.svg_root = p;
+    ctx.fonts = fonts;
+    ctx.vars = use.vars;
+    // Percentages are of the viewport around the <mask>
+    const Node* top = ctx.svg_root;
+    float x = 0, y = 0;
+    if (!top->has_attr("viewbox") || !parse_viewbox(top->attr("viewbox"), x, y, ctx.vb_w, ctx.vb_h)) {
+        ctx.vb_w = 300.0f;
+        ctx.vb_h = 150.0f;
+        ctx.vb_w = svg_length(top, "width", ctx, ctx.vb_w);
+        ctx.vb_h = svg_length(top, "height", ctx, ctx.vb_h);
+    }
+    float w = use.limit.w, h = use.limit.h;
+    fit_svg_picture(w, h);
+    const float k = std::min({1.0f, w / use.limit.w, h / use.limit.h});
+    ctx.canvas_px = static_cast<int64_t>(w) * static_cast<int64_t>(h);
+    ctx.index_tree(mk, true);
+    const auto px = [&](float v) { return static_cast<int>(std::clamp(v * k, -1e6f, 1e6f)); };
+    PixelRect b{px(std::floor(use.limit.x)), px(std::floor(use.limit.y)), px(std::ceil(use.limit.x + use.limit.w)), px(std::ceil(use.limit.y + use.limit.h))};
+    auto out = std::make_shared<Image>();
+    if (!draw_mask(mk, nullptr, use.box, {k, 0.0f, 0.0f, k, 0.0f, 0.0f}, use.mode, use.current, ctx, b, out->rgba)) return nullptr;
+    out->width = b.x1 - b.x0;
+    out->height = b.y1 - b.y0;
+    at = {static_cast<float>(b.x0) / k, static_cast<float>(b.y0) / k, static_cast<float>(out->width) / k, static_cast<float>(out->height) / k};
+    return out;
 }
 
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,

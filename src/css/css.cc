@@ -2930,7 +2930,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "min-block-size") return PropId::MinBlockSize;
         if (p == "mix-blend-mode") return PropId::MixBlendMode;
         if (is_mask_property(p)) return PropId::SvgStyle;
-        if (p == "marker" || p == "marker-start" || p == "marker-mid" || p == "marker-end") return PropId::SvgStyle;
+        if (p == "mask-type" || p == "marker" || p == "marker-start" || p == "marker-mid" || p == "marker-end") return PropId::SvgStyle;
         return PropId::Unknown;
     case 'o':
         if (p == "opacity") return PropId::Opacity;

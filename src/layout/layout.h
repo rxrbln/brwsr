@@ -84,6 +84,7 @@ struct LayoutBox {
     std::vector<std::unique_ptr<LayoutBox>> children;
     std::shared_ptr<Image> image;
     std::vector<std::shared_ptr<Image>> bg_images, mask_images; // of style.bg and style.mask, null without a loaded one
+    std::vector<Rect> mask_areas; // places of those from a <mask>, from the corner of border_box
     bool has_caret = false;
     Rect caret_rect;
 

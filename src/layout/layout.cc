@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #ifndef BRWSR_KRNL
 #include <mutex>
@@ -210,6 +211,7 @@ struct SvgCacheKeyHash {
 struct SvgLruNode {
     SvgCacheKey key;
     std::shared_ptr<Image> img;
+    Rect at; // of a <mask>
     size_t bytes = 0;
     SvgLruNode* prev = nullptr;
     SvgLruNode* next = nullptr;
@@ -279,6 +281,59 @@ std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, const
     return nullptr;
 }
 
+std::shared_ptr<Image> store_svg(const SvgCacheKey& key, std::shared_ptr<Image> img, const Rect& at = {}) {
+    const size_t px_bytes = std::max(
+        img->rgba.size(),
+        static_cast<size_t>(std::max(0, img->width)) * static_cast<size_t>(std::max(0, img->height)) * 4u);
+    const size_t entry_bytes = px_bytes + sizeof(Image) + sizeof(SvgLruNode) + 64u;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_svg_cache_mu);
+#endif
+    if (!g_svg_cache) g_svg_cache = new SvgRasterCache();
+    if (auto it = g_svg_cache->map.find(key); it != g_svg_cache->map.end()) {
+        g_svg_cache->touch(it->second.get());
+        return it->second->img;
+    }
+    const size_t budget = 2 * svg_picture_bytes();
+    if (entry_bytes > budget) return img;
+    while (g_svg_cache->tail && g_svg_cache->total_bytes + entry_bytes > budget) {
+        g_svg_cache->evict_lru();
+    }
+    auto lnode = std::make_unique<SvgLruNode>();
+    lnode->key = key;
+    lnode->img = std::move(img);
+    lnode->at = at;
+    lnode->bytes = entry_bytes;
+    SvgLruNode* raw = lnode.get();
+    g_svg_cache->map.emplace(key, std::move(lnode));
+    g_svg_cache->push_front(raw);
+    g_svg_cache->total_bytes += entry_bytes;
+    return raw->img;
+}
+
+std::shared_ptr<Image> draw_svg_mask_cached(const SvgMaskUse& use, FontEngine* fonts, Rect& at) {
+    if (!use.mask) return nullptr;
+    uint64_t h = hash_svg(use.mask, use.vars.get());
+    for (const float v : {use.box.w, use.box.h, use.limit.x, use.limit.y, use.limit.w, use.limit.h, static_cast<float>(use.mode)}) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof bits);
+        h = (h ^ bits) * 1099511628211ull;
+    }
+    const SvgCacheKey key{h, -1, -1, {.current = use.current}};
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(g_svg_cache_mu);
+#endif
+        if (g_svg_cache) if (const auto it = g_svg_cache->map.find(key); it != g_svg_cache->map.end()) {
+            g_svg_cache->touch(it->second.get());
+            at = it->second->at;
+            return it->second->img;
+        }
+    }
+    auto img = draw_svg_mask(use, fonts, at);
+    return img ? store_svg(key, std::move(img), at) : nullptr;
+}
+
 std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, const SvgColors& colors,
                                              const std::shared_ptr<const CustomPropMap>& vars, FontEngine* fonts) {
     const uint64_t chash = hash_svg(node, vars.get());
@@ -297,34 +352,7 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, co
     }
     auto svg_img = std::make_shared<Image>();
     if (!rasterize_svg_node(node, tw, th, colors, *svg_img, fonts, vars)) return nullptr;
-    const size_t px_bytes = std::max(
-        svg_img->rgba.size(),
-        static_cast<size_t>(std::max(0, svg_img->width)) * static_cast<size_t>(std::max(0, svg_img->height)) * 4u);
-    const size_t entry_bytes = px_bytes + sizeof(Image) + sizeof(SvgLruNode) + 64u;
-    {
-#ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(g_svg_cache_mu);
-#endif
-        if (!g_svg_cache) g_svg_cache = new SvgRasterCache();
-        if (auto it = g_svg_cache->map.find(key); it != g_svg_cache->map.end()) {
-            g_svg_cache->touch(it->second.get());
-            return it->second->img;
-        }
-        const size_t budget = 2 * svg_picture_bytes();
-        if (entry_bytes > budget) return svg_img;
-        while (g_svg_cache->tail && g_svg_cache->total_bytes + entry_bytes > budget) {
-            g_svg_cache->evict_lru();
-        }
-        auto lnode = std::make_unique<SvgLruNode>();
-        lnode->key = key;
-        lnode->img = svg_img;
-        lnode->bytes = entry_bytes;
-        SvgLruNode* raw = lnode.get();
-        g_svg_cache->map.emplace(key, std::move(lnode));
-        g_svg_cache->push_front(raw);
-        g_svg_cache->total_bytes += entry_bytes;
-        return raw->img;
-    }
+    return store_svg(key, std::move(svg_img));
 }
 
 std::unique_ptr<Node> clone_svg_node_rec(const Node* src, std::unordered_set<std::string>& local_ids,
@@ -7497,10 +7525,11 @@ bool materialize_deferred_svg(Image& img, FontEngine* fonts) {
 
 void LayoutBox::attach_fill_images(const ImageCache& images) {
     auto attach = [&](const FillStyleRef& fill, std::vector<std::shared_ptr<Image>>& to) {
-        to.clear();
-        if (!fill) return;
+        if (!fill) { to.clear(); return; }
         to.resize(fill->images.size());
         for (size_t i = 0; i < to.size(); ++i) {
+            if (!fill->images[i].element.empty()) continue; // drawn by the layout
+            to[i] = nullptr;
             const auto it = images.find(fill->images[i].url);
             if (it != images.end() && it->second && it->second->has_content()) to[i] = it->second;
         }
@@ -7730,6 +7759,23 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 b.hit_order = std::move(ho);
             }
             update_bounds(b);
+            if (b.style.mask.refers() && b.node && b.node->owner_doc) {
+                b.mask_areas.assign(b.mask_images.size(), {});
+                for (size_t i = 0; i < b.mask_images.size(); ++i) {
+                    const std::string& id = b.style.mask->images[i].element;
+                    if (id.empty()) continue;
+                    SvgMaskUse use;
+                    use.mask = b.node->owner_doc->get_element_by_id(id);
+                    use.box = {0.0f, 0.0f, b.border_box.w, b.border_box.h};
+                    use.limit = {b.visual_bounds.x - b.border_box.x, b.visual_bounds.y - b.border_box.y, b.visual_bounds.w, b.visual_bounds.h};
+                    use.mode = FillStyle::at(b.style.mask->modes, i, MaskMode::MatchSource);
+                    if (const auto of = styles.find(use.mask); of != styles.end()) {
+                        use.current = of->second.color;
+                        use.vars = of->second.custom_props;
+                    }
+                    b.mask_images[i] = draw_svg_mask_cached(use, &fonts, b.mask_areas[i]);
+                }
+            }
         };
         finalize_box(*root_box);
         root_box->truncated = ctx.truncated;

@@ -1692,7 +1692,7 @@ void test_css_masks() {
     CHECK(p.is(10, 60, 255, 0, 0) && p.is(35, 60, 255, 0, 0) && p.is(45, 60, 255, 255, 255) && p.is(10, 80, 255, 255, 255));
     CHECK(p.is(10, 110, 255, 255, 255) && p.is(10, 130, 255, 255, 255));
     CHECK(p.is(45, 160, 255, 0, 0) && p.is(10, 180, 0, 0, 255));
-    CHECK(p.is(45, 210, 255, 0, 0) && p.is(10, 230, 0, 0, 255)); // <mask> elements are not supported
+    CHECK(p.is(45, 210, 255, 255, 255) && p.is(10, 230, 255, 255, 255)); // a reference to no <mask> hides it
     // Minified: no space after url(), escapes and brackets in it, calc() in calc() for the size; in `style` and in a sheet
     const std::string min = "mask:url(data:image/svg+xml,%3Csvg\\ xmlns=%27http://www.w3.org/2000/svg%27\\ viewBox=%270\\ 0\\ 9\\ 9%27%3E%3Cg\\ transform=%27translate\\(0\\)%27%3E%3Cpath\\ d=%27M0\\ 0h9v9H0z%27/%3E%3C/g%3E%3C/svg%3E)"
                             "no-repeat center/calc(20px - calc(6px + 4px))";
@@ -2795,6 +2795,121 @@ void test_svg_viewport_clip() {
     }
 }
 
+// A <mask> of the page on boxes and on shapes: units, mask-type, mask-mode, lists, and references to nothing.
+// The letters are what Chromium shows there, ? is an edge (or text, or a list on a shape).
+void test_mask_elements() {
+    const std::string defs = R"HTML(<svg width=0 height=0 style="position:absolute"><defs>
+<mask id=m1><circle cx=40 cy=30 r=25 fill=white /></mask>
+<mask id=m2 maskContentUnits=objectBoundingBox><rect x=.25 y=.25 width=.5 height=.5 fill=white /></mask>
+<mask id=m3 maskUnits=userSpaceOnUse x=10 y=10 width=30 height=30><rect width=200 height=200 fill=white /></mask>
+<mask id=m4><rect width=200 height=200 fill="#f00"/></mask>
+<mask id=m5 mask-type=alpha><rect width=200 height=200 fill="#f00" fill-opacity=.5 /></mask>
+<mask id=m6 style="mask-type:alpha"><rect width=40 height=200 fill=black /></mask>
+<mask id=m7><linearGradient id=g><stop stop-color=white /><stop offset=1 stop-color=black /></linearGradient><rect width=80 height=60 fill="url(#g)"/></mask>
+<mask id=m8 x=0 y=0 width=.5 height=1><rect width=200 height=200 fill=white /></mask>
+<mask id=m9><text x=5 y=45 font-size=50 font-weight=bold fill=white>AB</text></mask>
+<mask id=m10><rect width="50%" height=200 fill=white /></mask>
+<mask id=m11 mask="url(#m8)"><rect width=200 height=200 fill=white /></mask>
+<clipPath id=c1><circle cx=40 cy=30 r=25 /></clipPath>
+</defs></svg>)HTML";
+    const char* const styles[] = {
+        "mask:url(#m1)",
+        "mask:url(#m2)",
+        "mask:url(#m3)",
+        "mask:url(#m4)",
+        "mask:url(#m5)",
+        "mask:url(#m6)",
+        "mask:url(#m7)",
+        "mask:url(#m8)",
+        "mask:url(#m9)",
+        "mask:url(#m10)",
+        "mask:url(#m11)",
+        "mask:url(#none)",
+        "mask:url(#c1)",
+        "mask-image:url(#m4);mask-mode:alpha",
+        "mask-image:url(#m6);mask-mode:luminance",
+        "mask:url(#m1) 20px 10px/20px 20px",
+        "-webkit-mask-image:url(#m1)",
+        "mask:url(#m1),linear-gradient(90deg,#000 50%,#0000 0)",
+        "mask:url(#m8) exclude,linear-gradient(#000,#000)",
+        "mask:url(#m1) content-box;padding:10px;box-sizing:border-box",
+        "mask:url(#m3);border:5px solid blue;box-sizing:border-box",
+        "mask:url(#m2);transform:scale(.5)",};
+    static constexpr std::string_view kBoxes[] = {
+        "................................................................................?""??""??""??""??""??...................",
+        "...?""??""?........................AAAAAAAA..BBBBBBBB..rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?""?rr?""?.....?""??""?.....rrr......AAAAAAAA..BBBBBBBB..rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?rrrr?.....rrrr.....rrr......AAAAAAAA..BBBBBBBB..rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?rrrr?.....rrrr.....rrr......AAAAAAAA..BBBBBBBB..rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?""?rr?......?""??""?..............AAAAAACC?.BBBBBBDD?.rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrgg?",
+        "...?""??.........................AAAAAACC?.BBBBBBDD?.rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrgg?",
+        ".....................................?""??.......?""??..............................?""??""??""??""??""??................?""??",
+        "................................................................................?""??""??""??""??""??...................",
+        "..............................................................................................................",
+        "..............................................................................................................",
+        ".....................rrrrrrrr..............?""??""?......?""??""?....rrrr?""?........rrrr....?""??""?.......................",
+        ".....................rrrrrrrr.............?""?rr?""?....?""?rr?""?...rrrrr?""?.......rrrr...?""?rr?""?....rrr...............",
+        ".....................rrrrrrrr.............?rrrr?....?rrrr?...rrrrrr?.......rrrr...?rrrr?....rrr.........?""?....",
+        ".....................rrrrrrrr.............?rrrr?....?rrrr?...rrrrrr?.......rrrr...?rrrr?....rrr.........?""?....",
+        ".....................rrrrrrgg?............?""?rr?.....?""?rr?....rrrrr?........rrgg...?""?rr?.......................",
+        ".....................rrrrrrgg?.............?""??.......?""??.....rrrr?.........rrgg....?""??........................",
+        "...........................?""??................................................................................",};
+    static constexpr std::string_view kShapes[] = {
+        "................................................................................?""??""??""??""??""??...................",
+        ".?""?rr?""?..............rrr.......AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        ".?rrrr?......?""??""?....rrr.......AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        ".?rrrr?......rrrr....rrr.......AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        ".?""?rr?.......rrrr..............AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?""??........?""??""?..............AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "...............................AAAAAAAA..BBBBBBBB..rrr.................rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "................................................................................?""??""??""??""??""??...................",
+        "................................................................................?""??""??""??""??""??...................",
+        "..............................................................................................................",
+        "............................................................?""??""??""??""??""??""??""??""??""??""?..............................",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr............?""?rr?""?....?""?rr?""?...?""??""??""??""??""??""??""??""??""??""?.?""?rr?""?....rrr.......?""??......",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr............?rrrr?....?rrrr?...?""??""??""??""??""??""??""??""??""??""?.?rrrr?....rrr.......?""??......",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr............?rrrr?....?rrrr?...?""??""??""??""??""??""??""??""??""??""?.?rrrr?....rrr................",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr............?""?rr?.....?""?rr?....?""??""??""??""??""??""??""??""??""??""?.?""?rr?........................",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr.............?""??.......?""??.....?""??""??""??""??""??""??""??""??""??""?..?""??.........................",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr...............................?""??""??""??""??""??""??""??""??""??""?..............................",
+        "............................................................?""??""??""??""??""??""??""??""??""??""?..............................",};
+    const std::pair<char, Color> colors[] = {{'.', Color::white()}, {'r', Color::rgb(255, 0, 0)}, {'g', Color::rgb(0, 170, 0)}, {'A', Color::rgb(255, 201, 201)},
+                                             {'B', Color::rgb(255, 127, 127)}, {'C', Color::rgb(201, 237, 201)}, {'D', Color::rgb(127, 212, 127)}};
+    for (const bool shapes : {false, true}) {
+        std::string html = "<style>.c{position:absolute;width:80px;height:60px;background:red}.c div{position:absolute;left:60px;top:40px;width:30px;height:30px;background:#0a0}</style>" + defs;
+        for (int i = 0; i < static_cast<int>(std::size(styles)); ++i) {
+            const int at = shapes ? 0 : 10;
+            const std::string pos = "left:" + std::to_string(i % 11 * 100 + at) + "px;top:" + std::to_string(i / 11 * 100 + at) + "px;";
+            html += shapes ? "<svg style='position:absolute;" + pos + "' width=100 height=100><rect x=10 y=10 width=80 height=60 fill=red style='" + styles[i] + "'/></svg>"
+                           : "<div class=c style='" + pos + styles[i] + "'><div></div></div>";
+        }
+        Page p(html, 1100, 200);
+        for (int y = 0; y < 18; ++y)
+            for (int x = 0; x < 110; ++x) {
+                // Not yet: percentages of the <svg> around a mask elsewhere, and CSS transforms of shapes
+                if (const int i = y / 10 * 11 + x / 10; shapes && (i == 9 || i == 21)) continue;
+                const char want = (shapes ? kShapes : kBoxes)[y][static_cast<size_t>(x)];
+                if (want == '?') continue;
+                const Color c = std::find_if(std::begin(colors), std::end(colors), [&](const auto& k) { return k.first == want; })->second;
+                const bool ok = p.is(x * 10 + 5, y * 10 + 5, c.r, c.g, c.b, 4);
+                CHECK(ok);
+                if (!ok) std::fprintf(stderr, "  %s: %s\n", shapes ? "shape" : "box", styles[y / 10 * 11 + x / 10]);
+            }
+    }
+    // Later changes of the mask and of the style
+    Page p("<svg width=0 height=0 style='position:absolute'><mask id=m><rect id=r width=20 height=50 fill=white /></mask></svg><style>.on{mask:url(#m)}</style>"
+           "<div id=d style='width:50px;height:50px;background:red'></div><i id=i></i>", 100, 100);
+    CHECK(p.is(40, 25, 255, 0, 0));
+    p.b.js_engine().eval("d.className = 'on'");
+    p.b.update();
+    p.b.render_software();
+    CHECK(p.is(10, 25, 255, 0, 0) && p.is(40, 25, 255, 255, 255));
+    p.b.js_engine().eval("r.setAttribute('width', 45)");
+    p.b.update();
+    p.b.render_software();
+    CHECK(p.is(40, 25, 255, 0, 0) && p.is(47, 25, 255, 255, 255));
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -2818,6 +2933,7 @@ void run_gfx_tests() {
     test_css_svg_mask_icons();
     test_svg_viewports();
     test_svg_viewport_clip();
+    test_mask_elements();
     test_css_masks();
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();

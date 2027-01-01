@@ -14,12 +14,14 @@ namespace brwsr {
 enum class FillRepeat : uint8_t { Repeat, NoRepeat, Space, Round };
 enum class FillBox : uint8_t { Border, Padding, Content, None, Text };
 enum class MaskComposite : uint8_t { Add, Subtract, Intersect, Exclude };
+enum class MaskMode : uint8_t { MatchSource, Alpha, Luminance };
 
 struct FillImage {
     std::string url;
+    std::string element; // ID of a <mask> in the page
     CssGradient gradient;
 
-    bool none() const { return url.empty() && gradient.type == CssGradient::Type::None; }
+    bool none() const { return url.empty() && element.empty() && gradient.type == CssGradient::Type::None; }
     bool operator==(const FillImage&) const = default;
 };
 
@@ -38,7 +40,7 @@ struct FillStyle {
     std::vector<Length> pos_x, pos_y;
     std::vector<FillBox> origins, clips;
     std::vector<MaskComposite> composites;
-    std::vector<bool> luminance;
+    std::vector<MaskMode> modes;
 
     bool any() const {
         for (const FillImage& i : images) if (!i.none()) return true;
@@ -56,6 +58,11 @@ struct FillStyleRef {
     std::shared_ptr<const FillStyle> p;
 
     explicit operator bool() const { return p && p->any(); }
+    // url(#id) among the images
+    bool refers() const {
+        if (p) for (const FillImage& i : p->images) if (!i.element.empty()) return true;
+        return false;
+    }
     // background-clip: text
     bool clips_to_text() const {
         if (p) for (const FillBox c : p->clips) if (c == FillBox::Text) return true;

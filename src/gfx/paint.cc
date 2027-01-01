@@ -579,13 +579,25 @@ void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
     for (size_t i = m.images.size(); i-- > 0;) {
         // The operator of a layer combines it with those below; there are none below the last one
         const MaskComposite op = i + 1 < m.images.size() ? FillStyle::at(m.composites, i, MaskComposite::Add) : MaskComposite::Add;
-        const bool luminance = FillStyle::at(m.luminance, i, false);
+        const bool element = !m.images[i].element.empty(); // has its mode already
+        const bool luminance = !element && FillStyle::at(m.modes, i, MaskMode::MatchSource) == MaskMode::Luminance;
         const bool own_layer = op != MaskComposite::Add || luminance;
         if (own_layer)
             open(op == MaskComposite::Subtract ? LayerComposite::SrcOut : op == MaskComposite::Intersect ? LayerComposite::DstIn
                  : op == MaskComposite::Exclude ? LayerComposite::Xor : LayerComposite::SrcOver, luminance);
-        const Rect all = FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? compute_subtree_bounds(box, false) : Rect{};
-        paint_fill_layer(out, area, m, i, i < box.mask_images.size() ? box.mask_images[i] : nullptr, 1.0f, FillBox::Border, all.empty() ? nullptr : &all);
+        const std::shared_ptr<Image> image = i < box.mask_images.size() ? box.mask_images[i] : nullptr;
+        if (!element) {
+            const Rect all = FillStyle::at(m.clips, i, FillBox::Border) == FillBox::None ? compute_subtree_bounds(box, false) : Rect{};
+            paint_fill_layer(out, area, m, i, image, 1.0f, FillBox::Border, all.empty() ? nullptr : &all);
+        } else if (image && i < box.mask_areas.size()) {
+            DrawCmd cmd;
+            cmd.op = DrawOp::Image;
+            cmd.rect = box.mask_areas[i];
+            cmd.rect.x += box.border_box.x;
+            cmd.rect.y += box.border_box.y;
+            cmd.image = image;
+            out.push_back(std::move(cmd));
+        }
         if (own_layer) DisplayList::pop_layer_into(out);
     }
     DisplayList::pop_layer_into(out);
