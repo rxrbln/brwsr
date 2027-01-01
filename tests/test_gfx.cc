@@ -619,6 +619,20 @@ void test_tiled_background() {
     CHECK(p.is(589, 490, 255, 0, 0) && p.is(598, 490, 0, 0, 255));
 }
 
+// An image that only a later style asks for; on real pages as soon as the element comes into view
+void test_late_background() {
+    const std::string image = "url(data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAGUlEQVR4nGP4z8DwHx1jEfqPVXRUIe0UAgAvJ8c55JULYQAAAABJRU5ErkJggg==)";
+    Page p("<style>div{height:20px;background-color:#0f0}#a[v]{background-image:" + image + "}#b[v]::before{content:'';display:block;height:20px;background:" + image + "}#c[v]{mask:" + image + ";background:#000}</style><div id=a></div><div id=b></div><div id=c></div>");
+    CHECK(p.is(1, 1, 0, 255, 0) && p.is(1, 21, 0, 255, 0) && p.is(1, 41, 0, 255, 0));
+    for (const char* id : {"a", "b", "c"}) {
+        std::string out, err;
+        CHECK(p.b.js_engine().eval("document.getElementById('" + std::string(id) + "').setAttribute('v', '')", &out, &err));
+        p.b.update();
+    }
+    p.b.render_software();
+    CHECK(p.is(1, 1, 255, 0, 0) && p.is(7, 1, 0, 0, 255) && p.is(1, 21, 255, 0, 0) && p.is(7, 21, 0, 0, 255) && p.is(1, 41, 0, 0, 0));
+}
+
 // Clip paths set by a style attribute; the long ID does not fit into a short string.
 void test_svg_clip_from_style() {
     Page p("<svg width=300 height=100 style=\"display:block\">"
@@ -3198,6 +3212,7 @@ void run_gfx_tests() {
     test_huge_filters();
     test_band_independence();
     test_tiled_background();
+    test_late_background();
     test_partial_raster();
     test_damage_size();
     test_half_pixels();

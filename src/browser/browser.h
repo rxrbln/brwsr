@@ -504,6 +504,7 @@ private:
     void layout_page();
     void layout_frame(Document& doc, IframeState& st, const MediaEnv& env);
     bool _fresh_containers = false; // their content has no transitions from the styles before
+    bool wants_images(const ComputedStyle& st) const; // some are neither there nor tried
     bool can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                          std::vector<const Node*>& repaint) const;
     bool repaint_in_place(const std::vector<const Node*>& nodes);

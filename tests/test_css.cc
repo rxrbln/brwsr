@@ -1711,20 +1711,20 @@ void test_repaint_without_layout() {
                            "background:#00f;mask-image:url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><circle cx='4' cy='4' r='4'/></svg>\")",
                            "padding-left:9px", "font-size:30px", "display:none", "transform:scale(2)", "visibility:hidden"};
     const size_t n_paint = 12;
-    std::string css = "body{margin:0} p i{padding:1px} div,p{border:1px solid #999} #f,#g{display:flex} #q::before{content:'x'} #w{writing-mode:vertical-rl;height:80px} #z,#k{display:contents}";
+    std::string css = "body{margin:0} p i{padding:1px} div,p{border:1px solid #999} #f,#g,#jt{display:flex} #q::before{content:'x'} #w{writing-mode:vertical-rl;height:80px} #z,#k{display:contents}";
     for (size_t k = 0; k < std::size(decls); ++k) css += " .k" + std::to_string(k) + "{" + decls[k] + "}";
     Browser b(600, 500, true);
     b.load_html("<html><head><style>" + css + "</style></head><body id=y><div id=a>text <span id=s>inline <i id=i>nested</i> <b>b</b></span> tail</div>"
                 "<ul><li id=l>item</li><li id=m><p>block</p></li></ul><a id=f>flex text<b>b</b></a><div id=g><p id=p>x</p></div>"
                 "<table id=t><tr id=r><td id=c>cell</td></tr></table><input id=n value=v><input id=o type=checkbox checked><svg id=v width=10 height=10></svg>"
                 "<div id=j0>1<span id=j>a<div>b</div>c</span>2</div><div><s id=k>d<p>e</p>f</s></div><div id=e style='display:table'>g<em id=d>h <b>i</b></em>j</div>"
-                "<div id=q>pseudo</div><div id=h>light</div><button id=u>btn</button><div id=w>vert</div><p style='width:60px'>w <b>o <i id=ii>several lines of <u>text</u> here</i></b> r</p><s id=z>contents <u id=x>u</u></s></body></html>",
+                "<div id=q>pseudo</div><div id=h>light</div><button id=u>btn</button><div id=w>vert</div><p style='width:60px'>w <b>o <i id=ii>several lines of <u>text</u> here</i></b> r</p><s id=z>contents <u id=x>u</u></s><div id=jt>two texts<b>b</b></div></body></html>",
                 Url::parse("http://127.0.0.1:1/"));
-    CHECK(b.js_engine().eval("document.getElementById('h').attachShadow({mode:'open'}).innerHTML='<p>in shadow</p><slot></slot>'"));
+    CHECK(b.js_engine().eval("document.getElementById('h').attachShadow({mode:'open'}).innerHTML='<p>in shadow</p><slot></slot>'; document.getElementById('jt').firstChild.splitText(4)"));
     b.update();
     Document& d = *b.document()->root->owner_doc;
     const std::string_view plain = " a i ii p r c u j0 j "; // nothing here may force a layout
-    const char* ids[] = {"y", "a", "s", "i", "ii", "l", "m", "f", "g", "p", "t", "r", "c", "n", "o", "v", "q", "h", "u", "w", "z", "x", "j0", "j", "k", "e", "d"};
+    const char* ids[] = {"y", "a", "s", "i", "ii", "l", "m", "f", "g", "p", "t", "r", "c", "n", "o", "v", "q", "h", "u", "w", "z", "x", "j0", "j", "k", "e", "d", "jt"};
     size_t n_kept = 0;
     // Whether the boxes were kept; `same` tells if they look like those of a complete layout
     auto change = [&](const char* id, const std::string& cls, bool& same) {

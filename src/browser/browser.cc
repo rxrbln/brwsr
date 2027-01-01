@@ -6097,6 +6097,16 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     return false;
 }
 
+bool Browser::wants_images(const ComputedStyle& st) const {
+    if (st.display == Display::None) return false;
+    const auto missing = [this](const std::string& url) { return !url.empty() && !_images.count(url) && !_attempted_image_keys.count(url); };
+    for (const FillStyleRef* fill : {&st.bg, &st.mask})
+        if (*fill) for (const FillImage& i : (*fill)->images) if (missing(i.url)) return true;
+    if (st.content_parts) for (const auto& p : *st.content_parts) if (missing(p.url)) return true;
+    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.backdrop_style}) if (*pseudo && wants_images(**pseudo)) return true;
+    return false;
+}
+
 // Whether the boxes stay as they are; adds the node to `repaint` when its box or text runs must be repainted.
 bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                               std::vector<const Node*>& repaint) const {
@@ -6216,6 +6226,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
                 copy_paint_style(tb->style, st);
                 tb->style.background = own.background;
                 tb->style.bg = own.bg;
+                tb->style.mask = own.mask;
                 tb->style.shadows = std::move(own.shadows);
                 tb->style.opacity = own.opacity;
                 boxes.insert(tb);
@@ -6264,6 +6275,7 @@ void Browser::recompute_styles() {
     auto snap = [&](const Node* n, const ComputedStyle& shown) { before.emplace(n, unanimated_style(n, shown)); };
     std::unordered_map<const Node*, ComputedStyle> shown_before; // of what is or becomes animated
     const StyleObserver observe = [&](const Node* n, const ComputedStyle* old_style, const ComputedStyle* new_style) {
+        if (new_style && !_doc->resources_dirty && wants_images(*new_style)) _doc->resources_dirty = need_layout = true;
         if (!need_layout && old_style && new_style && is_animated(n, new_style)) {
             shown_before.emplace(n, *old_style);
         } else if (!need_layout) {
@@ -6278,6 +6290,7 @@ void Browser::recompute_styles() {
         for (const auto& [n, ps] : _styles) if (ps.transition || _transitions.count(n)) snap(n, ps);
         _styles.clear();
         _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
+        _doc->resources_dirty = true;
         dirty_roots.push_back(_doc->root.get());
     }
 
