@@ -807,6 +807,19 @@ std::string Browser::window_title() const {
     return "brwsr";
 }
 
+std::string Browser::cursor() const {
+    if (!_hovered_node || _ctx_open || static_cast<float>(_last_mouse_y) < chrome_height()) return "default";
+    const Node* n = _hovered_node->is_element() ? _hovered_node : _hovered_node->parent;
+    const StyleMap* styles = &_styles;
+    for (const auto& kv : _iframes)
+        if (n && kv.second.doc_keepalive.get() == n->owner_doc) styles = &kv.second.styles;
+    const auto it = styles->find(n);
+    const std::string* said = it != styles->end() ? it->second.svg.find("cursor") : nullptr;
+    if (!said) return "default";
+    const size_t last = said->rfind(' '); // behind the pictures, which are not shown
+    return last == std::string::npos ? *said : said->substr(last + 1);
+}
+
 bool Browser::execute_javascript_url(std::string_view href, const Node* source) {
     if (!is_javascript_url(href)) return false;
     if (!(source && source->owner_doc ? csp_of(*source->owner_doc) : csp_of(0u)).allows("script-src-attr", "")) {

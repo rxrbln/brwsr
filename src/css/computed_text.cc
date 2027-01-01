@@ -376,12 +376,26 @@ std::string grid_tracks_text(const ComputedStyle& st, bool rows, const std::vect
                 : tracks(st.grid_cols, st.grid_col_lines, st.grid_cols_repeat, st.grid_subgrid_cols, sizes, st.font_size);
 }
 
+static std::string with_absolute_urls(const std::string& text, const std::function<std::string(std::string_view)>& absolute) {
+    std::string out;
+    size_t from = 0;
+    for (size_t at; (at = text.find("url(\"", from)) != std::string::npos;) {
+        std::string url;
+        size_t i = at + 5;
+        for (; i < text.size() && text[i] != '"'; ++i) url += text[i] == '\\' && i + 1 < text.size() ? text[++i] : text[i];
+        out += text.substr(from, at + 4 - from) + quoted(absolute(url));
+        from = std::min(i + 1, text.size());
+    }
+    return out + text.substr(from);
+}
+
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
     const float font = st.font_size;
     if (const bool fill = prop == "fill"; fill || is_svg_property(prop)) {
         const std::string* value = st.svg.find(prop);
         if (value || !fill) {
             out = value ? *value : std::string(svg_initial_value(prop));
+            if (prop == "cursor") out = with_absolute_urls(out, absolute);
             if (const size_t at = out.size() >= 12 ? out.size() - 12 : 0; std::string_view(out).substr(at) == "currentcolor") out.replace(at, 12, css_color_text(st.color));
             return true;
         }

@@ -103,6 +103,7 @@ public:
     bool create(const std::string& title, int width, int height, bool want_gl);
     void destroy();
     void set_title(const std::string& title);
+    void set_cursor(std::string_view name); // a keyword of the CSS property
     void set_fullscreen(bool fullscreen);
     bool is_fullscreen() const;
 

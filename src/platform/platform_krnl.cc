@@ -81,6 +81,7 @@ void PlatformWindow::destroy() {
 }
 
 void PlatformWindow::set_title(const std::string&) {}
+void PlatformWindow::set_cursor(std::string_view) {}
 void PlatformWindow::set_fullscreen(bool fullscreen) { _impl->fullscreen = fullscreen; }
 bool PlatformWindow::is_fullscreen() const { return _impl->fullscreen; }
 

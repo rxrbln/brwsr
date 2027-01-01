@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <iterator>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <unistd.h>
@@ -52,6 +54,7 @@ struct PlatformWindow::Impl {
     SDL_Renderer* ren = nullptr;
     SDL_Texture*  tex = nullptr;
     int           tex_w = 0, tex_h = 0;
+    std::map<SDL_SystemCursor, SDL_Cursor*> cursors;
 #endif
 };
 
@@ -131,6 +134,8 @@ void PlatformWindow::destroy() {
     }
     g_wake_event_type.store(0, std::memory_order_release);
     g_wake_pending.store(false, std::memory_order_release);
+    for (const auto& [shape, cursor] : _impl->cursors) SDL_FreeCursor(cursor);
+    _impl->cursors.clear();
     if (_impl->tex) { SDL_DestroyTexture(_impl->tex); _impl->tex = nullptr; }
     if (_impl->ren) { SDL_DestroyRenderer(_impl->ren); _impl->ren = nullptr; }
     if (_impl->gl_ctx) { SDL_GL_DeleteContext(_impl->gl_ctx); _impl->gl_ctx = nullptr; }
@@ -146,6 +151,29 @@ void PlatformWindow::set_title(const std::string& title) {
     if (_impl->win) SDL_SetWindowTitle(_impl->win, title.c_str());
 #else
     (void)title;
+#endif
+}
+
+void PlatformWindow::set_cursor(std::string_view name) {
+#ifdef BRWSR_HAS_SDL2
+    if (!_impl->win) return;
+    SDL_ShowCursor(name == "none" ? SDL_DISABLE : SDL_ENABLE);
+    if (name == "none") return;
+    static constexpr std::pair<std::string_view, SDL_SystemCursor> kShapes[] = {
+        {"pointer", SDL_SYSTEM_CURSOR_HAND}, {"grab", SDL_SYSTEM_CURSOR_HAND}, {"grabbing", SDL_SYSTEM_CURSOR_HAND}, {"text", SDL_SYSTEM_CURSOR_IBEAM},
+        {"vertical-text", SDL_SYSTEM_CURSOR_IBEAM}, {"wait", SDL_SYSTEM_CURSOR_WAIT}, {"progress", SDL_SYSTEM_CURSOR_WAITARROW}, {"crosshair", SDL_SYSTEM_CURSOR_CROSSHAIR},
+        {"cell", SDL_SYSTEM_CURSOR_CROSSHAIR}, {"move", SDL_SYSTEM_CURSOR_SIZEALL}, {"all-scroll", SDL_SYSTEM_CURSOR_SIZEALL}, {"not-allowed", SDL_SYSTEM_CURSOR_NO},
+        {"no-drop", SDL_SYSTEM_CURSOR_NO}, {"n-resize", SDL_SYSTEM_CURSOR_SIZENS}, {"s-resize", SDL_SYSTEM_CURSOR_SIZENS}, {"ns-resize", SDL_SYSTEM_CURSOR_SIZENS},
+        {"row-resize", SDL_SYSTEM_CURSOR_SIZENS}, {"e-resize", SDL_SYSTEM_CURSOR_SIZEWE}, {"w-resize", SDL_SYSTEM_CURSOR_SIZEWE}, {"ew-resize", SDL_SYSTEM_CURSOR_SIZEWE},
+        {"col-resize", SDL_SYSTEM_CURSOR_SIZEWE}, {"ne-resize", SDL_SYSTEM_CURSOR_SIZENESW}, {"sw-resize", SDL_SYSTEM_CURSOR_SIZENESW}, {"nesw-resize", SDL_SYSTEM_CURSOR_SIZENESW},
+        {"nw-resize", SDL_SYSTEM_CURSOR_SIZENWSE}, {"se-resize", SDL_SYSTEM_CURSOR_SIZENWSE}, {"nwse-resize", SDL_SYSTEM_CURSOR_SIZENWSE}};
+    const auto it = std::find_if(std::begin(kShapes), std::end(kShapes), [&](const auto& s) { return s.first == name; });
+    const SDL_SystemCursor shape = it != std::end(kShapes) ? it->second : SDL_SYSTEM_CURSOR_ARROW;
+    SDL_Cursor*& cursor = _impl->cursors[shape];
+    if (!cursor) cursor = SDL_CreateSystemCursor(shape);
+    if (cursor) SDL_SetCursor(cursor);
+#else
+    (void)name;
 #endif
 }
 

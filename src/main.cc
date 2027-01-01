@@ -298,6 +298,7 @@ int main(int argc, char** argv) {
 
     std::vector<brwsr::InputEvent> events;
     std::string last_title = host.window_title();
+    std::string last_cursor;
     auto last_frame_time = std::chrono::steady_clock::now();
     int pending_wait_ms = 0;
     bool running = true;
@@ -335,6 +336,10 @@ int main(int argc, char** argv) {
             if (cur_title != last_title) {
                 win.set_title(cur_title);
                 last_title = std::move(cur_title);
+            }
+            if (std::string cursor = host.cursor(); cursor != last_cursor) {
+                win.set_cursor(cursor);
+                last_cursor = std::move(cursor);
             }
             if (use_gl) {
                 host.render_gl(gl);

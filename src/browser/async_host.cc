@@ -189,6 +189,7 @@ WindowState AsyncBrowserHost::window_state(const Browser& browser, const WindowS
     st.zoom_max = browser.zoom_max();
     st.user_scalable = browser.user_scalable();
     st.title = browser.window_title();
+    st.cursor = browser.cursor();
     st.url = browser.current_url().valid ? browser.current_url().str() : std::string();
     st.can_back = browser.can_go_back();
     st.can_forward = browser.can_go_forward();

@@ -331,6 +331,14 @@ void test_webkit_box() {
     CHECK(p.is("c.getBoundingClientRect().height", "40") && p.is("m.getBoundingClientRect().height", "40"));
 }
 
+void test_cursors() {
+    Page p("<map name=m><area id=area href=x shape=rect coords=0,0,1,1></map><a id=noh>x</a><a id=h href=x>x<b id=inh>y</b></a><label id=label>l</label><select id=select><option id=opt>1</select><textarea id=ta></textarea>"
+           "<button id=b disabled></button><input id=i1><input id=i2 type=submit><input id=i3 type=image><input id=i4 type=checkbox><input id=i5 type=date><input id=i6 disabled><input id=i7 readonly><div id=c style='cursor: url(a.cur) 2 3, grab'><i id=k>x</i></div><p id=z style='cursor: zoom-out'>");
+    CHECK(p.is("['area', 'noh', 'h', 'inh', 'label', 'select', 'opt', 'ta', 'b', 'i1', 'i2', 'i3', 'i4', 'i5', 'i6', 'i7', 'z'].map(i => getComputedStyle(document.getElementById(i)).cursor).join()",
+               "pointer,auto,pointer,pointer,default,default,default,text,default,text,default,pointer,default,default,default,text,zoom-out"));
+    CHECK(p.is("getComputedStyle(k).cursor", "url(\"https://style.test/a.cur\") 2 3, grab"));
+}
+
 } // namespace
 
 void run_computed_style_tests() {
@@ -338,4 +346,5 @@ void run_computed_style_tests() {
     test_plain_elements();
     test_boxless_pseudo_elements();
     test_webkit_box();
+    test_cursors();
 }

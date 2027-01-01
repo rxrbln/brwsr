@@ -38,6 +38,7 @@ struct WindowState {
     float zoom_max = 5.0f;
     bool  user_scalable = true;
     std::string title;
+    std::string cursor = "default";
     std::string url;
     bool  can_back = false;
     bool  can_forward = false;
@@ -98,6 +99,7 @@ public:
     void render_software();
     const SoftwareRenderer& software_renderer() const { return _sw; }
     std::string window_title() const;
+    std::string cursor() const { return _active_snap ? _active_snap->cursor : "default"; }
     float scroll_y() const { return _scroll_y; }
     float zoom_scale() const { return _zoom; }
     uint64_t published_snapshots() const { return _n_published.load(std::memory_order_acquire); }

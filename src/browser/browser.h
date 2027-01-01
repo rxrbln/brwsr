@@ -362,6 +362,7 @@ public:
     BrowserMediaSession& media_session() { return _media_session; }
     void click_at(int mx, int my) { handle_click(mx, my); }
     std::string window_title() const;
+    std::string cursor() const; // keyword for the element under the mouse
 
 private:
     struct ActiveTouch {

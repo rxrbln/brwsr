@@ -6285,7 +6285,8 @@ constexpr std::string_view kUaCss = R"CSS(
         sup { vertical-align: super; }
         u, ins, :link { text-decoration: underline; }
         s, strike, del { text-decoration: line-through; }
-        :link { color: #0000ee; }
+        :link { color: #0000ee; cursor: pointer; }
+        area { cursor: pointer; }
         mark { background-color: yellow; color: black; }
         q::before { content: "\201C"; }
         q::after { content: "\201D"; }
@@ -6333,7 +6334,12 @@ constexpr std::string_view kUaCss = R"CSS(
         dialog:modal::backdrop { background-color: rgba(0, 0, 0, .1); }
         [popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: .25em; overflow: auto; background-color: white; color: black; }
 
-        input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: black; letter-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; }
+        input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: black; letter-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; cursor: text; appearance: auto; }
+        label, select, option, optgroup, button, input:is([type="button" i], [type="checkbox" i], [type="color" i], [type="date" i], [type="datetime-local" i], [type="file" i], [type="hidden" i], [type="month" i],
+            [type="radio" i], [type="range" i], [type="reset" i], [type="submit" i], [type="time" i], [type="week" i]) { cursor: default; }
+        input[type="image" i] { cursor: pointer; }
+        meter, progress { appearance: auto; }
+        input:is([type="file" i], [type="hidden" i], [type="image" i]) { appearance: none; }
         input { padding: 1px 2px; border: 2px inset #767676; background-color: white; white-space: nowrap; }
         input[type="search" i], input[type="checkbox" i], input[type="radio" i], input[type="range" i], input[type="color" i], select, button { box-sizing: border-box; }
         button, input:is([type="submit" i], [type="reset" i], [type="button" i]) { box-sizing: border-box; padding: 1px 6px; border: 2px outset black; background-color: #efefef; text-align: center; }
@@ -6347,7 +6353,7 @@ constexpr std::string_view kUaCss = R"CSS(
         select { border: 1px solid #767676; background-color: #efefef; white-space: pre; }
         select:is([multiple], [size]:not([size="1"])) { border-radius: 2px; background-color: white; vertical-align: text-bottom; }
         textarea { font-family: monospace; padding: 2px; border: 1px solid #767676; background-color: white; white-space: pre-wrap; overflow: auto; }
-        :is(input, textarea):disabled { color: #545454; background-color: rgba(239, 239, 239, .3); border-color: rgba(118, 118, 118, .3); }
+        :is(input, textarea):disabled { cursor: default; color: #545454; background-color: rgba(239, 239, 239, .3); border-color: rgba(118, 118, 118, .3); }
         :is(button, select, input:is([type="submit" i], [type="reset" i], [type="button" i])):disabled {
             color: rgba(16, 16, 16, .3); background-color: rgba(239, 239, 239, .3); border-color: rgba(118, 118, 118, .3); }
 )CSS";
