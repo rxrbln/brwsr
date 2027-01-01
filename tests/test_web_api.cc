@@ -363,11 +363,27 @@ void test_replaced_timers() {
     CHECK(p.expect("o.sort().join() + ' ' + calls", "abort,frame,idle,mutation,timer,window 1"));
 }
 
+// Web IDL 3.7.2: Image(), Audio() and Option() make elements of their interfaces, only with `new`. The results are Chromium's
+void test_element_factories() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("[[Image, HTMLImageElement], [Audio, HTMLAudioElement], [Option, HTMLOptionElement]].map(([F, C]) => { let e = ''; try { F(); } catch (x) { e = x.name; }"
+                   " const d = Object.getOwnPropertyDescriptor(window, F.name); return [F.prototype === C.prototype, F === C, F.length, new F() instanceof F, d.enumerable, d.writable, e].join(); }).join('|')",
+                   "true,false,0,true,false,true,TypeError|true,false,0,true,false,true,TypeError|true,false,0,true,false,true,TypeError"));
+    CHECK(p.expect("[new Image(10.7, '20'), new Image(undefined, 5), new Image(-1), new Audio('x'), new Audio(), new Option('a', 'b', true, false), new Option()].map(e => e.outerHTML).join('')",
+                   "<img width=\"10\" height=\"20\"><img width=\"0\" height=\"5\"><img width=\"0\"><audio preload=\"auto\" src=\"x\"></audio><audio preload=\"auto\"></audio><option value=\"b\" selected=\"\">a</option><option></option>"));
+    CHECK(p.expect("class X extends Image { foo() { return this.width; } } [new Option('a', undefined, false, true).selected, new Option('a', 'b', true).selected, new X(3).foo()].join()", "true,false,3"));
+}
+
 // The prototype of an interface names it; those of ECMAScript stay as that standard says
 void test_interface_tags() {
     Page p("<html><body></body></html>");
     CHECK(p.expect("['Event', 'Element', 'HTMLDivElement', 'Headers', 'DOMException'].filter(n => { const d = Object.getOwnPropertyDescriptor(window[n].prototype, Symbol.toStringTag);"
                    "  return !d || d.value !== n || d.writable || d.enumerable || !d.configurable; }).join()", ""));
+    // Those that are made on demand, too; a second name of a class is no interface
+    CHECK(p.expect("['CanvasRenderingContext2D', 'Path2D', 'ImageData', 'IDBRequest', 'IDBDatabase', 'ReadableStream', 'CompressionStream', 'AudioContext', 'WebGLRenderingContext', 'Cache', 'RTCPeerConnection', 'MediaSource', 'TextDecoder', 'URL', 'DOMMatrix', 'DOMRect']"
+                   ".filter(n => window[n].prototype[Symbol.toStringTag] !== n || window[n].name !== n).join()", ""));
+    CHECK(p.expect("class U extends URL { get own() { return this.host; } } const why = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };"
+                   " [String(document.createElement('canvas').getContext('2d')), new U('https://a.b/').own, why(() => URL('https://a.b/'))].join()", "[object CanvasRenderingContext2D],a.b,TypeError"));
     CHECK(p.expect("['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',"
                    "  'Object', 'Array', 'Date', 'Error', 'TypeError', 'RegExp'].filter(n => Object.hasOwn(window[n].prototype, Symbol.toStringTag)).join()", ""));
     CHECK(p.expect("(() => { const get = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;"
@@ -1567,6 +1583,7 @@ void run_web_api_tests() {
     test_replaced_timers();
     test_navigator();
     test_interface_tags();
+    test_element_factories();
     test_select();
     test_options_inside_elements();
     test_selected_content();

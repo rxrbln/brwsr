@@ -9175,9 +9175,10 @@ R"JS(
       return obj;
     }
     function _BrwsrURL(url, base) {
-      if (!(this instanceof _BrwsrURL)) return new _BrwsrURL(url, base);
+      if (!new.target) throw new TypeError("Failed to construct 'URL': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
       try {
-        return arguments.length >= 2 && base !== undefined ? new _OrigURL(url, base) : new _OrigURL(url);
+        const made = arguments.length >= 2 && base !== undefined ? new _OrigURL(url, base) : new _OrigURL(url);
+        return new.target === _BrwsrURL ? made : Object.setPrototypeOf(made, new.target.prototype);
       } catch (e) {
         const s = String(url);
         const fb = _makeNonSpecialEmptyAuthUrl(s);
@@ -12365,25 +12366,34 @@ R"JS(
   }
   G.XMLSerializer = XMLSerializer;
   const _ownDocument = () => (_H.__brwsr_frame_global() || G).document;
-  G.Image = function(w, h) {
-    const img = _ownDocument().createElement('img');
-    if (w !== undefined) img.setAttribute('width', String(w));
-    if (h !== undefined) img.setAttribute('height', String(h));
-    return img;
+  // Web IDL 3.7.2: legacy factory functions. `make` gets the element and the arguments
+  const _elementFactory = (name, tag, C, make) => {
+    const factory = { [name]: function() {
+      if (!new.target) throw new TypeError("Failed to construct '" + name + "': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
+      const el = _ownDocument().createElement(tag);
+      make(el, arguments);
+      return new.target === factory ? el : Object.setPrototypeOf(el, new.target.prototype);
+    } }[name];
+    Object.defineProperty(factory, 'name', { value: name, configurable: true });
+    Object.defineProperty(factory, 'prototype', { value: C.prototype, writable: false });
+    Object.defineProperty(G, name, { value: factory, writable: true, enumerable: false, configurable: true });
   };
-  G.Audio = function(src) {
-    const a = _ownDocument().createElement('audio');
-    if (src !== undefined) a.setAttribute('src', String(src));
-    return a;
-  };
-  G.Option = function(text, value, defaultSelected, selected) {
-    const o = _ownDocument().createElement('option');
-    if (text !== undefined) o.textContent = String(text);
-    if (value !== undefined) o.setAttribute('value', String(value));
-    if (defaultSelected) o.setAttribute('selected', '');
-    if (arguments.length > 3 || defaultSelected) o.selected = !!selected;
-    return o;
-  };
+  const _unsigned = (v) => { v = Math.trunc(v) >>> 0; return String(v > 0x7fffffff ? 0 : v); };
+  _elementFactory('Image', 'img', HTMLImageElement, (el, a) => {
+    if (a.length > 0) _setAttribute(el, 'width', _unsigned(a[0]));
+    if (a.length > 1) _setAttribute(el, 'height', _unsigned(a[1]));
+  });
+  _elementFactory('Audio', 'audio', HTMLAudioElement, (el, a) => {
+    _setAttribute(el, 'preload', 'auto');
+    if (a[0] !== undefined) _setAttribute(el, 'src', String(a[0]));
+  });
+  _elementFactory('Option', 'option', HTMLOptionElement, (el, a) => {
+    const text = a[0] === undefined ? '' : String(a[0]);
+    if (text) el.textContent = text;
+    if (a[1] !== undefined) _setAttribute(el, 'value', String(a[1]));
+    if (a[2]) _setAttribute(el, 'selected', '');
+    if (a.length > 3 || a[2]) el.selected = !!a[3];
+  });
   G.CSS = {
     registerProperty(definition) {
       const fail = why => { throw new TypeError("Failed to execute 'registerProperty' on 'CSS': " + why); };
@@ -13376,6 +13386,15 @@ R"JS(
     ShadowRoot.prototype.elementsFromPoint = Document.prototype.elementsFromPoint;
   }
 
+  // Web IDL 3.7.3: the prototype object tells the name of its interface. A second name of a class is no interface
+  const _nameInterface = (name, C) => {
+    const p = typeof C === 'function' ? C.prototype : null;
+    if (!p || typeof p !== 'object' || (C.name !== name && typeof G[C.name] === 'function')) return;
+    if (C.name !== name) Object.defineProperty(C, 'name', { value: name, configurable: true });
+    const d = Object.getOwnPropertyDescriptor(p, Symbol.toStringTag);
+    if (!d || d.value === undefined || d.value === name) Object.defineProperty(p, Symbol.toStringTag, { value: name, writable: false, enumerable: false, configurable: true });
+    _H.__brwsr_interface(p);
+  };
   // --- Lazy-loaded heavy Web API subsystem getters on Window.prototype ---
   if (typeof Window === 'function' && Window.prototype) {
     const wp = Window.prototype;
@@ -13389,7 +13408,7 @@ R"JS(
           if (hasOwn.call(G, k)) Object.defineProperty(G, k, { value: undefined, writable: true, enumerable: true, configurable: true });
         }
         if (typeof _H.__brwsr_load_lazy === 'function') _H.__brwsr_load_lazy(chunkId);
-        for (const k of names) if (typeof G[k] === 'function') _H.__brwsr_interface(G[k].prototype);
+        for (const k of names) _nameInterface(k, G[k]);
         _trimWorkerScope(known);
       };
       for (let i = 0; i < names.length; i++) {
@@ -13453,7 +13472,7 @@ R"JS(
       configurable: !!_H.__brwsr_worker_port
     });
   }
-  // WebIDL 3.7.6: the interface prototype object names its interface. Lazy globals stay unread
+  // Lazy globals stay unread
   for (const name of Object.getOwnPropertyNames(G)) {
     const d = Object.getOwnPropertyDescriptor(G, name);
     _windowMembers.set(name, d && typeof d.value === 'function' ? d.value : undefined);
@@ -13466,10 +13485,7 @@ R"JS(
     'WeakMap WeakRef WeakSet Buffer Image Audio Option').split(' '));
   for (const name of _windowMembers.keys()) {
     if (!/^[A-Z][a-z]|^[A-Z]{2,}[A-Za-z]/.test(name) || _notInterfaces.has(name)) continue;
-    const p = typeof _windowMembers.get(name) === 'function' ? _windowMembers.get(name).prototype : null;
-    const d = p && typeof p === 'object' ? Object.getOwnPropertyDescriptor(p, Symbol.toStringTag) : null;
-    if (d === undefined || (d && d.value === name)) Object.defineProperty(p, Symbol.toStringTag, { value: name, writable: false, enumerable: false, configurable: true });
-    if (p && typeof p === 'object') _H.__brwsr_interface(p);
+    _nameInterface(name, _windowMembers.get(name));
   }
   for (const [o, name] of [[G, 'Window'], [G.document, 'HTMLDocument'], [G.navigator, 'Navigator'], [G.location, 'Location'], [G.history, 'History'], [G.screen, 'Screen'], [G.performance, 'Performance'], [G.crypto, 'Crypto']])
     if (o && o[Symbol.toStringTag] !== name) Object.defineProperty(o, Symbol.toStringTag, { value: name, configurable: true });
