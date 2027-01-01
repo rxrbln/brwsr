@@ -79,6 +79,110 @@ bool AnchorStyle::places() const {
     return !area.empty() || center_x || center_y || std::any_of(values.begin(), values.end(), [](const std::string& v) { return !v.empty(); });
 }
 
+bool AnchorStyle::operator==(const AnchorStyle& o) const {
+    const auto same = [](const auto& a, const auto& b) { return a == b || (a && b && *a == *b); }; // made anew by each restyle
+    return names == o.names && scope == o.scope && scope_all == o.scope_all && center_x == o.center_x && center_y == o.center_y && target == o.target && area == o.area &&
+           tries == o.tries && order == o.order && tried == o.tried && values == o.values && std::equal(rules.begin(), rules.end(), o.rules.begin(), o.rules.end(), same);
+}
+
+PositionTry::PositionTry(const ComputedStyle& s)
+    : left(s.left), right(s.right), top(s.top), bottom(s.bottom), width(s.width), height(s.height), min_width(s.min_width), max_width(s.max_width),
+      min_height(s.min_height), max_height(s.max_height), margin(s.margin), align_self(s.align_self), justify_self(s.justify_self) {
+    if (s.anchor) anchor = *s.anchor;
+    anchor.rules.clear();
+    anchor.tried = true;
+}
+
+void PositionTry::apply(ComputedStyle& s) const {
+    s.left = left, s.right = right, s.top = top, s.bottom = bottom;
+    s.width = width, s.height = height, s.min_width = min_width, s.max_width = max_width, s.min_height = min_height, s.max_height = max_height;
+    s.margin = margin;
+    s.align_self = align_self, s.justify_self = justify_self;
+    s.anchor = std::make_shared<const AnchorStyle>(anchor);
+}
+
+std::string_view try_name(std::string_view fallback) {
+    const size_t at = fallback.starts_with("--") ? 0 : fallback.find(" --") + 1; // 0 without one
+    if (at == 0 && !fallback.starts_with("--")) return {};
+    return fallback.substr(at, std::min(fallback.find(' ', at), fallback.size()) - at);
+}
+
+bool try_flips(std::string_view text, std::string_view word) {
+    for (size_t at = text.find(word); at != std::string_view::npos; at = text.find(word, at + 1))
+        if ((at == 0 || text[at - 1] == ' ') && (at + word.size() == text.size() || text[at + word.size()] == ' ')) return true;
+    return false;
+}
+
+namespace {
+
+// `text` with another word for the place of each start and end
+std::string flipped_words(std::string_view text, std::initializer_list<std::pair<std::string_view, std::string_view>> names) {
+    for (const auto& [a, b] : names) {
+        if (text.ends_with(a)) return std::string(text.substr(0, text.size() - a.size())).append(b);
+        if (text.ends_with(b)) return std::string(text.substr(0, text.size() - b.size())).append(a);
+    }
+    return std::string(text);
+}
+
+std::string flipped_area(std::string_view area, bool across, bool down) {
+    const auto words = words_of(area);
+    AreaWord w[2];
+    for (size_t i = 0; i < words.size() && i < 2; ++i) area_word(words[i], w[i]);
+    std::string out[2];
+    for (size_t i = 0; i < words.size() && i < 2; ++i) {
+        // start and end alone are of the block axis first
+        const bool x = w[i].axis == Axis::X || w[i].axis == Axis::Inline || (w[i].axis == Axis::Start && i == 1);
+        const bool y = w[i].axis == Axis::Y || w[i].axis == Axis::Block || (w[i].axis == Axis::Start && i == 0);
+        out[i] = (x && across) || (y && down) ? flipped_words(words[i], {{"left", "right"}, {"top", "bottom"}, {"start", "end"}}) : std::string(words[i]);
+    }
+    if (words.size() == 1 && w[0].axis == Axis::Start && across != down) { // one word for both axes
+        const std::string other = flipped_words(words[0], {{"start", "end"}});
+        return across ? std::string(words[0]) + " " + other : other + " " + std::string(words[0]);
+    }
+    return words.size() > 1 ? position_area_text(out[0] + " " + out[1]) : out[0];
+}
+
+// The calls in an inset, for the opposite inset
+std::string flipped_calls(std::string_view value) {
+    return replace_anchor_calls(value, [](const AnchorCall& call) {
+        std::string side = flipped_words(ascii_lower(call.side), {{"left", "right"}, {"top", "bottom"}, {"start", "end"}});
+        if (float v = 0.0f; !call.size && side.size() > 1 && side.back() == '%' && parse_float(side.substr(0, side.size() - 1), v)) side = std::to_string(100.0f - v) + "%";
+        if (call.size) side = call.side;
+        std::string out = call.size ? "anchor-size(" : "anchor(";
+        out.append(call.name).append(call.name.empty() || side.empty() ? "" : " ").append(side);
+        if (!call.fallback.empty()) out.append(", ").append(has_anchor_call(call.fallback) ? flipped_calls(call.fallback) : std::string(call.fallback));
+        return out + ")";
+    });
+}
+
+AlignItems flipped_self(AlignItems v) {
+    using A = AlignItems;
+    constexpr std::pair<A, A> kPairs[] = {{A::Start, A::End}, {A::FlexStart, A::FlexEnd}, {A::SelfStart, A::SelfEnd}, {A::Left, A::Right}};
+    for (const auto& [a, b] : kPairs) {
+        const A to = plain_align(v) == a ? b : plain_align(v) == b ? a : A::Auto;
+        if (to != A::Auto) return is_safe_align(v) ? safe_align(to) : to;
+    }
+    return v;
+}
+
+} // namespace
+
+void flip_position(ComputedStyle& s, bool across, bool down) {
+    if (across) std::swap(s.left, s.right), std::swap(s.margin.left, s.margin.right), s.justify_self = flipped_self(s.justify_self);
+    if (down) std::swap(s.top, s.bottom), std::swap(s.margin.top, s.margin.bottom), s.align_self = flipped_self(s.align_self);
+    if (!s.anchor || !(across || down)) return;
+    AnchorStyle a = *s.anchor;
+    a.area = flipped_area(a.area, across, down);
+    const auto swap = [&](AnchorSlot x, AnchorSlot y) {
+        std::string &from = a.values[static_cast<size_t>(x)], &to = a.values[static_cast<size_t>(y)];
+        from = flipped_calls(from), to = flipped_calls(to);
+        from.swap(to);
+    };
+    if (across) swap(AnchorSlot::Left, AnchorSlot::Right);
+    if (down) swap(AnchorSlot::Top, AnchorSlot::Bottom);
+    s.anchor = std::make_shared<const AnchorStyle>(std::move(a));
+}
+
 bool has_anchor_call(std::string_view value) {
     size_t name = 0;
     return call_at(value, 0, name) != std::string_view::npos;

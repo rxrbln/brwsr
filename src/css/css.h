@@ -87,7 +87,9 @@ enum class PropId : uint16_t {
     AnchorScope,
     PositionAnchor,
     PositionArea,
+    PositionTry,
     PositionTryFallbacks,
+    PositionTryOrder,
     Hyphens,
     HyphenateCharacter,
     ScrollSnapType,
@@ -639,6 +641,11 @@ struct KeyframesRule {
     std::vector<KeyframeStop> stops;
 };
 
+struct PositionTryRule {
+    std::string name;
+    std::vector<Declaration> declarations; // only those that count in it
+};
+
 // Before the name of an installed font among the URLs of a rule, src: local()
 inline constexpr char kLocalFont = '=';
 inline bool is_local_font(const std::string& url) { return !url.empty() && url[0] == kLocalFont; }
@@ -688,6 +695,7 @@ struct Stylesheet {
     RuleList rules;
     std::vector<KeyframesRule> keyframes;
     std::vector<FontFaceRule> font_faces;
+    std::vector<PositionTryRule> position_tries;
     std::vector<PropertyRule> properties;
     std::vector<std::string> layer_order; // ordered cascade layers (earliest = lowest normal priority)
     std::vector<SheetImport> imports;

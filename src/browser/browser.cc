@@ -2127,6 +2127,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 box = nullptr;
             }
         }
+        if (box && box->style->anchor && box->style->anchor->tried) st_ptr = &*box->style; // placed by @position-try
         const ComputedStyle& st = *st_ptr;
         const bool rendered = box || (boxed && shown->count(n) && st.display != Display::None && st.display != Display::Contents);
 

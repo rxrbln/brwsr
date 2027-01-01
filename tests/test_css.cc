@@ -4446,6 +4446,169 @@ const all=[];document.querySelectorAll('.t').forEach((h,i)=>S.forEach(c=>{const 
 51 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) | 0px 16px rgb(0, 0, 0) rgb(0, 0, 0))_");
 }
 
+// CSS Anchor Positioning 1 5; the answers are those of Chromium
+void test_position_try() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}section{position:relative;width:300px;height:100px;margin-bottom:10px;border:1px solid}.a{anchor-name:--a;position:absolute;width:40px;height:20px}.p{position:absolute;position-anchor:--a;width:60px;height:30px}
+@position-try --right{position-area:right}@position-try --wide{position-area:bottom;width:120px;height:20px;margin-top:3px}@position-try --ins{inset:auto;left:anchor(right);top:anchor(top)}@position-try --bad{color:red;width:5px !important;position-area:left}@position-try --var{--w:33px;width:var(--w,44px);position-area:top}@position-try --r{position-area:top}@position-try --r{position-area:bottom}@position-try --auto{position-area:bottom;width:auto;justify-self:start}
+@position-try --log{inset-block-start:anchor(end);inset-inline-start:anchor(start);bottom:auto;right:auto;inline-size:50%}
+@media (min-width:1px){@position-try --m{position-area:right;align-self:end}}@layer x{@position-try --lay{position-area:right}}@position-try --b2{position-anchor:--b;position-area:bottom}@position-try --max{position-area:bottom;max-width:25px;min-height:28px;height:auto}
+#s{--w:22px}</style>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--right"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--wide"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="bottom:anchor(top);left:anchor(left);position-try-fallbacks:--ins"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--bad"></div></section>
+<section id=s><div class=a style="left:130px;bottom:0"></div><div class=p style="position-area:bottom;position-try-fallbacks:--var"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--r"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--auto">ab cd</div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="bottom:anchor(top);left:anchor(left);position-try-fallbacks:--log"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--m"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--lay"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=a style="anchor-name:--b;left:10px;top:30px"></div><div class=p style="position-area:top;position-try-fallbacks:--b2"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--max">ab cd ef</div></section>
+<section><div class=a style="left:0;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--none, --right flip-inline, --right"></div></section>
+<section><div class=a style="left:260px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--right, --right flip-inline"></div></section>
+<section><div class=a style="left:0;bottom:0"></div><div class=p style="position-area:left;position-try-fallbacks:--wide flip-block, --right"></div></section>
+<section><div class=a style="left:100px;top:30px"></div><div class=p style="position-area:top;height:10px;position-try:most-height --r, --right"></div></section>
+<section><div class=a style="left:100px;top:30px"></div><div class=p style="position-area:top;height:10px;position-try-order:most-width;position-try-fallbacks:--r, --right, left"></div></section>
+<section><div class=a style="left:100px;top:30px"></div><div class=p style="position-area:left;height:10px;position-try-order:most-inline-size;position-try-fallbacks:flip-inline"></div></section>
+<section><div class=a style="left:100px;top:60px"></div><div class=p style="top:anchor(bottom);left:anchor(left);height:10px;position-try-order:most-block-size;position-try-fallbacks:flip-block"></div></section>
+<section><div class=a style="left:100px;top:60px"></div><div class=p style="position-area:bottom;height:80px;position-try-fallbacks:--right,--r">none fits</div></section>
+<section><div class=p style="left:280px;top:0;position-try-fallbacks:--abs"></div><style>@position-try --abs{left:10px;top:5px}</style></section>
+<section><div class=p style="left:100px;top:0;position-try-fallbacks:--abs"></div></section>)_",
+        R"_([...document.querySelectorAll('.p')].map((e,n)=>{const r=e.getBoundingClientRect(),p=e.closest('section').getBoundingClientRect(),s=getComputedStyle(e);return [n,r.x-p.x,r.y-p.y,r.width,r.height,s.width,s.marginTop,s.color,s.positionTryOrder,s.positionTryFallbacks].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 171 1 60 30 60px 0px rgb(0, 0, 0) normal --right
+1 91 24 120 20 120px 3px rgb(0, 0, 0) normal --wide
+2 171 1 60 30 60px 0px rgb(0, 0, 0) normal --ins
+3 71 1 60 30 60px 0px rgb(0, 0, 0) normal --bad
+4 140 51 22 30 22px 0px rgb(0, 0, 0) normal --var
+5 121 21 60 30 60px 0px rgb(0, 0, 0) normal --r
+6 1 21 39.1 30 39.1406px 0px rgb(0, 0, 0) normal --auto
+7 131 21 150 30 150px 0px rgb(0, 0, 0) normal --log
+8 171 71 60 30 60px 0px rgb(0, 0, 0) normal --m
+9 171 1 60 30 60px 0px rgb(0, 0, 0) normal --lay
+10 1 51 60 30 60px 0px rgb(0, 0, 0) normal --b2
+11 138.5 21 25 60 25px 0px rgb(0, 0, 0) normal --max
+12 41 1 60 30 60px 0px rgb(0, 0, 0) normal --none, --right flip-inline, --right
+13 201 1 60 30 60px 0px rgb(0, 0, 0) normal --right, --right flip-inline
+14 1 58 120 20 120px 0px rgb(0, 0, 0) normal --wide flip-block, --right
+15 141 36 60 10 60px 0px rgb(0, 0, 0) most-height --r, --right
+16 91 21 60 10 60px 0px rgb(0, 0, 0) most-width --r, --right, left
+17 141 36 60 10 60px 0px rgb(0, 0, 0) most-inline-size flip-inline
+18 101 51 60 10 60px 0px rgb(0, 0, 0) most-block-size flip-block
+19 141 21 60 80 60px 0px rgb(0, 0, 0) normal --right, --r
+20 11 6 60 30 60px 0px rgb(0, 0, 0) normal --abs
+21 101 1 60 30 60px 0px rgb(0, 0, 0) normal --abs)_");
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}section{position:relative;width:300px;height:100px;margin-bottom:10px;border:1px solid}.a{anchor-name:--a;position:absolute;width:40px;height:20px}.p{position:absolute;position-anchor:--a;width:60px;height:30px}
+@position-try --right{position-area:right}@position-try --wide{position-area:bottom;width:120px;height:20px;margin-top:3px}@position-try --r{position-area:bottom}@position-try --pct{position-area:right;width:50%;height:80%}@position-try --top{top:0;left:10px}@position-try --flip-block{position-area:left}@position-try --mar{margin:4px;position-area:right}@position-try nodash{position-area:right}@position-try --Case{position-area:right}@position-try --em{position-area:right;width:2em;margin-left:1ch}@position-try --inh{position-area:right;width:inherit;height:initial}@position-try --two, --three{position-area:right}</style>
+<section><div class=a style="left:100px;top:60px"></div><div class=p style="position-area:bottom;height:120px;position-try:most-height --right,--r">none</div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:flip-inline --right"></div></section>
+<section><div class=a style="left:30px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--pct"><div style="width:50%;height:50%;background:red" class=i></div></div></section>
+<section><div class=p style="left:280px;top:0;position-try-fallbacks:flip-inline,--top"></div></section>
+<section><div class=p style="left:280px;top:90px;position-try-fallbacks:--top flip-inline"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--flip-block"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--mar flip-inline"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:nodash,--case,--Case"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--em"></div></section>
+<section style="width:280px"><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--inh">text</div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--two,--three"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try:most-width --r,--right"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try:most-widthx --r"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try:--r normal"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try:normal none"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-order:most-height;position-try-fallbacks:none"></div></section>
+<section id=h><div class=a style="left:130px;top:0"></div></section>
+<section id=dyn><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:--late"></div></section>
+<section><div class=p style="right:280px;bottom:80px;position-try-fallbacks:flip-inline flip-block"></div></section>
+<section style="display:grid;grid-template-columns:100px 200px"><div class=p style="grid-column:2;left:180px;top:5px;position-try-fallbacks:--top"></div></section>
+<script>
+const e=document.createElement('div');e.className='host';h.append(e);e.attachShadow({mode:'open'}).innerHTML='<style>@position-try --right{position-area:left}.q{position:absolute;position-anchor:--a;width:60px;height:30px;position-area:top;position-try-fallbacks:--right}</style><div class=q></div><div class=q style="position-try-fallbacks:--wide"></div>';
+</script>)_",
+        R"_((()=>{const all=()=>[...document.querySelectorAll('.p,.i'),...document.querySelector('.host').shadowRoot.querySelectorAll('.q')].map((e,n)=>{const r=e.getBoundingClientRect(),p=(e.closest('section')||document.getElementById('h')).getBoundingClientRect(),s=getComputedStyle(e);return [n,r.x-p.x,r.y-p.y,r.width,r.height,s.width,s.marginTop,s.marginLeft,s.positionArea,s.positionTryOrder,s.positionTryFallbacks,s.left,s.top].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')});const a=all();const st=document.createElement('style');st.textContent='@position-try --late{position-area:right}';document.head.append(st);const b=all();const x=document.createElement('p'),o=[];for(const v of ['most-width --a','--a','most-height','--a most-width','none','flip-block flip-inline flip-start','--a --b','flip-block left']){x.style.cssText='position-try:'+v;o.push(v+' => '+(x.style.cssText||'invalid'))}return [...a,...b.filter((v,i)=>v!=a[i]).map(v=>'9'+v),...o.map((v,i)=>'200'+i+' '+v)].join('\n')})())_", R"_(0 91 81 60 120 60px 0px 0px bottom most-height --right, --r 0px 0px
+1 71 1 60 30 60px 0px 0px left normal --right flip-inline 0px 0px
+2 71 1 115 80 115px 0px 0px right normal --pct 0px 0px
+3 71 1 57.5 40 57.5px 0px 0px none normal none auto auto
+4 11 1 60 30 60px 0px 0px none normal flip-inline, --top 10px 0px
+5 231 1 60 30 60px 0px 0px none normal --top flip-inline 230px 0px
+6 71 1 60 30 60px 0px 0px left normal --flip-block 0px 0px
+7 67 5 60 30 60px 4px 4px left normal --mar flip-inline 0px 0px
+8 121 -29 60 30 60px 0px 0px top normal none 0px 0px
+9 179.9 1 32 30 32px 0px 8.89844px right normal --em 0px 0px
+10 121 -29 60 30 60px 0px 0px top normal --inh 0px 0px
+11 121 -29 60 30 60px 0px 0px top normal --two, --three 0px 0px
+12 121 21 60 30 60px 0px 0px bottom most-width --r, --right 0px 0px
+13 121 -29 60 30 60px 0px 0px top normal none 0px 0px
+14 121 -29 60 30 60px 0px 0px top normal none 0px 0px
+15 121 -29 60 30 60px 0px 0px top normal none 0px 0px
+16 121 -29 60 30 60px 0px 0px top most-height none 0px 0px
+17 121 -29 60 30 60px 0px 0px top normal --late 0px 0px
+18 -39 -9 60 30 60px 0px 0px none normal flip-inline flip-block -40px -10px
+19 111 1 60 30 60px 0px 0px none normal --top 10px 0px
+20 121 1 60 30 60px 0px 0px top normal --right 0px 0px
+21 121 1 60 30 60px 0px 0px top normal --wide 0px 0px
+917 171 1 60 30 60px 0px 0px right normal --late 0px 0px
+2000 most-width --a => position-try: most-width --a;
+2001 --a => position-try: --a;
+2002 most-height => invalid
+2003 --a most-width => invalid
+2004 none => position-try: none;
+2005 flip-block flip-inline flip-start => position-try: flip-block flip-inline flip-start;
+2006 --a --b => invalid
+2007 flip-block left => invalid)_");
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}section{position:relative;width:300px;height:100px;margin-bottom:10px;border:1px solid}.a{anchor-name:--a;position:absolute;width:40px;height:20px}.p{position:absolute;position-anchor:--a;width:60px;height:30px}
+@position-try --l{left:10px;top:5px;margin-left:2px}@position-try --s{position-area:top;align-self:start;margin-top:4px}</style>
+<section><div class=p style="position-anchor:--no;position-area:top"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:bottom"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:left"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:right"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:center"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:top left"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:bottom right"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:span-all"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:top span-left"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:bottom span-right"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:center right"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:span-top left"></div></section>
+<section><div class=p style="position-anchor:--no;position-area:top;width:auto;height:auto">ab</div></section>
+<section><div class=p style="position-anchor:--no;position-area:right;left:5px;top:7px;margin:3px"></div></section>
+<section><div class=p style="position-anchor:auto;position-area:top"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;margin-top:3px;position-try-fallbacks:flip-block"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;margin-bottom:3px;align-self:start;position-try-fallbacks:flip-block"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:left;margin:1px 2px 3px 4px;width:140px;position-try-fallbacks:flip-inline"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="left:280px;top:5px;margin-left:3px;position-try-fallbacks:flip-inline"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="left:280px;right:-40px;top:5px;position-try-fallbacks:flip-inline"></div></section>
+<section><div class=a style="left:140px;top:0"></div><div class=p style="left:anchor(right);top:5px;width:150px;position-try-fallbacks:flip-inline"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="left:280px;top:5px;position-try-fallbacks:--l flip-inline"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="left:280px;top:90px;position-try-fallbacks:--l flip-inline flip-block"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top left;width:140px;position-try-fallbacks:flip-inline flip-block"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;justify-self:start;align-self:start;position-try-fallbacks:--s flip-block"></div></section>
+<section><div class=a style="left:130px;top:0"></div><div class=p style="position-area:top;position-try-fallbacks:bottom"></div></section>)_",
+        R"_([...document.querySelectorAll('.p')].map((e,n)=>{const r=e.getBoundingClientRect(),p=e.closest('section').getBoundingClientRect(),s=getComputedStyle(e);return [n,r.x-p.x,r.y-p.y,r.width,r.height,s.marginTop,s.marginRight,s.marginBottom,s.marginLeft,s.positionArea,s.left,s.top,s.alignSelf,s.justifySelf].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 121 1 60 30 0px 0px 0px 0px top 0px 0px auto auto
+1 121 1 60 30 0px 0px 0px 0px bottom 0px 0px auto auto
+2 1 36 60 30 0px 0px 0px 0px left 0px 0px auto auto
+3 1 36 60 30 0px 0px 0px 0px right 0px 0px auto auto
+4 1 1 60 30 0px 0px 0px 0px center 0px 0px auto auto
+5 1 1 60 30 0px 0px 0px 0px left top 0px 0px auto auto
+6 1 1 60 30 0px 0px 0px 0px right bottom 0px 0px auto auto
+7 121 36 60 30 0px 0px 0px 0px span-all 0px 0px auto auto
+8 1 1 60 30 0px 0px 0px 0px span-left top 0px 0px auto auto
+9 1 1 60 30 0px 0px 0px 0px span-right bottom 0px 0px auto auto
+10 1 1 60 30 0px 0px 0px 0px right center 0px 0px auto auto
+11 1 1 60 30 0px 0px 0px 0px left span-top 0px 0px auto auto
+12 142.1 1 17.8 20 0px 0px 0px 0px top 0px 0px auto auto
+13 9 39.5 60 30 3px 3px 3px 3px right 5px 7px auto auto
+14 121 1 60 30 0px 0px 0px 0px top 0px 0px auto auto
+15 121 21 60 30 0px 0px 3px 0px bottom 0px 0px auto auto
+16 121 71 60 30 3px 0px 0px 0px bottom 0px 0px end auto
+17 -11 2 140 30 1px 2px 3px 4px left 0px 0px auto auto
+18 284 6 60 30 0px 0px 0px 3px none 280px 5px auto auto
+19 281 6 60 30 0px 0px 0px 0px none 280px 5px auto auto
+20 181 6 150 30 0px 0px 0px 0px none 180px 5px auto auto
+21 229 6 60 30 0px 2px 0px 0px none 228px 5px auto auto
+22 229 66 60 30 0px 2px 0px 0px none 228px 65px auto auto
+23 -9 -29 140 30 0px 0px 0px 0px left top 0px 0px auto auto
+24 1 67 60 30 0px 0px 4px 0px bottom 0px 0px end start
+25 121 21 60 30 0px 0px 0px 0px bottom 0px 0px auto auto)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -12474,6 +12637,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_position_try();
     test_host_context();
     test_floats_without_room();
     test_rects_of_slots();
