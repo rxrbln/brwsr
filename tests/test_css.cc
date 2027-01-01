@@ -3405,6 +3405,21 @@ void test_math_functions() {
     }
 }
 
+// Dialogs read where they are before anything else made a layout; the values are those of Chromium
+void test_computed_transform() {
+    Browser b(1280, 744, true);
+    std::string got;
+    CHECK(b.load_html("<body style='margin:0'><style>.d { position: fixed; top: 50%; left: 50%; width: 300px; height: 100px; transform: translate(-50%, -50%); transform-origin: 50% 25% }</style><div class=d id=a></div>"
+                      "<div class=d id=b style='display:none'></div><div style='display:none'><div class=d id=c></div></div><span class=d id=s style='position:static'>i</span><div id=z style='display:contents' class=d></div>"
+                      "<script>const o = [], g = (e) => { const s = getComputedStyle(e); o.push(s.transform + ' ' + s.transformOrigin); }; for (const k of 'abcsz') g(document.getElementById(k));"
+                      "b.style.display = 'block'; g(b); b.style.width = '50%'; g(b); b.style.display = 'none'; g(b);</script></body>", Url{}));
+    CHECK(b.js_engine().eval("o.join()", &got));
+    const std::string want = "matrix(1, 0, 0, 1, -150, -50) 150px 25px,none 50% 25%,none 50% 25%,matrix(1, 0, 0, 1, 0, 0) 0px 0px,none 50% 25%,"
+                             "matrix(1, 0, 0, 1, -150, -50) 150px 25px,matrix(1, 0, 0, 1, -320, -50) 320px 25px,none 50% 25%";
+    if (got != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), want.c_str());
+    CHECK(got == want);
+}
+
 // Values of the reference engine
 void test_scroll_positions() {
     const char* const page = R"_(<!DOCTYPE html><style>body{margin:0}#a{width:100px;height:50px;overflow:auto;padding:5px;border:3px solid;position:relative}
@@ -4825,6 +4840,7 @@ void run_css_tests() {
     test_frame_media_queries();
     test_width_by_ratio();
     test_line_breaks();
+    test_computed_transform();
     test_scroll_positions();
     test_scroll_events();
     test_scroll_styles();

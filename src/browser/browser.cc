@@ -1863,7 +1863,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         // The used width and height come from the layout box
         const bool tracks = prop == "grid-template-columns" || prop == "grid-template-rows";
         if (prop == "width" || prop == "height" || tracks || prop.starts_with("margin") || prop.starts_with("padding") ||
-            prop == "top" || prop == "right" || prop == "bottom" || prop == "left") flush_layout();
+            prop == "top" || prop == "right" || prop == "bottom" || prop == "left" || prop.ends_with("transform") || prop.ends_with("-origin")) flush_layout();
         if (_doc->needs_style_recompute() || _styles.empty()) {
             recompute_styles();
             _doc->dirty_paint = true;
@@ -1925,6 +1925,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
         }
         const ComputedStyle& st = *st_ptr;
+        const bool rendered = box || (shown->count(n) && st.display != Display::None && st.display != Display::Contents);
 
         // CSS Custom Properties (--*)
         if (prop.size() >= 2 && prop[0] == '-' && prop[1] == '-') {
@@ -2021,7 +2022,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "font-style") { out = st.font_italic ? "italic" : "normal"; return true; }
         const Rect whole = box ? box->border_box : Rect{};
         auto absolute = [&](std::string_view url) { return ascii_ieq(url.substr(0, 5), "data:") ? std::string(url) : Url::resolve(this->base_url(), url).str(); };
-        if (painted_property_text(st, prop, whole.w, whole.h, absolute, out)) return true;
+        if (painted_property_text(st, prop, rendered ? &whole : nullptr, absolute, out)) return true;
         if (tracks && box && box->grid_tracks) {
             const std::vector<float>& sizes = prop == "grid-template-columns" ? box->grid_tracks->first : box->grid_tracks->second;
             for (const float size : sizes) out += (out.empty() ? "" : " ") + fmt_px(size);
@@ -2335,11 +2336,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (prop == "content") { out = st.has_content ? ("\"" + st.content + "\"") : "none"; return true; }
         if (prop == "transform") {
-            if (st.transforms.empty()) {
+            if (st.transforms.empty() || !rendered) {
                 out = "none";
                 return true;
             }
-            const Mat4 m = st.ops_matrix(st.transforms, box ? box->border_box.w : vw, box ? box->border_box.h : vh);
+            const Mat4 m = st.ops_matrix(st.transforms, box ? box->border_box.w : 0.0f, box ? box->border_box.h : 0.0f);
             const bool flat = m.is_2d();
             out = flat ? "matrix(" : "matrix3d(";
             for (int c = 0; c < 4; ++c) for (int row = 0; row < 4; ++row)

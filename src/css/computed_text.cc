@@ -4,6 +4,8 @@
 
 #include "css/style.h"
 
+#include "gfx/display_list.h"
+
 #include <cstdio>
 
 namespace brwsr {
@@ -229,7 +231,7 @@ std::string css_color_text(Color c) {
     return out + ", " + buf + ")";
 }
 
-bool painted_property_text(const ComputedStyle& st, std::string_view prop, float box_w, float box_h, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
+bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
     const float font = st.font_size;
     for (std::string_view prefix : {"-webkit-", "-moz-"}) if (prop.substr(0, prefix.size()) == prefix) prop.remove_prefix(prefix.size());
     if (prop.substr(0, 11) == "background-") return fill_text(st.bg, false, prop.substr(11), font, absolute, out);
@@ -249,8 +251,9 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, float
     } else if (prop == "object-position") out = length(st.object_x, font) + " " + length(st.object_y, font);
     else if (prop == "transform-origin" || prop == "perspective-origin") {
         const bool own = prop == "transform-origin";
-        out = px((own ? st.transform_origin_x : st.perspective_origin_x).resolve(box_w, font, 16.0f, box_w, box_h)) + " " +
-              px((own ? st.transform_origin_y : st.perspective_origin_y).resolve(box_h, font, 16.0f, box_w, box_h));
+        const Length &x = own ? st.transform_origin_x : st.perspective_origin_x, &y = own ? st.transform_origin_y : st.perspective_origin_y;
+        if (box) out = px(x.resolve(box->w, font, 16.0f, box->w, box->h)) + " " + px(y.resolve(box->h, font, 16.0f, box->w, box->h));
+        else out = length(x, font) + " " + length(y, font);
         if (own && st.transform_origin_z != 0.0f) out += " " + px(st.transform_origin_z);
     }
     else if (prop == "letter-spacing") out = st.letter_spacing == 0.0f ? "normal" : px(st.letter_spacing);

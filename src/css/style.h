@@ -723,7 +723,7 @@ bool parse_css_length(std::string_view s, Length& out);
 
 // Values as getComputedStyle() gives them; `absolute` completes a URL. False for a property that is not painted.
 std::string css_color_text(Color c);
-bool painted_property_text(const ComputedStyle& st, std::string_view prop, float box_w, float box_h,
+bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box,
                            const std::function<std::string(std::string_view)>& absolute, std::string& out);
 void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env);
 bool replace_vars(std::string_view val, const CustomPropMap* props, std::string& out);
