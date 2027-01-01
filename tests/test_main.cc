@@ -7415,12 +7415,12 @@ void test_timeout_and_network_loader_regressions() {
                             resp = make_resp(200, "OK", "text/html",
                                              "<!doctype html><html><body><div id='out'>init</div><script type='module' src='./entry.js'></script></body></html>");
                         } else if (path == "/vary_accept") {
-                            bool is_json = req.find("application/json") != std::string::npos;
+                            const bool is_json = req.find("text/html") == std::string::npos; // XHR: only */*
                             resp = make_resp(200, "OK", is_json ? "application/json" : "text/plain",
                                              is_json ? "{\"ok\":1}" : "plain",
                                              "Cache-Control: max-age=60\r\nVary: Accept\r\n");
                         } else if (path == "/html_or_json") {
-                            bool is_json = req.find("application/json") != std::string::npos;
+                            const bool is_json = req.find("text/html") == std::string::npos; // XHR: only */*
                             resp = make_resp(200, "OK", is_json ? "application/json" : "text/html",
                                              is_json ? "{\"api\":true}" : "<html></html>",
                                              "Cache-Control: max-age=60\r\n");
