@@ -386,10 +386,26 @@ R"JS(
     _members(C, 'baseVal animVal');
     animated[kind] = (el, attr, initial) => { making = true; return new C(el, attr, initial); };
   }
+  // Two numbers, the second one may be missing
+  const integer = '[-+]?\\d+';
+  const pair = (text, initial, one = number) => {
+    const m = text === null ? null : new RegExp(`^${wsp}*(${one})(?:(?:${wsp}+|${wsp}*,${wsp}*)(${one}))?${wsp}*$`).exec(text);
+    const to = one === integer ? Number : Math.fround;
+    return m ? [to(m[1]), to(m[2] ?? m[1])] : [+initial, +initial];
+  };
+  const both = (x, y, to = show) => x === y ? to(x) : to(x) + ' ' + to(y);
+  _H.__brwsr_svg_pair = (el, attr, x, y) => _set(el, attr, both(finite(x), finite(y)));
   // [name, reads the text, checks and writes a value]
   for (const [kind, name, from, to] of [
     ['#', 'SVGAnimatedNumber', (text, initial) => { const m = new RegExp(`^${wsp}*(${number})(%?)${wsp}*$`).exec(text); return Math.fround(m ? m[1] / (m[2] ? 100 : 1) : initial); }, (v) => show(finite(v))],
-    ['E', 'SVGAnimatedEnumeration', (text, initial) => { const [all, at] = initial.split(','), i = all.split('/').indexOf(text); return i < 0 ? +at : i + 1; }, (v, initial) => {
+    ['1', 'SVGAnimatedNumber', (text, initial) => pair(text, initial)[0], (v, initial, text) => both(finite(v), pair(text, initial)[1])],
+    ['2', 'SVGAnimatedNumber', (text, initial) => pair(text, initial)[1], (v, initial, text) => both(pair(text, initial)[0], finite(v))],
+    ['I', 'SVGAnimatedInteger', (text, initial) => pair(text, initial, integer)[0], (v) => String(v | 0)],
+    ['i', 'SVGAnimatedInteger', (text, initial) => pair(text, initial, integer)[0], (v, initial, text) => both(v | 0, pair(text, initial, integer)[1], String)],
+    ['j', 'SVGAnimatedInteger', (text, initial) => pair(text, initial, integer)[1], (v, initial, text) => both(pair(text, initial, integer)[0], v | 0, String)],
+    ['B', 'SVGAnimatedBoolean', (text) => text === 'true', (v) => String(!!v)],
+    // Values behind the second comma have no number
+    ['E', 'SVGAnimatedEnumeration', (text, initial) => { const [all, at, other] = initial.split(','), i = all.split('/').indexOf(text); return i >= 0 ? i + 1 : other && text === other ? 0 : +at; }, (v, initial) => {
       const all = initial.split(',')[0].split('/');
       v &= 0xffff;
       if (!v) throw new TypeError('The enumeration value provided is 0, which is not settable.');
@@ -409,7 +425,7 @@ R"JS(
         this._el = el; this._attr = attr; this._initial = initial; this._from = from; this._to = to;
       }
       get baseVal() { return this._from(_get(this._el, this._attr()), this._initial); }
-      set baseVal(v) { v = this._to(v, this._initial); _set(this._el, this._attr(), v); }
+      set baseVal(v) { v = this._to(v, this._initial, _get(this._el, this._attr())); _set(this._el, this._attr(), v); }
       get animVal() { return this.baseVal; }
     };
     animated[kind] = (el, attr, initial) => { making = true; return new C(el, typeof attr === 'function' ? attr : () => attr, initial, from, to); };

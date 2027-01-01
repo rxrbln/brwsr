@@ -60,9 +60,16 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
 - [ ] [checked] `Selection.modify()` is missing; setting a selection inside of editable text does not give it the focus.
 - [ ] [checked] The XML parser drops processing instructions and makes text of CDATA sections; `createCDATASection()` and `createProcessingInstruction()` are missing.
-- [ ] [checked] SVG: the interfaces of animations and filters (`SVGAnimateElement`, `SVGFE…`, `SVGViewElement`) are missing, and `calc()` in lengths that scripts read.
+- [ ] [checked] SVG: animations (`<animate>`, `SVGAnimateElement` and others) are missing, and `calc()` in lengths that scripts read.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
 - [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.
+- [ ] [checked] A rejected promise that nobody handles is not written to the console.
+- [ ] [checked] `document.lastModified` and `clientInformation` are missing; `el.onclick = { handleEvent() {} }` reads back as something else.
+- [ ] [checked] `Object.getOwnPropertyNames(window)` lacks the classes that are made with their first use (`ReadableStream`, `SVGLength` and others).
+- [ ] `document.open()` does not take the address of its caller; a frame that changes its own `window.name` is still found by the `name` of its element.
+- [ ] miro.com: React error 421, an update reaches a part of the page before it is hydrated; Chromium has none. Cause not known, perhaps timing.
+- [ ] gsmarena.com: wrap.js of confiant ends with "Cannot read properties of undefined (reading 'bind')" at a method of `navigator`; which one is not known.
+- [ ] [checked] `PerformanceResourceTiming` has no `renderBlockingStatus`, `firstInterimResponseStart` and `finalResponseHeadersStart` (linkedin.com asks for the first two).
 - [ ] [checked] `MutationObserver.observe()` without options or with a target that is no node gives no error; `VTTCue` is missing.
 - [ ] [checked] `Object.getOwnPropertyNames(window)` lists `__rv_defGetter` and `__rv_exportStar`, which nothing uses any more (rivr, reported).
 - [ ] What a module script of the page imports statically is loaded while the page stands still, and 45 s after the start not at all (`kInitialLoadScriptBudgetMs`).
