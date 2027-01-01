@@ -1960,7 +1960,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         auto in = [&](const LayoutBox* layout, const StyleMap& styles, float sx, float sy) {
             Rect r;
             if (const auto st = styles.find(n); st != styles.end() && st->second.display == Display::Contents) return false; // no box
-            if (!layout || !(on_screen ? layout->screen_rect(n, r, lines) : layout->node_rect(n, r, lines))) return false;
+            if (!layout || !(on_screen ? layout->screen_rect(n, r, lines) : layout->node_rect(n, r, lines, true))) return false;
             scrolled_by(*layout, styles, n, sx, sy);
             x = r.x - sx;
             y = r.y - sy;

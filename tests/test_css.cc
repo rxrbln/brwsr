@@ -3303,6 +3303,29 @@ void test_least_widths_in_grids() {
 125 I  0 381 30 10)_");
 }
 
+void test_rects_around_blocks() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial;width:300px}div{margin-bottom:5px}</style>
+<div><span><p style="margin:0"></p></span></div><div><span>ab<p style="margin:0"></p></span></div><div><span><p style="margin:0;height:5px;width:0"></p><p style="margin:0;height:5px;width:9px"></p></span></div><div>ab<span><p style="margin:0;"></p></span></div><div>a<span><p style="margin:0;"></p>cd</span></div><div><span></span></div><div>a<span><br></span></div><div>abc<span> <br>x</span></div><div><span><p style="margin:0"></p><p style="margin:0"></p></span>x</div>
+<div><span><p style="margin:0"></p>x<p style="margin:0"></p></span></div><div><span><p style="margin:0"></p> <p style="margin:0">y</p></span></div><div dir=rtl><span><p style="margin:0;width:20px;height:5px"></p></span></div><div style="text-align:center"><span><p style="margin:0;width:20px;height:5px"></p></span></div><div><span><b><p style="margin:0;width:20px;height:5px"></p></b></span></div><div style="text-align:center">a<span><p style="margin:0;width:20px;height:5px"></p></span></div><div><span style="padding:0 5px"><p style="margin:0;height:5px"></p></span></div>)_",
+        R"_([...document.querySelectorAll('span,b')].map(e=>{const f=r=>[r.x,r.y,r.width,r.height].map(Math.round).join(' ');return f(e.getBoundingClientRect())+' | '+[e.offsetLeft,e.offsetTop,e.offsetWidth,e.offsetHeight]+' | '+[...e.getClientRects()].map(f).join(', ')}).map((t,i)=>i+' '+t).join('\n'))_", R"_(0 0 5 0 0 | 0,5,300,0 | 0 5 0 0, 0 5 300 0, 0 5 0 0
+1 0 6 18 17 | 0,6,300,19 | 0 6 18 17, 0 25 300 0, 0 25 0 0
+2 0 30 300 10 | 0,30,300,10 | 0 30 0 0, 0 30 300 10, 0 40 0 0
+3 0 65 0 0 | 18,46,300,19 | 18 46 0 17, 0 65 300 0, 0 65 0 0
+4 0 91 17 17 | 9,71,300,37 | 9 71 0 17, 0 90 300 0, 0 91 17 17
+5 0 115 0 0 | 0,115,0,0 | 0 115 0 0
+6 9 116 0 17 | 9,116,0,17 | 9 116 0 17
+7 0 161 8 17 | 26,141,26,37 | 26 141 0 17, 0 161 8 17
+8 0 186 0 17 | 0,185,300,18 | 0 185 0 0, 0 185 300 0, 0 186 0 17
+9 0 211 8 17 | 0,210,300,20 | 0 210 0 0, 0 210 300 0, 0 211 8 17, 0 230 300 0, 0 230 0 0
+10 0 235 300 20 | 0,235,300,20 | 0 235 0 0, 0 235 300 20, 0 255 0 0
+11 0 260 300 5 | 300,260,300,5 | 300 260 0 0, 0 260 300 5, 300 265 0 0
+12 0 270 300 5 | 150,270,300,5 | 150 270 0 0, 0 270 300 5, 150 275 0 0
+13 0 280 300 5 | 0,280,300,5 | 0 280 0 0, 0 280 300 5, 0 285 0 0
+14 0 280 300 5 | 0,280,300,5 | 0 280 0 0, 0 280 300 5, 0 285 0 0
+15 0 310 300 5 | 154,291,300,24 | 154 291 0 17, 0 310 300 5, 150 315 0 0
+16 0 321 300 42 | 0,321,300,42 | 0 321 5 17, 0 340 300 5, 0 346 5 17)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11326,6 +11349,7 @@ void run_css_tests() {
     test_baselines_of_boxes();
     test_picture_boxes();
     test_least_widths_in_grids();
+    test_rects_around_blocks();
     test_used_sizes();
     test_offsets_in_scrollers();
     test_zoom();

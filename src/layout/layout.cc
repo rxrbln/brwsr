@@ -8748,7 +8748,7 @@ float normal_line_height(const FontMetrics& m) {
     return std::round(m.ascent) + std::round(m.descent) + std::max(0.0f, m.line_height - m.ascent - m.descent);
 }
 
-bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* lines) const {
+bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* lines, bool whole) const {
     const auto unite = [](Rect& out, const Rect& r, bool found) {
         const float x1 = found ? std::max(out.x + out.w, r.x + r.w) : r.x + r.w, y1 = found ? std::max(out.y + out.h, r.y + r.h) : r.y + r.h;
         out.x = found ? std::min(out.x, r.x) : r.x;
@@ -8788,7 +8788,7 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
     };
     bool found = false;
     auto add = [&](const Rect& r) {
-        if (!found || out.empty() || !r.empty()) unite(out, r, found && !out.empty()); // CSSOM View 6: those without a size do not count
+        if (!found || whole || out.empty() || !r.empty()) unite(out, r, found && (whole || !out.empty())); // CSSOM View 6: those without a size do not count
         found = true;
         if (!lines) return;
         // The same line: they overlap by more than half of the lower one
@@ -8798,6 +8798,14 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         else if (last->w <= 0.0f) *last = r;
         else if (r.w > 0.0f && r.x < last->x + last->w + 0.5f && r.x + r.w > last->x - 0.5f) unite(*last, r, true);
         else if (r.w > 0.0f) lines->push_back(r); // other text is between them
+    };
+    // An element has a line before and after each group of blocks in it, if only an empty one
+    bool on_line = false;
+    const LayoutBox* blocks = nullptr;
+    const auto add_empty = [&](const LayoutBox& b, bool under) {
+        const TextAlign align = used_text_align(block->style->text_align, block->style->direction);
+        const float at = align == TextAlign::Center ? 0.5f : align == TextAlign::Right ? 1.0f : 0.0f;
+        add({b.border_box.x + b.border_box.w * at, b.border_box.y + (under ? b.border_box.h : 0.0f), 0.0f, 0.0f});
     };
     std::vector<const LayoutBox*> todo;
     for (const LayoutBox* p = block; p; p = p->next_part) todo.push_back(p);
@@ -8811,11 +8819,17 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         }
         const size_t next = todo.size();
         for (const auto& ch : b->children) {
-            if (own || ch->block_part ? ch->inline_fragment && ch->node == target : ch->node != block->node && inside(ch->node)) add(ch->border_box);
+            if (own || ch->block_part ? ch->inline_fragment && ch->node == target : ch->node != block->node && inside(ch->node)) {
+                if (ch->block_part && !on_line) add_empty(*ch, false);
+                on_line = !ch->block_part;
+                blocks = ch->block_part ? ch.get() : nullptr;
+                add(ch->border_box);
+            }
             else if (ch->inline_fragment || ch->node == block->node || ch->style->display == Display::TableRow || ch->style->display == Display::TableRowGroup) todo.push_back(ch.get());
         }
         std::reverse(todo.begin() + static_cast<std::ptrdiff_t>(next), todo.end());
     }
+    if (blocks) add_empty(*blocks, true);
     return found;
 }
 

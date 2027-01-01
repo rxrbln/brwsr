@@ -179,7 +179,7 @@ struct LayoutBox {
     Rect resize_grip(bool& x, bool& y) const; // in the corner, empty if the user cannot change the size; the axes that change
     bool scrolls_back_x() const;
     bool scrolls_back_y() const;
-    bool node_rect(const Node* target, Rect& out, std::vector<Rect>* lines = nullptr) const; // border box, also of inline elements; `lines`: one for each line
+    bool node_rect(const Node* target, Rect& out, std::vector<Rect>* lines = nullptr, bool whole = false) const; // border box, also of inline elements; `lines`: one for each line; `whole`: with those without a size
     bool screen_rect(const Node* target, Rect& out, std::vector<Rect>* lines = nullptr) const; // the same, after the transforms
     void to_screen(const Node* target, Rect& all, std::vector<Rect>* rects = nullptr) const; // applies them to parts of the element
 };
