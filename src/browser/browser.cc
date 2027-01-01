@@ -3366,15 +3366,18 @@ bool& Browser::compares_layouts() {
     return on;
 }
 
+void Browser::note_difference(const LayoutBox& whole, const LayoutBox& kept) {
+    const std::string found = layout_difference(whole, kept);
+    if (found.empty()) return;
+    ++_layout_stats.differences;
+    std::fprintf(stderr, "layout differs at %s\n", found.c_str());
+}
+
 std::unique_ptr<LayoutBox> Browser::make_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox> last) {
+    // Both from here: a page that is too deep for the stack ends where that does
     const auto whole = compares_layouts() ? compute_layout(doc, styles, _fonts, images, w, h, nullptr, true) : nullptr;
     auto root = compute_layout(doc, styles, _fonts, images, w, h, last.get());
-    if (whole && root) {
-        if (const std::string found = layout_difference(*whole, *root); !found.empty()) {
-            ++_layout_stats.differences;
-            std::fprintf(stderr, "layout differs at %s\n", found.c_str());
-        }
-    }
+    if (whole && root) note_difference(*whole, *root);
     doc.layout_round += 2;
     ++_layout_stats.layouts;
     _has_active_animations |= _scroll_driven; // the ranges may be others now
@@ -6914,6 +6917,7 @@ void Browser::recompute_styles() {
     };
     std::vector<Node*> dirty_roots;
     std::vector<const Node*> repaint; // changed, but not in a way that moves anything
+    std::vector<BoxMove> placed;      // changed in nothing but their place
 
     std::unordered_map<const Node*, ComputedStyle> before; // where something can change slowly, without the animations
     auto snap = [&](const Node* n, const ComputedStyle& shown) { before.emplace(n, unanimated_style(n, shown)); };
@@ -6923,7 +6927,9 @@ void Browser::recompute_styles() {
         if (!need_layout && old_style && new_style && is_animated(n, new_style)) {
             shown_before.emplace(n, *old_style);
         } else if (!need_layout) {
-            if (!old_style || !new_style || !can_keep_layout(n, *old_style, *new_style, repaint)) {
+            if (!moves && old_style && new_style && show_insets(n, *new_style, placed)) {
+                _doc->dirty_paint = true;
+            } else if (!old_style || !new_style || !can_keep_layout(n, *old_style, *new_style, repaint)) {
                 mark(n);
                 const auto lines = [](const ComputedStyle* st) { return st && (st->underline || st->line_through || st->overline); };
                 need_layout = lines(old_style) || lines(new_style); // all text inside shows them
@@ -6965,6 +6971,9 @@ void Browser::recompute_styles() {
     else if (moves || !repaint_in_place(repaint)) {
         _doc->dirty_layout.by_nodes();
         for (const Node* n : repaint) mark(n);
+        for (const BoxMove& m : placed) mark(m.box->node);
+    } else {
+        move_animated_boxes(placed);
     }
     _doc->dirty_paint = true;
 }
@@ -7039,7 +7048,7 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
         copy_effects(rest, st);
         return show_animated_style(n, rest, repaint, moves);
     }
-    if (can_keep_layout(n, old_style, st, repaint)) return true;
+    if (can_keep_layout(n, old_style, st, repaint) || show_insets(n, st, moves)) return true;
     auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
     const bool marker = has_marker(st);
     if (!box || box->inline_fragment || box->next_part || (marker && !color_eq(old_style.background, st.background))) return false;

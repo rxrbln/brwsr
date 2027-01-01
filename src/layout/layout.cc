@@ -7931,6 +7931,16 @@ struct LayoutCtx {
         return true;
     }
 
+    // Of a scroller at the start of its content
+    static void measure_scroll_size(LayoutBox& box) {
+        const Rect port = box.padding_box(), all = box.scrolled_extent();
+        const bool some = all.w > 0.0f || all.h > 0.0f;
+        const float over_x = !some ? 0.0f : box.scrolls_back_x() ? port.x - all.x : all.x + all.w - port.x - port.w;
+        const float over_y = !some ? 0.0f : box.scrolls_back_y() ? port.y - all.y : all.y + all.h - port.y - port.h;
+        box.scroll_w = port.w + std::max(0.0f, over_x);
+        box.scroll_h = port.h + std::max(0.0f, over_y);
+    }
+
     // After its children
     static void sum_up(LayoutBox& b) {
         b.plain = is_plain(b);
@@ -8405,17 +8415,7 @@ struct LayoutCtx {
         // sub-container scroll offset (-node->scroll_left, -node->scroll_top) to children & inline runs
         if (has_scroll_overflow(st) && node->is_element() && !node->is_root_or_body()) {
             [&]() NOINLINE_LAMBDA {
-            const float pb_x = box->border_box.x + st.border_left;
-            const float pb_y = box->border_box.y + st.border_top;
-            const float client_w = std::max(0.0f, box->border_box.w - st.border_left - st.border_right);
-            const float client_h = std::max(0.0f, box->border_box.h - st.border_top - st.border_bottom);
-            const Rect all = box->scrolled_extent();
-            const bool some = all.w > 0.0f || all.h > 0.0f;
-            const float over_x = !some ? 0.0f : box->scrolls_back_x() ? pb_x - all.x : all.x + all.w - pb_x - client_w;
-            const float over_y = !some ? 0.0f : box->scrolls_back_y() ? pb_y - all.y : all.y + all.h - pb_y - client_h;
-            box->scroll_w = client_w + std::max(0.0f, over_x);
-            box->scroll_h = client_h + std::max(0.0f, over_y);
-
+            measure_scroll_size(*box);
             const Rect range = box->scroll_range();
             const float sx = std::clamp(node->scroll_left, range.x, range.x + range.w);
             const float sy = std::clamp(node->scroll_top, range.y, range.y + range.h);
@@ -9747,20 +9747,102 @@ void shift_bounds(LayoutBox& b, float dx, float dy) {
 
 } // namespace
 
+namespace {
+// Of an axis where one side alone is set, before and after: its two values
+std::pair<const Length*, const Length*> inset_of(const Length& start, const Length& end, const Length& new_start, const Length& new_end) {
+    if (!start.is_auto() && !new_start.is_auto() && end.is_auto() && new_end.is_auto()) return {&start, &new_start};
+    if (start.is_auto() && new_start.is_auto() && !end.is_auto() && !new_end.is_auto()) return {&end, &new_end};
+    return {};
+}
+
+struct View {
+    float w = 0.0f, h = 0.0f, font = 16.0f;
+    explicit View(const LayoutBox& box) {
+        const LayoutBox* root = &box;
+        while (root->parent) root = root->parent;
+        w = root->origin.w;
+        h = root->origin.h;
+        font = root->style->root_size();
+    }
+    float px(const Length& l, float base, const ComputedStyle& st) const { return l.resolve(base, st.font_size, font, w, h); }
+};
+
+bool stays_inside(const LayoutBox& b) {
+    if (b.style->position == Position::Fixed || b.style->position == Position::Sticky || b.style->anchor || b.next_part || b.slice || stack_low()) return false;
+    return std::all_of(b.children.begin(), b.children.end(), [](const auto& ch) { return stays_inside(*ch); });
+}
+
+void place_by_insets(LayoutBox& box) {
+    const ComputedStyle& st = *box.style;
+    const View view(box);
+    const Rect in = box.containing_block(view.w, view.h);
+    float x = box.border_box.x, y = box.border_box.y;
+    if (!st.left.is_auto()) x = in.x + view.px(st.left, in.w, st) + box.mar_l + box.moved_x;
+    else if (!st.right.is_auto()) x = in.x + in.w - view.px(st.right, in.w, st) - box.border_box.w - box.mar_r + box.moved_x;
+    if (!st.top.is_auto()) y = in.y + view.px(st.top, in.h, st) + box.mar_t + box.moved_y;
+    else if (!st.bottom.is_auto()) y = in.y + in.h - view.px(st.bottom, in.h, st) - box.border_box.h - box.mar_b + box.moved_y;
+    const float dx = x - box.border_box.x, dy = y - box.border_box.y;
+    LayoutCtx::move_kept(box, x, y);
+    shift_bounds(box, dx, dy);
+}
+} // namespace
+
+bool moves_by_insets(const LayoutBox& box, const ComputedStyle& to) {
+    const ComputedStyle& from = *box.style;
+    if (from.position != Position::Absolute && from.position != Position::Fixed) return false;
+    ComputedStyle rest = from;
+    rest.left = to.left;
+    rest.right = to.right;
+    rest.top = to.top;
+    rest.bottom = to.bottom;
+    if (compare_styles(rest, to) != StyleChange::None) return false;
+    if (!box.parent || !box.node || box.node->top_layer || box.top_layer || box.generated || box.inline_fragment || from.anchor || from.mask.refers() || box.next_part || box.slice) return false;
+    const bool fixed = from.position == Position::Fixed;
+    if (!std::all_of(box.children.begin(), box.children.end(), [](const auto& ch) { return stays_inside(*ch); })) return false;
+    bool inside = true; // of the containing block
+    for (const LayoutBox* p = box.parent; p; p = p->parent) {
+        const ComputedStyle& st = *p->style;
+        if (st.column_count > 0 || !st.column_width.is_auto() || p->next_part || p->slice || p->in_picture) return false;
+        if (p->parent && p->node && !p->node->is_root_or_body() && LayoutCtx::has_scroll_overflow(st) &&
+            (p->scroll_left != 0.0f || p->scroll_top != 0.0f || p->node->scroll_left != 0.0f || p->node->scroll_top != 0.0f)) return false;
+        if (!inside) continue;
+        if (p->inline_fragment || p->block_part || st.display == Display::Grid || st.display == Display::InlineGrid) return false;
+        inside = !(p->node && (contains_fixed(p->node, st) || (!fixed && st.position != Position::Static)));
+    }
+    const View view(box);
+    const Rect in = box.containing_block(view.w, view.h);
+    if (!(from.left == to.left && from.right == to.right)) {
+        const auto side = inset_of(from.left, from.right, to.left, to.right);
+        if (!side.first) return false;
+        // The width by the content, if there is room for it
+        const float room = in.w - std::max(view.px(*side.first, in.w, from), view.px(*side.second, in.w, from));
+        if ((from.width.is_auto() || from.width.is_intrinsic()) && box.border_box.w + box.mar_l + box.mar_r > room - 0.5f) return false;
+    }
+    return (from.top == to.top && from.bottom == to.bottom) || inset_of(from.top, from.bottom, to.top, to.bottom).first;
+}
+
 void move_boxes(const std::vector<BoxMove>& moves) {
     std::vector<std::pair<size_t, LayoutBox*>> around; // with the depth
     std::unordered_set<const LayoutBox*> seen;
     for (const BoxMove& m : moves) {
-        LayoutCtx::offset_tree(*m.box, m.dx, m.dy);
-        shift_bounds(*m.box, m.dx, m.dy);
-        m.box->moved_x += m.dx;
-        m.box->moved_y += m.dy;
+        if (m.placed) {
+            place_by_insets(*m.box);
+        } else {
+            LayoutCtx::offset_tree(*m.box, m.dx, m.dy);
+            shift_bounds(*m.box, m.dx, m.dy);
+            m.box->moved_x += m.dx;
+            m.box->moved_y += m.dy;
+        }
         size_t depth = 0;
         for (const LayoutBox* p = m.box->parent; p; p = p->parent) ++depth;
         for (LayoutBox* p = m.box; p && seen.insert(p).second; p = p->parent) around.emplace_back(depth--, p);
     }
     std::sort(around.begin(), around.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-    for (const auto& [depth, box] : around) update_bounds(*box);
+    const bool placed = std::any_of(moves.begin(), moves.end(), [](const BoxMove& m) { return m.placed; });
+    for (const auto& [depth, box] : around) {
+        update_bounds(*box);
+        if (placed && box->parent && box->node && box->node->is_element() && !box->node->is_root_or_body() && LayoutCtx::has_scroll_overflow(box->style)) LayoutCtx::measure_scroll_size(*box);
+    }
 }
 
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,

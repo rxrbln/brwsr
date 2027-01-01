@@ -217,7 +217,11 @@ struct LayoutBox {
 struct BoxMove {
     LayoutBox* box = nullptr;
     float dx = 0.0f, dy = 0.0f;
+    bool placed = false; // to where the insets in its style say, not by a transform
 };
+
+// Whether the new insets of an absolutely positioned box only move it, and nothing else in the page
+bool moves_by_insets(const LayoutBox& box, const ComputedStyle& to);
 
 // The parts from the first to the last one, whose borders are cut already
 void join_parts(const std::vector<LayoutBox*>& parts, bool vertical);

@@ -127,6 +127,67 @@ void test_open_height() {
         }
 }
 
+// A box whose insets change goes to its new place without a layout, if nothing else depends on it
+void test_insets() {
+    Page p("<style>.a { position: absolute; width: 30px; height: 20px } #o { position: relative; overflow: hidden; height: 200px; margin: 7px } #s { position: relative; overflow: auto; height: 90px }</style>"
+           "<div id=o><div class=a id=a style='left: 5px; top: 5px'>a<div class=a id=i style='right: 1px; bottom: 2px'>i</div></div><div class=a id=b style='right: 10%; bottom: 4px'>b</div>"
+           "<div id=w style='position: absolute; left: 10px; top: 3px'>by its content</div></div><div id=f style='position: fixed; left: 1vw; top: 1em'>fixed</div>"
+           "<div id=s><p style='height: 300px'>text</p><div class=a id=c style='left: 0; top: 0'>c</div></div>"
+           "<div style='position: relative; display: grid'><div class=a id=g style='left: 10%; top: 0'>g</div></div><div class=a id=x style='left: 1px; top: 1px'><div style='position: fixed; top: 3px'>fixed</div></div><div class=a id=y style='left: 0; top: 0'>y</div>");
+    const auto layouts = [&](const std::string& script) {
+        const uint64_t was = p.b.layout_stats().layouts;
+        p.after(script);
+        return p.b.layout_stats().layouts - was;
+    };
+    for (const char* script : {"at('a').style.left = '50.3px'", "at('a').style.top = '-20px'", "at('a').style.cssText = 'left: 20%; top: calc(10% + 3px)'", "at('b').style.right = '33px'", "at('b').style.bottom = '-90px'",
+                               "at('i').style.right = '9px'; at('a').style.left = '8px'", "at('w').style.left = '90px'", "at('f').style.top = '3em'", "at('c').style.top = '700px'", "at('a').style.left = '3000px'; at('b').style.right = '-3000px'", "at('y').style.left = '5000px'; if (document.documentElement.scrollWidth != 5030) at('y').remove()", "at('y').style.left = '0'; if (document.documentElement.scrollWidth > 1280) at('y').remove()",
+                               "for (let i = 0; i < 300; ++i) { at('a').style.left = i * 1.37 + 'px'; at('a').style.top = i * 0.73 + 'px'; at('a').offsetLeft }"}) CHECK(layouts(script) == 0);
+    for (const char* script : {"at('w').style.left = '720px'", "at('a').style.right = '4px'", "at('a').style.left = 'auto'", "at('b').style.width = '50px'; at('b').style.right = '3px'", "at('g').style.left = '20%'", "at('x').style.top = '40px'",
+                               "at('c').style.top = '5px'; at('i').textContent = 'new'"}) CHECK(layouts(script) > 0);
+    // With a layout that is due for another reason, also if the box came to another place or its old surroundings are gone
+    for (const char* script : {"at('y').before(document.createElement('p')); at('y').style.left = '11px'", "at('y').style.left = '12px'; at('y').previousSibling.remove()",
+                               "document.body.append(at('b')); at('o').remove(); at('b').style.right = '5px'", "document.body.insertAdjacentHTML('beforeend', '<div id=k><div><div class=a id=z style=\\'left: 1px; top: 1px\\'>z</div></div></div>')",
+                               "const z = at('z'); document.body.append(z); at('k').remove(); z.style.left = '9px'"}) CHECK(layouts(script) > 0);
+    CHECK(layouts("at('z').style.left = '10px'") == 0);
+    // Cut off by the end of the stack
+    CHECK(layouts("let e = document.createElement('p'); for (let i = 0; i < 20000; ++i) { const d = document.createElement('div'); d.append(e); e = d; } document.body.append(e)") > 0);
+    CHECK(p.b.layout_root()->truncated);
+    CHECK(layouts("at('z').style.left = '20px'") == 0);
+    p.after("document.body.lastChild.remove()");
+    p.after("at('s').scrollTop = 50");
+    CHECK(layouts("at('c').style.top = '9px'") > 0);
+    p.after("at('s').style.width = '300px'");
+}
+
+// Moved after it was drawn, a box looks as on a page that had it there from the start, and so does the place that it left
+void test_insets_picture() {
+    const std::string html = "<style>.o { position: relative; height: 160px; overflow: hidden; background: #dde } .b { position: absolute; width: 90px; height: 50px; background: #c33; color: #fff; box-shadow: 5px 5px 8px #000; border-radius: 9px }"
+                             " .i { position: absolute; right: 4px; bottom: 4px; background: #3c3 } .f { position: fixed; left: 9px; top: 300px; background: #33c; color: #fff } #s { position: relative; height: 120px; width: 300px; overflow: auto }</style>"
+                             "<div class=o><p>text that is under the box</p><div class=b id=b style='left: 5px; top: 5px'>box <b>bold</b><div class=i id=i>in</div></div></div><p>more text</p><div class=f id=f>fixed</div>"
+                             "<div id=s><p style='height: 400px'>text in a scroller</p><div class=b id=c style='left: 2px; top: 3px'>inside</div></div>";
+    const auto picture = [](Page& p) {
+        p.b.render_software();
+        const auto& sw = p.b.software_renderer();
+        return std::vector<uint8_t>(sw.pixels(), sw.pixels() + static_cast<size_t>(sw.width()) * sw.height() * 4u);
+    };
+    Page p(html);
+    std::vector<uint8_t> last = picture(p);
+    std::string steps;
+    struct Move { const char* script; bool kept; };
+    for (const Move& m : {Move{"at('b').style.left = '301.5px'; at('b').style.top = '90px'", true}, {"at('i').style.right = '40px'", true}, {"at('f').style.left = '500px'; at('f').style.top = '30px'", true},
+                          {"at('c').style.left = '150.25px'; at('c').style.top = '60px'", true}, {"at('c').style.top = '380px'", true}, {"at('s').scrollTop = 290", false}, {"at('c').style.left = '40px'", false},
+                          {"at('b').style.left = '-30px'; at('b').style.top = '-20px'", true}}) {
+        steps += m.script + std::string(";");
+        const uint64_t layouts = p.b.layout_stats().layouts;
+        p.after(m.script);
+        if (m.kept) CHECK(p.b.layout_stats().layouts == layouts);
+        Page fresh(html + "<script>" + steps + "</script>");
+        const std::vector<uint8_t> now = picture(p);
+        CHECK(now != last && now == picture(fresh));
+        last = now;
+    }
+}
+
 void test_cases() {
     struct Case { const char* name; std::string html; std::vector<std::string> steps; };
     const std::string filler = "<div id=x>before</div><div><p>some <i>text</i> here</p></div>";
@@ -285,6 +346,8 @@ void run_relayout_tests() {
     test_kept_items();
     test_repeated_items();
     test_open_height();
+    test_insets();
+    test_insets_picture();
     test_cases();
     test_any_changes();
     test_many_moves();

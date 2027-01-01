@@ -590,9 +590,28 @@ bool Browser::show_effects(const Node* n, const ComputedStyle& old, const Comput
     return true;
 }
 
+// Takes a box with new insets to its place without a layout, if that is all that they change
+bool Browser::show_insets(const Node* n, const ComputedStyle& st, std::vector<BoxMove>& moves) const {
+    LayoutBox* box = _layout ? const_cast<LayoutBox*>(_layout->find_box(n)) : nullptr;
+    if (!box || box->node != n || !moves_by_insets(*box, st)) return false;
+    moves.push_back({box, 0.0f, 0.0f, true});
+    return true;
+}
+
 void Browser::move_animated_boxes(const std::vector<BoxMove>& moves) {
     if (moves.empty()) return;
+    for (const BoxMove& m : moves) {
+        if (!m.placed) continue;
+        const ComputedStyle& st = _styles.find(m.box->node)->second;
+        ComputedStyle& own = m.box->style.edit();
+        own.left = st.left;
+        own.right = st.right;
+        own.top = st.top;
+        own.bottom = st.bottom;
+    }
     move_boxes(moves);
+    if (compares_layouts() && !_layout->truncated && std::all_of(moves.begin(), moves.end(), [](const BoxMove& m) { return m.placed; }))
+        if (const auto whole = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h, nullptr, true)) note_difference(*whole, *_layout);
     _content_w = std::max(_layout->border_box.w, _layout->scroll_w);
     _content_h = std::max(_layout->border_box.h, _layout->scroll_h);
     _layout_notified = false; // observers and regions that scroll go by the new places
