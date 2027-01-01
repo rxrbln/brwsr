@@ -178,7 +178,17 @@ void test_layout_marks() {
     CHECK(marked("t.firstChild.data = 'y'") == ""); // the picture alone, which is in none of them
     CHECK(marked("s.firstChild.remove()") == "o s ");
     CHECK(marked("s.innerHTML = '<b>c</b>'") == "o s ");
+    // Attributes that nothing but selectors can read
+    for (const char* name : {"accesskey", "draggable", "onclick", "foo", "x-bar", "itemprop", "autocomplete", "title"}) CHECK(marked("s.setAttribute('" + std::string(name) + "', 'true')") == "none ");
+    CHECK(marked("s.lang = 'de'") == "none ");
+    Browser c(800, 600, true);
+    c.load_html("<!doctype html><style>b { float: left } .at::before { content: attr(foo) } .q { quotes: auto }</style><b class=at id=x></b><b id=y><q class=q>a</q></b>", Url::parse("https://builtin.test/"));
+    std::string res, err;
+    CHECK(c.js_engine().eval("x.offsetWidth", &res, &err) && res == "0");
+    CHECK(c.js_engine().eval("x.setAttribute('foo', 'long text'); x.offsetWidth > 20", &res, &err) && res == "true");
+    CHECK(c.js_engine().eval("var w = y.offsetWidth; y.lang = 'fr'; y.offsetWidth != w", &res, &err) && res == "true");
     CHECK(marked("s.setAttribute('align', 'right')") != "none ");
+    CHECK(marked("document.body.dir = 'rtl'").starts_with("o! a! "));
 }
 
 // A box and the map have one style together, until one of them changes it

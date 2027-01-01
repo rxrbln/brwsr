@@ -1946,15 +1946,23 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
     }
 }
 
-// Attributes that layout, painting and presentational hints never read
+// Attributes of HTML that layout, painting, presentational hints, form controls or the loading of pictures and frames read
+bool is_read_attribute(std::string_view name) {
+    static const auto* names = new std::unordered_set<std::string_view>{
+        "align", "alt", "autoplay", "background", "bgcolor", "border", "bordercolor", "bottommargin", "cellpadding", "cellspacing", "charset", "checked", "clear", "color",
+        "cols", "colspan", "contenteditable", "controls", "crossorigin", "data", "data-resolved-src", "data-src", "data-srcset", "dir", "disabled", "exportparts", "face",
+        "for", "form", "frame", "frameborder", "height", "hidden", "high", "href", "hspace", "http-equiv", "inert", "is", "kind", "label", "lang", "leftmargin", "list",
+        "loading", "loop", "low", "marginheight", "marginwidth", "max", "maxlength", "media", "min", "minlength", "multiple", "muted", "name", "noshade", "nowrap", "open",
+        "optimum", "part", "pattern", "placeholder", "popover", "poster", "preload", "readonly", "referrerpolicy", "rel", "required", "reversed", "rightmargin", "rows",
+        "rowspan", "sandbox", "scrolling", "selected", "size", "sizes", "slot", "span", "src", "srcdoc", "srcset", "start", "step", "style", "summary", "text", "topmargin",
+        "type", "usemap", "valign", "value", "vspace", "width", "wrap"};
+    return names->find(name) != names->end();
+}
+
 bool only_selectors_read(const Node* n, std::string_view name) {
-    if (ascii_istarts_with(name, "data-")) {
-        if (ascii_ieq(name, "data-src") || ascii_ieq(name, "data-srcset") || ascii_ieq(name, "data-resolved-src")) return false;
-    } else if (!ascii_istarts_with(name, "aria-") && !ascii_ieq(name, "class") && !ascii_ieq(name, "id") &&
-               !ascii_ieq(name, "role") && !ascii_ieq(name, "tabindex") && !ascii_ieq(name, "title") && (!ascii_ieq(name, "content") || n->tag == "meta")) { // color-scheme of the page
-        return false;
-    }
-    return !in_svg(n); // references by id
+    if (in_svg(n)) return false; // references by id, and attributes of its own
+    if (ascii_ieq(name, "content")) return n->tag != "meta"; // color-scheme of the page
+    return !is_read_attribute(ascii_lower(name));
 }
 
 } // namespace
@@ -1978,8 +1986,8 @@ void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool 
         if (own != doc && own->needs_style_recompute()) doc->dirty_paint = true;
         return;
     }
-    // Restyling finds out whether an inline style needs a layout
-    if (ascii_ieq(name, "style")) affects_layout = in_svg(target);
+    // Restyling finds out whether these need a layout
+    if (ascii_ieq(name, "style") || ascii_ieq(name, "lang") || ascii_ieq(name, "dir")) affects_layout = in_svg(target);
     mark_mutated(doc, target, true, affects_layout, false);
     // Assignment to another slot changes what nodes elsewhere inherit
     if (ascii_ieq(name, "slot") && target->parent && target->parent->shadow_root) own->mark_style_dirty(target->parent);
