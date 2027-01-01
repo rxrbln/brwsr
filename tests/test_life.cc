@@ -1445,7 +1445,7 @@ void test_wheel_events() {
     {
         Page p(page);
         p.eval("var log = [], before = -1; addEventListener('wheel', " + note + "); document.getElementById('box').addEventListener('wheel', " + note + ", {passive: true});"
-               "document.addEventListener('wheel', function() { before = document.getElementById('in').getBoundingClientRect().top })");
+               "document.addEventListener('wheel', function(e) { before = document.getElementById('in').getBoundingClientRect().top; old = [e.wheelDelta, e.wheelDeltaX, e.wheelDeltaY].join() }); var old;");
         CHECK(!p.blocking());
         InputEvent ev = wheel_event(20, static_cast<int>(p.b.chrome_height()) + 30, -2);
         ev.wheel_x = 1;
@@ -1453,6 +1453,8 @@ void test_wheel_events() {
         p.b.handle_event(ev);
         CHECK(p.eval("log.join(' ')") == "wheel,true,in,box,96,192,0,0,20,30,30,true,false,true,true wheel,true,in,window,96,192,0,0,20,30,30,true,false,true,true");
         CHECK(p.eval("before") == "0" && p.box_top() == 192.0f);
+        CHECK(p.eval("old") == "-230,-115,-230"); // as in Chromium against the sign of deltaY, 120 for 100 pixels
+        CHECK(p.eval("var w = new WheelEvent('wheel', { deltaY: 100, deltaX: -20 }); [w.wheelDelta, w.wheelDeltaX, w.wheelDeltaY, Object.keys(w)].join()") == "100,-20,100,isTrusted");
         // In a frame: its own coordinates, and nothing for the page
         p.eval("log = []");
         p.wheel(140, -1);

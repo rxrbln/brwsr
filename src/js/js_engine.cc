@@ -27075,6 +27075,8 @@ bool fire_mouse_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_vi
         rt.setObjProp(ev, event_key(&br, "deltaX"), fromNum(wheel->delta_x));
         rt.setObjProp(ev, event_key(&br, "deltaY"), fromNum(wheel->delta_y));
         rt.setObjProp(ev, event_key(&br, "deltaZ"), fromNum(0.0));
+        rt.setObjProp(ev, event_key(&br, "wheelDeltaX"), fromNum(std::round(wheel->delta_x * -1.2)));
+        rt.setObjProp(ev, event_key(&br, "wheelDeltaY"), fromNum(std::round(wheel->delta_y * -1.2)));
         rt.setObjProp(ev, event_key(&br, "deltaMode"), fromNum(0.0)); // DOM_DELTA_PIXEL
     }
     dispatch_event_internal(&br, start_nid, ev_root, bubbles);
