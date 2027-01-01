@@ -70,6 +70,7 @@ private:
         HttpResponse response; // the body holds what was not delivered yet
         bool         in_parts = false, has_head = false, told_head = false, ended = false;
         bool         dropped = false; // nobody waits for the response
+        bool         held = false;    // the head waits for what comes with it, until on_idle()
         FetchWant    want = FetchWant::None;
         uint64_t     ready = 0; // the order in which the requests have something to deliver, 0 = nothing
 #ifndef BRWSR_KRNL

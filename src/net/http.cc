@@ -3966,6 +3966,7 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
                 if (keep) kept.insert(kept.end(), p, p + n);
                 return hop.parts->on_data(p, n);
             };
+            parts.on_idle = hop.parts->on_idle;
             req.parts = &parts;
         }
         auto resp = std::make_shared<const HttpResponse>(exchange(req, cancel));
@@ -4086,6 +4087,7 @@ HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_red
             return head.error.empty() ? PartsTaker::Take::Parts : PartsTaker::Take::Stop;
         };
         parts.on_data = [&](const uint8_t* p, size_t n) { return st.tainting == ResponseType::Opaque || sink->on_data(p, n); };
+        parts.on_idle = sink->on_idle;
         st.hop.parts = &parts;
     }
     const CancelToken token = effective_cancel(cancel);
@@ -5436,6 +5438,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         note_step(&FetchSteps::response_start);
         head = response_head(hop, status, fields);
         if (!head->error.empty()) return false;
+        head->tells_idle = true;
         const auto take = hop.parts ? hop.parts->on_head(*head) : PartsTaker::Take::Whole;
         head->streamed = take == PartsTaker::Take::Parts;
         if (head->streamed) decoder.emplace(head->headers.count("content-encoding") ? std::string_view(head->headers.at("content-encoding")) : std::string_view());
@@ -5450,6 +5453,9 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         too_large = n > body_budget - body.size();
         if (!too_large) append_bytes(body, p, n);
         return !too_large;
+    };
+    const auto idle = [&] {
+        if (head && head->streamed && hop.parts->on_idle) hop.parts->on_idle();
     };
     auto finish = [&](std::string error) {
         if (too_large) error = "HTTP response body too large", std::vector<uint8_t>().swap(body);
@@ -5490,7 +5496,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                 H2ExchangeResult h2res = sess->request(
                     h2hdrs,
                     reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
-                    cancel, idle_limit_ms, total_deadline_ms, on_head, on_data);
+                    cancel, idle_limit_ms, total_deadline_ms, on_head, on_data, idle);
                 if (may_repeat(h2res) && h2_try == 0) {
                     continue;
                 }
@@ -5571,7 +5577,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                         H2ExchangeResult h2res = new_sess->request(
                             h2hdrs,
                             reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
-                            cancel, idle_limit_ms, total_deadline_ms, on_head, on_data);
+                            cancel, idle_limit_ms, total_deadline_ms, on_head, on_data, idle);
                         if (may_repeat(h2res) && h2_try == 0) continue;
                         return finalize_h2_response(h2res);
                     }
@@ -5729,6 +5735,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     };
 
     auto read_some = [&](uint8_t* buf, size_t len, bool* out_cancelled, bool* out_timed_out) -> ssize_t {
+        idle();
         const int to_ms = effective_timeout_ms(idle_limit_ms);
         if (to_ms <= 0) { *out_timed_out = true; return -1; }
         errno = 0;
