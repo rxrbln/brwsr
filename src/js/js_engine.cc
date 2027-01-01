@@ -10461,15 +10461,20 @@ R"JS(
   const _perfNow = _perf.now.bind(_perf);
   const _perfEntries = [], _perfObservers = new Set();
   const _perfError = (name, text) => new G.DOMException(text, name);
+  const _entryValues = new WeakMap();
   class PerformanceEntry {
     constructor(name, entryType, startTime, duration) {
-      this.name = String(name || '');
-      this.entryType = String(entryType || '');
-      this.startTime = Number(startTime) || 0;
-      this.duration = Number(duration) || 0;
+      _entryValues.set(this, { name: String(name || ''), entryType: String(entryType || ''), startTime: Number(startTime) || 0, duration: Number(duration) || 0 });
     }
-    toJSON() { return Object.assign({}, this); }
+    toJSON() { return Object.assign({}, _entryValues.get(this)); }
   }
+  const _entryProps = (C, names) => {
+    for (const k of names) Object.defineProperty(C.prototype, k, {
+      get() { const v = _entryValues.get(this); if (!v) throw new TypeError('Illegal invocation'); return v[k]; },
+      enumerable: true, configurable: true
+    });
+  };
+  _entryProps(PerformanceEntry, ['name', 'entryType', 'startTime', 'duration']);
   // When a step of the load happened, in ms from the time origin; 0: not yet
   const _pageSteps = { domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0, loadEventStart: 0, loadEventEnd: 0 };
   const _beforePage = ['fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd'];
@@ -10514,20 +10519,24 @@ R"JS(
       name = String(name);
       if (name in PerformanceTiming.prototype && name !== 'toJSON' && name !== 'constructor') throw _perfError('SyntaxError', "'" + name + "' is a name of PerformanceTiming.");
       super(name, 'mark', options && options.startTime !== undefined ? _markTime(Number(options.startTime)) : _perfNow(), 0);
-      this.detail = _detail(options);
+      _entryValues.get(this).detail = _detail(options);
     }
   }
   class PerformanceMeasure extends PerformanceEntry {}
+  _entryProps(PerformanceMark, ['detail']);
+  _entryProps(PerformanceMeasure, ['detail']);
   class PerformanceResourceTiming extends PerformanceEntry {}
   class PerformanceNavigationTiming extends PerformanceResourceTiming {
     constructor() {
       super(G.location ? String(G.location.href) : '', 'navigation', 0, 0);
-      Object.assign(this, { initiatorType: 'navigation', nextHopProtocol: '', workerStart: 0, redirectStart: 0, redirectEnd: 0, secureConnectionStart: 0, transferSize: 0,
-        encodedBodySize: 0, decodedBodySize: 0, serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[_navType], redirectCount: 0 });
-      for (const k of _beforePage) this[k] = 0; // all of it was over when the clock of the page started
-      Object.assign(this, _pageSteps);
+      const v = _entryValues.get(this);
+      for (const k of _fetchSteps) v[k] = 0; // all of it was over when the clock of the page started
+      Object.assign(v, { initiatorType: 'navigation', nextHopProtocol: '', serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[_navType], redirectCount: 0 }, _pageSteps);
     }
   }
+  const _fetchSteps = ['workerStart', 'redirectStart', 'redirectEnd', 'secureConnectionStart', ..._beforePage, 'transferSize', 'encodedBodySize', 'decodedBodySize'];
+  _entryProps(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'serverTiming', ..._fetchSteps]);
+  _entryProps(PerformanceNavigationTiming, ['unloadEventStart', 'unloadEventEnd', 'type', 'redirectCount', ...Object.keys(_pageSteps)]);
   const _queueEntry = (entry) => {
     for (const obs of _perfObservers) if (obs._types.has(entry.entryType)) obs._record(entry);
   };
@@ -10547,10 +10556,10 @@ R"JS(
       _navType = type;
       return;
     }
-    const entry = _navigation();
-    _pageSteps[name] = entry[name] = Math.max(_perfNow(), Number.MIN_VALUE);
+    const entry = _navigation(), v = _entryValues.get(entry);
+    _pageSteps[name] = v[name] = Math.max(_perfNow(), Number.MIN_VALUE);
     if (name !== 'loadEventEnd') return;
-    entry.duration = entry.loadEventEnd;
+    v.duration = v.loadEventEnd;
     _queueEntry(entry);
   };
   const _timeline = (fits) => {
@@ -10587,7 +10596,7 @@ R"JS(
       const from = options ? (has('start') ? _markTime(o.start) : has('duration') ? to - _markTime(Number(o.duration)) : 0)
         : start !== undefined && start !== null && !o ? _markTime(start) : 0;
       const entry = new PerformanceMeasure(name, 'measure', from, to - from);
-      entry.detail = options ? _detail(o) : null;
+      _entryValues.get(entry).detail = options ? _detail(o) : null;
       return _addEntry(entry);
     }
     clearMarks(name) { _clearEntries('mark', name); }

@@ -384,6 +384,10 @@ ob.observe({ type: 'mark', buffered: true }); P.mark('c'); P.measure('no'); ob.o
     CHECK(same(eval("var n = performance.getEntriesByType('navigation')[0], t = performance.timing; [n.domInteractive > 0, n.domInteractive <= n.domContentLoadedEventStart, n.domContentLoadedEventStart <= n.domContentLoadedEventEnd,"
                     "n.domContentLoadedEventEnd <= n.domComplete, n.domComplete <= n.loadEventStart, n.loadEventStart <= n.loadEventEnd, n.duration === n.loadEventEnd, t.loadEventEnd >= t.navigationStart, t.domComplete > 1e12].join()"),
                "true,true,true,true,true,true,true,true,true"));
+    // Scripts take the getters from the prototypes
+    CHECK(same(eval("[Object.keys(n).length, Object.getOwnPropertyDescriptor(PerformanceEntry.prototype, 'startTime').get.call(n), Object.keys(PerformanceEntry.prototype).join('+'), 'transferSize' in PerformanceResourceTiming.prototype,"
+                    "n.toJSON().type, JSON.parse(JSON.stringify(n)).entryType, err(() => PerformanceEntry.prototype.name)].join()"),
+               "0,0,name+entryType+startTime+duration,true,navigate,navigation,TypeError"));
 }
 
 // HTML 4.13.5 and 4.13.7; the values are those of Chromium
