@@ -68,9 +68,28 @@ ColorMatrix color_matrix(const FilterOp& op) {
     return c;
 }
 
+// The color matrix of all but those that spread
+gfx::Matrix matrix_of(const FilterOp& op) {
+    gfx::Matrix m;
+    if (op.kind == FilterOp::Kind::Opacity) {
+        m.m[18] = op.amount;
+        return m;
+    }
+    const ColorMatrix c = color_matrix(op);
+    for (size_t k = 0; k < 3; ++k) {
+        std::copy(c.m + k * 3, c.m + k * 3 + 3, m.m + k * 5);
+        m.m[k * 5 + 4] = c.bias;
+    }
+    return m;
+}
+
+gfx::Offset shadow_offset(const FilterOp& op, float scale) {
+    const auto px = [scale](float v) { return static_cast<int>(std::round(std::clamp(v * scale, -1e8f, 1e8f))); };
+    return {px(op.dx), px(op.dy)};
+}
+
 void drop_shadow(uint8_t* px, int w, int h, const FilterOp& op, float scale) {
-    auto offset = [scale](float v) { return static_cast<int>(std::round(std::clamp(v * scale, -1e8f, 1e8f))); };
-    const int dx = offset(op.dx), dy = offset(op.dy);
+    const auto [dx, dy] = shadow_offset(op, scale);
     // Room for content that moves out of the buffer but still blurs back into it.
     const int m = std::min(gfx::blur_reach(op.amount * scale), std::max(w, h));
     const int left = std::clamp(-dx, 0, m), top = std::clamp(-dy, 0, m);
@@ -186,58 +205,42 @@ float total_blur(const FilterList& filters) {
     return std::sqrt(sum);
 }
 
-bool filter_chain(const FilterList& filters, float scale, bool repeat_edge, std::vector<gfx::Effect>& out) {
+void filter_chain(const FilterList& filters, float scale, bool repeat_edge, std::vector<gfx::Effect>& out) {
     for (const FilterOp& f : filters) {
-        gfx::Matrix m;
-        switch (f.kind) {
-        case FilterOp::Kind::DropShadow:
-            if (repeat_edge) continue; // behind a backdrop, which has no holes
-            return false;
-        case FilterOp::Kind::Blur:
-            if (f.amount * scale > gfx::kNoBlur) out.push_back(gfx::Effect::of(gfx::Blur{f.amount * scale, f.amount * scale, repeat_edge ? gfx::Edge::Repeat : gfx::Edge::Zero}));
-            continue;
-        case FilterOp::Kind::Opacity:
-            m.m[18] = f.amount;
-            break;
-        default: {
-            const ColorMatrix c = color_matrix(f);
-            for (size_t k = 0; k < 3; ++k) {
-                std::copy(c.m + k * 3, c.m + k * 3 + 3, m.m + k * 5);
-                m.m[k * 5 + 4] = c.bias;
-            }
+        const gfx::Blur blur{f.amount * scale, f.amount * scale, repeat_edge ? gfx::Edge::Repeat : gfx::Edge::Zero};
+        if (f.kind == FilterOp::Kind::Blur) {
+            if (blur.sigma_x > gfx::kNoBlur) out.push_back(gfx::Effect::of(blur));
+        } else if (f.kind != FilterOp::Kind::DropShadow) {
+            out.push_back(gfx::Effect::of(matrix_of(f)));
+        } else if (!repeat_edge) { // a backdrop has no holes, the shadow is behind it
+            const int content = static_cast<int>(out.size()) - 1; // the last step, or the source
+            gfx::Matrix shade;
+            std::fill(std::begin(shade.m), std::end(shade.m), 0.0f);
+            const uint8_t c[3] = {f.color.r, f.color.g, f.color.b};
+            for (size_t k = 0; k < 3; ++k) shade.m[k * 5 + 4] = static_cast<float>(c[k]) / 255.0f;
+            shade.m[18] = static_cast<float>(f.color.a) / 255.0f;
+            out.push_back(gfx::Effect::of(shade));
+            out.push_back(gfx::Effect::of(shadow_offset(f, scale)));
+            if (blur.sigma_x > gfx::kNoBlur) out.push_back(gfx::Effect::of(blur));
+            out.push_back(gfx::Effect::of(gfx::Composite{}));
+            out.back().in = content, out.back().in2 = gfx::Effect::kBefore;
         }
-        }
-        out.push_back(gfx::Effect::of(m));
     }
-    return true;
 }
 
 void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale, bool repeat_edge) {
-    const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
+    const gfx::Surface all = gfx::Surface::memory(px, w, h, gfx::Format::Rgba8);
     for (const FilterOp& f : filters) {
         switch (f.kind) {
         case FilterOp::Kind::Blur:
-            gfx::blur(gfx::Surface::memory(px, w, h, gfx::Format::Rgba8), {f.amount * scale, f.amount * scale, repeat_edge ? gfx::Edge::Repeat : gfx::Edge::Zero});
+            gfx::blur(all, {f.amount * scale, f.amount * scale, repeat_edge ? gfx::Edge::Repeat : gfx::Edge::Zero});
             break;
         case FilterOp::Kind::DropShadow:
             drop_shadow(px, w, h, f, scale);
             break;
-        case FilterOp::Kind::Opacity: {
-            const uint32_t a = clamp_u8(f.amount * 255.0f);
-            for (size_t i = 0; i < n * 4u; ++i) px[i] = div255_round(px[i] * a);
+        default:
+            gfx::apply(all, matrix_of(f));
             break;
-        }
-        default: {
-            const ColorMatrix c = color_matrix(f);
-            uint8_t* p = px;
-            for (size_t i = 0; i < n; ++i, p += 4) {
-                if (!p[3]) continue;
-                const float r = p[0], g = p[1], b = p[2], a = p[3];
-                for (int k = 0; k < 3; ++k)
-                    p[k] = clamp_u8(std::min(a, c.m[k * 3] * r + c.m[k * 3 + 1] * g + c.m[k * 3 + 2] * b + c.bias * a));
-            }
-            break;
-        }
         }
     }
 }

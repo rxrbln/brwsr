@@ -1924,8 +1924,14 @@ void test_gl_filtered_layers(Both& t) {
         if (turn != 0.0f) DisplayList::pop_transform_into(dl.cmds);
         return dl;
     };
+    const auto shadow = [](float dx, float dy, float sigma) {
+        FilterOp o = op(K::DropShadow, sigma);
+        o.dx = dx, o.dy = dy, o.color = Color::rgba(40, 10, 90, 190);
+        return o;
+    };
     const FilterList lists[] = {{op(K::Blur, 1.3f)}, {op(K::Blur, 6)}, {op(K::Blur, 25)}, {op(K::Invert, 1), op(K::Blur, 9), op(K::Opacity, 0.6f)},
-                                {op(K::Sepia, 0.8f), op(K::Brightness, 1.4f)}, {op(K::Blur, 3), op(K::HueRotate, 120), op(K::Blur, 12)}};
+                                {op(K::Sepia, 0.8f), op(K::Brightness, 1.4f)}, {op(K::Blur, 3), op(K::HueRotate, 120), op(K::Blur, 12)},
+                                {shadow(14, -9, 0)}, {shadow(-20, 12, 5)}, {op(K::Blur, 2), shadow(6, 30, 11), op(K::Contrast, 0.7f)}, {shadow(4, 4, 3), shadow(-40, 0, 8)}};
     for (const FilterList& filters : lists)
         for (const bool on : {true, false}) {
             t.gl.set_gpu_effects(on);
@@ -1943,6 +1949,12 @@ void test_gl_filtered_layers(Both& t) {
         CHECK(t.same(0, 0, kGlW, kGlH, 3));
     }
     CHECK(t.gl.layers_painted() - painted == 1);
+    painted = t.gl.layers_painted();
+    for (int i = 0; i < 10; ++i) { // so does a shadow that moves
+        t.draw(list({shadow(static_cast<float>(i) * 3.0f, 8, 2.0f + static_cast<float>(i))}, 1.0f, BlendMode::Normal, 0.0f, 7.0f));
+        CHECK(t.same(0, 0, kGlW, kGlH, 3));
+    }
+    CHECK(t.gl.layers_painted() == painted); // the content is the one of the blurs
     // Left to itself it starts in C++, which paints the layer for each sigma, and goes over to shaders
     GlRenderer fresh;
     CHECK(fresh.init());
