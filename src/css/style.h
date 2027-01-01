@@ -218,8 +218,10 @@ struct GridAreaRect {
 
 // With its own comparison: krnl's unordered_map has none
 struct GridAreas : std::unordered_map<std::string, GridAreaRect> {
+    int rows = 0, cols = 0; // also those with only dots
+
     bool operator==(const GridAreas& o) const {
-        if (size() != o.size()) return false;
+        if (size() != o.size() || rows != o.rows || cols != o.cols) return false;
         for (const auto& [name, rect] : *this) {
             const auto it = o.find(name);
             if (it == o.end() || !(it->second == rect)) return false;

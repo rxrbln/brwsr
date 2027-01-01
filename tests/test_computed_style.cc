@@ -367,6 +367,20 @@ void test_svg_width_from_height() {
                "193x54,193x54,193x54,193x54,193x54,193x54,193x54,193x54,193x54,71x20"));
 }
 
+// Names and dots need no space between them, nor do the strings; values are those of Chromium
+void test_grid_areas() {
+    Page p("<body style='margin:0'><div id=a></div><div id=g style='display:grid;width:100px;grid-auto-columns:1fr;grid-template-areas:\". a . .\"'><b id=b style='grid-area:a'>x</b></div>");
+    const std::pair<const char*, const char*> kValues[] = {
+        {R"(". . . . ."".text.picker."".text. . .")", R"(". . . . ." ". text . picker ." ". text . . .")"}, {R"("a...b")", R"("a . b")"}, {R"("a a" "a")", ""}, {R"("a b" "b a")", ""},
+        {R"("")", ""}, {R"("a" "")", ""}, {R"("a b"'c d')", R"("a b" "c d")"}, {R"("a!")", ""}, {R"("...  a")", R"(". a")"}, {R"(". .")", R"(". .")"}, {R"("a a" "a a")", R"("a a" "a a")"},
+        {"none", "none"}, {R"("a" none)", ""}, {R"("1a 2")", R"("1a 2")"}};
+    for (const auto& [set, want] : kValues) {
+        const std::string js = "(() => { const v = `" + std::string(set) + "`; a.style.gridTemplateAreas = ''; if (!CSS.supports('grid-template-areas', v)) return ''; a.style.gridTemplateAreas = v; return getComputedStyle(a).gridTemplateAreas })()";
+        CHECK(p.is(js, want));
+    }
+    CHECK(p.is("b.offsetLeft + ' ' + b.offsetWidth + ' ' + getComputedStyle(g).gridTemplateColumns", "25 25 25px 25px 25px 25px"));
+}
+
 } // namespace
 
 void run_computed_style_tests() {
@@ -377,4 +391,5 @@ void run_computed_style_tests() {
     test_cursors();
     test_svg_sizes();
     test_svg_width_from_height();
+    test_grid_areas();
 }

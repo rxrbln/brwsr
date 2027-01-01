@@ -2839,6 +2839,42 @@ std::string_view single_display(std::string_view val) {
     return root ? "inline-block" : ascii_ieq(inner, "flex") ? "inline-flex" : ascii_ieq(inner, "grid") ? "inline-grid" : "inline-table";
 }
 
+// CSS Grid 7.3: strings of names and dots, each name a rectangle; false if they are not
+bool parse_grid_areas(std::string_view val, GridAreas& out) {
+    GridAreas areas;
+    std::unordered_map<std::string, int> cells;
+    val = trim_view(val);
+    if (val.empty()) return false;
+    for (bool none = ascii_ieq(val, "none"); !none && !val.empty(); val = trim_view(val)) {
+        const size_t end = val[0] == '"' || val[0] == '\'' ? val.find(val[0], 1) : std::string_view::npos;
+        if (end == std::string_view::npos) return false;
+        const std::string_view row = val.substr(1, end - 1);
+        val.remove_prefix(end + 1);
+        const int y = ++areas.rows;
+        int x = 0;
+        for (size_t i = 0; i < row.size();) {
+            const size_t from = i;
+            if (is_ascii_space(row[i])) { ++i; continue; }
+            ++x;
+            while (i < row.size() && row[i] == '.') ++i;
+            if (i > from) continue;
+            while (i < row.size() && (is_ascii_alpha(row[i]) || is_ascii_digit(row[i]) || row[i] == '-' || row[i] == '_' || row[i] == '\\' || static_cast<unsigned char>(row[i]) >= 0x80)) ++i;
+            if (i == from) return false;
+            const std::string name(row.substr(from, i - from));
+            GridAreaRect& r = areas.try_emplace(name, GridAreaRect{y, 1, x, 1}).first->second;
+            r.row_span = y - r.row_start + 1;
+            r.col_span = std::max(r.col_span, x - r.col_start + 1);
+            if (x < r.col_start) return false;
+            ++cells[name];
+        }
+        if (x == 0 || (y > 1 && x != areas.cols)) return false;
+        areas.cols = x;
+    }
+    for (const auto& [name, r] : areas) if (cells[name] != r.row_span * r.col_span) return false;
+    out = std::move(areas);
+    return true;
+}
+
 bool known_keyword(PropId pid, std::string_view val) {
     auto any = [&](std::initializer_list<std::string_view> words) {
         for (std::string_view w : words) if (ascii_ieq(val, w)) return true;
@@ -2854,6 +2890,10 @@ bool known_keyword(PropId pid, std::string_view val) {
                                         "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center"});
     case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end", "match-parent"});
     case PropId::CaptionSide: return any({"top", "bottom"});
+    case PropId::GridTemplateAreas: {
+        GridAreas areas;
+        return parse_grid_areas(val, areas);
+    }
     case PropId::TextBox: case PropId::TextBoxTrim: case PropId::TextBoxEdge: {
         uint8_t trim;
         TextBoxEdge edge;
@@ -3020,47 +3060,6 @@ bool parse_border_spacing(std::string_view val, float& x, float& y, float fp, fl
     x = std::max(0.0f, l[0].resolve(0.0f, fp, root_font, vw, vh));
     y = std::max(0.0f, l[1].resolve(0.0f, fp, root_font, vw, vh));
     return true;
-}
-
-// CSS Grid 2 7.3: a string for each row; a row of dots or a name is a cell. False if the rows differ in length or an area is no rectangle
-bool parse_grid_areas(std::string_view val, GridAreas& out) {
-    std::vector<std::vector<std::string_view>> rows;
-    const auto in_name = [](char c) { return is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '_' || c == '\\' || static_cast<unsigned char>(c) >= 0x80; };
-    for (size_t i = 0; i < val.size();) {
-        const char quote = val[i++];
-        if (is_ascii_space(quote)) continue;
-        if (quote != '"' && quote != '\'') return false;
-        std::vector<std::string_view> cells;
-        for (; i < val.size() && val[i] != quote;) {
-            const size_t start = i;
-            if (is_ascii_space(val[i])) { ++i; continue; }
-            if (val[i] == '.') while (i < val.size() && val[i] == '.') ++i;
-            else while (i < val.size() && in_name(val[i])) ++i;
-            if (i == start) return false;
-            cells.push_back(val.substr(start, i - start));
-        }
-        ++i;
-        if (cells.empty() || (!rows.empty() && rows[0].size() != cells.size())) return false;
-        rows.push_back(std::move(cells));
-    }
-    for (size_t r = 0; r < rows.size(); ++r) {
-        for (size_t c = 0; c < rows[r].size(); ++c) {
-            const std::string_view name = rows[r][c];
-            if (name[0] == '.') continue;
-            if (const auto known = out.find(std::string(name)); known != out.end()) {
-                const GridAreaRect& a = known->second;
-                const int y = static_cast<int>(r) + 1, x = static_cast<int>(c) + 1;
-                if (y < a.row_start || y >= a.row_start + a.row_span || x < a.col_start || x >= a.col_start + a.col_span) return false;
-                continue;
-            }
-            size_t right = c, below = r;
-            while (right < rows[r].size() && rows[r][right] == name) ++right;
-            while (below < rows.size() && rows[below][c] == name) ++below;
-            for (size_t y = r; y < below; ++y) for (size_t x = c; x < right; ++x) if (rows[y][x] != name) return false;
-            out.emplace(std::string(name), GridAreaRect{static_cast<int>(r) + 1, static_cast<int>(below - r), static_cast<int>(c) + 1, static_cast<int>(right - c)});
-        }
-    }
-    return !rows.empty();
 }
 
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
@@ -4483,11 +4482,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         break;
     }
-    case PropId::GridTemplateAreas: {
-        GridAreas areas;
-        if (ascii_ieq(val, "none") || parse_grid_areas(val, areas)) st.grid_areas = std::move(areas);
-        break;
-    }
+    case PropId::GridTemplateAreas: parse_grid_areas(val, st.grid_areas); break;
     case PropId::Grid:
     case PropId::GridTemplate: {
         auto set = [&](PropId id, std::string_view v) { apply_decl(st, parent, id, v, parent_font, root_font, vw, vh, nullptr, budget); };

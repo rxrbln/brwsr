@@ -4291,11 +4291,7 @@ struct LayoutCtx {
     // CSS Grid 8.5: which cells the items get; the lines are those of the flow direction, the cross axis has a known count
     GridPlan plan_grid(const ComputedStyle& st, const std::vector<const Node*>& items, const SubgridTracks* sub = nullptr) const {
         const bool sg_cols = sub && sub->has_cols && !sub->col_w.empty(), sg_rows = sub && sub->has_rows && !sub->row_h.empty();
-        size_t area_cols = 0, area_rows = 0;
-        for (const auto& kv : st.grid_areas) {
-            area_cols = std::max(area_cols, static_cast<size_t>(kv.second.col_start + kv.second.col_span - 1));
-            area_rows = std::max(area_rows, static_cast<size_t>(kv.second.row_start + kv.second.row_span - 1));
-        }
+        const size_t area_cols = static_cast<size_t>(st.grid_areas.cols), area_rows = static_cast<size_t>(st.grid_areas.rows);
         const size_t exp_cols = sg_cols ? sub->col_w.size() : std::max(st.grid_cols.size(), area_cols);
         const size_t exp_rows = sg_rows ? sub->row_h.size() : std::max(st.grid_rows.size(), area_rows);
         const GridAxisLines col_axis{sg_cols && !sub->col_lines.empty() ? &sub->col_lines : &st.grid_col_lines, &st.grid_areas, true, static_cast<int>(exp_cols)};

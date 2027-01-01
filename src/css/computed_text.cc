@@ -175,13 +175,10 @@ std::string grid_line(const GridLine& l) {
 
 // A line of names for each row, a dot where there is no area
 std::string grid_areas(const GridAreas& areas) {
-    std::vector<std::vector<std::string>> cells;
-    size_t columns = 0;
-    for (const auto& [name, r] : areas) columns = std::max(columns, static_cast<size_t>(r.col_start - 1 + r.col_span));
+    std::vector<std::vector<std::string>> cells(static_cast<size_t>(areas.rows), std::vector<std::string>(static_cast<size_t>(areas.cols), "."));
     for (const auto& [name, r] : areas) {
         const size_t top = static_cast<size_t>(r.row_start - 1), left = static_cast<size_t>(r.col_start - 1);
         const size_t bottom = top + static_cast<size_t>(r.row_span), right = left + static_cast<size_t>(r.col_span);
-        if (cells.size() < bottom) cells.resize(bottom, std::vector<std::string>(columns, "."));
         for (size_t y = top; y < bottom; ++y)
             for (size_t x = left; x < right; ++x) cells[y][x] = name;
     }
