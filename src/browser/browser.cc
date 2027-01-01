@@ -1670,6 +1670,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         set_pending_nav_client(_js.active_document_id());
     });
     _js.set_busy_nodes_handler([this](std::vector<uint32_t>& ids) { busy_nodes(ids); });
+    _js.set_task_handler([this] { pause_removed_media(); });
     _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) -> std::string {
         if (!n) return {};
         MediaElementPlayer* mp = ensure_media_player(n);
@@ -2628,7 +2629,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (try_flush_initial_nav()) return true;
         if (!_load_event_pending || mono_ms() >= end || (_is_cancelled && _is_cancelled())) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
-        _js.tick_timers(0.0, kLoadTickMs);
+        run_timers(0.0, kLoadTickMs);
         if (try_flush_initial_nav()) return true;
     }
 
@@ -5567,7 +5568,7 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) break;
         drain_async_fetches();
         if (sync_stylesheets() && _doc) _doc->mark_dirty();
-        _js.tick_timers(20.0, _initial_load_done ? 0 : load_tick_budget_ms());
+        run_timers(20.0, _initial_load_done ? 0 : load_tick_budget_ms());
         drain_async_fetches();
         if (!_initial_load_done && _on_progress && _doc &&
             (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint)) {
@@ -6032,7 +6033,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
             _dirty_present = true;
         }
     }
-    _js.tick_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16, false);
+    run_timers(static_cast<double>(dt) * 1000.0, _headless ? 0 : 16, false);
     _js.run_animation_frame();
     for (const NodeRef& link : std::exchange(_script_links, {}))
         if (link && _doc) execute_javascript_url(link->attr("href"), link);
@@ -6050,6 +6051,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
         if (_headless || _doc->dirty_layout || _doc->dirty_style || !_doc->inserted_scripts.empty()) {
             run_scripts(_doc->root.get());
         }
+        load_inserted_media();
         if (!_iframes.empty()) {
             std::vector<uint32_t> active_iframe_ids;
             active_iframe_ids.reserve(_iframes.size());
@@ -7630,10 +7632,12 @@ void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
     const auto add = [&](const NodeRef& n) { if (n) ids.push_back(n->id); };
     const auto add_waiting = [&](const Document& d) {
         for (const auto& s : d.inserted_scripts) add(s.node);
+        for (const auto* list : {&d.inserted_media, &d.removed_media}) for (const NodeRef& n : *list) add(n);
     };
     if (_doc) add_waiting(*_doc);
     for (const auto& kv : _iframes)
         if (kv.second.doc_keepalive) add_waiting(*kv.second.doc_keepalive);
+    for (const NodeRef& n : _media_to_load) add(n);
     add(_js.current_script());
     for (const auto& kv : _pending_async_scripts) ids.push_back(kv.second.node_id);
     for (const auto& kv : _pending_async_media) ids.push_back(kv.second.node_id);
@@ -7799,6 +7803,47 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
         _js.dispatch_event(node, "play");
         _js.dispatch_event(node, "playing");
     }
+}
+
+static void take_media(std::vector<NodeRef>& from, std::vector<NodeRef>& to) {
+    to.insert(to.end(), from.begin(), from.end());
+    from.clear();
+}
+
+void Browser::run_timers(double advance_ms, int64_t budget_ms, bool run_frames) {
+    pause_removed_media(); // a timer may look whether it has
+    _js.tick_timers(advance_ms, budget_ms, run_frames);
+}
+
+void Browser::pause_removed_media() {
+    if (!_doc) return;
+    std::vector<NodeRef> removed;
+    take_media(_doc->removed_media, removed);
+    for (const auto& kv : _iframes)
+        if (kv.second.doc_keepalive) take_media(kv.second.doc_keepalive->removed_media, removed);
+    for (const NodeRef& n : removed) {
+        const auto it = n && !n->connected ? _media_players.find(n->id) : _media_players.end();
+        if (it == _media_players.end() || !it->second || it->second->paused) continue;
+        it->second->pause();
+        it->second->sync_node_ui(n);
+        _js.dispatch_event(n, "pause");
+    }
+}
+
+// What scripts put into a document since the last step
+void Browser::load_inserted_media() {
+    if (!_doc) return;
+    for (const ResourceScope& scope : resource_scopes()) take_media(scope.doc->inserted_media, _media_to_load);
+    const int64_t deadline = _headless ? mono_ms() + 4000 : 0; // there each load waits for its data
+    size_t done = 0;
+    while (done < _media_to_load.size() && (!deadline || mono_ms() < deadline)) {
+        const NodeRef n = _media_to_load[done++];
+        if (!n) continue;
+        if (n->has_attr("controls")) n->media_ui.has_controls = true;
+        if (ascii_ieq(n->attr("preload"), "none") && !n->has_attr("autoplay")) continue;
+        if (n->has_attr("src") || !n->children.empty()) load_media_element(n, {}, !_headless, true);
+    }
+    _media_to_load.erase(_media_to_load.begin(), _media_to_load.begin() + static_cast<std::ptrdiff_t>(std::min(done, _media_to_load.size())));
 }
 
 void Browser::collect_media_elements(bool allow_remote) {

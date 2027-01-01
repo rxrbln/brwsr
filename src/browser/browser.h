@@ -706,6 +706,10 @@ private:
     MediaElementPlayer* ensure_media_player(Node* node);
     void load_media_element(NodeRef node, std::string_view override_src = {}, bool allow_async = false,
                             bool allow_remote = true);
+    void run_timers(double advance_ms, int64_t budget_ms, bool run_frames = true);
+    void pause_removed_media();
+    void load_inserted_media();
+    std::vector<NodeRef> _media_to_load; // of all documents, in the order they came
     void collect_media_elements(bool allow_remote = true);
     void clamp_scroll(bool allow_overscroll = false);
     void focus_node(NodeRef target);

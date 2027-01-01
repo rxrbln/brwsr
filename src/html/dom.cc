@@ -512,6 +512,15 @@ bool in_svg(const Node* n) {
     return n;
 }
 
+static bool is_media(const Node* n) { return n && (n->tag == "audio" || n->tag == "video"); }
+
+// HTML 4.8.11: it loads from then on, even if it leaves again, but it does not play outside of the document
+static void note_media(Node* n, bool came) {
+    if (!n->owner_doc) return;
+    if (is_media(n)) (came ? n->owner_doc->inserted_media : n->owner_doc->removed_media).emplace_back(n);
+    else if (came && n->tag == "source" && is_media(n->parent) && !n->parent->has_attr("src")) n->owner_doc->inserted_media.emplace_back(n->parent);
+}
+
 static bool has_name(const Node& n) {
     return std::any_of(n.attrs.begin(), n.attrs.end(), [](const auto& a) { return a.first == "id" || a.first == "name"; });
 }
@@ -534,6 +543,7 @@ void Node::set_connected_recursive(bool val) {
                 n->top_layer = false;
             }
             if (n->in_page_objects) leave_page_objects(n);
+            note_media(n, val);
             if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
             if (n->owner_doc && has_name(*n)) ++n->owner_doc->_names_gen;
             if (n->owner_doc && n->tag == "svg") ++n->owner_doc->_svg_gen;

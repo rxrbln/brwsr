@@ -1286,6 +1286,19 @@ void test_shared_frames_are_collected() {
     CHECK(p.expect(p.eval("[node.textContent, node.ownerDocument.nodeType, node.ownerDocument.getElementById('p') === node, node.parentNode.localName].join()"), "text,9,true,body"));
 }
 
+// HTML: a frame that is taken out of the page while it loads is destroyed, so no script of it runs and no event comes
+void test_removed_frame_is_silent() {
+    brwsr::Browser b(800, 600, true);
+    b.load_html("<body><script>var log = []; const box = document.body.appendChild(document.createElement('div')); for (const id of ['a', 'b', 'c']) { const f = document.createElement('iframe'); f.id = id;"
+                "f.srcdoc = '<script>parent.log.push(\"in ' + id + '\"); if (\"' + id + '\" === \"c\") parent.document.getElementById(\"c\").remove()<' + '/script>'; f.onload = () => { log.push(id); if (id === 'a') b.remove(); }; box.append(f); }</script></body>",
+                brwsr::Url::parse("http://127.0.0.1:1/page"));
+    for (int i = 0; i < 10; ++i) b.tick_frame(true, 0.016f);
+    std::string got;
+    CHECK(b.js_engine().eval("log.join()", &got));
+    if (got != "in a,a,in c") std::fprintf(stderr, "  got: %s\n", got.c_str());
+    CHECK(got == "in a,a,in c");
+}
+
 // The scripts of a page run before those of the frames below them, and a frame is there with DOMContentLoaded
 void test_frame_after_scripts() {
     const std::string frame = "<script>try { parent.log.push(ID + ' ' + typeof parent.above + ' ' + parent.eval('typeof lexical')); } catch (e) { } try { parent.postMessage(ID, '*'); } catch (e) { }</script>";
@@ -1677,6 +1690,7 @@ void run_frame_tests() {
     test_frame_leaves_nothing();
     test_shared_frames_are_collected();
     test_iframe_properties();
+    test_removed_frame_is_silent();
     test_frame_after_scripts();
     test_kept_parts_of_frames();
     test_frame_jobs_end();

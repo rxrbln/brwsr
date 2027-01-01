@@ -382,6 +382,7 @@ struct DomBridge {
     bool viewport_resized = false, viewport_scrolled = false; // events of visualViewport for the next frame
     JsEngine::MediaOpHandler* media_op_handler = nullptr;
     JsEngine::BusyNodesHandler* busy_nodes = nullptr;
+    JsEngine::TaskHandler* before_task = nullptr;
     std::shared_ptr<struct RemovedTrees> removed_trees; // while a collection runs
     JsEngine::MediaAppendHandler* media_append_handler = nullptr;
     JsEngine::AudioDecodeHandler* audio_decode_handler = nullptr;
@@ -26815,6 +26816,7 @@ struct JsEngine::Impl {
     JsEngine::ObserverHandlers observer_handlers;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::BusyNodesHandler busy_nodes;
+    JsEngine::TaskHandler before_task;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
     JsEngine::AudioPushHandler audio_push_handler;
@@ -27310,6 +27312,10 @@ void JsEngine::set_busy_nodes_handler(BusyNodesHandler fn) {
     _impl->busy_nodes = std::move(fn);
 }
 
+void JsEngine::set_task_handler(TaskHandler fn) {
+    _impl->before_task = std::move(fn);
+}
+
 void JsEngine::set_navigate_handler(NavigateHandler fn) {
     _impl->navigate_handler = std::move(fn);
 }
@@ -27489,6 +27495,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.observer_handlers = &observer_handlers;
     st->bridge.media_op_handler = &media_op_handler;
     st->bridge.busy_nodes = &busy_nodes;
+    st->bridge.before_task = &before_task;
     st->bridge.media_append_handler = &media_append_handler;
     st->bridge.audio_decode_handler = &audio_decode_handler;
     st->bridge.audio_push_handler = &audio_push_handler;
@@ -29765,6 +29772,8 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
         for (int fired = 0; fired < kMaxTimersPerTick; ++fired) {
             const double now_ms = vmNowMs();
             if (br.detached || now_ms >= loop_deadline) break;
+            if (br.before_task && *br.before_task) (*br.before_task)();
+            if (br.detached) break;
             const double fetch_wait = br.virtual_time ? fetch_wait_ms(br, now_ms) : 0.0;
             if (fetch_wait > 0.0) {
                 --fired; // the callbacks of a waiting tick are limited by time only
@@ -29926,6 +29935,7 @@ void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
 void JsEngine::set_media_op_handler(MediaOpHandler) {}
 void JsEngine::set_busy_nodes_handler(BusyNodesHandler) {}
+void JsEngine::set_task_handler(TaskHandler) {}
 void JsEngine::set_media_append_handler(MediaAppendHandler) {}
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}
 void JsEngine::set_audio_push_handler(AudioPushHandler) {}

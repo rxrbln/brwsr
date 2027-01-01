@@ -3286,6 +3286,33 @@ void test_loading_elements_stay() {
     CHECK(got.find("\nremoved\n") < got.find("\nscript\n") && got.find("\nremoved\n") < got.find("\nsound\n"));
 }
 
+// Media that scripts put into a document as markup loads, in frames, too; the load goes on when the element leaves, its sound stops
+void test_inserted_media() {
+    std::string wav("RIFF\x24\x1f\0\0WAVEfmt \x10\0\0\0\1\0\1\0\x40\x1f\0\0\x40\x1f\0\0\1\0\x08\0data\0\x1f\0\0", 44);
+    wav.append(0x1f00, '\x80');
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 9, "GET /page") == 0)
+            return html("<body><div id=box></div><iframe id=f srcdoc='<p>x</p>'></iframe><script>const note = (el, name) => { for (const t of ['loadedmetadata', 'pause']) el.addEventListener(t, () => console.log(name + ' ' + t)); return el; };"
+                        "onload = () => setTimeout(() => { box.innerHTML = '<video src=/a></video><audio preload=none src=/none></audio><video></video>'; note(box.firstChild, 'markup');"
+                        "const late = note(box.lastChild, 'source'); setTimeout(() => { late.innerHTML = '<source src=/b>'; }, 30);"
+                        "const d = document.getElementById('f').contentDocument; d.body.innerHTML = '<video src=/c></video>'; note(d.body.firstChild, 'frame');"
+                        "const gone = note(box.appendChild(document.createElement('video')), 'gone'); gone.addEventListener('loadedmetadata', () => { gone.play(); gone.remove(); setTimeout(() => console.log('paused ' + gone.paused), 100); }); gone.src = '/d'; }, 20);</script>");
+        return "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " + std::to_string(wav.size()) + "\r\n\r\n" + wav;
+    });
+    for (const bool headless : {true, false}) {
+        Browser b(800, 600, headless);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/page")));
+        std::string got = console_until(b, "\npaused true\n");
+        for (int i = 0; i < 100 && (!has(got, "source loaded") || !has(got, "markup loaded") || !has(got, "frame loaded")); ++i) {
+            ::usleep(5000);
+            got = console_until(b, "\n");
+        }
+        for (const char* line : {"markup loadedmetadata", "source loadedmetadata", "frame loadedmetadata", "gone loadedmetadata", "gone pause", "paused true"}) CHECK(line_in(got, line));
+        CHECK(srv.requests("GET /none").empty());
+    }
+}
+
 // The address of a collected wrapper may go to any new object: that one must not stand for the node
 void test_node_identity_after_gc() {
     TestServer srv([](const std::string&) {
@@ -4152,6 +4179,7 @@ void run_net_tests() {
     test_node_identity_after_gc();
     test_script_removed_at_once();
     test_loading_elements_stay();
+    test_inserted_media();
     test_closed_shadow_root();
     test_media_src();
     test_ready_states();

@@ -445,6 +445,8 @@ struct Document {
     std::vector<InsertedScript> inserted_scripts; // those that did not run yet
     std::vector<std::string> inserted_policies;   // of <meta http-equiv=content-security-policy>, not in force yet
     uint32_t policy_count = 0;                    // all that came so far
+    std::vector<NodeRef> inserted_media; // <audio> and <video> that came in, or got a <source>, and have to load
+    std::vector<NodeRef> removed_media;  // that have to pause
     std::unordered_set<std::string> defined_custom_elements;
     std::vector<std::string> adopted_css; // CSS text from document.adoptedStyleSheets
     std::string referrer;                 // document.referrer
