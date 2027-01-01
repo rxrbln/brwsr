@@ -190,6 +190,25 @@ public:
         std::vector<uint64_t> numbers;              // For
     };
     using FontHandler = std::function<uint64_t(Document& doc, FontQuery& q)>;
+    struct BoxSizes {
+        float left = 0.0f, top = 0.0f;              // padding
+        float width = 0.0f, height = 0.0f;          // of the content
+        float border_w = 0.0f, border_h = 0.0f;     // with padding and borders
+        bool vertical = false;
+    };
+    struct RootMargin { float value = 0.0f; bool percent = false; };
+    struct Intersection {
+        Rect target, part; // in the viewport of the document of the target
+        Rect root;         // with the margins
+        bool meets = false;
+        bool root_known = true; // a page must not learn the size of one of another origin
+    };
+    struct ObserverHandlers {
+        std::function<bool(Node& n, BoxSizes& out)> sizes; // false without a box
+        // root: an element, the root node of a document or null for the viewport; margins: top, right, bottom, left.
+        // False without a box, or if the root does not contain it
+        std::function<bool(Node& target, Node* root, const RootMargin (&margins)[4], Intersection& out)> intersection;
+    };
     using ComputedStyleQuery = std::function<bool(Node* n, std::string_view prop, std::string_view pseudo, std::string& out_value)>;
     using EnumerateDevicesHandler = std::function<std::string()>;
     using CaptureOpenHandler = std::function<bool(std::string_view stream_id, bool want_video, bool want_audio, bool is_screen)>;
@@ -242,6 +261,7 @@ public:
     void set_scroll_handlers(ScrollHandlers handlers);
     void set_animation_handlers(AnimationHandlers handlers);
     void set_font_handler(FontHandler fn);
+    void set_observer_handlers(ObserverHandlers handlers);
     void set_computed_style_query(ComputedStyleQuery fn);
     void set_enumerate_devices_handler(EnumerateDevicesHandler fn);
     void set_capture_open_handler(CaptureOpenHandler fn);
@@ -268,7 +288,8 @@ public:
     void drain_console_logs(std::vector<std::string>& out);
     void sync_visual_viewport(float offset_x, float offset_y, float page_x, float page_y,
                               float width, float height, float scale);
-    void notify_layout_and_scroll(float scroll_x, float scroll_y, float view_w, float view_h);
+    void layout_changed(); // or something was scrolled
+    void run_observers();  // ResizeObserver and IntersectionObserver, if something changed since the last time
     bool eval(std::string_view code, std::string* out_result = nullptr, std::string* out_error = nullptr,
               std::string_view script_url = {});
     bool eval_module(std::string_view code, std::string_view module_url,

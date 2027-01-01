@@ -501,6 +501,9 @@ private:
     std::shared_ptr<const BlockingRegions> _wheel_blocking, _touch_blocking;
     // Scrolling by scripts; see JsEngine::ScrollHandlers
     bool scroll_metrics(Node& n, JsEngine::ScrollMetrics& out);
+    // For scripts that observe elements; see JsEngine::ObserverHandlers
+    bool box_sizes(Node& n, JsEngine::BoxSizes& out);
+    bool intersection(Node& target, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out);
     bool offset_from(Node& n, Node* parent, float& x, float& y);
     void scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how);
     void scroll_into_view(Node& n, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how);

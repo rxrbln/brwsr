@@ -278,6 +278,7 @@ void Browser::move_animated_boxes() {
     _content_w = std::max(_layout->border_box.w, _layout->scroll_w);
     _content_h = std::max(_layout->border_box.h, _layout->scroll_h);
     _layout_notified = false; // observers and regions that scroll go by the new places
+    _js.layout_changed();
 }
 
 // Stands still within a frame, but does not stay behind when there was none for long

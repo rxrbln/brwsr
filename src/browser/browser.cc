@@ -751,8 +751,9 @@ void Browser::sync_js_visual_viewport() {
         _told_scroll_y = _scroll_y;
         note_scrolled(_doc->root.get(), _instant_scroll || _headless);
     }
+    _js.layout_changed();
     if (_js.script_running()) _layout_notified = false; // update() tells the observers
-    else if (_layout) _js.notify_layout_and_scroll(_scroll_x, _scroll_y, view_w / z, view_h / z);
+    else if (_layout) _js.run_observers();
 }
 
 void Browser::screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const {
@@ -1853,6 +1854,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                                 [this](uint64_t id, JsEngine::ScriptAnimation&& a) { return set_script_animation(id, std::move(a)); },
                                 [this](uint64_t id) { drop_script_animation(id); }});
     _js.set_font_handler([this](Document& doc, JsEngine::FontQuery& q) { return script_font(doc, q); });
+    _js.set_observer_handlers({[this](Node& n, JsEngine::BoxSizes& out) { return box_sizes(n, out); },
+                               [this](Node& n, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out) { return intersection(n, root, margins, out); }});
     _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
         // Disconnected elements have no rendered box or document style; never trigger a full restyle for them.
@@ -2638,7 +2641,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     }
 
     // Post-layout settle pass: update() triggers IntersectionObserver/ResizeObserver via
-    // notify_layout_and_scroll(); pump resulting timers/debouncers BEFORE slow remote
+    // run_observers(); pump resulting timers/debouncers BEFORE slow remote
     // iframes run so main-document UI (e.g. Polymer dom-if/consent modals) always settles.
     {
         if (_js.has_pending_work() || _http.has_pending_async() ||
@@ -3066,6 +3069,7 @@ void Browser::layout_page() {
         _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
     }
     _fresh_containers = false;
+    _js.layout_changed();
 }
 
 void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) {
@@ -3077,6 +3081,7 @@ void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) 
         doc.dirty_style = doc.has_subtree_dirty_style = false;
         st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
     }
+    _js.layout_changed();
 }
 
 // Brings style and layout up to date if, and only if, something changed
@@ -3341,6 +3346,105 @@ const LayoutBox* Browser::flushed_layout(Node& n, IframeState** frame) {
     auto* fr = const_cast<IframeState*>(frame_of(&n));
     if (frame) *frame = fr;
     return fr ? fr->layout.get() : nullptr;
+}
+
+bool Browser::box_sizes(Node& n, JsEngine::BoxSizes& out) {
+    const LayoutBox* layout = n.connected ? flushed_layout(n) : nullptr;
+    const LayoutBox* box = layout ? layout->find_box(&n) : nullptr;
+    if (!box || box->inline_fragment) return false;
+    out = {box->pad_l, box->pad_t, box->content_box.w, box->content_box.h, box->border_box.w, box->border_box.h, box->style.writing_mode != WritingMode::HorizontalTb};
+    return true;
+}
+
+// Intersection Observer 3.2.7: the target is cut by all that clips it, up to the root
+bool Browser::intersection(Node& target, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out) {
+    IframeState* fr = nullptr;
+    const LayoutBox* layout = target.connected ? flushed_layout(target, &fr) : nullptr;
+    if (!layout || !layout->screen_rect(&target, out.target) || (root && root->owner_doc != target.owner_doc)) return false;
+    const float z = std::max(0.1f, _zoom);
+    const Rect window{0.0f, 0.0f, static_cast<float>(std::max(1, _w)) / z, std::max(1.0f, static_cast<float>(_h) - chrome_height()) / z};
+    const auto port_of = [&](const IframeState* f) { return f ? Rect{0.0f, 0.0f, static_cast<float>(f->width), static_cast<float>(f->height)} : window; };
+    const auto in_view = [&](Rect r, const Node* n) { // the layout does not know how far the page or frame is scrolled
+        float sx = fr ? 0.0f : _scroll_x, sy = fr ? fr->scroll_y : _scroll_y;
+        scrolled_by(*layout, fr ? fr->styles : _styles, n, sx, sy);
+        r.x -= sx;
+        r.y -= sy;
+        return r;
+    };
+    out.part = out.target = in_view(out.target, &target);
+    out.meets = true;
+    const auto clip = [&](const Rect& by) { // edges that touch do meet
+        Rect& p = out.part;
+        const float x0 = std::max(p.x, by.x), y0 = std::max(p.y, by.y), x1 = std::min(p.x + p.w, by.x + by.w), y1 = std::min(p.y + p.h, by.y + by.h);
+        out.meets = out.meets && x1 >= x0 && y1 >= y0;
+        p = out.meets ? Rect{x0, y0, x1 - x0, y1 - y0} : Rect{};
+    };
+    const auto at_root = [&](const Rect& port) {
+        float m[4];
+        for (int i = 0; i < 4; ++i) m[i] = margins[i].percent ? std::trunc((i % 2 ? port.w : port.h) * margins[i].value / 100.0f) : margins[i].value;
+        out.root = {port.x - m[3], port.y - m[0], std::max(0.0f, port.w + m[1] + m[3]), std::max(0.0f, port.h + m[0] + m[2])};
+        clip(out.root);
+    };
+    // CSS Overflow 3.3: that of <html>, or else of <body>, is the one of the viewport
+    const auto gives_overflow_away = [&](const Node& p) {
+        if (p.tag == "html") return true;
+        const ComputedStyle* html = p.tag == "body" && p.parent ? style_of(*p.parent) : nullptr;
+        return html && html->overflow_x == Overflow::Visible && html->overflow_y == Overflow::Visible;
+    };
+    float dx = 0.0f, dy = 0.0f; // from the viewport of the target to that of n
+    const Node* n = &target;
+    for (;;) {
+        const ComputedStyle* st = style_of(*n);
+        Position place = st ? st->position : Position::Static;
+        for (const Node* p = n; (p = flat_parent(p)) && !p->is_document();) {
+            const LayoutBox* box = p->is_element() ? layout->find_box(p) : nullptr;
+            if (!box || box->inline_fragment) {
+                if (p == root) return false;
+                const ComputedStyle* ps = style_of(*p);
+                if (place == Position::Absolute && ps && ps->position != Position::Static) place = ps->position;
+                continue;
+            }
+            const bool holds = (place != Position::Fixed && (place != Position::Absolute || box->style.position != Position::Static)) || contains_fixed(p, box->style);
+            if (!holds) {
+                if (p == root) return false;
+                continue;
+            }
+            Rect r;
+            const bool clips = !gives_overflow_away(*p) && visible_part(*box, r);
+            if (p == root) {
+                at_root(in_view(page_mapping(*box).bounds(clips ? r : box->border_box), p));
+                return true;
+            }
+            if (clips) clip(in_view(page_mapping(*box).bounds(r), p));
+            place = box->style.position;
+        }
+        if (root) {
+            if (root != root->owner_doc->root.get()) return false;
+            at_root(port_of(fr));
+            return true;
+        }
+        if (!fr) break;
+        // On in the document around the frame
+        clip(port_of(fr));
+        Node* element = nullptr;
+        const LayoutBox* box = frame_of(n, &element) && _layout ? _layout->find_box(element) : nullptr;
+        if (!box) return false;
+        if (!fr->page_csp && fr->url.origin() != _current_url.origin()) out.root_known = false;
+        n = element;
+        layout = _layout.get();
+        fr = nullptr;
+        const Rect inner = in_view(box->content_box, n);
+        out.part.x += inner.x;
+        out.part.y += inner.y;
+        dx += inner.x;
+        dy += inner.y;
+    }
+    at_root(window);
+    if (out.meets) {
+        out.part.x -= dx;
+        out.part.y -= dy;
+    }
+    return true;
 }
 
 // CSSOM View: <html>, or <body> in quirks mode. A <body> that scrolls inside of <html> is laid out as the page, too.
@@ -5896,9 +6000,7 @@ void Browser::update_page(bool load_page_iframes) {
             update_find_matches(false);
         }
         _layout_notified = true;
-        _js.notify_layout_and_scroll(_scroll_x, _scroll_y,
-                                     static_cast<float>(_w) / std::max(0.1f, _zoom),
-                                     std::max(1.0f, static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom));
+        _js.run_observers();
         if (!_doc) return;
         for (int pass = 0; pass < 2 && (_doc->needs_style_recompute() || _doc->dirty_layout || _layout_node_died || layout_has_dead_nodes()); ++pass) {
             if (_layout_node_died) _doc->dirty_layout = true;

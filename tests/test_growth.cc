@@ -52,20 +52,31 @@ void test_observed_once() {
     for (const char* type : {"IntersectionObserver", "ResizeObserver"}) {
         Page p("<div id=box></div>");
         size_t asked = 0;
-        p.b.js_engine().set_layout_rect_query([&](Node*, float& x, float& y, float& w, float& h, bool, std::vector<Rect>*) {
-            ++asked;
-            x = y = 0.0f;
-            w = h = 10.0f;
-            return true;
-        });
+        p.b.js_engine().set_observer_handlers({[&](Node&, JsEngine::BoxSizes& out) {
+                                                   ++asked;
+                                                   out.width = out.height = 10.0f;
+                                                   return true;
+                                               },
+                                               [&](Node&, Node*, const JsEngine::RootMargin (&)[4], JsEngine::Intersection& out) { return ++asked, out.meets = true; }});
+        // Resize observers look once more for what the callbacks changed
+        const size_t looks = type[0] == 'R' ? 2 : 1;
+        const auto frame = [&] {
+            asked = 0;
+            p.b.update();
+            p.b.js_engine().run_observers();
+            return asked;
+        };
         p.eval("var seen = 0, calls = 0; for (let i = 0; i < 300; i++) box.append(document.createElement('p'));"
                "var o = new " + std::string(type) + "(l => { calls++; seen += l.length; }); for (const e of box.children) o.observe(e);");
-        CHECK(asked == 300 && p.expect("calls + ' ' + seen", "1 300"));
-        // One more: the others are not asked again. Those that went away are not seen.
+        CHECK(frame() == 300 * looks && p.expect("calls + ' ' + seen", "1 300"));
+        CHECK(frame() == 0);
+        // Those that went away are not seen
         p.eval("var [a, b, c] = box.children; o.disconnect(); o.observe(a); o.observe(b); o.unobserve(a); o.observe(c); o.unobserve(c); o.observe(c)");
-        CHECK(asked == 302 && p.expect("calls + ' ' + seen", "2 302"));
+        CHECK(frame() == 2 * looks && p.expect("calls + ' ' + seen", "2 302"));
+        p.eval("o.observe(b)");
+        CHECK(frame() == 0 && p.expect("calls + ' ' + seen", "2 302"));
         p.eval("o.observe(a)");
-        CHECK(asked == 303 && p.expect("calls + ' ' + seen", "3 303"));
+        CHECK(frame() == 3 * looks && p.expect("calls + ' ' + seen", "3 303"));
     }
 }
 

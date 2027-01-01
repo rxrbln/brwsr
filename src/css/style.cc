@@ -6527,6 +6527,12 @@ StyleMap compute_hidden_styles(const Document& doc, const Node* n, const std::ve
     return out;
 }
 
+const Node* flat_parent(const Node* n) {
+    if (n->parent && n->parent->shadow_root)
+        if (const Node* slot = find_assigned_slot(n->parent, n)) return slot;
+    return style_parent(n);
+}
+
 void compute_styles_subtree(const Document& doc, const Node* subtree_root,
                             const std::vector<Stylesheet>& author_sheets,
                             const MediaEnv& env, StyleMap& styles,

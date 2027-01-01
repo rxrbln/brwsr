@@ -16,4 +16,7 @@ namespace brwsr {
 // and CSS Backgrounds & Borders L3 §2.11.2 instead of defaulting to opaque white.
 void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas = false);
 
+// What a box leaves visible of its children, in the coordinates of the layout; false if that is all
+bool visible_part(const LayoutBox& box, Rect& out);
+
 } // namespace brwsr

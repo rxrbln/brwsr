@@ -1459,6 +1459,11 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
 } // namespace
 
+bool visible_part(const LayoutBox& box, Rect& out) {
+    CornerRadii radii;
+    return box_clip_rect(box, out, radii);
+}
+
 void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas) {
     out.cmds.clear();
     out.sticky_layers.clear();

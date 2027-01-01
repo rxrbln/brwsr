@@ -578,6 +578,8 @@ struct ComputedStyle {
         return !transforms.empty() || !own_translate.empty() || !own_rotate.empty() || !own_scale.empty();
     }
 
+    // Boxes with a fixed position inside are placed by this one (CSS Transforms 2, 3; Filter Effects 1, 5)
+    bool contains_fixed() const { return has_any_transform() || makes_3d_space() || filters || backdrop_blur > 0.0f || contain_layout; }
     // Like a transform it is a stacking context and contains the boxes with a fixed position
     bool makes_3d_space() const { return perspective >= 0.0f || preserve_3d; }
 
@@ -770,6 +772,9 @@ void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float 
 // Counter value or symbol in a list style; a marker also has the separator behind a number.
 std::string format_counter(int value, ListStyle style);
 std::string list_marker_text(int ordinal, ListStyle style);
+
+// The node around it in the flat tree: a slot, or the host of a shadow tree
+const Node* flat_parent(const Node* n);
 
 enum class StyleChange : uint8_t { None, Paint, Layout };
 StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b);

@@ -281,6 +281,12 @@ struct DomBridge {
     JsEngine::ScrollHandlers* scrolling = nullptr;
     JsEngine::AnimationHandlers* animations = nullptr;
     JsEngine::FontHandler* font_handler = nullptr;
+    JsEngine::ObserverHandlers* observer_handlers = nullptr;
+    bool observing = false;       // a ResizeObserver or IntersectionObserver has a target
+    bool observers_fresh = false; // one that was not looked at, or that has to be told in the next frame
+    bool observers_running = false;
+    bool left_dirty = false;      // the document still was after the last look: it has no layout
+    uint64_t seen_layout = 0;     // EngineState::layout_serial of the last look
     struct Scrolled { NodeRef target; bool moved, ended; };
     std::vector<Scrolled> scrolled; // for the next frame
     bool viewport_resized = false, viewport_scrolled = false; // events of visualViewport for the next frame
@@ -474,6 +480,7 @@ struct EngineState {
     DomBridge* running = nullptr; // whose scripts run now
     DomBridge* page = nullptr;    // null between the pages
     double task_limit_ms = 60000.0;
+    uint64_t layout_serial = 1; // raised by each layout and scrolling
     FrameRouter<RuntimeState> runtimes;
     RealmHub hub;
     std::unordered_map<uint32_t, FrameWindow> windows; // by number, which is never used twice
@@ -3373,6 +3380,8 @@ struct ContextScope {
     ContextScope& operator=(const ContextScope&) = delete;
 };
 
+bool is_dirty(const DomBridge& br) { return br.doc && (br.doc->needs_style_recompute() || br.doc->dirty_layout); }
+
 // Scripts of this runtime run now, until the host or another runtime goes on
 struct RunningScope {
     DomBridge** const slot;
@@ -5579,6 +5588,18 @@ constexpr const char* kWebApiPrelude = R"JS(
       _setAttribute(this, 'class', String(v === null || v === undefined ? '' : v));
     }
     getBBox() {
+      if (this.localName === 'g' || this.localName === 'a') {
+        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+        for (const ch of this.children) {
+          if (typeof ch.getBBox !== 'function') continue;
+          const b = ch.getBBox();
+          x0 = Math.min(x0, b.x);
+          y0 = Math.min(y0, b.y);
+          x1 = Math.max(x1, b.x + b.width);
+          y1 = Math.max(y1, b.y + b.height);
+        }
+        return x0 === Infinity ? { x: 0, y: 0, width: 0, height: 0 } : { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
+      }
       const f = (k) => { const v = parseFloat(_getAttribute(this, k)); return isFinite(v) ? v : 0; };
       if (this.localName === 'circle') {
         const cx = f('cx'), cy = f('cy'), r = f('r');
@@ -5596,6 +5617,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       return { x: f('x'), y: f('y'), width: f('width'), height: f('height') };
     }
   }
+  const _bBox = SVGElement.prototype.getBBox;
   class SVGGraphicsElement extends SVGElement {}
   class SVGSVGElement extends SVGGraphicsElement {}
   const _dataOffset = (d, at) => {
@@ -11026,33 +11048,6 @@ R"JS(
     }
   };
 
-  function _parseRootMargin(str, rw, rh) {
-    const parts = String(str || '0px').trim().split(/\s+/).filter(Boolean);
-    if (parts.length === 0) return [0, 0, 0, 0];
-    const raw = parts.length === 1 ? [parts[0], parts[0], parts[0], parts[0]]
-              : parts.length === 2 ? [parts[0], parts[1], parts[0], parts[1]]
-              : parts.length === 3 ? [parts[0], parts[1], parts[2], parts[1]]
-              : [parts[0], parts[1], parts[2], parts[3]];
-    const toPx = (s, ref) => {
-      if (s.endsWith('%')) {
-        const v = parseFloat(s);
-        return isFinite(v) ? (ref * v * 0.01) : 0;
-      }
-      const v = parseFloat(s);
-      return isFinite(v) ? v : 0;
-    };
-    return [toPx(raw[0], rh), toPx(raw[1], rw), toPx(raw[2], rh), toPx(raw[3], rw)];
-  }
-
-  function _composedContains(ancestor, node) {
-    let cur = node;
-    while (cur) {
-      if (cur === ancestor) return true;
-      cur = cur.parentNode || cur.host || null;
-    }
-    return false;
-  }
-
   class IntersectionObserverEntry {
     constructor(init) {
       const o = init || {};
@@ -11114,127 +11109,149 @@ R"JS(
   G.ResizeObserverEntry = ResizeObserverEntry;
   G.MutationRecord = MutationRecord;
 
-  // The first look at new targets; those seen before are checked once per frame
-  function _observeSoon(obs, target, evaluate) {
-    obs._fresh.push(target);
-    if (obs._fresh.length > 1) return;
-    _sys.queueMicrotask(() => {
-      const fresh = new Set(obs._fresh);
-      obs._fresh = [];
-      evaluate(Array.from(fresh, (t) => [t, obs._targets.get(t)]).filter((e) => e[1]));
-    });
+  // Observers of both kinds go in the order in which they were made
+  let _observerCount = 0, _observersToCall = [], _resizeDepth = 0, _resizing = true;
+  const _inOrder = (set) => Array.from(set).sort((a, b) => a._order - b._order);
+  const _observe = (look) => _H.__brwsr_observing(_resizeObservers.size + _intersectionObservers.size > 0, look);
+  const _isElement = (n) => !!n && typeof n === 'object' && n.nodeType === 1;
+  const _needElement = (n, type, method) => {
+    if (!_isElement(n)) throw new TypeError("Failed to execute '" + method + "' on '" + type + "': parameter 1 is not of type 'Element'.");
+  };
+  const _treeDepth = (n) => {
+    let depth = 0;
+    for (; n; n = n.parentNode || n.host) depth++;
+    return depth;
+  };
+  const _svgNs = 'http://www.w3.org/2000/svg';
+  const _noBox = [0, 0, 0, 0, 0, 0, 0];
+
+  // [padding left, top, content width, height, border box width, height, vertical]
+  function _boxSizes(target) {
+    if (target.namespaceURI === _svgNs && target.isConnected && !(target.localName === 'svg' && !(target.parentNode && target.parentNode.namespaceURI === _svgNs))) {
+      const b = _bBox.call(target);
+      return [0, 0, b.width, b.height, b.width, b.height, 0];
+    }
+    return _H.__brwsr_box_sizes(target) || _noBox;
   }
 
-  function _evalIntersection(obs, targets, vw, vh, fromLayout) {
-    if (typeof _H.__brwsr_layout_rect !== 'function') return;
-    let baseRect;
-    const hasElemRoot = !!(obs.root && obs.root !== G.document);
-    if (hasElemRoot) {
-      const rawRoot = _H.__brwsr_layout_rect(obs.root, true);
-      if (!rawRoot) return;
-      baseRect = new DOMRect(rawRoot[0], rawRoot[1], rawRoot[2], rawRoot[3]);
-    } else {
-      baseRect = new DOMRect(0, 0, vw, vh);
-    }
-    const m = _parseRootMargin(obs.rootMargin, baseRect.width, baseRect.height);
-    const rl = baseRect.left - m[3];
-    const rt = baseRect.top - m[0];
-    const rr = baseRect.right + m[1];
-    const rb = baseRect.bottom + m[2];
-    const rootRect = new DOMRect(rl, rt, Math.max(0, rr - rl), Math.max(0, rb - rt));
-    const rootValid = (rr >= rl && rb >= rt);
-    const entries = [];
-    for (const [target, state] of targets) {
-      const raw = _H.__brwsr_layout_rect(target, true);
-      if (!raw) {
-        if (!fromLayout) continue;
-        if (!state.had || state.isIntersecting) {
-          state.had = true;
-          state.isIntersecting = false;
-          state.ratio = 0;
-          state.thresholdIndex = 0;
-          entries.push(new IntersectionObserverEntry({
-            target: target,
-            isIntersecting: false,
-            intersectionRatio: 0,
-            boundingClientRect: new DOMRect(0, 0, 0, 0),
-            rootBounds: rootRect,
-            intersectionRect: new DOMRect(0, 0, 0, 0),
-            time: G.performance ? G.performance.now() : 0
-          }));
+  // Resize Observer 3.4.1, 3.4.3: what changed deeper in the tree than what was told last; the rest waits for the next frame
+  function _gatherResized() {
+    let shallowest = Infinity, skipped = false;
+    for (const obs of _inOrder(_resizeObservers)) {
+      const found = [];
+      for (const [target, state] of obs._targets) {
+        const s = _boxSizes(target), px = [Math.round(s[2] * _dpr), Math.round(s[3] * _dpr)];
+        const [w, h] = state.box === 'border-box' ? [s[4], s[5]] : state.box === 'content-box' ? [s[2], s[3]] : px;
+        if (state.w === w && state.h === h) continue;
+        const depth = _treeDepth(target);
+        if (depth <= _resizeDepth) {
+          skipped = true;
+          continue;
         }
-        continue;
-      }
-      const br = new DOMRect(raw[0], raw[1], raw[2], raw[3]);
-      const inRoot = !hasElemRoot || _composedContains(obs.root, target);
-      const ix0 = Math.max(br.left, rl);
-      const iy0 = Math.max(br.top, rt);
-      const ix1 = Math.min(br.right, rr);
-      const iy1 = Math.min(br.bottom, rb);
-      const iw = Math.max(0, ix1 - ix0);
-      const ih = Math.max(0, iy1 - iy0);
-      const isInt = inRoot && rootValid && (ix1 >= ix0 && iy1 >= iy0) &&
-        (iw > 0 || ih > 0 || (br.width === 0 && br.height === 0 && br.left >= rl && br.left <= rr && br.top >= rt && br.top <= rb));
-      const area = br.width * br.height;
-      const ratio = !isInt ? 0 : (area > 0 ? Math.min(1, Math.max(0, (iw * ih) / area)) : 1);
-      let tIdx = 0;
-      if (isInt) {
-        const ths = obs.thresholds || [0];
-        for (let i = 0; i < ths.length; i++) {
-          if (ths[i] === 0 ? true : ratio >= ths[i]) tIdx = i + 1;
-        }
-      }
-      const prevTIdx = (state.thresholdIndex !== undefined) ? state.thresholdIndex : -1;
-      if (!state.had || state.isIntersecting !== isInt || prevTIdx !== tIdx || Math.abs(state.ratio - ratio) >= 0.01) {
-        state.had = true;
-        state.isIntersecting = isInt;
-        state.ratio = ratio;
-        state.thresholdIndex = tIdx;
-        entries.push(new IntersectionObserverEntry({
+        shallowest = Math.min(shallowest, depth);
+        const size = (bw, bh) => [s[6] ? { inlineSize: bh, blockSize: bw } : { inlineSize: bw, blockSize: bh }];
+        found.push([target, state, w, h, new ResizeObserverEntry({
           target: target,
-          isIntersecting: isInt,
+          contentRect: new DOMRect(s[0], s[1], s[2], s[3]),
+          borderBoxSize: size(s[4], s[5]),
+          contentBoxSize: size(s[2], s[3]),
+          devicePixelContentBoxSize: size(px[0], px[1])
+        })]);
+      }
+      if (found.length > 0) _observersToCall.push([obs, found]);
+    }
+    if (shallowest !== Infinity) _resizeDepth = shallowest;
+    return skipped;
+  }
+
+  // Intersection Observer 3.2.8: an entry for each target that got to another threshold
+  function _gatherIntersections() {
+    const time = G.performance ? G.performance.now() : 0;
+    for (const obs of _inOrder(_intersectionObservers)) {
+      for (const [target, state] of obs._targets) {
+        const r = _H.__brwsr_intersection(target, obs._root, ...obs._margins);
+        const rect = (at) => r ? new DOMRect(r[at], r[at + 1], r[at + 2], r[at + 3]) : new DOMRect(0, 0, 0, 0);
+        const meets = !!r && r[12], area = meets ? r[2] * r[3] : 0;
+        const ratio = !meets ? 0 : area > 0 ? Math.min(1, r[6] * r[7] / area) : 1;
+        let index = 0;
+        if (meets) while (index < obs._thresholds.length && obs._thresholds[index] <= ratio) index++;
+        if (state.index === index) continue;
+        state.index = index;
+        obs._entries.push(new IntersectionObserverEntry({
+          target: target,
+          time: time,
+          isIntersecting: index > 0,
           intersectionRatio: ratio,
-          boundingClientRect: br,
-          rootBounds: rootRect,
-          intersectionRect: isInt ? new DOMRect(ix0, iy0, iw, ih) : new DOMRect(0, 0, 0, 0),
-          time: G.performance ? G.performance.now() : 0
+          boundingClientRect: rect(0),
+          intersectionRect: rect(4),
+          rootBounds: r && !r[13] ? null : rect(8)
         }));
       }
-    }
-    if (entries.length > 0) {
-      _callIo(obs, entries);
+      if (obs._entries.length > 0) _observersToCall.push([obs, null]);
     }
   }
 
-  function _evalResize(obs, targets) {
-    const entries = [];
-    for (const [target, state] of targets) {
-      if (typeof _H.__brwsr_layout_rect !== 'function') continue;
-      const raw = _H.__brwsr_layout_rect(target);
-      if (!raw) continue;
-      const w = raw[2], h = raw[3];
-      if (!state.had || state.w !== w || state.h !== h) {
-        state.had = true;
-        state.w = w;
-        state.h = h;
-        const rect = new DOMRect(0, 0, w, h);
-        entries.push(new ResizeObserverEntry({
-          target: target,
-          contentRect: rect,
-          borderBoxSize: [{ inlineSize: w, blockSize: h }],
-          contentBoxSize: [{ inlineSize: w, blockSize: h }],
-          devicePixelContentBoxSize: [{ inlineSize: Math.round(w * _dpr), blockSize: Math.round(h * _dpr) }]
-        }));
+  // Calls the next observer of this frame; false when all were
+  _H.__brwsr_next_observer = function() {
+    for (;;) {
+      while (_observersToCall.length > 0) {
+        const [obs, found] = _observersToCall.shift();
+        if (!found) {
+          const entries = obs.takeRecords();
+          if (entries.length === 0) continue;
+          _callIo(obs, entries);
+          return true;
+        }
+        const entries = [];
+        for (const [target, state, w, h, entry] of found) {
+          if (obs._targets.get(target) !== state) continue; // not any more
+          state.w = w;
+          state.h = h;
+          entries.push(entry);
+        }
+        if (entries.length === 0) continue;
+        _callRo(obs, entries);
+        return true;
       }
+      if (!_resizing) {
+        _resizing = true;
+        _resizeDepth = 0;
+        return false;
+      }
+      const skipped = _gatherResized();
+      if (_observersToCall.length > 0) continue;
+      _resizing = false;
+      if (skipped) {
+        _observe(true);
+        G.dispatchEvent(new G.ErrorEvent('error', { message: 'ResizeObserver loop completed with undelivered notifications.', cancelable: true }));
+      }
+      _gatherIntersections();
+      _H.__brwsr_observed();
     }
-    if (entries.length > 0) {
-      _callRo(obs, entries);
-    }
-  }
+  };
 
-  _H.__brwsr_check_observers = function(_sx, _sy, vw, vh) {
-    for (const obs of Array.from(_resizeObservers)) _evalResize(obs, Array.from(obs._targets));
-    for (const obs of Array.from(_intersectionObservers)) _evalIntersection(obs, Array.from(obs._targets), vw || G.innerWidth || 0, vh || G.innerHeight || 0, true);
+  const _rootMargin = (text) => {
+    const parts = String(text).trim().split(/\s+/).filter(Boolean).map((part) => {
+      const m = /^([+-]?(?:\d+\.?\d*|\.\d+))(px|%)$/i.exec(part);
+      if (!m) throw new G.DOMException("Failed to construct 'IntersectionObserver': rootMargin must be specified in pixels or percent.", 'SyntaxError');
+      return m[2] === '%' ? [+m[1], true] : [Math.floor(+m[1]), false];
+    });
+    if (parts.length > 4) throw new G.DOMException("Failed to construct 'IntersectionObserver': Extra text found at the end of rootMargin.", 'SyntaxError');
+    const [top = [0, false], right = top, bottom = top, left = right] = parts;
+    return [top, right, bottom, left];
+  };
+  const _thresholds = (given) => {
+    const list = given === undefined ? [0] : given !== null && typeof given === 'object' && given[Symbol.iterator] ? Array.from(given, Number) : [Number(given)];
+    for (const t of list) {
+      if (!isFinite(t)) throw new TypeError("Failed to construct 'IntersectionObserver': The provided double value is non-finite.");
+      if (t < 0 || t > 1) throw new RangeError("Failed to construct 'IntersectionObserver': Threshold values must be numbers between 0 and 1");
+    }
+    return Object.freeze(list.length > 0 ? list.sort((a, b) => a - b) : [0]);
+  };
+  const _unobserved = (observers, obs) => {
+    if (obs._targets.size > 0) return;
+    observers.delete(obs);
+    _observe(false);
   };
 
   class IntersectionObserver {
@@ -11242,33 +11259,38 @@ R"JS(
     static { _callIo = (obs, entries) => obs.#cb(entries, obs); }
     constructor(cb, opts) {
       if (typeof cb !== 'function') throw new TypeError('IntersectionObserver needs a callback function');
+      const o = opts || {}, root = o.root === undefined ? null : o.root;
+      if (root !== null && !_isElement(root) && root.nodeType !== 9) throw new TypeError("Failed to construct 'IntersectionObserver': member root is not of type Document or Element.");
       this.#cb = _bindContext(cb);
+      this._root = root;
+      const margins = _rootMargin(o.rootMargin === undefined ? '' : o.rootMargin);
+      this._marginText = margins.map(([v, percent]) => Math.trunc(v) + (percent ? '%' : 'px')).join(' ');
+      this._margins = margins.flat();
+      this._thresholds = _thresholds(o.threshold);
       this._targets = new Map();
-      this._fresh = [];
-      this.root = (opts && opts.root) || null;
-      this.rootMargin = (opts && opts.rootMargin) ? String(opts.rootMargin) : '0px 0px 0px 0px';
-      const rawTh = (opts && opts.threshold !== undefined)
-        ? (Array.isArray(opts.threshold) ? opts.threshold.slice() : [opts.threshold])
-        : [0];
-      rawTh.sort((a, b) => a - b);
-      this.thresholds = rawTh.length > 0 ? rawTh : [0];
+      this._entries = [];
+      this._order = _observerCount++;
     }
+    get root() { return this._root; }
+    get rootMargin() { return this._marginText; }
+    get thresholds() { return this._thresholds; }
     observe(target) {
-      if (!target) return;
+      _needElement(target, 'IntersectionObserver', 'observe');
       if (this._targets.has(target)) return;
-      this._targets.set(target, { had: false, isIntersecting: false, ratio: -1, thresholdIndex: -1 });
+      this._targets.set(target, { index: -1 });
       _intersectionObservers.add(this);
-      _observeSoon(this, target, (fresh) => _evalIntersection(this, fresh, G.innerWidth || 0, G.innerHeight || 0, false));
+      _observe(true);
     }
     unobserve(target) {
+      _needElement(target, 'IntersectionObserver', 'unobserve');
       this._targets.delete(target);
-      if (this._targets.size === 0) _intersectionObservers.delete(this);
+      _unobserved(_intersectionObservers, this);
     }
     disconnect() {
       this._targets.clear();
-      _intersectionObservers.delete(this);
+      _unobserved(_intersectionObservers, this);
     }
-    takeRecords() { return []; }
+    takeRecords() { return this._entries.splice(0, this._entries.length); }
   }
   const _moKinds = ['attributes', 'childList', 'characterData'];
   // `reg`: the options of an observer for the target, null: none any more
@@ -11344,22 +11366,28 @@ R"JS(
       if (typeof cb !== 'function') throw new TypeError('ResizeObserver needs a callback function');
       this.#cb = _bindContext(cb);
       this._targets = new Map();
-      this._fresh = [];
+      this._order = _observerCount++;
     }
-    observe(target) {
-      if (!target) return;
-      if (this._targets.has(target)) return;
-      this._targets.set(target, { had: false, w: -1, h: -1 });
+    observe(target, opts) {
+      _needElement(target, 'ResizeObserver', 'observe');
+      const box = opts && opts.box !== undefined ? String(opts.box) : 'content-box';
+      if (box !== 'content-box' && box !== 'border-box' && box !== 'device-pixel-content-box')
+        throw new TypeError("Failed to execute 'observe' on 'ResizeObserver': The provided value '" + box + "' is not a valid enum value of type ResizeObserverBoxOptions.");
+      const old = this._targets.get(target);
+      if (old && old.box === box) return;
+      this._targets.delete(target);
+      this._targets.set(target, { box: box, w: -1, h: -1 });
       _resizeObservers.add(this);
-      _observeSoon(this, target, (fresh) => _evalResize(this, fresh));
+      _observe(true);
     }
     unobserve(target) {
+      _needElement(target, 'ResizeObserver', 'unobserve');
       this._targets.delete(target);
-      if (this._targets.size === 0) _resizeObservers.delete(this);
+      _unobserved(_resizeObservers, this);
     }
     disconnect() {
       this._targets.clear();
-      _resizeObservers.delete(this);
+      _unobserved(_resizeObservers, this);
     }
   }
   class ReportingObserver {
@@ -24097,6 +24125,54 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_layout_rect"));
 
+    // (something is observed, and has to be looked at in the next frame)
+    set_hook(b, rt, "__brwsr_observing", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (auto* br = get_bridge(r); br && argc > 1) {
+            br->observing = isTruthy(a[0]);
+            br->observers_fresh |= isTruthy(a[1]);
+        }
+        return JS_UNDEF;
+    }, "__brwsr_observing"));
+    // All was looked at: what changes from now on is for the next frame
+    set_hook(b, rt, "__brwsr_observed", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        if (auto* br = get_bridge(r)) {
+            br->seen_layout = br->engine->layout_serial;
+            br->left_dirty = is_dirty(*br);
+        }
+        return JS_UNDEF;
+    }, "__brwsr_observed"));
+    // (element) -> [left, top, width, height, border box width, height, vertical] or null
+    set_hook(b, rt, "__brwsr_box_sizes", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && br->observer_handlers && br->observer_handlers->sizes && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
+        JsEngine::BoxSizes s;
+        if (!n || !with_layout_grace(*r, *br, [&] { return br->observer_handlers->sizes(*n, s); })) return JS_NULL;
+        JSArray* arr = r->newArray(7);
+        size_t at = 0;
+        for (const float v : {s.left, s.top, s.width, s.height, s.border_w, s.border_h, s.vertical ? 1.0f : 0.0f}) arr->data[at++] = fromNum(v);
+        arr->len = 7;
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_box_sizes"));
+    // (element, root or null, [margin, is percent] x 4) -> [target, part, root as x, y, width, height; they meet, root is known] or null
+    set_hook(b, rt, "__brwsr_intersection", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = br && br->observer_handlers && br->observer_handlers->intersection && argc > 9 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n) return JS_NULL;
+        Node* const root = unwrap_node(r, a[1]);
+        JsEngine::RootMargin margins[4];
+        for (u32 i = 0; i < 4; ++i) margins[i] = {static_cast<float>(toNumber(a[2 + i * 2])), isTruthy(a[3 + i * 2])};
+        JsEngine::Intersection out;
+        if (!with_layout_grace(*r, *br, [&] { return br->observer_handlers->intersection(*n, root, margins, out); })) return JS_NULL;
+        JSArray* arr = r->newArray(14);
+        size_t at = 0;
+        for (const Rect& box : {out.target, out.part, out.root})
+            for (const float v : {box.x, box.y, box.w, box.h}) arr->data[at++] = fromNum(v);
+        arr->data[at++] = out.meets ? JS_TRUE : JS_FALSE;
+        arr->data[at++] = out.root_known ? JS_TRUE : JS_FALSE;
+        arr->len = 14;
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_intersection"));
+
     // (element or document) -> [x, y, width, height, left, top, view width, view height] or null
     set_hook(b, rt, "__brwsr_scroll_metrics", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -25828,6 +25904,7 @@ struct JsEngine::Impl {
     JsEngine::ScrollHandlers scrolling;
     JsEngine::AnimationHandlers animations;
     JsEngine::FontHandler font_handler;
+    JsEngine::ObserverHandlers observer_handlers;
     JsEngine::MediaOpHandler media_op_handler;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
@@ -26226,6 +26303,7 @@ void JsEngine::set_link_handler(LinkHandler fn) {
 }
 
 void JsEngine::set_scroll_handlers(ScrollHandlers handlers) { _impl->scrolling = std::move(handlers); }
+void JsEngine::set_observer_handlers(ObserverHandlers handlers) { _impl->observer_handlers = std::move(handlers); }
 
 void JsEngine::set_animation_handlers(AnimationHandlers handlers) {
     _impl->animations = std::move(handlers);
@@ -26474,24 +26552,6 @@ void JsEngine::set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandl
     _impl->cookie_setter = std::move(setter);
 }
 
-void JsEngine::notify_layout_and_scroll(float scroll_x, float scroll_y, float vw, float vh) {
-    for (const auto& state : _impl->runtimes.all()) {
-        if (!state->rt || state->bridge.detached) continue;
-        JSRuntime& rt = *state->rt;
-        const DomBridge& b = state->bridge;
-        const RunningScope running(state->bridge);
-        const ScopedExecDeadline deadline_guard(rt, 3000.0);
-        run_guarded(rt, state->bridge, [&] {
-            const JSVal fn = get_hook(&state->bridge, &rt, "__brwsr_check_observers");
-            if (!isTag(fn, TAG_FUNC)) return;
-            const bool frame = b.window != 0;
-            JSVal args[4] = {fromNum(frame ? 0.0 : scroll_x), fromNum(frame ? 0.0 : scroll_y), fromNum(frame ? b.vw : vw), fromNum(frame ? b.vh : vh)};
-            rt.runFunc(asPtr<JSClosure>(fn), rt.globalThisVal, args, 4);
-            if (!b.detached) rt.drainMicrotasks();
-        });
-    }
-}
-
 void JsEngine::set_media_append_handler(MediaAppendHandler fn) {
     _impl->media_append_handler = std::move(fn);
 }
@@ -26543,6 +26603,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.scrolling = &scrolling;
     st->bridge.animations = &animations;
     st->bridge.font_handler = &font_handler;
+    st->bridge.observer_handlers = &observer_handlers;
     st->bridge.media_op_handler = &media_op_handler;
     st->bridge.media_append_handler = &media_append_handler;
     st->bridge.audio_decode_handler = &audio_decode_handler;
@@ -28261,14 +28322,35 @@ void run_scroll_steps(JSRuntime& rt, DomBridge& br) {
     }
 }
 
-bool frame_is_due(const DomBridge& br) {
-    return !br.frame_callbacks.empty() || !br.scrolled.empty() || br.viewport_resized || br.viewport_scrolled;
+bool observers_due(const DomBridge& br) {
+    return br.observing && !br.observers_running && (br.observers_fresh || br.seen_layout != br.engine->layout_serial || (!br.left_dirty && is_dirty(br)));
 }
 
-// HTML "run the animation frame callbacks": one timestamp, callbacks requested meanwhile wait for the next frame.
+// Resize Observer 3.6, Intersection Observer 3.2: the prelude makes one call at a time, and true tells that there may be more
+void run_observers(JSRuntime& rt, DomBridge& br) {
+    if (br.detached || !observers_due(br)) return;
+    br.observers_running = true;
+    br.observers_fresh = false;
+    for (bool more = true; more && !br.detached;) {
+        more = false;
+        ScopedExecDeadline guard(rt, br.engine->task_limit_ms);
+        run_guarded(rt, br, [&] {
+            const JSVal fn = get_hook(&br, &rt, "__brwsr_next_observer");
+            if (isTag(fn, TAG_FUNC)) more = isTruthy(rt.runFunc(asPtr<JSClosure>(fn), rt.globalThisVal, nullptr, 0));
+        });
+        if (!br.detached && (!rt.microtasks.empty() || !rt.nextTicks.empty())) drain_microtasks_safe(rt);
+    }
+    br.observers_running = false;
+}
+
+bool frame_is_due(const DomBridge& br) {
+    return observers_due(br) || !br.frame_callbacks.empty() || !br.scrolled.empty() || br.viewport_resized || br.viewport_scrolled;
+}
+
+// HTML "update the rendering": the animation frame callbacks have one timestamp, and those requested meanwhile wait for the next frame.
 void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
     if (br.frame_running.empty()) run_scroll_steps(rt, br);
-    if (br.detached || br.frame_callbacks.empty() || !br.frame_running.empty()) return;
+    if (br.detached || !br.frame_running.empty() || (br.frame_callbacks.empty() && !observers_due(br))) return;
     const double now = vmNowMs();
     br.next_frame_ms = (now - br.next_frame_ms > kFrameMs) ? now + kFrameMs : br.next_frame_ms + kFrameMs;
     const double ts = now - rt.startTimeMs;
@@ -28286,6 +28368,7 @@ void run_frame_callbacks(JSRuntime& rt, DomBridge& br) {
         rt.gcTop = gf.prev;
     }
     br.frame_running.clear();
+    run_observers(rt, br);
 }
 
 // A response that the engine cannot hold is a failed request: nothing catches its error outside a script
@@ -28341,6 +28424,17 @@ double fetch_wait_ms(const DomBridge& br, double now) {
 
 } // namespace
 
+void JsEngine::layout_changed() { ++_impl->state.layout_serial; }
+
+void JsEngine::run_observers() {
+    for (const auto& state : _impl->runtimes.all()) {
+        // Animation frame callbacks go first: then the next frame does both
+        if (!state->rt || state->bridge.detached || !state->bridge.frame_callbacks.empty()) continue;
+        const RunningScope running(state->bridge);
+        brwsr::run_observers(*state->rt, state->bridge);
+    }
+}
+
 void JsEngine::tree_changed_by_host() {
     for (const auto& state : _impl->runtimes.all()) host_call(state, 3000.0, false, [](DomBridge& br, JSRuntime&) {
         br.import_maps_stale = true;
@@ -28394,6 +28488,7 @@ void JsEngine::run_animation_frame() {
 void JsEngine::scrolled(Node* target, bool ended) {
     const auto state = target ? _impl->of(target) : nullptr;
     if (!state || state->bridge.detached) return;
+    layout_changed();
     auto& list = state->bridge.scrolled;
     const auto it = std::find_if(list.begin(), list.end(), [&](const auto& s) { return s.target.get() == target; });
     if (it == list.end()) list.push_back({NodeRef(target), true, ended});
@@ -28738,6 +28833,7 @@ void JsEngine::set_history_handlers(HistoryHandlers) {}
 void JsEngine::set_scroll_handlers(ScrollHandlers) {}
 void JsEngine::set_animation_handlers(AnimationHandlers) {}
 void JsEngine::set_font_handler(FontHandler) {}
+void JsEngine::set_observer_handlers(ObserverHandlers) {}
 void JsEngine::set_link_handler(LinkHandler) {}
 void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
@@ -28763,7 +28859,8 @@ void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}
 void JsEngine::set_fullscreen_handler(FullscreenHandler) {}
 void JsEngine::set_document_url_handler(DocumentUrlHandler) {}
 void JsEngine::set_cookie_handlers(CookieGetterHandler, CookieSetterHandler) {}
-void JsEngine::notify_layout_and_scroll(float, float, float, float) {}
+void JsEngine::layout_changed() {}
+void JsEngine::run_observers() {}
 void JsEngine::attach(Document*, const std::string&, int, int, float, bool, std::shared_ptr<FontEngine>) {}
 void JsEngine::drain_console_logs(std::vector<std::string>&) {}
 void JsEngine::sync_visual_viewport(float, float, float, float, float, float, float) {}

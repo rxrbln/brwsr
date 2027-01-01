@@ -7381,7 +7381,7 @@ Rect LayoutBox::padding_box() const {
 }
 
 bool contains_fixed(const Node* n, const ComputedStyle& st) {
-    return n->tag != "html" && (st.has_any_transform() || st.makes_3d_space() || st.filters || st.backdrop_blur > 0.0f || st.contain_layout);
+    return n->tag != "html" && st.contains_fixed();
 }
 
 Rect LayoutBox::containing_block(float vw, float vh) const {
