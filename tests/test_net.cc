@@ -3667,6 +3667,21 @@ void test_one_user_agent() {
     }
 }
 
+// Advertising is not asked, the services for the consent of the visitor are
+void test_blocked_hosts() {
+    TestServer srv([](const std::string&) { return html(""); });
+    Browser b(800, 600, true);
+    CHECK(b.navigate(srv.url("/page")));
+    if (!b.js_engine().available()) return;
+    const auto refused = [&](const std::string& host) {
+        b.js_engine().eval("fetch('https://" + host + "/a.js', { mode: 'no-cors' }).catch(() => {})");
+        for (const auto& line : b.console_messages()) if (has(line, "Blocked request of https://" + host + "/a.js: tracker")) return true;
+        return false;
+    };
+    CHECK(refused("www.googletagmanager.com.invalid") && refused("static.criteo.invalid"));
+    CHECK(!refused("sourcepoint.theguardian.invalid") && !refused("cdn.consentmanager.net.invalid"));
+}
+
 // Audio and video obey media-src like images obey img-src
 void test_media_src() {
     TestServer other([](const std::string&) { return http_ok("x", "Content-Type: audio/wav\r\n"); });
@@ -4706,6 +4721,7 @@ void run_net_tests() {
     test_loading_elements_stay();
     test_inserted_media();
     test_closed_shadow_root();
+    test_blocked_hosts();
     test_media_src();
     test_ready_states();
     test_load_event_waits();

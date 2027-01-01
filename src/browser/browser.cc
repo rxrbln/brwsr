@@ -49,14 +49,7 @@ namespace {
 
 // Skip known third-party ad/analytics scripts that stall page loads without contributing UI
 bool is_tracker_host(std::string_view host) {
-    static constexpr std::string_view kSkip[] = {
-        "googletagmanager.com", "google-analytics.com", "doubleclick.net",
-        "googlesyndication.com", "adservice.google", "scorecardresearch.com",
-        "quantserve.com", "facebook.net", "connect.facebook.net", "chartbeat.com",
-        "ioam.de", "ivwbox.de", "wt-eu02.net", "consentmanager.net", "sourcepoint",
-        "criteo.", "outbrain.", "taboola.", "amazon-adsystem.", "adsafeprotected.",
-    };
-    for (auto s : kSkip)
+    for (auto s : kBlockedHosts)
         if (host.find(s) != std::string_view::npos) return true;
     return false;
 }
