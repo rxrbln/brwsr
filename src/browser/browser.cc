@@ -1813,6 +1813,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         flush_layout();
         auto in = [&](const LayoutBox* layout, const StyleMap& styles, float sx, float sy) {
             Rect r;
+            if (const auto st = styles.find(n); st != styles.end() && st->second.display == Display::Contents) return false; // no box
             if (!layout || !(on_screen ? layout->screen_rect(n, r, lines) : layout->node_rect(n, r, lines))) return false;
             scrolled_by(*layout, styles, n, sx, sy);
             x = r.x - sx;
@@ -3379,7 +3380,10 @@ bool Browser::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
 bool Browser::offset_from(Node& n, Node* parent, float& x, float& y) {
     const LayoutBox* layout = n.connected ? flushed_layout(n) : nullptr;
     Rect r;
-    if (!layout || !layout->node_rect(&n, r)) return false;
+    std::vector<Rect> lines;
+    if (const auto st = _styles.find(&n); st != _styles.end() && st->second.display == Display::Contents) return false; // no box
+    if (!layout || !layout->node_rect(&n, r, &lines)) return false;
+    if (!lines.empty()) r = lines[0]; // CSSOM View 7.1: the first box
     const LayoutBox* outer = parent ? layout->find_box(parent) : nullptr;
     // Transforms do not count, but those that only move are in the boxes
     for (const Node* cur = &n; cur && cur != parent; cur = cur->parent ? cur->parent : cur->shadow_host) {
@@ -5519,7 +5523,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
         }
     }
     const LayoutBox* box = _layout->find_box(n);
-    if (box && box->inline_fragment && (new_style.before_style || new_style.after_style || !needs_inline_box(new_style))) return false;
+    if (box && box->inline_fragment && (new_style.before_style || new_style.after_style || (!box->lasting && !needs_inline_box(new_style)))) return false;
     if (!box) {
         // Inline text: the runs have a copy of the color and decoration only
         ComputedStyle rest = old_style;
@@ -5568,6 +5572,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
         if (box && box->inline_fragment) {
             for (LayoutBox* f : fragments_of(n)) {
                 copy_paint_style(f->style, st);
+                if (f->block_part) undecorated(f->style);
                 f->attach_fill_images(_images);
                 boxes.insert(f);
             }
@@ -5590,12 +5595,18 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
                 boxes.insert(tb);
             }
         }
-        for (const Node* p = n; !box && p; p = p->parent) box = box_of(p);
+        // The text of an inline element is in any of the boxes on the lines of its block
+        for (const Node* p = n; p && (!box || box->inline_fragment); p = p->parent)
+            if (LayoutBox* b = box_of(p)) box = b;
         if (box) boxes.insert(box);
         if (has_text || (st.display == Display::ListItem && st.list_style != ListStyle::None)) runs_of.emplace(n, &st);
     }
     std::unordered_set<const Node*> found;
-    for (LayoutBox* box : boxes) {
+    std::vector<LayoutBox*> todo(boxes.begin(), boxes.end());
+    while (!todo.empty()) {
+        LayoutBox* const box = todo.back();
+        todo.pop_back();
+        for (const auto& ch : box->children) if (ch->inline_fragment && !boxes.count(ch.get())) todo.push_back(ch.get());
         for (InlineRun& run : box->inline_runs) {
             const auto it = runs_of.find(run.node);
             if (it == runs_of.end()) continue;

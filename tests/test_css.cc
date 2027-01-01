@@ -3776,6 +3776,67 @@ void test_scrollable_overflow() {
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
+// CSS 2.2 9.2.1.1: blocks divide the inline element around them; the boxes of inline elements
+void test_blocks_in_inline_elements() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:10px/20px monospace}.f{width:300px;margin:0 0 10px}b{display:block;font-weight:400}i{font-style:normal}.k::before{content:"";display:block;height:7px}.l::after{content:"zz";display:block;height:9px}</style>
+<div class=f>x <span>before<b>block</b>after</span> y</div>
+<div class=f><span> <b>block</b> </span></div>
+<div class=f><span>a<b>1</b> <b>2</b>m<b>3</b></span></div>
+<div class=f>x <span style="border:3px solid;padding:5px;margin:7px">before<b>block</b>after</span> y</div>
+<div class=f><span style="border:3px solid;padding:5px;margin:7px"><b>block</b></span></div>
+<div class=f><span style="position:relative">before<u style="position:absolute;inset:0"></u><b>block</b>after</span></div>
+<div class=f><span style="position:relative"><u style="position:absolute;inset:0"></u><b>block</b></span></div>
+<div class=f><span style="position:relative"><b style="margin:10px;padding:5px">block<u style="position:absolute;right:0;bottom:0;width:10px;height:10px"></u></b></span></div>
+<div class=f><span style="position:relative;left:10px;top:5px">before<b>block</b>after</span></div>
+<div class=f>x <span style="border-left:4px solid">a <i style="border:2px solid">b<b>block</b>c</i> d</span> y</div>
+<div class=f><b style="margin:10px 0">p</b><span><b style="margin:15px 0">block</b></span><b style="margin:10px 0">n</b></div>
+<div class=f><span>a<b style="margin:15px 0">block</b>c</span></div>
+<div class=f><span><b style="margin:15px 0">block</b></span></div>
+<div class=f><span>a<i style="float:left;width:20px;height:50px"></i><b>block</b>c</span></div>
+<div class=f><span>a<i style="display:contents"><b>block</b></i>c</span></div>
+<div class=f><span>a<br><b>block</b><br>c</span></div>
+<div class=f><span style="width:50px;height:70px;overflow:hidden"><b>block</b></span></div>
+<div class=f><span class="k l"><b>block</b></span></div>
+<div class=f><span class=k>text</span> u</div>
+<div class=f><div style="float:left"><span>long text here<b>block</b>z</span></div><div style="clear:both"></div></div>
+<div class=f><div style="text-align:center"><span>aa<b style="width:100px">block</b>cc</span></div></div>
+<div class=f><span style="position:relative">a<u style="position:absolute;inset:0"></u><br>mid<br>c</span></div>
+<div class=f>x <span><i style="display:inline-block;width:20px;height:30px"></i></span> y</div>
+<div class=f>x <span>a <i>b</i><br>c <i style="font-size:20px">d</i></span> y</div>
+<div class=f>x<span></span> y <span><i></i></span></div>)_", Url::parse("https://divide.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.f')].map(p=>{p.scrollIntoView();const q=p.getBoundingClientRect(),f=r=>[r.x-q.x,r.y-q.y,r.width,r.height].map(Math.round).join(),s=p.querySelector('span'),o=[];for(let y=5;y<q.height;y+=10)o.push([3,290].map(x=>document.elementFromPoint(q.x+x,q.y+y).tagName[0]).join(''));return q.height+' '+f(s.getBoundingClientRect())+' ['+[...s.getClientRects()].filter(r=>r.width&&r.height).map(f).join(' ')+'] '+[...p.querySelectorAll('i,b,u')].map(e=>e.tagName+(e.getClientRects().length?f(e.getBoundingClientRect()):'')).join(' ')+' '+[s.offsetLeft,s.offsetWidth,s.offsetHeight]+' '+o.join(' ')}).join('\n'))_", &r, &e);
+    const char* const want = R"_(60 0,4,300,51 [12,4,36,11 0,20,300,20 0,44,30,11] B0,20,300,20 12,300,51 DD DD BB BB SD DD
+20 0,0,300,20 [0,0,300,20] B0,0,300,20 0,300,20 BB BB
+100 0,4,300,96 [0,4,6,11 0,20,300,40 0,64,6,11 0,80,300,20] B0,20,300,20 B0,40,300,20 B0,80,300,20 0,300,96 SD DD BB BB BB BB SD DD BB BB
+60 0,-4,300,67 [19,-4,44,27 0,20,300,20 0,36,38,27] B0,20,300,20 19,300,67 DD DD BB BB SD SD
+60 0,-4,300,67 [7,-4,8,27 0,20,300,20 0,36,8,27] B0,20,300,20 7,300,67 DD DD BB BB SD SD
+60 0,4,300,51 [0,4,36,11 0,20,300,20 0,44,30,11] U0,4,30,51 B0,20,300,20 0,300,51 UD UD UB UB UD DD
+20 0,0,300,20 [0,0,300,20] U0,0,300,20 B0,0,300,20 0,300,20 UU UU
+30 0,0,300,30 [0,0,300,30] B10,0,280,30 U290,20,10,10 0,300,30 SS SS SU
+60 10,9,300,51 [10,9,36,11 10,25,300,20 10,49,30,11] B10,25,300,20 10,300,51 DD DD DB DB DD DD
+60 0,4,300,51 [12,4,24,11 0,20,300,20 0,44,20,11] I0,2,300,55 B0,20,300,20 12,300,51 DD DD BB BB ID ID
+90 0,35,300,20 [0,35,300,20] B0,0,300,20 B0,35,300,20 B0,70,300,20 0,300,20 BB BB DD BB BB DD DD BB BB
+90 0,4,300,81 [0,4,6,11 0,35,300,20 0,74,6,11] B0,35,300,20 0,300,81 SD DD DD BB BB DD DD SD DD
+20 0,0,300,20 [0,0,300,20] B0,0,300,20 0,300,20 BB BB
+60 0,4,300,51 [20,4,6,11 0,20,300,20 20,44,6,11] I0,0,20,50 B0,20,300,20 20,300,51 ID ID IB IB ID DD
+60 0,4,300,51 [0,4,6,11 0,20,300,20 0,44,6,11] I B0,20,300,20 0,300,51 SD DD BB BB SD DD
+80 0,4,300,71 [0,4,6,11 0,20,300,20 0,64,6,11] B0,20,300,20 0,300,71 SD DD BB BB DD DD SD DD
+20 0,0,300,20 [0,0,300,20] B0,0,300,20 0,300,20 BB BB
+36 0,0,300,36 [0,0,300,36] B0,7,300,20 0,300,36 SS BB BB SS
+27 0,0,300,22 [0,0,300,7 0,11,24,11]  0,300,22 SS SD DD
+60 0,4,84,51 [0,4,84,11 0,20,84,20 0,44,6,11] B0,20,84,20 0,84,51 SD DD BD BD SD DD
+60 0,4,300,51 [144,4,12,11 0,20,300,20 144,44,12,11] B0,20,100,20 144,300,51 DD DD BS BS DD DD
+60 0,4,18,51 [0,4,6,11 0,24,18,11 0,44,6,11] U0,4,6,51 0,18,51 UD UD UD UD UD DD
+37 12,21,20,11 [12,21,20,11] I12,0,20,30 12,20,11 DD DD DD DD
+44 0,4,30,35 [12,4,18,11 0,28,24,11] I24,4,6,11 I12,18,12,24 12,30,35 DD DD DD SD
+20 6,4,0,11 [] I18,4,0,11 6,0,11 DD DD)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 // CSS Text 3 4.2, CSS 2.1 17.4.1: places of the reference engine
 void test_tabs_and_captions() {
     Browser b(1280, 744, true);
@@ -4410,6 +4471,7 @@ void run_css_tests() {
     test_alignment_without_room();
     test_alignment_values();
     test_scrollable_overflow();
+    test_blocks_in_inline_elements();
     test_display_and_white_space_parts();
     test_used_insets();
     test_extent_of_other_fonts();

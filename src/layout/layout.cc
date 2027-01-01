@@ -1607,11 +1607,15 @@ struct LayoutCtx {
         const float left = inline_edge(st, true, avail_w), right = inline_edge(st, false, avail_w);
         std::vector<const Node*> chs;
         collect_flow_children(node, chs);
-        const bool edges = boxed || left != 0.0f || right != 0.0f || chs.empty(); // an empty one has a place, too
+        // With text alone the places of the runs are enough
+        const bool lasting = chs.empty() || !std::all_of(chs.begin(), chs.end(), [](const Node* ch) { return ch->is_text(); }), boxes = boxed || lasting;
+        const bool edges = boxes || left != 0.0f || right != 0.0f;
         std::shared_ptr<std::vector<PendingOof>> pending;
         if (edges) {
             InlinePiece& p = add(InlinePiece::Kind::Open, node, st);
             p.w = left;
+            p.boxes = boxes;
+            p.lasting = lasting;
             if (st.position != Position::Static) p.pending = pending = std::make_shared<std::vector<PendingOof>>();
         }
         auto* saved = cur_pending_abs;
@@ -1852,20 +1856,43 @@ struct LayoutCtx {
                               float start_x, float start_y, float avail_w, float containing_h = -1.0f,
                               const FloatList* floats = nullptr,
                               float box_left = 0.0f, float box_right = 0.0f,
-                              std::vector<InlinePiece>* earlier = nullptr, LineEnd* end_of = nullptr) {
+                              std::vector<InlinePiece>* earlier = nullptr, LineEnd* end_of = nullptr,
+                              const Divided* carried = nullptr) {
         using Kind = InlinePiece::Kind;
         const ComputedStyle& ps = parent.style;
         const float containing_w = box_right > box_left ? box_right - box_left : avail_w; // floats make only the lines shorter
         std::vector<InlinePiece> own;
         std::vector<InlinePiece>& pieces = earlier ? *earlier : own;
         for (const InlineNode& n : nodes) {
-            if (n.pseudo) collect_pseudo(n.node, *n.pseudo, ps, n.pseudo == ps.after_style.get(), pieces, containing_w, containing_h, 0.0f, VerticalAlign::Baseline, 1.0f);
-            else collect_inline_pieces(n.node, pieces, containing_w, containing_h);
+            const DividedInline* d = n.in;
+            if (n.edge != InlineNode::Edge::None) {
+                InlinePiece e;
+                const bool opens = n.edge == InlineNode::Edge::Open;
+                e.kind = opens ? Kind::Open : Kind::Close;
+                e.node = d->open.node;
+                e.style = d->open.style;
+                e.shift = d->open.shift;
+                e.valign = d->open.valign;
+                e.w = opens ? d->open.w : d->right;
+                if (opens) e.pending = d->open.pending, e.divided = n.in, e.boxes = e.lasting = true;
+                pieces.push_back(std::move(e));
+                continue;
+            }
+            const float shift = d ? d->open.shift : 0.0f, opacity = d ? d->opacity : 1.0f;
+            const VerticalAlign valign = d ? d->open.valign : VerticalAlign::Baseline;
+            const ComputedStyle& around = d ? *d->open.style : ps;
+            auto* const saved = cur_pending_abs;
+            while (d && !d->open.pending) d = d->outer;
+            if (d) cur_pending_abs = d->open.pending.get();
+            if (n.pseudo) collect_pseudo(n.node, *n.pseudo, around, n.pseudo == around.after_style.get(), pieces, containing_w, containing_h, shift, valign, opacity);
+            else collect_inline_pieces(n.node, pieces, containing_w, containing_h, shift, valign, opacity);
+            cur_pending_abs = saved;
         }
         const bool visible = std::any_of(pieces.begin(), pieces.end(), [&](const InlinePiece& p) {
             return p.kind == Kind::Box || p.kind == Kind::Br || (p.kind == Kind::Open && p.w != 0.0f) || (p.kind == Kind::Close && p.w != 0.0f) ||
                    (p.kind == Kind::Text && (!collapses_spaces(*p.style) || !trim_view(p.text).empty()));
         });
+        if (visible && !end_of && carried) for (size_t i = carried->open.size(); i-- > 0;) end_block_part(*carried->open[i], containing_w, containing_h);
 
         const bool use_floats = floats && !floats->empty() && box_right > box_left;
         auto line_bounds_at = [&](float y, float& lx, float& lw) {
@@ -2142,7 +2169,8 @@ struct LayoutCtx {
         // Inline elements that are open, with their box on the current line
         struct OpenBox { InlinePiece* piece; LayoutBox* box; float x; };
         std::vector<OpenBox> open;
-        struct Contained { InlinePiece* piece; LayoutBox* first; Rect area; };
+        if (carried) for (DividedInline* d : carried->carried) open.push_back({&d->open, nullptr, 0.0f});
+        struct Contained { InlinePiece* piece; LayoutBox* last; Rect area; };
         std::vector<Contained> contained;
         float y = start_y;
         for (BuiltLine& bl : lines) {
@@ -2210,6 +2238,7 @@ struct LayoutCtx {
                 b->style.margin = {};
                 b->dom_order = o.piece->after ? end_order_of(o.piece->node) : order_of(o.piece->node);
                 b->inline_fragment = true;
+                b->lasting = o.piece->lasting;
                 b->style.overflow = b->style.overflow_x = b->style.overflow_y = Overflow::Visible;
                 b->style.clear_transform();
                 resolve_edges(*b, containing_w);
@@ -2238,21 +2267,24 @@ struct LayoutCtx {
                     const ComputedStyle& st = b.style;
                     offset_relative(b, st, containing_w, containing_h);
                 }
-                if (o.piece->pending) {
+                if (o.piece->divided) {
+                    o.piece->divided->note(b);
+                } else if (o.piece->pending) {
                     const Rect r{b.border_box.x + b.style.border_left, b.border_box.y + b.style.border_top,
                                  std::max(0.0f, b.border_box.w - b.style.border_left - b.style.border_right), std::max(0.0f, b.border_box.h - b.style.border_top - b.style.border_bottom)};
                     auto c = std::find_if(contained.begin(), contained.end(), [&](const Contained& v) { return v.piece == o.piece; });
                     if (c == contained.end()) contained.push_back({o.piece, &b, r});
                     else {
-                        const float rx = std::max(c->area.x + c->area.w, r.x + r.w), by = std::max(c->area.y + c->area.h, r.y + r.h);
-                        c->area.x = std::min(c->area.x, r.x);
-                        c->area.w = rx - c->area.x;
-                        c->area.h = by - c->area.y;
+                        c->area.w = std::max(0.0f, r.x + r.w - c->area.x); // CSS 2.2 10.1: to the end of the last one
+                        c->area.h = std::max(0.0f, r.y + r.h - c->area.y);
+                        c->last = &b;
                     }
                 }
                 o.box = nullptr;
             };
-            for (OpenBox& o : open) if (needs_inline_box(*o.piece->style)) open_box(o, false);
+            // Blocks may interrupt an element before or after all of its text
+            const auto shows = [&](const InlinePiece& p) { return p.boxes && (any || !p.divided); };
+            for (OpenBox& o : open) if (shows(*o.piece)) open_box(o, false);
             for (auto& it : line) {
                 InlinePiece& p = *it.piece;
                 LayoutBox& into = open_parent<OpenBox>(open, nullptr, parent);
@@ -2261,7 +2293,7 @@ struct LayoutCtx {
                 const float top = p.valign == VerticalAlign::Top ? y : p.valign == VerticalAlign::Bottom ? y + line_h - it.above - it.below : base - p.shift - it.above;
                 if (it.kind == Kind::Open) {
                     open.push_back({&p, nullptr, x});
-                    if (empty || needs_inline_box(*p.style)) {
+                    if (empty || shows(p)) {
                         const float margin = p.style->margin.left.is_auto() ? 0.0f : len(p.style->margin.left, containing_w, p.style->font_size);
                         x += margin;
                         open_box(open.back(), true);
@@ -2306,13 +2338,37 @@ struct LayoutCtx {
             if (cur_pending_abs) drop_pending(*p.box, *cur_pending_abs);
             if (cur_pending_fixed) drop_pending(*p.box, *cur_pending_fixed);
             for (Contained& c : contained) drop_pending(*p.box, *c.piece->pending);
+            if (carried) for (DividedInline* d : carried->carried) if (d->open.pending) drop_pending(*p.box, *d->open.pending);
         }
         for (Contained& c : contained) {
             if (c.piece->pending->empty()) continue;
-            c.first->has_abs_children = true;
+            move_to_last(*c.piece->pending, c.piece->node, *c.last, nullptr);
             resolve_pending_oof(*c.piece->pending, c.area, false);
         }
         return y - start_y;
+    }
+
+    // CSS 2.1 E.2: what is absolute in an element is drawn after all of its lines. Those found before its first box are in `block`
+    static void move_to_last(std::vector<PendingOof>& pending, const Node* n, LayoutBox& last, const LayoutBox* block) {
+        for (PendingOof& o : pending) {
+            LayoutBox& from = *o.parent_box;
+            if (&from == &last || (&from != block && !(from.inline_fragment && from.node == n))) continue;
+            o.parent_box = &last;
+            o.static_dx += from.content_box.x - last.content_box.x;
+            o.static_dy += from.content_box.y - last.content_box.y;
+        }
+        last.has_abs_children = true;
+    }
+
+    // A line or the end of the element follows the blocks in it
+    void end_block_part(DividedInline& d, float containing_w, float containing_h) const {
+        LayoutBox* const b = std::exchange(d.part, nullptr);
+        if (!b) return;
+        if (b->style.position == Position::Relative) {
+            const ComputedStyle& st = b->style;
+            offset_relative(*b, st, containing_w, containing_h);
+        }
+        d.note(*b);
     }
 
     // The innermost box of the open inline elements, up to `end`
@@ -2959,7 +3015,7 @@ struct LayoutCtx {
                 return;
             }
 
-            if (is_block_level(nst.display) || inline_has_block_descendant(n)) {
+            if (is_block_level(nst.display)) {
                 flush_line();
                 float avail_c = std::max(0.0f, inner_max - nmar);
                 float cw = 0.0f;
@@ -2992,12 +3048,13 @@ struct LayoutCtx {
                 return;
             }
 
-            cur_line_w += inline_edge(nst, true, inner_max) + inline_edge(nst, false, inner_max);
+            cur_line_w += inline_edge(nst, true, inner_max);
             measure_generated(n, nst.before_style);
             std::vector<const Node*> chs;
             collect_flow_children(n, chs);
             for (const Node* ch : chs) measure_rec(ch, d + 1);
             measure_generated(n, nst.after_style);
+            cur_line_w += inline_edge(nst, false, inner_max);
         };
         std::vector<const Node*> root_chs;
         collect_flow_children(node, root_chs);
@@ -5277,6 +5334,7 @@ struct LayoutCtx {
         FloatList& floats;
         std::vector<InlineNode> batch;
         std::vector<InlinePiece> pieces; // of the batch, before floats in it
+        std::unique_ptr<Divided> divided;
         float cur_y;
         // CSS 2.1 8.3.1: at the top of an open box all margins belong to the box, later ones wait for what follows
         MarginSet mar;
@@ -5289,6 +5347,7 @@ struct LayoutCtx {
 
         const ComputedStyle& style() const { return ctx.style_of(box.node); }
         bool open_line() const { return !batch.empty() || !pieces.empty(); }
+        DividedInline* inside() const { return !divided || divided->open.empty() ? nullptr : divided->open.back(); }
         float gap_with(MarginSet m) const {
             m.add(mar);
             return at_top ? 0.0f : m.sum();
@@ -5312,14 +5371,120 @@ struct LayoutCtx {
             const size_t runs_before = box.inline_runs.size();
             const std::vector<InlineNode> nodes = std::exchange(batch, {});
             BlockFlow* const outer = std::exchange(ctx.float_sink, this);
-            const float h = ctx.layout_inline_group(box, nodes, lx, start_y, std::max(1.0f, rx - lx), child_ch, &floats, in.x, in.x + in.w, &pieces, end_of);
+            const float h = ctx.layout_inline_group(box, nodes, lx, start_y, std::max(1.0f, rx - lx), child_ch, &floats, in.x, in.x + in.w, &pieces, end_of, divided.get());
             ctx.float_sink = outer;
             if (end_of) return;
             pieces.clear();
+            if (divided) finish_divided();
             if (h > 0.0f || box.inline_runs.size() != runs_before) {
                 end_margins();
                 cur_y = start_y + h;
             }
+        }
+
+        // After a group: what goes on in the next one, and the absolute boxes of those that are complete
+        __attribute__((noinline)) void finish_divided() {
+            auto& all = divided->all;
+            divided->carried = divided->open;
+            for (size_t i = all.size(); i-- > 0;) {
+                DividedInline& d = *all[i];
+                if (!d.closed) continue;
+                if (d.open.pending && !d.open.pending->empty()) {
+                    LayoutBox& last = d.last ? *d.last : box;
+                    const Rect area = d.last ? Rect{d.from.x, d.from.y, std::max(0.0f, d.to.x + d.to.w - d.from.x), std::max(0.0f, d.to.y + d.to.h - d.from.y)}
+                                              : Rect{box.content_box.x, cur_y, 0.0f, 0.0f};
+                    move_to_last(*d.open.pending, d.open.node, last, &box);
+                    ctx.resolve_pending_oof(*d.open.pending, area, false);
+                }
+                all.erase(all.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
+
+        // Where blocks go: in a divided element, a part of it around those that no line separates
+        LayoutBox& block_parent() {
+            LayoutBox* into = &box;
+            if (divided) for (DividedInline* d : divided->open) {
+                if (!d->part) {
+                    auto b = std::make_unique<LayoutBox>();
+                    b->node = d->open.node;
+                    b->style = *d->open.style;
+                    undecorated(b->style);
+                    b->dom_order = ctx.order_of(b->node);
+                    b->inline_fragment = b->block_part = b->lasting = true;
+                    b->border_box = b->content_box = {box.content_box.x, cur_y, box.content_box.w, -1.0f};
+                    d->part = b.get();
+                    into->children.push_back(std::move(b));
+                }
+                into = d->part;
+            }
+            return *into;
+        }
+        void grow_parts(float top, float bottom) {
+            if (divided) for (DividedInline* d : divided->open) {
+                if (!d->part) continue;
+                Rect& r = d->part->border_box;
+                const float y = r.h < 0.0f ? top : std::min(r.y, top);
+                r = {r.x, y, r.w, std::max(r.h < 0.0f ? bottom : r.y + r.h, bottom) - y};
+                d->part->content_box = r;
+            }
+        }
+
+        __attribute__((noinline)) void divide(const Node* n, std::vector<DeferredOof>& deferred) {
+            if (stack_low()) {
+                ctx.truncated = true;
+                return;
+            }
+            const ComputedStyle& st = ctx.style_of(n);
+            DividedInline* const outer = inside();
+            const float w = box.content_box.w;
+            auto made = std::make_unique<DividedInline>();
+            DividedInline& d = *made;
+            d.outer = outer;
+            InlinePiece& p = d.open;
+            p.kind = InlinePiece::Kind::Open;
+            p.node = n;
+            p.style = &st;
+            p.divided = &d;
+            float above = 0.0f, below = 0.0f;
+            ctx.text_extent(st, above, below);
+            p.shift = (outer ? outer->open.shift : 0.0f) + ctx.baseline_shift(st, n->parent ? ctx.style_of(n->parent) : st, above, below);
+            if (outer) p.valign = outer->open.valign;
+            if (st.vertical_align == VerticalAlign::Top || st.vertical_align == VerticalAlign::Bottom) p.valign = st.vertical_align;
+            p.boxes = p.lasting = true;
+            p.w = ctx.inline_edge(st, true, w);
+            d.right = ctx.inline_edge(st, false, w);
+            const bool boxed = needs_inline_box(st);
+            d.opacity = boxed ? 1.0f : outer ? outer->opacity * st.opacity : st.opacity;
+            if (st.position != Position::Static) p.pending = std::make_shared<std::vector<PendingOof>>();
+            if (!divided) divided = std::make_unique<Divided>();
+            divided->all.push_back(std::move(made));
+            divided->open.push_back(&d);
+            batch.push_back({n, nullptr, &d, InlineNode::Edge::Open});
+
+            auto* const saved = ctx.cur_pending_abs;
+            if (p.pending) ctx.cur_pending_abs = p.pending.get();
+            add_generated(n, st.before_style, false);
+            add_inline_generated(n, st.before_style);
+            std::vector<const Node*> children;
+            ctx.collect_flow_children(n, children);
+            for (size_t i = 0; i < children.size(); ++i) add_child(children, i, deferred);
+            add_inline_generated(n, st.after_style);
+            add_generated(n, st.after_style, true);
+            ctx.cur_pending_abs = saved;
+
+            batch.push_back({n, nullptr, &d, InlineNode::Edge::Close});
+            d.closed = true;
+            ctx.end_block_part(d, w, child_ch);
+            divided->open.pop_back();
+        }
+        void add_child(const std::vector<const Node*>& children, size_t& i, std::vector<DeferredOof>& deferred) {
+            const Node* ch = children[i];
+            if (ch->is_element() && ctx.style_of(ch).display == Display::None) return;
+            if (is_loose_table_part(ch)) add_table_parts(children, i);
+            else if (divides(ch)) divide(ch, deferred);
+            else if (!is_block(ch)) add(ch, deferred);
+            else if (const BlockPlace at = place_of(ch); auto b = ctx.layout_element_impl(ch, at.w, child_ch, at.x, at.top - at.own, false, -1.0f, -1.0f, &floats))
+                add_block(std::move(b), at);
         }
 
         // CSS 2.1 9.5: beside the current line if there is room, else below it, and not above an earlier float
@@ -5372,7 +5537,9 @@ struct LayoutCtx {
                 cur_y = want + (b->mar_t - at.own) + b->border_box.h + (b->mar_b - at.own_below); // captions are outside the border box
                 mar = b->bot_mar;
             }
-            box.children.push_back(std::move(b));
+            LayoutBox& into = block_parent();
+            grow_parts(b->border_box.y, b->border_box.y + b->border_box.h);
+            into.children.push_back(std::move(b));
         }
 
         BlockPlace place(const ComputedStyle& cst, const MarginSet* margins) const {
@@ -5396,12 +5563,15 @@ struct LayoutCtx {
             at.cleared = at.top > hypo;
             return at;
         }
-        __attribute__((noinline)) void add_generated(const std::shared_ptr<ComputedStyle>& pst, bool after) {
-            if (ctx.is_float_content(pst)) return place_float(ctx.stand_in_for(box.node, *pst, after, false));
+        void add_inline_generated(const Node* of, const std::shared_ptr<ComputedStyle>& pst) {
+            if (ctx.is_inline_content(pst) || ctx.is_oof_content(pst)) batch.push_back({of, pst.get(), inside()});
+        }
+        __attribute__((noinline)) void add_generated(const Node* of, const std::shared_ptr<ComputedStyle>& pst, bool after) {
+            if (ctx.is_float_content(pst)) return place_float(ctx.stand_in_for(of, *pst, after, false));
             if (!ctx.is_block_content(pst)) return;
             flush();
             const BlockPlace at = place(*pst, nullptr);
-            if (auto b = ctx.layout_pseudo_box(box.node, *pst, at.w, child_ch, at.x, at.top - at.own, &floats)) add_block(std::move(b), at);
+            if (auto b = ctx.layout_pseudo_box(of, *pst, at.w, child_ch, at.x, at.top - at.own, &floats)) add_block(std::move(b), at);
         }
 
         // Up to the first child: markers and ::before
@@ -5431,7 +5601,7 @@ struct LayoutCtx {
                 bullet.visible = st.visible;
                 box.inline_runs.push_back(std::move(bullet));
             }
-            add_generated(st.before_style, false);
+            add_generated(node, st.before_style, false);
             ctx.push_generated(batch, node, st.before_style);
         }
 
@@ -5443,13 +5613,21 @@ struct LayoutCtx {
         __attribute__((noinline)) void add_table_parts(const std::vector<const Node*>& children, size_t& i) {
             flush();
             end_margins();
-            cur_y = ctx.layout_loose_table_parts(box, children, i, box.content_box.x, cur_y, box.content_box.w);
+            const float top = cur_y;
+            LayoutBox& into = block_parent();
+            cur_y = ctx.layout_loose_table_parts(into, children, i, box.content_box.x, cur_y, box.content_box.w);
+            grow_parts(top, cur_y);
         }
 
         bool is_block(const Node* ch) const {
             if (!ch->is_element()) return false;
             const ComputedStyle& cst = ctx.style_of(ch);
-            return !ctx.is_out_of_flow(cst) && cst.float_mode == FloatMode::None && (ctx.is_block_level(cst.display) || ctx.inline_has_block_descendant(ch));
+            return !ctx.is_out_of_flow(cst) && cst.float_mode == FloatMode::None && ctx.is_block_level(cst.display);
+        }
+        bool divides(const Node* ch) const {
+            if (!ch->is_element()) return false;
+            const ComputedStyle& cst = ctx.style_of(ch);
+            return !ctx.is_out_of_flow(cst) && cst.float_mode == FloatMode::None && ctx.inline_has_block_descendant(ch);
         }
 
         // Text, inline elements, floats and what is out of the flow
@@ -5458,7 +5636,11 @@ struct LayoutCtx {
                 const ComputedStyle& cst = ctx.style_of(ch);
                 if (ctx.is_out_of_flow(cst)) {
                     if (!open_line() && ctx.is_block_level(cst.display)) {
-                        deferred.push_back({ch, 0.0f, cur_y + gap_with({}) - box.content_box.y});
+                        const float dy = cur_y + gap_with({}) - box.content_box.y;
+                        const DividedInline* d = cst.position == Position::Fixed ? nullptr : inside();
+                        while (d && !d->open.pending) d = d->outer;
+                        if (d) d->open.pending->push_back({&box, ch, 0.0f, dy});
+                        else deferred.push_back({ch, 0.0f, dy});
                         return;
                     }
                 } else if (cst.float_mode != FloatMode::None) {
@@ -5469,17 +5651,17 @@ struct LayoutCtx {
                        ws != WhiteSpace::PreLine && trim_view(ch->text).empty()) {
                 return;
             }
-            batch.push_back(ch);
+            batch.push_back({ch, nullptr, inside()});
         }
 
         // ::after, and the margins at the end; `open`: nothing keeps them inside
         __attribute__((noinline)) void end(bool open) {
             const ComputedStyle& st = style();
             const bool floats_beside = ctx.is_float_content(st.after_style);
-            if (floats_beside) add_generated(st.after_style, true);
+            if (floats_beside) add_generated(box.node, st.after_style, true);
             ctx.push_generated(batch, box.node, st.after_style);
             flush();
-            if (!floats_beside) add_generated(st.after_style, true);
+            if (!floats_beside) add_generated(box.node, st.after_style, true);
             if (st.first_letter_style) ctx.first_letter = nullptr;
             else if (st.float_mode != FloatMode::None) ctx.first_letter = outer_letter;
             if (at_top) {
@@ -6387,6 +6569,7 @@ struct LayoutCtx {
                 const Node* ch = raw_children[ci];
                 if (ch == legend || (ch->is_element() && style_of(ch).display == Display::None)) continue;
                 if (flow.is_loose_table_part(ch)) flow.add_table_parts(raw_children, ci);
+                else if (flow.divides(ch)) flow.divide(ch, deferred_out_of_flow);
                 else if (!flow.is_block(ch)) flow.add(ch, deferred_out_of_flow);
                 else if (const BlockPlace at = flow.place_of(ch); auto cbox = layout_element_impl(ch, at.w, child_ch, at.x, at.top - at.own, false, -1.0f, -1.0f, &flow.floats))
                     flow.add_block(std::move(cbox), at);
@@ -6966,6 +7149,22 @@ bool needs_inline_box(const ComputedStyle& st) {
            (st.outline_width > 0.0f && st.outline_style != BorderStyle::None) || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !st.shadows.empty();
 }
 
+void undecorated(ComputedStyle& s) {
+    s.background = Color::clear();
+    s.bg = {};
+    s.mask = {};
+    s.shadows.clear();
+    s.border_top = s.border_right = s.border_bottom = s.border_left = 0.0f;
+    s.padding = s.margin = Edges{};
+    s.set_border_radius_uniform(0.0f, false);
+    s.backdrop_blur = 0.0f;
+    s.clip_path = ClipPath{};
+    s.clear_transform();
+    s.overflow = s.overflow_x = s.overflow_y = Overflow::Visible;
+    s.before_style.reset();
+    s.after_style.reset();
+}
+
 float measure_run(std::string_view text, const InlineRun& run, FontEngine& fonts) {
     const float w = fonts.measure_text(text, run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get());
     return run.letter_spacing != 0.0f ? w + run.letter_spacing * static_cast<float>(utf8_codepoint_count(text)) : w;
@@ -7016,7 +7215,7 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         out.h = y1 - out.y;
     };
     auto add = [&](const Rect& r) {
-        unite(out, r, found);
+        if (!found || out.empty() || !r.empty()) unite(out, r, found && !out.empty()); // CSSOM View 6: those without a size do not count
         found = true;
         if (!lines) return;
         // The same line: they overlap by more than half of the lower one
@@ -7033,10 +7232,12 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
             if (!inside(run.node)) continue;
             add(run.text_rect());
         }
+        const size_t next = todo.size();
         for (const auto& ch : b->children) {
-            if (own ? ch->inline_fragment && ch->node == target : ch->node != block->node && inside(ch->node)) add(ch->border_box);
+            if (own || ch->block_part ? ch->inline_fragment && ch->node == target : ch->node != block->node && inside(ch->node)) add(ch->border_box);
             else if (ch->inline_fragment || ch->node == block->node) todo.push_back(ch.get());
         }
+        std::reverse(todo.begin() + static_cast<std::ptrdiff_t>(next), todo.end());
     }
     return found;
 }
@@ -7172,7 +7373,7 @@ Rect LayoutBox::containing_block(float vw, float vh) const {
     for (; up; up = up->parent) {
         if (pos == Position::Sticky ? up->style.overflow_x != Overflow::Visible || up->style.overflow_y != Overflow::Visible
             : pos == Position::Absolute || pos == Position::Fixed ? up->node && (contains_fixed(up->node, up->style) || (pos == Position::Absolute && up->style.position != Position::Static))
-                                                                  : !up->inline_fragment) break;
+                                                                  : !up->inline_fragment && !up->block_part) break;
     }
     if (!up || (pos == Position::Sticky && !up->parent)) return {0.0f, 0.0f, vw, vh};
     return pos == Position::Absolute || pos == Position::Fixed ? up->padding_box() : up->content_box;

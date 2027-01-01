@@ -96,6 +96,8 @@ struct LayoutBox {
     bool children_need_sort = false;
     bool has_abs_children = false;
     bool inline_fragment = false; // of an inline element, on one line
+    bool block_part = false;      // one around blocks that divide the element
+    bool lasting = false;         // of an inline element, also if its style draws nothing but text
     std::unique_ptr<std::vector<uint32_t>> hit_order;
     std::unique_ptr<std::pair<std::vector<float>, std::vector<float>>> grid_tracks; // used columns and rows of a grid
     std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
@@ -134,6 +136,7 @@ float normal_line_height(const ComputedStyle& st, FontEngine& fonts);
 float normal_line_height(const FontMetrics& m);
 bool needs_inline_box(const ComputedStyle& st); // an inline element paints more than its text
 bool contains_fixed(const Node* n, const ComputedStyle& st); // the boxes with position: fixed inside belong to it
+void undecorated(ComputedStyle& s); // for the parts of an inline element around blocks: what only its lines show
 
 // Notes the sizes of the query containers for the styles; marks what is in those that changed and returns true if some did.
 // `fresh` tells if one of them had no size before
