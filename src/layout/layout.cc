@@ -2049,12 +2049,15 @@ struct LayoutCtx {
                                    n->tag == "button" || n->tag == "input" || n->tag == "select" || n->tag == "textarea");
     }
 
-    float measure_text_spaced(std::string_view text, const ComputedStyle& st, TextFlow flow = {}) const {
-        const bool turned = flow.direction == TextDirection::Rtl || flow.joins_before || flow.joins_after;
-        float w = turned ? fonts.measure_text(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get(), flow)
-                         : measure_text_fast(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
-        if (st.spacing().any()) w = std::max(0.0f, w + st.spacing().of(text));
-        return w;
+    float measure_text_spaced(std::string_view text, const ComputedStyle& st) const {
+        const float w = measure_text_fast(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+        return st.spacing().any() ? std::max(0.0f, w + st.spacing().of(text)) : w;
+    }
+    // In a line with an order
+    __attribute__((noinline)) float measure_text_spaced(std::string_view text, const ComputedStyle& st, TextFlow flow) const {
+        if (flow.direction != TextDirection::Rtl && !flow.joins_before && !flow.joins_after) return measure_text_spaced(text, st);
+        const float w = fonts.measure_text(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get(), flow);
+        return st.spacing().any() ? std::max(0.0f, w + st.spacing().of(text)) : w;
     }
 
     // The breaks of UAX 14 in the text of a paragraph; none are looked up for ASCII, whose rules are in next_token()
@@ -2251,7 +2254,19 @@ struct LayoutCtx {
         std::vector<Stretch> stretches;
         std::vector<Part> parts;
         std::vector<InlinePiece*> open; // elements that go on in the next line
+        struct Word { size_t from, to; double before, after; }; // before, after: the widths of all words up to here
+        std::vector<Word> words; // and other tokens, without a size
 
+        void add_word(size_t from, size_t size, float w) {
+            const double before = words.empty() ? 0.0 : words.back().after;
+            words.push_back({from, from + size, before, before + w});
+        }
+        // Of whole words, below 0 for other parts
+        float width(size_t from, size_t to) const {
+            const auto last = std::lower_bound(words.begin(), words.end(), to, [](const Word& w, size_t at) { return w.to < at; });
+            const auto first = std::lower_bound(words.begin(), words.end(), from, [](const Word& w, size_t at) { return w.from < at; });
+            return first == words.end() || last == words.end() || first->from != from || last->to != to || last < first ? -1.0f : static_cast<float>(last->after - first->before);
+        }
         TextFlow flow(size_t at, size_t size) const {
             const Part& p = *std::prev(std::upper_bound(parts.begin() + 1, parts.end(), at, [](size_t a, const Part& b) { return a < b.from; }));
             return text_flow(std::string_view(text).substr(p.from), at - p.from, at - p.from + size, (p.text.level(at - p.from) & 1u) != 0);
@@ -2264,12 +2279,24 @@ struct LayoutCtx {
         return v && *v == "clone";
     }
 
+    // Dashes, quotes, symbols and CJK do not change the order, all_left() is only the fast answer
+    static bool may_turn(std::string_view text) {
+        using utf8::Bidi;
+        constexpr uint32_t kTurns = utf8::data::classes(Bidi::R, Bidi::AL, Bidi::AN, Bidi::RLE, Bidi::RLO, Bidi::RLI);
+        if (utf8::data::all_left(text.data(), text.size())) return false;
+        for (const char *p = text.data(), *const end = p + text.size(); p < end;) {
+            if (static_cast<uint8_t>(*p) < 0xD6u) ++p;
+            else if (kTurns >> static_cast<unsigned>(utf8::bidi(utf8::take_wtf(p, end))) & 1u) return true;
+        }
+        return false;
+    }
+
     // Null if all of it goes from left to right. `plain`: the text is ASCII
     __attribute__((noinline)) static std::unique_ptr<LineOrder> line_order(const ComputedStyle& ps, const std::vector<InlinePiece>& pieces, const Divided* carried, bool plain) {
         using Kind = InlinePiece::Kind;
         const auto turned = [](const ComputedStyle& st) { return st.direction == Direction::Rtl; };
         if (!turned(ps) && !(carried && std::any_of(carried->carried.begin(), carried->carried.end(), [&](const DividedInline* d) { return turned(*d->open.style); })) &&
-            std::none_of(pieces.begin(), pieces.end(), [&](const InlinePiece& p) { return turned(*p.style) || (!plain && p.kind == Kind::Text && !utf8::data::all_left(p.text.data(), p.text.size())); }))
+            std::none_of(pieces.begin(), pieces.end(), [&](const InlinePiece& p) { return turned(*p.style) || (!plain && p.kind == Kind::Text && may_turn(p.text)); }))
             return nullptr;
         struct Marks { std::string_view ltr, rtl, end; };
         static constexpr Marks kMarks[] = {{"", "", ""}, {"\u202A", "\u202B", "\u202C"}, {"\u2066", "\u2067", "\u2069"}, {"\u202D", "\u202E", "\u202C"},
@@ -2465,7 +2492,11 @@ struct LayoutCtx {
                 dots.run.flow = text_flow(dots.run.text, 0, dots.run.text.size(), base);
                 dots.w = measure_run(dots.run.text, dots.run);
             }
-            if (g.from != from.at || g.to != whole || apart || it.run.flow.joins_before || it.run.flow.joins_after) it.w = measure_run(it.run.text, it.run);
+            if (g.from != from.at || g.to != whole || apart) {
+                const float known = from.added ? -1.0f : o.width(g.from, g.to), all = known < 0.0f ? -1.0f : o.width(from.at, whole);
+                // The first word of a line has no kerning with the space before it
+                it.w = known < 0.0f ? measure_run(it.run.text, it.run) : g.from == from.at && all >= 0.0f ? known + from.w - all : known;
+            }
             out.push_back(std::move(it));
         }
         while (!open.empty()) {
@@ -2772,7 +2803,6 @@ struct LayoutCtx {
             InlinePiece* piece;
             std::string_view word;
             float w = 0.0f, space_w = 0.0f, lead = 0.0f; // lead: of w, the kerning with the space before
-            size_t at = 0; // in LineOrder::text
             bool break_before = false, space = false, newline = false, tab = false;
         };
         std::vector<Tok> toks;
@@ -2797,18 +2827,19 @@ struct LayoutCtx {
                     bool after = false;
                     const size_t end = next_token(p.text, i, st, after, breaks, base);
                     Tok t{&p, std::string_view(p.text).substr(i, end - i)};
-                    if (order) t.at = place_in_order(p, i);
+                    const size_t at = order ? place_in_order(p, i) : 0;
                     t.tab = t.word == "\t" && !collapses_spaces(st);
                     t.space = t.word == " " || t.tab;
                     t.newline = t.word == "\n" && st.white_space != WhiteSpace::Normal && st.white_space != WhiteSpace::NoWrap;
                     t.space_w = space_w;
-                    const TextFlow flow = order ? order->flow(t.at, t.word.size()) : TextFlow{};
-                    t.w = t.newline || t.tab ? 0.0f : t.space ? space_w : measure_text_spaced(t.word, st, flow);
+                    const TextFlow flow = order ? order->flow(at, t.word.size()) : TextFlow{};
+                    t.w = t.newline || t.tab ? 0.0f : t.space ? space_w : order ? measure_text_spaced(t.word, st, flow) : measure_text_spaced(t.word, st);
                     if (i > 0 && !t.newline && !t.tab && t.space != (p.text[i - 1] == ' ')) {
                         t.lead = space_kern(p.text, i, st, flow.direction);
                         t.w += t.lead;
                         if (t.space) t.space_w = t.w, t.lead = 0.0f;
                     }
+                    if (order) order->add_word(at, t.word.size(), t.w);
                     t.break_before = can_break || t.newline;
                     can_break = after || t.newline;
                     toks.push_back(t);
@@ -2819,7 +2850,7 @@ struct LayoutCtx {
             }
             base += p.kind == Kind::Box ? 3 : p.kind == Kind::Br ? 1 : 0;
             Tok t{&p, {}};
-            if (order && p.kind == Kind::Box) t.at = place_in_order(p, 0);
+            if (order) order->add_word(p.kind == Kind::Box ? place_in_order(p, 0) : order->words.empty() ? 0 : order->words.back().to, 0, 0.0f);
             t.newline = p.kind == Kind::Br;
             t.w = p.kind == Kind::Box ? p.box->border_box.w + p.box->mar_l + p.box->mar_r : p.w;
             if (p.kind == Kind::Box) t.break_before = p.wrap && !toks.empty();
@@ -2929,7 +2960,7 @@ struct LayoutCtx {
                 InlinePiece& p = *t.piece;
                 if (p.kind == Kind::Box) {
                     LineItem& it = place(p, t.w);
-                    it.at = t.at;
+                    if (order) it.at = order->words[ti].from;
                     it.above = box_baseline(*p.box, p.pseudo != nullptr);
                     it.below = p.box->border_box.h + p.box->mar_t + p.box->mar_b - it.above;
                     content = true;
@@ -2940,11 +2971,12 @@ struct LayoutCtx {
                     continue;
                 }
                 const ComputedStyle& st = *p.style;
+                const size_t at = order ? order->words[ti].from : 0;
                 if (t.tab) { // drawn as a space, so that nothing of it is seen
                     const BuiltLine& l = lines.back();
                     const bool right = order && order->right(l.part);
                     const float w = tab_width(st, cur_x + (right ? parent.content_box.x + parent.content_box.w - l.lx - l.avail : l.lx - parent.content_box.x));
-                    place_text(p, " ", w, w, t.at, true);
+                    place_text(p, " ", w, w, at, true);
                     continue;
                 }
                 if (!content && t.space && collapses_spaces(st)) continue;
@@ -2952,13 +2984,13 @@ struct LayoutCtx {
                 const float full = lines.back().avail - kept + kFitTolerance;
                 if (!wrap || t.space || (st.word_break < WordBreak::BreakAll && st.overflow_wrap == OverflowWrap::Normal) ||
                     (st.word_break == WordBreak::BreakAll ? cur_x + t.w <= full : t.w <= full)) {
-                    place_text(p, t.word, content ? t.w : t.w - t.lead, t.space_w, t.at);
+                    place_text(p, t.word, content ? t.w : t.w - t.lead, t.space_w, at);
                     continue;
                 }
                 // word-break: break-all, overflow-wrap: as many characters as fit
                 std::vector<size_t> bounds;
                 collect_clusters(t.word, bounds);
-                const auto measure = [&](size_t from, size_t to) { return measure_text_spaced(t.word.substr(from, to - from), st, order ? order->flow(t.at + from, to - from) : TextFlow{}); };
+                const auto measure = [&](size_t from, size_t to) { return measure_text_spaced(t.word.substr(from, to - from), st, order ? order->flow(at + from, to - from) : TextFlow{}); };
                 for (size_t i = 0; i + 1 < bounds.size();) {
                     const float room = lines.back().avail - kept - cur_x + kFitTolerance;
                     size_t lo = i, hi = bounds.size() - 1;
@@ -2972,7 +3004,7 @@ struct LayoutCtx {
                         lo = i + 1;
                     }
                     const std::string_view part = t.word.substr(bounds[i], bounds[lo] - bounds[i]);
-                    place_text(p, part, measure(bounds[i], bounds[lo]), t.space_w, t.at + bounds[i]);
+                    place_text(p, part, measure(bounds[i], bounds[lo]), t.space_w, at + bounds[i]);
                     i = lo;
                     if (i + 1 < bounds.size()) flush_line();
                 }

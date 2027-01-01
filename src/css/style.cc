@@ -3224,7 +3224,7 @@ bool known_keyword(PropId pid, std::string_view val) {
     case PropId::PointerEvents: return any({"auto", "none", "all", "bounding-box", "visible", "visiblepainted", "visiblefill", "visiblestroke", "painted", "fill", "stroke"});
     case PropId::ObjectFit: return any({"fill", "contain", "cover", "none", "scale-down"});
     case PropId::TextAlign: return any({"left", "right", "center", "justify", "start", "end", "match-parent", "-webkit-auto", "-webkit-left", "-webkit-right", "-webkit-center",
-                                        "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center"});
+                                        "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center", "-internal-center"});
     case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end"});
     case PropId::CaptionSide: return any({"top", "bottom"});
     case PropId::GridTemplateAreas: {

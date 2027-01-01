@@ -507,7 +507,7 @@ void test_runs_on_page() {
     std::string out, err;
     b.js_engine().eval(R"JS((() => { const t = p.firstChild, r = document.createRange(), rects = (a, b) => { r.setStart(t, a); r.setEnd(t, b); return [...r.getClientRects()].map(q => q.left.toFixed(1) + '+' + q.width.toFixed(1)).join('|') };
         return [rects(0, 4), rects(0, 2), rects(1, 2), rects(2, 3), rects(2, 4)].join(' ') })())JS", &out, &err);
-    const std::string want = "0.0+66.6 0.0+20.0|38.4+8.2 38.4+8.2 20.0+18.4 20.0+18.4|46.6+20.0";
+    const std::string want = "0.0+20.0|20.0+26.6|46.6+20.0 0.0+20.0|38.4+8.2 38.4+8.2 20.0+18.4 20.0+18.4|46.6+20.0";
     CHECK(out == want);
     if (out != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", out.c_str(), err.c_str(), want.c_str());
 
