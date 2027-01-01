@@ -611,7 +611,17 @@ void WebSocketClient::poll(std::vector<WsEvent>& out_events) {
 // WHATWG Server-Sent Events (text/event-stream) parser
 // ============================================================================
 
+void SseParser::reset() {
+    _pending_line.clear();
+    _event_type.clear();
+    _data.clear();
+    _last_id = _event_id;
+    _retry_ms = -1;
+    _has_data = _bom_checked = _prev_cr = false;
+}
+
 void SseParser::dispatch_if_pending(std::vector<SseEvent>& out_events) {
+    _event_id = _last_id;
     if (_has_data) {
         if (!_data.empty() && _data.back() == '\n') _data.pop_back();
         SseEvent ev;
@@ -660,7 +670,7 @@ void SseParser::process_line(std::string_view line, std::vector<SseEvent>& out_e
                 ms = ms * 10 + (c - '0');
                 if (ms > 3600000) { ms = 3600000; break; }
             }
-            if (ok) _retry_ms = ms;
+            if (ok) _retry_ms = _reconnect_ms = ms;
         }
     }
 }

@@ -1628,8 +1628,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     JsHttpTransport transport;
     transport.start = [this, admit_page_fetch](uint64_t runtime, const JsHttpRequest& req) -> uint64_t {
         HttpRequest hreq;
-        return admit_page_fetch(req, hreq) ? _js_fetches.start(std::move(hreq), runtime) : 0;
+        if (!admit_page_fetch(req, hreq)) return 0;
+        hreq.idle_limit_ms = kNoIdleLimit; // as in Chromium: servers may keep a script waiting
+        hreq.policy.no_preflight = req.event_stream;
+        return _js_fetches.start(std::move(hreq), runtime, req.in_parts);
     };
+    transport.want = [this](uint64_t handle, FetchWant what) { _js_fetches.want(handle, what); };
     transport.cancel = [this](uint64_t handle, bool let_finish) { _js_fetches.cancel(handle, let_finish); };
     transport.poll = [this, trace_fetch](uint64_t runtime, std::vector<JsHttpCompletion>& out, int wait_ms) -> bool {
         std::vector<FetchCompletion> done;
@@ -1640,9 +1644,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if ((_is_cancelled && _is_cancelled()) || !_js_fetches.has_pending(runtime)) return false;
         }
         for (auto& c : done) {
-            trace_fetch(c.request, c.response);
+            if (c.part != FetchPart::Data) trace_fetch(*c.request, c.response);
             JsHttpCompletion res;
             res.handle = c.id;
+            res.part = c.part;
             res.ok = convert_page_response(std::move(c.response), res.response);
             out.push_back(std::move(res));
         }

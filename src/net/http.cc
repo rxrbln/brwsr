@@ -7,7 +7,7 @@
 #include "core/memory_profile.h"
 #include "core/str.h"
 #include "core/thread_pool.h"
-#include "net/brotli.h"
+#include "net/content_decoder.h"
 #include "net/http2.h"
 #include "net/public_suffix.h"
 #include "net/security.h"
@@ -54,447 +54,19 @@
 
 namespace brwsr {
 
-namespace {
-
-// Dynamic decompression bomb guard: generous minimum for small inputs (32 MiB),
-// max 256x expansion ratio for larger inputs, clamped to physical RAM / 2 when known.
-// Resource budget for the head(s) of one response, all interim responses included.
-constexpr size_t kMaxResponseHeadBytes = 256u << 10;
-constexpr const char* kOnUsedConnection = " on a connection that was used before";
-constexpr size_t kHardCeil = 512u << 20; // 512 MiB sanity ceiling for single in-memory HTTP response
-
 // Largest body fetch() buffers; bigger resources are streamed by fetch_stream().
 size_t max_buffered_body_bytes() {
+    constexpr size_t kHardCeil = 512u << 20; // 512 MiB sanity ceiling for single in-memory HTTP response
     const uint64_t phys_ram = MemoryProfile::detect_total_ram_bytes();
     if (phys_ram == 0) return kHardCeil;
     return static_cast<size_t>(std::min<uint64_t>(kHardCeil, std::max<uint64_t>(16ull << 20, phys_ram / 2ull)));
 }
 
-size_t compute_max_decompressed_size(size_t compressed_len) {
-    constexpr size_t kMinBudget = 32u << 20;  // 32 MiB for small legitimate highly-compressible inputs
-    size_t ratio_cap = (compressed_len <= SIZE_MAX / 256u) ? (compressed_len * 256u) : SIZE_MAX;
-    size_t limit = std::max(kMinBudget, ratio_cap);
-    if (limit > kHardCeil) limit = kHardCeil;
-    if (compressed_len > limit) limit = compressed_len; // Never smaller than input itself
-    const uint64_t phys_ram = MemoryProfile::detect_total_ram_bytes();
-    if (phys_ram > 0) {
-        const uint64_t half_ram = std::max<uint64_t>(16ull << 20, phys_ram / 2ull);
-        const size_t ram_cap = (half_ram >= static_cast<uint64_t>(SIZE_MAX))
-                                   ? SIZE_MAX
-                                   : static_cast<size_t>(half_ram);
-        if (limit > ram_cap) limit = ram_cap;
-    }
-    return limit;
-}
+namespace {
 
-// Single-pass growing DEFLATE decompressor (zero retries from byte 0, bomb-guarded)
-bool inflate_codes_growing(usr::detail::DeflateBitReader& br,
-                           const usr::detail::DeflateHuffTable& litlen,
-                           const usr::detail::DeflateHuffTable& dist,
-                           std::vector<uint8_t>& out,
-                           size_t max_out) {
-    static constexpr uint16_t kLenBase[29] = {
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
-        35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258
-    };
-    static constexpr uint8_t kLenExtra[29] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
-        3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0
-    };
-    static constexpr uint16_t kDistBase[30] = {
-        1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
-        257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577
-    };
-    static constexpr uint8_t kDistExtra[30] = {
-        0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
-        7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
-    };
-
-    for (;;) {
-        uint16_t sym = 0u;
-        if (!litlen.decode(br, &sym)) return false;
-        if (sym < 256u) {
-            if (out.size() >= max_out) return false;
-            out.push_back(static_cast<uint8_t>(sym));
-        } else if (sym == 256u) {
-            return true;
-        } else if (sym <= 285u) {
-            const uint32_t li = sym - 257u;
-            uint32_t extra = 0u;
-            if (!br.read_bits(kLenExtra[li], &extra)) return false;
-            const size_t length = static_cast<size_t>(kLenBase[li]) + extra;
-
-            uint16_t dsym = 0u;
-            if (!dist.decode(br, &dsym) || dsym >= 30u) return false;
-            uint32_t dextra = 0u;
-            if (!br.read_bits(kDistExtra[dsym], &dextra)) return false;
-            const size_t distance = static_cast<size_t>(kDistBase[dsym]) + dextra;
-
-            const size_t dst_pos = out.size();
-            if (distance == 0u || distance > dst_pos || length > max_out - dst_pos) return false;
-            out.resize(dst_pos + length);
-            uint8_t* dst = out.data() + dst_pos;
-            const uint8_t* src = out.data() + (dst_pos - distance);
-            if (distance >= length) {
-                std::memcpy(dst, src, length);
-            } else if (distance == 1u) {
-                std::memset(dst, *src, length);
-            } else {
-                size_t copied = distance;
-                std::memcpy(dst, src, copied);
-                while (copied < length) {
-                    const size_t chunk = std::min(copied, length - copied);
-                    std::memcpy(dst + copied, dst, chunk);
-                    copied += chunk;
-                }
-            }
-        } else {
-            return false;
-        }
-    }
-}
-
-// `used` receives the length of the deflate stream within src.
-bool inflate_raw_growing(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, size_t max_out,
-                         size_t* used = nullptr) {
-    if (!src) return false;
-    usr::detail::DeflateBitReader br{src, src_len, 0u, 0u, 0u};
-    uint32_t bfinal = 0u;
-    do {
-        uint32_t btype = 0u;
-        if (!br.read_bits(1u, &bfinal) || !br.read_bits(2u, &btype)) return false;
-        if (btype == 0u) {
-            br.align_byte();
-            if (br.pos + 4u > br.len) return false;
-            const uint16_t blen = abi::rd_le16(br.src + br.pos);
-            const uint16_t nlen = abi::rd_le16(br.src + br.pos + 2u);
-            br.pos += 4u;
-            if (static_cast<uint16_t>(blen ^ 0xFFFFu) != nlen) return false;
-            if (blen > br.len - br.pos || blen > max_out - out.size()) return false;
-            out.insert(out.end(), br.src + br.pos, br.src + br.pos + blen);
-            br.pos += blen;
-        } else if (btype == 1u) {
-            uint8_t ll_lens[288];
-            uint8_t d_lens[30];
-            for (uint32_t i = 0u; i <= 143u; ++i) ll_lens[i] = 8u;
-            for (uint32_t i = 144u; i <= 255u; ++i) ll_lens[i] = 9u;
-            for (uint32_t i = 256u; i <= 279u; ++i) ll_lens[i] = 7u;
-            for (uint32_t i = 280u; i <= 287u; ++i) ll_lens[i] = 8u;
-            for (uint32_t i = 0u; i < 30u; ++i) d_lens[i] = 5u;
-            usr::detail::DeflateHuffTable litlen{}, dist{};
-            if (!litlen.build(ll_lens, 288u) || !dist.build(d_lens, 30u)) return false;
-            if (!inflate_codes_growing(br, litlen, dist, out, max_out)) return false;
-        } else if (btype == 2u) {
-            uint32_t hlit = 0u, hdist = 0u, hclen = 0u;
-            if (!br.read_bits(5u, &hlit) || !br.read_bits(5u, &hdist) || !br.read_bits(4u, &hclen)) {
-                return false;
-            }
-            hlit += 257u;
-            hdist += 1u;
-            hclen += 4u;
-            if (hlit > 286u || hdist > 30u) return false;
-
-            static constexpr uint8_t kOrder[19] = {
-                16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
-            };
-            uint8_t cl_lens[19]{};
-            for (uint32_t i = 0u; i < hclen; ++i) {
-                uint32_t v = 0u;
-                if (!br.read_bits(3u, &v)) return false;
-                cl_lens[kOrder[i]] = static_cast<uint8_t>(v);
-            }
-            usr::detail::DeflateHuffTable cl_tbl{};
-            if (!cl_tbl.build(cl_lens, 19u)) return false;
-
-            uint8_t lens[286u + 30u]{};
-            const uint32_t total = hlit + hdist;
-            uint32_t idx = 0u;
-            while (idx < total) {
-                uint16_t sym = 0u;
-                if (!cl_tbl.decode(br, &sym)) return false;
-                if (sym < 16u) {
-                    lens[idx++] = static_cast<uint8_t>(sym);
-                } else {
-                    uint8_t val = 0u;
-                    uint32_t rep = 0u;
-                    if (sym == 16u) {
-                        if (idx == 0u) return false;
-                        val = lens[idx - 1u];
-                        if (!br.read_bits(2u, &rep)) return false;
-                        rep += 3u;
-                    } else if (sym == 17u) {
-                        if (!br.read_bits(3u, &rep)) return false;
-                        rep += 3u;
-                    } else if (sym == 18u) {
-                        if (!br.read_bits(7u, &rep)) return false;
-                        rep += 11u;
-                    } else {
-                        return false;
-                    }
-                    if (idx + rep > total) return false;
-                    for (uint32_t r = 0u; r < rep; ++r) lens[idx++] = val;
-                }
-            }
-            usr::detail::DeflateHuffTable litlen{}, dist{};
-            if (!litlen.build(lens, hlit) || !dist.build(lens + hlit, hdist)) return false;
-            if (!inflate_codes_growing(br, litlen, dist, out, max_out)) return false;
-        } else {
-            return false;
-        }
-    } while (bfinal == 0u);
-    br.align_byte();
-    if (used) *used = br.pos;
-    return true;
-}
-
-bool inflate_zlib_growing(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out, size_t max_out) {
-    if (!src || src_len < 6u) return false;
-    const uint8_t cmf = src[0];
-    const uint8_t flg = src[1];
-    if ((cmf & 0x0Fu) != 8u || (cmf >> 4) > 7u) return false;
-    if ((((static_cast<uint16_t>(cmf) << 8) | flg) % 31u) != 0u) return false;
-    if ((flg & 0x20u) != 0u) return false;
-
-    out.clear();
-    out.reserve(std::min(max_out, src_len * 4u + 4096u));
-    size_t used = 0;
-    if (!inflate_raw_growing(src + 2u, src_len - 2u, out, max_out, &used)) return false;
-    // Some servers omit the Adler-32 trailer or append bytes after it
-    const uint8_t* trailer = src + 2u + used;
-    return src + src_len - trailer < 4 || usr::adler32(out.data(), out.size()) == abi::rd_be32(trailer);
-}
-
-bool gunzip(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
-    if (len < 12 || src[0] != 0x1F || src[1] != 0x8B || src[2] != 8) return false;
-    uint8_t flg = src[3];
-    size_t pos = 10;
-    if (flg & 0x04) {
-        if (pos + 2 > len) return false;
-        pos += 2 + abi::rd_le16(src + pos);
-    }
-    if (flg & 0x08) { while (pos < len && src[pos] != 0) ++pos; ++pos; }
-    if (flg & 0x10) { while (pos < len && src[pos] != 0) ++pos; ++pos; }
-    if (flg & 0x02) pos += 2;
-    if (pos >= len) return false;
-
-    const size_t max_out = compute_max_decompressed_size(len);
-    const uint32_t isize = abi::rd_le32(src + len - 4);
-    const size_t hint = std::min<size_t>(std::min<size_t>(isize, len * 8 + 65536), max_out);
-    out.clear();
-    out.reserve(hint > 0 ? hint : std::min<size_t>(len * 4 + 4096, max_out));
-    // The deflate stream ends itself: servers omit the CRC and length after it or append bytes
-    return inflate_raw_growing(src + pos, len - pos, out, max_out);
-}
-
-bool inflate_auto(const uint8_t* src, size_t len, std::vector<uint8_t>& out) {
-    const size_t max_out = compute_max_decompressed_size(len);
-    if (inflate_zlib_growing(src, len, out, max_out)) return true;
-    out.clear();
-    out.reserve(std::min(max_out, len * 4u + 4096u));
-    return inflate_raw_growing(src, len, out, max_out);
-}
-
-// Single-pass growing Zstandard decompressor (zero retries from byte 0, bomb-guarded)
-bool decode_zstd(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out) {
-    if (!src || src_len < 4u) return false;
-    const size_t max_out = compute_max_decompressed_size(src_len);
-
-    static constexpr uint32_t kZstdMagic          = 0xFD2FB528u;
-    static constexpr uint32_t kSkippableMagicMask = 0xFFFFFFF0u;
-    static constexpr uint32_t kSkippableMagicBase = 0x184D2A50u;
-    static constexpr uint32_t kMaxBlockSize       = 131072u;
-
-    out.clear();
-    size_t pos = 0u;
-    size_t dst_pos = 0u;
-    usr::detail::ZstdFrameState st{};
-
-    auto ensure_room = [&](size_t need) -> bool {
-        if (need > max_out - dst_pos) return false;
-        const size_t required = dst_pos + need;
-        if (out.size() >= required) return true;
-        size_t next_cap = std::max(required, out.size() <= (max_out / 2u) ? out.size() * 2u : max_out);
-        if (next_cap > max_out) next_cap = max_out;
-        out.resize(next_cap);
-        return true;
-    };
-
-    while (pos < src_len) {
-        if (src_len - pos < 4u) return false;
-        const uint32_t magic = abi::rd_le32(src + pos);
-        pos += 4u;
-
-        if ((magic & kSkippableMagicMask) == kSkippableMagicBase) {
-            if (src_len - pos < 4u) return false;
-            const uint32_t skip_len = abi::rd_le32(src + pos);
-            pos += 4u;
-            if (skip_len > src_len - pos) return false;
-            pos += skip_len;
-            continue;
-        }
-        if (magic != kZstdMagic) return false;
-
-        if (pos >= src_len) return false;
-        const uint8_t fhd = src[pos++];
-        const uint32_t fcs_flag       = (fhd >> 6) & 3u;
-        const bool     single_segment = ((fhd >> 5) & 1u) != 0u;
-        if (((fhd >> 3) & 3u) != 0u) return false;
-        const bool     has_checksum   = ((fhd >> 2) & 1u) != 0u;
-        const uint32_t did_flag       = fhd & 3u;
-
-        if (!single_segment) {
-            if (pos >= src_len) return false;
-            ++pos;
-        }
-        static constexpr uint8_t kDidBytes[4] = {0, 1, 2, 4};
-        const size_t did_len = kDidBytes[did_flag];
-        if (did_len > src_len - pos) return false;
-        uint32_t dict_id = 0u;
-        if (did_len == 1u) dict_id = src[pos];
-        else if (did_len == 2u) dict_id = abi::rd_le16(src + pos);
-        else if (did_len == 4u) dict_id = abi::rd_le32(src + pos);
-        pos += did_len;
-        if (dict_id != 0u) return false;
-
-        bool has_fcs = false;
-        uint64_t fcs = 0u;
-        if (fcs_flag == 0u) {
-            if (single_segment) {
-                if (pos >= src_len) return false;
-                fcs = src[pos++];
-                has_fcs = true;
-            }
-        } else if (fcs_flag == 1u) {
-            if (src_len - pos < 2u) return false;
-            fcs = static_cast<uint64_t>(abi::rd_le16(src + pos)) + 256u;
-            pos += 2u;
-            has_fcs = true;
-        } else if (fcs_flag == 2u) {
-            if (src_len - pos < 4u) return false;
-            fcs = abi::rd_le32(src + pos);
-            pos += 4u;
-            has_fcs = true;
-        } else {
-            if (src_len - pos < 8u) return false;
-            fcs = abi::rd_le64(src + pos);
-            pos += 8u;
-            has_fcs = true;
-        }
-
-        if (has_fcs) {
-            if (fcs > static_cast<uint64_t>(max_out - dst_pos)) return false;
-            if (!ensure_room(static_cast<size_t>(fcs))) return false;
-        }
-
-        st.reset();
-        const size_t frame_start_dst = dst_pos;
-
-        for (;;) {
-            if (src_len - pos < 3u) return false;
-            const uint32_t bh = usr::detail::rd_le24(src + pos);
-            pos += 3u;
-
-            const bool     last_block = (bh & 1u) != 0u;
-            const uint32_t block_type = (bh >> 1) & 3u;
-            const uint32_t block_size = bh >> 3;
-
-            if (block_type == 0u) {
-                if (block_size > kMaxBlockSize || block_size > src_len - pos) return false;
-                if (!ensure_room(block_size)) return false;
-                std::memcpy(out.data() + dst_pos, src + pos, block_size);
-                dst_pos += block_size;
-                pos += block_size;
-            } else if (block_type == 1u) {
-                if (block_size > kMaxBlockSize || pos >= src_len) return false;
-                if (!ensure_room(block_size)) return false;
-                const uint8_t b = src[pos++];
-                std::memset(out.data() + dst_pos, b, block_size);
-                dst_pos += block_size;
-            } else if (block_type == 2u) {
-                if (block_size > kMaxBlockSize || block_size > src_len - pos) return false;
-                // A Zstd block outputs at most 128 KiB; guarantee slack for in-place literals tail.
-                const size_t want_slack = std::min<size_t>(max_out - dst_pos, 262144u);
-                if (out.size() < dst_pos + want_slack) {
-                    size_t next_cap = std::max(dst_pos + want_slack,
-                                               out.size() <= (max_out / 2u) ? out.size() * 2u : max_out);
-                    if (next_cap > max_out) next_cap = max_out;
-                    out.resize(next_cap);
-                }
-                if (!usr::detail::zstd_decode_compressed_block(src + pos, block_size,
-                                                               out.data(), out.size(),
-                                                               frame_start_dst, &dst_pos, st)) {
-                    return false;
-                }
-                pos += block_size;
-            } else {
-                return false;
-            }
-
-            if (last_block) break;
-        }
-
-        const size_t frame_out_len = dst_pos - frame_start_dst;
-        if (has_fcs && frame_out_len != fcs) return false;
-
-        if (has_checksum) {
-            if (src_len - pos < 4u) return false;
-            const uint32_t expected = abi::rd_le32(src + pos);
-            pos += 4u;
-            const uint32_t actual = static_cast<uint32_t>(
-                usr::detail::xxh64(out.data() + frame_start_dst, frame_out_len) & 0xFFFFFFFFULL);
-            if (actual != expected) return false;
-        }
-    }
-
-    out.resize(dst_pos);
-    return true;
-}
-
-// RFC 9110 §8.4: decode single or comma-separated stacked Content-Encoding tokens in reverse order.
-bool decompress_single_encoding(std::string_view enc, const uint8_t* src, size_t src_len,
-                                std::vector<uint8_t>& out) {
-    if (enc == "br") {
-        return decompress_brotli(src, src_len, out, compute_max_decompressed_size(src_len));
-    }
-    if (enc == "gzip" || enc == "x-gzip") {
-        return gunzip(src, src_len, out);
-    }
-    if (enc == "deflate") {
-        return inflate_auto(src, src_len, out);
-    }
-    if (enc == "zstd") {
-        return decode_zstd(src, src_len, out);
-    }
-    return false;
-}
-
-std::vector<std::string> parse_content_encodings(std::string_view content_encoding) {
-    std::vector<std::string> tokens;
-    size_t pos = 0;
-    while (pos < content_encoding.size()) {
-        size_t comma = content_encoding.find(',', pos);
-        if (comma == std::string_view::npos) comma = content_encoding.size();
-        std::string tok = ascii_lower(trim_view(content_encoding.substr(pos, comma - pos)));
-        if (!tok.empty() && tok != "identity") tokens.push_back(std::move(tok));
-        pos = comma + 1;
-    }
-    return tokens;
-}
-
-// Decodes in place. Unknown codings leave the body as received; false if a known coding fails to decode.
-bool decompress_body(std::string_view content_encoding, std::vector<uint8_t>& body) {
-    if (content_encoding.empty() || body.empty()) return true;
-    const auto tokens = parse_content_encodings(content_encoding);
-    for (const auto& t : tokens)
-        if (t != "br" && t != "gzip" && t != "x-gzip" && t != "deflate" && t != "zstd") return true;
-    if (tokens.size() > 4) return false;
-    for (auto it = tokens.rbegin(); it != tokens.rend(); ++it) {
-        std::vector<uint8_t> uncomp;
-        if (!decompress_single_encoding(*it, body.data(), body.size(), uncomp)) return false;
-        body = std::move(uncomp);
-    }
-    return true;
-}
+// Resource budget for the head(s) of one response, all interim responses included.
+constexpr size_t kMaxResponseHeadBytes = 256u << 10;
+constexpr const char* kOnUsedConnection = " on a connection that was used before";
 
 std::string guess_mime(std::string_view path) {
     auto ends = [&](std::string_view ext) {
@@ -1254,12 +826,14 @@ bool response_has_validators(const HttpResponse& r) {
     return false;
 }
 
+size_t max_cached_body() {
+    return std::min<size_t>(8u << 20, std::max<size_t>(1u << 20, active_memory_profile().http_ram_cache_bytes / 2u));
+}
+
 CacheAnalysis analyze_cache_headers(const HttpResponse& r, int64_t now) {
     CacheAnalysis ca;
-    const size_t ram_budget = active_memory_profile().http_ram_cache_bytes;
-    const size_t max_single = std::min<size_t>(8u << 20, std::max<size_t>(1u << 20, ram_budget / 2u));
     const bool redirect = is_redirect_status(r.status) && r.error.empty();
-    ca.cacheable = (r.ok() || redirect) && r.body.size() < max_single;
+    ca.cacheable = (r.ok() || redirect) && r.body.size() < max_cached_body();
     if (!ca.cacheable) return ca;
 
     // RFC 9111 §4.1: a response with Vary: * MUST NOT be served from cache.
@@ -1725,6 +1299,18 @@ void set_tcp_nodelay(int fd) {
     (void)fd;
 #endif
 }
+
+// Finds out that the peer of a silent connection is gone; the times are those of Chromium
+void set_tcp_keepalive(int fd) {
+    int on = 1, seconds = 45;
+    sockets::set_option(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL)
+    sockets::set_option(fd, IPPROTO_TCP, TCP_KEEPIDLE, &seconds, sizeof(seconds));
+    sockets::set_option(fd, IPPROTO_TCP, TCP_KEEPINTVL, &seconds, sizeof(seconds));
+#else
+    (void)seconds;
+#endif
+}
 #endif
 
 #ifndef BRWSR_KRNL
@@ -2177,6 +1763,7 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
     if (winner >= 0) {
         // Keep the HTTP connection nonblocking so reads do not need per-chunk mode changes.
         set_tcp_nodelay(winner);
+        set_tcp_keepalive(winner);
 #if defined(__linux__) && defined(TCP_QUICKACK)
         {
             int one = 1;
@@ -2487,6 +2074,12 @@ struct HttpClient::ConnPool {
     // Look up a live, non-saturated multiplexed H2Session for `origin`.
     // Coalesces concurrent initial TLS+H2 handshakes to the same HTTPS origin so sibling
     // threads immediately multiplex onto the single newly-established H2Session!
+    bool has_h2(const std::string& origin) {
+        std::lock_guard<std::mutex> lk(mu);
+        const auto it = h2_sessions.find(origin);
+        return it != h2_sessions.end() && std::any_of(it->second.begin(), it->second.end(), [](const auto& s) { return s && s->is_usable(); });
+    }
+
     std::shared_ptr<H2Session> acquire_h2_or_lead(const std::string& origin,
                                                   const CancelToken& cancel,
                                                   bool& out_is_leader) {
@@ -3331,16 +2924,19 @@ void HttpClient::save_disk_cache(const std::string& cache_dir, const std::string
 #endif
 }
 
+// Whether the cache has a use for it, its body aside
+static bool worth_caching(const HttpResponse& resp, const CacheAnalysis& ca, int64_t now) {
+    const bool stale = ca.no_cache || ca.expires_epoch <= 0 || ca.expires_epoch <= now;
+    return ca.cacheable && (!stale || ca.swr_until_epoch > now || response_has_validators(resp));
+}
+
 void HttpClient::cache_store_response(const Hop& hop, const std::string& key,
                                       const std::string& cdir, std::shared_ptr<const HttpResponse> resp) {
     if (!resp || hop.url.scheme == "about") return;
     const int64_t now = current_epoch_sec();
     const CacheAnalysis ca = analyze_cache_headers(*resp, now);
-    if (!ca.cacheable) return;
+    if (!worth_caching(*resp, ca, now)) return;
     const bool is_http = is_http_url(hop.url);
-    const bool already_stale = ca.no_cache || ca.expires_epoch <= 0 || ca.expires_epoch <= now;
-    const bool has_swr = ca.swr_until_epoch > now;
-    if (already_stale && !has_swr && !response_has_validators(*resp)) return;
 
     CacheEntry entry;
     entry.response = std::move(resp);
@@ -3482,6 +3078,7 @@ struct HttpClient::FetchState {
         hop.body = req.body;
         hop.xhr = req.xhr;
         hop.priority = req.priority;
+        hop.idle_limit_ms = req.idle_limit_ms;
         hop.mode = policy.mode;
         hop.destination = policy.destination;
         if (policy.origin.empty() && req.xhr && policy.mode == RequestMode::Navigate) {
@@ -3570,12 +3167,21 @@ struct HttpClient::FetchState {
     }
 
     bool needs_preflight() const {
-        return tainting == ResponseType::Cors && !cors_is_simple_request(hop.method, headers);
+        return tainting == ResponseType::Cors && !policy.no_preflight && !cors_is_simple_request(hop.method, headers);
     }
 
     bool cors_ok(const std::unordered_map<std::string, std::string>& response_headers) const {
         return tainting != ResponseType::Cors ||
                cors_check_headers(response_headers, origin, policy.credentials == CredentialsMode::Include);
+    }
+
+    // Why the document may not have this answer, which is no redirect; empty if it may
+    std::string refusal(const HttpResponse& resp) const {
+        if (!cors_ok(resp.headers)) return "CORS blocked: Access-Control-Allow-Origin check failed (status " + std::to_string(resp.status) + ")";
+        if (!is_corp_allowed(resp.headers, policy.origin, hop.url, policy.mode)) return "Blocked by Cross-Origin-Resource-Policy";
+        if (!is_redirect_status(resp.status) && resp.status != 204 && resp.status != 304 && is_nosniff_blocked(resp.headers, hop.destination))
+            return "Blocked by X-Content-Type-Options: nosniff";
+        return {};
     }
 
     // Fetch Standard, TAO check
@@ -3603,7 +3209,7 @@ struct HttpClient::FetchState {
         }
         if (!failed && !opaque && !(policy.mode == RequestMode::Navigate && redirected && cross_origin)) {
             t.status = resp.status;
-            t.encoded_size = encoded_size_of(resp), t.decoded_size = resp.body.size();
+            t.encoded_size = encoded_size_of(resp), t.decoded_size = resp.streamed ? resp.streamed_size : resp.body.size();
         }
         req.report.log->add(std::move(t));
     }
@@ -4203,6 +3809,7 @@ std::shared_ptr<const HttpResponse> HttpClient::run_request(FetchState& st, cons
         if (reused && resp->error.empty() && !st.cors_ok(resp->headers))
             resp = fetch_hop_shared(st.hop, cancel, true, &reused, &st.cache);
         if (resp->error.empty()) st.check_timing(*resp);
+        if (resp->streamed) return resp; // all checks went before the first part
         if (st.tainting == ResponseType::Cors) {
             if (!resp->error.empty()) return failed_response(st.hop.url, resp->error);
             if (!st.cors_ok(resp->headers))
@@ -4303,7 +3910,8 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
             std::shared_ptr<const HttpResponse> result;
             bool cancelled = false;
             bool prefetch = false;
-            ~InflightGuard() {
+            ~InflightGuard() { settle(); }
+            void settle() {
                 if (!inf) return;
                 {
                     std::lock_guard<std::mutex> lk(inf->mu);
@@ -4320,6 +3928,7 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
                     }
                 }
                 inf->cv.notify_all();
+                inf.reset();
             }
         } sf_guard{this, flight_key, my_inflight, nullptr, false, hop.prefetch};
 #endif
@@ -4328,8 +3937,50 @@ std::shared_ptr<const HttpResponse> HttpClient::fetch_hop_shared(const Hop& hop,
         if (hit == CacheHit::Revalidate && !reload) {
             for (auto& kv : cache_validators(*cached.response)) req.headers.push_back(std::move(kv));
         }
+        const bool validates = req.headers.size() > hop.headers.size();
+        PartsTaker parts;
+        std::vector<uint8_t> kept; // for the cache, and for those who wait for this answer
+        bool keep = false;
+        const auto keep_no_more = [&] {
+            keep = false;
+            std::vector<uint8_t>().swap(kept);
+#ifndef BRWSR_KRNL
+            sf_guard.cancelled = true; // the others ask themselves
+            sf_guard.settle();
+#endif
+        };
+        if (hop.parts) {
+            parts.on_head = [&](HttpResponse& head) {
+                if (validates && head.status == 304) return PartsTaker::Take::Whole;
+                const auto take = hop.parts->on_head(head);
+                const int64_t now = current_epoch_sec();
+                keep = take == PartsTaker::Take::Parts && worth_caching(head, analyze_cache_headers(head, now), now);
+                if (take != PartsTaker::Take::Whole && !keep) keep_no_more();
+                return take;
+            };
+            parts.on_data = [&](const uint8_t* p, size_t n) {
+                if (keep && n >= max_cached_body() - kept.size()) keep_no_more();
+                if (keep) kept.insert(kept.end(), p, p + n);
+                return hop.parts->on_data(p, n);
+            };
+            req.parts = &parts;
+        }
         auto resp = std::make_shared<const HttpResponse>(exchange(req, cancel));
-        if (resp->status == 304 && resp->error.empty() && req.headers.size() > hop.headers.size()) {
+        if (resp->streamed) {
+            if (!keep || !resp->error.empty()) {
+                keep_no_more();
+                return resp;
+            }
+            auto whole = std::make_shared<HttpResponse>(*resp);
+            whole->body = std::move(kept);
+            whole->streamed = false;
+            cache_store_response(hop, key, cdir, whole);
+#ifndef BRWSR_KRNL
+            sf_guard.result = std::move(whole);
+#endif
+            return resp;
+        }
+        if (resp->status == 304 && resp->error.empty() && validates) {
             resp = merge_not_modified(*cached.response, *resp);
             *reused = true;
             *cache = CacheUse::Validated;
@@ -4371,6 +4022,7 @@ bool HttpClient::preflight(const FetchState& st, const CancelToken& cancel) {
     Hop h = st.hop;
     h.method = "OPTIONS";
     h.body = {};
+    h.parts = nullptr;
     h.credentials = false;
     h.headers = {{"Origin", st.origin}, {"Access-Control-Request-Method", st.hop.method}};
     if (!unsafe.empty()) {
@@ -4390,7 +4042,7 @@ bool HttpClient::preflight(const FetchState& st, const CancelToken& cancel) {
     return true;
 }
 
-HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_redirects, CancelToken cancel) {
+HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_redirects, CancelToken cancel, const HttpBodySink* sink) {
     HttpResponse out;
     HttpRequest req = page_req;
     if (req.policy.origin.empty()) req.policy.origin = "null";
@@ -4407,10 +4059,37 @@ HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_red
     });
 
     FetchState st(req, max_redirects, this);
+    // What the script may see of it
+    const auto filtered = [&](const HttpResponse& resp) {
+        HttpResponse r;
+        if (st.tainting == ResponseType::Opaque) {
+            r.type = ResponseType::Opaque;
+            return r;
+        }
+        r = resp;
+        r.type = st.tainting;
+        r.redirected = st.redirected;
+        r.final_url = st.hop.url;
+        r.set_cookies.clear();
+        if (st.tainting == ResponseType::Cors) cors_filter_headers(r.headers, req.policy.credentials == CredentialsMode::Include);
+        return r;
+    };
+    PartsTaker parts;
+    if (sink) {
+        parts.on_head = [&](HttpResponse& head) {
+            if (has_redirect_location(head)) return PartsTaker::Take::Whole;
+            head.error = st.refusal(head);
+            if (head.error.empty() && !sink->on_head(filtered(head))) head.error = "HTTP request cancelled";
+            return head.error.empty() ? PartsTaker::Take::Parts : PartsTaker::Take::Stop;
+        };
+        parts.on_data = [&](const uint8_t* p, size_t n) { return st.tainting == ResponseType::Opaque || sink->on_data(p, n); };
+        st.hop.parts = &parts;
+    }
     const CancelToken token = effective_cancel(cancel);
     const auto resp = run_request(st, token);
     if (!token.is_cancelled()) st.report(page_req, *resp);
-    if (!resp->error.empty()) {
+    if (!resp->error.empty() || resp->streamed) {
+        out.streamed = resp->streamed;
         out.error = resp->error;
         return out;
     }
@@ -4419,20 +4098,16 @@ HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_red
         out.final_url = st.hop.url;
         return out;
     }
-    out.redirected = st.redirected;
-    if (st.tainting == ResponseType::Opaque) {
-        out.type = ResponseType::Opaque;
-        out.redirected = false;
-        return out;
-    }
-    out = *resp;
-    out.type = st.tainting;
-    out.redirected = st.redirected;
-    out.final_url = st.hop.url;
-    out.set_cookies.clear();
-    if (st.tainting == ResponseType::Cors)
-        cors_filter_headers(out.headers, req.policy.credentials == CredentialsMode::Include);
-    return out;
+    return filtered(*resp);
+}
+
+bool HttpClient::has_h2_session(const Url& url) const {
+#ifndef BRWSR_KRNL
+    return _pool && url.scheme == "https" && _pool->has_h2(url.scheme + "://" + ascii_lower(url.host) + ":" + std::to_string(url.effective_port()));
+#else
+    (void)url;
+    return false;
+#endif
 }
 
 HttpResponse HttpClient::exchange(const Hop& hop, const CancelToken& cancel) {
@@ -5652,19 +5327,10 @@ bool HttpClient::absorb_response_headers(const Hop& hop, const HttpHeaderList& f
     return true;
 }
 
-// The one conversion from a finished exchange to HttpResponse. With `error` set the body is incomplete:
-// an unencoded part is kept for documents, but the response is never ok() and so never cached.
-HttpResponse HttpClient::finish_response(const Hop& hop, int status, const HttpHeaderList& fields,
-                                         std::vector<uint8_t> body, std::string error) {
-    HttpResponse r;
-    r.final_url = hop.url;
-    r.status = status;
+// With `error` set the body is incomplete: an unencoded part is kept for documents, but the response is never ok() and
+// so never cached.
+static void set_body(HttpResponse& r, std::vector<uint8_t> body, std::string error) {
     r.error = std::move(error);
-    if (!absorb_response_headers(hop, fields, r.headers, &r.set_cookies)) {
-        r.error = "Conflicting Location headers";
-        return r;
-    }
-    if (auto ct = r.headers.find("content-type"); ct != r.headers.end()) r.content_type = ct->second;
     r.body = std::move(body);
     if (g_steps) g_steps->encoded_size = r.body.size();
     if (auto ce = r.headers.find("content-encoding"); ce != r.headers.end()) {
@@ -5675,6 +5341,22 @@ HttpResponse HttpClient::finish_response(const Hop& hop, int status, const HttpH
             r.error = "Content decoding failed";
         }
     }
+}
+
+// The one conversion from a finished exchange to HttpResponse
+HttpResponse HttpClient::finish_response(const Hop& hop, int status, const HttpHeaderList& fields,
+                                         std::vector<uint8_t> body, std::string error) {
+    HttpResponse r = response_head(hop, status, fields);
+    if (r.error.empty()) set_body(r, std::move(body), std::move(error));
+    return r;
+}
+
+HttpResponse HttpClient::response_head(const Hop& hop, int status, const HttpHeaderList& fields) {
+    HttpResponse r;
+    r.final_url = hop.url;
+    r.status = status;
+    if (!absorb_response_headers(hop, fields, r.headers, &r.set_cookies)) r.error = "Conflicting Location headers";
+    else if (auto ct = r.headers.find("content-type"); ct != r.headers.end()) r.content_type = ct->second;
     return r;
 }
 
@@ -5705,7 +5387,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         return r;
     }
 
-    constexpr int kIdleStallMs = 10000;
+    const int idle_limit_ms = hop.idle_limit_ms;
     const int64_t total_deadline_ms = g_active_request_deadline_ms; // 0 = no total cap (idle-stall only)
     auto effective_timeout_ms = [&](int cap_ms) -> int {
         int want = cap_ms;
@@ -5727,8 +5409,58 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         return r;
     }
 
+    // The answer as it arrives, and its body if hop.parts does not take it
+    std::optional<HttpResponse> head;
+    std::optional<ContentDecoder> decoder;
+    std::vector<uint8_t> body;
+    uint64_t received = 0;
+    const size_t body_budget = max_buffered_body_bytes();
+    bool too_large = false, damaged = false, refused = false;
+    const HttpChunkCallback give = [&](const uint8_t* p, size_t n) {
+        head->streamed_size += n;
+        refused = !hop.parts->on_data(p, n);
+        return !refused;
+    };
+    auto take_head = [&](int status, const HttpHeaderList& fields) {
+        note_step(&FetchSteps::response_start);
+        head = response_head(hop, status, fields);
+        if (!head->error.empty()) return false;
+        const auto take = hop.parts ? hop.parts->on_head(*head) : PartsTaker::Take::Whole;
+        head->streamed = take == PartsTaker::Take::Parts;
+        if (head->streamed) decoder.emplace(head->headers.count("content-encoding") ? std::string_view(head->headers.at("content-encoding")) : std::string_view());
+        return take != PartsTaker::Take::Stop;
+    };
+    auto take_data = [&](const uint8_t* p, size_t n) {
+        received += n;
+        if (head->streamed) {
+            damaged = !decoder->feed(p, n, give) && !refused;
+            return !damaged && !refused;
+        }
+        too_large = n > body_budget - body.size();
+        if (!too_large) body.insert(body.end(), p, p + n);
+        return !too_large;
+    };
+    auto finish = [&](std::string error) {
+        if (too_large) error = "HTTP response body too large", std::vector<uint8_t>().swap(body);
+        if (!head->error.empty()) return std::move(*head);
+        if (!head->streamed) {
+            set_body(*head, std::move(body), std::move(error));
+        } else {
+            if (g_steps) g_steps->encoded_size = received;
+            if (damaged || (!refused && error.empty() && !decoder->finish(give) && !refused)) error = "Content decoding failed";
+            if (refused) error = "HTTP request cancelled";
+            head->error = std::move(error);
+        }
+        return std::move(*head);
+    };
+
     auto build_h2_headers = [&]() { return to_h2_headers(build_request_headers(hop), hop); };
-    auto finalize_h2_response = [&](H2ExchangeResult& h2res) { return finish_h2_response(hop, h2res); };
+    auto finalize_h2_response = [&](H2ExchangeResult& h2res) {
+        if (!head) return finish_h2_response(hop, h2res);
+        if (g_steps) g_steps->request_start = h2res.sent_ms, g_steps->response_start = h2res.head_ms, g_steps->protocol = "h2";
+        if (h2res.error.empty() && !h2_length_matches(h2res.headers, h2res.status, hop.method, received)) h2res.error = "Truncated HTTP response";
+        return finish(std::move(h2res.error));
+    };
 
 #ifndef BRWSR_KRNL
     // -----------------------------------------------------------------------
@@ -5736,7 +5468,9 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     //    across all concurrent requests to the same https://origin:port!
     // -----------------------------------------------------------------------
     if (use_tls && _pool) {
-        const auto may_repeat = [&](const H2ExchangeResult& e) { return (e.unprocessed || (e.retryable && idempotent)) && !cancel.is_cancelled(); };
+        const auto may_repeat = [&](const H2ExchangeResult& e) { return !head && (e.unprocessed || (e.retryable && idempotent)) && !cancel.is_cancelled(); };
+        const H2StreamHeadersCb on_head = hop.parts ? H2StreamHeadersCb(take_head) : nullptr;
+        const H2StreamDataCb on_data = hop.parts ? H2StreamDataCb(take_data) : nullptr;
         for (int h2_try = 0; h2_try < 2; ++h2_try) {
             bool is_leader = false;
             auto sess = _pool->acquire_h2_or_lead(origin_key, cancel, is_leader);
@@ -5745,7 +5479,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                 H2ExchangeResult h2res = sess->request(
                     h2hdrs,
                     reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
-                    cancel, kIdleStallMs, total_deadline_ms);
+                    cancel, idle_limit_ms, total_deadline_ms, on_head, on_data);
                 if (may_repeat(h2res) && h2_try == 0) {
                     continue;
                 }
@@ -5826,7 +5560,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                         H2ExchangeResult h2res = new_sess->request(
                             h2hdrs,
                             reinterpret_cast<const uint8_t*>(req_body.data()), req_body.size(),
-                            cancel, kIdleStallMs, total_deadline_ms);
+                            cancel, idle_limit_ms, total_deadline_ms, on_head, on_data);
                         if (may_repeat(h2res) && h2_try == 0) continue;
                         return finalize_h2_response(h2res);
                     }
@@ -5974,9 +5708,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
 
     if (g_steps) g_steps->protocol = "http/1.1";
     const std::string req = serialize_h1_request(build_request_headers(hop), hop);
-    const size_t body_budget = max_buffered_body_bytes();
-    std::vector<uint8_t> body;
-    bool cancelled = false, timed_out = false, too_large = false;
+    bool cancelled = false, timed_out = false;
     H1Exchange x;
     bool unclear = false; // no regular end of the connection, which confirms what had arrived before
     const auto confirmed = reused_conn && !idempotent ? confirmed_bytes(fd) : std::nullopt;
@@ -5986,7 +5718,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     };
 
     auto read_some = [&](uint8_t* buf, size_t len, bool* out_cancelled, bool* out_timed_out) -> ssize_t {
-        const int to_ms = effective_timeout_ms(kIdleStallMs);
+        const int to_ms = effective_timeout_ms(idle_limit_ms);
         if (to_ms <= 0) { *out_timed_out = true; return -1; }
         errno = 0;
         const ssize_t n = sock_read_cancelable(fd, use_tls ? tls.get() : nullptr, buf, len, cancel, to_ms,
@@ -6003,7 +5735,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         timed_out = false;
         note_step(&FetchSteps::request_start);
         while (sent < req.size()) {
-            const int to_ms = effective_timeout_ms(kIdleStallMs);
+            const int to_ms = effective_timeout_ms(idle_limit_ms);
             if (to_ms <= 0) { timed_out = true; send_ok = false; break; }
             errno = 0;
             ssize_t w = sock_write_cancelable(
@@ -6026,21 +5758,14 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
             return r;
         }
 
-        body.clear();
-        too_large = false;
         x = read_h1_response(read_some, ascii_ieq(meth, "HEAD"),
             [&](const H1Head& h) {
-                note_step(&FetchSteps::response_start);
-                if (h.length <= 0) return true;
+                if (!take_head(h.status, h.fields)) return false;
+                if (h.length <= 0 || head->streamed) return true;
                 too_large = static_cast<uint64_t>(h.length) > body_budget;
                 if (!too_large) body.reserve(static_cast<size_t>(std::min<int64_t>(h.length, 64 << 20)));
                 return !too_large;
-            },
-            [&](const uint8_t* p, size_t n) {
-                too_large = n > body_budget - body.size();
-                if (!too_large) body.insert(body.end(), p, p + n);
-                return !too_large;
-            });
+            }, take_data);
         if (!x.got_data && !x.cancelled && attempt == 0 && may_repeat(false) && open_fresh(false)) continue;
         break;
     }
@@ -6051,16 +5776,12 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     } else {
         close_conn();
     }
-    if (too_large) {
-        std::vector<uint8_t>().swap(body);
-        x.error = "HTTP response body too large";
-    }
-    if (x.head.status == 0 || x.cancelled) {
+    if (!head || (x.cancelled && !head->streamed)) {
         r.error = std::move(x.error);
         if (!x.cancelled && reused_conn) r.error += kOnUsedConnection;
         return r;
     }
-    return finish_response(hop, x.head.status, x.head.fields, std::move(body), std::move(x.error));
+    return finish(std::move(x.error));
 }
 
 // ---------------------------------------------------------------------------
