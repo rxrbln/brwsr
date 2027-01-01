@@ -73,6 +73,8 @@ bool box_clip_rect(const LayoutBox& box, Rect& out_pb, CornerRadii& out_radii) {
     // clipping document content in document space (e.g. `html { height: 100%; overflow-x: hidden }`).
     const bool clip_y = !is_root_or_body && (is_form_clip || fallback_both || (st.overflow_y != Overflow::Visible));
     if (!clip_x && !clip_y) return false;
+    // A picture has nothing to clip, it is drawn in its box
+    if (st.overflow_x == Overflow::Clip && box.children.empty() && box.inline_runs.empty() && !is_form_clip) return false;
 
     const Rect bb = box.border_box;
     constexpr float kUnclippedMin = -1e6f;

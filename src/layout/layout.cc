@@ -3209,8 +3209,7 @@ struct LayoutCtx {
             if (n->tag == "br") { flush_word(); indent = 0.0f; return; }
             if (n != node && (is_block_level(nst.display) || nst.float_mode != FloatMode::None || nst.display == Display::InlineBlock || nst.display == Display::TableCell ||
                               nst.display == Display::InlineFlex || nst.display == Display::InlineGrid ||
-                              is_img(n) || n->tag == "svg" || n->tag == "video" || n->tag == "input" ||
-                              n->tag == "select" || n->tag == "button")) {
+                              is_atomic_inline(n))) {
                 return add_box(n, d);
             }
             std::vector<const Node*> chs;

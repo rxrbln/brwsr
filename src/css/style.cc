@@ -6889,7 +6889,9 @@ constexpr std::string_view kUaCss = R"CSS(
         hr { color: gray; border: 1px inset; margin: .5em auto; overflow: hidden; }
         fieldset { margin: 0 2px; border: 2px groove ThreeDFace; padding: .35em .75em .625em; }
         legend { padding: 0 2px; }
-        img, svg, video, canvas, iframe, progress, meter { display: inline-block; }
+        img, video, canvas, iframe, embed, input { overflow: clip; }
+        img, video, canvas, iframe, embed { overflow-clip-margin: content-box; }
+        progress, meter { display: inline-block; }
         img[src]:-brwsr-no-picture:not([alt=""]), img[alt]:-brwsr-no-picture:not([alt=""]) { display: inline; }
         img[alt]:-brwsr-no-picture:not([alt=""])::before { content: url("-brwsr-no-picture") attr(alt); }
         img[src]:-brwsr-no-picture:not([alt], [src=""])::before { content: url("-brwsr-no-picture"); display: block; line-height: 0; }

@@ -8216,6 +8216,29 @@ run(T,0);run(U,3);return bad.join('\n')})())_", &got, &e);
     if (!got.empty() || !e.empty()) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// The values that scripts see of pictures, of boxes that became blocks, and of overflow; those of Chromium
+void test_computed_boxes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.p *{width:30px;height:20px}.c{width:50px;height:20px}</style>
+<div class=p><img src="data:,x"><video></video><canvas></canvas><iframe></iframe><svg></svg></div><progress></progress>
+<div style="display:flex"><span style="width:40px">a</span><b><i>in</i></b><canvas width=9 height=8></canvas></div><div style="display:grid;width:300px"><span>a</span></div>
+<span style="float:left;padding:2px"><u style="display:inline-block;width:9px;height:7px"></u></span><span style="position:absolute;left:0;right:0;height:5px"></span><p><span>plain</span><span style="position:relative">rel</span></p>
+<div class=c style="overflow:clip"></div><div class=c style="overflow:clip visible"></div><div class=c style="overflow:visible clip"></div><div class=c style="overflow:clip auto"></div><div class=c style="overflow:hidden clip"></div><embed><input style="width:50px">)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const all=q=>[...document.querySelectorAll(q)].map(e=>{const s=getComputedStyle(e);return e.localName+' '+[s.display,s.width,s.height,s.overflow,s.overflowX,s.overflowY].join()});
+const want={'.p *':['img inline,30px,20px,clip,clip,clip','video inline,30px,20px,clip,clip,clip','canvas inline,30px,20px,clip,clip,clip','iframe inline,30px,20px,clip,clip,clip','svg inline,30px,20px,hidden,hidden,hidden'],
+'progress':['progress inline-block,160px,16px,visible,visible,visible'],
+'div>span:first-child,canvas[width]':['span block,40px,20px,visible,visible,visible','canvas block,9px,20px,clip,clip,clip','span block,300px,20px,visible,visible,visible'],
+'i,p *':['i inline,auto,auto,visible,visible,visible','span inline,auto,auto,visible,visible,visible','span inline,auto,auto,visible,visible,visible'],
+'body>span':['span block,9px,20px,visible,visible,visible','span block,1280px,5px,visible,visible,visible'],
+'.c':['clip,clip,clip','clip visible,clip,visible','visible clip,visible,clip','hidden auto,hidden,auto','hidden,hidden,hidden'].map(v=>'div block,50px,20px,'+v),
+'body>input':['input inline-block,50px,15px,clip,clip,clip'],'embed':['embed inline,auto,auto,clip,clip,clip']};
+return Object.entries(want).map(([q,w])=>[all(q).join('\n'),w.join('\n')]).filter(([a,b])=>a!==b).map(p=>p.join('\nnot\n')).join('\n')})())_", &got, &e);
+    CHECK(got.empty() && e.empty());
+    if (!got.empty() || !e.empty()) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // getComputedStyle() has the properties of border images
 void test_border_image_names() {
     Browser b(1280, 744, true);
@@ -8574,6 +8597,7 @@ void run_css_tests() {
     test_border_image_names();
     test_missing_pictures();
     test_flex_rows_by_content();
+    test_computed_boxes();
     test_sizes_of_missing_pictures();
     test_pictures_of_new_styles();
     test_lines_in_columns();

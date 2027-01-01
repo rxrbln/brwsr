@@ -2010,6 +2010,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case Overflow::Hidden: return "hidden";
             case Overflow::Scroll: return "scroll";
             case Overflow::Auto:   return "auto";
+            case Overflow::Clip:   return "clip";
             case Overflow::Visible:
             default:               return "visible";
             }
@@ -2255,7 +2256,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         // CSSOM 9: the used size of a box, and the computed one without a box or in lines
         if (prop == "width" || prop == "height") {
             const Length& l = prop == "width" ? st.width : st.height;
-            if (st.display == Display::Inline || st.display == Display::Contents) box = nullptr;
+            if ((st.display == Display::Inline && box && box->inline_fragment) || st.display == Display::Contents) box = nullptr;
             if (!box) {
                 out = fmt_len(l);
                 return true;
