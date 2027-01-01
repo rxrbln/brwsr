@@ -79,6 +79,12 @@ public:
         return "http://" + std::string(host) + ":" + std::to_string(_port) + path;
     }
     int connections() const { return _accepted; }
+    // Closes the connections that wait for another request
+    void close_idle() {
+        _close_idle = true;
+        while (_open > 0) ::usleep(1000);
+        _close_idle = false;
+    }
     std::string last(const std::string& prefix = {}) {
         const auto all = requests(prefix);
         return all.empty() ? std::string() : all.back();
@@ -100,9 +106,11 @@ private:
             const int c = sockets::accept(_fd);
             if (c < 0) continue;
             ++_accepted;
+            ++_open;
             _conns.emplace_back([this, c]() {
                 while (serve(c)) {}
                 sockets::close(c);
+                --_open;
             });
         }
     }
@@ -112,7 +120,7 @@ private:
         std::string req;
         char buf[16384];
         size_t want = std::string::npos;
-        while (!_stop && req.size() < want) {
+        while (!_stop && !(_close_idle && req.empty()) && req.size() < want) {
             auto p = sockets::poll_fd(c, POLLIN);
             if (sockets::poll(&p, 1, 20) <= 0) continue;
             const ssize_t n = sockets::recv(c, buf, sizeof(buf), 0);
@@ -146,6 +154,10 @@ private:
 #endif
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
+        if (req.compare(0, 11, "POST /reset") == 0) { // the end of the connection without FIN
+            const linger now{1, 0};
+            ::setsockopt(c, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&now), sizeof(now));
+        }
         return keep;
     }
 
@@ -153,7 +165,8 @@ private:
     int _fd = -1;
     uint16_t _port = 0;
     std::atomic<bool> _stop{false};
-    std::atomic<int> _accepted{0};
+    std::atomic<bool> _close_idle{false};
+    std::atomic<int> _accepted{0}, _open{0};
     std::thread _thread;
     std::vector<std::thread> _conns;
     std::mutex _mu;
@@ -1004,6 +1017,46 @@ void test_cors_and_cache() {
     CHECK(!c.fetch_stream(st, {}, sink).ok() && body.empty());
     st.url = Url::parse(a.url("/to?n=") + b.url("/open"));
     CHECK(c.fetch_stream(st, {}, sink).ok() && body == "open");
+}
+
+// RFC 9110 9.2.2: a POST goes out again if the server had closed the connection before it arrived, and only then
+void test_post_on_used_connection() {
+    TestServer srv([](const std::string& req) -> std::string {
+        if (has(req, " /drop") || has(req, " /reset")) return "";
+        return "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nX-Keep: 1\r\nContent-Length: 4\r\n\r\ntext";
+    });
+    bool close = false;
+    int reused = 0;
+    HttpClient c;
+    c.set_reuse_hook([&] {
+        ++reused;
+        if (close) srv.close_idle();
+    });
+    const auto ask = [&](const char* method, const std::string& path, bool closes) {
+        CHECK(c.fetch(srv.url("/first")).ok());
+        close = closes;
+        HttpRequest r;
+        r.url = Url::parse(srv.url(path));
+        r.method = method;
+        if (r.method == "POST") r.body = "body";
+        const HttpResponse got = c.send(r);
+        close = false;
+        return got.ok() ? "ok" : got.error;
+    };
+    CHECK(ask("POST", "/kept", false) == "ok" && srv.connections() == 1);
+    CHECK(ask("GET", "/closed", true) == "ok" && srv.requests("GET /closed").size() == 1);
+    const std::string posted = ask("POST", "/closed", true);
+#ifdef __linux__ // the other systems do not tell what the server has confirmed
+    CHECK(posted == "ok" && srv.requests("POST /closed").size() == 1);
+#else
+    CHECK(srv.requests("POST /closed").size() == (posted == "ok" ? 1u : 0u));
+#endif
+    // The server has read these, whether it confirmed that or not
+    CHECK(ask("POST", "/drop", false) == "Connection closed without an answer on a connection that was used before");
+    CHECK(ask("POST", "/reset", false) == "Connection lost without an answer on a connection that was used before");
+    CHECK(srv.requests("POST /drop").size() == 1 && srv.requests("POST /reset").size() == 1);
+    CHECK(ask("GET", "/drop", false) == "Connection closed without an answer" && srv.requests("GET /drop").size() == 2);
+    CHECK(reused >= 6);
 }
 
 // 16 workers share one client: every request gets its own answer and its own policy
@@ -2451,8 +2504,8 @@ void test_worker_requests() {
         const auto is = [&](const char* path) { return req.compare(req.find(' ') + 1, std::strlen(path), path) == 0; };
         if (is("/open")) return http_ok("open", "Content-Type: text/plain\r\n" + open);
         if (is("/closed") || is("/dir/data")) return http_ok("text", "Content-Type: text/plain\r\nX-Secret: s\r\n");
-        if (is("/away ")) return std::string("HTTP/1.1 302 Found\r\nLocation: ") + other + "/closed/away\r\nContent-Length: 0\r\n\r\n";
-        if (is("/go ")) return std::string("HTTP/1.1 302 Found\r\nLocation: ") + other + "/open/go\r\nContent-Length: 0\r\n\r\n";
+        if (is("/away ")) return std::string("HTTP/1.1 302 Found\r\nLocation: ") + other + "/closed/away\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        if (is("/go ")) return std::string("HTTP/1.1 302 Found\r\nLocation: ") + other + "/open/go\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         if (is("/mine")) return http_ok("mine", "Content-Type: text/plain\r\nAccess-Control-Allow-Origin: " + header_of(req, "Origin") + "\r\nAccess-Control-Allow-Credentials: true\r\n");
         if (is("/lib.js")) return http_ok("const shared = 'const'; class Lib {}; var count = (self.count || 0) + 1;", js);
         if (is("/throws.js")) return http_ok("var before = 1; null.x;", js);
@@ -2479,7 +2532,7 @@ void test_worker_requests() {
         if (is("/frame.js")) return http_ok(say + "ended([say('own', fetch('/closed/frame').then(r => r.type)), say('page', fetch('" + own + "/closed/page', { credentials: 'include' }).then(r => r.type)), say('mine', fetch('" + own + "/mine/page', { credentials: 'include' }).then(r => r.type))]);", js);
         if (is("/box ")) return html("<script>const log = (n, u) => { const w = new Worker(u); w.onmessage = e => console.log(n + ' ' + e.data); w.onerror = () => console.log(n + ' refused'); }; log('box net', '/frame.js');"
                                      "log('box', URL.createObjectURL(new Blob([\"" + say + "ended([say('own', fetch('" + own + "/closed/box', { credentials: 'include' }).then(r => r.type)), say('open', fetch('" + own + "/open/box').then(r => r.type))]);\"])));</script>");
-        if (!is("/page ")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        if (!is("/page ")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return html("<iframe sandbox='allow-scripts' src='/box'></iframe><script>const log = (n, u) => new Promise(r => { const w = new Worker(u); w.onmessage = e => e.data === 'ended' ? r() : console.log(n + ' ' + e.data); w.onerror = () => { console.log(n + ' refused'); r(); }; });"
                     "const text = c => URL.createObjectURL(new Blob([\"" + say + "\" + c]));"
                     "(async () => { await log('net', '/dir/w.js'); await log('net', '/import.js'); await log('text', '/text.js'); await log('foreign', '" + other + "/import.js');"
@@ -3727,6 +3780,7 @@ void run_net_tests() {
     test_cors();
     test_cors_redirects();
     test_cors_and_cache();
+    test_post_on_used_connection();
     test_parallel_requests();
     test_shared_in_flight();
     test_same_site();

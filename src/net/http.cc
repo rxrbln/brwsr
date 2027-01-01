@@ -24,12 +24,14 @@
 #endif
 #include <cerrno>
 #include <climits>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <optional>
 #include <tuple>
 #include <unordered_set>
 
@@ -2216,6 +2218,23 @@ ssize_t sock_read_cancelable(int fd, TlsStream* tls, uint8_t* buf, size_t len,
         }
         if (pr < 0 && errno != EINTR) return -1;
     }
+#endif
+}
+
+// How many bytes the peer has confirmed, nothing where the system does not tell
+std::optional<uint64_t> confirmed_bytes(int fd) {
+#if defined(__linux__) && defined(TCP_INFO) && !defined(BRWSR_KRNL)
+    return [fd](auto info) -> std::optional<uint64_t> {
+        if constexpr (requires { info.tcpi_bytes_acked; }) {
+            socklen_t len = sizeof(info);
+            if (::getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len) == 0 && len >= offsetof(decltype(info), tcpi_bytes_acked) + sizeof(info.tcpi_bytes_acked))
+                return info.tcpi_bytes_acked;
+        }
+        return std::nullopt;
+    }(tcp_info{});
+#else
+    (void)fd;
+    return std::nullopt;
 #endif
 }
 
@@ -5749,6 +5768,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
 
     if (_pool && _pool->acquire(origin_key, fd, tls, h2)) {
         reused_conn = true;
+        if (_on_reuse) _on_reuse();
         if (effective_timeout_ms(5000) <= 0) {
             close_conn();
             r.error = "HTTP request timed out";
@@ -5811,12 +5831,20 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     std::vector<uint8_t> body;
     bool cancelled = false, timed_out = false, too_large = false;
     H1Exchange x;
+    bool unclear = false; // no regular end of the connection, which confirms what had arrived before
+    const auto confirmed = reused_conn && !idempotent ? confirmed_bytes(fd) : std::nullopt;
+    // RFC 9110 9.2.2: other requests than GET go out again only if the server had closed before they arrived
+    auto may_repeat = [&](bool nothing_sent) {
+        return reused_conn && (idempotent || nothing_sent || (confirmed && !unclear && confirmed_bytes(fd) == confirmed));
+    };
 
     auto read_some = [&](uint8_t* buf, size_t len, bool* out_cancelled, bool* out_timed_out) -> ssize_t {
         const int to_ms = effective_timeout_ms(kIdleStallMs);
         if (to_ms <= 0) { *out_timed_out = true; return -1; }
+        errno = 0;
         const ssize_t n = sock_read_cancelable(fd, use_tls ? tls.get() : nullptr, buf, len, cancel, to_ms,
                                                out_cancelled, out_timed_out);
+        unclear = n < 0 && (errno == ECONNRESET || *out_timed_out);
         // Many TLS servers close without close_notify; framing decides whether the response was complete
         return (n < 0 && use_tls && !*out_cancelled && !*out_timed_out) ? 0 : n;
     };
@@ -5829,18 +5857,20 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
         while (sent < req.size()) {
             const int to_ms = effective_timeout_ms(kIdleStallMs);
             if (to_ms <= 0) { timed_out = true; send_ok = false; break; }
+            errno = 0;
             ssize_t w = sock_write_cancelable(
                 fd, use_tls ? tls.get() : nullptr,
                 reinterpret_cast<const uint8_t*>(req.data() + sent), req.size() - sent,
                 cancel, to_ms, &cancelled, &timed_out);
             if (w <= 0) {
                 send_ok = false;
+                unclear = errno == ECONNRESET || timed_out;
                 break;
             }
             sent += static_cast<size_t>(w);
         }
         if (!send_ok) {
-            if (!cancelled && reused_conn && idempotent && attempt == 0 && open_fresh(false)) continue;
+            if (!cancelled && attempt == 0 && may_repeat(sent == 0 && !use_tls) && open_fresh(false)) continue;
             r.error = cancelled ? "HTTP request cancelled"
                                 : (timed_out ? "HTTP request timed out" : "HTTP send failed");
             if (!cancelled && reused_conn) r.error += kOnUsedConnection;
@@ -5862,7 +5892,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
                 if (!too_large) body.insert(body.end(), p, p + n);
                 return !too_large;
             });
-        if (!x.got_data && !x.cancelled && reused_conn && idempotent && attempt == 0 && open_fresh(false)) continue;
+        if (!x.got_data && !x.cancelled && attempt == 0 && may_repeat(false) && open_fresh(false)) continue;
         break;
     }
 

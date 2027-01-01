@@ -245,6 +245,9 @@ public:
     void prefetch(HttpRequest req);
     void set_async_complete_callback(std::function<void()> cb);
 
+    // For tests: called between the look at an idle HTTP/1 connection and its use; set before the first request
+    void set_reuse_hook(std::function<void()> hook) { _on_reuse = std::move(hook); }
+
     // Persistent disk HTTP cache configuration (SHA-256 hashed filenames, conditional revalidation).
     static std::string default_cache_dir();
     void set_cache_dir(std::string dir);
@@ -434,6 +437,7 @@ private:
     HstsStore _hsts;
     CancelToken _client_cancel;
     std::unique_ptr<ConnPool> _pool;
+    std::function<void()> _on_reuse;
 
     std::deque<PendingAsync> _async_queue;
     std::vector<CompletedFetch> _async_done;
