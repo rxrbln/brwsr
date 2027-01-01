@@ -11477,6 +11477,16 @@ R"JS(
     get lastModifiedDate() { return new Date(this._lastModified); }
   }
   _members(File, 'name lastModified webkitRelativePath');
+  // File API 6.3: package data
+  function _packBlob(blob, mode, encoding) {
+    const u8 = blob._u8 || _utf8ToBytes(blob._text || '');
+    if (mode === 'text') return _H.__brwsr_decode_text(u8, '', encoding === undefined ? '' : String(encoding), blob.type);
+    if (mode === 'dataURL') return 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + _u8ToBase64(u8);
+    if (mode === 'arrayBuffer') return _H.__brwsr_crypto_copy_ab(u8);
+    let s = '';
+    for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    return s;
+  }
   class FileReader extends G.EventTarget {
     constructor() {
       super();
@@ -11509,21 +11519,7 @@ R"JS(
         this._fire('loadstart', 0, total);
         if (this._aborted) return;
         try {
-          let res;
-          if (mode === 'text') {
-            res = _H.__brwsr_decode_text(u8, '', encoding === undefined ? '' : String(encoding), blob.type);
-          } else if (mode === 'dataURL') {
-            const mime = blob.type || 'application/octet-stream';
-            res = 'data:' + mime + ';base64,' + _u8ToBase64(u8);
-          } else if (mode === 'arrayBuffer') {
-            res = (typeof _H.__brwsr_crypto_copy_ab === 'function')
-              ? _H.__brwsr_crypto_copy_ab(u8)
-              : u8.slice().buffer;
-          } else {
-            let s = '';
-            for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
-            res = s;
-          }
+          const res = _packBlob(blob, mode, encoding);
           if (this._aborted) return;
           this._result = res;
           this._readyState = 2;
@@ -11556,6 +11552,18 @@ R"JS(
   FileReader.EMPTY = FileReader.prototype.EMPTY = 0;
   FileReader.LOADING = FileReader.prototype.LOADING = 1;
   FileReader.DONE = FileReader.prototype.DONE = 2;
+  if (_H.__brwsr_worker_port) { // only Workers may wait
+    const read = (name, blob, mode, encoding) => {
+      if (blob instanceof Blob) return _packBlob(blob, mode, encoding);
+      throw new TypeError("Failed to execute '" + name + "' on 'FileReaderSync': parameter 1 is not of type 'Blob'.");
+    };
+    G.FileReaderSync = class FileReaderSync {
+      readAsArrayBuffer(blob) { return read('readAsArrayBuffer', blob, 'arrayBuffer'); }
+      readAsBinaryString(blob) { return read('readAsBinaryString', blob, 'binaryString'); }
+      readAsText(blob, encoding = undefined) { return read('readAsText', blob, 'text', encoding); }
+      readAsDataURL(blob) { return read('readAsDataURL', blob, 'dataURL'); }
+    };
+  }
   class FileList {
     constructor(items) {
       let n = 0;

@@ -1013,6 +1013,24 @@ void test_worker_scope() {
     CHECK(result("run('fetch(\"' + blob('text') + '\").then((r) => r.text()).then((t) => { postMessage(t); const x = new XMLHttpRequest(); x.open(\"GET\", \"data:,xhr\"); x.onload = () => postMessage(x.responseText); x.send(); })')", "text|xhr"));
 }
 
+// The values are those of Chromium, except for the charset of the type, which the File API asks for
+void test_file_reader_sync() {
+    Page p("<html><body></body></html>");
+    p.eval(R"JS(var got = null; const w = new Worker(URL.createObjectURL(new Blob([`
+        const r = new FileReaderSync(), out = [], b = new Blob(['a\u00e4\u20ac'], { type: 'text/x' });
+        const say = (f) => { try { const v = f(); out.push(v instanceof ArrayBuffer ? 'buffer ' + new Uint8Array(v).join() : v); } catch (e) { out.push(e.name); } };
+        say(() => r.readAsText(b)); say(() => r.readAsText(b, 'iso-8859-1')); say(() => r.readAsText(b, 'nonsense')); say(() => r.readAsArrayBuffer(b)); say(() => r.readAsBinaryString(b)); say(() => r.readAsDataURL(b));
+        say(() => r.readAsDataURL(new Blob(['x']))); say(() => r.readAsDataURL(new Blob([], { type: 'a/b' }))); say(() => r.readAsText(new File(['f'], 'n'))); say(() => r.readAsText(b.slice(0, 1)));
+        say(() => r.readAsText(new Blob([new Uint8Array([0xff, 0xfe, 0x41, 0])]))); say(() => r.readAsText(new Blob([new Uint8Array([0xe4])], { type: 'text/plain;charset=latin1' })));
+        say(() => r.readAsText('x')); say(() => r.readAsText()); say(() => FileReaderSync()); say(() => String(r) + FileReaderSync.length + r.readAsText.length + Object.getOwnPropertyNames(FileReaderSync.prototype).sort());
+        postMessage(out);`]))); w.onmessage = (e) => { got = e.data; }; 0)JS");
+    for (int i = 0; i < 12; ++i) p.js.tick_timers(20.0);
+    CHECK(p.expect("typeof FileReaderSync + (got && got.length)", "undefined16"));
+    const char* want[] = {"aä€", "aÃ¤â‚¬", "aä€", "buffer 97,195,164,226,130,172", "a\u00c3\u00a4\u00e2\u0082\u00ac", "data:text/x;base64,YcOk4oKs", "data:application/octet-stream;base64,eA==", "data:a/b;base64,", "f", "a",
+                          "A", "ä", "TypeError", "TypeError", "TypeError", "[object FileReaderSync]01constructor,readAsArrayBuffer,readAsBinaryString,readAsDataURL,readAsText"};
+    for (size_t i = 0; i < std::size(want); ++i) CHECK(p.expect(("got[" + std::to_string(i) + "]").c_str(), want[i]));
+}
+
 void test_canvas_to_blob() {
     Page p("<html><body><canvas id=c width=3 height=2></canvas></body></html>");
     p.eval("var o = []; c.toBlob((b) => o.push(b.type, b.size > 50)); document.createElement('canvas').toBlob((b) => o.push(b && b.type)); const z = document.createElement('canvas'); z.width = 0; z.toBlob((b) => o.push(b));");
@@ -1410,6 +1428,7 @@ void run_web_api_tests() {
     test_import_rule_text();
     test_worker_options();
     test_worker_scope();
+    test_file_reader_sync();
     test_canvas_to_blob();
     test_event_fields();
     test_module_code();
