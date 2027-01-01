@@ -70,7 +70,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, CookieStore, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Scheduler, URLPattern, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU, Trusted Types, StorageManager.
 
 ### CSS and layout
-- [ ] **Text from right to left** (Arabic, Hebrew): joined letters, marks, caret and selection are [fix written]; the order of the runs in a line and `unicode-bidi` are in work. Afterwards: Left and Right keys go by the order of the text, canvas has no `direction`, no reordering for Indic scripts, no special final forms for Syriac.
+- [ ] Text from right to left: Left and Right keys go by the order of the text, canvas has no `direction`, no reordering for Indic scripts, no special final forms for Syriac. Tabs in lines of both directions are placed approximately, and the rectangles of a text that `text-overflow: ellipsis` cuts differ from Chromium.
+- [ ] `getClientRects()` of an inline element gives one rectangle for each line as long as its parts touch, Chromium one for each run of text, also for plain text from left to right.
 - [ ] `background-attachment: fixed` is painted like `scroll`.
 - [ ] Scroll bars take no width, so `scrollbar-gutter` has no effect. Frames do not scroll sideways.
 - [ ] Anchor positioning: no `@position-try`, no `position-visibility`, no implicit anchor of popovers, no `anchor-size()` in minimum and maximum sizes.
