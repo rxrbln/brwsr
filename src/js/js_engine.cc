@@ -3964,6 +3964,38 @@ JSVal call_onerror(JSRuntime& rt, JSVal fn, JSVal window, JSObject* ev) {
     return ret;
 }
 
+// The console line of an error that nobody took; err is rooted by the caller
+void print_uncaught(JSRuntime& rt, const std::string& message, JSVal err) {
+    std::string stack_str;
+    if (isTag(err, TAG_OBJ)) {
+        ErrFrame ef;
+        rt.pushErrFrame(ef);
+        if (setjmp(ef.env) == 0) {
+            JSVal sv = rt.getObjProp(asPtr<JSObject>(err), rt.internProp("stack"));
+            if (sv != JS_UNDEF && sv != JS_NULL) stack_str = rt.toString(sv);
+            rt.errTop = ef.prev;
+        } else {
+            rt.errTop = ef.prev;
+        }
+    }
+#ifdef _WIN32
+    report_windows_js_error(message.c_str(), stack_str.c_str(), false);
+#endif
+    if (!stack_str.empty())
+        std::fprintf(stderr, "[js-uncaught] %s | %s\n", message.c_str(), stack_str.c_str());
+    else
+        std::fprintf(stderr, "[js-uncaught] %s\n", message.c_str());
+}
+
+std::string uncaught_message(JSRuntime& rt, const char* prefix, JSVal err) {
+    std::string text = "error"; // of one whose toString() throws
+    ErrFrame ef;
+    rt.pushErrFrame(ef);
+    if (setjmp(ef.env) == 0) text = rt.toString(err);
+    rt.errTop = ef.prev;
+    return prefix + text;
+}
+
 // script_message: of a <script> whose error the page may not read; empty if it may, the console has it already
 void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message) {
     const bool muted = script_message && *script_message;
@@ -3976,18 +4008,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     GcFrame gf{rt.gcTop, roots, 5};
     rt.gcTop = &gf;
 
-    std::string msg_str = "Uncaught error";
-    {
-        ErrFrame ef;
-        rt.pushErrFrame(ef);
-        if (setjmp(ef.env) == 0) {
-            msg_str = "Uncaught " + rt.toString(roots[0]);
-            rt.errTop = ef.prev;
-        } else {
-            rt.errTop = ef.prev;
-        }
-    }
-    if (muted) msg_str = script_message;
+    const std::string msg_str = muted ? std::string(script_message) : uncaught_message(rt, "Uncaught ", roots[0]);
     const uint32_t document = br->worker ? 0 : running_document_id(&rt, br);
     const auto frame = br->iframe_root_to_el.find(document);
     const bool in_frame = document && document != br->root_document && frame != br->iframe_root_to_el.end() && frame->second;
@@ -4028,25 +4049,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
 
     // Record uncaught async/timer errors and report to stderr if not canceled by error listeners
     if (!br->worker && !script_message && !br->detached && !isTruthy(rt.getObjProp(ev, br->pid_ev_defaultPrevented))) {
-        std::string stack_str;
-        if (isTag(roots[0], TAG_OBJ)) {
-            ErrFrame ef;
-            rt.pushErrFrame(ef);
-            if (setjmp(ef.env) == 0) {
-                JSVal sv = rt.getObjProp(asPtr<JSObject>(roots[0]), rt.internProp("stack"));
-                if (sv != JS_UNDEF && sv != JS_NULL) stack_str = rt.toString(sv);
-                rt.errTop = ef.prev;
-            } else {
-                rt.errTop = ef.prev;
-            }
-        }
-#ifdef _WIN32
-        report_windows_js_error(msg_str.c_str(), stack_str.c_str(), false);
-#endif
-        if (!stack_str.empty())
-            std::fprintf(stderr, "[js-uncaught] %s | %s\n", msg_str.c_str(), stack_str.c_str());
-        else
-            std::fprintf(stderr, "[js-uncaught] %s\n", msg_str.c_str());
+        print_uncaught(rt, msg_str, roots[0]);
     }
 
     rt.gcTop = gf.prev;
@@ -4072,6 +4075,8 @@ void publish_unhandled_rejection(JSRuntime* rt, DomBridge* br, JSObject* pObj, J
     rt->setObjProp(ev, event_key(br, "reason"), roots[1]);
 
     dispatch_event_internal(br, kWinNodeId, roots[2], false);
+    if (!br->detached && !isTruthy(rt->getObjProp(ev, br->pid_ev_defaultPrevented)))
+        print_uncaught(*rt, uncaught_message(*rt, "Uncaught (in promise) ", roots[1]), roots[1]);
     rt->gcTop = gf.prev;
 }
 

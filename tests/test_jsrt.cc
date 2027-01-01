@@ -1421,9 +1421,42 @@ void test_script_time() {
     p.js.set_cancel_check(nullptr);
 }
 
+// What a piece of a test writes to the console
+template <typename F>
+std::string console_of(const F& run) {
+    std::fflush(stderr);
+    std::FILE* const file = std::tmpfile();
+    const int old = ::dup(2);
+    if (!file || old < 0) return "no file";
+    ::dup2(::fileno(file), 2);
+    run();
+    std::fflush(stderr);
+    ::dup2(old, 2);
+    ::close(old);
+    std::string text(static_cast<size_t>(std::ftell(file)), '\0');
+    std::rewind(file);
+    text.resize(std::fread(text.data(), 1, text.size(), file));
+    std::fclose(file);
+    return text;
+}
+
+void test_unhandled_rejections() {
+    Page p("<body></body>");
+    const std::string text = console_of([&] {
+        p.eval("addEventListener('unhandledrejection', e => { if (e.reason === 'quiet') e.preventDefault(); });"
+               "Promise.reject(new TypeError('from a promise')); Promise.reject('quiet'); Promise.reject('plain');"
+               "Promise.reject('taken').catch(() => {}); Promise.reject({ toString() { throw 1; } }); 0");
+        p.js.tick_timers(10.0);
+    });
+    for (const char* line : {"Uncaught (in promise) TypeError: from a promise", "Uncaught (in promise) plain", "Uncaught (in promise) error"})
+        CHECK(text.find(line) != std::string::npos);
+    CHECK(text.find("quiet") == std::string::npos && text.find("taken") == std::string::npos);
+}
+
 void run_jsrt_tests() {
     test_listener_time();
     test_script_time();
+    test_unhandled_rejections();
     test_script_errors();
     test_form_into_new_frame();
     test_random_differs_between_starts();
