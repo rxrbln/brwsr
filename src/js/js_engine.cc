@@ -264,6 +264,7 @@ struct DomBridge {
     std::unordered_map<std::string, FetchFailState> fetch_failures;
     JSRuntime*  rt = nullptr;
     JSObject*   elem_proto = nullptr;
+    JSObject*   plain_elem_proto = nullptr; // Element itself, for namespaces that are not ours
     JSObject*   text_proto = nullptr;
     JSObject*   comment_proto = nullptr;
     JSObject*   doctype_proto = nullptr;
@@ -3540,12 +3541,13 @@ JSObject* interface_of(const DomBridge* b, const Node* n) {
         const auto it = b->tag_protos.find(key);
         return it == b->tag_protos.end() ? nullptr : it->second;
     };
+    if (ns == Node::Ns::Other) return b->plain_elem_proto;
     JSObject* proto = nullptr;
     if (ns == Node::Ns::Svg) {
         proto = find("svg " + n->tag);
         if (!proto) proto = find(n->tag);
         if (!proto) proto = b->svg_elem_proto;
-    } else if (ns != Node::Ns::Other) { // that is a plain Element
+    } else {
         proto = find(ns == Node::Ns::MathMl ? "math" : n->tag);
     }
     return proto ? proto : b->elem_proto;
@@ -18209,13 +18211,6 @@ bool resolve_esm_specifier(DomBridge* b, std::string_view spec, std::string_view
     return !out_url.empty();
 }
 
-Url document_base_url(const DomBridge& b) {
-    Url base = Url::parse(b.url);
-    const Node* el = b.doc && b.doc->root ? b.doc->base_element() : nullptr;
-    const Url own = el && !el->attr("href").empty() ? Url::resolve(base, el->attr("href")) : Url{};
-    return own.valid ? own : base;
-}
-
 JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
     JSObject* meta = rt->newObject(0, rt->objProto);
     JSVal meta_v = fromPtr(TAG_OBJ, meta);
@@ -18289,7 +18284,7 @@ void report_when_rejected(JSRuntime* rt, JSVal evaluation) {
     rt->gcTop = gf.prev;
 }
 
-// fn(...args) with args[0] as this, once the promise is fulfilled; gives the promise of its result
+// fn(...args) once the promise is fulfilled; gives the promise of its result
 JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* args, u32 argc) {
     JSVal roots[2] = {fromPtr(TAG_ARR, rt->newArray(0)), JS_UNDEF};
     GcFrame gf{rt->gcTop, roots, 2};
@@ -18300,7 +18295,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
         JSArray* kept = asPtr<JSArray>(r->curNativeCl->upvals[0]->val);
         std::vector<JSVal> list(kept->len);
         for (u32 i = 0; i < kept->len; ++i) list[i] = r->arrGetAt(kept, i);
-        return r->call(list[0], list[1], list.data() + 1, static_cast<u32>(list.size()) - 1);
+        return r->call(list[0], JS_UNDEF, list.data() + 1, static_cast<u32>(list.size()) - 1);
     }, 1);
     roots[1] = fromPtr(TAG_FUNC, cl);
     cl->upvals[0] = rt->newUpval(roots[0]);
@@ -18316,7 +18311,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
     GcFrame gf{rt->gcTop, roots, 7};
     rt->gcTop = &gf;
     JSVal &deps = roots[6], &pending = roots[5]; // what it imports, in order, and what of that is not through yet
-    JSObject* exp_obj = rt->newObject(0, rt->objProto);
+    JSObject* exp_obj = rt->newObject(0, nullptr); // becomes the namespace object
     JSVal exp_v = fromPtr(TAG_OBJ, exp_obj);
     roots[0] = exp_v;
     JSObject* mod_obj = rt->newObject(0, rt->objProto);
@@ -18326,9 +18321,9 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
     rt->setObjProp(exp_obj, rt->propEsModule, JS_TRUE); // the mark of the engine is not an export
     rt->setObjSlowFlags(exp_obj, OBJ_HAS_META);
     rt->propMeta[exp_obj][rt->propEsModule] = PropMeta{true, false, true};
+    rt->setObjProp(exp_obj, rt->propSymToStringTag, fromPtr(TAG_STR, rt->newString("Module", true)));
+    rt->propMeta[exp_obj][rt->propSymToStringTag] = PropMeta{false, false, false};
     rt->setObjProp(mod_obj, rt->internProp("exports"), exp_v);
-    rt->setObjProp(mod_obj, rt->internProp("filename"), fromPtr(TAG_STR, rt->newString(resolved_url)));
-    rt->setObjProp(mod_obj, rt->internProp("id"), fromPtr(TAG_STR, rt->newString(resolved_url)));
     const bool in_iframe = (b->current_iframe_id != 0 && isTag(b->current_iframe_win, TAG_OBJ));
     std::string cache_key = in_iframe
         ? ("if:" + std::to_string(b->current_iframe_id) + "|" + resolved_url)
@@ -18363,9 +18358,9 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
         }
         // No names of CommonJS: libraries that find `module` or `exports` would export there and not here
         static constexpr std::string_view kWrapAsync =
-            "(async function(__rv_exports, __import_meta, __rv_esm_import) {'use strict';\n";
+            "(async function(__rv_exports, __import_meta, __rv_esm_import) {\"use strict\";\n";
         static constexpr std::string_view kWrapSync =
-            "(function(__rv_exports, __import_meta, __rv_esm_import) {'use strict';\n";
+            "(function(__rv_exports, __import_meta, __rv_esm_import) {\"use strict\";\n";
         static constexpr const char* kIframeModParamNames[] = {
             "window", "self", "globalThis", "document", "location", "parent", "top",
             "frameElement", "history", "performance", "requestAnimationFrame", "cancelAnimationFrame",
@@ -18386,7 +18381,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
                 iframe_prefix += ", ";
                 iframe_prefix += kIframeModParamNames[pi];
             }
-            iframe_prefix += ") {'use strict';\n";
+            iframe_prefix += ") {\"use strict\";\n";
         }
         const std::string_view prefix = in_iframe
             ? std::string_view(iframe_prefix)
@@ -18614,8 +18609,8 @@ JSVal wrap_module_namespace(JSRuntime* rt, JSVal m) {
 std::string running_base_url(JSRuntime* rt, DomBridge* b) {
     if (b->worker) return b->worker->url;
     const Node* root = find_node(b, running_document_id(rt, b));
-    if (root && root->owner_doc && root->owner_doc != b->doc) return reflected_url(b, root, "./");
-    return document_base_url(*b).str();
+    if (!root && b->doc) root = b->doc->root.get();
+    return root ? base_of_document(b, root).str() : b->url;
 }
 
 // EnsureCSPDoesNotBlockStringCompilation (CSP 3, 4.5)
@@ -25593,6 +25588,7 @@ void init_dom_bindings(DomBridge* b) {
                                        {"removeAttribute", "__brwsr_raw_remove_attribute"}, {"hasAttribute", "__brwsr_raw_has_attribute"}})
         set_hook(b, rt, hook, rt->getObjProp(el_proto, rt->internProp(method)));
     b->elem_proto = html_proto;
+    b->plain_elem_proto = el_proto;
     b->text_proto = get_ctor_proto("Text");
     b->comment_proto = get_ctor_proto("Comment");
     b->doctype_proto = get_ctor_proto("DocumentType");
@@ -25980,6 +25976,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     auto* b = static_cast<DomBridge*>(userdata);
     if (!b || !rt) return;
     if (b->elem_proto) rt->markObj(b->elem_proto);
+    if (b->plain_elem_proto) rt->markObj(b->plain_elem_proto);
     if (b->text_proto) rt->markObj(b->text_proto);
     if (b->comment_proto) rt->markObj(b->comment_proto);
     if (b->doctype_proto) rt->markObj(b->doctype_proto);

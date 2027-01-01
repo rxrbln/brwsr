@@ -762,6 +762,18 @@ var i = b1.i, fd = () => JSON.stringify([...new FormData(f)].map(([k, v]) => [k,
 }
 
 // HTML 8.1.6.5: import() in any script, also in functions that are compiled when they are called first
+// ECMAScript 16.2: module code is strict, has no `this` and sees nothing of a loader
+void test_module_code() {
+    brwsr::Browser b(200, 100, true);
+    b.load_html("<script type=module>const f = function () { return this; }; var got = [this, f(), typeof exports, typeof module, typeof require, typeof __filename].join(); try { undeclared = 1; } catch (e) { got += e.name; } window.got = got;</script>"
+                "<script>import(URL.createObjectURL(new Blob(['export const a = 1; export default 2;'], { type: 'text/javascript' }))).then(m => window.ns = [String(m), Object.getPrototypeOf(m), Object.keys(m).sort(), 'hasOwnProperty' in m].join());</script>",
+                brwsr::Url::parse("https://example.com/"));
+    const auto run = [&](const char* code) { std::string out; b.js_engine().eval(code, &out); return out; };
+    for (int i = 0; i < 20 && run("typeof ns") != "string"; ++i) b.js_engine().tick_timers(20.0);
+    CHECK(run("got") == ",,undefined,undefined,undefined,undefinedReferenceError");
+    CHECK(run("ns") == "[object Module],,a,default,false");
+}
+
 void test_dynamic_import() {
     Page p("<html><head><base href='/base/'></head><body><b id=b onclick=\"got('click', import('./click.js'))\"></b></body></html>");
     std::vector<std::string> urls;
@@ -1175,6 +1187,18 @@ void test_element_namespaces() {
     CHECK(p.expect("ns(g) + ns(g.firstChild)", "svgsvg"));
 }
 
+// HTML 8.1.8.1: a handler sees the members of its element, its form and its document before the globals
+void test_handler_scope() {
+    Page p("<!doctype html><html><head><title>t</title></head><body><script>var got = [], value = 'global', own = 5, set = '';</script>"
+           "<form id=f action=/to name=fo><input id=i name=in value=v title=mine onclick=\"got.push(value, title, action, in2.id, URL === document.URL, own, this === i, event.type); value = 'new'; set = 'global'\"><input id=in2></form>"
+           "<img id=m src=/p.png onerror=\"got.push(src, typeof action)\"><p id=p onclick=\"got.push(typeof value, typeof eval)\"></p></body></html>");
+    CHECK(p.expect("i.click(); [got.splice(0).join(), i.value, value, set, 'set' in i].join(' ')",
+                   "v,mine,https://example.com/to,in2,true,5,true,click new global global false"));
+    CHECK(p.expect("m.dispatchEvent(new Event('error')); p.click(); got.splice(0).join()", "https://example.com/p.png,undefined,string,function"));
+    // The same source in another element has other names
+    CHECK(p.expect("const q = document.createElement('p'); q.setAttribute('onclick', i.getAttribute('onclick')); document.body.append(q); let e1 = 0; window.onerror = (m) => { e1 = m; return true; }; window.action = 'w'; q.click(); got.splice(0).slice(0, 3).join() + ' ' + value", "global,,w new"));
+}
+
 void test_media_query_lists() {
     brwsr::Browser b(600, 400, true);
     b.load_html("<html><body><script>var got = [], m = matchMedia('(min-width: 700px)'), other = matchMedia('(min-width: 10px)'); m.onchange = (e) => got.push('on ' + e.matches);"
@@ -1184,7 +1208,9 @@ void test_media_query_lists() {
     CHECK(run("String(m.matches)") == "false");
     b.resize(800, 400);
     b.resize(900, 400);
-    CHECK(run("m.matches + ' ' + got.join()") == "true on true,(min-width: 700px),change,true,true");
+    const std::string got = run("m.matches + ' ' + got.join()");
+    if (got != "true on true,(min-width: 700px),change,true,true") std::fprintf(stderr, "  got:  %s\n", got.c_str());
+    CHECK(got == "true on true,(min-width: 700px),change,true,true");
 }
 
 void test_document_mode_and_pageshow() {
@@ -1240,6 +1266,7 @@ void run_web_api_tests() {
     test_worker_scope();
     test_canvas_to_blob();
     test_event_fields();
+    test_module_code();
     test_css_items();
     test_css_rules();
     test_css_rules_apply();
@@ -1252,6 +1279,7 @@ void run_web_api_tests() {
     test_dom_exceptions();
     test_geometry();
     test_element_namespaces();
+    test_handler_scope();
     test_media_query_lists();
     test_document_mode_and_pageshow();
 }
