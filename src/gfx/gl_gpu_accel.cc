@@ -2318,7 +2318,9 @@ bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
 bool GlGpuAccel::draw_backdrop(Rect r, const Rect& clip, const FilterList& filters, float scale, CornerRadii radii, float opacity) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     std::vector<gfx::Effect> chain;
-    if (!_impl->ready || r.empty() || opacity <= 0.0f || !filter_chain(filters, scale, true, chain) || chain.empty()) return false;
+    if (!_impl->ready || r.empty() || opacity <= 0.0f) return false;
+    filter_chain(filters, scale, true, chain);
+    if (chain.empty()) return false;
     Impl::AutoScope scope(_impl.get());
     _impl->flush_batch();
 
@@ -2420,7 +2422,8 @@ void GlGpuAccel::add_filter_time(double ms) {
 bool GlGpuAccel::filter_texture(uint32_t tex_id, int w, int h, const FilterList& filters, float scale, const gfx::Area& area, gfx::Image& out) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
     std::vector<gfx::Effect> chain;
-    if (!_impl->ready || !tex_id || !filter_chain(filters, scale, false, chain)) return false;
+    if (!_impl->ready || !tex_id) return false;
+    filter_chain(filters, scale, false, chain);
     if (chain.empty()) chain.push_back(gfx::Effect::of(gfx::Matrix{}));
     Impl::AutoScope scope(_impl.get());
     return _impl->run_effects(gfx::Surface::of_texture(tex_id, w, h, w, h), area, chain, out);

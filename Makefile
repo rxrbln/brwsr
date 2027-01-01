@@ -19,7 +19,7 @@ USE_OPENSSL  ?= 1
 USE_RIVR_JS  ?= 1
 
 CORE_SRC := \
-	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc krnl/lib/encoding/encoding.cc krnl/lib/gfx/blur.cc krnl/lib/gfx/pixel.cc krnl/lib/gfx/gl.cc \
+	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc krnl/lib/encoding/encoding.cc krnl/lib/gfx/blur.cc krnl/lib/gfx/pixel.cc krnl/lib/gfx/effect.cc krnl/lib/gfx/gl.cc \
 	src/core/url.cc \
 	src/net/tls.cc \
 	src/net/http2.cc \
@@ -143,8 +143,9 @@ $(BUILD)/host/krnl/lib/encoding/encoding.o: krnl/lib/encoding/indexes.dat
 PIXEL_GEN := $(BUILD)/gen/pixel_gen.h
 $(PIXEL_GEN): FORCE
 	@$(MAKE) -s -C krnl -f lib/gfx/tool/tool.mk O="$(abspath $(BUILD)/gen)" HOSTCXX="$(HOSTCXX)"
-$(BUILD)/host/krnl/lib/gfx/pixel.o $(BUILD)/host/krnl/lib/gfx/gl.o: $(PIXEL_GEN)
-$(BUILD)/host/krnl/lib/gfx/pixel.o $(BUILD)/host/krnl/lib/gfx/gl.o: HOST_CXXFLAGS += -I$(BUILD)/gen
+PIXEL_OBJ := krnl/lib/gfx/pixel.o krnl/lib/gfx/effect.o krnl/lib/gfx/gl.o # include it
+$(PIXEL_OBJ:%=$(BUILD)/host/%): $(PIXEL_GEN)
+$(PIXEL_OBJ:%=$(BUILD)/host/%): HOST_CXXFLAGS += -I$(BUILD)/gen
 
 $(BUILD)/host/%.o: %.cc
 	@mkdir -p $(dir $@)
@@ -207,8 +208,8 @@ endif
 
 $(KRNL_DIR)/src/net/public_suffix.o: src/net/public_suffix_list.dat
 $(KRNL_DIR)/krnl/lib/encoding/encoding.o: krnl/lib/encoding/indexes.dat
-$(KRNL_DIR)/krnl/lib/gfx/pixel.o $(KRNL_DIR)/krnl/lib/gfx/gl.o: $(PIXEL_GEN)
-$(KRNL_DIR)/krnl/lib/gfx/pixel.o $(KRNL_DIR)/krnl/lib/gfx/gl.o: KRNL_APP_CXXFLAGS += -I$(BUILD)/gen
+$(PIXEL_OBJ:%=$(KRNL_DIR)/%): $(PIXEL_GEN)
+$(PIXEL_OBJ:%=$(KRNL_DIR)/%): KRNL_APP_CXXFLAGS += -I$(BUILD)/gen
 
 $(KRNL_DIR)/%.o: %.cc
 	@mkdir -p $(dir $@)
@@ -249,7 +250,7 @@ krnl-rivr krnl-rivr-link:
 	$(MAKE) -C krnl ARCH=$(ARCH) sdk
 	$(MAKE) ARCH=$(ARCH) KRNL_JS=$(KRNL_JS) $(if $(filter krnl-rivr,$@),krnl-rivr-build,krnl-rivr-guest-link)
 
-$(KRNL_RIVR_DIR)/krnl/lib/gfx/pixel.o $(KRNL_RIVR_DIR)/krnl/lib/gfx/gl.o: $(PIXEL_GEN)
+$(PIXEL_OBJ:%=$(KRNL_RIVR_DIR)/%): $(PIXEL_GEN)
 krnl-rivr-build: $(KRNL_RIVR_OBJ)
 	$(KRNL_LD) $(KRNL_LDFLAGS) -o $(KRNL_RIVR_DIR)/brwsr.elf $(KRNL_RIVR_OBJ) $(KRNL_LIBS)
 
