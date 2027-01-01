@@ -146,6 +146,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] After the memory ran out and was given up, a script gets less of it: chunks of cells are not returned to the system, so large arrays find no room to grow. With a limit of 700 MB 524,288 objects instead of 995,044.
 - [ ] [checked] A function that stands before a top-level `let`, `const` or `class` of a classic script does not know the declaration: reading it too early gives `undefined`, writing to the `const` is not refused.
 - [ ] [checked] `sort()` ignores elements of the prototype in holes.
+- [ ] [checked] Attributes of a single array element have no effect: after `Object.defineProperty(a, 1, {enumerable: false})` or `{writable: false}` it is listed and can be changed as before, and a getter at the end of an array does not count for its length.
 - [ ] [checked] `queueMicrotask()` refuses a proxy of a function.
 - [ ] Regular expressions in functions that never run are not checked early.
 - [ ] `src/net/content_decoder.cc` has a loop of its own for the blocks of DEFLATE, since it works in parts; rivr/lib/deflate/inflate.h could offer that.
