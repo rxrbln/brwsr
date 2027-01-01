@@ -747,9 +747,12 @@ struct LayoutCtx {
     uint32_t laid_out = 0;
     const Document* doc = nullptr;
     LayoutBox* last = nullptr; // see compute_layout()
-    std::unordered_set<const Node*> taken{}; // whose boxes came out of `last`
+    std::unordered_set<const Node*> taken{}; // whose boxes came out of `last` or `spares`
     bool in_taken = false; // one of these is laid out once more: its first box can be in use, with all that is in it
     std::unordered_map<const Node*, std::unique_ptr<LayoutBox::Item>> measured{}; // items without a box yet
+    std::unordered_map<const Node*, LayoutBox*> spares{}; // kept boxes in those that were laid out again, which are in `given_up`
+    std::vector<std::unique_ptr<LayoutBox>> given_up{};
+    bool afresh = false; // without these
     std::unordered_map<const Node*, bool> same_styles{}; // of an element and all around it: as in the last layout
     mutable std::unordered_map<FontKey, FontMetrics, FontKeyHash> font_metrics{};
     mutable const std::pair<const FontKey, FontMetrics>* last_metrics = nullptr;
@@ -4353,8 +4356,32 @@ struct LayoutCtx {
         return same;
     }
 
+    // A box that is made again in another size: what is in it can go into the new one
+    __attribute__((noinline)) void give_up(std::unique_ptr<LayoutBox> box) {
+        if (!box || afresh) return;
+        taken.erase(box->node);
+        note_spares(*box);
+        given_up.push_back(std::move(box));
+    }
+
+    void note_spares(LayoutBox& b) {
+        for (auto& ch : b.children) {
+            if (!stack_low()) note_spares(*ch);
+            ch->parent = &b;
+            if (!ch->closed && !(ch->item && ch->item->closed)) continue;
+            spares[ch->node] = ch.get();
+            taken.erase(ch->node);
+        }
+        sum_up(b);
+    }
+
+    LayoutBox* spare(const Node* n) const {
+        const auto it = spares.find(n);
+        return !in_taken && it != spares.end() && it->second->plain && !it->second->open_items ? it->second : nullptr;
+    }
+
     enum WidthKind : uint8_t { LeastContent, LeastWidth, WidthInRoom, WidthAlone };
-    float item_width(WidthKind kind, const Node* n, float room) {
+    __attribute__((noinline)) float item_width(WidthKind kind, const Node* n, float room) {
         const auto measure = [&] {
             return kind == LeastContent ? compute_content_min_width(n, room) : kind == LeastWidth ? compute_min_content_width(n, room) : compute_intrinsic_width(n, room, 0, kind == WidthAlone);
         };
@@ -4378,13 +4405,17 @@ struct LayoutCtx {
         return item->widths.back().width;
     }
 
-    // The box of an item or cell, from the last layout if it would become the same one. What is out of flow in it goes to `abs` and `fixed`
-    __attribute__((noinline)) std::unique_ptr<LayoutBox> layout_item(const Node* n, LayoutBox::Item::Made made, std::vector<PendingOof>& abs, std::vector<PendingOof>& fixed, bool keep = true) {
+    // The box of an item or cell, from the last layout if it would become the same one. What is out of flow in it goes to `abs` and `fixed`.
+    // `before`: the one that it replaces
+    __attribute__((noinline)) std::unique_ptr<LayoutBox> layout_item(const Node* n, LayoutBox::Item::Made made, std::vector<PendingOof>& abs, std::vector<PendingOof>& fixed, std::unique_ptr<LayoutBox>&& before = nullptr) {
+        if (before) give_up(std::move(before));
         abs.clear();
         fixed.clear();
         const bool alone = !pending_subgrid && stands_alone();
-        LayoutBox* const old = keep && alone ? last_item(n) : nullptr;
-        if (old && !old->robbed && old->item->closed && old->item->made == made) {
+        const auto fits = [&](const LayoutBox* b) { return b && b->item && !b->robbed && b->item->closed && b->item->made == made; };
+        LayoutBox* old = alone ? spare(n) : nullptr;
+        if (alone && !fits(old)) old = last_item(n);
+        if (fits(old)) {
             auto box = take(*old);
             LayoutBox::Item& item = *box->item;
             if (const auto it = measured.find(n); it != measured.end() && it->second) item.widths = std::move(it->second->widths);
@@ -4414,15 +4445,16 @@ struct LayoutCtx {
     }
 
     // Again, as a kept one was fitted in another way
-    void renew_item(std::unique_ptr<LayoutBox>& box, std::vector<PendingOof>& abs, std::vector<PendingOof>& fixed) {
+    __attribute__((noinline)) void renew_item(std::unique_ptr<LayoutBox>& box, std::vector<PendingOof>& abs, std::vector<PendingOof>& fixed) {
         auto item = std::move(box->item);
         measured[box->node] = std::make_unique<LayoutBox::Item>();
         measured[box->node]->widths = std::move(item->widths);
-        box = layout_item(box->node, item->made, abs, fixed, false);
+        const Node* const n = box->node;
+        box = layout_item(n, item->made, abs, fixed, std::move(box)); // not found again without its item
     }
 
     // See grow_box_h()
-    bool grow_item(std::unique_ptr<LayoutBox>& box, float dh, std::vector<PendingOof>& abs, std::vector<PendingOof>& fixed) {
+    __attribute__((noinline)) bool grow_item(std::unique_ptr<LayoutBox>& box, float dh, std::vector<PendingOof>& abs, std::vector<PendingOof>& fixed) {
         if (box->item && box->item->kept) {
             if (!grow_box_h(*box, dh, false)) return false;
             if (box->item->fitted == dh) {
@@ -4437,7 +4469,7 @@ struct LayoutCtx {
         return true;
     }
 
-    void place_item(std::unique_ptr<LayoutBox>& box, float x, float y, std::vector<PendingOof>& abs, std::vector<PendingOof>& fixed) {
+    __attribute__((noinline)) void place_item(std::unique_ptr<LayoutBox>& box, float x, float y, std::vector<PendingOof>& abs, std::vector<PendingOof>& fixed) {
         if (box->item && box->item->kept && !box->item->settled && box->item->fitted != 0.0f) {
             const float h = box->border_box.h, content_h = box->content_box.h;
             renew_item(box, abs, fixed);
@@ -4448,7 +4480,7 @@ struct LayoutCtx {
         else place_at(*box, x, y);
     }
 
-    float natural_baseline(const LayoutBox& b) const {
+    __attribute__((noinline)) float natural_baseline(const LayoutBox& b) const {
         if (!b.item) return item_baseline(b);
         if (std::isnan(b.item->baseline)) b.item->baseline = item_baseline(b);
         return b.item->baseline;
@@ -4657,7 +4689,7 @@ struct LayoutCtx {
                             ci.laid->content_box.h += delta;
                         } else {
                             const float w = ci.forced_w < 0.0f && ci.shrink_x ? width_by_ratio(ci.node, style_of(ci.node), target_h[i], content_w) : ci.forced_w;
-                            ci.laid = layout_item(ci.node, {content_w, has_main_h ? eff_main_h : base_h, ci.shrink_x, w, std::max(0.0f, target_h[i])}, ci.pending_abs, ci.pending_fixed);
+                            ci.laid = layout_item(ci.node, {content_w, has_main_h ? eff_main_h : base_h, ci.shrink_x, w, std::max(0.0f, target_h[i])}, ci.pending_abs, ci.pending_fixed, std::move(ci.laid));
                         }
                     } else if (!ci.laid) {
                         ci.laid = layout_item(ci.node, {content_w, base_h, ci.shrink_x, ci.forced_w}, ci.pending_abs, ci.pending_fixed);
@@ -5021,8 +5053,7 @@ struct LayoutCtx {
                         if (dh > 0.0f) { fi.laid->border_box.h += dh; fi.laid->content_box.h += dh; }
                     } else if (dh < -0.01f || (dh > 0.0f ? !grow_item(fi.laid, dh, fi.pending_abs, fi.pending_fixed) : !later && (lines.size() > 1 || stretched_h(fi.laid->style) < 0.0f) && awaits_height(*fi.laid))) {
                         // Clear pass-1 OOFs and recapture from stretched layout so fixed OOFs are never dropped or dangling
-                        auto relaid = layout_item(fi.node, {content_w, base_h, false, std::max(0.0f, target_w[i]), fi.laid->border_box.h + dh}, fi.pending_abs, fi.pending_fixed);
-                        if (relaid) fi.laid = std::move(relaid);
+                        fi.laid = layout_item(fi.node, {content_w, base_h, false, std::max(0.0f, target_w[i]), fi.laid->border_box.h + dh}, fi.pending_abs, fi.pending_fixed, std::move(fi.laid));
                     }
                 }
                 if (mirrored) std::swap(ml, mr);
@@ -5886,9 +5917,9 @@ struct LayoutCtx {
             pending_subgrid = pass_sg ? &child_sg2 : nullptr;
             if (stretch_x) {
                 float forced_w = std::max(0.0f, item_w - mar_l - mar_r);
-                pl.box = layout_item(pl.node, {item_w, cell_h, false, forced_w}, pl.pending_abs, pl.pending_fixed);
+                pl.box = layout_item(pl.node, {item_w, cell_h, false, forced_w}, pl.pending_abs, pl.pending_fixed, std::move(pl.box));
             } else {
-                pl.box = layout_item(pl.node, {item_w, cell_h, cst.width.is_auto()}, pl.pending_abs, pl.pending_fixed);
+                pl.box = layout_item(pl.node, {item_w, cell_h, cst.width.is_auto()}, pl.pending_abs, pl.pending_fixed, std::move(pl.box));
             }
             pending_subgrid = nullptr;
         }
@@ -5910,8 +5941,7 @@ struct LayoutCtx {
             // CSS Grid 6.2: percentages refer to the area once its height is known
             const ComputedStyle& own = style_of(pl.node);
             if (!pl.needs_sg_row_pass2 && std::fabs(pl.given_h - cell_h) > 0.5f && (relative_to_container(own.height) || relative_to_container(own.min_height) || relative_to_container(own.max_height) || has_pct_offset(own))) {
-                auto relaid = layout_item(pl.node, {cell_w, cell_h, pl.forced_w < 0.0f && own.width.is_auto(), pl.forced_w}, pl.pending_abs, pl.pending_fixed);
-                if (relaid) pl.box = std::move(relaid);
+                pl.box = layout_item(pl.node, {cell_w, cell_h, pl.forced_w < 0.0f && own.width.is_auto(), pl.forced_w}, pl.pending_abs, pl.pending_fixed, std::move(pl.box));
             }
             LayoutBox& ch = *pl.box;
             AlignItems jal = (own.justify_self != AlignItems::Auto) ? own.justify_self : st.justify_items;
@@ -5969,9 +5999,8 @@ struct LayoutCtx {
                     } else {
                         SubgridTracks same;
                         if (build_child_subgrid(pl, own, cell_w, ch.mar_l, ch.mar_r, true, eff_row_gap + extra_rgap, same)) pending_subgrid = &same;
-                        auto relaid = layout_item(pl.node, {cell_w, cell_h, false, ch.border_box.w, ch.border_box.h + dh}, pl.pending_abs, pl.pending_fixed);
+                        pl.box = layout_item(pl.node, {cell_w, cell_h, false, ch.border_box.w, ch.border_box.h + dh}, pl.pending_abs, pl.pending_fixed, std::move(pl.box));
                         pending_subgrid = nullptr;
-                        if (relaid) pl.box = std::move(relaid);
                     }
                 }
             }
@@ -6467,7 +6496,7 @@ struct LayoutCtx {
                 cur_pending_fixed = saved_fixed;
                 return;
             }
-            l.box = layout_item(g.cells[i].nodes[0], {l.w, -1.0f, false, l.w, h}, l.abs, l.fixed);
+            l.box = layout_item(g.cells[i].nodes[0], {l.w, -1.0f, false, l.w, h}, l.abs, l.fixed, std::move(l.box));
             if (l.box && l.box->style->vertical_align == VerticalAlign::Baseline) l.base = natural_baseline(*l.box);
         };
         std::vector<size_t> tall;
@@ -7846,23 +7875,38 @@ struct LayoutCtx {
 
     size_t waiting() const { return (cur_pending_abs ? cur_pending_abs->size() : 0) + (cur_pending_fixed ? cur_pending_fixed->size() : 0); }
 
+    // Whether the height of the containing block has a part in the layout of a block. What is in the block has that of the block itself.
+    static bool needs_room_h(const Node* node, const ComputedStyle& st) {
+        return (st.display != Display::Block && st.display != Display::ListItem) || has_pct_height(st) || has_pct_offset(st) || !node->owner_doc || node->owner_doc->quirks;
+    }
+    bool fits_again(const LayoutBox& old, const Node* node, float w, float h) const {
+        const LayoutBox::Origin& was = old.origin;
+        if (!old.closed || old.robbed || !old.plain || was.w != w || old.border_box.w != was.box.w || old.border_box.h != was.box.h) return false;
+        if (was.h != h && needs_room_h(node, style_of(node))) return false;
+        return !old.open_items || (old.style->display == Display::ListItem && was.ordinal == list_ordinal(node) &&
+                                   std::none_of(old.children.begin(), old.children.end(), [](const auto& ch) { return ch->open_items; }));
+    }
+
     // The box that a block in the flow of its parent had in the last layout, if it would become the same one. If not, `before` is for
     // close_block(): how many boxes out of flow wait, or kNotAlone. Neither is inlined, as the callers are on the stack once for each level.
     static constexpr size_t kNotAlone = SIZE_MAX;
     __attribute__((noinline)) std::unique_ptr<LayoutBox> kept_block(const Node* node, float w, float h, float x, float y, const FloatList& floats, size_t& before) {
         before = floats.empty() && !first_letter && !cur_clamp && !across && !notes_lines && !line_trim ? waiting() : kNotAlone;
-        if (before == kNotAlone || !last || in_taken || doc->layout_changed(node)) return nullptr;
-        const Node* const around = node->parent;
-        if (!around || around->shadow_host || around->shadow_root) return nullptr;
-        for (const Node* p = around; p; p = style_of(p).display == Display::Contents ? p->parent : nullptr) if (p->layout_mark == (doc->layout_round | 1u)) return nullptr;
-        const auto it = last->box_index->find(node);
-        if (it == last->box_index->end()) return nullptr;
-        LayoutBox& old = const_cast<LayoutBox&>(*it->second);
-        const LayoutBox::Origin& was = old.origin;
-        if (!old.closed || old.robbed || !old.plain || was.w != w || was.h != h || old.border_box.w != was.box.w || old.border_box.h != was.box.h) return nullptr;
-        if (old.open_items && (old.style->display != Display::ListItem || was.ordinal != list_ordinal(node) ||
-                               std::any_of(old.children.begin(), old.children.end(), [](const auto& ch) { return ch->open_items; }))) return nullptr;
+        if (before == kNotAlone || in_taken) return nullptr;
+        LayoutBox* from = spare(node);
+        if (!from || !fits_again(*from, node, w, h)) {
+            if (!last || doc->layout_changed(node)) return nullptr;
+            const Node* const around = node->parent;
+            if (!around || around->shadow_host || around->shadow_root) return nullptr;
+            for (const Node* p = around; p; p = style_of(p).display == Display::Contents ? p->parent : nullptr) if (p->layout_mark == (doc->layout_round | 1u)) return nullptr;
+            const auto it = last->box_index->find(node);
+            if (it == last->box_index->end()) return nullptr;
+            from = const_cast<LayoutBox*>(it->second);
+            if (!fits_again(*from, node, w, h)) return nullptr;
+        }
+        LayoutBox& old = *from;
         auto box = take(old);
+        box->origin.h = h;
         move_kept(*box, static_cast<double>(x) - box->origin.x + box->origin.box.x, static_cast<double>(y) - box->origin.y + box->origin.box.y);
         if (const uint32_t order = order_of(node); order != box->dom_order) renumber(*box, order - box->dom_order);
         return box;
@@ -7885,6 +7929,17 @@ struct LayoutCtx {
         if (has_scroll_overflow(st) || b.node->shadow_root) return false;
         for (const std::string_view tag : {"iframe", "video", "audio", "canvas", "object", "embed", "svg", "slot"}) if (b.node->tag == tag) return false;
         return true;
+    }
+
+    // After its children
+    static void sum_up(LayoutBox& b) {
+        b.plain = is_plain(b);
+        b.open_items = b.style->display == Display::ListItem;
+        const bool list = b.node && b.node->is_element() && (b.node->tag == "ol" || b.node->tag == "ul" || b.node->tag == "menu");
+        for (const auto& ch : b.children) {
+            b.plain &= ch->plain;
+            b.open_items |= ch->open_items && !list;
+        }
     }
 
     std::unique_ptr<LayoutBox> layout_element_impl(const Node* node, float containing_w, float containing_h, float x, float y,
@@ -9714,10 +9769,11 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const ImageCache& images,
                                           float viewport_w,
                                           float viewport_h,
-                                          LayoutBox* last) {
+                                          LayoutBox* last, bool afresh) {
     std::vector<PendingOof> root_pending_abs;
     std::vector<PendingOof> root_pending_fixed;
     LayoutCtx ctx{styles, fonts, images, viewport_w, viewport_h, 16.0f, {}, {}, &root_pending_abs, &root_pending_fixed, nullptr, {}, {}, {}, {}, {}, {}, 0, false};
+    ctx.afresh = afresh;
     Node* root_elem = doc.document_element();
     if (!root_elem) return nullptr;
 
@@ -9753,7 +9809,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
     if (last && last->box_index && !last->truncated && last->origin.w == viewport_w && last->origin.h == viewport_h && last->style->root_size() == ctx.root_font) ctx.last = last;
     ctx.page_x = doc.page_x;
     ctx.page_y = doc.page_y;
-    const KeepsDropped dropped(ctx.last != nullptr);
+    const KeepsDropped dropped(!afresh);
     auto root_box = ctx.layout_element(root_elem, viewport_w, viewport_h, 0.0f, 0.0f, false);
     if (root_box) {
         if (root_box->border_box.h < viewport_h) {
@@ -9788,16 +9844,12 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             if (b.border_image && b.border_image->svg_doc) b.border_image->svg_doc->use_fonts(&fonts);
             for (const auto* list : {&b.bg_images, &b.mask_images}) for (const auto& img : *list) if (img && img->svg_doc) img->svg_doc->use_fonts(&fonts);
             bool need_sort = false;
-            b.plain = LayoutCtx::is_plain(b);
-            b.open_items = b.style->display == Display::ListItem;
             const bool pfg = (b.style->display == Display::Flex || b.style->display == Display::InlineFlex ||
                               b.style->display == Display::Grid || b.style->display == Display::InlineGrid);
             for (size_t i = 0; i < b.children.size(); ++i) {
                 LayoutBox& ch = *b.children[i];
                 ch.parent = &b;
                 finalize_box(ch);
-                b.plain &= ch.plain;
-                b.open_items |= ch.open_items;
                 if (i == 0 || need_sort) continue;
                 const LayoutBox& prev = *b.children[i - 1];
                 const int o = pfg ? flex_order(ch) : 0, before = pfg ? flex_order(prev) : 0;
@@ -9810,7 +9862,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 draw_foreign_parts(b, fonts);
                 draw_svg_box(b, fonts, near_fold ? SvgDrawing::Now : SvgDrawing::Later);
             }
-            if (b.node && b.node->is_element() && (b.node->tag == "ol" || b.node->tag == "ul" || b.node->tag == "menu")) b.open_items = b.style->display == Display::ListItem;
+            LayoutCtx::sum_up(b);
             b.children_need_sort = need_sort;
             if (need_sort) { // the order of painting, backwards; layers are sorted where they are collected
                 auto ho = std::make_unique<std::vector<uint32_t>>(b.children.size());

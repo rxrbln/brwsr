@@ -19,8 +19,8 @@ namespace {
 
 struct Page {
     Browser b{800, 600, true};
-    explicit Page(const std::string& html) {
-        b.load_html("<!doctype html><style>body { margin: 0 }</style><script>const at = id => document.getElementById(id)</script>" + html, Url::parse("https://relayout.test/"));
+    explicit Page(const std::string& html, const std::string& doctype = "<!doctype html>") {
+        b.load_html(doctype + "<style>body { margin: 0 }</style><script>const at = id => document.getElementById(id)</script>" + html, Url::parse("https://relayout.test/"));
         b.update();
     }
     // Elements that the layout after the script computed again
@@ -104,6 +104,27 @@ void test_kept_items() {
         CHECK(p.after("at('i3').lastChild.style.height = '90px'") < all / 4);
         CHECK(p.after("at('i3').lastChild.style.height = ''") < all / 4);
     }
+}
+
+// A column as high as the window is laid out twice, the second time with what the first one made or kept
+void test_repeated_items() {
+    std::string html = "<style>.c { display: flex; flex-direction: column } #top { height: 100vh } .m { flex: 1 1 auto; min-height: 0 } .s { overflow: auto }</style><div class=c id=top><div>head</div>";
+    for (int i = 0; i < 6; ++i) html += "<div class='c m'><p id=p" + std::to_string(i) + ">text</p>";
+    Page p(html + "<div class='m s'>" + rows(100) + "</div>");
+    CHECK(p.b.layout_root()->laid_out < 1500);
+    CHECK(p.after("at('p5').textContent = 'changed'") < 100);
+    CHECK(p.after("at('r50').firstChild.textContent = 'changed'") < 100);
+}
+
+// Blocks without a percentage are kept if only the height around them is another one, those with one are not
+void test_open_height() {
+    for (const char* doctype : {"<!doctype html>", ""})
+        for (const char* own : {"", "height: 50%", "min-height: 40%", "max-height: 5%", "height: calc(10% + 7px)", "position: relative; top: 20%"}) {
+            Page p(std::string("<style>.c { display: flex; flex-direction: column; height: 100vh } .m { flex: 1 1 auto; min-height: 0 } .q { ") + own + " }</style><div class=c><p id=x>one</p><div class=m>" +
+                   "<div class=q><div class=q>in</div><img class=q width=9 height=9></div><div><div class=q>two</div></div>" + rows(20) + "</div></div>", doctype);
+            CHECK(p.b.document()->quirks == !*doctype);
+            for (const char* script : {"at('x').textContent = 'two'", "at('x').style.height = '200px'", "at('r3').firstChild.textContent = 'new'", "document.querySelector('.c').style.height = '300px'", "document.querySelector('.c').style.height = 'auto'"}) p.after(script);
+        }
 }
 
 void test_cases() {
@@ -262,6 +283,8 @@ void run_relayout_tests() {
     test_kept_cells();
     test_second_pass();
     test_kept_items();
+    test_repeated_items();
+    test_open_height();
     test_cases();
     test_any_changes();
     test_many_moves();
