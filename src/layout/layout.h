@@ -114,6 +114,7 @@ struct LayoutBox {
     uint32_t laid_out = 0;  // root only: how often the layout of an element was computed
     // What the layout of a block was made from, for the next one: see LayoutCtx::kept_block()
     struct Origin { float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f; Rect box; int ordinal = 0; } origin;
+    bool robbed = false; // a box in it went into the next layout
     bool closed = false; // all that it depends on is in `origin` and its own nodes, and nothing around it depends on more than its size
     bool plain = false;  // nothing in it is moved or sized after the layout
     bool open_items = false; // it contains items of a list that is around it

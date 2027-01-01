@@ -74,6 +74,23 @@ void test_kept_cells() {
     CHECK(p.after("at('r0').cells[0].textContent = 'aVeryLongWordThatMakesTheWholeColumnWiderThanBefore'") > 300);
 }
 
+// Items that are laid out twice: the second time nothing of what the first one took out of the last layout may be used
+void test_second_pass() {
+    const std::string table = "<table><tr><td><table><tr><td><p>in</p><td>side</table><td>cell</table>";
+    const std::string inner = "<div><div>" + rows(60) + table + "</div></div>";
+    const std::string css = "<style>.c { display: flex; flex-direction: column } .r { display: flex } .top { height: 100vh } .m { flex: 1 1 auto; min-height: 0 } .s { overflow: auto } .g { display: grid }</style><p id=x>text</p>";
+    for (const std::string& html : {
+             "<div class='c top'><p>one</p><div class='c m'><p>two</p><div class='m s'>" + inner + "</div></div></div>",
+             "<div class='c top'><div class='c m'><div class='c m'>" + inner + "</div></div></div>",
+             "<div class=r style='height: 900px'><div class=c><div class=m>" + inner + "</div></div><div class=r>" + inner + "</div></div>",
+             "<div class=g style='height: 2000px'><div class='c'><div class=m>" + inner + "</div></div><div style='height: 50%'>" + inner + "</div></div>",
+             "<div class=g style='height: 100vh; grid-template-rows: auto 1fr'><div>head</div><div class=r style='min-height: 0'><div class=c style='flex: 1'><div class=s style='flex: 1'>" + inner + "</div></div><div class=c style='flex: 1'>" + inner + "</div></div></div>",
+             "<table style='height: 3000px'><tr><td><div style='height: 100%'>" + inner + "</div><td>" + inner + "</table>"}) {
+        Page p(css + html);
+        for (const char* script : {"at('x').textContent = 'longer text'", "at('r7').firstChild.textContent = 'changed'", "at('r8').style.height = '90px'", "at('r9').remove()", "document.querySelector('td td p').textContent = 'new'", "at('x').style.height = '70px'"}) p.after(script);
+    }
+}
+
 void test_cases() {
     struct Case { const char* name; std::string html; std::vector<std::string> steps; };
     const std::string filler = "<div id=x>before</div><div><p>some <i>text</i> here</p></div>";
@@ -218,6 +235,7 @@ void run_relayout_tests() {
     Browser::compares_layouts() = true;
     test_kept_blocks();
     test_kept_cells();
+    test_second_pass();
     test_cases();
     test_any_changes();
     test_many_moves();

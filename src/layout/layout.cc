@@ -747,6 +747,8 @@ struct LayoutCtx {
     uint32_t laid_out = 0;
     const Document* doc = nullptr;
     LayoutBox* last = nullptr; // see compute_layout()
+    std::unordered_set<const Node*> taken{}; // whose boxes came out of `last`
+    bool in_taken = false; // one of these is laid out once more: its first box can be in use, with all that is in it
     std::unordered_map<const Node*, std::unique_ptr<LayoutBox::Cell>> cells{}; // that were measured and have no box yet
     mutable std::unordered_map<FontKey, FontMetrics, FontKeyHash> font_metrics{};
     mutable const std::pair<const FontKey, FontMetrics>* last_metrics = nullptr;
@@ -6074,9 +6076,18 @@ struct LayoutCtx {
     }
 
     // CSS 2.1 17.5.2.2 and CSS Tables 3 9.1: minimum and preferred width of each column
+    // Out of the last tree. The boxes around it there have a hole then
+    std::unique_ptr<LayoutBox> take(LayoutBox& old) {
+        for (LayoutBox* p = old.parent; p && !p->robbed; p = p->parent) p->robbed = true;
+        taken.insert(old.node);
+        auto box = std::make_unique<LayoutBox>(std::move(old));
+        old.closed = false;
+        return box;
+    }
+
     // The box of a cell in the last layout, if neither the cell nor what is around it up to the table changed
     LayoutBox* last_cell(const Node* cell) const {
-        if (!last || doc->layout_changed(cell) || first_letter || cur_clamp || across || notes_lines || line_trim) return nullptr;
+        if (!last || in_taken || doc->layout_changed(cell) || first_letter || cur_clamp || across || notes_lines || line_trim) return nullptr;
         for (const Node* p = cell->parent; p;) {
             if (p->shadow_host || p->shadow_root || p->layout_mark == (doc->layout_round | 1u)) return nullptr;
             const Display d = style_of(p).display;
@@ -6439,8 +6450,8 @@ struct LayoutCtx {
             Laid& l = laid[i];
             const Node* const n = g.cells[i].is_explicit ? g.cells[i].nodes[0] : nullptr;
             LayoutBox* const old = n ? last_cell(n) : nullptr;
-            if (!old || old->cell->w != l.w) return false;
-            l.box = std::make_unique<LayoutBox>(std::move(*old));
+            if (!old || old->robbed || old->cell->w != l.w) return false;
+            l.box = take(*old);
             LayoutBox::Cell& c = *l.box->cell;
             if (auto& now = cells[n]) c.widths = std::move(now->widths);
             l.box->border_box.h = c.h;
@@ -7829,7 +7840,7 @@ struct LayoutCtx {
     static constexpr size_t kNotAlone = SIZE_MAX;
     __attribute__((noinline)) std::unique_ptr<LayoutBox> kept_block(const Node* node, float w, float h, float x, float y, const FloatList& floats, size_t& before) {
         before = floats.empty() && !first_letter && !cur_clamp && !across && !notes_lines && !line_trim ? waiting() : kNotAlone;
-        if (before == kNotAlone || !last || doc->layout_changed(node)) return nullptr;
+        if (before == kNotAlone || !last || in_taken || doc->layout_changed(node)) return nullptr;
         const Node* const around = node->parent;
         if (!around || around->shadow_host || around->shadow_root) return nullptr;
         for (const Node* p = around; p; p = style_of(p).display == Display::Contents ? p->parent : nullptr) if (p->layout_mark == (doc->layout_round | 1u)) return nullptr;
@@ -7837,11 +7848,10 @@ struct LayoutCtx {
         if (it == last->box_index->end()) return nullptr;
         LayoutBox& old = const_cast<LayoutBox&>(*it->second);
         const LayoutBox::Origin& was = old.origin;
-        if (!old.closed || !old.plain || was.w != w || was.h != h || old.border_box.w != was.box.w || old.border_box.h != was.box.h) return nullptr;
+        if (!old.closed || old.robbed || !old.plain || was.w != w || was.h != h || old.border_box.w != was.box.w || old.border_box.h != was.box.h) return nullptr;
         if (old.open_items && (old.style->display != Display::ListItem || was.ordinal != list_ordinal(node) ||
                                std::any_of(old.children.begin(), old.children.end(), [](const auto& ch) { return ch->open_items; }))) return nullptr;
-        auto box = std::make_unique<LayoutBox>(std::move(old));
-        old.closed = false;
+        auto box = take(old);
         move_kept(*box, static_cast<double>(x) - box->origin.x + box->origin.box.x, static_cast<double>(y) - box->origin.y + box->origin.box.y);
         if (const uint32_t order = order_of(node); order != box->dom_order) renumber(*box, order - box->dom_order);
         return box;
@@ -7879,6 +7889,12 @@ struct LayoutCtx {
         const ComputedStyle& st = *shared;
         if (st.display == Display::None) return nullptr;
         ++laid_out;
+        struct InTaken {
+            bool& now;
+            const bool outer;
+            ~InTaken() { now = outer; }
+        } const in{in_taken, in_taken};
+        in_taken = in_taken || (!taken.empty() && taken.count(node));
 
         auto box = std::make_unique<LayoutBox>();
         box->node = node;
@@ -9350,7 +9366,24 @@ void cut_corners(ComputedStyle& st, bool top, bool right, bool bottom, bool left
     st.corners.set(c);
 }
 
+namespace {
+// While a layout uses the last one: the content of boxes that it drops, as the index of the last one points into it
+thread_local std::vector<std::unique_ptr<LayoutBox>>* g_dropped = nullptr;
+
+struct KeepsDropped {
+    std::vector<std::unique_ptr<LayoutBox>> boxes;
+    std::vector<std::unique_ptr<LayoutBox>>* const outer = g_dropped;
+    explicit KeepsDropped(bool on) { if (on) g_dropped = &boxes; }
+    KeepsDropped(const KeepsDropped&) = delete;
+    ~KeepsDropped() { g_dropped = outer; }
+};
+} // namespace
+
 LayoutBox::~LayoutBox() {
+    if (g_dropped) {
+        for (auto& child : children) if (child) g_dropped->push_back(std::move(child));
+        return;
+    }
     // Scripts replace deep trees from a stack that is nearly used up
     std::vector<std::unique_ptr<LayoutBox>> work;
     const auto take = [&work](LayoutBox& box) {
@@ -9709,6 +9742,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
     if (last && last->box_index && !last->truncated && last->origin.w == viewport_w && last->origin.h == viewport_h && last->style->root_size() == ctx.root_font) ctx.last = last;
     ctx.page_x = doc.page_x;
     ctx.page_y = doc.page_y;
+    const KeepsDropped dropped(ctx.last != nullptr);
     auto root_box = ctx.layout_element(root_elem, viewport_w, viewport_h, 0.0f, 0.0f, false);
     if (root_box) {
         if (root_box->border_box.h < viewport_h) {
