@@ -81,6 +81,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Without a window a timer of the page that runs during the load still sees the old document of a frame that was navigated.
 - [ ] `Intl.Segmenter` splits Chinese, Japanese and Thai words by rules only, without a dictionary; the tailorings for Finnish, Swedish and Greek are missing (rivr).
 - [ ] `Intl.Locale` has no `getCalendars()`, `getCollations()`, `getWeekInfo()` and the like and no `firstDayOfWeek`; the calendars chinese, dangi and the observed Islamic ones are missing (rivr).
+- [ ] `Intl.DateTimeFormat().resolvedOptions().timeZone` gives the name as it was passed (US/Eastern). ECMA-402 takes the primary identifier, as Chromium 140 does (America/New_York); the Temporal proposal changes this to the name as passed. To follow today's text the links of the tz database are needed, CLDR has other names (Asia/Calcutta) (rivr) [checked].
 - [ ] An iframe that is removed and put back within one script keeps its document; it has to load again.
 - [ ] Places of errors differ from Chromium for attributes set by scripts, in `eval` and with `//# sourceURL`.
 - [ ] Resource timing has no entries for Workers, media streams, cancelled requests and unused preloads.
