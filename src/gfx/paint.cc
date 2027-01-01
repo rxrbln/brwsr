@@ -48,7 +48,7 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
     // CSS Color 3 / Filter Effects L1-2 / Compositing L1 / Containment L2 / Transforms L1:
     // Note: overflow: hidden/scroll/auto does NOT establish a stacking context (CSS 2.1 §9.9.1).
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
-        st.backdrop_filters || st.clip_path.kind != ClipPath::Kind::None ||
+        st.backdrop_filters || st.clip_path->kind != ClipPath::Kind::None ||
         st.filters || st.mask)
         return true;
     return has_3d_context(box);
@@ -272,7 +272,7 @@ std::shared_ptr<GpuGradientParams> build_gpu_gradient_params(const CssGradient& 
 
 bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
     const auto& st = *box.style;
-    const auto& cp = st.clip_path;
+    const auto& cp = *st.clip_path;
     if (cp.kind == ClipPath::Kind::None) return false;
     const Rect bb = box.border_box;
     if (bb.empty()) return false;

@@ -6008,8 +6008,8 @@ void test_agent2_modern_css_layout() {
         auto styles = brwsr::compute_styles(*doc, {}, 460, 400);
         CHECK(styles[doc->get_element_by_id("sr")].visually_hidden);
         CHECK(!styles[doc->get_element_by_id("c_ins")].visually_hidden);
-        CHECK(styles[doc->get_element_by_id("c_circ")].clip_path.kind == brwsr::ClipPath::Kind::Circle);
-        CHECK(styles[doc->get_element_by_id("c_poly")].clip_path.kind == brwsr::ClipPath::Kind::Polygon);
+        CHECK(styles[doc->get_element_by_id("c_circ")].clip_path->kind == brwsr::ClipPath::Kind::Circle);
+        CHECK(styles[doc->get_element_by_id("c_poly")].clip_path->kind == brwsr::ClipPath::Kind::Polygon);
 
         brwsr::FontEngine fe;
         brwsr::ImageCache ic;

@@ -86,6 +86,14 @@ void test_rare_parts() {
     CHECK(p["a"].grid->cols.size() == 2 && p["a"].grid->auto_flow_col && p["a"].grid->rows.empty());
     CHECK(p["b"].grid->cols == p["o"].grid->cols && p["b"].grid->rows.empty() && p["o"].grid->rows.size() == 1);
     CHECK(p["c"].grid.same(ComputedStyle().grid));
+
+    Styled q("#o { clip-path: inset(1px); counter-reset: a 1; counter-increment: b; counter-set: c 3 } #a { clip-path: inherit; counter-reset: inherit } "
+             "#b { all: inherit; counter-set: initial } #c { clip-path: inset(2px); clip-path: none } #o::first-letter { color: red }",
+             "<div id=o>x<p id=a></p><p id=b></p><p id=c></p></div>");
+    CHECK(q["a"].clip_path == q["o"].clip_path && q["a"].counters->reset.size() == 1 && q["a"].counters->increment.empty());
+    CHECK(q["b"].counters->increment.size() == 1 && q["b"].counters->set.empty() && q["o"].counters->set.size() == 1);
+    CHECK(q["c"].clip_path.same(ComputedStyle().clip_path) && q["c"].counters.same(ComputedStyle().counters));
+    CHECK(q["o"].pseudos->first_letter && !q["b"].pseudos->first_letter && q["c"].pseudos.same(ComputedStyle().pseudos));
 }
 
 // A box and the map have one style together, until one of them changes it

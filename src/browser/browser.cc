@@ -2055,18 +2055,18 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 }
                 if (!st_ptr) return false;
                 box = nullptr;
-            } else if ((ascii_ieq(pseudo, "::file-selector-button") || ascii_ieq(pseudo, "::-webkit-file-upload-button")) && base_st->file_button_style) {
-                st_ptr = base_st->file_button_style.get();
+            } else if ((ascii_ieq(pseudo, "::file-selector-button") || ascii_ieq(pseudo, "::-webkit-file-upload-button")) && base_st->pseudos->file_button) {
+                st_ptr = base_st->pseudos->file_button.get();
                 box = nullptr;
-            } else if (ascii_ieq(pseudo, "::backdrop") && base_st->backdrop_style) {
-                st_ptr = base_st->backdrop_style.get();
+            } else if (ascii_ieq(pseudo, "::backdrop") && base_st->pseudos->backdrop) {
+                st_ptr = base_st->pseudos->backdrop.get();
                 box = nullptr;
             } else {
                 const std::string_view name = pseudo.substr(pseudo.starts_with("::") ? 2 : 1);
                 const bool letter = ascii_ieq(name, "first-letter"), hint = ascii_ieq(name, "placeholder") || ascii_ieq(name, "-webkit-input-placeholder");
                 if (!pseudo.starts_with("::") && !letter && !ascii_ieq(name, "first-line")) return false;
                 if (name.find(':') != std::string_view::npos || name.starts_with("part(") || name.starts_with("slotted(") || !is_valid_selector(pseudo)) return false;
-                const ComputedStyle* own = letter ? base_st->first_letter_style.get() : hint ? base_st->placeholder_style.get() : nullptr;
+                const ComputedStyle* own = letter ? base_st->pseudos->first_letter.get() : hint ? base_st->pseudos->placeholder.get() : nullptr;
                 made = own ? *own : style_without_rules(*base_st);
                 if (ascii_ieq(name, "backdrop")) made.display = Display::Block;
                 if (hint && (n->tag == "input" || n->tag == "textarea") && n->has_attr_lower("placeholder")) { // its text fills the field
@@ -4856,7 +4856,7 @@ void Browser::collect_images(const ResourceScope& scope) {
             if (sit != scope.styles->end()) {
                 if (sit->second.display == Display::None) return false;
                 queue_fills(sit->second);
-                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style, sit->second.backdrop_style, sit->second.marker_style, sit->second.file_button_style})
+                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style, sit->second.pseudos->backdrop, sit->second.marker_style, sit->second.pseudos->file_button})
                     if (pseudo && pseudo->display != Display::None) queue_fills(*pseudo);
             }
             if (node->tag == "img" || node->tag == "a-img") {
@@ -6577,7 +6577,7 @@ bool Browser::wants_images(const Node* n, const ComputedStyle* old_style, const 
         return s.content_parts && std::any_of(s.content_parts->begin(), s.content_parts->end(), [&](const auto& p) { return missing(p.url); });
     };
     if (any(st)) return true;
-    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.backdrop_style, &st.marker_style, &st.file_button_style}) if (*pseudo && (*pseudo)->display != Display::None && any(**pseudo)) return true;
+    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.pseudos->backdrop, &st.marker_style, &st.pseudos->file_button}) if (*pseudo && (*pseudo)->display != Display::None && any(**pseudo)) return true;
     return false;
 }
 

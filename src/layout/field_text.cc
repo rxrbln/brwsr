@@ -15,7 +15,7 @@
 namespace brwsr {
 
 FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fonts, float width)
-    : _value(field.get_control_value()), _st(_value.empty() && st.placeholder_style ? *st.placeholder_style : st), _fonts(fonts) {
+    : _value(field.get_control_value()), _st(_value.empty() && st.pseudos->placeholder ? *st.pseudos->placeholder : st), _fonts(fonts) {
     const bool many = field.tag == "textarea";
     line_h = used_line_height(_st, fonts);
     _caret_h = &_st == &st ? line_h : used_line_height(st, fonts);

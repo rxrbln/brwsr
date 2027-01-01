@@ -664,6 +664,10 @@ public:
         else if (_p.use_count() != 1) _p = std::make_shared<T>(*_p);
         return *_p;
     }
+    RarePart& operator=(T v) {
+        _p = v == T{} ? nullptr : std::make_shared<T>(std::move(v));
+        return *this;
+    }
     bool same(const RarePart& o) const { return _p == o._p; }
     bool operator==(const RarePart& o) const { return _p == o._p || **this == *o; }
 
@@ -673,6 +677,23 @@ private:
         return none;
     }
     std::shared_ptr<T> _p;
+};
+
+struct ComputedStyle;
+// Of pseudo-elements that few elements have, when a rule is for them
+struct PseudoStyles {
+    std::shared_ptr<ComputedStyle> placeholder, first_letter;
+    std::shared_ptr<ComputedStyle> backdrop; // of an element in the top layer
+    std::shared_ptr<ComputedStyle> file_button; // of an <input type=file>
+
+    bool operator==(const PseudoStyles&) const = default;
+};
+
+// CSS Counters (Lists & Counters L3)
+struct CounterStyle {
+    std::vector<std::pair<std::string, int>> reset, increment, set;
+
+    bool operator==(const CounterStyle&) const = default;
 };
 
 struct GridStyle {
@@ -713,7 +734,7 @@ struct ComputedStyle {
     bool      pointer_events_none = false; // pointer-events: none (inherited)
     bool      visually_hidden = false; // clip or clip-path leave nothing of the box
     std::shared_ptr<const ClipPath> clip; // clip: rect(), for boxes out of flow only
-    ClipPath  clip_path;               // geometric clip-path: inset/circle/ellipse/polygon
+    RarePart<ClipPath> clip_path;      // geometric clip-path: inset/circle/ellipse/polygon
     std::shared_ptr<const FilterList> filters; // CSS filter functions in order, null for none
     std::shared_ptr<const ScrollStyle> scroll; // null for the initial values
     std::shared_ptr<const FilterList> backdrop_filters; // backdrop-filter, null for none
@@ -946,10 +967,7 @@ struct ComputedStyle {
     AnimationStyleRef animation;
     TransitionStyleRef transition;
 
-    // CSS Counters (Lists & Counters L3)
-    std::vector<std::pair<std::string, int>> counter_reset;
-    std::vector<std::pair<std::string, int>> counter_increment;
-    std::vector<std::pair<std::string, int>> counter_set;
+    RarePart<CounterStyle> counters;
     std::shared_ptr<const AnchorStyle> anchor; // null for the initial values
     std::shared_ptr<const std::vector<std::string>> quotes; // open and close for each level; empty: none, null: those of the language
 
@@ -959,9 +977,8 @@ struct ComputedStyle {
     // Generated pseudo-element styles (::before / ::after when content is set)
     std::shared_ptr<ComputedStyle> before_style;
     std::shared_ptr<ComputedStyle> after_style;
-    std::shared_ptr<ComputedStyle> placeholder_style, first_letter_style, marker_style; // when a rule is for it
-    std::shared_ptr<ComputedStyle> backdrop_style; // of an element in the top layer
-    std::shared_ptr<ComputedStyle> file_button_style; // of an <input type=file>
+    std::shared_ptr<ComputedStyle> marker_style; // when a rule is for it
+    RarePart<PseudoStyles> pseudos; // the others
 
     bool field_by_content = false; // field-sizing: content
     bool hide_empty_cells = false; // empty-cells: hide

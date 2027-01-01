@@ -412,7 +412,7 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     }
     if (prop == "quotes") return !st.quotes ? "auto" : st.quotes->empty() ? "none" : list(*st.quotes, " ", [](const std::string& q) { return css_string_text(q); });
     if (prop == "counter-reset" || prop == "counter-increment" || prop == "counter-set") {
-        const auto& counters = prop == "counter-reset" ? st.counter_reset : prop == "counter-set" ? st.counter_set : st.counter_increment;
+        const auto& counters = prop == "counter-reset" ? st.counters->reset : prop == "counter-set" ? st.counters->set : st.counters->increment;
         return counters.empty() ? "none" : list(counters, " ", [](const auto& c) { return c.first + " " + std::to_string(c.second); });
     }
     if (prop == "grid-auto-flow") return st.grid->auto_flow_col ? (st.grid->auto_flow_dense ? "column dense" : "column") : st.grid->auto_flow_dense ? "dense" : "row";
@@ -515,7 +515,7 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, const
         const auto& filters = prop == "filter" ? st.filters : st.backdrop_filters;
         if (filters) out = list(*filters, " ", [&](const FilterOp& op) { return filter(op, st.color); });
         else out.clear();
-    } else if (prop == "clip-path") out = clip_path(st.clip_path, font);
+    } else if (prop == "clip-path") out = clip_path(*st.clip_path, font);
     else if (prop == "object-fit") {
         static constexpr const char* kNames[] = {"fill", "cover", "contain", "none", "scale-down"};
         out = kNames[static_cast<size_t>(st.object_fit)];

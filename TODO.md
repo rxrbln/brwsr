@@ -16,7 +16,7 @@ Line numbers move, search for the names.
 Costs are instructions of the whole process (M = million, G = billion) or seconds of a load without a window.
 
 ### Layout and styles
-- [ ] **Rare groups of styles.** Boxes share the styles of their elements, but each element still has a whole `ComputedStyle` of 2.3 KB. Left: groups that few elements set (grid, clip-path, counters, pseudo-elements, transforms) behind copy-on-write pointers.
+- [ ] **Rare groups of styles.** A `ComputedStyle` has 1,440 bytes. Grid, clip-path, counters and rare pseudo-elements take one pointer each (`RarePart`). Transforms (about 160 bytes) could follow; the last step saved 2 to 5 MB on a page of 8,000 rows, so this has little weight.
 - [ ] **Incremental layout.** Every change that may move something lays out the whole page: 14,000 instructions for each element, about 140 M for 10,000 elements, more than the time of a frame. Scripts that change and measure in turn suffer most. In steps, each compared box by box with a full layout.
 - [ ] [checked] Changes of `lang`, `dir`, `accesskey`, `draggable`, `onclick` and unknown attributes lay out the whole page, although no rule asks for them. Needs a list of the attributes that layout does read.
 - [ ] The cache of font metrics (512 entries) is emptied as a whole when it is full.

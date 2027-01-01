@@ -1378,12 +1378,12 @@ void apply_counters(const ComputedStyle& st, CounterEnv& env, std::vector<Counte
             saves.push_back({name});
         }
     };
-    for (const auto& [name, value] : st.counter_reset) make(name, value);
-    for (const auto* list : {&st.counter_increment, &st.counter_set})
+    for (const auto& [name, value] : st.counters->reset) make(name, value);
+    for (const auto* list : {&st.counters->increment, &st.counters->set})
         for (const auto& [name, value] : *list) {
             if (!env.values.count(name)) make(name, 0);
             int& now = env.values[name].back();
-            now = list == &st.counter_set ? value : static_cast<int>(static_cast<unsigned>(now) + static_cast<unsigned>(value));
+            now = list == &st.counters->set ? value : static_cast<int>(static_cast<unsigned>(now) + static_cast<unsigned>(value));
         }
 }
 
@@ -1980,9 +1980,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ContainerName: reset(&S::container_names); break;
     case PropId::ContainerShorthand: reset(&S::container_type, &S::container_names); break;
     case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
-    case PropId::CounterReset: reset(&S::counter_reset); break;
-    case PropId::CounterIncrement: reset(&S::counter_increment); break;
-    case PropId::CounterSet: reset(&S::counter_set); break;
+    case PropId::CounterReset: reset_part(&S::counters, &CounterStyle::reset); break;
+    case PropId::CounterIncrement: reset_part(&S::counters, &CounterStyle::increment); break;
+    case PropId::CounterSet: reset_part(&S::counters, &CounterStyle::set); break;
     case PropId::Content: reset(&S::has_content, &S::content, &S::content_parts); break;
     case PropId::Width: reset(&S::width); break;
     case PropId::Height: reset(&S::height); break;
@@ -2945,12 +2945,12 @@ void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string
 
 // Whether an inset() covers the whole box, whatever its size
 void finalize_clip(ComputedStyle& s) {
-    if (s.clip && s.clip_path.kind == ClipPath::Kind::None && (s.position == Position::Absolute || s.position == Position::Fixed)) s.clip_path = *s.clip;
+    if (s.clip && s.clip_path->kind == ClipPath::Kind::None && (s.position == Position::Absolute || s.position == Position::Fixed)) s.clip_path = *s.clip;
     const auto covers = [](const Length& a, const Length& b) {
         const auto pct = [](const Length& l) { return l.unit == Length::Unit::Percent ? l.value : l.unit == Length::Unit::Px && l.value >= 0.0f ? 0.0f : -100.0f; };
         return pct(a) + pct(b) >= 100.0f;
     };
-    const ClipPath& c = s.clip_path;
+    const ClipPath& c = *s.clip_path;
     s.visually_hidden = c.kind == ClipPath::Kind::Inset && (covers(c.inset_t, c.inset_b) || covers(c.inset_l, c.inset_r));
 }
 
@@ -3971,12 +3971,12 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::CounterReset:
-        parse_counter_list(val, 0, st.counter_reset);
+        parse_counter_list(val, 0, st.counters.edit().reset);
         break;
     case PropId::CounterIncrement:
-        parse_counter_list(val, 1, st.counter_increment);
+        parse_counter_list(val, 1, st.counters.edit().increment);
         break;
-    case PropId::CounterSet: parse_counter_list(val, 0, st.counter_set); break;
+    case PropId::CounterSet: parse_counter_list(val, 0, st.counters.edit().set); break;
     case PropId::Quotes: parse_quotes(st, trim_view(val)); break;
     case PropId::AnchorName:
     case PropId::AnchorScope:
@@ -6267,7 +6267,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
             s.custom_props = std::move(custom);
             s.direction = direction;
-            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = s.marker_style = s.backdrop_style = s.file_button_style = nullptr;
+            s.before_style = s.after_style = s.marker_style = nullptr;
+            s.pseudos = PseudoStyles{};
             s.has_content = false;
             s.content.clear();
             s.content_parts.reset();
@@ -6687,7 +6688,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         set_animation_tree(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
         if ((st.display != Display::None || boxless_too) && !sprites) {
-            if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty() || !st.counter_set.empty())
+            if (rule_index.has_counters || !st.counters->reset.empty() || !st.counters->increment.empty() || !st.counters->set.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
                 set_content(content_expr, node, st, root_font, nullptr);
@@ -6764,7 +6765,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
                 if (ps->display == Display::None && !keep) return nullptr;
                 const auto place = pe == PseudoElement::Before ? &ComputedStyle::before_style : &ComputedStyle::after_style;
-                if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty() || !ps->counter_set.empty()) {
+                if (rule_index.has_counters || !ps->counters->reset.empty() || !ps->counters->increment.empty() || !ps->counters->set.empty()) {
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
                     if (!pcontent_expr.empty())
@@ -6775,11 +6776,12 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 }
                 return ps->has_content || keep ? ps : nullptr;
             };
-            if (node->tag == "input" || node->tag == "textarea") st.placeholder_style = build_pseudo(PseudoElement::Placeholder);
-            st.first_letter_style = build_pseudo(PseudoElement::FirstLetter);
+            const auto set_pseudo = [&](auto part, PseudoElement pe) { if (auto ps = build_pseudo(pe)) st.pseudos.edit().*part = std::move(ps); };
+            if (node->tag == "input" || node->tag == "textarea") set_pseudo(&PseudoStyles::placeholder, PseudoElement::Placeholder);
+            set_pseudo(&PseudoStyles::first_letter, PseudoElement::FirstLetter);
             if (st.display == Display::ListItem) st.marker_style = build_pseudo(PseudoElement::Marker);
-            if (node->top_layer) st.backdrop_style = build_pseudo(PseudoElement::Backdrop);
-            if (node->tag == "input" && ascii_ieq(node->attr("type"), "file")) st.file_button_style = build_pseudo(PseudoElement::FileButton);
+            if (node->top_layer) set_pseudo(&PseudoStyles::backdrop, PseudoElement::Backdrop);
+            if (node->tag == "input" && ascii_ieq(node->attr("type"), "file")) set_pseudo(&PseudoStyles::file_button, PseudoElement::FileButton);
             if (const auto bar = st.scrollbar_colors || st.scrollbar_width != ScrollbarWidth::Auto ? nullptr : build_pseudo(PseudoElement::Scrollbar)) { // the standard has precedence
                 const auto none = [](const Length& l) { return !l.is_auto() && l.value == 0.0f; };
                 st.scrollbar_hidden = bar->display == Display::None || none(bar->width) || none(bar->height);
@@ -6811,7 +6813,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &*old_style, &st);
     if (rule_index.has_counters && !counters_touched) {
         auto uses = [](const ComputedStyle& s) {
-            auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty() && c->counter_set.empty()); };
+            auto own = [](const ComputedStyle* c) { return c && !(c->counters->reset.empty() && c->counters->increment.empty() && c->counters->set.empty()); };
             return own(&s) || own(s.before_style.get()) || own(s.after_style.get());
         };
         counters_touched = uses(st) || uses(old_style);
@@ -8041,11 +8043,9 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     };
     if (same(a.before_style, b.before_style)) t.before_style = b.before_style;
     if (same(a.after_style, b.after_style)) t.after_style = b.after_style;
-    if (same(a.placeholder_style, b.placeholder_style)) t.placeholder_style = b.placeholder_style;
-    if (same(a.first_letter_style, b.first_letter_style)) t.first_letter_style = b.first_letter_style;
     if (same(a.marker_style, b.marker_style)) t.marker_style = b.marker_style;
-    if (same(a.backdrop_style, b.backdrop_style)) t.backdrop_style = b.backdrop_style;
-    if (same(a.file_button_style, b.file_button_style)) t.file_button_style = b.file_button_style;
+    const PseudoStyles &p = *a.pseudos, &q = *b.pseudos;
+    if (same(p.placeholder, q.placeholder) && same(p.first_letter, q.first_letter) && same(p.backdrop, q.backdrop) && same(p.file_button, q.file_button)) t.pseudos = b.pseudos;
     t.scrollbar_width = b.scrollbar_width;
     t.scrollbar_hidden = b.scrollbar_hidden;
     if (t == b) return StyleChange::None;

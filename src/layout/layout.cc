@@ -972,8 +972,8 @@ struct LayoutCtx {
     void add_file_parts(const Node* field, std::vector<const Node*>& out) const {
         const ComputedStyle& own = style_of(field);
         const bool item = is_flex_or_grid(own.display), many = field->has_attr("multiple");
-        if (own.file_button_style && own.file_button_style->display != Display::None)
-            out.push_back(stand_in_for(field, *own.file_button_style, StandIn::FileButton, item, many ? "Choose files" : "Choose file"));
+        if (own.pseudos->file_button && own.pseudos->file_button->display != Display::None)
+            out.push_back(stand_in_for(field, *own.pseudos->file_button, StandIn::FileButton, item, many ? "Choose files" : "Choose file"));
         ComputedStyle st;
         inherit_style(st, own);
         st.display = Display::Inline;
@@ -6795,8 +6795,8 @@ struct LayoutCtx {
             const ComputedStyle& st = style();
             const bool block = st.display == Display::Block || st.display == Display::ListItem;
             outer_letter = ctx.first_letter;
-            if (st.first_letter_style && st.display != Display::Inline) {
-                ctx.first_letter = st.first_letter_style.get();
+            if (st.pseudos->first_letter && st.display != Display::Inline) {
+                ctx.first_letter = st.pseudos->first_letter.get();
                 ctx.first_letter_of = node;
             } else if (!block || st.float_mode != FloatMode::None || ctx.is_out_of_flow(st)) {
                 ctx.first_letter = nullptr;
@@ -6916,7 +6916,7 @@ struct LayoutCtx {
             ctx.push_generated(batch, box.node, st.after_style);
             flush(nullptr, true);
             if (!floats_beside) add_generated(box.node, st.after_style, true);
-            if (st.first_letter_style) ctx.first_letter = nullptr;
+            if (st.pseudos->first_letter) ctx.first_letter = nullptr;
             else if (st.float_mode != FloatMode::None) ctx.first_letter = outer_letter;
             if (at_top) {
                 box.top_mar.add(mar);
@@ -7013,7 +7013,7 @@ struct LayoutCtx {
             const Node* n = top_nodes[i];
             const ComputedStyle& st = style_of(n);
             place(n, st, 2 * n->top_order + 1);
-            if (const auto& back = st.backdrop_style; back && back->display != Display::None) place(stand_in_for(n, *back, StandIn::Backdrop, false, {}), *back, 2 * n->top_order);
+            if (const auto& back = st.pseudos->backdrop; back && back->display != Display::None) place(stand_in_for(n, *back, StandIn::Backdrop, false, {}), *back, 2 * n->top_order);
         }
     }
 
@@ -7971,7 +7971,7 @@ struct LayoutCtx {
 };
 
 bool point_in_clip_path(float px, float py, const Rect& bb, const ComputedStyle& st) {
-    const auto& cp = st.clip_path;
+    const auto& cp = *st.clip_path;
     if (cp.kind == ClipPath::Kind::None) return true;
     if (bb.empty()) return false;
     auto res_x = [&](const Length& l) { return l.resolve(bb.w, st.font_size, 16.0f, bb.w, bb.h); };
@@ -8064,7 +8064,7 @@ bool hit_establishes_stacking_context(const LayoutBox& box, bool is_root, bool p
     if (st.position == Position::Fixed || st.position == Position::Sticky) return true;
     if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
-        st.backdrop_filters || st.clip_path.kind != ClipPath::Kind::None ||
+        st.backdrop_filters || st.clip_path->kind != ClipPath::Kind::None ||
         st.filters || st.mask)
         return true;
     return has_3d_context(box);
@@ -8312,7 +8312,7 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
         const auto& cst = *ch->style;
         if (cst.position != Position::Static || hit_establishes_stacking_context(*ch, false, pfg)) return false;
         if (!hit_visual_bounds_may_hit(*ch, px, py, 0.0f, 0.0f, true)) return false;
-        if (cst.clip_path.kind != ClipPath::Kind::None && !point_in_clip_path(px, py, ch->border_box, cst))
+        if (cst.clip_path->kind != ClipPath::Kind::None && !point_in_clip_path(px, py, ch->border_box, cst))
             return false;
         HitClip hc{};
         if (hit_box_clip(*ch, hc, false) && hit_clipped_by(hc, px, py)) return false;
@@ -8354,7 +8354,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             if (!to.invert(back) || !back.map(px, py)) return nullptr;
         }
     }
-    if (box.style->clip_path.kind != ClipPath::Kind::None &&
+    if (box.style->clip_path->kind != ClipPath::Kind::None &&
         !point_in_clip_path(px, py, box.border_box, box.style))
         return nullptr;
     if (!hit_visual_bounds_may_hit(box, px, py, sx, sy, in_fixed)) return nullptr;
