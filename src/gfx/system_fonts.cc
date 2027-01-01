@@ -178,6 +178,36 @@ FontFamilies font_families(const std::vector<SystemFont>& fonts) {
     return out;
 }
 
+std::vector<std::string> font_dirs(std::string_view conf, const std::string& home, const std::string& data_home, std::string_view data_dirs) {
+    std::vector<std::string> out;
+    const auto add = [&](std::string dir, const char* in = "") {
+        while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
+        dir += in;
+        if (dir.starts_with("/") && std::find(out.begin(), out.end(), dir) == out.end()) out.push_back(std::move(dir));
+    };
+    for (const char* dir : {"/usr/share/fonts", "/usr/local/share/fonts"}) add(dir);
+    if (!home.empty()) add(home, "/.fonts");
+    if (!data_home.empty()) add(data_home, "/fonts");
+    else if (!home.empty()) add(home, "/.local/share/fonts");
+    for (size_t at = 0; at < data_dirs.size();) {
+        const size_t end = std::min(data_dirs.find(':', at), data_dirs.size());
+        if (end > at) add(std::string(data_dirs.substr(at, end - at)), "/fonts");
+        at = end + 1;
+    }
+    for (size_t at = 0; (at = conf.find('<', at)) != std::string_view::npos;) {
+        const std::string_view rest = conf.substr(at);
+        const bool note = rest.starts_with("<!--");
+        size_t end = rest.find(note ? "-->" : ">");
+        if (end == std::string_view::npos) break;
+        at += end;
+        if (note || !(rest.starts_with("<dir>") || rest.starts_with("<dir ")) || rest.substr(0, end).find("xdg") != std::string_view::npos) continue;
+        const std::string dir(trim_view(rest.substr(end + 1, rest.find('<', end) - end - 1)));
+        if (!dir.starts_with("~")) add(dir);
+        else if (!home.empty()) add(home + dir.substr(1));
+    }
+    return out;
+}
+
 const std::vector<SystemFont>& system_fonts() {
     static const std::vector<SystemFont>* fonts = nullptr;
     if (fonts) return *fonts;
@@ -188,14 +218,17 @@ const std::vector<SystemFont>& system_fonts() {
 #elif defined(BRWSR_KRNL)
     dirs = {"/boot/fonts", "/usr/share/fonts"};
 #else
-    dirs = {"/usr/share/fonts", "/usr/local/share/fonts"};
-    if (const char* home = std::getenv("HOME"); home && *home) {
-        dirs.push_back(std::string(home) + "/.fonts");
-        dirs.push_back(std::string(home) + "/.local/share/fonts");
+    const auto env = [](const char* name) { const char* v = std::getenv(name); return std::string(v ? v : ""); };
+    std::string conf;
+    if (const std::unique_ptr<FILE, FileCloser> file(std::fopen("/etc/fonts/fonts.conf", "rb")); file) {
+        char part[4096];
+        for (size_t n; (n = std::fread(part, 1, sizeof part, file.get())) > 0;) conf.append(part, n);
     }
+    dirs = font_dirs(conf, env("HOME"), env("XDG_DATA_HOME"), env("XDG_DATA_DIRS"));
 #endif
     for (const std::string& d : dirs) scan(d, 0, files);
     std::sort(files.begin(), files.end()); // the same choice each time
+    files.erase(std::unique(files.begin(), files.end()), files.end());
     auto* list = new std::vector<SystemFont>();
     for (const std::string& f : files) read_system_font(f, *list);
     fonts = list;

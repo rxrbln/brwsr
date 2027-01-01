@@ -578,6 +578,16 @@ void test_auto_descriptors() {
     }
 }
 
+// As fontconfig has it
+void test_font_dirs() {
+    std::string all;
+    for (const std::string& d : font_dirs("<!-- <dir>/no</dir> --><fontconfig><dir>/usr/share/fonts</dir>\n<dir> /usr/X11/share/fonts/ </dir><dir prefix=\"xdg\">fonts</dir><dir>~/mine</dir><dirs>/no</dirs><dir>",
+                                          "/home/u", "", "/usr/share:/opt/gnome/share::/opt/gnome/share/"))
+        all += d + " ";
+    CHECK(all == "/usr/share/fonts /usr/local/share/fonts /home/u/.fonts /home/u/.local/share/fonts /opt/gnome/share/fonts /usr/X11/share/fonts /home/u/mine ");
+    CHECK(font_dirs("", "", "/data", "").back() == "/data/fonts" && font_dirs("<dir", "", "", ":").size() == 2);
+}
+
 // SVG 2, 11: text along a path, places of characters and textLength; the web font comes late. Values of Chromium
 void test_svg_text_path() {
     struct Case { const char* svg; int box[4], ink; }; // left, right, top, bottom and the dark pixels
@@ -1329,6 +1339,7 @@ void run_font_tests() {
     test_own_style();
     test_auto_descriptors();
     test_svg_text_path();
+    test_font_dirs();
     test_local_fonts();
     test_early_layout();
     test_script_fonts();
