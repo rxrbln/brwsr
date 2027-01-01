@@ -423,6 +423,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         if (owner_doc) {
             owner_doc->_has_iframes = true;
             if (connected) owner_doc->resources_dirty = true;
+            if (connected && key == "src") owner_doc->note_blob_frame(*this, value);
         }
     }
     if (owner_doc && connected) {
@@ -568,11 +569,17 @@ bool in_svg(const Node* n) {
     return n;
 }
 
+void Document::note_blob_frame(Node& frame, std::string_view src) {
+    std::erase_if(blob_frames, [&](const BlobFrame& b) { return !b.frame || b.frame == &frame; });
+    if (ascii_istarts_with(trim_view(src), "blob:") && !frame.has_attr("srcdoc")) blob_frames.push_back({&frame, frame.iframe_nav_gen, nullptr});
+}
+
 static bool is_media(const Node* n) { return n && (n->tag == "audio" || n->tag == "video"); }
 
 // HTML 4.8.11: it loads from then on, even if it leaves again, but it does not play outside of the document
 static void note_media(Node* n, bool came) {
     if (!n->owner_doc) return;
+    if (came && n->tag == "iframe") n->owner_doc->note_blob_frame(*n, n->attr("src"));
     if (is_media(n)) (came ? n->owner_doc->inserted_media : n->owner_doc->removed_media).emplace_back(n);
     else if (came && n->tag == "source" && is_media(n->parent) && !n->parent->has_attr("src")) n->owner_doc->inserted_media.emplace_back(n->parent);
 }

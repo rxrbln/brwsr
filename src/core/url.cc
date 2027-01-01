@@ -15,7 +15,7 @@ namespace brwsr {
 namespace {
 
 // What can be loaded without a host. All others need one, but for file:
-bool is_hostless(std::string_view scheme) { return scheme == "about" || scheme == "data" || scheme == "javascript"; }
+bool is_hostless(std::string_view scheme) { return scheme == "about" || scheme == "data" || scheme == "javascript" || scheme == "blob"; }
 
 void encode_query(const void* encoding, std::string_view query, std::string& bytes) {
     StreamEncoder encoder(*static_cast<const Encoding*>(encoding));

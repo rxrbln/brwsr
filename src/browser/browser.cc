@@ -1054,6 +1054,7 @@ void Browser::start_navigation(PendingNavigation nav, const Node& from, std::str
     if (to == Navigable::Blocked) return log_console("[security] Blocked navigation of a frame to " + nav.url.str());
     nav.referrer_policy = element_referrer_policy(from, client_referrer_policy(client));
     if (to == Navigable::Frame) return navigate_frame(*frame, nav, client);
+    if (nav.url.scheme == "blob") return log_console("blob: addresses can be shown in frames only: " + nav.url.str());
     if (to == Navigable::Page && nav.kind == PendingNavigation::Kind::Get && nav.fragment && same_document(nav.url)) return go_to_fragment(nav.url, false);
     nav.new_tab = to == Navigable::NewTab;
     const auto policy = nav.referrer_policy;
@@ -1099,6 +1100,7 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
         fn.req.headers.emplace_back("Content-Type", nav.content_type);
     }
     fn.client_document = client_document;
+    if (nav.url.scheme == "blob") fn.file = _js.read_blob(client_document, nav.url.str(false));
     fn.nav_gen = ++frame.iframe_nav_gen;
     _frame_navs[frame.id] = std::move(fn);
     _doc->resources_dirty = true;
@@ -1721,7 +1723,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return;
         }
         Url target = Url::resolve(this->base_url(), trim_view(url));
-        if (!target.valid || is_javascript_url(url) || !is_url_allowed_from(_current_url, target)) return;
+        if (!target.valid || is_javascript_url(url) || target.scheme == "blob" || !is_url_allowed_from(_current_url, target)) return;
         _pending_nav = {};
         _pending_nav.kind = PendingNavigation::Kind::Get;
         _pending_nav.url = std::move(target);
@@ -7589,8 +7591,20 @@ struct Browser::PendingFrame {
     std::shared_ptr<const HttpResponse> response;
     std::string script; // of a javascript: address
     std::optional<DocumentCsp> policies; // of the document that it came from
+    void show(const BlobFile* file); // in place of an answer from the network
     void refuse(); // for an address that fails or is refused: an empty document of no origin, which has a load event
 };
+
+void Browser::PendingFrame::show(const BlobFile* file) {
+    if (!file) return refuse();
+    auto res = std::make_shared<HttpResponse>();
+    res->status = 200;
+    res->final_url = url;
+    res->body.assign(file->bytes.begin(), file->bytes.end());
+    res->content_type = file->type;
+    res->headers["x-content-type-options"] = "nosniff"; // without a type it is text
+    response = std::move(res);
+}
 
 void Browser::PendingFrame::refuse() {
     html = kBlank;
@@ -7660,6 +7674,7 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
             item.client_document = nav->second.client_document;
             item.url = item.req.url;
             if (item.url.scheme == "about") item.html = kBlank;
+            else if (item.url.scheme == "blob") item.show(nav->second.file.get());
         } else if (n->has_attr("srcdoc")) {
             item.key = "srcdoc:" + std::string(n->attr("srcdoc"));
             if (there && loaded->second.loaded_key == item.key && loaded->second.loaded_nav_gen == n->iframe_nav_gen) return true;
@@ -7676,8 +7691,9 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
             else if (is_javascript_url(raw)) item.script = javascript_url_code(raw);
             else if (item.url.valid && shown_around(host.frame, item.url)) return true;
             else if (!may_frame(*n, client, item.url)) item.refuse();
+            else if (item.url.scheme == "blob") item.show(take_frame_blob(*n, item.url).get());
         }
-        item.need_fetch = item.html.empty() && item.script.empty();
+        item.need_fetch = item.html.empty() && item.script.empty() && !item.response;
         if (item.need_fetch && !allow_remote) {
             _frames_left = true;
             return true;
@@ -7731,6 +7747,16 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
     };
     if (mono_ms() < deadline) fetch(false, 6);
     if (deadline - mono_ms() >= 1500) fetch(true, 4);
+}
+
+std::shared_ptr<const BlobFile> Browser::take_frame_blob(Node& frame, const Url& url) {
+    std::shared_ptr<const BlobFile> file;
+    std::erase_if(frame.owner_doc->blob_frames, [&](const Document::BlobFrame& b) {
+        if (b.frame != &frame) return false;
+        if (b.nav_gen == frame.iframe_nav_gen) file = b.file;
+        return true;
+    });
+    return file ? file : _js.read_blob(node_document_id(frame), url.str(false));
 }
 
 // The document around it says which frames it holds, and about:blank is asked for nowhere
@@ -7790,6 +7816,8 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
             return false;
         }
         if (item.navigated) item.response = _http.fetch_shared(item.req, 8);
+    }
+    if (item.need_fetch || item.response) {
         const HttpResponse* res = item.response.get();
         if (!item.node || (res && (res->status == 204 || res->status == 205))) return false;
         if (res && res->final_url.valid) item.url = res->final_url;
@@ -7801,7 +7829,7 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
         } else {
             const Document& around = *item.node->owner_doc;
             const Url& client = client_url(_js.responsible_document_id(around));
-            const bool same_origin = client.valid && item.sandbox.allows("allow-same-origin") && item.url.origin() == client.origin();
+            const bool same_origin = client.valid && item.sandbox.allows("allow-same-origin") && (item.url.scheme == "blob" || item.url.origin() == client.origin());
             item.html = page_markup(*res, item.url, item.encoding, same_origin ? around.encoding : Encoding::None);
             if (const auto rit = res->headers.find("referrer-policy"); rit != res->headers.end()) item.referrer_policy = parse_referrer_policy(rit->second);
             if (const auto cit = res->headers.find("content-security-policy"); cit != res->headers.end()) item.csp = cit->second;
@@ -7847,9 +7875,9 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
     const uint32_t blank_owner = item.navigated ? item.client_document : _js.blank_frame_owner(*n);
     n->iframe_doc = std::shared_ptr<Document>(std::move(sdoc));
     const std::shared_ptr<Document> doc = st.doc_keepalive = n->iframe_doc;
-    // about:blank and about:srcdoc have the origin of another document, a sandboxed frame an opaque one
+    // about:blank, about:srcdoc and blob: have the origin of another document, a sandboxed frame an opaque one
     const bool inherits = srcdoc || st.url.scheme == "about";
-    const Url frame_url = !item.sandbox.allows("allow-same-origin") ? Url{} : inherits ? client_url(blank_owner) : st.url;
+    const Url frame_url = !item.sandbox.allows("allow-same-origin") ? Url{} : inherits || st.url.scheme == "blob" ? client_url(blank_owner) : st.url;
     _frame_urls[doc->root->id] = frame_url;
     // HTML "policy container": a document without an address of its own has the policies of the one that made it
     DocumentCsp csp{nullptr, st.url.origin()};
@@ -11729,6 +11757,7 @@ void Browser::follow_link(NodeRef link, bool by_script) {
     nav.url = Url::resolve(document_base(*link), raw_href);
     nav.fragment = raw_href.find('#') != std::string_view::npos;
     if (!nav.url.valid) return;
+    if (nav.url.scheme == "blob" && link->has_attr("download")) return log_console("blob: addresses cannot be downloaded yet: " + nav.url.str());
     const Node* frame = containing_frame(link->owner_doc);
     if (link->has_attr("download")) {
         // A frame needs the user for it

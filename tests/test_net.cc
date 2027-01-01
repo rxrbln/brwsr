@@ -2730,6 +2730,44 @@ void test_open_named_window() {
         CHECK(line_in(got, line));
 }
 
+// Frames with blob: addresses; the values are those of Chromium
+void test_blob_frames() {
+    std::string other;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 9, "GET /far ") == 0) return html("<script>addEventListener('message', e => { const f = document.createElement('iframe'); f.onload = () => { let s; try { s = f.contentDocument.body.textContent; } catch (e) { s = e.name; } parent.postMessage('stolen ' + s, '*'); }; f.src = e.data; document.body.append(f); });</script><body>");
+        return html("<meta charset=utf-8><body><script>const OTHER = '" + other + R"HTML(', url = (s, t) => URL.createObjectURL(new Blob([s], { type: t })), wait = ms => new Promise(r => setTimeout(r, ms));
+            const text = f => { try { return f.contentDocument.body.innerHTML; } catch (e) { return e.name; } };
+            const frame = (u, then, set) => new Promise(r => { const f = document.createElement('iframe'); if (set) set(f); f.onload = () => r(f); f.src = u; document.body.append(f); if (then) then(f, u); });
+            onload = async () => {
+              const u = url('<p id=h>ä</p>', 'text/html'), f = await frame(u + '#h'), w = f.contentWindow;
+              console.log('page ' + text(f) + ' ' + [w.location.href === u + '#h', f.contentDocument.URL === u + '#h', w.location.origin === origin, w.origin === origin, f.contentDocument.baseURI.startsWith(u), f.contentDocument.referrer === location.href]);
+              console.log('plain ' + text(await frame(url('<b>x</b>', 'text/plain'))).replace(/<pre.*?>/, '<pre>'));
+              console.log('no type ' + text(await frame(url('<!doctype html><p>x', ''))).replace(/<pre.*?>/, '<pre>'));
+              console.log('revoked ' + text(await frame(url('<p>r', 'text/html'), (f, u) => URL.revokeObjectURL(u))));
+              console.log('unknown ' + (await frame('blob:' + origin + '/0')).contentDocument);
+              { const u = url('<p>late', 'text/html'), f = document.createElement('iframe'); f.src = u; URL.revokeObjectURL(u); document.body.append(f); await wait(300); console.log('before insertion ' + f.contentDocument); }
+              { const u = url('<p>markup', 'text/html'), d = document.createElement('div'); document.body.append(d); d.innerHTML = '<iframe src="' + u + '"></iframe>'; URL.revokeObjectURL(u); await wait(300); console.log('markup ' + text(d.firstChild)); }
+              { document.cookie = 'c=1'; const told = new Promise(r => { window.told = r; }); await frame(url('<a href=x></a><script>parent.told(document.querySelector("a").href + " " + location.protocol + " " + document.cookie + " " + (parent.document === top.document) + " " + document.readyState)<\/script>', 'text/html')); console.log('script ' + await told); }
+              { const message = new Promise(r => addEventListener('message', e => r(e.data + ' ' + e.origin), { once: true })); const f = await frame(url('<script>parent.postMessage("boxed " + origin, "*")<\/script>', 'text/html'), null, f => f.setAttribute('sandbox', 'allow-scripts')); console.log(await message + ' ' + f.contentDocument); }
+              { const f = await frame(url('<iframe srcdoc="<p>deep"></iframe>', 'text/html')); console.log('deep ' + text(f.contentDocument.querySelector('iframe'))); }
+              { const a = document.createElement('a'), f = document.createElement('iframe'); f.name = 'link'; document.body.append(f, a); a.target = 'link'; a.href = url('<p>by link', 'text/html'); a.click(); URL.revokeObjectURL(a.href); await wait(300); console.log('link ' + text(f));
+                let u = url('<p>by location', 'text/html'); f.contentWindow.location = u; URL.revokeObjectURL(u); await wait(300); console.log('location ' + text(f));
+                u = url('<p>by open', 'text/html'); open(u, 'link'); URL.revokeObjectURL(u); await wait(300); console.log('open ' + text(f)); }
+              { const u = url('<p>secret', 'text/html'), far = await frame(OTHER + '/far'); const message = new Promise(r => addEventListener('message', e => r(e.data), { once: true })); far.contentWindow.postMessage(u, '*'); console.log(await message); }
+              console.log('finished');
+            };</script>)HTML");
+    });
+    other = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const std::string& line : std::initializer_list<std::string>{"page <p id=\"h\">ä</p> true,true,true,true,true,true", "plain <pre>&lt;b&gt;x&lt;/b&gt;</pre>", "no type <pre>&lt;!doctype html&gt;&lt;p&gt;x</pre>", "revoked <p>r</p>",
+                                                                      "unknown null", "before insertion null", "markup <p>markup</p>", "script x blob: c=1 true loading", "boxed null null null", "deep <p>deep</p>", "link <p>by link</p>",
+                                                                      "location <p>by location</p>", "open <p>by open</p>", "stolen TypeError", "finished"})
+        CHECK(line_in(got, line.c_str()));
+}
+
 // fetch() and XMLHttpRequest of a page on 127.0.0.1 to a server on localhost
 void test_page_fetch() {
     TestServer other(cors_site);
@@ -4825,6 +4863,7 @@ void run_net_tests() {
     test_blank_navigation_owner();
     test_frame_location();
     test_open_named_window();
+    test_blob_frames();
     test_blank_link_owner();
     test_page_fetch();
     test_resource_entries();

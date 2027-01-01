@@ -389,6 +389,7 @@ public:
     void run_scroll_steps();
     bool script_running() const;
     bool resolve_blob_url(std::string_view url, std::string& out_data);
+    std::shared_ptr<const BlobFile> read_blob(uint32_t document, const std::string& url); // for a document; null if its origin has no such address
     void set_current_script(Node* script_node);
     Node* current_script() const;
     void note_external_script(const Document* doc, bool runs);

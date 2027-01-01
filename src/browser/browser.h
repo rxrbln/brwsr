@@ -465,6 +465,7 @@ private:
     ResourceScope resource_scope(uint32_t frame);
     ResourceScope resource_scope(const Node* node);
     bool may_frame(const Node& frame, const Url& client, const Url& url);
+    std::shared_ptr<const BlobFile> take_frame_blob(Node& frame, const Url& url);
     std::vector<ResourceScope> resource_scopes();
     // Adds the sheets of `keys` to `out`, each behind those that it imports; `own` holds them, null is the cache of the page.
     // False = some are not there yet, because `fetch` was not allowed
@@ -963,6 +964,7 @@ private:
         uint32_t nav_gen = 0;
         uint32_t client_document = 0;
         HttpRequest req;
+        std::shared_ptr<const BlobFile> file; // of a blob: address
     };
     std::unordered_map<uint32_t, FrameNavigation> _frame_navs; // by iframe id
     struct PendingNavigation;

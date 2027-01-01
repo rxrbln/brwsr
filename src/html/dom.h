@@ -426,6 +426,11 @@ struct SourcePlace {
     uint32_t line = 0, column = 0;
 };
 
+// What a blob: address stands for
+struct BlobFile {
+    std::string bytes, type;
+};
+
 struct Document {
     // Element-id index declared before `root` so `root` tears down first
     uint64_t _names_gen = 1; // raised when an element with an id or a name joins, leaves or changes
@@ -510,6 +515,13 @@ struct Document {
     std::vector<InsertedScript> inserted_scripts; // those that did not run yet
     std::vector<std::string> inserted_policies;   // of <meta http-equiv=content-security-policy>, not in force yet
     uint32_t policy_count = 0;                    // all that came so far
+    struct BlobFrame {
+        NodeRef frame;
+        uint32_t nav_gen;
+        std::shared_ptr<const BlobFile> file; // if the address was revoked since
+    };
+    std::vector<BlobFrame> blob_frames;  // <iframe> that asked for a blob: address and did not load it yet
+    void note_blob_frame(Node& frame, std::string_view src);
     std::vector<NodeRef> inserted_media; // <audio> and <video> that came in, or got a <source>, and have to load
     std::vector<NodeRef> removed_media;  // that have to pause
     std::vector<NodeRef> image_changes;  // <img> with a new source, and those that came into a tree outside of the document

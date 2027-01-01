@@ -9214,6 +9214,7 @@ R"JS(
       const s = String(u || '');
       _H.__brwsr_media_sources.delete(s);
       if (typeof _H.__brwsr_mse_revoke_url === 'function') _H.__brwsr_mse_revoke_url(s);
+      _H.__brwsr_blob_revoked(s);
       _H.__brwsr_blob_urls.delete(s);
       _H.__brwsr_blob_objs.delete(s);
     };
@@ -20571,6 +20572,29 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_frame_navigated"));
 
+    // Frames that asked for the address before still load it
+    set_hook(b, rt, "__brwsr_blob_revoked", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || br->detached || !argc) return JS_UNDEF;
+        const std::string url = r->toString(a[0]);
+        std::vector<Document::BlobFrame*> waiting;
+        const auto find_in = [&](Document* doc) {
+            if (doc) for (Document::BlobFrame& wait : doc->blob_frames) {
+                const std::string_view src = wait.frame && !wait.file ? trim_view(wait.frame->attr("src")) : std::string_view();
+                if (src.substr(0, src.find('#')) == url) waiting.push_back(&wait);
+            }
+        };
+        const auto find_by = [&](const DomBridge& b) {
+            find_in(b.doc);
+            for (const auto& [id, frame] : b.iframe_root_to_el) if (frame) find_in(frame->iframe_doc.get());
+        };
+        find_by(*br);
+        each_with_origin(br, [&](const DomBridge& other, const std::string&) { find_by(other); });
+        const auto file = waiting.empty() ? nullptr : std::make_shared<BlobFile>();
+        if (file && blob_of_runtime(br, url, file->bytes, &file->type)) for (Document::BlobFrame* wait : waiting) wait->file = file;
+        return JS_UNDEF;
+    }, "__brwsr_blob_revoked"));
+
     set_hook(b, rt, "__brwsr_frame_fragment", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = br && !br->detached && !br->placing_frame && argc >= 2 ? unwrap_node(r, a[0]) : nullptr;
@@ -26719,6 +26743,12 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
     }
 }
 
+std::shared_ptr<const BlobFile> JsEngine::read_blob(uint32_t document, const std::string& url) {
+    DomBridge* b = document ? _impl->state.bridge_of(document) : _impl->state.page;
+    auto file = std::make_shared<BlobFile>();
+    return b && find_blob(b, url, file->bytes, &file->type) ? file : nullptr;
+}
+
 bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
     if (!ascii_istarts_with(url, "blob:")) return false;
     for (const auto& state : _impl->runtimes.all())
@@ -28491,6 +28521,7 @@ void JsEngine::scroll_ended(Node*) {}
 void JsEngine::run_scroll_steps() {}
 bool JsEngine::script_running() const { return false; }
 bool JsEngine::resolve_blob_url(std::string_view, std::string&) { return false; }
+std::shared_ptr<const BlobFile> JsEngine::read_blob(uint32_t, const std::string&) { return nullptr; }
 void JsEngine::set_current_script(Node*) {}
 void JsEngine::report_script_error(bool, const Node*) {}
 Node* JsEngine::current_script() const { return nullptr; }
