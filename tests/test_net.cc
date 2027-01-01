@@ -3259,6 +3259,33 @@ void test_script_removed_at_once() {
     for (const char* line : {"ran /first", "load /first", "ran /one", "load /one", "ran /two", "load /two", "error /none"}) CHECK(line_in(got, line));
 }
 
+// Elements that were removed while they load get their events, although no script refers to them
+void test_loading_elements_stay() {
+    std::string wav("RIFF\x24\x1f\0\0WAVEfmt \x10\0\0\0\1\0\1\0\x40\x1f\0\0\x40\x1f\0\0\1\0\x08\0data\0\x1f\0\0", 44);
+    wav.append(0x1f00, '\x80');
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 9, "GET /page") == 0)
+            return html("<body><script>const add = (tag, src, name, on) => { let el = document.createElement(tag); if (tag === 'video') { document.body.insertAdjacentHTML('beforeend', '<video src=' + src + '></video>'); el = document.body.lastChild; } el.addEventListener(on, () => console.log(name)); if (tag === 'script') { el.async = true; el.src = src; document.body.append(el); } };"
+                        "onload = () => setTimeout(() => { add('script', '/one', 'script', 'load'); add('script', '/none', 'no script', 'error'); add('video', '/sound', 'sound', 'loadedmetadata');"
+                        "setTimeout(() => { document.body.textContent = ''; console.log('removed'); }, 100); }, 20);</script>");
+        ::usleep(500000);
+        if (req.compare(0, 8, "GET /one") == 0) return std::string("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 10\r\n\r\nvar x = 1;");
+        if (req.compare(0, 10, "GET /sound") == 0) return "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " + std::to_string(wav.size()) + "\r\n\r\n" + wav;
+        return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+    });
+    Browser b(800, 600, false); // only an interactive one loads scripts and media while the page runs
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    std::string got;
+    const char* const lines[] = {"removed", "script", "no script", "sound"};
+    for (int i = 0; i < 200 && !std::all_of(std::begin(lines), std::end(lines), [&](const char* l) { return got.find("\n" + std::string(l) + "\n") != std::string::npos; }); ++i) {
+        b.js_engine().runtimes_are_separate(); // collects
+        got = console_until(b, "\n");
+    }
+    for (const char* line : lines) CHECK(line_in(got, line));
+    CHECK(got.find("\nremoved\n") < got.find("\nscript\n") && got.find("\nremoved\n") < got.find("\nsound\n"));
+}
+
 // The address of a collected wrapper may go to any new object: that one must not stand for the node
 void test_node_identity_after_gc() {
     TestServer srv([](const std::string&) {
@@ -3271,15 +3298,14 @@ let live = document.createElement('p'), round = 0, wrong = 0; live.textContent =
 const step = () => {
   for (let i = 0; i < 5000; ++i) {
     const e = document.createElement('i'); e.textContent = 'node'; e.style.color = 'red'; e.classList.add('x'); e.dataset.k = 'v';
-    home.appendChild(e);
-    if (i % 50 === 0) refs.push(new WeakRef(e));
+    if (i % 2) home.appendChild(e); else if (i % 50 === 0) refs.push(new WeakRef(e));
   }
   for (let i = 0; i < 60000; ++i) ({ a: [i], b: {} });
   for (let i = 0; i < 20000; ++i) { const o = i % 2 ? {} : { x: i }; plain.push(o); }
   if (++round < 12) return setTimeout(step, 1);
   for (const o of plain) if (is(o)) ++wrong;
   console.log('collected ' + (refs.filter(r => !r.deref()).length > 0));
-  console.log('wrong ' + wrong + ' live ' + is(live)); console.log('nodes ' + (home.childNodes.length === 60000 && is(home.lastChild)));
+  console.log('wrong ' + wrong + ' live ' + is(live)); console.log('nodes ' + (home.childNodes.length === 30000 && is(home.lastChild)));
   console.log('finished');
 };
 step();
@@ -4125,6 +4151,7 @@ void run_net_tests() {
     test_frame_requests();
     test_node_identity_after_gc();
     test_script_removed_at_once();
+    test_loading_elements_stay();
     test_closed_shadow_root();
     test_media_src();
     test_ready_states();

@@ -1669,6 +1669,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         _pending_nav.push_history = !replace;
         set_pending_nav_client(_js.active_document_id());
     });
+    _js.set_busy_nodes_handler([this](std::vector<uint32_t>& ids) { busy_nodes(ids); });
     _js.set_media_op_handler([this](Node* n, std::string_view op, std::string_view arg) -> std::string {
         if (!n) return {};
         MediaElementPlayer* mp = ensure_media_player(n);
@@ -4111,6 +4112,8 @@ size_t Browser::fire_sheet_events(Document& doc, size_t& seen) {
         return true;
     }, false);
     if (events.empty()) return 0;
+    const LoadingNodes loading(*this);
+    for (const Event& event : events) _loading_nodes.push_back(event.node->id);
     const uint32_t frame = resource_scope(doc.root.get()).frame;
     const auto sync = [&] {
         if (!frame) {
@@ -4863,6 +4866,10 @@ bool Browser::drain_async_fetches() {
         scope.doc->dirty_layout = _doc->dirty_paint = true;
     }
 
+    const LoadingNodes loading(*this);
+    for (const auto& rm : ready_media) _loading_nodes.push_back(rm.meta.node_id);
+    for (const auto& rs : ready_scripts) _loading_nodes.push_back(rs.meta.node_id);
+
     // Complete non-blocking interactive media fetches
     if (!ready_media.empty() && _doc) {
         for (auto& rm : ready_media) {
@@ -5065,6 +5072,8 @@ bool Browser::run_inline_script(Node* script) {
     std::string err;
     bool ok;
     const NodeRef around = _js.current_script();
+    const LoadingNodes outer(*this);
+    if (around) _loading_nodes.push_back(around->id);
     _js.set_current_script(script);
     if (frame) {
         const std::string url = shown->url.str(); // the script can remove the frame
@@ -5423,6 +5432,8 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
             }
         }
 
+        const LoadingNodes loading(*this);
+        for (const ScriptSlot& slot : slots) _loading_nodes.push_back(slot.node_id);
         if (!blocking_only) events = fire_sheet_events(*_doc, _sheet_events_seen);
 
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) {
@@ -7019,6 +7030,9 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
         const uint32_t client_id = _js.responsible_document_id(*cur_n->iframe_doc);
         const Url client = client_url(client_id);
         std::unordered_map<uint32_t, std::string> script_urls; // as requested
+        const LoadingNodes loading(*this);
+        for (const auto& s : scripts)
+            if (s.node) _loading_nodes.push_back(s.node->id);
         for (const auto& s : scripts) {
             const Node* sc = s.node;
             if (!sc || !s.has_src) continue;
@@ -7608,6 +7622,27 @@ void Browser::draw_frame(Node& n, IframeState& st) {
     n.media_image = std::move(img);
     sdoc->dirty_paint = false;
     n.owner_doc->dirty_paint = _doc->dirty_paint = true;
+}
+
+void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
+    ids = _loading_nodes;
+    const auto add = [&](const NodeRef& n) { if (n) ids.push_back(n->id); };
+    const auto add_waiting = [&](const Document& d) {
+        for (const auto& s : d.inserted_scripts) add(s.node);
+    };
+    if (_doc) add_waiting(*_doc);
+    for (const auto& kv : _iframes)
+        if (kv.second.doc_keepalive) add_waiting(*kv.second.doc_keepalive);
+    add(_js.current_script());
+    for (const auto& kv : _pending_async_scripts) ids.push_back(kv.second.node_id);
+    for (const auto& kv : _pending_async_media) ids.push_back(kv.second.node_id);
+    for (const auto& kv : _attached_streams) ids.push_back(kv.first);
+    for (const auto& kv : _media_players)
+        if (kv.second && (!kv.second->paused || (kv.second->is_live_stream() && kv.second->ready_state == 0 && kv.second->network_state == 2))) ids.push_back(kv.first);
+    for (const NodeRef& n : {_dnd.candidate, _dnd.source, _dnd.current_target}) add(n);
+    for (const auto& t : _touches) add(t.target);
+    for (const NodeRef& n : _script_links) add(n);
+    if (_scrubbing_media) ids.push_back(_scrubbing_media->id);
 }
 
 MediaElementPlayer* Browser::ensure_media_player(Node* node) {

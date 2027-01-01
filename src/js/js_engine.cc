@@ -381,6 +381,8 @@ struct DomBridge {
     std::vector<Scrolled> scrolled; // for the next frame
     bool viewport_resized = false, viewport_scrolled = false; // events of visualViewport for the next frame
     JsEngine::MediaOpHandler* media_op_handler = nullptr;
+    JsEngine::BusyNodesHandler* busy_nodes = nullptr;
+    std::shared_ptr<struct RemovedTrees> removed_trees; // while a collection runs
     JsEngine::MediaAppendHandler* media_append_handler = nullptr;
     JsEngine::AudioDecodeHandler* audio_decode_handler = nullptr;
     JsEngine::AudioPushHandler* audio_push_handler = nullptr;
@@ -428,8 +430,14 @@ struct DomBridge {
     std::unordered_map<uint32_t, JSObject*> node_wrappers;
     // Which node an object stands for, by address: scripts can neither see nor change it. Pruned in every GC sweep
     enum class Bound : uint8_t { Node, Style, Dataset, ClassList };
-    struct Binding { uint32_t nid = 0; Bound kind = Bound::Node; const char* attr = "class"; }; // attr: of a DOMTokenList
+    // attr: of a DOMTokenList; at: its place in page_objects, or its tree while a collection runs
+    struct Binding { uint32_t nid = 0; Bound kind = Bound::Node; const char* attr = "class"; uint32_t at = 0; };
     std::unordered_map<const JSObject*, Binding> bound_objects;
+    // Those that live as long as their node is in the page; a collection looks nothing up for them. The others are loose
+    std::vector<JSObject*> page_objects, loose_objects;
+    void bind(JSObject* o, uint32_t nid, Bound kind, const char* attr = "class") {
+        if (bound_objects.insert_or_assign(o, Binding{nid, kind, attr}).second) loose_objects.push_back(o);
+    }
     std::unordered_map<uint32_t, JSObject*> iframe_doc_wrappers;
     std::unordered_map<uint32_t, Node*>     iframe_root_to_el;
     struct IframeDocUrlEntry {
@@ -551,6 +559,7 @@ struct RuntimeState {
         bridge.workers.clear();
         if (rt) {
             rt->hostMarkRoots = nullptr;
+            rt->hostMarkStep = nullptr;
             rt->hostPostGcSweep = nullptr;
             rt->hostUnhandledRejection = nullptr;
             rt->hostMarkData = nullptr;
@@ -1586,6 +1595,7 @@ std::unique_ptr<Node> clone_node(DomBridge* br, Document* doc, Document* owner, 
         work.pop_back();
         if (from->is_element() && from->tag == "template" && from->template_content) {
             to->template_content = copy_one(from->template_content.get());
+            to->template_content->template_host = to;
             work.emplace_back(from->template_content.get(), to->template_content.get());
         }
         for (const auto& ch : from->children) work.emplace_back(ch.get(), to->append_child(copy_one(ch.get())));
@@ -2461,9 +2471,9 @@ JSVal make_style_proxy(DomBridge* b, uint32_t nid) {
     JSVal roots[2] = {fromPtr(TAG_OBJ, target), fromPtr(TAG_OBJ, b->style_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
-    b->bound_objects[target] = {nid, DomBridge::Bound::Style};
+    b->bind(target, nid, DomBridge::Bound::Style);
     JSVal res = rt->construct(rt->globals[b->gid_proxy], roots, 2);
-    if (isTag(res, TAG_OBJ)) b->bound_objects[asPtr<JSObject>(res)] = {nid, DomBridge::Bound::Style};
+    if (isTag(res, TAG_OBJ)) b->bind(asPtr<JSObject>(res), nid, DomBridge::Bound::Style);
     rt->gcTop = gf.prev;
     return res;
 }
@@ -2474,9 +2484,9 @@ JSVal make_dataset_proxy(DomBridge* b, uint32_t nid) {
     JSVal roots[2] = {fromPtr(TAG_OBJ, target), fromPtr(TAG_OBJ, b->dataset_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
-    b->bound_objects[target] = {nid, DomBridge::Bound::Dataset};
+    b->bind(target, nid, DomBridge::Bound::Dataset);
     JSVal res = rt->construct(rt->globals[b->gid_proxy], roots, 2);
-    if (isTag(res, TAG_OBJ)) b->bound_objects[asPtr<JSObject>(res)] = {nid, DomBridge::Bound::Dataset};
+    if (isTag(res, TAG_OBJ)) b->bind(asPtr<JSObject>(res), nid, DomBridge::Bound::Dataset);
     rt->gcTop = gf.prev;
     return res;
 }
@@ -2487,9 +2497,9 @@ JSVal make_token_list(DomBridge* b, uint32_t nid, const char* attr) {
     JSVal roots[2] = {fromPtr(TAG_OBJ, cl), fromPtr(TAG_OBJ, b->classlist_handler)};
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
-    b->bound_objects[cl] = {nid, DomBridge::Bound::ClassList, attr};
+    b->bind(cl, nid, DomBridge::Bound::ClassList, attr);
     JSVal res = rt->construct(rt->globals[b->gid_proxy], roots, 2);
-    if (isTag(res, TAG_OBJ)) b->bound_objects[asPtr<JSObject>(res)] = {nid, DomBridge::Bound::ClassList, attr};
+    if (isTag(res, TAG_OBJ)) b->bind(asPtr<JSObject>(res), nid, DomBridge::Bound::ClassList, attr);
     rt->gcTop = gf.prev;
     return res;
 }
@@ -3433,7 +3443,7 @@ JSVal wrap_node(DomBridge* b, Node* n) {
     b->wrapping_node_id = n->id;
     JSObject* o = rt->newObject(0, proto);
     if (n->tag == "form" && n->is_element()) rt->makeHostNamed(o);
-    b->bound_objects[o] = {n->id, DomBridge::Bound::Node};
+    b->bind(o, n->id, DomBridge::Bound::Node);
     b->node_wrappers[n->id] = o;
     b->wrapping_node_id = prev_wrapping;
     return fromPtr(TAG_OBJ, o);
@@ -3931,23 +3941,9 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std
     return p;
 }
 
-// A script which read el.on<type> may keep the function: its wrapper then lives as long as one with expandos.
-bool inline_handler_was_read(JSRuntime* rt, const DomBridge* b, JSObject* wrapper) {
-    JSVal table = rt->getObjProp(wrapper, b->pid_inline);
-    return isTag(table, TAG_OBJ) && rt->getObjProp(asPtr<JSObject>(table), b->pid_inline) == JS_TRUE;
-}
-
-void set_inline_handler_read(JSRuntime* rt, const DomBridge* b, JSObject* wrapper, bool read) {
-    JSVal table = rt->getObjProp(wrapper, b->pid_inline);
-    if (isTag(table, TAG_OBJ)) rt->setObjProp(asPtr<JSObject>(table), b->pid_inline, read ? JS_TRUE : JS_FALSE);
-}
-
-// el.on<type> as the engine looks it up, which is no read by a script
+// el.on<type>
 JSVal get_idl_handler(DomBridge* b, JSObject* wrapper, u32 pid_idl) {
-    const bool was_read = inline_handler_was_read(b->rt, b, wrapper);
-    JSVal v = b->rt->getProp(fromPtr(TAG_OBJ, wrapper), pid_idl);
-    if (!was_read) set_inline_handler_read(b->rt, b, wrapper, false);
-    return v;
+    return b->rt->getProp(fromPtr(TAG_OBJ, wrapper), pid_idl);
 }
 
 // The function of an on<type> content attribute: one per element and attribute until the source or the
@@ -19636,7 +19632,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             Document* target_doc = n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc;
             const bool is_template = (n->is_element() && n->tag == "template");
             if (is_template) {
-                if (!n->template_content) n->template_content = target_doc->create_element("#document-fragment");
+                if (!n->template_content) {
+                    n->template_content = target_doc->create_element("#document-fragment");
+                    n->template_content->template_host = n;
+                }
                 n = n->template_content.get();
             }
             if (html.empty() && n->children.empty()) return JS_UNDEF;
@@ -19685,6 +19684,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                 if (!n->template_content) {
                     Document* target_doc = n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc;
                     n->template_content = target_doc->create_element("#document-fragment");
+                    n->template_content->template_host = n;
                     live_lists_removed(br, n, child_ptrs(n));
                     LivePoints::leave_children(*n);
                     for (auto& ch : n->children) {
@@ -20704,7 +20704,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
     br->node_wrappers.erase(root_id);
     r->setObjProp(dobj, r->internProp("nodeType"), fromNum(9));
     r->setObjProp(dobj, r->internProp("nodeName"), fromPtr(TAG_STR, r->newString("#document")));
-    br->bound_objects[dobj] = {root_id, DomBridge::Bound::Node};
+    br->bind(dobj, root_id, DomBridge::Bound::Node);
 
     auto def_get = [&](const char* name, JSNativeFn fn) {
         r->defineAccessor(dobj, r->internProp(name), make_native_fn(r, fn, name), false);
@@ -24753,7 +24753,6 @@ void init_dom_bindings(DomBridge* b) {
         Node* n = n_ref.get();
         if (!n) return JS_NULL;
         JSVal fn = inline_handler(br, n, attr, code);
-        set_inline_handler_read(r, br, asPtr<JSObject>(a[0]), true);
         return fn;
     }, "__brwsr_inline_handler"));
 
@@ -26815,6 +26814,7 @@ struct JsEngine::Impl {
     JsEngine::FontHandler font_handler;
     JsEngine::ObserverHandlers observer_handlers;
     JsEngine::MediaOpHandler media_op_handler;
+    JsEngine::BusyNodesHandler busy_nodes;
     JsEngine::MediaAppendHandler media_append_handler;
     JsEngine::AudioDecodeHandler audio_decode_handler;
     JsEngine::AudioPushHandler audio_push_handler;
@@ -26911,39 +26911,16 @@ struct JsEngine::Impl {
     ~Impl() { detach(); }
 };
 
-bool wrapper_has_js_expandos(const JSRuntime* rt, const DomBridge* b, const JSObject* o) {
-    if (!rt || !b || !o) return false;
-    if (o->flags & (OBJ_HAS_ACC | OBJ_HAS_META)) return true;
-    auto is_internal_pid = [&](u32 pid) {
-        return pid == b->pid_style || pid == b->pid_classList || pid == b->pid_dataset ||
-               pid == b->pid_inline;
-    };
-    if (o->flags & OBJ_DICT) {
-        const JSDict* d = JSRuntime::asDict(o);
-        if (!d) return false;
-        for (u32 i = 0; i < d->cap; ++i) {
-            u32 pid = d->tbl[i].pid;
-            if (pid < JSDict::TOMB && !is_internal_pid(pid)) return true;
-        }
-        return false;
-    }
-    const Shape& sh = rt->shapes[o->shapeId];
-    for (u32 pid : sh.propOrder) {
-        if (!is_internal_pid(pid)) return true;
-    }
-    return false;
-}
+namespace {
+#include "removed_trees.h"
+} // namespace
 
 bool subtree_has_live_wrapper(const DomBridge* b, const Node* n) {
     if (!b) return false;
     return find_with_frames(n, [&](const Node* c) {
         if (c->live_points || (c->id != 0 && c->id == b->wrapping_node_id)) return true;
         auto wit = b->node_wrappers.find(c->id);
-        if (wit != b->node_wrappers.end() && wit->second &&
-            ((wit->second->flags & GC_PIN) || ObjSlabPool::isMarkedBit(wit->second)))
-            return true;
-        auto lit = b->listeners_by_node.find(c->id);
-        return lit != b->listeners_by_node.end() && !lit->second.empty();
+        return wit != b->node_wrappers.end() && wit->second && gc_marked(wit->second);
     }) != nullptr;
 }
 
@@ -26962,6 +26939,12 @@ void cleanup_reclaimed_subtree(DomBridge* b, Node* top) {
             if (b->doc && b->doc->focused_node == n) b->doc->focused_node = nullptr;
             b->node_ptrs.erase(id);
             b->node_wrappers.erase(id);
+            while (true) {
+                const auto lit = b->listeners_by_node.find(id);
+                if (lit == b->listeners_by_node.end()) break;
+                drop_listener(b, id, lit->second.begin()->first);
+            }
+            b->scroll_handler_nodes.erase(id);
             b->crypto_nonces.erase(id);
             b->canvases.erase(id);
             b->webgl_contexts.erase(id);
@@ -27020,48 +27003,7 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
     if (b->current_iframe_win != JS_UNDEF) rt->markVal(b->current_iframe_win);
     if (b->current_iframe_el != JS_UNDEF) rt->markVal(b->current_iframe_el);
 
-    // Documents of the frames that are shown, and of the frames in those
-    std::unordered_set<const void*> live_iframe_docs;
-    for (bool more = b->doc != nullptr; more;) {
-        more = false;
-        for (const auto& [root_id, iel] : b->iframe_root_to_el) {
-            if (!iel || iel->id == 0 || !iel->connected || !iel->iframe_doc || !iel->iframe_doc->root || iel->iframe_doc->root->id != root_id) continue;
-            if (iel->owner_doc != b->doc && !live_iframe_docs.count(iel->owner_doc)) continue;
-            more |= live_iframe_docs.insert(iel->iframe_doc.get()).second;
-        }
-    }
-    for (const auto& kv : b->node_wrappers) {
-        JSObject* obj = kv.second;
-        if (!obj) continue;
-        uint32_t nid = kv.first;
-        Node* n = b->doc ? b->doc->find_by_node_id(nid) : nullptr;
-        bool connected = n && n->connected;
-        if (connected && n->owner_doc != b->doc) {
-            connected = live_iframe_docs.count(n->owner_doc) != 0;
-        }
-        if (connected) {
-            rt->markObj(obj);
-            continue;
-        }
-        // Detached node: strongly keep wrapper only if it has active listeners or user JS expandos;
-        // otherwise treat node_wrappers as weak so unreachable detached subtrees are GC-reclaimed.
-        auto lit = b->listeners_by_node.find(nid);
-        bool has_listeners = (lit != b->listeners_by_node.end() && !lit->second.empty());
-        if (has_listeners || wrapper_has_js_expandos(rt, b, obj) || inline_handler_was_read(rt, b, obj)) {
-            rt->markObj(obj);
-        }
-    }
-    // Those of removed frames live as long as a script has them; each leads to its window and its <iframe>
-    for (const void* doc : live_iframe_docs) {
-        const auto it = b->iframe_doc_wrappers.find(static_cast<const Document*>(doc)->root->id);
-        if (it != b->iframe_doc_wrappers.end() && it->second) rt->markObj(it->second);
-    }
-    for (const auto& kv : b->listeners_by_node) {
-        for (const auto& [seq, l] : kv.second) {
-            rt->markVal(l->fn);
-            rt->markVal(l->als);
-        }
-    }
+    mark_nodes(rt, *b);
     for (JSVal v : b->deferred_errors) rt->markVal(v);
     for (const auto* list : {&b->frame_callbacks, &b->frame_running}) {
         for (const auto& c : *list) {
@@ -27078,10 +27020,25 @@ void mark_dom_bridge_roots(JSRuntime* rt, void* userdata) {
 void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
     auto* b = static_cast<DomBridge*>(userdata);
     if (!b || !rt) return;
-    for (auto it = b->bound_objects.begin(); it != b->bound_objects.end();) {
-        if ((it->first->flags & GC_PIN) || ObjSlabPool::isMarkedBit(it->first)) ++it;
-        else it = b->bound_objects.erase(it);
+    b->removed_trees.reset();
+    std::vector<uint32_t> swept_nids;
+    size_t kept = 0;
+    for (JSObject* const o : b->loose_objects) {
+        if (gc_marked(o)) {
+            b->loose_objects[kept++] = o;
+            continue;
+        }
+        const auto it = b->bound_objects.find(o);
+        if (it == b->bound_objects.end()) continue;
+        const uint32_t nid = it->second.nid;
+        const auto wrapper = it->second.kind == DomBridge::Bound::Node ? b->node_wrappers.find(nid) : b->node_wrappers.end();
+        if (wrapper != b->node_wrappers.end() && wrapper->second == o) {
+            b->node_wrappers.erase(wrapper);
+            swept_nids.push_back(nid);
+        }
+        b->bound_objects.erase(it);
     }
+    b->loose_objects.resize(kept);
     for (auto it = b->live_lists.begin(); it != b->live_lists.end();) {
         auto& v = it->second;
         v.erase(std::remove_if(v.begin(), v.end(), [&](const std::shared_ptr<LiveList>& l) {
@@ -27103,29 +27060,14 @@ void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
         it = b->live_ranges.erase(it);
     }
     std::erase_if(b->iframe_doc_wrappers, [&](const auto& kv) {
-        const bool dead = !kv.second || (!(kv.second->flags & GC_PIN) && !ObjSlabPool::isMarkedBit(kv.second));
+        const bool dead = !kv.second || !gc_marked(kv.second);
         if (dead) swept_non_root_nids.push_back(kv.first);
         return dead;
     });
-    for (auto it = b->node_wrappers.begin(); it != b->node_wrappers.end(); ) {
-        JSObject* obj = it->second;
-        if (!obj || (!(obj->flags & GC_PIN) && !ObjSlabPool::isMarkedBit(obj))) {
-            uint32_t nid = it->first;
-            if (!b->detached_nodes.empty()) {
-                if (b->detached_nodes.count(nid)) {
-                    dead_detached_roots.push_back(nid);
-                } else {
-                    swept_non_root_nids.push_back(nid);
-                }
-            }
-            it = b->node_wrappers.erase(it);
-            if (!b->doc || !b->doc->find_by_node_id(nid)) {
-                // Keep node_ptrs for live detached subtrees; dead ones are cleaned below
-                if (b->detached_nodes.empty()) b->node_ptrs.erase(nid);
-            }
-        } else {
-            ++it;
-        }
+    for (const uint32_t nid : swept_nids) {
+        if (!b->detached_nodes.empty()) (b->detached_nodes.count(nid) ? dead_detached_roots : swept_non_root_nids).push_back(nid);
+        // Keep node_ptrs for live detached subtrees; dead ones are cleaned below
+        else if (!b->doc || !b->doc->find_by_node_id(nid)) b->node_ptrs.erase(nid);
     }
     if (!swept_non_root_nids.empty() && !b->detached_nodes.empty()) {
         for (const auto& kv : b->detached_nodes) {
@@ -27364,6 +27306,10 @@ void JsEngine::set_url_handler(UrlHandler fn) {
     _impl->url_handler = std::move(fn);
 }
 
+void JsEngine::set_busy_nodes_handler(BusyNodesHandler fn) {
+    _impl->busy_nodes = std::move(fn);
+}
+
 void JsEngine::set_navigate_handler(NavigateHandler fn) {
     _impl->navigate_handler = std::move(fn);
 }
@@ -27542,6 +27488,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.font_handler = &font_handler;
     st->bridge.observer_handlers = &observer_handlers;
     st->bridge.media_op_handler = &media_op_handler;
+    st->bridge.busy_nodes = &busy_nodes;
     st->bridge.media_append_handler = &media_append_handler;
     st->bridge.audio_decode_handler = &audio_decode_handler;
     st->bridge.audio_push_handler = &audio_push_handler;
@@ -27566,6 +27513,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.storage = &storage;
     st->bridge.cookie_setter = &cookie_setter;
     st->rt->hostMarkRoots = mark_dom_bridge_roots;
+    st->rt->hostMarkStep = [](JSRuntime* rt, void* bridge) { return bridge && mark_reached_trees(rt, *static_cast<DomBridge*>(bridge)); };
     st->rt->hostPostGcSweep = sweep_dom_bridge_weak_refs;
     st->rt->hostUnhandledRejection = report_unhandled_rejection;
     st->rt->hostMarkData = &st->bridge;
@@ -27851,6 +27799,7 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
 static void forget_node(DomBridge& b, const Node* n, uint32_t id) {
     if (b.detached) return;
     b.node_ptrs.erase(id);
+    make_loose(b, id);
     b.node_wrappers.erase(id);
     b.crypto_nonces.erase(id);
     b.canvases.erase(id);
@@ -29976,6 +29925,7 @@ void JsEngine::change_attribute(Node* n, std::string_view name, const std::strin
 void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
 void JsEngine::set_media_op_handler(MediaOpHandler) {}
+void JsEngine::set_busy_nodes_handler(BusyNodesHandler) {}
 void JsEngine::set_media_append_handler(MediaAppendHandler) {}
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}
 void JsEngine::set_audio_push_handler(AudioPushHandler) {}

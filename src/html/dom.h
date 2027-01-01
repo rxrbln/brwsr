@@ -198,6 +198,7 @@ struct Node {
     bool dirty_style_listed : 1; // in the list of its document
     bool connected : 1;
     bool script_started : 1; // HTML "already started": does not run (again)
+    bool in_page_objects : 1; // see DomBridge::page_objects
     bool force_async : 1;     // of a <script>, see HTML 4.12.1; not if a parser made it
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
     bool live_points : 1; // its document has some for this node
@@ -236,6 +237,8 @@ struct Node {
 
     // Shadow DOM v1 & HTML <template> content (DOM Living Standard)
     Node* shadow_host = nullptr; // non-null on a ShadowRoot node (points to its host element)
+    uint64_t gc_tree = 0; // belongs to js/removed_trees.h
+    Node* template_host = nullptr; // the <template> whose content this fragment is
     std::unique_ptr<Node> shadow_root;
     // On a ShadowRoot that the parser made from <template shadowrootmode>
     bool shadow_declared = false, shadow_closed = false, shadow_delegates_focus = false;
@@ -259,7 +262,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), script_started(false), force_async(true), parser_inserted(false), live_points(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), live_points(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -431,6 +434,7 @@ struct Document {
     Sandbox sandbox;                      // of its frame when it was loaded
     Node* focused_node = nullptr;
     std::function<void(Node*)> on_node_destroyed; // on the page's document; covers its frames too
+    std::vector<uint32_t> left_page; // nodes with in_page_objects that were taken out of it since the last collection
     // HTML 4.12.1.1: a script is prepared when it is in the document and has a source, whatever happens to it later
     struct InsertedScript {
         NodeRef node;

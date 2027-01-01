@@ -323,6 +323,11 @@ void associate_form(Node& control, Node& form) {
     control.form_mark = form.form_mark;
 }
 
+static void leave_page_objects(Node* n) {
+    n->in_page_objects = false;
+    if (n->owner_doc) n->owner_doc->left_page.push_back(n->id);
+}
+
 static void note_script(Node* n) {
     if (n->tag != "script" || n->script_started || !n->connected || !n->owner_doc) return;
     const bool has_src = n->has_attr("src"), is_module = ascii_ieq(trim_view(n->attr("type")), "module");
@@ -528,6 +533,7 @@ void Node::set_connected_recursive(bool val) {
             } else {
                 n->top_layer = false;
             }
+            if (n->in_page_objects) leave_page_objects(n);
             if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
             if (n->owner_doc && has_name(*n)) ++n->owner_doc->_names_gen;
             if (n->owner_doc && n->tag == "svg") ++n->owner_doc->_svg_gen;
@@ -1410,6 +1416,7 @@ void Document::adopt(Node* subtree) {
 void Document::adopt_one(Node* n) {
     Document* old = n->owner_doc;
     if (old == this) return;
+    if (n->in_page_objects) leave_page_objects(n);
     LivePoint* const points = LivePoints::take(*n);
     if (old && old->_table == _table) old->forget(n);
     else if (old) old->release(n);

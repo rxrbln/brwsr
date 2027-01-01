@@ -692,6 +692,17 @@ private:
     bool tick_media_players(float dt_sec);
     bool tick_animated_images(float dt_sec);
     bool update_range_from_pointer(NodeRef n, float doc_x, float doc_y, bool fire_change);
+    // Nodes that get events of the browser later: they stay although no script refers to them
+    void busy_nodes(std::vector<uint32_t>& ids) const;
+    std::vector<uint32_t> _loading_nodes; // whose load events come from a list of a function that runs
+    struct LoadingNodes {
+        Browser& browser;
+        const size_t size;
+        explicit LoadingNodes(Browser& b) : browser(b), size(b._loading_nodes.size()) {}
+        ~LoadingNodes() { browser._loading_nodes.resize(size); }
+        LoadingNodes(const LoadingNodes&) = delete;
+        LoadingNodes& operator=(const LoadingNodes&) = delete;
+    };
     MediaElementPlayer* ensure_media_player(Node* node);
     void load_media_element(NodeRef node, std::string_view override_src = {}, bool allow_async = false,
                             bool allow_remote = true);

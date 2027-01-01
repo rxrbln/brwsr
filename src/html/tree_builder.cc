@@ -372,7 +372,10 @@ Node* TreeBuilder::insert(std::unique_ptr<Node> element, Tag tag, Node::Ns ns) {
     element->script_started = fragment;
     element->force_async = false;
     element->parser_inserted = !fragment;
-    if (tag == Tag::template_) element->template_content = doc.create_element("#document-fragment");
+    if (tag == Tag::template_) {
+        element->template_content = doc.create_element("#document-fragment");
+        element->template_content->template_host = element.get();
+    }
     Place p = open.empty() ? Place{doc.root.get(), nullptr} : place(current());
     if (!p.before && open.size() > kMaxDepth) p.parent = content_of(open[kMaxDepth - 1].node);
     Node* n = insert_at(p, std::move(element));

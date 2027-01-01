@@ -290,6 +290,9 @@ public:
     // The address becomes that of another entry of this document. Sends popstate and hashchange;
     // false if the page restores its scroll position itself
     bool traverse_history(std::string_view url, uint32_t state_key);
+    // Asks for the ids of nodes that the browser still works for: they stay although no script refers to them
+    using BusyNodesHandler = std::function<void(std::vector<uint32_t>& ids)>;
+    void set_busy_nodes_handler(BusyNodesHandler fn);
     void set_media_op_handler(MediaOpHandler fn);
     void set_media_append_handler(MediaAppendHandler fn);
     void set_audio_decode_handler(AudioDecodeHandler fn);
