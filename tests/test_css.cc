@@ -4029,6 +4029,201 @@ void test_host_in_lists() {
 77 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none)_");
 }
 
+// The boxes of 2009; the answers are those of Chromium
+void test_old_boxes_with_lines() {
+    check_answers(__LINE__, R"_(<!doctype html><style>.t{zoom:.5}.g::before{content:"<"}.g::after{content:">"}.p::before{content:"<";display:block}body{margin:0;font:16px/20px Arial;width:600px}.v,.h{display:-webkit-box;width:200px;margin-bottom:5px;border:1px solid}.v{-webkit-box-orient:vertical}a{display:inline-block}b{display:block}i{display:inline-block;width:30px;height:30px}</style>
+<div class=v>some text <a>an inline block</a></div>
+<div class=v>some text <u>inline</u> and <a>ib</a> more</div>
+<div class=v>some text <b>block</b> after <u>inline</u></div>
+<div class=v><u>one</u><u>two</u></div>
+<div class=v><i></i><i></i></div>
+<div class=v><i></i><b>b</b><i></i><i></i></div>
+<div class=h>some text <a>an inline block</a></div>
+<div class=h>some <u>inline</u> and <a>ib</a> more</div>
+<div class=h>some text <b>block</b> after <u>inline</u></div>
+<div class=h><u>one</u><u>two</u></div>
+<div class=h><i></i><i></i></div>
+<div class=h><i></i><b>b</b><i></i><i></i></div>
+<div class=h style="display:-webkit-inline-box"><u>one</u><u>two</u> x</div>
+<div class=v style="-webkit-line-clamp:2">some text <a>an inline block</a></div>
+<div class=v style="-webkit-line-clamp:none">some text <a>an inline block</a></div>
+<div class=h style="-webkit-box-align:center;height:60px"><u>one</u><u>two</u> x</div>
+<div class=h style="-webkit-box-pack:center"><u>one</u><u>two</u> x</div>
+<div class=h><u style="-webkit-box-flex:1">one</u><u>two</u> x</div>
+<div class=h><u style="position:absolute">one</u><u>two</u><u style="float:left">x</u></div>
+<div class=v style="-webkit-box-align:center"><img width=20 height=20>ab cd<img width=20 height=20></div>
+<div style="display:flex;width:200px"><u>one</u><u>two</u> x</div>
+<div class=h><u style="display:flex">one</u><u>two</u> x</div>
+<div class=h><u>one</u> <u>two</u></div>
+<div class=v>a<div>b</div>c</div>
+<div class="v g">a <u>b</u></div>
+<div class="h g"><u>b</u> c</div>
+<div class="v p">a <u>b</u></div>
+<div class=h><u style="-webkit-box-ordinal-group:2">one</u><b>two</b><b style="-webkit-box-ordinal-group:3">three</b>x</div>
+<div class=v style="width:min-content">ab <a>cd</a></div>
+<div class=h><input size=3> <button>x</button> t</div>)_",
+        R"_((()=>{const o=[];const at=(e,r)=>{const p=e.closest('body>*').getBoundingClientRect();return [r.x-p.x,r.y-p.y,r.width,r.height].map(v=>Math.round(v+.01)).join(' ')};for(const d of document.querySelectorAll('body>div')){o.push(at(d,d.getBoundingClientRect())+' '+getComputedStyle(d).display);const w=document.createTreeWalker(d,5);let n;while(n=w.nextNode()){if(n.nodeType==1)o.push(' '+n.tagName+' '+at(n,n.getBoundingClientRect())+' '+getComputedStyle(n).display+(n.tagName=='U'&&n.textContent&&n.getBoundingClientRect().y<700?' '+(document.elementFromPoint(n.getBoundingClientRect().x+3,n.getBoundingClientRect().y+8)==n):''));else if(n.data.trim()){const r=document.createRange();r.selectNodeContents(n);o.push(' "'+n.data.trim().slice(0,9)+'" '+at(n.parentElement,r.getBoundingClientRect()))}}}return o.map((l,i)=>i+l.replace(/^(?! )/,' ')).join('\n')})())_", R"_(0 0 0 202 22 -webkit-box
+1 "some text" 1 2 74 17
+2 A 75 1 101 20 inline-block
+3 "an inline" 75 2 101 17
+4 0 0 202 42 -webkit-box
+5 "some text" 1 2 74 17
+6 U 75 2 37 17 inline true
+7 "inline" 75 2 37 17
+8 "and" 112 2 36 17
+9 A 148 1 12 20 inline-block
+10 "ib" 148 2 12 17
+11 "more" 1 22 36 17
+12 0 0 202 62 -webkit-box
+13 "some text" 1 2 69 17
+14 B 1 21 200 20 block
+15 "block" 1 22 42 17
+16 "after" 1 42 36 17
+17 U 37 42 37 17 inline true
+18 "inline" 37 42 37 17
+19 0 0 202 22 -webkit-box
+20 U 1 2 27 17 inline true
+21 "one" 1 2 27 17
+22 U 28 2 25 17 inline true
+23 "two" 28 2 25 17
+24 0 0 202 37 -webkit-box
+25 I 1 1 30 30 inline-block
+26 I 31 1 30 30 inline-block
+27 0 0 202 92 -webkit-box
+28 I 1 1 30 30 inline-block
+29 B 1 36 200 20 block
+30 "b" 1 37 10 17
+31 I 1 56 30 30 inline-block
+32 I 31 56 30 30 inline-block
+33 0 0 202 22 -webkit-box
+34 "some text" 1 2 74 17
+35 A 75 1 101 20 inline-block
+36 "an inline" 75 2 101 17
+37 0 0 202 22 -webkit-box
+38 "some" 1 2 44 17
+39 U 45 2 37 17 inline true
+40 "inline" 45 2 37 17
+41 "and" 82 2 36 17
+42 A 118 1 12 20 inline-block
+43 "ib" 118 2 12 17
+44 "more" 130 2 41 17
+45 0 0 202 22 -webkit-box
+46 "some text" 1 2 69 17
+47 B 70 1 42 20 block
+48 "block" 70 2 42 17
+49 "after" 112 2 36 17
+50 U 149 2 37 17 inline true
+51 "inline" 149 2 37 17
+52 0 0 202 22 -webkit-box
+53 U 1 2 27 17 inline true
+54 "one" 1 2 27 17
+55 U 28 2 25 17 inline true
+56 "two" 28 2 25 17
+57 0 0 202 37 -webkit-box
+58 I 1 1 30 30 inline-block
+59 I 31 1 30 30 inline-block
+60 0 0 202 37 -webkit-box
+61 I 1 1 30 30 inline-block
+62 B 31 1 10 35 block
+63 "b" 31 2 10 17
+64 I 41 1 30 30 inline-block
+65 I 71 1 30 30 inline-block
+66 0 0 202 22 -webkit-inline-box
+67 U 1 2 27 17 inline true
+68 "one" 1 2 27 17
+69 U 28 2 25 17 inline true
+70 "two" 28 2 25 17
+71 "x" 53 2 12 17
+72 0 0 202 22 flow-root
+73 "some text" 1 2 74 17
+74 A 75 1 101 20 inline-block
+75 "an inline" 75 2 101 17
+76 0 0 202 22 -webkit-box
+77 "some text" 1 2 74 17
+78 A 75 1 101 20 inline-block
+79 "an inline" 75 2 101 17
+80 0 0 202 62 -webkit-box
+81 U 1 22 27 17 inline true
+82 "one" 1 22 27 17
+83 U 28 22 25 17 inline true
+84 "two" 28 22 25 17
+85 "x" 53 22 12 17
+86 0 0 202 22 -webkit-box
+87 U 69 2 27 17 inline true
+88 "one" 69 2 27 17
+89 U 96 2 25 17 inline true
+90 "two" 96 2 25 17
+91 "x" 121 2 12 17
+92 0 0 202 22 -webkit-box
+93 U 1 2 27 17 inline true
+94 "one" 1 2 27 17
+95 U 28 2 25 17 inline true
+96 "two" 28 2 25 17
+97 "x" 53 2 12 17
+98 0 0 202 22 -webkit-box
+99 U 1 1 27 20 block
+100 "one" 1 2 27 17
+101 U 1 2 25 17 inline
+102 "two" 1 2 25 17
+103 U 26 1 8 20 block
+104 "x" 26 2 8 17
+105 0 0 202 27 -webkit-box
+106 IMG 61 1 20 20 inline
+107 "ab cd" 81 7 39 17
+108 IMG 121 1 20 20 inline
+109 0 0 200 20 flex
+110 U 0 0 27 20 block
+111 "one" 0 1 27 17
+112 U 27 0 25 20 block
+113 "two" 27 1 25 17
+114 "x" 52 1 8 17
+115 0 0 202 22 -webkit-box
+116 U 1 1 27 20 flex
+117 "one" 1 2 27 17
+118 U 28 2 25 17 inline
+119 "two" 28 2 25 17
+120 "x" 53 2 12 17
+121 0 0 202 22 -webkit-box
+122 U 1 2 27 17 inline
+123 "one" 1 2 27 17
+124 U 28 2 25 17 inline
+125 "two" 28 2 25 17
+126 0 0 202 62 -webkit-box
+127 "a" 1 2 9 17
+128 DIV 1 21 200 20 block
+129 "b" 1 22 9 17
+130 "c" 1 42 8 17
+131 0 0 202 22 -webkit-box
+132 "a" 10 2 13 17
+133 U 24 2 9 17 inline
+134 "b" 24 2 9 17
+135 0 0 202 22 -webkit-box
+136 U 10 2 9 17 inline
+137 "b" 10 2 9 17
+138 "c" 19 2 12 17
+139 0 0 202 42 -webkit-box
+140 "a" 1 22 13 17
+141 U 14 22 9 17 inline
+142 "b" 14 22 9 17
+143 0 0 202 22 -webkit-box
+144 U 1 2 27 17 inline
+145 "one" 1 2 27 17
+146 B 28 1 28 20 block
+147 "two" 28 2 28 17
+148 B 63 1 39 20 block
+149 "three" 63 2 39 17
+150 "x" 55 2 8 17
+151 0 0 20 42 -webkit-box
+152 "ab" 1 2 18 17
+153 A 1 21 17 20 inline-block
+154 "cd" 1 22 17 17
+155 0 0 202 23 -webkit-box
+156 INPUT 1 1 49 21 inline-block
+157 BUTTON 50 1 23 21 inline-block
+158 "x" 58 4 7 15
+159 "t" 73 2 9 17)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -12057,6 +12252,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_old_boxes_with_lines();
     test_host_in_lists();
     test_slots_in_slots();
     test_offsets_by_percentages();
