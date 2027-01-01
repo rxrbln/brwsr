@@ -8027,6 +8027,28 @@ void test_missing_pictures() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// The parts of a box share one background, or have their own edges each
+void test_box_decoration_break() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/24px monospace}div{width:126px}span{padding:0 10px;border:2px solid;background:linear-gradient(90deg,red,blue) no-repeat}.c{box-decoration-break:clone}</style>
+<div><span>one two three four five six</span></div><div><span class=c>one two three four five six</span></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('span')].map(s=>{return [...s.getClientRects()].map(r=>Math.round((r.width-(s.className?24:0))/9.6)).join()+' '+getComputedStyle(s).boxDecorationBreak}).join(' | '))_", &got, &e);
+    CHECK(got == "8,10,9 slice | 7,10,8 clone");
+    if (got != "8,10,9 slice | 7,10,8 clone") std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+    // Where the gradients lie: those of one box at three places of a wide area, those of the other in each part
+    DisplayList dl;
+    build_display_list(b.layout_root(), dl, false);
+    std::vector<float> widths;
+    for (const DrawCmd& c : dl.cmds) if (c.op == DrawOp::Gradient) widths.push_back(c.rect.w);
+    CHECK(widths.size() == 6);
+    if (widths.size() >= 6) {
+        CHECK(widths[0] == widths[1] && widths[1] == widths[2] && widths[0] > 240.0f);
+        for (size_t i = 3; i < widths.size(); ++i) CHECK(widths[i] < 130.0f);
+    }
+}
+
 // getComputedStyle() has the properties of border images
 void test_border_image_names() {
     Browser b(1280, 744, true);
@@ -8384,6 +8406,7 @@ void run_css_tests() {
     test_extreme_columns();
     test_border_image_names();
     test_missing_pictures();
+    test_box_decoration_break();
     test_check_box_sizes();
     test_hidden_overflow_baselines();
     test_line_baselines();

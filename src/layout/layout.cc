@@ -2065,6 +2065,7 @@ struct LayoutCtx {
     struct BuiltLine {
         float lx = 0.0f, avail = 0.0f;
         float skip = 0.0f; // room above, to get past floats
+        float lead = 0.0f, tail = 0.0f; // edges that box-decoration-break: clone adds
         std::vector<LineItem> items;
         float width() const { float w = 0.0f; for (const auto& it : items) w += it.w; return w; }
         bool has_content() const { return std::any_of(items.begin(), items.end(), [](const LineItem& it) { return it.is_content(); }); }
@@ -2233,12 +2234,22 @@ struct LayoutCtx {
             for (const auto& it : lines.back().items) if (it.is_content()) h = std::max(h, it.above + it.below);
             return h;
         };
+        // box-decoration-break: clone: the open elements with edges of their own on each line, and the room for their ends
+        struct Clone { const InlinePiece* piece; float left, right; };
+        std::vector<Clone> clones;
+        float kept = 0.0f;
+        const auto clones_edges = [](const InlinePiece& p) {
+            const std::string* v = (p.boxes || p.kind == Kind::Close) && !p.divided && p.style ? p.style->svg.find("box-decoration-break") : nullptr;
+            return v && *v == "clone";
+        };
         auto flush_line = [&]() {
             cur_y += line_height();
             BuiltLine nl;
+            lines.back().tail = kept;
+            for (const Clone& c : clones) nl.lead += c.left;
             line_bounds_at(cur_y, nl.lx, nl.avail);
             lines.push_back(std::move(nl));
-            cur_x = 0.0f;
+            cur_x = lines.back().lead;
             content = false;
         };
         auto place = [&](InlinePiece& p, float w) -> LineItem& {
@@ -2248,6 +2259,13 @@ struct LayoutCtx {
             it.w = w;
             lines.back().items.push_back(std::move(it));
             cur_x += w;
+            if (p.kind == Kind::Open && clones_edges(p)) {
+                clones.push_back({&p, p.w, inline_edge(*p.style, false, containing_w)});
+                kept += clones.back().right;
+            } else if (p.kind == Kind::Close && !clones.empty() && clones.back().piece->node == p.node && clones.back().piece->style == p.style) {
+                kept -= clones.back().right;
+                clones.pop_back();
+            }
             return lines.back().items.back();
         };
         auto place_text = [&](InlinePiece& p, std::string_view word, float w, float space_w, bool tab = false) {
@@ -2354,10 +2372,13 @@ struct LayoutCtx {
         };
         const auto unit_at = [&](size_t at) {
             Unit u{at, 0.0f, 0.0f};
+            float ends = 0.0f; // of clones that go on behind it, less those that end in it
             float hang = 0.0f, words = 0.0f; // of spaces in front of ends of elements, and of what is before them
             do {
                 const Tok& t = toks[u.end];
                 if (t.space && hang == 0.0f) words = u.fit_w;
+                if (t.piece->kind == Kind::Open && clones_edges(*t.piece)) ends += inline_edge(*t.piece->style, false, containing_w);
+                else if (t.piece->kind == Kind::Close && clones_edges(*t.piece)) ends -= t.w;
                 u.w += t.w;
                 if (t.space) hang += t.w;
                 else if (t.piece->kind != Kind::Close) hang = 0.0f;
@@ -2367,6 +2388,7 @@ struct LayoutCtx {
             // The line may end at the space if more comes, the ends of the elements behind it go with it
             if (hang > 0.0f && more_follows(u.end)) u.fit_w = words;
             if (const Tok& last = toks[u.end - 1]; u.end < toks.size() && soft_hyphen(last.word)) u.fit_w += measure_text_spaced("-", *last.piece->style);
+            if (u.fit_w > 0.0f) u.fit_w += ends;
             return u;
         };
 
@@ -2412,11 +2434,11 @@ struct LayoutCtx {
             const bool breaks_all = first.piece->kind == Kind::Text && !first.space && first.piece->style->word_break == WordBreak::BreakAll;
             const bool begins = std::binary_search(balanced.begin(), balanced.end(), ti);
             const float unit_h = use_floats && !collapsible ? unit_height(ti, unit.end) : 0.0f;
-            bool fits = cur_x + unit.fit_w <= lines.back().avail + kFitTolerance;
+            bool fits = cur_x + unit.fit_w <= lines.back().avail - kept + kFitTolerance;
             if (fits && content && unit_h > 0.0f) { // a higher line may be beside more floats
                 float lx = 0.0f, lw = 0.0f;
                 bounds_of_line(std::max(unit_h, line_height()), lx, lw);
-                fits = cur_x + unit.fit_w <= lw + kFitTolerance;
+                fits = cur_x + unit.fit_w <= lw - kept + kFitTolerance;
                 if (fits || breaks_all) lines.back().lx = lx, lines.back().avail = lw;
             }
             if (content && !collapsible && !breaks_all && (begins || (unit.fit_w > 0.0f && !fits))) wrap_line();
@@ -2451,7 +2473,7 @@ struct LayoutCtx {
                 }
                 if (!content && t.space && collapses_spaces(st)) continue;
                 const bool wrap = st.white_space != WhiteSpace::NoWrap && st.white_space != WhiteSpace::Pre;
-                const float full = lines.back().avail + kFitTolerance;
+                const float full = lines.back().avail - kept + kFitTolerance;
                 if (!wrap || t.space || (st.word_break < WordBreak::BreakAll && st.overflow_wrap == OverflowWrap::Normal) ||
                     (st.word_break == WordBreak::BreakAll ? cur_x + t.w <= full : t.w <= full)) {
                     place_text(p, t.word, t.w, t.space_w);
@@ -2461,7 +2483,7 @@ struct LayoutCtx {
                 std::vector<size_t> bounds;
                 collect_clusters(t.word, bounds);
                 for (size_t i = 0; i + 1 < bounds.size();) {
-                    const float room = lines.back().avail - cur_x + kFitTolerance;
+                    const float room = lines.back().avail - kept - cur_x + kFitTolerance;
                     size_t lo = i, hi = bounds.size() - 1;
                     while (lo < hi) {
                         const size_t mid = lo + (hi - lo + 1) / 2;
@@ -2521,12 +2543,11 @@ struct LayoutCtx {
         const bool quirks = parent.node && parent.node->owner_doc && parent.node->owner_doc->quirks;
         const bool rtl = ps.direction == Direction::Rtl;
         // Inline elements that are open, with their box on the current line
-        struct OpenBox { InlinePiece* piece; LayoutBox* box; float x; };
+        struct OpenBox { InlinePiece* piece; LayoutBox* box; float x; std::vector<LayoutBox*> parts{}; };
         std::vector<OpenBox> open;
         if (carried) for (DividedInline* d : carried->carried) open.push_back({&d->open, nullptr, 0.0f});
         struct Contained { InlinePiece* piece; LayoutBox* last; Rect area; };
         std::vector<Contained> contained;
-        std::vector<std::pair<const InlinePiece*, LayoutBox*>> slices;
         float y = start_y;
         for (BuiltLine& bl : lines) {
             auto& line = bl.items;
@@ -2538,7 +2559,7 @@ struct LayoutCtx {
                 for (auto& it : line) it.kind = it.kind == Kind::Open ? Kind::Close : it.kind == Kind::Close ? Kind::Open : it.kind;
             }
 
-            float above = 0.0f, below = 0.0f, line_w = 0.0f;
+            float above = 0.0f, below = 0.0f, line_w = bl.lead + bl.tail;
             const bool any = visible && (bl.has_content() || std::any_of(line.begin(), line.end(), [](const LineItem& it) { return it.kind == Kind::Br || it.w != 0.0f; }));
             const bool text = std::any_of(line.begin(), line.end(), [](const LineItem& it) { return it.is_text() || it.kind == Kind::Br; });
             if (any && (!quirks || text)) text_extent(ps, above, below);
@@ -2603,6 +2624,7 @@ struct LayoutCtx {
                 if (!first) {
                     b->pad_l = 0.0f;
                     b->style.border_left = 0.0f;
+                    cut_corners(b->style, false, false, false, true);
                 }
                 const float top = base - o.piece->shift - m.ascent;
                 b->content_box = {x, top, 0.0f, m.ascent + m.descent};
@@ -2616,6 +2638,7 @@ struct LayoutCtx {
                 if (!last) {
                     b.pad_r = 0.0f;
                     b.style.border_right = 0.0f;
+                    cut_corners(b.style, false, true, false, false);
                 }
                 b.border_box.w = std::max(0.0f, right - b.border_box.x);
                 b.content_box.x = b.border_box.x + b.pad_l + b.style.border_left;
@@ -2624,7 +2647,6 @@ struct LayoutCtx {
                     const ComputedStyle& st = b.style;
                     offset_relative(b, st, containing_w, containing_h);
                 }
-                if (lines.size() > 1 && !o.piece->divided) slices.emplace_back(o.piece, &b);
                 if (o.piece->divided) {
                     o.piece->divided->note(b);
                 } else if (o.piece->pending) {
@@ -2638,11 +2660,23 @@ struct LayoutCtx {
                         c->last = &b;
                     }
                 }
+                if (!clones_edges(*o.piece) && !o.piece->divided) o.parts.push_back(&b);
                 o.box = nullptr;
             };
+            const auto join = [&](OpenBox& o) {
+                if (rtl) std::reverse(o.parts.begin(), o.parts.end());
+                join_parts(o.parts, false);
+            };
+            const auto margin_of = [&](const Length& m, const ComputedStyle& st) { return m.is_auto() ? 0.0f : len(m, containing_w, st.font_size); };
             // Blocks may interrupt an element before or after all of its text
             const auto shows = [&](const InlinePiece& p) { return p.boxes && (any || !p.divided); };
-            for (OpenBox& o : open) if (shows(*o.piece)) open_box(o, false);
+            for (OpenBox& o : open) {
+                const bool clone = clones_edges(*o.piece);
+                const float margin = clone ? margin_of(o.piece->style->margin.left, *o.piece->style) : 0.0f;
+                x += margin;
+                if (shows(*o.piece)) open_box(o, clone);
+                if (clone) x += o.piece->w - margin;
+            }
             for (auto& it : line) {
                 InlinePiece& p = *it.piece;
                 LayoutBox& into = open_parent<OpenBox>(open, nullptr, parent);
@@ -2666,6 +2700,7 @@ struct LayoutCtx {
                     if (!open.empty()) {
                         const float margin = p.style->margin.right.is_auto() ? 0.0f : len(p.style->margin.right, containing_w, p.style->font_size);
                         close_box(open.back(), true, x + it.w - margin);
+                        join(open.back());
                         open.pop_back();
                     }
                 } else if (it.kind == Kind::Box) {
@@ -2688,7 +2723,15 @@ struct LayoutCtx {
                 }
                 x += it.w;
             }
-            for (size_t i = open.size(); i-- > 0;) close_box(open[i], false, x);
+            for (size_t i = open.size(); i-- > 0;) {
+                const ComputedStyle& st = *open[i].piece->style;
+                const bool clone = clones_edges(*open[i].piece);
+                const float right = clone ? inline_edge(st, false, containing_w) : 0.0f, margin = clone ? margin_of(st.margin.right, st) : 0.0f;
+                x += right - margin;
+                close_box(open[i], clone, x);
+                x += margin;
+                if (&bl == &lines.back()) join(open[i]);
+            }
             if (notes_lines && any) parent.line_spans.push_back({y, y + line_h});
             y += line_h;
             if (any && (trim & kTrimEnd) && &bl == &lines.back()) y -= trimmed(ps, below, false);
@@ -2704,38 +2747,12 @@ struct LayoutCtx {
             for (Contained& c : contained) drop_pending(*p.box, *c.piece->pending);
             if (carried) for (DividedInline* d : carried->carried) if (d->open.pending) drop_pending(*p.box, *d->open.pending);
         }
-        std::stable_sort(slices.begin(), slices.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-        for (size_t i = 0, end; i < slices.size(); i = end) {
-            for (end = i + 1; end < slices.size() && slices[end].first == slices[i].first;) ++end;
-            if (end - i > 1) join_slices(slices.data() + i, end - i);
-        }
         for (Contained& c : contained) {
             if (c.piece->pending->empty()) continue;
             move_to_last(*c.piece->pending, c.piece->node, *c.last, nullptr);
             resolve_pending_oof(*c.piece->pending, c.area, false);
         }
         return y - start_y;
-    }
-
-    // CSS Fragmentation 3, 5.4: the lines of an element are cut out of one box
-    template <class Part>
-    static void join_slices(const Part* parts, size_t n) {
-        const LayoutBox &first = *parts[0].second, &last = *parts[n - 1].second;
-        LayoutBox::Slice s{0.0f, 0.0f, first.style.border_left, last.style.border_right, first.pad_l, last.pad_r};
-        for (size_t i = 1; i < n; ++i) s.after += parts[i].second->border_box.w;
-        for (size_t i = 0; i < n; ++i) {
-            LayoutBox& b = *parts[i].second;
-            b.slice = std::make_unique<LayoutBox::Slice>(s);
-            s.before += b.border_box.w;
-            if (i + 1 < n) s.after -= parts[i + 1].second->border_box.w;
-            if (!b.style.corners) continue;
-            CornerStyle c = b.style.corners.get();
-            for (size_t k = 0; k < 4; ++k) {
-                const bool left = k == 0 || k == 3;
-                if (left ? i > 0 : i + 1 < n) c.x[k] = c.y[k] = Length::px(0.0f);
-            }
-            b.style.corners.set(c);
-        }
     }
 
     // CSS 2.1 E.2: what is absolute in an element is drawn after all of its lines. Those found before its first box are in `block`
@@ -7828,6 +7845,30 @@ void LayoutBox::to_screen(const Node* target, Rect& all, std::vector<Rect>* rect
 }
 
 void move_tree(LayoutBox& box, float dx, float dy) { LayoutCtx::offset_tree(box, dx, dy); }
+
+void join_parts(const std::vector<LayoutBox*>& parts, bool vertical) {
+    if (parts.size() < 2) return;
+    BoxSlice s;
+    const LayoutBox &first = *parts.front(), &last = *parts.back();
+    s.vertical = vertical;
+    s.border_start = vertical ? first.style.border_top : first.style.border_left;
+    s.border_end = vertical ? last.style.border_bottom : last.style.border_right;
+    s.pad_start = vertical ? first.pad_t : first.pad_l;
+    s.pad_end = vertical ? last.pad_b : last.pad_r;
+    for (const LayoutBox* p : parts) s.total += vertical ? p->border_box.h : p->border_box.w;
+    for (LayoutBox* p : parts) {
+        p->slice = std::make_unique<BoxSlice>(s);
+        s.before += vertical ? p->border_box.h : p->border_box.w;
+    }
+}
+
+void cut_corners(ComputedStyle& st, bool top, bool right, bool bottom, bool left) {
+    if (!st.corners) return;
+    CornerStyle c = st.corners.get();
+    const bool cut[4] = {top || left, top || right, bottom || right, bottom || left};
+    for (size_t i = 0; i < 4; ++i) if (cut[i]) c.x[i] = c.y[i] = Length::px(0.0f);
+    st.corners.set(c);
+}
 
 const LayoutBox* LayoutBox::find_box(const Node* target) const {
     if (!target) return nullptr;

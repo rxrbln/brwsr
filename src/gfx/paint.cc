@@ -425,22 +425,23 @@ struct FillArea {
     Rect border, padding, content;
     float font_size = 16.0f;
     CornerRadii radii; // of the border box
-    const LayoutBox::Slice* slice = nullptr;
+    const LayoutBox* sliced = nullptr; // a part of a box
 
     explicit FillArea(const LayoutBox& box)
         : border(box.border_box), padding(fill_box_rect(box, FillBox::Padding)), content(box.content_box), font_size(box.style.font_size),
-          radii(box.style.resolve_border_radii(border.w, border.h)), slice(box.slice.get()) {}
+          radii(box.style.resolve_border_radii(border.w, border.h)), sliced(box.slice ? &box : nullptr) {}
     FillArea(const Rect& r, const CornerRadii& corners) : border(r), padding(r), content(r), radii(corners) {}
 
     const Rect& rect(FillBox which) const { return which == FillBox::Padding ? padding : which == FillBox::Content ? content : border; }
-    // Where images are placed: on the lines of an inline element as if they were one
-    Rect placed(FillBox which) const {
+    // CSS Fragmentation 3 6.2: images have their place in all parts together
+    Rect origin(FillBox which) const {
         Rect r = rect(which);
-        if (!slice) return r;
-        const bool inner = which != FillBox::Border, content_only = which == FillBox::Content;
-        const float l = (inner ? slice->border_l : 0.0f) + (content_only ? slice->pad_l : 0.0f), right = (inner ? slice->border_r : 0.0f) + (content_only ? slice->pad_r : 0.0f);
-        r.x = border.x - slice->before + l;
-        r.w = std::max(0.0f, slice->before + border.w + slice->after - l - right);
+        if (!sliced) return r;
+        const BoxSlice& s = *sliced->slice;
+        const float start = which == FillBox::Border ? 0.0f : s.border_start + (which == FillBox::Content ? s.pad_start : 0.0f);
+        const float end = which == FillBox::Border ? 0.0f : s.border_end + (which == FillBox::Content ? s.pad_end : 0.0f);
+        (s.vertical ? r.y : r.x) = (s.vertical ? border.y : border.x) - s.before + start;
+        (s.vertical ? r.h : r.w) = std::max(0.0f, s.total - start - end);
         return r;
     }
     // Corners of an inner box are rounder by its distance to the border box
@@ -456,7 +457,7 @@ struct FillArea {
 void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const FillStyle& fs, size_t i, const std::shared_ptr<Image>& loaded,
                       float op, FillBox default_origin, const Rect* clip_all = nullptr) {
     const FillImage& fi = fs.images[i];
-    const Rect area = box.placed(FillStyle::at(fs.origins, i, default_origin));
+    const Rect area = box.origin(FillStyle::at(fs.origins, i, default_origin));
     const FillBox clip_to = FillStyle::at(fs.clips, i, FillBox::Border);
     const Rect clip = clip_all ? *clip_all : box.rect(clip_to);
     const bool gradient = !fi.gradient.stops.empty();

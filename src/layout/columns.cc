@@ -386,6 +386,9 @@ private:
             if (i > from) out[i - 1].second->next_part = out[i].second.get();
             into[out[i].first - first] = out[i].second.get();
         }
+        std::vector<LayoutBox*> parts;
+        for (LayoutBox* p : into) if (p) parts.push_back(p);
+        join_parts(parts, true);
         share(children, runs, into, first);
     }
 

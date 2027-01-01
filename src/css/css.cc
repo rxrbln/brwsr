@@ -2870,7 +2870,7 @@ std::string_view standard_name(std::string_view p) {
         {"padding-after", "padding-block-end"}, {"padding-before", "padding-block-start"}, {"padding-end", "padding-inline-end"}, {"padding-start", "padding-inline-start"}};
     static constexpr std::string_view kSame[] = {
         "align-content", "align-items", "align-self", "app-region", "appearance", "backface-visibility", "background-clip", "background-origin", "background-size",
-        "border-bottom-left-radius", "border-bottom-right-radius", "border-image", "border-radius", "border-top-left-radius", "border-top-right-radius", "box-shadow", "box-sizing", "clip-path",
+        "border-bottom-left-radius", "border-bottom-right-radius", "border-image", "border-radius", "border-top-left-radius", "border-top-right-radius", "box-decoration-break", "box-shadow", "box-sizing", "clip-path",
         "column-count", "column-gap", "column-rule", "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "columns", "filter",
         "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap", "font-feature-settings", "hyphenate-character", "justify-content",
         "opacity", "order", "perspective", "perspective-origin", "print-color-adjust", "shape-image-threshold", "shape-margin", "shape-outside",

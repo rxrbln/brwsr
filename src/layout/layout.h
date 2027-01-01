@@ -63,6 +63,13 @@ struct LineSpan {
     float top = 0.0f, bottom = 0.0f;
 };
 
+// Of a part of a divided box, on a line or in a column: where it is in the box that the parts make together
+struct BoxSlice {
+    float before = 0.0f, total = 0.0f;
+    float border_start = 0.0f, border_end = 0.0f, pad_start = 0.0f, pad_end = 0.0f; // of the whole one
+    bool vertical = false;
+};
+
 struct LayoutBox {
     const Node*   node = nullptr;
     ComputedStyle style;
@@ -105,11 +112,6 @@ struct LayoutBox {
         }
         void move(float dy) { first += dy, last += dy; } // with the text, in a box that stays
     } baselines;
-    struct Slice {
-        float before = 0.0f, after = 0.0f;                                    // widths of the other lines
-        float border_l = 0.0f, border_r = 0.0f, pad_l = 0.0f, pad_r = 0.0f;   // on the first and the last line
-    };
-    std::unique_ptr<Slice> slice; // of an inline element on several lines: its background is that of one long line
     std::vector<Rect> mask_areas; // places of those from a <mask>, from the corner of border_box
     struct FieldMarks {
         Rect caret; // without a width if it is not shown
@@ -117,6 +119,7 @@ struct LayoutBox {
     };
     std::unique_ptr<FieldMarks> marks; // of a text field
 
+    std::unique_ptr<BoxSlice> slice; // null for a box in one piece
     LayoutBox* next_part = nullptr; // of a box that is divided between columns
     std::vector<LineSpan> line_spans; // while its columns are made
     bool spans_columns = false;
@@ -165,6 +168,10 @@ struct BoxMove {
     float dx = 0.0f, dy = 0.0f;
 };
 
+// The parts from the first to the last one, whose borders are cut already
+void join_parts(const std::vector<LayoutBox*>& parts, bool vertical);
+// The corners at the top, right, bottom and left edge become square
+void cut_corners(ComputedStyle& st, bool top, bool right, bool bottom, bool left);
 // During the layout: with all that is in it
 void move_tree(LayoutBox& box, float dx, float dy);
 

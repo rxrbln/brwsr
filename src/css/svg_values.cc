@@ -42,6 +42,7 @@ constexpr Property kProperties[] = {
                                                 "slider-horizontal square-button textarea textfield "},
     {"aspect-ratio", Kind::Ratio, false, "auto"},
     {"baseline-shift", Kind::Length, false, "0px", "sub super "},
+    {"box-decoration-break", Kind::Keyword, false, "slice", "clone "},
     {"break-after", Kind::Keyword, false, "auto", "avoid avoid-column avoid-page column left page recto right verso "},
     {"break-before", Kind::Keyword, false, "auto", "avoid avoid-column avoid-page column left page recto right verso "},
     {"break-inside", Kind::Keyword, false, "auto", "avoid avoid-column avoid-page "},
