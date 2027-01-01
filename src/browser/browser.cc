@@ -3767,10 +3767,17 @@ bool Browser::offset_from(Node& n, Node* parent, float& x, float& y) {
     if (!layout || !layout->node_rect(&n, r, &lines)) return false;
     if (!lines.empty()) r = lines[0]; // CSSOM View 7.1: the first box
     const LayoutBox* outer = parent ? layout->find_box(parent) : nullptr;
-    // Transforms do not count, but those that only move are in the boxes
+    // Transforms do not count, but those that only move are in the boxes; neither does how far a box between the two is scrolled
+    const ComputedStyle* own = style_of(n);
+    Position place = own ? own->position : Position::Static;
     for (const Node* cur = &n; cur && cur != parent; cur = cur->parent ? cur->parent : cur->shadow_host) {
         const LayoutBox* b = layout->find_box(cur);
         if (!b) continue;
+        if (cur != &n && ((place != Position::Fixed && (place != Position::Absolute || b->style->position != Position::Static)) || contains_fixed(cur, b->style))) {
+            r.x += b->scroll_left;
+            r.y += b->scroll_top;
+            place = b->style->position;
+        }
         r.x -= b->moved_x;
         r.y -= b->moved_y;
     }

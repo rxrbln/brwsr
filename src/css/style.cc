@@ -6532,7 +6532,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (node->has_attr("noshade") || node->has_attr("color")) for (const BorderSide& side : kBorderSides) st.*side.style = BorderStyle::Solid;
                 if (Color c; node->has_attr("color") && parse_html_color(node->attr("color"), c)) set_border_color(c);
                 else if (node->has_attr("noshade")) st.background = Color::rgb(128, 128, 128);
-                if (node->has_attr("size")) parse_html_dim(node->attr("size"), st.height);
+                if (float size = 0.0f; node->has_attr("size") && scan_css_number(trim_view(node->attr("size")), size) > 0) { // HTML 15.3.7: with both lines
+                    st.height = Length::px(std::max(0.0f, size - 2.0f));
+                    if (size <= 1.0f) st.border_bottom = 0.0f;
+                }
                 if (node->has_attr("color")) { Color c; if (parse_html_color(node->attr("color"), c)) st.background = c; }
             } else if (tag == "br" && node->has_attr("clear")) {
                 std::string_view cl = trim_view(node->attr("clear"));

@@ -2192,6 +2192,41 @@ void test_absolute_in_grid_area() {
     if (out != want) std::fprintf(stderr, "areas: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
 }
 
+// offsetTop does not depend on how far boxes below the offsetParent are scrolled; the answers of Chromium
+void test_offsets_in_scrollers() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}div.s{width:200px;height:60px;overflow:hidden}p{margin:0;height:150px;width:300px}</style>
+<div class=s><p><i>a</i></p></div><div class=s style="position:relative"><p><i>a</i></p></div><div style="position:relative;padding:5px"><div class=s><p><i>a</i></p><i style="position:absolute;top:7px">x</i><i style="position:relative;top:3px">x</i><div class=s><b>b</b><p></p></div></div></div>
+<hr size=10><hr size=1><hr size=2 noshade><hr size=7 color=red><hr size=0><hr size=1 noshade><hr style="height:5px">)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('.s')].forEach(s=>{s.scrollTop=30;s.scrollLeft=11}),[...document.querySelectorAll('p,i,b,hr,div')].map((e,n)=>{const c=getComputedStyle(e);return [n,e.tagName,e.offsetLeft,e.offsetTop,e.offsetHeight,c.height,c.borderTopWidth,c.borderBottomWidth,c.borderTopStyle].join(' ')}).join('\n'))_", &out, &err));
+    const std::string want = R"_(0 DIV 0 0 60 60px 0px 0px none
+1 P 0 0 150 150px 0px 0px none
+2 I 0 1 17 auto 0px 0px none
+3 DIV 0 60 60 60px 0px 0px none
+4 P 0 0 150 150px 0px 0px none
+5 I 0 1 17 auto 0px 0px none
+6 DIV 0 120 70 60px 0px 0px none
+7 DIV 5 5 60 60px 0px 0px none
+8 P 5 5 150 150px 0px 0px none
+9 I 5 6 17 auto 0px 0px none
+10 I 5 7 20 20px 0px 0px none
+11 I 5 159 17 auto 0px 0px none
+12 DIV 5 175 60 60px 0px 0px none
+13 B 5 176 17 auto 0px 0px none
+14 P 5 195 150 150px 0px 0px none
+15 HR 0 198 10 8px 1px 1px inset
+16 HR 0 216 1 0px 1px 0px inset
+17 HR 0 225 2 0px 1px 1px solid
+18 HR 0 235 7 5px 1px 1px solid
+19 HR 0 250 1 0px 1px 0px inset
+20 HR 0 259 1 0px 1px 0px solid
+21 HR 0 268 7 5px 1px 1px inset)_";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "offsets: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9856,6 +9891,7 @@ void run_css_tests() {
     test_static_positions_rtl();
     test_boxes_right_to_left();
     test_absolute_in_grid_area();
+    test_offsets_in_scrollers();
     test_text_direction();
     test_space_kerning();
     test_anchors();
