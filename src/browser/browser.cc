@@ -16,6 +16,7 @@
 #include "css/computed_names.h"
 #include "css/invalidation.h"
 #include "css/rule_text.h"
+#include "gfx/moving_layers.h"
 #include "gfx/paint.h"
 #include "gfx/svg_file.h"
 #include "html/form_values.h"
@@ -6523,6 +6524,10 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
     _effect_watch.tick(dt);
     if (_effect_watch.rested() && _doc) _doc->dirty_paint = true;
+    for (auto& [id, st] : _iframes) {
+        st.watch.tick(dt);
+        if (st.watch.rested() && st.doc_keepalive && _doc) st.doc_keepalive->dirty_paint = _doc->dirty_paint = true;
+    }
     if (_address.tick_drag(dt)) _dirty_chrome = _dirty_present = true;
     if (_invalid_control && (_invalid_shown_s += dt) > 6.0f) show_validation_message(nullptr, {});
     bool moved = false;
@@ -6926,7 +6931,7 @@ void Browser::recompute_styles() {
                 need_layout = lines(old_style) || lines(new_style); // all text inside shows them
             }
         }
-        if (old_style && new_style) note_placed(n, *old_style, *new_style);
+        if (old_style && new_style) note_placed(_effect_watch, n, *old_style, *new_style);
         // A style sheet that arrives must not fade in what had no transition before
         const bool fades = new_style && new_style->transition && !_fresh_containers && !(sheets_came && old_style && !old_style->transition);
         if (old_style && (fades || _transitions.count(n))) snap(n, *old_style);
@@ -7235,10 +7240,7 @@ void Browser::update_page(bool load_page_iframes) {
         // so page_display_list_snapshot() is truly zero-copy with no concurrent mutation!
         auto next_dl = std::make_shared<DisplayList>();
         next_dl->generation = _dl_gen;
-        // Three quarters of what the renderer keeps, and one texture as large as four windows
-        const double per_px = static_cast<double>(_tile_scale) * static_cast<double>(_tile_scale), window = static_cast<double>(_w) * static_cast<double>(_h);
-        const OwnLayer own = _on_gpu ? _effect_watch.start(static_cast<double>(GlRenderer::kMaxLayerBytes / 4u * 3u / 4u) / per_px, 4.0 * window / per_px) : OwnLayer{};
-        build_display_list(_layout.get(), *next_dl, false, &_fonts, own);
+        build_display_list(_layout.get(), *next_dl, false, &_fonts, own_layers(_effect_watch));
         _dl_gen = next_dl->generation;
 
         // Native modern form input rendering (<input type="color|date|time"> swatches & cues)
@@ -8450,12 +8452,12 @@ void Browser::lay_out_frame(Node& n, IframeState& st) {
     // Animations out of view wait for it, and for their end
     const Node* outer = &n;
     while (const Node* up = containing_frame(outer->owner_doc)) outer = up;
-    if (st.animated && n.media_image && !size_changed && !st.retry_truncated_layout && !sdoc->needs_style_recompute() && !sdoc->resources_dirty &&
+    if (st.animated && sdoc->shown && !size_changed && !st.retry_truncated_layout && !sdoc->needs_style_recompute() && !sdoc->resources_dirty &&
         (_has_active_animations || !_transitions.empty()) && !is_near_view(outer)) return;
     st.animated = false;
     if (st.retry_truncated_layout) sdoc->dirty_layout = true;
     st.retry_truncated_layout = false;
-    if (n.media_image && st.layout && !size_changed && !sdoc->needs_style_recompute() && !sdoc->dirty_layout && !sdoc->dirty_paint && !sdoc->resources_dirty) return;
+    if (sdoc->shown && st.layout && !size_changed && !sdoc->needs_style_recompute() && !sdoc->dirty_layout && !sdoc->dirty_paint && !sdoc->resources_dirty) return;
     const MediaEnv menv = frame_env(st, n.id);
     if (st.styles.empty() || size_changed || sdoc->needs_style_recompute()) {
         if (size_changed) sdoc->dirty_style = true;
@@ -8486,18 +8488,26 @@ void Browser::lay_out_frame(Node& n, IframeState& st) {
     sdoc->dirty_paint = true;
 }
 
+// Three quarters of what the renderer keeps are for all documents, and for one texture as much as four windows
+OwnLayer Browser::own_layers(EffectWatch& watch) {
+    if (!_on_gpu) return {};
+    const double per_px = static_cast<double>(_tile_scale) * static_cast<double>(_tile_scale), window = static_cast<double>(_w) * static_cast<double>(_h);
+    double others = _effect_watch.used() - watch.used();
+    for (const auto& [id, st] : _iframes) others += st.watch.used();
+    return watch.start(static_cast<double>(GlRenderer::kMaxLayerBytes / 4u * 3u / 4u) / per_px - others, 4.0 * window / per_px);
+}
+
 void Browser::draw_frame(Node& n, IframeState& st) {
     Document* sdoc = n.iframe_doc.get();
-    if (!st.layout || (n.media_image && (st.animated || !sdoc->dirty_paint))) return;
-    DisplayList sdl;
+    if (!st.layout || (sdoc->shown && (st.animated || !sdoc->dirty_paint))) return;
+    auto list = std::make_shared<DisplayList>();
     // CSS Color Adjustment 1 §2.4: the canvas is seen through only in the same scheme
     const StyleScope around = style_scope(static_cast<const Document*>(n.owner_doc));
     const auto own = around.styles ? around.styles->find(&n) : _styles.end();
     const bool same_scheme = st.layout->style->dark == (around.styles && own != around.styles->end() && own->second.dark);
-    build_display_list(st.layout.get(), sdl, /*transparent_canvas=*/same_scheme, &_fonts);
-    st.sw.resize(st.width, st.height);
-    st.sw.render(sdl, _fonts, st.scroll_y);
-    n.media_image = st.sw.image();
+    build_display_list(st.layout.get(), *list, /*transparent_canvas=*/same_scheme, &_fonts, own_layers(st.watch));
+    flatten_layers(*list, st.scroll_y, static_cast<float>(st.width), static_cast<float>(st.height));
+    sdoc->shown = std::move(list);
     sdoc->dirty_paint = false;
     n.owner_doc->dirty_paint = _doc->dirty_paint = true;
 }
@@ -14033,7 +14043,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 }
 
 bool Browser::has_active_work() const {
-    if (_effect_watch.waits() || needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
+    if (_effect_watch.waits() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& f) { return f.second.watch.waits(); }) || needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
     if (_doc && (!_doc->image_changes.empty() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& kv) { return kv.second.doc_keepalive && !kv.second.doc_keepalive->image_changes.empty(); }))) return true;
     if ((_fonts.wants_fonts() || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;

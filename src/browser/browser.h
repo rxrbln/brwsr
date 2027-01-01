@@ -695,7 +695,7 @@ private:
     static float root_font_size(const StyleScope& at);
     void stop_animations(const Node* n);
     void note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due);
-    void note_placed(const Node* n, const ComputedStyle& old, const ComputedStyle& st);
+    void note_placed(EffectWatch& watch, const Node* n, const ComputedStyle& old, const ComputedStyle& st);
     void note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r);
     bool update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored, const StyleScope& at);
     // `again`: elements that need another style themselves, since a custom property has another value
@@ -969,7 +969,7 @@ private:
         StyleRuleCache rule_cache;
         ImageCache images;
         std::unordered_set<std::string> attempted_images;
-        SoftwareRenderer sw;
+        EffectWatch watch;
     };
     IframeState* frame_state(const Document& doc);
     // The policies in force for what a document loads and runs; 0 = the page
@@ -992,6 +992,7 @@ private:
     bool fit_frame(Node& frame, IframeState& st); // true = has another size now
     void lay_out_frame(Node& frame, IframeState& st);
     void draw_frame(Node& frame, IframeState& st);
+    OwnLayer own_layers(EffectWatch& watch); // for the next display list of that document
 
     // `client` is the URL of the document that causes the request, `document` its root node id (0 = the page)
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,

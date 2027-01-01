@@ -956,6 +956,27 @@ void add_borders(const LayoutBox& box, const Rect& bb, const CornerRadii& radii,
     add_border_layers(cmd, {st.border_top_style, st.border_right_style, st.border_bottom_style, st.border_left_style}, out);
 }
 
+// The window of a frame: the commands that its own document has painted
+void paint_frame(const LayoutBox& box, const DisplayList& shown, const CornerRadii& radii, float op, std::vector<DrawCmd>& out) {
+    const Rect& cb = box.content_box;
+    if (cb.w <= 0.0f || cb.h <= 0.0f || shown.cmds.empty()) return;
+    DisplayList::push_clip_into(out, cb, radii);
+    const float zoom = box.style->zoom;
+    const float to[6] = {zoom, 0.0f, 0.0f, zoom, std::round(cb.x), std::round(cb.y)};
+    DisplayList::push_transform_into(out, to, {0.0f, 0.0f, cb.w / zoom, cb.h / zoom});
+    // Nothing in it blends with the page
+    const DrawCmd& first = shown.cmds.front();
+    const bool opaque = first.op == DrawOp::FillRect && first.color.a == 255 && first.rect.w * zoom >= cb.w && first.rect.h * zoom >= cb.h;
+    const bool group = op < 1.0f || (!opaque && std::any_of(shown.cmds.begin(), shown.cmds.end(), [](const DrawCmd& c) {
+        return c.op == DrawOp::Backdrop || (c.op == DrawOp::PushLayer && (c.layer->blend != BlendMode::Normal || c.layer->covers_group()));
+    }));
+    if (group) open_layer(out, BlendMode::Normal, op);
+    out.insert(out.end(), shown.cmds.begin(), shown.cmds.end());
+    if (group) DisplayList::pop_layer_into(out);
+    DisplayList::pop_transform_into(out);
+    DisplayList::pop_clip_into(out);
+}
+
 void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip, PlanePart part = PlanePart::Whole) {
     const auto& st = *box.style;
     if (op <= 0.001f) return;
@@ -1079,10 +1100,13 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
     }
 
-    // 5. Image / inline SVG payload (including deferred below-the-fold SVGs and live iframe/canvas/video media_image)
+    if (st.visible && box.node && box.node->tag == "iframe" && box.node->iframe_doc && box.node->iframe_doc->shown)
+        paint_frame(box, *box.node->iframe_doc->shown, radii.grown(-st.border_top, -st.border_right, -st.border_bottom, -st.border_left), op, out);
+
+    // 5. Image / inline SVG payload (including deferred below-the-fold SVGs and live canvas/video media_image)
     std::shared_ptr<Image> draw_img = box.image;
     if (box.node && box.node->is_element() &&
-        (box.node->tag == "iframe" || box.node->tag == "canvas" || box.node->tag == "video") &&
+        (box.node->tag == "canvas" || box.node->tag == "video") &&
         box.node->media_image && box.node->media_image->has_content()) {
         draw_img = box.node->media_image;
     }

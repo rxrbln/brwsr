@@ -1538,7 +1538,7 @@ struct LayoutCtx {
                 if (auto p = try_key(node->parent->attr("src"))) return p;
             }
         }
-        if (node->tag == "canvas" || node->tag == "iframe") {
+        if (node->tag == "canvas") {
             if (node->media_image && node->media_image->has_content()) return node->media_image;
             return nullptr;
         }

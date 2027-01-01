@@ -262,6 +262,50 @@ void test_changing_places() {
     CHECK(run("") == 1);
 }
 
+// What a frame shows is a part of the list of the page
+void test_boxes_in_frames() {
+    Scrolled p("<body style='background: #ff0'><iframe id=f style='position: absolute; left: 20.4px; top: 30px; width: 200px; height: 100px; border: 2px solid #000; border-radius: 20px' srcdoc=\""
+               "<!doctype html><style>body { margin: 0; height: 500px } div { position: absolute; width: 40px; height: 20px }</style>"
+               "<div id=a style='left: 0; top: 40px; background: #00f'></div><div style='left: 150px; top: 300px; background: #f0f'></div>"
+               "<div style='position: fixed; right: 0; bottom: 30px; background: #0f0'></div><div style='left: 0; top: 400px; width: 300px; background: #800'></div>"
+               "<div style='left: 90px; top: 0; background: #888; mix-blend-mode: multiply'></div>\"></iframe>");
+    if (!p.b.js_engine().available()) return;
+    for (int i = 0; i < 3; ++i) p.b.update();
+    const auto run = [&](const std::string& js) {
+        p.b.js_engine().eval("{ const w = f.contentWindow, a = w.document.getElementById('a'); " + js + " }");
+        p.b.update();
+        size_t own = 0;
+        for (const MovingLayer& l : p.b.display_list().layers) own += l.own == OwnKind::Moves;
+        return own;
+    };
+    const auto rest = [&] {
+        for (int i = 0; i < 12; ++i) p.b.tick_frame(false, 0.05f);
+        return run("");
+    };
+    CHECK(run("") == 0 && p.is(30, 80, 0x0000FF) && p.is(80, 80, 0xFFFF00) && p.is(215, 95, 0x00FF00) && p.is(23, 33, 0xFFFF00) && p.is(215, 125, 0xFFFF00));
+    CHECK(p.is(120, 40, 0x888888)); // blended with the frame only, which shows nothing there
+    size_t drawn = 0;
+    for (const DrawCmd& c : p.b.display_list().cmds) drawn += c.op == DrawOp::FillRect;
+    CHECK(drawn <= 6); // without what lies below its window
+    run("w.scrollTo(0, 290)");
+    CHECK(run("") == 0 && p.is(180, 50, 0xFF00FF) && p.is(215, 95, 0x00FF00) && p.is(30, 80, 0xFFFF00));
+    run("w.scrollTo(0, 0)");
+    run("w.document.querySelector('[style*=multiply]').remove()");
+    p.b.set_on_gpu(true);
+    CHECK(run("a.style.left = '10px'") == 0 && rest() == 0);
+    run("a.style.left = '20px'");
+    CHECK(run("a.style.left = '180px'") == 1 && p.is(205, 80, 0x0000FF) && p.is(225, 80, 0xFFFF00) && p.is(60, 80, 0xFFFF00)); // cut by the window
+    CHECK(rest() == 0 && p.is(205, 80, 0x0000FF) && !p.b.has_active_work());
+    run("a.style.left = 0; a.style.transform = 'translateX(1px)'");
+    CHECK(run("a.style.transform = 'translateX(60px)'") == 1 && p.is(90, 80, 0x0000FF) && p.is(30, 80, 0xFFFF00));
+    run("f.style.zoom = 2"); // at 40.8, 60
+    CHECK(run("a.style.transform = ''; a.style.left = '20px'") == 1 && p.is(90, 170, 0x0000FF) && p.is(160, 170, 0x0000FF) && p.is(75, 170, 0xFFFF00));
+    run("f.style.zoom = 1; a.style.left = 0; f.style.opacity = .5");
+    CHECK(rest() == 0);
+    run("a.style.transform = 'translateX(30px)'");
+    CHECK(run(" a.style.transform = 'translateX(50px)'") == 0 && p.is(90, 80, 0x808080)); // one picture with its effect
+}
+
 } // namespace
 
 void run_layer_tests() {
@@ -274,4 +318,5 @@ void run_layer_tests() {
     test_changing_filters();
     test_changing_boxes();
     test_changing_places();
+    test_boxes_in_frames();
 }
