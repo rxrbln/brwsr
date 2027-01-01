@@ -876,6 +876,8 @@ struct ConditionParser {
     }
 };
 
+constexpr float kMediaPxEps = 1.0f / 64.0f;
+
 Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
     const float vw = env.vw, vh = env.vh;
     if (cond.empty()) return Condition::Unknown;
@@ -915,22 +917,23 @@ Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
         if (name.rfind("min-", 0) == 0) side = 1;
         else if (name.rfind("max-", 0) == 0) side = -1;
         if (side) name.remove_prefix(4);
+        // eps is what rounding may add: (max-width: 1279.98px) ends below 1280px
         auto range = [&](bool valid, float have, const float& want, float eps) {
             if (!valid) return Condition::Unknown;
-            return is(side > 0 ? have >= want - eps * 0.1f : side < 0 ? have <= want + eps * 0.1f : std::fabs(have - want) < eps);
+            return is(side > 0 ? have >= want - eps : side < 0 ? have <= want + eps : std::fabs(have - want) <= eps);
         };
         float want = 0.0f;
         if (webkit) {
-            if (name == "device-pixel-ratio") return range(parse_dppx(val, want), env.dpr, want, 0.05f);
+            if (name == "device-pixel-ratio") return range(parse_dppx(val, want), env.dpr, want, 0.005f);
             return feat == "-webkit-transform-3d" ? is(val != "0") : Condition::Unknown;
         }
-        if (name == "width" || name == "inline-size" || name == "device-width") return range(parse_mq_px(val, want), vw, want, 0.5f);
-        if (name == "height" || name == "block-size" || name == "device-height") return range(parse_mq_px(val, want), vh, want, 0.5f);
-        if (name == "aspect-ratio" || name == "device-aspect-ratio") return range(parse_ratio(val, want), vw / std::max(1.0f, vh), want, 0.02f);
-        if (name == "resolution") return range(parse_dppx(val, want), env.dpr, want, 0.05f);
-        if (name == "color") return range(parse_float(val, want), 8.0f, want, 0.5f);
-        if (name == "monochrome" || name == "color-index") return range(parse_float(val, want), 0.0f, want, 0.5f);
-        if (name == "horizontal-viewport-segments" || name == "vertical-viewport-segments") return range(parse_float(val, want), 1.0f, want, 0.5f);
+        if (name == "width" || name == "inline-size" || name == "device-width") return range(parse_mq_px(val, want), vw, want, kMediaPxEps);
+        if (name == "height" || name == "block-size" || name == "device-height") return range(parse_mq_px(val, want), vh, want, kMediaPxEps);
+        if (name == "aspect-ratio" || name == "device-aspect-ratio") return range(parse_ratio(val, want), vw / std::max(1.0f, vh), want, 1e-5f);
+        if (name == "resolution") return range(parse_dppx(val, want), env.dpr, want, 0.005f);
+        if (name == "color") return range(parse_float(val, want), 8.0f, want, 0.0f);
+        if (name == "monochrome" || name == "color-index") return range(parse_float(val, want), 0.0f, want, 0.0f);
+        if (name == "horizontal-viewport-segments" || name == "vertical-viewport-segments") return range(parse_float(val, want), 1.0f, want, 0.0f);
         if (side) return Condition::Unknown;
 
         const bool touch = env.coarse_pointer;
@@ -988,7 +991,7 @@ Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
         if (op == ">=") return is(a >= b);
         if (op == "<")  return is(a < b);
         if (op == ">")  return is(a > b);
-        if (op == "=")  return is(std::fabs(a - b) < 0.5f);
+        if (op == "=")  return is(std::fabs(a - b) <= kMediaPxEps);
         return Condition::Unknown;
     };
     if (toks.size() == 3 && toks[1].is_op)
