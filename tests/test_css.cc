@@ -1777,6 +1777,39 @@ void test_scrollbar_and_background_values() {
     if (!err.empty() || out.find("fixed, scroll") == std::string::npos) std::fprintf(stderr, "values: %s %s\n", out.c_str(), err.c_str());
 }
 
+// The grip in the corner changes the inline style, only along the axes of `resize`
+void test_resize() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0}div,textarea{display:block;box-sizing:content-box;margin:0;width:150px;height:60px;padding:5px;border:0}</style>
+        <textarea id=a></textarea><div id=b style="resize:vertical;overflow:auto"></div><div id=c style="resize:both"></div><div id=d style="resize:both;overflow:hidden;box-sizing:border-box;max-width:170px"></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto pull = [&](const char* id, int dx, int dy) {
+        const Rect r = b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box;
+        InputEvent ev{};
+        ev.type = EventType::MouseDown;
+        ev.x = static_cast<int>(r.x + r.w) - 4;
+        ev.y = static_cast<int>(r.y + r.h + b.chrome_height()) - 4;
+        ev.buttons_mask = 1;
+        b.handle_event(ev);
+        ev.type = EventType::MouseMove;
+        ev.x += dx;
+        ev.y += dy;
+        b.handle_event(ev);
+        ev.type = EventType::MouseUp;
+        ev.buttons_mask = 0;
+        b.handle_event(ev);
+        ev.type = EventType::MouseMove;
+        ev.x += 50;
+        b.handle_event(ev);
+        b.update();
+    };
+    for (const char* id : {"d", "c", "b", "a"}) pull(id, 30, 20); // from below, so that the others stay in their places
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...'abcd'].map(i=>{const e=document.getElementById(i);return getComputedStyle(e).resize+' '+e.style.width+' '+e.style.height+' '+e.offsetWidth+' '+e.offsetHeight}).join()", &out, &err));
+    CHECK(out == "both 180px 80px 190 90,vertical  80px 160 90,both   160 70,both 180px 80px 170 80");
+    if (!out.starts_with("both 180px")) std::fprintf(stderr, "resize: %s %s\n", out.c_str(), err.c_str());
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9435,6 +9468,7 @@ void run_css_tests() {
     test_counter_scopes_and_quotes();
     test_scroll_snap();
     test_hyphens();
+    test_resize();
     test_scrollbar_and_background_values();
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();

@@ -292,6 +292,7 @@ constexpr Grammar kGrammars[] = {
     {"perspective", "none | <length 0>"},
     {"perspective-origin", "<@position>"},
     {"quotes", "auto | none | [<string> <string>]+"},
+    {"resize", "none | both | horizontal | vertical | inline | block"},
     {"right", "<@margin>"},
     {"rotate", "none | <angle> | [x | y | z | <number>{3}] && <angle>"},
     {"row-gap", "normal | <lp 0>"},

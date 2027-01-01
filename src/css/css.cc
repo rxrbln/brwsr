@@ -3135,6 +3135,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
     case 'r':
         if (p == "right") return PropId::Right;
         if (p == "row-gap") return PropId::RowGap;
+        if (p == "resize") return PropId::Resize;
         if (p == "rotate") return PropId::Rotate;
         return PropId::Unknown;
     case 's':

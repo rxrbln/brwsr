@@ -219,6 +219,7 @@ enum class PropId : uint16_t {
     BackgroundBlendMode,
     ScrollbarColor,
     ScrollbarGutter,
+    Resize,
     WebkitTextFillColor,
     WebkitTextStroke,
     WebkitTextStrokeWidth,

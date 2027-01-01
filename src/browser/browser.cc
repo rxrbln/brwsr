@@ -852,6 +852,30 @@ std::string Browser::window_title() const {
     return BRWSR_NAME;
 }
 
+bool Browser::start_resizing(Node* hit, float x, float y) {
+    for (Node* n = hit; n; n = n->parent) {
+        float px = x, py = y;
+        const LayoutBox* box = n->is_element() ? box_of(n, px, py) : nullptr;
+        bool wide = false, high = false;
+        if (!box || !box->resize_grip(wide, high).contains(px, py)) continue;
+        const Rect& size = box->style.box_sizing == BoxSizing::BorderBox ? box->border_box : box->content_box;
+        _resizing = {n, x, y, wide ? size.w : -1.0f, high ? size.h : -1.0f};
+        return true;
+    }
+    return false;
+}
+
+// Min and max sizes are limits of the layout as for any other value
+void Browser::resize_to(float x, float y) {
+    const auto set = [&](const char* prop, float from, float by) {
+        const float to = std::max(from + by, std::min(from, 15.0f));
+        if (from >= 0.0f) _js.set_inline_style(_resizing.node.get(), prop, std::to_string(std::lround(to)) + "px");
+    };
+    set("width", _resizing.w, x - _resizing.x);
+    set("height", _resizing.h, y - _resizing.y);
+    _dirty_present = true;
+}
+
 std::string Browser::cursor() const {
     if (!_hovered_node || _ctx_open || static_cast<float>(_last_mouse_y) < chrome_height()) return "default";
     const Node* n = _hovered_node->is_element() ? _hovered_node : _hovered_node->parent;
@@ -11268,6 +11292,8 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
         }
     }
 
+    if (_resizing.node && (btns & 1u)) resize_to(dx, dy);
+
     // Live <input type="range"> drag scrubbing while left mouse button is held
     if (_dragging_range && (btns & 1u) && _layout) {
         update_range_from_pointer(_dragging_range, dx, dy, false);
@@ -11667,7 +11693,9 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
             }
         }
         // The slider has the press: no drag of what it is in, no text selection
-        if (_dragging_range || _scrubbing_media) _dnd.pending = _selection.dragging = false;
+        const bool resizing = start_resizing(hit, dx, dy);
+        if (resizing) _dragging_field = nullptr;
+        if (_dragging_range || _scrubbing_media || resizing) _dnd.pending = _selection.dragging = false;
     }
 }
 
@@ -11733,6 +11761,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     }
 
     if (ev.button == 0) _dragging_field = nullptr;
+    if (ev.button == 0) _resizing = {};
     if (ev.button == 0) _selection.dragging = false;
 
     if (!_layout || !_doc) { _mousedown_node = nullptr; return; }

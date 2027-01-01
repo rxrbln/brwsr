@@ -408,6 +408,8 @@ enum class ContainerType : uint8_t { Normal, InlineSize, Size };
 
 enum class ScrollbarWidth : uint8_t { Auto, Thin, None };
 
+inline constexpr std::string_view kResizeNames[] = {"none", "both", "horizontal", "vertical", "inline", "block"};
+
 struct ScrollbarColors {
     Color thumb, track;
     bool operator==(const ScrollbarColors&) const = default;
@@ -895,6 +897,7 @@ struct ComputedStyle {
     std::shared_ptr<ComputedStyle> backdrop_style; // of an element in the top layer
     std::shared_ptr<ComputedStyle> file_button_style; // of an <input type=file>
 
+    enum class Resize : uint8_t { None, Both, Horizontal, Vertical, Inline, Block } resize = Resize::None;
     ScrollbarWidth scrollbar_width = ScrollbarWidth::Auto;
     std::shared_ptr<const ScrollbarColors> scrollbar_colors; // null: auto
     enum class ScrollbarGutter : uint8_t { Auto, Stable, BothEdges } scrollbar_gutter = ScrollbarGutter::Auto; // the bars take no room

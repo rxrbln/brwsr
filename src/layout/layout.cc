@@ -8135,6 +8135,19 @@ Rect LayoutBox::scroll_range() const {
     return {scrolls_back_x() ? -w : 0.0f, scrolls_back_y() ? -h : 0.0f, w, h};
 }
 
+Rect LayoutBox::resize_grip(bool& x, bool& y) const {
+    using Resize = ComputedStyle::Resize;
+    const Resize r = style.resize;
+    const bool sideways = style.writing_mode != WritingMode::HorizontalTb;
+    x = r == Resize::Both || r == Resize::Horizontal || r == (sideways ? Resize::Block : Resize::Inline);
+    y = r == Resize::Both || r == Resize::Vertical || r == (sideways ? Resize::Inline : Resize::Block);
+    if ((!x && !y) || !node || inline_fragment || !style.visible || style.overflow_y == Overflow::Visible || style.overflow_y == Overflow::Clip) return {};
+    constexpr float kGrip = 15.0f;
+    const Rect port = padding_box();
+    const float w = std::min(kGrip, port.w), h = std::min(kGrip, port.h);
+    return {port.x + port.w - w, port.y + port.h - h, w, h};
+}
+
 // The content begins at the right from right to left, and where the items or lines of a flex box are turned round
 bool LayoutBox::scrolls_back_x() const {
     const bool flex = style.display == Display::Flex || style.display == Display::InlineFlex;

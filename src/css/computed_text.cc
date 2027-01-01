@@ -339,6 +339,7 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     }
     if (prop == "mix-blend-mode") return std::string(kBlendModeNames[static_cast<size_t>(st.mix_blend_mode)]);
     if (prop == "scrollbar-color") return st.scrollbar_colors ? css_color_text(st.scrollbar_colors->thumb) + " " + css_color_text(st.scrollbar_colors->track) : "auto";
+    if (prop == "resize") return std::string(kResizeNames[static_cast<size_t>(st.resize)]);
     if (prop == "scrollbar-gutter") {
         static constexpr const char* kNames[] = {"auto", "stable", "stable both-edges"};
         return kNames[static_cast<size_t>(st.scrollbar_gutter)];

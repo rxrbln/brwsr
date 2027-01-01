@@ -359,8 +359,27 @@ bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
     return false;
 }
 
+// Two lines across the corner, each with a light edge
+void paint_resize_grip(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
+    bool x = false, y = false;
+    const Rect grip = box.resize_grip(x, y);
+    if (grip.empty() || op <= 0.001f) return;
+    const Rect b = box.border_box;
+    DisplayList::push_clip_into(out, b, box.style.resolve_border_radii(b.w, b.h));
+    const float right = grip.x + grip.w - 2.0f, bottom = grip.y + grip.h - 2.0f;
+    for (const int length : {8, 4}) {
+        for (int i = 0; i < length; ++i) {
+            const float px = right - static_cast<float>(i), py = bottom - static_cast<float>(length - 1 - i);
+            DisplayList::fill_rect_into(out, {px - 1.0f, py - 1.0f, 1.0f, 1.0f}, Color::rgba(0, 0, 0, 153), 0.0f, op);
+            DisplayList::fill_rect_into(out, {px, py - 1.0f, 1.0f, 1.0f}, Color::rgba(255, 255, 255, 153), 0.0f, op);
+        }
+    }
+    DisplayList::pop_clip_into(out);
+}
+
 void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
     const auto& st = box.style;
+    if (st.resize != ComputedStyle::Resize::None) paint_resize_grip(box, out, op);
     if (!st.visible || op <= 0.001f || st.scrollbar_width == ScrollbarWidth::None || st.scrollbar_hidden) return;
     if (!box.node || !box.node->is_element()) return;
     const std::string& tag = box.node->tag;

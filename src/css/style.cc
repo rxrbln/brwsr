@@ -2157,6 +2157,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ScrollbarWidth: reset(&S::scrollbar_width); break;
     case PropId::ScrollbarColor: inherit(&S::scrollbar_colors); break;
     case PropId::ScrollbarGutter: reset(&S::scrollbar_gutter); break;
+    case PropId::Resize: reset(&S::resize); break;
     case PropId::ScrollBehavior: {
         ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
         s.smooth = reset_src.scroll && reset_src.scroll->smooth;
@@ -4870,6 +4871,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "all")) st.column_span_all = true;
         else if (ascii_ieq(val, "none")) st.column_span_all = false;
         break;
+    case PropId::Resize: {
+        const auto* name = std::find_if(std::begin(kResizeNames), std::end(kResizeNames), [&](std::string_view n) { return ascii_ieq(n, val); });
+        if (name != std::end(kResizeNames)) st.resize = static_cast<ComputedStyle::Resize>(name - std::begin(kResizeNames));
+        break;
+    }
     case PropId::ScrollbarGutter: {
         using Gutter = ComputedStyle::ScrollbarGutter;
         const auto words = split_css_tokens(val);
@@ -7231,7 +7237,7 @@ constexpr std::string_view kUaCss = R"CSS(
         option { padding: 0 2px 1px; }
         select { border: 1px solid light-dark(#767676, #858585); background-color: ButtonFace; white-space: pre; }
         select:is([multiple], [size]:not([size="1"])) { border-radius: 2px; background-color: Field; vertical-align: text-bottom; }
-        textarea { font-family: monospace; padding: 2px; border: 1px solid light-dark(#767676, #858585); background-color: Field; white-space: pre-wrap; overflow: auto; }
+        textarea { font-family: monospace; padding: 2px; border: 1px solid light-dark(#767676, #858585); background-color: Field; white-space: pre-wrap; overflow: auto; resize: both; }
         :is(input, textarea):disabled { cursor: default; color: light-dark(#545454, #aaa); background-color: light-dark(rgba(239, 239, 239, .3), rgba(59, 59, 59, .3)); border-color: rgba(118, 118, 118, .3); }
         input:is([type="checkbox" i], [type="radio" i], [type="image" i], [type="file" i], [type="range" i]):disabled { background-color: transparent; }
         :is(button, select, input:is([type="submit" i], [type="reset" i], [type="button" i])):disabled {
@@ -7737,6 +7743,7 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.mask = from.mask;
     to.scrollbar_colors = from.scrollbar_colors;
     to.scrollbar_gutter = from.scrollbar_gutter;
+    to.resize = from.resize;
     to.border_image = from.border_image;
     for (const BorderSide& side : kBorderSides) {
         to.*side.color = from.*side.color;
