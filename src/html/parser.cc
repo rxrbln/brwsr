@@ -4,6 +4,7 @@
 
 #include "html/parser.h"
 #include "html/tree_builder.h"
+#include "html/xml_entities.h"
 #include "core/str.h"
 
 #include <algorithm>
@@ -102,6 +103,7 @@ struct HtmlParser {
     bool xml = false;        // elements nest as they are written, none has rules of its own
     TreeBuilder tree{doc, scripting};
     std::vector<Node*> open{}; // of XML
+    std::string expanded{};    // the rest of XML with its entities replaced
 #ifdef BRWSR_TEST_TOKENIZER
     bool tokens_only = false;
 #endif
@@ -394,15 +396,12 @@ struct HtmlParser {
 
     // A doctype of XML may have declarations of its own in brackets
     void skip_xml_decl() {
-        char quote = 0;
-        for (int depth = 0; pos < src.size();) {
-            const char c = src[pos++];
-            if (quote) quote = c == quote ? 0 : quote;
-            else if (c == '"' || c == '\'') quote = c;
-            else if (c == '[') ++depth;
-            else if (c == ']') --depth;
-            else if (c == '>' && depth <= 0) return;
-        }
+        XmlEntities entities;
+        pos = xml_doctype_end(src, pos, entities);
+        if (entities.empty() || !expanded.empty()) return;
+        if (!expand_xml_entities(src.substr(pos), entities, expanded)) expanded.clear();
+        src = expanded;
+        pos = 0;
     }
 
     void skip_decl() {

@@ -179,6 +179,22 @@ void test_remote_images() {
     CHECK(colors() == "b-b");
 }
 
+// The root element makes a file an SVG picture, whatever comes before it
+void test_files_with_a_doctype() {
+    const std::string head = "<?xml version=\"1.0\"?>\n<!--" + std::string(600, ' ') + "-->\n<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"svg11.dtd\" [\n"
+                             "<!ENTITY ns \"http://www.w3.org/2000/svg\"><!ENTITY st0 \"fill:#FF0000;\">]>\n";
+    FileServer server({{"/a.svg", {"image/svg+xml", head + "<svg xmlns=\"&ns;\" width=\"20\" height=\"10\"><rect style=\"&st0;\" width=\"20\" height=\"10\"/></svg>"}},
+                       {"/b.svg", {"image/svg+xml", "<x><svg width=\"20\" height=\"10\"/></x>"}}});
+    Browser b(60, 20, true);
+    b.load_html("<!doctype html><style>body{margin:0}img{display:block}</style><img src=a.svg><img src=b.svg>", Url::parse(server.origin + "/"));
+    for (int i = 0; i < 3; ++i) { b.tick_frame(true, 0.016f); b.update(); }
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.images].map(i => i.naturalWidth).join()", &out, &err) && out == "20,0");
+    b.render_software();
+    const uint8_t* c = b.software_renderer().pixels() + (5 * 60 + 10) * 4;
+    CHECK(c[0] == 255 && c[1] == 0 && c[2] == 0);
+}
+
 void test_geometry() {
     std::string page = kPage;
     page.replace(page.find("FONT"), 4, kFont);
@@ -207,4 +223,5 @@ void test_geometry() {
 void run_svg_dom_tests() {
     test_geometry();
     test_remote_images();
+    test_files_with_a_doctype();
 }

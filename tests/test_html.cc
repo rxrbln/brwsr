@@ -202,6 +202,31 @@ void test_xml() {
     CHECK(same(dump(*doc.root), "<rss><link>http://a/?b&c</><title>1 < 2</><item></><p><div>x</></></>"));
 }
 
+// Entities of the DTD in the file; the first declaration of a name counts
+void test_xml_entities() {
+    std::string x;
+    const auto parsed = [&](std::string_view xml) {
+        Document doc;
+        parse_xml(doc, doc.root.get(), xml);
+        if (const auto a = doc.get_elements_by_tag("a"); !a.empty()) x = a[0]->attr("x");
+        return dump(*doc.root);
+    };
+    CHECK(same(parsed("<!DOCTYPE a PUBLIC \"p\" 's' [ <!-- don't ]> --> <!ELEMENT a ANY><!ENTITY % p 'x'><!ENTITY f SYSTEM \"file\">\n"
+                      "<!ENTITY t \"T&#38;u;\"><!ENTITY u 'U\"'><!ENTITY u 'V'><!ENTITY e '<i>&t;</i>'>]>"
+                      "<a x='&t;&amp;'>&t;&none;&e;<![CDATA[&t;]]></a>"),
+               "<a>TU\"&none;<i>TU\"</>&t;</>") && x == "TU\"&");
+    CHECK(parsed("<!DOCTYPE a [<!ENTITY t '&t;'>]><a>&t;</a>").empty());
+    std::string bomb = "<!DOCTYPE a [<!ENTITY x0 '0123456789'>", deep = bomb;
+    for (int i = 1; i < 12; ++i) {
+        bomb += "<!ENTITY x" + std::to_string(i) + " '";
+        for (int k = 0; k < 10; ++k) bomb += "&x" + std::to_string(i - 1) + ";";
+        bomb += "'>";
+    }
+    CHECK(parsed(bomb + "]><a>&x11;</a>").empty() && !parsed(bomb + "]><a>&x3;</a>").empty());
+    for (int i = 1; i < 100000; ++i) deep += "<!ENTITY x" + std::to_string(i) + " '&x" + std::to_string(i - 1) + ";'>";
+    CHECK(parsed(deep + "]><a>&x99999;</a>").empty() && parsed(deep + "]><a>&x9;</a>").find("0123456789") != std::string::npos);
+}
+
 struct Scripted {
     std::unique_ptr<Document> doc;
     JsEngine js;
@@ -274,6 +299,7 @@ void run_html_tests() {
     test_fragments();
     test_deep_trees();
     test_xml();
+    test_xml_entities();
     test_script_functions();
     test_form_owner();
     test_table_interfaces();

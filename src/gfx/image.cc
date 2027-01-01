@@ -8,7 +8,9 @@
 
 #include "abi/endian.h"
 #include "core/memory_profile.h"
+#include "core/str.h"
 #include "core/thread_pool.h"
+#include "html/xml_entities.h"
 #include "media/image.h"
 #include "media/video.h"
 
@@ -921,25 +923,18 @@ bool decode_image(const uint8_t* data, size_t len, Image& out) {
     if (len >= 12u && std::memcmp(data + 4, "ftyp", 4) == 0 && is_avif_ftyp(data, len)) {
         return decode_avif_internal(data, len, out);
     }
-    // Fast-path standalone SVG magic check (single pass over first 512 bytes only)
-    const size_t svg_scan = std::min<size_t>(len, 512u);
-    for (size_t i = 0; i + 4u <= svg_scan; ++i) {
-        if (data[i] == '<' &&
-            (data[i + 1] == 's' || data[i + 1] == 'S') &&
-            (data[i + 2] == 'v' || data[i + 2] == 'V') &&
-            (data[i + 3] == 'g' || data[i + 3] == 'G')) {
-            std::string_view sv(reinterpret_cast<const char*>(data), len);
-            const Encoding xml = xml_encoding(sv);
-            std::string text;
-            sv = decode_view(sv, xml == Encoding::None ? Encoding::Utf8 : xml, text);
-            if (decode_svg(sv, 0, 0, Color::rgb(17, 24, 39), out)) {
-                auto doc = std::make_shared<SvgDocument>();
-                doc->xml = sv;
-                doc->has_text = sv.find("<text") != std::string_view::npos || sv.find(":text") != std::string_view::npos;
-                out.svg_doc = std::move(doc);
-                return true;
-            }
-            break;
+    std::string_view xml(reinterpret_cast<const char*>(data), len);
+    if (is_ascii_space(xml[0]) || xml[0] == '<' || data[0] >= 0xEF || !data[0]) { // or begins with a mark of its encoding
+        const Encoding encoding = xml_encoding(xml);
+        std::string text;
+        xml = decode_view(xml, encoding == Encoding::None ? Encoding::Utf8 : encoding, text);
+        if (const std::string_view root = xml_root_name(xml); root == "svg" || root.ends_with(":svg")) {
+            if (!decode_svg(xml, 0, 0, Color::rgb(17, 24, 39), out)) return false;
+            auto doc = std::make_shared<SvgDocument>();
+            doc->xml = xml;
+            doc->has_text = xml.find("<text") != std::string_view::npos || xml.find(":text") != std::string_view::npos;
+            out.svg_doc = std::move(doc);
+            return true;
         }
     }
     media::ImageFrame frame;
