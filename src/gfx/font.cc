@@ -1016,6 +1016,10 @@ struct FontEngine::Impl {
         }
     };
     std::unordered_map<FaceSizeKey, AsciiMetricsTable, FaceSizeKeyHash> ascii_tables;
+    struct CharMetrics { FaceRef face; uint32_t gid = 0; float advance = 0.0f; };
+    using CharTable = std::unordered_map<uint32_t, CharMetrics>;
+    std::unordered_map<FaceSizeKey, CharTable, FaceSizeKeyHash> char_tables; // all other characters
+    size_t char_count = 0;
 
     explicit Impl(std::atomic<bool>& wanted_flag) : wanted(wanted_flag) {}
 
@@ -1050,7 +1054,7 @@ struct FontEngine::Impl {
     // Families of frames have the number of the frame behind their name
     static std::string family_key(const std::string& name, uint32_t scope) { return scope ? name + '\x01' + std::to_string(scope) : name; }
     const WebFamily* web_family(const std::string& name, const FontFamilyList* families) const {
-        const auto it = web_families.find(families && families->scope ? family_key(name, families->scope) : name);
+        const auto it = families && families->scope ? web_families.find(family_key(name, families->scope)) : web_families.find(name);
         return it == web_families.end() ? nullptr : &it->second;
     }
 
@@ -1540,13 +1544,35 @@ struct FontEngine::Impl {
         }
     }
 
-    // Fast advance-only lookup (never rasterizes glyph bitmaps during CSS layout or measurement!).
-    float advance_locked(uint32_t cp, FontFamily fam, float size_px, int weight, bool italic,
-                         const FontFamilyList* families) {
+    CharTable& get_char_table_locked(FontFamily fam, float size_px, int weight, bool italic, const FontFamilyList* families) {
+        if (char_count > 65536u) {
+            char_tables.clear();
+            char_count = 0;
+        }
+        const uint64_t sig = compute_stack_sig_locked(fam, families);
+        const auto [it, fresh] = char_tables.try_emplace({sig, make_face_px(fam, to_px(size_px), weight, italic, sig)});
+        char_count += fresh;
+        return it->second;
+    }
+
+    // Font and advance, without drawing the glyph. Kept once all fonts that come first are loaded.
+    CharMetrics char_locked(CharTable& table, uint32_t cp, FontFamily fam, float size_px, int weight, bool italic, const FontFamilyList* families) {
+        if (const auto it = table.find(cp); it != table.end()) return it->second;
         const int px = to_px(size_px);
         const Resolved r = resolve_locked(cp, fam, families, weight, italic, px, true);
-        if (default_ignorable(cp)) return 0.0f;
-        return r.face ? face_advance(**r.face, r.gid, px) : fallback_advance(size_px);
+        CharMetrics m;
+        if (r.face) m.face = *r.face;
+        m.gid = r.gid;
+        m.advance = default_ignorable(cp) ? 0.0f : m.face ? face_advance(*m.face, r.gid, px) : fallback_advance(size_px);
+        if (!r.pending && table.emplace(cp, m).second) ++char_count;
+        return m;
+    }
+
+    static float pair_kerning(const CharMetrics& l, const CharMetrics& r, int px) {
+        if (!l.gid || !r.gid || l.face != r.face || (l.face->kern->table.empty() && !l.face->kern->gpos)) return 0.0f;
+        const Face& face = *l.face;
+        const int32_t v = face.kern->gpos ? face.file->kerning(l.gid, r.gid) : face.kern->table.lookup(l.gid, r.gid);
+        return static_cast<float>(v) * face.file->scale(em(px));
     }
 
     float kerning_locked(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
@@ -1557,14 +1583,9 @@ struct FontEngine::Impl {
             const auto& tbl = get_ascii_table_locked(fam, size_px, weight, italic, families);
             if (!tbl.may_join(static_cast<uint8_t>(left_cp), static_cast<uint8_t>(right_cp))) return tbl.kerning(left_cp, right_cp);
         }
-        const int px = to_px(size_px);
-        const Resolved l = resolve_locked(left_cp, fam, families, weight, italic, px, false);
-        if (!l.gid || ((*l.face)->kern->table.empty() && !(*l.face)->kern->gpos)) return 0.0f;
-        const Face* face = l.face->get();
-        const Resolved r = resolve_locked(right_cp, fam, families, weight, italic, px, false);
-        if (!r.gid || r.face->get() != face) return 0.0f;
-        const int32_t v = face->kern->gpos ? face->file->kerning(l.gid, r.gid) : face->kern->table.lookup(l.gid, r.gid);
-        return static_cast<float>(v) * face->file->scale(em(px));
+        CharTable& table = get_char_table_locked(fam, size_px, weight, italic, families);
+        const CharMetrics l = char_locked(table, left_cp, fam, size_px, weight, italic, families);
+        return pair_kerning(l, char_locked(table, right_cp, fam, size_px, weight, italic, families), to_px(size_px));
     }
 
     std::vector<ShapedGlyph> layout_text_locked(std::string_view utf8_text, FontFamily fam,
@@ -1601,14 +1622,20 @@ struct FontEngine::Impl {
         if (joins(families)) join_ligatures_locked(visual, fam, size_px, weight, italic, families);
         std::vector<ShapedGlyph> out;
         out.reserve(visual.size());
+        const auto& ascii = get_ascii_table_locked(fam, size_px, weight, italic, families);
+        CharTable& table = get_char_table_locked(fam, size_px, weight, italic, families);
+        const int px = to_px(size_px);
         float pen_x = 0.0f;
         uint32_t prev_cp = 0;
+        CharMetrics prev;
         for (const BidiVisualItem& item : visual) {
-            pen_x += kerning_locked(prev_cp, item.cp, fam, size_px, weight, italic, families);
-            const float adv = advance_locked(item.cp, fam, size_px, weight, italic, families);
-            out.push_back({item.cp, pen_x, adv, (item.level & 1u) != 0});
-            pen_x += adv;
+            CharMetrics m = char_locked(table, item.cp, fam, size_px, weight, italic, families);
+            if (prev_cp && prev_cp < 128u && item.cp < 128u && !ascii.may_join(static_cast<uint8_t>(prev_cp), static_cast<uint8_t>(item.cp))) pen_x += ascii.kerning(prev_cp, item.cp);
+            else if (prev_cp) pen_x += pair_kerning(prev, m, px);
+            out.push_back({item.cp, pen_x, m.advance, (item.level & 1u) != 0});
+            pen_x += m.advance;
             prev_cp = item.cp;
+            prev = std::move(m);
         }
         return out;
     }
@@ -1674,6 +1701,8 @@ struct FontEngine::Impl {
     // Icon fonts are not part of the signature.
     void drop_private_use_glyphs() {
         for (auto it = cache.begin(); it != cache.end();) it = it->first.cp >= 0xE000u ? cache.erase(it) : std::next(it);
+        char_tables.clear();
+        char_count = 0;
     }
 };
 
