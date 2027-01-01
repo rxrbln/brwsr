@@ -864,7 +864,7 @@ struct LayoutCtx {
     }
 
     uint32_t order_of(const Node* n) const {
-        if (const StandIn* s = stand_in(n)) return s->which == StandIn::After ? end_order_of(s->owner) : order_of(s->owner);
+        if (const StandIn* s = stand_in(n)) return s->which == StandIn::After ? end_order_of(s->owner) : order_of(s->parts.empty() ? s->owner : s->parts.front());
         return n ? dom_order.get(n->id) : 0u;
     }
 
@@ -900,10 +900,11 @@ struct LayoutCtx {
         std::unique_ptr<Node> node{}; // empty if it is inside of another one
         ComputedStyle style{};
         const Node* owner = nullptr;
-        enum Which : uint8_t { Before, After, Letter, Backdrop } which = Before;
+        enum Which : uint8_t { Before, After, Letter, Backdrop, Text } which = Before;
+        std::vector<const Node*> parts{}; // text nodes of the page that are one item
     };
     mutable std::unordered_map<const Node*, StandIn> stand_ins{};
-    mutable std::unordered_map<const Node*, const Node*> stand_in_of[4]{}; // [which]
+    mutable std::unordered_map<const Node*, const Node*> stand_in_of[5]{}; // [which]
 
     const StandIn* stand_in(const Node* n) const {
         if (stand_ins.empty() || !n) return nullptr;
@@ -962,6 +963,39 @@ struct LayoutCtx {
 
     void add_stand_in(const Node* owner, const ComputedStyle* pst, bool after, std::vector<const Node*>& out) const {
         if (pst && pst->has_content && !is_out_of_flow(*pst)) out.push_back(stand_in_for(owner, *pst, after, true));
+    }
+
+    // CSS Flexbox 4: text without a box in between is one anonymous item
+    void join_texts(const Node* owner, std::vector<const Node*>& out, size_t from) const {
+        auto blank = [](const Node* n) { return trim_view(n->text).empty(); };
+        size_t to = from;
+        for (size_t i = from; i < out.size();) {
+            size_t end = i;
+            while (end < out.size() && out[end]->is_text()) ++end;
+            if (std::count_if(out.begin() + static_cast<ptrdiff_t>(i), out.begin() + static_cast<ptrdiff_t>(end), [&](const Node* n) { return !blank(n); }) > 1) {
+                const Node*& made = stand_in_of[StandIn::Text][out[i]];
+                if (!made) {
+                    StandIn s;
+                    s.node = std::make_unique<Node>();
+                    s.node->type = NodeType::Element;
+                    s.node->tag = "::text";
+                    s.node->parent = const_cast<Node*>(owner);
+                    s.owner = owner;
+                    s.which = StandIn::Text;
+                    s.parts.assign(out.begin() + static_cast<ptrdiff_t>(i), out.begin() + static_cast<ptrdiff_t>(end));
+                    inherit_style(s.style, style_of(owner));
+                    s.style.display = Display::Block;
+                    made = s.node.get();
+                    stand_ins.emplace(made, std::move(s));
+                }
+                out[to++] = made;
+            } else {
+                while (i < end) out[to++] = out[i++];
+                if (end < out.size()) out[to++] = out[end++];
+            }
+            i = end;
+        }
+        out.resize(to);
     }
 
     static Display block_display(Display d) {
@@ -1235,6 +1269,11 @@ struct LayoutCtx {
 
     // Collect children flattening `display: contents` wrappers and Shadow DOM `<slot>` distribution
     void collect_flow_children(const Node* parent, std::vector<const Node*>& out) const {
+        if (const StandIn* text = parent->is_element() && parent->tag == "::text" ? stand_in(parent) : nullptr) {
+            out.insert(out.end(), text->parts.begin(), text->parts.end());
+            return;
+        }
+        const size_t from = out.size();
         if (parent->is_element() && parent->tag == "slot") {
             expand_slot(parent, out, 0);
             return;
@@ -1264,6 +1303,7 @@ struct LayoutCtx {
             out.push_back(ch.get());
         }
         if (pst) add_stand_in(parent, pst->after_style.get(), true, out);
+        if (pst) join_texts(parent, out, from);
     }
 
     std::shared_ptr<Image> find_img_for(const Node* node) const {

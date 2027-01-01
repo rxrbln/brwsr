@@ -393,6 +393,21 @@ void test_text_indent_units() {
     CHECK(p.is("a.style.textIndent = 'auto'; getComputedStyle(a).textIndent", "40px"));
 }
 
+// CSS Flexbox 4: text nodes next to each other are one item, and stay nodes of their own; sizes by those of one node
+void test_joined_texts() {
+    for (const char* css : {"display:flex", "display:inline-flex;gap:10px", "display:grid;gap:10px", "display:flex;flex-direction:column;gap:5px"}) {
+        for (const char* tag : {"div", "button"}) {
+            Page p("<style>" + std::string(tag) + " { " + css + "; width: 200px; padding: 0; border: 0; font: 16px/20px Arial }</style><body></body>");
+            CHECK(p.is("const make = parts => { const e = document.createElement('" + std::string(tag) + "'); e.append(...parts); document.body.append(e); const r = document.createRange(); r.selectNodeContents(e); const b = r.getBoundingClientRect();"
+                       "const o = [b.x - e.getBoundingClientRect().x, b.width, b.height].map(Math.round).join(' '); if (parts.length > 2) { r.selectNode(e.childNodes[1]); window.middle = r.getBoundingClientRect().width } e.remove(); return o };"
+                       "const one = make(['Accept & Close']); [['Accept ', '&', ' Close'], ['Accept', ' ', document.createComment('x'), '& Close'], [' Accept', ' & ', 'Close ']].map(l => make(l) === one).join()", "true,true,true"));
+            CHECK(p.is("middle > 15 && middle < 25", "true")); // " & "
+        }
+    }
+    Page p("<body style='margin:0;font:16px/20px Arial'><div id=d style='display:flex;justify-content:space-between;width:200px'>a<b>b</b>c<!-- -->d</div>");
+    CHECK(p.is("const at = n => { const r = document.createRange(); r.selectNode(n); return r.getBoundingClientRect() }; const n = d.childNodes; [at(n[0]).x, Math.round(at(n[4]).right), Math.abs(at(n[2]).right - at(n[4]).x) < 0.1].join()", "0,200,true"));
+}
+
 } // namespace
 
 void run_computed_style_tests() {
@@ -405,4 +420,5 @@ void run_computed_style_tests() {
     test_svg_width_from_height();
     test_grid_areas();
     test_text_indent_units();
+    test_joined_texts();
 }
