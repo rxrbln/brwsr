@@ -20260,7 +20260,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         const JSVal arg = selector_arg(r, a[0]);
         const auto sels = parse_selector_list(r->toString(arg));
         Node* n = n_ref.get();
-        return (is_real_element(n) && matches_selector_list(n, sels)) ? JS_TRUE : JS_FALSE;
+        return (is_real_element(n) && matches_selector_list(n, sels, {}, n)) ? JS_TRUE : JS_FALSE;
     }, "matches"));
 
     rt->setObjProp(el_proto, rt->internProp("closest"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
@@ -20270,7 +20270,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         const JSVal arg = selector_arg(r, a[0]);
         const auto sels = parse_selector_list(r->toString(arg));
         for (Node* cur = n_ref.get(); cur; cur = cur->parent) {
-            if (is_real_element(cur) && matches_selector_list(cur, sels))
+            if (is_real_element(cur) && matches_selector_list(cur, sels, {}, n_ref.get()))
                 return wrap_node(br, cur);
         }
         return JS_NULL;
@@ -20285,7 +20285,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         Node* n = n_ref.get();
         if (!n) return JS_NULL;
         for (const auto& ch : n->children) {
-            if (Node* found = query_selector(ch.get(), sel)) return wrap_node(br, found);
+            if (Node* found = query_selector(ch.get(), sel, n)) return wrap_node(br, found);
         }
         return JS_NULL;
     }, "querySelector"));
@@ -20302,7 +20302,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         std::string sel = r->toString(arg);
         Node* n = n_ref.get();
         if (!n) return wrap_node_list(br, {});
-        auto all = query_selector_all(n, sel);
+        auto all = query_selector_all(n, sel, n);
         if (!all.empty() && all.front() == n) all.erase(all.begin());
         return wrap_node_list(br, all);
     }, "querySelectorAll"));

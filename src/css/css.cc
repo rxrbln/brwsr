@@ -2468,7 +2468,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!node->custom || std::find(node->custom->states.begin(), node->custom->states.end(), pp.arg) == node->custom->states.end()) return false;
             break;
         case ParsedPseudo::Kind::Scope:
-            if (ctx.scope_root && node != ctx.scope_root) return false;
+            if (ctx.scope_root ? node != ctx.scope_root : !node->is_document_element()) return false;
             break;
         case ParsedPseudo::Kind::HasAnchor:
             if (node != ctx.has_anchor) return false;
@@ -2567,7 +2567,7 @@ Match match_from(const Node* node, const ComplexSelector& sel, size_t idx, Pseud
     auto parent_of = [&ctx](const Node* n) -> const Node* {
         if (ctx.shadow_host && n == ctx.shadow_host) return nullptr;
         const Node* p = n->parent;
-        return p && p->shadow_host ? p->shadow_host : p;
+        return p && p->shadow_host && p != ctx.scope_root ? p->shadow_host : p;
     };
     auto match_left = [&](const Node* n) { return match_from(n, sel, idx - 1, PseudoElement::None, ctx); };
 
@@ -3429,9 +3429,9 @@ std::string_view language_of(const Node* node) {
     return "en";
 }
 
-bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash) {
+bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash, const Node* scope_root) {
     if (sel.parts.empty()) return false;
-    return match_from(node, sel, sel.parts.size() - 1, PseudoElement::None, {nullptr, doc_hash}) == Match::Yes;
+    return match_from(node, sel, sel.parts.size() - 1, PseudoElement::None, {nullptr, doc_hash, scope_root}) == Match::Yes;
 }
 
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe, std::string_view doc_hash) {
@@ -3555,13 +3555,13 @@ bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
                       {shadow_host, doc_hash, nullptr, slotted_node}) == Match::Yes;
 }
 
-bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels, std::string_view doc_hash) {
+bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels, std::string_view doc_hash, const Node* scope_root) {
     for (const auto& s : sels)
-        if (matches_selector(node, s, doc_hash)) return true;
+        if (matches_selector(node, s, doc_hash, scope_root)) return true;
     return false;
 }
 
-Node* query_selector(Node* root, std::string_view selector) {
+Node* query_selector(Node* root, std::string_view selector, const Node* scope_root) {
     if (!root) return nullptr;
     std::string_view s = trim_view(selector);
     if (s.empty()) return nullptr;
@@ -3596,10 +3596,10 @@ Node* query_selector(Node* root, std::string_view selector) {
     auto sels = parse_selector_list_cached(s);
     if (!sels || sels->empty()) return nullptr;
     ScopedMatchMemo memo;
-    return find_in_tree(root, [&](const Node* n) { return matches_selector_list(n, *sels); });
+    return find_in_tree(root, [&](const Node* n) { return matches_selector_list(n, *sels, {}, scope_root); });
 }
 
-std::vector<Node*> query_selector_all(Node* root, std::string_view selector) {
+std::vector<Node*> query_selector_all(Node* root, std::string_view selector, const Node* scope_root) {
     std::vector<Node*> out;
     if (!root) return out;
     std::string_view s = trim_view(selector);
@@ -3644,7 +3644,7 @@ std::vector<Node*> query_selector_all(Node* root, std::string_view selector) {
     auto sels = parse_selector_list_cached(s);
     if (!sels || sels->empty()) return out;
     ScopedMatchMemo memo;
-    collect_in_tree(root, out, [&](const Node* n) { return matches_selector_list(n, *sels); });
+    collect_in_tree(root, out, [&](const Node* n) { return matches_selector_list(n, *sels, {}, scope_root); });
     return out;
 }
 

@@ -68,6 +68,35 @@ struct Styled {
     }
 };
 
+// Selectors 4, 6.3.1: what scripts ask is the scope, in a sheet without @scope it is the root element
+void test_scope_pseudo() {
+    Browser b(800, 600, true);
+    b.load_html(R"HTML(<!doctype html><style>:scope { --root: yes } :scope div { --in: yes } :scope > i { --child: yes } @scope (#u) { :scope { --u: yes } :scope > li { --li: yes } }</style>
+<ul id=u><li id=a><div id=d><a>x</a><svg id=s><path/></svg></div><ul id=v><li id=w>z</ul><li id=b><i id=i>y</i></ul>)HTML", Url::parse("https://builtin.test/"));
+    const auto is = [&](const std::string& script, std::string_view want) {
+        std::string res, err;
+        const bool ok = b.js_engine().eval("var names = l => Array.from(l).map(e => e.id || e.localName).join(' ');" + script, &res, &err);
+        if (res != want) std::fprintf(stderr, "%s: %s %s\n", script.c_str(), res.c_str(), err.c_str());
+        return ok && res == want;
+    };
+    for (const char* sel : {":scope > *", ":scope>*", ":scope > :not(.c)", ":scope > li", ":scope > :nth-child(n)", ":is(:scope) > *"}) CHECK(is("names(u.querySelectorAll('" + std::string(sel) + "'))", "a b"));
+    CHECK(is("names(u.querySelectorAll(':scope *'))", "a d a s path v w b i"));
+    CHECK(is("names(u.querySelectorAll(':scope'))", ""));
+    CHECK(is("names(u.querySelectorAll(':scope > li li'))", "w"));
+    CHECK(is("names(a.querySelectorAll(':scope > div, :scope > ul > li'))", "d w"));
+    CHECK(is("names(a.querySelectorAll(':scope + li'))", "")); // not in it
+    CHECK(is("names([a.querySelector(':scope > ul'), d.querySelector(':scope > svg')])", "v s"));
+    CHECK(is("String(a.querySelector(':scope > path'))", "null"));
+    CHECK(is("[u.matches(':scope'), a.matches(':scope > li'), a.matches('ul > :scope'), a.matches(':not(:scope)')].join()", "true,false,true,false"));
+    CHECK(is("names([w.closest(':scope'), w.closest('li:not(:scope)'), i.closest(':has(> :scope)')])", "w a b"));
+    CHECK(is("names(document.querySelectorAll(':scope')) + ' ' + names(document.querySelectorAll(':scope > body'))", "html body"));
+    CHECK(is("var f = document.createDocumentFragment(); f.append(document.createElement('b'), document.createElement('p')); f.firstChild.innerHTML = '<i></i>'; names(f.querySelectorAll(':scope > *'))", "b p"));
+    CHECK(is("var r = document.createElement('div').attachShadow({mode: 'open'}); r.innerHTML = '<b><i></i></b><p></p>'; names(r.querySelectorAll(':scope > *')) + names([r.querySelector(':scope > p')])", "b pp"));
+    CHECK(is("['--root', '--in', '--child', '--u', '--li'].map(p => [document.documentElement, u, a, d, w, i].filter(e => getComputedStyle(e).getPropertyValue(p) == 'yes' && (e == document.documentElement || getComputedStyle(e.parentNode).getPropertyValue(p) != 'yes')).map(e => e.id || e.localName).join(' ')).join('|')", "html|d||u|a"));
+    // An endless row: a script copies the entries until they fill the line twice
+    CHECK(is("for (let k = 0; k < 4; k++) for (const e of u.querySelectorAll(':scope > *')) u.append(e.cloneNode(true)); u.children.length + ' ' + u.querySelectorAll('path').length", "32 16"));
+}
+
 // Groups of properties that copies of a style share until one of them changes
 void test_rare_parts() {
     ComputedStyle a;
@@ -10526,6 +10555,7 @@ void test_ancestor_filter() {
 
 void run_css_tests() {
     test_math_functions();
+    test_scope_pseudo();
     test_rare_parts();
     test_shared_styles();
     test_all_keyword();

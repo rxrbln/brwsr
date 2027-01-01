@@ -763,7 +763,8 @@ std::vector<ComplexSelector> parse_selector_list(std::string_view input);
 bool is_valid_selector(std::string_view input, bool nested = false); // nested: in a style rule or @scope, may begin with a combinator
 
 std::string_view language_of(const Node* node); // by the lang attributes
-bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash = {});
+// :scope is `scope_root`, or the root element without one
+bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash = {}, const Node* scope_root = nullptr);
 bool matches_selector_pseudo(const Node* node, const ComplexSelector& sel, PseudoElement pe, std::string_view doc_hash = {});
 bool matches_selector_in_shadow(const Node* node, const ComplexSelector& sel, const Node* shadow_host,
                                 PseudoElement pe = PseudoElement::None, std::string_view doc_hash = {});
@@ -790,9 +791,9 @@ bool matches_part_selector(const Node* node, const Node* host, const ComplexSele
 bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
                               const ComplexSelector& sel, const Node* shadow_host,
                               std::string_view doc_hash = {});
-bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels, std::string_view doc_hash = {});
-Node* query_selector(Node* root, std::string_view selector);
-std::vector<Node*> query_selector_all(Node* root, std::string_view selector);
+bool matches_selector_list(const Node* node, const std::vector<ComplexSelector>& sels, std::string_view doc_hash = {}, const Node* scope_root = nullptr);
+Node* query_selector(Node* root, std::string_view selector, const Node* scope_root = nullptr);
+std::vector<Node*> query_selector_all(Node* root, std::string_view selector, const Node* scope_root = nullptr);
 
 // The place of the first `stop` without a backslash before it, or the size
 size_t find_unescaped(std::string_view s, char stop, size_t from);
