@@ -578,7 +578,7 @@ void test_auto_descriptors() {
     }
 }
 
-// SVG 2, 11.8: text along a path, and places of text in units of its font; its web font comes late. Values of Chromium
+// SVG 2, 11: text along a path, places of characters and textLength; the web font comes late. Values of Chromium
 void test_svg_text_path() {
     struct Case { const char* svg; int box[4], ink; }; // left, right, top, bottom and the dark pixels
     const std::vector<Case> cases = {
@@ -593,6 +593,48 @@ void test_svg_text_path() {
         {R"_(<text x='20 60 0' y=50 dy='0 5 -1em'>AAA</text>)_", {0, 72, 19, 55}, 576},
         {R"_(<line x1=10 y1=50 x2=190 y2=50 pathLength=100 stroke=black stroke-width=6 stroke-dasharray=25 stroke-dashoffset=-25 />)_", {55, 190, 47, 53}, 540},
         {R"_(<circle cx=100 cy=50 r=40 pathLength=4 fill=none stroke=black stroke-width=6 stroke-dasharray='1 3' />)_", {100, 143, 50, 93}, 378},
+        {R"_(<text x="10" y="50" dx="5">A<tspan x="50">A</tspan></text>)_", {15, 62, 34, 50}, 384},
+        {R"_(<text x="10" y="50" dy="10">A<tspan y="50">A</tspan></text>)_", {10, 36, 34, 60}, 384},
+        {R"_(<path id="l2" d="M20 60H180"/><text dy="20"> <textPath href="#l2"> A</textPath></text>)_", {20, 32, 64, 80}, 192},
+        {R"_(<path id="l3" d="M20 60H180"/><text dy="20" dx="30">A<textPath href="#l3">A</textPath></text>)_", {20, 42, 4, 60}, 384},
+        {R"_(<path id="l4" d="M20 60H180"/><text dy="20" x="100"><tspan dy="5"><textPath href="#l4">A</textPath></tspan></text>)_", {200, 0, 100, 0}, 0},
+        {R"_(<text x="10" y="50" textLength="150">AAA</text>)_", {10, 158, 34, 50}, 576},
+        {R"_(<text x="10" y="50" textLength="150" lengthAdjust="spacingAndGlyphs">AAA</text>)_", {10, 153, 34, 50}, 2064},
+        {R"_(<text x="10" y="50" textLength="30">AAA</text>)_", {10, 38, 34, 50}, 448},
+        {R"_(<text x="10" y="50" textLength="30" lengthAdjust="spacingAndGlyphs">AAA</text>)_", {10, 39, 34, 50}, 432},
+        {R"_(<text x="100" y="50" textLength="150" text-anchor="middle">AAA</text>)_", {25, 173, 34, 50}, 576},
+        {R"_(<text x="10" y="50">A<tspan textLength="100">AA</tspan>A</text>)_", {10, 200, 34, 50}, 640},
+        {R"_(<text x="10" y="50" textLength="160">A<tspan textLength="60">AA</tspan>A</text>)_", {10, 168, 34, 50}, 768},
+        {R"_(<text x="10 60" y="50" textLength="150">AAA</text>)_", {10, 140, 34, 50}, 576},
+        {R"_(<path id="l13" d="M20 60H180"/><text><textPath href="#l13" textLength="160">AAA</textPath></text>)_", {20, 178, 44, 60}, 576},
+        {R"_(<path id="l14" d="M20 60H180"/><text textLength="160"><textPath href="#l14" textLength="160">AAA</textPath></text>)_", {20, 178, 44, 60}, 576},
+        {R"_(<path id="l15" d="M20 60H180"/><text textLength="160"><textPath href="#l15">AAA</textPath></text>)_", {20, 178, 44, 60}, 576},
+        {R"_(<path id="l16" d="M20 60H180"/><text><textPath href="#l16" textLength="160" lengthAdjust="spacingAndGlyphs">AAA</textPath></text>)_", {20, 172, 44, 60}, 2192},
+        {R"_(<text x="10" y="50" textLength="100">A</text>)_", {10, 22, 34, 50}, 192},
+        {R"_(<text x="10" y="50" textLength="50%">AA</text>)_", {10, 108, 34, 50}, 384},
+        {R"_(<text x="10" y="50" textLength="0">AA</text>)_", {10, 36, 34, 50}, 384},
+        {R"_(<text x="10" y="50" textLength="120"> A A </text>)_", {10, 128, 34, 50}, 384},
+        {R"_(<path id="l21" d="M20 60H180"/><text textLength="160">A<textPath href="#l21" textLength="100">AA</textPath></text>)_", {20, 164, 44, 60}, 384},
+        {R"_(<text x="10" y="50" textLength="120" letter-spacing="5">AAA</text>)_", {10, 123, 34, 50}, 576},
+        {R"_(<text x="10" y="50" dx="0 10" textLength="120">AAA</text>)_", {10, 128, 34, 50}, 576},
+        {R"_(<path id="m0" d="M20 60H180"/><text x="30"><textPath href="#m0">A</textPath></text>)_", {50, 62, 44, 60}, 192},
+        {R"_(<path id="m1" d="M20 60H180"/><text x="30" y="10" dx="5"><textPath href="#m1" startOffset="20">A</textPath></text>)_", {75, 87, 44, 60}, 192},
+        {R"_(<path id="m2" d="M20 60H180"/><text><textPath href="#m2">A<tspan x="50">A</tspan></textPath></text>)_", {20, 82, 44, 60}, 384},
+        {R"_(<path id="m3" d="M20 60H180"/><text><textPath href="#m3">A<tspan y="50">A</tspan></textPath></text>)_", {20, 46, 44, 60}, 384},
+        {R"_(<path id="m4" d="M20 60H180"/><text><textPath href="#m4">A<tspan dx="50" dy="10">A</tspan>A</textPath>A</text>)_", {20, 192, 44, 70}, 768},
+        {R"_(<text x="10 50 90" y="50">A<tspan>A</tspan>A</text>)_", {10, 102, 34, 50}, 576},
+        {R"_(<text x="10 50 90 130" y="50">A<tspan x="30 180">A</tspan>A</text>)_", {10, 102, 34, 50}, 576},
+        {R"_(<text x="10" y="50" dx="0 20">A <tspan>A</tspan></text>)_", {10, 62, 34, 50}, 384},
+        {R"_(<text x="100" y="50" text-anchor="end">A<tspan x="150">AA</tspan></text>)_", {86, 148, 34, 50}, 576},
+        {R"_(<text x="100" y="50" text-anchor="end" textLength="80">AA<tspan textLength="40">AA</tspan></text>)_", {14, 98, 34, 50}, 768},
+        {R"_(<path id="m10" d="M20 60H180"/><text text-anchor="middle"><textPath href="#m10" startOffset="50%" textLength="100">AAA</textPath></text>)_", {50, 148, 44, 60}, 576},
+        {R"_(<text x="10" y="50" textLength="100" lengthAdjust="spacingAndGlyphs">A<tspan textLength="60">AA</tspan></text>)_", {10, 103, 34, 50}, 640},
+        {R"_(<text x="10" y="50">A<tspan textLength="60" lengthAdjust="spacingAndGlyphs">AA</tspan>A</text>)_", {10, 96, 34, 50}, 1216},
+        {R"_(<text x="10" y="50" textLength="100">A<tspan x="50">A</tspan></text>)_", {10, 62, 34, 50}, 384},
+        {R"_(<text x="10" y="50"><tspan textLength="60">AA </tspan> </text>)_", {10, 68, 34, 50}, 384},
+        {R"_(<text x="10" y="50" textLength="abc">AA</text>)_", {10, 36, 34, 50}, 384},
+        {R"_(<text x="10" y="50" textLength="5em">AA</text>)_", {10, 108, 34, 50}, 384},
+        {R"_(<text x="10" y="50" textLength="100" textlength="20" lengthAdjust="spacingandglyphs">AA</text>)_", {10, 108, 34, 50}, 384},
     };
     std::string body;
     for (size_t i = 0; i < cases.size(); ++i) body += "<svg width=200 height=100 style='top:" + std::to_string(i * 100) + "px'>" + cases[i].svg + "</svg>";
