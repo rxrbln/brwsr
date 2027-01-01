@@ -6543,9 +6543,9 @@ struct LayoutCtx {
     __attribute__((noinline)) void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
         if ((is_inline_content(pst) && !is_table_part(pst->display)) || is_oof_content(pst)) batch.push_back({node, pst.get()});
     }
-    // A control has its content in the middle of its height
+    // A control has its content in the middle of its height, or from its top on if it is higher
     __attribute__((noinline)) void center_content(LayoutBox& box, float natural_h, std::vector<DeferredOof>& deferred) const {
-        const float dy = (box.content_box.h - natural_h) * 0.5f;
+        const float dy = std::max(0.0f, box.content_box.h - natural_h) * 0.5f;
         shift_content(box, dy);
         for (auto& oof : deferred) oof.static_dy += dy;
     }

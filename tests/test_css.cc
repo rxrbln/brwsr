@@ -3520,6 +3520,52 @@ void test_fit_content_in_narrow_boxes() {
 57 DIV t 0 742 8.9 20)_");
 }
 
+// The answers are those of Chromium
+void test_content_of_low_buttons() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}div{margin-bottom:5px;height:60px}button,input{padding:0;border:0;height:40px;width:40px;vertical-align:top}i{display:inline-block;width:40px;height:40px}svg{width:40px;height:40px}</style>
+<div><button><svg></svg></button></div><div><button><i></i></button></div><div><button style="line-height:60px">a<u>b</u></button></div><div><button><i style="height:60px"></i></button></div>
+<div><button><i style="display:block;height:60px"></i></button></div><div><button style="display:block"><i style="display:block;height:60px"></i></button></div><div><button style="padding:5px"><i style="display:block;height:60px"></i></button></div>
+<div><button style="display:flex"><i style="display:block;height:60px"></i></button></div><div><button style="display:flex;align-items:center"><i style="display:block;height:60px"></i></button></div><div><button style="display:inline-flex;align-items:center"><i style="width:60px"></i></button></div>
+<div><button style="display:grid"><i style="display:block;height:60px"></i></button></div><div><button style="position:fixed;top:5px;left:5px"><svg></svg></button></div><div><button style="height:auto;min-height:20px;max-height:30px"><i></i></button></div><div><button><i style="height:20px"></i></button></div>
+<div><button style="overflow:hidden"><i style="height:60px"></i></button></div><div><button style="align-content:center"><i style="height:60px"></i></button></div><div><button style="align-content:start"><i style="height:10px"></i></button></div><div><button style="align-content:end"><i style="height:60px"></i></button></div>)_",
+        R"_([...document.querySelectorAll('button,button *')].map((e,i)=>{const r=e.getBoundingClientRect(),p=e.closest('body>*').getBoundingClientRect();return i+' '+[r.x-p.x,r.y-p.y,r.width,r.height].map(v=>Math.round(v*10)/10).join(' ')}).join('\n'))_", R"_(0 0 0 40 40
+1 0 0 40 40
+2 0 0 40 40
+3 0 0 40 40
+4 0 0 40 40
+5 20 22 7.4 15
+6 0 0 40 40
+7 0 0 40 60
+8 0 0 40 40
+9 0 0 40 60
+10 0 0 40 40
+11 0 0 40 60
+12 0 0 40 40
+13 5 5 40 60
+14 0 0 40 40
+15 0 0 40 60
+16 0 0 40 40
+17 0 -10 40 60
+18 0 0 40 40
+19 0 0 40 40
+20 0 0 40 40
+21 0 0 40 60
+22 5 -710 40 40
+23 5 -710 40 40
+24 0 0 40 30
+25 0 0 40 40
+26 0 0 40 40
+27 0 8.5 40 20
+28 0 0 40 40
+29 0 0 40 60
+30 0 0 40 40
+31 0 0 40 60
+32 0 0 40 40
+33 0 14.5 40 10
+34 0 0 40 40
+35 0 0 40 60)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11544,6 +11590,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_content_of_low_buttons();
     test_fit_content_in_narrow_boxes();
     test_broken_sheets();
     test_wide_items_of_rows();
