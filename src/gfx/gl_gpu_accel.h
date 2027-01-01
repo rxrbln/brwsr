@@ -88,6 +88,10 @@ public:
     // restores cleanly on end_frame; pass save_restore_state=false when caller manages its own GL
     // state to eliminate 18x per-frame glGet* stalls).
     void begin_frame(int viewport_w, int viewport_h, bool save_restore_state = true);
+    // Draws into an RGBA texture of w x h, cleared, until end_texture(); its first row is the lowest one.
+    // The caller sets the scissor, transform and stencil after both.
+    bool begin_texture(uint32_t tex_id, int w, int h);
+    void end_texture();
     void set_transform(const Planar& m);
     void clear_transform();
     void set_scissor(const Rect& clip_rect);

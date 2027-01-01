@@ -1968,6 +1968,45 @@ void test_gl_smooth_clips(Both& t) {
         }
 }
 
+// What goes on changing in a layer with opacity is drawn by OpenGL, with the pixels of the software drawing
+void test_gl_drawn_layers(Both& t) {
+    for (int step = 0; step < 4; ++step)
+        for (const BlendMode blend : {BlendMode::Normal, BlendMode::Multiply}) {
+            const float at = static_cast<float>(step) * 30.0f;
+            DisplayList dl;
+            dl.fill_rect({0, 0, 640, 420}, Color::rgb(230, 190, 40));
+            MovingLayer own;
+            own.own = OwnKind::Moves;
+            std::vector<DrawCmd>& c = own.cmds;
+            DisplayList::push_clip_into(c, {40, 20, 500, 380}, 24.0f); // around the layer
+            c.push_back(layer_cmd(0.7f, blend, {}));
+            DisplayList::fill_rect_into(c, {30, 10, 400, 300}, Color::rgb(20, 60, 150), 16.0f);
+            DisplayList::push_clip_into(c, {60, 40, 200 + at, 100}, 20.0f);
+            DisplayList::fill_rect_into(c, {0, 0, 640, 420}, Color::rgb(240, 240, 250));
+            DisplayList::pop_clip_into(c);
+            DrawCmd text;
+            text.op = DrawOp::Text;
+            text.rect = {80, 170, 300, 20};
+            text.text = "Changing text, " + std::to_string(step);
+            text.font_size = 15.0f;
+            text.color = Color::white();
+            c.push_back(text);
+            c.push_back(layer_cmd(0.5f, BlendMode::Screen, {})); // one in the other
+            DisplayList::fill_rect_into(c, {100 + at, 100, 200, 180}, Color::rgb(120, 40, 20));
+            DisplayList::pop_layer_into(c);
+            DisplayList::pop_layer_into(c);
+            DisplayList::fill_rect_into(c, {500, 10, 100, 100}, Color::rgb(0, 90, 0)); // the clip is still there
+            DisplayList::pop_clip_into(c);
+            dl.layers.push_back(std::move(own));
+            const uint64_t before = t.gl.layers_painted();
+            t.draw(dl);
+            CHECK((t.gl.layers_painted() > before) == (blend == BlendMode::Normal)); // the blending is not in the picture
+            CHECK(t.same(0, 0, kGlW, kGlH, 3));
+            t.draw(dl); // the picture that is kept
+            CHECK(t.same(0, 0, kGlW, kGlH, 3));
+        }
+}
+
 void test_gl_changing_layers(Both& t) {
     struct Look { float x = 0.0f, y = 0.0f, opacity = 1.0f, scale = 1.0f; OwnKind own = OwnKind::Plain; };
     const auto list = [](const Look& l) {
@@ -3665,6 +3704,7 @@ void run_gfx_tests() {
         test_gl_same_shapes(t);
         test_gl_backdrop(t);
         test_gl_smooth_clips(t);
+        test_gl_drawn_layers(t);
         test_gl_changing_layers(t);
         test_gl_filtered_layers(t);
         test_gl_partial_upload(t);

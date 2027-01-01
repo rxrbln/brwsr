@@ -428,11 +428,12 @@ struct GlRenderer::Impl {
     };
     std::unordered_map<uint64_t, FallbackGradEntry> fallback_grad_tex;
 
-    // Layers of sticky, fixed and chrome content, drawn once by the software rasteriser.
+    // Layers of content that moves, drawn once by the software, or by OpenGL if the box goes on changing
     struct LayerTex {
         GLuint   tex = 0;
         int      x = 0, y = 0, w = 0, h = 0; // position in the scaled coordinates of the list
         uint64_t last_used = 0;
+        bool     from_below = false; // its first row is the lowest one
         float    at_x = 0.0f, at_y = 0.0f; // where the content was in the page
         std::vector<Place> places;
         // What the GPU made of it with these filters, for `area` in the same coordinates
@@ -459,10 +460,52 @@ struct GlRenderer::Impl {
         return true;
     }
 
+    // What only the software drawing does: masks, and smooth clips in what is rotated or skewed
+    static bool needs_software(const std::vector<DrawCmd>& cmds, size_t from, size_t to) {
+        size_t turned = 0, depth = 0; // the group that turned it
+        for (size_t i = from; i < to; ++i) {
+            const DrawCmd& c = cmds[i];
+            if (c.op == DrawOp::PushLayer && c.layer->composite != LayerComposite::SrcOver) return true;
+            if (c.op == DrawOp::PushTransform) {
+                ++depth;
+                const float* m = c.transform.v;
+                if (!turned && !(c.transform.affine() && m[1] == 0.0f && m[2] == 0.0f && m[0] == m[3] && m[0] > 0.0f)) turned = depth;
+            } else if (c.op == DrawOp::PopTransform) {
+                if (depth == turned) turned = 0;
+                depth -= depth > 0;
+            } else if (turned && (c.op == DrawOp::PushClip || (c.op == DrawOp::BorderRect && c.border_style != BorderStyle::Solid)) &&
+                       (c.clip_geo || c.effective_radii().any())) return true;
+        }
+        return false;
+    }
+
+    // Draws the commands into a new texture, which shows `at` of them in their scaled coordinates; 0 if that is not possible
+    GLuint draw_layer_tex(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t from, size_t to, FontEngine& fonts, float scale, const LayerBitmap& at) {
+        GLuint tex = 0;
+        glGenTextures(1, &tex);
+        gpu_accel.flush();
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, at.w, at.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        gpu_accel.invalidate_tex0();
+        if (!gpu_accel.begin_texture(tex, at.w, at.h)) {
+            glDeleteTextures(1, &tex);
+            return 0;
+        }
+        const float to_tex[6] = {scale, 0.0f, 0.0f, scale, static_cast<float>(-at.x), static_cast<float>(-at.y)};
+        render_cmds(cmds, fonts, 0.0f, {0.0f, 0.0f, static_cast<float>(at.w), static_cast<float>(at.h)}, at.w, at.h, Planar(to_tex), OwnKind::None, &index, from, to);
+        gpu_accel.end_texture();
+        return tex;
+    }
+
     // Returns the texture of the layer starting at command `push`, or null if nothing is visible. With `on_gpu` its filters
     // are applied by the GPU, which sets `failed` if it can not.
     const LayerTex* ensure_layer_tex(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
-                                     FontEngine& fonts, float scale, Rect visible, int vw, int vh, bool on_gpu, bool moves, bool& failed) {
+                                     FontEngine& fonts, float scale, Rect visible, int vw, int vh, bool on_gpu, OwnKind own, bool& failed) {
+        const bool moves = own >= OwnKind::Moves;
         const GroupInfo& g = *index.group_at(push);
         const FilterList& filters = cmds[push].layer->filters;
         const auto grown = [](const Rect& r, float by) { return Rect{r.x - by, r.y - by, r.w + by * 2.0f, r.h + by * 2.0f}; };
@@ -503,9 +546,18 @@ struct GlRenderer::Impl {
         if (it == layer_tex.end() || it->first.first != key) {
             LayerBitmap bm;
             const auto start = std::chrono::steady_clock::now();
-            if (!SoftwareRenderer::render_layer(cmds, index, push, fonts, scale, visible, bm, !on_gpu)) return nullptr;
+            GLuint drawn = 0; // what goes on changing is not worth a picture from memory
+            if (own != OwnKind::None && filters.empty() && gpu_accel.available() && !needs_software(cmds, push + 1, g.end)) {
+                const int x1 = static_cast<int>(std::ceil((visible.x + visible.w) * scale)), y1 = static_cast<int>(std::ceil((visible.y + visible.h) * scale));
+                bm.x = static_cast<int>(std::floor(visible.x * scale));
+                bm.y = static_cast<int>(std::floor(visible.y * scale));
+                bm.w = x1 - bm.x;
+                bm.h = y1 - bm.y;
+                drawn = draw_layer_tex(cmds, index, push + 1, g.end, fonts, scale, bm);
+            }
+            if (!drawn && !SoftwareRenderer::render_layer(cmds, index, push, fonts, scale, visible, bm, !on_gpu)) return nullptr;
             if (!on_gpu && !filters.empty()) gpu_accel.add_filter_time(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
-            const size_t bytes = bm.rgba.size();
+            const size_t bytes = static_cast<size_t>(bm.w) * static_cast<size_t>(bm.h) * 4u;
             while (!layer_tex.empty() && layer_tex_bytes + bytes > GlRenderer::kMaxLayerBytes) {
                 auto victim = layer_tex.begin();
                 for (auto lt = layer_tex.begin(); lt != layer_tex.end(); ++lt)
@@ -516,13 +568,17 @@ struct GlRenderer::Impl {
             e.x = bm.x; e.y = bm.y; e.w = bm.w; e.h = bm.h;
             e.at_x = g.content.x; e.at_y = g.content.y;
             e.places = std::move(places);
-            glGenTextures(1, &e.tex);
-            glBindTexture(GL_TEXTURE_2D, e.tex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e.w, e.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, bm.rgba.data());
+            e.tex = drawn;
+            e.from_below = drawn != 0;
+            if (!drawn) {
+                glGenTextures(1, &e.tex);
+                glBindTexture(GL_TEXTURE_2D, e.tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, kClampToEdge);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, kClampToEdge);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, e.w, e.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, bm.rgba.data());
+            }
             if (gpu_accel.available()) gpu_accel.invalidate_tex0();
             layer_tex_bytes += bytes;
             ++layers_painted;
@@ -1197,15 +1253,18 @@ struct GlRenderer::Impl {
 
     void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
                      float shift_y, Rect initial_clip, int vw, int vh,
-                     const Planar& base_xform = {}, OwnKind own = OwnKind::None) {
-        if (cmds.empty() || initial_clip.empty()) return;
+                     const Planar& base_xform = {}, OwnKind own = OwnKind::None,
+                     const DisplayIndex* known = nullptr, size_t from = 0, size_t to = static_cast<size_t>(-1)) {
+        to = std::min(to, cmds.size());
+        if (from >= to || initial_clip.empty()) return;
         const bool use_gpu = gpu_accel.available();
 
         // Pre-populate glyph atlas ONLY for visible Text commands intersecting initial_clip +- 48px
         View pre(base_xform, shift_y);
         const float step = own == OwnKind::Scales ? base_xform.v[0] : 0.0f;
         pre.step = step;
-        for (const auto& cmd : cmds) {
+        for (size_t i = from; i < to; ++i) {
+            const DrawCmd& cmd = cmds[i];
             if (cmd.op == DrawOp::PushTransform) { pre.push(cmd); continue; }
             if (cmd.op == DrawOp::PopTransform) { pre.pop(); continue; }
             if (cmd.op != DrawOp::Text) continue;
@@ -1366,9 +1425,10 @@ struct GlRenderer::Impl {
             glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
         };
 
-        const bool has_layers = std::any_of(cmds.begin(), cmds.end(), [](const DrawCmd& c) { return c.op == DrawOp::PushLayer; });
-        const DisplayIndex index = has_layers ? DisplayIndex(cmds) : DisplayIndex();
-        for (size_t ci = 0; ci < cmds.size(); ++ci) {
+        const bool has_layers = !known && std::any_of(cmds.begin(), cmds.end(), [](const DrawCmd& c) { return c.op == DrawOp::PushLayer; });
+        const DisplayIndex made = has_layers ? DisplayIndex(cmds) : DisplayIndex();
+        const DisplayIndex& index = known ? *known : made;
+        for (size_t ci = from; ci < to; ++ci) {
             const DrawCmd& cmd = cmds[ci];
             switch (cmd.op) {
             case DrawOp::PopLayer:
@@ -1392,12 +1452,17 @@ struct GlRenderer::Impl {
                 if (!(scale > 1e-4f)) break;
                 visible.y -= shift_y;
                 bool on_gpu = use_gpu && !cmd.layer->filters.empty() && gpu_accel.has_effects(), failed = false;
-                const LayerTex* lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, on_gpu, own >= OwnKind::Moves, failed);
+                const LayerTex* lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, on_gpu, own, failed);
                 if (failed) {
                     on_gpu = false;
-                    lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, false, own >= OwnKind::Moves, failed);
+                    lt = ensure_layer_tex(cmds, index, push, fonts, scale, visible, vw, vh, false, own, failed);
                 }
+                // Another target may have been drawn to
+                sync_xform();
+                apply_scissor(clips.back(), vw, vh);
+                if (stencil_depth > 0) glEnable(GL_STENCIL_TEST);
                 if (!lt) break;
+                const float top = lt->from_below ? 1.0f : 0.0f;
                 const float is = 1.0f / scale;
                 const gfx::Area a = on_gpu ? lt->area : gfx::Area{lt->x, lt->y, lt->x + lt->w, lt->y + lt->h};
                 const float aw = static_cast<float>(a.x1 - a.x0), ah = static_cast<float>(a.y1 - a.y0);
@@ -1413,8 +1478,8 @@ struct GlRenderer::Impl {
                     gpu_accel.flush();
                 } else if (use_gpu) {
                     if (cmd.layer->blend == BlendMode::Normal ||
-                        !gpu_accel.draw_blended_quad(lt->tex, r, cmd.layer->opacity, cmd.layer->blend)) {
-                        gpu_accel.draw_textured_quad(lt->tex, r, 0.0f, 0.0f, 1.0f, 1.0f, Color::white(), cmd.layer->opacity);
+                        !gpu_accel.draw_blended_quad(lt->tex, r, cmd.layer->opacity, cmd.layer->blend, 0.0f, top, 1.0f, 1.0f - top)) {
+                        gpu_accel.draw_textured_quad(lt->tex, r, 0.0f, top, 1.0f, 1.0f - top, Color::white(), cmd.layer->opacity);
                     }
                     gpu_accel.flush();
                 } else {

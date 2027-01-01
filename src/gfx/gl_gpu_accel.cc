@@ -219,6 +219,8 @@ constexpr GLenum kGlCurrentProgram                 = 0x8B8Du;
 constexpr GLenum kGlVertexArrayBinding             = 0x85B5u;
 
 constexpr GLenum kGlFramebuffer                    = 0x8D40u;
+constexpr GLenum kGlColorAttachment0              = 0x8CE0u;
+constexpr GLenum kGlFramebufferComplete           = 0x8CD5u;
 constexpr GLenum kGlFramebufferBinding             = 0x8CA6u;
 
 constexpr GLenum kGlTexture0                       = 0x84C0u;
@@ -1603,6 +1605,9 @@ struct GlGpuAccel::Impl {
         for (const Clip& c : clips) if (c.tex) glDeleteTextures(1, &c.tex);
         clips.clear();
         n_clips = 0;
+        for (const Target& t : targets) if (t.fbo) gl.DeleteFramebuffers(1, &t.fbo);
+        targets.clear();
+        n_targets = 0;
 
         batch_verts.clear();
 
@@ -1759,6 +1764,10 @@ struct GlGpuAccel::Impl {
     };
     std::vector<Clip> clips; // the textures stay for the next ones
     size_t n_clips = 0;
+
+    struct Target { GLuint fbo = 0; GLint before = 0; int vp_w = 0, vp_h = 0; std::vector<ShaderClip> clips; };
+    std::vector<Target> targets; // one in the other; their objects stay
+    size_t n_targets = 0;
 
     void blend_by(GLenum src, GLenum dst) {
         if (gl.BlendFuncSeparate) gl.BlendFuncSeparate(src, dst, src, dst);
@@ -2078,6 +2087,57 @@ void GlGpuAccel::end_frame() {
 // ----------------------------------------------------------------------------
 // 2. Streaming VBO Quad/Batch Renderer
 // ----------------------------------------------------------------------------
+
+bool GlGpuAccel::begin_texture(uint32_t tex_id, int w, int h) {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (!_impl->ready || !_impl->in_frame || !_impl->gl.has_fbo()) return false;
+    _impl->flush_batch();
+    if (_impl->n_targets == _impl->targets.size()) _impl->targets.emplace_back();
+    Impl::Target& t = _impl->targets[_impl->n_targets];
+    glGetIntegerv(kGlFramebufferBinding, &t.before);
+    if (!t.fbo) _impl->gl.GenFramebuffers(1, &t.fbo);
+    _impl->gl.BindFramebuffer(kGlFramebuffer, t.fbo);
+    _impl->gl.FramebufferTexture2D(kGlFramebuffer, kGlColorAttachment0, GL_TEXTURE_2D, static_cast<GLuint>(tex_id), 0);
+    if (_impl->gl.CheckFramebufferStatus(kGlFramebuffer) != kGlFramebufferComplete) {
+        _impl->gl.BindFramebuffer(kGlFramebuffer, static_cast<GLuint>(t.before));
+        return false;
+    }
+    t.vp_w = std::exchange(_impl->vp_w, w);
+    t.vp_h = std::exchange(_impl->vp_h, h);
+    t.clips = std::exchange(_impl->shader_clips, {});
+    ++_impl->clip_number;
+    ++_impl->n_targets;
+    clear_transform();
+    _impl->recompute_mvp();
+    _impl->cur_scissor_valid = false;
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glViewport(0, 0, w, h);
+    glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    return true;
+#else
+    (void)tex_id; (void)w; (void)h;
+    return false;
+#endif
+}
+
+void GlGpuAccel::end_texture() {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (!_impl->ready || _impl->n_targets == 0) return;
+    _impl->flush_batch();
+    Impl::Target& t = _impl->targets[--_impl->n_targets];
+    _impl->gl.BindFramebuffer(kGlFramebuffer, static_cast<GLuint>(t.before));
+    _impl->vp_w = t.vp_w;
+    _impl->vp_h = t.vp_h;
+    _impl->shader_clips = std::move(t.clips);
+    ++_impl->clip_number;
+    clear_transform();
+    _impl->recompute_mvp();
+    _impl->cur_scissor_valid = false;
+    glViewport(0, 0, t.vp_w, t.vp_h);
+#endif
+}
 
 bool GlGpuAccel::push_clip(const std::vector<ClipRun>& runs, int mid_x, int mid_y, const std::vector<Rect>& drawn) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
