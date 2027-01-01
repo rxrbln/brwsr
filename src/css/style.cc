@@ -5619,6 +5619,18 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             });
         };
         sort_decls(matched);
+        // CSS Scoping 3.3: a name of @keyframes counts in the tree of the rule that has it
+        const auto set_animation_tree = [&](ComputedStyle& s, const std::vector<MatchedDecl>& decls) {
+            if (!s.animation) return;
+            const auto by = std::find_if(decls.rbegin(), decls.rend(), [](const MatchedDecl& m) { return m.decl->prop_id == PropId::Animation || m.decl->prop_id == PropId::AnimationName; });
+            if (by == decls.rend() || by->context == MatchedDecl::kOwnTree) return;
+            const Node* host = node;
+            if (by->context > MatchedDecl::kOwnTree) host = std::find_if(parts.begin(), parts.end(), [&](const PartHits& p) { return p.context == by->context; })->tree.shadow_host;
+            else if (by->context > 0) host = (*slotted_chain)[MatchedDecl::kOwnTree - by->context - 1].shadow_host;
+            AnimationStyle a = *s.animation.p;
+            a.tree = host ? host->id : 0;
+            s.animation.p = std::make_shared<const AnimationStyle>(std::move(a));
+        };
         // Starts over for all: initial and all: inherit; unset is what a style begins with
         auto start_over = [](ComputedStyle& s, const ComputedStyle* par, std::string_view all) {
             const bool inherit = ascii_ieq(all, "inherit") && par;
@@ -6011,6 +6023,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_clip(st);
         finalize_font_list(st, env);
         if (const std::string& t = node->tag; t != "img" && t != "video" && t != "canvas" && t != "iframe" && t != "svg" && t != "input") finalize_ratio(st);
+        set_animation_tree(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
         if ((st.display != Display::None || boxless_too) && !sprites) {
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
@@ -6076,6 +6089,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 finalize_clip(*ps);
                 finalize_font_list(*ps, env);
                 finalize_ratio(*ps);
+                set_animation_tree(*ps, pdecls);
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
                 if (ps->display == Display::None && !keep) return nullptr;
                 if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {

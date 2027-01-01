@@ -7309,6 +7309,45 @@ void test_ends_of_sheets() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Scoping 3.5: @keyframes of a shadow tree are for the rules of that tree
+void test_scoped_keyframes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>@keyframes page{to{opacity:.5}}@keyframes wide{to{width:10px}}.o{animation:in .01s forwards,wide .01s forwards}</style>
+<x-a id=a></x-a><x-a id=b></x-a><div class=o id=o>o</div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const css='@keyframes in{from{opacity:0}to{opacity:.25}}@keyframes wide{to{width:20px}}:host{display:block;animation:wide .01s forwards}'+
+'#s{opacity:0;animation:in .01s forwards}#s::before{content:"x";display:block;animation:wide .01s forwards}';
+window.r=a.attachShadow({mode:'open'});r.innerHTML='<style>'+css+'</style><section id=s>x</section>';
+window.q=document.getElementById('b').attachShadow({mode:'open'});const c=new CSSStyleSheet();c.replaceSync(css);q.adoptedStyleSheets=[c];q.innerHTML='<section id=s>x</section>'})())_", &got, &e);
+    const std::string_view want = "0.25 20px 20px|0.25 20px 20px|1 10px";
+    for (int i = 0; i < 10 && got != want; ++i) {
+        b.tick_frame(false, 0.05f);
+        b.update();
+        b.js_engine().eval(R"_([r,q].map(t=>{const s=t.getElementById('s');return [getComputedStyle(s).opacity,getComputedStyle(s,'::before').width,getComputedStyle(t.host).width].join(' ')}).join('|')+'|'+
+getComputedStyle(o).opacity+' '+getComputedStyle(o).width)_", &got, &e);
+    }
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// CSS Scoping 3.3: the names of an animation are those of the tree of its rule (Chromium: 20 19 w for the first two, where the rule of the page wins over :host)
+void test_keyframes_by_tree_of_rule() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>@keyframes w{to{width:10px}}@keyframes d{to{height:10px}}x-a{display:block;animation:w 1s paused -0.99999s linear}x-c::part(p){animation:w 1s paused -0.99999s linear,d 1s paused -0.99999s linear}</style><x-a id=a></x-a><x-a id=b></x-a><x-c id=c></x-c><x-d id=d></x-d>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const K='<style>@keyframes w{to{width:20px}}',S=(h,t)=>h.attachShadow({mode:'open'}).innerHTML=t,G=(e,p)=>{const c=getComputedStyle(e,p);return Math.round(parseFloat(c.width))+' '+Math.round(parseFloat(c.height))+' '+c.animationName};
+S(a,K+'</style>x');S(b,K+':host{animation:w 1s paused -0.99999s linear}</style>x');S(c,K+'</style><div part=p>x</div>');S(d,K+':host{display:block;animation:w 1s paused -0.99999s linear,d 1s paused -0.99999s linear}</style>x');
+return [G(a),G(b),G(c.shadowRoot.querySelector('div')),G(d)].join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(10 19 w
+10 19 w
+10 10 w, d
+20 10 w, d)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7625,6 +7664,8 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_keyframes_by_tree_of_rule();
+    test_scoped_keyframes();
     test_ends_of_sheets();
     test_shadow_parts();
     test_sheets_of_all_trees();

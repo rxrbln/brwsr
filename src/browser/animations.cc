@@ -168,9 +168,9 @@ void Browser::note_animation_event(const Node* n, size_t part, const RunningAnim
     _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, r.name, elapsed, due, part == kElement ? "" : part == kBefore ? "::before" : "::after"});
 }
 
-// CSS Scoping 3.3: a name is looked up in the tree of the element and then in those around it. The rules of
-// an element's own shadow tree for :host count too.
-const KeyframesRule* Browser::find_keyframes(const Node* n, const std::string& name, KeyframesOfTrees& trees, const StyleScope& at) const {
+// CSS Scoping 3.3: a name is looked up in the tree of the rule that has it and then in those around it. Blink
+// also finds those of the shadow tree of the element.
+const KeyframesRule* Browser::find_keyframes(const Node* n, const std::string& name, uint32_t tree, KeyframesOfTrees& trees, const StyleScope& at) const {
     const auto in_tree = [&](const Node* host) -> const KeyframesRule* { // null for the document
         const auto [it, fresh] = trees.try_emplace(host);
         const auto note = [&](const Stylesheet& sheet) { for (const KeyframesRule& rule : sheet.keyframes) it->second[rule.name] = &rule; }; // the last one counts
@@ -183,10 +183,10 @@ const KeyframesRule* Browser::find_keyframes(const Node* n, const std::string& n
         while (of->parent) of = of->parent;
         return of->shadow_host;
     };
-    const Node* host = host_of(n);
+    const Node* host = tree == AnimationStyle::kTreeOfElement ? host_of(n) : tree == n->id ? n : tree ? at.doc->find_by_node_id(tree) : nullptr;
     const KeyframesRule* found = in_tree(host);
-    if (!found && n->shadow_root) found = in_tree(n);
     while (!found && host) found = in_tree(host = host_of(host));
+    if (!found && n->shadow_root) found = in_tree(n);
     return found;
 }
 
@@ -292,7 +292,7 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOf
             const AnimationStyle& a = base->animation ? *base->animation.p : none;
             const ComputedStyle* above = i != kElement ? &before : pit != at.styles->end() ? &pit->second : nullptr;
             for (size_t k = 0; k < a.names.size(); ++k) {
-                const KeyframesRule* rule = a.names[k].empty() ? nullptr : find_keyframes(n, a.names[k], keyframes, at);
+                const KeyframesRule* rule = a.names[k].empty() ? nullptr : find_keyframes(n, a.names[k], a.tree, keyframes, at);
                 if (!rule) continue;
                 const bool paused = AnimationStyle::at(a.paused, k, false);
                 RunningAnimation r;

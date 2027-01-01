@@ -43,6 +43,8 @@ struct AnimationStyle {
     std::vector<AnimationComposition> compositions;
     std::vector<bool> paused;
     std::vector<TimingFunction> timings;
+    static constexpr uint32_t kTreeOfElement = UINT32_MAX;
+    uint32_t tree = kTreeOfElement; // the one of the rule, in which the names count: the id of its host, 0 for the document
 
     template <typename T>
     static T at(const std::vector<T>& list, size_t i, std::type_identity_t<T> initial) { return list.empty() ? initial : T(list[i % list.size()]); }

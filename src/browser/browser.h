@@ -629,7 +629,7 @@ private:
     void forget_script_animations(const Node* n);
     const AnimationStyle& times_of(const AnimatedPart& part, const RunningAnimation& r) const;
     using KeyframesOfTrees = std::unordered_map<const Node*, std::unordered_map<std::string_view, const KeyframesRule*>>; // by host
-    const KeyframesRule* find_keyframes(const Node* n, const std::string& name, KeyframesOfTrees& trees, const StyleScope& at) const;
+    const KeyframesRule* find_keyframes(const Node* n, const std::string& name, uint32_t tree, KeyframesOfTrees& trees, const StyleScope& at) const;
     bool is_animated(const Node* n, const ComputedStyle* st) const;
     ComputedStyle unanimated_style(const Node* n, const ComputedStyle& shown) const;
     AnimationMoment moment_of(const AnimatedPart& part, const RunningAnimation& r) const;
