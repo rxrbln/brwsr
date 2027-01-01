@@ -99,6 +99,7 @@ struct LayoutBox {
             last = any ? std::max(last, y) : y;
             any = true;
         }
+        void move(float dy) { first += dy, last += dy; } // with the text, in a box that stays
     } baselines;
     struct Slice {
         float before = 0.0f, after = 0.0f;                                    // widths of the other lines

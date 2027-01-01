@@ -466,6 +466,12 @@ void test_lines_without_text() {
         page += std::string("<div class=k>x<b>") + in + "</b><s id=a></s></div>";
     page += "<div class=k>x<b style='overflow: hidden'><u class=m></u></b><s id=a></s></div><div class=k style='display: flex; align-items: baseline'><b><u class=m></u></b><s id=a></s></div>";
     CHECK(same_boxes(boxes_of(page, "[Math.round(r.top - y)]"), "a:19 a:38 a:6 a:19 a:6 a:6 a:19 a:38 a:18"));
+    // Text that is moved in its box takes the baseline along
+    page = "<style>body { margin: 0; font: 16px/20px monospace } .k { height: 120px } b { display: inline-block } button { font: inherit; line-height: 20px; height: 60px; padding: 0; border: 0 } s { display: inline-block; width: 30px; height: 10px }</style>";
+    for (const char* in : {"<button>ab</button>", "<span><button>ab</button></span>", "<b><button>ab</button></b>", "<table style='display: inline-table; border-spacing: 0'><td style='padding: 20px 0 0; vertical-align: baseline'>ab<td style='padding: 0; vertical-align: baseline'>cd</table>",
+                           "<b style='display: inline-flex; height: 80px; align-items: baseline'><button>ab</button><span>cd</span></b>"})
+        page += std::string("<div class=k>x") + in + "<s id=a></s></div>";
+    CHECK(same_boxes(boxes_of(page, "[Math.round(r.bottom - y)]"), "a:35 a:35 a:35 a:35 a:35"));
 }
 
 // HTML 4.8.7: an <object> shows its picture, and what is inside if there is none. Sizes of Chromium

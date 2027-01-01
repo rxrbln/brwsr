@@ -1152,6 +1152,7 @@ struct LayoutCtx {
 
     void shift_content(LayoutBox& b, float dy) const {
         for (auto& run : b.inline_runs) run.rect.y += dy;
+        b.baselines.move(dy);
         move_marks(b, 0.0f, dy);
         for (auto& ch : b.children) offset_tree(*ch, 0.0f, dy);
     }
@@ -5649,6 +5650,7 @@ struct LayoutCtx {
                     const float dy = va == VerticalAlign::Middle ? room * 0.5f : va == VerticalAlign::Bottom ? room : by_line(cell) ? base[r] - item_baseline(*l.box) : 0.0f;
                     if (dy > 0.0f) {
                         for (auto& run : l.box->inline_runs) run.rect.y += dy;
+                        l.box->baselines.move(dy);
                         for (auto& ch : l.box->children)
                             if (!is_out_of_flow(ch->style)) offset_tree(*ch, 0.0f, dy);
                     }
