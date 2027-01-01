@@ -2723,6 +2723,20 @@ void test_flex_column_minimum() {
     CHECK(rect("e").h == 200.0f && rect("f").h == 200.0f && rect("g").h == 300.0f && rect("h").h == 250.0f);
 }
 
+// Stretched items of a row get the height of the line, also when that is less than their content
+void test_flex_row_limit() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0 } .r { display: flex; width: 300px; max-height: 100px } .c { display: flex; flex-direction: column; width: 200px } .s { flex: 1; min-height: 0; overflow: hidden } i { display: block; height: 400px } b { display: block; height: 20px }</style>
+        <div class=r id=a><div class=c id=a1><b></b><div class=s id=a2><i></i></div><b></b></div></div>
+        <div class=r><div id=b1 style="overflow:auto"><i></i></div><div id=b2 style="min-height:150px"><i></i></div><div id=b3 style="height:120px"><i></i></div></div>
+        <div class=r style="flex-wrap:wrap"><div id=c1><i></i></div></div>
+        <div class=r style="align-items:flex-start"><div id=d1><i></i></div></div>)", Url::parse("https://flex.test/"));
+    b.update();
+    auto h = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box.h; };
+    CHECK(h("a") == 100.0f && h("a1") == 100.0f && h("a2") == 60.0f);
+    CHECK(h("b1") == 100.0f && h("b2") == 150.0f && h("b3") == 120.0f && h("c1") == 400.0f && h("d1") == 400.0f);
+}
+
 // getComputedStyle() answers for the text, list, table and border properties
 void test_computed_answers() {
     Browser b(800, 600, true);
@@ -4824,6 +4838,7 @@ void run_css_tests() {
     test_sticky();
     test_containing_block();
     test_flex_column_minimum();
+    test_flex_row_limit();
     test_grid_item_percentages();
     test_open_functions();
     test_inline_priority();

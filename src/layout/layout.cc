@@ -3755,9 +3755,18 @@ struct LayoutCtx {
                             mh += fi.laid->pad_t + fi.laid->pad_b + fi.laid->style.border_top + fi.laid->style.border_bottom;
                         dh = std::min(dh, mh - fi.laid->border_box.h);
                     }
+                    if (dh < 0.0f && !fi.node->is_text()) {
+                        // 9.4 step 11: an item higher than the line shrinks to it, but not below its minimum
+                        const ComputedStyle& ist = fi.laid->style;
+                        const float ipb = fi.laid->pad_t + fi.laid->pad_b + ist.border_top + ist.border_bottom;
+                        float least = ipb;
+                        if (has_definite_h(ist.min_height, line_cross_h))
+                            least = std::max(least, len(ist.min_height, line_cross_h, ist.font_size) + (ist.box_sizing == BoxSizing::ContentBox ? ipb : 0.0f));
+                        dh = std::min(0.0f, std::max(dh, least - fi.laid->border_box.h));
+                    }
                     if (fi.node->is_text()) {
                         if (dh > 0.0f) { fi.laid->border_box.h += dh; fi.laid->content_box.h += dh; }
-                    } else if (dh > 0.0f && !grow_box_h(*fi.laid, dh)) {
+                    } else if (dh < -0.01f || (dh > 0.0f && !grow_box_h(*fi.laid, dh))) {
                         // Clear pass-1 OOFs and recapture from stretched layout so fixed OOFs are never dropped or dangling
                         fi.pending_abs.clear();
                         fi.pending_fixed.clear();
