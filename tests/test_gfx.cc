@@ -44,6 +44,7 @@
 void run_gfx_tests();
 extern int g_gfx_pass, g_gfx_fail;
 int g_gfx_pass = 0, g_gfx_fail = 0;
+namespace { int g_not_tested = 0; } // groups of tests without the context that they need
 
 namespace {
 
@@ -205,11 +206,12 @@ void with_gl(const std::function<void(Both&)>& fn) {
     int status = 0;
     if (pid > 0) waitpid(pid, &status, 0);
     CHECK(got && WIFEXITED(status) && WEXITSTATUS(status) == 0);
-    if (got && !res[0]) std::printf("SKIP: GL comparison tests, no EGL software context available\n");
+    if (got && !res[0]) ++g_not_tested, std::printf("SKIP: GL comparison tests, no EGL software context available\n");
     g_gfx_pass += res[1];
     g_gfx_fail += res[2];
 #else
     (void)fn;
+    ++g_not_tested;
     std::printf("SKIP: GL comparison tests, requires a POSIX GL build\n");
 #endif
 }
@@ -3592,5 +3594,5 @@ void run_gfx_tests() {
             test_put_image_data_bounds();
         }
     }
-    std::printf("gfx tests: %d passed, %d failed\n", g_gfx_pass, g_gfx_fail);
+    std::printf("gfx tests: %d passed, %d failed, %d groups not tested\n", g_gfx_pass, g_gfx_fail, g_not_tested);
 }

@@ -93,8 +93,8 @@ To compile the browser sources **inside krnl**, use a guest with the updated `/b
 make -s krnl-rivr-script > compile.sh
 ```
 
-Copy `compile.sh`, `src/`, `krnl/include/`, `krnl/lib/`, `krnl/user/common/` and `krnl/gpu/gl/gl.h` into a writable
-guest directory, keeping their relative paths. Run `sh compile.sh` there. Copy the resulting `obj/` directory
+Copy `compile.sh`, `src/`, `krnl/include/`, `krnl/lib/`, `krnl/user/common/`, `krnl/gpu/gl/gl.h` and
+`build/gen/pixel_gen.h`, which the command above makes, into a writable guest directory, keeping their relative paths. Run `sh compile.sh` there. Copy the resulting `obj/` directory
 back to the host and link against the same krnl SDK.
 
 ```sh
