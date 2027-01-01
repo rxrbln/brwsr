@@ -4121,7 +4121,7 @@ std::shared_ptr<const HttpResponse> HttpClient::run_request(FetchState& st, cons
         if (st.tainting == ResponseType::Cors) {
             if (!resp->error.empty()) return failed_response(st.hop.url, resp->error);
             if (!st.cors_ok(resp->headers))
-                return failed_response(st.hop.url, "CORS blocked: Access-Control-Allow-Origin check failed");
+                return failed_response(st.hop.url, "CORS blocked: Access-Control-Allow-Origin check failed (status " + std::to_string(resp->status) + ")");
         }
         if (resp->error.empty() && !is_corp_allowed(resp->headers, st.policy.origin, st.hop.url, st.policy.mode))
             return failed_response(st.hop.url, "Blocked by Cross-Origin-Resource-Policy");
@@ -4400,7 +4400,7 @@ std::vector<std::shared_ptr<const HttpResponse>> HttpClient::fetch_batch_shared(
             resp = failed_response(st.hop.url, resp->error);
         } else if (!st.cors_ok(resp->headers)) {
             if (from_cache) return false;
-            resp = failed_response(st.hop.url, "CORS blocked: Access-Control-Allow-Origin check failed");
+            resp = failed_response(st.hop.url, "CORS blocked: Access-Control-Allow-Origin check failed (status " + std::to_string(resp->status) + ")");
         } else if (resp->error.empty() && !is_corp_allowed(resp->headers, st.policy.origin, st.hop.url, st.policy.mode)) {
             resp = failed_response(st.hop.url, "Blocked by Cross-Origin-Resource-Policy");
         } else if (resp->error.empty() && !is_redirect_status(resp->status) &&

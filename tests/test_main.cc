@@ -9388,14 +9388,18 @@ void test_phase1_net_cors_csp_tls_security() {
         }
         CHECK(pseudo_path_cnt == 1 && saw_good && !saw_bad);
 
-        // 5b. HPACK decode rejects >256 headers
+        // 5b. A list of headers is limited by its size, not by their number: elpais.com sends more than 200 of one kind
         HpackCodec enc, dec;
-        H2HeaderList many;
-        for (int i = 0; i < 300; ++i) many.emplace_back("x-h" + std::to_string(i), "v");
-        std::vector<uint8_t> hpack_blob;
-        enc.encode(many, hpack_blob);
-        H2HeaderList dec_out;
-        CHECK(!dec.decode(hpack_blob.data(), hpack_blob.size(), dec_out));
+        const auto decodes = [&](int n, size_t value_size) {
+            H2HeaderList many, back;
+            for (int i = 0; i < n; ++i) many.emplace_back("x-edge-rtt", std::string(value_size, static_cast<char>('0' + i % 10)));
+            std::vector<uint8_t> blob;
+            enc.encode(many, blob);
+            return dec.decode(blob.data(), blob.size(), back) && back == many;
+        };
+        CHECK(decodes(1000, 2));
+        CHECK(!decodes(10000, 2));
+        CHECK(!decodes(3, 100000));
 
         // 5c. HTTP/2 CONTINUATION bomb (>32 CONTINUATION frames) rejected
         std::vector<uint8_t> bomb_stream;

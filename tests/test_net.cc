@@ -2551,7 +2551,7 @@ void test_failed_fetch_cause() {
     for (const std::string who : {"page", "worker"}) {
         CHECK(line_in(got, "[network] GET " + own + "/shut/" + who + " failed: Connection closed without an answer"));
         CHECK(line_in(got, "[network] GET " + own + "/short/" + who + " failed: Truncated HTTP response"));
-        CHECK(line_in(got, "[network] GET " + other + "/closed/" + who + " failed: CORS blocked: Access-Control-Allow-Origin check failed"));
+        CHECK(line_in(got, "[network] GET " + other + "/closed/" + who + " failed: CORS blocked: Access-Control-Allow-Origin check failed (status 200)"));
     }
     CHECK(line_in(got, "[network] GET " + own + "/shut/often not sent: it failed four times in a row"));
     CHECK(srv.requests("GET /shut/often").size() == 4 && !has(got, "/fine"));

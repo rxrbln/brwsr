@@ -528,17 +528,12 @@ void HpackCodec::encode(const H2HeaderList& headers, std::vector<uint8_t>& out) 
 }
 
 bool HpackCodec::decode(const uint8_t* data, size_t len, H2HeaderList& out) {
-    static constexpr size_t kMaxDecodedHeaders = 256u;
-    static constexpr size_t kMaxDecodedHeaderBytes = 256u * 1024u;
+    static constexpr size_t kMaxHeaderList = 256u * 1024u; // with 32 bytes for each field, RFC 9113 6.5.2
     size_t pos = 0;
     size_t decoded_bytes = 0;
     auto push_field = [&](std::string&& n, std::string&& v) -> bool {
-        if (out.size() >= kMaxDecodedHeaders) return false;
-        const size_t nlen = n.size();
-        const size_t vlen = v.size();
-        if (nlen > kMaxDecodedHeaderBytes || vlen > kMaxDecodedHeaderBytes - nlen) return false;
-        if (nlen + vlen > kMaxDecodedHeaderBytes - decoded_bytes) return false;
-        decoded_bytes += nlen + vlen;
+        decoded_bytes += n.size() + v.size() + 32;
+        if (decoded_bytes > kMaxHeaderList) return false;
         out.emplace_back(std::move(n), std::move(v));
         return true;
     };
