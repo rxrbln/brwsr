@@ -1276,7 +1276,7 @@ private:
                              cr, cmd.blur * sf.scale);
             break;
         case DrawOp::BackdropBlur:
-            draw_backdrop_blur(sf, snap_rect(r), cr, cmd.blur * sf.scale * 0.5f, cmd.opacity);
+            draw_backdrop_blur(sf, snap_rect(r), cr, cmd.blur * sf.scale, cmd.opacity);
             break;
         case DrawOp::Gradient:
             draw_gradient(sf, cmd, snap_rect(r), cr);
