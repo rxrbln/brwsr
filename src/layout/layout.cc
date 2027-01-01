@@ -6568,7 +6568,8 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
 }
 
 const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, float sy,
-                        bool in_fixed, bool is_root, bool as_plane = false) {
+                        bool in_fixed, bool is_root, PlanePart part = PlanePart::None) {
+    const bool as_plane = part != PlanePart::None;
     if (box.style.visually_hidden || stack_low()) return nullptr;
     const bool enter_fixed = (!in_fixed && is_root && box.style.position == Position::Fixed);
     if (enter_fixed) {
@@ -6583,7 +6584,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
             Planar back;
             float x = px, y = py;
             if (!Planar(planes[i].m).invert(back) || !back.map(x, y)) continue;
-            if (const Node* hit = hit_test_sc(*planes[i].box, x, y, sx, sy, in_fixed, is_root && planes[i].box == &box, true)) return hit;
+            if (const Node* hit = hit_test_sc(*planes[i].box, x, y, sx, sy, in_fixed, is_root && planes[i].box == &box, planes[i].part)) return hit;
         }
         return nullptr;
     }
@@ -6609,6 +6610,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
                              box.style.filters || box.style.isolate;
     if (self_clipped && (!is_root || is_fixed_cb)) return nullptr;
 
+    if (part == PlanePart::Background) return self_clipped ? nullptr : hit_test_self_box(box, px, py);
     if (!box.children.empty()) {
         std::vector<HitClip> active_clips;
         if (has_self_clip) active_clips.push_back(self_clip);
@@ -6664,7 +6666,7 @@ const Node* hit_test_sc(const LayoutBox& box, float px, float py, float sx, floa
     }
 
     // 5. Own border box (background/border sits behind negative-z children in Appendix E)
-    if (!self_clipped) return hit_test_self_box(box, px, py);
+    if (!self_clipped && part != PlanePart::Content) return hit_test_self_box(box, px, py);
     return nullptr;
 }
 

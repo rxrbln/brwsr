@@ -651,7 +651,7 @@ Rect fit_object(const ComputedStyle& st, const Rect& box, float w, float h, bool
     return {box.x + st.object_x.resolve(box.w - w, st.font_size, 16.0f, box.w, box.h), box.y + st.object_y.resolve(box.h - h, st.font_size, 16.0f, box.w, box.h), w, h};
 }
 
-void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip) {
+void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, bool& pushed_clip, PlanePart part = PlanePart::Whole) {
     const auto& st = box.style;
     if (op <= 0.001f) return;
     Rect bb = box.border_box;
@@ -661,7 +661,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
 
     const CornerRadii radii = st.resolve_border_radii(bb.w, bb.h);
 
-    if (st.visible) {
+    if (st.visible && part != PlanePart::Content) {
         // 1. Outset box shadows, the first on top; nothing of them is seen through the box
         const bool covered = &box != canvas_background && st.background.a == 255 && op >= 1.0f && !st.bg;
         for (auto sh = st.shadows.rbegin(); sh != st.shadows.rend(); ++sh) {
@@ -743,6 +743,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             }
         }
     }
+
+    if (part == PlanePart::Background) return;
 
     // 4. Optional clipping (clip to padding box so children never overwrite borders; preserve inner border-radius)
     Rect pb{};
@@ -1030,7 +1032,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
                             bool in_fixed_layer, bool in_sticky_layer, bool is_root,
                             PaintScratch& scratch, std::vector<LayerPtr>& effects, size_t sc_depth = 0,
-                            bool has_clip = false, Rect clip_rect = {}, bool as_plane = false);
+                            bool has_clip = false, Rect clip_rect = {}, PlanePart part = PlanePart::None);
 
 void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in_fixed_layer,
                        bool in_sticky_layer, bool parent_is_root_sc,
@@ -1152,7 +1154,8 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
                             std::vector<DrawCmd>& fixed_out, float inherited_opacity,
                             bool in_fixed_layer, bool in_sticky_layer, bool is_root,
                             PaintScratch& scratch, std::vector<LayerPtr>& effects, size_t sc_depth,
-                            bool has_clip, Rect clip_rect, bool as_plane) {
+                            bool has_clip, Rect clip_rect, PlanePart part) {
+    const bool as_plane = part != PlanePart::None;
     const auto& st = box.style;
     if (st.visually_hidden || stack_low()) return;
     if (inherited_opacity * st.opacity <= 0.0f) return;
@@ -1168,7 +1171,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
             const bool moved = to != Planar();
             if (moved) DisplayList::push_transform_into(out, to, p.box->border_box);
             paint_stacking_context(*p.box, out, sticky_out, fixed_out, op, now_fixed, in_sticky_layer, is_root && p.box == &box, scratch, effects,
-                                   sc_depth + 1, has_clip, clip_rect, true);
+                                   sc_depth + 1, has_clip, clip_rect, p.part);
             if (moved) DisplayList::pop_transform_into(out);
         }
         return;
@@ -1201,7 +1204,11 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     if (layer) open_layer(out, box, layer);
 
     bool clip = false;
-    paint_box_self(box, out, op, clip);
+    if (part != PlanePart::Content) paint_box_self(box, out, op, clip, PlanePart::Background);
+    if (part == PlanePart::Background) return; // without effects, they would flatten the space
+    const size_t content_at = out.size();
+    paint_box_self(box, out, op, clip, PlanePart::Content);
+    const size_t content_size = out.size() - content_at - (clip ? 1 : 0);
 
     if (box.children.empty()) {
         paint_box_scrollbars(box, out, op);
@@ -1398,7 +1405,13 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
     // CSS 2.1 Appendix E painting order:
     // (1) Negative z-index stacking contexts
-    for (const auto& sc : neg_sc) paint_sc_item(sc);
+    if (!neg_sc.empty()) { // below the text of the box
+        const auto own = out.end() - static_cast<ptrdiff_t>(content_size);
+        std::vector<DrawCmd> content(std::make_move_iterator(own), std::make_move_iterator(out.end()));
+        out.erase(own, out.end());
+        for (const auto& sc : neg_sc) paint_sc_item(sc);
+        std::move(content.begin(), content.end(), std::back_inserter(out));
+    }
     // (2) Non-positioned normal flow descendants in order-modified document order
     paint_normal_flow_children(box, out, op);
     // (3) Positioned z-index: auto / 0 boxes and z-index: 0 stacking contexts in order-modified document order

@@ -146,6 +146,14 @@ void test_shared_space() {
     Scene same("<div class=s><div class=c><div class=f style='transform: translateZ(0); z-index: 1; background: #f00'></div>"
                "<div class=f style='transform: translateZ(0); background: #00f'></div></div></div>");
     CHECK(same.is(150, 150, 255, 0, 0));
+
+    // A negative z-index is above the background of the box, and below its content
+    const std::string text = "<span id=text style='display: inline-block; width: 20px; height: 20px; background: #0f0'></span>";
+    const std::string below = "<div id=below class=f style='z-index: -100; transform: translateZ(0); background: #f00'></div>";
+    Scene under("<div class=s><div class=c><div id=face class=f style='transform: translateZ(0); transform-style: preserve-3d; background: #000'>" + text + below + "</div></div></div>"
+                "<div class=s style='left: 400px; isolation: isolate; background: #000; font: 80px/1 sans-serif; color: #0f0'>\xE2\x96\x88<div class=f style='z-index: -1; background: #f00'></div></div>");
+    CHECK(under.is(110, 105, 0, 255, 0) && under.is(150, 170, 255, 0, 0) && expect(under.hit(110, 105), "text") && expect(under.hit(150, 170), "below"));
+    CHECK(under.is(415, 140, 0, 255, 0) && under.is(490, 190, 255, 0, 0));
 }
 
 void test_backface() {

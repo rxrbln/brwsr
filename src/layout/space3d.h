@@ -9,9 +9,13 @@
 
 namespace brwsr {
 
+// Planes with a negative z-index lie between the background of a box and its content
+enum class PlanePart : uint8_t { None, Whole, Background, Content };
+
 struct Plane3d {
     const LayoutBox* box = nullptr;
     Mat4 m; // to the coordinates around the box that starts the 3D space
+    PlanePart part = PlanePart::Whole;
 };
 
 // The transform of a box with the perspective of the one around it, without what layout did by moving it

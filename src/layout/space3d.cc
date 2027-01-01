@@ -137,16 +137,16 @@ Mat4 box_matrix(const LayoutBox& b) {
 
 std::vector<Plane3d> planes_of(const LayoutBox& root) {
     std::vector<Plane3d> out;
-    struct Item { const LayoutBox* box; Mat4 m; bool open; };
-    std::vector<Item> work{{&root, box_matrix(root), false}};
+    struct Item { const LayoutBox* box; Mat4 m; PlanePart part; }; // None: with those inside
+    std::vector<Item> work{{&root, box_matrix(root), PlanePart::None}};
     while (!work.empty()) {
         const Item it = work.back();
         work.pop_back();
-        if (it.open || !it.box->style.shares_3d_space()) {
-            if (!it.box->style.visually_hidden && !(it.box->style.backface_hidden && it.m.shows_back())) out.push_back({it.box, it.m});
+        if (it.part != PlanePart::None || !it.box->style.shares_3d_space()) {
+            if (!it.box->style.visually_hidden && !(it.box->style.backface_hidden && it.m.shows_back()))
+                out.push_back({it.box, it.m, it.part == PlanePart::None ? PlanePart::Whole : it.part});
             continue;
         }
-        // Those with a negative z-index come before the box itself
         std::vector<const LayoutBox*> inner, look{it.box};
         while (!look.empty()) {
             const LayoutBox* b = look.back();
@@ -158,15 +158,16 @@ std::vector<Plane3d> planes_of(const LayoutBox& root) {
         }
         auto z = [](const LayoutBox* b) { return b->style.z_index_auto ? 0 : b->style.z_index; };
         std::sort(inner.begin(), inner.end(), [&](const LayoutBox* a, const LayoutBox* b) { return z(a) != z(b) ? z(a) < z(b) : a->dom_order < b->dom_order; });
-        bool placed = false;
+        const bool divided = !inner.empty() && z(inner.front()) < 0;
+        bool placed = !divided;
         for (size_t i = inner.size(); i-- > 0;) {
             if (!placed && z(inner[i]) < 0) {
-                work.push_back({it.box, it.m, true});
+                work.push_back({it.box, it.m, PlanePart::Content});
                 placed = true;
             }
-            work.push_back({inner[i], it.m * box_matrix(*inner[i]), false});
+            work.push_back({inner[i], it.m * box_matrix(*inner[i]), PlanePart::None});
         }
-        if (!placed) work.push_back({it.box, it.m, true});
+        work.push_back({it.box, it.m, divided ? PlanePart::Background : PlanePart::Whole});
     }
     sort_by_depth(out);
     return out;
