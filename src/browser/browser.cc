@@ -7077,6 +7077,9 @@ bool Browser::load_wanted_fonts() {
     for (size_t i = 0; i < reqs.size(); ++i) {
         if (!fonts[i]) log_console("[fonts] Not loaded: " + loads[i].key.substr(loads[i].key.find(' ') + 1, 200));
         _fonts.finish_font(loads[i].key, std::move(fonts[i]));
+        // A frame may have been laid out for a script before
+        if (const auto of = _font_sources.find(loads[i].key); of != _font_sources.end())
+            if (const ResourceScope scope = resource_scope(of->second.frame); scope.doc) scope.doc->dirty_layout = true;
     }
     return true;
 }

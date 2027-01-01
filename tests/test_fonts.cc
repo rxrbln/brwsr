@@ -1118,6 +1118,21 @@ void test_kerning() {
     CHECK(near(e.measure_text("AB\xD0\xAF", FontFamily::Sans, 100.0f, 400, false, &list), 146.0f));
 }
 
+// A frame that a script had laid out before its font arrived gets a new layout
+void test_frame_font_after_layout() {
+    const std::string face = "@font-face{font-family:F;src:url(" + data_url(make_font({{'A', 700, 700, 800}})) + ")}";
+    Browser b(400, 300, true);
+    b.load_html("<!DOCTYPE html><iframe id=f srcdoc=\"<span id=a>A</span>\"></iframe>", Url::parse("https://font.test/"));
+    for (int i = 0; i < 3; ++i) { b.tick_frame(true, 0.016f); b.update(); }
+    Node* f = b.document()->get_element_by_id("f");
+    const std::string add = "const s = document.createElement('style'); s.textContent = '" + face + "span{font:100px F}'; document.head.append(s); a.offsetWidth;";
+    CHECK(f && b.js_engine().eval_in_iframe(f, add, "", nullptr));
+    for (int i = 0; i < 3; ++i) { b.tick_frame(true, 0.016f); b.update(); }
+    CHECK(f && b.js_engine().eval_in_iframe(f, "document.documentElement.title = Math.round(a.getBoundingClientRect().width)", "", nullptr) &&
+          f->iframe_doc->document_element()->attr("title") == "70");
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 // A frame has the @font-face rules of its own document only
 void test_frame_fonts() {
     auto face = [](const char* family, int advance) {
@@ -1412,6 +1427,7 @@ void run_font_tests() {
     test_font_synthesis();
     test_font_axes();
     test_light_system_font();
+    test_frame_font_after_layout();
     test_frame_fonts();
     test_font_policies();
     test_fonts_of_forced_layout();
