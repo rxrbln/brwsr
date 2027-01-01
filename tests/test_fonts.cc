@@ -458,6 +458,21 @@ void test_fonts_on_page() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// Without a generic family the standard font stands in, not that of the parent
+void test_standard_font() {
+    Browser b(300, 200, true);
+    b.load_html("<!DOCTYPE html><style>span{font-size:40px}</style><body style='font-family:monospace'><span id=a style='font-family:none such'>iiii</span><br>"
+                "<span id=b style='font-family:serif'>iiii</span><br><span id=c style='font-family:none such,monospace'>iiii</span><br><span id=d>iiii</span>", Url{});
+    b.render_software();
+    auto width = [&](const char* id) {
+        std::string out;
+        b.js_engine().eval(std::string("document.getElementById('") + id + "').getBoundingClientRect().width", &out);
+        return std::atof(out.c_str());
+    };
+    if (b.js_engine().available()) CHECK(width("a") > 0.0 && width("a") == width("b") && width("c") == width("d") && width("a") != width("d"));
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 // size-adjust and the metrics of a rule, in Chromium: of the changed size, with half of the line gap above
 void test_font_overrides() {
     const std::string url = data_url(make_font({{'A', 1000, 1000, 800}}));
@@ -909,6 +924,7 @@ void run_font_tests() {
     test_fallback_fonts();
     test_fonts_on_page();
     test_font_overrides();
+    test_standard_font();
     test_local_fonts();
     test_early_layout();
     test_script_fonts();

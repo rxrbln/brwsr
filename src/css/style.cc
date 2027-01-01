@@ -6891,6 +6891,7 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
 
     if (has_explicit_generic) out_generic = explicit_generic;
     else if (has_hint_generic) out_generic = hint_generic;
+    else if (!names.empty()) out_generic = FontFamily::Serif; // the standard font, whatever was inherited
 
     if (names.empty()) {
         out_stack.reset();
