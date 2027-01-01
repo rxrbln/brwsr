@@ -112,7 +112,7 @@ R"JS(
       for (const u of list) {
         const code = _H.__brwsr_worker_load(u);
         if (code === null) throw new G.DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + u + "' failed to load.", 'NetworkError');
-        _H.__brwsr_worker_run(code);
+        _H.__brwsr_worker_run(code, u);
       }
     };
     const own = {

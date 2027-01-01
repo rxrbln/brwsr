@@ -129,18 +129,23 @@ bool load_worker_script(DomBridge* br, const std::string& url, WorkerScope& ws) 
 }
 
 // Within a script of the Worker: what it throws is left in thrownVal
-[[gnu::noinline]] bool run_worker_program(JSRuntime& wr, const std::string& code) {
+[[gnu::noinline]] bool run_worker_program(JSRuntime& wr, const std::string& code, const std::string& url) {
     JSRuntime* volatile rt = &wr;
+    const std::string outer = std::exchange(wr.currentParseFile, url);
     ErrFrame ef;
     rt->pushErrFrame(ef);
     if (setjmp(ef.env) != 0) {
         rt->errTop = ef.prev;
+        rt->currentParseFile = outer;
         return false;
     }
     Parser parser(code, rt);
     Ast* prog = parser.parseProgram();
+    reject_module_syntax(rt, prog);
     Compiler comp(*rt);
-    rt->runFunc(rt->newClosure(comp.compileProgram(prog, false)), rt->globalThisVal, nullptr, 0);
+    JSProto* program = comp.compileProgram(prog, false);
+    rt->currentParseFile = outer;
+    rt->runFunc(rt->newClosure(program), rt->globalThisVal, nullptr, 0);
     rt->errTop = ef.prev;
     return true;
 }
@@ -199,8 +204,8 @@ void init_worker_hooks(DomBridge* b) {
         if (argc < 1) return JS_UNDEF;
         bool ok = false;
         {
-            const std::string code = r->toString(a[0]);
-            ok = run_worker_program(*r, code);
+            const std::string code = r->toString(a[0]), url = argc > 1 ? r->toString(a[1]) : std::string();
+            ok = run_worker_program(*r, code, url);
         }
         if (!ok) r->throwVal(r->thrownVal);
         return JS_UNDEF;

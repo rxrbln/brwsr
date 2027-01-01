@@ -131,7 +131,6 @@ std::string script_value(const Node& n) {
 
 constexpr uint32_t kDocNodeId = 0;
 constexpr uint32_t kWinNodeId = UINT32_MAX;
-constexpr int kMaxLoadedModules = 1024;
 constexpr double kFetchWaitMs = 10000.0; // virtual time does not wait longer for one request
 
 bool js_jit_enabled() {
@@ -249,7 +248,6 @@ struct WorkerScope {
 struct DomBridge {
     Document*   doc = nullptr;
     std::string url;
-    std::string current_module_url;
     int         vw = 1280, vh = 800;
     float       dpr = 1.0f;
     bool        coarse_pointer = false;
@@ -259,7 +257,6 @@ struct DomBridge {
     bool        detached = false;
     bool        reporting_error = false;
     int         dispatch_depth = 0;
-    int         module_load_count = 0;
     struct FetchFailState {
         int    count = 0;
         double last_ms = 0.0;
@@ -4069,8 +4066,11 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std
     wrapped = "(function(__brwsr_w,__brwsr_d,__brwsr_f,__brwsr_e){" + body + "})";
     Parser scope_parser(wrapped, rt);
     prog = scope_parser.parseProgram();
+    // import() in it starts from the document, not from the script that runs now; an error frame resets this, too
+    const u32 outer = std::exchange(rt->compileReferrer, rt->internProp("<inline>"));
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(prog, true);
+    rt->compileReferrer = outer;
     b->inline_protos.emplace(key, p);
     return p;
 }
@@ -17921,12 +17921,12 @@ void install_global_proxy_traps(JSRuntime* rt) {
 
 // --- Standards-Conformant HTTP ES Module Loader + HTML5 Import Maps (§8.1.6.5) ---
 
-// HTML 8.1.6.4: an absolute URL or a path from here; the import map knows all others
+// "Parse a URL-like module specifier" (HTML 8.1.5.2): relative ones begin with /, ./ or ../
 bool is_valid_esm_specifier(std::string_view spec) {
     if (spec.starts_with("/") || spec.starts_with("./") || spec.starts_with("../")) return true;
     const size_t colon = spec.find(':');
-    return colon != std::string_view::npos && colon > 0 && std::isalpha(static_cast<unsigned char>(spec[0])) &&
-           std::all_of(spec.begin(), spec.begin() + static_cast<ptrdiff_t>(colon), [](unsigned char c) { return std::isalnum(c) || c == '+' || c == '-' || c == '.'; });
+    if (colon == std::string_view::npos || colon == 0 || !is_ascii_alpha(spec[0])) return false;
+    return std::all_of(spec.begin(), spec.begin() + static_cast<ptrdiff_t>(colon), [](char c) { return is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'; });
 }
 
 struct ImportMapJsonParser {
@@ -18184,10 +18184,18 @@ bool resolve_esm_specifier(DomBridge* b, std::string_view spec, std::string_view
     refresh_import_maps(b);
     const Url base = !base_url.empty() ? Url::parse(base_url) : b->doc && b->doc->root ? base_of_document(b, b->doc->root.get()) : Url::parse(b->url);
     Url as_url;
+    std::string as_text;
     if (is_valid_esm_specifier(spec)) {
-        as_url = spec[0] == '/' || spec[0] == '.' ? Url::resolve(base, spec) : Url::parse(spec);
+        // Url does not take blob: and the like apart
+        const bool relative = spec[0] == '.' || spec[0] == '/';
+        const std::string_view scheme = spec.substr(0, relative ? 0 : spec.find(':'));
+        const bool known = ascii_ieq(scheme, "http") || ascii_ieq(scheme, "https") || ascii_ieq(scheme, "file") || ascii_ieq(scheme, "data") || ascii_ieq(scheme, "about");
+        if (relative) as_url = Url::resolve(base, spec);
+        else if (known) as_url = Url::parse(spec);
+        else as_text = spec;
     }
-    std::string norm_spec = as_url.valid ? as_url.str() : std::string(spec);
+    if (as_url.valid) as_text = as_url.str();
+    std::string norm_spec = as_text.empty() ? std::string(spec) : as_text;
     std::string base_str = base.valid ? base.str() : std::string(base_url);
 
     // Check matching scopes longest prefix first (HTML5 §8.1.6.5)
@@ -18213,11 +18221,8 @@ bool resolve_esm_specifier(DomBridge* b, std::string_view spec, std::string_view
         if (match_import_map_entry(b->import_map.imports, norm_spec, out_url)) return true;
     }
 
-    if (as_url.valid || ascii_istarts_with(spec, "blob:")) { // Url does not know blob:
-        out_url = std::move(norm_spec);
-        return true;
-    }
-    return false;
+    out_url = as_text;
+    return !out_url.empty();
 }
 
 Url document_base_url(const DomBridge& b) {
@@ -18251,14 +18256,82 @@ JSVal make_import_meta_obj(JSRuntime* rt, const std::string& resolved_url) {
     return meta_v;
 }
 
-JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override, std::string_view spec, JSVal* out_eval_ret);
+JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base, std::string_view spec, JSVal* out_eval_ret);
+JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base, JSVal spec_val);
+
+std::string reflected_url(DomBridge* br, const Node* n, std::string_view raw);
+
+// A static import belongs to modules only
+void reject_module_syntax(JSRuntime* rt, const Ast* program) {
+    for (const Ast* st : program->list)
+        if (st && (st->kind == AstKind::Import || st->kind == AstKind::Export))
+            rt->throwSyntaxError(st->kind == AstKind::Import ? "Cannot use import statement outside a module" : "Unexpected token 'export'");
+}
+
+bool is_promise(JSVal v) { return isTag(v, TAG_OBJ) && asNative<JSPromise, NK_PROMISE>(asPtr<JSObject>(v)); }
+
+// Runs a module that another one imports. `pending`, which is rooted: the promise of all that are not through yet
+void import_dependency(JSRuntime* rt, const std::string& importer, JSVal spec, JSVal& pending) {
+    JSVal evaluation = JS_UNDEF;
+    GcFrame gf{rt->gcTop, &evaluation, 1};
+    rt->gcTop = &gf;
+    brwsr_esm_import_with_base(rt, importer, strView(asPtr<JSString>(spec)), &evaluation);
+    if (is_promise(evaluation) && asNative<JSPromise, NK_PROMISE>(asPtr<JSObject>(evaluation))->state != JSPromise::P_FULFILLED) {
+        if (pending == JS_UNDEF) pending = evaluation;
+        else {
+            JSClosure* next = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal { return r->curNativeCl->upvals[0]->val; }, 1);
+            JSVal fn = fromPtr(TAG_FUNC, next);
+            GcFrame fn_gf{rt->gcTop, &fn, 1};
+            rt->gcTop = &fn_gf;
+            next->upvals[0] = rt->newUpval(evaluation);
+            pending = rt->promiseThen(asPtr<JSObject>(pending), fn, JS_UNDEF);
+            rt->gcTop = fn_gf.prev;
+        }
+    }
+    rt->gcTop = gf.prev;
+}
+
+// HTML "run a module script": an error of its evaluation that comes later is reported, not an unhandled rejection
+void report_when_rejected(JSRuntime* rt, JSVal evaluation) {
+    if (!is_promise(evaluation) || asNative<JSPromise, NK_PROMISE>(asPtr<JSObject>(evaluation))->state == JSPromise::P_FULFILLED) return;
+    JSVal roots[2] = {evaluation, JS_UNDEF};
+    GcFrame gf{rt->gcTop, roots, 2};
+    rt->gcTop = &gf;
+    roots[1] = fromPtr(TAG_FUNC, rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        report_uncaught_error(*r, argc ? a[0] : JS_UNDEF);
+        return JS_UNDEF;
+    }));
+    rt->promiseThen(asPtr<JSObject>(roots[0]), JS_UNDEF, roots[1]);
+    rt->gcTop = gf.prev;
+}
+
+// fn(...args) with args[0] as this, once the promise is fulfilled; gives the promise of its result
+JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* args, u32 argc) {
+    JSVal roots[2] = {fromPtr(TAG_ARR, rt->newArray(0)), JS_UNDEF};
+    GcFrame gf{rt->gcTop, roots, 2};
+    rt->gcTop = &gf;
+    rt->arrAppend(asPtr<JSArray>(roots[0]), fn);
+    for (u32 i = 0; i < argc; ++i) rt->arrAppend(asPtr<JSArray>(roots[0]), args[i]);
+    JSClosure* cl = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        JSArray* kept = asPtr<JSArray>(r->curNativeCl->upvals[0]->val);
+        std::vector<JSVal> list(kept->len);
+        for (u32 i = 0; i < kept->len; ++i) list[i] = r->arrGetAt(kept, i);
+        return r->call(list[0], list[1], list.data() + 1, static_cast<u32>(list.size()) - 1);
+    }, 1);
+    roots[1] = fromPtr(TAG_FUNC, cl);
+    cl->upvals[0] = rt->newUpval(roots[0]);
+    const JSVal out = rt->promiseThen(asPtr<JSObject>(promise), roots[1], JS_UNDEF);
+    rt->gcTop = gf.prev;
+    return out;
+}
 
 [[gnu::noinline]] JSVal eval_wrapped_module(DomBridge* b, std::string_view src, const std::string& resolved_url,
                                             bool cache_in_map, JSVal* out_eval_ret) {
     JSRuntime* rt = b->rt;
-    JSVal roots[6] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
-    GcFrame gf{rt->gcTop, roots, 6};
+    JSVal roots[7] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
+    GcFrame gf{rt->gcTop, roots, 7};
     rt->gcTop = &gf;
+    JSVal &deps = roots[6], &pending = roots[5]; // what it imports, in order, and what of that is not through yet
     JSObject* exp_obj = rt->newObject(0, rt->objProto);
     JSVal exp_v = fromPtr(TAG_OBJ, exp_obj);
     roots[0] = exp_v;
@@ -18266,7 +18339,9 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
     JSVal mod_v = fromPtr(TAG_OBJ, mod_obj);
     roots[1] = mod_v;
 
-    rt->setObjProp(exp_obj, rt->propEsModule, JS_TRUE);
+    rt->setObjProp(exp_obj, rt->propEsModule, JS_TRUE); // the mark of the engine is not an export
+    rt->setObjSlowFlags(exp_obj, OBJ_HAS_META);
+    rt->propMeta[exp_obj][rt->propEsModule] = PropMeta{true, false, true};
     rt->setObjProp(mod_obj, rt->internProp("exports"), exp_v);
     rt->setObjProp(mod_obj, rt->internProp("filename"), fromPtr(TAG_STR, rt->newString(resolved_url)));
     rt->setObjProp(mod_obj, rt->internProp("id"), fromPtr(TAG_STR, rt->newString(resolved_url)));
@@ -18280,7 +18355,7 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
 
     roots[2] = make_import_meta_obj(rt, resolved_url);
 
-    // Static imports resolve relative to the URL of this module (HTML5 §8.1.6.5)
+    // Static imports resolve by the address of the module, import() by the referrer of its code (host_import)
     JSClosure* mod_esm_cl = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (argc == 0) r->throwTypeError("import requires a module specifier");
         std::string cap_url = r->toString(r->curNativeCl->upvals[0]->val);
@@ -18290,9 +18365,7 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
     mod_esm_cl->upvals[0] = rt->newUpval(fromPtr(TAG_STR, rt->newString(resolved_url)));
     roots[4] = fromPtr(TAG_FUNC, mod_esm_cl);
 
-    std::string prev_url = b->current_module_url;
     std::string prev_parse_file = rt->currentParseFile;
-    b->current_module_url = resolved_url;
     rt->currentParseFile = resolved_url;
 
     ErrFrame ef;
@@ -18344,9 +18417,10 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
         Ast* prog = parser.parseProgram();
         const bool has_import_kw = (src.find("import") != std::string_view::npos);
 
-        // Batch-prefetch static ESM dependency URLs in parallel before module evaluation
-        if (b->module_batch_prefetcher && *b->module_batch_prefetcher &&
-            (has_import_kw || src.find("export") != std::string_view::npos)) {
+        // Fetch what it imports in parallel before it runs
+        const bool prefetch = b->module_batch_prefetcher && *b->module_batch_prefetcher;
+        deps = fromPtr(TAG_ARR, rt->newArray(0));
+        if ((has_import_kw || src.find("export") != std::string_view::npos)) {
             std::vector<std::string> dep_urls;
             std::unordered_set<std::string> seen_urls;
             const Ast* body_blk = nullptr;
@@ -18361,6 +18435,7 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
                 if (node->kind == AstKind::Import ||
                     (node->kind == AstKind::Export && !node->str.empty())) {
                     std::string dep_url;
+                    if (body_blk) rt->arrAppend(asPtr<JSArray>(deps), fromPtr(TAG_STR, rt->newString(node->str)));
                     if (!node->str.empty() && resolve_esm_specifier(b, node->str, resolved_url, dep_url)) {
                         if (b->module_cache) {
                             std::string dk = in_iframe
@@ -18378,7 +18453,7 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
             } else {
                 for (const Ast& node : parser.pool) collect_spec(&node);
             }
-            if (!dep_urls.empty()) {
+            if (prefetch && !dep_urls.empty()) {
                 const double t0 = vmNowMs();
                 (*b->module_batch_prefetcher)(dep_urls);
                 const double dt = vmNowMs() - t0;
@@ -18394,6 +18469,8 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
         JSVal fn = rt->runFunc(cl, rt->globalThisVal, nullptr, 0);
         roots[3] = fn;
 
+        // The modules it imports run first; it waits for those with an await at their top
+        for (u32 i = 0; i < asPtr<JSArray>(deps)->len; ++i) import_dependency(rt, resolved_url, rt->arrGetAt(asPtr<JSArray>(deps), i), pending);
         JSVal eval_ret = JS_UNDEF;
         if (in_iframe) {
             JSVal iwin = b->current_iframe_win;
@@ -18426,26 +18503,25 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
                     : args[33];
             }
             if (isTag(args[31], TAG_OBJ)) set_hook_pid(b, rt, pid_active_own, args[31]);
-            eval_ret = rt->call(roots[3], JS_UNDEF, args, nargs);
+            eval_ret = pending == JS_UNDEF ? rt->call(roots[3], JS_UNDEF, args, nargs) : call_when_fulfilled(rt, pending, roots[3], args, nargs);
             set_hook_pid(b, rt, pid_active_own, args[32]);
             rt->gcTop = gf_args.prev;
         } else {
             JSVal args[3] = {roots[0], roots[2], roots[4]};
             GcFrame gf_args{rt->gcTop, args, 3};
             rt->gcTop = &gf_args;
-            eval_ret = rt->call(roots[3], JS_UNDEF, args, 3);
+            eval_ret = pending == JS_UNDEF ? rt->call(roots[3], JS_UNDEF, args, 3) : call_when_fulfilled(rt, pending, roots[3], args, 3);
             rt->gcTop = gf_args.prev;
         }
         rt->errTop = ef.prev;
-        b->current_module_url = prev_url;
         roots[3] = eval_ret;
+        if (is_promise(eval_ret)) rt->setObjProp(asPtr<JSObject>(roots[1]), rt->internProp("__rv_evaluation"), eval_ret);
         if (out_eval_ret) *out_eval_ret = eval_ret;
         JSVal exports_val = rt->getObjProp(asPtr<JSObject>(roots[1]), rt->internProp("exports"));
         rt->gcTop = gf.prev;
         return exports_val;
     } else {
         rt->errTop = ef.prev;
-        b->current_module_url = prev_url;
         rt->currentParseFile = prev_parse_file;
         roots[3] = rt->thrownVal;
         if (cache_in_map && b->module_cache && isTag(roots[1], TAG_OBJ)) {
@@ -18461,13 +18537,11 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
 
 bool load_module_source(DomBridge* b, const std::string& url, std::string& src);
 
-JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override, std::string_view spec, JSVal* out_eval_ret) {
+JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base, std::string_view spec, JSVal* out_eval_ret) {
     DomBridge* b = get_bridge(rt);
-    std::string base_url = !base_override.empty() ? base_override
-        : (!b ? std::string{} : (b->current_module_url.empty() ? b->url : b->current_module_url));
     std::string resolved_url;
-    if (!b || !b->module_cache || !resolve_esm_specifier(b, spec, base_url, resolved_url)) {
-        rt->throwTypeError("Failed to resolve module specifier '" + std::string(spec) + "'");
+    if (!b || !b->module_cache || !resolve_esm_specifier(b, spec, base, resolved_url)) {
+        rt->throwVal(rt->newErrorObj("TypeError", "Failed to resolve module specifier \"" + std::string(spec) + "\". Relative references must start with either \"/\", \"./\", or \"../\"."));
     }
 
     std::string cache_key = (b->current_iframe_id != 0 && isTag(b->current_iframe_win, TAG_OBJ))
@@ -18480,15 +18554,13 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
         if (rt->getObjProp(cobj, rt->internProp("__rv_failed")) == JS_TRUE) {
             rt->throwVal(rt->getObjProp(cobj, rt->internProp("__rv_eval_error")));
         }
-        if (out_eval_ret) *out_eval_ret = JS_UNDEF;
+        if (out_eval_ret) *out_eval_ret = rt->getObjProp(cobj, rt->internProp("__rv_evaluation")); // may still run
         return rt->getObjProp(cobj, rt->internProp("exports"));
     }
 
     std::string src;
-    if (b->module_load_count >= kMaxLoadedModules || !load_module_source(b, resolved_url, src)) {
-        rt->throwTypeError("Failed to fetch dynamically imported module: " + resolved_url);
-    }
-    ++b->module_load_count;
+    if (!load_module_source(b, resolved_url, src))
+        rt->throwVal(rt->newErrorObj("TypeError", "Failed to fetch dynamically imported module: " + resolved_url));
 
     return eval_wrapped_module(b, src, resolved_url, true, out_eval_ret);
 }
@@ -18521,7 +18593,7 @@ JSVal wrap_module_namespace(JSRuntime* rt, JSVal m) {
     return m;
 }
 
-[[gnu::noinline]] JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base_override, JSVal spec_val) {
+[[gnu::noinline]] JSVal brwsr_dyn_import_with_base(JSRuntime* rt, const std::string& base, JSVal spec_val) {
     JSObject* p = rt->newPromise();
     JSVal roots[5] = {fromPtr(TAG_OBJ, p), spec_val, JS_UNDEF, JS_UNDEF, JS_UNDEF};
     GcFrame gf{rt->gcTop, roots, 5};
@@ -18531,7 +18603,7 @@ JSVal wrap_module_namespace(JSRuntime* rt, JSVal m) {
     if (setjmp(ef.env) == 0) {
         std::string spec = rt->toString(roots[1]);
         JSVal eval_ret = JS_UNDEF;
-        JSVal exp = brwsr_esm_import_with_base(rt, base_override, spec, &eval_ret);
+        JSVal exp = brwsr_esm_import_with_base(rt, base, spec, &eval_ret);
         roots[2] = exp;
         roots[3] = eval_ret;
         rt->errTop = ef.prev;
@@ -18554,17 +18626,19 @@ JSVal wrap_module_namespace(JSRuntime* rt, JSVal m) {
     return roots[0];
 }
 
-JSVal brwsr_esm_import(JSRuntime* rt, JSVal, const JSVal* a, u32 argc) {
-    if (argc == 0) rt->throwTypeError("import requires a module specifier");
-    std::string spec = rt->toString(a[0]);
-    return brwsr_esm_import_with_base(rt, std::string{}, spec, nullptr);
+// Base URL of the document that runs
+std::string running_base_url(JSRuntime* rt, DomBridge* b) {
+    if (b->worker) return b->worker->url;
+    const Node* root = find_node(b, running_document_id(rt, b));
+    if (root && root->owner_doc && root->owner_doc != b->doc) return reflected_url(b, root, "./");
+    return document_base_url(*b).str();
 }
 
-// import() in any script: relative to the file it is written in, in an inline script to the document
-JSVal brwsr_host_import(JSRuntime* rt, JSVal spec, const std::string& referrer) {
+// import(): code from eval(), from the constructors of functions and from timers has the referrer of its maker
+JSVal host_import(JSRuntime* rt, JSVal spec, const std::string& referrer) {
     DomBridge* b = get_bridge(rt);
-    const bool file = ascii_istarts_with(referrer, "blob:") || (referrer.find(':') != std::string::npos && Url::parse(referrer).valid);
-    return brwsr_dyn_import_with_base(rt, file || !b ? referrer : document_base_url(*b).str(), spec);
+    const bool has_address = is_valid_esm_specifier(referrer) && referrer.find(':') != std::string::npos;
+    return brwsr_dyn_import_with_base(rt, has_address ? referrer : b ? running_base_url(rt, b) : std::string(), spec);
 }
 
 static std::string collect_inner_text(const Node* root) {
@@ -19977,11 +20051,13 @@ JSVal start_timer(JSRuntime* rt, const JSVal* a, u32 argc, bool repeat) {
     if (!isTag(a[0], TAG_FUNC)) {
         tm.fn = fromPtr(TAG_STR, rt->newString(rt->toString(a[0])));
         JSClosure* run = rt->newClosure(nullptr, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
-            const JSVal text = r->curNativeCl->upvals[0]->val;
-            return r->call(r->evalFnVal, JS_UNDEF, &text, 1);
-        }, 1);
+            const JSVal text = r->curNativeCl->upvals[0]->val, maker = r->curNativeCl->upvals[1]->val;
+            r->checkEvalAllowed(strView(asPtr<JSString>(text)));
+            return r->evalSource(strView(asPtr<JSString>(text)), false, strView(asPtr<JSString>(maker)));
+        }, 2);
         run->upvals[0] = rt->newUpval(tm.fn);
         tm.fn = fromPtr(TAG_FUNC, run);
+        run->upvals[1] = rt->newUpval(fromPtr(TAG_STR, rt->newString(rt->activeReferrer())));
     }
     const int32_t delay = argc > 1 ? vmToInt32(rt->toNumberVal(a[1])) : 0;
     tm.delayMs = std::max(delay, repeat ? 1 : 0);
@@ -21028,8 +21104,7 @@ void init_dom_bindings(DomBridge* b) {
     b->module_cache = rt->newObject(0, rt->objProto);
     b->module_cache->flags |= GC_PIN;
     ObjSlabPool::markSlow(b->module_cache);
-    rt->globals[rt->internGlobal("__rv_esm_import")] = make_native_fn(rt, brwsr_esm_import, "__rv_esm_import");
-    rt->hostImport = brwsr_host_import;
+    rt->hostImport = host_import;
     // (context, markup): a fragment with what the markup is inside of the context; <body> without one and for <html>
     set_hook(b, rt, "__brwsr_parse_fragment", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -26633,6 +26708,7 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         std::string_view code_sv(code_data, code_size);
         Parser parser(code_sv, rt_ptr);
         Ast* prog = parser.parseProgram();
+        reject_module_syntax(rt_ptr, prog);
         Compiler comp(*rt_ptr);
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
         JSClosure* cl = rt_ptr->newClosure(p);
@@ -26735,6 +26811,7 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
         GcFrame ret_gf{rt_ptr->gcTop, &eval_ret, 1};
         rt_ptr->gcTop = &ret_gf;
         eval_wrapped_module(b, code, resolved_url, should_cache, &eval_ret);
+        report_when_rejected(rt_ptr, eval_ret);
         rt_ptr->drainMicrotasks();
         if (out_result) {
             ScopedExecDeadline conversion_guard(*rt_ptr, 5000.0);
@@ -26852,6 +26929,7 @@ bool JsEngine::eval_in_iframe(Node* iframe, std::string_view code, std::string_v
             std::string mod_url = base_url.empty() ? b->url : std::string(base_url);
             JSVal eval_ret = JS_UNDEF;
             eval_wrapped_module(b, code, mod_url, !base_url.empty(), &eval_ret);
+            report_when_rejected(&rt, eval_ret);
             rt.drainMicrotasks();
             set_hook_pid(b, &rt, pid_active_own, saved_outer[2]);
             b->current_iframe_win = saved_outer[0];

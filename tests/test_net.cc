@@ -2740,6 +2740,62 @@ void test_worker_policy() {
     run("/page", "\nframe ended\n", {"frame /free.js" + all, "frame blob" + all, "frame data 1", "frame fetch yes"});
 }
 
+// import() starts from the script or module whose code it is, also out of strings, and only the browser loads it
+void test_import() {
+    std::string other;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        const std::string js = "Content-Type: text/javascript\r\n";
+        const std::string say = "const said = [], say = (n, f) => { try { said.push(Promise.resolve(f()).then(m => m.default, e => e.name).then(v => log(n + ' ' + v))); } catch (e) { log(n + ' throws ' + e.name); } };";
+        const std::string forms = "say('plain', () => import('./m.js')); say('function', () => new Function('return import(\"./m.js\")')()); say('eval', () => (0, eval)('import(\"./m.js\")'));"
+                                  "say('direct', () => eval('import(\"./m.js\")')); say('arrow', () => (() => import('./m.js'))()); say('data', () => import('data:text/javascript,export default 5'));"
+                                  "say('blob', () => import(URL.createObjectURL(new Blob(['export default 6'], { type: 'text/javascript' })))); say('bare', () => import('m.js')); say('node', () => import('node:fs'));"
+                                  "say('file', () => import('file:///etc/hostname')); say('gone', () => import('./gone.js')); say('foreign', () => import('" + other + "/closed.js')); say('empty', async () => ({ default: Object.keys(await import('/empty.js')).length }));"
+                                  "said.push(new Promise(r => { globalThis.fromTimer = m => r(log('timer ' + m.default)); setTimeout('import(\"./m.js\").then(fromTimer)', 0); }));";
+        if (is("/dir/m.js")) return http_ok("export default 'dir';", js);
+        if (is("/m.js")) return http_ok("export default 'root';", js);
+        if (is("/base/m.js")) return http_ok("export default 'base';", js);
+        if (is("/closed.js")) return http_ok("export default 'closed';", js);
+        if (is("/empty.js")) return http_ok("", js);
+        if (is("/dir/classic.js")) return http_ok("{ const log = t => console.log('classic ' + t);" + say + forms + "Promise.all(said).then(() => log('ended')); }", js);
+        if (is("/dir/module.js")) return http_ok("import value, { order } from './late.js'; import './after.js'; const log = t => console.log('module ' + t); log('static ' + value + order);" + say + forms +
+                                                     "say('meta', () => import(new URL('m.js', import.meta.url))); say('again', () => import('./late.js')); await Promise.all(said); log('ended');", js);
+        if (is("/dir/late.js")) return http_ok("globalThis.ran = ['late']; export let order = ''; await new Promise(r => setTimeout(r, 30)); order = ' waited'; export default 'late';", js);
+        if (is("/dir/after.js")) return http_ok("ran.push('after');", js);
+        if (is("/dir/worker.js")) return http_ok("import value from './late.js'; import * as named from './named.js'; const log = t => postMessage(t); log('static ' + value); log('names ' + Object.keys(named).sort() + named.b);" + say + forms + "await Promise.all(said); log('ended');", js);
+        if (is("/dir/plain.js")) return http_ok("const log = t => postMessage(t);" + say + forms + "Promise.all(said).then(() => log('ended'));", js);
+        if (is("/dir/named.js")) return http_ok("export const a = 1; export let b = 2; export * from './late.js'; await 0; b = 3;", js);
+        if (is("/dir/fails.js")) return http_ok("import './late.js'; throw new TypeError('later');", js);
+        if (is("/dir/static.js")) return http_ok("import value from './m.js'; postMessage('ran');", js);
+        if (is("/strict ")) return html("<script>const log = t => console.log(t); import('/m.js').then(() => log('own yes'), e => log('own ' + e.name)); import('" + other + "/m.js').then(() => log('other yes'), e => log('other ' + e.name));"
+                                        "import('data:text/javascript,1').then(() => log('data yes'), e => log('data ' + e.name)).then(() => log('ended'));</script>", "Content-Security-Policy: script-src 'self' 'unsafe-inline'\r\n");
+        if (!is("/page ")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        return html("<base href='/base/'><body onclick=\"import('./m.js').then(m => console.log('handler ' + m.default))\"><script>{ const log = t => console.log('inline ' + t);" + say + forms +
+                    "Promise.all(said).then(() => log('ended')); document.body.click(); }</script><script src='/dir/classic.js'></script><script type='module' src='/dir/module.js'></script>"
+                    "<script>import value from './m.js'; console.log('static ran');</script><script>for (const [n, u, type] of [['worker', '/dir/worker.js', 'module'], ['plain', '/dir/plain.js', 'classic'], ['static', '/dir/static.js', 'classic'], ['fails', '/dir/fails.js', 'module']]) {"
+                    "const w = new Worker(u, { type }); w.onmessage = e => console.log(n + ' ' + e.data); w.onerror = e => console.log(n + (n === 'fails' ? ' ' + e.message : ' refused')); }</script>");
+    });
+    other = srv.url("", "localhost");
+    std::string got;
+    const auto run = [&](const char* page, std::initializer_list<const char*> last) {
+        Browser b(800, 600, true);
+        if (!b.js_engine().available()) return false;
+        CHECK(b.navigate(srv.url(page)));
+        for (const char* line : last) got = console_until(b, line);
+        return true;
+    };
+    if (!run("/page", {"\ninline ended\n", "\nclassic ended\n", "\nmodule ended\n", "\nworker ended\n", "\nplain ended\n", "\nstatic refused\n", "later\n"})) return;
+    for (const std::string who : {"inline", "classic", "module", "worker", "plain"}) {
+        const std::string at = who == "inline" ? " base" : " dir";
+        for (const char* form : {"plain", "function", "eval", "direct", "arrow", "timer"}) CHECK(line_in(got, who + " " + form + at));
+        for (const char* line : {"data 5", "blob 6", "bare TypeError", "node TypeError", "file TypeError", "gone TypeError", "foreign TypeError", "empty 0"}) CHECK(line_in(got, who + " " + line));
+    }
+    for (const char* line : {"handler base", "module static late waited", "module meta dir", "module again late", "worker static late", "worker names a,b,order3"}) CHECK(line_in(got, line));
+    CHECK(!line_in(got, "static ran"));
+    run("/strict", {"\nended\n"});
+    CHECK(line_in(got, "own yes") && line_in(got, "other TypeError") && line_in(got, "data TypeError"));
+}
+
 // The page goes on while its Worker waits, and nothing comes from a Worker that ended
 void test_worker_waits() {
     TestServer srv([&](const std::string& req) {
@@ -4196,6 +4252,7 @@ void run_net_tests() {
     test_fetch_omit_and_worker_origin();
     test_worker_requests();
     test_worker_policy();
+    test_import();
     test_worker_waits();
     test_csp_after_redirects();
     test_frame_policies();

@@ -1418,7 +1418,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         // Module imports are initiated by an already-authorized module script (non-parser-inserted for 'strict-dynamic').
         if (!csp_admits(csp, mreq, {}, false)) return false;
         auto res = _http.fetch_shared(mreq);
-        if (!res || !res->ok() || res->body.empty()) return false;
+        if (!res || !res->ok()) return false;
         out_code = decode_text(bytes_of(*res), Encoding::Utf8);
         return true;
     });
