@@ -76,7 +76,8 @@ struct JsModuleText {
 struct JsHttpCompletion {
     uint64_t handle = 0;
     bool ok = false; // false = network error
-    JsHttpResponse response; // the body holds the data of this part
+    JsHttpResponse response;
+    std::vector<uint8_t> data; // only of Data and End
     FetchPart part = FetchPart::Whole;
     std::shared_ptr<const ResourceTiming> timing; // with Whole and End
 };

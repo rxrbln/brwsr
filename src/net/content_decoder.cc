@@ -6,6 +6,7 @@
 
 #include "abi/endian.h"
 #include "common/decompress.h"
+#include "core/bytes.h"
 #include "core/memory_profile.h"
 #include "core/str.h"
 #include "net/brotli.h"
@@ -28,7 +29,7 @@ public:
         if (_rest.empty()) {
             _src = data, _len = len;
         } else {
-            _rest.insert(_rest.end(), data, data + len);
+            append_bytes(_rest, data, len);
             _src = _rest.data(), _len = _rest.size();
         }
         _pos = 0;
@@ -252,7 +253,7 @@ private:
     bool copy_stored(DeflateBitReader& br, size_t max_out) {
         const size_t n = std::min<size_t>(_stored, br.len - br.pos);
         if (n > max_out - _out.size()) return fail();
-        _out.insert(_out.end(), br.src + br.pos, br.src + br.pos + n);
+        append_bytes(_out, br.src + br.pos, n);
         br.pos += n;
         _stored -= static_cast<uint32_t>(n);
         if (_stored > 0u) return false;

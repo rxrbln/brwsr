@@ -192,7 +192,12 @@ void run_fetch_queue_tests() {
         CHECK(c.id == id && c.part == FetchPart::Head && c.response.status == 201 && q.has_pending());
         step = 1;
         CHECK(q.poll(none, 50) == 0 && !q.has_ready()); // nobody has asked
+        std::atomic<int> wakes{0};
+        q.set_wakeup([&] { ++wakes; });
+        q.want(id, FetchWant::Next); // a sleeping host has to hear of what is here already
+        CHECK(wakes == 1);
         q.want(id, FetchWant::Next);
+        CHECK(wakes == 1);
         CHECK(q.has_ready() && (c = next()).part == FetchPart::Data && body(c) == "one");
         step = 2;
         CHECK(q.poll(none, 50) == 0);
@@ -220,9 +225,14 @@ void run_fetch_queue_tests() {
         q.start(request("drip", "/broken"), 0, true);
         CHECK(eventually([&] { return ended.load(); }));
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        CHECK((c = next()).part == FetchPart::Head && c.response.status == 201 && c.response.error.empty());
-        CHECK((c = next()).part == FetchPart::Data && body(c) == "onetwo" && c.response.error.empty());
-        CHECK((c = next()).part == FetchPart::End && !c.response.error.empty() && !q.has_pending());
+        for (const FetchPart part : {FetchPart::Head, FetchPart::Data, FetchPart::End}) { // each poll tells that there is more
+            wakes = 0;
+            c = next();
+            CHECK(c.part == part && body(c) == (part == FetchPart::Data ? "onetwo" : "") && c.response.error.empty() == (part != FetchPart::End));
+            CHECK(wakes == (part != FetchPart::End));
+        }
+        CHECK(!q.has_pending());
+        q.set_wakeup(nullptr);
         q.start(request("whole"), 0, true);
         CHECK((c = next()).part == FetchPart::Whole && body(c) == "w");
 

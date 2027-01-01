@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net/http.h"
+#include "core/bytes.h"
 #include "core/text.h"
 #include "core/memory_profile.h"
 #include "core/str.h"
@@ -1243,9 +1244,7 @@ H2ExchangeResult h2_perform_stream(H2ConnState& conn,
                     if (pad <= end - start) end -= pad; else end = start;
                 }
                 if (start < end) {
-                    res.body.insert(res.body.end(),
-                                    f.payload.begin() + static_cast<ptrdiff_t>(start),
-                                    f.payload.begin() + static_cast<ptrdiff_t>(end));
+                    append_bytes(res.body, f.payload.data() + start, end - start);
                 }
                 if (plen > 0) {
                     conn.pending_window_conn += plen;
@@ -5444,7 +5443,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
             return !damaged && !refused;
         }
         too_large = n > body_budget - body.size();
-        if (!too_large) body.insert(body.end(), p, p + n);
+        if (!too_large) append_bytes(body, p, n);
         return !too_large;
     };
     auto finish = [&](std::string error) {

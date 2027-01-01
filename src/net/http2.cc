@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net/http2.h"
+#include "core/bytes.h"
 #include "net/resource_log.h"
 
 #include "abi/endian.h"
@@ -792,8 +793,7 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
                         res.error = "HTTP/2 response body too large";
                         break;
                     }
-                    res.body.insert(res.body.end(), f.payload.begin() + static_cast<ptrdiff_t>(start),
-                                    f.payload.begin() + static_cast<ptrdiff_t>(end));
+                    append_bytes(res.body, f.payload.data() + start, end - start);
                 }
                 if (plen > 0) {
                     pending_window_conn += plen;
@@ -1303,7 +1303,7 @@ struct H2Session::Impl {
                                 st->ended = true;
                                 st->ended_atomic.store(true, std::memory_order_release);
                             } else {
-                                st->body.insert(st->body.end(), pl + start, pl + end);
+                                append_bytes(st->body, pl + start, end - start);
                             }
                         }
                         st->last_activity_ms = h2_monotonic_ms();

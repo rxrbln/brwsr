@@ -234,6 +234,90 @@ void test_fetch_body() {
                    "set-cookie,a|set-cookie,b|x,1, 22"));
 }
 
+// Streams of bytes and their readers with a buffer of the page; the values are those of Chromium
+void test_byte_streams() {
+    Page p("<html><body></body></html>");
+    p.eval((std::string(R"JS(globalThis.out = [];
+const say = (n, v) => Promise.resolve(v).then(x => out.push(n + '=' + x), e => out.push(n + '!' + (e && e.name || e)));
+const show = (s) => (s.value === undefined ? 'nothing' : s.value.constructor.name + '[' + [...new Uint8Array(s.value.buffer, s.value.byteOffset, s.value.byteLength)] + ']@' + s.value.byteOffset + '/' + s.value.buffer.byteLength) + ' ' + s.done;
+const U = (...v) => new Uint8Array(v), into = (T, bytes, at, n) => new T(new ArrayBuffer(bytes), at, n), raised = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } };
+const turns = async () => { for (let i = 0; i < 50; i++) await 0; }; // no timers here
+const bytes = (more, strategy) => { let c; const s = new ReadableStream({ type: 'bytes', start(x) { c = x; }, ...more }, strategy); return [s, c]; };
+(async () => {
+  let [s, c] = bytes(), r = s.getReader({ mode: 'byob' });
+  const mine = into(Uint8Array, 8, 2, 4), first = r.read(mine);
+  await say('moved', [mine.byteLength, mine.buffer.detached, c.byobRequest.view.byteLength, c.byobRequest === c.byobRequest, c.desiredSize, s.locked]);
+  c.enqueue(U(1, 2, 3, 4, 5, 6)); await say('read', first.then(show)); await say('rest', r.read(into(Uint8Array, 8)).then(show));
+  const wide = r.read(into(Uint32Array, 8)); c.enqueue(U(1, 2, 3)); c.enqueue(U(4, 5)); await say('elements', wide.then(show));
+  const least = r.read(into(Uint8Array, 8), { min: 4 }); c.enqueue(U(6)); c.enqueue(U(7, 8, 9)); await say('least', least.then(show));
+  const ask = r.read(into(Uint8Array, 4)), q = c.byobRequest; q.view.set([9, 8]); q.respond(2); await say('respond', ask.then(show)); await say('over', [q.view, c.byobRequest, raised(() => q.respond(1))]);
+  const other = r.read(into(Uint8Array, 4)), v = c.byobRequest.view; v[0] = 7; c.byobRequest.respondWithNewView(new Uint8Array(v.buffer.transfer(), 0, 1)); await say('view', other.then(show));
+  const last = r.read(into(Uint8Array, 4)); c.close(); c.byobRequest.respond(0); await say('end', last.then(show)); await say('closed', r.closed); await say('after', r.read(into(DataView, 4)).then(show));
+  await say('empty', r.read(new Uint8Array(0))); await say('much', r.read(into(Uint8Array, 2), { min: 3 })); await say('nothing', r.read());
+  [s, c] = bytes({ autoAllocateChunkSize: 4, pull(x) { x.byobRequest.view[0] = 5; x.byobRequest.respond(1); } }); await say('auto', s.getReader().read().then(show));
+  [s, c] = bytes(); r = s.getReader(); const open = r.read(), shut = r.closed; r.releaseLock(); await say('released', open); await say('lost', shut); await say('gone', r.read()); await say('free', s.locked);
+  c.enqueue(U(1, 2)); r = s.getReader(); await say('next', r.read().then(show));
+  const taken = U(1); c.enqueue(taken); await say('given', [taken.byteLength, raised(() => c.enqueue(taken)), raised(() => c.enqueue('x')), c.desiredSize]);
+)JS") + R"JS(  [s, c] = bytes(); const [a, b] = s.tee(), ra = a.getReader({ mode: 'byob' }), rb = b.getReader(), pa = ra.read(into(Uint8Array, 3)), pb = rb.read();
+  await turns(); c.enqueue(U(1, 2, 3, 4)); await say('tee', Promise.all([pa.then(show), pb.then(show)])); c.close(); await say('teerest', Promise.all([ra.read(into(Uint8Array, 2)).then(show), rb.read().then(show)]));
+  [s, c] = bytes(); r = s.getReader({ mode: 'byob' }); const odd = r.read(into(Uint16Array, 4)); c.enqueue(U(1)); await say('within', raised(() => c.close())); await say('odd', odd);
+  const plain = new ReadableStream({ start(x) { x.enqueue(1); x.close(); } }), twice = new ReadableStream(); twice.getReader();
+  await say('throws', [raised(() => plain.getReader({ mode: 'byob' })), raised(() => plain.getReader({ mode: 'x' })), raised(() => twice.getReader()), raised(() => new ReadableStream({ type: 'bytes' }, { size() {} })),
+    raised(() => new ReadableStreamDefaultController()), raised(() => new ReadableStream({ pull: 1 })), raised(() => new ReadableStream({}, { highWaterMark: -1 })), raised(() => new ReadableStream({ start() { throw new SyntaxError(); } }))]);
+  await say('names', [new ReadableStream().getReader() instanceof ReadableStreamDefaultReader, new ReadableStreamBYOBReader(bytes()[0]) instanceof ReadableStreamBYOBReader, bytes()[1].constructor.name, String(bytes()[1])]);
+  let pulls = 0; const calm = new ReadableStream({ pull(x) { x.enqueue(++pulls); } }, { highWaterMark: 3 }); await turns(); await say('pulls', pulls);
+  let why; const stopped = new ReadableStream({ cancel(x) { why = x; } }); r = stopped.getReader(); const waits = r.read(); await r.cancel('enough'); await say('cancel', waits.then(x => [x.done, why])); await say('locked', stopped.cancel());
+  const list = async (stream) => { const l = [], d = stream.getReader(); for (let x; !(x = await d.read()).done;) l.push(x.value); return l; };
+  const copy = new ReadableStream({ start(x) { x.enqueue('a'); x.close(); } }).pipeThrough(new TransformStream({ transform(x, t) { t.enqueue(x + x); }, flush(t) { t.enqueue('!'); t.terminate(); } })); await say('pipe', list(copy));
+  const body = new Response('hello').body.getReader({ mode: 'byob' }); await say('body', body.read(into(Uint8Array, 3)).then(show)); await say('body2', body.read(into(Uint8Array, 3)).then(show)); await say('body3', body.read(into(Uint8Array, 3)).then(show));
+  const blob = new Blob(['ab']).stream().getReader({ mode: 'byob' }); await say('blob', blob.read(into(Uint8Array, 3), { min: 3 }).then(show)); await say('blob2', blob.read(into(Uint8Array, 3)).then(show));
+  const used = new Response('x'); await used.text(); await say('used', [used.body.locked, used.bodyUsed]);
+  out.push('finished');
+})().catch(e => out.push('failed ' + e));)JS").c_str());
+    const char* const want[] = {
+                            "moved=0,true,4,true,0,true",
+                            "read=Uint8Array[1,2,3,4]@2/8 false",
+                            "rest=Uint8Array[5,6]@0/8 false",
+                            "elements=Uint32Array[1,2,3,4]@0/8 false",
+                            "least=Uint8Array[5,6,7,8,9]@0/8 false",
+                            "respond=Uint8Array[9,8]@0/4 false",
+                            "over=,,TypeError",
+                            "view=Uint8Array[7]@0/4 false",
+                            "end=Uint8Array[]@0/4 true",
+                            "closed=undefined",
+                            "after=DataView[]@0/4 true",
+                            "empty!TypeError",
+                            "much!RangeError",
+                            "nothing!TypeError",
+                            "auto=Uint8Array[5]@0/4 false",
+                            "released!TypeError",
+                            "lost!TypeError",
+                            "gone!TypeError",
+                            "free=false",
+                            "next=Uint8Array[1,2]@0/2 false",
+                            "given=0,TypeError,TypeError,-1",
+                            "tee=Uint8Array[1,2,3]@0/3 false,Uint8Array[1,2,3]@0/3 false",
+                            "teerest=Uint8Array[4]@0/2 false,Uint8Array[4]@0/1 false",
+                            "within=TypeError",
+                            "odd!TypeError",
+                            "throws=TypeError,TypeError,TypeError,RangeError,TypeError,TypeError,RangeError,SyntaxError",
+                            "names=true,true,ReadableByteStreamController,[object ReadableByteStreamController]",
+                            "pulls=3",
+                            "cancel=true,enough",
+                            "locked!TypeError",
+                            "pipe=aa,!",
+                            "body=Uint8Array[104,101,108]@0/3 false",
+                            "body2=Uint8Array[108,111]@0/3 false",
+                            "body3=Uint8Array[]@0/3 true",
+                            "blob=Uint8Array[97,98]@0/3 true",
+                            "blob2=Uint8Array[]@0/3 true",
+                            "used=true,true",
+                            "finished",
+    };
+    int at = 0;
+    for (const char* line : want) CHECK(p.expect(("out[" + std::to_string(at++) + "]").c_str(), line));
+}
+
 // Libraries look for CSS properties with `name in element.style`
 void test_style_names() {
     Page p("<html><body><div id='d' style='color: red; --x: 1'></div></body></html>");
@@ -1585,6 +1669,7 @@ void run_web_api_tests() {
     test_immediate_scripts();
     test_element_interfaces();
     test_fetch_body();
+    test_byte_streams();
     test_style_names();
     test_document_members();
     test_replaced_attribute_methods();
