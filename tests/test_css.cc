@@ -3164,6 +3164,145 @@ void test_picture_boxes() {
 67 IMG  0 685 20 11.4)_");
 }
 
+void test_least_widths_in_grids() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}div.w{width:0;margin-bottom:5px}.g{display:grid;width:min-content}.h{overflow:hidden}i{display:block;width:30px;height:10px}img{width:100px;height:10px;display:block}.f{display:flex}.m{width:max-content}</style>
+<div class=w><div class=g><div class=h><i></i></div></div></div><div class=w><div class=g><div><i></i></div></div></div><div class=w><div class=g><div class=h style="overflow:clip"><i></i></div></div></div><div class=w><div class=g style="grid-template-columns:auto auto"><div class=h><i></i></div><div><i></i></div></div></div>
+<div class=w><div class=g style="grid-template-columns:min-content auto"><div class=h><i></i></div><div class=h><i></i></div></div></div><div class=w><div class=g style="grid-template-columns:1fr 1fr"><div class=h><i></i></div><div><i></i></div></div></div><div class=w><div class=g style="grid-template-columns:1fr 1fr"><div class=h><i></i></div><div class=h><i></i></div></div></div><div class=w><div class=g style="grid-template-columns:minmax(0,1fr) 1fr"><div><i></i></div><div><i></i></div></div></div>
+<div class=w><div class=g><div class=h style="padding:3px;min-width:5px"><i></i></div></div></div><div class=w><div class=g><div style="min-width:0"><i></i></div></div></div><div class=w><div class=g><div style="min-width:10px"><i></i></div></div></div><div class=w><div class=g><div style="width:10px"><i></i></div></div></div><div class=w><div class=g><div style="width:10px" class=h><i></i></div></div></div><div class=w><div class=g><div style="width:50%"><i></i></div></div></div>
+<div class=w><div class=g style="grid-template-columns:auto auto"><div class=h style="grid-column:span 2"><i></i></div></div></div><div class=w><div class=g style="grid-template-columns:auto 20px"><div style="grid-column:span 2"><i></i></div></div></div>
+<div class=w><div class="g m"><div class=h><i></i></div></div></div><div class=w><div class="g m" style="grid-template-columns:1fr 1fr"><div class=h><i></i></div><div style="min-width:0"><i style="width:20px"></i></div></div></div>
+<div class=f style="width:20px"><div style="display:grid"><div class=h><i></i></div></div></div><div class=f style="width:20px"><div style="display:grid;grid-template-columns:repeat(2,auto)"><div class=h><i></i></div><div><i></i></div></div></div>
+<div style="display:grid;width:20px"><div style="display:grid"><div class=h><i></i></div></div></div><div style="display:grid;width:20px"><div style="display:grid"><div><i></i></div></div></div>
+<div class=w><div style="float:left;display:grid"><div class=h><i></i></div></div></div>
+<div class=w><div class=g style="grid-template-columns:minmax(min-content,auto)"><div class=h><i></i></div></div></div><div class=w><div class=g style="grid-template-columns:fit-content(20px)"><div><i></i></div></div></div><div class=w><div class=g style="grid-template-columns:fit-content(20px)"><div class=h><i></i></div></div></div><div class=w><div class=g style="grid-template-columns:minmax(auto,20px)"><div><i></i></div></div></div><div class=w><div class=g style="grid-template-columns:minmax(auto,20px)"><div class=h><i></i></div></div></div>)_",
+        R"_([...document.querySelectorAll('div,i')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 DIV w 0 0 0 10
+1 DIV g 0 0 0 10
+2 DIV h 0 0 0 10
+3 I  0 0 30 10
+4 DIV w 0 15 0 10
+5 DIV g 0 15 30 10
+6 DIV  0 15 30 10
+7 I  0 15 30 10
+8 DIV w 0 30 0 10
+9 DIV g 0 30 30 10
+10 DIV h 0 30 30 10
+11 I  0 30 30 10
+12 DIV w 0 45 0 10
+13 DIV g 0 45 30 10
+14 DIV h 0 45 0 10
+15 I  0 45 30 10
+16 DIV  0 45 30 10
+17 I  0 45 30 10
+18 DIV w 0 60 0 10
+19 DIV g 0 60 30 10
+20 DIV h 0 60 30 10
+21 I  0 60 30 10
+22 DIV h 30 60 0 10
+23 I  30 60 30 10
+24 DIV w 0 75 0 10
+25 DIV g 0 75 30 10
+26 DIV h 0 75 0 10
+27 I  0 75 30 10
+28 DIV  0 75 30 10
+29 I  0 75 30 10
+30 DIV w 0 90 0 10
+31 DIV g 0 90 0 10
+32 DIV h 0 90 0 10
+33 I  0 90 30 10
+34 DIV h 0 90 0 10
+35 I  0 90 30 10
+36 DIV w 0 105 0 10
+37 DIV g 0 105 30 10
+38 DIV  0 105 0 10
+39 I  0 105 30 10
+40 DIV  0 105 30 10
+41 I  0 105 30 10
+42 DIV w 0 120 0 16
+43 DIV g 0 120 11 16
+44 DIV h 0 120 11 16
+45 I  3 123 30 10
+46 DIV w 0 141 0 10
+47 DIV g 0 141 0 10
+48 DIV  0 141 0 10
+49 I  0 141 30 10
+50 DIV w 0 156 0 10
+51 DIV g 0 156 10 10
+52 DIV  0 156 10 10
+53 I  0 156 30 10
+54 DIV w 0 171 0 10
+55 DIV g 0 171 10 10
+56 DIV  0 171 10 10
+57 I  0 171 30 10
+58 DIV w 0 186 0 10
+59 DIV g 0 186 10 10
+60 DIV h 0 186 10 10
+61 I  0 186 30 10
+62 DIV w 0 201 0 10
+63 DIV g 0 201 30 10
+64 DIV  0 201 15 10
+65 I  0 201 30 10
+66 DIV w 0 216 0 10
+67 DIV g 0 216 0 10
+68 DIV h 0 216 0 10
+69 I  0 216 30 10
+70 DIV w 0 231 0 10
+71 DIV g 0 231 30 10
+72 DIV  0 231 30 10
+73 I  0 231 30 10
+74 DIV w 0 246 0 10
+75 DIV g m 0 246 30 10
+76 DIV h 0 246 30 10
+77 I  0 246 30 10
+78 DIV w 0 261 0 10
+79 DIV g m 0 261 60 10
+80 DIV h 0 261 30 10
+81 I  0 261 30 10
+82 DIV  30 261 30 10
+83 I  30 261 20 10
+84 DIV f 0 276 20 10
+85 DIV  0 276 20 10
+86 DIV h 0 276 20 10
+87 I  0 276 30 10
+88 DIV f 0 286 20 10
+89 DIV  0 286 30 10
+90 DIV h 0 286 0 10
+91 I  0 286 30 10
+92 DIV  0 286 30 10
+93 I  0 286 30 10
+94 DIV  0 296 20 10
+95 DIV  0 296 20 10
+96 DIV h 0 296 20 10
+97 I  0 296 30 10
+98 DIV  0 306 20 10
+99 DIV  0 306 30 10
+100 DIV  0 306 30 10
+101 I  0 306 30 10
+102 DIV w 0 316 0 0
+103 DIV  0 316 0 10
+104 DIV h 0 316 0 10
+105 I  0 316 30 10
+106 DIV w 0 321 0 10
+107 DIV g 0 321 30 10
+108 DIV h 0 321 30 10
+109 I  0 321 30 10
+110 DIV w 0 336 0 10
+111 DIV g 0 336 30 10
+112 DIV  0 336 30 10
+113 I  0 336 30 10
+114 DIV w 0 351 0 10
+115 DIV g 0 351 0 10
+116 DIV h 0 351 0 10
+117 I  0 351 30 10
+118 DIV w 0 366 0 10
+119 DIV g 0 366 20 10
+120 DIV  0 366 20 10
+121 I  0 366 30 10
+122 DIV w 0 381 0 10
+123 DIV g 0 381 0 10
+124 DIV h 0 381 0 10
+125 I  0 381 30 10)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11186,6 +11325,7 @@ void run_css_tests() {
     test_widths_of_columns();
     test_baselines_of_boxes();
     test_picture_boxes();
+    test_least_widths_in_grids();
     test_used_sizes();
     test_offsets_in_scrollers();
     test_zoom();
