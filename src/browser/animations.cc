@@ -117,6 +117,31 @@ Browser::StyleScope Browser::style_scope(const Document* doc) {
     return {};
 }
 
+// Hands the current values of custom properties to the next restyle; true if there are others now
+bool Browser::note_custom_values(const Node* n, size_t part_index, AnimatedPart& part, const StyleScope& at, float root_font) {
+    Document::CustomValues now;
+    auto& all = at.doc->animated_custom;
+    const auto known = all.find(n);
+    for (const RunningAnimation& r : part.running) {
+        if (!r.shown.in_effect) continue;
+        for (const KeyframeEffect::Custom& c : r.effect.customs) {
+            const auto named = [&](const auto& v) { return v.first == c.name; };
+            auto own = std::find_if(part.own.begin(), part.own.end(), named);
+            if (own == part.own.end()) {
+                const std::string* v = part.base.custom_props ? part.base.custom_props->lookup(c.name) : nullptr;
+                own = part.own.insert(own, {c.name, v ? *v : std::string()});
+            }
+            const auto before = std::find_if(now.begin(), now.end(), named); // of the animation below
+            std::string value = custom_value(r.effect, c, before != now.end() ? before->second : own->second, r.shown.progress, part.base, root_font, at.env);
+            if (before != now.end()) before->second = std::move(value);
+            else now.emplace_back(c.name, std::move(value));
+        }
+    }
+    if (now == (known != all.end() ? known->second[part_index] : Document::CustomValues{})) return false;
+    all[n][part_index] = std::move(now);
+    return true;
+}
+
 float Browser::root_font_size(const StyleScope& at) {
     const Node* html = at.doc ? at.doc->document_element() : nullptr;
     const auto it = html ? at.styles->find(html) : at.styles->end();
@@ -126,6 +151,7 @@ float Browser::root_font_size(const StyleScope& at) {
 void Browser::stop_animations(const Node* n) {
     const auto it = _animations.find(n);
     if (it == _animations.end()) return;
+    if (n->owner_doc) n->owner_doc->animated_custom.erase(n);
     for (size_t part = 0; part < std::size(it->second.parts); ++part)
         if (it->second.parts[part])
             for (const RunningAnimation& r : it->second.parts[part]->running) note_animation_event(n, part, r, "animationcancel", r.shown.elapsed, _anim_time_sec);
@@ -292,6 +318,13 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOf
         }
         for (const RunningAnimation& r : old) note_animation_event(n, i, r, "animationcancel", r.shown.elapsed, _anim_time_sec);
         if (!part) continue;
+        for (RunningAnimation& r : part->running) {
+            for (KeyframeEffect::Custom& c : r.effect.customs) {
+                for (const Stylesheet& sheet : *at.sheets)
+                    for (const PropertyRule& p : sheet.properties)
+                        if (p.name == c.name) { c.typed = trim_view(p.syntax) != "*"; c.whole = trim_view(p.syntax) == "<integer>"; }
+            }
+        }
         if (i == kElement) {
             sample_animations(*part, st, root_font, at.env);
         } else {
@@ -307,7 +340,7 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOf
 }
 
 // Brings the animations in line with the new styles of the given subtrees. Lists the elements whose children have to be styled again.
-std::vector<Node*> Browser::update_animations(const std::vector<Node*>& roots, Recolored& recolored, const StyleScope& at) {
+std::vector<Node*> Browser::update_animations(const std::vector<Node*>& roots, Recolored& recolored, const StyleScope& at, std::vector<Node*>& own) {
     KeyframesOfTrees keyframes;
     std::vector<Node*> again;
     for (Node* root : roots) {
@@ -315,7 +348,14 @@ std::vector<Node*> Browser::update_animations(const std::vector<Node*>& roots, R
             if (!n->is_element()) return;
             const auto it = at.styles->find(n);
             if (it == at.styles->end() || it->second.display == Display::None) stop_animations(n);
-            else if (is_animated(n, &it->second) && update_animations_of(n, it->second, keyframes, recolored, at)) again.push_back(n);
+            else if (is_animated(n, &it->second)) {
+                if (update_animations_of(n, it->second, keyframes, recolored, at)) again.push_back(n);
+                const auto e = _animations.find(n);
+                bool other = false;
+                for (size_t i = 0; e != _animations.end() && i < std::size(e->second.parts); ++i)
+                    if (AnimatedPart* part = e->second.parts[i].get()) other |= note_custom_values(n, i, *part, at, root_font_size(at));
+                if (other) own.push_back(n);
+            }
         });
     }
     _animated_nodes.clear();
@@ -423,6 +463,7 @@ void Browser::show_animated(AnimationTick& t, const Node* n, const ComputedStyle
 bool Browser::finish_ticks(std::vector<AnimationTick>& ticks) {
     bool any = false;
     for (AnimationTick& t : ticks) {
+        any |= t.restyled;
         if (t.at.frame) {
             if (!t.changed && !t.svg_changed) continue;
             const auto it = _iframes.find(t.at.frame);
@@ -447,6 +488,7 @@ bool Browser::tick_css_animations(float dt_sec) {
     if (!_doc || !_has_active_animations) return false;
     bool running = false;
     std::vector<AnimationTick> ticks;
+    std::vector<std::pair<const Node*, size_t>> custom; // parts where a custom property may have another value
     for (const Node* n : _animated_nodes) {
         const auto it = _animations.find(n);
         if (it == _animations.end()) continue;
@@ -471,6 +513,7 @@ bool Browser::tick_css_animations(float dt_sec) {
             }
             FieldSet fields = part->fields;
             for (const RunningAnimation& r : part->running) fields |= r.effect.fields;
+            if (moved && std::any_of(part->running.begin(), part->running.end(), [](const RunningAnimation& r) { return !r.effect.customs.empty(); })) custom.emplace_back(n, i);
             const auto sample = [&](ComputedStyle& to) { sample_animations(*part, to, tick.root_font, tick.at.env); };
             if (moved && i == kElement && is_svg_part(n, *tick.at.styles)) {
                 const ComputedStyle old = st;
@@ -503,6 +546,12 @@ bool Browser::tick_css_animations(float dt_sec) {
         running = true;
     }
     _has_active_animations = running;
+    for (const auto& [n, i] : custom) {
+        AnimationTick& tick = tick_of(ticks, n->owner_doc);
+        if (!note_custom_values(n, i, *_animations.find(n)->second.parts[i], tick.at, tick.root_font)) continue;
+        n->owner_doc->mark_style_dirty(const_cast<Node*>(n), false);
+        tick.restyled = true;
+    }
     return finish_ticks(ticks);
 }
 
@@ -700,8 +749,10 @@ bool Browser::settle_animations(const StyleScope& at, const OldStyles& before, O
     // Animations; what children inherit from them takes another pass over the children
     std::vector<Node*> restyled = roots;
     while (!restyled.empty()) {
-        const std::vector<Node*> parents = update_animations(restyled, recolored, at);
-        if (parents.empty() || (all && restyled != roots)) break;
+        std::vector<Node*> own;
+        const std::vector<Node*> parents = update_animations(restyled, recolored, at, own);
+        if ((parents.empty() && own.empty()) || (all && restyled != roots)) break;
+        for (Node* n : own) at.doc->note_dirty_subtree(n);
         restyle(parents, restyled);
         all = !restyled.empty() && restyled.front() == at.doc->root.get();
     }

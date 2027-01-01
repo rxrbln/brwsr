@@ -4601,7 +4601,7 @@ void compute_registered(ComputedStyle& st, const std::vector<MatchedDecl>& decls
 // Properties in a dependency cycle and failed substitutions are invalid at computed-value time.
 void resolve_custom_props(ComputedStyle& st, const ComputedStyle* parent, const std::vector<MatchedDecl>& decls,
                           const RegisteredPropMap& reg_props, float root_font, float vw, float vh,
-                          ExpansionBudget& budget) {
+                          ExpansionBudget& budget, const Document::CustomValues* animated = nullptr) {
     struct Winner {
         std::string_view name, value;
         uint32_t index = 0, low = 0; // Tarjan visit order; index 0 = not visited
@@ -4610,15 +4610,16 @@ void resolve_custom_props(ComputedStyle& st, const ComputedStyle* parent, const 
     std::vector<Winner> props;
     std::unordered_map<std::string_view, uint32_t> by_name;
     bool any_var = false;
-    for (const bool ua_pass : {true, false}) {
-        for (const auto& m : decls) {
-            if (m.decl->prop_id != PropId::Custom || (!m.decl->important && m.origin == 0) != ua_pass) continue;
-            auto [it, fresh] = by_name.emplace(m.decl->property, static_cast<uint32_t>(props.size()));
-            if (fresh) props.emplace_back();
-            props[it->second].name = m.decl->property;
-            props[it->second].value = trim_view(m.decl->value);
-        }
-    }
+    const auto declare = [&](std::string_view name, std::string_view value) {
+        auto [it, fresh] = by_name.emplace(name, static_cast<uint32_t>(props.size()));
+        if (fresh) props.emplace_back();
+        props[it->second].name = name;
+        props[it->second].value = trim_view(value);
+    };
+    for (const bool ua_pass : {true, false})
+        for (const auto& m : decls)
+            if (m.decl->prop_id == PropId::Custom && (!m.decl->important && m.origin == 0) == ua_pass) declare(m.decl->property, m.decl->value);
+    if (animated) for (const auto& [name, value] : *animated) declare(name, value);
     if (props.empty()) return;
     for (auto& w : props) any_var |= (w.has_var = contains_var(w.value));
 
@@ -5462,7 +5463,12 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         const bool hints = all_reset.empty();
 
         float pfont = parent ? parent->font_size : 16.0f;
-        resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget);
+        const auto animated_of = [&](size_t part) -> const Document::CustomValues* {
+            if (!node->owner_doc || node->owner_doc->animated_custom.empty()) return nullptr;
+            const auto it = node->owner_doc->animated_custom.find(node);
+            return it != node->owner_doc->animated_custom.end() ? &it->second[part] : nullptr;
+        };
+        resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget, animated_of(0));
         if (st.in_svg) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get(), parent && parent->in_svg);
         else if (node->svg_css) {
             node->svg_css.reset();
@@ -5855,7 +5861,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
                 begin_borders(*ps);
                 start_over(*ps, &st, pseudo_reset);
-                resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget);
+                resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget,
+                                     pe == PseudoElement::Before ? animated_of(1) : pe == PseudoElement::After ? animated_of(2) : nullptr);
                 ContainerUnits units = unit_scope;
                 units.style = ps.get();
                 units.parent = &st;

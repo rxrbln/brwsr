@@ -387,6 +387,27 @@ void test_animation_composition() {
                    "TypeError,TypeError,accumulate accumulate"));
 }
 
+// Custom properties: with values in between if they are declared with a syntax (CSS Properties and Values 1, 2.4)
+void test_custom_property_animations() {
+    Animated p("<style>@property --a { syntax: '<angle>'; inherits: false; initial-value: 0deg } @property --c { syntax: '<color>'; inherits: true; initial-value: red } @property --n { syntax: '<integer>'; inherits: true; initial-value: 0 }"
+               "@property --l { syntax: '<length>'; inherits: true; initial-value: 0px } @keyframes a { to { --a: 180deg } } @keyframes c { from { --c: #000 } to { --c: #fff } } @keyframes n { from { --n: 1 } to { --n: 4 } }"
+               "@keyframes u { from { --u: 10px } to { --u: 30px } } @keyframes l { from { --l: 10px } to { --l: 30px } } @keyframes v { from { --l: var(--w) } to { --l: 50px } }"
+               "body { margin: 0 } div { width: 100px; height: 20px; animation: 1s linear -.4s both paused } #p1 { animation-name: a; rotate: var(--a) } #p2 { animation-name: c; background: var(--c) } #p3 { animation-name: n; width: calc(var(--n) * 10px) }"
+               "#p4 { animation-name: u; width: var(--u) } #p5 { animation-name: l } #p5 i { display: block; width: var(--l) } #p6 { --w: 20px; animation-name: v; width: var(--l) } #p7 { animation: none }"
+               "#p7::before { content: ''; display: block; height: 5px; animation: l 1s linear -.5s both paused; width: var(--l) } #p8 { width: var(--l) }</style>"
+               "<div id=p1></div><div id=p2></div><div id=p3></div><div id=p4></div><div id=p5><i id=i></i></div><div id=p6></div><div id=p7></div><div id=p8></div>");
+    CHECK(p.expect(p.css("p1", "rotate") + " " + p.css("p2", "background-color") + " " + p.css("p3", "width"), "72deg rgb(102, 102, 102) 20px"));
+    CHECK(p.expect(p.css("p4", "width") + " " + p.css("i", "width") + " " + p.css("p6", "width") + " " + p.eval("getComputedStyle(p7, '::before').width"), "10px 18px 32px 20px"));
+    CHECK(p.expect(p.eval("getComputedStyle(p1).getPropertyValue('--a') + getComputedStyle(p2).getPropertyValue('--c') + getComputedStyle(i).getPropertyValue('--l')"), "72degrgb(102, 102, 102)18px"));
+    // It goes on by itself and leaves nothing behind
+    p.eval("var a = p8.animate({ '--l': ['10px', '20px'] }, { duration: 200 })");
+    p.run(0.1);
+    const float w = p.number("p8", "width");
+    CHECK(w > 11.0f && w < 19.0f);
+    p.run(0.2);
+    CHECK(p.expect(p.css("p8", "width"), "0px"));
+}
+
 // The documents of frames have animations, too
 void test_animations_in_frames() {
     Animated p("<body style='margin:0'><iframe id=f style='display:block;border:0;width:300px;height:200px' srcdoc=\"<style>body { margin: 0 } div { width: 100px; height: 40px; background: #f00 } @keyframes in { from { opacity: 0 } to { opacity: 1 } }"
@@ -463,6 +484,7 @@ void run_animation_tests() {
     test_svg_animations();
     test_svg_animation_out_of_view();
     test_animation_composition();
+    test_custom_property_animations();
     test_animations_in_frames();
     test_animations_in_nested_frames();
 }

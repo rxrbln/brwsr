@@ -8,6 +8,7 @@
 #include "core/id_map.h"
 #include "html/live_point.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <iterator>
@@ -397,6 +398,9 @@ struct Document {
     struct ContainerSize { float w = 0.0f, h = 0.0f; };
     std::unordered_map<const Node*, ContainerSize> containers;
     bool has_containers = false; // some element was one
+    // What animations make of custom properties: of an element, its ::before and its ::after
+    using CustomValues = std::vector<std::pair<std::string, std::string>>;
+    std::unordered_map<const Node*, std::array<CustomValues, 3>> animated_custom;
 
     std::unordered_map<const Node*, LivePoint*> _live_points; // the first one at each node
     std::unique_ptr<Node> root;

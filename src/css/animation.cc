@@ -1221,6 +1221,13 @@ KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunct
                 parse_timing_function(trim_view(d.value), stop.timing);
             } else if (d.prop_id == PropId::AnimationComposition) {
                 parse_composition(trim_view(d.value), stop.composition);
+            } else if (d.prop_id == PropId::Custom) {
+                std::string value;
+                if (!contains_var(d.value)) value = trim_view(d.value);
+                else if (!replace_vars(trim_view(d.value), base.custom_props.get(), value)) continue;
+                auto it = std::find_if(out.customs.begin(), out.customs.end(), [&](const KeyframeEffect::Custom& c) { return c.name == d.property; });
+                if (it == out.customs.end()) it = out.customs.insert(it, {d.property, false, false, {}});
+                it->stops.push_back({s.offset, stop.timing, std::move(value)});
             } else if (const FieldSet f = fields_of(d.prop_id, d.property)) {
                 stop.fields |= f;
                 decls.push_back(&d);
@@ -1235,6 +1242,32 @@ KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunct
     return out;
 }
 
+// The eased way from one stop to the next. The easing of a whole animation may leave its range.
+static float way_between(float x0, float x1, const TimingFunction& timing, float progress) {
+    const float way = (progress - x0) / (x1 - x0);
+    return progress < 0.0f || progress > 1.0f ? way : timing.at(std::clamp(way, 0.0f, 1.0f));
+}
+
+std::string custom_value(const KeyframeEffect& effect, const KeyframeEffect::Custom& custom, const std::string& base, float progress, const ComputedStyle& st,
+                         float root_font, const MediaEnv& env) {
+    const KeyframeEffect::Custom::Stop *from = nullptr, *to = nullptr;
+    for (const auto& s : custom.stops) {
+        if (s.offset <= std::max(progress, 0.0f) && s.offset < 1.0f) from = &s;
+        else if (!to || to->offset == s.offset) to = &s;
+    }
+    const float t = way_between(from ? from->offset : 0.0f, to ? to->offset : 1.0f, from ? from->timing : effect.timing, progress);
+    const std::string &a = from ? from->value : base, &b = to ? to->value : base;
+    std::string out;
+    if (custom.typed && a != b) {
+        const MixContext c{st.font_size, root_font, env.vw, env.vh};
+        float x = 0.0f, y = 0.0f;
+        if (parse_number(a, x) && parse_number(b, y)) return number_text(custom.whole ? std::round(mix(x, y, t, c)) : mix(x, y, t, c));
+        if (parse_degrees(a, x) && parse_degrees(b, y)) return number_text(mix(x, y, t, c)) + "deg";
+        if (mix_item(a, b, t, c, out)) return out;
+    }
+    return t < 0.5f ? a : b;
+}
+
 void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const ComputedStyle& base, float progress, float root_font, const MediaEnv& env) {
     const MixContext c{base.font_size, root_font, env.vw, env.vh};
     for_each_field(effect.fields, [&](size_t f) {
@@ -1247,9 +1280,7 @@ void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const Comp
         }
         const float x0 = from ? from->offset : 0.0f, x1 = to ? to->offset : 1.0f;
         const TimingFunction& timing = from ? from->timing : effect.timing;
-        // The easing of a whole animation may leave its range
-        const float way = (progress - x0) / (x1 - x0);
-        const float t = progress < 0.0f || progress > 1.0f ? way : timing.at(std::clamp(way, 0.0f, 1.0f));
+        const float t = way_between(x0, x1, timing, progress);
         if (from && to && from->composition != AnimationComposition::Replace && from->composition == to->composition) { // in one, so that nothing in between is cut off
             ComputedStyle between = base;
             mix_field(f, between, *from->style, *to->style, t, c);

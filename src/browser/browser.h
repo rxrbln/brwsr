@@ -596,6 +596,7 @@ private:
         ComputedStyle base; // without animations
         FieldSet fields; // that differ from it
         std::vector<RunningAnimation> running;
+        Document::CustomValues own; // custom properties before an animation gave them another value
     };
     struct AnimatedElement {
         int depth = 0;
@@ -630,12 +631,14 @@ private:
     void note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due);
     void note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r);
     bool update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored, const StyleScope& at);
-    std::vector<Node*> update_animations(const std::vector<Node*>& roots, Recolored& recolored, const StyleScope& at);
+    // `again`: elements that need another style themselves, since a custom property has another value
+    std::vector<Node*> update_animations(const std::vector<Node*>& roots, Recolored& recolored, const StyleScope& at, std::vector<Node*>& again);
+    bool note_custom_values(const Node* n, size_t part_index, AnimatedPart& part, const StyleScope& at, float root_font);
     // What a step of the time changes in one document
     struct AnimationTick {
         StyleScope at;
         float root_font = 16.0f;
-        bool  changed = false, svg_changed = false, keep_layout = false;
+        bool  changed = false, svg_changed = false, restyled = false, keep_layout = false;
         std::vector<const Node*> repaint;
         std::vector<BoxMove> moves;
         Recolored recolored;

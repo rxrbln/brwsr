@@ -118,10 +118,20 @@ struct KeyframeEffect {
         AnimationComposition composition = AnimationComposition::Replace;
         std::shared_ptr<const ComputedStyle> style;
     };
+    // A custom property; what is declared with a syntax may have values in between
+    struct Custom {
+        struct Stop { float offset = 0.0f; TimingFunction timing; std::string value; };
+        std::string name;
+        bool typed = false, whole = false; // whole numbers
+        std::vector<Stop> stops;
+    };
     TimingFunction timing; // up to the first stop
     std::vector<Stop> stops;
     FieldSet fields;
+    std::vector<Custom> customs;
 };
+std::string custom_value(const KeyframeEffect& effect, const KeyframeEffect::Custom& custom, const std::string& base, float progress, const ComputedStyle& st,
+                         float root_font, const MediaEnv& env);
 KeyframeEffect make_keyframe_effect(const KeyframesRule& rule, const TimingFunction& timing, AnimationComposition composition, const ComputedStyle& base, const ComputedStyle* parent,
                                     float root_font, const MediaEnv& env);
 void apply_keyframes(ComputedStyle& st, const KeyframeEffect& effect, const ComputedStyle& base, float progress, float root_font, const MediaEnv& env);

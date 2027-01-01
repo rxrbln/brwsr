@@ -4995,6 +4995,7 @@ void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
         _marked_svgs.erase(n);
         _svg_users = nullptr;
         forget_script_animations(n);
+        if (n->owner_doc) n->owner_doc->animated_custom.erase(n);
         if (_animations.erase(n) > 0) _animated_nodes.erase(std::remove(_animated_nodes.begin(), _animated_nodes.end(), n), _animated_nodes.end());
         if (n->owner_doc && n->owner_doc != _doc.get()) {
             for (auto& kv : _iframes) {
