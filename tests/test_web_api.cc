@@ -376,6 +376,7 @@ void test_attribute_and_text_nodes() {
     CHECK(p.expect("['', 'a b', 'a=', 'a>'].map(n => { try { document.createAttribute(n); return 'none' } catch (e) { return e.name } }).filter(n => n !== 'InvalidCharacterError').length", "0"));
     CHECK(p.expect("var x = document.createAttributeNS('http://www.w3.org/1999/xlink', 'xlink:Href'); [x.name, x.localName, x.prefix, x.namespaceURI].join()", "xlink:Href,Href,xlink,http://www.w3.org/1999/xlink"));
     CHECK(p.expect("var t = p.firstChild; p.append('b', document.createComment('c'), 'd'); [t.wholeText, p.lastChild.wholeText, 'wholeText' in document.createComment('')].join()", "ab,d,false"));
+    CHECK(p.expect("[document.createTextNode('a\\u{1F600}').length, document.createComment('').length, 'length' in CharacterData.prototype].join()", "3,0,true"));
     CHECK(p.expect("t.data = 'hello'; var r = t.splitText(2); [t.data, r.data, t.nextSibling === r].join()", "he,llo,true"));
     CHECK(p.expect("try { t.splitText(9) } catch (e) { e.name }", "IndexSizeError"));
     // DOM 4.2.7, Lit finds the elements of a page rendered by the server this way

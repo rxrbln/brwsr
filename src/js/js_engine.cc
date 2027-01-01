@@ -5832,6 +5832,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   };
   class CharacterData extends Node {
     get data() { return this.nodeValue; }
+    get length() { return this.data.length; }
     set data(value) { this.nodeValue = value === null ? '' : value; }
     substringData(from, n) { const d = this.data; return d.slice(_dataOffset(d, from), (from >>> 0) + (n >>> 0)); }
     appendData(v) { this.data += v; }
