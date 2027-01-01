@@ -3734,7 +3734,7 @@ struct LayoutCtx {
             }
             return clamp_intrinsic_w(node, st, std::max(0.0f, res) + pad, pad, max_w, true, depth > 0);
         }
-        float best = 0.0f;
+        float best = 0.0f, best_across = 0.0f; // the other one of elements across all columns
         float cur_word_w = 0.0f;
         float indent = content_indent(node); // of the first line, until something is in it
         auto flush_word = [&]() {
@@ -3777,7 +3777,8 @@ struct LayoutCtx {
                 const float in = std::exchange(indent, 0.0f);
                 if (!is_block_level(nst.display)) w += in;
             }
-            best = std::max(best, w);
+            float& to = nst.column_span_all && n->parent == node && has_columns(st) ? best_across : best;
+            to = std::max(to, w);
         };
         auto add_generated = [&](const Node* owner, const std::shared_ptr<ComputedStyle>& pst, int d) {
             if (is_inline_content(pst) && pst->display == Display::Inline && !pst->content_parts) {
@@ -3819,7 +3820,7 @@ struct LayoutCtx {
         for (const Node* ch : root_chs) walk(ch, depth + 1);
         add_generated(node, st.after_style, depth);
         flush_word();
-        return clamp_intrinsic_w(node, st, best + pad, pad, max_w, true, depth > 0);
+        return clamp_intrinsic_w(node, st, std::max(columns_width(st, best, true), best_across) + pad, pad, max_w, true, depth > 0);
     }
 
     float compute_intrinsic_width(const Node* node, float max_w, int depth = 0, bool unconstrained = false,
@@ -3985,7 +3986,7 @@ struct LayoutCtx {
 
         // General block / inline-block / table-cell / inline intrinsic max-content width:
         // stack block children vertically (max) and accumulate inline siblings horizontally (sum), breaking on <br> / '\n'.
-        float max_line_w = 0.0f;
+        float max_line_w = 0.0f, across_w = 0.0f; // the other one of elements across all columns
         float cur_line_w = 0.0f;
         float end_space_w = -1.0f; // of a collapsible space at the end of the line so far
         bool line_begins = true;    // nothing is in the line that keeps a space, not even without a width
@@ -4108,7 +4109,8 @@ struct LayoutCtx {
                     cw = compute_intrinsic_width(n, avail_c, d + 1, unconstrained, &c_indep);
                     if (!c_indep) indep = false;
                 }
-                max_line_w = std::max(max_line_w, cw + nmar);
+                float& to = nst.column_span_all && n->parent == node && has_columns(st) ? across_w : max_line_w;
+                to = std::max(to, cw + nmar);
                 return;
             }
 
@@ -4140,7 +4142,7 @@ struct LayoutCtx {
         for (const Node* ch : root_chs) measure_rec(ch, depth + 1);
         measure_generated(node, st.after_style);
         flush_line();
-        float total = max_line_w + pad;
+        float total = std::max(columns_width(st, max_line_w, false), across_w) + pad;
         return clamp_intrinsic_w(node, st, total, pad, max_w, unconstrained, depth > 0);
     }
 
@@ -7128,6 +7130,19 @@ struct LayoutCtx {
         const float gap = column_gap_of(st, content_w), w = std::max(1.0f, len(st.column_width, content_w, st.font_size));
         const int fit = static_cast<int>(std::max(1.0f, std::floor((content_w + gap + 0.01f) / (w + gap))));
         return st.column_count > 0 ? std::min(st.column_count, fit) : fit;
+    }
+    static bool has_columns(const ComputedStyle& st) {
+        return (st.column_count > 0 || !st.column_width.is_auto()) && st.writing_mode == WritingMode::HorizontalTb &&
+               (st.display == Display::Block || st.display == Display::InlineBlock || st.display == Display::ListItem || st.display == Display::TableCell);
+    }
+    // Width of all columns when one is as wide as its content, w; a column-width is taken as far as it helps
+    float columns_width(const ComputedStyle& st, float w, bool min) const {
+        if (!has_columns(st)) return w;
+        const int count = std::max(1, st.column_count);
+        const float all = static_cast<float>(count) * w + static_cast<float>(count - 1) * column_gap_of(st, 0.0f);
+        if (st.column_width.is_auto()) return all;
+        const float own = len(st.column_width, 0.0f, st.font_size);
+        return min ? std::min(w, own) : all + static_cast<float>(count) * std::max(0.0f, own - w);
     }
     float column_gap_of(const ComputedStyle& st, float content_w) const { return st.col_gap_explicit ? gap_of(st.col_gap, content_w, st) : st.font_size; }
 

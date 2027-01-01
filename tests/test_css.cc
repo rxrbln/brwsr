@@ -2897,6 +2897,60 @@ void test_row_heights() {
 179 I  0 4315 128 90)_");
 }
 
+// The width of a multi-column box by its content
+void test_widths_of_columns() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;margin-bottom:5px}.w{width:0;margin-bottom:5px}.i{width:min-content}.a{width:max-content}i{display:block;width:30px;height:10px}b{display:inline-block;width:20px;height:10px}</style>
+<div class=f><div style="column-count:4;column-gap:0"><i></i><i></i></div></div><div class=f><div style="column-count:3;column-gap:10px"><b></b><b></b></div></div><div class=f><div style="columns:50px;column-gap:10px"><i></i></div></div><div class=f><div style="columns:3 50px;column-gap:10px"><i></i></div></div><div class=f><div style="columns:3 20px;column-gap:10px;padding:3px"><i></i></div></div>
+<div class=w><div class=i style="column-count:4;column-gap:0"><b></b> <b></b></div></div><div class=w><div class=i style="column-count:3;column-gap:10px"><b></b> <b></b></div></div><div class=w><div class=i style="columns:50px;column-gap:10px"><i></i></div></div><div class=w><div class=i style="columns:3 50px;column-gap:10px"><i></i></div></div><div class=w><div class=i style="columns:3 20px;column-gap:10px"><i></i></div></div>
+<div class=w><div class=a style="column-count:3"><i style="column-span:all;width:70px"></i><i></i></div></div><div class=w><div class=a style="column-count:3;column-gap:10%"><i></i></div></div><div class=f style="width:60px"><div style="column-count:3;column-gap:10px"><b></b> <b></b></div></div><table cellspacing=0 cellpadding=0><tr><td style="column-count:2;column-gap:5px"><i></i><td>x</table>
+<span style="display:inline-block;column-count:2;column-gap:5px"><i></i></span><p style="float:left;column-count:2;column-gap:5px"><i></i></p>)_",
+        R"_([...document.querySelectorAll('table,td,div,span,i,p')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 DIV f 0 0 1280 5
+1 DIV  0 0 120 5
+2 I  0 0 60 5
+3 I  60 0 60 5
+4 DIV f 0 10 1280 20
+5 DIV  0 10 140 20
+6 DIV f 0 35 1280 10
+7 DIV  0 35 50 10
+8 I  0 35 30 10
+9 DIV f 0 50 1280 3.3
+10 DIV  0 50 170 3.3
+11 I  0 50 150 3.3
+12 DIV f 0 58.3 1280 9.3
+13 DIV  0 58.3 116 9.3
+14 I  3 61.3 110 3.3
+15 DIV w 0 72.7 0 40
+16 DIV i 0 72.7 80 40
+17 DIV w 0 117.7 0 40
+18 DIV i 0 117.7 80 40
+19 DIV w 0 162.7 0 10
+20 DIV i 0 162.7 30 10
+21 I  0 162.7 30 10
+22 DIV w 0 177.7 0 10
+23 DIV i 0 177.7 30 10
+24 I  0 177.7 30 10
+25 DIV w 0 192.7 0 10
+26 DIV i 0 192.7 20 10
+27 I  0 192.7 30 10
+28 DIV w 0 207.7 0 13.3
+29 DIV a 0 207.7 122 13.3
+30 I  0 207.7 70 10
+31 I  0 217.7 122 3.3
+32 DIV w 0 226 0 3.3
+33 DIV a 0 226 90 3.3
+34 I  0 226 96 3.3
+35 DIV f 0 234.4 60 40
+36 DIV  0 234.4 80 40
+37 TABLE  0 279.4 73 20
+38 TD  0 279.4 65 20
+39 I  0 286.9 65 5
+40 TD  65 279.4 8 20
+41 SPAN  65 309.4 65 5
+42 I  65 309.4 65 5
+43 P  0 315.4 65 5
+44 I  0 315.4 65 5)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -10916,6 +10970,7 @@ void run_css_tests() {
     test_parts_of_tables();
     test_percent_height_in_items();
     test_row_heights();
+    test_widths_of_columns();
     test_used_sizes();
     test_offsets_in_scrollers();
     test_zoom();
