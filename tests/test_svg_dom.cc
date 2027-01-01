@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "file_server.h"
 
 #include <cmath>
 #include <cstdio>
@@ -154,6 +155,30 @@ bool alike(const std::string& a, const std::string& b) {
     return !(r >> v);
 }
 
+// <image> with a file of its own, and after a change; it also tells when the file is there
+void test_remote_images() {
+    const auto file = [](const char* color) { return File{"image/svg+xml", std::string("<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10'><rect width='10' height='10' fill='") + color + "'/></svg>"}; };
+    const FileServer server({{"/a.svg", file("#f00")}, {"/b.svg", file("#00f")},
+                             {"/p", {"text/html", "<!doctype html><body style='margin:0'><script>var told = []</script><svg width=60 height=20 style='display:block'><defs><image id=d href=b.svg width=20 height=20 /></defs>"
+                                                  "<image id=i href=a.svg width=20 height=20 onload='told.push(1)' /><image x=20 xlink:href=none.svg width=20 height=20 onerror='told.push(2)' /><use href='#d' x=40 /></svg>"}}});
+    Browser b(60, 20, true);
+    b.navigate(server.origin + "/p");
+    const auto colors = [&] {
+        for (int i = 0; i < 3; ++i) b.update();
+        b.render_software();
+        std::string out;
+        for (int x = 10; x < 60; x += 20) {
+            const uint8_t* c = b.software_renderer().pixels() + (10 * 60 + x) * 4;
+            out += c[0] && c[2] ? '-' : c[0] ? 'r' : 'b';
+        }
+        return out;
+    };
+    CHECK(colors() == "r-b");
+    std::string out, err;
+    CHECK(b.js_engine().eval("i.setAttribute('href', 'b.svg'); told.sort().join()", &out, &err) && out == "1,2");
+    CHECK(colors() == "b-b");
+}
+
 void test_geometry() {
     std::string page = kPage;
     page.replace(page.find("FONT"), 4, kFont);
@@ -181,4 +206,5 @@ void test_geometry() {
 
 void run_svg_dom_tests() {
     test_geometry();
+    test_remote_images();
 }

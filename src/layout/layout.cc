@@ -202,6 +202,10 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
                     hash_fnv1a_bytes(h, value);
                 }
             });
+            if (n->tag == "image" && !svg_href(n).empty() && !ascii_istarts_with(svg_href(n), "data:")) {
+                h = (h ^ reinterpret_cast<uintptr_t>(n->media_image.get())) * 1099511628211ull;
+                fixed = false;
+            }
             collect_svg_refs(n, file, refs);
             if (const SvgFont* f = n->svg_font.get()) {
                 for (const float v : {f->size, f->spacing.letter, f->spacing.word, static_cast<float>(f->weight), static_cast<float>(f->italic), static_cast<float>(f->family)})
@@ -485,6 +489,7 @@ private:
         if (src->is_element()) {
             collect_svg_refs(src, file, _refs);
             dst->svg_font = src->svg_font;
+            if (src->tag == "image") dst->media_image = src->media_image;
             if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
             if (src->svg_shown) dst->svg_shown = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_shown);
             if (in) {

@@ -2046,12 +2046,14 @@ void draw_markers(const Node* n, const Mat2D& m, const SvgStyle& st, SvgContext&
     }
 }
 
-// Draws an <image> with a data: URL; other files are not loaded for a part of an <svg>.
+// Draws an <image>: of a data: URL, or what the page has loaded for it
 void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, uint8_t* rgba, int w, int h) {
     const std::string_view href = trim_view(n->has_attr("href") ? n->attr("href") : n->attr("xlink:href"));
-    if (!ascii_istarts_with(href, "data:")) return;
     auto& cached = ctx.images[n];
-    if (!cached) {
+    if (!ascii_istarts_with(href, "data:")) {
+        if (!(cached = n->media_image)) return;
+        cached->stamp_paint();
+    } else if (!cached) {
         cached = std::make_shared<Image>();
         std::vector<uint8_t> file;
         std::string type;
@@ -2659,7 +2661,7 @@ bool svg_geometry(const Node* n, SvgAsk ask, float at, const SvgView& in, FontEn
             any = true;
         }
     } else if (shown && !text) {
-        box = object_bbox(n, all, p.ctx);
+        box = object_bbox(n, all, p.ctx, true);
     }
     if (ask == SvgAsk::Text) return true;
     if (ask == SvgAsk::ScreenBox) {

@@ -4244,7 +4244,15 @@ bool Browser::image_request(const ResourceScope& scope, std::string_view raw, co
 // Gives decoded images to the <img> nodes, for layout and drawImage()
 void Browser::attach_images(const ResourceScope& scope) {
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
-        if (!node->is_element() || node->tag != "img") return true;
+        if (!node->is_element()) return true;
+        if (node->tag == "image" && in_svg(node)) {
+            const auto it = scope.images->find(std::string(svg_href(node)));
+            auto image = it != scope.images->end() && it->second && it->second->has_content() ? it->second : nullptr;
+            if (image != node->media_image) scope.doc->dirty_layout = true;
+            node->media_image = std::move(image);
+            return true;
+        }
+        if (node->tag != "img") return true;
         for (const char* name : {"data-resolved-src", "src", "data-src"}) {
             const auto it = scope.images->find(std::string(node->attr(name)));
             if (it == scope.images->end() || !it->second || !it->second->has_content()) continue;
@@ -4592,6 +4600,8 @@ void Browser::collect_images(const ResourceScope& scope) {
                         queue_img(pick.url, node);
                     }
                 }
+            } else if (node->tag == "image" && in_svg(node)) {
+                if (const std::string_view href = svg_href(node); !href.starts_with("#") && !ascii_istarts_with(href, "data:")) queue_img(std::string(href), node);
             } else if (node->tag == "video" && node->has_attr("poster")) {
                 queue_img(std::string(node->attr("poster")));
             } else if (const std::string url(object_image(*node)); !url.empty() && csp_of(*scope.doc).allows("object-src", Url::resolve(scope.base, url).str())) {
@@ -5001,6 +5011,10 @@ bool Browser::drain_async_fetches() {
                         if (!need_relayout && key_is_new(node->attr("src")) && !has_explicit_layout_size(node)) {
                             need_relayout = true;
                         }
+                    } else if (node->tag == "image" && in_svg(node)) {
+                        if (!key_is_new(svg_href(node))) return true;
+                        node->media_image = _images[std::string(svg_href(node))];
+                        need_relayout = true;
                     } else if (node->tag == "video" && node->has_attr("poster")) {
                         if (!need_relayout && key_is_new(node->attr("poster")) && !has_explicit_layout_size(node)) {
                             need_relayout = true;
@@ -6589,8 +6603,8 @@ bool Browser::fire_image_events() {
             if (!node->is_element()) return true;
             std::string_view url = object_image(*node);
             const bool object = !url.empty();
-            if (!object && node->tag != "img" && node->tag != "use") return true;
-            if (!object) url = node->attr("data-resolved-src");
+            if (!object && node->tag != "img" && node->tag != "use" && node->tag != "image") return true;
+            if (!object) url = node->tag == "image" ? svg_href(node) : node->attr("data-resolved-src");
             if (url.empty()) url = trim_view(node->attr("src"));
             const std::string file = node->tag == "use" ? svg_file_key(scope.base, svg_href(node)) : std::string();
             if (node->tag == "use") url = file;
