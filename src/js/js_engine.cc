@@ -12490,7 +12490,8 @@ R"JS(
       const x = this.#x;
       if (!buffer.byteLength) return;
       const part = new Uint8Array(buffer);
-      if (!x.size && /^(?:|text)$/.test(x.type) && part[0] < 0xFE && !/;\s*charset\s*=\s*"?(?!utf-?8\b)/i.test(x.mime || x.responseHeaders.get('content-type') || '') &&
+      const charset = /;\s*charset\s*=/i, type = charset.test(x.mime) ? x.mime : x.responseHeaders.get('content-type') || ''; // that of the server counts if overrideMimeType() names none
+      if (!x.size && /^(?:|text)$/.test(x.type) && part[0] < 0xFE && !/;\s*charset\s*=\s*"?(?!utf-?8\b)/i.test(type) &&
           !(x.type === '' && /^(?:text|application)\/xml$|\+xml$/.test(this.#mime()))) {
         x.decoder = new G.TextDecoder();
         x.text = '';

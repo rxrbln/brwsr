@@ -4245,9 +4245,9 @@ async function steps(log, w) {
       await rd.cancel();
       return (sent > 0 && sent < 40e6) + ' ' + (first.length > 0 && first instanceof Uint8Array);
     },
-    xhr(path = '/drip?' + w + 'x', type = '', stop = '') {
+    xhr(path = '/drip?' + w + 'x', type = '', stop = '', mime = '') {
       return new Promise((done) => {
-        const x = new XMLHttpRequest(), out = [], k = path.split('?')[1]; x.open('GET', path); x.responseType = type;
+        const x = new XMLHttpRequest(), out = [], k = path.split('?')[1]; x.open('GET', path); x.responseType = type; if (mime) x.overrideMimeType(mime);
         let state = 0;
         x.onreadystatechange = () => { if (state !== x.readyState) out.push((state = x.readyState) + ':' + (type ? x.response && x.response.byteLength : x.responseText)); };
         x.onprogress = (e) => { out.push('p' + e.loaded + '/' + e.total + e.lengthComputable); if (stop) x.abort(); else go(k); };
@@ -4257,6 +4257,7 @@ async function steps(log, w) {
     },
     split() { return part.xhr('/split?' + w + 's'); },
     latin() { return part.xhr('/latin?' + w + 'l'); },
+    retyped() { return part.xhr('/latin?' + w + 'm', '', '', 'text/html'); },
     bytes() { return part.xhr('/drip?' + w + 'y', 'arraybuffer'); },
     stopped() { return part.xhr('/drip?' + w + 'z', '', 'stop'); },
     cut() { return part.xhr('/short?' + w + 'q'); },
@@ -4362,6 +4363,7 @@ void test_streamed_answers() {
                                      "xhr: 2: 3:one p3/0false p6/0false 4:onetwo load6",
                                      "split: 2: 3:a p3/5true p5/5true 4:a\xe2\x82\xac! load5",
                                      "latin: 2: 3:\xc3\xa4 p1/2true p2/2true 4:\xc3\xa4\xc3\xb6 load2",
+                                     "retyped: 2: 3:\xc3\xa4 p1/2true p2/2true 4:\xc3\xa4\xc3\xb6 load2",
                                      "bytes: 2:null 3:null p3/0false p6/0false 4:6 load6",
                                      "stopped: 2: 3:one p3/0false 4: abort0",
                                      "cut: 2: 3:partial p7/100true 4: error0",
