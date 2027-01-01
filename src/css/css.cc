@@ -3019,6 +3019,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "transform") return PropId::Transform;
         if (p == "translate") return PropId::Translate;
         if (p == "transform-origin") return PropId::TransformOrigin;
+        if (p == "transform-box") return PropId::SvgStyle;
         if (p == "transform-style") return PropId::TransformStyle;
         if (p == "transition") return PropId::Transition;
         if (p == "transition-duration") return PropId::TransitionDuration;

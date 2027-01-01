@@ -1143,7 +1143,7 @@ bool substitute_vars(std::string_view val, const CustomPropMap* props, std::stri
 
 // Notes on an element of an <svg> what the page's rules say about its drawing. Returns their hash.
 template <class Matched>
-uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPropMap* props) {
+uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPropMap* props, bool inner) {
     node->svg_css.reset();
     uint64_t h = 0;
     std::string value;
@@ -1151,11 +1151,13 @@ uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPr
         const PropId id = m.decl->prop_id;
         const bool drawing = id == PropId::Fill || id == PropId::Color || id == PropId::Opacity || id == PropId::Display || id == PropId::Visibility ||
                              id == PropId::ClipPath || id == PropId::Filter || id == PropId::Custom || id == PropId::SvgStyle || id == PropId::Overflow;
-        if (m.origin == 0 || !drawing) continue;
+        // The box of the outermost <svg> has its transform
+        const bool transform = inner && (id == PropId::Transform || id == PropId::TransformOrigin || id == PropId::Translate || id == PropId::Rotate || id == PropId::Scale);
+        if (m.origin == 0 || (!drawing && !transform)) continue;
         if (!node->svg_css) node->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>();
-        node->svg_css->emplace_back(m.decl->property, m.decl->value);
         value.clear();
         substitute_vars(m.decl->value, props, value);
+        node->svg_css->emplace_back(m.decl->property, transform ? value : m.decl->value);
         h = (h ^ std::hash<std::string_view>{}(m.decl->property)) * 1099511628211ull;
         h = (h ^ std::hash<std::string_view>{}(value)) * 1099511628211ull;
     }
@@ -5401,7 +5403,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
         float pfont = parent ? parent->font_size : 16.0f;
         resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget);
-        if (st.in_svg) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get());
+        if (st.in_svg) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get(), parent && parent->in_svg);
         else if (node->svg_css) node->svg_css.reset();
         auto is_pass1 = [](PropId pid) {
             return pid == PropId::FontSize || pid == PropId::Font || pid == PropId::WritingMode || pid == PropId::Direction || pid == PropId::Color;

@@ -2892,8 +2892,7 @@ void test_mask_elements() {
         Page p(html, 1100, 200);
         for (int y = 0; y < 18; ++y)
             for (int x = 0; x < 110; ++x) {
-                // Not yet: percentages of the <svg> around a mask elsewhere, and CSS transforms of shapes
-                if (const int i = y / 10 * 11 + x / 10; shapes && (i == 9 || i == 21)) continue;
+                if (shapes && y / 10 * 11 + x / 10 == 9) continue; // not yet: percentages of the <svg> around a mask elsewhere
                 const char want = (shapes ? kShapes : kBoxes)[y][static_cast<size_t>(x)];
                 if (want == '?') continue;
                 const Color c = std::find_if(std::begin(colors), std::end(colors), [&](const auto& k) { return k.first == want; })->second;
@@ -2914,6 +2913,46 @@ void test_mask_elements() {
     p.b.update();
     p.b.render_software();
     CHECK(p.is(40, 25, 255, 0, 0) && p.is(47, 25, 255, 255, 255));
+}
+
+// CSS transforms of elements in an <svg> win over the attribute; the origin is that of the picture or of the box.
+// The letters are what Chromium shows, * is an edge.
+void test_svg_css_transforms() {
+    Page p(R"HTML(<style>svg{position:absolute;top:0}.r{transform:rotate(45deg);transform-origin:center;transform-box:fill-box}.o{transform-origin:50px 50px;transform:rotate(45deg)}.t{translate:20px 10px}.s{scale:.5}.rr{rotate:45deg}</style>
+<svg style="left:0px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red style="transform:scale(.5)"/></svg>
+<svg style="left:100px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red class=r /></svg>
+<svg style="left:200px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red class=o /></svg>
+<svg style="left:300px" width=100 height=100><g class=t><rect x=20 y=20 width=40 height=40 fill=red /></g></svg>
+<svg style="left:400px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red class=s /></svg>
+<svg style="left:500px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red class=rr /></svg>
+<svg style="left:600px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red transform="translate(30)" style="transform:none"/></svg>
+<svg style="left:700px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red transform="translate(30)" transform-origin="50 50" /></svg>
+<svg style="left:800px" width=100 height=100 viewBox="0 0 200 200"><rect x=20 y=20 width=40 height=40 fill=red style="transform:translate(50%,10px) rotate(10deg);transform-origin:50% 50%"/></svg>
+<svg style="left:900px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red transform="rotate(45)" transform-origin="40 40"/></svg>
+<svg style="left:1000px" width=100 height=100><g style="transform:translate(10px,10px);opacity:.5"><rect x=20 y=20 width=40 height=40 fill=red style="transform-origin:0 0;transform:matrix(1,0,.5,1,0,0)"/></g></svg>)HTML", 1100, 100);
+    static constexpr std::string_view kShown[] = {
+        "..............................................................................................................",
+        ".rr..........**.........**...............rr...........................................*r*....**...............",
+        ".rr.........*rr*.......*rr*..............rr...................rrrr.........rrrr.......*r*...*rr*..............",
+        "...........*rrrr*.....*rrrr*......rrrr............*...........rrrr.........rrrr............*rrrr*.......*****.",
+        "...........*rrrr*......*rr*.......rrrr............r*..........rrrr.........rrrr............*rrrr*.......*****.",
+        "............*rr*........**........rrrr............rr*.........rrrr.........rrrr.............*rr*.........*****",
+        ".............**...................rrrr............r*.........................................**..........*****",
+        "..................................................*...........................................................",
+        "..............................................................................................................",
+        "..............................................................................................................",
+    };
+    for (int y = 0; y < 10; ++y)
+        for (int x = 0; x < 110; ++x)
+            if (const char want = kShown[y][static_cast<size_t>(x)]; want != '*') {
+                const int other = want == 'r' ? 0 : want == 'p' ? 128 : 255;
+                CHECK(p.is(x * 10 + 5, y * 10 + 5, 255, other, other, 4));
+            }
+    // Another class is another picture
+    p.b.js_engine().eval("document.querySelector('.s').setAttribute('class', 't')");
+    p.b.update();
+    p.b.render_software();
+    CHECK(p.is(475, 65, 255, 0, 0) && p.is(425, 15, 255, 255, 255));
 }
 
 // <use> with parts of files (SVG 2, 5.5), in a shadow root and in a frame as well. Colours and events are those of Chromium.
@@ -3031,6 +3070,7 @@ void run_gfx_tests() {
     test_svg_viewport_clip();
     test_mask_elements();
     test_use_of_files();
+    test_svg_css_transforms();
     test_css_masks();
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();

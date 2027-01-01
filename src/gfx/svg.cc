@@ -9,6 +9,7 @@
 #include "core/str.h"
 #include "core/url.h"
 #include "css/css.h"
+#include "css/style.h"
 #include "gfx/display_index.h"
 #include "gfx/image_sampler.h"
 #include "gfx/path_raster.h"
@@ -148,6 +149,14 @@ struct SvgEffects {
 // Effects that a call of render_svg_rec leaves to its caller, from the outermost to the innermost.
 enum : uint8_t { kClipDone = 1, kMaskDone = 2, kOpacityDone = 4, kFilterDone = 8, kAllDone = 15 };
 
+bool is_transform_property(std::string_view p) {
+    return p == "transform" || p == "translate" || p == "rotate" || p == "scale" || p == "transform-origin" || p == "transform-box" || p == "-webkit-transform" || p == "-webkit-transform-origin";
+}
+
+bool has_transforms(std::string_view css) {
+    return css.find("transform") != css.npos || css.find("translate") != css.npos || css.find("rotate") != css.npos || css.find("scale") != css.npos;
+}
+
 struct SvgContext {
     const Node* svg_root = nullptr;
     const Node* doc_root = nullptr;
@@ -162,6 +171,8 @@ struct SvgContext {
     bool spreads = false;             // a filter or marker may draw outside the shapes
     std::vector<const Node*> active;  // elements whose references are being followed
     std::unordered_map<const Node*, std::shared_ptr<Image>> images; // decoded <image> elements
+    bool css_transforms = false;      // rules of the picture itself have some
+    const Node* bare = nullptr;       // whose own transform is left out
     int64_t canvas_px = 0;            // size of the picture
     int64_t live_px = 0;              // offscreen buffers that exist now
     int64_t layer_px = 0;             // cost of all offscreen buffers so far, in pixels
@@ -176,8 +187,10 @@ struct SvgContext {
                 id_map.emplace(std::string(id), n);
             }
             if (n->tag == "filter" || n->tag == "marker" || n->has_attr("filter")) spreads = true;
+            css_transforms = css_transforms || has_transforms(n->attr("style"));
             if (collect_styles && n->tag == "style") {
                 std::string css = n->text_content();
+                css_transforms = css_transforms || has_transforms(css);
                 if (!css.empty()) sheets.push_back(parse_css(css));
             }
         }
@@ -770,22 +783,20 @@ void parse_dasharray(std::string_view v, std::vector<float>& out) {
     out = std::move(vals);
 }
 
-void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects& fx) {
-    fx = {};
+struct SvgRule {
+    int tier;
+    uint32_t spec;
+    uint32_t order;
+    std::string_view prop;
+    std::string_view val;
+};
 
-    // Collect declarations in CSS cascade priority order:
-    // 0: presentation attributes, 1: <style> normal, 2: inline normal,
-    // 3: <style> !important, 4: inline !important.
-    // The page's rules are in this order already and come with `style`.
-    struct Entry {
-        int tier;
-        uint32_t spec;
-        uint32_t order;
-        std::string_view prop;
-        std::string_view val;
-    };
-    std::vector<Entry> entries;
-
+// The declarations for an element in cascade order:
+// 0: presentation attributes, 1: <style> normal, 2: inline normal,
+// 3: <style> !important, 4: inline !important.
+// The page's rules are in this order already and come with `style`.
+std::vector<SvgRule> svg_rules(const Node* node, const SvgContext& ctx, std::vector<Declaration>& inline_decls) {
+    std::vector<SvgRule> entries;
     uint32_t seq = 0;
     for (const auto& kv : node->attrs) {
         if (ascii_ieq(kv.first, "style")) continue;
@@ -817,7 +828,6 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         }
     }
 
-    std::vector<Declaration> inline_decls;
     if (!node->svg_css && node->has_attr("style")) {
         inline_decls = parse_inline_style(node->attr("style"));
         uint32_t iseq = 0;
@@ -826,11 +836,19 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         }
     }
 
-    std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+    std::stable_sort(entries.begin(), entries.end(), [](const SvgRule& a, const SvgRule& b) {
         if (a.tier != b.tier) return a.tier < b.tier;
         if (a.spec != b.spec) return a.spec < b.spec;
         return a.order < b.order;
     });
+    return entries;
+}
+
+// `fx` gets the effects of `node` alone, `st` is inherited.
+void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects& fx) {
+    fx = {};
+    std::vector<Declaration> inline_decls;
+    std::vector<SvgRule> entries = svg_rules(node, ctx, inline_decls);
 
     std::shared_ptr<CustomPropMap> own_vars;
     std::deque<std::string> resolved;
@@ -841,7 +859,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         v = to;
         return true;
     };
-    for (Entry& e : entries) {
+    for (SvgRule& e : entries) {
         if (!e.prop.starts_with("--") || e.tier == 0 || !resolve(e.val)) continue;
         if (!own_vars) {
             own_vars = std::make_shared<CustomPropMap>();
@@ -850,7 +868,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         own_vars->set_local(e.prop, trim_view(e.val));
     }
     if (own_vars) st.vars = std::move(own_vars);
-    entries.erase(std::remove_if(entries.begin(), entries.end(), [&](Entry& e) { return e.prop.starts_with("--") || !resolve(e.val); }), entries.end());
+    entries.erase(std::remove_if(entries.begin(), entries.end(), [&](SvgRule& e) { return e.prop.starts_with("--") || !resolve(e.val); }), entries.end());
 
     // Pass 1: resolve `color` first so `currentColor` on the same element sees it.
     for (const auto& e : entries) {
@@ -1039,6 +1057,59 @@ struct SvgViewport {
     }
 };
 
+Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx);
+
+// From the user units of an element to those around it: its CSS transform, or the attribute (CSS Transforms 1, 4 and 8)
+Mat2D own_transform(const Node* n, SvgContext& ctx) {
+    if (n == ctx.bare) return {};
+    std::string_view attr = n->attr("transform");
+    bool css = n->has_attr("transform-origin");
+    if (n->svg_css) css = css || std::any_of(n->svg_css->begin(), n->svg_css->end(), [](const auto& kv) { return is_transform_property(kv.first); });
+    else css = css || ctx.css_transforms;
+    if (!css || n == ctx.svg_root) return attr.empty() ? Mat2D{} : parse_transform(attr);
+
+    std::vector<Declaration> inline_decls, decls;
+    bool box = false, replaced = false;
+    for (const SvgRule& e : svg_rules(n, ctx, inline_decls)) {
+        if (!is_transform_property(e.prop) || (e.tier == 0 && e.prop != "transform-origin")) continue;
+        Declaration d{std::string(e.prop), std::string(trim_view(e.val)), false, lookup_prop_id(e.prop)};
+        if (e.prop == "transform-box") box = ascii_ieq(d.value, "fill-box") || ascii_ieq(d.value, "content-box") || ascii_ieq(d.value, "stroke-box") || ascii_ieq(d.value, "border-box");
+        else if (e.tier == 0) { // numbers are lengths in an attribute
+            std::string with_units;
+            for (size_t at = 0, end; at < d.value.size(); at = end + 1) {
+                end = std::min(d.value.find(' ', at), d.value.size());
+                const std::string_view tok = trim_view(std::string_view(d.value).substr(at, end - at));
+                float v = 0.0f;
+                if (!tok.empty()) with_units += std::string(with_units.empty() ? "" : " ") + std::string(tok) + (parse_float(tok, v) && tok.back() <= '9' && tok.back() >= '0' ? "px" : "");
+            }
+            d.value = std::move(with_units);
+        }
+        decls.push_back(std::move(d));
+    }
+    if (decls.empty()) return attr.empty() ? Mat2D{} : parse_transform(attr);
+    ComputedStyle st;
+    st.transform_origin_x = st.transform_origin_y = Length::px(0.0f);
+    std::vector<const Declaration*> list;
+    for (const Declaration& d : decls) {
+        list.assign(1, &d);
+        apply_declarations(st, nullptr, list, 16.0f, MediaEnv{ctx.vb_w, ctx.vb_h});
+        if (d.prop_id == PropId::Transform)
+            replaced = replaced || !st.transforms.empty() || ascii_ieq(d.value, "none") || ascii_ieq(d.value, "initial") || ascii_ieq(d.value, "unset");
+    }
+    if (!replaced && !attr.empty()) {
+        const Mat2D a = parse_transform(attr);
+        TransformOp op;
+        op.kind = TransformOp::Kind::Matrix;
+        for (size_t i = 0; const float v : {a.a, a.b, a.c, a.d, a.e, a.f}) op.v[i++] = v;
+        st.transforms.assign(1, op);
+    }
+    if (!st.has_any_transform()) return {};
+    const Rect r = box ? object_bbox(n, {}, ctx) : Rect{0.0f, 0.0f, ctx.vb_w, ctx.vb_h};
+    const Planar p(st.transform_matrix(r.x, r.y, r.w, r.h));
+    const float w = p.v[8] != 0.0f ? p.v[8] : 1.0f;
+    return {p.v[0] / w, p.v[1] / w, p.v[2] / w, p.v[3] / w, p.v[4] / w, p.v[5] / w};
+}
+
 void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
                            bool& bounded, bool& has_any,
                            float& min_x, float& min_y, float& max_x, float& max_y,
@@ -1058,7 +1129,7 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
             return;
     }
 
-    Mat2D m = n->has_attr("transform") ? xf.mul(parse_transform(n->attr("transform"))) : xf;
+    Mat2D m = xf.mul(own_transform(n, ctx));
     float sw = inherited_sw;
     if (n->has_attr("stroke-width")) {
         float v = sw;
@@ -1194,11 +1265,11 @@ void draw_in_port(const Node* n, const Rect& port, const Mat2D& at, const Mat2D&
 
 // Bounding box of an element without strokes, in its own user space; `m` maps that to pixels.
 Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx) {
-    Mat2D inv;
-    if (n->has_attr("transform") && !parse_transform(n->attr("transform")).invert(inv)) return {};
+    const Node* const outer = std::exchange(ctx.bare, n);
     bool bounded = true, has_any = false;
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    estimate_svg_bbox_rec(n, inv, ctx, bounded, has_any, x0, y0, x1, y1, 0.0f, false, std::max(1e-3f, m.max_scale()));
+    estimate_svg_bbox_rec(n, {}, ctx, bounded, has_any, x0, y0, x1, y1, 0.0f, false, std::max(1e-3f, m.max_scale()));
+    ctx.bare = outer;
     if (!bounded) return {0.0f, 0.0f, ctx.vb_w, ctx.vb_h};
     return {x0, y0, x1 - x0, y1 - y0};
 }
@@ -1542,7 +1613,7 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
     apply_svg_style(n, st, ctx, fx);
     if (fx.display_none || fx.opacity <= 0.001f) return;
 
-    Mat2D m = n->has_attr("transform") ? xf.mul(parse_transform(n->attr("transform"))) : xf;
+    Mat2D m = xf.mul(own_transform(n, ctx));
 
     // SVG <clipPath> masking: clip offscreen layer & mask buffers tightly to element/clipPath bounding box
     if (!(done & kClipDone) && !fx.clip_path.empty()) {
