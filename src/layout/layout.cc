@@ -825,6 +825,26 @@ struct LayoutCtx {
         return false;
     }
 
+    // Percentages that were auto, and are not when b is stretched even if that leaves it as high as it is
+    bool awaits_height(const LayoutBox& b) const {
+        const bool items = is_flex_or_grid(b.style->display);
+        for (const auto& ch : b.children) {
+            if (is_out_of_flow(ch->style)) continue;
+            if (!ch->inline_fragment && has_pct_height(ch->style)) return true;
+            if ((ch->inline_fragment || (items && ch->style->height.is_auto())) && awaits_height(*ch)) return true;
+        }
+        return false;
+    }
+
+    // The item that gets a second layout if it awaits its height; its own items need none in the first one
+    const Node* stretched_later = nullptr;
+    bool stretches(const Node* item, const ComputedStyle& parent) const {
+        if (!item->is_element() || is_img(item)) return false;
+        const ComputedStyle& st = style_of(item);
+        return (st.align_self != AlignItems::Auto ? st.align_self : parent.align_items) == AlignItems::Stretch && st.height.is_auto() && st.aspect_ratio <= 0.0f &&
+               !st.margin.top.is_auto() && !st.margin.bottom.is_auto();
+    }
+
     bool box_depends_on_forced_h(const LayoutBox& b) const {
         const auto& s = *b.style;
         if (s.display == Display::Flex || s.display == Display::InlineFlex ||
@@ -4234,6 +4254,7 @@ struct LayoutCtx {
     void layout_flex(LayoutBox& box, float content_x, float content_y, float content_w, float content_h,
                      std::vector<DeferredOof>& out_of_flow, float container_containing_h = -1.0f) {
         const auto& st = *box.style;
+        const bool later = std::exchange(stretched_later, nullptr) == box.node;
         // Percentages of the items: the height by aspect-ratio is definite, though the box can grow over it
         const float by_ratio = content_h < 0.0f ? ratio_height(box, st) : -1.0f;
         const float base_h = by_ratio < 0.0f ? content_h : within_min_max_h(st, by_ratio, container_containing_h, st.box_sizing == BoxSizing::BorderBox ? box.pad_t + box.pad_b + st.border_top + st.border_bottom : 0.0f);
@@ -4711,8 +4732,10 @@ struct LayoutCtx {
                     auto* saved_f = cur_pending_fixed;
                     cur_pending_abs = &fi.pending_abs;
                     cur_pending_fixed = &fi.pending_fixed;
+                    if (forced_h < 0.0f && stretches(fi.node, st)) stretched_later = fi.node;
                     fi.laid = layout_element_impl(fi.node, content_w, base_h, 0.0f, 0.0f, false,
                                                   std::max(0.0f, target_w[i]), forced_h);
+                    stretched_later = nullptr;
                     cur_pending_abs = saved_a;
                     cur_pending_fixed = saved_f;
                 }
@@ -4825,7 +4848,7 @@ struct LayoutCtx {
                     }
                     if (fi.node->is_text()) {
                         if (dh > 0.0f) { fi.laid->border_box.h += dh; fi.laid->content_box.h += dh; }
-                    } else if (dh < -0.01f || (dh > 0.0f && !grow_box_h(*fi.laid, dh))) {
+                    } else if (dh < -0.01f || (dh > 0.0f ? !grow_box_h(*fi.laid, dh) : !later && (lines.size() > 1 || stretched_h(fi.laid->style) < 0.0f) && awaits_height(*fi.laid))) {
                         // Clear pass-1 OOFs and recapture from stretched layout so fixed OOFs are never dropped or dangling
                         fi.pending_abs.clear();
                         fi.pending_fixed.clear();
@@ -5415,6 +5438,7 @@ struct LayoutCtx {
 
     void layout_grid(LayoutBox& box, float content_x, float content_y, float content_w, float content_h, float min_content_h,
                      std::vector<DeferredOof>& out_of_flow, const SubgridTracks* subgrid = nullptr) {
+        const bool later = std::exchange(stretched_later, nullptr) == box.node;
         std::vector<const Node*> children;
         collect_flow_children(box.node, children);
         for (const Node* ch : children)
@@ -5580,6 +5604,7 @@ struct LayoutCtx {
             auto* saved_f = cur_pending_fixed;
             cur_pending_abs = &pl.pending_abs;
             cur_pending_fixed = &pl.pending_fixed;
+            if (stretches(pl.node, st)) stretched_later = pl.node;
             if (pl.node->is_text()) {
                 pl.box = text_item_box(st, pl.node, item_w, jal == AlignItems::Stretch);
             } else if (stretch_x) {
@@ -5588,6 +5613,7 @@ struct LayoutCtx {
             } else {
                 pl.box = layout_element(pl.node, item_w, cell_def_h, 0.0f, 0.0f, cst.width.is_auto());
             }
+            stretched_later = nullptr;
             cur_pending_abs = saved_a;
             cur_pending_fixed = saved_f;
             pl.given_h = cell_def_h;
@@ -5795,8 +5821,9 @@ struct LayoutCtx {
                         mh += ch.pad_t + ch.pad_b + ch.style->border_top + ch.style->border_bottom;
                     dh = std::min(0.0f, std::max(dh, mh - ch.border_box.h));
                 }
-                if (dh < -0.5f || (dh > 0.0f && !grow_box_h(ch, dh))) {
-                    if (pl.needs_sg_row_pass2 || (dh > 0.0f && dh <= 0.5f)) {
+                const bool awaits = dh <= 0.5f && !later && !pl.needs_sg_row_pass2 && awaits_height(ch);
+                if (awaits || dh < -0.5f || (dh > 0.0f && !grow_box_h(ch, dh))) {
+                    if (pl.needs_sg_row_pass2 || (!awaits && dh > 0.0f && dh <= 0.5f)) {
                         ch.border_box.h += dh;
                         ch.content_box.h += dh;
                     } else {

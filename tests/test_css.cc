@@ -2558,6 +2558,103 @@ void test_parts_of_tables() {
 110 CAPTION  10 1101 70.9 46)_");
 }
 
+// Percentages of an item that is stretched, even by nothing
+void test_percent_height_in_items() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
+<div class=f><div class=t></div><div><span class=i></span></div></div>
+<div class=f><div><span class=i></span></div><div class=t style="height:1px"></div></div>
+<div class=f><div class=t></div><div><span class=i>x</span></div></div>
+<div class=f><div class=t></div><div><div class=b></div></div></div>
+<div class=f><div><span class=i>xy</span></div></div>
+<div class=f><div><div class=b>xy</div></div></div>
+<div class=g><div class=t></div><div><span class=i></span></div></div>
+<div class=g><div><span class=i>x</span></div></div>
+<div class=g><div><div class=b>x</div></div></div>
+<div class=f style="height:50px"><div><span class=i>x</span></div></div>
+<div class=f style="height:20px"><div><span class=i>x</span></div></div>
+<div class=f style="height:20px"><div><span class=i></span></div></div>
+<div class=f style="height:20px"><div>a<span class=i></span></div></div>
+<div class=f><div>a<span class=i></span></div></div>
+<div class=f><div>a<img class=i></div><div>b</div></div>
+<div class=g><div>a<span class=i></span></div></div>
+<div class=f><div><a><span class=i style="height:50%"></span></a>a</div></div>
+<div class=f style="align-items:center"><div>a<span class=i></span></div></div>
+<div class=f style="flex-direction:column;height:80px"><div style="flex:1">a<span class=i></span></div></div>
+<div class=f><div style="display:flex"><div>a<span class=i></span></div></div></div>)_",
+        R"_([...document.querySelectorAll('div,span,img')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 DIV f 0 0 300 60
+1 DIV t 0 0 30 60
+2 DIV  30 0 20 60
+3 SPAN i 30 0 20 60
+4 DIV f 0 65 300 20
+5 DIV  0 65 20 20
+6 SPAN i 0 65 20 20
+7 DIV t 20 65 30 1
+8 DIV f 0 90 300 60
+9 DIV t 0 90 30 60
+10 DIV  30 90 20 60
+11 SPAN i 30 90 20 60
+12 DIV f 0 155 300 60
+13 DIV t 0 155 30 60
+14 DIV  30 155 20 60
+15 DIV b 30 155 20 60
+16 DIV f 0 220 300 20
+17 DIV  0 220 20 20
+18 SPAN i 0 220 20 20
+19 DIV f 0 245 300 20
+20 DIV  0 245 20 20
+21 DIV b 0 245 20 20
+22 DIV g 0 270 300 60
+23 DIV t 0 270 30 60
+24 DIV  150 270 150 60
+25 SPAN i 150 270 20 60
+26 DIV g 0 335 300 20
+27 DIV  0 335 150 20
+28 SPAN i 0 335 20 20
+29 DIV g 0 360 300 20
+30 DIV  0 360 150 20
+31 DIV b 0 360 20 20
+32 DIV f 0 385 300 50
+33 DIV  0 385 20 50
+34 SPAN i 0 385 20 50
+35 DIV f 0 440 300 20
+36 DIV  0 440 20 20
+37 SPAN i 0 440 20 20
+38 DIV f 0 465 300 20
+39 DIV  0 465 20 20
+40 SPAN i 0 465 20 20
+41 DIV f 0 490 300 20
+42 DIV  0 490 28.9 20
+43 SPAN i 8.9 490 20 20
+44 DIV f 0 515 300 20
+45 DIV  0 515 28.9 20
+46 SPAN i 8.9 515 20 20
+47 DIV f 0 540 300 20
+48 DIV  0 540 28.9 20
+49 IMG i 8.9 540 20 20
+50 DIV  28.9 540 8.9 20
+51 DIV g 0 565 300 20
+52 DIV  0 565 150 20
+53 SPAN i 8.9 565 20 20
+54 DIV f 0 590 300 20
+55 DIV  0 590 28.9 20
+56 SPAN i 0 590 20 10
+57 DIV f 0 615 300 20
+58 DIV  0 615 28.9 20
+59 SPAN i 8.9 615 20 0
+60 DIV f 0 640 300 80
+61 DIV  0 640 300 80
+62 SPAN i 8.9 640 20 80
+63 DIV f 0 725 300 20
+64 DIV  0 725 28.9 20
+65 DIV  0 725 28.9 20
+66 SPAN i 8.9 725 20 20)_");
+    // Each grid lays its items out twice, which must not double with each level
+    std::string deep = "<!doctype html>";
+    for (int i = 0; i < 24; ++i) deep += "<div style='display:grid'>";
+    deep += "<div>a<span style='display:inline-block;height:100%;width:9px'></span></div>";
+    check_answers(__LINE__, deep.c_str(), "'' + [document.querySelector('span').getBoundingClientRect().height, document.querySelector('div').getBoundingClientRect().height]", "19,19");
+}
+
 // offsetTop does not depend on how far boxes below the offsetParent are scrolled; the answers of Chromium
 void test_offsets_in_scrollers() {
     Browser b(1280, 744, true);
@@ -10434,6 +10531,7 @@ void run_css_tests() {
     test_boxes_right_to_left();
     test_absolute_in_grid_area();
     test_parts_of_tables();
+    test_percent_height_in_items();
     test_offsets_in_scrollers();
     test_zoom();
     test_zoom_places();
