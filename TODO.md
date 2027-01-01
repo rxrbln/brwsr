@@ -70,7 +70,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] APIs that are not there: SharedWorker, WebTransport, AudioWorklet, ImageDecoder, VideoDecoder, XSLTProcessor, Navigation, ViewTransition, CloseWatcher, CookieStore, PerformanceEventTiming, LargestContentfulPaint, LayoutShift, Highlight, EyeDropper, PaymentRequest, Scheduler, URLPattern, Sanitizer, WebSocketStream, IdleDetector, PublicKeyCredential, SpeechSynthesis, WebGPU, Trusted Types, StorageManager.
 
 ### CSS and layout
-- [ ] Text from right to left: Left and Right keys go by the order of the text, canvas has no `direction`, no reordering for Indic scripts, no special final forms for Syriac. Tabs in lines of both directions are placed approximately, and the rectangles of a text that `text-overflow: ellipsis` cuts differ from Chromium.
+- [ ] Text from right to left: Left and Right keys go by the order of the text, no reordering for Indic scripts, no special final forms for Syriac. Tabs in lines of both directions are placed approximately, and the rectangles of a text that `text-overflow: ellipsis` cuts differ from Chromium.
 - [ ] `getClientRects()` of an inline element gives one rectangle for each line as long as its parts touch, Chromium one for each run of text, also for plain text from left to right.
 - [ ] Absolutely placed boxes in a grid use the whole padding box, `grid-column` and `grid-row` have no effect on them.
 - [ ] Collapsed borders of a table: neighbours overlap by the narrower border, Chromium gives each cell half of the wider one. Backgrounds of `<col>` are not painted.
@@ -89,7 +89,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 
 ### Drawing, SVG and forms
 - [ ] `backdrop-filter`: no `url()`, `drop-shadow()` draws nothing; at the outer edge of a blur Chromium fades into the page, ours repeats the last pixels.
-- [ ] [checked] Canvas 2D has no `filter`, `letterSpacing`, `direction`, `fontKerning`.
+- [ ] Canvas 2D: no `fontVariantCaps`, no `lang`; text with "A " or " T" is 1 to 2 px narrower than in Chromium, as we kern with the space.
 - [ ] `<foreignObject>` is drawn above the whole SVG, and not inside `<use>` or SVG files of `<img>`.
 - [ ] [checked] `filter: url(#id)` does nothing on HTML elements, in canvas filters the value is refused. In `backdrop-filter`, too. Not known whether a site of the list uses it.
 - [ ] `<feImage>` sends no `load` and no `error`.
