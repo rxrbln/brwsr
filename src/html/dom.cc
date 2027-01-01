@@ -920,6 +920,22 @@ bool Node::is_disabled() const {
     return false;
 }
 
+const Node* Node::tree_root() const {
+    const Node* n = this;
+    while (n->parent) n = n->parent;
+    return n;
+}
+
+Node* Node::retarget(const Node* against) {
+    const auto around = [](const Node* root, const Node* n) { // shadow-including inclusive ancestor
+        for (; n; n = n->shadow_host) if ((n = n->tree_root()) == root) return true;
+        return false;
+    };
+    Node* n = this;
+    for (const Node* root = tree_root(); root->shadow_host && !around(root, against); root = n->tree_root()) n = root->shadow_host;
+    return n;
+}
+
 Node* Node::event_parent() const {
     if (!parent) return shadow_host;
     if (!parent->shadow_root) return parent;

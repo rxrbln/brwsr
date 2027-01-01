@@ -592,7 +592,8 @@ private:
     void drop_script_animation(uint64_t id);
     void forget_script_animations(const Node* n);
     const AnimationStyle& times_of(const AnimatedPart& part, const RunningAnimation& r) const;
-    using KeyframesByName = std::unordered_map<std::string_view, const KeyframesRule*>;
+    using KeyframesOfTrees = std::unordered_map<const Node*, std::unordered_map<std::string_view, const KeyframesRule*>>; // by host
+    const KeyframesRule* find_keyframes(const Node* n, const std::string& name, KeyframesOfTrees& trees) const;
     bool is_animated(const Node* n, const ComputedStyle* st) const;
     ComputedStyle unanimated_style(const Node* n, const ComputedStyle& shown) const;
     AnimationMoment moment_of(const AnimatedPart& part, const RunningAnimation& r) const;
@@ -601,7 +602,7 @@ private:
     void stop_animations(const Node* n);
     void note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due);
     void note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r);
-    bool update_animations_of(const Node* n, ComputedStyle& st, const KeyframesByName& keyframes, Recolored& recolored);
+    bool update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored);
     std::vector<Node*> update_animations(const std::vector<Node*>& roots, Recolored& recolored);
     void restyle_children(const Node* n);
     bool tick_css_animations(float dt_sec);

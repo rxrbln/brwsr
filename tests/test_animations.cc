@@ -263,6 +263,16 @@ void test_animation_timeline() {
     CHECK(is("a = d.animate({opacity: [0, 0]}, 1e6); wait(200); a.currentTime >= 180", "true"));
 }
 
+// The name of an animation is that of a rule in the tree of the element, or in one around it (CSS Scoping 3.3)
+void test_keyframes_in_shadow_trees() {
+    Animated p("<style>@keyframes twice { from, to { opacity: .1 } } @keyframes outer { from, to { opacity: .2 } } x-a { animation: twice 9s }</style><x-a></x-a><x-b></x-b><script>"
+               "const tree = (e, html) => { const s = e.attachShadow({mode: 'open'}); s.innerHTML = html; return s; }, all = '@keyframes twice { from, to { opacity: .3 } } @keyframes inner { from, to { opacity: .4 } }';"
+               "const a = tree(document.querySelector('x-a'), `<style>${all} #p { animation: twice 9s } #q { animation: outer 9s } #r { animation: inner 9s }</style><p id=p></p><p id=q></p><p id=r></p><x-c id=s></x-c>`);"
+               "const b = tree(document.querySelector('x-b'), `<style>${all} :host { animation: inner 9s }</style>`), c = tree(a.getElementById('s'), '<style>#t { animation: inner 9s }</style><p id=t></p>');</script>");
+    p.run(0.05);
+    CHECK(p.expect(p.eval("[a.host, ...['p', 'q', 'r'].map(i => a.getElementById(i)), b.host, c.getElementById('t')].map(e => getComputedStyle(e).opacity).join()"), "0.1,0.3,0.2,0.4,0.4,0.4"));
+}
+
 } // namespace
 
 void run_animation_tests() {
@@ -275,4 +285,5 @@ void run_animation_tests() {
     test_loader_goes_away();
     test_script_animations();
     test_animation_timeline();
+    test_keyframes_in_shadow_trees();
 }

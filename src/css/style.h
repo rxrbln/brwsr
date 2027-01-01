@@ -781,6 +781,14 @@ struct StyleRuleCache {
     void clear() { compiled.reset(); }
 };
 
+// The parsed style sheets of the shadow trees in a document, by their text
+struct ShadowSheetStore {
+    MediaEnv env; // that they were parsed for
+    std::unordered_map<std::string, std::shared_ptr<const Stylesheet>> sheets;
+};
+// The sheets of the shadow tree of `host` in their order, valid until the next restyle
+std::vector<const Stylesheet*> shadow_tree_sheets(const Document& doc, const Node* host, const MediaEnv& env);
+
 const Stylesheet& default_ua_stylesheet(bool quirks = false);
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         const MediaEnv& env);

@@ -61,8 +61,7 @@ bool box_clip_rect(const LayoutBox& box, Rect& out_pb, CornerRadii& out_radii) {
     // CSS Overflow L3 §3.1: `overflow-x: clip` with `overflow-y: visible` (and vice versa)
     // clips ONLY the clipped axis, leaving the visible axis unclipped. Scroll-container values
     // (`hidden`/`scroll`/`auto`) already compute the opposite axis to `auto`/`hidden` in style.cc.
-    const bool is_root_or_body = (box.node && box.node->is_element() &&
-                                  (box.node->tag == "html" || box.node->tag == "body"));
+    const bool is_root_or_body = box.node && box.node->is_root_or_body();
     const bool fallback_both = (st.overflow_x == Overflow::Visible && st.overflow_y == Overflow::Visible &&
                                 st.overflow != Overflow::Visible);
     const bool clip_x = is_form_clip || fallback_both || (st.overflow_x != Overflow::Visible);

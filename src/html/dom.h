@@ -150,6 +150,7 @@ struct StringViewEq {
 enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Count };
 
 struct SelectorDeps;
+struct ShadowSheetStore;
 
 enum class InputType : uint8_t;
 struct FormControlState {
@@ -261,6 +262,9 @@ struct Node {
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
     bool is_document() const { return type == NodeType::Document; }
+    // Not every <html> and <body> is that of its document: scripts put some into shadow trees
+    bool is_root_element() const { return is_element() && tag == "html" && parent && parent->is_document() && !parent->shadow_host; }
+    bool is_root_or_body() const { return is_root_element() || (is_element() && tag == "body" && parent && parent->is_root_element()); }
 
     ~Node();
 
@@ -334,6 +338,8 @@ struct Node {
     bool is_disabled() const; // HTML 4.10.18.5, 4.10.10.1: by its own attribute, or that of a fieldset or optgroup
     // For events and clicks: the slot that shows this node, else its parent or the host of its shadow tree
     Node* event_parent() const;
+    const Node* tree_root() const;
+    Node* retarget(const Node* against); // DOM 4.8: what `against` may see of this node, null is the document
     bool is_interactive() const; // HTML 3.2.5.2.7
     bool is_labelable() const;
     Node* labeled_control() const; // of a <label>
@@ -436,6 +442,7 @@ struct Document {
         std::vector<bool> shadow_only;
     };
     mutable ShadowSheets shadow_sheets;
+    mutable std::shared_ptr<ShadowSheetStore> shadow_sheet_store;
 
     Document();
     ~Document();

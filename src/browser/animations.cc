@@ -128,9 +128,31 @@ void Browser::note_animation_event(const Node* n, size_t part, const RunningAnim
     _animation_events.push_back({NodeRef(const_cast<Node*>(n)), type, r.name, elapsed, due, part == kElement ? "" : part == kBefore ? "::before" : "::after"});
 }
 
+// CSS Scoping 3.3: a name is looked up in the tree of the element and then in those around it. The rules of
+// an element's own shadow tree for :host count too.
+const KeyframesRule* Browser::find_keyframes(const Node* n, const std::string& name, KeyframesOfTrees& trees) const {
+    const auto in_tree = [&](const Node* host) -> const KeyframesRule* { // null for the document
+        const auto [it, fresh] = trees.try_emplace(host);
+        const auto note = [&](const Stylesheet& sheet) { for (const KeyframesRule& rule : sheet.keyframes) it->second[rule.name] = &rule; }; // the last one counts
+        if (fresh && host) for (const Stylesheet* sheet : shadow_tree_sheets(*_doc, host, media_env())) note(*sheet);
+        else if (fresh) for (const Stylesheet& sheet : _author_sheets) note(sheet);
+        const auto rule = it->second.find(name);
+        return rule == it->second.end() ? nullptr : rule->second;
+    };
+    const auto host_of = [](const Node* of) {
+        while (of->parent) of = of->parent;
+        return of->shadow_host;
+    };
+    const Node* host = host_of(n);
+    const KeyframesRule* found = in_tree(host);
+    if (!found && n->shadow_root) found = in_tree(n);
+    while (!found && host) found = in_tree(host = host_of(host));
+    return found;
+}
+
 // Starts, keeps or stops the animations of an element after a restyle and shows their values.
 // Returns whether something changed that its children inherit.
-bool Browser::update_animations_of(const Node* n, ComputedStyle& st, const KeyframesByName& keyframes, Recolored& recolored) {
+bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored) {
     const auto scripted = _script_animated.find(n);
     if (!wants_animation(st) && scripted == _script_animated.end()) {
         stop_animations(n);
@@ -162,8 +184,8 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, const Keyfr
             const AnimationStyle& a = base->animation ? *base->animation.p : none;
             const ComputedStyle* above = i != kElement ? &before : pit != _styles.end() ? &pit->second : nullptr;
             for (size_t k = 0; k < a.names.size(); ++k) {
-                const auto rule = keyframes.find(a.names[k]);
-                if (a.names[k].empty() || rule == keyframes.end()) continue;
+                const KeyframesRule* rule = a.names[k].empty() ? nullptr : find_keyframes(n, a.names[k], keyframes);
+                if (!rule) continue;
                 const bool paused = AnimationStyle::at(a.paused, k, false);
                 RunningAnimation r;
                 const auto same = std::find_if(old.begin(), old.end(), [&](const RunningAnimation& o) { return o.name == a.names[k]; });
@@ -177,7 +199,7 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, const Keyfr
                 }
                 r.paused = paused;
                 r.index = k;
-                r.effect = make_keyframe_effect(*rule->second, AnimationStyle::at(a.timings, k, TimingFunction{}), *base, above, root_font, media_env());
+                r.effect = make_keyframe_effect(*rule, AnimationStyle::at(a.timings, k, TimingFunction{}), *base, above, root_font, media_env());
                 part->running.push_back(std::move(r));
             }
             for (const uint64_t id : scripts) {
@@ -209,8 +231,7 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, const Keyfr
 
 // Brings the animations in line with the new styles of the given subtrees. Lists the elements whose children have to be styled again.
 std::vector<Node*> Browser::update_animations(const std::vector<Node*>& roots, Recolored& recolored) {
-    KeyframesByName keyframes; // the last rule with a name counts
-    for (const Stylesheet& sheet : _author_sheets) for (const KeyframesRule& rule : sheet.keyframes) keyframes[rule.name] = &rule;
+    KeyframesOfTrees keyframes;
     std::vector<Node*> again;
     for (Node* root : roots) {
         walk_nodes(root, true, [&](Node* n) {

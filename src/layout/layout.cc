@@ -4012,7 +4012,7 @@ struct LayoutCtx {
     static bool is_bfc_root(const Node* n, const ComputedStyle& st) {
         return (st.display != Display::Block && st.display != Display::ListItem && st.display != Display::Inline) || st.flow_root || st.contain_layout || st.container_type != ContainerType::Normal || has_scroll_overflow(st) ||
                st.column_count > 0 || !st.column_width.is_auto() || st.float_mode != FloatMode::None || st.position == Position::Absolute ||
-               st.position == Position::Fixed || n->tag == "html" || n->tag == "fieldset" || fits_content(n) || replaced(n);
+               st.position == Position::Fixed || n->is_root_element() || n->tag == "fieldset" || fits_content(n) || replaced(n);
     }
 
     static bool has_forced_width(const Node* n, const ComputedStyle& st) { return !st.width.is_auto() || replaced(n) || fits_content(n); }
@@ -6265,7 +6265,7 @@ struct LayoutCtx {
         // Quirks 3.5-3.7: percentages look past boxes of automatic height up to the window, which html and body fill
         const bool quirky_h = child_ch < 0.0f && st.height.is_auto() && containing_h >= 0.0f && node->owner_doc && node->owner_doc->quirks &&
                               !is_out_of_flow(st) && (st.display == Display::Block || st.display == Display::ListItem || st.display == Display::InlineBlock);
-        const bool fills = quirky_h && st.float_mode == FloatMode::None && (node->tag == "html" || (node->tag == "body" && node->parent && node->parent->tag == "html"));
+        const bool fills = quirky_h && st.float_mode == FloatMode::None && node->is_root_or_body();
         if (quirky_h) child_ch = fills ? std::max(0.0f, containing_h - box->mar_t - box->mar_b - vert_pb) : containing_h;
 
         // CSS 2.1 §10.1: any positioned element establishes the absolute containing block for
@@ -7119,8 +7119,7 @@ bool hit_clipped_by(const HitClip& c, float px, float py) {
 }
 
 bool hit_box_clip(const LayoutBox& b, HitClip& out, bool is_pos) {
-    const bool is_root_or_body = (b.node && b.node->is_element() &&
-                                  (b.node->tag == "html" || b.node->tag == "body"));
+    const bool is_root_or_body = b.node && b.node->is_root_or_body();
     const bool fallback_both = (b.style.overflow_x == Overflow::Visible && b.style.overflow_y == Overflow::Visible &&
                                 b.style.overflow != Overflow::Visible);
     out.clip_x = fallback_both || (b.style.overflow_x != Overflow::Visible);
@@ -7848,7 +7847,7 @@ void update_bounds(LayoutBox& b) {
     constexpr float kNone = std::numeric_limits<float>::lowest();
     const bool root = !b.parent;
     const bool counts = root || b.style.position != Position::Fixed;
-    const bool root_or_body = root || (b.node && b.node->is_element() && (b.node->tag == "html" || b.node->tag == "body"));
+    const bool root_or_body = root || (b.node && b.node->is_root_or_body());
     const bool clips_y = !root_or_body && (b.style.overflow_y != Overflow::Visible || b.style.overflow != Overflow::Visible);
     b.reach_r = b.reach_b = kNone;
     auto reach = [&](float r, float bottom) {

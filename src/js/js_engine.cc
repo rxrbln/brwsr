@@ -4221,6 +4221,13 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     const bool composed = isTruthy(rt->getObjProp(ev, b->pid_ev_composed));
     bool stopped_at_shadow = false;
     std::vector<uint32_t> path;
+    // DOM 2.9: what each step of a path through shadow trees sees as the targets; empty for other paths
+    struct SeenTargets {
+        NodeRef target, related;
+        bool at_target = false;
+    };
+    std::vector<SeenTargets> seen;
+    Node* const related = start_nid == kWinNodeId || start_nid == kDocNodeId ? nullptr : unwrap_node(rt, rt->getObjProp(ev, rt->internProp("relatedTarget")));
     if (start_nid == kWinNodeId) {
         path.push_back(kWinNodeId);
     } else if (start_nid == kDocNodeId) {
@@ -4232,26 +4239,31 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             path.push_back(kDocNodeId);
             if (include_win) path.push_back(kWinNodeId);
         } else {
+            const Node* const start_root = start_node ? start_node->tree_root() : nullptr;
+            bool scoped = start_root && (start_root->shadow_host || (related && related->tree_root()->shadow_host));
+            for (const Node* cur = start_node; cur && !scoped; cur = cur->parent) scoped = cur->parent && cur->parent->shadow_root;
+            Node* target = start_node;
+            const auto related_at = [&](const Node* n) { return related ? related->retarget(n) : nullptr; };
             for (Node* cur = start_node; cur; ) {
                 if (b->doc && cur == b->doc->root.get()) break;
                 path.push_back(cur->id);
-                if (cur->parent) {
-                    cur = cur->parent;
-                } else if (cur->shadow_host) {
-                    if (composed) {
-                        cur = cur->shadow_host;
-                    } else {
-                        stopped_at_shadow = true;
-                        break;
+                if (scoped) seen.push_back({NodeRef(target), NodeRef(related_at(cur)), cur == target});
+                Node* const up = cur->event_parent();
+                if (cur->shadow_host && !cur->parent) { // from a shadow tree to its host
+                    stopped_at_shadow = !composed && cur == start_root;
+                    if (target->tree_root() == cur) {
+                        stopped_at_shadow = stopped_at_shadow || up == related_at(up);
+                        if (!stopped_at_shadow) target = up;
                     }
-                } else {
-                    break;
+                    if (stopped_at_shadow) break;
                 }
+                cur = up;
             }
             if (!stopped_at_shadow && !is_iframe_event) {
                 path.push_back(kDocNodeId);
                 if (include_win) path.push_back(kWinNodeId);
             }
+            if (scoped) while (seen.size() < path.size()) seen.push_back({NodeRef(target), NodeRef(related_at(nullptr)), false});
         }
     }
 
@@ -4346,12 +4358,38 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     }
     cpath_arr->len = static_cast<u32>(path.size());
     rt->setObjProp(ev, pid_cpath, cpath_val);
-    rt->gcTop = gf_cpath.prev;
+
+    bool closed = false;
+    if (!seen.empty())
+        for (const uint32_t id : path) if (const Node* n = id == kWinNodeId || id == kDocNodeId ? nullptr : find_node(b, id)) closed = closed || n->shadow_closed;
+    const u32 pid_related = rt->internProp("relatedTarget");
+    const auto show_targets = [&](size_t step) {
+        if (seen.empty()) return;
+        const SeenTargets& s = seen[step];
+        rt->setObjProp(ev, b->pid_ev_target, s.target ? wrap_node(b, s.target.get()) : JS_NULL);
+        if (related) rt->setObjProp(ev, pid_related, s.related ? wrap_node(b, s.related.get()) : JS_NULL);
+        if (!closed) return;
+        // composedPath() leaves out the closed trees that the listener is not in
+        Node* const here = path[step] == kWinNodeId || path[step] == kDocNodeId ? nullptr : find_node(b, path[step]);
+        JSVal part = fromPtr(TAG_ARR, rt->newArray(0));
+        GcFrame gf_part{rt->gcTop, &part, 1};
+        rt->gcTop = &gf_part;
+        for (size_t i = 0; i < path.size(); ++i) {
+            bool visible = true;
+            Node* n = path[i] == kWinNodeId || path[i] == kDocNodeId ? nullptr : find_node(b, path[i]);
+            Node* const shown = n ? n->retarget(here) : nullptr;
+            for (; n && visible && n != shown; n = n->tree_root()->shadow_host) visible = !n->tree_root()->shadow_closed;
+            if (visible) rt->arrAppend(asPtr<JSArray>(part), cpath_arr->data[i]);
+        }
+        rt->setObjProp(ev, pid_cpath, part);
+        rt->gcTop = gf_part.prev;
+    };
 
     const double own_ms = rt->callDepth == 0 ? b->listener_limit_ms : 0.0; // not for events that a listener fires
 
     // phase: 1=capture, 2=target, 3=bubble
-    auto invoke_at = [&](uint32_t nid, int phase, bool capture) -> bool {
+    auto invoke_at = [&](size_t step, int phase, bool capture) -> bool {
+        const uint32_t nid = path[step];
         std::vector<ListenerList::Ptr> snap;
         std::vector<JSVal> fns;
         if (auto mit = b->listeners_by_node.find(nid); mit != b->listeners_by_node.end()) {
@@ -4401,6 +4439,8 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             return true;
         }
 
+        if (!seen.empty() && seen[step].at_target) phase = 2;
+        show_targets(step);
         rt->setObjProp(ev, pid_phase, fromNum(static_cast<double>(phase)));
         rt->setObjProp(ev, pid_curr, this_val);
 
@@ -4452,20 +4492,21 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     bool cont = true;
     for (size_t i = path.size(); i-- > 1;) {
         if (b->detached) break;
-        cont = invoke_at(path[i], 1, true);
+        cont = invoke_at(i, 1, true);
         if (!cont) break;
     }
     // Phase 2: Target
     if (cont && !b->detached && !path.empty()) {
-        cont = invoke_at(path[0], 2, true);
-        if (cont && !b->detached) cont = invoke_at(path[0], 2, false);
+        cont = invoke_at(0, 2, true);
+        if (cont && !b->detached) cont = invoke_at(0, 2, false);
     }
-    // Phase 3: Bubble (parent -> ... -> document -> window)
-    if (cont && !b->detached && bubbles) {
+    // Phase 3: Bubble (parent -> ... -> document -> window); the hosts of the target get every event
+    if (cont && !b->detached && (bubbles || !seen.empty())) {
         for (size_t i = 1; i < path.size(); ++i) {
-            if (b->detached || !invoke_at(path[i], 3, false)) { cont = false; break; }
+            if (!bubbles && !seen[i].at_target) continue;
+            if (b->detached || !invoke_at(i, 3, false)) { cont = false; break; }
         }
-        if (cont && !b->detached && is_iframe_event && include_win && !stopped_at_shadow && isTag(roots[4], TAG_OBJ)) {
+        if (cont && bubbles && !b->detached && is_iframe_event && include_win && !stopped_at_shadow && isTag(roots[4], TAG_OBJ)) {
             JSVal dfn = rt->getProp(roots[4], rt->internProp("dispatchEvent"));
             if (isTag(dfn, TAG_FUNC)) {
                 rt->setObjProp(ev, pid_phase, fromNum(3.0));
@@ -4477,8 +4518,16 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
 
     rt->setObjProp(ev, pid_phase, fromNum(0.0));
     rt->setObjProp(ev, pid_curr, JS_NULL);
+    if (!seen.empty() && !b->detached) {
+        show_targets(seen.size() - 1);
+        if (const Node* last = seen.back().target.get(); last && last->tree_root()->shadow_host) { // nothing inside gets out
+            rt->setObjProp(ev, b->pid_ev_target, JS_NULL);
+            if (related) rt->setObjProp(ev, pid_related, JS_NULL);
+        }
+    }
     rt->setObjProp(ev, pid_cpath, JS_NULL);
     run_default_actions();
+    rt->gcTop = gf_cpath.prev;
     pop_gf();
     if (b->dispatch_depth == 1) sync_dirty_webgl(b);
     return handled;
@@ -6791,6 +6840,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     },
     configurable: true
   });
+  Object.defineProperty(ShadowRoot.prototype, 'activeElement', { get() { return _H.__brwsr_active_element(this); }, enumerable: true, configurable: true });
   Element.prototype.attachShadow = function(init) {
     const attached = _shadowOf(this), mode = init && init.mode === 'closed' ? 'closed' : 'open', flags = _ceFlagsOf(this);
     if (flags && flags.noShadow) throw new G.DOMException("Failed to execute 'attachShadow' on 'Element': attachShadow() is disabled by disabledFeatures static field.", 'NotSupportedError');
@@ -6802,7 +6852,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       return attached;
     }
     if (attached && _shadowHosts.has(attached)) return attached;
-    return _setUpShadow(this, _H.__brwsr_attach_shadow(this), mode, !!(init && init.delegatesFocus));
+    return _setUpShadow(this, _H.__brwsr_attach_shadow(this, mode === 'closed'), mode, !!(init && init.delegatesFocus));
   };
   const _setUpShadow = (host, sr, mode, delegatesFocus) => {
     const own = (name, value) => Object.defineProperty(sr, name, { value, writable: true, enumerable: true, configurable: true });
@@ -6849,7 +6899,6 @@ constexpr const char* kWebApiPrelude = R"JS(
       },
       configurable: true
     });
-    sr.activeElement = null;
     sr.getElementById = function(id) {
       return sr.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
     };
@@ -20640,7 +20689,7 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         Node* rn = unwrap_node(rr, th);
         if (!b2 || !rn) return JS_NULL;
         if (b2->doc && b2->doc->focused_node && is_ancestor(rn, b2->doc->focused_node))
-            return wrap_node(b2, b2->doc->focused_node);
+            return wrap_node(b2, b2->doc->focused_node->retarget(rn));
         Node* html = rn->first_element_child();
         if (html) {
             for (const auto& ch : html->children) if (ch->is_element() && ch->tag == "body") return wrap_node(b2, ch.get());
@@ -21694,6 +21743,7 @@ void init_dom_bindings(DomBridge* b) {
             Document* target_doc = host->owner_doc ? static_cast<Document*>(host->owner_doc) : br->doc;
             host->shadow_root = target_doc->create_element("#document-fragment");
             host->shadow_root->shadow_host = host;
+            host->shadow_root->shadow_closed = argc > 1 && isTruthy(a[1]);
             host->shadow_root->set_connected_recursive(host->connected);
             mark_dom_mutated(target_doc, host, true, true);
         }
@@ -21987,10 +22037,12 @@ void init_dom_bindings(DomBridge* b) {
         return wrap_node(br, root);
     }, "__brwsr_new_document"));
 
-    set_hook(b, rt, "__brwsr_active_element", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+    set_hook(b, rt, "__brwsr_active_element", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc || !br->doc->focused_node) return JS_NULL;
-        return wrap_node(br, br->doc->focused_node);
+        const Node* const root = argc ? unwrap_node(r, a[0]) : nullptr; // of a shadow tree
+        Node* const seen = br->doc->focused_node->retarget(root);
+        return root && seen->tree_root() != root ? JS_NULL : wrap_node(br, seen);
     }, "__brwsr_active_element"));
 
     set_hook(b, rt, "__brwsr_focus", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
