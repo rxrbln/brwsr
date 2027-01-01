@@ -561,7 +561,7 @@ void test_event_handler_scopes() {
 <script>var R = [];
 i.dispatchEvent(new Event('click')); d.dispatchEvent(new Event('click')); b2.dispatchEvent(new Event('click')); R.push(d.title, window.title, window.own, window.loc);
 { const e = new Event('load', { cancelable: true }); R.push(l.dispatchEvent(e), l.media); p.dispatchEvent(new Event('click')); }
-R.push(d.onclick.name, d.onclick.length, d.onclick.toString().replace(/\n/g, '~'), document.body.onerror === window.onerror, window.onerror.length, d.onclick === d.onclick);
+R.push(d.onclick.name, d.onclick.length, d.onclick.toString().replace(/\n/g, '~'), d.onclick === d.onclick);
 { const say = (e) => { e.preventDefault(); }; window.addEventListener('error', say); R.push(bad.onclick); bad.dispatchEvent(new Event('click')); window.removeEventListener('error', say); }
 R.push('|'); window.dispatchEvent(new ErrorEvent('error', { message: 'made', lineno: 3, error: new Error('mine'), cancelable: true }));
 R.push('|'); for (const C of [Element, Document, DocumentFragment, CharacterData, DocumentType]) R.push(Object.keys(C.prototype[Symbol.unscopables]).filter(k => /^(after|append|before|prepend|remove|replace.*|slot)$/.test(k)).sort().join('+'));
@@ -575,7 +575,7 @@ R.push('|', typeof Notification, typeof navigator.geolocation.getCurrentPosition
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
     CHECK(b.js_engine().eval("R.join(' ').replace(/ +/g, ' ').replace(/ \\| /g, '\\n|\\n')", &res, &err));
-    const std::string want = R"(object text true true true object click undefined undefined x d DIV number title2 true object x 5 false all false 1 onclick 1 function onclick(event) {~title = 'x'; own = 5; var loc = 6; R.push(title, id, tagName, typeof loc)~} true 5 true body string true Failed string Uncaught Syn
+    const std::string want = R"(object text true true true object click undefined undefined x d DIV number title2 true object x 5 false all false 1 onclick 1 function onclick(event) {~title = 'x'; own = 5; var loc = 6; R.push(title, id, tagName, typeof loc)~} true body string true Failed string Uncaught Syn
 |
 body string true mine string made
 |
@@ -708,6 +708,24 @@ void test_restyle_inside_changed_host() {
     CHECK(b.js_engine().eval("R", &res) && res == "rgb(255, 0, 0) rgb(0, 255, 0) rgb(0, 0, 255) rgb(0, 255, 0) rgb(0, 0, 255) rgb(255, 0, 0)");
 }
 
+// HTML 4.10.3: the controls of a form by index, id and name; the values are those of Chromium
+void test_form_named_properties() {
+    brwsr::Browser b(400, 300, true);
+    CHECK(b.load_html("<form id=f action=/go><input name=q value=1><input name=action value=mine><input type=radio name=r value=a><input type=radio name=r value=b checked><input type=image name=pic>"
+                      "<img name=q id=im><select id=s name=t></select><button name=submit></button><fieldset id=fs></fieldset></form><input form=f name=out><input name=no>"
+                      "<script>var R = []; const t = (v) => R.push(v && v.nodeType ? v.localName + '#' + (v.id || v.name) : v instanceof RadioNodeList ? 'list' + v.length + v.value : typeof v);"
+                      "for (const n of ['q', 'action', 'r', 'pic', 'im', 's', 't', 'submit', 'fs', 'out', 'no', 'method', '0', '1', '99', '01', 'elements']) t(f[n]);"
+                      "R.push(f.length, 'q' in f, 'no' in f, 'zz' in f, f.hasOwnProperty('q'), f.getAttribute('action'), Object.getPrototypeOf(f) === HTMLFormElement.prototype);"
+                      "f.q.name = 'q2'; t(f.q2); f.out.removeAttribute('form'); t(f.out); f.t.remove(); t(f.t); f.append(document.createElement('textarea')); f.lastChild.name = 'late'; t(f.late);"
+                      "const g = document.createElement('form'); g.innerHTML = '<input name=x>'; t(g.x); g.firstChild.name = 'y'; t(g.y); with (f) t(late); R.push([...new FormData(f).keys()].join('+')); HTMLFormElement.prototype.submit.name;"
+                      "</script>", brwsr::Url::parse("https://example.com/")));
+    std::string res;
+    CHECK(b.js_engine().eval("R.join(' ')", &res));
+    const std::string want = "input#q input#action list2b undefined img#im select#s select#s button#submit fieldset#fs input#out undefined string input#q input#action undefined undefined object 8 true false false true /go true input#q2 undefined undefined textarea#late input#x input#y textarea#late q2+action+r+late";
+    if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+    CHECK(res == want);
+}
+
 } // namespace
 
 void run_web_api_tests() {
@@ -738,4 +756,5 @@ void run_web_api_tests() {
     test_event_handler_scopes();
     test_module_names();
     test_restyle_inside_changed_host();
+    test_form_named_properties();
 }

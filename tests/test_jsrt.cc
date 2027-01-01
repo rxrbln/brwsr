@@ -341,7 +341,7 @@ void test_dom_writes() {
 
 void test_inline_handler_gc() {
     Page p("<html><body><div id=a onclick='window.n = 1'><b id=b></b></div><div id=c onclick='window.n = 2'></div>"
-           "<div id=d onclick='window.n = 3'></div></body></html>");
+           "<div id=d onclick='window.n = 3'></div><div id=e onclick='window.n = 3'></div></body></html>");
     // True once the collector has dropped an object made after the call
     auto collect = [&] {
         p.eval("probe = new WeakRef({}); 0");
@@ -352,7 +352,7 @@ void test_inline_handler_gc() {
     p.eval("var probe, junk, dead, fa, fc, b, $ = s => document.getElementById(s); 0");
     p.eval("fa = $('a').onclick; fa.tag = 7; fc = $('c').onclick; fc.tag = 8; b = $('b'); 0");
     p.eval("$('a').remove(); 0"); // from now on only its child is referenced
-    p.eval("dead = new WeakRef($('d')); $('d').dispatchEvent(new Event('click')); $('d').remove(); 0");
+    p.eval("dead = new WeakRef($('d')); $('d').dispatchEvent(new Event('click')); $('d').remove(); $('e').dispatchEvent(new Event('click')); 0"); // rivr keeps the last closure of each function
     CHECK(collect());
     CHECK(collect());
     CHECK(p.expect("[b.parentNode.onclick === fa, b.parentNode.onclick.tag, $('c').onclick === fc, $('c').onclick.tag].join()", "true,7,true,8"));

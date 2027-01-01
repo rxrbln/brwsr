@@ -346,7 +346,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     const bool is_id = (key == "id");
-    if (owner_doc && connected && (is_id || key == "name")) ++owner_doc->_names_gen;
+    if (owner_doc && connected && (is_id || key == "name" || key == "form" || (key == "type" && tag == "input"))) ++owner_doc->_names_gen;
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
     const bool is_iframe_src = is_element() && tag == "iframe" && (key == "src" || key == "srcdoc");
     if (is_iframe_src) {
@@ -383,7 +383,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
 
 void Node::remove_attr(std::string_view name) {
     const bool is_id = ascii_ieq(name, "id");
-    if (owner_doc && connected && (is_id || ascii_ieq(name, "name"))) ++owner_doc->_names_gen;
+    if (owner_doc && connected && (is_id || ascii_ieq(name, "name") || ascii_ieq(name, "form") || (tag == "input" && ascii_ieq(name, "type")))) ++owner_doc->_names_gen;
     const bool is_selected = tag == "option" && ascii_ieq(name, "selected");
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
     if (owner_doc && connected) {

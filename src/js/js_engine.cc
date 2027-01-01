@@ -382,6 +382,7 @@ struct DomBridge {
         std::unordered_map<std::string, std::vector<Node*>> by_name;
     };
     std::unordered_map<uint32_t, NamedElements> window_names;
+    std::unordered_map<uint32_t, NamedElements> form_names; // of forms in the document, by their node id
     std::unordered_map<uint32_t, std::string> crypto_nonces;
     std::unordered_map<uint32_t, std::unique_ptr<Canvas2D>> canvases;
     std::unordered_map<uint32_t, std::unique_ptr<WebGLContext>> webgl_contexts;
@@ -3247,10 +3248,63 @@ JSVal wrap_node(DomBridge* b, Node* n) {
     uint32_t prev_wrapping = b->wrapping_node_id;
     b->wrapping_node_id = n->id;
     JSObject* o = rt->newObject(0, proto);
+    if (n->tag == "form" && n->is_element()) rt->makeHostNamed(o);
     b->bound_objects[o] = {n->id, DomBridge::Bound::Node};
     b->node_wrappers[n->id] = o;
     b->wrapping_node_id = prev_wrapping;
     return fromPtr(TAG_OBJ, o);
+}
+
+// HTML 4.10.3: the controls of a form are its properties, by index, id and name
+bool form_named_property(JSRuntime* rt, JSObject* o, const std::string& name, JSVal* out) {
+    DomBridge* b = get_bridge(rt);
+    const Node* form = b && !b->detached && !name.empty() ? unwrap_node(rt, fromPtr(TAG_OBJ, o)) : nullptr;
+    if (!form) return false;
+    const auto listed = [](const Node& n) { return n.tag != "img" && !(n.tag == "input" && ascii_ieq(n.attr("type"), "image")); };
+    if (name[0] >= '0' && name[0] <= '9') {
+        size_t at = 0;
+        const auto [end, ec] = std::from_chars(name.data(), name.data() + name.size(), at);
+        if (ec != std::errc{} || end != name.data() + name.size() || (name[0] == '0' && name.size() > 1)) return false;
+        for (Node* n : form_controls(form)) {
+            if (!listed(*n) || at--) continue;
+            if (out) *out = wrap_node(b, n);
+            return true;
+        }
+        return false;
+    }
+    DomBridge::NamedElements fresh; // the tree of a form that is not in the document is small, and its changes are not counted
+    DomBridge::NamedElements* names = form->connected ? &b->form_names[form->id] : &fresh;
+    const Document* doc = form->owner_doc;
+    if (!form->connected || names->gen != doc->_names_gen) {
+        names->by_name.clear();
+        const std::vector<Node*> controls = form_controls(form);
+        for (const bool images : {false, true}) { // an <img> counts if there is no control of that name
+            std::unordered_set<std::string> taken;
+            if (images) for (const auto& [key, hits] : names->by_name) taken.insert(key);
+            for (Node* n : controls) {
+                if (images ? n->tag != "img" : !listed(*n)) continue;
+                const std::string id(n->attr("id")), nm(n->attr("name"));
+                if (!id.empty() && !taken.count(id)) names->by_name[id].push_back(n);
+                if (!nm.empty() && nm != id && !taken.count(nm)) names->by_name[nm].push_back(n);
+            }
+        }
+        names->gen = doc->_names_gen;
+    }
+    const auto it = names->by_name.find(name);
+    if (it == names->by_name.end()) return false;
+    if (!out) return true;
+    if (it->second.size() == 1 || it->second[0]->tag == "img") {
+        *out = wrap_node(b, it->second[0]);
+        return true;
+    }
+    JSVal roots[2] = {wrap_node_list(b, std::vector<Node*>(it->second)), JS_UNDEF};
+    GcFrame gf{rt->gcTop, roots, 2};
+    rt->gcTop = &gf;
+    roots[1] = rt->getProp(rt->globalThisVal, rt->internProp("RadioNodeList"));
+    if (isTag(roots[1], TAG_FUNC)) rt->exoticProtos[asPtr<JSArray>(roots[0])] = rt->getProp(roots[1], rt->internProp("prototype"));
+    rt->gcTop = gf.prev;
+    *out = roots[0];
+    return true;
 }
 
 void drop_listener(DomBridge* br, uint32_t nid, uint64_t seq) {
@@ -5323,28 +5377,26 @@ constexpr const char* kWebApiPrelude = R"JS(
     set decoding(v) { _setAttribute(this, 'decoding', String(v || 'auto')); }
     decode() { return Promise.resolve(); }
   }
+  // A control can have the name of any member of its form, so these are not read from the form here
+  const _listedControls = (form) => _H.__brwsr_form_controls(form).filter((el) => el.localName !== 'img' && !(el.localName === 'input' && /^image$/i.test(el.getAttribute('type') || '')));
+  const _formDialog = (form) => _H.__brwsr_ancestor_dialog(form);
   class HTMLFormElement extends HTMLElement {
     get elements() {
-      const list = _H.__brwsr_form_controls(this);
       const col = new HTMLFormControlsCollection();
-      for (let i = 0; i < list.length; i++) {
-        const el = list[i];
-        if (el.localName === 'img' || el.localName === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'image') continue;
-        col.push(el);
-      }
+      for (const el of _listedControls(this)) col.push(el);
       return _populateCollectionNames(col);
     }
-    get length() { return this.elements.length; }
+    get length() { return _listedControls(this).length; }
     submit() {
       if (String(_getAttribute(this, 'method') || '').toLowerCase() === 'dialog') {
-        const dlg = this.closest ? this.closest('dialog[open]') : null;
+        const dlg = _formDialog(this);
         if (dlg && typeof dlg.close === 'function') { dlg.close(); return; }
       }
       if (typeof _H.__brwsr_submit === 'function') _H.__brwsr_submit(this, null, false);
     }
     requestSubmit(submitter) {
       if (String(_getAttribute(this, 'method') || '').toLowerCase() === 'dialog') {
-        const dlg = this.closest ? this.closest('dialog[open]') : null;
+        const dlg = _formDialog(this);
         if (dlg && typeof dlg.close === 'function') {
           const rv = (submitter && submitter.value !== undefined) ? submitter.value : undefined;
           dlg.close(rv);
@@ -11933,7 +11985,7 @@ R"JS(
   class FormData {
     constructor(form) {
       this._e = [];
-      if (form && form.nodeType === 1 && form.querySelectorAll) {
+      if (form instanceof HTMLFormElement) {
         const els = _H.__brwsr_form_controls(form).filter((el) => _faces.has(el) || /^(?:input|textarea|select)$/.test(el.localName));
         for (let i = 0; i < els.length; i++) {
           const el = els[i], face = _faces.get(el);
@@ -18710,9 +18762,9 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
         }
         // No names of CommonJS: libraries that find `module` or `exports` would export there and not here
         static constexpr std::string_view kWrapAsync =
-            "(async function(__rv_exports, __import_meta, __rv_esm_import) {\n";
+            "(async function(__rv_exports, __import_meta, __rv_esm_import) {'use strict';\n";
         static constexpr std::string_view kWrapSync =
-            "(function(__rv_exports, __import_meta, __rv_esm_import) {\n";
+            "(function(__rv_exports, __import_meta, __rv_esm_import) {'use strict';\n";
         static constexpr const char* kIframeModParamNames[] = {
             "window", "self", "globalThis", "document", "location", "parent", "top",
             "frameElement", "history", "performance", "requestAnimationFrame", "cancelAnimationFrame",
@@ -18733,7 +18785,7 @@ JSVal brwsr_esm_import_with_base(JSRuntime* rt, const std::string& base_override
                 iframe_prefix += ", ";
                 iframe_prefix += kIframeModParamNames[pi];
             }
-            iframe_prefix += ") {\n";
+            iframe_prefix += ") {'use strict';\n";
         }
         const std::string_view prefix = in_iframe
             ? std::string_view(iframe_prefix)
@@ -21442,6 +21494,12 @@ void init_dom_bindings(DomBridge* b) {
         br->detached_nodes[n->id] = std::move(frag);
         return wrap_node(br, n);
     }, "__brwsr_parse_fragment"));
+    rt->hostNamedProperty = form_named_property;
+    set_hook(b, rt, "__brwsr_ancestor_dialog", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        while (n && !(n->tag == "dialog" && n->has_attr("open"))) n = n->parent;
+        return n ? wrap_node(get_bridge(r), n) : JS_NULL;
+    }, "__brwsr_ancestor_dialog"));
     set_hook(b, rt, "__brwsr_form_controls", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         const Node* form = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
@@ -27334,6 +27392,7 @@ static void forget_node(DomBridge& b, const Node* n, uint32_t id) {
         }
     }
     b.window_names.clear();
+    b.form_names.clear();
     observe_mutations(b, id, 0, 0);
     b.mse.detach_node(n);
 }
