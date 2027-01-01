@@ -1726,13 +1726,19 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                         std::string_view tail = trim_view(rest.substr(after));
                         bool cond_ok = true;
                         // Optional `layer` / `layer(name)`
+                        SheetImport import;
+                        import.layers_before = sheet.layer_order.size();
                         if (ascii_istarts_with(tail, "layer")) {
                             if (tail.size() == 5 || is_ascii_space(tail[5])) {
+                                import.layered = true;
                                 tail = trim_view(tail.substr(5));
                             } else if (tail[5] == '(') {
                                 size_t close = tail.find(')', 6);
-                                if (close != std::string_view::npos)
+                                if (close != std::string_view::npos) {
+                                    import.layer = normalize_layer_name(tail.substr(6, close - 6));
+                                    import.layered = !import.layer.empty();
                                     tail = trim_view(tail.substr(close + 1));
+                                }
                             }
                         }
                         // Optional `supports(...)`
@@ -1757,7 +1763,10 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                         }
                         if (cond_ok && (tail.empty() || eval_media_query(tail, env))) {
                             std::string resolved = resolve_css_ref(raw_url, base);
-                            if (!resolved.empty()) sheet.imports.push_back(std::move(resolved));
+                            if (!resolved.empty()) {
+                                import.url = std::move(resolved);
+                                sheet.imports.push_back(std::move(import));
+                            }
                         }
                     }
                     continue;
@@ -3349,6 +3358,15 @@ Stylesheet parse_css(std::string_view css, const MediaEnv& env, std::string_view
     parse_rules_into(css, sheet, order, env, 0, {}, anon_layer_id, scopes, {}, base);
     g_namespaces = outer;
     return sheet;
+}
+
+void put_into_layer(Stylesheet& sheet, const std::string& layer) {
+    for (StyleRule& rule : sheet.rules) rule.layer = rule.layer.empty() ? layer : join_layer_name(layer, rule.layer);
+    const std::vector<std::string> inner = std::exchange(sheet.layer_order, {});
+    register_layer(sheet, layer);
+    for (const std::string& name : inner) register_layer(sheet, join_layer_name(layer, name));
+    for (const unsigned char c : layer) sheet.sheet_id = (sheet.sheet_id ^ c) * 1099511628211ULL;
+    sheet.sheet_id |= 1ULL << 63; // not one that the parser gives
 }
 
 Stylesheet parse_css(std::string_view css, float viewport_w, float viewport_h, std::string_view base_url) {

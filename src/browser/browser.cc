@@ -178,6 +178,24 @@ Stylesheet parse_sheet(const HttpResponse& res, Encoding around, const MediaEnv&
     return sheet;
 }
 
+// What says nothing about its encoding has the one of the page or sheet that names it
+std::string sheet_key(const std::string& url, Encoding around) {
+    return "link:" + (around == Encoding::Utf8 ? std::string() : std::string(encoding_name(around)) + " ") + url;
+}
+
+struct SheetFile {
+    std::string key, base_url;
+    const HttpResponse* file;
+    Encoding around;
+    Stylesheet parsed;
+};
+
+void parse_sheets(std::vector<SheetFile>& files, const MediaEnv& env) {
+    const auto parse = [&](size_t i) { files[i].parsed = parse_sheet(*files[i].file, files[i].around, env, files[i].base_url); };
+    if (files.size() > 1) global_thread_pool().parallel_for(files.size(), parse, 8);
+    else if (!files.empty()) parse(0);
+}
+
 // <meta name=referrer>; an unknown value changes nothing
 void parse_referrer_meta(const Node& meta, ReferrerPolicy& policy) {
     if (ReferrerPolicy found{}; parse_referrer_policy(meta.attr("content"), found)) policy = found;
@@ -3779,10 +3797,6 @@ bool Browser::sync_stylesheets() {
     };
 
     struct SheetSlot { bool is_inline = false; std::string text_or_url; std::string key; };
-    // What says nothing about its encoding has the one of the page or sheet that names it
-    const auto link_key = [](const std::string& url, Encoding around) {
-        return "link:" + (around == Encoding::Utf8 ? std::string() : std::string(encoding_name(around)) + " ") + url;
-    };
     std::vector<SheetSlot> sheet_slots;
     std::unordered_map<std::string, HttpRequest> css_reqs;
 
@@ -3814,7 +3828,7 @@ bool Browser::sync_stylesheets() {
                             _failed_sheet_urls.insert(ustr);
                             log_console(std::string("[security] Blocked stylesheet by CSP style-src: ") + ustr);
                         } else {
-                            sheet_slots.push_back({false, ustr, link_key(ustr, _doc->encoding)});
+                            sheet_slots.push_back({false, ustr, sheet_key(ustr, _doc->encoding)});
                             HttpRequest req = page_request(cu, RequestDestination::Style);
                             req.policy.referrer_policy = element_referrer_policy(*node, _referrer_policy);
                             req.policy.csp = redirect_csp(csp, RequestDestination::Style, _js.element_nonce(*node));
@@ -3859,26 +3873,7 @@ bool Browser::sync_stylesheets() {
     auto css_res = missing_css.empty() ? FetchedMap{} : fetch_resources(missing_css, 8);
 
     // Collect uncached external stylesheets (deduplicated by key) for parallel CSS parsing
-    struct ParseJob {
-        std::string key;
-        std::string base_url;
-        const HttpResponse* file;
-        Encoding around;
-        Stylesheet parsed;
-    };
-    auto parse_jobs_batch = [&](std::vector<ParseJob>& jobs) {
-        if (jobs.size() > 1) {
-            global_thread_pool().parallel_for(jobs.size(), [&](size_t i) {
-                jobs[i].parsed = parse_sheet(*jobs[i].file, jobs[i].around, menv, jobs[i].base_url);
-            }, 8);
-        } else if (jobs.size() == 1) {
-            jobs[0].parsed = parse_sheet(*jobs[0].file, jobs[0].around, menv, jobs[0].base_url);
-        }
-        for (auto& pj : jobs) {
-            sheet_cache_put(pj.key, std::move(pj.parsed));
-        }
-    };
-    std::vector<ParseJob> parse_jobs;
+    std::vector<SheetFile> parse_jobs;
     std::unordered_set<std::string> queued_parse_keys;
     for (const auto& slot : sheet_slots) {
         if (_parsed_sheet_cache.find(slot.key) != _parsed_sheet_cache.end()) continue;
@@ -3893,7 +3888,8 @@ bool Browser::sync_stylesheets() {
             _failed_sheet_urls.insert(slot.text_or_url);
         }
     }
-    parse_jobs_batch(parse_jobs);
+    parse_sheets(parse_jobs, menv);
+    for (SheetFile& file : parse_jobs) sheet_cache_put(file.key, std::move(file.parsed));
 
     // Ensure inline stylesheets are parsed and cached before @import expansion
     for (const auto& slot : sheet_slots) {
@@ -3902,97 +3898,103 @@ bool Browser::sync_stylesheets() {
         }
     }
 
-    // CSS Cascade L3/L5: iteratively fetch & parse @import chains (bounded depth <= 8, cycle-safe)
-    constexpr int kMaxImportDepth = 8;
-    std::unordered_set<std::string> seen_import_urls;
-    std::vector<std::string> frontier_keys;
-    frontier_keys.reserve(sheet_slots.size());
-    for (const auto& slot : sheet_slots) {
-        if (!slot.is_inline) seen_import_urls.insert(slot.key);
-        frontier_keys.push_back(slot.key);
-    }
-    for (int depth = 0; depth < kMaxImportDepth && !frontier_keys.empty(); ++depth) {
-        std::vector<HttpRequest> imp_reqs;
-        std::vector<std::pair<std::string, Encoding>> imp_keys;
-        std::vector<std::string> next_frontier;
-        for (const auto& skey : frontier_keys) {
-            const Stylesheet* sh = sheet_cache_get(skey);
-            if (!sh || sh->imports.empty()) continue;
-            for (const auto& raw_imp : sh->imports) {
-                Url iu = Url::parse(raw_imp);
-                if (!iu.valid) {
-                    Url sb = sh->base_url.empty() ? base_url() : Url::parse(sh->base_url);
-                    iu = Url::resolve(sb.valid ? sb : base_url(), raw_imp);
-                }
-                csp_of(0u).upgrade(iu);
-                if (!iu.valid || !is_url_allowed_from(_current_url, iu) || !is_pna_allowed(_current_url, iu) || is_tracker_host(iu.host)) continue;
-                std::string ustr = iu.str();
-                if (!csp_of(0u).allows("style-src-elem", ustr)) {
-                    log_console(std::string("[security] Blocked @import stylesheet by CSP style-src: ") + ustr);
-                    continue;
-                }
-                const Encoding around = sh->encoding == Encoding::None ? _doc->encoding : sh->encoding;
-                std::string ikey = link_key(ustr, around);
-                if (!seen_import_urls.insert(ikey).second) continue;
-                next_frontier.push_back(ikey);
-                if (!sheet_cache_get(ikey) && _failed_sheet_urls.find(ustr) == _failed_sheet_urls.end()) {
-                    imp_keys.emplace_back(ikey, around);
-                    imp_reqs.push_back(page_request(iu, RequestDestination::Style));
-                    if (!sh->base_url.empty()) imp_reqs.back().policy.referrer = sh->base_url;
-                }
-            }
-        }
-        if (!imp_reqs.empty()) {
-            auto imp_res = fetch_resources(imp_reqs, 8);
-            std::vector<ParseJob> imp_jobs;
-            for (size_t i = 0; i < imp_reqs.size(); ++i) {
-                std::string ustr = imp_reqs[i].url.str();
-                auto& [ikey, around] = imp_keys[i];
-                auto it = imp_res.find(ustr);
-                if (it != imp_res.end() && it->second && it->second->ok()) {
-                    _failed_sheet_urls.erase(ustr);
-                    std::string eff_base = it->second->final_url.valid ? it->second->final_url.str() : ustr;
-                    imp_jobs.push_back({std::move(ikey), std::move(eff_base), it->second.get(), around, {}});
-                } else if (it != imp_res.end()) {
-                    _failed_sheet_urls.insert(ustr);
-                }
-            }
-            parse_jobs_batch(imp_jobs);
-        }
-        frontier_keys = std::move(next_frontier);
-    }
-
-    // Emit stylesheets in CSS Cascade order: @import targets BEFORE the importing sheet's own rules
-    std::unordered_set<std::string> active_import_stack;
-    std::function<void(const std::string&, int)> emit_sheet = [&](const std::string& skey, int depth) {
-        if (depth > kMaxImportDepth) return;
-        const Stylesheet* cached = sheet_cache_get(skey);
-        if (!cached) return;
-        if (!active_import_stack.insert(skey).second) return; // cycle guard
-        // Copy imports list before recursing (sheet_cache_get pointer remains stable, but be safe)
-        std::vector<std::string> imps = cached->imports;
-        std::string sbase = cached->base_url;
-        const Encoding around = cached->encoding == Encoding::None ? _doc->encoding : cached->encoding;
-        Stylesheet copy = *cached;
-        for (const auto& raw_imp : imps) {
-            Url iu = Url::parse(raw_imp);
-            if (!iu.valid) {
-                Url sb = sbase.empty() ? base_url() : Url::parse(sbase);
-                iu = Url::resolve(sb.valid ? sb : base_url(), raw_imp);
-            }
-            if (!iu.valid) continue;
-            emit_sheet(link_key(iu.str(), around), depth + 1);
-        }
-        _author_sheets.push_back(std::move(copy));
-        active_import_stack.erase(skey);
-    };
-    for (const auto& slot : sheet_slots) {
-        emit_sheet(slot.key, 0);
-    }
+    add_with_imports(_loaded_sheet_keys, resource_scope(0u), menv, nullptr, true, _author_sheets);
     sheet_cache_trim(_author_sheets.size()); // the sheets of the page were used last
     _fonts_synced = false;
     if (_doc) _doc->resources_dirty = true;
     return true;
+}
+
+// CSS Cascade 5, 2: an imported sheet counts as if it stood where its @import is
+bool Browser::add_with_imports(const std::vector<std::string>& keys, const ResourceScope& scope, const MediaEnv& env, SheetMap* own, bool fetch, std::vector<Stylesheet>& out) {
+    constexpr int kMaxDepth = 8;
+    const auto get = [&](const std::string& key) -> const Stylesheet* {
+        if (!own) return sheet_cache_get(key);
+        const auto it = own->find(key);
+        return it == own->end() ? nullptr : &it->second;
+    };
+    const auto around = [&](const Stylesheet& sheet) { return sheet.encoding == Encoding::None ? scope.doc->encoding : sheet.encoding; };
+    const auto address = [&](const Stylesheet& sheet, const std::string& raw) {
+        if (Url url = Url::parse(raw); url.valid) return url;
+        const Url base = Url::parse(sheet.base_url);
+        return Url::resolve(base.valid ? base : scope.base, raw);
+    };
+    bool complete = true;
+    std::unordered_set<std::string> seen(keys.begin(), keys.end()), refused;
+    std::vector<std::string> level = keys;
+    struct Wanted { std::string key, url; Encoding around; };
+    for (int depth = 0; depth < kMaxDepth && !level.empty(); ++depth) {
+        std::vector<HttpRequest> requests;
+        std::vector<Wanted> wanted;
+        std::vector<std::string> next;
+        for (const std::string& key : level) {
+            const Stylesheet* sheet = get(key);
+            if (!sheet) continue;
+            for (const SheetImport& import : sheet->imports) {
+                const Url url = address(*sheet, import.url);
+                std::string found = sheet_key(url.str(), around(*sheet));
+                if (!url.valid || !seen.insert(found).second) continue;
+                HttpRequest req;
+                if (!scoped_request(scope, url, RequestDestination::Style, RequestMode::NoCors, req)) {
+                    refused.insert(std::move(found));
+                    continue;
+                }
+                if (!get(found) && !_failed_sheet_urls.count(url.str())) {
+                    if (!sheet->base_url.empty()) req.policy.referrer = sheet->base_url;
+                    requests.push_back(std::move(req));
+                    wanted.push_back({found, url.str(), around(*sheet)});
+                }
+                next.push_back(std::move(found));
+            }
+        }
+        if (!requests.empty() && !fetch) complete = false;
+        if (!requests.empty() && fetch) {
+            const FetchedMap fetched = fetch_resources(requests, 8);
+            std::vector<SheetFile> files;
+            for (size_t i = 0; i < requests.size(); ++i) {
+                const auto it = fetched.find(requests[i].url.str());
+                if (it == fetched.end()) continue;
+                const HttpResponse* res = it->second.get();
+                if (res && res->ok()) files.push_back({wanted[i].key, (res->final_url.valid ? res->final_url : requests[i].url).str(), res, wanted[i].around, {}});
+                else _failed_sheet_urls.insert(wanted[i].url);
+            }
+            parse_sheets(files, env);
+            for (SheetFile& file : files) {
+                if (own) own->insert_or_assign(file.key, std::move(file.parsed));
+                else sheet_cache_put(file.key, std::move(file.parsed));
+            }
+        }
+        level = std::move(next);
+    }
+
+    size_t nameless = 0;
+    std::vector<std::string> inside; // the chain of importing sheets
+    const std::function<void(const std::string&, const std::string&)> add = [&](const std::string& key, const std::string& layer) {
+        const Stylesheet* found = refused.count(key) ? nullptr : get(key);
+        if (!found || inside.size() > kMaxDepth || std::find(inside.begin(), inside.end(), key) != inside.end()) {
+            if (layer.empty()) return;
+            put_into_layer(out.emplace_back(), layer); // the layer is there even so
+            return;
+        }
+        inside.push_back(key);
+        Stylesheet sheet = *found;
+        if (!layer.empty()) put_into_layer(sheet, layer);
+        for (const SheetImport& import : found->imports) {
+            if (import.layers_before) { // their order is the one of their names in front of the @import
+                Stylesheet names;
+                names.layer_order.assign(found->layer_order.begin(), found->layer_order.begin() + static_cast<std::ptrdiff_t>(import.layers_before));
+                if (!layer.empty()) put_into_layer(names, layer);
+                out.push_back(std::move(names));
+            }
+            std::string into = !import.layered ? std::string() : !import.layer.empty() ? import.layer : "#import" + std::to_string(nameless++);
+            if (!layer.empty()) into = into.empty() ? layer : layer + "." + into;
+            add(sheet_key(address(*found, import.url).str(), around(*found)), into);
+        }
+        out.push_back(std::move(sheet));
+        inside.pop_back();
+    };
+    for (const std::string& key : keys) add(key, {});
+    return complete;
 }
 
 Browser::ResourceScope Browser::resource_scope(uint32_t frame) {
@@ -6800,7 +6802,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
                         HttpRequest req = page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, element_referrer_policy(*node, client_referrer_policy(client_id)));
                         if (!csp_admits(req, *node)) return true;
                         std::string ustr = req.url.str();
-                        slots.push_back({false, ustr, "link:" + ustr});
+                        slots.push_back({false, ustr, sheet_key(ustr, sdoc->encoding)});
                         css_reqs.push_back(std::move(req));
                         apply_crossorigin(css_reqs.back().policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                     }
@@ -6833,16 +6835,23 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
         st.loaded_sheet_keys.clear();
     }
     const std::string ibase_str = ibase.str();
+    SheetMap parsed;
     for (const auto& slot : slots) {
         if (slot.is_inline) {
-            st.sheets.push_back(parse_css(slot.text_or_url, menv, ibase_str));
+            parsed.try_emplace(slot.key, parse_css(slot.text_or_url, menv, ibase_str));
         } else {
             auto it = css_res.find(slot.text_or_url);
             if (it != css_res.end() && it->second && it->second->ok() && !it->second->body.empty()) {
                 std::string eff_base = it->second->final_url.valid ? it->second->final_url.str() : slot.text_or_url;
-                st.sheets.push_back(parse_sheet(*it->second, sdoc->encoding, menv, eff_base));
+                parsed.try_emplace(slot.key, parse_sheet(*it->second, sdoc->encoding, menv, eff_base));
             }
         }
+    }
+    std::vector<std::string> keys;
+    for (const SheetSlot& slot : slots) keys.push_back(slot.key);
+    if (!add_with_imports(keys, resource_scope(iframe_node->id), menv, &parsed, deadline_ms <= 0 || mono_ms() < deadline_ms, st.sheets)) {
+        st.sheets_synced = false;
+        st.loaded_sheet_keys.clear();
     }
     st.rule_cache.clear();
     sdoc->dirty_style = true;

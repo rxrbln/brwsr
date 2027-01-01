@@ -470,8 +470,8 @@ void test_stylesheet_base_url_and_imports() {
     CHECK(sh.base_url == base);
     CHECK(sh.imports.size() == 2);
     if (sh.imports.size() == 2) {
-        CHECK(sh.imports[0] == "https://www.kernel.org/theme/css/normalize.css");
-        CHECK(sh.imports[1] == "https://www.kernel.org/theme/extra/screen.css");
+        CHECK(sh.imports[0].url == "https://www.kernel.org/theme/css/normalize.css");
+        CHECK(sh.imports[1].url == "https://www.kernel.org/theme/extra/screen.css");
     }
     CHECK(sh.font_faces.size() == 1);
     if (sh.font_faces.size() == 1) {
@@ -7176,6 +7176,24 @@ border-image-repeat: foo -> no)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Cascade 5, 2: @import into a layer, and the order of the layers
+void test_import_layers() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>@layer low, high;
+@import url("data:text/css,%23a{width:10px}%23b{width:10px}%23c{width:10px}%23d{width:10px}") layer(high);
+@import url("data:text/css,%23a{width:20px}%23b{width:20px}@layer in{%23c{width:20px}}%23e{width:20px}") layer(low);
+@import url("data:text/css,%23e{width:30px}%23f{width:30px}") layer;
+@import url("data:text/css,%23g{width:40px}@import url(nothing)") layer(high.sub);
+@import url("data:text/css,%23h{width:50px}%23g{width:50px}@layer low{%23i{width:50px}}");
+#b{width:1px}@layer high{#d{width:2px}#i{width:2px}}@layer low{#f{width:3px}}</style><i id=a></i><i id=b></i><i id=c></i><i id=d></i><i id=e></i><i id=f></i><i id=g></i><i id=h></i><i id=i></i>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('i')].map(e=>{e.style.display='block';return e.id+' '+getComputedStyle(e).width}).join(', '))_", &got, &e);
+    const std::string_view want = R"_(a 10px, b 1px, c 10px, d 2px, e 30px, f 30px, g 50px, h 50px, i 2px)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7492,6 +7510,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_import_layers();
     test_border_image_values();
     test_elliptical_radius_values();
     test_html_in_shadow_tree();

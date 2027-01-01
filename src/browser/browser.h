@@ -450,6 +450,10 @@ private:
     ResourceScope resource_scope(const Node* node);
     bool may_frame(const Node& frame, const Url& client, const Url& url);
     std::vector<ResourceScope> resource_scopes();
+    // Adds the sheets of `keys` to `out`, each behind those that it imports; `own` holds them, null is the cache of the page.
+    // False = some are not there yet, because `fetch` was not allowed
+    using SheetMap = std::unordered_map<std::string, Stylesheet>;
+    bool add_with_imports(const std::vector<std::string>& keys, const ResourceScope& scope, const MediaEnv& env, SheetMap* own, bool fetch, std::vector<Stylesheet>& out);
     bool scoped_request(const ResourceScope& scope, Url url, RequestDestination dest, RequestMode mode, HttpRequest& req);
     bool image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req);
     void attach_images(const ResourceScope& scope);

@@ -600,18 +600,28 @@ struct FontFaceRule {
     bool        valid = true;                          // false if one of them cannot be read
 };
 
+struct SheetImport {
+    std::string url;         // resolved, its media query and supports() hold
+    bool layered = false;
+    std::string layer;       // empty is a nameless one
+    size_t layers_before = 0; // of layer_order, those named in front of it
+};
+
 struct Stylesheet {
     std::vector<StyleRule> rules;
     std::vector<KeyframesRule> keyframes;
     std::vector<FontFaceRule> font_faces;
     std::vector<PropertyRule> properties;
     std::vector<std::string> layer_order; // ordered cascade layers (earliest = lowest normal priority)
-    std::vector<std::string> imports;     // resolved @import URLs (matching active media query)
+    std::vector<SheetImport> imports;
     std::string base_url;                 // base URL of this stylesheet for relative url() resolution
     Encoding encoding = Encoding::None;   // of the file, None for one that is part of a document
     uint64_t sheet_id = 0;
     uint64_t source_hash = 0; // FNV-1a hash of original CSS source text
 };
+
+// The sheet as it counts when it is imported into a layer
+void put_into_layer(Stylesheet& sheet, const std::string& layer);
 
 struct MediaEnv {
     float vw = 1280.0f;
