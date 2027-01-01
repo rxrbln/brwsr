@@ -1322,6 +1322,7 @@ void test_interactive_forms_and_dom_events() {
     if (b.js_engine().available()) {
         CHECK(name_node->get_control_value() == "HeXo");
     }
+    key_press(brwsr::KeyCode::CharA, true);
     key_press(brwsr::KeyCode::CharC, true);
 
     // 3. Tab focus cycling -> textarea (also triggers 'change' on blurred #name)
@@ -1331,7 +1332,7 @@ void test_interactive_forms_and_dom_events() {
     key_press(brwsr::KeyCode::Return);
     key_press(brwsr::KeyCode::CharV, true);
     if (b.js_engine().available()) {
-        CHECK(notes_node->get_control_value() == "init\nHeXo");
+        CHECK(notes_node->get_control_value() == "\nHeXoinit"); // the caret of an untouched field is at its beginning
     }
 
     // 4. Label-for checkbox click + radio group exclusivity

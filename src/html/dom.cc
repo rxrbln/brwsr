@@ -361,6 +361,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             key = lower_buf;
         }
     }
+    if (tag == "input" && key == "type" && !has_text_selection(input_type(*this))) selection_anchor = caret = 0;
     const bool is_id = (key == "id");
     if (owner_doc && connected && (is_id || key == "name" || key == "form" || (key == "type" && tag == "input"))) ++owner_doc->_names_gen;
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
@@ -1175,6 +1176,16 @@ void Node::set_custom_error(std::string_view message) {
     if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Validity);
 }
 
+static std::string with_plain_newlines(std::string_view v) {
+    std::string out;
+    out.reserve(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        out.push_back(v[i] == '\r' ? '\n' : v[i]);
+        if (v[i] == '\r' && i + 1 < v.size() && v[i + 1] == '\n') ++i;
+    }
+    return out;
+}
+
 void Node::set_control_value(std::string_view v) {
     if (!is_element()) return;
     if (tag == "select") {
@@ -1190,7 +1201,10 @@ void Node::set_control_value(std::string_view v) {
         select_option_index(-1);
         return;
     }
-    store_value(tag == "input" ? sanitize_value(*this, v) : std::string(v));
+    std::string now = tag == "input" ? sanitize_value(*this, v) : with_plain_newlines(v);
+    const bool same = now == get_control_value();
+    store_value(std::move(now));
+    if (!same) select_text(SIZE_MAX, SIZE_MAX); // HTML 4.10.11: behind the text
 }
 
 void Node::store_value(std::string v) {
@@ -1199,7 +1213,13 @@ void Node::store_value(std::string v) {
     _form_state->value = std::move(v);
     _form_state->value_dirty = true;
     _form_state->user_edited = false;
-    if (caret_pos > _form_state->value.size()) caret_pos = _form_state->value.size();
+    select_text(selection_anchor, caret);
+}
+
+void Node::select_text(size_t anchor, size_t end) {
+    const size_t size = get_control_value().size();
+    selection_anchor = static_cast<uint32_t>(std::min(anchor, size));
+    caret = static_cast<uint32_t>(std::min(end, size));
 }
 
 bool Node::is_checked() const {
@@ -1274,7 +1294,7 @@ void Node::reset_control() {
     std::string error = _form_state ? std::move(_form_state->custom_error) : std::string(); // a reset leaves it
     _form_state.reset();
     if (!error.empty()) (_form_state = std::make_unique<FormControlState>())->custom_error = std::move(error);
-    caret_pos = 0;
+    select_text(SIZE_MAX, SIZE_MAX);
     if (auto* deps = style_deps(this)) {
         deps->state_changed(*this, StyleState::Checked);
         deps->state_changed(*this, StyleState::Value);

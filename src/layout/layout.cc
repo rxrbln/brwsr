@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "layout/layout.h"
+#include "layout/field_text.h"
 #include "layout/space3d.h"
 #include "abi/utf8.h"
 #include "core/memory_profile.h"
@@ -495,12 +496,6 @@ private:
 
 std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
     return svg_node && svg_node->is_element() ? SvgCloner(svg_node->owner_doc).clone(svg_node) : nullptr;
-}
-
-size_t utf8_codepoint_count(std::string_view s) {
-    size_t cnt = 0;
-    for (unsigned char c : s) if ((c & 0xC0u) != 0x80u) ++cnt;
-    return cnt;
 }
 
 std::string apply_text_transform(std::string s, TextTransform tt) {
@@ -1042,9 +1037,15 @@ struct LayoutCtx {
             rule.x += dx;
             rule.y += dy;
         }
-        box.caret_rect.x += dx;
-        box.caret_rect.y += dy;
+        move_marks(box, dx, dy);
         for (auto& ch : box.children) offset_tree(*ch, dx, dy);
+    }
+
+    static void move_marks(LayoutBox& box, float dx, float dy) {
+        if (!box.marks) return;
+        box.marks->caret.x += dx;
+        box.marks->caret.y += dy;
+        for (Rect& r : box.marks->selected) r.x += dx, r.y += dy;
     }
 
     // Controls shrink to their content and keep it in the middle of their height
@@ -1072,7 +1073,7 @@ struct LayoutCtx {
 
     void shift_content(LayoutBox& b, float dy) const {
         for (auto& run : b.inline_runs) run.rect.y += dy;
-        b.caret_rect.y += dy;
+        move_marks(b, 0.0f, dy);
         for (auto& ch : b.children) offset_tree(*ch, 0.0f, dy);
     }
 
@@ -6187,98 +6188,54 @@ struct LayoutCtx {
             } else {
                 const bool is_btn = (node->tag == "input" &&
                                      (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset")));
-                const bool is_pw = (node->tag == "input" && ascii_ieq(type, "password"));
-                std::string raw_val = is_btn ? button_label(node) : node->get_control_value();
-                const bool showing_placeholder = (!is_btn && raw_val.empty());
-                std::string disp_val = showing_placeholder ? std::string(node->attr("placeholder")) : raw_val;
-                if (is_pw && !showing_placeholder) {
-                    size_t cp = 0;
-                    for (unsigned char c : raw_val) if ((c & 0xC0) != 0x80) ++cp;
-                    disp_val.assign(cp, '*');
+                const auto add_text = [&](std::string text, const Rect& rect, Color color) {
+                    if (text.empty()) return;
+                    InlineRun r;
+                    r.node = node;
+                    r.text = std::move(text);
+                    r.rect = rect;
+                    r.color = color;
+                    r.font_size = st.font_size;
+                    r.font_weight = st.font_weight;
+                    r.font_italic = st.font_italic;
+                    r.letter_spacing = st.letter_spacing;
+                    r.font_family = st.font_family;
+                    r.font_families = st.font_families;
+                    r.visible = st.visible;
+                    box->inline_runs.push_back(std::move(r));
+                };
+                if (is_btn) {
+                    const float lh = line_height_of(st);
+                    add_text(button_label(node), {content_x, content_y, content_w, lh}, st.color);
+                    box->content_box.h = lh;
+                    return;
                 }
-                float lh = line_height_of(st);
+                const bool area = node->tag == "textarea";
+                const FieldText field(*node, st, fonts, content_w);
                 Color text_col = st.color;
-                if (showing_placeholder) {
+                if (field.placeholder) {
                     const ComputedStyle* own = st.placeholder_style.get();
                     text_col = own ? own->color : kPlaceholderColor;
                     if (own) text_col.a = static_cast<uint8_t>(std::lround(static_cast<float>(text_col.a) * (own->visible ? own->opacity : 0.0f)));
                 }
-                if (node->tag == "textarea") {
-                    // Split multi-line textarea content on '\n'
-                    size_t start = 0;
-                    int line_idx = 0;
-                    size_t caret_byte = std::min(node->caret_pos, raw_val.size());
-                    float caret_x = content_x;
-                    float caret_y = content_y;
-                    while (true) {
-                        size_t nl = disp_val.find('\n', start);
-                        size_t end = (nl == std::string::npos) ? disp_val.size() : nl;
-                        std::string line = disp_val.substr(start, end - start);
-                        float ly = content_y + static_cast<float>(line_idx) * lh;
-                        if (!line.empty()) {
-                            InlineRun r;
-                            r.node = node;
-                            r.text = line;
-                            r.rect = {content_x, ly, content_w, lh};
-                            r.color = text_col;
-                            r.font_size = st.font_size;
-                            r.font_family = st.font_family;
-                            r.font_families = st.font_families;
-                            r.visible = st.visible;
-                            box->inline_runs.push_back(std::move(r));
-                        }
-                        if (!showing_placeholder && caret_byte >= start && caret_byte <= end) {
-                            std::string prefix = line.substr(0, caret_byte - start);
-                            caret_x = content_x + fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
-                            caret_y = ly;
-                        }
-                        if (nl == std::string::npos) break;
-                        start = nl + 1;
-                        ++line_idx;
-                    }
-                    if (node->focused && !node->has_attr("disabled")) {
-                        box->has_caret = true;
-                        box->caret_rect = {caret_x, caret_y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
-                    }
-                    // HTML §4.10.11: honor explicit <textarea rows="N"> attribute (e.g. rows="1" on search boxes).
-                    int ta_rows = 2;
-                    if (node->has_attr("rows")) {
-                        float parsed_rows = 0.0f;
-                        if (parse_float(node->attr("rows"), parsed_rows) && parsed_rows >= 1.0f) {
-                            ta_rows = std::clamp(static_cast<int>(parsed_rows), 1, 200);
-                        }
-                    }
-                    box->content_box.h = std::max(lh * static_cast<float>(ta_rows), static_cast<float>(line_idx + 1) * lh);
-                } else {
-                    if (!disp_val.empty()) {
-                        InlineRun r;
-                        r.node = node;
-                        r.text = disp_val;
-                        r.rect = {content_x, content_y, content_w, lh};
-                        r.color = text_col;
-                        r.font_size = st.font_size;
-                        r.font_family = st.font_family;
-                        r.font_families = st.font_families;
-                        r.visible = st.visible;
-                        box->inline_runs.push_back(std::move(r));
-                    }
-                    if (!is_btn && node->focused && !node->has_attr("disabled")) {
-                        size_t caret_byte = std::min(node->caret_pos, raw_val.size());
-                        std::string prefix;
-                        if (is_pw) {
-                            size_t cp = 0;
-                            for (size_t i = 0; i < caret_byte; ++i)
-                                if ((static_cast<unsigned char>(raw_val[i]) & 0xC0) != 0x80) ++cp;
-                            prefix.assign(cp, '*');
-                        } else {
-                            prefix = raw_val.substr(0, caret_byte);
-                        }
-                        float cx = content_x + fonts.measure_text(prefix, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
-                        box->has_caret = true;
-                        box->caret_rect = {cx, content_y + 1.0f, 1.5f, std::max(10.0f, lh - 2.0f)};
-                    }
-                    box->content_box.h = lh;
+                // An <input> has no scroll container around its text, which is only as far to the left as it must be
+                const float end = field.lines.empty() ? 0.0f : field.lines[0].w + 2.0f;
+                const float left = area ? 0.0f : std::clamp(node->scroll_left, 0.0f, std::max(0.0f, end - content_w));
+                for (size_t i = 0; i < field.lines.size(); ++i) {
+                    const FieldText::Line& line = field.lines[i];
+                    add_text(field.shown.substr(line.from, line.to - line.from),
+                             {content_x + line.x - left, content_y + static_cast<float>(i) * field.line_h, std::max(content_w - line.x, line.w), field.line_h}, text_col);
                 }
+                if (node->focused && !node->has_attr("disabled")) {
+                    box->marks = std::make_unique<LayoutBox::FieldMarks>();
+                    box->marks->selected = field.marks(std::min(node->selection_anchor, node->caret), std::max(node->selection_anchor, node->caret));
+                    if (node->selection_anchor == node->caret) box->marks->caret = field.caret(node->caret);
+                    move_marks(*box, content_x - left, content_y);
+                }
+                // HTML 4.10.11: as high as its rows, whatever it contains
+                float rows = area ? 2.0f : 1.0f;
+                if (area && (!parse_float(node->attr("rows"), rows) || rows < 1.0f)) rows = 2.0f;
+                box->content_box.h = field.line_h * std::floor(rows);
             }
             }();
         } else if (is_gauge(node)) {
@@ -6771,6 +6728,7 @@ struct LayoutCtx {
                     run.rect.x -= sx;
                     run.rect.y -= sy;
                 }
+                move_marks(*box, -sx, -sy);
                 for (auto& ch : box->children) {
                     if (ch->style.position != Position::Fixed)
                         offset_tree(*ch, -sx, -sy);

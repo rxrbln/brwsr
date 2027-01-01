@@ -286,16 +286,6 @@ bool is_absolute_url(std::string_view s) {
     return true;
 }
 
-size_t utf16_units(std::string_view s) {
-    size_t n = 0;
-    for (const char c : s) {
-        const auto u = static_cast<unsigned char>(c);
-        n += (u & 0xC0) != 0x80;
-        n += u >= 0xF0;
-    }
-    return n;
-}
-
 std::optional<size_t> length_attr(const Node& n, std::string_view name) {
     std::string_view s = trim_view(n.attr_lower(name));
     eat(s, '+');
@@ -581,6 +571,32 @@ bool is_invalid(const Node& n) {
     bool any = false;
     walk_nodes(const_cast<Node*>(&n), false, [&](Node* c) { any = any || (c->is_element() && bad(c)); });
     return any;
+}
+
+size_t utf16_units(std::string_view s) {
+    size_t n = 0;
+    for (const char c : s) {
+        const auto u = static_cast<unsigned char>(c);
+        n += (u & 0xC0) != 0x80;
+        n += u >= 0xF0;
+    }
+    return n;
+}
+
+size_t byte_of_unit(std::string_view s, double unit) {
+    double at = 0.0;
+    size_t i = 0;
+    while (i < s.size()) {
+        const std::string_view c = char_at(s, i);
+        at += c.size() == 4 ? 2.0 : 1.0;
+        if (at > unit) break;
+        i += c.size();
+    }
+    return i;
+}
+
+bool has_text_selection(InputType type) {
+    return type == InputType::Text || type == InputType::Search || type == InputType::Url || type == InputType::Tel || type == InputType::Password;
 }
 
 std::string_view room_for(const Node& control, std::string_view value, std::string_view text) {

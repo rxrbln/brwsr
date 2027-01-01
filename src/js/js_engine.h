@@ -370,6 +370,7 @@ public:
     // What a form sends, after its "formdata" event; false if it is sent by a script of that event already
     bool form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out);
     void close_dialog_of(Node* form, Node* submitter);
+    void field_selected(Node* field, bool some); // queues "selectionchange", and "select" if some text is selected
     bool validate_form(Node* form); // and tells the user what is wrong
     bool dispatch_submit_event(Node* form, Node* submitter = nullptr);
     // To the target of info.changed; false if a script stopped the default action

@@ -345,6 +345,7 @@ public:
     Node* open_datalist_node() const { return _open_datalist; }
     Node* open_picker_node() const { return _open_picker; }
     std::string selected_text() const;
+    std::string selected_field_text() const; // of the focused text field, never of a password
     const std::vector<Rect>& selection_highlight_rects() const { return _selection_rects; }
     bool contenteditable_caret_rect(Rect& out) const;
     const Url& current_url() const { return _current_url; }
@@ -656,7 +657,12 @@ private:
     void reset_form(NodeRef form);
     void commit_change(NodeRef control);
     void show_validation_message(NodeRef control, const std::string& message); // none if it is empty
-    void position_caret_at(Node* node, float doc_x, float doc_y);
+    size_t field_position(Node* field, float x, float y); // what is at this place of the page
+    void select_in_field(NodeRef field, size_t anchor, size_t caret);
+    void reveal_caret(Node& field);
+    void drag_in_field(float x, float y);
+    bool edit_field(NodeRef field, size_t from, size_t to, std::string_view text, const char* input_type);
+    void handle_field_key(NodeRef field, const InputEvent& ev);
     bool select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const;
 
     struct DomPoint {
@@ -1016,6 +1022,11 @@ private:
     Node* _mousedown_node = nullptr;
     Node* _scrubbing_media = nullptr;
     Node* _dragging_range = nullptr;
+    NodeRef _dragging_field;                         // whose text is being selected
+    enum class SelectBy : uint8_t { Character, Word, Line };
+    SelectBy _field_unit = SelectBy::Character;
+    size_t _field_from = 0, _field_to = 0;           // the unit that was pressed
+    float _caret_column = -1.0f;                     // where Up and Down go to; below 0: where the caret is
     Node* _open_select = nullptr;
     int   _open_select_hover = -1;
     Node* _open_datalist = nullptr;
