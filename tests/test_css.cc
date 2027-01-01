@@ -3708,6 +3708,108 @@ void test_boxes_beside_floats() {
 34 0 20 300 20)_");
 }
 
+// CSS Flexbox 9.8; the answers are those of Chromium
+void test_offsets_by_percentages() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;width:700px;font:16px/20px Arial}div{margin-bottom:5px}i{position:relative;top:30%;width:10px;height:10px;display:inline-block}s{position:relative;top:30%;display:block;height:10px;width:10px}span{min-width:5px}</style>
+<div style="display:flex"><span>a<i></i></span></div>
+<div style="display:inline-flex"><span>a<i></i></span></div>
+<div style="display:flex;height:50px"><span>a<i></i></span></div>
+<div style="display:flex;height:50px;align-items:start"><span>a<i></i></span></div>
+<div style="display:flex;flex-wrap:wrap"><span>a<i></i></span><span style="height:40px"></span></div>
+<div style="display:flex"><span>a<s></s></span><span style="height:80px"></span></div>
+<div style="display:flex;flex-direction:column"><span>a<s></s></span></div>
+<div style="display:flex;flex-direction:column;height:90px"><span>a<s></s></span></div>
+<div style="display:flex;flex-direction:column;height:90px"><span style="flex:1">a<s></s></span></div>
+<div style="display:grid"><span>a<s></s></span></div>
+<div style="display:grid"><span>a<i></i></span><span style="align-self:start">a<i></i></span></div>
+<div style="display:grid;height:60px"><span>a<i></i></span></div>
+<div>a<i></i></div>
+<div style="min-height:50px">a<i></i></div>
+<div style="display:flex"><s></s></div>
+<div style="display:flex;height:40px"><s></s></div>
+<div style="display:grid"><s></s></div>
+<div style="display:grid;grid-template-rows:40px"><s></s></div>
+<div style="display:flex"><span style="display:flex">a<s></s></span></div>
+<div style="display:flex"><span><span>a<i></i></span></span></div>
+<div style="position:relative;height:50px"><span style="position:absolute;top:0;bottom:0">a<s></s></span></div>
+<div style="position:relative;height:30px"><span style="position:absolute">a<s></s></span></div>
+<table style="height:60px;border-spacing:0"><tr><td style="padding:0">a<s></s></table>
+<div style="display:flex"><span>a<s style="bottom:20%;top:auto"></s></span></div>
+<div style="display:flex"><s style="position:static;top:0"><s style="height:50%"></s></s></div>
+<div style="display:flex;flex-direction:column;height:90px"><span>a<s style="top:0;height:50%"></s></span></div>
+<div style="display:flex;flex-direction:column;height:90px"><span style="flex:none">a<s style="height:50%"></s></span></div>
+<div style="display:flex;flex-direction:column"><span style="flex:none">a<s style="height:50%"></s></span></div>
+<div style="display:flex;flex-direction:column;min-height:90px"><span>a<s style="height:50%"></s></span></div>
+<div style="display:flex;flex-direction:column;height:90px"><s></s><s style="height:50%"></s></div>
+<div style="display:flex;flex-direction:column;height:90px"><span style="display:flex"><s></s><s style="height:50%"></s></span></div>
+<div style="display:grid;grid-template-rows:auto 1fr;height:90px"><s></s><s></s></div>
+<div style="display:grid;grid-template-rows:20px;align-items:center"><s style="height:auto">a</s></div>)_",
+        R"_([...document.querySelectorAll('i,s,span')].map((e,i)=>{const r=e.getBoundingClientRect(),p=e.closest('body>*').getBoundingClientRect();return i+' '+[r.x-p.x,r.y-p.y,r.width,r.height].map(v=>Math.round(v*10)/10).join(' ')}).join('\n'))_", R"_(0 0 0 18.9 20
+1 8.9 11 10 10
+2 0 0 18.9 20
+3 8.9 11 10 10
+4 0 0 18.9 50
+5 8.9 20 10 10
+6 0 0 18.9 20
+7 8.9 5 10 10
+8 0 0 18.9 40
+9 8.9 17 10 10
+10 18.9 0 5 40
+11 0 0 10 80
+12 0 44 10 10
+13 10 0 5 80
+14 0 0 700 30
+15 0 20 10 10
+16 0 0 700 30
+17 0 29 10 10
+18 0 0 700 90
+19 0 47 10 10
+20 0 0 700 30
+21 0 29 10 10
+22 0 0 700 20
+23 8.9 11 10 10
+24 0 20 700 20
+25 8.9 25 10 10
+26 0 0 700 60
+27 8.9 23 10 10
+28 8.9 5 10 10
+29 8.9 5 10 10
+30 0 0 10 10
+31 0 12 10 10
+32 0 3 10 10
+33 0 12 10 10
+34 0 0 18.9 20
+35 8.9 6 10 10
+36 0 0 18.9 20
+37 0 1 18.9 17
+38 8.9 11 10 10
+39 0 0 10 50
+40 0 35 10 10
+41 0 0 10 30
+42 0 20 10 10
+43 0 53 10 10
+44 0 0 10 30
+45 0 14 10 10
+46 0 0 10 10
+47 0 3 10 5
+48 0 0 700 20
+49 0 20 10 10
+50 0 0 700 20
+51 0 26 10 10
+52 0 0 700 20
+53 0 20 10 0
+54 0 0 700 20
+55 0 20 10 0
+56 0 27 10 10
+57 0 37 10 45
+58 0 0 700 10
+59 0 3 10 10
+60 10 3 10 5
+61 0 3 10 10
+62 0 34 10 10
+63 0 6 10 20)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11732,6 +11834,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_offsets_by_percentages();
     test_boxes_beside_floats();
     test_content_of_low_buttons();
     test_fit_content_in_narrow_boxes();

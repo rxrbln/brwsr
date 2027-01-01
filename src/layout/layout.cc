@@ -805,16 +805,13 @@ struct LayoutCtx {
     }
 
     static bool has_pct_height(const ComputedStyle& s) {
-        auto is_pct = [](const Length& l) {
-            return l.unit == Length::Unit::Percent || (l.unit == Length::Unit::Calc && l.calc_pct != 0.0f);
-        };
-        return is_pct(s.height) || is_pct(s.min_height) || is_pct(s.max_height);
+        return is_pct_len(s.height) || is_pct_len(s.min_height) || is_pct_len(s.max_height);
     }
 
     static bool has_pct_height_descendant(const LayoutBox& b, int depth = 0) {
         if (depth > 8) return false;
         for (const auto& ch : b.children) {
-            if (has_pct_height(ch->style)) return true;
+            if (has_pct_height(ch->style) || has_pct_offset(ch->style)) return true;
             if ((ch->style->height.is_auto() || ch->style->display == Display::Flex ||
                  ch->style->display == Display::InlineFlex || ch->style->display == Display::Grid ||
                  ch->style->display == Display::InlineGrid) &&
@@ -825,12 +822,16 @@ struct LayoutCtx {
         return false;
     }
 
+    static bool has_pct_offset(const ComputedStyle& s) {
+        return s.position == Position::Relative && (is_pct_len(s.top) || is_pct_len(s.bottom));
+    }
+
     // Percentages that were auto, and are not when b is stretched even if that leaves it as high as it is
     bool awaits_height(const LayoutBox& b) const {
         const bool items = is_flex_or_grid(b.style->display);
         for (const auto& ch : b.children) {
             if (is_out_of_flow(ch->style)) continue;
-            if (!ch->inline_fragment && has_pct_height(ch->style)) return true;
+            if ((!ch->inline_fragment && has_pct_height(ch->style)) || has_pct_offset(ch->style)) return true;
             if ((ch->inline_fragment || (items && ch->style->height.is_auto())) && awaits_height(*ch)) return true;
         }
         return false;
@@ -859,7 +860,7 @@ struct LayoutCtx {
              b.node->tag == "canvas" || b.node->tag == "iframe"))
             return true;
         for (const auto& ch : b.children) {
-            if (has_pct_height(ch->style)) return true;
+            if (has_pct_height(ch->style) || has_pct_offset(ch->style)) return true;
         }
         return false;
     }
@@ -4456,9 +4457,9 @@ struct LayoutCtx {
                     if (ci.node->is_text()) continue;
                     // When inflexible (grow==0 && shrink==0) and already laid out at natural height,
                     // skip any redundant forced-height pass.
-                    if (ci.laid && !ci.has_def_basis && ci.grow == 0.0f && ci.shrink == 0.0f) continue;
+                    if (ci.laid && !ci.has_def_basis && ci.grow == 0.0f && ci.shrink == 0.0f && !(base_h >= 0.0f && awaits_height(*ci.laid))) continue;
                     bool needs_forced = (has_main_h || ci.has_def_basis) &&
-                                        (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f);
+                                        (!ci.laid || std::fabs(target_h[i] - ci.laid->border_box.h) > 0.5f || (base_h >= 0.0f && awaits_height(*ci.laid)));
                     if (needs_forced) {
                         if (ci.laid && target_h[i] >= ci.laid->border_box.h && !box_depends_on_forced_h(*ci.laid)) {
                             // Growing block/leaf box whose layout does not depend on forced height: stretch in-place
@@ -5768,7 +5769,7 @@ struct LayoutCtx {
             }
             // CSS Grid 6.2: percentages refer to the area once its height is known
             const ComputedStyle& own = style_of(pl.node);
-            if (!pl.needs_sg_row_pass2 && std::fabs(pl.given_h - cell_h) > 0.5f && (relative_to_container(own.height) || relative_to_container(own.min_height) || relative_to_container(own.max_height))) {
+            if (!pl.needs_sg_row_pass2 && std::fabs(pl.given_h - cell_h) > 0.5f && (relative_to_container(own.height) || relative_to_container(own.min_height) || relative_to_container(own.max_height) || has_pct_offset(own))) {
                 pl.pending_abs.clear();
                 pl.pending_fixed.clear();
                 auto* saved_a = std::exchange(cur_pending_abs, &pl.pending_abs);
