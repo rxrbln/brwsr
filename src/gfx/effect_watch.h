@@ -35,12 +35,15 @@ public:
         s.moved = _now;
     }
 
+    double used() const { return _used; } // of `area`, by the last paint
+
     // For one call of build_display_list(). `area` is what all textures may take, and `most` what one does, in px of the page.
     OwnLayer start(double area, double most) {
         std::erase_if(_seen, [this](const auto& s) { return s.second.paint != _paint; }); // gone since the last one
         ++_paint;
         _rest_at = kNever;
         _area = area;
+        _used = 0.0;
         _most = most;
         const bool places = std::any_of(_seen.begin(), _seen.end(), [this](const auto& s) { return _now - s.second.placed < kRest; });
         return {[this](const LayoutBox& box) { return changes(box); }, places};
@@ -109,6 +112,7 @@ private:
             const double px = std::min(_most, static_cast<double>(box.border_box.w) * static_cast<double>(box.border_box.h));
             if (px > _area) return OwnKind::None;
             _area -= px;
+            _used += px;
         }
         _rest_at = std::min(_rest_at, s.changed + kRest);
         return _now - s.scaled < kRest ? OwnKind::Scales : _now - s.moved < kRest ? OwnKind::Moves : OwnKind::Plain;
@@ -116,7 +120,7 @@ private:
 
     std::unordered_map<uint64_t, Seen> _seen;
     uint64_t _paint = 0;
-    double   _now = 0.0, _rest_at = kNever, _area = 0.0, _most = 0.0;
+    double   _now = 0.0, _rest_at = kNever, _area = 0.0, _most = 0.0, _used = 0.0;
 };
 
 } // namespace brwsr

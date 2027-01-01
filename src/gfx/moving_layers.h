@@ -18,4 +18,7 @@ DrawCmd pop_move_cmd();
 // something that moves in another way: that and each such box go to out.layers.
 void split_moving_layers(std::vector<DrawCmd> cmds, DisplayList& out);
 
+// The reverse for a window of w x h px into the page, scrolled by `scroll`, in its coordinates. Boxes that move are still marked.
+void flatten_layers(DisplayList& list, float scroll, float w, float h);
+
 } // namespace brwsr

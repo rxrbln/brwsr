@@ -1019,8 +1019,13 @@ void test_filled_blank_frames() {
     CHECK(p.expect(p.eval("loads.filter(l => l === 'c').length"), "1"));
     p.browser.update();
     for (const char* id : {"a", "b", "c"}) {
-        const auto& image = p.browser.document()->get_element_by_id(id)->media_image;
-        CHECK(image && image->rgba.size() == 200u * 100u * 4u && image->rgba[4 * (10 * 200 + 150) + 1] == 255 && image->rgba[4 * (10 * 200 + 150)] == 0);
+        const auto shown = p.browser.document()->get_element_by_id(id)->iframe_doc->shown;
+        brwsr::SoftwareRenderer r;
+        brwsr::FontEngine fonts;
+        r.resize(200, 100);
+        if (shown) r.render(*shown, fonts);
+        const uint8_t* px = r.pixels() + 4 * (10 * 200 + 150);
+        CHECK(shown && px[1] == 255 && px[0] == 0);
     }
     p.eval("a.contentDocument.querySelector('.x').style.height = '40px'; b.src = 'data:text/html,<p class=x>new'; 0");
     p.settle();

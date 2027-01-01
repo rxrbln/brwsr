@@ -630,12 +630,11 @@ void Browser::show_animated_effects(AnimationTick& t, const Node* n, const Compu
     t.keep_layout = t.keep_layout && show_effects(n, _old_effects, st, *t.at.layout, t.moves);
 }
 
-// Boxes of frames are drawn into the page
-void Browser::note_placed(const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
-    if (!_on_gpu || n->owner_doc != _doc.get()) return;
-    if (!same_place(old, st)) _effect_watch.placed(n->id, LayoutBox::NotGenerated);
+void Browser::note_placed(EffectWatch& watch, const Node* n, const ComputedStyle& old, const ComputedStyle& st) {
+    if (!_on_gpu) return;
+    if (!same_place(old, st)) watch.placed(n->id, LayoutBox::NotGenerated);
     const auto part = [&](const auto& before, const auto& now, LayoutBox::Generated which) {
-        if (before && now && before != now && !same_place(*before, *now)) _effect_watch.placed(n->id, which);
+        if (before && now && before != now && !same_place(*before, *now)) watch.placed(n->id, which);
     };
     part(old.before_style, st.before_style, LayoutBox::Before);
     part(old.after_style, st.after_style, LayoutBox::After);
@@ -643,7 +642,7 @@ void Browser::note_placed(const Node* n, const ComputedStyle& old, const Compute
 
 void Browser::show_animated(AnimationTick& t, const Node* n, const ComputedStyle& old, ComputedStyle& st) {
     if (st == old) return;
-    note_placed(n, old, st);
+    note_placed(t.at.frame ? _iframes.find(t.at.frame)->second.watch : _effect_watch, n, old, st);
     t.changed = true;
     const Color color = st.color;
     st.color = old.color;
@@ -1091,6 +1090,7 @@ void Browser::restyle_frame(Document& doc, IframeState& st, const MediaEnv& env,
     if (!st.styles.empty() && !doc.dirty_style && doc.has_subtree_dirty_style) {
         update_styles(doc, st.sheets, env, st.styles, &st.rule_cache, &roots, [&](const Node* n, const ComputedStyle* old_style, const ComputedStyle* new_style) {
             if (new_style && !doc.resources_dirty && wants_images(n, old_style, *new_style, st.images, st.attempted_images)) doc.resources_dirty = true;
+            if (old_style && new_style) note_placed(st.watch, n, *old_style, *new_style);
             const bool fades = new_style && new_style->transition && !fresh && !(sheets_came && old_style && !old_style->transition); // as in the page
             if (old_style && (fades || _transitions.count(n))) snap(n, *old_style);
         });

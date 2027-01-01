@@ -25,6 +25,7 @@
 namespace brwsr {
 
 struct Image;
+struct DisplayList;
 struct Document;
 struct Node;
 
@@ -293,7 +294,7 @@ struct Node {
     std::unique_ptr<Node> template_content;
     AdoptedSheets adopted_sheets; // of its shadow root
 
-    // Live pixel backing shared by <canvas> (2D/WebGL), <video> frames, and <iframe> snapshots
+    // Live pixel backing shared by <canvas> (2D/WebGL) and <video> frames
     std::shared_ptr<Image> media_image;
     std::shared_ptr<Document> iframe_doc;
     uint32_t iframe_nav_gen = 0;
@@ -539,6 +540,7 @@ struct Document {
     LayoutFlag dirty_layout;
     uint64_t layout_round = 2; // goes up by 2 with each layout
     bool dirty_paint = true;
+    std::shared_ptr<const DisplayList> shown; // of a frame: what its window shows, for the painter of the element
     // Counts how often it was set, for what is kept as long as the style sheets are the same
     class CountedFlag {
     public:

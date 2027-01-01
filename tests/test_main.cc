@@ -1640,8 +1640,12 @@ void test_observers_webfonts_and_iframes() {
 
     // Check rendered iframe pixels (#10b981 = 16,185,129)
     const brwsr::Node* fr = b.document()->get_element_by_id("fr");
-    CHECK(fr && fr->media_image && fr->media_image->valid() && fr->media_image->width == 100 && fr->media_image->height == 50);
-    CHECK(fr->media_image->rgba[0] == 0x10 && fr->media_image->rgba[1] == 0xb9 && fr->media_image->rgba[2] == 0x81);
+    CHECK(fr && fr->iframe_doc && fr->iframe_doc->shown);
+    brwsr::SoftwareRenderer frame;
+    brwsr::FontEngine frame_fonts;
+    frame.resize(100, 50);
+    if (fr && fr->iframe_doc && fr->iframe_doc->shown) frame.render(*fr->iframe_doc->shown, frame_fonts);
+    CHECK(frame.pixels()[0] == 0x10 && frame.pixels()[1] == 0xb9 && frame.pixels()[2] == 0x81);
 
     if (std::string s; b.js_engine().available()) CHECK(b.js_engine().eval("window.__again.join()", &s) && s == "1,1");
 

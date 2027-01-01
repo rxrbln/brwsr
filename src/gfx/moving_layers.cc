@@ -150,6 +150,7 @@ private:
     void enter_move(const MoveParams& m) {
         Outer outer{_motion, _state, _scopes};
         _outer.push_back(std::move(outer));
+        if (m.own != OwnKind::None && _groups) return; // what has effects is one picture
         _piece = kNone;
         if (m.own != OwnKind::None) { // the clips and transforms around it stay
             if (_parts.size() < kMaxParts) _motion.own = std::max(_motion.own, m.own);
@@ -165,6 +166,7 @@ private:
 
     void leave_move() {
         if (_outer.empty()) return;
+        if (_motion != _outer.back().motion) _piece = kNone;
         _motion = _outer.back().motion;
         _state = _outer.back().state;
         _scopes = std::move(_outer.back().scopes);
@@ -319,6 +321,42 @@ DrawCmd pop_move_cmd() {
     DrawCmd cmd;
     cmd.op = DrawOp::PopMove;
     return cmd;
+}
+
+void flatten_layers(DisplayList& list, float scroll, float w, float h) {
+    std::vector<DrawCmd> out;
+    const Rect window{0.0f, 0.0f, w, h};
+    if (!list.clear_color.transparent()) DisplayList::fill_rect_into(out, window, list.clear_color);
+    const auto add = [&](std::vector<DrawCmd>& cmds, float shift) {
+        float to[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, shift};
+        if (shift != 0.0f) DisplayList::push_transform_into(out, to, {0.0f, -shift, w, h});
+        size_t groups = 0;
+        for (DrawCmd& c : cmds) {
+            if (c.op == DrawOp::PushTransform || c.op == DrawOp::PushLayer) ++groups;
+            else if (c.op == DrawOp::PopTransform || c.op == DrawOp::PopLayer) groups -= groups > 0;
+            else if (c.op == DrawOp::PopClip && !out.empty() && out.back().op == DrawOp::PushClip) {
+                out.pop_back();
+                continue;
+            } else if (!groups && !is_push(c.op) && !is_pop(c.op)) {
+                const Rect r = cmd_ink_bounds(c);
+                if (rect_intersect({r.x, r.y + shift, r.w, r.h}, window).empty()) continue;
+            }
+            out.push_back(std::move(c));
+        }
+        if (shift != 0.0f) DisplayList::pop_transform_into(out);
+    };
+    add(list.cmds, -scroll);
+    for (MovingLayer& l : list.layers) {
+        if (l.has_clip) DisplayList::push_clip_into(out, {l.clip_rect.x, l.clip_rect.y - scroll, l.clip_rect.w, l.clip_rect.h}, 0.0f);
+        if (l.own != OwnKind::None) out.push_back(push_own_cmd(l.own));
+        add(l.cmds, l.shift(scroll));
+        if (l.own != OwnKind::None) out.push_back(pop_move_cmd());
+        if (l.has_clip) DisplayList::pop_clip_into(out);
+    }
+    list.cmds = std::move(out);
+    list.layers.clear();
+    list.clear_color = Color::clear();
+    list.content_height = h;
 }
 
 void split_moving_layers(std::vector<DrawCmd> cmds, DisplayList& out) {

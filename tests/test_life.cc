@@ -1132,12 +1132,19 @@ void test_frame_fragment_navigation() {
         };
         const Node* frame = b.document()->get_element_by_id("f");
         const Document* doc = frame->iframe_doc.get();
-        auto pixel = [&](int y) { return frame->media_image->rgba[static_cast<size_t>(y * frame->media_image->width + 250) * 4u + 1u]; };
+        auto at_x250 = [&](int y, size_t channel) {
+            SoftwareRenderer r;
+            FontEngine fonts;
+            r.resize(300, 150);
+            r.render(*frame->iframe_doc->shown, fonts);
+            return r.pixels()[static_cast<size_t>(y * 300 + 250) * 4u + channel];
+        };
+        auto pixel = [&](int y) { return at_x250(y, 1); };
         auto still = [&]() { return frame->iframe_doc.get() == doc && b.current_url().str() == at && !b.can_go_back(); };
         eval("var w = document.getElementById('f').contentWindow, d = w && w.document");
         click(20);
         CHECK(still() && doc->url_hash == "b" && b.scroll_y() == 0.0f);
-        CHECK(pixel(20) == 0 && frame->media_image->rgba[(20u * 300u + 250u) * 4u] == 255); // #b is at the top now
+        CHECK(pixel(20) == 0 && at_x250(20, 0) == 255); // #b is at the top now
         if (scripts) {
             CHECK(eval("w.location.hash + ' ' + w.scrollY + ' ' + d.getElementById('b').getBoundingClientRect().top") == "#b 1040 0");
             CHECK(eval("w.log").find("undefined>b") != std::string::npos && eval("w.log").find("scroll1040") != std::string::npos);
