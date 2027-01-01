@@ -636,7 +636,7 @@ void paint_text_shadows(const InlineRun* runs, size_t n, std::vector<DrawCmd>& o
             DrawCmd cmd = text_cmd(runs[i]);
             cmd.rect.x += sh->x;
             cmd.rect.y += sh->y;
-            cmd.color = cmd.lines.under_color = cmd.lines.through_color = sh->color.value_or(runs[i].color);
+            cmd.color = cmd.lines.under_color = cmd.lines.through_color = cmd.lines.over_color = sh->color.value_or(runs[i].color);
             if (sh->blur <= 0.0f) cmd.opacity = op;
             out.push_back(std::move(cmd));
         }
@@ -1050,6 +1050,7 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             out.push_back(out.back());
             out.back().color = run.ink->stroke_color.value_or(run.color);
             out.back().stroke = run.ink->stroke;
+            out.back().lines = {};
             if (const std::string* order = st.svg.find("paint-order"); order && order->starts_with("stroke")) std::swap(out.back(), out[out.size() - 2]);
         }
     }

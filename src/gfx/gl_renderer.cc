@@ -13,6 +13,7 @@
 #include "gfx/shape_math.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
+#include "gfx/text_lines.h"
 #include "gfx/tile_cache.h"
 
 #include <algorithm>
@@ -1516,7 +1517,12 @@ struct GlRenderer::Impl {
                 const float baseline = r.y * gs + leading + fm.ascent;
                 const float spacing = cmd.letter_spacing * line_scale;
                 const uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
-                float spaced = 0.0f, x1 = x0;
+                const TextLinePieces lines = text_line_pieces(cmd, {x0, baseline, fm.ascent, size, line_scale, snap}, fonts);
+                auto fill_lines = [&](const std::vector<LinePiece>& pieces) {
+                    for (const LinePiece& p : pieces) fill({p.rect.x * ig, p.rect.y * ig, p.rect.w * ig, p.rect.h * ig}, p.color, CornerRadii::uniform(p.radius * ig), cmd.opacity);
+                };
+                fill_lines(lines.below);
+                float spaced = 0.0f;
                 auto flush_glyphs = [&]() {
                     if (glyph_quad_scratch.empty()) return;
                     gpu_accel.draw_glyph_quads(atlas_tex, glyph_quad_scratch.data(), glyph_quad_scratch.size(), atlas_r8, cmd.opacity);
@@ -1527,7 +1533,6 @@ struct GlRenderer::Impl {
                 for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
                                                               cmd.font_families.get())) {
                     const float pen_x = x0 + sg.x + spaced;
-                    x1 = std::max(x0, pen_x + sg.advance);
                     spaced += spacing;
                     const AtlasEntry& e = get_glyph(fonts, sg.codepoint, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
                                                     cmd.font_families.get());
@@ -1563,14 +1568,7 @@ struct GlRenderer::Impl {
                 }
                 if (use_gpu) flush_glyphs();
 
-                const float thick = cmd.lines.used_thickness(cmd.font_size) * line_scale;
-                auto line = [&](float y, Color c) {
-                    const float h = std::max(1.0f, snap_px(thick));
-                    if (snap) fill({std::floor(x0), snap_px(y), std::ceil(x1) - std::floor(x0), h}, c, {}, cmd.opacity);
-                    else fill({x0 * ig, y * ig, (x1 - x0) * ig, h * ig}, c, {}, cmd.opacity);
-                };
-                if (cmd.lines.under) line(baseline + cmd.lines.under_y(cmd.font_size) * line_scale, cmd.lines.under_color);
-                if (cmd.lines.through) line(baseline + TextLines::through_y(fm.ascent, thick), cmd.lines.through_color);
+                fill_lines(lines.above);
                 break;
             }
             case DrawOp::Image: {

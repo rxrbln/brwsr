@@ -288,4 +288,6 @@ void line_breaks(std::string_view text, std::vector<LineBreak>& out) {
     }
 }
 
+bool is_ideographic(uint32_t c) { return c < 0x110000 && properties(c).line == Line::ID; }
+
 } // namespace brwsr

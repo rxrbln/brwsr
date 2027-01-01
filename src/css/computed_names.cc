@@ -368,6 +368,7 @@ private:
             out.clear();
             if (const std::string line = get("text-decoration-line"); line != "none") add(out, line);
             if (const std::string thickness = get("text-decoration-thickness"); thickness != "auto") add(out, thickness);
+            if (const std::string style = get("text-decoration-style"); style != "solid") add(out, style);
             add(out, get("text-decoration-color"));
         } else if (prop == "text-wrap") {
             const std::string mode = get("text-wrap-mode"), style = get("text-wrap-style");
@@ -413,7 +414,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "padding-right", "padding-top", "perspective", "perspective-origin", "pointer-events", "position", "right", "rotate", "row-gap", "scale", "scroll-behavior",
             "scroll-margin-block-end", "scroll-margin-block-start", "scroll-margin-inline-end", "scroll-margin-inline-start", "scroll-padding-block-end",
             "scroll-padding-block-start", "scroll-padding-inline-end", "scroll-padding-inline-start", "scrollbar-width", "tab-size", "table-layout", "text-align",
-            "text-align-last", "text-decoration-color", "text-decoration-line", "text-indent", "text-overflow", "text-shadow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
+            "text-align-last", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-indent", "text-overflow", "text-shadow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
             "transform", "transform-origin", "transform-style", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
             "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "writing-mode", "z-index", "-webkit-line-clamp", "-webkit-text-fill-color",
             "-webkit-text-stroke-color", "-webkit-text-stroke-width"};

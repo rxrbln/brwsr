@@ -2130,9 +2130,18 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return true;
         }
         if (prop == "text-decoration-line") {
-            out = st.underline && st.line_through ? "underline line-through" : st.underline ? "underline" : st.line_through ? "line-through" : "none";
+            out.clear();
+            for (const auto& [on, name] : {std::pair{st.underline, "underline"}, {st.overline, "overline"}, {st.line_through, "line-through"}})
+                if (on) out += (out.empty() ? "" : " ") + std::string(name);
+            if (out.empty()) out = "none";
             return true;
         }
+        if (prop == "text-decoration-style") {
+            static constexpr const char* kNames[] = {"solid", "double", "dotted", "dashed", "wavy"};
+            out = kNames[static_cast<size_t>(st.decoration_style)];
+            return true;
+        }
+        if (prop == "text-decoration-skip-ink") { out = st.skip_ink ? "auto" : "none"; return true; }
         if (prop == "text-decoration-color") { out = fmt_color(st.decoration_color_set ? st.decoration_color : st.color); return true; }
         if (prop == "text-box" || prop == "text-box-trim" || prop == "text-box-edge") {
             using Line = TextBoxEdge::Line;
@@ -6108,7 +6117,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     const std::string& t = n->tag;
     // Layout gives these boxes or their contents a style of their own
     if (t == "input" || t == "select" || t == "textarea" || t == "svg" || new_style.display == Display::Table) return false;
-    const bool lines = old_style.underline || old_style.line_through || new_style.underline || new_style.line_through;
+    const bool lines = old_style.underline || old_style.line_through || old_style.overline || new_style.underline || new_style.line_through || new_style.overline;
     const bool text = old_style.color != new_style.color || lines;
     // List markers have the color only, vertical text has no background
     const bool background = old_style.background != new_style.background;
@@ -6146,6 +6155,9 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
         rest.color = new_style.color;
         rest.underline = new_style.underline;
         rest.line_through = new_style.line_through;
+        rest.overline = new_style.overline;
+        rest.skip_ink = new_style.skip_ink;
+        rest.decoration_style = new_style.decoration_style;
         rest.decoration_color_set = new_style.decoration_color_set;
         rest.decoration_color = new_style.decoration_color;
         rest.decoration_thickness = new_style.decoration_thickness;
@@ -6354,6 +6366,7 @@ bool Browser::recolor_boxes(const Recolored& changed) {
             move(run.node, run.color);
             move(run.lines.under_from, run.lines.under_color);
             move(run.lines.through_from, run.lines.through_color);
+            move(run.lines.over_from, run.lines.over_color);
         }
         for (const auto& ch : box->children) todo.push_back(ch.get());
     }

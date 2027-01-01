@@ -269,6 +269,8 @@ enum class PropId : uint16_t {
     TextDecorationLine,
     TextDecorationColor,
     TextDecorationThickness,
+    TextDecorationStyle,
+    TextDecorationSkipInk,
     TextUnderlineOffset,
     TextBox,
     TextBoxTrim,

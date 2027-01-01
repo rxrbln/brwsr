@@ -4,6 +4,7 @@
 
 #include "browser/browser.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -69,9 +70,67 @@ void test_ink_values() {
     CHECK(p.says("t('-webkit-text-stroke: initial; text-shadow: 1px 1px; text-shadow: inherit')", "none/0px rgb(255, 0, 0)"));
 }
 
+// The red pixels from x0 to x1 in a row, as ranges
+std::string reds(Page& p, int y, int x0, int x1) {
+    p.b.update();
+    p.b.render_software();
+    std::string out;
+    int from = -1;
+    for (int x = x0; x <= x1; ++x) {
+        const uint8_t* c = p.b.software_renderer().pixels() + (static_cast<size_t>(y) * 300u + static_cast<size_t>(std::min(x, 299))) * 4u;
+        const bool red = x < x1 && c[0] > 200 && c[1] < 120 && c[2] < 120;
+        if (red && from < 0) from = x;
+        if (red || from < 0) continue;
+        out += (out.empty() ? "" : " ") + std::to_string(from) + "-" + std::to_string(x);
+        from = -1;
+    }
+    return out;
+}
+
+void test_lines() {
+    Page p("<style>body { margin: 0; color: #00f } div { position: absolute; left: 10px; font: 40px/40px monospace; height: 40px; text-decoration: underline #f00 } b { font-weight: 400 }</style>"
+           "<div style='top: 0'>a<b>g</b>a</div><div style='left: 110px; top: 0; text-decoration-skip-ink: none'>aga</div><div style='left: 210px; top: 14px; text-decoration: overline double #f00'>aa</div>"
+           "<div style='top: 50px; text-decoration: dotted underline #f00'>aaa</div><div style='left: 110px; top: 50px; text-decoration: dashed underline #f00'>aaa</div><div style='left: 210px; top: 50px; text-decoration: wavy underline #f00'>aaa</div>"
+           "<div style='top: 100px; text-decoration: double line-through #f00'>███</div><div style='left: 110px; top: 100px; text-decoration: underline #f00 20px; text-underline-offset: -20px'>██</div>"
+           "<div id=o style='left: 210px; top: 100px; text-decoration: overline underline line-through #f00'>aaa</div>");
+    const struct { int y, x0; const char* want; } kRows[] = {
+        {35, 0, ""}, {36, 0, "10-35 58-82"}, {39, 0, "10-35 58-82"}, {40, 0, ""}, {37, 100, "110-150 154-182"}, // around the descender, and below the text
+        {1, 200, ""}, {2, 200, "210-258"}, {5, 200, "210-258"}, {6, 200, ""}, {7, 200, "210-258"}, {10, 200, "210-258"}, {11, 200, ""},
+        {85, 0, ""}, {88, 0, "10-14 18-21 25-29 33-37 40-44 48-52 55-59 63-67 71-74 78-82"}, {90, 0, ""},
+        {85, 100, ""}, {86, 100, "110-118 123-131 136-144 148-156 161-169 174-182"}, {89, 100, "110-118 123-131 136-144 148-156 161-169 174-182"}, {90, 100, ""},
+        {119, 0, ""}, {120, 0, "10-82"}, {123, 0, "10-82"}, {124, 0, ""}, {125, 0, "10-82"}, {128, 0, "10-82"}, {129, 0, ""}, // above the text
+        {110, 100, ""}, {120, 100, ""}, {130, 100, ""}, {122, 200, "210-282"}, {136, 200, "210-282"}};
+    for (const auto& r : kRows) {
+        const std::string got = reds(p, r.y, r.x0, r.x0 + 100);
+        if (got != r.want) std::fprintf(stderr, "  row %d from %d got: %s\n", r.y, r.x0, got.c_str());
+        CHECK(got == r.want);
+    }
+    // The wave goes up and down, and its edges are soft
+    CHECK(p.is(224, 86, 0xFF0000, 60) && p.is(243, 86, 0xFF0000, 60) && p.is(233, 86, 0xFFFFFF) && p.is(218, 92, 0xFF0000, 60) && p.is(224, 92, 0xFFFFFF, 60));
+    // Another style without another layout
+    CHECK(p.says("o.style.textDecorationLine = 'overline'; o.style.textDecorationStyle = 'double'", "double") && reds(p, 122, 200, 300).empty() && reds(p, 136, 200, 300).empty());
+}
+
+void test_line_values() {
+    Page p("<p id=t></p>");
+    const struct { const char *set, *kept, *used; } kValues[] = {
+        {"overline underline", "underline overline", "underline overline rgb(0, 0, 0)"}, {"underline underline", "", "rgb(0, 0, 0)"}, {"none underline", "", "rgb(0, 0, 0)"},
+        {"wavy", "wavy", "wavy rgb(0, 0, 0)"}, {"underline solid wavy", "", "rgb(0, 0, 0)"}, {"underline dotted red 2px", "underline 2px dotted red", "underline 2px dotted rgb(255, 0, 0)"}};
+    for (const auto& v : kValues) {
+        const std::string js = std::string("t.style.textDecoration = ''; t.style.textDecoration = '") + v.set + "'; ";
+        CHECK(p.says(js + "String(t.style.textDecoration !== '')", *v.kept ? "true" : "false"));
+        CHECK(p.says("getComputedStyle(t).textDecoration", v.used));
+    }
+    CHECK(p.says("t.style.cssText = 'text-decoration: overline double; text-decoration-skip-ink: none'; const s = getComputedStyle(t); [s.textDecorationLine, s.textDecorationStyle, s.textDecorationSkipInk, s.textDecorationThickness].join()",
+                 "overline,double,none,auto"));
+    CHECK(p.says("['-style: wobbly', '-skip-ink: some', '-line: blink none', '-style: dashed', '-skip-ink: all', '-line: overline line-through'].map(d => CSS.supports('text-decoration' + d)).join()", "false,false,false,true,false,true"));
+}
+
 } // namespace
 
 void run_text_paint_tests() {
     test_ink();
     test_ink_values();
+    test_lines();
+    test_line_values();
 }

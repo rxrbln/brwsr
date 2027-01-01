@@ -508,16 +508,21 @@ enum class ListStyle : uint8_t {
 };
 
 // The lines that text shows, its own and those of the elements around it
+enum class TextLineStyle : uint8_t { Solid, Double, Dotted, Dashed, Wavy };
+
 struct TextLines {
     static constexpr float kAuto = -1e9f;
-    bool  under = false, through = false;
-    Color under_color, through_color;
+    bool  under = false, through = false, over = false;
+    bool  skip_ink = true; // the lines below the text leave room for its descenders
+    TextLineStyle under_style = TextLineStyle::Solid, through_style = TextLineStyle::Solid, over_style = TextLineStyle::Solid;
+    Color under_color, through_color, over_color;
     const Node* under_from = nullptr; // whose text color it is, if none was given
     const Node* through_from = nullptr;
+    const Node* over_from = nullptr;
     float thickness = kAuto, offset = kAuto; // px
 
     bool operator==(const TextLines&) const = default;
-    bool any() const { return under || through; }
+    bool any() const { return under || through || over; }
     // From the baseline down; CSS leaves the automatic values to the browser
     float used_thickness(float font_size) const { return std::max(1.0f, std::floor(thickness == kAuto ? font_size * 0.1f : thickness + 0.5f)); }
     float under_y(float font_size) const { return offset != kAuto ? offset : std::max(1.0f, std::ceil((thickness == kAuto ? font_size * 0.1f : thickness) * 0.5f)); }
@@ -692,6 +697,9 @@ struct ComputedStyle {
     bool          caption_below = false; // caption-side: bottom
     bool          underline = false;
     bool          line_through = false;
+    bool          overline = false;
+    bool          skip_ink = true; // text-decoration-skip-ink
+    TextLineStyle decoration_style = TextLineStyle::Solid;
     bool          decoration_color_set = false; // else it is `color`
     Color         decoration_color;
     float         decoration_thickness = TextLines::kAuto;

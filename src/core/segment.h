@@ -32,4 +32,7 @@ struct LineBreak {
 // Appends each place inside `text` where a line may or must end; the end of the text is not one
 void line_breaks(std::string_view text, std::vector<LineBreak>& out);
 
+// Ideographs and what is set like them (line breaking class ID)
+bool is_ideographic(uint32_t c);
+
 } // namespace brwsr

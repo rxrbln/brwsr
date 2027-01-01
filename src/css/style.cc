@@ -1653,6 +1653,47 @@ void copy_corners(ComputedStyle& st, const ComputedStyle& from, PropId pid) {
     st.corners.set(c);
 }
 
+bool line_style_of(std::string_view w, TextLineStyle& out) {
+    static constexpr std::string_view kNames[] = {"solid", "double", "dotted", "dashed", "wavy"};
+    for (size_t i = 0; i < std::size(kNames); ++i)
+        if (ascii_ieq(w, kNames[i])) { out = static_cast<TextLineStyle>(i); return true; }
+    return false;
+}
+
+// The words of text-decoration-line, each only once and `none` alone
+struct LineWords {
+    bool under = false, over = false, through = false, blink = false, none = false;
+    bool take(std::string_view w) {
+        if (none) return false;
+        if (ascii_ieq(w, "none")) return !(under || over || through || blink) && (none = true);
+        for (const auto& [name, on] : {std::pair<std::string_view, bool*>{"underline", &under}, {"overline", &over}, {"line-through", &through}, {"blink", &blink}})
+            if (ascii_ieq(w, name)) return !std::exchange(*on, true);
+        return false;
+    }
+};
+
+// The text-decoration shorthand; empty parts are not in it
+struct DecorationParts {
+    LineWords words;
+    std::string_view style, color, thickness;
+};
+
+bool split_decoration(std::string_view val, DecorationParts& out) {
+    const auto once = [](std::string_view& to, std::string_view tok) { return to.empty() && (to = tok, true); };
+    const auto tokens = split_css_tokens(val);
+    for (const std::string_view tok : tokens) {
+        TextLineStyle style;
+        Color c;
+        Length l;
+        const bool ok = out.words.take(tok) ? true
+                      : line_style_of(tok, style) ? once(out.style, tok)
+                      : ascii_ieq(tok, "auto") || ascii_ieq(tok, "from-font") || (parse_length(tok, l) && !l.is_intrinsic()) ? once(out.thickness, tok)
+                      : (ascii_ieq(tok, "currentcolor") || parse_color_or_current(tok, Color{}, c)) && once(out.color, tok);
+        if (!ok) return false;
+    }
+    return !tokens.empty();
+}
+
 uint8_t synthesis_bit(PropId pid) {
     return pid == PropId::FontSynthesisWeight ? kSynthWeight : pid == PropId::FontSynthesisStyle ? kSynthStyle : kSynthSmallCaps;
 }
@@ -1956,9 +1997,11 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::TabSize: inherit(&S::tab_size, &S::tab_size_px); break;
     case PropId::CaptionSide: inherit(&S::caption_below); break;
     case PropId::TextDecoration:
-        reset(&S::underline, &S::line_through, &S::decoration_color_set, &S::decoration_color, &S::decoration_thickness);
+        reset(&S::underline, &S::line_through, &S::overline, &S::decoration_style, &S::decoration_color_set, &S::decoration_color, &S::decoration_thickness);
         break;
-    case PropId::TextDecorationLine: reset(&S::underline, &S::line_through); break;
+    case PropId::TextDecorationLine: reset(&S::underline, &S::line_through, &S::overline); break;
+    case PropId::TextDecorationStyle: reset(&S::decoration_style); break;
+    case PropId::TextDecorationSkipInk: inherit(&S::skip_ink); break;
     case PropId::TextDecorationColor: reset(&S::decoration_color_set, &S::decoration_color); break;
     case PropId::TextDecorationThickness: reset(&S::decoration_thickness); break;
     case PropId::TextUnderlineOffset: inherit(&S::underline_offset); break;
@@ -2974,6 +3017,17 @@ bool known_keyword(PropId pid, std::string_view val) {
         return parse_font_synthesis(val, off);
     }
     case PropId::FontSynthesisWeight: case PropId::FontSynthesisStyle: case PropId::FontSynthesisSmallCaps: return any({"auto", "none"});
+    case PropId::TextDecoration: {
+        DecorationParts parts;
+        return split_decoration(val, parts);
+    }
+    case PropId::TextDecorationStyle: return any({"solid", "double", "dotted", "dashed", "wavy"});
+    case PropId::TextDecorationSkipInk: return any({"auto", "none"});
+    case PropId::TextDecorationLine: {
+        LineWords words;
+        const auto tokens = split_css_tokens(val);
+        return !tokens.empty() && std::all_of(tokens.begin(), tokens.end(), [&](std::string_view w) { return words.take(w); });
+    }
     case PropId::TextBox: case PropId::TextBoxTrim: case PropId::TextBoxEdge: {
         uint8_t trim;
         TextBoxEdge edge;
@@ -4313,29 +4367,23 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::CaptionSide: st.caption_below = ascii_ieq(val, "bottom"); break;
     case PropId::TextDecoration:
     case PropId::TextDecorationLine: {
-        bool under = false, through = false, current = true;
-        Color c;
-        float thick = TextLines::kAuto;
-        for (std::string_view tok : split_css_tokens(val)) {
-            Length l;
-            if (ascii_ieq(tok, "underline")) under = true;
-            else if (ascii_ieq(tok, "line-through")) through = true;
-            else if (ascii_ieq(tok, "none") || ascii_ieq(tok, "overline") || ascii_ieq(tok, "blink")) continue;
-            else if (pid == PropId::TextDecorationLine) return;
-            else if (ascii_ieq(tok, "solid") || ascii_ieq(tok, "double") || ascii_ieq(tok, "dotted") || ascii_ieq(tok, "dashed") || ascii_ieq(tok, "wavy") ||
-                     ascii_ieq(tok, "auto") || ascii_ieq(tok, "from-font") || ascii_ieq(tok, "currentcolor")) continue;
-            else if (parse_color_or_current(tok, st.color, c)) current = false;
-            else if (parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic()) thick = std::max(0.0f, l.resolve(fp, fp, root_font, vw, vh));
-            else return;
-        }
-        st.underline = under;
-        st.line_through = through;
+        DecorationParts parts;
+        if (!split_decoration(val, parts)) return;
+        st.underline = parts.words.under;
+        st.line_through = parts.words.through;
+        st.overline = parts.words.over;
         if (pid == PropId::TextDecorationLine) break;
-        st.decoration_color_set = !current;
-        st.decoration_color = c;
-        st.decoration_thickness = thick;
+        Length l;
+        st.decoration_color = Color{};
+        st.decoration_color_set = !parts.color.empty() && !ascii_ieq(parts.color, "currentcolor") && parse_color_or_current(parts.color, st.color, st.decoration_color);
+        const bool sized = !parts.thickness.empty() && parse_length(parts.thickness, l, fp, root_font, vw, vh) && !l.is_auto();
+        st.decoration_thickness = sized ? std::max(0.0f, l.resolve(fp, fp, root_font, vw, vh)) : TextLines::kAuto;
+        st.decoration_style = TextLineStyle::Solid;
+        line_style_of(parts.style, st.decoration_style);
         break;
     }
+    case PropId::TextDecorationStyle: line_style_of(val, st.decoration_style); break;
+    case PropId::TextDecorationSkipInk: st.skip_ink = !ascii_ieq(val, "none"); break;
     case PropId::TextDecorationColor: {
         Color c;
         const bool current = ascii_ieq(val, "currentcolor");
@@ -6478,6 +6526,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.tab_size_px = from.tab_size_px;
     st.caption_below = from.caption_below;
     st.underline_offset = from.underline_offset;
+    st.skip_ink = from.skip_ink;
     st.color_scheme = from.color_scheme;
     st.dark = from.dark;
     st.text_ink = from.text_ink;
@@ -7191,6 +7240,7 @@ TextLines text_lines(const StyleMap& styles, const Node* node, const ComputedSty
         const Color c = st.decoration_color_set ? st.decoration_color : st.color;
         if (st.underline && !out.under) {
             out.under = true;
+            out.under_style = st.decoration_style;
             out.under_color = c;
             out.under_from = from;
             out.thickness = st.decoration_thickness;
@@ -7199,16 +7249,27 @@ TextLines text_lines(const StyleMap& styles, const Node* node, const ComputedSty
         if (st.line_through && !out.through) {
             if (!out.any()) out.thickness = st.decoration_thickness;
             out.through = true;
+            out.through_style = st.decoration_style;
             out.through_color = c;
             out.through_from = from;
+        }
+        if (st.overline && !out.over) {
+            if (!out.any()) out.thickness = st.decoration_thickness;
+            out.over = true;
+            out.over_style = st.decoration_style;
+            out.over_color = c;
+            out.over_from = from;
         }
         return st.float_mode == FloatMode::None && st.position != Position::Absolute && st.position != Position::Fixed &&
                st.display != Display::InlineBlock && st.display != Display::InlineFlex && st.display != Display::InlineGrid;
     };
+    if (own) out.skip_ink = own->skip_ink;
     if (own && !add(node, *own)) return out;
     for (const Node* n = node; n; n = style_parent(n)) {
         const auto it = styles.find(n);
-        if (it != styles.end() && !add(n, it->second)) break;
+        if (it == styles.end()) continue;
+        if (n == node || (node->is_text() && n == node->parent)) out.skip_ink = own ? out.skip_ink : it->second.skip_ink;
+        if (!add(n, it->second)) break;
     }
     return out;
 }
@@ -7221,6 +7282,9 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.svg = from.svg;
     to.underline = from.underline;
     to.line_through = from.line_through;
+    to.overline = from.overline;
+    to.skip_ink = from.skip_ink;
+    to.decoration_style = from.decoration_style;
     to.decoration_color_set = from.decoration_color_set;
     to.decoration_color = from.decoration_color;
     to.decoration_thickness = from.decoration_thickness;

@@ -12,6 +12,7 @@
 #include "gfx/pixel_ops.h"
 #include "gfx/shape_math.h"
 #include "gfx/svg.h"
+#include "gfx/text_lines.h"
 
 #include <algorithm>
 #include <cmath>
@@ -719,14 +720,15 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
     const float baseline = r.y + leading + fm.ascent;
     const int baseline_i = static_cast<int>(snap_px(baseline));
     const bool has_rclip = !sf.rclips.empty();
-    float spacing = 0.0f, span_w = 0.0f;
+    float spacing = 0.0f;
+    const TextLinePieces lines = text_line_pieces(cmd, {r.x, baseline, fm.ascent, font_size, sf.scale, true}, fonts);
+    for (const LinePiece& p : lines.below) draw_fill_rect(sf, p.rect, p.color, CornerRadii::uniform(p.radius), cmd.opacity);
     const float k = font_size / std::clamp(font_size, kMinGlyphPx, kMaxGlyphPx);
 
     for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic, cmd.font_families.get())) {
         const GlyphBitmap& g = fonts.glyph(sg.codepoint, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                            cmd.font_families.get());
         const float pen_x = r.x + sg.x + spacing;
-        span_w = std::max(0.0f, sg.x + spacing + sg.advance);
         spacing += letter_spacing;
         if (k != 1.0f) {
             draw_scaled_glyph(sf, g, snap_px(pen_x), static_cast<float>(baseline_i), k, cmd.color, text_a);
@@ -756,11 +758,7 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
         }
     }
 
-    const float thick = cmd.lines.used_thickness(cmd.font_size) * sf.scale, line_h = std::max(1.0f, std::round(thick));
-    if (cmd.lines.under)
-        draw_fill_rect(sf, {r.x, snap_px(baseline + cmd.lines.under_y(cmd.font_size) * sf.scale), span_w, line_h}, cmd.lines.under_color, CornerRadii::zero(), cmd.opacity);
-    if (cmd.lines.through)
-        draw_fill_rect(sf, {r.x, snap_px(baseline + TextLines::through_y(fm.ascent, thick)), span_w, line_h}, cmd.lines.through_color, CornerRadii::zero(), cmd.opacity);
+    for (const LinePiece& p : lines.above) draw_fill_rect(sf, p.rect, p.color, CornerRadii::uniform(p.radius), cmd.opacity);
 }
 
 // Applies the per-image colour filters to premultiplied pixels.
