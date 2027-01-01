@@ -6270,6 +6270,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 eval_content_value(content_expr, counters, node, st);
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
             if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
+            node->shows_alt = node->lacks_picture() && !node->attr("alt").empty() && !st.content_image();
 
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
             // The element itself is a container for them
@@ -6857,6 +6858,9 @@ constexpr std::string_view kUaCss = R"CSS(
         fieldset { margin: 0 2px; border: 2px groove ThreeDFace; padding: .35em .75em .625em; }
         legend { padding: 0 2px; }
         img, svg, video, canvas, iframe, progress, meter { display: inline-block; }
+        img:-brwsr-no-picture[alt]:not([alt=""]) { display: inline; }
+        img:-brwsr-no-picture[alt]:not([alt=""])::before { content: url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2716%27 height=%2716%27%3E%3Cpath fill=%27%23fff%27 stroke=%27%23999%27 d=%27M1.5 1.5h9l4 4v9h-13z%27/%3E%3Cpath fill=%27none%27 stroke=%27%23999%27 d=%27M10.5 1.5v4h4%27/%3E%3Cpath fill=%27%2374b566%27 d=%27M3 12l3-4 2 2 2-2 3 4z%27/%3E%3Ccircle cx=%275%27 cy=%275%27 r=%271.5%27 fill=%27%23e0c34c%27/%3E%3C/svg%3E") attr(alt); }
+        img[src]:-brwsr-no-picture:not([alt]) { content: url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2716%27 height=%2716%27%3E%3Cpath fill=%27%23fff%27 stroke=%27%23999%27 d=%27M1.5 1.5h9l4 4v9h-13z%27/%3E%3Cpath fill=%27none%27 stroke=%27%23999%27 d=%27M10.5 1.5v4h4%27/%3E%3Cpath fill=%27%2374b566%27 d=%27M3 12l3-4 2 2 2-2 3 4z%27/%3E%3Ccircle cx=%275%27 cy=%275%27 r=%271.5%27 fill=%27%23e0c34c%27/%3E%3C/svg%3E"); object-fit: none !important; object-position: 0 0 !important; }
         svg, foreignobject { overflow: hidden; }
         progress, meter { box-sizing: border-box; width: 10em; height: 1em; vertical-align: -.2em; }
         meter { width: 5em; }

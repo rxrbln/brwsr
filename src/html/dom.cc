@@ -44,6 +44,7 @@ void set_state(Node* n, StyleState state, bool on) {
     case StyleState::FocusWithin: old = n->focus_within; n->focus_within = on; break;
     case StyleState::TopLayer:    old = n->top_layer; n->top_layer = on; break;
     case StyleState::Defined:     old = n->custom_defined; n->custom_defined = on; break;
+    case StyleState::Picture:     old = n->img_failed; n->img_failed = on; break;
     default: return;
     }
     if (old == on) return;
@@ -56,7 +57,27 @@ bool is_resource_node(const Node* n) {
     return t == "img" || t == "use" || t == "picture" || t == "source" || t == "video" || t == "audio" || t == "iframe";
 }
 
+// Another address of an <img>: its picture is not known to fail
+void picture_changed(Node* n, bool lacked) {
+    n->img_failed = false;
+    if (n->lacks_picture() == lacked) return;
+    if (auto* deps = style_deps(n)) deps->state_changed(*n, StyleState::Picture);
+}
+
+constexpr std::string_view kPictureAttrs[] = {"src", "srcset", "data-src", "data-srcset"};
+
+bool is_picture_attr(std::string_view key) {
+    return std::any_of(std::begin(kPictureAttrs), std::end(kPictureAttrs), [&](std::string_view a) { return ascii_ieq(a, key); });
+}
+
 } // namespace
+
+bool Node::lacks_picture() const {
+    if (tag != "img") return false;
+    if (img_failed) return true;
+    for (std::string_view name : kPictureAttrs) if (!trim_view(attr(name)).empty()) return false;
+    return !(parent && parent->is_element() && parent->tag == "picture");
+}
 
 NodeRef::NodeRef(const Node* n) {
     if (!n || !n->owner_doc) return;
@@ -389,6 +410,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     style_bits = 0;
+    const bool is_picture = tag == "img" && is_picture_attr(key), lacked = is_picture && lacks_picture();
     for (auto& kv : attrs) {
         if (kv.first == key) {
             if (kv.second == value) return;
@@ -396,6 +418,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             const std::string old = std::exchange(kv.second, std::string(value));
             if (is_id && owner_doc) owner_doc->_on_id_changed(this, old, kv.second);
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, &kv.second);
+            if (is_picture) picture_changed(this, lacked);
             if (is_type) type_changed(old_type);
             return;
         }
@@ -406,6 +429,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     if (tag == "option" && key == "selected") selected_attr_changed(*this, true);
     if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
     if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, nullptr, &attrs.back().second);
+    if (is_picture) picture_changed(this, lacked);
     if (is_type) type_changed(old_type);
 }
 
@@ -437,6 +461,7 @@ void Node::remove_attr(std::string_view name) {
             owner_doc->resources_dirty = true;
     }
     style_bits = 0;
+    const bool is_picture = tag == "img" && is_picture_attr(name), lacked = is_picture && lacks_picture();
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {
         if (ascii_ieq(it->first, name)) {
             const auto [key, old] = std::move(*it);
@@ -445,6 +470,7 @@ void Node::remove_attr(std::string_view name) {
             if (is_selected) selected_attr_changed(*this, false);
             if (is_id && owner_doc && !old.empty()) owner_doc->_on_id_changed(this, old, {});
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, nullptr);
+            if (is_picture) picture_changed(this, lacked);
             if (is_type) type_changed(old_type);
             return;
         }
@@ -1873,6 +1899,8 @@ void Document::set_top_layer(Node* node, bool on) {
     if (on != node->top_layer && node->connected) dirty_layout = dirty_paint = true;
     set_state(node, StyleState::TopLayer, on);
 }
+
+void Document::set_picture_failed(Node* img, bool failed) { set_state(img, StyleState::Picture, failed); }
 
 void Document::define_custom_element(std::string_view tag) {
     std::string low = ascii_lower(tag);

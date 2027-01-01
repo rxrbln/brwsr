@@ -163,6 +163,7 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
         switch (p[0]) {
         case '-':
             if (p == "-webkit-any-link") pp.kind = ParsedPseudo::Kind::Link;
+            else if (p == "-brwsr-no-picture") pp.kind = ParsedPseudo::Kind::NoPicture;
             break;
         case 'a':
             if (p == "active") pp.kind = ParsedPseudo::Kind::Active;
@@ -2510,6 +2511,9 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         case ParsedPseudo::Kind::Defined:
             if (node->tag.find('-') != std::string::npos && !node->custom_defined) return false;
+            break;
+        case ParsedPseudo::Kind::NoPicture:
+            if (!node->lacks_picture()) return false;
             break;
         case ParsedPseudo::Kind::State:
             if (!node->custom || std::find(node->custom->states.begin(), node->custom->states.end(), pp.arg) == node->custom->states.end()) return false;

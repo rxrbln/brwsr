@@ -525,7 +525,7 @@ std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
 } // namespace
 
 // CSS Content 3, 2: an element with content: url() is the picture
-static bool is_img(const Node* n) { return n->shows_image || n->tag == "img"; }
+static bool is_img(const Node* n) { return n->shows_image || (n->tag == "img" && !n->shows_alt); }
 
 std::string apply_text_transform(std::string s, TextTransform tt) {
     switch (tt) {

@@ -23539,6 +23539,11 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_create_image_bitmap"));
     set_hook(b, rt, "__brwsr_img_dims", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         Node* n = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
+        if (n && n->tag == "img" && n->img_failed) {
+            JSArray* none = r->newArray(2);
+            none->data[0] = none->data[1] = fromNum(0);
+            return fromPtr(TAG_ARR, none);
+        }
         if (!n || !n->media_image || !n->media_image->has_content()) return JS_NULL;
         const float density = n->tag == "img" && n->img_density > 0.0f ? n->img_density : 1.0f;
         JSArray* arr = r->newArray(2);

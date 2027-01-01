@@ -8002,6 +8002,31 @@ void test_check_box_sizes() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// HTML 15.4.2: pictures that are not there show their alternative text, in a line
+void test_missing_pictures() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:10px;font:16px/20px Arial}p{margin:4px 0}</style>
+<p>a<img src="data:," alt="Some text">b<img src="data:,">c<img src="data:," alt="">d<img alt="No source">e<img>f
+<p>g<img src="data:," alt="Some text" width=200 height=60>h<img src="data:," width=50 height=50>i<img src="data:," alt="" width=50 height=50>j<img alt="No source" width=100 height=40>k<img width=40 height=40>l
+<p>o<img src="data:," alt="Block" style="display:block">p)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.images].map((i,n)=>{const r=i.getBoundingClientRect();return n+' '+[r.x,r.width].map(v=>v.toFixed(0))+' '+i.naturalWidth+' '+i.complete}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 19,88 0 true
+1 116,16 0 true
+2 140,0 0 true
+3 149,89 0 true
+4 247,0 0 true
+5 19,88 0 true
+6 116,50 0 true
+7 169,50 0 true
+8 223,89 0 true
+9 320,40 0 true
+10 10,1260 0 true)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Very many, very narrow and very low columns
 void test_extreme_columns() {
     Browser b(1280, 744, true);
@@ -8333,6 +8358,7 @@ void run_css_tests() {
     test_widths_by_content();
     test_empty_button_baseline();
     test_extreme_columns();
+    test_missing_pictures();
     test_check_box_sizes();
     test_hidden_overflow_baselines();
     test_line_baselines();

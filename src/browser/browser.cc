@@ -6569,6 +6569,7 @@ bool Browser::fire_image_events() {
     for (const auto& [id, fetch] : _pending_async_images) pending.emplace(fetch.frame, fetch.raw_key);
     struct Event { NodeRef node; std::shared_ptr<Image> image; };
     std::vector<Event> events;
+    bool changed = false;
     for (const ResourceScope& scope : resource_scopes()) {
         walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
             if (!node->is_element()) return true;
@@ -6580,11 +6581,18 @@ bool Browser::fire_image_events() {
             const std::string file = node->tag == "use" ? svg_file_key(scope.base, svg_href(node)) : std::string();
             if (node->tag == "use") url = file;
             const uint32_t hash = image_url_hash(url);
-            if (url.empty() || node->img_announced == hash) return true;
+            if (url.empty() || (node->tag == "use" && node->img_announced == hash)) return true;
             const std::string key(url);
             const auto it = scope.images->find(key);
             const bool loaded = it != scope.images->end() && it->second && it->second->has_content();
             if (!loaded && (pending.count({scope.frame, url}) || !scope.attempted->count(key))) return true;
+            if (node->tag == "img" && node->img_failed == loaded) {
+                if (loaded || !is_tracker_host(Url::resolve(scope.base, url).host)) {
+                    scope.doc->set_picture_failed(node, !loaded);
+                    changed = true;
+                }
+            }
+            if (node->img_announced == hash) return true;
             node->img_announced = hash;
             if (object && node->shows_image != loaded) node->shows_image = loaded, scope.doc->dirty_layout = true;
             events.push_back({node, loaded ? it->second : nullptr});
@@ -6596,7 +6604,7 @@ bool Browser::fire_image_events() {
         if (e.node && _doc && e.node->tag != "img") _js.dispatch_event(e.node, ok ? "load" : "error");
         else if (e.node && _doc) _js.notify_image_loaded(e.node->id, {}, std::move(e.image), ok);
     }
-    return !events.empty();
+    return changed || !events.empty();
 }
 
 bool Browser::wants_update() const {

@@ -476,6 +476,7 @@ struct ParsedPseudo {
         Disabled,
         Enabled,
         Defined,
+        NoPicture, // of the built-in sheet
         State,
         Scope,
         Host,

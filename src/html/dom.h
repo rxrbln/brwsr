@@ -149,7 +149,7 @@ struct StringViewEq {
 };
 
 // Element state other than attributes that pseudo-classes test
-enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Count };
+enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Picture, Count };
 
 struct SelectorDeps;
 struct ShadowSheetStore;
@@ -233,6 +233,7 @@ struct Node {
     uint32_t form_mark = 0;     // of a control that the parser gave to a <form> that is not around it, and of this form
     uint32_t meta_policies = UINT32_MAX; // of a script or sheet: so many of the <meta> policies came before it, and only they apply
     uint32_t img_announced = 0; // hash of the URL whose load or error event went to this <img>
+    bool img_failed = false;    // the picture of this <img> could not be had
 
     std::string tag;       // name for Element / DocumentType
     std::string text;      // data for Text / Comment
@@ -248,6 +249,8 @@ struct Node {
     mutable std::shared_ptr<const struct SvgFont> svg_font; // and the font of its text
     mutable std::unique_ptr<std::vector<std::pair<std::string, std::string>>> svg_shown; // what its animations and transitions show at the moment
     mutable bool shows_image = false; // instead of its children: content: url(), <object>
+    mutable bool shows_alt = false;   // an <img> that is an inline element with its alternative text
+    bool lacks_picture() const;       // an <img> that will show none: HTML 15.4.2
 
     // Sub-container scroll offset (overflow: auto | scroll)
     float scroll_left = 0.0f;
@@ -512,6 +515,7 @@ struct Document {
 
     void set_focused(Node* node);
     void set_top_layer(Node* node, bool on);
+    void set_picture_failed(Node* img, bool failed);
     uint32_t top_order = 0; // the last one given
     std::vector<NodeRef> modal_dialogs; // from the first to the last one opened
     bool pointer_input = false; // the last input was made with a pointer, not with the keyboard
