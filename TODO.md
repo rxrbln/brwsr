@@ -61,7 +61,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
 - [ ] [checked] `Image.prototype` is not `HTMLImageElement.prototype`.
 - [ ] [checked] `indexedDB.open()` with an older version succeeds, a `VersionError` is right.
-- [ ] [checked] `FileReaderSync` is missing in Workers, `blob:` addresses in frames load nothing, `preload="none"` is not followed. [fix written]
+- [ ] `blob:` addresses work in frames only, not for pages, new tabs and downloads. In a frame, text, JSON and SVG become an HTML document, and after a revoked address the frame keeps a document that scripts can reach.
+- [ ] Without a window a timer of the page that runs during the load still sees the old document of a frame that was navigated.
 - [ ] [checked] Names of units in `Intl` are English for all languages ("1 hour" for German).
 - [ ] An iframe that is removed and put back within one script keeps its document; it has to load again.
 - [ ] Places of errors differ from Chromium for attributes set by scripts, in `eval` and with `//# sourceURL`.
