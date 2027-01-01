@@ -1588,6 +1588,19 @@ void test_frame_window_events() {
     CHECK(p.expect(p.in_frame("x", "addEventListener('z', e => e.stopPropagation(), true); q.addEventListener('z', note('no')); q.dispatchEvent(new Event('z', { bubbles: true })); return log.length"), "0"));
 }
 
+// HTML 7.2.2.3: a frame finds its siblings by name in the window around it, and its own name in `name`
+void test_named_siblings() {
+    const auto probe = [](const std::string& who) {
+        return "<script>var w = parent.frames['a-1']; parent.seen.push(['" + who + "', typeof w, typeof (w && w.postMessage), parent.frames['a-1'] === parent['a-1'], 'a-1' in parent,"
+               "parent.frames[name] === window, 'a-1' in window, name].join(' '))</script>";
+    };
+    Framed p("<script>var seen = []</script>" + Framed::box("x", "name=a-1", probe("a")) + Framed::box("y", "name=c-1", probe("c")));
+    p.eval("var f = document.createElement('iframe'); f.name = 'd-1'; document.body.append(f); f.contentDocument.open(); f.contentDocument.write(\"" + probe("d") + "\"); f.contentDocument.close(); 0");
+    p.settle();
+    CHECK(p.expect(p.eval("seen.sort().join()"), "a object function true true true false a-1,c object function true true true false c-1,d object function true true true false d-1"));
+    CHECK(p.expect(p.eval("x.remove(); [typeof frames['a-1'], 'a-1' in window, frames['c-1'] === y.contentWindow, frames.length].join()"), "undefined,false,true,2"));
+}
+
 // CSSOM 6.8: each document has a list of its own, also when a script of another one asks
 void test_frame_style_sheets() {
     Framed p(Framed::box("x", "", "<style>p{color:red}b{top:0}</style><p id=q>x</p><script>var mine = document.styleSheets</script>"));
@@ -1940,6 +1953,7 @@ void run_frame_tests() {
     test_errors_of_frames();
     test_document_open();
     test_frame_window_events();
+    test_named_siblings();
     test_frame_style_sheets();
     test_frame_declarations();
     test_frame_script_address();
