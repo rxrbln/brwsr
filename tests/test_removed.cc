@@ -127,6 +127,14 @@ void test_one_part_keeps_the_tree() {
         CHECK(p.after("const low = refs.low[0].deref(); low.remove(); keep = [keep.startContainer];", "there() + ',' + keep[0].childNodes.length", "top1,low0,range0,1"));
         CHECK(p.after("keep = null;", "there()", "top0,low0,range0"));
     }
+    // A range that only a listener or a property in another removed tree has: it is found after the trees were looked through
+    for (const char* hold : {"other.addEventListener('x', handler(r => () => r, r));", "other.range = r;"}) {
+        Removed p;
+        p.what = hold;
+        CHECK(p.after(std::string(tree) + "const other = track('other', make('div')), r = track('range', document.createRange()); other.append(make('b')); r.setStart(low, 1); r.collapse(true); " + hold + " keep = other.firstChild;", "there()", "top1,low1,other1,range1"));
+        CHECK(p.after("", "[refs.low[0].deref()?.foo, refs.range[0].deref().startContainer === refs.low[0].deref(), refs.range[0].deref().startOffset].join()", "low,true,1"));
+        CHECK(p.after("keep = null;", "there()", "top0,low0,other0,range0"));
+    }
     // The content of a template in the page
     Removed p("<template id=t><i>x</i></template>");
     CHECK(p.after("document.getElementById('t').content.firstChild.foo = 9;", "document.getElementById('t').content.firstChild.foo", "9"));
