@@ -270,6 +270,7 @@ enum class PropId : uint16_t {
     TextWrapMode,
     WhiteSpaceCollapse,
     Direction,
+    UnicodeBidi,
     WritingMode,
     TextOverflow,
     WebkitLineClamp,

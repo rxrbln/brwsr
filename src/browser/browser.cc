@@ -2241,8 +2241,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case TextAlign::Center: out = "center"; break;
             case TextAlign::Right:  out = "right"; break;
             case TextAlign::Justify: out = "justify"; break;
-            case TextAlign::Left:
-            default:                out = st.text_align_set ? "left" : "start"; break;
+            case TextAlign::End: out = "end"; break;
+            case TextAlign::Left: out = "left"; break;
+            default: out = "start"; break;
             }
             if (st.block_align != BlockAlign::None) out = "-webkit-" + out;
             return true;

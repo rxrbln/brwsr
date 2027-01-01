@@ -7,6 +7,7 @@
 #include "core/text.h"
 #include "css/invalidation.h"
 #include "html/form_values.h"
+#include "unicode/bidi.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1425,6 +1426,7 @@ void Node::store_value(std::string v) {
     _form_state->value_dirty = true;
     _form_state->user_edited = false;
     select_text(selection_anchor, caret);
+    if (owner_doc && static_cast<Document*>(owner_doc)->auto_directions) text_direction_changed(*this);
 }
 
 void Node::select_text(size_t anchor, size_t end) {
@@ -1762,6 +1764,7 @@ void mark_mutated(Document* doc, Node* target, bool affects_style, bool affects_
         doc->dirty_paint = true;
         return;
     }
+    if (doc->auto_directions) text_direction_changed(*target);
     if (const Node* e = target->is_element() ? target : target->parent; e && namespace_of(e) == Node::Ns::Svg) ++doc->_svg_gen; // known from the first time on
     if (is_stylesheet_node(target->is_element() ? target : target->parent)) {
         doc->mark_stylesheets_dirty(target);
@@ -2019,6 +2022,94 @@ Node* find_assigned_slot(const Node* host, const Node* child) {
     if (!host || !host->shadow_root || !child || !(child->is_element() || child->is_text())) return nullptr;
     const std::string_view name = child->is_element() ? child->attr("slot") : std::string_view();
     return find_in_tree(host->shadow_root.get(), false, [&](const Node* n) { return n->is_element() && n->tag == "slot" && n->attr("name") == name; });
+}
+
+DirAttr dir_attr(const Node& n) {
+    if (const std::string* v = n.find_attr_lower("dir"))
+        for (const auto& [name, dir] : {std::pair<std::string_view, DirAttr>{"ltr", DirAttr::Ltr}, {"rtl", DirAttr::Rtl}, {"auto", DirAttr::Auto}})
+            if (ascii_ieq(*v, name)) return dir;
+    return n.tag == "bdi" ? DirAttr::Auto : DirAttr::None;
+}
+
+// By the first letter that has a direction; isolates count here, other than in UAX 9
+static utf8::Direction direction_by_letters(std::string_view text) {
+    for (const char *p = text.data(), *end = p + text.size(); p < end;) {
+        const utf8::Bidi b = utf8::bidi(utf8::take_wtf(p, end));
+        if (b == utf8::Bidi::L) return utf8::Direction::Left;
+        if (b == utf8::Bidi::R || b == utf8::Bidi::AL) return utf8::Direction::Right;
+    }
+    return utf8::Direction::Auto;
+}
+
+static bool without_direction(const Node& n) { // for the elements around it
+    return n.tag == "script" || n.tag == "style" || n.tag == "textarea" || dir_attr(n) != DirAttr::None;
+}
+
+static const Node* host_of(const Node& n) { return n.tree_root()->shadow_host; }
+
+static utf8::Direction direction_below(const Node& top) {
+    for (const Node* n = &top;;) {
+        utf8::Direction found = utf8::Direction::Auto;
+        const bool skip = n != &top && n->is_element() && without_direction(*n);
+        if (n->is_text()) found = direction_by_letters(n->text);
+        else if (!skip && n != &top && n->tag == "slot" && host_of(*n)) return right_to_left(host_of(*n)) ? utf8::Direction::Right : utf8::Direction::Left;
+        if (found != utf8::Direction::Auto) return found;
+        if (!skip && !n->children.empty()) {
+            n = n->children.front().get();
+            continue;
+        }
+        while (n != &top && !n->next_sibling) n = n->parent;
+        if (n == &top) return found;
+        n = n->next_sibling;
+    }
+}
+
+static utf8::Direction direction_by_text(const Node& top) {
+    if (top.tag == "textarea") return direction_by_letters(top.get_control_value());
+    if (top.tag == "input") {
+        const InputType t = input_type(top);
+        const bool text = t == InputType::Text || t == InputType::Hidden || t == InputType::Search || t == InputType::Tel || t == InputType::Url || t == InputType::Email ||
+                          t == InputType::Password || t == InputType::Submit || t == InputType::Reset || t == InputType::Button;
+        return text ? direction_by_letters(top.get_control_value()) : utf8::Direction::Auto;
+    }
+    const Node* const host = top.tag == "slot" ? host_of(top) : nullptr;
+    if (!host) return direction_below(top);
+    for (const auto& ch : host->children) { // what is shown in the slot
+        if (find_assigned_slot(host, ch.get()) != &top || (ch->is_element() && without_direction(*ch))) continue;
+        const utf8::Direction d = ch->is_text() ? direction_by_letters(ch->text) : direction_below(*ch);
+        if (d != utf8::Direction::Auto) return d;
+    }
+    return utf8::Direction::Auto;
+}
+
+bool right_to_left(const Node* n) {
+    for (; n; n = n->parent ? n->parent : n->shadow_host) {
+        if (!n->is_element()) continue;
+        const DirAttr dir = dir_attr(*n);
+        if (dir == DirAttr::Auto) return direction_by_text(*n) == utf8::Direction::Right;
+        if (dir != DirAttr::None) return dir == DirAttr::Rtl;
+        if (n->tag == "input" && input_type(*n) == InputType::Tel) return false;
+    }
+    return false;
+}
+
+void note_auto_direction(const Node& n) {
+    n.auto_dir = true;
+    n.auto_rtl = right_to_left(&n);
+    if (n.owner_doc) static_cast<Document*>(n.owner_doc)->auto_directions = true;
+}
+
+void text_direction_changed(Node& changed) {
+    const auto check = [](Node& n) {
+        if (!n.auto_dir || !n.owner_doc || n.auto_rtl == right_to_left(&n)) return;
+        static const std::string kAuto = "auto";
+        if (auto* deps = style_deps(&n)) deps->attr_changed(n, "dir", nullptr, &kAuto); // for :dir()
+        static_cast<Document*>(n.owner_doc)->mark_style_dirty(&n);
+    };
+    for (Node* n = &changed; n; n = n->parent ? n->parent : n->shadow_host) {
+        check(*n);
+        if (Node* const slot = n->parent && n->parent->shadow_root ? find_assigned_slot(n->parent, n) : nullptr) check(*slot);
+    }
 }
 
 Node* Document::doctype() const {

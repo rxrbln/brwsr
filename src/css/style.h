@@ -57,7 +57,7 @@ enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto, Bas
 template <typename T> constexpr T safe_align(T v) { return static_cast<T>(static_cast<uint8_t>(v) | 0x80); }
 template <typename T> constexpr bool is_safe_align(T v) { return static_cast<uint8_t>(v) & 0x80; }
 template <typename T> constexpr T plain_align(T v) { return static_cast<T>(static_cast<uint8_t>(v) & 0x7f); }
-enum class TextAlign : uint8_t { Left, Center, Right, Justify, Auto };
+enum class TextAlign : uint8_t { Left, Center, Right, Justify, Auto, Start, End };
 enum class BlockAlign : uint8_t { None, Left, Center, Right }; // of the children, from text-align: -webkit-*
 enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
 enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap, PreLine };
@@ -290,6 +290,12 @@ enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
 enum class WordBreak : uint8_t { Normal, KeepAll, BreakAll, BreakWord };
 enum class OverflowWrap : uint8_t { Normal, BreakWord, Anywhere };
 enum class Direction : uint8_t { Ltr, Rtl };
+enum class UnicodeBidi : uint8_t { Normal, Embed, Isolate, Override, IsolateOverride, Plaintext };
+// The side that start and end are on
+constexpr TextAlign used_text_align(TextAlign a, Direction d) {
+    if (a != TextAlign::Start && a != TextAlign::End) return a;
+    return (a == TextAlign::Start) == (d == Direction::Ltr) ? TextAlign::Left : TextAlign::Right;
+}
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };
 constexpr float kNormalLineHeight = -1.0f; // `normal`: the font decides
 
@@ -806,9 +812,8 @@ struct ComputedStyle {
     std::shared_ptr<const FontFamilyList> font_families;
     float         line_height = kNormalLineHeight; // multiple of font_size
     float         line_height_px = -1.0f; // a line-height given as a length, which descendants inherit; < 0 for a number
-    TextAlign     text_align = TextAlign::Left;
+    TextAlign     text_align = TextAlign::Start;
     TextAlign     text_align_last = TextAlign::Auto;
-    bool          text_align_set = false;
     BlockAlign    block_align = BlockAlign::None;
     TextTransform text_transform = TextTransform::None;
     Length        text_indent = Length::px(0);
@@ -849,6 +854,7 @@ struct ComputedStyle {
     WordBreak     word_break = WordBreak::Normal;
     OverflowWrap  overflow_wrap = OverflowWrap::Normal;
     Direction     direction = Direction::Ltr;
+    UnicodeBidi   unicode_bidi = UnicodeBidi::Normal;
     WritingMode   writing_mode = WritingMode::HorizontalTb;
     VerticalAlign vertical_align = VerticalAlign::Baseline;
     Length vertical_align_len = Length::px(0); // with VerticalAlign::Length

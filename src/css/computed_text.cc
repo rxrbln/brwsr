@@ -387,8 +387,12 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
         return kNames[static_cast<size_t>(st.overflow_wrap)];
     }
     if (prop == "text-align-last") {
-        static constexpr const char* kNames[] = {"left", "center", "right", "justify", "auto"};
+        static constexpr const char* kNames[] = {"left", "center", "right", "justify", "auto", "start", "end"};
         return kNames[static_cast<size_t>(st.text_align_last)];
+    }
+    if (prop == "unicode-bidi") {
+        static constexpr const char* kNames[] = {"normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"};
+        return kNames[static_cast<size_t>(st.unicode_bidi)];
     }
     if (prop == "white-space-collapse") {
         const bool keep = st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::PreWrap;
