@@ -2826,7 +2826,7 @@ void test_eval_policy() {
         return html("<script nonce=n>" + forms + "const ask = u => new Promise(r => { const w = new Worker(u); w.onmessage = e => r(e.data); w.onerror = () => r('refused'); }); setTimeout(async () => { console.log('page ' + all());"
                     "console.log('worker ' + await ask('/w.js')); console.log('own ' + await ask('/own.js')); console.log('ended'); }, 20);</script>", policy.empty() ? "" : csp + policy + "\r\n");
     });
-    const std::string yes = " 1,2,3,4,5,yes,wasm", no = " EvalError,EvalError,EvalError,EvalError,5,no,", none = no + "wasm"; // the engine does not ask for WebAssembly yet
+    const std::string yes = " 1,2,3,4,5,yes,wasm", no = " EvalError,EvalError,EvalError,EvalError,5,no,", none = no + "CompileError";
     for (size_t i = 0; i < std::size(cases); ++i) {
         Browser b(800, 600, true);
         if (!b.js_engine().available()) return;

@@ -20661,6 +20661,7 @@ void init_dom_bindings(DomBridge* b) {
     ObjSlabPool::markSlow(b->module_cache);
     rt->hostImport = host_import;
     rt->hostAllowsEval = host_allows_eval;
+    rt->hostAllowsWasm = [](JSRuntime* r) { return allows_code(r, true); };
     rt->hostMissingGlobal = frame_missing_global;
     // (global object, window): scripts run with that object are those of a frame
     set_hook(b, rt, "__brwsr_frame_scope", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
