@@ -895,6 +895,11 @@ void test_svg_filter() {
     // Linear light keeps dark colours through a blend, and results that nobody uses take no memory
     Page dark = svg_page("<filter id=f><feFlood flood-opacity=0 result=n /><feBlend in=SourceGraphic in2=n /></filter><rect width=90 height=90 fill='#141414' filter='url(#f)'/>");
     CHECK(dark.is(50, 50, 20, 20, 20, 1));
+    Page modes = svg_page("<filter id=f><feFlood flood-opacity=0 result=n /><feBlend in=SourceGraphic in2=n mode=screen /></filter><rect width=90 height=90 fill='#141414' filter='url(#f)'/>"
+                          "<filter id=g color-interpolation-filters=sRGB><feFlood flood-color='#cccccc' /><feBlend in2=SourceGraphic mode=soft-light /></filter><rect x=100 width=90 height=90 fill='#666666' filter='url(#g)'/>"
+                          "<filter id=h color-interpolation-filters=sRGB><feComponentTransfer><feFuncR type=gamma exponent=2 /><feFuncG type=table tableValues='.2 .6'/><feFuncB type=gamma amplitude=.5 exponent=0 offset=.1 /></feComponentTransfer></filter>"
+                          "<rect x=200 width=90 height=90 fill='#808080' filter='url(#h)'/>");
+    CHECK(modes.is(50, 50, 20, 20, 20, 1) && modes.is(150, 50, 138, 138, 138, 1) && modes.is(250, 50, 64, 102, 153, 1));
     std::string many = "<svg width=900 height=800 style='display:block'><filter id=f x=0 y=0 width=1 height=1>";
     for (int i = 0; i < 40; ++i) many += "<feOffset in=SourceGraphic dx=1 result=r" + std::to_string(i) + " />";
     Page unused(many + "<feFlood flood-color=lime /></filter><rect width=900 height=800 fill=red filter='url(#f)'/></svg>", 900, 800);

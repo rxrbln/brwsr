@@ -34,6 +34,7 @@ float total_blur(const FilterList& filters);
 
 // Composites `n` premultiplied pixels, scaled by cov / 255, onto premultiplied or opaque ones.
 // `cov` points to one coverage value per pixel.
+gfx::Blend blend_of(BlendMode mode); // not for Normal and PlusLighter
 void blend_row(uint8_t* dst, const uint8_t* src, const uint8_t* cov, int n, BlendMode mode);
 
 } // namespace brwsr
