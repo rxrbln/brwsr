@@ -68,6 +68,16 @@ void test_words() {
     CHECK(space.from == 2 && space.to == 3 && !space.letters && last.from == 3 && last.letters && none.to == 0);
 }
 
+std::string shown_text(Browser& b) {
+    std::string text;
+    const auto walk = [&](const auto& self, const LayoutBox* box) -> void {
+        for (const InlineRun& run : box->inline_runs) text += run.text;
+        for (const auto& child : box->children) self(self, child.get());
+    };
+    if (const LayoutBox* root = b.layout_root()) walk(walk, root);
+    return text;
+}
+
 // Keys in a text field, where the cursor steps over what looks like one character
 void test_editing() {
     Browser b(800, 600, true);
@@ -88,6 +98,9 @@ void test_editing() {
     check(__LINE__, key(KeyCode::Backspace), "e\u0301x");
     key(KeyCode::Left);
     check(__LINE__, key(KeyCode::Delete), "x");
+
+    b.load_html("<input type=password value='e\u0301👩‍👩‍👧x'>", Url::parse("http://127.0.0.1:1/page"));
+    check(__LINE__, shown_text(b), "•••");
 }
 
 void test_case() {
@@ -105,15 +118,7 @@ void test_case_in_page() {
     Browser b(800, 600, true);
     b.load_html("<body style='margin:0;font:20px sans-serif'><p style='margin:0'><span id=a style='text-transform:uppercase'>straße привет</span></p>"
                 "<p style='margin:0'>Гроßе Straße</p><p style='margin:0'>ГРОẞE STRASSE</p>", Url::parse("http://127.0.0.1:1/page"));
-    std::string text;
-    if (const LayoutBox* root = b.layout_root()) {
-        const auto walk = [&](const auto& self, const LayoutBox* box) -> void {
-            for (const InlineRun& run : box->inline_runs) text += run.text;
-            for (const auto& child : box->children) self(self, child.get());
-        };
-        walk(walk, root);
-    }
-    CHECK(text.find("STRASSE ПРИВЕТ") != std::string::npos);
+    CHECK(shown_text(b).find("STRASSE ПРИВЕТ") != std::string::npos);
     b.set_find_query("straSSE");
     CHECK(b.find_match_count() == 3);
     b.set_find_query("ПРИвет");
