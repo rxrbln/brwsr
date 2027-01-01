@@ -534,6 +534,8 @@ bool parse_simple_selector(std::string_view s, size_t& pos, SimpleSelector& out,
                 out.pseudo_element = PseudoElement::Placeholder;
             } else if (pname == "first-letter") {
                 out.pseudo_element = PseudoElement::FirstLetter;
+            } else if (dbl && pname == "marker") {
+                out.pseudo_element = PseudoElement::Marker;
             } else if (dbl && pname == "backdrop") {
                 out.pseudo_element = PseudoElement::Backdrop;
             } else if (dbl && (pname == "file-selector-button" || pname == "-webkit-file-upload-button")) {
@@ -1635,7 +1637,7 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
     if (base.valid) {
         for (auto& d : rule.declarations) {
             if (d.prop_id == PropId::Background || d.prop_id == PropId::BackgroundImage ||
-                d.prop_id == PropId::Content || d.prop_id == PropId::ListStyle ||
+                d.prop_id == PropId::Content || d.prop_id == PropId::ListStyle || d.prop_id == PropId::ListStyleImage ||
                 d.prop_id == PropId::SvgStyle || d.prop_id == PropId::Custom) {
                 rewrite_css_urls(d.value, base);
             }
@@ -2501,15 +2503,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             break;
         }
         case ParsedPseudo::Kind::Lang: {
-            std::string_view doc_lang = "en";
-            for (const Node* cur = node; cur; cur = cur->parent) {
-                if (cur->is_element()) {
-                    if (const std::string* lv = cur->find_attr_lower("lang")) {
-                        std::string_view tv = trim_view(*lv);
-                        if (!tv.empty()) { doc_lang = tv; break; }
-                    }
-                }
-            }
+            const std::string_view doc_lang = language_of(node);
             const std::string_view target = pp.arg;
             bool ok = ascii_ieq(doc_lang, target) ||
                       (doc_lang.size() > target.size() &&
@@ -2871,6 +2865,8 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "align-content") return PropId::AlignContent;
         if (p == "aspect-ratio") return PropId::AspectRatio;
         if (p == "animation") return PropId::Animation;
+        if (p == "anchor-name") return PropId::AnchorName;
+        if (p == "anchor-scope") return PropId::AnchorScope;
         if (p == "animation-name") return PropId::AnimationName;
         if (p == "animation-duration") return PropId::AnimationDuration;
         if (p == "animation-delay") return PropId::AnimationDelay;
@@ -2893,6 +2889,8 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "background-repeat") return PropId::BackgroundRepeat;
         if (p == "background-clip") return PropId::BackgroundClip;
         if (p == "background-origin") return PropId::BackgroundOrigin;
+        if (p == "background-attachment") return PropId::BackgroundAttachment;
+        if (p == "background-blend-mode") return PropId::BackgroundBlendMode;
         if (p == "border") return PropId::Border;
         if (p == "border-radius") return PropId::BorderRadius;
         if (p == "border-color") return PropId::BorderColor;
@@ -2982,20 +2980,31 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "column-rule-color") return PropId::ColumnRuleColor;
         if (p == "column-span") return PropId::ColumnSpan;
         if (p == "contain") return PropId::Contain;
+        if (p == "content-visibility") return PropId::ContentVisibility;
+        if (p == "contain-intrinsic-size") return PropId::ContainIntrinsicSize;
+        if (p == "contain-intrinsic-width" || p == "contain-intrinsic-inline-size") return PropId::ContainIntrinsicWidth;
+        if (p == "contain-intrinsic-height" || p == "contain-intrinsic-block-size") return PropId::ContainIntrinsicHeight;
         if (p == "counter-reset") return PropId::CounterReset;
         if (p == "counter-increment") return PropId::CounterIncrement;
+        if (p == "counter-set") return PropId::CounterSet;
         return PropId::Unknown;
     case 'd':
         if (p == "display") return PropId::Display;
         if (p == "direction") return PropId::Direction;
         return PropId::Unknown;
+    case 'e':
+        return p == "empty-cells" ? PropId::EmptyCells : PropId::Unknown;
     case 'f':
+        if (p == "field-sizing") return PropId::FieldSizing;
         if (p == "font-size") return PropId::FontSize;
         if (p == "font-weight") return PropId::FontWeight;
         if (p == "font-family") return PropId::FontFamily;
         if (p == "font-style") return PropId::FontStyle;
         if (p == "font") return PropId::Font;
-        if (p == "font-variant" || p == "font-variant-ligatures") return PropId::FontVariant;
+        if (p == "font-variant") return PropId::FontVariant;
+        if (p == "font-variant-ligatures") return PropId::FontVariantLigatures;
+        if (p == "font-variant-numeric") return PropId::FontVariantNumeric;
+        if (p == "font-kerning") return PropId::FontKerning;
         if (p == "font-feature-settings") return PropId::FontFeatureSettings;
         if (p == "font-synthesis") return PropId::FontSynthesis;
         if (p == "font-synthesis-weight") return PropId::FontSynthesisWeight;
@@ -3035,6 +3044,8 @@ static PropId lookup_box_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 'h':
         if (p == "height") return PropId::Height;
+        if (p == "hyphens") return PropId::Hyphens;
+        if (p == "hyphenate-character") return PropId::HyphenateCharacter;
         return PropId::Unknown;
     case 'i':
         if (p == "inset") return PropId::Inset;
@@ -3059,6 +3070,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "list-style") return PropId::ListStyle;
         if (p == "list-style-type") return PropId::ListStyleType;
         if (p == "list-style-position") return PropId::ListStylePosition;
+        if (p == "list-style-image") return PropId::ListStyleImage;
         if (p == "line-clamp") return PropId::LineClamp;
         return PropId::Unknown;
     case 'm':
@@ -3086,6 +3098,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "mask-type" || p == "marker" || p == "marker-start" || p == "marker-mid" || p == "marker-end") return PropId::SvgStyle;
         return PropId::Unknown;
     case 'o':
+        if (p == "overscroll-behavior") return PropId::OverscrollBehavior;
+        if (p == "overscroll-behavior-x" || p == "overscroll-behavior-inline") return PropId::OverscrollBehaviorX;
+        if (p == "overscroll-behavior-y" || p == "overscroll-behavior-block") return PropId::OverscrollBehaviorY;
         if (p == "opacity") return PropId::Opacity;
         if (p == "overflow") return PropId::Overflow;
         if (p == "overflow-x") return PropId::OverflowX;
@@ -3115,20 +3130,31 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "padding-inline-start") return PropId::PaddingInlineStart;
         if (p == "padding-inline-end") return PropId::PaddingInlineEnd;
         if (p == "position") return PropId::Position;
+        if (p == "position-anchor") return PropId::PositionAnchor;
+        if (p == "position-area") return PropId::PositionArea;
+        if (p == "position-try" || p == "position-try-fallbacks") return PropId::PositionTryFallbacks;
         if (p == "pointer-events") return PropId::PointerEvents;
         if (p == "place-items") return PropId::PlaceItems;
         if (p == "place-content") return PropId::PlaceContent;
         if (p == "place-self") return PropId::PlaceSelf;
         return PropId::Unknown;
+    case 'q':
+        return p == "quotes" ? PropId::Quotes : PropId::Unknown;
     case 'r':
         if (p == "right") return PropId::Right;
         if (p == "row-gap") return PropId::RowGap;
+        if (p == "resize") return PropId::Resize;
         if (p == "rotate") return PropId::Rotate;
         return PropId::Unknown;
     case 's':
         if (p == "scale") return PropId::Scale;
         if (p == "scroll-behavior") return PropId::ScrollBehavior;
         if (p == "scrollbar-width") return PropId::ScrollbarWidth;
+        if (p == "scrollbar-color") return PropId::ScrollbarColor;
+        if (p == "scrollbar-gutter") return PropId::ScrollbarGutter;
+        if (p == "scroll-snap-type") return PropId::ScrollSnapType;
+        if (p == "scroll-snap-align") return PropId::ScrollSnapAlign;
+        if (p == "scroll-snap-stop") return PropId::ScrollSnapStop;
         if (p.starts_with("scroll-padding") || p.starts_with("scroll-margin")) {
             static constexpr std::string_view kEdges[] = {"", "-top", "-right", "-bottom", "-left", "-block", "-inline",
                                                           "-block-start", "-inline-end", "-block-end", "-inline-start"};
@@ -3398,6 +3424,12 @@ void put_into_layer(Stylesheet& sheet, const std::string& layer) {
 
 Stylesheet parse_css(std::string_view css, float viewport_w, float viewport_h, std::string_view base_url) {
     return parse_css(css, MediaEnv{viewport_w, viewport_h, 1.0f, false}, base_url);
+}
+
+std::string_view language_of(const Node* node) {
+    for (const Node* n = node; n; n = n->parent)
+        if (const std::string* lang = n->is_element() ? n->find_attr_lower("lang") : nullptr; lang && !trim_view(*lang).empty()) return trim_view(*lang);
+    return "en";
 }
 
 bool matches_selector(const Node* node, const ComplexSelector& sel, std::string_view doc_hash) {

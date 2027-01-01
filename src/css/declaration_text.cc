@@ -21,7 +21,7 @@ bool has_own_names(PropId id) {
     using P = PropId;
     switch (id) {
     case P::Unknown: case P::Custom: case P::SvgStyle: case P::Font: case P::FontFamily: case P::Animation: case P::AnimationName: case P::Content:
-    case P::CounterReset: case P::CounterIncrement: case P::ContainerName: case P::ContainerShorthand: case P::ListStyle: case P::ListStyleType:
+    case P::CounterReset: case P::CounterIncrement: case P::CounterSet: case P::ContainerName: case P::ContainerShorthand: case P::ListStyle: case P::ListStyleType:
     case P::Grid: case P::GridTemplate: case P::GridTemplateAreas: case P::GridTemplateColumns: case P::GridTemplateRows: case P::GridArea:
     case P::GridRow: case P::GridRowStart: case P::GridRowEnd: case P::GridColumn: case P::GridColumnStart: case P::GridColumnEnd:
         return true;

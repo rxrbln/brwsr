@@ -133,7 +133,28 @@ void test_generated_text() {
     };
     CHECK(text("a") == "\"\u2039\"" && text("b") == "\"\uF101Ax-b\"" && text("c") == "\"\uFFFD\"");
     CHECK(text("d") == "\"[one]none\"" && text("f") == "\"t1.\"");
-    CHECK(text("g") == "\"\u201C\"" && text("g", true) == "\"\u201D\"" && text("h") == "\"\u2018\"" && text("h", true) == "\"\u2019\"");
+    CHECK(text("g") == "open-quote" && text("g", true) == "close-quote" && text("h") == "open-quote" && text("h", true) == "close-quote");
+    const auto shown = [&](const char* id) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(id));
+        return box && box->style.before_style && box->style.after_style ? box->style.before_style->content + box->style.after_style->content : std::string();
+    };
+    CHECK(shown("g") == "\u201C\u201D" && shown("h") == "\u2018\u2019");
+    // The computed values of Chromium: strings and attributes become one, the other functions stay
+    const std::pair<const char*, const char*> values[] = {{"'a' 'b'", "\"ab\""}, {"'a' attr(title)", "\"aT \\\"q\\\"\""}, {"attr(nope)", "\"\""}, {"attr(nope, 'fb)')", "\"fb)\""},
+        {"'a' counter(n)", "\"a\" counter(n)"}, {"counters(n,'.') \"x\"", "counters(n, \".\") \"x\""}, {"counter(n, DECIMAL)", "counter(n)"}, {"counter(n, lower-roman)", "counter(n, lower-roman)"},
+        {"counters(n,'')", "counter(n)"}, {"counters(n, '.', lower-alpha)", "counters(n, \".\", lower-alpha)"}, {"counters(list-item,'.') ' '", "counters(list-item, \".\") \" \""},
+        {"no-open-quote 'x' no-close-quote", "no-open-quote \"x\" no-close-quote"}, {"OPEN-QUOTE", "open-quote"}, {"'a\\\"b' counter(n)", "\"a\\\"b\" counter(n)"},
+        {"'a\\a b' counter(n)", "\"a\\a b\" counter(n)"}, {"'\\201c' counter(n)", "\"\u201C\" counter(n)"}, {"\"it's\"", "\"it's\""}, {"\"a\\\\b\"", "\"a\\\\b\""},
+        {"url(https://content.test/x.png) 'a'", "url(\"https://content.test/x.png\") \"a\""}, {"'a' / 'b'", "\"a\" / \"b\""}, {"counter(n) / 'b' counter(n)", "counter(n) / \"b\" counter(n)"},
+        {"none", "none"}, {"normal", "none"}};
+    Browser v(800, 600, true);
+    v.load_html("<!doctype html><style id=s></style><i id=e title='T \"q\"'>z</i>", Url::parse("https://content.test/"));
+    for (const auto& [written, expect] : values) {
+        const_cast<Document*>(v.document())->get_element_by_id("e")->set_attr("data-v", written);
+        CHECK(v.js_engine().eval("s.textContent = '#e::before{content:' + e.dataset.v + '}'; getComputedStyle(e, '::before').content", &out, &err));
+        if (out != expect) std::fprintf(stderr, "content: %s: %s instead of %s\n", written, out.c_str(), expect);
+        CHECK(out == expect);
+    }
     CHECK(b.js_engine().eval("d.dataset.x = 'two'; f.title = 't2'", &out, &err));
     b.update();
     CHECK(text("d") == "\"[two]none\"" && text("f") == "\"t2.\"");
@@ -1509,7 +1530,7 @@ void test_list_styles() {
         {"<ul><li>x<ul><li>x<ul><li>x</ul></ul></ul>", "•|◦|▪|"},
         {"<ol type=a><li>x<li type=I>x</ol><ol type=A><li>x</ol><ol type=i><li>x<li>x</ol>", "a. |II. |A. |i. |ii. |"},
         {"<ol style='list-style-type:lower-greek'><li>x</ol><ol style='list-style:inside upper-roman url(none.png)'><li>x</ol>", "α. |"},
-        {"<ul style='list-style:none'><li>x</ul><ul style='list-style:none url(x.png)'><li>x</ul><ul style='list-style:none disc'><li>x</ul>", "•|•|"},
+        {"<ul style='list-style:none'><li>x</ul><ul style='list-style:none url(x.png)'><li>x</ul><ul style='list-style:none disc'><li>x</ul>", "•|"},
         {"<ul style='list-style-type:decimal'><li>x<li style='list-style-type:initial'>x<li style='list-style-type:nonesuch'>x</ul>", "1. |•|3. |"},
         {"<style>li::before{content:counter(n,upper-roman)}li{counter-increment:n 4;list-style:none}</style><ol><li></ol>", ""}};
     for (const auto& c : pages) {
@@ -1534,6 +1555,451 @@ void test_list_styles() {
     CHECK(marker() == "iii. ");
     b.js_engine().eval("l.start = 5; l.setAttribute('start', 5)");
     CHECK(marker() == "vii. ");
+}
+
+// Strings, pictures, ::marker rules and the places of markers
+void test_list_markers() {
+    const std::string svg = "url(\"data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2212%22 height=%2210%22%3E%3Crect width=%2212%22 height=%2210%22/%3E%3C/svg%3E\")";
+    const struct { const char* page; const char* expect; } pages[] = {
+        {"<ul style='list-style-type:\"- \"'><li>x<li>x</ul>", "- |- |"},
+        {"<ul style='list-style:\"\\2192\" outside'><li>x</ul>", "→|"},
+        {"<ol style='list-style-type:\"\"'><li>x</ol>", ""},
+        {"<style>li::marker{content:'* '}</style><ul><li>x</ul>", "* |"},
+        {"<style>li::marker{content:counter(list-item) ') '}</style><ol><li>x<li value=7>x<li>x</ol>", "1) |7) |8) |"},
+        {"<style>li::marker{content:counter(list-item,upper-roman) '/'}</style><ol start=4><li>x</ol>", "IV/|"},
+        {"<style>li::marker{content:'+'}</style><ul style='list-style:none'><li>x</ul>", "+|"},
+        {"<style>li::marker{content:none}</style><ol><li>x</ol>", ""},
+    };
+    for (const auto& c : pages) {
+        const std::string got = markers(c.page);
+        if (got != c.expect) std::fprintf(stderr, "marker: %s\n  '%s' instead of '%s'\n", c.page, got.c_str(), c.expect);
+        CHECK(got == c.expect);
+    }
+
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><style>body{font:16px/20px Arial}ul{margin:0}#c li::marker{color:red;font-weight:700}#c li{color:blue}#q::before{content:counter(list-item)}</style>"
+                "<ul style='list-style-type:\"- \"'><li id=s>x</ul><ul style='list-style:\"- \" inside'><li id=si>x</ul><span id=w style='white-space:pre'>- </span>"
+                "<ul style='list-style-image:" + svg + "'><li id=p>x</ul><ul style='list-style:inside " + svg + "'><li id=pi>x</ul>"
+                "<ul style='list-style:inside'><li id=d>x</ul><div id=c><ul><li id=m>x</ul></div>"
+                "<ul style='list-style:none'><li id=n>x<li id=q>x</ul>", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto answer = [](Browser& page, const std::string& js) {
+        std::string out, err;
+        CHECK(page.js_engine().eval(js, &out, &err));
+        return out;
+    };
+    // Where the text begins in its item
+    const auto at = [&](const std::string& id) {
+        return std::strtof(answer(b, "(e=>{const r=document.createRange();r.selectNodeContents(e);r.setStart(e.firstChild,0);"
+                                     "return String(r.getClientRects()[0].left-e.getBoundingClientRect().left)})(document.getElementById('" + id + "'))").c_str(), nullptr);
+    };
+    const auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
+    const float w = std::strtof(answer(b, "String(document.getElementById('w').getBoundingClientRect().width)").c_str(), nullptr);
+    CHECK(w > 5.0f && at("s") == 0.0f && std::fabs(at("si") - w) < 0.1f);
+    CHECK(at("p") == 0.0f && std::fabs(at("pi") - 19.0f) < 0.1f);
+    CHECK(std::fabs(at("d") - 22.0f) <= 1.0f);
+    const LayoutBox* p = box("p");
+    CHECK(p && p->children.size() == 1 && std::fabs(p->content_box.x - p->children[0]->border_box.x - 19.0f) < 0.1f);
+    CHECK(p && p->border_box.h == 20.0f);
+    const LayoutBox* m = box("m");
+    CHECK(m && m->inline_runs.size() == 2 && m->inline_runs[0].color.r == 255 && m->inline_runs[0].color.b == 0 && m->inline_runs[0].font_weight == 700);
+    CHECK(m && m->inline_runs.size() == 2 && m->inline_runs[1].color.b == 255 && m->inline_runs[1].font_weight == 400);
+    CHECK(answer(b, "getComputedStyle(document.getElementById('s')).listStyleType") == "\"- \"");
+    CHECK(answer(b, "getComputedStyle(document.getElementById('s')).listStyleImage") == "none");
+    CHECK(answer(b, "getComputedStyle(document.getElementById('p')).listStyleImage.slice(0, 20)") == "url(\"data:image/svg+");
+    CHECK(box("q") && box("q")->inline_runs.size() == 2 && box("q")->inline_runs[0].text == "2");
+    // A marker rule that comes later is shown
+    answer(b, "document.getElementById('n').insertAdjacentHTML('beforebegin','<style>#n::marker{content:\"!\"}</style>')");
+    b.update();
+    CHECK(box("n") && box("n")->inline_runs.size() == 2 && box("n")->inline_runs[0].text == "!");
+}
+
+// Chromium's answers; far contents of content-visibility: auto are laid out when a script asks for them or the window comes near
+void test_skipped_contents() {
+    Browser b(1265, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.b{height:30px;width:50px}</style>
+<div id=a style="contain:size"><div class=b></div></div><div id=b style="contain:size;contain-intrinsic-size:70px 40px;float:left"><div class=b></div></div>
+<div id=c style="contain:inline-size;float:left"><div class=b></div></div><br style="clear:both">
+<div id=d style="contain:size;contain-intrinsic-size:auto 200px auto 25px;display:inline-block;border:2px solid;padding:3px"><div class=b></div></div>
+<div id=e style="content-visibility:hidden">text<div id=e1 class=b></div></div><div id=f style="content-visibility:hidden;contain-intrinsic-height:33px;contain-intrinsic-width:44px;display:flex"><i id=f1>x</i></div>
+<span id=g style="content-visibility:hidden">inline</span><div id=h style="display:grid;contain:size;contain-intrinsic-size:10px 15px"><div class=b></div></div>
+<div id=n style="content-visibility:auto;contain-intrinsic-size:auto 500px"><div class=b></div></div>
+<div style="height:5000px"></div>
+<div id=k style="content-visibility:auto;contain-intrinsic-size:auto 500px"><div id=k1 class=b></div></div><div id=l style="content-visibility:auto;contain-intrinsic-size:100px"><div class=b></div></div>
+<div id=m style="content-visibility:auto"><div class=b></div></div><div id=o style="contain-intrinsic-size:none"></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto answer = [&](const std::string& js) {
+        std::string out, err;
+        CHECK(b.js_engine().eval(js, &out, &err));
+        return out;
+    };
+    const auto rect = [&](const std::string& id) {
+        return answer("(r=>[r.x,r.y,r.width,r.height].map(v=>v.toFixed(0)).join())(document.getElementById('" + id + "').getBoundingClientRect())");
+    };
+    const auto size = [&](const std::string& id) { const std::string r = rect(id); return r.substr(r.rfind(',', r.rfind(',') - 1) + 1); };
+    const std::pair<const char*, const char*> sizes[] = {{"a", "1265,0"}, {"b", "70,40"}, {"c", "0,30"}, {"d", "210,35"}, {"e", "1265,0"}, {"f", "1265,33"}, {"h", "1265,15"}, {"n", "1265,30"}, {"k", "1265,500"}, {"l", "1265,100"}, {"m", "1265,0"}};
+    for (const auto& [id, expect] : sizes) {
+        const std::string got = size(id);
+        if (got != expect) std::fprintf(stderr, "contained %s: %s instead of %s\n", id, got.c_str(), expect);
+        CHECK(got == expect);
+    }
+    const LayoutBox* k = b.layout_root()->find_box(b.document()->get_element_by_id("k"));
+    CHECK(k && k->children.empty());
+    CHECK(size("k1") == "50,30" && size("k") == "1265,500");
+    const std::pair<const char*, const char*> styles[] = {{"b", "70px 40px | 70px | 40px | visible"},
+        {"d", "auto 200px auto 25px | auto 200px | auto 25px | visible"},
+        {"f", "44px 33px | 44px | 33px | hidden"},
+        {"n", "auto 500px | auto 500px | auto 500px | auto"},
+        {"k", "auto 500px | auto 500px | auto 500px | auto"},
+        {"l", "auto 100px | auto 100px | auto 100px | auto"},
+        {"o", "none | none | none | visible"}};
+    for (const auto& [id, expect] : styles) {
+        const std::string got = answer("(c=>['containIntrinsicSize','containIntrinsicWidth','containIntrinsicHeight','contentVisibility'].map(p=>c[p]).join(' | '))(getComputedStyle(document.getElementById('" + std::string(id) + "')))");
+        if (got != expect) std::fprintf(stderr, "contained %s: %s instead of %s\n", id, got.c_str(), expect);
+        CHECK(got == expect);
+    }
+    answer("scrollTo(0, 4000)");
+    b.update();
+    CHECK(size("k") == "1265,30" && size("l") == "1265,30" && size("m") == "1265,30");
+}
+
+// CSS Lists 3 and Generated Content 3: the texts that Chromium shows
+void test_counter_scopes_and_quotes() {
+    const auto texts = [](const std::string& page, const char* of, bool after = false) {
+        Browser b(800, 600, true);
+        b.load_html("<!doctype html>" + page, Url::parse("https://builtin.test/"));
+        b.update();
+        std::string out;
+        walk_nodes(b.document()->root.get(), false, [&](const Node* n) {
+            if (!n->is_element() || n->tag != of) return;
+            const LayoutBox* box = b.layout_root() ? b.layout_root()->find_box(n) : nullptr;
+            const auto& st = box ? (after ? box->style.after_style : box->style.before_style) : nullptr;
+            out += (out.empty() ? "" : "|") + (st ? st->content : std::string("-"));
+        });
+        return out;
+    };
+    const std::string nested = "<ol><li>x<li>y<ol><li>x<li>y<ol><li>z</ol></ol><li>z</ol>";
+    const struct { std::string page; const char* tag; const char* expect; } cases[] = {
+        {"<style>ol{counter-reset:n}li::before{counter-increment:n;content:counters(n,'.')}</style>" + nested, "li", "1|2|2.1|2.2|2.2.1|3"},
+        {"<style>li::before{counter-increment:n;content:counter(n)}</style><ol><li>x<li>y<li>z</ol>", "li", "1|1|1"},
+        {"<style>p{counter-increment:n}p::before{content:counter(n)}</style><div><p>x<p>y</div><div><p>x<p>y</div>", "p", "1|2|1|2"},
+        {"<style>p{counter-increment:n}.s{counter-set:n 7}p::before{content:counter(n)}</style><p>x<p>y<p class=s>s<p>t", "p", "1|2|7|8"},
+        {"<style>ol{counter-reset:n}li{counter-increment:n}li::before{content:counters(n,'-',upper-roman)}</style><ol><li>x<li>y<ol><li>x<li>y</ol></li><li>z</ol>", "li", "I|II|II-I|II-II|III"},
+        {"<style>p{counter-reset:n}b{counter-increment:n}b::before{content:counters(n,'.')}</style><p><b>x</b><b>y</b><p><b>x</b>", "b", "1|2|1"},
+        {"<style>p::before{content:counter(zz) counters(zz,'.')}</style><p>x", "p", "00"},
+        {"<style>q{quotes:'<' '>' '[' ']'}</style><q>a <q>b <q>c</q></q></q><q>d</q>", "q", "<|[|[|<"},
+        {"<q style='quotes:none'>a <q>b</q></q>", "q", ""},
+        {"<q>a <q>b</q></q><q lang=de>a <q>b</q></q><q lang=fr-CA>a <q>b</q></q><q lang=pt-PT>a</q><q lang=zh-Hant-TW>a</q><q lang=frx>a</q>", "q", "“|‘|„|‚|«|”|«|「|“"},
+    };
+    for (const auto& c : cases) {
+        const std::string got = texts(c.page, c.tag);
+        if (got != c.expect) std::fprintf(stderr, "counters: %s\n  '%s' instead of '%s'\n", c.page.c_str(), got.c_str(), c.expect);
+        CHECK(got == c.expect);
+    }
+    CHECK(texts("<div lang=de><q>a <q>b</q></q></div>", "q", true) == "“|‘");
+
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><style>ol{list-style:none}li::before{content:counters(list-item,'.') ' '}</style><ol><li id=a>x<li>y<ol><li>x<li id=c>y</ol></li></ol>"
+                "<p><q>a <q id=q>b</q></q>", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto first = [&](const char* id) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(id));
+        return box && !box->inline_runs.empty() ? box->inline_runs[0].text : std::string();
+    };
+    CHECK(first("a").rfind("1", 0) == 0 && first("c").rfind("2.2", 0) == 0);
+    // A new style of the inner one alone leaves its level as it is
+    b.js_engine().eval("document.getElementById('q').style.color = 'red'");
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("getComputedStyle(document.getElementById('q'), '::before').content", &out, &err));
+    CHECK(out == "open-quote");
+    const auto shown = [](const Browser& of, const char* id) {
+        const LayoutBox* box = of.layout_root()->find_box(of.document()->get_element_by_id(id));
+        return box && box->style.before_style ? box->style.before_style->content : std::string();
+    };
+    CHECK(shown(b, "q") == "‘");
+    // Neither does one of an element with counters, and its boxes stay
+    Browser k(800, 600, true);
+    k.load_html("<!doctype html><style>p{counter-increment:n}b::before{content:'a' counter(n)}</style><p>x<p>y <b id=e>z</b>", Url::parse("https://builtin.test/"));
+    k.update();
+    const LayoutBox* const was = k.layout_root();
+    for (const char* change : {"e.style.setProperty('--other', 1)", "e.title = 'x'"}) {
+        k.js_engine().eval(change);
+        k.update();
+        CHECK(k.layout_root() == was);
+    }
+    CHECK(shown(k, "e") == "a2");
+    k.js_engine().eval("document.querySelector('p').style.counterSet = 'n 6'");
+    CHECK(k.js_engine().eval("getComputedStyle(e, '::before').content", &out, &err));
+    CHECK(out == "\"a\" counter(n)");
+    k.update();
+    CHECK(shown(k, "e") == "a7");
+    // A title is laid out only if a rule asks for it
+    k.js_engine().eval("document.querySelector('style').append('b[title=wide]{padding-left:9px}i::before{content:attr(title)}'); e.insertAdjacentHTML('afterend', '<i id=i>x</i>')");
+    k.update();
+    const auto width = [&](const char* id) { return k.layout_root()->find_box(k.document()->get_element_by_id(id))->border_box.w; };
+    const float plain = width("e");
+    k.js_engine().eval("e.title = 'wide'; i.title = 'new'");
+    k.update();
+    CHECK(width("e") == plain + 9.0f && shown(k, "i") == "new");
+    CHECK(b.js_engine().eval("(s=>{s.quotes='\"a\" \"b\"';s.counterSet='n 3';const c=getComputedStyle(document.body);return c.quotes+c.counterSet})(document.body.style)", &out, &err));
+    CHECK(out == "\"a\" \"b\"n 3");
+}
+
+// Scripted scrolling ends where a box meets the port; the positions are those of Chromium
+void test_scroll_snap() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}.r{width:300px;height:100px;overflow:auto;scrollbar-width:none;position:relative;white-space:nowrap;font-size:0;margin:5px}.r>b{display:inline-block;width:200px;height:80px;background:#ccc;margin-right:10px;vertical-align:top}.v>i{display:block;height:70px;background:#aaa;margin-bottom:10px}</style>
+<div id=a class=r style="scroll-snap-type:x mandatory"><b></b><b></b><b></b><b></b></div><div id=b class=r style="scroll-snap-type:x mandatory"><b></b><b></b><b></b><b></b></div>
+<div id=c class=r style="scroll-snap-type:x proximity;scroll-padding-left:20px"><b></b><b></b><b></b><b></b></div><div id=d class=r style="scroll-snap-type:x mandatory"><b></b><b></b><b></b><b></b></div>
+<div id=e class="r v" style="scroll-snap-type:y mandatory"><i></i><i></i><i></i><i></i><i></i></div><div id=f class=r style="scroll-snap-type:inline mandatory"><b style="width:900px"></b><b></b><b></b></div>
+<div id=g class=r style="scroll-snap-type:both mandatory"><div style="overflow:hidden;display:inline-block;width:500px;height:50px"><b style="scroll-snap-align:start;margin-left:33px"></b></div><b></b><b></b></div>
+<div id=h class=r style="scroll-snap-type:x mandatory;direction:rtl"><b></b><b></b><b></b><b></b></div>
+<style>#a b,#c b,#f b,#g>b,#h b{scroll-snap-align:start}#b b{scroll-snap-align:center}#d b{scroll-snap-align:end;scroll-margin:0 15px}#e i{scroll-snap-align:start none}#c b{scroll-margin-left:5px}</style>
+<div style="height:3000px"></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_((()=>{const o=[];for(const [i,l] of Object.entries({a:[30,104,106,200,9999,0],b:[10,80,150,300,9999],c:[20,90,150,160,180,330],d:[0,60,150,400],f:[100,500,650,700,900],g:[10,40,300,500],h:[-30,-110,-250,-9999]})){const e=document.getElementById(i),r=[e.scrollLeft];for(const x of l){e.scrollLeft=x;r.push(e.scrollLeft)}o.push(i+' '+r.map(v=>Math.round(v)).join())}
+const e=document.getElementById('e'),r=[];for(const y of [30,41,100,130,9999]){e.scrollTop=y;r.push(e.scrollTop)}o.push('e '+r.join());
+e.scrollTop=0;e.scrollBy(0,60);o.push('by '+e.scrollTop);
+const s=document.body.style;for(const v of ['x mandatory','both proximity','x mandatory','none','y']){s.scrollSnapType=v;o.push(getComputedStyle(document.body).scrollSnapType)}
+for(const v of ['contain','contain auto','none contain']){s.overscrollBehavior=v;const c=getComputedStyle(document.body);o.push([c.overscrollBehavior,c.overscrollBehaviorX,c.overscrollBehaviorY].join('|'))}
+s.scrollSnapAlign='start';o.push(getComputedStyle(document.body).scrollSnapAlign);s.scrollSnapAlign='start end';o.push(getComputedStyle(document.body).scrollSnapAlign);s.scrollSnapStop='always';o.push(getComputedStyle(document.body).scrollSnapStop);return o.join('\n')})())_", &out, &err));
+    CHECK(out == R"_(a 0,0,0,210,210,540,0
+b 0,0,0,160,370,540
+c 0,0,0,185,185,185,395
+d 0,0,0,125,335
+f 0,100,500,600,600,910
+g 500,500,500,500,500
+h -10,-10,-10,-220,-540
+e 0,80,80,160,300
+by 80
+x mandatory
+both
+x mandatory
+none
+y
+contain|contain|contain
+contain auto|contain|auto
+none contain|none|contain
+start
+start end
+always)_");
+    if (out.rfind("a 0,0,0,210,210,540,0\nb 0,0,0,160,370,540", 0) != 0) std::fprintf(stderr, "snap: %s %s\n", out.c_str(), err.c_str());
+}
+
+void test_hyphens() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}p{width:100px;margin:0;border:1px solid}</style>
+        <p>Inter&shy;natio&shy;nali&shy;zation is</p><p style="hyphens:none">Inter&shy;natio&shy;nali&shy;zation is</p><p style="hyphens:auto">Inter&shy;natio&shy;nali&shy;zation is</p>
+        <p style="width:min-content">Inter&shy;natio</p><p style="width:min-content;hyphens:none">Inter&shy;natio</p><p style="hyphenate-character:'='">Inter&shy;natio&shy;nalization</p>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('p')].map(p=>p.offsetHeight).join()+' '+getComputedStyle(document.querySelectorAll('p')[1]).hyphens", &out, &err));
+    CHECK(out == "42,42,42,42,22,42 none");
+    const auto& last = b.layout_root()->find_box(b.document()->body())->children.back()->inline_runs;
+    CHECK(!last.empty() && last[0].text.ends_with("="));
+}
+
+void test_scrollbar_and_background_values() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><body style="color:#123"><p style="scrollbar-color:red blue;scrollbar-gutter:both-edges stable"><i></i></p><p style="scrollbar-color:red;scrollbar-gutter:both-edges"></p>
+        <p style="background-blend-mode:multiply;background:red local;scrollbar-color:currentcolor #fff"></p><p style="background:linear-gradient(red,blue) fixed,linear-gradient(red,blue);background-blend-mode:multiply,foo"></p>)_", Url::parse("https://builtin.test/"));
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('p,i')].map(e=>{const s=getComputedStyle(e);return [s.scrollbarColor,s.scrollbarGutter,s.backgroundBlendMode,s.backgroundAttachment].join('/')}).join('\n'))_", &out, &err));
+    CHECK(out == "rgb(255, 0, 0) rgb(0, 0, 255)/stable both-edges/normal/scroll\nrgb(255, 0, 0) rgb(0, 0, 255)/auto/normal/scroll\nauto/auto/normal/scroll\n"
+                 "rgb(17, 34, 51) rgb(255, 255, 255)/auto/multiply/local\nauto/auto/normal/fixed, scroll");
+    if (!err.empty() || out.find("fixed, scroll") == std::string::npos) std::fprintf(stderr, "values: %s %s\n", out.c_str(), err.c_str());
+}
+
+// The grip in the corner changes the inline style, only along the axes of `resize`
+void test_resize() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0}div,textarea{display:block;box-sizing:content-box;margin:0;width:150px;height:60px;padding:5px;border:0}</style>
+        <textarea id=a></textarea><div id=b style="resize:vertical;overflow:auto"></div><div id=c style="resize:both"></div><div id=d style="resize:both;overflow:hidden;box-sizing:border-box;max-width:170px"></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto pull = [&](const char* id, int dx, int dy) {
+        const Rect r = b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box;
+        InputEvent ev{};
+        ev.type = EventType::MouseDown;
+        ev.x = static_cast<int>(r.x + r.w) - 4;
+        ev.y = static_cast<int>(r.y + r.h + b.chrome_height()) - 4;
+        ev.buttons_mask = 1;
+        b.handle_event(ev);
+        ev.type = EventType::MouseMove;
+        ev.x += dx;
+        ev.y += dy;
+        b.handle_event(ev);
+        ev.type = EventType::MouseUp;
+        ev.buttons_mask = 0;
+        b.handle_event(ev);
+        ev.type = EventType::MouseMove;
+        ev.x += 50;
+        b.handle_event(ev);
+        b.update();
+    };
+    for (const char* id : {"d", "c", "b", "a"}) pull(id, 30, 20); // from below, so that the others stay in their places
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...'abcd'].map(i=>{const e=document.getElementById(i);return getComputedStyle(e).resize+' '+e.style.width+' '+e.style.height+' '+e.offsetWidth+' '+e.offsetHeight}).join()", &out, &err));
+    CHECK(out == "both 180px 80px 190 90,vertical  80px 160 90,both   160 70,both 180px 80px 170 80");
+    if (!out.starts_with("both 180px")) std::fprintf(stderr, "resize: %s %s\n", out.c_str(), err.c_str());
+}
+
+// Distances from the upper edge of inline flex boxes and grids to their baseline, from Chromium
+void test_flex_baselines() {
+    static constexpr struct { const char* html; float y; } kCases[] = {
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center"><i style=""></i>)", 26.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center"><i style=""></i>text)", 26.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center">text<i style=""></i>)", 25.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:baseline"><i style=""></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><i style=""></i><u style="align-self:baseline;font-size:30px">b</u>)", 20.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><i style=""></i><u style="align-self:last baseline">b</u>)", 35.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column"><i style=""></i><u style="align-self:baseline">b</u>)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:row-reverse">text<i style=""></i>)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-wrap:wrap-reverse"><i style="margin-right:40px"></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-wrap:wrap"><i style="margin-right:50px"></i>text)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><i style="order:2"></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><i style="position:absolute"></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><input type=checkbox>text)", 37.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><b style="height:20px;overflow:hidden">c</b>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><b style="display:flex;padding:3px"><i style=""></i></b>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;"><b style="margin:7px;padding:3px;height:9px"></b>text)", 22.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;">)", 40.0f},
+        {R"(<span style="display:inline-flex;padding:6px;border:1px solid">)", 14.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;overflow:hidden"><i style=""></i>)", 12.0f},
+        {R"(<span style="display:inline-grid;height:40px;grid:auto/20px 40px"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-grid;height:40px;grid:20px 20px/20px 40px"><i style="grid-row:2"></i><u>text</u>)", 15.0f},
+        {R"(<span style="display:inline-grid;height:40px;align-items:center"><i style=""></i>)", 26.0f},
+        {R"(<span style="display:inline-grid;height:40px;grid:auto/20px 40px;align-items:baseline"><i style=""></i>text)", 15.0f},
+        {R"(<span style="display:inline-grid;height:40px;grid:40px/20px 40px;align-items:end"><i style=""></i><u style="align-self:start">text</u>)", 40.0f},
+        {R"(<span style="display:inline-grid;height:40px">)", 40.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;direction:rtl"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;direction:rtl;flex-direction:row-reverse"><i style=""></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column-reverse"><i style=""></i>text)", 23.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column-reverse">text<i style=""></i>)", 20.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column;flex-wrap:wrap"><i style="width:12px;height:30px"></i>text)", 30.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column;flex-wrap:wrap-reverse"><i style="width:12px;height:30px"></i>text)", 15.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column;justify-content:center"><i style=""></i>text)", 16.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;flex-direction:column;align-items:baseline"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-grid;grid:auto/20px 40px;direction:rtl"><i style=""></i>text)", 12.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="grid-row:2"></i>)", 32.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="grid-column:2"></i><u style="grid-column:1;grid-row:1">t</u>)", 15.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="grid-row:1/3"></i>text)", 12.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="order:1"></i>text)", 15.0f},
+        {R"(<span style="display:inline-grid;grid:20px 30px/20px 40px"><i style="grid-column:2;grid-row:1"></i><u style="grid-row:2;align-self:baseline">t</u>)", 12.0f},
+        {R"(<span style="display:inline-block"><b style="display:flex;height:40px"><i style=""></i>text</b>)", 12.0f},
+        {R"(<span style="display:inline-block"><b style="display:flex;height:40px"><i style=""></i></b>)", 12.0f},
+        {R"(<span style="display:inline-block"><b style="display:flex;height:30px"></b>)", 30.0f},
+        {R"(<span style="display:inline-block">aa<b style="display:flex;height:40px"><i style=""></i></b>)", 32.0f},
+        {R"(<span style="display:inline-block"><b style="display:grid;height:40px"><i style=""></i></b><u style="display:block;height:7px"></u>)", 12.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center;"><svg width=12 height=12></svg>text)", 26.0f},
+        {R"(<span style="display:inline-flex;width:60px;height:40px;align-items:center;"><b style="display:flex"></b>text)", 20.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:column"><i style=""></i>text</b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:column">text<i style=""></i></b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:column-reverse"><i style=""></i>text</b>)", 33.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-wrap:wrap"><i style="margin-right:50px"></i>text</b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-wrap:wrap">text<i style="margin-left:40px"></i><u>t</u></b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-wrap:wrap-reverse">text<i style="margin-left:40px"></i></b>)", 21.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:row-reverse"><i style=""></i>text</b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;align-items:center"><i style=""></i><u style="align-self:baseline">t</u></b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><i style=""></i>text<i style=""></i><u>t</u></b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><i style=""></i>text</b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><i style=""></i>text<i style=""></i><u style="align-self:baseline">t</u></b>)", 12.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:grid;grid:20px 30px/20px 40px"><u style="grid-row:1/3">t</u><i style=""></i><i style=""></i></b>)", 15.0f},
+        {R"(<span style="display:inline-block;width:60px"><b style="height:50px;display:flex;flex-direction:column;flex-wrap:wrap"><i style="width:12px;height:40px"></i>text</b>)", 40.0f},
+    };
+    Browser b(1280, 744, true);
+    std::string html = "<!doctype html><style>body{margin:0;font:16px/20px Arial}i{width:12px;height:12px}b,u{text-decoration:none;font-weight:400}section{height:80px;width:200px;float:left}img{width:1px;height:1px}</style>";
+    for (const auto& c : kCases) html += std::string("<section>x<img>") + c.html + "</span></section>";
+    b.load_html(html, Url::parse("https://builtin.test/"));
+    b.update();
+    const Node* section = b.document()->body()->first_element_child();
+    for (const auto& c : kCases) {
+        const Node* img = section->first_element_child();
+        Rect line, box;
+        CHECK(b.layout_root()->node_rect(img, line) && b.layout_root()->node_rect(img->next_element_sibling(), box));
+        const float y = line.y + line.h - box.y;
+        CHECK(std::fabs(y - c.y) < 0.6f);
+        if (std::fabs(y - c.y) >= 0.6f) std::fprintf(stderr, "baseline: %.1f instead of %.1f: %s\n", y, c.y, c.html);
+        section = section->next_element_sibling();
+    }
+}
+
+void test_field_sizing() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}section{float:left;width:300px;height:100px}input,textarea{font:16px/20px Arial;field-sizing:content;padding:2px;border:1px solid;margin:0;box-sizing:content-box}</style>
+        <section><input value="hello world"></section><section><input></section><section><input placeholder="place"></section><section><input placeholder="a long placeholder" value=x></section><section><input value="hello" style="width:100px"></section>
+        <section><textarea>one
+two three
+four</textarea></section><section><textarea rows=5 cols=10></textarea></section><section><textarea style="width:60px">one two three four five</textarea></section>
+        <section style="width:80px"><textarea style="max-width:100%;box-sizing:border-box">one two three four five</textarea></section>
+        <section><textarea style="min-height:50px;max-height:60px">1
+2
+3
+4
+5</textarea></section><section><input value="hello" style="min-width:80px"></section>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    const char* sizes = "[...document.querySelectorAll('input,textarea')].map(e=>e.offsetWidth+' '+e.offsetHeight).join()";
+    CHECK(b.js_engine().eval(sizes, &out, &err));
+    CHECK(out == "82 26,7 26,44 26,14 26,106 26,72 66,7 26,66 66,80 66,15 66,86 26");
+    if (!out.starts_with("82 26,7 26,44 26,14 26,106 26,72 66,7 26,66 66,80 66,15 66,86 26")) std::fprintf(stderr, "fields: %s\n", out.c_str());
+    CHECK(b.js_engine().eval("(()=>{const i=document.querySelectorAll('input')[1],t=document.querySelector('textarea');i.value='hello world';t.value='a\\nb';return [i.offsetWidth,t.offsetHeight]+''})()", &out, &err));
+    CHECK(out == "82,46");
+}
+
+// The places are those of Chromium
+void test_anchors() {
+    Browser b(1265, 744, true);
+    b.load_html(R"_(<!doctype html><meta charset=utf-8><style>body{margin:0;font:16px/20px Arial}section{position:relative;float:left;width:300px;height:160px;border:2px solid}.a{anchor-name:--a;position:absolute;left:100px;top:60px;width:80px;height:30px;background:#ccc}.p{position:absolute;position-anchor:--a;width:40px;height:20px;background:#f88}section{anchor-scope:all}</style>
+<section><div class=a></div><div class=p style="position-area:inline-end center"></div></section>
+<section><div class=a></div><div class=p style="position-area:bottom"></div></section>
+<section><div class=a></div><div class=p style="position-area:top left"></div></section>
+<section><div class=a></div><div class=p style="position-area:bottom span-right"></div></section>
+<section><div class=a></div><div class=p style="position-area:center"></div></section>
+<section><div class=a></div><div class=p style="position-area:block-start span-all"></div></section>
+<section><div class=a></div><div class=p style="left:anchor(right);top:anchor(top)"></div></section>
+<section><div class=a></div><div class=p style="left:anchor(--a center);bottom:anchor(top);margin:3px"></div></section>
+<section><div class=a></div><div class=p style="left:anchor(--b right,7px);top:calc(anchor(bottom) + 5px);width:anchor-size(width)"></div></section>
+<section><div class=a></div><div class=p style="justify-self:anchor-center;top:anchor(bottom)"></div></section>
+<section><div class=a></div><div class=p style="position-area:right;width:auto;height:auto">text</div></section>
+<section><div class=a></div><div class=p style="position-area:right;align-self:stretch;height:auto;left:5px;width:50%">text</div></section>
+<section><p style="margin:0">some <span style="anchor-name:--a">words in</span> a line</p><div class=p style="position-area:bottom center"></div></section>
+<section><div class=p style="left:anchor(right);top:anchor(top)"></div><div class=a></div></section>
+<section><div class=p style="position-area:bottom;position-anchor:--none"></div><div class=a></div></section>
+<section><div class=a></div><div class=p style="position-area:bottom;height:90px;position-try-fallbacks:flip-block"></div></section>
+<section><div class=a></div><div class=p style="left:anchor(inside);right:anchor(outside);top:anchor(50%);width:auto"></div></section>
+<section><div class=a style="position:static;margin:50px 0 0 30px"></div><div class=p style="position-area:top"></div></section>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('.p')].map(e=>{const r=e.getBoundingClientRect(),q=e.parentNode.getBoundingClientRect();return [r.x-q.x-2,r.y-q.y-2,r.width,r.height].map(v=>Math.round(v)).join()}).join(' '))_", &out, &err));
+    const std::string expect = "180,65,40,20 120,90,40,20 60,40,40,20 100,90,40,20 120,65,40,20 120,40,40,20 180,60,40,20 143,37,40,20 7,95,80,20 120,90,40,20 180,65,26,20 185,0,60,160 53,18,40,20 0,0,40,20 130,0,40,20 120,90,40,90 100,75,0,20 50,30,40,20";
+    CHECK(out == expect);
+    if (out != expect) std::fprintf(stderr, "anchors: %s\n", out.c_str());
+}
+
+// The kerning between a letter and a space counts as in text that is not broken
+void test_space_kerning() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{font:40px Arial,sans-serif}div{display:inline-block}</style><div>1 A V To Y A&Eacute; V</div><br><div style="white-space:pre">1 A V To Y A&Eacute; V</div><br>
+        <div style="width:min-content">A V</div><br><div>V</div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("(d=>{const w=i=>d[i].getBoundingClientRect().width;return (Math.abs(w(0)-w(1))<.1)+' '+(w(2)-w(3)<.1)})(document.querySelectorAll('div'))", &out, &err));
+    CHECK(out == "true true");
+}
+
+// A line that is too wide overflows at its end, from right to left at the left
+void test_rtl_overflow() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0}div{width:100px;margin-left:200px;height:20px}b{display:inline-block;width:160px;height:10px}</style>
+        <div dir=rtl><b></b></div><div dir=rtl style="text-align:left"><b></b></div><div dir=rtl style="text-align:center;overflow:auto"><b></b></div><div style="text-align:right"><b></b></div><div dir=rtl><b style="width:60px"></b></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('div')].map(e=>e.firstChild.getBoundingClientRect().left-200+' '+e.scrollWidth).join()", &out, &err));
+    CHECK(out == "-60 160,-60 160,-60 160,0 160,40 100");
+    if (out != "-60 160,-60 160,-60 160,0 160,40 100") std::fprintf(stderr, "rtl: %s\n", out.c_str());
 }
 
 // Every way to change a style starts a transition; going back or hiding the element ends it
@@ -3529,6 +3995,23 @@ void test_painted_texts() {
         {"filter:blur(4px) drop-shadow(1px 2px 6px red)|filter", "blur(4px) drop-shadow(rgb(255, 0, 0) 1px 2px 6px)"},
         {"|filter", "none"},
         {"clip-path:inset(1px 2px)|clipPath", "inset(1px 2px)"},
+        {"clip-path:path('M0 0H100V80H0ZM20 20V60H80V20Z')|clipPath", "path(\"M 0 0 H 100 V 80 H 0 Z M 20 20 V 60 H 80 V 20 Z\")"},
+        {"clip-path:path(evenodd,'M0,0 h100 v80 h-100 z m20,20 h60 v40 h-60 z')|clipPath", "path(evenodd, \"M 0 0 H 100 V 80 H 0 Z M 20 20 H 80 V 60 H 20 Z\")"},
+        {"clip-path:path('M50 0 C80 0 100 30 100 40 S 80 80 50 80 Q 0 80 0 40 T 50 0')|clipPath", "path(\"M 50 0 C 80 0 100 30 100 40 S 80 80 50 80 Q 0 80 0 40 T 50 0\")"},
+        {"clip-path:path('M0 40A50 40 0 1 1 100 40')|clipPath", "path(\"M 0 40 A 50 40 0 1 1 100 40\")"},
+        {"clip-path:rect(10px 90px 70px 20px)|clipPath", "inset(10px calc(100% - 90px) calc(100% - 70px) 20px)"},
+        {"clip-path:rect(auto 50% auto 10%)|clipPath", "inset(0% 50% 0% 10%)"},
+        {"clip-path:rect(0 100% 100% 0 round 20px)|clipPath", "inset(0px 0% 0% 0px round 20px)"},
+        {"clip-path:xywh(10px 20px 50px 30px)|clipPath", "inset(20px calc(100% - 60px) calc(100% - 50px) 10px)"},
+        {"clip-path:xywh(10% 1em 50% 40px round 10px 0)|clipPath", "inset(20px 40% calc(100% - 60px) 10% round 10px 0px)"},
+        {"clip-path:inset(0 round 20px 20px 0 0)|clipPath", "inset(0px round 20px 20px 0px 0px)"},
+        {"clip-path:inset(10px 5% round 10px 20px 30px 40px / 5px 10px)|clipPath", "inset(10px 5% round 10px 20px 30px 40px / 5px 10px)"},
+        {"clip-path:inset(0 round 10px / 50%)|clipPath", "inset(0px round 10px / 50%)"},
+        {"clip-path:path('')|clipPath", "none"},
+        {"clip-path:path('M10 10L90 10L50 70')|clipPath", "path(\"M 10 10 L 90 10 L 50 70\")"},
+        {"clip-path:path('m 10 10 l 10 0 x')|clipPath", "none"},
+        {"clip-path:rect(50px 20px 10px 80px)|clipPath", "inset(50px calc(100% - 20px) calc(100% - 10px) 80px)"},
+        {"clip-path:rect(-10px calc(50% + 10px) 90px 1em)|clipPath", "inset(-10px calc(50% - 10px) calc(100% - 90px) 20px)"},
         {"clip-path:polygon(0 0,100% 0,50% 100%)|clipPath", "polygon(0px 0px, 100% 0px, 50% 100%)"},
         {"object-fit:scale-down;object-position:right 1em|objectFit", "scale-down"},
         {"object-position:right 1em|objectPosition", "100% 20px"},
@@ -4698,12 +5181,12 @@ void test_supports() {
         return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
     };
     for (const char* yes : {"display: grid", "width: 100dvh", "width: fit-content", "color: color-mix(in lab, red, red)", "--x: 1", "float: inherit", "width: var(--x)", "-webkit-line-clamp: 2",
-                            "grid-template-rows: subgrid", "text-wrap: balance", "container-type: size", "font: 1px a"}) {
+                            "grid-template-rows: subgrid", "text-wrap: balance", "container-type: size", "font: 1px a", "anchor-scope: --a", "top: anchor(bottom)"}) {
         CHECK(eval_supports_condition("(" + std::string(yes) + ")"));
         CHECK(eval("CSS.supports('" + std::string(yes) + "') && CSS.supports('(" + yes + ")') && CSS.supports(...'" + yes + "'.split(': '))") == "true");
     }
-    for (const char* no : {"color: nonsense", "-webkit-backdrop-filter: blur(1px)", "float: sideways", "width: 1foo", "display: masonry", "anchor-scope: --a", "margin-trim: inline", "-webkit-hyphens: none", "-moz-orient: inline",
-                           "top: anchor(bottom)", "font: -apple-system-body", "position: -webkit-sticky", "grid-template-rows: masonry", "nonsense: 1"}) {
+    for (const char* no : {"color: nonsense", "-webkit-backdrop-filter: blur(1px)", "float: sideways", "width: 1foo", "display: masonry", "anchor-scope: a", "margin-trim: inline", "-webkit-hyphens: none", "-moz-orient: inline",
+                           "color: anchor(bottom)", "font: -apple-system-body", "position: -webkit-sticky", "grid-template-rows: masonry", "nonsense: 1"}) {
         CHECK(!eval_supports_condition("(" + std::string(no) + ")") && eval_supports_condition("not (" + std::string(no) + ")"));
         CHECK(eval("CSS.supports('" + std::string(no) + "')") == "false");
     }
@@ -9172,6 +9655,18 @@ void run_css_tests() {
     test_selector_validity();
     test_selector_errors();
     test_list_styles();
+    test_list_markers();
+    test_skipped_contents();
+    test_counter_scopes_and_quotes();
+    test_scroll_snap();
+    test_hyphens();
+    test_rtl_overflow();
+    test_space_kerning();
+    test_anchors();
+    test_field_sizing();
+    test_flex_baselines();
+    test_resize();
+    test_scrollbar_and_background_values();
     test_transitions_on_restyle();
     test_shrink_to_fit_labels();
     test_controls_and_stretching();

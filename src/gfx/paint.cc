@@ -12,6 +12,7 @@
 #include "gfx/display_index.h"
 #include "gfx/form_controls.h"
 #include "gfx/moving_layers.h"
+#include "gfx/path_raster.h"
 #include "gfx/gl_tex_retire.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
@@ -278,13 +279,11 @@ bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
     auto res_y = [&](const Length& l) { return l.resolve(bb.h, st.font_size, 16.0f, bb.w, bb.h); };
 
     if (cp.kind == ClipPath::Kind::Inset) {
-        float t = std::max(0.0f, res_y(cp.inset_t));
-        float r = std::max(0.0f, res_x(cp.inset_r));
-        float b = std::max(0.0f, res_y(cp.inset_b));
-        float l = std::max(0.0f, res_x(cp.inset_l));
+        const float t = res_y(cp.inset_t), r = res_x(cp.inset_r), b = res_y(cp.inset_b), l = res_x(cp.inset_l);
         Rect ir{bb.x + l, bb.y + t, std::max(0.0f, bb.w - l - r), std::max(0.0f, bb.h - t - b)};
-        float rad = std::max(0.0f, cp.inset_radius.resolve(std::min(ir.w, ir.h), st.font_size, 16.0f, bb.w, bb.h));
-        DisplayList::push_clip_into(out, ir, rad);
+        const CornerStyle c = cp.inset_corners.get();
+        DisplayList::push_clip_into(out, ir, CornerRadii(res_x(c.x[0]), res_x(c.x[1]), res_x(c.x[2]), res_x(c.x[3]),
+                                                         res_y(c.y[0]), res_y(c.y[1]), res_y(c.y[2]), res_y(c.y[3])).fitted(ir.w, ir.h));
         return true;
     }
     if (cp.kind == ClipPath::Kind::Circle) {
@@ -320,6 +319,27 @@ bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
         DisplayList::push_clip_geo_into(out, {cx - rx, cy - ry, rx * 2.0f, ry * 2.0f}, std::move(geo));
         return true;
     }
+    if (cp.kind == ClipPath::Kind::Path) {
+        std::vector<Subpath> parts;
+        parse_path_d(cp.path, 1.0f, parts);
+        // One outline: the way to the next part and back cancels out in both fill rules
+        auto geo = std::make_shared<ClipGeo>();
+        geo->shape = ClipShape::Polygon;
+        geo->even_odd = cp.even_odd;
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        const auto add = [&](const std::pair<float, float>& pt) { geo->poly.emplace_back(bb.x + pt.first, bb.y + pt.second); };
+        for (const Subpath& part : parts) {
+            for (const auto& pt : part.pts) {
+                add(pt);
+                x0 = std::min(x0, geo->poly.back().first); y0 = std::min(y0, geo->poly.back().second);
+                x1 = std::max(x1, geo->poly.back().first); y1 = std::max(y1, geo->poly.back().second);
+            }
+            add(part.pts.front());
+            if (&part != &parts.front()) add(parts.front().pts.front());
+        }
+        DisplayList::push_clip_geo_into(out, {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)}, std::move(geo));
+        return true;
+    }
     if (cp.kind == ClipPath::Kind::Polygon && cp.points.size() >= 3) {
         auto geo = std::make_shared<ClipGeo>();
         geo->shape = ClipShape::Polygon;
@@ -339,8 +359,27 @@ bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
     return false;
 }
 
+// Two lines across the corner, each with a light edge
+void paint_resize_grip(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
+    bool x = false, y = false;
+    const Rect grip = box.resize_grip(x, y);
+    if (grip.empty() || op <= 0.001f) return;
+    const Rect b = box.border_box;
+    DisplayList::push_clip_into(out, b, box.style.resolve_border_radii(b.w, b.h));
+    const float right = grip.x + grip.w - 2.0f, bottom = grip.y + grip.h - 2.0f;
+    for (const int length : {8, 4}) {
+        for (int i = 0; i < length; ++i) {
+            const float px = right - static_cast<float>(i), py = bottom - static_cast<float>(length - 1 - i);
+            DisplayList::fill_rect_into(out, {px - 1.0f, py - 1.0f, 1.0f, 1.0f}, Color::rgba(0, 0, 0, 153), 0.0f, op);
+            DisplayList::fill_rect_into(out, {px, py - 1.0f, 1.0f, 1.0f}, Color::rgba(255, 255, 255, 153), 0.0f, op);
+        }
+    }
+    DisplayList::pop_clip_into(out);
+}
+
 void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
     const auto& st = box.style;
+    if (st.resize != ComputedStyle::Resize::None) paint_resize_grip(box, out, op);
     if (!st.visible || op <= 0.001f || st.scrollbar_width == ScrollbarWidth::None || st.scrollbar_hidden) return;
     if (!box.node || !box.node->is_element()) return;
     const std::string& tag = box.node->tag;
@@ -360,8 +399,8 @@ void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float
 
     constexpr float kBar = 6.0f;
     constexpr float kPad = 2.0f;
-    const Color track_col = Color::rgba(15, 23, 42, 24);
-    const Color thumb_col = Color::rgba(71, 85, 105, 136);
+    const Color track_col = st.scrollbar_colors ? st.scrollbar_colors->track : Color::rgba(15, 23, 42, 24);
+    const Color thumb_col = st.scrollbar_colors ? st.scrollbar_colors->thumb : Color::rgba(71, 85, 105, 136);
 
     if (show_v) {
         const float track_h = std::max(8.0f, client_h - kPad * 2.0f - (show_h ? (kBar + kPad) : 0.0f));
@@ -430,10 +469,14 @@ struct FillArea {
     float font_size = 16.0f;
     CornerRadii radii; // of the border box
     const LayoutBox* sliced = nullptr; // a part of a box
+    Rect scrolled; // all that scrolls in it, for background-attachment: local
 
     explicit FillArea(const LayoutBox& box)
         : border(box.border_box), padding(fill_box_rect(box, FillBox::Padding)), content(box.content_box), font_size(box.style.font_size),
-          radii(box.style.resolve_border_radii(border.w, border.h)), sliced(box.slice ? &box : nullptr) {}
+          radii(box.style.resolve_border_radii(border.w, border.h)), sliced(box.slice ? &box : nullptr) {
+        const Rect range = box.scroll_range();
+        if (range.w > 0.0f || range.h > 0.0f) scrolled = {padding.x + range.x - box.scroll_left, padding.y + range.y - box.scroll_top, padding.w + range.w, padding.h + range.h};
+    }
     FillArea(const Rect& r, const CornerRadii& corners) : border(r), padding(r), content(r), radii(corners) {}
 
     const Rect& rect(FillBox which) const { return which == FillBox::Padding ? padding : which == FillBox::Content ? content : border; }
@@ -461,8 +504,10 @@ struct FillArea {
 void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const FillStyle& fs, size_t i, const std::shared_ptr<Image>& loaded,
                       float op, FillBox default_origin, const Rect* clip_all = nullptr) {
     const FillImage& fi = fs.images[i];
-    const Rect area = box.origin(FillStyle::at(fs.origins, i, default_origin));
-    const FillBox clip_to = FillStyle::at(fs.clips, i, FillBox::Border);
+    const bool local = FillStyle::at(fs.attachments, i, FillAttachment::Scroll) == FillAttachment::Local && !clip_all && !box.scrolled.empty();
+    const Rect area = local ? box.scrolled : box.origin(FillStyle::at(fs.origins, i, default_origin));
+    const FillBox clip_set = FillStyle::at(fs.clips, i, FillBox::Border);
+    const FillBox clip_to = local && clip_set == FillBox::Border ? FillBox::Padding : clip_set;
     const Rect clip = clip_all ? *clip_all : box.rect(clip_to);
     const bool gradient = !fi.gradient.stops.empty();
     if (clip.empty() || (!gradient && (!loaded || !loaded->has_content()))) return;
@@ -613,11 +658,27 @@ void paint_mask(const LayoutBox& box, std::vector<DrawCmd>& out) {
 // The box whose background is that of the canvas (CSS Backgrounds 3 §2.11), while a list is built
 thread_local const LayoutBox* canvas_background = nullptr;
 
+void open_layer(std::vector<DrawCmd>& out, BlendMode blend, float opacity = 1.0f) {
+    auto lp = std::make_shared<LayerParams>();
+    lp->blend = blend;
+    lp->opacity = opacity;
+    out.push_back(DisplayList::push_layer_cmd(std::move(lp)));
+}
+
+// Blend modes see what is below them in the same background only (Compositing 1, 6)
+bool blends_layers(const FillStyleRef& bg) {
+    return bg && std::any_of(bg->blends.begin(), bg->blends.end(), [](BlendMode m) { return m != BlendMode::Normal; });
+}
+
 void paint_fill_layers(std::vector<DrawCmd>& out, const FillArea& area, const FillStyleRef& bg, const std::vector<std::shared_ptr<Image>>& images,
                        float op, const Rect* clip_all = nullptr) {
     if (!bg || area.border.empty()) return;
-    for (size_t i = bg->images.size(); i-- > 0;)
+    for (size_t i = bg->images.size(); i-- > 0;) {
+        const BlendMode blend = FillStyle::at(bg->blends, i, BlendMode::Normal);
+        if (blend != BlendMode::Normal) open_layer(out, blend);
         paint_fill_layer(out, area, *bg, i, i < images.size() ? images[i] : nullptr, op, FillBox::Padding, clip_all);
+        if (blend != BlendMode::Normal) DisplayList::pop_layer_into(out);
+    }
 }
 
 DrawCmd text_cmd(const InlineRun& run) {
@@ -904,7 +965,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     const bool control = st.native_frame && box.node && !lines && st.border_top > 0.0f;
     const CornerRadii radii = control ? CornerRadii::uniform(is_push_button(*box.node) ? 3.0f : 1.5f) : st.resolve_border_radii(bb.w, bb.h);
 
-    if (st.visible && part != PlanePart::Content) {
+    const bool blank = st.hide_empty_cells && st.display == Display::TableCell && !st.border_collapse && box.children.empty() && box.inline_runs.empty(); // CSS 2.1 17.6.1.1
+    if (st.visible && !blank && part != PlanePart::Content) {
         // 1. Outset box shadows, the first on top; nothing of them is seen through the box
         const bool covered = &box != canvas_background && st.background.a == 255 && op >= 1.0f && !st.bg;
         for (auto sh = st.shadows.rbegin(); sh != st.shadows.rend(); ++sh) {
@@ -934,9 +996,13 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                 // The color goes as far as the image below all others
                 const FillBox clip = st.bg.p && !st.bg->clips.empty() ? FillStyle::at(st.bg->clips, std::max<size_t>(st.bg->images.size(), 1) - 1, FillBox::Border)
                                                                        : FillBox::Border;
+                const bool group = blends_layers(st.bg);
+                if (group) open_layer(out, BlendMode::Normal, op);
+                const float own = group ? 1.0f : op;
                 if (!st.background.transparent() && !area.rect(clip).empty())
-                    DisplayList::fill_rect_into(out, area.rect(clip), st.background, area.corners(clip), op);
-                paint_fill_layers(out, area, st.bg, box.bg_images, op);
+                    DisplayList::fill_rect_into(out, area.rect(clip), st.background, area.corners(clip), own);
+                paint_fill_layers(out, area, st.bg, box.bg_images, own);
+                if (group) DisplayList::pop_layer_into(out);
             };
             if (st.bg.clips_to_text()) paint_clipped(out, fill, [&] { paint_text_shape(box, out); });
             else fill();
@@ -1595,7 +1661,13 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
         const Rect all{0.0f, 0.0f, std::max(root->border_box.x + root->border_box.w, root->scroll_w), out.content_height + kBelow};
         FillArea area(*root);
         area.font_size = canvas_background->style.font_size;
+        const bool group = blends_layers(canvas_background->style.bg);
+        if (group) {
+            open_layer(out.cmds, BlendMode::Normal);
+            DisplayList::fill_rect_into(out.cmds, all, out.clear_color, {}, 1.0f);
+        }
         paint_fill_layers(out.cmds, area, canvas_background->style.bg, canvas_background->bg_images, 1.0f, &all);
+        if (group) DisplayList::pop_layer_into(out.cmds);
     }
 
     PaintScratch scratch;

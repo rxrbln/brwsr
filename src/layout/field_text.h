@@ -38,6 +38,7 @@ public:
     std::vector<Part> parts() const; // what is drawn: the lines without their tabs
 
     const ComputedStyle& style() const { return _st; } // that of the placeholder if it is shown
+    float widest() const;
     float end() const { return lines[0].x + lines[0].w; }
     size_t line_of(size_t pos) const;
     size_t line_start(size_t line) const { return in_value(lines[line].from); }

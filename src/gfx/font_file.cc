@@ -627,6 +627,10 @@ struct FontFile::Tables {
 
     // Calls fn(subtable) for the ligature subtables of a lookup.
     template <typename F> void each_ligature_table(uint32_t lookup, F fn) const {
+        each_table(lookup, [&](uint32_t type, FontBytes sub) { if (type == 4 && sub.u16(0) == 1) fn(sub); });
+    }
+
+    template <typename F> void each_table(uint32_t lookup, F fn) const {
         const FontBytes lookups = gsub.sub(gsub.u16(8));
         if (!gsub.n || lookup >= lookups.u16(0)) return;
         const FontBytes l = lookups.sub(lookups.u16(2 + size_t{lookup} * 2));
@@ -637,7 +641,7 @@ struct FontFile::Tables {
                 type = sub.u16(2);
                 sub = sub.sub(sub.u32(4));
             }
-            if (type == 4 && sub.u16(0) == 1) fn(sub);
+            fn(type, sub);
         }
     }
 
@@ -1002,6 +1006,37 @@ uint32_t FontFile::ligature(std::vector<uint32_t> gids) const {
     const uint32_t count = _t->gsub.n ? _t->gsub.sub(_t->gsub.u16(8)).u16(0) : 0;
     for (uint32_t i = 0; i < count && gids.size() > 1; ++i) _t->each_ligature_table(i, [&](FontBytes t) { Tables::ligate(t, gids, lengths); });
     return gids.size() == 1 && gids[0] < _t->glyphs ? gids[0] : 0;
+}
+
+FontFile::Replacements FontFile::replacements(const std::vector<std::pair<uint32_t, uint32_t>>& features) const {
+    Replacements out;
+    for (const auto& [name, value] : features) {
+        if (!value || name == tag("frac") || name == tag("afrc")) continue; // these depend on the glyphs around
+        for (const uint32_t lookup : Tables::feature_lookups(_t->gsub, {name})) out.emplace_back(lookup, value - 1u);
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+uint32_t FontFile::replaced(uint32_t gid, const Replacements& by) const {
+    for (const auto& [lookup, which] : by) {
+        bool done = false;
+        _t->each_table(lookup, [&](uint32_t type, FontBytes t) {
+            if (done || (type != 1 && type != 3)) return;
+            const int64_t at = Tables::coverage_index(t.sub(t.u16(2)), gid);
+            if (at < 0) return;
+            const size_t i = static_cast<size_t>(at);
+            uint32_t to = gid;
+            if (type == 1 && t.u16(0) == 1) to = (gid + t.u16(4)) & 0xFFFFu;
+            else if (i < t.u16(4)) {
+                const size_t place = t.u16(6 + i * 2);
+                to = type == 1 ? static_cast<uint32_t>(place) : which < t.u16(place) ? t.u16(place + 2 + size_t{which} * 2) : gid;
+            }
+            if (to < _t->glyphs) gid = to;
+            done = true;
+        });
+    }
+    return gid;
 }
 
 bool FontFile::has_ligatures() const { return !_t->liga_lookups.empty(); }

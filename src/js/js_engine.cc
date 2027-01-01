@@ -27304,6 +27304,12 @@ void JsEngine::markup_added(Document& doc, const ParsedNodes& parsed) {
     });
 }
 
+void JsEngine::set_inline_style(Node* n, const std::string& prop, const std::string& value) {
+    host_call(_impl->of(n), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime&) {
+        set_inline_style_prop(&br, n, prop, value);
+        return true;
+    });
+}
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)> run) { _impl->state.inline_script_runner = std::move(run); }
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)> allows) { _impl->state.script_policy = std::move(allows); }
 
@@ -28483,6 +28489,7 @@ bool JsEngine::resolve_blob_url(std::string_view, std::string&) { return false; 
 void JsEngine::set_current_script(Node*) {}
 void JsEngine::report_script_error(bool, const Node*) {}
 Node* JsEngine::current_script() const { return nullptr; }
+void JsEngine::set_inline_style(Node*, const std::string&, const std::string&) {}
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
 void JsEngine::set_markup_handlers(MarkupHandlers) {}
 void JsEngine::note_external_script(const Document*, bool) {}

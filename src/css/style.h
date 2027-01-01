@@ -6,6 +6,7 @@
 
 #include "core/color.h"
 #include "css/filter_ops.h"
+#include "css/anchor.h"
 #include "css/css.h"
 #include "css/length_math.h"
 #include "gfx/matrix.h"
@@ -156,6 +157,18 @@ struct FontAxesRef {
     bool operator==(const FontAxesRef& o) const noexcept { return p == o.p || (p && o.p && hash == o.hash && *p == *o.p); }
 };
 
+// OpenType features that are set to other than their default: tag and value, by tag
+using FontFeatures = std::vector<std::pair<uint32_t, uint32_t>>;
+constexpr uint32_t font_tag(std::string_view t) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(t[0])) << 24 | static_cast<uint32_t>(static_cast<uint8_t>(t[1])) << 16 |
+           static_cast<uint32_t>(static_cast<uint8_t>(t[2])) << 8 | static_cast<uint8_t>(t[3]);
+}
+
+// font-variant-numeric, in the order of the computed value
+struct FontNumeric { std::string_view name, tag; };
+inline constexpr FontNumeric kFontNumeric[] = {{"lining-nums", "lnum"}, {"oldstyle-nums", "onum"}, {"proportional-nums", "pnum"}, {"tabular-nums", "tnum"},
+                                               {"diagonal-fractions", "frac"}, {"stacked-fractions", "afrc"}, {"ordinal", "ordn"}, {"slashed-zero", "zero"}};
+
 // Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
 
 struct FontFamilyList {
@@ -165,13 +178,16 @@ struct FontFamilyList {
     bool ligatures = true;          // off for spaced letters, so that each keeps its place
     uint8_t no_synthesis = 0;       // kSynth...
     FontAxesRef axes;
+    FontFeatures features;
+    uint32_t feature_hash = 0;      // 0 without features
+    bool kerning = true;
     uint32_t scope = 0;             // the <iframe> whose @font-face rules count, 0 for the page
     std::string text;               // computed value of font-family
 
     bool empty() const noexcept { return names.empty(); }
-    uint32_t key() const noexcept { return hash ^ no_synthesis ^ axes.hash; }
+    uint32_t key() const noexcept { return hash ^ no_synthesis ^ axes.hash ^ feature_hash ^ (kerning ? 0u : 0x9E3779B9u); }
     bool operator==(const FontFamilyList& o) const noexcept {
-        return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && axes == o.axes && scope == o.scope && names == o.names;
+        return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && axes == o.axes && kerning == o.kerning && features == o.features && scope == o.scope && names == o.names;
     }
     bool operator!=(const FontFamilyList& o) const noexcept { return !(*this == o); }
 };
@@ -258,12 +274,6 @@ constexpr float kNormalLineHeight = -1.0f; // `normal`: the font decides
 
 enum class VerticalAlign : uint8_t { Baseline, Top, Middle, Bottom, Sub, Super, TextTop, TextBottom, Length };
 enum class BorderStyle : uint8_t { None, Hidden, Solid, Dashed, Dotted, Double, Groove, Ridge, Inset, Outset, Auto }; // Auto for outlines
-enum class BlendMode : uint8_t {
-    Normal, Multiply, Screen, Overlay, Darken, Lighten,
-    ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion,
-    Hue, Saturation, Color, Luminosity, PlusLighter
-};
-
 struct GridAreaRect {
     int row_start = 1; // 1-based
     int row_span = 1;
@@ -399,9 +409,25 @@ enum class ContainerType : uint8_t { Normal, InlineSize, Size };
 
 enum class ScrollbarWidth : uint8_t { Auto, Thin, None };
 
-// scroll-behavior, scroll-padding, scroll-margin
+inline constexpr std::string_view kResizeNames[] = {"none", "both", "horizontal", "vertical", "inline", "block"};
+
+struct ScrollbarColors {
+    Color thumb, track;
+    bool operator==(const ScrollbarColors&) const = default;
+};
+
+enum class Hyphens : uint8_t { Manual, None, Auto }; // without dictionaries, auto is like manual
+
+enum class SnapAlign : uint8_t { None, Start, End, Center };
+enum class Overscroll : uint8_t { Auto, Contain, None };
+
+// scroll-behavior, scroll-padding, scroll-margin, scroll-snap-*, overscroll-behavior
 struct ScrollStyle {
     bool  smooth = false;
+    bool  snap_x = false, snap_y = false, snap_always = false; // scroll-snap-type; `always`: mandatory
+    bool  snap_stop = false;
+    SnapAlign  snap_block = SnapAlign::None, snap_inline = SnapAlign::None;
+    Overscroll over_x = Overscroll::Auto, over_y = Overscroll::Auto;
     Edges padding{Length::auto_len(), Length::auto_len(), Length::auto_len(), Length::auto_len()};
     Edges margin;
 };
@@ -460,14 +486,16 @@ struct CssGradient {
 
 namespace brwsr {
 
+enum class ContentVisibility : uint8_t { Visible, Auto, Hidden };
+
 struct ClipPath {
-    enum class Kind : uint8_t { None, Inset, Circle, Ellipse, Polygon };
+    enum class Kind : uint8_t { None, Inset, Circle, Ellipse, Polygon, Path };
     Kind   kind = Kind::None;
     Length inset_t = Length::px(0);
     Length inset_r = Length::px(0);
     Length inset_b = Length::px(0);
     Length inset_l = Length::px(0);
-    Length inset_radius = Length::px(0);
+    CornerStyleRef inset_corners;
     Length rx = Length::auto_len();
     Length ry = Length::auto_len();
     Length cx = Length::pct(50.0f);
@@ -475,6 +503,7 @@ struct ClipPath {
     bool   farthest_side = false;
     bool   even_odd = false;
     std::vector<std::pair<Length, Length>> points;
+    std::string path; // with absolute commands
 
     bool operator==(const ClipPath&) const = default;
 };
@@ -619,9 +648,14 @@ struct ComputedStyle {
     bool      flow_root = false;       // display: flow-root
     bool      contain_layout = false;
     ContainerType container_type = ContainerType::Normal;
+    ContentVisibility content_visibility = ContentVisibility::Visible;
+    bool      contain_w = false, contain_h = false; // size containment
+    float     intrinsic_w = -1.0f, intrinsic_h = -1.0f; // contain-intrinsic-size, -1: none
+    bool      intrinsic_auto_w = false, intrinsic_auto_h = false;
     std::shared_ptr<const std::vector<std::string>> container_names;
     ListStyle list_style = ListStyle::Disc; // list-style-type
     bool list_style_inside = false;
+    std::shared_ptr<const std::string> list_string, list_image; // a string as type (list_style is Decimal then); the address of the image
     bool appearance_none = false;
     int       z_index = 0;
     bool      z_index_auto = true;
@@ -632,10 +666,14 @@ struct ComputedStyle {
     std::string content; // its text
     struct ContentPart {
         std::string text, url;
+        bool list_item = false, nested = false; // counter(list-item) or counters(list-item, text) in `number`, known to the layout
+        ListStyle number = ListStyle::Decimal;
         bool operator==(const ContentPart&) const = default;
     };
-    std::shared_ptr<const std::vector<ContentPart>> content_parts; // if there are pictures in it
-    const std::string* content_image() const { return content_parts && content_parts->size() == 1 ? &content_parts->front().url : nullptr; }
+    std::shared_ptr<const std::vector<ContentPart>> content_parts; // if there are pictures or numbers of list items in it
+    std::shared_ptr<const std::string> written_content; // if it is more than one string
+    std::shared_ptr<const std::string> counted_content; // the same with the quotes, if it depends on what is before the element
+    const std::string* content_image() const { return content_parts && content_parts->size() == 1 && !content_parts->front().list_item ? &content_parts->front().url : nullptr; }
 
     Length width = Length::auto_len();
     Length height = Length::auto_len();
@@ -665,6 +703,12 @@ struct ComputedStyle {
     float border_spacing = 0.0f, border_spacing_y = 0.0f;
     bool  border_collapse = false;
     bool  table_layout_fixed = false;
+
+    // content-visibility is not for inline boxes and not for (parts of) tables
+    bool skips_contents_by_display() const {
+        return content_visibility != ContentVisibility::Visible && display != Display::Inline && display != Display::Table && display != Display::TableRow &&
+               display != Display::TableRowGroup && display != Display::Contents && display != Display::None;
+    }
 
     // Percentages are of the width along x and of the height along y
     CornerRadii resolve_border_radii(float w, float h) const {
@@ -766,6 +810,9 @@ struct ComputedStyle {
     uint8_t       text_box_trim = 0; // kTrimStart, kTrimEnd
     WhiteSpace    white_space = WhiteSpace::Normal;
     bool          text_balance = false; // text-wrap-style
+    Hyphens       hyphens = Hyphens::Manual;
+    std::shared_ptr<const std::string> hyphen; // hyphenate-character; null: auto
+    std::string_view shown_hyphen() const { return hyphen ? std::string_view(*hyphen) : std::string_view("-"); }
     bool          text_ellipsis = false;
     int           line_clamp = 0;
     bool          clamps_lines = false; // in a vertical -webkit-box
@@ -774,6 +821,9 @@ struct ComputedStyle {
     TextSpacing   spacing() const { return {letter_spacing, word_spacing}; }
     uint8_t       no_synthesis = 0; // kSynth...
     FontAxesRef   font_axes;
+    uint8_t       font_numeric = 0; // kFontNumeric
+    enum class FontKerning : uint8_t { Auto, Normal, None } font_kerning = FontKerning::Auto;
+    std::shared_ptr<const FontFeatures> font_features; // of font-feature-settings
     uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
     OverflowWrap  overflow_wrap = OverflowWrap::Normal;
@@ -836,6 +886,9 @@ struct ComputedStyle {
     // CSS Counters (Lists & Counters L3)
     std::vector<std::pair<std::string, int>> counter_reset;
     std::vector<std::pair<std::string, int>> counter_increment;
+    std::vector<std::pair<std::string, int>> counter_set;
+    std::shared_ptr<const AnchorStyle> anchor; // null for the initial values
+    std::shared_ptr<const std::vector<std::string>> quotes; // open and close for each level; empty: none, null: those of the language
 
     // Custom properties (copy-on-write shared across inherited descendants & LayoutBox copies)
     std::shared_ptr<const CustomPropMap> custom_props;
@@ -843,11 +896,16 @@ struct ComputedStyle {
     // Generated pseudo-element styles (::before / ::after when content is set)
     std::shared_ptr<ComputedStyle> before_style;
     std::shared_ptr<ComputedStyle> after_style;
-    std::shared_ptr<ComputedStyle> placeholder_style, first_letter_style; // when a rule is for it
+    std::shared_ptr<ComputedStyle> placeholder_style, first_letter_style, marker_style; // when a rule is for it
     std::shared_ptr<ComputedStyle> backdrop_style; // of an element in the top layer
     std::shared_ptr<ComputedStyle> file_button_style; // of an <input type=file>
 
+    bool field_by_content = false; // field-sizing: content
+    bool hide_empty_cells = false; // empty-cells: hide
+    enum class Resize : uint8_t { None, Both, Horizontal, Vertical, Inline, Block } resize = Resize::None;
     ScrollbarWidth scrollbar_width = ScrollbarWidth::Auto;
+    std::shared_ptr<const ScrollbarColors> scrollbar_colors; // null: auto
+    enum class ScrollbarGutter : uint8_t { Auto, Stable, BothEdges } scrollbar_gutter = ScrollbarGutter::Auto; // the bars take no room
     bool scrollbar_hidden = false; // by ::-webkit-scrollbar
 
     bool operator==(const ComputedStyle&) const = default;
@@ -879,6 +937,7 @@ struct SvgFont {
 
 // The content is the icon that stands for a missing picture, and perhaps its text
 bool shows_missing_icon(const ComputedStyle& st);
+std::string content_text(std::string_view written, const Node* node); // the computed value of content
 // All inherited properties but the custom ones
 void inherit_style(ComputedStyle& st, const ComputedStyle& from);
 ComputedStyle style_without_rules(const ComputedStyle& parent);
@@ -959,7 +1018,8 @@ void fit_grid_repeat(std::vector<GridTrack>& tracks, GridAutoRepeat& rep, float 
 
 // Counter value or symbol in a list style; a marker also has the separator behind a number.
 std::string format_counter(int value, ListStyle style);
-std::string list_marker_text(int ordinal, ListStyle style);
+std::string list_marker_text(int ordinal, const ComputedStyle& st);
+bool has_marker(const ComputedStyle& st); // of a list item
 
 // The node around it in the flat tree: a slot, or the host of a shadow tree
 const Node* flat_parent(const Node* n);

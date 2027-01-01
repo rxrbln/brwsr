@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -77,6 +78,9 @@ int arc_segments(float r_px, float sweep);
 
 // Parses SVG path data up to the first error. `ends` receives the point indices of the segment ends of every subpath.
 void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys, std::vector<std::vector<size_t>>* ends = nullptr);
+
+// The same path with absolute commands and single spaces, as CSS shows it; empty if it has an error
+std::string absolute_path_text(std::string_view d);
 
 // Smallest pixel rectangle around the points.
 PixelRect path_bounds(const std::vector<Subpath>& polys);

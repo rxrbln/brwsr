@@ -44,6 +44,12 @@ FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fon
     _empty_x = _indent + std::max(0.0f, width - _indent) * part;
 }
 
+float FieldText::widest() const {
+    float w = lines[0].x;
+    for (const Line& line : lines) w = std::max(w, line.x + line.w);
+    return w;
+}
+
 float FieldText::measure(size_t from, size_t to, float at) const {
     const auto width = [&](std::string_view text) {
         if (text.empty()) return 0.0f;

@@ -233,8 +233,8 @@ struct FaceKernFast {
         ascii_kern_fu.reset();
     }
 
-    void build(const FontFile& tf, KernTable&& kt) {
-        build_kerning(tf, std::move(kt));
+    void build(const FontFile& tf, KernTable&& kt, const FontFile::Replacements& by = {}) {
+        build_kerning(tf, std::move(kt), by);
         if (!tf.has_ligatures()) return;
         auto joined = ascii_kern_fu ? std::make_shared<std::vector<int16_t>>(*ascii_kern_fu) : std::make_shared<std::vector<int16_t>>(96u * 96u, 0);
         std::vector<uint32_t> second;
@@ -251,11 +251,11 @@ struct FaceKernFast {
         if (any) ascii_joined = std::move(joined);
     }
 
-    void build_kerning(const FontFile& tf, KernTable&& kt) {
+    void build_kerning(const FontFile& tf, KernTable&& kt, const FontFile::Replacements& by) {
         clear();
         table = std::move(kt);
         for (uint32_t c = 0; c < 128u; ++c) {
-            ascii_gid[c] = tf.glyph_index(c);
+            ascii_gid[c] = tf.replaced(tf.glyph_index(c), by);
         }
         if (tf.has_kerning()) { // GPOS has precedence
             table.pairs.clear();
@@ -641,6 +641,7 @@ std::string bidi_reorder_utf8(std::string_view utf8_text, TextDirection base_dir
 struct Face {
     std::shared_ptr<const FontFile>     file;
     std::shared_ptr<const FaceKernFast> kern;
+    std::shared_ptr<const FontFile::Replacements> replaces; // by font features
     FontSynthesis synth;
 #ifdef BRWSR_HAS_FREETYPE
     FT_Face ft = nullptr; // system fonts are hinted, under the lock of the engine
@@ -879,7 +880,26 @@ struct FontEngine::Impl {
         State  state = State::Idle;
         size_t next_url = 0;
         std::shared_ptr<const PreparedFont> font;
-        std::unordered_map<uint64_t, FaceRef> instances; // by weight, style and size
+        std::unordered_map<uint64_t, FaceRef> instances; // by weight, style, size and features
+        struct Variant {
+            std::shared_ptr<const FontFile::Replacements> replaces;
+            std::shared_ptr<const FaceKernFast> kern;
+        };
+        std::unordered_map<uint32_t, Variant> variants; // by font features
+
+        const Variant& variant(const FontFamilyList& families) {
+            const auto [it, fresh] = variants.try_emplace(families.feature_hash);
+            Variant& v = it->second;
+            if (!fresh) return v;
+            v.kern = font->kern;
+            auto by = font->file->replacements(families.features);
+            if (by.empty()) return v;
+            auto kern = std::make_shared<FaceKernFast>();
+            kern->build(*font->file, KernTable(font->kern->table), by);
+            v.kern = std::move(kern);
+            v.replaces = std::make_shared<const FontFile::Replacements>(std::move(by));
+            return v;
+        }
 
         bool in_range(uint32_t cp) const {
             return decl.ranges.empty() || std::any_of(decl.ranges.begin(), decl.ranges.end(), [&](const auto& r) { return cp >= r.first && cp <= r.second; });
@@ -904,12 +924,18 @@ struct FontEngine::Impl {
             const uint64_t key = static_cast<uint64_t>(w * 16.0f) << 16 | size << 3 | (synth.bold ? 4u : 0u) | (synth.slant ? 2u : 0u) | (slope ? 1u : 0u);
             FontAxes axes = families ? families->axes.get() : FontAxes{};
             if (!decl.auto_stretch) axes.stretch = std::clamp(axes.stretch, std::min(decl.stretch_min, decl.stretch_max), std::max(decl.stretch_min, decl.stretch_max));
-            FaceRef& f = instances[key ^ static_cast<uint64_t>(axes == FontAxes{} ? 0u : axes.hash()) * 0x9E3779B97F4A7C15ull];
+            const uint32_t features = families ? families->feature_hash : 0u;
+            FaceRef& f = instances[key ^ static_cast<uint64_t>(axes == FontAxes{} ? 0u : axes.hash()) * 0x9E3779B97F4A7C15ull ^ static_cast<uint64_t>(features) * 0xC2B2AE3D27D4EB4Full];
             if (!f) {
                 auto made = std::make_shared<Face>();
                 made->file = base.instance(w, slope, static_cast<float>(px) / 64.0f, axes);
                 if (!made->file) made->file = font->file;
                 made->kern = font->kern;
+                if (features) {
+                    const Variant& v = variant(*families);
+                    made->kern = v.kern;
+                    made->replaces = v.replaces;
+                }
                 made->synth = synth;
                 made->size = decl.size;
                 made->ascent = decl.ascent;
@@ -1135,6 +1161,8 @@ struct FontEngine::Impl {
         if (const WebFamily* web = web_family(generic_name(fam), families)) mix_family(*web);
         if (sig && families && families->no_synthesis) mix_tag(families->no_synthesis);
         if (sig && families && families->axes) mix_tag(families->axes.hash | 1ull << 61);
+        if (sig && families && families->feature_hash) mix_tag(families->feature_hash | 3ull << 60);
+        if (families && !families->kerning) mix_tag(5ull << 60);
         if (sig && joins(families) && !(sig ^= 0x5851F42D4C957F2Dull)) sig = 1;
         return sig;
     }
@@ -1216,6 +1244,7 @@ struct FontEngine::Impl {
         text.resize(w);
     }
 
+    static bool kerns(const FontFamilyList* families) { return !families || families->kerning; }
     static bool joins(const FontFamilyList* families) { return families && families->ligatures; }
 
     // Replaces the ligatures of web and named fonts by one number each.
@@ -1255,8 +1284,14 @@ struct FontEngine::Impl {
         items.resize(w);
     }
 
-    // The font for a character: the families in their order, then icon fonts and the system.
     Resolved resolve_locked(uint32_t cp, FontFamily fam, const FontFamilyList* families, int weight, bool italic, int px, bool want) {
+        Resolved out = font_of_locked(cp, fam, families, weight, italic, px, want);
+        if (out.gid && out.face && *out.face && (*out.face)->replaces && cp < kFirstSequence) out.gid = (*out.face)->file->replaced(out.gid, *(*out.face)->replaces);
+        return out;
+    }
+
+    // The font for a character: the families in their order, then icon fonts and the system.
+    Resolved font_of_locked(uint32_t cp, FontFamily fam, const FontFamilyList* families, int weight, bool italic, int px, bool want) {
         Resolved out;
         bool emoji = cp >= 0x231Au && in_ranges(kEmojiPresentation, cp);
         uint32_t emoji_gid = 0;
@@ -1264,7 +1299,7 @@ struct FontEngine::Impl {
             if (cp - kFirstSequence >= sequences.size()) return out;
             const Sequence& seq = sequences[cp - kFirstSequence];
             if (seq.font) {
-                out = resolve_locked(seq.characters[0], fam, families, weight, italic, px, want);
+                out = font_of_locked(seq.characters[0], fam, families, weight, italic, px, want);
                 if (out.face && (*out.face)->file->identity() == seq.font) out.gid = seq.gid;
                 return out;
             }
@@ -1588,6 +1623,8 @@ struct FontEngine::Impl {
             if (!main && ch > 32u && faces[ch] && faces[ch]->size > 0.0f && table_of(faces[ch])) main = faces[ch];
         }
         if (!main) return tbl;
+        const bool kerned = kerns(families);
+        mixed = !kerned;
         for (uint32_t ch = 32; ch < 128u; ++ch) mixed |= faces[ch] != main;
         tbl.kern_scale = main->file->scale(main->em(px));
         tbl.kern_fu = table_of(main);
@@ -1601,7 +1638,7 @@ struct FontEngine::Impl {
             for (uint32_t r = 32; r < 128u; ++r) {
                 const size_t at = (l - 32u) * 96u + (r - 32u);
                 if (faces[l] != faces[r]) continue;
-                (*own)[at] = (*kern)[at] == kMayJoin ? kMayJoin : static_cast<int16_t>(std::lround(std::clamp((*kern)[at] * k, -32767.0f, 32767.0f)));
+                (*own)[at] = (*kern)[at] == kMayJoin ? kMayJoin : !kerned ? int16_t{0} : static_cast<int16_t>(std::lround(std::clamp((*kern)[at] * k, -32767.0f, 32767.0f)));
             }
         }
         tbl.kern_fu = std::move(own);
@@ -1655,7 +1692,7 @@ struct FontEngine::Impl {
     float kerning_locked(uint32_t left_cp, uint32_t right_cp, FontFamily fam,
                          float size_px, int weight, bool italic,
                          const FontFamilyList* families) {
-        if (left_cp == 0 || right_cp == 0) return 0.0f;
+        if (left_cp == 0 || right_cp == 0 || !kerns(families)) return 0.0f;
         if (left_cp < 128u && right_cp < 128u) {
             const auto& tbl = get_ascii_table_locked(fam, size_px, weight, italic, families);
             if (!tbl.may_join(static_cast<uint8_t>(left_cp), static_cast<uint8_t>(right_cp))) return tbl.kerning(left_cp, right_cp);
@@ -1708,7 +1745,7 @@ struct FontEngine::Impl {
         for (const BidiVisualItem& item : visual) {
             CharMetrics m = char_locked(table, item.cp, fam, size_px, weight, italic, families);
             if (prev_cp && prev_cp < 128u && item.cp < 128u && !ascii.may_join(static_cast<uint8_t>(prev_cp), static_cast<uint8_t>(item.cp))) pen_x += ascii.kerning(prev_cp, item.cp);
-            else if (prev_cp) pen_x += pair_kerning(prev, m, px);
+            else if (prev_cp && kerns(families)) pen_x += pair_kerning(prev, m, px);
             out.push_back({item.cp, pen_x, m.advance, (item.level & 1u) != 0});
             pen_x += m.advance;
             prev_cp = item.cp;

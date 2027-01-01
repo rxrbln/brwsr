@@ -4,6 +4,7 @@
 
 #include "css/style.h"
 
+#include "css/rule_text.h"
 #include "gfx/display_list.h"
 
 #include <cstdio>
@@ -203,6 +204,11 @@ bool fill_text(const FillStyleRef& ref, bool mask, std::string_view name, float 
     if (name == "clip") return text(f.clips, "border-box", box);
     if (name == "position-x") return text(f.pos_x, "0%", [&](const Length& l) { return length(l, font); });
     if (name == "position-y") return text(f.pos_y, "0%", [&](const Length& l) { return length(l, font); });
+    if (name == "blend-mode") return text(f.blends, "normal", [](BlendMode m) { return std::string(kBlendModeNames[static_cast<size_t>(m)]); });
+    if (name == "attachment") {
+        static constexpr const char* kNames[] = {"scroll", "fixed", "local"};
+        return text(f.attachments, "scroll", [](FillAttachment a) { return std::string(kNames[static_cast<size_t>(a)]); });
+    }
     if (name == "composite") {
         static constexpr const char* kNames[] = {"add", "subtract", "intersect", "exclude"};
         return text(f.composites, "add", [](MaskComposite c) { return std::string(kNames[static_cast<size_t>(c)]); });
@@ -265,8 +271,19 @@ std::string clip_path(const ClipPath& c, float font) {
         if (sides[3] == sides[1]) n = sides[2] != sides[0] ? 3 : sides[1] != sides[0] ? 2 : 1;
         std::string out = "inset(" + sides[0];
         for (size_t i = 1; i < n; ++i) out += " " + sides[i];
-        return out + (c.inset_radius == Length::px(0) ? "" : " round " + at(c.inset_radius)) + ")";
+        if (c.inset_corners) {
+            const CornerStyle& corners = *c.inset_corners.p;
+            const auto axis = [&](const std::array<Length, 4>& l) {
+                const size_t count = l[3] != l[1] ? 4 : l[2] != l[0] ? 3 : l[1] != l[0] ? 2 : 1;
+                std::string text = at(l[0]);
+                for (size_t i = 1; i < count; ++i) text += " " + at(l[i]);
+                return text;
+            };
+            out += " round " + axis(corners.x) + (corners.x == corners.y ? "" : " / " + axis(corners.y));
+        }
+        return out + ")";
     }
+    case ClipPath::Kind::Path: return std::string("path(") + (c.even_odd ? "evenodd, " : "") + "\"" + c.path + "\")";
     case ClipPath::Kind::Circle: return "circle(" + radius(c.rx) + center;
     case ClipPath::Kind::Ellipse: return "ellipse(" + radius(c.rx) + " " + radius(c.ry) + center;
     case ClipPath::Kind::Polygon:
@@ -320,10 +337,14 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
         const float z = st.own_scale[0].v[2];
         return number(x) + (z != 1.0f ? " " + number(y) + " " + number(z) : x == y ? "" : " " + number(y));
     }
-    if (prop == "mix-blend-mode") {
-        static constexpr const char* kNames[] = {"normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light",
-                                                 "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter"};
-        return kNames[static_cast<size_t>(st.mix_blend_mode)];
+    if (prop == "mix-blend-mode") return std::string(kBlendModeNames[static_cast<size_t>(st.mix_blend_mode)]);
+    if (prop == "scrollbar-color") return st.scrollbar_colors ? css_color_text(st.scrollbar_colors->thumb) + " " + css_color_text(st.scrollbar_colors->track) : "auto";
+    if (prop == "field-sizing") return st.field_by_content ? "content" : "fixed";
+    if (prop == "empty-cells") return st.hide_empty_cells ? "hide" : "show";
+    if (prop == "resize") return std::string(kResizeNames[static_cast<size_t>(st.resize)]);
+    if (prop == "scrollbar-gutter") {
+        static constexpr const char* kNames[] = {"auto", "stable", "stable both-edges"};
+        return kNames[static_cast<size_t>(st.scrollbar_gutter)];
     }
     if (prop == "clear") {
         static constexpr const char* kNames[] = {"none", "left", "right", "both"};
@@ -340,6 +361,16 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     if (prop == "text-fill-color") return css_color_text(st.color);
     if (prop == "list-style-position") return st.list_style_inside ? "inside" : "outside";
     if (prop == "font-variant-ligatures") return st.no_ligatures & 1 ? "none" : "normal";
+    if (prop == "font-variant-numeric") {
+        std::string out;
+        for (size_t i = 0; i < std::size(kFontNumeric); ++i)
+            if (st.font_numeric >> i & 1u) out += (out.empty() ? "" : " ") + std::string(kFontNumeric[i].name);
+        return out.empty() ? "normal" : out;
+    }
+    if (prop == "font-kerning") {
+        static constexpr const char* kNames[] = {"auto", "normal", "none"};
+        return kNames[static_cast<size_t>(st.font_kerning)];
+    }
     if (prop == "font-stretch") return number(st.font_axes.get().stretch) + "%";
     if (prop == "font-variation-settings") return font_variations_text(st.font_axes.get().settings);
     if (prop == "font-optical-sizing") return st.font_axes.get().optical ? "auto" : "none";
@@ -364,8 +395,20 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
         return keep ? "preserve" : st.white_space == WhiteSpace::PreLine ? "preserve-breaks" : "collapse";
     }
     if (prop == "text-wrap-mode") return st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::NoWrap ? "nowrap" : "wrap";
-    if (prop == "counter-reset" || prop == "counter-increment") {
-        const auto& counters = prop == "counter-reset" ? st.counter_reset : st.counter_increment;
+    if (prop == "hyphens") return st.hyphens == Hyphens::None ? "none" : st.hyphens == Hyphens::Auto ? "auto" : "manual";
+    if (prop == "hyphenate-character") return st.hyphen ? css_string_text(*st.hyphen) : "auto";
+    if (prop == "anchor-name" || prop == "anchor-scope" || prop == "position-anchor" || prop == "position-area" || prop == "position-try-fallbacks") {
+        static const AnchorStyle initial;
+        const AnchorStyle& a = st.anchor ? *st.anchor : initial;
+        if (prop == "position-anchor") return a.target.empty() ? "auto" : a.target;
+        if (prop == "position-area") return a.area.empty() ? "none" : a.area;
+        if (prop == "anchor-scope" && a.scope_all) return "all";
+        const std::vector<std::string>& names = prop == "anchor-name" ? a.names : prop == "anchor-scope" ? a.scope : a.tries;
+        return names.empty() ? "none" : list(names, ", ", [](const std::string& s) { return s; });
+    }
+    if (prop == "quotes") return !st.quotes ? "auto" : st.quotes->empty() ? "none" : list(*st.quotes, " ", [](const std::string& q) { return css_string_text(q); });
+    if (prop == "counter-reset" || prop == "counter-increment" || prop == "counter-set") {
+        const auto& counters = prop == "counter-reset" ? st.counter_reset : prop == "counter-set" ? st.counter_set : st.counter_increment;
         return counters.empty() ? "none" : list(counters, " ", [](const auto& c) { return c.first + " " + std::to_string(c.second); });
     }
     if (prop == "grid-auto-flow") return st.grid_auto_flow_col ? (st.grid_auto_flow_dense ? "column dense" : "column") : st.grid_auto_flow_dense ? "dense" : "row";
@@ -418,6 +461,10 @@ static std::string with_absolute_urls(const std::string& text, const std::functi
 
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
     const float font = st.font_size;
+    if (prop == "list-style-image") {
+        out = st.list_image ? "url(" + quoted(absolute(*st.list_image)) + ")" : "none";
+        return true;
+    }
     if (const bool fill = prop == "fill"; fill || is_svg_property(prop)) {
         const std::string* value = st.svg.find(prop);
         if (value || !fill) {

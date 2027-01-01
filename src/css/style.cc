@@ -6,9 +6,11 @@
 #include "core/text.h"
 #include "css/grammar.h"
 #include "css/invalidation.h"
+#include "css/rule_text.h"
 #include "core/css_math.h"
 #include "core/str.h"
 #include "core/url.h"
+#include "gfx/path_raster.h"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +22,8 @@
 #endif
 
 namespace brwsr {
+
+static bool is_value_of(const GrammarType& type, std::string_view s);
 
 namespace {
 
@@ -322,7 +326,6 @@ bool parse_color_or_current(std::string_view tok, Color current_color, Color& ou
     return parse_css_color_with_current(tok, current_color, out);
 }
 
-// Sets those sides of scroll-padding or scroll-margin that the property is for
 void set_container_type(ComputedStyle& st, std::string_view val) {
     st.container_type = ContainerType::Normal;
     for (std::string_view tok : split_css_tokens(val)) {
@@ -337,6 +340,29 @@ void set_container_names(ComputedStyle& st, std::string_view val) {
     st.container_names = names.empty() ? nullptr : std::make_shared<const std::vector<std::string>>(std::move(names));
 }
 
+// scroll-snap-* and overscroll-behavior; an unknown value is the initial one
+void set_scroll_words(ComputedStyle& st, PropId pid, std::string_view val) {
+    ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+    const auto toks = split_css_tokens(val);
+    const auto is = [&](size_t i, std::string_view word) { return !toks.empty() && ascii_ieq(toks[std::min(i, toks.size() - 1)], word); };
+    const auto align = [&](size_t i) { return is(i, "start") ? SnapAlign::Start : is(i, "end") ? SnapAlign::End : is(i, "center") ? SnapAlign::Center : SnapAlign::None; };
+    const auto over = [&](size_t i) { return is(i, "contain") ? Overscroll::Contain : is(i, "none") ? Overscroll::None : Overscroll::Auto; };
+    switch (pid) {
+    case PropId::ScrollSnapType:
+        s.snap_x = is(0, "x") || is(0, "inline") || is(0, "both");
+        s.snap_y = is(0, "y") || is(0, "block") || is(0, "both");
+        s.snap_always = toks.size() > 1 && is(1, "mandatory");
+        break;
+    case PropId::ScrollSnapAlign: s.snap_block = align(0), s.snap_inline = align(1); break;
+    case PropId::ScrollSnapStop: s.snap_stop = is(0, "always"); break;
+    case PropId::OverscrollBehaviorX: s.over_x = over(0); break;
+    case PropId::OverscrollBehaviorY: s.over_y = over(0); break;
+    default: s.over_x = over(0), s.over_y = over(1); break;
+    }
+    st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
+}
+
+// Sets those sides of scroll-padding or scroll-margin that the property is for
 void set_scroll_edges(ComputedStyle& st, PropId pid, const Edges& to) {
     static constexpr uint8_t kSides[] = {15, 1, 2, 4, 8, 5, 10};
     ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
@@ -1038,14 +1064,55 @@ void set_custom_prop(ComputedStyle& st, std::string_view prop, std::string_view 
 
 struct CounterSave {
     std::string name;
-    bool existed = false;
-    int prev_value = 0;
 };
 
 struct CounterEnv {
-    std::unordered_map<std::string, int> values;
+    std::unordered_map<std::string, std::vector<int>> values; // of the scopes around, the innermost is the last
     int quotes = 0; // open ones
+    bool asked = false; // some content depends on what is before it
 };
+
+// Quotes of CLDR for languages that do not have the English ones
+struct LanguageQuotes { std::string_view lang; std::array<std::string_view, 4> marks; };
+constexpr std::array<std::string_view, 4> kQuotes = {"\u201C", "\u201D", "\u2018", "\u2019"}, kLow = {"\u201E", "\u201C", "\u201A", "\u2018"},
+    kLowTwice = {"\u201E", "\u201C", "\u201E", "\u201C"}, kAngleQuote = {"\u00AB", "\u00BB", "\u201C", "\u201D"}, kAngleLow = {"\u00AB", "\u00BB", "\u201E", "\u201C"},
+    kAngles = {"\u00AB", "\u00BB", "\u2039", "\u203A"}, kAngleTwice = {"\u00AB", "\u00BB", "\u00AB", "\u00BB"}, kAngleSingle = {"\u00AB", "\u00BB", "\u2018", "\u2019"},
+    kLowAngle = {"\u201E", "\u201D", "\u00AB", "\u00BB"}, kRight = {"\u201D", "\u201D", "\u2019", "\u2019"}, kTurned = {"\u201D", "\u201C", "\u2019", "\u2018"},
+    kCorners = {"\u300C", "\u300D", "\u300E", "\u300F"};
+constexpr LanguageQuotes kLanguageQuotes[] = {
+    {"am", kAngles}, {"ar", kTurned}, {"be", kAngleLow}, {"bg", kLowTwice}, {"br", kAngleQuote}, {"bs", {"\u201E", "\u201D", "\u2018", "\u2019"}}, {"ca", kAngleQuote},
+    {"cs", kLow}, {"de", kLow}, {"el", kAngleQuote}, {"eo", {"\u201C", "\u201D", "\u00AB", "\u00BB"}}, {"et", kLow}, {"eu", kAngleQuote}, {"fa", kAngles}, {"fi", kRight},
+    {"fr", kAngleTwice}, {"fr-ca", {"\u00AB", "\u00BB", "\u201D", "\u201C"}}, {"fr-ch", kAngles}, {"he", kRight}, {"hr", kLow}, {"hu", {"\u201E", "\u201D", "\u00BB", "\u00AB"}},
+    {"hy", kAngleTwice}, {"is", kLow}, {"it", kAngleQuote}, {"ja", kCorners}, {"ka", {"\u201E", "\u201C", "\u00AB", "\u00BB"}}, {"kk", kAngleQuote}, {"ky", kAngleLow}, {"lb", kLow},
+    {"lt", kLowTwice}, {"mk", kLow}, {"nb", kAngleSingle}, {"nl", {"\u2018", "\u2019", "\u2018", "\u2019"}}, {"nn", kAngleSingle}, {"no", kAngleSingle}, {"pl", kLowAngle},
+    {"pt-pt", kAngleQuote}, {"rm", kAngles}, {"ro", kLowAngle}, {"ru", kAngleLow}, {"sk", kLow}, {"sl", kLow}, {"sr", {"\u201E", "\u201D", "\u2019", "\u2019"}}, {"sv", kRight},
+    {"tk", {"\u201C", "\u201D", "\u201C", "\u201D"}}, {"uk", kAngleLow}, {"ur", kTurned}, {"uz", {"\u201C", "\u201D", "\u2019", "\u2018"}}, {"yue", kCorners}, {"zh-hant", kCorners}};
+
+// The mark of a level, 0 is the outermost
+std::string_view quote_mark(const ComputedStyle& st, const Node* node, int level, bool close) {
+    const size_t at = static_cast<size_t>(std::max(0, level));
+    if (st.quotes) return st.quotes->empty() ? std::string_view() : std::string_view((*st.quotes)[std::min(at, st.quotes->size() / 2 - 1) * 2 + close]);
+    const std::string_view lang = node ? language_of(node) : std::string_view();
+    const std::array<std::string_view, 4>* marks = &kQuotes;
+    size_t best = 0;
+    for (const LanguageQuotes& q : kLanguageQuotes)
+        if (q.lang.size() > best && lang.size() >= q.lang.size() && ascii_ieq(lang.substr(0, q.lang.size()), q.lang) && (lang.size() == q.lang.size() || lang[q.lang.size()] == '-'))
+            marks = &q.marks, best = q.lang.size();
+    return (*marks)[std::min<size_t>(at, 1) * 2 + close];
+}
+
+void parse_quotes(ComputedStyle& st, std::string_view val) {
+    if (ascii_ieq(val, "auto") || ascii_ieq(val, "initial")) { st.quotes = nullptr; return; }
+    std::vector<std::string> marks;
+    if (!ascii_ieq(val, "none")) {
+        for (const std::string_view t : split_css_tokens(val)) {
+            if (t.size() < 2 || (t[0] != '"' && t[0] != '\'')) return;
+            marks.push_back(unescape_css_string(t.substr(1, t.size() - 2)));
+        }
+        if (marks.empty() || marks.size() % 2) return;
+    }
+    st.quotes = std::make_shared<const std::vector<std::string>>(std::move(marks));
+}
 
 void parse_counter_list(std::string_view val, int default_num,
                         std::vector<std::pair<std::string, int>>& out) {
@@ -1091,24 +1158,7 @@ ListStyle parse_list_style(std::string_view name) {
         {"lower-roman", ListStyle::LowerRoman}, {"upper-roman", ListStyle::UpperRoman}, {"lower-greek", ListStyle::LowerGreek}};
     for (const auto& s : kStyles)
         if (ascii_ieq(name, s.name)) return s.style;
-    // Strings and symbols() as markers are not supported and get the initial value
-    return name.find_first_of("\"'(") != std::string_view::npos ? ListStyle::Disc : ListStyle::Decimal;
-}
-
-// The position and the image are not supported; `none` stands for the type unless there is another one.
-ListStyle parse_list_style_shorthand(std::string_view val) {
-    bool none = false, image = false;
-    for (size_t i = 0; i < val.size();) {
-        const size_t start = i;
-        int paren = 0;
-        for (; i < val.size() && (paren > 0 || !is_ascii_space(val[i])); ++i) paren += (val[i] == '(') - (val[i] == ')');
-        const std::string_view tok = val.substr(start, i - start);
-        if (tok.empty()) ++i;
-        else if (ascii_ieq(tok, "none")) none = true;
-        else if (tok.find('(') != std::string_view::npos) image = true;
-        else if (!ascii_ieq(tok, "inside") && !ascii_ieq(tok, "outside")) return parse_list_style(tok);
-    }
-    return none && !image ? ListStyle::None : ListStyle::Disc;
+    return ListStyle::Decimal;
 }
 
 // Up to the bracket that closes the function at the start
@@ -1125,16 +1175,58 @@ size_t function_length(std::string_view v) {
     return v.size();
 }
 
+void set_list_type(ComputedStyle& st, std::string_view val) {
+    const bool string = val.size() > 1 && (val[0] == '"' || val[0] == '\'');
+    st.list_string = string ? std::make_shared<const std::string>(unescape_css_string(val.substr(1, val.size() - 2))) : nullptr;
+    st.list_style = string ? ListStyle::Decimal : parse_list_style(val);
+}
+
+// Gradients are not supported, they count as an image that is not there
+bool set_list_image(ComputedStyle& st, std::string_view val) {
+    const std::string_view name = val.substr(0, val.find('('));
+    if (name.size() == val.size()) return false;
+    const bool gradient = name.size() > 8 && ascii_ieq(name.substr(name.size() - 8), "gradient");
+    st.list_image = gradient ? nullptr : std::make_shared<const std::string>(extract_css_url(val));
+    return true;
+}
+
+// `none` stands for the image, and for the type unless there is another one
+void apply_list_style(ComputedStyle& st, std::string_view val) {
+    bool none = false, type = false;
+    st.list_style = ListStyle::Disc;
+    st.list_string = st.list_image = nullptr;
+    st.list_style_inside = false;
+    for (const std::string_view t : split_css_tokens(val)) {
+        if (ascii_ieq(t, "none")) none = true;
+        else if (ascii_ieq(t, "inside")) st.list_style_inside = true;
+        else if (ascii_ieq(t, "outside")) st.list_style_inside = false;
+        else if (set_list_image(st, t)) continue;
+        else { set_list_type(st, t); type = true; }
+    }
+    if (none && !type) st.list_style = ListStyle::None;
+}
+
+// attr() with a name and maybe a string for elements without it; `len` is that of the function
+std::string attr_text(std::string_view v, size_t len, const Node* node) {
+    const std::string_view arg = trim_view(v.substr(5, len - 5 - (v[len - 1] == ')')));
+    if (const std::string* value = node ? node->find_attr_lower(ascii_lower(arg.substr(0, arg.find_first_of(", \t\n")))) : nullptr) return *value;
+    const size_t comma = arg.find(',');
+    const std::string_view other = comma == std::string_view::npos ? std::string_view() : trim_view(arg.substr(comma + 1));
+    return other.size() > 1 && (other[0] == '"' || other[0] == '\'') ? unescape_css_string(other.substr(1, other.size() - 2)) : std::string();
+}
+
 void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, ComputedStyle& st) {
     std::string_view v = trim_view(raw);
     if (v.empty() || ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
         st.has_content = false;
         st.content.clear();
         st.content_parts.reset();
+        st.written_content.reset();
         return;
     }
     std::string res;
     std::vector<ComputedStyle::ContentPart> parts;
+    bool numbered = false;
     size_t text_from = 0;
     auto end_text = [&] {
         if (text_from < res.size()) parts.push_back({res.substr(text_from), {}});
@@ -1187,33 +1279,38 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
             }
             if (!args.empty() && !args[0].empty()) {
                 std::string cname(args[0]);
-                auto it = env.values.find(cname);
-                int cval = (it != env.values.end()) ? it->second : 0;
-                std::string_view cstyle;
-                if (!is_plural && args.size() >= 2) cstyle = args[1];
-                else if (is_plural && args.size() >= 3) cstyle = args[2];
-                res += format_counter(cval, cstyle.empty() ? ListStyle::Decimal : parse_list_style(trim_view(cstyle)));
+                const auto it = env.values.find(cname);
+                env.asked |= cname != "list-item"; // that one is known to the layout
+                const std::string_view cstyle = args.size() > (is_plural ? 2u : 1u) ? args[is_plural ? 2 : 1] : std::string_view();
+                const ListStyle number = cstyle.empty() ? ListStyle::Decimal : parse_list_style(trim_view(cstyle));
+                const std::string between = is_plural && args.size() > 1 && args[1].size() > 1 ? unescape_css_string(args[1].substr(1, args[1].size() - 2)) : std::string();
+                if (cname == "list-item") {
+                    end_text();
+                    parts.push_back({between, {}, true, is_plural, number});
+                    numbered = true;
+                } else if (it == env.values.end()) {
+                    res += format_counter(0, number);
+                } else {
+                    for (size_t k = is_plural ? 0 : it->second.size() - 1; k < it->second.size(); ++k) res += (k && is_plural ? between : "") + format_counter(it->second[k], number);
+                }
                 any = true;
             }
         } else if (ascii_istarts_with(v.substr(i), "attr(")) {
-            const std::string_view rest = v.substr(i + 5);
-            const std::string_view arg = trim_view(rest.substr(0, rest.find(')')));
-            const std::string name = ascii_lower(arg.substr(0, arg.find_first_of(", \t\n")));
-            const std::string* value = node ? node->find_attr_lower(name) : nullptr;
-            const size_t comma = arg.find(',');
-            if (value) res += *value;
-            else if (comma != std::string_view::npos)
-                if (const std::string_view other = trim_view(arg.substr(comma + 1)); other.size() > 1 && (other[0] == '"' || other[0] == '\'')) res += unescape_css_string(other.substr(1, other.size() - 2));
-            i = std::min(n, i + 6 + std::min(rest.size(), rest.find(')')));
+            const size_t len = function_length(v.substr(i));
+            res += attr_text(v.substr(i), len, node);
+            i += len;
             any = true;
         } else if (const std::string_view word = v.substr(i, v.find_first_of(" \t\n\"'", i) - i); ascii_ieq(word, "open-quote") || ascii_ieq(word, "no-open-quote")) {
-            if (word.size() == 10) res += env.quotes % 2 ? "\u2018" : "\u201C";
+            env.asked = true;
+            if (word.size() == 10) res += quote_mark(st, node, env.quotes, false);
             ++env.quotes;
             i += word.size();
             any = true;
         } else if (ascii_ieq(word, "close-quote") || ascii_ieq(word, "no-close-quote")) {
-            if (env.quotes > 0) --env.quotes;
-            if (word.size() == 11) res += env.quotes % 2 ? "\u2019" : "\u201D";
+            env.asked = true;
+            const bool open = env.quotes > 0;
+            if (open) --env.quotes;
+            if (word.size() == 11 && open) res += quote_mark(st, node, env.quotes, true);
             i += word.size();
             any = true;
         } else if (const size_t len = ascii_istarts_with(v.substr(i), "url(") || ascii_istarts_with(v.substr(i), "image-set(") || ascii_istarts_with(v.substr(i), "-webkit-image-set(")
@@ -1230,8 +1327,10 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
     }
     if (any) {
         st.has_content = true;
+        const size_t end = v[0] == '"' || v[0] == '\'' ? v.find(v[0], 1) : 0; // most are one short string
+        st.written_content = end + 1 == v.size() ? nullptr : std::make_shared<const std::string>(v);
         st.content_parts.reset();
-        if (std::any_of(parts.begin(), parts.end(), [](const auto& p) { return !p.url.empty(); })) {
+        if (numbered || std::any_of(parts.begin(), parts.end(), [](const auto& p) { return !p.url.empty(); })) {
             end_text();
             st.content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(std::move(parts));
         }
@@ -1239,28 +1338,33 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
     }
 }
 
+// CSS Lists 3 4: a counter is for the element, what follows it beside it, and everything in them
 void apply_counters(const ComputedStyle& st, CounterEnv& env, std::vector<CounterSave>& saves) {
-    for (const auto& [name, init_val] : st.counter_reset) {
-        bool already_saved = false;
-        for (const auto& s : saves) {
-            if (s.name == name) { already_saved = true; break; }
+    const auto made_here = [&](const std::string& name) { return std::any_of(saves.begin(), saves.end(), [&](const CounterSave& s) { return s.name == name; }); };
+    const auto make = [&](const std::string& name, int value) {
+        std::vector<int>& levels = env.values[name];
+        if (made_here(name)) {
+            levels.back() = value;
+        } else {
+            levels.push_back(value);
+            saves.push_back({name});
         }
-        if (!already_saved) {
-            auto it = env.values.find(name);
-            saves.push_back({name, it != env.values.end(), it != env.values.end() ? it->second : 0});
+    };
+    for (const auto& [name, value] : st.counter_reset) make(name, value);
+    for (const auto* list : {&st.counter_increment, &st.counter_set})
+        for (const auto& [name, value] : *list) {
+            if (!env.values.count(name)) make(name, 0);
+            int& now = env.values[name].back();
+            now = list == &st.counter_set ? value : static_cast<int>(static_cast<unsigned>(now) + static_cast<unsigned>(value));
         }
-        env.values[name] = init_val;
-    }
-    for (const auto& [name, delta] : st.counter_increment) {
-        env.values[name] += delta;
-    }
 }
 
 void restore_counters(CounterEnv& env, const std::vector<CounterSave>& saves) {
-    for (size_t i = saves.size(); i > 0; --i) {
-        const auto& s = saves[i - 1];
-        if (s.existed) env.values[s.name] = s.prev_value;
-        else env.values.erase(s.name);
+    for (const CounterSave& s : saves) {
+        const auto it = env.values.find(s.name);
+        if (it == env.values.end()) continue;
+        it->second.pop_back();
+        if (it->second.empty()) env.values.erase(it);
     }
 }
 
@@ -1729,6 +1833,42 @@ void copy_ink(TextInk& to, const TextInk& from, PropId pid) {
 }
 
 // Applies CSS-wide keywords (`inherit`, `initial`, `unset`) to any property per CSS Cascade L4 §7.3.
+template <typename F>
+void change_anchor(ComputedStyle& st, F&& change) {
+    AnchorStyle a = st.anchor ? *st.anchor : AnchorStyle{};
+    change(a);
+    st.anchor = a == AnchorStyle{} ? nullptr : std::make_shared<const AnchorStyle>(std::move(a));
+}
+
+void copy_anchor_property(ComputedStyle& st, const ComputedStyle& from, PropId pid) {
+    const AnchorStyle src = from.anchor ? *from.anchor : AnchorStyle{};
+    change_anchor(st, [&](AnchorStyle& a) {
+        if (pid == PropId::AnchorName) a.names = src.names;
+        else if (pid == PropId::AnchorScope) a.scope = src.scope, a.scope_all = src.scope_all;
+        else if (pid == PropId::PositionAnchor) a.target = src.target;
+        else if (pid == PropId::PositionArea) a.area = src.area;
+        else a.tries = src.tries;
+    });
+}
+
+// The values that `pid` sets, and for the alignment the word that an AlignItems lacks
+std::array<bool, static_cast<size_t>(AnchorSlot::Count)> anchor_slots(PropId pid) {
+    const bool all = pid == PropId::Inset;
+    return {all || pid == PropId::Left, all || pid == PropId::Right, all || pid == PropId::Top, all || pid == PropId::Bottom, pid == PropId::Width, pid == PropId::Height};
+}
+
+// Called for each value of these properties
+void set_anchor_value(ComputedStyle& st, PropId pid, std::string_view text) {
+    const auto of = anchor_slots(pid);
+    const bool x = pid == PropId::JustifySelf || pid == PropId::PlaceSelf, y = pid == PropId::AlignSelf || pid == PropId::PlaceSelf;
+    if ((!st.anchor && text.empty()) || !(x || y || std::find(of.begin(), of.end(), true) != of.end())) return;
+    change_anchor(st, [&](AnchorStyle& a) {
+        for (size_t i = 0; i < of.size(); ++i) if (of[i]) a.values[i] = text;
+        if (x) a.center_x = !text.empty();
+        if (y) a.center_y = !text.empty();
+    });
+}
+
 void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, PropId pid, CssWideKw kw) {
     const PhysicalProp physical = physical_prop(pid, st);
     if (physical.second != PropId::Unknown) apply_css_wide_keyword(st, parent, physical.second, kw);
@@ -1740,6 +1880,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     const ComputedStyle& reset_src = (kw == CssWideKw::Inherit) ? inh : initial;
     const ComputedStyle& inh_src = (kw == CssWideKw::Initial) ? initial : inh;
     const bool vertical = st.writing_mode != WritingMode::HorizontalTb;
+    set_anchor_value(st, pid, {});
     auto reset = [&](auto... f) { ((st.*f = reset_src.*f), ...); };
     auto inherit = [&](auto... f) { ((st.*f = inh_src.*f), ...); };
     using S = ComputedStyle;
@@ -1765,9 +1906,13 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Clear: reset(&S::clear_mode); break;
     case PropId::Visibility: inherit(&S::visible); break;
     case PropId::PointerEvents: inherit(&S::pointer_events_none); break;
-    case PropId::ListStyle: inherit(&S::list_style, &S::list_style_inside); break;
-    case PropId::ListStyleType: inherit(&S::list_style); break;
+    case PropId::ListStyle: inherit(&S::list_style, &S::list_string, &S::list_image, &S::list_style_inside); break;
+    case PropId::ListStyleType: inherit(&S::list_style, &S::list_string); break;
+    case PropId::ListStyleImage: inherit(&S::list_image); break;
     case PropId::ListStylePosition: inherit(&S::list_style_inside); break;
+    case PropId::Quotes: inherit(&S::quotes); break;
+    case PropId::Hyphens: inherit(&S::hyphens); break;
+    case PropId::HyphenateCharacter: inherit(&S::hyphen); break;
     case PropId::Appearance: reset(&S::appearance_none); break;
     case PropId::BoxSizing: reset(&S::box_sizing); break;
     case PropId::Overflow: reset(&S::overflow, &S::overflow_x, &S::overflow_y); break;
@@ -1785,13 +1930,18 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::MixBlendMode: reset(&S::mix_blend_mode); break;
     case PropId::Isolation:
     case PropId::WillChange: reset(&S::isolate); break;
-    case PropId::Contain: reset(&S::isolate, &S::contain_layout); break;
+    case PropId::Contain: reset(&S::isolate, &S::contain_layout, &S::contain_w, &S::contain_h); break;
+    case PropId::ContentVisibility: reset(&S::content_visibility); break;
+    case PropId::ContainIntrinsicSize: reset(&S::intrinsic_w, &S::intrinsic_h, &S::intrinsic_auto_w, &S::intrinsic_auto_h); break;
+    case PropId::ContainIntrinsicWidth: reset(&S::intrinsic_w, &S::intrinsic_auto_w); break;
+    case PropId::ContainIntrinsicHeight: reset(&S::intrinsic_h, &S::intrinsic_auto_h); break;
     case PropId::ContainerType: reset(&S::container_type); break;
     case PropId::ContainerName: reset(&S::container_names); break;
     case PropId::ContainerShorthand: reset(&S::container_type, &S::container_names); break;
     case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
     case PropId::CounterReset: reset(&S::counter_reset); break;
     case PropId::CounterIncrement: reset(&S::counter_increment); break;
+    case PropId::CounterSet: reset(&S::counter_set); break;
     case PropId::Content: reset(&S::has_content, &S::content, &S::content_parts); break;
     case PropId::Width: reset(&S::width); break;
     case PropId::Height: reset(&S::height); break;
@@ -1818,6 +1968,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Top: reset(&S::top); break;
     case PropId::Right: reset(&S::right); break;
     case PropId::Bottom: reset(&S::bottom); break;
+    case PropId::AnchorName: case PropId::AnchorScope: case PropId::PositionAnchor: case PropId::PositionArea: case PropId::PositionTryFallbacks:
+        copy_anchor_property(st, reset_src, pid);
+        break;
     case PropId::Left: reset(&S::left); break;
     case PropId::Inset: reset(&S::top, &S::right, &S::bottom, &S::left); break;
     case PropId::Margin: reset(&S::margin); break;
@@ -1893,6 +2046,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::BackgroundRepeat:
     case PropId::BackgroundOrigin:
     case PropId::BackgroundClip:
+    case PropId::BackgroundAttachment:
+    case PropId::BackgroundBlendMode:
     case PropId::BackgroundPosition:
     case PropId::BackgroundPositionX:
     case PropId::BackgroundPositionY: {
@@ -1973,8 +2128,11 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::LineClamp: reset(&S::line_clamp); break;
     case PropId::LetterSpacing: inherit(&S::letter_spacing); break;
     case PropId::WordSpacing: inherit(&S::word_spacing); break;
-    case PropId::FontVariant:
-    case PropId::FontFeatureSettings: inherit(&S::no_ligatures); break;
+    case PropId::FontVariant: inherit(&S::no_ligatures, &S::font_numeric); break;
+    case PropId::FontVariantLigatures: inherit(&S::no_ligatures); break;
+    case PropId::FontVariantNumeric: inherit(&S::font_numeric); break;
+    case PropId::FontKerning: inherit(&S::font_kerning); break;
+    case PropId::FontFeatureSettings: inherit(&S::no_ligatures, &S::font_features); break;
     case PropId::FontSynthesis: inherit(&S::no_synthesis); break;
     case PropId::FontStretch: case PropId::FontVariationSettings: case PropId::FontOpticalSizing: {
         FontAxes a = st.font_axes.get(), from = inh_src.font_axes.get();
@@ -2046,9 +2204,26 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ColumnSpan: reset(&S::column_span_all); break;
     case PropId::BreakInside: reset(&S::break_inside_avoid); break;
     case PropId::ScrollbarWidth: reset(&S::scrollbar_width); break;
+    case PropId::ScrollbarColor: inherit(&S::scrollbar_colors); break;
+    case PropId::ScrollbarGutter: reset(&S::scrollbar_gutter); break;
+    case PropId::Resize: reset(&S::resize); break;
+    case PropId::FieldSizing: reset(&S::field_by_content); break;
+    case PropId::EmptyCells: inherit(&S::hide_empty_cells); break;
     case PropId::ScrollBehavior: {
         ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
         s.smooth = reset_src.scroll && reset_src.scroll->smooth;
+        st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
+        break;
+    }
+    case PropId::ScrollSnapType: case PropId::ScrollSnapAlign: case PropId::ScrollSnapStop:
+    case PropId::OverscrollBehavior: case PropId::OverscrollBehaviorX: case PropId::OverscrollBehaviorY: {
+        ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+        const ScrollStyle from = reset_src.scroll ? *reset_src.scroll : ScrollStyle{};
+        if (pid == PropId::ScrollSnapType) s.snap_x = from.snap_x, s.snap_y = from.snap_y, s.snap_always = from.snap_always;
+        else if (pid == PropId::ScrollSnapAlign) s.snap_block = from.snap_block, s.snap_inline = from.snap_inline;
+        else if (pid == PropId::ScrollSnapStop) s.snap_stop = from.snap_stop;
+        if (pid == PropId::OverscrollBehavior || pid == PropId::OverscrollBehaviorX) s.over_x = from.over_x;
+        if (pid == PropId::OverscrollBehavior || pid == PropId::OverscrollBehaviorY) s.over_y = from.over_y;
         st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
         break;
     }
@@ -2488,6 +2663,7 @@ constexpr std::pair<std::string_view, MaskComposite> kMaskComposites[] = {
     {"add", MaskComposite::Add}, {"subtract", MaskComposite::Subtract}, {"intersect", MaskComposite::Intersect},
     {"exclude", MaskComposite::Exclude}, {"source-over", MaskComposite::Add}, {"source-out", MaskComposite::Subtract},
     {"source-in", MaskComposite::Intersect}, {"xor", MaskComposite::Exclude}};
+constexpr std::pair<std::string_view, FillAttachment> kFillAttachments[] = {{"scroll", FillAttachment::Scroll}, {"fixed", FillAttachment::Fixed}, {"local", FillAttachment::Local}};
 constexpr std::pair<std::string_view, MaskMode> kMaskModes[] = {{"alpha", MaskMode::Alpha}, {"luminance", MaskMode::Luminance}, {"match-source", MaskMode::MatchSource}};
 
 struct LayerColor {
@@ -2506,6 +2682,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
     std::vector<FillBox> boxes;
     MaskComposite composite = MaskComposite::Add;
     MaskMode mode = MaskMode::MatchSource;
+    FillAttachment attachment = FillAttachment::Scroll;
     std::vector<std::string_view> repeats, position, sizes;
     for (size_t h = 0; h < halves.size(); ++h) {
         bool in_size = h == 1; // the size comes first behind the slash
@@ -2522,7 +2699,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
             Color c;
             if (parse_keyword(t, kFillBoxes, fb)) boxes.push_back(fb);
             else if (color && ascii_ieq(t, "text")) boxes.push_back(FillBox::Text);
-            else if (color && (ascii_ieq(t, "scroll") || ascii_ieq(t, "fixed") || ascii_ieq(t, "local"))) continue;
+            else if (color && parse_keyword(t, kFillAttachments, attachment)) continue;
             else if (color && !color->set && parse_color_or_current(t, cx.color, c)) *color = {c, true};
             else if (!color && ascii_ieq(t, "no-clip")) boxes.push_back(FillBox::None);
             else if (!color && (parse_keyword(t, kMaskComposites, composite) || parse_keyword(t, kMaskModes, mode))) continue;
@@ -2542,6 +2719,7 @@ bool parse_fill_layer(std::string_view layer, const ValueContext& cx, FillStyle&
     out.pos_x.push_back(x);
     out.pos_y.push_back(y);
     const bool no_origin = boxes.empty() || boxes[0] == FillBox::None || boxes[0] == FillBox::Text;
+    out.attachments.push_back(attachment);
     out.origins.push_back(!no_origin ? boxes[0] : color ? FillBox::Padding : FillBox::Border);
     out.clips.push_back(boxes.empty() ? FillBox::Border : boxes.back());
     out.composites.push_back(composite);
@@ -2607,6 +2785,11 @@ bool parse_background_property(FillStyle& b, std::string_view name, std::string_
         else if (name == "clip") {
             FillBox& c = n.clips.emplace_back(FillBox::Text);
             ok = toks.size() == 1 && (ascii_ieq(toks[0], "text") || parse_keyword(toks[0], kFillBoxes, c));
+        } else if (name == "attachment") ok = toks.size() == 1 && parse_keyword(toks[0], kFillAttachments, n.attachments.emplace_back());
+        else if (name == "blend-mode") {
+            const auto* mode = std::find_if(std::begin(kBlendModeNames), std::end(kBlendModeNames), [&](std::string_view m) { return ascii_ieq(m, toks[0]); });
+            ok = toks.size() == 1 && mode < std::begin(kBlendModeNames) + static_cast<size_t>(BlendMode::PlusLighter);
+            if (ok) n.blends.push_back(static_cast<BlendMode>(mode - std::begin(kBlendModeNames)));
         }
         if (!ok) return false;
     }
@@ -2615,6 +2798,8 @@ bool parse_background_property(FillStyle& b, std::string_view name, std::string_
     else if (name == "repeat") b.repeats = std::move(n.repeats);
     else if (name == "origin") b.origins = std::move(n.origins);
     else if (name == "clip") b.clips = std::move(n.clips);
+    else if (name == "attachment") b.attachments = std::move(n.attachments);
+    else if (name == "blend-mode") b.blends = std::move(n.blends);
     else {
         if (name != "position-y") b.pos_x = std::move(n.pos_x);
         if (name != "position-x") b.pos_y = std::move(n.pos_y);
@@ -2630,6 +2815,8 @@ std::string_view background_part(PropId pid) {
     case PropId::BackgroundRepeat: return "repeat";
     case PropId::BackgroundOrigin: return "origin";
     case PropId::BackgroundClip: return "clip";
+    case PropId::BackgroundAttachment: return "attachment";
+    case PropId::BackgroundBlendMode: return "blend-mode";
     case PropId::BackgroundPositionX: return "position-x";
     case PropId::BackgroundPositionY: return "position-y";
     default: return "position";
@@ -2648,6 +2835,8 @@ void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view n
     if (all || name == "mask-clip") to.clips = from.clips;
     if (all || name == "mask-composite") to.composites = from.composites;
     if (all || name == "mask-mode") to.modes = from.modes;
+    if (name == "mask-attachment") to.attachments = from.attachments;
+    if (name == "mask-blend-mode") to.blends = from.blends;
 }
 
 // Applies the properties of CSS Masking 1 with their -webkit- names.
@@ -2796,12 +2985,31 @@ void finalize_line_height(ComputedStyle& s) {
     if (s.line_height_px >= 0.0f) s.line_height = s.line_height_px / std::max(1e-3f, s.font_size);
 }
 
+// font-feature-settings has precedence over the other properties
+FontFeatures used_features(const ComputedStyle& s) {
+    FontFeatures out = s.font_features ? *s.font_features : FontFeatures{};
+    for (size_t i = 0; i < std::size(kFontNumeric); ++i) {
+        const uint32_t tag = font_tag(kFontNumeric[i].tag);
+        if ((s.font_numeric >> i & 1u) && std::none_of(out.begin(), out.end(), [&](const auto& f) { return f.first == tag; })) out.emplace_back(tag, 1u);
+    }
+    out.erase(std::remove_if(out.begin(), out.end(), [](const auto& f) { return f.second == 0; }), out.end());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 // CSS Text 3 §8.2: no common ligatures between spaced letters
 void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     const bool on = s.no_ligatures == 0 && s.letter_spacing == 0.0f;
-    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->no_synthesis == s.no_synthesis && s.font_families->axes == s.font_axes && s.font_families->scope == env.frame)) return;
+    bool kerning = s.font_kerning != ComputedStyle::FontKerning::None;
+    if (s.font_features) for (const auto& [tag, value] : *s.font_features) if (tag == font_tag("kern")) kerning = value != 0;
+    FontFeatures features = s.font_numeric || s.font_features ? used_features(s) : FontFeatures{};
+    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->kerning == kerning && s.font_families->features == features && s.font_families->no_synthesis == s.no_synthesis && s.font_families->axes == s.font_axes && s.font_families->scope == env.frame)) return;
     auto list = std::make_shared<FontFamilyList>(*s.font_families);
     list->ligatures = on;
+    list->kerning = kerning;
+    list->feature_hash = 0;
+    for (const auto& [tag, value] : features) list->feature_hash = ((list->feature_hash ^ tag) * 16777619u ^ value) * 16777619u | 1u;
+    list->features = std::move(features);
     list->no_synthesis = s.no_synthesis;
     list->axes = s.font_axes;
     list->scope = env.frame;
@@ -3264,6 +3472,22 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     const UnitlessScope unitless(use == LengthUse::Quirky && g_container_units && g_container_units->node->owner_doc && g_container_units->node->owner_doc->quirks);
     if (use != LengthUse::Other && !g_unitless_px && has_plain_number(val)) return;
     const float fp = st.font_size;
+    const bool anchored_inset = pid == PropId::Left || pid == PropId::Right || pid == PropId::Top || pid == PropId::Bottom || pid == PropId::Inset;
+    const bool anchored = (anchored_inset || pid == PropId::Width || pid == PropId::Height) && has_anchor_call(val);
+    if (anchored && pid == PropId::Inset) {
+        const auto parts = split_css_tokens(val);
+        const size_t n = parts.size();
+        const std::pair<PropId, size_t> sides[] = {{PropId::Top, 0}, {PropId::Right, n > 1 ? 1 : 0}, {PropId::Bottom, n > 2 ? 2 : 0}, {PropId::Left, n > 3 ? 3 : n > 1 ? 1 : 0}};
+        if (n <= 4) for (const auto& [side, part] : sides) apply_decl(st, parent, side, parts[part], parent_font, root_font, vw, vh, out_content_expr, budget);
+        return;
+    }
+    if (anchored && !is_value_of({GrammarType::Name::Anchored, anchored_inset ? -1.0 : 0.0, 0.0}, val)) return;
+    if (anchored || ((pid == PropId::JustifySelf || pid == PropId::AlignSelf || pid == PropId::PlaceSelf) && ascii_ieq(val, "anchor-center"))) {
+        apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
+        set_anchor_value(st, pid, val);
+        return;
+    }
+    set_anchor_value(st, pid, {});
     if (const std::string_view name = text_name(pid); !name.empty()) {
         const bool by_field = pid == PropId::Display || pid == PropId::Visibility; // the table has the words that the field lacks
         const std::string_view text = pid == PropId::Display ? single_display(val) : val;
@@ -3344,15 +3568,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.pointer_events_none = false;
         break;
     }
-    case PropId::ListStyle: {
-        st.list_style = parse_list_style_shorthand(val);
-        const auto toks = split_ws(val);
-        st.list_style_inside = std::any_of(toks.begin(), toks.end(), [](std::string_view t) { return ascii_ieq(t, "inside"); });
-        break;
-    }
+    case PropId::ListStyle: apply_list_style(st, val); break;
+    case PropId::ListStyleImage: if (!set_list_image(st, val)) st.list_image = nullptr; break;
     case PropId::ListStylePosition: st.list_style_inside = ascii_ieq(val, "inside"); break;
     case PropId::Appearance: st.appearance_none = ascii_ieq(val, "none"); break;
-    case PropId::ListStyleType: st.list_style = parse_list_style(val); break;
+    case PropId::ListStyleType: set_list_type(st, val); break;
     case PropId::BoxSizing: {
         if (ascii_ieq(val, "border-box")) st.box_sizing = BoxSizing::BorderBox;
         else if (ascii_ieq(val, "content-box") || ascii_ieq(val, "initial")) st.box_sizing = BoxSizing::ContentBox;
@@ -3500,28 +3720,54 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 return true;
             };
             std::string_view inner;
-            if (extract_fn("inset(", inner)) {
+            const bool rect = low.rfind("rect(", 0) == 0 || low.find(" rect(") != std::string::npos, xywh = low.find("xywh(") != std::string::npos;
+            if (low.find("path(") != std::string::npos) {
+                ClipPath cp;
+                extract_fn("path(", inner);
+                cp.even_odd = ascii_istarts_with(inner, "evenodd");
+                const size_t open = inner.find_first_of("\"'");
+                if (open != std::string_view::npos && inner.size() > open + 1) cp.path = absolute_path_text(unescape_css_string(inner.substr(open + 1, inner.size() - open - 2)));
+                if (!cp.path.empty()) cp.kind = ClipPath::Kind::Path;
+                st.clip_path = std::move(cp);
+            } else if (extract_fn(rect ? "rect(" : xywh ? "xywh(" : "inset(", inner)) {
                 ClipPath cp;
                 cp.kind = ClipPath::Kind::Inset;
-                auto toks = split_css_tokens(inner);
+                const auto toks = split_css_tokens(inner);
                 Length ins[4];
-                int nins = 0;
-                bool in_round = false;
-                for (auto t : toks) {
-                    if (ascii_ieq(t, "round")) { in_round = true; continue; }
-                    Length l;
-                    if (!parse_length(t, l, fp, root_font, vw, vh) || l.is_auto()) continue;
-                    l = resolve_clip_len(l);
-                    if (in_round) { cp.inset_radius = l; break; }
-                    if (nins < 4) ins[nins++] = l;
+                size_t nins = 0;
+                bool ok = true;
+                for (size_t k = 0; k < toks.size() && ok; ++k) {
+                    if (ascii_ieq(toks[k], "round")) {
+                        CornerStyle c;
+                        ok = parse_corners(trim_view(inner.substr(static_cast<size_t>(toks[k].data() - inner.data()) + 5)), PropId::BorderRadius, fp, root_font, vw, vh, c);
+                        cp.inset_corners.set(c);
+                        break;
+                    }
+                    Length l = Length::pct(nins == 1 || nins == 2 ? 100.0f : 0.0f);
+                    ok = nins < 4 && ((rect && ascii_ieq(toks[k], "auto")) || (parse_length(toks[k], l, fp, root_font, vw, vh) && !l.is_auto()));
+                    if (ok) ins[nins++] = resolve_clip_len(l);
                 }
-                if (nins == 1) cp.inset_t = cp.inset_r = cp.inset_b = cp.inset_l = ins[0];
-                else if (nins == 2) { cp.inset_t = cp.inset_b = ins[0]; cp.inset_r = cp.inset_l = ins[1]; }
-                else if (nins == 3) { cp.inset_t = ins[0]; cp.inset_r = cp.inset_l = ins[1]; cp.inset_b = ins[2]; }
-                else if (nins >= 4) { cp.inset_t = ins[0]; cp.inset_r = ins[1]; cp.inset_b = ins[2]; cp.inset_l = ins[3]; }
-                if (nins > 0) {
-                    st.clip_path = std::move(cp);
+                // What is left of all behind an edge; min() and the like are not supported in it
+                const auto rest = [](const Length& a, const Length& b) {
+                    const bool pct = a.unit == Length::Unit::Percent && (b.unit == Length::Unit::Percent || b.value == 0.0f);
+                    if (pct) return Length::pct(100.0f - a.value - b.value);
+                    float whole = 100.0f, px = 0.0f;
+                    for (const Length* l : {&a, &b}) {
+                        if (l->unit == Length::Unit::Percent) whole -= l->value;
+                        else whole -= l->calc_pct, px -= l->value;
+                    }
+                    return Length::calc(whole, px);
+                };
+                const Length none = Length::px(0.0f);
+                if (!ok || !nins || ((rect || xywh) && nins != 4)) break;
+                if (rect) {
+                    cp.inset_t = ins[0], cp.inset_r = rest(ins[1], none), cp.inset_b = rest(ins[2], none), cp.inset_l = ins[3];
+                } else if (xywh) {
+                    cp.inset_t = ins[1], cp.inset_r = rest(ins[2], ins[0]), cp.inset_b = rest(ins[3], ins[1]), cp.inset_l = ins[0];
+                } else {
+                    cp.inset_t = ins[0], cp.inset_r = ins[nins > 1 ? 1 : 0], cp.inset_b = ins[nins > 2 ? 2 : 0], cp.inset_l = ins[nins > 3 ? 3 : nins > 1 ? 1 : 0];
                 }
+                st.clip_path = std::move(cp);
             } else if (extract_fn("circle(", inner)) {
                 ClipPath cp;
                 cp.kind = ClipPath::Kind::Circle;
@@ -3624,23 +3870,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::MixBlendMode: {
-        if (ascii_ieq(val, "normal")) st.mix_blend_mode = BlendMode::Normal;
-        else if (ascii_ieq(val, "multiply")) st.mix_blend_mode = BlendMode::Multiply;
-        else if (ascii_ieq(val, "screen")) st.mix_blend_mode = BlendMode::Screen;
-        else if (ascii_ieq(val, "overlay")) st.mix_blend_mode = BlendMode::Overlay;
-        else if (ascii_ieq(val, "darken")) st.mix_blend_mode = BlendMode::Darken;
-        else if (ascii_ieq(val, "lighten")) st.mix_blend_mode = BlendMode::Lighten;
-        else if (ascii_ieq(val, "color-dodge")) st.mix_blend_mode = BlendMode::ColorDodge;
-        else if (ascii_ieq(val, "color-burn")) st.mix_blend_mode = BlendMode::ColorBurn;
-        else if (ascii_ieq(val, "hard-light")) st.mix_blend_mode = BlendMode::HardLight;
-        else if (ascii_ieq(val, "soft-light")) st.mix_blend_mode = BlendMode::SoftLight;
-        else if (ascii_ieq(val, "difference")) st.mix_blend_mode = BlendMode::Difference;
-        else if (ascii_ieq(val, "exclusion")) st.mix_blend_mode = BlendMode::Exclusion;
-        else if (ascii_ieq(val, "hue")) st.mix_blend_mode = BlendMode::Hue;
-        else if (ascii_ieq(val, "saturation")) st.mix_blend_mode = BlendMode::Saturation;
-        else if (ascii_ieq(val, "color")) st.mix_blend_mode = BlendMode::Color;
-        else if (ascii_ieq(val, "luminosity")) st.mix_blend_mode = BlendMode::Luminosity;
-        else if (ascii_ieq(val, "plus-lighter")) st.mix_blend_mode = BlendMode::PlusLighter;
+        const auto* name = std::find_if(std::begin(kBlendModeNames), std::end(kBlendModeNames), [&](std::string_view n) { return ascii_ieq(n, val); });
+        if (name != std::end(kBlendModeNames)) st.mix_blend_mode = static_cast<BlendMode>(name - std::begin(kBlendModeNames));
         break;
     }
     case PropId::Isolation: {
@@ -3649,11 +3880,13 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Contain: {
-        st.contain_layout = false;
+        st.contain_layout = st.contain_w = st.contain_h = false;
         if (ascii_ieq(val, "none")) {
             st.isolate = st.flat_group = false;
         } else {
             for (auto tok : split_css_tokens(val)) {
+                st.contain_h |= ascii_ieq(tok, "size") || ascii_ieq(tok, "strict");
+                st.contain_w |= st.contain_h || ascii_ieq(tok, "inline-size");
                 if (ascii_ieq(tok, "layout") || ascii_ieq(tok, "paint") ||
                     ascii_ieq(tok, "strict") || ascii_ieq(tok, "content")) {
                     st.isolate = st.contain_layout = true;
@@ -3661,6 +3894,29 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 }
             }
         }
+        break;
+    }
+    case PropId::ContentVisibility:
+        st.content_visibility = ascii_ieq(val, "auto") ? ContentVisibility::Auto : ascii_ieq(val, "hidden") ? ContentVisibility::Hidden : ContentVisibility::Visible;
+        break;
+    case PropId::ContainIntrinsicSize:
+    case PropId::ContainIntrinsicWidth:
+    case PropId::ContainIntrinsicHeight: {
+        // [auto? [none | <length>]]{1,2}
+        float size[2] = {-1.0f, -1.0f};
+        bool remembered[2] = {false, false}, before = false;
+        size_t n = 0;
+        for (const std::string_view t : split_css_tokens(val)) {
+            if (ascii_ieq(t, "auto")) { before = true; continue; }
+            Length l;
+            if (n > 1 || (!ascii_ieq(t, "none") && !parse_length(t, l, fp, root_font, vw, vh))) { n = 0; break; }
+            if (!l.is_auto()) size[n] = std::max(0.0f, l.resolve(0.0f, fp, root_font, vw, vh));
+            remembered[n++] = std::exchange(before, false);
+        }
+        if (!n) break;
+        const size_t second = n - 1;
+        if (pid != PropId::ContainIntrinsicHeight) st.intrinsic_w = size[0], st.intrinsic_auto_w = remembered[0];
+        if (pid != PropId::ContainIntrinsicWidth) st.intrinsic_h = size[second], st.intrinsic_auto_h = remembered[second];
         break;
     }
     case PropId::ContainerType: set_container_type(st, val); break;
@@ -3699,6 +3955,35 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::CounterIncrement:
         parse_counter_list(val, 1, st.counter_increment);
         break;
+    case PropId::CounterSet: parse_counter_list(val, 0, st.counter_set); break;
+    case PropId::Quotes: parse_quotes(st, trim_view(val)); break;
+    case PropId::AnchorName:
+    case PropId::AnchorScope:
+    case PropId::PositionAnchor:
+    case PropId::PositionArea:
+    case PropId::PositionTryFallbacks: {
+        const bool none = ascii_ieq(val, "none"), all = ascii_ieq(val, "all");
+        std::vector<std::string> parts;
+        if (!none && !all) for (std::string_view part : split_top_level(val, ',')) {
+            part = trim_view(part);
+            if (const size_t end = part.find(' '); part.starts_with("most-") || part.starts_with("normal")) part = end == std::string_view::npos ? std::string_view() : trim_view(part.substr(end)); // the order, in position-try
+            if (!part.empty() && !ascii_ieq(part, "none")) parts.emplace_back(part);
+        }
+        const std::string area = pid == PropId::PositionArea && !none ? position_area_text(val) : std::string();
+        if (pid == PropId::PositionArea && !none && area.empty()) break;
+        change_anchor(st, [&](AnchorStyle& a) {
+            if (pid == PropId::AnchorName) a.names = std::move(parts);
+            else if (pid == PropId::AnchorScope) a.scope = std::move(parts), a.scope_all = all;
+            else if (pid == PropId::PositionAnchor) a.target = ascii_ieq(val, "auto") ? std::string_view() : val;
+            else if (pid == PropId::PositionArea) a.area = area;
+            else a.tries = std::move(parts);
+        });
+        break;
+    }
+    case PropId::Hyphens: st.hyphens = ascii_ieq(val, "none") ? Hyphens::None : ascii_ieq(val, "auto") ? Hyphens::Auto : Hyphens::Manual; break;
+    case PropId::HyphenateCharacter:
+        st.hyphen = val.size() > 1 && (val[0] == '"' || val[0] == '\'') ? std::make_shared<const std::string>(unescape_css_string(val.substr(1, val.size() - 2))) : nullptr;
+        break;
     case PropId::Content: {
         std::string_view v = trim_view(val);
         if (out_content_expr) *out_content_expr = std::string(v);
@@ -3706,6 +3991,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.has_content = false;
             st.content.clear();
             st.content_parts.reset();
+            st.written_content.reset();
         } else if (!out_content_expr) {
             CounterEnv empty_env;
             eval_content_value(v, empty_env, nullptr, st);
@@ -4051,6 +4337,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::BackgroundRepeat:
     case PropId::BackgroundOrigin:
     case PropId::BackgroundClip:
+    case PropId::BackgroundAttachment:
+    case PropId::BackgroundBlendMode:
     case PropId::BackgroundPosition:
     case PropId::BackgroundPositionX:
     case PropId::BackgroundPositionY: {
@@ -4105,13 +4393,14 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Background: {
+        FillStyle b;
+        if (st.bg.p) b.blends = st.bg.p->blends; // is no part of the shorthand
         Color c;
         if (parse_color_or_current(val, st.color, c)) {
             st.background = c;
-            st.bg = {};
+            st.bg.p = b.blends.empty() ? nullptr : std::make_shared<const FillStyle>(std::move(b));
             break;
         }
-        FillStyle b;
         LayerColor color;
         bool ok = true;
         for (std::string_view layer : split_top_level(val, ',')) {
@@ -4122,7 +4411,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.background = color.value;
         st.bg = {};
         const bool clips = std::any_of(b.clips.begin(), b.clips.end(), [](FillBox f) { return f != FillBox::Border; });
-        if (b.any() || clips) st.bg.p = std::make_shared<const FillStyle>(std::move(b));
+        const bool attached = std::any_of(b.attachments.begin(), b.attachments.end(), [](FillAttachment f) { return f != FillAttachment::Scroll; });
+        if (b.any() || clips || attached || !b.blends.empty()) st.bg.p = std::make_shared<const FillStyle>(std::move(b));
         break;
     }
     case PropId::BackgroundColor: {
@@ -4213,7 +4503,12 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.shadows = std::move(list);
         break;
     }
-    case PropId::Font: parse_font(st, parent, val, parent_font, root_font, vw, vh); break;
+    case PropId::Font: // sets what it has no words for to the initial values
+        st.no_ligatures = st.font_numeric = 0;
+        st.font_kerning = ComputedStyle::FontKerning::Auto;
+        st.font_features = nullptr;
+        parse_font(st, parent, val, parent_font, root_font, vw, vh);
+        break;
     case PropId::FontSize: {
         parse_font_size(st, val, parent_font, root_font, vw, vh);
         break;
@@ -4308,10 +4603,20 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             if (parse_integer(val, n) && n > 0) st.line_clamp = n;
         }
         break;
-    case PropId::FontVariant: {
+    case PropId::FontVariant:
+    case PropId::FontVariantLigatures:
+    case PropId::FontVariantNumeric: {
         const auto words = split_css_tokens(val);
         auto has = [&](std::string_view w) { return std::any_of(words.begin(), words.end(), [&](std::string_view t) { return ascii_ieq(t, w); }); };
-        st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 2u) | (has("none") || has("no-common-ligatures") ? 1u : 0u));
+        if (pid != PropId::FontVariantNumeric) st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 2u) | (has("none") || has("no-common-ligatures") ? 1u : 0u));
+        if (pid == PropId::FontVariantLigatures) break;
+        st.font_numeric = 0;
+        for (size_t i = 0; i < std::size(kFontNumeric); ++i) st.font_numeric |= static_cast<uint8_t>(has(kFontNumeric[i].name) ? 1u << i : 0u);
+        break;
+    }
+    case PropId::FontKerning: {
+        using Kerning = ComputedStyle::FontKerning;
+        st.font_kerning = ascii_ieq(val, "none") ? Kerning::None : ascii_ieq(val, "normal") ? Kerning::Normal : Kerning::Auto;
         break;
     }
     case PropId::FontSynthesis: {
@@ -4354,11 +4659,20 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::FontFeatureSettings: {
         // "liga" 0, or off; without a value it is on
         uint8_t off = 0;
+        FontFeatures features;
         for (std::string_view item : split_top_level(val, ',')) {
             const auto words = split_css_tokens(item);
-            if (words.size() < 2 || words[0].size() != 6 || words[0].substr(1, 4) != "liga") continue;
-            off = words[1] == "0" || ascii_ieq(words[1], "off") ? 2 : 0;
+            if (words.empty() || words[0].size() != 6) continue;
+            int value = 1;
+            if (words.size() > 1 && ascii_ieq(words[1], "off")) value = 0;
+            else if (words.size() > 1 && !ascii_ieq(words[1], "on") && !parse_integer(words[1], value)) continue;
+            const uint32_t tag = font_tag(words[0].substr(1, 4));
+            if (tag == font_tag("liga")) off = value == 0 ? 2 : 0;
+            const auto known = std::find_if(features.begin(), features.end(), [&](const auto& f) { return f.first == tag; });
+            if (known != features.end()) known->second = static_cast<uint32_t>(value);
+            else features.emplace_back(tag, static_cast<uint32_t>(value));
         }
+        st.font_features = features.empty() ? nullptr : std::make_shared<const FontFeatures>(std::move(features));
         st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 1u) | off);
         break;
     }
@@ -4648,6 +4962,28 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "all")) st.column_span_all = true;
         else if (ascii_ieq(val, "none")) st.column_span_all = false;
         break;
+    case PropId::FieldSizing: st.field_by_content = ascii_ieq(val, "content"); break;
+    case PropId::EmptyCells: st.hide_empty_cells = ascii_ieq(val, "hide"); break;
+    case PropId::Resize: {
+        const auto* name = std::find_if(std::begin(kResizeNames), std::end(kResizeNames), [&](std::string_view n) { return ascii_ieq(n, val); });
+        if (name != std::end(kResizeNames)) st.resize = static_cast<ComputedStyle::Resize>(name - std::begin(kResizeNames));
+        break;
+    }
+    case PropId::ScrollbarGutter: {
+        using Gutter = ComputedStyle::ScrollbarGutter;
+        const auto words = split_css_tokens(val);
+        if (words.size() == 1 && !ascii_ieq(val, "auto") && !ascii_ieq(val, "stable")) break;
+        st.scrollbar_gutter = words.size() > 1 ? Gutter::BothEdges : ascii_ieq(val, "auto") ? Gutter::Auto : Gutter::Stable;
+        break;
+    }
+    case PropId::ScrollbarColor: {
+        const SmallTokens<8> toks = split_css_tokens(val);
+        ScrollbarColors c;
+        if (toks.size() == 1 && ascii_ieq(toks[0], "auto")) st.scrollbar_colors = nullptr;
+        else if (toks.size() == 2 && parse_color_or_current(toks[0], st.color, c.thumb) && parse_color_or_current(toks[1], st.color, c.track))
+            st.scrollbar_colors = std::make_shared<const ScrollbarColors>(c);
+        break;
+    }
     case PropId::ScrollbarWidth:
         st.scrollbar_width = ascii_ieq(val, "none") ? ScrollbarWidth::None : ascii_ieq(val, "thin") ? ScrollbarWidth::Thin : ScrollbarWidth::Auto;
         break;
@@ -4657,6 +4993,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
         break;
     }
+    case PropId::ScrollSnapType: case PropId::ScrollSnapAlign: case PropId::ScrollSnapStop:
+    case PropId::OverscrollBehavior: case PropId::OverscrollBehaviorX: case PropId::OverscrollBehaviorY: set_scroll_words(st, pid, val); break;
     case PropId::ScrollPadding: case PropId::ScrollPaddingTop: case PropId::ScrollPaddingRight: case PropId::ScrollPaddingBottom:
     case PropId::ScrollPaddingLeft: case PropId::ScrollPaddingBlock: case PropId::ScrollPaddingInline:
     case PropId::ScrollMargin: case PropId::ScrollMarginTop: case PropId::ScrollMarginRight: case PropId::ScrollMarginBottom:
@@ -5297,7 +5635,7 @@ RuleIndex build_rule_index(const std::vector<const Stylesheet*>& sheets) {
             const auto& rule = rules[r_idx];
             if (!idx.has_counters) {
                 for (const auto& d : rule.declarations) {
-                    if (d.prop_id == PropId::CounterReset || d.prop_id == PropId::CounterIncrement) {
+                    if (d.prop_id == PropId::CounterReset || d.prop_id == PropId::CounterIncrement || d.prop_id == PropId::CounterSet) {
                         idx.has_counters = true;
                         break;
                     }
@@ -5462,6 +5800,28 @@ struct StyleWalker {
     std::vector<WalkFrame> stack;
     ExpansionBudget budget;
     const StyleObserver* before_replace = nullptr;
+    // Content with counters or quotes. A restyle of a part of the page does not know them, but what has the same text as before is the same
+    void set_content(std::string_view raw, const Node* node, ComputedStyle& st, std::shared_ptr<ComputedStyle> ComputedStyle::*pseudo) {
+        const bool asked = std::exchange(counters.asked, false);
+        eval_content_value(raw, counters, node, st);
+        if (std::exchange(counters.asked, asked) && !sprites) {
+            std::string text(raw);
+            if (text.find("quote") != std::string::npos) {
+                if (st.quotes) for (const std::string& q : *st.quotes) text.append(1, '\n').append(q);
+                else for (const int level : {0, 1}) text.append(1, '\n').append(quote_mark(st, node, level, false)).append(quote_mark(st, node, level, true));
+            }
+            const auto it = out.find(node);
+            const ComputedStyle* was = it == out.end() ? nullptr : pseudo ? (it->second.*pseudo).get() : &it->second;
+            if (was && was->counted_content && *was->counted_content == text && text.find("attr(") == std::string::npos) {
+                st.content = was->content;
+                st.content_parts = was->content_parts;
+            } else {
+                counters.asked = true;
+            }
+            st.counted_content = std::make_shared<const std::string>(std::move(text));
+        }
+    }
+
     bool counters_touched = false; // counters of an element (or its old style) reach past its subtree
     bool sprites = false;          // styles only what <use> may refer to
     bool hidden_too = false;       // goes on below display: none
@@ -5890,7 +6250,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
             s.custom_props = std::move(custom);
             s.direction = direction;
-            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = s.backdrop_style = s.file_button_style = nullptr;
+            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = s.marker_style = s.backdrop_style = s.file_button_style = nullptr;
             s.has_content = false;
             s.content.clear();
             s.content_parts.reset();
@@ -6221,6 +6581,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 else if (s.overflow_y == Overflow::Clip) s.overflow_y = Overflow::Hidden;
             }
             s.overflow = (s.overflow_x != Overflow::Visible) ? s.overflow_x : s.overflow_y;
+            if (s.skips_contents_by_display()) { // CSS Containment 2 4: layout, style and paint containment
+                s.contain_layout = s.isolate = s.flat_group = true;
+                if (s.overflow == Overflow::Visible) s.overflow = Overflow::Clip;
+            }
             const std::string* c = s.contain_layout ? s.svg.find("contain") : nullptr;
             if (!c) return;
             if (s.display == Display::TableRow || s.display == Display::TableRowGroup) { // CSS Containment 2 3: not for these
@@ -6304,10 +6668,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         set_animation_tree(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
         if ((st.display != Display::None || boxless_too) && !sprites) {
-            if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
+            if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty() || !st.counter_set.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
-                eval_content_value(content_expr, counters, node, st);
+                set_content(content_expr, node, st, nullptr);
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
             if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
             node->shows_alt = show_missing_picture(*node, st, parent);
@@ -6337,6 +6701,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 ps->min_height = Length::auto_len();
                 inherit_style(*ps, st);
                 if (pe == PseudoElement::Placeholder) ps->color = kPlaceholderColor;
+                if (pe == PseudoElement::Marker) ps->white_space = WhiteSpace::Pre, ps->text_transform = TextTransform::None;
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
                 begin_borders(*ps);
                 start_over(*ps, &st, pseudo_reset);
@@ -6373,24 +6738,30 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 set_animation_tree(*ps, pdecls);
                 if (ps->display == Display::Inline && node->tag == "input" && ascii_ieq(node->attr("type"), "range")) ps->display = Display::InlineBlock; // beside the track
                 if (pe == PseudoElement::FileButton) ps->native_frame = system_frame(*ps, pdecls, true);
+                if (pe == PseudoElement::Marker) {
+                    set_content(pcontent_expr, node, *ps, &ComputedStyle::marker_style);
+                    ps->display = ascii_ieq(trim_view(pcontent_expr), "none") ? Display::None : Display::Inline;
+                }
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
                 if (ps->display == Display::None && !keep) return nullptr;
-                if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty()) {
+                const auto place = pe == PseudoElement::Before ? &ComputedStyle::before_style : &ComputedStyle::after_style;
+                if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty() || !ps->counter_set.empty()) {
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
                     if (!pcontent_expr.empty())
-                        eval_content_value(pcontent_expr, counters, node, *ps);
+                        set_content(pcontent_expr, node, *ps, place);
                     if (!pseudo_saves.empty()) restore_counters(counters, pseudo_saves);
                 } else if (!pcontent_expr.empty()) {
-                    eval_content_value(pcontent_expr, counters, node, *ps);
+                    set_content(pcontent_expr, node, *ps, place);
                 }
                 return ps->has_content || keep ? ps : nullptr;
             };
             if (node->tag == "input" || node->tag == "textarea") st.placeholder_style = build_pseudo(PseudoElement::Placeholder);
             st.first_letter_style = build_pseudo(PseudoElement::FirstLetter);
+            if (st.display == Display::ListItem) st.marker_style = build_pseudo(PseudoElement::Marker);
             if (node->top_layer) st.backdrop_style = build_pseudo(PseudoElement::Backdrop);
             if (node->tag == "input" && ascii_ieq(node->attr("type"), "file")) st.file_button_style = build_pseudo(PseudoElement::FileButton);
-            if (const auto bar = build_pseudo(PseudoElement::Scrollbar)) {
+            if (const auto bar = st.scrollbar_colors || st.scrollbar_width != ScrollbarWidth::Auto ? nullptr : build_pseudo(PseudoElement::Scrollbar)) { // the standard has precedence
                 const auto none = [](const Length& l) { return !l.is_auto() && l.value == 0.0f; };
                 st.scrollbar_hidden = bar->display == Display::None || none(bar->width) || none(bar->height);
             }
@@ -6413,11 +6784,13 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     }
 
     if (st.container_type != ContainerType::Normal) node->owner_doc->has_containers = true;
+    if (st.content_visibility == ContentVisibility::Auto) node->owner_doc->has_auto_content = true;
+    if (st.scroll && (st.scroll->snap_x || st.scroll->snap_y)) node->owner_doc->has_snap = true;
     const auto [it, fresh] = out.emplace(node, ComputedStyle{});
     if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &it->second, &st);
     if (rule_index.has_counters && !counters_touched) {
         auto uses = [](const ComputedStyle& s) {
-            auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty()); };
+            auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty() && c->counter_set.empty()); };
             return own(&s) || own(s.before_style.get()) || own(s.after_style.get());
         };
         counters_touched = uses(st) || uses(it->second);
@@ -6585,6 +6958,63 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
 
 } // namespace
 
+// CSS Content 3: strings and attributes that follow each other are one string, the other functions stay
+std::string content_text(std::string_view v, const Node* node) {
+    std::string out, text;
+    bool has_text = false;
+    const auto add = [&](std::string_view part) { out.append(out.empty() ? "" : " ").append(part); };
+    const auto end_text = [&] {
+        if (std::exchange(has_text, false)) add(css_string_text(std::exchange(text, {})));
+    };
+    for (size_t i = 0; i < v.size();) {
+        const std::string_view rest = v.substr(i);
+        if (is_ascii_space(v[i])) {
+            ++i;
+        } else if (v[i] == '"' || v[i] == '\'') {
+            size_t end = 1;
+            while (end < rest.size() && rest[end] != v[i]) end += rest[end] == '\\' ? 2 : 1;
+            end = std::min(end, rest.size());
+            text += unescape_css_string(rest.substr(1, end - 1));
+            has_text = true;
+            i += end + 1;
+        } else if (v[i] == '/') {
+            end_text();
+            add("/");
+            ++i;
+        } else {
+            const size_t name_end = std::min(rest.size(), rest.find_first_of(" \t\n\f\r\"'/("));
+            const std::string name = ascii_lower(rest.substr(0, name_end));
+            const size_t len = name_end < rest.size() && rest[name_end] == '(' ? function_length(rest) : name_end;
+            i += std::max<size_t>(len, 1);
+            if (len > name_end && name == "attr") {
+                text += attr_text(rest, len, node);
+                has_text = true;
+                continue;
+            }
+            end_text();
+            if (len == name_end) {
+                add(name);
+            } else if (name == "url") {
+                add("url(" + css_string_text(extract_css_url(rest.substr(0, len))) + ")");
+            } else if (name == "counter" || name == "counters") {
+                const auto args = split_top_level(rest.substr(name_end + 1, len - name_end - 2), ',');
+                const size_t style = name == "counter" ? 1 : 2;
+                const std::string between = style == 2 && args.size() > 1 ? std::string(trim_view(args[1])) : std::string();
+                const std::string shown = between.size() > 1 ? unescape_css_string(std::string_view(between).substr(1, between.size() - 2)) : std::string();
+                std::string one = shown.empty() ? "counter(" : "counters(";
+                if (!args.empty()) one += trim_view(args[0]);
+                if (!shown.empty()) one += ", " + css_string_text(shown);
+                if (const std::string_view type = args.size() > style ? trim_view(args[style]) : std::string_view(); !type.empty() && !ascii_ieq(type, "decimal")) one.append(", ").append(type);
+                add(one + ")");
+            } else {
+                add(rest.substr(0, len));
+            }
+        }
+    }
+    end_text();
+    return out;
+}
+
 bool shows_missing_icon(const ComputedStyle& st) { return st.content_parts && !st.content_parts->empty() && st.content_parts->front().url == kNoPicture; }
 
 ComputedStyle style_without_rules(const ComputedStyle& parent) {
@@ -6632,6 +7062,9 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.word_spacing = from.word_spacing;
     st.no_ligatures = from.no_ligatures;
     st.no_synthesis = from.no_synthesis;
+    st.font_numeric = from.font_numeric;
+    st.font_kerning = from.font_kerning;
+    st.font_features = from.font_features;
     st.font_axes = from.font_axes;
     st.word_break = from.word_break;
     st.overflow_wrap = from.overflow_wrap;
@@ -6641,6 +7074,13 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.pointer_events_none = from.pointer_events_none;
     st.list_style = from.list_style;
     st.list_style_inside = from.list_style_inside;
+    st.list_string = from.list_string;
+    st.list_image = from.list_image;
+    st.quotes = from.quotes;
+    st.hyphens = from.hyphens;
+    st.hyphen = from.hyphen;
+    st.scrollbar_colors = from.scrollbar_colors;
+    st.hide_empty_cells = from.hide_empty_cells;
 }
 
 std::string color_scheme_text(std::string_view val) {
@@ -6878,8 +7318,6 @@ constexpr std::string_view kUaCss = R"CSS(
         :link { color: -webkit-link; cursor: pointer; }
         area { cursor: pointer; }
         mark { background-color: yellow; color: black; }
-        q::before { content: "\201C"; }
-        q::after { content: "\201D"; }
         :focus-visible { outline: 2px auto -webkit-focus-ring-color; }
 
         li { display: list-item; }
@@ -6950,7 +7388,7 @@ constexpr std::string_view kUaCss = R"CSS(
         option { padding: 0 2px 1px; }
         select { border: 1px solid light-dark(#767676, #858585); background-color: ButtonFace; white-space: pre; }
         select:is([multiple], [size]:not([size="1"])) { border-radius: 2px; background-color: Field; vertical-align: text-bottom; }
-        textarea { font-family: monospace; padding: 2px; border: 1px solid light-dark(#767676, #858585); background-color: Field; white-space: pre-wrap; overflow: auto; }
+        textarea { font-family: monospace; padding: 2px; border: 1px solid light-dark(#767676, #858585); background-color: Field; white-space: pre-wrap; overflow: auto; resize: both; }
         :is(input, textarea):disabled { cursor: default; color: light-dark(#545454, #aaa); background-color: light-dark(rgba(239, 239, 239, .3), rgba(59, 59, 59, .3)); border-color: rgba(118, 118, 118, .3); }
         input:is([type="checkbox" i], [type="radio" i], [type="image" i], [type="file" i], [type="range" i]):disabled { background-color: transparent; }
         :is(button, select, input:is([type="submit" i], [type="reset" i], [type="button" i])):disabled {
@@ -7243,7 +7681,7 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
             continue;
         }
         walker.run(root, &pit->second, root_font, rules, above, nullptr);
-        if (walker.counters_touched) return false;
+        if (walker.counters_touched || walker.counters.asked) return false;
     }
     return true;
 }
@@ -7454,6 +7892,10 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.background = from.background;
     to.bg = from.bg;
     to.mask = from.mask;
+    to.scrollbar_colors = from.scrollbar_colors;
+    to.scrollbar_gutter = from.scrollbar_gutter;
+    to.resize = from.resize;
+    to.hide_empty_cells = from.hide_empty_cells;
     to.border_image = from.border_image;
     for (const BorderSide& side : kBorderSides) {
         to.*side.color = from.*side.color;
@@ -7509,8 +7951,13 @@ std::string format_counter(int value, ListStyle style) {
     return std::to_string(value);
 }
 
-std::string list_marker_text(int ordinal, ListStyle style) {
-    return format_counter(ordinal, style) + (style >= ListStyle::Decimal ? ". " : "");
+std::string list_marker_text(int ordinal, const ComputedStyle& st) {
+    return st.list_string ? *st.list_string : format_counter(ordinal, st.list_style) + (st.list_style >= ListStyle::Decimal ? ". " : "");
+}
+
+bool has_marker(const ComputedStyle& st) {
+    if (st.display != Display::ListItem || (st.marker_style && st.marker_style->display == Display::None)) return false;
+    return st.list_style != ListStyle::None || st.list_image || (st.marker_style && st.marker_style->has_content);
 }
 
 StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
@@ -7520,6 +7967,8 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     t.animation = b.animation;
     t.transition = b.transition;
     t.scroll = b.scroll;
+    t.written_content = b.written_content;
+    t.counted_content = b.counted_content;
     if (font_family_lists_equal(a.font_families, b.font_families)) t.font_families = b.font_families;
     // Each restyle makes these anew: what they point to counts
     const auto by_value = [](auto& x, const auto& y) { if (x && y && *x == *y) x = y; };
@@ -7529,6 +7978,13 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     by_value(t.color_scheme, b.color_scheme);
     by_value(t.container_names, b.container_names);
     by_value(t.content_parts, b.content_parts);
+    by_value(t.list_string, b.list_string);
+    by_value(t.list_image, b.list_image);
+    by_value(t.quotes, b.quotes);
+    by_value(t.anchor, b.anchor);
+    by_value(t.hyphen, b.hyphen);
+    by_value(t.font_features, b.font_features);
+    by_value(t.scrollbar_colors, b.scrollbar_colors);
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {
         return x == y || (x && y && compare_styles(*x, *y) == StyleChange::None);
     };
@@ -7536,6 +7992,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     if (same(a.after_style, b.after_style)) t.after_style = b.after_style;
     if (same(a.placeholder_style, b.placeholder_style)) t.placeholder_style = b.placeholder_style;
     if (same(a.first_letter_style, b.first_letter_style)) t.first_letter_style = b.first_letter_style;
+    if (same(a.marker_style, b.marker_style)) t.marker_style = b.marker_style;
     if (same(a.backdrop_style, b.backdrop_style)) t.backdrop_style = b.backdrop_style;
     if (same(a.file_button_style, b.file_button_style)) t.file_button_style = b.file_button_style;
     t.scrollbar_width = b.scrollbar_width;
@@ -7782,6 +8239,13 @@ static bool is_value_of(const GrammarType& type, std::string_view s) {
         return (l.unit == Length::Unit::Percent ? percent : plain) && within(l.value);
     };
     switch (type.name) {
+    case Name::Anchored: { // takes anchor(), or with 0 anchor-size()
+        bool fits = has_anchor_call(s);
+        const std::string plain = fits ? replace_anchor_calls(s, [&](const AnchorCall& call) { fits &= call.size || type.least < 0.0; return std::string("1px"); }) : std::string();
+        return fits && is_value_of({Name::LengthPercentage, -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()}, plain);
+    }
+    case Name::Area: return !position_area_text(s).empty();
+    case Name::Dashed: return s.size() > 2 && s.starts_with("--") && is_value_of({Name::Ident, -1.0, -1.0}, s);
     case Name::Length: return length(false, true);
     case Name::Percentage: return number(CssNumber::Type::Percent);
     case Name::LengthPercentage: return length(true, true);
@@ -7835,6 +8299,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     const auto one_of = [&](std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), val) != words.end(); };
     if (one_of({"inherit", "initial", "unset", "revert", "revert-layer"}) || contains_var(val)) return true;
     if (lacks_unit(prop, val)) return false;
+    if (pid == PropId::PositionArea) return ascii_ieq(val, "none") || !position_area_text(val).empty();
     GrammarMatch match = match_property(written, val, is_value_of); // a prefixed name can take more
     if (match == GrammarMatch::None && written != prop) match = match_property(prop, val, is_value_of);
     if (match != GrammarMatch::None) return match == GrammarMatch::Yes;
@@ -7896,6 +8361,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     case PropId::JustifySelf:
     case PropId::PlaceItems:
     case PropId::PlaceSelf: {
+        if (pid != PropId::AlignContent && pid != PropId::PlaceContent && ascii_ieq(val, "anchor-center")) return pid == PropId::AlignSelf || pid == PropId::JustifySelf || pid == PropId::PlaceSelf;
         ComputedStyle st;
         return apply_alignment(pid, val, st);
     }

@@ -414,6 +414,7 @@ public:
     // The error that the last evaluation of a <script> ended with, as an event of the window; muted: without its content
     void report_script_error(bool muted, const Node* iframe = nullptr);
     // Runs an inline script that another script inserted, at once; false if its document is not shown
+    void set_inline_style(Node* n, const std::string& prop, const std::string& value); // as a script does
     void set_inline_script_runner(std::function<bool(Node*)> run);
     // document.open(), write() and close(). open: false if the document is not shown or its own markup is still read;
     // write: false if the parser of the document takes no text now

@@ -235,13 +235,13 @@ private:
     }
 
     std::string background() const {
-        const Lists l(*this, {"background-image", "background-repeat", "background-position", "background-size", "background-origin", "background-clip"});
+        const Lists l(*this, {"background-image", "background-repeat", "background-position", "background-size", "background-origin", "background-clip", "background-attachment"});
         std::string out;
         for (size_t i = 0, n = l.items[0].size(); i < n; ++i) {
             std::string line = i + 1 == n ? get("background-color") : std::string();
             add(line, l.at(0, i));
             add(line, l.at(1, i));
-            add(line, "scroll");
+            add(line, l.at(6, i));
             add(line, l.at(2, i));
             line += " / " + std::string(l.at(3, i));
             add(line, l.at(4, i));
@@ -301,9 +301,9 @@ private:
 
     // Empty if it cannot say what the longhands do
     std::string font() const {
-        for (const std::string_view p : {"font-variant-ligatures", "font-feature-settings", "font-variation-settings"})
+        for (const std::string_view p : {"font-variant-ligatures", "font-variant-numeric", "font-feature-settings", "font-variation-settings"})
             if (const std::string v = get(p); !v.empty() && v != "normal") return {};
-        if (get("font-optical-sizing") == "none") return {};
+        if (get("font-optical-sizing") == "none" || get("font-kerning") != "auto") return {};
         float wide = 100.0f;
         if (parse_font_stretch(get("font-stretch"), wide) && font_stretch_word(wide).empty()) return {};
         std::string out;
@@ -356,7 +356,10 @@ private:
         else if (prop == "transition") out = transition();
         else if (prop == "animation") out = animation();
         else if (prop == "font") out = font();
-        else if (prop == "font-variant") out = get("font-variant-ligatures");
+        else if (prop == "font-variant") {
+            const std::string ligatures = get("font-variant-ligatures"), numeric = get("font-variant-numeric");
+            out = numeric == "normal" ? ligatures : ligatures == "normal" ? numeric : std::string(); // none has no other words beside it
+        }
         else if (prop == "grid-row") out = lines({"grid-row-start", "grid-row-end"});
         else if (prop == "grid-column") out = lines({"grid-column-start", "grid-column-end"});
         else if (prop == "grid-area") out = lines({"grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"});
@@ -399,7 +402,7 @@ const std::vector<std::string_view>& computed_longhands() {
         std::vector<std::string_view> v = {
             "align-content", "align-items", "align-self", "animation-delay", "animation-direction", "animation-duration", "animation-fill-mode", "animation-iteration-count",
             "animation-name", "animation-play-state", "animation-timing-function", "appearance", "aspect-ratio", "backdrop-filter", "backface-visibility", "background-clip",
-            "background-color", "background-image", "background-origin", "background-position", "background-repeat", "background-size", "block-size", "border-block-end-color",
+            "anchor-name", "anchor-scope", "background-attachment", "background-blend-mode", "background-color", "background-image", "background-origin", "background-position", "background-repeat", "background-size", "block-size", "border-block-end-color",
             "border-block-end-style", "border-block-end-width", "border-block-start-color", "border-block-start-style", "border-block-start-width", "border-bottom-color",
             "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style", "border-bottom-width", "border-collapse", "border-end-end-radius",
             "border-end-start-radius", "border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source", "border-image-width",
@@ -407,19 +410,19 @@ const std::vector<std::string_view>& computed_longhands() {
             "border-inline-start-width", "border-left-color", "border-left-style", "border-left-width", "border-right-color", "border-right-style", "border-right-width",
             "border-spacing", "border-start-end-radius", "border-start-start-radius", "border-top-color", "border-top-left-radius", "border-top-right-radius", "border-top-style",
             "border-top-width", "bottom", "box-shadow", "box-sizing", "break-inside", "caption-side", "clear", "clip", "clip-path", "color", "color-scheme", "column-count", "column-gap",
-            "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "contain", "container-name", "container-type", "content",
-            "counter-increment", "counter-reset", "direction", "display", "fill", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float",
-            "font-family", "font-feature-settings", "font-optical-sizing", "font-size", "font-stretch", "font-style", "font-synthesis-small-caps", "font-synthesis-style", "font-synthesis-weight", "font-variant-ligatures", "font-variation-settings", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
-            "grid-column-end", "grid-column-start", "grid-row-end", "grid-row-start", "grid-template-areas", "grid-template-columns", "grid-template-rows", "height",
+            "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "contain", "contain-intrinsic-block-size", "contain-intrinsic-height", "contain-intrinsic-inline-size", "contain-intrinsic-width", "container-name", "container-type", "content", "content-visibility",
+            "counter-increment", "counter-reset", "counter-set", "direction", "display", "fill", "filter", "empty-cells", "field-sizing", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float",
+            "font-family", "font-feature-settings", "font-kerning", "font-optical-sizing", "font-size", "font-stretch", "font-style", "font-synthesis-small-caps", "font-synthesis-style", "font-synthesis-weight", "font-variant-ligatures", "font-variation-settings", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
+            "grid-column-end", "grid-column-start", "grid-row-end", "grid-row-start", "grid-template-areas", "grid-template-columns", "grid-template-rows", "height", "hyphenate-character", "hyphens",
             "inline-size", "inset-block-end", "inset-block-start", "inset-inline-end", "inset-inline-start", "isolation", "justify-content", "justify-items", "justify-self",
-            "left", "letter-spacing", "line-height", "list-style-position", "list-style-type", "margin-block-end", "margin-block-start", "margin-bottom", "margin-inline-end",
+            "left", "letter-spacing", "line-height", "list-style-image", "list-style-position", "list-style-type", "margin-block-end", "margin-block-start", "margin-bottom", "margin-inline-end",
             "margin-inline-start", "margin-left", "margin-right", "margin-top", "mask-clip", "mask-composite", "mask-image", "mask-mode", "mask-origin", "mask-position",
             "mask-repeat", "mask-size", "max-block-size", "max-height", "max-inline-size", "max-width", "min-block-size", "min-height", "min-inline-size", "min-width",
             "mix-blend-mode", "object-fit", "object-position", "opacity", "order", "outline-color", "outline-offset", "outline-style", "outline-width", "overflow-wrap",
-            "overflow-x", "overflow-y", "padding-block-end", "padding-block-start", "padding-bottom", "padding-inline-end", "padding-inline-start", "padding-left",
+            "overflow-x", "overflow-y", "overscroll-behavior-block", "overscroll-behavior-inline", "padding-block-end", "padding-block-start", "padding-bottom", "padding-inline-end", "padding-inline-start", "padding-left",
             "padding-right", "padding-top", "perspective", "perspective-origin", "pointer-events", "position", "right", "rotate", "row-gap", "scale", "scroll-behavior",
             "scroll-margin-block-end", "scroll-margin-block-start", "scroll-margin-inline-end", "scroll-margin-inline-start", "scroll-padding-block-end",
-            "scroll-padding-block-start", "scroll-padding-inline-end", "scroll-padding-inline-start", "scrollbar-width", "tab-size", "table-layout", "text-align",
+            "scroll-padding-block-start", "scroll-padding-inline-end", "scroll-padding-inline-start", "scroll-snap-align", "scroll-snap-stop", "scroll-snap-type", "resize", "scrollbar-color", "scrollbar-gutter", "scrollbar-width", "tab-size", "table-layout", "text-align",
             "text-align-last", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-indent", "text-overflow", "text-shadow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
             "transform", "transform-origin", "transform-style", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
             "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "word-spacing", "writing-mode", "z-index", "-webkit-border-image", "-webkit-line-clamp", "-webkit-text-fill-color",

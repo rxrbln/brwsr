@@ -5,6 +5,8 @@
 #include "gfx/path_raster.h"
 #include "core/str.h"
 
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -339,6 +341,69 @@ void flatten_arc(float x1, float y1, float rx, float ry, float rot_deg, bool lar
         float px = rx * std::cos(t), py = ry * std::sin(t);
         out.emplace_back(cp * px - sp * py + cx, sp * px + cp * py + cy);
     }
+}
+
+std::string absolute_path_text(std::string_view d) {
+    std::string out;
+    size_t i = 0;
+    const auto skip = [&](bool comma) {
+        for (bool seen = !comma; i < d.size() && (is_ascii_space(d[i]) || (d[i] == ',' && !seen)); ++i) seen |= d[i] == ',';
+    };
+    const auto read = [&](bool flag, float& v) {
+        const size_t start = i;
+        if (flag) {
+            if (i >= d.size() || (d[i] != '0' && d[i] != '1')) return false;
+            v = d[i++] == '1' ? 1.0f : 0.0f;
+            return true;
+        }
+        if (i < d.size() && (d[i] == '+' || d[i] == '-')) ++i;
+        bool dot = false, digit = false;
+        for (; i < d.size() && (is_ascii_digit(d[i]) || (d[i] == '.' && !dot)); ++i) (d[i] == '.' ? dot : digit) = true;
+        if (!digit) return false;
+        if (size_t e = i + 1; e < d.size() && (d[i] == 'e' || d[i] == 'E')) {
+            if (d[e] == '+' || d[e] == '-') ++e;
+            if (e < d.size() && is_ascii_digit(d[e]))
+                for (i = e; i < d.size() && is_ascii_digit(d[i]);) ++i;
+        }
+        v = std::strtof(std::string(d.substr(start, i - start)).c_str(), nullptr);
+        return std::isfinite(v);
+    };
+    float cx = 0.0f, cy = 0.0f, sx = 0.0f, sy = 0.0f;
+    char cmd = 0;
+    for (skip(false); i < d.size(); skip(false)) {
+        const bool named = is_ascii_alpha(d[i]);
+        if (named) cmd = d[i++];
+        const bool rel = cmd >= 'a';
+        const char up = rel ? static_cast<char>(cmd - ('a' - 'A')) : cmd;
+        if (!named && (!cmd || up == 'Z')) return {};
+        if (out.empty() && up != 'M') return {};
+        const std::string_view counts = "M2L2H1V1C6S4Q4T2A7Z0";
+        const size_t at = counts.find(up);
+        if (at == std::string_view::npos) return {};
+        const int n = counts[at + 1] - '0';
+        if (!out.empty()) out += ' ';
+        out += up;
+        float x = cx, y = cy;
+        for (int k = 0; k < n; ++k) {
+            float v = 0.0f;
+            skip(k > 0);
+            if (!read(up == 'A' && (k == 3 || k == 4), v)) return {};
+            const bool is_x = up == 'H' || (up == 'A' ? k == 5 : up != 'V' && k % 2 == 0), is_y = up == 'V' || (up == 'A' ? k == 6 : up != 'H' && k % 2 == 1);
+            if (rel) v += is_x ? cx : is_y ? cy : 0.0f;
+            if (is_x) x = v;
+            if (is_y) y = v;
+            char buf[32];
+            std::snprintf(buf, sizeof buf, " %.6g", static_cast<double>(v));
+            out += buf;
+        }
+        if (up == 'Z') x = sx, y = sy;
+        cx = x, cy = y;
+        if (up == 'M') sx = x, sy = y, cmd = rel ? 'l' : 'L';
+        const size_t here = i;
+        skip(true);
+        if (i >= d.size() && d.substr(here).find(',') != std::string_view::npos) return {};
+    }
+    return out;
 }
 
 void parse_path_d(std::string_view d, float scale, std::vector<Subpath>& polys, std::vector<std::vector<size_t>>* ends) {

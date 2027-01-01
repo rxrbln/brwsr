@@ -729,11 +729,15 @@ void mix_visibility(S& out, const S& a, const S& b, float t, const MixContext&) 
 void mix_clip_path(S& out, const S& a, const S& b, float t, const MixContext& c) {
     const ClipPath &p = a.clip_path, &q = b.clip_path;
     ClipPath to = t < 0.5f ? p : q;
-    if (p.kind != q.kind || p.points.size() != q.points.size()) {
+    if (p.kind != q.kind || p.points.size() != q.points.size() || p.path != q.path) {
         c.jump();
     } else if (t != 0.0f && t != 1.0f) {
-        for (Length ClipPath::*m : {&ClipPath::inset_t, &ClipPath::inset_r, &ClipPath::inset_b, &ClipPath::inset_l, &ClipPath::inset_radius,
+        for (Length ClipPath::*m : {&ClipPath::inset_t, &ClipPath::inset_r, &ClipPath::inset_b, &ClipPath::inset_l,
                                     &ClipPath::rx, &ClipPath::ry, &ClipPath::cx, &ClipPath::cy}) to.*m = mix(p.*m, q.*m, t, c);
+        CornerStyle corners = p.inset_corners.get();
+        const CornerStyle other = q.inset_corners.get();
+        for (size_t i = 0; i < 4; ++i) corners.x[i] = mix(corners.x[i], other.x[i], t, c), corners.y[i] = mix(corners.y[i], other.y[i], t, c);
+        to.inset_corners.set(corners);
         for (size_t i = 0; i < to.points.size(); ++i)
             to.points[i] = {mix(p.points[i].first, q.points[i].first, t, c), mix(p.points[i].second, q.points[i].second, t, c)};
     }
@@ -1122,7 +1126,7 @@ FieldSet fields_of(PropId pid, std::string_view name) {
     case P::Background: return bits(kBackgroundColor, kBackgroundImage);
     case P::BackgroundColor: return bits(kBackgroundColor);
     case P::BackgroundImage: case P::BackgroundSize: case P::BackgroundPosition: case P::BackgroundPositionX: case P::BackgroundPositionY:
-    case P::BackgroundRepeat: case P::BackgroundOrigin: case P::BackgroundClip: return bits(kBackgroundImage);
+    case P::BackgroundRepeat: case P::BackgroundOrigin: case P::BackgroundClip: case P::BackgroundAttachment: case P::BackgroundBlendMode: return bits(kBackgroundImage);
     case P::Color: return bits(kColor);
     case P::Transform: return bits(kTransform);
     case P::Translate: return bits(kTranslate);
