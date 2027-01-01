@@ -2910,7 +2910,7 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
             line_height = next();
         }
         family = trim_view(val.substr(pos));
-        if (family.empty() || family[0] == '/') return;
+        if (!is_font_family_list(family)) return;
     }
     const float old_size = st.font_size;
     const bool old_absolute = st.font_size_absolute;
@@ -3014,6 +3014,7 @@ bool known_keyword(PropId pid, std::string_view val) {
         return has_plain_number(val) || (parse_length(val, l) && !l.is_auto() && !l.is_intrinsic());
     }
     case PropId::ColorScheme: return !color_scheme_text(val).empty();
+    case PropId::FontFamily: return is_font_family_list(val);
     case PropId::FontSynthesis: {
         uint8_t off;
         return parse_font_synthesis(val, off);
@@ -7502,55 +7503,104 @@ void CustomPropMap::erase_local(std::string_view key) {
 }
 
 // A name of font-family as getComputedStyle() gives it: in quotes unless it is one identifier
-static std::string family_text(std::string_view name, bool quoted) {
-    if (quoted) name = trim_view(name.substr(1, name.size() - 2));
+namespace {
+struct FamilyName {
+    std::string name; // without quotes and escapes
+    bool quoted = false;
+};
+
+bool is_one_of(std::string_view word, std::initializer_list<std::string_view> words) {
+    return std::any_of(words.begin(), words.end(), [&](std::string_view w) { return ascii_ieq(word, w); });
+}
+
+bool is_font_identifier(std::string_view w) {
+    size_t i = !w.empty() && w[0] == '-' ? 1 : 0;
+    const auto begins = [](char c) { return is_ascii_alpha(c) || c == '_' || c == '\\' || static_cast<unsigned char>(c) >= 0x80; };
+    if (i == w.size() || !(begins(w[i]) || (i && w[i] == '-'))) return false;
+    for (; i < w.size(); ++i) {
+        if (w[i] == '\\' ? ++i == w.size() : !begins(w[i]) && !is_ascii_digit(w[i]) && w[i] != '-') return false;
+    }
+    return true;
+}
+
+// CSS Fonts 4, 2.1: strings, or identifiers with spaces between them; empty if the list is invalid
+std::vector<FamilyName> family_names(std::string_view val) {
+    std::vector<FamilyName> out;
+    for (;;) {
+        val = trim_view(val);
+        if (val.empty()) return {};
+        FamilyName f;
+        if (val[0] == '"' || val[0] == '\'') {
+            const size_t end = find_unescaped(val, val[0], 1); // the end of the value also ends the string
+            f = {unescape_css_string(val.substr(1, end - 1)), true};
+            val = trim_view(val.substr(std::min(end + 1, val.size())));
+        } else {
+            std::string_view first;
+            size_t count = 0;
+            while (!val.empty() && val[0] != ',') {
+                size_t end = 0;
+                while (end < val.size() && val[end] != ',' && !is_ascii_space(val[end])) end += val[end] == '\\' ? 2 : 1;
+                const std::string_view word = val.substr(0, end);
+                if (!is_font_identifier(word)) return {};
+                if (count++ == 0) first = word;
+                f.name += (f.name.empty() ? "" : " ") + unescape_css_string(word);
+                val = trim_view(val.substr(word.size()));
+            }
+            if (count == 0 || (count == 1 && is_one_of(first, {"inherit", "initial", "unset", "revert", "revert-layer", "default"}))) return {};
+            if (count > 1 && is_one_of(first, {"serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui", "math"})) return {};
+        }
+        out.push_back(std::move(f));
+        if (val.empty()) return out;
+        if (val[0] != ',') return {};
+        val.remove_prefix(1);
+    }
+}
+
+// CSSOM: a name that is one identifier loses its quotes, unless it would be a keyword then
+std::string family_text(const FamilyName& f) {
+    if (is_one_of(f.name, {"sans-serif", "serif", "monospace", "cursive", "fantasy", "math", "system-ui"})) return f.quoted ? '"' + f.name + '"' : ascii_lower(f.name);
     const auto plain = [](char c) { return is_ascii_alpha(c) || is_ascii_digit(c) || c == '-' || c == '_' || static_cast<unsigned char>(c) >= 0x80; };
-    if (!is_ascii_digit(name[0]) && std::all_of(name.begin(), name.end(), plain)) return std::string(name);
-    return '"' + std::string(name) + '"';
+    if (!f.name.empty() && !is_ascii_digit(f.name[0]) && std::all_of(f.name.begin(), f.name.end(), plain) &&
+        !is_one_of(f.name, {"inherit", "initial", "unset", "revert", "revert-layer", "default"})) return f.name;
+    std::string text = "\"";
+    for (const char c : f.name) (c == '"' || c == '\\' ? text += '\\' : text) += c;
+    return text + '"';
+}
+
+std::string family_list_text(const std::vector<FamilyName>& families) {
+    std::string text;
+    for (const FamilyName& f : families) text += (text.empty() ? "" : ", ") + family_text(f);
+    return text;
+}
+} // namespace
+
+bool is_font_family_list(std::string_view val) { return !family_names(val).empty(); }
+
+std::string font_family_list_text(std::string_view val) { return family_list_text(family_names(val)); }
+
+std::string font_face_family(std::string_view val) {
+    const auto families = family_names(val);
+    return families.size() == 1 ? normalize_font_family_name(families[0].name) : std::string();
 }
 
 void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack) {
-    // Split on top-level commas respecting quotes
+    const std::vector<FamilyName> families = family_names(val);
+    if (families.empty()) return;
+    std::string text = family_list_text(families);
     std::vector<std::string> names;
-    std::string text;
-    size_t i = 0;
-    const size_t n = val.size();
-    while (i <= n) {
-        size_t start = i;
-        char q = 0;
-        while (i < n) {
-            char c = val[i];
-            if (q) {
-                if (c == '\\' && i + 1 < n) { i += 2; continue; }
-                if (c == q) q = 0;
-            } else {
-                if (c == '"' || c == '\'') q = c;
-                else if (c == ',') break;
-            }
-            ++i;
-        }
-        std::string_view item = val.substr(start, i - start);
-        if (i < n && val[i] == ',') ++i;
-        else i = n + 1;
-
-        std::string_view trimmed = trim_view(item);
-        if (trimmed.empty()) continue;
-        const bool was_quoted = (trimmed.size() >= 2 &&
-                                 ((trimmed.front() == '"' && trimmed.back() == '"') ||
-                                  (trimmed.front() == '\'' && trimmed.back() == '\'')));
-        std::string norm = normalize_font_family_name(trimmed);
+    auto add = [&](std::string name) { if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(std::move(name)); };
+    for (const FamilyName& f : families) {
+        std::string norm = normalize_font_family_name(f.name);
         if (norm.empty()) continue;
-        static constexpr std::string_view kGeneric[] = {"sans-serif", "serif", "monospace", "cursive", "fantasy", "math", "system-ui"};
-        const bool generic = std::find(std::begin(kGeneric), std::end(kGeneric), norm) != std::end(kGeneric);
-        text += (text.empty() ? "" : ", ") + (!generic ? family_text(trimmed, was_quoted) : !was_quoted ? norm : trimmed.substr(1, norm.size()) == norm ? '"' + norm + '"' : family_text(trimmed, true));
-
-        // CSS Fonts 4, 2.1.1. Names like ui-serif that mean nothing on this system are like those of missing fonts.
-        if (norm == "system-ui" || (!was_quoted && (norm == "sans-serif" || norm == "cursive" || norm == "fantasy"))) norm = generic_font_name(FontFamily::Sans);
-        else if (!was_quoted && (norm == "serif" || norm == "math")) norm = generic_font_name(FontFamily::Serif);
-        else if (!was_quoted && norm == "monospace") norm = generic_font_name(FontFamily::Mono);
-        else if (!was_quoted && norm == "emoji") norm = kEmojiFontName;
-        if (std::find(names.begin(), names.end(), norm) == names.end()) names.push_back(std::move(norm));
+        // CSS Fonts 4, 2.1.1. Names like ui-serif that mean nothing on this system are like those of missing fonts, math too.
+        // Font configurations know serif, sans and monospace as names as well.
+        if (norm == "system-ui" || (!f.quoted && (norm == "sans-serif" || norm == "cursive" || norm == "fantasy"))) norm = generic_font_name(FontFamily::Sans);
+        else if (norm == "serif") norm = generic_font_name(FontFamily::Serif);
+        else if (norm == "monospace") norm = generic_font_name(FontFamily::Mono);
+        else if (!f.quoted && norm == "emoji") norm = kEmojiFontName;
+        else if (norm == "sans") add(std::exchange(norm, generic_font_name(FontFamily::Sans)));
+        add(std::move(norm));
     }
 
     // The family after the list: the last one if it is generic, or else the standard font

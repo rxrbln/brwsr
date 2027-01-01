@@ -2691,6 +2691,22 @@ void test_sticky() {
     CHECK(all == "50 900 30 ,x|10 35 30 h,x|0 35 30 h,x|-220 35 30 ,x");
 }
 
+// An invalid list leaves the one before in place; values are those of Chromium
+void test_font_family_grammar() {
+    Browser b(300, 200, true);
+    b.load_html("<!doctype html><style>p { font-family: Kept; font-family: Foo,,Arial } i { font: 10px Kept; font: 20px 1a }</style><p id=a></p><i id=i></i><canvas id=c></canvas>", Url::parse("https://fonts.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval(R"_((() => { const o = [], s = document.createElement('p').style;
+        for (const v of ['Foo,', '1a', 'a 1b', '"Foo" bar', 'Foo/bar', 'Foo!', 'a.b', 'inherit, a', 'default', 'serif x', '#a', 'a:b', '@a']) { s.fontFamily = 'Kept'; s.fontFamily = v; if (s.fontFamily !== 'Kept' || CSS.supports('font-family', v)) o.push(v) }
+        for (const v of ['"Foo"', '-a', '"a" , b c', 'a inherit', 'x serif', 'a b  c', "'a\"b'", 'Serif', '"', 'Foo,"b', "'a\\'b'", '\\66oo', 'a\\ b', '"inherit"', '"serif"']) { s.fontFamily = v; o.push(s.fontFamily) }
+        const g = c.getContext('2d'); g.font = '20px Foo'; g.font = '30px 1a'; o.push(g.font, getComputedStyle(a).fontFamily, getComputedStyle(i).fontFamily + getComputedStyle(i).fontSize);
+        return o.join('|') })())_", &out, &err);
+    const std::string want = "Foo|-a|a, \"b c\"|\"a inherit\"|\"x serif\"|\"a b c\"|\"a\\\"b\"|serif|\"\"|Foo, b|\"a'b\"|foo|\"a b\"|\"inherit\"|\"serif\"|20px Foo|Kept|Kept10px";
+    if (out != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", out.c_str(), err.c_str(), want.c_str());
+    CHECK(out == want);
+}
+
 // The families count in the order of the list, generic ones too; without one of them the standard font is the last
 void test_font_family_order() {
     Browser b(400, 300, true);
@@ -2701,7 +2717,7 @@ void test_font_family_order() {
     std::string out, err;
     CHECK(b.js_engine().eval("[w('serif') != w('monospace') && !same('sans-serif', 'monospace') && !same('serif', 'sans-serif'), same('monospace, serif', 'Monospace, monospace'), same('serif, monospace', 'serif'),"
                              " same('no such font, system-ui, monospace', 'sans-serif'), same('no sans mono font', 'serif'), same('ui-monospace, -apple-system, BlinkMacSystemFont', 'serif'),"
-                             " same('\"monospace\", serif', 'serif'), same('math, monospace', 'serif'), same('cursive', 'sans-serif')].join()", &out, &err) && out == "true,true,true,true,true,true,true,true,true");
+                             " same('\"monospace\", serif', 'monospace, serif'), same('math, monospace', 'monospace, serif'), same('\"sans-serif\", monospace', 'monospace, serif') && same('sans, monospace', 'cursive')].join()", &out, &err) && out == "true,true,true,true,true,true,true,true,true");
     CHECK(b.js_engine().eval("['system-ui', 'Monospace', '-apple-system, system-ui, \"My  Font\"', 'Cursive, \"serif\", Serif'].map(f => w(f).split(' ').slice(2).join(' ')).join('|')", &out, &err) &&
           out == "system-ui|monospace|-apple-system, system-ui, \"My  Font\"|cursive, \"serif\", serif");
 }
@@ -7911,6 +7927,7 @@ void run_css_tests() {
     test_generated_items();
     test_overflow_wrap();
     test_font_family_order();
+    test_font_family_grammar();
     test_hit_order();
     test_unknown_keywords();
     test_floats_in_lines();

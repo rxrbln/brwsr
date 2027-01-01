@@ -1457,7 +1457,7 @@ FontFaceRule font_face_rule(std::vector<Declaration> descriptors, const Url& bas
             hi = std::max(a, b);
         };
         if (d.property == "font-family") {
-            ff.family = normalize_font_family_name(d.value);
+            ff.family = font_face_family(d.value);
         } else if (d.property == "font-weight") {
             range(0, [](std::string_view v, float& out) {
                 if (ascii_ieq(v, "normal")) out = 400.0f;

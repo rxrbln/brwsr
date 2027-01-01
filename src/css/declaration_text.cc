@@ -150,6 +150,7 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
     val = trim_view(val);
     if (prop.starts_with("--") || contains_var(val)) return std::string(val);
     const PropId id = lookup_prop_id(prop);
+    if (id == PropId::FontFamily && is_font_family_list(val)) return font_family_list_text(val);
     if (id == PropId::ColorScheme)
         if (std::string text = color_scheme_text(val); !text.empty()) return text;
     if (uint8_t off = 0; id == PropId::FontSynthesis && parse_font_synthesis(val, off)) return font_synthesis_text(off);

@@ -202,6 +202,10 @@ inline bool font_family_lists_equal(const std::shared_ptr<const FontFamilyList>&
 // Parse a CSS font-family declaration value into (generic fallback, normalized named stack).
 void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack);
+// Names in quotes or of identifiers, with a comma between them
+bool is_font_family_list(std::string_view val);
+std::string font_family_list_text(std::string_view val);
+std::string font_face_family(std::string_view val); // of @font-face, as it is looked up; empty if invalid
 struct ComputedStyle;
 bool parse_font_shorthand(std::string_view val, ComputedStyle& st); // false, and no change, if it is not one
 enum class ObjectFit : uint8_t { Fill, Cover, Contain, None, ScaleDown };

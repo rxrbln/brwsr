@@ -202,7 +202,7 @@ bool Canvas2D::set_font(std::string_view css_font, uint32_t scope) {
             else if (u == "%") size = v * 0.1f;
         }
     }
-    if (!(size > 0.0f) || !std::isfinite(size)) return false;
+    if (!(size > 0.0f) || !std::isfinite(size) || !is_font_family_list(rest)) return false;
 
     FontFamily family = FontFamily::Sans;
     std::shared_ptr<const FontFamilyList> families;
