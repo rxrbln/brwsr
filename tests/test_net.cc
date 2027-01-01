@@ -3976,6 +3976,61 @@ void test_play_before_data() {
     }
 }
 
+// preload=none: nothing is asked for until a script wants it; the values are those of Chromium
+void test_preload_none() {
+    std::string wav("RIFF\x24\x1f\0\0WAVEfmt \x10\0\0\0\1\0\1\0\x40\x1f\0\0\x40\x1f\0\0\1\0\x08\0data\0\x1f\0\0", 44);
+    wav.append(0x1f00, '\x80');
+    std::mutex lock;
+    std::string asked;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 10, "GET /sound") == 0) {
+            const std::lock_guard held(lock);
+            asked += req[req.find('?') + 1];
+            return "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " + std::to_string(wav.size()) + "\r\n\r\n" + wav;
+        }
+        if (req.compare(0, 10, "GET /held ") == 0)
+            return html("<body><video autoplay muted preload=none src='/sound.mp4?a'></video><video id=n preload=none src='/sound.mp4?n'></video><script>const seen = []; for (const t of ['loadstart', 'suspend', 'error']) n.addEventListener(t, () => { seen.push(t); if (seen.length > 1) console.log('told ' + seen); });</script>");
+        return html(R"HTML(<body><video id=n preload=none src='/sound.mp4?n'></video><video id=p preload=none src='/sound.mp4?p'></video><video id=q preload=none src='/sound.mp4?q'></video><video id=s preload=none><source src='/sound.mp4?s'></video>
+            <video id=u preload=none src='/sound.mp4?u'></video><video id=a preload=none autoplay muted src='/sound.mp4?a'></video><video id=r preload=none src='/sound.mp4?r'></video><script>
+            const made = document.createElement('video'), all = { n, p, q, s, u, r, made }; made.preload = 'none'; made.src = '/sound.mp4?d';
+            const events = {}, state = () => Object.entries(all).map(([k, v]) => k + v.networkState + v.readyState + v.currentSrc.slice(-1)).join(' ');
+            for (const k in all) { events[k] = []; for (const type of ['loadstart', 'suspend', 'canplay', 'error']) all[k].addEventListener(type, () => events[k].push(type)); }
+            setTimeout(() => {
+              console.log('held ' + state()); console.log('events ' + Object.values(events).map(e => e.join('+'))); console.log('ask');
+              setTimeout(() => {
+                p.play().then(() => console.log('p plays')); q.load(); s.preload = 'auto'; u.autoplay = true; r.removeAttribute('preload'); made.preload = 'metadata';
+                setTimeout(() => { console.log('ready ' + Object.entries(all).filter(([, v]) => v.readyState).map(([k]) => k)); console.log('n ' + events.n);
+                  made.preload = 'none'; made.src = '/sound.mp4?e'; setTimeout(() => { console.log('next ' + made.networkState + made.readyState + made.currentSrc.slice(-1));
+                  const v = document.createElement('video'), d = [v.preload]; for (const t of ['bogus', '', 'NONE']) { v.setAttribute('preload', t); d.push(v.preload); } console.log('words ' + d); console.log('finished'); }, 200); }, 600);
+              }, 100); }, 300);</script>)HTML");
+    });
+    {
+        Browser b(800, 600, true); // the timers of the page run while it loads, and no media does then
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/held")));
+        const std::string got = console_until(b, "\ntold loadstart,suspend\n");
+        CHECK(line_in(got, "told loadstart,suspend"));
+        const std::lock_guard held(lock);
+        CHECK(asked.find_first_not_of('a') == std::string::npos && !asked.empty());
+        asked.clear();
+    }
+    Browser b(800, 600, false);
+    CHECK(b.navigate(srv.url("/page")));
+    std::string got = console_until(b, "\nask\n");
+    {
+        const std::lock_guard held(lock);
+        CHECK(asked == "a");
+    }
+    got += console_until(b, "\nfinished\n");
+    for (const char* line : {"held n10n p10p q10q s10s u10u r10r made10d", "events loadstart+suspend,loadstart+suspend,loadstart+suspend,loadstart+suspend,loadstart+suspend,loadstart+suspend,loadstart+suspend",
+                             "p plays", "ready p,q,s,r,made", "n loadstart,suspend", "next 10e", "words metadata,metadata,auto,none"})
+        CHECK(line_in(got, line));
+    const std::lock_guard held(lock);
+    std::sort(asked.begin(), asked.end());
+    asked.erase(std::unique(asked.begin(), asked.end()), asked.end()); // a file may come in parts
+    CHECK(asked == "adpqrs");
+}
+
 // The address of a collected wrapper may go to any new object: that one must not stand for the node
 void test_node_identity_after_gc() {
     TestServer srv([](const std::string&) {
@@ -4842,6 +4897,7 @@ void run_net_tests() {
     test_node_identity_after_gc();
     test_media_errors();
     test_play_before_data();
+    test_preload_none();
     test_script_removed_at_once();
     test_loading_elements_stay();
     test_inserted_media();

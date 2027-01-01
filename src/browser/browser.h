@@ -742,7 +742,12 @@ private:
     void pause_removed_media();
     void load_inserted_media();
     std::vector<NodeRef> _media_to_load; // of all documents, in the order they came
+    std::vector<NodeRef> _held_media; // with preload=none, whose events are due
     void collect_media_elements(bool allow_remote = true);
+    std::string media_source(const Node& node, const MediaElementPlayer& player, const Url& base, std::string& mime_hint) const;
+    void start_media_element(NodeRef node, bool allow_async, bool allow_remote = true); // loads it, unless it has preload=none
+    void hold_media_element(NodeRef node);
+    void tell_held_media();
     void clamp_scroll(bool allow_overscroll = false);
     void focus_node(NodeRef target);
     Node* focus_delegate(Node& root, bool dialog);

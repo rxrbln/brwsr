@@ -1740,7 +1740,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             mp->failed_sources.clear(), mp->sources_told = 0;
             mp->play_waiting = false;
             if (mp->network_state == 3) mp->clear(); // tries the same address again
-            load_media_element(n, arg);
+            if (arg.empty()) load_media_element(n);
+            else start_media_element(n, false); // a new src; only load() itself does not care for preload=none
             return "1";
         }
         if (op == "play") {
@@ -8146,27 +8147,56 @@ MediaElementPlayer* Browser::ensure_media_player(Node* node) {
     return slot.get();
 }
 
+// What the element plays: its src or the first <source> that may work
+std::string Browser::media_source(const Node& node, const MediaElementPlayer& player, const Url& base, std::string& mime_hint) const {
+    if (!node.attr("src").empty()) return std::string(node.attr("src"));
+    const auto& failed = player.failed_sources;
+    for (const auto& ch : node.children) {
+        if (!ch->is_element() || ch->tag != "source" || !ch->has_attr("src")) continue;
+        const std::string_view type = trim_view(ch->attr("type"));
+        if (!type.empty() && play_support(type) == MediaSupport::No) continue;
+        if (std::find(failed.begin(), failed.end(), Url::resolve(base, ch->attr("src")).str()) != failed.end()) continue;
+        if (mime_hint.empty()) mime_hint = std::string(type);
+        return std::string(ch->attr("src"));
+    }
+    return {};
+}
+
+void Browser::start_media_element(NodeRef node, bool allow_async, bool allow_remote) {
+    if (ascii_ieq(trim_view(node->attr("preload")), "none")) {
+        const auto it = _media_players.find(node->id);
+        const MediaElementPlayer* mp = it == _media_players.end() ? nullptr : it->second.get();
+        const bool held = mp && mp->network_state == 1 && mp->ready_state == 0; // then autoplay comes too late
+        if (!(mp && (mp->play_waiting || !mp->paused)) && (held || !node->has_attr("autoplay"))) return hold_media_element(node);
+    }
+    load_media_element(node, {}, allow_async, allow_remote);
+}
+
+// HTML 4.8.11.5, "waiting state": the element has chosen what it will play and asks for nothing
+void Browser::hold_media_element(NodeRef node) {
+    MediaElementPlayer* mp = ensure_media_player(node);
+    if (!mp) return;
+    std::string mime_hint;
+    const Url base = document_base(*node);
+    const std::string raw = media_source(*node, *mp, base, mime_hint);
+    if (raw.empty() || ascii_istarts_with(raw, "blob:")) return;
+    const std::string address = Url::resolve(base, raw).str();
+    if (mp->network_state != 0 && mp->current_src == address) return;
+    mp->pause();
+    mp->clear();
+    mp->current_src = address;
+    mp->network_state = 1;
+    _held_media.push_back(node);
+}
+
 void Browser::load_media_element(NodeRef node, std::string_view override_src, bool allow_async,
                                  bool allow_remote) {
     MediaElementPlayer* mp = ensure_media_player(node);
     if (!mp) return;
-    std::string raw(override_src);
     std::string mime_hint(node->attr("type"));
-    if (raw.empty()) raw = std::string(node->attr("src"));
-    const bool from_list = raw.empty();
+    const bool from_list = override_src.empty() && node->attr("src").empty();
     const Url base = !node->owner_doc || node->owner_doc == _doc.get() ? base_url() : document_base(*node);
-    if (from_list) {
-        for (const auto& ch : node->children) {
-            if (!ch->is_element() || ch->tag != "source" || !ch->has_attr("src")) continue;
-            const std::string_view type = trim_view(ch->attr("type"));
-            if (!type.empty() && play_support(type) == MediaSupport::No) continue;
-            const auto& failed = mp->failed_sources;
-            if (std::find(failed.begin(), failed.end(), Url::resolve(base, ch->attr("src")).str()) != failed.end()) continue;
-            raw = std::string(ch->attr("src"));
-            if (mime_hint.empty()) mime_hint = std::string(type);
-            break;
-        }
-    }
+    const std::string raw = override_src.empty() ? media_source(*node, *mp, base, mime_hint) : std::string(override_src);
     if (raw.empty() || ascii_istarts_with(raw, "blob:")) return;
     const uint32_t client_id = node_document_id(*node);
     const Url& client = client_url(client_id);
@@ -8356,10 +8386,15 @@ void Browser::load_inserted_media() {
         const NodeRef n = _media_to_load[done++];
         if (!n) continue;
         if (n->has_attr("controls")) n->media_ui.has_controls = true;
-        if (ascii_ieq(n->attr("preload"), "none") && !n->has_attr("autoplay")) continue;
-        if (n->has_attr("src") || !n->children.empty()) load_media_element(n, {}, !_headless, true);
+        if (n->has_attr("src") || !n->children.empty()) start_media_element(n, !_headless);
     }
+    tell_held_media();
     _media_to_load.erase(_media_to_load.begin(), _media_to_load.begin() + static_cast<std::ptrdiff_t>(std::min(done, _media_to_load.size())));
+}
+
+void Browser::tell_held_media() {
+    for (const NodeRef& n : std::exchange(_held_media, {}))
+        for (const char* type : {"loadstart", "suspend"}) if (n) _js.dispatch_event(n, type);
 }
 
 void Browser::collect_media_elements(bool allow_remote) {
@@ -8375,11 +8410,9 @@ void Browser::collect_media_elements(bool allow_remote) {
         if (media_pass_deadline > 0 && mono_ms() >= media_pass_deadline) return;
         if (!n) continue;
         if (n->has_attr("controls")) n->media_ui.has_controls = true;
-        const bool preload_none = ascii_ieq(n->attr("preload"), "none") && !n->has_attr("autoplay");
-        if (!preload_none && (n->has_attr("src") || !n->children.empty())) {
-            load_media_element(n, {}, !_headless, allow_remote);
-        }
+        if (n->has_attr("src") || !n->children.empty()) start_media_element(n, !_headless, allow_remote);
     }
+    if (allow_remote) tell_held_media();
 }
 
 bool Browser::tick_media_players(float dt_sec) {

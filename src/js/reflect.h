@@ -34,7 +34,7 @@ constexpr ReflectWords kReferrer{"no-referrer no-referrer-when-downgrade same-or
 constexpr ReflectWords kLoading{"lazy eager", "eager", "eager"};
 constexpr ReflectWords kDecoding{"async sync auto", "auto", "auto"};
 constexpr ReflectWords kPriority{"high low auto", "auto", "auto"};
-constexpr ReflectWords kPreload{"none metadata auto", "auto", "auto", "auto"};
+constexpr ReflectWords kPreload{"none metadata auto", "metadata", "metadata", "auto"};
 constexpr ReflectWords kLinkAs{"fetch audio document embed font image json manifest object report script sharedworker style track video worker xslt"};
 constexpr ReflectWords kScope{"row col rowgroup colgroup"};
 constexpr ReflectWords kTrackKind{"subtitles captions descriptions chapters metadata", "subtitles", "metadata"};
