@@ -402,7 +402,7 @@ const std::vector<std::string_view>& computed_longhands() {
         std::vector<std::string_view> v = {
             "align-content", "align-items", "align-self", "animation-delay", "animation-direction", "animation-duration", "animation-fill-mode", "animation-iteration-count",
             "animation-name", "animation-play-state", "animation-timing-function", "appearance", "aspect-ratio", "backdrop-filter", "backface-visibility", "background-clip",
-            "background-attachment", "background-blend-mode", "background-color", "background-image", "background-origin", "background-position", "background-repeat", "background-size", "block-size", "border-block-end-color",
+            "anchor-name", "anchor-scope", "background-attachment", "background-blend-mode", "background-color", "background-image", "background-origin", "background-position", "background-repeat", "background-size", "block-size", "border-block-end-color",
             "border-block-end-style", "border-block-end-width", "border-block-start-color", "border-block-start-style", "border-block-start-width", "border-bottom-color",
             "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style", "border-bottom-width", "border-collapse", "border-end-end-radius",
             "border-end-start-radius", "border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source", "border-image-width",

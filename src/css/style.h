@@ -6,6 +6,7 @@
 
 #include "core/color.h"
 #include "css/filter_ops.h"
+#include "css/anchor.h"
 #include "css/css.h"
 #include "css/length_math.h"
 #include "gfx/matrix.h"
@@ -885,6 +886,7 @@ struct ComputedStyle {
     std::vector<std::pair<std::string, int>> counter_reset;
     std::vector<std::pair<std::string, int>> counter_increment;
     std::vector<std::pair<std::string, int>> counter_set;
+    std::shared_ptr<const AnchorStyle> anchor; // null for the initial values
     std::shared_ptr<const std::vector<std::string>> quotes; // open and close for each level; empty: none, null: those of the language
 
     // Custom properties (copy-on-write shared across inherited descendants & LayoutBox copies)

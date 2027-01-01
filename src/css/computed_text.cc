@@ -397,6 +397,15 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     if (prop == "text-wrap-mode") return st.white_space == WhiteSpace::Pre || st.white_space == WhiteSpace::NoWrap ? "nowrap" : "wrap";
     if (prop == "hyphens") return st.hyphens == Hyphens::None ? "none" : st.hyphens == Hyphens::Auto ? "auto" : "manual";
     if (prop == "hyphenate-character") return st.hyphen ? css_string_text(*st.hyphen) : "auto";
+    if (prop == "anchor-name" || prop == "anchor-scope" || prop == "position-anchor" || prop == "position-area" || prop == "position-try-fallbacks") {
+        static const AnchorStyle initial;
+        const AnchorStyle& a = st.anchor ? *st.anchor : initial;
+        if (prop == "position-anchor") return a.target.empty() ? "auto" : a.target;
+        if (prop == "position-area") return a.area.empty() ? "none" : a.area;
+        if (prop == "anchor-scope" && a.scope_all) return "all";
+        const std::vector<std::string>& names = prop == "anchor-name" ? a.names : prop == "anchor-scope" ? a.scope : a.tries;
+        return names.empty() ? "none" : list(names, ", ", [](const std::string& s) { return s; });
+    }
     if (prop == "quotes") return !st.quotes ? "auto" : st.quotes->empty() ? "none" : list(*st.quotes, " ", [](const std::string& q) { return css_string_text(q); });
     if (prop == "counter-reset" || prop == "counter-increment" || prop == "counter-set") {
         const auto& counters = prop == "counter-reset" ? st.counter_reset : prop == "counter-set" ? st.counter_set : st.counter_increment;

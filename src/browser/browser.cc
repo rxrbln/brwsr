@@ -2212,6 +2212,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             const AlignItems v = prop == "align-self" ? st.align_self : prop == "justify-items" ? st.justify_items : prop == "justify-self" ? st.justify_self : st.align_items;
             const bool item = prop.ends_with("-self");
             const bool word = st.align_words & (prop == "align-self" ? kAlignSelfWord : prop == "justify-items" ? kJustifyItemsWord : prop == "justify-self" ? kJustifySelfWord : kAlignItemsWord);
+            if (st.anchor && ((prop == "justify-self" && st.anchor->center_x) || (prop == "align-self" && st.anchor->center_y))) { out = "anchor-center"; return true; }
             switch (plain_align(v)) {
             case AlignItems::Stretch:      out = item || word ? "stretch" : "normal"; break;
             case AlignItems::FlexStart:    out = "flex-start"; break;
@@ -2419,7 +2420,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             const Rect cb = box->containing_block(vw, vh);
             const float size = across ? cb.w : cb.h;
             const auto px = [&](const Length& l) { return l.resolve(size, st.font_size, root_font_px, vw, vh); };
+            const size_t slot = static_cast<size_t>(prop == "left" ? AnchorSlot::Left : prop == "right" ? AnchorSlot::Right : prop == "top" ? AnchorSlot::Top : AnchorSlot::Bottom);
             if (!own.is_auto()) out = fmt_px(px(own));
+            else if (st.anchor && !st.anchor->area.empty() && st.anchor->values[slot].empty()) out = "0px";
             else if (st.position == Position::Sticky) out = "auto";
             else if (st.position == Position::Relative) out = fmt_px(other.is_auto() ? 0.0f : -px(other));
             else if (across) out = fmt_px(far ? cb.x + cb.w - (box->border_box.x - box->moved_x + box->border_box.w + box->mar_r) : box->border_box.x - box->moved_x - box->mar_l - cb.x);
@@ -3265,6 +3268,8 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
 
 void Browser::layout_page() {
     _doc->skips_far = _doc->has_auto_content;
+    _doc->page_x = _scroll_x;
+    _doc->page_y = _scroll_y;
     do {
         _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
         // Every round settles one more level of nested containers
@@ -3281,6 +3286,7 @@ void Browser::layout_page() {
 }
 
 void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) {
+    doc.page_y = st.scroll_y;
     st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
     bool fresh = false;
     for (size_t round = 0; st.layout && update_containers(doc, *st.layout, fresh) && round <= doc.containers.size(); ++round) {
@@ -3321,6 +3327,7 @@ void Browser::show_content_of(const Node& n) {
 
 void Browser::view_moved() {
     if (_has_deferred_lazy_images && !_headless && _layout && std::fabs(_scroll_y - _last_lazy_check_scroll_y) >= 150.0f) collect_visible_images();
+    if (_doc && _doc->anchored_to_page && (_doc->page_x != _scroll_x || _doc->page_y != _scroll_y)) _doc->dirty_layout = true;
     if (!_doc || !_doc->skips_far || _doc->dirty_layout || std::fabs(_scroll_y - _last_near_check_y) < 150.0f || layout_has_dead_nodes()) return;
     if (show_near_content()) _doc->dirty_layout = true;
 }
@@ -3536,6 +3543,7 @@ bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
         if (std::fabs(to - st.scroll_y) > least) {
             stop_smooth_scroll(element->iframe_doc->root.get());
             st.scroll_y = to;
+            if (element->iframe_doc->anchored_to_page) element->iframe_doc->dirty_layout = true;
             element->iframe_doc->dirty_paint = true;
             return true;
         }
@@ -3787,6 +3795,7 @@ void Browser::set_scroll_position(Node& n, IframeState* frame, float x, float y,
     } else if (frame) {
         if (frame->scroll_y == y) return;
         frame->scroll_y = frame->window_scroll_y = y;
+        if (n.owner_doc->anchored_to_page) n.owner_doc->dirty_layout = true;
         n.owner_doc->dirty_paint = true;
         Node* element = nullptr;
         frame_of(&n, &element);

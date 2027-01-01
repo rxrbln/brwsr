@@ -136,7 +136,7 @@ private:
             {"integer", GrammarType::Name::Integer}, {"angle", GrammarType::Name::Angle}, {"time", GrammarType::Name::Time}, {"flex", GrammarType::Name::Flex},
             {"resolution", GrammarType::Name::Resolution}, {"color", GrammarType::Name::Color}, {"url", GrammarType::Name::Url}, {"string", GrammarType::Name::String},
             {"ident", GrammarType::Name::Ident}, {"any", GrammarType::Name::Any}, {"line-name", GrammarType::Name::LineName},
-            {"line-ident", GrammarType::Name::LineIdent}, {"line-number", GrammarType::Name::LineNumber}};
+            {"line-ident", GrammarType::Name::LineIdent}, {"line-number", GrammarType::Name::LineNumber}, {"dashed", GrammarType::Name::Dashed}, {"anchored", GrammarType::Name::Anchored}, {"area", GrammarType::Name::Area}};
         const size_t space = s.find(' ');
         const auto type = std::find_if(std::begin(kTypes), std::end(kTypes), [&](const auto& t) { return t.first == s.substr(0, space); });
         if (type == std::end(kTypes)) {

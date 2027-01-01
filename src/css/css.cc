@@ -2865,6 +2865,8 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "align-content") return PropId::AlignContent;
         if (p == "aspect-ratio") return PropId::AspectRatio;
         if (p == "animation") return PropId::Animation;
+        if (p == "anchor-name") return PropId::AnchorName;
+        if (p == "anchor-scope") return PropId::AnchorScope;
         if (p == "animation-name") return PropId::AnimationName;
         if (p == "animation-duration") return PropId::AnimationDuration;
         if (p == "animation-delay") return PropId::AnimationDelay;
@@ -3128,6 +3130,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "padding-inline-start") return PropId::PaddingInlineStart;
         if (p == "padding-inline-end") return PropId::PaddingInlineEnd;
         if (p == "position") return PropId::Position;
+        if (p == "position-anchor") return PropId::PositionAnchor;
+        if (p == "position-area") return PropId::PositionArea;
+        if (p == "position-try" || p == "position-try-fallbacks") return PropId::PositionTryFallbacks;
         if (p == "pointer-events") return PropId::PointerEvents;
         if (p == "place-items") return PropId::PlaceItems;
         if (p == "place-content") return PropId::PlaceContent;

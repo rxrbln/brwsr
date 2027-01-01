@@ -22,6 +22,8 @@
 
 namespace brwsr {
 
+static bool is_value_of(const GrammarType& type, std::string_view s);
+
 namespace {
 
 // Zero-allocation ASCII case-insensitive substring check
@@ -1824,6 +1826,42 @@ void copy_ink(TextInk& to, const TextInk& from, PropId pid) {
 }
 
 // Applies CSS-wide keywords (`inherit`, `initial`, `unset`) to any property per CSS Cascade L4 §7.3.
+template <typename F>
+void change_anchor(ComputedStyle& st, F&& change) {
+    AnchorStyle a = st.anchor ? *st.anchor : AnchorStyle{};
+    change(a);
+    st.anchor = a == AnchorStyle{} ? nullptr : std::make_shared<const AnchorStyle>(std::move(a));
+}
+
+void copy_anchor_property(ComputedStyle& st, const ComputedStyle& from, PropId pid) {
+    const AnchorStyle src = from.anchor ? *from.anchor : AnchorStyle{};
+    change_anchor(st, [&](AnchorStyle& a) {
+        if (pid == PropId::AnchorName) a.names = src.names;
+        else if (pid == PropId::AnchorScope) a.scope = src.scope, a.scope_all = src.scope_all;
+        else if (pid == PropId::PositionAnchor) a.target = src.target;
+        else if (pid == PropId::PositionArea) a.area = src.area;
+        else a.tries = src.tries;
+    });
+}
+
+// The values that `pid` sets, and for the alignment the word that an AlignItems lacks
+std::array<bool, static_cast<size_t>(AnchorSlot::Count)> anchor_slots(PropId pid) {
+    const bool all = pid == PropId::Inset;
+    return {all || pid == PropId::Left, all || pid == PropId::Right, all || pid == PropId::Top, all || pid == PropId::Bottom, pid == PropId::Width, pid == PropId::Height};
+}
+
+// Called for each value of these properties
+void set_anchor_value(ComputedStyle& st, PropId pid, std::string_view text) {
+    const auto of = anchor_slots(pid);
+    const bool x = pid == PropId::JustifySelf || pid == PropId::PlaceSelf, y = pid == PropId::AlignSelf || pid == PropId::PlaceSelf;
+    if ((!st.anchor && text.empty()) || !(x || y || std::find(of.begin(), of.end(), true) != of.end())) return;
+    change_anchor(st, [&](AnchorStyle& a) {
+        for (size_t i = 0; i < of.size(); ++i) if (of[i]) a.values[i] = text;
+        if (x) a.center_x = !text.empty();
+        if (y) a.center_y = !text.empty();
+    });
+}
+
 void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, PropId pid, CssWideKw kw) {
     const PhysicalProp physical = physical_prop(pid, st);
     if (physical.second != PropId::Unknown) apply_css_wide_keyword(st, parent, physical.second, kw);
@@ -1835,6 +1873,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     const ComputedStyle& reset_src = (kw == CssWideKw::Inherit) ? inh : initial;
     const ComputedStyle& inh_src = (kw == CssWideKw::Initial) ? initial : inh;
     const bool vertical = st.writing_mode != WritingMode::HorizontalTb;
+    set_anchor_value(st, pid, {});
     auto reset = [&](auto... f) { ((st.*f = reset_src.*f), ...); };
     auto inherit = [&](auto... f) { ((st.*f = inh_src.*f), ...); };
     using S = ComputedStyle;
@@ -1922,6 +1961,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Top: reset(&S::top); break;
     case PropId::Right: reset(&S::right); break;
     case PropId::Bottom: reset(&S::bottom); break;
+    case PropId::AnchorName: case PropId::AnchorScope: case PropId::PositionAnchor: case PropId::PositionArea: case PropId::PositionTryFallbacks:
+        copy_anchor_property(st, reset_src, pid);
+        break;
     case PropId::Left: reset(&S::left); break;
     case PropId::Inset: reset(&S::top, &S::right, &S::bottom, &S::left); break;
     case PropId::Margin: reset(&S::margin); break;
@@ -3423,6 +3465,22 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     const UnitlessScope unitless(use == LengthUse::Quirky && g_container_units && g_container_units->node->owner_doc && g_container_units->node->owner_doc->quirks);
     if (use != LengthUse::Other && !g_unitless_px && has_plain_number(val)) return;
     const float fp = st.font_size;
+    const bool anchored_inset = pid == PropId::Left || pid == PropId::Right || pid == PropId::Top || pid == PropId::Bottom || pid == PropId::Inset;
+    const bool anchored = (anchored_inset || pid == PropId::Width || pid == PropId::Height) && has_anchor_call(val);
+    if (anchored && pid == PropId::Inset) {
+        const auto parts = split_css_tokens(val);
+        const size_t n = parts.size();
+        const std::pair<PropId, size_t> sides[] = {{PropId::Top, 0}, {PropId::Right, n > 1 ? 1 : 0}, {PropId::Bottom, n > 2 ? 2 : 0}, {PropId::Left, n > 3 ? 3 : n > 1 ? 1 : 0}};
+        if (n <= 4) for (const auto& [side, part] : sides) apply_decl(st, parent, side, parts[part], parent_font, root_font, vw, vh, out_content_expr, budget);
+        return;
+    }
+    if (anchored && !is_value_of({GrammarType::Name::Anchored, anchored_inset ? -1.0 : 0.0, 0.0}, val)) return;
+    if (anchored || ((pid == PropId::JustifySelf || pid == PropId::AlignSelf || pid == PropId::PlaceSelf) && ascii_ieq(val, "anchor-center"))) {
+        apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
+        set_anchor_value(st, pid, val);
+        return;
+    }
+    set_anchor_value(st, pid, {});
     if (const std::string_view name = text_name(pid); !name.empty()) {
         const bool by_field = pid == PropId::Display || pid == PropId::Visibility; // the table has the words that the field lacks
         const std::string_view text = pid == PropId::Display ? single_display(val) : val;
@@ -3892,6 +3950,29 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     case PropId::CounterSet: parse_counter_list(val, 0, st.counter_set); break;
     case PropId::Quotes: parse_quotes(st, trim_view(val)); break;
+    case PropId::AnchorName:
+    case PropId::AnchorScope:
+    case PropId::PositionAnchor:
+    case PropId::PositionArea:
+    case PropId::PositionTryFallbacks: {
+        const bool none = ascii_ieq(val, "none"), all = ascii_ieq(val, "all");
+        std::vector<std::string> parts;
+        if (!none && !all) for (std::string_view part : split_top_level(val, ',')) {
+            part = trim_view(part);
+            if (const size_t end = part.find(' '); part.starts_with("most-") || part.starts_with("normal")) part = end == std::string_view::npos ? std::string_view() : trim_view(part.substr(end)); // the order, in position-try
+            if (!part.empty() && !ascii_ieq(part, "none")) parts.emplace_back(part);
+        }
+        const std::string area = pid == PropId::PositionArea && !none ? position_area_text(val) : std::string();
+        if (pid == PropId::PositionArea && !none && area.empty()) break;
+        change_anchor(st, [&](AnchorStyle& a) {
+            if (pid == PropId::AnchorName) a.names = std::move(parts);
+            else if (pid == PropId::AnchorScope) a.scope = std::move(parts), a.scope_all = all;
+            else if (pid == PropId::PositionAnchor) a.target = ascii_ieq(val, "auto") ? std::string_view() : val;
+            else if (pid == PropId::PositionArea) a.area = area;
+            else a.tries = std::move(parts);
+        });
+        break;
+    }
     case PropId::Hyphens: st.hyphens = ascii_ieq(val, "none") ? Hyphens::None : ascii_ieq(val, "auto") ? Hyphens::Auto : Hyphens::Manual; break;
     case PropId::HyphenateCharacter:
         st.hyphen = val.size() > 1 && (val[0] == '"' || val[0] == '\'') ? std::make_shared<const std::string>(unescape_css_string(val.substr(1, val.size() - 2))) : nullptr;
@@ -7834,6 +7915,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     by_value(t.list_string, b.list_string);
     by_value(t.list_image, b.list_image);
     by_value(t.quotes, b.quotes);
+    by_value(t.anchor, b.anchor);
     by_value(t.hyphen, b.hyphen);
     by_value(t.font_features, b.font_features);
     by_value(t.scrollbar_colors, b.scrollbar_colors);
@@ -8091,6 +8173,13 @@ static bool is_value_of(const GrammarType& type, std::string_view s) {
         return (l.unit == Length::Unit::Percent ? percent : plain) && within(l.value);
     };
     switch (type.name) {
+    case Name::Anchored: { // takes anchor(), or with 0 anchor-size()
+        bool fits = has_anchor_call(s);
+        const std::string plain = fits ? replace_anchor_calls(s, [&](const AnchorCall& call) { fits &= call.size || type.least < 0.0; return std::string("1px"); }) : std::string();
+        return fits && is_value_of({Name::LengthPercentage, -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity()}, plain);
+    }
+    case Name::Area: return !position_area_text(s).empty();
+    case Name::Dashed: return s.size() > 2 && s.starts_with("--") && is_value_of({Name::Ident, -1.0, -1.0}, s);
     case Name::Length: return length(false, true);
     case Name::Percentage: return number(CssNumber::Type::Percent);
     case Name::LengthPercentage: return length(true, true);
@@ -8144,6 +8233,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     const auto one_of = [&](std::initializer_list<std::string_view> words) { return std::find(words.begin(), words.end(), val) != words.end(); };
     if (one_of({"inherit", "initial", "unset", "revert", "revert-layer"}) || contains_var(val)) return true;
     if (lacks_unit(prop, val)) return false;
+    if (pid == PropId::PositionArea) return ascii_ieq(val, "none") || !position_area_text(val).empty();
     GrammarMatch match = match_property(written, val, is_value_of); // a prefixed name can take more
     if (match == GrammarMatch::None && written != prop) match = match_property(prop, val, is_value_of);
     if (match != GrammarMatch::None) return match == GrammarMatch::Yes;
@@ -8205,6 +8295,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     case PropId::JustifySelf:
     case PropId::PlaceItems:
     case PropId::PlaceSelf: {
+        if (pid != PropId::AlignContent && pid != PropId::PlaceContent && ascii_ieq(val, "anchor-center")) return pid == PropId::AlignSelf || pid == PropId::JustifySelf || pid == PropId::PlaceSelf;
         ComputedStyle st;
         return apply_alignment(pid, val, st);
     }

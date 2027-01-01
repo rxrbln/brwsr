@@ -1914,6 +1914,36 @@ four</textarea></section><section><textarea rows=5 cols=10></textarea></section>
     CHECK(out == "82,46");
 }
 
+// The places are those of Chromium
+void test_anchors() {
+    Browser b(1265, 744, true);
+    b.load_html(R"_(<!doctype html><meta charset=utf-8><style>body{margin:0;font:16px/20px Arial}section{position:relative;float:left;width:300px;height:160px;border:2px solid}.a{anchor-name:--a;position:absolute;left:100px;top:60px;width:80px;height:30px;background:#ccc}.p{position:absolute;position-anchor:--a;width:40px;height:20px;background:#f88}section{anchor-scope:all}</style>
+<section><div class=a></div><div class=p style="position-area:inline-end center"></div></section>
+<section><div class=a></div><div class=p style="position-area:bottom"></div></section>
+<section><div class=a></div><div class=p style="position-area:top left"></div></section>
+<section><div class=a></div><div class=p style="position-area:bottom span-right"></div></section>
+<section><div class=a></div><div class=p style="position-area:center"></div></section>
+<section><div class=a></div><div class=p style="position-area:block-start span-all"></div></section>
+<section><div class=a></div><div class=p style="left:anchor(right);top:anchor(top)"></div></section>
+<section><div class=a></div><div class=p style="left:anchor(--a center);bottom:anchor(top);margin:3px"></div></section>
+<section><div class=a></div><div class=p style="left:anchor(--b right,7px);top:calc(anchor(bottom) + 5px);width:anchor-size(width)"></div></section>
+<section><div class=a></div><div class=p style="justify-self:anchor-center;top:anchor(bottom)"></div></section>
+<section><div class=a></div><div class=p style="position-area:right;width:auto;height:auto">text</div></section>
+<section><div class=a></div><div class=p style="position-area:right;align-self:stretch;height:auto;left:5px;width:50%">text</div></section>
+<section><p style="margin:0">some <span style="anchor-name:--a">words in</span> a line</p><div class=p style="position-area:bottom center"></div></section>
+<section><div class=p style="left:anchor(right);top:anchor(top)"></div><div class=a></div></section>
+<section><div class=p style="position-area:bottom;position-anchor:--none"></div><div class=a></div></section>
+<section><div class=a></div><div class=p style="position-area:bottom;height:90px;position-try-fallbacks:flip-block"></div></section>
+<section><div class=a></div><div class=p style="left:anchor(inside);right:anchor(outside);top:anchor(50%);width:auto"></div></section>
+<section><div class=a style="position:static;margin:50px 0 0 30px"></div><div class=p style="position-area:top"></div></section>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('.p')].map(e=>{const r=e.getBoundingClientRect(),q=e.parentNode.getBoundingClientRect();return [r.x-q.x-2,r.y-q.y-2,r.width,r.height].map(v=>Math.round(v)).join()}).join(' '))_", &out, &err));
+    const std::string expect = "180,65,40,20 120,90,40,20 60,40,40,20 100,90,40,20 120,65,40,20 120,40,40,20 180,60,40,20 143,37,40,20 7,95,80,20 120,90,40,20 180,65,26,20 185,0,60,160 53,18,40,20 0,0,40,20 130,0,40,20 120,90,40,90 100,75,0,20 50,30,40,20";
+    CHECK(out == expect);
+    if (out != expect) std::fprintf(stderr, "anchors: %s\n", out.c_str());
+}
+
 // A line that is too wide overflows at its end, from right to left at the left
 void test_rtl_overflow() {
     Browser b(1280, 744, true);
@@ -9585,6 +9615,7 @@ void run_css_tests() {
     test_scroll_snap();
     test_hyphens();
     test_rtl_overflow();
+    test_anchors();
     test_field_sizing();
     test_flex_baselines();
     test_resize();
