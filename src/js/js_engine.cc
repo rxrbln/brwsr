@@ -309,12 +309,10 @@ struct DomBridge {
     JsEngine::CookieSetterHandler*     cookie_setter = nullptr;
     std::string                        clipboard_fallback;
     bool                        has_top_layer_open = false;
-    bool                        has_mutation_observers = false;
-    bool                        mo_watch_attrs = false;
-    bool                        mo_watch_childlist = false;
-    bool                        mo_watch_chardata = false;
-    std::unordered_set<uint32_t> mo_direct_targets;
-    std::unordered_set<uint32_t> mo_subtree_targets;
+    // Kinds of mutations that are observed, by node id
+    struct MoKinds { uint8_t own = 0, subtree = 0; };
+    std::unordered_map<uint32_t, MoKinds> mo_targets;
+    size_t mo_subtree_targets = 0; // those with a subtree
     bool                        has_custom_elements = false;
     JSVal                       ce_upgrade_fn = JS_UNDEF;
     JSVal                       ce_disconnect_fn = JS_UNDEF;
@@ -802,6 +800,17 @@ bool subtree_has_wrapper(const DomBridge* b, const Node* n) {
     }) != nullptr;
 }
 
+void observe_mutations(DomBridge& b, uint32_t id, uint8_t own, uint8_t subtree) {
+    const auto it = b.mo_targets.find(id);
+    if (it != b.mo_targets.end()) {
+        b.mo_subtree_targets -= it->second.subtree != 0;
+        b.mo_targets.erase(it);
+    }
+    if (!(own | subtree)) return;
+    b.mo_targets.emplace(id, DomBridge::MoKinds{own, subtree});
+    b.mo_subtree_targets += subtree != 0;
+}
+
 void untrack_subtree_all(DomBridge* b, Node* root) {
     if (!b || !root) return;
     std::vector<Node*> stack;
@@ -834,8 +843,7 @@ void untrack_subtree_all(DomBridge* b, Node* root) {
             b->webgl_contexts.erase(id);
             b->webgl2_nodes.erase(id);
             b->dirty_webgl_nodes.erase(id);
-            b->mo_direct_targets.erase(id);
-            b->mo_subtree_targets.erase(id);
+            observe_mutations(*b, id, 0, 0);
         }
     }
 }
@@ -1095,20 +1103,17 @@ bool is_connected_node(const Node* doc_root, const Node* node) {
     return false;
 }
 
-// Native C++ MutationObserver interest & ancestor containment pre-filter.
-// kind: 1 = attributes, 2 = childList, 4 = characterData.
-// Returns true only if at least one active observer watches `kind` on `target` or an ancestor with subtree:true.
+// kind: 1 = attributes, 2 = childList, 4 = characterData
 bool mo_matches_mutation(const DomBridge* br, const Node* target, uint8_t kind) {
-    if (!br || !br->has_mutation_observers || !target) return false;
-    if (kind == 1 && !br->mo_watch_attrs) return false;
-    if (kind == 2 && !br->mo_watch_childlist) return false;
-    if (kind == 4 && !br->mo_watch_chardata) return false;
-    if (!br->mo_direct_targets.empty() && br->mo_direct_targets.count(target->id)) return true;
-    if (!br->mo_subtree_targets.empty()) {
-        for (const Node* cur = target; cur; cur = cur->parent) {
-            if (br->mo_subtree_targets.count(cur->id)) return true;
-        }
-    }
+    if (!br || !target || br->mo_targets.empty()) return false;
+    const auto watched = [&](const Node* n, bool below) {
+        const auto it = br->mo_targets.find(n->id);
+        return it != br->mo_targets.end() && ((below ? it->second.subtree : it->second.own | it->second.subtree) & kind);
+    };
+    if (watched(target, false)) return true;
+    if (br->mo_subtree_targets == 0) return false;
+    for (const Node* cur = target->parent; cur; cur = cur->parent)
+        if (watched(cur, true)) return true;
     return false;
 }
 
@@ -10573,66 +10578,67 @@ R"JS(
   }
 
   // --- Observers (W3C MutationObserver, ResizeObserver, IntersectionObserver) ---
-  const _mutationObservers = new Set();
+  const _observedNodes = new Map(); // target -> { regs: options by observer, counts: of each kind, those for the subtree last }
+  let _subtreeRegs = 0;
+  let _moPending = []; // observers with records
+  let _moCount = 0, _mutation = 0;
   const _resizeObservers = new Set();
   const _intersectionObservers = new Set();
-  let _moFlushScheduled = false;
   let _callMo, _callRo, _callIo; // run the callback of an observer in the context that made it
 
   function _flushMutationObservers() {
-    _moFlushScheduled = false;
-    for (const obs of _mutationObservers) {
-      if (obs._records.length > 0) {
-        const batch = obs._records.splice(0, obs._records.length);
-        _callMo(obs, batch);
-      }
+    const pending = _moPending.sort((a, b) => a._order - b._order);
+    _moPending = [];
+    for (const obs of pending) obs._pending = false;
+    for (const obs of pending) {
+      const batch = obs.takeRecords();
+      if (batch.length > 0) _callMo(obs, batch);
     }
-  }
-
-  function _nodeContains(ancestor, node) {
-    let cur = node;
-    while (cur) {
-      if (cur === ancestor) return true;
-      cur = cur.parentNode;
-    }
-    return false;
   }
 
   _H.__brwsr_on_mutation = function(type, target, attrName, oldValue, addedNodes, removedNodes, previousSibling, nextSibling) {
-    if (_mutationObservers.size === 0 || !target) return;
-    let queued = false;
-    for (const obs of _mutationObservers) {
-      let matched = false, wantOld = false;
-      for (const reg of obs._targets) {
-        if (reg.target !== target && !(reg.subtree && _nodeContains(reg.target, target))) continue;
+    if (_observedNodes.size === 0 || !target) return;
+    const mutation = ++_mutation;
+    let above = _subtreeRegs; // not met yet
+    for (let node = target; node; node = above > 0 ? node.parentNode : null) {
+      const observed = _observedNodes.get(node);
+      if (!observed) continue;
+      const regs = observed.regs;
+      for (let i = 0; i < regs.length; i++) {
+        const reg = regs[i];
+        if (reg.subtree) above--;
+        else if (node !== target) continue;
+        let wantOld = false;
         if (type === 'attributes') {
           if (!reg.attributes || (reg.attributeFilter && reg.attributeFilter.indexOf(attrName) < 0)) continue;
-          if (reg.attributeOldValue) wantOld = true;
+          wantOld = reg.attributeOldValue;
         } else if (type === 'childList') {
           if (!reg.childList) continue;
         } else {
           if (!reg.characterData) continue;
-          if (reg.characterDataOldValue) wantOld = true;
+          wantOld = reg.characterDataOldValue;
         }
-        matched = true;
+        const obs = reg.observer;
+        if (obs._mutation === mutation) { // has the record, for another target
+          if (wantOld) obs._records[obs._records.length - 1].oldValue = oldValue;
+          continue;
+        }
+        obs._mutation = mutation;
+        obs._records.push({
+          type: type,
+          target: target,
+          addedNodes: addedNodes || _H.__brwsr_empty_node_list(),
+          removedNodes: removedNodes || _H.__brwsr_empty_node_list(),
+          previousSibling: previousSibling,
+          nextSibling: nextSibling,
+          attributeName: type === 'attributes' ? attrName : null,
+          attributeNamespace: null,
+          oldValue: wantOld ? oldValue : null
+        });
+        if (obs._pending) continue;
+        obs._pending = true;
+        if (_moPending.push(obs) === 1) _sys.queueMicrotask(_flushMutationObservers);
       }
-      if (!matched) continue;
-      obs._records.push({
-        type: type,
-        target: target,
-        addedNodes: addedNodes || _H.__brwsr_empty_node_list(),
-        removedNodes: removedNodes || _H.__brwsr_empty_node_list(),
-        previousSibling: previousSibling,
-        nextSibling: nextSibling,
-        attributeName: type === 'attributes' ? attrName : null,
-        attributeNamespace: null,
-        oldValue: wantOld ? oldValue : null
-      });
-      queued = true;
-    }
-    if (queued && !_moFlushScheduled) {
-      _moFlushScheduled = true;
-      _sys.queueMicrotask(_flushMutationObservers);
     }
   };
 
@@ -10880,24 +10886,35 @@ R"JS(
     }
     takeRecords() { return []; }
   }
-  function _syncMoFilter() {
-    if (typeof _H.__brwsr_sync_mo === 'function') {
-      let flags = 0;
-      const directTargets = [];
-      const subtreeTargets = [];
-      for (const obs of _mutationObservers) {
-        for (const reg of obs._targets) {
-          if (reg.attributes) flags |= 1;
-          if (reg.childList) flags |= 2;
-          if (reg.characterData) flags |= 4;
-          if (reg.subtree) subtreeTargets.push(reg.target);
-          else directTargets.push(reg.target);
-        }
+  const _moKinds = ['attributes', 'childList', 'characterData'];
+  // `reg`: the options of an observer for the target, null: none any more
+  function _setObserved(obs, target, reg) {
+    let node = _observedNodes.get(target);
+    if (!node) _observedNodes.set(target, node = { regs: [], counts: [0, 0, 0, 0, 0, 0] });
+    const { regs, counts } = node;
+    const count = (r, by) => {
+      if (r.subtree) _subtreeRegs += by;
+      for (let k = 0; k < 3; k++) if (r[_moKinds[k]]) counts[r.subtree ? k + 3 : k] += by;
+    };
+    const old = obs._targets.get(target);
+    if (old) {
+      count(old, -1);
+      const last = regs.pop();
+      if (last !== old) {
+        regs[old.at] = last;
+        last.at = old.at;
       }
-      _H.__brwsr_sync_mo(flags, directTargets, subtreeTargets);
-    } else if (typeof _H.__brwsr_set_mo_active === 'function') {
-      _H.__brwsr_set_mo_active(_mutationObservers.size > 0);
     }
+    if (reg) {
+      count(reg, 1);
+      reg.at = regs.push(reg) - 1;
+      obs._targets.set(target, reg);
+    } else {
+      obs._targets.delete(target);
+      if (regs.length === 0) _observedNodes.delete(target);
+    }
+    const mask = (k) => (counts[k] ? 1 : 0) | (counts[k + 1] ? 2 : 0) | (counts[k + 2] ? 4 : 0);
+    _H.__brwsr_observe_mutations(target, mask(0), mask(3));
   }
   class MutationObserver {
     #cb;
@@ -10905,8 +10922,11 @@ R"JS(
     constructor(cb) {
       if (typeof cb !== 'function') throw new TypeError('MutationObserver needs a callback function');
       this.#cb = _bindContext(cb);
-      this._targets = [];
+      this._targets = new Map(); // -> options
       this._records = [];
+      this._pending = false;
+      this._order = _moCount++;
+      this._mutation = 0;
     }
     observe(target, opts) {
       if (!target) return;
@@ -10914,8 +10934,10 @@ R"JS(
       const attr = !!o.attributes || !!o.attributeOldValue || !!o.attributeFilter;
       const ch = !!o.childList;
       const cd = !!o.characterData || !!o.characterDataOldValue;
-      const reg = {
-        target: target,
+      // Observing a target again replaces its options
+      _setObserved(this, target, {
+        observer: this,
+        at: 0, // in the list of the target
         attributes: attr,
         childList: ch,
         characterData: cd,
@@ -10923,18 +10945,11 @@ R"JS(
         subtree: !!o.subtree,
         attributeOldValue: !!o.attributeOldValue,
         attributeFilter: o.attributeFilter ? Array.from(o.attributeFilter, String) : null
-      };
-      // Observing a target again replaces its options
-      const at = this._targets.findIndex(t => t.target === target);
-      if (at >= 0) this._targets[at] = reg; else this._targets.push(reg);
-      _mutationObservers.add(this);
-      _syncMoFilter();
+      });
     }
     disconnect() {
-      this._targets.length = 0;
+      for (const target of Array.from(this._targets.keys())) _setObserved(this, target, null);
       this._records.length = 0;
-      _mutationObservers.delete(this);
-      _syncMoFilter();
     }
     takeRecords() { return this._records.splice(0, this._records.length); }
   }
@@ -23264,43 +23279,12 @@ void init_dom_bindings(DomBridge* b) {
         return br ? wrap_node_list(br, {}) : JS_NULL;
     }, "__brwsr_empty_node_list"));
 
-    set_hook(b, rt, "__brwsr_set_mo_active", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        if (auto* br = get_bridge(r)) {
-            bool active = (argc >= 1 && isTruthy(a[0]));
-            br->has_mutation_observers = active;
-            if (!active) {
-                br->mo_watch_attrs = br->mo_watch_childlist = br->mo_watch_chardata = false;
-                br->mo_direct_targets.clear();
-                br->mo_subtree_targets.clear();
-            }
-        }
-        return JS_UNDEF;
-    }, "__brwsr_set_mo_active"));
-
-    set_hook(b, rt, "__brwsr_sync_mo", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+    set_hook(b, rt, "__brwsr_observe_mutations", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        if (!br) return JS_UNDEF;
-        int flags = (argc >= 1) ? static_cast<int>(toNumber(a[0])) : 0;
-        br->mo_watch_attrs = (flags & 1) != 0;
-        br->mo_watch_childlist = (flags & 2) != 0;
-        br->mo_watch_chardata = (flags & 4) != 0;
-        br->mo_direct_targets.clear();
-        br->mo_subtree_targets.clear();
-        auto add_targets = [&](JSVal arr_val, std::unordered_set<uint32_t>& dst) {
-            if (!isTag(arr_val, TAG_ARR)) return;
-            JSArray* arr = asPtr<JSArray>(arr_val);
-            for (u32 i = 0; i < arr->len; ++i) {
-                if (Node* nd = unwrap_node(r, r->arrGetAt(arr, i))) {
-                    dst.insert(nd->id);
-                }
-            }
-        };
-        if (argc >= 2) add_targets(a[1], br->mo_direct_targets);
-        if (argc >= 3) add_targets(a[2], br->mo_subtree_targets);
-        br->has_mutation_observers = (flags != 0) &&
-            (!br->mo_direct_targets.empty() || !br->mo_subtree_targets.empty());
+        const Node* n = br && argc >= 3 ? unwrap_node(r, a[0]) : nullptr;
+        if (n) observe_mutations(*br, n->id, static_cast<uint8_t>(toNumber(a[1])), static_cast<uint8_t>(toNumber(a[2])));
         return JS_UNDEF;
-    }, "__brwsr_sync_mo"));
+    }, "__brwsr_observe_mutations"));
 
     set_hook(b, rt, "__brwsr_load_lazy", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -26207,8 +26191,7 @@ static void forget_node(DomBridge& b, const Node* n, uint32_t id) {
         }
     }
     b.window_names.clear();
-    b.mo_direct_targets.erase(id);
-    b.mo_subtree_targets.erase(id);
+    observe_mutations(b, id, 0, 0);
     b.mse.detach_node(n);
 }
 

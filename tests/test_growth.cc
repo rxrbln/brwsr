@@ -55,8 +55,42 @@ void test_observed_once() {
     }
 }
 
+void test_mutation_observers() {
+    Page p("<div id=out><p id=in>x</p></div><div id=far></div>");
+    p.eval("var log = [], out = document.getElementById('out'), t = document.getElementById('in');"
+           "var mo = n => new MutationObserver(l => log.push(n + ':' + l.map(r => r.type[0] + (r.attributeName || '') + (r.oldValue === null ? '' : '=' + r.oldValue)).join()));"
+           "var take = () => { const s = log.join(' '); log = []; return s; };"
+           "var a = mo('a'), b = mo('b'), c = mo('c'), d = mo('d');");
+    // In the order in which the observers were made
+    p.eval("d.observe(t, { attributes: true }); c.observe(out, { attributes: true }); b.observe(out, { attributes: true, subtree: true, attributeFilter: ['title'] });"
+           "a.observe(out, { attributes: true, subtree: true }); a.observe(t, { attributes: true, attributeOldValue: true });"
+           "t.title = '1'; t.lang = '2'; t.title = '3'");
+    CHECK(p.expect("take()", "a:atitle,alang,atitle=1 b:atitle,atitle d:atitle,alang,atitle"));
+    p.eval("out.title = '4'; far.title = '5'; t.firstChild.data = 'y'; t.append('z')");
+    CHECK(p.expect("take()", "a:atitle b:atitle c:atitle"));
+    // New options replace the old ones, also those for the subtree
+    p.eval("a.observe(out, { childList: true }); b.disconnect(); d.disconnect(); t.lang = '6'; out.append('n'); t.append('m'); out.lang = 'x'");
+    CHECK(p.expect("take()", "a:alang=2,c c:alang"));
+    p.eval("a.disconnect(); c.disconnect(); t.title = 7; out.append('o')");
+    CHECK(p.expect("take()", ""));
+    p.eval("a.observe(t, { characterData: true, characterDataOldValue: true, subtree: true }); t.firstChild.data = 'q'; var taken = a.takeRecords().length; t.firstChild.data = 'r'");
+    CHECK(p.expect("taken + take()", "1a:c=q"));
+    // Several on one target, in any order of leaving
+    p.eval("a.disconnect(); b = mo('b'); c = mo('c'); d = mo('d'); for (const o of [d, a, c, b]) o.observe(far, { attributes: true }); a.disconnect(); far.title = 'f1'");
+    CHECK(p.expect("take()", "b:atitle c:atitle d:atitle"));
+    p.eval("d.disconnect(); a.observe(far, { childList: true }); b.observe(far, { childList: true }); far.title = 'f2'; far.append('1'); c.disconnect(); far.title = 'f3'");
+    CHECK(p.expect("take()", "a:c b:c"));
+    p.eval("a.disconnect(); b.disconnect(); far.append('2'); far.textContent = ''");
+    CHECK(p.expect("take()", ""));
+    // Each for its own element
+    p.eval("var n = 0; for (let i = 0; i < 300; i++) { const e = document.createElement('i'); far.append(e); new MutationObserver(l => { n += l.length; }).observe(e, { attributes: true }); }"
+           "for (const e of far.children) e.title = 'x'");
+    CHECK(p.expect("n", "300"));
+}
+
 } // namespace
 
 void run_growth_tests() {
     test_observed_once();
+    test_mutation_observers();
 }
