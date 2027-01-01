@@ -367,12 +367,13 @@ void paint_resize_grip(const LayoutBox& box, std::vector<DrawCmd>& out, float op
     if (grip.empty() || op <= 0.001f) return;
     const Rect b = box.border_box;
     DisplayList::push_clip_into(out, b, box.style->resolve_border_radii(b.w, b.h));
+    const bool left = grip.x + grip.w * 0.5f < b.x + b.w * 0.5f;
     const float right = grip.x + grip.w - 2.0f, bottom = grip.y + grip.h - 2.0f;
     for (const int length : {8, 4}) {
         for (int i = 0; i < length; ++i) {
-            const float px = right - static_cast<float>(i), py = bottom - static_cast<float>(length - 1 - i);
-            DisplayList::fill_rect_into(out, {px - 1.0f, py - 1.0f, 1.0f, 1.0f}, Color::rgba(0, 0, 0, 153), 0.0f, op);
-            DisplayList::fill_rect_into(out, {px, py - 1.0f, 1.0f, 1.0f}, Color::rgba(255, 255, 255, 153), 0.0f, op);
+            const float px = left ? grip.x + 2.0f + static_cast<float>(i) : right - static_cast<float>(i), py = bottom - static_cast<float>(length - 1 - i);
+            DisplayList::fill_rect_into(out, {left ? px : px - 1.0f, py - 1.0f, 1.0f, 1.0f}, Color::rgba(0, 0, 0, 153), 0.0f, op);
+            DisplayList::fill_rect_into(out, {left ? px - 1.0f : px, py - 1.0f, 1.0f, 1.0f}, Color::rgba(255, 255, 255, 153), 0.0f, op);
         }
     }
     DisplayList::pop_clip_into(out);
@@ -693,6 +694,7 @@ DrawCmd text_cmd(const InlineRun& run) {
     cmd.font_italic = run.font_italic;
     cmd.font_family = run.font_family;
     cmd.font_families = run.font_families;
+    cmd.flow = run.flow;
     cmd.letter_spacing = run.letter_spacing;
     cmd.word_spacing = run.word_spacing;
     cmd.lines = run.lines;
@@ -1582,7 +1584,7 @@ static void draw_outline(DrawCmd& c, FontEngine& fonts) {
     constexpr size_t kMaxKept = 256;
     char numbers[192];
     const float pen = c.rect.x - x, base = std::round(c.rect.y + std::floor((c.rect.h - fm.ascent - fm.descent) * 0.5f) + fm.ascent) - y;
-    std::snprintf(numbers, sizeof numbers, "%llx %d %d %d %d %g %g %g %g %g %g %02x%02x%02x%02x ", static_cast<unsigned long long>(c.font_key), c.font_weight, c.font_italic ? 1 : 0, w, h,
+    std::snprintf(numbers, sizeof numbers, "%llx %d %d %d %d %d %g %g %g %g %g %g %02x%02x%02x%02x ", static_cast<unsigned long long>(c.font_key), c.font_weight, c.font_italic ? 1 : 0, static_cast<int>(c.flow.direction) | (c.flow.joins_before ? 8 : 0) | (c.flow.joins_after ? 16 : 0), w, h,
                   static_cast<double>(c.font_size), static_cast<double>(c.stroke), static_cast<double>(c.letter_spacing), static_cast<double>(c.word_spacing), static_cast<double>(pen), static_cast<double>(base), c.color.r, c.color.g, c.color.b, c.color.a);
     if (made->size() > kMaxKept) made->clear();
     std::shared_ptr<Image>& picture = (*made)[numbers + c.text];
@@ -1600,16 +1602,8 @@ static void draw_outline(DrawCmd& c, FontEngine& fonts) {
     canvas.set_stroke_color(c.color);
     canvas.set_line_width(c.stroke);
     canvas.set_miter_limit(4.0f);
-    if (!c.spacing().any()) {
-        canvas.stroke_text(c.text, pen, base, fonts);
-    } else {
-        for (size_t i = 0; i < c.text.size();) {
-            const size_t end = next_letter(c.text, i);
-            const float at = fonts.measure_text(std::string_view(c.text).substr(0, i), c.font_family, c.font_size, c.font_weight, c.font_italic, c.font_families.get());
-            canvas.stroke_text(std::string_view(c.text).substr(i, end - i), pen + at + c.spacing().of(std::string_view(c.text).substr(0, i)), base, fonts);
-            i = end;
-        }
-    }
+    canvas.set_run(c.spacing(), c.flow);
+    canvas.stroke_text(c.text, pen, base, fonts);
     out.image = picture = canvas.image();
     c = std::move(out);
 }

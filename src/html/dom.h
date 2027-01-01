@@ -223,6 +223,7 @@ struct Node {
     bool connected : 1;
     mutable bool near_view : 1; // content-visibility: auto was near the window once, so its contents are laid out
     mutable bool asked_view : 1; // see LayoutCtx::lays_out_far()
+    mutable bool auto_dir : 1, auto_rtl : 1; // the last style pass took the direction from the text; which one
     mutable bool not_shown : 1; // display: none in the last style pass; of a removed text: it had no box
     bool script_started : 1; // HTML "already started": does not run (again)
     bool in_page_objects : 1; // see DomBridge::page_objects
@@ -308,7 +309,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), near_view(false), asked_view(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), near_view(false), asked_view(false), auto_dir(false), auto_rtl(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -534,6 +535,7 @@ struct Document {
     CountedFlag stylesheets_dirty;
     bool resources_dirty = true;
     bool has_subtree_dirty_style = false;
+    bool auto_directions = false; // some node is or was Node::auto_dir
     Sandbox sandbox;                      // of its frame when it was loaded
     Node* focused_node = nullptr;
     std::function<void(Node*)> on_node_destroyed; // on the page's document; covers its frames too
@@ -686,6 +688,13 @@ void walk_nodes(N* start, bool deep, F&& f, bool templates = true) {
 
 // The slot in the shadow tree of `host` that shows its child, or null (DOM 4.2.2.3)
 Node* find_assigned_slot(const Node* host, const Node* child);
+
+// HTML 3.2.6.4: what the element itself says; <bdi> is Auto without the attribute
+enum class DirAttr : uint8_t { None, Ltr, Rtl, Auto };
+DirAttr dir_attr(const Node& n);
+bool right_to_left(const Node* n);          // the directionality
+void note_auto_direction(const Node& n);    // its style depends on the text from now on
+void text_direction_changed(Node& changed); // restyles what has the direction of the text of `changed`
 
 // First node in walk_nodes() order that satisfies `pred`, or null.
 template <class N, class P>

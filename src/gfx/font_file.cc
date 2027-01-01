@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gfx/font_file.h"
+#include "gfx/font_layout.h"
 
 #include "gfx/font.h"
 #include "gfx/path_raster.h"
@@ -450,7 +451,7 @@ struct FontFile::Tables {
     struct Axis { uint32_t tag; float min, def, max; };
 
     std::vector<uint8_t> bytes;
-    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, gpos, cblc, cbdt, colr, cpal;
+    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, gpos, gdef, cblc, cbdt, colr, cpal;
     std::vector<uint32_t> kern_lookups; // of gpos, in order
     std::vector<uint32_t> liga_lookups; // of gsub, in order
     std::vector<Axis> axes;
@@ -471,7 +472,7 @@ struct FontFile::Tables {
         const struct { uint32_t name; FontBytes* to; } wanted[] = {
             {tag("head"), &head}, {tag("hhea"), &hhea}, {tag("hmtx"), &hmtx}, {tag("maxp"), &maxp}, {tag("cmap"), &cmap},
             {tag("glyf"), &glyf}, {tag("loca"), &loca}, {tag("OS/2"), &os2}, {tag("gvar"), &gvar}, {tag("avar"), &avar},
-            {tag("HVAR"), &hvar}, {tag("GSUB"), &gsub}, {tag("GPOS"), &gpos}, {tag("CBLC"), &cblc}, {tag("CBDT"), &cbdt}, {tag("COLR"), &colr}, {tag("CPAL"), &cpal}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
+            {tag("HVAR"), &hvar}, {tag("GSUB"), &gsub}, {tag("GPOS"), &gpos}, {tag("GDEF"), &gdef}, {tag("CBLC"), &cblc}, {tag("CBDT"), &cbdt}, {tag("COLR"), &colr}, {tag("CPAL"), &cpal}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
         const uint32_t count = all.u16(dir + 4);
         for (uint32_t i = 0; i < count; ++i) {
             const size_t e = dir + 12 + size_t{i} * 16;
@@ -1042,6 +1043,7 @@ uint32_t FontFile::replaced(uint32_t gid, const Replacements& by) const {
 bool FontFile::has_ligatures() const { return !_t->liga_lookups.empty(); }
 uint64_t FontFile::identity() const { return _t->identity; }
 size_t FontFile::count() { return g_font_files.load(std::memory_order_relaxed); }
+FontLayoutTables FontFile::layout_tables() const { return {_t->gsub, _t->gpos, _t->gdef}; }
 
 void FontFile::join(std::vector<uint32_t>& gids, std::vector<uint32_t>& lengths) const {
     for (const uint32_t i : _t->liga_lookups) _t->each_ligature_table(i, [&](FontBytes t) { Tables::ligate(t, gids, lengths); });

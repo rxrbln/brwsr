@@ -6,6 +6,7 @@
 
 #include "core/color.h"
 #include "css/style.h"
+#include "gfx/font.h"
 #include "gfx/image.h"
 #include "gfx/matrix.h"
 
@@ -133,6 +134,7 @@ struct DrawCmd {
     FontFamily  font_family = FontFamily::Sans;
     std::shared_ptr<const FontFamilyList> font_families;
     uint64_t    font_key = 0; // FontEngine::font_cache_key(): another one when a web font came
+    TextFlow    flow;
     float       letter_spacing = 0.0f, word_spacing = 0.0f;
     TextSpacing spacing() const { return {letter_spacing, word_spacing}; }
     float       stroke = 0.0f; // the outline of this width only; build_display_list() makes a picture of it

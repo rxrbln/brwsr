@@ -6,6 +6,7 @@
 #include "core/str.h"
 #include "css/css.h"
 #include "gfx/font.h"
+#include "layout/field_text.h"
 #include "gfx/font_file.h"
 #include "gfx/image.h"
 #include "gfx/svg.h"
@@ -21,6 +22,7 @@
 #include <vector>
 
 void run_font_tests();
+void run_font_layout_tests();
 extern int g_font_pass, g_font_fail;
 int g_font_pass = 0, g_font_fail = 0;
 
@@ -447,6 +449,83 @@ void test_fallback_fonts() {
     const uint8_t* p = sw.pixels() + (static_cast<size_t>(60) * sw.width() + 60u) * 4u;
     CHECK(p[0] > 180 && p[1] < 100 && p[2] < 100); // a red square, not blue
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// Runs in a font that has joined letters only as the old characters, and where their letters are
+void test_runs() {
+    FontEngine e;
+    // beh: alone, at the end, at the start, in the middle; lam with alef; a letter of Hebrew, a mark
+    const Bytes b = make_font({{' ', 250, 0, 0}, {'(', 300, 300, 800}, {')', 350, 300, 800}, {'A', 1000, 800, 800}, {0x301, 400, 200, 900}, {0x5D0, 600, 600, 800},
+                               {0x627, 200, 100, 800}, {0x628, 900, 100, 800}, {0x644, 800, 100, 800}, {0xFE8F, 910, 100, 800}, {0xFE90, 920, 100, 800},
+                               {0xFE91, 410, 100, 800}, {0xFE92, 420, 100, 800}, {0xFEFB, 500, 100, 800}});
+    CHECK(e.register_web_font("runs", 400, false, b.data(), b.size()));
+    const auto list = make_font_family_list({"runs"});
+    const TextFlow right{TextDirection::Rtl}, left{TextDirection::Ltr};
+    const auto width = [&](std::string_view text, TextFlow flow) { return e.measure_text(text, FontFamily::Sans, 100.0f, 400, false, list.get(), flow); };
+    CHECK(near(width("\u0628", right), 91) && near(width("\u0628\u0628", right), 41 + 92) && near(width("\u0628\u0628\u0628", {}), 41 + 42 + 92));
+    CHECK(near(width("\u0628", {TextDirection::Rtl, false, true}), 41) && near(width("\u0628", {TextDirection::Rtl, true, true}), 42) && near(width("\u0628", {TextDirection::Rtl, true, false}), 92));
+    CHECK(near(width("\u0628\u200C\u0628", right), 91 + 91)); // the non-joiner
+    CHECK(near(width("\u0644\u0627", right), 50) && near(width("\u0644\u0627\u0628", right), 50 + 91));
+    CHECK(near(width("A\u0301", left), 100)); // a mark is as wide as nothing
+
+    const std::string word = "\u0628\u0628 \u0628";
+    const TextFlow a = text_flow(word, 0, 2, true), c = text_flow(word, 2, 4, true), d = text_flow(word, 5, 7, true);
+    CHECK(a == (TextFlow{TextDirection::Rtl, false, true}) && c == (TextFlow{TextDirection::Rtl, true, false}) && d == right && text_flow("ab", 0, 1, false) == left);
+
+    // A (beh beh) A, where the part in the middle goes to the left: 100 | 92 41 | 100
+    const auto at = [&](TextFlow flow, TextSpacing spacing = {}) { return TextFont{FontFamily::Sans, 100.0f, 400, false, list.get(), spacing, flow}; };
+    const std::string_view mixed = "A\u0628\u0628A";
+    CHECK(near(e.text_x(mixed, 0, at({})), 0) && near(e.text_x(mixed, 1, at({})), 233) && near(e.text_x(mixed, 3, at({})), 192) && near(e.text_x(mixed, 5, at({})), 233) && near(e.text_x(mixed, 6, at({})), 333));
+    CHECK(e.text_at(mixed, 220, at({})) == 1 && e.text_at(mixed, 195, at({})) == 3 && e.text_at(mixed, 110, at({})) == 5 && e.text_at(mixed, 110, at({}), true) == 3 && e.text_at(mixed, -5, at({})) == 0 && e.text_at(mixed, 999, at({})) == 6);
+    const auto parts = e.text_parts(mixed, 0, 3, at({}));
+    CHECK(parts.size() == 2 && near(parts[0].first, 0) && near(parts[0].second, 100) && near(parts[1].first, 192) && near(parts[1].second, 233));
+    CHECK(e.text_parts(mixed, 0, 6, at({})).size() == 1);
+    // Two letters in one glyph share it
+    CHECK(near(e.text_x("\u0644\u0627", 2, at(right)), 25) && near(e.text_x("\u0644\u0627", 4, at(right)), 0) && near(e.text_x("\u0644\u0627", 0, at(right)), 50));
+
+    // Spaces between letters as readers see them, and none between joined ones
+    const TextSpacing wide{10, 5};
+    CHECK(near(wide.of("A\u0301A"), 20) && near(wide.of("A A"), 35) && near(wide.of("\u0628\u0628"), 0) && near(wide.of("\u05D0\u05D0"), 20) && near(wide.of("\U0001F468\u200D\U0001F469"), 10));
+    CHECK(near(e.text_x("A\u0301A", 3, at(left, wide)), 110) && near(e.text_x("\u05D0\u05D0", 2, at(right, wide)), 70));
+
+    // A mark without rules is in the middle of its letter
+    const auto marked = e.shape_text("A\u0301", FontFamily::Sans, 100.0f, 400, false, list.get(), left);
+    CHECK(marked.size() == 2 && near(marked[1].x + marked[1].dx, 30) && marked[1].advance == 0.0f);
+    // Brackets are mirrored with their widths
+    const auto run = e.shape_text("\u05D0(", FontFamily::Sans, 100.0f, 400, false, list.get(), right);
+    CHECK(run.size() == 2 && run[0].codepoint == ')' && near(run[1].x, 35) && run[0].at == 2);
+}
+
+// Places of letters in mixed text on a page: a range, a field, a click
+void test_runs_on_page() {
+    // A beh beh A: 20 | 18.4 8.2 | 20 pixels
+    const Bytes font = make_font({{' ', 250, 0, 0}, {'A', 1000, 800, 800}, {0x628, 900, 100, 800}, {0xFE8F, 910, 100, 800}, {0xFE90, 920, 100, 800}, {0xFE91, 410, 100, 800}, {0xFE92, 420, 100, 800}});
+    Browser b(300, 200, true);
+    b.load_html("<!doctype html><meta charset=utf-8><style>@font-face{font-family:R;src:url(" + data_url(font) + ")}body{margin:0;font:20px/30px R}input{display:block;border:0;padding:0;width:200px;font:inherit}</style>"
+                "<p id=p style='margin:0;white-space:pre'>A\u0628\u0628A</p><input id=f value='A\u0628\u0628A'><input id=r dir=rtl value='A\u0628\u0628'>", Url::parse("https://runs.test/"));
+    for (int i = 0; i < 5; ++i) b.update();
+    std::string out, err;
+    b.js_engine().eval(R"JS((() => { const t = p.firstChild, r = document.createRange(), rects = (a, b) => { r.setStart(t, a); r.setEnd(t, b); return [...r.getClientRects()].map(q => q.left.toFixed(1) + '+' + q.width.toFixed(1)).join('|') };
+        return [rects(0, 4), rects(0, 2), rects(1, 2), rects(2, 3), rects(2, 4)].join(' ') })())JS", &out, &err);
+    const std::string want = "0.0+20.0|20.0+26.6|46.6+20.0 0.0+20.0|38.4+8.2 38.4+8.2 20.0+18.4 20.0+18.4|46.6+20.0";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", out.c_str(), err.c_str(), want.c_str());
+
+    const Node* f = b.document()->get_element_by_id("f");
+    const LayoutBox* box = b.layout_root()->find_box(f);
+    CHECK(box != nullptr);
+    if (!box) return;
+    FontEngine fonts;
+    CHECK(fonts.register_web_font("r", 400, false, font.data(), font.size()));
+    const FieldText text(*f, box->style, fonts, 200);
+    for (const auto& [at, x] : {std::pair<size_t, float>{0, 0}, {1, 46.6f}, {3, 38.4f}, {5, 46.6f}, {6, 66.6f}}) CHECK(near(text.x_of(at), x, 0.1f));
+    CHECK(text.position_in(0, 22) == 5 && text.position_in(0, 36) == 3 && text.position_in(0, 45) == 1 && text.position_in(0, 64) == 6 && text.position_in(0, 150) == 6 && text.position_in(0, 2) == 0);
+    const auto marks = text.marks(0, 3);
+    CHECK(marks.size() == 2 && near(marks[0].w, 20, 0.1f) && near(marks[1].x, 38.4f, 0.1f) && near(marks[1].w, 8.2f, 0.1f));
+    ComputedStyle right = box->style;
+    right.direction = Direction::Rtl;
+    const FieldText turned(*b.document()->get_element_by_id("r"), right, fonts, 200);
+    CHECK(turned.flow(0).direction == TextDirection::FromRight && near(turned.x_of(5) - turned.lines[0].x, 0, 0.1f) && near(turned.x_of(1) - turned.lines[0].x, 26.6f, 0.1f));
 }
 
 void test_fonts_on_page() {
@@ -1477,6 +1556,8 @@ void run_font_tests() {
     test_font_face_rules();
     test_font_loading();
     test_fallback_fonts();
+    test_runs();
+    test_runs_on_page();
     test_fonts_on_page();
     test_font_overrides();
     test_standard_font();
@@ -1493,6 +1574,7 @@ void run_font_tests() {
     test_script_font_policies();
     test_script_font_lifetime();
     test_font_of_same_widths();
+    run_font_layout_tests();
     test_font_sizes();
     test_font_synthesis();
     test_font_axes();

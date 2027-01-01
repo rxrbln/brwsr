@@ -1530,8 +1530,10 @@ bool parse_alignment(std::string_view val, AlignItems other, bool inline_axis, A
     if (is(n, "center")) out = AlignItems::Center;
     else if (is(n, "flex-start")) out = AlignItems::FlexStart;
     else if (is(n, "flex-end")) out = AlignItems::FlexEnd;
-    else if (is(n, "start") || (inline_axis && is(n, "left"))) out = AlignItems::Start;
-    else if (is(n, "end") || (inline_axis && is(n, "right"))) out = AlignItems::End;
+    else if (is(n, "start")) out = AlignItems::Start;
+    else if (is(n, "end")) out = AlignItems::End;
+    else if (inline_axis && is(n, "left")) out = AlignItems::Left;
+    else if (inline_axis && is(n, "right")) out = AlignItems::Right;
     else if (is(n, "self-start")) out = AlignItems::SelfStart;
     else if (is(n, "self-end")) out = AlignItems::SelfEnd;
     else if (n) return false;
@@ -1660,6 +1662,12 @@ GridLineNameList subgrid_line_names(const SmallTokens<8>& toks) {
         for (int n = static_cast<int>(std::min(times, 1000.0f)); n-- > 0;) for (const auto& name : inner) add(name);
     }
     return out;
+}
+
+TextAlign text_align_of(std::string_view v) {
+    if (ascii_istarts_with(v, "-webkit-")) v.remove_prefix(8);
+    return ascii_ieq(v, "left") ? TextAlign::Left : ascii_ieq(v, "right") ? TextAlign::Right : ascii_ieq(v, "center") || v == "-internal-center" ? TextAlign::Center
+         : ascii_ieq(v, "justify") ? TextAlign::Justify : ascii_ieq(v, "end") ? TextAlign::End : TextAlign::Start;
 }
 
 // CSS Logical 1: the property that a logical one means with this direction, or the two of a pair
@@ -2117,11 +2125,12 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::FontStyle: inherit(&S::font_italic); break;
     case PropId::FontFamily: inherit(&S::font_family, &S::font_families); break;
     case PropId::LineHeight: inherit(&S::line_height, &S::line_height_px); break;
-    case PropId::TextAlign: inherit(&S::text_align, &S::text_align_set, &S::block_align); break;
+    case PropId::TextAlign: inherit(&S::text_align, &S::block_align); break;
     case PropId::TextAlignLast: inherit(&S::text_align_last); break;
     case PropId::TextWrapMode:
     case PropId::WhiteSpaceCollapse: inherit(&S::white_space); break;
     case PropId::Direction: inherit(&S::direction); break;
+    case PropId::UnicodeBidi: inherit(&S::unicode_bidi); break;
     case PropId::WritingMode: inherit(&S::writing_mode); break;
     case PropId::TextOverflow: reset(&S::text_ellipsis); break;
     case PropId::WebkitLineClamp:
@@ -3215,8 +3224,8 @@ bool known_keyword(PropId pid, std::string_view val) {
     case PropId::PointerEvents: return any({"auto", "none", "all", "bounding-box", "visible", "visiblepainted", "visiblefill", "visiblestroke", "painted", "fill", "stroke"});
     case PropId::ObjectFit: return any({"fill", "contain", "cover", "none", "scale-down"});
     case PropId::TextAlign: return any({"left", "right", "center", "justify", "start", "end", "match-parent", "-webkit-auto", "-webkit-left", "-webkit-right", "-webkit-center",
-                                        "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center"});
-    case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end", "match-parent"});
+                                        "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center", "-internal-center"});
+    case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end"});
     case PropId::CaptionSide: return any({"top", "bottom"});
     case PropId::GridTemplateAreas: {
         GridAreas areas;
@@ -4523,30 +4532,23 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::TextAlign:
-        st.text_align_set = true;
-        st.block_align = BlockAlign::None;
-        if (ascii_istarts_with(val, "-webkit-") || ascii_istarts_with(val, "-moz-")) {
-            const std::string_view side = val.substr(val.find('-', 1) + 1);
-            if (ascii_ieq(side, "center")) st.block_align = BlockAlign::Center;
-            else if (ascii_ieq(side, "right")) st.block_align = BlockAlign::Right;
-            else if (ascii_ieq(side, "left")) st.block_align = BlockAlign::Left;
-            val = side;
+        if (val == "-internal-center" && parent && parent->text_align != TextAlign::Start) { // <th>
+            st.text_align = parent->text_align;
+            st.block_align = parent->block_align;
+            break;
         }
-        if (ascii_ieq(val, "center")) st.text_align = TextAlign::Center;
-        else if (ascii_ieq(val, "right")) st.text_align = TextAlign::Right;
-        else if (ascii_ieq(val, "left")) st.text_align = TextAlign::Left;
-        else if (ascii_ieq(val, "end")) st.text_align = (st.direction == Direction::Rtl) ? TextAlign::Left : TextAlign::Right;
-        else if (ascii_ieq(val, "start")) st.text_align = (st.direction == Direction::Rtl) ? TextAlign::Right : TextAlign::Left;
-        else if (ascii_ieq(val, "justify")) st.text_align = TextAlign::Justify;
-        else st.text_align = TextAlign::Left;
+        if (ascii_ieq(val, "-webkit-match-parent")) { // CSS Text 3 6.1
+            st.text_align = parent ? used_text_align(parent->text_align, parent->direction) : TextAlign::Start;
+            st.block_align = parent ? parent->block_align : BlockAlign::None;
+            break;
+        }
+        st.block_align = ascii_ieq(val, "-webkit-center") ? BlockAlign::Center : ascii_ieq(val, "-webkit-right") ? BlockAlign::Right
+                       : ascii_ieq(val, "-webkit-left") ? BlockAlign::Left : BlockAlign::None;
+        st.text_align = text_align_of(val);
         break;
-    case PropId::TextAlignLast: {
-        const bool rtl = st.direction == Direction::Rtl;
-        st.text_align_last = ascii_ieq(val, "center") ? TextAlign::Center : ascii_ieq(val, "justify") ? TextAlign::Justify
-                           : ascii_ieq(val, rtl ? "start" : "end") || ascii_ieq(val, "right") ? TextAlign::Right
-                           : ascii_ieq(val, rtl ? "end" : "start") || ascii_ieq(val, "left") ? TextAlign::Left : TextAlign::Auto;
+    case PropId::TextAlignLast:
+        st.text_align_last = ascii_ieq(val, "auto") ? TextAlign::Auto : text_align_of(val);
         break;
-    }
     case PropId::TextWrapMode:
     case PropId::WhiteSpaceCollapse: { // the parts of white-space
         const WhiteSpace ws = st.white_space;
@@ -4561,14 +4563,15 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::Direction:
-        if (ascii_ieq(val, "rtl")) {
-            st.direction = Direction::Rtl;
-            if (!st.text_align_set) st.text_align = TextAlign::Right;
-        } else if (ascii_ieq(val, "ltr")) {
-            st.direction = Direction::Ltr;
-            if (!st.text_align_set) st.text_align = TextAlign::Left;
-        }
+        if (ascii_ieq(val, "rtl")) st.direction = Direction::Rtl;
+        else if (ascii_ieq(val, "ltr")) st.direction = Direction::Ltr;
         break;
+    case PropId::UnicodeBidi: {
+        const std::string_view v = ascii_istarts_with(val, "-webkit-") ? val.substr(8) : val;
+        st.unicode_bidi = ascii_ieq(v, "embed") ? UnicodeBidi::Embed : ascii_ieq(v, "isolate") ? UnicodeBidi::Isolate : ascii_ieq(v, "bidi-override") ? UnicodeBidi::Override
+                        : ascii_ieq(v, "isolate-override") ? UnicodeBidi::IsolateOverride : ascii_ieq(v, "plaintext") ? UnicodeBidi::Plaintext : UnicodeBidi::Normal;
+        break;
+    }
     case PropId::WritingMode:
         if (ascii_ieq(val, "horizontal-tb") || ascii_ieq(val, "initial")) st.writing_mode = WritingMode::HorizontalTb;
         else if (ascii_ieq(val, "vertical-rl") || ascii_ieq(val, "sideways-rl")) st.writing_mode = WritingMode::VerticalRl;
@@ -5193,7 +5196,7 @@ bool is_presentation_attribute(std::string_view name) {
         "lighting-color", "marker-end", "marker-mid", "marker-start", "mask", "mask-type", "opacity", "overflow", "paint-order", "pointer-events",
         "shape-rendering", "stop-color", "stop-opacity", "stroke", "stroke-dasharray", "stroke-dashoffset", "stroke-linecap", "stroke-linejoin",
         "stroke-miterlimit", "stroke-opacity", "stroke-width", "text-anchor", "text-decoration", "text-overflow", "text-rendering", "transform-origin",
-        "unicode-bidi", "vector-effect", "visibility", "white-space", "word-spacing", "writing-mode"};
+        "vector-effect", "visibility", "white-space", "word-spacing", "writing-mode"};
     static_assert(std::is_sorted(std::begin(kNames), std::end(kNames)));
     return std::binary_search(std::begin(kNames), std::end(kNames), name);
 }
@@ -5985,15 +5988,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     st.custom_props = inherit_custom_props(parent, root_custom_props);
     st.in_svg = node->tag == "svg" || (parent && parent->in_svg && node->tag != "foreignobject");
     if (node->is_element()) {
-        if (const std::string* dv = node->find_attr_lower("dir")) {
-            if (ascii_ieq(*dv, "rtl")) {
-                st.direction = Direction::Rtl;
-                if (!st.text_align_set) st.text_align = TextAlign::Right;
-            } else if (ascii_ieq(*dv, "ltr")) {
-                st.direction = Direction::Ltr;
-                if (!st.text_align_set) st.text_align = TextAlign::Left;
-            }
-        }
+        const DirAttr dir = dir_attr(*node);
+        if (dir == DirAttr::Auto) note_auto_direction(*node);
+        if (dir != DirAttr::None) st.direction = right_to_left(node) ? Direction::Rtl : Direction::Ltr;
     }
 
     std::vector<const Stylesheet*> own_shadow_sheets;
@@ -6310,7 +6307,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             st.line_height_px = initial.line_height_px;
             st.text_align = initial.text_align;
             st.text_align_last = initial.text_align_last;
-            st.text_align_set = false;
             st.block_align = BlockAlign::None;
         }
         const bool top = node->parent && node->parent->is_document();
@@ -6416,14 +6412,17 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                         st.margin.left = Length::auto_len();
                         st.margin.right = Length::auto_len();
                     }
+                } else if (tag == "legend") {
+                    parse_alignment(al, AlignItems::Auto, true, st.justify_self);
                 } else if (tag == "div" || tag == "p" || tag == "h1" || tag == "h2" || tag == "h3" ||
                            tag == "h4" || tag == "h5" || tag == "h6" || tag == "td" || tag == "th" ||
                            tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot" ||
                            tag == "caption" || tag == "hr") {
                     const bool blocks = tag == "div" || tag == "td" || tag == "th" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot";
-                    if (ascii_ieq(al, "left")) { st.text_align = TextAlign::Left; st.text_align_set = true; st.block_align = blocks ? BlockAlign::Left : BlockAlign::None; }
-                    else if (ascii_ieq(al, "center") || ascii_ieq(al, "middle")) { st.text_align = TextAlign::Center; st.text_align_set = true; st.block_align = blocks ? BlockAlign::Center : BlockAlign::None; }
-                    else if (ascii_ieq(al, "right")) { st.text_align = TextAlign::Right; st.text_align_set = true; st.block_align = blocks ? BlockAlign::Right : BlockAlign::None; }
+                    if (ascii_ieq(al, "left")) { st.text_align = TextAlign::Left; st.block_align = blocks ? BlockAlign::Left : BlockAlign::None; }
+                    else if (ascii_ieq(al, "center") || ascii_ieq(al, "middle")) { st.text_align = TextAlign::Center; st.block_align = blocks ? BlockAlign::Center : BlockAlign::None; }
+                    else if (ascii_ieq(al, "right")) { st.text_align = TextAlign::Right; st.block_align = blocks ? BlockAlign::Right : BlockAlign::None; }
+                    else if (ascii_ieq(al, "justify")) { st.text_align = TextAlign::Justify; st.block_align = BlockAlign::None; }
                 }
             }
             if ((tag == "td" || tag == "th" || tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot") &&
@@ -6553,7 +6552,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 apply_rest(st, parent, *m.decl, pfont, &content_expr);
         }
         if (node->tag == "table" && st.block_align != BlockAlign::None) { // stays outside of the table
-            st.text_align = TextAlign::Left;
+            st.text_align = TextAlign::Start;
             st.block_align = BlockAlign::None;
         }
         // CSS Overflow L3 §3.1: computed values of overflow-x/overflow-y.
@@ -7029,7 +7028,6 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.line_height = from.line_height;
     st.line_height_px = from.line_height_px;
     st.text_align = from.text_align;
-    st.text_align_set = from.text_align_set;
     st.text_align_last = from.text_align_last;
     st.block_align = from.block_align;
     st.border_collapse = from.border_collapse;
@@ -7276,13 +7274,18 @@ constexpr std::string_view kUaCss = R"CSS(
         html, body, address, article, aside, blockquote, center, dd, details, dialog, dir, div, dl, dt, fieldset, figcaption, figure,
         footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr, legend, listing, main, menu, nav, ol, optgroup, option, p, plaintext,
         pre, search, section, summary, ul, xmp { display: block; }
+        address, article, aside, blockquote, center, dd, dir, div, dl, dt, figcaption, figure, footer, form, h1, h2, h3, h4, h5, h6, header, hgroup, hr,
+        legend, li, listing, main, menu, nav, ol, p, plaintext, pre, search, section, summary, ul, xmp, table, caption, colgroup, col, thead, tbody, tfoot,
+        tr, td, th, bdi, output, [dir="ltr" i], [dir="rtl" i], [dir="auto" i] { unicode-bidi: isolate; }
+        bdo, bdo[dir] { unicode-bidi: isolate-override; }
+        input[dir="auto" i]:is([type="search" i], [type="tel" i], [type="url" i], [type="email" i]), textarea[dir="auto" i], pre[dir="auto" i] { unicode-bidi: plaintext; }
         body { margin: 8px; }
         p, dl, blockquote, figure, ul, ol, menu, dir, pre, listing, plaintext, xmp { margin-top: 1em; margin-bottom: 1em; }
         blockquote, figure { margin-left: 40px; margin-right: 40px; }
         q::before { content: open-quote; }
         q::after { content: close-quote; }
-        dd { margin-left: 40px; }
-        ul, ol, menu, dir { padding-left: 40px; }
+        dd { margin-inline-start: 40px; }
+        ul, ol, menu, dir { padding-inline-start: 40px; }
         :is(ul, ol, menu, dir, dl) :is(ul, ol, menu, dir, dl) { margin-top: 0; margin-bottom: 0; }
         h1 { font-size: 2em; margin: .67em 0; }
         h2 { font-size: 1.5em; margin: .83em 0; }
@@ -7308,7 +7311,7 @@ constexpr std::string_view kUaCss = R"CSS(
         mark { background-color: yellow; color: black; }
         :focus-visible { outline: 2px auto -webkit-focus-ring-color; }
 
-        li { display: list-item; }
+        li { display: list-item; text-align: -webkit-match-parent; }
         summary { display: list-item; list-style: disclosure-closed inside; }
         details[open] > summary { list-style-type: disclosure-open; }
         ul, menu, dir { list-style-type: disc; }
@@ -7332,7 +7335,7 @@ constexpr std::string_view kUaCss = R"CSS(
         table > tr { vertical-align: middle; }
         tr { display: table-row; vertical-align: inherit; }
         td, th { display: table-cell; padding: 1px; vertical-align: inherit; }
-        th { font-weight: bold; text-align: center; }
+        th { font-weight: bold; text-align: -internal-center; }
 
         hr { color: gray; border: 1px inset; margin: .5em auto; overflow: hidden; }
         fieldset { margin: 0 2px; border: 2px groove ThreeDFace; padding: .35em .75em .625em; }
@@ -7354,7 +7357,7 @@ constexpr std::string_view kUaCss = R"CSS(
         dialog:modal::backdrop { background-color: rgba(0, 0, 0, .1); }
         [popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: .25em; overflow: auto; background-color: Canvas; color: CanvasText; }
 
-        input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: FieldText; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; cursor: text; appearance: auto; }
+        input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: FieldText; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: start; cursor: text; appearance: auto; }
         label, select, option, optgroup, button, input:is([type="button" i], [type="checkbox" i], [type="color" i], [type="date" i], [type="datetime-local" i], [type="file" i], [type="hidden" i], [type="month" i],
             [type="radio" i], [type="range" i], [type="reset" i], [type="submit" i], [type="time" i], [type="week" i]) { cursor: default; }
         input[type="image" i] { cursor: pointer; }
@@ -7567,9 +7570,24 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
     return compute_styles(doc, author_sheets, env, nullptr);
 }
 
+// Of the scripts whose letters are not spaced (CSS Text 4, 8.2.1)
+static bool joined_letter(uint32_t c) {
+    using enum utf8::Script;
+    if (c < 0x600u) return false;
+    const utf8::Script s = utf8::script(c);
+    return s == Arabic || s == Syriac || s == Mongolian || s == Nko || s == Mandaic || s == Phags_Pa || s == Hanifi_Rohingya;
+}
+
 float TextSpacing::of(std::string_view text) const {
     float w = 0.0f;
-    utf8::decode(text.data(), text.size(), [&](uint32_t c) { w += after(c); });
+    if (std::none_of(text.begin(), text.end(), [](char c) { return static_cast<uint8_t>(c) >= 0x80u; })) {
+        for (const char c : text) w += after(static_cast<uint8_t>(c));
+        return w;
+    }
+    for (size_t i = 0; i < text.size(); i = next_grapheme(text, i)) {
+        const char* p = text.data() + i;
+        if (const uint32_t c = utf8::take_wtf(p, text.data() + text.size()); !utf8::has(c, utf8::Property::Default_Ignorable)) w += after(c) - (joined_letter(c) ? letter : 0.0f);
+    }
     return w;
 }
 

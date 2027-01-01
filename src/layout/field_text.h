@@ -38,6 +38,7 @@ public:
     std::vector<Part> parts() const; // what is drawn: the lines without their tabs
 
     const ComputedStyle& style() const { return _st; } // that of the placeholder if it is shown
+    TextFlow flow(size_t at) const { return {from_right(at) ? TextDirection::FromRight : TextDirection::FromLeft}; } // of the paragraph there
     float widest() const;
     float end() const { return lines[0].x + lines[0].w; }
     size_t line_of(size_t pos) const;
@@ -52,6 +53,10 @@ public:
 private:
     float measure(size_t from, size_t to, float at = 0.0f) const; // `at`: from the edge that tabs count from
     float from_start(const Line& line, size_t to) const { return measure(line.from, to, line.from == 0 ? _indent : 0.0f); }
+    std::vector<Part> parts_of(size_t line) const;
+    TextFont font(size_t at) const;
+    float place(size_t line, size_t at) const; // of the caret in `shown`
+    bool from_right(size_t at) const;
     size_t in_shown(size_t pos) const;
     size_t in_value(size_t pos) const;
     std::pair<size_t, size_t> walk(size_t shown_to, size_t value_to) const;
@@ -61,6 +66,7 @@ private:
     const ComputedStyle& _st;
     FontEngine& _fonts;
     float _caret_h = 0.0f, _indent = 0.0f, _empty_x = 0.0f; // _empty_x: of the caret without a value
+    std::vector<std::pair<size_t, bool>> _plaintext; // with unicode-bidi: plaintext, where the paragraphs begin, and which go from right to left
     bool _changed = false, _masked = false; // `shown` is not the value: text-transform or the marks of a password
 };
 

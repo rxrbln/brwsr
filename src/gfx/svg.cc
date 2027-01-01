@@ -1265,9 +1265,7 @@ struct SvgTextRun {
     float glyph_px() const { return st.font.size * px; }
     FontMetrics metrics(SvgContext& ctx) const { return ctx.fonts->metrics(st.font.family, glyph_px(), st.font.weight, st.font.italic, st.font.families.get()); }
     float measure(SvgContext& ctx, std::string_view part) const {
-        float more = 0.0f;
-        if (st.font.spacing.any())
-            for (size_t i = 0; i < part.size(); i = next_grapheme(part, i)) more += st.font.spacing.letter + TextSpacing{0.0f, st.font.spacing.word}.of(part.substr(i, next_grapheme(part, i) - i));
+        const float more = st.font.spacing.any() ? st.font.spacing.of(part) : 0.0f;
         return ctx.fonts->measure_text(part, st.font.family, glyph_px(), st.font.weight, st.font.italic, st.font.families.get()) / px + more;
     }
 };
@@ -2183,19 +2181,19 @@ void draw_svg_text(const SvgTextRun& run, const Node* site, const Mat2D& place, 
     const float eff_op = std::clamp(st.opacity * st.fill_opacity, 0.0f, 1.0f);
     const auto at = m.apply(run.x, run.y);
     std::vector<Subpath> shapes;
-    float more = 0.0f;
-    for (const ShapedGlyph& sg : ctx.fonts->shape_text(run.text, f.family, run.glyph_px(), f.weight, f.italic, f.families.get())) {
+    auto glyphs = ctx.fonts->shape_text(run.text, f.family, run.glyph_px(), f.weight, f.italic, f.families.get());
+    space_glyphs(glyphs, run.text, f.spacing, run.px);
+    for (const ShapedGlyph& sg : glyphs) {
         const GlyphBitmap& g = ctx.fonts->glyph(sg.codepoint, f.family, run.glyph_px(), f.weight, f.italic, f.families.get());
-        const float pen = sg.x + more;
-        more += f.spacing.after(sg.codepoint) * run.px;
+        const float pen = sg.x + sg.dx;
         if (!plain && !g.color) {
             for (Subpath& sp : trace_glyph(g)) {
-                for (auto& pt : sp.pts) pt = {run.x + (pen + pt.first) / run.px, run.y + pt.second / run.px};
+                for (auto& pt : sp.pts) pt = {run.x + (pen + pt.first) / run.px, run.y + (pt.second - sg.dy) / run.px};
                 shapes.push_back(std::move(sp));
             }
             continue;
         }
-        if (st.has_fill) blend_glyph(g, static_cast<int>(std::round(at.first + pen)) + g.bearing_x, static_cast<int>(std::round(at.second)) - g.bearing_y, st.fill, eff_op, rgba, w, h);
+        if (st.has_fill) blend_glyph(g, static_cast<int>(std::round(at.first + pen)) + g.bearing_x, static_cast<int>(std::round(at.second - sg.dy)) - g.bearing_y, st.fill, eff_op, rgba, w, h);
     }
     if (shapes.empty()) return;
     const FontMetrics fm = run.metrics(ctx);

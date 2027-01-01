@@ -2489,17 +2489,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         }
         case ParsedPseudo::Kind::DirRtl:
         case ParsedPseudo::Kind::DirLtr: {
-            bool is_rtl = false;
-            for (const Node* cur = node; cur; cur = cur->parent) {
-                if (cur->is_element()) {
-                    if (const std::string* dv = cur->find_attr_lower("dir")) {
-                        is_rtl = ascii_ieq(*dv, "rtl");
-                        break;
-                    }
-                }
-            }
-            if (pp.kind == ParsedPseudo::Kind::DirRtl && !is_rtl) return false;
-            if (pp.kind == ParsedPseudo::Kind::DirLtr && is_rtl) return false;
+            if (right_to_left(node) != (pp.kind == ParsedPseudo::Kind::DirRtl)) return false;
             break;
         }
         case ParsedPseudo::Kind::Lang: {
@@ -3197,6 +3187,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "transition-delay") return PropId::TransitionDelay;
         if (p == "transition-timing-function") return PropId::TransitionTimingFunction;
         if (p == "transition-property") return PropId::TransitionProperty;
+        return PropId::Unknown;
+    case 'u':
+        if (p == "unicode-bidi") return PropId::UnicodeBidi;
         return PropId::Unknown;
     case 'v':
         if (p == "visibility") return PropId::Visibility;

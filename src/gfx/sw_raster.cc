@@ -720,22 +720,23 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
     const float baseline = r.y + leading + fm.ascent;
     const int baseline_i = static_cast<int>(snap_px(baseline));
     const bool has_rclip = !sf.rclips.empty();
-    float spacing = 0.0f;
     const TextLinePieces lines = text_line_pieces(cmd, {r.x, baseline, fm.ascent, font_size, sf.scale, true}, fonts);
     for (const LinePiece& p : lines.below) draw_fill_rect(sf, p.rect, p.color, CornerRadii::uniform(p.radius), cmd.opacity);
     const float k = font_size / std::clamp(font_size, kMinGlyphPx, kMaxGlyphPx);
 
-    for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic, cmd.font_families.get())) {
+    auto glyphs = fonts.shape_text(cmd.text, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic, cmd.font_families.get(), cmd.flow);
+    space_glyphs(glyphs, cmd.text, cmd.spacing(), sf.scale);
+    for (const ShapedGlyph& sg : glyphs) {
         const GlyphBitmap& g = fonts.glyph(sg.codepoint, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                            cmd.font_families.get());
-        const float pen_x = r.x + sg.x + spacing;
-        spacing += cmd.spacing().after(sg.codepoint) * sf.scale;
+        const float pen_x = r.x + sg.x + sg.dx;
+        const int up = static_cast<int>(snap_px(sg.dy));
         if (k != 1.0f) {
-            draw_scaled_glyph(sf, g, snap_px(pen_x), static_cast<float>(baseline_i), k, cmd.color, text_a);
+            draw_scaled_glyph(sf, g, snap_px(pen_x), static_cast<float>(baseline_i - up), k, cmd.color, text_a);
             continue;
         }
         const int gx = static_cast<int>(snap_px(pen_x)) + g.bearing_x;
-        const int gy = baseline_i - g.bearing_y;
+        const int gy = baseline_i - up - g.bearing_y;
         const IClip area = clip.intersect({gx, gy, gx + g.width, gy + g.height});
         if (area.empty() || g.alpha.empty()) continue;
 

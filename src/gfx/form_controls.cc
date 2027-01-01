@@ -221,7 +221,7 @@ void paint_form_control(const LayoutBox& box, std::vector<DrawCmd>& out, float o
     }
     if (n->tag == "progress" || n->tag == "meter") return paint_gauge(box, *n, accent, out, op);
     if (n->tag == "select" && box.border_box.w > 20.0f && !st.appearance_none && n->list_rows() == 0) {
-        const float x = box.border_box.x + box.border_box.w - st.border_right - 8.0f, y = std::floor(box.border_box.y + box.border_box.h * 0.5f) + 2.0f;
+        const float x = st.direction == Direction::Rtl ? box.border_box.x + st.border_left + 8.0f : box.border_box.x + box.border_box.w - st.border_right - 8.0f, y = std::floor(box.border_box.y + box.border_box.h * 0.5f) + 2.0f;
         bent_line(out, {{x - 4.0f, y - 4.0f}, {x, y}, {x + 4.0f, y - 4.0f}}, 2.0f, st.color, op);
     }
 }
