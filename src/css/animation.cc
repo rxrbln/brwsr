@@ -845,10 +845,18 @@ uint64_t fields_of(PropId pid) {
     case P::BorderRight: return bits(kBorderRightColor, kBorderRightWidth);
     case P::BorderBottom: return bits(kBorderBottomColor, kBorderBottomWidth);
     case P::BorderLeft: return bits(kBorderLeftColor, kBorderLeftWidth);
+    // Logical ones by the direction; what does not change does not move
+    case P::BorderBlock: case P::BorderBlockStart: case P::BorderBlockEnd: case P::BorderInline: case P::BorderInlineStart: case P::BorderInlineEnd:
+        return bits(kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor, kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth, kBorderLeftWidth);
+    case P::BorderBlockColor: case P::BorderBlockStartColor: case P::BorderBlockEndColor: case P::BorderInlineColor: case P::BorderInlineStartColor: case P::BorderInlineEndColor:
+        return bits(kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor);
+    case P::BorderBlockWidth: case P::BorderBlockStartWidth: case P::BorderBlockEndWidth: case P::BorderInlineWidth: case P::BorderInlineStartWidth: case P::BorderInlineEndWidth:
+        return bits(kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth, kBorderLeftWidth);
     case P::BorderTopWidth: return bits(kBorderTopWidth);
     case P::BorderRightWidth: return bits(kBorderRightWidth);
     case P::BorderBottomWidth: return bits(kBorderBottomWidth);
     case P::BorderLeftWidth: return bits(kBorderLeftWidth);
+    case P::BorderStartStartRadius: case P::BorderStartEndRadius: case P::BorderEndStartRadius: case P::BorderEndEndRadius:
     case P::BorderRadius: case P::BorderTopLeftRadius: case P::BorderTopRightRadius: case P::BorderBottomLeftRadius: case P::BorderBottomRightRadius:
         return bits(kRadius);
     case P::Outline: return bits(kOutline, kOutlineWidth);

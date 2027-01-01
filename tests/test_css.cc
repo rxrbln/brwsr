@@ -3494,6 +3494,33 @@ cccc dddd eeee ffff gggg</div><div>aaaa <b style="padding:0 5px">bbbb cccc</b> d
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
+// CSS Logical 1: borders, corners, margins, padding, left as in the reference engine
+void test_logical_properties() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}div{position:relative}.v{writing-mode:vertical-rl}.w{writing-mode:vertical-lr}</style>
+<div style="border:1px solid;border-start-start-radius:3px;border-end-end-radius:7px;border-inline-start-width:5px;border-block-color:red;border-inline:4px dashed blue;border-block-end-style:dotted"></div>
+<div dir=rtl style="border:1px solid;border-start-start-radius:3px;border-end-start-radius:4px;border-inline-start-width:5px;margin-inline:3px 9px;padding-inline-start:11px;inset-inline-start:2px"></div>
+<div class=v style="border:0 solid;border-start-start-radius:3px;border-start-end-radius:4px;margin-block:3px 9px;margin-inline-start:7px;border-inline-start-width:5px"></div>
+<div class=w style="border:0 solid;border-start-start-radius:3px;border-start-end-radius:4px;margin-block:3px 9px;padding-inline:1px 2px;border-inline-width:5px 6px"></div>
+<div class=v dir=rtl style="border:0 solid;border-start-start-radius:3px;border-end-end-radius:4px;margin-inline:3px 9px;border-block-width:1px 2px"></div>
+<div style="margin-inline:5px;margin-left:8px;padding-left:8px;padding-inline:5px;border:0 solid;border-block:2px solid red"></div>
+<div style="border:1px solid;border-inline-color:red blue;border-block-style:dashed dotted;margin:2px;margin-inline:inherit"></div>
+<div style="margin-inline-start:4px;direction:rtl"></div>)_", Url::parse("https://logical.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map(e=>{const c=getComputedStyle(e),f=p=>['Top','Right','Bottom','Left'].map(s=>parseFloat(c[p.replace('*',s)])).join(),g=p=>['Top','Right','Bottom','Left'].map(s=>c['border'+s+p]).join(' ').replace(/rgb|, 0|[()]/g,'');return [f('border*Width'),['TopLeft','TopRight','BottomRight','BottomLeft'].map(s=>parseFloat(c['border'+s+'Radius'])).join(),f('margin*'),f('padding*'),c.left].join(' | ')}).join('\n'))_", &r, &e);
+    const char* const want = R"_(1,4,1,4 | 3,0,7,0 | 0,0,0,0 | 0,0,0,0 | 0px
+1,5,1,1 | 0,3,4,0 | 0,3,0,9 | 0,11,0,0 | -2px
+5,0,0,0 | 0,3,4,0 | 7,3,0,9 | 0,0,0,0 | 0px
+5,0,6,0 | 3,0,0,4 | 0,9,0,3 | 1,0,2,0 | 0px
+0,1,0,2 | 4,0,3,0 | 9,0,3,0 | 0,0,0,0 | 0px
+2,0,2,0 | 0,0,0,0 | 0,5,0,8 | 0,5,0,5 | 0px
+1,1,1,1 | 0,0,0,0 | 2,0,2,0 | 0,0,0,0 | 0px
+0,0,0,0 | 0,0,0,0 | 0,4,0,0 | 0,0,0,0 | 0px)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 void test_display_and_white_space_parts() {
     Browser b(1280, 744, true);
     b.load_html(R"_(<!DOCTYPE html><div></div>)_", Url::parse("https://parts.test/"));
@@ -4101,6 +4128,7 @@ void run_css_tests() {
     test_range_rects();
     test_balanced_lines();
     test_justified_text();
+    test_logical_properties();
     test_display_and_white_space_parts();
     test_extent_of_other_fonts();
     test_generated_layout();

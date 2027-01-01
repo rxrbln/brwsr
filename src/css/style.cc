@@ -108,6 +108,8 @@ LengthUse length_use(PropId id) {
     case P::PaddingInline: case P::PaddingBlock: case P::PaddingBlockStart: case P::PaddingInlineEnd: case P::PaddingBlockEnd: case P::PaddingInlineStart:
     case P::Border: case P::BorderTop: case P::BorderRight: case P::BorderBottom: case P::BorderLeft:
     case P::BorderBlock: case P::BorderInline: case P::BorderBlockStart: case P::BorderInlineEnd: case P::BorderBlockEnd: case P::BorderInlineStart:
+    case P::BorderBlockWidth: case P::BorderBlockStartWidth: case P::BorderBlockEndWidth: case P::BorderInlineWidth: case P::BorderInlineStartWidth: case P::BorderInlineEndWidth:
+    case P::BorderStartStartRadius: case P::BorderStartEndRadius: case P::BorderEndStartRadius: case P::BorderEndEndRadius:
     case P::BorderRadius: case P::BorderTopLeftRadius: case P::BorderTopRightRadius: case P::BorderBottomLeftRadius: case P::BorderBottomRightRadius:
     case P::Outline: case P::OutlineWidth: case P::OutlineOffset: case P::TransformOrigin: case P::ObjectPosition:
     case P::BackgroundSize: case P::BackgroundPositionX: case P::BackgroundPositionY: case P::TextDecorationThickness: case P::TextUnderlineOffset:
@@ -1428,7 +1430,59 @@ AlignItems parse_alignment(std::string_view val, AlignItems other) {
     return other;
 }
 
+// CSS Logical 1: the property that a logical one means with this direction, or the two of a pair
+struct PhysicalProp { PropId first, second = PropId::Unknown; };
+PhysicalProp physical_prop(PropId id, const ComputedStyle& st) {
+    using P = PropId;
+    const bool rtl = st.direction == Direction::Rtl, upright = st.writing_mode == WritingMode::HorizontalTb;
+    // From the top clockwise
+    const size_t inline_start = upright ? (rtl ? 1 : 3) : (rtl ? 2 : 0);
+    const size_t block_start = upright ? 0 : st.writing_mode == WritingMode::VerticalRl ? 1 : 3;
+    const size_t inline_end = (inline_start + 2) % 4, block_end = (block_start + 2) % 4;
+    static constexpr P kInset[] = {P::Top, P::Right, P::Bottom, P::Left}, kMargin[] = {P::MarginTop, P::MarginRight, P::MarginBottom, P::MarginLeft},
+        kPadding[] = {P::PaddingTop, P::PaddingRight, P::PaddingBottom, P::PaddingLeft}, kBorder[] = {P::BorderTop, P::BorderRight, P::BorderBottom, P::BorderLeft},
+        kWidth[] = {P::BorderTopWidth, P::BorderRightWidth, P::BorderBottomWidth, P::BorderLeftWidth}, kStyle[] = {P::BorderTopStyle, P::BorderRightStyle, P::BorderBottomStyle, P::BorderLeftStyle},
+        kColor[] = {P::BorderTopColor, P::BorderRightColor, P::BorderBottomColor, P::BorderLeftColor};
+    const auto corner = [&](size_t block, size_t inl) {
+        const size_t v = upright ? block : inl, h = upright ? inl : block;
+        return PhysicalProp{v == 0 ? (h == 3 ? P::BorderTopLeftRadius : P::BorderTopRightRadius) : h == 3 ? P::BorderBottomLeftRadius : P::BorderBottomRightRadius};
+    };
+    switch (id) {
+#define BRWSR_LOGICAL(Name, sides) \
+    case P::Name##BlockStart: return {sides[block_start]}; \
+    case P::Name##BlockEnd: return {sides[block_end]}; \
+    case P::Name##InlineStart: return {sides[inline_start]}; \
+    case P::Name##InlineEnd: return {sides[inline_end]}; \
+    case P::Name##Block: return {sides[block_start], sides[block_end]}; \
+    case P::Name##Inline: return {sides[inline_start], sides[inline_end]};
+    BRWSR_LOGICAL(Inset, kInset)
+    BRWSR_LOGICAL(Margin, kMargin)
+    BRWSR_LOGICAL(Padding, kPadding)
+    BRWSR_LOGICAL(Border, kBorder)
+#undef BRWSR_LOGICAL
+#define BRWSR_LOGICAL(Part, sides) \
+    case P::BorderBlockStart##Part: return {sides[block_start]}; \
+    case P::BorderBlockEnd##Part: return {sides[block_end]}; \
+    case P::BorderInlineStart##Part: return {sides[inline_start]}; \
+    case P::BorderInlineEnd##Part: return {sides[inline_end]}; \
+    case P::BorderBlock##Part: return {sides[block_start], sides[block_end]}; \
+    case P::BorderInline##Part: return {sides[inline_start], sides[inline_end]};
+    BRWSR_LOGICAL(Width, kWidth)
+    BRWSR_LOGICAL(Style, kStyle)
+    BRWSR_LOGICAL(Color, kColor)
+#undef BRWSR_LOGICAL
+    case P::BorderStartStartRadius: return corner(block_start, inline_start);
+    case P::BorderStartEndRadius: return corner(block_start, inline_end);
+    case P::BorderEndStartRadius: return corner(block_end, inline_start);
+    case P::BorderEndEndRadius: return corner(block_end, inline_end);
+    default: return {id};
+    }
+}
+
 void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, PropId pid, CssWideKw kw) {
+    const PhysicalProp physical = physical_prop(pid, st);
+    if (physical.second != PropId::Unknown) apply_css_wide_keyword(st, parent, physical.second, kw);
+    pid = physical.first;
     static const ComputedStyle initial;
     const ComputedStyle& inh = parent ? *parent : initial;
     const ComputedStyle& reset_src = (kw == CssWideKw::Inherit) ? inh : initial;
@@ -1496,57 +1550,29 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         else st.min_height = (kw == CssWideKw::Inherit && parent) ? parent->min_height : Length::auto_len();
         break;
     case PropId::MaxBlockSize: reset(vertical ? &S::max_width : &S::max_height); break;
-    case PropId::Top:
-    case PropId::InsetBlockStart: reset(&S::top); break;
-    case PropId::Right:
-    case PropId::InsetInlineEnd: reset(&S::right); break;
-    case PropId::Bottom:
-    case PropId::InsetBlockEnd: reset(&S::bottom); break;
-    case PropId::Left:
-    case PropId::InsetInlineStart: reset(&S::left); break;
+    case PropId::Top: reset(&S::top); break;
+    case PropId::Right: reset(&S::right); break;
+    case PropId::Bottom: reset(&S::bottom); break;
+    case PropId::Left: reset(&S::left); break;
     case PropId::Inset: reset(&S::top, &S::right, &S::bottom, &S::left); break;
-    case PropId::InsetInline: reset(&S::left, &S::right); break;
-    case PropId::InsetBlock: reset(&S::top, &S::bottom); break;
     case PropId::Margin: reset(&S::margin); break;
-    case PropId::MarginTop:
-    case PropId::MarginBlockStart: st.margin.top = reset_src.margin.top; break;
-    case PropId::MarginRight:
-    case PropId::MarginInlineEnd: st.margin.right = reset_src.margin.right; break;
-    case PropId::MarginBottom:
-    case PropId::MarginBlockEnd: st.margin.bottom = reset_src.margin.bottom; break;
-    case PropId::MarginLeft:
-    case PropId::MarginInlineStart: st.margin.left = reset_src.margin.left; break;
-    case PropId::MarginInline: st.margin.left = reset_src.margin.left; st.margin.right = reset_src.margin.right; break;
-    case PropId::MarginBlock: st.margin.top = reset_src.margin.top; st.margin.bottom = reset_src.margin.bottom; break;
+    case PropId::MarginTop: st.margin.top = reset_src.margin.top; break;
+    case PropId::MarginRight: st.margin.right = reset_src.margin.right; break;
+    case PropId::MarginBottom: st.margin.bottom = reset_src.margin.bottom; break;
+    case PropId::MarginLeft: st.margin.left = reset_src.margin.left; break;
     case PropId::Padding: reset(&S::padding); break;
-    case PropId::PaddingTop:
-    case PropId::PaddingBlockStart: st.padding.top = reset_src.padding.top; break;
-    case PropId::PaddingRight:
-    case PropId::PaddingInlineEnd: st.padding.right = reset_src.padding.right; break;
-    case PropId::PaddingBottom:
-    case PropId::PaddingBlockEnd: st.padding.bottom = reset_src.padding.bottom; break;
-    case PropId::PaddingLeft:
-    case PropId::PaddingInlineStart: st.padding.left = reset_src.padding.left; break;
-    case PropId::PaddingInline: st.padding.left = reset_src.padding.left; st.padding.right = reset_src.padding.right; break;
-    case PropId::PaddingBlock: st.padding.top = reset_src.padding.top; st.padding.bottom = reset_src.padding.bottom; break;
+    case PropId::PaddingTop: st.padding.top = reset_src.padding.top; break;
+    case PropId::PaddingRight: st.padding.right = reset_src.padding.right; break;
+    case PropId::PaddingBottom: st.padding.bottom = reset_src.padding.bottom; break;
+    case PropId::PaddingLeft: st.padding.left = reset_src.padding.left; break;
     case PropId::Border:
         reset(&S::border_top, &S::border_right, &S::border_bottom, &S::border_left, &S::border_style,
               &S::border_top_color, &S::border_right_color, &S::border_bottom_color, &S::border_left_color);
         break;
-    case PropId::BorderTop:
-    case PropId::BorderBlockStart: reset(&S::border_top, &S::border_top_color); break;
-    case PropId::BorderRight:
-    case PropId::BorderInlineEnd: reset(&S::border_right, &S::border_right_color); break;
-    case PropId::BorderBottom:
-    case PropId::BorderBlockEnd: reset(&S::border_bottom, &S::border_bottom_color); break;
-    case PropId::BorderLeft:
-    case PropId::BorderInlineStart: reset(&S::border_left, &S::border_left_color); break;
-    case PropId::BorderBlock:
-        reset(&S::border_top, &S::border_top_color, &S::border_bottom, &S::border_bottom_color);
-        break;
-    case PropId::BorderInline:
-        reset(&S::border_left, &S::border_left_color, &S::border_right, &S::border_right_color);
-        break;
+    case PropId::BorderTop: reset(&S::border_top, &S::border_top_color); break;
+    case PropId::BorderRight: reset(&S::border_right, &S::border_right_color); break;
+    case PropId::BorderBottom: reset(&S::border_bottom, &S::border_bottom_color); break;
+    case PropId::BorderLeft: reset(&S::border_left, &S::border_left_color); break;
     case PropId::BorderStyle:
     case PropId::BorderTopStyle:
     case PropId::BorderRightStyle:
@@ -1672,6 +1698,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::FontFamily: inherit(&S::font_family, &S::font_families); break;
     case PropId::LineHeight: inherit(&S::line_height, &S::line_height_px); break;
     case PropId::TextAlign: inherit(&S::text_align, &S::text_align_set, &S::block_align); break;
+    case PropId::TextAlignLast: inherit(&S::text_align_last); break;
+    case PropId::TextWrapMode:
+    case PropId::WhiteSpaceCollapse: inherit(&S::white_space); break;
     case PropId::Direction: inherit(&S::direction); break;
     case PropId::WritingMode: inherit(&S::writing_mode); break;
     case PropId::TextOverflow: reset(&S::text_ellipsis); break;
@@ -1698,9 +1727,6 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::TextWrapStyle: inherit(&S::text_balance); break;
     case PropId::FlexDirection: reset(&S::flex_dir); break;
     case PropId::FlexWrap: reset(&S::flex_wrap); break;
-    case PropId::TextAlignLast: inherit(&S::text_align_last); break;
-    case PropId::TextWrapMode:
-    case PropId::WhiteSpaceCollapse: inherit(&S::white_space); break;
     case PropId::FlexFlow: reset(&S::flex_dir, &S::flex_wrap); break;
     case PropId::JustifyContent: reset(&S::justify_content); break;
     case PropId::AlignContent: reset(&S::align_content); break;
@@ -2530,32 +2556,6 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
 
 // Applies every declaration but custom properties, which resolve_custom_props() handles beforehand.
 // The keywords of properties that take nothing else; an unknown one makes the declaration invalid
-bool known_keyword(PropId pid, std::string_view val) {
-    auto any = [&](std::initializer_list<std::string_view> words) {
-        for (std::string_view w : words) if (ascii_ieq(val, w)) return true;
-        return false;
-    };
-    switch (pid) {
-    case PropId::Float: return any({"none", "left", "right", "inline-start", "inline-end"});
-    case PropId::Clear: return any({"none", "left", "right", "both", "inline-start", "inline-end"});
-    case PropId::Visibility: return any({"visible", "hidden", "collapse"});
-    case PropId::PointerEvents: return any({"auto", "none", "all", "bounding-box", "visible", "visiblepainted", "visiblefill", "visiblestroke", "painted", "fill", "stroke"});
-    case PropId::ObjectFit: return any({"fill", "contain", "cover", "none", "scale-down"});
-    case PropId::TextAlign: return any({"left", "right", "center", "justify", "start", "end", "match-parent", "-webkit-left", "-webkit-right", "-webkit-center",
-                                        "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center"});
-    case PropId::WordBreak: return any({"normal", "break-all", "keep-all", "break-word", "auto-phrase"});
-    case PropId::OverflowWrap:
-    case PropId::WordWrap: return any({"normal", "break-word", "anywhere"});
-    case PropId::FlexDirection: return any({"row", "row-reverse", "column", "column-reverse"});
-    case PropId::ScrollBehavior: return any({"auto", "smooth"});
-    case PropId::ScrollbarWidth: return any({"auto", "thin", "none"});
-    case PropId::ContainerType: return any({"normal", "size", "inline-size", "scroll-state", "size scroll-state", "inline-size scroll-state", "scroll-state size", "scroll-state inline-size"});
-    case PropId::FlexWrap: return any({"nowrap", "wrap", "wrap-reverse"});
-    default: return true;
-    }
-}
-
-void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
 // CSS Display 3: the one word that means the same as an outer and an inner kind; empty if they do not go together
 std::string_view single_display(std::string_view val) {
     if (val.find_first_of(" \t\n\f\r") == std::string_view::npos) return val;
@@ -2576,6 +2576,35 @@ std::string_view single_display(std::string_view val) {
     return root ? "inline-block" : ascii_ieq(inner, "flex") ? "inline-flex" : ascii_ieq(inner, "grid") ? "inline-grid" : "inline-table";
 }
 
+bool known_keyword(PropId pid, std::string_view val) {
+    auto any = [&](std::initializer_list<std::string_view> words) {
+        for (std::string_view w : words) if (ascii_ieq(val, w)) return true;
+        return false;
+    };
+    switch (pid) {
+    case PropId::Float: return any({"none", "left", "right", "inline-start", "inline-end"});
+    case PropId::Clear: return any({"none", "left", "right", "both", "inline-start", "inline-end"});
+    case PropId::Visibility: return any({"visible", "hidden", "collapse"});
+    case PropId::PointerEvents: return any({"auto", "none", "all", "bounding-box", "visible", "visiblepainted", "visiblefill", "visiblestroke", "painted", "fill", "stroke"});
+    case PropId::ObjectFit: return any({"fill", "contain", "cover", "none", "scale-down"});
+    case PropId::TextAlign: return any({"left", "right", "center", "justify", "start", "end", "match-parent", "-webkit-left", "-webkit-right", "-webkit-center",
+                                        "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center"});
+    case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end", "match-parent"});
+    case PropId::TextWrapMode: return any({"wrap", "nowrap"});
+    case PropId::WhiteSpaceCollapse: return any({"collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"});
+    case PropId::WordBreak: return any({"normal", "break-all", "keep-all", "break-word", "auto-phrase"});
+    case PropId::OverflowWrap:
+    case PropId::WordWrap: return any({"normal", "break-word", "anywhere"});
+    case PropId::FlexDirection: return any({"row", "row-reverse", "column", "column-reverse"});
+    case PropId::ScrollBehavior: return any({"auto", "smooth"});
+    case PropId::ScrollbarWidth: return any({"auto", "thin", "none"});
+    case PropId::ContainerType: return any({"normal", "size", "inline-size", "scroll-state", "size scroll-state", "inline-size scroll-state", "scroll-state size", "scroll-state inline-size"});
+    case PropId::FlexWrap: return any({"nowrap", "wrap", "wrap-reverse"});
+    default: return true;
+    }
+}
+
+void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
                 ExpansionBudget* budget = nullptr) {
     if (pid == PropId::Unknown || pid == PropId::SvgStyle || pid == PropId::Custom || pid == PropId::All) return;
@@ -2589,12 +2618,17 @@ std::string_view single_display(std::string_view val) {
         if (!substitute_vars(raw_val, st.custom_props.get(), resolved_buf)) return;
         // Ordinary values are parsed into small fields; only large ones may be kept as strings
         if (resolved_buf.size() > 4096 && budget && !budget->take(resolved_buf.size())) return;
-    case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end", "match-parent"});
-    case PropId::TextWrapMode: return any({"wrap", "nowrap"});
-    case PropId::WhiteSpaceCollapse: return any({"collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"});
         val = trim_view(resolved_buf);
     }
     if (val.empty()) return;
+    if (const PhysicalProp physical = physical_prop(pid, st); physical.first != pid) {
+        // Pairs have one value for both sides or one for each; all of a border is for both
+        const auto parts = split_css_tokens(val);
+        const bool each = physical.second != PropId::Unknown && parts.size() == 2 && pid != PropId::BorderInline && pid != PropId::BorderBlock;
+        apply_decl(st, parent, physical.first, each ? parts[0] : val, parent_font, root_font, vw, vh, out_content_expr, budget);
+        if (physical.second != PropId::Unknown) apply_decl(st, parent, physical.second, each ? parts[1] : val, parent_font, root_font, vw, vh, out_content_expr, budget);
+        return;
+    }
 
     // CSS Cascade L4 §7.3: CSS-wide keywords apply uniformly to every standard property.
     if (ascii_ieq(val, "inherit")) {
@@ -2624,6 +2658,16 @@ std::string_view single_display(std::string_view val) {
     };
 
     switch (pid) {
+    // Done above, as the physical ones
+    case PropId::InsetBlock: case PropId::InsetBlockStart: case PropId::InsetBlockEnd: case PropId::InsetInline: case PropId::InsetInlineStart: case PropId::InsetInlineEnd:
+    case PropId::MarginBlock: case PropId::MarginBlockStart: case PropId::MarginBlockEnd: case PropId::MarginInline: case PropId::MarginInlineStart: case PropId::MarginInlineEnd:
+    case PropId::PaddingBlock: case PropId::PaddingBlockStart: case PropId::PaddingBlockEnd: case PropId::PaddingInline: case PropId::PaddingInlineStart: case PropId::PaddingInlineEnd:
+    case PropId::BorderBlock: case PropId::BorderBlockStart: case PropId::BorderBlockEnd: case PropId::BorderInline: case PropId::BorderInlineStart: case PropId::BorderInlineEnd:
+    case PropId::BorderBlockWidth: case PropId::BorderBlockStartWidth: case PropId::BorderBlockEndWidth: case PropId::BorderBlockStyle: case PropId::BorderBlockStartStyle: case PropId::BorderBlockEndStyle:
+    case PropId::BorderBlockColor: case PropId::BorderBlockStartColor: case PropId::BorderBlockEndColor: case PropId::BorderInlineWidth: case PropId::BorderInlineStartWidth: case PropId::BorderInlineEndWidth:
+    case PropId::BorderInlineStyle: case PropId::BorderInlineStartStyle: case PropId::BorderInlineEndStyle: case PropId::BorderInlineColor: case PropId::BorderInlineStartColor: case PropId::BorderInlineEndColor:
+    case PropId::BorderStartStartRadius: case PropId::BorderStartEndRadius: case PropId::BorderEndStartRadius: case PropId::BorderEndEndRadius:
+        break;
     case PropId::Display: {
         const std::string_view one = single_display(val);
         if (one.empty()) return;
@@ -3102,42 +3146,20 @@ std::string_view single_display(std::string_view val) {
         parse_length(val, (st.writing_mode != WritingMode::HorizontalTb) ? st.max_width : st.max_height, fp, root_font, vw, vh);
         break;
     case PropId::Top:
-    case PropId::InsetBlockStart:
         parse_length(val, st.top, fp, root_font, vw, vh);
         break;
     case PropId::Right:
-    case PropId::InsetInlineEnd:
         parse_length(val, st.right, fp, root_font, vw, vh);
         break;
     case PropId::Bottom:
-    case PropId::InsetBlockEnd:
         parse_length(val, st.bottom, fp, root_font, vw, vh);
         break;
     case PropId::Left:
-    case PropId::InsetInlineStart:
         parse_length(val, st.left, fp, root_font, vw, vh);
         break;
     case PropId::Inset: {
         Edges e; parse_edges(val, e, fp, root_font, vw, vh);
         st.top = e.top; st.right = e.right; st.bottom = e.bottom; st.left = e.left;
-        break;
-    }
-    case PropId::InsetInline: {
-        auto t = split_css_tokens(val);
-        if (!t.empty()) {
-            parse_length(t[0], st.left, fp, root_font, vw, vh);
-            if (t.size() >= 2) parse_length(t[1], st.right, fp, root_font, vw, vh);
-            else st.right = st.left;
-        }
-        break;
-    }
-    case PropId::InsetBlock: {
-        auto t = split_css_tokens(val);
-        if (!t.empty()) {
-            parse_length(t[0], st.top, fp, root_font, vw, vh);
-            if (t.size() >= 2) parse_length(t[1], st.bottom, fp, root_font, vw, vh);
-            else st.bottom = st.top;
-        }
         break;
     }
     case PropId::Margin:
@@ -3148,59 +3170,29 @@ std::string_view single_display(std::string_view val) {
         }
         break;
     case PropId::MarginTop:
-    case PropId::MarginBlockStart:
         if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
             st.margin.top = Length::px(0.0f);
         else
             parse_length(val, st.margin.top, fp, root_font, vw, vh);
         break;
     case PropId::MarginRight:
-    case PropId::MarginInlineEnd:
         if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
             st.margin.right = Length::px(0.0f);
         else
             parse_length(val, st.margin.right, fp, root_font, vw, vh);
         break;
     case PropId::MarginBottom:
-    case PropId::MarginBlockEnd:
         if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
             st.margin.bottom = Length::px(0.0f);
         else
             parse_length(val, st.margin.bottom, fp, root_font, vw, vh);
         break;
     case PropId::MarginLeft:
-    case PropId::MarginInlineStart:
         if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
             st.margin.left = Length::px(0.0f);
         else
             parse_length(val, st.margin.left, fp, root_font, vw, vh);
         break;
-    case PropId::MarginInline: {
-        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
-            st.margin.left = st.margin.right = Length::px(0.0f);
-        } else {
-            auto t = split_css_tokens(val);
-            if (!t.empty()) {
-                parse_length(t[0], st.margin.left, fp, root_font, vw, vh);
-                if (t.size() >= 2) parse_length(t[1], st.margin.right, fp, root_font, vw, vh);
-                else st.margin.right = st.margin.left;
-            }
-        }
-        break;
-    }
-    case PropId::MarginBlock: {
-        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
-            st.margin.top = st.margin.bottom = Length::px(0.0f);
-        } else {
-            auto t = split_css_tokens(val);
-            if (!t.empty()) {
-                parse_length(t[0], st.margin.top, fp, root_font, vw, vh);
-                if (t.size() >= 2) parse_length(t[1], st.margin.bottom, fp, root_font, vw, vh);
-                else st.margin.bottom = st.margin.top;
-            }
-        }
-        break;
-    }
     case PropId::Padding:
         if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
             st.padding.top = st.padding.right = st.padding.bottom = st.padding.left = Length::px(0.0f);
@@ -3209,59 +3201,29 @@ std::string_view single_display(std::string_view val) {
         }
         break;
     case PropId::PaddingTop:
-    case PropId::PaddingBlockStart:
         if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
             st.padding.top = Length::px(0.0f);
         else
             parse_length(val, st.padding.top, fp, root_font, vw, vh);
         break;
     case PropId::PaddingRight:
-    case PropId::PaddingInlineEnd:
         if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
             st.padding.right = Length::px(0.0f);
         else
             parse_length(val, st.padding.right, fp, root_font, vw, vh);
         break;
     case PropId::PaddingBottom:
-    case PropId::PaddingBlockEnd:
         if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
             st.padding.bottom = Length::px(0.0f);
         else
             parse_length(val, st.padding.bottom, fp, root_font, vw, vh);
         break;
     case PropId::PaddingLeft:
-    case PropId::PaddingInlineStart:
         if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer"))
             st.padding.left = Length::px(0.0f);
         else
             parse_length(val, st.padding.left, fp, root_font, vw, vh);
         break;
-    case PropId::PaddingInline: {
-        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
-            st.padding.left = st.padding.right = Length::px(0.0f);
-        } else {
-            auto t = split_css_tokens(val);
-            if (!t.empty()) {
-                parse_length(t[0], st.padding.left, fp, root_font, vw, vh);
-                if (t.size() >= 2) parse_length(t[1], st.padding.right, fp, root_font, vw, vh);
-                else st.padding.right = st.padding.left;
-            }
-        }
-        break;
-    }
-    case PropId::PaddingBlock: {
-        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset") || ascii_ieq(val, "revert") || ascii_ieq(val, "revert-layer")) {
-            st.padding.top = st.padding.bottom = Length::px(0.0f);
-        } else {
-            auto t = split_css_tokens(val);
-            if (!t.empty()) {
-                parse_length(t[0], st.padding.top, fp, root_font, vw, vh);
-                if (t.size() >= 2) parse_length(t[1], st.padding.bottom, fp, root_font, vw, vh);
-                else st.padding.bottom = st.padding.top;
-            }
-        }
-        break;
-    }
     case PropId::Border: {
         float w = 0; Color c = st.color;
         parse_border_side(val, w, c, fp, root_font, vw, vh, st.color, &st.border_style);
@@ -3270,28 +3232,16 @@ std::string_view single_display(std::string_view val) {
         break;
     }
     case PropId::BorderTop:
-    case PropId::BorderBlockStart:
         parse_border_side(val, st.border_top, st.border_top_color, fp, root_font, vw, vh, st.color, &st.border_style);
         break;
     case PropId::BorderRight:
-    case PropId::BorderInlineEnd:
         parse_border_side(val, st.border_right, st.border_right_color, fp, root_font, vw, vh, st.color, &st.border_style);
         break;
     case PropId::BorderBottom:
-    case PropId::BorderBlockEnd:
         parse_border_side(val, st.border_bottom, st.border_bottom_color, fp, root_font, vw, vh, st.color, &st.border_style);
         break;
     case PropId::BorderLeft:
-    case PropId::BorderInlineStart:
         parse_border_side(val, st.border_left, st.border_left_color, fp, root_font, vw, vh, st.color, &st.border_style);
-        break;
-    case PropId::BorderBlock:
-        parse_border_side(val, st.border_top, st.border_top_color, fp, root_font, vw, vh, st.color, &st.border_style);
-        st.border_bottom = st.border_top; st.border_bottom_color = st.border_top_color;
-        break;
-    case PropId::BorderInline:
-        parse_border_side(val, st.border_left, st.border_left_color, fp, root_font, vw, vh, st.color, &st.border_style);
-        st.border_right = st.border_left; st.border_right_color = st.border_left_color;
         break;
     case PropId::BorderStyle:
     case PropId::BorderTopStyle:
@@ -3829,29 +3779,8 @@ std::string_view single_display(std::string_view val) {
                 if (lengths[2] < 0.0f) return;
                 bs.offset_x = lengths[0]; bs.offset_y = lengths[1]; bs.blur = lengths[2]; bs.spread = lengths[3];
                 list.push_back(bs);
-        else if (ascii_ieq(val, "justify")) st.text_align = TextAlign::Justify;
             }
         }
-    case PropId::TextAlignLast: {
-        const bool rtl = st.direction == Direction::Rtl;
-        st.text_align_last = ascii_ieq(val, "center") ? TextAlign::Center : ascii_ieq(val, "justify") ? TextAlign::Justify
-                           : ascii_ieq(val, rtl ? "start" : "end") || ascii_ieq(val, "right") ? TextAlign::Right
-                           : ascii_ieq(val, rtl ? "end" : "start") || ascii_ieq(val, "left") ? TextAlign::Left : TextAlign::Auto;
-        break;
-    }
-    case PropId::TextWrapMode:
-    case PropId::WhiteSpaceCollapse: { // the parts of white-space
-        const WhiteSpace ws = st.white_space;
-        bool wrap = ws != WhiteSpace::NoWrap && ws != WhiteSpace::Pre, keep = ws == WhiteSpace::Pre || ws == WhiteSpace::PreWrap, lines = ws == WhiteSpace::PreLine;
-        if (pid == PropId::TextWrapMode) {
-            wrap = ascii_ieq(val, "wrap");
-        } else {
-            lines = ascii_ieq(val, "preserve-breaks");
-            keep = !lines && !ascii_ieq(val, "collapse");
-        }
-        st.white_space = keep ? (wrap ? WhiteSpace::PreWrap : WhiteSpace::Pre) : !wrap ? WhiteSpace::NoWrap : lines ? WhiteSpace::PreLine : WhiteSpace::Normal;
-        break;
-    }
         st.shadows = std::move(list);
         break;
     }
@@ -3900,8 +3829,29 @@ std::string_view single_display(std::string_view val) {
         else if (ascii_ieq(val, "left")) st.text_align = TextAlign::Left;
         else if (ascii_ieq(val, "end")) st.text_align = (st.direction == Direction::Rtl) ? TextAlign::Left : TextAlign::Right;
         else if (ascii_ieq(val, "start")) st.text_align = (st.direction == Direction::Rtl) ? TextAlign::Right : TextAlign::Left;
+        else if (ascii_ieq(val, "justify")) st.text_align = TextAlign::Justify;
         else st.text_align = TextAlign::Left;
         break;
+    case PropId::TextAlignLast: {
+        const bool rtl = st.direction == Direction::Rtl;
+        st.text_align_last = ascii_ieq(val, "center") ? TextAlign::Center : ascii_ieq(val, "justify") ? TextAlign::Justify
+                           : ascii_ieq(val, rtl ? "start" : "end") || ascii_ieq(val, "right") ? TextAlign::Right
+                           : ascii_ieq(val, rtl ? "end" : "start") || ascii_ieq(val, "left") ? TextAlign::Left : TextAlign::Auto;
+        break;
+    }
+    case PropId::TextWrapMode:
+    case PropId::WhiteSpaceCollapse: { // the parts of white-space
+        const WhiteSpace ws = st.white_space;
+        bool wrap = ws != WhiteSpace::NoWrap && ws != WhiteSpace::Pre, keep = ws == WhiteSpace::Pre || ws == WhiteSpace::PreWrap, lines = ws == WhiteSpace::PreLine;
+        if (pid == PropId::TextWrapMode) {
+            wrap = ascii_ieq(val, "wrap");
+        } else {
+            lines = ascii_ieq(val, "preserve-breaks");
+            keep = !lines && !ascii_ieq(val, "collapse");
+        }
+        st.white_space = keep ? (wrap ? WhiteSpace::PreWrap : WhiteSpace::Pre) : !wrap ? WhiteSpace::NoWrap : lines ? WhiteSpace::PreLine : WhiteSpace::Normal;
+        break;
+    }
     case PropId::Direction:
         if (ascii_ieq(val, "rtl")) {
             st.direction = Direction::Rtl;
@@ -5164,7 +5114,6 @@ bool StyleWalker::in_containers(const Node* node, const ComputedStyle* own, cons
             return true;
         });
         return ok;
-        st.text_align_last = parent->text_align_last;
     });
 }
 
@@ -5215,6 +5164,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.line_height_px = parent->line_height_px;
         st.text_align = parent->text_align;
         st.text_align_set = parent->text_align_set;
+        st.text_align_last = parent->text_align_last;
         st.block_align = parent->block_align;
         st.border_collapse = parent->border_collapse;
         st.text_transform = parent->text_transform;
@@ -5449,7 +5399,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (!inherit) s.min_width = s.min_height = Length::auto_len();
             s.custom_props = std::move(custom);
             s.direction = direction;
-            st.text_align_last = initial.text_align_last;
             s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = nullptr;
             s.has_content = false;
             s.content.clear();
@@ -5464,7 +5413,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         if (st.in_svg) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get());
         else if (node->svg_css) node->svg_css.reset();
         auto is_pass1 = [](PropId pid) {
-            return pid == PropId::FontSize || pid == PropId::Font || pid == PropId::WritingMode || pid == PropId::Color;
+            return pid == PropId::FontSize || pid == PropId::Font || pid == PropId::WritingMode || pid == PropId::Direction || pid == PropId::Color;
         };
         // `font` runs again in pass 2 for its other parts; the size of pass 1 stays, whichever came last
         auto is_done = [&](PropId pid) { return pid != PropId::Font && is_pass1(pid); };
@@ -5501,6 +5450,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             st.line_height = initial.line_height;
             st.line_height_px = initial.line_height_px;
             st.text_align = initial.text_align;
+            st.text_align_last = initial.text_align_last;
             st.text_align_set = false;
             st.block_align = BlockAlign::None;
         }
@@ -6021,7 +5971,7 @@ void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const st
     // As in the cascade: first what other values are computed from
     for (const bool first : {true, false}) {
         for (const Declaration* d : decls) {
-            const bool early = d->prop_id == PropId::FontSize || d->prop_id == PropId::WritingMode || d->prop_id == PropId::Color;
+            const bool early = d->prop_id == PropId::FontSize || d->prop_id == PropId::WritingMode || d->prop_id == PropId::Direction || d->prop_id == PropId::Color;
             if (early != first) continue;
             if (d->prop_id == PropId::SvgStyle) apply_mask_decl(st, parent, d->property, d->value, root_font, env.vw, env.vh, nullptr);
             else apply_decl(st, parent, d->prop_id, d->value, pfont, root_font, env.vw, env.vh);
@@ -6902,7 +6852,6 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            norm == "verdana" || norm == "tahoma" || norm == "roboto" || norm == "inter") {
                     hint_generic = FontFamily::Sans;
                     has_hint_generic = true;
-        val = single_display(val);
                 } else if (norm.find("serif") != std::string::npos || norm.find("georgia") != std::string::npos ||
                            norm.find("times") != std::string::npos || norm.find("garamond") != std::string::npos ||
                            norm == "palatino" || norm == "cambria") {
@@ -6953,6 +6902,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     };
     switch (pid) {
     case PropId::Display:
+        val = single_display(val);
         return one_of({"block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "inline-table", "table-row", "table-cell", "table-row-group",
                        "table-header-group", "table-footer-group", "table-column", "table-column-group", "table-caption", "list-item", "flow-root", "contents", "none"});
     case PropId::Position: return one_of({"static", "relative", "absolute", "fixed", "sticky"});

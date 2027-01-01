@@ -2762,6 +2762,28 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "border-block-end") return PropId::BorderBlockEnd;
         if (p == "border-inline-start") return PropId::BorderInlineStart;
         if (p == "border-inline-end") return PropId::BorderInlineEnd;
+        if (p == "border-block-width") return PropId::BorderBlockWidth;
+        if (p == "border-block-start-width") return PropId::BorderBlockStartWidth;
+        if (p == "border-block-end-width") return PropId::BorderBlockEndWidth;
+        if (p == "border-block-style") return PropId::BorderBlockStyle;
+        if (p == "border-block-start-style") return PropId::BorderBlockStartStyle;
+        if (p == "border-block-end-style") return PropId::BorderBlockEndStyle;
+        if (p == "border-block-color") return PropId::BorderBlockColor;
+        if (p == "border-block-start-color") return PropId::BorderBlockStartColor;
+        if (p == "border-block-end-color") return PropId::BorderBlockEndColor;
+        if (p == "border-inline-width") return PropId::BorderInlineWidth;
+        if (p == "border-inline-start-width") return PropId::BorderInlineStartWidth;
+        if (p == "border-inline-end-width") return PropId::BorderInlineEndWidth;
+        if (p == "border-inline-style") return PropId::BorderInlineStyle;
+        if (p == "border-inline-start-style") return PropId::BorderInlineStartStyle;
+        if (p == "border-inline-end-style") return PropId::BorderInlineEndStyle;
+        if (p == "border-inline-color") return PropId::BorderInlineColor;
+        if (p == "border-inline-start-color") return PropId::BorderInlineStartColor;
+        if (p == "border-inline-end-color") return PropId::BorderInlineEndColor;
+        if (p == "border-start-start-radius") return PropId::BorderStartStartRadius;
+        if (p == "border-start-end-radius") return PropId::BorderStartEndRadius;
+        if (p == "border-end-start-radius") return PropId::BorderEndStartRadius;
+        if (p == "border-end-end-radius") return PropId::BorderEndEndRadius;
         if (p == "bottom") return PropId::Bottom;
         if (p == "box-sizing") return PropId::BoxSizing;
         if (p == "box-shadow") return PropId::BoxShadow;
@@ -2951,6 +2973,8 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "top") return PropId::Top;
         if (p == "table-layout") return PropId::TableLayout;
         if (p == "text-align") return PropId::TextAlign;
+        if (p == "text-align-last") return PropId::TextAlignLast;
+        if (p == "text-wrap-mode") return PropId::TextWrapMode;
         if (p == "text-decoration") return PropId::TextDecoration;
         if (p == "text-decoration-line") return PropId::TextDecorationLine;
         if (p == "text-decoration-color") return PropId::TextDecorationColor;
@@ -2974,12 +2998,11 @@ PropId lookup_prop_id(std::string_view p) {
     case 'v':
         if (p == "visibility") return PropId::Visibility;
         if (p == "vertical-align") return PropId::VerticalAlign;
-        if (p == "text-align-last") return PropId::TextAlignLast;
-        if (p == "text-wrap-mode") return PropId::TextWrapMode;
         return PropId::Unknown;
     case 'w':
         if (p == "width") return PropId::Width;
         if (p == "white-space") return PropId::WhiteSpace;
+        if (p == "white-space-collapse") return PropId::WhiteSpaceCollapse;
         if (p == "word-break") return PropId::WordBreak;
         if (p == "word-wrap") return PropId::WordWrap;
         if (p == "writing-mode") return PropId::WritingMode;
@@ -3002,7 +3025,6 @@ std::string_view close_blocks(std::string_view s, std::string& buf) {
             if (++i == s.size()) s.remove_suffix(1);
         } else if (!open.empty() && c == open.back()) {
             open.pop_back();
-        if (p == "white-space-collapse") return PropId::WhiteSpaceCollapse;
         } else if (!quoted && (c == '"' || c == '\'')) {
             open.push_back(c);
         } else if (!quoted && c == '(') {
