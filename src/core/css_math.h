@@ -1,11 +1,14 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Math functions of CSS Values 4 (chapter 10) for numbers, percentages, angles and times.
+// Math functions of CSS Values 4 (chapter 10).
 
 #pragma once
 
+#include "css/length_math.h"
+
 #include <cstddef>
+#include <functional>
 #include <string_view>
 
 namespace brwsr {
@@ -31,5 +34,16 @@ bool parse_number(std::string_view s, float& out);
 // Degrees. A plain 0 has no unit; `unitless` allows it for all numbers, as in hsl()
 bool parse_degrees(std::string_view s, float& out, bool unitless = false);
 bool parse_seconds(std::string_view s, float& out);
+
+// A length with the part that is a percentage of a size; `ops` replaces both if it is not a sum of them
+struct CssLength {
+    double px = 0.0, percent = 0.0;
+    MathExpr ops;
+    bool number = false; // has no unit
+};
+// Multiplies the value to get px. False if it is no unit of a length
+using CssLengthUnit = std::function<bool(std::string_view unit, double& value)>;
+bool is_math_function(std::string_view s); // the whole of it
+bool parse_css_length(std::string_view s, const CssLengthUnit& unit, CssLength& out);
 
 } // namespace brwsr

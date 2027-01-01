@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -19,15 +20,32 @@ constexpr double kDegrees = 57.29577951308232;
 // The unit of a product is only known when all of it is read: 1deg * 2deg / 1deg is an angle
 struct Value {
     double v = 0.0;
-    int percent = 0, angle = 0, time = 0; // exponents
-    bool is(int p, int a, int t) const { return percent == p && angle == a && time == t; }
+    int percent = 0, angle = 0, time = 0, length = 0; // exponents
+    double of_size = 0.0; // percentages in a length
+    MathExpr ops{};       // replaces the values if it is not a sum of them
+
+    bool is(int p, int a, int t, int l = 0) const { return percent == p && angle == a && time == t && length == l; }
     bool number() const { return is(0, 0, 0); }
-    bool same_type(const Value& o) const { return is(o.percent, o.angle, o.time); }
+    bool same_type(const Value& o) const { return is(o.percent, o.angle, o.time, o.length); }
+    bool known() const { return of_size == 0.0 && ops.empty(); }
+    void scale(double k) {
+        v *= k;
+        if (of_size != 0.0) of_size *= k;
+        if (!ops.empty()) ops.push_back({MathOp::Kind::Scale, 1, static_cast<float>(k), 0.0f});
+    }
+    // Makes `ops` hold the value and appends another one
+    void append(const Value& o) {
+        begin();
+        if (o.ops.empty()) ops.push_back({MathOp::Kind::Push, 0, static_cast<float>(o.of_size), static_cast<float>(o.v)});
+        else ops.insert(ops.end(), o.ops.begin(), o.ops.end());
+    }
+    void begin() { if (ops.empty()) ops.push_back({MathOp::Kind::Push, 0, static_cast<float>(of_size), static_cast<float>(v)}); }
 };
 
 class Parser {
 public:
     Parser(std::string_view s, const CssKeyword* keys, size_t key_count) : _s(s), _keys(keys), _key_count(key_count) {}
+    Parser(std::string_view s, const CssLengthUnit& unit) : _s(s), _unit(&unit) {}
 
     // A plain value or one function, with nothing behind it
     bool whole(Value& out) {
@@ -59,7 +77,14 @@ private:
             const double sign = _s[_i++] == '+' ? 1.0 : -1.0;
             Value b;
             if (!product(b) || !out.same_type(b)) return false;
-            out.v += sign * b.v;
+            if (sign < 0.0) b.scale(-1.0);
+            if (out.ops.empty() && b.ops.empty()) {
+                out.v += b.v;
+                out.of_size += b.of_size;
+            } else {
+                out.append(b);
+                out.ops.push_back({MathOp::Kind::Add, 2, 0.0f, 0.0f});
+            }
         }
     }
 
@@ -70,11 +95,18 @@ private:
             if (!times && !next('/')) return true;
             Value b;
             if (!atom(b)) return false;
+            if (times && out.known()) std::swap(out, b);
+            if (!b.known()) return false;
             const int k = times ? 1 : -1;
-            out.v = times ? out.v * b.v : out.v / b.v;
+            if (times || !out.ops.empty()) out.scale(times ? b.v : 1.0 / b.v);
+            else {
+                out.v /= b.v;
+                if (out.of_size != 0.0) out.of_size /= b.v;
+            }
             out.percent += k * b.percent;
             out.angle += k * b.angle;
             out.time += k * b.time;
+            out.length += k * b.length;
         }
     }
 
@@ -129,11 +161,20 @@ private:
         out = {};
         out.v = std::strtod(std::string(_s.substr(_i, e - _i)).c_str(), nullptr);
         _i = e;
-        if (_i < _s.size() && _s[_i] == '%') { ++_i; out.percent = 1; return true; }
+        if (_i < _s.size() && _s[_i] == '%') {
+            ++_i;
+            if (_unit) out = {0.0, 0, 0, 0, 1, out.v};
+            else out.percent = 1;
+            return true;
+        }
         while (e < _s.size() && is_ascii_alpha(_s[e])) ++e;
         const std::string_view unit = _s.substr(_i, e - _i);
         _i = e;
         if (unit.empty()) return true;
+        if (_unit && (*_unit)(unit, out.v)) {
+            out.length = 1;
+            return true;
+        }
         if (ascii_ieq(unit, "s") || ascii_ieq(unit, "ms")) {
             out.time = 1;
             if (unit.size() == 2) out.v *= 0.001;
@@ -151,59 +192,63 @@ private:
     // Behind the opening bracket
     bool function(std::string_view name, Value& out) {
         auto is = [&](const char* n) { return ascii_ieq(name, n); };
-        std::string_view strategy = "nearest";
+        using Kind = MathOp::Kind;
+        Kind step = is("mod") ? Kind::Mod : is("rem") ? Kind::Rem : Kind::Nearest;
         if (is("round")) {
             space();
-            for (const std::string_view s : {"nearest", "up", "down", "to-zero"}) {
+            for (const auto& [s, kind] : {std::pair<std::string_view, Kind>{"nearest", Kind::Nearest}, {"up", Kind::Up}, {"down", Kind::Down}, {"to-zero", Kind::ToZero}}) {
                 size_t e = _i + s.size();
                 if (!ascii_istarts_with(_s.substr(_i), s)) continue;
                 while (e < _s.size() && is_ascii_space(_s[e])) ++e;
                 if (e >= _s.size() || _s[e] != ',') continue;
-                strategy = s;
+                step = kind;
                 _i = e + 1;
                 break;
             }
         }
         std::vector<Value> a;
+        bool none[3] = {};
         do {
-            if (!sum(a.emplace_back())) return false;
+            if (is("clamp") && a.size() < 3 && (none[a.size()] = word("none"))) a.emplace_back();
+            else if (!sum(a.emplace_back())) return false;
         } while (next(','));
         if (!next(')')) return false;
         const size_t n = a.size();
+        if (is("clamp")) {
+            if (n != 3 || none[1]) return false;
+            return (none[2] || extreme(a[1], a[2], Kind::Min)) && (none[0] || extreme(a[1], a[0], Kind::Max)) && (out = std::move(a[1]), true);
+        }
         const bool same = std::all_of(a.begin(), a.end(), [&](const Value& x) { return x.same_type(a[0]); });
+        const bool known = std::all_of(a.begin(), a.end(), [](const Value& x) { return x.known(); });
         const bool numbers = same && a[0].number();
         out = a[0];
         double& v = out.v;
         if (is("calc")) return n == 1;
         if (is("min") || is("max")) {
-            for (const Value& x : a) v = std::isnan(v) || std::isnan(x.v) ? std::numeric_limits<double>::quiet_NaN() : is("min") ? std::min(v, x.v) : std::max(v, x.v);
+            for (size_t k = 1; k < n; ++k) if (!extreme(out, a[k], is("min") ? Kind::Min : Kind::Max)) return false;
+            return true;
+        }
+        const auto later = [&](Kind kind) { // when the size is known
+            out.begin();
+            for (size_t k = 1; k < n; ++k) out.append(a[k]);
+            out.ops.push_back({kind, static_cast<uint32_t>(n), 0.0f, 0.0f});
             return same;
-        }
-        if (is("clamp")) {
-            if (n != 3 || !same) return false;
-            v = std::max(a[0].v, std::min(a[1].v, a[2].v));
+        };
+        if (is("abs") || is("sign")) {
+            if (n != 1) return false;
+            if (!known) later(is("abs") ? Kind::Abs : Kind::Sign);
+            else v = is("abs") ? std::fabs(v) : v > 0.0 ? 1.0 : v < 0.0 ? -1.0 : v;
+            if (is("sign")) out.percent = out.angle = out.time = out.length = 0;
             return true;
         }
-        if (is("abs")) { v = std::fabs(v); return n == 1; }
-        if (is("sign")) { out = {v > 0.0 ? 1.0 : v < 0.0 ? -1.0 : v}; return n == 1; }
-        if (is("mod") || is("rem")) {
-            if (n != 2 || !same) return false;
-            const double b = a[1].v;
-            v = std::fmod(v, b);
-            if (is("mod") && v != 0.0 && (v < 0.0) != (b < 0.0)) v = std::isinf(b) ? std::numeric_limits<double>::quiet_NaN() : v + b;
+        if (is("mod") || is("rem") || is("round")) {
+            if (!same || n > 2 || (n == 1 && (!numbers || !is("round")))) return false;
+            if (!known) return n == 2 && later(step);
+            v = stepped_value(step, v, n == 2 ? a[1].v : 1.0);
             return true;
         }
-        if (is("round")) {
-            if (n > 2 || !same || (n == 1 && !numbers)) return false;
-            const double b = n == 2 ? std::fabs(a[1].v) : 1.0;
-            if (std::isinf(b) && std::isfinite(v)) {
-                v = strategy == "up" && v > 0.0 ? b : strategy == "down" && v < 0.0 ? -b : std::copysign(0.0, v);
-                return true;
-            }
-            const double q = v / b;
-            v = b * (strategy == "up" ? std::ceil(q) : strategy == "down" ? std::floor(q) : strategy == "to-zero" ? std::trunc(q) : std::floor(q + 0.5));
-            return true;
-        }
+        if (is("hypot") && !known) return later(Kind::Hypot);
+        if (!known) return false;
         if (is("sin") || is("cos") || is("tan")) {
             if (n != 1 || !(out.number() || out.is(0, 1, 0))) return false;
             const double r = out.angle ? v / kDegrees : v;
@@ -229,9 +274,33 @@ private:
         return n == 1;
     }
 
+    bool word(std::string_view w) {
+        space();
+        if (!ascii_istarts_with(_s.substr(_i), w)) return false;
+        _i += w.size();
+        return true;
+    }
+
+    // The smaller or the larger one of both
+    static bool extreme(Value& a, const Value& b, MathOp::Kind kind) {
+        if (!a.same_type(b)) return false;
+        if (a.known() && b.known()) {
+            a.v = std::isnan(a.v) || std::isnan(b.v) ? std::numeric_limits<double>::quiet_NaN() : kind == MathOp::Kind::Min ? std::min(a.v, b.v) : std::max(a.v, b.v);
+            return true;
+        }
+        // One operation takes all arguments of a function
+        const bool more = b.ops.empty() && !a.ops.empty() && a.ops.back().kind == kind;
+        const uint32_t count = more ? a.ops.back().argc + 1 : 2;
+        if (more) a.ops.pop_back();
+        a.append(b);
+        a.ops.push_back({kind, count, 0.0f, 0.0f});
+        return true;
+    }
+
     std::string_view _s;
-    const CssKeyword* _keys;
-    size_t _key_count;
+    const CssKeyword* _keys = nullptr;
+    size_t _key_count = 0;
+    const CssLengthUnit* _unit = nullptr; // reads a length
     size_t _i = 0;
     int _depth = 0;
 };
@@ -249,6 +318,22 @@ bool parse_css_number(std::string_view s, CssNumber& out, const CssKeyword* keys
     // CSS Values 4, 10.12: NaN is 0 at the end, infinity the largest value
     constexpr double most = std::numeric_limits<float>::max();
     out.value = std::isnan(v.v) ? 0.0 : std::clamp(v.v, -most, most);
+    return true;
+}
+
+bool is_math_function(std::string_view s) {
+    const size_t open = s.find('(');
+    if (open == std::string_view::npos || open < 3 || open > 5 || s.back() != ')') return false;
+    const std::string_view name = s.substr(0, open);
+    for (const char* f : {"calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow", "sqrt", "hypot", "log", "exp"})
+        if (ascii_ieq(name, f)) return true;
+    return false;
+}
+
+bool parse_css_length(std::string_view s, const CssLengthUnit& unit, CssLength& out) {
+    Value v;
+    if (!Parser(s, unit).whole(v) || !v.is(0, 0, 0, v.length) || v.length < 0 || v.length > 1) return false;
+    out = {v.v, v.of_size, std::move(v.ops), v.length == 0};
     return true;
 }
 

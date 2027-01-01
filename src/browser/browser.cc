@@ -1905,7 +1905,15 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return s;
         };
         auto fmt_px = [&](float v) -> std::string { return fmt_num(v) + "px"; };
+        auto fmt_len = [&](const Length& l) { return computed_length_text(l, st.font_size, root_font_px, vw, vh); };
         auto fmt_color = css_color_text;
+        const auto is_item = [&] { // of a flex box or grid
+            const ComputedStyle* up = pseudo.empty() ? nullptr : base_st;
+            if (pseudo.empty())
+                for (const StyleMap* styles : {shown, not_shown})
+                    if (auto it = styles->find(n->parent); it != styles->end()) up = &it->second;
+            return up && (up->display == Display::Flex || up->display == Display::InlineFlex || up->display == Display::Grid || up->display == Display::InlineGrid);
+        };
         auto overflow_str = [](Overflow ov) -> const char* {
             switch (ov) {
             case Overflow::Hidden: return "hidden";
@@ -1936,12 +1944,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case Display::ListItem:    out = "list-item"; break;
             }
             // CSS Display 3 2.7: boxes that leave the lines, and items of flex and grid, are blocks
-            const ComputedStyle* up = pseudo.empty() ? nullptr : base_st;
-            if (pseudo.empty())
-                for (const StyleMap* styles : {shown, not_shown})
-                    if (auto it = styles->find(n->parent); it != styles->end()) up = &it->second;
-            if (st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed ||
-                (up && (up->display == Display::Flex || up->display == Display::InlineFlex || up->display == Display::Grid || up->display == Display::InlineGrid))) {
+            if (st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed || is_item()) {
                 if (out == "inline" || out == "inline-block") out = "block";
                 else if (out.starts_with("inline-")) out.erase(0, 7);
                 else if (out.starts_with("table-")) out = "block";
@@ -2085,7 +2088,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             const Length* l = side == "top" || side == "block-start" ? &e.top : side == "bottom" || side == "block-end" ? &e.bottom
                             : side == "left" || side == "inline-start" ? &e.left : side == "right" || side == "inline-end" ? &e.right : nullptr;
             if (!l) return false;
-            out = l->is_auto() ? "auto" : l->unit == Length::Unit::Percent ? fmt_num(l->value) + "%" : fmt_px(l->resolve(0.0f, st.font_size, root_font_px, vw, vh));
+            out = fmt_len(*l);
             return true;
         }
         if (prop == "text-transform") {
@@ -2096,15 +2099,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "tab-size") { out = st.tab_size_px ? fmt_px(st.tab_size) : fmt_num(st.tab_size); return true; }
         if (prop == "caption-side") { out = st.caption_below ? "bottom" : "top"; return true; }
         if (prop == "text-indent") {
-            out = st.text_indent.unit == Length::Unit::Percent ? fmt_num(st.text_indent.value) + "%"
-                                                               : fmt_px(st.text_indent.resolve(vw, st.font_size, root_font_px, vw, vh));
+            out = fmt_len(st.text_indent);
             return true;
         }
         if (prop == "letter-spacing") { out = st.letter_spacing == 0.0f ? "normal" : fmt_px(st.letter_spacing); return true; }
         if (prop == "vertical-align") {
             static constexpr const char* kNames[] = {"baseline", "top", "middle", "bottom", "sub", "super", "text-top", "text-bottom"};
             if (st.vertical_align == VerticalAlign::Length)
-                out = fmt_px(st.vertical_align_len.resolve(used_line_height(st, _fonts), st.font_size, root_font_px, vw, vh));
+                out = fmt_len(st.vertical_align_len);
             else
                 out = kNames[static_cast<size_t>(st.vertical_align)];
             return true;
@@ -2147,55 +2149,34 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         // CSSOM 9: the used size of a box, and the computed one without a box or in lines
         if (prop == "width" || prop == "height") {
             const Length& l = prop == "width" ? st.width : st.height;
-            if (l.unit == Length::Unit::Percent && !box) {
-                out = fmt_num(l.value) + "%";
+            if (st.display == Display::Inline || st.display == Display::Contents) box = nullptr;
+            if (!box) {
+                out = fmt_len(l);
                 return true;
             }
-            if (st.display == Display::Inline || st.display == Display::Contents) box = nullptr;
         }
         if (prop == "width") {
-            if (box) {
-                float wv = (st.box_sizing == BoxSizing::BorderBox) ? box->border_box.w : box->content_box.w;
-                out = fmt_px(wv);
-            } else if (!st.width.is_auto() && !st.width.is_intrinsic()) {
-                out = fmt_px(st.width.resolve(vw, st.font_size, root_font_px, vw, vh));
-            } else {
-                out = "auto";
-            }
+            out = fmt_px(st.box_sizing == BoxSizing::BorderBox ? box->border_box.w : box->content_box.w);
             return true;
         }
         if (prop == "height") {
-            if (box) {
-                float hv = (st.box_sizing == BoxSizing::BorderBox) ? box->border_box.h : box->content_box.h;
-                out = fmt_px(hv);
-            } else if (!st.height.is_auto() && !st.height.is_intrinsic()) {
-                out = fmt_px(st.height.resolve(vh, st.font_size, root_font_px, vw, vh));
-            } else {
-                out = "auto";
-            }
+            out = fmt_px(st.box_sizing == BoxSizing::BorderBox ? box->border_box.h : box->content_box.h);
             return true;
         }
-        if (prop == "min-width") {
-            out = st.min_width.is_auto() ? "auto" : fmt_px(st.min_width.resolve(vw, st.font_size, root_font_px, vw, vh));
+        if (prop == "min-width" || prop == "min-height") {
+            const Length& l = prop == "min-width" ? st.min_width : st.min_height;
+            out = l.is_auto() && !is_item() ? "0px" : fmt_len(l); // CSS Sizing 3 5.1: auto is for the items of a flex box or grid
             return true;
         }
-        if (prop == "max-width") {
-            out = st.max_width.is_auto() ? "none" : fmt_px(st.max_width.resolve(vw, st.font_size, root_font_px, vw, vh));
-            return true;
-        }
-        if (prop == "min-height") {
-            out = st.min_height.is_auto() ? "auto" : fmt_px(st.min_height.resolve(vh, st.font_size, root_font_px, vw, vh));
+        if (prop == "max-width" || prop == "max-height") {
+            const Length& l = prop == "max-width" ? st.max_width : st.max_height;
+            out = l.is_auto() ? "none" : fmt_len(l);
             return true;
         }
         if (prop == "flex-basis" || prop == "flex") {
             const Length& b = st.flex_basis;
-            out = b.is_auto() ? "auto" : b.unit == Length::Unit::MaxContent ? "content" : b.unit == Length::Unit::Percent
-                ? fmt_num(b.value) + "%" : fmt_px(b.resolve(vw, st.font_size, root_font_px, vw, vh));
+            out = b.unit == Length::Unit::MaxContent ? "content" : fmt_len(b);
             if (prop == "flex") out = fmt_num(st.flex_grow) + " " + fmt_num(st.flex_shrink) + " " + out;
-            return true;
-        }
-        if (prop == "max-height") {
-            out = st.max_height.is_auto() ? "none" : fmt_px(st.max_height.resolve(vh, st.font_size, root_font_px, vw, vh));
             return true;
         }
         if (prop == "top" || prop == "right" || prop == "bottom" || prop == "left") {
@@ -2203,8 +2184,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             const Length& own = prop == "top" ? st.top : prop == "bottom" ? st.bottom : prop == "left" ? st.left : st.right;
             const Length& other = prop == "top" ? st.bottom : prop == "bottom" ? st.top : prop == "left" ? st.right : st.left;
             if (!box || st.position == Position::Static) {
-                out = own.is_auto() ? "auto" : own.unit == Length::Unit::Percent ? fmt_num(own.value) + "%"
-                    : fmt_px(own.resolve(across ? vw : vh, st.font_size, root_font_px, vw, vh));
+                out = fmt_len(own);
                 return true;
             }
             // CSSOM 9: the used value
@@ -2218,14 +2198,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             else out = fmt_px(far ? cb.y + cb.h - (box->border_box.y - box->moved_y + box->border_box.h + box->mar_b) : box->border_box.y - box->moved_y - box->mar_t - cb.y);
             return true;
         }
-        if (prop == "margin-top")    { out = fmt_px(box && st.display != Display::Table ? box->mar_t : st.margin.top.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
-        if (prop == "margin-right")  { out = fmt_px(box ? box->mar_r : st.margin.right.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
-        if (prop == "margin-bottom") { out = fmt_px(box && st.display != Display::Table ? box->mar_b : st.margin.bottom.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
-        if (prop == "margin-left")   { out = fmt_px(box ? box->mar_l : st.margin.left.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
-        if (prop == "padding-top")    { out = fmt_px(box ? box->pad_t : st.padding.top.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
-        if (prop == "padding-right")  { out = fmt_px(box ? box->pad_r : st.padding.right.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
-        if (prop == "padding-bottom") { out = fmt_px(box ? box->pad_b : st.padding.bottom.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
-        if (prop == "padding-left")   { out = fmt_px(box ? box->pad_l : st.padding.left.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }
+        if (prop == "margin-top")    { out = box && st.display != Display::Table ? fmt_px(box->mar_t) : fmt_len(st.margin.top); return true; }
+        if (prop == "margin-right")  { out = box ? fmt_px(box->mar_r) : fmt_len(st.margin.right); return true; }
+        if (prop == "margin-bottom") { out = box && st.display != Display::Table ? fmt_px(box->mar_b) : fmt_len(st.margin.bottom); return true; }
+        if (prop == "margin-left")   { out = box ? fmt_px(box->mar_l) : fmt_len(st.margin.left); return true; }
+        if (prop == "padding-top")    { out = box ? fmt_px(box->pad_t) : fmt_len(st.padding.top); return true; }
+        if (prop == "padding-right")  { out = box ? fmt_px(box->pad_r) : fmt_len(st.padding.right); return true; }
+        if (prop == "padding-bottom") { out = box ? fmt_px(box->pad_b) : fmt_len(st.padding.bottom); return true; }
+        if (prop == "padding-left")   { out = box ? fmt_px(box->pad_l) : fmt_len(st.padding.left); return true; }
         if (prop == "border-top-width")    { out = fmt_px(st.border_top); return true; }
         if (prop == "border-right-width")  { out = fmt_px(st.border_right); return true; }
         if (prop == "border-bottom-width") { out = fmt_px(st.border_bottom); return true; }

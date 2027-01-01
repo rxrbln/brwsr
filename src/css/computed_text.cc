@@ -20,15 +20,42 @@ std::string number(float v) {
 
 std::string px(float v) { return number(v) + "px"; }
 
-std::string length(const Length& l, float font) {
+// The postfix expression in the notation of CSS
+std::string math_text(const MathExpr& expr) {
+    struct Part { std::string text; bool sum; };
+    std::vector<Part> v;
+    for (const MathOp& op : expr) {
+        using Kind = MathOp::Kind;
+        if (op.kind == Kind::Push) {
+            const bool both = op.a != 0.0f && op.b != 0.0f;
+            v.push_back({both ? number(op.a) + "% " + (op.b < 0.0f ? "- " : "+ ") + px(std::fabs(op.b)) : op.a != 0.0f ? number(op.a) + "%" : px(op.b), both});
+            continue;
+        }
+        if (op.kind == Kind::Scale) {
+            Part& p = v.back();
+            p = {number(op.a) + " * " + (p.sum ? "(" + p.text + ")" : p.text), false};
+            continue;
+        }
+        const size_t first = v.size() - (op.kind == Kind::Add ? 2 : op.argc);
+        static constexpr const char* kNames[] = {"", "", "", "min(", "max(", "hypot(", "mod(", "rem(", "round(", "round(up, ", "round(down, ", "round(to-zero, ", "abs(", "sign("};
+        std::string text = kNames[static_cast<size_t>(op.kind)];
+        for (size_t i = first; i < v.size(); ++i) text += (i == first ? "" : op.kind == Kind::Add ? " + " : ", ") + v[i].text;
+        v.resize(first);
+        v.push_back({op.kind == Kind::Add ? text : text + ")", op.kind == Kind::Add});
+    }
+    const bool function = expr.back().kind != MathOp::Kind::Push && expr.back().kind != MathOp::Kind::Scale && expr.back().kind != MathOp::Kind::Add;
+    return function ? v.back().text : "calc(" + v.back().text + ")";
+}
+
+std::string length(const Length& l, float font, float root = 16.0f, float vw = 0.0f, float vh = 0.0f) {
     switch (l.unit) {
     case Length::Unit::Auto: return "auto";
+    case Length::Unit::MaxContent: return "max-content";
+    case Length::Unit::MinContent: return "min-content";
+    case Length::Unit::FitContent: return "fit-content";
     case Length::Unit::Percent: return number(l.value) + "%";
-    case Length::Unit::Calc: {
-        const float whole = l.resolve(0.0f, font, 16.0f, 0.0f, 0.0f), pct = l.resolve(100.0f, font, 16.0f, 0.0f, 0.0f) - whole;
-        return "calc(" + number(pct) + "% " + (whole < 0.0f ? "- " : "+ ") + px(std::fabs(whole)) + ")";
-    }
-    default: return px(l.resolve(0.0f, font, 16.0f, 0.0f, 0.0f));
+    case Length::Unit::Calc: return math_text(l.math ? l.math.expr() : MathExpr{{MathOp::Kind::Push, 0, l.calc_pct, l.value}});
+    default: return px(l.resolve(0.0f, font, root, vw, vh));
     }
 }
 
@@ -176,7 +203,7 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     if (prop == "border-left-style") return style_name(st.border_left_style);
     if (prop == "outline-style") return style_name(st.outline_style);
     if (prop == "outline-width") return px(st.outline_width);
-    if (prop == "outline-color") return css_color_text(st.outline_color.transparent() ? st.color : st.outline_color);
+    if (prop == "outline-color") return css_color_text(st.outline_color);
     if (prop == "outline-offset") return px(st.outline_offset);
     if (prop == "text-overflow") return st.text_ellipsis ? "ellipsis" : "clip";
     if (prop == "writing-mode") {
@@ -234,6 +261,8 @@ std::string css_color_text(Color c) {
     std::snprintf(buf, sizeof buf, "%.3g", std::lround(two * 255.0) == c.a ? two : std::round(alpha * 1000.0) / 1000.0);
     return out + ", " + buf + ")";
 }
+
+std::string computed_length_text(const Length& l, float font, float root, float vw, float vh) { return length(l, font, root, vw, vh); }
 
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box, const std::function<std::string(std::string_view)>& absolute, std::string& out) {
     const float font = st.font_size;

@@ -5089,6 +5089,121 @@ fill: foo -> rgb(0, 0, 0) false)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Elements of HTML hand the values of SVG on, also those from var()
+void test_svg_from_html() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;color:rgb(1,2,3)}
+.x{--c:rgb(0,0,255);--bg:transparent;--st:var(--c);color:var(--st);background-color:var(--bg);border-color:var(--bg);border-style:solid;border-width:2px;stroke:var(--st);stroke-width:1px}
+.y{color:rgb(0,0,255);border:2px solid;border-color:transparent;stroke:red;stroke-width:3px}
+#w{display:flex;width:1280px}#f{flex-basis:calc(50% - 4px);max-width:100%}</style>
+<button class=x id=a><svg id=as width=20 height=20><line id=al x1=0 y1=10 x2=20 y2=10 /></svg></button>
+<button class=y id=b><svg id=bs width=20 height=20><line id=bl x1=0 y1=10 x2=20 y2=10 /></svg></button>
+<div class=x id=c style="--bg:red;border-color:var(--bg) var(--c)"></div><div id=w><div id=f>x</div></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[];for(const i of ['a','as','al','b','bs','bl','c','f'])for(const p of ['color','border-top-color','border-right-color','border-top-width','stroke','stroke-width','background-color','flex-basis','max-width'])o.push(i+' '+p+': '+getComputedStyle(document.getElementById(i)).getPropertyValue(p));return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(a color: rgb(0, 0, 255)
+a border-top-color: rgba(0, 0, 0, 0)
+a border-right-color: rgba(0, 0, 0, 0)
+a border-top-width: 2px
+a stroke: rgb(0, 0, 255)
+a stroke-width: 1px
+a background-color: rgba(0, 0, 0, 0)
+a flex-basis: auto
+a max-width: none
+as color: rgb(0, 0, 255)
+as border-top-color: rgb(0, 0, 255)
+as border-right-color: rgb(0, 0, 255)
+as border-top-width: 0px
+as stroke: rgb(0, 0, 255)
+as stroke-width: 1px
+as background-color: rgba(0, 0, 0, 0)
+as flex-basis: auto
+as max-width: none
+al color: rgb(0, 0, 255)
+al border-top-color: rgb(0, 0, 255)
+al border-right-color: rgb(0, 0, 255)
+al border-top-width: 0px
+al stroke: rgb(0, 0, 255)
+al stroke-width: 1px
+al background-color: rgba(0, 0, 0, 0)
+al flex-basis: auto
+al max-width: none
+b color: rgb(0, 0, 255)
+b border-top-color: rgba(0, 0, 0, 0)
+b border-right-color: rgba(0, 0, 0, 0)
+b border-top-width: 2px
+b stroke: rgb(255, 0, 0)
+b stroke-width: 3px
+b background-color: rgb(239, 239, 239)
+b flex-basis: auto
+b max-width: none
+bs color: rgb(0, 0, 255)
+bs border-top-color: rgb(0, 0, 255)
+bs border-right-color: rgb(0, 0, 255)
+bs border-top-width: 0px
+bs stroke: rgb(255, 0, 0)
+bs stroke-width: 3px
+bs background-color: rgba(0, 0, 0, 0)
+bs flex-basis: auto
+bs max-width: none
+bl color: rgb(0, 0, 255)
+bl border-top-color: rgb(0, 0, 255)
+bl border-right-color: rgb(0, 0, 255)
+bl border-top-width: 0px
+bl stroke: rgb(255, 0, 0)
+bl stroke-width: 3px
+bl background-color: rgba(0, 0, 0, 0)
+bl flex-basis: auto
+bl max-width: none
+c color: rgb(0, 0, 255)
+c border-top-color: rgb(255, 0, 0)
+c border-right-color: rgb(0, 0, 255)
+c border-top-width: 2px
+c stroke: rgb(0, 0, 255)
+c stroke-width: 1px
+c background-color: rgb(255, 0, 0)
+c flex-basis: auto
+c max-width: none
+f color: rgb(1, 2, 3)
+f border-top-color: rgb(1, 2, 3)
+f border-right-color: rgb(1, 2, 3)
+f border-top-width: 0px
+f stroke: none
+f stroke-width: 1px
+f background-color: rgba(0, 0, 0, 0)
+f flex-basis: calc(50% - 4px)
+f max-width: 100%)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// Transparent lines are not lines without a color
+void test_transparent_lines() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{color:rgb(1,2,3)}div,button{--bg:transparent;--r:red;--z:rgba(0,0,0,0);border:2px solid}
+#a{border-color:var(--bg)}#b{border-top-color:var(--bg)}#c{border-color:var(--z)}#d{border-color:var(--bg) var(--r)}#e{border:2px solid var(--bg)}#f{outline:2px solid var(--bg)}#g{border-color:transparent}#h{border-color:var(--r)}#i{border-color:var(--bg);color:red}#j{border-color:var(--none,transparent)}#k{border-color:var(--none)}#l{border-color:rgba(0,0,0,0)}#m{border-color:#0000}</style>
+<div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div><div id=f></div><div id=g></div><div id=h></div><div id=i></div><div id=j></div><div id=k></div><button id=l></button><div id=m></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('[id]')].map(e=>{const s=getComputedStyle(e);return e.id+' '+s.borderTopColor+' '+s.borderRightColor+' '+s.outlineColor}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(a rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) rgb(1, 2, 3)
+b rgba(0, 0, 0, 0) rgb(1, 2, 3) rgb(1, 2, 3)
+c rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) rgb(1, 2, 3)
+d rgba(0, 0, 0, 0) rgb(255, 0, 0) rgb(1, 2, 3)
+e rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) rgb(1, 2, 3)
+f rgb(1, 2, 3) rgb(1, 2, 3) rgba(0, 0, 0, 0)
+g rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) rgb(1, 2, 3)
+h rgb(255, 0, 0) rgb(255, 0, 0) rgb(1, 2, 3)
+i rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) rgb(255, 0, 0)
+j rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) rgb(1, 2, 3)
+k rgb(1, 2, 3) rgb(1, 2, 3) rgb(1, 2, 3)
+l rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) rgb(0, 0, 0)
+m rgba(0, 0, 0, 0) rgba(0, 0, 0, 0) rgb(1, 2, 3))_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Dialogs and popovers in the top layer, with their backdrop and what a click finds
 void test_top_layer() {
     Browser b(1280, 744, true);
@@ -5168,6 +5283,113 @@ void test_svg_attribute_painting() {
     b.update();
     b.render_software();
     CHECK(at(100, 50) == 0xffffff && at(30, 70) == 0xffffff);
+}
+
+// All math functions in lengths and integers, and the computed text of lengths
+void test_length_functions() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>html{font-size:20px}body{margin:0;font:16px/24px serif}#p{width:400px;height:300px;position:relative}</style><div id=p><div id=e></div></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[];const t=(p,...vs)=>{for(const v of vs){e.setAttribute('style','');e.style.setProperty(p,v);const c=getComputedStyle(e).getPropertyValue(p);o.push(p+': '+v+' -> '+(parseFloat(c)+'px'==c?Math.round(parseFloat(c)*10)/10:c)+' '+CSS.supports(p,v))}};
+t('width','1ic','1lh','1ric','calc((100% - 20px) / 3)','round(12px, 5px)','round(up, 12px, 5px)','round(down, 12px, 5px)','round(to-zero, -12px, 5px)','round(nearest, 50%, 7px)','round(up, 50%, 7px)','round(5px)','mod(18px, 5px)','mod(50%, 30px)','rem(-18px, 5px)','abs(-5px)','abs(50% - 300px)','calc(sign(-5px) * -7px)','calc(sign(50% - 300px) * -7px)','calc(sin(90deg) * 10px)','calc(cos(0) * 10px)','calc(tan(45deg) * 10px)','calc(asin(1) / 1deg * 1px)','calc(atan2(1px,1px) / 1deg * 1px)','calc(pow(2,3) * 1px)','calc(sqrt(16) * 1px)','hypot(3px,4px)','hypot(50%,150px)','calc(log(8,2) * 1px)','calc(exp(0) * 1px)','calc(pi * 10px)','calc(-infinity * 1px)','calc(NaN * 1px)','calc( 1px+2px )','calc(1px +2px)','calc(1px + 2)','calc(2 * 3)','calc(1px * 2px)','calc(4px / 2px * 3px)','calc(2px * 3px / 2px)','calc(1 / 2px)','calc(50% + min(10px,1em))','min(50%, 10em, 300px)','tan(45deg)','calc(1foo)','calc()','min()','calc(1px,2px)','calc(2 * (50% + 1px) - 3px)','calc(-1 * max(1px, 2em))');
+t('max-width','100%','calc(50% - 4px)','calc(4px + 50%)','min(100%,70px)','max(1em,min(50%,9px))','calc(2 * min(1%,3px))','none','fit-content','2em','round(up,50%,7px)','calc(1% + min(2%,3px))');
+t('min-height','50%','calc(1px + 1%)','min-content');t('flex-basis','calc(50% - 4px)','content','auto','10%','2em');t('text-indent','calc(1% + 2px)','10%');
+t('z-index','calc(1 + 2)','calc(2.6)','calc(5 / 2)','round(2.5,1)','2.5','calc(1px)');t('order','calc(1 + 1)','max(1,3)');t('font-weight','calc(300 + 50)','calc(2000)');
+t('line-height','2lh','calc(1lh + 1px)');e.setAttribute('style','height:2lh;line-height:10px');o.push(getComputedStyle(e).height);e.setAttribute('style','line-height:2;font-size:30px;height:1lh');o.push(getComputedStyle(e).height);
+e.setAttribute('style','font:20px/3 serif;height:1lh;--x:7px');o.push(getComputedStyle(e).height);e.setAttribute('style','--x:7px;height:1lh;line-height:var(--x)');o.push(getComputedStyle(e).height);
+e.setAttribute('style','outline:2px solid transparent');o.push(getComputedStyle(e).outlineColor);e.setAttribute('style','display:none;margin:5% calc(1px + 2%);padding:calc(1% + 1px);top:calc(1% - 1px);width:calc(50% - 1px)');const c=getComputedStyle(e);o.push([c.marginTop,c.marginLeft,c.paddingTop,c.top,c.width,c.minWidth].join());
+return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(width: 1ic -> 16 true
+width: 1lh -> 24 true
+width: 1ric -> 20 true
+width: calc((100% - 20px) / 3) -> 126.7 true
+width: round(12px, 5px) -> 10 true
+width: round(up, 12px, 5px) -> 15 true
+width: round(down, 12px, 5px) -> 10 true
+width: round(to-zero, -12px, 5px) -> 0 true
+width: round(nearest, 50%, 7px) -> 203 true
+width: round(up, 50%, 7px) -> 203 true
+width: round(5px) -> 400 false
+width: mod(18px, 5px) -> 3 true
+width: mod(50%, 30px) -> 20 true
+width: rem(-18px, 5px) -> 0 true
+width: abs(-5px) -> 5 true
+width: abs(50% - 300px) -> 100 true
+width: calc(sign(-5px) * -7px) -> 7 true
+width: calc(sign(50% - 300px) * -7px) -> 7 true
+width: calc(sin(90deg) * 10px) -> 10 true
+width: calc(cos(0) * 10px) -> 10 true
+width: calc(tan(45deg) * 10px) -> 10 true
+width: calc(asin(1) / 1deg * 1px) -> 90 true
+width: calc(atan2(1px,1px) / 1deg * 1px) -> 45 true
+width: calc(pow(2,3) * 1px) -> 8 true
+width: calc(sqrt(16) * 1px) -> 4 true
+width: hypot(3px,4px) -> 5 true
+width: hypot(50%,150px) -> 250 true
+width: calc(log(8,2) * 1px) -> 3 true
+width: calc(exp(0) * 1px) -> 1 true
+width: calc(pi * 10px) -> 31.4 true
+width: calc(-infinity * 1px) -> 0 true
+width: calc(NaN * 1px) -> 0 true
+width: calc( 1px+2px ) -> 400 false
+width: calc(1px +2px) -> 400 false
+width: calc(1px + 2) -> 400 false
+width: calc(2 * 3) -> 400 false
+width: calc(1px * 2px) -> 400 false
+width: calc(4px / 2px * 3px) -> 6 true
+width: calc(2px * 3px / 2px) -> 3 true
+width: calc(1 / 2px) -> 400 false
+width: calc(50% + min(10px,1em)) -> 210 true
+width: min(50%, 10em, 300px) -> 160 true
+width: tan(45deg) -> 400 false
+width: calc(1foo) -> 400 false
+width: calc() -> 400 false
+width: min() -> 400 false
+width: calc(1px,2px) -> 400 false
+width: calc(2 * (50% + 1px) - 3px) -> 399 true
+width: calc(-1 * max(1px, 2em)) -> 0 true
+max-width: 100% -> 100% true
+max-width: calc(50% - 4px) -> calc(50% - 4px) true
+max-width: calc(4px + 50%) -> calc(50% + 4px) true
+max-width: min(100%,70px) -> min(100%, 70px) true
+max-width: max(1em,min(50%,9px)) -> max(16px, min(50%, 9px)) true
+max-width: calc(2 * min(1%,3px)) -> calc(2 * min(1%, 3px)) true
+max-width: none -> none true
+max-width: fit-content -> fit-content true
+max-width: 2em -> 32 true
+max-width: round(up,50%,7px) -> round(up, 50%, 7px) true
+max-width: calc(1% + min(2%,3px)) -> calc(1% + min(2%, 3px)) true
+min-height: 50% -> 50% true
+min-height: calc(1px + 1%) -> calc(1% + 1px) true
+min-height: min-content -> min-content true
+flex-basis: calc(50% - 4px) -> calc(50% - 4px) true
+flex-basis: content -> content true
+flex-basis: auto -> auto true
+flex-basis: 10% -> 10% true
+flex-basis: 2em -> 32 true
+text-indent: calc(1% + 2px) -> calc(1% + 2px) true
+text-indent: 10% -> 10% true
+z-index: calc(1 + 2) -> 3 true
+z-index: calc(2.6) -> 3 true
+z-index: calc(5 / 2) -> 3 true
+z-index: round(2.5,1) -> 3 true
+z-index: 2.5 -> auto false
+z-index: calc(1px) -> auto false
+order: calc(1 + 1) -> 2 true
+order: max(1,3) -> 3 true
+font-weight: calc(300 + 50) -> 350 true
+font-weight: calc(2000) -> 1000 true
+line-height: 2lh -> 48 true
+line-height: calc(1lh + 1px) -> 25 true
+20px
+60px
+60px
+7px
+rgba(0, 0, 0, 0)
+5%,calc(2% + 1px),calc(1% + 1px),calc(1% - 1px),calc(50% - 1px),0px)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
 // Negative margins, percentages, floats and generated content in the width that the content gives
@@ -5450,8 +5672,11 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_length_functions();
     test_svg_attribute_painting();
     test_top_layer();
+    test_transparent_lines();
+    test_svg_from_html();
     test_svg_values();
     test_svg_attributes();
     test_env_values();

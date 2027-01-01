@@ -2731,6 +2731,17 @@ struct LayoutCtx {
         return out_w;
     }
 
+    // The same for an image with a size of its own: a side by the ratio from the other one, or as it is in the file
+    float picture_side(const Node* n, const ComputedStyle& st, bool height) {
+        float w = 0.0f, h = 0.0f;
+        bool ratio_only = false;
+        const bool ratio = natural_size(n, w, h, ratio_only);
+        if (!(w > 0.0f) || !(h > 0.0f)) return 0.0f;
+        const Length& other = height ? st.width : st.height;
+        if (ratio && other.unit == Length::Unit::Px) return std::max(0.0f, other.value) * (height ? h / w : w / h);
+        return ratio_only ? 1e9f : height ? h : w;
+    }
+
     // Content size suggestion for CSS Flexbox L1 §4.5: min-content size of the item's contents
     // (ignoring the item's own explicit `width` on non-replaced elements, while preserving its padding/border).
     float compute_content_min_width(const Node* node, float max_w) {
@@ -3417,7 +3428,10 @@ struct LayoutCtx {
                         return h;
                     };
                     // Automatic minimum size (CSS Flexbox L1 §4.5)
-                    const bool auto_min = cst.min_height.is_auto() && !has_scroll_overflow(cst) && !has_definite_h(cst.height, content_h);
+                    const bool definite = has_definite_h(cst.height, content_h);
+                    const bool auto_min = cst.min_height.is_auto() && !has_scroll_overflow(cst) && !definite;
+                    if (definite && n->tag == "img" && cst.min_height.is_auto())
+                        ci.min_h = std::min({picture_side(n, cst, true), len(cst.height, std::max(0.0f, content_h), cst.font_size), ci.max_h});
                     if (ci.has_def_basis) {
                         const Length& blen = has_explicit_basis ? cst.flex_basis : cst.height;
                         float b = len(blen, std::max(0.0f, content_h), cst.font_size);
@@ -3689,7 +3703,7 @@ struct LayoutCtx {
                         if (!cst.width.is_auto() && !cst.width.is_intrinsic()) {
                             float spec_w = len(cst.width, content_w, cst.font_size);
                             if (cst.box_sizing == BoxSizing::ContentBox) spec_w += hpb;
-                            auto_min = std::min(auto_min, std::max(0.0f, spec_w));
+                            auto_min = std::min(n->tag == "img" && by_ratio < 0.0f ? picture_side(n, cst, false) + hpb : auto_min, std::max(0.0f, spec_w));
                         }
                         fi.min_w = std::min(std::max(0.0f, auto_min), fi.max_w);
                     }

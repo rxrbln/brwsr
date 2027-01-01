@@ -71,11 +71,16 @@ void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view n
 bool parse_length(std::string_view raw, Length& out, float font_px = 16.0f, float root_px = 16.0f, float vw = 1280.0f, float vh = 800.0f);
 
 // What cqw and cqh refer to while the styles of an element are computed
+struct MatchedDecl;
 struct ContainerUnits {
     const void* walker;
     const Node* node;
     const ComputedStyle* own;
     void (*sizes)(const ContainerUnits& u, float& w, float& h);
+    // For lh: the style that is being computed, and its declarations except while they set the line height
+    const ComputedStyle* style = nullptr;
+    const ComputedStyle* parent = nullptr;
+    const std::vector<MatchedDecl>* rules = nullptr;
 };
 #ifndef BRWSR_KRNL
 thread_local const ContainerUnits* g_container_units = nullptr;
@@ -167,217 +172,37 @@ bool container_length(std::string_view unit, float v, float vw, float vh, float&
     return true;
 }
 
-// Evaluates CSS Values 4 calc() expressions (including nested calc(), parens, min/max/clamp)
-// producing a linear combination (pct_coeff% + px_val px) with zero heap allocations.
-struct CalcVal {
-    float pct = 0.0f, px = 0.0f;
-    bool ok = false;
-    MathExpr ops{}; // instead of pct and px when the result is not linear in the percentage base
+constexpr float kLineHeightGuess = 1.15f; // of `normal`, as the cascade has no fonts
+float line_unit(float font_px, float root_px, float vw, float vh);
 
-    bool is_px() const { return ops.empty() && pct == 0.0f; }
-    void scale(float k) {
-        pct *= k;
-        px *= k;
-        if (!ops.empty()) ops.push_back({MathOp::Kind::Scale, 1, k, 0.0f});
+// Multiplies the value to get px. False if it is no unit of a length
+bool length_unit(std::string_view unit, float font_px, float root_px, float vw, float vh, double& value) {
+    const auto times = [&](double px) { value *= px; return true; };
+    const auto is = [&](std::string_view u) { return ascii_ieq(unit, u); };
+    if (is("px")) return true;
+    if (is("em")) return times(font_px);
+    if (is("rem")) return times(root_px);
+    if (float px = 0.0f; container_length(unit, 1.0f, vw, vh, px)) return times(px);
+    std::string_view view = unit; // small, large and dynamic ones are the same here
+    if (view.size() > 2 && ascii_ieq(view.substr(1, 1), "v") && (ascii_ieq(view.substr(0, 1), "s") || ascii_ieq(view.substr(0, 1), "l") || ascii_ieq(view.substr(0, 1), "d"))) view.remove_prefix(1);
+    if (ascii_ieq(view, "vw") || ascii_ieq(view, "vi")) return times(vw * 0.01);
+    if (ascii_ieq(view, "vh") || ascii_ieq(view, "vb")) return times(vh * 0.01);
+    if (ascii_ieq(view, "vmin")) return times(std::min(vw, vh) * 0.01);
+    if (ascii_ieq(view, "vmax")) return times(std::max(vw, vh) * 0.01);
+    if (is("pt")) return times(96.0 / 72.0);
+    if (is("pc")) return times(16.0);
+    if (is("in")) return times(96.0);
+    if (is("cm")) return times(96.0 / 2.54);
+    if (is("mm")) return times(96.0 / 25.4);
+    if (is("q")) return times(96.0 / 101.6);
+    if (is("lh")) return times(line_unit(font_px, root_px, vw, vh));
+    if (is("rlh")) return times(root_px * kLineHeightGuess);
+    // Sizes of glyphs, for an ordinary font
+    for (const auto& [name, part] : {std::pair<std::string_view, double>{"ch", 0.556}, {"ex", 0.52}, {"cap", 0.7}, {"ic", 1.0}}) {
+        if (is(name)) return times(font_px * part);
+        if (unit.size() == name.size() + 1 && ascii_ieq(unit.substr(0, 1), "r") && ascii_ieq(unit.substr(1), name)) return times(root_px * part);
     }
-    // Makes `ops` hold the value and appends another one
-    void append(CalcVal&& o) {
-        if (ops.empty()) ops.push_back({MathOp::Kind::Push, 0, pct, px});
-        if (o.ops.empty()) ops.push_back({MathOp::Kind::Push, 0, o.pct, o.px});
-        else ops.insert(ops.end(), o.ops.begin(), o.ops.end());
-    }
-    void add(CalcVal&& o) {
-        if (ops.empty() && o.ops.empty()) {
-            pct += o.pct;
-            px += o.px;
-            return;
-        }
-        append(std::move(o));
-        ops.push_back({MathOp::Kind::Add, 2, 0.0f, 0.0f});
-    }
-};
-
-struct CalcParser {
-    std::string_view expr;
-    size_t i = 0;
-    size_t n = 0;
-    float font_px = 16.0f;
-    float root_px = 16.0f;
-    float vw = 1280.0f;
-    float vh = 800.0f;
-    int depth = 0;
-
-    // Nesting budget for parentheses, functions and sign chains; deeper expressions are invalid.
-    static constexpr int kMaxDepth = 100;
-
-    void skip() {
-        while (i < n && is_ascii_space(expr[i])) ++i;
-    }
-
-    static CalcVal pick(std::vector<CalcVal>&& args, bool smallest) {
-        CalcVal best = std::move(args[0]);
-        if (args.size() == 1) return best;
-        bool all_px = best.is_px();
-        for (size_t k = 1; k < args.size(); ++k) all_px &= args[k].is_px();
-        for (size_t k = 1; k < args.size(); ++k) {
-            if (all_px) best.px = smallest ? std::min(best.px, args[k].px) : std::max(best.px, args[k].px);
-            else best.append(std::move(args[k]));
-        }
-        if (!all_px) best.ops.push_back({smallest ? MathOp::Kind::Min : MathOp::Kind::Max, static_cast<uint32_t>(args.size()), 0.0f, 0.0f});
-        return best;
-    }
-
-    // Percentages depend on a size that only layout knows: such a function stays an expression.
-    CalcVal eval_math_fn(std::string_view fn) {
-        std::vector<CalcVal> args;
-        for (;;) {
-            args.push_back(parse_add());
-            if (!args.back().ok) return {};
-            skip();
-            if (i < n && expr[i] == ',') { ++i; continue; }
-            if (i < n && expr[i] == ')') { ++i; break; }
-            return {};
-        }
-        if (fn != "clamp") return pick(std::move(args), fn == "min");
-        if (args.size() != 3) return {};
-        std::vector<CalcVal> upper;
-        upper.push_back(std::move(args[1]));
-        upper.push_back(std::move(args[2]));
-        args.resize(1);
-        args.push_back(pick(std::move(upper), true));
-        return pick(std::move(args), false);
-    }
-
-    CalcVal parse_atom() {
-        if (depth >= kMaxDepth) return {};
-        ++depth;
-        CalcVal v = parse_atom_inner();
-        --depth;
-        return v;
-    }
-
-    CalcVal parse_atom_inner() {
-        skip();
-        if (i >= n) return {};
-        if (expr[i] == '(') {
-            ++i;
-            CalcVal v = parse_add();
-            skip();
-            if (i >= n || expr[i] != ')') return {};
-            ++i;
-            return v;
-        }
-        if (ascii_istarts_with(expr.substr(i), "calc(")) {
-            i += 5;
-            CalcVal v = parse_add();
-            skip();
-            if (i >= n || expr[i] != ')') return {};
-            ++i;
-            return v;
-        }
-        if (ascii_istarts_with(expr.substr(i), "min(")) { i += 4; return eval_math_fn("min"); }
-        if (ascii_istarts_with(expr.substr(i), "max(")) { i += 4; return eval_math_fn("max"); }
-        if (ascii_istarts_with(expr.substr(i), "clamp(")) { i += 6; return eval_math_fn("clamp"); }
-
-        if (expr[i] == '+' || expr[i] == '-') {
-            size_t j = i + 1;
-            while (j < n && is_ascii_space(expr[j])) ++j;
-            if (j < n && (expr[j] == '(' || expr[j] == '+' || expr[j] == '-' ||
-                          ascii_istarts_with(expr.substr(j), "calc(") ||
-                          ascii_istarts_with(expr.substr(j), "min(") ||
-                          ascii_istarts_with(expr.substr(j), "max(") ||
-                          ascii_istarts_with(expr.substr(j), "clamp("))) {
-                bool neg = (expr[i] == '-');
-                ++i;
-                CalcVal v = parse_atom();
-                if (!v.ok) return {};
-                if (neg) v.scale(-1.0f);
-                return v;
-            }
-        }
-
-        float v = 0.0f;
-        const size_t len = scan_css_number(expr.substr(i), v);
-        if (len == 0) return {};
-        i += len;
-        const size_t ustart = i;
-        while (i < n && (is_ascii_alpha(expr[i]) || expr[i] == '%')) ++i;
-        std::string_view u = expr.substr(ustart, i - ustart);
-        if (u == "%") return {v, 0.0f, true};
-        if (ascii_ieq(u, "em")) return {0.0f, v * font_px, true};
-        if (float px = 0.0f; container_length(u, v, vw, vh, px)) return {0.0f, px, true};
-        if (ascii_ieq(u, "rem")) return {0.0f, v * root_px, true};
-        if (ascii_ieq(u, "vw") || ascii_ieq(u, "dvw") || ascii_ieq(u, "svw") || ascii_ieq(u, "lvw") ||
-            ascii_ieq(u, "vi"))
-            return {0.0f, vw * v * 0.01f, true};
-        if (ascii_ieq(u, "vh") || ascii_ieq(u, "dvh") || ascii_ieq(u, "svh") || ascii_ieq(u, "lvh") ||
-            ascii_ieq(u, "vb"))
-            return {0.0f, vh * v * 0.01f, true};
-        if (ascii_ieq(u, "vmin") || ascii_ieq(u, "svmin") || ascii_ieq(u, "dvmin") || ascii_ieq(u, "lvmin"))
-            return {0.0f, std::min(vw, vh) * v * 0.01f, true};
-        if (ascii_ieq(u, "vmax") || ascii_ieq(u, "svmax") || ascii_ieq(u, "dvmax") || ascii_ieq(u, "lvmax"))
-            return {0.0f, std::max(vw, vh) * v * 0.01f, true};
-        if (ascii_ieq(u, "lh")) return {0.0f, v * font_px * 1.35f, true};
-        if (ascii_ieq(u, "rlh")) return {0.0f, v * root_px * 1.35f, true};
-        if (ascii_ieq(u, "pt")) return {0.0f, v * (96.0f / 72.0f), true};
-        if (ascii_ieq(u, "pc")) return {0.0f, v * 16.0f, true};
-        if (ascii_ieq(u, "in")) return {0.0f, v * 96.0f, true};
-        if (ascii_ieq(u, "cm")) return {0.0f, v * (96.0f / 2.54f), true};
-        if (ascii_ieq(u, "mm")) return {0.0f, v * (96.0f / 25.4f), true};
-        if (ascii_ieq(u, "q"))  return {0.0f, v * (96.0f / 101.6f), true};
-        if (ascii_ieq(u, "ch")) return {0.0f, v * font_px * 0.55f, true};
-        if (ascii_ieq(u, "ex")) return {0.0f, v * font_px * 0.5f, true};
-        return {0.0f, v, true};
-    }
-
-    CalcVal parse_mul() {
-        CalcVal lhs = parse_atom();
-        if (!lhs.ok) return lhs;
-        for (;;) {
-            skip();
-            if (i >= n || (expr[i] != '*' && expr[i] != '/')) break;
-            char op = expr[i++];
-            CalcVal rhs = parse_atom();
-            if (!rhs.ok) return {};
-            if (op == '*') {
-                if (rhs.is_px()) {
-                    lhs.scale(rhs.px);
-                } else if (lhs.is_px()) {
-                    rhs.scale(lhs.px);
-                    lhs = std::move(rhs);
-                } else {
-                    return {};
-                }
-            } else {
-                if (!rhs.is_px() || std::fabs(rhs.px) < 1e-6f) return {};
-                lhs.scale(1.0f / rhs.px);
-            }
-        }
-        return lhs;
-    }
-
-    CalcVal parse_add() {
-        CalcVal lhs = parse_mul();
-        if (!lhs.ok) return lhs;
-        for (;;) {
-            skip();
-            if (i >= n || (expr[i] != '+' && expr[i] != '-')) break;
-            char op = expr[i++];
-            CalcVal rhs = parse_mul();
-            if (!rhs.ok) return {};
-            if (op == '-') rhs.scale(-1.0f);
-            lhs.add(std::move(rhs));
-        }
-        return lhs;
-    }
-};
-
-CalcVal eval_calc_expr(std::string_view expr, float font_px, float root_px, float vw, float vh) {
-    CalcParser p{expr, 0, expr.size(), font_px, root_px, vw, vh, 0};
-    CalcVal res = p.parse_add();
-    p.skip();
-    if (!res.ok || p.i < p.n) return {};
-    return res;
+    return false;
 }
 
 bool has_matching_outer_paren(std::string_view s, size_t open_pos) {
@@ -417,12 +242,12 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
         out = Length::px(0.0f);
         return true;
     }
-    if ((ascii_istarts_with(s, "calc(") || ascii_istarts_with(s, "min(") || ascii_istarts_with(s, "max(") || ascii_istarts_with(s, "clamp(")) &&
-        has_matching_outer_paren(s, s.find('('))) {
-        CalcVal cv = eval_calc_expr(s, font_px, root_px, vw, vh);
-        if (!cv.ok) return false;
-        if (!cv.ops.empty()) out = Length::math_expr(std::move(cv.ops));
-        else out = (std::fabs(cv.pct) < 1e-6f) ? Length::px(limit_length(cv.px)) : Length::calc(limit_length(cv.pct), limit_length(cv.px));
+    const CssLengthUnit to_px = [&](std::string_view unit, double& value) { return length_unit(unit, font_px, root_px, vw, vh, value); };
+    if (is_math_function(s) && has_matching_outer_paren(s, s.find('('))) {
+        CssLength l;
+        if (!parse_css_length(s, to_px, l) || (l.number && !g_unitless_px)) return false;
+        if (!l.ops.empty()) out = Length::math_expr(std::move(l.ops));
+        else out = l.percent == 0.0 ? Length::px(limit_length(static_cast<float>(l.px))) : Length::calc(limit_length(static_cast<float>(l.percent)), limit_length(static_cast<float>(l.px)));
         return true;
     }
 
@@ -430,33 +255,20 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
     const size_t u = scan_css_number(s, v);
     if (u == 0) return false;
     v = limit_length(v);
-    std::string_view unit = s.substr(u);
+    const std::string_view unit = s.substr(u);
     if (unit.empty() && v != 0.0f && !g_unitless_px) return false;
-    if (unit.empty() || ascii_ieq(unit, "px")) out = {v, 0, Length::Unit::Px};
-    else if (float px = 0.0f; container_length(unit, v, vw, vh, px)) out = {px, 0, Length::Unit::Px};
-    else if (unit == "%") out = {v, 0, Length::Unit::Percent};
+    if (unit.empty()) out = Length::px(v);
+    else if (unit == "%") out = Length::pct(v);
     else if (ascii_ieq(unit, "em")) out = {v, 0, Length::Unit::Em};
     else if (ascii_ieq(unit, "rem")) out = {v, 0, Length::Unit::Rem};
-    else if (ascii_ieq(unit, "vw") || ascii_ieq(unit, "dvw") || ascii_ieq(unit, "svw") || ascii_ieq(unit, "lvw") ||
-             ascii_ieq(unit, "vi")) out = {v, 0, Length::Unit::Vw};
-    else if (ascii_ieq(unit, "vh") || ascii_ieq(unit, "dvh") || ascii_ieq(unit, "svh") || ascii_ieq(unit, "lvh") ||
-             ascii_ieq(unit, "vb")) out = {v, 0, Length::Unit::Vh};
-    else if (ascii_ieq(unit, "vmin") || ascii_ieq(unit, "svmin") || ascii_ieq(unit, "dvmin") || ascii_ieq(unit, "lvmin"))
-        out = {std::min(vw, vh) * v * 0.01f, 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "vmax") || ascii_ieq(unit, "svmax") || ascii_ieq(unit, "dvmax") || ascii_ieq(unit, "lvmax"))
-        out = {std::max(vw, vh) * v * 0.01f, 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "lh")) out = {v * font_px * 1.35f, 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "rlh")) out = {v * root_px * 1.35f, 0, Length::Unit::Px};
+    else if (ascii_ieq(unit, "vw")) out = {v, 0, Length::Unit::Vw};
+    else if (ascii_ieq(unit, "vh")) out = {v, 0, Length::Unit::Vh};
     else if (ascii_ieq(unit, "fr")) out = {v, 0, Length::Unit::Fr};
-    else if (ascii_ieq(unit, "pt")) out = {v * (96.0f / 72.0f), 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "pc")) out = {v * 16.0f, 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "in")) out = {v * 96.0f, 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "cm")) out = {v * (96.0f / 2.54f), 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "mm")) out = {v * (96.0f / 25.4f), 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "q"))  out = {v * (96.0f / 101.6f), 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "ch")) out = {v * font_px * 0.55f, 0, Length::Unit::Px};
-    else if (ascii_ieq(unit, "ex")) out = {v * font_px * 0.5f, 0, Length::Unit::Px};
-    else return false;
+    else {
+        double px = v;
+        if (!to_px(unit, px)) return false;
+        out = Length::px(limit_length(static_cast<float>(px)));
+    }
     return true;
 }
 
@@ -2401,9 +2213,10 @@ bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueC
             if (!parse_length(t, p.at, cx.font, cx.root_font, cx.vw, cx.vh) || p.at.is_auto() || p.at.is_intrinsic()) return false;
             // An offset belongs to the edge before it, when there are more parts than axes
             if (!parts.empty() && parts.back().edge && (toks.size() > 2 || axis)) {
+                parts.back().edge = false;
+                if (p.at.unit == Length::Unit::Px && p.at.value == 0.0f) continue;
                 const std::string from_edge = (parts.back().at.value > 0.0f ? "calc(100% - (" : "calc(0% + (") + std::string(t) + "))";
                 if (!parse_length(from_edge, parts.back().at, cx.font, cx.root_font, cx.vw, cx.vh)) return false;
-                parts.back().edge = false;
                 continue;
             }
             parts.push_back(std::move(p));
@@ -2723,6 +2536,9 @@ bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, flo
         st.line_height_px = -1.0f;
         return true;
     }
+    ContainerUnits above = g_container_units ? *g_container_units : ContainerUnits{}; // lh is that of the parent here
+    above.rules = nullptr;
+    const ContainerUnitsScope use_above(g_container_units ? &above : nullptr);
     const bool number = is_unitless(val);
     const UnitlessScope unitless(number);
     if (!parse_length(val, l, font_px, root_px, vw, vh) || l.is_auto()) return false;
@@ -2751,6 +2567,16 @@ void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     s.font_families = std::move(list);
 }
 
+// An <integer>; the result of a math function is rounded
+bool parse_integer(std::string_view val, int& out) {
+    CssNumber n;
+    if (!is_math_function(val)) return std::all_of(val.begin() + (!val.empty() && (val[0] == '-' || val[0] == '+')), val.end(), is_ascii_digit) && parse_int(val, out);
+    if (!parse_css_number(val, n) || n.type != CssNumber::Type::Number) return false;
+    constexpr double lo = std::numeric_limits<int>::min(), hi = std::numeric_limits<int>::max();
+    out = static_cast<int>(std::clamp(std::floor(n.value + 0.5), lo, hi));
+    return true;
+}
+
 void set_font_weight(ComputedStyle& st, const ComputedStyle* parent, std::string_view val) {
     const int w = parent ? parent->font_weight : 400;
     float n = 0.0f;
@@ -2758,7 +2584,7 @@ void set_font_weight(ComputedStyle& st, const ComputedStyle* parent, std::string
     else if (ascii_ieq(val, "normal")) st.font_weight = 400;
     else if (ascii_ieq(val, "bolder")) st.font_weight = w < 350 ? 400 : w < 550 ? 700 : std::max(w, 900);
     else if (ascii_ieq(val, "lighter")) st.font_weight = w < 550 ? std::min(w, 100) : w < 750 ? 400 : 700;
-    else if (scan_css_number(val, n) == val.size() && n >= 1.0f && n <= 1000.0f) st.font_weight = static_cast<int>(n);
+    else if (parse_number(val, n) && ((n >= 1.0f && n <= 1000.0f) || is_math_function(val))) st.font_weight = static_cast<int>(std::clamp(n, 1.0f, 1000.0f));
 }
 
 // CSS Fonts 4 2.7: [ style || variant || weight || stretch ]? size [ / line-height ]? family; or a system font
@@ -3348,14 +3174,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         } else if (ascii_ieq(val, "inherit") && parent) {
             st.z_index = parent->z_index;
             st.z_index_auto = parent->z_index_auto;
-        } else if (ascii_istarts_with(val, "calc(") && has_matching_outer_paren(val, 4)) {
-            CalcVal cv = eval_calc_expr(val.substr(5, val.size() - 6), fp, root_font, vw, vh);
-            if (cv.ok && cv.is_px()) {
-                constexpr double lo = std::numeric_limits<int>::min(), hi = std::numeric_limits<int>::max();
-                st.z_index = std::isnan(cv.px) ? 0 : static_cast<int>(std::lround(std::clamp<double>(cv.px, lo, hi)));
-                st.z_index_auto = false;
-            }
-        } else if (parse_int(val, st.z_index)) {
+        } else if (parse_integer(val, st.z_index)) {
             st.z_index_auto = false;
         }
         break;
@@ -4001,7 +3820,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.line_clamp = 0;
         } else {
             int n = 0;
-            if (parse_int(val, n) && n > 0) st.line_clamp = n;
+            if (parse_integer(val, n) && n > 0) st.line_clamp = n;
         }
         break;
     case PropId::FontVariant: {
@@ -4174,7 +3993,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::PlaceItems:
     case PropId::PlaceSelf: apply_alignment(pid, val, st); break;
     case PropId::Order:
-        parse_int(val, st.order);
+        parse_integer(val, st.order);
         break;
     case PropId::Flex: {
         // none | [ <grow> <shrink>? || <basis> ], each missing part has its own default here
@@ -5596,6 +5415,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         }
         if (node->tag == "html") root_font = st.font_size;
 
+        unit_scope.style = &st;
+        unit_scope.parent = parent;
+        unit_scope.rules = &matched;
         // Pass 2a: non-important UA declarations (origin == 0)
         std::string content_expr;
         for (const auto& m : matched) {
@@ -6075,6 +5897,25 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
                    slot_chain.empty() ? nullptr : &slot_chain, sinfo.node ? &sinfo : nullptr);
         stack[self].saves = std::move(saves);
     }
+}
+
+// CSS Values 4 6.1.3: 1lh of the element, wherever its line height is declared
+[[gnu::noinline]] float line_unit(float font_px, float root_px, float vw, float vh) {
+    const ContainerUnits* u = g_container_units;
+    auto probe = std::make_unique<ComputedStyle>();
+    if (u && u->parent) {
+        probe->line_height = u->parent->line_height;
+        probe->line_height_px = u->parent->line_height_px;
+    }
+    if (u && u->style) probe->custom_props = u->style->custom_props;
+    probe->font_size = font_px;
+    for (size_t i = 0; u && u->rules && i < u->rules->size(); ++i) {
+        const Declaration& d = *(*u->rules)[i].decl;
+        if (d.prop_id != PropId::LineHeight && d.prop_id != PropId::Font) continue;
+        apply_decl(*probe, u->parent, d.prop_id, d.value, font_px, root_px, vw, vh);
+        probe->font_size = font_px;
+    }
+    return probe->line_height_px >= 0.0f ? probe->line_height_px : font_px * (probe->line_height >= 0.0f ? probe->line_height : kLineHeightGuess);
 }
 
 } // namespace
@@ -7050,6 +6891,15 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
                        "table-header-group", "table-footer-group", "table-column", "table-column-group", "table-caption", "list-item", "flow-root", "contents", "none"});
     case PropId::Position: return one_of({"static", "relative", "absolute", "fixed", "sticky"});
     case PropId::TextWrap: return one_of({"wrap", "nowrap", "balance"});
+    case PropId::ZIndex:
+    case PropId::Order: {
+        int n = 0;
+        return (pid == PropId::ZIndex && val == "auto") || parse_integer(val, n);
+    }
+    case PropId::Fill: {
+        std::string text;
+        return parse_svg_property("stroke", val, 16.0f, 16.0f, 1280.0f, 800.0f, text); // has the same values
+    }
     case PropId::GridTemplateColumns:
     case PropId::GridTemplateRows: return val.find("masonry") == std::string_view::npos;
     case PropId::Font: return val.find(' ') != std::string_view::npos || one_of({"caption", "icon", "menu", "message-box", "small-caption", "status-bar"});

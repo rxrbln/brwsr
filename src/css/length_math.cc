@@ -1,10 +1,11 @@
-// Shared table of min()/max()/clamp() expressions behind MathRef
+// Shared table of the math functions behind MathRef
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/length_math.h"
 
 #include <atomic>
+#include <limits>
 #include <utility>
 #ifndef BRWSR_KRNL
 #include <mutex>
@@ -81,25 +82,46 @@ bool MathRef::operator==(const MathRef& o) const {
     return *this && o && slot(id()).expr == slot(o.id()).expr;
 }
 
-float MathRef::eval(float percent_base) const {
-    std::vector<float> v;
-    for (const MathOp& op : slot(id()).expr) {
-        switch (op.kind) {
-        case MathOp::Kind::Push: v.push_back(op.a * 0.01f * percent_base + op.b); break;
-        case MathOp::Kind::Scale: v.back() *= op.a; break;
-        case MathOp::Kind::Add:
-        case MathOp::Kind::Min:
-        case MathOp::Kind::Max: {
-            const size_t first = v.size() - (op.kind == MathOp::Kind::Add ? 2 : op.argc);
-            for (size_t i = first + 1; i < v.size(); ++i)
-                v[first] = op.kind == MathOp::Kind::Add ? v[first] + v[i] : op.kind == MathOp::Kind::Min ? std::min(v[first], v[i]) : std::max(v[first], v[i]);
-            v.resize(first + 1);
-            break;
-        }
-        }
-        v.back() = limit_length(v.back());
+double stepped_value(MathOp::Kind kind, double a, double b) {
+    using Kind = MathOp::Kind;
+    if (kind == Kind::Mod || kind == Kind::Rem) {
+        const double v = std::fmod(a, b);
+        if (kind == Kind::Rem || v == 0.0 || (v < 0.0) == (b < 0.0)) return v;
+        return std::isinf(b) ? std::numeric_limits<double>::quiet_NaN() : v + b;
     }
-    return v.empty() ? 0.0f : v.back();
+    b = std::fabs(b);
+    if (std::isinf(b) && std::isfinite(a)) return kind == Kind::Up && a > 0.0 ? b : kind == Kind::Down && a < 0.0 ? -b : std::copysign(0.0, a);
+    const double q = a / b;
+    return b * (kind == Kind::Up ? std::ceil(q) : kind == Kind::Down ? std::floor(q) : kind == Kind::ToZero ? std::trunc(q) : std::floor(q + 0.5));
+}
+
+const MathExpr& MathRef::expr() const { return slot(id()).expr; }
+
+float MathRef::eval(float percent_base) const {
+    using Kind = MathOp::Kind;
+    std::vector<double> v;
+    for (const MathOp& op : slot(id()).expr) {
+        if (op.kind == Kind::Push) {
+            v.push_back(op.a * 0.01 * percent_base + op.b);
+            continue;
+        }
+        const size_t first = v.size() - (op.kind == Kind::Add ? 2 : std::max(1u, op.argc));
+        double& a = v[first];
+        switch (op.kind) {
+        case Kind::Scale: a *= op.a; break;
+        case Kind::Abs: a = std::fabs(a); break;
+        case Kind::Sign: a = a > 0.0 ? 1.0 : a < 0.0 ? -1.0 : 0.0; break;
+        case Kind::Push: break;
+        default:
+            for (size_t i = first + 1; i < v.size(); ++i) {
+                const double b = v[i];
+                a = op.kind == Kind::Add ? a + b : op.kind == Kind::Min ? std::min(a, b) : op.kind == Kind::Max ? std::max(a, b) : op.kind == Kind::Hypot ? std::hypot(a, b) : stepped_value(op.kind, a, b);
+            }
+        }
+        v.resize(first + 1);
+        v.back() = limit_length(static_cast<float>(v.back()));
+    }
+    return v.empty() ? 0.0f : limit_length(static_cast<float>(v.back()));
 }
 
 } // namespace brwsr

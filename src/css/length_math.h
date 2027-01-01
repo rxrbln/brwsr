@@ -1,4 +1,4 @@
-// min(), max() and clamp() with percentages: evaluated when the reference size is known
+// Math functions with percentages: evaluated when the reference size is known
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -22,6 +22,15 @@ struct MathOp {
         Scale, // last value times a
         Min,   // of the last argc values
         Max,
+        Hypot,
+        Mod,   // of the last two values
+        Rem,
+        Nearest, // round() to a multiple of the last value
+        Up,
+        Down,
+        ToZero,
+        Abs,
+        Sign,
     };
     Kind kind = Kind::Push;
     uint32_t argc = 0;
@@ -30,6 +39,9 @@ struct MathOp {
     bool operator==(const MathOp&) const = default;
 };
 using MathExpr = std::vector<MathOp>; // postfix
+
+// CSS Values 4 10.3: mod(), rem() and round() of two values
+double stepped_value(MathOp::Kind kind, double a, double b);
 
 // Counted reference to a shared expression. Three bytes, so that Length keeps its 12 bytes in every style and box.
 class MathRef {
@@ -57,6 +69,7 @@ public:
     }
     explicit operator bool() const { return id() != 0; }
     float eval(float percent_base) const;
+    const MathExpr& expr() const;
     bool operator==(const MathRef& o) const;
 
     static size_t live(); // expressions in use
