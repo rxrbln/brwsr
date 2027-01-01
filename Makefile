@@ -74,7 +74,7 @@ EXTRA_LDFLAGS  ?=
 
 HOST_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++20 -Wall -Wextra -Werror \
 	-fno-exceptions -fno-rtti \
-	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -MMD -MP $(EXTRA_CXXFLAGS)
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr/lib -MMD -MP $(EXTRA_CXXFLAGS)
 HOST_LDFLAGS := $(BITS_FLAG) -lpthread -lm $(EXTRA_LDFLAGS)
 
 ifeq ($(USE_SDL2),1)
@@ -96,7 +96,7 @@ endif
 
 RIVR_LIB :=
 RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++20 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
-	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -isystem rivr -isystem rivr/comp -MD -MP $(EXTRA_CXXFLAGS)
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr/lib -isystem rivr -isystem rivr/comp -MD -MP $(EXTRA_CXXFLAGS)
 
 ifeq ($(USE_RIVR_JS),1)
 	HOST_MACHINE := $(shell $(CXX) $(BITS_FLAG) -dumpmachine 2>/dev/null)
@@ -117,11 +117,6 @@ endif
 .PHONY: all test test-asan test-tsan krnl krnl-link clean FORCE
 
 all: $(BUILD)/brwsr
-
-# The objects of rivr are made with its own copy of krnl's text library: both have to be the same
-ifneq ($(if $(filter 1,$(USE_RIVR_JS)),$(shell cmp krnl/lib/unicode/copy.h rivr/lib/unicode/copy.h 2>&1)),)
-$(error krnl and rivr have two versions of lib/unicode)
-endif
 
 # rivr's Makefile knows its sources: always ask it, an unchanged library causes no further work
 FORCE:
@@ -192,7 +187,7 @@ ifneq ($(filter krnl-link krnl-rivr-build krnl-rivr-guest-link $(KRNL_DIR)/%,$(M
 include $(KRNL_SDK)
 endif
 KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -Wall -Wextra -Werror -DBRWSR_HAS_GL -DBRWSR_KRNL \
-	-Isrc -isystem krnl/lib -MMD -MP
+	-Isrc -isystem krnl/lib -isystem rivr/lib -MMD -MP
 
 KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc $(if $(filter 1,$(KRNL_JS)),src/js/origin_file.cc src/js/web_storage.cc) src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
 KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
@@ -219,7 +214,7 @@ krnl-link: $(KRNL_OBJ)
 KRNL_RIVR ?= rivr
 KRNL_RIVR_DIR := $(BUILD)/krnl-rivr$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
 KRNL_RIVR_FLAGS := --target x86-64-krnl -ffreestanding -std=c++20 -O2 -fno-exceptions -DBRWSR_HAS_GL -DBRWSR_KRNL \
-	-Isrc -isystem krnl/include/c++ -isystem krnl/include/libc -isystem krnl/include -isystem krnl/user -isystem krnl/lib
+	-Isrc -isystem krnl/include/c++ -isystem krnl/include/libc -isystem krnl/include -isystem krnl/user -isystem krnl/lib -isystem rivr/lib
 KRNL_RIVR_OBJ := $(KRNL_SRC:%.cc=$(KRNL_RIVR_DIR)/%.o)
 KRNL_GUEST_DIR ?= obj$(if $(filter 1,$(KRNL_JS)),-js)
 krnl_rivr_flags = $(KRNL_RIVR_FLAGS) $(if $(filter src/js/js_engine.cc,$(1)),$(KRNL_JS_FLAGS))

@@ -1,4 +1,4 @@
-// The shared text library (krnl/lib/unicode) for string views
+// The shared text library (rivr/lib/unicode) for string views
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
