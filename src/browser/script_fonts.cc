@@ -14,6 +14,7 @@ constexpr uint32_t kUnused = 0x80000000u; // scope of the fonts of a frame that 
 std::string rule_key(const FontFaceDecl& d) {
     std::string key = std::to_string(d.scope) + '\n' + d.family + '\n' + (d.italic ? "i" : "") + (d.upright ? "u" : "");
     for (const float v : {d.weight_min, d.weight_max, d.stretch_min, d.stretch_max, d.size, d.ascent, d.descent, d.line_gap}) key += ' ' + std::to_string(v);
+    for (const bool b : {d.auto_weight, d.auto_stretch, d.auto_style}) key += b ? 'a' : '-';
     for (const auto& [lo, hi] : d.ranges) key += ' ' + std::to_string(lo) + '-' + std::to_string(hi);
     for (const auto& url : d.urls) key += '\n' + url;
     return key;

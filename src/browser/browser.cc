@@ -6825,6 +6825,9 @@ FontFaceDecl Browser::font_decl(const FontFaceRule& rule, const Url& base, const
     d.stretch_max = rule.stretch_max;
     d.italic = rule.italic;
     d.upright = rule.upright;
+    d.auto_weight = rule.auto_weight;
+    d.auto_stretch = rule.auto_stretch;
+    d.auto_style = rule.auto_style;
     d.ranges = rule.ranges;
     d.size = rule.size;
     d.ascent = rule.ascent;

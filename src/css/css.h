@@ -611,6 +611,7 @@ struct FontFaceRule {
     float       weight_min = 400.0f, weight_max = 400.0f;
     float       stretch_min = 100.0f, stretch_max = 100.0f; // percent
     bool        italic = false, upright = true;
+    bool        auto_weight = true, auto_stretch = true, auto_style = true;
     std::vector<std::pair<uint32_t, uint32_t>> ranges; // unicode-range, empty for all characters
     float       size = 1.0f, ascent = -1.0f, descent = -1.0f, line_gap = -1.0f; // as in FontFaceDecl
     std::shared_ptr<const std::vector<Declaration>> descriptors; // as written, without `src`

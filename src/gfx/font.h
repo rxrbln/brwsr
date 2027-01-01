@@ -88,6 +88,7 @@ struct FontFaceDecl {
     float weight_min = 400.0f, weight_max = 400.0f;
     float stretch_min = 100.0f, stretch_max = 100.0f; // percent
     bool italic = false, upright = true;
+    bool auto_weight = false, auto_stretch = false, auto_style = false; // text may use the whole axis of the file
     std::vector<std::pair<uint32_t, uint32_t>> ranges; // unicode-range, empty for all characters
     std::vector<std::string> urls;                     // absolute, in the order to try them, or kLocalFont and a name
     float size = 1.0f;                                 // size-adjust

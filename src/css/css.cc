@@ -1459,6 +1459,7 @@ FontFaceRule font_face_rule(std::vector<Declaration> descriptors, const Url& bas
         if (d.property == "font-family") {
             ff.family = font_face_family(d.value);
         } else if (d.property == "font-weight") {
+            ff.auto_weight = ascii_ieq(d.value, "auto");
             range(0, [](std::string_view v, float& out) {
                 if (ascii_ieq(v, "normal")) out = 400.0f;
                 else if (ascii_ieq(v, "bold")) out = 700.0f;
@@ -1466,8 +1467,10 @@ FontFaceRule font_face_rule(std::vector<Declaration> descriptors, const Url& bas
                 return true;
             }, ff.weight_min, ff.weight_max);
         } else if (d.property == "font-stretch" || d.property == "font-width") {
+            ff.auto_stretch = ascii_ieq(d.value, "auto");
             range(0, [](std::string_view v, float& out) { return parse_font_stretch(v, out); }, ff.stretch_min, ff.stretch_max);
         } else if (d.property == "font-style") {
+            ff.auto_style = ascii_ieq(d.value, "auto");
             ff.italic = ascii_ieq(parts[0], "italic") || ascii_ieq(parts[0], "oblique");
             ff.valid = ff.valid && (ff.italic || ascii_ieq(parts[0], "normal") || ascii_ieq(parts[0], "auto"));
             float lo = 14.0f, hi = 14.0f;

@@ -911,20 +911,23 @@ struct FontEngine::Impl {
         const FaceRef& instance(int weight, bool italic, int px, const FontFamilyList* families = nullptr) {
             const uint8_t off = families ? families->no_synthesis : 0;
             const FontFile& base = *font->file;
-            const float w = std::clamp(static_cast<float>(weight), std::min(decl.weight_min, decl.weight_max), std::max(decl.weight_min, decl.weight_max));
-            FontSynthesis synth{weight >= 600 && decl.weight_max < 600.0f && !(off & kSynthWeight), italic && !decl.italic && !(off & kSynthStyle)};
-            if (synth.bold || synth.slant) { // a file may have more than its rule says
+            const bool heavy = base.has_axis("wght"), slopes = base.has_axis("slnt") || base.has_axis("ital");
+            const float w = decl.auto_weight ? static_cast<float>(weight) : std::clamp(static_cast<float>(weight), std::min(decl.weight_min, decl.weight_max), std::max(decl.weight_min, decl.weight_max));
+            const bool slope = decl.auto_style ? italic : decl.italic && (italic || !decl.upright);
+            FontSynthesis synth{weight >= 600 && decl.weight_max < 600.0f && !(off & kSynthWeight) && !(heavy && decl.auto_weight),
+                                italic && !decl.italic && !(off & kSynthStyle) && !(slopes && decl.auto_style)};
+            if (synth.bold || synth.slant) { // a file may have more than its rule says, one with an axis is set to what the rule says
                 const FontSynthesis own = base.own_style();
-                synth = {synth.bold && !own.bold, synth.slant && !own.slant};
+                synth = {synth.bold && (heavy || !own.bold), synth.slant && (slopes || !own.slant)};
             }
             const uint32_t size = base.has_axis("opsz") ? std::min(static_cast<uint32_t>((px + 32) / 64), 8191u) : 0u;
-            const uint64_t key = static_cast<uint64_t>(w * 16.0f) << 16 | size << 3 | (synth.bold ? 4u : 0u) | (synth.slant ? 2u : 0u) | (italic ? 1u : 0u);
+            const uint64_t key = static_cast<uint64_t>(w * 16.0f) << 16 | size << 3 | (synth.bold ? 4u : 0u) | (synth.slant ? 2u : 0u) | (slope ? 1u : 0u);
             FontAxes axes = families ? families->axes.get() : FontAxes{};
-            axes.stretch = std::clamp(axes.stretch, std::min(decl.stretch_min, decl.stretch_max), std::max(decl.stretch_min, decl.stretch_max));
+            if (!decl.auto_stretch) axes.stretch = std::clamp(axes.stretch, std::min(decl.stretch_min, decl.stretch_max), std::max(decl.stretch_min, decl.stretch_max));
             FaceRef& f = instances[key ^ static_cast<uint64_t>(axes == FontAxes{} ? 0u : axes.hash()) * 0x9E3779B97F4A7C15ull];
             if (!f) {
                 auto made = std::make_shared<Face>();
-                made->file = base.instance(w, italic && decl.italic, static_cast<float>(px) / 64.0f, axes);
+                made->file = base.instance(w, slope, static_cast<float>(px) / 64.0f, axes);
                 if (!made->file) made->file = font->file;
                 made->kern = font->kern;
                 made->synth = synth;

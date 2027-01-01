@@ -46,6 +46,8 @@ struct FontOptions {
     bool cff = false;
     bool variable = false; // wght 100 to 900, the heaviest is 200 units wider
     const char* axis = "wght";
+    int low = 100, middle = 400, high = 900;
+    bool wide_low = false; // the lowest is the wide one
     bool avar = false;     // half way to the heaviest is a quarter
     Bytes gpos = {};
     Bytes gsub = {};
@@ -146,9 +148,9 @@ Bytes make_font(const std::vector<Glyph>& glyphs, const FontOptions& opt = {}) {
         Bytes fvar, gvar, data;
         for (const int v : {1, 0, 16, 2, 1, 20, 0, 8}) u16(fvar, v);
         for (int i = 0; i < 4; ++i) u8(fvar, opt.axis[i]);
-        for (const int v : {100, 0, 400, 0, 900, 0, 0, 256}) u16(fvar, v);
+        for (const int v : {opt.low, 0, opt.middle, 0, opt.high, 0, 0, 256}) u16(fvar, v);
         // The lower right corner and the advance move, the upper right corner follows
-        for (const int v : {1, 10, 14, 0xA000, 0x4000}) u16(data, v);
+        for (const int v : {1, 10, 14, 0xA000, opt.wide_low ? -0x4000 : 0x4000}) u16(data, v);
         for (const int v : {3, 2, 0, 1, 4, 0x42, 0, 0, 0, 200, 0, 200, 0x82}) u8(data, v);
         u8(data, 0);
         for (const int v : {1, 0, 1, 0, 0, 0, count, 1}) u16(gvar, v);
@@ -529,6 +531,50 @@ void test_own_style() {
         const auto shape = [&](int weight, bool italic) { return e.glyph('A', FontFamily::Sans, 100.0f, weight, italic, list.get()).alpha; };
         const auto plain = shape(400, false);
         CHECK(!plain.empty() && (shape(700, false) == plain) == ((style & 1) != 0) && (shape(400, true) == plain) == ((style & 2) != 0));
+    }
+}
+
+// CSS Fonts 4 4.4, 7.2: without a descriptor, or with auto, text has the whole axis of a file. Bold is made for a file without
+// that axis, or whose rule is not bold, also if the file calls itself bold. Boxes of Chromium: left, right, height
+void test_auto_descriptors() {
+    FontOptions wght, both, bold, slnt;
+    wght.variable = both.variable = slnt.variable = slnt.wide_low = true;
+    bold.mac_style = both.mac_style = 1;
+    slnt.axis = "slnt";
+    slnt.low = -20, slnt.middle = 0, slnt.high = 14;
+    struct Case { const FontOptions* font; const char *rule, *style, *want; };
+    const char* const kBold = "font-weight:700";
+    const std::vector<Case> cases = {
+        {&wght, "", kBold, "0.69.77"}, {&wght, "font-weight:auto", kBold, "0.69.77"}, {&wght, "font-weight:400", kBold, "0.62.81"}, {&wght, "font-weight:700", "", "0.69.77"},
+        {&both, "", kBold, "0.69.77"}, {&both, "font-weight:400", kBold, "0.62.81"}, {&both, "", "font-weight:700;font-variation-settings:'wght' 400", "0.58.77"},
+        {&both, "font-weight:400", "font-weight:700;font-variation-settings:'wght' 650", "0.71.81"}, {&both, "", "font-weight:700;font-variation-settings:'wght' 900", "0.77.77"},
+        {&bold, "font-weight:400", "font-weight:700;font-variation-settings:'wght' 900", "0.58.77"}, {&bold, "", kBold, "0.58.77"},
+        {&slnt, "", "", "0.58.77"}, {&slnt, "", "font-style:italic", "0.71.77"}, {&slnt, "font-style:auto", "font-style:italic", "0.71.77"}, {&slnt, "font-style:italic", "", "0.71.77"},
+        {&slnt, "font-style:italic", "font-style:italic", "0.71.77"}, {&slnt, "font-style:oblique -5deg 20deg", "", "0.58.77"}, {&slnt, "font-style:normal", "font-style:italic", "0.77.77"}};
+    std::string css, body;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const std::string name = "F" + std::to_string(i);
+        css += "@font-face{font-family:" + name + ";src:url(" + data_url(make_font({{'A', 700, 600, 800}}, *cases[i].font)) + ");" + cases[i].rule + "}";
+        body += "<div style=\"top:" + std::to_string(i * 120 + 10) + "px;font-family:" + name + ";" + cases[i].style + "\">A</div>";
+    }
+    const int width = 200, height = static_cast<int>(cases.size()) * 120;
+    Browser b(width, height, true);
+    b.load_html("<!doctype html><style>" + css + "body{margin:0;background:#fff}div{position:absolute;left:10px;font-size:96px;line-height:100px}</style>" + body, Url::parse("https://auto.test/"));
+    b.update();
+    b.render_software();
+    b.update();
+    b.render_software();
+    for (size_t i = 0; i < cases.size(); ++i) {
+        int left = width, right = 0, rows = 0;
+        for (int y = 0; y < 120; ++y) {
+            const uint8_t* row = b.software_renderer().pixels() + (i * 120 + static_cast<size_t>(y)) * static_cast<size_t>(width) * 4;
+            bool any = false;
+            for (int x = 0; x < width; ++x) if (row[x * 4] < 128) { any = true; left = std::min(left, x); right = std::max(right, x + 1); }
+            rows += any;
+        }
+        const std::string got = std::to_string(left - 10) + "." + std::to_string(right - 10) + "." + std::to_string(rows);
+        if (got != cases[i].want) std::fprintf(stderr, "  %s / %s\n  got:  %s\n  want: %s\n", cases[i].rule, cases[i].style, got.c_str(), cases[i].want);
+        CHECK(got == cases[i].want);
     }
 }
 
@@ -1200,6 +1246,7 @@ void run_font_tests() {
     test_font_overrides();
     test_standard_font();
     test_own_style();
+    test_auto_descriptors();
     test_local_fonts();
     test_early_layout();
     test_script_fonts();

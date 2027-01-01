@@ -1133,7 +1133,9 @@ void FontFile::rasterize(uint32_t gid, float em_px, FontSynthesis synth, GlyphBi
     std::vector<Subpath> edge;
     if (synth.bold) {
         StrokeStyle pen;
-        pen.width = em_px / std::clamp(24.0f + (em_px - 9.0f) * (8.0f / 27.0f), 24.0f, 32.0f);
+        pen.width = em_px / 24.0f;
+        // The left and the lower edge stay where they are
+        for (Subpath& p : o.polys) for (auto& [x, y] : p.pts) x += pen.width * 0.5f, y -= pen.width * 0.5f;
         edge = stroke_outline(o.polys, pen, Affine{}, {-far, -far, far, far});
     }
     PixelRect box = path_bounds(o.polys);
