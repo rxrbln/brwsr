@@ -352,6 +352,21 @@ void test_svg_sizes() {
                "200x100,170x85,60x30,80x40,80x40,200x100,200x100,200x100,80x40,200x100"));
 }
 
+// A logo with only a ratio is as wide as its height makes it, in boxes that are as wide as their content too
+void test_svg_width_from_height() {
+    const std::string svg = "<svg viewBox='0 0 193 54' style='", end = "'></svg>", row = "<div class=r style='display:flex'>";
+    std::string html = "<style>body{margin:0}.r{height:54px}svg{display:block}</style>";
+    for (const std::string& h : {row + svg + "height:100%;width:auto" + end, row + "<span style='display:flex'>" + svg + "height:54px;width:auto" + end, row + "<span style='display:flex;height:54px'>" + svg + "height:100%" + end,
+                                 row + "<a style='display:flex;height:54px'><span style='display:flex;height:100%'>" + svg + "height:100%;width:auto" + end + "</span></a>", row + "<span style='height:54px'>" + svg + "height:100%" + end,
+                                 "<div class=r><span style='display:inline-block;height:54px'>" + svg + "height:100%" + end, "<div class=r><span style='float:left;height:54px'>" + svg + "height:54px" + end,
+                                 "<div class=r style='display:flex;flex-direction:column;align-items:center'>" + svg + end, row + "<span style='display:flex'>" + svg + end,
+                                 row + "<span style='display:flex;box-sizing:border-box;padding:5px;border:2px solid;max-height:34px'>" + svg + end})
+        html += h + "</span></div>";
+    Page p(html);
+    CHECK(p.is("[...document.querySelectorAll('svg')].map(e => { const r = e.getBoundingClientRect(); return Math.round(r.width) + 'x' + Math.round(r.height) }).join()",
+               "193x54,193x54,193x54,193x54,193x54,193x54,193x54,193x54,193x54,71x20"));
+}
+
 } // namespace
 
 void run_computed_style_tests() {
@@ -361,4 +376,5 @@ void run_computed_style_tests() {
     test_webkit_box();
     test_cursors();
     test_svg_sizes();
+    test_svg_width_from_height();
 }
