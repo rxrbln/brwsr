@@ -2211,7 +2211,7 @@ struct LayoutCtx {
                 floats->narrow(y, l, r, h);
             }
             lx = l;
-            lw = std::max(1.0f, r - l);
+            lw = std::max(0.0f, r - l);
         };
 
         const float indent = len(ps.text_indent, containing_w, ps.font_size);
@@ -4876,6 +4876,8 @@ struct LayoutCtx {
                 if (c > 0) item_w += eff_col_gap + extra_cgap;
                 item_w += col_w[pl.col + c];
             }
+            const auto& cst = style_of(pl.node);
+            const bool by_area = relative_to_container(cst.height) || relative_to_container(cst.min_height) || relative_to_container(cst.max_height); // known later
             float cell_def_h = -1.0f;
             bool all_rows_fixed = false;
             if (pl.row + pl.row_span <= nrows) {
@@ -4887,9 +4889,8 @@ struct LayoutCtx {
                     sum_h += row_h[pl.row + k];
                 }
                 if (all_rows_fixed) cell_def_h = sum_h;
-                else if (nrows == 1 && content_h > 0.0f && (st.align_content == JustifyContent::Stretch || rows[0].max_len.unit == Length::Unit::Fr)) cell_def_h = content_h;
+                else if (nrows == 1 && !by_area && content_h > 0.0f && (st.align_content == JustifyContent::Stretch || rows[0].max_len.unit == Length::Unit::Fr)) cell_def_h = content_h;
             }
-            const auto& cst = style_of(pl.node);
             float mar_l = cst.margin.left.is_auto() ? 0.0f : len(cst.margin.left, item_w, cst.font_size);
             float mar_r = cst.margin.right.is_auto() ? 0.0f : len(cst.margin.right, item_w, cst.font_size);
             AlignItems jal = (cst.justify_self != AlignItems::Auto) ? cst.justify_self : st.justify_items;
@@ -5904,7 +5905,7 @@ struct LayoutCtx {
             const std::vector<InlineNode> nodes = std::exchange(batch, {});
             BlockFlow* const outer = std::exchange(ctx.float_sink, this);
             if (!end_of) hand_trim(last ? box.node : nullptr);
-            const float h = ctx.layout_inline_group(box, nodes, lx, start_y, std::max(1.0f, rx - lx), child_ch, &floats, in.x, in.x + in.w, &pieces, end_of, divided.get());
+            const float h = ctx.layout_inline_group(box, nodes, lx, start_y, std::max(0.0f, rx - lx), child_ch, &floats, in.x, in.x + in.w, &pieces, end_of, divided.get());
             ctx.float_sink = outer;
             if (end_of) return;
             pieces.clear();
