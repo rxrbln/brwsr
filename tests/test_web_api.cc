@@ -1104,6 +1104,9 @@ void test_lists_of_nodes() {
     // A name goes to the first element that has it, and leaves with it
     CHECK(p.expect("var e = document.createElement('i'), a = c.a; e.id = 'a'; d.prepend(e); const r = [c.a === e, c.length]; e.remove(); r.push(c.a === a, c.length); a.id = 'z'; r.push(c.a, c.z === a, q.length); r.join()", "true,4,true,3,,true,3"));
     CHECK(p.expect("const g = f.elements.r; [g instanceof RadioNodeList, String(g), g.length, g.value, f.r.value, f.elements.x === f[0]].join()", "true,[object RadioNodeList],2,2,2,true"));
+    // Its setter checks the button with that value, other names become own properties
+    CHECK(p.expect("const g = f.elements.r, seen = () => o.push(f[1].checked, f[2].checked), o = []; g.value = '1'; seen(); g['val' + 'ue'] = '2'; seen(); Reflect.set(g, 'value', 1); seen(); strict(g, 'value', '2'); seen();"
+                   "g.value = 'none'; o.push(g.value, Object.hasOwn(g, 'value')); g.zz = 6; o.push(g.zz, Object.hasOwn(g, 'zz')); o.join()", "true,false,false,true,true,false,false,true,2,false,6,true"));
     CHECK(p.expect("const t = s.options; t[2] = new Option('3'); t.add(new Option('4')); const m = [t.length, s.length, t.item(3).text, t.selectedIndex, t.constructor === HTMLOptionsCollection]; t.length = 1; m.push(s.length); m.join()", "4,4,4,0,true,1"));
 }
 
