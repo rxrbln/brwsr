@@ -164,7 +164,7 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         case K::FocusWithin: state(StyleState::FocusWithin); break;
         case K::Checked: state(StyleState::Checked); attr("checked"); attr("selected"); break;
         case K::Default: attr("checked"); attr("selected"); break;
-        case K::Indeterminate: attr("indeterminate"); break;
+        case K::Indeterminate: state(StyleState::Checked); for (const char* name : {"checked", "value", "type", "name"}) attr(name); break;
         case K::PlaceholderShown: state(StyleState::Value); attr("placeholder"); attr("value"); break;
         case K::Required:
         case K::Optional: attr("required"); break;

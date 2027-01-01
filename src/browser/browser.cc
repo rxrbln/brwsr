@@ -10493,6 +10493,7 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
             std::string_view type = cur->attr("type");
             if (ascii_ieq(type, "checkbox")) {
                 cur->set_checked(!cur->is_checked());
+                cur->set_indeterminate(false);
                 cur->owner_doc->mark_dirty();
                 _js.dispatch_input_event(cur, "input", DomInputEvent{"", ""});
                 _js.dispatch_event(cur, "change");
@@ -10500,17 +10501,6 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
             }
             if (ascii_ieq(type, "radio")) {
                 if (!cur->is_checked()) {
-                    std::string_view rname = cur->attr("name");
-                    const Node* form = form_owner(cur);
-                    if (!rname.empty()) {
-                        walk_nodes(cur->owner_doc->root.get(), false, [&](Node* n) {
-                            if (n->is_element() && n != cur && n->tag == "input" &&
-                                ascii_ieq(n->attr("type"), "radio") && n->attr("name") == rname && form_owner(n) == form) {
-                                n->set_checked(false);
-                            }
-                            return true;
-                        });
-                    }
                     cur->set_checked(true);
                     cur->owner_doc->mark_dirty();
                     _js.dispatch_input_event(cur, "input", DomInputEvent{"", ""});

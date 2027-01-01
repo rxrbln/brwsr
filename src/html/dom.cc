@@ -1119,13 +1119,56 @@ bool Node::is_checked() const {
     return has_attr_lower("checked");
 }
 
+static bool is_input_of_type(const Node* n, std::string_view type) {
+    return n->is_element() && n->tag == "input" && ascii_ieq(n->attr_lower("type"), type);
+}
+
+// The radio button group of n without n (HTML 4.10.5.1.15)
+static std::vector<Node*> radio_group(const Node* n) {
+    std::vector<Node*> group;
+    const std::string_view name = n->attr_lower("name");
+    if (name.empty()) return group;
+    const Node* root = n;
+    while (root->parent) root = root->parent;
+    const Node* form = form_owner(n);
+    walk_nodes(const_cast<Node*>(root), false, [&](Node* other) {
+        if (other != n && is_input_of_type(other, "radio") && other->attr_lower("name") == name && form_owner(other) == form) group.push_back(other);
+    });
+    return group;
+}
+
 void Node::set_checked(bool c) {
     const bool was = is_checked();
     if (!_form_state) _form_state = std::make_unique<FormControlState>();
     _form_state->checked = c;
     _form_state->checked_dirty = true;
     if (was == c) return;
+    auto* deps = style_deps(this);
+    if (deps) deps->state_changed(*this, StyleState::Checked);
+    if (!is_input_of_type(this, "radio")) return;
+    for (Node* other : radio_group(this)) {
+        if (c && other->is_checked()) {
+            if (!other->_form_state) other->_form_state = std::make_unique<FormControlState>();
+            other->_form_state->checked = false;
+            other->_form_state->checked_dirty = true;
+        }
+        if (deps) deps->state_changed(*other, StyleState::Checked); // :indeterminate looks at the group
+    }
+}
+
+void Node::set_indeterminate(bool on) {
+    if (is_indeterminate() == on) return;
+    if (!_form_state) _form_state = std::make_unique<FormControlState>();
+    _form_state->indeterminate = on;
     if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Checked);
+}
+
+bool Node::matches_indeterminate() const {
+    if (is_element() && tag == "progress") return !has_attr_lower("value");
+    if (is_input_of_type(this, "checkbox")) return is_indeterminate();
+    if (!is_input_of_type(this, "radio") || is_checked()) return false;
+    const auto group = radio_group(this);
+    return std::none_of(group.begin(), group.end(), [](const Node* other) { return other->is_checked(); });
 }
 
 void Node::reset_control() {

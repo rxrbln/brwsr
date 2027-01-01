@@ -156,6 +156,7 @@ struct FormControlState {
     bool value_dirty = false;
     bool checked_dirty = false;
     bool checked = false; // of an <option>: its selectedness, value_dirty is its dirtiness
+    bool indeterminate = false; // of a checkbox, set by scripts only
     size_t none_of = 0;   // of a <select>: the options that were there when a script selected none
 };
 
@@ -293,7 +294,10 @@ struct Node {
     std::string get_control_value() const;
     void set_control_value(std::string_view v);
     bool is_checked() const;
-    void set_checked(bool c);
+    void set_checked(bool c); // of a radio button: the others of its group lose theirs
+    bool is_indeterminate() const { return _form_state && _form_state->indeterminate; }
+    void set_indeterminate(bool on);
+    bool matches_indeterminate() const; // :indeterminate
     void reset_control();
     bool is_custom_control() const { return custom && custom->in_form; }
     void set_custom_states(std::vector<std::string> states);

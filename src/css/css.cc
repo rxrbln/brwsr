@@ -2351,7 +2351,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (doc_hash.empty() || node->id_attr() != doc_hash) return false;
             break;
         case ParsedPseudo::Kind::Indeterminate:
-            if (!node->has_attr_lower("indeterminate")) return false;
+            if (!node->matches_indeterminate()) return false;
             break;
         case ParsedPseudo::Kind::Default:
             if (!(node->has_attr_lower("checked") || node->has_attr_lower("selected"))) return false;

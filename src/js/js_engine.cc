@@ -19493,6 +19493,19 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             }
             return JS_UNDEF;
         });
+    def_acc(html_proto, "indeterminate",
+        [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
+            const Node* n = unwrap_node(r, th);
+            return n && n->is_indeterminate() ? JS_TRUE : JS_FALSE;
+        },
+        [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
+            if (Node* n = unwrap_node(r, th); n && argc > 0) {
+                const bool before = n->is_indeterminate();
+                n->set_indeterminate(isTruthy(a[0]));
+                if (n->is_indeterminate() != before) mark_dom_mutated(get_bridge(r)->doc, n, true, true);
+            }
+            return JS_UNDEF;
+        });
     DEF_BOOL_ATTR(html_proto, "defaultChecked", "checked");
     DEF_BOOL_ATTR(html_proto, "hidden", "hidden");
     DEF_BOOL_ATTR(html_proto, "async", "async");

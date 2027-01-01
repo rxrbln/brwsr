@@ -310,6 +310,25 @@ void test_interface_tags() {
 }
 
 // HTML 4.10.7 and 4.10.10: selectedness is a state of the option, the attribute only its default
+// HTML 4.10.5: indeterminate, and one choice in a group of radio buttons
+void test_checked_state() {
+    Page p("<!doctype html><html><head><style>:indeterminate{color:rgb(1, 2, 3)}</style></head><body><input type=checkbox id=c><progress id=g></progress>"
+           "<form id=f><input type=radio name=r id=r1><input type=radio name=r id=r2 checked></form><input type=radio name=r id=r3 form=f><input type=radio name=r id=r4></body></html>");
+    p.eval("var $ = (i) => document.getElementById(i), on = () => ['r1', 'r2', 'r3', 'r4'].filter((i) => $(i).checked).join('+'), match = () => [...document.querySelectorAll(':indeterminate')].map((e) => e.id).join('+');");
+    CHECK(p.expect("[$('c').indeterminate, $('c').indeterminate = true, $('c').hasAttribute('indeterminate'), $('c').checked, match()].join()", "false,true,false,false,c+g+r4"));
+    CHECK(p.expect("$('c').indeterminate = false; $('g').value = 1; match()", "r4"));
+    // the others of the group lose their mark; form= counts, the one outside of the form has its own group
+    CHECK(p.expect("const o = [on()]; for (const i of ['r1', 'r4', 'r3', 'r2']) { $(i).checked = true; o.push(on()); } o.join()", "r2,r1,r1+r4,r3+r4,r2+r4"));
+    CHECK(p.expect("$('r2').checked = false; [on(), match()].join()", "r4,r1+r2+r3"));
+
+    brwsr::Browser b(300, 200, true);
+    b.load_html("<style>:indeterminate{color:rgb(1, 2, 3)}</style><input type=checkbox id=c><input type=radio name=r id=r checked>", brwsr::Url::parse("https://example.test/"));
+    std::string res;
+    const char* const look = "[c, r].map((e) => getComputedStyle(e).color).join('|')";
+    CHECK(b.js_engine().eval("c.indeterminate = true; " + std::string(look), &res) && res == "rgb(1, 2, 3)|rgb(0, 0, 0)");
+    CHECK(b.js_engine().eval("c.indeterminate = r.checked = false; " + std::string(look), &res) && res == "rgb(0, 0, 0)|rgb(1, 2, 3)");
+}
+
 void test_select() {
     Page p("<html><body><form id=f><select id=s name=s><option disabled>x</option><option value=a>A</option><optgroup><option value=b>B</option></optgroup></select>"
            "<select id=m name=m multiple><option selected>1</option><option>2</option><option selected>3</option></select>"
@@ -507,6 +526,7 @@ void run_web_api_tests() {
     test_navigator();
     test_interface_tags();
     test_select();
+    test_checked_state();
     test_attribute_and_text_nodes();
     test_performance();
     test_dynamic_import();
