@@ -2643,6 +2643,53 @@ void test_blank_navigation_owner() {
     for (const char* line : {"before false false", "by page true own=1", "navigated", "by other false"}) CHECK(line_in(got, line));
 }
 
+// Scripts send a frame of their own origin somewhere, from outside and from inside
+void test_frame_location() {
+    TestServer srv([](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4);
+        if (path.rfind("/inner", 0) == 0) return html("doc" + path.substr(std::min(path.size(), std::strlen("/inner?"))));
+        if (path != "/") return html("other " + path);
+        return html(R"HTML(<iframe id=a src='/inner?0'></iframe><iframe id=b></iframe><iframe id=c srcdoc='text'></iframe><script>
+            const loaded = (f, go) => new Promise(r => { f.onload = r; go(f.contentWindow); });
+            const show = (n, f) => console.log(n + ': ' + f.contentWindow.location.href.replace(location.origin, '') + ' ' + f.contentDocument.body.textContent);
+            onload = async () => {
+              await loaded(a, w => { w.location.href = '/inner?1'; console.log('at once ' + w.location.search); }); show('href', a);
+              await loaded(a, w => { w.location = '/inner?2'; }); show('location', a);
+              await loaded(a, w => { w.location.assign('/inner?3'); }); show('assign', a);
+              await loaded(a, w => { w.location.replace('/inner?4'); }); show('replace', a);
+              await loaded(a, w => { w.location.search = '?5'; }); show('search', a);
+              await loaded(a, w => { w.document.location = '/inner?6'; }); show('document', a);
+              await loaded(a, w => { w.eval("location.href = 'inner?7'"); }); show('inside', a);
+              await loaded(a, w => { w.eval("setTimeout(() => { location = '?8'; }, 1); 1"); }); show('timer', a);
+              a.contentDocument.body.append('!');
+              await loaded(a, w => { w.location.reload(); }); show('reload', a);
+              a.contentDocument.body.append('!');
+              await loaded(a, w => { w.location = '/inner?8'; }); show('same address', a);
+              await loaded(a, w => { w.location.pathname = '/other'; }); show('pathname', a);
+              await loaded(a, w => { w.location = '?9'; }); show('address of the page', a);
+              await loaded(b, w => { w.location.replace('/inner?b'); }); show('blank', b);
+              await loaded(b, w => { w.location = '/inner?not'; w.location = '/inner?last'; }); show('last', b);
+              await loaded(c, w => { w.location = '/inner?c'; }); show('text', c);
+              let loads = 0; const w = b.contentWindow; b.onload = () => ++loads; b.contentDocument.body.append('!');
+              w.addEventListener('hashchange', () => console.log('hashchange ' + w.location.hash));
+              w.location = w.location.href + '#x'; w.location.hash = 'y'; w.location.hash = '';
+              try { w.location = 'http://['; } catch (e) { console.log('bad ' + e.name); }
+              w.location = 'javascript:void(0)';
+              setTimeout(() => { show('kept ' + loads, b); console.log('finished'); }, 300);
+            };</script>)HTML");
+    });
+    for (const bool headless : {true, false}) {
+        Browser b(800, 600, headless);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/")));
+        const std::string got = console_until(b, "\nfinished\n");
+        for (const char* line : {"at once ?0", "href: /inner?1 doc1", "location: /inner?2 doc2", "assign: /inner?3 doc3", "replace: /inner?4 doc4", "search: /inner?5 doc5", "document: /inner?6 doc6",
+                                 "inside: /inner?7 doc7", "timer: /inner?8 doc8", "reload: /inner?8 doc8", "same address: /inner?8 doc8", "pathname: /other?8 other /other?8", "address of the page: /?9 other /?9",
+                                 "blank: /inner?b docb", "last: /inner?last doclast", "text: /inner?c docc", "hashchange #x", "hashchange #y", "bad SyntaxError", "kept 0: /inner?last# doclast!", "finished"})
+            CHECK(line_in(got, line));
+    }
+}
+
 // fetch() and XMLHttpRequest of a page on 127.0.0.1 to a server on localhost
 void test_page_fetch() {
     TestServer other(cors_site);
@@ -4736,6 +4783,7 @@ void run_net_tests() {
     test_location_assignment();
     test_frame_navigation_targets();
     test_blank_navigation_owner();
+    test_frame_location();
     test_blank_link_owner();
     test_page_fetch();
     test_resource_entries();

@@ -242,7 +242,7 @@ void init_frame_windows(DomBridge* b) {
         if (!frame->iframe_doc) return JS_UNDEF;
         return in_runtime(br, frame->iframe_doc.get()) && is_iframe_same_origin(br, frame) ? JS_UNDEF : fromNum(enter_window(*br->engine, frame));
     });
-    // (window, url, replace)
+    // (window, url, replace, reload)
     hook("__brwsr_window_navigate", [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || br->detached || argc < 2) return JS_UNDEF;
@@ -250,7 +250,7 @@ void init_frame_windows(DomBridge* b) {
         const std::string url = r->toString(a[1]);
         const bool replace = argc > 2 && isTruthy(a[2]);
         if (!window_open(*br->engine, w)) return JS_UNDEF;
-        navigate_window(br, w, url, replace, false);
+        navigate_window(br, w, url, replace, argc > 3 && isTruthy(a[3]));
         return JS_UNDEF;
     });
 

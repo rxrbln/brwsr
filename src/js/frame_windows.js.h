@@ -51,11 +51,14 @@ R"JS(
     });
     return proxy;
   }
-  function _navigateWindow(w, url, replace) {
-    let next;
-    try { next = new G.URL(String(url), (G.document && G.document.baseURI) || _loc.href); }
+  // As the document of the running script sees it
+  function _navigationUrl(url) {
+    try { return new G.URL(String(url), _scriptDocument().baseURI || _loc.href).href; }
     catch (_) { throw new G.DOMException("Failed to navigate: '" + url + "' is not a valid URL.", 'SyntaxError'); }
-    if (next.protocol !== 'javascript:') _windowNavigate(w, next.href, !!replace);
+  }
+  function _navigateWindow(w, url, replace) {
+    const next = _navigationUrl(url);
+    if (!next.startsWith('javascript:')) _windowNavigate(w, next, !!replace);
   }
   function _farWindow(w) {
     let win = _farWindows.get(w);

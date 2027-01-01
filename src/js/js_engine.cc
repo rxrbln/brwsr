@@ -9756,9 +9756,7 @@ R"JS(
     if (!d) return null;
     const existing = _iframeState.get(iframe);
     if (existing && existing.doc === d) {
-      if (urlOverride && existing.loc) {
-        existing.loc.href = String(urlOverride);
-      }
+      if (urlOverride) existing.place(String(urlOverride));
       return existing.win;
     }
     if (existing) {
@@ -9768,11 +9766,11 @@ R"JS(
     }
     const locUrl = String(urlOverride || _H.__brwsr_frame_address(iframe) || (iframe.hasAttribute('srcdoc') ? 'about:srcdoc' : iframe.src || 'about:blank'));
     let iloc = parseUrlParts(locUrl);
-    // The browser scrolls to a place in the frame; an address that it sets itself comes without an event
-    const iGo = (url, isHash) => {
-      const prev = iloc, next = parseUrlParts(String(url), String(url).startsWith('#') ? prev.href : d.baseURI);
+    // The browser scrolls to a place in the document, for everything else it loads a new one
+    const iGo = (url, replace) => {
+      const prev = iloc, next = parseUrlParts(_navigationUrl(url));
+      if (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0]) return _navigateWindow(_windowNumber(iframe), next.href, replace);
       iloc = next;
-      if (!isHash && (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0])) return;
       if (_H.__brwsr_frame_fragment(iframe, next.hash) && next.href !== prev.href)
         iwinProxy.dispatchEvent(_own('HashChangeEvent', 'hashchange', { oldURL: prev.href, newURL: next.href }));
     };
@@ -9784,19 +9782,19 @@ R"JS(
       get hostname() { return iloc.hostname; },
       get port() { return iloc.port; },
       get pathname() { return iloc.pathname; },
-      set pathname(v) { iloc = parseUrlParts(_urlWith(iloc.href, 'pathname', String(v))); },
+      set pathname(v) { iGo(_urlWith(iloc.href, 'pathname', String(v))); },
       get search() { return iloc.search; },
-      set search(v) { iloc = parseUrlParts(_urlWith(iloc.href, 'search', String(v))); },
+      set search(v) { iGo(_urlWith(iloc.href, 'search', String(v))); },
       get hash() { return iloc.hash; },
       set hash(v) {
         const href = _urlWith(iloc.href, 'hash', String(v) || '#');
-        if (parseUrlParts(href).hash !== iloc.hash) iGo(href, true);
+        if (parseUrlParts(href).hash !== iloc.hash) iGo(href);
       },
       get origin() { return iloc.origin; },
       get ancestorOrigins() { return _ancestorOrigins(iloc, iframe); },
       assign(u) { iGo(u); },
-      replace(u) { iGo(u); },
-      reload() {},
+      replace(u) { iGo(u, true); },
+      reload() { if (iloc.protocol !== 'about:') _windowNavigate(_windowNumber(iframe), iloc.href, true, true); },
       toString() { return iloc.href; }
     };
     let iHistLen = 1, iHistState = null;
@@ -9824,7 +9822,8 @@ R"JS(
     const _frameEval = { eval(x) { return typeof x === 'string' ? _evalHere(x) : x; } }.eval;
     const own = { __proto__: _frameBase || (_frameBase = _makeFrameBase()),
       document: d,
-      location: ilocObj,
+      get location() { return ilocObj; },
+      set location(v) { ilocObj.href = v; },
       history: iHist,
       performance: null,
       customElements: iCe,
@@ -9981,11 +9980,11 @@ R"JS(
     own.frames = iwinProxy;
     try {
       d._defaultView = iwinProxy;
-      d.location = ilocObj;
+      Object.defineProperty(d, 'location', { get() { return ilocObj; }, set(v) { ilocObj.href = v; }, enumerable: true, configurable: true });
       d._frameLocation = ilocObj;
       if (!d._readyState) d._readyState = 'complete';
     } catch (_) {}
-    _iframeState.set(iframe, { win: iwinProxy, own, doc: d, loc: ilocObj });
+    _iframeState.set(iframe, { win: iwinProxy, own, doc: d, place(url) { iloc = parseUrlParts(url); } });
     return iwinProxy;
   }
   if (typeof _H.__brwsr_register_iframe_factory === 'function') {
