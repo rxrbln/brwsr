@@ -1811,6 +1811,8 @@ void test_referrer() {
     const FileServer server({
         {"/doc", doc}, {"/next", doc},
         {"/hidden", {"text/html\r\nReferrer-Policy: no-referrer", "<iframe id=f></iframe><a id=plain href='/next?4'>a</a><a id=own referrerpolicy=unsafe-url href='/next?5'>a</a>"}},
+        {"/outer", {"text/html", "<script>var got = {}; onmessage = e => { for (const f of document.querySelectorAll('iframe')) if (f.contentWindow === e.source) got[f.id] = e.data }</script>" +
+                                     frame("same", "src=/doc") + frame("cross", "src=" + other.origin + "/doc") + frame("none", "referrerpolicy=no-referrer src=/doc") + frame("text", inner) + frame("blank", "")}},
         {"/page", {"text/html", "<script>const got = {}; onmessage = e => { for (const f of document.querySelectorAll('iframe')) if (f.contentWindow === e.source) got[f.id] = e.data }</script>" +
                                     frame("same", "src=/doc") + frame("cross", "src=" + other.origin + "/doc") + frame("origin", "referrerpolicy=origin src=/doc") +
                                     frame("none", "referrerpolicy=no-referrer src=/doc") + frame("full", "referrerpolicy=unsafe-url src=" + other.origin + "/doc") +
@@ -1838,6 +1840,20 @@ void test_referrer() {
         CHECK(expect(std::string("got.") + id, want));
     CHECK(expect("document.getElementById('blank').contentDocument.referrer", page + "#part"));
     CHECK(expect("document.implementation.createHTMLDocument('').referrer", ""));
+
+    // Frames in a frame: the document around them counts, not the page
+    b.navigate(server.origin + "/hidden");
+    js("document.getElementById('f').src = '/outer?b=2'");
+    const std::string outer = server.origin + "/outer?b=2", window = "document.getElementById('f').contentWindow";
+    for (int i = 0; i < 1000 && js("Object.keys(" + window + ".got || {}).length") != "4"; ++i) {
+        b.tick_frame(true, 0.016f);
+        b.update();
+        ::usleep(2000);
+    }
+    CHECK(expect(window + ".document.referrer", ""));
+    for (const auto& [id, want] : std::initializer_list<std::pair<const char*, std::string>>{{"same", outer}, {"cross", root}, {"none", ""}, {"text", root}})
+        CHECK(expect(window + ".got." + id, want));
+    CHECK(expect(window + ".document.getElementById('blank').contentDocument.referrer", outer));
 
     auto follow = [&](const std::string& code) {
         js(code);
