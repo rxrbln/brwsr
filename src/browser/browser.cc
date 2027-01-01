@@ -4866,6 +4866,13 @@ static bool blocks_parser(const Document::InsertedScript& s) {
     return n && n->parser_inserted && !s.is_module && !(s.has_src && (n->has_attr("async") || n->has_attr("defer")));
 }
 
+static std::vector<Document::InsertedScript> take_scripts(Document& doc, bool blocking_only) {
+    std::vector<Document::InsertedScript> now, later;
+    for (auto& s : std::exchange(doc.inserted_scripts, {})) (!blocking_only || blocks_parser(s) ? now : later).push_back(std::move(s));
+    doc.inserted_scripts = std::move(later);
+    return now;
+}
+
 static void take_base(const Document& doc, const Url& url, Url& base_url) {
     const std::string_view href = find_first_base_href(doc.root.get());
     if (href.empty()) return;
@@ -5122,13 +5129,8 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
             }
             return true;
         });
-        auto scripts = std::exchange(_doc->inserted_scripts, {});
-        if (blocking_only) {
-            const auto later = std::stable_partition(scripts.begin(), scripts.end(), blocks_parser);
-            _doc->inserted_scripts.assign(later, scripts.end());
-            scripts.erase(later, scripts.end());
-            if (sync_stylesheets()) _doc->mark_dirty(); // those before a script block it
-        }
+        const auto scripts = take_scripts(*_doc, blocking_only);
+        if (blocking_only && sync_stylesheets()) _doc->mark_dirty(); // those before a script block it
         for (size_t si = 0; si < scripts.size(); ++si) {
             const auto& s = scripts[si];
             Node* node = s.node;
@@ -6778,9 +6780,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
         const Url iframe_base_url = sit0->second.base_url.valid ? sit0->second.base_url : sit0->second.url;
 
         const std::shared_ptr<Document> doc = cur_n->iframe_doc;
-        auto scripts = std::exchange(doc->inserted_scripts, {});
-        if (blocking_only) doc->inserted_scripts.assign(std::stable_partition(scripts.begin(), scripts.end(), blocks_parser), scripts.end());
-        scripts.resize(scripts.size() - (blocking_only ? doc->inserted_scripts.size() : 0));
+        auto scripts = take_scripts(*doc, blocking_only);
         if (scripts.empty()) break;
 
         // HTML5 §4.12.1.1: classic scripts first, then defer/module, then async

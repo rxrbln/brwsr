@@ -1925,10 +1925,29 @@ JSVal script_running_in(DomBridge* br, const Node* root) {
     return script && root && script->owner_doc && script->owner_doc->root.get() == root ? wrap_node(br, script) : JS_NULL;
 }
 
-// Null before the parser has come to it
-Node* body_element(const Document& doc) {
-    Node* body = doc.body();
-    return body && body != doc.document_element() ? body : nullptr;
+JSVal get_document_body(JSRuntime* r, JSVal th, const JSVal*, u32) {
+    auto* br = get_bridge(r);
+    return br ? wrap_node(br, child_of_html(document_root(r, br, th), {"body", "frameset"})) : JS_NULL;
+}
+
+// HTML 3.1.5: also where no body is yet, which scripts in the head do
+JSVal set_document_body(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
+    auto* br = get_bridge(r);
+    Node* root = br ? document_root(r, br, th) : nullptr;
+    const Node* made = root && argc ? unwrap_node(r, a[0]) : nullptr;
+    if (!root || !argc || (!made && !isNullish(a[0])) || (made && !made->is_element())) r->throwTypeError("Failed to set the 'body' property on 'Document': The value is not of type 'HTMLElement'.");
+    Node* html = root->first_element_child();
+    if (!html || !made || (made->tag != "body" && made->tag != "frameset"))
+        r->throwVal(makeDomError(r, "HierarchyRequestError", "Failed to set the 'body' property on 'Document': The new element must be a 'BODY' or 'FRAMESET' element in a document."));
+    Node* old = child_of_html(root, {"body", "frameset"});
+    if (old == made) return JS_UNDEF;
+    JSVal v[4] = {a[0], old ? wrap_node(br, old) : JS_UNDEF, wrap_node(br, html), JS_UNDEF};
+    GcFrame gf{r->gcTop, v, 4};
+    r->gcTop = &gf;
+    v[3] = r->getProp(v[2], r->internProp(old ? "replaceChild" : "appendChild"));
+    r->call(v[3], v[2], v, old ? 2 : 1);
+    r->gcTop = gf.prev;
+    return JS_UNDEF;
 }
 
 JSVal make_native_fn(JSRuntime* rt, JSNativeFn fn, const char* name, bool pin = false) {
@@ -4711,6 +4730,10 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.view = (init && init.view) || G;
       this.detail = (init && init.detail) || 0;
     }
+    initUIEvent(type, bubbles, cancelable, view, detail) {
+      this.initEvent(type, bubbles, cancelable);
+      this.view = view || null; this.detail = detail | 0;
+    }
   }
   class MouseEvent extends UIEvent {
     constructor(type, init) {
@@ -4728,6 +4751,14 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.ctrlKey = !!o.ctrlKey; this.shiftKey = !!o.shiftKey;
       this.altKey = !!o.altKey; this.metaKey = !!o.metaKey;
       this.relatedTarget = o.relatedTarget || null;
+    }
+    initMouseEvent(type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {
+      this.initUIEvent(type, bubbles, cancelable, view, detail);
+      this.screenX = screenX | 0; this.screenY = screenY | 0;
+      this.clientX = clientX | 0; this.clientY = clientY | 0;
+      this.pageX = this.clientX + (G.scrollX || 0); this.pageY = this.clientY + (G.scrollY || 0);
+      this.ctrlKey = !!ctrlKey; this.altKey = !!altKey; this.shiftKey = !!shiftKey; this.metaKey = !!metaKey;
+      this.button = button | 0; this.relatedTarget = relatedTarget || null;
     }
     get x() { return this.clientX || 0; }
     get y() { return this.clientY || 0; }
@@ -4770,6 +4801,11 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.ctrlKey = !!o.ctrlKey; this.shiftKey = !!o.shiftKey;
       this.altKey = !!o.altKey; this.metaKey = !!o.metaKey;
       this.repeat = !!o.repeat;
+    }
+    initKeyboardEvent(type, bubbles, cancelable, view, key, location, ctrlKey, altKey, shiftKey, metaKey) {
+      this.initUIEvent(type, bubbles, cancelable, view, 0);
+      this.key = key === undefined ? '' : String(key); this.location = location >>> 0;
+      this.ctrlKey = !!ctrlKey; this.altKey = !!altKey; this.shiftKey = !!shiftKey; this.metaKey = !!metaKey;
     }
   }
   class FocusEvent extends UIEvent {
@@ -4822,6 +4858,11 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.data = o.data !== undefined ? o.data : null;
       this.origin = o.origin || ''; this.source = o.source || null; this.ports = o.ports || [];
     }
+    initMessageEvent(type, bubbles, cancelable, data, origin, lastEventId, source, ports) {
+      this.initEvent(type, bubbles, cancelable);
+      this.data = data === undefined ? null : data; this.origin = origin === undefined ? '' : String(origin);
+      this.lastEventId = lastEventId === undefined ? '' : String(lastEventId); this.source = source || null; this.ports = Array.from(ports || []);
+    }
   }
   class StorageEvent extends G.Event {
     constructor(type, init) {
@@ -4830,6 +4871,12 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.key = o.key ?? null; this.oldValue = o.oldValue ?? null;
       this.newValue = o.newValue ?? null; this.url = o.url || '';
       this.storageArea = o.storageArea || null;
+    }
+    initStorageEvent(type, bubbles, cancelable, key, oldValue, newValue, url, storageArea) {
+      this.initEvent(type, bubbles, cancelable);
+      const text = (v) => v === undefined || v === null ? null : String(v);
+      this.key = text(key); this.oldValue = text(oldValue); this.newValue = text(newValue);
+      this.url = url === undefined ? '' : String(url); this.storageArea = storageArea || null;
     }
   }
   class AnimationEvent extends G.Event {
@@ -5029,6 +5076,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   class CompositionEvent extends UIEvent {
     constructor(type, init) { super(type, init); this.data = (init && init.data) || ''; }
+    initCompositionEvent(type, bubbles, cancelable, view, data) { this.initUIEvent(type, bubbles, cancelable, view, 0); this.data = data === undefined ? '' : String(data); }
   }
   class ProgressEvent extends G.Event {
     constructor(type, init) {
@@ -13710,14 +13758,15 @@ R"JS(
         this.detail = detail !== undefined ? detail : null;
       };
     }
-    Document.prototype.createEvent = function(iface) {
-      const k = String(iface || '').toLowerCase();
-      if (k === 'customevent' && typeof G.CustomEvent === 'function') return new G.CustomEvent('');
-      if ((k === 'mouseevent' || k === 'mouseevents') && typeof G.MouseEvent === 'function') return new G.MouseEvent('');
-      if ((k === 'uievent' || k === 'uievents') && typeof G.UIEvent === 'function') return new G.UIEvent('');
-      if ((k === 'keyboardevent' || k === 'keyevents') && typeof G.KeyboardEvent === 'function') return new G.KeyboardEvent('');
-      const ev = new G.Event('');
-      ev.initCustomEvent = function(t, b, c, d) { this.type = String(t || ''); this.bubbles = !!b; this.cancelable = !!c; this.detail = d !== undefined ? d : null; };
+    // DOM 4.5, createEvent(): the names it knows and their interfaces
+    const _legacyEvents = { event: 'Event', events: 'Event', htmlevents: 'Event', svgevents: 'Event', uievents: 'UIEvent', mouseevents: 'MouseEvent', textevent: 'CompositionEvent' };
+    for (const C of ['BeforeUnloadEvent', 'CompositionEvent', 'CustomEvent', 'DeviceMotionEvent', 'DeviceOrientationEvent', 'DragEvent', 'FocusEvent', 'HashChangeEvent', 'KeyboardEvent',
+                     'MessageEvent', 'MouseEvent', 'StorageEvent', 'TouchEvent', 'UIEvent', 'WheelEvent']) _legacyEvents[C.toLowerCase()] = C;
+    Document.prototype.createEvent = function createEvent(iface) {
+      const name = String(iface).toLowerCase(), C = Object.hasOwn(_legacyEvents, name) && G[_legacyEvents[name]];
+      if (!C || (name === 'touchevent' && !_coarse)) throw new G.DOMException("Failed to execute 'createEvent' on 'Document': The provided event type ('" + iface + "') is invalid.", 'NotSupportedError');
+      const ev = new C('');
+      if (ev instanceof UIEvent) ev.view = null;
       return ev;
     };
     // Names that the source of an on<type> attribute does not find in its element or document
@@ -20496,17 +20545,8 @@ static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n) 
         for (const auto& ch : html->children) if (ch->is_element() && ch->tag == "head") return wrap_node(b2, ch.get());
         return JS_NULL;
     });
-    def_get("body", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
-        auto* b2 = get_bridge(rr);
-        Node* rn = unwrap_node(rr, th);
-        if (!b2 || !rn) return JS_NULL;
-        Node* html = nullptr;
-        for (const auto& ch : rn->children) if (ch->is_element() && ch->tag == "html") { html = ch.get(); break; }
-        if (!html) html = rn->first_element_child();
-        if (!html) return JS_NULL;
-        for (const auto& ch : html->children) if (ch->is_element() && ch->tag == "body") return wrap_node(b2, ch.get());
-        return JS_NULL;
-    });
+    r->defineAccessor(dobj, r->internProp("body"), make_native_fn(r, get_document_body, "body"), false);
+    r->defineAccessor(dobj, r->internProp("body"), make_native_fn(r, set_document_body, "body"), true);
     def_get("currentScript", [](JSRuntime* rr, JSVal th, const JSVal*, u32) -> JSVal {
         auto* b2 = get_bridge(rr);
         return b2 ? script_running_in(b2, unwrap_node(rr, th)) : JS_NULL;
@@ -21656,11 +21696,7 @@ void init_dom_bindings(DomBridge* b) {
             return JS_UNDEF;
         });
 
-    def_acc(b->doc_obj, "body",
-        [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
-            auto* br = get_bridge(r);
-            return (br && br->doc) ? wrap_node(br, body_element(*br->doc)) : JS_NULL;
-        }, nullptr);
+    def_acc(b->doc_obj, "body", get_document_body, set_document_body);
 
     def_acc(b->doc_obj, "head",
         [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
@@ -26244,26 +26280,7 @@ void init_dom_bindings(DomBridge* b) {
                 if (get_fn) rt->defineAccessor(doc_proto, pid, make_native_fn(rt, get_fn, name), false);
                 if (set_fn) rt->defineAccessor(doc_proto, pid, make_native_fn(rt, set_fn, name), true);
             };
-            def_doc_acc("body",
-                [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-                    auto* br = get_bridge(r);
-                    if (Node* root = inert_root(r, br, th)) return wrap_node(br, child_of_html(root, {"body", "frameset"}));
-                    return (br && br->doc) ? wrap_node(br, body_element(*br->doc)) : JS_NULL;
-                },
-                [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
-                    auto* br = get_bridge(r);
-                    Node* root = inert_root(r, br, th);
-                    Node* html = root ? root->first_element_child() : nullptr;
-                    if (!html || argc == 0 || !unwrap_node(r, a[0])) return JS_UNDEF;
-                    Node* old = child_of_html(root, {"body", "frameset"});
-                    JSVal v[4] = {a[0], old ? wrap_node(br, old) : JS_UNDEF, wrap_node(br, html), JS_UNDEF};
-                    GcFrame gf{r->gcTop, v, 4};
-                    r->gcTop = &gf;
-                    v[3] = r->getProp(v[2], r->internProp(old ? "replaceChild" : "appendChild"));
-                    r->call(v[3], v[2], v, old ? 2 : 1);
-                    r->gcTop = gf.prev;
-                    return JS_UNDEF;
-                });
+            def_doc_acc("body", get_document_body, set_document_body);
             def_doc_acc("head",
                 [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
                     auto* br = get_bridge(r);

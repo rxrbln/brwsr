@@ -281,6 +281,49 @@ void test_markup_stops_at_scripts() {
     }
 }
 
+// HTML 3.1.5: a script in the head may make the body; the consent pages of web.de send a form from it
+void test_body_setter() {
+    const std::string page = "<!doctype html><html><head><script>var log = [document.body]; const fails = f => { try { f(); return 'no'; } catch (e) { return e.name; } };"
+                             "log.push(fails(() => { document.body = document.createElement('p'); }), fails(() => { document.body = null; }));"
+                             "const made = document.createElement('body'); made.id = 'made'; document.body = made; log.push(document.body === made, made.parentNode === document.documentElement);"
+                             "const next = document.createElement('body'); next.id = 'next'; document.body = next; document.body = next;"
+                             "log.push(document.body.id, made.isConnected, document.querySelectorAll('body').length);</script></head><body class=real><p>x</p></body></html>";
+    const char* want = ",HierarchyRequestError,HierarchyRequestError,true,true,next,false,1";
+    Browser b(800, 600, true);
+    std::string res;
+    b.load_html(page, Url::parse("http://127.0.0.1:1/page"));
+    CHECK(b.js_engine().eval("log.join()", &res) && res == want);
+    if (res != want) std::fprintf(stderr, "  page: %s\n", res.c_str());
+    b.load_html("<body><iframe id=f></iframe></body>", Url::parse("http://127.0.0.1:1/page"));
+    CHECK(b.js_engine().eval("const d = document.getElementById('f').contentDocument, n = d.createElement('body'); n.id = 'n'; d.body = n; [d.body.id, d.querySelectorAll('body').length, document.body.id].join()", &res) && res == "n,1,");
+    CHECK(b.js_engine().eval("const k = document.implementation.createHTMLDocument('t'), m = k.createElement('body'); m.id = 'm'; k.body.remove(); k.body = m; k.body.id", &res) && res == "m");
+}
+
+// The old methods that fill an event of createEvent() (DOM 4.5, UI Events, HTML)
+void test_init_events() {
+    Browser b(800, 600, true);
+    b.load_html("<body></body>", Url::parse("http://127.0.0.1:1/page"));
+    const std::pair<const char*, const char*> cases[] = {
+        {"const e = document.createEvent('UIEvents'); e.initUIEvent('resize', true, false, window, 3); let n = 0; document.body.addEventListener('resize', () => n++, { once: true }); document.body.dispatchEvent(e);"
+         "return [e.type, e.bubbles, e.cancelable, e.view === window, e.detail, n].join()", "resize,true,false,true,3,1"},
+        {"const e = document.createEvent('MouseEvents'); e.initMouseEvent('click', true, true, window, 1, 10, 20, 30, 40, true, false, true, false, 2, document.body);"
+         "return [e.type, e.detail, e.screenX, e.screenY, e.clientX, e.clientY, e.x, e.ctrlKey, e.altKey, e.shiftKey, e.metaKey, e.button, e.relatedTarget === document.body].join()", "click,1,10,20,30,40,30,true,false,true,false,2,true"},
+        {"const e = document.createEvent('KeyboardEvent'); e.initKeyboardEvent('keydown', true, true, window, 'a', 1, false, true); return [e.type, e.key, e.location, e.ctrlKey, e.altKey, e.shiftKey].join()", "keydown,a,1,false,true,false"},
+        {"const e = document.createEvent('MessageEvent'); e.initMessageEvent('message', false, false, 5, 'http://a', 'i'); return [e.type, e.data, e.origin, e.lastEventId, e.source, e.ports.length].join()", "message,5,http://a,i,,0"},
+        {"const e = document.createEvent('StorageEvent'); e.initStorageEvent('storage', false, false, 'k', null, 'v', 'http://a'); return [e.key, e.oldValue, e.newValue, e.url, e.storageArea].join()", "k,,v,http://a,"},
+        {"const e = document.createEvent('CompositionEvent'); e.initCompositionEvent('compositionend', true, true, window, 'x'); return [e.type, e.data].join()", "compositionend,x"},
+        {"const kind = n => { try { return Object.prototype.toString.call(document.createEvent(n)).slice(8, -1); } catch (e) { return e.name; } };"
+         "return ['HTMLEvents', 'Events', 'customevent', 'TouchEvent', 'FocusEvent', 'hashchangeevent', 'DragEvent', 'SVGEvents', 'PointerEvent', 'x', undefined].map(kind).join()",
+         "Event,Event,CustomEvent,NotSupportedError,FocusEvent,HashChangeEvent,DragEvent,Event,NotSupportedError,NotSupportedError,NotSupportedError"},
+    };
+    for (const auto& [code, want] : cases) {
+        std::string res, err;
+        const bool ok = b.js_engine().eval("(() => { " + std::string(code) + " })()", &res, &err);
+        if (!ok || res != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", res.c_str(), err.c_str(), want);
+        CHECK(ok && res == want);
+    }
+}
+
 } // namespace
 
 void run_script_tests() {
@@ -289,4 +332,6 @@ void run_script_tests() {
     test_scripts_from_strings();
     test_script_policy();
     test_policy_in_the_middle();
+    test_body_setter();
+    test_init_events();
 }
