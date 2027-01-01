@@ -1956,8 +1956,8 @@ std::vector<ShapedGlyph> FontEngine::shape_text(std::string_view text, FontFamil
     return _impl->shape_locked(text, fam, size_px, weight, italic, families, flow);
 }
 
-void space_glyphs(std::vector<ShapedGlyph>& glyphs, std::string_view text, const TextSpacing& spacing, float scale) {
-    if (!spacing.any() || glyphs.empty()) return;
+float space_glyphs(std::vector<ShapedGlyph>& glyphs, std::string_view text, const TextSpacing& spacing, float scale) {
+    if (!spacing.any() || glyphs.empty()) return 0.0f;
     std::vector<size_t> order(glyphs.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return glyphs[a].at < glyphs[b].at; });
@@ -1976,6 +1976,7 @@ void space_glyphs(std::vector<ShapedGlyph>& glyphs, std::string_view text, const
         glyphs[i].x += moved;
         moved += more[i];
     }
+    return moved;
 }
 
 struct FontEngine::Cluster {

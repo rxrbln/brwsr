@@ -281,6 +281,9 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack);
 // Names in quotes or of identifiers, with a comma between them
 bool is_font_family_list(std::string_view val);
+// Values outside of style sheets, as the canvas takes them: a list of filter functions, and one number with a unit, which `text` gets as it is read back
+bool parse_css_filter(std::string_view val, float font_px, float vw, float vh, FilterList& out);
+bool parse_css_dimension(std::string_view val, float font_px, float vw, float vh, float& px, std::string& text);
 std::string font_family_list_text(std::string_view val);
 std::string font_face_family(std::string_view val); // of @font-face, as it is looked up; empty if invalid
 struct ComputedStyle;

@@ -8193,6 +8193,24 @@ std::string font_face_family(std::string_view val) {
     return families.size() == 1 ? normalize_font_family_name(families[0].name) : std::string();
 }
 
+bool parse_css_filter(std::string_view val, float font_px, float vw, float vh, FilterList& out) {
+    out.clear();
+    return !trim_view(val).empty() && parse_filter_list(val, out, Color::black(), font_px, 16.0f, vw, vh);
+}
+
+bool parse_css_dimension(std::string_view val, float font_px, float vw, float vh, float& px, std::string& text) {
+    val = trim_view(val);
+    float number = 0.0f;
+    const size_t at = scan_css_number(val, number);
+    Length l;
+    if (at == 0 || at == val.size() || val[at] == '%' || !parse_length(val, l, font_px, 16.0f, vw, vh) || l.unit == Length::Unit::Fr) return false;
+    px = l.resolve(0.0f, font_px, 16.0f, vw, vh);
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%g", static_cast<double>(number));
+    text = buf + ascii_lower(val.substr(at));
+    return true;
+}
+
 void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack) {
     const std::vector<FamilyName> families = family_names(val);

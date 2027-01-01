@@ -65,7 +65,7 @@ template <class Run> TextFont text_font(const Run& r) {
 }
 
 // Adds letter and word spacing to the places of the glyphs of the text, `scale` pixels for one of CSS
-void space_glyphs(std::vector<ShapedGlyph>& glyphs, std::string_view text, const TextSpacing& spacing, float scale = 1.0f);
+float space_glyphs(std::vector<ShapedGlyph>& glyphs, std::string_view text, const TextSpacing& spacing, float scale = 1.0f);
 
 struct GlyphBitmap {
     int width = 0;

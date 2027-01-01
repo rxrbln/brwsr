@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/color.h"
+#include "css/filter_ops.h"
 #include "gfx/font.h"
 #include "gfx/gradient_ramp.h"
 #include "gfx/image.h"
@@ -98,6 +99,16 @@ public:
     void set_font(FontFamily family, std::shared_ptr<const FontFamilyList> families, float size, int weight, bool italic) {
         _state.font_family = family, _state.font_families = std::move(families), _state.font_size = size, _state.font_weight = weight, _state.font_italic = italic;
     }
+    // Size of the page for units like vw in the next two
+    void set_viewport(float w, float h) { _vw = w, _vh = h; }
+    // A list of CSS filter functions; false for an invalid one, which leaves the old list
+    bool set_filter(std::string_view css);
+    // A length with its unit, and as it is read back; em follows the font
+    bool set_letter_spacing(std::string_view css, std::string& text) { return set_spacing(_state.letter_css, css, text); }
+    bool set_word_spacing(std::string_view css, std::string& text) { return set_spacing(_state.word_css, css, text); }
+    void set_kerning(bool on) { _state.kerning = on, update_font(); }
+    bool set_font_stretch(std::string_view word);
+    void set_direction(bool right) { _state.flow = {right ? TextDirection::FromRight : TextDirection::FromLeft}, _state.start_right = right; }
     void set_text_align(std::string_view align);
     void set_run(const TextSpacing& spacing, TextFlow flow) { _state.spacing = spacing, _state.flow = flow; }
     void set_text_baseline(std::string_view baseline);
@@ -178,8 +189,16 @@ private:
         std::string text_baseline = "alphabetic";
         TextSpacing spacing;
         TextFlow flow{TextDirection::FromLeft};
+        bool  start_right = false; // textAlign "start" is the right end
+        bool  kerning = true;
+        float stretch = 100.0f;
+        std::shared_ptr<const FontFamilyList> named; // `font_families` before spacing, kerning and stretch
+        std::string letter_css, word_css, filter_css; // empty for the defaults
+        std::shared_ptr<const FilterList> filter;
     };
 
+    bool set_spacing(std::string& to, std::string_view css, std::string& text);
+    void update_font();
     void mark_mutated();
     void make_writable();
     PixelRect clip_box() const;
@@ -187,6 +206,7 @@ private:
     std::pair<float, float> last_point() const; // in pixels
     void curve_start(float x, float y);
     void paint(const Shape& shape, const PixelRect& bounds, const PaintSource& src);
+    void paint_plain(const Shape& shape, const PixelRect& bounds, const PaintSource& src);
     void composite(const Shape& shape, const PixelRect& area, const PaintSource& src, uint32_t alpha, CanvasComposite op);
     void fill_polys(const std::vector<Subpath>& polys, const Style& style, bool evenodd);
     std::vector<Subpath> outline(const std::vector<Subpath>& polys) const;
@@ -199,6 +219,7 @@ private:
     std::shared_ptr<Image> _img;
     int _req_w = 0;
     int _req_h = 0;
+    float _vw = 0.0f, _vh = 0.0f;
     State _state;
     std::vector<State> _stack;
     size_t _unsaved = 0; // save() calls beyond the limit of the stack

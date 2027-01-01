@@ -13598,7 +13598,8 @@ constexpr const char* kLazyCanvas2D = R"JS(
       lineWidth: 1, lineCap: 'butt', lineJoin: 'miter', miterLimit: 10, lineDash: [], lineDashOffset: 0,
       font: '10px sans-serif', textAlign: 'start', textBaseline: 'alphabetic',
       shadowBlur: 0, shadowColor: 'rgba(0, 0, 0, 0)', shadowOffsetX: 0, shadowOffsetY: 0,
-      imageSmoothingEnabled: true
+      imageSmoothingEnabled: true, filter: 'none', direction: 'inherit', letterSpacing: '0px', wordSpacing: '0px',
+      fontKerning: 'auto', fontStretch: 'normal', textRendering: 'auto'
     };
   }
   const isRule = (r) => r === 'evenodd';
@@ -13672,6 +13673,30 @@ constexpr const char* kLazyCanvas2D = R"JS(
     set textAlign(v) { this._word('textAlign', String(v), ['start', 'end', 'left', 'right', 'center']); }
     get textBaseline() { return this._s.textBaseline; }
     set textBaseline(v) { this._word('textBaseline', String(v), ['top', 'hanging', 'middle', 'alphabetic', 'ideographic', 'bottom']); }
+    get filter() { return this._s.filter; }
+    set filter(v) { if (this._op('filter', String(v), G.innerWidth, G.innerHeight)) this._s.filter = String(v); }
+    _spacing(key, v) { const css = this._op(key, String(v), G.innerWidth, G.innerHeight); if (typeof css === 'string') this._s[key] = css; }
+    get letterSpacing() { return this._s.letterSpacing; }
+    set letterSpacing(v) { this._spacing('letterSpacing', v); }
+    get wordSpacing() { return this._s.wordSpacing; }
+    set wordSpacing(v) { this._spacing('wordSpacing', v); }
+    get direction() { return this._s.direction; }
+    set direction(v) { v = String(v); if (v === 'ltr' || v === 'rtl' || v === 'inherit') this._s.direction = v; }
+    get fontKerning() { return this._s.fontKerning; }
+    set fontKerning(v) { this._word('fontKerning', String(v), ['auto', 'normal', 'none']); }
+    get fontStretch() { return this._s.fontStretch; }
+    set fontStretch(v) { if (this._op('fontStretch', String(v))) this._s.fontStretch = String(v); }
+    get textRendering() { return this._s.textRendering; }
+    set textRendering(v) { this._word('textRendering', String(v), ['auto', 'optimizeSpeed', 'optimizeLegibility', 'geometricPrecision']); }
+    // 'inherit' is the direction of the element at the time of the call
+    _syncDirection() {
+      let d = this._s.direction;
+      if (d === 'inherit') {
+        const el = this._offscreen ? G.document && G.document.documentElement : this._canvas;
+        d = el && el.isConnected ? _H.__brwsr_computed_style(el, 'direction', '') : '';
+      }
+      this._op('direction', d === 'rtl');
+    }
     fillRect(x, y, w, h) { this._syncFill(); this._op('fillRect', +x, +y, +w, +h); }
     clearRect(x, y, w, h) { this._op('clearRect', +x, +y, +w, +h); }
     strokeRect(x, y, w, h) { this._syncStroke(); this._op('strokeRect', +x, +y, +w, +h); }
@@ -13759,6 +13784,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
     }
     getLineDash() { return this._s.lineDash.slice(); }
     measureText(s) {
+      this._syncDirection();
       const m = this._op('measureText', String(s === undefined ? '' : s)) || [0, 0, 0, 0, 0, 0, 0];
       return {
         width: m[0],
@@ -13774,6 +13800,7 @@ constexpr const char* kLazyCanvas2D = R"JS(
     }
     _text(name, s, x, y, max) {
       if (max !== undefined && !(+max > 0)) return;
+      this._syncDirection();
       this._op(name, String(s === undefined ? '' : s), +x, +y, max === undefined ? 0 : +max);
     }
     fillText(s, x, y, max) { this._syncFill(); this._text('fillText', s, x, y, max); }
@@ -21823,6 +21850,30 @@ void init_dom_bindings(DomBridge* b) {
             const Node* frame = n->owner_doc && n->owner_doc->root ? frame_of_document(*br->engine, n->owner_doc->root->id) : nullptr;
             return (cur && cur->set_font(v, frame ? frame->id : 0)) ? JS_TRUE : JS_FALSE;
         }
+        else if (op == "filter" && argc >= 3) {
+            const std::string v = r->toString(a[2]);
+            Canvas2D* cur = canvas_now();
+            if (cur) cur->set_viewport(num(3), num(4));
+            return (cur && !v.empty() && cur->set_filter(v)) ? JS_TRUE : JS_FALSE;
+        }
+        else if ((op == "letterSpacing" || op == "wordSpacing") && argc >= 3) {
+            const std::string v = r->toString(a[2]);
+            Canvas2D* cur = canvas_now();
+            if (cur) cur->set_viewport(num(3), num(4));
+            std::string text;
+            if (!cur || v.empty() || !(op == "letterSpacing" ? cur->set_letter_spacing(v, text) : cur->set_word_spacing(v, text))) return JS_UNDEF;
+            return fromPtr(TAG_STR, r->newString(text));
+        }
+        else if (op == "fontKerning" && argc >= 3) {
+            const std::string v = r->toString(a[2]);
+            if (Canvas2D* cur = canvas_now()) cur->set_kerning(v != "none");
+        }
+        else if (op == "fontStretch" && argc >= 3) {
+            const std::string v = r->toString(a[2]);
+            Canvas2D* cur = canvas_now();
+            return (cur && cur->set_font_stretch(v)) ? JS_TRUE : JS_FALSE;
+        }
+        else if (op == "direction") c->set_direction(argc >= 3 && isTruthy(a[2]));
         else if (op == "textAlign" && argc >= 3) {
             const std::string v = r->toString(a[2]);
             if (Canvas2D* cur = canvas_now()) cur->set_text_align(v);

@@ -219,7 +219,51 @@ bool Canvas2D::set_font(std::string_view css_font, uint32_t scope) {
         own->scope = scope;
         families = std::move(own);
     }
-    _state.font_families = std::move(families);
+    _state.named = std::move(families);
+    // Lengths in em follow the font
+    std::string text;
+    set_spacing(_state.letter_css, std::string(_state.letter_css), text);
+    set_spacing(_state.word_css, std::string(_state.word_css), text);
+    set_filter(std::string(_state.filter_css));
+    return true;
+}
+
+bool Canvas2D::set_spacing(std::string& to, std::string_view css, std::string& text) {
+    float px = 0.0f;
+    if (!css.empty() && !parse_css_dimension(css, _state.font_size, _vw, _vh, px, text)) return false;
+    to = css;
+    (&to == &_state.letter_css ? _state.spacing.letter : _state.spacing.word) = px;
+    update_font();
+    return true;
+}
+
+// Spaced letters make no ligatures, as in CSS
+void Canvas2D::update_font() {
+    const bool ligatures = _state.spacing.letter == 0.0f;
+    _state.font_families = _state.named;
+    if (ligatures && _state.kerning && _state.stretch == 100.0f) return;
+    auto own = _state.named ? std::make_shared<FontFamilyList>(*_state.named) : std::make_shared<FontFamilyList>();
+    own->ligatures = ligatures;
+    own->kerning = _state.kerning;
+    if (_state.stretch != 100.0f) {
+        FontAxes axes = own->axes.get();
+        axes.stretch = _state.stretch;
+        own->axes.set(std::move(axes));
+    }
+    _state.font_families = std::move(own);
+}
+
+bool Canvas2D::set_font_stretch(std::string_view word) {
+    if (word.empty() || word.back() == '%' || !parse_font_stretch(word, _state.stretch)) return false;
+    update_font();
+    return true;
+}
+
+bool Canvas2D::set_filter(std::string_view css) {
+    FilterList list;
+    if (!css.empty() && !parse_css_filter(css, _state.font_size, _vw, _vh, list)) return false;
+    _state.filter_css = css;
+    _state.filter = list.empty() ? nullptr : std::make_shared<const FilterList>(std::move(list));
     return true;
 }
 
@@ -335,7 +379,7 @@ void transform_paths(std::vector<Subpath>& polys, const Affine& m) {
 
 // Colours of a style as rows of premultiplied pixels.
 struct Canvas2D::PaintSource {
-    enum class Kind : uint8_t { Nothing, Solid, Gradient, Image };
+    enum class Kind : uint8_t { Nothing, Solid, Gradient, Image, Pixels };
     Kind kind = Kind::Solid;
     Color color;
     const CanvasShader* shader = nullptr;
@@ -344,6 +388,10 @@ struct Canvas2D::PaintSource {
     ImageSampler sampler;
     Affine inv; // from canvas pixels to the gradient or image
 
+    const uint8_t* pixels = nullptr; // premultiplied, of the place `at` of the canvas
+    PixelRect at;
+
+    PaintSource(const uint8_t* px, const PixelRect& where) : kind(Kind::Pixels), pixels(px), at(where) {}
     explicit PaintSource(Color c) : color(c) { if (c.a == 0) kind = Kind::Nothing; }
 
     PaintSource(const Style& st, const Affine& xf, bool smoothing) : PaintSource(st.color) {
@@ -387,6 +435,8 @@ struct Canvas2D::PaintSource {
         const double u = inv.a * px + inv.c * py + inv.e, v = inv.b * px + inv.d * py + inv.f;
         if (kind == Kind::Image) {
             sampler.row(u, v, inv.a, inv.b, n, out);
+        } else if (kind == Kind::Pixels) {
+            std::memcpy(out, pixels + (static_cast<size_t>(y - at.y0) * static_cast<size_t>(at.x1 - at.x0) + static_cast<size_t>(x0 - at.x0)) * 4u, static_cast<size_t>(n) * 4u);
         } else if (kind == Kind::Gradient) {
             for (int i = 0; i < n; ++i, out += 4) {
                 float t = 0.0f;
@@ -533,7 +583,51 @@ void Canvas2D::composite(const Shape& shape, const PixelRect& area, const PaintS
     });
 }
 
+// The filter works on the shape alone, before its shadow, alpha and place on the canvas
 void Canvas2D::paint(const Shape& shape, const PixelRect& bounds, const PaintSource& src) {
+    if (!_img || !_state.filter || src.kind == PaintSource::Kind::Nothing) { paint_plain(shape, bounds, src); return; }
+    constexpr int64_t kMaxPixels = int64_t{1} << 26;
+    const int far = std::max(_img->width, _img->height);
+    const auto whole = [](float v) { return static_cast<int>(std::ceil(std::clamp(v, -1e8f, 1e8f))); };
+    int m = 0; // how far the filter moves or spreads colour
+    for (const FilterOp& f : *_state.filter) {
+        if (f.kind == FilterOp::Kind::Blur || f.kind == FilterOp::Kind::DropShadow) m += std::min(blur_margin(f.amount), far);
+        if (f.kind == FilterOp::Kind::DropShadow) m += whole(std::max(std::fabs(f.dx), std::fabs(f.dy)));
+        m = std::min(m, int{1} << 28);
+    }
+    PixelRect seen = clip_box();
+    const auto area_of = [&](const PixelRect& view) {
+        const auto grown = [&](const PixelRect& r) { return PixelRect{r.x0 - m, r.y0 - m, r.x1 + m, r.y1 + m}; };
+        return grown(view).intersect(grown(bounds));
+    };
+    const auto too_big = [&](const PixelRect& r) { return !r.empty() && (static_cast<int64_t>(r.x1) - r.x0) * (static_cast<int64_t>(r.y1) - r.y0) > kMaxPixels; };
+    if (_state.shadow_color.a) { // the shadow shows parts of the picture from beside the canvas
+        const int r = std::min(blur_margin(_state.shadow_blur * 0.5f), far), dx = whole(_state.shadow_x), dy = whole(_state.shadow_y);
+        const PixelRect both{std::min(seen.x0, seen.x0 - dx - r), std::min(seen.y0, seen.y0 - dy - r), std::max(seen.x1, seen.x1 - dx + r), std::max(seen.y1, seen.y1 - dy + r)};
+        if (!too_big(area_of(both))) seen = both;
+    }
+    PixelRect area = area_of(seen);
+    for (; m > 0 && too_big(area); area = area_of(seen)) m /= 2;
+    if (area.empty()) area = {0, 0, 0, 0};
+    const size_t w = static_cast<size_t>(area.x1 - area.x0), h = static_cast<size_t>(area.y1 - area.y0);
+    std::vector<uint8_t> px(w * h * 4u), line(w * 4u);
+    if (!px.empty()) {
+        shape(area, [&](int y, int x0, int x1, const uint8_t* cov) {
+            src.row(y, x0, x1 - x0, line.data());
+            uint8_t* to = px.data() + (static_cast<size_t>(y - area.y0) * w + static_cast<size_t>(x0 - area.x0)) * 4u;
+            for (size_t i = 0; i < static_cast<size_t>(x1 - x0) * 4u; ++i) to[i] = div255_round(static_cast<uint32_t>(line[i]) * cov[i / 4u]);
+        });
+        apply_filters(px.data(), static_cast<int>(w), static_cast<int>(h), *_state.filter, 1.0f);
+    }
+    paint_plain([&](const PixelRect& part, const CoverageRow& row) {
+        const PixelRect r = part.intersect(area);
+        if (r.empty()) return;
+        const std::vector<uint8_t> full(static_cast<size_t>(r.x1 - r.x0), uint8_t{255});
+        for (int y = r.y0; y < r.y1; ++y) row(y, r.x0, r.x1, full.data());
+    }, area, PaintSource(px.data(), area));
+}
+
+void Canvas2D::paint_plain(const Shape& shape, const PixelRect& bounds, const PaintSource& src) {
     if (!_img || src.kind == PaintSource::Kind::Nothing) return;
     make_writable();
     {
@@ -804,13 +898,13 @@ Canvas2D::TextRun Canvas2D::layout(std::string_view text, FontEngine& fonts) con
     const float size = std::clamp(_state.font_size, kMinGlyphPx, kMaxGlyphPx);
     run.unit = _state.font_size / size;
     run.glyphs = fonts.shape_text(text, _state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get(), _state.flow);
-    space_glyphs(run.glyphs, text, _state.spacing, 1.0f / run.unit);
     for (const ShapedGlyph& g : run.glyphs) run.width = std::max(run.width, (g.x + g.advance) * run.unit);
+    run.width += space_glyphs(run.glyphs, text, _state.spacing, 1.0f / run.unit) * run.unit;
     run.fm = fonts.metrics(_state.font_family, size, _state.font_weight, _state.font_italic, _state.font_families.get());
     run.fm.ascent *= run.unit;
     run.fm.descent *= run.unit;
     if (_state.text_align == "center") run.shift_x = -run.width * 0.5f;
-    else if (_state.text_align == "right" || _state.text_align == "end") run.shift_x = -run.width;
+    else if (_state.text_align == "right" || _state.text_align == (_state.start_right ? "start" : "end")) run.shift_x = -run.width;
     const std::string& base = _state.text_baseline;
     if (base == "top" || base == "hanging") run.shift_y = run.fm.ascent;
     else if (base == "middle") run.shift_y = (run.fm.ascent - run.fm.descent) * 0.5f;

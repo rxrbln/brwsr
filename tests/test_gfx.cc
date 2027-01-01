@@ -1539,6 +1539,58 @@ void test_canvas_text() {
     CHECK(c.p.out() == "true,true,true,true,bold 60px sans-serif,true");
 }
 
+void test_canvas_text_properties() {
+    Canvas c(R"JS(
+        const fresh = () => { const g = document.createElement('canvas').getContext('2d'); g.font = '20px sans-serif'; return g; };
+        const set = (key, ...values) => { const g = fresh(); return values.map((v) => { g[key] = v; return g[key]; }).join(' '); };
+        out.push(set('letterSpacing', '5px', '2', '10%', 'calc(1px + 2px)', '1E1px', '.50EM', 'normal', '-3pt'));
+        out.push(set('wordSpacing', '1em'), set('direction', 'rtl', 'RTL', 'inherit'), set('fontKerning', 'none', 'x', 'normal'));
+        out.push(set('fontStretch', 'condensed', '75%', 'normal'), set('textRendering', 'geometricPrecision', 'x'));
+        out.push(set('filter', 'blur(2px)', 'nope', '', 'inherit', 'blur(2px) x', 'NONE', 'sepia(1)  blur(1em)'));
+        const near = (a, b) => Math.abs(a - b) < .02, text = 'AVA to x', g = fresh(), w = g.measureText(text).width;
+        const wide = (f) => { g.save(); f(); const m = g.measureText(text); g.restore(); return m; };
+        out.push(near(wide(() => { g.letterSpacing = '5px'; }).width, w + 40), near(wide(() => { g.wordSpacing = '10px'; }).width, w + 20));
+        out.push(near(wide(() => { g.letterSpacing = '1em'; g.font = '40px sans-serif'; }).width, 2 * w + 8 * 40)); // em follows the font
+        out.push(near(g.measureText(text).width, w), wide(() => { g.fontKerning = 'none'; }).width >= w);
+        const left = (f) => wide(f).actualBoundingBoxLeft;
+        out.push(Math.abs(left(() => { g.direction = 'rtl'; }) - w) < 3, Math.abs(left(() => { g.direction = 'rtl'; g.textAlign = 'end'; })) < 3);
+        out.push(Math.abs(left(() => { g.direction = 'rtl'; g.textAlign = 'left'; })) < 3);
+        x.font = '20px sans-serif';
+        const inherited = () => x.measureText('abc').actualBoundingBoxLeft > 20;
+        out.push(inherited()); c.style.direction = 'rtl'; out.push(inherited());
+        x.direction = 'ltr'; out.push(inherited()); x.direction = 'inherit'; out.push(inherited()); c.dir = 'ltr'; c.style.direction = ''; out.push(inherited());
+        x.filter = 'blur(1px)'; x.letterSpacing = '1px'; c.width = 200; out.push(x.filter, x.letterSpacing, x.direction);)JS");
+    CHECK(c.p.out() == "5px 5px 5px 5px 10px 0.5em 0.5em -3pt,1em,rtl rtl inherit,none none normal,condensed condensed normal,geometricPrecision geometricPrecision,"
+                       "blur(2px) blur(2px) blur(2px) blur(2px) blur(2px) NONE sepia(1)  blur(1em),true,true,true,true,true,true,true,true,"
+                       "false,true,false,true,false,none,0px,inherit");
+}
+
+// Chromium's values
+void test_canvas_filter() {
+    Canvas c(R"JS(
+        const cell = (i, f) => { x.save(); x.beginPath(); x.rect(i % 3 * 66, (i / 3 | 0) * 66, 65, 65); x.clip(); x.translate(i % 3 * 66, (i / 3 | 0) * 66); x.fillStyle = '#c03010'; f(); x.restore(); };
+        const box = () => x.fillRect(10, 10, 40, 30);
+        cell(0, () => { x.filter = 'blur(4px)'; box(); });
+        cell(1, () => { x.filter = 'drop-shadow(6px 6px 2px #000)'; box(); });
+        cell(2, () => { x.filter = 'blur(2px)'; x.shadowColor = '#008000'; x.shadowOffsetX = x.shadowOffsetY = 10; box(); });
+        cell(3, () => { x.filter = 'opacity(50%)'; x.globalAlpha = .5; box(); });
+        cell(4, () => { x.fillStyle = '#1060c8'; x.fillRect(0, 0, 65, 65); x.fillStyle = '#c03010'; x.globalCompositeOperation = 'copy'; x.scale(.5, .5); x.filter = 'blur(4px)'; x.fillRect(20, 20, 80, 60); });
+        cell(5, () => { x.filter = 'brightness(50%)'; x.fillStyle = '#fff'; box(); x.clearRect(20, 20, 10, 10); });
+        cell(6, () => { x.filter = 'blur(4px)'; x.fillRect(-40, 10, 60, 30); });
+        cell(7, () => { x.filter = 'invert(1)'; x.shadowColor = '#000'; x.shadowOffsetX = 1000; x.fillRect(-990, 10, 40, 30); });
+        cell(8, () => { x.filter = 'blur(1px)'; x.fillRect(1e6, 0, 10, 10); x.fillRect(0, 0, 0, 0); });
+        cell(8, () => { x.filter = 'opacity(0) drop-shadow(1e9px 0 1e9px red)'; x.shadowColor = '#000'; x.shadowOffsetX = 1e7; x.fillRect(-2e7, 0, 4e7, 60); });)JS");
+    CHECK(c.is(35, 25, 192, 48, 16) && c.is(12, 25, 192, 48, 16, 183, 4) && c.is(8, 25, 192, 48, 16, 93, 4) && c.is(60, 60, 0, 0, 0, 0));
+    CHECK(c.is(66 + 52, 42, 0, 0, 0, 230, 30) && c.at(66 + 56, 46)[3] > 30 && c.is(66 + 30, 25, 192, 48, 16));
+    CHECK(c.is(132 + 12, 25, 192, 48, 16, 223, 5) && c.is(132 + 56, 46, 0, 128, 0, 230, 8)); // the shadow is that of the blurred box
+    CHECK(c.is(30, 66 + 25, 192, 48, 16, 64));
+    CHECK(c.is(66 + 12, 66 + 25, 192, 48, 16, 183, 4) && c.is(66 + 60, 66 + 60, 0, 0, 0, 0));
+    CHECK(c.is(132 + 15, 66 + 15, 127, 127, 127) && c.is(132 + 25, 66 + 25, 0, 0, 0, 0));
+    CHECK(c.is(1, 132 + 25, 192, 48, 16) && c.is(22, 132 + 25, 192, 48, 16, 72, 5));
+    CHECK(c.is(66 + 30, 132 + 25, 0, 0, 0, 255) && c.is(66 + 60, 132 + 25, 0, 0, 0, 0));
+    CHECK(c.is(132 + 30, 132 + 25, 0, 0, 0, 0)); // far away and without much memory
+}
+
 void test_canvas_paths() {
     Canvas c(R"JS(
         const p = new Path2D('M10 10h40v40h-40z');
@@ -3429,6 +3481,8 @@ void run_gfx_tests() {
             test_canvas_shadow();
             test_canvas_paint();
             test_canvas_text();
+            test_canvas_text_properties();
+            test_canvas_filter();
             test_canvas_paths();
             test_canvas_path_failure();
             test_put_image_data_bounds();
