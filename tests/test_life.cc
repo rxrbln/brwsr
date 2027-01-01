@@ -1529,7 +1529,7 @@ void test_wheel_events() {
     // Elements without a box of their own or not where their box says; hidden ones do not count
     for (const auto& [html, page_wide, rects] : {std::tuple<const char*, bool, size_t>{"<p>a <span id=x>text</span></p>", false, 1}, {"<div id=x style='display:contents'><p>a</p></div>", true, 0},
                                                  {"<div id=x style='position:fixed;top:0'>a</div>", true, 1}, {"<div style='display:none'><p id=x>a</p></div>", false, 0},
-                                                 {"<div id=x><div style='position:sticky;top:0'>a</div></div>", true, 1}, {"<div style='transform:rotate(9deg)'><p id=x>a</p></div>", true, 1}}) {
+                                                 {"<div id=x style='height:99px'><div style='position:sticky;top:0'>a</div></div>", true, 1}, {"<div style='transform:rotate(9deg)'><p id=x>a</p></div>", true, 1}}) {
         Page p(std::string("<html><body>") + html + "</body></html>");
         p.eval("document.getElementById('x').addEventListener('wheel', function() {})");
         p.settle();

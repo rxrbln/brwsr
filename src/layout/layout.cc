@@ -7149,12 +7149,13 @@ struct LayoutCtx {
                 const StickyRange x = axis(st.left, st.right, b.x, b.w, area.x + box.mar_l, area.x + area.w - box.mar_r, view.w);
                 const float dx = x.at(view.x) - b.x, dy = y.at(view.y) - b.y;
                 if (dx != 0.0f || dy != 0.0f) offset_tree(box, dx, dy);
-            } else if (y.sticks()) {
+            } else if (y.sticks() && y.max - y.min > 0.01f) { // one that fills its block leaves it to the boxes in it
                 box.sticky = y;
                 box.is_sticky = pinned = true;
             }
         }
-        const bool part = st.display == Display::TableRow || st.display == Display::TableRowGroup;
+        // No containing blocks; an inline box may hold blocks
+        const bool part = st.display == Display::TableRow || st.display == Display::TableRowGroup || st.display == Display::Inline;
         const bool scrolls = has_scroll_overflow(st) && box.node && !box.node->is_root_or_body();
         for (auto& ch : box.children) place_sticky(*ch, part && block ? block : &box, scrolls ? &box : scroller, pinned);
     }

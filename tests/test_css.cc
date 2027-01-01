@@ -2717,6 +2717,15 @@ void test_sticky() {
         all += (all.empty() ? "" : "|") + out;
     }
     CHECK(all == "50 900 30 ,x|10 35 30 h,x|0 35 30 h,x|-220 35 30 ,x");
+
+    b.load_html("<!doctype html><style>body{margin:0}</style><div id=o style='position:sticky;top:0'><p style='margin:0;height:30px'></p><div id=i style='position:sticky;top:5px;height:20px'></div><p style='height:3000px'></p></div>", Url::parse("https://sticky.test/3"));
+    b.update();
+    b.set_scroll_y(500.0f);
+    CHECK(b.js_engine().eval("o.getBoundingClientRect().y + ' ' + i.getBoundingClientRect().y", &out, &err) && out == "-500 5");
+    b.load_html("<!doctype html><style>body{margin:0}</style><div><span><b><div id=i style='position:sticky;top:5px;height:20px'></div></b></span><p style='height:3000px'></p></div>", Url::parse("https://sticky.test/4"));
+    b.update();
+    b.set_scroll_y(500.0f);
+    CHECK(b.js_engine().eval("i.getBoundingClientRect().y", &out, &err) && out == "5");
 }
 
 // An invalid list leaves the one before in place; values are those of Chromium
