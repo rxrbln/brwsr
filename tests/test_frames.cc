@@ -1610,6 +1610,21 @@ void test_named_siblings() {
     CHECK(p.expect(p.eval("x.remove(); [typeof frames['a-1'], 'a-1' in window, frames['c-1'] === y.contentWindow, frames.length].join()"), "undefined,false,true,2"));
 }
 
+// What needs styles only lays out nothing in a frame, a container query does
+void test_frame_styles_without_layout() {
+    Framed p(Framed::box("x", "width=300", "<style>.h{display:none}#q.w{width:70px;color:red}</style><p id=q>a<b>b</b></p>") +
+             Framed::box("y", "width=300", "<style>#o{container-type:inline-size;width:200px}@container (width < 100px){b{display:none}}</style><div id=o><p id=q>a<b>b</b></p></div>"));
+    const auto frame = [&](const char* id) { return p.browser.document()->get_element_by_id(id)->iframe_doc.get(); };
+    p.eval("var q = x.contentDocument.getElementById('q'), css = (e) => e.ownerDocument.defaultView.getComputedStyle(e); q.offsetWidth");
+    CHECK(!frame("x")->dirty_layout);
+    CHECK(p.expect(p.eval("q.lastChild.className = 'h'; q.className = 'w'; [q.innerText, css(q).color, css(q.lastChild).display].join()"), "a,rgb(255, 0, 0),none"));
+    CHECK(frame("x")->dirty_layout);
+    CHECK(p.expect(p.eval("[css(q).width, q.offsetWidth].join()"), "70px,70"));
+    CHECK(!frame("x")->dirty_layout);
+    CHECK(p.expect(p.eval("q.style.width = '50px'; [q.innerText, q.getBoundingClientRect().width].join()"), "a,50"));
+    CHECK(p.expect(p.eval("var o = y.contentDocument.getElementById('o'), t = o.innerText; o.style.width = '90px'; [t, o.innerText, css(o.querySelector('b')).display].join()"), "ab,a,none"));
+}
+
 // CSSOM 6.8: each document has a list of its own, also when a script of another one asks
 void test_frame_style_sheets() {
     Framed p(Framed::box("x", "", "<style>p{color:red}b{top:0}</style><p id=q>x</p><script>var mine = document.styleSheets</script>"));
@@ -1963,6 +1978,7 @@ void run_frame_tests() {
     test_document_open();
     test_frame_window_events();
     test_named_siblings();
+    test_frame_styles_without_layout();
     test_frame_style_sheets();
     test_frame_declarations();
     test_frame_script_address();

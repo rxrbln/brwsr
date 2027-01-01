@@ -1888,8 +1888,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!n->connected) return false;
         // The used width and height come from the layout box
         const bool tracks = prop == "grid-template-columns" || prop == "grid-template-rows";
-        if (prop == "width" || prop == "height" || tracks || prop.starts_with("margin") || prop.starts_with("padding") ||
-            prop == "top" || prop == "right" || prop == "bottom" || prop == "left" || prop.ends_with("transform") || prop.ends_with("-origin")) flush_layout();
+        const bool sized = prop == "width" || prop == "height" || tracks || prop.starts_with("margin") || prop.starts_with("padding") ||
+            prop == "top" || prop == "right" || prop == "bottom" || prop == "left" || prop.ends_with("transform") || prop.ends_with("-origin");
+        if (sized) flush_layout();
         if (_doc->needs_style_recompute() || _styles.empty()) {
             recompute_styles();
             _doc->dirty_paint = true;
@@ -1911,7 +1912,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return compute_boxless_pseudos(doc, n, sheets, env, style_of(flat_parent(n)), root ? root->font_size : 16.0f, cache);
         };
         if (n->owner_doc && n->owner_doc != _doc.get()) {
-            flush_iframe_layout_if_dirty(n);
+            flush_iframe_layout_if_dirty(n, !sized);
             for (const auto& kv : _iframes) {
                 if (kv.second.doc_keepalive.get() == n->owner_doc) {
                     shown = &kv.second.styles;
@@ -2378,7 +2379,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             _doc->dirty_paint = true;
         }
         if (!n->owner_doc || n->owner_doc == _doc.get()) return rendered_text(*n, _styles, out);
-        flush_iframe_layout_if_dirty(n);
+        flush_iframe_layout_if_dirty(n, /*styles_only=*/true);
         for (const auto& [id, frame] : _iframes)
             if (frame.doc_keepalive.get() == n->owner_doc) return rendered_text(*n, frame.styles, out);
         return false;
@@ -7359,7 +7360,8 @@ void Browser::show_blank_frame(Node& frame) {
     _frame_navs.erase(frame.id);
 }
 
-void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
+// styles_only: a layout waits for who needs it, unless the styles depend on the sizes of containers
+void Browser::flush_iframe_layout_if_dirty(Node* target_node, bool styles_only) {
     if (!target_node || !target_node->owner_doc || target_node->owner_doc == _doc.get() || !_doc) return;
     Document* target_doc = target_node->owner_doc;
     if (Node* around = containing_frame(target_doc); around && around->owner_doc != _doc.get()) flush_iframe_layout_if_dirty(around); // its size comes from there
@@ -7385,7 +7387,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
                 restyle_frame(*target_doc, st, menv);
                 target_doc->dirty_layout = target_doc->resources_dirty = true;
             }
-            if (!st.layout || target_doc->dirty_layout) {
+            if ((!st.layout || target_doc->dirty_layout) && (!styles_only || !target_doc->containers.empty())) {
                 layout_frame(*target_doc, st, menv);
                 st.retry_truncated_layout = st.layout && st.layout->truncated;
                 target_doc->dirty_layout = false;

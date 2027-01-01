@@ -424,7 +424,7 @@ private:
     void finish_document_load();
     void render_dirty_iframes();
     size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only = false);
-    void flush_iframe_layout_if_dirty(Node* target_node);
+    void flush_iframe_layout_if_dirty(Node* target_node, bool styles_only = false);
     bool adopt_blank_frame(Node* frame);
     void show_blank_frame(Node& frame);
     struct PendingFrame;
