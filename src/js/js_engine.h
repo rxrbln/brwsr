@@ -350,7 +350,7 @@ public:
     // Runs an inline script that another script inserted, at once; false if its document is not shown
     void set_inline_script_runner(std::function<bool(Node*)> run);
     // document.write(): false if the parser of the document takes no text now
-    void set_markup_writer(std::function<bool(const Document&, std::string_view)> write);
+    void set_markup_writer(std::function<bool(Document&, std::string_view)> write);
     void markup_added(Document& doc, const ParsedNodes& parsed); // tells observers, lists and custom elements
     // Whether the policies of its document let a script run: one with an address, or one with this text
     void set_script_policy(std::function<bool(const Node& script, std::string_view url, std::string_view text)> allows);

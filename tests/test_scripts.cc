@@ -259,16 +259,23 @@ then I SCRIPT,two,SCRIPT,t4,t3,SCRIPT
 )~";
 
 void test_markup_stops_at_scripts() {
+    enum class In { Page, Window, Frame }; // a window shows the page before its scripts run
     for (const auto& [page, want] : {std::pair(kStops, kStopsWant), std::pair(kWritten, kWrittenWant)}) {
-        for (const bool window : {false, true}) { // which shows the page before its scripts run
+        for (const In in : {In::Page, In::Window, In::Frame}) {
             Browser b(1280, 744, true);
             if (!b.js_engine().available()) return;
-            if (window) b.set_progress_callback([](float, bool) {});
-            CHECK(b.load_html(page, Url::parse("https://example.test/stops")));
+            if (in == In::Window) b.set_progress_callback([](float, bool) {});
+            std::string markup = page;
+            if (in == In::Frame) {
+                markup = "<!doctype html><iframe id=f style='width:1280px;height:744px' srcdoc=\"";
+                for (const char* c = page; *c; ++c) *c == '"' ? markup += "&quot;" : *c == '&' ? markup += "&amp;" : markup += *c;
+                markup += "\"></iframe>";
+            }
+            CHECK(b.load_html(markup, Url::parse("https://example.test/stops")));
             std::string got;
             for (int n = 0; n < 40; ++n) b.update(), b.js_engine().tick_timers(10.0);
-            CHECK(b.js_engine().eval("L.join('\\n').replace(/ +/g, ' ').replace(/ (?=\\n|$)/g, '') + '\\n'", &got));
-            if (got != want) std::fprintf(stderr, "  got:\n%s  want:\n%s", got.c_str(), want);
+            CHECK(b.js_engine().eval("(window.f ? f.contentWindow : window).L.join('\\n').replace(/ +/g, ' ').replace(/ (?=\\n|$)/g, '') + '\\n'", &got));
+            if (got != want) std::fprintf(stderr, "  in %d\n  got:\n%s  want:\n%s", static_cast<int>(in), got.c_str(), want);
             CHECK(got == want);
         }
     }

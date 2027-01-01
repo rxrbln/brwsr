@@ -557,7 +557,7 @@ struct EngineState {
     std::deque<std::string> console;
     uint32_t console_groups = 0; // the open console.group()s
     std::function<bool(Node*)> inline_script_runner;
-    std::function<bool(const Document&, std::string_view)> markup_writer;
+    std::function<bool(Document&, std::string_view)> markup_writer;
     std::function<bool(const Node&, std::string_view, std::string_view)> script_policy;
     NodeRef current_script;
     DomBridge* running = nullptr; // whose scripts run now
@@ -21667,7 +21667,7 @@ void init_dom_bindings(DomBridge* b) {
         const Node* root = br && argc > 1 ? unwrap_node(r, a[0]) : nullptr;
         if (!root || !root->owner_doc || !br->engine->markup_writer) return JS_FALSE;
         const std::string text = r->toString(a[1]);
-        return br->engine->markup_writer(*static_cast<const Document*>(root->owner_doc), text) ? JS_TRUE : JS_FALSE;
+        return br->engine->markup_writer(*static_cast<Document*>(root->owner_doc), text) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_write_markup"));
     set_hook(b, rt, "__brwsr_scripts_run", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (Node* top = argc > 0 ? unwrap_node(r, a[0]) : nullptr) {
@@ -24982,6 +24982,7 @@ void init_dom_bindings(DomBridge* b) {
         if (it == br->iframe_root_to_el.end() || !it->second || !it->second->iframe_doc) return JS_UNDEF;
         NodeRef iframe_ref(it->second);
         std::shared_ptr<Document> written = it->second->iframe_doc;
+        if (written->root.get() == root && br->engine->markup_writer && br->engine->markup_writer(*written, html)) return JS_UNDEF;
         if (!caller_can_access_frame(r, br, it->second)) return JS_UNDEF;
         Document* sdoc = written.get();
         auto parsed = parse_html(html, sdoc->sandbox.allows("allow-scripts"));
@@ -28576,7 +28577,7 @@ std::string JsEngine::element_nonce(const Node& element) const {
     return r ? nonce_of(r->bridge, element) : std::string(element.attr("nonce"));
 }
 
-void JsEngine::set_markup_writer(std::function<bool(const Document&, std::string_view)> write) { _impl->state.markup_writer = std::move(write); }
+void JsEngine::set_markup_writer(std::function<bool(Document&, std::string_view)> write) { _impl->state.markup_writer = std::move(write); }
 
 void JsEngine::markup_added(Document& doc, const ParsedNodes& parsed) {
     host_call(_impl->of(doc.root.get()), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
@@ -29727,7 +29728,7 @@ void JsEngine::set_current_script(Node*) {}
 void JsEngine::report_script_error(bool) {}
 Node* JsEngine::current_script() const { return nullptr; }
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
-void JsEngine::set_markup_writer(std::function<bool(const Document&, std::string_view)>) {}
+void JsEngine::set_markup_writer(std::function<bool(Document&, std::string_view)>) {}
 void JsEngine::markup_added(Document&, const ParsedNodes&) {}
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)>) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }

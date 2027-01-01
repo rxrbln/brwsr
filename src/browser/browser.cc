@@ -1328,7 +1328,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         open_document(std::make_unique<Document>(), encoding);
         _parser = std::make_unique<DocumentParser>(*_doc, std::string(html), true);
         more = _parser->next();
-        note_markup();
+        note_markup(*_doc, *_parser);
     }
     const bool previewed = _on_progress && _js.available();
     if (!previewed && (_current_url.scheme == "http" || _current_url.scheme == "https")) {
@@ -1533,7 +1533,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             _http.set_cookie_from_js(u, cookie);
         });
     _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
-    _js.set_markup_writer([this](const Document& doc, std::string_view text) { return write_markup(doc, text); });
+    _js.set_markup_writer([this](Document& doc, std::string_view text) { return write_markup(doc, text); });
     _js.set_script_policy([this](const Node& script, std::string_view url, std::string_view text) { return script_allowed(script, url, text); });
     _js.set_focus_handler([this](Node* target) {
         if (!target || can_focus(target)) focus_node(target);
@@ -2725,7 +2725,7 @@ void Browser::collect_resources(Node* root) {
     }
 }
 
-void Browser::preload_html_subresources(std::string_view html) {
+void Browser::preload_html_subresources(std::string_view html, const Node* frame_root) {
     // Speculative HTML preload scanner: extracts <base href>, skips comments and raw-text
     // elements (<script>, <style>, <template>, <noscript>), triggers DNS/preconnect resource
     // hints, and prefetches critical stylesheets, scripts, and above-the-fold images directly
@@ -2735,6 +2735,12 @@ void Browser::preload_html_subresources(std::string_view html) {
     constexpr size_t kMaxPreconnect = 8;
     constexpr size_t kMaxDnsPrefetch = 12;
     constexpr size_t kMaxScanBytes = 4u * 1024u * 1024u;
+
+    const uint32_t document = frame_root ? static_cast<uint32_t>(frame_root->id) : 0u;
+    const IframeState* const frame = frame_root ? frame_state(*frame_root->owner_doc) : nullptr;
+    const Url& own = frame ? frame->url : _current_url; // what <base> is relative to
+    const uint32_t client_id = frame ? _js.responsible_document_id(*static_cast<const Document*>(frame_root->owner_doc)) : 0u;
+    const Url& client = frame ? client_url(client_id) : _current_url;
 
     const size_t scan_limit = std::min(html.size(), kMaxScanBytes);
 
@@ -2811,7 +2817,7 @@ void Browser::preload_html_subresources(std::string_view html) {
     };
 
     // Pass 0: quick scan inside <head> (first 32 KB) for <base href="..."> so relative URLs resolve accurately.
-    Url scan_base = _current_url;
+    Url scan_base = frame ? frame->base_url : _current_url;
     {
         size_t p = 0;
         const size_t head_limit = std::min<size_t>(scan_limit, 32768u);
@@ -2853,7 +2859,7 @@ void Browser::preload_html_subresources(std::string_view html) {
             if (ascii_ieq(tname, "base")) {
                 std::string_view href = trim_view(extract_attr(inner.substr(ne), "href"));
                 if (!href.empty()) {
-                    Url bu = Url::resolve(_current_url, href);
+                    Url bu = Url::resolve(own, href);
                     if (bu.valid) scan_base = bu;
                 }
                 break;
@@ -2879,14 +2885,16 @@ void Browser::preload_html_subresources(std::string_view html) {
             ascii_istarts_with(raw_url, "javascript:")) return false;
         Url u = Url::resolve(scan_base, raw_url);
         if (!u.valid || (u.scheme != "http" && u.scheme != "https")) return false;
-        if (!is_url_allowed_from(_current_url, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
+        if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
         const std::string_view csp_dir = dest == RequestDestination::Script  ? "script-src-elem"
                                          : dest == RequestDestination::Style ? "style-src-elem"
                                          : dest == RequestDestination::Image ? "img-src" : "";
-        if (!csp_dir.empty() && !csp_of(0u).allows(csp_dir, u.str())) return false;
+        if (!csp_dir.empty() && !csp_of(document).allows(csp_dir, u.str())) return false;
         std::string k = u.str();
         if (!seen_res.insert(k).second) return false;
-        HttpRequest req = page_request(u, dest, cors ? RequestMode::Cors : RequestMode::NoCors);
+        const RequestMode mode = cors ? RequestMode::Cors : RequestMode::NoCors;
+        HttpRequest req = frame ? page_request(u, dest, mode, client, client_referrer_policy(client_id)) : page_request(u, dest, mode);
+        if (frame) req.policy.csp = redirect_csp(csp_of(document), dest);
         bool has_crossorigin = false;
         const std::string_view crossorigin = extract_attr(attrs, "crossorigin", &has_crossorigin);
         apply_crossorigin(req.policy, has_crossorigin, crossorigin);
@@ -4858,6 +4866,27 @@ static bool blocks_parser(const Document::InsertedScript& s) {
     return n && n->parser_inserted && !s.is_module && !(s.has_src && (n->has_attr("async") || n->has_attr("defer")));
 }
 
+static void take_base(const Document& doc, const Url& url, Url& base_url) {
+    const std::string_view href = find_first_base_href(doc.root.get());
+    if (href.empty()) return;
+    Url base = Url::resolve(url, href);
+    if (!base.valid) return;
+    base_url = std::move(base);
+    base_url.query_encoding = doc.encoding;
+}
+
+Browser::IframeState* Browser::frame_state(const Document& doc) {
+    for (auto& [id, state] : _iframes)
+        if (state.doc_keepalive.get() == &doc) return &state;
+    return nullptr;
+}
+
+DocumentParser* Browser::parser_of(const Document& doc) {
+    if (&doc == _doc.get()) return _parser.get();
+    const IframeState* const frame = frame_state(doc);
+    return frame ? frame->parser.get() : nullptr;
+}
+
 void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
     _doc = std::move(doc);
     _doc->encoding = encoding;
@@ -4914,7 +4943,7 @@ void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
         if (n->tag == "meta") read_meta(*n);
         return true;
     });
-    take_base();
+    take_base(*_doc, _current_url, _base_url);
 }
 
 // A window shows the page before its scripts run, which then have a document of their own that grows with the parser
@@ -4943,15 +4972,6 @@ void Browser::show_preview(std::string_view html, Encoding encoding) {
     for (auto& [id, image] : _pending_async_images) image.js_node_id = 0;
 }
 
-void Browser::take_base() {
-    const std::string_view href = find_first_base_href(_doc->root.get());
-    if (href.empty()) return;
-    Url base = Url::resolve(_current_url, href);
-    if (!base.valid) return;
-    _base_url = std::move(base);
-    _base_url.query_encoding = _doc->encoding;
-}
-
 void Browser::read_meta(const Node& meta) {
     if (!meta.has_attr("content")) return;
     const std::string_view content = meta.attr("content");
@@ -4974,25 +4994,28 @@ void Browser::read_meta(const Node& meta) {
 }
 
 // Takes in what the parser has added
-void Browser::note_markup() {
-    const ParsedNodes parsed = _parser->take_added();
+void Browser::note_markup(Document& doc, DocumentParser& parser) {
+    const ParsedNodes parsed = parser.take_added();
+    IframeState* const frame = &doc == _doc.get() ? nullptr : frame_state(doc);
     bool base = false;
     for (const uint32_t id : parsed.all) {
-        const Node* n = _doc->find_by_node_id(id);
+        const Node* n = doc.find_by_node_id(id);
         if (!n || !n->is_element() || !n->connected) continue;
-        if (n->tag == "meta") read_meta(*n);
-        else if (n->tag == "base") base = true;
+        if (n->tag == "base") base = true;
+        else if (n->tag != "meta") continue;
+        else if (!frame) read_meta(*n);
+        else if (ascii_ieq(n->attr("name"), "referrer")) parse_referrer_meta(*n, _frame_referrer_policies[doc.root->id]);
     }
-    if (base) take_base();
+    if (base) frame ? take_base(doc, frame->url, frame->base_url) : take_base(doc, _current_url, _base_url);
     const Node* last = nullptr;
     for (const auto* ids : {&parsed.top, &parsed.longer}) {
         for (const uint32_t id : *ids) {
-            const Node* n = _doc->find_by_node_id(id);
-            if (n && n->parent != last) mark_dom_mutated(_doc.get(), n->parent, true, true), last = n->parent;
+            const Node* n = doc.find_by_node_id(id);
+            if (n && n->parent != last) mark_dom_mutated(&doc, n->parent, true, true), last = n->parent;
         }
     }
-    if (parsed.moved) _doc->mark_dirty();
-    if (!parsed.all.empty()) _js.markup_added(*_doc, parsed);
+    if (parsed.moved) doc.mark_dirty();
+    if (!parsed.all.empty()) _js.markup_added(doc, parsed);
 }
 
 // Each script of the markup runs with the document as it is up to there (HTML 13.2.6.4.8)
@@ -5002,28 +5025,50 @@ void Browser::run_markup(bool more) {
         runs = runs && !(_is_cancelled && _is_cancelled()) && !has_pending_navigation();
         if (runs) run_scripts(_doc->root.get(), true);
         more = _parser->next();
-        note_markup();
+        note_markup(*_doc, *_parser);
     }
     _parser.reset();
     if (!(_is_cancelled && _is_cancelled())) collect_resources(_doc->root.get());
 }
 
+// The same in a frame. Scripts may remove it or open another document in it
+void Browser::run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allow_remote) {
+    const auto state = [&] { auto it = _iframes.find(frame_id); return it == _iframes.end() ? nullptr : &it->second; };
+    if (!state()) return;
+    const std::shared_ptr<Document> doc = state()->doc_keepalive;
+    const std::shared_ptr<DocumentParser> parser = state()->parser;
+    const auto shown = [&] { return state() && state()->doc_keepalive == doc; };
+    for (bool more = true; more && shown();) {
+        auto& noted = doc->inserted_scripts;
+        if (std::any_of(noted.begin(), noted.end(), blocks_parser)) {
+            sync_iframe_stylesheets(_doc->find_by_node_id(frame_id), *state(), deadline_ms);
+            run_iframe_scripts(frame_id, deadline_ms, allow_remote, true);
+            if (!shown()) break;
+        }
+        more = parser->next();
+        note_markup(*doc, *parser);
+    }
+    if (shown()) state()->parser.reset();
+}
+
 // document.write(): true if the parser took the text
-bool Browser::write_markup(const Document& doc, std::string_view text) {
-    if (&doc != _doc.get() || !_parser || !_parser->takes_text()) return false;
-    _parser->write(text);
-    auto& noted = _doc->inserted_scripts;
+bool Browser::write_markup(Document& doc, std::string_view text) {
+    DocumentParser* const parser = parser_of(doc);
+    if (!parser || !parser->takes_text()) return false;
+    parser->write(text);
+    auto& noted = doc.inserted_scripts;
     while (std::none_of(noted.begin(), noted.end(), blocks_parser)) {
-        const bool more = _parser->next_written();
-        note_markup();
+        const bool more = parser->next_written();
+        note_markup(doc, *parser);
         if (!more) break;
         // One with an address runs when this script has ended, and the text behind it waits
         const auto it = std::find_if(noted.begin(), noted.end(), blocks_parser);
         if (it == noted.end() || it->has_src) continue;
         const NodeRef node = it->node;
         noted.erase(it);
-        const DocumentParser::ScriptRun running(*_parser);
+        const DocumentParser::ScriptRun running(*parser);
         run_inline_script(node);
+        if (parser_of(doc) != parser) break; // the script removed the frame
     }
     return true;
 }
@@ -6702,7 +6747,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     return true;
 }
 
-size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote) {
+size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only) {
     if (!_doc || !_js.available()) return 0;
     const int64_t per_iframe_start = mono_ms();
     const auto phase = [](const Document::InsertedScript& s) { // as in run_scripts()
@@ -6726,6 +6771,8 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
 
         const std::shared_ptr<Document> doc = cur_n->iframe_doc;
         auto scripts = std::exchange(doc->inserted_scripts, {});
+        if (blocking_only) doc->inserted_scripts.assign(std::stable_partition(scripts.begin(), scripts.end(), blocks_parser), scripts.end());
+        scripts.resize(scripts.size() - (blocking_only ? doc->inserted_scripts.size() : 0));
         if (scripts.empty()) break;
 
         // HTML5 §4.12.1.1: classic scripts first, then defer/module, then async
@@ -6818,7 +6865,12 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             // Preserve the iframe document's URL (including query parameters & hash) as its
             // window.location; only module scripts need the script URL as module base_url.
             const std::string eval_url = is_module ? sc_url.str() : sit->second.url.str();
-            if (!_js.eval_in_iframe(rn, code, eval_url, &err, is_module) && !err.empty()) {
+            const std::shared_ptr<DocumentParser> parser = blocking_only ? sit->second.parser : nullptr;
+            std::optional<DocumentParser::ScriptRun> written;
+            if (parser) written.emplace(*parser);
+            const bool ok = _js.eval_in_iframe(rn, code, eval_url, &err, is_module);
+            written.reset();
+            if (!ok && !err.empty()) {
                 std::fprintf(stderr, "[js-iframe] %s: %s\n", sc_url.str().c_str(), err.c_str());
             }
             if (has_src) {
@@ -7092,8 +7144,7 @@ void Browser::load_iframes(bool allow_remote) {
         if (item.sub_html.empty()) continue;
         Node* n = item.node;
         if (!n) continue;
-        auto sdoc = parse_html(item.sub_html, item.sandbox.allows("allow-scripts"));
-        if (!sdoc) continue;
+        auto sdoc = std::make_unique<Document>();
         sdoc->url_hash = item.sub_url.fragment;
         sdoc->encoding = item.encoding;
 
@@ -7107,11 +7158,7 @@ void Browser::load_iframes(bool allow_remote) {
         st.url = item.sub_url;
         st.base_url = item.sub_url;
         st.base_url.query_encoding = item.encoding;
-        if (std::string_view ibh = find_first_base_href(sdoc->root.get()); !ibh.empty()) {
-            Url ibu = Url::resolve(st.url, ibh);
-            if (ibu.valid) st.base_url = std::move(ibu);
-            st.base_url.query_encoding = item.encoding;
-        }
+        st.parser = std::make_shared<DocumentParser>(*sdoc, item.sub_html, item.sandbox.allows("allow-scripts"));
         st.width = item.iw;
         st.height = item.ih;
 
@@ -7137,13 +7184,9 @@ void Browser::load_iframes(bool allow_remote) {
         if (inherits || st.url.scheme == "data" || st.url.scheme == "blob") csp = csp_of(blank_owner);
         else if (!item.csp.empty()) csp.append(item.csp);
         _frame_csps[n->iframe_doc->root->id] = {std::move(csp), {}};
-        ReferrerPolicy& referrer_policy = _frame_referrer_policies[n->iframe_doc->root->id];
-        referrer_policy = inherits ? client_referrer_policy(blank_owner) : item.referrer_policy;
-        walk_nodes(n->iframe_doc->root.get(), false, [&](Node* m) {
-            if (m->is_element() && m->tag == "meta" && ascii_ieq(m->attr("name"), "referrer")) parse_referrer_meta(*m, referrer_policy);
-            return true;
-        });
+        _frame_referrer_policies[n->iframe_doc->root->id] = inherits ? client_referrer_policy(blank_owner) : item.referrer_policy;
         auto& saved = (_iframes[iframe_nid] = std::move(st));
+        if (item.sandbox.allows("allow-scripts") && (allow_remote_iframes || !item.need_fetch)) preload_html_subresources(item.sub_html, n->iframe_doc->root.get());
         sync_iframe_stylesheets(n, saved, iframe_deadline_ms);
         {
             MediaEnv menv{static_cast<float>(saved.width), static_cast<float>(saved.height), _dpr, is_touch_device(), iframe_nid};
@@ -7156,11 +7199,14 @@ void Browser::load_iframes(bool allow_remote) {
         }
         const Url iframe_doc_url = saved.url;
         _js.frame_loaded(n, iframe_doc_url.str(), saved.width, saved.height);
-        _js.set_ready_state(n, "interactive", iframe_doc_url.str());
+        _js.set_ready_state(n, "loading", iframe_doc_url.str());
 
         // Execute inline, external, and dynamically-inserted <script> tags inside this iframe's
         // Window/Document realm (bounded rounds + per-iframe budget).
         const int64_t script_deadline = item.need_fetch ? iframe_deadline_ms : (mono_ms() + kPerIframeScriptBudgetMs);
+        const std::shared_ptr<Document> loaded = n->iframe_doc;
+        run_frame_markup(iframe_nid, script_deadline, allow_remote_iframes || !item.need_fetch);
+        if (const IframeState* now = frame_state(*loaded)) _js.set_ready_state(_doc->find_by_node_id(iframe_nid), "interactive", now->url.str());
         run_iframe_scripts(iframe_nid, script_deadline, allow_remote_iframes || !item.need_fetch);
 
         // Fire iframe DOMContentLoaded, pump any scripts added by DCL, then contentWindow load & <iframe> load

@@ -379,7 +379,7 @@ private:
     void update_viewport_metrics();
     void sync_js_visual_viewport();
     void screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const;
-    void preload_html_subresources(std::string_view html);
+    void preload_html_subresources(std::string_view html, const Node* frame_root = nullptr); // of the page or a frame
     void rebuild_scrollable_regions();
     struct IframeState;
     // How far the user can scroll a frame; 0 if its page or element forbids it
@@ -417,7 +417,7 @@ private:
     void end_parsing();
     void finish_document_load();
     void render_dirty_iframes();
-    size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote);
+    size_t run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, bool allow_remote, bool blocking_only = false);
     void flush_iframe_layout_if_dirty(Node* target_node);
     bool adopt_blank_frame(Node* frame);
     // A document that shows images and has fonts: the page, or that of a frame
@@ -449,10 +449,11 @@ private:
     void open_document(std::unique_ptr<Document> doc, Encoding encoding);
     void show_preview(std::string_view html, Encoding encoding);
     void read_meta(const Node& meta);
-    void take_base();
-    void note_markup();
+    DocumentParser* parser_of(const Document& doc);
+    void note_markup(Document& doc, DocumentParser& parser);
     void run_markup(bool more);
-    bool write_markup(const Document& doc, std::string_view text);
+    void run_frame_markup(uint32_t frame_id, int64_t deadline_ms, bool allow_remote);
+    bool write_markup(Document& doc, std::string_view text);
     bool script_allowed(const Node& script, std::string_view url, std::string_view text); // by the policies of its document
     bool run_inline_script(Node* script);
     bool script_error_readable(const Node* script, const std::string& url) const;
@@ -788,6 +789,7 @@ private:
         float window_scroll_y = 0.0f;        // what its script knows
         float max_scroll_y() const;
         std::shared_ptr<Document> doc_keepalive;
+        std::shared_ptr<DocumentParser> parser; // while its markup is read
         StyleMap styles;
         std::unique_ptr<LayoutBox> layout;
         StyleRuleCache rule_cache;
@@ -795,6 +797,7 @@ private:
         std::unordered_set<std::string> attempted_images;
         SoftwareRenderer sw;
     };
+    IframeState* frame_state(const Document& doc);
     // The policies in force for what a document loads and runs; 0 = the page
     struct DocumentPolicies {
         DocumentCsp all;
