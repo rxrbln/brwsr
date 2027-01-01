@@ -174,6 +174,7 @@ struct Node {
     bool top_layer : 1; // a modal dialog or an open popover
     bool custom_defined : 1;
     bool dirty_style_subtree : 1;
+    bool dirty_style_listed : 1; // in the list of its document
     bool connected : 1;
     bool script_started : 1; // HTML "already started": does not run (again)
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
@@ -229,7 +230,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
-          custom_defined(false), dirty_style_subtree(false), connected(false), script_started(false), parser_inserted(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), script_started(false), parser_inserted(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -336,7 +337,21 @@ struct Document {
     bool dirty_style = true;
     bool dirty_layout = true;
     bool dirty_paint = true;
-    bool stylesheets_dirty = true;
+    // Counts how often it was set, for what is kept as long as the style sheets are the same
+    class CountedFlag {
+    public:
+        CountedFlag& operator=(bool on) {
+            _count += on;
+            _on = on;
+            return *this;
+        }
+        operator bool() const { return _on; }
+        uint64_t count() const { return _count; }
+    private:
+        uint64_t _count = 1;
+        bool _on = true;
+    };
+    CountedFlag stylesheets_dirty;
     bool resources_dirty = true;
     bool has_subtree_dirty_style = false;
     Sandbox sandbox;                      // of its frame when it was loaded
@@ -355,6 +370,13 @@ struct Document {
     std::string url_hash;                 // URL fragment (without leading '#') for :target
     // Selectors of the rules last applied; decide what a change restyles (css/invalidation.h)
     mutable std::shared_ptr<SelectorDeps> selector_deps;
+    // Which of these sheets come from shadow trees only, by their hashes and the count of stylesheets_dirty
+    struct ShadowSheets {
+        uint64_t count = 0;
+        std::vector<uint64_t> hashes;
+        std::vector<bool> shadow_only;
+    };
+    mutable ShadowSheets shadow_sheets;
 
     Document();
     ~Document();
@@ -395,6 +417,10 @@ struct Document {
 
     void mark_dirty();
     void mark_style_dirty(Node* subtree = nullptr, bool mark_layout = true);
+    void note_dirty_subtree(Node* n); // only its style; mark_style_dirty() also has it painted
+    // The nodes of mark_style_dirty() in the order of the calls, without those below another one
+    std::vector<Node*> dirty_subtrees() const;
+    void forget_dirty_subtrees();
     void mark_paint_dirty();
     void mark_stylesheets_dirty();
     void mark_resources_dirty();
@@ -415,6 +441,7 @@ private:
     std::shared_ptr<NodeTable> _table;
     size_t _owned = 0; // nodes whose owner_doc is this document
     std::vector<NodeRef> _focus_path; // where focus_within is set
+    std::vector<NodeRef> _dirty_subtrees;
 };
 
 // The node and its ancestors; they may be destroyed while the path is kept.

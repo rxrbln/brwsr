@@ -548,8 +548,7 @@ void Browser::restyle_children(const Node* n) {
     auto mark = [&](const Node* parent) {
         for (const auto& ch : parent->children) {
             if (!ch->is_element()) continue;
-            ch->dirty_style_subtree = true;
-            _doc->has_subtree_dirty_style = true;
+            _doc->note_dirty_subtree(ch.get());
         }
     };
     mark(n);

@@ -1179,6 +1179,7 @@ void Document::adopt_one(Node* n) {
     if (old && old->_table == _table) old->forget(n);
     else if (old) old->release(n);
     n->owner_doc._doc = this;
+    n->dirty_style_subtree = n->dirty_style_listed = false; // the list was that of the other document
     ++_owned;
     if (n->id == 0) {
         n->id._v = _table->next_id++;
@@ -1237,10 +1238,37 @@ void Document::mark_style_dirty(Node* subtree, bool mark_layout) {
         dirty_paint = true;
         return;
     }
-    subtree->dirty_style_subtree = true;
-    has_subtree_dirty_style = true;
+    note_dirty_subtree(subtree);
     if (mark_layout) dirty_layout = true;
     dirty_paint = true;
+}
+
+void Document::note_dirty_subtree(Node* n) {
+    if (!has_subtree_dirty_style) forget_dirty_subtrees(); // a restyle of the whole document did those
+    n->dirty_style_subtree = has_subtree_dirty_style = true;
+    if (n->dirty_style_listed) return;
+    n->dirty_style_listed = true;
+    _dirty_subtrees.emplace_back(n);
+}
+
+std::vector<Node*> Document::dirty_subtrees() const {
+    std::vector<Node*> out;
+    std::unordered_set<const Node*> clean; // and all around them
+    for (const NodeRef& ref : _dirty_subtrees) {
+        Node* const n = ref.get();
+        if (!n || n->owner_doc != this || !n->connected || !n->dirty_style_subtree) continue;
+        const Node* p = n->parent ? n->parent : n->shadow_host;
+        while (p && !(p->dirty_style_subtree && p->dirty_style_listed))
+            p = !clean.insert(p).second ? nullptr : p->parent ? p->parent : p->shadow_host;
+        if (!p) out.push_back(n);
+    }
+    return out;
+}
+
+void Document::forget_dirty_subtrees() {
+    for (const NodeRef& ref : _dirty_subtrees)
+        if (Node* n = ref.get(); n && n->owner_doc == this) n->dirty_style_subtree = n->dirty_style_listed = false;
+    _dirty_subtrees.clear();
 }
 
 void Document::mark_paint_dirty() {

@@ -6133,14 +6133,6 @@ void clear_dirty_subtree_flags(Node* root) {
     walk_nodes(root, true, [](Node* n) { n->dirty_style_subtree = false; });
 }
 
-void collect_dirty_subtrees(Node* root, std::vector<Node*>& out) {
-    walk_nodes(root, true, [&](Node* n) {
-        if (!n->dirty_style_subtree) return true;
-        out.push_back(n); // its restyle covers all descendants
-        return false;
-    });
-}
-
 } // namespace
 
 // HTML 15 "Rendering"; colors of controls as in other browsers
@@ -6299,6 +6291,7 @@ static uint64_t fnv1a_node_text(const Node* root) {
     return any ? (h ? h : 1ULL) : 0ULL;
 }
 
+// The sheets for the nodes outside of shadow trees
 static void build_light_doc_sheets(const Document& doc,
                                    const std::vector<Stylesheet>& author_sheets,
                                    std::vector<const Stylesheet*>& out) {
@@ -6317,6 +6310,19 @@ static void build_light_doc_sheets(const Document& doc,
         for (const auto& s : author_sheets) out.push_back(&s);
         return;
     }
+
+    Document::ShadowSheets& known = doc.shadow_sheets;
+    std::vector<uint64_t> hashes;
+    hashes.reserve(author_sheets.size());
+    for (const auto& s : author_sheets) hashes.push_back(s.source_hash);
+    const auto pick = [&] {
+        for (size_t i = 0; i < author_sheets.size(); ++i)
+            if (!known.shadow_only[i]) out.push_back(&author_sheets[i]);
+    };
+    if (known.count == doc.stylesheets_dirty.count() && known.hashes == hashes) return pick();
+    known.count = doc.stylesheets_dirty.count();
+    known.hashes = std::move(hashes);
+    known.shadow_only.assign(author_sheets.size(), false);
 
     std::vector<const Node*> shadow_styles, light_styles;
     // Iterative traversal to avoid std::function recursion overhead across large DOMs.
@@ -6341,23 +6347,17 @@ static void build_light_doc_sheets(const Document& doc,
         return found;
     };
     const std::unordered_set<uint64_t> shadow_hashes = hashes_of(shadow_styles);
-    if (shadow_hashes.empty()) {
-        for (const auto& s : author_sheets) out.push_back(&s);
-        return;
-    }
+    if (shadow_hashes.empty()) return pick();
     std::unordered_set<uint64_t> light_hashes = hashes_of(light_styles); // long texts: only when it matters
     for (const auto& acss : doc.adopted_css) {
         uint64_t h = fnv1a_css_source(acss);
         if (h != 0) light_hashes.insert(h);
     }
-    for (const auto& s : author_sheets) {
-        if (s.source_hash != 0 &&
-            shadow_hashes.find(s.source_hash) != shadow_hashes.end() &&
-            light_hashes.find(s.source_hash) == light_hashes.end()) {
-            continue;
-        }
-        out.push_back(&s);
+    for (size_t i = 0; i < author_sheets.size(); ++i) {
+        const uint64_t h = author_sheets[i].source_hash;
+        known.shadow_only[i] = h != 0 && shadow_hashes.count(h) && !light_hashes.count(h);
     }
+    pick();
 }
 
 // Rules of shadow trees seen since are dropped past this many; they return as their hosts are styled.
@@ -6421,10 +6421,9 @@ bool contains_slot(const Node* root) {
 }
 
 // Nodes in slots take rules and inherited values from the shadow tree: both are restyled from the host.
-std::vector<Node*> collect_restyle_roots(Node* root) {
+std::vector<Node*> collect_restyle_roots(Document& doc) {
     for (;;) {
-        std::vector<Node*> roots;
-        collect_dirty_subtrees(root, roots);
+        std::vector<Node*> roots = doc.dirty_subtrees();
         bool widened = false;
         for (Node* n : roots) {
             Node* host = n->parent && n->parent->shadow_root ? n->parent : nullptr;
@@ -6432,7 +6431,9 @@ std::vector<Node*> collect_restyle_roots(Node* root) {
                 host = const_cast<Node*>(enclosing_shadow_host(n));
                 if (host && (host->children.empty() || !contains_slot(n))) host = nullptr;
             }
-            if (host) widened = host->dirty_style_subtree = true;
+            if (!host) continue;
+            doc.note_dirty_subtree(host);
+            widened = true;
         }
         if (!widened) return roots;
     }
@@ -6549,7 +6550,7 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
     if (!doc.root) return;
     if (!doc.needs_style_recompute() && !styles.empty()) return;
     std::vector<Node*> roots;
-    if (!doc.dirty_style) roots = collect_restyle_roots(doc.root.get());
+    if (!doc.dirty_style) roots = collect_restyle_roots(doc);
     if (doc.dirty_style || !restyle_subtrees(doc, roots, author_sheets, env, styles, cache, &before_replace)) {
         if (before_replace)
             for (const auto& [n, st] : styles) before_replace(n, &st, nullptr);
@@ -6557,6 +6558,7 @@ void update_styles(Document& doc, const std::vector<Stylesheet>& author_sheets,
         clear_dirty_subtree_flags(doc.root.get());
         roots.assign(1, doc.root.get());
     }
+    doc.forget_dirty_subtrees();
     doc.dirty_style = false;
     doc.has_subtree_dirty_style = false;
     if (out_dirty_roots) *out_dirty_roots = std::move(roots);

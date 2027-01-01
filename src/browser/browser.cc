@@ -5773,12 +5773,6 @@ void Browser::recompute_styles() {
         _styles = compute_styles(*_doc, _author_sheets, media_env(), &_style_rule_cache);
         dirty_roots.push_back(_doc->root.get());
     }
-    // HTML5 §4.10.8: <datalist> represents hidden autocomplete options and must not render inline
-    for (auto& kv : _styles) {
-        if (kv.first && kv.first->is_element() && kv.first->tag == "datalist") {
-            kv.second.display = Display::None;
-        }
-    }
 
     Recolored recolored;
     std::vector<const Node*> inheriting; // parents whose children have to follow

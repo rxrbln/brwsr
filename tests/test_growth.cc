@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
+#include <map>
+#include <memory>
 #include <string>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
@@ -152,6 +154,58 @@ void test_shared_sheet_text() {
                    "rgb(1, 2, 3) inline rgb(1, 2, 3) 7px"));
 }
 
+// Restyles what changed without a look at the whole document
+void test_changed_subtrees() {
+    const std::string colors = "[a, b, c, d, e].map(x => getComputedStyle(x).color.replace(/[^0-9,]/g, '')).join(' ')";
+    Page p("<style>.r { color: rgb(1, 0, 0) } .g { color: rgb(0, 1, 0) } .r .in { color: rgb(0, 0, 1) }</style>"
+           "<div id=a><div id=b><div id=c class=in></div></div></div><div id=d><div id=e></div></div>");
+    p.eval("var [a, b, c, d, e] = ['a', 'b', 'c', 'd', 'e'].map(x => document.getElementById(x))");
+    // One in the other, in any order
+    p.eval("c.className = 'g'; a.className = 'r'; b.className = 'g'");
+    CHECK(p.expect(colors, "1,0,0 0,1,0 0,1,0 0,0,0 0,0,0"));
+    p.eval("a.className = ''; c.className = 'in'; e.className = 'g'; d.className = 'r'");
+    CHECK(p.expect(colors, "0,0,0 0,1,0 0,1,0 1,0,0 0,1,0"));
+    // Moved, removed and put back since the change
+    p.eval("c.className = 'in'; d.append(c); b.className = ''; b.remove()");
+    CHECK(p.expect("getComputedStyle(c).color + getComputedStyle(d).color", "rgb(0, 0, 1)rgb(1, 0, 0)"));
+    p.eval("b.className = 'r'; a.append(b); b.append(c)");
+    CHECK(p.expect(colors, "0,0,0 1,0,0 0,0,1 1,0,0 0,1,0"));
+    p.eval("b.className = 'g'; const doc = new DOMParser().parseFromString('<p>', 'text/html'); doc.body.append(b); getComputedStyle(a).color; a.append(document.adoptNode(b)); b.className = ''; c.className = 'g'");
+    CHECK(p.expect(colors, "0,0,0 0,0,0 0,1,0 1,0,0 0,1,0"));
+    p.eval("e.className = ''; a.style.display = 'none'; c.className = 'r'; getComputedStyle(d).color; a.style.display = ''; c.className = 'g'");
+    CHECK(p.expect(colors, "0,0,0 0,0,0 0,1,0 1,0,0 1,0,0"));
+
+    // What is in a slot follows its host, and a text that is in both kinds of trees counts as long as it is in the document
+    Page s("<style id=st>i { color: rgb(9, 9, 9) }</style><i id=l>l</i><div id=h><u id=u>u</u></div>");
+    s.eval("h.attachShadow({ mode: 'open' }).innerHTML = '<style>i { color: rgb(9, 9, 9) } .on { color: rgb(5, 5, 5) }</style><style>i { color: rgb(9, 9, 9) }</style><p><slot></slot></p>'");
+    const std::string both = "getComputedStyle(l).color + getComputedStyle(u).color";
+    CHECK(s.expect(both, "rgb(9, 9, 9)rgb(0, 0, 0)"));
+    s.eval("h.shadowRoot.querySelector('p').className = 'on'; u.title = 'x'");
+    CHECK(s.expect(both, "rgb(9, 9, 9)rgb(5, 5, 5)"));
+    s.eval("st.textContent = ''");
+    CHECK(s.expect(both, "rgb(0, 0, 0)rgb(5, 5, 5)"));
+    s.eval("l.title = 'x'");
+    CHECK(s.expect(both, "rgb(0, 0, 0)rgb(5, 5, 5)"));
+    s.eval("st.textContent = 'i { color: rgb(9, 9, 9) }'");
+    CHECK(s.expect(both, "rgb(9, 9, 9)rgb(5, 5, 5)"));
+
+    // Hidden by the style sheet of the browser, which a page can override
+    Page o("<datalist id=x></datalist><datalist id=y style='display: block; height: 7px'></datalist>");
+    CHECK(o.expect("getComputedStyle(x).display + y.offsetHeight", "none7"));
+
+    std::map<int, std::unique_ptr<Page>> pages;
+    const auto flush = [&](int n) {
+        auto& page = pages[n];
+        if (!page) {
+            std::string html = "<style>p { margin: 0 }</style>";
+            for (int i = 0; i < n; ++i) html += "<p>x</p>";
+            page = std::make_unique<Page>(html);
+        }
+        page->eval("var t = document.querySelector('p'); for (let i = 0; i < 1000; i++) { t.title = i; getComputedStyle(t).color; }");
+    };
+    CHECK(best_ms(16000, flush) < best_ms(1000, flush) * 6 + 20); // in proportion to the page: 16
+}
+
 } // namespace
 
 void run_growth_tests() {
@@ -161,4 +215,5 @@ void run_growth_tests() {
     test_dense_grid();
     test_first_match();
     test_shared_sheet_text();
+    test_changed_subtrees();
 }
