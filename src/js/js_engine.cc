@@ -12047,11 +12047,11 @@ R"JS(
     constructor(incoming) {
       this._incoming = incoming;
       this.onend = this.onerror = null;
-      incoming._body = new WeakRef(this);
-      _unread.register(this, incoming);
+      if (!incoming._ended) _unread.register(this, incoming); // else there is nothing to cancel
     }
     stream() {
       const incoming = this._incoming;
+      incoming._body = new WeakRef(this);
       return new G.ReadableStream({
         type: 'bytes',
         start: (c) => {

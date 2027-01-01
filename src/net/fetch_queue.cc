@@ -17,7 +17,7 @@ FetchQueue::FetchQueue(Sender send, size_t max_parallel, size_t max_per_host, Sh
 // Whether poll() has something of this request now
 bool FetchQueue::note_ready(Job& job) {
     const bool taken = job.want == FetchWant::Next || job.want == FetchWant::Each;
-    const bool ready = job.ended || (job.told_head ? taken && !job.response.body.empty() : job.has_head);
+    const bool ready = job.ended || (job.held ? false : job.told_head ? taken && !job.response.body.empty() : job.has_head);
     if (!ready) job.ready = 0;
     else if (job.ready == 0) job.ready = _next_ready++;
     return ready;
@@ -181,24 +181,34 @@ HttpResponse FetchQueue::send_in_parts(const std::shared_ptr<Job>& job, const Ca
     const auto gone = [&] { return job->dropped || _stop; };
     const size_t limit = max_buffered_body_bytes();
     HttpBodySink sink;
+    const auto show = [&](std::unique_lock<std::mutex>& lk) {
+        job->held = false;
+        if (note_ready(*job)) wake(lk);
+    };
     sink.on_head = [&](HttpResponse&& head) {
         std::unique_lock<std::mutex> lk(_mu);
         if (gone()) return false;
         job->response = std::move(head);
         job->has_head = true;
         schedule(); // now it is known whether the server takes more at once
-        if (note_ready(*job)) wake(lk);
+        if (job->response.tells_idle) job->held = true;
+        else show(lk);
         return true;
     };
     sink.on_data = [&](const uint8_t* p, size_t n) {
         std::unique_lock<std::mutex> lk(_mu);
         auto& body = job->response.body;
+        if (job->held && body.size() >= kMaxWaiting) show(lk);
         _taken_cv.wait(lk, [&] { return gone() || job->want == FetchWant::Rest || body.size() < kMaxWaiting; });
         if (gone() || n > limit - std::min(limit, body.size())) return false;
         append_bytes(body, p, n);
         const bool known = job->ready != 0;
         if (note_ready(*job) && !known) wake(lk);
         return true;
+    };
+    sink.on_idle = [&] {
+        std::unique_lock<std::mutex> lk(_mu);
+        if (job->held && !gone()) show(lk);
     };
     return _send(*job->request, token, &sink);
 }

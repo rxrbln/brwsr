@@ -158,7 +158,8 @@ public:
                              int idle_timeout_ms = 10000,
                              int64_t total_deadline_ms = 0,
                              const H2StreamHeadersCb& on_headers = nullptr,
-                             const H2StreamDataCb& on_data = nullptr);
+                             const H2StreamDataCb& on_data = nullptr,
+                             const std::function<void()>& on_idle = nullptr); // before it waits for more
 
     bool is_usable() const;
     bool has_capacity() const;

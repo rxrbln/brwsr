@@ -901,6 +901,7 @@ struct H2Session::Impl {
     size_t tx_off = 0;
     std::vector<uint8_t> rx_buf;
     size_t rx_off = 0;
+    std::vector<std::shared_ptr<StreamState>> told; // got something from this read, see tell()
 
     // CONTINUATION header block reassembly (RFC 9113 §6.10)
     static constexpr size_t kMaxContHeaderBytes = 256u * 1024u;
@@ -1078,6 +1079,12 @@ struct H2Session::Impl {
         }
     }
 
+    // Wakes the requests once all that arrived is there, a small answer then comes at once
+    void tell() {
+        for (const auto& st : told) st->cv.notify_all();
+        told.clear();
+    }
+
     bool process_frames() {
         while (rx_buf.size() - rx_off >= 9) {
             const uint8_t* p = rx_buf.data() + rx_off;
@@ -1241,7 +1248,7 @@ struct H2Session::Impl {
                                 st->ended_atomic.store(true, std::memory_order_release);
                             }
                         }
-                        st->cv.notify_all();
+                        if (told.empty() || told.back() != st) told.push_back(st);
                     }
                     cont_stream_id = 0;
                     cont_end_stream = false;
@@ -1318,7 +1325,7 @@ struct H2Session::Impl {
                         active_streams.erase(sid);
                         active_count.store(active_streams.size(), std::memory_order_release);
                     }
-                    st->cv.notify_all();
+                    if (told.empty() || told.back() != st) told.push_back(st);
                 }
             }
         }
@@ -1447,6 +1454,7 @@ struct H2Session::Impl {
                     break;
                 }
             }
+            tell();
             if (fatal) break;
 
             // If frame processing queued new tx frames (SETTINGS ACK / PING ACK / WINDOW_UPDATE), flush immediately!
@@ -1768,7 +1776,8 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
                                     int idle_timeout_ms,
                                     int64_t total_deadline_ms,
                                     const H2StreamHeadersCb& on_headers,
-                                    const H2StreamDataCb& on_data) {
+                                    const H2StreamDataCb& on_data,
+                                    const std::function<void()>& on_idle) {
     H2ExchangeResult res;
     if (!_impl || !is_usable()) {
         res.error = "HTTP/2 session closed";
@@ -1879,6 +1888,12 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
         }
 
         if (done) break;
+        if (on_idle && headers_delivered) {
+            std::unique_lock<std::mutex> slk(st->mu);
+            const bool more = st->ended || !st->rx_chunks.empty();
+            slk.unlock();
+            if (!more) on_idle();
+        }
 
         if (cancel.is_cancelled()) {
             res.error = "HTTP/2 request cancelled";

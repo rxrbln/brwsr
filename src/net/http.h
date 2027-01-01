@@ -120,6 +120,7 @@ struct HttpResponse {
     bool redirected = false;                 // set by fetch_for_page()
     bool streamed = false;                   // the body went to a HttpBodySink
     uint64_t streamed_size = 0;
+    bool tells_idle = false;                 // of a head: on_idle() comes before its transport waits for more
     std::shared_ptr<const FetchSteps> steps; // of the exchange that brought it
     std::shared_ptr<const ResourceTiming> timing; // with a HttpBodySink: to be reported when the page has read the body
 
@@ -133,6 +134,7 @@ struct HttpResponse {
 struct HttpBodySink {
     std::function<bool(HttpResponse&& head)> on_head;
     std::function<bool(const uint8_t* data, size_t len)> on_data; // decoded; while it waits the server has to wait as well
+    std::function<void()> on_idle = nullptr;                      // see HttpResponse::tells_idle
 };
 
 size_t max_buffered_body_bytes(); // the most of a body that is kept in memory at once
@@ -287,6 +289,7 @@ public:
         enum class Take : uint8_t { Whole, Parts, Stop }; // Whole: the body comes with the response
         std::function<Take(HttpResponse& head)> on_head;  // Stop: head.error tells why
         HttpChunkCallback on_data;
+        std::function<void()> on_idle;
     };
 
     // One wire exchange of a request: what is sent for one URL of its redirect chain.

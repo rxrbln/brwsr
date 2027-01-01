@@ -166,11 +166,17 @@ void run_fetch_queue_tests() {
             }
             HttpResponse head;
             head.status = 201;
+            head.tells_idle = r.url.host == "fast";
             res.streamed = true;
             const auto wait = [&](int n) { while (step < n && !c.is_cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
             const auto data = [&](const std::string& s) { passed += s.size(); return sink->on_data(reinterpret_cast<const uint8_t*>(s.data()), s.size()); };
             bool on = sink->on_head(std::move(head));
             if (r.url.host == "flood") while (on) on = data(std::string(65536, 'x'));
+            if (r.url.host == "fast") {
+                on = on && data(r.url.path == "/long" ? std::string(600000, 'x') : "one");
+                if (r.url.path == "/waits") sink->on_idle(), wait(1);
+                on = on && data("two");
+            }
             if (r.url.host == "drip") {
                 wait(1), on = on && data("one"), wait(2), on = on && data("two"), wait(3);
                 if (r.url.path == "/broken") res.error = "broke off";
@@ -232,6 +238,22 @@ void run_fetch_queue_tests() {
             CHECK(wakes == (part != FetchPart::End));
         }
         CHECK(!q.has_pending());
+
+        // What came with the head is told at once, a transport that has to wait shows what there is
+        wakes = 0;
+        q.start(request("fast"), 0, true);
+        CHECK((c = next()).part == FetchPart::Whole && c.response.status == 201 && body(c) == "onetwo" && eventually([&] { return wakes == 1; }));
+        step = 0;
+        id = q.start(request("fast", "/waits"), 0, true);
+        CHECK((c = next()).part == FetchPart::Head && c.response.status == 201 && c.response.body.empty());
+        q.want(id, FetchWant::Next);
+        CHECK((c = next()).part == FetchPart::Data && body(c) == "one");
+        step = 1;
+        CHECK((c = next()).part == FetchPart::End && body(c) == "two");
+        id = q.start(request("fast", "/long"), 0, true); // more than may wait
+        CHECK(next().part == FetchPart::Head);
+        q.want(id, FetchWant::Rest);
+        CHECK((c = next()).part == FetchPart::End && c.response.body.size() == 600003 && !q.has_pending());
         q.set_wakeup(nullptr);
         q.start(request("whole"), 0, true);
         CHECK((c = next()).part == FetchPart::Whole && body(c) == "w");

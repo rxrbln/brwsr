@@ -5,6 +5,7 @@
 #include "test_dir.h"
 #include "browser/browser.h"
 #include "net/content_decoder.h"
+#include "net/fetch_queue.h"
 #include "net/http.h"
 #include "net/http2.h"
 #include "net/p384.h"
@@ -522,9 +523,64 @@ void test_content_decoder() {
     CHECK(!stop.feed(reinterpret_cast<const uint8_t*>(kGzipText.data()), kGzipText.size(), [](const uint8_t*, size_t) { return false; }));
 }
 
+// A small answer comes as one part; what there is when the server pauses comes at once, as events and long polling need it.
+// The server sends the answers to /all and /frames (1000 parts "x") at once and waits for `gate` in /head (before and after "one") and in /events.
+void check_parts_told(HttpClient& c, const std::function<Url(const std::string&)>& url, std::atomic<int>& gate) {
+    FetchQueue q([&c](const HttpRequest& r, CancelToken cancel, const HttpBodySink* sink) { return c.fetch_for_page(r, 20, cancel, sink); });
+    const auto start = [&](const std::string& path) {
+        HttpRequest r;
+        r.url = url(path);
+        r.policy.mode = RequestMode::SameOrigin;
+        r.policy.origin = r.url.origin();
+        gate = 0;
+        return q.start(std::move(r), 0, true);
+    };
+    const auto next = [&] {
+        std::vector<FetchCompletion> out;
+        for (int i = 0; i < 100 && out.empty() && q.has_pending(); ++i) q.poll(out, 50);
+        if (out.size() == 1) return std::move(out[0]);
+        FetchCompletion none;
+        none.response.error = "nothing came";
+        return none;
+    };
+    const auto is = [](const FetchCompletion& got, FetchPart part, const char* body) {
+        const bool good = got.part == part && got.response.error.empty() && got.response.body_text() == body;
+        if (!good) std::fprintf(stderr, "  part %d '%s' %s\n", static_cast<int>(got.part), got.response.body_text().c_str(), got.response.error.c_str());
+        return good;
+    };
+    const std::string many(1000, 'x');
+    for (const auto& [path, body] : {std::pair<const char*, const char*>{"/all", "onetwo"}, {"/frames", many.c_str()}}) {
+        int whole = 0;
+        for (int i = 0; i < 50; ++i) {
+            const uint64_t id = start(path);
+            const FetchCompletion got = next();
+            whole += got.part == FetchPart::Whole;
+            if (got.part == FetchPart::Head) q.want(id, FetchWant::Rest);
+            CHECK(got.part == FetchPart::Head ? is(next(), FetchPart::End, body) : is(got, FetchPart::Whole, body));
+        }
+        if (whole < 45) std::fprintf(stderr, "  %s: %d of 50 came whole\n", path, whole);
+        CHECK(whole >= 45); // a thread that had to wait for the processor may see the head alone
+    }
+
+    uint64_t id = start("/head");
+    CHECK(is(next(), FetchPart::Head, ""));
+    q.want(id, FetchWant::Next);
+    gate = 1;
+    CHECK(is(next(), FetchPart::Data, "one"));
+    gate = 2;
+    CHECK(is(next(), FetchPart::End, "two"));
+
+    id = start("/events");
+    CHECK(is(next(), FetchPart::Head, ""));
+    q.want(id, FetchWant::Next);
+    CHECK(is(next(), FetchPart::Data, "one"));
+    gate = 1;
+    CHECK(is(next(), FetchPart::End, "two") && !q.has_pending());
+}
+
 // fetch_for_page() passes an answer on as it arrives; the cache and the limits for silence still hold
 void test_answers_in_parts() {
-    std::atomic<int> step{0};
+    std::atomic<int> step{0}, gate{0};
     std::atomic<bool> gone{false};
     TestServer srv([](const std::string& req) {
         if (has(req, "GET /cached ")) return http_ok("for the cache", "Cache-Control: max-age=600\r\n");
@@ -539,6 +595,19 @@ void test_answers_in_parts() {
             send(http_ok("late"));
             return true;
         }
+        const std::string chunked = "HTTP/1.1 200 OK\r\nCache-Control: no-store\r\nTransfer-Encoding: chunked\r\n\r\n", one = "3\r\none\r\n", two = "3\r\ntwo\r\n0\r\n\r\n";
+        const auto wait = [&](int n) {
+            while (gate < n && send("")) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return gate >= n;
+        };
+        if (has(req, "GET /all ")) return send(chunked + one + two);
+        if (has(req, "GET /frames ")) {
+            std::string all = chunked;
+            for (int i = 0; i < 1000; ++i) all += "1\r\nx\r\n";
+            return send(all + "0\r\n\r\n");
+        }
+        if (has(req, "GET /head ")) return send(chunked) && wait(1) && send(one) && wait(2) && send(two);
+        if (has(req, "GET /events ")) return send(chunked + one) && wait(1) && send(two);
         if (!has(req, "GET /drip ")) return false;
         send("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
         while (step < 1 && send("")) std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -589,6 +658,7 @@ void test_answers_in_parts() {
         for (int i = 0; i < 5000 && !gone; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         CHECK(gone);
     }
+    check_parts_told(c, [&](const std::string& path) { return Url::parse(srv.url(path)); }, gate);
     HttpRequest quiet = request("/quiet");
     quiet.idle_limit_ms = 200;
     CHECK(!c.fetch_for_page(quiet).error.empty());
@@ -673,11 +743,12 @@ std::string h2_data(uint32_t stream, const std::string& body, bool end = true) {
 class H2TestServer {
 public:
     static constexpr std::string_view kClose = "(close)"; // at the end of an answer: the server closes then
-    static constexpr std::string_view kPause = "(pause)"; // within an answer: the rest comes 200 ms later
+    static constexpr std::string_view kPause = "(pause)"; // within an answer: the rest comes 200 ms later, or see `gate`
 
     using Handler = std::function<std::string(const HttpHeaderList& request, uint32_t stream)>;
 
-    H2TestServer(const TestCert& cert, Handler handler) : _handler(std::move(handler)) {
+    // gate: pause n of an answer lasts until it is n
+    H2TestServer(const TestCert& cert, Handler handler, const std::atomic<int>* gate = nullptr) : _handler(std::move(handler)), _gate(gate) {
         _ctx = SSL_CTX_new(TLS_server_method());
         SSL_CTX_use_certificate(_ctx, cert.cert);
         SSL_CTX_use_PrivateKey(_ctx, cert.key);
@@ -788,9 +859,12 @@ private:
         for (;;) {
             const bool close = reply.ends_with(kClose);
             if (close) reply.resize(reply.size() - kClose.size());
+            int pauses = 0;
             for (size_t at; (at = reply.find(kPause)) != std::string::npos; reply.erase(0, at + kPause.size())) {
                 if (SSL_write(ssl, reply.data(), static_cast<int>(at)) <= 0) return;
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                ++pauses;
+                if (!_gate) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                else while (*_gate < pauses && !_stop) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             if (!reply.empty() && SSL_write(ssl, reply.data(), static_cast<int>(reply.size())) <= 0) return;
             if (close) return;
@@ -820,6 +894,7 @@ private:
     }
 
     Handler _handler;
+    const std::atomic<int>* _gate;
     SSL_CTX* _ctx = nullptr;
     int _fd = -1;
     uint16_t _port = 0;
@@ -943,6 +1018,20 @@ void test_http2_responses() {
             CHECK(!r.error.empty());
         }
         CHECK(srv.connections() == 1); // one multiplexed session, so this was HTTP/2
+
+        std::atomic<int> gate{0};
+        H2TestServer parts(cert, [](const HttpHeaderList& req, uint32_t id) {
+            const auto path = std::find_if(req.begin(), req.end(), [](const auto& kv) { return kv.first == ":path"; })->second;
+            const std::string head = h2_head(id, {{":status", "200"}, {"cache-control", "no-store"}}), one = h2_data(id, "one", false), two = h2_data(id, "two"), pause(H2TestServer::kPause);
+            if (path == "/frames") {
+                std::string all = head;
+                for (int i = 0; i < 1000; ++i) all += h2_data(id, "x", i == 999);
+                return all;
+            }
+            return path == "/all" ? head + one + two : path == "/head" ? head + pause + one + pause + two : head + one + pause + two;
+        }, &gate);
+        check_parts_told(c, [&](const std::string& path) { return parts.url(path); }, gate);
+        CHECK(parts.connections() == 1);
 
         // A connection made ahead: the server speaks first, and the first request is not one to repeat
         H2TestServer ahead(cert, h2_test_reply);
