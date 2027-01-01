@@ -16,6 +16,16 @@
 namespace brwsr {
 
 struct ComputedStyle;
+struct AnimationTimelines; // css/style.h
+
+// animation-timeline and animation-range-*, null for the initial values; compared by value
+struct TimelinesRef {
+    std::shared_ptr<const AnimationTimelines> p;
+    bool operator==(const TimelinesRef& o) const;
+};
+
+// Items between `sep` outside of brackets
+std::vector<std::string_view> split_items(std::string_view s, char sep);
 
 struct TimingFunction {
     enum class Kind : uint8_t { Cubic, Steps, Linear };
@@ -37,12 +47,15 @@ enum class AnimationFill : uint8_t { None, Forwards, Backwards, Both };
 // The names give the number of animations; shorter lists of the other properties start again.
 struct AnimationStyle {
     std::vector<std::string> names;
+    static constexpr double kAutoDuration = -1.0; // 0, or with a timeline of a scroller what fills the range
     std::vector<double> durations, delays, iterations; // seconds, seconds, times
+    double duration_at(size_t i) const { return std::max(0.0, at(durations, i, kAutoDuration)); }
     std::vector<AnimationDirection> directions;
     std::vector<AnimationFill> fills;
     std::vector<AnimationComposition> compositions;
     std::vector<bool> paused;
     std::vector<TimingFunction> timings;
+    TimelinesRef timelines;
     static constexpr uint32_t kTreeOfElement = UINT32_MAX;
     uint32_t tree = kTreeOfElement; // the one of the rule, in which the names count: the id of its host, 0 for the document
 
@@ -95,8 +108,9 @@ struct AnimationMoment {
     float iteration = 0.0f;
     double elapsed = 0.0;
 };
+// `length`: of one iteration, if it is not that of the style
 AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards = false, // `backwards`: time goes to 0
-                                 double first_iteration = 0.0);
+                                 double first_iteration = 0.0, double length = -1.0);
 
 // A set of numbered parts of a style: its fields, and from kTextField on the properties of svg_values.h
 struct FieldSet {

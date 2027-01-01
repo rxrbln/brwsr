@@ -2175,6 +2175,10 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::AnimationDirection:
     case PropId::AnimationFillMode:
     case PropId::AnimationComposition:
+    case PropId::AnimationTimeline:
+    case PropId::AnimationRange:
+    case PropId::AnimationRangeStart:
+    case PropId::AnimationRangeEnd:
     case PropId::AnimationPlayState:
     case PropId::AnimationTimingFunction:
     case PropId::Animation: {
@@ -2301,6 +2305,13 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ScrollBehavior: {
         ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
         s.smooth = reset_src.scroll && reset_src.scroll->smooth;
+        st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
+        break;
+    }
+    case PropId::ScrollTimeline: case PropId::ScrollTimelineName: case PropId::ScrollTimelineAxis: case PropId::TimelineScope:
+    case PropId::ViewTimeline: case PropId::ViewTimelineName: case PropId::ViewTimelineAxis: case PropId::ViewTimelineInset: {
+        ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+        copy_named_timelines(s.timelines, reset_src.scroll ? reset_src.scroll->timelines : NamedTimelines{}, pid);
         st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
         break;
     }
@@ -4539,6 +4550,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::AnimationDirection:
     case PropId::AnimationFillMode:
     case PropId::AnimationComposition:
+    case PropId::AnimationTimeline:
+    case PropId::AnimationRange:
+    case PropId::AnimationRangeStart:
+    case PropId::AnimationRangeEnd:
     case PropId::AnimationPlayState:
     case PropId::AnimationTimingFunction:
     case PropId::Animation: {
@@ -5054,6 +5069,12 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
         s.smooth = ascii_ieq(val, "smooth");
         st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
+        break;
+    }
+    case PropId::ScrollTimeline: case PropId::ScrollTimelineName: case PropId::ScrollTimelineAxis: case PropId::TimelineScope:
+    case PropId::ViewTimeline: case PropId::ViewTimelineName: case PropId::ViewTimelineAxis: case PropId::ViewTimelineInset: {
+        ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+        if (parse_named_timelines(s.timelines, pid, val)) st.scroll = std::make_shared<const ScrollStyle>(std::move(s));
         break;
     }
     case PropId::ScrollSnapType: case PropId::ScrollSnapAlign: case PropId::ScrollSnapStop:
