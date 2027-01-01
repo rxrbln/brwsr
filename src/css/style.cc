@@ -6688,7 +6688,12 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     t.transition = b.transition;
     t.scroll = b.scroll;
     if (font_family_lists_equal(a.font_families, b.font_families)) t.font_families = b.font_families;
-    if (a.filters && b.filters && *a.filters == *b.filters) t.filters = b.filters;
+    // Each restyle makes these anew: what they point to counts
+    const auto by_value = [](auto& x, const auto& y) { if (x && y && *x == *y) x = y; };
+    by_value(t.filters, b.filters);
+    by_value(t.clip, b.clip);
+    by_value(t.container_names, b.container_names);
+    by_value(t.content_parts, b.content_parts);
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {
         return x == y || (x && y && compare_styles(*x, *y) == StyleChange::None);
     };

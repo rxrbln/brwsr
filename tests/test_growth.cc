@@ -206,9 +206,28 @@ void test_changed_subtrees() {
     CHECK(best_ms(16000, flush) < best_ms(1000, flush) * 6 + 20); // in proportion to the page: 16
 }
 
+// A restyle that changes nothing visible is no reason for a layout, whatever the element has
+void test_same_styles() {
+    for (const char* style : {"position: absolute; clip: rect(0, 0, 0, 0)", "clip-path: inset(1px round 2px)", "clip-path: polygon(0 0, 9px 0, 9px 9px)", "filter: blur(2px) opacity(.5)",
+                              "container: box / inline-size", "transform: matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,5,0,0,1)", "transform: rotate(3deg)", "background: linear-gradient(red, blue)",
+                              "mask-image: linear-gradient(red, transparent)", "box-shadow: 1px 2px red, 0 0 3px blue", "display: grid; grid-template: 'a b' 10px / 1fr repeat(2, 20px)", "grid-area: a",
+                              "font-family: a, b, serif", "border: 1px dashed red; outline: 2px dotted", "width: calc(50% + 3px)", "aspect-ratio: 2 / 1",
+                              "scroll-snap-type: y mandatory; overflow: auto", "transition: color 1s; animation: none", "columns: 2; column-rule: 1px solid", "line-clamp: 2; -webkit-line-clamp: 2"}) {
+        Page p(std::string("<style>.e { ") + style + " } .e::before { content: url(a.png) 'b' counter(n) } .e::after { content: 'c'; " + style + " }</style><div><p class=e id=e>x<b>y</b></p></div>");
+        p.eval("e.offsetWidth; var v = 0");
+        const LayoutBox* before = p.b.layout_root(); // a new one is made before the old one goes
+        p.eval("for (let i = 0; i < 2; i++) { e.style.setProperty('--other', ++v); e.offsetWidth; }");
+        CHECK(p.b.layout_root() == before);
+        if (p.b.layout_root() != before) std::fprintf(stderr, "  %s\n", style);
+        p.eval("e.style.height = '77px'");
+        CHECK(p.expect("getComputedStyle(e).height", "77px") && p.b.layout_root() != before);
+    }
+}
+
 } // namespace
 
 void run_growth_tests() {
+    test_same_styles();
     test_observed_once();
     test_mutation_observers();
     test_floats();

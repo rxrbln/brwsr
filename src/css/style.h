@@ -479,7 +479,10 @@ struct ComputedStyle {
     float     aspect_ratio = 0.0f; // width / height, 0 = auto
     bool      has_content = false;
     std::string content; // its text
-    struct ContentPart { std::string text, url; };
+    struct ContentPart {
+        std::string text, url;
+        bool operator==(const ContentPart&) const = default;
+    };
     std::shared_ptr<const std::vector<ContentPart>> content_parts; // if there are pictures in it
     const std::string* content_image() const { return content_parts && content_parts->size() == 1 ? &content_parts->front().url : nullptr; }
 
