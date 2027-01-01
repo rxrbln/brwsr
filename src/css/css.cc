@@ -2829,6 +2829,9 @@ std::string_view standard_value(std::string_view old_prop, std::string_view val)
     return old_prop == "-webkit-column-break-before" || old_prop == "-webkit-column-break-after" ? "column" : val;
 }
 
+static std::atomic<bool> g_zoom_seen{false};
+bool zoom_seen() { return g_zoom_seen.load(std::memory_order_relaxed); }
+
 PropId lookup_prop_id(std::string_view p) {
     if (p.size() >= 2 && p[0] == '-' && p[1] == '-') return PropId::Custom;
     p = standard_name(p);
@@ -3206,7 +3209,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 'z':
         if (p == "z-index") return PropId::ZIndex;
-        if (p == "zoom") return PropId::Zoom;
+        if (p == "zoom") { g_zoom_seen.store(true, std::memory_order_relaxed); return PropId::Zoom; }
         return PropId::Unknown;
     default:
         return PropId::Unknown;

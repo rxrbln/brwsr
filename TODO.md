@@ -88,14 +88,11 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ### CSS and layout
 - [ ] Text from right to left: Left and Right keys go by the order of the text, no reordering for Indic scripts, no special final forms for Syriac. Tabs in lines of both directions are placed approximately, and the rectangles of a text that `text-overflow: ellipsis` cuts differ from Chromium.
 - [ ] `getClientRects()` of an inline element gives one rectangle for each line as long as its parts touch, Chromium one for each run of text, also for plain text from left to right.
-- [ ] `::before` and `::after` of a table have no box. Chromium makes a row of them.
 - [ ] `zoom`: it cannot be animated, scrolling by the user inside of a zoomed frame is not scaled, and fields with small letters are narrower than in Chromium, which rounds the widths of letters.
 - [ ] Collapsed borders of a table: neighbours overlap by the narrower border, Chromium gives each cell half of the wider one. Backgrounds of `<col>` are not painted.
 - [ ] `background-attachment: fixed` is painted like `scroll`. A moving layer can already be fixed and have a clip that scrolls, the painter has to make such layers.
 - [ ] Scroll bars take no width, so `scrollbar-gutter` has no effect. Frames do not scroll sideways.
 - [ ] Anchor positioning: no `@position-try`, no `position-visibility`, no implicit anchor of popovers, no `anchor-size()` in minimum and maximum sizes.
-- [ ] [checked] `height: 100%` of an inline-block in a stretched flex or grid item is 0 if the item is as high as the row without stretching.
-- [ ] `getComputedStyle(e, "::before")` gives `auto` and percentages for `width` and `height`, not the used sizes.
 - [ ] `clip-path`: an animated `path()` jumps, boxes such as `padding-box` are ignored, `min()` and `max()` do not work inside `rect()` and `xywh()`.
 - [ ] Counters have no styles `armenian`, `hebrew` and `cjk-decimal`; `counter-reset` and `counter-increment` of `list-item` by a page are ignored.
 - [ ] `attr()` in a custom property is read at the element that uses the variable; Chromium reads it where the variable is set.
@@ -111,6 +108,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `<foreignObject>` is drawn above the whole SVG, and not inside `<use>` or SVG files of `<img>`.
 - [ ] [checked] `filter: url(#id)` does nothing on HTML elements, in canvas filters the value is refused. In `backdrop-filter`, too. Not known whether a site of the list uses it.
 - [ ] `<feImage>` sends no `load` and no `error`.
+- [ ] Cells with collapsed borders have whole pixels, in Chromium the halves of the borders; a collapsed table without rows is as large as its borders, there it is 0.
+- [ ] The computed `margin` of a flex item with an automatic one is `0px`, not the used size.
 - [ ] The blue part of a slider with `::before` goes up to the knob, in Chromium it ends before it.
 - [ ] No input methods (IME) for Chinese, Japanese and others.
 

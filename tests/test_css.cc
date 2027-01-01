@@ -2220,6 +2220,485 @@ void test_absolute_in_grid_area() {
     if (out != want) std::fprintf(stderr, "areas: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
 }
 
+// The answers are those of Chromium
+static void check_answers(int line, const char* page, const char* script, const std::string& want) {
+    Browser b(1280, 744, true);
+    b.load_html(page, Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(script, &out, &err));
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "line %d: %s\n  want: %s\n%s\n", line, out.c_str(), want.c_str(), err.c_str());
+}
+
+// ::before and ::after of tables, rows and sections, fixed boxes in grids; empty generated tables; boxes out of flow and sections without rows; rows as containing blocks, heights of sections, captions
+void test_parts_of_tables() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}table{border-spacing:2px;margin-bottom:5px}td{padding:0;width:50px;height:20px}.a::before{content:"ab"}.b::before{content:"";display:table}.b::after{content:"";display:table;clear:both}.c::before{content:"x";display:table-cell;width:30px}.c::after{content:"y";display:block;width:40px;height:30px}.d::before{content:"c";display:table-caption}.e::after{content:"";display:table-row;height:9px}.f::before{content:"";position:absolute;width:9px;height:9px}.g::before{content:"";display:table-row-group}.h tr::before{content:"q";display:table-cell;width:20px}.i tr::after{content:"z"}.j tbody::before{content:"w";display:block;height:12px}.k{display:table}.k::after{content:"";display:block;height:7px;width:90px}.l{display:table-row}.l::before{content:"";display:table-cell;width:15px}.m{display:table-row-group}.m::after{content:"";display:block;height:6px}</style>
+<table class=a><tr><td>1<td>2</table><table class=b><tr><td>1<td>2</table><table class=c><tr><td>1<td>2</table><table class=d><tr><td>1</table><table class=e><tr><td>1</table><table class=f><tr><td>1</table><table class=g><tr><td>1</table><table class=h><tr><td>1<tr><td>2</table><table class=i><tr><td>1</table><table class=j><tr><td>1</table>
+<div class=k>text<p style="margin:0">p</p></div><div class=l><b>x</b></div><div style="display:table"><div class=l><b>x</b></div></div><div style="display:table"><div class=m><i>x</i></div></div>
+<div style="position:relative;display:grid;grid:20px 30px/100px 50px;padding:3px"><i style="grid-area:2/2;position:fixed;width:5px;height:5px"></i><i style="position:fixed;width:5px;height:5px"></i><i style="position:absolute;width:5px;height:5px;grid-area:2/2"></i><i style="position:fixed;width:5px;height:5px;grid-column:2;justify-self:end"></i></div>
+<div style="display:grid;grid:20px 30px/100px 50px;padding:3px"><i style="grid-area:2/2;position:fixed;width:5px;height:5px"></i><i style="grid-area:2/2;position:absolute;width:5px;height:5px;align-self:end"></i></div>
+<div style="transform:translate(0);padding:4px"><div style="display:grid;grid:20px 30px/100px 50px;padding:3px;position:relative"><i style="grid-area:2/2;position:fixed;width:5px;height:5px"></i></div></div>)_",
+        R"_([...document.querySelectorAll('table,td,tr,tbody,div,b,i,p')].map((e,n)=>{const r=e.getBoundingClientRect(),p=(e.closest('table')||e.closest('body>div')).getBoundingClientRect();return [n,e.tagName,e.className,r.x-p.x,r.y-p.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 TABLE a 0 0 106 46
+1 TBODY  2 24 102 20
+2 TR  2 24 102 20
+3 TD  2 24 50 20
+4 TD  54 24 50 20
+5 TABLE b 0 0 106 36
+6 TBODY  2 8 102 20
+7 TR  2 8 102 20
+8 TD  2 8 50 20
+9 TD  54 8 50 20
+10 TABLE c 0 0 106 78
+11 TBODY  2 24 102 20
+12 TR  2 24 102 20
+13 TD  2 24 50 20
+14 TD  54 24 50 20
+15 TABLE d 0 0 54 44
+16 TBODY  2 22 50 20
+17 TR  2 22 50 20
+18 TD  2 22 50 20
+19 TABLE e 0 0 54 35
+20 TBODY  2 2 50 20
+21 TR  2 2 50 20
+22 TD  2 2 50 20
+23 TABLE f 0 0 54 26
+24 TBODY  2 4 50 20
+25 TR  2 4 50 20
+26 TD  2 4 50 20
+27 TABLE g 0 0 54 26
+28 TBODY  2 4 50 20
+29 TR  2 4 50 20
+30 TD  2 4 50 20
+31 TABLE h 0 0 76 46
+32 TBODY  2 2 72 42
+33 TR  2 2 72 20
+34 TD  24 2 50 20
+35 TR  2 24 72 20
+36 TD  24 24 50 20
+37 TABLE i 0 0 64 24
+38 TBODY  2 2 60 20
+39 TR  2 2 60 20
+40 TD  2 2 50 20
+41 TABLE j 0 0 54 38
+42 TBODY  2 2 50 34
+43 TR  2 16 50 20
+44 TD  2 16 50 20
+45 DIV k 0 0 90 47
+46 P  0 20 90 20
+47 DIV l 0 0 23.9 20
+48 B  15 1 8.9 17
+49 DIV  0 0 23.9 20
+50 DIV l 0 0 23.9 20
+51 B  15 1 8.9 17
+52 DIV  0 0 8 26
+53 DIV m 0 0 8 26
+54 I  0 1 8 17
+55 DIV  0 0 1280 56
+56 I  103 23 5 5
+57 I  0 0 5 5
+58 I  103 23 5 5
+59 I  1275 0 5 5
+60 DIV  0 0 1280 56
+61 I  3 3 5 5
+62 I  3 48 5 5
+63 DIV  0 0 1280 64
+64 DIV  4 4 1272 56
+65 I  107 27 5 5)_");
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}table{border-spacing:2px;margin-bottom:5px}td{padding:0;width:50px;height:20px}p{margin:0}.o{position:absolute}</style>
+<table></table><table><tbody></tbody></table><table><tbody></tbody><tbody><tr><td></table><table><tr></tr></table><table><tr></tr><tr><td></table><table><thead></thead><tr><td><tfoot></tfoot></table><table><tr><td></table><table><caption>c</caption></table><table style="height:30px"></table><table style="width:30px"></table>
+<div style="display:table;border-spacing:2px"></div><div style="display:table"><div class=o>x</div></div><div style="display:table;border-spacing:2px"><div class=o>x</div><p>a</p></div><div style="display:table;border-spacing:2px"><p>a</p><div class=o>x</div></div><div style="display:table;border-spacing:2px"><div class=o>x</div><div style="display:table-row"><p>a</p></div></div><div style="display:table;border-spacing:2px"><div style="display:table-row"><div class=o>x</div><p style="display:table-cell">a</p></div></div><div style="display:table;border-spacing:2px"><div style="display:table-row"><p style="display:table-cell">a</p><div class=o>x</div><p style="display:table-cell">a</p></div></div>
+<table><colgroup><col></colgroup></table><table><tbody><tr style="display:none"><td></tr></tbody><tbody><tr><td></table><table><tbody style="height:10px"></tbody></table><table><tr style="height:10px"></tr></table><table style="padding:3px;border:1px solid"></table>)_",
+        R"_([...document.querySelectorAll('table,tbody,tr,td,div,p,thead,tfoot')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 TABLE  0 0 0 0
+1 TABLE  0 5 0 0
+2 TBODY  0 5 0 0
+3 TABLE  0 10 54 24
+4 TBODY  2 10 50 0
+5 TBODY  2 12 50 20
+6 TR  2 12 50 20
+7 TD  2 12 50 20
+8 TABLE  0 39 0 0
+9 TBODY  0 39 0 0
+10 TR  0 39 0 0
+11 TABLE  0 44 54 26
+12 TBODY  2 46 50 22
+13 TR  2 46 50 0
+14 TR  2 48 50 20
+15 TD  2 48 50 20
+16 TABLE  0 75 54 24
+17 THEAD  2 75 50 0
+18 TBODY  2 77 50 20
+19 TR  2 77 50 20
+20 TD  2 77 50 20
+21 TFOOT  2 97 50 0
+22 TABLE  0 104 54 24
+23 TBODY  2 106 50 20
+24 TR  2 106 50 20
+25 TD  2 106 50 20
+26 TABLE  0 133 8 20
+27 TABLE  0 158 0 30
+28 TABLE  0 193 30 0
+29 DIV  0 198 0 0
+30 DIV  0 198 0 0
+31 DIV o 0 198 8 20
+32 DIV  0 198 12.9 24
+33 DIV o 2 200 8 20
+34 P  2 200 8.9 20
+35 DIV  0 222 12.9 24
+36 P  2 224 8.9 20
+37 DIV o 2 244 8 20
+38 DIV  0 246 12.9 26
+39 DIV o 2 248 8 20
+40 DIV  2 250 8.9 20
+41 P  2 250 8.9 20
+42 DIV  0 272 14.9 24
+43 DIV  2 274 10.9 20
+44 DIV o 2 274 8 20
+45 P  4 274 8.9 20
+46 DIV  0 296 25.8 24
+47 DIV  2 298 21.8 20
+48 P  2 298 8.9 20
+49 DIV o 12.9 298 8 20
+50 P  14.9 298 8.9 20
+51 TABLE  0 320 0 0
+52 TABLE  0 325 54 24
+53 TBODY  2 325 50 0
+54 TR  0 0 0 0
+55 TD  0 0 0 0
+56 TBODY  2 327 50 20
+57 TR  2 327 50 20
+58 TD  2 327 50 20
+59 TABLE  0 354 0 10
+60 TBODY  0 354 0 10
+61 TABLE  0 369 0 10
+62 TBODY  0 369 0 10
+63 TR  0 369 0 10
+64 TABLE  0 384 8 8)_");
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}table{margin-bottom:5px}td{padding:0;width:50px}.a::before,.c::after{content:"";display:table}.b::before{content:" ";display:table}.d::before{content:" ";display:table-row}.e::before{content:"";display:table-cell}.f::before{content:"";display:table-row-group}.g::before{content:"";display:inline-table}.h::before{content:"";display:table;border:1px solid;padding:3px}.i::before{content:" ";display:table-cell;padding:3px}.s{border-spacing:2px;width:40px;border-bottom:1px solid}.z{border-spacing:0;width:40px;border-bottom:1px solid}</style>
+<table><tr><td><div class=a>x</div></table><table><tr><td><div class=b>x</div></table><table><tr><td><div class=c>x</div></table>
+<div class="s a">x</div><div class="s b">x</div><div class="s d">x</div><div class="s e">x</div><div class="s f">x</div><div class="s g">x</div><div class="s h">x</div><div class="s i">x</div>
+<div class="z a">x</div><div class="z b">x</div><div class="z d">x</div><div class="z e">x</div><div class="z f">x</div><div class="z g">x</div><div class="z h">x</div><div class="z i">x</div>
+<div class=s><div style="display:table"></div>x</div><div class=s><div style="display:table"> </div>x</div><div class=s><div style="display:table"><span></span></div>x</div><div class=s><div style="display:table-row"></div>x</div><div class=s><div style="display:table-row"><span></span></div>x</div>
+<table class=b><tr><td>x</table><table class=d><tr><td>x</table><table class=i><tr><td>x</table><table><tr class=b><td>x</table><table><tr class=a><td>x</table><table><tr class=i><td>x</table><table><tr class=e><td>x</table>)_",
+        R"_([...document.querySelectorAll('table,tr,td,div')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 TABLE  0 0 54 28
+1 TR  2 2 50 24
+2 TD  2 2 50 24
+3 DIV a 2 2 50 24
+4 TABLE  0 33 54 28
+5 TR  2 35 50 24
+6 TD  2 35 50 24
+7 DIV b 2 35 50 24
+8 TABLE  0 66 54 28
+9 TR  2 68 50 24
+10 TD  2 68 50 24
+11 DIV c 2 68 50 24
+12 DIV s a 0 99 40 25
+13 DIV s b 0 124 40 25
+14 DIV s d 0 149 40 25
+15 DIV s e 0 174 40 25
+16 DIV s f 0 199 40 25
+17 DIV s g 0 224 40 21
+18 DIV s h 0 245 40 33
+19 DIV s i 0 278 40 31
+20 DIV z a 0 309 40 21
+21 DIV z b 0 330 40 21
+22 DIV z d 0 351 40 21
+23 DIV z e 0 372 40 21
+24 DIV z f 0 393 40 21
+25 DIV z g 0 414 40 21
+26 DIV z h 0 435 40 29
+27 DIV z i 0 464 40 27
+28 DIV s 0 491 40 21
+29 DIV  0 491 0 0
+30 DIV s 0 512 40 21
+31 DIV  0 512 0 0
+32 DIV s 0 533 40 25
+33 DIV  0 533 4 4
+34 DIV s 0 558 40 21
+35 DIV  0 558 0 0
+36 DIV s 0 579 40 25
+37 DIV  2 581 0 0
+38 TABLE b 0 604 54 30
+39 TR  2 612 50 20
+40 TD  2 612 50 20
+41 TABLE d 0 639 54 26
+42 TR  2 643 50 20
+43 TD  2 643 50 20
+44 TABLE i 0 670 54 32
+45 TR  2 680 50 20
+46 TD  2 680 50 20
+47 TABLE  0 707 60 24
+48 TR b 2 709 56 20
+49 TD  8 709 50 20
+50 TABLE  0 736 60 24
+51 TR a 2 738 56 20
+52 TD  8 738 50 20
+53 TABLE  0 765 62 24
+54 TR i 2 767 58 20
+55 TD  10 767 50 20
+56 TABLE  0 794 56 24
+57 TR e 2 796 52 20
+58 TD  4 796 50 20)_");
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}table{border-spacing:2px;margin-bottom:5px}td{padding:0;width:50px;height:20px}.o{position:absolute;inset:0}.r{position:relative}.s{position:absolute;width:5px;height:5px}</style>
+<table class=r><tr class=r><td>a<td><i class=o></i>b</table><table class=r><tr><td>a<tr class=r><td>a<td><i class=o></i>b<tr><td>a</table><table class=r><tr><td>a<tbody class=r><tr><td>a<td><i class=o></i>b<tr><td>a</table><table class=r><tr style="transform:translate(3px)"><td>a<td><i class=o></i>b</table>
+<table class=r><tr><td class=r>a<td><i class=o></i>b</table><div class=r><table><tr><td>a<td><i class=o></i>b</table></div><div class=r style="height:30px"><table><tr class=r><td>a<td><b class=r><i class=o></i>b</b></table></div>
+<table class=r><tr class=r><i class=s></i><td>a<td>b<i class=s></i></table><table><tr class=r style="height:50px"><td style="vertical-align:top">a<i class=s style="bottom:0;right:0"></i><td rowspan=2><i class=o></i>b<tr><td>c</table>
+<table><tbody style="height:90px"><tr><td>a<tr><td>b</table><table><tbody style="height:90px"></tbody><tr><td>b</table><table><tbody style="height:30px"><tr style="height:20px"><td>a</tbody><tbody style="height:60px"><tr><td>b<tr style="height:25px"><td>c</table><table style="height:200px"><tbody style="height:30px"><tr><td>a</tbody><tbody><tr><td>b</table>
+<table><caption>longword other</caption><tr><td style="width:5px">a</table><table style="width:20px;padding:4px"><caption>longword</caption><tr><td style="width:5px">a</table><table style="width:100px"><caption style="width:150px">longword</caption><tr><td style="width:5px">a</table><table><caption style="margin:0 10px;padding:3px">longword other</caption></table>)_",
+        R"_([...document.querySelectorAll('table,tbody,tr,td,caption,i')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 TABLE r 0 0 106 24
+1 TBODY  2 2 102 20
+2 TR r 2 2 102 20
+3 TD  2 2 50 20
+4 TD  54 2 50 20
+5 I o 2 2 102 20
+6 TABLE r 0 29 106 68
+7 TBODY  2 31 102 64
+8 TR  2 31 102 20
+9 TD  2 31 50 20
+10 TR r 2 53 102 20
+11 TD  2 53 50 20
+12 TD  54 53 50 20
+13 I o 2 53 102 20
+14 TR  2 75 102 20
+15 TD  2 75 50 20
+16 TABLE r 0 102 106 68
+17 TBODY  2 104 102 20
+18 TR  2 104 102 20
+19 TD  2 104 50 20
+20 TBODY r 2 126 102 42
+21 TR  2 126 102 20
+22 TD  2 126 50 20
+23 TD  54 126 50 20
+24 I o 2 126 102 42
+25 TR  2 148 102 20
+26 TD  2 148 50 20
+27 TABLE r 0 175 106 24
+28 TBODY  2 177 102 20
+29 TR  5 177 102 20
+30 TD  5 177 50 20
+31 TD  57 177 50 20
+32 I o 5 177 102 20
+33 TABLE r 0 204 106 24
+34 TBODY  2 206 102 20
+35 TR  2 206 102 20
+36 TD r 2 206 50 20
+37 TD  54 206 50 20
+38 I o 0 204 106 24
+39 TABLE  0 233 106 24
+40 TBODY  2 235 102 20
+41 TR  2 235 102 20
+42 TD  2 235 50 20
+43 TD  54 235 50 20
+44 I o 0 233 1280 24
+45 TABLE  0 262 106 24
+46 TBODY  2 264 102 20
+47 TR r 2 264 102 20
+48 TD  2 264 50 20
+49 TD  54 264 50 20
+50 I o 54 265 9.8 17
+51 I s 0 292 5 5
+52 TABLE r 0 292 106 24
+53 TBODY  2 294 102 20
+54 TR r 2 294 102 20
+55 TD  2 294 50 20
+56 TD  54 294 50 20
+57 I s 62.9 294 5 5
+58 TABLE  0 321 106 76
+59 TBODY  2 323 102 72
+60 TR r 2 323 102 50
+61 TD  2 323 50 50
+62 I s 99 368 5 5
+63 TD  54 323 50 72
+64 I o 2 323 102 50
+65 TR  2 375 102 20
+66 TD  2 375 50 20
+67 TABLE  0 402 54 94
+68 TBODY  2 404 50 90
+69 TR  2 404 50 44
+70 TD  2 404 50 44
+71 TR  2 450 50 44
+72 TD  2 450 50 44
+73 TABLE  0 501 54 114
+74 TBODY  2 501 50 90
+75 TBODY  2 593 50 20
+76 TR  2 593 50 20
+77 TD  2 593 50 20
+78 TABLE  0 620 54 96
+79 TBODY  2 622 50 30
+80 TR  2 622 50 30
+81 TD  2 622 50 30
+82 TBODY  2 654 50 60
+83 TR  2 654 50 25.8
+84 TD  2 654 50 25.8
+85 TR  2 681.8 50 32.2
+86 TD  2 681.8 50 32.2
+87 TABLE  0 721 54 200
+88 TBODY  2 723 50 30
+89 TR  2 723 50 30
+90 TD  2 723 50 30
+91 TBODY  2 755 50 164
+92 TR  2 755 50 164
+93 TD  2 755 50 164
+94 TABLE  0 926 64.9 64
+95 CAPTION  0 926 64.9 40
+96 TBODY  2 968 60.9 20
+97 TR  2 968 60.9 20
+98 TD  2 968 60.9 20
+99 TABLE  0 995 64.9 52
+100 CAPTION  0 995 64.9 20
+101 TBODY  6 1021 52.9 20
+102 TR  6 1021 52.9 20
+103 TD  6 1021 52.9 20
+104 TABLE  0 1052 150 44
+105 CAPTION  0 1052 150 20
+106 TBODY  2 1074 146 20
+107 TR  2 1074 146 20
+108 TD  2 1074 146 20
+109 TABLE  0 1101 90.9 46
+110 CAPTION  10 1101 70.9 46)_");
+}
+
+// Percentages of an item that is stretched, even by nothing
+void test_percent_height_in_items() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
+<div class=f><div class=t></div><div><span class=i></span></div></div>
+<div class=f><div><span class=i></span></div><div class=t style="height:1px"></div></div>
+<div class=f><div class=t></div><div><span class=i>x</span></div></div>
+<div class=f><div class=t></div><div><div class=b></div></div></div>
+<div class=f><div><span class=i>xy</span></div></div>
+<div class=f><div><div class=b>xy</div></div></div>
+<div class=g><div class=t></div><div><span class=i></span></div></div>
+<div class=g><div><span class=i>x</span></div></div>
+<div class=g><div><div class=b>x</div></div></div>
+<div class=f style="height:50px"><div><span class=i>x</span></div></div>
+<div class=f style="height:20px"><div><span class=i>x</span></div></div>
+<div class=f style="height:20px"><div><span class=i></span></div></div>
+<div class=f style="height:20px"><div>a<span class=i></span></div></div>
+<div class=f><div>a<span class=i></span></div></div>
+<div class=f><div>a<img class=i></div><div>b</div></div>
+<div class=g><div>a<span class=i></span></div></div>
+<div class=f><div><a><span class=i style="height:50%"></span></a>a</div></div>
+<div class=f style="align-items:center"><div>a<span class=i></span></div></div>
+<div class=f style="flex-direction:column;height:80px"><div style="flex:1">a<span class=i></span></div></div>
+<div class=f><div style="display:flex"><div>a<span class=i></span></div></div></div>)_",
+        R"_([...document.querySelectorAll('div,span,img')].map((e,n)=>{const r=e.getBoundingClientRect();return [n,e.tagName,e.className,r.x,r.y,r.width,r.height].map(v=>typeof v=='number'?+v.toFixed(1):v).join(' ')}).join('\n'))_", R"_(0 DIV f 0 0 300 60
+1 DIV t 0 0 30 60
+2 DIV  30 0 20 60
+3 SPAN i 30 0 20 60
+4 DIV f 0 65 300 20
+5 DIV  0 65 20 20
+6 SPAN i 0 65 20 20
+7 DIV t 20 65 30 1
+8 DIV f 0 90 300 60
+9 DIV t 0 90 30 60
+10 DIV  30 90 20 60
+11 SPAN i 30 90 20 60
+12 DIV f 0 155 300 60
+13 DIV t 0 155 30 60
+14 DIV  30 155 20 60
+15 DIV b 30 155 20 60
+16 DIV f 0 220 300 20
+17 DIV  0 220 20 20
+18 SPAN i 0 220 20 20
+19 DIV f 0 245 300 20
+20 DIV  0 245 20 20
+21 DIV b 0 245 20 20
+22 DIV g 0 270 300 60
+23 DIV t 0 270 30 60
+24 DIV  150 270 150 60
+25 SPAN i 150 270 20 60
+26 DIV g 0 335 300 20
+27 DIV  0 335 150 20
+28 SPAN i 0 335 20 20
+29 DIV g 0 360 300 20
+30 DIV  0 360 150 20
+31 DIV b 0 360 20 20
+32 DIV f 0 385 300 50
+33 DIV  0 385 20 50
+34 SPAN i 0 385 20 50
+35 DIV f 0 440 300 20
+36 DIV  0 440 20 20
+37 SPAN i 0 440 20 20
+38 DIV f 0 465 300 20
+39 DIV  0 465 20 20
+40 SPAN i 0 465 20 20
+41 DIV f 0 490 300 20
+42 DIV  0 490 28.9 20
+43 SPAN i 8.9 490 20 20
+44 DIV f 0 515 300 20
+45 DIV  0 515 28.9 20
+46 SPAN i 8.9 515 20 20
+47 DIV f 0 540 300 20
+48 DIV  0 540 28.9 20
+49 IMG i 8.9 540 20 20
+50 DIV  28.9 540 8.9 20
+51 DIV g 0 565 300 20
+52 DIV  0 565 150 20
+53 SPAN i 8.9 565 20 20
+54 DIV f 0 590 300 20
+55 DIV  0 590 28.9 20
+56 SPAN i 0 590 20 10
+57 DIV f 0 615 300 20
+58 DIV  0 615 28.9 20
+59 SPAN i 8.9 615 20 0
+60 DIV f 0 640 300 80
+61 DIV  0 640 300 80
+62 SPAN i 8.9 640 20 80
+63 DIV f 0 725 300 20
+64 DIV  0 725 28.9 20
+65 DIV  0 725 28.9 20
+66 SPAN i 8.9 725 20 20)_");
+    // Each grid lays its items out twice, which must not double with each level
+    std::string deep = "<!doctype html>";
+    for (int i = 0; i < 24; ++i) deep += "<div style='display:grid'>";
+    deep += "<div>a<span style='display:inline-block;height:100%;width:9px'></span></div>";
+    check_answers(__LINE__, deep.c_str(), "'' + [document.querySelector('span').getBoundingClientRect().height, document.querySelector('div').getBoundingClientRect().height]", "19,19");
+}
+
+// CSSOM 9: used sizes of ::before and ::after, used automatic margins
+void test_used_sizes() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}div{width:200px}
+.a::before{content:"";display:block;width:50%;height:10px;padding:3px;border:1px solid;margin-left:10%}.b::before{content:"ab";display:block}.c::before{content:"ab";display:inline-block;width:25%;height:1em}.d{position:relative;height:40px}.d::after{content:"";position:absolute;left:10%;right:10px;height:50%;top:auto;bottom:0}.e::before{content:"ab";width:30px;height:9px}.f{display:flex}.f::before{content:"ab";flex:1}.g::before{content:"";display:none;width:50%}.h::after{content:"";float:left;width:10%;height:3px;box-sizing:border-box;padding:4px}.i::before{width:50%;display:block}.j span::before{content:"";position:absolute;width:100%;height:4px}.j{position:relative}.l::before{content:"";display:block;padding-top:56.25%;margin:0 auto;width:20px}.m::before{content:"ab";display:table}.n::before{content:"ab";border:1px solid;padding:2px 10%}</style>
+<div class=a></div><div class=b></div><div class=c></div><div class=d></div><div class=e></div><div class=f>x</div><div class=g></div><div class=h></div><div class=i></div><div class=j><span>s</span></div><div class=l></div><div class=m></div><div class=n></div>)_",
+        R"_([...document.querySelectorAll('div,span')].map((e,n)=>['::before','::after'].map(p=>{const s=getComputedStyle(e,p);return [n,e.className,p].concat('width height left right top bottom marginLeft marginRight paddingLeft paddingTop'.split(' ').map(k=>s[k])).join(' ')}).join('\n')).join('\n'))_", R"_(0 a ::before 100px 10px auto auto auto auto 20px 0px 3px 3px
+0 a ::after auto auto auto auto auto auto 0px 0px 0px 0px
+1 b ::before 200px 20px auto auto auto auto 0px 0px 0px 0px
+1 b ::after auto auto auto auto auto auto 0px 0px 0px 0px
+2 c ::before 50px 16px auto auto auto auto 0px 0px 0px 0px
+2 c ::after auto auto auto auto auto auto 0px 0px 0px 0px
+3 d ::before auto auto auto auto auto auto 0px 0px 0px 0px
+3 d ::after 170px 20px 20px 10px 20px 0px 0px 0px 0px 0px
+4 e ::before 30px 9px auto auto auto auto 0px 0px 0px 0px
+4 e ::after auto auto auto auto auto auto 0px 0px 0px 0px
+5 f ::before 192px 20px auto auto auto auto 0px 0px 0px 0px
+5 f ::after auto auto auto auto auto auto 0px 0px 0px 0px
+6 g ::before 50% auto auto auto auto auto 0px 0px 0px 0px
+6 g ::after auto auto auto auto auto auto 0px 0px 0px 0px
+7 h ::before auto auto auto auto auto auto 0px 0px 0px 0px
+7 h ::after 20px 8px auto auto auto auto 0px 0px 4px 4px
+8 i ::before 50% auto auto auto auto auto 0px 0px 0px 0px
+8 i ::after auto auto auto auto auto auto 0px 0px 0px 0px
+9 j ::before auto auto auto auto auto auto 0px 0px 0px 0px
+9 j ::after auto auto auto auto auto auto 0px 0px 0px 0px
+10  ::before 200px 4px 20px -20px 0px 16px 0px 0px 0px 0px
+10  ::after auto auto auto auto auto auto 0px 0px 0px 0px
+11 l ::before 20px 0px auto auto auto auto 90px 90px 0px 112.5px
+11 l ::after auto auto auto auto auto auto 0px 0px 0px 0px
+12 m ::before 17.7969px 20px auto auto auto auto 0px 0px 0px 0px
+12 m ::after auto auto auto auto auto auto 0px 0px 0px 0px
+13 n ::before auto auto auto auto auto auto 0px 0px 10% 2px
+13 n ::after auto auto auto auto auto auto 0px 0px 0px 0px)_");
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0}.w{width:200px}.w *{width:20px;height:5px}</style><div class=w><p style="margin:0 auto"></p><p style="margin:0 10px 0 auto"></p><p style="margin:3px"></p><table style="margin:0 auto"></table></div><div class=w style="display:grid;height:50px"><p style="margin:auto"></p></div><div class=w style="position:relative;height:50px"><p style="margin:auto;position:absolute;inset:0"></p></div><div class=w dir=rtl><p style="margin:0"></p></div><div class=w align=center><p style="margin:0"></p></div>)_",
+        R"_([...document.querySelectorAll('p,table')].map((e,n)=>{const s=getComputedStyle(e);return [n,s.marginTop,s.marginRight,s.marginBottom,s.marginLeft].join(' ')}).join('\n'))_", R"_(0 0px 90px 0px 90px
+1 0px 10px 0px 170px
+2 3px 3px 3px 3px
+3 0px 90px 0px 90px
+4 0px 0px 0px 0px
+5 22.5px 90px 22.5px 90px
+6 0px 0px 0px 0px
+7 0px 0px 0px 0px)_");
+}
+
 // offsetTop does not depend on how far boxes below the offsetParent are scrolled; the answers of Chromium
 void test_offsets_in_scrollers() {
     Browser b(1280, 744, true);
@@ -10095,6 +10574,9 @@ void run_css_tests() {
     test_static_positions_rtl();
     test_boxes_right_to_left();
     test_absolute_in_grid_area();
+    test_parts_of_tables();
+    test_percent_height_in_items();
+    test_used_sizes();
     test_offsets_in_scrollers();
     test_zoom();
     test_zoom_places();

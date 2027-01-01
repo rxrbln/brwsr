@@ -2016,7 +2016,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             _doc->dirty_paint = true;
         }
         const ComputedStyle* base_st = nullptr;
-        const LayoutBox* box = nullptr;
+        const LayoutBox *box = nullptr, *tree = nullptr;
         const StyleMap* shown = &_styles;
         const StyleMap* not_shown = &_hidden_styles;
         StyleMap hidden, boxless; // of a frame
@@ -2038,7 +2038,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                     shown = &kv.second.styles;
                     not_shown = &hidden;
                     const MediaEnv env{static_cast<float>(kv.second.width), static_cast<float>(kv.second.height), _dpr, is_touch_device(), kv.first};
-                    if (kv.second.layout) box = kv.second.layout->find_box(n);
+                    tree = kv.second.layout.get();
+                    if (tree) box = tree->find_box(n);
                     if (auto iit = kv.second.styles.find(n); iit != kv.second.styles.end()) {
                         base_st = &iit->second;
                     } else if (box) {
@@ -2052,7 +2053,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 }
             }
         } else {
-            box = _layout ? _layout->find_box(n) : nullptr;
+            tree = _layout.get();
+            box = tree ? tree->find_box(n) : nullptr;
             if (auto it = _styles.find(n); it != _styles.end()) {
                 base_st = &it->second;
             } else {
@@ -2079,7 +2081,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                     boxed = false;
                 }
                 if (!st_ptr) return false;
-                box = nullptr;
+                box = tree && boxed ? tree->find_generated(n, after) : nullptr;
             } else if ((ascii_ieq(pseudo, "::file-selector-button") || ascii_ieq(pseudo, "::-webkit-file-upload-button")) && base_st->pseudos->file_button) {
                 st_ptr = base_st->pseudos->file_button.get();
                 box = nullptr;
@@ -2476,6 +2478,25 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             else out = fmt_px(far ? cb.y + cb.h - (box->border_box.y - box->moved_y + box->border_box.h + box->mar_b) : box->border_box.y - box->moved_y - box->mar_t - cb.y);
             return true;
         }
+        // The layout moves a box by its automatic margins and keeps none for them
+        const auto took_auto = [&](bool across, bool far) {
+            const Length &own = across ? (far ? st.margin.right : st.margin.left) : far ? st.margin.bottom : st.margin.top;
+            if (!box || !own.is_auto() || !box->parent || box->parent->style->display == Display::Flex || box->parent->style->display == Display::InlineFlex) return false;
+            const bool absolute = st.position == Position::Absolute || st.position == Position::Fixed;
+            const Length &from = across ? st.left : st.top, &to = across ? st.right : st.bottom;
+            if (absolute ? from.is_auto() || to.is_auto() : !across || st.float_mode != FloatMode::None || box->parent->style->display == Display::Grid) return false;
+            const Rect cb = box->containing_block(vw, vh);
+            const float size = across ? cb.w : cb.h;
+            const auto inset = [&](const Length& l) { return absolute ? l.resolve(size, st.font_size, root_font_px, vw, vh) : 0.0f; };
+            const float at = across ? box->border_box.x - box->moved_x - box->rel_x - cb.x + (absolute ? 0.0f : box->parent->scroll_left) : box->border_box.y - box->moved_y - box->rel_y - cb.y;
+            const float room = far ? size - at - (across ? box->border_box.w : box->border_box.h) - inset(to) : at - inset(from);
+            out = fmt_px(std::max(0.0f, room));
+            return true;
+        };
+        if (prop == "margin-left" && took_auto(true, false)) return true;
+        if (prop == "margin-right" && took_auto(true, true)) return true;
+        if (prop == "margin-top" && took_auto(false, false)) return true;
+        if (prop == "margin-bottom" && took_auto(false, true)) return true;
         if (prop == "margin-top")    { out = box && st.display != Display::Table ? fmt_px(box->mar_t) : fmt_len(st.margin.top); return true; }
         if (prop == "margin-right")  { out = box ? fmt_px(box->mar_r) : fmt_len(st.margin.right); return true; }
         if (prop == "margin-bottom") { out = box && st.display != Display::Table ? fmt_px(box->mar_b) : fmt_len(st.margin.bottom); return true; }
