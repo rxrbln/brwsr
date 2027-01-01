@@ -1715,6 +1715,8 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::VerticalAlign: reset(&S::vertical_align, &S::vertical_align_len); break;
     case PropId::TextTransform: inherit(&S::text_transform); break;
     case PropId::TextIndent: inherit(&S::text_indent); break;
+    case PropId::TabSize: inherit(&S::tab_size, &S::tab_size_px); break;
+    case PropId::CaptionSide: inherit(&S::caption_below); break;
     case PropId::TextDecoration:
         reset(&S::underline, &S::line_through, &S::decoration_color_set, &S::decoration_color, &S::decoration_thickness);
         break;
@@ -2590,6 +2592,7 @@ bool known_keyword(PropId pid, std::string_view val) {
     case PropId::TextAlign: return any({"left", "right", "center", "justify", "start", "end", "match-parent", "-webkit-left", "-webkit-right", "-webkit-center",
                                         "-webkit-match-parent", "-moz-left", "-moz-right", "-moz-center"});
     case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end", "match-parent"});
+    case PropId::CaptionSide: return any({"top", "bottom"});
     case PropId::TextWrapMode: return any({"wrap", "nowrap"});
     case PropId::WhiteSpaceCollapse: return any({"collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"});
     case PropId::WordBreak: return any({"normal", "break-all", "keep-all", "break-word", "auto-phrase"});
@@ -3932,6 +3935,18 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::TextIndent:
         parse_length(val, st.text_indent, fp, root_font, vw, vh);
         break;
+    case PropId::TabSize: {
+        float n = 0.0f;
+        Length l;
+        if (parse_number(val, n)) {
+            if (n >= 0.0f) { st.tab_size = n; st.tab_size_px = false; }
+        } else if (parse_length(val, l, fp, root_font, vw, vh) && is_fixed_size(l) && l.unit != Length::Unit::Percent && l.value >= 0.0f) {
+            st.tab_size = l.resolve(0.0f, fp, root_font, vw, vh);
+            st.tab_size_px = true;
+        }
+        break;
+    }
+    case PropId::CaptionSide: st.caption_below = ascii_ieq(val, "bottom"); break;
     case PropId::TextDecoration:
     case PropId::TextDecorationLine: {
         bool under = false, through = false, current = true;
@@ -5169,6 +5184,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         st.border_collapse = parent->border_collapse;
         st.text_transform = parent->text_transform;
         st.text_indent = parent->text_indent;
+        st.tab_size = parent->tab_size;
+        st.tab_size_px = parent->tab_size_px;
+        st.caption_below = parent->caption_below;
         st.underline_offset = parent->underline_offset;
         st.white_space = parent->white_space;
         st.text_balance = parent->text_balance;

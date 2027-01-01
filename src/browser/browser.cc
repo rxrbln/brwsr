@@ -2096,6 +2096,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = kNames[static_cast<size_t>(st.text_transform)];
             return true;
         }
+        if (prop == "tab-size") { out = st.tab_size_px ? fmt_px(st.tab_size) : fmt_num(st.tab_size); return true; }
+        if (prop == "caption-side") { out = st.caption_below ? "bottom" : "top"; return true; }
         if (prop == "text-indent") {
             out = st.text_indent.unit == Length::Unit::Percent ? fmt_num(st.text_indent.value) + "%"
                                                                : fmt_px(st.text_indent.resolve(vw, st.font_size, root_font_px, vw, vh));

@@ -247,6 +247,8 @@ enum class PropId : uint16_t {
     VerticalAlign,
     TextTransform,
     TextIndent,
+    TabSize,
+    CaptionSide,
     TextDecoration,
     TextDecorationLine,
     TextDecorationColor,

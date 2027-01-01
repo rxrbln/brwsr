@@ -620,6 +620,9 @@ struct ComputedStyle {
     BlockAlign    block_align = BlockAlign::None;
     TextTransform text_transform = TextTransform::None;
     Length        text_indent = Length::px(0);
+    float         tab_size = 8.0f;     // characters, or px
+    bool          tab_size_px = false;
+    bool          caption_below = false; // caption-side: bottom
     bool          underline = false;
     bool          line_through = false;
     bool          decoration_color_set = false; // else it is `color`

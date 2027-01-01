@@ -1633,13 +1633,18 @@ struct LayoutCtx {
         const bool keep_nl = st.white_space != WhiteSpace::Normal && st.white_space != WhiteSpace::NoWrap;
         break_after = false;
         if (keep_nl && t[i] == '\n') return i + 1;
-        if (st.white_space == WhiteSpace::NoWrap || st.white_space == WhiteSpace::Pre) return keep_nl ? std::min(t.find('\n', i), t.size()) : t.size();
+        const bool tabs = !collapses_spaces(st);
+        if (tabs && t[i] == '\t') {
+            break_after = st.white_space == WhiteSpace::PreWrap;
+            return i + 1;
+        }
+        if (st.white_space == WhiteSpace::NoWrap || st.white_space == WhiteSpace::Pre) return keep_nl ? std::min(t.find_first_of("\n\t", i), t.size()) : t.size();
         if (t[i] == ' ') {
             break_after = !breaks.used || base + i + 1 >= breaks.size || breaks.has(base + i + 1);
             return i + 1;
         }
         if (breaks.used) {
-            const size_t space = std::min({t.find(' ', i), keep_nl ? t.find('\n', i) : std::string_view::npos, t.size()});
+            const size_t space = std::min(t.find_first_of(tabs ? " \n\t" : keep_nl ? " \n" : " ", i), t.size());
             size_t end = breaks.behind(base + i);
             while (st.word_break == WordBreak::KeepAll && end != std::string_view::npos && end - base < space && between_letters(t, end - base)) end = breaks.behind(end);
             if (end == std::string_view::npos || end - base > space) return space;
@@ -1650,7 +1655,7 @@ struct LayoutCtx {
         char prev = 0;
         for (size_t p = i; p < t.size(); ++p) {
             const char c = t[p];
-            if (c == ' ' || (keep_nl && c == '\n')) return p;
+            if (c == ' ' || (keep_nl && c == '\n') || (tabs && c == '\t')) return p;
             const bool digit = c >= '0' && c <= '9';
             if (p > i && !never_first(c) && !digit && ((prev == '/' && c != '/') || (prev == '-' && p > i + 1 && c != '-'))) {
                 break_after = true;
@@ -1662,8 +1667,16 @@ struct LayoutCtx {
         return t.size();
     }
 
-    // Width of a line of text, as the sum of the tokens that the line builder places
-    float measure_words(std::string_view text, const ComputedStyle& st) const {
+    // CSS Text 3 4.2: the width of a tab that begins `from` the edge of the block
+    float tab_width(const ComputedStyle& st, float from) const {
+        const float space = space_width(st), stop = st.tab_size_px ? st.tab_size : st.tab_size * space;
+        if (stop <= 0.0f) return 0.0f;
+        const float w = stop - std::fmod(std::max(0.0f, from), stop);
+        return w < space * 0.5f ? w + stop : w;
+    }
+
+    // Width of a line of text that begins `from` the edge, as the sum of the tokens that the line builder places
+    float measure_words(std::string_view text, const ComputedStyle& st, float from = 0.0f) const {
         const float space_w = space_width(st);
         const TextBreaks breaks(text);
         float w = 0.0f;
@@ -1671,7 +1684,7 @@ struct LayoutCtx {
             bool brk = false;
             const size_t end = next_token(text, i, st, brk, breaks);
             const std::string_view tok = text.substr(i, end - i);
-            w += tok == " " ? space_w : measure_text_spaced(tok, st);
+            w += tok == " " ? space_w : tok == "\t" ? tab_width(st, from + w) : measure_text_spaced(tok, st);
             i = end;
         }
         return w;
@@ -1708,6 +1721,7 @@ struct LayoutCtx {
         float above = 0.0f, below = 0.0f; // the baseline of the item
         float space_w = 0.0f;
         bool dropped = false;
+        bool tab = false;
         bool is_text() const { return kind == InlinePiece::Kind::Text; }
         bool is_content() const { return kind == InlinePiece::Kind::Text || kind == InlinePiece::Kind::Box; }
     };
@@ -1865,12 +1879,12 @@ struct LayoutCtx {
             cur_x += w;
             return lines.back().items.back();
         };
-        auto place_text = [&](InlinePiece& p, std::string_view word, float w, float space_w) {
+        auto place_text = [&](InlinePiece& p, std::string_view word, float w, float space_w, bool tab = false) {
             const ComputedStyle& st = *p.style;
             content = true;
             if (!lines.back().items.empty()) {
                 LineItem& prev = lines.back().items.back();
-                if (prev.is_text() && prev.piece->style == p.style && prev.piece->shift == p.shift && prev.piece->valign == p.valign && prev.piece->opacity == p.opacity) {
+                if (!tab && !prev.tab && prev.is_text() && prev.piece->style == p.style && prev.piece->shift == p.shift && prev.piece->valign == p.valign && prev.piece->opacity == p.opacity) {
                     prev.run.text.append(word);
                     add_text_extent(word, st, prev.above, prev.below);
                     prev.w += w;
@@ -1880,6 +1894,7 @@ struct LayoutCtx {
             }
             LineItem& it = place(p, w);
             it.space_w = space_w;
+            it.tab = tab;
             text_extent(st, it.above, it.below);
             add_text_extent(word, st, it.above, it.below);
             InlineRun& run = it.run;
@@ -1915,7 +1930,7 @@ struct LayoutCtx {
             InlinePiece* piece;
             std::string_view word;
             float w = 0.0f, space_w = 0.0f;
-            bool break_before = false, space = false, newline = false;
+            bool break_before = false, space = false, newline = false, tab = false;
         };
         std::vector<Tok> toks;
         bool can_break = false; // before the next token
@@ -1933,10 +1948,11 @@ struct LayoutCtx {
                     bool after = false;
                     const size_t end = next_token(p.text, i, st, after, breaks, base);
                     Tok t{&p, std::string_view(p.text).substr(i, end - i)};
-                    t.space = t.word == " ";
+                    t.tab = t.word == "\t" && !collapses_spaces(st);
+                    t.space = t.word == " " || t.tab;
                     t.newline = t.word == "\n" && st.white_space != WhiteSpace::Normal && st.white_space != WhiteSpace::NoWrap;
                     t.space_w = space_w;
-                    t.w = t.newline ? 0.0f : t.space ? space_w : measure_text_spaced(t.word, st);
+                    t.w = t.newline || t.tab ? 0.0f : t.space ? space_w : measure_text_spaced(t.word, st);
                     t.break_before = can_break || t.newline;
                     can_break = after || t.newline;
                     toks.push_back(t);
@@ -2020,6 +2036,11 @@ struct LayoutCtx {
                     continue;
                 }
                 const ComputedStyle& st = *p.style;
+                if (t.tab) { // drawn as a space, so that nothing of it is seen
+                    const float w = tab_width(st, lines.back().lx + cur_x - parent.content_box.x);
+                    place_text(p, " ", w, w, true);
+                    continue;
+                }
                 if (!content && t.space && collapses_spaces(st)) continue;
                 const bool wrap = st.white_space != WhiteSpace::NoWrap && st.white_space != WhiteSpace::Pre;
                 const float full = lines.back().avail + kFitTolerance;
@@ -2570,7 +2591,8 @@ struct LayoutCtx {
                     const size_t end = next_token(t, pos, pst, after, breaks);
                     const std::string_view w = std::string_view(t).substr(pos, end - pos);
                     pos = end;
-                    if (w == " " || w == "\n") flush_word();
+                    if (w == " " || w == "\n" || (w == "\t" && after)) flush_word();
+                    else if (w == "\t") cur_word_w += tab_width(pst, cur_word_w);
                     else if (any) best = std::max(best, widest_character(w, pst));
                     else cur_word_w += measure_text_spaced(w, pst);
                     if (after && w.ends_with("\xC2\xAD")) cur_word_w += measure_text_spaced("-", pst);
@@ -2832,7 +2854,7 @@ struct LayoutCtx {
                         size_t nl = t.find('\n', pos);
                         std::string_view seg(t.data() + pos, (nl == std::string::npos ? t.size() : nl) - pos);
                         if (!seg.empty()) {
-                            cur_line_w += measure_words(seg, pst);
+                            cur_line_w += measure_words(seg, pst, cur_line_w);
                             end_space_w = -1.0f;
                             line_begins = false;
                         }
@@ -4878,6 +4900,7 @@ struct LayoutCtx {
         const ComputedStyle& st = box.style;
         float captions_h = 0.0f;
         for (const Node* n : g.captions) {
+            if (style_of(n).caption_below) continue;
             auto cap = layout_element_impl(n, box.border_box.w, -1.0f, box.border_box.x, box.border_box.y + captions_h, false, -1.0f);
             if (!cap) continue;
             captions_h += cap->border_box.h + cap->mar_t + cap->mar_b;
@@ -4888,6 +4911,13 @@ struct LayoutCtx {
             box.border_box.y += captions_h;
             box.content_box.y += captions_h;
             content_y += captions_h;
+        }
+        for (const Node* n : g.captions) {
+            if (!style_of(n).caption_below) continue;
+            auto cap = layout_element_impl(n, box.border_box.w, -1.0f, box.border_box.x, box.border_box.y, false, -1.0f);
+            if (!cap) continue;
+            box.mar_b += cap->border_box.h + cap->mar_t + cap->mar_b; // finish_height() puts it there
+            box.children.push_back(std::move(cap));
         }
         box.content_box.h = 0.0f;
         const size_t nrows = g.rows.size(), ncols = g.ncols;
@@ -5143,6 +5173,16 @@ struct LayoutCtx {
             return;
         }
     }
+    float place_captions_below(LayoutBox& box) const {
+        const float from = box.border_box.y + box.border_box.h;
+        float y = from;
+        for (auto& ch : box.children) {
+            if (ch->style.display != Display::TableCaption || !ch->style.caption_below) continue;
+            place_at(*ch, ch->border_box.x + ch->rel_x, y + ch->mar_t);
+            y += ch->mar_t + ch->border_box.h + ch->mar_b;
+        }
+        return y - from;
+    }
     // The used height, when content_box.h is that of the content
     __attribute__((noinline)) void finish_height(LayoutBox& box, float containing_h, float forced_border_h, float least) const {
         const ComputedStyle& st = style_of(box.node);
@@ -5165,10 +5205,11 @@ struct LayoutCtx {
         if (has_definite_h(st.min_height, containing_h)) h = std::max(h, len(st.min_height, ch, st.font_size) - pb);
         box.content_box.h = h;
         box.border_box.h = h + vert_pb;
+        const float captions = st.display == Display::Table ? place_captions_below(box) : 0.0f;
         if (h > natural_h) { // taller than the content: the margins inside do not reach the edge
             box.collapses = false;
             box.bot_mar = {};
-            box.bot_mar.add(box.mar_b);
+            box.bot_mar.add(box.mar_b - captions);
         }
     }
 
@@ -5177,6 +5218,7 @@ struct LayoutCtx {
         float x = 0.0f, w = 0.0f, top = 0.0f, own = 0.0f;
         bool cleared = false;
         size_t floats = 0; // there were before it
+        float own_below = 0.0f;
     };
 
     // The content of a block: floats, clear, margins that collapse, and inline groups.
@@ -5281,7 +5323,7 @@ struct LayoutCtx {
             } else {
                 if (at_top) mar.add(b->top_mar);
                 end_margins();
-                cur_y = want + (b->mar_t - at.own) + b->border_box.h; // a caption is over the border box
+                cur_y = want + (b->mar_t - at.own) + b->border_box.h + (b->mar_b - at.own_below); // captions are outside the border box
                 mar = b->bot_mar;
             }
             box.children.push_back(std::move(b));
@@ -5289,7 +5331,8 @@ struct LayoutCtx {
 
         BlockPlace place(const ComputedStyle& cst, const MarginSet* margins) const {
             const Rect& in = box.content_box;
-            BlockPlace at{in.x, in.w, 0.0f, cst.margin.top.is_auto() ? 0.0f : ctx.len(cst.margin.top, in.w, cst.font_size), false, floats.size()};
+            BlockPlace at{in.x, in.w, 0.0f, cst.margin.top.is_auto() ? 0.0f : ctx.len(cst.margin.top, in.w, cst.font_size), false, floats.size(),
+                          cst.margin.bottom.is_auto() ? 0.0f : ctx.len(cst.margin.bottom, in.w, cst.font_size)};
             MarginSet m;
             m.add(at.own);
             const float hypo = cur_y + gap_with(margins ? *margins : m);
@@ -6887,7 +6930,7 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         for (const auto& ch : own->children) { // captions belong to the box of a table
             if (own->style.display != Display::Table || ch->style.display != Display::TableCaption) continue;
             const float top = std::min(out.y, ch->border_box.y - ch->mar_t);
-            out.h += out.y - top;
+            out.h = std::max(out.y + out.h, ch->border_box.y + ch->border_box.h + ch->mar_b) - top;
             out.y = top;
         }
         if (lines) lines->push_back(out);

@@ -2694,6 +2694,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "-webkit-appearance") return PropId::Appearance;
         if (p == "-webkit-background-clip") return PropId::WebkitBackgroundClip;
         if (p == "-webkit-line-clamp") return PropId::WebkitLineClamp;
+        if (p == "-moz-tab-size") return PropId::TabSize;
         if (p == "-webkit-text-fill-color") return PropId::WebkitTextFillColor;
         if (p == "-webkit-column-break-inside") return PropId::BreakInside;
         for (const std::string_view same : {"-webkit-animation", "-webkit-transform", "-webkit-transition", "-webkit-perspective", "-webkit-backface-visibility"})
@@ -2800,6 +2801,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "clear") return PropId::Clear;
         if (p == "clip") return PropId::Clip;
         if (p == "clip-path") return PropId::ClipPath;
+        if (p == "caption-side") return PropId::CaptionSide;
         if (p == "column-gap") return PropId::ColumnGap;
         if (p == "column-count") return PropId::ColumnCount;
         if (p == "column-width") return PropId::ColumnWidth;
@@ -2972,6 +2974,7 @@ PropId lookup_prop_id(std::string_view p) {
     case 't':
         if (p == "top") return PropId::Top;
         if (p == "table-layout") return PropId::TableLayout;
+        if (p == "tab-size") return PropId::TabSize;
         if (p == "text-align") return PropId::TextAlign;
         if (p == "text-align-last") return PropId::TextAlignLast;
         if (p == "text-wrap-mode") return PropId::TextWrapMode;

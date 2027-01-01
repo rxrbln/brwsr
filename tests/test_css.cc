@@ -3533,6 +3533,40 @@ for(const v of ['white-space-collapse:preserve','white-space-collapse:preserve;t
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
+// CSS Text 3 4.2, CSS 2.1 17.4.1: places of the reference engine
+void test_tabs_and_captions() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/30px monospace}pre{margin:0;font:inherit}table{border-spacing:0}td,caption{padding:0}</style>
+<pre>a	b	cc	d</pre><pre style="tab-size:4">a	b	abcd	d</pre><pre style="tab-size:50px">a	b	abcd	d</pre><pre style="tab-size:4">ab<b>c	d</b>	e</pre><pre style="tab-size:0">a	b</pre><pre style="tab-size:4">	x
+		y</pre><div style="white-space:pre-wrap;tab-size:4;width:100px">abc	def	ghi	jkl</div><pre style="tab-size:4;padding-left:7px">a	b</pre><pre style="tab-size:4;letter-spacing:2px">a	b</pre>
+<table><caption style="caption-side:bottom">below</caption><caption>above</caption><tr><td>cell</table><p>after
+<table style="margin:0 0 40px"><caption style="caption-side:bottom;margin-top:5px">b</caption><tr><td>c</table><p>d<div style="float:left;white-space:pre;tab-size:4">ab	c</div>)_", Url::parse("https://tabs.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_((()=>{const o=[];for(const e of document.querySelectorAll('pre,div,td,caption,table,p')){const r=[],w=document.createTreeWalker(e,4),t=e.getBoundingClientRect();if(e.tagName!='TABLE')for(let n;n=w.nextNode();)for(const m of n.data.matchAll(/\S+/g)){const g=document.createRange();g.setStart(n,m.index);g.setEnd(n,m.index+m[0].length);const q=g.getBoundingClientRect();r.push(Math.round(q.x)+','+Math.round((q.y-t.y-3)/30))}o.push(e.tagName+' '+Math.round(t.y)+' '+Math.round(t.height)+' | '+r.join(' '))}return o.join('\n')})())_", &r, &e);
+    const char* const want = R"_(PRE 0 30 | 0,0 96,0 193,0 289,0
+PRE 30 30 | 0,0 48,0 96,0 193,0
+PRE 60 30 | 0,0 50,0 100,0 200,0
+PRE 90 30 | 0,0 24,0 48,0 96,0
+PRE 120 30 | 0,0 12,0
+PRE 150 60 | 48,0 96,1
+DIV 210 60 | 0,0 48,0 0,1 48,1
+PRE 270 30 | 7,0 55,0
+PRE 300 30 | 0,0 56,0
+TABLE 330 90 | 
+CAPTION 390 30 | 0,0
+CAPTION 330 30 | 0,0
+TD 360 30 | 0,0
+P 440 30 | 0,0
+TABLE 490 65 | 
+CAPTION 525 30 | 0,0
+TD 490 30 | 0,0
+P 595 30 | 0,0
+DIV 645 30 | 0,0 48,0)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 // CSS Text 4 6.2: the lines of the reference engine
 void test_balanced_lines() {
     Browser b(1280, 744, true);
@@ -4129,6 +4163,7 @@ void run_css_tests() {
     test_balanced_lines();
     test_justified_text();
     test_logical_properties();
+    test_tabs_and_captions();
     test_display_and_white_space_parts();
     test_extent_of_other_fonts();
     test_generated_layout();
