@@ -2702,6 +2702,47 @@ setTimeout(() => console.log('finished'), 300);</script>)JS";
     CHECK(sent("/hide", "text/plain", "\r\n\r\nbye"));
 }
 
+// The places are those of Chromium
+void test_error_places() {
+    TestServer other([](const std::string&) { return http_ok("\n noTell()", "Content-Type: text/javascript\r\n"); });
+    TestServer srv([](const std::string& req) {
+        if (req.starts_with("GET /f.js ")) return http_ok(R"JS(// file
+addEventListener('click', () => 0);
+  noFile();
+)JS", "Content-Type: text/javascript\r\n");
+        if (req.starts_with("GET /w.js ")) return http_ok(R"JS(onerror = (m, f, l, c) => { postMessage(['in', new URL(f).pathname, l, c].join(' ')); };
+onmessage = () => {
+  noWorker(); };
+)JS", "Content-Type: text/javascript\r\n");
+        return http_ok(R"HTML(<!doctype html><script>var R = [], path = (f) => f.replace(/^.*\/\/[^/]*/, ''); onerror = (m, f, l, c) => { R.push([m.split(' ').pop(), path(f), l, c].join()); }; addEventListener('error', (e) => { if (e.message) R.push([path(e.filename), e.lineno, e.colno].join()); }); no1();</script>
+<p>ä</p><script>/* ä𝄞 */ no2();
+</script><script>
+  no3(</script>
+<script src="f.js"></script>
+<script>(0, eval)('1;\n  no4()');</script>
+<p id=p onclick="let a;
+ no5()"></p><script>p.click();</script>
+<script>document.write('<script>\nno6()</' + 'script>');</script>
+<script>{ const s = document.createElement('script'); s.text = '\n no7()'; document.body.append(s); }</script>
+<iframe srcdoc="<script>onerror = (m, f, l, c) => parent.R.push(['frame', f, l, c].join());
+ no8()</script>"></iframe>
+<script>window.onload = () => { const w = new Worker('w.js'); w.onmessage = (e) => R.push(e.data); w.onerror = (e) => { R.push('out ' + [path(e.filename), e.lineno, e.colno]); setTimeout(() => { console.log('places ' + R.join(' ')); }, 50); }; w.postMessage(1); };</script>
+)HTML", "Content-Type: text/html\r\n");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    std::string got = console_until(b, "\nplaces ");
+    CHECK(line_in(got, "places defined,/page,1,272 /page,1,272 defined,/page,2,31 /page,2,31 input,/page,4,7 /page,4,7 defined,/f.js,3,3 /f.js,3,3 "
+                       "defined,,2,3 ,2,3 defined,/page,9,2 /page,9,2 defined,,2,1 ,2,1 defined,,2,2 ,2,2 frame,about:srcdoc,2,2 "
+                       "in /w.js 3 3 out /w.js,3,3 defined,/w.js,3,3 /w.js,3,3"));
+    TestServer muted([&](const std::string&) {
+        return html("<script>onerror = (...a) => console.log('muted ' + JSON.stringify(a));</script><script src='" + other.url("/x.js", "localhost") + "'></script>");
+    });
+    CHECK(b.navigate(muted.url("/")));
+    CHECK(line_in(console_until(b, "\nmuted "), "muted [\"Script error.\",\"\",0,0,null]"));
+}
+
 // Scripts see a TypeError only, the console says why a request failed
 void test_failed_fetch_cause() {
     std::string own, other;
@@ -4545,6 +4586,7 @@ void run_net_tests() {
     test_page_fetch();
     test_resource_entries();
     test_beacons();
+    test_error_places();
     test_failed_fetch_cause();
     test_fetch_omit_and_worker_origin();
     test_worker_requests();

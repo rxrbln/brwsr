@@ -387,11 +387,13 @@ public:
     void set_current_script(Node* script_node);
     Node* current_script() const;
     void note_external_script(const Document* doc, bool runs);
+    void note_start(const Node* script); // of the text that is evaluated next
     // While it lives this script runs: one with an address, or a module, does not open its document with write()
     class RunningScript {
     public:
         RunningScript(JsEngine& js, Node* script, bool module) : _js(js), _around(js.current_script()), _external(script && (module || script->has_attr("src"))) {
             _js.set_current_script(module ? nullptr : script);
+            _js.note_start(script);
             if (_external) _js.note_external_script(script->owner_doc, true);
         }
         ~RunningScript() {

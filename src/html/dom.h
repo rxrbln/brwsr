@@ -418,6 +418,11 @@ void associate_form(Node& control, Node& form);
 
 bool is_js_mime_type(std::string_view type); // also true for the empty one
 
+// A place in the text of a document: lines and columns count from 1, columns in UTF-16 units. 0: not known
+struct SourcePlace {
+    uint32_t line = 0, column = 0;
+};
+
 struct Document {
     // Element-id index declared before `root` so `root` tears down first
     uint64_t _names_gen = 1; // raised when an element with an id or a name joins, leaves or changes
@@ -450,6 +455,8 @@ struct Document {
     std::unique_ptr<Node> root;
     Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8
     bool quirks = false; // HTML quirks mode
+    // The places right after the start tags of inline scripts and of elements with on... attributes, by node id
+    std::unordered_map<uint32_t, SourcePlace> script_places;
     // Set for everything, or only since the style sheets changed: then their rules tell which elements that can concern
     class SheetsFlag {
     public:

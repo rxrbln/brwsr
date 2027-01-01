@@ -590,6 +590,11 @@ struct EngineState {
     std::vector<uint32_t> external_scripts; // the documents whose scripts with an address, or modules, run now
     std::function<bool(const Node&, std::string_view, std::string_view)> script_policy;
     NodeRef current_script;
+    struct InlineScript {
+        uint32_t document = 0;
+        SourcePlace place;
+    };
+    std::optional<InlineScript> inline_script; // whose text is evaluated next
     DomBridge* running = nullptr; // whose scripts run now
     DomBridge* page = nullptr;    // null between the pages
     double task_limit_ms = 60000.0;
@@ -894,6 +899,12 @@ static std::string iframe_effective_url(const DomBridge* b, const Node* iframe, 
     }
     if (!url_override.empty()) return std::string(url_override);
     return "about:blank";
+}
+
+// What document.URL says; document_url() has the address of its origin
+static std::string document_address(const DomBridge* b, uint32_t id) {
+    const auto frame = b->iframe_root_to_el.find(id);
+    return id && id != b->root_document && frame != b->iframe_root_to_el.end() && frame->second ? iframe_effective_url(b, frame->second) : b->url;
 }
 
 static uint32_t blank_document_owner(const DomBridge* b, const Node* iframe);
@@ -3809,6 +3820,50 @@ template <typename F> [[gnu::noinline]] void run_guarded(JSRuntime& rt, DomBridg
 
 void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message = nullptr);
 
+// The name of a text in the places of its errors, and where it starts in the file of that name
+struct SourceStart {
+    std::string file;
+    SourcePlace place{1, 1};
+};
+
+// Of the document if the markup has the text; what scripts insert has no file
+SourceStart start_in(const DomBridge* b, uint32_t document, SourcePlace place) {
+    if (!place.line) return {};
+    return {document_address(b, document), place};
+}
+
+SourceStart next_start(const DomBridge* b, std::string_view url) {
+    const auto script = std::exchange(b->engine->inline_script, std::nullopt);
+    return script ? start_in(b, script->document, script->place) : SourceStart{std::string(url)};
+}
+
+// The part of `src` from `at` on starts at `place`
+void place_source(JSRuntime& rt, const std::shared_ptr<const std::string>& src, size_t at, SourcePlace place) {
+    if (!src || (!at && place.line == 1 && place.column == 1)) return;
+    JSRuntime::SourceLines lines{src, {{}, {static_cast<u32>(at), place.line, place.column}}};
+    JSRuntime::SourceLines::Mark m = lines.marks.back();
+    JSRuntime::SourceLines::walk(*src, m, static_cast<u32>(src->size()), &lines.marks);
+    rt.sourceLines.insert_or_assign(src.get(), std::move(lines));
+}
+
+// The same for an error of the parser; the part starts with the line `first`
+void place_syntax_error(JSRuntime& rt, u32 first, SourcePlace place) {
+    auto& t = rt.throwPlace;
+    if (t.proto || t.line < first || !isTag(rt.thrownVal, TAG_OBJ)) return;
+    const auto text = [&] { return "\n    at " + t.url + ':' + std::to_string(t.line) + ':' + std::to_string(t.column); };
+    const std::string was = text();
+    if (t.line == first) t.column += place.column - 1;
+    t.line += place.line - first;
+    JSObject* error = asPtr<JSObject>(rt.thrownVal);
+    const JSVal old = rt.getObjProp(error, rt.propStack);
+    if (!isTag(old, TAG_STR)) return;
+    std::string stack(strView(asPtr<JSString>(old)));
+    if (const size_t i = stack.find(was); i != std::string::npos) {
+        stack.replace(i, was.size(), text());
+        rt.setHiddenProp(error, rt.propStack, fromPtr(TAG_STR, rt.newString(stack)));
+    }
+}
+
 #include "events.h"
 
 [[gnu::noinline]] void report_uncaught_error(JSRuntime& rt, JSVal err_val) {
@@ -3839,6 +3894,10 @@ JSVal call_onerror(JSRuntime& rt, JSVal fn, JSVal window, JSObject* ev) {
 // script_message: of a <script> whose error the page may not read; empty if it may, the console has it already
 void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message) {
     const bool muted = script_message && *script_message;
+    std::string file;
+    u32 line = 0, column = 0;
+    const bool placed = !muted && rt.errorPlace(err_val, file, line, column);
+    if (file == "<anonymous>") file.clear();
     if (muted) err_val = JS_NULL;
     JSVal roots[5] = { err_val, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF }; // err, msg, ev; of a frame: element, window
     GcFrame gf{rt.gcTop, roots, 5};
@@ -3859,7 +3918,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     const uint32_t document = br->worker ? 0 : running_document_id(&rt, br);
     const auto frame = br->iframe_root_to_el.find(document);
     const bool in_frame = document && document != br->root_document && frame != br->iframe_root_to_el.end() && frame->second;
-    const std::string source = muted ? std::string() : in_frame ? document_url(br, document) : br->url;
+    const std::string source = muted ? std::string() : placed ? file : in_frame ? document_address(br, document) : br->url;
     roots[1] = fromPtr(TAG_STR, rt.newString(msg_str));
 
     JSObject* ev = new_event(*br, event_proto(*br, "ErrorEvent"), "error", kEventCancelable);
@@ -3867,8 +3926,8 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     rt.setObjProp(ev, br->pid_ev_target, rt.globalThisVal);
     rt.setObjProp(ev, event_key(br, "message"), roots[1]);
     rt.setObjProp(ev, event_key(br, "filename"), fromPtr(TAG_STR, rt.newString(source)));
-    rt.setObjProp(ev, event_key(br, "lineno"), fromNum(0.0));
-    rt.setObjProp(ev, event_key(br, "colno"), fromNum(0.0));
+    rt.setObjProp(ev, event_key(br, "lineno"), fromNum(line));
+    rt.setObjProp(ev, event_key(br, "colno"), fromNum(column));
     rt.setObjProp(ev, event_key(br, "error"), roots[0]);
 
     if (in_frame) {
@@ -3882,46 +3941,11 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
         rt.errTop = ef.prev;
     }
 
-    // Invoke window.onerror(message, source, lineno, colno, error) if set
-    ErrFrame handler_frame;
-    rt.pushErrFrame(handler_frame);
-    if (!in_frame && setjmp(handler_frame.env) == 0) {
-        const JSVal onerr = rt.getProp(rt.globalThisVal, rt.internProp("onerror"));
-        if (is_callable(onerr) && call_onerror(rt, onerr, rt.globalThisVal, ev) == JS_TRUE) rt.setObjProp(ev, br->pid_ev_defaultPrevented, JS_TRUE);
-    }
-    rt.errTop = handler_frame.prev;
-
-    // Dispatch 'error' event to window addEventListener('error', ...) listeners
-    if (!br->detached && !in_frame) {
-        std::vector<JSVal> fns; // function and context in turn
-        if (auto mit = br->listeners_by_node.find(kWinNodeId); mit != br->listeners_by_node.end()) {
-            for (const auto& [seq, l] : mit->second) {
-                if (l->type == "error") fns.insert(fns.end(), {l->fn, l->als});
-            }
-        }
-        if (!fns.empty()) {
-            GcFrame gf_fns{rt.gcTop, fns.data(), fns.size()};
-            rt.gcTop = &gf_fns;
-            for (size_t i = 0; i < fns.size(); i += 2) {
-                const JSVal fn = fns[i];
-                if (br->detached || isTruthy(rt.getObjProp(ev, br->pid_ev_stopImm))) break;
-                ContextScope context(rt, fns[i + 1]);
-                ErrFrame ef;
-                rt.pushErrFrame(ef);
-                if (setjmp(ef.env) == 0) {
-                    if (isTag(fn, TAG_FUNC)) rt.call(fn, rt.globalThisVal, &roots[2], 1);
-                    rt.errTop = ef.prev;
-                } else {
-                    rt.errTop = ef.prev;
-                }
-            }
-            rt.gcTop = gf_fns.prev;
-        }
-    }
+    if (!br->detached && !in_frame) dispatch_event_internal(br, kWinNodeId, roots[2], false);
 
     const bool handled = br->detached || isTruthy(rt.getObjProp(ev, br->pid_ev_defaultPrevented));
     if (br->worker && !handled) { // goes on to the Worker object
-        JSVal args[4] = {roots[1], fromPtr(TAG_STR, rt.newString(source)), fromNum(0), fromNum(0)};
+        JSVal args[4] = {roots[1], fromPtr(TAG_STR, rt.newString(source)), fromNum(line), fromNum(column)};
         GcFrame gf_args{rt.gcTop, args, 4};
         rt.gcTop = &gf_args;
         const JSVal fn = get_hook(br, &rt, "__brwsr_worker_failed");
@@ -4022,8 +4046,8 @@ struct HandlerShape {
 
 // Evaluates to function(document, form, element) that returns the handler; `own`: global object of a frame. Its names are searched in the
 // element, its form and its document, and then in the window (HTML 8.1.8.1, "get the current value of the event handler").
-JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std::string& code, HandlerShape shape, JSVal own) {
-    std::string key = type;
+JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std::string& code, HandlerShape shape, JSVal own, SourcePlace place) {
+    std::string key = type + std::to_string(place.line) + ':' + std::to_string(place.column) + ':';
     for (bool flag : {shape.form, shape.on_error, shape.window}) key += flag ? '1' : '0';
     key += code;
     JSRuntime* rt = b->rt;
@@ -4039,11 +4063,14 @@ JSProto* compile_inline_handler(DomBridge* b, const std::string& type, const std
         prog->list[0]->a->kind != AstKind::Func)
         rt->throwSyntaxError("Event handler is not a function body");
     const std::string scopes = shape.window ? "" : std::string("with(__brwsr_d)") + (shape.form ? "with(__brwsr_f)" : "") + "with(__brwsr_e)";
-    wrapped = "(function(__brwsr_d,__brwsr_f,__brwsr_e){" + scopes + "return " + handler + "})";
+    wrapped = "(function(__brwsr_d,__brwsr_f,__brwsr_e){" + scopes + "return ";
+    const size_t at = wrapped.size() + handler.size() - code.size() - 2;
+    wrapped += handler + "})";
     Parser scope_parser(wrapped, rt);
     prog = scope_parser.parseProgram();
     Compiler comp(*rt);
     JSProto* p = comp.compileProgram(prog, true);
+    place_source(*rt, p->sourceBuf, at, place);
     rt->compileReferrer = outer;
     rt->compileScope = outer_scope;
     if (!scope) b->inline_protos.emplace(key, p); // a frame has few handlers, and goes away
@@ -4097,14 +4124,22 @@ JSVal inline_handler(DomBridge* b, Node* n, const std::string& attr, const std::
         rt->arrAppend(asPtr<JSArray>(roots[2]), doc_key);
         rt->setObjProp(asPtr<JSObject>(roots[1]), pid, roots[2]);
         bool compiled = false;
+        const auto noted = doc ? doc->script_places.find(n->id) : decltype(doc->script_places.end()){};
+        const SourceStart start = doc && doc->root && noted != doc->script_places.end() ? start_in(b, static_cast<uint32_t>(doc->root->id), noted->second) : SourceStart{};
+        const std::string outer_file = std::exchange(rt->currentParseFile, start.file);
         run_guarded(*rt, *b, [&] {
-            JSProto* p = compile_inline_handler(b, attr, code, shape, roots[3]);
+            JSProto* p = compile_inline_handler(b, attr, code, shape, roots[3], start.place);
+            rt->currentParseFile = outer_file;
             JSVal fn = rt->runFunc(rt->newClosure(p), frame ? roots[3] : rt->globalThisVal, nullptr, 0);
             rt->arrDefineElem(asPtr<JSArray>(roots[2]), 1, rt->call(fn, JS_UNDEF, &roots[4], 3));
             compiled = true;
         });
+        rt->currentParseFile = outer_file;
         // Once for each element, and it stays null
-        if (!compiled) report_uncaught_error(*rt, rt->thrownVal);
+        if (!compiled) {
+            place_syntax_error(*rt, 2, start.place);
+            report_uncaught_error(*rt, rt->thrownVal);
+        }
     }
     JSVal fn = rt->arrGetAt(asPtr<JSArray>(roots[2]), 1);
     rt->gcTop = gf.prev;
@@ -8650,16 +8685,7 @@ R"JS(
     }
     _faceUpdate(el);
   }
-  function _reportCeError(e) {
-    try {
-      if (typeof G.ErrorEvent === 'function' && typeof G.dispatchEvent === 'function') {
-        G.dispatchEvent(_own('ErrorEvent', 'error', {
-          message: 'Uncaught ' + String(e), cancelable: true,
-          error: e
-        }));
-      }
-    } catch (_) {}
-  }
+  function _reportCeError(e) { _H.__brwsr_report(e); }
   // HTML5 §8.1.7.3.6 reportError(e)
   _H.__brwsr_reported_errors = [];
   G.reportError = function(e) {
@@ -9880,7 +9906,7 @@ R"JS(
           if (typeof onProp === 'function') {
             _evSet(ev, 'inPassive', _iPassive(k));
             const report = k === 'error' && ev instanceof G.ErrorEvent;
-            try { if ((report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev)) === report) ev.preventDefault(); } catch (_) {}
+            try { if ((report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev)) === report) ev.preventDefault(); } catch (e) { _H.__brwsr_report(e); }
           }
           const arr = iListeners.get(k);
           if (arr) {
@@ -18255,6 +18281,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
 [[gnu::noinline]] JSVal eval_wrapped_module(DomBridge* b, std::string_view src, const std::string& resolved_url,
                                             bool cache_in_map, JSVal* out_eval_ret, JSVal own) {
     JSRuntime* rt = b->rt;
+    const SourceStart start = next_start(b, resolved_url);
     JSVal roots[8] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF, own};
     GcFrame gf{rt->gcTop, roots, 8};
     rt->gcTop = &gf;
@@ -18290,7 +18317,9 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
     roots[4] = fromPtr(TAG_FUNC, mod_esm_cl);
 
     std::string prev_parse_file = rt->currentParseFile;
-    rt->currentParseFile = resolved_url;
+    rt->currentParseFile = start.file;
+    const u32 outer_referrer = std::exchange(rt->compileReferrer, rt->internProp(resolved_url));
+    volatile bool parsing = true;
 
     ErrFrame ef;
     rt->pushErrFrame(ef);
@@ -18362,7 +18391,10 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
         Compiler comp(*rt);
         JSProto* p = comp.compileProgram(prog, true);
         rt->compileScope = outer_scope;
+        rt->compileReferrer = outer_referrer;
         rt->currentParseFile = prev_parse_file;
+        place_source(*rt, p->sourceBuf, prefix.size(), start.place);
+        parsing = false;
         JSClosure* cl = rt->newClosure(p);
         roots[3] = fromPtr(TAG_FUNC, cl);
         JSVal fn = rt->runFunc(cl, isTag(roots[7], TAG_OBJ) ? roots[7] : rt->globalThisVal, nullptr, 0); // `this` is where its names are
@@ -18387,6 +18419,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
     } else {
         rt->errTop = ef.prev;
         rt->currentParseFile = prev_parse_file;
+        if (parsing) place_syntax_error(*rt, 2, start.place);
         roots[3] = rt->thrownVal;
         if (cache_in_map && b->module_cache && isTag(roots[1], TAG_OBJ)) {
             JSObject* mobj = asPtr<JSObject>(roots[1]);
@@ -24117,7 +24150,17 @@ void init_dom_bindings(DomBridge* b) {
 
     // (something is observed, and has to be looked at in the next frame)
     set_hook(b, rt, "__brwsr_report", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
-        report_uncaught_error(*r, argc ? a[0] : JS_UNDEF);
+        const JSVal error = argc ? a[0] : JS_UNDEF;
+        std::string file;
+        u32 line, column;
+        if (!r->errorPlace(error, file, line, column)) { // then it counts as thrown where this was called
+            r->thrownVal = error;
+            r->throwPlace = {};
+            const auto frames = r->framesNow(SIZE_MAX);
+            const auto f = std::find_if(frames.begin(), frames.end(), [](const auto& at) { return at.proto && !at.proto->isHostScript; });
+            if (f != frames.end()) r->throwPlace.proto = f->proto, r->throwPlace.off = f->off;
+        }
+        report_uncaught_error(*r, error);
         return JS_UNDEF;
     }, "__brwsr_report"));
     set_hook(b, rt, "__brwsr_observing", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -26304,8 +26347,14 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
 #else
     const double exec_budget_ms = std::clamp(6000.0 + static_cast<double>(code_size) * 0.001, 6000.0, 18000.0);
 #endif
-    std::string prev_parse_file = rt_ptr->currentParseFile;
-    if (!script_url.empty()) rt_ptr->currentParseFile.assign(script_url.data(), script_url.size());
+    const std::string outer_file = rt_ptr->currentParseFile;
+    const u32 outer_referrer = rt_ptr->compileReferrer;
+    const SourceStart start = next_start(&state->bridge, script_url);
+    if (!script_url.empty()) {
+        rt_ptr->currentParseFile = start.file;
+        rt_ptr->compileReferrer = rt_ptr->internProp(script_url); // where import() starts from
+    }
+    volatile bool parsing = true;
     // A VM throw longjmps to ef, skipping destructors inside the success branch.
     // Save the outer budget before setjmp, but start timing only after compilation.
     ScopedExecDeadline deadline(*rt_ptr);
@@ -26320,6 +26369,10 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         Compiler comp(*rt_ptr);
         JSProto* p = comp.compileProgram(prog, out_result != nullptr);
         rt_ptr->compileScope = outer_scope;
+        rt_ptr->compileReferrer = outer_referrer;
+        rt_ptr->currentParseFile = outer_file;
+        place_source(*rt_ptr, p->sourceBuf, 0, start.place);
+        parsing = false;
         JSClosure* cl = rt_ptr->newClosure(p);
         JSVal res = JS_UNDEF;
         GcFrame res_gf{rt_ptr->gcTop, &res, 1};
@@ -26346,7 +26399,6 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         rt_ptr->jitEnabled = previous_jit;
 #endif
         rt_ptr->errTop = ef.prev;
-        rt_ptr->currentParseFile = std::move(prev_parse_file);
         sync_dirty_webgl(&state->bridge);
         return true;
     } else {
@@ -26355,7 +26407,8 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
         rt_ptr->jitEnabled = previous_jit;
 #endif
         rt_ptr->errTop = ef.prev;
-        rt_ptr->currentParseFile = std::move(prev_parse_file);
+        rt_ptr->currentParseFile = outer_file;
+        if (parsing) place_syntax_error(*rt_ptr, 1, start.place);
         sync_dirty_webgl(&state->bridge);
         if (out_error) describe_eval_error(*rt_ptr, script_url, *out_error);
         return false;
@@ -27139,6 +27192,15 @@ void JsEngine::note_external_script(const Document* doc, bool runs) {
     auto& external = _impl->state.external_scripts;
     if (runs) external.push_back(doc && doc->root ? static_cast<uint32_t>(doc->root->id) : 0u);
     else external.pop_back();
+}
+
+void JsEngine::note_start(const Node* script) {
+    auto& starts = _impl->state.inline_script;
+    starts.reset();
+    if (!script || script->has_attr("src") || !script->owner_doc || !script->owner_doc->root) return;
+    const auto& places = script->owner_doc->script_places;
+    const auto it = places.find(script->id);
+    starts = {static_cast<uint32_t>(script->owner_doc->root->id), it != places.end() ? it->second : SourcePlace{}};
 }
 
 void JsEngine::empty_document(Document& doc) {
@@ -28365,6 +28427,7 @@ Node* JsEngine::current_script() const { return nullptr; }
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
 void JsEngine::set_markup_handlers(MarkupHandlers) {}
 void JsEngine::note_external_script(const Document*, bool) {}
+void JsEngine::note_start(const Node*) {}
 void JsEngine::empty_document(Document& doc) { doc.root->clear_children(); }
 void JsEngine::markup_added(Document&, const ParsedNodes&) {}
 void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)>) {}

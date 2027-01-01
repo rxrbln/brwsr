@@ -410,6 +410,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     style_bits = 0;
+    if (key.starts_with("on") && owner_doc && tag != "script") owner_doc->script_places.erase(id); // that was of another text
     const bool is_picture = tag == "img" && is_picture_attr(key), lacked = is_picture && lacks_picture();
     for (auto& kv : attrs) {
         if (kv.first == key) {
