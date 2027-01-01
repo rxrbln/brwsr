@@ -1025,6 +1025,7 @@ ComputedStyle style_without_rules(const ComputedStyle& parent);
 std::string computed_length_text(const Length& l, float font, float root, float vw, float vh);
 // grid-template-rows or -columns; `sizes`: what the box has of them
 std::string grid_tracks_text(const ComputedStyle& st, bool rows, const std::vector<float>* sizes);
+bool draws_svg(PropId id); // whether the picture of an <svg> depends on the property, apart from the transforms in it
 std::string gradient_text(const CssGradient& g, float font);
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box,
                            const std::function<std::string(std::string_view)>& absolute, std::string& out);

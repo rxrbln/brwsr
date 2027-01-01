@@ -93,6 +93,17 @@ void for_each_url_id(std::string_view val, F&& f) {
     }
 }
 
+// What the style of an <svg> in a page says about its picture: a new place, transform or opacity of its box changes nothing there
+template <class F>
+void for_each_outer_svg_property(const Node* svg, F&& f) {
+    const auto add = [&](const std::string& name, const std::string& value) { if (!is_svg_box_property(name)) f(name, value); };
+    for (const auto& kv : svg->attrs) if (kv.first != "style") add(kv.first, kv.second);
+    if (svg->svg_css) for (const auto& kv : *svg->svg_css) add(kv.first, kv.second);
+    else if (const std::string* style = svg->find_attr_lower("style"))
+        for (const Declaration& d : parse_inline_style(*style)) if (draws_svg(d.prop_id)) add(d.property, d.value);
+    if (svg->svg_shown) for (const auto& kv : *svg->svg_shown) add(kv.first, kv.second);
+}
+
 // Calls f(name, value) for the attributes of an element of an <svg> and the rules of the page for it.
 template <class F>
 void for_each_svg_property(const Node* n, F&& f) {
@@ -138,7 +149,7 @@ void collect_svg_refs(const Node* n, const std::shared_ptr<const Image>& file, s
 
 // Returns whether it is the same for all variables, and no other file has a part of it
 bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, const CustomPropMap* vars, const FontEngine& fonts, uint64_t& h, std::vector<SvgRef>& refs,
-                   std::unordered_set<const Node*>& seen) {
+                   std::unordered_set<const Node*>& seen, bool outer = false) {
     bool fixed = true;
     std::string value;
     walk_nodes(top, false, [&](const Node* n) {
@@ -148,7 +159,7 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
             if (!n->id_attr().empty()) seen.insert(n);
             hash_fnv1a_bytes(h, n->tag);
             if (n->tag == "use" && !svg_href(n).empty() && svg_href(n)[0] != '#') fixed = false; // that file may arrive later
-            for_each_svg_property(n, [&](const std::string& name, const std::string& text) {
+            const auto add = [&](const std::string& name, const std::string& text) {
                 hash_fnv1a_bytes(h, name);
                 hash_fnv1a_bytes(h, text);
                 if (contains_var(text)) {
@@ -157,7 +168,9 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
                     replace_vars(text, vars, value);
                     hash_fnv1a_bytes(h, value);
                 }
-            });
+            };
+            if (outer && n == top) for_each_outer_svg_property(n, add);
+            else for_each_svg_property(n, add);
             if (n->tag == "foreignobject" || (takes_svg_picture(n) && !svg_href(n).empty() && !ascii_istarts_with(svg_href(n), "data:"))) {
                 h = (h ^ reinterpret_cast<uintptr_t>(n->media_image.get())) * 1099511628211ull;
                 fixed = false;
@@ -188,7 +201,7 @@ uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, const FontEngine& 
     uint64_t h = 14695981039346656037ull;
     std::vector<SvgRef> refs;
     std::unordered_set<const Node*> seen;
-    bool keep = hash_svg_tree(svg, nullptr, vars, fonts, h, refs, seen);
+    bool keep = hash_svg_tree(svg, nullptr, vars, fonts, h, refs, seen, doc && svg->tag == "svg");
     for (size_t i = 0; i < refs.size(); ++i) {
         const SvgRef ref = refs[i]; // the list grows
         if (files && (ref.file || ref.own_page)) *files = true;
@@ -650,7 +663,7 @@ std::vector<size_t> balance_lines(const std::vector<BreakUnit>& units, float fir
 
 constexpr float kCheckSize = 13.0f; // of check boxes and radio buttons
 
-SvgColors svg_colors(const ComputedStyle& st) { return {st.color, st.svg_fill, st.svg_fill_current, st.dark, st.svg}; }
+SvgColors svg_colors(const ComputedStyle& st) { return {st.color, st.svg_fill, st.svg_fill_current, st.dark, st.svg.drawn()}; }
 
 struct LayoutCtx {
     const StyleMap&   styles;

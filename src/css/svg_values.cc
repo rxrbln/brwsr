@@ -395,6 +395,20 @@ void SvgValuesRef::set(std::string_view name, const std::string* value) {
     p = out->list.empty() ? nullptr : std::move(out);
 }
 
+SvgValuesRef SvgValuesRef::drawn() const {
+    static constexpr std::string_view kOfBoxes[] = {
+        "-webkit-box-align", "-webkit-box-direction", "-webkit-box-flex", "-webkit-box-ordinal-group", "-webkit-box-orient", "-webkit-box-pack", "accent-color", "appearance",
+        "aspect-ratio", "box-decoration-break", "break-after", "break-before", "break-inside", "caret-color", "clip", "column-fill", "contain", "cursor", "display", "isolation",
+        "orphans", "overflow-clip-margin", "pointer-events", "visibility", "widows", "will-change"};
+    static_assert(std::is_sorted(std::begin(kOfBoxes), std::end(kOfBoxes)));
+    const auto of_box = [](const auto& v) { return std::binary_search(std::begin(kOfBoxes), std::end(kOfBoxes), v.first); };
+    if (!p || std::none_of(p->list.begin(), p->list.end(), of_box)) return *this;
+    auto out = std::make_shared<SvgValues>(*p);
+    std::erase_if(out->list, of_box);
+    if (out->list.empty()) return {};
+    return {std::move(out)};
+}
+
 SvgValuesRef SvgValuesRef::inherited() const {
     if (!p || !p->own) return *this;
     auto out = std::make_shared<SvgValues>();

@@ -973,6 +973,15 @@ bool substitute_vars(std::string_view val, const CustomPropMap* props, std::stri
     return out.size() <= kMaxSubstitutedBytes;
 }
 
+} // namespace
+
+bool draws_svg(PropId id) {
+    return id == PropId::Fill || id == PropId::Color || id == PropId::Opacity || id == PropId::Display || id == PropId::Visibility ||
+           id == PropId::ClipPath || id == PropId::Filter || id == PropId::Custom || id == PropId::SvgStyle || id == PropId::Overflow;
+}
+
+namespace {
+
 // Notes on an element of an <svg> what the page's rules say about its drawing. Returns their hash.
 template <class Matched>
 uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPropMap* props, bool inner) {
@@ -983,8 +992,7 @@ uint64_t note_svg_rules(const Node* node, const Matched& matched, const CustomPr
     const bool rules = std::any_of(matched.begin(), matched.end(), [](const auto& m) { return m.origin != 0 && !m.is_attribute(); });
     if (rules) for (const auto& m : matched) {
         const PropId id = m.decl->prop_id;
-        const bool drawing = id == PropId::Fill || id == PropId::Color || id == PropId::Opacity || id == PropId::Display || id == PropId::Visibility ||
-                             id == PropId::ClipPath || id == PropId::Filter || id == PropId::Custom || id == PropId::SvgStyle || id == PropId::Overflow;
+        const bool drawing = draws_svg(id);
         // The box of the outermost <svg> has its transform
         const bool transform = inner && (id == PropId::Transform || id == PropId::TransformOrigin || id == PropId::Translate || id == PropId::Rotate || id == PropId::Scale);
         if (m.origin == 0 || (!drawing && !(transform && !m.is_attribute()))) continue;

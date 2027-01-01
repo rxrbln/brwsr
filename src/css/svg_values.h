@@ -31,6 +31,7 @@ struct SvgValuesRef {
     const std::string* find(std::string_view name) const { return p ? p->find(name) : nullptr; }
     void set(std::string_view name, const std::string* value); // nullptr: the initial value
     SvgValuesRef inherited() const;
+    SvgValuesRef drawn() const; // those that the picture of an <svg> can depend on
 };
 
 bool is_svg_property(std::string_view name);

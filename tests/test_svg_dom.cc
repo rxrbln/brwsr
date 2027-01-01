@@ -4,6 +4,7 @@
 
 #include "browser/browser.h"
 #include "file_server.h"
+#include "gfx/paint.h"
 
 #include <cmath>
 #include <cstdio>
@@ -243,9 +244,42 @@ void test_geometry() {
     }
 }
 
+// A script that moves, turns or fades an <svg> leaves its picture as it is; what the picture takes from the style draws it again
+void test_style_of_the_outer_svg() {
+    Browser b(300, 200, true);
+    b.load_html(R"_(<!DOCTYPE html><svg id=s width=100 height=50 style="color:red;--c:blue"><rect width=40 height=40 fill=currentColor /><rect x=40 width=20 height=40 fill="var(--c)"/><rect id=r x=60 width=20 height=40 /><text y=45>x</text></svg>
+<svg width=100 height=50><use href="#s"/></svg>)_", Url::parse("https://svg.test/"));
+    const Node* const svg = b.document()->get_element_by_id("s");
+    const auto shown = [&](const std::string& js) {
+        std::string out, err;
+        CHECK(b.js_engine().eval(js, &out, &err));
+        b.update();
+        b.render_software();
+        DisplayList dl;
+        build_display_list(b.layout_root(), dl, false);
+        const LayoutBox* box = b.layout_root()->find_box(svg);
+        return box ? box->image : nullptr;
+    };
+    auto now = shown("0");
+    CHECK(now && now->has_content());
+    for (const char* js : {"s.style.transform='rotate(20deg)'", "s.style.opacity='.5'", "s.style.position='relative';s.style.left='5px'", "s.style.margin='3px'", "s.style.zIndex=2", "s.style.willChange='transform'", "document.body.style.cssText='cursor:pointer;pointer-events:none'",
+                           "s.setAttribute('style','color:red;--c:blue;translate:4px;mask:none')"}) {
+        const auto next = shown(js);
+        if (next != now) std::fprintf(stderr, "  drawn again: %s\n", js);
+        CHECK(next == now);
+    }
+    for (const char* js : {"s.style.color='lime'", "s.style.setProperty('--c','aqua')", "s.style.fill='teal'", "s.style.stroke='black'", "s.style.fontSize='30px'", "r.style.opacity='.5'", "s.setAttribute('viewBox','0 0 50 25')"}) {
+        const auto next = shown(js);
+        if (!next || next == now || next->rgba == now->rgba) std::fprintf(stderr, "  not drawn again: %s\n", js);
+        CHECK(next && next != now && next->rgba != now->rgba);
+        now = next;
+    }
+}
+
 } // namespace
 
 void run_svg_dom_tests() {
+    test_style_of_the_outer_svg();
     test_geometry();
     test_remote_images();
     test_files_with_a_doctype();

@@ -814,7 +814,7 @@ std::vector<SvgRule> svg_rules(const Node* node, const SvgContext& ctx, std::vec
     auto add = [&](int tier, const std::pair<std::string, std::string>& kv) {
         if (ascii_ieq(kv.first, "style")) return;
         // The box of the <svg> has these
-        if (node == ctx.svg_root && ctx.has_box && (kv.first == "opacity" || kv.first == "display" || kv.first == "visibility" || kv.first.find("mask") != std::string::npos)) return;
+        if (node == ctx.svg_root && ctx.has_box && is_svg_box_property(kv.first)) return;
         entries.push_back({tier, 0, seq++, kv.first, kv.second});
     };
     if (node == ctx.svg_root && ctx.values) for (const auto& v : ctx.values->list) entries.push_back({-1, 0, seq++, v.first, v.second});

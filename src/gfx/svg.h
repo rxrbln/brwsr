@@ -58,6 +58,10 @@ struct SvgForeign {
     float to[6] = {};  // from these to the content box of the <svg>
     bool cut = false;  // by a clip, mask, filter or opacity of the <svg>: its picture is a part of that of the <svg>, see Node::media_image
 };
+// What the box of an <svg> in a page has, and not its picture
+inline bool is_svg_box_property(std::string_view name) {
+    return name == "opacity" || name == "display" || name == "visibility" || name.find("mask") != std::string_view::npos;
+}
 std::vector<SvgForeign> svg_foreign_objects(const SvgView& in, FontEngine* fonts);
 
 // Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).
