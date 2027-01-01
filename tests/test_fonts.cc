@@ -48,6 +48,7 @@ struct FontOptions {
     bool avar = false;     // half way to the heaviest is a quarter
     Bytes gpos = {};
     Bytes gsub = {};
+    Bytes colr = {}, cpal = {};
 };
 
 Bytes cff_index(const std::vector<Bytes>& items) {
@@ -157,6 +158,8 @@ Bytes make_font(const std::vector<Glyph>& glyphs, const FontOptions& opt = {}) {
     }
     if (!opt.gpos.empty()) tables.push_back({"GPOS", opt.gpos});
     if (!opt.gsub.empty()) tables.push_back({"GSUB", opt.gsub});
+    if (!opt.colr.empty()) tables.insert(tables.begin(), {"COLR", opt.colr});
+    if (!opt.cpal.empty()) tables.insert(tables.begin(), {"CPAL", opt.cpal});
     if (opt.avar) {
         Bytes avar;
         for (const int v : {1, 0, 0, 1, 4, -0x4000, -0x4000, 0, 0, 0x2000, 0x1000, 0x4000, 0x4000}) u16(avar, v);
@@ -920,6 +923,154 @@ void test_ligatures() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// Paints of COLR version 1; the paints inside follow behind the one that has them
+Bytes paint(int format, const std::vector<int>& values, const std::vector<Bytes>& inside = {}) {
+    Bytes b;
+    u8(b, format);
+    size_t at = format == 32 ? 8 : 1 + inside.size() * 3 + values.size() * 2;
+    const auto offset = [&](size_t i) { u8(b, 0); u16(b, static_cast<int>(at)); at += inside[i].size(); };
+    if (!inside.empty()) offset(0);
+    if (format == 32) u8(b, values[0]); // the mode
+    if (inside.size() > 1) offset(1);
+    if (format != 32) for (const int v : values) u16(b, v);
+    for (const Bytes& i : inside) add(b, i);
+    return b;
+}
+Bytes paint_solid(int entry, int alpha = 0x4000) { return paint(2, {entry, alpha}); }
+Bytes paint_glyph(int gid, const Bytes& fill) { return paint(10, {gid}, {fill}); }
+Bytes color_line(const std::vector<std::pair<int, int>>& stops, int extend = 0) { // place, palette entry
+    Bytes b;
+    u8(b, extend);
+    u16(b, static_cast<int>(stops.size()));
+    for (const auto& [at, entry] : stops) { u16(b, at); u16(b, entry); u16(b, 0x4000); }
+    return b;
+}
+
+// Glyphs in several colours, by layers (version 0) and by a graph of paints (version 1)
+void test_color_glyphs() {
+    enum { S = 1, T, A, B, First }; // glyphs: 1000 x 800, 400 x 400, those of version 0, then those of version 1
+    const Bytes red = paint_solid(0), blue = paint_solid(1), green = paint_solid(2);
+    Bytes layers_of; // PaintColrLayers
+    for (const int v : {1, 2, 0, 0, 0, 0}) u8(layers_of, v);
+    const auto glyph_ref = [](int gid) { Bytes b; u8(b, 11); u16(b, gid); return b; };
+    std::vector<Bytes> paints = {
+        paint_glyph(S, paint(4, {0, 0, 1000, 0, 0, 1000}, {color_line({{0, 0}, {0x4000, 1}})})),                      // linear
+        paint(14, {200, 100}, {paint_glyph(T, paint_solid(2, 0x2000))}),                                              // moved, half transparent
+        paint(32, {7}, {paint_glyph(T, red), paint_glyph(S, blue)}),                                                  // red where no blue is: nothing
+        paint(32, {8}, {paint_glyph(T, red), paint_glyph(S, blue)}),                                                  // blue without the red part
+        paint_glyph(S, paint(6, {500, 400, 0, 500, 400, 400}, {color_line({{0, 0}, {0x2000, 0}, {0x2000, 1}, {0x4000, 1}})})), // radial
+        paint_glyph(S, paint(8, {500, 400, -0x4000, 0x4000}, {color_line({{0, 0}, {0x2000, 0}, {0x2000, 1}, {0x4000, 1}})})),  // sweep
+        paint(26, {0x2000, 400, 400}, {paint_glyph(T, red)}),                                                         // turned by 90 degrees around its corner
+        layers_of,
+        paint(32, {3}, {glyph_ref(First + 7), paint(16, {0x2000, 0x2000}, {paint_glyph(S, green)})}),                 // another glyph over a small one
+        paint_glyph(S, paint_glyph(T, red)),                                                                          // a shape in a shape
+        green,                                                                                                        // everything, up to the clip box
+        glyph_ref(First + 11),                                                                                        // itself
+        paint(32, {23}, {paint_glyph(T, paint_solid(3)), paint_glyph(S, paint_solid(4))}),                            // multiplied
+        paint_glyph(S, paint(4, {0, 0, 500, 0, 0, 1000}, {color_line({{0, 0}, {0x2000, 0}, {0x2000, 1}, {0x4000, 1}}, 2)})),   // reflected
+    };
+    const std::vector<Bytes> list = {paint_glyph(S, red), paint_glyph(T, blue)};
+    const int count = static_cast<int>(paints.size());
+    Bytes colr;
+    const auto records = [](const std::vector<Bytes>& all, size_t head) {
+        std::vector<uint32_t> out;
+        size_t at = head;
+        for (const Bytes& p : all) { out.push_back(static_cast<uint32_t>(at)); at += p.size(); }
+        return out;
+    };
+    const size_t base = 34, layers = base + 12, graph = layers + 12;
+    Bytes graph_list, layer_list, clip;
+    u32(graph_list, static_cast<uint32_t>(count));
+    const auto at = records(paints, 4 + paints.size() * 6);
+    for (int i = 0; i < count; ++i) { u16(graph_list, First + i); u32(graph_list, at[static_cast<size_t>(i)]); }
+    for (const Bytes& p : paints) add(graph_list, p);
+    u32(layer_list, static_cast<uint32_t>(list.size()));
+    for (const uint32_t v : records(list, 4 + list.size() * 4)) u32(layer_list, v);
+    for (const Bytes& p : list) add(layer_list, p);
+    u8(clip, 1);
+    u32(clip, 1);
+    u16(clip, First + 10);
+    u16(clip, First + 10);
+    u8(clip, 0);
+    u16(clip, 12);
+    u8(clip, 1);
+    for (const int v : {100, -100, 300, 200}) u16(clip, v);
+    for (const int v : {1, 2}) u16(colr, v);
+    u32(colr, base);
+    u32(colr, layers);
+    u16(colr, 3);
+    u32(colr, static_cast<uint32_t>(graph));
+    u32(colr, static_cast<uint32_t>(graph + graph_list.size()));
+    u32(colr, static_cast<uint32_t>(graph + graph_list.size() + layer_list.size()));
+    u32(colr, 0);
+    u32(colr, 0);
+    for (const int v : std::initializer_list<int>{A, 0, 2, B, 2, 1}) u16(colr, v);
+    for (const int v : std::initializer_list<int>{S, 0, T, 1, T, 0xFFFF}) u16(colr, v); // the last one in the colour of the text
+    add(colr, graph_list);
+    add(colr, layer_list);
+    add(colr, clip);
+    Bytes cpal;
+    for (const int v : {0, 5, 1, 5, 0, 14, 0}) u16(cpal, v);
+    for (const uint32_t bgra : {0x0000FFFFu, 0xFF0000FFu, 0x00FF00FFu, 0x0080FFFFu, 0x8080FFFFu}) u32(cpal, bgra);
+    std::vector<Glyph> glyphs = {{'s', 1000, 1000, 800}, {'t', 1000, 400, 400}};
+    for (int i = 0; i < count + 2; ++i) glyphs.push_back({static_cast<uint32_t>('A' + i), 1000, 10, 10});
+    const FontOptions opt{.colr = colr, .cpal = cpal};
+    const Bytes bytes = make_font(glyphs, opt);
+    const auto f = FontFile::load(bytes);
+    CHECK(f != nullptr);
+    if (!f) return;
+    // The colour of a place in font units; nothing outside of the picture
+    const auto color = [&](int gid, int x, int y, Color text = Color::black()) {
+        GlyphBitmap g;
+        if (!draw_color_glyph(*f, static_cast<uint32_t>(gid), 100.0f, text, g)) return std::string("no picture");
+        const int px = x / 10 - g.bearing_x, py = g.bearing_y - y / 10 - 1;
+        if (!g.color || px < 0 || py < 0 || px >= g.width || py >= g.height) return std::string("-");
+        const uint8_t* c = g.color->rgba.data() + (static_cast<size_t>(py) * static_cast<size_t>(g.width) + static_cast<size_t>(px)) * 4u;
+        char buf[16];
+        std::snprintf(buf, sizeof buf, "%02x%02x%02x%02x", c[0], c[1], c[2], c[3]);
+        return c[3] ? std::string(buf) : std::string("-");
+    };
+    const auto is = [&](int gid, int x, int y, const char* want) {
+        const std::string got = color(gid, x, y);
+        if (got != want) std::fprintf(stderr, "  glyph %d at %d,%d: %s, not %s\n", gid, x, y, got.c_str(), want);
+        return got == want;
+    };
+    const char *kRed = "ff0000ff", *kBlue = "0000ffff", *kGreen = "00ff00ff";
+    CHECK(is(S, 10, 10, "no picture"));
+    CHECK(is(A, 100, 100, kBlue) && is(A, 600, 100, kRed) && is(A, 100, 600, kRed) && is(A, 100, 900, "-"));
+    CHECK(is(B, 100, 100, "000000ff") && color(B, 100, 100, Color::rgb(1, 2, 3)) == "010203ff");
+    CHECK(is(First, 5, 400, "fe0001ff") && is(First, 995, 100, "0100feff"));
+    CHECK(is(First + 1, 250, 150, "00ff0080") && is(First + 1, 590, 490, "00ff0080") && is(First + 1, 190, 150, "-") && is(First + 1, 250, 90, "-"));
+    CHECK(is(First + 2, 100, 100, "-") && is(First + 2, 600, 600, "-"));
+    CHECK(is(First + 3, 100, 100, "-") && is(First + 3, 600, 600, kBlue));
+    CHECK(is(First + 4, 500, 400, kRed) && is(First + 4, 650, 400, kRed) && is(First + 4, 750, 400, kBlue) && is(First + 4, 20, 20, kBlue));
+    CHECK(is(First + 5, 700, 500, kRed) && is(First + 5, 200, 500, kRed) && is(First + 5, 200, 200, kBlue) && is(First + 5, 700, 200, kBlue));
+    CHECK(is(First + 6, 600, 100, kRed) && is(First + 6, 790, 390, kRed) && is(First + 6, 390, 100, "-") && is(First + 6, 600, 420, "-"));
+    CHECK(is(First + 7, 100, 100, kBlue) && is(First + 7, 600, 600, kRed));
+    CHECK(is(First + 8, 100, 100, kBlue) && is(First + 8, 450, 100, kRed) && is(First + 8, 450, 500, kRed));
+    CHECK(is(First + 9, 100, 100, kRed) && is(First + 9, 600, 100, "-"));
+    CHECK(is(First + 10, 150, -50, kGreen) && is(First + 10, 290, 190, kGreen) && is(First + 10, 50, 50, "-") && is(First + 10, 150, 250, "-"));
+    CHECK(is(First + 11, 100, 100, "-"));
+    CHECK(is(First + 12, 100, 100, "ff4000ff") && is(First + 12, 600, 600, "ff8080ff"));
+    CHECK(is(First + 13, 100, 100, kRed) && is(First + 13, 400, 100, kBlue) && is(First + 13, 600, 100, kBlue) && is(First + 13, 900, 100, kRed));
+
+    // Cut off anywhere it may miss parts, but reads nothing behind its end
+    for (size_t n = 0; n < colr.size(); n += 7) {
+        const auto cut = FontFile::load(make_font(glyphs, {.colr = Bytes(colr.begin(), colr.begin() + static_cast<ptrdiff_t>(n)), .cpal = cpal}));
+        for (int gid = A; cut && gid < First + count; ++gid) { GlyphBitmap g; draw_color_glyph(*cut, static_cast<uint32_t>(gid), 20.0f, Color::black(), g); }
+    }
+    // On a page
+    Browser b(300, 200, true);
+    b.load_html("<!doctype html><style>@font-face{font-family:C;src:url(" + data_url(bytes) + ")}body{margin:0;font:100px/100px C;color:#0ff}</style>AJ", Url::parse("https://colr.test/"));
+    b.tick_frame(false, 0.016f);
+    b.update();
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    const auto at_page = [&](int x, int y) { const uint8_t* p = sw.pixels() + (static_cast<size_t>(y) * sw.width() + static_cast<size_t>(x)) * 4u; return p[0] << 16 | p[1] << 8 | p[2]; };
+    CHECK(at_page(10, 70) == 0x0000FF && at_page(60, 70) == 0xFF0000 && at_page(160, 20) == 0xFF0000);
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 } // namespace
 
 // A script that reads a size makes a layout before the page has its fonts and pictures
@@ -935,6 +1086,7 @@ void test_early_layout() {
 }
 
 void run_font_tests() {
+    test_color_glyphs();
     test_ligatures();
     test_font_file();
     test_variable_font();

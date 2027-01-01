@@ -12,7 +12,9 @@
 
 namespace brwsr {
 
+struct Color;
 struct GlyphBitmap;
+struct Subpath;
 
 // Part of a font file; reading behind its end gives 0.
 struct FontBytes {
@@ -80,6 +82,11 @@ public:
         int bearing_x = 0, bearing_y = 0;
     };
     Picture picture(uint32_t gid, float em_px) const;
+    // The tables of glyphs in several colours, and the change of value `index` in the first one at this place of the axes
+    FontBytes colr() const;
+    FontBytes cpal() const;
+    float colr_delta(uint32_t index) const;
+    void contours(uint32_t gid, float em_px, std::vector<Subpath>& out) const; // in pixels, y downwards
 
 private:
     struct Tables;
@@ -93,5 +100,8 @@ private:
     std::vector<float> _coords;       // normalized position on each axis, empty for the default instance
     float _upem = 1000.0f;
 };
+
+// A glyph of COLR, where `text` stands for the colour of the text. False if the font has none for it.
+bool draw_color_glyph(const FontFile& file, uint32_t gid, float em_px, Color text, GlyphBitmap& out);
 
 } // namespace brwsr

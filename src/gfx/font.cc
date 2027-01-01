@@ -1478,7 +1478,7 @@ struct FontEngine::Impl {
     }
 
     static void draw_glyph(const Face& face, uint32_t gid, int px, GlyphBitmap& g) {
-        if (face.size <= 0.0f || draw_picture(face, gid, px, g)) return;
+        if (face.size <= 0.0f || draw_color_glyph(*face.file, gid, std::min(face.em(px), 4.0f * kMaxGlyphPx), Color::black(), g) || draw_picture(face, gid, px, g)) return;
 #ifdef BRWSR_HAS_FREETYPE
         if (face.ft) {
             FT_Set_Char_Size(face.ft, 0, px, 72, 72);

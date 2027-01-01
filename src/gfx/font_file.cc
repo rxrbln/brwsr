@@ -65,6 +65,16 @@ struct VariationStore {
     }
 };
 
+// Outer and inner index by a DeltaSetIndexMap, whose last entry also counts for all behind it
+std::pair<uint32_t, uint32_t> mapped_delta(FontBytes m, uint32_t index) {
+    const uint32_t format = m.u8(1), count = m.u8(0) ? m.u32(2) : m.u16(2);
+    const size_t size = ((format >> 4) & 3u) + 1, e = (m.u8(0) ? 6 : 4) + size_t{std::min(index, count ? count - 1 : 0u)} * size;
+    uint32_t v = 0;
+    for (size_t i = 0; i < size; ++i) v = (v << 8) | m.u8(e + i);
+    const uint32_t bits = (format & 0x0Fu) + 1;
+    return {v >> bits, v & ((1u << bits) - 1u)};
+}
+
 // CFF INDEX: `count_size` is 4 in CFF2
 struct CffIndex {
     FontBytes data;
@@ -440,7 +450,7 @@ struct FontFile::Tables {
     struct Axis { uint32_t tag; float min, def, max; };
 
     std::vector<uint8_t> bytes;
-    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, gpos, cblc, cbdt;
+    FontBytes head, hhea, hmtx, maxp, cmap, glyf, loca, os2, gvar, avar, hvar, gsub, gpos, cblc, cbdt, colr, cpal;
     std::vector<uint32_t> kern_lookups; // of gpos, in order
     std::vector<uint32_t> liga_lookups; // of gsub, in order
     std::vector<Axis> axes;
@@ -461,7 +471,7 @@ struct FontFile::Tables {
         const struct { uint32_t name; FontBytes* to; } wanted[] = {
             {tag("head"), &head}, {tag("hhea"), &hhea}, {tag("hmtx"), &hmtx}, {tag("maxp"), &maxp}, {tag("cmap"), &cmap},
             {tag("glyf"), &glyf}, {tag("loca"), &loca}, {tag("OS/2"), &os2}, {tag("gvar"), &gvar}, {tag("avar"), &avar},
-            {tag("HVAR"), &hvar}, {tag("GSUB"), &gsub}, {tag("GPOS"), &gpos}, {tag("CBLC"), &cblc}, {tag("CBDT"), &cbdt}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
+            {tag("HVAR"), &hvar}, {tag("GSUB"), &gsub}, {tag("GPOS"), &gpos}, {tag("CBLC"), &cblc}, {tag("CBDT"), &cbdt}, {tag("COLR"), &colr}, {tag("CPAL"), &cpal}, {tag("fvar"), &fvar}, {tag("CFF "), &cff1}, {tag("CFF2"), &cff2}};
         const uint32_t count = all.u16(dir + 4);
         for (uint32_t i = 0; i < count; ++i) {
             const size_t e = dir + 12 + size_t{i} * 16;
@@ -842,17 +852,7 @@ struct FontFile::Tables {
     float advance_change(uint32_t gid, const std::vector<float>& coords) const {
         if (coords.empty()) return 0.0f;
         if (hvar.n) {
-            uint32_t outer = 0, inner = gid;
-            if (const size_t m = hvar.u32(8)) {
-                const uint32_t format = hvar.u8(m + 1), count = hvar.u8(m) ? hvar.u32(m + 2) : hvar.u16(m + 2);
-                const size_t size = ((format >> 4) & 3u) + 1, first = m + (hvar.u8(m) ? 6 : 4);
-                const size_t e = first + size_t{std::min(gid, count ? count - 1 : 0u)} * size;
-                uint32_t v = 0;
-                for (size_t i = 0; i < size; ++i) v = (v << 8) | hvar.u8(e + i);
-                const uint32_t bits = (format & 0x0Fu) + 1;
-                outer = v >> bits;
-                inner = v & ((1u << bits) - 1u);
-            }
+            const auto [outer, inner] = hvar.u32(8) ? mapped_delta(hvar.sub(hvar.u32(8)), gid) : std::pair{0u, gid};
             return VariationStore{hvar.sub(hvar.u32(4))}.delta(outer, inner, coords);
         }
         float d = 0.0f;
@@ -1058,6 +1058,21 @@ FontFile::Picture FontFile::picture(uint32_t gid, float em_px) const {
         return out;
     }
     return {};
+}
+
+FontBytes FontFile::colr() const { return _t->colr; }
+FontBytes FontFile::cpal() const { return _t->cpal; }
+
+float FontFile::colr_delta(uint32_t index) const {
+    const FontBytes t = _t->colr;
+    if (_coords.empty() || t.u16(0) == 0 || !t.u32(30)) return 0.0f;
+    const auto [outer, inner] = t.u32(26) ? mapped_delta(t.sub(t.u32(26)), index) : std::pair{index >> 16, index & 0xFFFFu};
+    return VariationStore{t.sub(t.u32(30))}.delta(outer, inner, _coords);
+}
+
+void FontFile::contours(uint32_t gid, float em_px, std::vector<Subpath>& out) const {
+    Outline o;
+    if (outline(gid, em_px, {}, o)) out = std::move(o.polys);
 }
 
 bool FontFile::outline(uint32_t gid, float em_px, FontSynthesis synth, Outline& out) const {
