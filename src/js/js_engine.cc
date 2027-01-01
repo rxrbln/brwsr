@@ -13151,17 +13151,17 @@ R"JS(
     }
 
     const _made = (d, el, name) => {
-      const registry = el && d._brwsr_ce_registry;
-      const ctor = registry && registry._defs.size ? registry._defs.get(name.toLowerCase()) : undefined;
-      if (!ctor) return el;
+      const registry = d._brwsr_ce_registry, ctor = registry && registry._defs.size ? registry._defs.get(name.toLowerCase()) : undefined;
+      if (!ctor || !el) return el;
       _upgradeCustomElement(el, ctor, registry);
       if (el._brwsr_ce_failed) Object.setPrototypeOf(el, G.HTMLUnknownElement.prototype);
       return el;
     };
-    _docMethod('createElement', function createElement(tag) { return _made(this, _rawCreateElement.call(this, tag), String(tag || '')); });
+    _docMethod('createElement', function createElement(tag) { tag = `${tag}`; return _made(this, _rawCreateElement.call(this, tag), tag); });
     _docMethod('createElementNS', function createElementNS(ns, tag) {
+      tag = `${tag}`;
       const el = _rawCreateElementNS.call(this, ns, tag);
-      return ns === 'http://www.w3.org/1999/xhtml' ? _made(this, el, String(tag || '').replace(/^[^:]*:/, '')) : el;
+      return ns === 'http://www.w3.org/1999/xhtml' ? _made(this, el, tag.replace(/^[^:]*:/, '')) : el;
     });
     Document.prototype.elementFromPoint = function(x, y) {
       if (typeof _H.__brwsr_elements_from_point === 'function') {

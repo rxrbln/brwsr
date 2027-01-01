@@ -1043,6 +1043,13 @@ void test_lists_of_nodes() {
     CHECK(p.expect("const t = s.options; t[2] = new Option('3'); t.add(new Option('4')); const m = [t.length, s.length, t.item(3).text, t.selectedIndex, t.constructor === HTMLOptionsCollection]; t.length = 1; m.push(s.length); m.join()", "4,4,4,0,true,1"));
 }
 
+void test_names_are_read_once() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("var n = 0, name = { toString() { n++; return 'b'; } }, fails = (f) => { try { return f().localName; } catch (e) { return e.name; } };"
+                   "[fails(() => document.createElement(name)), n, fails(() => document.createElementNS('http://www.w3.org/1999/xhtml', name)), n, fails(() => document.createElement(null)),"
+                   "fails(() => document.createElement('')), fails(() => document.createElement(Symbol()))].join()", "b,1,b,2,null,InvalidCharacterError,TypeError"));
+}
+
 // The text of an @import rule is written anew: no comments, always url("")
 void test_import_rule_text() {
     Page p("<html><head><style>/*c*/@import url(\"i.css\");\n@import \"j.css\" /*d*/ screen;@import url(k.css) layer(a) print;</style></head><body></body></html>");
@@ -1329,6 +1336,7 @@ void run_web_api_tests() {
     test_type_property();
     test_invalid_rules_inside();
     test_lists_of_nodes();
+    test_names_are_read_once();
     test_import_rule_text();
     test_worker_options();
     test_worker_scope();
