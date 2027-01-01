@@ -530,6 +530,16 @@ void test_textarea_scroll_height() {
 }
 
 // HTML 3.2.7: innerText is the text as rendered. Values of Chromium
+// The line height in `font` is relative to the font size that the element has in the end
+void test_line_height_of_font() {
+    Page p(R"(<style>div { font-size: 20px } h1 { font: bold 150%/1.5em sans-serif } #a { font-size: 1.1em } #b { font-size: 10px; font: bold 150%/1.5em sans-serif }
+        #c { --l: 120%; font: 30px/var(--l) serif; font-size: 10px } #d::before { content: "x"; font: 30px/2em serif; font-size: 10px; display: block }
+        #e { font: 30px/2 serif; font-size: 10px } #f { font: 30px/3em serif; font-size: 0 }</style>
+        <div><h1 id=a>T</h1><h1 id=b>T</h1><p id=c>T</p><p id=d>T</p><p id=e>T</p><p id=f>T</p></div>)");
+    CHECK(p.is("[a, b, c, d, e, f].map(x => { const s = getComputedStyle(x, x === d ? '::before' : null); return s.fontSize + '/' + s.lineHeight }).join()",
+               "22px/33px,30px/45px,10px/12px,10px/20px,10px/20px,0px/0px"));
+}
+
 void test_inner_text() {
     const struct { const char* html; const char* of; const char* text; } cases[] = {
         {"<p>a</p><p>b<br>c</p>", "", "a\n\nb\nc"},
@@ -653,4 +663,5 @@ void run_computed_style_tests() {
     test_flex_sides();
     test_textarea_scroll_height();
     test_inner_text();
+    test_line_height_of_font();
 }
