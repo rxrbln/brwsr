@@ -2900,7 +2900,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         drain_async_fetches();
         if (mono_ms() < settle_deadline && !(_is_cancelled && _is_cancelled())) {
             run_scripts(_doc->root.get());
-            await_scripts(settle_deadline - mono_ms());
+            await_fetches(settle_deadline - mono_ms());
         }
         if (try_flush_initial_nav()) return true;
         if (sync_stylesheets()) _doc->mark_dirty();
@@ -2923,7 +2923,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             drain_async_fetches();
             if (initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs + 4000) {
                 run_scripts(_doc->root.get());
-                await_scripts(1000);
+                await_fetches(1000);
             }
             if (try_flush_initial_nav()) return true;
             if (sync_stylesheets()) _doc->mark_dirty();
@@ -2953,7 +2953,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         drain_async_fetches();
         if (mono_ms() < raf_deadline && initial_load_elapsed_ms() < kInitialLoadScriptBudgetMs + 4000) {
             run_scripts(_doc->root.get());
-            await_scripts(raf_deadline - mono_ms());
+            await_fetches(raf_deadline - mono_ms());
         }
         if (try_flush_initial_nav()) return true;
         if (sync_stylesheets()) _doc->mark_dirty();
@@ -4765,7 +4765,7 @@ void Browser::collect_svg_files(const ResourceScope& scope) {
     }
     if (wanted.empty()) return;
     if (!_headless) {
-        for (auto& [key, req] : wanted) _pending_async_images[_http.fetch_async_shared(req, 6)] = PendingImageFetch{key, key, scope.frame, 0, true};
+        for (auto& [key, req] : wanted) _pending_async_images[_http.fetch_async_shared(req, 6)] = PendingImageFetch{key, key, scope.frame, 0, true, mono_ms()};
         return;
     }
     std::vector<HttpRequest> reqs;
@@ -5063,13 +5063,14 @@ void Browser::collect_images(const ResourceScope& scope) {
 
         // In interactive mode, ALWAYS fetch remote images asynchronously via zero-copy shared
         // responses on background HTTP workers so FCP and layouts never block on image I/O.
+        // Those of frames also without a window, or each frame would wait for the one before it.
         std::vector<std::pair<std::string, HttpRequest>> sync_reqs;
-        if (!_headless) {
+        if (!_headless || scope.frame) {
             for (auto& kv : img_reqs) {
                 if (kv.second.url.scheme == "http" || kv.second.url.scheme == "https") {
                     std::string resolved = kv.second.url.str();
                     uint64_t fid = _http.fetch_async_shared(kv.second, 6);
-                    _pending_async_images[fid] = PendingImageFetch{kv.first, std::move(resolved), scope.frame, 0, !lazy_keys.count(kv.first)};
+                    _pending_async_images[fid] = PendingImageFetch{kv.first, std::move(resolved), scope.frame, 0, !lazy_keys.count(kv.first), mono_ms()};
                 } else {
                     sync_reqs.push_back(std::move(kv));
                 }
@@ -5265,10 +5266,15 @@ bool Browser::run_arrived_script(const PendingScript& script) {
     return true;
 }
 
-// There is no loop of events behind a step of a headless browser, so that waits for the scripts
-void Browser::await_scripts(int64_t budget_ms) {
+// There is no loop of events behind a step of a headless browser, so that waits for scripts and for the images of frames
+void Browser::await_fetches(int64_t budget_ms, bool scripts) {
     if (!_headless) return;
-    for (const int64_t end = mono_ms() + budget_ms; !_pending_scripts.empty() && mono_ms() < end && !(_is_cancelled && _is_cancelled()) && !has_pending_navigation();)
+    const auto waits = [&] {
+        const int64_t first = mono_ms() - kArrivalPatienceMs;
+        return (scripts && !_pending_scripts.empty()) ||
+               std::any_of(_pending_async_images.begin(), _pending_async_images.end(), [&](const auto& kv) { return kv.second.frame && kv.second.since > first; });
+    };
+    for (const int64_t end = mono_ms() + budget_ms; waits() && mono_ms() < end && !(_is_cancelled && _is_cancelled()) && !has_pending_navigation();)
         if (!drain_async_fetches()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
@@ -6735,7 +6741,7 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
                 run_iframe_scripts(iid, ifr_script_dl, true);
             }
         }
-        await_scripts(4000);
+        await_fetches(4000);
         if (has_any_pending_navigation()) {
             flush_pending_navigation();
             return true;
@@ -7210,6 +7216,10 @@ void Browser::update_page(bool load_page_iframes) {
         load_iframes();
     }
     render_dirty_iframes();
+    if (_headless && !_pending_async_images.empty()) {
+        await_fetches(kArrivalPatienceMs, false);
+        render_dirty_iframes();
+    }
     _js.run_scroll_steps();
     if (_doc && _doc->focused_node && !can_focus(_doc->focused_node)) focus_node(nullptr); // HTML 6.6.4: it was hidden or disabled
     if (!_doc) return;

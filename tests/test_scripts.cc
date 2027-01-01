@@ -332,6 +332,7 @@ void test_init_events() {
 
 // HTML 4.12.1.1: what no parser waits for loads at the same time, and runs when it is there, or in order with async = false.
 // The server answers for /late.js and /first.js once /done was asked for, which another script does when it has run.
+// Every order here was asked of Chromium with these pages and this server.
 void test_scripts_on_arrival() {
     const std::string js = "text/javascript", add = "var log = window.log || parent.log; function add(src, async) { const s = document.createElement('script'); s.src = src; if (async === false) s.async = false; s.onerror = () => log.push('error'); document.head.append(s); return s }";
     const struct { const char *name, *markup, *log; } cases[] = {
@@ -341,12 +342,15 @@ void test_scripts_on_arrival() {
         {"taken out again", "<script>add('/late.js').remove(); add('/any.js').remove()</script>", "any,late"},
         {"of the markup", "<script async src=/late.js></script><script async src=/any.js></script>", "any,late"},
         {"DOMContentLoaded", "<script>document.addEventListener('DOMContentLoaded', () => { log.push('content'); fetch('/done') }); add('/late.js')</script>", "content,late"},
+        {"events", "<script>document.addEventListener('readystatechange', () => log.push(document.readyState)); document.addEventListener('DOMContentLoaded', () => { log.push('content'); fetch('/done') });"
+                   " add('/late.js').onload = () => log.push('loaded')</script>", "interactive,content,late,loaded,complete"},
     };
+    const std::string svg = "<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>";
     const auto run = [&](const char* name, const std::string& page, const std::string& want, const std::string& frame) {
         for (const bool headless : {true, false}) {
             const FileServer server({{"/page", {"text/html", page}}, {"/frame", {"text/html", frame}}, {"/late.js", {js, "log.push('late')", "/done"}}, {"/any.js", {js, "log.push('any'); fetch('/done')"}},
                                      {"/outer.js", {js, "log.push('outer'); add('/inner.js')"}}, {"/inner.js", {js, "log.push('inner'); fetch('/done')"}}, {"/first.js", {js, "log.push('first')", "/done"}},
-                                     {"/second.js", {js, "log.push('second')"}}, {"/done", {"text/plain", "x"}}});
+                                     {"/second.js", {js, "log.push('second')"}}, {"/done", {"text/plain", "x"}}, {"/late.svg", {"image/svg+xml", svg, "/done"}}, {"/any.svg", {"image/svg+xml", svg}}});
             Browser b(800, 600, headless);
             b.navigate(server.origin + "/page");
             std::string res, err;
@@ -366,6 +370,8 @@ void test_scripts_on_arrival() {
     }
     const auto inner = [&](const char* src) { return "<iframe srcdoc=\"" + tell + "<script>add('" + src + "')</script>\"></iframe>"; };
     run("two frames", start + inner("/late.js") + inner("/any.js"), "any,late,load", "");
+    const auto picture = [](const char* name, const char* then) { return std::string("<iframe srcdoc=\"<img src=/") + name + ".svg onload='parent.log.push(&quot;" + name + "&quot;); " + then + "'>\"></iframe>"; };
+    run("pictures of two frames", start + picture("late", "") + picture("any", "fetch(&quot;/done&quot;)"), "any,late,load", "");
 }
 
 } // namespace
