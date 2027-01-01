@@ -776,6 +776,8 @@ private:
     };
     // The policy for what a document or its Worker loads, null = none; self is its 'self'
     std::shared_ptr<const CspPolicy> policy_for(const JsHttpRequest& req, std::string& self) const;
+    const std::shared_ptr<const CspPolicy>* csp_before_meta(const Node& element) const; // nullptr: _csp holds for it
+    const CspPolicy& csp_for(const Node& element) const;
     bool csp_admits(HttpRequest& req, const Node& element); // with the policy of the page; then it holds for redirects, too
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
     void frame_size(const Node& frame, int& w, int& h) const;
@@ -821,6 +823,8 @@ private:
     Url _current_url;
     Url _base_url;
     CspPolicy _csp;
+    struct EarlyElement { std::string what; std::shared_ptr<const CspPolicy> csp; };
+    std::unordered_map<uint32_t, EarlyElement> _before_csp; // scripts and styles in front of a <meta> with a policy
     mutable std::shared_ptr<const CspPolicy> _shared_csp; // copy for the requests of the page, made on demand
     ReferrerPolicy _referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     std::vector<SessionEntry> _history;

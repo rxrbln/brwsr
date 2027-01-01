@@ -146,10 +146,33 @@ void test_script_policy() {
     }, "<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n1' 'strict-dynamic'\">");
 }
 
+// CSP3 3.3: the policy of a <meta> is for what follows, and only in <head>
+void test_policy_in_the_middle() {
+    Browser b(800, 600, true);
+    const std::string rest = "<script src='data:text/javascript,log.push(4)'></script><script>log.push(5)</script><script nonce=n1>log.push(6);"
+                             "one.href = 'data:text/css,p{color:blue}'; two.textContent = 'p{top:2px}';</script><style>p{left:3px}</style>";
+    const auto run = [&](const std::string& html, const char* then) {
+        b.load_html(html, Url::parse("http://127.0.0.1:1/page"));
+        for (int i = 0; i < 6; ++i) b.tick_frame(true, 0.016f);
+        std::string res;
+        CHECK(b.js_engine().eval(then, &res));
+        return res;
+    };
+    const std::string early = "<script>var log = [1]</script><script src='data:text/javascript,log.push(2)'></script><script type=module>log.push(3)</script>"
+                              "<style id=two>p{top:1px;position:relative}</style><link id=one rel=stylesheet href='data:text/css,p{color:red}'><style>p{right:1px}</style>";
+    const std::string meta = "<meta http-equiv=Content-Security-Policy content=\"script-src 'nonce-n1'; style-src 'none'\">";
+    const char* const style = "const c = getComputedStyle(document.querySelector('p')); log.sort().join() + ' ' + [c.color, c.top, c.left, c.right].join()";
+    const std::string in_head = run("<head>" + early + meta + rest + "</head><body><p>x</p></body>", style);
+    if (in_head != "1,2,3,6 rgb(0, 0, 0),auto,auto,1px") std::fprintf(stderr, "  got: %s\n", in_head.c_str());
+    CHECK(in_head == "1,2,3,6 rgb(0, 0, 0),auto,auto,1px");
+    CHECK(run("<head>" + early + "</head><body>" + meta + rest + "<p>x</p></body>", "log.sort().join()") == "1,2,3,4,5,6");
+}
+
 } // namespace
 
 void run_script_tests() {
     test_inserted_scripts();
     test_scripts_from_strings();
     test_script_policy();
+    test_policy_in_the_middle();
 }

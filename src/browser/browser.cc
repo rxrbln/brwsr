@@ -1028,6 +1028,28 @@ HttpRequest Browser::page_request(const Url& url, RequestDestination dest, Reque
     return req;
 }
 
+namespace {
+
+// What a policy is asked about: the address of a script or sheet, or its text
+std::string csp_subject(const Node& n) {
+    const char* const address = n.tag == "link" ? "href" : n.tag == "script" ? "src" : nullptr;
+    return address && n.has_attr(address) ? "@" + std::string(n.attr(address)) : n.text_content();
+}
+
+} // namespace
+
+// CSP3 3.3: a <meta> does not apply to what comes before it; something else that a script puts there is not meant
+const std::shared_ptr<const CspPolicy>* Browser::csp_before_meta(const Node& element) const {
+    if (_before_csp.empty()) return nullptr;
+    const auto it = _before_csp.find(element.id);
+    return it != _before_csp.end() && it->second.what == csp_subject(element) ? &it->second.csp : nullptr;
+}
+
+const CspPolicy& Browser::csp_for(const Node& element) const {
+    const auto* const before = csp_before_meta(element);
+    return before ? **before : _csp;
+}
+
 bool Browser::csp_admits(HttpRequest& req, const Node& element) {
     if (_csp.upgrade_insecure_requests() && req.url.scheme == "http") {
         req.url.scheme = "https";
@@ -1211,6 +1233,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _base_url = _current_url;
     _csp = CspPolicy{};
     _shared_csp.reset();
+    _before_csp.clear();
     _referrer_policy = referrer_policy;
     if (!csp_header.empty()) _csp.append(csp_header);
     _address.set(base_url.for_display());
@@ -1345,14 +1368,21 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     }
     Url meta_refresh_url;
     {
+        std::vector<const Node*> early;
         walk_nodes(_doc->root.get(), false, [&](Node* n) {
             if (n->is_element()) {
                 if (n->tag == "noscript" || n->tag == "template") return false;
+                if (n->tag == "script" || n->tag == "style" || n->tag == "link") early.push_back(n);
                 if (n->tag == "meta" && n->has_attr("content")) {
                     if (!_viewport_meta.present && ascii_ieq(n->attr("name"), "viewport")) {
                         _viewport_meta = parse_viewport_meta(n->attr("content"));
                     }
-                    if (ascii_ieq(n->attr("http-equiv"), "content-security-policy")) {
+                    if (ascii_ieq(n->attr("http-equiv"), "content-security-policy") && n->parent && n->parent->tag == "head") {
+                        if (!early.empty()) {
+                            const auto until_here = std::make_shared<const CspPolicy>(_csp);
+                            for (const Node* e : early) _before_csp.emplace(e->id, EarlyElement{csp_subject(*e), until_here});
+                            early.clear();
+                        }
                         _csp.append(n->attr("content"));
                         _shared_csp.reset();
                     }
@@ -3768,7 +3798,8 @@ bool Browser::sync_stylesheets() {
             if (node->tag == "style" && !node->has_attr("disabled")) {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
-                    if (_csp.active() && !_csp.allows_inline("style-src-elem", _current_url.origin(), _js.element_nonce(*node), txt)) {
+                    const CspPolicy& csp = csp_for(*node);
+                    if (csp.active() && !csp.allows_inline("style-src-elem", _current_url.origin(), _js.element_nonce(*node), txt)) {
                         log_console("[security] Blocked inline <style> by CSP style-src");
                     } else {
                         std::string k = fnv1a_key("inline:", txt);
@@ -3781,18 +3812,21 @@ bool Browser::sync_stylesheets() {
                 for (auto tok : split_ws(rel)) if (tok == "stylesheet") is_css = true;
                 if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), menv))) {
                     Url cu = Url::resolve(base_url(), node->attr("href"));
-                    if (_csp.upgrade_insecure_requests() && cu.valid && cu.scheme == "http") {
+                    const auto* const early_csp = csp_before_meta(*node);
+                    const CspPolicy& csp = early_csp ? **early_csp : _csp;
+                    if (csp.upgrade_insecure_requests() && cu.valid && cu.scheme == "http") {
                         cu.scheme = "https";
                         if (cu.port == 80) cu.port = 0;
                     }
                     if (is_url_allowed_from(_current_url, cu) && is_pna_allowed(_current_url, cu) && !is_tracker_host(cu.host)) {
                         std::string ustr = cu.str();
-                        if (_csp.active() && !_csp.allows("style-src-elem", ustr, _current_url.origin(), _js.element_nonce(*node))) {
+                        if (csp.active() && !csp.allows("style-src-elem", ustr, _current_url.origin(), _js.element_nonce(*node))) {
                             _failed_sheet_urls.insert(ustr);
                             log_console(std::string("[security] Blocked stylesheet by CSP style-src: ") + ustr);
                         } else {
                             sheet_slots.push_back({false, ustr, link_key(ustr, _doc->encoding)});
                             HttpRequest req = page_request(cu, RequestDestination::Style);
+                            if (early_csp) req.policy.csp.policy = *early_csp;
                             req.policy.csp.nonce = _js.element_nonce(*node);
                             apply_crossorigin(req.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
                             css_reqs.emplace(ustr, std::move(req));
@@ -4864,6 +4898,8 @@ void Browser::run_scripts(Node* root) {
             const bool is_mod = s.is_module, has_src = s.has_src;
             const bool has_async = node->has_attr("async");
             const bool has_defer = node->has_attr("defer");
+            const auto* const early_csp = csp_before_meta(*node);
+            const CspPolicy& csp = early_csp ? **early_csp : _csp;
             // HTML5 §4.12.1.1: parser-blocking classic scripts run first (phase 0)
             // in document order, followed by defer & non-async module scripts (phase 1),
             // and non-blocking async external scripts (phase 2).
@@ -4875,7 +4911,7 @@ void Browser::run_scripts(Node* root) {
                 if (raw_src.empty()) {
                     slots.push_back({node->id, false, is_mod, phase, true, {}, {}});
                 } else if (ascii_istarts_with(raw_src, "blob:")) {
-                    if (_csp.active() && !_csp.allows("script-src-elem", raw_src, _current_url.origin(), _js.element_nonce(*node), node->parser_inserted)) {
+                    if (csp.active() && !csp.allows("script-src-elem", raw_src, _current_url.origin(), _js.element_nonce(*node), node->parser_inserted)) {
                         log_console(std::string("[security] Blocked blob script by CSP script-src: ") + std::string(raw_src));
                         slots.push_back({node->id, false, is_mod, phase, true, {}, std::string(raw_src)});
                     } else {
@@ -4890,13 +4926,13 @@ void Browser::run_scripts(Node* root) {
                     }
                 } else {
                     Url su = Url::resolve(base_url(), raw_src);
-                    if (_csp.upgrade_insecure_requests() && su.valid && su.scheme == "http") {
+                    if (csp.upgrade_insecure_requests() && su.valid && su.scheme == "http") {
                         su.scheme = "https";
                         if (su.port == 80) su.port = 0;
                     }
                     const std::string su_str = su.valid ? su.str() : std::string{};
-                    const bool csp_blocked = _csp.active() && su.valid &&
-                                             !_csp.allows("script-src-elem", su_str, _current_url.origin(), _js.element_nonce(*node), node->parser_inserted);
+                    const bool csp_blocked = csp.active() && su.valid &&
+                                             !csp.allows("script-src-elem", su_str, _current_url.origin(), _js.element_nonce(*node), node->parser_inserted);
                     if (!is_url_allowed_from(_current_url, su) || !is_pna_allowed(_current_url, su) ||
                         is_tracker_host(su.host) || csp_blocked) {
                         if (csp_blocked) {
@@ -4911,6 +4947,7 @@ void Browser::run_scripts(Node* root) {
                         std::string ustr = su_str;
                         HttpRequest sreq = page_request(su, RequestDestination::Script,
                                                         is_mod ? RequestMode::Cors : RequestMode::NoCors);
+                        if (early_csp) sreq.policy.csp.policy = *early_csp;
                         sreq.policy.csp.nonce = _js.element_nonce(*node);
                         sreq.policy.csp.parser_inserted = node->parser_inserted;
                         apply_crossorigin(sreq.policy, node->has_attr("crossorigin"), node->attr("crossorigin"));
@@ -4936,7 +4973,7 @@ void Browser::run_scripts(Node* root) {
             } else {
                 std::string code = node->text_content();
                 if (!trim_view(code).empty()) {
-                    if (_csp.active() && !_csp.allows_inline("script-src-elem", _current_url.origin(), _js.element_nonce(*node), code)) {
+                    if (csp.active() && !csp.allows_inline("script-src-elem", _current_url.origin(), _js.element_nonce(*node), code)) {
                         log_console("[security] Blocked inline <script> by CSP script-src");
                     } else {
                         slots.push_back({node->id, true, is_mod, phase, false, std::move(code), _current_url.str()});
