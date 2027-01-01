@@ -653,6 +653,51 @@ inline constexpr uint8_t kTrimStart = 1, kTrimEnd = 2;
 
 enum AlignWord : uint8_t { kJustifyContentWord = 1, kAlignContentWord = 2, kAlignItemsWord = 4, kJustifyItemsWord = 8, kAlignSelfWord = 16, kJustifySelfWord = 32 };
 
+// Properties that few elements set. They take one pointer in a style as long as all are initial; copies share them
+template <class T>
+class RarePart {
+public:
+    const T& operator*() const { return _p ? *_p : initial(); }
+    const T* operator->() const { return &**this; }
+    T& edit() {
+        if (!_p) _p = std::make_shared<T>();
+        else if (_p.use_count() != 1) _p = std::make_shared<T>(*_p);
+        return *_p;
+    }
+    bool same(const RarePart& o) const { return _p == o._p; }
+    bool operator==(const RarePart& o) const { return _p == o._p || **this == *o; }
+
+private:
+    static const T& initial() {
+        static const T none;
+        return none;
+    }
+    std::shared_ptr<T> _p;
+};
+
+struct GridStyle {
+    std::vector<GridTrack> cols;
+    std::vector<GridTrack> rows;
+    GridLineNameList col_lines; // empty if unnamed, else cols.size() + 1
+    GridLineNameList row_lines; // empty if unnamed, else rows.size() + 1
+    GridAutoRepeat cols_repeat;
+    GridAutoRepeat rows_repeat;
+    bool     subgrid_cols = false;
+    bool     subgrid_rows = false;
+    GridAreas areas;
+    std::string area_name;
+    bool     auto_flow_col = false;
+    bool     auto_flow_dense = false;
+    std::vector<GridTrack> auto_cols;
+    std::vector<GridTrack> auto_rows;
+    GridLine col_start;
+    GridLine col_end;
+    GridLine row_start;
+    GridLine row_end;
+
+    bool operator==(const GridStyle&) const = default;
+};
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
@@ -890,24 +935,7 @@ struct ComputedStyle {
     bool           break_inside_avoid = false;            // break-inside: avoid / avoid-column
 
     // Grid
-    std::vector<GridTrack> grid_cols;
-    std::vector<GridTrack> grid_rows;
-    GridLineNameList grid_col_lines; // empty if unnamed, else grid_cols.size() + 1
-    GridLineNameList grid_row_lines; // empty if unnamed, else grid_rows.size() + 1
-    GridAutoRepeat grid_cols_repeat;
-    GridAutoRepeat grid_rows_repeat;
-    bool     grid_subgrid_cols = false;
-    bool     grid_subgrid_rows = false;
-    GridAreas grid_areas;
-    std::string grid_area_name;
-    bool     grid_auto_flow_col = false;
-    bool     grid_auto_flow_dense = false;
-    std::vector<GridTrack> grid_auto_cols;
-    std::vector<GridTrack> grid_auto_rows;
-    GridLine grid_col_start;
-    GridLine grid_col_end;
-    GridLine grid_row_start;
-    GridLine grid_row_end;
+    RarePart<GridStyle> grid; // of containers and items
 
     // CSS Animations & Transitions
     AnimationStyleRef animation;

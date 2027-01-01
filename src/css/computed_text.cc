@@ -415,16 +415,16 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
         const auto& counters = prop == "counter-reset" ? st.counter_reset : prop == "counter-set" ? st.counter_set : st.counter_increment;
         return counters.empty() ? "none" : list(counters, " ", [](const auto& c) { return c.first + " " + std::to_string(c.second); });
     }
-    if (prop == "grid-auto-flow") return st.grid_auto_flow_col ? (st.grid_auto_flow_dense ? "column dense" : "column") : st.grid_auto_flow_dense ? "dense" : "row";
+    if (prop == "grid-auto-flow") return st.grid->auto_flow_col ? (st.grid->auto_flow_dense ? "column dense" : "column") : st.grid->auto_flow_dense ? "dense" : "row";
     if (prop == "grid-auto-rows" || prop == "grid-auto-columns") {
-        const auto& sizes = prop == "grid-auto-rows" ? st.grid_auto_rows : st.grid_auto_cols;
+        const auto& sizes = prop == "grid-auto-rows" ? st.grid->auto_rows : st.grid->auto_cols;
         return sizes.empty() ? "auto" : list(sizes, " ", [&](const GridTrack& t) { return track(t, font); });
     }
-    if (prop == "grid-template-areas") return grid_areas(st.grid_areas);
-    if (prop == "grid-row-start") return grid_line(st.grid_row_start);
-    if (prop == "grid-row-end") return grid_line(st.grid_row_end);
-    if (prop == "grid-column-start") return grid_line(st.grid_col_start);
-    if (prop == "grid-column-end") return grid_line(st.grid_col_end);
+    if (prop == "grid-template-areas") return grid_areas(st.grid->areas);
+    if (prop == "grid-row-start") return grid_line(st.grid->row_start);
+    if (prop == "grid-row-end") return grid_line(st.grid->row_end);
+    if (prop == "grid-column-start") return grid_line(st.grid->col_start);
+    if (prop == "grid-column-end") return grid_line(st.grid->col_end);
     if (prop == "fill") return st.svg_fill_current ? css_color_text(st.color) : st.svg_fill.transparent() ? "none" : css_color_text(st.svg_fill);
     return {};
 }
@@ -446,8 +446,8 @@ std::string css_color_text(Color c) {
 std::string computed_length_text(const Length& l, float font, float root, float vw, float vh) { return length(l, font, root, vw, vh); }
 
 std::string grid_tracks_text(const ComputedStyle& st, bool rows, const std::vector<float>* sizes) {
-    return rows ? tracks(st.grid_rows, st.grid_row_lines, st.grid_rows_repeat, st.grid_subgrid_rows, sizes, st.font_size)
-                : tracks(st.grid_cols, st.grid_col_lines, st.grid_cols_repeat, st.grid_subgrid_cols, sizes, st.font_size);
+    return rows ? tracks(st.grid->rows, st.grid->row_lines, st.grid->rows_repeat, st.grid->subgrid_rows, sizes, st.font_size)
+                : tracks(st.grid->cols, st.grid->col_lines, st.grid->cols_repeat, st.grid->subgrid_cols, sizes, st.font_size);
 }
 
 static std::string with_absolute_urls(const std::string& text, const std::function<std::string(std::string_view)>& absolute) {

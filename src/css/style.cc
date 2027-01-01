@@ -1891,6 +1891,11 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     set_anchor_value(st, pid, {});
     auto reset = [&](auto... f) { ((st.*f = reset_src.*f), ...); };
     auto inherit = [&](auto... f) { ((st.*f = inh_src.*f), ...); };
+    auto reset_part = [&](auto part, auto... f) { // of a RarePart
+        if ((st.*part).same(reset_src.*part)) return;
+        auto& to = (st.*part).edit();
+        ((to.*f = (*(reset_src.*part)).*f), ...);
+    };
     using S = ComputedStyle;
     const auto align_word = [&](int bits) { st.align_words = static_cast<uint8_t>((st.align_words & ~bits) | (reset_src.align_words & bits)); };
     const auto reset_border = [&](bool width, bool style, bool color) {
@@ -2245,30 +2250,30 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         break;
     }
     case PropId::GridTemplateColumns:
-        reset(&S::grid_cols, &S::grid_col_lines, &S::grid_cols_repeat, &S::grid_subgrid_cols);
+        reset_part(&S::grid, &GridStyle::cols, &GridStyle::col_lines, &GridStyle::cols_repeat, &GridStyle::subgrid_cols);
         break;
     case PropId::GridTemplateRows:
-        reset(&S::grid_rows, &S::grid_row_lines, &S::grid_rows_repeat, &S::grid_subgrid_rows);
+        reset_part(&S::grid, &GridStyle::rows, &GridStyle::row_lines, &GridStyle::rows_repeat, &GridStyle::subgrid_rows);
         break;
-    case PropId::GridTemplateAreas: reset(&S::grid_areas); break;
-    case PropId::GridAutoFlow: reset(&S::grid_auto_flow_col, &S::grid_auto_flow_dense); break;
-    case PropId::GridAutoRows: reset(&S::grid_auto_rows); break;
+    case PropId::GridTemplateAreas: reset_part(&S::grid, &GridStyle::areas); break;
+    case PropId::GridAutoFlow: reset_part(&S::grid, &GridStyle::auto_flow_col, &GridStyle::auto_flow_dense); break;
+    case PropId::GridAutoRows: reset_part(&S::grid, &GridStyle::auto_rows); break;
     case PropId::Grid:
-        reset(&S::grid_auto_flow_col, &S::grid_auto_flow_dense, &S::grid_auto_cols, &S::grid_auto_rows);
+        reset_part(&S::grid, &GridStyle::auto_flow_col, &GridStyle::auto_flow_dense, &GridStyle::auto_cols, &GridStyle::auto_rows);
         [[fallthrough]];
     case PropId::GridTemplate:
         for (PropId part : {PropId::GridTemplateRows, PropId::GridTemplateColumns, PropId::GridTemplateAreas})
             apply_css_wide_keyword(st, parent, part, kw);
         break;
-    case PropId::GridAutoColumns: reset(&S::grid_auto_cols); break;
-    case PropId::GridColumn: reset(&S::grid_col_start, &S::grid_col_end); break;
-    case PropId::GridColumnStart: reset(&S::grid_col_start); break;
-    case PropId::GridColumnEnd: reset(&S::grid_col_end); break;
-    case PropId::GridRow: reset(&S::grid_row_start, &S::grid_row_end); break;
-    case PropId::GridRowStart: reset(&S::grid_row_start); break;
-    case PropId::GridRowEnd: reset(&S::grid_row_end); break;
+    case PropId::GridAutoColumns: reset_part(&S::grid, &GridStyle::auto_cols); break;
+    case PropId::GridColumn: reset_part(&S::grid, &GridStyle::col_start, &GridStyle::col_end); break;
+    case PropId::GridColumnStart: reset_part(&S::grid, &GridStyle::col_start); break;
+    case PropId::GridColumnEnd: reset_part(&S::grid, &GridStyle::col_end); break;
+    case PropId::GridRow: reset_part(&S::grid, &GridStyle::row_start, &GridStyle::row_end); break;
+    case PropId::GridRowStart: reset_part(&S::grid, &GridStyle::row_start); break;
+    case PropId::GridRowEnd: reset_part(&S::grid, &GridStyle::row_end); break;
     case PropId::GridArea:
-        reset(&S::grid_area_name, &S::grid_row_start, &S::grid_row_end, &S::grid_col_start, &S::grid_col_end);
+        reset_part(&S::grid, &GridStyle::area_name, &GridStyle::row_start, &GridStyle::row_end, &GridStyle::col_start, &GridStyle::col_end);
         break;
     default: break;
     }
@@ -5000,19 +5005,21 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "none")) {
             apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
         } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
-            st.grid_subgrid_cols = true;
-            st.grid_cols.clear();
-            st.grid_col_lines = subgrid_line_names(toks);
-            st.grid_cols_repeat = {};
+            GridStyle& g = st.grid.edit();
+            g.subgrid_cols = true;
+            g.cols.clear();
+            g.col_lines = subgrid_line_names(toks);
+            g.cols_repeat = {};
         } else {
             std::vector<GridTrack> tracks;
             GridLineNameList lines;
             GridAutoRepeat repeat;
             if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks, &lines, &repeat)) {
-                st.grid_subgrid_cols = false;
-                st.grid_cols = std::move(tracks);
-                st.grid_col_lines = std::move(lines);
-                st.grid_cols_repeat = std::move(repeat);
+                GridStyle& g = st.grid.edit();
+                g.subgrid_cols = false;
+                g.cols = std::move(tracks);
+                g.col_lines = std::move(lines);
+                g.cols_repeat = std::move(repeat);
             }
         }
         break;
@@ -5022,24 +5029,26 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "none")) {
             apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
         } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
-            st.grid_subgrid_rows = true;
-            st.grid_rows.clear();
-            st.grid_row_lines = subgrid_line_names(toks);
-            st.grid_rows_repeat = {};
+            GridStyle& g = st.grid.edit();
+            g.subgrid_rows = true;
+            g.rows.clear();
+            g.row_lines = subgrid_line_names(toks);
+            g.rows_repeat = {};
         } else {
             std::vector<GridTrack> tracks;
             GridLineNameList lines;
             GridAutoRepeat repeat;
             if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks, &lines, &repeat)) {
-                st.grid_subgrid_rows = false;
-                st.grid_rows = std::move(tracks);
-                st.grid_row_lines = std::move(lines);
-                st.grid_rows_repeat = std::move(repeat);
+                GridStyle& g = st.grid.edit();
+                g.subgrid_rows = false;
+                g.rows = std::move(tracks);
+                g.row_lines = std::move(lines);
+                g.rows_repeat = std::move(repeat);
             }
         }
         break;
     }
-    case PropId::GridTemplateAreas: parse_grid_areas(val, st.grid_areas); break;
+    case PropId::GridTemplateAreas: parse_grid_areas(val, st.grid.edit().areas); break;
     case PropId::Grid:
     case PropId::GridTemplate: {
         auto set = [&](PropId id, std::string_view v) { apply_decl(st, parent, id, v, parent_font, root_font, vw, vh, nullptr, budget); };
@@ -5089,53 +5098,53 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::GridAutoRows: {
         std::vector<GridTrack> tracks;
-        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid_auto_rows = std::move(tracks);
+        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid.edit().auto_rows = std::move(tracks);
         break;
     }
     case PropId::GridAutoFlow:
-        st.grid_auto_flow_col = ascii_icontains(val, "column");
-        st.grid_auto_flow_dense = ascii_icontains(val, "dense");
+        st.grid.edit().auto_flow_col = ascii_icontains(val, "column");
+        st.grid.edit().auto_flow_dense = ascii_icontains(val, "dense");
         break;
     case PropId::GridAutoColumns: {
         std::vector<GridTrack> tracks;
-        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid_auto_cols = std::move(tracks);
+        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid.edit().auto_cols = std::move(tracks);
         break;
     }
     case PropId::GridColumn:
-        if (parse_grid_pair(val, st.grid_col_start, st.grid_col_end)) st.grid_area_name.clear();
+        if (parse_grid_pair(val, st.grid.edit().col_start, st.grid.edit().col_end)) st.grid.edit().area_name.clear();
         break;
     case PropId::GridColumnStart: {
         GridLine gl;
         if (parse_single_grid_line(val, gl)) {
-            st.grid_col_start = std::move(gl);
-            st.grid_area_name.clear();
+            st.grid.edit().col_start = std::move(gl);
+            st.grid.edit().area_name.clear();
         }
         break;
     }
     case PropId::GridColumnEnd: {
         GridLine gl;
         if (parse_single_grid_line(val, gl)) {
-            st.grid_col_end = std::move(gl);
-            st.grid_area_name.clear();
+            st.grid.edit().col_end = std::move(gl);
+            st.grid.edit().area_name.clear();
         }
         break;
     }
     case PropId::GridRow:
-        if (parse_grid_pair(val, st.grid_row_start, st.grid_row_end)) st.grid_area_name.clear();
+        if (parse_grid_pair(val, st.grid.edit().row_start, st.grid.edit().row_end)) st.grid.edit().area_name.clear();
         break;
     case PropId::GridRowStart: {
         GridLine gl;
         if (parse_single_grid_line(val, gl)) {
-            st.grid_row_start = std::move(gl);
-            st.grid_area_name.clear();
+            st.grid.edit().row_start = std::move(gl);
+            st.grid.edit().area_name.clear();
         }
         break;
     }
     case PropId::GridRowEnd: {
         GridLine gl;
         if (parse_single_grid_line(val, gl)) {
-            st.grid_row_end = std::move(gl);
-            st.grid_area_name.clear();
+            st.grid.edit().row_end = std::move(gl);
+            st.grid.edit().area_name.clear();
         }
         break;
     }
@@ -5156,11 +5165,12 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             if (!parse_single_grid_line(parts[k], parsed[k])) { ok = false; break; }
         }
         if (!ok) break;
-        st.grid_row_start = parsed[0];
-        st.grid_col_start = (parts.size() >= 2) ? parsed[1] : (is_bare_grid_ident(st.grid_row_start) ? st.grid_row_start : GridLine{});
-        st.grid_row_end   = (parts.size() >= 3) ? parsed[2] : (is_bare_grid_ident(st.grid_row_start) ? st.grid_row_start : GridLine{});
-        st.grid_col_end   = (parts.size() >= 4) ? parsed[3] : (is_bare_grid_ident(st.grid_col_start) ? st.grid_col_start : GridLine{});
-        st.grid_area_name = (parts.size() == 1 && is_bare_grid_ident(st.grid_row_start)) ? st.grid_row_start.name : std::string{};
+        GridStyle& g = st.grid.edit();
+        g.row_start = parsed[0];
+        g.col_start = (parts.size() >= 2) ? parsed[1] : (is_bare_grid_ident(g.row_start) ? g.row_start : GridLine{});
+        g.row_end   = (parts.size() >= 3) ? parsed[2] : (is_bare_grid_ident(g.row_start) ? g.row_start : GridLine{});
+        g.col_end   = (parts.size() >= 4) ? parsed[3] : (is_bare_grid_ident(g.col_start) ? g.col_start : GridLine{});
+        g.area_name = (parts.size() == 1 && is_bare_grid_ident(g.row_start)) ? g.row_start.name : std::string{};
         break;
     }
     case PropId::Unknown:

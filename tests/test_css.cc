@@ -68,6 +68,26 @@ struct Styled {
     }
 };
 
+// Groups of properties that copies of a style share until one of them changes
+void test_rare_parts() {
+    ComputedStyle a;
+    CHECK(a.grid->cols.empty() && a.grid.same(ComputedStyle().grid));
+    a.grid.edit().cols.resize(2);
+    ComputedStyle b = a;
+    CHECK(b.grid.same(a.grid));
+    b.grid.edit().auto_flow_col = true;
+    CHECK(!a.grid->auto_flow_col && b.grid->cols.size() == 2 && a != b);
+    b.grid.edit().auto_flow_col = false;
+    CHECK(!b.grid.same(a.grid) && a == b);
+    b.grid.edit().cols.clear();
+    CHECK(b == ComputedStyle());
+    Styled p("#o { display: grid; grid: 10px / 20px 30px; grid-auto-flow: column } #a { grid-template-columns: inherit; grid-auto-flow: inherit } #b { grid: inherit; grid-template-rows: initial }",
+             "<div id=o><p id=a></p><p id=b></p><p id=c></p></div>");
+    CHECK(p["a"].grid->cols.size() == 2 && p["a"].grid->auto_flow_col && p["a"].grid->rows.empty());
+    CHECK(p["b"].grid->cols == p["o"].grid->cols && p["b"].grid->rows.empty() && p["o"].grid->rows.size() == 1);
+    CHECK(p["c"].grid.same(ComputedStyle().grid));
+}
+
 // A box and the map have one style together, until one of them changes it
 void test_shared_styles() {
     Styled p("p { color: red; margin: 1px } #g { display: grid; grid-template-columns: repeat(auto-fill, 100px) }",
@@ -87,7 +107,7 @@ void test_shared_styles() {
     CHECK(!shares("b") && p["b"].opacity == 1.0f && p["b"].color == box("b")->style->color);
 
     // The columns that fit belong to the box
-    CHECK(!shares("g") && box("g")->style->grid_cols.size() == 7 && p["g"].grid_cols.size() != 7);
+    CHECK(!shares("g") && box("g")->style->grid->cols.size() == 7 && p["g"].grid->cols.size() != 7);
     p.styles.clear();
     CHECK(box("r")->style->display == Display::TableRow);
 }
@@ -491,10 +511,10 @@ void test_grid_repeat() {
              "#c { grid-template-columns: 7px; grid-template-columns: repeat(2, repeat(2, 1px)) }"
              "#d { grid-template-columns: 7px 8px; grid-template-columns: repeat(0, 1px) }",
              "<div id=a></div><div id=b></div><div id=c></div><div id=d></div>");
-    CHECK(g["a"].grid_cols.size() == 200 && g["a"].grid_cols[199].max_len.value == 2.0f);
-    CHECK(g["b"].grid_cols.size() == 10000);
-    CHECK(g["c"].grid_cols.size() == 1);
-    CHECK(g["d"].grid_cols.size() == 2);
+    CHECK(g["a"].grid->cols.size() == 200 && g["a"].grid->cols[199].max_len.value == 2.0f);
+    CHECK(g["b"].grid->cols.size() == 10000);
+    CHECK(g["c"].grid->cols.size() == 1);
+    CHECK(g["d"].grid->cols.size() == 2);
 }
 
 void test_stylesheet_base_url_and_imports() {
@@ -9788,6 +9808,7 @@ void test_ancestor_filter() {
 
 void run_css_tests() {
     test_math_functions();
+    test_rare_parts();
     test_shared_styles();
     test_all_keyword();
     test_space_after_nothing();
