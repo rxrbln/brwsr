@@ -37,6 +37,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] zalando: 61 to 65 G with the JIT, 50.7 G without. Functions are compiled more than once; the thresholds are not the cause.
 - [ ] Compiling takes 44 % of all processor time on kick.com, on four helper threads: optimiser 45 %, registers 21 %, code output 10 %.
 - [ ] Some programs of the random test reach the time limit, 5 of 600; one cause is known (section 3).
+- [ ] [checked] What with `try` is still interpreted: functions with direct `eval` (64 ns for a step, 8 without `try`), generators over 4,096 and functions over 40,960 instructions. Async functions and generators with `new.target` are (77 against 38 ns), and the first step of generators with rest or `arguments`.
 
 ### Drawing
 - [ ] **Drawing on the GPU.** Done: `krnl/lib/gfx` with blur and colour matrix as shaders and in C++; `backdrop-filter` and the filters of moving layers stay textures up to the screen. `drop-shadow()` of moving layers, too; SVG filters are graphs of the same library, run in C++. Blend modes, gamma and linear curves come from the library, too (one GLSL source). Open: these graphs on the GPU, curves of three and more values (`table`, `discrete`), turbulence, light, morphology, convolution and displacement in the library, spans by rivr where they are faster, then the paths of SVG and the tiles of the page, which the CPU draws and uploads. [checked] 1280x744 in software: a blurred SVG of which one circle moves takes 44 ms a frame, 28 ms in Chromium; 1,000 shapes 21 ms. Not measured on a real card: `sh tests/host/gfx-test/build.sh && objs/host/gfx-test/gfx_bench` in krnl does it.
@@ -144,7 +145,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] A function that stands before a top-level `let`, `const` or `class` of a classic script does not know the declaration: reading it too early gives `undefined`, writing to the `const` is not refused.
 - [ ] [checked] `sort()` ignores elements of the prototype in holes.
 - [ ] [checked] `queueMicrotask()` refuses a proxy of a function.
-- [ ] [checked] `this` before `super()` is not refused. A missing or second `super()` neither.
 - [ ] Regular expressions in functions that never run are not checked early.
 - [ ] `src/net/content_decoder.cc` has a loop of its own for the blocks of DEFLATE, since it works in parts; rivr/lib/deflate/inflate.h could offer that.
 - [ ] Modules: records by the standard are there (`js_modules.h`), the browser still uses its own way (`hostImport`).
