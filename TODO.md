@@ -102,7 +102,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `attr()` in a custom property is read at the element that uses the variable; Chromium reads it where the variable is set.
 - [ ] `content-visibility: auto`: no event `contentvisibilityautostatechange`; frames always count as visible.
 - [ ] `scroll-snap-type: inline` has the computed value `x`.
-- [ ] [checked] Not supported: `zoom`, `offset-*`, scroll and view timelines, `text-underline-position`, `touch-action`, `initial-letter`, `view-transition-name`, `shape-outside`.
+- [ ] Scroll timelines: no `ScrollTimeline` and `ViewTimeline` in scripts (`animate({timeline})`), a sticky subject has the range of its place in the flow, transforms of the subject are left out only as far as they moved boxes.
+- [ ] [checked] Not supported: `zoom`, `offset-*`, `text-underline-position`, `touch-action`, `initial-letter`, `view-transition-name`, `shape-outside`.
 - [ ] [checked] Nested rules are dropped when they are 10 levels deep or more.
 - [ ] No line breaks by dictionary for Thai, Lao, Khmer and Burmese; `text-transform` ignores `lang`.
 

@@ -88,8 +88,174 @@ AnimationMoment Browser::moment_of(const AnimatedPart& part, const RunningAnimat
         return m;
     }
     if (r.clock && r.clock->canceled()) return {};
+    using State = RunningAnimation::Line::State;
+    if (r.line.state != State::Time && !r.clock) {
+        const double delay = AnimationStyle::at(a.delays, r.index, 0.0), iterations = AnimationStyle::at(a.iterations, r.index, 1.0);
+        if (r.line.state == State::Missing) return animation_moment(a, r.index, -delay); // time stands still
+        if (r.line.state != State::Moves) return {};
+        // What takes time fills the range by its share of the whole
+        const bool even = AnimationStyle::at(a.durations, r.index, AnimationStyle::kAutoDuration) < 0.0, endless = std::isinf(iterations);
+        const double one = endless || iterations <= 0.0 ? 0.0 : even ? 1.0 / iterations : a.duration_at(r.index), from = even ? 0.0 : delay;
+        AnimationMoment m = animation_moment(a, r.index, r.line.progress * std::max(0.0, from + (endless ? 0.0 : one * iterations)) - from, false, 0.0, one);
+        if (r.line.at_end && m.phase == AnimationMoment::Phase::After) m.phase = AnimationMoment::Phase::Active, m.in_effect = true;
+        return m;
+    }
     if (r.clock) return animation_moment(a, r.index, r.clock->current(_timeline_ms) * 0.001 - AnimationStyle::at(a.delays, r.index, 0.0f), r.clock->rate < 0.0);
     return animation_moment(a, r.index, (r.paused ? r.time : _anim_time_sec - r.time) - AnimationStyle::at(a.delays, r.index, 0.0f));
+}
+
+namespace {
+
+bool is_scroller(const ComputedStyle& st) {
+    const auto scrolls = [](Overflow o) { return o != Overflow::Visible && o != Overflow::Clip; };
+    return scrolls(st.overflow_x) || scrolls(st.overflow_y);
+}
+
+// The nearest one that moves `n`, null for the viewport
+const Node* scroller_around(const Node* n, const StyleMap& styles) {
+    const auto position = [&](const Node* of) { const auto it = styles.find(of); return it == styles.end() ? Position::Static : it->second.position; };
+    Position own = position(n);
+    for (const Node* p = flat_parent(n); p && !p->is_root_or_body(); p = flat_parent(p)) {
+        const auto it = styles.find(p);
+        if (it == styles.end() || it->second.display == Display::Contents) continue;
+        const bool fixed = contains_fixed(p, it->second);
+        if (own == Position::Fixed ? !fixed : own == Position::Absolute && !fixed && it->second.position == Position::Static) continue;
+        if (is_scroller(it->second)) return p;
+        own = it->second.position;
+    }
+    return nullptr;
+}
+
+// The place of `name` in the timelines of an element, those of scrollers first; the last one counts
+struct LineOf { bool found = false, view = false; size_t index = 0; };
+LineOf line_named(const ComputedStyle& st, const std::string& name) {
+    if (!st.scroll) return {};
+    const NamedTimelines& t = st.scroll->timelines;
+    for (const bool view : {false, true}) {
+        const auto& names = view ? t.view : t.scroll;
+        for (size_t i = names.size(); i-- > 0;) if (names[i] == name) return {true, view, i};
+    }
+    return {};
+}
+
+} // namespace
+
+// Where the scroller of the timeline is now, in the range of the animation (Scroll-driven Animations 1)
+void Browser::follow_scroller(const Node* n, const AnimatedPart& part, RunningAnimation& r, const StyleScope& at) {
+    using State = RunningAnimation::Line::State;
+    RunningAnimation::Line& line = r.line;
+    if (!at.layout || !at.styles || (r.paused && line.state == State::Moves) || (!at.frame && _layout_node_died)) return;
+    const AnimationTimelines& all = *part.base.animation.p->timelines.p;
+    TimelineUse use = AnimationTimelines::at(all.uses, r.index);
+    const auto style = [&](const Node* of) { const auto it = at.styles->find(of); return it == at.styles->end() ? nullptr : &it->second; };
+    const Node* subject = n;
+    line.at_end = false;
+    line.state = State::Missing;
+    if (use.kind == TimelineUse::Kind::None) return;
+    const Node* scroller = nullptr;
+    if (use.kind == TimelineUse::Kind::Named) {
+        LineOf found;
+        for (subject = n; subject && !found.found; subject = found.found ? subject : parent_of(subject)) {
+            const ComputedStyle* st = style(subject);
+            if (!st || !st->scroll) continue;
+            if (found = line_named(*st, use.name); found.found) break;
+            const NamedTimelines& t = st->scroll->timelines;
+            if (!t.scope_all && std::find(t.scope.begin(), t.scope.end(), use.name) == t.scope.end()) continue;
+            // One element inside of the scope gives the name
+            Node* owner = line.owner.get();
+            const ComputedStyle* os = owner && owner->connected ? style(owner) : nullptr;
+            if (!os || !line_named(*os, use.name).found) {
+                if (line.looked == at.doc->layout_round) return;
+                line.looked = at.doc->layout_round;
+                size_t count = 0;
+                walk_nodes(const_cast<Node*>(subject), false, [&](Node* d) {
+                    if (const ComputedStyle* st = d->is_element() ? style(d) : nullptr; st && line_named(*st, use.name).found) owner = d, ++count;
+                });
+                line.owner = count == 1 ? NodeRef(owner) : NodeRef();
+                if (count != 1) return;
+                os = style(owner);
+            }
+            subject = owner;
+            found = line_named(*os, use.name);
+            break;
+        }
+        if (!found.found) return;
+        const NamedTimelines& t = style(subject)->scroll->timelines;
+        const auto& axes = found.view ? t.view_axes : t.scroll_axes;
+        use.axis = axes.empty() ? TimelineAxis::Block : axes[found.index % axes.size()];
+        if (found.view && !t.insets.empty()) std::tie(use.inset_start, use.inset_end) = t.insets[found.index % t.insets.size()];
+        use.kind = found.view ? TimelineUse::Kind::View : TimelineUse::Kind::Scroll;
+        use.scroller = TimelineUse::Scroller::Self;
+    }
+    const bool view = use.kind == TimelineUse::Kind::View;
+    line.state = State::Still;
+    if (!view && use.scroller == TimelineUse::Scroller::Self) {
+        scroller = subject->is_root_or_body() ? nullptr : subject;
+        if (const ComputedStyle* st = style(subject); scroller && (!st || !is_scroller(*st))) return;
+    } else if (view || use.scroller == TimelineUse::Scroller::Nearest) {
+        scroller = scroller_around(subject, *at.styles);
+    }
+
+    const LayoutBox* box = scroller ? at.layout->find_box(scroller) : at.layout;
+    const Node* const styled = scroller ? scroller : at.doc->document_element();
+    const ComputedStyle* const st = styled ? style(styled) : nullptr;
+    if (!box || !st || (scroller && box->inline_fragment)) return;
+    const bool sideways = st->writing_mode != WritingMode::HorizontalTb;
+    const bool across = use.axis == TimelineAxis::X || use.axis == (sideways ? TimelineAxis::Block : TimelineAxis::Inline);
+    Rect port, range;
+    float x = 0.0f, y = 0.0f;
+    if (scroller) {
+        port = box->padding_box();
+        range = box->scroll_range();
+        x = scroller->scroll_left, y = scroller->scroll_top;
+    } else {
+        const auto frame = at.frame ? _iframes.find(at.frame) : _iframes.end();
+        const bool page = frame == _iframes.end();
+        port = {0.0f, 0.0f, page ? _layout_w : static_cast<float>(frame->second.width), page ? _layout_h : static_cast<float>(frame->second.height)};
+        range = {0.0f, 0.0f, std::max(0.0f, std::max(box->border_box.w, box->scroll_w) - port.w), std::max(0.0f, std::max(box->border_box.h, box->scroll_h) - port.h)};
+        x = page ? _scroll_x : 0.0f, y = page ? _scroll_y : frame->second.scroll_y;
+    }
+    const double max = across ? range.w : range.h, now = std::min<double>(max, std::fabs(across ? x : y));
+    if (max <= 0.0) return;
+    const double size = across ? port.w : port.h;
+    const MediaEnv& env = at.env;
+    const float root_font = root_font_size(at);
+    const auto length = [&](const Length& l, double of) { return static_cast<double>(l.resolve(static_cast<float>(of), part.base.font_size, root_font, env.vw, env.vh)); };
+    double start = 0.0, extent = 0.0, near = 0.0, far = size; // the subject; the part of the port that counts
+    if (view) {
+        Rect b;
+        if (!at.layout->node_rect(subject, b)) return;
+        // Without the transforms, as far as they moved boxes
+        const LayoutBox* of = at.layout->find_box(subject);
+        for (const LayoutBox* m = of; m && m != box; m = m->parent) b.x -= m->moved_x, b.y -= m->moved_y;
+        const bool back = across ? range.x < 0.0f : range.y < 0.0f;
+        const double first = across ? b.x - port.x : b.y - port.y, width = across ? b.w : b.h;
+        start = (back ? size - first - width : first) + (scroller ? std::fabs(across ? box->scroll_left : box->scroll_top) : 0.0);
+        extent = width;
+        const Edges* pads = st->scroll ? &st->scroll->padding : nullptr;
+        const auto inset = [&](const Length& l, const Length* pad) { return !l.is_auto() ? length(l, size) : pad && !pad->is_auto() ? length(*pad, size) : 0.0; };
+        near = inset(use.inset_start, pads ? across ? back ? &pads->right : &pads->left : &pads->top : nullptr);
+        far = size - inset(use.inset_end, pads ? across ? back ? &pads->left : &pads->right : &pads->bottom : nullptr);
+    }
+    const double enter = start - far, leave = start + extent - near; // cover
+    const double inner = std::min(start + extent - far, start - near), outer = std::max(start + extent - far, start - near); // contain
+    const auto place = [&](const TimelineEdge& e, bool end) {
+        using Range = TimelineEdge::Range;
+        double a = view ? enter : 0.0, b = view ? leave : max;
+        if (view) switch (e.range) {
+        case Range::Contain: a = inner, b = outer; break;
+        case Range::Entry: b = inner; break;
+        case Range::Exit: a = outer; break;
+        case Range::EntryCrossing: b = start + extent - far; break;
+        case Range::ExitCrossing: a = start - near; break;
+        default: break;
+        }
+        return e.range == Range::Normal ? end ? b : a : a + length(e.at, b - a);
+    };
+    const double from = place(AnimationTimelines::at(all.starts, r.index), false), to = place(AnimationTimelines::at(all.ends, r.index), true);
+    line.progress = to > from ? (now - from) / (to - from) : now < from ? -1.0 : 2.0;
+    line.at_end = now >= max && std::fabs(line.progress - 1.0) < 1e-6;
+    line.state = State::Moves;
 }
 
 // Puts the current values of all animations of a part into its style; later ones win.
@@ -307,6 +473,11 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOf
                 }
                 r.paused = paused;
                 r.index = k;
+                const AnimationTimelines* lines = a.timelines.p.get();
+                const bool driven = lines && AnimationTimelines::at(lines->uses, k).kind != TimelineUse::Kind::Auto;
+                if (driven != (r.line.state != RunningAnimation::Line::State::Time)) r.line.state = driven ? RunningAnimation::Line::State::Waiting : RunningAnimation::Line::State::Time;
+                r.line.owner = {};
+                r.line.looked = 0;
                 r.effect = make_keyframe_effect(*rule, AnimationStyle::at(a.timings, k, TimingFunction{}), AnimationStyle::at(a.compositions, k, AnimationComposition::Replace), *base, above, root_font, at.env);
                 part->running.push_back(std::move(r));
             }
@@ -382,7 +553,7 @@ void Browser::note_animation_progress(const Node* n, size_t part_index, const An
     if (r.script) return;
     using Phase = AnimationMoment::Phase;
     const AnimationStyle& a = *part.base.animation.p;
-    const double duration = AnimationStyle::at(a.durations, r.index, 0.0f), iterations = AnimationStyle::at(a.iterations, r.index, 1.0f);
+    const double duration = a.duration_at(r.index), iterations = AnimationStyle::at(a.iterations, r.index, 1.0f);
     const double total = duration > 0.0 && iterations > 0.0 ? duration * iterations : 0.0;
     const AnimationMoment& m = r.shown;
     const double delay = AnimationStyle::at(a.delays, r.index, 0.0f), start = _anim_time_sec - m.elapsed; // of the active time
@@ -494,8 +665,9 @@ bool Browser::finish_ticks(std::vector<AnimationTick>& ticks) {
 bool Browser::tick_css_animations(float dt_sec) {
     _anim_time_sec += dt_sec;
     _timeline_ms = _js.page_time_ms() + (_headless ? dt_sec * 1000.0 : 0.0); // virtual time goes on behind this
-    if (!_doc || !_has_active_animations) return false;
+    if (!_doc || (!_has_active_animations && !_scroll_driven)) return false;
     bool running = false;
+    _scroll_driven = false;
     std::vector<AnimationTick> ticks;
     std::vector<std::pair<const Node*, size_t>> custom; // parts where a custom property may have another value
     for (const Node* n : _animated_nodes) {
@@ -511,13 +683,17 @@ bool Browser::tick_css_animations(float dt_sec) {
             const ComputedStyle* shown = part_style(st, i);
             if (!part || !shown) continue;
             bool moved = false;
-            for (const RunningAnimation& r : part->running) {
+            for (RunningAnimation& r : part->running) {
                 if (r.script && !_script_animations.count(r.script)) { // the next restyle takes it out
                     moved = true;
                     continue;
                 }
+                if (r.line.state != RunningAnimation::Line::State::Time) {
+                    _scroll_driven = true;
+                    follow_scroller(n, *part, r, tick.at);
+                }
                 const AnimationMoment m = moment_of(*part, r);
-                running |= !r.script && (r.clock ? std::isnan(r.clock->hold) && !r.clock->canceled() : !r.paused) && (m.phase != AnimationMoment::Phase::After || (r.clock && r.clock->rate < 0.0));
+                running |= !r.script && r.line.state == RunningAnimation::Line::State::Time && (r.clock ? std::isnan(r.clock->hold) && !r.clock->canceled() : !r.paused) && (m.phase != AnimationMoment::Phase::After || (r.clock && r.clock->rate < 0.0));
                 moved |= m.in_effect != r.shown.in_effect || m.phase != r.shown.phase || m.iteration != r.shown.iteration || (m.in_effect && m.progress != r.shown.progress);
             }
             FieldSet fields = part->fields;
@@ -798,7 +974,7 @@ void Browser::list_style_animations(Node& root, bool subtree, std::vector<JsEngi
                 a.name = r.name;
                 a.easing = "linear"; // that of the style holds from one keyframe to the next
                 a.paused = r.clock ? !std::isnan(r.clock->hold) : r.paused;
-                a.duration = AnimationStyle::at(s.durations, r.index, 0.0f) * 1000.0;
+                a.duration = s.duration_at(r.index) * 1000.0;
                 a.delay = delay * 1000.0;
                 a.iterations = AnimationStyle::at(s.iterations, r.index, 1.0f);
                 a.direction = AnimationStyle::at(s.directions, r.index, AnimationDirection::Normal);

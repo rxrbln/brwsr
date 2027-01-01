@@ -18,12 +18,6 @@
 
 namespace brwsr {
 
-namespace {
-
-constexpr float kPi = 3.14159265358979323846f;
-constexpr float kInfinity = std::numeric_limits<float>::infinity();
-
-// Items between `sep` outside of brackets
 std::vector<std::string_view> split_items(std::string_view s, char sep) {
     std::vector<std::string_view> out;
     int depth = 0;
@@ -38,6 +32,11 @@ std::vector<std::string_view> split_items(std::string_view s, char sep) {
     }
     return out;
 }
+
+namespace {
+
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kInfinity = std::numeric_limits<float>::infinity();
 
 bool parse_iterations(std::string_view s, double& out) {
     if (ascii_ieq(s, "infinite")) { out = kInfinity; return true; }
@@ -276,13 +275,22 @@ bool parse_animation_property(AnimationStyle& a, PropId pid, std::string_view va
     case PropId::AnimationName:
         ok = parse_list(items, n.names, parse_animation_name);
         break;
-    case PropId::AnimationDuration: ok = parse_list(items, n.durations, parse_duration); break;
+    case PropId::AnimationDuration: ok = parse_list(items, n.durations, [](std::string_view s, double& out) { return ascii_ieq(s, "auto") ? out = AnimationStyle::kAutoDuration, true : parse_duration(s, out); }); break;
     case PropId::AnimationDelay: ok = parse_list(items, n.delays, parse_seconds); break;
     case PropId::AnimationIterationCount: ok = parse_list(items, n.iterations, parse_iterations); break;
     case PropId::AnimationDirection: ok = parse_list(items, n.directions, parse_direction); break;
     case PropId::AnimationFillMode: ok = parse_list(items, n.fills, parse_fill); break;
     case PropId::AnimationComposition: ok = parse_list(items, n.compositions, parse_composition); break;
     case PropId::AnimationTimingFunction: ok = parse_list(items, n.timings, parse_timing_function); break;
+    case PropId::AnimationTimeline:
+    case PropId::AnimationRange:
+    case PropId::AnimationRangeStart:
+    case PropId::AnimationRangeEnd: {
+        AnimationTimelines t = n.timelines.p ? *n.timelines.p : AnimationTimelines{};
+        if (!parse_animation_timelines(t, pid, value)) return false;
+        n.timelines.p = t == AnimationTimelines{} ? nullptr : std::make_shared<const AnimationTimelines>(std::move(t));
+        break;
+    }
     case PropId::AnimationPlayState: {
         n.paused.clear();
         for (const std::string_view item : items) {
@@ -294,7 +302,7 @@ bool parse_animation_property(AnimationStyle& a, PropId pid, std::string_view va
     default: {
         n = {};
         for (const std::string_view item : items) {
-            double duration = 0.0, delay = 0.0, iterations = 1.0, v = 0.0;
+            double duration = AnimationStyle::kAutoDuration, delay = 0.0, iterations = 1.0, v = 0.0;
             AnimationDirection direction = AnimationDirection::Normal;
             AnimationFill fill = AnimationFill::None;
             TimingFunction timing;
@@ -311,6 +319,7 @@ bool parse_animation_property(AnimationStyle& a, PropId pid, std::string_view va
                 const bool time = parse_seconds(part, v);
                 if (first(Duration, time)) duration = v;
                 else if (first(Delay, time)) delay = v;
+                else if (first(Duration, ascii_ieq(part, "auto"))) {}
                 else if (!(seen & Timing) && first(Timing, parse_timing_function(part, timing))) {}
                 else if (!(seen & Iterations) && first(Iterations, parse_iterations(part, iterations))) {}
                 else if (!(seen & Direction) && first(Direction, parse_direction(part, direction))) {}
@@ -319,7 +328,7 @@ bool parse_animation_property(AnimationStyle& a, PropId pid, std::string_view va
                 else if (!(seen & Name) && first(Name, parse_animation_name(part, name))) {}
                 else return false;
             }
-            if (!seen || duration < 0.0) return false;
+            if (!seen || (duration < 0.0 && duration != AnimationStyle::kAutoDuration)) return false;
             n.names.push_back(std::move(name));
             n.durations.push_back(duration);
             n.delays.push_back(delay);
@@ -346,6 +355,19 @@ void copy_animation_property(AnimationStyle& to, const AnimationStyle& from, Pro
     case PropId::AnimationFillMode: to.fills = from.fills; break;
     case PropId::AnimationComposition: to.compositions = from.compositions; break;
     case PropId::AnimationPlayState: to.paused = from.paused; break;
+    case PropId::AnimationTimeline:
+    case PropId::AnimationRange:
+    case PropId::AnimationRangeStart:
+    case PropId::AnimationRangeEnd: {
+        static const AnimationTimelines initial;
+        AnimationTimelines t = to.timelines.p ? *to.timelines.p : initial;
+        const AnimationTimelines& f = from.timelines.p ? *from.timelines.p : initial;
+        if (pid == PropId::AnimationTimeline) t.uses = f.uses;
+        if (pid == PropId::AnimationRange || pid == PropId::AnimationRangeStart) t.starts = f.starts;
+        if (pid == PropId::AnimationRange || pid == PropId::AnimationRangeEnd) t.ends = f.ends;
+        to.timelines.p = t == initial ? nullptr : std::make_shared<const AnimationTimelines>(std::move(t));
+        break;
+    }
     case PropId::AnimationTimingFunction: to.timings = from.timings; break;
     default: to = from; break;
     }
@@ -361,9 +383,22 @@ bool animation_property_text(const ComputedStyle& st, PropId pid, std::string& o
     auto word = [](const auto& names) { return [&names](auto v) { return names[static_cast<size_t>(v)]; }; };
     auto state = [](bool paused) { return paused ? "paused" : "running"; };
     auto easing = [](const TimingFunction& f) { return f.str(); };
+    // Without timelines of scrollers Chromium gives 0s for auto
+    const AnimationTimelines* lines = a.timelines.p.get();
+    const bool driven = lines && std::any_of(lines->uses.begin(), lines->uses.end(), [](const TimelineUse& u) { return u.kind != TimelineUse::Kind::Auto; });
+    auto duration = [&](double v) { return v < 0.0 && driven ? std::string("auto") : time_text(std::max(0.0, v)); };
     switch (pid) {
+    case PropId::AnimationTimeline:
+    case PropId::AnimationRangeStart:
+    case PropId::AnimationRangeEnd:
+    case PropId::ScrollTimelineName:
+    case PropId::ScrollTimelineAxis:
+    case PropId::ViewTimelineName:
+    case PropId::ViewTimelineAxis:
+    case PropId::ViewTimelineInset:
+    case PropId::TimelineScope: out = timeline_text(st, pid); break;
     case PropId::AnimationName: out = list_text(a.names, "none", name); break;
-    case PropId::AnimationDuration: out = list_text(a.durations, "0s", time_text); break;
+    case PropId::AnimationDuration: out = list_text(a.durations, duration(AnimationStyle::kAutoDuration), duration); break;
     case PropId::AnimationDelay: out = list_text(a.delays, "0s", time_text); break;
     case PropId::AnimationIterationCount: out = list_text(a.iterations, "1", count); break;
     case PropId::AnimationDirection: out = list_text(a.directions, "normal", word(kDirections)); break;
@@ -378,7 +413,7 @@ bool animation_property_text(const ComputedStyle& st, PropId pid, std::string& o
     case PropId::Animation:
         out.clear();
         for (size_t i = 0; i < a.names.size(); ++i) {
-            out += (i ? ", " : "") + time_text(AnimationStyle::at(a.durations, i, 0.0f)) + " " + AnimationStyle::at(a.timings, i, TimingFunction{}).str() + " " +
+            out += (i ? ", " : "") + time_text(a.duration_at(i)) + " " + AnimationStyle::at(a.timings, i, TimingFunction{}).str() + " " +
                    time_text(AnimationStyle::at(a.delays, i, 0.0f)) + " " + count(AnimationStyle::at(a.iterations, i, 1.0f)) + " ";
             for (const std::string_view w : {word(kDirections)(AnimationStyle::at(a.directions, i, AnimationDirection::Normal)),
                                              word(kFills)(AnimationStyle::at(a.fills, i, AnimationFill::None))}) out += std::string(w) + " ";
@@ -398,10 +433,10 @@ bool animation_property_text(const ComputedStyle& st, PropId pid, std::string& o
     return true;
 }
 
-AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards, double first_iteration) {
+AnimationMoment animation_moment(const AnimationStyle& a, size_t index, double local, bool backwards, double first_iteration, double length) {
     AnimationMoment m;
     m.elapsed = std::max(0.0, local);
-    const double duration = AnimationStyle::at(a.durations, index, 0.0), iterations = AnimationStyle::at(a.iterations, index, 1.0);
+    const double duration = length >= 0.0 ? length : a.duration_at(index), iterations = AnimationStyle::at(a.iterations, index, 1.0);
     const AnimationFill fill = AnimationStyle::at(a.fills, index, AnimationFill::None);
     const double end = duration > 0.0 && iterations > 0.0 ? duration * iterations : 0.0;
     double overall = 0.0;

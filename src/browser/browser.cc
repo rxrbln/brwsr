@@ -3373,6 +3373,7 @@ std::unique_ptr<LayoutBox> Browser::make_layout(Document& doc, const StyleMap& s
     }
     doc.layout_round += 2;
     ++_layout_stats.layouts;
+    _has_active_animations |= _scroll_driven; // the ranges may be others now
     if (root) _layout_stats.elements += root->laid_out;
     return root;
 }

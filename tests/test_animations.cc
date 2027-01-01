@@ -548,6 +548,133 @@ void test_style_animations_in_scripts() {
     CHECK(is("const r = []; for (const C of [CSSAnimation, CSSTransition]) try { new C() } catch (x) { r.push(x.name) } r.join()", "TypeError,TypeError"));
 }
 
+// Scroll-driven Animations 1: animations that go by the place of a scroller or of an element in it; the answers are those of Chromium
+void test_scroll_timelines() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}@keyframes k{from{width:0;opacity:0}to{width:100px;opacity:1}}@keyframes h{from{height:10px}}
+.s{width:200px;height:100px;overflow:auto;position:relative;margin-bottom:5px;scrollbar-width:none}.c{height:500px;width:600px;position:relative}.b{width:7px;height:10px;animation:k linear both;background:red}.v{position:absolute;top:200px;left:300px;height:50px;animation:k linear both}</style>
+<div class=s data-y=100><div class=c><div class=b style="animation-timeline:scroll()"></div></div></div>
+<div class=s data-x=100><div class=c><div class=b style="animation-timeline:scroll(inline)"></div></div></div>
+<div class=s data-x=100 data-y=200><div class=c><div class=b style="animation-timeline:scroll(x nearest)"></div><div class=b style="animation-timeline:scroll(y)"></div><div class=b style="animation-timeline:scroll(root)"></div><div class=b style="animation-timeline:scroll(self)"></div></div></div>
+<div class=s data-y=120 style="animation:h linear both;animation-timeline:scroll(self)"><div class=c></div></div>
+<div class=s data-y=120><div class=c><div class=v style="animation-timeline:view()"></div><div class=v style="animation-timeline:view(20px)"></div><div class=v style="animation-timeline:view(10% 20px)"></div><div class=v style="animation-timeline:view(x)"></div><div class=v style="animation-timeline:view(inline auto 30px)"></div></div></div>
+<div class=s data-y=220><div class=c><div class=v style="animation-timeline:view();animation-range:entry"></div><div class=v style="animation-timeline:view();animation-range:exit"></div><div class=v style="animation-timeline:view();animation-range:contain"></div><div class=v style="animation-timeline:view();animation-range:cover 20% cover 80%"></div><div class=v style="animation-timeline:view();animation-range:entry 50% exit 50%"></div><div class=v style="animation-timeline:view();animation-range:entry-crossing exit-crossing"></div><div class=v style="animation-timeline:view();animation-range:10px 300px"></div><div class=v style="animation-timeline:view();animation-range-start:20%"></div></div></div>
+<div class=s data-y=120><div class=c><div class=v style="height:150px;animation-timeline:view();animation-range:contain"></div><div class=v style="height:150px;animation-timeline:view();animation-range:entry"></div><div class=v style="height:150px;animation-timeline:view();animation-range:exit-crossing"></div></div></div>
+<div class=s data-y=100 style="scroll-timeline:--t"><div class=c><div class=b style="animation-timeline:--t"></div><div class=b style="animation-timeline:--none"></div><div class=b style="animation-timeline:none"></div><div class=b style="animation-timeline:auto"></div></div></div>
+<div class=s data-x=100 style="scroll-timeline:--t x"><div class=c><div class=b style="animation-timeline:--t"></div></div></div>
+<div class=b style="animation-timeline:--t"></div>
+<div style="timeline-scope:--u"><div class=s data-y=100 style="scroll-timeline-name:--u"><div class=c></div></div><div class=b style="animation-timeline:--u"></div></div>
+<div class=s data-y=120><div class=c><div class=v style="view-timeline:--v;animation:none"><div class=b style="animation-timeline:--v"></div></div></div></div>
+<div class=s data-y=120><div class=c><div class=v style="view-timeline:--v block;view-timeline-inset:20px;animation:none"><div class=b style="animation-timeline:--v"></div></div></div></div>
+<div class=s data-y=100><div class=c><div class=b style="animation:k 2s 1s linear both;animation-timeline:scroll()"></div><div class=b style="animation:k 2s linear 2 both;animation-timeline:scroll()"></div><div class=b style="animation:k linear 2 alternate both;animation-timeline:scroll()"></div><div class=b style="animation:k 0s linear both;animation-timeline:scroll()"></div><div class=b style="animation:k linear reverse both;animation-timeline:scroll()"></div><div class=b style="animation:k 1s both;animation-timeline:scroll()"></div><div class=b style="animation:k linear both paused;animation-timeline:scroll()"></div><div class=b style="animation:k linear infinite both;animation-timeline:scroll()"></div></div></div>
+<div class=s data-y=400><div class=c><div class=b style="animation-timeline:scroll();animation-fill-mode:none"></div><div class=b style="animation-timeline:scroll();animation-range:0% 50%;animation-fill-mode:none"></div><div class=b style="animation-timeline:scroll();animation-range:0% 50%"></div><div class=b style="animation-timeline:scroll();animation-range:100px 400px"></div><div class=b style="animation-timeline:scroll();animation-range:entry"></div></div></div>
+<div class=s data-y=0><div class=c style="height:50px"><div class=b style="animation-timeline:scroll()"></div></div></div>
+<div class=s style="overflow:hidden" data-y=100><div class=c><div class=b style="animation-timeline:scroll()"></div></div></div>
+<div class=s style="overflow:clip"><div class=c><div class=b style="animation-timeline:scroll()"></div></div></div>
+<div class=s data-y=100><div class=c><div class=b style="animation-timeline:scroll(),auto;animation-name:k,h;animation-duration:auto,1s"></div><div class=b style="animation-timeline:scroll();animation:k linear both"></div></div></div>
+<div class=s data-y=200><div class=c><div style="position:sticky;top:0;height:10px"><div class=b style="animation-timeline:view()"></div></div><div class=v style="animation-timeline:view();transform:translateY(50px)"></div></div></div>
+<div class=s data-x=-100 style="direction:rtl"><div class=c><div class=b style="animation-timeline:scroll(inline)"></div><div class=b style="animation-timeline:scroll(x)"></div></div></div>
+<div class=b style="animation-timeline:scroll()"></div><div class=b style="animation-timeline:view()"></div><div style="height:900px"></div>
+<script>for(const s of document.querySelectorAll('.s')){if(s.dataset.y)s.scrollTop=s.dataset.y;if(s.dataset.x)s.scrollLeft=s.dataset.x}scrollTo(0,300)</script>)_", Url::parse("https://anim.test/"));
+    for (int i = 0; i < 10; ++i) b.update(), b.tick_frame(false, 0.01f); // the sizes depend on each other
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('.b,.v,.s[style*=animation]')].map((e,i)=>{const s=getComputedStyle(e);const r=v=>parseFloat(v).toFixed(0);return i+' '+[r(s.width),(+s.opacity).toFixed(3),r(s.height),s.animationTimeline,s.animationRangeStart,s.animationRangeEnd,s.animationDuration].join(' ; ')}).filter(s=>!s.startsWith('52 ')).join('\n'))_", &out, &err));
+    const std::string want = R"_(0 25 ; 0.250 ; 10 ; scroll() ; normal ; normal ; auto
+1 25 ; 0.250 ; 10 ; scroll(inline) ; normal ; normal ; auto
+2 25 ; 0.250 ; 10 ; scroll(x) ; normal ; normal ; auto
+3 50 ; 0.500 ; 10 ; scroll(y) ; normal ; normal ; auto
+4 13 ; 0.135 ; 10 ; scroll(root) ; normal ; normal ; auto
+5 7 ; 1.000 ; 10 ; scroll(self) ; normal ; normal ; auto
+6 200 ; 1.000 ; 33 ; scroll(self) ; normal ; normal ; auto
+7 13 ; 0.133 ; 50 ; view() ; normal ; normal ; auto
+8 0 ; 0.000 ; 50 ; view(20px) ; normal ; normal ; auto
+9 0 ; 0.000 ; 50 ; view(10% 20px) ; normal ; normal ; auto
+10 0 ; 0.000 ; 50 ; view(x) ; normal ; normal ; auto
+11 0 ; 0.000 ; 50 ; view(inline auto 30px) ; normal ; normal ; auto
+12 100 ; 1.000 ; 50 ; view() ; entry ; entry ; auto
+13 40 ; 0.400 ; 50 ; view() ; exit ; exit ; auto
+14 100 ; 1.000 ; 50 ; view() ; contain ; contain ; auto
+15 100 ; 1.000 ; 50 ; view() ; cover 20% ; cover 80% ; auto
+16 95 ; 0.950 ; 50 ; view() ; entry 50% ; exit 50% ; auto
+17 80 ; 0.800 ; 50 ; view() ; entry-crossing ; exit-crossing ; auto
+18 38 ; 0.379 ; 50 ; view() ; 10px ; 300px ; auto
+19 75 ; 0.750 ; 50 ; view() ; 20% ; normal ; auto
+20 0 ; 0.000 ; 150 ; view() ; contain ; contain ; auto
+21 20 ; 0.200 ; 150 ; view() ; entry ; entry ; auto
+22 0 ; 0.000 ; 150 ; view() ; exit-crossing ; exit-crossing ; auto
+23 25 ; 0.250 ; 10 ; --t ; normal ; normal ; auto
+24 100 ; 1.000 ; 10 ; --none ; normal ; normal ; auto
+25 100 ; 1.000 ; 10 ; none ; normal ; normal ; auto
+26 100 ; 1.000 ; 10 ; auto ; normal ; normal ; 0s
+27 25 ; 0.250 ; 10 ; --t ; normal ; normal ; auto
+28 100 ; 1.000 ; 10 ; --t ; normal ; normal ; auto
+29 25 ; 0.250 ; 10 ; --u ; normal ; normal ; auto
+30 13 ; 1.000 ; 50 ; auto ; normal ; normal ; 0s
+31 13 ; 0.133 ; 10 ; --v ; normal ; normal ; auto
+32 0 ; 1.000 ; 50 ; auto ; normal ; normal ; 0s
+33 0 ; 0.000 ; 10 ; --v ; normal ; normal ; auto
+34 0 ; 0.000 ; 10 ; scroll() ; normal ; normal ; 2s
+35 50 ; 0.500 ; 10 ; scroll() ; normal ; normal ; 2s
+36 50 ; 0.500 ; 10 ; scroll() ; normal ; normal ; auto
+37 100 ; 1.000 ; 10 ; scroll() ; normal ; normal ; 0s
+38 75 ; 0.750 ; 10 ; scroll() ; normal ; normal ; auto
+39 41 ; 0.409 ; 10 ; scroll() ; normal ; normal ; 1s
+40 25 ; 0.250 ; 10 ; scroll() ; normal ; normal ; auto
+41 100 ; 1.000 ; 10 ; scroll() ; normal ; normal ; auto
+42 100 ; 1.000 ; 10 ; scroll() ; normal ; normal ; auto
+43 7 ; 1.000 ; 10 ; scroll() ; 0% ; 50% ; auto
+44 100 ; 1.000 ; 10 ; scroll() ; 0% ; 50% ; auto
+45 100 ; 1.000 ; 10 ; scroll() ; 100px ; 400px ; auto
+46 100 ; 1.000 ; 10 ; scroll() ; entry ; entry ; auto
+47 7 ; 1.000 ; 10 ; scroll() ; normal ; normal ; auto
+48 25 ; 0.250 ; 10 ; scroll() ; normal ; normal ; auto
+49 13 ; 0.135 ; 10 ; scroll() ; normal ; normal ; auto
+50 25 ; 0.250 ; 10 ; scroll(), auto ; normal ; normal ; auto, 1s
+51 100 ; 1.000 ; 10 ; auto ; normal ; normal ; 0s
+53 67 ; 0.667 ; 50 ; view() ; normal ; normal ; auto
+54 25 ; 0.250 ; 10 ; scroll(inline) ; normal ; normal ; auto
+55 25 ; 0.250 ; 10 ; scroll(x) ; normal ; normal ; auto
+56 13 ; 0.135 ; 10 ; scroll() ; normal ; normal ; auto
+57 0 ; 0.000 ; 10 ; view() ; normal ; normal ; auto)_";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
+}
+
+// They follow scrolling, sizes and styles, and do not keep the page busy; the widths are those of Chromium
+void test_scroll_timelines_follow() {
+    Animated p(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}@keyframes k{from{width:0}to{width:100px}}
+.s{width:200px;height:100px;overflow:auto;position:relative;margin-bottom:5px;scrollbar-width:none}.c{height:500px;width:600px;position:relative}.b{width:7px;height:10px;animation:k linear both;background:red;animation-timeline:scroll()}.v{position:absolute;top:200px;left:300px;height:50px;width:7px;animation:k linear both;animation-timeline:view()}</style>
+<div class=s id=s1><div class=c id=c1><div class=b id=b1></div></div></div>
+<div class=s id=s2><div class=c id=c2><div class=v id=v2></div></div></div>
+<div class=s id=s3 style="scroll-timeline:--t"><div class=c></div></div>
+<div class=b id=b3 style="animation-timeline:--t"></div>
+<div style="height:3000px"></div>)_");
+    const auto after = [&](const char* js, const char* want) {
+        p.eval(js);
+        p.run(0.03);
+        return p.expect(p.eval("['b1', 'v2', 'b3'].map(i => Math.round(parseFloat(getComputedStyle(document.getElementById(i)).width))).join(' ')"), want);
+    };
+    CHECK(after("", "0 0 100"));
+    CHECK(after("s1.scrollTop = 100; s2.scrollTop = 150", "25 33 100"));
+    CHECK(after("s1.scrollTop = 400", "100 33 100"));
+    CHECK(after("c1.style.height = '900px'", "50 33 100"));
+    CHECK(after("v2.style.top = '120px'", "50 87 100"));
+    CHECK(after("document.body.style.timelineScope = '--t'", "50 87 0"));
+    CHECK(after("s3.scrollTop = 200", "50 87 50"));
+    CHECK(after("b1.style.animationTimeline = 'auto'", "100 87 50"));
+    CHECK(after("b1.style.animationTimeline = 'scroll()'; b1.style.animationRange = '100px 300px'; s1.scrollTop = 150", "25 87 50"));
+    CHECK(after("b1.style.animationPlayState = 'paused'", "25 87 50"));
+    CHECK(after("s1.scrollTop = 250", "25 87 50"));
+    CHECK(after("b1.style.animationPlayState = 'running'", "75 87 50"));
+    CHECK(after("b1.style.animationTimeline = 'none'", "100 87 50"));
+    // At rest nothing is drawn or laid out again
+    p.run(0.3);
+    p.b.render_software();
+    const uint64_t layouts = p.b.layout_stats().layouts;
+    p.run(0.03);
+    CHECK(!p.b.has_active_work() && p.b.layout_stats().layouts == layouts);
+}
+
 } // namespace
 
 void run_animation_tests() {
@@ -570,4 +697,6 @@ void run_animation_tests() {
     test_animations_in_foreign_frames();
     test_style_animations_in_scripts();
     test_animations_of_shadow_roots();
+    test_scroll_timelines();
+    test_scroll_timelines_follow();
 }

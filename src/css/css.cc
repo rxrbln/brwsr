@@ -2881,6 +2881,10 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "animation-direction") return PropId::AnimationDirection;
         if (p == "animation-fill-mode") return PropId::AnimationFillMode;
         if (p == "animation-composition") return PropId::AnimationComposition;
+        if (p == "animation-timeline") return PropId::AnimationTimeline;
+        if (p == "animation-range-start") return PropId::AnimationRangeStart;
+        if (p == "animation-range-end") return PropId::AnimationRangeEnd;
+        if (p == "animation-range") return PropId::AnimationRange;
         if (p == "animation-play-state") return PropId::AnimationPlayState;
         if (p == "animation-timing-function") return PropId::AnimationTimingFunction;
         return PropId::Unknown;
@@ -3163,6 +3167,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "scrollbar-gutter") return PropId::ScrollbarGutter;
         if (p == "scroll-snap-type") return PropId::ScrollSnapType;
         if (p == "scroll-snap-align") return PropId::ScrollSnapAlign;
+        if (p == "scroll-timeline") return PropId::ScrollTimeline;
+        if (p == "scroll-timeline-name") return PropId::ScrollTimelineName;
+        if (p == "scroll-timeline-axis") return PropId::ScrollTimelineAxis;
         if (p == "scroll-snap-stop") return PropId::ScrollSnapStop;
         if (p.starts_with("scroll-padding") || p.starts_with("scroll-margin")) {
             static constexpr std::string_view kEdges[] = {"", "-top", "-right", "-bottom", "-left", "-block", "-inline",
@@ -3206,6 +3213,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "transition-delay") return PropId::TransitionDelay;
         if (p == "transition-timing-function") return PropId::TransitionTimingFunction;
         if (p == "transition-property") return PropId::TransitionProperty;
+        if (p == "timeline-scope") return PropId::TimelineScope;
         return PropId::Unknown;
     case 'u':
         if (p == "unicode-bidi") return PropId::UnicodeBidi;
@@ -3213,6 +3221,10 @@ static PropId lookup_box_prop_id(std::string_view p) {
     case 'v':
         if (p == "visibility") return PropId::Visibility;
         if (p == "vertical-align") return PropId::VerticalAlign;
+        if (p == "view-timeline") return PropId::ViewTimeline;
+        if (p == "view-timeline-name") return PropId::ViewTimelineName;
+        if (p == "view-timeline-axis") return PropId::ViewTimelineAxis;
+        if (p == "view-timeline-inset") return PropId::ViewTimelineInset;
         return PropId::Unknown;
     case 'w':
         if (p == "width") return PropId::Width;

@@ -647,6 +647,15 @@ private:
         AnimationMoment shown;
         AnimationMoment::Phase told = AnimationMoment::Phase::Before; // of the last events
         float  told_iteration = 0.0f;
+        // animation-timeline: how far its scroller is along the range. Waiting: for a layout; Missing: no such timeline;
+        // Still: nothing to scroll there
+        struct Line {
+            enum class State : uint8_t { Time, Waiting, Missing, Still, Moves } state = State::Time;
+            double progress = 0.0;
+            bool at_end = false;      // with the scroller, where the end still counts
+            NodeRef owner{};          // of the name, found through timeline-scope
+            uint32_t looked = 0;      // Document::layout_round of that search
+        } line{};
     };
     struct AnimatedPart {
         ComputedStyle base; // without animations
@@ -681,6 +690,7 @@ private:
     bool is_animated(const Node* n, const ComputedStyle* st) const;
     ComputedStyle unanimated_style(const Node* n, const ComputedStyle& shown) const;
     AnimationMoment moment_of(const AnimatedPart& part, const RunningAnimation& r) const;
+    void follow_scroller(const Node* n, const AnimatedPart& part, RunningAnimation& r, const StyleScope& at);
     void sample_animations(AnimatedPart& part, ComputedStyle& st, float root_font, const MediaEnv& env) const;
     static float root_font_size(const StyleScope& at);
     void stop_animations(const Node* n);
@@ -1270,6 +1280,7 @@ private:
     double   _timeline_ms = 0.0; // of document.timeline, performance.now() at the last frame
     double   timeline_ms();
     bool     _has_active_animations = false;
+    bool     _scroll_driven = false; // an animation goes by a scroller
     bool     _has_animated_images = false;
     bool     _pending_interactive_iframes = false;
     bool _frames_left = false; // load_iframes() had no time for all of them, or put them off until the page is there

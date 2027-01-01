@@ -452,6 +452,58 @@ enum class SnapAlign : uint8_t { None, Start, End, Center };
 enum class Overscroll : uint8_t { Auto, Contain, None };
 
 // scroll-behavior, scroll-padding, scroll-margin, scroll-snap-*, overscroll-behavior
+// Scroll-driven Animations 1
+enum class TimelineAxis : uint8_t { Block, Inline, X, Y };
+
+// One of animation-timeline
+struct TimelineUse {
+    enum class Kind : uint8_t { Auto, None, Named, Scroll, View };
+    enum class Scroller : uint8_t { Nearest, Root, Self };
+    Kind kind = Kind::Auto;
+    TimelineAxis axis = TimelineAxis::Block;
+    Scroller scroller = Scroller::Nearest;
+    std::string name;
+    Length inset_start, inset_end;
+
+    bool operator==(const TimelineUse&) const = default;
+};
+
+// One of animation-range-start or -end; Whole: a place of the whole timeline
+struct TimelineEdge {
+    enum class Range : uint8_t { Normal, Whole, Cover, Contain, Entry, Exit, EntryCrossing, ExitCrossing };
+    Range range = Range::Normal;
+    Length at;
+
+    bool operator==(const TimelineEdge&) const = default;
+};
+
+// Shorter lists start again
+struct AnimationTimelines {
+    std::vector<TimelineUse> uses;
+    std::vector<TimelineEdge> starts, ends;
+
+    template <typename T>
+    static const T& at(const std::vector<T>& list, size_t i) {
+        static const T initial;
+        return list.empty() ? initial : list[i % list.size()];
+    }
+    bool operator==(const AnimationTimelines&) const = default;
+};
+bool parse_animation_timelines(AnimationTimelines& t, PropId pid, std::string_view value);
+std::string timeline_text(const ComputedStyle& st, PropId pid); // computed value, of a longhand
+
+// The timelines that an element gives to others
+struct NamedTimelines {
+    std::vector<std::string> scroll, view, scope; // without a name: empty
+    std::vector<TimelineAxis> scroll_axes, view_axes;
+    std::vector<std::pair<Length, Length>> insets;
+    bool scope_all = false;
+
+    bool operator==(const NamedTimelines&) const = default;
+};
+bool parse_named_timelines(NamedTimelines& t, PropId pid, std::string_view value);
+void copy_named_timelines(NamedTimelines& to, const NamedTimelines& from, PropId pid);
+
 struct ScrollStyle {
     bool  smooth = false;
     bool  snap_x = false, snap_y = false, snap_always = false; // scroll-snap-type; `always`: mandatory
@@ -460,6 +512,7 @@ struct ScrollStyle {
     Overscroll over_x = Overscroll::Auto, over_y = Overscroll::Auto;
     Edges padding{Length::auto_len(), Length::auto_len(), Length::auto_len(), Length::auto_len()};
     Edges margin;
+    NamedTimelines timelines;
 };
 
 struct BoxShadow {
