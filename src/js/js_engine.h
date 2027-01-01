@@ -11,6 +11,7 @@
 #include "html/form_values.h"
 #include "html/parser.h"
 
+#include <cmath>
 #include <functional>
 #include <optional>
 #include <memory>
@@ -186,10 +187,30 @@ public:
         std::shared_ptr<const AnimationStyle> timing;
         double start = 0.0, hold = 0.0, rate = 1.0, end = 0.0, first_iteration = 0.0; // one of start and hold is NaN
     };
+    // Times of a script, in ms: one of start and hold is NaN, both if the animation is canceled
+    struct AnimationClock {
+        double start = 0.0, hold = 0.0, rate = 1.0;
+        bool canceled() const { return std::isnan(start) && std::isnan(hold); }
+        double current(double now) const { return std::isnan(hold) ? (now - start) * rate : hold; }
+    };
+    // An animation or transition that a style started
+    struct StyleAnimation {
+        struct Frame { double offset = 0.0; std::string easing, composite; std::vector<std::pair<std::string, std::string>> values; };
+        uint64_t number = 0;
+        Node* target = nullptr;
+        std::string pseudo, name, easing; // the name of the keyframes, or the property
+        bool transition = false, paused = false;
+        double duration = 0.0, delay = 0.0, iterations = 1.0, current = 0.0; // ms
+        AnimationDirection direction = AnimationDirection::Normal;
+        AnimationFill fill = AnimationFill::None;
+        std::vector<Frame> frames;
+    };
     struct AnimationHandlers {
         std::function<double()> clock; // of document.timeline, on the page clock
         std::function<uint64_t(uint64_t id, ScriptAnimation&& a)> set; // 0 = a new one; returns its number
         std::function<void(uint64_t id)> drop;
+        std::function<void(Node& root, bool subtree, std::vector<StyleAnimation>& out)> list;
+        std::function<void(uint64_t number, const AnimationClock& clock)> steer;
         std::function<double()> origin{}; // of the page clock, set by the engine
     };
     // What a script wants to know of the fonts of its document, or to do with them
@@ -362,7 +383,7 @@ public:
     std::string element_nonce(const Node& element) const; // its [[CryptographicNonce]]
     void notify_node_destroyed(const Node* n);
     bool dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented = nullptr);
-    void script_animation_ended(Node* target, uint64_t id);
+    void script_animation_ended(Node* target, uint64_t id, bool canceled = false);
     void fonts_changed(Node* root); // of the document
     bool dispatch_animation_event(Node* target, std::string_view event_type, std::string_view name, double elapsed, std::string_view pseudo);
     bool dispatch_mouse_event(Node* target, std::string_view event_type, const DomPointerEvent& info);

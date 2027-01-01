@@ -468,6 +468,37 @@ void test_animations_in_nested_frames() {
     CHECK(pixel(50, 50) == 0xFFFFFF);
 }
 
+// Scripts see the animations and transitions that styles start, and steer them (CSS Animations 2, CSS Transitions 2)
+void test_style_animations_in_scripts() {
+    Animated p("<style>@keyframes w { from { width: 0px; animation-timing-function: ease-in } 50% { width: 20px } to { width: 100px } } @keyframes o { to { opacity: 0 } }"
+               "#a { animation: w 1s linear 2 .1s alternate both, o 2s; height: 10px } #b { width: 10px; opacity: 1; transition: width .2s ease-out .05s, opacity 10s linear } #c::before { content: 'x'; animation: o 1s infinite }"
+               "#d { animation: o .15s forwards } #e { animation: o 9s paused -3s linear } #g { animation: o .1s }</style>"
+               "<div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div><div id=g></div>");
+    const auto is = [&](const std::string& js, const std::string& want) { return p.expect(p.eval(js), want); };
+    CHECK(is("var A = a.getAnimations(); A.map(x => x.constructor.name + ' ' + x.animationName + ' ' + x.playState).join() + (A[0] instanceof Animation) + (a.getAnimations()[0] === A[0]) + (A[0].effect.target === a)",
+             "CSSAnimation w running,CSSAnimation o runningtruetruetrue"));
+    CHECK(is("const t = A[0].effect.getTiming(); [t.delay, t.direction, t.duration, t.easing, t.endDelay, t.fill, t.iterationStart, t.iterations].join()", "100,alternate,1000,linear,0,both,0,2"));
+    CHECK(is("A[0].effect.getKeyframes().map(k => [k.offset, k.easing, k.composite, k.width].join(' ')).join()", "0 ease-in auto 0px,0.5 linear auto 20px,1 linear auto 100px"));
+    CHECK(is("[c.getAnimations().length, c.getAnimations({ subtree: true }).map(x => x.effect.pseudoElement + x.animationName)].join()", "0,::beforeo"));
+    CHECK(is("b.style.width = '50px'; b.style.opacity = '.5'; var B = b.getAnimations(); B.map(x => x.constructor.name + ' ' + x.transitionProperty + ' ' + x.playState + ' ' + x.effect.getTiming().duration).join()",
+             "CSSTransition opacity running 10000,CSSTransition width running 200"));
+    CHECK(is("B[0].cancel(); var done = ''; B[1].finished.then(() => done += 'width '); getComputedStyle(b).opacity + b.getAnimations().length", "0.51"));
+    CHECK(is("var E = e.getAnimations()[0]; [E.playState, E.currentTime, E.startTime].join()", "paused,0,"));
+    CHECK(is("E.currentTime = 3000; getComputedStyle(e).opacity", "0.333333"));
+    CHECK(is("E.play(); E.playState + getComputedStyle(e).animationPlayState", "runningpaused"));
+    p.eval("var D = d.getAnimations()[0], g1 = g.getAnimations()[0]; D.onfinish = () => done += 'finish '; Promise.all([D.finished, g1.finished]).then(() => done += 'both ')");
+    p.run(0.4);
+    CHECK(is("[D.playState, D.currentTime, d.getAnimations().length, g1.playState, g.getAnimations().length, b.getAnimations().length, getComputedStyle(b).width].join()", "finished,150,1,finished,0,0,50px"));
+    CHECK(is("done.trim().split(' ').sort().join()", "both,finish,width"));
+    CHECK(is("A[0].pause(); A[0].currentTime = 600; A[0].playState + getComputedStyle(a).width", "paused20px") && is("A[0].finish(); [A[0].playState, A[0].currentTime, getComputedStyle(a).width].join()", "finished,2100,0px"));
+    p.eval("A[1].finished.catch(x => done = x.name); A[1].oncancel = () => done += ' event'; a.style.animation = 'none'");
+    p.run(0.05);
+    CHECK(is("[done, A[1].playState, a.getAnimations().length].join()", "AbortError event,idle,0"));
+    CHECK(is("document.getAnimations().map(x => x.animationName + (x.effect.pseudoElement || '')).join()", "o::before,o,o"));
+    CHECK(is("E.cancel(); [E.playState, e.getAnimations().length, getComputedStyle(e).opacity].join()", "idle,0,1"));
+    CHECK(is("const r = []; for (const C of [CSSAnimation, CSSTransition]) try { new C() } catch (x) { r.push(x.name) } r.join()", "TypeError,TypeError"));
+}
+
 } // namespace
 
 void run_animation_tests() {
@@ -487,4 +518,5 @@ void run_animation_tests() {
     test_custom_property_animations();
     test_animations_in_frames();
     test_animations_in_nested_frames();
+    test_style_animations_in_scripts();
 }

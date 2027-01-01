@@ -87,6 +87,8 @@ AnimationMoment Browser::moment_of(const AnimatedPart& part, const RunningAnimat
         m.progress = a.timings[0].at(m.progress);
         return m;
     }
+    if (r.clock && r.clock->canceled()) return {};
+    if (r.clock) return animation_moment(a, r.index, r.clock->current(_timeline_ms) * 0.001 - AnimationStyle::at(a.delays, r.index, 0.0f), r.clock->rate < 0.0);
     return animation_moment(a, r.index, (r.paused ? r.time : _anim_time_sec - r.time) - AnimationStyle::at(a.delays, r.index, 0.0f));
 }
 
@@ -154,7 +156,10 @@ void Browser::stop_animations(const Node* n) {
     if (n->owner_doc) n->owner_doc->animated_custom.erase(n);
     for (size_t part = 0; part < std::size(it->second.parts); ++part)
         if (it->second.parts[part])
-            for (const RunningAnimation& r : it->second.parts[part]->running) note_animation_event(n, part, r, "animationcancel", r.shown.elapsed, _anim_time_sec);
+            for (const RunningAnimation& r : it->second.parts[part]->running) {
+                note_animation_event(n, part, r, "animationcancel", r.shown.elapsed, _anim_time_sec);
+                note_style_animation_end(n, r.number, true);
+            }
     _animations.erase(it);
 }
 
@@ -316,7 +321,10 @@ bool Browser::update_animations_of(const Node* n, ComputedStyle& st, KeyframesOf
         } else {
             part.reset();
         }
-        for (const RunningAnimation& r : old) note_animation_event(n, i, r, "animationcancel", r.shown.elapsed, _anim_time_sec);
+        for (const RunningAnimation& r : old) {
+            note_animation_event(n, i, r, "animationcancel", r.shown.elapsed, _anim_time_sec);
+            note_style_animation_end(n, r.number, true);
+        }
         if (!part) continue;
         for (RunningAnimation& r : part->running) {
             for (KeyframeEffect::Custom& c : r.effect.customs) {
@@ -382,6 +390,7 @@ void Browser::note_animation_progress(const Node* n, size_t part_index, const An
         const double skipped = std::min(std::max(0.0, -delay), total);
         note_animation_event(n, part_index, r, "animationstart", skipped, start + skipped);
     }
+    if (m.phase == Phase::After && r.told != Phase::After) note_style_animation_end(n, r.number, false);
     if (m.phase == Phase::After && r.told != Phase::After) note_animation_event(n, part_index, r, "animationend", total, start + total);
     else if (m.phase == Phase::Active && r.told == Phase::Active && m.iteration != r.told_iteration)
         note_animation_event(n, part_index, r, "animationiteration", m.iteration * duration, start + m.iteration * duration);
@@ -508,7 +517,7 @@ bool Browser::tick_css_animations(float dt_sec) {
                     continue;
                 }
                 const AnimationMoment m = moment_of(*part, r);
-                running |= !r.script && !r.paused && m.phase != AnimationMoment::Phase::After;
+                running |= !r.script && (r.clock ? std::isnan(r.clock->hold) && !r.clock->canceled() : !r.paused) && (m.phase != AnimationMoment::Phase::After || (r.clock && r.clock->rate < 0.0));
                 moved |= m.in_effect != r.shown.in_effect || m.phase != r.shown.phase || m.iteration != r.shown.iteration || (m.in_effect && m.progress != r.shown.progress);
             }
             FieldSet fields = part->fields;
@@ -559,6 +568,7 @@ bool Browser::tick_css_animations(float dt_sec) {
 void Browser::send_animation_events() {
     for (const uint64_t id : std::exchange(_script_ends, {}))
         if (const auto it = _script_animations.find(id); it != _script_animations.end() && it->second.told && it->second.node) _js.script_animation_ended(it->second.node.get(), id);
+    for (const StyleAnimationEnd& e : std::exchange(_style_ends, {})) if (e.node) _js.script_animation_ended(e.node.get(), e.number, e.canceled);
     if (_animation_events.empty()) return;
     std::vector<AnimationEvent> events = std::exchange(_animation_events, {});
     std::vector<std::pair<const AnimationEvent*, std::vector<size_t>>> order; // with the way from the root
@@ -610,7 +620,8 @@ void Browser::update_transitions_of(const Node* n, const ComputedStyle& before, 
         _transitions.erase(it);
     }
     auto cancel = [&](const std::pair<const size_t, RunningTransition>& t) {
-        note_transition_event(n, t.first, "transitioncancel", std::clamp(_anim_time_sec - t.second.start, 0.0, t.second.duration), _anim_time_sec);
+        note_transition_event(n, t.first, "transitioncancel", std::clamp(passed_of(t.second), 0.0, t.second.duration), _anim_time_sec);
+        note_style_animation_end(n, t.second.number, true);
     };
     if (sit == at.styles->end() || before.display == Display::None || sit->second.display == Display::None) {
         for (const auto& t : running) cancel(t);
@@ -649,7 +660,7 @@ void Browser::update_transitions_of(const Node* n, const ComputedStyle& before, 
         if (starts && was_running && !differing_fields(*old->second.from, *after).has(field)) {
             // Back to where it came from: only as long as it was on the way
             const RunningTransition& o = old->second;
-            const double way = o.duration > 0.0 ? o.timing.at(static_cast<float>(std::clamp((_anim_time_sec - o.start) / o.duration, 0.0, 1.0))) : 1.0;
+            const double way = o.duration > 0.0 ? o.timing.at(static_cast<float>(std::clamp(passed_of(o) / o.duration, 0.0, 1.0))) : 1.0;
             t.shortened = std::clamp(std::fabs(way * o.shortened + 1.0 - o.shortened), 0.0, 1.0);
             t.duration *= t.shortened;
             if (delay < 0.0) delay *= t.shortened;
@@ -663,6 +674,7 @@ void Browser::update_transitions_of(const Node* n, const ComputedStyle& before, 
         t.from = from;
         t.to = after;
         t.start = _anim_time_sec + delay;
+        t.delay = delay;
         t.skipped = std::clamp(-delay, 0.0, t.duration);
         note_transition_event(n, field, "transitionrun", std::clamp(-delay, 0.0, t.duration), _anim_time_sec);
         running.emplace(field, std::move(t));
@@ -679,7 +691,7 @@ void Browser::update_transitions_of(const Node* n, const ComputedStyle& before, 
 
 void Browser::show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font, const MediaEnv& env) const {
     for (const auto& [field, t] : running) {
-        const double passed = _anim_time_sec - t.start;
+        const double passed = passed_of(t);
         const float way = passed < 0.0 ? 0.0f : passed >= t.duration ? 1.0f : t.timing.at(static_cast<float>(passed / t.duration));
         mix_fields(st, *t.from, *t.to, FieldSet::of(field), way, root_font, env);
     }
@@ -716,11 +728,12 @@ bool Browser::tick_css_transitions() {
         }
         for (auto entry = it->second.begin(); entry != it->second.end();) {
             RunningTransition& t = entry->second;
-            if (!t.told && _anim_time_sec >= t.start) {
+            if (!t.told && passed_of(t) >= 0.0) {
                 note_transition_event(n, entry->first, "transitionstart", std::max(0.0, t.skipped), t.start + std::max(0.0, t.skipped));
                 t.told = true;
             }
-            const bool ended = _anim_time_sec >= t.start + t.duration;
+            const bool ended = passed_of(t) >= t.duration;
+            if (ended) note_style_animation_end(n, t.number, false);
             if (ended) note_transition_event(n, entry->first, "transitionend", t.duration, t.start + t.duration);
             entry = ended ? it->second.erase(entry) : std::next(entry);
         }
@@ -728,6 +741,120 @@ bool Browser::tick_css_transitions() {
         if (svg_part) note_svg_values(n, *tick.at.styles);
     }
     return finish_ticks(ticks);
+}
+
+void Browser::note_style_animation_end(const Node* n, uint64_t number, bool canceled) {
+    if (number) _style_ends.push_back({NodeRef(const_cast<Node*>(n)), number, canceled});
+}
+
+// The transitions and animations that styles started, for getAnimations()
+void Browser::list_style_animations(Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out) {
+    if (root.owner_doc == _doc.get()) flush_layout();
+    else flush_iframe_layout_if_dirty(&root);
+    std::vector<Node*> nodes;
+    if (subtree && _transitions.size() + _animations.size() > 0) walk_nodes(&root, true, [&](Node* n) { if (_transitions.count(n) || _animations.count(n)) nodes.push_back(n); });
+    else nodes.push_back(&root);
+    const auto known = [&](uint64_t& number) { return number ? number : number = ++_script_animation_id; };
+    for (Node* n : nodes) {
+        const auto it = _transitions.find(n);
+        if (it == _transitions.end()) continue;
+        for (auto& [field, t] : it->second) {
+            JsEngine::StyleAnimation& a = out.emplace_back();
+            a.number = known(t.number);
+            a.target = n;
+            a.name = field_name(field);
+            a.easing = t.timing.str();
+            a.transition = true;
+            a.paused = t.clock && !std::isnan(t.clock->hold);
+            a.duration = t.duration * 1000.0;
+            a.delay = t.delay * 1000.0;
+            a.current = (passed_of(t) + t.delay) * 1000.0;
+            a.fill = AnimationFill::Backwards;
+            for (const ComputedStyle* st : {t.from.get(), t.to.get()}) {
+                std::vector<std::pair<std::string, std::string>> value;
+                svg_field_values(*st, FieldSet::of(field), value);
+                a.frames.push_back({st == t.to.get() ? 1.0 : 0.0, "linear", "auto", std::move(value)});
+            }
+        }
+    }
+    for (Node* n : nodes) {
+        const auto it = _animations.find(n);
+        if (it == _animations.end()) continue;
+        const StyleScope at = style_scope(n->owner_doc);
+        for (size_t i = 0; i < (subtree ? std::size(it->second.parts) : 1); ++i) {
+            AnimatedPart* part = it->second.parts[i].get();
+            if (!part || !at.sheets) continue;
+            for (RunningAnimation& r : part->running) {
+                if (r.script || (r.clock && r.clock->canceled())) continue;
+                const AnimationStyle& s = *part->base.animation.p;
+                const double delay = AnimationStyle::at(s.delays, r.index, 0.0);
+                JsEngine::StyleAnimation a;
+                a.fill = AnimationStyle::at(s.fills, r.index, AnimationFill::None);
+                if (r.shown.phase == AnimationMoment::Phase::After && !r.shown.in_effect) continue; // over
+                a.number = known(r.number);
+                a.target = n;
+                a.pseudo = i == kElement ? "" : i == kBefore ? "::before" : "::after";
+                a.name = r.name;
+                a.easing = "linear"; // that of the style holds from one keyframe to the next
+                a.paused = r.clock ? !std::isnan(r.clock->hold) : r.paused;
+                a.duration = AnimationStyle::at(s.durations, r.index, 0.0f) * 1000.0;
+                a.delay = delay * 1000.0;
+                a.iterations = AnimationStyle::at(s.iterations, r.index, 1.0f);
+                a.direction = AnimationStyle::at(s.directions, r.index, AnimationDirection::Normal);
+                a.current = r.clock ? r.clock->current(_timeline_ms) : (r.paused ? r.time : _anim_time_sec - r.time) * 1000.0;
+                const KeyframesRule* rule = nullptr;
+                for (const Stylesheet& sheet : *at.sheets) for (const KeyframesRule& k : sheet.keyframes) if (k.name == r.name) rule = &k;
+                const std::string easing = AnimationStyle::at(s.timings, r.index, TimingFunction{}).str();
+                if (rule) for (const KeyframeStop& k : rule->stops) {
+                    JsEngine::StyleAnimation::Frame& f = a.frames.emplace_back();
+                    f.offset = k.offset;
+                    f.easing = easing;
+                    f.composite = "auto";
+                    for (const Declaration& d : k.declarations) {
+                        if (d.prop_id == PropId::AnimationTimingFunction) f.easing = d.value;
+                        else if (d.prop_id == PropId::AnimationComposition) f.composite = d.value;
+                        else f.values.emplace_back(d.property, d.value);
+                    }
+                }
+                out.push_back(std::move(a));
+            }
+        }
+    }
+}
+
+void Browser::steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock) {
+    _has_active_animations = true;
+    for (auto& [n, e] : _animations) {
+        for (const auto& part : e.parts) {
+            if (!part) continue;
+            for (RunningAnimation& r : part->running) {
+                if (r.number != number) continue;
+                r.clock = clock;
+                if (n->owner_doc) n->owner_doc->mark_style_dirty(const_cast<Node*>(n), false);
+                return;
+            }
+        }
+    }
+    for (auto it = _transitions.begin(); it != _transitions.end(); ++it) {
+        for (auto& [field, t] : it->second) {
+            if (t.number != number) continue;
+            t.clock = clock;
+            const Node* n = it->first;
+            const StyleScope at = style_scope(n->owner_doc);
+            const auto st = at.styles ? at.styles->find(n) : StyleMap::iterator{};
+            if (at.styles && st != at.styles->end()) {
+                if (clock.canceled()) mix_fields(st->second, *t.to, *t.to, FieldSet::of(field), 1.0f, root_font_size(at), at.env);
+                else show_transitions(st->second, it->second, root_font_size(at), at.env);
+                n->owner_doc->dirty_layout = n->owner_doc->dirty_paint = true;
+            }
+            if (clock.canceled()) {
+                note_transition_event(n, field, "transitioncancel", 0.0, _anim_time_sec);
+                it->second.erase(field);
+                if (it->second.empty()) _transitions.erase(it);
+            }
+            return;
+        }
+    }
 }
 
 // Starts and ends transitions and animations after a restyle, and styles again what inherits their values

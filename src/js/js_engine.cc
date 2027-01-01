@@ -7555,12 +7555,20 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
     }
     _leave() {
+      if (this._style) return;
       const t = this._effect && this._effect._target, set = t && _animOf.get(t);
       if (this._number) { _H.__brwsr_animation_drop(this._number); _animRunning.delete(this._number); }
       if (set) set.delete(this);
       this._number = 0;
     }
     _show(state) {
+      if (this._style) {
+        if (this._due) return;
+        const idle = state === 'idle', number = this._style;
+        if (idle) { _animOfStyles.delete(number); _animRunning.delete(number); }
+        else _animRunning.set(number, this);
+        return _H.__brwsr_steer_animation(number, idle || this._hold !== null ? NaN : this._start, idle || this._hold === null ? NaN : this._hold, this._rate);
+      }
       const e = this._effect, t = e && e._target, fill = e ? e._timing.fill : '';
       const kept = !e || state !== 'finished' || fill === 'both' || fill === (this._rate < 0 ? 'backwards' : 'forwards') ||
         (this._rate < 0 ? this.currentTime > e._timing.delay : this.currentTime < e._timing.delay + e._active());
@@ -7584,15 +7592,55 @@ constexpr const char* kWebApiPrelude = R"JS(
       if (state === 'finished' && set.size > 1) G.setTimeout(() => this._cover(), 0);
     }
   }
+  // Those that a style started, once a script has asked for them
+  const _animOfStyles = new Map(), _animMade = {};
+  class CSSAnimation extends Animation {
+    constructor(token) { if (token !== _animMade) throw new TypeError('Illegal constructor'); super(null); }
+    get animationName() { return this._name; }
+  }
+  class CSSTransition extends Animation {
+    constructor(token) { if (token !== _animMade) throw new TypeError('Illegal constructor'); super(null); }
+    get transitionProperty() { return this._name; }
+  }
+  function _animOfStyle(r) {
+    const [target, number, transition, paused, current, duration, delay, iterations, direction, fill, pseudo, name, easing] = r;
+    let a = _animOfStyles.get(number);
+    if (a) return a;
+    a = new (transition ? CSSTransition : CSSAnimation)(_animMade);
+    const frames = [];
+    for (let i = 13; i < r.length;) {
+      const f = { offset: r[i], easing: r[i + 1], composite: r[i + 2] };
+      let n = r[i + 3];
+      for (i += 4; n-- > 0; i += 2) f[r[i]] = r[i + 1];
+      frames.push(f);
+    }
+    const e = new KeyframeEffect(target, frames, { duration, delay, iterations, direction: _animDirections[direction], fill: _animFills[fill], easing });
+    e._pseudo = pseudo || null;
+    a._name = name;
+    a._style = number;
+    a._effect = e;
+    e._animation = a;
+    const end = e._end();
+    if (paused || current >= end) a._hold = paused ? current : end;
+    if (!paused) a._start = _animClock() - current;
+    if (!paused && current >= end) { a._finished.done = true; a._finished.resolve(a); }
+    _animOfStyles.set(number, a);
+    _animRunning.set(number, a);
+    return a;
+  }
   // First each one that ended; then 0, when the promises are through, for the events
-  _H.__brwsr_animation_ended = number => {
+  _H.__brwsr_animation_ended = (number, canceled) => {
     if (!number) { for (const send of _animTold.splice(0)) send(); return; }
     const a = _animRunning.get(number);
     if (!a) return;
     a._due = true;
-    try { a._changed(false); } finally { a._due = false; }
+    try {
+      if (canceled) { a.cancel(); _animOfStyles.delete(number); _animRunning.delete(number); }
+      else a._changed(false);
+    } finally { a._due = false; }
+    if (a instanceof CSSTransition) { _animOfStyles.delete(number); _animRunning.delete(number); }
   };
-  Object.assign(G, { KeyframeEffect, AnimationEffect, Animation, AnimationPlaybackEvent, AnimationTimeline, DocumentTimeline });
+  Object.assign(G, { KeyframeEffect, AnimationEffect, Animation, CSSAnimation, CSSTransition, AnimationPlaybackEvent, AnimationTimeline, DocumentTimeline });
   Element.prototype.animate = function(keyframes, options) {
     const a = new Animation(new KeyframeEffect(this, keyframes, options), options && options.timeline !== undefined ? options.timeline : undefined);
     if (options && options.id !== undefined) a.id = String(options.id);
@@ -7600,15 +7648,16 @@ constexpr const char* kWebApiPrelude = R"JS(
     return a;
   };
   const _animSorted = list => list.sort((a, b) => a._number - b._number);
+  const _animStyled = (root, subtree) => (_H.__brwsr_style_animations(root, subtree) || []).map(_animOfStyle);
   Element.prototype.getAnimations = function(options) {
     const of = el => [...(_animOf.get(el) || [])];
     let list = of(this);
     if (options && options.subtree) for (const el of this.querySelectorAll('*')) list = list.concat(of(el));
     else list = list.filter(a => !a._effect._pseudo);
-    return _animSorted(list);
+    return _animStyled(this, !!(options && options.subtree)).concat(_animSorted(list));
   };
   Document.prototype.getAnimations = function() {
-    return _animSorted([...this.querySelectorAll('*')].flatMap(el => [...(_animOf.get(el) || [])]));
+    return _animStyled(this, true).concat(_animSorted([...this.querySelectorAll('*')].flatMap(el => [...(_animOf.get(el) || [])])));
   };
 
   // WebGL 1.0 & 2.0 lazy-loaded on first access via kLazyWebGL
@@ -21204,6 +21253,39 @@ JSVal js_set_animation(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     return fromNum(static_cast<double>(br->animations->set(static_cast<uint64_t>(std::max(0.0, asNum(a[0]))), std::move(out))));
 }
 
+// (root, whether those of its subtree and of pseudo-elements count, too): lists of numbers and texts, as _animOfStyle() reads them
+JSVal js_style_animations(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
+    auto* br = get_bridge(r);
+    Node* root = br && br->animations && br->animations->list && argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+    std::vector<JsEngine::StyleAnimation> found;
+    if (root) br->animations->list(*root, a[1] == JS_TRUE, found);
+    JSVal roots[2] = {fromPtr(TAG_ARR, r->newArray(0)), JS_UNDEF};
+    GcFrame gf{r->gcTop, roots, 2};
+    r->gcTop = &gf;
+    for (const auto& f : found) {
+        roots[1] = fromPtr(TAG_ARR, r->newArray(0));
+        JSArray* item = asPtr<JSArray>(roots[1]);
+        const auto text = [&](const std::string& s) { r->arrAppend(item, fromPtr(TAG_STR, r->newString(s))); };
+        r->arrAppend(item, wrap_node(br, f.target));
+        for (const double v : {static_cast<double>(f.number), f.transition ? 1.0 : 0.0, f.paused ? 1.0 : 0.0, f.current, f.duration, f.delay, f.iterations, static_cast<double>(f.direction), static_cast<double>(f.fill)})
+            r->arrAppend(item, fromNum(v));
+        for (const std::string* s : {&f.pseudo, &f.name, &f.easing}) text(*s);
+        for (const auto& frame : f.frames) {
+            r->arrAppend(item, fromNum(frame.offset));
+            text(frame.easing);
+            text(frame.composite);
+            r->arrAppend(item, fromNum(static_cast<double>(frame.values.size())));
+            for (const auto& [name, value] : frame.values) {
+                text(name.starts_with("--") ? name : name == "offset" ? "cssOffset" : name == "float" ? "cssFloat" : kebab_to_camel(name));
+                text(value);
+            }
+        }
+        r->arrAppend(asPtr<JSArray>(roots[0]), roots[1]);
+    }
+    r->gcTop = gf.prev;
+    return roots[0];
+}
+
 // (operation, document, number, bytes or null, [name, value, ...]), or a font and a text, or a number
 JSVal js_fonts(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
     auto* br = get_bridge(r);
@@ -24977,6 +25059,15 @@ void init_dom_bindings(DomBridge* b) {
         if (br && br->animations && br->animations->drop && argc > 0 && isNum(a[0])) br->animations->drop(static_cast<uint64_t>(asNum(a[0])));
         return JS_UNDEF;
     }, "__brwsr_animation_drop"));
+    set_hook(b, rt, "__brwsr_style_animations", make_native_fn(rt, js_style_animations, "__brwsr_style_animations"));
+    // (number, start, hold, rate), where NaN stands for none
+    set_hook(b, rt, "__brwsr_steer_animation", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->animations || !br->animations->steer || argc < 4) return JS_UNDEF;
+        const JsEngine::AnimationClock clock{toNumber(a[1]) - after_page_ms(*r, *br), toNumber(a[2]), toNumber(a[3])};
+        br->animations->steer(static_cast<uint64_t>(toNumber(a[0])), clock);
+        return JS_UNDEF;
+    }, "__brwsr_steer_animation"));
     // (number or 0, element, pseudo-element, keyframes or null, timing, easing, [start, hold, rate, end]) -> number
     set_hook(b, rt, "__brwsr_animation_set", make_native_fn(rt, js_set_animation, "__brwsr_animation_set"));
     // (element, offset parent or null) -> [x, y] or null
@@ -28778,11 +28869,11 @@ bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* o
     });
 }
 
-void JsEngine::script_animation_ended(Node* target, uint64_t id) {
+void JsEngine::script_animation_ended(Node* target, uint64_t id, bool canceled) {
     const auto state = _impl->of(target);
     for (const uint64_t step : {id, uint64_t{0}}) host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
-        JSVal arg = fromNum(static_cast<double>(step));
-        rt.call(get_hook(&br, &rt, "__brwsr_animation_ended"), JS_UNDEF, &arg, 1);
+        JSVal args[2] = {fromNum(static_cast<double>(step)), canceled ? JS_TRUE : JS_FALSE};
+        rt.call(get_hook(&br, &rt, "__brwsr_animation_ended"), JS_UNDEF, args, 2);
         if (rt.callDepth == 0) rt.drainMicrotasks();
         return true;
     });
@@ -29903,7 +29994,7 @@ void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_vie
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }
-void JsEngine::script_animation_ended(Node*, uint64_t) {}
+void JsEngine::script_animation_ended(Node*, uint64_t, bool) {}
 void JsEngine::fonts_changed(Node*) {}
 bool JsEngine::dispatch_animation_event(Node*, std::string_view, std::string_view, double, std::string_view) { return false; }
 bool JsEngine::dispatch_mouse_event(Node*, std::string_view, const DomPointerEvent&) { return true; }

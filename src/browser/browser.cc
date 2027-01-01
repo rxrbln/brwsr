@@ -566,6 +566,7 @@ void Browser::close_document() {
     _script_animations.clear();
     _script_animated.clear();
     _script_ends.clear();
+    _style_ends.clear();
     ++_page_number;
     _script_fonts.clear();
     _css_fonts.clear();
@@ -1834,7 +1835,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                              }});
     _js.set_animation_handlers({[this] { return timeline_ms(); },
                                 [this](uint64_t id, JsEngine::ScriptAnimation&& a) { return set_script_animation(id, std::move(a)); },
-                                [this](uint64_t id) { drop_script_animation(id); }});
+                                [this](uint64_t id) { drop_script_animation(id); },
+                                [this](Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out) { list_style_animations(root, subtree, out); },
+                                [this](uint64_t number, const JsEngine::AnimationClock& clock) { steer_style_animation(number, clock); }});
     _js.set_font_handler([this](Document& doc, JsEngine::FontQuery& q) { return script_font(doc, q); });
     _js.set_observer_handlers({[this](Node& n, JsEngine::BoxSizes& out) { return box_sizes(n, out); },
                                [this](Node& n, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out) { return intersection(n, root, margins, out); }});

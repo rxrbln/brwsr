@@ -587,6 +587,8 @@ private:
         double time = 0.0;   // when it started, or what had passed when it was paused
         bool   paused = false;
         uint64_t script = 0; // number of the one from animate() that it belongs to
+        uint64_t number = 0; // for scripts that asked for it
+        std::optional<JsEngine::AnimationClock> clock; // once a script steers it
         KeyframeEffect effect;
         AnimationMoment shown;
         AnimationMoment::Phase told = AnimationMoment::Phase::Before; // of the last events
@@ -655,12 +657,18 @@ private:
     struct RunningTransition {
         std::shared_ptr<const ComputedStyle> from, to;
         double start = 0.0; // on the clock of the animations, with the delay
-        double duration = 0.0;
+        double duration = 0.0, delay = 0.0;
         double skipped = 0.0;   // by a negative delay
         TimingFunction timing;
         double shortened = 1.0; // how much of the way a reversed one has to go (CSS Transitions 1, 3.1)
         bool   told = false;    // that it started
+        uint64_t number = 0;
+        std::optional<JsEngine::AnimationClock> clock;
     };
+    double passed_of(const RunningTransition& t) const { return t.clock ? (t.clock->current(_timeline_ms) - t.delay * 1000.0) * 0.001 : _anim_time_sec - t.start; }
+    void list_style_animations(Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out);
+    void steer_style_animation(uint64_t number, const JsEngine::AnimationClock& clock);
+    void note_style_animation_end(const Node* n, uint64_t number, bool canceled);
     using ElementTransitions = std::map<size_t, RunningTransition>;
     void update_transitions_of(const Node* n, const ComputedStyle& before, OldStyles& shown_before, Recolored& recolored,
                                std::vector<const Node*>& inheriting, const StyleScope& at);
@@ -969,6 +977,8 @@ private:
     std::map<uint64_t, ScriptAnimation> _script_animations; // later ones win
     std::unordered_map<const Node*, std::vector<uint64_t>> _script_animated;
     std::vector<uint64_t> _script_ends; // to be told to the page
+    struct StyleAnimationEnd { NodeRef node; uint64_t number = 0; bool canceled = false; };
+    std::vector<StyleAnimationEnd> _style_ends;
     uint64_t _script_animation_id = 0;
     std::vector<AnimationEvent> _animation_events;
     std::unordered_map<const Node*, ElementTransitions> _transitions;
