@@ -6354,6 +6354,15 @@ i 50,50,20)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS 2.1 10.7: the minimum wins over the maximum, also for the width that a picture in a flex box gets by its ratio
+void test_picture_minimum_wins() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}section{width:160px;height:90px;display:flex}img,svg{min-height:20px;max-height:10px}</style><section><img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='100'/%3E"></section><section><svg width="200" height="100" viewBox="0 0 200 100"></svg></section><section><svg viewBox="0 0 200 100"></svg></section>)_", Url::parse("http://127.0.0.1:1/page"));
+    b.update();
+    std::string got;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('img, svg')].map(e => { const r = e.getBoundingClientRect(); return r.width + ',' + r.height; }).join(' '))_", &got) && got == "40,20 160,20 40,20");
+}
+
 // CSS 2.1 10.4: limits of the width and the height of pictures
 void test_picture_limits() {
     Browser b(1280, 744, true);
@@ -7981,6 +7990,7 @@ void run_css_tests() {
     test_unknown_grid_areas();
     test_grid_area_strings();
     test_picture_limits();
+    test_picture_minimum_wins();
     test_picture_by_height();
     test_textarea_scroll_size();
     test_standard_names();

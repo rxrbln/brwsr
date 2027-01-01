@@ -3834,8 +3834,8 @@ struct LayoutCtx {
             const float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                               std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom;
             const float more = cst.box_sizing == BoxSizing::ContentBox ? vpb : 0.0f;
-            if (has_definite_h(cst.min_height, base_h)) h = std::max(h, len(cst.min_height, base_h, cst.font_size) + more);
             if (has_definite_h(cst.max_height, base_h)) h = std::min(h, len(cst.max_height, base_h, cst.font_size) + more);
+            if (has_definite_h(cst.min_height, base_h)) h = std::max(h, len(cst.min_height, base_h, cst.font_size) + more);
             return h;
         };
         std::vector<std::vector<FlexItem>> lines(1);
