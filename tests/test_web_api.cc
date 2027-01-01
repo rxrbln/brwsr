@@ -561,6 +561,27 @@ ob.observe({ type: 'mark', buffered: true }); P.mark('c'); P.measure('no'); ob.o
                "0,0,toJSON+name+entryType+startTime+duration,true,navigate,navigation,TypeError"));
 }
 
+// Paint Timing 4.1: a background is a paint, a text is content
+void test_paint_entries() {
+    brwsr::Browser b(400, 300, true);
+    b.load_html("<!doctype html><body><div id=d style='width:9px;height:9px'></div><script>var seen = []; new PerformanceObserver((l) => l.getEntries().forEach((e) => seen.push(e.name))).observe({ type: 'paint', buffered: true });"
+                "var list = () => performance.getEntriesByType('paint').map((e) => [e.name, e instanceof PerformancePaintTiming, e.startTime > 0, e.duration].join(' ')).join();</script></body>", brwsr::Url::parse("https://example.com/app/"));
+    const auto is = [&](const char* code, const std::string& want) {
+        b.update();
+        for (int i = 0; i < 4; ++i) b.tick_frame(false, 0.02f);
+        std::string res, err;
+        if (!b.js_engine().eval(code, &res, &err)) res = "error: " + err;
+        if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+        return res == want;
+    };
+    CHECK(is("var before = list(); d.style.background = 'red'; before", ""));
+    CHECK(is("before = list(); d.textContent = 'x'; before", "first-paint true true 0"));
+    CHECK(is("before = list(); d.textContent = 'y'; before", "first-paint true true 0,first-contentful-paint true true 0"));
+    CHECK(is("[performance.getEntriesByType('paint').length, seen, PerformanceObserver.supportedEntryTypes].join()", "2,first-paint,first-contentful-paint,mark,measure,navigation,paint"));
+    b.load_html("<!doctype html><body>text</body>", brwsr::Url::parse("https://example.com/b"));
+    CHECK(is("performance.getEntriesByType('paint').map((e) => e.name).join()", "first-paint,first-contentful-paint"));
+}
+
 // Clicks by scripts do what the element does, before and after the event (DOM 2.9); the values are those of Chromium
 void test_script_clicks() {
     brwsr::Browser b(800, 600, true);
@@ -1327,6 +1348,7 @@ void run_web_api_tests() {
     test_performance();
     test_dynamic_import();
     test_element_internals();
+    test_paint_entries();
     test_script_clicks();
     test_xml_http_request();
     test_event_handler_scopes();

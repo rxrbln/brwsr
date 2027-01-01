@@ -2542,6 +2542,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                static_cast<int>(std::round(_layout_h)),
                _dpr, is_touch_device(), _fonts_holder);
     _js.page_step(std::exchange(_nav_kind, "navigate"));
+    _first_paint = _first_content = false;
+    _paint_seen = _page_dl; // still of the page before
     _parsing = true;
     _js.set_ready_state(nullptr, "loading");
     // The initial paint could not notify the newly attached runtime.
@@ -6537,8 +6539,26 @@ void Browser::finish_initial_load() {
 
 void Browser::update() {
     update_page(/*load_page_iframes=*/true);
+    note_first_paint();
     trim_images();
     if (fire_image_events() && wants_update()) update_page(/*load_page_iframes=*/true);
+}
+
+// Paint Timing 4.1: the first picture of the page that is not blank, and the first with a text or an image
+void Browser::note_first_paint() {
+    if (_first_content || !_page_dl || _page_dl == _paint_seen) return;
+    _paint_seen = _page_dl;
+    bool any = false;
+    const auto look = [&](const std::vector<DrawCmd>& cmds) {
+        for (const DrawCmd& c : cmds) {
+            any |= c.op <= DrawOp::Image;
+            _first_content |= c.op == DrawOp::Text || c.op == DrawOp::Image;
+        }
+    };
+    look(_page_dl->cmds);
+    for (const MovingLayer& layer : _page_dl->layers) look(layer.cmds);
+    if (any && !std::exchange(_first_paint, true)) _js.page_step("first-paint");
+    if (_first_content) _js.page_step("first-contentful-paint");
 }
 
 // Tells the page about each <img> whose picture came or failed (HTML 4.8.4.3.5). new Image() reports by itself.

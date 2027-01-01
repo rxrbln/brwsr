@@ -490,6 +490,7 @@ private:
     int64_t initial_load_elapsed_ms() const;
     int64_t initial_load_remaining_ms() const;
     void update_page(bool load_page_iframes);
+    void note_first_paint();
     void recompute_styles();
     // The styles and boxes of one document: of the page, or of a frame
     struct StyleScope {
@@ -999,6 +1000,8 @@ private:
     float _last_lazy_check_scroll_y = 0.0f;
     std::unique_ptr<LayoutBox> _layout;
     std::shared_ptr<DisplayList> _page_dl = std::make_shared<DisplayList>();
+    std::shared_ptr<DisplayList> _paint_seen; // by note_first_paint()
+    bool _first_paint = false, _first_content = false;
     uint64_t _dl_gen = 0;
     std::vector<DrawCmd> _chrome_cmds;
     std::shared_ptr<const DisplayList> _page_dl_snap;

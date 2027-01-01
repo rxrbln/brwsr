@@ -10149,6 +10149,7 @@ R"JS(
   class PerformanceMeasure extends PerformanceEntry {}
   _entryProps(PerformanceMark, ['detail']);
   _entryProps(PerformanceMeasure, ['detail']);
+  class PerformancePaintTiming extends PerformanceEntry {}
   class PerformanceResourceTiming extends PerformanceEntry {}
   class PerformanceNavigationTiming extends PerformanceResourceTiming {
     constructor() {
@@ -10180,6 +10181,7 @@ R"JS(
       _navType = type;
       return;
     }
+    if (name.endsWith('paint')) return void _addEntry(new PerformancePaintTiming(name, 'paint', _perfNow(), 0));
     const entry = _navigation(), v = _entryValues.get(entry);
     _pageSteps[name] = v[name] = Math.max(_perfNow(), Number.MIN_VALUE);
     if (name !== 'loadEventEnd') return;
@@ -10240,7 +10242,7 @@ R"JS(
     getEntriesByType(t) { return this.#entries.filter((e) => e.entryType === String(t)); }
     getEntriesByName(n, t) { return this.#entries.filter((e) => e.name === String(n) && (t === undefined || e.entryType === String(t))); }
   }
-  const _observable = Object.freeze(['mark', 'measure', 'navigation']);
+  const _observable = Object.freeze(['mark', 'measure', ...(_H.__brwsr_worker_port ? [] : ['navigation', 'paint'])]);
   class PerformanceObserver {
     #cb;
     #records = [];
@@ -10283,7 +10285,7 @@ R"JS(
     }
     takeRecords() { return this.#records.splice(0); }
   }
-  Object.assign(G, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceTiming, PerformanceNavigation,
+  Object.assign(G, { PerformanceEntry, PerformanceMark, PerformanceMeasure, PerformancePaintTiming, PerformanceResourceTiming, PerformanceNavigationTiming, PerformanceTiming, PerformanceNavigation,
     PerformanceObserverEntryList, PerformanceObserver, Performance, performance: _perf });
 
   // Materialize & bind Web platform globals onto window/globalThis
