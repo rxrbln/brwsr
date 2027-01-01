@@ -110,6 +110,60 @@ JSModule* data_module(DomBridge* b, const std::string& type, const std::string& 
     return module;
 }
 
+// The module of a text, which is null if it did not come; else nullptr and the error
+JSModule* module_from_text(DomBridge* b, const ModuleFetch& what, const JsModuleText* text, JSVal own, JSVal& error) {
+    JSRuntime* rt = b->rt;
+    JSModule* module = nullptr;
+    if (known_module(b, what.key, own, module, error)) return module; // came another way in the meantime
+    const std::string problem = !text ? "Failed to fetch dynamically imported module: " + what.url
+                              : text->type && !module_type_fits(what.type, *text->type) ? "Failed to load module script: " + what.url + " has the MIME type \"" + *text->type + "\"." : std::string();
+    if (!problem.empty()) {
+        error = rt->newErrorObj("TypeError", problem);
+        return nullptr;
+    }
+    const std::string& from = text->url.empty() ? what.url : text->url;
+    module = what.type.empty() ? parse_module(b, text->code, SourceStart{from}, own, error) : data_module(b, what.type, from, text->code, own, error);
+    keep_module(b, what.key, own, module, error);
+    return module;
+}
+
+// Asks for a module without waiting. False if it has to come at once
+bool start_module_fetch(DomBridge* b, const ModuleFetch& what, u32 load) {
+    if (!b->http_transport || !b->http_transport->start || (!ascii_istarts_with(what.url, "http:") && !ascii_istarts_with(what.url, "https:"))) return false;
+    for (auto& [handle, waiter] : b->fetch_waiters) {
+        if (!waiter.module || waiter.module->key != what.key || waiter.module->scope != what.scope) continue;
+        waiter.module->loads.push_back(load);
+        return true;
+    }
+    const uint64_t handle = b->http_transport->start(b->runtime_id, script_request(b, what.url, "module"));
+    if (!handle) return false;
+    FetchWaiter waiter;
+    waiter.als = b->rt->alsContext;
+    waiter.start_ms = vmNowMs();
+    waiter.module = std::make_shared<ModuleFetch>(what);
+    waiter.module->loads.push_back(load);
+    b->fetch_waiters.emplace(handle, std::move(waiter));
+    return true;
+}
+
+void module_arrived(DomBridge& b, const ModuleFetch& what, const JsHttpCompletion& result) {
+    JSRuntime* rt = b.rt;
+    const auto& open = rt->modules->loads;
+    if (std::none_of(what.loads.begin(), what.loads.end(), [&](u32 load) { return open.count(load); })) return; // its document is gone
+    JSVal roots[2] = {what.scope ? rt->scriptScopeObj(what.scope) : JS_UNDEF, JS_UNDEF};
+    GcFrame gf{rt->gcTop, roots, 2};
+    rt->gcTop = &gf;
+    JsModuleText text;
+    const bool ok = result.ok && result.response.status >= 200 && result.response.status < 300;
+    if (ok) take_script_text(result.response, text);
+    JSModule* module = module_from_text(&b, what, ok ? &text : nullptr, roots[0], roots[1]);
+    for (const u32 load : what.loads) {
+        if (module) rt->finishModuleLoad(load, module);
+        else rt->failModuleLoad(load, roots[1]);
+    }
+    rt->gcTop = gf.prev;
+}
+
 // JSModuleHost::load, HostLoadImportedModule in HTML 8.1.6.7.3
 void load_module(JSRuntime* rt, u32 id, const JSModuleRequest& request, const std::string& referrer, JSVal own, void*) {
     DomBridge* b = get_bridge(rt);
@@ -117,7 +171,6 @@ void load_module(JSRuntime* rt, u32 id, const JSModuleRequest& request, const st
     GcFrame gf{rt->gcTop, roots, 2};
     rt->gcTop = &gf;
     std::string type, unknown, url;
-    JsModuleText text;
     for (const auto& [name, value] : request.attributes) (name == "type" ? type : unknown) = name == "type" ? value : name;
     const auto fail = [&](const char* name, const std::string& text) { roots[1] = rt->newErrorObj(name, text); };
     JSModule* module = nullptr;
@@ -125,16 +178,14 @@ void load_module(JSRuntime* rt, u32 id, const JSModuleRequest& request, const st
     else if (!type.empty() && type != "json" && (type != "css" || b->worker)) fail("TypeError", "\"" + type + "\" is not a valid module type.");
     else if (!resolve_esm_specifier(b, request.specifier, script_base(rt, b, referrer), url))
         fail("TypeError", "Failed to resolve module specifier \"" + request.specifier + "\". Relative references must start with either \"/\", \"./\", or \"../\".");
-    else if (const std::string key = type.empty() ? url : type + ' ' + url; !known_module(b, key, own, module, roots[1])) {
-        if (!load_module_source(b, url, text)) {
-            fail("TypeError", "Failed to fetch dynamically imported module: " + url);
-        } else if (text.type && !module_type_fits(type, *text.type)) {
-            fail("TypeError", "Failed to load module script: " + url + " has the MIME type \"" + *text.type + "\".");
-        } else {
-            const std::string& from = text.url.empty() ? url : text.url;
-            module = type.empty() ? parse_module(b, text.code, SourceStart{from}, own, roots[1]) : data_module(b, type, from, text.code, own, roots[1]);
-            keep_module(b, key, own, module, roots[1]);
+    else if (const ModuleFetch what{type.empty() ? url : type + ' ' + url, url, type, rt->scriptScopeFor(own, JS_UNDEF), {}}; !known_module(b, what.key, own, module, roots[1])) {
+        // Nobody waits for import(), which has no place, and for what it needs
+        if ((!request.line || !b->blocking_modules) && start_module_fetch(b, what, id)) {
+            rt->gcTop = gf.prev;
+            return;
         }
+        JsModuleText text;
+        module = module_from_text(b, what, load_module_source(b, url, text) ? &text : nullptr, own, roots[1]);
     }
     if (module) rt->finishModuleLoad(id, module);
     else rt->failModuleLoad(id, roots[1]);
@@ -147,6 +198,7 @@ void prepare_modules(JSRuntime* rt, JSModule* module, void*) {
     if (!b->module_batch_prefetcher || !*b->module_batch_prefetcher) return;
     const JSVal own = module->scope ? rt->scriptScopeObj(module->scope) : JS_UNDEF;
     const std::string base = script_base(rt, b, module->url);
+    if (!b->blocking_modules) return; // load() asks for all of them without waiting
     std::vector<std::string> urls;
     for (const JSModuleRequest& request : module->requests) {
         std::string url;

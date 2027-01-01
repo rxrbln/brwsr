@@ -1616,7 +1616,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!res->ok()) return false;
             const auto type = res->headers.find("content-type");
             const bool remote = hreq.url.scheme == "http" || hreq.url.scheme == "https";
-            if (req.destination != "script" && remote && !is_valid_script_mime(type == res->headers.end() ? "" : type->second)) {
+            if (req.destination != "script" && req.destination != "module" && remote && !is_valid_script_mime(type == res->headers.end() ? "" : type->second)) {
                 log_console("[security] Blocked script of a Worker, its type is no JavaScript: " + hreq.url.str());
                 return false;
             }
@@ -1631,7 +1631,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     transport.start = [this, admit_page_fetch](uint64_t runtime, const JsHttpRequest& req) -> uint64_t {
         HttpRequest hreq;
         if (!admit_page_fetch(req, hreq)) return 0;
-        hreq.idle_limit_ms = kNoIdleLimit; // as in Chromium: servers may keep a script waiting
+        if (req.destination.empty()) hreq.idle_limit_ms = kNoIdleLimit; // as in Chromium: servers may keep a script waiting
         hreq.policy.no_preflight = req.event_stream;
         return _js_fetches.start(std::move(hreq), runtime, req.in_parts);
     };

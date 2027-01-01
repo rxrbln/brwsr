@@ -169,6 +169,11 @@ struct FrameCallback {
     JSVal    als = JS_UNDEF; // rt->alsContext of the request, as timers have it
     uint32_t window = 0;     // of a frame that shares the runtime
 };
+struct ModuleFetch { // a module on its way
+    std::string key, url, type; // as in the module map
+    u32 scope = 0;              // of its global object
+    std::vector<u32> loads;     // the imports that wait for it
+};
 struct FetchWaiter { // a request of the transport that is not finished
     JSVal       done = JS_UNDEF;
     JSVal       als = JS_UNDEF; // rt->alsContext of the request
@@ -178,6 +183,7 @@ struct FetchWaiter { // a request of the transport that is not finished
     bool        has_head = false;
     FetchWant   want = FetchWant::None;
     double      last_ms = 0.0; // when a part came or was asked for
+    std::shared_ptr<ModuleFetch> module = nullptr; // without `done`
 };
 // A live HTMLCollection or NodeList. Scripts read its array directly, so the engine updates it with every change of
 // the tree. The registry does not keep the array alive.
@@ -494,6 +500,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> frame_window_blocks; // by document id: not passive ones
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
     std::unordered_map<JSObject*, std::unique_ptr<LiveRange>> live_ranges; // of the Range objects that a script still has
+    bool blocking_modules = false; // a module script runs: what it imports statically is loaded at once
     bool import_maps_stale = true; // the tree changed since the last search for import maps
     uint64_t tree_changes = 0;     // ends the iterators of XPath
     std::vector<NodeRef> new_choices;  // <option> and <selectedcontent> elements that came into a <select>, see note_choices()
@@ -26757,6 +26764,7 @@ bool JsEngine::Impl::eval_module(const std::shared_ptr<RuntimeState> state, std:
     JSRuntime* volatile rt_ptr = state->rt.get();
     const RunningScope running(state->bridge);
     DomBridge* b = &state->bridge;
+    BoolFlagGuard blocking(b->blocking_modules);
     const std::string resolved_url = module_url.empty() ? b->url : std::string(module_url);
     const SourceStart start = next_start(b, came_from.empty() ? std::string_view(resolved_url) : came_from);
     const bool in_map = !module_url.empty() && resolved_url != (isTag(own, TAG_OBJ) ? running_base_url(rt_ptr, b) : b->url);
@@ -28241,6 +28249,18 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
         if (br.detached) return false;
         auto it = br.fetch_waiters.find(c.handle);
         if (it == br.fetch_waiters.end()) continue; // cancelled by an earlier callback
+        if (const auto module = it->second.module) {
+            ScopedExecDeadline guard(rt, 60000.0);
+            JSVal outer = std::exchange(rt.alsContext, it->second.als);
+            GcFrame gf{rt.gcTop, &outer, 1};
+            rt.gcTop = &gf;
+            br.fetch_waiters.erase(it);
+            run_guarded(rt, br, [&] { module_arrived(br, *module, c); });
+            rt.alsContext = outer;
+            rt.gcTop = gf.prev;
+            if (!br.detached) drain_microtasks_safe(rt);
+            continue;
+        }
         if (c.part != FetchPart::Data) note_fetch_result(&br, it->second.fail_key, c.ok);
         JSVal v[5] = { it->second.done, JS_NULL, fromNum(static_cast<double>(c.part)), it->second.als, rt.alsContext };
         if (c.part == FetchPart::Whole || c.part == FetchPart::End) {

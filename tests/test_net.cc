@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -3528,6 +3529,33 @@ void test_module_files() {
     }
 }
 
+// import() goes on while the files come; they come side by side, and each one once
+void test_import_without_waiting() {
+    std::mutex lock;
+    std::map<std::string, int> asked;
+    TestServer srv([&](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4), js = "Content-Type: text/javascript\r\n";
+        {
+            const std::lock_guard<std::mutex> hold(lock);
+            ++asked[path];
+        }
+        if (path == "/page") return html("<script>const t = performance.now(), a = import('/a.js'), b = import('/a.js'), c = import('/c.js'); console.log('at once ' + (performance.now() - t < 150));"
+                                         "Promise.all([a, b, c, import('/gone.js').catch(e => e.name)]).then(([a, b, c, d]) => { console.log([a === b, a.value, c.value, d].join()); console.log('ended'); });</script>");
+        if (path == "/gone.js") return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (path == "/a.js") return http_ok("import { x } from './x.js'; import { y } from './y.js'; export const value = x + y;", js);
+        if (path == "/c.js") return http_ok("import { x } from './x.js'; export const value = x * 10;", js);
+        return http_ok("export const x = 1, y = 2;", js);
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nended\n");
+    CHECK(line_in(got, "at once true"));
+    CHECK(line_in(got, "true,3,10,TypeError"));
+    for (const char* path : {"/a.js", "/c.js", "/x.js", "/y.js", "/gone.js"}) CHECK(asked[path] == 1);
+}
+
 // eval(), the constructors of functions and timers with a string need 'unsafe-eval'; functions do not
 void test_eval_policy() {
     struct Case { const char* policy; bool allowed; bool wasm = false; };
@@ -5365,6 +5393,7 @@ void run_net_tests() {
     test_worker_policy();
     test_import();
     test_module_files();
+    test_import_without_waiting();
     test_eval_policy();
     test_worker_waits();
     test_csp_after_redirects();

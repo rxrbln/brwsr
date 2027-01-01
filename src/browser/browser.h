@@ -901,8 +901,10 @@ private:
     bool  _zoom_animating = false;
 
     HttpClient _http;
-    FetchQueue _js_fetches{[this](const HttpRequest& req, CancelToken cancel, const HttpBodySink* sink) { return _http.fetch_for_page(req, 20, cancel, sink); },
-                           256, 6, [this](const Url& url) { return _http.has_h2_session(url); }};
+    FetchQueue _js_fetches{[this](const HttpRequest& req, CancelToken cancel, const HttpBodySink* sink) {
+        if (req.policy.destination == RequestDestination::Script) return HttpResponse(*_http.fetch_shared(req, 20, cancel)); // it may be on its way already
+        return _http.fetch_for_page(req, 20, cancel, sink);
+    }, 256, 6, [this](const Url& url) { return _http.has_h2_session(url); }};
     std::shared_ptr<FontEngine> _fonts_holder;
     FontEngine& _fonts;
     JsEngine   _js;
