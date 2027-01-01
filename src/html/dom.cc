@@ -657,8 +657,8 @@ void Node::set_connected_recursive(bool val) {
                 if (is_resource_node(n)) n->owner_doc->resources_dirty = true;
             }
             if (n->owner_doc && n->owner_doc->selector_deps) n->owner_doc->selector_deps->connection_changed(*n);
+            for (size_t i = n->children.size(); i-- > 0;) work.push_back(n->children[i].get()); // in tree order, as scripts run
             if (n->shadow_root) work.push_back(n->shadow_root.get());
-            for (const auto& ch : n->children) work.push_back(ch.get());
         }
         if (work.empty()) break;
         n = work.back();
