@@ -25,7 +25,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ### Loading
 - [ ] **rakuten, 35 s:** 18 s are requests one after the other on the main thread (scripts put in by scripts, scripts and pictures of frames). They should be fetched in parallel. 27 % of the computing is layout and style asked for by scripts.
 - [ ] kick.com, 21.6 s without a window, 17 s of it computing (compiling scripts and WebAssembly, styles). Not measured with a window.
-- [ ] 300 small `fetch()` one after the other take 55 ms, 44 before bodies came in parts (middle of 9 runs): head and end are two events.
 - [ ] `ArrayBuffer.prototype.transfer()` of rivr copies the bytes, byte streams call it for each part.
 - [ ] [checked] Requests that are silent for 10 s are ended (`kIdleStallMs`, `http.cc`). Breaks long polling.
 - [ ] `new WebSocket()` holds up the main thread while it connects: 370 to 760 ms, four times on kick.com.
