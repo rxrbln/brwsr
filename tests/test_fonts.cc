@@ -525,7 +525,7 @@ void test_runs_on_page() {
     ComputedStyle right = box->style;
     right.direction = Direction::Rtl;
     const FieldText turned(*b.document()->get_element_by_id("r"), right, fonts, 200);
-    CHECK(turned.flow().direction == TextDirection::FromRight && near(turned.x_of(5) - turned.lines[0].x, 0, 0.1f) && near(turned.x_of(1) - turned.lines[0].x, 26.6f, 0.1f));
+    CHECK(turned.flow(0).direction == TextDirection::FromRight && near(turned.x_of(5) - turned.lines[0].x, 0, 0.1f) && near(turned.x_of(1) - turned.lines[0].x, 26.6f, 0.1f));
 }
 
 void test_fonts_on_page() {

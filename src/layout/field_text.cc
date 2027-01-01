@@ -7,6 +7,7 @@
 #include "core/str.h"
 #include "html/form_values.h"
 #include "layout/layout.h"
+#include "unicode/bidi.h"
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +30,14 @@ FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fon
     if (!_masked) shown = apply_text_transform(std::move(shown), _st.text_transform);
     _changed = !placeholder && shown != _value;
 
+    if (_st.unicode_bidi == UnicodeBidi::Plaintext)
+        for (size_t from = 0;;) {
+            _plaintext.push_back({from, utf8::first_strong(std::string_view(shown).substr(from)) == utf8::Direction::Right});
+            const size_t nl = many ? shown.find('\n', from) : std::string::npos;
+            if (nl == std::string::npos) break;
+            from = nl + 1;
+        }
+
     const bool wraps = many && _st.white_space != WhiteSpace::Pre && _st.white_space != WhiteSpace::NoWrap && !ascii_ieq(field.attr("wrap"), "off");
     for (size_t from = 0;;) {
         const size_t nl = many ? shown.find('\n', from) : std::string::npos;
@@ -38,10 +47,18 @@ FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fon
         if (nl == std::string::npos) break;
         from = nl + 1;
     }
-    const float part = _st.text_align == TextAlign::Center ? 0.5f : _st.text_align == TextAlign::Right ? 1.0f : 0.0f;
-    for (Line& line : lines) line.x = std::max(0.0f, width - line.w) * part;
-    lines[0].x = _indent + std::max(0.0f, width - _indent - lines[0].w) * part;
-    _empty_x = _indent + std::max(0.0f, width - _indent) * part;
+    for (Line& line : lines) {
+        const bool right = from_right(line.from);
+        const TextAlign align = used_text_align(_st.text_align, right ? Direction::Rtl : Direction::Ltr);
+        const float part = align == TextAlign::Center ? 0.5f : align == TextAlign::Right ? 1.0f : 0.0f, indent = &line == &lines[0] ? _indent : 0.0f, left = right ? 0.0f : indent;
+        line.x = left + std::max(0.0f, width - indent - line.w) * part;
+        if (&line == &lines[0]) _empty_x = left + std::max(0.0f, width - indent) * part;
+    }
+}
+
+bool FieldText::from_right(size_t at) const {
+    if (_plaintext.empty()) return _st.direction == Direction::Rtl;
+    return std::prev(std::upper_bound(_plaintext.begin() + 1, _plaintext.end(), at, [](size_t a, const auto& p) { return a < p.first; }))->second;
 }
 
 float FieldText::widest() const {
@@ -53,7 +70,7 @@ float FieldText::widest() const {
 float FieldText::measure(size_t from, size_t to, float at) const {
     const auto width = [&](std::string_view text) {
         if (text.empty()) return 0.0f;
-        const float w = _fonts.measure_text(text, _st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get(), flow());
+        const float w = _fonts.measure_text(text, _st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get(), flow(from));
         return _st.spacing().any() ? std::max(0.0f, w + _st.spacing().of(text)) : w;
     };
     std::string_view text = std::string_view(shown).substr(from, to - from);
@@ -86,13 +103,13 @@ std::vector<FieldText::Part> FieldText::parts_of(size_t line) const {
     return out;
 }
 
-TextFont FieldText::font() const {
-    return {_st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get(), _st.spacing(), flow()};
+TextFont FieldText::font(size_t at) const {
+    return {_st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get(), _st.spacing(), flow(at)};
 }
 
 float FieldText::place(size_t line, size_t at) const {
     for (const Part& p : parts_of(line))
-        if (at >= p.from && at <= p.to) return p.x + _fonts.text_x(std::string_view(shown).substr(p.from, p.to - p.from), at - p.from, font());
+        if (at >= p.from && at <= p.to) return p.x + _fonts.text_x(std::string_view(shown).substr(p.from, p.to - p.from), at - p.from, font(p.from));
     return lines[line].x + from_start(lines[line], at); // at a tab
 }
 
@@ -191,10 +208,10 @@ size_t FieldText::position_in(size_t index, float x) const {
     for (const Part& p : parts_of(index)) {
         const std::string_view text = std::string_view(shown).substr(p.from, p.to - p.from);
         if (x >= p.x && x < p.x + p.w) {
-            at = p.from + _fonts.text_at(text, x - p.x, font());
+            at = p.from + _fonts.text_at(text, x - p.x, font(p.from));
             break;
         }
-        const size_t end = p.from + _fonts.text_at(text, x - p.x, font());
+        const size_t end = p.from + _fonts.text_at(text, x - p.x, font(p.from));
         nearer(end, x < p.x ? p.x : p.x + p.w);
     }
     for (size_t tab = line.from; (tab = shown.find('\t', tab)) < line.to; ++tab) nearer(tab, place(index, tab)), nearer(tab + 1, place(index, tab + 1));
@@ -225,7 +242,7 @@ std::vector<Rect> FieldText::marks(size_t from, size_t to) const {
         std::vector<Rect> row;
         for (const Part& p : parts_of(i)) {
             if (p.to <= a || p.from >= b) continue;
-            for (const auto& [l, r] : _fonts.text_parts(std::string_view(shown).substr(p.from, p.to - p.from), std::max(a, p.from) - p.from, std::min(b, p.to) - p.from, font()))
+            for (const auto& [l, r] : _fonts.text_parts(std::string_view(shown).substr(p.from, p.to - p.from), std::max(a, p.from) - p.from, std::min(b, p.to) - p.from, font(p.from)))
                 row.push_back({p.x + l, y, r - l, line_h});
         }
         for (size_t tab = a; (tab = shown.find('\t', tab)) < b; ++tab) row.push_back({place(i, tab), y, from_start(line, tab + 1) - from_start(line, tab), line_h});

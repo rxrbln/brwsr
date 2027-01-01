@@ -6,6 +6,7 @@
 #include "layout/columns.h"
 #include "layout/field_text.h"
 #include "layout/space3d.h"
+#include "unicode/bidi.h"
 #include "unicode/text.h"
 #include "core/memory_profile.h"
 #include "core/stack.h"
@@ -571,6 +572,7 @@ struct DeferredOof {
     const Node* node = nullptr;
     float       static_dx = 0.0f; // static position offset relative to parent's content_box.x
     float       static_dy = 0.0f; // static position offset relative to parent's content_box.y
+    bool        right = false;    // static_dx is where its right edge is: the parent goes from right to left
 };
 
 struct PendingOof {
@@ -578,6 +580,7 @@ struct PendingOof {
     const Node*          node = nullptr;
     float                static_dx = 0.0f;
     float                static_dy = 0.0f;
+    bool                 right = false; // as in DeferredOof
 };
 
 struct SubgridTracks {
@@ -1087,6 +1090,9 @@ struct LayoutCtx {
         if (!own) m->white_space = WhiteSpace::Pre, m->text_transform = TextTransform::None;
         m->display = Display::Inline;
         m->has_content = true;
+        m->unicode_bidi = UnicodeBidi::Isolate;
+        const bool rtl = m->direction == Direction::Rtl;
+        Length &before = rtl ? m->margin.right : m->margin.left, &after = rtl ? m->margin.left : m->margin.right;
         if (own && own->has_content) {
             m->content = own->content;
             m->content_parts = own->content_parts;
@@ -1098,16 +1104,16 @@ struct LayoutCtx {
             }
         } else if (const auto img = st.list_image ? images.find(*st.list_image) : images.end(); img != images.end() && img->second && img->second->has_content()) {
             m->content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(1, ComputedStyle::ContentPart{{}, *st.list_image});
-            m->margin.right = Length::px(7.0f);
+            after = Length::px(7.0f);
         } else if (st.list_style == ListStyle::None) {
             return nullptr;
         } else {
             m->content = list_marker_text(list_ordinal(item), st);
             if (st.list_style < ListStyle::DisclosureOpen) {
-                m->margin.left = Length::px(-1.0f);
-                m->margin.right = Length::px(std::floor((symbol_offset(*m) + 1.0f) * 0.5f) + 2.0f + m->font_size - measure_text_spaced(m->content, *m));
+                before = Length::px(-1.0f);
+                after = Length::px(std::floor((symbol_offset(*m) + 1.0f) * 0.5f) + 2.0f + m->font_size - measure_text_spaced(m->content, *m));
             } else if (st.list_style < ListStyle::Decimal) {
-                m->margin.right = Length::px(m->font_size * 0.4f);
+                after = Length::px(m->font_size * 0.4f);
             }
         }
         text_lines_of.emplace(m.get(), TextLines{}); // markers have none
@@ -1627,7 +1633,7 @@ struct LayoutCtx {
         const ComputedStyle* pseudo = nullptr; // generated content of the node
         std::string text;
         std::unique_ptr<LayoutBox> box;
-        float w = 0.0f;       // Open, Close: margin, border and padding of that side
+        float w = 0.0f;       // Open, Close: margin, border and padding of that end
         float shift = 0.0f;   // of the baseline, upwards from that of the block
         VerticalAlign valign = VerticalAlign::Baseline; // Top and Bottom only: aligned to the line
         float opacity = 1.0f;
@@ -1638,13 +1644,14 @@ struct LayoutCtx {
         bool lasting = false; // Open: whatever the style is
         std::shared_ptr<std::vector<PendingOof>> pending; // Open: absolute boxes that the element contains
         DividedInline* divided = nullptr; // Open: blocks interrupt the element
+        std::vector<LayoutBox*> parts{}; // Open: its boxes, from left to right as if all lines were one
     };
 
     // CSS 2.1 9.2.1.1: an inline element with blocks in it. Its lines are above, between and below them, in groups of their own
     struct DividedInline {
         InlinePiece open; // stands for the element in the groups that it goes on in
         DividedInline* outer = nullptr;
-        float right = 0.0f, opacity = 1.0f; // the edge at its end; of the text inside
+        float end = 0.0f, opacity = 1.0f; // the edge at its end; of the text inside
         bool closed = false;
         LayoutBox* part = nullptr;  // around the blocks since the last line
         LayoutBox* last = nullptr;  // of its boxes
@@ -1827,6 +1834,9 @@ struct LayoutCtx {
                std::max(0.0f, len(left ? st.padding.left : st.padding.right, avail_w, st.font_size));
     }
 
+    float start_edge(const ComputedStyle& st, float avail_w) const { return inline_edge(st, st.direction != Direction::Rtl, avail_w); }
+    float end_edge(const ComputedStyle& st, float avail_w) const { return inline_edge(st, st.direction == Direction::Rtl, avail_w); }
+
     // CSS Sizing 3 5.2.1: the margins of both sides in the width of a parent that depends on its content, where a percentage is of nothing
     float margins_w(const ComputedStyle& st) const {
         return (st.margin.left.is_auto() ? 0.0f : len(st.margin.left, 0.0f, st.font_size)) + (st.margin.right.is_auto() ? 0.0f : len(st.margin.right, 0.0f, st.font_size));
@@ -1889,11 +1899,11 @@ struct LayoutCtx {
         float above = 0.0f, below = 0.0f;
         text_extent(pst, above, below);
         shift += baseline_shift(pst, parent, above, below);
-        const float left = inline_edge(pst, true, avail_w), right = inline_edge(pst, false, avail_w);
-        const bool boxes = needs_inline_box(pst), edges = boxes || left != 0.0f || right != 0.0f;
+        const float start = start_edge(pst, avail_w), end = end_edge(pst, avail_w);
+        const bool boxes = needs_inline_box(pst), edges = boxes || start != 0.0f || end != 0.0f || pst.unicode_bidi != UnicodeBidi::Normal;
         if (edges) {
             InlinePiece& p = add(InlinePiece::Kind::Open);
-            p.w = left;
+            p.w = start;
             p.boxes = boxes;
         }
         auto add_text = [&](const std::string& text) {
@@ -1909,7 +1919,7 @@ struct LayoutCtx {
                 p.box = std::move(img);
             }
         }
-        if (edges) add(InlinePiece::Kind::Close).w = right;
+        if (edges) add(InlinePiece::Kind::Close).w = end;
     }
 
     // CSS Pseudo 4 2.2: ::first-letter for the next text, and the element that it belongs to
@@ -1960,14 +1970,14 @@ struct LayoutCtx {
                 if (letter.float_mode != FloatMode::None && float_sink && &float_sink->pieces == &out) {
                     float_sink->place_float(stand_in_for(first_letter_of, letter, StandIn::Letter, false, txt.substr(from, to - from)));
                 } else {
-                    const float left = inline_edge(letter, true, avail_w), right = inline_edge(letter, false, avail_w);
-                    const bool edges = needs_inline_box(letter) || left != 0.0f || right != 0.0f;
+                    const float start = start_edge(letter, avail_w), end = end_edge(letter, avail_w);
+                    const bool edges = needs_inline_box(letter) || start != 0.0f || end != 0.0f;
                     float up = 0.0f, down = 0.0f;
                     text_extent(letter, up, down);
                     const size_t begin = out.size();
-                    if (edges) add(InlinePiece::Kind::Open, pnode, letter).w = left;
+                    if (edges) add(InlinePiece::Kind::Open, pnode, letter).w = start;
                     add(InlinePiece::Kind::Text, pnode, letter).text = txt.substr(from, to - from);
-                    if (edges) add(InlinePiece::Kind::Close, pnode, letter).w = right;
+                    if (edges) add(InlinePiece::Kind::Close, pnode, letter).w = end;
                     for (size_t i = begin; i < out.size(); ++i) out[i].shift += baseline_shift(letter, pst, up, down);
                 }
                 txt.erase(0, to);
@@ -2009,16 +2019,16 @@ struct LayoutCtx {
         text_extent(st, above, below);
         shift += baseline_shift(st, parent, above, below);
         const bool boxed = needs_inline_box(st);
-        const float left = inline_edge(st, true, avail_w), right = inline_edge(st, false, avail_w);
+        const float start = start_edge(st, avail_w), end = end_edge(st, avail_w);
         std::vector<const Node*> chs;
         collect_flow_children(node, chs);
         // With text alone the places of the runs are enough
         const bool lasting = chs.empty() || !std::all_of(chs.begin(), chs.end(), [](const Node* ch) { return ch->is_text(); }), boxes = boxed || lasting;
-        const bool edges = boxes || left != 0.0f || right != 0.0f;
+        const bool edges = boxes || start != 0.0f || end != 0.0f || st.unicode_bidi != UnicodeBidi::Normal;
         std::shared_ptr<std::vector<PendingOof>> pending;
         if (edges) {
             InlinePiece& p = add(InlinePiece::Kind::Open, node, st);
-            p.w = left;
+            p.w = start;
             p.boxes = boxes;
             p.lasting = lasting;
             if (st.position != Position::Static) p.pending = pending = std::make_shared<std::vector<PendingOof>>();
@@ -2030,7 +2040,7 @@ struct LayoutCtx {
         for (const Node* ch : chs) collect_inline_pieces(ch, out, avail_w, containing_h, shift, valign, inner);
         if (st.after_style) collect_pseudo(node, *st.after_style, st, true, out, avail_w, containing_h, shift, valign, inner);
         cur_pending_abs = saved;
-        if (edges) add(InlinePiece::Kind::Close, node, st).w = right;
+        if (edges) add(InlinePiece::Kind::Close, node, st).w = end;
     }
 
     // Replaced elements and controls are atomic even with display: inline
@@ -2039,8 +2049,10 @@ struct LayoutCtx {
                                    n->tag == "button" || n->tag == "input" || n->tag == "select" || n->tag == "textarea");
     }
 
-    float measure_text_spaced(std::string_view text, const ComputedStyle& st) const {
-        float w = measure_text_fast(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+    float measure_text_spaced(std::string_view text, const ComputedStyle& st, TextFlow flow = {}) const {
+        const bool turned = flow.direction == TextDirection::Rtl || flow.joins_before || flow.joins_after;
+        float w = turned ? fonts.measure_text(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get(), flow)
+                         : measure_text_fast(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
         if (st.spacing().any()) w = std::max(0.0f, w + st.spacing().of(text));
         return w;
     }
@@ -2115,7 +2127,7 @@ struct LayoutCtx {
     float tab_width(const ComputedStyle& st, float from) const { return brwsr::tab_width(st, space_width(st), from); }
 
     // Kerning of the space and the letter that meet at `at`, which the widths of the tokens lack
-    float space_kern(std::string_view text, size_t at, const ComputedStyle& st) const {
+    float space_kern(std::string_view text, size_t at, const ComputedStyle& st, TextDirection dir = TextDirection::Auto) const {
         if (at == 0 || at >= text.size() || st.font_size <= 0.0f) return 0.0f;
         const AsciiMetricsSnapshot& snap = get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
         if (!snap.has_kern) return 0.0f;
@@ -2124,11 +2136,11 @@ struct LayoutCtx {
         const char *p = text.data() + from, *q = text.data() + at, *const end = text.data() + text.size();
         const uint32_t a = utf8::take_wtf(p, end), b = utf8::take_wtf(q, end);
         if (a < 32u || b < 32u) return 0.0f;
-        if (snap.fast_kern && snap.ascii_kern_fu && a < 128u && b < 128u) {
+        if (dir != TextDirection::Rtl && snap.fast_kern && snap.ascii_kern_fu && a < 128u && b < 128u) {
             const int16_t k = (*snap.ascii_kern_fu)[static_cast<size_t>(a - 32u) * 96u + static_cast<size_t>(b - 32u)];
             if (k != kMayJoin) return static_cast<float>(k) * snap.kern_scale;
         }
-        return fonts.kerning(a, b, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+        return fonts.kerning(a, b, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get(), {dir});
     }
 
     // Width of a line of text that begins `from` the edge, as the sum of the tokens that the line builder places
@@ -2211,6 +2223,12 @@ struct LayoutCtx {
         float space_w = 0.0f;
         bool dropped = false;
         bool tab = false;
+        bool edge = true;     // Open, Close: the element begins or ends on this side, and does not go on elsewhere
+        bool hanging = false; // spaces at the end of the line
+        size_t at = 0;        // of the text in LineOrder::text
+        size_t seq = 0;       // its place in the text of the line, if that has an order
+        size_t added = 0;     // bytes of a hyphen or an ellipsis, which are not in the text
+        bool cut = false;     // those of an ellipsis
         bool is_text() const { return kind == InlinePiece::Kind::Text; }
         bool is_content() const { return kind == InlinePiece::Kind::Text || kind == InlinePiece::Kind::Box; }
     };
@@ -2219,10 +2237,255 @@ struct LayoutCtx {
         float skip = 0.0f; // room above, to get past floats
         float clear = -1e9f; // a <br> ends the line below the floats
         float lead = 0.0f, tail = 0.0f; // edges that box-decoration-break: clone adds
+        size_t part = 0;     // of LineOrder::parts
         std::vector<LineItem> items;
         float width() const { float w = 0.0f; for (const auto& it : items) w += it.w; return w; }
         bool has_content() const { return std::any_of(items.begin(), items.end(), [](const LineItem& it) { return it.is_content(); }); }
     };
+
+    // How UAX 9 orders the lines of a group. Only for groups with something that goes from right to left
+    struct LineOrder {
+        struct Part { size_t from; utf8::Paragraph text; };     // up to a forced break
+        struct Stretch { const InlinePiece* piece; size_t from, at; }; // where the text of a piece is from `from` on
+        std::string text;            // with the control characters that unicode-bidi means (CSS Writing Modes 3 2.4.2)
+        std::vector<Stretch> stretches;
+        std::vector<Part> parts;
+        std::vector<InlinePiece*> open; // elements that go on in the next line
+
+        TextFlow flow(size_t at, size_t size) const {
+            const Part& p = *std::prev(std::upper_bound(parts.begin() + 1, parts.end(), at, [](size_t a, const Part& b) { return a < b.from; }));
+            return text_flow(std::string_view(text).substr(p.from), at - p.from, at - p.from + size, (p.text.level(at - p.from) & 1u) != 0);
+        }
+        bool right(size_t part) const { return parts[std::min(part, parts.size() - 1)].text.base() != 0; }
+    };
+
+    static bool clones_edges(const InlinePiece& p) {
+        const std::string* v = (p.boxes || p.kind == InlinePiece::Kind::Close) && !p.divided && p.style ? p.style->svg.find("box-decoration-break") : nullptr;
+        return v && *v == "clone";
+    }
+
+    // Null if all of it goes from left to right. `plain`: the text is ASCII
+    __attribute__((noinline)) static std::unique_ptr<LineOrder> line_order(const ComputedStyle& ps, const std::vector<InlinePiece>& pieces, const Divided* carried, bool plain) {
+        using Kind = InlinePiece::Kind;
+        const auto turned = [](const ComputedStyle& st) { return st.direction == Direction::Rtl; };
+        if (!turned(ps) && !(carried && std::any_of(carried->carried.begin(), carried->carried.end(), [&](const DividedInline* d) { return turned(*d->open.style); })) &&
+            std::none_of(pieces.begin(), pieces.end(), [&](const InlinePiece& p) { return turned(*p.style) || (!plain && p.kind == Kind::Text && !utf8::data::all_left(p.text.data(), p.text.size())); }))
+            return nullptr;
+        struct Marks { std::string_view ltr, rtl, end; };
+        static constexpr Marks kMarks[] = {{"", "", ""}, {"\u202A", "\u202B", "\u202C"}, {"\u2066", "\u2067", "\u2069"}, {"\u202D", "\u202E", "\u202C"},
+                                           {"\u2066\u202D", "\u2067\u202E", "\u202C\u2069"}, {"\u2068", "\u2068", "\u2069"}};
+        auto made = std::make_unique<LineOrder>();
+        LineOrder& o = *made;
+        std::vector<const ComputedStyle*> in; // the elements that are open
+        if (ps.unicode_bidi == UnicodeBidi::Override || ps.unicode_bidi == UnicodeBidi::IsolateOverride) in.push_back(&ps);
+        if (carried) for (DividedInline* d : carried->carried) {
+            in.push_back(d->open.style);
+            o.open.push_back(&d->open);
+        }
+        const auto marks = [](const ComputedStyle& st) -> const Marks& { return kMarks[static_cast<size_t>(st.unicode_bidi)]; };
+        const auto begin = [&](const ComputedStyle& st) { o.text += turned(st) ? marks(st).rtl : marks(st).ltr; };
+        std::vector<size_t> starts{0};
+        for (const ComputedStyle* st : in) begin(*st);
+        const auto forced_break = [&] {
+            for (size_t i = in.size(); i-- > 0;) o.text += marks(*in[i]).end;
+            o.text += '\n';
+            starts.push_back(o.text.size());
+            for (const ComputedStyle* st : in) begin(*st);
+        };
+        for (const InlinePiece& p : pieces) {
+            if (p.kind == Kind::Close && !in.empty()) {
+                o.stretches.push_back({&p, 0, o.text.size()});
+                o.text += marks(*in.back()).end;
+                in.pop_back();
+                continue;
+            }
+            if (p.kind == Kind::Open) {
+                in.push_back(p.style);
+                begin(*p.style);
+            }
+            o.stretches.push_back({&p, 0, o.text.size()});
+            if (p.kind == Kind::Box) o.text += "\uFFFC";
+            else if (p.kind == Kind::Br) forced_break();
+            if (p.kind != Kind::Text) continue;
+            const bool breaks = p.style->white_space != WhiteSpace::Normal && p.style->white_space != WhiteSpace::NoWrap;
+            for (size_t i = 0; i < p.text.size();) {
+                const size_t nl = breaks ? p.text.find('\n', i) : std::string::npos;
+                o.text.append(p.text, i, nl == std::string::npos ? nl : nl - i);
+                if (nl == std::string::npos) break;
+                forced_break();
+                i = nl + 1;
+                o.stretches.push_back({&p, i, o.text.size()});
+            }
+        }
+        const utf8::Direction base = ps.unicode_bidi == UnicodeBidi::Plaintext ? utf8::Direction::Auto : turned(ps) ? utf8::Direction::Right : utf8::Direction::Left;
+        o.parts.reserve(starts.size());
+        for (size_t i = 0; i < starts.size(); ++i) {
+            const size_t to = i + 1 < starts.size() ? starts[i + 1] : o.text.size();
+            o.parts.push_back({starts[i], utf8::Paragraph(std::string_view(o.text).substr(starts[i], to - starts[i]), base)});
+        }
+        return made;
+    }
+
+    // Puts the items of a line in the order in which they are seen. An element has several parts if other text is between them
+    __attribute__((noinline)) void order_line(BuiltLine& bl, LineOrder& o, float containing_w) const {
+        using Kind = InlinePiece::Kind;
+        constexpr size_t kNone = SIZE_MAX;
+        const LineOrder::Part& part = o.parts[std::min(bl.part, o.parts.size() - 1)];
+        const bool base = part.text.base() != 0;
+        struct Scope { InlinePiece* piece; size_t outer; bool starts, ends, used; size_t first, last; }; // an element on this line; first, last: in `seen`
+        struct Seg { LineItem* item; size_t from, to, scope, run; bool hangs, end; };
+        std::vector<Scope> scopes;
+        std::vector<Seg> segs;
+        size_t cur = kNone;
+        for (InlinePiece* p : o.open) {
+            scopes.push_back({p, cur, false, false, false, kNone, 0});
+            cur = scopes.size() - 1;
+        }
+        const auto add = [&](LineItem* it, size_t from, size_t to, bool hangs = false, bool end = true) {
+            segs.push_back({it, from, to, cur, 0, hangs, end});
+            for (size_t s = cur; s != kNone && !scopes[s].used; s = scopes[s].outer) scopes[s].used = true;
+        };
+        LineItem* br = nullptr;
+        for (LineItem& it : bl.items) {
+            if (it.kind == Kind::Open) {
+                scopes.push_back({it.piece, cur, true, false, false, kNone, 0});
+                cur = scopes.size() - 1;
+            } else if (it.kind == Kind::Close) {
+                if (cur == kNone) continue;
+                if (!scopes[cur].used) add(nullptr, 0, 0);
+                scopes[cur].ends = true;
+                cur = scopes[cur].outer;
+            } else if (it.kind == Kind::Box) {
+                add(&it, it.at, it.at + 3);
+            } else if (it.kind == Kind::Br) {
+                br = &it;
+            } else if (it.kind == Kind::Oof) {
+                add(&it, 0, 0);
+            } else if (it.is_text()) {
+                const size_t to = it.at + it.run.text.size() - it.added, n = it.run.hang > 0.0f ? hanging_spaces(it) : 0;
+                if (to - n > it.at || n == 0) add(&it, it.at, to - n, false, n == 0);
+                if (n > 0) add(&it, to - n, to, true);
+            }
+        }
+        o.open.clear();
+        if (cur != kNone && !scopes[cur].used) add(nullptr, 0, 0);
+        for (size_t s = cur; s != kNone; s = scopes[s].outer) o.open.insert(o.open.begin(), scopes[s].piece);
+
+        // The runs of the line, and the segments cut where the direction changes
+        size_t lo = kNone, hi = 0;
+        for (const Seg& g : segs) if (g.to > g.from) lo = std::min(lo, g.from), hi = std::max(hi, g.to);
+        std::vector<utf8::Paragraph::Run> runs;
+        if (lo < hi) part.text.line(lo - part.from, hi - part.from, [&](const utf8::Paragraph::Run& r) { runs.push_back(r); });
+        if (runs.empty()) runs.push_back({0, 0, part.text.base()});
+        std::vector<size_t> by_text(runs.size());
+        for (size_t i = 0; i < runs.size(); ++i) by_text[i] = i;
+        std::sort(by_text.begin(), by_text.end(), [&](size_t a, size_t b) { return runs[a].from < runs[b].from; });
+        std::vector<Seg> cut;
+        std::vector<std::pair<size_t, size_t>> of_run(runs.size()); // range of `cut`
+        size_t k = 0;
+        const auto push = [&](Seg g) {
+            g.run = by_text[k];
+            auto& range = of_run[g.run];
+            if (range.first == range.second) range.first = cut.size();
+            cut.push_back(g);
+            range.second = cut.size();
+        };
+        for (Seg g : segs) {
+            while (g.to > g.from) {
+                while (k + 1 < by_text.size() && g.from - part.from >= runs[by_text[k]].to) ++k;
+                const size_t end = k + 1 < by_text.size() ? std::min(g.to, runs[by_text[k]].to + part.from) : g.to;
+                if (end == g.to) break;
+                Seg first = g;
+                first.to = end;
+                first.end = false;
+                push(first);
+                g.from = end;
+            }
+            push(g);
+        }
+        std::vector<const Seg*> seen;
+        seen.reserve(cut.size());
+        for (size_t i = 0; i < runs.size(); ++i) {
+            const auto [a, b] = of_run[i];
+            for (size_t j = a; j < b; ++j) seen.push_back(&cut[runs[i].right() ? b - 1 - (j - a) : j]);
+        }
+        for (size_t i = 0; i < seen.size(); ++i)
+            for (size_t s = seen[i]->scope; s != kNone; s = scopes[s].outer) {
+                if (scopes[s].first == kNone) scopes[s].first = i;
+                scopes[s].last = i;
+            }
+
+        std::vector<LineItem> out;
+        std::vector<size_t> open, path;
+        const auto edge = [&](size_t s, size_t i, bool left) {
+            const Scope& e = scopes[s];
+            const bool at_start = left == (e.piece->style->direction != Direction::Rtl);
+            LineItem it;
+            it.kind = left ? Kind::Open : Kind::Close;
+            it.piece = e.piece;
+            it.edge = i == (left ? e.first : e.last) && ((at_start ? e.starts : e.ends) || clones_edges(*e.piece));
+            it.w = it.edge ? inline_edge(*e.piece->style, left, containing_w) : 0.0f;
+            it.seq = kNone;
+            const auto inside = [&](size_t at) {
+                while (at != kNone && at != s) at = scopes[at].outer;
+                return at == s;
+            };
+            for (size_t j = i; left && j < seen.size() && inside(seen[j]->scope); ++j) it.seq = std::min(it.seq, static_cast<size_t>(seen[j] - cut.data()));
+            out.push_back(std::move(it));
+        };
+        LineItem dots;
+        for (size_t i = 0; i < seen.size(); ++i) {
+            const Seg& g = *seen[i];
+            path.clear();
+            for (size_t s = g.scope; s != kNone; s = scopes[s].outer) path.push_back(s);
+            std::reverse(path.begin(), path.end());
+            size_t same = 0;
+            while (same < open.size() && same < path.size() && open[same] == path[same]) ++same;
+            for (; open.size() > same; open.pop_back()) edge(open.back(), i - 1, false);
+            for (; open.size() < path.size(); open.push_back(path[open.size()])) edge(path[open.size()], i, true);
+            if (!g.item) continue;
+            const LineItem& from = *g.item;
+            if (!from.is_text()) {
+                out.push_back(std::move(*g.item));
+                out.back().seq = static_cast<size_t>(seen[i] - cut.data());
+                continue;
+            }
+            const bool right = runs[g.run].right(), apart = g.end && from.cut && right != base;
+            const size_t added = g.end && !apart ? from.added : 0, whole = from.at + from.run.text.size() - from.added;
+            LineItem it = from;
+            it.hanging = g.hangs;
+            it.seq = static_cast<size_t>(seen[i] - cut.data());
+            if (!g.hangs) it.run.hang = 0.0f;
+            it.run.text = from.run.text.substr(g.from - from.at, g.to - g.from);
+            if (added) it.run.text.append(from.run.text, from.run.text.size() - added);
+            it.run.flow = text_flow(std::string_view(o.text).substr(part.from), g.from - part.from, g.to - part.from, right);
+            if (apart) {
+                dots = it;
+                dots.run.text = from.run.text.substr(from.run.text.size() - from.added);
+                dots.run.flow = text_flow(dots.run.text, 0, dots.run.text.size(), base);
+                dots.w = measure_run(dots.run.text, dots.run);
+            }
+            if (g.from != from.at || g.to != whole || apart || it.run.flow.joins_before || it.run.flow.joins_after) it.w = measure_run(it.run.text, it.run);
+            out.push_back(std::move(it));
+        }
+        while (!open.empty()) {
+            edge(open.back(), seen.size() - 1, false);
+            open.pop_back();
+        }
+        if (dots.piece) out.insert(base ? out.begin() : out.end(), std::move(dots));
+        if (br) out.insert(base ? out.begin() : out.end(), std::move(*br));
+        bl.items = std::move(out);
+        bl.lead = bl.tail = 0.0f;
+    }
+
+    // Text of one line that is not in a paragraph; from right to left it begins on the right side of its rectangle
+    void set_line(InlineRun& run, Direction dir) const {
+        run.flow = {dir == Direction::Rtl ? TextDirection::FromRight : TextDirection::FromLeft};
+        if (dir != Direction::Rtl) return;
+        const float w = measure_run(run.text, run);
+        run.rect.x += run.rect.w - w;
+        run.rect.w = w;
+    }
 
     float measure_run(std::string_view text, const InlineRun& run) const { return brwsr::measure_run(text, run, fonts); }
 
@@ -2236,6 +2499,7 @@ struct LayoutCtx {
     // CSS Text 3 6.4: a run for each word with the space behind it, `left` spaces get more. Returns the width of them all
     float push_justified(const InlineRun& all, float more_space, std::ptrdiff_t& left, std::vector<InlineRun>& out) const {
         const std::string_view text = all.text;
+        const size_t first = out.size();
         float x = all.rect.x, spaces = 0.0f;
         for (size_t i = 0; i < text.size();) {
             const size_t space = left > 0 ? text.find(' ', i) : std::string_view::npos, end = space == std::string_view::npos ? text.size() : space + 1;
@@ -2250,10 +2514,14 @@ struct LayoutCtx {
             } else {
                 run.rect.w = std::max(0.0f, all.rect.x + all.rect.w + spaces - x);
             }
+            run.flow.joins_before = i == 0 && all.flow.joins_before;
+            run.flow.joins_after = end == text.size() && all.flow.joins_after;
             x += run.rect.w;
             out.push_back(std::move(run));
             i = end;
         }
+        if (all.flow.direction == TextDirection::Rtl) // the first word is on the right
+            for (size_t i = first; i < out.size(); ++i) out[i].rect.x = 2.0f * all.rect.x + all.rect.w + spaces - out[i].rect.x - out[i].rect.w;
         return all.rect.w + spaces;
     }
 
@@ -2282,6 +2550,8 @@ struct LayoutCtx {
                     it.run.text.resize(bounds.empty() ? 0 : bounds[lo]);
                     while (!it.run.text.empty() && it.run.text.back() == ' ') it.run.text.pop_back();
                     it.run.text += ell;
+                    it.added = ell.size();
+                    it.cut = true;
                     it.w = measure_run(it.run.text, it.run);
                     break;
                 }
@@ -2317,6 +2587,30 @@ struct LayoutCtx {
         return extent - (st.text_box_edge.over == Line::Cap ? m.cap : st.text_box_edge.over == Line::Ex ? m.ex : m.ascent);
     }
 
+    struct Put { LayoutBox* into; bool box; size_t seq, at, n; }; // runs or boxes of a line: where they are, and where in the text
+
+    // Lines are laid out as they are seen, boxes keep their content as it is read
+    __attribute__((noinline)) static void restore_text_order(std::vector<Put>& puts) {
+        const auto in_text_order = [&](auto& list, auto from, auto to) { // offsets in the text are found by going through it
+            std::remove_reference_t<decltype(list)> sorted;
+            const size_t begin = from->at;
+            std::sort(from, to, [](const Put& a, const Put& b) { return a.seq < b.seq; });
+            for (auto p = from; p != to; ++p) for (size_t i = 0; i < p->n; ++i) sorted.push_back(std::move(list[p->at + i]));
+            std::move(sorted.begin(), sorted.end(), list.begin() + static_cast<std::ptrdiff_t>(begin));
+        };
+        std::sort(puts.begin(), puts.end(), [](const Put& a, const Put& b) {
+            return a.into != b.into ? std::less<LayoutBox*>()(a.into, b.into) : a.box != b.box ? b.box : a.at < b.at;
+        });
+        for (auto a = puts.begin(); a != puts.end();) {
+            const auto b = std::find_if(a, puts.end(), [&](const Put& p) { return p.into != a->into || p.box != a->box; });
+            if (b - a > 1) {
+                if (a->box) in_text_order(a->into->children, a, b);
+                else in_text_order(a->into->inline_runs, a, b);
+            }
+            a = b;
+        }
+    }
+
     // `earlier` keeps what calls with `end_of` have collected; those lay out nothing yet
     float layout_inline_group(LayoutBox& parent, const std::vector<InlineNode>& nodes,
                               float start_x, float start_y, float avail_w, float containing_h = -1.0f,
@@ -2340,7 +2634,7 @@ struct LayoutCtx {
                 e.style = d->open.style;
                 e.shift = d->open.shift;
                 e.valign = d->open.valign;
-                e.w = opens ? d->open.w : d->right;
+                e.w = opens ? d->open.w : d->end;
                 if (opens) e.pending = d->open.pending, e.divided = n.in, e.boxes = e.lasting = true;
                 pieces.push_back(std::move(e));
                 continue;
@@ -2373,13 +2667,16 @@ struct LayoutCtx {
             lw = std::max(0.0f, r - l);
         };
 
+        const bool plain = std::all_of(pieces.begin(), pieces.end(), [](const InlinePiece& p) { return p.kind != Kind::Text || is_ascii(p.text); });
+        const std::unique_ptr<LineOrder> order = end_of ? nullptr : line_order(ps, pieces, carried, plain);
         const float indent = len(ps.text_indent, containing_w, ps.font_size);
         const float strut_h = line_height_of(ps);
         float cur_y = start_y, cur_x = 0.0f;
         std::vector<BuiltLine> lines(1);
         line_bounds_at(cur_y, lines[0].lx, lines[0].avail);
+        const float indent_left = order && order->right(0) ? 0.0f : indent;
         if (indent > -500.0f) {
-            lines[0].lx += indent;
+            lines[0].lx += indent_left;
             lines[0].avail -= indent;
         }
         bool content = false; // on the line so far
@@ -2392,14 +2689,11 @@ struct LayoutCtx {
         struct Clone { const InlinePiece* piece; float left, right; };
         std::vector<Clone> clones;
         float kept = 0.0f;
-        const auto clones_edges = [](const InlinePiece& p) {
-            const std::string* v = (p.boxes || p.kind == Kind::Close) && !p.divided && p.style ? p.style->svg.find("box-decoration-break") : nullptr;
-            return v && *v == "clone";
-        };
         auto flush_line = [&]() {
             cur_y += line_height();
             BuiltLine nl;
             lines.back().tail = kept;
+            nl.part = lines.back().part;
             for (const Clone& c : clones) nl.lead += c.left;
             line_bounds_at(cur_y, nl.lx, nl.avail);
             lines.push_back(std::move(nl));
@@ -2414,7 +2708,7 @@ struct LayoutCtx {
             lines.back().items.push_back(std::move(it));
             cur_x += w;
             if (p.kind == Kind::Open && clones_edges(p)) {
-                clones.push_back({&p, p.w, inline_edge(*p.style, false, containing_w)});
+                clones.push_back({&p, p.w, end_edge(*p.style, containing_w)});
                 kept += clones.back().right;
             } else if (p.kind == Kind::Close && !clones.empty() && clones.back().piece->node == p.node && clones.back().piece->style == p.style) {
                 kept -= clones.back().right;
@@ -2422,12 +2716,12 @@ struct LayoutCtx {
             }
             return lines.back().items.back();
         };
-        auto place_text = [&](InlinePiece& p, std::string_view word, float w, float space_w, bool tab = false) {
+        auto place_text = [&](InlinePiece& p, std::string_view word, float w, float space_w, size_t at, bool tab = false) {
             const ComputedStyle& st = *p.style;
             content = true;
             if (!lines.back().items.empty()) {
                 LineItem& prev = lines.back().items.back();
-                if (!tab && !prev.tab && prev.is_text() && prev.piece->style == p.style && prev.piece->shift == p.shift && prev.piece->valign == p.valign && prev.piece->opacity == p.opacity) {
+                if (!tab && !prev.tab && prev.is_text() && (!order || prev.at + prev.run.text.size() == at) && prev.piece->style == p.style && prev.piece->shift == p.shift && prev.piece->valign == p.valign && prev.piece->opacity == p.opacity) {
                     prev.run.text.append(word);
                     add_text_extent(word, st, prev.above, prev.below);
                     prev.w += w;
@@ -2439,6 +2733,7 @@ struct LayoutCtx {
             LineItem& it = place(p, w);
             it.space_w = space_w;
             it.tab = tab;
+            it.at = at;
             text_extent(st, it.above, it.below);
             add_text_extent(word, st, it.above, it.below);
             InlineRun& run = it.run;
@@ -2467,6 +2762,7 @@ struct LayoutCtx {
             const auto last = std::find_if(items.rbegin(), items.rend(), [](const LineItem& it) { return it.is_content(); });
             if (last != items.rend() && last->is_text() && soft_hyphen(last->run.text)) {
                 last->run.text += last->piece->style->shown_hyphen();
+                last->added = last->piece->style->shown_hyphen().size();
                 last->w += measure_text_spaced(last->piece->style->shown_hyphen(), *last->piece->style);
             }
             flush_line();
@@ -2476,16 +2772,23 @@ struct LayoutCtx {
             InlinePiece* piece;
             std::string_view word;
             float w = 0.0f, space_w = 0.0f, lead = 0.0f; // lead: of w, the kerning with the space before
+            size_t at = 0; // in LineOrder::text
             bool break_before = false, space = false, newline = false, tab = false;
         };
         std::vector<Tok> toks;
         bool can_break = false; // before the next token
         // Words go on through inline elements, so the breaks are those of the whole text
         std::string all;
-        if (std::any_of(pieces.begin(), pieces.end(), [](const InlinePiece& p) { return p.kind == Kind::Text && !is_ascii(p.text); }))
+        if (!plain)
             for (const InlinePiece& p : pieces) all += p.kind == Kind::Text ? std::string_view(p.text) : p.kind == Kind::Box ? "\xEF\xBF\xBC" : p.kind == Kind::Br ? "\n" : "";
         const TextBreaks breaks(all);
-        size_t base = 0;
+        size_t base = 0, stretch = 0;
+        const auto place_in_order = [&](const InlinePiece& p, size_t i) {
+            const auto& all = order->stretches;
+            while (stretch < all.size() && all[stretch].piece != &p) ++stretch;
+            while (stretch + 1 < all.size() && all[stretch + 1].piece == &p && all[stretch + 1].from <= i) ++stretch;
+            return stretch < all.size() ? all[stretch].at + (i - all[stretch].from) : order->text.size();
+        };
         for (InlinePiece& p : pieces) {
             if (p.kind == Kind::Text) {
                 const ComputedStyle& st = *p.style;
@@ -2494,13 +2797,15 @@ struct LayoutCtx {
                     bool after = false;
                     const size_t end = next_token(p.text, i, st, after, breaks, base);
                     Tok t{&p, std::string_view(p.text).substr(i, end - i)};
+                    if (order) t.at = place_in_order(p, i);
                     t.tab = t.word == "\t" && !collapses_spaces(st);
                     t.space = t.word == " " || t.tab;
                     t.newline = t.word == "\n" && st.white_space != WhiteSpace::Normal && st.white_space != WhiteSpace::NoWrap;
                     t.space_w = space_w;
-                    t.w = t.newline || t.tab ? 0.0f : t.space ? space_w : measure_text_spaced(t.word, st);
+                    const TextFlow flow = order ? order->flow(t.at, t.word.size()) : TextFlow{};
+                    t.w = t.newline || t.tab ? 0.0f : t.space ? space_w : measure_text_spaced(t.word, st, flow);
                     if (i > 0 && !t.newline && !t.tab && t.space != (p.text[i - 1] == ' ')) {
-                        t.lead = space_kern(p.text, i, st);
+                        t.lead = space_kern(p.text, i, st, flow.direction);
                         t.w += t.lead;
                         if (t.space) t.space_w = t.w, t.lead = 0.0f;
                     }
@@ -2514,6 +2819,7 @@ struct LayoutCtx {
             }
             base += p.kind == Kind::Box ? 3 : p.kind == Kind::Br ? 1 : 0;
             Tok t{&p, {}};
+            if (order && p.kind == Kind::Box) t.at = place_in_order(p, 0);
             t.newline = p.kind == Kind::Br;
             t.w = p.kind == Kind::Box ? p.box->border_box.w + p.box->mar_l + p.box->mar_r : p.w;
             if (p.kind == Kind::Box) t.break_before = p.wrap && !toks.empty();
@@ -2537,7 +2843,7 @@ struct LayoutCtx {
             do {
                 const Tok& t = toks[u.end];
                 if (t.space && hang == 0.0f) words = u.fit_w;
-                if (t.piece->kind == Kind::Open && clones_edges(*t.piece)) ends += inline_edge(*t.piece->style, false, containing_w);
+                if (t.piece->kind == Kind::Open && clones_edges(*t.piece)) ends += end_edge(*t.piece->style, containing_w);
                 else if (t.piece->kind == Kind::Close && clones_edges(*t.piece)) ends -= t.w;
                 u.w += t.w;
                 if (t.space) hang += t.w;
@@ -2564,7 +2870,7 @@ struct LayoutCtx {
         const auto bounds_of_line = [&](float h, float& lx, float& lw) {
             line_bounds_at(cur_y, lx, lw, h);
             if (lines.size() > 1 || indent <= -500.0f) return;
-            lx += indent;
+            lx += indent_left;
             lw -= indent;
         };
 
@@ -2587,6 +2893,7 @@ struct LayoutCtx {
                 if (floats) lines.back().clear = floats->lowest_bottom(toks[ti].piece->style->clear_mode, toks[ti].piece->floats);
                 const float clear = lines.back().clear;
                 flush_line();
+                ++lines.back().part;
                 if (clear > cur_y) {
                     cur_y = clear;
                     bounds_of_line(line_height(), lines.back().lx, lines.back().avail);
@@ -2622,6 +2929,7 @@ struct LayoutCtx {
                 InlinePiece& p = *t.piece;
                 if (p.kind == Kind::Box) {
                     LineItem& it = place(p, t.w);
+                    it.at = t.at;
                     it.above = box_baseline(*p.box, p.pseudo != nullptr);
                     it.below = p.box->border_box.h + p.box->mar_t + p.box->mar_b - it.above;
                     content = true;
@@ -2633,8 +2941,10 @@ struct LayoutCtx {
                 }
                 const ComputedStyle& st = *p.style;
                 if (t.tab) { // drawn as a space, so that nothing of it is seen
-                    const float w = tab_width(st, lines.back().lx + cur_x - parent.content_box.x);
-                    place_text(p, " ", w, w, true);
+                    const BuiltLine& l = lines.back();
+                    const bool right = order && order->right(l.part);
+                    const float w = tab_width(st, cur_x + (right ? parent.content_box.x + parent.content_box.w - l.lx - l.avail : l.lx - parent.content_box.x));
+                    place_text(p, " ", w, w, t.at, true);
                     continue;
                 }
                 if (!content && t.space && collapses_spaces(st)) continue;
@@ -2642,18 +2952,19 @@ struct LayoutCtx {
                 const float full = lines.back().avail - kept + kFitTolerance;
                 if (!wrap || t.space || (st.word_break < WordBreak::BreakAll && st.overflow_wrap == OverflowWrap::Normal) ||
                     (st.word_break == WordBreak::BreakAll ? cur_x + t.w <= full : t.w <= full)) {
-                    place_text(p, t.word, content ? t.w : t.w - t.lead, t.space_w);
+                    place_text(p, t.word, content ? t.w : t.w - t.lead, t.space_w, t.at);
                     continue;
                 }
                 // word-break: break-all, overflow-wrap: as many characters as fit
                 std::vector<size_t> bounds;
                 collect_clusters(t.word, bounds);
+                const auto measure = [&](size_t from, size_t to) { return measure_text_spaced(t.word.substr(from, to - from), st, order ? order->flow(t.at + from, to - from) : TextFlow{}); };
                 for (size_t i = 0; i + 1 < bounds.size();) {
                     const float room = lines.back().avail - kept - cur_x + kFitTolerance;
                     size_t lo = i, hi = bounds.size() - 1;
                     while (lo < hi) {
                         const size_t mid = lo + (hi - lo + 1) / 2;
-                        if (measure_text_spaced(t.word.substr(bounds[i], bounds[mid] - bounds[i]), st) <= room) lo = mid;
+                        if (measure(bounds[i], bounds[mid]) <= room) lo = mid;
                         else hi = mid - 1;
                     }
                     if (lo == i) {
@@ -2661,7 +2972,7 @@ struct LayoutCtx {
                         lo = i + 1;
                     }
                     const std::string_view part = t.word.substr(bounds[i], bounds[lo] - bounds[i]);
-                    place_text(p, part, measure_text_spaced(part, st), t.space_w);
+                    place_text(p, part, measure(bounds[i], bounds[lo]), t.space_w, t.at + bounds[i]);
                     i = lo;
                     if (i + 1 < bounds.size()) flush_line();
                 }
@@ -2707,22 +3018,29 @@ struct LayoutCtx {
         }
 
         const bool quirks = parent.node && parent.node->owner_doc && parent.node->owner_doc->quirks;
-        const bool rtl = ps.direction == Direction::Rtl;
-        // Inline elements that are open, with their box on the current line
-        struct OpenBox { InlinePiece* piece; LayoutBox* box; float x; std::vector<LayoutBox*> parts{}; };
+        // Inline elements that are open, with their box on the current line; none goes on between lines with an order
+        struct OpenBox { InlinePiece* piece; LayoutBox* box; float x; };
         std::vector<OpenBox> open;
-        if (carried) for (DividedInline* d : carried->carried) open.push_back({&d->open, nullptr, 0.0f});
-        struct Contained { InlinePiece* piece; LayoutBox* last; Rect area; };
+        if (carried && !order) for (DividedInline* d : carried->carried) open.push_back({&d->open, nullptr, 0.0f});
+        struct Contained { InlinePiece* piece; LayoutBox* last; Rect from, to; bool many; }; // padding boxes on the first and the last line
         std::vector<Contained> contained;
         float y = start_y;
         for (BuiltLine& bl : lines) {
             auto& line = bl.items;
             y += bl.skip;
             if (ps.text_ellipsis && ps.overflow_x != Overflow::Visible) ellipsize_line(bl, false);
-            if (rtl && line.size() > 1) {
-                std::reverse(line.begin(), line.end());
-                for (auto& it : line) it.kind = it.kind == Kind::Open ? Kind::Close : it.kind == Kind::Close ? Kind::Open : it.kind;
+            const bool rtl = order && order->right(bl.part);
+            float hang = 0.0f;
+            size_t hanging = 0;
+            for (size_t i = line.size(); i-- > 0;) {
+                if (line[i].kind == Kind::Box) break;
+                if (!line[i].is_text()) continue;
+                const size_t n = hanging_spaces(line[i]);
+                hang += line[i].run.hang = static_cast<float>(n) * line[i].space_w;
+                hanging += n;
+                if (n < line[i].run.text.size()) break;
             }
+            if (order) order_line(bl, *order, containing_w);
 
             float above = 0.0f, below = 0.0f, line_w = bl.lead + bl.tail;
             const bool any = visible && (bl.has_content() || std::any_of(line.begin(), line.end(), [](const LineItem& it) { return it.kind == Kind::Br || it.w != 0.0f; }));
@@ -2749,29 +3067,26 @@ struct LayoutCtx {
 
             float x = bl.lx, more_space = 0.0f; // for each space of justified text
             const bool last = &bl == &lines.back() || std::any_of(line.begin(), line.end(), [](const LineItem& it) { return it.kind == Kind::Br; });
-            TextAlign align = ps.text_align;
-            if (last && ps.text_align_last != TextAlign::Auto) align = ps.text_align_last;
-            else if (last && align == TextAlign::Justify) align = rtl ? TextAlign::Right : TextAlign::Left;
-            float hang = 0.0f;
+            TextAlign align = last && ps.text_align_last != TextAlign::Auto ? ps.text_align_last : ps.text_align;
+            if (last && align == TextAlign::Justify && ps.text_align_last == TextAlign::Auto) align = TextAlign::Start;
+            const Direction dir = ps.unicode_bidi != UnicodeBidi::Plaintext ? ps.direction : rtl ? Direction::Rtl : Direction::Ltr;
+            align = used_text_align(align, dir);
             std::ptrdiff_t spaces = 0;
-            for (size_t i = line.size(); i-- > 0;) {
-                if (line[i].kind == Kind::Box) break;
-                if (!line[i].is_text()) continue;
-                const size_t n = hanging_spaces(line[i]);
-                hang += line[i].run.hang = static_cast<float>(n) * line[i].space_w;
-                spaces -= static_cast<std::ptrdiff_t>(n);
-                if (n < line[i].run.text.size()) break;
-            }
-            line_w -= last ? std::clamp(line_w - bl.avail, 0.0f, hang) : hang; // before a forced break only what does not fit
+            const float hung = last ? std::clamp(line_w - bl.avail, 0.0f, hang) : hang; // before a forced break only what does not fit
+            line_w -= hung;
             if (align == TextAlign::Justify && line_w < bl.avail) {
-                for (const auto& it : line) if (it.is_text() && it.piece->style->white_space != WhiteSpace::Pre) spaces += std::count(it.run.text.begin(), it.run.text.end(), ' ');
+                for (const auto& it : line) if (it.is_text() && !it.hanging && it.piece->style->white_space != WhiteSpace::Pre) spaces += std::count(it.run.text.begin(), it.run.text.end(), ' ');
+                if (!order) spaces -= static_cast<std::ptrdiff_t>(hanging);
                 if (spaces > 0) more_space = (bl.avail - line_w) / static_cast<float>(spaces);
-                else if (rtl) align = TextAlign::Right;
+                else align = used_text_align(TextAlign::Start, dir);
             }
             if (align == TextAlign::Center && line_w < bl.avail) x += (bl.avail - line_w) * 0.5f;
             else if ((align == TextAlign::Right && line_w < bl.avail) || (rtl && line_w > bl.avail)) x += bl.avail - line_w; // CSS Text 3 6.1: it overflows at its end
+            if (rtl) x -= hung;
 
-            auto open_box = [&](OpenBox& o, bool first) {
+            std::vector<std::pair<InlinePiece*, LayoutBox*>> placed; // the boxes of this line, if it has an order
+            std::vector<Put> puts; // and what came into its boxes
+            auto open_box = [&](OpenBox& o, bool first, size_t seq = 0) {
                 const ComputedStyle& st = *o.piece->style;
                 LayoutBox& into = open_parent(open, &o, parent);
                 auto b = std::make_unique<LayoutBox>();
@@ -2796,6 +3111,7 @@ struct LayoutCtx {
                 b->content_box = {x, top, 0.0f, m.ascent + m.descent};
                 b->border_box = {x, top - b->pad_t - st.border_top, 0.0f, b->content_box.h + b->pad_t + b->pad_b + st.border_top + st.border_bottom};
                 o.box = b.get();
+                if (order) puts.push_back({&into, true, seq, into.children.size(), 1});
                 into.children.push_back(std::move(b));
             };
             auto close_box = [&](OpenBox& o, bool last, float right) {
@@ -2819,19 +3135,19 @@ struct LayoutCtx {
                     const Rect r{b.border_box.x + b.style->border_left, b.border_box.y + b.style->border_top,
                                  std::max(0.0f, b.border_box.w - b.style->border_left - b.style->border_right), std::max(0.0f, b.border_box.h - b.style->border_top - b.style->border_bottom)};
                     auto c = std::find_if(contained.begin(), contained.end(), [&](const Contained& v) { return v.piece == o.piece; });
-                    if (c == contained.end()) contained.push_back({o.piece, &b, r});
-                    else {
-                        c->area.w = std::max(0.0f, r.x + r.w - c->area.x); // CSS 2.2 10.1: to the end of the last one
-                        c->area.h = std::max(0.0f, r.y + r.h - c->area.y);
+                    if (c == contained.end()) {
+                        contained.push_back({o.piece, &b, r, r, false});
+                    } else {
+                        const bool same_line = std::any_of(placed.begin(), placed.end(), [&](const auto& p) { return p.first == o.piece; });
+                        c->to = same_line ? Rect{c->to.x, c->to.y, r.x + r.w - c->to.x, c->to.h} : r;
+                        c->many = c->many || !same_line;
+                        if (!c->many) c->from = c->to;
                         c->last = &b;
                     }
                 }
-                if (!clones_edges(*o.piece) && !o.piece->divided) o.parts.push_back(&b);
+                if (order) placed.push_back({o.piece, &b});
+                else if (!clones_edges(*o.piece) && !o.piece->divided) o.piece->parts.push_back(&b);
                 o.box = nullptr;
-            };
-            const auto join = [&](OpenBox& o) {
-                if (rtl) std::reverse(o.parts.begin(), o.parts.end());
-                join_parts(o.parts, false);
             };
             const auto margin_of = [&](const Length& m, const ComputedStyle& st) { return m.is_auto() ? 0.0f : len(m, containing_w, st.font_size); };
             // Blocks may interrupt an element before or after all of its text
@@ -2852,9 +3168,9 @@ struct LayoutCtx {
                 if (it.kind == Kind::Open) {
                     open.push_back({&p, nullptr, x});
                     if (empty || shows(p)) {
-                        const float margin = p.style->margin.left.is_auto() ? 0.0f : len(p.style->margin.left, containing_w, p.style->font_size);
+                        const float margin = it.edge ? margin_of(p.style->margin.left, *p.style) : 0.0f;
                         x += margin;
-                        open_box(open.back(), true);
+                        open_box(open.back(), it.edge, it.seq);
                         x -= margin;
                         if (!any && !needs_inline_box(*p.style)) {
                             LayoutBox& b = *open.back().box;
@@ -2864,28 +3180,32 @@ struct LayoutCtx {
                     }
                 } else if (it.kind == Kind::Close) {
                     if (!open.empty()) {
-                        const float margin = p.style->margin.right.is_auto() ? 0.0f : len(p.style->margin.right, containing_w, p.style->font_size);
-                        close_box(open.back(), true, x + it.w - margin);
-                        join(open.back());
+                        const float margin = it.edge ? margin_of(p.style->margin.right, *p.style) : 0.0f;
+                        close_box(open.back(), it.edge, x + it.w - margin);
                         open.pop_back();
                     }
                 } else if (it.kind == Kind::Box) {
                     place_at(*p.box, x + p.box->mar_l, top + p.box->mar_t);
+                    if (order) puts.push_back({&into, true, it.seq, into.children.size(), 1});
                     into.children.push_back(std::move(p.box));
                 } else if (it.kind == Kind::Oof) {
                     auto* list = p.style->position == Position::Fixed ? cur_pending_fixed : cur_pending_abs;
                     if (p.style->position == Position::Absolute)
                         for (size_t i = open.size(); i-- > 0;) if (open[i].piece->pending) { list = open[i].piece->pending.get(); break; }
                     // A block starts below the line that it interrupts
-                    const bool block = is_block_level(p.style->display), below = block && bl.has_content() && x > bl.lx;
+                    const bool block = is_block_level(p.style->display), below = block && bl.has_content() && line_w > 0.0f;
+                    const ComputedStyle& around = block ? ps : p.pseudo || !p.node->parent ? style_of(p.node) : style_of(p.node->parent);
+                    const bool right = around.direction == Direction::Rtl;
                     if (list) list->push_back({&into, p.pseudo ? stand_in_for(p.node, *p.pseudo, p.after, false) : p.node,
-                                               (block ? bl.lx : x) - into.content_box.x, (below ? y + line_h : y) - into.content_box.y});
+                                               (!block ? x : right ? bl.lx + bl.avail : bl.lx) - into.content_box.x, (below ? y + line_h : y) - into.content_box.y, right});
                 } else if (it.is_text() && indent > -500.0f) {
                     float up = 0.0f, down = 0.0f; // of its own font, in the middle of which it is drawn
                     text_extent(*p.style, up, down);
                     it.run.rect = {x, top + it.above - up, it.w, up + down};
-                    if (more_space > 0.0f && p.style->white_space != WhiteSpace::Pre) it.w = push_justified(it.run, more_space, spaces, into.inline_runs);
+                    const size_t at = into.inline_runs.size();
+                    if (more_space > 0.0f && !it.hanging && p.style->white_space != WhiteSpace::Pre) it.w = push_justified(it.run, more_space, spaces, into.inline_runs);
                     else into.inline_runs.push_back(std::move(it.run));
+                    if (order) puts.push_back({&into, false, it.seq, at, into.inline_runs.size() - at});
                 }
                 x += it.w;
             }
@@ -2896,8 +3216,14 @@ struct LayoutCtx {
                 x += right - margin;
                 close_box(open[i], clone, x);
                 x += margin;
-                if (&bl == &lines.back()) join(open[i]);
             }
+            if (puts.size() > 1) restore_text_order(puts);
+            for (size_t i = placed.size(); i-- > 0;) { // those of an element from right to left come before the ones of earlier lines
+                auto& [piece, box] = placed[i];
+                if (piece->style->direction == Direction::Rtl && !clones_edges(*piece) && !piece->divided) piece->parts.insert(piece->parts.begin(), box);
+            }
+            for (auto& [piece, box] : placed)
+                if (piece->style->direction != Direction::Rtl && !clones_edges(*piece) && !piece->divided) piece->parts.push_back(box);
             if (notes_lines && any) parent.line_spans.push_back({y, y + line_h});
             y = std::max(y + line_h, bl.clear);
             if (any && (trim & kTrimEnd) && &bl == &lines.back()) y -= trimmed(ps, below, false);
@@ -2906,6 +3232,7 @@ struct LayoutCtx {
                 clamp->bottom = y - parent.content_box.y;
             }
         }
+        for (InlinePiece& p : pieces) join_parts(p.parts, false);
         for (InlinePiece& p : pieces) {
             if (!p.box) continue;
             if (cur_pending_abs) drop_pending(*p.box, *cur_pending_abs);
@@ -2916,7 +3243,9 @@ struct LayoutCtx {
         for (Contained& c : contained) {
             if (c.piece->pending->empty()) continue;
             move_to_last(*c.piece->pending, c.piece->node, *c.last, nullptr);
-            resolve_pending_oof(*c.piece->pending, c.area, false);
+            const bool right = c.piece->style->direction == Direction::Rtl; // CSS 2.2 10.1: from the start of the first line to the end of the last one
+            const Rect &a = right ? c.to : c.from, &b = right ? c.from : c.to;
+            resolve_pending_oof(*c.piece->pending, {a.x, c.from.y, std::max(0.0f, b.x + b.w - a.x), std::max(0.0f, c.to.y + c.to.h - c.from.y)}, false);
         }
         return y - start_y;
     }
@@ -6259,8 +6588,8 @@ struct LayoutCtx {
             if (outer) p.valign = outer->open.valign;
             if (st.vertical_align == VerticalAlign::Top || st.vertical_align == VerticalAlign::Bottom) p.valign = st.vertical_align;
             p.boxes = p.lasting = true;
-            p.w = ctx.inline_edge(st, true, w);
-            d.right = ctx.inline_edge(st, false, w);
+            p.w = ctx.start_edge(st, w);
+            d.end = ctx.end_edge(st, w);
             const bool boxed = needs_inline_box(st);
             d.opacity = boxed ? 1.0f : outer ? outer->opacity * st.opacity : st.opacity;
             if (st.position != Position::Static) p.pending = std::make_shared<std::vector<PendingOof>>();
@@ -6409,7 +6738,7 @@ struct LayoutCtx {
                 const bool own = st.marker_style && st.marker_style->has_content;
                 const float marker_w = !own && st.list_style < ListStyle::DisclosureOpen ? ctx.symbol_offset(*m) + 7.0f
                                      : ctx.measure_text_spaced(bullet.text, *m) + (!own && st.list_style < ListStyle::Decimal ? m->font_size * 0.4f : 0.0f);
-                bullet.rect = {box.content_box.x - marker_w, cur_y, marker_w, ctx.line_height_of(st)};
+                bullet.rect = {m->direction == Direction::Rtl ? box.content_box.x + box.content_box.w : box.content_box.x - marker_w, cur_y, marker_w, ctx.line_height_of(st)};
                 bullet.color = m->color;
                 bullet.ink = m->text_ink;
                 bullet.font_size = m->font_size;
@@ -6419,6 +6748,7 @@ struct LayoutCtx {
                 bullet.font_families = m->font_families;
                 bullet.letter_spacing = m->letter_spacing;
                 bullet.visible = m->visible;
+                ctx.set_line(bullet, m->direction);
                 box.inline_runs.push_back(std::move(bullet));
             }
             add_generated(node, st.before_style, false);
@@ -6460,7 +6790,7 @@ struct LayoutCtx {
                         const DividedInline* d = cst.position == Position::Fixed ? nullptr : inside();
                         while (d && !d->open.pending) d = d->outer;
                         if (d) d->open.pending->push_back({&box, ch, 0.0f, dy});
-                        else deferred.push_back({ch, 0.0f, dy});
+                        else deferred.push_back({ch, style().direction == Direction::Rtl ? box.content_box.w : 0.0f, dy, style().direction == Direction::Rtl});
                         return;
                     }
                 } else if (cst.float_mode != FloatMode::None) {
@@ -6502,7 +6832,8 @@ struct LayoutCtx {
             if (!b) return;
             float line = 0.0f, own = 0.0f;
             const float y = ctx.find_baseline(box, true, line) && ctx.find_baseline(*b, true, own) ? line - own : 0.0f;
-            offset_tree(*b, box.content_box.x - b->border_box.w - b->mar_r - b->border_box.x, y);
+            const float x = m->direction == Direction::Rtl ? box.content_box.x + box.content_box.w + b->mar_l : box.content_box.x - b->border_box.w - b->mar_r;
+            offset_tree(*b, x - b->border_box.x, y);
             box.children.push_back(std::move(b));
         }
         // ::after, and the margins at the end; `open`: nothing keeps them inside
@@ -6582,7 +6913,7 @@ struct LayoutCtx {
         }
         for (const DeferredOof& o : loose) {
             const ColumnPart& to = now.at(all.y + o.static_dy);
-            deferred.push_back({o.node, o.static_dx + to.dx, o.static_dy + to.dy});
+            deferred.push_back({o.node, o.static_dx + to.dx, o.static_dy + to.dy, o.right});
         }
         if (st.column_rule_style > BorderStyle::Hidden && st.column_rule_width > 0.0f)
             for (size_t c = 1; c < now.parts.size(); ++c) {
@@ -6615,11 +6946,11 @@ struct LayoutCtx {
     }
 
     // CSS Position 3 3.5.1: the room of a box without insets goes from its static position to the edge of the containing block
-    float static_room(const LayoutBox& parent, const ComputedStyle& st, float static_x, float ref_x, float ref_w) const {
+    float static_room(const LayoutBox& parent, const ComputedStyle& st, float static_x, bool right, float ref_x, float ref_w) const {
         const ComputedStyle& ps = parent.style;
         const bool flex = ps.display == Display::Flex || ps.display == Display::InlineFlex, grid = ps.display == Display::Grid || ps.display == Display::InlineGrid;
         const Rect& in = parent.content_box;
-        if (!flex && !grid) return ref_x + ref_w - static_x;
+        if (!flex && !grid) return right ? static_x - ref_x : ref_x + ref_w - static_x;
         enum class At : uint8_t { Start, Center, End } at = At::Start;
         if (flex && (ps.flex_dir == FlexDir::Row || ps.flex_dir == FlexDir::RowReverse)) {
             const bool reversed = ps.flex_dir == FlexDir::RowReverse;
@@ -6844,7 +7175,7 @@ struct LayoutCtx {
             const auto used = [&](const Length& l, float base) { return l.is_auto() ? 0.0f : len(l, base, ost.font_size); };
             const float in_l = used(ost.left, ref_w), in_r = used(ost.right, ref_w), in_t = used(ost.top, ref_h), in_b = used(ost.bottom, ref_h);
             float room = ref_w - in_l - in_r;
-            if (ost.left.is_auto() && ost.right.is_auto()) room = static_room(*item.parent_box, ost, static_x, ref_x, ref_w);
+            if (ost.left.is_auto() && ost.right.is_auto()) room = static_room(*item.parent_box, ost, static_x, item.right, ref_x, ref_w);
             const float target_w = std::max(0.0f, room - used(ost.margin.left, ref_w) - used(ost.margin.right, ref_w));
             const float target_h = std::max(0.0f, ref_h - in_t - in_b - used(ost.margin.top, ref_w) - used(ost.margin.bottom, ref_w));
             oof_room = std::max(0.0f, room);
@@ -6857,7 +7188,7 @@ struct LayoutCtx {
             if (spot && spot->flip_y) std::swap(ob->mar_t, ob->mar_b);
             // CSS 2.1 §10.3.7 & §10.6.4 / CSS Position 3: when both insets on an axis are `auto`,
             // both `position: absolute` and `position: fixed` use the box's static position.
-            float nx = static_x + ob->mar_l, ny = static_y + ob->mar_t;
+            float nx = item.right ? static_x - ob->border_box.w - ob->mar_r : static_x + ob->mar_l, ny = static_y + ob->mar_t;
 
             // CSS Flexbox L1 §4.1: Static position of an out-of-flow child of a flex container
             // respects justify-content (main axis) and align-items / align-self (cross axis) when insets are auto.
@@ -6903,7 +7234,10 @@ struct LayoutCtx {
                 Rect area = pbox.content_box;
                 if (pbox.style->position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
                     area = {area.x - pbox.pad_l, area.y - pbox.pad_t, area.w + pbox.pad_l + pbox.pad_r, area.h + pbox.pad_t + pbox.pad_b};
-                if (auto_x) nx = area.x + ob->mar_l + shift(ost.justify_self, pbox.style->justify_items, area.w - ob->border_box.w - ob->mar_l - ob->mar_r);
+                if (auto_x) {
+                    const float space = area.w - ob->border_box.w - ob->mar_l - ob->mar_r, at = shift(ost.justify_self, pbox.style->justify_items, space);
+                    nx = area.x + ob->mar_l + (pbox.style->direction == Direction::Rtl ? space - at : at);
+                }
                 if (auto_y) ny = area.y + ob->mar_t + shift(ost.align_self, pbox.style->align_items, area.h - ob->border_box.h - ob->mar_t - ob->mar_b);
             }
 
@@ -7152,7 +7486,8 @@ struct LayoutCtx {
                     InlineRun r;
                     r.node = node;
                     r.text = apply_text_transform(std::move(label), st.text_transform);
-                    r.rect = {content_x + inset, label_y, std::max(0.0f, content_w - select_room(node, st)), lh};
+                    const float room = select_room(node, st);
+                    r.rect = {content_x + (st.direction == Direction::Rtl ? room - inset : inset), label_y, std::max(0.0f, content_w - room), lh};
                     label_y += row_h;
                     if (r.text.empty()) continue;
                     r.color = st.color;
@@ -7165,6 +7500,7 @@ struct LayoutCtx {
                     r.font_family = st.font_family;
                     r.font_families = st.font_families;
                     r.visible = st.visible;
+                    set_line(r, st.direction);
                     box->inline_runs.push_back(std::move(r));
                 }
                 box->content_box.h = rows > 0 ? row_h * static_cast<float>(rows) : lh + (menu ? 2.0f : 0.0f);
@@ -7192,7 +7528,7 @@ struct LayoutCtx {
                     r.font_size = shown.font_size;
                     r.font_weight = shown.font_weight;
                     r.font_italic = shown.font_italic;
-                    r.flow = field.flow();
+                    r.flow = field.flow(line.from);
                     r.letter_spacing = shown.letter_spacing;
                     r.word_spacing = shown.word_spacing;
                     r.font_family = shown.font_family;
@@ -7380,7 +7716,7 @@ struct LayoutCtx {
         // true containing block's pending list (this box if positioned, else nearest positioned ancestor).
         for (const DeferredOof& oof : deferred_out_of_flow) {
             const auto& ost = style_of(oof.node);
-            PendingOof entry{box.get(), oof.node, oof.static_dx, oof.static_dy};
+            PendingOof entry{box.get(), oof.node, oof.static_dx, oof.static_dy, oof.right};
             if (ost.position == Position::Fixed) {
                 if (cur_pending_fixed) cur_pending_fixed->push_back(entry);
             } else {
@@ -8072,7 +8408,8 @@ void undecorated(ComputedStyle& s) {
 }
 
 float measure_run(std::string_view text, const InlineRun& run, FontEngine& fonts) {
-    const float w = fonts.measure_text(text, run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get());
+    const TextFlow flow = text.size() == run.text.size() ? run.flow : TextFlow{run.flow.direction};
+    const float w = fonts.measure_text(text, run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get(), flow);
     return run.spacing().any() ? w + run.spacing().of(text) : w;
 }
 
@@ -8143,8 +8480,10 @@ bool LayoutBox::node_rect(const Node* target, Rect& out, std::vector<Rect>* line
         // The same line: they overlap by more than half of the lower one
         Rect* last = lines->empty() ? nullptr : &lines->back();
         const float common = last ? std::min(last->y + last->h, r.y + r.h) - std::max(last->y, r.y) : 0.0f;
-        if (last && !own && common > std::min(last->h, r.h) * 0.5f) unite(*last, r, true);
-        else lines->push_back(r);
+        if (!last || own || common <= std::min(last->h, r.h) * 0.5f) lines->push_back(r);
+        else if (last->w <= 0.0f) *last = r;
+        else if (r.w > 0.0f && r.x < last->x + last->w + 0.5f && r.x + r.w > last->x - 0.5f) unite(*last, r, true);
+        else if (r.w > 0.0f) lines->push_back(r); // other text is between them
     };
     std::vector<const LayoutBox*> todo;
     for (const LayoutBox* p = block; p; p = p->next_part) todo.push_back(p);

@@ -2026,6 +2026,120 @@ void test_rtl_overflow() {
     if (out != "-60 160,-60 160,-60 160,0 160,40 100") std::fprintf(stderr, "rtl: %s\n", out.c_str());
 }
 
+// The order of the pieces of a line and the edges of inline elements, as in Chromium
+void test_line_order() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}p{margin:0;width:400px}q{display:inline-block;width:10px;height:10px;quotes:none}.e{border:solid;border-width:0 2px 0 5px;padding:0 3px 0 7px;margin:0 4px 0 9px}.n{width:25px}.c{-webkit-box-decoration-break:clone;box-decoration-break:clone}</style>
+<p><u>א</u> <u>a</u> <u>ב</u>
+<p dir=rtl><u>א</u> <u>a</u> <u>ב</u>
+<p><u>א</u> <u>ב</u> <u>a</u>
+<p><u>א</u> <u>12</u>: <u>3</u>
+<p><bdi><u>א</u></bdi> <u>12</u>: <u>3</u>
+<p>x <bdo dir=rtl><u>a</u><u>b</u></bdo> <u>c</u>
+<p>x <i style="unicode-bidi:embed;direction:rtl"><u>a</u> <u>ב</u></i> <u>c</u>
+<p>x <i style="unicode-bidi:bidi-override;direction:rtl"><u>a</u> <u>b</u></i> <u>c</u>
+<p>x <i style="direction:rtl"><u>a</u> <u>b</u></i> <u>c</u>
+<p>x <i dir=rtl><u>a</u> <u>ב</u></i> <u>c</u>
+<p dir=rtl><u>א</u> <i dir=ltr><u>1</u> + <u>2</u></i> <u>ב</u>
+<p style="unicode-bidi:bidi-override;direction:rtl"><u>a</u><u>b</u>
+<p dir=rtl><q></q><u>א</u><q></q><u>a</u><q></q>
+<p>א<q></q>א<q></q> <u>a</u>
+<p style="unicode-bidi:plaintext"><u>א</u> <u>a</u><br><u>a</u> <u>א</u>
+<p dir=rtl style="unicode-bidi:plaintext"><u>1</u> <u>2</u><br><u>א</u>
+<p style="white-space:pre"><u>&#x202e;a</u><u>b</u>&#10;<u>a</u><u>b</u>
+<p><u>א</u>&lrm; <u>ב</u>
+<p><i class=e><q></q>א</i><u>ב</u> c
+<p><i class=e dir=rtl><q></q> a <q></q></i>
+<p dir=rtl><i class=e><q></q> א a <q></q></i>
+<p dir=rtl class=n><i class=e><q></q> <q></q> <q></q></i>
+<p dir=rtl class=n><i class="e c"><q></q> <q></q></i>
+<p class=n><i class=e dir=rtl><q></q> <q></q></i>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('p')].map((p,i)=>{const o=p.getBoundingClientRect(),all=[...p.querySelectorAll('u,q')],line=r=>Math.floor((r.y+r.height/2-o.y)/20);const m=all.flatMap((e,k)=>[...e.getClientRects()].filter(r=>r.width>0).map(r=>[line(r),r.x,k]));m.sort((a,b)=>a[0]-b[0]||a[1]-b[1]);const e=p.querySelector('.e');return m.map((v,j)=>(j&&v[0]!=m[j-1][0]?'/':'')+v[2]).join('')+' '+getComputedStyle(p).direction[0]+(e?' '+[...e.getClientRects()].map(r=>{const q=m.filter(v=>all[v[2]].tagName=='Q'&&v[0]==line(r)&&v[1]>=r.x&&v[1]<r.right).map(v=>v[1]);return q.length?(q[0]-r.x).toFixed(0)+'_'+(r.right-q[q.length-1]-10).toFixed(0):'-'}).join(';'):'')}).join('\n'))_", &out, &err));
+    const std::string want = R"_(012 l
+210 r
+102 l
+210 l
+012 l
+102 l
+102 l
+102 l
+012 l
+102 l
+3120 r
+10 r
+43210 r
+012 l
+10/23 l
+01/2 r
+10/23 l
+01 l
+01 l 12_0;-
+10 l 12_5
+10 r 12_5
+0/1/2 r 0_5;0_0;12_0
+0/1 r 12_5;12_5
+0/1 l 0_5;12_0)_";
+    CHECK(out == want);
+    for (size_t a = 0, c = 0, n = 1; out != want && a < want.size() && c < out.size(); ++n) { // which of them
+        const std::string x = want.substr(a, want.find('\n', a) - a), y = out.substr(c, out.find('\n', c) - c);
+        if (x != y) std::fprintf(stderr, "line %zu: %s, not %s\n", n, y.c_str(), x.c_str());
+        a += x.size() + 1;
+        c += y.size() + 1;
+    }
+}
+
+// HTML 3.2.6.4: the direction by the text, and what it is after changes
+void test_text_direction() {
+    Browser b(1280, 744, true);
+    b.load_html("<!doctype html><style>:dir(rtl)>s{color:red}</style><body><div id=t></div>", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto run = [&](const std::string& js) {
+        std::string out, err;
+        CHECK(b.js_engine().eval("(()=>{const t=document.getElementById('t'),c=e=>getComputedStyle(e);" + js + "})()", &out, &err));
+        return out;
+    };
+    const std::pair<const char*, const char*> cases[] = {
+        {"<i dir=rtl></i>", "isolate rtl start"}, {"<i dir=x></i>", "normal ltr start"}, {"<i dir=auto>א</i>", "isolate rtl start"}, {"<i dir=auto>\n\n א</i>", "isolate rtl start"},
+        {"<i dir=auto>\u2067a\u2069א</i>", "isolate ltr start"}, {"<i dir=auto><b dir=rtl>א</b></i>", "isolate ltr start"}, {"<i dir=auto><bdi>א</bdi>b</i>", "isolate ltr start"},
+        {"<i dir=auto><style>a</style>א</i>", "isolate rtl start"}, {"<i dir=auto><textarea>א</textarea></i>", "isolate ltr start"}, {"<bdi>א</bdi>", "isolate rtl start"},
+        {"<bdi dir=ltr>א</bdi>", "isolate ltr start"}, {"<bdo dir=auto>א</bdo>", "isolate-override rtl start"}, {"<pre dir=auto>א</pre>", "plaintext rtl start"},
+        {"<textarea dir=auto>א</textarea>", "plaintext rtl start"}, {"<input dir=auto value=א>", "isolate rtl start"}, {"<input type=search dir=auto value=א>", "plaintext rtl start"},
+        {"<input type=button dir=auto value=א>", "isolate rtl center"}, {"<input type=checkbox dir=auto value=א>", "isolate ltr start"}, {"<i style='unicode-bidi:-webkit-isolate'></i>", "isolate ltr start"},
+        {"<i style='unicode-bidi:foo;text-align:justify-all'></i>", "normal ltr start"}, {"<p style='text-align:end' dir=rtl>", "isolate rtl end"}, {"<p style='text-align:left'>", "isolate ltr left"}};
+    for (const auto& [html, want] : cases) {
+        const std::string got = run("t.innerHTML=`" + std::string(html) + "`;const s=c(t.firstElementChild);return s.unicodeBidi+' '+s.direction+' '+s.textAlign");
+        CHECK(got == want);
+        if (got != want) std::fprintf(stderr, "%s: %s\n", html, got.c_str());
+    }
+    CHECK(run("t.innerHTML='<ul dir=rtl><li></ul><table><th></table><table style=\"text-align:right\"><th></table>';return [...t.querySelectorAll('li,th')].map(e=>c(e).textAlign).join()") == "right,center,right");
+    CHECK(run("t.innerHTML='<div dir=auto><p>a<s></s></p></div>';const d=t.firstChild,p=d.firstChild,o=[],w=()=>o.push(c(p).direction+c(p.lastChild).color.includes('255'));w();p.firstChild.data='א';w();"
+              "d.prepend('x');w();d.firstChild.remove();w();p.dir='ltr';w();o.push(c(d).direction);return o.join()") == "ltrfalse,rtltrue,ltrfalse,rtltrue,ltrfalse,ltr");
+    CHECK(run("t.innerHTML='<input dir=auto>';const i=t.firstChild,o=[c(i).direction];i.value='א';o.push(c(i).direction);i.value='';o.push(c(i).direction);return o.join()") == "ltr,rtl,ltr");
+    CHECK(run("t.innerHTML='<div dir=rtl></div>';const h=t.firstChild,r=h.attachShadow({mode:'open'});r.innerHTML='<i></i><slot dir=auto></slot><u dir=auto><slot></slot></u>';"
+              "const w=()=>[...r.children].map(e=>c(e).direction).join();const a=w();h.textContent='א';return a+' '+w()") == "rtl,ltr,rtl rtl,rtl,rtl");
+}
+
+// CSS 2.1 10.3.7: without insets an absolute box ends where it would begin in text from right to left
+void test_static_positions_rtl() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}section{position:relative;width:200px;margin:0 0 5px 30px;height:20px;padding:0 10px 0 20px}a{position:absolute;width:15px;height:5px;margin:0 2px 0 3px}q{display:inline-block;width:30px;height:10px;quotes:none}.b{display:block}</style>
+
+        <section dir=rtl><q></q><a></a></section><section dir=rtl><a class=b></a></section><section dir=rtl><div>x</div><a class=b></a></section>
+<section dir=rtl><q></q><a class=b></a></section><section dir=rtl><q></q><span dir=ltr><a></a></span></section><section dir=rtl><div dir=ltr><q></q><a></a></div></section>
+<section dir=ltr><div dir=rtl style="width:100px"><q></q><a></a></div></section><section dir=rtl style="display:flex"><a class=b></a></section><section dir=rtl style="display:grid"><a class=b></a></section>
+<section dir=rtl><div style="width:100px;margin-right:20px"><a class=b></a></div></section><section dir=rtl><a class=b style="position:fixed"></a></section><section dir=rtl><q></q><a style="left:4px"></a></section>
+<section dir=rtl style="text-align:center"><a></a></section><section style="text-align:center"><a></a></section><section style="text-align:center"><a class=b></a></section>
+<section dir=rtl style="columns:2"><a class=b></a></section><section><q></q><span dir=rtl><a></a></span></section>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('section')].map(s=>s.querySelector('a').getBoundingClientRect().x-30).join()", &out, &err));
+    const std::string want = "173,203,203,203,193,53,73,203,213,183,203,7,103,123,23,203,33";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "static: %s\n  want: %s\n", out.c_str(), want.c_str());
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -2381,7 +2495,7 @@ void test_tables() {
     CHECK(rect("shrink").w == 200.0f && rect("c2").x == 100.0f);
     CHECK(rect("mid").x == 450.0f);
     CHECK(rect("ct").w < 50.0f && std::fabs(rect("ct").x + rect("ct").w * 0.5f - 500.0f) < 1.0f && rect("cd").x == 400.0f);
-    CHECK(style("cen").text_align == TextAlign::Center && style("ctd").text_align == TextAlign::Left);
+    CHECK(style("cen").text_align == TextAlign::Center && style("ctd").text_align == TextAlign::Start);
     CHECK(rect("rt").w == 500.0f && rect("rt").x == 500.0f);
     CHECK(rect("high").h == 300.0f && rect("low").h == 250.0f && rect("lowb").y == rect("high").y + 280.0f);
     CHECK(rect("wide").w == 600.0f && rect("w1").w == 100.0f && rect("w2").w == 300.0f && std::fabs(rect("w3").w - 200.0f) < 0.01f);
@@ -2408,7 +2522,7 @@ void test_tables() {
     // Quirks mode: tables do not inherit the font
     const std::string font = "<body style='font-size:30px;text-align:center'><table><tr><td id=q>x</table>";
     load(font);
-    CHECK(style("q").font_size == 16.0f && style("q").text_align == TextAlign::Left);
+    CHECK(style("q").font_size == 16.0f && style("q").text_align == TextAlign::Start);
     load("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"http://www.w3.org/TR/html4/loose.dtd\">" + font);
     CHECK(style("q").font_size == 30.0f && style("q").text_align == TextAlign::Center);
 }
@@ -9686,6 +9800,9 @@ void run_css_tests() {
     test_scroll_snap();
     test_hyphens();
     test_rtl_overflow();
+    test_line_order();
+    test_static_positions_rtl();
+    test_text_direction();
     test_space_kerning();
     test_anchors();
     test_field_sizing();
