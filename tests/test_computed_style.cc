@@ -408,6 +408,14 @@ void test_joined_texts() {
     CHECK(p.is("const at = n => { const r = document.createRange(); r.selectNode(n); return r.getBoundingClientRect() }; const n = d.childNodes; [at(n[0]).x, Math.round(at(n[4]).right), Math.abs(at(n[2]).right - at(n[4]).x) < 0.1].join()", "0,200,true"));
 }
 
+// The text of a <textarea> is as high as its lines, whatever its rows say; values are those of Chromium
+void test_textarea_scroll_height() {
+    Page p("<textarea id=t style='box-sizing:border-box;height:38px;padding:8px 5px;border:0;font:16px/22px Arial;width:300px'></textarea>");
+    CHECK(p.is("[ '', 'x', '\\n', 'a\\nb\\nc'].map(v => (t.value = v, t.scrollHeight)).join()", "38,38,60,82"));
+    CHECK(p.is("t.value = ''; t.placeholder = 'x'; t.scrollHeight", "38"));
+    CHECK(p.is("t.style.height = 'auto'; t.rows = 3; t.offsetHeight + ' ' + t.scrollHeight", "82 82"));
+}
+
 } // namespace
 
 void run_computed_style_tests() {
@@ -421,4 +429,5 @@ void run_computed_style_tests() {
     test_grid_areas();
     test_text_indent_units();
     test_joined_texts();
+    test_textarea_scroll_height();
 }
