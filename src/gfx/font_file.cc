@@ -896,7 +896,7 @@ bool FontFile::has_axis(const char (&name)[5]) const {
     return std::any_of(_t->axes.begin(), _t->axes.end(), [&](const Tables::Axis& a) { return a.tag == tag(name); });
 }
 
-std::shared_ptr<const FontFile> FontFile::instance(float weight, bool italic, float em_px) const {
+std::shared_ptr<const FontFile> FontFile::instance(float weight, bool italic, float em_px, const FontAxes& axes) const {
     if (_t->axes.empty()) return nullptr;
     std::shared_ptr<FontFile> f(new FontFile(*this));
     f->_coords.clear();
@@ -906,7 +906,9 @@ std::shared_ptr<const FontFile> FontFile::instance(float weight, bool italic, fl
         if (a.tag == tag("wght")) v = weight;
         else if (a.tag == tag("ital")) v = italic ? 1.0f : 0.0f;
         else if (a.tag == tag("slnt")) v = italic ? -14.0f : 0.0f;
-        else if (a.tag == tag("opsz")) v = em_px;
+        else if (a.tag == tag("opsz")) v = axes.optical ? em_px : a.def;
+        else if (a.tag == tag("wdth")) v = axes.stretch;
+        for (const auto& [name, value] : axes.settings) if (name == a.tag) v = value;
         v = std::clamp(v, std::min(a.min, a.max), std::max(a.min, a.max));
         float n = 0.0f;
         if (v < a.def && a.def > a.min) n = (v - a.def) / (a.def - a.min);

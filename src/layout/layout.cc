@@ -206,7 +206,7 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
             if (const SvgFont* f = n->svg_font.get()) {
                 for (const float v : {f->size, f->spacing.letter, f->spacing.word, static_cast<float>(f->weight), static_cast<float>(f->italic), static_cast<float>(f->family)})
                     hash_fnv1a_bytes(h, std::string_view(reinterpret_cast<const char*>(&v), sizeof v));
-                h = (h ^ (f->families ? f->families->hash ^ f->families->no_synthesis : 0u)) * 1099511628211ull;
+                h = (h ^ (f->families ? f->families->key() : 0u)) * 1099511628211ull;
             }
         } else if (n->is_text()) {
             hash_fnv1a_bytes(h, n->text);

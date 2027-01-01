@@ -45,6 +45,7 @@ struct FontOptions {
     int ascent = 800, descent = -200;
     bool cff = false;
     bool variable = false; // wght 100 to 900, the heaviest is 200 units wider
+    const char* axis = "wght";
     bool avar = false;     // half way to the heaviest is a quarter
     Bytes gpos = {};
     Bytes gsub = {};
@@ -144,7 +145,7 @@ Bytes make_font(const std::vector<Glyph>& glyphs, const FontOptions& opt = {}) {
     if (opt.variable) {
         Bytes fvar, gvar, data;
         for (const int v : {1, 0, 16, 2, 1, 20, 0, 8}) u16(fvar, v);
-        add(fvar, {'w', 'g', 'h', 't'});
+        for (int i = 0; i < 4; ++i) u8(fvar, opt.axis[i]);
         for (const int v : {100, 0, 400, 0, 900, 0, 0, 256}) u16(fvar, v);
         // The lower right corner and the advance move, the upper right corner follows
         for (const int v : {1, 10, 14, 0xA000, 0x4000}) u16(data, v);
@@ -701,6 +702,44 @@ void test_font_synthesis() {
     for (const char* bad : {"weight weight", "none weight", "oblique-only", "auto"}) CHECK(is(std::string("font-synthesis: ") + bad, "/weight style small-caps/auto/auto/auto/weight style small-caps"));
 }
 
+// CSS Fonts 4 2.3, 7.2: the width and the axes that a style sets. Texts of Chromium
+void test_font_axes() {
+    FontOptions wide, heavy;
+    wide.variable = heavy.variable = true;
+    wide.axis = "wdth";
+    std::string css = "@font-face{font-family:V;font-stretch:100% 900%;src:url(" + data_url(make_font({{'A', 700, 600, 800}}, wide)) + ")}@font-face{font-family:W;src:url(" + data_url(make_font({{'A', 700, 600, 800}}, heavy)) + ")}";
+    for (const auto& [stretch, advance] : {std::pair{"condensed", 500}, {"normal", 1000}, {"125%", 1500}})
+        css += std::string("@font-face{font-family:M;font-stretch:") + stretch + ";src:url(" + data_url(make_font({{'A', advance, 400, 800}})) + ")}";
+    Browser b(800, 300, true);
+    b.load_html("<!doctype html><style>" + css + "#p{position:absolute;font-size:100px}</style><div id=p><b id=i style='font-weight:inherit'>A</b></div><div id=q></div><canvas id=c></canvas><script>"
+                "const w = t => { p.style.cssText = t; return Math.round(i.getBoundingClientRect().width) };"
+                "const s = getComputedStyle(q), t = (k, v) => { q.style.cssText = ''; q.style.setProperty(k, v); return [q.style[k], s[k], s.font.replace(/16px.*/, '')].join('|') };"
+                "const k = c.getContext('2d'), m = f => { k.font = f; return k.measureText('A').width };</script>", Url::parse("https://axes.test/"));
+    b.update();
+    b.render_software();
+    const auto is = [&](const char* script, const std::string& want) {
+        std::string out, err;
+        // The first text of a face loads it
+        for (int i = 0; i < 20 && out != want; ++i) {
+            b.update();
+            b.tick_frame(false, 0.016f);
+            if (!b.js_engine().eval(script, &out, &err)) out = "error: " + err;
+        }
+        if (out != want) std::fprintf(stderr, "  %s\n  got:  %s\n  want: %s\n", script, out.c_str(), want.c_str());
+        return out == want;
+    };
+    CHECK(is("['normal', '400%', '650%', '900%', '1200%'].map(x => w('font-family: V; font-stretch: ' + x)).join()", "70,70,80,90,90"));
+    CHECK(is("['\"wdth\" 900', '\"wdth\" 900, \"wdth\" 650', '\"wght\" 900'].map(x => w('font-family: V; font-stretch: 900%; font-variation-settings: ' + x)).join()", "90,80,90"));
+    CHECK(is("['\"wght\" 900', '\"wght\" 650', 'normal', '\"wght\" 2000'].map(x => w('font-family: W; font-variation-settings: ' + x)).join()", "90,80,70,90"));
+    CHECK(is("['60%', '80%', 'condensed', 'semi-condensed', 'normal', '110%', '150%'].map(x => w('font-family: M; font-stretch: ' + x)).join()", "50,50,50,50,100,150,150"));
+    CHECK(is("w('font: condensed 100px M') + ',' + w('font-stretch: condensed; font: 100px M') + ',' + m('100px M') + ',' + m('condensed 100px M')", "50,100,100,50"));
+    CHECK(is("['condensed', '75%', '80%', '-5%', '0%', 'semi-expanded', '75'].map(v => t('font-stretch', v)).join('\\n')",
+             "condensed|75%|condensed \n75%|75%|condensed \n80%|80%|\n|100%|\n0%|0%|\nsemi-expanded|112.5%|semi-expanded \n|100%|"));
+    CHECK(is("['normal', '\"wght\" 400, \"wdth\" 75', '\"wdth\" 75,\"wght\" 400,\"wdth\" 80', \"'slnt' -10\", '\"abc\" 1', '\"wght\"', 'wght 400', '\"wght\" 1.5'].map(v => t('font-variation-settings', v)).join('\\n')",
+             "normal|normal|\n\"wght\" 400, \"wdth\" 75|\"wdth\" 75, \"wght\" 400|\n\"wdth\" 75, \"wght\" 400, \"wdth\" 80|\"wdth\" 80, \"wght\" 400|\n\"slnt\" -10|\"slnt\" -10|\n|normal|\n|normal|\n|normal|\n\"wght\" 1.5|\"wght\" 1.5|"));
+    CHECK(is("t('font-optical-sizing', 'none') + t('font', 'condensed expanded 16px serif') + t('font', 'italic bold semi-expanded 16px x')", "none|none||16px serif|italic bold semi-expanded 16px x|italic 700 semi-expanded 16px x|italic 700 semi-expanded "));
+}
+
 // CSS Font Loading 3: what scripts see of fonts, and the ones that they bring; wanted values from Chromium
 void test_script_fonts() {
     Browser b(400, 300, true);
@@ -1169,6 +1208,7 @@ void run_font_tests() {
     test_font_of_same_widths();
     test_font_sizes();
     test_font_synthesis();
+    test_font_axes();
     test_light_system_font();
     test_frame_fonts();
     test_font_policies();

@@ -4,6 +4,7 @@
 #include "css/computed_names.h"
 
 #include "css/css.h"
+#include "css/style.h"
 #include "css/svg_values.h"
 
 #include <algorithm>
@@ -300,11 +301,15 @@ private:
 
     // Empty if it cannot say what the longhands do
     std::string font() const {
-        for (const std::string_view p : {"font-variant-ligatures", "font-feature-settings"})
+        for (const std::string_view p : {"font-variant-ligatures", "font-feature-settings", "font-variation-settings"})
             if (const std::string v = get(p); !v.empty() && v != "normal") return {};
+        if (get("font-optical-sizing") == "none") return {};
+        float wide = 100.0f;
+        if (parse_font_stretch(get("font-stretch"), wide) && font_stretch_word(wide).empty()) return {};
         std::string out;
         if (const std::string style = get("font-style"); style != "normal") add(out, style);
         if (const std::string weight = get("font-weight"); weight != "400") add(out, weight);
+        if (wide != 100.0f) add(out, std::string(font_stretch_word(wide)));
         add(out, get("font-size"));
         if (const std::string line = get("line-height"); line != "normal") out += " / " + line;
         add(out, get("font-family"));
@@ -403,7 +408,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "border-top-width", "bottom", "box-shadow", "box-sizing", "break-inside", "caption-side", "clear", "clip", "clip-path", "color", "color-scheme", "column-count", "column-gap",
             "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "contain", "container-name", "container-type", "content",
             "counter-increment", "counter-reset", "direction", "display", "fill", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float",
-            "font-family", "font-feature-settings", "font-size", "font-style", "font-synthesis-small-caps", "font-synthesis-style", "font-synthesis-weight", "font-variant-ligatures", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
+            "font-family", "font-feature-settings", "font-optical-sizing", "font-size", "font-stretch", "font-style", "font-synthesis-small-caps", "font-synthesis-style", "font-synthesis-weight", "font-variant-ligatures", "font-variation-settings", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
             "grid-column-end", "grid-column-start", "grid-row-end", "grid-row-start", "grid-template-areas", "grid-template-columns", "grid-template-rows", "height",
             "inline-size", "inset-block-end", "inset-block-start", "inset-inline-end", "inset-inline-start", "isolation", "justify-content", "justify-items", "justify-self",
             "left", "letter-spacing", "line-height", "list-style-position", "list-style-type", "margin-block-end", "margin-block-start", "margin-bottom", "margin-inline-end",

@@ -181,6 +181,7 @@ bool Canvas2D::set_composite(std::string_view name) {
 bool Canvas2D::set_font(std::string_view css_font, uint32_t scope) {
     int weight = 400;
     bool italic = false;
+    FontAxes axes;
     float size = 0.0f;
     std::string_view rest = trim_view(css_font);
     while (size <= 0.0f && !rest.empty()) {
@@ -191,6 +192,7 @@ bool Canvas2D::set_font(std::string_view css_font, uint32_t scope) {
         if (tok == "italic" || tok == "oblique") italic = true;
         else if (tok == "bold" || tok == "bolder") weight = 700;
         else if (tok == "lighter") weight = 300;
+        else if (tok.back() != '%' && parse_font_stretch(tok, axes.stretch)) continue;
         else if (parse_float(tok, v) && v > 0.0f) {
             const std::string_view unit = std::string_view(tok).substr(std::min(tok.find_first_not_of("+-.0123456789"), tok.size()));
             const std::string_view u = unit.substr(0, std::min(unit.find('/'), unit.size()));
@@ -211,8 +213,9 @@ bool Canvas2D::set_font(std::string_view css_font, uint32_t scope) {
     _state.font_weight = weight;
     _state.font_italic = italic;
     _state.font_family = family;
-    if (families && scope) {
+    if (families && (scope || axes.stretch != 100.0f)) {
         auto own = std::make_shared<FontFamilyList>(*families);
+        own->axes.set(std::move(axes));
         own->scope = scope;
         families = std::move(own);
     }

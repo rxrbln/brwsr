@@ -1466,13 +1466,7 @@ FontFaceRule font_face_rule(std::vector<Declaration> descriptors, const Url& bas
                 return true;
             }, ff.weight_min, ff.weight_max);
         } else if (d.property == "font-stretch" || d.property == "font-width") {
-            range(0, [](std::string_view v, float& out) {
-                static constexpr std::pair<std::string_view, float> names[] = {
-                    {"ultra-condensed", 50.0f}, {"extra-condensed", 62.5f}, {"condensed", 75.0f}, {"semi-condensed", 87.5f}, {"normal", 100.0f},
-                    {"semi-expanded", 112.5f}, {"expanded", 125.0f}, {"extra-expanded", 150.0f}, {"ultra-expanded", 200.0f}};
-                for (const auto& n : names) if (ascii_ieq(v, n.first)) { out = n.second; return true; }
-                return v.size() > 1 && v.back() == '%' && parse_float(v.substr(0, v.size() - 1), out) && out >= 0.0f;
-            }, ff.stretch_min, ff.stretch_max);
+            range(0, [](std::string_view v, float& out) { return parse_font_stretch(v, out); }, ff.stretch_min, ff.stretch_max);
         } else if (d.property == "font-style") {
             ff.italic = ascii_ieq(parts[0], "italic") || ascii_ieq(parts[0], "oblique");
             ff.valid = ff.valid && (ff.italic || ascii_ieq(parts[0], "normal") || ascii_ieq(parts[0], "auto"));
@@ -3045,6 +3039,9 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "font-synthesis-weight") return PropId::FontSynthesisWeight;
         if (p == "font-synthesis-style") return PropId::FontSynthesisStyle;
         if (p == "font-synthesis-small-caps") return PropId::FontSynthesisSmallCaps;
+        if (p == "font-stretch") return PropId::FontStretch;
+        if (p == "font-variation-settings") return PropId::FontVariationSettings;
+        if (p == "font-optical-sizing") return PropId::FontOpticalSizing;
         if (p == "flex") return PropId::Flex;
         if (p == "flex-direction") return PropId::FlexDirection;
         if (p == "flex-wrap") return PropId::FlexWrap;

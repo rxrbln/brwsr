@@ -119,6 +119,7 @@ uint64_t Browser::script_font(Document& doc, JsEngine::FontQuery& q) {
         if (!st.font_families) return 1;
         FontFamilyList families = *st.font_families;
         families.scope = scope.frame;
+        families.axes = st.font_axes;
         for (const FontFaceDecl& d : _fonts.fonts_for(q.text, st.font_weight, st.font_italic, families)) {
             for (CssFont& f : _css_fonts) if (f.decl == d) { q.numbers.push_back(number_of(f)); break; }
             for (const auto& [number, f] : _script_fonts) if (f.used && scoped(f.decl, f.frame, true) == d) { q.numbers.push_back(number); break; }

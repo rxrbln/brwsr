@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -116,9 +117,46 @@ inline bool is_generic_font_name(std::string_view name, FontFamily& out) {
     return true;
 }
 
-// Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
 // What font-synthesis turns off
 inline constexpr uint8_t kSynthWeight = 1, kSynthStyle = 2, kSynthSmallCaps = 4;
+
+// The place of text on the axes of a variable font, beside weight and slope
+struct FontAxes {
+    float stretch = 100.0f; // percent
+    bool optical = true;    // font-optical-sizing
+    std::vector<std::pair<uint32_t, float>> settings; // font-variation-settings, by tag
+
+    bool operator==(const FontAxes&) const = default;
+    uint32_t hash() const {
+        uint32_t h = 2166136261u ^ static_cast<uint32_t>(optical);
+        const auto mix = [&](const auto& v) {
+            uint32_t w;
+            static_assert(sizeof v == sizeof w);
+            std::memcpy(&w, &v, sizeof w);
+            h = (h ^ w) * 16777619u;
+            h ^= h >> 15;
+        };
+        mix(stretch);
+        for (const auto& [tag, v] : settings) { mix(tag); mix(v); }
+        return h;
+    }
+};
+
+// Shared by styles and lists of families; empty for the usual place
+struct FontAxesRef {
+    std::shared_ptr<const FontAxes> p;
+    uint32_t hash = 0;
+
+    explicit operator bool() const noexcept { return p != nullptr; }
+    FontAxes get() const { return p ? *p : FontAxes{}; }
+    void set(FontAxes a) {
+        p = a == FontAxes{} ? nullptr : std::make_shared<const FontAxes>(std::move(a));
+        hash = p ? p->hash() : 0;
+    }
+    bool operator==(const FontAxesRef& o) const noexcept { return p == o.p || (p && o.p && hash == o.hash && *p == *o.p); }
+};
+
+// Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
 
 struct FontFamilyList {
     std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order
@@ -126,12 +164,14 @@ struct FontFamilyList {
     uint32_t hash = 0;              // non-zero FNV-1a hash of `names`
     bool ligatures = true;          // off for spaced letters, so that each keeps its place
     uint8_t no_synthesis = 0;       // kSynth...
+    FontAxesRef axes;
     uint32_t scope = 0;             // the <iframe> whose @font-face rules count, 0 for the page
     std::string text;               // computed value of font-family
 
     bool empty() const noexcept { return names.empty(); }
+    uint32_t key() const noexcept { return hash ^ no_synthesis ^ axes.hash; }
     bool operator==(const FontFamilyList& o) const noexcept {
-        return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && scope == o.scope && names == o.names;
+        return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && axes == o.axes && scope == o.scope && names == o.names;
     }
     bool operator!=(const FontFamilyList& o) const noexcept { return !(*this == o); }
 };
@@ -733,6 +773,7 @@ struct ComputedStyle {
     float         word_spacing = 0.0f;
     TextSpacing   spacing() const { return {letter_spacing, word_spacing}; }
     uint8_t       no_synthesis = 0; // kSynth...
+    FontAxesRef   font_axes;
     uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
     OverflowWrap  overflow_wrap = OverflowWrap::Normal;
@@ -851,6 +892,10 @@ bool replace_vars(std::string_view val, const CustomPropMap* props, std::string&
 std::string color_scheme_text(std::string_view val);
 // CSS Fonts 4 §7.6: the shorthand from and to what is off
 bool parse_font_synthesis(std::string_view val, uint8_t& off);
+bool parse_font_stretch(std::string_view val, float& percent);
+std::string_view font_stretch_word(float percent); // empty without one
+bool parse_font_variations(std::string_view val, std::vector<std::pair<uint32_t, float>>& out); // in the order of the text
+std::string font_variations_text(const std::vector<std::pair<uint32_t, float>>& settings);
 std::string font_synthesis_text(uint8_t off);
 
 inline constexpr Color kPlaceholderColor = Color::rgb(117, 117, 117);

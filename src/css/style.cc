@@ -1965,7 +1965,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Opacity: reset(&S::opacity); break;
     case PropId::BoxShadow: reset(&S::shadows); break;
     case PropId::Font:
-        inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::font_size_absolute, &S::line_height, &S::line_height_px, &S::font_family, &S::font_families);
+        inherit(&S::font_weight, &S::font_italic, &S::font_size, &S::font_size_absolute, &S::line_height, &S::line_height_px, &S::font_family, &S::font_families, &S::font_axes);
         break;
     case PropId::FontSize: inherit(&S::font_size, &S::font_size_absolute); break;
     case PropId::FontWeight: inherit(&S::font_weight); break;
@@ -1986,6 +1986,14 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::FontVariant:
     case PropId::FontFeatureSettings: inherit(&S::no_ligatures); break;
     case PropId::FontSynthesis: inherit(&S::no_synthesis); break;
+    case PropId::FontStretch: case PropId::FontVariationSettings: case PropId::FontOpticalSizing: {
+        FontAxes a = st.font_axes.get(), from = inh_src.font_axes.get();
+        if (pid == PropId::FontStretch) a.stretch = from.stretch;
+        else if (pid == PropId::FontOpticalSizing) a.optical = from.optical;
+        else a.settings = std::move(from.settings);
+        st.font_axes.set(std::move(a));
+        break;
+    }
     case PropId::FontSynthesisWeight: case PropId::FontSynthesisStyle: case PropId::FontSynthesisSmallCaps: {
         const uint8_t bit = synthesis_bit(pid), from = inh_src.no_synthesis;
         st.no_synthesis = static_cast<uint8_t>((st.no_synthesis & ~bit) | (from & bit));
@@ -2801,10 +2809,11 @@ void finalize_line_height(ComputedStyle& s) {
 // CSS Text 3 §8.2: no common ligatures between spaced letters
 void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     const bool on = s.no_ligatures == 0 && s.letter_spacing == 0.0f;
-    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->no_synthesis == s.no_synthesis && s.font_families->scope == env.frame)) return;
+    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->no_synthesis == s.no_synthesis && s.font_families->axes == s.font_axes && s.font_families->scope == env.frame)) return;
     auto list = std::make_shared<FontFamilyList>(*s.font_families);
     list->ligatures = on;
     list->no_synthesis = s.no_synthesis;
+    list->axes = s.font_axes;
     list->scope = env.frame;
     s.font_families = std::move(list);
 }
@@ -2886,6 +2895,7 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
     };
     std::string_view weight = "normal", line_height = "normal", t;
     bool italic = false, oblique = false;
+    FontAxes axes;
     for (;;) {
         t = next();
         if (t.empty()) return;
@@ -2895,8 +2905,12 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
         if (oblique && digits && in(t.substr(digits), {"deg", "grad", "rad", "turn"})) continue;
         oblique = false;
         if (in(t, {"bold", "bolder", "lighter"}) || (digits == t.size() && n >= 1.0f && n <= 1000.0f)) { weight = t; continue; }
-        if (in(t, {"normal", "small-caps", "condensed", "expanded", "semi-condensed", "semi-expanded", "extra-condensed", "extra-expanded",
-                   "ultra-condensed", "ultra-expanded"})) continue;
+        if (in(t, {"normal", "small-caps"})) continue;
+        if (float percent; t.back() != '%' && parse_font_stretch(t, percent)) {
+            if (axes.stretch != 100.0f) return;
+            axes.stretch = percent;
+            continue;
+        }
         break;
     }
     std::string_view family;
@@ -2922,6 +2936,7 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
     }
     set_font_weight(st, parent, weight);
     st.font_italic = italic;
+    st.font_axes.set(std::move(axes));
     parse_css_font_family(family, st.font_family, st.font_families);
 }
 
@@ -3019,7 +3034,15 @@ bool known_keyword(PropId pid, std::string_view val) {
         uint8_t off;
         return parse_font_synthesis(val, off);
     }
-    case PropId::FontSynthesisWeight: case PropId::FontSynthesisStyle: case PropId::FontSynthesisSmallCaps: return any({"auto", "none"});
+    case PropId::FontSynthesisWeight: case PropId::FontSynthesisStyle: case PropId::FontSynthesisSmallCaps: case PropId::FontOpticalSizing: return any({"auto", "none"});
+    case PropId::FontStretch: {
+        float percent;
+        return parse_font_stretch(val, percent);
+    }
+    case PropId::FontVariationSettings: {
+        std::vector<std::pair<uint32_t, float>> settings;
+        return parse_font_variations(val, settings);
+    }
     case PropId::TextDecoration: {
         DecorationParts parts;
         return split_decoration(val, parts);
@@ -4311,6 +4334,31 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::FontSynthesisSmallCaps: {
         const uint8_t bit = synthesis_bit(pid);
         st.no_synthesis = static_cast<uint8_t>((st.no_synthesis & ~bit) | (ascii_ieq(val, "none") ? bit : 0));
+        break;
+    }
+    case PropId::FontStretch: {
+        FontAxes a = st.font_axes.get();
+        if (parse_font_stretch(val, a.stretch)) st.font_axes.set(std::move(a));
+        break;
+    }
+    case PropId::FontVariationSettings: {
+        FontAxes a = st.font_axes.get();
+        if (!parse_font_variations(val, a.settings)) break;
+        // By tag, the last one of each counts
+        std::stable_sort(a.settings.begin(), a.settings.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+        size_t n = 0;
+        for (const auto& s : a.settings) {
+            if (n && a.settings[n - 1].first == s.first) --n;
+            a.settings[n++] = s;
+        }
+        a.settings.resize(n);
+        st.font_axes.set(std::move(a));
+        break;
+    }
+    case PropId::FontOpticalSizing: {
+        FontAxes a = st.font_axes.get();
+        a.optical = !ascii_ieq(val, "none");
+        st.font_axes.set(std::move(a));
         break;
     }
     case PropId::FontFeatureSettings: {
@@ -6547,6 +6595,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.word_spacing = from.word_spacing;
     st.no_ligatures = from.no_ligatures;
     st.no_synthesis = from.no_synthesis;
+    st.font_axes = from.font_axes;
     st.word_break = from.word_break;
     st.overflow_wrap = from.overflow_wrap;
     st.direction = from.direction;
@@ -6585,6 +6634,47 @@ bool parse_font_synthesis(std::string_view val, uint8_t& off) {
         off = static_cast<uint8_t>(off & ~bit);
     }
     return !words.empty();
+}
+
+static constexpr std::pair<std::string_view, float> kFontStretch[] = {
+    {"ultra-condensed", 50.0f}, {"extra-condensed", 62.5f}, {"condensed", 75.0f}, {"semi-condensed", 87.5f}, {"normal", 100.0f},
+    {"semi-expanded", 112.5f}, {"expanded", 125.0f}, {"extra-expanded", 150.0f}, {"ultra-expanded", 200.0f}};
+
+std::string_view font_stretch_word(float percent) {
+    for (const auto& [name, v] : kFontStretch) if (v == percent) return name;
+    return {};
+}
+
+bool parse_font_stretch(std::string_view val, float& percent) {
+    for (const auto& [name, v] : kFontStretch) if (ascii_ieq(val, name)) { percent = v; return true; }
+    Length l;
+    if (!parse_length(val, l) || (l.unit != Length::Unit::Percent && l.unit != Length::Unit::Calc) || l.resolve(0.0f, 0.0f, 0.0f, 0.0f, 0.0f) != 0.0f) return false;
+    const float v = l.resolve(100.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+    if (!std::isfinite(v) || (v < 0.0f && l.unit == Length::Unit::Percent)) return false;
+    percent = std::max(0.0f, v);
+    return true;
+}
+
+// CSS Fonts 4 7.2: [ <string> <number> ]#, the string has four characters
+bool parse_font_variations(std::string_view val, std::vector<std::pair<uint32_t, float>>& out) {
+    std::vector<std::pair<uint32_t, float>> settings;
+    if (!ascii_ieq(val, "normal")) {
+        for (const std::string_view item : split_top_level(val, ',')) {
+            const std::string_view s = trim_view(item);
+            if (s.size() < 7 || (s[0] != '"' && s[0] != '\'') || s[5] != s[0]) return false;
+            uint32_t tag = 0;
+            for (const char c : s.substr(1, 4)) {
+                if (c < 0x20 || c > 0x7E) return false;
+                tag = tag << 8 | static_cast<uint32_t>(c);
+            }
+            float v = 0.0f;
+            if (!parse_number(trim_view(s.substr(6)), v) || !std::isfinite(v)) return false;
+            settings.emplace_back(tag, v);
+        }
+        if (settings.empty()) return false;
+    }
+    out = std::move(settings);
+    return true;
 }
 
 std::string font_synthesis_text(uint8_t off) {
@@ -7690,7 +7780,10 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     }
     case PropId::GridTemplateColumns:
     case PropId::GridTemplateRows: return val.find("masonry") == std::string_view::npos;
-    case PropId::Font: return val.find(' ') != std::string_view::npos || one_of({"caption", "icon", "menu", "message-box", "small-caption", "status-bar"});
+    case PropId::Font: {
+        ComputedStyle st;
+        return parse_font_shorthand(val, st);
+    }
     case PropId::Color:
     case PropId::BackgroundColor:
     case PropId::OutlineColor:

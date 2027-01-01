@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <tuple>
 #include <unordered_map>
@@ -918,10 +919,12 @@ struct FontEngine::Impl {
             }
             const uint32_t size = base.has_axis("opsz") ? std::min(static_cast<uint32_t>((px + 32) / 64), 8191u) : 0u;
             const uint64_t key = static_cast<uint64_t>(w * 16.0f) << 16 | size << 3 | (synth.bold ? 4u : 0u) | (synth.slant ? 2u : 0u) | (italic ? 1u : 0u);
-            FaceRef& f = instances[key];
+            FontAxes axes = families ? families->axes.get() : FontAxes{};
+            axes.stretch = std::clamp(axes.stretch, std::min(decl.stretch_min, decl.stretch_max), std::max(decl.stretch_min, decl.stretch_max));
+            FaceRef& f = instances[key ^ static_cast<uint64_t>(axes == FontAxes{} ? 0u : axes.hash()) * 0x9E3779B97F4A7C15ull];
             if (!f) {
                 auto made = std::make_shared<Face>();
-                made->file = base.instance(w, italic && decl.italic, static_cast<float>(px) / 64.0f);
+                made->file = base.instance(w, italic && decl.italic, static_cast<float>(px) / 64.0f, axes);
                 if (!made->file) made->file = font->file;
                 made->kern = font->kern;
                 made->synth = synth;
@@ -956,6 +959,7 @@ struct FontEngine::Impl {
         face->installed = &font;
         face->decl.weight_min = font.variable ? 1.0f : static_cast<float>(font.weight);
         face->decl.weight_max = font.variable ? 1000.0f : static_cast<float>(font.weight);
+        if (font.variable) face->decl.stretch_min = 0.0f, face->decl.stretch_max = std::numeric_limits<float>::max();
         face->decl.italic = font.italic;
         face->decl.upright = !font.italic;
         return face;
@@ -1147,17 +1151,18 @@ struct FontEngine::Impl {
         // An @font-face may replace a generic family
         if (const WebFamily* web = web_family(generic_name(fam), families)) mix_family(*web);
         if (sig && families && families->no_synthesis) mix_tag(families->no_synthesis);
+        if (sig && families && families->axes) mix_tag(families->axes.hash | 1ull << 61);
         if (sig && joins(families) && !(sig ^= 0x5851F42D4C957F2Dull)) sig = 1;
         return sig;
     }
 
     // CSS Fonts 4 §5.2: the best style of a family; the faces that differ only in unicode-range belong together.
-    static WebFace* match_style(const WebFamily& fam, int weight, bool italic) {
-        const float w = static_cast<float>(std::clamp(weight, 1, 1000));
+    static WebFace* match_style(const WebFamily& fam, int weight, bool italic, const FontFamilyList* families) {
+        const float w = static_cast<float>(std::clamp(weight, 1, 1000)), wide = families && families->axes ? families->axes.p->stretch : 100.0f;
         WebFace* best = nullptr;
         std::array<float, 5> best_score{};
         for (const auto& f : fam.faces) {
-            const auto stretch = range_distance(f->decl.stretch_min, f->decl.stretch_max, 100.0f, false, 0.0f);
+            const auto stretch = range_distance(f->decl.stretch_min, f->decl.stretch_max, wide, wide > 100.0f, std::numeric_limits<float>::max());
             const auto heavy = range_distance(f->decl.weight_min, f->decl.weight_max, w, w >= 400.0f, w <= 500.0f ? 500.0f : 1000.0f);
             const bool slope = italic ? f->decl.italic : f->decl.upright;
             const std::array<float, 5> score{static_cast<float>(stretch.first), stretch.second, slope ? 0.0f : 1.0f, static_cast<float>(heavy.first), heavy.second};
@@ -1175,12 +1180,12 @@ struct FontEngine::Impl {
     };
 
     // The best style of an installed family, null if there is no such family
-    WebFace* installed_locked(const std::string& name, int weight, bool italic) {
+    WebFace* installed_locked(const std::string& name, int weight, bool italic, const FontFamilyList* families) {
         const auto known = installed.find(name);
         if (known == installed.end()) return nullptr;
         WebFamily& fam = installed_used[name];
         if (fam.faces.empty()) for (const SystemFont* f : known->second) fam.faces.push_back(make_installed(*f));
-        WebFace* face = match_style(fam, weight, italic);
+        WebFace* face = match_style(fam, weight, italic, families);
         if (!face->font && face->state != WebFace::State::Failed) {
             face->font = load_installed_font(*face->installed);
             if (!face->font) face->state = WebFace::State::Failed;
@@ -1294,7 +1299,7 @@ struct FontEngine::Impl {
         auto try_family = [&](const std::string& name) {
             const WebFamily* web = web_family(name, families);
             if (!web) return false;
-            const WebFace* style = match_style(*web, weight, italic);
+            const WebFace* style = match_style(*web, weight, italic, families);
             // The last rule wins where ranges overlap
             for (auto f = web->faces.rbegin(); f != web->faces.rend(); ++f) {
                 WebFace& face = **f;
@@ -1334,7 +1339,7 @@ struct FontEngine::Impl {
                     return out;
                 }
                 if (try_family(name)) return out;
-                WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic);
+                WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic, families);
                 if (!face) continue;
                 if (const uint32_t gid = face->font->file->glyph_index(cp)) {
                     out.face = &face->instance(weight, italic, px, families);
@@ -1372,7 +1377,7 @@ struct FontEngine::Impl {
         auto of_family = [&](const std::string& name) -> const FaceRef* {
             const WebFamily* web = web_family(name, families);
             if (!web) return nullptr;
-            const WebFace* style = match_style(*web, weight, italic);
+            const WebFace* style = match_style(*web, weight, italic, families);
             for (auto f = web->faces.rbegin(); f != web->faces.rend(); ++f)
                 if ((*f)->same_style(*style) && (*f)->in_range(' ') && ((*f)->font || open_local(**f))) return &(*f)->instance(weight, italic, px, families);
             return nullptr;
@@ -1384,7 +1389,7 @@ struct FontEngine::Impl {
                     if (const FaceRef& sys = system_face(g, weight, italic)) return sys;
                 }
                 if (const FaceRef* f = of_family(name)) return *f;
-                WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic);
+                WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic, families);
                 if (face) return face->instance(weight, italic, px, families);
             }
         }
@@ -2294,7 +2299,7 @@ std::vector<FontFaceDecl> FontEngine::fonts_for(std::string_view text, int weigh
     utf8::decode(text.data(), text.size(), [&](uint32_t cp) { cps.push_back(cp == utf8::kInvalid ? utf8::kReplacement : cp); });
     for (const auto& name : families.names) {
         const auto* fam = _impl->web_family(name, &families);
-        const Impl::WebFace* style = fam ? Impl::match_style(*fam, weight, italic) : nullptr;
+        const Impl::WebFace* style = fam ? Impl::match_style(*fam, weight, italic, &families) : nullptr;
         if (!style) continue;
         for (const auto& f : fam->faces)
             if (f->declared && f->same_style(*style) && std::any_of(cps.begin(), cps.end(), [&](uint32_t cp) { return f->in_range(cp); })) out.push_back(f->decl);

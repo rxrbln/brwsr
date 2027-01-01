@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include "css/style.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -53,7 +55,7 @@ public:
     bool has_axis(const char (&name)[5]) const;
     FontSynthesis own_style() const; // that the file has without our help, by OS/2 or head
     // The instance of a variable font for this style, null if the font is not variable.
-    std::shared_ptr<const FontFile> instance(float weight, bool italic, float em_px) const;
+    std::shared_ptr<const FontFile> instance(float weight, bool italic, float em_px, const FontAxes& axes = {}) const;
 
     const std::vector<uint8_t>& bytes() const;
     float scale(float em_px) const { return em_px / _upem; }

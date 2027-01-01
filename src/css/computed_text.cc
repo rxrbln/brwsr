@@ -340,6 +340,9 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     if (prop == "text-fill-color") return css_color_text(st.color);
     if (prop == "list-style-position") return st.list_style_inside ? "inside" : "outside";
     if (prop == "font-variant-ligatures") return st.no_ligatures & 1 ? "none" : "normal";
+    if (prop == "font-stretch") return number(st.font_axes.get().stretch) + "%";
+    if (prop == "font-variation-settings") return font_variations_text(st.font_axes.get().settings);
+    if (prop == "font-optical-sizing") return st.font_axes.get().optical ? "auto" : "none";
     if (prop == "font-synthesis") return font_synthesis_text(st.no_synthesis);
     if (prop == "font-synthesis-weight") return st.no_synthesis & kSynthWeight ? "none" : "auto";
     if (prop == "font-synthesis-style") return st.no_synthesis & kSynthStyle ? "none" : "auto";
@@ -486,6 +489,17 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, const
     }
     if (out.empty()) out = "none";
     return true;
+}
+
+std::string font_variations_text(const std::vector<std::pair<uint32_t, float>>& settings) {
+    if (settings.empty()) return "normal";
+    std::string out;
+    for (const auto& [tag, v] : settings) {
+        out += out.empty() ? "\"" : ", \"";
+        for (int shift = 24; shift >= 0; shift -= 8) out += static_cast<char>(tag >> shift & 0xFF);
+        out += "\" " + number(v);
+    }
+    return out;
 }
 
 } // namespace brwsr
