@@ -85,6 +85,176 @@ mr=x,y
 matrix=0,-0.167,-0.5,0,1,0.333
 )_";
 
+// Different: a number of octaves that is none counts as 1, setStdDeviation() is seen in the attribute at once; zoomAndPan is not in SVG 2
+constexpr const char* k_filters = R"_(<!doctype html><meta charset=utf-8><svg id=s width=100 height=50><filter id=f><feBlend id=bl in=SourceGraphic in2=b mode=color-dodge result=r1 x=1 y="5%" /><feColorMatrix id=cm type=saturate values="0.5 1, 2"/><feComponentTransfer id=ct><feFuncR id=fr type=table tableValues="0 .5 1"/><feFuncG/><feFuncB/><feFuncA slope=2 /></feComponentTransfer><feComposite id=co operator=arithmetic k1=".5" k2=2 /><feConvolveMatrix id=cv order="3 5" kernelMatrix="1 2 3" preserveAlpha=true targetX=1 edgeMode=wrap kernelUnitLength=2 /><feDiffuseLighting id=dl surfaceScale=3><feDistantLight id=li azimuth=45 /></feDiffuseLighting><feDisplacementMap id=dm scale=10 xChannelSelector=G /><feDropShadow id=ds stdDeviation="1 2" dx=5 /><feFlood id=fl /><feGaussianBlur id=gb stdDeviation=3 /><feImage id=im href="#a" /><feMerge><feMergeNode id=mn in=x /></feMerge><feMorphology id=mo operator=dilate radius="4,5"/><feOffset id=of dx=1.5 /><feSpecularLighting id=sl specularExponent=20><fePointLight id=pl x=1 /><feSpotLight id=sp pointsAtX=3 /></feSpecularLighting><feTile id=ti /><feTurbulence id=tu type=fractalNoise baseFrequency="0.25 0.5" numOctaves=3 stitchTiles=stitch seed=7 /></filter><view id=vw viewBox="1 2 3 4" /></svg><script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
+<script>const o=[]; const $=i=>document.getElementById(i), N='http://www.w3.org/2000/svg', E=n=>document.createElementNS(N,n), t=(n,f)=>{let r; try{r=f()}catch(e){r='!'+e.name} o.push(n+'='+r)};
+const names='SVGComponentTransferFunctionElement SVGFEBlendElement SVGFEColorMatrixElement SVGFEComponentTransferElement SVGFECompositeElement SVGFEConvolveMatrixElement SVGFEDiffuseLightingElement SVGFEDisplacementMapElement SVGFEDistantLightElement SVGFEDropShadowElement SVGFEFloodElement SVGFEFuncAElement SVGFEFuncBElement SVGFEFuncGElement SVGFEFuncRElement SVGFEGaussianBlurElement SVGFEImageElement SVGFEMergeElement SVGFEMergeNodeElement SVGFEMorphologyElement SVGFEOffsetElement SVGFEPointLightElement SVGFESpecularLightingElement SVGFESpotLightElement SVGFETileElement SVGFETurbulenceElement SVGViewElement'.split(' ').filter(n=>n in window), val=v=>v&&typeof v==='object'?v.numberOfItems!==undefined?'['+Array.from(v,x=>x.value).join(' ')+']':v.unitType!==undefined?v.valueAsString:'baseVal' in v?v.constructor.name+' '+val(v.baseVal)+'/'+val(v.animVal):v instanceof SVGRect?'rect':v.constructor.name:v;
+t('names',()=>names);
+for(const n of names){const C=window[n];
+t(n,()=>[Object.getPrototypeOf(C).name,Object.getPrototypeOf(C.prototype)===Object.getPrototypeOf(C).prototype,Object.prototype.toString.call(C.prototype),C.length,Object.getOwnPropertyNames(C.prototype).filter(k=>!/^SVG_|^zoomAndPan/.test(k)).sort()].join('|'));
+t(n+' const',()=>Object.getOwnPropertyNames(C).filter(k=>/^SVG_/.test(k)&&!/ZOOM/.test(k)).map(k=>k+':'+C[k]+(C.prototype[k]===C[k]?'':'!')));
+t(n+' new',()=>new C)}
+for(const e of document.querySelectorAll('filter *, view')){const n=e.localName;t('set '+n+' '+e.constructor.name,()=>{const r=[];for(let p=Object.getPrototypeOf(e);p!==SVGElement.prototype;p=Object.getPrototypeOf(p))for(const k of Object.keys(p).sort())if(!/^SVG_|^zoom/.test(k)&&typeof e[k]!=='function')r.push(k+':'+val(e[k]));return r.join('|')});
+t('def '+n,()=>{const d=E(n),r=[];for(let p=Object.getPrototypeOf(d);p!==SVGElement.prototype;p=Object.getPrototypeOf(p))for(const k of Object.keys(p).sort())if(!/^SVG_/.test(k)&&!/^(x|y|width|height|viewBox|zoomAndPan)$/.test(k)&&typeof d[k]!=='function')r.push(k+':'+val(d[k]));return [d.constructor.name,...r].join('|')})}
+t('unknown',()=>['feFoo','feblend','FEBLEND','RECT','clippath','svg','div','foreignObject','SVG'].map(n=>E(n).constructor.name));t('html',()=>['svg','rect','DIV','Span'].map(n=>document.createElement(n).constructor.name+' '+document.createElementNS('http://www.w3.org/1999/xhtml',n).constructor.name));t('new',()=>[()=>new SVGElement,()=>new SVGRectElement,()=>new (class extends SVGGElement{})].map(f=>{try{return String(f())}catch(e){return e.name}}));
+t('same',()=>[$('gb').stdDeviationX===$('gb').stdDeviationX,$('bl').in1===$('bl').in1,$('bl') instanceof SVGElement,$('bl') instanceof SVGGraphicsElement,$('bl').in===undefined]);
+const W=(e,a,f)=>{let r;try{f();r='ok'}catch(x){r=x.name}return r+' '+e.getAttribute(a)};
+t('blur',()=>{const g=$('gb'),r=[];r.push(W(g,'stdDeviation',()=>g.stdDeviationX.baseVal=5),W(g,'stdDeviation',()=>g.stdDeviationY.baseVal=1.5),W(g,'stdDeviation',()=>g.setStdDeviation(7,8)),W(g,'stdDeviation',()=>g.setStdDeviation(7)),W(g,'stdDeviation',()=>g.setStdDeviation('a',1)),W(g,'stdDeviation',()=>g.setStdDeviation(NaN,1)),W(g,'stdDeviation',()=>g.setStdDeviation(2,2)),W(g,'stdDeviation',()=>$('ds').setStdDeviation(1,1)),$('ds').getAttribute('stdDeviation'));return r.join('|')});
+t('pair',()=>{const c=$('cv'),r=[];for(const v of ['3','3 4','3,4','','a','3 b','1 2 3','3.7','-2','3 , 4',' 5 ']){c.setAttribute('order',v);c.setAttribute('kernelUnitLength',v);r.push(v+':'+[c.orderX.baseVal,c.orderY.baseVal,c.kernelUnitLengthX.baseVal,c.kernelUnitLengthY.baseVal])}c.removeAttribute('order');r.push(W(c,'order',()=>c.orderX.baseVal=5),W(c,'order',()=>c.orderY.baseVal=4.9),W(c,'order',()=>c.orderY.baseVal=-4),W(c,'order',()=>c.orderY.baseVal='x'));return r.join('|')});
+t('int',()=>{const e=$('tu'),r=[];for(const v of ['2','2.5','-1','x','1e2',' 4 ','+3','']){e.setAttribute('numOctaves',v);r.push(v+':'+e.numOctaves.baseVal)}r.push(W(e,'numOctaves',()=>e.numOctaves.baseVal=9.9),W(e,'numOctaves',()=>e.numOctaves.animVal=3),W(e,'seed',()=>e.seed.baseVal=0.5),W(e,'seed',()=>e.seed.baseVal='q'));return r.join('|')});
+t('bool',()=>{const e=$('cv'),p=e.preserveAlpha,r=[];for(const v of ['true','false','TRUE','1',' true','']){e.setAttribute('preserveAlpha',v);r.push(v+':'+p.baseVal)}e.removeAttribute('preserveAlpha');r.push(p.baseVal,W(e,'preserveAlpha',()=>p.baseVal=1),p.animVal,W(e,'preserveAlpha',()=>p.baseVal=false),String(p),W(e,'preserveAlpha',()=>new SVGAnimatedBoolean),W(e,'preserveAlpha',()=>new SVGAnimatedInteger));return r.join('|')});
+t('enum',()=>{const e=$('bl'),r=[];for(const v of ['luminosity','normal','NORMAL','x','overlay']){e.setAttribute('mode',v);r.push(v+':'+e.mode.baseVal)}r.push(W(e,'mode',()=>e.mode.baseVal=16),W(e,'mode',()=>e.mode.baseVal=17),W(e,'mode',()=>e.mode.baseVal=0));const c=$('co');for(const v of ['over','in','out','atop','xor','arithmetic','lighter']){c.setAttribute('operator',v);r.push(v+':'+c.operator.baseVal)}r.push(W(c,'operator',()=>c.operator.baseVal=7),W(c,'operator',()=>c.operator.baseVal=5));return r.join('|')});
+t('str',()=>{const e=$('bl'),r=[];r.push(W(e,'in',()=>e.in1.baseVal='zz'),W(e,'in2',()=>e.in2.baseVal=5),W(e,'result',()=>e.result.baseVal=''),W(e,'x',()=>e.x.baseVal.value=3),W($('im'),'href',()=>$('im').href.baseVal='#b'));return r.join('|')});
+t('list',()=>{const e=$('cm'),l=e.values.baseVal,r=[];l[0].value=9;r.push(e.getAttribute('values'));const n=$('s').createSVGNumber();n.value=4;l.appendItem(n);r.push(e.getAttribute('values'));return r.join('|')});
+said(o.join('\n'))</script>)_";
+constexpr const char* k_filters_lines = R"_(names=SVGComponentTransferFunctionElement,SVGFEBlendElement,SVGFEColorMatrixElement,SVGFEComponentTransferElement,SVGFECompositeElement,SVGFEConvolveMatrixElement,SVGFEDiffuseLightingElement,SVGFEDisplacementMapElement,SVGFEDistantLightElement,SVGFEDropShadowElement,SVGFEFloodElement,SVGFEFuncAElement,SVGFEFuncBElement,SVGFEFuncGElement,SVGFEFuncRElement,SVGFEGaussianBlurElement,SVGFEImageElement,SVGFEMergeElement,SVGFEMergeNodeElement,SVGFEMorphologyElement,SVGFEOffsetElement,SVGFEPointLightElement,SVGFESpecularLightingElement,SVGFESpotLightElement,SVGFETileElement,SVGFETurbulenceElement,SVGViewElement
+SVGComponentTransferFunctionElement=SVGElement|true|[object SVGComponentTransferFunctionElement]|0|amplitude,constructor,exponent,intercept,offset,slope,tableValues,type
+SVGComponentTransferFunctionElement const=SVG_FECOMPONENTTRANSFER_TYPE_UNKNOWN:0,SVG_FECOMPONENTTRANSFER_TYPE_IDENTITY:1,SVG_FECOMPONENTTRANSFER_TYPE_TABLE:2,SVG_FECOMPONENTTRANSFER_TYPE_DISCRETE:3,SVG_FECOMPONENTTRANSFER_TYPE_LINEAR:4,SVG_FECOMPONENTTRANSFER_TYPE_GAMMA:5
+SVGComponentTransferFunctionElement new=!TypeError
+SVGFEBlendElement=SVGElement|true|[object SVGFEBlendElement]|0|constructor,height,in1,in2,mode,result,width,x,y
+SVGFEBlendElement const=SVG_FEBLEND_MODE_UNKNOWN:0,SVG_FEBLEND_MODE_NORMAL:1,SVG_FEBLEND_MODE_MULTIPLY:2,SVG_FEBLEND_MODE_SCREEN:3,SVG_FEBLEND_MODE_DARKEN:4,SVG_FEBLEND_MODE_LIGHTEN:5,SVG_FEBLEND_MODE_OVERLAY:6,SVG_FEBLEND_MODE_COLOR_DODGE:7,SVG_FEBLEND_MODE_COLOR_BURN:8,SVG_FEBLEND_MODE_HARD_LIGHT:9,SVG_FEBLEND_MODE_SOFT_LIGHT:10,SVG_FEBLEND_MODE_DIFFERENCE:11,SVG_FEBLEND_MODE_EXCLUSION:12,SVG_FEBLEND_MODE_HUE:13,SVG_FEBLEND_MODE_SATURATION:14,SVG_FEBLEND_MODE_COLOR:15,SVG_FEBLEND_MODE_LUMINOSITY:16
+SVGFEBlendElement new=!TypeError
+SVGFEColorMatrixElement=SVGElement|true|[object SVGFEColorMatrixElement]|0|constructor,height,in1,result,type,values,width,x,y
+SVGFEColorMatrixElement const=SVG_FECOLORMATRIX_TYPE_UNKNOWN:0,SVG_FECOLORMATRIX_TYPE_MATRIX:1,SVG_FECOLORMATRIX_TYPE_SATURATE:2,SVG_FECOLORMATRIX_TYPE_HUEROTATE:3,SVG_FECOLORMATRIX_TYPE_LUMINANCETOALPHA:4
+SVGFEColorMatrixElement new=!TypeError
+SVGFEComponentTransferElement=SVGElement|true|[object SVGFEComponentTransferElement]|0|constructor,height,in1,result,width,x,y
+SVGFEComponentTransferElement const=
+SVGFEComponentTransferElement new=!TypeError
+SVGFECompositeElement=SVGElement|true|[object SVGFECompositeElement]|0|constructor,height,in1,in2,k1,k2,k3,k4,operator,result,width,x,y
+SVGFECompositeElement const=SVG_FECOMPOSITE_OPERATOR_UNKNOWN:0,SVG_FECOMPOSITE_OPERATOR_OVER:1,SVG_FECOMPOSITE_OPERATOR_IN:2,SVG_FECOMPOSITE_OPERATOR_OUT:3,SVG_FECOMPOSITE_OPERATOR_ATOP:4,SVG_FECOMPOSITE_OPERATOR_XOR:5,SVG_FECOMPOSITE_OPERATOR_ARITHMETIC:6
+SVGFECompositeElement new=!TypeError
+SVGFEConvolveMatrixElement=SVGElement|true|[object SVGFEConvolveMatrixElement]|0|bias,constructor,divisor,edgeMode,height,in1,kernelMatrix,kernelUnitLengthX,kernelUnitLengthY,orderX,orderY,preserveAlpha,result,targetX,targetY,width,x,y
+SVGFEConvolveMatrixElement const=SVG_EDGEMODE_UNKNOWN:0,SVG_EDGEMODE_DUPLICATE:1,SVG_EDGEMODE_WRAP:2,SVG_EDGEMODE_NONE:3
+SVGFEConvolveMatrixElement new=!TypeError
+SVGFEDiffuseLightingElement=SVGElement|true|[object SVGFEDiffuseLightingElement]|0|constructor,diffuseConstant,height,in1,kernelUnitLengthX,kernelUnitLengthY,result,surfaceScale,width,x,y
+SVGFEDiffuseLightingElement const=
+SVGFEDiffuseLightingElement new=!TypeError
+SVGFEDisplacementMapElement=SVGElement|true|[object SVGFEDisplacementMapElement]|0|constructor,height,in1,in2,result,scale,width,x,xChannelSelector,y,yChannelSelector
+SVGFEDisplacementMapElement const=SVG_CHANNEL_UNKNOWN:0,SVG_CHANNEL_R:1,SVG_CHANNEL_G:2,SVG_CHANNEL_B:3,SVG_CHANNEL_A:4
+SVGFEDisplacementMapElement new=!TypeError
+SVGFEDistantLightElement=SVGElement|true|[object SVGFEDistantLightElement]|0|azimuth,constructor,elevation
+SVGFEDistantLightElement const=
+SVGFEDistantLightElement new=!TypeError
+SVGFEDropShadowElement=SVGElement|true|[object SVGFEDropShadowElement]|0|constructor,dx,dy,height,in1,result,setStdDeviation,stdDeviationX,stdDeviationY,width,x,y
+SVGFEDropShadowElement const=
+SVGFEDropShadowElement new=!TypeError
+SVGFEFloodElement=SVGElement|true|[object SVGFEFloodElement]|0|constructor,height,result,width,x,y
+SVGFEFloodElement const=
+SVGFEFloodElement new=!TypeError
+SVGFEFuncAElement=SVGComponentTransferFunctionElement|true|[object SVGFEFuncAElement]|0|constructor
+SVGFEFuncAElement const=
+SVGFEFuncAElement new=!TypeError
+SVGFEFuncBElement=SVGComponentTransferFunctionElement|true|[object SVGFEFuncBElement]|0|constructor
+SVGFEFuncBElement const=
+SVGFEFuncBElement new=!TypeError
+SVGFEFuncGElement=SVGComponentTransferFunctionElement|true|[object SVGFEFuncGElement]|0|constructor
+SVGFEFuncGElement const=
+SVGFEFuncGElement new=!TypeError
+SVGFEFuncRElement=SVGComponentTransferFunctionElement|true|[object SVGFEFuncRElement]|0|constructor
+SVGFEFuncRElement const=
+SVGFEFuncRElement new=!TypeError
+SVGFEGaussianBlurElement=SVGElement|true|[object SVGFEGaussianBlurElement]|0|constructor,height,in1,result,setStdDeviation,stdDeviationX,stdDeviationY,width,x,y
+SVGFEGaussianBlurElement const=
+SVGFEGaussianBlurElement new=!TypeError
+SVGFEImageElement=SVGElement|true|[object SVGFEImageElement]|0|constructor,height,href,preserveAspectRatio,result,width,x,y
+SVGFEImageElement const=
+SVGFEImageElement new=!TypeError
+SVGFEMergeElement=SVGElement|true|[object SVGFEMergeElement]|0|constructor,height,result,width,x,y
+SVGFEMergeElement const=
+SVGFEMergeElement new=!TypeError
+SVGFEMergeNodeElement=SVGElement|true|[object SVGFEMergeNodeElement]|0|constructor,in1
+SVGFEMergeNodeElement const=
+SVGFEMergeNodeElement new=!TypeError
+SVGFEMorphologyElement=SVGElement|true|[object SVGFEMorphologyElement]|0|constructor,height,in1,operator,radiusX,radiusY,result,width,x,y
+SVGFEMorphologyElement const=SVG_MORPHOLOGY_OPERATOR_UNKNOWN:0,SVG_MORPHOLOGY_OPERATOR_ERODE:1,SVG_MORPHOLOGY_OPERATOR_DILATE:2
+SVGFEMorphologyElement new=!TypeError
+SVGFEOffsetElement=SVGElement|true|[object SVGFEOffsetElement]|0|constructor,dx,dy,height,in1,result,width,x,y
+SVGFEOffsetElement const=
+SVGFEOffsetElement new=!TypeError
+SVGFEPointLightElement=SVGElement|true|[object SVGFEPointLightElement]|0|constructor,x,y,z
+SVGFEPointLightElement const=
+SVGFEPointLightElement new=!TypeError
+SVGFESpecularLightingElement=SVGElement|true|[object SVGFESpecularLightingElement]|0|constructor,height,in1,kernelUnitLengthX,kernelUnitLengthY,result,specularConstant,specularExponent,surfaceScale,width,x,y
+SVGFESpecularLightingElement const=
+SVGFESpecularLightingElement new=!TypeError
+SVGFESpotLightElement=SVGElement|true|[object SVGFESpotLightElement]|0|constructor,limitingConeAngle,pointsAtX,pointsAtY,pointsAtZ,specularExponent,x,y,z
+SVGFESpotLightElement const=
+SVGFESpotLightElement new=!TypeError
+SVGFETileElement=SVGElement|true|[object SVGFETileElement]|0|constructor,height,in1,result,width,x,y
+SVGFETileElement const=
+SVGFETileElement new=!TypeError
+SVGFETurbulenceElement=SVGElement|true|[object SVGFETurbulenceElement]|0|baseFrequencyX,baseFrequencyY,constructor,height,numOctaves,result,seed,stitchTiles,type,width,x,y
+SVGFETurbulenceElement const=SVG_TURBULENCE_TYPE_UNKNOWN:0,SVG_TURBULENCE_TYPE_FRACTALNOISE:1,SVG_TURBULENCE_TYPE_TURBULENCE:2,SVG_STITCHTYPE_UNKNOWN:0,SVG_STITCHTYPE_STITCH:1,SVG_STITCHTYPE_NOSTITCH:2
+SVGFETurbulenceElement new=!TypeError
+SVGViewElement=SVGElement|true|[object SVGViewElement]|0|constructor,preserveAspectRatio,viewBox
+SVGViewElement const=
+SVGViewElement new=!TypeError
+set feBlend SVGFEBlendElement=height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString SourceGraphic/SourceGraphic|in2:SVGAnimatedString b/b|mode:SVGAnimatedEnumeration 7/7|result:SVGAnimatedString r1/r1|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 1/1|y:SVGAnimatedLength 5%/5%
+def feBlend=SVGFEBlendElement|in1:SVGAnimatedString /|in2:SVGAnimatedString /|mode:SVGAnimatedEnumeration 1/1|result:SVGAnimatedString /
+set feColorMatrix SVGFEColorMatrixElement=height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|result:SVGAnimatedString /|type:SVGAnimatedEnumeration 2/2|values:SVGAnimatedNumberList [0.5 1 2]/[0.5 1 2]|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feColorMatrix=SVGFEColorMatrixElement|in1:SVGAnimatedString /|result:SVGAnimatedString /|type:SVGAnimatedEnumeration 1/1|values:SVGAnimatedNumberList []/[]
+set feComponentTransfer SVGFEComponentTransferElement=height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|result:SVGAnimatedString /|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feComponentTransfer=SVGFEComponentTransferElement|in1:SVGAnimatedString /|result:SVGAnimatedString /
+set feFuncR SVGFEFuncRElement=amplitude:SVGAnimatedNumber 1/1|exponent:SVGAnimatedNumber 1/1|intercept:SVGAnimatedNumber 0/0|offset:SVGAnimatedNumber 0/0|slope:SVGAnimatedNumber 1/1|tableValues:SVGAnimatedNumberList [0 0.5 1]/[0 0.5 1]|type:SVGAnimatedEnumeration 2/2
+def feFuncR=SVGFEFuncRElement|amplitude:SVGAnimatedNumber 1/1|exponent:SVGAnimatedNumber 1/1|intercept:SVGAnimatedNumber 0/0|offset:SVGAnimatedNumber 0/0|slope:SVGAnimatedNumber 1/1|tableValues:SVGAnimatedNumberList []/[]|type:SVGAnimatedEnumeration 1/1
+set feFuncG SVGFEFuncGElement=amplitude:SVGAnimatedNumber 1/1|exponent:SVGAnimatedNumber 1/1|intercept:SVGAnimatedNumber 0/0|offset:SVGAnimatedNumber 0/0|slope:SVGAnimatedNumber 1/1|tableValues:SVGAnimatedNumberList []/[]|type:SVGAnimatedEnumeration 1/1
+def feFuncG=SVGFEFuncGElement|amplitude:SVGAnimatedNumber 1/1|exponent:SVGAnimatedNumber 1/1|intercept:SVGAnimatedNumber 0/0|offset:SVGAnimatedNumber 0/0|slope:SVGAnimatedNumber 1/1|tableValues:SVGAnimatedNumberList []/[]|type:SVGAnimatedEnumeration 1/1
+set feFuncB SVGFEFuncBElement=amplitude:SVGAnimatedNumber 1/1|exponent:SVGAnimatedNumber 1/1|intercept:SVGAnimatedNumber 0/0|offset:SVGAnimatedNumber 0/0|slope:SVGAnimatedNumber 1/1|tableValues:SVGAnimatedNumberList []/[]|type:SVGAnimatedEnumeration 1/1
+def feFuncB=SVGFEFuncBElement|amplitude:SVGAnimatedNumber 1/1|exponent:SVGAnimatedNumber 1/1|intercept:SVGAnimatedNumber 0/0|offset:SVGAnimatedNumber 0/0|slope:SVGAnimatedNumber 1/1|tableValues:SVGAnimatedNumberList []/[]|type:SVGAnimatedEnumeration 1/1
+set feFuncA SVGFEFuncAElement=amplitude:SVGAnimatedNumber 1/1|exponent:SVGAnimatedNumber 1/1|intercept:SVGAnimatedNumber 0/0|offset:SVGAnimatedNumber 0/0|slope:SVGAnimatedNumber 2/2|tableValues:SVGAnimatedNumberList []/[]|type:SVGAnimatedEnumeration 1/1
+def feFuncA=SVGFEFuncAElement|amplitude:SVGAnimatedNumber 1/1|exponent:SVGAnimatedNumber 1/1|intercept:SVGAnimatedNumber 0/0|offset:SVGAnimatedNumber 0/0|slope:SVGAnimatedNumber 1/1|tableValues:SVGAnimatedNumberList []/[]|type:SVGAnimatedEnumeration 1/1
+set feComposite SVGFECompositeElement=height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|in2:SVGAnimatedString /|k1:SVGAnimatedNumber 0.5/0.5|k2:SVGAnimatedNumber 2/2|k3:SVGAnimatedNumber 0/0|k4:SVGAnimatedNumber 0/0|operator:SVGAnimatedEnumeration 6/6|result:SVGAnimatedString /|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feComposite=SVGFECompositeElement|in1:SVGAnimatedString /|in2:SVGAnimatedString /|k1:SVGAnimatedNumber 0/0|k2:SVGAnimatedNumber 0/0|k3:SVGAnimatedNumber 0/0|k4:SVGAnimatedNumber 0/0|operator:SVGAnimatedEnumeration 1/1|result:SVGAnimatedString /
+)_"
+R"_(set feConvolveMatrix SVGFEConvolveMatrixElement=bias:SVGAnimatedNumber 0/0|divisor:SVGAnimatedNumber 1/1|edgeMode:SVGAnimatedEnumeration 2/2|height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|kernelMatrix:SVGAnimatedNumberList [1 2 3]/[1 2 3]|kernelUnitLengthX:SVGAnimatedNumber 2/2|kernelUnitLengthY:SVGAnimatedNumber 2/2|orderX:SVGAnimatedInteger 3/3|orderY:SVGAnimatedInteger 5/5|preserveAlpha:SVGAnimatedBoolean true/true|result:SVGAnimatedString /|targetX:SVGAnimatedInteger 1/1|targetY:SVGAnimatedInteger 0/0|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feConvolveMatrix=SVGFEConvolveMatrixElement|bias:SVGAnimatedNumber 0/0|divisor:SVGAnimatedNumber 1/1|edgeMode:SVGAnimatedEnumeration 1/1|in1:SVGAnimatedString /|kernelMatrix:SVGAnimatedNumberList []/[]|kernelUnitLengthX:SVGAnimatedNumber 0/0|kernelUnitLengthY:SVGAnimatedNumber 0/0|orderX:SVGAnimatedInteger 3/3|orderY:SVGAnimatedInteger 3/3|preserveAlpha:SVGAnimatedBoolean false/false|result:SVGAnimatedString /|targetX:SVGAnimatedInteger 0/0|targetY:SVGAnimatedInteger 0/0
+set feDiffuseLighting SVGFEDiffuseLightingElement=diffuseConstant:SVGAnimatedNumber 1/1|height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|kernelUnitLengthX:SVGAnimatedNumber 0/0|kernelUnitLengthY:SVGAnimatedNumber 0/0|result:SVGAnimatedString /|surfaceScale:SVGAnimatedNumber 3/3|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feDiffuseLighting=SVGFEDiffuseLightingElement|diffuseConstant:SVGAnimatedNumber 1/1|in1:SVGAnimatedString /|kernelUnitLengthX:SVGAnimatedNumber 0/0|kernelUnitLengthY:SVGAnimatedNumber 0/0|result:SVGAnimatedString /|surfaceScale:SVGAnimatedNumber 1/1
+set feDistantLight SVGFEDistantLightElement=azimuth:SVGAnimatedNumber 45/45|elevation:SVGAnimatedNumber 0/0
+def feDistantLight=SVGFEDistantLightElement|azimuth:SVGAnimatedNumber 0/0|elevation:SVGAnimatedNumber 0/0
+set feDisplacementMap SVGFEDisplacementMapElement=height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|in2:SVGAnimatedString /|result:SVGAnimatedString /|scale:SVGAnimatedNumber 10/10|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|xChannelSelector:SVGAnimatedEnumeration 2/2|y:SVGAnimatedLength 0%/0%|yChannelSelector:SVGAnimatedEnumeration 4/4
+def feDisplacementMap=SVGFEDisplacementMapElement|in1:SVGAnimatedString /|in2:SVGAnimatedString /|result:SVGAnimatedString /|scale:SVGAnimatedNumber 0/0|xChannelSelector:SVGAnimatedEnumeration 4/4|yChannelSelector:SVGAnimatedEnumeration 4/4
+set feDropShadow SVGFEDropShadowElement=dx:SVGAnimatedNumber 5/5|dy:SVGAnimatedNumber 2/2|height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|result:SVGAnimatedString /|stdDeviationX:SVGAnimatedNumber 1/1|stdDeviationY:SVGAnimatedNumber 2/2|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feDropShadow=SVGFEDropShadowElement|dx:SVGAnimatedNumber 2/2|dy:SVGAnimatedNumber 2/2|in1:SVGAnimatedString /|result:SVGAnimatedString /|stdDeviationX:SVGAnimatedNumber 2/2|stdDeviationY:SVGAnimatedNumber 2/2
+set feFlood SVGFEFloodElement=height:SVGAnimatedLength 100%/100%|result:SVGAnimatedString /|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feFlood=SVGFEFloodElement|result:SVGAnimatedString /
+set feGaussianBlur SVGFEGaussianBlurElement=height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|result:SVGAnimatedString /|stdDeviationX:SVGAnimatedNumber 3/3|stdDeviationY:SVGAnimatedNumber 3/3|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feGaussianBlur=SVGFEGaussianBlurElement|in1:SVGAnimatedString /|result:SVGAnimatedString /|stdDeviationX:SVGAnimatedNumber 0/0|stdDeviationY:SVGAnimatedNumber 0/0
+set feImage SVGFEImageElement=height:SVGAnimatedLength 100%/100%|href:SVGAnimatedString #a/#a|preserveAspectRatio:SVGAnimatedPreserveAspectRatio SVGPreserveAspectRatio/SVGPreserveAspectRatio|result:SVGAnimatedString /|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feImage=SVGFEImageElement|href:SVGAnimatedString /|preserveAspectRatio:SVGAnimatedPreserveAspectRatio SVGPreserveAspectRatio/SVGPreserveAspectRatio|result:SVGAnimatedString /
+set feMerge SVGFEMergeElement=height:SVGAnimatedLength 100%/100%|result:SVGAnimatedString /|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feMerge=SVGFEMergeElement|result:SVGAnimatedString /
+set feMergeNode SVGFEMergeNodeElement=in1:SVGAnimatedString x/x
+def feMergeNode=SVGFEMergeNodeElement|in1:SVGAnimatedString /
+set feMorphology SVGFEMorphologyElement=height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|operator:SVGAnimatedEnumeration 2/2|radiusX:SVGAnimatedNumber 4/4|radiusY:SVGAnimatedNumber 5/5|result:SVGAnimatedString /|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feMorphology=SVGFEMorphologyElement|in1:SVGAnimatedString /|operator:SVGAnimatedEnumeration 1/1|radiusX:SVGAnimatedNumber 0/0|radiusY:SVGAnimatedNumber 0/0|result:SVGAnimatedString /
+set feOffset SVGFEOffsetElement=dx:SVGAnimatedNumber 1.5/1.5|dy:SVGAnimatedNumber 0/0|height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|result:SVGAnimatedString /|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feOffset=SVGFEOffsetElement|dx:SVGAnimatedNumber 0/0|dy:SVGAnimatedNumber 0/0|in1:SVGAnimatedString /|result:SVGAnimatedString /
+set feSpecularLighting SVGFESpecularLightingElement=height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|kernelUnitLengthX:SVGAnimatedNumber 0/0|kernelUnitLengthY:SVGAnimatedNumber 0/0|result:SVGAnimatedString /|specularConstant:SVGAnimatedNumber 1/1|specularExponent:SVGAnimatedNumber 20/20|surfaceScale:SVGAnimatedNumber 1/1|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feSpecularLighting=SVGFESpecularLightingElement|in1:SVGAnimatedString /|kernelUnitLengthX:SVGAnimatedNumber 0/0|kernelUnitLengthY:SVGAnimatedNumber 0/0|result:SVGAnimatedString /|specularConstant:SVGAnimatedNumber 1/1|specularExponent:SVGAnimatedNumber 1/1|surfaceScale:SVGAnimatedNumber 1/1
+set fePointLight SVGFEPointLightElement=x:SVGAnimatedNumber 1/1|y:SVGAnimatedNumber 0/0|z:SVGAnimatedNumber 0/0
+def fePointLight=SVGFEPointLightElement|z:SVGAnimatedNumber 0/0
+set feSpotLight SVGFESpotLightElement=limitingConeAngle:SVGAnimatedNumber 0/0|pointsAtX:SVGAnimatedNumber 3/3|pointsAtY:SVGAnimatedNumber 0/0|pointsAtZ:SVGAnimatedNumber 0/0|specularExponent:SVGAnimatedNumber 1/1|x:SVGAnimatedNumber 0/0|y:SVGAnimatedNumber 0/0|z:SVGAnimatedNumber 0/0
+def feSpotLight=SVGFESpotLightElement|limitingConeAngle:SVGAnimatedNumber 0/0|pointsAtX:SVGAnimatedNumber 0/0|pointsAtY:SVGAnimatedNumber 0/0|pointsAtZ:SVGAnimatedNumber 0/0|specularExponent:SVGAnimatedNumber 1/1|z:SVGAnimatedNumber 0/0
+set feTile SVGFETileElement=height:SVGAnimatedLength 100%/100%|in1:SVGAnimatedString /|result:SVGAnimatedString /|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feTile=SVGFETileElement|in1:SVGAnimatedString /|result:SVGAnimatedString /
+set feTurbulence SVGFETurbulenceElement=baseFrequencyX:SVGAnimatedNumber 0.25/0.25|baseFrequencyY:SVGAnimatedNumber 0.5/0.5|height:SVGAnimatedLength 100%/100%|numOctaves:SVGAnimatedInteger 3/3|result:SVGAnimatedString /|seed:SVGAnimatedNumber 7/7|stitchTiles:SVGAnimatedEnumeration 1/1|type:SVGAnimatedEnumeration 1/1|width:SVGAnimatedLength 100%/100%|x:SVGAnimatedLength 0%/0%|y:SVGAnimatedLength 0%/0%
+def feTurbulence=SVGFETurbulenceElement|baseFrequencyX:SVGAnimatedNumber 0/0|baseFrequencyY:SVGAnimatedNumber 0/0|numOctaves:SVGAnimatedInteger 1/1|result:SVGAnimatedString /|seed:SVGAnimatedNumber 0/0|stitchTiles:SVGAnimatedEnumeration 2/2|type:SVGAnimatedEnumeration 2/2
+set view SVGViewElement=preserveAspectRatio:SVGAnimatedPreserveAspectRatio SVGPreserveAspectRatio/SVGPreserveAspectRatio|viewBox:SVGAnimatedRect rect/rect
+def view=SVGViewElement|preserveAspectRatio:SVGAnimatedPreserveAspectRatio SVGPreserveAspectRatio/SVGPreserveAspectRatio
+unknown=SVGElement,SVGElement,SVGElement,SVGElement,SVGElement,SVGSVGElement,SVGElement,SVGForeignObjectElement,SVGElement
+html=HTMLUnknownElement HTMLUnknownElement,HTMLUnknownElement HTMLUnknownElement,HTMLDivElement HTMLUnknownElement,HTMLSpanElement HTMLUnknownElement
+new=TypeError,TypeError,TypeError
+same=true,true,true,false,true
+blur=ok 5 3|ok 5 1.5|ok 7 8|TypeError 7 8|TypeError 7 8|TypeError 7 8|ok 2|ok 2|1
+pair=3:3,3,3,3|3 4:3,4,3,4|3,4:3,4,3,4|:3,3,0,0|a:3,3,0,0|3 b:3,3,0,0|1 2 3:3,3,0,0|3.7:3,3,3.700000047683716,3.700000047683716|-2:-2,-2,-2,-2|3 , 4:3,4,3,4| 5 :5,5,5,5|ok 5 3|ok 5 4|ok 5 -4|ok 5 0
+int=2:2|2.5:1|-1:-1|x:1|1e2:1| 4 :4|+3:3|:1|ok 9|ok 9|ok 0.5|TypeError 0.5
+bool=true:true|false:false|TRUE:false|1:false| true:false|:false|false|ok true|true|ok false|[object SVGAnimatedBoolean]|TypeError false|TypeError false
+enum=luminosity:16|normal:1|NORMAL:1|x:1|overlay:6|ok luminosity|TypeError luminosity|TypeError luminosity|over:1|in:2|out:3|atop:4|xor:5|arithmetic:6|lighter:0|TypeError lighter|ok xor
+str=ok zz|ok 5|ok |ok 3|ok #b
+list=9 1 2|9 1 2 4
+)_";
+
 // Different: numbers as text have all digits, a character outside of the BMP counts once (XPath 1.0, 4.2), sets without an order come in that of the document; our XML parser drops instructions and has CDATA as text
 constexpr const char* k_xpath = R"_(<!doctype html><html lang=en><head><meta charset=utf-8><title>T</title></head><body><div id=a class="x y"><p id=p1>One <b>two</b></p><p id=p2 title=t>Three<!--c--></p><svg id=sv viewBox="0 0 1 1"><g id=gg /></svg></div><ul id=u><li>1</li><li class=k>2</li><li>3</li><li>x</li></ul><a id=l href="/q?a=1">  Link   text </a>
 <script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
@@ -479,6 +649,7 @@ void compare_lines(const char* name, const char* page, const std::string& want) 
 
 void run_interface_tests() {
     compare_lines("svg", k_svg, k_svg_lines); // Objects of SVG 2, 4.5, for attributes
+    compare_lines("filters", k_filters, k_filters_lines); // Filter Effects Module
     compare_lines("xpath", k_xpath, k_xpath_lines); // XPath 1.0 and DOM 8
     compare_lines("modules", k_modules, k_modules_lines); // Modules, JSON and CSS as modules
     compare_lines("selection", k_selection, k_selection_lines); // Selection API

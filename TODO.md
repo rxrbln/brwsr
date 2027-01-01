@@ -60,7 +60,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
 - [ ] [checked] `Selection.modify()` is missing; setting a selection inside of editable text does not give it the focus.
 - [ ] [checked] The XML parser drops processing instructions and makes text of CDATA sections; `createCDATASection()` and `createProcessingInstruction()` are missing.
-- [ ] [checked] SVG: the interfaces of animations and filters (`SVGAnimateElement`, `SVGFE…`, `SVGViewElement`) are missing, and `calc()` in lengths that scripts read.
+- [ ] [checked] SVG: animations (`<animate>`, `SVGAnimateElement` and others) are missing, and `calc()` in lengths that scripts read.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute, and selectors compare names in XML documents without their case.
 - [ ] [checked] `href` of a link drops `user:password@`; `form.elements` is a new list each time and does not change with the form.
 - [ ] [checked] `MutationObserver.observe()` without options or with a target that is no node gives no error; `VTTCue` is missing.

@@ -3578,6 +3578,8 @@ JSVal live_list(DomBridge* b, Node* root, LiveList::Kind kind, std::string arg =
 bool in_runtime(const DomBridge* b, const Document* doc);
 static JSVal get_or_create_iframe_doc_obj(DomBridge* br, JSRuntime* r, Node* n);
 
+void load_filter_interfaces(DomBridge* b);
+
 // Prototype of the interface of an element
 JSObject* interface_of(const DomBridge* b, const Node* n) {
     const Node::Ns ns = namespace_of(n);
@@ -3586,13 +3588,13 @@ JSObject* interface_of(const DomBridge* b, const Node* n) {
         return it == b->tag_protos.end() ? nullptr : it->second;
     };
     if (ns == Node::Ns::Other) return b->plain_elem_proto;
+    const std::string name(n->local_name()); // with its case
     JSObject* proto = nullptr;
     if (ns == Node::Ns::Svg) {
-        proto = find("svg " + n->tag);
-        if (!proto) proto = find(n->tag);
+        proto = find("svg " + name);
         if (!proto) proto = b->svg_elem_proto;
     } else {
-        proto = find(ns == Node::Ns::MathMl ? "math" : n->tag);
+        proto = find(ns == Node::Ns::MathMl ? "math" : name);
         if (!proto && n->tag.find('-') == std::string::npos) proto = find("unknown element");
     }
     return proto ? proto : b->elem_proto;
@@ -3635,6 +3637,9 @@ JSVal wrap_node(DomBridge* b, Node* n) {
         if (is_shadow && b->shadow_root_proto) proto = b->shadow_root_proto;
         else if (b->fragment_proto) proto = b->fragment_proto;
     } else if (n->type == NodeType::Element) {
+        constexpr uint32_t kFilters = 1u << 8; // lazy chunk
+        if (!(b->loaded_lazy_mask & kFilters) && n->tag.starts_with("fe") && namespace_of(n) == Node::Ns::Svg)
+            load_filter_interfaces(b);
         proto = interface_of(b, n);
     }
     uint32_t prev_wrapping = b->wrapping_node_id;
@@ -3864,6 +3869,12 @@ template <typename F> [[gnu::noinline]] void run_guarded(JSRuntime& rt, DomBridg
     rt.errTop = ef.prev;
     rt.alsContext = context;
     br.dispatch_depth = depth;
+}
+
+void load_filter_interfaces(DomBridge* b) {
+    run_guarded(*b->rt, *b, [&] {
+        if (const JSVal load = get_hook(b, b->rt, "__brwsr_filter_interfaces"); isTag(load, TAG_FUNC)) b->rt->call(load, b->rt->globalThisVal, nullptr, 0);
+    });
 }
 
 void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message = nullptr);
@@ -5769,6 +5780,7 @@ R"JS(
   class HTMLAudioElement extends HTMLMediaElement {}
   class MathMLElement extends Element {}
   class SVGElement extends Element {
+    constructor() { throw new TypeError(`Failed to construct '${new.target.name}': Illegal constructor`); }
     get ownerSVGElement() { for (let e = this; (e = e.parentNode) instanceof SVGElement;) if (e.localName === 'svg') return e; return null; }
     get viewportElement() { return this.ownerSVGElement; }
   }
@@ -7627,16 +7639,27 @@ R"JS(
     if (!G[nm]) Object.defineProperty(G[nm] = class extends HTMLElement {}, 'name', { value: nm, configurable: true });
   }
   for (const [base, names] of [
-    ['SVGElement', 'SVGGraphicsElement SVGGradientElement SVGClipPathElement SVGStopElement SVGSymbolElement SVGMaskElement SVGFilterElement SVGStyleElement SVGMarkerElement SVGPatternElement SVGTitleElement SVGDescElement SVGMetadataElement SVGScriptElement'],
+    ['SVGElement', 'SVGGraphicsElement SVGGradientElement SVGClipPathElement SVGStopElement SVGSymbolElement SVGMaskElement SVGFilterElement SVGStyleElement SVGMarkerElement SVGPatternElement SVGTitleElement SVGDescElement SVGMetadataElement SVGScriptElement SVGViewElement'],
     ['SVGGraphicsElement', 'SVGGeometryElement SVGTextContentElement SVGGElement SVGUseElement SVGDefsElement SVGImageElement SVGForeignObjectElement SVGAElement SVGSwitchElement'],
     ['SVGTextContentElement', 'SVGTextPositioningElement SVGTextPathElement'],
     ['SVGTextPositioningElement', 'SVGTextElement SVGTSpanElement'],
     ['SVGGradientElement', 'SVGLinearGradientElement SVGRadialGradientElement'],
     ['SVGGeometryElement', 'SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolygonElement SVGPolylineElement']])
     for (const nm of names.split(' ')) if (!G[nm]) Object.defineProperty(G[nm] = class extends G[base] {}, 'name', { value: nm, configurable: true });
-  // SVG 2, 4.5: members that stand for attributes, as name:kind=value without the attribute. The kinds are in svg_dom.js.h
+  // SVG 2, 4.5: members that stand for attributes, as name@attribute:kind=value without the attribute. The kinds are in svg_dom.js.h
   {
     const box = 'x:L=0 y:L=0 width:L=0 height:L=0', region = 'x:L=-10% y:L=-10% width:L=120% height:L=120%', units = 'userSpaceOnUse/objectBoundingBox', view = 'viewBox:R=0,0,0,0 preserveAspectRatio:P=xMidYMid';
+    const define = _H.__brwsr_svg_members = (line) => {
+      const [C, ...members] = line.split(' ').map((m, i) => i ? /^(\w+)(?:@(\w+))?:(.)=?(.*)$/.exec(m) : G[m]);
+      for (const [, name, attr = name, kind, initial] of members) Object.defineProperty(C.prototype, name, {
+        get() {
+          if (!(this instanceof C)) throw new TypeError('Illegal invocation');
+          const held = this._svg || (this._svg = Object.create(null));
+          return held[name] || (held[name] = _svgDom().__brwsr_svg_animated(this, kind === 'O' || kind === 'a' ? 'orient' : attr, kind, initial));
+        },
+        set: undefined, enumerable: true, configurable: true
+      });
+    };
     for (const line of ['SVGElement className:C', 'SVGGraphicsElement transform:T= requiredExtensions:s systemLanguage:s', 'SVGSVGElement x:L=0 y:L=0 width:L=100% height:L=100% ' + view, 'SVGUseElement href:H ' + box,
       'SVGImageElement preserveAspectRatio:P=xMidYMid href:H ' + box, 'SVGForeignObjectElement ' + box, 'SVGRectElement rx:L=0 ry:L=0 ' + box, 'SVGCircleElement cx:L=0 cy:L=0 r:L=0', 'SVGEllipseElement cx:L=0 cy:L=0 rx:L=0 ry:L=0',
       'SVGLineElement x1:L=0 y1:L=0 x2:L=0 y2:L=0', 'SVGGeometryElement pathLength:#=0', 'SVGPolygonElement points:p animatedPoints:q', 'SVGPolylineElement points:p animatedPoints:q',
@@ -7644,17 +7667,7 @@ R"JS(
       'SVGStopElement offset:#=0', `SVGClipPathElement clipPathUnits:E=${units},1 transform:T=`, `SVGMaskElement maskUnits:E=${units},2 maskContentUnits:E=${units},1 requiredExtensions:s systemLanguage:s ` + region,
       `SVGFilterElement filterUnits:E=${units},2 primitiveUnits:E=${units},1 href:H ` + region, `SVGPatternElement patternUnits:E=${units},2 patternContentUnits:E=${units},1 patternTransform:T= requiredExtensions:s systemLanguage:s href:H ${box} ` + view,
       'SVGMarkerElement refX:L=0 refY:L=0 markerUnits:E=userSpaceOnUse/strokeWidth,2 markerWidth:L=3 markerHeight:L=3 orientType:O orientAngle:a ' + view, 'SVGSymbolElement ' + view, 'SVGAElement target:S href:H', 'SVGScriptElement href:H',
-      'SVGTextContentElement textLength:L=text lengthAdjust:E=spacing/spacingAndGlyphs,1', 'SVGTextPositioningElement x:l= y:l= dx:l= dy:l= rotate:n=', 'SVGTextPathElement startOffset:L=0 method:E=align/stretch,1 spacing:E=auto/exact,2 href:H']) {
-      const [C, ...members] = line.split(' ').map((m, i) => i ? /^(\w+):(.)=?(.*)$/.exec(m) : G[m]);
-      for (const [, name, kind, initial] of members) Object.defineProperty(C.prototype, name, {
-        get() {
-          if (!(this instanceof C)) throw new TypeError('Illegal invocation');
-          const held = this._svg || (this._svg = Object.create(null));
-          return held[name] || (held[name] = _svgDom().__brwsr_svg_animated(this, kind === 'O' || kind === 'a' ? 'orient' : name, kind, initial));
-        },
-        set: undefined, enumerable: true, configurable: true
-      });
-    }
+      'SVGTextContentElement textLength:L=text lengthAdjust:E=spacing/spacingAndGlyphs,1', 'SVGTextPositioningElement x:l= y:l= dx:l= dy:l= rotate:n=', 'SVGTextPathElement startOffset:L=0 method:E=align/stretch,1 spacing:E=auto/exact,2 href:H', 'SVGViewElement ' + view]) define(line);
     const Marker = G.SVGMarkerElement, methods = {
       setOrientToAuto() { _setAttribute(this, 'orient', 'auto'); },
       setOrientToAngle(angle) { if (!(angle instanceof G.SVGAngle)) throw new TypeError("Failed to execute 'setOrientToAngle' on 'SVGMarkerElement': parameter 1 is not of type 'SVGAngle'."); _setAttribute(this, 'orient', angle.valueAsString); }
@@ -13790,7 +13803,9 @@ R"JS(
     if (!_H.__brwsr_no_mse) mediaAPIs.push('MediaSource', 'SourceBuffer');
     regLazy(4, mediaAPIs);
     regLazy(6, ['SVGLength', 'SVGAngle', 'SVGNumber', 'SVGTransform', 'SVGPreserveAspectRatio', 'SVGNumberList', 'SVGLengthList', 'SVGPointList', 'SVGTransformList', 'SVGStringList', 'SVGUnitTypes', 'SVGAnimatedLength', 'SVGAnimatedAngle',
-      'SVGAnimatedRect', 'SVGAnimatedPreserveAspectRatio', 'SVGAnimatedTransformList', 'SVGAnimatedLengthList', 'SVGAnimatedNumberList', 'SVGAnimatedNumber', 'SVGAnimatedEnumeration', 'SVGAnimatedString']);
+      'SVGAnimatedRect', 'SVGAnimatedPreserveAspectRatio', 'SVGAnimatedTransformList', 'SVGAnimatedLengthList', 'SVGAnimatedNumberList', 'SVGAnimatedNumber', 'SVGAnimatedInteger', 'SVGAnimatedBoolean', 'SVGAnimatedEnumeration', 'SVGAnimatedString']);
+    regLazy(8, ['SVGComponentTransferFunctionElement', 'SVGFEBlendElement', 'SVGFEColorMatrixElement', 'SVGFEComponentTransferElement', 'SVGFECompositeElement', 'SVGFEConvolveMatrixElement', 'SVGFEDiffuseLightingElement', 'SVGFEDisplacementMapElement', 'SVGFEDistantLightElement', 'SVGFEDropShadowElement', 'SVGFEFloodElement', 'SVGFEFuncAElement', 'SVGFEFuncBElement', 'SVGFEFuncGElement', 'SVGFEFuncRElement', 'SVGFEGaussianBlurElement', 'SVGFEImageElement', 'SVGFEMergeElement', 'SVGFEMergeNodeElement', 'SVGFEMorphologyElement', 'SVGFEOffsetElement', 'SVGFEPointLightElement', 'SVGFESpecularLightingElement', 'SVGFESpotLightElement', 'SVGFETileElement', 'SVGFETurbulenceElement']);
+    _H.__brwsr_filter_interfaces = () => { void G.SVGFEBlendElement; _H.__brwsr_load_lazy(8); };
     regLazy(7, ['XPathResult', 'XPathExpression', 'XPathEvaluator']);
     regLazy(5, ['ReadableStream', 'WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
   }
@@ -17381,6 +17396,10 @@ constexpr const char* kLazyXPath =
 #include "xpath.js.h"
 ;
 
+constexpr const char* kLazySvgFilters =
+#include "svg_filters.js.h"
+;
+
 constexpr const char* kLazyStreams = R"JS(
 (function(G, _H) {
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
@@ -18038,7 +18057,7 @@ struct CachedPreludeAst {
 };
 
 const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
-    static constexpr int kNumSlots = 9; // 0 = core prelude, 1..8 = lazy chunks 0..7
+    static constexpr int kNumSlots = 10; // 0 = core prelude, 1..9 = lazy chunks 0..8
     static constexpr const char* kSources[kNumSlots] = {
         kWebApiPrelude,
         kLazyCanvas2D,
@@ -18049,6 +18068,7 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
         kLazyStreams,
         kLazySvgDom,
         kLazyXPath,
+        kLazySvgFilters,
     };
 #ifndef BRWSR_KRNL
     static std::once_flag flags[kNumSlots];
@@ -18075,7 +18095,7 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
 }
 
 void run_lazy_prelude_chunk(DomBridge* br, JSRuntime* rt, int chunk_id) {
-    if (!br || !rt || !br->internal_hooks || chunk_id < 0 || chunk_id >= 8) return;
+    if (!br || !rt || !br->internal_hooks || chunk_id < 0 || chunk_id >= 9) return;
     const uint32_t bit = 1u << static_cast<uint32_t>(chunk_id);
     if (br->loaded_lazy_mask & bit) return;
     br->loaded_lazy_mask |= bit;
@@ -24250,6 +24270,13 @@ void init_dom_bindings(DomBridge* b) {
         return fromNum(br ? static_cast<double>(br->tree_changes) : 0);
     }, "__brwsr_tree_changes"));
 
+    // (name, prototype): of SVG elements with this name
+    set_hook(b, rt, "__brwsr_svg_interface", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (br && argc > 1 && isTag(a[1], TAG_OBJ)) br->tag_protos["svg " + r->toString(a[0])] = asPtr<JSObject>(a[1]);
+        return JS_UNDEF;
+    }, "__brwsr_svg_interface"));
+
     set_hook(b, rt, "__brwsr_load_lazy", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 1) return JS_UNDEF;
@@ -25687,7 +25714,7 @@ void init_dom_bindings(DomBridge* b) {
         {"iframe", "HTMLIFrameElement"}, {"canvas", "HTMLCanvasElement"}, {"meta", "HTMLMetaElement"},
         {"head", "HTMLHeadElement"}, {"body", "HTMLBodyElement"}, {"html", "HTMLHtmlElement"},
         {"select", "HTMLSelectElement"}, {"option", "HTMLOptionElement"}, {"textarea", "HTMLTextAreaElement"},
-        {"video", "HTMLVideoElement"}, {"audio", "HTMLAudioElement"}, {"source", "HTMLSourceElement"}, {"svg", "SVGSVGElement"},
+        {"video", "HTMLVideoElement"}, {"audio", "HTMLAudioElement"}, {"source", "HTMLSourceElement"}, {"svg svg", "SVGSVGElement"},
         {"dialog", "HTMLDialogElement"},
         {"ul", "HTMLUListElement"}, {"ol", "HTMLOListElement"}, {"li", "HTMLLIElement"}, {"p", "HTMLParagraphElement"},
         {"h1", "HTMLHeadingElement"}, {"h2", "HTMLHeadingElement"}, {"h3", "HTMLHeadingElement"}, {"h4", "HTMLHeadingElement"},
@@ -25706,14 +25733,14 @@ void init_dom_bindings(DomBridge* b) {
         {"listing", "HTMLPreElement"}, {"xmp", "HTMLPreElement"},
         {"svg style", "SVGStyleElement"}, {"svg path", "SVGPathElement"}, {"svg g", "SVGGElement"}, {"svg rect", "SVGRectElement"}, {"svg circle", "SVGCircleElement"},
         {"svg ellipse", "SVGEllipseElement"}, {"svg line", "SVGLineElement"}, {"svg polygon", "SVGPolygonElement"},
-        {"svg polyline", "SVGPolylineElement"}, {"svg text", "SVGTextElement"}, {"svg tspan", "SVGTSpanElement"}, {"svg textPath", "SVGTextPathElement"}, {"svg textpath", "SVGTextPathElement"}, {"svg use", "SVGUseElement"}, {"svg defs", "SVGDefsElement"},
-        {"svg clipPath", "SVGClipPathElement"}, {"svg clippath", "SVGClipPathElement"},
-        {"svg linearGradient", "SVGLinearGradientElement"}, {"svg lineargradient", "SVGLinearGradientElement"},
-        {"svg radialGradient", "SVGRadialGradientElement"}, {"svg radialgradient", "SVGRadialGradientElement"},
+        {"svg polyline", "SVGPolylineElement"}, {"svg text", "SVGTextElement"}, {"svg tspan", "SVGTSpanElement"}, {"svg textPath", "SVGTextPathElement"}, {"svg use", "SVGUseElement"}, {"svg defs", "SVGDefsElement"},
+        {"svg clipPath", "SVGClipPathElement"},
+        {"svg linearGradient", "SVGLinearGradientElement"},
+        {"svg radialGradient", "SVGRadialGradientElement"},
         {"svg stop", "SVGStopElement"}, {"svg image", "SVGImageElement"}, {"svg symbol", "SVGSymbolElement"}, {"svg mask", "SVGMaskElement"},
-        {"svg filter", "SVGFilterElement"}, {"svg foreignObject", "SVGForeignObjectElement"}, {"svg foreignobject", "SVGForeignObjectElement"},
+        {"svg filter", "SVGFilterElement"}, {"svg foreignObject", "SVGForeignObjectElement"},
         {"svg marker", "SVGMarkerElement"}, {"svg pattern", "SVGPatternElement"}, {"svg title", "SVGTitleElement"}, {"svg desc", "SVGDescElement"}, {"svg metadata", "SVGMetadataElement"},
-        {"svg script", "SVGScriptElement"}, {"svg a", "SVGAElement"}, {"svg switch", "SVGSwitchElement"},
+        {"svg script", "SVGScriptElement"}, {"svg a", "SVGAElement"}, {"svg switch", "SVGSwitchElement"}, {"svg view", "SVGViewElement"},
     };
     b->tag_protos.clear();
     for (const char* plain : {"abbr", "acronym", "address", "article", "aside", "b", "basefont", "bdi", "bdo", "big", "center", "cite", "code", "dd", "dfn", "dt", "em",
