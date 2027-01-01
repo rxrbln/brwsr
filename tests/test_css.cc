@@ -3521,6 +3521,77 @@ void test_logical_properties() {
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
+// CSSOM 9: top, right, bottom and left of positioned boxes
+void test_used_insets() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}.c{position:relative;width:200px;height:100px;padding:10px;border:3px solid;margin:5px}.h{height:auto}p{margin:0;width:20px;height:10px}</style>
+<div class="c"><p style="position:relative;"></p></div>
+<div class="c"><p style="position:relative;left:10px"></p></div>
+<div class="c"><p style="position:relative;right:10px;bottom:5px"></p></div>
+<div class="c"><p style="position:relative;left:10%;top:10%"></p></div>
+<div class="c"><p style="position:relative;margin:4px"></p></div>
+<div class="c"><p style="position:relative;inset:auto 10% 20% auto"></p></div>
+<div class="c"><p style="position:absolute;"></p></div>
+<div class="c"><p style="position:absolute;left:10px"></p></div>
+<div class="c"><p style="position:absolute;right:10px;bottom:5px"></p></div>
+<div class="c"><p style="position:absolute;left:10%;top:10%"></p></div>
+<div class="c"><p style="position:absolute;margin:4px"></p></div>
+<div class="c"><p style="position:absolute;inset:auto 10% 20% auto"></p></div>
+<div class="c h"><p style="position:relative;"></p></div>
+<div class="c h"><p style="position:relative;left:10px"></p></div>
+<div class="c h"><p style="position:relative;right:10px;bottom:5px"></p></div>
+<div class="c h"><p style="position:relative;left:10%;top:10%"></p></div>
+<div class="c h"><p style="position:relative;margin:4px"></p></div>
+<div class="c h"><p style="position:relative;inset:auto 10% 20% auto"></p></div>
+<div class="c h"><p style="position:absolute;"></p></div>
+<div class="c h"><p style="position:absolute;left:10px"></p></div>
+<div class="c h"><p style="position:absolute;right:10px;bottom:5px"></p></div>
+<div class="c h"><p style="position:absolute;left:10%;top:10%"></p></div>
+<div class="c h"><p style="position:absolute;margin:4px"></p></div>
+<div class="c h"><p style="position:absolute;inset:auto 10% 20% auto"></p></div>
+<div class=c><p style="position:sticky;right:10px;top:3px"></p></div>
+<div class=c><p style="left:10%;top:5px"></p></div>
+<div class=c style="transform:rotate(3deg)"><p style="position:fixed;right:10%"></p></div>
+<div class=c><p style="position:absolute;display:none;left:10%"></p></div>
+<div class=c><div><p style="position:relative;left:10%;top:10%"></p></div></div>
+<p style="position:fixed;right:20px;bottom:10px"></p>)_", Url::parse("https://insets.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('p')].map(p=>{const c=getComputedStyle(p);return [c.top,c.right,c.bottom,c.left].join(' ')}).join('\n'))_", &r, &e);
+    const char* const want = R"_(0px 0px 0px 0px
+0px -10px 0px 10px
+-5px 10px 5px -10px
+10px -20px -10px 20px
+0px 0px 0px 0px
+-20px 20px 20px -20px
+10px 190px 100px 10px
+10px 190px 100px 10px
+105px 10px 5px 190px
+12px 178px 98px 22px
+10px 182px 92px 10px
+86px 22px 24px 178px
+0px 0px 0px 0px
+0px -10px 0px 10px
+-5px 10px 5px -10px
+1px -20px -1px 20px
+0px 0px 0px 0px
+-2px 20px 2px -20px
+10px 190px 0px 10px
+10px 190px 0px 10px
+5px 10px 5px 190px
+2px 178px 8px 22px
+10px 182px -8px 10px
+6px 22px 4px 178px
+3px 10px auto auto
+5px auto auto 10%
+10px 22px 100px 178px
+auto auto auto 10%
+1px -20px -1px 20px
+724px 20px 10px 1240px)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 void test_display_and_white_space_parts() {
     Browser b(1280, 744, true);
     b.load_html(R"_(<!DOCTYPE html><div></div>)_", Url::parse("https://parts.test/"));
@@ -4165,6 +4236,7 @@ void run_css_tests() {
     test_logical_properties();
     test_tabs_and_captions();
     test_display_and_white_space_parts();
+    test_used_insets();
     test_extent_of_other_fonts();
     test_generated_layout();
     test_relative_places();

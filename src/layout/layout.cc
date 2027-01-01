@@ -1573,7 +1573,9 @@ struct LayoutCtx {
         shift += baseline_shift(st, parent, above, below);
         const bool boxed = needs_inline_box(st);
         const float left = inline_edge(st, true, avail_w), right = inline_edge(st, false, avail_w);
-        const bool edges = boxed || left != 0.0f || right != 0.0f;
+        std::vector<const Node*> chs;
+        collect_flow_children(node, chs);
+        const bool edges = boxed || left != 0.0f || right != 0.0f || chs.empty(); // an empty one has a place, too
         std::shared_ptr<std::vector<PendingOof>> pending;
         if (edges) {
             InlinePiece& p = add(InlinePiece::Kind::Open, node, st);
@@ -1584,8 +1586,6 @@ struct LayoutCtx {
         if (pending) cur_pending_abs = pending.get();
         const float inner = boxed ? 1.0f : opacity * st.opacity;
         if (st.before_style) collect_pseudo(node, *st.before_style, st, false, out, avail_w, containing_h, shift, valign, inner);
-        std::vector<const Node*> chs;
-        collect_flow_children(node, chs);
         for (const Node* ch : chs) collect_inline_pieces(ch, out, avail_w, containing_h, shift, valign, inner);
         if (st.after_style) collect_pseudo(node, *st.after_style, st, true, out, avail_w, containing_h, shift, valign, inner);
         cur_pending_abs = saved;
@@ -5726,7 +5726,7 @@ struct LayoutCtx {
         // all positioned descendants (including grandchildren nested inside static children).
         // Defer their layout until THIS containing block's final dimensions are known.
         // Transforms and filters do so for fixed ones, too (CSS Transforms 2, 3; Filter Effects 1, 5)
-        const bool is_fixed_cb = node->tag != "html" && (st.has_any_transform() || st.makes_3d_space() || st.filters || st.backdrop_blur > 0.0f || st.contain_layout);
+        const bool is_fixed_cb = contains_fixed(node, st);
         const bool is_abs_cb = is_fixed_cb || st.position != Position::Static;
         std::vector<PendingOof> local_pending_abs;
         std::vector<PendingOof>* saved_pending_abs = cur_pending_abs;
@@ -7052,6 +7052,22 @@ Rect LayoutBox::content_extent() const {
 Rect LayoutBox::padding_box() const {
     return {border_box.x + style.border_left, border_box.y + style.border_top, std::max(0.0f, border_box.w - style.border_left - style.border_right),
             std::max(0.0f, border_box.h - style.border_top - style.border_bottom)};
+}
+
+bool contains_fixed(const Node* n, const ComputedStyle& st) {
+    return n->tag != "html" && (st.has_any_transform() || st.makes_3d_space() || st.filters || st.backdrop_blur > 0.0f || st.contain_layout);
+}
+
+Rect LayoutBox::containing_block(float vw, float vh) const {
+    const Position pos = style.position;
+    const LayoutBox* up = parent;
+    for (; up; up = up->parent) {
+        if (pos == Position::Sticky ? up->style.overflow_x != Overflow::Visible || up->style.overflow_y != Overflow::Visible
+            : pos == Position::Absolute || pos == Position::Fixed ? up->node && (contains_fixed(up->node, up->style) || (pos == Position::Absolute && up->style.position != Position::Static))
+                                                                  : !up->inline_fragment) break;
+    }
+    if (!up || (pos == Position::Sticky && !up->parent)) return {0.0f, 0.0f, vw, vh};
+    return pos == Position::Absolute || pos == Position::Fixed ? up->padding_box() : up->content_box;
 }
 
 Rect LayoutBox::scroll_range() const {

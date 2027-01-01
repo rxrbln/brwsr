@@ -1842,7 +1842,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!n->connected) return false;
         // The used width and height come from the layout box
         const bool tracks = prop == "grid-template-columns" || prop == "grid-template-rows";
-        if (prop == "width" || prop == "height" || tracks || prop.starts_with("margin") || prop.starts_with("padding")) flush_layout();
+        if (prop == "width" || prop == "height" || tracks || prop.starts_with("margin") || prop.starts_with("padding") ||
+            prop == "top" || prop == "right" || prop == "bottom" || prop == "left") flush_layout();
         if (_doc->needs_style_recompute() || _styles.empty()) {
             recompute_styles();
             _doc->dirty_paint = true;
@@ -2216,20 +2217,24 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = st.max_height.is_auto() ? "none" : fmt_px(st.max_height.resolve(vh, st.font_size, root_font_px, vw, vh));
             return true;
         }
-        if (prop == "top") {
-            out = st.top.is_auto() ? "auto" : fmt_px(st.top.resolve(vh, st.font_size, root_font_px, vw, vh));
-            return true;
-        }
-        if (prop == "right") {
-            out = st.right.is_auto() ? "auto" : fmt_px(st.right.resolve(vw, st.font_size, root_font_px, vw, vh));
-            return true;
-        }
-        if (prop == "bottom") {
-            out = st.bottom.is_auto() ? "auto" : fmt_px(st.bottom.resolve(vh, st.font_size, root_font_px, vw, vh));
-            return true;
-        }
-        if (prop == "left") {
-            out = st.left.is_auto() ? "auto" : fmt_px(st.left.resolve(vw, st.font_size, root_font_px, vw, vh));
+        if (prop == "top" || prop == "right" || prop == "bottom" || prop == "left") {
+            const bool across = prop == "left" || prop == "right", far = prop == "right" || prop == "bottom";
+            const Length& own = prop == "top" ? st.top : prop == "bottom" ? st.bottom : prop == "left" ? st.left : st.right;
+            const Length& other = prop == "top" ? st.bottom : prop == "bottom" ? st.top : prop == "left" ? st.right : st.left;
+            if (!box || st.position == Position::Static) {
+                out = own.is_auto() ? "auto" : own.unit == Length::Unit::Percent ? fmt_num(own.value) + "%"
+                    : fmt_px(own.resolve(across ? vw : vh, st.font_size, root_font_px, vw, vh));
+                return true;
+            }
+            // CSSOM 9: the used value
+            const Rect cb = box->containing_block(vw, vh);
+            const float size = across ? cb.w : cb.h;
+            const auto px = [&](const Length& l) { return l.resolve(size, st.font_size, root_font_px, vw, vh); };
+            if (!own.is_auto()) out = fmt_px(px(own));
+            else if (st.position == Position::Sticky) out = "auto";
+            else if (st.position == Position::Relative) out = fmt_px(other.is_auto() ? 0.0f : -px(other));
+            else if (across) out = fmt_px(far ? cb.x + cb.w - (box->border_box.x - box->moved_x + box->border_box.w + box->mar_r) : box->border_box.x - box->moved_x - box->mar_l - cb.x);
+            else out = fmt_px(far ? cb.y + cb.h - (box->border_box.y - box->moved_y + box->border_box.h + box->mar_b) : box->border_box.y - box->moved_y - box->mar_t - cb.y);
             return true;
         }
         if (prop == "margin-top")    { out = fmt_px(box && st.display != Display::Table ? box->mar_t : st.margin.top.resolve(vw, st.font_size, root_font_px, vw, vh)); return true; }

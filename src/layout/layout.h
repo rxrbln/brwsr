@@ -104,6 +104,7 @@ struct LayoutBox {
     // Where the content is, also outside of the box; no more than the inner edge at the top
     Rect content_extent() const;
     Rect padding_box() const;
+    Rect containing_block(float vw, float vh) const; // in a view of this size; for position: sticky the scroller
     // The positions that a box with scroll_w and scroll_h can scroll to; x is below 0 from right to left
     Rect scroll_range() const;
     bool node_rect(const Node* target, Rect& out, std::vector<Rect>* lines = nullptr) const; // border box, also of inline elements; `lines`: one for each line
@@ -126,6 +127,7 @@ float measure_run(std::string_view text, const InlineRun& run, FontEngine& fonts
 float normal_line_height(const ComputedStyle& st, FontEngine& fonts);
 float normal_line_height(const FontMetrics& m);
 bool needs_inline_box(const ComputedStyle& st); // an inline element paints more than its text
+bool contains_fixed(const Node* n, const ComputedStyle& st); // the boxes with position: fixed inside belong to it
 
 // Notes the sizes of the query containers for the styles; marks what is in those that changed and returns true if some did.
 // `fresh` tells if one of them had no size before
