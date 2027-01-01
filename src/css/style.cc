@@ -4,6 +4,7 @@
 
 #include "css/style.h"
 #include "css/invalidation.h"
+#include "core/css_math.h"
 #include "core/str.h"
 #include "core/url.h"
 
@@ -2071,7 +2072,7 @@ bool parse_gradient_line(std::string_view arg, bool prefixed, size_t before, con
         const std::string_view t = toks[i];
         float rad = 0.0f;
         Length l;
-        if (ascii_ieq(t, "in") && i + 1 < toks.size() && color_detail::parse_mix_space(toks[i + 1], g.space)) {
+        if (ascii_ieq(t, "in") && i + 1 < toks.size() && color_detail::parse_space(toks[i + 1], g.space)) {
             ++i;
             in_space = true;
             if (i + 2 < toks.size() && ascii_ieq(toks[i + 2], "hue")) {
@@ -2167,7 +2168,7 @@ bool parse_gradient(std::string_view s, const ValueContext& cx, CssGradient& out
         for (Length& l : at) g.stops.push_back({c, std::move(l), !has_color});
     }
     if (g.stops.empty()) return false;
-    if (modern && !in_space) g.space = color_detail::MixSpace::Oklab;
+    if (modern && !in_space) g.space = color_detail::Space::Oklab;
     out = std::move(g);
     return true;
 }
@@ -3768,7 +3769,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::WebkitTextFillColor: {
         Color c;
-        if (parse_css_color(val, c)) st.color = c;
+        if (parse_color_or_current(val, st.color, c)) st.color = c;
         break;
     }
     case PropId::Background: {
@@ -3973,7 +3974,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::FontFeatureSettings: {
         // "liga" 0, or off; without a value it is on
         uint8_t off = 0;
-        for (std::string_view item : color_detail::split_top_level_commas(val)) {
+        for (std::string_view item : split_top_level(val, ',')) {
             const auto words = split_css_tokens(item);
             if (words.size() < 2 || words[0].size() != 6 || words[0].substr(1, 4) != "liga") continue;
             off = words[1] == "0" || ascii_ieq(words[1], "off") ? 2 : 0;
@@ -4042,7 +4043,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             else if (pid == PropId::TextDecorationLine) return;
             else if (ascii_ieq(tok, "solid") || ascii_ieq(tok, "double") || ascii_ieq(tok, "dotted") || ascii_ieq(tok, "dashed") || ascii_ieq(tok, "wavy") ||
                      ascii_ieq(tok, "auto") || ascii_ieq(tok, "from-font") || ascii_ieq(tok, "currentcolor")) continue;
-            else if (parse_css_color(tok, c)) current = false;
+            else if (parse_color_or_current(tok, st.color, c)) current = false;
             else if (parse_length(tok, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic()) thick = std::max(0.0f, l.resolve(fp, fp, root_font, vw, vh));
             else return;
         }
@@ -4057,7 +4058,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::TextDecorationColor: {
         Color c;
         const bool current = ascii_ieq(val, "currentcolor");
-        if (!current && !parse_css_color(val, c)) return;
+        if (!current && !parse_color_or_current(val, st.color, c)) return;
         st.decoration_color_set = !current;
         st.decoration_color = c;
         break;
@@ -6956,7 +6957,7 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
     if (lacks_unit(prop, val)) return false;
     const auto color = [&] {
         Color c;
-        return val == "currentcolor" || parse_css_color(val, c);
+        return parse_css_color_with_current(val, Color::black(), c);
     };
     const auto size = [&] {
         Length l;

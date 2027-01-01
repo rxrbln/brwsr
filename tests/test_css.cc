@@ -2974,6 +2974,229 @@ void test_colors() {
     CHECK(!parse_css_color("color-mix(in foo, red, blue)", c) && !parse_css_color("color-mix(in lch shortest hue, red, blue)", c));
 }
 
+// All forms of a color on a white page, as the reference paints them; - is none. The current color is rgb(10 120 230)
+void test_color_syntax() {
+    const std::string_view cases = R"_(rgb(10%,20,30%) => -
+rgb(10%,20%,30%) => 26,51,77
+rgb(10,20,30) => 10,20,30
+rgb(10,20,30,50%) => 132,137,142
+rgb(10,20,30,.5) => 132,137,142
+rgb(none,0,0) => -
+rgb(1,2,3,none) => -
+rgb(1 2 3,.5) => -
+rgb(1,2,3/.5) => -
+rgb(10% 20 30%) => 26,20,77
+rgb(none 20 none / none) => 255,255,255
+rgb(none 20 none / .5) => 127,137,127
+rgba(1 2 3) => 1,2,3
+rgb(1,2) => -
+rgb(1 2) => -
+rgb(1.5,2.5,3.5) => 2,3,4
+rgb(300,-20,5) => 255,0,5
+rgb(calc(10 + 5),2,3) => 15,2,3
+rgb(calc(10% + 5%),2%,3%) => 38,5,8
+rgb(calc(10%),2,3) => -
+rgb(10deg,2,3) => -
+rgb(,1,2) => -
+rgb(1,2,3,) => -
+rgb() => -
+rgb( 1 , 2 , 3 ) => 1,2,3
+rgb(1, 2 3) => -
+hsl(1,2,3) => -
+hsl(120,50%,40%) => 51,153,51
+hsl(120deg,50%,40%,.5) => 153,204,153
+hsl(.5turn,50%,40%,50%) => 153,204,204
+hsl(none,50%,40%) => -
+hsl(120,none,40%) => -
+hsl(120 50 40) => 51,153,51
+hsl(120 50% 40) => 51,153,51
+hsl(none 50% 40%) => 153,51,51
+hsl(120 none 40%) => 102,102,102
+hsl(120 150% 40%) => 0,204,0
+hsl(120 -50% 40%) => 102,102,102
+hsl(120 50% 140%) => 255,255,255
+hsl(50% 50% 40%) => -
+hsl(50%,50%,40%) => -
+hsla(120 50 40 / .5) => 153,204,153
+hwb(120 20% 30%) => 51,179,51
+hwb(120 20 30) => 51,179,51
+hwb(120,20%,30%) => -
+hwb(120 60% 80%) => 109,109,109
+hwb(none none none) => 255,0,0
+lab(50 40 20) => 185,88,87
+lab(50% 40% 20%) => 199,76,80
+lab(50,40,20) => -
+lab(150 40 20) => 255,224,218
+lch(50 40 200) => 0,136,141
+lch(50% 40% 200deg) => 0,142,152
+lch(50 -40 200) => 119,119,119
+oklab(.5 .1 .1) => 161,66,3
+oklab(50% 50% 20%) => 192,0,35
+oklch(.6 .2 150) => 0,159,52
+oklch(.6 .4 150) => 0,179,0
+oklch(60% 50% 150) => 0,159,52
+oklch(1.5 .2 150) => 140,255,180
+color(srgb .2 .4 .6) => 51,102,153
+color(srgb 20% 40% 60% / 50%) => 153,178,204
+color(srgb 1.2 .4 -.1) => 255,102,0
+color(srgb .2 .4) => -
+color(srgb .2) => -
+color(srgb) => -
+color(srgb .2 .4 .6 .8) => -
+color(srgb-linear .2 .4 .6) => 124,170,203
+color(display-p3 .2 .4 .6) => 27,104,157
+color(display-p3 1 0 0) => 255,0,0
+color(display-p3-linear .2 .4 .6) => -
+color(a98-rgb .2 .4 .6) => 0,102,156
+color(prophoto-rgb .2 .4 .6) => 0,130,176
+color(rec2020 .2 .4 .6) => 0,120,168
+color(xyz .2 .4 .6) => 0,201,198
+color(xyz-d50 .2 .4 .6) => 0,202,227
+color(xyz-d65 .2 .4 .6) => 0,201,198
+color(srgb none none .5) => 0,0,128
+color(foo .2 .4 .6) => -
+color(srgb,.2,.4,.6) => -
+rgb(from red r g b) => 255,0,0
+rgb(from red g r b) => 0,255,0
+rgb(from red r g b / 50%) => 255,127,127
+rgb(from red r g b / alpha) => 255,0,0
+rgb(from #12345678 r g b / alpha) => 143,159,175
+rgb(from #12345678 r g b) => 143,159,175
+rgb(from #12345678 r g b / calc(alpha / 2)) => 199,207,215
+rgb(from red, r, g, b) => -
+rgb(from red r g) => -
+rgb(from red) => -
+rgb(from red r g b 50%) => -
+rgb(from #224466 calc(r * 2) calc(g + 10) b) => 68,78,102
+rgb(from #224466 calc(r / 255 * 100%) g b) => 34,68,102
+rgb(from #224466 r 50% none) => 34,128,0
+rgb(from #224466 max(r, g) min(r, g) clamp(0, b, 50)) => 68,34,50
+rgb(from #224466 h g b) => -
+rgb(from #224466 R G B) => 34,68,102
+rgb(from currentColor r g b / .5) => 132,187,242
+rgb(from currentcolor calc(255 - r) calc(255 - g) calc(255 - b)) => 245,135,25
+rgb(from rgb(from red g r b) b g r) => 0,255,0
+rgb(from color-mix(in srgb, red, blue) r g b) => 128,0,128
+rgb(from hsl(120 50% 40%) r g b) => 51,153,51
+rgba(from red r g b / .3) => 255,178,178
+rgb(from oklch(.7 .3 150) r g b) => 0,203,0
+rgb(from rgb(none 10 20) r g b) => 0,10,20
+rgb(from rgb(300 -20 5) r g b) => 255,0,5
+rgb(from foo r g b) => -
+rgb(from red calc(r + 10%) g b) => -
+rgb(from red calc(r) calc(pi * 10) b) => 255,31,0
+hsl(from red h s l) => 255,0,0
+hsl(from red calc(h + 120) s l) => 0,255,0
+hsl(from red calc(h + 120deg) s l) => -
+hsl(from #224466 h s calc(l + 20)) => 60,119,178
+hsl(from #224466 h calc(s * 1%) calc(l * 1%)) => 34,68,102
+hsl(from #224466 h 100% 50% / alpha) => 0,128,255
+hsl(from #808080 h s l) => 128,128,128
+hsl(from #808080 h 50% l) => 192,65,65
+hsl(from oklch(.7 .3 150) h s l) => 0,203,0
+hsla(from red h s l / .5) => 255,127,127
+hwb(from red h w b) => 255,0,0
+hwb(from #224466 h calc(w + 10) b) => 60,81,102
+hwb(from #224466 h w b / .5) => 144,161,178
+hwb(from #224466 h 50% 50%) => 128,128,128
+lab(from #224466 l a b) => 34,68,102
+lab(from #224466 calc(l + 10) a b) => 60,91,127
+lab(from #224466 l 0 0) => 65,65,65
+lch(from #224466 l c h) => 34,68,102
+lch(from #224466 l c calc(h + 180)) => 79,63,27
+lch(from #224466 l 0 h) => 65,65,65
+oklab(from #224466 l a b) => 34,68,102
+oklab(from #224466 calc(l + .1) a b) => 61,96,132
+oklab(from #224466 l b a) => 0,77,80
+oklch(from #224466 l c h) => 34,68,102
+oklch(from #224466 calc(l * 1.2) c h) => 54,89,124
+oklch(from #224466 .8 c h) => 156,194,234
+oklch(from #224466 80% c h / 50%) => 205,224,244
+oklch(from #224466 l calc(c * 2) calc(h + 90)) => 111,22,89
+oklch(from currentColor clamp(0, (.6 - l) * infinity, 1) 0 h) => 255,255,255
+oklch(from white l c h) => 255,255,255
+oklch(from oklch(.7 .3 150) l c h) => 0,203,0
+oklch(from oklch(.7 .3 150) l calc(c / 2) h) => 76,184,106
+color(from #224466 srgb r g b) => 34,68,102
+color(from #224466 srgb r g b / .5) => 144,161,178
+color(from #224466 srgb calc(r * 2) g b) => 68,68,102
+color(from #224466 srgb x y z) => -
+color(from #224466 xyz x y z) => 34,68,102
+color(from #224466 xyz-d50 x y z) => 34,68,102
+color(from #224466 xyz-d50 r g b) => -
+color(from #224466 srgb-linear r g b) => 34,68,102
+color(from #224466 display-p3 r g b) => 34,68,102
+color(from #224466 rec2020 r g b) => 34,68,102
+color(from #224466 a98-rgb r g b) => 34,68,102
+color(from #224466 prophoto-rgb r g b) => 34,68,102
+color(from color(display-p3 1 0 0) display-p3 r g b) => 255,0,0
+color(from color(display-p3 1 0 0) srgb r calc(g + .3) b) => 255,19,0
+rgb(from light-dark(red, blue) r g b) => 255,0,0
+rgb(from transparent r g b / alpha) => 255,255,255
+rgb(from rgb(0 0 255 / none) r g b / alpha) => 255,255,255
+color-mix(in srgb, red, blue) => 128,0,128
+color-mix(in srgb, currentColor, blue) => 5,60,243
+color-mix(in oklab, currentColor 20%, transparent) => 206,228,250
+color-mix(in oklch, rgb(from red g r b), blue) => 0,187,227
+color-mix(in srgb, color(srgb 1.5 0 0), black) => 191,0,0
+color-mix(in srgb, rgb(none 0 0), rgb(200 100 50)) => 200,50,25
+color-mix(in oklch, oklch(.6 .2 none), oklch(.5 .1 200)) => 0,137,148
+color-mix(in hsl, hsl(120 none 50%), hsl(60 100% 50%)) => 128,255,0
+color-mix(in display-p3, red, blue) => 128,10,145
+color-mix(in rec2020, red, blue) => 162,19,147
+color-mix(in a98-rgb, red, blue) => 128,0,128
+color-mix(in prophoto-rgb, red, blue) => 186,3,157
+color-mix(in xyz-d50, red, blue) => 188,0,188
+color-mix(red, blue) => -
+color-mix(in srgb, red 20%, blue 30%) => 178,127,204
+color-mix(in srgb, 20% red, blue) => 51,0,204
+color-mix(in srgb, red calc(10% + 10%), blue) => 51,0,204
+color-mix(in srgb, red 0%, blue 0%) => -
+color-mix(in srgb, red 120%, blue) => -
+color-mix(in srgb, red) => -
+color-mix(in srgb, red, blue, lime) => -
+color-mix(in srgb shorter hue, red, blue) => -
+alpha(from red / .5) => -
+contrast-color(red) => -
+contrast-color(white) => -
+device-cmyk(0 1 1 0) => -
+#12345 => -
+#1234 => 192,196,201
+Red => 255,0,0
+CanvasText => 0,0,0
+Canvas => 255,255,255
+LinkText => 0,0,238
+ButtonFace => 239,239,239
+GrayText => 128,128,128
+Highlight => 51,103,209
+AccentColor => -
+-webkit-link => 0,0,238
+-internal-light-dark(red, blue) => -
+)_";
+    for (size_t at = 0; at < cases.size();) {
+        const size_t end = cases.find('\n', at), sep = cases.find(" => ", at);
+        const std::string text(cases.substr(at, sep - at)), want(cases.substr(sep + 4, end - sep - 4));
+        at = end + 1;
+        Color c;
+        int r = 0, g = 0, b = 0;
+        const bool found = parse_css_color_with_current(text, Color::rgb(10, 120, 230), c);
+        auto near = [&](int got, int shown) { return std::abs((got * c.a + 255 * (255 - c.a)) / 255 - shown) <= 1; };
+        const bool ok = want == "-" ? !found : found && std::sscanf(want.c_str(), "%d,%d,%d", &r, &g, &b) == 3 && near(c.r, r) && near(c.g, g) && near(c.b, b);
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  %s gives %d: %d %d %d %d, not %s\n", text.c_str(), found, c.r, c.g, c.b, c.a, want.c_str());
+    }
+    // The current color in the properties, and the text of a declaration
+    Browser b(800, 600, true);
+    b.load_html("<style>div{color:rgb(10,120,230)}p{color:rgb(from currentColor b g r);background:rgb(from currentColor r g b / 50%);text-decoration:underline color-mix(in srgb,currentColor,black)}</style><div><p id=p>x",
+                Url::parse("https://color.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval("const s = getComputedStyle(p); p.style.borderColor = 'hwb(120 20% 30%)'; p.style.outlineColor = 'rgb(from #224466 R G B)';"
+                       "s.color + s.backgroundColor + s.textDecorationColor + p.style.borderTopColor + p.style.outlineColor + CSS.supports('color', 'rgb(from currentColor r g b)')", &r, &e);
+    CHECK(r == "rgb(230, 120, 10)rgba(230, 120, 10, 0.5)rgb(115, 60, 5)rgb(51, 179, 51)rgb(from rgb(34, 68, 102) r g b)true");
+    if (e.size() || r.find("true") == std::string::npos) std::fprintf(stderr, "  %s %s\n", r.c_str(), e.c_str());
+}
+
 // getComputedStyle() tells what a box paints
 void test_painted_texts() {
     const std::pair<const char*, const char*> cases[] = {
@@ -4593,6 +4816,7 @@ void run_css_tests() {
     test_many_style_sheets();
     test_animated_text_color();
     test_colors();
+    test_color_syntax();
     test_painted_texts();
     test_timing_functions();
     test_css_animations();

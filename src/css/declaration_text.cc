@@ -2,6 +2,7 @@
 // Copyright (C) 2027 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "core/str.h"
 #include "css/css.h"
 #include "css/declaration_text.h"
 #include "css/style.h"
@@ -205,7 +206,7 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
                     append_string(out, quoted ? arg.substr(1, arg.size() - 2) : arg, true);
                     out += ')';
                     i = close;
-                } else if (is({"rgb", "rgba", "hsl", "hsla"}) && parse_css_color(val.substr(i, close - i), color)) {
+                } else if (is({"rgb", "rgba", "hsl", "hsla", "hwb"}) && !ascii_istarts_with(trim_view(val.substr(end + 1, close - end - 1)), "from ") && parse_css_color(val.substr(i, close - i), color)) {
                     out += css_color_text(color);
                     i = close;
                 } else {

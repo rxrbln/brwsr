@@ -27,7 +27,7 @@ struct Value {
 
 class Parser {
 public:
-    explicit Parser(std::string_view s) : _s(s) {}
+    Parser(std::string_view s, const CssKeyword* keys, size_t key_count) : _s(s), _keys(keys), _key_count(key_count) {}
 
     // A plain value or one function, with nothing behind it
     bool whole(Value& out) {
@@ -103,6 +103,7 @@ private:
         const bool negative = !name.empty() && name[0] == '-';
         const std::string_view n = name.substr(negative ? 1 : 0);
         out = {};
+        for (size_t i = 0; i < _key_count; ++i) if (ascii_ieq(name, _keys[i].name)) { out.v = _keys[i].value; return true; }
         if (_depth < 2) return false; // only inside of a function
         if (ascii_ieq(n, "infinity")) out.v = negative ? -std::numeric_limits<double>::infinity() : std::numeric_limits<double>::infinity();
         else if (ascii_ieq(name, "pi")) out.v = 3.14159265358979323846;
@@ -229,15 +230,17 @@ private:
     }
 
     std::string_view _s;
+    const CssKeyword* _keys;
+    size_t _key_count;
     size_t _i = 0;
     int _depth = 0;
 };
 
 } // namespace
 
-bool parse_css_number(std::string_view s, CssNumber& out) {
+bool parse_css_number(std::string_view s, CssNumber& out, const CssKeyword* keys, size_t key_count) {
     Value v;
-    if (!Parser(s).whole(v)) return false;
+    if (!Parser(s, keys, key_count).whole(v)) return false;
     if (v.number()) out.type = Type::Number;
     else if (v.is(1, 0, 0)) out.type = Type::Percent;
     else if (v.is(0, 1, 0)) out.type = Type::Angle;

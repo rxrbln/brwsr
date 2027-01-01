@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <string_view>
 
 namespace brwsr {
@@ -15,8 +16,14 @@ struct CssNumber {
     Type type = Type::Number;
 };
 
+// A word that stands for a number, as the parts of a relative color
+struct CssKeyword {
+    std::string_view name;
+    double value = 0.0;
+};
+
 // Reads one value, a plain one or a math function. False if it is anything else, or its types do not fit.
-bool parse_css_number(std::string_view s, CssNumber& out);
+bool parse_css_number(std::string_view s, CssNumber& out, const CssKeyword* keys = nullptr, size_t key_count = 0);
 
 // <number>, or <percentage> as a part of 1
 bool parse_number_or_percent(std::string_view s, float& out);

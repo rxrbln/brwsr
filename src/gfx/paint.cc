@@ -232,7 +232,7 @@ std::shared_ptr<GpuGradientParams> build_gpu_gradient_params(const CssGradient& 
     }
 
     // Other color spaces and hints become short straight pieces
-    const bool plain = grad.space == color_detail::MixSpace::Srgb;
+    const bool plain = grad.space == color_detail::Space::Srgb;
     size_t curved = 0;
     for (size_t i = 1; i < at.size(); ++i) curved += !grad.stops[i].hint && (!plain || grad.stops[i - 1].hint);
     const size_t room = static_cast<size_t>(kMaxGpuGradientStops);

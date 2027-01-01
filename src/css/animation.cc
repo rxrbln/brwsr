@@ -4,6 +4,7 @@
 #include "css/animation.h"
 
 #include "core/css_math.h"
+#include "core/str.h"
 #include "css/style.h"
 
 #include <algorithm>

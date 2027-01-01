@@ -68,9 +68,8 @@ std::string gradient(const CssGradient& g, float font) {
         }
         if (g.center_x != Length::pct(50.0f) || g.center_y != Length::pct(50.0f)) word("at " + length(g.center_x, font) + " " + length(g.center_y, font));
     }
-    static constexpr const char* kSpaces[] = {"srgb", "srgb-linear", "oklab", "oklch", "lab", "lch", "hsl", "hwb"};
     static constexpr const char* kHues[] = {"", " longer hue", " increasing hue", " decreasing hue"};
-    if (g.space != color_detail::MixSpace::Srgb) word(std::string("in ") + kSpaces[static_cast<size_t>(g.space)] + kHues[static_cast<size_t>(g.hue)]);
+    if (g.space != color_detail::Space::Srgb) word(std::string("in ") + color_detail::space_name(g.space) + kHues[static_cast<size_t>(g.hue)]);
     if (!line.empty()) line += ", ";
     return out + line + list(g.stops, ", ", [&](const CssGradient::Stop& s) {
         const std::string at = s.at.is_auto() ? "" : length(s.at, font);

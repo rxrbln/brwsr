@@ -323,7 +323,7 @@ struct CssGradient {
     float  angle_deg = 180.0f;         // Linear: direction; Conic: start
     Length rx = Length::auto_len(), ry = Length::auto_len(); // Radial: given size
     Length center_x = Length::pct(50.0f), center_y = Length::pct(50.0f);
-    color_detail::MixSpace  space = color_detail::MixSpace::Srgb;
+    color_detail::Space     space = color_detail::Space::Srgb;
     color_detail::HueMethod hue = color_detail::HueMethod::Shorter;
     std::vector<Stop> stops;
 

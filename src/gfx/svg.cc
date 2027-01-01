@@ -523,8 +523,7 @@ void collect_gradient_stops(const Node* grad, Color current_color, SvgContext& c
             }
             v = trim_view(v);
             if (ascii_ieq(k, "stop-color")) {
-                if (ascii_ieq(v, "currentColor")) sc = current_color;
-                else parse_css_color(v, sc);
+                parse_css_color_with_current(v, current_color, sc);
             } else if (ascii_ieq(k, "stop-opacity")) {
                 float o = 1.0f;
                 if (parse_float(v, o)) so = std::clamp(o, 0.0f, 1.0f);
@@ -720,7 +719,7 @@ bool parse_svg_paint(std::string_view val, Color current_color, SvgContext& ctx,
             }
             std::string_view rest = trim_view(val.substr(close + 1));
             Color c;
-            if (!rest.empty() && parse_css_color(rest, c)) {
+            if (!rest.empty() && parse_css_color_with_current(rest, current_color, c)) {
                 out = c;
                 grad_out = nullptr;
                 enabled = true;
@@ -735,7 +734,7 @@ bool parse_svg_paint(std::string_view val, Color current_color, SvgContext& ctx,
         return true;
     }
     Color c;
-    if (parse_css_color(val, c)) {
+    if (parse_css_color_with_current(val, current_color, c)) {
         out = c;
         grad_out = nullptr;
         enabled = true;
@@ -856,7 +855,7 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         std::string_view v = trim_view(e.val);
         if (ascii_ieq(v, "inherit") || ascii_ieq(v, "currentColor")) continue;
         Color c;
-        if (parse_css_color(v, c)) {
+        if (parse_css_color_with_current(v, st.current_color, c)) {
             st.current_color = c;
             if (st.fill_is_current) st.fill = c;
             if (st.stroke_is_current) st.stroke = c;
