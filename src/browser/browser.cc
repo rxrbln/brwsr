@@ -557,6 +557,29 @@ Browser::~Browser() {
     close_document();
 }
 
+// HTML "navigate": a document that is being unloaded goes nowhere else
+bool Browser::is_leaving(const Document* doc) const {
+    while (doc && !doc->leaving) {
+        const Node* frame = containing_frame(doc);
+        doc = frame ? frame->owner_doc : nullptr;
+    }
+    return doc;
+}
+
+void Browser::leave_document(Node* frame) {
+    const std::shared_ptr<Document> inner = frame ? frame->iframe_doc : nullptr;
+    Document* doc = frame ? inner.get() : _doc.get();
+    if (!doc || !doc->root || !_js.available() || std::exchange(doc->leaving, true)) return;
+    _js.page_step("leave", frame);
+    std::vector<NodeRef> frames;
+    if (doc->_has_iframes) walk_nodes(doc->root.get(), false, [&](Node* n) {
+        if (n->iframe_doc) frames.emplace_back(n);
+        return true;
+    });
+    for (const NodeRef& f : frames) if (f && f->connected && f->owner_doc == doc) leave_document(f);
+    doc->leaving = false;
+}
+
 void Browser::close_document() {
     _parser.reset();
     if (_doc) _doc->on_node_destroyed = nullptr;
@@ -1325,6 +1348,7 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
 
 bool Browser::load_html(std::string_view html, const Url& base_url, std::string_view csp_header,
                         ReferrerPolicy referrer_policy, Encoding encoding, std::string_view referrer) {
+    leave_document(nullptr);
     _pending_nav = {};
     _referrer = referrer;
     _current_url = base_url;
@@ -1630,6 +1654,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (dialog && !target->has_attr("autofocus")) inside = focus_delegate(*target, true);
         if (inside || can_focus(target)) focus_node(inside ? inside : target);
     });
+    _js.set_leave_handler([this](Node& frame) { leave_document(&frame); });
     _js.set_invalid_handler([this](Node* control, const std::string& message) {
         const NodeRef keep = control;
         if (can_focus(control)) focus_node(control);
@@ -1638,7 +1663,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_submit_handler([this](Node* form, Node* submitter) {
         // Defer form submission until the active JS call unwinds (HTML5 §7.4.2):
         // tearing down _js/_doc synchronously inside rivr would UAF the active JSRuntime.
-        submit_form(form, submitter, false, true);
+        if (!is_leaving(form->owner_doc)) submit_form(form, submitter, false, true);
     });
     _js.set_url_handler([this](std::string_view url, bool replace, bool fragment, uint32_t state_key) {
         const Url to = Url::parse(url);
@@ -1657,6 +1682,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_frame_handlers([this](Node& frame, std::string_view url, bool, bool reload) {
         const uint32_t client = _js.active_document_id();
+        if (is_leaving(frame.iframe_doc ? frame.iframe_doc.get() : frame.owner_doc)) return;
         if (!script_may_navigate_frame(client, frame)) return log_console("[security] Blocked navigation of a frame by another one");
         PendingNavigation nav;
         nav.kind = PendingNavigation::Kind::Get;
@@ -1675,6 +1701,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_frame_fragment_handler([this](Node& frame, const std::string& fragment) { show_in_frame(frame, fragment); });
     _js.set_history_handlers({[this](int delta) {
+        if (is_leaving(_doc.get())) return;
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
         if (_pending_nav.kind != PendingNavigation::Kind::Traverse) {
             if (has_pending_navigation() && delta != 0) return;
@@ -1686,6 +1713,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         else _pending_nav.steps.push_back(delta);
     }, [this]() { return std::max(1, static_cast<int>(_history.size())); }});
     _js.set_navigate_handler([this](std::string_view url, bool replace, bool reload_flag) {
+        if (is_leaving(_doc.get())) return;
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
         if (reload_flag) {
             _pending_nav = {};
@@ -7732,6 +7760,7 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
             if (const auto cit = res->headers.find("content-security-policy"); cit != res->headers.end()) item.csp = cit->second;
         }
     }
+    if (item.node) leave_document(item.node);
     Node* n = item.node;
     if (!n || !in_page(*n)) return false;
     auto sdoc = std::make_unique<Document>();

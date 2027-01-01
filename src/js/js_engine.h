@@ -138,6 +138,7 @@ public:
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
     using FocusHandler = std::function<void(Node* target, bool dialog)>; // dialog: it opens, and what is inside comes first
     using InvalidHandler = std::function<void(Node* control, const std::string& message)>;
+    using LeaveHandler = std::function<void(Node& frame)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
     using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
     // The page changed its address without a load; `fragment`: it went to a place in the page
@@ -285,6 +286,7 @@ public:
     void set_session(std::shared_ptr<SessionAreas> session);
     void set_focus_handler(FocusHandler fn);
     void set_submit_handler(SubmitHandler fn);
+    void set_leave_handler(LeaveHandler fn); // a script removes a frame: its documents are told first
     void set_invalid_handler(InvalidHandler fn); // the first control that is not valid gets the focus and its message
     void set_navigate_handler(NavigateHandler fn);
     void set_url_handler(UrlHandler fn);

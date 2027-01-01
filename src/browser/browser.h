@@ -382,6 +382,8 @@ private:
 
     // Drops the document after everything that points into it: scripts, layout, styles, frames, node handles.
     void close_document();
+    bool is_leaving(const Document* doc) const;
+    void leave_document(Node* frame); // tells the scripts in it and in its frames; null = the page
     void apply_device_user_agent();
     void update_viewport_metrics();
     void sync_js_visual_viewport();

@@ -2743,6 +2743,38 @@ onmessage = () => {
     CHECK(line_in(console_until(b, "\nmuted "), "muted [\"Script error.\",\"\",0,0,null]"));
 }
 
+// HTML "unload a document": the page first, then its frames; what is sent then gets out
+void test_leaving_documents() {
+    TestServer srv([](const std::string& req) {
+        if (req.starts_with("GET /listen.js ")) return http_ok(R"JS(const note = (line) => { localStorage.lines = (localStorage.lines || '') + line + '\n'; }; // the console ends with its page
+function listen(n) {
+  const say = (e) => note([n, e.type, e.target === document, e.bubbles, e.cancelable, String(e.persisted), document.visibilityState, document.hidden].join());
+  for (const t of ['pagehide', 'visibilitychange', 'unload']) addEventListener(t, say);
+  onpagehide = () => navigator.sendBeacon('/hide/' + n, 'x'); document.onvisibilitychange = () => navigator.sendBeacon('/hidden/' + n); })JS", "Content-Type: text/javascript\r\n");
+        if (req.starts_with("GET /frame?")) return html(R"HTML(<script src=listen.js></script><script>listen(location.search.slice(1))</script><iframe srcdoc="<script src=listen.js></script><script>listen('inner')</script>"></iframe>)HTML");
+        if (req.starts_with("GET /last ")) return html("<script>console.log(localStorage.lines + 'finished'); localStorage.clear();</script>");
+        if (!req.starts_with("GET /page ")) return http_ok("");
+        return html(R"HTML(<script src=listen.js></script><script>listen('page')</script><iframe id=f src="frame?kept"></iframe><iframe id=r src="frame?removed"></iframe><iframe id=m src="frame?moved"></iframe>
+<script>addEventListener('unload', () => { location = '/wrong'; setTimeout(() => note('late'), 0); });
+onload = () => { r.remove(); note('removed'); m.src = 'about:blank'; m.onload = () => { note('moved'); location = '/last'; note('goes on'); }; };</script>)HTML");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    const auto left = [](const std::string& n) {
+        return n + ",pagehide,true,true,true,false,visible,false\n" + n + ",visibilitychange,true,true,false,undefined,hidden,true\n" + n + ",unload,true,false,false,undefined,hidden,true\n";
+    };
+    for (const std::string& part : {left("removed") + left("inner") + "removed\n", left("moved") + left("inner") + "moved\ngoes on\n" + left("page") + left("kept") + left("inner")})
+        if (!has(got, part)) { CHECK(false); std::fprintf(stderr, "  got:  %s\n  want: %s\n", got.c_str(), part.c_str()); }
+    CHECK(!has(got, "late") && srv.requests("GET /wrong").empty());
+    for (const char* n : {"page", "kept", "moved", "removed"})
+        for (const char* what : {"POST /hide/", "POST /hidden/"}) {
+            for (int i = 0; i < 300 && srv.requests(std::string(what) + n).empty(); ++i) ::usleep(10000);
+            CHECK(srv.requests(std::string(what) + n).size() == 1);
+        }
+}
+
 // Scripts see a TypeError only, the console says why a request failed
 void test_failed_fetch_cause() {
     std::string own, other;
@@ -4587,6 +4619,7 @@ void run_net_tests() {
     test_resource_entries();
     test_beacons();
     test_error_places();
+    test_leaving_documents();
     test_failed_fetch_cause();
     test_fetch_omit_and_worker_origin();
     test_worker_requests();

@@ -380,6 +380,7 @@ struct DomBridge {
     JsEngine::FocusHandler*  focus_handler = nullptr;
     JsEngine::SubmitHandler* submit_handler = nullptr;
     JsEngine::InvalidHandler* invalid_handler = nullptr;
+    JsEngine::LeaveHandler* leave_handler = nullptr;
     PointerCaptures* pointers = nullptr;
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::FrameNavigateHandler* frame_navigate_handler = nullptr;
@@ -2258,6 +2259,26 @@ private:
     JSVal      _v[5] = { JS_NULL, JS_NULL, JS_NULL, JS_NULL, JS_NULL }; // added, removed, prev, next, target
     GcFrame    _gf{};
 };
+
+Node* window_element(const EngineState& e, uint32_t window);
+
+// Tells the frames in a part of the tree that goes away, before it does. Runs scripts: call it before anything points into the tree
+bool leave_frames(DomBridge* br, Node* n, bool itself = true) {
+    if (!br || !n || !n->connected || !br->leave_handler || !*br->leave_handler) return false;
+    const auto inside = [&](const Node* f) {
+        for (const Node* up = itself || f != n ? f : nullptr; up; up = up->parent ? up->parent : up->shadow_host) if (up == n) return true;
+        return false;
+    };
+    const auto& windows = br->engine->windows;
+    if (std::none_of(windows.begin(), windows.end(), [&](const auto& kv) { return inside(window_element(*br->engine, kv.first)); })) return false;
+    std::vector<NodeRef> frames;
+    walk_nodes(n, true, [&](Node* f) {
+        if (f->iframe_doc && inside(f)) frames.emplace_back(f);
+        return true;
+    }, false);
+    for (const NodeRef& f : frames) if (f && f->connected) (*br->leave_handler)(*f);
+    return true;
+}
 
 // Moves n from its parent to detached_nodes
 bool detach_to_bridge(DomBridge* br, Node* n) {
@@ -4346,7 +4367,9 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     bool is_iframe_event = false;
     JSVal& target_val = roots[1];
     if (start_nid == kWinNodeId) {
-        target_val = rt->globalThisVal;
+        // HTML "fire a page transition event": with the legacy target override flag
+        const bool shown = ev_type == "load" || ev_type == "pageshow" || ev_type == "pagehide" || ev_type == "unload";
+        target_val = shown && b->doc_obj && isTruthy(rt->getObjProp(ev, b->pid_ev_trusted)) ? fromPtr(TAG_OBJ, b->doc_obj) : rt->globalThisVal;
         rt->alsContext = JS_UNDEF;
     } else if (start_nid == kDocNodeId) {
         target_val = fromPtr(TAG_OBJ, b->doc_obj);
@@ -9891,7 +9914,7 @@ R"JS(
         if (!ev) return true;
         const k = String(ev.type || '');
         const phase = ev.eventPhase; // 0: sent to the window itself
-        if (!phase) { _H.__brwsr_event_sent(ev); _evSet(ev, 'target', iwinProxy); }
+        if (!phase) { _H.__brwsr_event_sent(ev); _evSet(ev, 'target', ev.isTrusted && /^(load|unload|pageshow|pagehide)$/.test(k) ? d : iwinProxy); }
         _evSet(ev, 'currentTarget', iwinProxy);
         const prevCtx = _setDocument(docId);
         try {
@@ -10319,8 +10342,21 @@ R"JS(
   }
   _entryProps(PerformanceServerTiming, ['name', 'duration', 'description']);
   _entryProps(PerformanceNavigationTiming, ['unloadEventStart', 'unloadEventEnd', 'type', 'redirectCount', ..._pageSteps]);
+  // HTML "unload a document"
+  const _leave = (doc, tell) => {
+    tell(_own('PageTransitionEvent', 'pagehide', { bubbles: true, cancelable: true }));
+    doc._left = true; // until its scripts are done
+    _H.__brwsr_dispatch.call(doc, _own('Event', 'visibilitychange', { bubbles: true }));
+    tell(_own('Event', 'unload'));
+    doc._left = false; // a frame that comes back within the same script keeps its document
+  };
   _H.__brwsr_page_step = (name, iframe) => {
     const frame = iframe && _iframeState.get(iframe);
+    if (name === 'leave') {
+      if (!iframe) _leave(G.document, (e) => _H.__brwsr_dispatch.call(G, e));
+      else if (frame) _leave(frame.doc, (e) => frame.win.dispatchEvent(e));
+      return;
+    }
     if (!iframe) _pageLine.step(name);
     else if (frame) _frameLines.get(frame.own).step(name);
   };
@@ -12443,8 +12479,8 @@ R"JS(
       },
       URL: _docConstant('URL', (d) => d === doc ? locationObj.href : d._frameLocation ? d._frameLocation.href : d._url || 'about:blank'),
       documentURI: _docConstant('URL', (d) => d === doc ? locationObj.href : d._frameLocation ? d._frameLocation.href : d._url || 'about:blank'),
-      visibilityState: { get() { return this._defaultView ? 'visible' : 'hidden'; }, enumerable: true, configurable: true },
-      hidden: { get() { return !this._defaultView; }, enumerable: true, configurable: true },
+      visibilityState: { get() { return this.hidden ? 'hidden' : 'visible'; }, enumerable: true, configurable: true },
+      hidden: { get() { return !this._defaultView || !!this._left; }, enumerable: true, configurable: true },
       baseURI: {
         get() {
           try {
@@ -18722,6 +18758,7 @@ JSVal remove_child(JSRuntime* r, JSVal th, const JSVal* a, u32 argc) {
     Node* parent = this_node(r, th);
     Node* child = node_arg(r, a, argc, 0);
     auto* br = get_bridge(r);
+    if (child && child->parent == parent) leave_frames(br, child);
     if (!child || child->parent != parent)
         r->throwVal(makeDomError(r, "NotFoundError", "The node to be removed is not a child of this node"));
     Node* enc_sr = slot_shadow_root(parent, child);
@@ -18964,6 +19001,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             if (!br || !n0 || n0->type == NodeType::DocumentType || argc == 0) return JS_UNDEF;
             const uint32_t nid = n0->id;
             std::string text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
+            leave_frames(br, find_node(br, nid), false);
             Node* n = find_node(br, nid);
             if (!n || !br->doc) return JS_UNDEF;
             if (n->type == NodeType::Text || n->type == NodeType::Comment)
@@ -18985,6 +19023,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             if (!br || !n0 || argc == 0) return JS_UNDEF;
             const uint32_t nid = n0->id;
             std::string text = (a[0] == JS_NULL) ? std::string{} : r->toString(a[0]);
+            leave_frames(br, find_node(br, nid), false);
             Node* n = find_node(br, nid);
             if (!n || !br->doc) return JS_UNDEF;
             if (n->type == NodeType::Text || n->type == NodeType::Comment)
@@ -19008,6 +19047,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             const uint32_t host_nid = n0->id;
             // Convert JS argument FIRST (toString() may mutate/destroy the DOM re-entrantly)
             const std::string html = r->toString(a[0]);
+            leave_frames(br, find_node(br, host_nid), false);
             Node* n = find_node(br, host_nid);
             if (!n || !br->doc) return JS_UNDEF;
             Document* target_doc = n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc;
@@ -19092,6 +19132,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             const uint32_t nid = n0->id;
             // Convert JS argument FIRST (toString() may re-entrantly mutate/destroy the DOM)
             const std::string html = r->toString(a[0]);
+            leave_frames(br, find_node(br, nid));
             Node* n = find_node(br, nid);
             if (!n || !n->parent || !br->doc) return JS_UNDEF;
             Node* parent = n->parent;
@@ -19644,6 +19685,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         if (!old) r->throwVal(makeDomError(r, "NotFoundError", "The node to be replaced is not a child of this node"));
         check_insertion(r, parent, nw, old, old);
         if (nw == old) return a[1];
+        if (leave_frames(br, old)) check_insertion(r, parent, nw, old, old);
         const uint32_t parent_id = parent->id;
         const bool track_ce = br->has_custom_elements && br->doc != nullptr;
         const bool was_frag = is_fragment(nw);
@@ -19696,6 +19738,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     rt->setObjProp(el_proto, rt->internProp("remove"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = unwrap_node(r, th);
+        if (n && n->parent) leave_frames(br, n);
         if (br && n && n->parent) {
             Node* old_parent = n->parent;
             Node* enc_sr = slot_shadow_root(old_parent, n);
@@ -25414,6 +25457,7 @@ struct JsEngine::Impl {
     JsEngine::FocusHandler  focus_handler;
     JsEngine::SubmitHandler submit_handler;
     JsEngine::InvalidHandler invalid_handler;
+    JsEngine::LeaveHandler leave_handler;
     PointerCaptures pointers;
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::FrameNavigateHandler frame_navigate_handler;
@@ -25805,6 +25849,7 @@ void JsEngine::set_focus_handler(FocusHandler fn) {
     _impl->focus_handler = std::move(fn);
 }
 
+void JsEngine::set_leave_handler(LeaveHandler fn) { _impl->leave_handler = std::move(fn); }
 void JsEngine::set_invalid_handler(InvalidHandler fn) { _impl->invalid_handler = std::move(fn); }
 
 void JsEngine::set_submit_handler(SubmitHandler fn) {
@@ -26153,6 +26198,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.focus_handler = &focus_handler;
     st->bridge.submit_handler = &submit_handler;
     st->bridge.invalid_handler = &invalid_handler;
+    st->bridge.leave_handler = &leave_handler;
     st->bridge.pointers = &pointers;
     st->bridge.navigate_handler = &navigate_handler;
     st->bridge.frame_navigate_handler = &frame_navigate_handler;
@@ -27558,6 +27604,7 @@ void JsEngine::page_step(std::string_view step, Node* iframe) {
         roots[1] = fromPtr(TAG_STR, rt.newString(step));
         if (iframe) roots[2] = wrap_node(&br, iframe);
         if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
+        if (step == "leave" && rt.callDepth == 0) rt.drainMicrotasks();
         rt.gcTop = gf.prev;
         return true;
     });
@@ -28351,6 +28398,7 @@ void JsEngine::set_session(std::shared_ptr<SessionAreas>) {}
 void JsEngine::set_http_transport(JsHttpTransport) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
+void JsEngine::set_leave_handler(LeaveHandler) {}
 void JsEngine::set_invalid_handler(InvalidHandler) {}
 void JsEngine::pointer_down(const NodeRef&, const DomPointerEvent&) {}
 NodeRef JsEngine::pointer_target(const NodeRef& hit, const DomPointerEvent&) { return hit; }
