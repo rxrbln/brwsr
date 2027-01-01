@@ -76,18 +76,18 @@ bool box_clip_rect(const LayoutBox& box, Rect& out_pb, CornerRadii& out_radii) {
     // A picture has nothing to clip, it is drawn in its box
     if (st.overflow_x == Overflow::Clip && box.children.empty() && box.inline_runs.empty() && !is_form_clip) return false;
 
-    const Rect bb = box.border_box;
+    const Rect bb = box.border_box, edge = box.clip_edge();
     constexpr float kUnclippedMin = -1e6f;
     constexpr float kUnclippedSpan = 2e6f;
     out_pb = {
-        clip_x ? (bb.x + st.border_left) : kUnclippedMin,
-        clip_y ? (bb.y + st.border_top) : kUnclippedMin,
-        clip_x ? std::max(0.0f, bb.w - st.border_left - st.border_right) : kUnclippedSpan,
-        clip_y ? std::max(0.0f, bb.h - st.border_top - st.border_bottom) : kUnclippedSpan
+        clip_x ? edge.x : kUnclippedMin,
+        clip_y ? edge.y : kUnclippedMin,
+        clip_x ? edge.w : kUnclippedSpan,
+        clip_y ? edge.h : kUnclippedSpan
     };
     if (clip_x && clip_y) {
         const CornerRadii outer = st.resolve_border_radii(bb.w, bb.h);
-        out_radii = outer.grown(-st.border_top, -st.border_right, -st.border_bottom, -st.border_left);
+        out_radii = outer.grown(bb.y - edge.y, edge.x + edge.w - bb.x - bb.w, edge.y + edge.h - bb.y - bb.h, bb.x - edge.x);
     } else {
         out_radii = CornerRadii::zero();
     }

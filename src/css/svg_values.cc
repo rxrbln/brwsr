@@ -18,7 +18,7 @@ namespace brwsr {
 
 namespace {
 
-enum class Kind : uint8_t { Keyword, Paint, Color, Alpha, Number, Count, Length, Dashes, Reference, Order, Ratio, Rect, Contain, Cursor, Features, Names };
+enum class Kind : uint8_t { Keyword, Paint, Color, Alpha, Number, Count, Length, Dashes, Reference, Order, Ratio, Rect, Contain, Cursor, Features, Names, ClipMargin };
 
 struct Property {
     std::string_view name;
@@ -71,6 +71,7 @@ constexpr Property kProperties[] = {
     {"marker-start", Kind::Reference, true, "none"},
     {"mask-type", Kind::Keyword, false, "luminance", "alpha "},
     {"orphans", Kind::Count, true, "2"},
+    {"overflow-clip-margin", Kind::ClipMargin, false, "0px"},
     {"paint-order", Kind::Order, true, "normal"},
     {"pointer-events", Kind::Keyword, true, "auto", "all bounding-box fill none painted stroke visible visiblefill visiblepainted visiblestroke "},
     {"shape-rendering", Kind::Keyword, true, "auto", "optimizespeed crispedges geometricprecision "},
@@ -259,6 +260,22 @@ bool parse_rect(std::string_view val, const SvgLengthText& length, std::string& 
     return true;
 }
 
+// CSS Overflow 4 3.2: a box and a length, each once; the padding box is not said
+bool parse_clip_margin(std::string_view val, const SvgLengthText& length, std::string& out) {
+    std::string box, by;
+    for (const std::string_view w : words_of(val)) {
+        const std::string word = ascii_lower(w);
+        if (word == "content-box" || word == "padding-box" || word == "border-box") {
+            if (!std::exchange(box, word).empty()) return false;
+        } else if (!by.empty() || !length(w, by) || by[0] == '-' || by.find('%') != std::string::npos) {
+            return false;
+        }
+    }
+    if (by.empty()) by = "0px";
+    out = box.empty() || box == "padding-box" ? by : by == "0px" ? box : box + " " + by;
+    return true;
+}
+
 bool parse_contain(std::string_view val, std::string& out) {
     static constexpr std::string_view kParts[] = {"size", "inline-size", "layout", "style", "paint"};
     bool on[std::size(kParts)] = {};
@@ -433,6 +450,7 @@ bool parse_svg_value(std::string_view name, std::string_view val, const SvgLengt
     case Kind::Cursor: return parse_cursor(val, p->words, out);
     case Kind::Features: return parse_features(val, out);
     case Kind::Names: return parse_names(val, out);
+    case Kind::ClipMargin: return parse_clip_margin(val, length, out);
     }
     return false;
 }

@@ -7209,9 +7209,11 @@ bool hit_box_clip(const LayoutBox& b, HitClip& out, bool is_pos) {
     // clipping document content (e.g. YouTube's `body { height: 0; overflow-y: scroll }`).
     out.clip_y = !is_root_or_body && (fallback_both || (b.style.overflow_y != Overflow::Visible));
     if (!out.clip_x && !out.clip_y) return false;
-    out.rect = b.border_box;
+    const Rect edge = b.clip_edge();
+    const float x = std::min(edge.x, b.border_box.x), y = std::min(edge.y, b.border_box.y);
+    out.rect = {x, y, std::max(edge.x + edge.w, b.border_box.x + b.border_box.w) - x, std::max(edge.y + edge.h, b.border_box.y + b.border_box.h) - y};
     out.applies_to_abs = is_pos;
-    out.round = out.clip_x && out.clip_y && b.style.corners ? &b : nullptr;
+    out.round = out.clip_x && out.clip_y && b.style.corners && out.rect.w <= b.border_box.w && out.rect.h <= b.border_box.h ? &b : nullptr;
     return true;
 }
 
@@ -7724,10 +7726,11 @@ void add_overflow(const LayoutBox& box, Extent& to) {
         const ComputedStyle& st = ch->style;
         if (st.position == Position::Fixed) continue;
         Extent own;
-        const bool open_x = st.overflow_x == Overflow::Visible, open_y = st.overflow_y == Overflow::Visible;
+        const bool contained = st.overflow_x == st.overflow_y && st.overflow != st.overflow_x;
+        const bool open_x = st.overflow_x == Overflow::Visible && !contained, open_y = st.overflow_y == Overflow::Visible && !contained;
         if (open_x || open_y) add_overflow(*ch, own);
         if (own.any()) {
-            const Rect port = ch->padding_box();
+            const Rect port = ch->clip_edge();
             if (!open_x) own.l = std::max(own.l, port.x), own.r = std::min(own.r, port.x + port.w);
             if (!open_y) own.t = std::max(own.t, port.y), own.b = std::min(own.b, port.y + port.h);
             if (own.l > own.r || own.t > own.b) own = {};
@@ -7790,6 +7793,19 @@ Rect LayoutBox::scrolled_extent() const {
     }
     add_overflow(*this, all);
     return all.rect();
+}
+
+Rect LayoutBox::clip_edge() const {
+    Rect r = padding_box();
+    const std::string* margin = style.svg.find("overflow-clip-margin");
+    const bool contained = style.overflow_x == Overflow::Visible && style.overflow_y == Overflow::Visible && style.overflow != Overflow::Visible;
+    if (!margin || !(contained || (style.overflow_x == Overflow::Clip && style.overflow_y == Overflow::Clip))) return r;
+    if (margin->starts_with("content-box")) r = content_box;
+    else if (margin->starts_with("border-box")) r = border_box;
+    const size_t at = margin->rfind(' ');
+    float by = 0.0f;
+    scan_css_number(std::string_view(*margin).substr(at == std::string::npos ? 0 : at + 1), by);
+    return {r.x - by, r.y - by, r.w + 2.0f * by, r.h + 2.0f * by};
 }
 
 Rect LayoutBox::padding_box() const {

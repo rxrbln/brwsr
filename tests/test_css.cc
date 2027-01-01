@@ -8239,6 +8239,36 @@ return Object.entries(want).map(([q,w])=>[all(q).join('\n'),w.join('\n')]).filte
     if (!got.empty() || !e.empty()) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Overflow 4 3.2, overflow-clip-margin, and CSS Containment 2 3.5: where the content ends, in the drawing and for the mouse
+void test_clip_edges() {
+    Browser b(1000, 300, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}.c{position:absolute;top:40px;width:50px;height:50px;border:5px solid #888;padding:5px;background:#ddd;overflow:clip}.c>i{position:relative;display:block;width:120px;height:120px;margin:-30px;background:#00f}</style>
+<div class=c style="left:40px;overflow-clip-margin:10px"><i></i></div><div class=c style="left:200px;overflow-clip-margin:content-box"><i></i></div><div class=c style="left:360px;overflow-clip-margin:border-box 10px"><i></i></div>
+<div class=c style="left:520px;overflow:hidden;overflow-clip-margin:10px"><i></i></div><div class=c style="left:680px;overflow:visible;contain:paint"><i></i></div><div class=c style="left:840px;overflow:visible;contain:content;overflow-clip-margin:10px"><i></i></div>
+<div class=c style="left:40px;top:160px;overflow:visible;contain:layout"><i></i></div><div class=c style="left:200px;top:160px;overflow:clip visible;overflow-clip-margin:10px"><i></i></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    const auto blue = [&](int x, int y) {
+        const auto* p = sw.pixels() + (static_cast<size_t>(y) * sw.width() + x) * 4u;
+        return p[0] < 20 && p[1] < 20 && p[2] > 235;
+    };
+    std::string drawn;
+    for (const auto& [left, top] : {std::pair{40, 40}, {200, 40}, {360, 40}, {520, 40}, {680, 40}, {840, 40}, {40, 160}, {200, 160}}) {
+        int x = left - 30, y = top - 30;
+        while (x < left + 35 && !blue(x, top + 35)) ++x;
+        while (y < top + 35 && !blue(left + 35, y)) ++y;
+        drawn += std::to_string(x - left) + "," + std::to_string(y - top) + " ";
+    }
+    CHECK(drawn == "-5,-5 10,10 -10,-10 5,5 5,5 -5,-5 -20,-20 5,-20 ");
+    if (drawn != "-5,-5 10,10 -10,-10 5,5 5,5 -5,-5 -20,-20 5,-20 ") std::fprintf(stderr, "  %s\n", drawn.c_str());
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.c')].map(c=>{const b=c.getBoundingClientRect();let d=-25;while(!c.contains(document.elementFromPoint(b.left+35,b.top+d)))++d;return d}).join()+' '+
+['10px','content-box','content-box 5px','border-box 2em','-1px','10%','auto','5px 5px','content-box border-box'].map(v=>{const d=document.createElement('div');d.style.overflowClipMargin=v;document.body.append(d);return CSS.supports('overflow-clip-margin',v)+':'+getComputedStyle(d).overflowClipMargin}).join())_", &got, &e);
+    CHECK(got == "-5,0,-10,0,0,-5,-20,-20 true:10px,true:content-box,true:content-box 5px,true:border-box 32px,false:0px,false:0px,false:0px,false:0px,false:0px");
+    if (got != "-5,0,-10,0,0,-5,-20,-20 true:10px,true:content-box,true:content-box 5px,true:border-box 32px,false:0px,false:0px,false:0px,false:0px,false:0px") std::fprintf(stderr, "  %s\n", got.c_str());
+}
+
 // A text area stands on its margin edge in a line, and with its text on that of the others in a flex box
 void test_text_area_baselines() {
     Browser b(600, 400, true);
@@ -8611,6 +8641,7 @@ void run_css_tests() {
     test_missing_pictures();
     test_flex_rows_by_content();
     test_computed_boxes();
+    test_clip_edges();
     test_text_area_baselines();
     test_sizes_of_missing_pictures();
     test_pictures_of_new_styles();

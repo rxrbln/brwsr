@@ -6224,6 +6224,15 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 else if (s.overflow_y == Overflow::Clip) s.overflow_y = Overflow::Hidden;
             }
             s.overflow = (s.overflow_x != Overflow::Visible) ? s.overflow_x : s.overflow_y;
+            const std::string* c = s.contain_layout ? s.svg.find("contain") : nullptr;
+            if (!c) return;
+            if (s.display == Display::TableRow || s.display == Display::TableRowGroup) { // CSS Containment 2 3: not for these
+                const std::string* own = s.svg.find("isolation");
+                s.contain_layout = false;
+                s.isolate = s.flat_group = own && *own == "isolate";
+            } else if (s.overflow == Overflow::Visible && (*c == "strict" || *c == "content" || c->find("paint") != std::string::npos)) {
+                s.overflow = Overflow::Clip; // 3.5: paint containment clips as well, the computed overflow stays
+            }
         };
         // The boxes of 2009 (css-flexbox of 23 July 2009): flex boxes that obey these old properties only.
         // A vertical one with -webkit-line-clamp is a block, and only there lines are clamped (CSS Overflow 4, appendix A)
