@@ -5766,7 +5766,10 @@ struct LayoutCtx {
                         pl.pending_fixed.clear();
                         auto* saved_a = std::exchange(cur_pending_abs, &pl.pending_abs);
                         auto* saved_f = std::exchange(cur_pending_fixed, &pl.pending_fixed);
+                        SubgridTracks same;
+                        if (build_child_subgrid(pl, own, cell_w, ch.mar_l, ch.mar_r, true, eff_row_gap + extra_rgap, same)) pending_subgrid = &same;
                         auto relaid = layout_element_impl(pl.node, cell_w, cell_h, 0.0f, 0.0f, false, ch.border_box.w, ch.border_box.h + dh);
+                        pending_subgrid = nullptr;
                         cur_pending_abs = saved_a;
                         cur_pending_fixed = saved_f;
                         if (relaid) pl.box = std::move(relaid);
