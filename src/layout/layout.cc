@@ -1637,12 +1637,14 @@ struct LayoutCtx {
         }
         for (const auto& ch : b.children) {
             float v = 0.0f;
-            if (is_out_of_flow(ch->style) || ch->style.float_mode != FloatMode::None) continue;
+            if (is_out_of_flow(ch->style) || ch->style.float_mode != FloatMode::None || (b.baselines.any && ch->inline_fragment && !ch->block_part)) continue;
             const Display d = ch->style.display;
             const bool atomic = d == Display::InlineBlock || d == Display::InlineFlex || d == Display::InlineGrid ||
                                 (d == Display::Inline && ch->node && (replaced(ch->node) || is_control(ch->node)));
             if (atomic && in_lines) continue;
-            if (atomic) add(ch->border_box.y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
+            if (atomic && d != Display::Inline && is_flex_or_grid(b.style.display)) add(find_baseline(*ch, last, v) ? v : ch->border_box.y + ch->border_box.h); // blocks there
+            else if (atomic) add(ch->border_box.y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
+            else if (last && has_scroll_overflow(ch->style)) add(ch->border_box.y + ch->border_box.h); // CSS Align 9.1
             else if (find_baseline(*ch, last, v)) add(v);
         }
         return found;
@@ -1660,8 +1662,10 @@ struct LayoutCtx {
         const Node* n = pseudo ? nullptr : b.node;
         const bool control = n && n->is_element() && (is_control(n) || n->tag == "textarea");
         float y = 0.0f;
-        if (!control && has_scroll_overflow(b.style)) return bottom;
-        if (find_baseline(b, !is_flex_or_grid(b.style.display) && b.style.display != Display::Table, y)) return y - b.border_box.y + b.mar_t;
+        const std::string* shown = b.style.svg.find("display");
+        const bool flow = !is_flex_or_grid(b.style.display) && b.style.display != Display::Table && !(shown && *shown == "inline-table");
+        if (!control && flow && has_scroll_overflow(b.style)) return bottom;
+        if (find_baseline(b, flow, y)) return y - b.border_box.y + b.mar_t;
         if (control && n->tag != "button" && !ascii_ieq(n->attr("type"), "checkbox") && !ascii_ieq(n->attr("type"), "radio")) {
             const FontMetrics m = metrics_of(style_of(n));
             return b.content_box.y - b.border_box.y + b.mar_t + (b.content_box.h - m.ascent - m.descent) * 0.5f + m.ascent;

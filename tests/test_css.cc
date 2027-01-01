@@ -7716,6 +7716,66 @@ void test_head_of_sheet() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// The baseline of a box is that of its last line, whatever stands in it
+void test_line_baselines() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/24px Arial}a{display:block;width:63px;text-align:center;margin-bottom:10px}.c{display:inline-block;position:relative;width:24px;height:24px}.i{display:inline-block;width:24px;height:24px;vertical-align:middle}.l{font-size:12px;line-height:16px}</style>
+<a><div class=c> <b class=i></b> </div> <div class=l>T</div></a>
+<a><div class=c> <b class=i style="vertical-align:baseline"></b> </div> <div class=l>T</div></a>
+<a><div class=c> <b class=i style="vertical-align:top"></b> </div> <div class=l>T</div></a>
+<a><div class=c></div> <div class=l>T</div></a>
+<a><div class=c>x</div> <div class=l>T</div></a>
+<a><div class=c> <b class=i>x</b> </div> <div class=l>T</div></a>
+<a><div class=c style="line-height:0"> <b class=i></b> </div> <div class=l>T</div></a>
+<a style="line-height:0"><div class=c> <b class=i></b> </div> <div class=l>T</div></a>
+<a><div class=c> <x-i class=i></x-i> </div> <div class=l>T</div></a>
+<script>customElements.define('x-i',class extends HTMLElement{connectedCallback(){this.attachShadow({mode:'open'}).innerHTML='<style>:host{display:inline-block;line-height:0;overflow:hidden;font-size:0}svg{width:100%;height:100%}</style><svg viewBox="0 0 24 24"><path d="M0 0h24v24z"/></svg>'}})</script>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('a')].map((a,i)=>i+' '+a.offsetHeight+' '+[...a.querySelectorAll('*')].map(e=>{const r=e.getBoundingClientRect();return e.localName+' '+(r.y-a.getBoundingClientRect().y).toFixed(0)+' '+r.height.toFixed(0)}).join('; ')).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 40 div 0 24; b 1 24; div 24 16
+1 47 div 0 24; b 0 24; div 31 16
+2 40 div 0 24; b 0 24; div 24 16
+3 47 div 0 24; div 31 16
+4 40 div 0 24; div 24 16
+5 40 div 0 24; b 1 24; div 24 16
+6 41 div 1 24; b 1 24; div 25 16
+7 40 div 0 24; b 0 24; div 24 16
+8 40 div 0 24; x-i 1 24; div 24 16)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// CSS Align 9.1: only blocks with hidden overflow stand on their edge
+void test_hidden_overflow_baselines() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/24px Arial}a{align-items:center;height:36px;width:60px;overflow:hidden;font-size:14px;line-height:20px}</style>
+<div><a style="display:inline-flex"><span>S</span></a></div><div><a style="display:inline-grid"><span>S</span></a></div><div><a style="display:inline-block"><span>S</span></a></div><div><a style="display:inline-block;overflow:clip"><span>S</span></a></div><div><a style="display:inline-table"><span>S</span></a></div><div><a style="display:inline-flex"><span style="overflow:hidden">S</span></a></div><div><a style="display:inline-flex"><u style="display:inline-block;overflow:hidden;height:30px">S</u></a></div><div><a style="display:inline-block;overflow:visible"><p style="margin:0;overflow:hidden;height:30px">S</p></a></div><div><button style="overflow:hidden">S</button></div><div><a style="display:inline-block;overflow:visible"><u style="display:inline-block;overflow:hidden;height:30px">S</u></a></div>
+<div><input type=checkbox style="appearance:none;padding:5px"></div><div><input type=radio style="overflow:hidden"></div>
+<div><a style="display:inline-block;overflow:visible"><p style="margin:0 0 4px;overflow:hidden;height:20px">S</p></a></div><div><a style="display:inline-flex;overflow:visible;align-items:baseline"><p style="margin:0;overflow:hidden;height:30px">S</p></a></div>
+<div><a style="display:inline-block;overflow:visible"><p style="margin:0">S</p><p style="margin:0;overflow:hidden;height:5px"></p></a></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map((d,n)=>n+' '+d.offsetHeight+' '+(d.firstChild.getBoundingClientRect().y-d.getBoundingClientRect().y)).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 36 0
+1 36 0
+2 43 0
+3 38 2
+4 38 2
+5 36 0
+6 36 0
+7 37 0
+8 24 2
+9 37 0
+10 24 4
+11 24 4
+12 36 0
+13 38 2
+14 36 0)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // A check box in the way of the system has neither padding nor borders
 void test_check_box_sizes() {
     Browser b(1280, 744, true);
@@ -8063,6 +8123,8 @@ void run_css_tests() {
     test_widths_by_content();
     test_empty_button_baseline();
     test_check_box_sizes();
+    test_hidden_overflow_baselines();
+    test_line_baselines();
     test_head_of_sheet();
     test_fr_grids_by_content();
     test_limits_by_content();
