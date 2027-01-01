@@ -29,7 +29,7 @@ public:
         _raw = std::max(1.0f, css) * at.scale;
         _solid = std::max(1.0f, std::round(cmd.lines.used_thickness(cmd.font_size) * at.scale));
         float spacing = 0.0f;
-        for (const ShapedGlyph& g : fonts.shape_text(cmd.text, cmd.font_family, at.font_px, cmd.font_weight, cmd.font_italic, cmd.font_families.get())) {
+        for (const ShapedGlyph& g : fonts.shape_text(cmd.text, cmd.font_family, at.font_px, cmd.font_weight, cmd.font_italic, cmd.font_families.get(), cmd.flow)) {
             _glyphs.push_back({g.codepoint, at.x + g.x + spacing});
             _end = std::max(at.x, at.x + g.x + spacing + g.advance);
             spacing += cmd.spacing().after(g.codepoint) * at.scale;

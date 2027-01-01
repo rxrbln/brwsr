@@ -723,7 +723,7 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
     for (const LinePiece& p : lines.below) draw_fill_rect(sf, p.rect, p.color, CornerRadii::uniform(p.radius), cmd.opacity);
     const float k = font_size / std::clamp(font_size, kMinGlyphPx, kMaxGlyphPx);
 
-    for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic, cmd.font_families.get())) {
+    for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic, cmd.font_families.get(), cmd.flow)) {
         const GlyphBitmap& g = fonts.glyph(sg.codepoint, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                            cmd.font_families.get());
         const float pen_x = r.x + sg.x + spacing;

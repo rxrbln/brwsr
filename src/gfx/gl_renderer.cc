@@ -1144,7 +1144,7 @@ struct GlRenderer::Impl {
             const Rect r = pre.bounds(pre.map(cmd.rect));
             if (r.y + r.h < initial_clip.y - 48.0f || r.y > initial_clip.y + initial_clip.h + 48.0f) continue;
             const float size = std::max(1.0f, cmd.font_size * pre.scale * pre.glyph_scale(cmd.font_size));
-            for (const ShapedGlyph& g : fonts.shape_text(cmd.text, cmd.font_family, size, cmd.font_weight, cmd.font_italic, cmd.font_families.get()))
+            for (const ShapedGlyph& g : fonts.shape_text(cmd.text, cmd.font_family, size, cmd.font_weight, cmd.font_italic, cmd.font_families.get(), cmd.flow))
                 get_glyph(fonts, g.codepoint, cmd.font_family, size, cmd.font_weight, cmd.font_italic, cmd.font_families.get());
         }
         flush_atlas();
@@ -1529,7 +1529,7 @@ struct GlRenderer::Impl {
                 if (use_gpu) glyph_quad_scratch.clear();
                 else batch.set_tex(atlas_tex);
                 for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
-                                                              cmd.font_families.get())) {
+                                                              cmd.font_families.get(), cmd.flow)) {
                     const float pen_x = x0 + sg.x + spaced;
                     spaced += cmd.spacing().after(sg.codepoint) * line_scale;
                     const AtlasEntry& e = get_glyph(fonts, sg.codepoint, cmd.font_family, size, cmd.font_weight, cmd.font_italic,

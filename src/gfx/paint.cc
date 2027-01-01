@@ -692,6 +692,7 @@ DrawCmd text_cmd(const InlineRun& run) {
     cmd.font_italic = run.font_italic;
     cmd.font_family = run.font_family;
     cmd.font_families = run.font_families;
+    cmd.flow = run.flow;
     cmd.letter_spacing = run.letter_spacing;
     cmd.word_spacing = run.word_spacing;
     cmd.lines = run.lines;

@@ -24,19 +24,25 @@ enum class TextDirection : uint8_t {
     Rtl,
 };
 
-struct ShapedGlyph {
-    uint32_t codepoint = 0; // above U+10FFFF the number of an emoji sequence or ligature, for glyph() of the same engine
-    float x = 0.0f;
-    float advance = 0.0f;
-    bool rtl = false;
+// How the text of a run goes, and whether its ends join the letters beyond
+struct TextFlow {
+    TextDirection direction = TextDirection::Auto; // Auto: may be mixed, the engine orders it by UAX 9 itself
+    bool joins_before = false, joins_after = false; // the run is cut inside a joined word
+    bool operator==(const TextFlow&) const = default;
 };
 
-// Lightweight UAX #9 Unicode BiDi helpers for RTL/LTR visual run reordering
-bool is_rtl_codepoint(uint32_t cp);
-std::vector<uint32_t> bidi_reorder_visual(const std::vector<uint32_t>& logical,
-                                          TextDirection base_dir = TextDirection::Auto);
-std::string bidi_reorder_utf8(std::string_view utf8_text,
-                              TextDirection base_dir = TextDirection::Auto);
+// For the bytes from `from` up to `to` of a paragraph, with its control characters
+TextFlow text_flow(std::string_view paragraph, size_t from, size_t to, bool right);
+
+// Text is given in the order in which it is read; its glyphs come from left to right.
+struct ShapedGlyph {
+    uint32_t codepoint = 0; // above U+10FFFF the number of a sequence, ligature or form, for glyph() of the same engine
+    float x = 0.0f;         // of the pen
+    float advance = 0.0f;
+    float dx = 0.0f, dy = 0.0f; // from the pen to the place of the glyph, dy upwards
+    uint32_t at = 0;        // the byte where the characters that it shows begin
+    bool rtl = false;
+};
 
 // Sizes in which glyph() draws; the caller scales for others. Advances and metrics know no limit.
 constexpr float kMinGlyphPx = 1.0f, kMaxGlyphPx = 256.0f;
@@ -126,16 +132,17 @@ public:
     std::shared_ptr<const GlyphBitmap> glyph_shared(uint32_t codepoint, FontFamily family,
                                                     float size_px, int weight, bool italic,
                                                     const FontFamilyList* families = nullptr);
-    float kerning(uint32_t left_cp, uint32_t right_cp, FontFamily family, float size_px, int weight, bool italic,
-                  const FontFamilyList* families = nullptr);
+    // Of two letters in the order in which they are read
+    float kerning(uint32_t first_cp, uint32_t second_cp, FontFamily family, float size_px, int weight, bool italic,
+                  const FontFamilyList* families = nullptr, TextFlow flow = {});
     float measure_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic,
-                       const FontFamilyList* families = nullptr);
+                       const FontFamilyList* families = nullptr, TextFlow flow = {});
+    // A paragraph of its own that runs from this direction, Auto by its first letter
     std::vector<ShapedGlyph> layout_text(std::string_view utf8_text, FontFamily family, float size_px,
                                          int weight, bool italic, TextDirection base_dir = TextDirection::Auto,
                                          const FontFamilyList* families = nullptr);
-    // Like layout_text() for text that is in visual order already.
-    std::vector<ShapedGlyph> shape_text(std::string_view visual_utf8, FontFamily family, float size_px, int weight, bool italic,
-                                        const FontFamilyList* families = nullptr);
+    std::vector<ShapedGlyph> shape_text(std::string_view utf8_text, FontFamily family, float size_px, int weight, bool italic,
+                                        const FontFamilyList* families = nullptr, TextFlow flow = {});
     void fill_ascii_snapshot(FontFamily family, float size_px, int weight, bool italic,
                              AsciiMetricsSnapshot& out,
                              const FontFamilyList* families = nullptr);
