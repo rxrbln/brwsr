@@ -384,6 +384,32 @@ void test_clip_path_shapes() {
     CHECK(white(375, 115) && white(420, 150) && white(465, 185));
 }
 
+// Lines are blurred in batches: every channel, also of sizes that leave a part of a batch, is blurred as if alone.
+void test_blur_batches() {
+    for (const auto& [w, h] : {std::pair{1, 1}, {3, 5}, {17, 2}, {21, 19}, {64, 37}})
+        for (float sigma : {0.8f, 3.0f, 30.0f})
+            for (int channels : {3, 4}) {
+                const size_t n = static_cast<size_t>(w * h), c = static_cast<size_t>(channels);
+                std::vector<uint8_t> all(n * c);
+                for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<uint8_t>((i * 2654435761u) >> 24);
+                const auto src = all;
+                gaussian_blur(all.data(), w, h, channels, sigma, sigma, true);
+                size_t wrong = 0;
+                for (size_t k = 0; k < c; ++k) {
+                    // one line at a time: rows, then columns as rows
+                    std::vector<float> plane(n), turned(n);
+                    for (size_t i = 0; i < n; ++i) plane[i] = src[i * c + k];
+                    const size_t sw = static_cast<size_t>(w), sh = static_cast<size_t>(h);
+                    for (size_t y = 0; y < sh; ++y) gaussian_blur(&plane[y * sw], w, 1, 1, sigma, 0.0f, true);
+                    for (size_t i = 0; i < n; ++i) turned[(i % sw) * sh + i / sw] = std::floor(plane[i] + 0.5f);
+                    for (size_t x = 0; x < sw; ++x) gaussian_blur(&turned[x * sh], h, 1, 1, sigma, 0.0f, true);
+                    for (size_t i = 0; i < n; ++i)
+                        wrong += std::abs(turned[(i % sw) * sh + i / sw] - static_cast<float>(all[i * c + k])) > 0.51f;
+                }
+                CHECK(wrong == 0);
+            }
+}
+
 // The cost of a blur follows the size of the buffer, not the radius a page asks for.
 void test_huge_blur() {
     constexpr int kN = 64;
@@ -3432,6 +3458,7 @@ void run_gfx_tests() {
     test_grid_named_lines();
     test_multicol_layout();
     test_mix_blend_modes_and_isolation();
+    test_blur_batches();
     test_huge_blur();
     test_layers();
     test_huge_filters();
