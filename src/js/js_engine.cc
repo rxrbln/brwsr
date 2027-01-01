@@ -10420,20 +10420,19 @@ R"JS(
     }
     return _newEntry(PerformanceServerTiming, v);
   }).filter((t) => t.name);
-  // The requests that ended, each for the window that made it
-  const _takeResources = _H.__brwsr_take_resources = () => {
-    for (const [iframe, name, initiatorType, nextHopProtocol, timings, start, end, ...rest] of _H.__brwsr_resources() || []) {
-      const frame = iframe && _iframeState.get(iframe), line = frame ? _frameLines.get(frame.own) : iframe ? null : _pageLine;
-      if (!line) continue;
-      const at = (t) => t && Math.max(0, t - line.start), [cached] = rest.splice(-1);
-      const v = { name, entryType: 'resource', startTime: at(start), duration: Math.max(0, end - start), initiatorType, nextHopProtocol, deliveryType: cached ? 'cache' : '', workerStart: 0 };
-      ['redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'secureConnectionStart', 'connectEnd', 'requestStart', 'responseStart'].forEach((k, i) => { v[k] = at(rest[i]); });
-      ['transferSize', 'encodedBodySize', 'decodedBodySize', 'responseStatus'].forEach((k, i) => { v[k] = rest[10 + i]; });
-      v.responseEnd = at(end);
-      v.serverTiming = Object.freeze(_serverTimings(timings));
-      line.addResource(_newEntry(PerformanceResourceTiming, v));
-    }
+  // A request that ended, for the window that made it
+  const _addResource = ([iframe, name, initiatorType, nextHopProtocol, timings, start, end, ...rest]) => {
+    const frame = iframe && _iframeState.get(iframe), line = frame ? _frameLines.get(frame.own) : iframe ? null : _pageLine;
+    if (!line) return;
+    const at = (t) => t && Math.max(0, t - line.start), [cached] = rest.splice(-1);
+    const v = { name, entryType: 'resource', startTime: at(start), duration: Math.max(0, end - start), initiatorType, nextHopProtocol, deliveryType: cached ? 'cache' : '', workerStart: 0 };
+    ['redirectStart', 'redirectEnd', 'fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'secureConnectionStart', 'connectEnd', 'requestStart', 'responseStart'].forEach((k, i) => { v[k] = at(rest[i]); });
+    ['transferSize', 'encodedBodySize', 'decodedBodySize', 'responseStatus'].forEach((k, i) => { v[k] = rest[10 + i]; });
+    v.responseEnd = at(end);
+    v.serverTiming = Object.freeze(_serverTimings(timings));
+    line.addResource(_newEntry(PerformanceResourceTiming, v));
   };
+  const _takeResources = _H.__brwsr_take_resources = () => { for (const row of _H.__brwsr_resources() || []) _addResource(row); };
   const _lineHere = () => _frameLines.get(_H.__brwsr_frame_global()) || _pageLine;
   const _lineOf = (o) => {
     const line = o._line;
@@ -11970,29 +11969,33 @@ R"JS(
   }
   // The body of an answer while it arrives. The engine holds this object until the end, the page only its _LiveBody
   class _Incoming {
-    constructor(request) { this._request = request; this._data = null; this._ended = false; this._broken = this._error = null; this._reader = null; this._body = null; }
-    take(buffer, last) {
+    constructor(request) { this._request = request; this._data = null; this._ended = false; this._broken = this._error = null; this._reader = null; this._body = null; this._row = null; }
+    // row: the resource entry, which is added when the page has the end of the body
+    take(buffer, last, row) {
       if (this._error || this._ended) return;
       if (!buffer) {
+        if (row) _addResource(row);
         this._broken = new TypeError('network error');
         if (!this._data) this.fail(this._broken); // else the page reads first what came
         return;
       }
       if (buffer.byteLength) this._data = new Uint8Array(buffer);
       this._ended = last;
+      if (row && this._data) this._row = row;
+      else if (row) _addResource(row);
       if (this._reader && (this._data || last)) this._give(this._reader);
       else this.settle();
     }
     fail(error) {
       if (this._error || (this._ended && !this._data)) return;
       this._error = { error };
-      this._data = null;
+      this._data = this._row = null;
       const reader = this._reader;
       this._reader = null;
       if (reader) reader.reject(error);
       this._tell('onerror', error);
     }
-    cancel() { this._request(); this._ended = true; this._data = null; }
+    cancel() { this._request(); this._ended = true; this._data = this._row = null; }
     // The next bytes, null at the end; with `all` the whole rest
     read(all) {
       return new Promise((resolve, reject) => {
@@ -12007,8 +12010,9 @@ R"JS(
       });
     }
     _give(reader) {
-      const data = this._data;
-      this._data = this._reader = null;
+      const data = this._data, row = this._row;
+      this._data = this._reader = this._row = null;
+      if (row) _addResource(row);
       reader.resolve(data || (reader.all ? new Uint8Array(0) : null));
     }
     // After the page got the bytes of a read(): nothing may follow
@@ -12245,10 +12249,10 @@ R"JS(
     r._status = f.status; r._statusText = f.statusText || ''; r._url = f.url || '';
     r._type = f.type || 'basic'; r._redirected = !!f.redirected;
     if (r._type !== 'opaque' && r._type !== 'opaqueredirect' && r._type !== 'error' && !/^(?:101|103|204|205|304)$/.test(String(f.status))) {
-      if (f.live) r._data = new _LiveBody(f.live);
-      else if (f.bodyBuffer) {
-        r._data = new Uint8Array(f.bodyBuffer);
-        if (typeof f.body === 'string' && f.body.charCodeAt(0) !== 0xFEFF) r._text = f.body;
+      const text = f.live ? f.text : f.body;
+      if (f.live || f.bodyBuffer) {
+        r._data = f.live ? new _LiveBody(f.live) : new Uint8Array(f.bodyBuffer);
+        if (typeof text === 'string' && text.charCodeAt(0) !== 0xFEFF) r._text = text;
       } else r._data = f.body ? String(f.body) : '';
     }
     return r;
@@ -12303,18 +12307,20 @@ R"JS(
 
   // Requests without blocking the page, then calls done(response or null, 0, whether it was refused). With opts.parts the
   // answer may also come as done(response, 1), done(buffer, 2) ..., done(buffer or null, 3). Returns the function that
-  // cancels it; its want() tells which data to send, see FetchWant.
+  // cancels it; its want() tells which data to send, see FetchWant. With opts.reports done() gets the values of the
+  // resource entry as well and adds it itself.
   function _startRequest(method, url, hdrs, body, opts, done) {
     let handle = 0, live = true;
-    const take = (r, part, refused) => {
+    const take = (r, part, row, refused) => {
       if (!live) return;
       if (part !== 1 && part !== 2) live = false;
-      done(r, part || 0, refused);
+      if (row && !opts.reports) _addResource(row);
+      done(r, part || 0, refused, row);
     };
     handle = _H.__brwsr_fetch_start(method, url, hdrs, body, opts, take);
     if (!handle) {
       const blocking = handle === null; // no transport
-      Promise.resolve().then(() => { if (live) take(blocking ? _H.__brwsr_fetch(method, url, hdrs, body, opts) : null, 0, handle === 0); });
+      Promise.resolve().then(() => { if (live) take(blocking ? _H.__brwsr_fetch(method, url, hdrs, body, opts) : null, 0, undefined, handle === 0); });
     }
     const cancel = () => {
       if (live && handle) _H.__brwsr_fetch_cancel(handle);
@@ -12358,12 +12364,13 @@ R"JS(
       const start = (body) => {
         if (over) return;
         cancel = _startRequest(req._method, url, hdrs, body,
-                               { mode: req._mode, credentials: req._credentials, redirect: req._redirect, keepalive: req._keepalive, parts: true }, (r, part) => {
+                               { mode: req._mode, credentials: req._credentials, redirect: req._redirect, keepalive: req._keepalive, parts: true, reports: true }, (r, part, refused, row) => {
           if (part !== 1 && part !== 2) signal.removeEventListener('abort', onAbort);
-          if (part > 1) { incoming.take(r, part === 3); return; }
-          if (!r) { cancel(); reject(new TypeError('Failed to fetch')); return; }
-          if (part === 1) incoming = new _Incoming(cancel);
-          const response = _netResponse(Object.assign({}, r, { url: r.type === 'opaque' ? '' : (r.url || url), live: incoming }));
+          if (part > 1) { incoming.take(r, part === 3, row); return; }
+          if (!r) { if (row) _addResource(row); cancel(); reject(new TypeError('Failed to fetch')); return; }
+          incoming = new _Incoming(cancel);
+          if (part === 0) incoming.take(r.bodyBuffer, true, row);
+          const response = _netResponse(Object.assign({}, r, { url: r.type === 'opaque' ? '' : (r.url || url), live: incoming, text: part === 0 ? r.body : null }));
           response._abortedBy = signal;
           resolve(response);
         });
@@ -28314,7 +28321,7 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
             continue;
         }
         if (c.part != FetchPart::Data) note_fetch_result(&br, it->second.fail_key, c.ok);
-        JSVal v[5] = { it->second.done, JS_NULL, fromNum(static_cast<double>(c.part)), it->second.als, rt.alsContext };
+        JSVal v[6] = { it->second.done, JS_NULL, fromNum(static_cast<double>(c.part)), JS_UNDEF, it->second.als, rt.alsContext };
         if (c.part == FetchPart::Whole || c.part == FetchPart::End) {
             br.fetch_waiters.erase(it);
         } else {
@@ -28322,13 +28329,15 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
             it->second.last_ms = vmNowMs();
             if (it->second.want == FetchWant::Next) it->second.want = FetchWant::None;
         }
-        GcFrame gf{rt.gcTop, v, 5};
+        GcFrame gf{rt.gcTop, v, 6};
         rt.gcTop = &gf;
         if (c.ok) v[1] = make_http_response_safe(rt, c.response, c.part);
+        if (c.timing && br.engine && (c.timing->document ? br.engine->bridge_of(c.timing->document) : br.engine->page) == &br)
+            run_guarded(rt, br, [&] { v[3] = resource_values(&rt, &br, *c.timing); });
         ScopedExecDeadline guard(rt, 60000.0);
-        rt.alsContext = v[3];
-        call_timer_safe(rt, v[0], &v[1], 2);
         rt.alsContext = v[4];
+        call_timer_safe(rt, v[0], &v[1], 3);
+        rt.alsContext = v[5];
         if (!br.detached && (!rt.microtasks.empty() || !rt.nextTicks.empty())) drain_microtasks_safe(rt);
         rt.gcTop = gf.prev;
     }

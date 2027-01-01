@@ -3047,12 +3047,14 @@ void test_resource_entries() {
 const get = (n) => performance.getEntriesByName(new URL(n, location).href), xhr = (u) => new Promise(done => { const x = new XMLHttpRequest(); x.open('GET', u); x.onloadend = done; x.send(); });
 onload = async () => {
   await (await fetch('/data')).text(); console.log('sync ' + get('/data').length);
-  await (await fetch('/data')).text(); await xhr('/x'); await (await fetch('/to')).text(); await (await fetch(O + '/cors')).text(); await fetch(O + '/cut').catch(() => 0);
+  await (await fetch('/data')).text(); await xhr('/x'); await (await fetch('/to')).text(); await (await fetch(O + '/cors')).text();
+  const cut = await (await fetch('/cut')).text().catch(e => e.name); console.log('broken ' + cut + ' ' + get('/cut').map(e => line(e, O)));
+  await fetch('/unread'); const later = await fetch('/later'); await new Promise(r => setTimeout(r, 50)); const before = get('/later').length; await later.text(); console.log('read ' + [before, get('/later').length]);
   await fetch('data:text/plain,x');
   for (const n of ['/s.css', '/t.css', '/i.svg', '/a.js', '/f', '/x', '/to', O + '/closed.js', O + '/open.js', O + '/cors']) console.log(get(n).map(e => line(e, O)).join(' '));
   console.log('data ' + get('/data').map(e => line(e, O)).join(' '));
   console.log('timing ' + JSON.stringify(get('/data')[0].serverTiming) + (get('/data')[0].serverTiming[0] instanceof PerformanceServerTiming));
-  console.log('none ' + performance.getEntriesByType('resource').filter(e => e.name.startsWith('data:') || e.name.endsWith('/inner')).length);
+  console.log('none ' + performance.getEntriesByType('resource').filter(e => /^data:|\/(inner|unread)$/.test(e.name)).length);
   const all = performance.getEntriesByType('resource').length;
   performance.clearResourceTimings(); performance.setResourceTimingBufferSize(1);
   let full = 0; performance.onresourcetimingbufferfull = () => { full++; };
@@ -3071,6 +3073,10 @@ onload = async () => {
         if (path == "/to") return http_ok("", "Location: /x\r\n", "302 Found");
         if (path == "/data") return http_ok("12345", "Cache-Control: max-age=600\r\nServer-Timing: db;dur=12.5;desc=\"a, \\\"b\", cache;x=1, ;dur=3\r\n");
         return http_ok("abc");
+    }, [](const std::string& req, const TestServer::Send& send) {
+        if (!req.starts_with("GET /cut ")) return false;
+        send("HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial");
+        return true;
     });
     Browser b(800, 600, true);
     if (!b.js_engine().available()) return;
@@ -3083,7 +3089,8 @@ onload = async () => {
                              "O/closed.js=script,0,0,0,0,,,1000000,true", "O/open.js=script,0,300,0,0,http/1.1,,1001110,true", "O/cors=fetch,200,0,8,8,,,1000000,true",
                              "data /data=fetch,200,305,5,5,http/1.1,,1001110,true /data=fetch,200,0,5,5,http/1.1,cache,1001110,true",
                              "timing [{\"name\":\"db\",\"duration\":12.5,\"description\":\"a, \\\"b\"},{\"name\":\"cache\",\"duration\":0,\"description\":\"\"}]true",
-                             "none 0", "room 13,/b1,true,true", "frame /inner=fetch,200,303,3,3,http/1.1,,1001110,true"})
+                             "broken TypeError /cut=fetch,200,307,7,7,http/1.1,,1001110,true", "read 0,1", // entries come with the end of what the page reads
+                             "none 0", "room 14,/b1,true,true", "frame /inner=fetch,200,303,3,3,http/1.1,,1001110,true"})
         CHECK(line_in(got, want));
     CHECK(has(got, "/f=iframe,200,"));
 }

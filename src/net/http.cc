@@ -3186,14 +3186,19 @@ struct HttpClient::FetchState {
         if (!allowed) timing_hidden = true;
     }
 
-    // Fetch Standard, "fetch response handover": only requests over HTTP are reported
     void report(const HttpRequest& req, const HttpResponse& resp, double end = 0) const {
-        if (!req.report.log || !sent || !is_http_url(req.url)) return;
-        ResourceTiming t;
+        if (auto t = timing_of(req, resp, end)) req.report.log->add(std::move(*t));
+    }
+
+    // Fetch Standard, "fetch response handover": only requests over HTTP are reported
+    std::shared_ptr<ResourceTiming> timing_of(const HttpRequest& req, const HttpResponse& resp, double end = 0) const {
+        if (!req.report.log || !sent || !is_http_url(req.url)) return nullptr;
+        auto made = std::make_shared<ResourceTiming>();
+        ResourceTiming& t = *made;
         t.document = req.report.document, t.initiator = req.report.initiator, t.url = req.url.str();
         t.start = t.fetch_start = start;
         t.end = end > 0 ? end : steady_ms();
-        const bool failed = !resp.error.empty(), opaque = tainting == ResponseType::Opaque;
+        const bool failed = !resp.error.empty() && !resp.streamed, opaque = tainting == ResponseType::Opaque;
         if (!failed && !timing_hidden) {
             t.detailed = true;
             t.cache = cache;
@@ -3205,7 +3210,7 @@ struct HttpClient::FetchState {
             t.status = resp.status;
             t.encoded_size = encoded_size_of(resp), t.decoded_size = resp.streamed ? resp.streamed_size : resp.body.size();
         }
-        req.report.log->add(std::move(t));
+        return made;
     }
 
     // Moves on to the target of a redirect; enter() must check it before it is requested.
@@ -4081,7 +4086,12 @@ HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_red
     }
     const CancelToken token = effective_cancel(cancel);
     const auto resp = run_request(st, token);
-    if (!token.is_cancelled()) st.report(page_req, *resp);
+    std::shared_ptr<const ResourceTiming> timing;
+    if (!token.is_cancelled()) {
+        if (sink) timing = st.timing_of(page_req, *resp);
+        else st.report(page_req, *resp);
+    }
+    out.timing = timing;
     if (!resp->error.empty() || resp->streamed) {
         out.streamed = resp->streamed;
         out.error = resp->error;
@@ -4092,7 +4102,9 @@ HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_red
         out.final_url = st.hop.url;
         return out;
     }
-    return filtered(*resp);
+    HttpResponse seen = filtered(*resp);
+    seen.timing = std::move(timing);
+    return seen;
 }
 
 bool HttpClient::has_h2_session(const Url& url) const {

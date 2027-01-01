@@ -78,6 +78,7 @@ struct JsHttpCompletion {
     bool ok = false; // false = network error
     JsHttpResponse response; // the body holds the data of this part
     FetchPart part = FetchPart::Whole;
+    std::shared_ptr<const ResourceTiming> timing; // with Whole and End
 };
 
 // Requests that do not block the page. All functions are called on the engine thread. One transport serves any number
