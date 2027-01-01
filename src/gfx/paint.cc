@@ -460,22 +460,26 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const Fill
     const bool gradient = !fi.gradient.stops.empty();
     if (clip.empty() || (!gradient && (!loaded || !loaded->has_content()))) return;
 
-    // Natural size and ratio; an SVG with nothing but a viewBox has only the ratio
-    const bool sized = !gradient && !loaded->svg_ratio_only;
-    const float nw = gradient ? 0.0f : static_cast<float>(loaded->width), nh = gradient ? 0.0f : static_cast<float>(loaded->height);
+    // A gradient has neither size nor ratio, an SVG may lack them; the area is in place of a missing size
+    const NaturalSize natural = gradient ? NaturalSize{false, false, false} : loaded->natural;
+    const float nw = natural.w || natural.ratio ? static_cast<float>(loaded->width) : area.w;
+    const float nh = natural.h || natural.ratio ? static_cast<float>(loaded->height) : area.h;
     const FillSize size = FillStyle::at(fs.sizes, i, FillSize{});
     auto length = [&](const Length& l, float ref) { return std::max(0.0f, l.resolve(ref, box.font_size, 16.0f, area.w, area.h)); };
     const bool has_w = size.kind == BgSize::Explicit && !size.w.is_auto(), has_h = size.kind == BgSize::Explicit && !size.h.is_auto();
     float w = area.w, h = area.h;
     if (has_w) w = length(size.w, area.w);
     if (has_h) h = length(size.h, area.h);
-    if (!gradient) {
+    if (!natural.ratio) {
+        if (!has_w && size.kind != BgSize::Cover && size.kind != BgSize::Contain) w = nw;
+        if (!has_h && size.kind != BgSize::Cover && size.kind != BgSize::Contain) h = nh;
+    } else {
         const float sx = area.w / nw, sy = area.h / nh;
         if (has_w && !has_h) h = w * nh / nw;
         else if (has_h && !has_w) w = h * nw / nh;
         else if (!has_w) {
             const float k = size.kind == BgSize::Cover ? std::max(sx, sy)
-                          : size.kind == BgSize::Contain || !sized ? std::min(sx, sy) : 1.0f;
+                          : size.kind == BgSize::Contain || natural.ratio_only() ? std::min(sx, sy) : 1.0f;
             w = nw * k;
             h = nh * k;
         }
@@ -485,12 +489,12 @@ void paint_fill_layer(std::vector<DrawCmd>& out, const FillArea& box, const Fill
     if (!(w > 0.0f) || !(h > 0.0f)) return;
     if (rx == FillRepeat::Round) {
         const float to = rounded(area.w, w);
-        if (!has_h && ry != FillRepeat::Round && !gradient) h *= to / w;
+        if (!has_h && ry != FillRepeat::Round && natural.ratio) h *= to / w;
         w = to;
     }
     if (ry == FillRepeat::Round) {
         const float to = rounded(area.h, h);
-        if (!has_w && rx != FillRepeat::Round && !gradient) w *= to / h;
+        if (!has_w && rx != FillRepeat::Round && natural.ratio) w *= to / h;
         h = to;
     }
     if (!(w >= 0.01f) || !(h >= 0.01f)) return;
@@ -640,12 +644,12 @@ void paint_clipped(std::vector<DrawCmd>& out, Fill fill, Shape shape) {
 }
 
 // Where a picture of w x h lies in its box, empty if it fills it (CSS Images 3, 5.5)
-Rect fit_object(const ComputedStyle& st, const Rect& box, float w, float h, bool only_ratio) {
-    if (st.object_fit == ObjectFit::Fill || box.empty() || !(w > 0.0f) || !(h > 0.0f)) return {};
+Rect fit_object(const ComputedStyle& st, const Rect& box, float w, float h, NaturalSize natural) {
+    if (st.object_fit == ObjectFit::Fill || !natural.ratio || box.empty() || !(w > 0.0f) || !(h > 0.0f)) return {};
     const float inside = std::min(box.w / w, box.h / h);
     float k = 1.0f;
     if (st.object_fit == ObjectFit::Cover) k = std::max(box.w / w, box.h / h);
-    else if (st.object_fit == ObjectFit::Contain || only_ratio) k = inside;
+    else if (st.object_fit == ObjectFit::Contain || natural.ratio_only()) k = inside;
     else if (st.object_fit == ObjectFit::ScaleDown) k = std::min(1.0f, inside);
     w *= k;
     h *= k;
@@ -885,7 +889,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         cmd.rect = cb;
         cmd.image = std::move(draw_img);
         const float density = box.node && box.node->tag == "img" ? std::max(1e-3f, box.node->img_density) : 1.0f;
-        cmd.object = fit_object(st, cb, static_cast<float>(cmd.image->width) / density, static_cast<float>(cmd.image->height) / density, cmd.image->svg_ratio_only);
+        cmd.object = fit_object(st, cb, static_cast<float>(cmd.image->width) / density, static_cast<float>(cmd.image->height) / density, cmd.image->natural);
+        if (const Rect& o = cmd.object.empty() ? cb : cmd.object; cmd.image->svg_doc) cmd.image = svg_at_size(cmd.image, o.w, o.h);
         cmd.opacity = op;
         cmd.radii = {
             std::max(0.0f, radii.tl - std::max(st.border_top, st.border_left)),

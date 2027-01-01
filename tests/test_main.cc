@@ -7822,10 +7822,10 @@ void test_wave2_webfonts_and_layout() {
         brwsr::Image vb_only, explicit_wh;
         CHECK(brwsr::decode_svg("<svg viewBox='0 0 300 300'><rect width='300' height='300' fill='black'/></svg>",
                                 0, 0, brwsr::Color::black(), vb_only));
-        CHECK(vb_only.svg_ratio_only);
+        CHECK(vb_only.natural.ratio_only());
         CHECK(brwsr::decode_svg("<svg width='64' height='64' viewBox='0 0 300 300'><rect width='300' height='300'/></svg>",
                                 0, 0, brwsr::Color::black(), explicit_wh));
-        CHECK(!explicit_wh.svg_ratio_only);
+        CHECK(!explicit_wh.natural.ratio_only());
 
         auto doc = brwsr::parse_html("<div style='width:41px'><img id='ic' src='icon.svg'></div>");
         auto styles = brwsr::compute_styles(*doc, {}, 800, 600);

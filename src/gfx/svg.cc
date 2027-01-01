@@ -159,7 +159,7 @@ struct SvgContext {
     std::vector<Stylesheet> sheets;
     bool spreads = false;             // a filter or marker may draw outside the shapes
     std::vector<const Node*> active;  // elements whose references are being followed
-    std::unordered_map<const Node*, std::unique_ptr<Image>> images; // decoded <image> elements
+    std::unordered_map<const Node*, std::shared_ptr<Image>> images; // decoded <image> elements
     int64_t canvas_px = 0;            // size of the picture
     int64_t live_px = 0;              // offscreen buffers that exist now
     int64_t layer_px = 0;             // cost of all offscreen buffers so far, in pixels
@@ -440,10 +440,9 @@ bool parse_svg_px_length(std::string_view raw, float& out) {
     if (!parse_float(raw, v) || v <= 0.0f) return false;
 
     size_t u = 0;
-    while (u < raw.size() && (is_ascii_digit(raw[u]) || raw[u] == '.' || raw[u] == '-' || raw[u] == '+' ||
-                              raw[u] == 'e' || raw[u] == 'E')) {
-        ++u;
-    }
+    while (u < raw.size() && (is_ascii_digit(raw[u]) || raw[u] == '.' || raw[u] == '-' || raw[u] == '+')) ++u;
+    if (u + 1 < raw.size() && (raw[u] == 'e' || raw[u] == 'E') && (is_ascii_digit(raw[u + 1]) || raw[u + 1] == '-' || raw[u + 1] == '+'))
+        for (u += 2; u < raw.size() && is_ascii_digit(raw[u]);) ++u;
     std::string_view unit = trim_view(raw.substr(u));
     if (unit.empty() || ascii_ieq(unit, "px")) { out = v; return true; }
     if (ascii_ieq(unit, "in")) { out = v * 96.0f; return true; }
@@ -452,7 +451,9 @@ bool parse_svg_px_length(std::string_view raw, float& out) {
     if (ascii_ieq(unit, "pt")) { out = v * (96.0f / 72.0f); return true; }
     if (ascii_ieq(unit, "pc")) { out = v * 16.0f; return true; }
     if (ascii_ieq(unit, "q"))  { out = v * (96.0f / 101.6f); return true; }
-    // Relative units (em/rem/vw/vh/ex/ch) cannot resolve without layout font/viewport context here
+    // Of the initial font: no style reaches this place
+    if (ascii_ieq(unit, "em") || ascii_ieq(unit, "rem")) { out = v * 16.0f; return true; }
+    if (ascii_ieq(unit, "ex") || ascii_ieq(unit, "ch")) { out = v * 8.0f; return true; }
     return false;
 }
 
@@ -1425,15 +1426,14 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
     if (!ascii_istarts_with(href, "data:")) return;
     auto& cached = ctx.images[n];
     if (!cached) {
-        cached = std::make_unique<Image>();
+        cached = std::make_shared<Image>();
         std::vector<uint8_t> file;
         std::string type;
         decode_data_url(Url::parse(href).path, type, file);
         decode_image(file.data(), file.size(), *cached);
     }
-    const Image& img = *cached;
-    if (!img.valid()) return;
-    const float iw = static_cast<float>(img.width), ih = static_cast<float>(img.height);
+    if (!cached->valid()) return;
+    float iw = static_cast<float>(cached->width), ih = static_cast<float>(cached->height);
     const float x = svg_length(n, "x", ctx), y = svg_length(n, "y", ctx);
     float bw = svg_length(n, "width", ctx), bh = svg_length(n, "height", ctx);
     const bool has_w = bw > 0.0f, has_h = bh > 0.0f;
@@ -1441,7 +1441,10 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
     if (!has_h) bh = has_w ? bw * ih / iw : ih;
     if (!(bw > 0.0f) || !(bh > 0.0f)) return;
 
+    if (!cached->natural.ratio) { iw = bw; ih = bh; }
     const Rect at = aspect_fit(n->attr("preserveaspectratio"), {x, y, bw, bh}, iw, ih);
+    const std::shared_ptr<Image> shown = svg_at_size(cached, at.w * std::hypot(m.a, m.b), at.h * std::hypot(m.c, m.d));
+    const Image& img = *shown;
     PatternTile tile;
     tile.repeat = false;
     tile.premul = true;
@@ -1749,13 +1752,32 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
     bool has_aw = svg_node->has_attr("width") && parse_svg_px_length(svg_node->attr("width"), attr_w);
     bool has_ah = svg_node->has_attr("height") && parse_svg_px_length(svg_node->attr("height"), attr_h);
 
+    NaturalSize natural{has_aw, has_ah, has_aw && has_ah};
+    const float vb_ratio = has_vb && ascii_lower(trim_view(svg_node->attr("preserveaspectratio"))).find("none") == std::string::npos ? vbw / vbh : 0.0f;
+    if (as_image && !natural.ratio) { // CSS Images 3, 5.2, with 300x150 for what is missing
+        natural.ratio = vb_ratio > 0.0f;
+        if (natural.ratio && !has_aw && !has_ah) {
+            attr_w = std::min(300.0f, 150.0f * vb_ratio);
+            attr_h = attr_w / vb_ratio;
+        } else {
+            if (!has_aw) attr_w = natural.ratio ? attr_h * vb_ratio : 300.0f;
+            if (!has_ah) attr_h = natural.ratio ? attr_w / vb_ratio : 150.0f;
+            natural.w = natural.h = natural.ratio;
+        }
+        natural.w |= has_aw;
+        natural.h |= has_ah;
+    }
+
     if (!has_vb) { // user units are pixels of the box; a picture with a size of its own is scaled
-        vbw = has_aw && (as_image || target_w <= 0) ? attr_w : target_w > 0 ? static_cast<float>(target_w) : 24.0f;
-        vbh = has_ah && (as_image || target_h <= 0) ? attr_h : target_h > 0 ? static_cast<float>(target_h) : 24.0f;
+        vbw = has_aw && (as_image || target_w <= 0) ? attr_w : target_w > 0 ? static_cast<float>(target_w) : as_image ? attr_w : 24.0f;
+        vbh = has_ah && (as_image || target_h <= 0) ? attr_h : target_h > 0 ? static_cast<float>(target_h) : as_image ? attr_h : 24.0f;
     }
 
     float fw = static_cast<float>(target_w), fh = static_cast<float>(target_h);
-    if (target_w <= 0 && target_h <= 0) {
+    if (target_w <= 0 && target_h <= 0 && as_image) {
+        fw = attr_w;
+        fh = attr_h;
+    } else if (target_w <= 0 && target_h <= 0) {
         fw = has_aw ? attr_w : has_ah && has_vb ? attr_h * vbw / vbh : vbw;
         fh = has_ah ? attr_h : has_aw && has_vb ? attr_w * vbh / vbw : vbh;
     } else if (target_h <= 0) {
@@ -1768,10 +1790,12 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
 
     out.width = w;
     out.height = h;
-    out.svg_ratio_only = (has_vb && !has_aw && !has_ah);
+    out.natural = natural;
     out.rgba.assign(static_cast<size_t>(w) * h * 4u, 0);
 
-    const Rect at = aspect_fit(svg_node->attr("preserveaspectratio"), {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)}, vbw, vbh);
+    // The sizes of a picture stand in for a viewBox that it does not have, and are stretched
+    const std::string_view par = as_image && !has_vb ? std::string_view("none") : std::string_view(svg_node->attr("preserveaspectratio"));
+    const Rect at = aspect_fit(par, {0.0f, 0.0f, static_cast<float>(w), static_cast<float>(h)}, vbw, vbh);
     const float sx = at.w / vbw, sy = at.h / vbh;
     const Mat2D root_xf{sx, 0, 0, sy, at.x - vbx * sx, at.y - vby * sy};
 

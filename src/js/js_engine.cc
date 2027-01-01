@@ -14,6 +14,7 @@
 #include "gfx/canvas.h"
 #include "gfx/font.h"
 #include "gfx/image.h"
+#include "gfx/svg.h"
 #include "gfx/webgl.h"
 #include "html/parser.h"
 #include "media/media_types.h"
@@ -22268,6 +22269,10 @@ void init_dom_bindings(DomBridge* b) {
                 if (src_node->media_image.get() == cur->image().get()) {
                     Image copy = *src_node->media_image;
                     cur->draw_image(copy, sx, sy, sw, sh, dx, dy, dw, dh);
+                } else if (src_node->media_image->svg_doc && sw > 0.0f && sh > 0.0f) { // drawn for the size on the canvas
+                    const auto img = svg_at_size(src_node->media_image, std::fabs(iw * dw / sw), std::fabs(ih * dh / sh));
+                    const float kx = static_cast<float>(img->width) / iw, ky = static_cast<float>(img->height) / ih;
+                    cur->draw_image(*img, sx * kx, sy * ky, sw * kx, sh * ky, dx, dy, dw, dh);
                 } else {
                     cur->draw_image(*src_node->media_image, sx, sy, sw, sh, dx, dy, dw, dh);
                 }

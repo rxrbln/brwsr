@@ -2296,6 +2296,84 @@ void test_svg_sizes() {
     CHECK(small == std::pair(1024, 1024));
 }
 
+// SVG files with and without a size, a ratio and a viewBox (CSS Images 3, 5). The values are those of Chromium.
+void test_svg_natural_size() {
+    struct Kind { const char* attrs; const char* sizes; const char* fits; };
+    static constexpr const char* kFills = "90x70 40x70 90x30 90x70 90x70 90x70 90x70 90x70 90x70";
+    const Kind kinds[] = {
+        // natural | as it is, width 80, height 80, max-width 50, in an inline-block, in a flex container of 200
+        {"", "300x150 | 300x150 80x150 300x80 50x150 300x150 300x150", kFills},
+        {"width='60'", "60x150 | 60x150 80x150 60x80 50x150 60x150 60x150", "60x70 40x70 60x30 90x70 90x70 90x70 90x70 90x70 90x70"},
+        {"height='60'", "300x60 | 300x60 80x60 300x80 50x60 300x60 300x60", "90x60 40x60 90x30 90x70 90x70 90x70 90x70 90x70 90x70"},
+        {"width='60' height='40'", "60x40 | 60x40 80x53 120x80 50x33 60x40 60x40", "60x40 40x27 45x30 90x60 90x70 60x40 90x60 90x70 60x40"},
+        {"width='100%' height='100%'", "300x150 | 300x150 80x150 300x80 50x150 300x150 300x150", kFills},
+        {"width='2em' height='1em'", "32x16 | 32x16 80x40 160x80 32x16 32x16 32x16", nullptr},
+        {"viewBox='0 0 100 50'", "300x150 | 400x200 80x40 160x80 50x25 0x0 200x100", "90x45 40x20 60x30 90x45 90x70 90x45 90x45 90x70 90x45"},
+        {"viewBox='0 0 50 50'", "150x150 | 400x400 80x80 80x80 50x50 0x0 200x200", nullptr},
+        {"viewBox='0 0 20 60'", "50x150 | 400x1200 80x240 27x80 50x150 0x0 200x600", nullptr},
+        {"viewBox='0 0 100 50' width='60'", "60x30 | 60x30 80x40 160x80 50x25 60x30 60x30", "60x30 40x20 60x30 90x45 90x70 60x30 90x45 90x70 60x30"},
+        {"viewBox='0 0 100 50' height='60'", "120x60 | 120x60 80x40 160x80 50x25 120x60 120x60", nullptr},
+        {"viewBox='0 0 100 50' width='100%' height='100%'", "300x150 | 400x200 80x40 160x80 50x25 0x0 200x100", nullptr},
+        {"viewBox='0 0 100 50' preserveAspectRatio='none'", "300x150 | 300x150 80x150 300x80 50x150 300x150 300x150", kFills},
+        {"viewBox='0 0 0 50'", "300x150 | 300x150 80x150 300x80 50x150 300x150 300x150", nullptr},
+    };
+    // background-size auto, 40px auto, auto 30px, contain, cover; object-fit none, contain, cover, scale-down in 90x70
+    const char* const fits[] = {"auto", "40px auto", "auto 30px", "contain", "cover", "none", "contain", "cover", "scale-down"};
+    std::string rows = "<style>.r{width:400px}.r>*{vertical-align:top}</style>", cells = "<style>div{position:absolute;width:90px;height:70px}img{display:block;width:90px;height:70px;object-position:0 0}</style>";
+    std::vector<const char*> fitted;
+    for (const Kind& k : kinds) {
+        const std::string url = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' " + std::string(k.attrs) + "><rect width='100%25' height='100%25' fill='red'/></svg>";
+        const std::string img = "<img src=\"" + url + "\"";
+        rows += "<div class=r>" + img + ">" + img + " style='width:80px'>" + img + " style='height:80px'>" + img + " style='max-width:50px'><span style='display:inline-block'>" + img + "></span><span style='display:flex;width:200px'>" + img + "></span></div>";
+        if (!k.fits) continue;
+        for (int i = 0; i < 9; ++i) {
+            const std::string at = "left:" + std::to_string(i * 100) + "px;top:" + std::to_string(fitted.size() * 80) + "px";
+            cells += i < 5 ? "<style>#b" + std::to_string(fitted.size()) + std::to_string(i) + "{background:url(\"" + url + "\") no-repeat 0 0/" + fits[i] + "}</style><div id=b" + std::to_string(fitted.size()) + std::to_string(i) + " style='" + at + "'></div>"
+                           : "<div style='" + at + "'>" + img + " style='object-fit:" + fits[i] + "'></div>";
+        }
+        fitted.push_back(k.fits);
+    }
+    auto expect = [](const char* what, const std::string& got, const char* want) {
+        if (got != want) std::fprintf(stderr, "  %s\n  got:  %s\n  want: %s\n", what, got.c_str(), want);
+        return got == want;
+    };
+    Page p(rows, 1280, 744);
+    for (size_t i = 0; i < std::size(kinds); ++i) {
+        std::string got, err;
+        p.b.js_engine().eval("[...document.querySelectorAll('.r')[" + std::to_string(i) + "].querySelectorAll('img')].map((i, n) => { const b = i.getBoundingClientRect(); return (n ? '' : i.naturalWidth + 'x' + i.naturalHeight + ' | ') + (b.width > 1 ? Math.round(b.width) + 'x' + Math.round(b.height) : '0x0'); }).join(' ')", &got, &err); // a line is at least 1 px wide
+        CHECK(expect(kinds[i].attrs, got, kinds[i].sizes));
+    }
+    Page q(cells, 920, 640);
+    for (size_t row = 0; row < fitted.size(); ++row) {
+        std::string got;
+        for (int i = 0; i < 9; ++i) {
+            const int x = i * 100, y = static_cast<int>(row) * 80;
+            int w = 0, h = 0;
+            auto red = [&](int px, int py) { return q.at(px, py)[0] > 128 && q.at(px, py)[1] < 128; };
+            for (int d = 0; d < 95; ++d) w += red(x + d, y + 2);
+            for (int d = 0; d < 75; ++d) h += red(x + 2, y + d);
+            got += (i ? " " : "") + std::to_string(w) + "x" + std::to_string(h);
+        }
+        CHECK(expect("fit", got, fitted[row]));
+    }
+
+    // Elements in the page, in Chromium: no width at all, and a limit for that from the height
+    Page e("<style>svg{display:block}</style><svg width=0 height=10></svg><svg viewBox='0 0 100 50' height=60 style='max-width:50px'></svg><svg viewBox='0 0 100 50' height=60></svg>"
+           "<svg viewBox='0 0 100 50' style='height:40px'></svg><svg width=60 style='max-width:50px'></svg>", 400, 300);
+    std::string got;
+    e.b.js_engine().eval("[...document.querySelectorAll('svg')].map(s => { const b = s.getBoundingClientRect(); return b.width + 'x' + b.height; }).join(' ')", &got);
+    CHECK(expect("inline", got, "0x10 50x60 120x60 80x40 50x150"));
+
+    // It is drawn for the size that is shown, not stretched
+    const std::string line = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 150'><path d='M100 0h1v150h-1z'/></svg>";
+    Page s("<img id=i src=\"" + line + "\" style='display:block;width:1200px'><canvas id=c width=1200 height=100 style='display:block'></canvas><script>const i = document.getElementById('i'), c = document.getElementById('c').getContext('2d');"
+           "const draw = () => { c.drawImage(i, 0, 0, 1200, 600); c.drawImage(i, 100, 0, 10, 10, 800, 0, 40, 40); }; i.complete ? draw() : i.onload = draw;</script>", 1200, 720);
+    s.b.update();
+    s.b.render_software();
+    for (const int y : {300, 680}) CHECK(s.is(398, y, 255, 255, 255) && s.is(401, y, 0, 0, 0) && s.is(403, y, 0, 0, 0) && s.is(405, y, 255, 255, 255));
+    CHECK(s.is(801, 620, 0, 0, 0) && s.is(803, 620, 0, 0, 0) && s.is(806, 620, 255, 255, 255));
+}
+
 // References that multiply come to an end, always with the same picture, and what follows them is drawn
 void test_svg_multiplied_references() {
     const std::pair<const char*, const char*> cases[] = {{"<rect width='1' height='1'/>", "#b7"}, {"<rect width='64' height='64'/>", "#b7"}, {"<path d='M0 0h64v64h-64z' fill='url(#p)'/>", "#b5"}};
@@ -2748,6 +2826,7 @@ void run_gfx_tests() {
     test_svg_page_styles();
     test_svg_image();
     test_svg_sizes();
+    test_svg_natural_size();
     test_svg_multiplied_references();
     test_svg_reference_chains();
     {
