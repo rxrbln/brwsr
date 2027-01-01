@@ -5435,6 +5435,35 @@ rgba(0, 0, 0, 0)
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Pseudo-elements inherit every inherited property, and their lengths are of themselves
+void test_pseudo_inheritance() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}
+#a{color:#123456;font:italic 700 18px/24px Arial;letter-spacing:2px;text-transform:uppercase;text-indent:7px;white-space:pre-wrap;word-break:break-all;overflow-wrap:anywhere;direction:rtl;text-align:right;text-align-last:center;tab-size:3;visibility:hidden;pointer-events:none;list-style:square inside;border-collapse:collapse;caption-side:bottom;text-underline-offset:3px;fill:#00ff00;stroke-width:4px;--x:5px}
+#a::before{content:"ab"}#a::after{content:"cd";display:block;padding-left:var(--x);height:1lh;margin-top:1em}
+#b{letter-spacing:5px;display:inline-block}#b::before{content:"word"}
+#c{letter-spacing:5px;display:inline-block}#c::before{content:"word";letter-spacing:0}
+#d{text-indent:30px;display:inline-block}#d::before{content:"word";display:block}
+#e{width:50px;word-break:break-all}#e::after{content:"abcdefghijklmnopqrst"}
+#f{line-height:30px}#f::before{content:"";display:block;height:2lh;line-height:10px}
+</style><div id=a>x</div><div><span id=b></span></div><div><span id=c></span></div><div><span id=d></span></div><div id=e></div><div id=f></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((() => { const P=['color','fontStyle','fontWeight','fontSize','lineHeight','letterSpacing','textTransform','textIndent','whiteSpace','direction','textAlign','tabSize','visibility','pointerEvents','listStyleType','borderCollapse','captionSide','textUnderlineOffset','fill','strokeWidth','paddingLeft','marginTop'];
+const out=[]; for (const pe of ['::before','::after']) { const c=getComputedStyle(a,pe); out.push(pe+' '+P.map(p=>p+':'+c[p]).join('; ')); }
+for (const e of [b,c,d,window.e||document.getElementById('e'),f]) { const r=e.getBoundingClientRect(); out.push(e.id+' '+r.width.toFixed(0)+','+r.height.toFixed(0)); }
+return out.join('\n'); })())_", &got, &e);
+    const std::string_view want = R"_(::before color:rgb(18, 52, 86); fontStyle:italic; fontWeight:700; fontSize:18px; lineHeight:24px; letterSpacing:2px; textTransform:uppercase; textIndent:7px; whiteSpace:pre-wrap; direction:rtl; textAlign:right; tabSize:3; visibility:hidden; pointerEvents:none; listStyleType:square; borderCollapse:collapse; captionSide:bottom; textUnderlineOffset:3px; fill:rgb(0, 255, 0); strokeWidth:4px; paddingLeft:0px; marginTop:0px
+::after color:rgb(18, 52, 86); fontStyle:italic; fontWeight:700; fontSize:18px; lineHeight:24px; letterSpacing:2px; textTransform:uppercase; textIndent:7px; whiteSpace:pre-wrap; direction:rtl; textAlign:right; tabSize:3; visibility:hidden; pointerEvents:none; listStyleType:square; borderCollapse:collapse; captionSide:bottom; textUnderlineOffset:3px; fill:rgb(0, 255, 0); strokeWidth:4px; paddingLeft:5px; marginTop:18px
+b 55,20
+c 35,20
+d 65,20
+e 50,80
+f 1280,20)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Spaces at the ends of nowrap text are not at the ends of a line
 void test_nowrap_ends() {
     Browser b(1280, 744, true);
@@ -5749,6 +5778,7 @@ void run_css_tests() {
     test_widths_by_content();
     test_empty_button_baseline();
     test_nowrap_ends();
+    test_pseudo_inheritance();
     test_length_functions();
     test_svg_attribute_painting();
     test_top_layer();

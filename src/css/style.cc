@@ -5019,44 +5019,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     // CSS Sizing L3 §3.1 / CSS Flexbox L1 §4.5: initial value of min-width / min-height is `auto`.
     st.min_width = Length::auto_len();
     st.min_height = Length::auto_len();
-    if (parent) {
-        st.color = parent->color;
-        st.svg_fill = parent->svg_fill;
-        st.svg_fill_current = parent->svg_fill_current;
-        st.svg = parent->svg.inherited();
-        st.font_size = parent->font_size;
-        st.font_size_absolute = parent->font_size_absolute;
-        st.font_mono_only = parent->font_mono_only;
-        st.font_weight = parent->font_weight;
-        st.font_italic = parent->font_italic;
-        st.font_family = parent->font_family;
-        st.font_families = parent->font_families;
-        st.line_height = parent->line_height;
-        st.line_height_px = parent->line_height_px;
-        st.text_align = parent->text_align;
-        st.text_align_set = parent->text_align_set;
-        st.text_align_last = parent->text_align_last;
-        st.block_align = parent->block_align;
-        st.border_collapse = parent->border_collapse;
-        st.text_transform = parent->text_transform;
-        st.text_indent = parent->text_indent;
-        st.tab_size = parent->tab_size;
-        st.tab_size_px = parent->tab_size_px;
-        st.caption_below = parent->caption_below;
-        st.underline_offset = parent->underline_offset;
-        st.white_space = parent->white_space;
-        st.text_balance = parent->text_balance;
-        st.letter_spacing = parent->letter_spacing;
-        st.no_ligatures = parent->no_ligatures;
-        st.word_break = parent->word_break;
-        st.overflow_wrap = parent->overflow_wrap;
-        st.direction = parent->direction;
-        st.writing_mode = parent->writing_mode;
-        st.visible = parent->visible;
-        st.pointer_events_none = parent->pointer_events_none;
-        st.list_style = parent->list_style;
-        st.list_style_inside = parent->list_style_inside;
-    }
+    if (parent) inherit_style(st, *parent);
     st.custom_props = inherit_custom_props(parent, root_custom_props);
     st.in_svg = node->tag == "svg" || (parent && parent->in_svg && node->tag != "foreignobject");
     if (node->is_element()) {
@@ -5649,26 +5612,17 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 auto ps = std::make_shared<ComputedStyle>();
                 ps->min_width = Length::auto_len();
                 ps->min_height = Length::auto_len();
-                ps->color = pe == PseudoElement::Placeholder ? kPlaceholderColor : st.color;
-                ps->font_size = st.font_size;
-                ps->font_size_absolute = st.font_size_absolute;
-                ps->font_mono_only = st.font_mono_only;
-                ps->font_weight = st.font_weight;
-                ps->font_italic = st.font_italic;
-                ps->font_family = st.font_family;
-                ps->font_families = st.font_families;
-                ps->line_height = st.line_height;
-                ps->line_height_px = st.line_height_px;
-                ps->text_align = st.text_align;
-                ps->text_transform = st.text_transform;
-                ps->white_space = st.white_space;
-                ps->text_balance = st.text_balance;
-                ps->writing_mode = st.writing_mode;
-                ps->visible = st.visible;
+                inherit_style(*ps, st);
+                if (pe == PseudoElement::Placeholder) ps->color = kPlaceholderColor;
                 ps->custom_props = inherit_custom_props(&st, root_custom_props);
                 begin_borders(*ps);
                 start_over(*ps, &st, pseudo_reset);
                 resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget);
+                ContainerUnits units = unit_scope;
+                units.style = ps.get();
+                units.parent = &st;
+                units.rules = &pdecls;
+                const ContainerUnitsScope use_own_units(&units);
                 float own_font = st.font_size;
                 select_mono(*ps, pdecls, own_font);
                 for (const auto& m : pdecls) {
@@ -5901,6 +5855,46 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
 }
 
 } // namespace
+
+// All inherited properties but the custom ones
+void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
+    st.color = from.color;
+    st.svg_fill = from.svg_fill;
+    st.svg_fill_current = from.svg_fill_current;
+    st.svg = from.svg.inherited();
+    st.font_size = from.font_size;
+    st.font_size_absolute = from.font_size_absolute;
+    st.font_mono_only = from.font_mono_only;
+    st.font_weight = from.font_weight;
+    st.font_italic = from.font_italic;
+    st.font_family = from.font_family;
+    st.font_families = from.font_families;
+    st.line_height = from.line_height;
+    st.line_height_px = from.line_height_px;
+    st.text_align = from.text_align;
+    st.text_align_set = from.text_align_set;
+    st.text_align_last = from.text_align_last;
+    st.block_align = from.block_align;
+    st.border_collapse = from.border_collapse;
+    st.text_transform = from.text_transform;
+    st.text_indent = from.text_indent;
+    st.tab_size = from.tab_size;
+    st.tab_size_px = from.tab_size_px;
+    st.caption_below = from.caption_below;
+    st.underline_offset = from.underline_offset;
+    st.white_space = from.white_space;
+    st.text_balance = from.text_balance;
+    st.letter_spacing = from.letter_spacing;
+    st.no_ligatures = from.no_ligatures;
+    st.word_break = from.word_break;
+    st.overflow_wrap = from.overflow_wrap;
+    st.direction = from.direction;
+    st.writing_mode = from.writing_mode;
+    st.visible = from.visible;
+    st.pointer_events_none = from.pointer_events_none;
+    st.list_style = from.list_style;
+    st.list_style_inside = from.list_style_inside;
+}
 
 bool parse_css_length(std::string_view s, Length& out) { return parse_length(s, out); }
 

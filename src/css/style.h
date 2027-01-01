@@ -732,6 +732,8 @@ bool parse_css_length(std::string_view s, Length& out);
 
 // Values as getComputedStyle() gives them; `absolute` completes a URL. False for a property that is not painted.
 std::string css_color_text(Color c);
+// All inherited properties but the custom ones
+void inherit_style(ComputedStyle& st, const ComputedStyle& from);
 // A computed length: percentages and functions of them stay as they are
 std::string computed_length_text(const Length& l, float font, float root, float vw, float vh);
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box,
