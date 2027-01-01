@@ -127,6 +127,45 @@ void test_sticky_in_contexts() {
     CHECK(p.is(150, 20, 0xFF0000) && p.is(50, 20, 0xFFFFFF) && p.is(260, 20, 0x0000FF) && p.is(280, 20, 0xFFFFFF));
 }
 
+// A box whose filters change leaves the picture of the page while the GPU draws, with what covers it
+void test_changing_filters() {
+    const auto page = [](const char* around) {
+        return std::string("<div style='") + around + "'><div id=f style='position: relative; width: 120px; height: 80px; background: #00f; filter: brightness(1)'><p style='margin: 0; width: 30px; height: 30px; background: #fff'></p></div>"
+               "<div style='position: absolute; left: 60px; top: 0; width: 20px; height: 300px; background: #f00'></div></div>"
+               "<div style='position: absolute; left: 200px; top: 0; width: 50px; height: 300px; background: #0f0'></div>";
+    };
+    Scrolled p(page("overflow: hidden; border-radius: 20px"));
+    const auto set = [](Browser& b, const std::string& filter) {
+        b.js_engine().eval("f.style.filter = '" + filter + "'");
+        b.update();
+        return b.display_list().layers.size();
+    };
+    if (!p.b.js_engine().available()) return;
+    p.b.update();
+    CHECK(p.b.display_list().layers.empty());
+    CHECK(set(p.b, "brightness(.9)") == 0); // without a GPU it would be drawn anew for each frame either way
+    p.b.set_on_gpu(true);
+    set(p.b, "brightness(.8)");
+    CHECK(set(p.b, "brightness(.5)") == 2); // the box, and the red one above it
+    const size_t below = p.b.display_list().cmds.size();
+    CHECK(p.is(100, 40, 0x000080) && p.is(20, 20, 0x808080) && p.is(70, 20, 0xFF0000) && p.is(220, 20, 0x00FF00) && p.is(1, 1, 0xFFFFFF)); // rounded off
+    p.scroll(40);
+    CHECK(p.is(100, 20, 0x000080) && p.is(70, 20, 0xFF0000) && p.is(100, 60, 0xFFFFFF));
+    p.scroll(0);
+    CHECK(set(p.b, "invert(1)") == 2 && p.b.display_list().cmds.size() == below && p.is(100, 40, 0xFFFF00) && p.is(70, 20, 0xFF0000));
+    size_t left = 2;
+    for (int i = 0; i < 40; ++i) {
+        p.b.js_engine().eval("document.body.style.color = 'rgb(0,0," + std::to_string(i + 1) + ")'; document.body.style.outlineColor = document.body.style.color; f.style.borderTopColor = document.body.style.color");
+        p.b.update();
+        left = p.b.display_list().layers.size();
+    }
+    CHECK(left == 0 && p.is(100, 40, 0xFFFF00)); // it does not change any more
+    Scrolled g(page("opacity: .5")); // a group stays whole
+    g.b.set_on_gpu(true);
+    for (const char* f : {"brightness(.8)", "brightness(.6)", "brightness(.5)"}) CHECK(set(g.b, f) == 0);
+    CHECK(g.is(100, 40, 0x8080C0));
+}
+
 } // namespace
 
 void run_layer_tests() {
@@ -136,4 +175,5 @@ void run_layer_tests() {
     test_few_layers();
     test_effects_around_layers();
     test_sticky_in_contexts();
+    test_changing_filters();
 }

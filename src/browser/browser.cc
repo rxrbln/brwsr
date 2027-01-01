@@ -7183,7 +7183,7 @@ void Browser::update_page(bool load_page_iframes) {
         // so page_display_list_snapshot() is truly zero-copy with no concurrent mutation!
         auto next_dl = std::make_shared<DisplayList>();
         next_dl->generation = _dl_gen;
-        build_display_list(_layout.get(), *next_dl, false, &_fonts);
+        build_display_list(_layout.get(), *next_dl, false, &_fonts, _on_gpu ? _filter_watch.start() : OwnLayer{});
         _dl_gen = next_dl->generation;
 
         // Native modern form input rendering (<input type="color|date|time"> swatches & cues)
@@ -7192,12 +7192,12 @@ void Browser::update_page(bool load_page_iframes) {
         // Multi-node text selection highlights & active contenteditable caret
         recompute_selection_visuals();
         for (const Rect& sr : _selection_rects) {
-            DisplayList::fill_rect_into(next_dl->cmds, sr, Color::rgba(59, 130, 246, 95), 2.0f);
+            DisplayList::fill_rect_into(next_dl->top_cmds(), sr, Color::rgba(59, 130, 246, 95), 2.0f);
         }
         Color ce_caret_col = Color::rgb(15, 23, 42);
         _has_ce_caret = compute_contenteditable_caret(_ce_caret_rect, ce_caret_col);
         if (_has_ce_caret) {
-            DisplayList::fill_rect_into(next_dl->cmds, _ce_caret_rect, ce_caret_col, 0.0f);
+            DisplayList::fill_rect_into(next_dl->top_cmds(), _ce_caret_rect, ce_caret_col, 0.0f);
         }
 
         // Find-in-Page translucent yellow/orange highlight rects over matched InlineRuns
@@ -7205,7 +7205,7 @@ void Browser::update_page(bool load_page_iframes) {
             for (size_t i = 0; i < _find_matches.size(); ++i) {
                 const bool is_active = (static_cast<int>(i) == _find_active);
                 Color hc = is_active ? Color::rgba(249, 115, 22, 175) : Color::rgba(250, 204, 21, 130);
-                DisplayList::fill_rect_into(next_dl->cmds, _find_matches[i].rect, hc, 2.0f);
+                DisplayList::fill_rect_into(next_dl->top_cmds(), _find_matches[i].rect, hc, 2.0f);
             }
         }
 
@@ -13148,6 +13148,7 @@ void Browser::render_software() {
 }
 
 void Browser::render_gl(GlRenderer& gl) {
+    _on_gpu = true;
     update();
     gl.render_tiled(_tiles, *_page_dl, _fonts, view_transform(), _w, _h, &_chrome_cmds);
     _dirty_present = false;

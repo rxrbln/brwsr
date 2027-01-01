@@ -294,6 +294,7 @@ private:
     std::condition_variable _cmd_cv;
     std::deque<UiCmd>       _cmds;
     std::atomic<bool>       _async_wakeup{false};
+    std::atomic<bool>       _on_gpu{false}; // render_gl() draws the window
     std::atomic<uint64_t>   _cancel_gen{0};
     std::atomic<bool>       _quit{false};
     std::thread             _engine_thread;

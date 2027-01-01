@@ -10,6 +10,8 @@ namespace brwsr {
 
 // Encloses in the list of the painter what a fixed or sticky box paints
 DrawCmd push_move_cmd(bool fixed, const StickyRange& y = {});
+// The same around a box that moves with what it is in, but shall not be drawn into the tiles of the page; not in a group
+DrawCmd push_own_cmd();
 DrawCmd pop_move_cmd();
 
 // Takes `cmds` apart, which are in the order of painting. All that scrolls goes to out.cmds, unless it lies above

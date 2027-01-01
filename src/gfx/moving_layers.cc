@@ -12,7 +12,7 @@ namespace {
 
 struct MoveParams : LayerParams {
     StickyRange y;
-    bool fixed = false;
+    bool fixed = false, own = false;
 };
 
 bool is_push(DrawOp op) { return op == DrawOp::PushClip || op == DrawOp::PushTransform || op == DrawOp::PushLayer || op == DrawOp::PushMove; }
@@ -26,6 +26,7 @@ DrawOp pop_of(DrawOp push) {
 struct Motion {
     StickyRange y;
     bool fixed = false;
+    bool own = false;      // like what is around it, in a layer of its own
     bool has_clip = false; // by what moves with the page around a sticky box
     Rect clip;
 
@@ -145,14 +146,18 @@ private:
 
     void enter_move(const MoveParams& m) {
         Outer outer{_motion, _state, _scopes};
-        _motion = {m.y, m.fixed, !m.fixed && _state.has_clip, !m.fixed && _state.has_clip ? _state.clip : Rect{}};
+        _outer.push_back(std::move(outer));
+        _piece = kNone;
+        if (m.own) { // the clips and transforms around it stay
+            _motion.own = true;
+            return;
+        }
+        _motion = {m.y, m.fixed, false, !m.fixed && _state.has_clip, !m.fixed && _state.has_clip ? _state.clip : Rect{}};
         // The effects of what is around apply; its clips stay where they are, and no transform is around a fixed box
         std::erase_if(_scopes, [&](const Scope& s) { return s.push.op == DrawOp::PushClip || (m.fixed && s.push.op == DrawOp::PushTransform); });
         _state.has_clip = false;
         if (m.fixed) _state = {};
         for (Scope& s : _scopes) s.before.has_clip = false;
-        _outer.push_back(std::move(outer));
-        _piece = kNone;
     }
 
     void leave_move() {
@@ -294,6 +299,14 @@ DrawCmd push_move_cmd(bool fixed, const StickyRange& y) {
     auto params = std::make_shared<MoveParams>();
     params->fixed = fixed;
     params->y = y;
+    DrawCmd cmd = DisplayList::push_layer_cmd(std::move(params));
+    cmd.op = DrawOp::PushMove;
+    return cmd;
+}
+
+DrawCmd push_own_cmd() {
+    auto params = std::make_shared<MoveParams>();
+    params->own = true;
     DrawCmd cmd = DisplayList::push_layer_cmd(std::move(params));
     cmd.op = DrawOp::PushMove;
     return cmd;

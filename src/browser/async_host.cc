@@ -359,6 +359,7 @@ void AsyncBrowserHost::engine_loop() {
                     });
                 }
             }
+            browser->set_on_gpu(_on_gpu.load(std::memory_order_relaxed));
             woke_async = _async_wakeup.exchange(false, std::memory_order_acq_rel);
             batch.swap(_cmds);
         }
@@ -1911,6 +1912,7 @@ int AsyncBrowserHost::idle_wait_ms() const {
 }
 
 void AsyncBrowserHost::render_gl(GlRenderer& gl) {
+    _on_gpu.store(true, std::memory_order_relaxed);
     if (_dirty_chrome || _chrome_cmds.empty()) {
         paint_chrome_into(_chrome_cmds);
         _dirty_chrome = false;
