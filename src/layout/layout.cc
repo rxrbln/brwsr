@@ -577,9 +577,18 @@ struct LayoutCtx {
         FontKey key;
         AsciiMetricsSnapshot snap;
     };
+    struct FontKeyHash {
+        size_t operator()(const FontKey& k) const noexcept {
+            size_t h = std::hash<const void*>{}(k.families);
+            for (const size_t v : {std::hash<float>{}(k.size_px), static_cast<size_t>(k.weight) * 2 + k.italic, static_cast<size_t>(k.fam)}) h = h * 1000003u ^ v;
+            return h;
+        }
+    };
     mutable std::array<FontMruEntry, 8> font_mru{};
     mutable uint8_t font_mru_count = 0;
     mutable bool truncated = false; // stack_low() cut off part of the tree
+    mutable std::unordered_map<FontKey, FontMetrics, FontKeyHash> font_metrics{};
+    mutable const std::pair<const FontKey, FontMetrics>* last_metrics = nullptr;
 
     const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic,
                                               const FontFamilyList* families = nullptr) const {
@@ -1186,14 +1195,24 @@ struct LayoutCtx {
 
     FontMetrics metrics_of(const ComputedStyle& st) const {
         if (st.font_size <= 0.0f) return {0.0f, 0.0f, 0.0f};
-        return fonts.metrics(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+        return metrics_of(FontKey{st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()});
+    }
+    FontMetrics metrics_of(const FontKey& k) const {
+        if (!last_metrics || last_metrics->first.families != k.families || !(last_metrics->first == k)) {
+            auto it = font_metrics.find(k);
+            if (it == font_metrics.end()) it = font_metrics.emplace(k, fonts.metrics(k.fam, k.size_px, k.weight, k.italic, k.families)).first;
+            last_metrics = &*it;
+        }
+        return last_metrics->second;
     }
 
     // letter-spacing follows each character, also spaces and the last one
     float space_width(const ComputedStyle& st) const {
         return st.letter_spacing + (st.font_size > 0.0f ? get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w : 0.0f);
     }
-    float line_height_of(const ComputedStyle& st) const { return used_line_height(st, fonts); }
+    float line_height_of(const ComputedStyle& st) const {
+        return st.line_height_px >= 0.0f || st.line_height >= 0.0f ? used_line_height(st, fonts) : normal_line_height(metrics_of(st));
+    }
 
     static bool collapses_spaces(const ComputedStyle& st) {
         return st.white_space != WhiteSpace::Pre && st.white_space != WhiteSpace::PreWrap;
@@ -1236,7 +1255,7 @@ struct LayoutCtx {
             found = true;
         };
         for (const auto& run : b.inline_runs) {
-            const FontMetrics m = fonts.metrics(run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get());
+            const FontMetrics m = metrics_of(FontKey{run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get()});
             add(run.rect.y + (run.rect.h - (m.ascent + m.descent)) * 0.5f + m.ascent);
         }
         for (const auto& ch : b.children) {
@@ -5633,7 +5652,7 @@ struct LayoutCtx {
             } else if (node->tag == "select") {
                 const int rows = node->list_rows();
                 const bool menu = rows == 0 && !st.appearance_none;
-                const float lh = menu || rows > 0 ? normal_line_height(st, fonts) : line_height_of(st);
+                const float lh = menu || rows > 0 ? normal_line_height(metrics_of(st)) : line_height_of(st);
                 const float row_h = rows > 0 ? lh + 1.0f : lh;
                 const float inset = rows > 0 ? 2.0f : menu ? 4.0f : 0.0f;
                 std::vector<std::string> labels;
@@ -6735,7 +6754,10 @@ float used_line_height(const ComputedStyle& st, FontEngine& fonts) {
 
 float normal_line_height(const ComputedStyle& st, FontEngine& fonts) {
     if (st.font_size <= 0.0f) return 0.0f;
-    const FontMetrics m = fonts.metrics(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+    return normal_line_height(fonts.metrics(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()));
+}
+
+float normal_line_height(const FontMetrics& m) {
     return std::round(m.ascent) + std::round(m.descent) + std::max(0.0f, m.line_height - m.ascent - m.descent);
 }
 

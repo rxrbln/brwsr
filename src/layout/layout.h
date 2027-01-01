@@ -120,6 +120,7 @@ void clear_svg_raster_cache();
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts); // in px
 float normal_line_height(const ComputedStyle& st, FontEngine& fonts);
+float normal_line_height(const FontMetrics& m);
 bool needs_inline_box(const ComputedStyle& st); // an inline element paints more than its text
 
 // Notes the sizes of the query containers for the styles; marks what is in those that changed and returns true if some did.
