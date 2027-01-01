@@ -2796,6 +2796,43 @@ void test_import() {
     CHECK(line_in(got, "own yes") && line_in(got, "other TypeError") && line_in(got, "data TypeError"));
 }
 
+// eval(), the constructors of functions and timers with a string need 'unsafe-eval'; functions do not
+void test_eval_policy() {
+    struct Case { const char* policy; bool allowed; bool wasm = false; };
+    static const Case cases[] = {
+        {"", true},
+        {"img-src 'self'", true},
+        {"default-src 'self' 'unsafe-inline' 'unsafe-eval'", true},
+        {"script-src 'self' 'unsafe-inline'", false},
+        {"default-src 'self' 'unsafe-inline'", false},
+        {"script-src 'nonce-n' 'strict-dynamic' 'self' 'unsafe-inline'; worker-src 'self'", false}, // 'strict-dynamic' says nothing on eval
+        {"script-src 'nonce-n' 'strict-dynamic' 'unsafe-eval'; worker-src 'self'", true},
+        {"script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'", false, true}, // for WebAssembly only
+        {"default-src 'self' 'unsafe-inline' 'unsafe-eval'; script-src 'self' 'unsafe-inline'", false},
+        {"script-src 'self' 'unsafe-inline' 'unsafe-eval', script-src 'self' 'unsafe-inline'", false}, // every policy has to allow it
+    };
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        const std::string forms = "const at = f => { try { return f(); } catch (e) { return e.name; } }; globalThis.late = 'no'; setTimeout('late = \"yes\"', 0);"
+                                  "const all = () => [at(() => (0, eval)('1')), at(() => eval('2')), at(() => new Function('return 3')()), at(() => Object.getPrototypeOf(async () => 0).constructor('') && 4), at(() => eval({ a: 5 }).a), late, at(() => new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])) && 'wasm')].join();";
+        const std::string js = "Content-Type: text/javascript\r\n", csp = "Content-Security-Policy: ";
+        if (is("/w.js")) return http_ok(forms + "setTimeout(() => postMessage(all()), 20);", js);
+        if (is("/own.js")) return http_ok("onerror = () => true; " + forms + "setTimeout(() => postMessage(all()), 20);", js + csp + "script-src 'self'\r\n");
+        if (!is("/page?")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        const std::string policy = cases[std::strtoul(req.c_str() + 10, nullptr, 10)].policy;
+        return html("<script nonce=n>" + forms + "const ask = u => new Promise(r => { const w = new Worker(u); w.onmessage = e => r(e.data); w.onerror = () => r('refused'); }); setTimeout(async () => { console.log('page ' + all());"
+                    "console.log('worker ' + await ask('/w.js')); console.log('own ' + await ask('/own.js')); console.log('ended'); }, 20);</script>", policy.empty() ? "" : csp + policy + "\r\n");
+    });
+    const std::string yes = " 1,2,3,4,5,yes,wasm", no = " EvalError,EvalError,EvalError,EvalError,5,no,", none = no + "CompileError";
+    for (size_t i = 0; i < std::size(cases); ++i) {
+        Browser b(800, 600, true);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/page?") + std::to_string(i)));
+        const std::string got = console_until(b, "\nended\n");
+        CHECK(line_in(got, "page" + (cases[i].allowed ? yes : cases[i].wasm ? no + "wasm" : none)) && line_in(got, "worker" + yes) && line_in(got, "own" + none));
+    }
+}
+
 // The page goes on while its Worker waits, and nothing comes from a Worker that ended
 void test_worker_waits() {
     TestServer srv([&](const std::string& req) {
@@ -4253,6 +4290,7 @@ void run_net_tests() {
     test_worker_requests();
     test_worker_policy();
     test_import();
+    test_eval_policy();
     test_worker_waits();
     test_csp_after_redirects();
     test_frame_policies();

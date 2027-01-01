@@ -101,6 +101,7 @@ private:
         std::vector<ParsedSource> sources;
         bool has_unsafe_inline = false;
         bool has_unsafe_eval = false;
+        bool has_wasm_unsafe_eval = false;
         bool has_nonce_or_hash = false;
         bool has_strict_dynamic = false;
     };

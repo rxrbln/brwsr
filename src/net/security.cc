@@ -251,6 +251,9 @@ void CspPolicy::append_one(std::string_view header) {
                 } else if (ascii_ieq(inner, "unsafe-eval")) {
                     ps.kind = ParsedSource::Kind::UnsafeEval;
                     dir.has_unsafe_eval = true;
+                } else if (ascii_ieq(inner, "wasm-unsafe-eval")) {
+                    ps.kind = ParsedSource::Kind::None;
+                    dir.has_wasm_unsafe_eval = true;
                 } else if (ascii_ieq(inner, "unsafe-hashes")) {
                     ps.kind = ParsedSource::Kind::None;
                     ps.value = "unsafe-hashes";
@@ -602,6 +605,7 @@ bool CspPolicy::policy_allows(const DirectiveMap& policy, std::string_view direc
     if (ascii_ieq(rurl, "'unsafe-eval'") || ascii_ieq(rurl, "eval")) {
         return dir->has_unsafe_eval;
     }
+    if (ascii_ieq(rurl, "'wasm-unsafe-eval'")) return dir->has_unsafe_eval || dir->has_wasm_unsafe_eval;
 
     // 2. Inline script/style check
     if (rurl.empty() || ascii_ieq(rurl, "'unsafe-inline'") || ascii_ieq(rurl, "inline")) {

@@ -381,6 +381,7 @@ struct DomBridge {
     JsEngine::FrameUrlHandler* frame_url_handler = nullptr;
     JsEngine::UrlHandler* url_handler = nullptr;
     JsEngine::ActivationHandlers* activation = nullptr;
+    JsEngine::EvalPolicy* eval_policy = nullptr;
     JsEngine::FrameFragmentHandler* frame_fragment_handler = nullptr;
     bool placing_frame = false; // the browser sets the address of a frame
     JsEngine::HistoryHandlers* history = nullptr;
@@ -9110,10 +9111,16 @@ R"JS(
     set(i, v) { this._elems[i | 0] = v; }
     grow(d) { const old = this._elems.length; for (let i = 0; i < (d | 0); i++) this._elems.push(null); this.length = this._elems.length; return old; }
   }
+  const _wasmErrors = {};
+  for (const name of ['CompileError', 'LinkError', 'RuntimeError']) {
+    const C = _wasmErrors[name] = class extends Error {};
+    for (const o of [C, C.prototype]) Object.defineProperty(o, 'name', { value: name, writable: o !== C, configurable: true });
+  }
   class WasmModuleObj {
     constructor(bytes) {
       const info = _H.__brwsr_wasm_compile(bytes);
-      if (!info || !info.id) throw new Error('WebAssembly.CompileError');
+      if (info === false) throw new _wasmErrors.CompileError("WebAssembly.Module(): Refused to compile or instantiate WebAssembly module because neither 'wasm-unsafe-eval' nor 'unsafe-eval' is an allowed source of script in the Content Security Policy");
+      if (!info || !info.id) throw new _wasmErrors.CompileError('WebAssembly.Module(): the bytes are not a valid module');
       this._id = info.id;
       this._exports = info.exports || [];
     }
@@ -9122,7 +9129,7 @@ R"JS(
     constructor(mod, imports) {
       if (!(mod instanceof WasmModuleObj)) throw new Error('Expected WebAssembly.Module');
       const info = _H.__brwsr_wasm_instantiate(mod._id, imports || null);
-      if (!info || !info.id) throw new Error('WebAssembly.LinkError');
+      if (!info || !info.id) throw new _wasmErrors.LinkError('WebAssembly.Instance(): the module cannot be linked with these imports');
       this._id = info.id;
       const exp = {};
       for (const e of (info.exports || [])) {
@@ -9148,9 +9155,7 @@ R"JS(
     Instance: WasmInstanceObj,
     Memory: WasmMemoryObj,
     Table: WasmTableObj,
-    CompileError: Error,
-    LinkError: Error,
-    RuntimeError: Error,
+    ..._wasmErrors,
     validate(bytes) { return !!_H.__brwsr_wasm_validate(bytes); },
     compile(bytes) {
       try { return Promise.resolve(new WasmModuleObj(bytes)); }
@@ -18634,6 +18639,19 @@ std::string running_base_url(JSRuntime* rt, DomBridge* b) {
     return document_base_url(*b).str();
 }
 
+// EnsureCSPDoesNotBlockStringCompilation (CSP 3, 4.5)
+bool allows_code(JSRuntime* rt, bool wasm) {
+    DomBridge* b = get_bridge(rt);
+    if (!b || !b->eval_policy || !*b->eval_policy) return true;
+    JsHttpRequest client;
+    client.client_document = b->worker ? b->worker->client_document : context_document_id(rt, b);
+    client.document = b->worker ? b->worker->document : running_document_id(rt, b);
+    if (b->worker) client.worker = &b->worker->client;
+    return (*b->eval_policy)(client, wasm);
+}
+
+bool host_allows_eval(JSRuntime* rt, JSVal) { return allows_code(rt, false); }
+
 // import(): code from eval(), from the constructors of functions and from timers has the referrer of its maker
 JSVal host_import(JSRuntime* rt, JSVal spec, const std::string& referrer) {
     DomBridge* b = get_bridge(rt);
@@ -21105,6 +21123,7 @@ void init_dom_bindings(DomBridge* b) {
     b->module_cache->flags |= GC_PIN;
     ObjSlabPool::markSlow(b->module_cache);
     rt->hostImport = host_import;
+    rt->hostAllowsEval = host_allows_eval;
     // (context, markup): a fragment with what the markup is inside of the context; <body> without one and for <html>
     set_hook(b, rt, "__brwsr_parse_fragment", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -25059,6 +25078,7 @@ void init_dom_bindings(DomBridge* b) {
         auto* br = get_bridge(r);
         std::vector<uint8_t> bytes;
         if (!br || argc < 1 || !extract_bytes_val(r, a[0], bytes)) return JS_NULL;
+        if (!allows_code(r, true)) return JS_FALSE;
         auto mod = std::make_shared<WasmModule>();
         if (!wasm_parse_module(bytes.data(), bytes.size(), *mod)) return JS_NULL;
         uint32_t id = br->next_wasm_id++;
@@ -25800,6 +25820,7 @@ struct JsEngine::Impl {
     JsEngine::FrameUrlHandler frame_url_handler;
     JsEngine::UrlHandler url_handler;
     JsEngine::ActivationHandlers activation;
+    JsEngine::EvalPolicy eval_policy;
     JsEngine::FrameFragmentHandler frame_fragment_handler;
     JsEngine::HistoryHandlers history;
     JsEngine::ScrollHandlers scrolling;
@@ -26196,6 +26217,10 @@ void JsEngine::set_activation_handlers(ActivationHandlers handlers) {
     _impl->activation = std::move(handlers);
 }
 
+void JsEngine::set_eval_policy(EvalPolicy fn) {
+    _impl->eval_policy = std::move(fn);
+}
+
 void JsEngine::set_scroll_handlers(ScrollHandlers handlers) { _impl->scrolling = std::move(handlers); }
 void JsEngine::set_observer_handlers(ObserverHandlers handlers) { _impl->observer_handlers = std::move(handlers); }
 
@@ -26511,6 +26536,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.frame_url_handler = &frame_url_handler;
     st->bridge.url_handler = &url_handler;
     st->bridge.activation = &activation;
+    st->bridge.eval_policy = &eval_policy;
     st->bridge.frame_fragment_handler = &frame_fragment_handler;
     st->bridge.history = &history;
     st->bridge.scrolling = &scrolling;
@@ -28824,6 +28850,7 @@ void JsEngine::change_attribute(Node* n, std::string_view name, const std::strin
     if (n && value) n->set_attr(name, *value);
     else if (n) n->remove_attr(name);
 }
+void JsEngine::set_eval_policy(EvalPolicy) {}
 void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
 void JsEngine::set_media_op_handler(MediaOpHandler) {}

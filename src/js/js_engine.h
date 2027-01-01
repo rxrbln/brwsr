@@ -150,6 +150,7 @@ public:
         std::function<ClickActivation(Node* hit, bool bubbles, bool composed)> begin;
         std::function<void(ClickActivation& act, bool prevented)> end;
     };
+    using EvalPolicy = std::function<bool(const JsHttpRequest& client, bool wasm)>; // whether its document or Worker may make code from strings, or from bytes
     using FrameFragmentHandler = std::function<void(Node& frame, const std::string& fragment)>; // a script moved it inside of its document
     struct HistoryHandlers {
         std::function<void(int delta)> go; // later, not in the call
@@ -286,6 +287,7 @@ public:
     void set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url);
     void set_history_handlers(HistoryHandlers fns);
     void set_activation_handlers(ActivationHandlers handlers);
+    void set_eval_policy(EvalPolicy fn);
     void set_frame_fragment_handler(FrameFragmentHandler fn);
     // The address becomes that of another entry of this document. Sends popstate and hashchange;
     // false if the page restores its scroll position itself

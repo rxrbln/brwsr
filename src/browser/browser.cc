@@ -1640,6 +1640,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_activation_handlers({[this](Node* hit, bool bubbles, bool composed) { return begin_activation(hit, bubbles, composed); },
                                  [this](ClickActivation& act, bool prevented) { end_activation(act, prevented, true); }});
+    _js.set_eval_policy([this](const JsHttpRequest& client, bool wasm) {
+        if (csp_of(client).allows("script-src", wasm ? "'wasm-unsafe-eval'" : "'unsafe-eval'")) return true;
+        log_console(wasm ? "[security] Blocked WebAssembly by CSP" : "[security] Blocked code from a string by CSP");
+        return false;
+    });
     _js.set_frame_fragment_handler([this](Node& frame, const std::string& fragment) { show_in_frame(frame, fragment); });
     _js.set_history_handlers({[this](int delta) {
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
