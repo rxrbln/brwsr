@@ -3812,14 +3812,13 @@ struct BoolFlagGuard {
 // True when too little stack is left to run an error handler
 bool near_stack_limit(const JSRuntime& rt) {
     constexpr uintptr_t kReserve = 256 * 1024;
-    constexpr int kReserveCalls = 128;
 #ifdef __rivr__
     volatile char stack_probe;
     const auto sp = reinterpret_cast<uintptr_t>(&stack_probe);
 #else
     const auto sp = reinterpret_cast<uintptr_t>(__builtin_frame_address(0));
 #endif
-    return (rt.cStackLimit && sp < rt.cStackLimit + kReserve) || rt.callDepth >= 2048 - kReserveCalls;
+    return rt.cStackLimit && sp < rt.cStackLimit + kReserve;
 }
 
 // Enters a document_context(). JS errors must not unwind past it.

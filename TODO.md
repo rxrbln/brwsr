@@ -34,7 +34,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ### rivr
 - [ ] [checked] Code in nested `finally` blocks doubles with each level: 18 levels take 113 MB to compile, about 25 take all memory.
 - [ ] [checked] A compilation that ends with a SyntaxError keeps its memory: 2,000 failed `new Function()` of 12 KB each leave 3.3 GB.
-- [ ] WebAssembly is compiled again for each instance (`wasm_rt.cc`, `CompiledModule`): 1,440 M for a module of 400 small functions, each time.
+- [ ] WebAssembly: instances share the code of their module within one thread; a Worker compiles its own.
 - [ ] zalando: 61 to 65 G with the JIT, 50.7 G without. Functions are compiled more than once; the thresholds are not the cause.
 - [ ] Compiling takes 44 % of all processor time on kick.com, on four helper threads: optimiser 45 %, registers 21 %, code output 10 %.
 - [ ] Some programs of the random test reach the time limit, 5 of 600; one cause is known (section 3).
@@ -119,12 +119,11 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 
 ## 3. rivr (JavaScript engine)
 
-- [ ] An endless recursion as tail call becomes an endless loop in compiled code, a `RangeError` is right. In work.
-- [ ] [checked] A chain of more than 64 proxies gives a `RangeError`.
 - [ ] [checked] `sort()` ignores elements of the prototype in holes.
 - [ ] [checked] `queueMicrotask()` refuses a proxy of a function.
-- [ ] [checked] `for (let i of []) { var i; }` is accepted, it is a syntax error.
-- [ ] Modules: records by the standard, in work.
+- [ ] [checked] `this` before `super()` is not refused. A missing or second `super()` neither.
+- [ ] Regular expressions in functions that never run are not checked early.
+- [ ] Modules: records by the standard are there (`js_modules.h`), the browser still uses its own way (`hostImport`).
 - [ ] WebAssembly `memory.grow()`: views on the old buffer keep their length.
 - [ ] `String.length()` of the Java machine counts bytes. Not part of the browser.
 - [ ] `KRNL_JS=1`: the scripts of the krnl build do not compile with today's rivr (`std::filesystem` in `vm_timezone.h` and others); the default build has no scripts.
@@ -142,6 +141,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ## 5. krnl
 
 - [ ] [checked] `test.sh x86_64`: "swapon: open /dev/blk1 failed (errno=16)". Something still holds the device after `swaptest`; the checks behind it do not run.
+- [ ] [checked] The libc has no `pthread_getattr_np()`, which rivr asks for the end of the stack. Needed before scripts run in the krnl build.
 - [ ] Host tests that fail: `gcn_pipe_test` (random compute), `gl_glsl_test vmware-svga caps` (null pointer, `svga_test.cc`), `vc4_cg` and `vc4_draw` (leaks in `vecGrow`). `eu_isa` does not compile (`si_addr` is a macro of glibc). The last groups of the host tests did not run within 40 minutes.
 
 ## 6. Network, TLS, WebSocket and WebGL
