@@ -671,7 +671,8 @@ struct ComputedStyle {
         bool operator==(const ContentPart&) const = default;
     };
     std::shared_ptr<const std::vector<ContentPart>> content_parts; // if there are pictures or numbers of list items in it
-    std::shared_ptr<const std::string> counted_content; // as written, if it depends on what is before the element
+    std::shared_ptr<const std::string> written_content; // if it is more than one string
+    std::shared_ptr<const std::string> counted_content; // the same with the quotes, if it depends on what is before the element
     const std::string* content_image() const { return content_parts && content_parts->size() == 1 && !content_parts->front().list_item ? &content_parts->front().url : nullptr; }
 
     Length width = Length::auto_len();
@@ -936,6 +937,7 @@ struct SvgFont {
 
 // The content is the icon that stands for a missing picture, and perhaps its text
 bool shows_missing_icon(const ComputedStyle& st);
+std::string content_text(std::string_view written, const Node* node); // the computed value of content
 // All inherited properties but the custom ones
 void inherit_style(ComputedStyle& st, const ComputedStyle& from);
 ComputedStyle style_without_rules(const ComputedStyle& parent);

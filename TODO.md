@@ -70,7 +70,15 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 
 ### CSS and layout
 - [ ] **Text from right to left** (Arabic, Hebrew): joined letters, marks, caret and selection are [fix written]; the order of the runs in a line and `unicode-bidi` are in work. Afterwards: Left and Right keys go by the order of the text, canvas has no `direction`, no reordering for Indic scripts, no special final forms for Syriac.
-- [ ] [checked] Not supported, [fix written]: `overscroll-behavior`, `scroll-snap-*`, `hyphens`, `content-visibility`, `contain-intrinsic-size`, `background-attachment`, `background-blend-mode`, `quotes`, `counter-set`, `field-sizing`, anchor positioning, `font-kerning`, `font-variant-numeric`, `scrollbar-color`, `scrollbar-gutter`, `resize`, `empty-cells`.
+- [ ] `background-attachment: fixed` is painted like `scroll`.
+- [ ] Scroll bars take no width, so `scrollbar-gutter` has no effect. Frames do not scroll sideways.
+- [ ] Anchor positioning: no `@position-try`, no `position-visibility`, no implicit anchor of popovers, no `anchor-size()` in minimum and maximum sizes.
+- [ ] Gradients do not work in `list-style-image` and `content`.
+- [ ] `clip-path`: an animated `path()` jumps, boxes such as `padding-box` are ignored, `min()` and `max()` do not work inside `rect()` and `xywh()`.
+- [ ] Counters have no styles `armenian`, `hebrew` and `cjk-decimal`; `counter-reset` and `counter-increment` of `list-item` by a page are ignored.
+- [ ] `attr()` in a custom property is read at the element that uses the variable; Chromium reads it where the variable is set.
+- [ ] `content-visibility: auto`: no event `contentvisibilityautostatechange`; frames always count as visible.
+- [ ] `scroll-snap-type: inline` has the computed value `x`.
 - [ ] [checked] Not supported: `zoom`, `offset-*`, scroll and view timelines, `text-underline-position`, `touch-action`, `initial-letter`, `view-transition-name`, `shape-outside`.
 - [ ] [checked] Nested rules are dropped when they are 10 levels deep or more.
 - [ ] No line breaks by dictionary for Thai, Lao, Khmer and Burmese; `text-transform` ignores `lang`.

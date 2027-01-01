@@ -6,6 +6,7 @@
 #include "core/text.h"
 #include "css/grammar.h"
 #include "css/invalidation.h"
+#include "css/rule_text.h"
 #include "core/css_math.h"
 #include "core/str.h"
 #include "core/url.h"
@@ -1205,12 +1206,22 @@ void apply_list_style(ComputedStyle& st, std::string_view val) {
     if (none && !type) st.list_style = ListStyle::None;
 }
 
+// attr() with a name and maybe a string for elements without it; `len` is that of the function
+std::string attr_text(std::string_view v, size_t len, const Node* node) {
+    const std::string_view arg = trim_view(v.substr(5, len - 5 - (v[len - 1] == ')')));
+    if (const std::string* value = node ? node->find_attr_lower(ascii_lower(arg.substr(0, arg.find_first_of(", \t\n")))) : nullptr) return *value;
+    const size_t comma = arg.find(',');
+    const std::string_view other = comma == std::string_view::npos ? std::string_view() : trim_view(arg.substr(comma + 1));
+    return other.size() > 1 && (other[0] == '"' || other[0] == '\'') ? unescape_css_string(other.substr(1, other.size() - 2)) : std::string();
+}
+
 void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, ComputedStyle& st) {
     std::string_view v = trim_view(raw);
     if (v.empty() || ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
         st.has_content = false;
         st.content.clear();
         st.content_parts.reset();
+        st.written_content.reset();
         return;
     }
     std::string res;
@@ -1285,15 +1296,9 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
                 any = true;
             }
         } else if (ascii_istarts_with(v.substr(i), "attr(")) {
-            const std::string_view rest = v.substr(i + 5);
-            const std::string_view arg = trim_view(rest.substr(0, rest.find(')')));
-            const std::string name = ascii_lower(arg.substr(0, arg.find_first_of(", \t\n")));
-            const std::string* value = node ? node->find_attr_lower(name) : nullptr;
-            const size_t comma = arg.find(',');
-            if (value) res += *value;
-            else if (comma != std::string_view::npos)
-                if (const std::string_view other = trim_view(arg.substr(comma + 1)); other.size() > 1 && (other[0] == '"' || other[0] == '\'')) res += unescape_css_string(other.substr(1, other.size() - 2));
-            i = std::min(n, i + 6 + std::min(rest.size(), rest.find(')')));
+            const size_t len = function_length(v.substr(i));
+            res += attr_text(v.substr(i), len, node);
+            i += len;
             any = true;
         } else if (const std::string_view word = v.substr(i, v.find_first_of(" \t\n\"'", i) - i); ascii_ieq(word, "open-quote") || ascii_ieq(word, "no-open-quote")) {
             env.asked = true;
@@ -1322,6 +1327,8 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
     }
     if (any) {
         st.has_content = true;
+        const size_t end = v[0] == '"' || v[0] == '\'' ? v.find(v[0], 1) : 0; // most are one short string
+        st.written_content = end + 1 == v.size() ? nullptr : std::make_shared<const std::string>(v);
         st.content_parts.reset();
         if (numbered || std::any_of(parts.begin(), parts.end(), [](const auto& p) { return !p.url.empty(); })) {
             end_text();
@@ -3984,6 +3991,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.has_content = false;
             st.content.clear();
             st.content_parts.reset();
+            st.written_content.reset();
         } else if (!out_content_expr) {
             CounterEnv empty_env;
             eval_content_value(v, empty_env, nullptr, st);
@@ -6950,6 +6958,63 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
 
 } // namespace
 
+// CSS Content 3: strings and attributes that follow each other are one string, the other functions stay
+std::string content_text(std::string_view v, const Node* node) {
+    std::string out, text;
+    bool has_text = false;
+    const auto add = [&](std::string_view part) { out.append(out.empty() ? "" : " ").append(part); };
+    const auto end_text = [&] {
+        if (std::exchange(has_text, false)) add(css_string_text(std::exchange(text, {})));
+    };
+    for (size_t i = 0; i < v.size();) {
+        const std::string_view rest = v.substr(i);
+        if (is_ascii_space(v[i])) {
+            ++i;
+        } else if (v[i] == '"' || v[i] == '\'') {
+            size_t end = 1;
+            while (end < rest.size() && rest[end] != v[i]) end += rest[end] == '\\' ? 2 : 1;
+            end = std::min(end, rest.size());
+            text += unescape_css_string(rest.substr(1, end - 1));
+            has_text = true;
+            i += end + 1;
+        } else if (v[i] == '/') {
+            end_text();
+            add("/");
+            ++i;
+        } else {
+            const size_t name_end = std::min(rest.size(), rest.find_first_of(" \t\n\f\r\"'/("));
+            const std::string name = ascii_lower(rest.substr(0, name_end));
+            const size_t len = name_end < rest.size() && rest[name_end] == '(' ? function_length(rest) : name_end;
+            i += std::max<size_t>(len, 1);
+            if (len > name_end && name == "attr") {
+                text += attr_text(rest, len, node);
+                has_text = true;
+                continue;
+            }
+            end_text();
+            if (len == name_end) {
+                add(name);
+            } else if (name == "url") {
+                add("url(" + css_string_text(extract_css_url(rest.substr(0, len))) + ")");
+            } else if (name == "counter" || name == "counters") {
+                const auto args = split_top_level(rest.substr(name_end + 1, len - name_end - 2), ',');
+                const size_t style = name == "counter" ? 1 : 2;
+                const std::string between = style == 2 && args.size() > 1 ? std::string(trim_view(args[1])) : std::string();
+                const std::string shown = between.size() > 1 ? unescape_css_string(std::string_view(between).substr(1, between.size() - 2)) : std::string();
+                std::string one = shown.empty() ? "counter(" : "counters(";
+                if (!args.empty()) one += trim_view(args[0]);
+                if (!shown.empty()) one += ", " + css_string_text(shown);
+                if (const std::string_view type = args.size() > style ? trim_view(args[style]) : std::string_view(); !type.empty() && !ascii_ieq(type, "decimal")) one.append(", ").append(type);
+                add(one + ")");
+            } else {
+                add(rest.substr(0, len));
+            }
+        }
+    }
+    end_text();
+    return out;
+}
+
 bool shows_missing_icon(const ComputedStyle& st) { return st.content_parts && !st.content_parts->empty() && st.content_parts->front().url == kNoPicture; }
 
 ComputedStyle style_without_rules(const ComputedStyle& parent) {
@@ -7902,6 +7967,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     t.animation = b.animation;
     t.transition = b.transition;
     t.scroll = b.scroll;
+    t.written_content = b.written_content;
     t.counted_content = b.counted_content;
     if (font_family_lists_equal(a.font_families, b.font_families)) t.font_families = b.font_families;
     // Each restyle makes these anew: what they point to counts

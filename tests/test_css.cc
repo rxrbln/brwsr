@@ -133,7 +133,28 @@ void test_generated_text() {
     };
     CHECK(text("a") == "\"\u2039\"" && text("b") == "\"\uF101Ax-b\"" && text("c") == "\"\uFFFD\"");
     CHECK(text("d") == "\"[one]none\"" && text("f") == "\"t1.\"");
-    CHECK(text("g") == "\"\u201C\"" && text("g", true) == "\"\u201D\"" && text("h") == "\"\u2018\"" && text("h", true) == "\"\u2019\"");
+    CHECK(text("g") == "open-quote" && text("g", true) == "close-quote" && text("h") == "open-quote" && text("h", true) == "close-quote");
+    const auto shown = [&](const char* id) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(id));
+        return box && box->style.before_style && box->style.after_style ? box->style.before_style->content + box->style.after_style->content : std::string();
+    };
+    CHECK(shown("g") == "\u201C\u201D" && shown("h") == "\u2018\u2019");
+    // The computed values of Chromium: strings and attributes become one, the other functions stay
+    const std::pair<const char*, const char*> values[] = {{"'a' 'b'", "\"ab\""}, {"'a' attr(title)", "\"aT \\\"q\\\"\""}, {"attr(nope)", "\"\""}, {"attr(nope, 'fb)')", "\"fb)\""},
+        {"'a' counter(n)", "\"a\" counter(n)"}, {"counters(n,'.') \"x\"", "counters(n, \".\") \"x\""}, {"counter(n, DECIMAL)", "counter(n)"}, {"counter(n, lower-roman)", "counter(n, lower-roman)"},
+        {"counters(n,'')", "counter(n)"}, {"counters(n, '.', lower-alpha)", "counters(n, \".\", lower-alpha)"}, {"counters(list-item,'.') ' '", "counters(list-item, \".\") \" \""},
+        {"no-open-quote 'x' no-close-quote", "no-open-quote \"x\" no-close-quote"}, {"OPEN-QUOTE", "open-quote"}, {"'a\\\"b' counter(n)", "\"a\\\"b\" counter(n)"},
+        {"'a\\a b' counter(n)", "\"a\\a b\" counter(n)"}, {"'\\201c' counter(n)", "\"\u201C\" counter(n)"}, {"\"it's\"", "\"it's\""}, {"\"a\\\\b\"", "\"a\\\\b\""},
+        {"url(https://content.test/x.png) 'a'", "url(\"https://content.test/x.png\") \"a\""}, {"'a' / 'b'", "\"a\" / \"b\""}, {"counter(n) / 'b' counter(n)", "counter(n) / \"b\" counter(n)"},
+        {"none", "none"}, {"normal", "none"}};
+    Browser v(800, 600, true);
+    v.load_html("<!doctype html><style id=s></style><i id=e title='T \"q\"'>z</i>", Url::parse("https://content.test/"));
+    for (const auto& [written, expect] : values) {
+        const_cast<Document*>(v.document())->get_element_by_id("e")->set_attr("data-v", written);
+        CHECK(v.js_engine().eval("s.textContent = '#e::before{content:' + e.dataset.v + '}'; getComputedStyle(e, '::before').content", &out, &err));
+        if (out != expect) std::fprintf(stderr, "content: %s: %s instead of %s\n", written, out.c_str(), expect);
+        CHECK(out == expect);
+    }
     CHECK(b.js_engine().eval("d.dataset.x = 'two'; f.title = 't2'", &out, &err));
     b.update();
     CHECK(text("d") == "\"[two]none\"" && text("f") == "\"t2.\"");
@@ -1691,22 +1712,36 @@ void test_counter_scopes_and_quotes() {
     b.update();
     std::string out, err;
     CHECK(b.js_engine().eval("getComputedStyle(document.getElementById('q'), '::before').content", &out, &err));
-    CHECK(out == "\"‘\"");
+    CHECK(out == "open-quote");
+    const auto shown = [](const Browser& of, const char* id) {
+        const LayoutBox* box = of.layout_root()->find_box(of.document()->get_element_by_id(id));
+        return box && box->style.before_style ? box->style.before_style->content : std::string();
+    };
+    CHECK(shown(b, "q") == "‘");
     // Neither does one of an element with counters, and its boxes stay
     Browser k(800, 600, true);
     k.load_html("<!doctype html><style>p{counter-increment:n}b::before{content:'a' counter(n)}</style><p>x<p>y <b id=e>z</b>", Url::parse("https://builtin.test/"));
     k.update();
     const LayoutBox* const was = k.layout_root();
-    for (const char* change : {"e.style.setProperty('--other', 1)", "e.style.setProperty('--other', 2)"}) {
+    for (const char* change : {"e.style.setProperty('--other', 1)", "e.title = 'x'"}) {
         k.js_engine().eval(change);
         k.update();
         CHECK(k.layout_root() == was);
     }
-    CHECK(k.js_engine().eval("getComputedStyle(e, '::before').content", &out, &err));
-    CHECK(out == "\"a2\"");
+    CHECK(shown(k, "e") == "a2");
     k.js_engine().eval("document.querySelector('p').style.counterSet = 'n 6'");
     CHECK(k.js_engine().eval("getComputedStyle(e, '::before').content", &out, &err));
-    CHECK(out == "\"a7\"");
+    CHECK(out == "\"a\" counter(n)");
+    k.update();
+    CHECK(shown(k, "e") == "a7");
+    // A title is laid out only if a rule asks for it
+    k.js_engine().eval("document.querySelector('style').append('b[title=wide]{padding-left:9px}i::before{content:attr(title)}'); e.insertAdjacentHTML('afterend', '<i id=i>x</i>')");
+    k.update();
+    const auto width = [&](const char* id) { return k.layout_root()->find_box(k.document()->get_element_by_id(id))->border_box.w; };
+    const float plain = width("e");
+    k.js_engine().eval("e.title = 'wide'; i.title = 'new'");
+    k.update();
+    CHECK(width("e") == plain + 9.0f && shown(k, "i") == "new");
     CHECK(b.js_engine().eval("(s=>{s.quotes='\"a\" \"b\"';s.counterSet='n 3';const c=getComputedStyle(document.body);return c.quotes+c.counterSet})(document.body.style)", &out, &err));
     CHECK(out == "\"a\" \"b\"n 3");
 }

@@ -2471,12 +2471,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "order") { out = std::to_string(st.order); return true; }
         if (prop == "flex-grow") { out = fmt_num(st.flex_grow); return true; }
         if (prop == "flex-shrink") { out = fmt_num(st.flex_shrink); return true; }
-        if (prop == "content" && st.content_parts && !shows_missing_icon(st)) {
-            out.clear();
-            for (const auto& p : *st.content_parts) out += (out.empty() ? "" : " ") + (p.nested ? "counters(list-item, " + css_string_text(p.text) + ")" : p.list_item ? std::string("counter(list-item)") : p.url.empty() ? "\"" + p.text + "\"" : "url(\"" + p.url + "\")");
+        if (prop == "content") {
+            out = !st.has_content ? (pseudo.empty() ? "normal" : "none") : st.written_content ? content_text(*st.written_content, n) : css_string_text(st.content);
             return true;
         }
-        if (prop == "content") { out = st.has_content ? "\"" + st.content + "\"" : pseudo.empty() ? "normal" : "none"; return true; }
         if (prop == "transform") {
             if (st.transforms.empty() || !rendered) {
                 out = "none";
