@@ -700,6 +700,21 @@ struct Stylesheet {
 // The sheet as it counts when it is imported into a layer
 void put_into_layer(Stylesheet& sheet, const std::string& layer);
 
+struct ComputedStyle;
+
+// What ch, ex, cap and ic are in px
+struct GlyphUnits {
+    float ch = 0.0f, ex = 0.0f, cap = 0.0f, ic = 0.0f;
+    bool operator==(const GlyphUnits&) const = default;
+};
+
+struct GlyphSizes {
+    virtual GlyphUnits of(const ComputedStyle& font) = 0;
+
+protected:
+    ~GlyphSizes() = default;
+};
+
 struct MediaEnv {
     float vw = 1280.0f;
     float vh = 800.0f;
@@ -707,6 +722,7 @@ struct MediaEnv {
     bool  coarse_pointer = false; // smartphones & tablets (pointer: coarse, hover: none)
     uint32_t frame = 0;           // the <iframe> of the document, 0 for the page
     float em = 16.0f, rem = 16.0f; // of a container query
+    GlyphSizes* glyphs = nullptr; // of the fonts of the page; null: those of an ordinary font
 };
 
 // CSS Conditional 3: the condition of @supports, and one declaration in it, in lower case

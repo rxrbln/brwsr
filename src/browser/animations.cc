@@ -115,7 +115,7 @@ Browser::StyleScope Browser::style_scope(const Document* doc) {
     for (auto& [id, st] : _iframes)
         if (st.doc_keepalive && st.doc_keepalive.get() == doc)
             return {st.doc_keepalive.get(), &st.styles, &st.sheets, &st.rule_cache, st.layout.get(),
-                    {static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), id}, id};
+                    frame_env(st, id), id};
     return {};
 }
 

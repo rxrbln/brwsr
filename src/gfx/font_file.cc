@@ -958,10 +958,20 @@ void FontFile::vmetrics(float em_px, float& ascent, float& descent, float& line_
 }
 
 void FontFile::letter_heights(float em_px, float& cap, float& ex) const {
-    if (_t->os2.n < 90 || _t->os2.u16(0) < 2) return;
-    const float s = scale(em_px);
-    if (const int x = _t->os2.s16(86); x > 0) ex = static_cast<float>(x) * s;
-    if (const int h = _t->os2.s16(88); h > 0) cap = static_cast<float>(h) * s;
+    const bool told = _t->os2.n >= 90 && _t->os2.u16(0) >= 2;
+    const auto height = [&](size_t at, uint32_t letter, float& out) {
+        if (const int h = told ? _t->os2.s16(at) : 0; h > 0) {
+            out = static_cast<float>(h) * scale(em_px);
+            return;
+        }
+        std::vector<Subpath> paths;
+        if (const uint32_t gid = glyph_index(letter)) contours(gid, em_px, paths);
+        float top = 0.0f;
+        for (const Subpath& p : paths) for (const auto& [px, py] : p.pts) top = std::max(top, -py);
+        if (top > 0.0f) out = top;
+    };
+    height(86, 'x', ex);
+    height(88, 'H', cap);
 }
 
 void FontFile::letter_widths(float em_px, float& average, float& most) const {

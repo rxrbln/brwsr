@@ -767,7 +767,21 @@ void Browser::set_dpr(float dpr) {
 }
 
 MediaEnv Browser::media_env() const {
-    return MediaEnv{_layout_w, _layout_h, _dpr, is_touch_device()};
+    MediaEnv env{_layout_w, _layout_h, _dpr, is_touch_device()};
+    env.glyphs = &_glyphs;
+    return env;
+}
+
+MediaEnv Browser::frame_env(const IframeState& st, uint32_t frame) const {
+    MediaEnv env{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), frame};
+    env.glyphs = &_glyphs;
+    return env;
+}
+
+// ch, ex, cap and ic are others once a font has arrived
+void Browser::note_glyph_units() {
+    for (const uint32_t frame : _glyphs.changed())
+        if (const ResourceScope scope = resource_scope(frame); scope.doc) scope.doc->mark_style_dirty();
 }
 
 void Browser::update_viewport_metrics() {
@@ -2037,7 +2051,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 if (kv.second.doc_keepalive.get() == n->owner_doc) {
                     shown = &kv.second.styles;
                     not_shown = &hidden;
-                    const MediaEnv env{static_cast<float>(kv.second.width), static_cast<float>(kv.second.height), _dpr, is_touch_device(), kv.first};
+                    const MediaEnv env = frame_env(kv.second, kv.first);
                     tree = kv.second.layout.get();
                     if (tree) box = tree->find_box(n);
                     if (auto iit = kv.second.styles.find(n); iit != kv.second.styles.end()) {
@@ -4565,7 +4579,7 @@ Browser::ResourceScope Browser::resource_scope(uint32_t frame) {
     IframeState& st = it->second;
     const uint32_t client = _js.responsible_document_id(*st.doc_keepalive);
     return {st.doc_keepalive.get(), &st.styles, &st.images, &st.attempted_images, frame, client, st.base_url,
-            {static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), frame}};
+            frame_env(st, frame)};
 }
 
 // Of the document that the node belongs to
@@ -5275,6 +5289,7 @@ bool Browser::drain_async_fetches() {
         any_font_loaded |= fj.prepared != nullptr;
         _fonts.finish_font(fj.url, std::move(fj.prepared));
     }
+    if (!font_jobs.empty()) note_glyph_units();
 
     if (!jobs.empty()) {
         global_thread_pool().parallel_for(jobs.size(), [&](size_t i) {
@@ -7100,6 +7115,7 @@ void Browser::update_page(bool load_page_iframes) {
         }
         if (_doc->dirty_layout || !_layout || _layout_node_died) {
             do {
+                if (_doc->needs_style_recompute()) recompute_styles(); // for the size of glyphs in a new font
                 layout_page();
             } while (load_wanted_fonts());
             _layout_node_died = false;
@@ -7130,6 +7146,7 @@ void Browser::update_page(bool load_page_iframes) {
             if (_doc->needs_style_recompute()) recompute_styles();
             if (_doc->dirty_layout || !_layout || _layout_node_died) {
                 do {
+                    if (_doc->needs_style_recompute()) recompute_styles();
                     layout_page();
                 } while (load_wanted_fonts());
                 _layout_node_died = false;
@@ -7445,6 +7462,7 @@ void Browser::declare_web_fonts() {
         if (st.doc_keepalive) declare(st.sheets, st.base_url.valid ? st.base_url : st.url, csp_of(*st.doc_keepalive), id);
     declare_script_fonts(decls);
     if (!_fonts.declare_fonts(std::move(decls))) return;
+    note_glyph_units();
     for (const ResourceScope& scope : resource_scopes()) scope.doc->dirty_layout = true;
 }
 
@@ -7498,6 +7516,7 @@ bool Browser::load_wanted_fonts() {
         if (const auto of = _font_sources.find(loads[i].key); of != _font_sources.end())
             if (const ResourceScope scope = resource_scope(of->second.frame); scope.doc) scope.doc->dirty_layout = true;
     }
+    note_glyph_units();
     return true;
 }
 
@@ -7849,7 +7868,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node, bool styles_only) 
             sync_iframe_stylesheets(iframe_node, st, mono_ms() + 2000);
         }
         if (!st.layout || st.styles.empty() || target_doc->needs_style_recompute() || target_doc->dirty_layout) {
-            MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), iframe_node->id};
+            MediaEnv menv = frame_env(st, iframe_node->id);
             if (st.styles.empty() || target_doc->needs_style_recompute()) {
                 restyle_frame(*target_doc, st, menv);
                 target_doc->dirty_layout = target_doc->resources_dirty = true;
@@ -8188,7 +8207,7 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
     if (item.sandbox.allows("allow-scripts") && (allow_remote || !item.need_fetch)) preload_html_subresources(item.html, doc->root.get());
     sync_iframe_stylesheets(n, saved, deadline);
     {
-        MediaEnv menv{static_cast<float>(saved.width), static_cast<float>(saved.height), _dpr, is_touch_device(), id};
+        MediaEnv menv = frame_env(saved, id);
         restyle_frame(*doc, saved, menv);
         layout_frame(*doc, saved, menv);
         report_truncated_layout(saved.layout.get());
@@ -8362,7 +8381,7 @@ void Browser::lay_out_frame(Node& n, IframeState& st) {
     if (st.retry_truncated_layout) sdoc->dirty_layout = true;
     st.retry_truncated_layout = false;
     if (n.media_image && st.layout && !size_changed && !sdoc->needs_style_recompute() && !sdoc->dirty_layout && !sdoc->dirty_paint && !sdoc->resources_dirty) return;
-    const MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), n.id};
+    const MediaEnv menv = frame_env(st, n.id);
     if (st.styles.empty() || size_changed || sdoc->needs_style_recompute()) {
         if (size_changed) sdoc->dirty_style = true;
         restyle_frame(*sdoc, st, menv);
@@ -8371,6 +8390,7 @@ void Browser::lay_out_frame(Node& n, IframeState& st) {
     if (std::exchange(sdoc->resources_dirty, false)) collect_images(resource_scope(n.id));
     if (!st.layout || size_changed || sdoc->dirty_layout) {
         do {
+            if (sdoc->needs_style_recompute()) restyle_frame(*sdoc, st, menv);
             layout_frame(*sdoc, st, menv);
         } while (load_wanted_fonts());
         sdoc->dirty_layout = false;
