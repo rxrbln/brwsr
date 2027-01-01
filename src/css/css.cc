@@ -655,6 +655,17 @@ void note_inner_list(ComplexSelector& cs, ParsedPseudo& pp, const std::vector<Co
     }
 }
 
+// Whether a compound with :is(), :where() or `&` may match the shadow host, and whether nothing else
+void note_host(SimpleSelector& ss, const std::vector<ComplexSelector>& list) {
+    bool any = false, all = !list.empty();
+    for (const auto& isel : list) {
+        any |= isel.parts.back().has_host_pseudo;
+        all &= isel.parts.back().host_only;
+    }
+    ss.has_host_pseudo |= any;
+    ss.host_only |= all;
+}
+
 // Calls f with each trimmed part between top-level commas until it returns false; returns whether all passed.
 template <class F>
 bool split_selector_list(std::string_view input, F&& f) {
@@ -735,14 +746,8 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             if (nest && p == kNestPseudo) {
                 ss.pseudo_selectors[pi] = *nest;
                 const Specificity best = max_specificity(**nest);
-                bool any_host = false, all_host = true;
-                for (const auto& isel : **nest) {
-                    any_host |= isel.parts.back().has_host_pseudo;
-                    all_host &= isel.parts.back().host_only;
-                }
                 note_inner_list(cs, ss.parsed_pseudos[pi], **nest);
-                if (any_host) ss.has_host_pseudo = true;
-                if (all_host) ss.host_only = true;
+                note_host(ss, **nest);
                 for (int k = std::clamp<int>(ss.nest_refs, 1, 1023); k-- > 0;) spec.add(best);
                 cs.has_nest_ref = true;
                 continue;
@@ -750,7 +755,10 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
             if (p.rfind("where(", 0) == 0 && p.back() == ')') {
                 // :where() has zero specificity; still pre-parse inner selector list once
                 ss.pseudo_selectors[pi] = parse_selector_list_cached(std::string_view(p).substr(6, p.size() - 7), depth + 1, nest, true);
-                if (ss.pseudo_selectors[pi]) note_inner_list(cs, ss.parsed_pseudos[pi], *ss.pseudo_selectors[pi]);
+                if (ss.pseudo_selectors[pi]) {
+                    note_inner_list(cs, ss.parsed_pseudos[pi], *ss.pseudo_selectors[pi]);
+                    note_host(ss, *ss.pseudo_selectors[pi]);
+                }
                 continue;
             }
             if ((p.rfind("not(", 0) == 0 || p.rfind("is(", 0) == 0) && p.back() == ')') {
@@ -762,6 +770,9 @@ ComplexSelector parse_complex_selector(std::string_view raw, int depth, const Se
                     ss.pseudo_selectors[pi] = inner;
                     spec.add(max_specificity(*inner));
                     note_inner_list(cs, ss.parsed_pseudos[pi], *inner);
+                    SimpleSelector of_not;
+                    note_host(forgiving ? ss : of_not, *inner);
+                    ss.has_host_pseudo |= of_not.has_host_pseudo; // :not(:host(.x)) matches one without the class
                 }
                 continue;
             }

@@ -3849,6 +3849,91 @@ mk(d,'<x-in><slot name=t style="display:block"></slot></x-in>','<style>::slotted
 24 ..B inline rgb(4, 5, 6) 0px 0px normal 2px)_");
 }
 
+// CSS Scoping 3.2.1; the answers are those of Chromium
+void test_host_in_lists() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}</style><div id=z></div><script>
+['','sm','md'].forEach((v,i)=>[':is(:host([s=md]),:host) slot::slotted(*){color:red}',':is(:host([s=md]),:host) ::slotted(*){color:red}',':where(:host) ::slotted(*){color:red}',':is(:host([s=md])) ::slotted(*){color:red}',':is(:host([s=md]),:host) p{margin:3px}',':is(:host) p{margin:3px}',':is(:host){padding:1px}',':is(:host([s=md]),.q){padding:1px}',':not(:host) p{margin:3px}',':not(:host([s=md])) p{margin:3px}',':is(:host,div) > p{margin:3px}',':is(:host([s]) div,:host) p{margin:3px}',':is(:host p){margin:3px}',':is(:host,x):hover p,:is(:host(.k),:host) p{margin:3px}',':not(:host([s=md]),.q) p{margin:3px}',':not(.q) p{margin:3px}',':not(:host(.q)){padding:1px}',':host(:is([s=md],.k)) p{margin:3px}',':is(:host) ::slotted(:is(b,i)){color:red}',':is(:host,b) slot{color:blue}',':host:is([s=md]) p{margin:3px}',':is(:host)::before{content:"a"}',':is(:host):is(:host) p{margin:3px}',':is(:host([s=md]),:host) p{color:red}:host p{color:blue}',':where(:host([s=md])) p{color:red}p{color:blue}',':is(:host([s=md]),:host) ::slotted(*){color:red}:host ::slotted(b){color:blue}'].forEach((c,n)=>{const e=document.createElement('div');e.className='t';if(v)e.setAttribute('s',v);e.innerHTML='<b>b</b>';e.attachShadow({mode:'open'}).innerHTML='<style>'+c+'</style><p>a</p><slot></slot>';z.append(e)}));
+</script>)_",
+        R"_([...document.querySelectorAll('.t')].map((e,i)=>{const g=x=>getComputedStyle(x),p=g(e.shadowRoot.querySelector('p')),b=g(e.firstChild);return [i,g(e).paddingTop,p.marginTop,p.color,b.color,g(e.shadowRoot.querySelector('slot')).color,getComputedStyle(e,'::before').content].join(' ')}).join('\n'))_", R"_(0 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+1 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+2 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+3 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+4 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+5 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+6 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+7 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+8 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+9 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+10 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+11 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+12 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+13 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+14 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+15 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+16 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+17 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+18 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+19 0px 16px rgb(0, 0, 0) rgb(0, 0, 255) rgb(0, 0, 255) none
+20 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+21 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) "a"
+22 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+23 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+24 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) rgb(0, 0, 0) none
+25 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+26 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+27 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+28 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+29 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+30 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+31 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+32 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+33 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+34 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+35 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+36 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+37 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+38 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+39 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+40 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+41 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+42 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+43 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+44 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+45 0px 16px rgb(0, 0, 0) rgb(0, 0, 255) rgb(0, 0, 255) none
+46 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+47 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) "a"
+48 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+49 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+50 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) rgb(0, 0, 0) none
+51 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+52 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+53 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+54 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+55 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+56 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+57 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+58 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+59 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+60 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+61 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+62 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+63 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+64 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+65 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+66 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+67 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+68 1px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+69 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+70 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none
+71 0px 16px rgb(0, 0, 0) rgb(0, 0, 255) rgb(0, 0, 255) none
+72 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+73 0px 16px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) "a"
+74 0px 3px rgb(0, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+75 0px 16px rgb(255, 0, 0) rgb(0, 0, 0) rgb(0, 0, 0) none
+76 0px 16px rgb(0, 0, 255) rgb(0, 0, 0) rgb(0, 0, 0) none
+77 0px 16px rgb(0, 0, 0) rgb(255, 0, 0) rgb(0, 0, 0) none)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11873,6 +11958,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_host_in_lists();
     test_slots_in_slots();
     test_offsets_by_percentages();
     test_boxes_beside_floats();
