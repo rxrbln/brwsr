@@ -918,6 +918,16 @@ struct Framed {
         for (const char c : html) quoted += c == '&' ? "&amp;" : c == '"' ? "&quot;" : std::string(1, c);
         return "<iframe id=" + id + " " + attrs + " srcdoc=\"" + quoted + "\"></iframe>";
     }
+    // With an origin and a runtime of its own, which its blank frames share
+    static std::string data_box(const std::string& id, const std::string& html) {
+        std::string escaped;
+        for (const unsigned char c : html) {
+            char hex[4];
+            std::snprintf(hex, sizeof hex, "%%%02X", c);
+            escaped += hex;
+        }
+        return "<iframe id=" + id + " src=\"data:text/html," + escaped + "\"></iframe>";
+    }
     explicit Framed(const std::string& body) {
         browser.load_html("<!doctype html><html><body>" + body + "</body></html>", brwsr::Url::parse("http://127.0.0.1:1/page"));
         settle();
@@ -1057,6 +1067,17 @@ void test_nested_frames() {
              Framed::box("a", "sandbox=allow-scripts", Framed::box("b", "", "<script>let r; try { r = parent.document.title; } catch (e) { r = e.name; } top.postMessage(r + ' ' + [...location.ancestorOrigins], '*')</script>")) +
              Framed::box("c", "sandbox=allow-same-origin", Framed::box("d", "sandbox='allow-scripts allow-same-origin'", "<script>top.postMessage('runs', '*')</script>")));
     CHECK(p.expect(q.eval("got.join()"), "null SecurityError null,http://127.0.0.1:1"));
+    // A blank frame in a sandboxed one has an origin of its own, too (HTML 7.3.2.1)
+    Framed blank("<script>var got = []; onmessage = e => got.push(e.data)</script>" +
+                 Framed::box("a", "sandbox=allow-scripts", "<body><script>const k = document.createElement('iframe'); document.body.append(k); parent.postMessage(String(k.contentDocument), '*')</script>"));
+    CHECK(p.expect(blank.eval("got.join()"), "null"));
+
+    // Addresses: srcdoc and blank documents resolve with the base of the document around
+    Framed s("<base href='http://127.0.0.1:1/b/'>" + Framed::box("o", "", "<base href='../dir/'><a href=x></a>" + Framed::box("i", "", "<a href=x></a>") + "<iframe id=e></iframe>") +
+             Framed::box("x", "sandbox=allow-scripts", "<a href=x></a><script>document.title = [document.URL, location.href, location.origin, document.baseURI, document.links[0].href, new Request('x').url]</script>"));
+    CHECK(p.expect(s.eval("[o.contentWindow, o.contentWindow.frames[0], o.contentWindow.frames[1]].map(w => [w.document.URL, w.location.href, w.document.baseURI, w.document.links[0]?.href].join()).join(' ')"),
+                   "about:srcdoc,about:srcdoc,http://127.0.0.1:1/dir/,http://127.0.0.1:1/dir/x about:srcdoc,about:srcdoc,http://127.0.0.1:1/dir/,http://127.0.0.1:1/dir/x about:blank,about:blank,http://127.0.0.1:1/dir/,"));
+    CHECK(p.expect(s.in_frame("x", "return document.title"), "about:srcdoc,about:srcdoc,null,http://127.0.0.1:1/b/,http://127.0.0.1:1/b/x,http://127.0.0.1:1/b/x"));
 
     // As deep as the page goes
     std::string deep = "<script>top.depth = (() => { let n = 0; for (let w = window; w !== top; w = w.parent) n++; return n; })()</script>";
@@ -1202,7 +1223,7 @@ void test_frame_leaves_nothing() {
             Framed p(page(on_port));
             brwsr::JsEngine& js = p.browser.js_engine();
             CHECK(js.runtimes_are_separate());
-            const auto before = js.census();
+            auto before = js.census();
             CHECK(before.runtimes == 1 && before.ports == 0);
             const std::string frame = Framed::box("f", attrs, worker);
             for (int round = 0; round < 5; ++round) {
@@ -1215,6 +1236,7 @@ void test_frame_leaves_nothing() {
                 CHECK(js.runtimes_are_separate()); // collects the elements
                 p.settle();
                 const auto now = js.census();
+                if (round == 0 && now.runtimes == 1 && now.documents == before.documents + 1) before = now; // the first one in the runtime of the page stays with it, one and no more
                 if (now != before) std::fprintf(stderr, "  %s %s: runtimes %zu documents %zu windows %zu ports %zu\n", attrs, on_port, now.runtimes, now.documents, now.windows, now.ports);
                 CHECK(now == before);
             }
@@ -1235,7 +1257,7 @@ void test_frame_leaves_nothing() {
 // Also frames that share the runtime of the page are collected, unless a script still has something of them
 void test_shared_frames_are_collected() {
     for (const char* inner : {"<p>x</p>", "<script>var a = 1; window.kept = document; document.expando = window</script>", "<script>window.onmessage = () => {}; document.addEventListener('click', () => {})</script>",
-                              "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; parent.postMessage(1, '*', [c.port2])</script>", "<iframe srcdoc='<script>var deep = parent.document</script>'></iframe>"})
+                              "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; parent.postMessage(1, '*', [c.port2])</script>", "<iframe srcdoc='<script>window.deep = parent.document</script>'></iframe>"})
         for (const char* use : {"", "f.contentWindow.seen = f", "f.contentDocument.body.append('text')"}) {
             Framed p("<div id=box></div><script>var refs = [];</script>");
             // The first frame that a page loads stays with it, one and no more; the others count
@@ -1335,10 +1357,11 @@ void test_kept_parts_of_frames() {
         CHECK(p.expect(got, c.want));
     }
     // Shown, and no script has it; the same for a frame in a frame
-    for (const char* attrs : {"", "sandbox=allow-scripts"}) {
-        Framed p("<script>var log = []; onmessage = e => log.push(e.data);</script>" +
-                 Framed::box("f", attrs, "<p id=p>text</p><script>document.mine = 5; window.other = 6; document.getElementById('p').own = 7; document.addEventListener('ping', () => window.pinged = true);"
-                                         "(() => { const k = document.createElement('iframe'); document.body.append(k); k.contentDocument.mine = 8; k.contentWindow.other = 9; k.contentDocument.addEventListener('ping', () => k.contentWindow.pinged = true); })();</script>"));
+    for (const bool own : {false, true}) {
+        const std::string inner = "<p id=p>text</p><script>document.mine = 5; window.other = 6; document.getElementById('p').own = 7; document.addEventListener('ping', () => window.pinged = true);"
+                                  "(() => { const k = document.createElement('iframe'); document.body.append(k); k.contentDocument.mine = 8; k.contentWindow.other = 9; k.contentDocument.addEventListener('ping', () => k.contentWindow.pinged = true); })();</script>";
+        Framed p("<script>var log = []; onmessage = e => log.push(e.data);</script>" + (own ? Framed::data_box("f", inner) : Framed::box("f", "", inner)));
+        CHECK(p.browser.js_engine().census().runtimes == (own ? 2u : 1u));
         CHECK(collected(p));
         p.settle();
         CHECK(collected(p));
@@ -1403,8 +1426,8 @@ void test_frame_jobs_end() {
     {
         // In a frame with a runtime of its own
         Framed p(head + "<script>onmessage = e => count(e.data);</script>" +
-                 Framed::box("x", "sandbox=allow-scripts", "<body><script>const count = d => parent.postMessage(d, '*'); { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow;"
-                                                           "w.setInterval(() => count('inner'), 1); setInterval(() => count('outer'), 1); onmessage = () => k.remove(); }</script>"));
+                 Framed::data_box("x", "<body><script>const count = d => parent.postMessage(d, '*'); { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow;"
+                                       "w.setInterval(() => count('inner'), 1); setInterval(() => count('outer'), 1); onmessage = () => k.remove(); }</script>"));
         CHECK(p.expect(rest(p), "inner,outer"));
         p.eval("document.getElementById('x').contentWindow.postMessage(1, '*'); 0");
         CHECK(p.expect(rest(p), "outer"));

@@ -398,6 +398,7 @@ struct DomBridge {
     JsEngine::ClipboardWriteHandler*   clipboard_write_handler = nullptr;
     JsEngine::FullscreenHandler*       fullscreen_handler = nullptr;
     JsEngine::DocumentUrlHandler*      document_url = nullptr;
+    JsEngine::DocumentBaseHandler*     document_base = nullptr;
     JsEngine::CookieGetterHandler*     cookie_getter = nullptr;
     WebStorage* storage = nullptr;           // of the tab
     std::vector<StorageArea*> storage_areas; // by the number that the prelude has
@@ -10301,11 +10302,11 @@ R"JS(
     } else {
       _captureSharedProtos();
     }
-    const locUrl = String(urlOverride || iframe.getAttribute('src') || _loc.href || 'about:blank');
-    let iloc = parseUrlParts(locUrl, _loc.href);
+    const locUrl = String(urlOverride || (iframe.hasAttribute('srcdoc') ? 'about:srcdoc' : iframe.src || 'about:blank'));
+    let iloc = parseUrlParts(locUrl);
     // The browser scrolls to a place in the frame; an address that it sets itself comes without an event
     const iGo = (url, isHash) => {
-      const prev = iloc, next = parseUrlParts(String(url), prev.href);
+      const prev = iloc, next = parseUrlParts(String(url), String(url).startsWith('#') ? prev.href : d.baseURI);
       iloc = next;
       if (!isHash && (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0])) return;
       if (_H.__brwsr_frame_fragment(iframe, next.hash) && next.href !== prev.href)
@@ -10398,7 +10399,7 @@ R"JS(
         if (typeof cb === 'function') return _sys.queueMicrotask(_withIframeOwn(cb));
       },
       fetch: _withIframeOwn(function(input, init) {
-        const base = ilocObj.href || _loc.href;
+        const base = d.baseURI;
         if (typeof input === 'string' && !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input) && base) {
           try { input = new G.URL(input, base).href; } catch (_) {}
         } else if (input && typeof input === 'object' && typeof input.url === 'string' &&
@@ -13120,9 +13121,10 @@ R"JS(
       baseURI: {
         get() {
           try {
-            const baseEl = this !== doc && this.querySelector && this.querySelector('base[href]');
-            const bh = this === doc ? _H.__brwsr_base_href() : baseEl && baseEl.getAttribute('href');
-            if (bh) return new G.URL(bh, (this === doc) ? locationObj.href : (this._url || locationObj.href)).href;
+            const base = _H.__brwsr_base_uri(this);
+            if (base) return base;
+            const baseEl = this.querySelector && this.querySelector('base[href]');
+            if (baseEl) return new G.URL(baseEl.getAttribute('href'), this._url || locationObj.href).href;
           } catch (_) {}
           return (this === doc) ? locationObj.href : (this._url || 'about:blank');
         },
@@ -13443,7 +13445,7 @@ R"JS(
     };
     Object.defineProperty(doc, 'location', _locationAccessor);
     Object.defineProperty(Node.prototype, 'baseURI', {
-      get() { return (doc && doc.baseURI) || locationObj.href; },
+      get() { return _H.__brwsr_base_uri(this) || doc.baseURI; },
       configurable: true
     });
     Document.prototype.adoptNode = function(n) { return n; };
@@ -18711,9 +18713,11 @@ struct ImportMapJsonParser {
     }
 };
 
+Url base_of_document(DomBridge* br, const Node* n);
+
 void parse_import_map_into(DomBridge* b, std::string_view json_text) {
     if (!b || json_text.empty()) return;
-    Url doc_base = Url::parse(b->url);
+    const Url doc_base = b->doc && b->doc->root ? base_of_document(b, b->doc->root.get()) : Url::parse(b->url);
     ImportMapJsonParser p{json_text, 0};
     if (!p.consume('{')) return;
     if (p.consume('}')) return;
@@ -18808,7 +18812,7 @@ bool match_import_map_entry(const std::unordered_map<std::string, std::string>& 
 bool resolve_esm_specifier(DomBridge* b, std::string_view spec, std::string_view base_url, std::string& out_url) {
     if (!b || spec.empty()) return false;
     refresh_import_maps(b);
-    Url base = Url::parse(base_url.empty() ? std::string_view(b->url) : base_url);
+    const Url base = !base_url.empty() ? Url::parse(base_url) : b->doc && b->doc->root ? base_of_document(b, b->doc->root.get()) : Url::parse(b->url);
     Url as_url;
     if (is_valid_esm_specifier(spec)) {
         as_url = spec[0] == '/' || spec[0] == '.' ? Url::resolve(base, spec) : Url::parse(spec);
@@ -22158,11 +22162,14 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_navigate"));
 
-    set_hook(b, rt, "__brwsr_base_href", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+    // null for a document that is not shown
+    set_hook(b, rt, "__brwsr_base_uri", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
-        const Node* n = br && br->doc ? br->doc->base_element() : nullptr;
-        return n ? fromPtr(TAG_STR, r->newString(n->attr("href"))) : JS_NULL;
-    }, "__brwsr_base_href"));
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        const Document* doc = n ? n->owner_doc : nullptr;
+        if (!doc || !doc->root || (doc != br->doc && !br->iframe_root_to_el.count(doc->root->id))) return JS_NULL;
+        return fromPtr(TAG_STR, r->newString(base_of_document(br, n).str()));
+    }, "__brwsr_base_uri"));
 
     // (select[, index]), (option[, selected])
     set_hook(b, rt, "__brwsr_selected_index", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -26704,6 +26711,7 @@ struct JsEngine::Impl {
     JsEngine::ClipboardWriteHandler   clipboard_write_handler;
     JsEngine::FullscreenHandler       fullscreen_handler;
     JsEngine::DocumentUrlHandler      document_url;
+    JsEngine::DocumentBaseHandler      document_base;
     JsEngine::CookieGetterHandler     cookie_getter;
     WebStorage                        storage;
     std::shared_ptr<SessionAreas>     session; // of the tab, for the next page
@@ -27347,6 +27355,9 @@ void JsEngine::set_fullscreen_handler(FullscreenHandler fn) {
 void JsEngine::set_document_url_handler(DocumentUrlHandler h) {
     _impl->document_url = std::move(h);
 }
+void JsEngine::set_document_base_handler(DocumentBaseHandler h) {
+    _impl->document_base = std::move(h);
+}
 
 void JsEngine::set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter) {
     _impl->cookie_getter = std::move(getter);
@@ -27427,6 +27438,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.clipboard_write_handler = &clipboard_write_handler;
     st->bridge.fullscreen_handler = &fullscreen_handler;
     st->bridge.document_url = &document_url;
+    st->bridge.document_base = &document_base;
     st->bridge.cookie_getter = &cookie_getter;
     st->bridge.storage = &storage;
     st->bridge.cookie_setter = &cookie_setter;
@@ -27494,9 +27506,11 @@ void JsEngine::Impl::leave_closed() {
         if (own && held && !frame->connected) frame->iframe_doc.reset();
     }
     // An element that comes back gets another window: a script may still have the old one
-    const auto gone = [](const Node* frame) { return !frame || !frame->connected; };
-    std::erase_if(state.window_number, [&](const auto& kv) { return gone(window_element(state, kv.second)); });
-    std::erase_if(state.windows, [&](const auto& kv) { return gone(kv.second.element.get()); });
+    std::vector<uint32_t> gone; // also those in a frame that was removed
+    for (const auto& kv : state.windows)
+        if (!window_open(state, kv.first)) gone.push_back(kv.first);
+    for (const uint32_t window : gone) state.windows.erase(window);
+    std::erase_if(state.window_number, [&](const auto& kv) { return !state.windows.count(kv.second); });
     runtimes.each([&](RuntimeState& st) { end_frame_jobs(st.bridge, [&](uint32_t window) { return !window_open(state, window); }); });
 }
 
@@ -29860,6 +29874,7 @@ void JsEngine::set_clipboard_read_handler(ClipboardReadHandler) {}
 void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}
 void JsEngine::set_fullscreen_handler(FullscreenHandler) {}
 void JsEngine::set_document_url_handler(DocumentUrlHandler) {}
+void JsEngine::set_document_base_handler(DocumentBaseHandler) {}
 void JsEngine::set_cookie_handlers(CookieGetterHandler, CookieSetterHandler) {}
 void JsEngine::layout_changed() {}
 void JsEngine::run_observers() {}

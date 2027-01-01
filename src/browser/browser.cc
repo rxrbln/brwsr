@@ -921,18 +921,20 @@ bool Browser::script_may_navigate_frame(uint32_t document_id, const Node& frame)
     return !loaded_sandbox(*own).active;
 }
 
-Url Browser::document_base(const Node& n) const {
-    const Document* doc = static_cast<const Document*>(n.owner_doc);
-    if (!doc || doc == _doc.get()) {
-        const Node* base = _doc ? _doc->base_element() : nullptr;
-        Url u = base ? Url::resolve(_current_url, base->attr("href")) : Url{};
-        if (!u.valid) return _current_url;
-        u.query_encoding = _current_url.query_encoding;
-        return u;
+Url Browser::document_base(const Node& n, bool own) const {
+    const Document* doc = n.owner_doc ? n.owner_doc : _doc.get();
+    Url around = _current_url;
+    if (doc && doc != _doc.get()) {
+        const Node* frame = containing_frame(doc);
+        if (!frame) frame = _js.frame_element(*doc); // a blank document that is not shown yet
+        const auto it = frame ? _iframes.find(frame->id) : _iframes.end();
+        around = it != _iframes.end() && it->second.doc_keepalive.get() == doc ? it->second.around_base : frame ? document_base(*frame) : client_url(node_document_id(n));
     }
-    if (const Node* frame = containing_frame(doc))
-        if (auto it = _iframes.find(frame->id); it != _iframes.end()) return it->second.base_url;
-    return client_url(node_document_id(n));
+    const Node* base = own && doc ? doc->base_element() : nullptr;
+    Url u = base ? Url::resolve(around, base->attr("href")) : Url{};
+    if (!u.valid) return around;
+    u.query_encoding = around.query_encoding;
+    return u;
 }
 
 Browser::Navigable Browser::choose_navigable(const Node& from, std::string_view target, Node*& frame) const {
@@ -1012,10 +1014,14 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
     const Url& client = client_url(client_document);
     if (!in_page(frame)) return;
     if (auto it = _iframes.find(frame.id); it != _iframes.end() && frame.iframe_doc && nav.kind == PendingNavigation::Kind::Get && nav.fragment) {
+        // In a document without an address of its own, "#place" resolves with the one around it
+        const bool inside = client_document == node_document_id(*frame.iframe_doc->root) && it->second.url.scheme == "about" && !frame.iframe_doc->base_element();
         Url here = nav.url;
         here.fragment = it->second.url.fragment;
-        if (here.str() == it->second.url.str()) {
-            const std::string old = here.str();
+        Url around = it->second.around_base;
+        around.fragment = here.fragment;
+        if (here.str() == it->second.url.str() || (inside && here.str() == around.str())) {
+            const std::string old = it->second.url.str();
             show_in_frame(frame, nav.url.fragment);
             if (const std::string now = it->second.url.str(); now != old) _js.dispatch_iframe_window_event(&frame, "hashchange", old, now);
             return;
@@ -1535,6 +1541,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         const Url& u = client_url(id);
         return u.valid ? u.str() : std::string(_frame_urls.count(id) ? "null" : "");
     });
+    _js.set_document_base_handler([this](const Node& n, bool own) { return document_base(n, own); });
     _js.set_cookie_handlers(
         [this](const std::string& url_str) -> std::string {
             Url u = url_str.empty() ? _current_url : Url::parse(url_str);
@@ -7095,6 +7102,7 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
             item.key = "srcdoc:" + std::string(n->attr("srcdoc"));
             if (there && loaded->second.loaded_key == item.key && loaded->second.loaded_nav_gen == n->iframe_nav_gen) return true;
             item.html = n->attr("srcdoc");
+            item.url = Url::parse("about:srcdoc");
             if (item.html.empty()) item.html = kBlank;
         } else {
             const std::string raw(n->attr("src"));

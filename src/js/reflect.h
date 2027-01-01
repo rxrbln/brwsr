@@ -249,12 +249,26 @@ double reflected_number(const ReflectRow& row, std::string_view text) {
     return v >= least && v <= kMaxLong ? v : row.def;
 }
 
-// Address and base URL of the document that an element is in
+// Address of the document that an element is in
 Url address_of_document(DomBridge* br, const Node* n) {
     const Document* doc = n->owner_doc;
     if (doc && doc != br->doc && doc->root)
         if (Url own = Url::parse(document_url(br, doc->root->id)); own.valid && own.scheme != "about") return own;
     return Url::parse(br->url);
+}
+
+// The base URL of its document; that of a <base> itself is the one without it
+Url base_of_document(DomBridge* br, const Node* n) {
+    const Document* doc = n->owner_doc ? n->owner_doc : br->doc;
+    const Node* own = doc && doc->root ? doc->base_element() : nullptr;
+    Url base;
+    const bool shown = doc == br->doc || (doc && doc->root && br->iframe_root_to_el.count(doc->root->id));
+    if (shown && br->document_base && *br->document_base) base = (*br->document_base)(*n, own != n);
+    if (base.valid) return base;
+    base = address_of_document(br, n);
+    if (own && own != n)
+        if (Url resolved = Url::resolve(base, own->attr("href")); resolved.valid) return resolved;
+    return base;
 }
 
 std::string reflected_url(DomBridge* br, const Node* n, std::string_view raw) {
@@ -264,11 +278,7 @@ std::string reflected_url(DomBridge* br, const Node* n, std::string_view raw) {
     if (colon != text.npos && colon > 0 && is_ascii_alpha(text[0]) && !Url::parse(text).valid &&
         std::all_of(text.begin(), text.begin() + static_cast<std::ptrdiff_t>(colon), [](char c) { return is_ascii_alpha(c) || is_ascii_digit(c) || c == '+' || c == '-' || c == '.'; }))
         return std::string(text);
-    const Document* doc = n->owner_doc ? static_cast<const Document*>(n->owner_doc) : br->doc;
-    Url base = address_of_document(br, n);
-    if (const Node* base_el = doc && doc->root ? doc->base_element() : nullptr; base_el && base_el != n)
-        if (Url own = Url::resolve(base, base_el->attr("href")); own.valid) base = std::move(own);
-    const Url url = Url::resolve(base, text);
+    const Url url = Url::resolve(base_of_document(br, n), text);
     return url.valid ? url.str() : std::string(raw);
 }
 

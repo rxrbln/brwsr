@@ -6,6 +6,7 @@
 
 #include "css/animation.h"
 #include "gfx/display_list.h"
+#include "core/url.h"
 #include "html/dom.h"
 #include "html/form_values.h"
 #include "html/parser.h"
@@ -296,6 +297,9 @@ public:
     // URL of the document with this active_document_id(); "null" = opaque origin, empty = not loaded by the browser
     using DocumentUrlHandler = std::function<std::string(uint32_t document_id)>;
     void set_document_url_handler(DocumentUrlHandler h);
+    // Base URL of the document that a node is in, with its <base> or without
+    using DocumentBaseHandler = std::function<Url(const Node& n, bool own)>;
+    void set_document_base_handler(DocumentBaseHandler h);
     void set_cookie_handlers(CookieGetterHandler getter, CookieSetterHandler setter);
     void attach(Document* doc, const std::string& url, int viewport_w, int viewport_h,
                 float dpr = 1.0f, bool coarse_pointer = false,

@@ -868,7 +868,7 @@ private:
     bool may_navigate_top(const Node* frame) const;
     bool script_may_navigate_frame(uint32_t document_id, const Node& frame) const;
     bool script_may_navigate_page() const; // the script that runs now
-    Url document_base(const Node& n) const;
+    Url document_base(const Node& n, bool own = true) const; // `own` = with its <base>
     Navigable choose_navigable(const Node& from, std::string_view target, Node*& frame) const;
     void start_navigation(PendingNavigation nav, const Node& from, std::string_view target);
     void show_in_frame(Node& frame, const std::string& fragment); // a place in its document, at the next layout
