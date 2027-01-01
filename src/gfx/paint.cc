@@ -337,7 +337,7 @@ void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float
     if (!st.visible || op <= 0.001f || st.scrollbar_width == ScrollbarWidth::None || st.scrollbar_hidden) return;
     if (!box.node || !box.node->is_element()) return;
     const std::string& tag = box.node->tag;
-    if (tag == "html" || tag == "body" || tag == "input" || tag == "select") return;
+    if (box.node->is_root_or_body() || tag == "input" || tag == "select") return;
     const Rect bb = box.border_box;
     const float pb_x = bb.x + st.border_left;
     const float pb_y = bb.y + st.border_top;

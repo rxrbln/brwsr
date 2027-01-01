@@ -3201,7 +3201,7 @@ void Browser::rebuild_scrollable_regions() {
     const auto listens = [&](const Node* n, size_t kind) {
         Blocking& k = kinds[kind];
         if (k.listening.contains(n)) return k.seen.insert(n), true;
-        if (n->tag == "html" || n->tag == "body") return false;
+        if (n->is_root_or_body()) return false;
         return kind ? n->has_attr("ontouchstart") || n->has_attr("ontouchmove") : n->has_attr("onwheel");
     };
     const auto on_page = [](Rect r, const Around& at) {
@@ -3230,7 +3230,7 @@ void Browser::rebuild_scrollable_regions() {
         }
         for (const auto& ch : lb.children)
             if (ch) walk(*ch, in);
-        if (!element || lb.node->tag == "html" || lb.node->tag == "body") return;
+        if (!element || lb.node->is_root_or_body()) return;
         const auto add = [&](const Rect& box, const Rect& range, float x, float y) {
             const Rect r = on_page(box, around);
             if ((range.w > 0.0f || range.h > 0.0f) && !r.empty()) regs->push_back({r, range.w > 0.0f, range.h > 0.0f, x - range.x, y - range.y, range.w, range.h});
@@ -3287,7 +3287,7 @@ bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
     while (cur && _layout && _doc) {
         Node* element = nullptr;
         frame_of(cur, &element);
-        if (cur->is_element() && cur->tag != "html" && cur->tag != "body") {
+        if (cur->is_element() && !cur->is_root_or_body()) {
             float x = 0.0f, y = 0.0f;
             if (const LayoutBox* lb = box_of(cur, x, y)) {
                 const Rect range = user_range(*lb);
@@ -3408,8 +3408,8 @@ bool Browser::intersection(Node& target, Node* root, const JsEngine::RootMargin 
     };
     // CSS Overflow 3.3: that of <html>, or else of <body>, is the one of the viewport
     const auto gives_overflow_away = [&](const Node& p) {
-        if (p.tag == "html") return true;
-        const ComputedStyle* html = p.tag == "body" && p.parent ? style_of(*p.parent) : nullptr;
+        if (p.is_root_element()) return true;
+        const ComputedStyle* html = p.is_root_or_body() ? style_of(*p.parent) : nullptr;
         return html && html->overflow_x == Overflow::Visible && html->overflow_y == Overflow::Visible;
     };
     float dx = 0.0f, dy = 0.0f; // from the viewport of the target to that of n
@@ -3502,7 +3502,7 @@ bool Browser::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
     out.top = box->style.border_top;
     out.view_w = port.w;
     out.view_h = port.h;
-    const bool page = n.tag == "html" || n.tag == "body";
+    const bool page = n.is_root_or_body();
     if (!page && box->scroll_w > 0.0f) {
         out.x = box->scroll_left;
         out.y = box->scroll_top;
@@ -3596,7 +3596,7 @@ void Browser::scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how)
         range = {0.0f, 0.0f, std::max(0.0f, now.width - vis_w), std::max(0.0f, now.height - vis_h)};
     } else {
         const LayoutBox* box = layout->find_box(&target);
-        if (!box || box->inline_fragment || target.tag == "html" || target.tag == "body") return;
+        if (!box || box->inline_fragment || target.is_root_or_body()) return;
         range = box->scroll_range();
         st = &box->style;
     }
@@ -3715,7 +3715,7 @@ void Browser::scroll_into_view(Node& start, JsEngine::ScrollAlign block, JsEngin
         for (;; at = seen[at].from) {
             const LayoutBox& b = *seen[at].box;
             const Rect range = b.scroll_range();
-            if (&b != box && b.node && b.node->is_element() && b.node->tag != "html" && b.node->tag != "body" && (range.w > 0.0f || range.h > 0.0f)) {
+            if (&b != box && b.node && b.node->is_element() && !b.node->is_root_or_body() && (range.w > 0.0f || range.h > 0.0f)) {
                 const Rect view = view_of(b.padding_box(), &b.style);
                 const float x = std::clamp(std::round(b.scroll_left + distance(inline_, r.x, r.w, view.x, view.w)), range.x, range.x + range.w);
                 const float y = std::clamp(std::round(b.scroll_top + distance(block, r.y, r.h, view.y, view.h)), range.y, range.y + range.h);

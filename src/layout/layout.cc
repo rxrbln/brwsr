@@ -6980,7 +6980,7 @@ struct LayoutCtx {
 
         // CSS Overflow L3: compute overflow content extents (scroll_w/scroll_h) and apply
         // sub-container scroll offset (-node->scroll_left, -node->scroll_top) to children & inline runs
-        if (has_scroll_overflow(st) && node->is_element() && node->tag != "html" && node->tag != "body") {
+        if (has_scroll_overflow(st) && node->is_element() && !node->is_root_or_body()) {
             [&]() NOINLINE_LAMBDA {
             const float pb_x = box->border_box.x + st.border_left;
             const float pb_y = box->border_box.y + st.border_top;
@@ -7071,7 +7071,7 @@ struct LayoutCtx {
             }
         }
         const bool part = st.display == Display::TableRow || st.display == Display::TableRowGroup;
-        const bool scrolls = has_scroll_overflow(st) && box.node && box.node->tag != "html" && box.node->tag != "body";
+        const bool scrolls = has_scroll_overflow(st) && box.node && !box.node->is_root_or_body();
         for (auto& ch : box.children) place_sticky(*ch, part && block ? block : &box, scrolls ? &box : scroller, pinned);
     }
 
@@ -7795,7 +7795,7 @@ Rect LayoutBox::padding_box() const {
 }
 
 bool contains_fixed(const Node* n, const ComputedStyle& st) {
-    return n->tag != "html" && st.contains_fixed();
+    return !n->is_root_element() && st.contains_fixed();
 }
 
 Rect LayoutBox::containing_block(float vw, float vh) const {

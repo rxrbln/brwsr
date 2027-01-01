@@ -7036,6 +7036,31 @@ false,false,true,true,false)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// An <html> in a shadow tree is not the root: rem and :root
+void test_html_in_shadow_tree() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>html{font-size:20px}body{font-size:15px}</style><x-a id=a></x-a><x-a id=b></x-a><div id=c></div><x-a id=d></x-a>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const o=[],F=e=>{const c=getComputedStyle(e);return e.localName+' '+c.fontSize+' '+c.lineHeight+' '+c.width};
+const mk=(h,css,tag,root)=>{const r=h.id!='c'?h.attachShadow({mode:'open'}):h;const x=document.createElement(tag),b=document.createElement('body'),p=document.createElement('p'),s=document.createElement('style');s.textContent=css;x.append(s,b);b.append(p);p.textContent='x';r.append(x);return [x,b,p].map(F).join(' | ')};
+o.push(mk(a,'html{font-size:62.5%}p{font-size:1.8rem;line-height:2rem;width:3rem}','html'));
+o.push(mk(b,'html,body{font-size:80%}p{font-size:1.8rem;width:10em}','html'));
+o.push(mk(c,'#c html{font-size:50%}#c p{font-size:2rem}','html'));
+o.push(mk(d,'div{font-size:62.5%}p{font-size:1.8rem}:root{color:red;font-size:3px}','div'));
+document.documentElement.style.fontSize='10px';o.push(['a','b','d'].map(i=>F(document.getElementById(i).shadowRoot.querySelector('p'))).join(' | '),F(c.querySelector('p')));
+o.push([a,b].map(h=>h.shadowRoot.querySelector('html').matches(':root')).join());return o.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(html 9.375px normal 1264px | body 9.375px normal 1248px | p 36px 40px 60px
+html 12px normal 1264px | body 9.6px normal 1248px | p 36px normal 360px
+html 7.5px normal 1264px | body 15px normal 1248px | p 40px normal 1248px
+div 9.375px normal 1264px | body 9.375px normal 1248px | p 36px normal 1248px
+p 18px 20px 30px | p 18px normal 180px | p 18px normal 1248px
+p 20px normal 1248px
+false,false)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // CSS Backgrounds 4.1: border-radius with two radii for each corner
 void test_elliptical_radius_values() {
     Browser b(1280, 744, true);
@@ -7469,6 +7494,7 @@ void run_css_tests() {
     test_empty_button_baseline();
     test_border_image_values();
     test_elliptical_radius_values();
+    test_html_in_shadow_tree();
     test_two_border_spacings();
     test_ratio_of_replaced();
     test_growing_document();

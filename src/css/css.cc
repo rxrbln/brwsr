@@ -2342,7 +2342,7 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if (!node->focus_within) return false;
             break;
         case ParsedPseudo::Kind::Root:
-            if (node->tag != "html") return false;
+            if (!node->is_root_element()) return false;
             break;
         case ParsedPseudo::Kind::FirstChild:
             if (has_sib_idx) { if (sib->elem_index != 1) return false; }
