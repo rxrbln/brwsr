@@ -384,27 +384,31 @@ void test_clip_path_shapes() {
     CHECK(white(375, 115) && white(420, 150) && white(465, 185));
 }
 
+void blur_bytes(uint8_t* px, int w, int h, int channels, float sigma_x, float sigma_y, bool extend) {
+    CHECK(gfx::blur(gfx::Surface::memory(px, w, h, channels == 1 ? gfx::Format::A8 : gfx::Format::Rgba8), {sigma_x, sigma_y, extend ? gfx::Edge::Repeat : gfx::Edge::Zero}));
+}
+
 // Lines are blurred in batches: every channel, also of sizes that leave a part of a batch, is blurred as if alone.
 void test_blur_batches() {
     for (const auto& [w, h] : {std::pair{1, 1}, {3, 5}, {17, 2}, {21, 19}, {64, 37}})
         for (float sigma : {0.8f, 3.0f, 30.0f})
-            for (int channels : {3, 4}) {
+            for (int channels : {1, 4}) {
                 const size_t n = static_cast<size_t>(w * h), c = static_cast<size_t>(channels);
                 std::vector<uint8_t> all(n * c);
                 for (size_t i = 0; i < all.size(); ++i) all[i] = static_cast<uint8_t>((i * 2654435761u) >> 24);
                 const auto src = all;
-                gaussian_blur(all.data(), w, h, channels, sigma, sigma, true);
+                blur_bytes(all.data(), w, h, channels, sigma, sigma, true);
                 size_t wrong = 0;
                 for (size_t k = 0; k < c; ++k) {
                     // one line at a time: rows, then columns as rows
-                    std::vector<float> plane(n), turned(n);
+                    std::vector<uint8_t> plane(n), turned(n);
                     for (size_t i = 0; i < n; ++i) plane[i] = src[i * c + k];
                     const size_t sw = static_cast<size_t>(w), sh = static_cast<size_t>(h);
-                    for (size_t y = 0; y < sh; ++y) gaussian_blur(&plane[y * sw], w, 1, 1, sigma, 0.0f, true);
-                    for (size_t i = 0; i < n; ++i) turned[(i % sw) * sh + i / sw] = std::floor(plane[i] + 0.5f);
-                    for (size_t x = 0; x < sw; ++x) gaussian_blur(&turned[x * sh], h, 1, 1, sigma, 0.0f, true);
+                    for (size_t y = 0; y < sh; ++y) blur_bytes(&plane[y * sw], w, 1, 1, sigma, 0.0f, true);
+                    for (size_t i = 0; i < n; ++i) turned[(i % sw) * sh + i / sw] = plane[i];
+                    for (size_t x = 0; x < sw; ++x) blur_bytes(&turned[x * sh], h, 1, 1, sigma, 0.0f, true);
                     for (size_t i = 0; i < n; ++i)
-                        wrong += std::abs(turned[(i % sw) * sh + i / sw] - static_cast<float>(all[i * c + k])) > 0.51f;
+                        wrong += turned[(i % sw) * sh + i / sw] != all[i * c + k];
                 }
                 CHECK(wrong == 0);
             }
@@ -421,20 +425,20 @@ void test_huge_blur() {
     };
     for (float sigma : {1e5f, 1e6f, 1e9f, std::numeric_limits<float>::infinity()}) {
         auto px = edge(4);
-        gaussian_blur(px.data(), kN, kN, 4, sigma, sigma, true);
+        blur_bytes(px.data(), kN, kN, 4, sigma, sigma, true);
         CHECK(near_px(px.data(), 127, 127, 127, 1, "extended edges", 0, 0));
         CHECK(near_px(px.data() + px.size() - 4, 127, 127, 127, 1, "extended edges", kN - 1, kN - 1));
         px = edge(4);
-        gaussian_blur(px.data(), kN, kN, 4, sigma, sigma, false);
+        blur_bytes(px.data(), kN, kN, 4, sigma, sigma, false);
         CHECK(*std::max_element(px.begin(), px.end()) == 0);
-        CHECK(blur_margin(sigma) > 100000 && blur_margin(sigma) < (1 << 30));
+        CHECK(gfx::blur_reach(sigma) > 100000 && gfx::blur_reach(sigma) < (1 << 30));
     }
     // Both methods agree with the exact Gaussian where one takes over from the other.
     for (bool extend : {true, false}) {
         for (float sigma : {3.99f * kN, 4.01f * kN}) {
             const auto src = edge(1);
             auto px = src;
-            gaussian_blur(px.data(), kN, kN, 1, sigma, 0.0f, extend);
+            blur_bytes(px.data(), kN, kN, 1, sigma, 0.0f, extend);
             int worst = 0;
             for (int x = 0; x < kN; ++x) {
                 double acc = 0.0, sum = 0.0;
@@ -1862,8 +1866,12 @@ void test_gl_backdrop(Both& t) {
         c.blur = blur;
         dl.cmds.push_back(c);
         t.draw(dl);
-        CHECK(t.same(0, 0, 260, 210, 8));
+        CHECK(t.same(0, 0, 260, 210, 2));
         CHECK(t.is(169, 90, 255, 255, 255, 40)); // nothing of the red beside the element
+        t.gl.set_gpu_effects(false); // through memory
+        t.draw(dl);
+        CHECK(t.same(0, 0, 260, 210, 1));
+        t.gl.set_gpu_effects(true);
     }
     using K = FilterOp::Kind;
     const FilterList lists[] = {
@@ -1884,9 +1892,76 @@ void test_gl_backdrop(Both& t) {
         c.opacity = 0.8f;
         c.layer = l;
         dl.cmds.push_back(c);
-        t.draw(dl);
-        CHECK(t.same(0, 0, 260, 210, 8));
+        for (const bool on : {true, false}) {
+            t.gl.set_gpu_effects(on);
+            t.draw(dl);
+            CHECK(t.same(0, 0, 260, 210, 6)); // software rounds after each step, which saturate() makes larger
+        }
+        t.gl.set_gpu_effects(true);
     }
+}
+
+// Filters of a layer run on the GPU from its content, which stays the same while they are animated
+void test_gl_filtered_layers(Both& t) {
+    using K = FilterOp::Kind;
+    const auto list = [](const FilterList& filters, float opacity, BlendMode blend, float turn, float dx) {
+        DisplayList dl;
+        dl.fill_rect({0, 0, 220, 420}, Color::rgb(30, 90, 160));
+        dl.fill_rect({220, 0, 420, 420}, Color::rgb(230, 190, 40));
+        if (turn != 0.0f) {
+            const float m[6] = {1.2f, turn, -turn, 1.2f, 20, -60};
+            DisplayList::push_transform_into(dl.cmds, m, {100, 100, 300, 200});
+        }
+        DisplayList::push_clip_into(dl.cmds, {60, 50, 380, 300}, 12.0f);
+        dl.cmds.push_back(layer_cmd(opacity, blend, filters));
+        DisplayList::fill_rect_into(dl.cmds, {100 + dx, 100, 160, 90}, Color::rgb(200, 30, 60));
+        DisplayList::fill_rect_into(dl.cmds, {180 + dx, 140, 140, 120}, Color::rgba(20, 160, 90, 150), 20.0f);
+        DisplayList::fill_rect_into(dl.cmds, {300 + dx, 90, 3, 200}, Color::white());
+        DisplayList::pop_layer_into(dl.cmds);
+        DisplayList::pop_clip_into(dl.cmds);
+        if (turn != 0.0f) DisplayList::pop_transform_into(dl.cmds);
+        return dl;
+    };
+    const FilterList lists[] = {{op(K::Blur, 1.3f)}, {op(K::Blur, 6)}, {op(K::Blur, 25)}, {op(K::Invert, 1), op(K::Blur, 9), op(K::Opacity, 0.6f)},
+                                {op(K::Sepia, 0.8f), op(K::Brightness, 1.4f)}, {op(K::Blur, 3), op(K::HueRotate, 120), op(K::Blur, 12)}};
+    for (const FilterList& filters : lists)
+        for (const bool on : {true, false}) {
+            t.gl.set_gpu_effects(on);
+            t.draw(list(filters, 1.0f, BlendMode::Normal, 0.0f, 0.0f));
+            CHECK(t.same(0, 0, kGlW, kGlH, 3));
+            t.draw(list(filters, 0.7f, BlendMode::Multiply, 0.0f, 0.0f));
+            CHECK(t.same(0, 0, kGlW, kGlH, 3));
+            t.draw(list(filters, 0.7f, BlendMode::Normal, 0.3f, 0.0f));
+            CHECK(t.same(180, 130, 300, 300, 6)); // sampled at an angle
+        }
+    t.gl.set_gpu_effects(true);
+    uint64_t painted = t.gl.layers_painted();
+    for (int i = 0; i < 40; ++i) {
+        t.draw(list({op(K::Blur, 2.0f + static_cast<float>(i) * 0.7f)}, 1.0f, BlendMode::Normal, 0.0f, 7.0f));
+        CHECK(t.same(0, 0, kGlW, kGlH, 3));
+    }
+    CHECK(t.gl.layers_painted() - painted == 1);
+    // Left to itself it starts in C++, which paints the layer for each sigma, and goes over to shaders
+    GlRenderer fresh;
+    CHECK(fresh.init());
+    int frames = 0;
+    for (uint64_t before = ~0ull; before != fresh.layers_painted() && frames < 3000; ++frames) {
+        before = fresh.layers_painted();
+        fresh.render(list({op(K::Blur, 2.0f + static_cast<float>(frames) * 0.01f)}, 1.0f, BlendMode::Normal, 0.0f, 9.0f), t.fonts, kGlW, kGlH);
+    }
+    CHECK(frames > 1 && frames < 3000);
+    fresh.shutdown();
+    // Results that do not fit into the limit of the library: drawn through C++, not left out
+    painted = t.gl.layers_painted();
+    DisplayList many;
+    for (int i = 0; i < 260; ++i) {
+        many.cmds.push_back(layer_cmd(1.0f, BlendMode::Normal, {op(K::Blur, 1.0f + static_cast<float>(i % 7) * 0.1f)}));
+        DisplayList::fill_rect_into(many.cmds, {static_cast<float>(i), 20, 300, 300}, Color::rgba(static_cast<uint8_t>(i), 90, 20, 120));
+        DisplayList::pop_layer_into(many.cmds);
+    }
+    t.draw(many);
+    CHECK(t.same(0, 0, kGlW, kGlH, 8)); // 260 roundings on top of each other
+    CHECK(t.gl.layers_painted() - painted > 260);
 }
 
 void test_gl_elliptical_radii(Both& t) {
@@ -3423,6 +3498,7 @@ void test_use_of_files() {
 
 void run_gfx_tests() {
     with_gl([](Both& t) { // first, before anything starts threads
+        t.gl.set_gpu_effects(true); // also where C++ is faster, as with OpenGL in software here
         test_gl_images(t);
         test_gl_gradients(t);
         test_gl_huge_blur(t);
@@ -3433,6 +3509,7 @@ void run_gfx_tests() {
         test_gl_elliptical_radii(t);
         test_gl_same_shapes(t);
         test_gl_backdrop(t);
+        test_gl_filtered_layers(t);
         test_gl_partial_upload(t);
     });
     test_gradient_page();

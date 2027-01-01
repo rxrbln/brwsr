@@ -4,6 +4,8 @@
 
 #include "gfx/shape_math.h"
 
+#include "gfx/blur.h"
+
 namespace brwsr {
 
 Rect snap_rect(const Rect& r) {
@@ -151,14 +153,6 @@ std::vector<std::vector<RingPoint>> rounded_border_dashes(const Rect& r, const C
     return dashes;
 }
 
-float erf_approx(float x) {
-    const float a = std::fabs(x);
-    const float t = 1.0f + a * (0.278393f + a * (0.230389f + a * (0.000972f + a * 0.078108f)));
-    const float t2 = t * t;
-    const float v = 1.0f - 1.0f / (t2 * t2);
-    return x < 0.0f ? -v : v;
-}
-
 bool shadow_visible(float w, float h, float blur, float alpha255) {
     const float norm = 0.79788456f / std::max(blur, 1e-3f); // 1 / (sigma * sqrt(2 * pi))
     return alpha255 * std::min(1.0f, w * norm) * std::min(1.0f, h * norm) >= 0.5f;
@@ -169,8 +163,8 @@ float shadow_coverage(float px, float py, float hx, float hy, const CornerRadii&
     if (sigma < 0.5f) return std::clamp(0.5f - sd_rounded_box(px, py, hx, hy, radii), 0.0f, 1.0f);
     const float inv = 0.70710678f / sigma;
     if (radii.max_radius() < 0.5f) {
-        return 0.25f * (erf_approx((hx - px) * inv) + erf_approx((hx + px) * inv)) *
-                       (erf_approx((hy - py) * inv) + erf_approx((hy + py) * inv));
+        return 0.25f * (gfx::erf_approx((hx - px) * inv) + gfx::erf_approx((hx + px) * inv)) *
+                       (gfx::erf_approx((hy - py) * inv) + gfx::erf_approx((hy + py) * inv));
     }
     // Integrates the horizontal profile over the rows that reach this pixel.
     constexpr int kRows = 8;
@@ -178,10 +172,10 @@ float shadow_coverage(float px, float py, float hx, float hy, const CornerRadii&
     const float step = (hi - lo) / kRows;
     if (step <= 1e-4f) return 0.0f;
     float acc = 0.0f;
-    float below = erf_approx((lo - py) * inv);
+    float below = gfx::erf_approx((lo - py) * inv);
     for (int k = 0; k < kRows; ++k) {
         const float y0 = lo + step * static_cast<float>(k);
-        const float above = erf_approx((y0 + step - py) * inv);
+        const float above = gfx::erf_approx((y0 + step - py) * inv);
         const float ym = y0 + step * 0.5f;
         // From the middle to the edge in this row; of the two corners of a side only one is there
         const auto reach = [&](float rx, float ry, float y) {
@@ -190,7 +184,7 @@ float shadow_coverage(float px, float py, float hx, float hy, const CornerRadii&
         };
         const float ext_l = std::min(reach(radii.tl, radii.tl_y, -ym), reach(radii.bl, radii.bl_y, ym));
         const float ext_r = std::min(reach(radii.tr, radii.tr_y, -ym), reach(radii.br, radii.br_y, ym));
-        acc += (above - below) * (erf_approx((ext_r - px) * inv) + erf_approx((ext_l + px) * inv));
+        acc += (above - below) * (gfx::erf_approx((ext_r - px) * inv) + gfx::erf_approx((ext_l + px) * inv));
         below = above;
     }
     return std::clamp(acc * 0.25f, 0.0f, 1.0f);

@@ -72,7 +72,7 @@ void drop_shadow(uint8_t* px, int w, int h, const FilterOp& op, float scale) {
     auto offset = [scale](float v) { return static_cast<int>(std::round(std::clamp(v * scale, -1e8f, 1e8f))); };
     const int dx = offset(op.dx), dy = offset(op.dy);
     // Room for content that moves out of the buffer but still blurs back into it.
-    const int m = std::min(blur_margin(op.amount * scale), std::max(w, h));
+    const int m = std::min(gfx::blur_reach(op.amount * scale), std::max(w, h));
     const int left = std::clamp(-dx, 0, m), top = std::clamp(-dy, 0, m);
     const int aw = w + left + std::clamp(dx, 0, m), ah = h + top + std::clamp(dy, 0, m);
     std::vector<uint8_t> a(static_cast<size_t>(aw) * static_cast<size_t>(ah));
@@ -81,7 +81,7 @@ void drop_shadow(uint8_t* px, int w, int h, const FilterOp& op, float scale) {
         for (int x = std::max(0, left + dx); x < std::min(aw, w + left + dx); ++x)
             a[static_cast<size_t>(y) * static_cast<size_t>(aw) + static_cast<size_t>(x)] = from[static_cast<size_t>(x - left - dx) * 4u];
     }
-    gaussian_blur(a.data(), aw, ah, 1, op.amount * scale, op.amount * scale);
+    gfx::blur(gfx::Surface::memory(a.data(), aw, ah, gfx::Format::A8), {op.amount * scale, op.amount * scale, gfx::Edge::Zero});
     const uint8_t straight[4] = {op.color.r, op.color.g, op.color.b, op.color.a};
     uint8_t c[4];
     premultiply_px(straight, c);
@@ -159,9 +159,9 @@ void blend_color(const float* b, const float* s, BlendMode mode, float* o) {
 float filter_outset(const FilterList& filters) {
     float out = 0.0f;
     for (const FilterOp& f : filters) {
-        if (f.kind == FilterOp::Kind::Blur) out += static_cast<float>(blur_margin(f.amount));
+        if (f.kind == FilterOp::Kind::Blur) out += static_cast<float>(gfx::blur_reach(f.amount));
         else if (f.kind == FilterOp::Kind::DropShadow)
-            out += static_cast<float>(blur_margin(f.amount)) + std::min(std::ceil(std::max(std::fabs(f.dx), std::fabs(f.dy))), 1e8f);
+            out += static_cast<float>(gfx::blur_reach(f.amount)) + std::min(std::ceil(std::max(std::fabs(f.dx), std::fabs(f.dy))), 1e8f);
     }
     return out;
 }
@@ -186,12 +186,38 @@ float total_blur(const FilterList& filters) {
     return std::sqrt(sum);
 }
 
+bool filter_chain(const FilterList& filters, float scale, bool repeat_edge, std::vector<gfx::Effect>& out) {
+    for (const FilterOp& f : filters) {
+        gfx::Matrix m;
+        switch (f.kind) {
+        case FilterOp::Kind::DropShadow:
+            if (repeat_edge) continue; // behind a backdrop, which has no holes
+            return false;
+        case FilterOp::Kind::Blur:
+            if (f.amount * scale > gfx::kNoBlur) out.push_back(gfx::Effect::of(gfx::Blur{f.amount * scale, f.amount * scale, repeat_edge ? gfx::Edge::Repeat : gfx::Edge::Zero}));
+            continue;
+        case FilterOp::Kind::Opacity:
+            m.m[18] = f.amount;
+            break;
+        default: {
+            const ColorMatrix c = color_matrix(f);
+            for (size_t k = 0; k < 3; ++k) {
+                std::copy(c.m + k * 3, c.m + k * 3 + 3, m.m + k * 5);
+                m.m[k * 5 + 4] = c.bias;
+            }
+        }
+        }
+        out.push_back(gfx::Effect::of(m));
+    }
+    return true;
+}
+
 void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale, bool repeat_edge) {
     const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
     for (const FilterOp& f : filters) {
         switch (f.kind) {
         case FilterOp::Kind::Blur:
-            gaussian_blur(px, w, h, 4, f.amount * scale, f.amount * scale, repeat_edge);
+            gfx::blur(gfx::Surface::memory(px, w, h, gfx::Format::Rgba8), {f.amount * scale, f.amount * scale, repeat_edge ? gfx::Edge::Repeat : gfx::Edge::Zero});
             break;
         case FilterOp::Kind::DropShadow:
             drop_shadow(px, w, h, f, scale);

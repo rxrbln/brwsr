@@ -323,7 +323,7 @@ void draw_backdrop(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii) {
     const IClip area = sf.clip().intersect(pixel_bounds(r));
     if (area.empty()) return;
     // CSS samples only inside the element, repeating its edge pixels.
-    const int m = blur_margin(sigma);
+    const int m = gfx::blur_reach(sigma);
     const IClip box = pixel_bounds(r).intersect({0, 0, sf.w, sf.h});
     const IClip src = box.intersect({area.x0 - m, area.y0 - m, area.x1 + m, area.y1 + m});
     const int bw = src.x1 - src.x0, bh = src.y1 - src.y0;
@@ -332,7 +332,7 @@ void draw_backdrop(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii) {
         std::memcpy(buf.data() + static_cast<size_t>(y) * bw * 4u,
                     sf.px_row(src.y0 + y) + static_cast<size_t>(src.x0) * 4u, static_cast<size_t>(bw) * 4u);
     if (cmd.layer) apply_filters(buf.data(), bw, bh, cmd.layer->filters, sf.scale, true);
-    else gaussian_blur(buf.data(), bw, bh, 4, sigma, sigma, true);
+    else gfx::blur(gfx::Surface::memory(buf.data(), bw, bh, gfx::Format::Rgba8), {sigma, sigma, gfx::Edge::Repeat});
 
     const CornerRadii cr = radii.fitted(r.w, r.h);
     const RClip shape = rounded_shape(r, cr);
@@ -1374,7 +1374,7 @@ void SoftwareRenderer::render_area(const DisplayList& dl, const DisplayIndex& in
 }
 
 bool SoftwareRenderer::render_layer(const std::vector<DrawCmd>& cmds, const DisplayIndex& index, size_t push,
-                                    FontEngine& fonts, float scale, const Rect& visible, LayerBitmap& out) {
+                                    FontEngine& fonts, float scale, const Rect& visible, LayerBitmap& out, bool filters) {
     const GroupInfo* g = index.group_at(push);
     if (!g || !cmds[push].layer || visible.empty() || !(scale > 0.0f)) return false;
     const IClip px = pixel_bounds({visible.x * scale, visible.y * scale, visible.w * scale, visible.h * scale});
@@ -1386,7 +1386,7 @@ bool SoftwareRenderer::render_layer(const std::vector<DrawCmd>& cmds, const Disp
     Interpreter in(cmds, index, fonts);
     in.set_plain_layer(cmds[push].layer.get());
     in.run(out.rgba.data(), out.w, out.h, {0, 0, out.w, out.h}, scale,
-           static_cast<float>(-px.x0), static_cast<float>(-px.y0), push, g->end + 1);
+           static_cast<float>(-px.x0), static_cast<float>(-px.y0), filters ? push : push + 1, filters ? g->end + 1 : g->end);
     return true;
 }
 

@@ -17,7 +17,7 @@ USE_OPENSSL  ?= 1
 USE_RIVR_JS  ?= 1
 
 CORE_SRC := \
-	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc krnl/lib/encoding/encoding.cc \
+	src/core/color.cc src/core/css_math.cc src/core/encoding.cc src/core/file_name.cc krnl/lib/encoding/encoding.cc krnl/lib/gfx/blur.cc krnl/lib/gfx/matrix.cc krnl/lib/gfx/gl.cc \
 	src/core/url.cc \
 	src/net/tls.cc \
 	src/net/http2.cc \
@@ -48,7 +48,7 @@ CORE_SRC := \
 	src/gfx/svg_filter.cc \
 	src/gfx/paint.cc src/gfx/form_controls.cc src/gfx/text_lines.cc \
 	src/gfx/sw_raster.cc \
-	src/gfx/blur.cc src/gfx/glyph_units.cc \
+	src/gfx/glyph_units.cc \
 	src/gfx/display_index.cc src/gfx/matrix.cc \
 	src/gfx/gradient_ramp.cc \
 	src/gfx/path_raster.cc \

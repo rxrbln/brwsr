@@ -6,6 +6,7 @@
 
 #include "core/color.h"
 #include "gfx/display_list.h"
+#include "gfx/gpu.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -24,7 +25,6 @@ struct CssFilterParams {
     float invert         = 0.0f; // 0..1 (0 = identity)
     float opacity        = 1.0f; // 0..1 (1 = identity)
 
-    static CssFilterParams of(const FilterOp& op); // a colour function
     bool is_identity() const;
 
     // Builds column-major 4x4 color matrix (mat16) + 4-component additive bias (bias4)
@@ -116,14 +116,26 @@ public:
 
     // 5. backdrop-filter
     // Filters what is in the framebuffer under `r`, given in window pixels, as far as `clip` shows it.
-    // `scale` converts px to pixels; opacity() and drop-shadow() do nothing here.
+    // `scale` converts px to pixels; drop-shadow() does nothing here. Without the effects of krnl/lib/gfx it goes through memory.
     bool draw_backdrop(Rect r, const Rect& clip, const FilterList& filters, float scale, CornerRadii radii, float opacity);
 
     // 6. Zero-Readback GPU WebGL / Canvas / External Texture Layer Compositor
     bool draw_gpu_texture_quad(const GpuTextureQuadParams& params);
 
     // Draws a premultiplied texture with a CSS blend mode against what is in the framebuffer.
-    bool draw_blended_quad(uint32_t tex_id, Rect r, float opacity, BlendMode mode);
+    bool draw_blended_quad(uint32_t tex_id, Rect r, float opacity, BlendMode mode,
+                           float u0 = 0.0f, float v0 = 0.0f, float u1 = 1.0f, float v1 = 1.0f);
+
+    // Filters of a layer, whose premultiplied content is a texture of w x h pixels; stays on the GPU. `area`, in its pixels, may
+    // reach beyond it. False if that has to be done in C++. The caller releases `out`.
+    bool filter_texture(uint32_t tex_id, int w, int h, const FilterList& filters, float scale, const gfx::Area& area, gfx::Image& out);
+    void release_filtered(gfx::Image& image);
+    bool draw_filtered(const gfx::Image& image, Rect r, float opacity, BlendMode mode);
+    // False if the context is not able to, or so little was filtered so far that making the shaders would take longer
+    bool has_effects();
+    void add_filter_time(double ms); // in C++ for this window
+    // At once by shaders, or always by C++, to compare
+    void set_effects(bool on);
 
     // 7. GPU Glyph Atlas Text Shader (batched streaming VBO pass)
     bool draw_glyph_quads(uint32_t atlas_tex_id, const GpuGlyphQuad* quads, size_t count,
