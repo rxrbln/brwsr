@@ -3964,6 +3964,16 @@ JSVal call_onerror(JSRuntime& rt, JSVal fn, JSVal window, JSObject* ev) {
     return ret;
 }
 
+// Compilation of WebAssembly modules on other threads
+struct ModuleJobs {
+    std::mutex mutex;
+    std::condition_variable done;
+    static ModuleJobs& get() {
+        static ModuleJobs* const jobs = new ModuleJobs; // threads may end after the last engine
+        return *jobs;
+    }
+};
+
 // The console line of an error that nobody took; err is rooted by the caller
 void print_uncaught(JSRuntime& rt, const std::string& message, JSVal err) {
     std::string stack_str;
@@ -26879,7 +26889,12 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     };
     st->rt->hostMarkData = &st->bridge;
     st->rt->hostScheduleAsync = [](std::function<void()> work, void*) {
-        global_thread_pool().submit(std::move(work));
+        global_thread_pool().submit([work = std::move(work)] {
+            work();
+            ModuleJobs& jobs = ModuleJobs::get();
+            { const std::lock_guard lock(jobs.mutex); }
+            jobs.done.notify_all();
+        });
     };
     st->rt->hostScheduleAsyncData = nullptr;
     st->bridge.engine = &state;
@@ -28621,6 +28636,20 @@ bool poll_fetches(JSRuntime& rt, DomBridge& br, int wait_ms, double* patience = 
     return go_on;
 }
 
+void wait_for_module(const JSRuntime& rt, double ms) {
+    ModuleJobs& jobs = ModuleJobs::get();
+    std::unique_lock lock(jobs.mutex);
+    jobs.done.wait_for(lock, std::chrono::duration<double, std::milli>(ms), [&] { return rt.hasReadyWasmAsync(); });
+}
+
+void take_modules(JSRuntime& rt, DomBridge& br) {
+#ifdef RIVR_JS_WASM
+    const ScopedExecDeadline task(rt);
+    drainWasmAsyncJobs(&rt);
+    if (!br.detached) drain_microtasks_safe(rt);
+#endif
+}
+
 // How long virtual time may stand still for the requests on the wire; 0 = nothing to wait for
 double fetch_wait_ms(const DomBridge& br, double now) {
     double wait = 0.0;
@@ -28813,15 +28842,15 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
         }
     }
 
-#ifdef RIVR_JS_WASM
     if (rt_ptr->hasReadyWasmAsync()) {
-        drainWasmAsyncJobs(rt_ptr);
+        take_modules(*rt_ptr, br);
+        if (br.detached) return;
     }
-#endif
     double volatile advance_vol = br.virtual_time ? std::max(0.0, advance_ms) : 0.0;
     // Zero-cost idle fast path: skip clock/syscall/setjmp work when completely idle
     if (br.websockets.empty() && rt_ptr->timers.empty() && rt_ptr->microtasks.empty() &&
-        rt_ptr->nextTicks.empty() && br.dirty_webgl_nodes.empty() && !frame_is_due(br) && br.fetch_waiters.empty()) {
+        rt_ptr->nextTicks.empty() && br.dirty_webgl_nodes.empty() && !frame_is_due(br) && br.fetch_waiters.empty() &&
+        !(br.virtual_time && rt_ptr->hasPendingWasmAsync())) {
         advance_clock(*rt_ptr, br, advance_vol);
         return;
     }
@@ -28894,7 +28923,7 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
 
     // Fire due timers via O(1) min-heap peek / O(log N) pop with bounded interactive budgets.
     // In virtual time the clock then moves to the next timer or frame, until `advance` is used up;
-    // while requests are on the wire it runs at real speed and the tick waits for them.
+    // while requests are on the wire or modules are compiled it runs at real speed and the tick waits for them.
     {
         constexpr int kMaxTimersPerTick = 128;
         const double tick_start_ms = vmNowMs();
@@ -28910,6 +28939,12 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 --fired; // the callbacks of a waiting tick are limited by time only
                 if (!poll_fetches(rt, br, 0) || br.detached) break;
             }
+            const bool compiling = br.virtual_time && rt.hasPendingWasmAsync();
+            if (compiling && rt.hasReadyWasmAsync()) {
+                --fired;
+                take_modules(rt, br);
+                continue;
+            }
             const bool frames = br.virtual_time && run_frames && frame_is_due(br);
             if (frames && br.next_frame_ms <= now_ms &&
                 (rt.timers.empty() || br.next_frame_ms <= rt.timers.front().fireAtMs)) {
@@ -28921,6 +28956,11 @@ static void tick_runtime(DomBridge& br, double advance_ms, int64_t budget_ms, bo
                 double due = rt.timers.empty() ? std::numeric_limits<double>::infinity() : rt.timers.front().fireAtMs;
                 if (frames) due = std::min(due, br.next_frame_ms);
                 const double wait = std::max(0.0, due - now_ms);
+                if (compiling) {
+                    wait_for_module(rt, std::min({wait, fetch_wait > 0.0 ? 5.0 : wait, loop_deadline - now_ms}));
+                    --fired;
+                    continue;
+                }
                 if (fetch_wait > 0.0) {
                     const bool go_on = poll_fetches(rt, br, static_cast<int>(std::ceil(std::min({wait, fetch_wait, loop_deadline - now_ms}))), &br.engine->fetch_patience_ms);
                     if (!go_on) break;

@@ -1453,10 +1453,23 @@ void test_unhandled_rejections() {
     CHECK(text.find("quiet") == std::string::npos && text.find("taken") == std::string::npos);
 }
 
+// Virtual time does not run on while other threads compile a module
+void test_module_in_virtual_time() {
+    Page p("<body></body>");
+    p.eval("const nops = 4 << 20, size = n => [n & 127 | 128, n >> 7 & 127 | 128, n >> 14 & 127 | 128, n >> 21];"
+           "const wasm = new Uint8Array(nops + 30).fill(1);"
+           "wasm.set([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, ...size(nops + 7), 1, ...size(nops + 2), 0]);"
+           "wasm[wasm.length - 1] = 0x0b; var done = [];"
+           "WebAssembly.instantiate(wasm).then(r => done.push('module ' + (r.instance instanceof WebAssembly.Instance)), e => done.push(String(e))); 0");
+    p.js.tick_timers(20.0);
+    CHECK(p.expect("done.join()", "module true"));
+}
+
 void run_jsrt_tests() {
     test_listener_time();
     test_script_time();
     test_unhandled_rejections();
+    test_module_in_virtual_time();
     test_script_errors();
     test_form_into_new_frame();
     test_random_differs_between_starts();
