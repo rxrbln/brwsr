@@ -34,6 +34,7 @@ struct InlineRun {
     FontFamily  font_family = FontFamily::Sans;
     std::shared_ptr<const FontFamilyList> font_families;
     float       letter_spacing = 0.0f;
+    float       hang = 0.0f;     // width of the spaces at the end of a line that do not count
     TextLines   lines;
     bool        visible = true;
 
@@ -140,6 +141,7 @@ void move_boxes(const std::vector<BoxMove>& moves);
 void clear_svg_raster_cache();
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts); // in px
+std::string apply_text_transform(std::string s, TextTransform tt);
 float measure_run(std::string_view text, const InlineRun& run, FontEngine& fonts); // width of text in the style of the run
 float normal_line_height(const ComputedStyle& st, FontEngine& fonts);
 float normal_line_height(const FontMetrics& m);

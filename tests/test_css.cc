@@ -5435,6 +5435,57 @@ rgba(0, 0, 0, 0)
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// The text of fields has the font, spacing, case, alignment and indent of its style, a textarea breaks its lines
+void test_field_text() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0}input,textarea{display:block;box-sizing:content-box;margin:0;border:0;padding:0;width:200px;height:20px;font:16px/20px Arial}</style>
+        <input id=plain value="Find it"><input id=font value="Find it" style="font-weight:700;font-style:italic;letter-spacing:3px;text-transform:uppercase">
+        <input id=center value="Find it" style="text-align:center"><input id=right value="Find it" style="text-align:right"><input id=indent value="Find it" style="text-indent:36px">
+        <style>#hint::placeholder{font-style:italic;font-size:12px;text-transform:uppercase}</style><input id=hint placeholder="Find it"><input id=secret type=password value="a&#x0308;b">
+        <input id=go type=submit value="Find it" style="width:auto;text-indent:36px;text-transform:uppercase"><input id=long value="The quick brown fox jumps over the lazy dog">
+        <textarea id=area style="height:100px">The quick brown fox jumps over the lazy dog
+
+end</textarea><textarea id=off wrap=off style="height:40px">The quick brown fox jumps over the lazy dog</textarea><textarea id=tail style="height:60px;text-align:right">averyveryveryverylongwordwithoutspaces</textarea><textarea id=hang style="width:160px;height:60px;text-align:right">The quick brown fox averyveryverylongwordhere a</textarea>)_", Url::parse("https://fields.test/"));
+    b.update();
+    auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
+    auto run = [&](const char* id) { const LayoutBox* f = box(id); return f->inline_runs.empty() ? InlineRun{} : f->inline_runs[0]; };
+    auto near = [](float a, float c) { return std::fabs(a - c) < 1.0f; };
+    const float w = run("plain").rect.w;
+    CHECK(run("plain").text == "Find it" && near(run("plain").rect.x, 0.0f) && w > 30.0f);
+    CHECK(run("font").text == "FIND IT" && run("font").font_weight == 700 && run("font").font_italic && run("font").letter_spacing == 3.0f);
+    CHECK(near(run("center").rect.x, 100.0f - w * 0.5f) && near(run("right").rect.x, 200.0f - w) && near(run("indent").rect.x, 36.0f));
+    CHECK(run("hint").text == "FIND IT" && run("hint").font_italic && run("hint").font_size == 12.0f);
+    CHECK(run("secret").text == "\xE2\x80\xA2\xE2\x80\xA2");
+    CHECK(run("go").text == "FIND IT" && near(run("go").rect.x, 36.0f) && near(box("go")->border_box.w, 36.0f + run("go").rect.w));
+    CHECK(box("long")->inline_runs.size() == 1);
+    std::vector<float> lines;
+    for (const InlineRun& r : box("area")->inline_runs) {
+        CHECK(r.rect.x + r.rect.w <= 201.0f);
+        if (lines.empty() || lines.back() != r.rect.y) lines.push_back(r.rect.y);
+    }
+    CHECK(lines.size() == 3 && near(lines[1] - lines[0], 20.0f) && near(lines[2] - lines[1], 40.0f));
+    CHECK(box("off")->inline_runs.size() == 1 && box("tail")->inline_runs.size() == 2);
+    CHECK(near(box("hang")->scroll_w, 160.0f)); // spaces at the end of a line do not scroll
+    CHECK(near(box("tail")->inline_runs.back().rect.x + box("tail")->inline_runs.back().rect.w, 200.0f));
+
+    // The caret goes where the click was, and is drawn there
+    struct { const char* id; float x, y; size_t at; float caret; } const clicks[] = {
+        {"plain", 1, 5, 0, 0}, {"plain", 190, 5, 7, w}, {"center", 5, 5, 0, 100.0f - w * 0.5f}, {"right", 199, 5, 7, 200}, {"indent", 10, 5, 0, 36},
+        {"hint", 90, 5, 0, 0}, {"secret", 190, 5, 4, -1}, {"area", 1, 5, 0, 0}, {"area", 1, 45, 44, 0}, {"area", 1, 65, 45, 0}, {"area", 190, 65, 48, -1}, {"area", 190, 95, 48, -1}};
+    for (const auto& c : clicks) {
+        const Rect r = box(c.id)->border_box;
+        b.click_at(static_cast<int>(r.x + c.x), static_cast<int>(r.y + c.y));
+        b.update();
+        const size_t at = b.document()->get_element_by_id(c.id)->caret;
+        const LayoutBox* f = box(c.id);
+        const Rect caret = f->marks ? f->marks->caret : Rect{};
+        const bool ok = at == c.at && caret.w > 0.0f && (c.caret < 0.0f || near(caret.x, std::min(c.caret, 198.5f)) || near(caret.x, c.caret));
+        if (!ok) std::fprintf(stderr, "  %s %g,%g: %zu %g, not %zu %g\n", c.id, c.x, c.y, at, caret.x, c.at, c.caret);
+        CHECK(ok);
+        if (std::string_view(c.id) == "area") CHECK(near(caret.y - r.y, c.y < 20 ? 1.0f : c.y < 60 ? 41.0f : 61.0f));
+    }
+}
+
 // Text in a slot has the style of the slot
 void test_slotted_text() {
     Browser b(1280, 744, true);
@@ -5837,6 +5888,7 @@ void run_css_tests() {
     test_indent_by_content();
     test_pseudo_inheritance();
     test_slotted_text();
+    test_field_text();
     test_length_functions();
     test_svg_attribute_painting();
     test_top_layer();

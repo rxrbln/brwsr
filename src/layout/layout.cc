@@ -501,6 +501,8 @@ std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
     return svg_node && svg_node->is_element() ? SvgCloner(svg_node->owner_doc).clone(svg_node) : nullptr;
 }
 
+} // namespace
+
 std::string apply_text_transform(std::string s, TextTransform tt) {
     if (tt == TextTransform::None) return s;
     bool word_start = true;
@@ -517,6 +519,8 @@ std::string apply_text_transform(std::string s, TextTransform tt) {
     }
     return s;
 }
+
+namespace {
 
 struct FloatRect {
     float x, y, w, h;
@@ -1907,6 +1911,26 @@ struct LayoutCtx {
         return label;
     }
 
+    // The label of an input button, on one line
+    void layout_button_text(LayoutBox& box, const Node* node, float x, float y, float w) {
+        LayoutBox block;
+        ComputedStyle inner;
+        for (ComputedStyle* to : {&block.style, &inner}) {
+            inherit_style(*to, box.style);
+            to->white_space = WhiteSpace::Pre;
+        }
+        block.style.display = Display::Block;
+        inner.content = button_label(node);
+        inner.has_content = true;
+        if (!inner.content.empty()) layout_inline_group(block, {{node, &inner}}, x, y, std::max(1.0f, w));
+        for (InlineRun& run : block.inline_runs) {
+            run.node = node;
+            box.inline_runs.push_back(std::move(run));
+        }
+        box.content_box.h = line_height_of(box.style);
+    }
+
+
     struct LineItem {
         InlinePiece::Kind kind = InlinePiece::Kind::Text;
         InlinePiece* piece = nullptr;
@@ -2373,7 +2397,7 @@ struct LayoutCtx {
                 if (line[i].kind == Kind::Box) break;
                 if (!line[i].is_text()) continue;
                 const size_t n = hanging_spaces(line[i]);
-                hang += static_cast<float>(n) * line[i].space_w;
+                hang += line[i].run.hang = static_cast<float>(n) * line[i].space_w;
                 spaces -= static_cast<std::ptrdiff_t>(n);
                 if (n < line[i].run.text.size()) break;
             }
@@ -6050,7 +6074,6 @@ struct LayoutCtx {
         box->dom_order = order_of(node);
         resolve_edges(*box, containing_w);
 
-
         float border_w = 0.0f;
         const float horiz_pb = box->pad_l + box->pad_r + st.border_left + st.border_right;
         const float vert_pb = box->pad_t + box->pad_b + st.border_top + st.border_bottom;
@@ -6261,28 +6284,11 @@ struct LayoutCtx {
                 for (std::string& label : labels) {
                     InlineRun r;
                     r.node = node;
-                    r.text = std::move(label);
+                    r.text = apply_text_transform(std::move(label), st.text_transform);
                     r.rect = {content_x + inset, label_y, std::max(0.0f, content_w - select_room(node, st)), lh};
                     label_y += row_h;
                     if (r.text.empty()) continue;
                     r.color = st.color;
-                    r.font_size = st.font_size;
-                    r.font_family = st.font_family;
-                    r.font_families = st.font_families;
-                    r.visible = st.visible;
-                    box->inline_runs.push_back(std::move(r));
-                }
-                box->content_box.h = rows > 0 ? row_h * static_cast<float>(rows) : lh + (menu ? 2.0f : 0.0f);
-            } else {
-                const bool is_btn = (node->tag == "input" &&
-                                     (ascii_ieq(type, "submit") || ascii_ieq(type, "button") || ascii_ieq(type, "reset")));
-                const auto add_text = [&](std::string text, const Rect& rect, Color color) {
-                    if (text.empty()) return;
-                    InlineRun r;
-                    r.node = node;
-                    r.text = std::move(text);
-                    r.rect = rect;
-                    r.color = color;
                     r.font_size = st.font_size;
                     r.font_weight = st.font_weight;
                     r.font_italic = st.font_italic;
@@ -6291,28 +6297,34 @@ struct LayoutCtx {
                     r.font_families = st.font_families;
                     r.visible = st.visible;
                     box->inline_runs.push_back(std::move(r));
-                };
-                if (is_btn) {
-                    const float lh = line_height_of(st);
-                    add_text(button_label(node), {content_x, content_y, content_w, lh}, st.color);
-                    box->content_box.h = lh;
-                    return;
                 }
+                box->content_box.h = rows > 0 ? row_h * static_cast<float>(rows) : lh + (menu ? 2.0f : 0.0f);
+            } else {
+                if (is_input_button(node)) return layout_button_text(*box, node, content_x, content_y, content_w);
                 const bool area = node->tag == "textarea";
                 const FieldText field(*node, st, fonts, content_w);
-                Color text_col = st.color;
-                if (field.placeholder) {
-                    const ComputedStyle* own = st.placeholder_style.get();
-                    text_col = own ? own->color : kPlaceholderColor;
-                    if (own) text_col.a = static_cast<uint8_t>(std::lround(static_cast<float>(text_col.a) * (own->visible ? own->opacity : 0.0f)));
-                }
+                const ComputedStyle& shown = field.style();
+                Color text_col = shown.color;
+                if (field.placeholder && &shown == &st) text_col = kPlaceholderColor;
+                else if (field.placeholder) text_col.a = static_cast<uint8_t>(std::lround(static_cast<float>(text_col.a) * (shown.visible ? shown.opacity : 0.0f)));
                 // An <input> has no scroll container around its text, which is only as far to the left as it must be
-                const float end = field.lines.empty() ? 0.0f : field.lines[0].w + 2.0f;
-                const float left = area ? 0.0f : std::clamp(node->scroll_left, 0.0f, std::max(0.0f, end - content_w));
-                for (size_t i = 0; i < field.lines.size(); ++i) {
-                    const FieldText::Line& line = field.lines[i];
-                    add_text(field.shown.substr(line.from, line.to - line.from),
-                             {content_x + line.x - left, content_y + static_cast<float>(i) * field.line_h, std::max(content_w - line.x, line.w), field.line_h}, text_col);
+                const float left = area ? 0.0f : std::clamp(node->scroll_left, 0.0f, std::max(0.0f, field.end() + 2.0f - content_w));
+                for (const FieldText::Line& line : field.lines) {
+                    if (line.from == line.to) continue;
+                    const float at = static_cast<float>(&line - field.lines.data()) * field.line_h;
+                    InlineRun r;
+                    r.node = node;
+                    r.text = field.shown.substr(line.from, line.to - line.from);
+                    r.rect = {content_x + line.x - left, content_y + field.top + at, line.w, field.line_h};
+                    r.color = text_col;
+                    r.font_size = shown.font_size;
+                    r.font_weight = shown.font_weight;
+                    r.font_italic = shown.font_italic;
+                    r.letter_spacing = shown.letter_spacing;
+                    r.font_family = shown.font_family;
+                    r.font_families = shown.font_families;
+                    r.visible = st.visible;
+                    box->inline_runs.push_back(std::move(r));
                 }
                 if (node->focused && !node->has_attr("disabled")) {
                     box->marks = std::make_unique<LayoutBox::FieldMarks>();
@@ -6323,7 +6335,7 @@ struct LayoutCtx {
                 // HTML 4.10.11: as high as its rows, whatever it contains
                 float rows = area ? 2.0f : 1.0f;
                 if (area && (!parse_float(node->attr("rows"), rows) || rows < 1.0f)) rows = 2.0f;
-                box->content_box.h = field.line_h * std::floor(rows);
+                box->content_box.h = line_height_of(st) * std::floor(rows);
             }
             }();
         } else if (is_gauge(node)) {
@@ -7513,7 +7525,7 @@ struct Extent {
 // CSS Overflow 2.2: what the content of a box takes up with that of its descendants; boxes without a size take nothing
 void add_overflow(const LayoutBox& box, Extent& to) {
     if (stack_low()) return;
-    for (const InlineRun& run : box.inline_runs) to.add(run.rect);
+    for (const InlineRun& run : box.inline_runs) to.add({run.rect.x, run.rect.y, run.rect.w - run.hang, run.rect.h});
     for (const auto& ch : box.children) {
         const ComputedStyle& st = ch->style;
         if (st.position == Position::Fixed) continue;
@@ -7547,7 +7559,7 @@ void add_overflow(const LayoutBox& box, Extent& to) {
 
 // The places of the children in the flow with their margins; for those a scroller also has its padding at the end
 void add_flow(const LayoutBox& box, const Node* of, Extent& to) {
-    for (const InlineRun& run : box.inline_runs) to.add(run.rect);
+    for (const InlineRun& run : box.inline_runs) to.add({run.rect.x, run.rect.y, run.rect.w - run.hang, run.rect.h});
     for (const auto& ch : box.children) {
         if (ch->inline_fragment || !ch->node || ch->node == of) {
             add_flow(*ch, of, to);
@@ -7752,7 +7764,7 @@ void update_bounds(LayoutBox& b) {
     for (const InlineRun& run : b.inline_runs) {
         const Rect& r = run.rect;
         include(r.x, r.y, r.x + r.w, r.y + r.h);
-        if (counts && run.visible) reach(r.x + r.w, r.y + r.h);
+        if (counts && run.visible) reach(r.x + r.w - run.hang, r.y + r.h);
     }
     for (const auto& ch : b.children) {
         const Rect& v = ch->visual_bounds;

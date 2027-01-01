@@ -21,16 +21,22 @@ size_t utf8_codepoint_count(std::string_view s) {
 }
 
 FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fonts, float width)
-    : _st(st), _fonts(fonts), _value(field.get_control_value()) {
-    line_h = used_line_height(st, fonts);
-    placeholder = _value.empty();
-    _masked = !placeholder && field.tag == "input" && input_type(field) == InputType::Password;
-    if (placeholder) shown = std::string(field.attr("placeholder"));
-    else if (_masked) shown.assign(utf8_codepoint_count(_value), '*');
-    else shown = _value;
-
+    : _value(field.get_control_value()), _st(_value.empty() && st.placeholder_style ? *st.placeholder_style : st), _fonts(fonts) {
     const bool many = field.tag == "textarea";
-    const bool wraps = many && st.white_space != WhiteSpace::Pre && st.white_space != WhiteSpace::NoWrap && !ascii_ieq(field.attr("wrap"), "off");
+    line_h = used_line_height(_st, fonts);
+    _caret_h = &_st == &st ? line_h : used_line_height(st, fonts);
+    if (!many) top = std::floor((_caret_h - line_h) * 0.5f);
+    _indent = _st.text_indent.resolve(width, _st.font_size, _st.font_size, 0.0f, 0.0f);
+    placeholder = _value.empty();
+    const bool masked = !placeholder && field.tag == "input" && input_type(field) == InputType::Password;
+    if (placeholder) shown = std::string(field.attr("placeholder"));
+    else if (!masked) shown = _value;
+    else for (size_t i = 0; i < _value.size(); i = next_grapheme(_value, i)) shown += "\xE2\x80\xA2";
+    if (placeholder && !many) shown.erase(std::remove_if(shown.begin(), shown.end(), [](char c) { return c == '\n' || c == '\r'; }), shown.end());
+    if (!masked) shown = apply_text_transform(std::move(shown), _st.text_transform);
+    _changed = !placeholder && shown != _value;
+
+    const bool wraps = many && _st.white_space != WhiteSpace::Pre && _st.white_space != WhiteSpace::NoWrap && !ascii_ieq(field.attr("wrap"), "off");
     for (size_t from = 0;;) {
         const size_t nl = many ? shown.find('\n', from) : std::string::npos;
         const size_t to = nl == std::string::npos ? shown.size() : nl;
@@ -39,8 +45,10 @@ FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fon
         if (nl == std::string::npos) break;
         from = nl + 1;
     }
-    const float part = st.text_align == TextAlign::Center ? 0.5f : st.text_align == TextAlign::Right ? 1.0f : 0.0f;
+    const float part = _st.text_align == TextAlign::Center ? 0.5f : _st.text_align == TextAlign::Right ? 1.0f : 0.0f;
     for (Line& line : lines) line.x = std::max(0.0f, width - line.w) * part;
+    lines[0].x = _indent + std::max(0.0f, width - _indent - lines[0].w) * part;
+    _empty_x = _indent + std::max(0.0f, width - _indent) * part;
 }
 
 float FieldText::measure(size_t from, size_t to) const {
@@ -51,7 +59,8 @@ float FieldText::measure(size_t from, size_t to) const {
 }
 
 // Spaces at the end of a line hang; a word that is wider than the field is cut between characters
-void FieldText::wrap(size_t from, size_t to, float width) {
+void FieldText::wrap(size_t from, size_t to, float full) {
+    float width = full - (lines.empty() ? _indent : 0.0f);
     std::vector<LineBreak> breaks;
     line_breaks(std::string_view(shown).substr(from, to - from), breaks);
     breaks.push_back({to - from, true});
@@ -66,6 +75,7 @@ void FieldText::wrap(size_t from, size_t to, float width) {
             lines.push_back({start, done, 0.0f, done_w});
             start = done;
             w = 0.0f;
+            width = full;
         }
         if (part > width + 0.01f) {
             for (size_t at = done; at < text_end;) {
@@ -75,6 +85,7 @@ void FieldText::wrap(size_t from, size_t to, float width) {
                     lines.push_back({start, at, 0.0f, w});
                     start = at;
                     w = 0.0f;
+                    width = full;
                 }
                 w += cw;
                 at = next;
@@ -88,21 +99,22 @@ void FieldText::wrap(size_t from, size_t to, float width) {
     lines.push_back({start, to, 0.0f, done_w});
 }
 
+// The place in `to` after as many characters as there are in `from` up to `at`
+static size_t same_place(std::string_view from, size_t at, std::string_view to) {
+    size_t j = 0;
+    for (size_t i = 0; i < at && i < from.size() && j < to.size(); i = next_grapheme(from, i)) j = next_grapheme(to, j);
+    return j;
+}
+
 size_t FieldText::in_shown(size_t pos) const {
     pos = std::min(pos, _value.size());
     if (placeholder) return 0;
-    return _masked ? utf8_codepoint_count(std::string_view(_value).substr(0, pos)) : pos;
+    return _changed ? same_place(_value, pos, shown) : pos;
 }
 
 size_t FieldText::in_value(size_t pos) const {
     if (placeholder) return 0;
-    if (!_masked) return std::min(pos, _value.size());
-    size_t at = 0;
-    for (; pos > 0 && at < _value.size(); --pos) {
-        do ++at;
-        while (at < _value.size() && (static_cast<unsigned char>(_value[at]) & 0xC0) == 0x80);
-    }
-    return at;
+    return _changed ? same_place(shown, pos, _value) : std::min(pos, _value.size());
 }
 
 // The place where a line was wrapped belongs to the next line
@@ -113,7 +125,7 @@ size_t FieldText::line_of(size_t pos) const {
 }
 
 float FieldText::x_of(size_t pos) const {
-    if (placeholder) return 0.0f;
+    if (placeholder) return _empty_x;
     const Line& line = lines[line_of(pos)];
     return line.x + measure(line.from, std::min(in_shown(pos), line.to));
 }
@@ -140,7 +152,7 @@ size_t FieldText::position_at(float x, float y) const {
 }
 
 Rect FieldText::caret(size_t pos) const {
-    return {x_of(pos), static_cast<float>(line_of(pos)) * line_h + 1.0f, 1.5f, std::max(10.0f, line_h - 2.0f)};
+    return {x_of(pos), static_cast<float>(line_of(pos)) * line_h + 1.0f, 1.5f, std::max(10.0f, _caret_h - 2.0f)};
 }
 
 std::vector<Rect> FieldText::marks(size_t from, size_t to) const {
