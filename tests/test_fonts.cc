@@ -911,6 +911,24 @@ void test_fonts_of_forced_layout() {
     }
 }
 
+// A font that has arrived is there for the next script, before the page is drawn for the first time
+void test_fonts_between_scripts() {
+    const Bytes wide = make_font({{'A', 1000, 900, 800}});
+    std::string html = "<!doctype html><style>@font-face{font-family:N;src:url(needed.ttf)}b{font:400 20px N,monospace}</style><b id=b>AAAA</b>"
+                       "<script>const width = () => Math.round(b.getBoundingClientRect().width), first = width(); let seen = 0, asked = 0;</script>";
+    // Each waits a little for the font, until one sees it
+    for (int i = 0; i < 100; ++i)
+        html += "<script>if (!seen) { const x = new XMLHttpRequest(); x.open('GET', 'request?' + ++asked, false); x.send(); const end = Date.now() + 50;"
+                "if (width() === 80) seen = asked; else while (Date.now() < end); }</script>";
+    const FileServer server({{"/needed.ttf", {"font/ttf", std::string(wide.begin(), wide.end())}}});
+    Browser b(600, 300, true);
+    b.load_html(html, Url::parse(server.origin + "/"));
+    std::string out, err;
+    b.js_engine().eval("[first < 80, seen > 1, width()].join()", &out, &err);
+    CHECK(out == "true,true,80");
+    if (out != "true,true,80") std::fprintf(stderr, "  %s %s\n", out.c_str(), err.c_str());
+}
+
 // A file is decoded once for a document, and leaves the memory with it
 void test_font_lifetime() {
     auto font = [](int advance) { return make_font({{'A', advance, advance, 800}, {0x416, advance, advance, 800}}); };
@@ -1614,6 +1632,7 @@ void run_font_tests() {
     test_frame_fonts();
     test_font_policies();
     test_fonts_of_forced_layout();
+    test_fonts_between_scripts();
     test_font_lifetime();
     test_kerning();
     std::fprintf(stderr, "font tests: %d passed, %d failed\n", g_font_pass, g_font_fail);

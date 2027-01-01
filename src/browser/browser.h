@@ -428,11 +428,14 @@ private:
     struct FontLoad {
         std::string key;
         HttpRequest req;
+        std::shared_ptr<const std::atomic<bool>> done = {}; // of a request under way
     };
     std::vector<FontLoad> _requested_fonts; // headless: under way, load_wanted_fonts() waits for them
     void take_wanted_fonts(std::vector<FontLoad>& loads);
     void request_wanted_fonts();
     bool load_wanted_fonts();
+    void take_arrived_fonts();
+    void load_fonts(std::vector<FontLoad>& loads);
     void load_iframes(bool allow_remote = true);
     int64_t load_tick_budget_ms() const;
     bool load_event_delayed() const;

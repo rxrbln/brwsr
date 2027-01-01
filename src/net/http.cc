@@ -3409,6 +3409,7 @@ void HttpClient::async_worker_loop() {
                 st.hop.prefetch = true;
                 (void)run_request(st, tok);
             }
+            job.done->store(true, std::memory_order_release);
             continue;
         }
         if (job.kind == AsyncJobKind::Revalidate) {
@@ -3569,16 +3570,19 @@ void HttpClient::preconnect(const std::string& url) {
 #endif
 }
 
-void HttpClient::prefetch(HttpRequest req) {
+std::shared_ptr<const std::atomic<bool>> HttpClient::prefetch(HttpRequest req) {
+    auto done = std::make_shared<std::atomic<bool>>(true);
     req.report = {}; // the one that uses it tells
 #ifndef BRWSR_KRNL
-    if (!req.url.valid || !is_http_url(req.url)) return;
+    if (!req.url.valid || !is_http_url(req.url)) return done;
     const uint64_t gen = _async_cancel_gen.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lk(_async_mu);
-        if (_async_stop) return;
+        if (_async_stop) return done;
         ensure_async_workers_locked();
+        done->store(false, std::memory_order_relaxed);
         PendingAsync job;
+        job.done = done;
         job.cancel_gen = gen;
         job.req = std::move(req);
         job.req.priority = HttpPriority::Idle;
@@ -3591,6 +3595,7 @@ void HttpClient::prefetch(HttpRequest req) {
 #else
     (void)req;
 #endif
+    return done;
 }
 
 uint64_t HttpClient::enqueue_async(const HttpRequest& req, int max_redirects,
