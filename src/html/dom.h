@@ -234,7 +234,10 @@ struct Node {
     uint32_t form_mark = 0;     // of a control that the parser gave to a <form> that is not around it, and of this form
     uint32_t meta_policies = UINT32_MAX; // of a script or sheet: so many of the <meta> policies came before it, and only they apply
     uint32_t img_announced = 0; // hash of the URL whose load or error event went to this <img>
+    uint32_t img_version = 0;   // of an <img>: goes up with each new source
     bool img_failed = false;    // the picture of this <img> could not be had
+    bool img_settled = false;   // it came or failed: HTMLImageElement.complete
+    bool img_awaited = false;   // by decode()
 
     std::string tag;       // name for Element / DocumentType
     std::string text;      // data for Text / Comment
@@ -509,6 +512,7 @@ struct Document {
     uint32_t policy_count = 0;                    // all that came so far
     std::vector<NodeRef> inserted_media; // <audio> and <video> that came in, or got a <source>, and have to load
     std::vector<NodeRef> removed_media;  // that have to pause
+    std::vector<NodeRef> image_changes;  // <img> with a new source, and those that came into a tree outside of the document
     std::unordered_set<std::string> defined_custom_elements;
     std::string referrer;                 // document.referrer
     AdoptedSheets adopted_sheets;

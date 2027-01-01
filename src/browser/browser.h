@@ -476,7 +476,13 @@ private:
     bool image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req);
     void attach_images(const ResourceScope& scope);
     void collect_svg_files(const ResourceScope& scope);
+    struct SrcsetPick {
+        std::string url;
+        float density = 1.0f;
+    };
+    static SrcsetPick select_source(Node* node, const MediaEnv& menv);
     void collect_images(const ResourceScope& scope);
+    void start_loose_images();
     void collect_visible_images();
     bool wants_update() const;
     void trim_images();
@@ -1099,6 +1105,7 @@ private:
     std::unordered_map<uint32_t, DocumentPolicies> _frame_csps;
     std::unordered_map<uint32_t, Url> _frame_urls; // kept while timers of replaced documents run
     std::unordered_map<uint64_t, PendingImageFetch> _pending_async_images;
+    std::unordered_map<uint32_t, uint64_t> _image_loads; // <img> node of a script to its last fetch
     std::unordered_map<uint64_t, std::string> _pending_async_fonts; // URLs
     std::unordered_map<uint64_t, PendingScriptFetch> _pending_async_scripts;
     std::unordered_map<uint64_t, PendingMediaFetch> _pending_async_media;

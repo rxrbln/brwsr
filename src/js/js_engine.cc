@@ -5406,73 +5406,60 @@ R"JS(
     }
   }
   const _urlOf = (el, name) => _hasAttribute(el, name) ? _H.__brwsr_link_url(el, name) : '';
+  const _decodes = new WeakMap(); // the promises of decode(), each for one source
+  const _hasImageSource = (el) => !!(_getAttribute(el, 'src') || _getAttribute(el, 'srcset')) || !!(el.parentNode && el.parentNode.localName === 'picture');
+  const _settleDecodes = _H.__brwsr_img_settled = (el, ok) => {
+    const list = _decodes.get(el), version = _H.__brwsr_img_state(el, 'version'), rest = [];
+    if (!list) return;
+    for (const d of list) {
+      if (d.version === version && ok === undefined && _hasImageSource(el)) rest.push(d);
+      else if (d.version === version && ok) d.resolve();
+      else d.reject(new G.DOMException('The source image cannot be decoded.', 'EncodingError'));
+    }
+    if (rest.length) _decodes.set(el, rest); else _decodes.delete(el);
+  };
+  const _loadImage = _H.__brwsr_img_start = (el, url) => {
+    const gen = (el._brwsr_img_gen = (el._brwsr_img_gen || 0) + 1);
+    _settleDecodes(el);
+    const res = _H.__brwsr_load_img(el, url);
+    if (Array.isArray(res) && res[1] === -1) return; // on its way: notify_image_loaded() completes it
+    const ok = Array.isArray(res) && !!res[0];
+    _H.__brwsr_img_state(el, 'settle');
+    Promise.resolve().then(() => {
+      if (el._brwsr_img_gen !== gen) return;
+      _settleDecodes(el, ok);
+      try { el.dispatchEvent(_own('Event', ok ? 'load' : 'error')); } catch (_) {}
+    });
+  };
   class HTMLImageElement extends HTMLElement {
     get src() { return _urlOf(this, 'src'); }
     set src(v) {
       const s = (v === null || v === undefined) ? '' : String(v);
       _setAttribute(this, 'src', s);
-      const gen = (this._brwsr_img_gen = (this._brwsr_img_gen || 0) + 1);
-      if (!s) {
-        this._brwsr_img_complete = false;
-        this._brwsr_img_w = 0;
-        this._brwsr_img_h = 0;
-        return;
-      }
-      // The browser selects the source and tells when it is there
-      if (this.isConnected && (this.hasAttribute('srcset') || (this.parentNode && this.parentNode.localName === 'picture'))) {
-        this._brwsr_img_complete = false;
-        this._brwsr_img_w = this._brwsr_img_h = 0;
-        return;
-      }
-      let ok = false;
-      let w = 0, h = 0;
-      if (typeof _H.__brwsr_load_img === 'function') {
-        const res = _H.__brwsr_load_img(this, s);
-        if (Array.isArray(res)) {
-          if (res[1] === -1) {
-            // Remote image fetch queued asynchronously; notify_image_loaded will complete it.
-            this._brwsr_img_complete = false;
-            this._brwsr_img_w = 0;
-            this._brwsr_img_h = 0;
-            return;
-          }
-          ok = !!res[0];
-          w = (res[1] | 0) || 0;
-          h = (res[2] | 0) || 0;
-        }
-      }
-      this._brwsr_img_complete = true;
-      this._brwsr_img_w = ok ? w : 0;
-      this._brwsr_img_h = ok ? h : 0;
-      const self = this;
-      Promise.resolve().then(() => {
-        if (self._brwsr_img_gen !== gen) return;
-        try { self.dispatchEvent(_own('Event', ok ? 'load' : 'error')); } catch (_) {}
-      });
+      _H.__brwsr_img_state(this, 'restart'); // also with the same address
+      // With these the browser selects the source and tells when it is there
+      if (_hasAttribute(this, 'srcset') || (this.parentNode && this.parentNode.localName === 'picture')) _settleDecodes(this);
+      else _loadImage(this, s);
     }
     get complete() {
-      if (this._brwsr_img_complete) return true;
-      if (typeof _H.__brwsr_img_dims === 'function' && _H.__brwsr_img_dims(this)) return true;
-      return !_hasAttribute(this, 'src') || _getAttribute(this, 'src') === '';
+      return (!_getAttribute(this, 'src') && !_getAttribute(this, 'srcset')) || _H.__brwsr_img_state(this, 'settled');
     }
     get naturalWidth() {
-      if (this._brwsr_img_w) return this._brwsr_img_w;
-      if (typeof _H.__brwsr_img_dims === 'function') {
-        const d = _H.__brwsr_img_dims(this);
-        if (d) return d[0] | 0;
-      }
-      return 0;
+      const d = _H.__brwsr_img_dims(this);
+      return d ? d[0] | 0 : 0;
     }
     get naturalHeight() {
-      if (this._brwsr_img_h) return this._brwsr_img_h;
-      if (typeof _H.__brwsr_img_dims === 'function') {
-        const d = _H.__brwsr_img_dims(this);
-        if (d) return d[1] | 0;
-      }
-      return 0;
+      const d = _H.__brwsr_img_dims(this);
+      return d ? d[1] | 0 : 0;
     }
     get currentSrc() { return _urlOf(this, 'src'); }
-    decode() { return Promise.resolve(); }
+    decode() {
+      return new Promise((resolve, reject) => {
+        const list = _decodes.get(this) || [], settled = _H.__brwsr_img_state(this, 'settled');
+        _decodes.set(this, [...list, { version: _H.__brwsr_img_state(this, 'await'), resolve, reject }]);
+        if (settled || !_hasImageSource(this)) _settleDecodes(this, settled && this.naturalWidth > 0);
+      });
+    }
   }
   // A control can have the name of any member of its form, so these are not read from the form here
   const _listedControls = (form) => [..._H.__brwsr_form_controls(form)].filter((el) => el.localName !== 'img' && !(el.localName === 'input' && /^image$/i.test(el.getAttribute('type') || '')));
@@ -23702,6 +23689,7 @@ void init_dom_bindings(DomBridge* b) {
         if (ok && br->doc) {
             if (Node* live = n_ref.get()) mark_dom_mutated(br->doc, live, false, true);
         }
+        if (Node* live = n_ref.get(); live && !ok && w >= 0) live->media_image.reset();
         JSArray* arr = r->newArray(3);
         arr->data[0] = ok ? JS_TRUE : JS_FALSE;
         arr->data[1] = fromNum(static_cast<double>(w));
@@ -23798,6 +23786,19 @@ void init_dom_bindings(DomBridge* b) {
         r->gcTop = gf.prev;
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_create_image_bitmap"));
+    set_hook(b, rt, "__brwsr_img_state", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n) return JS_UNDEF;
+        const std::string op = r->toString(a[1]);
+        if (op == "settled") return n->img_settled ? JS_TRUE : JS_FALSE;
+        if (op == "settle") n->img_settled = true;
+        if (op == "restart") ++n->img_version, n->img_settled = false;
+        if (op == "await") {
+            n->img_awaited = true;
+            if (n->connected && !n->img_settled && n->owner_doc) n->owner_doc->resources_dirty = true; // one that is not displayed is wanted now
+        }
+        return fromNum(n->img_version);
+    }, "__brwsr_img_state"));
     set_hook(b, rt, "__brwsr_img_dims", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         Node* n = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
         if (n && n->tag == "img" && n->img_failed) {
@@ -26083,36 +26084,6 @@ void JsEngine::set_image_loader_handler(ImageLoaderHandler fn) {
     _impl->image_loader = std::move(fn);
 }
 
-void JsEngine::notify_image_loaded(uint32_t node_id, std::string_view expected_src, std::shared_ptr<Image> img, bool ok) {
-    if (node_id == 0) return;
-    DomBridge* b = nullptr;
-    Node* n = nullptr;
-    _impl->runtimes.each([&](RuntimeState& st) {
-        if (n || st.bridge.detached || !st.bridge.rt) return;
-        if (Node* found = find_node(&st.bridge, node_id)) {
-            b = &st.bridge;
-            n = found;
-        }
-    });
-    if (!b || !b->rt || !n || !n->is_element()) return;
-    if (!expected_src.empty() && n->attr("src") != expected_src) return;
-    if (ok && img) n->media_image = img;
-    auto it = b->node_wrappers.find(n->id);
-    if (it != b->node_wrappers.end() && it->second) {
-        JSRuntime* r = b->rt;
-        JSObject* o = it->second;
-        JSVal ov = fromPtr(TAG_OBJ, o);
-        GcFrame gf{r->gcTop, &ov, 1};
-        r->gcTop = &gf;
-        r->setObjProp(o, hidden_prop(*r, "brwsr_img_complete"), JS_TRUE);
-        const double density = n->img_density > 0.0f ? static_cast<double>(n->img_density) : 1.0;
-        r->setObjProp(o, hidden_prop(*r, "brwsr_img_w"), fromNum(ok && img ? std::round(img->width / density) : 0.0));
-        r->setObjProp(o, hidden_prop(*r, "brwsr_img_h"), fromNum(ok && img ? std::round(img->height / density) : 0.0));
-        r->gcTop = gf.prev;
-    }
-    dispatch_event(n, ok ? "load" : "error");
-}
-
 bool JsEngine::awaits_event(const Node* node, std::string_view type) const {
     const auto state = _impl->of(node);
     if (!state || !state->rt || !node) return false;
@@ -27231,6 +27202,39 @@ void JsEngine::settle_play(Node* media, std::string_view error) {
         return true;
     });
 }
+
+// `value`, or the text if there is one, goes to a hook for an image
+template <typename State> static void image_call(const std::shared_ptr<State> state, Node* img, const char* hook, JSVal value, const std::string_view* text = nullptr) {
+    host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[3] = {get_hook(&br, &rt, hook), wrap_node(&br, img), value};
+        if (!isTag(roots[0], TAG_FUNC)) return false;
+        GcFrame gf{rt.gcTop, roots, 3};
+        rt.gcTop = &gf;
+        if (text) roots[2] = fromPtr(TAG_STR, rt.newString(*text));
+        rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
+        rt.drainMicrotasks();
+        rt.gcTop = gf.prev;
+        return true;
+    });
+}
+
+void JsEngine::notify_image_loaded(uint32_t node_id, std::shared_ptr<Image> img, bool ok) {
+    Node* n = nullptr;
+    _impl->runtimes.each([&](RuntimeState& st) {
+        if (!n && !st.bridge.detached && st.bridge.rt) n = find_node(&st.bridge, node_id);
+    });
+    if (!n || !n->is_element()) return;
+    if (ok && img) n->media_image = img;
+    else if (!n->connected) n->media_image.reset();
+    n->img_settled = true;
+    const NodeRef ref(n);
+    if (n->img_awaited) image_call(_impl->of(n), n, "__brwsr_img_settled", ok ? JS_TRUE : JS_FALSE);
+    if (ref) dispatch_event(ref, ok ? "load" : "error");
+}
+
+void JsEngine::load_image(Node* img, std::string_view url) { image_call(_impl->of(img), img, "__brwsr_img_start", JS_UNDEF, &url); }
+
+void JsEngine::drop_image_waits(Node* img) { image_call(_impl->of(img), img, "__brwsr_img_settled", JS_UNDEF); }
 
 void JsEngine::set_markup_handlers(MarkupHandlers handlers) { _impl->state.markup = std::move(handlers); }
 
@@ -28445,7 +28449,9 @@ void JsEngine::set_recorder_chunk_handler(RecorderChunkHandler) {}
 void JsEngine::set_rtc_offer_handler(RtcOfferHandler) {}
 void JsEngine::set_rtc_answer_handler(RtcAnswerHandler) {}
 void JsEngine::set_image_loader_handler(ImageLoaderHandler) {}
-void JsEngine::notify_image_loaded(uint32_t, std::string_view, std::shared_ptr<Image>, bool) {}
+void JsEngine::notify_image_loaded(uint32_t, std::shared_ptr<Image>, bool) {}
+void JsEngine::load_image(Node*, std::string_view) {}
+void JsEngine::drop_image_waits(Node*) {}
 bool JsEngine::awaits_event(const Node*, std::string_view) const { return false; }
 void JsEngine::set_clipboard_read_handler(ClipboardReadHandler) {}
 void JsEngine::set_clipboard_write_handler(ClipboardWriteHandler) {}

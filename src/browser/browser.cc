@@ -1412,6 +1412,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _attempted_image_keys.clear();
     _failed_image_urls.clear();
     _pending_async_images.clear();
+    _image_loads.clear();
     _pending_async_fonts.clear();
     _requested_fonts.clear();
     _pending_async_scripts.clear();
@@ -2530,6 +2531,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         std::string key(trimmed);
         const ResourceScope scope = resource_scope(img_node);
         ImageCache& images = *scope.images;
+        if (img_node) _image_loads.erase(img_node->id);
         auto it = images.find(key);
         if (it != images.end() && it->second && it->second->has_content()) {
             if (img_node) img_node->media_image = it->second;
@@ -2585,6 +2587,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             // lazy images or analytics pixels never block the main JS thread.
             uint64_t fid = _http.fetch_async_shared(img_req, 6);
             if (fid != 0) {
+                if (img_node) _image_loads[img_node->id] = fid;
                 _pending_async_images[fid] = PendingImageFetch{key, ukey, scope.frame, img_node ? img_node->id : 0u,
                                                                !img_node || !ascii_ieq(img_node->attr("loading"), "lazy")};
                 out_w = -1;
@@ -2844,6 +2847,7 @@ void Browser::end_parsing() {
 
 // The document is complete once nothing delays its load event any more
 void Browser::finish_document_load() {
+    start_loose_images();
     finish_frames();
     if (!_load_event_pending || load_event_delayed()) return;
     if (fire_image_events() && (load_event_delayed() || has_pending_navigation())) return; // the pictures tell first
@@ -4431,17 +4435,10 @@ void Browser::collect_visible_images() {
     if (_doc && _doc->root) collect_images(resource_scope(0u));
 }
 
-void Browser::collect_images(const ResourceScope& scope) {
-    ImageCache& images = *scope.images;
-    std::unordered_set<std::string>& attempted = *scope.attempted;
-    const MediaEnv menv = scope.env;
+// The address that an <img> or <a-img> shows, by its <picture>, srcset and src
+Browser::SrcsetPick Browser::select_source(Node* node, const MediaEnv& menv) {
     const float target_w = std::min(2400.0f, menv.vw * menv.dpr);
     const float target_dpr = menv.dpr;
-
-    struct SrcsetPick {
-        std::string url;
-        float density = 1.0f;
-    };
 
     auto is_tiny_gif_placeholder = [](std::string_view u) -> bool {
         return ascii_istarts_with(u, "data:image/gif;base64,") && u.size() < 96;
@@ -4575,24 +4572,26 @@ void Browser::collect_images(const ResourceScope& scope) {
         return {};
     };
 
-    auto select_source = [&](Node* node) {
-        SrcsetPick pick;
-        if (node->tag == "img") pick = pick_picture_src(node);
-        if (pick.url.empty()) {
-            std::string_view fallback_src = trim_view(node->attr("src"));
-            if (fallback_src.empty()) fallback_src = node->attr("data-src");
-            const char* set = node->has_attr("srcset") ? "srcset" : "data-srcset";
-            if (node->has_attr(set)) pick = pick_srcset_url(node->attr(set), fallback_src, node->attr("sizes"));
-            if (pick.url.empty() && !fallback_src.empty()) pick = {std::string(fallback_src), 1.0f};
-        }
-        if (node->tag == "img") {
-            node->img_density = pick.density;
-            if (!pick.url.empty() && pick.url != node->attr("src")) node->set_attr("data-resolved-src", pick.url);
-            else if (node->has_attr("data-resolved-src")) node->remove_attr("data-resolved-src");
-        }
-        return pick;
-    };
+    SrcsetPick pick;
+    if (node->tag == "img") pick = pick_picture_src(node);
+    if (pick.url.empty()) {
+        std::string_view fallback_src = trim_view(node->attr("src"));
+        if (fallback_src.empty()) fallback_src = node->attr("data-src");
+        const char* set = node->has_attr("srcset") ? "srcset" : "data-srcset";
+        if (node->has_attr(set)) pick = pick_srcset_url(node->attr(set), fallback_src, node->attr("sizes"));
+        if (pick.url.empty() && !fallback_src.empty()) pick = {std::string(fallback_src), 1.0f};
+    }
+    if (node->tag == "img") {
+        node->img_density = pick.density;
+        if (!pick.url.empty() && pick.url != node->attr("src")) node->set_attr("data-resolved-src", pick.url);
+        else if (node->has_attr("data-resolved-src")) node->remove_attr("data-resolved-src");
+    }
+    return pick;
+}
 
+void Browser::collect_images(const ResourceScope& scope) {
+    ImageCache& images = *scope.images;
+    std::unordered_set<std::string>& attempted = *scope.attempted;
     std::vector<std::pair<std::string, HttpRequest>> img_reqs;
     std::unordered_set<std::string> seen_keys;
     std::unordered_set<std::string> lazy_keys;
@@ -4611,7 +4610,10 @@ void Browser::collect_images(const ResourceScope& scope) {
         if (!lazy) lazy_keys.erase(raw);
         if (attempted.count(raw) || seen_keys.count(raw)) return;
         HttpRequest req;
-        if (!image_request(scope, raw, img, mask, req)) return;
+        if (!image_request(scope, raw, img, mask, req)) {
+            attempted.insert(raw); // refused: its error event is due
+            return;
+        }
         const Url& iu = req.url;
         std::string ukey = iu.str();
         if (!allow_remote_imgs && (iu.scheme == "http" || iu.scheme == "https")) {
@@ -4651,7 +4653,7 @@ void Browser::collect_images(const ResourceScope& scope) {
                     if (pseudo && pseudo->display != Display::None) queue_fills(*pseudo);
             }
             if (node->tag == "img" || node->tag == "a-img") {
-                const SrcsetPick pick = select_source(node);
+                const SrcsetPick pick = select_source(node, scope.env);
                 bool skip_placeholder = (node->tag == "img" && ascii_istarts_with(pick.url, "data:image/svg+xml") &&
                                          node->parent && node->parent->is_element() && node->parent->tag == "a-img" &&
                                          node->parent->has_attr("src"));
@@ -4694,8 +4696,8 @@ void Browser::collect_images(const ResourceScope& scope) {
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
         if (!node->is_element()) return true;
         if (node->tag == "noscript" || node->tag == "template") return false;
-        if (node->tag != "img" || !_js.awaits_event(node, "load")) return true;
-        const std::string url = select_source(node).url;
+        if (node->tag != "img" || !(node->img_awaited || _js.awaits_event(node, "load"))) return true;
+        const std::string url = select_source(node, scope.env).url;
         if (images.count(url) || attempted.count(url) || seen_keys.count(url)) return true;
         if (!scope.frame && ascii_ieq(node->attr("loading"), "lazy") && !_headless) return true;
         queue_img(url, node);
@@ -4763,7 +4765,44 @@ void Browser::collect_images(const ResourceScope& scope) {
     collect_svg_files(scope);
 }
 
+// Images outside of the document: the collection of resources does not see them
+void Browser::start_loose_images() {
+    if (!_doc) return;
+    std::vector<NodeRef> changed = std::exchange(_doc->image_changes, {});
+    for (const auto& kv : _iframes) {
+        if (!kv.second.doc_keepalive || kv.second.doc_keepalive->image_changes.empty()) continue;
+        const auto list = std::exchange(kv.second.doc_keepalive->image_changes, {});
+        changed.insert(changed.end(), list.begin(), list.end());
+    }
+    const auto inert = [](const Node* n) { // in a <template> or <noscript>
+        for (; n; n = n->parent) if (n->template_host || n->tag == "template" || n->tag == "noscript") return true;
+        return false;
+    };
+    for (const NodeRef& n : changed) {
+        if (!n || !_doc) continue;
+        const ResourceScope scope = resource_scope(n);
+        if (scope.doc != n->owner_doc || inert(n)) continue;
+        if (n->connected) {
+            if (!n->img_announced) _image_loads.erase(n->id); // what the src property started is not its source any more
+            if (n->img_awaited) _js.drop_image_waits(n);
+            continue;
+        }
+        const bool in_picture = n->parent && n->parent->tag == "picture";
+        const bool has_source = in_picture || !trim_view(n->attr("src")).empty() || !trim_view(n->attr("srcset")).empty(); // not data-src
+        const std::string url = has_source ? select_source(n, scope.env).url : std::string();
+        if (n->img_announced == image_url_hash(url)) continue;
+        _image_loads.erase(n->id);
+        if (!url.empty() || n->has_attr("src")) {
+            _js.load_image(n, url);
+        } else {
+            n->media_image.reset();
+            if (n->img_awaited) _js.drop_image_waits(n);
+        }
+    }
+}
+
 bool Browser::drain_async_fetches() {
+    start_loose_images();
     bool any_download_done = false;
     if (_bg_downloads) {
         std::vector<DownloadRecord> bg_done;
@@ -4813,10 +4852,6 @@ bool Browser::drain_async_fetches() {
         uint32_t frame = 0;
         std::string svg_file = {}; // URL of a file for <use>
     };
-    struct FailedJsImg {
-        uint32_t node_id = 0;
-        std::string raw_key;
-    };
     struct PendingFontPrepare {
         std::string url;
         std::shared_ptr<const HttpResponse> resp;
@@ -4837,7 +4872,7 @@ bool Browser::drain_async_fetches() {
     };
 
     std::vector<PendingDecode> jobs;
-    std::vector<FailedJsImg> failed_js_imgs;
+    std::vector<uint32_t> failed_js_imgs;
     std::vector<PendingFontPrepare> font_jobs;
     std::vector<ReadyAsyncScript> ready_scripts;
     std::vector<ReadyAsyncMedia> ready_media;
@@ -4915,6 +4950,8 @@ bool Browser::drain_async_fetches() {
         if (pit == _pending_async_images.end()) continue;
         PendingImageFetch pif = std::move(pit->second);
         _pending_async_images.erase(pit);
+        if (const auto last = _image_loads.find(pif.js_node_id); last != _image_loads.end() && last->second == cf.id) _image_loads.erase(last);
+        else pif.js_node_id = 0; // it has another source by now
         const bool svg_file = pif.raw_key.starts_with(kSvgFileKey);
         if (eff.ok() && !eff.body.empty() && (!svg_file || is_svg_file_type(eff.content_type))) {
             std::string file_url = svg_file ? eff.final_url.str() : std::string();
@@ -4927,7 +4964,7 @@ bool Browser::drain_async_fetches() {
         } else {
             if (!pif.resolved_url.empty()) _failed_image_urls.insert(pif.resolved_url);
             _image_events_due = true;
-            if (pif.js_node_id != 0) failed_js_imgs.push_back({pif.js_node_id, std::move(pif.raw_key)});
+            if (pif.js_node_id != 0) failed_js_imgs.push_back(pif.js_node_id);
         }
     }
 
@@ -4978,7 +5015,7 @@ bool Browser::drain_async_fetches() {
             cross_nav_img_put(j.resolved_url, j.decoded);
             (*scope.images)[j.resolved_url] = (*scope.images)[j.raw_key] = j.decoded;
             new_in_frames.insert(j.frame);
-            if (j.js_node_id != 0) _js.notify_image_loaded(j.js_node_id, j.raw_key, std::move(j.decoded), true);
+            if (j.js_node_id != 0) _js.notify_image_loaded(j.js_node_id, std::move(j.decoded), true);
         } else if (j.decoded) {
             if (j.decoded->is_animated()) _has_animated_images = true;
             cross_nav_img_put(j.resolved_url, j.decoded);
@@ -4990,19 +5027,17 @@ bool Browser::drain_async_fetches() {
             std::shared_ptr<Image> notify_img = j.decoded;
             _images[j.raw_key] = std::move(j.decoded);
             if (j.js_node_id != 0) {
-                _js.notify_image_loaded(j.js_node_id, j.raw_key, std::move(notify_img), true);
+                _js.notify_image_loaded(j.js_node_id, std::move(notify_img), true);
             }
             any_new = true;
         } else {
             if (!j.resolved_url.empty()) _failed_image_urls.insert(j.resolved_url);
             if (j.js_node_id != 0) {
-                _js.notify_image_loaded(j.js_node_id, j.raw_key, nullptr, false);
+                _js.notify_image_loaded(j.js_node_id, nullptr, false);
             }
         }
     }
-    for (const auto& fj : failed_js_imgs) {
-        _js.notify_image_loaded(fj.node_id, fj.raw_key, nullptr, false);
-    }
+    for (const uint32_t id : failed_js_imgs) _js.notify_image_loaded(id, nullptr, false);
     for (const uint32_t frame : new_in_frames) {
         const ResourceScope scope = resource_scope(frame);
         if (!scope.doc || !_doc) continue;
@@ -5352,7 +5387,7 @@ void Browser::show_preview(std::string_view html, Encoding encoding) {
     _author_sheets.clear();
     _loaded_sheet_keys.clear();
     _sheets_synced = _fonts_synced = _layout_notified = false;
-    for (auto& [id, image] : _pending_async_images) image.js_node_id = 0;
+    _image_loads.clear();
 }
 
 void Browser::read_meta(const Node& meta) {
@@ -6689,6 +6724,11 @@ bool Browser::fire_image_events(std::optional<uint32_t> only) {
             const std::string file = node->tag == "use" ? svg_file_key(scope.base, svg_href(node)) : std::string();
             if (node->tag == "use") url = file;
             const uint32_t hash = image_url_hash(url);
+            if (url.empty() && node->tag == "img" && node->has_attr("src") && !(node->img_settled && node->img_announced == hash)) { // HTML 4.8.4.3.5, step 10
+                node->img_announced = hash;
+                events.push_back({node, nullptr});
+                return true;
+            }
             if (url.empty() || (node->tag == "use" && node->img_announced == hash)) return true;
             const std::string key(url);
             const auto it = scope.images->find(key);
@@ -6712,7 +6752,7 @@ bool Browser::fire_image_events(std::optional<uint32_t> only) {
     for (Event& e : events) {
         const bool ok = e.image != nullptr;
         if (e.node && _doc && e.node->tag != "img") _js.dispatch_event(e.node, ok ? "load" : "error");
-        else if (e.node && _doc) _js.notify_image_loaded(e.node->id, {}, std::move(e.image), ok);
+        else if (e.node && _doc) _js.notify_image_loaded(e.node->id, std::move(e.image), ok);
     }
     return changed || !events.empty();
 }
@@ -8041,7 +8081,7 @@ void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
     const auto add = [&](const NodeRef& n) { if (n) ids.push_back(n->id); };
     const auto add_waiting = [&](const Document& d) {
         for (const auto& s : d.inserted_scripts) add(s.node);
-        for (const auto* list : {&d.inserted_media, &d.removed_media}) for (const NodeRef& n : *list) add(n);
+        for (const auto* list : {&d.inserted_media, &d.removed_media, &d.image_changes}) for (const NodeRef& n : *list) add(n);
     };
     if (_doc) add_waiting(*_doc);
     for (const auto& kv : _iframes)
@@ -8050,6 +8090,7 @@ void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
     add(_js.current_script());
     for (const auto& kv : _pending_async_scripts) ids.push_back(kv.second.node_id);
     for (const auto& kv : _pending_async_media) ids.push_back(kv.second.node_id);
+    for (const auto& kv : _image_loads) ids.push_back(kv.first);
     for (const auto& kv : _attached_streams) ids.push_back(kv.first);
     // One whose sources all failed waits for the page to add another
     const auto no_source = [](const MediaElementPlayer& p) { return p.network_state == 3 && !p.failed_sources.empty() && p.sources_told == p.failed_sources.size(); };
@@ -13609,6 +13650,7 @@ bool Browser::save_downloaded_bytes(std::string_view url_str, std::string_view s
 
 bool Browser::has_active_work() const {
     if (needs_redraw() || has_any_pending_navigation() || !_script_links.empty() || _pending_interactive_iframes || _frames_left || (_load_event_pending && !load_event_delayed())) return true;
+    if (_doc && (!_doc->image_changes.empty() || std::any_of(_iframes.begin(), _iframes.end(), [](const auto& kv) { return kv.second.doc_keepalive && !kv.second.doc_keepalive->image_changes.empty(); }))) return true;
     if ((_fonts.wants_fonts() || !_requested_fonts.empty()) && !_font_watch.empty()) return true;
     if (_has_active_animations || !_transitions.empty() || _has_animated_images) return true;
     if (!_pending_async_images.empty() || !_pending_async_fonts.empty() ||

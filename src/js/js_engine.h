@@ -327,7 +327,9 @@ public:
     void set_image_loader_handler(ImageLoaderHandler fn);
     // Whether the page listens for `type` on the node, or on the way to it
     bool awaits_event(const Node* node, std::string_view type) const;
-    void notify_image_loaded(uint32_t node_id, std::string_view expected_src, std::shared_ptr<Image> img, bool ok);
+    void notify_image_loaded(uint32_t node_id, std::shared_ptr<Image> img, bool ok);
+    void load_image(Node* img, std::string_view url); // as its src property does
+    void drop_image_waits(Node* img);                 // decode() of the sources before this one
     void set_clipboard_read_handler(ClipboardReadHandler fn);
     void set_clipboard_write_handler(ClipboardWriteHandler fn);
     void set_fullscreen_handler(FullscreenHandler fn);

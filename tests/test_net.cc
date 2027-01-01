@@ -2276,6 +2276,65 @@ void test_many_frames() {
     CHECK(line_in(console_until(b, "\nall\n"), "all"));
 }
 
+// load and error of <img>, however the element gets its source; the load event of the window waits for them
+void test_image_events() {
+    std::string other;
+    TestServer srv([&](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        const auto svg = [](int w) { return http_ok("<svg xmlns='http://www.w3.org/2000/svg' width='" + std::to_string(w) + "' height='5'></svg>", "Content-Type: image/svg+xml\r\n"); };
+        if (is("/slow")) ::usleep(300000);
+        if (is("/i") || is("/slow") || is("/sub/i")) return svg(std::atoi(req.c_str() + req.find_first_of("0123456789")));
+        if (is("/bad")) return http_ok("no image", "Content-Type: image/png\r\n");
+        const std::string log = "<script>var log = (n) => (e) => console.log(n + ' ' + e.type + ' ' + e.target.naturalWidth + ' ' + e.target.complete);</script>";
+        if (is("/sub/frame ")) return html(log + "<img src=i21 onload=\"log('frame')(event)\"><img src=/slow/22 onload=\"log('frame slow')(event)\"><img src=/none onerror=\"log('frame none')(event)\"><script>onload = () => console.log('frame window');</script>");
+        if (is("/policy ")) return html(log + "<img src=/i31 onerror=\"log('refused')(event)\"><iframe src='" + other + "/sub/frame'></iframe>", "Content-Security-Policy: img-src 'none'\r\n");
+        if (!is("/page ")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        const auto on = [](const std::string& n) { return " onload=\"log('" + n + "')(event)\" onerror=\"log('" + n + "')(event)\">"; };
+        return html(log + "<script>addEventListener('load', () => console.log('window ' + document.readyState)); document.addEventListener('load', (e) => e.target.id && console.log('captured ' + e.target.id), true);</script>"
+            "<img id=first src=/i1" + on("markup") + "<img src=/slow/2" + on("slow") + "<img src=/gone" + on("gone") + "<img src=/bad" + on("bad") + "<img src=''" + on("empty") + "<img alt=x" + on("without") +
+            "<img src='data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%223%22 height=%225%22%3E%3C/svg%3E'" + on("data") + "<img src='data:image/png;base64,AAAA'" + on("bad data") +
+            "<img srcset='/i4 1x' src=/gone/srcset" + on("srcset") + "<picture><source srcset=/i5><img src=/gone/picture" + on("picture") + "</picture><div style='display:none'><img src=/i6" + on("hidden") + "</div>"
+            "<img loading=lazy src=/i7" + on("lazy") + "<img src=/i1" + on("again") + "<div id=box></div><template><img src=/i99" + on("template") + "</template>"
+            "<script>const make = (n) => { const i = document.createElement('img'); i.onload = i.onerror = log(n); return i; }, kept = [];"
+            "box.innerHTML = \"<img src=/i8 onload='log(&quot;innerHTML&quot;)(event)'>\";"
+            "const attr = make('attribute'); attr.setAttribute('src', '/i9'); const prop = make('property'); prop.src = '/i10'; console.log('property first ' + prop.complete + ' ' + prop.naturalWidth); const blank = make('blanks'); blank.src = ' /i11 ';"
+            "const clone = attr.cloneNode(); clone.onload = log('clone'); const none = make('property gone'); none.src = '/gone/2'; const twice = make('twice'); twice.src = '/i12'; twice.src = '/i12';"
+            "const moved = make('moved'); moved.src = '/slow/13'; moved.src = '/i14'; moved.src = '/slow/13'; const last = make('last'); last.src = '/slow/15'; last.src = '/i16';"
+            "const taken = make('taken'); taken.src = '/slow/17'; taken.removeAttribute('src'); const text = new Blob([\"<svg xmlns='http://www.w3.org/2000/svg' width='18' height='5'></svg>\"], { type: 'image/svg+xml' });"
+            "const blob = make('blob'); blob.setAttribute('src', URL.createObjectURL(text)); const pic = document.createElement('picture'), inner = make('later source'); inner.onload = () => { log('later source')({ type: 'load', target: inner }); };"
+            "const s = document.createElement('source'); s.srcset = '/i19'; pic.append(s, inner); const again = make('fallback'); again.onerror = () => { again.onerror = log('fallback'); again.src = '/i20'; }; again.src = '/gone/3';"
+            "const set = make('detached srcset'); set.srcset = '/i25 1x'; console.log('srcset first ' + set.complete); const no = make('emptied'); no.src = ''; console.log('emptied first ' + no.complete); console.log('source removed ' + taken.complete);"
+            "const loose = document.createElement('div'); loose.innerHTML = '<img src=/i26 onload=\"log(&quot;loose markup&quot;)(event)\">'; const same = make('same'); same.src = '/i27'; same.onload = () => { same.onload = log('same'); same.src = same.src; }; const turn = make('turned'); document.body.append(turn); turn.src = '/slow/28'; turn.setAttribute('src', '/i29'); kept.push(set, no, loose, same, attr, prop, blank, clone, none, twice, moved, last, taken, blob, pic, again);"
+            "addEventListener('load', () => setTimeout(() => console.log('finished'), 600));</script>");
+    });
+    other = srv.url("", "localhost");
+    for (const bool headless : {true, false}) {
+        Browser b(800, 600, headless);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/page")));
+        std::string got = console_until(b, "\nfinished\n");
+        for (const char* line : {"markup load 1 true", "slow load 2 true", "gone error 0 true", "bad error 0 true", "empty error 0 true", "data load 3 true", "bad data error 0 true", "srcset load 4 true", "picture load 5 true",
+                                 "hidden load 6 true", "lazy load 7 true", "again load 1 true", "innerHTML load 8 true", "attribute load 9 true", "property load 10 true", "property first false 0", "blanks load 11 true", "clone load 9 true",
+                                 "property gone error 0 true", "twice load 12 true", "moved load 13 true", "last load 16 true", "blob load 18 true", "later source load 19 true", "fallback load 20 true", "captured first", "detached srcset load 25 true", "srcset first false", "emptied error 0 true", "emptied first true", "source removed true", "loose markup load 26 true", "same load 27 true", "turned load 29 true", "window complete"}) {
+            CHECK(line_in(got, line));
+            const std::string whole = "\n" + std::string(line) + "\n";
+            const size_t at = got.find(whole);
+            CHECK(at == std::string::npos || got.find(whole, at + 1) == std::string::npos);
+            if (std::string(line) != "lazy load 7 true") CHECK(at <= got.find("\nwindow complete\n"));
+        }
+        for (const char* start : {"without ", "template ", "taken ", "last load 15", "turned load 28"}) CHECK(got.find("\n" + std::string(start)) == std::string::npos);
+        CHECK(srv.requests("GET /i99 ").empty());
+
+        CHECK(b.navigate(srv.url("/policy")));
+        got = console_until(b, "\nframe window\n");
+        for (const char* line : {"refused error 0 true", "frame load 21 true", "frame slow load 22 true", "frame none error 0 true"}) {
+            CHECK(line_in(got, line));
+            CHECK(std::string(line).compare(0, 5, "frame") != 0 || got.find("\n" + std::string(line)) < got.find("\nframe window\n"));
+        }
+        CHECK(header_of(srv.last("GET /sub/i21 "), "Referer") == other + "/sub/frame");
+    }
+}
+
 // The load event of the page comes after those of its frames, and theirs after their images
 void test_load_event_waits_for_frames() {
     std::string other;
@@ -2299,6 +2358,24 @@ void test_load_event_waits_for_frames() {
         CHECK(page != std::string::npos);
         for (const char* line : {"foreign", "own", "text", "image", "window of localhost 7", "window of 127.0.0.1 7"}) CHECK(line_in(got, line) && got.find("\n" + std::string(line) + "\n") < page);
     }
+}
+
+// decode() waits for the image and fails with it
+void test_image_decode() {
+    TestServer srv([](const std::string& req) {
+        const auto is = [&](const char* path) { return req.compare(4, std::strlen(path), path) == 0; };
+        if (is("/slow")) ::usleep(300000);
+        if (is("/slow/i") || is("/i")) return http_ok("<svg xmlns='http://www.w3.org/2000/svg' width='7' height='5'></svg>", "Content-Type: image/svg+xml\r\n");
+        if (!is("/page ")) return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        return html("<div style='display:none'><img id=hidden src='/i?8'></div><script>const wait = (n, src, then = () => {}) => { const i = new Image(); if (src) i.src = src; const p = i.decode(); then(i); return p.then(() => console.log(n + ' ' + i.naturalWidth), e => console.log(n + ' ' + e.name)); };"
+                    "Promise.all([wait('slow', '/slow/i'), wait('gone', '/slow/none'), wait('empty'), wait('changed', '/slow/i?2', i => { i.src = '/i'; }), wait('same', '/slow/i?4', i => { i.src = i.src; }), wait('by attribute', '/slow/i?5', i => i.setAttribute('src', '/i?6')), wait('removed', '/slow/i?7', i => i.removeAttribute('src')), hidden.decode().then(() => console.log('hidden ' + hidden.naturalWidth)), wait('script', '/slow/i?3', i => i.dispatchEvent(new Event('load')))])"
+                    ".then(() => wait('again', '/slow/i')).then(() => console.log('finished'));</script>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"slow 7", "gone EncodingError", "empty EncodingError", "changed EncodingError", "same EncodingError", "by attribute EncodingError", "removed EncodingError", "hidden 7", "script 7", "again 7"}) CHECK(line_in(got, line));
 }
 
 // In a window everything but the load event goes on while an image hangs
@@ -4632,7 +4709,9 @@ void run_net_tests() {
     test_media_src();
     test_ready_states();
     test_load_event_waits();
+    test_image_events();
     test_load_event_waits_for_frames();
+    test_image_decode();
     test_hanging_image();
     test_many_frames();
     test_page_requests();

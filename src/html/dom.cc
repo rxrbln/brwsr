@@ -57,9 +57,33 @@ bool is_resource_node(const Node* n) {
     return t == "img" || t == "use" || t == "image" || t == "picture" || t == "source" || t == "video" || t == "audio" || t == "iframe";
 }
 
+// HTML 4.8.4.3: an <img> loads when it gets a source, in the document or not
+void note_image(Node* n) {
+    if (n->owner_doc) n->owner_doc->image_changes.emplace_back(n);
+}
+
+void image_source_changed(Node* n) {
+    ++n->img_version;
+    n->img_settled = false;
+    n->img_announced = 0;
+    note_image(n);
+}
+
+// A <picture> has other sources now
+void note_picture(const Node* picture) {
+    if (!picture || picture->tag != "picture") return;
+    for (const auto& ch : picture->children) if (ch->tag == "img") image_source_changed(ch.get());
+}
+
+// The collection of resources finds those in the document
+void note_loose_image(Node* n) {
+    if (n->tag == "img" && !n->connected && !n->attrs.empty()) note_image(n);
+}
+
 // Another address of an <img>: its picture is not known to fail
-void picture_changed(Node* n, bool lacked) {
+void picture_changed(Node* n, bool lacked, std::string_view key) {
     n->img_failed = false;
+    if (ascii_ieq(key, "src") || ascii_ieq(key, "srcset")) image_source_changed(n);
     if (n->lacks_picture() == lacked) return;
     if (auto* deps = style_deps(n)) deps->state_changed(*n, StyleState::Picture);
 }
@@ -412,6 +436,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     style_bits = 0;
     if (key.starts_with("on") && owner_doc && tag != "script") owner_doc->script_places.erase(id); // that was of another text
     const bool is_picture = tag == "img" && is_picture_attr(key), lacked = is_picture && lacks_picture();
+    const bool is_source = tag == "source" && (key == "srcset" || key == "media" || key == "type");
     for (auto& kv : attrs) {
         if (kv.first == key) {
             if (kv.second == value) return;
@@ -419,7 +444,8 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             const std::string old = std::exchange(kv.second, std::string(value));
             if (is_id && owner_doc) owner_doc->_on_id_changed(this, old, kv.second);
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, &kv.second);
-            if (is_picture) picture_changed(this, lacked);
+            if (is_picture) picture_changed(this, lacked, key);
+            if (is_source) note_picture(parent);
             if (is_type) type_changed(old_type);
             return;
         }
@@ -430,7 +456,8 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     if (tag == "option" && key == "selected") selected_attr_changed(*this, true);
     if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
     if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, nullptr, &attrs.back().second);
-    if (is_picture) picture_changed(this, lacked);
+    if (is_picture) picture_changed(this, lacked, key);
+    if (is_source) note_picture(parent);
     if (is_type) type_changed(old_type);
 }
 
@@ -471,7 +498,8 @@ void Node::remove_attr(std::string_view name) {
             if (is_selected) selected_attr_changed(*this, false);
             if (is_id && owner_doc && !old.empty()) owner_doc->_on_id_changed(this, old, {});
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, nullptr);
-            if (is_picture) picture_changed(this, lacked);
+            if (is_picture) picture_changed(this, lacked, key);
+            if (tag == "source" && (key == "srcset" || key == "media" || key == "type")) note_picture(parent);
             if (is_type) type_changed(old_type);
             return;
         }
@@ -701,6 +729,8 @@ Node* Node::append_child(std::unique_ptr<Node> child) {
     children.push_back(std::move(child));
     adopt_inserted(this, raw);
     raw->set_connected_recursive(connected);
+    note_loose_image(raw);
+    if (raw->tag == "source") note_picture(this);
     if (owner_doc && connected) {
         if (!owner_doc->stylesheets_dirty && (is_stylesheet_node(raw) || is_stylesheet_node(this)))
             owner_doc->stylesheets_dirty = true;
@@ -726,6 +756,8 @@ Node* Node::insert_child_before(std::unique_ptr<Node> child, size_t pos) {
     children.insert(children.begin() + pos, std::move(child));
     adopt_inserted(this, raw);
     raw->set_connected_recursive(connected);
+    note_loose_image(raw);
+    if (raw->tag == "source") note_picture(this);
     if (owner_doc && connected) {
         if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
         if (is_resource_node(raw)) owner_doc->resources_dirty = true;
@@ -755,6 +787,8 @@ void Node::insert_children_before(size_t pos, std::vector<std::unique_ptr<Node>>
         Node* raw = children[i].get();
         adopt_inserted(this, raw);
         raw->set_connected_recursive(connected);
+        note_loose_image(raw);
+        if (raw->tag == "source") note_picture(this);
         if (owner_doc && connected) {
             if (is_stylesheet_node(raw) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
             if (is_resource_node(raw)) owner_doc->resources_dirty = true;
@@ -782,6 +816,7 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
     meet_policies(*this);
     if (was_connected) note_hidden(owned.get(), this);
     owned->set_connected_recursive(false);
+    if (owned->tag == "source") note_picture(this);
     if (owner_doc && was_connected) {
         if (is_stylesheet_node(owned.get()) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
         if (is_resource_node(owned.get())) owner_doc->resources_dirty = true;
@@ -1557,6 +1592,7 @@ void Document::adopt_one(Node* n) {
     LivePoints::give(*n, points);
     if (n->iframe_doc) n->iframe_doc->join_page(*this);
     if (n->iframe_doc || (n->is_element() && n->tag == "iframe")) _has_iframes = true;
+    note_loose_image(n);
 }
 
 void Document::forget(Node* n) {
