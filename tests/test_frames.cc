@@ -1447,6 +1447,31 @@ void test_kept_parts_of_frames() { // whose `parent` is null then
     }
 }
 
+// HTML 8.1.4.6: an error goes to the window whose script it is in, and nowhere else
+void test_errors_of_frames() {
+    const std::string head = "<script>const tell = (...a) => parent.postMessage(a.join(), '*'); onerror = function(m, u, l, c, e) { tell('on', m, this === window, typeof e); return m.includes('handled'); };"
+                             "addEventListener('error', e => tell('event', e.message, e.target === window, e.defaultPrevented));</script>";
+    struct Case { const char *name, *code, *want; };
+    const Case cases[] = {
+        {"script", "<script>throw 'a'</script>", "on,Uncaught a,true,string|event,Uncaught a,true,false"},
+        {"syntax", "<script>1 1</script>", "on,Uncaught SyntaxError: Unexpected number,true,object|event,Uncaught SyntaxError: Unexpected number,true,false"},
+        {"module", "<script type=module>throw 'handled'</script>", "on,Uncaught handled,true,string|event,Uncaught handled,true,true"},
+        {"timer", "<script>setTimeout(() => { throw 'c' }, 1)</script>", "on,Uncaught c,true,string|event,Uncaught c,true,false"},
+        {"timer text", "<script>setTimeout('throw 7', 1)</script>", "on,Uncaught 7,true,number|event,Uncaught 7,true,false"},
+        {"listener", "<p id=p></p><script>p.addEventListener('x', () => { throw 'd' }); p.dispatchEvent(new Event('x'))</script>", "on,Uncaught d,true,string|event,Uncaught d,true,false"},
+        {"microtask", "<script>queueMicrotask(() => { throw 'e' })</script>", "on,Uncaught e,true,string|event,Uncaught e,true,false"},
+    };
+    for (const Case& c : cases)
+        for (const bool own : {false, true}) {
+            Framed p("<script>var log = []; onmessage = e => log.push(e.data); onerror = m => { log.push('page ' + m); };</script>" +
+                     (own ? Framed::data_box("f", head + c.code) : Framed::box("f", "", head + c.code)));
+            p.settle(10);
+            const std::string got = p.eval("log.join('|')");
+            if (got != c.want) std::fprintf(stderr, "  %s, %s\n", c.name, own ? "own runtime" : "shared");
+            CHECK(p.expect(got, c.want));
+        }
+}
+
 // Timers and animation frames belong to the window that they were set on, whoever set them, and end with it
 void test_frame_jobs_end() {
     const std::string head = "<div id=box></div><script>var log = [], n = {}; var count = k => { n[k] = (n[k] || 0) + 1; }; const ran = () => { const s = Object.keys(n).sort().join(); n = {}; return s; };</script>";
@@ -1558,10 +1583,10 @@ void test_frame_removal_cases() {
         CHECK(p.expect(p.eval("log.join()"), "1 c") && p.expect(counts(p), "3 0"));
     }
     // By its own handlers: a frame of the page's origin, and one that a sandboxed frame has made
-    for (const char* own : {"w.addEventListener('message', () => { w.frameElement.remove(); top.postMessage('after ' + d.body.localName, '*'); }); w.postMessage(1, '*');",
-                            "w.setTimeout(() => { w.frameElement.remove(); top.postMessage('after ' + d.body.localName, '*'); }, 1);"}) {
-        Framed p(head + Framed::box("x", "", "<body><script>const w = window, d = document; " + std::string(own) + "</script>") +
-                 Framed::data_box("y", "<body><script>(() => { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow, d = k.contentDocument; " + std::string(own) + " })();</script>"));
+    for (const char* own : {"w.addEventListener('message', () => { w.frameElement.remove(); t.postMessage('after ' + d.body.localName, '*'); }); w.postMessage(1, '*');",
+                            "w.setTimeout(() => { w.frameElement.remove(); t.postMessage('after ' + d.body.localName, '*'); }, 1);"}) {
+        Framed p(head + Framed::box("x", "", "<body><script>const w = window, d = document, t = top; " + std::string(own) + "</script>") +
+                 Framed::data_box("y", "<body><script>(() => { const k = document.createElement('iframe'); document.body.append(k); const w = k.contentWindow, d = k.contentDocument, t = top; " + std::string(own) + " })();</script>"));
         p.settle(10);
         CHECK(p.expect(p.eval("[log.join(), document.getElementById('x'), document.getElementById('y').contentWindow.length].join()"), "after body,after body,,0"));
         p.eval("document.getElementById('y').remove(); 0");
@@ -1759,6 +1784,7 @@ void run_frame_tests() {
     test_removed_frame_is_silent();
     test_frame_after_scripts();
     test_kept_parts_of_frames();
+    test_errors_of_frames();
     test_frame_jobs_end();
     test_frame_removal_cases();
     test_frame_lifetime();

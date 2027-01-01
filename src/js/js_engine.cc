@@ -888,6 +888,7 @@ static std::string iframe_effective_url(const DomBridge* b, const Node* iframe, 
 static uint32_t blank_document_owner(const DomBridge* b, const Node* iframe);
 static std::string document_url(const DomBridge* b, uint32_t id);
 uint32_t responsible_document_id(const DomBridge* b, uint32_t id);
+uint32_t running_document_id(const JSRuntime* rt, const DomBridge* b);
 
 // Whether `url` has the origin of the document the runtime was made for
 static bool same_origin_here(const DomBridge* b, std::string_view url) {
@@ -3534,6 +3535,7 @@ JSObject* interface_of(const DomBridge* b, const Node* n) {
         if (!proto) proto = b->svg_elem_proto;
     } else {
         proto = find(ns == Node::Ns::MathMl ? "math" : n->tag);
+        if (!proto && n->tag.find('-') == std::string::npos) proto = find("unknown element");
     }
     return proto ? proto : b->elem_proto;
 }
@@ -3840,8 +3842,8 @@ JSVal call_onerror(JSRuntime& rt, JSVal fn, JSVal window, JSObject* ev) {
 void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const char* script_message) {
     const bool muted = script_message && *script_message;
     if (muted) err_val = JS_NULL;
-    JSVal roots[3] = { err_val, JS_UNDEF, JS_UNDEF }; // err, msg, ev
-    GcFrame gf{rt.gcTop, roots, 3};
+    JSVal roots[5] = { err_val, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF }; // err, msg, ev; of a frame: element, window
+    GcFrame gf{rt.gcTop, roots, 5};
     rt.gcTop = &gf;
 
     std::string msg_str = "Uncaught error";
@@ -3856,7 +3858,10 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
         }
     }
     if (muted) msg_str = script_message;
-    const std::string source = muted ? std::string() : br->url;
+    const uint32_t document = br->worker ? 0 : running_document_id(&rt, br);
+    const auto frame = br->iframe_root_to_el.find(document);
+    const bool in_frame = document && document != br->root_document && frame != br->iframe_root_to_el.end() && frame->second;
+    const std::string source = muted ? std::string() : in_frame ? document_url(br, document) : br->url;
     roots[1] = fromPtr(TAG_STR, rt.newString(msg_str));
 
     JSObject* ev = new_event(*br, event_proto(*br, "ErrorEvent"), "error", kEventCancelable);
@@ -3868,17 +3873,28 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
     rt.setObjProp(ev, event_key(br, "colno"), fromNum(0.0));
     rt.setObjProp(ev, event_key(br, "error"), roots[0]);
 
+    if (in_frame) {
+        ErrFrame ef;
+        rt.pushErrFrame(ef);
+        if (setjmp(ef.env) == 0) {
+            roots[3] = wrap_node(br, frame->second);
+            roots[4] = rt.call(get_hook(br, &rt, "__brwsr_iframe_window"), rt.globalThisVal, &roots[3], 1);
+            rt.call(rt.getProp(roots[4], rt.internProp("dispatchEvent")), roots[4], &roots[2], 1);
+        }
+        rt.errTop = ef.prev;
+    }
+
     // Invoke window.onerror(message, source, lineno, colno, error) if set
     ErrFrame handler_frame;
     rt.pushErrFrame(handler_frame);
-    if (setjmp(handler_frame.env) == 0) {
+    if (!in_frame && setjmp(handler_frame.env) == 0) {
         const JSVal onerr = rt.getProp(rt.globalThisVal, rt.internProp("onerror"));
         if (isTag(onerr, TAG_FUNC) && call_onerror(rt, onerr, rt.globalThisVal, ev) == JS_TRUE) rt.setObjProp(ev, br->pid_ev_defaultPrevented, JS_TRUE);
     }
     rt.errTop = handler_frame.prev;
 
     // Dispatch 'error' event to window addEventListener('error', ...) listeners
-    if (!br->detached) {
+    if (!br->detached && !in_frame) {
         std::vector<JSVal> fns; // function and context in turn
         if (auto mit = br->listeners_by_node.find(kWinNodeId); mit != br->listeners_by_node.end()) {
             for (const auto& [seq, l] : mit->second) {
@@ -9694,6 +9710,7 @@ R"JS(
     for (const name of Object.getOwnPropertyNames(Window.prototype)) add(name);
     for (const [name, v] of _windowMembers) add(name, v);
     add('constructor', Window);
+    Object.defineProperty(base, Symbol.toStringTag, { value: 'Window', configurable: true });
     return base;
   }
   function _getOrCreateIframeWin(iframe, urlOverride, docOverride) {
@@ -9779,7 +9796,8 @@ R"JS(
       finally { _setDocument(prevCtx); }
     };
     const _evalHere = _inFrame((text) => _H.__brwsr_eval_in(own, text));
-    const _task = (cb) => { if (typeof cb === 'function') return _inFrame(cb); const text = String(cb); return () => { _evalHere(text); }; };
+    const _job = (fn) => _inFrame(function() { try { return fn.apply(this, arguments); } catch (e) { _H.__brwsr_report(e); } });
+    const _task = (cb) => { if (typeof cb === 'function') return _job(cb); const text = String(cb); return _job(() => { _evalHere(text); }); };
     const _frameEval = { eval(x) { return typeof x === 'string' ? _evalHere(x) : x; } }.eval;
     const own = { __proto__: _frameBase || (_frameBase = _makeFrameBase()),
       document: d,
@@ -9800,7 +9818,7 @@ R"JS(
       },
       clearInterval(id) { return _sys.clearInterval(id); },
       queueMicrotask(cb) {
-        if (typeof cb === 'function') return _sys.queueMicrotask(_inFrame(cb));
+        if (typeof cb === 'function') return _sys.queueMicrotask(_job(cb));
       },
       fetch: _inFrame(function(input, init) {
         const base = d.baseURI;
@@ -9814,7 +9832,7 @@ R"JS(
       }),
       requestAnimationFrame(cb) {
         if (typeof cb !== 'function') return 0;
-        const wrapped = _inFrame(cb);
+        const wrapped = _job(cb);
         const hostRaf = _H.__brwsr_host_raf;
         return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(_iPerf.now())), true);
       },
@@ -9873,7 +9891,8 @@ R"JS(
           }
           if (typeof onProp === 'function') {
             _evSet(ev, 'inPassive', _iPassive(k));
-            try { onProp.call(iwinProxy, ev); } catch (_) {}
+            const report = k === 'error' && ev instanceof G.ErrorEvent;
+            try { if ((report ? onProp.call(iwinProxy, ev.message, ev.filename, ev.lineno, ev.colno, ev.error) : onProp.call(iwinProxy, ev)) === report) ev.preventDefault(); } catch (_) {}
           }
           const arr = iListeners.get(k);
           if (arr) {
@@ -18174,6 +18193,7 @@ JSVal call_when_fulfilled(JSRuntime* rt, JSVal promise, JSVal fn, const JSVal* a
     rt->gcTop = &gf;
     JSVal &deps = roots[6], &pending = roots[5]; // what it imports, in order, and what of that is not through yet
     JSObject* exp_obj = rt->newObject(0, nullptr); // becomes the namespace object
+    exp_obj->proto = nullptr;
     JSVal exp_v = fromPtr(TAG_OBJ, exp_obj);
     roots[0] = exp_v;
     JSObject* mod_obj = rt->newObject(0, rt->objProto);
@@ -23986,6 +24006,10 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_layout_rect"));
 
     // (something is observed, and has to be looked at in the next frame)
+    set_hook(b, rt, "__brwsr_report", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        report_uncaught_error(*r, argc ? a[0] : JS_UNDEF);
+        return JS_UNDEF;
+    }, "__brwsr_report"));
     set_hook(b, rt, "__brwsr_observing", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (auto* br = get_bridge(r); br && argc > 1) {
             br->observing = isTruthy(a[0]);
@@ -25291,7 +25315,8 @@ void init_dom_bindings(DomBridge* b) {
         {"q", "HTMLQuoteElement"}, {"time", "HTMLTimeElement"}, {"data", "HTMLDataElement"}, {"datalist", "HTMLDataListElement"},
         {"optgroup", "HTMLOptGroupElement"}, {"title", "HTMLTitleElement"}, {"object", "HTMLObjectElement"}, {"embed", "HTMLEmbedElement"},
         {"menu", "HTMLMenuElement"}, {"font", "HTMLFontElement"}, {"param", "HTMLParamElement"}, {"dir", "HTMLDirectoryElement"},
-        {"frameset", "HTMLFrameSetElement"}, {"math", "MathMLElement"},
+        {"frameset", "HTMLFrameSetElement"}, {"unknown element", "HTMLUnknownElement"}, {"math", "MathMLElement"},
+        {"listing", "HTMLPreElement"}, {"xmp", "HTMLPreElement"},
         {"svg style", "SVGStyleElement"}, {"svg path", "SVGPathElement"}, {"svg g", "SVGGElement"}, {"svg rect", "SVGRectElement"}, {"svg circle", "SVGCircleElement"},
         {"svg ellipse", "SVGEllipseElement"}, {"svg line", "SVGLineElement"}, {"svg polygon", "SVGPolygonElement"},
         {"svg polyline", "SVGPolylineElement"}, {"svg text", "SVGTextElement"}, {"svg use", "SVGUseElement"}, {"svg defs", "SVGDefsElement"},
@@ -25302,6 +25327,10 @@ void init_dom_bindings(DomBridge* b) {
         {"svg filter", "SVGFilterElement"}, {"svg foreignObject", "SVGForeignObjectElement"}, {"svg foreignobject", "SVGForeignObjectElement"},
     };
     b->tag_protos.clear();
+    for (const char* plain : {"abbr", "acronym", "address", "article", "aside", "b", "basefont", "bdi", "bdo", "big", "center", "cite", "code", "dd", "dfn", "dt", "em",
+                              "figcaption", "figure", "footer", "header", "hgroup", "i", "kbd", "main", "mark", "nav", "nobr", "noembed", "noframes", "noscript", "plaintext",
+                              "rb", "rp", "rt", "rtc", "ruby", "s", "samp", "search", "section", "small", "strike", "strong", "sub", "summary", "sup", "tt", "u", "var", "wbr"})
+        b->tag_protos[plain] = b->elem_proto;
     for (const auto& tc : kTagCtors) {
         if (JSObject* tp = get_ctor_proto(tc.second)) b->tag_protos[tc.first] = tp;
     }
@@ -25816,7 +25845,9 @@ void JsEngine::frame_loaded(Node* iframe, std::string_view url, int vw, int vh) 
 void JsEngine::start_frame(Node* iframe) {
     if (!iframe || !iframe->iframe_doc || !iframe->iframe_doc->root) return;
     const Document& doc = *iframe->iframe_doc;
-    if (doc.sandbox.allows("allow-scripts") && has_scripts(doc)) _impl->start(iframe);
+    if (!doc.sandbox.allows("allow-scripts") || !has_scripts(doc)) return;
+    // Its handlers find the window also if no script ran before
+    if (const auto state = _impl->start(iframe); state && state->bridge.doc != &doc) state->bridge.iframe_root_to_el[doc.root->id] = iframe;
 }
 
 void JsEngine::frame_resized(const Node& iframe, int vw, int vh) {
@@ -26332,14 +26363,16 @@ bool JsEngine::Impl::eval(const std::shared_ptr<RuntimeState> state, std::string
     }
 }
 
-void JsEngine::report_script_error(bool muted) {
-    const auto state = _impl->runtimes.page();
+void JsEngine::report_script_error(bool muted, const Node* iframe) {
+    const Document* doc = iframe ? iframe->iframe_doc.get() : nullptr;
+    const auto state = !iframe ? _impl->runtimes.page() : doc ? _impl->of(doc->root.get()) : nullptr;
     if (!state || !state->rt || state->bridge.detached || state->bridge.reporting_error) return;
     JSRuntime& rt = *state->rt;
     DomBridge& br = state->bridge;
     const RunningScope running(br);
     {
         BoolFlagGuard guard(br.reporting_error);
+        const ContextScope context(rt, doc ? document_context(&br, doc) : rt.alsContext);
         run_guarded(rt, br, [&] { publish_uncaught_error(rt, &br, rt.thrownVal, muted ? "Script error." : ""); });
     }
     if (rt.callDepth == 0) drain_microtasks_safe(rt);
@@ -28279,7 +28312,7 @@ void JsEngine::run_scroll_steps() {}
 bool JsEngine::script_running() const { return false; }
 bool JsEngine::resolve_blob_url(std::string_view, std::string&) { return false; }
 void JsEngine::set_current_script(Node*) {}
-void JsEngine::report_script_error(bool) {}
+void JsEngine::report_script_error(bool, const Node*) {}
 Node* JsEngine::current_script() const { return nullptr; }
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
 void JsEngine::set_markup_writer(std::function<bool(Document&, std::string_view)>) {}

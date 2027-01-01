@@ -333,6 +333,7 @@ void test_checked_state() {
 
 void test_svg_names() {
     Page p("<!doctype html><html><body><div id=d><svg viewBox='0 0 1 1' foo=1 xlink:href=a><linearGradient gradientUnits=x /><foreignObject><p tabIndex=1><br></p></foreignObject></svg></div></body></html>");
+    CHECK(p.expect("['foo', 'blink', 'center', 'x-y', 'xmp', 'b'].map(n => document.createElement(n).constructor.name).join()", "HTMLUnknownElement,HTMLUnknownElement,HTMLElement,HTMLElement,HTMLPreElement,HTMLElement"));
     p.eval("var d = document.getElementById('d'), s = d.firstChild, g = s.firstChild, S = (n) => new XMLSerializer().serializeToString(n);");
     const char* svg = "viewBox=\"0 0 1 1\" foo=\"1\" xlink:href=\"a\"><linearGradient gradientUnits=\"x\"></linearGradient><foreignObject><p tabindex=\"1\"><br></p></foreignObject></svg>";
     CHECK(p.expect("d.innerHTML", (std::string("<svg ") + svg).c_str()));
@@ -802,7 +803,7 @@ var i = b1.i, fd = () => JSON.stringify([...new FormData(f)].map(([k, v]) => [k,
 void test_module_code() {
     brwsr::Browser b(200, 100, true);
     b.load_html("<script type=module>const f = function () { return this; }; var got = [this, f(), typeof exports, typeof module, typeof require, typeof __filename].join(); try { undeclared = 1; } catch (e) { got += e.name; } window.got = got;</script>"
-                "<script>import(URL.createObjectURL(new Blob(['export const a = 1; export default 2;'], { type: 'text/javascript' }))).then(m => window.ns = [String(m), Object.getPrototypeOf(m), Object.keys(m).sort(), 'hasOwnProperty' in m].join());</script>",
+                "<script>import(URL.createObjectURL(new Blob(['export const a = 1; export default 2;'], { type: 'text/javascript' }))).then(m => window.ns = [Object.prototype.toString.call(m), Object.getPrototypeOf(m), Object.keys(m).sort(), 'hasOwnProperty' in m].join());</script>",
                 brwsr::Url::parse("https://example.com/"));
     const auto run = [&](const char* code) { std::string out; b.js_engine().eval(code, &out); return out; };
     for (int i = 0; i < 20 && run("typeof ns") != "string"; ++i) b.js_engine().tick_timers(20.0);

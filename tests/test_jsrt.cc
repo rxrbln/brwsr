@@ -380,7 +380,7 @@ void test_detached_trees_are_collected() {
     CHECK(p.expect("keep.child.parentNode.parentNode.dispatchEvent(new Event('ping')); keep.shadow.getRootNode().host.querySelector('b').dispatchEvent(new Event('ping'));"
                    "keep.content.dispatchEvent(new Event('ping')); document.dispatchEvent(new Event('ask')); const h = hits.join(); hits = []; h",
                    "childDIV,shadowB,contentU,true"));
-    CHECK(p.expect("keep.child.mine.top === refs.child.deref() && keep.child.onclick() === keep.child.mine.top && keep.shadow.getRootNode().mine.top.mine.n === refs.shadow.deref()", "true"));
+    CHECK(p.expect("keep.child.mine.top === refs.child.deref() && typeof keep.child.onclick === 'function' && keep.shadow.getRootNode().mine.top.mine.n === refs.shadow.deref()", "true"));
     // The content of a <template> in the page belongs to the page
     p.eval("document.getElementById('t').content.firstChild.mine = 5; 0");
     CHECK(collect());

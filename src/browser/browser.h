@@ -478,8 +478,8 @@ private:
     bool write_markup(Document& doc, std::string_view text);
     bool script_allowed(const Node& script, std::string_view url, std::string_view text); // by the policies of its document
     bool run_inline_script(Node* script);
-    bool script_error_readable(const Node* script, const std::string& url) const;
-    void script_failed(const std::string& label, const std::string& error, bool muted);
+    bool script_error_readable(const Node* script, const std::string& url, const Url& client) const;
+    void script_failed(const std::string& label, const std::string& error, bool muted, const Node* iframe = nullptr);
     int64_t initial_load_elapsed_ms() const;
     int64_t initial_load_remaining_ms() const;
     void update_page(bool load_page_iframes);

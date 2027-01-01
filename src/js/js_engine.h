@@ -380,7 +380,7 @@ public:
     void set_current_script(Node* script_node);
     Node* current_script() const;
     // The error that the last evaluation of a <script> ended with, as an event of the window; muted: without its content
-    void report_script_error(bool muted);
+    void report_script_error(bool muted, const Node* iframe = nullptr);
     // Runs an inline script that another script inserted, at once; false if its document is not shown
     void set_inline_script_runner(std::function<bool(Node*)> run);
     // document.write(): false if the parser of the document takes no text now
