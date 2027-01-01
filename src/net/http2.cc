@@ -829,6 +829,8 @@ H2ExchangeResult h2_perform_request(const H2HeaderList& req_headers,
 struct H2Session::Impl {
     static constexpr uint32_t kMaxStreamId = 0x7FFFFFFFu; // (1u << 31) - 1
     static constexpr int64_t  kIdleTtlMs   = 60000;
+    static constexpr int64_t  kQuietMs     = 10000; // as Chromium: a PING goes before the next request then
+    static constexpr int64_t  kPingLimitMs = 10000;
 
     struct RxChunk {
         std::vector<uint8_t> data;
@@ -887,6 +889,7 @@ struct H2Session::Impl {
     std::unordered_map<uint32_t, std::shared_ptr<StreamState>> active_streams;
     uint32_t next_stream_id = 1u;
     bool preface_sent = false;
+    int64_t last_read_ms = h2_monotonic_ms(), ping_ms = 0; // 0: no answer to a PING is missing
     uint32_t peer_max_frame_size = 16384u;
     uint32_t peer_initial_window_size = 65535u;
     int64_t conn_send_window = 65535;
@@ -1012,6 +1015,13 @@ struct H2Session::Impl {
         if (!preface_sent) {
             append_preface_and_settings(tx_buf);
             preface_sent = true;
+        }
+
+        // A connection that was lost in silence must not hold the new requests
+        if (const int64_t now = h2_monotonic_ms(); ping_ms == 0 && now - last_read_ms > kQuietMs) {
+            constexpr uint8_t payload[8] = {};
+            append_frame(tx_buf, H2FrameType::Ping, 0, 0, payload, sizeof(payload));
+            ping_ms = now;
         }
 
         for (auto& st : to_start) {
@@ -1415,6 +1425,8 @@ struct H2Session::Impl {
                 if (rr == TlsIoResult::Ok && got > 0) {
                     rx_buf.insert(rx_buf.end(), tmp, tmp + got);
                     total_read_this_iter += got;
+                    last_read_ms = h2_monotonic_ms();
+                    ping_ms = 0;
                     if (!process_frames()) {
                         close_reason = "HTTP/2 protocol error";
                         fatal = true;
@@ -1457,6 +1469,15 @@ struct H2Session::Impl {
                 const int64_t rem = kIdleTtlMs - (h2_monotonic_ms() - last_active_ms.load(std::memory_order_relaxed));
                 if (rem <= 0) break;
                 poll_ms = static_cast<int>(std::min<int64_t>(rem, kIdleTtlMs));
+            }
+
+            if (ping_ms != 0) {
+                const int64_t rem = ping_ms + kPingLimitMs - h2_monotonic_ms();
+                if (rem <= 0) {
+                    close_reason = "HTTP/2 PING without answer";
+                    break;
+                }
+                poll_ms = static_cast<int>(std::min<int64_t>(poll_ms, rem));
             }
 
             short fd_ev = POLLIN;

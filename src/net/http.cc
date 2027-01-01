@@ -1299,6 +1299,18 @@ void set_tcp_nodelay(int fd) {
     (void)fd;
 #endif
 }
+
+// Finds out that the peer of a silent connection is gone; the times are those of Chromium
+void set_tcp_keepalive(int fd) {
+    int on = 1, seconds = 45;
+    sockets::set_option(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on));
+#if defined(TCP_KEEPIDLE) && defined(TCP_KEEPINTVL)
+    sockets::set_option(fd, IPPROTO_TCP, TCP_KEEPIDLE, &seconds, sizeof(seconds));
+    sockets::set_option(fd, IPPROTO_TCP, TCP_KEEPINTVL, &seconds, sizeof(seconds));
+#else
+    (void)seconds;
+#endif
+}
 #endif
 
 #ifndef BRWSR_KRNL
@@ -1751,6 +1763,7 @@ int connect_tcp(const std::string& host, uint16_t port, std::string& error,
     if (winner >= 0) {
         // Keep the HTTP connection nonblocking so reads do not need per-chunk mode changes.
         set_tcp_nodelay(winner);
+        set_tcp_keepalive(winner);
 #if defined(__linux__) && defined(TCP_QUICKACK)
         {
             int one = 1;
