@@ -38,7 +38,11 @@
 #ifndef BRWSR_KRNL
 #include <mutex>
 #ifndef _WIN32
+#ifndef __APPLE__
 #include <sys/random.h>
+#else
+#include <stdlib.h>
+#endif
 #endif
 #endif
 
@@ -129,7 +133,10 @@ bool fill_random(uint8_t* out, size_t n) {
 #else
     if (!out || n == 0) return true;
     size_t got = 0;
-#ifndef BRWSR_KRNL
+#if defined(__APPLE__)
+    arc4random_buf(out, n); // no getrandom() on macOS; kernel CSPRNG, cannot fail
+    return true;
+#elif !defined(BRWSR_KRNL)
     while (got < n) {
         ssize_t r = ::getrandom(out + got, n - got, 0);
         if (r > 0) {
@@ -2520,7 +2527,12 @@ bool TlsStream::connect(int sock_fd, const std::string& host, std::string& error
     } else {
         SSL_set_tlsext_host_name(_impl->ssl, host.c_str());
         SSL_set_hostflags(_impl->ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+#if OPENSSL_VERSION_MAJOR >= 4
+        // OpenSSL 4 deprecates SSL_set1_host(): same SAN dNSName reference identifier, DNS names only
+        if (SSL_set1_dnsname(_impl->ssl, host.c_str()) != 1) {
+#else
         if (SSL_set1_host(_impl->ssl, host.c_str()) != 1) {
+#endif
             error = "TLS hostname verification setup failed";
             close();
             return false;

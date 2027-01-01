@@ -64,6 +64,16 @@ private:
 #endif
 };
 
+#ifndef _WIN32
+const timespec& modified(const struct stat& st) {
+#ifdef __APPLE__
+    return st.st_mtimespec;
+#else
+    return st.st_mtim;
+#endif
+}
+#endif
+
 } // namespace
 
 bool OriginFile::changed() const {
@@ -74,7 +84,7 @@ bool OriginFile::changed() const {
            now.st_mtime != _stamp.st_mtime;
 #else
     return now.st_ino != _stamp.st_ino || now.st_dev != _stamp.st_dev || now.st_size != _stamp.st_size ||
-           now.st_mtim.tv_sec != _stamp.st_mtim.tv_sec || now.st_mtim.tv_nsec != _stamp.st_mtim.tv_nsec;
+           modified(now).tv_sec != modified(_stamp).tv_sec || modified(now).tv_nsec != modified(_stamp).tv_nsec;
 #endif
 }
 

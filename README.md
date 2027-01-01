@@ -46,6 +46,38 @@ The optional JavaScript build embeds the x86-64 VM from `krnl/rivr`. Use the sam
 revision for the SDK and VM, with support for krnl job queues and single-mapped JIT code.
 Run `brwsr --headless --eval "[1,2,3].join()" about:blank` to check the engine.
 
+### Crash reports on Linux, macOS and krnl
+
+The browser appends to `$HOME/.brwsr-crash.log`. Set `BRWSR_CRASH_LOG` to
+choose another file, or set it to an empty string to disable reporting.
+Without a home directory, krnl uses `/tmp/brwsr-crash.log`. Choose a writable
+persistent path to keep reports across guest reboots. If the file cannot be
+opened, native faults go to standard error. Logs can contain URLs, page text
+and addresses. Review them before sharing.
+
+Reports include the time in Unix seconds, process ID, Linux thread ID and
+the first 100 nonfatal JavaScript errors per process with available frames.
+Fatal VM errors bypass the limit. JavaScript builds use a host-side C++ tool
+(`tools/js_crash_hooks.cc`) to insert reporting hooks in the embedded VM. For
+an in-guest JavaScript build, also copy `build/krnl-generated/` to the same
+relative path after generating the compile script.
+
+Fatal signals include the signal number and available fault address. Linux
+x86, x86-64 and AArch64, macOS arm64/x86-64, and krnl x86-64 also report the
+interrupted registers, and Linux/krnl report up to 48 caller addresses. JIT
+code, missing frame pointers, damaged stacks or a signal reissued by a runtime
+can shorten or obscure the trace. Other architectures currently get signal
+details only. Linux preserves the default signal termination and core dump
+policy. The alternate signal stack is set up on the main thread.
+
+Keep the matching unstripped executable. For addresses in the browser itself,
+subtract the reported `bias` from `pc` (zero bias on static krnl) and use
+`addr2line -Cfi -e build/brwsr ADDRESS` or substitute the matching
+`brwsr.elf`. For each `caller`, also subtract one byte to locate the call site.
+Use the matching shared object and its load address for library frames.
+Run `python3 tests/crash_report.py build/brwsr` on Linux to exercise a
+deliberate fault in a subprocess and verify JavaScript logging.
+
 ### Pure Dependency-Free Linux Build
 
 ```sh
@@ -104,3 +136,29 @@ make krnl-rivr-link KRNL_GUEST_DIR=/path/to/obj
 
 The linked executable is `build/krnl-rivr/x86_64/brwsr-native.elf`. Run it on krnl with
 `./brwsr-native.elf file:///work/test.html --headless --dump-layout` to inspect a local page.
+
+### JavaScript JIT diagnostics on Windows, Linux, macOS and krnl
+
+Each report includes the brwsr and rivr Git commits from the build checkout.
+The krnl target uses the nested `krnl/rivr` revision. A checkout without Git
+metadata reports `unknown`. Keep local patches alongside unstripped binaries
+because the IDs describe HEAD and cannot identify uncommitted edits.
+
+A `jit fault` line means the faulting instruction address was inside a
+registered JavaScript function. It gives the function name, source label,
+starting line and column, compilation tier, optimization level, `jitFast`
+when enabled, executable address, byte size and offset. Source coordinates
+identify the function start. Inline scripts and eval may have only a label.
+The address alone cannot establish what caused the fault.
+
+Up to eight `jit recent` lines show recent VM entries into generated code on
+the faulting thread, newest first. Direct calls between compiled functions
+and inlined calls can bypass these hooks. The registry keeps up to 2,048
+emitted ranges and retires them when their runtime shuts down. A crash
+during registration can report `jit registry busy`. An absent match is
+inconclusive. WebAssembly, regular expressions and media JITs are outside
+this JavaScript registry. Check reports for sensitive data before sharing.
+
+With a JIT-enabled Linux browser, run
+`python3 tests/jit_report.py build/brwsr` to include a hot-loop
+check along with the native fault and registry tests.

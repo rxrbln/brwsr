@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Select brwsr's embedded VM without rivr's POSIX Node.js CLI and reactor."""
 from pathlib import Path
+import os
+import subprocess
 import sys
 
 vm = Path('rivr/examples/vm')
@@ -24,7 +26,7 @@ for header in ('arpa/inet.h', 'netdb.h', 'netinet/in.h', 'poll.h', 'pwd.h',
                'sys/socket.h', 'sys/utsname.h', 'sys/wait.h'):
     js = js.replace(f'#include <{header}>\n', '')
 for first, stop in (
-    ('// --- Node.js path module', 'static JSVal natGlobalGet('),
+    ('// --- Node.js path module', 'static bool globalOnTarget('),
     ('// --- Node.js process global', '// --- Node.js EventEmitter'),
     ('// --- Node.js os (', '// --- eval, new Function'),
     ('  if (enableNodeHostAPIs) {\n    // Live Proxy-backed process.env', '  initTier1Builtins();'),
@@ -59,25 +61,10 @@ js = replace_once(js, posix_cleanup, 'void JSRuntime::safeCleanupTier1() {}\n\n'
 if 'localtime_r(&tt, &lt)' in js:
     js = js.replace('localtime_r(&tt, &lt)', 'localtime_s(&lt, &tt) == 0')
 js = js[:js.index('// --- Built-in Verification Suite')]
-# Fatal throws have no outer error frame. Report before shutdown and exit(1).
-js = replace_once(js, '      fprintf(stderr, "Uncaught %s\\n", s.c_str());', r"""
-      fprintf(stderr, "Uncaught %s\n", s.c_str());
-      std::string stack = formatStack("Uncaught", s);
-      if (isTag(v, TAG_OBJ)) {
-        // Never invoke getters or proxy traps during fatal reporting.
-        JSObject* obj = asPtr<JSObject>(v);
-        if (!(obj->flags & (OBJ_DICT | OBJ_PROXY | OBJ_HAS_ACC))) {
-          u32 slot = shapes[obj->shapeId].propSlot.find(propStack);
-          if (slot != SmallU32Map::EMPTY && isTag(obj->slots[slot], TAG_STR))
-            stack = toString(obj->slots[slot]);
-        }
-      }
-      report_windows_js_error(s.c_str(), stack.c_str(), true);""")
-for reason in ('Uncaught exception', 'Uncaught [exception]'):
-    statement = f'fprintf(stderr, "{reason}\\n");'
-    js = replace_once(js, statement, statement + f'\n      report_windows_js_error("{reason}", "", true);')
-js = replace_once(js, '    exit(1);\n  }\n  void expect(int k)',
-                  '    report_windows_js_error("Parser error", msg, true);\n    exit(1);\n  }\n  void expect(int k)')
+js = subprocess.run([os.environ["BRWSR_CRASH_HOOKS"]], input=js, text=True,
+                    stdout=subprocess.PIPE, check=True).stdout
+compile_start = section(js, '[[gnu::cold]] bool JSRuntime::jitCompileBatch(', '\n')
+js = replace_once(js, compile_start, compile_start + '\n#ifdef BRWSR_NO_NATIVE_JIT\n  return false;\n#endif')
 
 # Trace the first completed native invocation when BRWSR_JIT_STATS=1 is set so
 # code generation and execution are independently observable.

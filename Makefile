@@ -11,7 +11,13 @@ BITS     ?=
 BITS_FLAG := $(if $(filter 32,$(BITS)),-m32,)
 RIVR_BUILD ?= $(if $(or $(filter 32,$(BITS)),$(findstring -m32,$(CXX))),build32,build)
 
+HOST_OS  := $(shell uname -s)
+
 # Feature toggles for Linux host builds (set =0 for pure dependency-free builds)
+ifeq ($(HOST_OS),Darwin)
+# macOS has no GLX/EGL to load GL entry points from: composite with the software rasterizer
+USE_GL       ?= 0
+endif
 USE_SDL2     ?= 1
 USE_GL       ?= 1
 USE_FREETYPE ?= 0
@@ -74,7 +80,7 @@ CORE_SRC := \
 EXTRA_CXXFLAGS ?=
 EXTRA_LDFLAGS  ?=
 
-HOST_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++20 -Wall -Wextra -Werror \
+HOST_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -fno-omit-frame-pointer -std=c++20 -Wall -Wextra -Werror \
 	-fno-exceptions -fno-rtti \
 	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr/lib -MMD -MP $(EXTRA_CXXFLAGS)
 HOST_LDFLAGS := $(BITS_FLAG) -lpthread -lm $(EXTRA_LDFLAGS)
@@ -96,9 +102,23 @@ ifeq ($(USE_OPENSSL),1)
 	HOST_LDFLAGS  += -lssl -lcrypto
 endif
 
+# macOS: SDL2 and OpenSSL come from Homebrew (OpenSSL is keg-only, outside the default search path)
+ifeq ($(HOST_OS),Darwin)
+BREW_PREFIX    ?= $(shell brew --prefix 2>/dev/null)
+OPENSSL_PREFIX ?= $(shell brew --prefix openssl 2>/dev/null)
+ifneq ($(BREW_PREFIX),)
+	HOST_CXXFLAGS += -isystem $(BREW_PREFIX)/include
+	HOST_LDFLAGS  += -L$(BREW_PREFIX)/lib
+endif
+ifneq ($(OPENSSL_PREFIX),)
+	HOST_CXXFLAGS += -isystem $(OPENSSL_PREFIX)/include
+	HOST_LDFLAGS  += -L$(OPENSSL_PREFIX)/lib
+endif
+endif
+
 RIVR_LIB :=
-RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -std=c++20 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
-	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr/lib -isystem rivr -isystem rivr/comp -MD -MP $(EXTRA_CXXFLAGS)
+RIVR_JS_CXXFLAGS := $(BITS_FLAG) $(OPT) -g -fno-omit-frame-pointer -std=c++20 -Wall -Wextra -Werror -fno-exceptions -fno-rtti \
+	-Isrc -Ikrnl/include -Ikrnl/user -Ikrnl/lib -Irivr/lib -isystem $(BUILD)/host/generated -isystem rivr -isystem rivr/comp -MD -MP $(EXTRA_CXXFLAGS)
 
 ifeq ($(USE_RIVR_JS),1)
 	HOST_MACHINE := $(shell $(CXX) $(BITS_FLAG) -dumpmachine 2>/dev/null)
@@ -109,7 +129,7 @@ ifeq ($(USE_RIVR_JS),1)
 endif
 
 CORE_OBJ := $(CORE_SRC:%.cc=$(BUILD)/host/%.o)
-HOST_OBJ := $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/js/origin_file.o $(BUILD)/host/src/js/web_storage.o $(BUILD)/host/src/media/jit_dsp.o $(BUILD)/host/src/platform/platform_linux.o
+HOST_OBJ := $(BUILD)/host/src/platform/crash_report.o $(CORE_OBJ) $(BUILD)/host/src/browser/async_host.o $(BUILD)/host/src/js/js_engine.o $(BUILD)/host/src/js/origin_file.o $(BUILD)/host/src/js/web_storage.o $(BUILD)/host/src/media/jit_dsp.o $(BUILD)/host/src/platform/platform_linux.o
 MAIN_OBJ := $(BUILD)/host/src/main.o
 TEST_OBJ := $(patsubst %.cc,$(BUILD)/host/%.o,$(sort $(wildcard tests/test_*.cc)))
 ifeq ($(USE_RIVR_JS),1)
@@ -128,7 +148,17 @@ rivr/$(RIVR_BUILD)/librivr-host.a: FORCE
 rivr/$(RIVR_BUILD)/libwasmjit.a: rivr/$(RIVR_BUILD)/librivr-host.a FORCE
 	$(MAKE) -C rivr BUILD=$(RIVR_BUILD) CXX="$(CXX)" CXXFLAGS="$(if $(filter 32,$(BITS)),-m32 )$(OPT) -g" HOST_BACKEND=$(shell echo $(HOST_BACKEND) | tr A-Z a-z) libwasmjit
 
-$(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB)
+# This generator runs on the build host, even for MinGW and krnl.
+CRASH_CONTEXT := $(wildcard tools/js_crash_context.cc)
+$(BUILD)/tools/js_crash_hooks: tools/js_crash_hooks.cc tools/js_crash_hooks.h $(CRASH_CONTEXT)
+	@mkdir -p $(dir $@)
+	$(HOSTCXX) -std=c++17 -O2 $(if $(CRASH_CONTEXT),-DBRWSR_CRASH_CONTEXT) $(filter %.cc,$^) -o $@
+
+$(BUILD)/host/generated/examples/vm/jsjit.cc: rivr/examples/vm/jsjit.cc $(BUILD)/tools/js_crash_hooks
+	@mkdir -p $(dir $@)
+	@$(BUILD)/tools/js_crash_hooks < $< > $@.tmp && mv $@.tmp $@
+
+$(BUILD)/host/src/js/js_engine.o: src/js/js_engine.cc $(RIVR_LIB) $(if $(filter 1,$(USE_RIVR_JS)),$(BUILD)/host/generated/examples/vm/jsjit.cc)
 	@mkdir -p $(dir $@)
 	$(CXX) $(RIVR_JS_CXXFLAGS) $(if $(filter 1,$(USE_RIVR_JS)),-Wno-clobbered,) -c -o $@ $<
 
@@ -188,7 +218,7 @@ ifeq ($(KRNL_JS),1)
 ifneq ($(ARCH),x86_64)
 $(error KRNL_JS=1 requires ARCH=x86_64)
 endif
-KRNL_JS_FLAGS := -DBRWSR_HAS_RIVR_JS -DRIVR_BACKEND_X86 -isystem krnl/rivr -isystem krnl/rivr/comp -isystem krnl/rivr/examples/vm
+KRNL_JS_FLAGS := -isystem $(BUILD)/krnl-generated -DBRWSR_HAS_RIVR_JS -DRIVR_BACKEND_X86 -isystem krnl/rivr -isystem krnl/rivr/comp -isystem krnl/rivr/examples/vm
 endif
 KRNL_DIR := $(BUILD)/krnl$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
 # krnl's kit for programs outside its tree: compiler, flags and libraries of the architecture
@@ -196,13 +226,17 @@ KRNL_SDK := krnl/build/$(ARCH)/sdk.mk
 ifneq ($(filter krnl-link krnl-rivr-build krnl-rivr-guest-link $(KRNL_DIR)/%,$(MAKECMDGOALS)),)
 include $(KRNL_SDK)
 endif
-KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -Wall -Wextra -Werror -DBRWSR_HAS_GL -DBRWSR_KRNL \
+KRNL_APP_CXXFLAGS = -isystem krnl/include/c++ $(KRNL_CXXFLAGS) -O2 -gline-tables-only -fno-omit-frame-pointer -Wall -Wextra -Werror -DBRWSR_HAS_GL -DBRWSR_KRNL \
 	-Isrc -isystem krnl/lib -isystem rivr/lib -MMD -MP
 
-KRNL_SRC := $(CORE_SRC) src/js/js_engine.cc $(if $(filter 1,$(KRNL_JS)),src/js/origin_file.cc src/js/web_storage.cc) src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
+KRNL_SRC := src/platform/crash_report.cc $(CORE_SRC) src/js/js_engine.cc $(if $(filter 1,$(KRNL_JS)),src/js/origin_file.cc src/js/web_storage.cc) src/media/jit_dsp.cc src/platform/platform_krnl.cc src/main.cc
 KRNL_OBJ := $(KRNL_SRC:%.cc=$(KRNL_DIR)/%.o)
 
 ifeq ($(KRNL_JS),1)
+$(KRNL_DIR)/src/js/js_engine.o: $(BUILD)/krnl-generated/examples/vm/jsjit.cc
+$(BUILD)/krnl-generated/examples/vm/jsjit.cc: krnl/rivr/examples/vm/jsjit.cc $(BUILD)/tools/js_crash_hooks
+	@mkdir -p $(dir $@)
+	@$(BUILD)/tools/js_crash_hooks < $< > $@.tmp && mv $@.tmp $@
 $(KRNL_DIR)/src/js/js_engine.o: KRNL_APP_CXXFLAGS += $(KRNL_JS_FLAGS) -Wno-unknown-warning-option -Wno-deprecated-volatile -Wno-unused-function
 endif
 
@@ -225,11 +259,14 @@ krnl-link: $(KRNL_OBJ)
 # The same sources and flags for a host compiler and /bin/rivr on krnl.
 KRNL_RIVR ?= rivr
 KRNL_RIVR_DIR := $(BUILD)/krnl-rivr$(if $(filter 1,$(KRNL_JS)),-js)/$(ARCH)
+ifeq ($(KRNL_JS),1)
+$(KRNL_RIVR_DIR)/src/js/js_engine.o krnl-rivr-script: $(BUILD)/krnl-generated/examples/vm/jsjit.cc
+endif
 KRNL_RIVR_FLAGS := --target x86-64-krnl -ffreestanding -std=c++20 -O2 -fno-exceptions -DBRWSR_HAS_GL -DBRWSR_KRNL \
 	-Isrc -isystem krnl/include/c++ -isystem krnl/include/libc -isystem krnl/include -isystem krnl/user -isystem krnl/lib -isystem rivr/lib -I$(BUILD)/gen
 KRNL_RIVR_OBJ := $(KRNL_SRC:%.cc=$(KRNL_RIVR_DIR)/%.o)
 KRNL_GUEST_DIR ?= obj$(if $(filter 1,$(KRNL_JS)),-js)
-krnl_rivr_flags = $(KRNL_RIVR_FLAGS) $(if $(filter src/js/js_engine.cc,$(1)),$(KRNL_JS_FLAGS))
+krnl_rivr_flags = $(KRNL_RIVR_FLAGS) $(if $(filter src/platform/crash_report.cc,$(1)),$(call crash_flags,krnl/rivr)) $(if $(filter src/js/js_engine.cc,$(1)),$(KRNL_JS_FLAGS))
 guest_obj = $(KRNL_GUEST_DIR)/$(subst /,_,$(1)).o
 
 ifneq ($(ARCH),x86_64)
@@ -283,3 +320,27 @@ test-compliance test-url test-html: $(BUILD)/compliance-probe
 test-compliance test-css: $(BUILD)/brwsr
 test-compliance test-url test-html test-css:
 	python3 -B tests/compliance/run.py --build $(BUILD) $(@:test-%=%) $(COMPLIANCE_ARGS)
+
+# Refresh crash revision header only when HEAD changes (including linked worktrees),
+# avoiding unconditional relinks on no-op builds. An empty submodule directory never inherits parent HEAD.
+crash_revision = $(shell if test -e $(1)/.git; then git -C $(1) rev-parse --verify HEAD 2>/dev/null || echo unknown; else echo unknown; fi)
+crash_flags = -DBRWSR_REVISION=$(call crash_revision,.) -DBRWSR_RIVR_REVISION=$(call crash_revision,$(1))
+
+CRASH_REV_HOST := $(BUILD)/gen/crash_revision.h
+$(CRASH_REV_HOST): FORCE
+	@mkdir -p $(dir $@)
+	@printf '#define BRWSR_REVISION %s\n#define BRWSR_RIVR_REVISION %s\n' \
+		"$(call crash_revision,.)" "$(call crash_revision,rivr)" > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+CRASH_REV_KRNL := $(BUILD)/krnl-gen/crash_revision.h
+$(CRASH_REV_KRNL): FORCE
+	@mkdir -p $(dir $@)
+	@printf '#define BRWSR_REVISION %s\n#define BRWSR_RIVR_REVISION %s\n' \
+		"$(call crash_revision,.)" "$(call crash_revision,krnl/rivr)" > $@.tmp
+	@cmp -s $@.tmp $@ && rm -f $@.tmp || mv $@.tmp $@
+
+$(BUILD)/host/src/platform/crash_report.o $(BUILD)/host/windows/crash_report.o: $(CRASH_REV_HOST)
+$(BUILD)/host/src/platform/crash_report.o $(BUILD)/host/windows/crash_report.o: private HOST_CXXFLAGS += -I$(BUILD)/gen
+$(KRNL_DIR)/src/platform/crash_report.o: $(CRASH_REV_KRNL)
+$(KRNL_DIR)/src/platform/crash_report.o: private KRNL_APP_CXXFLAGS += -I$(BUILD)/krnl-gen

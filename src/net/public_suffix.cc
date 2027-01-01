@@ -27,6 +27,20 @@ static const char brwsr_psl_begin[] = {
 #embed "public_suffix_list.dat"
 };
 static constexpr auto brwsr_psl_end = brwsr_psl_begin + sizeof(brwsr_psl_begin);
+#elif defined(__APPLE__)
+// Mach-O: read-only data lives in __TEXT,__const and C symbols carry a leading underscore
+__asm__(
+    ".pushsection __TEXT,__const\n"
+    ".globl _brwsr_psl_begin\n"
+    ".globl _brwsr_psl_end\n"
+    "_brwsr_psl_begin:\n"
+    ".incbin \"src/net/public_suffix_list.dat\"\n"
+    "_brwsr_psl_end:\n"
+    ".byte 0\n"
+    ".popsection\n");
+
+extern "C" const char brwsr_psl_begin[];
+extern "C" const char brwsr_psl_end[];
 #else
 __asm__(
 #ifdef _WIN32
