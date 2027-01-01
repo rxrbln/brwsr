@@ -30,6 +30,12 @@ public:
     std::vector<Line> lines;
     float line_h = 0.0f;
 
+    struct Part {
+        size_t line, from, to; // in `shown`
+        float x, w;
+    };
+    std::vector<Part> parts() const; // what is drawn: the lines without their tabs
+
     const ComputedStyle& style() const { return _st; } // that of the placeholder if it is shown
     float end() const { return lines[0].x + lines[0].w; }
     size_t line_of(size_t pos) const;
@@ -42,7 +48,8 @@ public:
     std::vector<Rect> marks(size_t from, size_t to) const; // behind selected text
 
 private:
-    float measure(size_t from, size_t to) const;
+    float measure(size_t from, size_t to, float at = 0.0f) const; // `at`: from the edge that tabs count from
+    float from_start(const Line& line, size_t to) const { return measure(line.from, to, line.from == 0 ? _indent : 0.0f); }
     size_t in_shown(size_t pos) const;
     size_t in_value(size_t pos) const;
     void wrap(size_t from, size_t to, float width);

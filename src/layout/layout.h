@@ -164,6 +164,7 @@ struct SvgUsers {
 SvgUsers svg_users(const LayoutBox& root);
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts); // in px
+float tab_width(const ComputedStyle& st, float space, float from); // of a tab that begins `from` the edge of the block
 std::string apply_text_transform(std::string s, TextTransform tt);
 float measure_run(std::string_view text, const InlineRun& run, FontEngine& fonts); // width of text in the style of the run
 float normal_line_height(const ComputedStyle& st, FontEngine& fonts);

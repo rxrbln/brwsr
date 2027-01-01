@@ -35,7 +35,7 @@ FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fon
         const size_t nl = many ? shown.find('\n', from) : std::string::npos;
         const size_t to = nl == std::string::npos ? shown.size() : nl;
         if (wraps) wrap(from, to, width);
-        else lines.push_back({from, to, 0.0f, measure(from, to)});
+        else lines.push_back({from, to, 0.0f, measure(from, to, lines.empty() ? _indent : 0.0f)});
         if (nl == std::string::npos) break;
         from = nl + 1;
     }
@@ -45,16 +45,38 @@ FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fon
     _empty_x = _indent + std::max(0.0f, width - _indent) * part;
 }
 
-float FieldText::measure(size_t from, size_t to) const {
-    const std::string_view text = std::string_view(shown).substr(from, to - from);
-    if (text.empty()) return 0.0f;
-    const float w = _fonts.measure_text(text, _st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get());
-    return _st.spacing().any() ? std::max(0.0f, w + _st.spacing().of(text)) : w;
+float FieldText::measure(size_t from, size_t to, float at) const {
+    const auto width = [&](std::string_view text) {
+        if (text.empty()) return 0.0f;
+        const float w = _fonts.measure_text(text, _st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get());
+        return _st.spacing().any() ? std::max(0.0f, w + _st.spacing().of(text)) : w;
+    };
+    std::string_view text = std::string_view(shown).substr(from, to - from);
+    float w = 0.0f;
+    for (size_t tab; (tab = text.find('\t')) != std::string_view::npos; text.remove_prefix(tab + 1)) {
+        w += width(text.substr(0, tab));
+        w += tab_width(_st, width(" "), at + w);
+    }
+    return w + width(text);
+}
+
+std::vector<FieldText::Part> FieldText::parts() const {
+    std::vector<Part> out;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const Line& l = lines[i];
+        for (size_t from = l.from; from < l.to;) {
+            const size_t to = std::min(shown.find('\t', from), l.to);
+            const float x = from_start(l, from);
+            if (to > from) out.push_back({i, from, to, l.x + x, from == l.from && to == l.to ? l.w : from_start(l, to) - x});
+            from = to + 1;
+        }
+    }
+    return out;
 }
 
 // Spaces at the end of a line hang; a word that is wider than the field is cut between characters
 void FieldText::wrap(size_t from, size_t to, float full) {
-    float width = full - (lines.empty() ? _indent : 0.0f);
+    float left = lines.empty() ? _indent : 0.0f, width = full - left;
     std::vector<LineBreak> breaks;
     line_breaks(std::string_view(shown).substr(from, to - from), breaks);
     breaks.push_back({to - from, true});
@@ -68,7 +90,7 @@ void FieldText::wrap(size_t from, size_t to, float full) {
         if (w + part > width + 0.01f && done > start) {
             lines.push_back({start, done, 0.0f, done_w});
             start = done;
-            w = 0.0f;
+            w = left = 0.0f;
             width = full;
         }
         if (part > width + 0.01f) {
@@ -78,7 +100,7 @@ void FieldText::wrap(size_t from, size_t to, float full) {
                 if (at > start && w + cw > width + 0.01f) {
                     lines.push_back({start, at, 0.0f, w});
                     start = at;
-                    w = 0.0f;
+                    w = left = 0.0f;
                     width = full;
                 }
                 w += cw;
@@ -87,7 +109,7 @@ void FieldText::wrap(size_t from, size_t to, float full) {
             part = 0.0f;
         }
         done_w = w + part;
-        w = done_w + measure(text_end, end);
+        w = done_w + measure(text_end, end, left + done_w);
         done = end;
     }
     lines.push_back({start, to, 0.0f, done_w});
@@ -121,7 +143,7 @@ size_t FieldText::line_of(size_t pos) const {
 float FieldText::x_of(size_t pos) const {
     if (placeholder) return _empty_x;
     const Line& line = lines[line_of(pos)];
-    return line.x + measure(line.from, std::min(in_shown(pos), line.to));
+    return line.x + from_start(line, std::min(in_shown(pos), line.to));
 }
 
 size_t FieldText::position_in(size_t index, float x) const {
@@ -134,7 +156,7 @@ size_t FieldText::position_in(size_t index, float x) const {
     size_t low = 0, high = stops.size() - 1;
     while (low < high) {
         const size_t mid = (low + high) / 2;
-        if (x < line.x + (measure(line.from, stops[mid]) + measure(line.from, stops[mid + 1])) * 0.5f) high = mid;
+        if (x < line.x + (from_start(line, stops[mid]) + from_start(line, stops[mid + 1])) * 0.5f) high = mid;
         else low = mid + 1;
     }
     return in_value(stops[low]);
@@ -158,8 +180,8 @@ std::vector<Rect> FieldText::marks(size_t from, size_t to) const {
         const Line& line = lines[i];
         const size_t a = std::max(from, line.from), b = std::min(to, line.to);
         if (a > b || line.from >= to) continue;
-        const float x0 = measure(line.from, a);
-        float w = measure(line.from, b) - x0;
+        const float x0 = from_start(line, a);
+        float w = from_start(line, b) - x0;
         if (to > line.to && i + 1 < lines.size() && lines[i + 1].from > line.to) w += line_h * 0.25f; // the end of the line is selected too
         if (w > 0.0f) rects.push_back({line.x + x0, static_cast<float>(i) * line_h, w, line_h});
     }

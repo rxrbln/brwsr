@@ -1971,13 +1971,7 @@ struct LayoutCtx {
         return t.size();
     }
 
-    // CSS Text 3 4.2: the width of a tab that begins `from` the edge of the block
-    float tab_width(const ComputedStyle& st, float from) const {
-        const float space = space_width(st), stop = st.tab_size_px ? st.tab_size : st.tab_size * space;
-        if (stop <= 0.0f) return 0.0f;
-        const float w = stop - std::fmod(std::max(0.0f, from), stop);
-        return w < space * 0.5f ? w + stop : w;
-    }
+    float tab_width(const ComputedStyle& st, float from) const { return brwsr::tab_width(st, space_width(st), from); }
 
     // Width of a line of text that begins `from` the edge, as the sum of the tokens that the line builder places
     float measure_words(std::string_view text, const ComputedStyle& st, float from = 0.0f) const {
@@ -6577,9 +6571,8 @@ struct LayoutCtx {
                 else if (field.placeholder) text_col.a = static_cast<uint8_t>(std::lround(static_cast<float>(text_col.a) * (shown.visible ? shown.opacity : 0.0f)));
                 // An <input> has no scroll container around its text, which is only as far to the left as it must be
                 const float left = area ? 0.0f : std::clamp(node->scroll_left, 0.0f, std::max(0.0f, field.end() + 2.0f - content_w));
-                for (const FieldText::Line& line : field.lines) {
-                    if (line.from == line.to) continue;
-                    const float at = static_cast<float>(&line - field.lines.data()) * field.line_h;
+                for (const FieldText::Part& line : field.parts()) {
+                    const float at = static_cast<float>(line.line) * field.line_h;
                     InlineRun r;
                     r.node = node;
                     r.text = field.shown.substr(line.from, line.to - line.from);
@@ -7705,6 +7698,14 @@ void undecorated(ComputedStyle& s) {
 float measure_run(std::string_view text, const InlineRun& run, FontEngine& fonts) {
     const float w = fonts.measure_text(text, run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get());
     return run.spacing().any() ? w + run.spacing().of(text) : w;
+}
+
+// CSS Text 3 4.2
+float tab_width(const ComputedStyle& st, float space, float from) {
+    const float stop = st.tab_size_px ? st.tab_size : st.tab_size * space;
+    if (stop <= 0.0f) return 0.0f;
+    const float w = stop - std::fmod(std::max(0.0f, from), stop);
+    return w < space * 0.5f ? w + stop : w;
 }
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts) {

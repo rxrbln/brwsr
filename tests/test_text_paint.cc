@@ -143,6 +143,24 @@ void test_word_spacing() {
     CHECK(p.says("['x', '10%', 'normal', '1em'].map(v => CSS.supports('word-spacing', v)).join()", "false,false,true,true"));
 }
 
+// Tabs go to the next stop, counted from the edge of the field; the places are those of Chromium
+void test_tabs_in_fields() {
+    Page p("<style>body { margin: 0 } textarea, input { position: absolute; left: 0; box-sizing: border-box; border: 0; padding: 0; font: 16px/20px monospace; width: 150px; height: 40px; resize: none; overflow: hidden; color: #f00 }</style>"
+           "<textarea id=a style='width: 300px'>█\t█\n█\t█\t\t█</textarea><textarea style='top: 40px; tab-size: 5'>\t█\n██\t█</textarea><textarea style='top: 40px; left: 150px; tab-size: 50px; text-align: center'>█\t█</textarea>"
+           "<input style='top: 80px; height: 20px' value='█\t█'><textarea style='top: 100px; width: 100px'>█\t████\t█</textarea><textarea style='top: 100px; left: 150px; text-indent: 20px'>█\t█</textarea>");
+    const struct { int y, x0, x1; const char* want; } kRows[] = {{10, 0, 300, "0-10 77-87"}, {30, 0, 300, "0-10 77-87 231-241"}, {50, 0, 150, "48-58"}, {70, 0, 150, "0-20 48-58"}, {50, 150, 300, "195-205 245-255"},
+                                                               {90, 0, 150, "0-10 77-87"}, {110, 0, 100, "0-10"}, {130, 0, 100, "0-39 77-87"}, {110, 150, 300, "170-180 227-237"}};
+    for (const auto& r : kRows) {
+        const std::string got = reds(p, r.y, r.x0, r.x1);
+        if (got != r.want) std::fprintf(stderr, "  tabs in row %d from %d got: %s\n", r.y, r.x0, got.c_str());
+        CHECK(got == r.want);
+    }
+    // A click finds the characters behind a tab, and the caret stands there
+    const Node* a = p.b.document()->get_element_by_id("a");
+    p.b.click_at(78, 10);
+    CHECK(p.b.document() && a && a->caret == 4);
+}
+
 // The lines of an inline element have one background, with corners at its ends. The places are those of Chromium
 void test_sliced_background() {
     Page p("<style>body { margin: 0; width: 100px; font: 20px/40px monospace } i { display: inline-block; width: 80px; height: 10px }"
@@ -160,5 +178,6 @@ void run_text_paint_tests() {
     test_lines();
     test_line_values();
     test_word_spacing();
+    test_tabs_in_fields();
     test_sliced_background();
 }
