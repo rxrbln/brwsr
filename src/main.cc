@@ -14,7 +14,7 @@
 #include "gfx/image.h"
 #include "media/live_stream.h"
 #include "platform/platform.h"
-#include "platform/windows_runtime.h"
+#include "platform/crash_report.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -72,6 +72,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
     prime_windows_rivr_tls();
     install_windows_crash_report();
+#else
+    install_crash_report();
 #endif
     std::string url = brwsr::kHomePage;
     std::string dump_png, dump_ppm, dump_bmp;

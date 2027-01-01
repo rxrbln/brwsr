@@ -271,6 +271,14 @@ void test_html_dom() {
         auto explicit_body = brwsr::parse_html("<body id=b><p>Hi<head><meta name=x>");
         CHECK(explicit_body->get_elements_by_tag("head").size() == 1);
         CHECK(explicit_body->body()->id_attr() == "b" && explicit_body->body()->parent == explicit_body->document_element());
+
+        auto menu = brwsr::parse_html(
+            "<ul id=nav><li id=parent>Labs<ul id=sub><li>One</li></li><li id=two>Two</li></ul></li>"
+            "<li id=next>About</li></ul>");
+        auto* two = menu->get_element_by_id("two");
+        auto* next = menu->get_element_by_id("next");
+        CHECK(two && two->parent == menu->get_element_by_id("sub"));
+        CHECK(next && next->parent == menu->get_element_by_id("nav"));
         auto omitted_end = brwsr::parse_html("<html><head id=h><style>p{}</style>  Text");
         CHECK(omitted_end->head() && omitted_end->head()->id_attr() == "h" &&
               omitted_end->head()->text_content() == "p{}  ");
@@ -2272,7 +2280,8 @@ void test_hit_test_live_stream_webrtc_and_benchmarks() {
     }
 
     // 4. End-to-end LiveBroadcaster (Capture -> H.264 + AAC -> RTMP 1.0 -> RtmpLoopbackServer)
-#if !defined(BRWSR_KRNL) && !defined(_WIN32)
+    // PosixTcpRtmpTransport exists only on hosted Linux (krnl/lib/media/rtmp.h)
+#if defined(__linux__) && !defined(BRWSR_KRNL)
     {
         int sv[2] = {-1, -1};
         if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0) {
@@ -3933,7 +3942,7 @@ void test_agent4_net_security_quic() {
             brwsr::sockets::set_option(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
             struct sockaddr_in addr{};
             addr.sin_family = AF_INET;
-            addr.sin_addr.s_addr = ::htonl(INADDR_LOOPBACK);
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
             addr.sin_port = 0;
             bool listening = ::bind(srv, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0 &&
                              ::listen(srv, 16) == 0;
@@ -3941,7 +3950,7 @@ void test_agent4_net_security_quic() {
             if (listening) {
                 socklen_t alen = sizeof(addr);
                 ::getsockname(srv, reinterpret_cast<struct sockaddr*>(&addr), &alen);
-                const uint16_t port = ::ntohs(addr.sin_port);
+                const uint16_t port = ntohs(addr.sin_port);
 
                 std::atomic<int> hits_cached{0};
                 std::atomic<int> hits_reval{0};

@@ -41,15 +41,15 @@
 #include <map>
 #ifndef BRWSR_KRNL
 #include <mutex>
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include <sys/random.h>
 #endif
 #endif
 #include <sys/stat.h>
 #ifdef _WIN32
 #include <direct.h>
-#include "platform/windows_runtime.h"
 #endif
+#include "platform/crash_report.h"
 
 #ifdef BRWSR_HAS_RIVR_JS
 
@@ -71,12 +71,13 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC diagnostic ignored "-Wclobbered"
-#endif
 #if __cplusplus >= 202002L
 #pragma GCC diagnostic ignored "-Wvolatile"
 #endif
 #endif
+#endif
 
+#include "platform/jit_diagnostics.h"
 #define RIVR_JS_EMBED
 #define RIVR_BROWSER_SANDBOX 1
 #include "examples/vm/jsjit.cc"
@@ -845,6 +846,9 @@ static void sandbox_js_runtime(JSRuntime* rt) {
     u64 seed = 0;
 #if defined(_WIN32)
     if (try_webcrypto_random(reinterpret_cast<uint8_t*>(&seed), sizeof seed) && seed) rt->randomState = seed;
+#elif defined(__APPLE__)
+    arc4random_buf(&seed, sizeof seed);
+    if (seed) rt->randomState = seed;
 #elif !defined(BRWSR_KRNL)
     if (::getrandom(&seed, sizeof seed, 0) == static_cast<ssize_t>(sizeof seed) && seed) rt->randomState = seed;
 #else
@@ -3988,9 +3992,7 @@ void print_uncaught(JSRuntime& rt, const std::string& message, JSVal err) {
             rt.errTop = ef.prev;
         }
     }
-#ifdef _WIN32
-    report_windows_js_error(message.c_str(), stack_str.c_str(), false);
-#endif
+    report_js_error(message.c_str(), stack_str.c_str(), false);
     if (!stack_str.empty())
         std::fprintf(stderr, "[js-uncaught] %s | %s\n", message.c_str(), stack_str.c_str());
     else
@@ -26988,7 +26990,7 @@ namespace {
 }
 } // namespace
 
-static void describe_eval_error(JSRuntime& rt, [[maybe_unused]] std::string_view source, std::string& error) {
+static void describe_eval_error(JSRuntime& rt, std::string_view source, std::string& error) {
     ErrFrame frame;
     rt.pushErrFrame(frame);
     if (setjmp(frame.env) != 0) {
@@ -27003,10 +27005,8 @@ static void describe_eval_error(JSRuntime& rt, [[maybe_unused]] std::string_view
         if (isTag(value, TAG_STR)) stack = rt.toString(value);
     }
     rt.errTop = frame.prev;
-#ifdef _WIN32
     std::string label = source.empty() ? "<eval>" : std::string(source);
-    report_windows_js_error(label.c_str(), stack.empty() ? message.c_str() : stack.c_str(), false);
-#endif
+    report_js_error(label.c_str(), stack.empty() ? message.c_str() : stack.c_str(), false);
     // Keep the console summary at two frames.
     size_t first = stack.find('\n');
     if (first != std::string::npos) {

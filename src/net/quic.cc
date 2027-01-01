@@ -26,7 +26,11 @@
 #ifndef _WIN32
 #include <netdb.h>
 #include <poll.h>
+#ifndef __APPLE__
 #include <sys/random.h>
+#else
+#include <stdlib.h>
+#endif
 #include <sys/socket.h>
 #endif
 #endif
@@ -156,7 +160,10 @@ bool quic_fill_random(uint8_t* out, size_t n) {
 #else
     if (!out || n == 0) return true;
     size_t got = 0;
-#ifndef BRWSR_KRNL
+#if defined(__APPLE__)
+    arc4random_buf(out, n); // no getrandom() on macOS; kernel CSPRNG, cannot fail
+    return true;
+#elif !defined(BRWSR_KRNL)
     while (got < n) {
         ssize_t r = ::getrandom(out + got, n - got, 0);
         if (r > 0) {

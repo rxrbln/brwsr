@@ -323,6 +323,12 @@ void AsyncBrowserHost::engine_loop() {
         publish_snapshot(*browser, snap_cache, still_loading, prog, active_nav_gen);
     });
 
+    // A viewport queued before a document reset or fragment jump is stale.
+    auto sync_view = [&](const UiCmd& cmd) {
+        if (cmd.gen == browser->scroll_requests())
+            browser->sync_scroll_from_compositor(cmd.fx, cmd.fy, cmd.fz);
+    };
+
     auto finish_nav_publish = [&]() {
         if (_cancel_gen.load(std::memory_order_acquire) != active_nav_gen) return;
         const Document* d = browser->document();
@@ -400,7 +406,7 @@ void AsyncBrowserHost::engine_loop() {
                 force_publish = true;
                 break;
             case CmdKind::ScrollSync:
-                browser->sync_scroll_from_compositor(cmd.fx, cmd.fy, cmd.fz);
+                sync_view(cmd);
                 break;
             case CmdKind::Navigate:
                 if (cmd.gen < _cancel_gen.load(std::memory_order_acquire)) break;
@@ -479,7 +485,7 @@ void AsyncBrowserHost::engine_loop() {
             case CmdKind::Wheel: {
                 active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
-                browser->sync_scroll_from_compositor(cmd.fx, cmd.fy, cmd.fz);
+                sync_view(cmd);
                 const bool waits = cmd.ticket && cmd.ticket->state.load(std::memory_order_acquire) == InputTicket::Waiting;
                 const bool allowed = browser->send_wheel(cmd.ev, waits);
                 bool container = false;
@@ -503,7 +509,7 @@ void AsyncBrowserHost::engine_loop() {
             case CmdKind::Touch: {
                 active_nav_gen = _cancel_gen.load(std::memory_order_acquire);
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
-                browser->sync_scroll_from_compositor(cmd.fx, cmd.fy, cmd.fz);
+                sync_view(cmd);
                 const bool waits = !cmd.ticket || cmd.ticket->state.load(std::memory_order_acquire) == InputTicket::Waiting;
                 const bool allowed = browser->track_touch(cmd.ev, cmd.cancelable && waits, cmd.scrolled);
                 if (cmd.ticket) {
@@ -764,6 +770,7 @@ void AsyncBrowserHost::zoom_at(float new_scale, float focal_screen_x, float foca
 void AsyncBrowserHost::send_scroll_sync() {
     UiCmd c;
     c.kind = CmdKind::ScrollSync;
+    c.gen = _last_scroll_request;
     c.fx = _scroll_x;
     c.fy = _scroll_y;
     c.fz = _zoom;
@@ -1364,6 +1371,7 @@ void AsyncBrowserHost::send_wheel(const InputEvent& ev, bool scrolled, std::shar
     UiCmd c;
     c.kind = CmdKind::Wheel;
     c.ev = ev;
+    c.gen = _last_scroll_request;
     c.fx = _scroll_x;
     c.fy = _scroll_y;
     c.fz = _zoom;
@@ -1450,6 +1458,7 @@ void AsyncBrowserHost::send_touch(const InputEvent& ev, bool panning, std::share
     UiCmd c;
     c.kind = CmdKind::Touch;
     c.ev = ev;
+    c.gen = _last_scroll_request;
     c.fx = _scroll_x;
     c.fy = _scroll_y;
     c.fz = _zoom;

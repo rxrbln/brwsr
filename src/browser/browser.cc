@@ -1359,6 +1359,7 @@ bool Browser::navigate(std::string_view url_str, bool push_history, const Reques
     }
 
     if (push_history) {
+        if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
         if (_history_idx + 1 < static_cast<int>(_history.size()))
             _history.erase(_history.begin() + _history_idx + 1, _history.end());
         _history.push_back(final_u);
@@ -1397,6 +1398,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _scroll_x = _target_scroll_x = 0.0f;
     _scroll_y = _target_scroll_y = 0.0f;
     _told_scroll_x = _told_scroll_y = 0.0f;
+    // The compositor may have seen the new navigation while still showing the old page.
+    ++_scroll_requests;
     _smooth_scrolls.clear();
     _scrolling.clear();
     _vel_x = _vel_y = 0.0f;
@@ -6317,8 +6320,12 @@ void Browser::traverse_history(int delta, bool from_page) {
     if (leaves) {
         if (from_page && _on_begin_navigation) _on_begin_navigation(entry.url.str());
         _nav_kind = "back_forward";
-        navigate(entry.url.str(), false, history_policy());
+        const bool ok = navigate(entry.url.str(), false, history_policy());
         _nav_kind = "navigate";
+        if (ok && _history_idx == to && _current_url.str() == entry.url.str()) {
+            _scroll_to_fragment = false;
+            scroll_view_to(entry.scroll_y);
+        }
         return;
     }
     if (_doc->url_hash != entry.url.fragment) {
@@ -12024,7 +12031,7 @@ void Browser::handle_click(int mx, int my, bool from_touch) {
 }
 
 const Browser::IframeState* Browser::frame_of(const Node* n, Node** element, float* x, float* y) const {
-    const Document* d = n ? n->owner_doc : nullptr;
+    const Document* d = n ? static_cast<const Document*>(n->owner_doc) : nullptr;
     if (!d || !_doc || d == _doc.get()) return nullptr;
     for (const auto& [id, st] : _iframes) {
         if (st.doc_keepalive.get() != d) continue;
@@ -12469,6 +12476,7 @@ bool Browser::flush_pending_navigation() {
         }
         Url final_u = res.final_url.valid ? res.final_url : nav.url;
         if (nav.push_history) {
+            if (in_history(_history_idx)) _history[static_cast<size_t>(_history_idx)].scroll_y = _scroll_y;
             if (_history_idx + 1 < static_cast<int>(_history.size()))
                 _history.erase(_history.begin() + _history_idx + 1, _history.end());
             _history.push_back(final_u);

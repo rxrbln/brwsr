@@ -39,7 +39,10 @@ $(VM)/jsjit.cc: windows/rivr/embed.py $(addprefix rivr/examples/vm/,$(VM_SOURCES
 
 $(OUT)/js_engine.o: src/js/js_engine.cc windows/rivr.mk $(VM)/jsjit.cc
 	@mkdir -p $(OUT)
-	$(CXX) $(JIT_FLAGS) -MMD -MP -c $< -o $@
+	$(CXX) $(JIT_FLAGS) -Wa,-mbig-obj -MMD -MP -c $< -o $@
+
+export BRWSR_CRASH_HOOKS = $(BUILD)/tools/js_crash_hooks
+$(VM)/jsjit.cc: $(BUILD)/tools/js_crash_hooks
 
 $(OUT)/jit_dsp.o: src/media/jit_dsp.cc windows/rivr.mk
 	@mkdir -p $(OUT)
