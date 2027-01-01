@@ -832,8 +832,9 @@ void test_frame_fonts() {
     std::string res, err;
     CHECK(b.js_engine().eval("document.getElementById('a').getBoundingClientRect().width", &res) && near(static_cast<float>(std::atof(res.c_str())), 70.0f));
     Node* f = b.document()->get_element_by_id("f");
-    CHECK(f && b.js_engine().eval_in_iframe(f, "document.documentElement.title = ['a','p'].map(i => Math.round(document.getElementById(i).getBoundingClientRect().width)).join()", "", &err));
-    CHECK(f && f->iframe_doc && f->iframe_doc->document_element()->attr("title") == "50,50");
+    CHECK(f && b.js_engine().eval_in_iframe(f, "const c = document.createElement('canvas').getContext('2d'); c.font = '100px F'; "
+        "document.documentElement.title = [...['a','p'].map(i => Math.round(document.getElementById(i).getBoundingClientRect().width)), Math.round(c.measureText('A').width)].join()", "", &err));
+    CHECK(f && f->iframe_doc && f->iframe_doc->document_element()->attr("title") == "50,50,50"); // the last one on a canvas
     if (f && f->iframe_doc) std::fprintf(stderr, "  frame fonts: %s %s\n", std::string(f->iframe_doc->document_element()->attr("title")).c_str(), err.c_str());
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }

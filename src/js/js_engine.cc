@@ -21439,21 +21439,23 @@ void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
 #include "frame_windows.h"
 #include "worker_requests.h"
 
+// The <iframe> with the document of this root, nullptr for the page
+const Node* frame_of_document(const EngineState& e, uint32_t root_id) {
+    const auto window = e.window_of.find(root_id);
+    const auto it = window != e.window_of.end() ? e.windows.find(window->second) : e.windows.end();
+    return it != e.windows.end() ? it->second.element.get() : nullptr;
+}
+
 // HTML 7.2.4, from the parent to the page. An iframe with referrerpolicy=no-referrer hides who is around it.
 std::vector<std::string> ancestor_origins(const DomBridge* b, const Node* frame) {
     const EngineState& e = *b->engine;
-    const auto frame_of = [&](uint32_t document) -> const Node* {
-        const auto window = e.window_of.find(document);
-        const auto it = window != e.window_of.end() ? e.windows.find(window->second) : e.windows.end();
-        return it != e.windows.end() ? it->second.element.get() : nullptr;
-    };
     if (!frame && b->window) frame = window_element(e, b->window);
     std::vector<std::string> out;
     std::string hidden; // the origin that a policy hides, also further out while it is the same
     while (frame) {
         const Node* top = frame;
         while (const Node* up = top->parent ? top->parent : top->shadow_host) top = up;
-        const Node* outer = frame_of(top->id);
+        const Node* outer = frame_of_document(e, top->id);
         const std::string key = origin_key(b, outer ? responsible_document_id(b, top->id) : 0);
         const std::string origin = key.empty() || key.starts_with("null") ? "null" : key;
         if (ascii_ieq(frame->attr("referrerpolicy"), "no-referrer")) hidden = key;
@@ -22472,7 +22474,8 @@ void init_dom_bindings(DomBridge* b) {
         else if (op == "font" && argc >= 3) {
             const std::string v = r->toString(a[2]);
             Canvas2D* cur = canvas_now();
-            return (cur && cur->set_font(v)) ? JS_TRUE : JS_FALSE;
+            const Node* frame = n->owner_doc && n->owner_doc->root ? frame_of_document(*br->engine, n->owner_doc->root->id) : nullptr;
+            return (cur && cur->set_font(v, frame ? frame->id : 0)) ? JS_TRUE : JS_FALSE;
         }
         else if (op == "textAlign" && argc >= 3) {
             const std::string v = r->toString(a[2]);

@@ -94,7 +94,7 @@ public:
     void set_shadow_offset(float x, float y);
     void set_smoothing(bool on) { _state.smoothing = on; }
     // Returns false if the value has no font size, which leaves the font unchanged.
-    bool set_font(std::string_view css_font);
+    bool set_font(std::string_view css_font, uint32_t scope = 0); // the <iframe> whose @font-face rules count, 0 for the page
     void set_text_align(std::string_view align);
     void set_text_baseline(std::string_view baseline);
 

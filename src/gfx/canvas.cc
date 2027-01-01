@@ -178,7 +178,7 @@ bool Canvas2D::set_composite(std::string_view name) {
     return false;
 }
 
-bool Canvas2D::set_font(std::string_view css_font) {
+bool Canvas2D::set_font(std::string_view css_font, uint32_t scope) {
     int weight = 400;
     bool italic = false;
     float size = 0.0f;
@@ -211,6 +211,11 @@ bool Canvas2D::set_font(std::string_view css_font) {
     _state.font_weight = weight;
     _state.font_italic = italic;
     _state.font_family = family;
+    if (families && scope) {
+        auto own = std::make_shared<FontFamilyList>(*families);
+        own->scope = scope;
+        families = std::move(own);
+    }
     _state.font_families = std::move(families);
     return true;
 }
