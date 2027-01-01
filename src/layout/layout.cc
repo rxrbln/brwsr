@@ -3401,7 +3401,10 @@ struct LayoutCtx {
     void layout_flex(LayoutBox& box, float content_x, float content_y, float content_w, float content_h,
                      std::vector<DeferredOof>& out_of_flow, float container_containing_h = -1.0f) {
         const auto& st = box.style;
-        const float row_gap = gap_of(st.row_gap, content_h, st), col_gap = gap_of(st.col_gap, content_w, st);
+        // Percentages of the items: the height by aspect-ratio is definite, though the box can grow over it
+        const float by_ratio = content_h < 0.0f ? ratio_height(box, st) : -1.0f;
+        const float base_h = by_ratio < 0.0f ? content_h : within_min_max_h(st, by_ratio, container_containing_h, st.box_sizing == BoxSizing::BorderBox ? box.pad_t + box.pad_b + st.border_top + st.border_bottom : 0.0f);
+        const float row_gap = gap_of(st.row_gap, base_h, st), col_gap = gap_of(st.col_gap, content_w, st);
         const bool is_row = (st.flex_dir == FlexDir::Row || st.flex_dir == FlexDir::RowReverse);
         const bool reversed = (st.flex_dir == FlexDir::RowReverse || st.flex_dir == FlexDir::ColumnReverse);
 
@@ -3494,25 +3497,25 @@ struct LayoutCtx {
                     float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                                 std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) +
                                 cst.border_top + cst.border_bottom;
-                    if (has_definite_h(cst.min_height, content_h)) {
-                        ci.min_h = len(cst.min_height, std::max(0.0f, content_h), cst.font_size);
+                    if (has_definite_h(cst.min_height, base_h)) {
+                        ci.min_h = len(cst.min_height, std::max(0.0f, base_h), cst.font_size);
                         if (cst.box_sizing == BoxSizing::ContentBox) ci.min_h += vpb;
                     }
-                    if (has_definite_h(cst.max_height, content_h)) {
-                        ci.max_h = len(cst.max_height, std::max(0.0f, content_h), cst.font_size);
+                    if (has_definite_h(cst.max_height, base_h)) {
+                        ci.max_h = len(cst.max_height, std::max(0.0f, base_h), cst.font_size);
                         if (cst.box_sizing == BoxSizing::ContentBox) ci.max_h += vpb;
                     }
                     if (ci.max_h < ci.min_h) ci.max_h = ci.min_h;
 
                     const bool has_explicit_basis = !cst.flex_basis.is_auto() && !cst.flex_basis.is_intrinsic() &&
-                                                    has_definite_h(cst.flex_basis, content_h);
+                                                    has_definite_h(cst.flex_basis, base_h);
                     const bool has_def_height_basis = !has_explicit_basis && cst.flex_basis.is_auto() &&
-                                                      has_definite_h(cst.height, content_h) &&
+                                                      has_definite_h(cst.height, base_h) &&
                                                       cst.display != Display::Table && n->tag != "table";
                     ci.has_def_basis = has_explicit_basis || has_def_height_basis;
                     auto natural_h = [&]() {
                         const int h_key = has_pct_height(cst)
-                            ? (content_h >= 0.0f ? static_cast<int>(std::round(content_h)) : -2)
+                            ? (base_h >= 0.0f ? static_cast<int>(std::round(base_h)) : -2)
                             : -1;
                         const ColNatHKey nat_key{n, static_cast<int>(std::round(content_w)), h_key, ci.shrink_x ? uint8_t(1) : uint8_t(0)};
                         if (content_h > 0.0f && (ci.grow > 0.0f || ci.shrink > 0.0f))
@@ -3521,7 +3524,7 @@ struct LayoutCtx {
                         auto* saved_fix = cur_pending_fixed;
                         cur_pending_abs = &ci.pending_abs;
                         cur_pending_fixed = &ci.pending_fixed;
-                        ci.laid = layout_element_impl(n, content_w, content_h, 0.0f, 0.0f, ci.shrink_x, ci.forced_w);
+                        ci.laid = layout_element_impl(n, content_w, base_h, 0.0f, 0.0f, ci.shrink_x, ci.forced_w);
                         cur_pending_abs = saved_abs;
                         cur_pending_fixed = saved_fix;
                         const float h = ci.laid ? ci.laid->border_box.h : 0.0f;
@@ -3529,13 +3532,13 @@ struct LayoutCtx {
                         return h;
                     };
                     // Automatic minimum size (CSS Flexbox L1 §4.5)
-                    const bool definite = has_definite_h(cst.height, content_h);
+                    const bool definite = has_definite_h(cst.height, base_h);
                     const bool auto_min = cst.min_height.is_auto() && !has_scroll_overflow(cst) && !definite;
                     if (definite && n->tag == "img" && cst.min_height.is_auto())
-                        ci.min_h = std::min({picture_side(n, cst, true), len(cst.height, std::max(0.0f, content_h), cst.font_size), ci.max_h});
+                        ci.min_h = std::min({picture_side(n, cst, true), len(cst.height, std::max(0.0f, base_h), cst.font_size), ci.max_h});
                     if (ci.has_def_basis) {
                         const Length& blen = has_explicit_basis ? cst.flex_basis : cst.height;
-                        float b = len(blen, std::max(0.0f, content_h), cst.font_size);
+                        float b = len(blen, std::max(0.0f, base_h), cst.font_size);
                         if (cst.box_sizing == BoxSizing::ContentBox) b += vpb;
                         ci.raw_basis = std::max(vpb, b);
                     } else {
@@ -3606,7 +3609,7 @@ struct LayoutCtx {
                             auto* saved_fix = cur_pending_fixed;
                             cur_pending_abs = &ci.pending_abs;
                             cur_pending_fixed = &ci.pending_fixed;
-                            ci.laid = layout_element_impl(ci.node, content_w, has_main_h ? eff_main_h : content_h, 0.0f, 0.0f,
+                            ci.laid = layout_element_impl(ci.node, content_w, has_main_h ? eff_main_h : base_h, 0.0f, 0.0f,
                                                           ci.shrink_x, ci.forced_w, std::max(0.0f, target_h[i]));
                             cur_pending_abs = saved_abs;
                             cur_pending_fixed = saved_fix;
@@ -3616,7 +3619,7 @@ struct LayoutCtx {
                         auto* saved_fix = cur_pending_fixed;
                         cur_pending_abs = &ci.pending_abs;
                         cur_pending_fixed = &ci.pending_fixed;
-                        ci.laid = layout_element_impl(ci.node, content_w, content_h, 0.0f, 0.0f, ci.shrink_x, ci.forced_w);
+                        ci.laid = layout_element_impl(ci.node, content_w, base_h, 0.0f, 0.0f, ci.shrink_x, ci.forced_w);
                         cur_pending_abs = saved_abs;
                         cur_pending_fixed = saved_fix;
                     }
@@ -3739,8 +3742,8 @@ struct LayoutCtx {
             const float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                               std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom;
             const float more = cst.box_sizing == BoxSizing::ContentBox ? vpb : 0.0f;
-            if (has_definite_h(cst.min_height, content_h)) h = std::max(h, len(cst.min_height, content_h, cst.font_size) + more);
-            if (has_definite_h(cst.max_height, content_h)) h = std::min(h, len(cst.max_height, content_h, cst.font_size) + more);
+            if (has_definite_h(cst.min_height, base_h)) h = std::max(h, len(cst.min_height, base_h, cst.font_size) + more);
+            if (has_definite_h(cst.max_height, base_h)) h = std::min(h, len(cst.max_height, base_h, cst.font_size) + more);
             return h;
         };
         std::vector<std::vector<FlexItem>> lines(1);
@@ -3771,7 +3774,7 @@ struct LayoutCtx {
                 if (cst.aspect_ratio > 0.0f && cst.width.is_auto() && !replaced(n)) {
                     const float vpb = cst.box_sizing == BoxSizing::BorderBox ? 0.0f : std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                                       std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom;
-                    const float h = content_h > 0.0f && has_definite_h(cst.height, content_h) ? len(cst.height, content_h, cst.font_size)
+                    const float h = base_h > 0.0f && has_definite_h(cst.height, base_h) ? len(cst.height, base_h, cst.font_size)
                                   : st.flex_wrap == FlexWrap::NoWrap ? stretched_h(cst) - vpb : -1.0f;
                     if (h >= 0.0f) ratio_w = h * cst.aspect_ratio + (cst.box_sizing == BoxSizing::BorderBox ? 0.0f : hpb);
                 }
@@ -3871,7 +3874,7 @@ struct LayoutCtx {
                     auto* saved_f = cur_pending_fixed;
                     cur_pending_abs = &fi.pending_abs;
                     cur_pending_fixed = &fi.pending_fixed;
-                    fi.laid = layout_element_impl(fi.node, content_w, content_h, 0.0f, 0.0f, false,
+                    fi.laid = layout_element_impl(fi.node, content_w, base_h, 0.0f, 0.0f, false,
                                                   std::max(0.0f, target_w[i]), forced_h);
                     cur_pending_abs = saved_a;
                     cur_pending_fixed = saved_f;
@@ -3991,7 +3994,7 @@ struct LayoutCtx {
                         auto* saved_f = cur_pending_fixed;
                         cur_pending_abs = &fi.pending_abs;
                         cur_pending_fixed = &fi.pending_fixed;
-                        auto relaid = layout_element_impl(fi.node, content_w, content_h, 0.0f, 0.0f, false,
+                        auto relaid = layout_element_impl(fi.node, content_w, base_h, 0.0f, 0.0f, false,
                                                           std::max(0.0f, target_w[i]),
                                                           fi.laid->border_box.h + dh);
                         cur_pending_abs = saved_a;

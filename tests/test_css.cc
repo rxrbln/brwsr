@@ -6099,6 +6099,47 @@ void test_svg_clip_shapes() {
     }
 }
 
+// Percentage heights of the items of a flex box with aspect-ratio
+void test_percent_in_ratio_flex() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.b{width:150px;aspect-ratio:3;display:flex}i{display:block;width:30px;height:100%}b{display:block;width:20px;height:80px}.c{flex-direction:column}</style>
+<div class=b><svg width="100%" height="100%"></svg></div><div class=b><i></i></div><div class=b><i></i><b></b></div><div class=b style="align-items:center"><i style="height:40%"></i></div>
+<div class="b c"><i></i></div><div class="b c"><i style="height:50%"></i><i style="flex:1"></i></div><div class="b c"><i style="height:50%"></i><b></b></div><div class=b style="max-height:30px"><i></i></div><div class=b style="min-height:70px"><i></i></div>
+<div class=b style="box-sizing:border-box;padding:10px"><i></i></div><div class=b style="padding:10px"><i></i></div><div class=b style="flex-wrap:wrap"><i></i><i style="width:140px;height:50%"></i></div><div class=b style="height:20px"><i></i></div>
+<div class=b><div style="height:100%"><i></i></div></div><div class=b><div><i></i></div></div><div class=b style="align-items:start"><div><i></i></div></div><div class="b c"><i style="flex:0 0 50%"></i></div><div class="b c"><div style="flex:1"><i></i></div></div>
+<div class=b><i style="min-height:50%;height:auto"></i></div><div class=b style="align-items:start"><i style="min-height:50%;height:auto"></i></div><div class=b style="align-items:start"><b style="max-height:50%"></b></div><div class="b c" style="row-gap:20%"><i style="height:10px"></i><i style="height:10px"></i></div>
+<div class=b style="display:inline-flex"><i></i></div><div style="display:flex;width:400px"><div class=b style="width:auto;flex:0 0 150px"><svg width="100%" height="100%"></svg></div></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.b')].map((e,i)=>[i,e.getBoundingClientRect().height,...[...e.querySelectorAll('*')].map(c=>{const r=c.getBoundingClientRect();return [r.y-e.getBoundingClientRect().y,r.width,r.height].map(x=>x.toFixed(0)).join()})].join(' ')).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 50 0,150,50
+1 50 0,30,50
+2 80 0,30,50 0,20,80
+3 50 15,30,20
+4 50 0,30,50
+5 50 0,30,25 25,30,25
+6 105 0,30,25 25,20,80
+7 30 0,30,30
+8 70 0,30,70
+9 50 10,30,30
+10 70 10,30,50
+11 75 0,30,50 50,140,25
+12 20 0,30,20
+13 50 0,30,50 0,30,50
+14 50 0,30,50 0,30,50
+15 50 0,30,0 0,30,0
+16 50 0,30,25
+17 50 0,150,50 0,30,50
+18 50 0,30,50
+19 50 0,30,25
+20 50 0,20,25
+21 50 0,30,10 20,30,10
+22 50 0,30,50
+23 50 0,150,50)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -6415,6 +6456,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_percent_in_ratio_flex();
     test_svg_clip_shapes();
     test_absolute_sizes();
     test_absolute_margins();
