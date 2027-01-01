@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "core/defaults.h"
 #include "css/rules.h"
 #include "html/parser.h"
 #include "js/js_engine.h"
@@ -249,11 +250,57 @@ void test_document_members() {
     CHECK(p.expect("[document.scrollingElement === document.documentElement, document.anchors.length, document.embeds.length, document.children[0].localName, document.contentType, document.prerendering].join()",
                    "true,1,1,html,text/html,false"));
     CHECK(p.expect("document.dir = 'rtl'; document.documentElement.getAttribute('dir') + document.dir", "rtlrtl"));
+    // :root is the element of any document, as in a feed
+    CHECK(p.expect("const x = new DOMParser().parseFromString('<feed><entry/><x><entry/></x><entry/></feed>', 'application/xml'), f = document.createDocumentFragment(), e = document.createElement('div'); f.append(e);"
+                   "[x.querySelectorAll(':root > entry').length, x.documentElement.matches(':root'), x.querySelector('x').matches(':root'), e.matches(':root'), document.documentElement.matches(':root'), document.body.matches(':root')].join()",
+                   "2,true,false,false,true,false"));
     CHECK(p.expect("const d = document.implementation.createHTMLDocument('x'), x = new DOMParser().parseFromString('<r/>', 'text/xml');"
                    " [d.scrollingElement === d.documentElement, d.children.length, d.charset, d.contentType, x.contentType].join()", "true,1,UTF-8,text/html,application/xml"));
     CHECK(p.expect("['createElement', 'createTextNode', 'createComment'].map(f => d[f]('i').ownerDocument === d).join() + (d.createDocumentFragment().ownerDocument === d)"
                    " + (d.createElement('b').appendChild(d.createTextNode('t')).ownerDocument === d) + (document.createElement('i').ownerDocument === document)", "true,true,truetruetruetrue"));
     CHECK(p.expect("document.body.appendChild(d.createElement('i')).ownerDocument === document", "true"));
+}
+
+// HTML 8.1.8.1: a handler is called among the listeners where it was first set
+void test_order_of_handlers() {
+    Page p("<html><body><button id='b' onclick=\"R.push('attr')\"></button></body></html>");
+    p.eval(R"JS(
+        var R=[]; const P=(n)=>()=>{R.push(n)}; const t=(n,f)=>{R=[];try{f()}catch(e){R.push(String(e))}out.push(n+': '+R.join())}; var out=[];
+        const click=(e)=>e.dispatchEvent(new Event('click')), el=()=>document.createElement('p');
+        t('parsed first',()=>{b.addEventListener('click',P('l'));click(b)});
+        t('value replaced',()=>{b.onclick=P('on');click(b)});
+        t('null and again',()=>{b.onclick=null;click(b);b.onclick=P('on');click(b)});
+        t('after',()=>{const e=el();e.addEventListener('click',P('1'));e.onclick=P('on');e.addEventListener('click',P('2'));click(e);e.onclick=P('new');click(e)});
+        t('setAttribute after',()=>{const e=el();e.addEventListener('click',P('1'));e.setAttribute('onclick','R.push("a")');e.addEventListener('click',P('2'));click(e);e.setAttribute('onclick','R.push("b")');click(e)});
+        t('null then attribute',()=>{const e=el();e.onclick=P('on');e.onclick=null;e.setAttribute('onclick','R.push("a")');click(e)});
+        t('function then attribute',()=>{const e=el();e.onclick=P('on');e.setAttribute('onclick','R.push("a")');click(e);R.push(typeof e.onclick)});
+        t('remove attribute',()=>{const e=el();e.setAttribute('onclick','R.push("a")');e.removeAttribute('onclick');click(e);R.push(e.onclick);e.onclick=P('on');e.removeAttribute('onclick');click(e)});
+        t('function, attribute, remove',()=>{const e=el();e.setAttribute('onclick','R.push("a")');e.onclick=P('on');e.removeAttribute('onclick');click(e);R.push(e.onclick)});
+        t('stop',()=>{const e=el();e.addEventListener('click',(x)=>{R.push('1');x.stopImmediatePropagation()});e.onclick=P('on');click(e)});
+        t('removed in listener',()=>{const e=el();e.addEventListener('click',()=>{R.push('1');e.onclick=null});e.onclick=P('on');click(e)});
+        t('changed in listener',()=>{const e=el();e.addEventListener('click',()=>{R.push('1');e.onclick=P('new')});e.onclick=P('on');click(e)});
+        t('set in listener',()=>{const e=el();e.addEventListener('click',()=>{R.push('1');e.onclick=P('new')});click(e)});
+        t('capture',()=>{const e=el();e.onclick=P('on');e.addEventListener('click',P('c'),true);click(e)});
+        t('object',()=>{const e=el();e.onclick={handleEvent(){R.push('he')}};R.push(typeof e.onclick);click(e);e.onclick=5;R.push(e.onclick)});
+        t('document',()=>{document.addEventListener('click',P('1'));document.onclick=P('on');click(document);document.onclick=null});
+        t('window',()=>{addEventListener('resize',P('1'));onresize=P('on');addEventListener('resize',P('2'));dispatchEvent(new Event('resize'))});
+        t('body for window',()=>{addEventListener('hashchange',P('1'));document.body.onhashchange=P('on');addEventListener('hashchange',P('2'));dispatchEvent(new Event('hashchange'))});
+        t('body attribute for window',()=>{addEventListener('offline',P('1'));document.body.setAttribute('onoffline','R.push("a")');addEventListener('offline',P('2'));dispatchEvent(new Event('offline'))});
+        t('media',()=>{const e=document.createElement('video');e.addEventListener('play',P('1'));e.onplay=P('on');e.dispatchEvent(new Event('play'))});
+        t('xhr',()=>{const e=new XMLHttpRequest;e.addEventListener('load',P('1'));e.onload=P('on');e.dispatchEvent(new Event('load'))});
+    )JS");
+    CHECK(p.expect("out.map(s => s.split(': ')[1]).join('|')",
+                   "attr,l|on,l|l,l,on|1,on,2,1,new,2|1,a,2,1,b,2|a|a,function|,on||1|1|1,new|1|c,on|object,|1,on|1,on,2|1,on,2|1,a,2|1,on|1,on"));
+}
+
+// HTML 8.1.8.2: a global object has its handlers itself, whatever way they are set
+void test_handlers_of_window() {
+    Page p("<html><body></body></html>");
+    p.eval("var R = []; const f = n => () => { R.push(n); }, go = t => dispatchEvent(new Event(t)); window.ononline = f(1); onoffline = f(2); self['onresize'] = f(3); globalThis.onscroll = f(4);"
+           "const k = 'onblur'; window[k] = f(5); document.body.onfocus = f(6); ['online', 'offline', 'resize', 'scroll', 'blur', 'focus'].forEach(go);");
+    CHECK(p.expect("R.join()", "1,2,3,4,5,6"));
+    CHECK(p.expect("[Object.hasOwn(window, 'onload'), Object.hasOwn(window, 'ononline'), window.onload, window.onfocus === document.body.onfocus, Object.keys(window).filter(n => /on_|since/.test(n)).length].join()",
+                   "true,true,,true,0"));
 }
 
 // Consent tools replace setAttribute() and write the attribute through its accessor from there
@@ -316,11 +363,27 @@ void test_replaced_timers() {
     CHECK(p.expect("o.sort().join() + ' ' + calls", "abort,frame,idle,mutation,timer,window 1"));
 }
 
+// Web IDL 3.7.2: Image(), Audio() and Option() make elements of their interfaces, only with `new`. The results are Chromium's
+void test_element_factories() {
+    Page p("<html><body></body></html>");
+    CHECK(p.expect("[[Image, HTMLImageElement], [Audio, HTMLAudioElement], [Option, HTMLOptionElement]].map(([F, C]) => { let e = ''; try { F(); } catch (x) { e = x.name; }"
+                   " const d = Object.getOwnPropertyDescriptor(window, F.name); return [F.prototype === C.prototype, F === C, F.length, new F() instanceof F, d.enumerable, d.writable, e].join(); }).join('|')",
+                   "true,false,0,true,false,true,TypeError|true,false,0,true,false,true,TypeError|true,false,0,true,false,true,TypeError"));
+    CHECK(p.expect("[new Image(10.7, '20'), new Image(undefined, 5), new Image(-1), new Audio('x'), new Audio(), new Option('a', 'b', true, false), new Option()].map(e => e.outerHTML).join('')",
+                   "<img width=\"10\" height=\"20\"><img width=\"0\" height=\"5\"><img width=\"0\"><audio preload=\"auto\" src=\"x\"></audio><audio preload=\"auto\"></audio><option value=\"b\" selected=\"\">a</option><option></option>"));
+    CHECK(p.expect("class X extends Image { foo() { return this.width; } } [new Option('a', undefined, false, true).selected, new Option('a', 'b', true).selected, new X(3).foo()].join()", "true,false,3"));
+}
+
 // The prototype of an interface names it; those of ECMAScript stay as that standard says
 void test_interface_tags() {
     Page p("<html><body></body></html>");
     CHECK(p.expect("['Event', 'Element', 'HTMLDivElement', 'Headers', 'DOMException'].filter(n => { const d = Object.getOwnPropertyDescriptor(window[n].prototype, Symbol.toStringTag);"
                    "  return !d || d.value !== n || d.writable || d.enumerable || !d.configurable; }).join()", ""));
+    // Those that are made on demand, too; a second name of a class is no interface
+    CHECK(p.expect("['CanvasRenderingContext2D', 'Path2D', 'ImageData', 'IDBRequest', 'IDBDatabase', 'ReadableStream', 'CompressionStream', 'AudioContext', 'WebGLRenderingContext', 'Cache', 'RTCPeerConnection', 'MediaSource', 'TextDecoder', 'URL', 'DOMMatrix', 'DOMRect']"
+                   ".filter(n => window[n].prototype[Symbol.toStringTag] !== n || window[n].name !== n).join()", ""));
+    CHECK(p.expect("class U extends URL { get own() { return this.host; } } const why = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };"
+                   " [String(document.createElement('canvas').getContext('2d')), new U('https://a.b/').own, why(() => URL('https://a.b/'))].join()", "[object CanvasRenderingContext2D],a.b,TypeError"));
     CHECK(p.expect("['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',"
                    "  'Object', 'Array', 'Date', 'Error', 'TypeError', 'RegExp'].filter(n => Object.hasOwn(window[n].prototype, Symbol.toStringTag)).join()", ""));
     CHECK(p.expect("(() => { const get = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), Symbol.toStringTag).get;"
@@ -494,6 +557,49 @@ void test_input_values() {
     CHECK(p.expect("t.type = 'hidden'; const hidden = [t.value, t.getAttribute('value')]; t.type = 'text'; t.setAttribute('value', 'new'); [...hidden, t.value].join()", "typed,typed,new"));
     CHECK(p.expect("t.value = 'kept'; t.type = 'search'; const kept = t.value; t.type = 'file'; const file = t.value; t.removeAttribute('type'); [kept, file, t.value].join()", "kept,,new"));
     CHECK(p.expect("const b = document.createElement('input'); b.type = 'submit'; const before = b.value; b.value = 'Go'; [before, b.outerHTML].join()", ",<input type=\"submit\" value=\"Go\">"));
+}
+
+// HTML 4.10.10: the options of a <select> can be in other elements; results as in Chromium
+void test_options_inside_elements() {
+    Page p(R"HTML(<form id=f><select id=s name=s><div><option>a</option><span><option>b</option></span></div><optgroup disabled id=g><div><option>c</option></div></optgroup><div><optgroup><option>d</option></optgroup></div></select></form><select id=m name=m multiple><div><option selected>x</option></div><optgroup><optgroup id=i><option selected>y</option></optgroup></optgroup></select>)HTML");
+    p.eval(R"JS(var o=[]; const st=()=>o.push(s.selectedIndex+s.value+Array.from(s.options,x=>+x.selected).join(''));
+st(); s.value='b'; st(); s.selectedIndex=3; st(); s.options[0].selected=true; st(); s.options[0].disabled=true; f.reset(); st(); o.push(s.options[2].matches(':disabled'), new FormData(f).get('s')); s.querySelector('div').remove(); st(); s.options[1].setAttribute('selected',''); st();
+o.push(m.options.length, m.selectedOptions.length, m.innerHTML); const k=document.createElement('select'); k.innerHTML='<div><option>1</option><option selected>2</option></div>'; o.push(k.value, k.options[1].index, k.length);)JS");
+    CHECK(p.expect("o.join('|')", R"(0a1000|1b0100|3d0001|0a1000|1b0100|false|b|0c10|1d01|2|2|<div><option selected="">x</option></div><optgroup></optgroup><optgroup id="i"><option selected="">y</option></optgroup>|2|1|2)"));
+}
+
+// HTML 4.10.7: <selectedcontent> shows a copy of the choice
+void test_selected_content() {
+    Page p("<form id=f><select id=s><button><selectedcontent id=c>old</selectedcontent></button><option><i>1</i>a</option><div><option>b</option></div><option>c</option></select></form>");
+    p.eval(R"JS(var o = []; const mo = new MutationObserver(() => {}), st = (n) => o.push(n + '=' + c.innerHTML + '/' + mo.takeRecords().map(r => r.addedNodes.length + '-' + r.removedNodes.length).join());
+        st('parsed'); mo.observe(c, { childList: true }); s.value = 'b'; st('value'); s.selectedIndex = 2; st('index'); s.options[1].selected = true; st('selected'); f.reset(); st('reset');
+        s.options[0].text = 'new'; st('text'); s.selectedIndex = -1; st('none'); s.value = 'zz'; st('unknown'); s.value = 'b'; st('b');)JS");
+    CHECK(p.expect("o.join('|')", "parsed=<i>1</i>a/|value=b/1-2|index=c/1-1|selected=b/1-1|reset=<i>1</i>a/2-1|text=<i>1</i>a/|none=/0-2|unknown=/|b=b/1-0"));
+    // What the tree tells comes in a microtask
+    p.eval("o = []; s.options[1].remove(); st('removed');");
+    CHECK(p.expect("st('later'); o.join('|')", "removed=b/|later=new/"));
+    p.eval("s.options[1].setAttribute('selected', ''); s.multiple = true;");
+    CHECK(p.expect("c.innerHTML", "new"));
+    p.eval("s.multiple = false;");
+    CHECK(p.expect("c.innerHTML", "c"));
+    // New elements show it at once
+    p.eval(R"JS(o = []; const now = () => o.push(s.querySelector('selectedcontent').innerHTML);
+        s.innerHTML = '<button><selectedcontent></selectedcontent></button><option>x<option selected>y'; now();
+        s.insertAdjacentHTML('beforeend', '<option selected>z'); now();
+        s.querySelector('selectedcontent').outerHTML = '<selectedcontent>q</selectedcontent><selectedcontent><selectedcontent></selectedcontent></selectedcontent>'; now(); o.push(s.querySelector('button').innerHTML);
+        const d = document.createElement('div'), n = document.createElement('option'); n.textContent = 'n'; n.selected = true; d.append(n); s.append(d); now();
+        const k = document.createElement('select'); k.innerHTML = '<option>1<option>2'; const b = document.createElement('button'), sc = document.createElement('selectedcontent'); k.append(b); b.append(sc);
+        o.push(sc.textContent); k.value = '2'; o.push(sc.textContent); sc.textContent = ''; document.body.append(k); o.push(sc.textContent, sc.constructor.name);)JS");
+    CHECK(p.expect("o.join('|')", "y|z|z|<selectedcontent>z</selectedcontent><selectedcontent>z</selectedcontent>|n||2|2|HTMLSelectedContentElement"));
+}
+
+// DOM 4.2.6: one record, and nothing is lost if the new children cannot be there
+void test_replace_children() {
+    Page p("<p id=q>k</p>");
+    p.eval(R"JS(var o = []; const d = document.createElement('div'), mo = new MutationObserver(() => {}), st = () => o.push(d.innerHTML + ' ' + mo.takeRecords().map(r => r.addedNodes.length + '-' + r.removedNodes.length).join());
+        d.append('a', 'b'); mo.observe(d, { childList: true }); d.replaceChildren('x', document.createElement('b'), 'y'); st(); d.replaceChildren(d.firstChild); st(); d.replaceChildren(q); st(); o.push(document.body.children.length);
+        d.replaceChildren(); d.replaceChildren(); st(); d.append('k'); try { d.replaceChildren('q', d); } catch (e) { o.push(e.name); } try { d.replaceChildren(d); } catch (e) { o.push(e.name); } o.push(d.innerHTML);)JS");
+    CHECK(p.expect("o.join('|')", "x<b></b>y 3-2|x 1-3|<p id=\"q\">k</p> 1-1|0| 0-1|HierarchyRequestError|HierarchyRequestError|k"));
 }
 
 void test_select() {
@@ -981,6 +1087,31 @@ void test_worker_options() {
                    "TypeError,TypeError,SyntaxError!,TypeError,TypeError,SyntaxError!,RangeError,0"));
 }
 
+// A Worker says of the browser what its page says, and both say what core/defaults.h has
+void test_navigator_of_workers() {
+    for (const bool touch : {false, true}) {
+        brwsr::Browser b(400, 300, true, touch ? brwsr::DeviceProfile::Mobile : brwsr::DeviceProfile::Desktop);
+        CHECK(b.load_html(R"HTML(<script>var got = '', names = ['appCodeName', 'appName', 'appVersion', 'platform', 'product', 'userAgent', 'language', 'languages', 'onLine', 'hardwareConcurrency', 'deviceMemory', 'userAgentData'];
+const all = "async (n, names) => JSON.stringify([...names.map((k) => [k, n[k]]), await n.userAgentData.getHighEntropyValues([]), Intl.DateTimeFormat().resolvedOptions().locale])";
+const w = new Worker(URL.createObjectURL(new Blob(["(" + all + ")(navigator, " + JSON.stringify(names) + ").then((s) => postMessage([s, Object.keys(Object.getPrototypeOf(navigator)).join()]))"])));
+w.onmessage = async (e) => { const more = e.data[1].split(',').filter((k) => !names.includes(k));
+  got = [e.data[0] === await (0, eval)(all)(navigator, names), names.every((k) => navigator[k] !== undefined), more.filter((k) => !(k in navigator)).join(), navigator.userAgent, navigator.platform, navigator.userAgentData.platform,
+    navigator.languages, navigator.language, navigator.hardwareConcurrency, navigator.deviceMemory, navigator.vendor, navigator.userAgentData.brands.some((b) => b.brand === 'Chromium' && b.version === ')HTML"
+            BRWSR_CHROME_MAJOR R"HTML('), navigator.appCodeName, navigator.product, navigator.productSub, navigator.vendorSub].join('|'); };</script>)HTML", brwsr::Url::parse("https://example.com/")));
+        std::string res;
+        for (int i = 0; i < 300 && res.empty(); ++i) {
+            b.tick_frame(false, 1.0f / 60.0f);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            b.js_engine().eval("got", &res);
+        }
+        const std::string want = std::string("true|true||") + (touch ? std::string(brwsr::kUserAgentMobile) + "|" BRWSR_MOBILE_NAVIGATOR_PLATFORM "|" BRWSR_MOBILE_UADATA_PLATFORM
+                                                                     : std::string(brwsr::kUserAgentDesktop) + "|" BRWSR_NAVIGATOR_PLATFORM "|" BRWSR_UADATA_PLATFORM) +
+                                 "|" BRWSR_LANGUAGES "|" BRWSR_LANGUAGE "|" BRWSR_CPU_CORES "|" BRWSR_MEMORY_GB "|" BRWSR_VENDOR "|true|Mozilla|Gecko|20030107|";
+        if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+        CHECK(res == want);
+    }
+}
+
 // Scripts of Workers as blob: addresses; what they send comes into `got`
 void test_worker_scope() {
     Page p("<html><body></body></html>");
@@ -1339,6 +1470,56 @@ void test_element_namespaces() {
     CHECK(p.expect("ns(g) + ns(g.firstChild)", "svgsvg"));
 }
 
+// DOM 4.9: names with their case, their prefix and their namespace, from the markup and from scripts. The results are Chromium's
+void test_qualified_names() {
+    Page p("<html><body><p id=h xlink:href=h xml:lang=de></p><svg id=v xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink' viewBox='0 0 1 1'>"
+           "<use id=u xlink:href='#a' xml:space=preserve foo:bar=1 xlink:foo=2 /></svg><x:y id=xy></x:y></body></html>");
+    p.eval("var X = 'http://www.w3.org/1999/xlink', S = 'http://www.w3.org/2000/svg', H = 'http://www.w3.org/1999/xhtml', A = a => a && [a.name, a.localName, a.prefix, a.namespaceURI && a.namespaceURI.slice(-6), a.value].join(),"
+           " all = e => Array.from(e.attributes, A).join(';'), E = e => [e.tagName, e.localName, e.prefix, e.namespaceURI && e.namespaceURI.slice(-6)].join(), N = (n, ns) => document.createElementNS(ns === undefined ? S : ns, n),"
+           " h = document.getElementById('h'), v = document.getElementById('v'), u = document.getElementById('u'), why = f => { try { f(); return 'ok'; } catch (e) { return e.name; } };");
+    CHECK(p.expect("all(h)", "id,id,,,h;xlink:href,xlink:href,,,h;xml:lang,xml:lang,,,de"));
+    CHECK(p.expect("all(v)", "id,id,,,v;xmlns,xmlns,,xmlns/,http://www.w3.org/2000/svg;xmlns:xlink,xlink,xmlns,xmlns/,http://www.w3.org/1999/xlink;viewBox,viewBox,,,0 0 1 1"));
+    CHECK(p.expect("all(u) + '|' + E(document.getElementById('xy'))", "id,id,,,u;xlink:href,href,xlink,/xlink,#a;xml:space,space,xml,espace,preserve;foo:bar,foo:bar,,,1;xlink:foo,xlink:foo,,,2|X:Y,x:y,,/xhtml"));
+    CHECK(p.expect("[u.getAttributeNS(X, 'href'), u.getAttributeNS(null, 'href'), u.getAttributeNS(null, 'xlink:href'), h.getAttributeNS(X, 'href'), h.getAttributeNS('', 'xlink:href'), u.hasAttributeNS(X, 'href')].join()", "#a,,,,h,true"));
+    // The plain attribute is another one
+    CHECK(p.expect("u.setAttributeNS(X, 'href', '#b'); u.setAttribute('href', '#c'); u.setAttributeNS(null, 'href', '#d'); [u.getAttribute('href'), u.getAttributeNS(X, 'href'), (u.removeAttributeNS(X, 'href'), all(u))].join('|')",
+                   "#d|#b|id,id,,,u;xml:space,space,xml,espace,preserve;foo:bar,foo:bar,,,1;xlink:foo,xlink:foo,,,2;href,href,,,#d"));
+    CHECK(p.expect("var e = N('use'), f = N('use'), g = N('use'); e.setAttributeNS(X, 'xlink:href', '#1'); f.setAttributeNS(X, 'href', '#1'); g.setAttribute('xlink:href', '#1'); [e, f, g].map(x => x.outerHTML + all(x)).join('|') + g.getAttributeNS(X, 'href')",
+                   "<use xlink:href=\"#1\"></use>xlink:href,href,xlink,/xlink,#1|<use xlink:href=\"#1\"></use>href,href,,/xlink,#1|<use xlink:href=\"#1\"></use>xlink:href,xlink:href,,,#1null"));
+    CHECK(p.expect("e = document.createElement('p'); e.setAttributeNS('urn:x', 'k:Abc', '1'); e.setAttributeNS('urn:y', 'abc', '2'); all(e) + '|' + all(e.cloneNode()) + '|' + e.outerHTML",
+                   "k:Abc,Abc,k,urn:x,1;abc,abc,,urn:y,2|k:Abc,Abc,k,urn:x,1;abc,abc,,urn:y,2|<p k:Abc=\"1\" abc=\"2\"></p>"));
+    CHECK(p.expect("[N('a:B', 'urn:x'), N('svg:rect'), N('h:DIV', H), N('DIV', H), document.createElement('a:B'), N('X', null)].map(E).join('|')",
+                   "a:B,B,a,urn:x|svg:rect,rect,svg,00/svg|H:DIV,DIV,h,/xhtml|DIV,DIV,,/xhtml|A:B,a:b,,/xhtml|X,X,,"));
+    CHECK(p.expect("[N('svg:rect') instanceof SVGRectElement, N('h:div', H) instanceof HTMLDivElement].join()", "true,true"));
+    p.eval("var bad = [[null, 'a:b'], ['u', 'xml:a'], ['u', 'xmlns'], ['http://www.w3.org/2000/xmlns/', 'a'], ['', 'a:b'], ['u', 'a b'], ['u', ':a'], ['u', 'a']];");
+    CHECK(p.expect("bad.map(([n, q]) => why(() => h.cloneNode().setAttributeNS(n, q, ''))).join()", "NamespaceError,NamespaceError,NamespaceError,NamespaceError,NamespaceError,InvalidCharacterError,InvalidCharacterError,ok"));
+    CHECK(p.expect("bad.map(([n, q]) => why(() => N(q, n))).join()", "NamespaceError,NamespaceError,NamespaceError,NamespaceError,NamespaceError,InvalidCharacterError,InvalidCharacterError,ok"));
+    CHECK(p.expect("var a = document.createAttributeNS(X, 'xlink:href'); a.value = 'z'; e = N('use'); e.setAttributeNodeNS(a); [A(a), all(e), e.getAttributeNodeNS(X, 'href') === a, e.attributes.getNamedItemNS(X, 'href') === a, e.removeAttributeNode(a) === a, A(a), all(e)].join('|')",
+                   "xlink:href,href,xlink,/xlink,z|xlink:href,href,xlink,/xlink,z|true|true|true|xlink:href,href,xlink,/xlink,z|"));
+    CHECK(p.expect("var mo = new MutationObserver(() => {}); mo.observe(v, { attributes: true }); v.setAttributeNS(X, 'xlink:href', 1); v.setAttribute('viewBox', ''); v.removeAttributeNS(X, 'href');"
+                   " mo.takeRecords().map(r => [r.attributeName, String(r.attributeNamespace).slice(-6)].join()).join('|')", "href,/xlink|viewBox,null|href,/xlink"));
+}
+
+void test_xml_names() {
+    Page p("<html><body></body></html>");
+    p.eval("var P = s => new DOMParser().parseFromString(s, 'text/xml'), out = d => new XMLSerializer().serializeToString(d), E = e => [e.tagName, e.localName, e.prefix, e.namespaceURI].join(), A = e => Array.from(e.attributes, a => [a.name, a.localName, a.prefix, a.namespaceURI, a.value].join()).join(';'),"
+           " M = '<r xmlns=\"urn:d\" xmlns:m=\"urn:m\" m:a=\"1\" b=\"2\"><m:c xml:lang=\"x\" m:d=\"3\"/><c/><s:svg xmlns:s=\"http://www.w3.org/2000/svg\"><s:g/></s:svg></r>', d = P(M), R = d.documentElement;");
+    CHECK(p.expect("[R, ...R.children].map(E).join('|')", "r,r,,urn:d|m:c,c,m,urn:m|c,c,,urn:d|s:svg,svg,s,http://www.w3.org/2000/svg"));
+    CHECK(p.expect("A(R) + '|' + A(R.firstChild)", "xmlns,xmlns,,http://www.w3.org/2000/xmlns/,urn:d;xmlns:m,m,xmlns,http://www.w3.org/2000/xmlns/,urn:m;m:a,a,m,urn:m,1;b,b,,,2|"
+                   "xml:lang,lang,xml,http://www.w3.org/XML/1998/namespace,x;m:d,d,m,urn:m,3"));
+    CHECK(p.expect("[R.getElementsByTagName('m:c').length, R.getElementsByTagName('c').length, R.getElementsByTagNameNS('urn:m', 'c').length, R.getElementsByTagNameNS('*', 'c').length, R.querySelectorAll('c').length, R.getAttributeNS('urn:m', 'a'), R.getElementsByTagNameNS('http://www.w3.org/2000/svg', '*').length].join()",
+                   "1,1,1,2,2,1,2"));
+    CHECK(p.expect("out(d) === M && R.children[2] instanceof SVGSVGElement", "true"));
+    CHECK(p.expect("[R.lookupNamespaceURI('m'), R.lookupPrefix('urn:m'), R.isDefaultNamespace('urn:d'), R.lastChild.lookupNamespaceURI(null), document.lookupNamespaceURI(null)].join()", "urn:m,m,true,urn:d,http://www.w3.org/1999/xhtml"));
+    // Feeds have names like these
+    CHECK(p.expect("d = P('<Rss><pubDate Foo=\"x\">1</pubDate><pubdate/></Rss>'); R = d.documentElement; var q = R.firstChild; [R.nodeName, q.tagName, q.localName, d.getElementsByTagName('pubDate').length, d.getElementsByTagName('pubdate').length, d.getElementsByTagName('PUBDATE').length, q.textContent, q.getAttribute('Foo'), out(d)].join('|')",
+                   "Rss|pubDate|pubDate|1|1|0|1|x|<Rss><pubDate Foo=\"x\">1</pubDate><pubdate/></Rss>"));
+    CHECK(p.expect("d = document.implementation.createDocument('urn:q', 'Root'); d.documentElement.append(d.createElement('Kid')); out(d)", "<Root xmlns=\"urn:q\"><Kid xmlns=\"\"/></Root>"));
+    // What scripts put in gets the declarations that it needs
+    CHECK(p.expect("d = P('<a/>'); q = d.createElementNS('urn:p', 'p:b'); q.setAttributeNS('urn:k', 'k:c', '1'); q.append(d.createElementNS('urn:p', 'p:d')); d.documentElement.append(q); out(d)",
+                   "<a><p:b xmlns:p=\"urn:p\" xmlns:k=\"urn:k\" k:c=\"1\"><p:d/></p:b></a>"));
+}
+
 // HTML 8.1.8.1: a handler sees the members of its element, its form and its document before the globals
 void test_handler_scope() {
     Page p("<!doctype html><html><head><title>t</title></head><body onerror=\"got.push(typeof title, event === 'one', error, arguments.length); return true\">"
@@ -1402,7 +1583,11 @@ void run_web_api_tests() {
     test_replaced_timers();
     test_navigator();
     test_interface_tags();
+    test_element_factories();
     test_select();
+    test_options_inside_elements();
+    test_selected_content();
+    test_replace_children();
     test_checked_state();
     test_input_values();
     test_retargeting();
@@ -1418,6 +1603,8 @@ void run_web_api_tests() {
     test_script_clicks();
     test_xml_http_request();
     test_event_handler_scopes();
+    test_order_of_handlers();
+    test_handlers_of_window();
     test_module_names();
     test_restyle_inside_changed_host();
     test_form_named_properties();
@@ -1429,6 +1616,7 @@ void run_web_api_tests() {
     test_worker_options();
     test_worker_scope();
     test_file_reader_sync();
+    test_navigator_of_workers();
     test_canvas_to_blob();
     test_event_fields();
     test_module_code();
@@ -1444,6 +1632,8 @@ void run_web_api_tests() {
     test_dom_exceptions();
     test_geometry();
     test_element_namespaces();
+    test_qualified_names();
+    test_xml_names();
     test_handler_scope();
     test_media_query_lists();
     test_document_mode_and_pageshow();

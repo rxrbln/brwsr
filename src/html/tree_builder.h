@@ -141,6 +141,8 @@ private:
     void close_p_in_scope();
     void close_cell();
     void note_form(Node* control);
+    void note_option(); // the last one, if it is closed
+    void show_option(const Node& chosen, Node& place);
 
     void add_formatting(Node* n, Tag tag);
     void reopen_formatting();
@@ -163,11 +165,12 @@ private:
     Node* head = nullptr;
     Node* form = nullptr;
     std::vector<Open> open;
+    NodeRef option;
     std::vector<Formatting> formatting;
     std::vector<Mode> template_modes;
     std::vector<std::pair<std::unique_ptr<Node>, Node*>> shadow_templates; // with the root that gets their content
     std::vector<Held> held;
-    std::vector<std::unique_ptr<Node>> stand_ins; // for destroyed ones: what is parsed into them is in no document
+    std::vector<std::unique_ptr<Node>> stand_ins; // in no document: for destroyed ones, and what is no longer shown
     std::string table_text;
     bool has_table_text = false;
 };

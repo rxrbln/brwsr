@@ -539,6 +539,7 @@ struct HtmlParser {
             }
             if (!elem) continue;
             std::string key_storage;
+            const std::string_view written = key;
             for (char c : key) {
                 if (!c || (c >= 'A' && c <= 'Z')) {
                     key_storage = ascii_lower(replace_nulls(key, key_storage));
@@ -547,6 +548,7 @@ struct HtmlParser {
                 }
             }
             if (!elem->attrs.empty() && duplicate_attribute(*elem, key, index_ready)) continue;
+            if (xml && key != written) elem->set_attr_name(written, {});
             bool plain = true;
             for (char c : value) {
                 if (c == '&' || c == '\r' || !c) { plain = false; break; }
@@ -566,7 +568,9 @@ struct HtmlParser {
         size_t start = pos;
         while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>' && src[pos] != '/') ++pos;
         std::string storage;
-        auto elem = doc.create_element(replace_nulls(src.substr(start, pos - start), storage));
+        const std::string_view written = replace_nulls(src.substr(start, pos - start), storage);
+        auto elem = doc.create_element(written);
+        if (xml && elem->tag != written) elem->names = std::make_unique<Node::Names>(Node::Names{.local = std::string(written), .prefix = {}, .uri = {}, .attrs = {}});
         bool self_closing = false;
         if (pos < src.size() && src[pos] == '>') ++pos;
         else if (!read_attributes(elem.get(), self_closing)) return;
@@ -692,7 +696,7 @@ struct HtmlParser {
 #endif
         if (!xml) return tree.end_tag(tag);
         for (size_t i = open.size(); i-- > 1;)
-            if (open[i]->tag == tag) return open.resize(i);
+            if ((open[i]->names && !open[i]->names->local.empty() ? open[i]->names->local : open[i]->tag) == raw_tag) return open.resize(i);
     }
 };
 
@@ -830,10 +834,35 @@ void parse_html_fragment(Document& doc, Node* container, std::string_view html, 
     mark_dom_mutated(&doc, container, true, true);
 }
 
-void parse_xml(Document& doc, Node* container, std::string_view xml) {
+// Namespaces in XML 1.0: the declarations in the markup tell the namespaces of its names
+static void resolve_xml_names(Node* root, bool dom) {
+    std::vector<std::pair<Node*, std::string>> work{{root, {}}}; // and the default of the place
+    while (!work.empty()) {
+        auto [n, uri] = std::move(work.back());
+        work.pop_back();
+        if (n->is_element() && n != root) {
+            if (const std::string* own = n->find_attr_lower("xmlns")) uri = *own;
+            const std::string name = n->names && !n->names->local.empty() ? n->names->local : n->tag;
+            const size_t colon = name.find(':');
+            const std::string_view of = colon == std::string::npos ? uri : n->declared_namespace(std::string_view(name).substr(0, colon));
+            if (colon == std::string::npos ? dom || !of.empty() : !of.empty()) n->set_name(name, of);
+            else if (dom) n->ns = Node::Ns::Other;
+            for (const auto& [key, value] : n->attrs) {
+                const std::string shown(n->attr_name(key));
+                const size_t at = shown.find(':');
+                const std::string_view in = shown == "xmlns" ? kXmlnsNs : at == std::string::npos ? std::string_view() : n->declared_namespace(std::string_view(shown).substr(0, at));
+                if (!in.empty() || n->names) n->set_attr_name(shown, in);
+            }
+        }
+        for (const auto& child : n->children) work.emplace_back(child.get(), uri);
+    }
+}
+
+void parse_xml(Document& doc, Node* container, std::string_view xml, bool dom) {
     HtmlParser parser{.doc = doc, .src = xml, .xml = true};
     parser.open.push_back(container);
     parser.run();
+    resolve_xml_names(container, dom);
 }
 
 } // namespace brwsr

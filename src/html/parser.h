@@ -79,6 +79,7 @@ private:
 // Replaces the content of `container` by what `html` is inside of `context`, by default the container itself
 void parse_html_fragment(Document& doc, Node* container, std::string_view html, const Node* context = nullptr, bool scripting = false);
 // Elements nest as written. Names are in lower case here, too
-void parse_xml(Document& doc, Node* container, std::string_view xml);
+// With `dom` for scripts: an element without a namespace has none, otherwise it gets that of its place
+void parse_xml(Document& doc, Node* container, std::string_view xml, bool dom = false);
 
 } // namespace brwsr

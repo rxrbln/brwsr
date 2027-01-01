@@ -795,6 +795,7 @@ private:
     void cycle_focus(bool backwards);
     void submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer = false);
     void reset_form(NodeRef form);
+    void choose_option(NodeRef select, int index);
     void commit_change(NodeRef control);
     void show_validation_message(NodeRef control, const std::string& message); // none if it is empty
     size_t field_position(Node* field, float x, float y); // what is at this place of the page

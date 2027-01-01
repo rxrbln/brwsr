@@ -129,7 +129,10 @@ R"JS(
     const angle = [null, (v) => v === null ? null : _double(v)];
     _eventClass('DeviceOrientationEvent', Event, { alpha: angle, beta: angle, gamma: angle, absolute: _no });
   }
-  const WheelEvent = _eventClass('WheelEvent', MouseEvent, { deltaX: _real, deltaY: _real, deltaZ: _real, deltaMode: _zero });
+  const WheelEvent = _eventClass('WheelEvent', MouseEvent, { deltaX: _real, deltaY: _real, deltaZ: _real, deltaMode: _zero, wheelDeltaX: _zero, wheelDeltaY: _zero });
+  // Not in the standard, but all browsers have it, as in Chromium: 120 for a notch up, and an event of a script takes its delta
+  for (const k of ['X', 'Y']) Object.defineProperty(WheelEvent.prototype, 'wheelDelta' + k, { get() { return _evGet(this, 'wheelDelta' + k) || this['delta' + k] | 0; }, set: undefined });
+  Object.defineProperty(WheelEvent.prototype, 'wheelDelta', { get() { return this.wheelDeltaY || this.wheelDeltaX; }, set: undefined, enumerable: true, configurable: true });
   const DragEvent = _eventClass('DragEvent', MouseEvent, { dataTransfer: _nothing });
   const TouchEvent = _eventClass('TouchEvent', UIEvent, {
     touches: [Object.freeze([]), Array.from], targetTouches: [Object.freeze([]), Array.from], changedTouches: [Object.freeze([]), Array.from], ..._keys

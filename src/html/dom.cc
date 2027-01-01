@@ -499,6 +499,7 @@ void Node::remove_attr(std::string_view name) {
         if (ascii_ieq(it->first, name)) {
             const auto [key, old] = std::move(*it);
             attrs.erase(it);
+            if (names) std::erase_if(names->attrs, [&](const Names::Attr& a) { return a.key == key; });
             if (names_source(key)) meet_policies(*this);
             if (is_selected) selected_attr_changed(*this, false);
             if (is_id && owner_doc && !old.empty()) owner_doc->_on_id_changed(this, old, {});
@@ -657,8 +658,8 @@ void Node::set_connected_recursive(bool val) {
                 if (is_resource_node(n)) n->owner_doc->resources_dirty = true;
             }
             if (n->owner_doc && n->owner_doc->selector_deps) n->owner_doc->selector_deps->connection_changed(*n);
+            for (size_t i = n->children.size(); i-- > 0;) work.push_back(n->children[i].get()); // in tree order, as scripts run
             if (n->shadow_root) work.push_back(n->shadow_root.get());
-            for (const auto& ch : n->children) work.push_back(ch.get());
         }
         if (work.empty()) break;
         n = work.back();
@@ -882,25 +883,56 @@ Node* Node::prev_element_sibling() const {
 }
 
 namespace {
-void collect_select_options(const Node* sel, std::vector<Node*>& out) {
-    walk_nodes(const_cast<Node*>(sel), false, [&](Node* n) {
-        if (n == sel) return true;
-        if (n->is_element() && n->tag == "option") out.push_back(n);
-        return n->is_element() && n->tag == "optgroup";
-    });
+bool is_tag(const Node& n, std::string_view tag) { return n.is_element() && n.tag == tag; }
+
+bool in_group(const Node& n) {
+    for (const Node* p = n.parent; p && p->is_element() && p->tag != "select"; p = p->parent)
+        if (p->tag == "optgroup") return true;
+    return false;
+}
+
+// Whether options inside of this element, which is in a select, can belong to that select
+bool holds_options(const Node& n) {
+    if (!n.is_element() || n.tag == "option" || n.tag == "select" || n.tag == "datalist" || n.tag == "hr") return false;
+    return n.tag != "optgroup" || !in_group(n);
+}
+
+// HTML 4.10.10 "option element nearest ancestor select"
+Node* select_of(const Node& option) {
+    for (Node* p = option.parent; p && p->is_element(); p = p->parent) {
+        if (p->tag == "select") return p;
+        if (!holds_options(*p)) return nullptr;
+    }
+    return nullptr;
 }
 } // namespace
+
+std::vector<Node*> Node::select_options() const {
+    std::vector<Node*> out;
+    walk_nodes(const_cast<Node*>(this), false, [&](Node* n) {
+        if (n == this) return true;
+        if (is_tag(*n, "option")) out.push_back(n);
+        return holds_options(*n);
+    });
+    return out;
+}
+
+std::vector<Node*> Node::selected_contents() const {
+    std::vector<Node*> out;
+    if (has_attr_lower("multiple")) return out;
+    walk_nodes(const_cast<Node*>(this), false, [&](Node* n) {
+        if (n == this) return true;
+        const bool shows = is_tag(*n, "selectedcontent");
+        if (shows) out.push_back(n);
+        return !shows && n->is_element() && n->tag != "option" && n->tag != "select";
+    });
+    return out;
+}
 
 // Selectedness of the options of a <select> (HTML 4.10.7 and 4.10.10)
 namespace {
 bool own_selectedness(const Node& option) {
     return option._form_state && option._form_state->checked_dirty ? option._form_state->checked : option.has_attr_lower("selected");
-}
-
-Node* select_of(const Node& option) {
-    Node* p = option.parent;
-    if (p && p->tag == "optgroup") p = p->parent;
-    return p && p->tag == "select" ? p : nullptr;
 }
 
 void store_selectedness(Node& option, bool on) {
@@ -912,28 +944,19 @@ void store_selectedness(Node& option, bool on) {
     if (auto* deps = style_deps(&option)) deps->state_changed(option, StyleState::Checked);
 }
 
-// The next option in the list of the select, or the one before
-const Node* option_beside(const Node* option, bool after) {
-    const auto beside = [&](const Node* n) { return after ? n->next_sibling : n->prev_sibling; };
-    const auto is = [](const Node* n, std::string_view tag) { return n->is_element() && n->tag == tag; };
-    const Node* group = option->parent->tag == "optgroup" ? option->parent : nullptr;
-    for (const Node* n = beside(option);;) {
-        if (!n && !group) return nullptr;
-        if (!n) {
-            n = beside(std::exchange(group, nullptr));
-        } else if (is(n, "option")) {
-            return n;
-        } else if (!group && is(n, "optgroup") && !n->children.empty()) {
-            group = n;
-            n = (after ? n->children.front() : n->children.back()).get();
-        } else {
-            n = beside(n);
-        }
+// The next option of the select, or the one before
+const Node* option_beside(const Node* option, const Node* select, bool after) {
+    const auto beside = [&](const Node* n) -> const Node* { return after ? n->next_sibling : n->prev_sibling; };
+    for (const Node* n = option;;) {
+        while (!beside(n))
+            if ((n = n->parent) == select) return nullptr;
+        for (n = beside(n); holds_options(*n) && !n->children.empty();) n = (after ? n->children.front() : n->children.back()).get();
+        if (is_tag(*n, "option")) return n;
     }
 }
 
 bool can_be_default(const Node& option) {
-    return !option.has_attr_lower("disabled") && !(option.parent->tag == "optgroup" && option.parent->has_attr_lower("disabled"));
+    return !option.has_attr_lower("disabled") && !(option.parent && is_tag(*option.parent, "optgroup") && option.parent->has_attr_lower("disabled"));
 }
 
 size_t options_key(const std::vector<Node*>& opts) {
@@ -949,15 +972,13 @@ static void selected_attr_changed(Node& option, bool on) {
     option._form_state.reset();
     Node* sel = on ? select_of(option) : nullptr;
     if (!sel || sel->has_attr_lower("multiple")) return;
-    std::vector<Node*> opts;
-    collect_select_options(sel, opts);
+    const std::vector<Node*> opts = sel->select_options();
     for (Node* o : opts) if (o != &option && own_selectedness(*o)) store_selectedness(*o, false);
 }
 
 Node* Node::selected_option() const {
     if (!is_element() || tag != "select") return nullptr;
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     if (has_attr_lower("multiple")) {
         for (Node* o : opts) if (own_selectedness(*o)) return o;
         return nullptr;
@@ -974,8 +995,7 @@ Node* Node::selected_option() const {
 int Node::selected_option_index() const {
     const Node* selected = selected_option();
     if (!selected) return -1;
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     return static_cast<int>(std::find(opts.begin(), opts.end(), selected) - opts.begin());
 }
 
@@ -986,7 +1006,7 @@ bool Node::option_selected() const {
     if (!sel || sel->has_attr_lower("multiple")) return own;
     // Most options are decided by those beside them: asking all of them stays linear
     if (!own && !can_be_default(*this)) return false;
-    for (const Node* o = option_beside(this, own); o; o = option_beside(o, own)) {
+    for (const Node* o = option_beside(this, sel, own); o; o = option_beside(o, sel, own)) {
         if (own && own_selectedness(*o)) return false;
         if (!own && (own_selectedness(*o) || can_be_default(*o))) return false;
     }
@@ -1002,15 +1022,13 @@ void Node::set_option_selected(bool on) {
     if (auto* deps = style_deps(sel)) deps->state_changed(*sel, StyleState::Value);
     if (sel->_form_state) sel->_form_state->none_of = 0;
     if (!on || sel->has_attr_lower("multiple")) return;
-    std::vector<Node*> opts;
-    collect_select_options(sel, opts);
+    const std::vector<Node*> opts = sel->select_options();
     for (Node* o : opts) if (o != this && own_selectedness(*o)) store_selectedness(*o, false);
 }
 
 void Node::select_option_index(int idx) {
     if (!is_element() || tag != "select") return;
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     for (Node* o : opts) if (own_selectedness(*o)) store_selectedness(*o, false);
     if (!_form_state) _form_state = std::make_unique<FormControlState>();
     _form_state->none_of = options_key(opts);
@@ -1038,14 +1056,11 @@ std::string option_label(const Node& opt) {
 }
 
 std::vector<std::string> Node::selected_values() const {
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     const Node* one = has_attr_lower("multiple") ? nullptr : selected_option();
     std::vector<std::string> values;
-    for (const Node* o : opts) {
-        const bool disabled = o->has_attr_lower("disabled") || (o->parent->tag == "optgroup" && o->parent->has_attr_lower("disabled"));
-        if (!disabled && (one ? o == one : own_selectedness(*o))) values.push_back(option_value(*o));
-    }
+    for (const Node* o : opts)
+        if (can_be_default(*o) && (one ? o == one : own_selectedness(*o))) values.push_back(option_value(*o));
     return values;
 }
 
@@ -1061,7 +1076,7 @@ bool Node::can_be_disabled() const {
 bool Node::is_disabled() const {
     if (!can_be_disabled()) return false;
     if (has_attr("disabled")) return true;
-    if (tag == "option") return parent && parent->tag == "optgroup" && parent->has_attr("disabled");
+    if (tag == "option") return !can_be_default(*this);
     if (tag == "optgroup") return false;
     for (const Node* p = parent, *from = this; p; from = p, p = p->parent) {
         if (p->tag != "fieldset" || !p->has_attr("disabled")) continue;
@@ -1126,8 +1141,7 @@ Node* Node::summarized_details() const {
 }
 
 std::vector<std::string> Node::option_labels() const {
-    std::vector<Node*> opts;
-    collect_select_options(this, opts);
+    const std::vector<Node*> opts = select_options();
     std::vector<std::string> labels;
     for (const Node* opt : opts) labels.push_back(option_label(*opt));
     return labels;
@@ -1401,8 +1415,7 @@ void Node::set_control_value(std::string_view v) {
     if (!is_element()) return;
     if (tag == "select") {
         if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Value);
-        std::vector<Node*> opts;
-        collect_select_options(this, opts);
+        const std::vector<Node*> opts = select_options();
         for (size_t i = 0; i < opts.size(); ++i) {
             if (option_value(*opts[i]) == v) {
                 select_option_index(static_cast<int>(i));
@@ -1474,6 +1487,81 @@ std::string_view foreign_attribute_name(Node::Ns ns, std::string_view lower) {
     return name_in(map, lower);
 }
 
+const Node::Names::Attr* Node::Names::find(std::string_view key) const {
+    const auto it = std::find_if(attrs.begin(), attrs.end(), [&](const Attr& a) { return a.key == key; });
+    return it == attrs.end() ? nullptr : &*it;
+}
+
+void Node::set_name(std::string_view qualified, std::string_view uri) {
+    ns = uri == kSvgNs ? Ns::Svg : uri == kMathMlNs ? Ns::MathMl : uri == kHtmlNs ? Ns::Html : Ns::Other;
+    const size_t colon = qualified.find(':');
+    const std::string_view local = colon == std::string_view::npos ? qualified : qualified.substr(colon + 1);
+    tag = ascii_lower(local);
+    const bool exact = foreign_tag_name(ns, tag) != local, other = ns == Ns::Other && !uri.empty();
+    if (!names && (exact || other || local.size() != qualified.size())) names = std::make_unique<Names>();
+    if (!names) return;
+    names->local = exact ? local : std::string_view();
+    names->prefix = qualified.substr(0, colon == std::string_view::npos ? 0 : colon);
+    names->uri = other ? uri : std::string_view();
+}
+
+void Node::set_attr_name(std::string_view qualified, std::string_view uri) {
+    const std::string key = ascii_lower(qualified);
+    const bool plain = uri.empty() && foreign_attribute_name(brwsr::namespace_of(this), key) == qualified;
+    if (plain && !names) return;
+    if (!names) names = std::make_unique<Names>();
+    std::erase_if(names->attrs, [&](const Names::Attr& a) { return a.key == key; });
+    if (!plain) names->attrs.push_back({key, std::string(qualified), std::string(uri)});
+}
+
+std::string_view Node::local_name() const {
+    return names && !names->local.empty() ? std::string_view(names->local) : foreign_tag_name(brwsr::namespace_of(this), tag);
+}
+
+std::string Node::qualified_name() const {
+    const std::string_view local = local_name();
+    return names && !names->prefix.empty() ? (names->prefix + ":").append(local) : std::string(local);
+}
+
+std::string_view Node::namespace_uri() const {
+    switch (brwsr::namespace_of(this)) {
+    case Ns::Svg: return kSvgNs;
+    case Ns::MathMl: return kMathMlNs;
+    case Ns::Other: return names ? std::string_view(names->uri) : std::string_view();
+    default: return kHtmlNs;
+    }
+}
+
+std::string_view Node::attr_name(std::string_view key) const {
+    const Names::Attr* a = names ? names->find(key) : nullptr;
+    return a ? std::string_view(a->shown) : foreign_attribute_name(brwsr::namespace_of(this), key);
+}
+
+std::string_view Node::attr_namespace(std::string_view key) const {
+    const Names::Attr* a = names ? names->find(key) : nullptr;
+    return a ? std::string_view(a->uri) : std::string_view();
+}
+
+std::string_view Node::attr_local_name(std::string_view key) const {
+    const std::string_view name = attr_name(key);
+    return attr_namespace(key).empty() ? name : name.substr(name.find(':') + 1);
+}
+
+const std::string* Node::find_attr_ns(std::string_view uri, std::string_view local) const {
+    for (const auto& [key, value] : attrs)
+        if (attr_local_name(key) == local && attr_namespace(key) == uri) return &key;
+    return nullptr;
+}
+
+std::string_view Node::declared_namespace(std::string_view prefix, const Node* top) const {
+    if (prefix == "xml") return kXmlNs;
+    if (prefix == "xmlns") return kXmlnsNs;
+    const std::string name = prefix.empty() ? "xmlns" : "xmlns:" + ascii_lower(prefix);
+    for (const Node* n = this; n; n = n == top ? nullptr : n->parent)
+        if (const std::string* uri = n->is_element() ? n->find_attr_lower(name) : nullptr) return *uri;
+    return {};
+}
+
 static bool is_input_of_type(const Node* n, std::string_view type) {
     return n->is_element() && n->tag == "input" && ascii_ieq(n->attr_lower("type"), type);
 }
@@ -1534,8 +1622,7 @@ bool Node::matches_indeterminate() const {
 
 void Node::reset_control() {
     if (tag == "select") {
-        std::vector<Node*> opts;
-        collect_select_options(this, opts);
+        const std::vector<Node*> opts = select_options();
         for (Node* o : opts) o->_form_state.reset();
     }
     std::string error = _form_state ? std::move(_form_state->custom_error) : std::string(); // a reset leaves it
@@ -1585,6 +1672,37 @@ void Document::adopt(Node* subtree) {
     walk_nodes(subtree, true, [this](Node* n) { adopt_one(n); });
 }
 
+std::unique_ptr<Node> Document::clone(const Node& src, bool deep, const std::function<void(const Node&, Node&)>& each) {
+    const auto copy_one = [&](const Node& from) {
+        auto copy = std::make_unique<Node>();
+        copy->type = from.type;
+        copy->tag = from.tag;
+        copy->ns = from.ns;
+        copy->text = from.text;
+        copy->attrs = from.attrs;
+        if (from.names) copy->names = std::make_unique<Node::Names>(*from.names);
+        copy->script_started = from.script_started;
+        adopt(copy.get());
+        if (each) each(from, *copy);
+        if (copy->is_element() && defined_custom_elements.count(copy->tag)) copy->custom_defined = true;
+        return copy;
+    };
+    auto top = copy_one(src);
+    std::vector<std::pair<const Node*, Node*>> work;
+    if (deep) work.emplace_back(&src, top.get());
+    while (!work.empty()) {
+        const auto [from, to] = work.back();
+        work.pop_back();
+        if (from->is_element() && from->tag == "template" && from->template_content) {
+            to->template_content = copy_one(*from->template_content);
+            to->template_content->template_host = to;
+            work.emplace_back(from->template_content.get(), to->template_content.get());
+        }
+        for (const auto& ch : from->children) work.emplace_back(ch.get(), to->append_child(copy_one(*ch)));
+    }
+    return top;
+}
+
 void Document::adopt_one(Node* n) {
     Document* old = n->owner_doc;
     if (old == this) return;
@@ -1602,6 +1720,7 @@ void Document::adopt_one(Node* n) {
     LivePoints::give(*n, points);
     if (n->iframe_doc) n->iframe_doc->join_page(*this);
     if (n->iframe_doc || (n->is_element() && n->tag == "iframe")) _has_iframes = true;
+    if (n->is_element() && n->tag == "selectedcontent") has_selected_content = true;
     note_loose_image(n);
 }
 

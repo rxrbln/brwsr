@@ -2951,7 +2951,7 @@ onmessage = () => {
 </script><script>
   no3(</script>
 <script src="f.js"></script>
-<script>(0, eval)('1;\n  no4()');</script>
+<script>(0, eval)('1;\n  no4()');</script><script>eval('1;\n  no4()');</script><script>new Function('a', '1;\n   no4()')();</script>
 <p id=p onclick="let a;
  no5()"></p><script>p.click();</script>
 <script>document.write('<script>\nno6()</' + 'script>');</script>
@@ -2966,7 +2966,7 @@ onmessage = () => {
     CHECK(b.navigate(srv.url("/page")));
     std::string got = console_until(b, "\nplaces ");
     CHECK(line_in(got, "places defined,/page,1,272 /page,1,272 defined,/page,2,31 /page,2,31 input,/page,4,7 /page,4,7 defined,/f.js,3,3 /f.js,3,3 "
-                       "defined,,2,3 ,2,3 defined,/page,9,2 /page,9,2 defined,,2,1 ,2,1 defined,,2,2 ,2,2 frame,about:srcdoc,2,2 "
+                       "defined,,2,3 ,2,3 defined,,2,3 ,2,3 defined,,4,4 ,4,4 defined,/page,9,2 /page,9,2 defined,,2,1 ,2,1 defined,,2,2 ,2,2 frame,about:srcdoc,2,2 "
                        "in /w.js 3 3 out /w.js,3,3 defined,/w.js,3,3 /w.js,3,3"));
     TestServer muted([&](const std::string&) {
         return html("<script>onerror = (...a) => console.log('muted ' + JSON.stringify(a));</script><script src='" + other.url("/x.js", "localhost") + "'></script>");

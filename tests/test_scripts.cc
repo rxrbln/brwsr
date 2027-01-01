@@ -61,6 +61,11 @@ void test_inserted_scripts() {
         {"s.src = 'blob:none'; B.append(s); s.remove();", "error"},
         {"s.text = 'log.push(3)'; B.append(s); s.remove();", "3"},
         {"B.append(s); s.append('log.push(3)'); s.remove();", "3"},
+        // Several of them in tree order, and a <selectedcontent> between them has its content from there on
+        {"const S = (t) => { const e = document.createElement('script'); e.text = t; return e; }, d = document.createElement('div'), i = document.createElement('i');"
+         " i.append(S('log.push(2)'), S('log.push(3)')); d.append(S('log.push(1)'), i, S('log.push(4)')); B.append(d); log.push(5);", "1,2,3,4,5"},
+        {"const S = () => { const e = document.createElement('script'); e.text = \"log.push('<' + document.querySelector('selectedcontent').textContent)\"; return e; }, b = document.createElement('button');"
+         " B.innerHTML = '<select><option>x</select>'; b.append(S(), document.createElement('selectedcontent'), S()); B.firstChild.prepend(b);", "<,<x"},
         {"document.body.appendChild(s).parentNode.removeChild(s); s.src = J;", ""},
         {"s.src = J; s.remove();", ""},
         {"s.src = J; document.createElement('div').append(s);", ""},

@@ -9124,20 +9124,12 @@ Node* common_ancestor(Node* a, Node* b) {
     return nullptr;
 }
 
-void collect_select_opts(Node* sel, std::vector<Node*>& out) {
-    walk_nodes(sel, false, [&](Node* n) {
-        if (n == sel) return true;
-        if (n->is_element() && n->tag == "option") out.push_back(n);
-        return n->is_element() && n->tag == "optgroup";
-    });
-}
-
 } // namespace
 
 bool Browser::select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const {
     out_opts.clear();
     if (!_open_select || !_layout) return false;
-    collect_select_opts(_open_select, out_opts);
+    out_opts = _open_select->select_options();
     if (out_opts.empty()) return false;
     float ox = 0.0f, oy = 0.0f;
     const LayoutBox* box = box_of(_open_select, ox, oy);
@@ -11514,11 +11506,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
             _open_select_hover = -1;
             _dirty_chrome = true;
             if (idx != prev_idx) {
-                sel->select_option_index(idx);
-                sel->owner_doc->mark_dirty();
-                _js.dispatch_input_event(sel, "input", DomInputEvent{"", "insertReplacementText"});
-                if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
-                commit_change(sel);
+                choose_option(sel, idx);
             }
             _mousedown_node = nullptr;
             return;
@@ -12226,6 +12214,15 @@ void Browser::reset_form(NodeRef form) {
     _doc->mark_dirty();
 }
 
+// The user takes another option of a <select>
+void Browser::choose_option(NodeRef select, int index) {
+    select->select_option_index(index);
+    select->owner_doc->mark_dirty();
+    _js.choice_changed(select);
+    _js.dispatch_input_event(select, "input", DomInputEvent{"", "insertReplacementText"});
+    if (!has_pending_navigation()) commit_change(select);
+}
+
 // The user is done with a new value
 void Browser::commit_change(NodeRef control) {
     if (!control) return;
@@ -12506,8 +12503,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
 
     // 1. Open <select> dropdown keyboard navigation
     if (_open_select) {
-        std::vector<Node*> opts;
-        collect_select_opts(_open_select, opts);
+        const std::vector<Node*> opts = _open_select->select_options();
         if (ev.key == KeyCode::Escape) {
             _open_select = nullptr;
             _open_select_hover = -1;
@@ -12534,10 +12530,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             _open_select_hover = -1;
             _dirty_chrome = true;
             if (idx != prev_idx) {
-                sel->select_option_index(idx);
-                sel->owner_doc->mark_dirty();
-                _js.dispatch_input_event(sel, "input", DomInputEvent{"", "insertReplacementText"});
-                commit_change(sel);
+                choose_option(sel, idx);
             }
             return;
         }
@@ -12604,16 +12597,12 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
         if (is_text_editable_input(foc)) return handle_field_key(foc, ev);
 
         if (foc->tag == "select") {
-            std::vector<Node*> opts;
-            collect_select_opts(foc, opts);
+            const std::vector<Node*> opts = foc->select_options();
             if ((ev.key == KeyCode::Down || ev.key == KeyCode::Up) && !opts.empty()) {
                 int cur = foc->selected_option_index();
                 int next = std::clamp(cur + (ev.key == KeyCode::Down ? 1 : -1), 0, static_cast<int>(opts.size()) - 1);
                 if (next != cur) {
-                    foc->select_option_index(next);
-                    foc->owner_doc->mark_dirty();
-                    _js.dispatch_input_event(foc, "input", DomInputEvent{"", "insertReplacementText"});
-                    commit_change(foc);
+                    choose_option(foc, next);
                 }
                 return;
             }

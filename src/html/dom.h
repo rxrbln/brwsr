@@ -228,6 +228,7 @@ struct Node {
     bool in_page_objects : 1; // see DomBridge::page_objects
     bool force_async : 1;     // of a <script>, see HTML 4.12.1; not if a parser made it
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
+    bool other_document : 1;  // stands for a document of a script, which has no window
     bool live_points : 1; // its document has some for this node
     enum class Ns : uint8_t { Unknown, Html, Svg, MathMl, Other };
     mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
@@ -241,9 +242,20 @@ struct Node {
     bool img_settled = false;   // it came or failed: HTMLImageElement.complete
     bool img_awaited = false;   // by decode()
 
+    // What the lower case names in `tag` and `attrs` do not tell
+    struct Names {
+        struct Attr { std::string key, shown, uri; }; // in `attrs`, as written, its namespace
+        std::string local;  // as written
+        std::string prefix;
+        std::string uri;    // of Ns::Other
+        std::vector<Attr> attrs;
+        const Attr* find(std::string_view key) const;
+    };
+
     std::string tag;       // name for Element / DocumentType
     std::string text;      // data for Text / Comment
     std::vector<std::pair<std::string, std::string>> attrs;
+    std::unique_ptr<Names> names;
     mutable uint64_t style_bits = 0; // node_bloom_bits(), 0: a change of the attributes made it unknown
     Node* parent = nullptr;
     Node* prev_sibling = nullptr;
@@ -296,7 +308,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), near_view(false), asked_view(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), live_points(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), near_view(false), asked_view(false), not_shown(false), script_started(false), in_page_objects(false), force_async(true), parser_inserted(false), other_document(false), live_points(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -305,8 +317,9 @@ struct Node {
     bool is_element() const { return type == NodeType::Element; }
     bool is_text() const { return type == NodeType::Text; }
     bool is_document() const { return type == NodeType::Document; }
+    bool is_document_element() const { return is_element() && parent && (parent->is_document() || parent->other_document) && !parent->shadow_host; }
     // Not every <html> and <body> is that of its document: scripts put some into shadow trees
-    bool is_root_element() const { return is_element() && tag == "html" && parent && parent->is_document() && !parent->shadow_host; }
+    bool is_root_element() const { return tag == "html" && is_document_element(); }
     bool is_root_or_body() const { return is_root_element() || (is_element() && tag == "body" && parent && parent->is_root_element()); }
 
     ~Node();
@@ -331,6 +344,17 @@ struct Node {
     void set_attr(std::string_view name, std::string_view value);
     void append_attr_initial(std::string_view name, std::string_view value);
     void remove_attr(std::string_view name);
+
+    void set_name(std::string_view qualified, std::string_view uri);
+    void set_attr_name(std::string_view qualified, std::string_view uri); // before or after its value
+    std::string_view local_name() const;
+    std::string qualified_name() const;
+    std::string_view namespace_uri() const;
+    std::string_view attr_name(std::string_view key) const;
+    std::string_view attr_namespace(std::string_view key) const;
+    std::string_view attr_local_name(std::string_view key) const;
+    const std::string* find_attr_ns(std::string_view uri, std::string_view local) const; // its key
+    std::string_view declared_namespace(std::string_view prefix, const Node* top = nullptr) const; // not above `top`
 
     std::string_view id_attr() const { return attr_lower("id"); }
     bool has_class(std::string_view cls) const;
@@ -379,6 +403,8 @@ struct Node {
     void reset_control();
     bool is_custom_control() const { return custom && custom->in_form; }
     void set_custom_states(std::vector<std::string> states);
+    std::vector<Node*> select_options() const; // of a <select>, at any depth
+    std::vector<Node*> selected_contents() const; // the <selectedcontent> elements that show the choice of a <select>
     Node* selected_option() const;
     bool option_selected() const;
     void set_option_selected(bool on);
@@ -448,6 +474,7 @@ struct Document {
     mutable bool _id_map_valid = false;
     bool leaving = false; // its scripts hear that it goes away
     bool _has_iframes = false;
+    bool has_selected_content = false; // or had: a <selectedcontent>
     mutable bool _base_known = false; // _base is current; cleared when a <base> or its href changes
     mutable Node* _base = nullptr;
     mutable bool _title_known = false; // the same for the first <title>
@@ -553,6 +580,8 @@ struct Document {
     // Takes over an inclusive subtree (shadow and template content too). Nodes from the same page
     // keep their ids, all others get new ones. Inserting into an owned tree adopts implicitly.
     void adopt(Node* subtree);
+    // A copy that belongs to this document; `each` gets every node and its copy
+    std::unique_ptr<Node> clone(const Node& src, bool deep, const std::function<void(const Node&, Node&)>& each = {});
     // Inverse of adopt() for one node: clears id, owner and table slot.
     void release(Node* n);
     // Makes this document a frame of `page`: its nodes get ids that are unique across the page.
@@ -626,6 +655,8 @@ std::vector<NodeRef> node_path(Node* leaf);
 void move_path_state(std::vector<NodeRef>& path, std::vector<NodeRef> to, StyleState state);
 
 bool is_css_style(const Node& n); // a <style> whose type is CSS
+inline constexpr std::string_view kHtmlNs = "http://www.w3.org/1999/xhtml", kSvgNs = "http://www.w3.org/2000/svg", kMathMlNs = "http://www.w3.org/1998/Math/MathML",
+    kXmlNs = "http://www.w3.org/XML/1998/namespace", kXmlnsNs = "http://www.w3.org/2000/xmlns/", kXlinkNs = "http://www.w3.org/1999/xlink";
 // Names are kept in lower case; these are the ones SVG and MathML have (HTML 13.2.6.5 and 13.2.6.1)
 std::string_view foreign_tag_name(Node::Ns ns, std::string_view lower);
 std::string_view foreign_attribute_name(Node::Ns ns, std::string_view lower);
