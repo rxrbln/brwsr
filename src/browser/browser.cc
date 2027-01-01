@@ -155,7 +155,7 @@ std::string page_markup(const HttpResponse& res, const Url& url, Encoding& encod
     const std::string head = "<!doctype html><html><head><title>" + html_escape(url.str()) + "</title></head>";
     if (is_bitmap_type(type)) return head + "<body style=\"margin:0\"><img src=\"" + html_escape(url.str()) + "\"></body></html>";
     const std::string text = page_text(res, url, encoding, around);
-    return head + "<body><pre>" + (text.starts_with('\n') ? "\n" : "") + html_escape(text) + "</pre></body></html>"; // the first line end after <pre> is dropped
+    return head + "<body><pre>" + (text.starts_with("\n") ? "\n" : "") + html_escape(text) + "</pre></body></html>"; // the first line end after <pre> is dropped
 }
 
 std::string script_text(const HttpResponse& res, const Node* script, const Document& doc, bool is_module) {

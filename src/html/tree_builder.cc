@@ -6,7 +6,6 @@
 #include "core/str.h"
 
 #include <algorithm>
-#include <array>
 
 namespace brwsr {
 
@@ -29,12 +28,13 @@ enum class TreeBuilder::Tag : uint8_t {
 };
 
 struct TreeBuilder::Tags {
-    static constexpr std::array names = {
-#define X(name) std::string_view(#name),
+    static constexpr std::string_view names[] = {
+#define X(name) #name,
         BRWSR_HTML_TAGS(X)
 #undef X
     };
-    static_assert(std::is_sorted(names.begin(), names.end()) && names.size() < 191);
+    static constexpr const std::string_view* names_end = names + sizeof names / sizeof names[0];
+    static_assert(std::is_sorted(names, names_end) && names_end - names < 191);
 
     using enum Tag;
     static constexpr Set headings = {h1_, h2_, h3_, h4_, h5_, h6_};
@@ -102,8 +102,8 @@ void merge_attributes(Node& into, const Node& from) {
 }
 
 TreeBuilder::Tag TreeBuilder::tag_of(std::string_view name) {
-    const auto it = std::lower_bound(Tags::names.begin(), Tags::names.end(), name);
-    return it != Tags::names.end() && *it == name ? static_cast<Tag>(it - Tags::names.begin() + 1) : Tag::other;
+    const auto it = std::lower_bound(Tags::names, Tags::names_end, name);
+    return it != Tags::names_end && *it == name ? static_cast<Tag>(it - Tags::names + 1) : Tag::other;
 }
 
 bool TreeBuilder::holds_mathml_text(const Open& o) {
@@ -445,7 +445,7 @@ void TreeBuilder::comment(std::string_view data) {
 void TreeBuilder::raw_text(std::string_view content) {
     using enum Tag;
     std::string storage;
-    if (current().is({textarea_, listing_, pre_}) && content.starts_with('\n')) content.remove_prefix(1);
+    if (current().is({textarea_, listing_, pre_}) && content.starts_with("\n")) content.remove_prefix(1);
     content = handle_nulls(content, "\xEF\xBF\xBD", storage);
     if (!content.empty()) current().node->append_child(doc.create_text(content));
     // The name of the page, not that of a drawing
@@ -473,7 +473,7 @@ void TreeBuilder::flush_table_text() {
 }
 
 void TreeBuilder::text(std::string_view chars) {
-    if (skip_newline && chars.starts_with('\n')) chars.remove_prefix(1);
+    if (skip_newline && chars.starts_with("\n")) chars.remove_prefix(1);
     skip_newline = false;
     std::string storage;
     while (!chars.empty()) {
