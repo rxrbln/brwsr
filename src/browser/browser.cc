@@ -1885,6 +1885,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                                 [this](Node& root, bool subtree, std::vector<JsEngine::StyleAnimation>& out) { list_style_animations(root, subtree, out); },
                                 [this](uint64_t number, const JsEngine::AnimationClock& clock) { steer_style_animation(number, clock); }});
     _js.set_font_handler([this](Document& doc, JsEngine::FontQuery& q) { return script_font(doc, q); });
+    _js.set_svg_query([this](Node& n, int ask, float at, std::vector<float>& out) { return svg_query(n, ask, at, out); });
     _js.set_observer_handlers({[this](Node& n, JsEngine::BoxSizes& out) { return box_sizes(n, out); },
                                [this](Node& n, Node* root, const JsEngine::RootMargin (&margins)[4], JsEngine::Intersection& out) { return intersection(n, root, margins, out); }});
     auto longhand = [this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {

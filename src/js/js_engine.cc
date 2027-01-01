@@ -406,6 +406,7 @@ struct DomBridge {
     JsEngine::AudioPushHandler* audio_push_handler = nullptr;
     JsEngine::LayoutRectQuery*  layout_rect_query = nullptr;
     JsEngine::HitQuery*         hit_query = nullptr;
+    JsEngine::SvgQuery*         svg_query = nullptr;
     JsEngine::TextRectsQuery*   text_rects_query = nullptr;
     JsEngine::ComputedStyleQuery* computed_style_query = nullptr;
     JsEngine::RenderedTextQuery* rendered_text_query = nullptr;
@@ -5710,38 +5711,19 @@ R"JS(
     set className(v) {
       _setAttribute(this, 'class', String(v === null || v === undefined ? '' : v));
     }
-    getBBox() {
-      if (this.localName === 'g' || this.localName === 'a') {
-        let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
-        for (const ch of this.children) {
-          if (typeof ch.getBBox !== 'function') continue;
-          const b = ch.getBBox();
-          x0 = Math.min(x0, b.x);
-          y0 = Math.min(y0, b.y);
-          x1 = Math.max(x1, b.x + b.width);
-          y1 = Math.max(y1, b.y + b.height);
-        }
-        return x0 === Infinity ? { x: 0, y: 0, width: 0, height: 0 } : { x: x0, y: y0, width: x1 - x0, height: y1 - y0 };
-      }
-      const f = (k) => { const v = parseFloat(_getAttribute(this, k)); return isFinite(v) ? v : 0; };
-      if (this.localName === 'circle') {
-        const cx = f('cx'), cy = f('cy'), r = f('r');
-        return { x: cx - r, y: cy - r, width: r * 2, height: r * 2 };
-      }
-      if (this.localName === 'ellipse') {
-        const cx = f('cx'), cy = f('cy'), rx = f('rx'), ry = f('ry');
-        return { x: cx - rx, y: cy - ry, width: rx * 2, height: ry * 2 };
-      }
-      const vb = _getAttribute(this, 'viewBox');
-      if (vb) {
-        const p = vb.trim().split(/[\s,]+/).map(Number);
-        if (p.length >= 4 && p.every(isFinite)) return { x: p[0], y: p[1], width: p[2], height: p[3] };
-      }
-      return { x: f('x'), y: f('y'), width: f('width'), height: f('height') };
-    }
+    get ownerSVGElement() { for (let e = this; (e = e.parentNode) instanceof SVGElement;) if (e.localName === 'svg') return e; return null; }
+    get viewportElement() { return this.ownerSVGElement; }
   }
-  const _bBox = SVGElement.prototype.getBBox;
-  class SVGGraphicsElement extends SVGElement {}
+  // SVG 2, 4.6.3
+  const _svgAsk = (el, ask, at) => _H.__brwsr_svg(el, ask, at || 0);
+  class SVGGraphicsElement extends SVGElement {
+    getBBox() { const b = _svgAsk(this, 0) || [0, 0, 0, 0]; return new G.DOMRect(b[0], b[1], b[2], b[3]); }
+    getCTM() { const m = _svgAsk(this, 1); return m && new G.DOMMatrix(m); }
+    getScreenCTM() { const m = _svgAsk(this, 2); return m && new G.DOMMatrix(m); }
+    get nearestViewportElement() { return this.ownerSVGElement; }
+    get farthestViewportElement() { let far = null; for (let e = this; (e = e.ownerSVGElement);) far = e; return far; }
+  }
+  const _bBox = SVGGraphicsElement.prototype.getBBox;
   // SVG 2, 5.11.1: new objects that belong to no element
   class SVGSVGElement extends SVGGraphicsElement {
     createSVGRect() { return new G.DOMRect(0, 0, 0, 0); }
@@ -6234,7 +6216,11 @@ R"JS(
     _insertAdjacent(this, pos, _H.__brwsr_parse_fragment(/^(?:afterbegin|beforeend)$/i.test(pos) ? this : this.parentNode, String(html)));
   };
   Element.prototype.webkitMatchesSelector = function(sel) { return this.matches(sel); };
+  // An element of a picture, which has no box in the layout
+  const _svgInner = (el) => el instanceof SVGElement && !(el.localName === 'svg' && !(el.parentNode instanceof SVGElement));
   Element.prototype.getBoundingClientRect = function() {
+    const inner = _svgInner(this) && _svgAsk(this, 3);
+    if (inner) return new DOMRect(inner[0], inner[1], inner[2], inner[3]);
     if (typeof _H.__brwsr_layout_rect === 'function') {
       const r = _H.__brwsr_layout_rect(this, true);
       if (r) return new DOMRect(r[0], r[1], r[2], r[3]);
@@ -6244,7 +6230,7 @@ R"JS(
   class DOMRectList extends Array { item(i) { return this[i >>> 0] || null; } }
   G.DOMRectList = DOMRectList;
   Element.prototype.getClientRects = function getClientRects() {
-    const r = _H.__brwsr_layout_rect(this, true, true) || [], out = new DOMRectList();
+    const r = (_svgInner(this) ? _svgAsk(this, 3) : _H.__brwsr_layout_rect(this, true, true)) || [], out = new DOMRectList();
     for (let i = 0; i < r.length; i += 4) out.push(new DOMRect(r[i], r[i + 1], r[i + 2], r[i + 3]));
     return out;
   };
@@ -7538,7 +7524,7 @@ R"JS(
   G.HTMLFormControlsCollection = HTMLFormControlsCollection; G.HTMLOptionsCollection = HTMLOptionsCollection; G.RadioNodeList = RadioNodeList;
   G.DOMTokenList = DOMTokenList; G.DOMStringMap = DOMStringMap; G.NamedNodeMap = NamedNodeMap; G.StyleSheetList = StyleSheetList;
   G.CSSStyleDeclaration = CSSStyleDeclaration;
-  G.DOMRectReadOnly = DOMRectReadOnly; G.DOMRect = DOMRect;
+  G.DOMRectReadOnly = DOMRectReadOnly; G.DOMRect = G.SVGRect = DOMRect;
 
 )JS"
 #include "geometry.js.h"
@@ -7558,10 +7544,58 @@ R"JS(
   }
   for (const [base, names] of [
     ['SVGElement', 'SVGGraphicsElement SVGGradientElement SVGClipPathElement SVGStopElement SVGSymbolElement SVGMaskElement SVGFilterElement SVGStyleElement'],
-    ['SVGGraphicsElement', 'SVGGeometryElement SVGTextElement SVGGElement SVGUseElement SVGDefsElement SVGImageElement SVGForeignObjectElement'],
+    ['SVGGraphicsElement', 'SVGGeometryElement SVGTextContentElement SVGGElement SVGUseElement SVGDefsElement SVGImageElement SVGForeignObjectElement'],
+    ['SVGTextContentElement', 'SVGTextPositioningElement SVGTextPathElement'],
+    ['SVGTextPositioningElement', 'SVGTextElement SVGTSpanElement'],
     ['SVGGradientElement', 'SVGLinearGradientElement SVGRadialGradientElement'],
     ['SVGGeometryElement', 'SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolygonElement SVGPolylineElement']])
     for (const nm of names.split(' ')) if (!G[nm]) Object.defineProperty(G[nm] = class extends G[base] {}, 'name', { value: nm, configurable: true });
+  // SVG 2, 4.6.6 and 11.10.1
+  {
+    const add = (proto, methods) => { for (const k of Object.getOwnPropertyNames(methods)) Object.defineProperty(proto, k, { value: methods[k], writable: true, enumerable: true, configurable: true }); };
+    add(G.SVGGeometryElement.prototype, {
+      getTotalLength() { const v = _svgAsk(this, 4); return v ? v[0] : 0; },
+      getPointAtLength(distance) {
+        if (!arguments.length) throw new TypeError("Failed to execute 'getPointAtLength' on 'SVGGeometryElement': 1 argument required, but only 0 present.");
+        if (!isFinite(+distance)) throw new TypeError("Failed to execute 'getPointAtLength' on 'SVGGeometryElement': The provided float value is non-finite.");
+        const v = _svgAsk(this, 5, +distance) || [0, 0];
+        return new G.DOMPoint(v[0], v[1]);
+      }
+    });
+    // [units, advance, start x, y, end x, y, extent x, y, width, height, angle] of each character
+    const chars = (el) => { const v = _svgAsk(el, 6) || [], out = []; for (let i = 0; i < v.length; i += 11) out.push(v.slice(i, i + 11)); return out; };
+    const at = (el, index) => {
+      index >>>= 0;
+      for (const c of chars(el)) { if (index < c[0]) return c; index -= c[0]; }
+      throw new G.DOMException('The index provided is greater than or equal to the number of characters.', 'IndexSizeError');
+    };
+    const Text = G.SVGTextContentElement;
+    add(Text.prototype, {
+      getNumberOfChars() { return chars(this).reduce((n, c) => n + c[0], 0); },
+      getComputedTextLength() { return chars(this).reduce((n, c) => n + c[1], 0); },
+      getSubStringLength(charnum, nchars) {
+        const from = charnum >>> 0, to = from + (nchars >>> 0);
+        let sum = 0, i = 0;
+        for (const c of chars(this)) { if (i >= from && i < to) sum += c[1]; i += c[0]; }
+        if (from >= i) throw new G.DOMException('The charnum provided (' + from + ') is greater than or equal to the maximum bound (' + i + ').', 'IndexSizeError');
+        return sum;
+      },
+      getStartPositionOfChar(charnum) { const c = at(this, charnum); return new G.DOMPoint(c[2], c[3]); },
+      getEndPositionOfChar(charnum) { const c = at(this, charnum); return new G.DOMPoint(c[4], c[5]); },
+      getExtentOfChar(charnum) { const c = at(this, charnum); return new G.DOMRect(c[6], c[7], c[8], c[9]); },
+      getRotationOfChar(charnum) { return at(this, charnum)[10]; },
+      getCharNumAtPosition(point) {
+        let i = 0, found = -1;
+        for (const c of chars(this)) {
+          if (point.x >= c[6] && point.x <= c[6] + c[8] && point.y >= c[7] && point.y <= c[7] + c[9]) found = i;
+          i += c[0];
+        }
+        return found;
+      },
+      selectSubString() {}
+    });
+    for (const to of [Text, Text.prototype]) ['UNKNOWN', 'SPACING', 'SPACINGANDGLYPHS'].forEach((k, value) => Object.defineProperty(to, 'LENGTHADJUST_' + k, { value, enumerable: true }));
+  }
   // What reflect.h has no kind for
   {
     const put = (el, attr, v) => { _setAttribute(el, attr, String(v)); };
@@ -10912,7 +10946,7 @@ R"JS(
 
   // [padding left, top, content width, height, border box width, height, vertical]
   function _boxSizes(target) {
-    if (target.namespaceURI === _svgNs && target.isConnected && !(target.localName === 'svg' && !(target.parentNode && target.parentNode.namespaceURI === _svgNs))) {
+    if (target.isConnected && _svgInner(target)) {
       const b = _bBox.call(target);
       return [0, 0, b.width, b.height, b.width, b.height, 0];
     }
@@ -23892,6 +23926,19 @@ void init_dom_bindings(DomBridge* b) {
         return fromPtr(TAG_ARR, arr);
     }, "__brwsr_text_rects"));
 
+    // (element, SvgAsk, distance): the numbers of svg_geometry(), or null
+    set_hook(b, rt, "__brwsr_svg", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = argc > 2 ? unwrap_node(r, a[0]) : nullptr;
+        if (!br || !br->svg_query || !*br->svg_query || !n || !n->is_element()) return JS_NULL;
+        std::vector<float> out;
+        if (!with_layout_grace(*r, *br, [&] { return (*br->svg_query)(*n, static_cast<int>(toNumber(a[1])), static_cast<float>(toNumber(a[2])), out); })) return JS_NULL;
+        JSArray* arr = r->newArray(static_cast<u32>(out.size()));
+        for (size_t i = 0; i < out.size(); ++i) arr->data[i] = fromNum(out[i]);
+        arr->len = static_cast<u32>(out.size());
+        return fromPtr(TAG_ARR, arr);
+    }, "__brwsr_svg"));
+
     set_hook(b, rt, "__brwsr_layout_rect", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->layout_rect_query || !(*br->layout_rect_query) || argc < 1) return JS_NULL;
@@ -25106,7 +25153,7 @@ void init_dom_bindings(DomBridge* b) {
         {"listing", "HTMLPreElement"}, {"xmp", "HTMLPreElement"},
         {"svg style", "SVGStyleElement"}, {"svg path", "SVGPathElement"}, {"svg g", "SVGGElement"}, {"svg rect", "SVGRectElement"}, {"svg circle", "SVGCircleElement"},
         {"svg ellipse", "SVGEllipseElement"}, {"svg line", "SVGLineElement"}, {"svg polygon", "SVGPolygonElement"},
-        {"svg polyline", "SVGPolylineElement"}, {"svg text", "SVGTextElement"}, {"svg use", "SVGUseElement"}, {"svg defs", "SVGDefsElement"},
+        {"svg polyline", "SVGPolylineElement"}, {"svg text", "SVGTextElement"}, {"svg tspan", "SVGTSpanElement"}, {"svg textPath", "SVGTextPathElement"}, {"svg textpath", "SVGTextPathElement"}, {"svg use", "SVGUseElement"}, {"svg defs", "SVGDefsElement"},
         {"svg clipPath", "SVGClipPathElement"}, {"svg clippath", "SVGClipPathElement"},
         {"svg linearGradient", "SVGLinearGradientElement"}, {"svg lineargradient", "SVGLinearGradientElement"},
         {"svg radialGradient", "SVGRadialGradientElement"}, {"svg radialgradient", "SVGRadialGradientElement"},
@@ -25198,6 +25245,7 @@ struct JsEngine::Impl {
     JsEngine::AudioPushHandler audio_push_handler;
     JsEngine::LayoutRectQuery  layout_rect_query;
     JsEngine::HitQuery         hit_query;
+    JsEngine::SvgQuery         svg_query;
     JsEngine::TextRectsQuery   text_rects_query;
     JsEngine::ComputedStyleQuery computed_style_query;
     JsEngine::RenderedTextQuery rendered_text_query;
@@ -25756,6 +25804,7 @@ void JsEngine::set_media_op_handler(MediaOpHandler fn) {
 void JsEngine::set_text_rects_query(TextRectsQuery fn) {
     _impl->text_rects_query = std::move(fn);
 }
+void JsEngine::set_svg_query(SvgQuery fn) { _impl->svg_query = std::move(fn); }
 void JsEngine::set_hit_query(HitQuery fn) {
     _impl->hit_query = std::move(fn);
 }
@@ -25935,6 +25984,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.audio_push_handler = &audio_push_handler;
     st->bridge.layout_rect_query = &layout_rect_query;
     st->bridge.hit_query = &hit_query;
+    st->bridge.svg_query = &svg_query;
     st->bridge.text_rects_query = &text_rects_query;
     st->bridge.computed_style_query = &computed_style_query;
     st->bridge.rendered_text_query = &rendered_text_query;
@@ -28101,6 +28151,7 @@ void JsEngine::set_media_append_handler(MediaAppendHandler) {}
 void JsEngine::set_audio_decode_handler(AudioDecodeHandler) {}
 void JsEngine::set_audio_push_handler(AudioPushHandler) {}
 void JsEngine::set_layout_rect_query(LayoutRectQuery) {}
+void JsEngine::set_svg_query(SvgQuery) {}
 void JsEngine::set_hit_query(HitQuery) {}
 void JsEngine::set_text_rects_query(TextRectsQuery) {}
 void JsEngine::set_computed_style_query(ComputedStyleQuery) {}

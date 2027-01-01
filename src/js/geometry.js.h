@@ -188,6 +188,6 @@ R"JS(
     }
     toJSON() { return { p1: this.p1, p2: this.p2, p3: this.p3, p4: this.p4 }; }
   }
-  G.DOMPointReadOnly = DOMPointReadOnly; G.DOMPoint = DOMPoint; G.DOMQuad = DOMQuad;
-  G.DOMMatrixReadOnly = DOMMatrixReadOnly; G.DOMMatrix = G.WebKitCSSMatrix = DOMMatrix;
+  G.DOMPointReadOnly = DOMPointReadOnly; G.DOMPoint = G.SVGPoint = DOMPoint; G.DOMQuad = DOMQuad;
+  G.DOMMatrixReadOnly = DOMMatrixReadOnly; G.DOMMatrix = G.WebKitCSSMatrix = G.SVGMatrix = DOMMatrix;
 )JS"

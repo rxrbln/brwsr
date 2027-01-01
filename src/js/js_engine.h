@@ -163,6 +163,8 @@ public:
     // What is drawn there in the document of root, from the top; only the first one without `all`
     using HitQuery = std::function<void(Node* root, float x, float y, bool all, std::vector<Node*>& out)>;
     using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h, bool on_screen, std::vector<Rect>* lines)>;
+    // The geometry of an element in an <svg>: `ask` is an SvgAsk
+    using SvgQuery = std::function<bool(Node& n, int ask, float at, std::vector<float>& out)>;
     // The lines of a part of a text node, in bytes, as rectangles in the view
     using TextRectsQuery = std::function<bool(Node* text, size_t from, size_t to, std::vector<Rect>& out)>;
     struct ScrollMetrics {
@@ -303,6 +305,7 @@ public:
     void set_audio_decode_handler(AudioDecodeHandler fn);
     void set_audio_push_handler(AudioPushHandler fn);
     void set_layout_rect_query(LayoutRectQuery fn);
+    void set_svg_query(SvgQuery fn);
     void set_hit_query(HitQuery fn);
     void set_text_rects_query(TextRectsQuery fn);
     void set_scroll_handlers(ScrollHandlers handlers);

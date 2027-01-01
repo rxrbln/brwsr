@@ -1187,7 +1187,7 @@ struct SvgViewport {
     }
 };
 
-Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx);
+Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx, bool inside = false);
 
 // From the user units of an element to those around it: its CSS transform, or the attribute (CSS Transforms 1, 4 and 8)
 Mat2D own_transform(const Node* n, SvgContext& ctx) {
@@ -1249,6 +1249,7 @@ struct SvgTextRun {
     SvgStyle st;
     float cos = 1.0f, sin = 0.0f; // turned around its place, on a path
     float stretch = 1.0f;         // and before that made wider by textLength; not in `w`
+    const Node* of = nullptr;     // the element with this text
 
     float extent() const { return w * stretch; }
     bool turned() const { return cos != 1.0f || sin != 0.0f || stretch != 1.0f; }
@@ -1291,12 +1292,16 @@ public:
         count(text);
         walk(text, std::move(top), 0);
         place_chunks();
-        std::vector<SvgTextRun> out;
-        for (Piece& p : _pieces) {
-            if (p.path) bend(p, out);
-            else out.push_back(std::move(p.run));
-        }
-        return out;
+        return placed(false);
+    }
+
+    // A run for each character, also for those beyond the ends of a path
+    std::vector<SvgTextRun> characters(const Node* text, SvgStyle top) {
+        count(text);
+        walk(text, std::move(top), 0);
+        split(0, true);
+        place_chunks();
+        return placed(true);
     }
 
 private:
@@ -1333,6 +1338,15 @@ private:
     bool _space = true;  // the last character, or the start
     size_t _to_come = 0; // characters that are not spaces
 
+    std::vector<SvgTextRun> placed(bool all) {
+        std::vector<SvgTextRun> out;
+        for (Piece& p : _pieces) {
+            if (p.path) bend(p, out, all);
+            else out.push_back(std::move(p.run));
+        }
+        return out;
+    }
+
     void count(const Node* n) {
         if (n->is_text()) _to_come += static_cast<size_t>(std::count_if(n->text.begin(), n->text.end(), [](char c) { return !is_ascii_space(c); }));
         if (n->is_element()) for (const auto& ch : n->children) if (ch->is_text() || is_text_part(ch.get())) count(ch.get());
@@ -1355,7 +1369,7 @@ private:
         return v;
     }
 
-    void add(std::string_view part, const SvgStyle& st) {
+    void add(const Node* of, std::string_view part, const SvgStyle& st) {
         const float px = std::clamp(st.font.size * _scale, kMinGlyphPx, kMaxGlyphPx) / std::max(1e-3f, st.font.size);
         float dx = 0.0f;
         if (const auto it = _places.find(_at); it != _places.end()) {
@@ -1372,6 +1386,7 @@ private:
         p.path = _path;
         _x.reset();
         SvgTextRun& run = p.run;
+        run.of = of;
         const FontMetrics fm = run.metrics(_ctx);
         const float up = fm.ascent / px, down = fm.descent / px;
         const std::string& b = st.baseline;
@@ -1396,24 +1411,24 @@ private:
         if (last.run.text.empty()) _pieces.pop_back();
     }
 
-    void split(size_t first) {
+    void split(size_t first, bool all = false) {
         std::vector<Piece> whole(std::make_move_iterator(_pieces.begin() + static_cast<ptrdiff_t>(first)), std::make_move_iterator(_pieces.end()));
         _pieces.resize(first);
         for (Piece& p : whole) {
-            if (p.fitted) {
+            if (p.fitted && !all) {
                 _pieces.push_back(std::move(p));
                 continue;
             }
-            const SvgTextRun all = p.run;
-            const std::string& text = all.text;
+            const SvgTextRun whole_run = p.run;
+            const std::string& text = whole_run.text;
             const float from = p.flow;
             float before = 0.0f;
             for (size_t i = 0, next; i < text.size(); i = next) {
                 next = next_grapheme(text, i);
-                const float after = all.measure(_ctx, std::string_view(text).substr(0, next));
+                const float after = whole_run.measure(_ctx, std::string_view(text).substr(0, next));
                 p.run.text = text.substr(i, next - i);
                 p.run.w = after - before;
-                p.flow = from + before;
+                p.flow = from + before * p.run.stretch;
                 before = after;
                 _pieces.push_back(p);
                 p.x.reset();
@@ -1518,7 +1533,7 @@ private:
                 size_t chars = 1;
                 if (placed == _places.end()) next = s.size();
                 else for (next = next_grapheme(s, p); next < s.size() && _at + chars < placed->first; ++chars) next = next_grapheme(s, next);
-                add(std::string_view(s).substr(p, next - p), st);
+                add(n, std::string_view(s).substr(p, next - p), st);
                 _at += chars;
             }
         }
@@ -1542,7 +1557,7 @@ private:
     }
 
     // SVG 2, 11.8: along the path, a character at a time and by its middle
-    void bend(const Piece& p, std::vector<SvgTextRun>& out) const {
+    void bend(const Piece& p, std::vector<SvgTextRun>& out, bool all) const {
         const SvgTextRun& run = p.run;
         const Mat2D& placed = p.path->placed;
         float before = 0.0f;
@@ -1551,7 +1566,7 @@ private:
             const float after = run.measure(_ctx, std::string_view(run.text).substr(0, next)), w = after - before;
             const float middle = p.path->start + run.x + (before + after) * 0.5f * run.stretch;
             before = after;
-            if (middle < 0.0f || middle > p.path->track.length()) continue;
+            if (!all && (middle < 0.0f || middle > p.path->track.length())) continue;
             const PathTrack::Place at = p.path->track.at(middle);
             const float dx = placed.a * at.cos + placed.c * at.sin, dy = placed.b * at.cos + placed.d * at.sin, len = std::hypot(dx, dy);
             SvgTextRun one = run;
@@ -1720,11 +1735,12 @@ template <class Draw>
 void draw_in_port(const Node* n, const Rect& port, const Mat2D& at, const Mat2D& m, float stroke_w, SvgContext& ctx, uint8_t* rgba, int w, int h, Draw&& draw);
 
 // Bounding box of an element without strokes, in its own user space; `m` maps that to pixels.
-Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx) {
+// `inside`: of what is in an <svg> or <defs>, in its own units
+Rect object_bbox(const Node* n, const Mat2D& m, SvgContext& ctx, bool inside) {
     const Node* const outer = std::exchange(ctx.bare, n);
     bool bounded = true, has_any = false;
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    estimate_svg_bbox_rec(n, {}, ctx, bounded, has_any, x0, y0, x1, y1, 0.0f, false, std::max(1e-3f, m.max_scale()));
+    estimate_svg_bbox_rec(n, {}, ctx, bounded, has_any, x0, y0, x1, y1, 0.0f, inside, std::max(1e-3f, m.max_scale()));
     ctx.bare = outer;
     if (!bounded) return {0.0f, 0.0f, ctx.vb_w, ctx.vb_h};
     return {x0, y0, x1 - x0, y1 - y0};
@@ -2391,6 +2407,7 @@ Bounds painted_bounds(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& c
 // The size of a picture, and what painting starts with
 struct SvgPicture {
     int w = 0, h = 0;
+    Rect view; // the viewBox, empty without one
     SvgReach reach;
     NaturalSize natural;
     Mat2D xf;
@@ -2411,6 +2428,8 @@ struct SvgPicture {
                 }
             }
         }
+
+        if (has_vb) view = {vbx, vby, vbw, vbh};
 
         float attr_w = 0, attr_h = 0;
         bool has_aw = svg_node->has_attr("width") && parse_svg_px_length(svg_node->attr("width"), attr_w) && attr_w > 0.0f;
@@ -2552,6 +2571,103 @@ SvgReach svg_reach(const Node* svg_node, int target_w, int target_h, const SvgCo
                    const std::shared_ptr<const CustomPropMap>& vars) {
     SvgPicture p;
     return p.set_up(svg_node, target_w, target_h, colors, fonts, vars, false, true) ? p.reach : SvgReach{};
+}
+
+bool svg_geometry(const Node* n, SvgAsk ask, float at, const SvgView& in, FontEngine* fonts, std::vector<float>& out) {
+    SvgPicture p;
+    const int tw = static_cast<int>(std::lround(std::min(in.w, 1e6f))), th = static_cast<int>(std::lround(std::min(in.h, 1e6f)));
+    if (!p.set_up(in.svg, tw, th, in.colors, fonts, in.vars, false, false)) return false;
+    if (ask == SvgAsk::Length || ask == SvgAsk::Point) {
+        const PathTrack track(shape_outline(n, 16.0f, p.ctx));
+        if (ask == SvgAsk::Length) {
+            out = {track.length()};
+        } else {
+            const PathTrack::Place place = track.at(std::clamp(at, 0.0f, track.length()));
+            out = {place.x, place.y};
+        }
+        return true;
+    }
+
+    std::vector<const Node*> way; // from the root to the element
+    for (const Node* e = n; e; e = e == in.svg ? nullptr : e->parent) way.push_back(e);
+    std::reverse(way.begin(), way.end());
+    size_t port = 0; // the viewport that is nearest
+    for (size_t i = 1; i + 1 < way.size(); ++i) if (way[i]->tag == "svg") port = i;
+    Mat2D all, near;
+    std::deque<SvgViewport> ports;
+    SvgStyle st = p.style;
+    bool shown = in.shown, drawn = in.shown;
+    for (size_t i = 0; i < way.size(); ++i) {
+        const Node* e = way[i];
+        SvgEffects fx;
+        apply_svg_style(e, st, p.ctx, fx);
+        shown = shown && !fx.display_none;
+        for (const char* tag : {"defs", "symbol", "clippath", "mask", "pattern", "marker"}) drawn = drawn && e->tag != tag;
+        Mat2D m = own_transform(e, p.ctx);
+        if (i == 0 && e->tag == "svg") { // the exact size, not that of a picture
+            if (!p.view.empty()) {
+                const Rect fit = aspect_fit(e->attr("preserveaspectratio"), {0.0f, 0.0f, in.w, in.h}, p.view.w, p.view.h);
+                const float sx = fit.w / p.view.w, sy = fit.h / p.view.h;
+                if (in.w > 0.0f && in.h > 0.0f) m = Mat2D{sx, 0, 0, sy, fit.x - p.view.x * sx, fit.y - p.view.y * sy}.mul(m);
+            }
+        } else if (e->tag == "svg") {
+            m = m.mul(Mat2D{1, 0, 0, 1, svg_length(e, "x", p.ctx, 0.0f), svg_length(e, "y", p.ctx, 0.0f)});
+            m = m.mul(ports.emplace_back(p.ctx).enter(e, nullptr));
+        }
+        all = all.mul(m);
+        near = i == port ? m : near.mul(m);
+    }
+    const auto add = [&](const Mat2D& m) { out.insert(out.end(), {m.a, m.b, m.c, m.d, m.e, m.f}); };
+    if (ask == SvgAsk::Matrix) {
+        add(near);
+        return true;
+    }
+    if (ask == SvgAsk::ScreenMatrix) {
+        add(all);
+        return true;
+    }
+
+    Rect box;
+    const Node* text = n;
+    while (text && is_text_part(text)) text = text->parent;
+    if (text && (!text->is_element() || text->tag != "text")) text = nullptr;
+    if (shown && text && fonts) {
+        const float scale = std::max(1e-3f, all.scale_factor());
+        bool any = false;
+        const auto inside = [&](const Node* e) {
+            while (e && e != n && e != text) e = e->parent;
+            return e == n;
+        };
+        for (const SvgTextRun& run : SvgTextLayout(p.ctx, scale).characters(text, svg_style_of(text, p.ctx))) {
+            if (!inside(run.of)) continue;
+            const FontMetrics fm = run.metrics(p.ctx);
+            const float up = fm.ascent / run.px, down = fm.descent / run.px;
+            const Mat2D turn = run.turn();
+            const float affine[6] = {turn.a, turn.b, turn.c, turn.d, turn.e, turn.f};
+            const Rect extent = Planar(affine).bounds({run.x, run.y - up, run.w, up + down});
+            if (ask == SvgAsk::Text) {
+                float units = 0.0f; // of UTF-16
+                for (const char c : run.text) units += (static_cast<uint8_t>(c) & 0xC0u) == 0x80u ? 0.0f : static_cast<uint8_t>(c) >= 0xF0u ? 2.0f : 1.0f;
+                const auto end = turn.apply(run.x + run.w, run.y);
+                out.insert(out.end(), {units, run.w, run.x, run.y, end.first, end.second, extent.x, extent.y, extent.w, extent.h, std::atan2(run.sin, run.cos) * 180.0f / kSvgPi});
+            }
+            if (!any) box = extent;
+            else {
+                const float x = std::min(box.x, extent.x), y = std::min(box.y, extent.y);
+                box = {x, y, std::max(box.x + box.w, extent.x + extent.w) - x, std::max(box.y + box.h, extent.y + extent.h) - y};
+            }
+            any = true;
+        }
+    } else if (shown && !text) {
+        box = object_bbox(n, all, p.ctx);
+    }
+    if (ask == SvgAsk::Text) return true;
+    if (ask == SvgAsk::ScreenBox) {
+        if (!shown || !drawn) return false;
+        add(all);
+    }
+    out.insert(out.end(), {box.x, box.y, box.w, box.h});
+    return true;
 }
 
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,

@@ -11,6 +11,7 @@
 #include "html/dom.h"
 
 #include <string_view>
+#include <vector>
 
 namespace brwsr {
 
@@ -30,6 +31,25 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
 // How far an <svg> with overflow: visible draws beyond its box
 SvgReach svg_reach(const Node* svg_node, int target_w, int target_h, const SvgColors& colors, FontEngine* fonts,
                    const std::shared_ptr<const CustomPropMap>& vars);
+
+// What scripts ask about an element in an <svg>, which they also do with one that is in no document
+enum class SvgAsk : uint8_t {
+    Box,          // x, y, width, height in its user units
+    Matrix,       // from these to those of the nearest viewport
+    ScreenMatrix, // to the content box of the outermost <svg>
+    ScreenBox,    // this matrix and the box; false for what is not drawn
+    Length,       // of its outline
+    Point,        // x, y at a distance along it
+    Text,         // for each character: UTF-16 units, advance, start, end, extent (x, y, width, height), angle
+};
+struct SvgView {
+    const Node* svg = nullptr; // the outermost one, or the element itself
+    float w = 0.0f, h = 0.0f;
+    bool shown = false; // it has a box
+    SvgColors colors{};
+    std::shared_ptr<const CustomPropMap> vars{};
+};
+bool svg_geometry(const Node* n, SvgAsk ask, float at, const SvgView& in, FontEngine* fonts, std::vector<float>& out);
 
 // Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,

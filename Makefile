@@ -65,7 +65,7 @@ CORE_SRC := \
 	src/media/live_stream.cc \
 	src/media/web_audio.cc \
 	src/browser/animations.cc \
-	src/browser/script_fonts.cc \
+	src/browser/script_fonts.cc src/browser/svg_query.cc \
 	src/browser/rendered_text.cc \
 	src/browser/browser.cc
 

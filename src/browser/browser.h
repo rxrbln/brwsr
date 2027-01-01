@@ -413,6 +413,7 @@ private:
         bool wanted = false; // on its own
     };
     uint64_t script_font(Document& doc, JsEngine::FontQuery& q);
+    bool svg_query(Node& n, int what, float at, std::vector<float>& out);
     void declare_script_fonts(std::vector<FontFaceDecl>& decls);
     void step_script_fonts();
     // Loads the fonts that text needs, true if one of them is there now.
