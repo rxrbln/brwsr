@@ -5447,7 +5447,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 const UnitlessScope unitless(true);
                 parse_length(node->attr("width"), st.width, st.font_size, root_font, vw, vh);
                 parse_length(node->attr("height"), st.height, st.font_size, root_font, vw, vh);
-            } else if (tag == "img" || tag == "video" ||
+            } else if (tag == "img" || tag == "video" || (tag == "input" && ascii_ieq(node->attr("type"), "image")) ||
                 tag == "iframe" || tag == "object" || tag == "embed" ||
                 tag == "table" || tag == "td" || tag == "th" || tag == "tr" || tag == "hr" || tag == "col" || tag == "colgroup") {
                 const bool zero = tag == "tr" || tag == "hr" || tag[0] != 't' ? !tag.starts_with("col") : false; // tables ignore 0

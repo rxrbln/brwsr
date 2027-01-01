@@ -28762,7 +28762,7 @@ NodeRef JsEngine::pointer_target(const NodeRef& hit, const DomPointerEvent& info
     if (old != now) {
         at->second.current = now; // handlers may change the table
         if (old && old->connected) dispatch_pointer_event(old, "lostpointercapture", info);
-        else if (old && old->owner_doc) dispatch_pointer_event(old->owner_doc->document_element(), "lostpointercapture", info);
+        else if (old && old->owner_doc) dispatch_pointer_event(old->owner_doc->root.get(), "lostpointercapture", info);
         if (now) dispatch_pointer_event(now, "gotpointercapture", info);
     }
     return now ? now : hit;

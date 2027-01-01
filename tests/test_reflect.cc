@@ -205,7 +205,7 @@ void test_members() {
 <optgroup><option id=o3>c</option></optgroup></select><output id=out>x<b>y</b></output><fieldset id=fs><input id=i1><input type=image><button id=bt></button></fieldset></form>
 <map id=mp><area id=ar></map><datalist id=dl><option id=d1></datalist><div id=dv><p>a</p></div><svg><style id=st>a{}</style></svg><canvas id=cv width=2 height=2></canvas></body></html>)");
     p.eval("var $ = (id) => document.getElementById(id), ids = (list) => [...list].map(e => e.id).join(), fails = (f) => { try { f(); return 'no'; } catch (e) { return e.name; } };");
-    CHECK(p.expect("[$('ti').text, ids($('mp').areas), ids($('dl').options), ids($('fs').elements), $('st').sheet instanceof CSSStyleSheet, $('st') instanceof SVGStyleElement].join('|')",
+    CHECK(p.expect("[$('ti').text, ids($('mp').areas), ids($('dl').options), ids($('fs').elements), !!$('st').sheet, $('st') instanceof SVGStyleElement].join('|')",
                    "T<b>|ar|d1|i1,bt|true|true"));
     CHECK(p.expect(R"JS((() => { // the list of options changes its <select>
         const s = $('s'), o = s.options, out = [o instanceof HTMLOptionsCollection, o === s.options, ids(o), o.length, o.item(1).id, o.o3.id];

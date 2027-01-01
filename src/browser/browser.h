@@ -689,8 +689,6 @@ private:
         DomPoint focus;
         bool  active = false;
         bool  dragging = false;
-        float drag_start_x = 0.0f;
-        float drag_start_y = 0.0f;
     };
     struct DragDropState {
         NodeRef candidate;

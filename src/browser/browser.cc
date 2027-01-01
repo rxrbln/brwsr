@@ -10680,8 +10680,6 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                 }
                 _selection.active = true;
                 _selection.dragging = true;
-                _selection.drag_start_x = static_cast<float>(ev.x);
-                _selection.drag_start_y = static_cast<float>(ev.y);
                 sync_selection_to_js(true);
                 _doc->dirty_paint = true;
                 _dirty_present = true;
@@ -10709,8 +10707,6 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                     }
                     _selection.active = true;
                     _selection.dragging = true;
-                    _selection.drag_start_x = static_cast<float>(ev.x);
-                    _selection.drag_start_y = static_cast<float>(ev.y);
                     sync_selection_to_js(true);
                     _doc->dirty_paint = true;
                     _dirty_present = true;
@@ -10813,13 +10809,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     }
 
     if (ev.button == 0) _dragging_field = nullptr;
-    bool finished_text_drag = false;
-    if (_selection.dragging && ev.button == 0) {
-        const float drag_dist = std::hypot(static_cast<float>(ev.x) - _selection.drag_start_x,
-                                           static_cast<float>(ev.y) - _selection.drag_start_y);
-        _selection.dragging = false;
-        finished_text_drag = (drag_dist >= 5.0f && !selected_text().empty());
-    }
+    if (ev.button == 0) _selection.dragging = false;
 
     if (!_layout || !_doc) { _mousedown_node = nullptr; return; }
     float dx = 0.0f, dy = 0.0f;
@@ -10838,17 +10828,14 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
     if (!_doc) { _mousedown_node = nullptr; return; }
     const auto pe = pointer_event();
     if (hit && !ev.from_touch) _js.dispatch_pointer_event(hit, "pointerup", pe);
+    if (hit && !has_pending_navigation()) _js.dispatch_mouse_event(hit, "mouseup", pe);
     if (!ev.from_touch && !_pointer_buttons) _js.pointer_up(pe);
-    if (hit) {
-        if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
-        _js.dispatch_mouse_event(hit, "mouseup", pe);
-        if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
-    }
+    if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
 
     Node* down_node = _mousedown_node;
     _mousedown_node = nullptr;
 
-    if (ev.button == 0 && hit && down_node && !finished_text_drag) {
+    if (ev.button == 0 && hit && down_node) { // also after text was selected
         Node* click_target = common_ancestor(down_node, hit);
         if (click_target) activate_element(click_target, ev, dx, dy);
     } else if (ev.button == 1 && hit) {

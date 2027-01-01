@@ -2313,16 +2313,29 @@ void test_pointer_capture() {
         return p.eval("log.join(' ')");
     };
     p.send(EventType::MouseMove, 20, 20);
-    CHECK(drag("") == "pointerdown:a true gotpointercapture:a pointermove:a mousemove:a pointerup:a mouseup:a click:a lostpointercapture:a pointermove:b mousemove:b");
+    CHECK(drag("") == "pointerdown:a true gotpointercapture:a pointermove:a mousemove:a pointerup:a mouseup:a lostpointercapture:a click:a pointermove:b mousemove:b");
     CHECK(drag("a.releasePointerCapture(1)") == "pointerdown:a true gotpointercapture:a pointermove:a mousemove:a lostpointercapture:a pointerup:b mouseup:b click:BODY pointermove:b mousemove:b");
     // An element that is gone loses it, and its document hears of that
-    CHECK(drag("a.remove()").find("lostpointercapture:HTML") != std::string::npos);
+    CHECK(drag("a.remove()").find("lostpointercapture:#document") != std::string::npos);
     p.eval("document.body.prepend(a)");
     p.b.update();
     CHECK(p.eval("log.length = 0; a.hasPointerCapture(1)") == "false");
     p.eval("a.onpointerdown = () => a.ownerDocument.body.textContent = ''"); // nothing is left of both
     drag("");
     CHECK(p.eval("document.body.childNodes.length") == "0");
+}
+
+// A click follows the release of the button, also if text was selected before it
+void test_click_after_selection() {
+    for (const int y : {8, 28}) {
+        InputPage p("<p id=p style='font:16px/20px monospace'>some text to select here</p><p id=q style='font:16px/20px monospace'>other text</p>"
+                    "<script>var log = []; for (const t of ['mousedown', 'mouseup', 'click']) addEventListener(t, e => log.push(t + ':' + (e.target.id || e.target.nodeName)))</script>");
+        p.send(EventType::MouseDown, 5, 8, 1);
+        p.send(EventType::MouseMove, 60, 8, 1);
+        p.send(EventType::MouseUp, 60, y);
+        CHECK(p.eval("log.join(' ')") == (y == 8 ? "mousedown:p mouseup:p click:p" : "mousedown:p mouseup:q click:BODY"));
+        CHECK(p.eval("getSelection().toString().length > 3") == "true");
+    }
 }
 
 // img.width is that of its box while it is shown, else of the attribute
@@ -2392,5 +2405,6 @@ void run_life_tests() {
     test_frame_nodes_are_reported();
     test_transition_and_link_handlers_destroy_nodes();
     test_pointer_capture();
+    test_click_after_selection();
     test_image_size();
 }
