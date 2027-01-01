@@ -2368,6 +2368,34 @@ const xhr = (n, u, cred) => new Promise(done => {
     CHECK(other.requests("DELETE ").empty() && other.requests("OPTIONS /noPreflight").size() == 1);
 }
 
+// Scripts see a TypeError only, the console says why a request failed
+void test_failed_fetch_cause() {
+    std::string own, other;
+    TestServer srv([&](const std::string& req) -> std::string {
+        if (has(req, " /shut")) return "";
+        if (has(req, " /short")) return "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nx";
+        if (has(req, " /closed")) return http_ok("text");
+        if (!has(req, " /page ")) return "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        return html("<script>const of = async (who, get) => { for (const u of ['" + own + "/shut/' + who, '" + own + "/short/' + who, '" + other + "/closed/' + who]) await get(u).catch(() => 0); };"
+                    "const w = new Worker(URL.createObjectURL(new Blob(['onmessage = async e => { await fetch(e.data).catch(() => 0); postMessage(0); }'])));"
+                    "(async () => { await of('page', u => fetch(u)); await of('worker', u => new Promise(r => { w.onmessage = r; w.postMessage(u); }));"
+                    "for (let i = 0; i < 5; ++i) await fetch('" + own + "/shut/often').catch(() => 0); await fetch('/fine'); console.log('finished'); })();</script>");
+    });
+    own = srv.url("");
+    other = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const std::string who : {"page", "worker"}) {
+        CHECK(line_in(got, "[network] GET " + own + "/shut/" + who + " failed: Connection closed without an answer"));
+        CHECK(line_in(got, "[network] GET " + own + "/short/" + who + " failed: Truncated HTTP response"));
+        CHECK(line_in(got, "[network] GET " + other + "/closed/" + who + " failed: CORS blocked: Access-Control-Allow-Origin check failed"));
+    }
+    CHECK(line_in(got, "[network] GET " + own + "/shut/often not sent: it failed four times in a row"));
+    CHECK(srv.requests("GET /shut/often").size() == 4 && !has(got, "/fine"));
+}
+
 // The same for a link: a frame that leaves for about:blank by itself does not become part of the page
 void test_blank_link_owner() {
     std::string frame_url;
@@ -3666,6 +3694,7 @@ void run_net_tests() {
     test_blank_navigation_owner();
     test_blank_link_owner();
     test_page_fetch();
+    test_failed_fetch_cause();
     test_fetch_omit_and_worker_origin();
     test_worker_requests();
     test_worker_policy();

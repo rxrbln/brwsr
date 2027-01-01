@@ -1433,7 +1433,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             u.scheme = "https";
             if (u.port == 80) u.port = 0;
         }
-        if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || !is_pna_allowed(client, u) || is_tracker_host(u.host)) return false;
+        const char* refused = !is_url_allowed_from(client, u) ? "this page may not open it" : is_tracker_host(u.host) ? "tracker"
+                              : !is_pna_allowed(_current_url, u) || !is_pna_allowed(client, u) ? "address in a private network" : nullptr;
+        if (refused) {
+            log_console("[security] Blocked request of " + (u.valid ? u.str() : req.url) + ": " + refused);
+            return false;
+        }
         const bool worker = req.destination == "worker", script = req.destination == "script" || req.destination == "importscripts";
         const RedirectCsp policy{csp, worker ? "worker-src" : script ? "script-src-elem" : "connect-src", self, req.nonce, false};
         const std::string address = blob ? req.url : u.str();
@@ -1492,7 +1497,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         out.policy.csp = policy;
         return true;
     };
-    auto trace_fetch = [](const HttpRequest& req, const HttpResponse& res) {
+    // Scripts only learn that a request failed, the console has the cause
+    auto trace_fetch = [this](const HttpRequest& req, const HttpResponse& res) {
+        if (!res.error.empty()) log_console("[network] " + req.method + " " + req.url.str() + " failed: " + res.error);
         if (!std::getenv("BRWSR_TRACE")) return;
         auto ceit = res.headers.find("content-encoding");
         // Scrub request/response bodies and Authorization/Cookie values from trace logs.
@@ -1505,6 +1512,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (!req.destination.empty()) {
             if (req.destination == "worker" && hreq.url.scheme == "blob") return true; // the engine has the text itself
             auto res = _http.fetch_shared(hreq);
+            trace_fetch(hreq, *res);
             if (!res->ok()) return false;
             const auto type = res->headers.find("content-type");
             const bool remote = hreq.url.scheme == "http" || hreq.url.scheme == "https";

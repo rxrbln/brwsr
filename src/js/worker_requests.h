@@ -102,7 +102,7 @@ void drop_worker(DomBridge& br, uint32_t id) {
 bool fetch_now(JSRuntime* r, DomBridge* br, const JsHttpRequest& req, JsHttpResponse& res) {
     if (!br->http_fetcher || !*br->http_fetcher) return false;
     const std::string key = req.destination + " " + fetch_fail_key(req);
-    if (fetch_is_backed_off(br, key)) return false;
+    if (fetch_is_backed_off(br, key, req)) return false;
     const double start = vmNowMs();
     const bool ok = (*br->http_fetcher)(req, res);
     const double ms = vmNowMs() - start;
@@ -180,7 +180,7 @@ void install_worker_requests(JSRuntime* wrt) {
         req.client_document = ws->client_document;
         req.worker = &ws->client;
         FetchWaiter w{JS_UNDEF, ws->context, fetch_fail_key(req), vmNowMs(), req.keepalive, ws->id};
-        if (fetch_is_backed_off(br, w.fail_key)) return fromNum(0);
+        if (fetch_is_backed_off(br, w.fail_key, req)) return fromNum(0);
         const uint64_t handle = br->http_transport->start(br->runtime_id, req);
         if (handle) br->fetch_waiters.emplace(handle, std::move(w));
         else note_fetch_result(br, w.fail_key, false);

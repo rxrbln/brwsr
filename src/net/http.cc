@@ -58,6 +58,7 @@ namespace {
 // max 256x expansion ratio for larger inputs, clamped to physical RAM / 2 when known.
 // Resource budget for the head(s) of one response, all interim responses included.
 constexpr size_t kMaxResponseHeadBytes = 256u << 10;
+constexpr const char* kOnUsedConnection = " on a connection that was used before";
 constexpr size_t kHardCeil = 512u << 20; // 512 MiB sanity ceiling for single in-memory HTTP response
 
 // Largest body fetch() buffers; bigger resources are streamed by fetch_stream().
@@ -842,7 +843,8 @@ H1Exchange read_h1_response(const H1ReadFn& read, bool head_request,
         const ssize_t n = read(buf.data(), buf.size(), &x.cancelled, &x.timed_out);
         if (n <= 0) {
             x.error = x.cancelled ? "HTTP request cancelled"
-                                  : (x.timed_out ? "HTTP request timed out" : "Malformed HTTP response");
+                      : x.timed_out ? "HTTP request timed out"
+                      : x.got_data ? "Malformed HTTP response" : n == 0 ? "Connection closed without an answer" : "Connection lost without an answer";
             return x;
         }
         x.got_data = true;
@@ -5841,6 +5843,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
             if (!cancelled && reused_conn && idempotent && attempt == 0 && open_fresh(false)) continue;
             r.error = cancelled ? "HTTP request cancelled"
                                 : (timed_out ? "HTTP request timed out" : "HTTP send failed");
+            if (!cancelled && reused_conn) r.error += kOnUsedConnection;
             close_conn();
             return r;
         }
@@ -5875,6 +5878,7 @@ HttpResponse HttpClient::fetch_http(const Hop& hop, const CancelToken& cancel) {
     }
     if (x.head.status == 0 || x.cancelled) {
         r.error = std::move(x.error);
+        if (!x.cancelled && reused_conn) r.error += kOnUsedConnection;
         return r;
     }
     return finish_response(hop, x.head.status, x.head.fields, std::move(body), std::move(x.error));

@@ -20224,11 +20224,15 @@ std::string fetch_fail_key(const JsHttpRequest& req) {
 }
 
 // A request that failed four times in a row is not repeated for five seconds
-bool fetch_is_backed_off(DomBridge* br, const std::string& key) {
+bool fetch_is_backed_off(DomBridge* br, const std::string& key, const JsHttpRequest& req) {
     auto it = br->fetch_failures.find(key);
     if (it == br->fetch_failures.end()) return false;
     if (vmNowMs() - it->second.last_ms >= 5000.0) it->second.count = 0;
-    return it->second.count >= 4;
+    if (it->second.count < 4) return false;
+    auto& console = br->engine->console;
+    if (console.size() >= DomBridge::kMaxConsoleRing) console.pop_front();
+    console.push_back("[network] " + req.method + " " + req.url + " not sent: it failed four times in a row");
+    return true;
 }
 
 void note_fetch_result(DomBridge* br, const std::string& key, bool ok) {
@@ -23123,7 +23127,7 @@ void init_dom_bindings(DomBridge* b) {
         if (!br || !br->http_fetcher || !(*br->http_fetcher) || argc < 2) return JS_NULL;
         const JsHttpRequest req = read_http_request(r, br, a, argc);
         const std::string fail_key = fetch_fail_key(req);
-        if (fetch_is_backed_off(br, fail_key)) return JS_NULL;
+        if (fetch_is_backed_off(br, fail_key, req)) return JS_NULL;
         JsHttpResponse res;
         // Network I/O wait time must not count against the JS CPU execution deadline.
         const double t_io0 = vmNowMs();
@@ -23140,7 +23144,7 @@ void init_dom_bindings(DomBridge* b) {
         if (argc < 6 || !isTag(a[5], TAG_FUNC)) return fromNum(0);
         const JsHttpRequest req = read_http_request(r, br, a, argc);
         FetchWaiter w{a[5], r->alsContext, fetch_fail_key(req), vmNowMs(), req.keepalive};
-        if (fetch_is_backed_off(br, w.fail_key)) return fromNum(0);
+        if (fetch_is_backed_off(br, w.fail_key, req)) return fromNum(0);
         const uint64_t handle = br->http_transport->start(br->runtime_id, req);
         if (handle) br->fetch_waiters.emplace(handle, std::move(w));
         else note_fetch_result(br, w.fail_key, false);
