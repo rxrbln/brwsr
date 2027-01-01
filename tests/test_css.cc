@@ -5505,6 +5505,34 @@ h6 109 20 109 17 h6)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Text in SVG: fonts, parts, anchors, baselines, lists of positions, strokes, gradients, also in files of their own
+void test_svg_text() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;background:#fff;font:16px Arial}svg{display:block;position:absolute}.b{font-weight:700;fill:#00f;letter-spacing:2px}</style>
+<svg width=300 height=300 style="left:0;top:0"><text x=10 y=20>Plain Arial</text><text x=10 y=45 font-family="serif" font-size=20>Serif <tspan fill=red font-weight=bold>bold red</tspan> end</text><text x=150 y=70 text-anchor=middle>middle <tspan font-style=italic>of it</tspan></text><text x=290 y=95 text-anchor=end class=b>At the end</text><text x="10 30 50" y="120 125 130" font-family=monospace>abcdef</text><text x=10 y=150><tspan x=10 dy=0>Line one</tspan><tspan x=10 dy=1.2em>Line two</tspan></text><line x1=0 x2=300 y1=200 y2=200 stroke=#ccc /><text x=10 y=200 dominant-baseline=middle>middle</text><text x=70 y=200 dominant-baseline=central>central</text><text x=140 y=200 dominant-baseline=hanging>hang</text><text x=190 y=200>alpha</text><text x=240 y=200 font-size=30 fill=none stroke=red>Ag</text><text transform="translate(20 290) rotate(-60)">rotated</text><text x=100 y=270 font-size=40 fill="url(#g)">Grad</text><linearGradient id=g><stop stop-color=red /><stop offset=1 stop-color=blue /></linearGradient><text x=200 y=270 opacity=.3>faded<tspan opacity=.5> more</tspan></text></svg>
+<svg viewBox="0 0 100 50" width=400 height=200 style="left:320px;top:0"><g font-size=10 font-family="Georgia, serif" text-anchor=middle><text x=50 y=20>Scaled text</text><text x=50 y=40 style="font:bold 8px Arial">Style attribute</text></g></svg>
+<img src="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='300' height='100'><style>.c{font:bold 20px Arial}</style><g font-family='sans-serif' font-size='24'><text x='5' y='30'>In a file</text><text x='5' y='60' class='c'>In a <tspan fill='red'>class</tspan></text></g><text x='5' y='90'>Default font</text></svg>" style="position:absolute;left:320px;top:200px">)_", Url::parse("https://css.test/"));
+    b.render_software();
+    const auto& sw = b.software_renderer();
+    // An area of the page, and the box of what is drawn in it
+    constexpr int kInk[][8] = {{0, 0, 300, 25, 11, 8, 69, 12}, {0, 25, 300, 27, 11, 29, 191, 16}, {0, 53, 300, 25, 112, 58, 77, 12}, {0, 79, 300, 23, 192, 83, 95, 12},
+                               {0, 105, 300, 30, 11, 111, 77, 19}, {0, 137, 300, 17, 11, 138, 60, 12}, {0, 155, 300, 17, 11, 157, 58, 12}, {0, 188, 65, 12, 11, 192, 46, 8},
+                               {66, 202, 65, 17, 70, 202, 47, 4}, {136, 202, 60, 16, 141, 202, 34, 12}, {188, 186, 48, 12, 190, 188, 38, 10}, {236, 176, 48, 32, 239, 179, 37, 28},
+                               {0, 236, 60, 58, 13, 242, 31, 47}, {98, 232, 92, 50, 102, 240, 85, 30}, {198, 255, 44, 20, 200, 258, 39, 12}, {360, 40, 320, 50, 410, 50, 223, 31},
+                               {360, 125, 320, 50, 414, 137, 212, 30}, {320, 205, 300, 35, 327, 211, 86, 19}, {320, 240, 300, 26, 326, 245, 89, 15}, {320, 268, 300, 28, 326, 277, 96, 13}};
+    for (const auto& r : kInk) {
+        int x0 = 9999, y0 = 9999, x1 = -1, y1 = -1;
+        for (int y = r[1]; y < r[1] + r[3]; ++y) for (int x = r[0]; x < r[0] + r[2]; ++x) {
+            const uint8_t* p = sw.pixels() + (static_cast<size_t>(y) * static_cast<size_t>(sw.width()) + static_cast<size_t>(x)) * 4u;
+            if (std::min({p[0], p[1], p[2]}) > 224) continue;
+            x0 = std::min(x0, x), y0 = std::min(y0, y), x1 = std::max(x1, x + 1), y1 = std::max(y1, y + 1);
+        }
+        const bool ok = std::abs(x0 - r[4]) <= 2 && std::abs(y0 - r[5]) <= 2 && std::abs(x1 - x0 - r[6]) <= 3 && std::abs(y1 - y0 - r[7]) <= 3;
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "  area %d,%d: %d,%d to %d,%d\n", r[0], r[1], x0, y0, x1, y1);
+    }
+}
+
 // The height that aspect-ratio gives to grid and flex boxes
 void test_ratio_in_boxes() {
     Browser b(1280, 744, true);
@@ -5915,6 +5943,7 @@ void run_css_tests() {
     test_indent_by_content();
     test_pseudo_inheritance();
     test_ratio_in_boxes();
+    test_svg_text();
     test_slotted_text();
     test_field_text();
     test_length_functions();

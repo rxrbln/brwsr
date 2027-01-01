@@ -48,6 +48,7 @@ struct DeferredSvgSpec {
 };
 
 struct Image;
+class FontEngine;
 
 // Text of an SVG file and what svg_at_size() made of it, or its elements for <use>
 struct SvgDocument {
@@ -59,7 +60,14 @@ struct SvgDocument {
     std::string url;                     // of `tree`
     std::shared_ptr<const Document> tree;
     mutable std::unordered_map<const Node*, FileUse> uses; // of `tree`, those with another file
-    mutable std::vector<std::shared_ptr<Image>> sizes;
+    bool has_text = false;               // which needs the fonts
+    mutable std::atomic<FontEngine*> fonts{nullptr};
+    struct Size {
+        std::shared_ptr<Image> image;
+        bool with_text = false;
+    };
+    mutable std::vector<Size> sizes;
+    void use_fonts(FontEngine* engine) const { fonts.store(engine, std::memory_order_relaxed); }
 #ifndef BRWSR_KRNL
     mutable std::mutex mu;
 #endif

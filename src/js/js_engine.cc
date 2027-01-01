@@ -22384,6 +22384,7 @@ void init_dom_bindings(DomBridge* b) {
                     Image copy = *src_node->media_image;
                     cur->draw_image(copy, sx, sy, sw, sh, dx, dy, dw, dh);
                 } else if (src_node->media_image->svg_doc && sw > 0.0f && sh > 0.0f) { // drawn for the size on the canvas
+                    if (br->canvas_fonts) src_node->media_image->svg_doc->use_fonts(br->canvas_fonts.get());
                     const auto img = svg_at_size(src_node->media_image, std::fabs(iw * dw / sw), std::fabs(ih * dh / sh));
                     const float kx = static_cast<float>(img->width) / iw, ky = static_cast<float>(img->height) / ih;
                     cur->draw_image(*img, sx * kx, sy * ky, sw * kx, sh * ky, dx, dy, dw, dh);

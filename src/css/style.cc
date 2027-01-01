@@ -5589,6 +5589,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_clip(st);
         finalize_font_list(st, env);
         if (const std::string& t = node->tag; t != "img" && t != "video" && t != "canvas" && t != "iframe" && t != "svg" && t != "input") finalize_ratio(st);
+        if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
         if (st.display != Display::None && !sprites) {
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);

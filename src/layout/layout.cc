@@ -194,6 +194,11 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
                 }
             });
             collect_svg_refs(n, file, refs);
+            if (const SvgFont* f = n->svg_font.get()) {
+                for (const float v : {f->size, f->spacing, static_cast<float>(f->weight), static_cast<float>(f->italic), static_cast<float>(f->family)})
+                    hash_fnv1a_bytes(h, std::string_view(reinterpret_cast<const char*>(&v), sizeof v));
+                h = (h ^ (f->families ? f->families->hash : 0u)) * 1099511628211ull;
+            }
         } else if (n->is_text()) {
             hash_fnv1a_bytes(h, n->text);
         }
@@ -465,6 +470,7 @@ private:
         // Intentionally leave dst->owner_doc == nullptr (zero raw pointers back into live Document!)
         if (src->is_element()) {
             collect_svg_refs(src, file, _refs);
+            dst->svg_font = src->svg_font;
             if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
             if (in) {
                 if (!dst->svg_css) { // the attributes alone, no rules of the page
@@ -7915,6 +7921,8 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                     }
                 }
             }
+            if (b.image && b.image->svg_doc) b.image->svg_doc->use_fonts(&fonts);
+            for (const auto* list : {&b.bg_images, &b.mask_images}) for (const auto& img : *list) if (img && img->svg_doc) img->svg_doc->use_fonts(&fonts);
             bool need_sort = false;
             const bool pfg = (b.style.display == Display::Flex || b.style.display == Display::InlineFlex ||
                               b.style.display == Display::Grid || b.style.display == Display::InlineGrid);

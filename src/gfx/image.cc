@@ -946,6 +946,7 @@ bool decode_image(const uint8_t* data, size_t len, Image& out) {
             if (decode_svg(sv, 0, 0, Color::rgb(17, 24, 39), out)) {
                 auto doc = std::make_shared<SvgDocument>();
                 doc->xml = sv;
+                doc->has_text = sv.find("<text") != std::string_view::npos || sv.find(":text") != std::string_view::npos;
                 out.svg_doc = std::move(doc);
                 return true;
             }

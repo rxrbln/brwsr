@@ -8,9 +8,11 @@
 #include "core/stack.h"
 #include "core/str.h"
 #include "core/url.h"
+#include "core/segment.h"
 #include "css/css.h"
 #include "css/style.h"
 #include "gfx/display_index.h"
+#include "gfx/glyph_outline.h"
 #include "gfx/image_sampler.h"
 #include "gfx/path_raster.h"
 #include "gfx/pixel_ops.h"
@@ -20,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <deque>
+#include <functional>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -134,6 +137,8 @@ struct SvgStyle {
     float opacity = 1.0f;
     bool  visible = true;
     const Node* markers[3] = {}; // start, mid, end
+    SvgFont font;
+    std::string anchor, baseline; // text-anchor and dominant-baseline
     std::shared_ptr<const CustomPropMap> vars;
 };
 
@@ -946,8 +951,40 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         } else if (ascii_ieq(k, "visibility")) {
             if (ascii_ieq(v, "hidden") || ascii_ieq(v, "collapse")) st.visible = false;
             else if (ascii_ieq(v, "visible")) st.visible = true;
+        } else if ((ascii_ieq(k, "text-anchor") || ascii_ieq(k, "dominant-baseline") || ascii_ieq(k, "alignment-baseline")) && !ascii_ieq(v, "inherit")) {
+            (ascii_ieq(k, "text-anchor") ? st.anchor : st.baseline) = ascii_lower(v);
         }
     }
+    if (node->svg_font) {
+        st.font = *node->svg_font;
+        return;
+    }
+    // A file of its own has no computed styles
+    std::vector<Declaration> fonts;
+    for (const auto& e : entries) {
+        const PropId id = lookup_prop_id(e.prop);
+        if (id != PropId::Font && id != PropId::FontFamily && id != PropId::FontSize && id != PropId::FontWeight && id != PropId::FontStyle && id != PropId::LetterSpacing) continue;
+        Declaration d;
+        d.property = e.prop;
+        d.value = e.val;
+        float px = 0.0f;
+        if ((id == PropId::FontSize || id == PropId::LetterSpacing) && parse_float(e.val, px)) d.value += "px";
+        d.prop_id = id;
+        fonts.push_back(std::move(d));
+    }
+    if (fonts.empty() || ctx.has_box) return;
+    ComputedStyle parent, own;
+    parent.font_family = st.font.family;
+    parent.font_families = st.font.families;
+    parent.font_size = st.font.size;
+    parent.font_weight = st.font.weight;
+    parent.font_italic = st.font.italic;
+    parent.letter_spacing = st.font.spacing;
+    inherit_style(own, parent);
+    std::vector<const Declaration*> decls;
+    for (const Declaration& d : fonts) decls.push_back(&d);
+    apply_declarations(own, &parent, decls, 16.0f, MediaEnv{});
+    st.font = SvgFont(own);
 }
 
 void compute_polys_bbox(const std::vector<Subpath>& polys,
@@ -1110,6 +1147,132 @@ Mat2D own_transform(const Node* n, SvgContext& ctx) {
     return {p.v[0] / w, p.v[1] / w, p.v[2] / w, p.v[3] / w, p.v[4] / w, p.v[5] / w};
 }
 
+// A piece of text with one style, at a place in user units
+struct SvgTextRun {
+    std::string text;
+    float x = 0.0f, y = 0.0f, w = 0.0f;
+    float px = 1.0f; // pixels of the glyphs to a user unit
+    SvgStyle st;
+
+    float glyph_px() const { return st.font.size * px; }
+    FontMetrics metrics(SvgContext& ctx) const { return ctx.fonts->metrics(st.font.family, glyph_px(), st.font.weight, st.font.italic, st.font.families.get()); }
+    float measure(SvgContext& ctx, std::string_view part) const {
+        size_t n = 0;
+        if (st.font.spacing != 0.0f) for (size_t i = 0; i < part.size(); i = next_grapheme(part, i)) ++n;
+        return ctx.fonts->measure_text(part, st.font.family, glyph_px(), st.font.weight, st.font.italic, st.font.families.get()) / px + st.font.spacing * static_cast<float>(n);
+    }
+};
+
+// The style of an element that is measured alone
+SvgStyle svg_style_of(const Node* n, SvgContext& ctx) {
+    std::vector<const Node*> up;
+    for (const Node* p = n; p && p->is_element(); p = p == ctx.svg_root ? nullptr : p->parent) up.push_back(p);
+    SvgStyle st;
+    SvgEffects fx;
+    while (!up.empty()) {
+        apply_svg_style(up.back(), st, ctx, fx);
+        up.pop_back();
+    }
+    return st;
+}
+
+// SVG 2, 11: lays out a <text>. `scale` is that of the picture
+std::vector<SvgTextRun> svg_text_runs(const Node* text, SvgStyle top, SvgContext& ctx, float scale) {
+    std::vector<SvgTextRun> out;
+    float x = 0.0f, y = 0.0f;
+    size_t chunk = 0;
+    bool space = true; // the last character, or the start
+    const auto end_chunk = [&] {
+        if (chunk == out.size()) return;
+        const std::string anchor = out[chunk].st.anchor;
+        const float by = anchor == "middle" ? 0.5f : anchor == "end" ? 1.0f : 0.0f;
+        const float shift = by * (x - out[chunk].x);
+        for (size_t i = chunk; i < out.size(); ++i) out[i].x -= shift;
+        chunk = out.size();
+    };
+    const auto numbers = [&](const Node* n, std::string_view key) {
+        std::vector<float> v;
+        std::string_view s = n->attr(key);
+        for (size_t p = 0; p < s.size();) {
+            while (p < s.size() && (is_ascii_space(s[p]) || s[p] == ',')) ++p;
+            const size_t from = p;
+            while (p < s.size() && !is_ascii_space(s[p]) && s[p] != ',') ++p;
+            if (p == from) break;
+            const std::string_view one = s.substr(from, p - from);
+            float f = 0.0f;
+            if (one.back() == '%' && parse_float(one.substr(0, one.size() - 1), f)) f *= (key.back() == 'x' ? ctx.vb_w : ctx.vb_h) * 0.01f;
+            else if (!parse_svg_px_length(one, f)) break;
+            v.push_back(f);
+        }
+        return v;
+    };
+    std::function<void(const Node*, SvgStyle, int)> walk = [&](const Node* n, SvgStyle st, int depth) {
+        if (depth > 64 || stack_low()) return;
+        SvgEffects fx;
+        if (depth) apply_svg_style(n, st, ctx, fx);
+        if (fx.display_none) return;
+        st.opacity *= fx.opacity;
+        const std::vector<float> xs = numbers(n, "x"), ys = numbers(n, "y"), dx = numbers(n, "dx"), dy = numbers(n, "dy");
+        const size_t placed = std::max({xs.size(), ys.size(), dx.size(), dy.size()});
+        size_t at = 0; // characters of this element so far
+        const auto place = [&](size_t i) {
+            if (i < xs.size() || i < ys.size()) end_chunk();
+            if (i < xs.size()) x = xs[i];
+            if (i < ys.size()) y = ys[i];
+            if (i < dx.size()) x += dx[i];
+            if (i < dy.size()) y += dy[i];
+        };
+        place(0);
+        const float px = std::clamp(st.font.size * std::max(1e-3f, scale), kMinGlyphPx, kMaxGlyphPx) / std::max(1e-3f, st.font.size);
+        const auto add = [&](std::string_view part) {
+            SvgTextRun run{std::string(part), x, y, 0.0f, px, st};
+            const FontMetrics fm = run.metrics(ctx);
+            const float up = fm.ascent / px, down = fm.descent / px;
+            const std::string& b = st.baseline;
+            if (b == "middle") run.y += st.font.size * 0.26f; // half of the height of an x
+            else if (b == "central") run.y += (up - down) * 0.5f;
+            else if (b == "hanging") run.y += up * 0.8f;
+            else if (b == "text-before-edge" || b == "before-edge") run.y += up;
+            else if (b == "text-after-edge" || b == "after-edge" || b == "ideographic") run.y -= down;
+            run.w = run.measure(ctx, part);
+            x += run.w;
+            out.push_back(std::move(run));
+        };
+        for (const auto& ch : n->children) {
+            if (ch->is_element()) {
+                if (ch->tag == "tspan" || ch->tag == "a" || ch->tag == "textpath") walk(ch.get(), st, depth + 1);
+                continue;
+            }
+            if (!ch->is_text()) continue;
+            std::string s;
+            for (const char c : ch->text) {
+                const bool is_space = is_ascii_space(c);
+                if (!is_space || !space) s += is_space ? ' ' : c;
+                space = is_space;
+            }
+            size_t p = 0;
+            for (; p < s.size() && at < placed; ++at) { // characters with places of their own
+                if (at) place(at);
+                const size_t next = at + 1 < placed ? next_grapheme(s, p) : s.size();
+                add(std::string_view(s).substr(p, next - p));
+                p = next;
+            }
+            if (p < s.size()) add(std::string_view(s).substr(p));
+        }
+    };
+    walk(text, std::move(top), 0);
+    // A space at the end counts for nothing
+    if (!out.empty() && out.back().text.ends_with(" ")) {
+        SvgTextRun& last = out.back();
+        last.text.pop_back();
+        x -= last.w;
+        last.w = last.measure(ctx, last.text);
+        x += last.w;
+    }
+    end_chunk();
+    return out;
+}
+
 void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
                            bool& bounded, bool& has_any,
                            float& min_x, float& min_y, float& max_x, float& max_y,
@@ -1161,19 +1324,14 @@ void estimate_svg_bbox_rec(const Node* n, const Mat2D& xf, SvgContext& ctx,
 
     SvgViewport viewport(ctx);
     if (n->tag == "text") {
-        const std::string txt(trim_view(n->text_content()));
-        if (exact_scale > 0.0f && ctx.fonts && !txt.empty()) {
-            float fsz = 16.0f;
-            if (n->has_attr("font-size")) parse_svg_px_length(n->attr("font-size"), fsz);
-            const float k = std::clamp(fsz * exact_scale, 5.0f, 256.0f) / fsz; // the size it is drawn at
-            const FontMetrics fm = ctx.fonts->metrics(FontFamily::Sans, fsz * k, 400, false);
-            const float tw = ctx.fonts->measure_text(txt, FontFamily::Sans, fsz * k, 400, false) / k;
-            const std::string_view anchor = n->attr("text-anchor");
-            const float x = attr_f("x") + attr_f("dx") - (ascii_ieq(anchor, "middle") ? tw * 0.5f : ascii_ieq(anchor, "end") ? tw : 0.0f);
-            expand_local_rect(x, attr_f("y") + attr_f("dy") - fm.ascent / k, tw, (fm.ascent + fm.descent) / k);
+        if (exact_scale <= 0.0f || !ctx.fonts) {
+            bounded = false;
             return;
         }
-        bounded = false;
+        for (const SvgTextRun& r : svg_text_runs(n, svg_style_of(n, ctx), ctx, m.scale_factor() * exact_scale)) {
+            const FontMetrics fm = r.metrics(ctx);
+            expand_local_rect(r.x, r.y - fm.ascent / r.px, r.w, (fm.ascent + fm.descent) / r.px);
+        }
         return;
     } else if (n->tag == "use") {
         std::string_view href = n->has_attr("href") ? n->attr("href") : n->attr("xlink:href");
@@ -1465,6 +1623,25 @@ void paint_polys(uint8_t* rgba, int w, int h, const std::vector<Subpath>& polys,
     raster_polys(rgba, w, h, polys, color, opacity, evenodd, has ? &g : nullptr);
 }
 
+void blend_glyph(const GlyphBitmap& g, int gx, int gy, Color fill, float opacity, uint8_t* rgba, int w, int h) {
+    for (int row = std::max(0, -gy); row < g.height && gy + row < h; ++row) {
+        for (int col = std::max(0, -gx); col < g.width && gx + col < w; ++col) {
+            const size_t at = static_cast<size_t>(row) * static_cast<size_t>(g.width) + static_cast<size_t>(col);
+            const uint32_t sa = static_cast<uint32_t>(std::lround(static_cast<float>(fill.a) * static_cast<float>(g.alpha[at]) * opacity / 255.0f));
+            if (sa == 0) continue;
+            uint8_t* dst = rgba + (static_cast<size_t>(gy + row) * static_cast<size_t>(w) + static_cast<size_t>(gx + col)) * 4;
+            const uint32_t da = dst[3], inv_sa = 255u - sa, oa = sa + (da * inv_sa + 127u) / 255u;
+            uint8_t sc[3] = {fill.r, fill.g, fill.b};
+            if (g.color) std::copy_n(g.color->rgba.data() + at * 4u, 3, sc);
+            for (int c = 0; c < 3; ++c) {
+                const uint32_t pm = sc[c] * sa + (dst[c] * da * inv_sa + 127u) / 255u;
+                dst[c] = static_cast<uint8_t>(std::min<uint32_t>(255u, (pm + oa / 2u) / oa));
+            }
+            dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, oa));
+        }
+    }
+}
+
 // Draws one marker at (x, y), turned so that its x axis points along the unit vector (dx, dy).
 void draw_marker(const Node* mk, const Node* site, float x, float y, float dx, float dy, const Mat2D& m, const SvgStyle& st,
                  SvgContext& ctx, uint8_t* rgba, int w, int h) {
@@ -1578,6 +1755,7 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
 
     if (!cached->natural.ratio) { iw = bw; ih = bh; }
     const Rect at = aspect_fit(n->attr("preserveaspectratio"), {x, y, bw, bh}, iw, ih);
+    if (cached && cached->svg_doc) cached->svg_doc->use_fonts(ctx.fonts);
     const std::shared_ptr<Image> shown = svg_at_size(cached, at.w * std::hypot(m.a, m.b), at.h * std::hypot(m.c, m.d));
     const Image& img = *shown;
     PatternTile tile;
@@ -1593,6 +1771,45 @@ void draw_image(const Node* n, const Mat2D& m, float opacity, SvgContext& ctx, u
     tile.px_to_tile = inv;
     const float x0 = std::max(x, at.x), y0 = std::max(y, at.y), x1 = std::min(x + bw, at.x + at.w), y1 = std::min(y + bh, at.y + at.h);
     raster_polys(rgba, w, h, rect_poly({x0, y0, x1 - x0, y1 - y0}, m), Color::white(), opacity, false, nullptr, &tile);
+}
+
+void draw_svg_text(const SvgTextRun& run, const Node* site, const Mat2D& m, SvgContext& ctx, uint8_t* rgba, int w, int h) {
+    const SvgStyle& st = run.st;
+    const SvgFont& f = st.font;
+    if (!st.visible) return;
+    // Upright text of one colour is as sharp as that of the page
+    const float scale = m.scale_factor();
+    const bool upright = std::fabs(m.b) < 1e-3f * scale && std::fabs(m.c) < 1e-3f * scale && m.a > 0.0f && std::fabs(m.a - m.d) < 0.01f * scale &&
+                         std::fabs(scale - run.px) < 0.01f * scale;
+    const bool plain = upright && !st.fill_grad && !st.has_stroke;
+    const float eff_op = std::clamp(st.opacity * st.fill_opacity, 0.0f, 1.0f);
+    const auto at = m.apply(run.x, run.y);
+    std::vector<Subpath> shapes;
+    size_t i = 0;
+    for (const ShapedGlyph& sg : ctx.fonts->shape_text(run.text, f.family, run.glyph_px(), f.weight, f.italic, f.families.get())) {
+        const GlyphBitmap& g = ctx.fonts->glyph(sg.codepoint, f.family, run.glyph_px(), f.weight, f.italic, f.families.get());
+        const float pen = sg.x + f.spacing * run.px * static_cast<float>(i++);
+        if (!plain && !g.color) {
+            for (Subpath& sp : trace_glyph(g)) {
+                for (auto& pt : sp.pts) pt = {run.x + (pen + pt.first) / run.px, run.y + pt.second / run.px};
+                shapes.push_back(std::move(sp));
+            }
+            continue;
+        }
+        if (st.has_fill) blend_glyph(g, static_cast<int>(std::round(at.first + pen)) + g.bearing_x, static_cast<int>(std::round(at.second)) - g.bearing_y, st.fill, eff_op, rgba, w, h);
+    }
+    if (shapes.empty()) return;
+    const FontMetrics fm = run.metrics(ctx);
+    const Rect box{run.x, run.y - fm.ascent / run.px, run.w, (fm.ascent + fm.descent) / run.px};
+    std::vector<Subpath> outline;
+    if (st.has_stroke && st.stroke_w > 0.0f) {
+        StrokeStyle line = st.line;
+        line.width = st.stroke_w;
+        outline = stroke_outline(shapes, line, m, {0, 0, w, h});
+    }
+    for (Subpath& sp : shapes) for (auto& pt : sp.pts) pt = m.apply(pt.first, pt.second);
+    if (st.has_fill) paint_polys(rgba, w, h, shapes, site, st.fill_grad, st.fill, eff_op, false, m, box, st.current_color, ctx);
+    if (!outline.empty()) paint_polys(rgba, w, h, outline, site, st.stroke_grad, st.stroke, st.opacity * st.stroke_opacity, false, m, box, st.current_color, ctx);
 }
 
 void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx,
@@ -1786,58 +2003,8 @@ void render_svg_rec(const Node* n, const Mat2D& xf, SvgStyle st, SvgContext& ctx
             sp.closed = false;
             sp.pts = {{attr_f("x1"), attr_f("y1")}, {attr_f("x2"), attr_f("y2")}};
             polys.push_back(std::move(sp));
-        } else if (n->tag == "text" && ctx.fonts && st.has_fill) {
-            std::string txt = std::string(trim_view(n->text_content()));
-            if (!txt.empty()) {
-                float tx = attr_f("x", 0.0f) + attr_f("dx", 0.0f);
-                float ty = attr_f("y", 0.0f) + attr_f("dy", 0.0f);
-                float fsz = 16.0f;
-                if (n->has_attr("font-size")) parse_svg_px_length(n->attr("font-size"), fsz);
-                fsz = std::clamp(fsz * std::max(0.25f, scale), 5.0f, 256.0f);
-                int fw = 400;
-                if (n->has_attr("font-weight")) {
-                    std::string_view fws = n->attr("font-weight");
-                    if (ascii_ieq(fws, "bold") || fws == "700" || fws == "800" || fws == "900") fw = 700;
-                }
-                auto pos = m.apply(tx, ty);
-                float tw = ctx.fonts->measure_text(txt, FontFamily::Sans, fsz, fw, false);
-                std::string_view anchor = n->attr("text-anchor");
-                float pen_x = pos.first;
-                if (ascii_ieq(anchor, "middle")) pen_x -= tw * 0.5f;
-                else if (ascii_ieq(anchor, "end")) pen_x -= tw;
-                float pen_y = pos.second;
-                float eff_op = std::clamp(st.opacity * st.fill_opacity, 0.0f, 1.0f);
-                for (const ShapedGlyph& sg : ctx.fonts->shape_text(txt, FontFamily::Sans, fsz, fw, false)) {
-                    const GlyphBitmap& g = ctx.fonts->glyph(sg.codepoint, FontFamily::Sans, fsz, fw, false);
-                    int gx = static_cast<int>(std::round(pen_x + sg.x)) + g.bearing_x;
-                    int gy = static_cast<int>(std::round(pen_y)) - g.bearing_y;
-                    for (int row = 0; row < g.height; ++row) {
-                        int py = gy + row;
-                        if (py < 0 || py >= h) continue;
-                        for (int col = 0; col < g.width; ++col) {
-                            int px = gx + col;
-                            if (px < 0 || px >= w) continue;
-                            const size_t at = static_cast<size_t>(row) * static_cast<size_t>(g.width) + static_cast<size_t>(col);
-                            uint8_t ga = g.alpha[at];
-                            if (ga == 0) continue;
-                            uint32_t sa = static_cast<uint32_t>(std::round(
-                                (static_cast<float>(st.fill.a) * static_cast<float>(ga) * eff_op) / 255.0f));
-                            if (sa == 0) continue;
-                            uint8_t* dst = rgba + (static_cast<size_t>(py) * w + static_cast<size_t>(px)) * 4;
-                            uint32_t da = dst[3], inv_sa = 255u - sa;
-                            uint32_t oa = sa + (da * inv_sa + 127u) / 255u;
-                            if (oa == 0) continue;
-                            uint8_t sc[3] = {st.fill.r, st.fill.g, st.fill.b};
-                            if (g.color) std::copy_n(g.color->rgba.data() + at * 4u, 3, sc);
-                            for (int c = 0; c < 3; ++c) {
-                                uint32_t pm = sc[c] * sa + (dst[c] * da * inv_sa + 127u) / 255u;
-                                dst[c] = static_cast<uint8_t>(std::min<uint32_t>(255u, (pm + oa / 2u) / oa));
-                            }
-                            dst[3] = static_cast<uint8_t>(std::min<uint32_t>(255u, oa));
-                        }
-                    }
-                }
-            }
+        } else if (n->tag == "text" && ctx.fonts) {
+            for (const SvgTextRun& run : svg_text_runs(n, st, ctx, scale)) draw_svg_text(run, n, m, ctx, rgba, w, h);
             return;
         }
 
@@ -2021,20 +2188,22 @@ std::shared_ptr<Image> svg_at_size(const std::shared_ptr<Image>& img, float w, f
     if (!img || !img->svg_doc || !(w > 0.0f) || !(h > 0.0f)) return img;
     fit_svg_picture(w, h);
     const int tw = static_cast<int>(w), th = static_cast<int>(h);
-    if (tw == img->width && th == img->height) return img;
     const SvgDocument& doc = *img->svg_doc;
+    FontEngine* const fonts = doc.fonts.load(std::memory_order_relaxed);
+    const bool text = doc.has_text && fonts;
+    if (tw == img->width && th == img->height && !text) return img;
 #ifndef BRWSR_KRNL
     std::lock_guard<std::mutex> lk(doc.mu);
 #endif
-    for (const auto& s : doc.sizes) if (s->width == tw && s->height == th) return s;
+    for (const auto& s : doc.sizes) if (s.image->width == tw && s.image->height == th && (s.with_text || !text)) return s.image;
     auto out = std::make_shared<Image>();
-    if (!decode_svg(doc.xml, tw, th, Color::rgb(17, 24, 39), *out) || !out->valid()) return img;
+    if (!decode_svg(doc.xml, tw, th, Color::rgb(17, 24, 39), *out, fonts) || !out->valid()) return img;
     // Sizes that nothing shows any more go first
     size_t bytes = out->rgba.size();
-    for (const auto& s : doc.sizes) bytes += s->rgba.size();
+    for (const auto& s : doc.sizes) bytes += s.image->rgba.size();
     if (doc.sizes.size() >= 8 || bytes > svg_picture_bytes())
-        doc.sizes.erase(std::remove_if(doc.sizes.begin(), doc.sizes.end(), [](const auto& s) { return s.use_count() == 1; }), doc.sizes.end());
-    doc.sizes.push_back(out);
+        doc.sizes.erase(std::remove_if(doc.sizes.begin(), doc.sizes.end(), [](const auto& s) { return s.image.use_count() == 1; }), doc.sizes.end());
+    doc.sizes.push_back({out, text});
     return out;
 }
 

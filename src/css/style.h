@@ -732,6 +732,20 @@ bool parse_css_length(std::string_view s, Length& out);
 
 // Values as getComputedStyle() gives them; `absolute` completes a URL. False for a property that is not painted.
 std::string css_color_text(Color c);
+// The font of text in an <svg>
+struct SvgFont {
+    FontFamily family = FontFamily::Serif;
+    std::shared_ptr<const FontFamilyList> families;
+    float size = 16.0f;
+    int   weight = 400;
+    bool  italic = false;
+    float spacing = 0.0f;
+
+    SvgFont() = default;
+    explicit SvgFont(const ComputedStyle& st)
+        : family(st.font_family), families(st.font_families), size(st.font_size), weight(st.font_weight), italic(st.font_italic), spacing(st.letter_spacing) {}
+};
+
 // All inherited properties but the custom ones
 void inherit_style(ComputedStyle& st, const ComputedStyle& from);
 // A computed length: percentages and functions of them stay as they are
