@@ -34,6 +34,28 @@ using PixelsRef = std::shared_ptr<const Pixels>;
 float to_linear(float v) { return v <= 0.04045f ? v / 12.92f : std::pow((v + 0.055f) / 1.055f, 2.4f); }
 float to_srgb(float v) { return v <= 0.0031308f ? v * 12.92f : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f; }
 
+// One of the two, for values from 0 to 1, in steps with straight lines between them: at most 0.005 of 1/255 beside it
+class Curve {
+public:
+    explicit Curve(float (*f)(float)) {
+        for (size_t i = 0; i < _at.size(); ++i) _at[i] = f(std::min(1.0f, static_cast<float>(i) / kSteps));
+    }
+    float operator()(float v) const {
+        const float p = v > 0.0f ? std::min(v, 1.0f) * kSteps : 0.0f; // also for what is not a number
+        const size_t i = static_cast<size_t>(p);
+        return _at[i] + (_at[i + 1] - _at[i]) * (p - static_cast<float>(i));
+    }
+
+private:
+    static constexpr float kSteps = 4096.0f;
+    std::array<float, 4098> _at;
+};
+
+const Curve& curve(bool linear) {
+    static const Curve to(to_linear), from(to_srgb);
+    return linear ? to : from;
+}
+
 // Calls f(rgb, alpha) with the straight colour of every visible pixel and multiplies it again.
 template <class F> void map_straight(std::vector<float>& px, F f) {
     for (size_t i = 0; i < px.size(); i += 4) {
@@ -49,9 +71,9 @@ PixelsRef in_space(const PixelsRef& p, bool linear) {
     if (p->linear == linear) return p;
     auto out = std::make_shared<Pixels>(*p);
     out->linear = linear;
-    map_straight(out->px, [linear](float* c) {
-        for (int k = 0; k < 3; ++k)
-            if (c[k] > 0.0f && c[k] < 1.0f) c[k] = linear ? to_linear(c[k]) : to_srgb(c[k]);
+    const Curve& to = curve(linear);
+    map_straight(out->px, [&to](float* c) {
+        for (int k = 0; k < 3; ++k) c[k] = to(c[k]);
     });
     return out;
 }
