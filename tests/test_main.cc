@@ -5820,6 +5820,17 @@ void test_agent1_woff2_avif_typo() {
     }
 }
 
+// The placeholder images of many pages: without a color table or data, and with a table of no entries
+void test_placeholder_gifs() {
+    for (const char* url : {"image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=", "image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"}) {
+        std::string type;
+        std::vector<uint8_t> f;
+        brwsr::Image img;
+        CHECK(brwsr::decode_data_url(url, type, f) && brwsr::decode_image(f.data(), f.size(), img));
+        CHECK(img.width == 1 && img.height == 1 && img.rgba.size() == 4 && img.rgba[3] == 0);
+    }
+}
+
 // A grid of two tiles, each with alpha of its own, as heif-enc writes it: #c03020, opaque and 25 %
 void test_avif_tile_alpha() {
     static constexpr char kFile[] =
@@ -11371,6 +11382,7 @@ int main(int argc, char** argv) {
     part(test_agent3_web_platform_apis);
     part(test_agent1_woff2_avif_typo);
     part(test_avif_tile_alpha);
+    part(test_placeholder_gifs);
     part(test_agent2_modern_css_layout);
     part(test_agent5_browser_ux_transitions);
     part(test_agent9_animated_images);
