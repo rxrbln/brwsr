@@ -389,6 +389,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, ListenerList> listeners_by_node;
     std::unordered_map<std::string, JSProto*> inline_protos; // compiled on<type> attributes by source; rt never frees a proto
     uint64_t next_listener_seq = 1;
+    double listener_limit_ms = 0.0; // for each listener of the event that the browser fires, 0 = the time of its caller
     uint64_t scroll_listeners_version = 0; // of the listeners which can stop scrolling; unique among all pages
     std::unordered_set<uint32_t> scroll_handler_nodes; // on<type> was set by a script
     std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> frame_window_blocks; // by document id: not passive ones
@@ -679,6 +680,24 @@ struct ScopedExecDeadline {
         rt.execTimedOut = prev_timed_out;
     }
     ~ScopedExecDeadline() { restore(); }
+};
+
+// A listener with time of its own, as a timer has it; the caller does not pay for it
+struct ListenerTime {
+    JSRuntime& rt;
+    const double deadline;
+    const bool timed_out;
+    const double start;
+    ListenerTime(JSRuntime& r, double ms) : rt(r), deadline(r.execDeadlineMs), timed_out(r.execTimedOut), start(ms > 0.0 ? vmNowMs() : 0.0) {
+        if (ms <= 0.0) return;
+        rt.execDeadlineMs = start + ms;
+        rt.execTimedOut = false;
+    }
+    ~ListenerTime() {
+        if (start <= 0.0) return;
+        rt.execDeadlineMs = deadline > 0.0 ? deadline + (vmNowMs() - start) : deadline;
+        rt.execTimedOut = timed_out;
+    }
 };
 
 // Strip all Node.js host APIs from a JSRuntime (main page or Web Worker) so untrusted web JS
@@ -4241,6 +4260,8 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
     rt->setObjProp(ev, pid_cpath, cpath_val);
     rt->gcTop = gf_cpath.prev;
 
+    const double own_ms = rt->callDepth == 0 ? b->listener_limit_ms : 0.0; // not for events that a listener fires
+
     // phase: 1=capture, 2=target, 3=bubble
     auto invoke_at = [&](uint32_t nid, int phase, bool capture) -> bool {
         std::vector<ListenerList::Ptr> snap;
@@ -4298,6 +4319,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         if (isTag(idl_fn, TAG_FUNC) || !attr_code.empty()) {
             const bool passive = default_passive(b, nid, ev_type);
             if (passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
+            const ListenerTime time(*rt, own_ms);
             ErrFrame ef;
             rt->pushErrFrame(ef);
             if (setjmp(ef.env) == 0) {
@@ -4327,6 +4349,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             if (l->passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
             {
                 ContextScope context(*rt, l->als);
+                const ListenerTime time(*rt, own_ms);
                 invoke_listener_safe(rt, l->fn, this_val, roots[0], handled);
             }
             if (l->passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_FALSE);
@@ -28343,6 +28366,18 @@ bool host_call(const std::shared_ptr<State> state, double budget_ms, bool fallba
     return res;
 }
 
+// Fires an event whose listeners have the time of a task each
+template <typename State, typename F>
+bool event_call(const std::shared_ptr<State> state, bool fallback, F&& fn) {
+    if (!state) return fallback;
+    DomBridge& b = state->bridge;
+    const double limit = b.engine->task_limit_ms, around = b.listener_limit_ms;
+    b.listener_limit_ms = limit;
+    const bool res = host_call(state, limit, fallback, fn);
+    b.listener_limit_ms = around;
+    return res;
+}
+
 // Tells every document that has the area, except the one that made the change
 template <typename State> void dispatch_storage_events(const std::shared_ptr<State> state, const std::vector<WebStorage::Event>& events) {
     DomBridge& b = state->bridge;
@@ -28411,7 +28446,7 @@ bool JsEngine::traverse_history(std::string_view url, uint32_t state_key) {
 
 bool JsEngine::dispatch_event(Node* target, std::string_view event_type, bool* out_default_prevented) {
     if (out_default_prevented) *out_default_prevented = false;
-    return host_call(_impl->of(target), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    return event_call(_impl->of(target), false, [&](DomBridge& br, JSRuntime& rt) {
         return fire_event(br, rt, target, event_type, out_default_prevented);
     });
 }
@@ -28439,7 +28474,7 @@ void JsEngine::fonts_changed(Node* root) {
 
 bool JsEngine::dispatch_animation_event(Node* target, std::string_view event_type, std::string_view name, double elapsed, std::string_view pseudo) {
     const bool transition = event_type.starts_with("transition");
-    return host_call(_impl->of(target), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    return event_call(_impl->of(target), false, [&](DomBridge& br, JSRuntime& rt) {
         return fire_event(br, rt, target, event_type, nullptr, transition ? "TransitionEvent" : "AnimationEvent", [&](JSObject* ev) {
             rt.setObjProp(ev, rt.internProp(transition ? "propertyName" : "animationName"), fromPtr(TAG_STR, rt.newString(name)));
             rt.setObjProp(ev, rt.internProp("elapsedTime"), fromNum(std::round(elapsed * 1e6) / 1e6));
@@ -28541,7 +28576,7 @@ bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, c
 
 bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
     if (!form) return true;
-    return host_call(_impl->of(form), 3000.0, true, [&](DomBridge& br, JSRuntime& rt) {
+    return event_call(_impl->of(form), true, [&](DomBridge& br, JSRuntime& rt) {
         return fire_submit_event(br, rt, form, submitter);
     });
 }
@@ -28591,7 +28626,7 @@ void JsEngine::page_step(std::string_view step) {
 }
 
 bool JsEngine::dispatch_window_event(std::string_view event_type) {
-    return host_call(_impl->runtimes.page(), 5000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+    return event_call(_impl->runtimes.page(), false, [&](DomBridge& br, JSRuntime& rt) {
         return fire_window_event(br, rt, event_type);
     });
 }

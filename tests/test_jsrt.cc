@@ -1299,7 +1299,34 @@ int print_random_numbers() {
     return std::puts(page.eval("[Math.random(), Math.random()].map(n => n.toFixed(15)).join()").c_str()) < 0;
 }
 
+// A listener that does not end is stopped; the next ones have their time all the same
+void test_listener_time() {
+    Page p("<body><form id=f><p id=t></p></form></body>");
+    p.js.set_task_limit(100.0);
+    p.eval("var log = [], t = document.getElementById('t'), f = document.getElementById('f'), take = () => { const s = log.join(); log = []; return s; };"
+           "var on = (o, type) => { for (const n of [1, 2, 3]) o.addEventListener(type, () => { log.push(n); if (n < 3) for (;;); Promise.resolve().then(() => log.push('then')); }); };"
+           "on(t, 'go'); on(f, 'go'); t.ongo = null; on(window, 'load'); on(t, 'animationend'); on(f, 'submit'); f.onsubmit = () => { log.push('on'); for (;;); };");
+    brwsr::Node* const t = p.doc->get_element_by_id("t");
+    p.js.dispatch_event(t, "go"); // goes on to the form
+    CHECK(p.expect("take()", "1,2,3,then,1,2,3,then"));
+    p.eval("for (const o of [t, f]) o.addEventListener('up', () => { log.push(o.id); for (;;); }); document.addEventListener('up', e => log.push(e.eventPhase))");
+    p.js.dispatch_event(t, "up");
+    CHECK(p.expect("take()", "t,f,3"));
+    p.js.dispatch_window_event("load");
+    CHECK(p.expect("take()", "1,2,3,then"));
+    p.js.dispatch_animation_event(t, "animationend", "a", 1.0, "");
+    CHECK(p.expect("take()", "1,2,3,then"));
+    p.js.dispatch_submit_event(p.doc->get_element_by_id("f"));
+    CHECK(p.expect("take()", "on,1,2,3,then"));
+    // What a listener fires itself belongs to its own time
+    p.eval("t.addEventListener('out', () => { t.dispatchEvent(new Event('go')); log.push('after'); for (;;); }); t.addEventListener('out', () => log.push('next'))");
+    p.js.dispatch_event(t, "out");
+    CHECK(p.expect("take()", "1,after,next"));
+    p.js.set_task_limit(60000.0);
+}
+
 void run_jsrt_tests() {
+    test_listener_time();
     test_script_errors();
     test_form_into_new_frame();
     test_random_differs_between_starts();
