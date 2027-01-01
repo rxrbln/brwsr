@@ -594,7 +594,7 @@ void test_documents_without_window() {
     CHECK(p.expect("['querySelector', 'getElementsByTagName'].map(m => { const r = document[m].call(d, 'body'); return (r.nodeType ? r : r[0]) === d.body; }).join()", "true,true"));
     CHECK(p.expect("[document.getElementById.call(d, 'live'), document.querySelectorAll.call(d, 'p').length, document.contains.call(d, document.body), d.contains(d.body)].join()", ",2,false,true"));
     CHECK(p.expect("[d.title, d.body.className, d.documentElement.lang, d.doctype.name, d.nodeType, d.nodeName, d instanceof HTMLDocument].join('|')", "A B|k|x|html|9|#document|true"));
-    CHECK(p.expect("[d.body.ownerDocument === d, d.ownerDocument, d.documentElement.parentNode === d, d.body.getRootNode() === d, d.body.isConnected].join()", "true,,true,true,false"));
+    CHECK(p.expect("[d.body.ownerDocument === d, d.ownerDocument, d.documentElement.parentNode === d, d.body.getRootNode() === d, d.body.isConnected].join()", "true,,true,true,true"));
     CHECK(p.expect("(() => { const n = d.getElementById('i'); document.body.append(n); const r = [n.ownerDocument === document, d.querySelectorAll('p').length]; n.remove(); return r.join(); })()", "true,1"));
     CHECK(p.expect("(() => { const c = document.implementation.createHTMLDocument('t<'), b = c.createElement('body'); c.body = b; c.title += 'u'; return c.documentElement.outerHTML + (c.body === b); })()",
                    "<html><head><title>t&lt;u</title></head><body></body></html>true"));

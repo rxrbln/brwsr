@@ -19713,8 +19713,11 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             auto* br = get_bridge(r);
             Node* n = unwrap_node(r, th);
-            if (!br || !br->doc || !n) return JS_FALSE;
-            return is_connected_node(br->doc->root.get(), n) ? JS_TRUE : JS_FALSE;
+            if (!br || !n) return JS_FALSE;
+            if (n->connected) return JS_TRUE;
+            // DOM 4.2.2: in any document, also one without a window
+            while (n->parent || n->shadow_host) n = n->parent ? n->parent : n->shadow_host;
+            return n->type == NodeType::Document || is_inert_document(br, n) ? JS_TRUE : JS_FALSE;
         }, nullptr);
 
     def_acc(node_proto, "parentElement",
