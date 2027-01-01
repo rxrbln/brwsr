@@ -6561,19 +6561,45 @@ constexpr const char* kWebApiPrelude = R"JS(
   Object.defineProperty(Element.prototype, 'shadowRoot', {
     get() {
       const sr = _shadowOf(this);
+      if (sr && !_shadowHosts.has(sr)) _adoptShadow(this, sr);
       return (sr && sr.mode === 'open') ? sr : null;
     },
     configurable: true
   });
+  // A root of the parser gets its properties when something asks for it
+  const _adoptShadow = (host, sr) => {
+    const flags = _H.__brwsr_shadow_flags(sr);
+    return _setUpShadow(host, sr, flags & 2 ? 'closed' : 'open', !!(flags & 4));
+  };
+  for (const name of ['host', 'mode', 'delegatesFocus', 'adoptedStyleSheets']) Object.defineProperty(ShadowRoot.prototype, name, {
+    get() {
+      const host = _H.__brwsr_shadow_host(this);
+      if (!host || _shadowHosts.has(this)) return undefined;
+      return _adoptShadow(host, this)[name];
+    },
+    set(v) {
+      const host = _H.__brwsr_shadow_host(this);
+      if (host && !_shadowHosts.has(this)) _adoptShadow(host, this)[name] = v;
+    },
+    configurable: true
+  });
   Element.prototype.attachShadow = function(init) {
-    const attached = _shadowOf(this);
+    const attached = _shadowOf(this), mode = init && init.mode === 'closed' ? 'closed' : 'open';
+    if (attached && _H.__brwsr_shadow_flags(attached) & 1) {
+      if (!_shadowHosts.has(attached)) _adoptShadow(this, attached);
+      if (attached.mode !== mode) throw new G.DOMException("Failed to execute 'attachShadow' on 'Element': the declared shadow root has another mode.", 'NotSupportedError');
+      _H.__brwsr_shadow_flags(attached, true);
+      while (attached.firstChild) attached.removeChild(attached.firstChild);
+      return attached;
+    }
     if (attached && _shadowHosts.has(attached)) return attached;
-    const sr = (typeof _H.__brwsr_attach_shadow === 'function')
-      ? _H.__brwsr_attach_shadow(this)
-      : G.document.createDocumentFragment();
-    if (!sr.host) sr.host = this;
-    sr.mode = (init && init.mode === 'closed') ? 'closed' : 'open';
-    sr.delegatesFocus = !!(init && init.delegatesFocus);
+    return _setUpShadow(this, _H.__brwsr_attach_shadow(this), mode, !!(init && init.delegatesFocus));
+  };
+  const _setUpShadow = (host, sr, mode, delegatesFocus) => {
+    const own = (name, value) => Object.defineProperty(sr, name, { value, writable: true, enumerable: true, configurable: true });
+    own('host', host);
+    own('mode', mode);
+    own('delegatesFocus', delegatesFocus);
     let _adopted = [];
     const _syncShadowCss = () => {
       if (typeof _H.__brwsr_set_shadow_css !== 'function') return;
@@ -6618,7 +6644,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     sr.getElementById = function(id) {
       return sr.querySelector('[id="' + String(id).replace(/"/g, '\\"') + '"]');
     };
-    _shadowHosts.set(sr, this);
+    _shadowHosts.set(sr, host);
     return sr;
   };
 
@@ -20499,6 +20525,19 @@ void init_dom_bindings(DomBridge* b) {
         Node* host = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
         return host && host->shadow_root ? wrap_node(br, host->shadow_root.get()) : JS_NULL;
     }, "__brwsr_shadow_of"));
+    set_hook(b, rt, "__brwsr_shadow_host", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* root = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
+        return root && root->shadow_host ? wrap_node(br, root->shadow_host) : JS_NULL;
+    }, "__brwsr_shadow_host"));
+    // (root, take) -> 1 if the parser made it, 2 if it is closed, 4 if it delegates the focus; `take`: no longer the parser's
+    set_hook(b, rt, "__brwsr_shadow_flags", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* root = argc > 0 ? unwrap_node(r, a[0]) : nullptr;
+        if (!root) return fromNum(0.0);
+        const int flags = (root->shadow_declared ? 1 : 0) | (root->shadow_closed ? 2 : 0) | (root->shadow_delegates_focus ? 4 : 0);
+        if (argc > 1 && isTruthy(a[1])) root->shadow_declared = false;
+        return fromNum(static_cast<double>(flags));
+    }, "__brwsr_shadow_flags"));
     set_hook(b, rt, "__brwsr_set_shadow_css", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* sr = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;

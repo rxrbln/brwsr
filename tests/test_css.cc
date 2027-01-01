@@ -3420,6 +3420,24 @@ void test_placeholder_and_scrollbars() {
     CHECK(b.js_engine().eval("[...document.querySelectorAll('div')].map(d => getComputedStyle(d).scrollbarWidth).join() + CSS.supports('scrollbar-width: wide') + CSS.supports('selector(::-webkit-scrollbar)')", &r, &e) && r == "none,auto,auto,thin,autofalsetrue");
 }
 
+// HTML 13.2.6.4.4 <template shadowrootmode>: the answers of the reference engine
+void test_declared_shadow_roots() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><body><style>b{color:rgb(1,2,3)}</style><x-a id=a><template shadowrootmode="open" shadowrootdelegatesfocus><style>b{color:rgb(255,0,0)}:host{display:block;width:50px}</style><b>1</b><slot></slot></template><b>light</b></x-a>
+<x-a id=b><template shadowrootmode=closed><b>2</b></template></x-a><x-a id=c><template shadowrootmode="open"><x-d><template shadowrootmode=OPEN><i>3</i></template></x-d></template><template shadowrootmode=open>second</template></x-a>
+<a id=d><template shadowrootmode=open>no</template></a><template id=t><x-a><template shadowrootmode=open>4</template></x-a></template><x-a id=e></x-a>)_", Url::parse("https://shadow.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_((()=>{const o=[],q=i=>document.getElementById(i);const a=q('a').shadowRoot;o.push(a.mode,a.delegatesFocus,a.host===q('a'),a instanceof ShadowRoot,a.querySelectorAll('*').length,getComputedStyle(a.querySelector('b')).color,getComputedStyle(q('a').lastElementChild).color,getComputedStyle(q('a')).width,a.adoptedStyleSheets.length);
+o.push(q('a').querySelectorAll('template').length,q('b').shadowRoot,q('b').childNodes.length,q('c').shadowRoot.firstChild.shadowRoot.innerHTML,q('c').shadowRoot.firstChild.shadowRoot.firstChild.getRootNode().host.localName,q('c').querySelectorAll('template').length,q('d').shadowRoot,q('d').children.length,q('t').content.firstChild.shadowRoot&&1);
+const again=q('a').attachShadow({mode:'open'});o.push(again===a,a.childNodes.length);const no=(f)=>{try{return f()&&'none'}catch(e){return e.name}};o.push(no(()=>q('b').attachShadow({mode:'open'})));
+q('e').innerHTML='<x-a><template shadowrootmode=open>5</template></x-a>';o.push(q('e').firstChild.shadowRoot,q('e').firstChild.firstChild.localName);
+customElements.define('x-d',class extends HTMLElement{constructor(){super();this.had=!!this.shadowRoot}});o.push(q('c').shadowRoot.firstChild.had);return o.join(' ')})())_", &r, &e);
+    const char* const want = "open true true true 3 rgb(255, 0, 0) rgb(1, 2, 3) 50px 0 0  0 <i>3</i> x-d 1  1 1 true 0 NotSupportedError  template true";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 // CSSOM View 7: the rectangles of ranges are those of the reference engine
 void test_range_rects() {
     Browser b(1280, 744, true);
@@ -4039,6 +4057,7 @@ void run_css_tests() {
     test_hidden_computed_styles();
     test_placeholder_and_scrollbars();
     test_first_letter();
+    test_declared_shadow_roots();
     test_range_rects();
     test_balanced_lines();
     test_extent_of_other_fonts();

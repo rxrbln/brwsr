@@ -207,6 +207,8 @@ struct Node {
     // Shadow DOM v1 & HTML <template> content (DOM Living Standard)
     Node* shadow_host = nullptr; // non-null on a ShadowRoot node (points to its host element)
     std::unique_ptr<Node> shadow_root;
+    // On a ShadowRoot that the parser made from <template shadowrootmode>
+    bool shadow_declared = false, shadow_closed = false, shadow_delegates_focus = false;
     std::unique_ptr<Node> template_content;
     std::vector<std::string> shadow_css; // CSS text from shadowRoot.adoptedStyleSheets
 

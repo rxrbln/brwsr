@@ -129,8 +129,10 @@ bool TreeBuilder::is_special(const Open& o) {
     return o.ns == Node::Ns::Html ? o.is(Tags::special) : ends_scope(o);
 }
 
-Node* TreeBuilder::content_of(Node* n) {
-    return n->template_content ? n->template_content.get() : n;
+Node* TreeBuilder::content_of(Node* n) const {
+    if (n->template_content) return n->template_content.get();
+    for (const auto& [node, root] : shadow_templates) if (node.get() == n) return root;
+    return n;
 }
 
 bool TreeBuilder::in_foreign_content() const {
@@ -725,7 +727,7 @@ bool TreeBuilder::start_in_head(Start& t) {
         insert(t);
         return false;
     case template_:
-        insert(t);
+        if (!declare_shadow(t)) insert(t);
         formatting.push_back({nullptr, other});
         frameset_ok = false;
         mode = Mode::InTemplate;
@@ -1224,6 +1226,34 @@ void TreeBuilder::other_end_tag(std::string_view name) {
         }
         if (is_special(open[i])) return;
     }
+}
+
+// DOM 4.9 "attach a shadow root": what can have one
+static bool can_host_shadow(std::string_view tag) {
+    for (const std::string_view name : {"article", "aside", "blockquote", "body", "div", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "main", "nav", "p", "section", "span"})
+        if (tag == name) return true;
+    if (tag.empty() || tag[0] < 'a' || tag[0] > 'z' || tag.find('-') == std::string_view::npos) return false;
+    for (const std::string_view name : {"annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format", "font-face-name", "missing-glyph"})
+        if (tag == name) return false;
+    return true;
+}
+
+// <template shadowrootmode> is no element of the page, its content becomes the shadow tree
+bool TreeBuilder::declare_shadow(Start& t) {
+    const std::string_view mode = t.element->attr("shadowrootmode");
+    if (fragment || open.size() < 2 || open.size() > kMaxDepth || (!ascii_ieq(mode, "open") && !ascii_ieq(mode, "closed"))) return false;
+    Node* const host = current().node;
+    if (current().ns != Node::Ns::Html || host->shadow_root || !can_host_shadow(host->tag)) return false;
+    host->shadow_root = doc.create_element("#document-fragment");
+    Node* const root = host->shadow_root.get();
+    root->shadow_host = host;
+    root->set_connected_recursive(host->connected);
+    root->shadow_declared = true;
+    root->shadow_closed = ascii_ieq(mode, "closed");
+    root->shadow_delegates_focus = t.element->has_attr("shadowrootdelegatesfocus");
+    open.push_back({t.element.get(), t.tag, Node::Ns::Html});
+    shadow_templates.emplace_back(std::move(t.element), root);
+    return true;
 }
 
 void TreeBuilder::end_template() {

@@ -10,6 +10,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -78,7 +79,7 @@ private:
     static bool ends_scope(const Open& o);
     static bool holds_mathml_text(const Open& o);
     static bool holds_html(const Open& o);
-    static Node* content_of(Node* n);
+    Node* content_of(Node* n) const;
 
     const Open& current() const { return open.back(); }
     Open adjusted_current() const { return fragment && open.size() == 1 ? context : open.back(); }
@@ -95,6 +96,7 @@ private:
     bool end_foreign(Tag tag, std::string_view name);
     void other_end_tag(std::string_view name);
     void end_template();
+    bool declare_shadow(Start& t);
     bool adopt(Tag tag); // the adoption agency; false: an end tag like any other
 
     Place place(const Open& target) const;
@@ -142,6 +144,7 @@ private:
     std::vector<Open> open;
     std::vector<Formatting> formatting;
     std::vector<Mode> template_modes;
+    std::vector<std::pair<std::unique_ptr<Node>, Node*>> shadow_templates; // with the root that gets their content
     std::string table_text;
     bool has_table_text = false;
 };
