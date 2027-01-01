@@ -7238,11 +7238,6 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     // Split on top-level commas respecting quotes
     std::vector<std::string> names;
     std::string text;
-    bool has_explicit_generic = false;
-    bool has_hint_generic = false;
-    FontFamily explicit_generic = FontFamily::Sans;
-    FontFamily hint_generic = FontFamily::Sans;
-
     size_t i = 0;
     const size_t n = val.size();
     while (i <= n) {
@@ -7270,68 +7265,28 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                                   (trimmed.front() == '\'' && trimmed.back() == '\'')));
         std::string norm = normalize_font_family_name(trimmed);
         if (norm.empty()) continue;
-        text += (text.empty() ? "" : ", ") + family_text(trimmed, was_quoted);
+        static constexpr std::string_view kGeneric[] = {"sans-serif", "serif", "monospace", "cursive", "fantasy", "math", "system-ui"};
+        const bool generic = std::find(std::begin(kGeneric), std::end(kGeneric), norm) != std::end(kGeneric);
+        text += (text.empty() ? "" : ", ") + (!generic ? family_text(trimmed, was_quoted) : !was_quoted ? norm : trimmed.substr(1, norm.size()) == norm ? '"' + norm + '"' : family_text(trimmed, true));
 
-        bool is_generic_kw = false;
-        if (!was_quoted) {
-            if (norm == "sans-serif" || norm == "system-ui" || norm == "-apple-system" ||
-                norm == "blinkmacsystemfont" || norm == "ui-sans-serif" ||
-                norm == "cursive" || norm == "fantasy" || norm == "emoji" || norm == "math") {
-                is_generic_kw = true;
-                if (!has_explicit_generic) {
-                    explicit_generic = FontFamily::Sans;
-                    has_explicit_generic = true;
-                }
-            } else if (norm == "serif" || norm == "ui-serif") {
-                is_generic_kw = true;
-                if (!has_explicit_generic) {
-                    explicit_generic = FontFamily::Serif;
-                    has_explicit_generic = true;
-                }
-            } else if (norm == "monospace" || norm == "ui-monospace") {
-                is_generic_kw = true;
-                if (!has_explicit_generic) {
-                    explicit_generic = FontFamily::Mono;
-                    has_explicit_generic = true;
-                }
-            }
-        }
-
-        if (!is_generic_kw) {
-            if (!has_hint_generic) {
-                if (norm.find("mono") != std::string::npos || norm.find("courier") != std::string::npos ||
-                    norm.find("consolas") != std::string::npos || norm == "menlo" || norm == "monaco") {
-                    hint_generic = FontFamily::Mono;
-                    has_hint_generic = true;
-                } else if (norm.find("sans") != std::string::npos || norm.find("arial") != std::string::npos ||
-                           norm.find("helvetica") != std::string::npos || norm.find("segoe") != std::string::npos ||
-                           norm == "verdana" || norm == "tahoma" || norm == "roboto" || norm == "inter") {
-                    hint_generic = FontFamily::Sans;
-                    has_hint_generic = true;
-                } else if (norm.find("serif") != std::string::npos || norm.find("georgia") != std::string::npos ||
-                           norm.find("times") != std::string::npos || norm.find("garamond") != std::string::npos ||
-                           norm == "palatino" || norm == "cambria") {
-                    hint_generic = FontFamily::Serif;
-                    has_hint_generic = true;
-                }
-            }
-            // Deduplicate while preserving priority order
-            bool dup = false;
-            for (const auto& existing : names) {
-                if (existing == norm) { dup = true; break; }
-            }
-            if (!dup) names.push_back(std::move(norm));
-        }
+        // CSS Fonts 4, 2.1.1. Names like ui-serif that mean nothing on this system are like those of missing fonts.
+        if (norm == "system-ui" || (!was_quoted && (norm == "sans-serif" || norm == "cursive" || norm == "fantasy"))) norm = generic_font_name(FontFamily::Sans);
+        else if (!was_quoted && (norm == "serif" || norm == "math")) norm = generic_font_name(FontFamily::Serif);
+        else if (!was_quoted && norm == "monospace") norm = generic_font_name(FontFamily::Mono);
+        else if (!was_quoted && norm == "emoji") norm = kEmojiFontName;
+        if (std::find(names.begin(), names.end(), norm) == names.end()) names.push_back(std::move(norm));
     }
 
-    if (has_explicit_generic) out_generic = explicit_generic;
-    else if (has_hint_generic) out_generic = hint_generic;
-    else if (!names.empty()) out_generic = FontFamily::Serif; // the standard font, whatever was inherited
+    // The family after the list: the last one if it is generic, or else the standard font
+    FontFamily last{};
+    const bool has_generic = !names.empty() && is_generic_font_name(names.back(), last);
+    if (!names.empty()) out_generic = has_generic ? last : FontFamily::Serif;
+    if (has_generic && (names.size() > 1 || text.find('-') == std::string::npos || ascii_ieq(text, "sans-serif"))) names.pop_back();
 
     if (names.empty()) {
         out_stack.reset();
     } else {
-        auto list = std::make_shared<FontFamilyList>(*make_font_family_list(std::move(names), has_explicit_generic));
+        auto list = std::make_shared<FontFamilyList>(*make_font_family_list(std::move(names), has_generic));
         list->text = std::move(text);
         out_stack = std::move(list);
     }

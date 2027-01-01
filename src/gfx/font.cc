@@ -1128,7 +1128,10 @@ struct FontEngine::Impl {
         auto mix_family = [&](const WebFamily& f) { mix_tag(static_cast<uint64_t>(f.id) << 32 | f.version); };
         if (families) {
             for (const auto& name : families->names) {
-                if (const WebFamily* web = web_family(name, families)) mix_family(*web);
+                if (FontFamily g{}; name[0] == '\x02') {
+                    mix_tag(static_cast<uint64_t>(name[1]) | 1ull << 62);
+                    if (const WebFamily* web = is_generic_font_name(name, g) ? web_family(generic_name(g), families) : nullptr) mix_family(*web);
+                } else if (const WebFamily* web = web_family(name, families)) mix_family(*web);
                 else if (auto f = installed.find(name); f != installed.end()) mix_tag(reinterpret_cast<uintptr_t>(f->second.front()) | 1ull << 63);
             }
         }
@@ -1305,6 +1308,21 @@ struct FontEngine::Impl {
         };
         if (families) {
             for (const auto& name : families->names) {
+                if (FontFamily g{}; is_generic_font_name(name, g)) {
+                    if (try_family(generic_name(g))) return out;
+                    if (const FaceRef& sys = system_face(g, weight >= 600, italic); sys && (out.gid = sys->file->glyph_index(cp))) {
+                        out.face = &sys;
+                        return out;
+                    }
+                    continue;
+                }
+                if (name == kEmojiFontName) {
+                    WebFace* face = fallback_locked(cp, 400, false, true);
+                    if (!face) continue;
+                    out.gid = face->font->file->glyph_index(cp);
+                    out.face = &face->instance(400, false, px);
+                    return out;
+                }
                 if (try_family(name)) return out;
                 WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic);
                 if (!face) continue;
@@ -1351,6 +1369,10 @@ struct FontEngine::Impl {
         };
         if (families) {
             for (const auto& name : families->names) {
+                if (FontFamily g{}; is_generic_font_name(name, g)) {
+                    if (const FaceRef* f = of_family(generic_name(g))) return *f;
+                    if (const FaceRef& sys = system_face(g, weight >= 600, italic)) return sys;
+                }
                 if (const FaceRef* f = of_family(name)) return *f;
                 WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic);
                 if (face) return face->instance(weight, italic, px);

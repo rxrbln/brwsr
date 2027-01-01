@@ -107,6 +107,15 @@ struct CornerRadii {
     }
 };
 
+// A generic family within a list of names, as no font is called
+inline constexpr const char* kEmojiFontName = "\x02""e";
+inline std::string generic_font_name(FontFamily f) { return {'\x02', static_cast<char>('0' + static_cast<int>(f))}; }
+inline bool is_generic_font_name(std::string_view name, FontFamily& out) {
+    if (name.size() != 2 || name[0] != '\x02' || name[1] < '0' || name[1] > '2') return false;
+    out = static_cast<FontFamily>(name[1] - '0');
+    return true;
+}
+
 // Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
 struct FontFamilyList {
     std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order

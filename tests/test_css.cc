@@ -2691,6 +2691,21 @@ void test_sticky() {
     CHECK(all == "50 900 30 ,x|10 35 30 h,x|0 35 30 h,x|-220 35 30 ,x");
 }
 
+// The families count in the order of the list, generic ones too; without one of them the standard font is the last
+void test_font_family_order() {
+    Browser b(400, 300, true);
+    b.load_html(R"(<!doctype html><script>const w = f => { const s = document.createElement('span'); s.style.fontFamily = f; s.textContent = 'The quick brown fox WM ill'; document.body.append(s);
+        const r = s.offsetWidth + ' ' + s.offsetHeight + ' ' + getComputedStyle(s).fontFamily; s.remove(); return r }, same = (a, b) => w(a).replace(/[^ ]* */, '').split(' ')[0] + w(a).split(' ')[0] === w(b).replace(/[^ ]* */, '').split(' ')[0] + w(b).split(' ')[0]</script><body>)",
+                Url::parse("https://family.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[w('serif') != w('monospace') && !same('sans-serif', 'monospace') && !same('serif', 'sans-serif'), same('monospace, serif', 'Monospace, monospace'), same('serif, monospace', 'serif'),"
+                             " same('no such font, system-ui, monospace', 'sans-serif'), same('no sans mono font', 'serif'), same('ui-monospace, -apple-system, BlinkMacSystemFont', 'serif'),"
+                             " same('\"monospace\", serif', 'serif'), same('math, monospace', 'serif'), same('cursive', 'sans-serif')].join()", &out, &err) && out == "true,true,true,true,true,true,true,true,true");
+    CHECK(b.js_engine().eval("['system-ui', 'Monospace', '-apple-system, system-ui, \"My  Font\"', 'Cursive, \"serif\", Serif'].map(f => w(f).split(' ').slice(2).join(' ')).join('|')", &out, &err) &&
+          out == "system-ui|monospace|-apple-system, system-ui, \"My  Font\"|cursive, \"serif\", serif");
+}
+
 // A point belongs to the box that is painted last: z-index: 0 and auto are one layer
 void test_hit_order() {
     Browser b(400, 300, true);
@@ -7895,6 +7910,7 @@ void run_css_tests() {
     test_builtin_sheet();
     test_generated_items();
     test_overflow_wrap();
+    test_font_family_order();
     test_hit_order();
     test_unknown_keywords();
     test_floats_in_lines();

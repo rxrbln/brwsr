@@ -2059,19 +2059,6 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = grid_tracks_text(st, rows, !box || !box->grid_tracks ? nullptr : rows ? &box->grid_tracks->second : &box->grid_tracks->first);
             return true;
         }
-        if (prop == "font-family") {
-            std::string names;
-            if (st.font_families)
-                for (const std::string& n : st.font_families->names) names += (n.find(' ') != std::string::npos ? "\"" + n + "\"" : n) + ", ";
-            switch (st.font_family) {
-            case FontFamily::Serif: out = "serif"; break;
-            case FontFamily::Mono:  out = "monospace"; break;
-            case FontFamily::Sans:
-            default:                out = "sans-serif"; break;
-            }
-            out = names + out;
-            return true;
-        }
         if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(used_line_height(st, _fonts)); return true; }
         if (prop == "overflow") {
             const char* ox = overflow_str(st.overflow_x);
