@@ -569,10 +569,10 @@ void Browser::leave_document(Node* frame) {
     if (!doc || !doc->root || !_js.available() || std::exchange(doc->leaving, true)) return;
     _js.page_step("leave", frame);
     std::vector<NodeRef> frames;
-    if (doc->_has_iframes) walk_nodes(doc->root.get(), false, [&](Node* n) {
+    if (doc->_has_iframes) walk_nodes(doc->root.get(), true, [&](Node* n) {
         if (n->iframe_doc) frames.emplace_back(n);
         return true;
-    });
+    }, false);
     for (const NodeRef& f : frames) if (f && f->connected && f->owner_doc == doc) leave_document(f);
     doc->leaving = false;
 }
@@ -1061,10 +1061,10 @@ Browser::Navigable Browser::choose_navigable(const Node& from, std::string_view 
         const std::string origin = document_origin(client_url(node_document_id(from)));
         Node* n = nullptr; // it may not have loaded anything yet
         const auto find_in = [&](const Document* d) {
-            if (d && d->root && d->_has_iframes && !n) walk_nodes(d->root.get(), false, [&](Node* e) {
+            if (d && d->root && d->_has_iframes && !n) walk_nodes(d->root.get(), true, [&](Node* e) {
                 if (!n && (e->tag == "iframe" || e->tag == "frame") && e->attr("name") == target) n = e;
                 return !n;
-            });
+            }, false);
         };
         find_in(doc);
         find_in(_doc.get());
@@ -8038,7 +8038,7 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
     const Url client = client_url(scope.client), address = host.frame ? _iframes.at(host.frame).url : _current_url;
     const StyleMap& styles = *scope.styles;
     std::vector<NodeRef> blank_loaded;
-    walk_nodes(scope.doc->root.get(), false, [&](Node* n) {
+    walk_nodes(scope.doc->root.get(), true, [&](Node* n) {
         // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
         if (n->is_element() && (n->tag == "noscript" || n->tag == "template")) return false;
         if (!n->is_element() || n->tag != "iframe") return true;
@@ -8116,7 +8116,7 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
         item.priority = same_origin ? 0 : hidden ? (same_site ? 1 : 2) : (same_site ? 0 : 1);
         host.pending.push_back(std::move(item));
         return true;
-    });
+    }, false);
     for (const NodeRef& n : blank_loaded) {
         if (n && n->connected) _js.dispatch_iframe_window_event(n, "load");
         if (n && n->connected) _js.dispatch_event(n, "load");

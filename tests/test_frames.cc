@@ -1648,6 +1648,20 @@ void test_named_siblings() {
     CHECK(p.expect(p.eval("x.remove(); [typeof frames['a-1'], 'a-1' in window, frames['c-1'] === y.contentWindow, frames.length].join()"), "undefined,false,true,2"));
 }
 
+// A frame in a shadow tree loads and talks like any other, but it is not one of window.frames
+void test_shadow_frames() {
+    Framed p("<div id=o></div><div id=c></div><div id=n></div><template id=t><iframe srcdoc=\"<script>parent.log.push('no')</script>\"></iframe></template>"
+             "<script>var log = [], kept = []; onmessage = e => { log.push(e.data + kept.some(f => f.contentWindow === e.source)); if (e.data === 'hi') e.source.postMessage('back', '*'); };"
+             "const inner = \"<script>onmessage = e => parent.postMessage('got ' + e.data, '*'); onpagehide = () => parent.log.push('hide'); parent.postMessage('hi', '*')</scr\" + 'ipt>';"
+             "const put = root => { const f = document.createElement('iframe'); f.style = 'width:120px;height:40px;border:0'; f.srcdoc = inner; f.onload = () => log.push('load' + f.clientWidth); kept.push(f); root.append(f); };"
+             "put(o.attachShadow({ mode: 'open' })); put(c.attachShadow({ mode: 'closed' })); const mid = document.createElement('p'); n.attachShadow({ mode: 'closed' }).append(mid); put(mid.attachShadow({ mode: 'closed' }));</script>");
+    CHECK(p.expect(p.eval("log.sort().join()"), "got backtrue,got backtrue,got backtrue,hitrue,hitrue,hitrue,load120,load120,load120"));
+    CHECK(p.expect(p.eval("[length, frames.length, kept.every(f => f.contentDocument.body && f.contentWindow.parent === window)].join()"), "0,0,true"));
+    CHECK(p.expect(p.eval("log = []; kept[1].srcdoc = '<p>two</p>'; 0"), "0"));
+    p.settle();
+    CHECK(p.expect(p.eval("log.join() + kept[1].contentDocument.body.textContent"), "hide,load120two"));
+}
+
 // What needs styles only lays out nothing in a frame, a container query does
 void test_frame_styles_without_layout() {
     Framed p(Framed::box("x", "width=300", "<style>.h{display:none}#q.w{width:70px;color:red}</style><p id=q>a<b>b</b></p>") +
@@ -2017,6 +2031,7 @@ void run_frame_tests() {
     test_document_open();
     test_frame_window_events();
     test_named_siblings();
+    test_shadow_frames();
     test_frame_styles_without_layout();
     test_frame_style_sheets();
     test_frame_declarations();
