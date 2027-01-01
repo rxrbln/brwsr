@@ -5788,7 +5788,9 @@ struct LayoutCtx {
         }
 
         box.content_box.h = own_h;
-        box.grid_tracks = std::make_unique<std::pair<std::vector<float>, std::vector<float>>>(col_w, row_h);
+        for (float& x : col_x) x -= content_x;
+        for (float& y : row_y) y -= content_y;
+        box.grid_tracks = std::make_unique<LayoutBox::GridTracks>(LayoutBox::GridTracks{col_w, row_h, std::move(col_x), std::move(row_y)});
         last_grid_row_h = std::move(row_h);
     }
 
@@ -7185,6 +7187,35 @@ struct LayoutCtx {
         return al == AlignItems::FlexEnd || (normal && first == 0) ? from + free : from;
     }
 
+    // CSS Grid 9: the area of an absolute box between two lines; `auto` and lines that are not there stay at the padding edges
+    static void narrow_to_lines(const GridLine& a, const GridLine& b, const GridAxisLines& axis, const std::vector<float>& at, const std::vector<float>& size, float& from, float& to) {
+        const int n = static_cast<int>(size.size());
+        int s = a.is_line() ? axis.resolve_line(a, false) : 0, e = b.is_line() ? axis.resolve_line(b, true) : 0;
+        if (s > 0 && b.is_span()) e = axis.span_forward(s, b.span, b.name);
+        else if (e > 0 && a.is_span()) s = axis.span_backward(e, a.span, a.name);
+        if (s > 0 && e > 0 && e < s) std::swap(s, e);
+        if (s > 0 && s == e) e = s + 1;
+        const auto end_of = [&](int track) { return at[static_cast<size_t>(track)] + size[static_cast<size_t>(track)]; };
+        if (n > 0 && s > 0 && s <= n + 1) from = s <= n ? at[static_cast<size_t>(s - 1)] : end_of(n - 1);
+        if (n > 0 && e > 0 && e <= n + 1) to = e > 1 ? end_of(e - 2) : at[0];
+    }
+
+    __attribute__((noinline)) static Rect grid_area_of(const LayoutBox& grid, const ComputedStyle& st, const Rect& padding_box) {
+        const ComputedStyle& gs = *grid.style;
+        const LayoutBox::GridTracks& t = *grid.grid_tracks;
+        const auto axis = [&](bool cols) {
+            const size_t listed = std::max((cols ? gs.grid_cols : gs.grid_rows).size(), static_cast<size_t>(cols ? gs.grid_areas.cols : gs.grid_areas.rows));
+            return GridAxisLines{cols ? &gs.grid_col_lines : &gs.grid_row_lines, &gs.grid_areas, cols, static_cast<int>(is_subgrid(gs, cols) ? (cols ? t.cols : t.rows).size() : listed)};
+        };
+        const Rect& in = grid.content_box;
+        const bool rtl = gs.direction == Direction::Rtl;
+        float x0 = rtl ? in.x + in.w - padding_box.x - padding_box.w : padding_box.x - in.x, x1 = x0 + padding_box.w;
+        float y0 = padding_box.y - in.y, y1 = y0 + padding_box.h;
+        narrow_to_lines(st.grid_col_start, st.grid_col_end, axis(true), t.col_at, t.cols, x0, x1);
+        narrow_to_lines(st.grid_row_start, st.grid_row_end, axis(false), t.row_at, t.rows, y0, y1);
+        return {rtl ? in.x + in.w - x1 : in.x + x0, in.y + y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+    }
+
     void resolve_pending_oof(std::vector<PendingOof>& items, const Rect& cb_rect, bool is_fixed_pass, const LayoutBox* block = nullptr) {
         std::vector<LayoutBox*> touched;
         Anchors anchors;
@@ -7196,8 +7227,10 @@ struct LayoutCtx {
                 if (std::find(top_nodes.begin(), top_nodes.end(), item.node) == top_nodes.end()) top_nodes.push_back(item.node);
                 continue;
             }
-            const Rect whole = is_fixed_pass ? Rect{0.0f, 0.0f, vw, vh} : Rect{cb_rect.x, cb_rect.y, std::max(cb_rect.w, 0.0f), std::max(cb_rect.h, 0.0f)};
+            Rect whole = is_fixed_pass ? Rect{0.0f, 0.0f, vw, vh} : Rect{cb_rect.x, cb_rect.y, std::max(cb_rect.w, 0.0f), std::max(cb_rect.h, 0.0f)};
             const ComputedStyle& own = style_of(item.node);
+            const bool in_area = block == item.parent_box && block->grid_tracks;
+            if (in_area) whole = grid_area_of(*block, own, whole);
             const bool anchored = own.anchor && own.anchor->places();
             if (anchored && !std::exchange(anchors_known, true)) find_anchors(block ? *block : *item.parent_box, is_fixed_pass && !block, anchors);
             // Without a try that fits it is the first one
@@ -7285,8 +7318,8 @@ struct LayoutCtx {
                     const AlignItems al = used_align(plain_align(self != AlignItems::Auto ? self : items), 0.0f);
                     return al == AlignItems::Center ? space * 0.5f : al == AlignItems::FlexEnd ? space : 0.0f;
                 };
-                Rect area = pbox.content_box;
-                if (pbox.style->position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
+                Rect area = in_area ? whole : pbox.content_box;
+                if (!in_area && pbox.style->position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
                     area = {area.x - pbox.pad_l, area.y - pbox.pad_t, area.w + pbox.pad_l + pbox.pad_r, area.h + pbox.pad_t + pbox.pad_b};
                 if (auto_x) {
                     const AlignItems al = justify_at(plain_align(ost.justify_self != AlignItems::Auto ? ost.justify_self : pbox.style->justify_items), 0.0f, pbox.style->direction == Direction::Rtl);

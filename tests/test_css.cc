@@ -2171,6 +2171,27 @@ void test_boxes_right_to_left() {
     if (out != want) std::fprintf(stderr, "boxes: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
 }
 
+// CSS Grid 9: the lines of an absolute box give its containing block; places of Chromium
+void test_absolute_in_grid_area() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;width:500px;font:16px/20px Arial}div{display:grid;position:relative;grid-template:20px 30px/100px [m] 50px [n] 60px;gap:5px 10px;padding:3px 4px 5px 6px;border:1px solid;margin-bottom:5px}i{position:absolute}.f{inset:0}.s{width:10px;height:5px}</style>
+<div><i class=f style="grid-column:2/3"></i><i class=f style="grid-column:2"></i><i class=f style="grid-column:auto/2"></i><i class=f style="grid-column:m/n;grid-row:2"></i><i class=f style="grid-area:1/1/2/3"></i></div>
+<div><i class=f style="grid-column:3/1"></i><i class=f style="grid-column:2/2"></i><i class=f style="grid-column:7/9"></i><i class=f style="grid-column:2/9"></i><i class=f style="grid-column:span 2/4"></i><i class=f style="grid-column:2/span 2"></i><i class=f style="grid-column:span 2"></i><i class=f style="grid-column:-2/-1"></i><i class=f style="grid-column:4"></i><i class=f style="grid-row:1/2"></i></div>
+<div><i class=s style="grid-column:2/4"></i><i class=s style="grid-area:2/2/3/3;justify-self:end;align-self:end"></i><i class=s style="grid-area:2/2/3/3;place-self:center"></i><i class=s style="grid-column:2;left:3px"></i><i class=s style="grid-area:2/2/3/3;right:3px;bottom:2px"></i><i class=s style="grid-column:2/3;width:50%;height:100%"></i></div>
+<div style="grid-template-areas:'a b b' 'c b b';justify-content:end;align-content:center;height:100px"><i class=f style="grid-area:b"></i><i class=f style="grid-area:c"></i><i class=f style="grid-column:b-start"></i><i class=f style="grid-area:zz"></i></div>
+<div dir=rtl><i class=f style="grid-column:2/3"></i><i class=f style="grid-column:2"></i><i class=s style="grid-column:1/2"></i><i class=s style="grid-column:2/4;justify-self:end"></i></div>
+<div style="position:static"><i class=s style="grid-area:2/2/3/3"></i></div>
+<div><section style="display:grid;grid-template-columns:subgrid;grid-column:2/4;position:relative"><i class=f style="grid-column:2/3"></i></section></div>
+<div style="grid-auto-rows:15px;grid-auto-columns:25px"><b style="grid-area:4/5"></b><i class=f style="grid-area:3/4/5/6"></i></div>
+<div><i style="grid-column:2/3;padding:0 3px">a b c d e f g h i j</i></div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('i')].map((e,n)=>{const r=e.getBoundingClientRect(),p=e.closest('div').getBoundingClientRect();return [r.x-p.x,r.y-p.y,r.width,r.height].map(v=>+v.toFixed(1)).join()}).join(' '))_", &out, &err));
+    const std::string want = "117,1,50,63 117,1,382,63 1,1,106,63 117,29,50,35 7,4,160,20 7,1,160,63 117,1,50,63 1,1,498,63 117,1,382,63 117,1,120,63 117,1,120,63 1,1,498,63 177,1,60,63 237,1,262,63 1,4,498,20 117,1,10,5 157,54,10,5 137,41.5,10,5 120,1,10,5 154,52,10,5 117,1,25,63 375,26.5,120,55 265,51.5,100,30 375,1,50,108 1,1,498,108 335,1,50,63 1,1,384,63 485,1,10,5 265,1,10,5 7,4,10,5 177,4,60,20 247,64,60,35 117,1,50,60";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "areas: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9834,6 +9855,7 @@ void run_css_tests() {
     test_line_order();
     test_static_positions_rtl();
     test_boxes_right_to_left();
+    test_absolute_in_grid_area();
     test_text_direction();
     test_space_kerning();
     test_anchors();

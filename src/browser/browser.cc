@@ -2173,7 +2173,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (painted_property_text(st, prop, rendered ? &whole : nullptr, absolute, out)) return true;
         if (tracks) {
             const bool rows = prop == "grid-template-rows";
-            out = grid_tracks_text(st, rows, !box || !box->grid_tracks ? nullptr : rows ? &box->grid_tracks->second : &box->grid_tracks->first);
+            out = grid_tracks_text(st, rows, !box || !box->grid_tracks ? nullptr : rows ? &box->grid_tracks->rows : &box->grid_tracks->cols);
             return true;
         }
         if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(used_line_height(st, _fonts)); return true; }
