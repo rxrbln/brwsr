@@ -153,8 +153,10 @@ bool has_plain_number(std::string_view v) {
 
 #ifndef BRWSR_KRNL
 thread_local bool g_unitless_px = false;
+thread_local float g_final_font_px = -1.0f; // of the element, when `font` runs again for its other parts
 #else
 bool g_unitless_px = false;
+float g_final_font_px = -1.0f;
 #endif
 
 // CSS Viewport 1: what lengths are multiplied with that do not come from the font of the element
@@ -3191,7 +3193,7 @@ void parse_font(ComputedStyle& st, const ComputedStyle* parent, std::string_view
     const float old_size = st.font_size;
     const bool old_absolute = st.font_size_absolute;
     if (!parse_font_size(st, t, parent_px, root_px, vw, vh)) return;
-    if (!set_line_height(st, line_height, st.font_size, root_px, vw, vh)) {
+    if (!set_line_height(st, line_height, g_final_font_px >= 0.0f ? g_final_font_px : st.font_size, root_px, vw, vh)) {
         st.font_size = old_size;
         st.font_size_absolute = old_absolute;
         return;
@@ -6387,8 +6389,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         auto apply_rest = [&](ComputedStyle& s, const ComputedStyle* par, const Declaration& d, float par_font, std::string* content) {
             const float size = s.font_size;
             const bool absolute = s.font_size_absolute;
+            if (d.prop_id == PropId::Font) g_final_font_px = size;
             apply_decl(s, par, d.prop_id, d.value, par_font, root_font, vw, vh, content, &budget);
             if (d.prop_id != PropId::Font) return;
+            g_final_font_px = -1.0f;
             s.font_size = size;
             s.font_size_absolute = absolute;
         };
