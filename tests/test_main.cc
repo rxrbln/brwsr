@@ -115,6 +115,22 @@ void test_url() {
     Url r3 = Url::resolve(u, "//cdn.example.org/app.js");
     CHECK(r3.str() == "https://cdn.example.org/app.js");
 
+    // Empty segments, dots, line breaks and backslashes, as in Chromium
+    const struct { const char *rel, *base, *want; } kPaths[] = {
+        {"http://h/a//b", "http://z/", "http://h/a//b"}, {"http://h/a/https://x/y", "http://z/", "http://h/a/https://x/y"}, {"//x//y", "http://h/a/b", "http://x//y"},
+        {"/a//b/../c", "http://h/", "http://h/a//c"}, {"/a//../c", "http://h/", "http://h/a/c"}, {"/a//../../c", "http://h/", "http://h/c"},
+        {"x//y", "http://h/a//b/c", "http://h/a//b/x//y"}, {"../x", "http://h/a//b", "http://h/a/x"}, {"../../x", "http://h/a//b", "http://h/x"},
+        {".//x", "http://h/a/b", "http://h/a//x"}, {"http://h//", "http://z/", "http://h//"}, {"http://h//..", "http://z/", "http://h/"},
+        {"http://h/a/.//b", "http://z/", "http://h/a//b"}, {"http://h/a/%2e%2e//b", "http://z/", "http://h//b"}, {"?q=//x", "http://h/a//b", "http://h/a//b?q=//x"},
+        {"http://h/a//./b/..", "http://z/", "http://h/a//"}, {"/tmp/../x/./y", "file:///a", "file:///x/y"}, {"http://h/a/...", "http://h", "http://h/a/..."},
+        {"http://h/a/.%2E", "http://h", "http://h/"}, {"http://h/.", "http://h", "http://h/"}, {"http://h/a\nb", "http://h", "http://h/ab"},
+        {"a\n\tb", "http://h/", "http://h/ab"}, {"http:\\\\h\\a", "http://h/", "http://h/a"}};
+    for (const auto& t : kPaths) {
+        const std::string got = Url::resolve(Url::parse(t.base), t.rel).str();
+        if (got != t.want) std::fprintf(stderr, "  %s on %s got: %s\n", t.rel, t.base, got.c_str());
+        CHECK(got == t.want);
+    }
+
     Url d = Url::parse("data:text/plain;base64,SGVsbG8=");
     CHECK(d.valid && d.scheme == "data");
 }
@@ -3444,10 +3460,12 @@ void test_deferred_nav_cookies_and_vstack() {
     }
 #endif
 
-    // 5. Security hardening checks: URL CRLF rejection, TLD cookie poisoning rejection,
+    // 5. Security hardening checks: URL CRLF removal, TLD cookie poisoning rejection,
     //    http->Secure cookie rejection, Wasm stack underflow trap, HTML depth cap
     {
-        CHECK(!brwsr::Url::parse("https://example.com/a\r\nX-Evil: 1").valid);
+        // URL Standard 4.4: line breaks are taken out of an address, so that none gets into a request
+        const brwsr::Url broken = brwsr::Url::parse("https://example.com/a\r\nX-Evil: 1");
+        CHECK(broken.valid && broken.path == "/aX-Evil:%201" && broken.str().find_first_of("\r\n") == std::string::npos);
         brwsr::HttpClient http;
         brwsr::Url u_http = brwsr::Url::parse("http://evil.com/");
         brwsr::Url u_other_com = brwsr::Url::parse("https://victim.com/");

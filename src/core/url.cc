@@ -6,6 +6,7 @@
 #include "core/idna.h"
 #include "core/str.h"
 
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -13,30 +14,54 @@ namespace brwsr {
 
 namespace {
 
+// WHATWG URL 4.4: dots are taken out, also as %2e; empty segments stay
 std::string normalize_path(std::string_view raw) {
     std::vector<std::string_view> segs;
-    bool trailing_slash = !raw.empty() && raw.back() == '/';
-    size_t i = 0, n = raw.size();
-    while (i < n) {
-        while (i < n && raw[i] == '/') ++i;
-        size_t start = i;
-        while (i < n && raw[i] != '/') ++i;
-        if (i == start) break;
-        std::string_view seg = raw.substr(start, i - start);
-        if (seg == ".") continue;
-        if (seg == "..") {
-            if (!segs.empty()) segs.pop_back();
-            continue;
+    if (raw.starts_with("/")) raw.remove_prefix(1);
+    const auto dots = [](std::string_view seg) { // how many, if there is nothing else
+        int n = 0;
+        for (; !seg.empty() && n < 3; ++n) {
+            if (seg[0] != '.' && !ascii_istarts_with(seg, "%2e")) return 0;
+            seg.remove_prefix(seg[0] == '.' ? 1 : 3);
         }
-        segs.push_back(seg);
+        return n;
+    };
+    for (bool last = false; !last;) {
+        const size_t end = raw.find('/');
+        last = end == std::string_view::npos;
+        const std::string_view seg = raw.substr(0, end);
+        if (!last) raw.remove_prefix(end + 1);
+        const int n = dots(seg);
+        if (n != 1 && n != 2) { segs.push_back(seg); continue; }
+        if (n == 2 && !segs.empty()) segs.pop_back();
+        if (last) segs.push_back({});
     }
-    std::string out = "/";
-    for (size_t k = 0; k < segs.size(); ++k) {
-        if (k) out.push_back('/');
-        out.append(segs[k]);
-    }
-    if (trailing_slash && out.size() > 1) out.push_back('/');
+    std::string out;
+    for (std::string_view seg : segs) out.append("/").append(seg);
     return out;
+}
+
+// WHATWG URL 4.4: tabs and line breaks do not count, wherever they are
+std::string_view without_breaks(std::string_view s, std::string& buf) {
+    if (s.find_first_of("\t\n\r") == std::string_view::npos) return s;
+    std::string t;
+    for (char c : s) if (c != '\t' && c != '\n' && c != '\r') t.push_back(c);
+    buf = std::move(t);
+    return buf;
+}
+
+bool is_special(std::string_view scheme) {
+    return scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp" || scheme == "file";
+}
+
+// A backslash before the query is a slash in the special schemes
+std::string_view with_slashes(std::string_view s, std::string& buf) {
+    const size_t end = std::min(s.find_first_of("?#"), s.size());
+    if (s.substr(0, end).find('\\') == std::string_view::npos) return s;
+    std::string t(s);
+    std::replace(t.begin(), t.begin() + static_cast<std::ptrdiff_t>(end), '\\', '/');
+    buf = std::move(t);
+    return buf;
 }
 
 uint16_t default_port(std::string_view scheme) {
@@ -180,7 +205,8 @@ std::string encode_query(std::string_view query, std::string_view scheme, Encodi
 
 Url Url::parse(std::string_view input, Encoding query_encoding) {
     Url u;
-    std::string_view s = trim_view(input);
+    std::string unbroken, slashed;
+    std::string_view s = without_breaks(trim_view(input), unbroken);
     if (s.empty()) return u;
 
     // Bare local file path convenience
@@ -199,6 +225,7 @@ Url Url::parse(std::string_view input, Encoding query_encoding) {
     }
     u.scheme = ascii_lower(s.substr(0, colon));
     std::string_view rest = s.substr(colon + 1);
+    if (is_special(u.scheme)) rest = with_slashes(rest, slashed);
 
     // Strip fragment first (except data: where # may be in raw content only after?)
     if (u.scheme != "data") {
@@ -251,8 +278,7 @@ Url Url::parse(std::string_view input, Encoding query_encoding) {
             } else {
                 name = auth;
             }
-            const bool special = u.scheme == "http" || u.scheme == "https" || u.scheme == "ws" || u.scheme == "wss" || u.scheme == "ftp" || u.scheme == "file";
-            u.host = special ? host_to_ascii(percent_decode(name)) : ascii_lower(name);
+            u.host = is_special(u.scheme) ? host_to_ascii(percent_decode(name)) : ascii_lower(name);
             if (u.host.empty() && !name.empty()) return u;
         }
     }
@@ -276,13 +302,15 @@ Url Url::parse(std::string_view input, Encoding query_encoding) {
 }
 
 Url Url::resolve(const Url& base, std::string_view relative) {
-    std::string_view rel = trim_view(relative);
+    std::string unbroken, slashed;
+    std::string_view rel = without_breaks(trim_view(relative), unbroken);
     if (rel.empty()) return base;
 
     Url parsed = parse(rel, base.query_encoding);
     if (parsed.valid && rel.find(':') != std::string_view::npos && rel[0] != '/') return parsed;
     if (!base.valid) return parsed;
 
+    if (is_special(base.scheme)) rel = with_slashes(rel, slashed);
     // Protocol-relative //host/path
     if (rel.size() >= 2 && rel[0] == '/' && rel[1] == '/') {
         return parse(base.scheme + ":" + std::string(rel), base.query_encoding);
