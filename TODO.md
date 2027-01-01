@@ -37,6 +37,9 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] Some programs of the random test reach the time limit, 5 of 600; one cause is known (section 3).
 
 ### Drawing
+- [ ] **Drawing on the GPU.** SVG, its filters and the tiles of the page are drawn by the CPU and uploaded. Goal: each effect written once as a shader, run by OpenGL where the driver can do it, else by krnl's shader front end and rivr as machine code, else in plain C++. Generic code goes to `krnl/lib/gfx`. [checked] 1280x744 in software: a blurred SVG of which one circle moves takes 120 ms a frame, 28 ms in Chromium; 1,000 shapes 17 ms.
+- [ ] [checked] A script that sets `style.transform` on an `<svg>` makes it draw all of its content again (20 ms a frame for 1,000 shapes); by `@keyframes` or on an element around it under 2 ms. `hash_svg_tree()` takes in the whole attribute.
+- [ ] Filters convert sRGB to linear light with `powf` for each pixel, 18 % of a blur.
 - [ ] Arabic text takes three times as long as Latin text to load: 0.23 s against 0.08 s for 40,000 words (new code, [fix written] for the joined letters themselves).
 - [ ] A backdrop blur that reaches more than 512 px can leave old pixels at the edges of tiles after a change.
 - [ ] Four nested filter groups of 2000x2000 px need about 1 GB.
