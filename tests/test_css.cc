@@ -3810,6 +3810,45 @@ void test_offsets_by_percentages() {
 63 0 6 10 20)_");
 }
 
+// CSS Scoping 3.2.3; the answers are those of Chromium
+void test_slots_in_slots() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}</style>
+<div id=a></div><div id=b></div><div id=c></div><div id=d></div>
+<script>
+customElements.define('x-in',class extends HTMLElement{constructor(){super();this.attachShadow({mode:'open'}).innerHTML=this.getAttribute('s')}});
+function mk(host,outer,inner,light){const e=document.createElement('div');e.innerHTML=light;const r=e.attachShadow({mode:'open'});r.innerHTML=outer;for(const x of r.querySelectorAll('x-in'))x.shadowRoot.innerHTML=inner;host.append(e);return e}
+mk(a,'<x-in><slot name=t></slot></x-in>','<style>slot::slotted(:not(b)){display:none}</style><slot></slot>','<b slot=t>b</b><i slot=t>i</i>');
+mk(b,'<style>b{color:red}</style><x-in><slot name=t></slot></x-in>','<style>::slotted(*){color:rgb(1,2,3);margin-left:5px}slot::slotted(slot){color:rgb(9,9,9);padding-left:3px}</style><slot></slot>','<b slot=t>b</b>');
+mk(c,'<x-in><slot name=t><u>fallback</u></slot></x-in>','<style>::slotted(*){letter-spacing:3px}::slotted(u){display:block}</style><slot></slot>','text');
+mk(d,'<x-in><slot name=t style="display:block"></slot></x-in>','<style>::slotted(*){border:2px solid;color:rgb(4,5,6)}</style><slot></slot>','<b slot=t>b</b>');
+</script>)_",
+        R"_((()=>{const o=[];const walk=(r,p)=>{for(const e of r.children){if(e.tagName!='STYLE'&&e.tagName!='SCRIPT'){const s=getComputedStyle(e);o.push(o.length+' '+p+e.tagName+' '+[s.display,s.color,s.marginLeft,s.paddingLeft,s.letterSpacing,s.borderTopWidth].join(' '))}if(e.shadowRoot)walk(e.shadowRoot,p+'#');walk(e,p+'.')}};walk(document.body,'');return o.join('\n')})())_", R"_(0 DIV block rgb(0, 0, 0) 0px 0px normal 0px
+1 .DIV block rgb(0, 0, 0) 0px 0px normal 0px
+2 .#X-IN inline rgb(0, 0, 0) 0px 0px normal 0px
+3 .##SLOT contents rgb(0, 0, 0) 0px 0px normal 0px
+4 .#.SLOT contents rgb(0, 0, 0) 0px 0px normal 0px
+5 ..B inline rgb(0, 0, 0) 0px 0px normal 0px
+6 ..I none rgb(0, 0, 0) 0px 0px normal 0px
+7 DIV block rgb(0, 0, 0) 0px 0px normal 0px
+8 .DIV block rgb(0, 0, 0) 0px 0px normal 0px
+9 .#X-IN inline rgb(0, 0, 0) 0px 0px normal 0px
+10 .##SLOT contents rgb(0, 0, 0) 0px 0px normal 0px
+11 .#.SLOT contents rgb(0, 0, 0) 0px 0px normal 0px
+12 ..B inline rgb(1, 2, 3) 5px 0px normal 0px
+13 DIV block rgb(0, 0, 0) 0px 0px normal 0px
+14 .DIV block rgb(0, 0, 0) 0px 0px normal 0px
+15 .#X-IN inline rgb(0, 0, 0) 0px 0px normal 0px
+16 .##SLOT contents rgb(0, 0, 0) 0px 0px normal 0px
+17 .#.SLOT contents rgb(0, 0, 0) 0px 0px normal 0px
+18 .#..U inline rgb(0, 0, 0) 0px 0px normal 0px
+19 DIV block rgb(0, 0, 0) 0px 0px normal 0px
+20 .DIV block rgb(0, 0, 0) 0px 0px normal 0px
+21 .#X-IN inline rgb(0, 0, 0) 0px 0px normal 0px
+22 .##SLOT contents rgb(0, 0, 0) 0px 0px normal 0px
+23 .#.SLOT block rgb(0, 0, 0) 0px 0px normal 0px
+24 ..B inline rgb(4, 5, 6) 0px 0px normal 2px)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11834,6 +11873,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_slots_in_slots();
     test_offsets_by_percentages();
     test_boxes_beside_floats();
     test_content_of_low_buttons();

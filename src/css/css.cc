@@ -3532,6 +3532,8 @@ bool matches_slotted_selector(const Node* slotted_node, const Node* slot_node,
                               std::string_view doc_hash) {
     if (!slotted_node || !slotted_node->is_element() || !slot_node || sel.parts.empty()) return false;
     if (sel.parts.back().pseudo_element != PseudoElement::Slotted) return false;
+    // CSS Scoping 3.2.3: the nodes after flattening, so what is in a <slot> and not that itself
+    if (slotted_node->tag == "slot" && slotted_node->tree_root()->shadow_host) return false;
     return match_from(slot_node, sel, sel.parts.size() - 1, PseudoElement::Slotted,
                       {shadow_host, doc_hash, nullptr, slotted_node}) == Match::Yes;
 }
