@@ -2692,6 +2692,18 @@ void test_sticky() {
     CHECK(all == "50 900 30 ,x|10 35 30 h,x|0 35 30 h,x|-220 35 30 ,x");
 }
 
+// A point belongs to the box that is painted last: z-index: 0 and auto are one layer
+void test_hit_order() {
+    Browser b(400, 300, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0 } div, p { position: absolute; left: 0; margin: 0; width: 40px; height: 20px }</style>
+        <div id=a style="top: 0; z-index: 0"></div><div id=b style="top: 0"></div><div id=c style="top: 30px"></div><div id=d style="top: 30px; z-index: 0"></div>
+        <div id=e style="top: 60px; z-index: 1"></div><div id=f style="top: 60px; z-index: 0"></div><div id=g style="top: 60px; opacity: .9"></div>
+        <div id=h style="top: 90px; z-index: -1"></div><p id=i style="top: 90px"></p>)", Url::parse("https://order.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[5, 35, 65, 95].map(y => document.elementFromPoint(5, y).id).join()", &out, &err) && out == "b,d,e,i");
+}
+
 // A declaration with an unknown keyword is dropped, the one before it stays
 void test_unknown_keywords() {
     Styled p("#a { white-space: pre-wrap; white-space: -moz-pre-wrap !important; float: right; float: middle; clear: both; clear: all; visibility: hidden; visibility: maybe }"
@@ -6289,6 +6301,7 @@ void run_css_tests() {
     test_builtin_sheet();
     test_generated_items();
     test_overflow_wrap();
+    test_hit_order();
     test_unknown_keywords();
     test_floats_in_lines();
     test_flex_column_lines();

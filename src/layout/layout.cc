@@ -8067,11 +8067,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         root_box->box_index = std::make_unique<std::unordered_map<const Node*, const LayoutBox*>>();
         auto& bidx = *root_box->box_index;
         bidx.reserve(styles.size());
-        auto layer_rank = [](const LayoutBox* b) -> int {
-            const bool pos = (b->style.position != Position::Static);
-            if (pos && !b->style.z_index_auto) return (b->style.z_index < 0) ? -1 : 2;
-            return pos ? 1 : 0;
-        };
+        const auto flex_order = [](const LayoutBox& b) { return b.style.position == Position::Absolute || b.style.position == Position::Fixed ? 0 : b.style.order; };
         std::function<void(LayoutBox&)> finalize_box = [&](LayoutBox& b) {
             if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
             b.attach_fill_images(images);
@@ -8086,50 +8082,23 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
             bool need_sort = false;
             const bool pfg = (b.style.display == Display::Flex || b.style.display == Display::InlineFlex ||
                               b.style.display == Display::Grid || b.style.display == Display::InlineGrid);
-            int prev_rank = -100, prev_z = 0, prev_ord = 0;
-            uint32_t prev_dom = 0;
             for (size_t i = 0; i < b.children.size(); ++i) {
                 LayoutBox& ch = *b.children[i];
                 ch.parent = &b;
                 finalize_box(ch);
-                if (b.children.size() > 1 && !need_sort) {
-                    int r = layer_rank(&ch);
-                    int z = (r == 2 || r == -1) ? ch.style.z_index : 0;
-                    int o = pfg ? ((ch.style.position == Position::Absolute || ch.style.position == Position::Fixed) ? 0 : ch.style.order) : 0;
-                    if (i > 0) {
-                        // Must be monotonically non-decreasing in BOTH hit-test order and paint order
-                        if (r < prev_rank ||
-                            (r == prev_rank && (r == 2 || r == -1) && z < prev_z) ||
-                            (pfg && o < prev_ord) ||
-                            ((!pfg || o == prev_ord) && ch.dom_order < prev_dom)) {
-                            need_sort = true;
-                        }
-                    }
-                    prev_rank = r;
-                    prev_z = z;
-                    prev_ord = o;
-                    prev_dom = ch.dom_order;
-                }
+                if (i == 0 || need_sort) continue;
+                const LayoutBox& prev = *b.children[i - 1];
+                const int o = pfg ? flex_order(ch) : 0, before = pfg ? flex_order(prev) : 0;
+                need_sort = o != before ? o < before : ch.dom_order < prev.dom_order;
             }
             b.children_need_sort = need_sort;
-            if (need_sort) {
+            if (need_sort) { // the order of painting, backwards; layers are sorted where they are collected
                 auto ho = std::make_unique<std::vector<uint32_t>>(b.children.size());
                 for (size_t i = 0; i < b.children.size(); ++i) (*ho)[i] = static_cast<uint32_t>(i);
                 std::stable_sort(ho->begin(), ho->end(), [&](uint32_t a, uint32_t c) {
-                    const LayoutBox* ba = b.children[a].get();
-                    const LayoutBox* bc = b.children[c].get();
-                    int ra = layer_rank(ba), rc = layer_rank(bc);
-                    if (ra != rc) return ra > rc;
-                    if (ra == 2 || ra == -1) {
-                        if (ba->style.z_index != bc->style.z_index) return ba->style.z_index > bc->style.z_index;
-                    }
-                    if (pfg) {
-                        int oa = (ba->style.position == Position::Absolute || ba->style.position == Position::Fixed) ? 0 : ba->style.order;
-                        int oc = (bc->style.position == Position::Absolute || bc->style.position == Position::Fixed) ? 0 : bc->style.order;
-                        if (oa != oc) return oa > oc;
-                    }
-                    if (ba->dom_order != bc->dom_order) return ba->dom_order > bc->dom_order;
-                    return a > c;
+                    const LayoutBox &ba = *b.children[a], &bc = *b.children[c];
+                    if (const int oa = pfg ? flex_order(ba) : 0, oc = pfg ? flex_order(bc) : 0; oa != oc) return oa > oc;
+                    return ba.dom_order != bc.dom_order ? ba.dom_order > bc.dom_order : a > c;
                 });
                 b.hit_order = std::move(ho);
             }
