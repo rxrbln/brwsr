@@ -28,7 +28,7 @@
 #ifndef RIVR_JS_WASM
 #include "js/wasm.h"
 #endif
-#include "net/user_agent.h"
+#include "core/defaults.h"
 #include "net/webcrypto.h"
 #include "net/websocket.h"
 #include "abi/endian.h"
@@ -9497,7 +9497,7 @@ R"JS(
   G.Lock = Lock;
   G.LockManager = LockManager;
   const _navLocks = new LockManager();
-  const _navLanguages = Object.freeze(['en-US', 'en']);
+  const _navLanguages = Object.freeze(')JS" BRWSR_LANGUAGES R"JS('.split(','));
   const _navPlugins = [];
   const _navMimeTypes = [];
   // Nobody is asked: what the browser can not do is denied
@@ -9586,7 +9586,7 @@ R"JS(
   const _chromeMajor = / Chrome\/(\d+)/.exec(_ua);
   const _navUaData = {
     brands: _chromeMajor ? _uaBrands(+_chromeMajor[1]) : Object.freeze([]),
-    mobile: / Mobile /.test(_ua), platform: _coarse ? 'Android' : ')JS" BRWSR_UADATA_PLATFORM R"JS(',
+    mobile: / Mobile /.test(_ua), platform: _coarse ? ')JS" BRWSR_MOBILE_UADATA_PLATFORM R"JS(' : ')JS" BRWSR_UADATA_PLATFORM R"JS(',
     getHighEntropyValues() { return Promise.resolve({ brands: this.brands, mobile: this.mobile, platform: this.platform }); },
     toJSON() { return { brands: this.brands, mobile: this.mobile, platform: this.platform }; }
   };
@@ -9595,16 +9595,16 @@ R"JS(
     appName: { get() { return 'Netscape'; }, enumerable: true, configurable: true },
     appVersion: { get() { return _ua.slice(8); }, enumerable: true, configurable: true },
     vendor: { get() { return _navVendor; }, enumerable: true, configurable: true },
-    language: { get() { return 'en-US'; }, enumerable: true, configurable: true },
+    language: { get() { return _navLanguages[0]; }, enumerable: true, configurable: true },
     languages: { get() { return _navLanguages; }, enumerable: true, configurable: true },
-    platform: { get() { return _coarse ? 'Linux armv8l' : ')JS" BRWSR_NAVIGATOR_PLATFORM R"JS('; }, enumerable: true, configurable: true },
+    platform: { get() { return _coarse ? ')JS" BRWSR_MOBILE_NAVIGATOR_PLATFORM R"JS(' : ')JS" BRWSR_NAVIGATOR_PLATFORM R"JS('; }, enumerable: true, configurable: true },
     onLine: { get() { return true; }, enumerable: true, configurable: true },
     cookieEnabled: { get() { return true; }, enumerable: true, configurable: true },
     doNotTrack: { get() { return null; }, enumerable: true, configurable: true },
     maxTouchPoints: { get() { return _coarse ? 5 : 0; }, enumerable: true, configurable: true },
     webdriver: { get() { return false; }, enumerable: true, configurable: true },
-    hardwareConcurrency: { get() { return 4; }, enumerable: true, configurable: true },
-    deviceMemory: { get() { return 8; }, enumerable: true, configurable: true },
+    hardwareConcurrency: { get() { return )JS" BRWSR_CPU_CORES R"JS(; }, enumerable: true, configurable: true },
+    deviceMemory: { get() { return )JS" BRWSR_MEMORY_GB R"JS(; }, enumerable: true, configurable: true },
     plugins: { get() { return _navPlugins; }, enumerable: true, configurable: true },
     mimeTypes: { get() { return _navMimeTypes; }, enumerable: true, configurable: true },
     clipboard: { get() { return _clipboardObj; }, enumerable: true, configurable: true },
@@ -12931,7 +12931,7 @@ R"JS(
           if (s.startsWith('-')) { parts.push({ type: 'minusSign', value: '-' }); s = s.slice(1); }
           else if (s.startsWith('+')) { parts.push({ type: 'plusSign', value: '+' }); s = s.slice(1); }
           if (s === '\u221e') { parts.push({ type: 'infinity', value: '\u221e' }); return parts; }
-          const lang = String(opts.locale || 'en').split('-')[0].toLowerCase();
+          const lang = String(opts.locale || ')JS" BRWSR_LANGUAGE R"JS(').split('-')[0].toLowerCase();
           const euroSep = ['de','es','it','pt','nl','da'].indexOf(lang) >= 0;
           const spaceSep = ['fr','ru','fi','sv','pl'].indexOf(lang) >= 0;
           const grpSep = euroSep ? '.' : (spaceSep ? ' ' : ',');
@@ -13009,7 +13009,7 @@ R"JS(
         G.Intl.DateTimeFormat.prototype.formatToParts = function(date) {
           const str = this.format(date);
           const opts = this.resolvedOptions ? this.resolvedOptions() : {};
-          const lang = String(opts.locale || 'en').split('-')[0].toLowerCase();
+          const lang = String(opts.locale || ')JS" BRWSR_LANGUAGE R"JS(').split('-')[0].toLowerCase();
           const wkRe = /^(Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sun|Mon|Tue|Wed|Thu|Fri|Sat)\b/;
           const monRe = /^(January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/;
           const parts = [];

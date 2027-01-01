@@ -8,7 +8,7 @@
 #include "net/quic.h"
 #include "net/security.h"
 #include "net/tls.h"
-#include "net/user_agent.h"
+#include "core/defaults.h"
 
 #include <cstdint>
 #include <deque>

@@ -370,13 +370,13 @@ std::string sanitize_tsv_field(std::string_view s) {
 std::string default_config_dir() {
 #ifdef _WIN32
     if (const char* local = std::getenv("LOCALAPPDATA"); local && *local)
-        return std::string(local) + "/brwsr";
+        return std::string(local) + "/" BRWSR_NAME;
 #endif
     if (const char* xdg = std::getenv("XDG_CONFIG_HOME"); xdg && xdg[0]) {
-        return std::string(xdg) + "/brwsr";
+        return std::string(xdg) + "/" BRWSR_NAME;
     }
     if (const char* home = std::getenv("HOME"); home && home[0]) {
-        return std::string(home) + "/.config/brwsr";
+        return std::string(home) + "/.config/" BRWSR_NAME;
     }
     return {};
 }
@@ -509,7 +509,7 @@ Browser::Browser(int width, int height, bool headless, DeviceProfile profile,
     init_rivr_media_jit();
     _dpr = (profile == DeviceProfile::Desktop) ? 1.0f : 2.0f;
     _sw.resize(_w, _h);
-    _tabs.push_back(TabState{Url::parse("about:home"), "New Tab", {}, {}, -1, 0.0f, 0.0f, 1.0f});
+    _tabs.push_back(TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, 1.0f});
     _active_tab = 0;
 #ifndef BRWSR_KRNL
     _download_dir = default_download_dir();
@@ -830,8 +830,8 @@ ViewTransform Browser::view_transform() const {
 }
 
 std::string Browser::window_title() const {
-    if (const std::string title = _doc ? _doc->title() : std::string(); !title.empty()) return title + " — brwsr";
-    return "brwsr";
+    if (const std::string title = _doc ? _doc->title() : std::string(); !title.empty()) return title + " — " BRWSR_NAME;
+    return BRWSR_NAME;
 }
 
 std::string Browser::cursor() const {
@@ -11129,7 +11129,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                 float px = std::min(static_cast<float>(_w) - plus_w - 4.0f,
                                     6.0f + static_cast<float>(ntabs) * (tab_w + 3.0f));
                 if (ev.button == 0 && ev.x >= static_cast<int>(px) && ev.x <= static_cast<int>(px + plus_w)) {
-                    new_tab("about:home", true);
+                    new_tab(kHomePage, true);
                 }
             }
             return;
@@ -11181,7 +11181,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
             }
             if (show_inline_plus) {
                 if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
-                    new_tab("about:home", true);
+                    new_tab(kHomePage, true);
                     return;
                 }
                 rx += 34.0f;
@@ -11972,7 +11972,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::CharT) {
-            new_tab("about:home", true);
+            new_tab(kHomePage, true);
             return;
         }
         if (ev.ctrl && ev.key == KeyCode::CharW) {
@@ -12683,7 +12683,7 @@ std::string Browser::tab_label(size_t index) const {
     const std::string title = active && _doc ? _doc->title() : t.title;
     if (!title.empty()) return title;
     const Url& u = active ? _current_url : t.url;
-    return !u.valid ? "New Tab" : u.host.empty() ? u.str() : u.host;
+    return !u.valid ? kNewTabTitle : u.host.empty() ? u.str() : u.host;
 }
 
 void Browser::save_active_tab_state() {
@@ -12724,9 +12724,9 @@ int Browser::new_tab(std::string_view url, bool switch_to, const RequestPolicy& 
     save_active_tab_state();
     const bool had_bar = show_tab_bar();
     std::string target = trim(url);
-    if (target.empty()) target = "about:home";
+    if (target.empty()) target = kHomePage;
     Url u = Url::parse(target);
-    if (!u.valid) u = Url::parse("about:home");
+    if (!u.valid) u = Url::parse(kHomePage);
 
     TabState nt;
     nt.url = u;
@@ -12762,11 +12762,11 @@ void Browser::close_tab(int index) {
     if (index < 0 || index >= static_cast<int>(_tabs.size())) return;
 
     if (_tabs.size() == 1) {
-        _tabs[0] = TabState{Url::parse("about:home"), "New Tab", {}, {}, -1, 0.0f, 0.0f, _base_zoom};
+        _tabs[0] = TabState{Url::parse(kHomePage), kNewTabTitle, {}, {}, -1, 0.0f, 0.0f, _base_zoom};
         _active_tab = 0;
         _history.clear();
         _history_idx = -1;
-        navigate("about:home", true);
+        navigate(kHomePage, true);
         _dirty_chrome = true;
         return;
     }
@@ -12790,9 +12790,9 @@ void Browser::close_tab(int index) {
         _history = target.history;
         _history_idx = target.history_idx;
         if (!target.html_cache.empty()) {
-            load_html(target.html_cache, target.url.valid ? target.url : Url::parse("about:home"), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, history_policy().referrer);
+            load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, history_policy().referrer);
         } else {
-            navigate(target.url.valid ? target.url.str() : "about:home", false, target.nav_policy);
+            navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy);
         }
         if (target.zoom > 0.0f) {
             _zoom = _target_zoom = std::clamp(target.zoom, _zoom_min, _zoom_max);
@@ -12812,9 +12812,9 @@ void Browser::switch_tab(int index) {
     _history = target.history;
     _history_idx = target.history_idx;
     if (!target.html_cache.empty()) {
-        load_html(target.html_cache, target.url.valid ? target.url : Url::parse("about:home"), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, history_policy().referrer);
+        load_html(target.html_cache, target.url.valid ? target.url : Url::parse(kHomePage), {}, ReferrerPolicy::StrictOriginWhenCrossOrigin, target.encoding, history_policy().referrer);
     } else {
-        navigate(target.url.valid ? target.url.str() : "about:home", false, target.nav_policy);
+        navigate(target.url.valid ? target.url.str() : kHomePage, false, target.nav_policy);
     }
     if (target.zoom > 0.0f) {
         _zoom = _target_zoom = std::clamp(target.zoom, _zoom_min, _zoom_max);

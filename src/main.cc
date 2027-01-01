@@ -73,14 +73,14 @@ int main(int argc, char** argv) {
     prime_windows_rivr_tls();
     install_windows_crash_report();
 #endif
-    std::string url = "about:home";
+    std::string url = brwsr::kHomePage;
     std::string dump_png, dump_ppm, dump_bmp;
     std::string start_code, pre_eval_code, eval_code;
     std::string stream_rtmp_url;
     int stream_frames = 0;
     int tick_frames = 0;
     std::vector<std::pair<int, int>> clicks;
-    int width = 1280, height = 800;
+    int width = brwsr::kWindowWidth, height = brwsr::kWindowHeight;
     bool custom_size = false;
     float scroll_x = 0.0f, scroll_y = 0.0f;
     float dpr_override = 0.0f;
@@ -256,7 +256,7 @@ int main(int argc, char** argv) {
     }
 
     brwsr::PlatformWindow win;
-    if (!win.create("brwsr", width, height, !force_sw)) {
+    if (!win.create(BRWSR_NAME, width, height, !force_sw)) {
         std::fprintf(stderr, "brwsr: failed to create window (try --headless --dump-ppm out.ppm)\n");
         return 1;
     }

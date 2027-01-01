@@ -6,6 +6,7 @@
 
 #include "browser/address_bar.h"
 
+#include "core/defaults.h"
 #include "core/url.h"
 #include "css/css.h"
 #include "css/style.h"
@@ -279,7 +280,7 @@ public:
     const std::vector<TabState>& tabs() const { return _tabs; }
     // Title of a tab, or where it is; the active tab follows its document
     std::string tab_label(size_t index) const;
-    int new_tab(std::string_view url = "about:home", bool switch_to = true, const RequestPolicy& policy = {});
+    int new_tab(std::string_view url = kHomePage, bool switch_to = true, const RequestPolicy& policy = {});
     void close_tab(int index = -1);
     void switch_tab(int index);
     void cycle_tab(bool backwards = false);

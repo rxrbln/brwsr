@@ -9,7 +9,7 @@
 #include "net/p384.h"
 #include "net/public_suffix.h"
 #include "net/security.h"
-#include "net/user_agent.h"
+#include "core/defaults.h"
 #include "net/websocket.h"
 
 #include <algorithm>
@@ -3359,6 +3359,7 @@ void test_policy_elements() {
 
 // One string for HTTP, the page, its frames and workers
 void test_one_user_agent() {
+    CHECK(accept_language("en-US,en") == "en-US,en;q=0.9" && accept_language("de") == "de" && accept_language("a,b,c,d,e,f,g,h,i,j,k").ends_with(",j;q=0.1,k;q=0.1"));
     TestServer srv([](const std::string&) {
         return http_ok("<iframe srcdoc=\"<script>parent.frameUa = navigator.userAgent</script>\"></iframe>", "Content-Type: text/html\r\n");
     });
@@ -3368,7 +3369,7 @@ void test_one_user_agent() {
         const std::string sent = srv.requests("GET /ua ").back();
         const size_t at = sent.find("\r\nUser-Agent: ") + 14;
         const std::string ua = sent.substr(at, sent.find("\r\n", at) - at);
-        CHECK(has(ua, " Chrome/131.0.0.0 ") && has(ua, " brwsr/0.1") && has(ua, " Mobile ") == (prof == DeviceProfile::Mobile));
+        CHECK(has(ua, " Chrome/" BRWSR_CHROME_MAJOR ".0.0.0 ") && has(ua, " " BRWSR_NAME "/" BRWSR_VERSION) && has(ua, " Mobile ") == (prof == DeviceProfile::Mobile));
         CHECK(has(ua, "Android") == (prof != DeviceProfile::Desktop));
         if (!b.js_engine().available()) continue;
         b.js_engine().eval("var w = new Worker('data:text/javascript,postMessage(navigator.userAgent)');"
@@ -3381,9 +3382,11 @@ void test_one_user_agent() {
         CHECK(b.js_engine().eval("'Mozilla/' + navigator.appVersion", &got) && got == ua);
         CHECK(b.js_engine().eval("[navigator.userAgentData.mobile, navigator.userAgentData.platform].join()", &got) &&
               got == (prof == DeviceProfile::Desktop ? "false," BRWSR_UADATA_PLATFORM : prof == DeviceProfile::Tablet ? "false,Android" : "true,Android"));
-        // The list of Chrome 131; another BRWSR_CHROME_MAJOR has another order and third brand
-        const std::string brands = "[{\"brand\":\"" BRWSR_BRAND "\",\"version\":\"131\"},{\"brand\":\"Chromium\",\"version\":\"131\"},"
-                                   "{\"brand\":\"Not_A Brand\",\"version\":\"24\"}]";
+        // What the rule of Chrome gives for 159; each BRWSR_CHROME_MAJOR has its own order and third brand
+        const std::string brands = "[{\"brand\":\"" BRWSR_BRAND "\",\"version\":\"159\"},{\"brand\":\"Not/A)Brand\",\"version\":\"8\"},"
+                                   "{\"brand\":\"Chromium\",\"version\":\"159\"}]";
+        CHECK(has(sent, "\r\nAccept-Language: " + accept_language() + "\r\n"));
+        CHECK(b.js_engine().eval("navigator.language + ' ' + navigator.languages", &got) && got == BRWSR_LANGUAGE " " BRWSR_LANGUAGES);
         CHECK(b.js_engine().eval("navigator.vendor", &got) && got == BRWSR_VENDOR);
         CHECK(b.js_engine().eval("JSON.stringify(navigator.userAgentData.brands)", &got) && got == brands);
         CHECK(b.js_engine().eval("Object.isFrozen(navigator.userAgentData.brands)", &got) && got == "true");

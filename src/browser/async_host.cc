@@ -513,7 +513,7 @@ void AsyncBrowserHost::engine_loop() {
             case CmdKind::NewTab:
                 active_nav_gen = _cancel_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
                 browser->set_cancel_token(CancelToken{&_cancel_gen, active_nav_gen});
-                browser->new_tab(cmd.text.empty() ? "about:home" : cmd.text, true);
+                browser->new_tab(cmd.text.empty() ? kHomePage : cmd.text, true);
                 browser->update();
                 last_pub_dl_gen = browser->display_list().generation;
                 publish_snapshot(*browser, snap_cache, false, 1.0f, active_nav_gen);
@@ -1062,7 +1062,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
             if (ev.button == 0 && ev.x >= static_cast<int>(px) && ev.x <= static_cast<int>(px + plus_w)) {
                 UiCmd c;
                 c.kind = CmdKind::NewTab;
-                c.text = "about:home";
+                c.text = kHomePage;
                 enqueue(std::move(c));
             }
         }
@@ -1147,7 +1147,7 @@ bool AsyncBrowserHost::handle_chrome_mousedown(const InputEvent& ev) {
         if (show_inline_plus) {
             if (ev.x >= static_cast<int>(rx) && ev.x < static_cast<int>(rx + 28.0f)) {
                 _cancel_gen.fetch_add(1, std::memory_order_acq_rel);
-                UiCmd c; c.kind = CmdKind::NewTab; c.text = "about:home"; enqueue(std::move(c));
+                UiCmd c; c.kind = CmdKind::NewTab; c.text = kHomePage; enqueue(std::move(c));
                 return true;
             }
             rx += 34.0f;
@@ -1176,7 +1176,7 @@ bool AsyncBrowserHost::handle_chrome_key(const InputEvent& ev) {
         return true;
     }
     if (ev.ctrl && ev.key == KeyCode::CharT) {
-        UiCmd c; c.kind = CmdKind::NewTab; c.text = "about:home"; enqueue(std::move(c));
+        UiCmd c; c.kind = CmdKind::NewTab; c.text = kHomePage; enqueue(std::move(c));
         return true;
     }
     if (ev.ctrl && ev.key == KeyCode::CharW) {
@@ -1932,7 +1932,7 @@ void AsyncBrowserHost::render_software() {
 
 std::string AsyncBrowserHost::window_title() const {
     if (_active_snap && !_active_snap->title.empty()) return _active_snap->title;
-    return "brwsr";
+    return BRWSR_NAME;
 }
 
 } // namespace brwsr

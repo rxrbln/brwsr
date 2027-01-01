@@ -1195,7 +1195,6 @@ bool vary_contains_wildcard(std::string_view vary_hdr) {
 
 inline constexpr const char* kAcceptXhr = "application/json, text/plain, */*";
 inline constexpr const char* kAcceptDocument = "text/html,application/xhtml+xml,text/css,image/avif,image/webp,image/jxl,image/png,image/jpeg,image/gif,image/svg+xml,*/*;q=0.8";
-inline constexpr const char* kAcceptLanguage = "en-US,en;q=0.9";
 
 // Cookie jar budget: RFC 6265bis size limits, per-site and total counts as in Chromium.
 inline constexpr size_t kMaxCookieBytes     = 4096;
@@ -2811,13 +2810,13 @@ std::string HttpClient::default_cache_dir() {
 #ifndef BRWSR_KRNL
 #ifdef _WIN32
     if (const char* local = std::getenv("LOCALAPPDATA"); local && *local)
-        return std::string(local) + "/brwsr/cache/http";
+        return std::string(local) + "/" BRWSR_NAME "/cache/http";
 #endif
     if (const char* xdg = std::getenv("XDG_CACHE_HOME"); xdg && xdg[0] != '\0') {
-        return std::string(xdg) + "/brwsr/http";
+        return std::string(xdg) + "/" BRWSR_NAME "/http";
     }
     if (const char* home = std::getenv("HOME"); home && home[0] != '\0') {
-        return std::string(home) + "/.cache/brwsr/http";
+        return std::string(home) + "/.cache/" BRWSR_NAME "/http";
     }
 #endif
     return {};
@@ -4742,7 +4741,7 @@ HttpResponse HttpClient::fetch_about(const Url& url) {
         html = "<!doctype html><html><head><title>about:blank</title></head><body></body></html>";
     } else {
         html =
-            "<!doctype html><html><head><title>brwsr</title><style>"
+            "<!doctype html><html><head><title>" BRWSR_NAME "</title><style>"
             "body{margin:0;padding:32px;font-family:sans-serif;background:#0f172a;color:#e2e8f0;}"
             ".hero{max-width:760px;margin:0 auto;padding:28px;background:#1e293b;border-radius:14px;border:1px solid #334155;}"
             "h1{margin:0 0 8px 0;font-size:32px;color:#38bdf8;}"
@@ -4754,7 +4753,7 @@ HttpResponse HttpClient::fetch_about(const Url& url) {
             "#js-status{margin-top:16px;padding:10px 14px;background:#064e3b;border-radius:8px;color:#a7f3d0;}"
             "</style></head><body>"
             "<div class=\"hero\">"
-            "<span class=\"badge\">brwsr 0.1</span>"
+            "<span class=\"badge\">" BRWSR_NAME " " BRWSR_VERSION "</span>"
             "<h1>brwsr — Minimal Modern Web Browser</h1>"
             "<p>Built in C++20 for Linux and krnl with HTML5, CSS3 Flexbox &amp; Grid, GPU OpenGL + Software rendering, and embedded rivr ES6+ SSA JIT.</p>"
             "<div class=\"grid\">"
@@ -5459,7 +5458,7 @@ HttpHeaderList HttpClient::build_request_headers(const Hop& hop) {
         add("Accept-Encoding", "identity");
     } else {
         add("Accept", hop.xhr ? kAcceptXhr : kAcceptDocument);
-        add("Accept-Language", kAcceptLanguage);
+        add("Accept-Language", accept_language());
         add("Accept-Encoding", kAcceptEncodingHeader);
         if (hop.mode == RequestMode::Navigate) add("Upgrade-Insecure-Requests", "1");
     }
