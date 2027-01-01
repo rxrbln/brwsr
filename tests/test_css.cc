@@ -4891,6 +4891,49 @@ preferred-text-scale: 1truetrue)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// Percentages in gaps: of the content box, and 0 while its size is not known
+void test_gap_percentages() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;width:800px}.f{display:flex}.g{display:grid;grid-template-columns:1fr 1fr}i{display:block;width:20px;height:20px}.w{flex-wrap:wrap;width:100px}.c{flex-direction:column}.p{padding:10px}</style>
+<div class=f style="gap:5%"><i></i><i></i></div><div class=f style="column-gap:calc(1% + 2px)"><i></i><i></i></div><div class="f w" style="gap:10%"><i></i><i></i><i></i><i></i></div><div class="f w" style="gap:10%;height:200px;align-content:start"><i></i><i></i><i></i><i></i></div>
+<div class="f c" style="gap:10%"><i></i><i></i></div><div class="f c" style="gap:10%;height:200px"><i></i><i></i></div><div class="f c" style="gap:10%;min-height:200px"><i></i><i></i></div>
+<div class=g style="gap:5%"><i></i><i></i><i></i></div><div class=g style="gap:5%;height:200px"><i></i><i></i><i></i></div><div class=g style="gap:5%;min-height:200px"><i></i><i></i><i></i></div><div class="g p" style="gap:2% 10%;box-sizing:border-box"><i></i><i></i><i></i></div>
+<div style="float:left"><div class=f style="gap:50%"><i></i><i></i></div></div><div style="float:left"><div class=g style="gap:50%"><i></i><i></i><i></i></div></div><div style="float:left"><div class=g style="gap:50%;grid-template-columns:20px 20px"><i></i><i></i><i></i></div></div>
+<div style="clear:both;columns:2;column-gap:10%"><i style="height:10px"></i><i style="height:10px"></i></div><div class=g style="grid-template-columns:repeat(auto-fill,20px);column-gap:10%"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+<div class=g style="gap:10%"><div class=g style="grid-column:span 2;grid-template-columns:subgrid"><i></i><i></i></div></div><div class=g style="gap:10%"><div class=g style="grid-column:span 2;grid-template-columns:subgrid;gap:5%"><i></i><i></i></div></div><div class=g style="gap:10px;grid-template-columns:200px 200px;height:100px"><div class=f style="gap:10%"><i></i><i></i></div><div class="f c" style="gap:10%"><i></i><i></i></div></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return (e.getAttribute('style')||e.className)+' | '+[r.width,r.height].map(x=>Math.round(x*10)/10)+' | '+[...e.children].map(c=>{const q=c.getBoundingClientRect();return Math.round((q.x-r.x)*10)/10+','+Math.round((q.y-r.y)*10)/10}).join(' ')+' | '+s.rowGap+' '+s.columnGap+' '+s.gap}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(gap:5% | 800,20 | 0,0 60,0 | 5% 5% 5%
+column-gap:calc(1% + 2px) | 800,20 | 0,0 30,0 | normal calc(1% + 2px) normal calc(1% + 2px)
+gap:10% | 100,40 | 0,0 30,0 60,0 0,20 | 10% 10% 10%
+gap:10%;height:200px;align-content:start | 100,200 | 0,0 30,0 60,0 0,40 | 10% 10% 10%
+gap:10% | 800,40 | 0,0 0,20 | 10% 10% 10%
+gap:10%;height:200px | 800,200 | 0,0 0,40 | 10% 10% 10%
+gap:10%;min-height:200px | 800,200 | 0,0 0,20 | 10% 10% 10%
+gap:5% | 800,40 | 0,0 420,0 0,22 | 5% 5% 5%
+gap:5%;height:200px | 800,200 | 0,0 420,0 0,105 | 5% 5% 5%
+gap:5%;min-height:200px | 800,200 | 0,0 420,0 0,105 | 5% 5% 5%
+gap:2% 10%;box-sizing:border-box | 800,60 | 10,10 439,10 10,30.8 | 2% 10% 2% 10%
+float:left | 40,20 | 0,0 | normal normal normal
+gap:50% | 40,20 | 0,0 30,0 | 50% 50% 50%
+float:left | 40,40 | 0,0 | normal normal normal
+gap:50% | 40,40 | 0,0 40,0 0,40 | 50% 50% 50%
+float:left | 40,40 | 0,0 | normal normal normal
+gap:50%;grid-template-columns:20px 20px | 40,40 | 0,0 40,0 0,40 | 50% 50% 50%
+clear:both;columns:2;column-gap:10% | 800,10 | 0,0 440,0 | normal 10% normal 10%
+grid-template-columns:repeat(auto-fill,20px);column-gap:10% | 800,20 | 0,0 100,0 200,0 300,0 400,0 500,0 600,0 | normal 10% normal 10%
+gap:10% | 800,20 | 0,0 | 10% 10% 10%
+grid-column:span 2;grid-template-columns:subgrid | 800,20 | 0,0 440,0 | normal normal normal
+gap:10% | 800,20 | 0,0 | 10% 10% 10%
+grid-column:span 2;grid-template-columns:subgrid;gap:5% | 800,20 | 0,0 420,0 | 5% 5% 5%
+gap:10px;grid-template-columns:200px 200px;height:100px | 800,100 | 0,0 210,0 | 10px 10px 10px
+gap:10% | 200,100 | 0,0 40,0 | 10% 10% 10%
+gap:10% | 200,100 | 0,0 0,30 | 10% 10% 10%)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Presentation attributes of SVG are author rules without specificity (SVG 2, 6.6)
 void test_svg_attributes() {
     Browser b(1280, 744, true);
@@ -5679,6 +5722,7 @@ void run_css_tests() {
     test_svg_from_html();
     test_svg_values();
     test_svg_attributes();
+    test_gap_percentages();
     test_env_values();
     test_relative_limits_by_content();
     test_display_and_white_space_parts();

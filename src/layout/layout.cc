@@ -1090,7 +1090,7 @@ struct LayoutCtx {
             if (b.has_abs_children || has_scroll_overflow(s) || has_pct_height_descendant(b) ||
                 s.display == Display::Grid || s.display == Display::InlineGrid) return false;
             if (flex && row && s.flex_wrap != FlexWrap::NoWrap) return false;
-            if (flex && !row && (s.flex_dir != FlexDir::Column || is_safe_align(s.justify_content) || s.justify_content == JustifyContent::SpaceBetween ||
+            if (flex && !row && (s.flex_dir != FlexDir::Column || s.row_gap.unit != Length::Unit::Px || is_safe_align(s.justify_content) || s.justify_content == JustifyContent::SpaceBetween ||
                                  s.justify_content == JustifyContent::SpaceAround || s.justify_content == JustifyContent::SpaceEvenly)) return false;
         }
         for (auto& ch : b.children) {
@@ -2793,7 +2793,7 @@ struct LayoutCtx {
                     kw = compute_min_content_width(k, inner_max, depth + 1) + kmar;
                 }
                 if (is_row && nowrap) {
-                    if (cnt > 0) res += st.col_gap;
+                    if (cnt > 0) res += gap_of(st.col_gap, 0.0f, st);
                     res += kw;
                 } else {
                     res = std::max(res, kw);
@@ -3010,7 +3010,7 @@ struct LayoutCtx {
                     kw = kiw + kmar;
                 }
                 if (is_row) {
-                    if (cnt > 0) content_sum += st.col_gap;
+                    if (cnt > 0) content_sum += gap_of(st.col_gap, 0.0f, st);
                     content_sum += kw;
                 } else {
                     content_sum = std::max(content_sum, kw);
@@ -3298,9 +3298,13 @@ struct LayoutCtx {
         return target;
     }
 
+    // CSS Align 8.3: percentages of a size that is not known yet are 0
+    float gap_of(const Length& gap, float size, const ComputedStyle& st) const { return std::max(0.0f, len(gap, std::max(0.0f, size), st.font_size)); }
+
     void layout_flex(LayoutBox& box, float content_x, float content_y, float content_w, float content_h,
                      std::vector<DeferredOof>& out_of_flow, float container_containing_h = -1.0f) {
         const auto& st = box.style;
+        const float row_gap = gap_of(st.row_gap, content_h, st), col_gap = gap_of(st.col_gap, content_w, st);
         const bool is_row = (st.flex_dir == FlexDir::Row || st.flex_dir == FlexDir::RowReverse);
         const bool reversed = (st.flex_dir == FlexDir::RowReverse || st.flex_dir == FlexDir::ColumnReverse);
 
@@ -3447,7 +3451,7 @@ struct LayoutCtx {
             }
 
             auto lay_line = [&](std::vector<ColItem>& citems, const std::vector<FlexSolveItem>& solve_items, float main_h, float line_x, float line_w) {
-                float total_gap = (citems.size() > 1) ? st.row_gap * static_cast<float>(citems.size() - 1) : 0.0f;
+                float total_gap = (citems.size() > 1) ? row_gap * static_cast<float>(citems.size() - 1) : 0.0f;
                 // CSS Flexbox L1 §9.4 / §9.7: an auto-height column flex container with a definite
                 // max-height (or min-height) must still clamp its inner main size and resolve flexible
                 // lengths (e.g. shrinking overflow:auto flex items inside a max-height modal dialog).
@@ -3563,7 +3567,7 @@ struct LayoutCtx {
                     float iy = y + mt;
                     place_at(*ci.laid, ix, iy);
                     y += mt + ci.laid->border_box.h + mb;
-                    if (i + 1 < citems.size()) y += st.row_gap + extra_gap;
+                    if (i + 1 < citems.size()) y += row_gap + extra_gap;
                     if (cur_pending_abs && !ci.pending_abs.empty())
                         cur_pending_abs->insert(cur_pending_abs->end(), ci.pending_abs.begin(), ci.pending_abs.end());
                     if (cur_pending_fixed && !ci.pending_fixed.empty())
@@ -3582,14 +3586,14 @@ struct LayoutCtx {
             for (size_t i = 0; i < citems.size(); ++i) {
                 ColItem& ci = citems[i];
                 const float h = std::clamp(ci.raw_basis, ci.min_h, std::max(ci.min_h, ci.max_h)) + ci.mar_t + ci.mar_b;
-                if (!lines.back().items.empty() && lines.back().h + st.row_gap + h > limit_h + 0.5f) lines.emplace_back();
+                if (!lines.back().items.empty() && lines.back().h + row_gap + h > limit_h + 0.5f) lines.emplace_back();
                 Line& l = lines.back();
-                l.h += h + (l.items.empty() ? 0.0f : st.row_gap);
+                l.h += h + (l.items.empty() ? 0.0f : row_gap);
                 l.w = std::max(l.w, (ci.laid ? ci.laid->border_box.w : compute_intrinsic_width(ci.node, content_w)) + ci.mar_l + ci.mar_r);
                 l.items.push_back(std::move(ci));
                 l.solve.push_back(solve_items[i]);
             }
-            float main_h = content_h, space = content_w - st.col_gap * static_cast<float>(lines.size() - 1), before = 0.0f, between = 0.0f;
+            float main_h = content_h, space = content_w - col_gap * static_cast<float>(lines.size() - 1), before = 0.0f, between = 0.0f;
             for (const Line& l : lines) {
                 if (content_h <= 0.0f) main_h = std::max(main_h, l.h);
                 space -= l.w;
@@ -3613,7 +3617,7 @@ struct LayoutCtx {
                 }
                 const float at = (st.flex_wrap == FlexWrap::WrapReverse) != rtl ? content_w - x - l.w : x;
                 box.content_box.h = std::max(box.content_box.h, lay_line(l.items, l.solve, main_h, content_x + at, l.w));
-                x += l.w + st.col_gap + between;
+                x += l.w + col_gap + between;
             }
             return;
         }
@@ -3731,7 +3735,7 @@ struct LayoutCtx {
                 fi.basis = std::max(0.0f, fi.basis);
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
             }
-            float needed = fi.hypo + fi.mar_l + fi.mar_r + (lines.back().empty() ? 0.0f : st.col_gap);
+            float needed = fi.hypo + fi.mar_l + fi.mar_r + (lines.back().empty() ? 0.0f : col_gap);
             if (st.flex_wrap != FlexWrap::NoWrap && !lines.back().empty() && line_used + needed > content_w + 0.5f) {
                 lines.emplace_back();
                 line_used = 0.0f;
@@ -3745,7 +3749,7 @@ struct LayoutCtx {
         std::vector<LineSize> sizes(lines.size());
         for (size_t li = 0; li < lines.size(); ++li) {
             auto& line = lines[li];
-            float total_gap = (line.size() > 1) ? st.col_gap * static_cast<float>(line.size() - 1) : 0.0f;
+            float total_gap = (line.size() > 1) ? col_gap * static_cast<float>(line.size() - 1) : 0.0f;
 
             std::vector<FlexSolveItem> solve_items;
             solve_items.reserve(line.size());
@@ -3789,7 +3793,7 @@ struct LayoutCtx {
         const float vpb = st.box_sizing == BoxSizing::BorderBox ? box.pad_t + box.pad_b + st.border_top + st.border_bottom : 0.0f;
         const float ch = std::max(0.0f, container_containing_h);
         const bool known_h = content_h > 0.0f, back = st.flex_wrap == FlexWrap::WrapReverse;
-        float lines_h = st.row_gap * static_cast<float>(lines.size() - 1);
+        float lines_h = row_gap * static_cast<float>(lines.size() - 1);
         if (st.flex_wrap == FlexWrap::NoWrap) {
             float& h = sizes[0].h;
             if (known_h) h = content_h;
@@ -3813,7 +3817,7 @@ struct LayoutCtx {
             float y = first;
             for (LineSize& l : sizes) {
                 l.y = back ? inner_h - y - l.h : y;
-                y += l.h + st.row_gap + between;
+                y += l.h + row_gap + between;
             }
         }
 
@@ -3821,7 +3825,7 @@ struct LayoutCtx {
             auto& line = lines[li];
             const std::vector<float>& target_w = sizes[li].target_w;
             const float line_cross_h = sizes[li].h, cur_y = content_y + sizes[li].y;
-            const float total_gap = st.col_gap * static_cast<float>(line.size() - 1);
+            const float total_gap = col_gap * static_cast<float>(line.size() - 1);
             float used_w = total_gap;
             int auto_margins = 0;
             for (const auto& fi : line) {
@@ -3901,7 +3905,7 @@ struct LayoutCtx {
                 if (mirrored) ix = content_x + content_w - (ix - content_x) - fi.laid->border_box.w;
                 place_at(*fi.laid, ix, iy);
                 x += ml + fi.laid->border_box.w + mr;
-                if (i + 1 < line.size()) x += st.col_gap + extra_gap;
+                if (i + 1 < line.size()) x += col_gap + extra_gap;
                 if (cur_pending_abs && !fi.pending_abs.empty())
                     cur_pending_abs->insert(cur_pending_abs->end(), fi.pending_abs.begin(), fi.pending_abs.end());
                 if (cur_pending_fixed && !fi.pending_fixed.empty())
@@ -3927,9 +3931,9 @@ struct LayoutCtx {
             spans += static_cast<size_t>(std::max(1, span));
             last = std::max(last, static_cast<size_t>(std::max(0, start + span - 1)));
         }
-        fit_grid_repeat(st.grid_cols, st.grid_cols_repeat, w, st.col_gap, limit ? std::max(spans, last) : 0,
+        fit_grid_repeat(st.grid_cols, st.grid_cols_repeat, w, gap_of(st.col_gap, w, st), limit ? std::max(spans, last) : 0,
                         st.font_size, root_font, vw, vh, &st.grid_col_lines);
-        fit_grid_repeat(st.grid_rows, st.grid_rows_repeat, h, st.row_gap, 0,
+        fit_grid_repeat(st.grid_rows, st.grid_rows_repeat, h, gap_of(st.row_gap, h, st), 0,
                         st.font_size, root_font, vw, vh, &st.grid_row_lines);
     }
 
@@ -4366,7 +4370,7 @@ struct LayoutCtx {
         std::vector<TrackNeed> needs;
         for (const GridItem& it : plan.items) {
             bool any = false, by_max = false, flexible = false, bounded = true;
-            float room = st.col_gap * static_cast<float>(it.span - 1);
+            float room = gap_of(st.col_gap, avail, st) * static_cast<float>(it.span - 1);
             for (size_t c = it.col; c < it.col + it.span; ++c) {
                 const GridTrack& def = defs[c];
                 const bool fr = def.max_len.unit == Length::Unit::Fr, fixed = !fr && has_definite_h(def.max_len, avail);
@@ -4393,7 +4397,7 @@ struct LayoutCtx {
             }
             needs.push_back({it.col, it.span, std::max(0.0f, std::min(least, mx) + mar), std::max(0.0f, mn + mar), std::max(0.0f, mx + mar)});
         }
-        return size_tracks(defs, st.col_gap, avail, 0.0f, st.font_size, stretch && avail >= 0.0f, tight, needs);
+        return size_tracks(defs, gap_of(st.col_gap, avail, st), avail, 0.0f, st.font_size, stretch && avail >= 0.0f, tight, needs);
     }
 
     // Without padding and border
@@ -4401,7 +4405,7 @@ struct LayoutCtx {
         std::vector<const Node*> kids;
         collect_flow_children(node, kids);
         const GridPlan plan = plan_grid(st, grid_items(kids));
-        float sum = st.col_gap * static_cast<float>(plan.ncols - 1);
+        float sum = gap_of(st.col_gap, 0.0f, st) * static_cast<float>(plan.ncols - 1);
         for (float w : size_grid_columns(st, plan, -1.0f, max_w, tight, depth)) sum += w;
         return sum;
     }
@@ -4416,8 +4420,8 @@ struct LayoutCtx {
         const std::vector<const Node*> items = grid_items(children);
         const bool sg_cols = (subgrid && subgrid->has_cols && !subgrid->col_w.empty());
         const bool sg_rows = (subgrid && subgrid->has_rows && !subgrid->row_h.empty());
-        const float eff_col_gap = sg_cols ? subgrid->col_gap : st.col_gap;
-        const float eff_row_gap = sg_rows ? subgrid->row_gap : st.row_gap;
+        const float eff_col_gap = sg_cols ? subgrid->col_gap : gap_of(st.col_gap, content_w, st);
+        float eff_row_gap = sg_rows ? subgrid->row_gap : gap_of(st.row_gap, content_h, st);
         fit_grid_repeats(box.style, items, content_w, content_h);
 
         if (items.empty() && sg_rows) {
@@ -4489,6 +4493,10 @@ struct LayoutCtx {
             }
         }
 
+        // CSS Grid 2 9: where the subgrid has another gap, its tracks end in the middle of the gap of the parent as before
+        const auto fit_gap = [](std::vector<float>& tracks, float more) {
+            for (size_t i = 0; i < tracks.size(); ++i) tracks[i] = std::max(0.0f, tracks[i] + (i > 0 ? more : 0.0f) + (i + 1 < tracks.size() ? more : 0.0f));
+        };
         auto build_child_subgrid = [&](const Placed& pl, const ComputedStyle& cst,
                                        float item_w, float mar_l, float mar_r,
                                        bool allow_rows, float rgap_for_child, SubgridTracks& out_sg) -> bool {
@@ -4497,9 +4505,10 @@ struct LayoutCtx {
             out_sg = {};
             if (cst.grid_subgrid_cols && pl.col + pl.span <= ncols) {
                 out_sg.has_cols = true;
-                out_sg.col_gap = cst.col_gap_explicit ? cst.col_gap : (eff_col_gap + extra_cgap);
+                out_sg.col_gap = cst.col_gap_explicit ? gap_of(cst.col_gap, item_w, cst) : (eff_col_gap + extra_cgap);
                 out_sg.col_w.reserve(pl.span);
                 for (size_t c = 0; c < pl.span; ++c) out_sg.col_w.push_back(col_w[pl.col + c]);
+                fit_gap(out_sg.col_w, (eff_col_gap + extra_cgap - out_sg.col_gap) * 0.5f);
                 if (!out_sg.col_w.empty()) {
                     out_sg.col_w.front() = std::max(0.0f, out_sg.col_w.front() - mar_l);
                     out_sg.col_w.back() = std::max(0.0f, out_sg.col_w.back() - mar_r);
@@ -4513,11 +4522,12 @@ struct LayoutCtx {
             }
             if (allow_rows && cst.grid_subgrid_rows && pl.row + pl.row_span <= nrows) {
                 out_sg.has_rows = true;
-                out_sg.row_gap = cst.row_gap_explicit ? cst.row_gap : rgap_for_child;
+                out_sg.row_gap = cst.row_gap_explicit ? gap_of(cst.row_gap, 0.0f, cst) : rgap_for_child;
                 out_sg.row_h.reserve(pl.row_span);
                 float mar_t = cst.margin.top.is_auto() ? 0.0f : len(cst.margin.top, item_w, cst.font_size);
                 float mar_b = cst.margin.bottom.is_auto() ? 0.0f : len(cst.margin.bottom, item_w, cst.font_size);
                 for (size_t k = 0; k < pl.row_span; ++k) out_sg.row_h.push_back(row_h[pl.row + k]);
+                fit_gap(out_sg.row_h, (rgap_for_child - out_sg.row_gap) * 0.5f);
                 if (!out_sg.row_h.empty()) {
                     out_sg.row_h.front() = std::max(0.0f, out_sg.row_h.front() - mar_t);
                     out_sg.row_h.back() = std::max(0.0f, out_sg.row_h.back() - mar_b);
@@ -4627,8 +4637,20 @@ struct LayoutCtx {
 
         if (!sg_rows) row_h = size_tracks(rows, eff_row_gap, content_h, min_content_h, st.font_size, st.align_content == JustifyContent::Stretch, false, needs);
 
-        float total_rows_h = (nrows > 1) ? eff_row_gap * static_cast<float>(nrows - 1) : 0.0f;
-        for (float rh : row_h) total_rows_h += rh;
+        const auto rows_sum = [&] {
+            float sum = nrows > 1 ? eff_row_gap * static_cast<float>(nrows - 1) : 0.0f;
+            for (const float rh : row_h) sum += rh;
+            return sum;
+        };
+        float total_rows_h = rows_sum();
+        const float own_h = total_rows_h;
+        // A percentage in the gap counts once the rows have given the height, which stays
+        if (!sg_rows && content_h < 0.0f && gap_of(st.row_gap, 100.0f, st) != eff_row_gap) {
+            content_h = std::max(min_content_h, total_rows_h);
+            eff_row_gap = gap_of(st.row_gap, content_h, st);
+            row_h = size_tracks(rows, eff_row_gap, content_h, min_content_h, st.font_size, st.align_content == JustifyContent::Stretch, false, needs);
+            total_rows_h = rows_sum();
+        }
         float row_start_y = content_y;
         float extra_rgap = 0.0f;
         if (!sg_rows) {
@@ -4792,7 +4814,7 @@ struct LayoutCtx {
             box.children.push_back(std::move(pl.box));
         }
 
-        box.content_box.h = total_rows_h;
+        box.content_box.h = own_h;
         box.grid_tracks = std::make_unique<std::pair<std::vector<float>, std::vector<float>>>(col_w, row_h);
         last_grid_row_h = std::move(row_h);
     }
@@ -6297,7 +6319,7 @@ struct LayoutCtx {
                    (st.display == Display::Block || st.display == Display::InlineBlock ||
                     st.display == Display::ListItem || st.display == Display::TableCell) &&
                    [&]() -> bool {
-                       const float mc_gap = st.col_gap_explicit ? std::max(0.0f, st.col_gap) : st.font_size;
+                       const float mc_gap = st.col_gap_explicit ? gap_of(st.col_gap, content_w, st) : st.font_size;
                        int n_cols = 1;
                        if (st.column_width.is_auto()) {
                            n_cols = std::max(1, st.column_count);
@@ -6310,7 +6332,7 @@ struct LayoutCtx {
                    }()) {
             [&]() NOINLINE_LAMBDA {
             // CSS Multi-column Layout L1 §3.4: compute used column count N and column width W
-            const float mc_gap = st.col_gap_explicit ? std::max(0.0f, st.col_gap) : st.font_size;
+            const float mc_gap = st.col_gap_explicit ? gap_of(st.col_gap, content_w, st) : st.font_size;
             int n_cols = 1;
             if (st.column_width.is_auto()) {
                 n_cols = std::max(1, st.column_count);

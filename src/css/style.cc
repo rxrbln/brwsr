@@ -4034,47 +4034,29 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         parse_flex_basis(val, st.flex_basis, fp, root_font, vw, vh);
         break;
     case PropId::Gap:
-    case PropId::GridGap: {
-        auto toks = split_css_tokens(val);
-        if (!toks.empty()) {
-            if (ascii_ieq(toks[0], "normal")) {
-                st.row_gap = 0.0f;
-                st.row_gap_explicit = false;
-            } else {
-                st.row_gap = std::max(0.0f, parse_px_val(toks[0], fp, root_font, vw, vh, 0.0f));
-                st.row_gap_explicit = true;
-            }
-            const std::string_view ctok = (toks.size() >= 2) ? toks[1] : toks[0];
-            if (ascii_ieq(ctok, "normal")) {
-                st.col_gap = 0.0f;
-                st.col_gap_explicit = false;
-            } else {
-                st.col_gap = std::max(0.0f, parse_px_val(ctok, fp, root_font, vw, vh, st.row_gap));
-                st.col_gap_explicit = true;
-            }
-        }
-        break;
-    }
+    case PropId::GridGap:
     case PropId::RowGap:
     case PropId::GridRowGap:
-        if (ascii_ieq(val, "normal")) {
-            st.row_gap = 0.0f;
-            st.row_gap_explicit = false;
-        } else {
-            st.row_gap = std::max(0.0f, parse_px_val(val, fp, root_font, vw, vh, 0.0f));
-            st.row_gap_explicit = true;
-        }
-        break;
     case PropId::ColumnGap:
-    case PropId::GridColumnGap:
-        if (ascii_ieq(val, "normal")) {
-            st.col_gap = 0.0f;
-            st.col_gap_explicit = false;
-        } else {
-            st.col_gap = std::max(0.0f, parse_px_val(val, fp, root_font, vw, vh, 0.0f));
-            st.col_gap_explicit = true;
+    case PropId::GridColumnGap: {
+        const auto toks = split_css_tokens(val);
+        const bool both = pid == PropId::Gap || pid == PropId::GridGap, row = pid == PropId::RowGap || pid == PropId::GridRowGap;
+        Length v[2];
+        bool given[2] = {};
+        if (toks.size() == 0 || toks.size() > (both ? 2u : 1u)) break;
+        for (size_t i = 0; i < 2; ++i) {
+            const std::string_view t = toks[std::min(i, toks.size() - 1)];
+            given[i] = !ascii_ieq(t, "normal");
+            if (!given[i]) v[i] = Length::px(0.0f);
+            else if (!parse_length(t, v[i], fp, root_font, vw, vh) || v[i].is_auto() || v[i].is_intrinsic() || v[i].unit == Length::Unit::Fr || v[i].value < 0.0f) {
+                if (v[i].unit != Length::Unit::Calc) return;
+            }
         }
+        const auto used = [&](const Length& l) { return l.unit == Length::Unit::Percent || l.unit == Length::Unit::Calc ? l : Length::px(l.resolve(0.0f, fp, root_font, vw, vh)); };
+        if (both || row) { st.row_gap = used(v[0]); st.row_gap_explicit = given[0]; }
+        if (both || !row) { st.col_gap = used(v[1]); st.col_gap_explicit = given[1]; }
         break;
+    }
     case PropId::ColumnCount:
         if (ascii_ieq(val, "auto")) {
             st.column_count = 0;

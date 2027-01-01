@@ -2241,10 +2241,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
-        if (prop == "row-gap") { out = fmt_px(st.row_gap); return true; }
-        if (prop == "column-gap") { out = fmt_px(st.col_gap); return true; }
-        if (prop == "gap") {
-            out = (std::fabs(st.row_gap - st.col_gap) < 1e-3f) ? fmt_px(st.row_gap) : (fmt_px(st.row_gap) + " " + fmt_px(st.col_gap));
+        if (prop == "row-gap" || prop == "column-gap" || prop == "gap") {
+            const std::string row = st.row_gap_explicit ? fmt_len(st.row_gap) : "normal", column = st.col_gap_explicit ? fmt_len(st.col_gap) : "normal";
+            out = prop == "row-gap" ? row : prop == "column-gap" || row == column ? column : row + " " + column;
             return true;
         }
         if (prop == "order") { out = std::to_string(st.order); return true; }

@@ -671,8 +671,8 @@ struct ComputedStyle {
     float          flex_grow = 0.0f;
     float          flex_shrink = 1.0f;
     Length         flex_basis = Length::auto_len();
-    float          row_gap = 0.0f;
-    float          col_gap = 0.0f;
+    Length         row_gap = Length::px(0); // layout gives `normal` its size
+    Length         col_gap = Length::px(0);
     bool           row_gap_explicit = false;
     bool           col_gap_explicit = false;
     int            column_count = 0;                      // CSS multi-column: 0 = auto
