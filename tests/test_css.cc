@@ -1944,6 +1944,17 @@ void test_anchors() {
     if (out != expect) std::fprintf(stderr, "anchors: %s\n", out.c_str());
 }
 
+// The kerning between a letter and a space counts as in text that is not broken
+void test_space_kerning() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{font:40px Arial,sans-serif}div{display:inline-block}</style><div>1 A V To Y A&Eacute; V</div><br><div style="white-space:pre">1 A V To Y A&Eacute; V</div><br>
+        <div style="width:min-content">A V</div><br><div>V</div>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("(d=>{const w=i=>d[i].getBoundingClientRect().width;return (Math.abs(w(0)-w(1))<.1)+' '+(w(2)-w(3)<.1)})(document.querySelectorAll('div'))", &out, &err));
+    CHECK(out == "true true");
+}
+
 // A line that is too wide overflows at its end, from right to left at the left
 void test_rtl_overflow() {
     Browser b(1280, 744, true);
@@ -9615,6 +9626,7 @@ void run_css_tests() {
     test_scroll_snap();
     test_hyphens();
     test_rtl_overflow();
+    test_space_kerning();
     test_anchors();
     test_field_sizing();
     test_flex_baselines();

@@ -2160,6 +2160,23 @@ struct LayoutCtx {
 
     float tab_width(const ComputedStyle& st, float from) const { return brwsr::tab_width(st, space_width(st), from); }
 
+    // Kerning of the space and the letter that meet at `at`, which the widths of the tokens lack
+    float space_kern(std::string_view text, size_t at, const ComputedStyle& st) const {
+        if (at == 0 || at >= text.size() || st.font_size <= 0.0f) return 0.0f;
+        const AsciiMetricsSnapshot& snap = get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+        if (!snap.has_kern) return 0.0f;
+        size_t from = at - 1;
+        while (from > 0 && (static_cast<uint8_t>(text[from]) & 0xC0u) == 0x80u) --from;
+        const char *p = text.data() + from, *q = text.data() + at, *const end = text.data() + text.size();
+        const uint32_t a = utf8::take_wtf(p, end), b = utf8::take_wtf(q, end);
+        if (a < 32u || b < 32u) return 0.0f;
+        if (snap.fast_kern && snap.ascii_kern_fu && a < 128u && b < 128u) {
+            const int16_t k = (*snap.ascii_kern_fu)[static_cast<size_t>(a - 32u) * 96u + static_cast<size_t>(b - 32u)];
+            if (k != kMayJoin) return static_cast<float>(k) * snap.kern_scale;
+        }
+        return fonts.kerning(a, b, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
+    }
+
     // Width of a line of text that begins `from` the edge, as the sum of the tokens that the line builder places
     float measure_words(std::string_view text, const ComputedStyle& st, float from = 0.0f) const {
         const float space_w = space_width(st);
@@ -2170,6 +2187,7 @@ struct LayoutCtx {
             const size_t end = next_token(text, i, st, brk, breaks);
             const std::string_view tok = text.substr(i, end - i);
             w += tok == " " ? space_w : tok == "\t" ? tab_width(st, from + w) : measure_text_spaced(tok, st);
+            if (i > 0 && (tok == " ") != (text[i - 1] == ' ')) w += space_kern(text, i, st);
             i = end;
         }
         return w;
@@ -2262,7 +2280,7 @@ struct LayoutCtx {
     }
 
     // CSS Text 3 6.4: a run for each word with the space behind it, `left` spaces get more. Returns the width of them all
-    float push_justified(const InlineRun& all, float space_w, float more_space, std::ptrdiff_t& left, std::vector<InlineRun>& out) const {
+    float push_justified(const InlineRun& all, float more_space, std::ptrdiff_t& left, std::vector<InlineRun>& out) const {
         const std::string_view text = all.text;
         float x = all.rect.x, spaces = 0.0f;
         for (size_t i = 0; i < text.size();) {
@@ -2271,7 +2289,8 @@ struct LayoutCtx {
             run.text = text.substr(i, end - i);
             run.rect.x = x;
             if (space != std::string_view::npos) {
-                run.rect.w = (space > i ? measure_run(text.substr(i, space - i), all) : 0.0f) + space_w + more_space;
+                const size_t letter = end < text.size() ? next_grapheme(text, end) - end : 0; // for the kerning with the space
+                run.rect.w = measure_run(text.substr(i, end - i + letter), all) - (letter ? measure_run(text.substr(end, letter), all) : 0.0f) + more_space;
                 spaces += more_space;
                 --left;
             } else {
@@ -2458,6 +2477,7 @@ struct LayoutCtx {
                     prev.run.text.append(word);
                     add_text_extent(word, st, prev.above, prev.below);
                     prev.w += w;
+                    prev.space_w = space_w;
                     cur_x += w;
                     return;
                 }
@@ -2501,7 +2521,7 @@ struct LayoutCtx {
         struct Tok {
             InlinePiece* piece;
             std::string_view word;
-            float w = 0.0f, space_w = 0.0f;
+            float w = 0.0f, space_w = 0.0f, lead = 0.0f; // lead: of w, the kerning with the space before
             bool break_before = false, space = false, newline = false, tab = false;
         };
         std::vector<Tok> toks;
@@ -2525,6 +2545,11 @@ struct LayoutCtx {
                     t.newline = t.word == "\n" && st.white_space != WhiteSpace::Normal && st.white_space != WhiteSpace::NoWrap;
                     t.space_w = space_w;
                     t.w = t.newline || t.tab ? 0.0f : t.space ? space_w : measure_text_spaced(t.word, st);
+                    if (i > 0 && !t.newline && !t.tab && t.space != (p.text[i - 1] == ' ')) {
+                        t.lead = space_kern(p.text, i, st);
+                        t.w += t.lead;
+                        if (t.space) t.space_w = t.w, t.lead = 0.0f;
+                    }
                     t.break_before = can_break || t.newline;
                     can_break = after || t.newline;
                     toks.push_back(t);
@@ -2663,7 +2688,7 @@ struct LayoutCtx {
                 const float full = lines.back().avail - kept + kFitTolerance;
                 if (!wrap || t.space || (st.word_break < WordBreak::BreakAll && st.overflow_wrap == OverflowWrap::Normal) ||
                     (st.word_break == WordBreak::BreakAll ? cur_x + t.w <= full : t.w <= full)) {
-                    place_text(p, t.word, t.w, t.space_w);
+                    place_text(p, t.word, content ? t.w : t.w - t.lead, t.space_w);
                     continue;
                 }
                 // word-break: break-all, overflow-wrap: as many characters as fit
@@ -2905,7 +2930,7 @@ struct LayoutCtx {
                     float up = 0.0f, down = 0.0f; // of its own font, in the middle of which it is drawn
                     text_extent(*p.style, up, down);
                     it.run.rect = {x, top + it.above - up, it.w, up + down};
-                    if (more_space > 0.0f && p.style->white_space != WhiteSpace::Pre) it.w = push_justified(it.run, it.space_w, more_space, spaces, into.inline_runs);
+                    if (more_space > 0.0f && p.style->white_space != WhiteSpace::Pre) it.w = push_justified(it.run, more_space, spaces, into.inline_runs);
                     else into.inline_runs.push_back(std::move(it.run));
                 }
                 x += it.w;
@@ -3643,7 +3668,7 @@ struct LayoutCtx {
                 if ((line_begins || end_space_w >= 0.0f) && !tv.empty() && tv.front() == ' ') tv.remove_prefix(1);
                 if (!tv.empty()) {
                     cur_line_w += measure_words(tv, pst);
-                    end_space_w = tv.back() == ' ' ? measure_words(" ", pst) : -1.0f;
+                    end_space_w = tv.back() == ' ' ? measure_words(" ", pst) + space_kern(tv, tv.size() - 1, pst) : -1.0f;
                     line_begins = false;
                 }
                 return;
