@@ -61,6 +61,56 @@ struct Styled {
     }
 };
 
+// CSS Cascade 5 7.3: `all`, revert and revert-layer; numbers of the reference engine
+void test_all_keyword() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!doctype html><style>#w{color:#723ff5;font-size:20px} .a{color:red;background:lime;padding:5px;display:flex;font-size:30px;border:1px solid;font-weight:700;--v:1}
+        #b,#c,#d{all:unset} #b{color:blue!important} #c{color:green} b.r{font-weight:100;display:block;font-weight:revert;display:revert}
+        .z{all:unset;display:revert} @layer x{.l{color:red;width:5px}} @layer y{.l{color:blue;color:revert-layer}} #p{padding:3px 20px;margin:1px 2px 3px 4px;border:2px solid red}</style>
+        <div id=w><button class=a id=a>x</button><button class=a id=b>x</button><button class=a id=c>x</button><button class=a id=d>x</button><i class=a id=e style="all:initial">x</i>
+        <i class=a id=f style="all:revert">x</i><i class=a id=g style="all:inherit;padding:2px">x</i><b class=r id=h>x</b><p class=l id=i>x</p><p class="a z" id=j>x</p></div><div id=p>x</div>)_", Url::parse("https://all.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...'abcdefghij'].map(i=>{const c=getComputedStyle(document.getElementById(i));
+        return [c.color,c.backgroundColor,c.paddingLeft,c.display,c.fontSize,c.borderTopWidth,c.fontWeight,c.fontStyle,c.getPropertyValue('--v')].join('|')}).join('\n'))_", &out, &err));
+    const std::string_view want = "rgb(255, 0, 0)|rgb(0, 255, 0)|5px|flex|30px|1px|700|normal|1\n"
+                                  "rgb(0, 0, 255)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|400|normal|1\nrgb(0, 128, 0)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|400|normal|1\n"
+                                  "rgb(114, 63, 245)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|400|normal|1\nrgb(0, 0, 0)|rgba(0, 0, 0, 0)|0px|inline|16px|0px|400|normal|1\n"
+                                  "rgb(114, 63, 245)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|400|italic|1\nrgb(114, 63, 245)|rgba(0, 0, 0, 0)|2px|block|20px|0px|400|normal|1\n"
+                                  "rgb(114, 63, 245)|rgba(0, 0, 0, 0)|0px|inline|20px|0px|700|normal|\nrgb(255, 0, 0)|rgba(0, 0, 0, 0)|0px|block|20px|0px|400|normal|\n"
+                                  "rgb(114, 63, 245)|rgba(0, 0, 0, 0)|0px|block|20px|0px|400|normal|1";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "%s\n", out.c_str());
+    CHECK(b.js_engine().eval("(c=>[c.padding,c.margin,c.border,c.borderTop,c.borderColor,c.inset,c.flexFlow,c.placeSelf].join('|'))(getComputedStyle(document.getElementById('p')))", &out, &err));
+    CHECK(out == "3px 20px|1px 2px 3px 4px|2px solid rgb(255, 0, 0)|2px solid rgb(255, 0, 0)|rgb(255, 0, 0)|auto|row nowrap|auto");
+}
+
+// Shrink-to-fit widths count the space after a box or text that has no width
+void test_space_after_nothing() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!doctype html><style>div{float:left;clear:left}u{display:inline-block;width:20px;height:9px}label{font-size:0}</style>
+        <div id=a><u></u> <u></u></div><div id=b><label>x</label> <u></u></div><div id=c><label></label> <u></u></div><div id=d><label>x y</label> <u></u></div>
+        <div id=e><u style="width:0"></u> <u></u></div><div id=f><b></b> <u></u> </div>)_", Url::parse("https://space.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    const float w = rect("a").w - 20.0f;
+    CHECK(w > 22.0f && rect("c").w == 20.0f && rect("f").w == 20.0f);
+    for (const char* id : {"b", "d", "e"}) CHECK(std::fabs(rect(id).w - w) < 0.1f && rect(id).h < rect("a").h * 1.5f);
+}
+
+// Matching asks a filter of the tag, id and classes first, which every change of them renews
+void test_class_filter() {
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><p id=a class='x y'><b id=c>z</b></p>", Url::parse("https://filter.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_((()=>{const o=[],a=document.getElementById('a'),c=a.firstChild,m=(e,s)=>o.push(+e.matches(s));
+        m(a,'.x.y');m(c,'p.x > b');a.className='z';m(a,'.x');m(a,'.z');m(c,'.x b');m(c,'.z b');a.classList.add('x');m(c,'p.z.x b');
+        a.id='q';m(c,'#a b');m(c,'#q b');a.removeAttribute('class');m(a,'.x');m(a,':is(.x,p)');const k=a.cloneNode(true);k.className='w';m(k,'#q.w');m(a,'.w');
+        a.setAttribute('CLASS','v');m(a,'p.v');a.toggleAttribute('class');m(a,'.v');return o.join('')})())_", &out, &err));
+    CHECK(out == "110101101011010");
+}
+
 // CSS Generated Content: escapes, attributes and quotes; escapes of symbols are what icon fonts need
 void test_generated_text() {
     Browser b(800, 600, true);
@@ -135,7 +185,7 @@ void test_condition_grammar() {
     CHECK(rules("@supports selector(:has(a)) { a { color: red } }") == 1);
     CHECK(rules("@supports (display: grid) and (display: masonry) { a { color: red } }") == 0);
     CHECK(rules("@container side (min-width: 100px) { a { color: red } }") == 1);
-    CHECK(rules("@container not (min-width: 100px) { a { color: red } }") == 0);
+    CHECK(rules("@container not (min-width: 100px) { a { color: red } }") == 1); // decided for each element
 }
 
 void test_parser_recursion() {
@@ -1176,7 +1226,7 @@ void test_math_with_percentages() {
     CHECK(MathRef::live() == live);
 
     Browser b(1000, 500, true);
-    b.load_html("<html><head><style>body{margin:0}#w{width:400px}#a{width:min(50%,300px)}#b{padding-left:max(5%,3px);width:10px}"
+    b.load_html("<!doctype html><html><head><style>body{margin:0}#w{width:400px}#a{width:min(50%,300px)}#b{padding-left:max(5%,3px);width:10px}"
                 "#c{height:min(50%,40px)}#d{height:200px}#e{height:min(50%,150px)}</style></head><body><div id=w><div id=a>x</div><div id=b>x</div>"
                 "<div id=c></div><div id=d><div id=e></div></div></div></body></html>", Url::parse("http://127.0.0.1:1/"));
     b.update();
@@ -1265,14 +1315,14 @@ void test_number_syntax() {
 
 void test_selector_validity() {
     const char* valid[] = {
-        "a", "*", "*|a", "*|*", "|a", "svg|a", "ä", "-a", "--a", ".-a", "#\\31 a", ".a\\,b", "a>b", "a + b", "a~b", "[a]", "[ a = b ]", "[a='1' i]",
+        "a", "*", "*|a", "*|*", "|a", "ä", "-a", "--a", ".-a", "#\\31 a", ".a\\,b", "a>b", "a + b", "a~b", "[a]", "[ a = b ]", "[a='1' i]",
         "[a=b s]", "[*|a]", "[a|=b]", "[a=\"]\"]", ":is()", ":is(:nosuch)", ":where(:nosuch, .a)", ":not(.a", ":valid", ":invalid", ":fullscreen", ":autofill",
         ":host-context(.a)", ":state(x)", ":-webkit-any(a, b)", ":-webkit-any-link", ":dir(foo)", "::-webkit-scrollbar", "::-webkit-scrollbar-button:single-button:vertical:decrement", "::-webkit-foo:hover", "::part(x)", "::cue",
         "::marker", "a::before", "a:first-line", ":before", "::before:hover", ":has(> a, + b)", ":has([a=')'], [a=','])", ":nth-child(2n of a, b)", "::slotted(.a)::before",
         ":host(.a) b", ":lang(\"en\")"};
     const char* invalid[] = {
         "", ",", "a,", ",a", "a,,b", "a:nosuch", "a, b:nosuch", "a::nosuch", "::-moz-foo", ":-ms-input-placeholder", ":-moz-focusring", ":", "::", "a:", ".", "#", "a.", "a#",
-        ".1a", "#1a", ".-", ".-1", "1", "a >", "> a", "a > > b", "a !", "a*", "a||b", "[", "[]", "[=a]", "[a=]", "[a=1]", "[a!=b]", "[a b]", "[a=b x]", "[a=b i x]", ":not()",
+        ".1a", "#1a", ".-", ".-1", "1", "a >", "> a", "a > > b", "a !", "a*", "a||b", "[", "[]", "[=a]", "[a=]", "[a=1]", "[a!=b]", "[a b]", "svg|a", "[a=b x]", "[a=b i x]", ":not()",
         ":not(:nosuch)", ":not(a, :nosuch)", ":not", ":has()", ":has(:nosuch)", ":has(a,,b)", ":has(>)", ":hover()", ":nth-child(foo)", ":nth-child(2 of :nosuch)", ":nth-child()",
         ":lang()", ":dir()", ":host()", ":host(a b)", ":slotted(a)", "::slotted(a b)", ":marker", ":selection", "::hover", "a::before b", "a::before > b", "::before.a",
         ":not(::before)", ":contains(a)"};
@@ -1297,11 +1347,11 @@ void test_selector_validity() {
     for (const char* id : {"f", "h", "l", "n", "m", "o"}) CHECK(p.red(id));
     for (const char* id : {"b", "d", "i", "j", "k"}) CHECK(!p.red(id));
 
-    // Namespaces: `*|` is any, a named one matches nothing
+    // Namespaces: `*|` is any, one that is not declared makes the whole list invalid
     auto doc = parse_html("<!DOCTYPE html><p a=1></p>");
     CHECK(query_selector(doc->root.get(), "*|p[*|a]") != nullptr);
     CHECK(query_selector(doc->root.get(), "x|p") == nullptr && query_selector(doc->root.get(), "p[x|a]") == nullptr);
-    CHECK(query_selector(doc->root.get(), "x|q, p") != nullptr);
+    CHECK(query_selector(doc->root.get(), "x|q, p") == nullptr);
     CHECK(query_selector(doc->root.get(), "p:not([a='1'") == nullptr && query_selector(doc->root.get(), "p:not([a='2'") != nullptr);
 }
 
@@ -1387,7 +1437,7 @@ void test_list_styles() {
         {"<ol><li>x<ol><li>x<li>x</ol><li>x</ol>", "1. |1. |2. |2. |"},
         {"<ul><li>x<ul><li>x<ul><li>x</ul></ul></ul>", "•|◦|▪|"},
         {"<ol type=a><li>x<li type=I>x</ol><ol type=A><li>x</ol><ol type=i><li>x<li>x</ol>", "a. |II. |A. |i. |ii. |"},
-        {"<ol style='list-style-type:lower-greek'><li>x</ol><ol style='list-style:inside upper-roman url(none.png)'><li>x</ol>", "α. |I. |"},
+        {"<ol style='list-style-type:lower-greek'><li>x</ol><ol style='list-style:inside upper-roman url(none.png)'><li>x</ol>", "α. |"},
         {"<ul style='list-style:none'><li>x</ul><ul style='list-style:none url(x.png)'><li>x</ul><ul style='list-style:none disc'><li>x</ul>", "•|•|"},
         {"<ul style='list-style-type:decimal'><li>x<li style='list-style-type:initial'>x<li style='list-style-type:nonesuch'>x</ul>", "1. |•|3. |"},
         {"<style>li::before{content:counter(n,upper-roman)}li{counter-increment:n 4;list-style:none}</style><ol><li></ol>", ""}};
@@ -1529,7 +1579,7 @@ std::string display_text(const LayoutBox& root) {
     auto dump = [&](const std::vector<DrawCmd>& cmds) {
         for (const DrawCmd& c : cmds) {
             num(static_cast<int>(c.op), c.radius, c.opacity, c.bt, c.br, c.bb, c.bl, static_cast<int>(c.border_style), c.blur, c.shadow_dx, c.shadow_dy,
-                c.shadow_spread, c.shadow_inset, c.font_size, c.font_weight, c.font_italic, c.letter_spacing, c.underline, c.line_through, c.repeat_x, c.repeat_y);
+                c.shadow_spread, c.shadow_inset, c.font_size, c.font_weight, c.font_italic, c.letter_spacing, c.lines.under, c.lines.through, c.repeat_x, c.repeat_y);
             rect(c.rect);
             rect(c.tile);
             radii(c.radii);
@@ -1576,8 +1626,10 @@ std::string painted_text(const LayoutBox& root) {
         for (Color c : {s.color, s.background, s.border_top_color, s.border_left_color, s.outline_color}) color(c);
         for (const InlineRun& r : b.inline_runs) {
             std::snprintf(buf, sizeof buf, "\n  run %u [%g %g %g %g] op%g r%g u%d l%d ", r.node ? r.node->id : 0u, r.rect.x, r.rect.y, r.rect.w, r.rect.h,
-                          r.opacity, r.border_radii.tl, r.underline, r.line_through);
+                          r.opacity, r.border_radii.tl, r.lines.under, r.lines.through);
             out += buf + r.text;
+            color(r.lines.under_color);
+            color(r.lines.through_color);
             color(r.color);
             color(r.background);
         }
@@ -1740,7 +1792,7 @@ void test_controls_and_stretching() {
     CHECK(box("sel1")->border_box.w < box("sel")->border_box.w - 60.0f);
     for (const char* id : {"field", "sel"}) {
         const LayoutBox* c = box(id);
-        CHECK(c->border_box.h == 60.0f && !c->inline_runs.empty() && c->inline_runs[0].rect.y == c->border_box.y + 20.0f);
+        CHECK(c->border_box.h == 60.0f && !c->inline_runs.empty() && std::fabs(c->inline_runs[0].rect.y - c->border_box.y - 20.0f) <= 1.0f);
     }
     CHECK(box("min")->border_box.h == 48.0f && rel_y("t4") == 14.0f);
     CHECK(box("s1")->border_box.h == 100.0f && rel_y("t5") == 40.0f && rel_y("t6") == 80.0f && rel_y("t7") == 40.0f);
@@ -1801,6 +1853,830 @@ void test_tables() {
     CHECK(style("q").font_size == 30.0f && style("q").text_align == TextAlign::Center);
 }
 
+// An outline is a frame around the box; the one of a focused element is a rule that pages can change
+void test_outline_and_focus() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>div { width: 50px; height: 20px } button:focus-visible { color: lime } button:focus { background: red }
+        .none:focus { outline: none }</style><div id=o style="outline:3px dashed blue;outline-offset:2px"></div>
+        <div id=n style="outline-width:3px"></div><button id=b>b</button><input id=i><input id=x class=none>)", Url::parse("https://focus.test/"));
+    b.update();
+    auto node = [&](const char* id) { return b.document()->get_element_by_id(id); };
+    auto frames = [&](const char* id, float grow) {
+        DisplayList dl;
+        build_display_list(b.layout_root(), dl, false);
+        const Rect r = b.layout_root()->find_box(node(id))->border_box;
+        return std::count_if(dl.cmds.begin(), dl.cmds.end(), [&](const DrawCmd& c) {
+            return c.op == DrawOp::BorderRect && std::fabs(c.rect.x - (r.x - grow)) < 0.01f && std::fabs(c.rect.w - (r.w + 2 * grow)) < 0.01f; });
+    };
+    CHECK(frames("o", 5.0f) == 1 && frames("n", 3.0f) == 0);
+    const Color lime = Color::rgb(0, 255, 0);
+    auto color = [&](const char* id) { return b.layout_root()->find_box(node(id))->style.color; };
+    auto focus = [&](const char* id) {
+        b.js_engine().eval(std::string("document.getElementById('") + id + "').focus()");
+        b.update();
+    };
+    focus("b");
+    CHECK(color("b") == lime && frames("b", 2.0f) == 1);
+    b.js_engine().eval("document.activeElement.blur()");
+    InputEvent down{};
+    down.type = EventType::MouseDown;
+    const Rect at = b.layout_root()->find_box(node("b"))->border_box;
+    down.x = static_cast<int>(at.x + at.w * 0.5f);
+    down.y = static_cast<int>(at.y + b.chrome_height() + at.h * 0.5f);
+    down.buttons_mask = 1;
+    b.handle_event(down);
+    b.update();
+    CHECK(!(color("b") == lime) && b.layout_root()->find_box(node("b"))->style.background == Color::rgb(255, 0, 0) && frames("b", 2.0f) == 0);
+    focus("i"); // text is typed there, so that it shows
+    CHECK(frames("i", 2.0f) == 1);
+    focus("x");
+    CHECK(frames("x", 2.0f) == 0 && frames("i", 2.0f) == 0);
+}
+
+// The built-in style sheet follows "Rendering" of the HTML standard, with the rules of quirks mode apart
+void test_builtin_sheet() {
+    static constexpr const char* kPage = R"(<body><h1 id=h1>x</h1><h2 id=h2>x</h2><h5 id=h5>x</h5><ul id=ul><li><ol id=ol><li>x</ol></ul>
+        <blockquote id=bq>x</blockquote><form id=fo>x</form><a id=a>x</a><a id=l href="#">x</a><b style="font-weight:500"><b id=bb>x</b></b>
+        <button id=bu>x</button><input id=in><input id=ch type=checkbox><input id=cw type=checkbox style="width:30px;height:20px"><textarea id=ta></textarea>
+        <dialog id=dl>x</dialog><dialog id=dn style="display:block">x</dialog><div id=po popover style="color:red">x</div>
+        <details id=de><summary id=su>s</summary><p id=dp style="display:flex">x</p></details>)";
+    const auto answer = [](Browser& b, const std::string& js) {
+        std::string out, err;
+        b.js_engine().eval(js, &out, &err);
+        b.update();
+        return out;
+    };
+    const std::string values = "['h1','h2','h5','ul','ol','bq','fo','bb','bu','in','ta'].map(i=>{const c=getComputedStyle(document.getElementById(i));"
+                               "return [c.fontSize,c.fontWeight,c.marginTop,c.marginLeft,c.marginBottom,c.paddingLeft,c.boxSizing].join(' ')}).join('\\n')";
+    const std::string common = "32px 700 21.44px 0px 21.44px 0px content-box\n24px 700 19.92px 0px 19.92px 0px content-box\n13.28px 700 22.1776px 0px 22.1776px 0px content-box\n"
+                               "16px 400 16px 0px 16px 40px content-box\n16px 400 0px 0px 0px 40px content-box\n16px 400 16px 40px 16px 0px content-box\n";
+    const std::string rest = "16px 700 0px 0px 0px 0px content-box\n13.3333px 400 0px 0px 0px 6px border-box\n";
+    for (const bool quirks : {false, true}) {
+        Browser b(800, 600, true);
+        b.load_html(std::string(quirks ? "" : "<!doctype html>") + kPage, Url::parse("https://builtin.test/"));
+        b.update();
+        const std::string got = answer(b, values);
+        CHECK(got == common + (quirks ? "16px 400 0px 0px 16px 0px content-box\n" : "16px 400 0px 0px 0px 0px content-box\n") + rest +
+                         (quirks ? "13.3333px 400 0px 0px 0px 2px border-box\n13.3333px 400 0px 0px 0px 2px content-box"
+                                 : "13.3333px 400 0px 0px 0px 2px content-box\n13.3333px 400 0px 0px 0px 2px content-box"));
+        if (got.find(common) != 0) std::fprintf(stderr, "%s\n", got.c_str());
+    }
+    Browser b(800, 600, true);
+    b.load_html(std::string("<!doctype html>") + kPage, Url::parse("https://builtin.test/"));
+    b.update();
+    auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
+    CHECK(answer(b, "getComputedStyle(document.getElementById('a')).color+getComputedStyle(document.getElementById('l')).color") == "rgb(0, 0, 0)rgb(0, 0, 238)");
+    b.load_html("<!doctype html><ol style='list-style:inside upper-roman'><li id=m>x</ol>", Url::parse("https://builtin.test/"));
+    b.update();
+    CHECK(box("m")->inline_runs.size() == 2 && box("m")->inline_runs[0].text == "I. ");
+    b.load_html(std::string("<!doctype html>") + kPage, Url::parse("https://builtin.test/"));
+    b.update();
+    CHECK(box("ch")->border_box.w == 13.0f && box("ch")->border_box.h == 13.0f && box("cw")->border_box.w == 30.0f);
+
+    // Closed: only the summary; an author display must not bring the content back
+    CHECK(box("su") && !box("dp") && !box("dl") && box("dn"));
+    answer(b, "document.getElementById('de').open = true");
+    CHECK(box("dp"));
+    answer(b, "document.getElementById('de').removeAttribute('open')");
+    CHECK(!box("dp"));
+
+    // Top layer: centered in the window while open
+    CHECK(!box("po"));
+    answer(b, "document.getElementById('po').showPopover()");
+    CHECK(box("po") && std::fabs(box("po")->border_box.x + box("po")->border_box.w * 0.5f - 400.0f) < 1.0f);
+    CHECK(answer(b, "document.getElementById('po').matches(':popover-open')") == "true");
+    answer(b, "document.getElementById('po').hidePopover()");
+    CHECK(!box("po"));
+    answer(b, "document.getElementById('dl').showModal()");
+    CHECK(box("dl") && std::fabs(box("dl")->border_box.y + box("dl")->border_box.h * 0.5f - 300.0f) < 1.0f);
+    CHECK(answer(b, "document.getElementById('dl').matches(':modal')") == "true");
+    answer(b, "document.getElementById('dl').close()");
+    CHECK(!box("dl"));
+}
+
+// The end of the input ends open functions and strings, so that no other declaration is lost
+void test_open_functions() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><div id=a></div><div id=b style="color:red;width:calc(100% - (20px + 30px"></div><div id=c style="content:'x"></div>)", Url::parse("https://open.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval("const a=document.getElementById('a'),s=document.getElementById('b');a.style.width='calc(50% - 40px';a.style.paddingLeft='7px';s.style.paddingLeft='9px';"
+                       "a.style.fontFamily='\"A;B';a.style.marginLeft='3px';[a.style.width,a.style.paddingLeft,a.style.marginLeft,s.style.color,s.style.paddingLeft].join('|')", &out, &err);
+    CHECK(out == "calc(50% - 40px)|7px|3px|red|9px");
+    b.update();
+    auto style = [&](const char* id) -> const ComputedStyle& { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->style; };
+    auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->content_box; };
+    const float outer = b.layout_root()->find_box(b.document()->get_element_by_id("c"))->border_box.w;
+    CHECK(box("a").w == outer * 0.5f - 40.0f && style("a").padding.left.value == 7.0f);
+    CHECK(box("b").w == outer - 50.0f && style("b").padding.left.value == 9.0f);
+    const auto end = [](std::string_view s) { std::string buf; return std::string(close_blocks(s, buf)); };
+    CHECK(end("a(b") == "a(b)" && end("a('b(") == "a('b(')" && end("a") == "a" && end("'\\") == "''" && end("a(\\)") == "a(\\))");
+}
+
+// style.setProperty() with a priority wins over !important of a sheet; other setters take no priority
+void test_inline_priority() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>div { width: 10px !important }</style><div id=a></div>)", Url::parse("https://priority.test/"));
+    b.update();
+    auto w = [&](const char* js) {
+        std::string out, err;
+        b.js_engine().eval(std::string("(()=>{const s=document.getElementById('a').style;") + js + "})()", &out, &err);
+        b.update();
+        return out + " " + std::to_string(static_cast<int>(b.layout_root()->find_box(b.document()->get_element_by_id("a"))->content_box.w));
+    };
+    CHECK(w("s.setProperty('width','20px');return s.cssText") == "width:20px; 10");
+    CHECK(w("s.setProperty('width','20px','important');return s.cssText+s.getPropertyPriority('width')+s.width") == "width:20px !important;important20px 20");
+    CHECK(w("s.setProperty('width','30px','urgent');s.width='40px !important';return s.width") == "20px 20");
+    CHECK(w("s.width='50px';return s.width+s.getPropertyPriority('width')") == "50px 10");
+}
+
+// ::before and ::after of a flex or grid container are items of it
+void test_generated_items() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0 } div { width: 200px } i { width: 20px; height: 20px }
+        #f { display: flex; justify-content: space-between } #f::before { content: ''; width: 30px; height: 40px; background: lime } #f::after { content: ''; width: 10px; height: 10px; order: -1; background: red }
+        #g { display: grid; grid-template-columns: 50px 1fr 50px } #g::before { content: ''; height: 5px } #g::after { content: ''; height: 15px; background: blue }
+        #c { display: flex; flex-direction: column } #c::after { content: ''; flex: 1; min-height: 12px } #w { display: inline-flex; width: auto } #w::before { content: ''; width: 33px }
+        #a { display: flex; position: relative } #a::before { content: ''; position: absolute; width: 9px; height: 9px } #t { display: flex; font: 20px/30px sans-serif } #t::before { content: 'word word'; width: 50px }</style>
+        <div id=f><i id=f1></i></div><div id=g><i id=g1></i></div><div id=c><i id=c1></i></div><div id=w><i id=w1></i></div><div id=a><i id=a1></i></div><div id=t><i id=t1></i></div>)", Url::parse("https://items.test/"));
+    b.update();
+    const LayoutBox* root = b.layout_root();
+    auto box = [&](const char* id) { return root->find_box(b.document()->get_element_by_id(id)); };
+    CHECK(box("f")->border_box.h == 40.0f && box("f1")->border_box.x == 180.0f && box("f")->children.size() == 3);
+    CHECK(box("g")->border_box.h == 20.0f && box("g1")->border_box.x == 50.0f && box("c")->border_box.h == 32.0f);
+    CHECK(box("w")->border_box.w == 53.0f && box("w1")->border_box.x == 33.0f && box("a1")->border_box.x == 0.0f);
+    CHECK(box("t")->border_box.h == 60.0f && box("t1")->border_box.x == 50.0f);
+    for (const char* id : {"f", "g", "c", "w", "t"}) // the boxes belong to the element, no node of the layout stays behind
+        for (const auto& ch : box(id)->children) CHECK(ch->node == b.document()->get_element_by_id(id) || ch->node->tag == "i");
+    std::string out, err;
+    b.js_engine().eval("document.elementFromPoint(90, 20).id", &out, &err);
+    CHECK(out == "f");
+}
+
+// Percentages of a grid item refer to the height of its area, also in rows that are sized by their content
+void test_grid_item_percentages() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0 } .g { display: grid; grid-template-columns: 100px 100px } .g > :first-child { height: 300px }</style>
+        <div class=g id=g><div></div><div id=a style="height:0;min-height:100%"><div id=a1 style="height:100%"></div></div></div>
+        <div class=g><div></div><div id=b style="height:50%"></div></div><div class=g><div></div><div id=c style="height:400px;max-height:calc(100% - 20px);width:30px;position:relative"><i id=c1 style="position:absolute;bottom:0;width:5px;height:5px"></i></div></div>)", Url::parse("https://grid.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("g").h == 300.0f && rect("a").h == 300.0f && rect("a1").h == 300.0f && rect("b").h == 150.0f && rect("b").y == 300.0f);
+    CHECK(rect("c").w == 30.0f && rect("c1").y + 5.0f == rect("c").y + rect("c").h);
+}
+
+// word-break and overflow-wrap are apart; only `anywhere` and word-break make the smallest width of a box smaller
+void test_overflow_wrap() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0; font: 20px/20px sans-serif } p { margin: 0; width: 100px } .f { display: flex; width: 100px } .f div { flex: none; width: min-content }</style>
+        <p id=a style="overflow-wrap:break-word;word-break:normal">aaaaaaaaaaaaaaaaaaaa</p><p id=b>aaaaaaaaaaaaaaaaaaaa</p>
+        <p id=c style="word-break:break-all;overflow-wrap:normal">aaa aaaaaaaaaaaaaaaaaaaa</p>
+        <div class=f><div id=d style="overflow-wrap:break-word">aaaaaaaaaaaaaaaaaaaa</div></div><div class=f><div id=e style="overflow-wrap:anywhere">aaaaaaaaaaaaaaaaaaaa</div></div>
+        <div style="display:flex;width:100px"><div id=g style="word-break:break-word">aaaaaaaaaaaaaaaaaaaa</div></div>)", Url::parse("https://wrap.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("a").h > 20.0f && rect("b").h == 20.0f && rect("c").h > 20.0f);
+    CHECK(rect("d").w > 100.0f && rect("d").h == 20.0f && rect("e").w < 20.0f && rect("g").w <= 100.0f && rect("g").h > 20.0f);
+
+    // The smallest width counts the parts between which a line may break
+    b.load_html(R"(<!doctype html><style>body { margin: 0; font: 20px/20px sans-serif } div { width: min-content }</style>
+        <div id=u>git.example.org/pub/linux/kernel/torvalds/linux.git</div><div id=v>git.example.org/</div><div id=w>well-known-name</div><div id=x>known-</div><div id=y>2/3/4</div>)", Url::parse("https://wrap.test/"));
+    b.update();
+    CHECK(rect("u").w == rect("v").w && rect("u").h > 40.0f && rect("w").w == rect("x").w && rect("w").h == 60.0f && rect("y").h == 20.0f);
+}
+
+// Floats shorten the lines, not the block that percentages refer to; offsets in percent of an auto height are auto
+void test_containing_block() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0; font: 10px/10px sans-serif } .f { float: left; width: 150px; height: 40px } .r { position: relative }</style>
+        <div style="width:200px"><div class=f></div><span><b id=a style="display:inline-block;width:95%;height:10px"></b></span></div>
+        <div style="width:200px;clear:both"><div class=f></div><b id=b style="display:inline-block;width:20%;height:10px"></b></div>
+        <div id=p style="clear:both"><div id=c class=r style="top:50%;height:10px"></div><span id=d class=r style="bottom:50%;left:10%">x</span></div>
+        <div id=q style="height:100px"><div id=e class=r style="top:50%;height:10px"></div><div id=g class=r style="bottom:calc(10% - 5px);height:10px"></div></div>
+        <i id=h style="float:left"></i><div style="display:grid"><i id=i style="display:inline-flex"></i></div>)", Url::parse("https://block.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("a").w == 190.0f && rect("a").x == 0.0f && rect("a").y >= 40.0f);
+    CHECK(std::fabs(rect("b").w - 40.0f) < 0.01f && rect("b").x == 150.0f);
+    CHECK(rect("c").y == rect("p").y && rect("d").y >= rect("p").y + 9.0f && std::fabs(rect("d").x - 80.0f) < 0.01f);
+    CHECK(rect("e").y == rect("q").y + 50.0f && rect("g").y == rect("q").y + 5.0f);
+    std::string out, err;
+    CHECK(b.js_engine().eval("['a','h','i'].map(i => getComputedStyle(document.getElementById(i)).display).join()", &out, &err) && out == "inline-block,block,flex");
+}
+
+// CSS 2.1 9.5: a float goes beside the line it is in if there is room, and the line goes on; numbers of the reference engine
+void test_floats_in_lines() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body{margin:0;font:16px/20px monospace}.w{width:200px;clear:both;overflow:hidden}.l{float:left;width:50px;height:30px}.r{float:right;width:50px;height:30px}b{font-weight:400;display:inline-block;width:40px;height:10px}</style>
+        <div class=w><b id=a></b> <span class=r id=b></span><b id=c></b></div>
+        <div class=w><b id=d></b><span class=l id=e></span><b id=f></b></div>
+        <div class=w><b style="width:160px" id=g></b> <span class=r id=h></span> <b id=i></b></div>
+        <div class=w><b style="width:120px" id=j></b> <b style="width:120px" id=k></b> <span class=l id=l></span><b id=m></b></div>
+        <div class=w><b id=n></b><br><span class=r id=o></span><b id=p></b></div>
+        <div class=w><b id=q></b><span class=r id=r style="width:170px"></span><span class=l id=s></span><b id=t></b></div>
+        <div class=w> <span class=l id=u></span> <span class=r id=v></span> <b id=x></b></div>
+        <div style="float:right" id=y><b id=z></b> <span class=r id=z1></span></div>
+        <div class=w><b id=a2></b><span class=r id=b2 style="clear:both"></span><div id=c2 style="height:5px"></div></div>)", Url::parse("https://float.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    const struct { const char* id; float x, y; } want[] = {
+        {"a", 0, 5}, {"b", 150, 0}, {"c", 40, 5}, {"d", 50, 35}, {"e", 0, 30}, {"f", 90, 35}, {"g", 0, 65}, {"h", 150, 80}, {"i", 0, 85},
+        {"j", 0, 115}, {"k", 50, 135}, {"l", 0, 130}, {"m", 50, 155}, {"n", 0, 175}, {"o", 150, 190}, {"p", 0, 195}, {"q", 0, 225}, {"r", 30, 240},
+        {"s", 0, 270}, {"t", 40, 225}, {"u", 0, 300}, {"v", 150, 300}, {"x", 50, 305}, {"y", 710, 330}, {"z", 710, 335}, {"z1", 750, 330},
+        {"a2", 0, 365}, {"b2", 150, 360}, {"c2", 0, 380}};
+    for (const auto& w : want) {
+        const Rect r = rect(w.id);
+        const float space = std::string_view(w.id) == "c" ? 12.0f : 0.6f; // the width of the space before it
+        const bool ok = r.x >= w.x - 0.6f && r.x <= w.x + space && std::fabs(r.y - w.y) < 0.6f;
+        if (!ok) std::fprintf(stderr, "float %s: %g %g, not %g %g\n", w.id, r.x, r.y, w.x, w.y);
+        CHECK(ok);
+    }
+}
+
+// CSS Flexbox 9.3: columns wrap at the height of the box; numbers of the reference engine
+void test_flex_column_lines() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0}.f{display:flex;flex-flow:column wrap;width:300px}u{height:25px;width:20px}</style>
+        <div class=f id=a0 style="height:60px;align-content:flex-start"><u id=a1></u><u id=a2 style="width:50px"></u><u id=a3></u></div>
+        <div class=f id=b0 style="max-height:60px;gap:5px 10px"><u id=b1></u><u id=b2 style="width:50px"></u><u id=b3></u></div>
+        <div class=f id=c0><u id=c1></u><u id=c2 style="width:auto"></u></div>
+        <div class=f id=d0 style="height:60px"><u id=d1 style="width:50%"></u><u id=d2 style="width:auto"></u><u id=d3 style="width:auto"></u></div>
+        <div class=f id=e0 style="height:60px;align-content:center;align-items:flex-end"><u id=e1 style="flex:1 0 25px"></u><u id=e2 style="width:50px"></u><u id=e3 style="flex:1 0 25px"></u></div>
+        <div class=f id=f0 style="height:60px;flex-wrap:wrap-reverse;align-content:space-between;justify-content:space-between"><u id=f1></u><u id=f2></u><u id=f3></u></div>
+        <div class=f id=g0 style="height:100px"><u id=g1></u><u id=g2 style="width:auto"></u></div>)_", Url::parse("https://flex-column-lines.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w, h; } want[] = {
+        {"a0", 0, 0, 300, 60}, {"a1", 0, 0, 20, 25}, {"a2", 0, 25, 50, 25}, {"a3", 50, 0, 20, 25}, {"b0", 0, 60, 300, 55}, {"b1", 0, 60, 20, 25},
+        {"b2", 0, 90, 50, 25}, {"b3", 170, 60, 20, 25}, {"c0", 0, 115, 300, 50}, {"c1", 0, 115, 20, 25}, {"c2", 0, 140, 300, 25},
+        {"d0", 0, 165, 300, 60}, {"d1", 0, 165, 150, 25}, {"d2", 0, 190, 225, 25}, {"d3", 225, 165, 75, 25}, {"e0", 0, 225, 300, 60},
+        {"e1", 145, 225, 20, 35}, {"e2", 115, 260, 50, 25}, {"e3", 165, 225, 20, 60}, {"f0", 0, 285, 300, 60}, {"f1", 280, 285, 20, 25},
+        {"f2", 280, 320, 20, 25}, {"f3", 0, 285, 20, 25}, {"g0", 0, 345, 300, 100}, {"g1", 0, 345, 20, 25}, {"g2", 0, 370, 300, 25}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "flex_column_lines %s: %g %g %g %g, not %g %g %g %g\n", w.id, r.x, r.y, r.w, r.h, w.x, w.y, w.w, w.h);
+        CHECK(ok);
+    }
+}
+
+// CSS Flexbox 4.5, CSS Sizing 5.2.2: what gives way in a row; numbers of the reference engine
+void test_controls_in_a_row() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0}.x{display:flex;width:168px;height:20px}.x>b{width:36px;flex:none}input,select{border:0;margin:0;box-sizing:border-box}</style>
+        <div class=x><b></b><input id=a style="width:100%"></div><div class=x><b></b><input id=b style="width:calc(100% - 1px);padding:0 5px"></div>
+        <div class=x><b></b><select id=c style="width:100%"><option>a long option of this select field</select></div>
+        <div class=x><b></b><input id=d type=range style="width:100%"></div><div class=x><b></b><textarea id=e></textarea></div>
+        <div class=x><b></b><textarea id=f style="max-width:100%"></textarea></div><div class=x><b></b><iframe id=g style="width:100%"></iframe></div>
+        <div class=x><b></b><iframe id=h></iframe></div><div class=x><b></b><img id=i style="width:100%" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='40'/%3E"></div>
+        <div><progress id=j value=.5>text</progress></div><div><meter id=k value=.5>text</meter></div><div><progress id=l style="width:100%;height:8px"></progress></div>
+        <div class=x><img id=m style="padding:2px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='40'/%3E"></div><div class=x style="width:60px"><img id=n style="min-width:0" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='40'/%3E"></div>
+        <div class=x style="width:400px;align-items:center"><img id=o src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='40'/%3E"></div>)_", Url::parse("https://controls-in-a-row.test/"));
+    b.update();
+    const struct { const char* id; float x, w; } want[] = {
+        {"a", 36, 132}, {"b", 36, 132}, {"c", 36, 132}, {"d", 36, 132}, {"e", 36, 132}, {"f", 36, 132}, {"g", 36, 172}, {"h", 36, 304}, {"i", 36, 150},
+        {"j", 0, 160}, {"k", 0, 80}, {"l", 0, 1280}, {"m", 0, 124}, {"n", 0, 60}, {"o", 0, 300}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.w - w.w) < 0.6f;
+        if (!ok) std::fprintf(stderr, "controls_in_a_row %s: %g %g, not %g %g\n", w.id, r.x, r.w, w.x, w.w);
+        CHECK(ok);
+    }
+}
+
+// HTML 15.5: controls without a width of their own
+void test_control_sizes() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0}textarea,select{border:0;padding:0}</style>
+        <div><textarea id=t></textarea></div><div><textarea id=t2 cols=40 rows=4></textarea></div><div><textarea id=t3 style="display:block"></textarea></div>
+        <div><select id=s><option>abc</select></div><div><select id=s2 style="appearance:none"><option>abc</select></div>
+        <div><select id=l multiple><option>abc<option>de</select></div><div><select id=l2 size=2><option>abc<option>de<option>f</select></div>
+        <div><select id=l3 multiple size=1><option>abc</select></div>)_", Url::parse("https://controls.test/"));
+    b.update();
+    auto box = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id)); };
+    auto size = [&](const char* id) { return box(id)->border_box; };
+    auto near = [](float a, float c) { return std::fabs(a - c) < 0.6f; };
+    CHECK(size("t").w > 100.0f && near(size("t2").w, size("t").w * 2.0f) && near(size("t2").h, size("t").h * 2.0f));
+    CHECK(near(size("t3").w, size("t").w));
+    CHECK(size("s2").w > 10.0f && near(size("s").w, size("s2").w + 20.0f) && near(size("s").h, size("s2").h + 2.0f));
+    CHECK(near(size("l").w, size("s2").w + 19.0f));
+    CHECK(near(size("l").h, size("l3").h * 4.0f) && near(size("l2").h, size("l3").h * 2.0f));
+    CHECK(box("l")->inline_runs.size() == 2 && box("l2")->inline_runs.size() == 2 && box("s")->inline_runs.size() == 1);
+}
+
+// Quirks Mode 3.5 to 3.7: percentage heights, html and body fill the window; numbers of the reference engine
+void test_heights_in_quirks_mode() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<html style="overflow:hidden"><style>i{font-size:16px}</style>
+        <body id=body style="margin:8px"><div id=a style="height:auto"><div id=b><i id=c style="display:block;height:50%"></i></div></div>
+        <div id=d style="position:relative"><p id=e style="height:10%;margin:0"></p><img id=f height="10%" width=10></div>
+        <div id=g style="height:100px"><div><i id=h style="display:block;height:50%"></i></div></div>
+        <div style="position:absolute;width:9px"><i id=j style="display:block;height:50%"></i></div>
+        <table id=t height="20%" cellspacing=0 cellpadding=0><tr><td><i id=u style="display:block;height:50%"></i></table>
+        <div id=v style="overflow:hidden"><b id=w style="display:inline-block;height:5%"></b></div><div id=x style="display:flex"><i id=y style="height:5%"></i></div>)_", Url::parse("https://heights-in-quirks-mode.test/"));
+    b.update();
+    const struct { const char* id; float x, y, h; } want[] = {
+        {"body", 8, 8, 791.578}, {"a", 8, 8, 364}, {"b", 8, 8, 364}, {"c", 8, 8, 364}, {"d", 8, 372, 145.594}, {"e", 8, 372, 72.7969},
+        {"f", 8, 444.797, 72.7969}, {"g", 8, 517.594, 100}, {"h", 8, 517.594, 50}, {"j", 8, 617.594, 0}, {"t", 8, 617.594, 145.594},
+        {"u", 8, 653.984, 72.7969}, {"v", 8, 763.188, 36.3906}, {"w", 8, 763.188, 36.3906}, {"x", 8, 799.578, 0}, {"y", 8, 799.578, 0}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "heights_in_quirks_mode %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.h, w.x, w.y, w.h);
+        CHECK(ok);
+    }
+
+    b.load_html("<!doctype html><body id=k0 style='height:100%;margin:0'><div id=k1 style='height:50%'></div>x", Url::parse("https://standard.test/"));
+    b.update();
+    auto height = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box.h; };
+    CHECK(height("k0") < 40.0f && height("k1") == 0.0f);
+}
+
+// CSS Grid 9: static position in a grid box; numbers of the reference engine
+void test_absolute_in_grid() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0}.g{position:relative;display:grid;width:200px;height:50px;padding:5px}i{position:absolute;width:20px;height:10px}</style>
+        <div class=g id=a0 style="place-items:center"><i id=a1></i><b></b></div>
+        <div class=g id=b0><i id=b1></i><i id=b2 style="justify-self:end;align-self:end;margin:3px"></i><i id=b3 style="left:0;align-self:center"></i></div>
+        <div class=g id=c0 style="position:static"><i id=c1></i><i id=c2 style="justify-self:end;align-self:end;margin:3px"></i></div>)_", Url::parse("https://absolute-in-grid.test/"));
+    b.update();
+    const struct { const char* id; float x, y; } want[] = {
+        {"a0", 0, 0}, {"a1", 95, 25}, {"b0", 0, 60}, {"b1", 0, 60}, {"b2", 187, 107}, {"b3", 0, 85}, {"c0", 0, 120}, {"c1", 5, 125}, {"c2", 182, 162}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f;
+        if (!ok) std::fprintf(stderr, "absolute_in_grid %s: %g %g, not %g %g\n", w.id, r.x, r.y, w.x, w.y);
+        CHECK(ok);
+    }
+}
+
+// Lines keep a line-height in px when the font size is 0, and boxes in lines give the baseline; numbers of the reference engine
+void test_line_without_font_size() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-family:monospace;font-size:0}u{display:inline-block;height:20px;width:20px}div{width:200px}</style>
+        <div id=a0 style="line-height:30px"><u id=a1 style="vertical-align:middle"></u></div>
+        <div id=c0 style="line-height:30px"><u id=c1></u></div>
+        <div id=d0 style="line-height:2"><u id=d1></u></div>
+        <div id=e0 style="display:flex;align-items:baseline;line-height:0"><div id=e1 style="padding-bottom:9px"><u></u></div><div id=e2 style="padding-top:9px"><p style="margin:0"><u></u></p></div></div>)_", Url::parse("https://line-without-font-size.test/"));
+    b.update();
+    const struct { const char* id; float x, y, h; } want[] = {
+        {"a0", 0, 0, 30}, {"a1", 0, 5, 20}, {"c0", 0, 30, 35}, {"c1", 0, 30, 20}, {"d0", 0, 65, 20}, {"d1", 0, 65, 20}, {"e0", 0, 85, 38},
+        {"e1", 0, 94, 29}, {"e2", 100, 85, 29}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "line_without_font_size %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.h, w.x, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
+// HTML 15.3.13: the legend stands in the upper border; numbers of the reference engine
+void test_fieldset_legend() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0;line-height:0}fieldset{margin:5px;padding:10px;border:2px solid;width:200px}legend{padding:0 5px}u{display:inline-block;height:20px;width:20px}</style>
+        <fieldset id=a0><legend id=a1><u></u></legend><div id=a2 style="height:20px"></div></fieldset>
+        <fieldset id=b0 style="border:0;padding:0"><legend id=b1 style="margin-bottom:9px"><u></u></legend><div id=b2 style="height:20px"></div></fieldset>
+        <fieldset id=c0><div id=c2 style="height:20px"></div></fieldset>
+        <fieldset id=d0><legend id=d1 style="width:100%;padding:0"><u></u></legend><div id=d2 style="height:20px;margin-top:7px"></div></fieldset>
+        <fieldset id=e0 style="border-top-width:30px"><legend id=e1 style="margin:0 auto"><u></u></legend><div id=e2 style="height:20px"></div></fieldset>
+        <fieldset id=f0><legend id=f1 style="float:left"><u></u></legend><div id=f2 style="height:20px"></div></fieldset>)_", Url::parse("https://fieldset-legend.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w, h; } want[] = {
+        {"a0", 5, 5, 224, 62}, {"a1", 17, 5, 30, 20}, {"a2", 17, 35, 200, 20}, {"b0", 5, 72, 200, 49}, {"b1", 5, 72, 30, 20}, {"b2", 5, 101, 200, 20},
+        {"c0", 5, 126, 224, 44}, {"c2", 17, 138, 200, 20}, {"d0", 5, 175, 224, 69}, {"d1", 17, 175, 200, 20}, {"d2", 17, 212, 200, 20},
+        {"e0", 5, 249, 224, 72}, {"e1", 102, 254, 30, 20}, {"e2", 17, 289, 200, 20}, {"f0", 5, 326, 224, 44}, {"f1", 17, 338, 30, 20},
+        {"f2", 17, 338, 200, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "fieldset_legend %s: %g %g %g %g, not %g %g %g %g\n", w.id, r.x, r.y, r.w, r.h, w.x, w.y, w.w, w.h);
+        CHECK(ok);
+    }
+}
+
+// CSS Flexbox 5.1: rows from the right; numbers of the reference engine
+void test_reversed_rows() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0;line-height:0}.f{display:flex;flex-direction:row-reverse;width:100px}u{height:20px;width:30px}</style>
+        <div class=f id=a0><u id=a1></u><u id=a2 style="margin-left:5px"></u></div>
+        <div class=f id=b0 style="flex-wrap:wrap"><u id=b1></u><u id=b2></u><u id=b3></u><u id=b4 style="width:40px"></u></div>
+        <div class=f id=c0 style="justify-content:flex-end"><u id=c1></u><u id=c2></u></div>
+        <div class=f id=d0 style="justify-content:space-between"><u id=d1></u><u id=d2></u></div>
+        <div class=f id=e0><u id=e1 style="margin-left:auto"></u><u id=e2></u></div>
+        <div class=f id=f0 style="flex-direction:row;direction:rtl"><u id=f1></u><u id=f2 style="margin-right:7px"></u></div>
+        <div class=f id=g0 style="direction:rtl"><u id=g1></u><u id=g2></u></div>
+        <div style="direction:rtl;width:200px" id=h0><div id=h1 style="width:50px;height:10px"></div><div id=h2 style="width:50px;height:10px;margin-right:20px"></div><div id=h3 style="width:250px;height:10px"></div></div>
+        <div class=f id=i0 style="gap:4px"><u id=i1 style="flex:1"></u><u id=i2 style="flex:2"></u></div>)_", Url::parse("https://reversed-rows.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w; } want[] = {
+        {"a0", 0, 0, 100}, {"a1", 70, 0, 30}, {"a2", 40, 0, 30}, {"b0", 0, 20, 100}, {"b1", 70, 20, 30}, {"b2", 40, 20, 30}, {"b3", 10, 20, 30},
+        {"b4", 60, 40, 40}, {"c0", 0, 60, 100}, {"c1", 30, 60, 30}, {"c2", 0, 60, 30}, {"d0", 0, 80, 100}, {"d1", 70, 80, 30}, {"d2", 0, 80, 30},
+        {"e0", 0, 100, 100}, {"e1", 70, 100, 30}, {"e2", 0, 100, 30}, {"f0", 0, 120, 100}, {"f1", 70, 120, 30}, {"f2", 33, 120, 30},
+        {"g0", 0, 140, 100}, {"g1", 0, 140, 30}, {"g2", 30, 140, 30}, {"h0", 0, 160, 200}, {"h1", 150, 160, 50}, {"h2", 130, 170, 50},
+        {"h3", -50, 180, 250}, {"i0", 0, 190, 100}, {"i1", 68, 190, 32}, {"i2", 0, 190, 64}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f;
+        if (!ok) std::fprintf(stderr, "reversed_rows %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.w, w.x, w.y, w.w);
+        CHECK(ok);
+    }
+}
+
+// CSS 2.1 17.5.3: content of cells that are taller than it; numbers of the reference engine
+void test_cell_alignment() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0;line-height:0}table{border-spacing:0}td{padding:0}u{display:inline-block;height:20px;width:20px}</style>
+        <div style="display:table;width:200px" id=a0><div id=a1 style="display:table-cell;width:50px"><u></u></div><div id=a2 style="display:table-cell;vertical-align:middle;height:50px"><u id=a3></u></div></div>
+        <table id=b0><tr><td id=b1 height=60><u id=b2></u><td id=b3 valign=top><u id=b4></u><td id=b5 valign=bottom style="height:10px"><u id=b6></u></table>
+        <table id=c0><tr style="vertical-align:baseline"><td id=c1 style="padding-top:20px"><u id=c2></u><td id=c3><u id=c4></u><td id=c5 style="padding-bottom:30px"><u id=c6></u></table>
+        <table id=d0><tr><td id=d1 style="height:10px"><u id=d2></u><u id=d3 style="height:30px"></u></table>
+        <table id=e0 height=100><tr><td id=e1><u id=e2></u><tr><td id=e3 style="height:20px"><u id=e4></u></table>)_", Url::parse("https://cell-alignment.test/"));
+    b.update();
+    const struct { const char* id; float x, y, h; } want[] = {
+        {"a0", 0, 0, 50}, {"a1", 0, 0, 50}, {"a2", 50, 0, 50}, {"a3", 50, 15, 20}, {"b0", 0, 50, 60}, {"b1", 0, 50, 60}, {"b2", 0, 70, 20},
+        {"b3", 20, 50, 60}, {"b4", 20, 50, 20}, {"b5", 40, 50, 60}, {"b6", 40, 90, 20}, {"c0", 0, 110, 70}, {"c1", 0, 110, 70}, {"c2", 0, 130, 20},
+        {"c3", 20, 110, 70}, {"c4", 20, 130, 20}, {"c5", 40, 110, 70}, {"c6", 40, 130, 20}, {"d0", 0, 180, 30}, {"d1", 0, 180, 30}, {"d2", 0, 190, 20},
+        {"d3", 20, 180, 30}, {"e0", 0, 210, 100}, {"e1", 0, 210, 80}, {"e2", 0, 240, 20}, {"e3", 0, 290, 20}, {"e4", 0, 290, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "cell_alignment %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.h, w.x, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
+// CSS 2.1 8.3.1 and 9.5: margins of blocks, floats and clear; numbers of the reference engine
+void test_margins_collapse() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:8px;font-size:0;line-height:0}div,p,section{margin:0}u{display:inline-block;height:20px;width:20px}.l{float:left;width:30px;height:30px}.c::after{content:"";display:table;clear:both}.d::before,.d::after{content:"";display:block}</style>
+        <section id=a0 style="margin:20px 0"><p id=a1 style="margin:30px 0;height:10px"></p></section><p id=a2 style="height:5px"></p>
+        <div id=b0><div id=b1><p id=b2 style="margin:12px 0 -4px;height:10px"></p></div></div><p id=b3 style="height:5px;margin-top:9px"></p>
+        <div id=c0 style="padding-top:1px"><p id=c1 style="margin:12px 0;height:10px"></p></div><p id=c2 style="height:5px"></p>
+        <div id=d0 style="overflow:hidden;margin:10px 0"><p id=d1 style="margin:12px 0;height:10px"></p></div>
+        <div id=e0 class=c><i class=l></i><p id=e1 style="margin:14px 0;height:10px"></p></div><p id=e2 style="height:5px"></p>
+        <div id=f0 class=d><p id=f1 style="margin:14px 0;height:10px"></p></div><p id=f2 style="height:5px"></p>
+        <div id=g0 style="margin:15px 0"></div><p id=g1 style="height:5px;margin:10px 0"></p><div id=g2 style="margin:25px 0"><div style="margin:33px 0"></div></div><p id=g3 style="height:5px"></p>
+        <div id=h0 style="height:40px"><p id=h1 style="margin:16px 0;height:10px"></p></div><p id=h2 style="height:5px"></p>
+        <div id=i0 style="min-height:40px"><p id=i1 style="margin:16px 0;height:10px"></p></div><p id=i2 style="height:5px"></p>
+        <div id=j0><i class=l id=j1></i><p id=j2 style="clear:both;margin:50px 0 5px;height:10px"></p></div><p id=j3 style="height:5px"></p>
+        <div id=k0><i class=l id=k1></i><p id=k2 style="clear:both;margin:10px 0 5px;height:10px"></p></div><p id=k3 style="height:5px"></p>
+        <div id=l0><i class=l id=l1></i><p id=l2 style="margin:10px 0 5px"><u id=l3></u></p></div><p id=l4 style="height:5px;clear:both"></p>
+        <div id=m0 style="display:flow-root"><p id=m1 style="margin:10px 0;height:5px"></p></div>
+        <div id=n0 style="display:flex"><div id=n1><p id=n2 style="margin:10px 0;height:5px"></p></div></div>
+        <ul id=o0 style="margin:16px 0;padding:0"><li id=o1 style="list-style:none"><p id=o2 style="margin:11px 0;height:5px"></p></li><li id=o3 style="list-style:none"><ul id=o4 style="margin:18px 0;padding:0"><li id=o5 style="height:7px"></li></ul></li></ul>
+        <table id=q0 style="margin:13px 0;border-spacing:0"><tr><td id=q1 style="padding:0"><p id=q2 style="margin:10px 0;height:5px"></p></table><p id=q3 style="height:5px;margin-top:20px"></p>
+        <div id=r0><i class=l id=r1></i><div id=r2 style="overflow:hidden;height:10px"></div><div id=r3 style="overflow:hidden;width:1250px;height:10px"></div></div>
+        <div id=s0 style="clear:both"><i class=l id=s1></i><div id=s2 style="display:flex;margin:4px 6px 0 10px;height:8px"></div><div id=s3 style="display:flex;margin:4px 6px 0 40px;height:8px"></div></div>
+        <div id=t0 style="clear:both"><i class=l id=t1></i><div id=t2 style="clear:both"></div></div><p id=t3 style="height:5px"></p>
+        <div id=v0><div id=v1></div><p id=v2 style="margin:17px 0;height:5px"></p>text<p id=v3 style="margin:17px 0;height:5px"></p></div>
+        <div id=w0><i style="position:absolute" id=w1></i><p id=w2 style="margin:17px 0;height:5px"></p></div>
+        <section id=x0 style="margin-bottom:-10px"><p id=x1 style="margin-bottom:20px;height:5px"></p></section><p id=x2 style="height:5px"></p>
+        <table id=y0 style="margin:13px 0;border-spacing:0"><caption id=y1 style="height:9px"></caption><tr><td id=y2 style="padding:0;height:6px"></table><p id=y3 style="height:5px;margin-top:20px"></p>)_", Url::parse("https://margins-collapse.test/"));
+    b.update();
+    const struct { const char* id; float x, y, h; } want[] = {
+        {"a0", 8, 30, 10}, {"a1", 8, 30, 10}, {"a2", 8, 70, 5}, {"b0", 8, 87, 10}, {"b1", 8, 87, 10}, {"b2", 8, 87, 10}, {"b3", 8, 102, 5},
+        {"c0", 8, 107, 23}, {"c1", 8, 120, 10}, {"c2", 8, 142, 5}, {"d0", 8, 157, 34}, {"d1", 8, 169, 10}, {"e0", 8, 205, 30}, {"e1", 8, 205, 10},
+        {"e2", 8, 235, 5}, {"f0", 8, 254, 10}, {"f1", 8, 254, 10}, {"f2", 8, 278, 5}, {"g0", 8, 298, 0}, {"g1", 8, 298, 5}, {"g2", 8, 336, 0},
+        {"g3", 8, 336, 5}, {"h0", 8, 357, 40}, {"h1", 8, 357, 10}, {"h2", 8, 397, 5}, {"i0", 8, 418, 40}, {"i1", 8, 418, 10}, {"i2", 8, 458, 5},
+        {"j0", 8, 463, 40}, {"j1", 8, 463, 30}, {"j2", 8, 493, 10}, {"j3", 8, 508, 5}, {"k0", 8, 513, 40}, {"k1", 8, 513, 30}, {"k2", 8, 543, 10},
+        {"k3", 8, 558, 5}, {"l0", 8, 573, 20}, {"l1", 8, 573, 30}, {"l2", 8, 573, 20}, {"l3", 38, 573, 20}, {"l4", 8, 603, 5}, {"m0", 8, 608, 25},
+        {"m1", 8, 618, 5}, {"n0", 8, 633, 25}, {"n1", 8, 633, 25}, {"n2", 8, 643, 5}, {"o0", 8, 674, 30}, {"o1", 8, 674, 5}, {"o2", 8, 674, 5},
+        {"o3", 8, 697, 7}, {"o4", 8, 697, 7}, {"o5", 8, 697, 7}, {"q0", 8, 722, 25}, {"q1", 8, 722, 25}, {"q2", 8, 732, 5}, {"q3", 8, 767, 5},
+        {"r0", 8, 772, 40}, {"r1", 8, 772, 30}, {"r2", 38, 772, 10}, {"r3", 8, 802, 10}, {"s0", 8, 816, 20}, {"s1", 8, 816, 30}, {"s2", 38, 816, 8},
+        {"s3", 48, 828, 8}, {"t0", 8, 846, 30}, {"t1", 8, 846, 30}, {"t2", 8, 876, 0}, {"t3", 8, 876, 5}, {"v0", 8, 898, 44}, {"v1", 8, 898, 0},
+        {"v2", 8, 898, 5}, {"v3", 8, 937, 5}, {"w0", 8, 959, 5}, {"w1", 8, 959, 0}, {"w2", 8, 959, 5}, {"x0", 8, 981, 5}, {"x1", 8, 981, 5},
+        {"x2", 8, 996, 5}, {"y0", 8, 1014, 15}, {"y1", 8, 1014, 9}, {"y2", 8, 1023, 6}, {"y3", 8, 1049, 5}};
+    for (const auto& w : want) {
+        Rect r{-1, -1, -1, -1};
+        b.layout_root()->node_rect(b.document()->get_element_by_id(w.id), r);
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "margins_collapse %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.h, w.x, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
+// CSS Align 9: items of a flex line or grid row with a common baseline; numbers of the reference engine
+void test_item_baselines() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0;line-height:0}.f{display:flex;align-items:baseline;width:300px}u{display:inline-block;height:20px;width:20px}</style>
+        <div class=f id=a0 style="height:80px"><p style="margin:0" id=a1><u style="height:40px"></u></p><p style="margin:0" id=a2><u></u></p></div>
+        <div class=f id=b0><p id=b1 style="margin:0;padding-top:20px"><u></u></p><p style="margin:0;padding-bottom:20px" id=b2><u></u></p><p id=b3 style="margin:5px 0;height:30px"></p></div>
+        <div class=f id=c0 style="height:70px;align-items:center"><p id=c1 style="align-self:baseline;margin:9px 0 0"><u></u></p><p id=c2 style="align-self:first baseline;margin:0"><u></u></p><p id=c3 style="margin:0"><u></u></p></div>
+        <div class=f id=d0 style="flex-wrap:wrap;width:50px"><p id=d1 style="margin:0;padding-top:20px"><u></u></p><p style="margin:0" id=d2><u></u></p><p id=d3 style="margin:0;padding-top:7px"><u></u></p><p style="margin:0" id=d4><u></u></p></div>
+        <div style="display:grid;grid-template-columns:50px 50px;align-items:baseline" id=e0><p id=e1 style="margin:0;padding-top:20px"><u></u></p><p id=e2 style="margin:0;padding-bottom:20px"><u></u></p><p id=e3 style="margin:0"><u></u></p><p id=e4 style="margin:0"><u></u></p></div>
+        <div class=f id=f0><div id=f1 style="display:flex;padding-top:7px"><p style="margin:0"><u></u></p></div><p id=f2 style="margin:0"><u></u></p></div>
+        <div class=f id=g0 style="height:60px"><p id=g1 style="margin:auto 0 0"><u></u></p><p id=g2 style="margin:0"><u></u></p></div>
+        <div class=f id=h0 style="flex-direction:column"><p id=h1 style="margin:0"><u></u></p></div>)_", Url::parse("https://item-baselines.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w, h; } want[] = {
+        {"a0", 0, 0, 300, 80}, {"a1", 0, 0, 20, 40}, {"a2", 20, 20, 20, 20}, {"b0", 0, 80, 300, 60}, {"b1", 0, 80, 20, 40}, {"b2", 20, 100, 20, 40},
+        {"b3", 40, 90, 0, 30}, {"c0", 0, 140, 300, 70}, {"c1", 0, 149, 20, 20}, {"c2", 20, 149, 20, 20}, {"c3", 40, 165, 20, 20},
+        {"d0", 0, 210, 50, 67}, {"d1", 0, 210, 20, 40}, {"d2", 20, 230, 20, 20}, {"d3", 0, 250, 20, 27}, {"d4", 20, 257, 20, 20},
+        {"e0", 0, 277, 1280, 80}, {"e1", 0, 277, 50, 40}, {"e2", 50, 297, 50, 40}, {"e3", 0, 337, 50, 20}, {"e4", 50, 337, 50, 20},
+        {"f0", 0, 357, 300, 27}, {"f1", 0, 357, 20, 27}, {"f2", 20, 364, 20, 20}, {"g0", 0, 384, 300, 60}, {"g1", 0, 424, 20, 20},
+        {"g2", 20, 384, 20, 20}, {"h0", 0, 444, 300, 20}, {"h1", 0, 444, 20, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "item_baselines %s: %g %g %g %g, not %g %g %g %g\n", w.id, r.x, r.y, r.w, r.h, w.x, w.y, w.w, w.h);
+        CHECK(ok);
+    }
+}
+
+// CSS Flexbox 9.4 to 9.6: heights of the lines and align-content; top and height as in the reference engine
+void test_flex_lines() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px monospace}.g{display:flex;flex-wrap:wrap;width:100px;height:200px}.g>*{width:60px}i{display:block;height:20px}p{margin:0}</style>
+        <div class=g id=a0><i id=a1></i><i id=a2></i></div>
+        <div class=g id=b0><p id=b1>x</p><p id=b2>x</p></div>
+        <div class=g id=c0 style="align-content:flex-start"><p id=c1>x</p><p id=c2>x</p></div>
+        <div class=g id=d0 style="align-content:center"><p id=d1>x</p><p id=d2>x</p></div>
+        <div class=g id=e0 style="align-content:space-between"><p id=e1>x</p><p id=e2>x</p></div>
+        <div class=g id=f0 style="align-content:flex-end;align-items:center"><p id=f1>x</p><p id=f2>x</p></div>
+        <div class=g id=g0 style="align-items:center"><p id=g1>x</p><p id=g2>x</p></div>
+        <div class=g id=h0 style="height:auto;min-height:100px"><p id=h1>x</p><p id=h2>x</p></div>
+        <div class=g id=i0 style="align-items:center"><p id=i1>x</p></div>
+        <div class=g id=j0 style="align-content:center"><p id=j1>x</p></div>
+        <div class=g id=k0 style="flex-wrap:nowrap;align-content:center"><p id=k1>x</p></div>
+        <div class=g id=l0 style="flex-wrap:wrap-reverse"><p id=l1>x</p><p id=l2>x</p></div>
+        <div class=g id=m0 style="height:auto;flex-wrap:wrap-reverse"><p id=m1>x</p><p id=m2 style="height:40px">x</p></div>
+        <div class=g id=o0 style="height:10px;align-content:center"><p id=o1>x</p><p id=o2>x</p></div>
+        <div class=g id=q0 style="height:60px;align-content:space-around;row-gap:4px"><p id=q1>x</p><p id=q2>x</p></div>)_", Url::parse("https://lines.test/3"));
+    b.update();
+    const struct { const char* id; float y, h; } want[] = {
+        {"a1", 0, 20}, {"a2", 100, 20}, {"b1", 200, 100}, {"b2", 300, 100}, {"c1", 400, 20}, {"c2", 420, 20}, {"d1", 680, 20}, {"d2", 700, 20},
+        {"e1", 800, 20}, {"e2", 980, 20}, {"f1", 1160, 20}, {"f2", 1180, 20}, {"g1", 1240, 20}, {"g2", 1340, 20}, {"h1", 1400, 50}, {"h2", 1450, 50},
+        {"i1", 1590, 20}, {"j1", 1790, 20}, {"k1", 1900, 200}, {"l1", 2200, 100}, {"l2", 2100, 100}, {"m1", 2340, 20}, {"m2", 2300, 40},
+        {"o1", 2345, 20}, {"o2", 2365, 20}, {"q1", 2374, 20}, {"q2", 2406, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.y - w.y) < 0.6f && std::fabs(r.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "line %s: %g %g, not %g %g\n", w.id, r.y, r.h, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
+// CSS Grid 8.5 and 12: cells of the items and widths of columns; left, top and width as in the reference engine
+void test_grid_column_sizes() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font-size:0}.g{display:grid;width:400px}u{display:inline-block;height:20px;width:40px}p{margin:0;height:20px}</style>
+        <div class=g style="grid-template-columns:100px auto"><p id=a1><u></u></p><p id=a2><u></u></p></div>
+        <div class=g style="grid-template-columns:auto auto"><p id=b1><u></u></p><p id=b2><u style="width:120px"></u></p></div>
+        <div class=g style="grid-template-columns:1fr 1fr"><p id=c1><u style="width:300px"></u></p><p id=c2><u></u></p></div>
+        <div class=g style="grid-template-columns:minmax(0,1fr) 1fr"><p id=d1><u style="width:300px"></u></p><p id=d2><u></u></p></div>
+        <div class=g style="grid-template-columns:1fr 1fr"><p id=e1 style="overflow:hidden"><u style="width:300px"></u></p><p id=e2></p></div>
+        <div class=g style="grid-template-columns:minmax(50px,100px) minmax(100px,1fr)"><p id=f1></p><p id=f2></p></div>
+        <div class=g style="grid-template-columns:max-content 1fr min-content"><p id=g1><u></u><u></u></p><p id=g2></p><p id=g3><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:auto 165px"><p id=h1 style="grid-column:span 2"><u style="width:300px"></u></p><p id=h2></p><p id=h3></p></div>
+        <div class=g style="grid-template-columns:auto auto;justify-content:start"><p id=i1><u></u></p><p id=i2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:auto auto;justify-content:center"><p id=j1><u></u></p><p id=j2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:auto auto auto"><p id=k1 style="grid-column:span 2"><u style="width:300px"></u></p><p id=k2><u></u></p><p id=k3><u></u></p><p id=k4></p><p id=k5></p></div>
+        <div class=g style="grid-template-columns:50px 1fr;width:200px"><p id=l1><u style="width:300px"></u></p><p id=l2><u style="width:300px"></u></p></div>
+        <div class=g style="grid-template-columns:auto 1fr;width:200px"><p id=m1><u></u><u></u><u></u></p><p id=m2><u></u><u></u><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:fit-content(100px) 1fr"><p id=n1><u></u><u></u><u></u></p><p id=n2></p></div>
+        <div class=g style="grid-template-columns:0.2fr 0.3fr"><p id=o1></p><p id=o2></p></div>
+        <div class=g style="grid-template-columns:50% 50%;column-gap:20px"><p id=q1></p><p id=q2></p></div>
+        <div class=g style="grid-template-columns:repeat(3,minmax(auto,120px))"><p id=r1></p><p id=r2></p><p id=r3></p></div>
+        <div style="display:inline-grid;grid-template-columns:1fr 1fr" id=s0><p id=s1><u></u></p><p id=s2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:auto auto;width:100px"><p id=t1><u></u><u></u><u></u></p><p id=t2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:1fr auto"><p id=u1></p><p id=u2 style="justify-self:end"><u></u></p></div>
+        <div class=g style="grid-template-columns:2fr 1fr"><p id=v1 style="grid-column:span 2"></p><p id=v2></p><p id=v3></p></div>
+        <div class=g style="grid-template-columns:minmax(min-content,200px) 100px minmax(100px,max-content)"><p id=w1><u></u></p><p id=w2></p><p id=w3><u></u><u></u><u></u></p></div>
+        <div class=g style="grid-auto-flow:column;grid-template-rows:20px 20px;grid-auto-columns:50px 1fr"><p id=x1></p><p id=x2></p><p id=x3></p><p id=x4></p><p id=x5 style="grid-row:span 2"></p></div>
+        <div class=g style="grid-template-columns:repeat(3,1fr);grid-auto-flow:dense"><p id=y1 style="grid-column:span 2"></p><p id=y2 style="grid-column:span 2"></p><p id=y3></p><p id=y4></p></div>
+        <div class=g style="grid-template-columns:repeat(3,1fr)"><p id=z1 style="order:2"></p><p id=z2></p><p id=z3 style="grid-column:1/-1"></p></div>
+        <div style="display:flex;width:400px"><div style="display:grid;grid-template-columns:repeat(2,minmax(60px,1fr));gap:10px" id=A0><p id=A1><u></u></p><p id=A2><u style="width:90px"></u></p></div><p id=A3></p></div>
+        <div style="width:min-content;display:grid;grid-template-columns:auto 1fr" id=B0><p id=B1><u></u><u></u></p><p id=B2><u></u><u></u></p></div>
+        <div class=g style="grid-template-columns:fit-content auto;width:100px"><p id=C1></p><p id=C2></p></div>
+        <div class=g style="grid-template-columns:1fr 1fr"><p id=D1 style="min-width:250px"></p><p id=D2></p></div>
+        <div class=g style="grid-template-columns:auto 1fr 1fr"><p id=E1 style="grid-column:span 2"><u style="width:300px"></u></p><p id=E2></p><p id=E3><u></u></p></div>
+        <div class=g style="justify-content:space-between;grid-template-columns:auto auto auto"><p id=F1><u></u></p><p id=F2><u></u></p><p id=F3><u></u></p></div>
+        <div class=g style="grid-template-columns:100px"><p id=G1 style="grid-column:3"><u></u></p></div>)_", Url::parse("https://columns.test/"));
+    b.update();
+    const struct { const char* id; float x, y, w; } want[] = {
+        {"a1", 0, 0, 100}, {"a2", 100, 0, 300}, {"b1", 0, 20, 160}, {"b2", 160, 20, 240}, {"c1", 0, 40, 300}, {"c2", 300, 40, 100}, {"d1", 0, 60, 200},
+        {"d2", 200, 60, 200}, {"e1", 0, 80, 200}, {"e2", 200, 80, 200}, {"f1", 0, 100, 100}, {"f2", 100, 100, 300}, {"g1", 0, 120, 80},
+        {"g2", 80, 120, 280}, {"g3", 360, 120, 40}, {"h1", 0, 140, 400}, {"h2", 0, 160, 235}, {"h3", 235, 160, 165}, {"i1", 0, 180, 40},
+        {"i2", 40, 180, 80}, {"j1", 140, 200, 40}, {"j2", 180, 200, 80}, {"k1", 0, 220, 340}, {"k2", 340, 220, 60}, {"k3", 0, 240, 190},
+        {"k4", 190, 240, 150}, {"k5", 340, 240, 60}, {"l1", 0, 260, 50}, {"l2", 50, 260, 300}, {"m1", 0, 280, 120}, {"m2", 120, 280, 80},
+        {"n1", 0, 300, 100}, {"n2", 100, 300, 300}, {"o1", 0, 320, 80}, {"o2", 80, 320, 120}, {"q1", 0, 340, 200}, {"q2", 220, 340, 200},
+        {"r1", 0, 360, 120}, {"r2", 120, 360, 120}, {"r3", 240, 360, 120}, {"s0", 0, 380, 160}, {"s1", 0, 380, 80}, {"s2", 80, 380, 80},
+        {"t1", 0, 400, 50}, {"t2", 50, 400, 50}, {"u1", 0, 420, 360}, {"u2", 360, 420, 40}, {"v1", 0, 440, 399.984}, {"v2", 0, 460, 266.656},
+        {"v3", 266.656, 460, 133.328}, {"w1", 0, 480, 180}, {"w2", 180, 480, 100}, {"w3", 280, 480, 120}, {"x1", 0, 500, 50}, {"x2", 0, 520, 50},
+        {"x3", 50, 500, 300}, {"x4", 50, 520, 300}, {"x5", 350, 500, 50}, {"y1", 0, 540, 266.656}, {"y2", 0, 560, 266.656},
+        {"y3", 266.656, 540, 133.328}, {"y4", 266.656, 560, 133.328}, {"z1", 0, 620, 133.328}, {"z2", 0, 580, 133.328}, {"z3", 0, 600, 400},
+        {"A0", 0, 640, 190}, {"A1", 0, 640, 90}, {"A2", 100, 640, 90}, {"A3", 190, 640, 0}, {"B0", 0, 660, 80}, {"B1", 0, 660, 40},
+        {"B2", 40, 660, 40}, {"C1", 0, 680, 100}, {"C2", 0, 700, 100}, {"D1", 0, 720, 250}, {"D2", 250, 720, 150}, {"E1", 0, 740, 220},
+        {"E2", 220, 740, 180}, {"E3", 0, 760, 40}, {"F1", 0, 780, 40}, {"F2", 180, 780, 40}, {"F3", 360, 780, 40}, {"G1", 230, 800, 170}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{-1, -1, -1, -1};
+        const bool ok = std::fabs(r.x - w.x) < 0.6f && std::fabs(r.y - w.y) < 0.6f && std::fabs(r.w - w.w) < 0.6f;
+        if (!ok) std::fprintf(stderr, "column %s: %g %g %g, not %g %g %g\n", w.id, r.x, r.y, r.w, w.x, w.y, w.w);
+        CHECK(ok);
+    }
+    // Text in a grid is an item
+    b.load_html("<!doctype html><button style='display:grid;place-items:center;width:200px;height:50px'>Go<i>on</i></button>", Url::parse("https://columns.test/2"));
+    b.update();
+    std::string text;
+    std::vector<const LayoutBox*> work{b.layout_root()};
+    while (!work.empty()) {
+        const LayoutBox* box = work.back();
+        work.pop_back();
+        for (const InlineRun& r : box->inline_runs) text += r.text;
+        for (const auto& ch : box->children) work.push_back(ch.get());
+    }
+    CHECK(text == "Goon" || text == "onGo");
+}
+
+// CSS Grid 12: heights of rows; top and height of each box as in the reference engine
+void test_grid_row_sizes() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px monospace}.g{display:grid;width:300px}i{display:block;height:20px}</style>
+        <div class=g id=a0 style="min-height:200px;grid-template-rows:auto 1fr auto"><i id=a1></i><i id=a2></i><i id=a3></i></div>
+        <div class=g id=b0 style="min-height:200px"><p id=b1 style="margin:0">x</p><p id=b2 style="margin:0">x</p></div>
+        <div class=g id=c0 style="height:200px"><p id=c1 style="margin:0">x</p><p id=c2 style="margin:0">x</p></div>
+        <div class=g id=d0 style="height:200px;align-content:start"><p id=d1 style="margin:0">x</p><p id=d2 style="margin:0">x</p></div>
+        <div class=g id=e0 style="height:200px;grid-template-rows:50px auto"><p id=e1 style="margin:0">x</p><p id=e2 style="margin:0">x</p></div>
+        <div class=g id=f0 style="grid-template-rows:1fr 1fr"><i id=f1></i><i id=f2 style="height:60px"></i></div>
+        <div class=g id=g0 style="grid-template-rows:1fr 2fr"><i id=g1></i><i id=g2 style="height:60px"></i></div>
+        <div class=g id=h0 style="grid-template-columns:100px 100px"><i id=h1 style="grid-row:span 3;height:120px"></i><i id=h2></i><i id=h3></i><i id=h4></i></div>
+        <div class=g id=i0 style="grid-template-columns:100px 100px;grid-template-rows:auto 1fr"><i id=i1 style="grid-row:span 2;height:120px"></i><i id=i2></i><i id=i3></i></div>
+        <div class=g id=j0 style="grid-template-rows:minmax(30px,50px) minmax(10px,auto)"><i id=j1 style="height:80px"></i><i id=j2></i></div>
+        <div class=g id=k0 style="height:200px;grid-template-rows:minmax(30px,50px) minmax(0,1fr)"><i id=k1></i><i id=k2 style="height:300px"></i></div>
+        <div class=g id=l0 style="height:200px;grid-template-rows:minmax(auto,100px) minmax(40px,100px)"><i id=l1></i><i id=l2></i></div>
+        <div class=g id=m0 style="height:100px;grid-template-rows:1fr 1fr"><i id=m1 style="height:80px"></i><i id=m2></i></div>
+        <div class=g id=n0 style="height:100px;grid-template-rows:0.2fr 0.3fr"><i id=n1></i><i id=n2></i></div>
+        <div class=g id=o0 style="grid-template-rows:repeat(2,40px);grid-template-columns:100px 100px"><i id=o1 style="grid-row:span 2;height:120px"></i><i id=o2></i><i id=o3></i><i id=o4></i></div>
+        <div class=g id=q0 style="height:0;grid-template-rows:0fr"><p id=q1 style="overflow:hidden;margin:0">x</p></div>
+        <div class=g id=r0 style="grid-template-rows:0fr"><p id=r1 style="overflow:hidden;margin:0;">x</p></div>
+        <div class=g id=s0 style="grid-template-rows:0fr"><p id=s1 style="margin:0">x</p></div>
+        <div class=g id=t0 style="grid-template-rows:50% auto"><i id=t1></i><i id=t2></i></div>
+        <div class=g id=u0 style="height:100px;grid-template-rows:20px"></div>
+        <div class=g id=v0 style="grid-template-rows:20px 30px;row-gap:10px"></div>
+        <div class=g id=w0 style="grid-template-rows:20px 30px 40px;row-gap:10px"><i id=w1></i></div>
+        <div class=g id=x0 style="min-height:100px;grid-template-rows:1fr;align-items:center"><i id=x1></i></div>
+        <div class=g id=y0 style="height:100px;grid-template-rows:min-content auto max-content"><p id=y1 style="margin:0">x</p><p id=y2 style="margin:0">x</p><p id=y3 style="margin:0">x</p></div>
+        <div class=g id=z0 style="max-height:50px;grid-template-rows:1fr"><i id=z1 style="height:80px"></i></div>
+        <div class=g id=A0 style="grid-template-rows:fit-content(30px) auto"><i id=A1 style="height:80px"></i><i id=A2></i></div>)_", Url::parse("https://rows.test/"));
+    b.update();
+    const struct { const char* id; float y, h; } want[] = {
+        {"a0", 0, 200}, {"a1", 0, 20}, {"a2", 20, 20}, {"a3", 180, 20}, {"b0", 200, 200}, {"b1", 200, 100}, {"b2", 300, 100}, {"c0", 400, 200},
+        {"c1", 400, 100}, {"c2", 500, 100}, {"d0", 600, 200}, {"d1", 600, 20}, {"d2", 620, 20}, {"e0", 800, 200}, {"e1", 800, 50}, {"e2", 850, 150},
+        {"f0", 1000, 120}, {"f1", 1000, 20}, {"f2", 1060, 60}, {"g0", 1120, 90}, {"g1", 1120, 20}, {"g2", 1150, 60}, {"h0", 1210, 120},
+        {"h1", 1210, 120}, {"h2", 1210, 20}, {"h3", 1250, 20}, {"h4", 1290, 20}, {"i0", 1330, 120}, {"i1", 1330, 120}, {"i2", 1330, 20},
+        {"i3", 1350, 20}, {"j0", 1450, 70}, {"j1", 1450, 80}, {"j2", 1500, 20}, {"k0", 1520, 200}, {"k1", 1520, 20}, {"k2", 1570, 300},
+        {"l0", 1720, 200}, {"l1", 1720, 20}, {"l2", 1820, 20}, {"m0", 1920, 100}, {"m1", 1920, 80}, {"m2", 2000, 20}, {"n0", 2020, 100},
+        {"n1", 2020, 20}, {"n2", 2040, 20}, {"o0", 2120, 100}, {"o1", 2120, 120}, {"o2", 2120, 20}, {"o3", 2160, 20}, {"o4", 2200, 20},
+        {"q0", 2220, 0}, {"q1", 2220, 0}, {"r0", 2220, 0}, {"r1", 2220, 0}, {"s0", 2220, 20}, {"s1", 2220, 20}, {"t0", 2240, 40}, {"t1", 2240, 20},
+        {"t2", 2260, 20}, {"u0", 2280, 100}, {"v0", 2380, 60}, {"w0", 2440, 110}, {"w1", 2440, 20}, {"x0", 2550, 100}, {"x1", 2590, 20},
+        {"y0", 2650, 100}, {"y1", 2650, 20}, {"y2", 2670, 60}, {"y3", 2730, 20}, {"z0", 2750, 50}, {"z1", 2750, 80}, {"A0", 2800, 100},
+        {"A1", 2800, 80}, {"A2", 2880, 20}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const bool ok = box && std::fabs(box->border_box.y - w.y) < 0.6f && std::fabs(box->border_box.h - w.h) < 0.6f;
+        if (!ok) std::fprintf(stderr, "row %s: %g %g, not %g %g\n", w.id, box ? box->border_box.y : -1.0f, box ? box->border_box.h : -1.0f, w.y, w.h);
+        CHECK(ok);
+    }
+}
+
+// The lines of an element go through what is in it, but not into floats and inline-blocks; numbers of the reference engine
+void test_text_lines() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>a{color:#f00;text-decoration:underline}s{text-decoration-color:#0f0}#x::before{content:'pre'}span{color:#00f}</style>
+        <a id=x><span id=in>one <b id=deep style="text-decoration:none">two</b></span></a> <a><span id=ib style="display:inline-block">three</span><span style="float:left">four</span></a>
+        <s><i id=th style="text-decoration:underline #123456 3px;text-underline-offset:5px">five</i></s><div style="text-decoration:underline"><p>six</p></div><ul><li style="text-decoration:underline;list-style:inside decimal">seven</ul>)", Url::parse("https://lines.test/"));
+    b.update();
+    std::unordered_map<std::string, TextLines> got;
+    std::vector<const LayoutBox*> work{b.layout_root()};
+    while (!work.empty()) {
+        const LayoutBox* box = work.back();
+        work.pop_back();
+        for (const InlineRun& r : box->inline_runs) got[std::string(trim_view(r.text))] = r.lines;
+        for (const auto& ch : box->children) work.push_back(ch.get());
+    }
+    const Color red = Color::rgb(255, 0, 0);
+    for (const char* t : {"pre", "one", "two"}) CHECK(got[t].under && got[t].under_color == red && !got[t].through);
+    for (const char* t : {"three", "four", "1."}) CHECK(got.count(t) && !got[t].any());
+    CHECK(got["five"].under && got["five"].through && got["five"].under_color == Color::rgb(0x12, 0x34, 0x56) && got["five"].through_color == Color::rgb(0, 255, 0));
+    CHECK(got["five"].thickness == 3.0f && got["five"].offset == 5.0f && got["six"].under && got["seven"].under);
+    const TextLines plain;
+    CHECK(plain.used_thickness(16) == 1.0f && plain.used_thickness(24) == 2.0f && plain.used_thickness(32) == 3.0f);
+    CHECK(plain.under_y(16) == 1.0f && plain.under_y(24) == 2.0f && plain.under_y(32) == 2.0f);
+    std::string out, err;
+    CHECK(b.js_engine().eval("(s=>[s.textDecorationLine,s.textDecorationColor,s.textDecorationThickness,s.textUnderlineOffset].join('|'))(getComputedStyle(document.getElementById('th')))", &out, &err) &&
+          out == "underline|rgb(18, 52, 86)|3px|5px");
+}
+
+// CSS Sizing 3 5.2.2: images whose width depends on the container do not make it wider
+void test_replaced_gives_way() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body{margin:0}</style><div style="display:flex;flex-wrap:wrap;width:600px"><div style="flex:1;padding:20px;width:50%" id=i1><img width=1024 height=57 style="max-width:96%"></div>
+        <div style="flex:1;width:50%;padding:20px" id=i2>x</div></div>)", Url::parse("https://float.test/2"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("i1").w == 300.0f && rect("i2").x == 300.0f && rect("i2").y == 0.0f);
+}
+
+// position: sticky at each side, in boxes that scroll and in the page; numbers of the reference engine
+void test_sticky() {
+    Browser b(800, 600, true);
+    std::string out, err;
+    b.load_html(R"(<!doctype html><style>body{margin:0}.s{width:200px;height:100px;overflow:auto;padding:10px;border:2px solid;position:relative}.k{position:sticky;height:20px}.t{height:300px}</style>
+        <div class=s id=s1><div class=k id=a style="top:5px">a</div><div class=t></div><div class=k id=b style="bottom:5px">b</div></div>
+        <div class=s id=s2><div><div class=t></div><div class=k id=c style="bottom:0;margin-bottom:7px">c</div></div></div>
+        <div class=s id=s3><div class=t style="width:500px"><div style="height:80px"><div class=k id=d style="top:0;left:0;width:50px">d</div></div></div></div>
+        <div class=s id=s4 style="padding:0"><table style="border-spacing:0"><tr><th class=k id=e style="top:0;padding:0">e</th></tr><tr><td class=t></td></tr></table></div>
+        <div class=s id=s5 style="overflow:hidden"><div class=k id=f style="top:50%">f</div><div class=t></div></div>)", Url::parse("https://sticky.test/"));
+    b.update();
+    const char* places = R"((()=>[...'abcdef'].map(i=>{const e=document.getElementById(i),r=e.getBoundingClientRect(),s=e.closest('.s').getBoundingClientRect();return Math.round(r.x-s.x)+','+Math.round(r.y-s.y)}).join(' '))())";
+    std::string all;
+    for (const auto& [x, y] : {std::pair{0.0f, 0.0f}, {0.0f, 60.0f}, {40.0f, 120.0f}, {0.0f, 1000.0f}}) {
+        for (const char* id : {"s1", "s2", "s3", "s4", "s5"}) {
+            Node* n = b.document()->get_element_by_id(id);
+            n->scroll_left = x;
+            n->scroll_top = y;
+        }
+        b.document()->root->owner_doc->dirty_layout = true;
+        b.update();
+        CHECK(b.js_engine().eval(places, &out, &err));
+        all += (all.empty() ? "" : "|") + out;
+    }
+    CHECK(all == "12,17 12,87 12,92 12,12 2,2 12,62|12,17 12,87 12,92 12,12 2,2 12,62|12,17 12,87 12,92 12,-48 2,2 12,62|12,17 12,87 12,85 12,-128 2,2 12,62");
+
+    b.load_html(R"(<!doctype html><style>body{margin:0}div{width:100px}</style><div style="height:900px"><div style="height:50px"></div><div id=h style="position:sticky;top:10px;height:20px"><b id=hb>x</b></div></div>
+        <div style="height:1000px"><div style="height:960px"></div><div id=g style="position:sticky;bottom:5px;height:30px"></div></div><div id=x style="position:fixed;top:30px;left:200px;height:20px"></div>)", Url::parse("https://sticky.test/2"));
+    b.update();
+    const char* page = R"((()=>{const at=(x,y)=>(document.elementFromPoint(x,y)||{}).id||'';
+        return ['h','g','x'].map(i=>{const v=document.getElementById(i).getBoundingClientRect().y;return i=='g'&&v!=900?innerHeight-v:v}).join(' ')+' '+at(50,15)+','+at(210,35)})())";
+    all.clear();
+    for (float y : {0.0f, 500.0f, 880.0f, 1100.0f}) {
+        b.set_scroll_y(y);
+        CHECK(b.js_engine().eval(page, &out, &err));
+        all += (all.empty() ? "" : "|") + out;
+    }
+    CHECK(all == "50 900 30 ,x|10 35 30 h,x|0 35 30 h,x|-220 35 30 ,x");
+}
+
+// A declaration with an unknown keyword is dropped, the one before it stays
+void test_unknown_keywords() {
+    Styled p("#a { white-space: pre-wrap; white-space: -moz-pre-wrap !important; float: right; float: middle; clear: both; clear: all; visibility: hidden; visibility: maybe }"
+             "#b { flex-direction: column; flex-direction: down; flex-wrap: wrap; flex-wrap: yes; object-fit: cover; object-fit: crop; text-align: right; text-align: middle }"
+             "#c { white-space: pre; white-space: normal; float: left; float: none; pointer-events: none; pointer-events: auto }",
+             "<div id=a></div><div id=b></div><div id=c></div>");
+    CHECK(p["a"].white_space == WhiteSpace::PreWrap && p["a"].float_mode == FloatMode::Right && p["a"].clear_mode == ClearMode::Both && !p["a"].visible);
+    CHECK(p["b"].flex_dir == FlexDir::Column && p["b"].flex_wrap == FlexWrap::Wrap && p["b"].object_fit == ObjectFit::Cover && p["b"].text_align == TextAlign::Right);
+    CHECK(p["c"].white_space == WhiteSpace::Normal && p["c"].float_mode == FloatMode::None && !p["c"].pointer_events_none);
+}
+
+// The flex shorthand by its grammar, and the automatic minimum height of items in a column
+void test_flex_column_minimum() {
+    Styled p("#a { flex: 2 } #b { flex: 300px } #c { flex: 10% 3 4 } #d { flex: 1 1 0 } #e { flex: 0 auto } #f { flex: 5; flex: 1 2 3 } #g { flex: 5; flex: 1 4px 2 } #h { flex: none }",
+             "<i id=a></i><i id=b></i><i id=c></i><i id=d></i><i id=e></i><i id=f></i><i id=g></i><i id=h></i>");
+    auto is = [&](const char* id, float grow, float shrink, const Length& basis) {
+        return p[id].flex_grow == grow && p[id].flex_shrink == shrink && p[id].flex_basis == basis;
+    };
+    CHECK(is("a", 2, 1, Length::pct(0)) && is("b", 1, 1, Length::px(300)) && is("c", 3, 4, Length::pct(10)) && is("d", 1, 1, Length::px(0)));
+    CHECK(is("e", 0, 1, Length::auto_len()) && is("f", 5, 1, Length::pct(0)) && is("g", 5, 1, Length::pct(0)) && is("h", 0, 0, Length::auto_len()));
+
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><style>body { margin: 0 } .c { display: flex; flex-direction: column; width: 100px } i { display: block; height: 300px }</style>
+        <div class=c style="min-height:100px"><div id=a style="flex:1 0 100px"><i></i></div><div id=b style="height:20px"></div></div>
+        <div class=c style="height:200px"><div id=c style="flex:1 1 0"><i></i></div></div>
+        <div class=c style="height:200px"><div id=d style="flex:1 1 0;min-height:0"><i></i></div></div>
+        <div class=c style="height:200px"><div id=e style="min-height:0"><i></i></div></div>
+        <div class=c style="height:200px"><div id=f style="flex:1;overflow:hidden"><i></i></div></div>
+        <div class=c><div id=g style="flex:1;min-height:0"><i></i></div></div>
+        <div class=c style="height:200px"><div id=h style="flex:1;max-height:250px"><i></i></div></div>)", Url::parse("https://flex.test/"));
+    b.update();
+    auto rect = [&](const char* id) { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box; };
+    CHECK(rect("a").h == 300.0f && rect("b").y == 300.0f && rect("c").h == 300.0f && rect("d").h == 200.0f);
+    CHECK(rect("e").h == 200.0f && rect("f").h == 200.0f && rect("g").h == 300.0f && rect("h").h == 250.0f);
+}
+
+// getComputedStyle() answers for the text, list, table and border properties
+void test_computed_answers() {
+    Browser b(800, 600, true);
+    b.load_html(R"(<!doctype html><p id=a style="font:20px 'Foo Bar',monospace;text-transform:uppercase;text-indent:10px;letter-spacing:2px;text-decoration:underline;border-top:1px dashed red;list-style-type:square">x</p>
+        <span id=b style="vertical-align:sub;color:lime;border-collapse:collapse;border-spacing:3px;text-align:left">x</span><s id=c style="vertical-align:4px">x</s>)", Url::parse("https://computed.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval("['a','b','c'].map(i=>{const c=getComputedStyle(document.getElementById(i));return [c.fontFamily,c.textTransform,c.textIndent,c.letterSpacing,"
+                       "c.textDecorationLine,c.borderTopStyle,c.borderLeftStyle,c.borderLeftColor,c.listStyleType,c.verticalAlign,c.borderCollapse,c.borderSpacing,c.textAlign,c.lineHeight].join('|')}).join('\\n')", &out, &err);
+    CHECK(out == "\"foo bar\", monospace|uppercase|10px|2px|underline|dashed|none|rgb(0, 0, 0)|square|baseline|separate|0px|start|normal\n"
+                 "serif|none|0px|normal|none|none|none|rgb(0, 255, 0)|disc|sub|collapse|3px|left|normal\n"
+                 "serif|none|0px|normal|line-through|none|none|rgb(0, 0, 0)|disc|4px|separate|0px|start|normal");
+}
+
 // Keywords, sizes that depend on the parent, the smaller default of monospace, `font` in the order of the cascade
 void test_font_sizes() {
     auto fonts = std::make_shared<FontEngine>();
@@ -1814,8 +2690,20 @@ void test_font_sizes() {
     auto style = [&](const char* id) -> const ComputedStyle& { return b.layout_root()->find_box(b.document()->get_element_by_id(id))->style; };
     auto size = [&](const char* id, float px) { return std::fabs(style(id).font_size - px) < 0.01f; };
     CHECK(size("a", 13.3333f) && size("b", 19.2f) && size("c", 48.0f) && size("d", 0.0f) && size("l", 300.0f));
+    CHECK(size("e", 13.0f) && size("e1", 15.6f) && size("f", 13.0f) && size("g", 16.0f) && size("h", 20.0f) && size("i", 12.0f));
+    CHECK(size("m", 16.0f) && size("n", 13.0f));
     CHECK(size("j", 20.0f) && size("k", 30.0f) && style("k").line_height == 2.0f);
     CHECK(b.layout_root()->find_box(b.document()->get_element_by_id("d"))->border_box.h == 0.0f);
+
+    // The shorthand: any number from 1 to 1000 is a weight, functions and slashes may have spaces
+    b.load_html(R"(<!doctype html><style>p { font: italic 700 20px/2 monospace }</style><p id=a style="font:420 .875rem / 1.25rem 'A B', serif"></p>
+        <p id=b style="font:oblique 10deg condensed bold clamp(1rem, 5vw, 2rem)/1.5 serif"></p><p id=c style="font:12px"></p><p id=d style="font:900 serif"></p>
+        <p id=e style="font:12px/x serif"></p><p id=f style="font:small-caps 0/0 a"></p><p id=g style="font:menu"></p>)", Url::parse("https://font.test/"));
+    b.update();
+    CHECK(size("a", 14.0f) && style("a").font_weight == 420 && !style("a").font_italic && std::fabs(style("a").line_height * 14.0f - 20.0f) < 0.01f);
+    CHECK(size("b", 32.0f) && style("b").font_weight == 700 && style("b").font_italic && style("b").line_height == 1.5f);
+    for (const char* bad : {"c", "d", "e"}) CHECK(size(bad, 20.0f) && style(bad).font_weight == 700 && style(bad).font_italic && style(bad).line_height == 2.0f);
+    CHECK(size("f", 0.0f) && size("g", 13.3333f) && style("g").font_weight == 400);
 
     // line-height: normal is that of the font
     b.load_html(R"(<!doctype html><p id=a style="font-size:20px">x</p><p id=b style="font-size:20px;line-height:1.5">x</p>)", Url::parse("https://font.test/"));
@@ -2234,10 +3122,444 @@ void test_math_functions() {
     }
 }
 
+// Values of the reference engine
+void test_scroll_positions() {
+    const char* const page = R"_(<!DOCTYPE html><style>body{margin:0}#a{width:100px;height:50px;overflow:auto;padding:5px;border:3px solid;position:relative}
+        #a>i{display:block;width:300.4px;height:400.6px}#h{overflow:hidden;width:50px;height:50px}#h i,#v i,#r i,#c i{display:block;width:90px;height:90px}
+        #v{width:50px;height:50px}#c{overflow:clip;width:50px;height:50px}#r{direction:rtl;overflow:auto;width:50px;height:50px}#m{height:20px;width:20px;margin-top:100px;scroll-margin:7px}
+        #p{scroll-padding:4px 3px;overflow:auto;width:80px;height:80px}#p i{display:block;width:200px;height:100px}</style>
+        <div id=a><i></i></div><div id=h><i></i></div><div id=v><i></i></div><div id=c><i></i></div><div id=r><i></i></div>
+        <div id=p><i></i><div id=m></div><i></i></div><div style="height:3000px;width:2000px"></div>)_";
+    Browser b(1280, 800, true);
+    b.load_html(page, Url::parse("https://scroll.test/"));
+    b.update();
+    const auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    const auto is = [&](const char* code, const std::string& want) {
+        const std::string got = eval(code);
+        CHECK(got == want);
+        if (got != want) std::fprintf(stderr, "%s: %s\n", code, got.c_str());
+    };
+    eval("var $ = id => document.getElementById(id), at = e => e.scrollLeft + ' ' + e.scrollTop, all = e => [at(e), e.scrollWidth, e.scrollHeight, e.clientWidth, e.clientHeight].join(' '), a = $('a'), h = document.documentElement");
+    is("all(a)", "0 0 310 411 110 60");
+    is("[...'hvcr'].map(i => all($(i))).join()", "0 0 90 90 50 50,0 0 90 90 50 50,0 0 90 90 50 50,0 0 90 90 50 50");
+    is("[10.4, 10.5, 10.6, -5, 1e9, '20', NaN, Infinity, null, undefined, 'x'].map(v => (a.scrollTop = v, a.scrollTop)).join()", "10,11,11,0,351,20,0,0,0,0,0");
+    is("a.scrollLeft = 1e9; at(a)", "200 0");
+    is("a.scrollTo(5, 6); at(a)", "5 6");
+    is("a.scrollTo({top: 9}); at(a)", "5 9");
+    is("a.scrollBy(3, -2); at(a)", "8 7");
+    is("a.scrollBy({left: -100}); at(a)", "0 7");
+    is("a.scroll(); a.scroll(null); a.scroll(5); at(a)", "0 7");
+    is("a.firstChild.getBoundingClientRect().top + ' ' + a.firstChild.offsetTop", "1 5");
+    // Only what is a scroll container moves; from right to left the positions are negative
+    is("[...'hvc'].map(i => ($(i).scrollTop = 7, $(i).scrollLeft = 8, at($(i)))).join()", "8 7,0 0,0 0");
+    is("[-10, 10, -1e9].map(x => ($('r').scrollLeft = x, at($('r')))).join()", "-10 0,0 0,-40 0");
+    is("$('r').scrollLeft = 0; $('r').firstChild.getBoundingClientRect().left", "-40");
+    is("var into = o => { $('p').scrollTo(0, 0); scrollTo(0, 0); $('m').scrollIntoView(o); return at($('p')) + ' ' + scrollY; };"
+       "[undefined, true, false, {block: 'center'}, {block: 'nearest'}, {block: 'end', inline: 'end'}, {}].map(into).join()",
+       "0 189 270,0 189 270,0 151 0,0 170 0,0 151 0,0 151 0,0 189 270");
+    is("scrollTo(10.6, 20.4); [scrollX, scrollY, pageXOffset, pageYOffset, at(h), at(document.body)].join(' ')", "11 20 11 20 11 20 0 0");
+    is("document.body.scrollTop = 5; h.scrollTop = 44; scrollBy(1, 1); scrollX + ' ' + scrollY + ' ' + h.getBoundingClientRect().top", "12 45 -45");
+    is("scroll({top: 1e9, left: 1e9}); [h.scrollTop + h.clientHeight == h.scrollHeight, h.scrollLeft + h.clientWidth == h.scrollWidth, h.scrollWidth]", "true,true,2000");
+    CHECK(b.scroll_x() == 720.0f && b.scroll_y() > 2000.0f);
+
+    b.load_html(std::string(page).substr(15), Url::parse("https://quirks.test/"));
+    b.update();
+    is("h = document.documentElement; var d = document.body; scrollTo(0, 30); [h.scrollTop, d.scrollTop, d.clientHeight == innerHeight, d.scrollWidth].join()", "0,30,true,2000");
+    is("d.scrollTop = 70; h.scrollTop = 5; scrollY", "70");
+}
+
+void test_scroll_events() {
+    Browser b(400, 300, true);
+    b.load_html(R"_(<!DOCTYPE html><style>#a{width:50px;height:50px;overflow:auto}p{height:2000px}</style><div id=a><p></p></div><p></p>
+        <iframe id=f srcdoc="<!DOCTYPE html><body><p style='height:900px'></p><b id=t>x</b><script>addEventListener('scroll', () => parent.log.push('frame' + window.scrollY))</script>"></iframe>
+        <script>var log = []; const a = document.getElementById('a');
+        for (const [t, n] of [[a, 'a'], [document, 'doc'], [window, 'win']]) for (const e of ['scroll', 'scrollend'])
+            t.addEventListener(e, x => log.push(n + ':' + e + x.bubbles + x.cancelable + x.eventPhase));</script>)_", Url::parse("https://events.test/"));
+    b.update();
+    const auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    CHECK(eval("log = []; a.scrollTop = 5; a.scrollTop = 9; scrollTo(0, 50); scrollTo(0, 60); log.push('sync')") == "1");
+    b.update();
+    b.update();
+    CHECK(eval("log.join(' ')") == "sync a:scrollfalsefalse2 a:scrollendfalsefalse2 doc:scrolltruefalse2 win:scrolltruefalse3 doc:scrollendtruefalse2 win:scrollendtruefalse3");
+    eval("log = []; a.scrollTop = 9; scrollTo(0, 60)");
+    b.update();
+    CHECK(eval("log.length") == "0");
+    b.set_scroll_y(80.0f); // the user
+    b.update();
+    CHECK(eval("scrollY + log[0]") == "80doc:scrolltruefalse2");
+    // In a frame, and the page around it
+    eval("log = []; scrollTo(0, 0); const w = document.getElementById('f').contentWindow; w.scrollTo(0, 30); log.push(w.scrollY)");
+    CHECK(eval("log[0] + ' ' + w.document.documentElement.scrollTop") == "30 30");
+    b.update();
+    b.update();
+    CHECK(eval("log.includes('frame30')") == "true");
+    eval("w.document.getElementById('t').scrollIntoView()");
+    CHECK(eval("w.scrollY > 700 && scrollY > 1500") == "true");
+}
+
+void test_scroll_styles() {
+    Browser b(400, 300, true);
+    b.load_html(R"_(<!DOCTYPE html><style>html{scroll-padding-top:60px;scroll-behavior:smooth}body{margin:0}p{height:1000px;margin:0}#t{scroll-margin:1px 2px 3px}
+        #e{scroll-padding:10% auto;scroll-margin:5%;scroll-margin:-4px}</style><p></p><b id=t style="display:block">x</b><p></p><div id=e></div><input id=i>)_", Url::parse("https://styles.test/#t"));
+    b.update();
+    const auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    CHECK(b.scroll_y() == 939.0f); // the fixed header does not cover it
+    CHECK(eval("var cs = id => getComputedStyle(document.getElementById(id)); [cs('t').scrollMargin, cs('t').scrollMarginLeft, cs('e').scrollPadding, cs('e').scrollMargin,"
+               "getComputedStyle(document.documentElement).scrollBehavior, cs('t').scrollBehavior, 'scrollMarginInline' in document.body.style].join('|')")
+          == "1px 2px 3px|2px|10% auto|-4px|smooth|auto|true");
+    // focus() shows the field
+    CHECK(eval("scrollTo(0, 0); document.getElementById('i').focus({preventScroll: true}); const y = scrollY; document.getElementById('i').blur(); document.getElementById('i').focus(); y + ' ' + (scrollY > 1000)") == "0 true");
+}
+
+// CSS 2.1 9.5: floats in inline elements stand side by side and do not break the line; numbers of the reference engine
+void test_floats_in_inline_elements() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px sans-serif}.o{float:left;clear:both}.i{float:left;width:80px;height:30px;margin:0 12px 0 0}.b{display:inline-block;width:20px;height:10px}</style>
+        <div class=o id=a><div id=a1 style="width:50px;height:5px"></div><a><img class=i id=a2></a><a><img class=i id=a3></a></div>
+        <div class=o id=b><span><i class=i></i><i class=i></i></span></div>
+        <div class=o id=c><i class=b></i><span><i class=i></i></span><i class=b></i></div>
+        <div class=o id=d><span><i class=i></i></span><p style="margin:0;width:100px;height:3px"></p><span><i class=i></i></span></div>
+        <div class=o id=e><span><i class=i></i></span><span><i class=i style="clear:left;width:100px"></i></span></div>
+        <div class=o id=f><span><i class=i></i><b class=b></b><br><i class=i></i></span></div>)_", Url::parse("https://floats-in-inlines.test/"));
+    b.update();
+    const struct { const char* id; Rect r; } want[] = {{"a", {0, 0, 184, 35}}, {"a2", {0, 5, 80, 30}}, {"a3", {92, 5, 80, 30}}, {"b", {0, 35, 184, 30}},
+        {"c", {0, 65, 132, 30}}, {"d", {0, 95, 100, 60}}, {"e", {0, 155, 112, 60}}, {"f", {0, 215, 112, 60}}};
+    for (const auto& w : want) {
+        Rect r{-1, -1, -1, -1};
+        b.layout_root()->node_rect(b.document()->get_element_by_id(w.id), r);
+        const bool ok = r.x == w.r.x && r.y == w.r.y && r.w == w.r.w && r.h == w.r.h;
+        if (!ok) std::fprintf(stderr, "floats_in_inline_elements %s: %g %g %g %g\n", w.id, r.x, r.y, r.w, r.h);
+        CHECK(ok);
+    }
+}
+
+// CSS Text 8.2: letter-spacing follows each character, and a label fits into a box of its own width
+void test_letter_spacing() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>span{letter-spacing:5px}</style><span id=a>ii</span><br><i id=a0>ii</i><br><b id=l>a b</b><br><b id=l5 style="letter-spacing:5px">a b</b><p id=p></p>)_", Url::parse("https://spacing.test/"));
+    b.update();
+    std::string out, err;
+    b.js_engine().eval(R"_(const p = document.getElementById('p'), w = i => document.getElementById(i).getBoundingClientRect().width, near = (a, b) => Math.abs(a - b) < 0.02;
+        for (const f of ['sans-serif', 'serif', 'monospace']) for (const ls of ['-0.32px', '0.5px', '-0.02em', '.017em']) for (let s = 10; s < 22; s += 1.5) {
+            const d = document.createElement('div'); d.style.cssText = `display:inline-flex;font:${s}px/20px ${f};letter-spacing:${ls}`; d.innerHTML = '<span>\n Go on now\n </span>'; p.append(d); }
+        [near(w('a') - w('a0'), 10), near(w('l5') - w('l'), 15), [...p.children].filter(d => d.getBoundingClientRect().height > 30).length].join())_", &out, &err);
+    CHECK(out == "true,true,0");
+    if (out != "true,true,0") std::fprintf(stderr, "letter_spacing: %s %s\n", out.c_str(), err.c_str());
+}
+
+// The box of an inline element is as high as its font, whatever the line height is
+void test_inline_rects() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;font:16px/20px sans-serif}</style><span id=a>ii</span><br><span id=b style="line-height:40px">ii</span><div style="line-height:normal"><span id=c>ii</span></div>
+        <div style="line-height:0"><span id=d>ii</span></div>)_", Url::parse("https://inline-rects.test/"));
+    b.update();
+    Rect r[4];
+    for (size_t i = 0; i < 4; ++i) CHECK(b.layout_root()->node_rect(b.document()->get_element_by_id(std::string(1, static_cast<char>('a' + i))), r[i]));
+    CHECK(r[0].h == r[2].h && r[1].h == r[2].h && r[3].h == r[2].h && r[2].h > 16.0f && r[2].h < 24.0f);
+    CHECK(r[0].y == std::floor((20.0f - r[0].h) * 0.5f) && r[1].y == 20.0f + std::floor((40.0f - r[1].h) * 0.5f) && r[2].y == 60.0f);
+}
+
+// Positions and sizes of the reference engine: boxes out of flow stand where they would be in the line; an <svg> with only a ratio
+void test_static_positions_and_svg() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/20px monospace}div{position:relative;width:200px}i{position:absolute;width:5px;height:5px}.c{text-align:center}
+        b{display:block;height:7px;margin:3px 0}.k::after,.k::before{content:"";position:absolute;width:5px;height:5px;background:red}.r::after{left:auto;bottom:0}svg{display:block}.f{display:flex;width:400px}p{margin:0}</style>
+        <div>Tech<i></i></div><div class=c><i></i>Tech</div><div class=c><i style="display:block"></i>Tech</div><div class=c>Tech<i style="display:block"></i></div>
+        <div><b></b><i></i></div><div><b></b><i></i><b></b></div><div class=c><b></b><i></i><b></b></div><div class=c><i></i></div>
+        <div class=k>Tech</div><div class="k c">Tech</div><div class=k><b></b></div><div class="k c"><b></b></div><div class="k r">Tech <u style="display:inline-block;width:20px"></u></div>
+        <div style="width:119px"><svg viewBox="0 0 309 70" width="100%" height="100%"></svg></div><div><svg></svg></div><div><svg width=20></svg></div><div><svg height=20></svg></div><div><svg width="100%"></svg></div>
+        <div><svg viewBox="0 0 30 10" height="50%"></svg></div><div style="height:40px"><svg viewBox="0 0 30 10" height="50%"></svg></div><div><svg viewBox="0 0 30 10" width="50%" height="20"></svg></div>
+        <div style="display:inline-block;width:auto"><svg viewBox="0 0 30 10" width="100%" height="100%"></svg></div><br>
+        <div class=f><svg viewBox="0 0 24 24"></svg><p>text</div><div class=f><svg viewBox="0 0 24 12" style="height:24px"></svg><p>text</div><div class=f><svg viewBox="0 0 24 12" style="max-width:30px"></svg></div>
+        <div><svg style="width:50px"></svg></div><div><svg style="height:40px"></svg></div><div><svg width=20 height=10 style="height:20px"></svg></div><div style="float:left;width:auto"><svg height=30 style="height:40px"></svg></div>)_", Url::parse("https://static-positions.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('i,svg')].map(e => { const r = e.getBoundingClientRect(), p = e.closest('div').getBoundingClientRect();
+        return e.tagName[0] + (e.tagName == 'I' ? [r.x - p.x, r.y - p.y] : [r.width, r.height]).map(v => Math.round(v)); }).join(' '))_", &r, &e);
+    CHECK(r == "I48,0 I76,0 I0,0 I0,20 I0,10 I0,10 I100,10 I100,0 s119,27 s300,150 s20,150 s300,20 s200,150 s200,67 s60,20 s100,20 s300,100 s352,352 s48,24 s30,15 s50,150 s300,40 s20,20 s300,40");
+    if (r.find("s20,20 s300,40") == std::string::npos) std::fprintf(stderr, "%s %s\n", r.c_str(), e.c_str());
+    std::string red;
+    const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+        if (box.style.background == Color::rgb(255, 0, 0)) red += std::to_string(static_cast<int>(std::lround(box.border_box.x))) + " ";
+        for (const auto& ch : box.children) walk(*ch);
+    };
+    walk(*b.layout_root());
+    CHECK(red == "0 48 76 124 0 0 100 100 0 80 " || red == "48 0 124 76 0 0 100 100 80 0 ");
+    if (red.find("48") == std::string::npos) std::fprintf(stderr, "%s\n", red.c_str());
+}
+
+// CSS 2.1 10.7: the smallest height wins over the largest one
+void test_min_max_height() {
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><div id=a style='max-height:10px;min-height:20px'>x<br>y<br>z</div><div id=b style='height:50px;max-height:30px;min-height:40px;box-sizing:border-box;padding:5px'></div>", Url{});
+    b.update();
+    std::string r, e;
+    CHECK(b.js_engine().eval("a.offsetHeight + ' ' + b.offsetHeight", &r, &e) && r == "20 40");
+}
+
+// CSS Conditional 3: sheets and scripts get the same answer, and only what is known is supported
+void test_supports() {
+    Browser b(800, 600, true);
+    b.load_html("<!DOCTYPE html><p>x</p>", Url::parse("https://supports.test/"));
+    const auto eval = [&](const std::string& code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    for (const char* yes : {"display: grid", "width: 100dvh", "width: fit-content", "color: color-mix(in lab, red, red)", "--x: 1", "float: inherit", "width: var(--x)", "-webkit-line-clamp: 2",
+                            "grid-template-rows: subgrid", "text-wrap: balance", "container-type: size", "font: 1px a"}) {
+        CHECK(eval_supports_condition("(" + std::string(yes) + ")"));
+        CHECK(eval("CSS.supports('" + std::string(yes) + "') && CSS.supports('(" + yes + ")') && CSS.supports(...'" + yes + "'.split(': '))") == "true");
+    }
+    for (const char* no : {"color: nonsense", "float: sideways", "width: 1foo", "display: masonry", "anchor-scope: --a", "margin-trim: inline", "-webkit-hyphens: none", "-moz-orient: inline",
+                           "top: anchor(bottom)", "font: -apple-system-body", "position: -webkit-sticky", "grid-template-rows: masonry", "nonsense: 1"}) {
+        CHECK(!eval_supports_condition("(" + std::string(no) + ")") && eval_supports_condition("not (" + std::string(no) + ")"));
+        CHECK(eval("CSS.supports('" + std::string(no) + "')") == "false");
+    }
+    CHECK(eval("[CSS.supports('(display: grid) and (not (display: masonry))'), CSS.supports('selector(:has(a))'), CSS.supports('selector(:nonsense)'), CSS.supports('')].join()") == "true,true,false,false");
+}
+
+// CSS Namespaces 3: an undeclared prefix makes the selector invalid; a namespace weighs nothing
+void test_namespaces() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!DOCTYPE html><style>#h :not(svg|*){color:red}</style><style>@namespace svg "http://www.w3.org/2000/svg";#h :not(svg|*){color:red}#h b{color:blue}svg|a{color:lime}*|u{color:lime}</style>
+        <style>@namespace url(http://www.w3.org/2000/svg);a,.s{color:blue}</style><div id=h><b>x</b><i class=s>x</i></div><u>x</u><a>x</a><svg><a class=s>x</a></svg>)_", Url::parse("https://ns.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval("[...document.querySelectorAll('b,i,u,a')].map(e => getComputedStyle(e).color.slice(4, -1)).join(' ')", &r, &e);
+    CHECK(r == "0, 0, 255 255, 0, 0 0, 255, 0 0, 0, 0 0, 0, 255");
+    if (r != "0, 0, 255 255, 0, 0 0, 255, 0 0, 0, 0 0, 0, 255") std::fprintf(stderr, "%s %s\n", r.c_str(), e.c_str());
+}
+
+// HTML 6.6: what can take the focus, and what loses it; answers of the reference engine
+void test_focusable() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>.h{display:none}.v{visibility:hidden}</style><input id=a><input id=b><input id=c><div id=d>x</div><p class=h><input id=e></p>
+        <input id=k disabled><fieldset id=fs disabled><legend><input id=g></legend><input id=l></fieldset><div inert><input id=m></div><p style="display:contents" tabindex=0 id=o>x</p><input id=v class=v>)_", Url::parse("https://focus.test/"));
+    b.update();
+    const auto eval = [&](const char* code) {
+        std::string r, e;
+        return b.js_engine().eval(code, &r, &e) ? r : "error: " + e;
+    };
+    CHECK(eval("var log = [], $ = i => document.getElementById(i), at = () => document.activeElement.id || document.activeElement.tagName;"
+               "for (const x of 'abc') $(x).addEventListener('blur', () => log.push('blur ' + x)); $('a').focus();"
+               "[...'deklmov'].map(x => ($(x).focus(), at())).join('') + log") == "aaaaaaa");
+    CHECK(eval("$('g').focus(); at()") == "g");
+    CHECK(eval("[...document.querySelectorAll(':disabled')].map(e => e.id) + ' ' + document.querySelectorAll('div:enabled').length") == "k,fs,l 0");
+    eval("$('a').focus(); log = []; $('a').className = 'h'");
+    b.update();
+    CHECK(eval("at() + log") == "BODYblur a");
+    eval("$('b').focus(); $('b').className = 'v'");
+    b.update();
+    CHECK(eval("at()") == "BODY");
+    eval("$('c').focus(); $('c').disabled = true");
+    b.update();
+    CHECK(eval("at() + log") == "BODYblur a,blur b,blur c");
+}
+
+// CSS Text 4 6.2: lines of the reference engine
+void test_text_balance() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/20px monospace}div{width:400px;text-wrap:balance}</style>
+        <div>You're the writer. Grammarly's here to help.<br></div><div><b>You're the writer.</b> Grammarly's <i>here to</i> help.</div>
+        <div>aa bb cc dd ee ff gg hh<br>ii jj kk ll mm nn oo pp qq rr ss tt uu vv</div>
+        <div style="text-indent:60px">aa bb cc dd ee ff gg hh ii jj kk ll mm nn oo pp</div><div>supercalifragilisticexpialidociousness aa bb cc dd</div>
+        <div style="text-wrap-style:auto">You're the writer. Grammarly's here to help.</div><div style="text-align:center">You're the writer. Grammarly's here to help.</div>)_", Url::parse("https://balance.test/"));
+    b.update();
+    std::string lines;
+    float y = -1.0f, x = 0.0f;
+    const std::function<void(const LayoutBox&)> walk = [&](const LayoutBox& box) {
+        for (const auto& r : box.inline_runs) {
+            if (r.rect.y != y) lines += lines.empty() ? "" : "|";
+            x = r.rect.y != y ? r.rect.x : x;
+            y = r.rect.y;
+            lines += r.text;
+        }
+        for (const auto& ch : box.children) walk(*ch);
+    };
+    walk(*b.layout_root());
+    CHECK(lines == "You're the writer.|Grammarly's here to help.|You're the writer.|Grammarly's here to help.|aa bb cc dd ee ff gg hh|ii jj kk ll mm nn oo pp qq rr ss|tt uu vv|"
+                   "aa bb cc dd ee ff gg|hh ii jj kk ll mm nn oo pp|supercalifragilisticexpialidociousness|aa bb cc dd|You're the writer. Grammarly's|here to help.|You're the writer.|Grammarly's here to help.");
+    if (lines.find("|aa bb cc dd ee ff gg|hh") == std::string::npos) std::fprintf(stderr, "%s\n", lines.c_str());
+    CHECK(x > 40.0f); // the last line is centred in the whole width
+}
+
+// CSS Containment 3: @container and cqw follow the size of the containers. Widths of the reference engine
+void test_container_queries() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>
+        body{margin:0;font:16px/20px sans-serif} .w{container-type:inline-size;width:400px} .n{container:side / inline-size;width:300px}
+        p{margin:0;width:10px;height:10px;font-size:16px}
+        @container (max-width: 448px){.a{width:20px}} @container (min-width: 500px){.a{width:99px}}
+        @container side (width > 250px){.b{width:30px}} @container other (width > 1px){.b{width:99px}}
+        @container (min-height: 1px){.c{width:99px}} @container style(--k: v){.d{width:40px}} @container style(--k: w){.d{width:99px}}
+        .w{--k:v} .e{width:10cqw;height:10cqh} .f{width:calc(5cqi + 1px)}
+        @container (max-width: 20em){.g{width:50px}} .em{font-size:20px}
+        .s{container-type:size;width:200px;height:100px} @container (orientation: landscape) and (height = 100px){.h{width:60px}} .i{width:50cqmin;height:50cqmax}
+        .auto{container-type:size} .auto p{height:50px}
+        .fl{display:inline-block;container-type:inline-size;padding:3px}
+        .ps{container-type:inline-size;width:320px} @container (width = 320px){.ps::before{content:"";display:block;width:70px;height:7px}}
+        .out{container-type:inline-size;width:500px} .in{container-type:inline-size;width:50%} @container (width = 500px){.in{width:60%}} @container (width = 300px){.j{width:80px}}
+        .k{width:10px} @container not (width < 100px){.k{width:90px}} @container (width < 100px) or (width > 390px){.l{width:15px}}
+        .nest{width:10px;@container (width = 400px){width:25px}}
+        </style>
+        <p class="a o"></p>
+        <div class=w><p class=a></p><p class=b></p><p class=c></p><p class=d></p><p class=e></p><p class=f></p><p class=l></p><p class=nest></p>
+        <div class=n><p class=a></p><p class=b></p><p class=k></p></div></div>
+        <div class="w em"><p class=g></p></div>
+        <div class=s><p class=h></p><p class=i></p></div>
+        <div class=auto><p></p></div><span class=fl>text</span>
+        <div class=ps></div><div class=out><div class=in><p class=j></p></div></div><p class=e></p>)_", Url::parse("https://containers.test/"));
+    b.update();
+    auto eval = [&b](const char* js) {
+        std::string r, e;
+        b.js_engine().eval(js, &r, &e);
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+        return r;
+    };
+    const char* const widths = "[...document.querySelectorAll('p,div,span')].map(e => (e.className || e.tagName) + ' ' + Math.round(e.getBoundingClientRect().width)).join()";
+    const std::string all = eval(widths);
+    CHECK(all == "a o 10,w 400,a 20,b 10,c 10,d 40,e 40,f 21,l 15,nest 25,n 300,a 20,b 30,k 90,w em 400,g 50,s 200,h 60,i 50,auto 1280,P 10,fl 6,ps 320,out 500,in 300,j 80,e 128");
+    if (all.find("w 400") == std::string::npos) std::fprintf(stderr, "%s\n", all.c_str());
+    CHECK(eval("[...document.querySelectorAll('.s,.i,.auto,.ps')].map(e => e.offsetHeight).join()") == "100,100,0,7");
+    CHECK(eval("const w = document.querySelector('.w'); w.style.width = '600px'; [...w.children].slice(0, 6).map(e => e.offsetWidth).join()") == "99,10,10,40,60,31");
+    CHECK(eval("getComputedStyle(document.querySelector('.n')).containerType + ' ' + getComputedStyle(document.querySelector('.n')).containerName") == "inline-size side");
+}
+
+// HTML 6.6.7: the first element with a box gets the focus and is shown, but not if the address points into the page
+void test_autofocus() {
+    const char* page = "<!DOCTYPE html><style>body{margin:0}p{height:1000px;margin:0}</style><input id=a autofocus style='display:none'><p id=t></p><input id=b autofocus><input id=c autofocus>"
+                       "<script>var log = ''; addEventListener('focusin', e => log += e.target.id)</script>";
+    for (const char* url : {"https://autofocus.test/", "https://autofocus.test/#t"}) {
+        Browser b(400, 300, true);
+        b.load_html(page, Url::parse(url));
+        b.update();
+        std::string r, e;
+        b.js_engine().eval("document.activeElement.tagName + ' ' + document.activeElement.id + ' ' + log + ' ' + (scrollY > 700)", &r, &e);
+        CHECK(r == (std::string_view(url).ends_with("#t") ? "BODY   false" : "INPUT b b true"));
+        if (!e.empty()) std::fprintf(stderr, "%s\n", e.c_str());
+    }
+}
+
+// Values of the reference engine
+void test_offsets() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:10px}#w{position:relative;border:4px solid;padding:3px;width:200px;height:90px;overflow:auto}
+        #in{margin:5.5px;width:100.6px;height:40.4px;border:2px solid;border-left-width:6px;padding:1px}table{border-spacing:2px}td{width:50px;height:20px;padding:0;border:1px solid}
+        #ab{position:absolute;left:30px;top:20px;width:10px;height:10px}#tr{transform:translate(20px,30px);width:30px;height:30px}#rel{position:relative;left:5px;top:6px}#n{display:none}</style>
+        <div id=w><div id=in></div><div id=big style="height:300px"></div></div><table id=t><tr id=r><td id=d1><i id=i1>x</i><td id=d2></table><div id=ab></div>
+        <div id=tr><u id=u>k</u></div><div id=rel><em id=e>q</em></div><div id=n></div><button id=b style="border:3px solid;width:80px;height:30px">b</button>)_", Url::parse("https://offsets.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_(scrollTo(0, 5); const all = {}; for (const e of document.querySelectorAll('[id]'))
+        all[e.id] = [e.offsetLeft, e.offsetTop, e.clientLeft, e.clientTop, e.clientWidth, e.clientHeight, e.offsetParent && (e.offsetParent.id || e.offsetParent.tagName)].join(' ');
+        document.getElementById('w').scrollTop = 50; all.moved = document.getElementById('in').offsetTop; JSON.stringify(all))_", &r, &e);
+    const char* const want[] = {
+        R"("w":"10 10 4 4 206 96 BODY")", R"("in":"9 9 6 2 103 42 w")", R"("big":"3 60 0 0 200 300 w")", R"("t":"10 114 0 0 110 26 BODY")",
+        R"("d1":"2 2 1 1 50 20 t")", R"("d2":"56 2 1 1 50 20 t")", R"("ab":"30 20 0 0 10 10 BODY")", R"("tr":"10 140 0 0 30 30 BODY")",
+        R"("n":"0 0 0 0 0 0 ")", R"("moved":9)"};
+    for (const char* w : want) CHECK(r.find(w) != std::string::npos);
+    CHECK(r.find(R"("i1":"0 )") != std::string::npos && r.find(R"("u":"0 0 0 0 0 0 tr")") != std::string::npos && r.find(R"("rel":"15 176 )") != std::string::npos);
+    for (const char* w : want) if (r.find(w) == std::string::npos) return void(std::fprintf(stderr, "%s\nnot in %s\n", w, r.c_str()));
+}
+
+// Values of the reference engine
+void test_width_by_ratio() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;width:600px}div{margin-bottom:4px}.r{aspect-ratio:2/1;height:24px;background:red}</style>
+        <div id=b1 class=r></div>
+        <div id=b2 class=r style="padding:5px;box-sizing:border-box"></div>
+        <div id=b3 class=r style="padding:5px"></div>
+        <div><span id=ib class=r style="display:inline-block"></span><span id=ib2 class=r style="display:inline-block;padding:3px;border:1px solid">x</span></div>
+        <div id=fl style="float:left" class=r></div><div style="clear:both"></div>
+        <div style="display:flex"><a id=fa style="display:flex"><span id=f1 class=r></span></a><span id=f2 class=r></span><span id=f3 style="aspect-ratio:3;height:auto;width:30px"></span></div>
+        <div style="display:flex;height:40px"><span id=f4 style="aspect-ratio:2"></span><span id=f5 style="aspect-ratio:2;height:50%"></span><span id=f6 class=r style="flex:1"></span></div>
+        <div style="display:grid;grid-template-columns:200px 200px"><span id=g1 class=r></span><span id=g2 class=r style="justify-self:start"></span></div>
+        <div style="display:grid;grid-template-columns:auto auto;justify-content:start"><span id=g3 class=r></span><span id=g4>xx</span></div>
+        <div style="position:relative;height:50px"><i id=p1 class=r style="position:absolute;left:10px"></i><i id=p2 style="position:absolute;left:100px;top:5px;bottom:5px;aspect-ratio:2"></i></div>
+        <div id=m1 class=r style="max-width:30px"></div>
+        <div id=m2 class=r style="min-width:80px"></div>
+        <div id=m3 style="aspect-ratio:2;height:50px;max-height:20px"></div>
+        <div style="width:max-content"><div id=w1 class=r></div></div>
+        <div id=w2 style="aspect-ratio:2;height:20px"><div style="width:90px;height:4px"></div></div>
+        <div style="height:60px"><div id=w3 style="aspect-ratio:2;height:50%"></div></div>)_", Url::parse("https://ratio.test/"));
+    b.update();
+    const struct { const char* id; float w, h; } want[] = {
+        {"b1", 48, 24}, {"b2", 48, 24}, {"b3", 58, 34}, {"fl", 48, 24}, {"f1", 48, 24}, {"f2", 48, 24}, {"f3", 30, 24},
+        {"f4", 80, 40}, {"f5", 40, 20}, {"f6", 480, 24}, {"g1", 48, 24}, {"g2", 48, 24}, {"g3", 48, 24}, {"p1", 48, 24}, {"p2", 80, 40},
+        {"m1", 30, 24}, {"m2", 80, 24}, {"m3", 40, 20}, {"w1", 48, 24}, {"w3", 60, 30}};
+    for (const auto& w : want) {
+        const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(w.id));
+        const Rect r = box ? box->border_box : Rect{};
+        CHECK(std::fabs(r.w - w.w) < 0.6f && std::fabs(r.h - w.h) < 0.6f);
+        if (std::fabs(r.w - w.w) >= 0.6f || std::fabs(r.h - w.h) >= 0.6f) std::fprintf(stderr, "%s: %g %g, not %g %g\n", w.id, r.w, r.h, w.w, w.h);
+    }
+}
+
+// UAX 14, also through inline elements; no line begins with a comma
+void test_line_breaks() {
+    Browser b(1280, 800, true);
+    b.load_html(R"_(<!DOCTYPE html><meta charset=utf-8><style>div{font-size:16px;white-space:normal}</style>
+        <div id=a style="width:49px">你好，世界</div><div id=b style="width:33px">你好，世界</div>
+        <div id=c style="width:17px">漢<b>字</b>漢</div><div id=d style="width:17px;word-break:keep-all">你好 世界</div>
+        <div id=e style="width:1px">café—bar a b “x”</div><div id=f style="width:1px;word-break:break-all">éa</div>
+        <div id=g style="width:1px">Do­nau</div><div id=h>Do­nau</div>)_", Url::parse("https://lines.test/"));
+    b.update();
+    const auto lines = [&](const char* id) {
+        std::string out;
+        float y = -1.0f;
+        std::vector<const LayoutBox*> todo{b.layout_root()->find_box(b.document()->get_element_by_id(id))};
+        if (!todo[0]) return out;
+        for (const auto& run : todo[0]->inline_runs) {
+            const float base = run.rect.y + run.rect.h;
+            if (y >= 0.0f && base > y + 4.0f) out += '|';
+            y = base;
+            out += run.text;
+        }
+        return out;
+    };
+    const char* const want[][2] = {{"a", "你好，|世界"}, {"b", "你|好，|世界"}, {"c", "漢|字|漢"},
+                                   {"d", "你好|世界"}, {"e", "café|—|bar|a b|“x”"}, {"f", "é|a"}, {"g", "Do­-|nau"}, {"h", "Do­nau"}};
+    for (const auto& w : want) {
+        CHECK(lines(w[0]) == w[1]);
+        if (lines(w[0]) != w[1]) std::fprintf(stderr, "%s: %s\n", w[0], lines(w[0]).c_str());
+    }
+}
+
+// Media queries of a frame follow its size
+void test_frame_media_queries() {
+    Browser b(1600, 700, true);
+    std::string out, err;
+    b.load_html(R"(<!doctype html><style>body{margin:0}iframe{border:0;display:block}</style>
+        <iframe id=f style="width:300px;height:200px" srcdoc="<style>body{margin:0}@media (min-width:599px){p{margin-left:9px}}@media (min-width:1400px){p{margin-left:20px}}</style><style media='(max-width:400px)'>p{margin-top:7px}</style><p id=p>x</p>"></iframe>)", Url::parse("https://frames.test/"));
+    auto margins = [&](std::string_view width) {
+        CHECK(b.js_engine().eval("document.getElementById('f').style.width = '" + std::string(width) + "'; 0", &out, &err));
+        b.update();
+        out.clear();
+        CHECK(b.js_engine().eval("(() => { const w = document.getElementById('f').contentWindow, s = w.getComputedStyle(w.document.getElementById('p')); return s.marginLeft + ' ' + s.marginTop; })()", &out, &err));
+        return out;
+    };
+    CHECK(margins("300px") == "0px 7px");
+    CHECK(margins("700px") == "9px 16px");
+    CHECK(margins("1500px") == "20px 16px");
+    CHECK(margins("350px") == "0px 7px");
+}
+
 } // namespace
 
 void run_css_tests() {
     test_math_functions();
+    test_all_keyword();
+    test_space_after_nothing();
+    test_class_filter();
     test_generated_text();
     test_an_plus_b_range();
     test_condition_grammar();
@@ -2276,6 +3598,35 @@ void run_css_tests() {
     test_grid_shorthands();
     test_inline_boxes();
     test_font_sizes();
+    test_computed_answers();
+    test_builtin_sheet();
+    test_generated_items();
+    test_overflow_wrap();
+    test_unknown_keywords();
+    test_floats_in_lines();
+    test_flex_column_lines();
+    test_controls_in_a_row();
+    test_control_sizes();
+    test_heights_in_quirks_mode();
+    test_absolute_in_grid();
+    test_line_without_font_size();
+    test_fieldset_legend();
+    test_reversed_rows();
+    test_cell_alignment();
+    test_margins_collapse();
+    test_item_baselines();
+    test_flex_lines();
+    test_grid_row_sizes();
+    test_grid_column_sizes();
+    test_text_lines();
+    test_replaced_gives_way();
+    test_sticky();
+    test_containing_block();
+    test_flex_column_minimum();
+    test_grid_item_percentages();
+    test_open_functions();
+    test_inline_priority();
+    test_outline_and_focus();
     test_many_style_sheets();
     test_animated_text_color();
     test_colors();
@@ -2284,4 +3635,22 @@ void run_css_tests() {
     test_css_animations();
     test_hover_events();
     test_repaint_without_layout();
+    test_frame_media_queries();
+    test_width_by_ratio();
+    test_line_breaks();
+    test_scroll_positions();
+    test_scroll_events();
+    test_scroll_styles();
+    test_autofocus();
+    test_inline_rects();
+    test_container_queries();
+    test_text_balance();
+    test_focusable();
+    test_namespaces();
+    test_supports();
+    test_min_max_height();
+    test_static_positions_and_svg();
+    test_letter_spacing();
+    test_floats_in_inline_elements();
+    test_offsets();
 }

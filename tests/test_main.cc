@@ -684,7 +684,7 @@ void test_modern_css_layout_quirks() {
         .h-full { height: 100%; }
     )CSS";
     auto sheet = brwsr::parse_css(css, 1280.0f, 900.0f);
-    auto doc = brwsr::parse_html(R"HTML(
+    auto doc = brwsr::parse_html(R"HTML(<!doctype html>
         <html><body>
             <div id="hid" class="md:hidden">skip</div>
             <div id="wrap"><nav id="nv" class="h-full">nav</nav></div>
@@ -705,8 +705,8 @@ void test_modern_css_layout_quirks() {
     CHECK(styles[doc->document_element()].visible == true);
     // .md:hidden survived the escaped quote selector before it
     CHECK(styles[doc->get_element_by_id("hid")].display == brwsr::Display::None);
-    // .clearfix::after detected
-    CHECK(styles[doc->get_element_by_id("cf")].has_clearfix == true);
+    const auto& clearfix = styles[doc->get_element_by_id("cf")].after_style;
+    CHECK(clearfix && clearfix->clear_mode == brwsr::ClearMode::Both);
     // .sr-only detected via clip: rect(0,0,0,0)
     CHECK(styles[doc->get_element_by_id("sr")].visually_hidden == true);
 
@@ -836,8 +836,8 @@ void test_modern_web_standards() {
     auto sheet = brwsr::parse_css(
         "@supports (display: grid) { .box { padding: 10px; } }"
         "@supports (display: subgrid) { .box { padding: 99px; } }"
-        "@container (min-width: 600px) { .box { margin-top: 12px; } }"
-        "@container (max-width: 500px) { .box { margin-top: 99px; } }"
+        "@media (min-width: 600px) { .box { margin-top: 12px; } }"
+        "@container (max-width: 5000px) { .box { margin-top: 99px; } }"
         "@media (600px <= width <= 1600px) { .box { width: 200px; } }"
         ".box { &:has(> .badge):lang(en) { background: #10b981; } }"
         "#thumb { width: 160px; } #thumb::before { content: ''; display: block; width: 100%; padding-top: 56.25%; background: #e5e7eb; }",
@@ -2419,8 +2419,8 @@ void test_cssom_grid_typography_clip_and_sticky() {
         ImageCache imgs;
         auto layout = compute_layout(*doc, smap, fonts, imgs, 200, 200);
         const LayoutBox* bar = layout->find_box(doc->get_element_by_id("bar"));
-        CHECK(bar && bar->is_sticky && std::fabs(bar->sticky_top - 10.0f) < 0.5f &&
-              std::fabs(bar->sticky_min_y - 100.0f) < 0.5f && std::fabs(bar->sticky_max_y - 460.0f) < 0.5f);
+        CHECK(bar && bar->is_sticky && std::fabs(bar->sticky.near - 10.0f) < 0.5f &&
+              std::fabs(bar->sticky.orig - 100.0f) < 0.5f && std::fabs(bar->sticky.max - 460.0f) < 0.5f);
         DisplayList dl;
         build_display_list(layout.get(), dl);
         CHECK(dl.sticky_layers.size() == 1);

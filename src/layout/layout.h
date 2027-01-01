@@ -19,7 +19,8 @@ namespace brwsr {
 struct InlineRun {
     const Node* node = nullptr;
     std::string text;
-    Rect        rect;
+    Rect        rect;            // as high as the line height
+    float       text_h = 0.0f;   // of the font, in the middle of it; 0 = all
     Color       color;
     Color       background;
     CornerRadii border_radii{};
@@ -32,8 +33,7 @@ struct InlineRun {
     FontFamily  font_family = FontFamily::Sans;
     std::shared_ptr<const FontFamilyList> font_families;
     float       letter_spacing = 0.0f;
-    bool        underline = false;
-    bool        line_through = false;
+    TextLines   lines;
     bool        visible = true;
 };
 
@@ -41,6 +41,14 @@ struct ColumnRuleLine {
     float x = 0.0f; // horizontal center of the column rule in document coordinates
     float y = 0.0f; // top Y of this column segment
     float h = 0.0f; // height of this column segment
+};
+
+// Margins that meet and count as one (CSS 2.1 8.3.1)
+struct MarginSet {
+    float pos = 0.0f, neg = 0.0f;
+    void add(float m) { (m > 0.0f ? pos : neg) = m > 0.0f ? std::max(pos, m) : std::min(neg, m); }
+    void add(const MarginSet& o) { pos = std::max(pos, o.pos); neg = std::min(neg, o.neg); }
+    float sum() const { return pos + neg; }
 };
 
 struct LayoutBox {
@@ -52,11 +60,13 @@ struct LayoutBox {
     Rect content_box;
     float pad_t = 0, pad_r = 0, pad_b = 0, pad_l = 0;
     float mar_t = 0, mar_r = 0, mar_b = 0, mar_l = 0;
+    MarginSet top_mar, bot_mar; // with those of the children that meet them
+    bool  collapses = false; // nothing is between the two
+    float flow_h = 0.0f;     // height of the content, whatever the height of the box
+    float frame_top = 0.0f, frame_gap_x = 0.0f, frame_gap_w = 0.0f; // <fieldset>: the frame begins below the top and has a gap for the legend
 
-    bool  is_sticky = false;
-    float sticky_top = 0.0f;
-    float sticky_min_y = 0.0f;
-    float sticky_max_y = 0.0f;
+    bool  is_sticky = false; // it moves with the scrolling of the page, not of a box in it
+    StickyRange sticky;
 
     // Scrollable sub-container overflow content extents & clamped scroll offset
     float scroll_w = 0.0f;
@@ -89,6 +99,11 @@ struct LayoutBox {
     const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f) const;
     const LayoutBox* find_box(const Node* target) const;
     void attach_fill_images(const ImageCache& images);
+    // Where the content is, also outside of the box; no more than the inner edge at the top
+    Rect content_extent() const;
+    Rect padding_box() const;
+    // The positions that a box with scroll_w and scroll_h can scroll to; x is below 0 from right to left
+    Rect scroll_range() const;
     bool node_rect(const Node* target, Rect& out) const; // border box, also of inline elements
 };
 
@@ -103,7 +118,12 @@ void move_boxes(const std::vector<BoxMove>& moves);
 void clear_svg_raster_cache();
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts); // in px
+float normal_line_height(const ComputedStyle& st, FontEngine& fonts);
 bool needs_inline_box(const ComputedStyle& st); // an inline element paints more than its text
+
+// Notes the sizes of the query containers for the styles; marks what is in those that changed and returns true if some did.
+// `fresh` tells if one of them had no size before
+bool update_containers(Document& doc, const LayoutBox& root, bool& fresh);
 
 std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                                           const StyleMap& styles,

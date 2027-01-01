@@ -8,6 +8,7 @@
 #include "css/style.h"
 #include "gfx/image.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -129,8 +130,7 @@ struct DrawCmd {
     FontFamily  font_family = FontFamily::Sans;
     std::shared_ptr<const FontFamilyList> font_families;
     float       letter_spacing = 0.0f;
-    bool        underline = false;
-    bool        line_through = false;
+    TextLines   lines;
 
     // Image payload
     std::shared_ptr<Image> image;
@@ -157,11 +157,18 @@ struct DrawCmd {
     float     transform[6] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
 };
 
+// One axis of a position: sticky box, CSS Positioned Layout 3 §3.4
+struct StickyRange {
+    static constexpr float kNone = 1e9f;
+    float orig = 0.0f;                  // in the flow
+    float near = -kNone, far = kNone;   // least and greatest distance from the start of the view, by top and bottom
+    float min = 0.0f, max = 0.0f;       // in the containing block
+    bool  sticks() const { return near > -kNone || far < kNone; }
+    float at(float scroll) const { return std::min(std::max(std::max(std::min(orig, scroll + far), min), scroll + near), max); }
+};
+
 struct StickyLayer {
-    float orig_y = 0.0f;     // normal-flow border_box.y in document space
-    float sticky_top = 0.0f; // resolved CSS `top` offset from viewport top
-    float min_y = 0.0f;      // minimum document Y
-    float max_y = 0.0f;      // maximum document Y within containing block
+    StickyRange y;           // document space
     bool  has_clip = false;  // true if enclosed by an ancestor overflow clip
     Rect  clip_rect;         // enclosing overflow clip in document coordinates
     std::vector<DrawCmd> cmds;

@@ -7,6 +7,7 @@
 #include "html/dom.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -46,6 +47,7 @@ enum class PropId : uint16_t {
     Unknown = 0,
     Custom,
     SvgStyle,
+    All,
     Display,
     Position,
     Float,
@@ -54,6 +56,8 @@ enum class PropId : uint16_t {
     PointerEvents,
     ListStyle,
     ListStyleType,
+    ListStylePosition,
+    Appearance,
     BoxSizing,
     Overflow,
     OverflowX,
@@ -216,8 +220,12 @@ enum class PropId : uint16_t {
     TextIndent,
     TextDecoration,
     TextDecorationLine,
+    TextDecorationColor,
+    TextDecorationThickness,
+    TextUnderlineOffset,
     WhiteSpace,
     TextWrap,
+    TextWrapStyle,
     FlexDirection,
     FlexWrap,
     FlexFlow,
@@ -250,6 +258,24 @@ enum class PropId : uint16_t {
     ColumnRuleColor,
     ColumnSpan,
     BreakInside,
+    ContainerType,
+    ContainerName,
+    ContainerShorthand,
+    ScrollBehavior,
+    ScrollPadding, // each group in this order: all, top, right, bottom, left, block, inline
+    ScrollPaddingTop,
+    ScrollPaddingRight,
+    ScrollPaddingBottom,
+    ScrollPaddingLeft,
+    ScrollPaddingBlock,
+    ScrollPaddingInline,
+    ScrollMargin,
+    ScrollMarginTop,
+    ScrollMarginRight,
+    ScrollMarginBottom,
+    ScrollMarginLeft,
+    ScrollMarginBlock,
+    ScrollMarginInline,
     GridTemplateColumns,
     GridTemplateRows,
     GridTemplateAreas,
@@ -317,6 +343,9 @@ struct ParsedPseudo {
         Hover,
         Active,
         Focus,
+        FocusVisible,
+        Modal,
+        PopoverOpen,
         FocusWithin,
         Root,
         FirstChild,
@@ -347,6 +376,7 @@ struct ParsedPseudo {
         DirLtr,
         DirRtl,
         Never, // valid, but matches nothing here
+        Namespace, // `arg` is its URL
         Lang,
         Has,
         Not,
@@ -398,6 +428,7 @@ struct SimpleSelector {
     bool has_host_pseudo = false; // may match the shadow host
     bool host_only = false;       // matches nothing but the shadow host
     uint16_t nest_refs = 0;       // number of `&` in this compound
+    uint64_t bloom = 0;           // filter of the tag, id and classes that a match must have
 };
 
 struct ComplexSelector {
@@ -422,12 +453,22 @@ struct ScopeCondition {
     std::vector<ComplexSelector> limit; // optional to (<limit>)
 };
 
+// CSS Containment 3: @container <name>? <query>?
+struct ContainerCondition {
+    std::string name;
+    std::string query;
+    bool needs_inline = false, needs_block = false; // asks for that size
+    bool operator==(const ContainerCondition&) const = default;
+};
+using ContainerConditions = std::vector<std::shared_ptr<const ContainerCondition>>; // outermost to innermost
+
 struct StyleRule {
     std::vector<ComplexSelector> selectors;
     std::vector<Declaration> declarations;
     uint32_t order = 0;
     std::string layer; // cascade layer name (empty = unlayered)
     std::vector<ScopeCondition> scopes; // enclosing @scope blocks (outermost to innermost)
+    ContainerConditions containers;     // enclosing @container blocks
 };
 
 struct PropertyRule {
@@ -476,7 +517,15 @@ struct MediaEnv {
     float dpr = 1.0f;
     bool  coarse_pointer = false; // smartphones & tablets (pointer: coarse, hover: none)
     uint32_t frame = 0;           // the <iframe> of the document, 0 for the page
+    float em = 16.0f, rem = 16.0f; // of a container query
 };
+
+// CSS Conditional 3: the condition of @supports, and one declaration in it, in lower case
+bool eval_supports_condition(std::string_view cond);
+bool supports_declaration(std::string_view prop, std::string_view val);
+
+// `custom` gives the value of a custom property of the container, or null
+bool eval_container_condition(const ContainerCondition& c, const MediaEnv& size, const std::function<const std::string*(std::string_view)>& custom);
 
 bool eval_media_query(std::string_view mq, const MediaEnv& env);
 bool eval_media_query(std::string_view mq, float viewport_w, float viewport_h);
@@ -491,6 +540,9 @@ size_t scan_css_number(std::string_view s, float& out);
 Stylesheet parse_css(std::string_view css, const MediaEnv& env, std::string_view base_url = {});
 Stylesheet parse_css(std::string_view css, float viewport_w = 1280.0f, float viewport_h = 800.0f,
                      std::string_view base_url = {});
+// Ends the strings and functions that are still open at the end of `s`, as CSS Syntax does; `buf` holds a changed text.
+std::string_view close_blocks(std::string_view s, std::string& buf);
+std::vector<Declaration> parse_declarations(std::string_view decls, bool drop_unknown); // of a rule
 std::vector<Declaration> parse_inline_style(std::string_view decls);
 std::vector<Declaration> parse_inline_style(std::string_view decls, bool drop_unknown);
 std::vector<ComplexSelector> parse_selector_list(std::string_view input);

@@ -44,9 +44,9 @@ enum class FloatMode : uint8_t { None, Left, Right };
 enum class ClearMode : uint8_t { None, Left, Right, Both };
 enum class BoxSizing : uint8_t { ContentBox, BorderBox };
 enum class FlexDir : uint8_t { Row, RowReverse, Column, ColumnReverse };
-enum class FlexWrap : uint8_t { NoWrap, Wrap };
-enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly };
-enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto };
+enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
+enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly, Stretch }; // Stretch: the initial value, `normal`; the start in flex boxes
+enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto, Baseline };
 enum class TextAlign : uint8_t { Left, Center, Right };
 enum class BlockAlign : uint8_t { None, Left, Center, Right }; // of the children, from text-align: -webkit-*
 enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
@@ -159,7 +159,8 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            std::shared_ptr<const FontFamilyList>& out_stack);
 enum class ObjectFit : uint8_t { Fill, Cover, Contain, None, ScaleDown };
 enum class BgSize : uint8_t { Auto, Cover, Contain, Explicit };
-enum class WordBreak : uint8_t { Normal, BreakAll, BreakWord };
+enum class WordBreak : uint8_t { Normal, KeepAll, BreakAll, BreakWord };
+enum class OverflowWrap : uint8_t { Normal, BreakWord, Anywhere };
 enum class Direction : uint8_t { Ltr, Rtl };
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr };
 constexpr float kNormalLineHeight = -1.0f; // `normal`: the font decides
@@ -252,6 +253,7 @@ struct GridTrack {
 
     static GridTrack single(Length l) { return {l, l, false}; }
     static GridTrack minmax(Length lo, Length hi) { return {lo, hi, true}; }
+    static GridTrack fit_content(Length limit) { return {limit, Length::fit_content(), false}; }
     bool operator==(const GridTrack&) const = default;
     bool is_auto() const { return !is_minmax && max_len.is_auto(); }
     bool is_intrinsic() const { return !is_minmax && max_len.is_intrinsic(); }
@@ -274,6 +276,15 @@ struct Edges {
     Length top = Length::px(0), right = Length::px(0), bottom = Length::px(0), left = Length::px(0);
 
     bool operator==(const Edges&) const = default;
+};
+
+enum class ContainerType : uint8_t { Normal, InlineSize, Size };
+
+// scroll-behavior, scroll-padding, scroll-margin
+struct ScrollStyle {
+    bool  smooth = false;
+    Edges padding{Length::auto_len(), Length::auto_len(), Length::auto_len(), Length::auto_len()};
+    Edges margin;
 };
 
 struct BoxShadow {
@@ -401,6 +412,23 @@ enum class ListStyle : uint8_t {
     Decimal, DecimalLeadingZero, LowerAlpha, UpperAlpha, LowerRoman, UpperRoman, LowerGreek
 };
 
+// The lines that text shows, its own and those of the elements around it
+struct TextLines {
+    static constexpr float kAuto = -1e9f;
+    bool  under = false, through = false;
+    Color under_color, through_color;
+    const Node* under_from = nullptr; // whose text color it is, if none was given
+    const Node* through_from = nullptr;
+    float thickness = kAuto, offset = kAuto; // px
+
+    bool operator==(const TextLines&) const = default;
+    bool any() const { return under || through; }
+    // From the baseline down; CSS leaves the automatic values to the browser
+    float used_thickness(float font_size) const { return std::max(1.0f, std::floor(thickness == kAuto ? font_size * 0.1f : thickness + 0.5f)); }
+    float under_y(float font_size) const { return offset != kAuto ? offset : std::max(1.0f, std::ceil((thickness == kAuto ? font_size * 0.1f : thickness) * 0.5f)); }
+    static float through_y(float ascent, float thick) { return -ascent / 3.0f - thick * 0.5f; }
+};
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
@@ -417,12 +445,18 @@ struct ComputedStyle {
     bool      visually_hidden = false; // clip: rect(0,0,0,0) / sr-only
     ClipPath  clip_path;               // geometric clip-path: inset/circle/ellipse/polygon
     std::shared_ptr<const FilterList> filters; // CSS filter functions in order, null for none
+    std::shared_ptr<const ScrollStyle> scroll; // null for the initial values
     float     backdrop_blur = 0.0f;    // backdrop-filter: blur(Npx)
     BlendMode mix_blend_mode = BlendMode::Normal;
     FillStyleRef mask; // mask-image and its placement
     bool      isolate = false;         // isolation: isolate / contain: layout|paint / will-change
-    bool      has_clearfix = false;    // ::after { clear: both }
+    bool      flow_root = false;       // display: flow-root
+    bool      contain_layout = false;
+    ContainerType container_type = ContainerType::Normal;
+    std::shared_ptr<const std::vector<std::string>> container_names;
     ListStyle list_style = ListStyle::Disc; // list-style-type
+    bool list_style_inside = false;
+    bool appearance_none = false;
     int       z_index = 0;
     bool      z_index_auto = true;
     float     aspect_ratio = 0.0f; // width / height, 0 = auto
@@ -632,7 +666,7 @@ struct ComputedStyle {
 
     Color       background = Color::clear();
     FillStyleRef bg; // background images
-    Color       color = Color::rgb(17, 24, 39);
+    Color       color = Color::black();
     Color       svg_fill = Color::black(); // CSS `fill` for SVG, clear for `none`
     bool        svg_fill_current = false;  // fill: currentColor
     bool        in_svg = false;            // an <svg> or a part of it
@@ -657,12 +691,18 @@ struct ComputedStyle {
     Length        text_indent = Length::px(0);
     bool          underline = false;
     bool          line_through = false;
+    bool          decoration_color_set = false; // else it is `color`
+    Color         decoration_color;
+    float         decoration_thickness = TextLines::kAuto;
+    float         underline_offset = TextLines::kAuto;
     WhiteSpace    white_space = WhiteSpace::Normal;
+    bool          text_balance = false; // text-wrap-style
     bool          text_ellipsis = false;
     int           line_clamp = 0;
     float         letter_spacing = 0.0f;
     uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
+    OverflowWrap  overflow_wrap = OverflowWrap::Normal;
     Direction     direction = Direction::Ltr;
     WritingMode   writing_mode = WritingMode::HorizontalTb;
     VerticalAlign vertical_align = VerticalAlign::Baseline;
@@ -671,8 +711,8 @@ struct ComputedStyle {
     // Flexbox & Grid alignment
     FlexDir        flex_dir = FlexDir::Row;
     FlexWrap       flex_wrap = FlexWrap::NoWrap;
-    JustifyContent justify_content = JustifyContent::FlexStart;
-    JustifyContent align_content = JustifyContent::FlexStart;
+    JustifyContent justify_content = JustifyContent::Stretch;
+    JustifyContent align_content = JustifyContent::Stretch;
     AlignItems     justify_items = AlignItems::Stretch;
     AlignItems     align_items = AlignItems::Stretch;
     AlignItems     align_self = AlignItems::Auto;
@@ -706,7 +746,8 @@ struct ComputedStyle {
     GridAreas grid_areas;
     std::string grid_area_name;
     bool     grid_auto_flow_col = false;
-    GridTrack grid_auto_col = GridTrack::single(Length::auto_len());
+    bool     grid_auto_flow_dense = false;
+    std::vector<GridTrack> grid_auto_cols;
     std::vector<GridTrack> grid_auto_rows;
     GridLine grid_col_start;
     GridLine grid_col_end;
@@ -743,6 +784,9 @@ bool replace_vars(std::string_view val, const CustomPropMap* props, std::string&
 
 using StyleMap = std::unordered_map<const Node*, ComputedStyle>;
 
+// Lines of the text of `node`; `own` instead of the style of the node, for generated content in it
+TextLines text_lines(const StyleMap& styles, const Node* node, const ComputedStyle* own = nullptr);
+
 struct CompiledRuleSet;
 
 // Reusable compiled RuleIndex + cascade layer ranks + @property registry cache
@@ -751,7 +795,7 @@ struct StyleRuleCache {
     void clear() { compiled.reset(); }
 };
 
-const Stylesheet& default_ua_stylesheet();
+const Stylesheet& default_ua_stylesheet(bool quirks = false);
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         const MediaEnv& env);
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,

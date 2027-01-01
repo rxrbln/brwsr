@@ -760,11 +760,11 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
         }
     }
 
-    const float line_h = std::max(1.0f, std::round(sf.scale));
-    if (cmd.underline)
-        draw_fill_rect(sf, {r.x, snap_px(baseline + 2.0f * sf.scale), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
-    if (cmd.line_through)
-        draw_fill_rect(sf, {r.x, snap_px(baseline - fm.ascent * 0.35f), span_w, line_h}, cmd.color, CornerRadii::zero(), cmd.opacity);
+    const float thick = cmd.lines.used_thickness(cmd.font_size) * sf.scale, line_h = std::max(1.0f, std::round(thick));
+    if (cmd.lines.under)
+        draw_fill_rect(sf, {r.x, snap_px(baseline + cmd.lines.under_y(cmd.font_size) * sf.scale), span_w, line_h}, cmd.lines.under_color, CornerRadii::zero(), cmd.opacity);
+    if (cmd.lines.through)
+        draw_fill_rect(sf, {r.x, snap_px(baseline + TextLines::through_y(fm.ascent, thick)), span_w, line_h}, cmd.lines.through_color, CornerRadii::zero(), cmd.opacity);
 }
 
 // Applies the per-image colour filters to premultiplied pixels.
@@ -1343,8 +1343,7 @@ void SoftwareRenderer::render(const DisplayList& dl, FontEngine& fonts, float sc
                                     static_cast<int>(std::ceil(sl.clip_rect.y - scroll_y + sl.clip_rect.h))});
             if (sclip.empty()) continue;
         }
-        float clamped_y = std::clamp(scroll_y + sl.sticky_top, sl.min_y, sl.max_y);
-        render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, clamped_y - sl.orig_y - scroll_y, sclip);
+        render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, sl.y.at(scroll_y) - sl.y.orig - scroll_y, sclip);
     }
     render_cmds(dl.fixed_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
     render_cmds(dl.chrome_cmds, fonts, _fb.data(), _w, _h, 0.0f, full);
@@ -1470,8 +1469,7 @@ void SoftwareRenderer::render_tiled(TileCache& cache, const DisplayList& dl, Fon
                                          static_cast<int>(std::ceil(sy0 + sl.clip_rect.h * zoom))});
                 if (sclip.empty()) continue;
             }
-            float clamped_y = std::clamp(vt.scroll_y + sl.sticky_top, sl.min_y, sl.max_y);
-            float sticky_shift_y = (clamped_y - sl.orig_y - vt.scroll_y) * zoom + vt.chrome_y + vt.overscroll_y;
+            float sticky_shift_y = (sl.y.at(vt.scroll_y) - sl.y.orig - vt.scroll_y) * zoom + vt.chrome_y + vt.overscroll_y;
             render_cmds(sl.cmds, fonts, _fb.data(), _w, _h, sticky_shift_y,
                         sclip, zoom, -vt.scroll_x * zoom + vt.overscroll_x);
         }

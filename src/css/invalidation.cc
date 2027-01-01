@@ -72,6 +72,7 @@ bool has_token(std::string_view s, std::string_view want) {
 
 uint64_t node_bloom_bits(const Node* n) {
     if (!n || !n->is_element()) return 0;
+    if (n->style_bits) return n->style_bits;
     uint64_t bits = selector_bloom_bits('t', n->tag);
     bool seen_id = false, seen_cls = false;
     for (const auto& kv : n->attrs) {
@@ -91,6 +92,7 @@ uint64_t node_bloom_bits(const Node* n) {
         }
         if (seen_id && seen_cls) break;
     }
+    n->style_bits = bits;
     return bits;
 }
 
@@ -157,7 +159,8 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         switch (kind) {
         case K::Hover: state(StyleState::Hover); break;
         case K::Active: state(StyleState::Active); break;
-        case K::Focus: state(StyleState::Focus); break;
+        case K::Focus:
+        case K::FocusVisible: state(StyleState::Focus); break;
         case K::FocusWithin: state(StyleState::FocusWithin); break;
         case K::Checked: state(StyleState::Checked); attr("checked"); attr("selected"); break;
         case K::Default: attr("checked"); attr("selected"); break;
@@ -172,6 +175,8 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         case K::Link: attr("href"); break;
         case K::Target: attr("id"); break;
         case K::Defined: state(StyleState::Defined); break;
+        case K::Modal:
+        case K::PopoverOpen: state(StyleState::TopLayer); break;
         case K::DirLtr:
         case K::DirRtl:
         case K::Lang: {
@@ -303,6 +308,7 @@ void SelectorDeps::attr_changed(Node& n, std::string_view name, const std::strin
         if (!now.empty()) lookup(_ids, now);
     }
     lookup(_attrs, name);
+    if (name == "disabled" && (n.tag == "fieldset" || n.tag == "optgroup") && _attrs.find(name) != _attrs.end()) spread(n, {Reach::Subtree}); // :disabled
 }
 
 void SelectorDeps::state_changed(Node& n, StyleState state) const {

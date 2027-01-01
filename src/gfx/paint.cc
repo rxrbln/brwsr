@@ -33,7 +33,7 @@ bool is_flex_or_grid_container(const LayoutBox& box) {
 bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool parent_flex_or_grid = false) {
     if (is_root) return true;
     const auto& st = box.style;
-    if (st.position == Position::Fixed || box.is_sticky) return true;
+    if (st.position == Position::Fixed || st.position == Position::Sticky) return true;
     // CSS 2.1 §9.9 + CSS Flexbox L1 §5.4 + CSS Grid L1 §5.4:
     // Positioned boxes OR flex/grid items with non-auto z-index establish stacking contexts.
     if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
@@ -374,7 +374,7 @@ void paint_box_scrollbars(const LayoutBox& box, std::vector<DrawCmd>& out, float
         if (ov_h && box.scroll_w > 0.0f) {
             const float thumb_w = std::clamp(track_w * (client_w / box.scroll_w), std::min(16.0f, track_w), track_w);
             const float max_sx = std::max(1.0f, box.scroll_w - client_w);
-            const float frac = std::clamp(box.scroll_left / max_sx, 0.0f, 1.0f);
+            const float frac = std::clamp(box.scroll_left / max_sx + (st.direction == Direction::Rtl ? 1.0f : 0.0f), 0.0f, 1.0f);
             const float thumb_x = tx + (track_w - thumb_w) * frac;
             DisplayList::fill_rect_into(out, {thumb_x, ty, thumb_w, kBar}, thumb_col, kBar * 0.5f, op);
         }
@@ -608,8 +608,7 @@ DrawCmd text_cmd(const InlineRun& run) {
     cmd.font_family = run.font_family;
     cmd.font_families = run.font_families;
     cmd.letter_spacing = run.letter_spacing;
-    cmd.underline = run.underline;
-    cmd.line_through = run.line_through;
+    cmd.lines = run.lines;
     return cmd;
 }
 
@@ -656,6 +655,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
     const auto& st = box.style;
     if (op <= 0.001f) return;
     Rect bb = box.border_box;
+    bb.y += box.frame_top;
+    bb.h -= box.frame_top;
     Rect cb = box.content_box;
 
     const CornerRadii radii = st.resolve_border_radii(bb.w, bb.h);
@@ -729,7 +730,17 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
             cmd.ct = st.border_top_color; cmd.cr = st.border_right_color;
             cmd.cb = st.border_bottom_color; cmd.cl = st.border_left_color;
             cmd.border_style = st.border_style;
-            out.push_back(std::move(cmd));
+            if (box.frame_gap_w > 0.0f) { // left of the legend, right of it and below
+                const float x0 = bb.x + box.frame_gap_x, x1 = x0 + box.frame_gap_w, y1 = bb.y + st.border_top;
+                for (const Rect& part : {Rect{bb.x, bb.y, x0 - bb.x, st.border_top}, Rect{x1, bb.y, bb.x + bb.w - x1, st.border_top}, Rect{bb.x, y1, bb.w, bb.h - st.border_top}}) {
+                    if (part.w <= 0.0f || part.h <= 0.0f) continue;
+                    DisplayList::push_clip_into(out, part, CornerRadii::zero());
+                    out.push_back(cmd);
+                    DisplayList::pop_clip_into(out);
+                }
+            } else {
+                out.push_back(std::move(cmd));
+            }
         }
     }
 
@@ -840,12 +851,23 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
                 DisplayList::fill_rect_into(out, {cx, cy + bb.h * 0.22f, bb.w * 0.22f, bb.h * 0.24f}, Color::white(), 1.0f, op);
                 DisplayList::fill_rect_into(out, {cx + bb.w * 0.18f, cy + bb.h * 0.04f, bb.w * 0.36f, bb.h * 0.42f}, Color::white(), 1.0f, op);
             }
-        } else if (box.node->tag == "select" && bb.w > 20.0f) {
+        } else if ((box.node->tag == "progress" || box.node->tag == "meter") && bb.w > 0.0f && bb.h > 0.0f) {
+            const bool meter = box.node->tag == "meter";
+            float lo = 0.0f, hi = 1.0f, val = 0.0f;
+            if (meter) parse_float(box.node->attr("min"), lo);
+            if (!parse_float(box.node->attr("max"), hi) || hi <= lo) hi = lo + 1.0f;
+            const float r = st.appearance_none ? 0.0f : bb.h * 0.5f;
+            DisplayList::fill_rect_into(out, bb, st.appearance_none ? Color::rgb(128, 128, 128) : Color::rgb(239, 239, 239), r, op);
+            if (parse_float(box.node->attr("value"), val) && val > lo) {
+                const Color fill = meter ? Color::rgb(16, 124, 16) : st.appearance_none ? Color::rgb(0, 128, 0) : Color::rgb(0, 117, 255);
+                DisplayList::fill_rect_into(out, {bb.x, bb.y, bb.w * std::min(1.0f, (val - lo) / (hi - lo)), bb.h}, fill, r, op);
+            }
+        } else if (box.node->tag == "select" && bb.w > 20.0f && !st.appearance_none && box.node->list_rows() == 0) {
             float sx = bb.x + bb.w - 14.0f;
             float sy = bb.y + bb.h * 0.5f - 2.0f;
-            DisplayList::fill_rect_into(out, {sx, sy, 8.0f, 1.5f}, Color::rgb(71, 85, 105), 0.5f, op);
-            DisplayList::fill_rect_into(out, {sx + 1.5f, sy + 2.0f, 5.0f, 1.5f}, Color::rgb(71, 85, 105), 0.5f, op);
-            DisplayList::fill_rect_into(out, {sx + 3.0f, sy + 4.0f, 2.0f, 1.5f}, Color::rgb(71, 85, 105), 0.5f, op);
+            DisplayList::fill_rect_into(out, {sx, sy, 8.0f, 1.5f}, st.color, 0.5f, op);
+            DisplayList::fill_rect_into(out, {sx + 1.5f, sy + 2.0f, 5.0f, 1.5f}, st.color, 0.5f, op);
+            DisplayList::fill_rect_into(out, {sx + 3.0f, sy + 4.0f, 2.0f, 1.5f}, st.color, 0.5f, op);
         }
     }
 
@@ -1087,6 +1109,26 @@ void collect_sc_layers(const LayoutBox& parent, float inherited_opacity, bool in
     });
 }
 
+// CSS UI 4 3: a frame around the border box that takes no room
+void paint_outline(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
+    const auto& st = box.style;
+    if (!st.visible || st.outline_style == BorderStyle::None || st.outline_width <= 0.0f || st.outline_color.transparent() || box.border_box.empty()) return;
+    const float grow = st.outline_width + st.outline_offset;
+    const Rect& bb = box.border_box;
+    DrawCmd cmd;
+    cmd.op = DrawOp::BorderRect;
+    cmd.rect = {bb.x - grow, bb.y - grow, bb.w + 2.0f * grow, bb.h + 2.0f * grow};
+    if (cmd.rect.w <= 0.0f || cmd.rect.h <= 0.0f) return;
+    const CornerRadii r = st.resolve_border_radii(bb.w, bb.h);
+    auto corner = [&](float v) { return v > 0.0f ? std::max(0.0f, v + grow) : 0.0f; };
+    cmd.radii = {corner(r.tl), corner(r.tr), corner(r.br), corner(r.bl)};
+    cmd.bt = cmd.br = cmd.bb = cmd.bl = st.outline_width;
+    cmd.ct = cmd.cr = cmd.cb = cmd.cl = st.outline_color;
+    cmd.border_style = st.outline_style;
+    cmd.opacity = op;
+    out.push_back(std::move(cmd));
+}
+
 void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& out, float inherited_opacity) {
     if (stack_low()) return;
     const bool pfg = is_flex_or_grid_container(parent);
@@ -1101,6 +1143,7 @@ void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& o
         paint_normal_flow_children(*ch, out, op);
         paint_box_scrollbars(*ch, out, op);
         if (clip) DisplayList::pop_clip_into(out);
+        paint_outline(*ch, out, op);
     });
 }
 
@@ -1152,6 +1195,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
     if (box.children.empty()) {
         paint_box_scrollbars(box, out, op);
         if (clip) DisplayList::pop_clip_into(out);
+        paint_outline(box, out, op);
         if (layer) close_box_layer(out, layer_at, box);
         if (pushed_clip_path) DisplayList::pop_clip_into(out);
         if (pushed_transform) DisplayList::pop_transform_into(out);
@@ -1350,6 +1394,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
     paint_box_scrollbars(box, out, op);
     if (clip) DisplayList::pop_clip_into(out);
+    paint_outline(box, out, op);
     if (layer) close_box_layer(out, layer_at, box);
     if (pushed_clip_path) DisplayList::pop_clip_into(out);
     if (pushed_transform) DisplayList::pop_transform_into(out);
@@ -1372,10 +1417,7 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
         for (const auto& ce : ssc.clips) intersect_clip_rect(eff_has_clip, eff_clip, ce.rect);
         if (eff_has_clip && eff_clip.empty()) continue;
         StickyLayer sl;
-        sl.orig_y = ssc.box->border_box.y;
-        sl.sticky_top = ssc.box->sticky_top;
-        sl.min_y = ssc.box->sticky_min_y;
-        sl.max_y = ssc.box->sticky_max_y;
+        sl.y = ssc.box->sticky;
         sl.has_clip = eff_has_clip;
         sl.clip_rect = eff_clip;
         paint_routed(*ssc.box, sl.cmds, ssc.opacity, false, true, eff_has_clip, eff_clip);

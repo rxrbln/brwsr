@@ -1754,6 +1754,23 @@ void test_broadcast_channel_origins() {
     for (const char* who : {"same", "cross", "box1", "box2"}) CHECK(line_in(got, std::string(who) + " twin"));
 }
 
+// All scripts of a frame run, however many there are
+void test_frame_with_many_scripts() {
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 11, "GET /frame ") == 0) {
+            std::string page = "<script>self.n = 0</script>";
+            for (int i = 0; i < 100; ++i) page += "<script src='/s" + std::to_string(i) + "'></script>";
+            return html(page + "<script>console.log('ran ' + self.n)</script>");
+        }
+        if (req.compare(0, 6, "GET /s") == 0) return std::string("HTTP/1.1 200 OK\r\nContent-Type: text/javascript\r\nContent-Length: 8\r\n\r\nself.n++");
+        return html("<iframe src='/frame'></iframe>");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/page")));
+    CHECK(line_in(console_until(b, "\nran "), "ran 100"));
+}
+
 // targetOrigin names the receiver's origin, "/" the sender's; a message never reaches the next document of a frame
 void test_post_message_origins() {
     std::string page_url, other_url;
@@ -3607,6 +3624,7 @@ void run_net_tests() {
     test_frame_keeps_origin();
     test_no_internal_names();
     test_broadcast_channel_origins();
+    test_frame_with_many_scripts();
     test_post_message_origins();
     test_sandboxed_frame_navigation();
     test_storage_origins();

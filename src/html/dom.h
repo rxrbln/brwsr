@@ -146,7 +146,7 @@ struct StringViewEq {
 };
 
 // Element state other than attributes that pseudo-classes test
-enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, Count };
+enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Count };
 
 struct SelectorDeps;
 
@@ -169,6 +169,8 @@ struct Node {
     bool active : 1;
     bool focused : 1;
     bool focus_within : 1;
+    bool focus_visible : 1; // focused in a way that the user should see
+    bool top_layer : 1; // a modal dialog or an open popover
     bool custom_defined : 1;
     bool dirty_style_subtree : 1;
     bool connected : 1;
@@ -183,6 +185,7 @@ struct Node {
     std::string tag;       // name for Element / DocumentType
     std::string text;      // data for Text / Comment
     std::vector<std::pair<std::string, std::string>> attrs;
+    mutable uint64_t style_bits = 0; // node_bloom_bits(), 0: a change of the attributes made it unknown
     Node* parent = nullptr;
     Node* prev_sibling = nullptr;
     Node* next_sibling = nullptr;
@@ -221,7 +224,7 @@ struct Node {
     } media_ui;
 
     Node()
-        : hovered(false), active(false), focused(false), focus_within(false),
+        : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
           custom_defined(false), dirty_style_subtree(false), connected(false), script_started(false), parser_inserted(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
@@ -282,6 +285,9 @@ struct Node {
     void select_option_index(int idx);
     std::string selected_option_label() const;
     std::vector<std::string> option_labels() const;
+    bool can_be_disabled() const;
+    bool is_disabled() const; // HTML 4.10.18.5, 4.10.10.1: by its own attribute, or that of a fieldset or optgroup
+    int list_rows() const; // a <select> that is a list shows this many options, 0 = a menu
 };
 
 // The sandbox attribute of a frame
@@ -302,6 +308,11 @@ struct Document {
     bool _has_iframes = false;
     mutable bool _base_known = false; // _base is current; cleared when a <base> or its href changes
     mutable Node* _base = nullptr;
+
+    // Content boxes of the query containers in the last layout, for @container and cqw; the nodes may be gone
+    struct ContainerSize { float w = 0.0f, h = 0.0f; };
+    std::unordered_map<const Node*, ContainerSize> containers;
+    bool has_containers = false; // some element was one
 
     std::unique_ptr<Node> root;
     std::string title;
@@ -345,6 +356,8 @@ struct Document {
     size_t node_count() const { return _owned; }
 
     void set_focused(Node* node);
+    void set_top_layer(Node* node, bool on);
+    bool pointer_input = false; // the last input was made with a pointer, not with the keyboard
 
     void define_custom_element(std::string_view tag);
 
@@ -444,6 +457,7 @@ void mark_attr_mutated(Document* doc, Node* target, std::string_view name, bool 
 
 // Contenteditable helpers (HTML §6.6)
 bool is_contenteditable(const Node* n);
+bool is_text_editable_input(const Node* n);
 bool is_plaintext_only_editable(const Node* n);
 Node* editable_host(Node* n);
 

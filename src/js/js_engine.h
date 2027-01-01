@@ -139,6 +139,21 @@ public:
     using AudioDecodeHandler = std::function<bool(const uint8_t* data, size_t len, uint32_t& rate, uint32_t& channels, std::vector<float>& pcm)>;
     using AudioPushHandler = std::function<void(const float* pcm, size_t samples, uint32_t rate, uint32_t channels)>;
     using LayoutRectQuery = std::function<bool(Node* n, float& x, float& y, float& w, float& h)>;
+    struct ScrollMetrics {
+        float x = 0.0f, y = 0.0f;               // where it is scrolled to
+        float width = 0.0f, height = 0.0f;      // with all that can be scrolled to
+        float left = 0.0f, top = 0.0f;          // width of the borders
+        float view_w = 0.0f, view_h = 0.0f;     // inside of the borders
+    };
+    enum class ScrollBehavior : uint8_t { Auto, Instant, Smooth };
+    enum class ScrollAlign : uint8_t { Start, Center, End, Nearest, Needed, Unneeded }; // Needed: to the center if it is not in view
+    // The root node of a document stands for its viewport; an x or y that is NaN stays as it is
+    struct ScrollHandlers {
+        std::function<bool(Node& n, ScrollMetrics& out)> metrics;
+        std::function<bool(Node& n, Node* parent, float& x, float& y)> offset; // from the padding edge of the parent; null = from the page
+        std::function<void(Node& n, float x, float y, ScrollBehavior how)> scroll_to;
+        std::function<void(Node& n, ScrollAlign block, ScrollAlign inline_, ScrollBehavior how)> into_view;
+    };
     using ComputedStyleQuery = std::function<bool(Node* n, std::string_view prop, std::string_view pseudo, std::string& out_value)>;
     using EnumerateDevicesHandler = std::function<std::string()>;
     using CaptureOpenHandler = std::function<bool(std::string_view stream_id, bool want_video, bool want_audio, bool is_screen)>;
@@ -186,6 +201,7 @@ public:
     void set_audio_decode_handler(AudioDecodeHandler fn);
     void set_audio_push_handler(AudioPushHandler fn);
     void set_layout_rect_query(LayoutRectQuery fn);
+    void set_scroll_handlers(ScrollHandlers handlers);
     void set_computed_style_query(ComputedStyleQuery fn);
     void set_enumerate_devices_handler(EnumerateDevicesHandler fn);
     void set_capture_open_handler(CaptureOpenHandler fn);
@@ -241,7 +257,12 @@ public:
     // The URLs are those of a hashchange; new_url becomes the location of the frame's window
     bool dispatch_iframe_window_event(Node* iframe, std::string_view event_type,
                                       std::string_view old_url = {}, std::string_view new_url = {});
-    bool scroll_iframe_window(Node* iframe, float y);
+    void set_frame_scroll(Node* iframe, float y); // what its window says, without an event
+    // An element or the root node of a document was scrolled: tells its page with the next frame
+    void scrolled(Node* target, bool ended);
+    void scroll_ended(Node* target);
+    void run_scroll_steps();
+    bool script_running() const;
     bool resolve_blob_url(std::string_view url, std::string& out_data);
     void set_current_script(Node* script_node);
     Node* current_script() const;

@@ -38,6 +38,7 @@ void set_state(Node* n, StyleState state, bool on) {
     case StyleState::Active:      old = n->active; n->active = on; break;
     case StyleState::Focus:       old = n->focused; n->focused = on; break;
     case StyleState::FocusWithin: old = n->focus_within; n->focus_within = on; break;
+    case StyleState::TopLayer:    old = n->top_layer; n->top_layer = on; break;
     case StyleState::Defined:     old = n->custom_defined; n->custom_defined = on; break;
     default: return;
     }
@@ -217,6 +218,7 @@ void Node::append_attr_initial(std::string_view name, std::string_view value) {
             key = heap_buf;
         }
     }
+    style_bits = 0;
     for (auto& kv : attrs) {
         if (kv.first == key) {
             kv.second.assign(value.data(), value.size());
@@ -297,6 +299,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             owner_doc->resources_dirty = true;
         }
     }
+    style_bits = 0;
     for (auto& kv : attrs) {
         if (kv.first == key) {
             if (kv.second == value) return;
@@ -320,6 +323,7 @@ void Node::remove_attr(std::string_view name) {
         if (ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster"))
             owner_doc->resources_dirty = true;
     }
+    style_bits = 0;
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {
         if (ascii_ieq(it->first, name)) {
             const auto [key, old] = std::move(*it);
@@ -637,12 +641,48 @@ std::string Node::selected_option_label() const {
     return opt ? option_label(*opt) : std::string();
 }
 
+bool Node::can_be_disabled() const {
+    return tag == "input" || tag == "button" || tag == "select" || tag == "textarea" || tag == "fieldset" || tag == "option" || tag == "optgroup";
+}
+
+bool Node::is_disabled() const {
+    if (!can_be_disabled()) return false;
+    if (has_attr("disabled")) return true;
+    if (tag == "option") return parent && parent->tag == "optgroup" && parent->has_attr("disabled");
+    if (tag == "optgroup") return false;
+    for (const Node* p = parent, *from = this; p; from = p, p = p->parent) {
+        if (p->tag != "fieldset" || !p->has_attr("disabled")) continue;
+        // Not what is in its first legend
+        const auto legend = std::find_if(p->children.begin(), p->children.end(), [](const auto& ch) { return ch->tag == "legend"; });
+        if (legend == p->children.end() || legend->get() != from) return true;
+    }
+    return false;
+}
+
 std::vector<std::string> Node::option_labels() const {
     std::vector<Node*> opts;
     collect_select_options(this, opts);
     std::vector<std::string> labels;
     for (const Node* opt : opts) labels.push_back(option_label(*opt));
     return labels;
+}
+
+int Node::list_rows() const {
+    float size = 0.0f;
+    if (!parse_float(attr("size"), size) || size < 1.0f) size = 0.0f;
+    if (has_attr("multiple")) return size > 0.0f ? static_cast<int>(size) : 4;
+    return size >= 2.0f ? static_cast<int>(size) : 0;
+}
+
+bool is_text_editable_input(const Node* n) {
+    if (!n || !n->is_element()) return false;
+    if (n->tag == "textarea") return true;
+    if (n->tag != "input") return false;
+    std::string_view t = n->attr("type");
+    if (t.empty()) return true;
+    return ascii_ieq(t, "text") || ascii_ieq(t, "search") || ascii_ieq(t, "email") ||
+           ascii_ieq(t, "url") || ascii_ieq(t, "tel") || ascii_ieq(t, "number") ||
+           ascii_ieq(t, "password");
 }
 
 bool is_contenteditable(const Node* n) {
@@ -1219,11 +1259,16 @@ void Document::set_focused(Node* node) {
     Node* const old = focused_node;
     focused_node = node;
     if (old) set_state(old, StyleState::Focus, false);
-    if (node) set_state(node, StyleState::Focus, true);
+    if (node) {
+        node->focus_visible = !pointer_input || is_text_editable_input(node) || is_contenteditable(node);
+        set_state(node, StyleState::Focus, true);
+    }
     move_path_state(_focus_path, node_path(node), StyleState::FocusWithin);
     dirty_layout = true; // carets and control borders
     dirty_paint = true;
 }
+
+void Document::set_top_layer(Node* node, bool on) { set_state(node, StyleState::TopLayer, on); }
 
 void Document::define_custom_element(std::string_view tag) {
     std::string low = ascii_lower(tag);

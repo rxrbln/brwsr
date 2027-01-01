@@ -353,6 +353,19 @@ bool ensure_dir_recursive(const std::string& path) {
 }
 #endif
 
+// How far scrolling to (sx, sy) moves what a node shows: fixed boxes stay, sticky ones partly
+void scrolled_by(const LayoutBox& root, const StyleMap& styles, const Node* node, float& sx, float& sy) {
+    for (const Node* n = node; n; n = n->parent ? n->parent : n->shadow_host) {
+        const auto it = styles.find(n);
+        if (it == styles.end()) continue;
+        const LayoutBox* b = nullptr;
+        if (it->second.position == Position::Fixed) sx = sy = 0.0f;
+        else if (it->second.position == Position::Sticky && (b = root.find_box(n)) && b->is_sticky) sy -= b->sticky.at(sy) - b->sticky.orig;
+        else continue;
+        return;
+    }
+}
+
 } // namespace
 
 int64_t Browser::initial_load_elapsed_ms() const {
@@ -693,7 +706,13 @@ void Browser::sync_js_visual_viewport() {
     const float view_h = std::max(1.0f, static_cast<float>(_h) - chrome_height());
     const float z = std::max(0.1f, _zoom);
     _js.sync_visual_viewport(_scroll_x, _scroll_y, _scroll_x, _scroll_y, view_w / z, view_h / z, _zoom);
-    if (_layout) _js.notify_layout_and_scroll(_scroll_x, _scroll_y, view_w / z, view_h / z);
+    if (_doc && (_scroll_x != _told_scroll_x || _scroll_y != _told_scroll_y)) {
+        _told_scroll_x = _scroll_x;
+        _told_scroll_y = _scroll_y;
+        note_scrolled(_doc->root.get(), _instant_scroll || _headless);
+    }
+    if (_js.script_running()) _layout_notified = false; // update() tells the observers
+    else if (_layout) _js.notify_layout_and_scroll(_scroll_x, _scroll_y, view_w / z, view_h / z);
 }
 
 void Browser::screen_to_doc(float sx, float sy, float& doc_x, float& doc_y) const {
@@ -1170,6 +1189,9 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _address.set(base_url.for_display());
     _scroll_x = _target_scroll_x = 0.0f;
     _scroll_y = _target_scroll_y = 0.0f;
+    _told_scroll_x = _told_scroll_y = 0.0f;
+    _smooth_scrolls.clear();
+    _scrolling.clear();
     _vel_x = _vel_y = 0.0f;
     _overscroll_x = _overscroll_y = 0.0f;
     _scroll_dir = 1;
@@ -1237,6 +1259,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _doc->encoding = encoding;
     _doc->url_hash = _current_url.fragment;
     _scroll_to_fragment = !_doc->url_hash.empty();
+    _autofocus_done = false;
     _restore_scroll_y = -1.0f;
     if (_history_idx >= 0 && static_cast<size_t>(_history_idx) < _history.size()) {
         _history[static_cast<size_t>(_history_idx)].document = ++_last_document;
@@ -1535,7 +1558,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         });
     _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
     _js.set_focus_handler([this](Node* target) {
-        focus_node(target);
+        if (!target || can_focus(target)) focus_node(target);
     });
     _js.set_submit_handler([this](Node* form, Node* submitter) {
         // Defer form submission until the active JS call unwinds (HTML5 §7.4.2):
@@ -1727,8 +1750,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             for (const auto& kv : _iframes) {
                 if (kv.second.doc_keepalive.get() == n->owner_doc && kv.second.layout) {
                     if (Rect r; kv.second.layout->node_rect(n, r)) {
-                        x = r.x;
-                        y = r.y - kv.second.scroll_y;
+                        float sx = 0.0f, sy = kv.second.scroll_y;
+                        scrolled_by(*kv.second.layout, kv.second.styles, n, sx, sy);
+                        x = r.x - sx;
+                        y = r.y - sy;
                         w = r.w;
                         h = r.h;
                         return true;
@@ -1740,8 +1765,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (_layout) {
             if (Rect r; _layout->node_rect(n, r)) {
-                x = r.x - _scroll_x;
-                y = r.y - _scroll_y;
+                float sx = _scroll_x, sy = _scroll_y;
+                scrolled_by(*_layout, _styles, n, sx, sy);
+                x = r.x - sx;
+                y = r.y - sy;
                 w = r.w;
                 h = r.h;
                 return true;
@@ -1760,6 +1787,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         return false;
     });
+    _js.set_scroll_handlers({[this](Node& n, JsEngine::ScrollMetrics& out) { return scroll_metrics(n, out); },
+                             [this](Node& n, Node* parent, float& x, float& y) { return offset_from(n, parent, x, y); },
+                             [this](Node& n, float x, float y, JsEngine::ScrollBehavior how) { scroll_to(n, x, y, how); },
+                             [this](Node& n, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how) {
+                                 scroll_into_view(n, block, inline_, how);
+                             }});
     _js.set_computed_style_query([this](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
         if (!n || !_doc) return false;
         // Disconnected elements have no rendered box or document style; never trigger a full restyle for them.
@@ -1887,6 +1920,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case Display::TableColumn: out = "table-column"; break;
             case Display::ListItem:    out = "list-item"; break;
             }
+            // CSS Display 3 2.7: boxes that leave the lines, and items of flex and grid, are blocks
+            const ComputedStyle* up = pseudo.empty() ? nullptr : base_st;
+            if (pseudo.empty())
+                if (auto it = _styles.find(n->parent); it != _styles.end()) up = &it->second;
+            if (st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed ||
+                (up && (up->display == Display::Flex || up->display == Display::InlineFlex || up->display == Display::Grid || up->display == Display::InlineGrid))) {
+                if (out == "inline" || out == "inline-block") out = "block";
+                else if (out.starts_with("inline-")) out.erase(0, 7);
+                else if (out.starts_with("table-")) out = "block";
+            }
             return true;
         }
         if (prop == "visibility") { out = st.visible ? "visible" : "hidden"; return true; }
@@ -1918,7 +1961,20 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return true;
         }
         if (tracks && (prop == "grid-template-columns" ? st.grid_cols : st.grid_rows).empty()) { out = "none"; return true; }
-        if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(st.font_size * st.line_height); return true; }
+        if (prop == "font-family") {
+            std::string names;
+            if (st.font_families)
+                for (const std::string& n : st.font_families->names) names += (n.find(' ') != std::string::npos ? "\"" + n + "\"" : n) + ", ";
+            switch (st.font_family) {
+            case FontFamily::Serif: out = "serif"; break;
+            case FontFamily::Mono:  out = "monospace"; break;
+            case FontFamily::Sans:
+            default:                out = "sans-serif"; break;
+            }
+            out = names + out;
+            return true;
+        }
+        if (prop == "line-height") { out = st.line_height < 0.0f ? "normal" : fmt_px(used_line_height(st, _fonts)); return true; }
         if (prop == "overflow") {
             const char* ox = overflow_str(st.overflow_x);
             const char* oy = overflow_str(st.overflow_y);
@@ -1938,9 +1994,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
-        if (prop == "flex-wrap") { out = (st.flex_wrap == FlexWrap::Wrap) ? "wrap" : "nowrap"; return true; }
-        if (prop == "justify-content") {
-            switch (st.justify_content) {
+        if (prop == "flex-wrap") { out = st.flex_wrap == FlexWrap::Wrap ? "wrap" : st.flex_wrap == FlexWrap::WrapReverse ? "wrap-reverse" : "nowrap"; return true; }
+        if (prop == "justify-content" || prop == "align-content") {
+            switch (prop == "align-content" ? st.align_content : st.justify_content) {
+            case JustifyContent::Stretch:      out = "normal"; break;
             case JustifyContent::FlexStart:    out = "flex-start"; break;
             case JustifyContent::FlexEnd:      out = "flex-end"; break;
             case JustifyContent::Center:       out = "center"; break;
@@ -1950,13 +2007,14 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
-        if (prop == "align-items") {
-            switch (st.align_items) {
+        if (prop == "align-items" || prop == "align-self" || prop == "justify-items" || prop == "justify-self") {
+            switch (prop == "align-self" ? st.align_self : prop == "justify-items" ? st.justify_items : prop == "justify-self" ? st.justify_self : st.align_items) {
             case AlignItems::Stretch:   out = "stretch"; break;
             case AlignItems::FlexStart: out = "flex-start"; break;
             case AlignItems::FlexEnd:   out = "flex-end"; break;
             case AlignItems::Center:    out = "center"; break;
-            case AlignItems::Auto:      out = "normal"; break;
+            case AlignItems::Baseline:  out = "baseline"; break;
+            case AlignItems::Auto:      out = prop.ends_with("-self") ? "auto" : "normal"; break;
             }
             return true;
         }
@@ -1965,8 +2023,71 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case TextAlign::Center: out = "center"; break;
             case TextAlign::Right:  out = "right"; break;
             case TextAlign::Left:
-            default:                out = "left"; break;
+            default:                out = st.text_align_set ? "left" : "start"; break;
             }
+            return true;
+        }
+        if (prop == "text-decoration-line") {
+            out = st.underline && st.line_through ? "underline line-through" : st.underline ? "underline" : st.line_through ? "line-through" : "none";
+            return true;
+        }
+        if (prop == "text-decoration-color") { out = fmt_color(st.decoration_color_set ? st.decoration_color : st.color); return true; }
+        if (prop == "text-decoration-thickness" || prop == "text-underline-offset") {
+            const float v = prop == "text-underline-offset" ? st.underline_offset : st.decoration_thickness;
+            out = v == TextLines::kAuto ? "auto" : fmt_px(v);
+            return true;
+        }
+        if (prop == "container-type") {
+            out = st.container_type == ContainerType::Size ? "size" : st.container_type == ContainerType::InlineSize ? "inline-size" : "normal";
+            return true;
+        }
+        if (prop == "container-name") {
+            out = st.container_names ? "" : "none";
+            if (st.container_names) for (const std::string& name : *st.container_names) out += (out.empty() ? "" : " ") + name;
+            return true;
+        }
+        if (prop == "scroll-behavior") { out = st.scroll && st.scroll->smooth ? "smooth" : "auto"; return true; }
+        if (prop.starts_with("scroll-padding-") || prop.starts_with("scroll-margin-")) {
+            const ScrollStyle s = st.scroll ? *st.scroll : ScrollStyle{};
+            const Edges& e = prop[7] == 'm' ? s.margin : s.padding;
+            const std::string_view side = prop.substr(prop[7] == 'm' ? 14 : 15);
+            const Length* l = side == "top" || side == "block-start" ? &e.top : side == "bottom" || side == "block-end" ? &e.bottom
+                            : side == "left" || side == "inline-start" ? &e.left : side == "right" || side == "inline-end" ? &e.right : nullptr;
+            if (!l) return false;
+            out = l->is_auto() ? "auto" : l->unit == Length::Unit::Percent ? fmt_num(l->value) + "%" : fmt_px(l->resolve(0.0f, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "text-transform") {
+            static constexpr const char* kNames[] = {"none", "uppercase", "lowercase", "capitalize"};
+            out = kNames[static_cast<size_t>(st.text_transform)];
+            return true;
+        }
+        if (prop == "text-indent") {
+            out = st.text_indent.unit == Length::Unit::Percent ? fmt_num(st.text_indent.value) + "%"
+                                                               : fmt_px(st.text_indent.resolve(vw, st.font_size, root_font_px, vw, vh));
+            return true;
+        }
+        if (prop == "letter-spacing") { out = st.letter_spacing == 0.0f ? "normal" : fmt_px(st.letter_spacing); return true; }
+        if (prop == "vertical-align") {
+            static constexpr const char* kNames[] = {"baseline", "top", "middle", "bottom", "sub", "super", "text-top", "text-bottom"};
+            if (st.vertical_align == VerticalAlign::Length)
+                out = fmt_px(st.vertical_align_len.resolve(used_line_height(st, _fonts), st.font_size, root_font_px, vw, vh));
+            else
+                out = kNames[static_cast<size_t>(st.vertical_align)];
+            return true;
+        }
+        if (prop == "list-style-type") {
+            static constexpr const char* kNames[] = {"none", "disc", "circle", "square", "disclosure-open", "disclosure-closed", "decimal", "decimal-leading-zero",
+                                                     "lower-alpha", "upper-alpha", "lower-roman", "upper-roman", "lower-greek"};
+            out = kNames[static_cast<size_t>(st.list_style)];
+            return true;
+        }
+        if (prop == "border-spacing") { out = fmt_px(st.border_spacing); return true; }
+        if (prop == "border-collapse") { out = st.border_collapse ? "collapse" : "separate"; return true; }
+        if (prop == "text-wrap-style") { out = st.text_balance ? "balance" : "auto"; return true; }
+        if (prop == "text-wrap") {
+            const bool nowrap = st.white_space == WhiteSpace::NoWrap || st.white_space == WhiteSpace::Pre;
+            out = !st.text_balance ? (nowrap ? "nowrap" : "wrap") : nowrap ? "nowrap balance" : "balance";
             return true;
         }
         if (prop == "white-space") {
@@ -2024,6 +2145,13 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = st.min_height.is_auto() ? "auto" : fmt_px(st.min_height.resolve(vh, st.font_size, root_font_px, vw, vh));
             return true;
         }
+        if (prop == "flex-basis" || prop == "flex") {
+            const Length& b = st.flex_basis;
+            out = b.is_auto() ? "auto" : b.unit == Length::Unit::MaxContent ? "content" : b.unit == Length::Unit::Percent
+                ? fmt_num(b.value) + "%" : fmt_px(b.resolve(vw, st.font_size, root_font_px, vw, vh));
+            if (prop == "flex") out = fmt_num(st.flex_grow) + " " + fmt_num(st.flex_shrink) + " " + out;
+            return true;
+        }
         if (prop == "max-height") {
             out = st.max_height.is_auto() ? "none" : fmt_px(st.max_height.resolve(vh, st.font_size, root_font_px, vw, vh));
             return true;
@@ -2056,10 +2184,16 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "border-right-width")  { out = fmt_px(st.border_right); return true; }
         if (prop == "border-bottom-width") { out = fmt_px(st.border_bottom); return true; }
         if (prop == "border-left-width")   { out = fmt_px(st.border_left); return true; }
-        if (prop == "border-top-color")    { out = fmt_color(st.border_top_color); return true; }
-        if (prop == "border-right-color")  { out = fmt_color(st.border_right_color); return true; }
-        if (prop == "border-bottom-color") { out = fmt_color(st.border_bottom_color); return true; }
-        if (prop == "border-left-color")   { out = fmt_color(st.border_left_color); return true; }
+        for (const auto& [name, w] : {std::pair{"border-top-style", st.border_top}, std::pair{"border-right-style", st.border_right},
+                                      std::pair{"border-bottom-style", st.border_bottom}, std::pair{"border-left-style", st.border_left}}) {
+            if (prop != name) continue;
+            out = w <= 0.0f || st.border_style == BorderStyle::None ? "none" : st.border_style == BorderStyle::Dashed ? "dashed" : st.border_style == BorderStyle::Dotted ? "dotted" : "solid";
+            return true;
+        }
+        if (prop == "border-top-color")    { out = fmt_color(st.border_top <= 0.0f && st.border_top_color.transparent() ? st.color : st.border_top_color); return true; }
+        if (prop == "border-right-color")  { out = fmt_color(st.border_right <= 0.0f && st.border_right_color.transparent() ? st.color : st.border_right_color); return true; }
+        if (prop == "border-bottom-color") { out = fmt_color(st.border_bottom <= 0.0f && st.border_bottom_color.transparent() ? st.color : st.border_bottom_color); return true; }
+        if (prop == "border-left-color")   { out = fmt_color(st.border_left <= 0.0f && st.border_left_color.transparent() ? st.color : st.border_left_color); return true; }
         auto fmt_corner_rad = [&](float v, bool pct) {
             return pct ? (fmt_num(v) + "%") : fmt_px(v);
         };
@@ -2329,6 +2463,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     }
     if (_is_cancelled && _is_cancelled()) { _js.set_bootstrap_gc_mode(false); return false; }
     if (sync_stylesheets()) _doc->mark_dirty();
+    apply_autofocus();
     if (_on_progress && (_doc->needs_style_recompute() || _doc->dirty_layout || _doc->dirty_paint)) {
         update();
         _on_progress(0.75f, true);
@@ -2832,6 +2967,27 @@ void Browser::preload_html_subresources(std::string_view html) {
     }
 }
 
+void Browser::layout_page() {
+    _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+    // Every round settles one more level of nested containers
+    for (size_t round = 0; _layout && update_containers(*_doc, *_layout, _fresh_containers) && round <= _doc->containers.size(); ++round) {
+        recompute_styles();
+        _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+    }
+    _fresh_containers = false;
+}
+
+void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) {
+    st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
+    bool fresh = false;
+    for (size_t round = 0; st.layout && update_containers(doc, *st.layout, fresh) && round <= doc.containers.size(); ++round) {
+        if (doc.dirty_style) st.styles = compute_styles(doc, st.sheets, env, &st.rule_cache);
+        else update_styles(doc, st.sheets, env, st.styles, &st.rule_cache);
+        doc.dirty_style = doc.has_subtree_dirty_style = false;
+        st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
+    }
+}
+
 // Brings style and layout up to date if, and only if, something changed
 void Browser::flush_layout() {
     if (_in_layout_query || !_doc) return;
@@ -2841,7 +2997,7 @@ void Browser::flush_layout() {
         recompute_styles();
     }
     if (_doc->dirty_layout || !_layout) {
-        _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+        layout_page();
         _content_w = _layout ? std::max(_layout->border_box.w, _layout->scroll_w) : _layout_w;
         _content_h = _layout ? std::max(_layout->border_box.h, _layout->scroll_h) : _layout_h;
         // Cut short with a script below on the stack: update() lays out again with all of the stack
@@ -2873,20 +3029,18 @@ Node* Browser::hit_node(float doc_x, float doc_y) {
 
 namespace {
 
-struct ScrollRange {
-    float x = 0.0f, y = 0.0f; // 0: the user cannot scroll that way
-};
-
 Rect common_part(const Rect& a, const Rect& b) {
     const float x = std::max(a.x, b.x), y = std::max(a.y, b.y);
     return {x, y, std::max(0.0f, std::min(a.x + a.w, b.x + b.w) - x), std::max(0.0f, std::min(a.y + a.h, b.y + b.h) - y)};
 }
 
-ScrollRange scroll_range(const LayoutBox& lb) {
-    const auto range = [](Overflow o, float inner, float outer) {
-        return (o == Overflow::Auto || o == Overflow::Scroll) && inner > outer + 1.0f ? inner - outer : 0.0f;
-    };
-    return {range(lb.style.overflow_x, lb.scroll_w, lb.content_box.w), range(lb.style.overflow_y, lb.scroll_h, lb.content_box.h)};
+// Where the user can scroll to; a width or height of 0: not that way
+Rect user_range(const LayoutBox& lb) {
+    Rect r = lb.scroll_range();
+    const auto allowed = [](Overflow o) { return o == Overflow::Auto || o == Overflow::Scroll; };
+    if (!allowed(lb.style.overflow_x)) r.w = 0.0f;
+    if (!allowed(lb.style.overflow_y)) r.h = 0.0f;
+    return r;
 }
 
 } // namespace
@@ -2963,9 +3117,9 @@ void Browser::rebuild_scrollable_regions() {
         for (const auto& ch : lb.children)
             if (ch) walk(*ch, in);
         if (!element || lb.node->tag == "html" || lb.node->tag == "body") return;
-        const auto add = [&](const Rect& box, ScrollRange range, float x, float y) {
+        const auto add = [&](const Rect& box, const Rect& range, float x, float y) {
             const Rect r = on_page(box, around);
-            if ((range.x > 0.0f || range.y > 0.0f) && !r.empty()) regs->push_back({r, range.x > 0.0f, range.y > 0.0f, x, y, range.x, range.y});
+            if ((range.w > 0.0f || range.h > 0.0f) && !r.empty()) regs->push_back({r, range.w > 0.0f, range.h > 0.0f, x - range.x, y, range.w, range.h});
         };
         if (lb.node->tag == "iframe") {
             const auto it = _iframes.find(lb.node->id);
@@ -2982,10 +3136,10 @@ void Browser::rebuild_scrollable_regions() {
                 }
             }
             walk(*st.layout, {around.x + lb.content_box.x, around.y + lb.content_box.y - st.scroll_y, &shown, {}, in.moving});
-            add(lb.content_box, {0.0f, user_scroll_range(*lb.node, st)}, 0.0f, st.scroll_y);
+            add(lb.content_box, {0.0f, 0.0f, 0.0f, user_scroll_range(*lb.node, st)}, 0.0f, st.scroll_y);
             return;
         }
-        add(lb.border_box, scroll_range(lb), lb.node->scroll_left, lb.node->scroll_top);
+        add(lb.border_box, user_range(lb), lb.scroll_left, lb.scroll_top);
     };
     if (_layout) walk(*_layout, {});
     const auto finish = [&](Blocking& k, std::shared_ptr<const BlockingRegions>& out) {
@@ -3022,13 +3176,12 @@ bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
         if (cur->is_element() && cur->tag != "html" && cur->tag != "body") {
             float x = 0.0f, y = 0.0f;
             if (const LayoutBox* lb = box_of(cur, x, y)) {
-                const ScrollRange range = scroll_range(*lb);
-                const float left = range.x > 0.0f ? std::clamp(cur->scroll_left + dx, 0.0f, range.x) : cur->scroll_left;
-                const float top = range.y > 0.0f ? std::clamp(cur->scroll_top + dy, 0.0f, range.y) : cur->scroll_top;
+                const Rect range = user_range(*lb);
+                const float left = range.w > 0.0f ? std::clamp(cur->scroll_left + dx, range.x, range.x + range.w) : cur->scroll_left;
+                const float top = range.h > 0.0f ? std::clamp(cur->scroll_top + dy, 0.0f, range.h) : cur->scroll_top;
                 if (std::fabs(top - cur->scroll_top) > least || std::fabs(left - cur->scroll_left) > least) {
-                    cur->scroll_left = left;
-                    cur->scroll_top = top;
-                    cur->owner_doc->dirty_layout = cur->owner_doc->dirty_paint = true;
+                    stop_smooth_scroll(cur);
+                    set_scroll_position(*cur, nullptr, left, top, _headless);
                     return true;
                 }
             }
@@ -3042,6 +3195,7 @@ bool Browser::scroll_from(Node* cur, float dx, float dy, float least) {
         const float range = user_scroll_range(*element, st);
         const float to = range > 0.0f ? std::clamp(st.scroll_y + dy, 0.0f, range) : st.scroll_y;
         if (std::fabs(to - st.scroll_y) > least) {
+            stop_smooth_scroll(element->iframe_doc->root.get());
             st.scroll_y = to;
             element->iframe_doc->dirty_paint = true;
             return true;
@@ -3081,6 +3235,310 @@ bool Browser::scroll_wheel_container(const InputEvent& ev) {
                                  static_cast<float>(ev.wheel_x) * scale, -static_cast<float>(ev.wheel_y) * scale);
     if (moved) _dirty_present = true;
     return moved;
+}
+
+const ComputedStyle* Browser::style_of(const Node& n) const {
+    const IframeState* fr = frame_of(&n);
+    if (!fr && n.owner_doc != _doc.get()) return nullptr;
+    const StyleMap& styles = fr ? fr->styles : _styles;
+    const auto it = styles.find(&n);
+    return it != styles.end() ? &it->second : nullptr;
+}
+
+const LayoutBox* Browser::flushed_layout(Node& n, IframeState** frame) {
+    if (!n.owner_doc || !_doc) return nullptr;
+    flush_layout();
+    if (n.owner_doc == _doc.get()) return _layout.get();
+    flush_iframe_layout_if_dirty(&n);
+    auto* fr = const_cast<IframeState*>(frame_of(&n));
+    if (frame) *frame = fr;
+    return fr ? fr->layout.get() : nullptr;
+}
+
+// CSSOM View: <html>, or <body> in quirks mode. A <body> that scrolls inside of <html> is laid out as the page, too.
+Node* Browser::scroll_target(Node& n) {
+    const Document* doc = n.owner_doc;
+    Node* const root = doc ? doc->root.get() : nullptr;
+    if (&n == root) return root;
+    const Node* const html = doc ? doc->document_element() : nullptr;
+    if (&n == html) return doc->quirks ? &n : root;
+    if (!html || &n != doc->body()) return &n;
+    const ComputedStyle *hs = style_of(*html), *bs = style_of(n);
+    const auto scrolls = [](const ComputedStyle* st) { return st && st->overflow_x != Overflow::Visible && st->overflow_x != Overflow::Clip; };
+    return doc->quirks || (scrolls(hs) && scrolls(bs)) ? root : &n;
+}
+
+bool Browser::scroll_metrics(Node& n, JsEngine::ScrollMetrics& out) {
+    IframeState* fr = nullptr;
+    const LayoutBox* layout = n.connected || (n.owner_doc && &n == n.owner_doc->root.get()) ? flushed_layout(n, &fr) : nullptr;
+    if (!layout) return false;
+    Node* const target = scroll_target(n);
+    if (target == n.owner_doc->root.get()) {
+        out.x = fr ? 0.0f : _scroll_x;
+        out.y = fr ? fr->scroll_y : _scroll_y;
+        out.view_w = fr ? static_cast<float>(fr->width) : _layout_w;
+        out.view_h = fr ? static_cast<float>(fr->height) : _layout_h;
+        out.width = std::max({out.view_w, layout->border_box.w, layout->scroll_w});
+        out.height = std::max({out.view_h, layout->border_box.h, layout->scroll_h});
+        return true;
+    }
+    const LayoutBox* box = layout->find_box(&n);
+    if (!box || box->inline_fragment) return false;
+    const Rect port = box->padding_box();
+    out.left = box->style.border_left;
+    out.top = box->style.border_top;
+    out.view_w = port.w;
+    out.view_h = port.h;
+    const bool page = n.tag == "html" || n.tag == "body";
+    if (!page && box->scroll_w > 0.0f) {
+        out.x = box->scroll_left;
+        out.y = box->scroll_top;
+        out.width = box->scroll_w;
+        out.height = box->scroll_h;
+        return true;
+    }
+    const Rect all = box->content_extent();
+    out.width = std::max(port.w, box->style.direction == Direction::Rtl ? port.x + port.w - all.x : all.x + all.w - port.x);
+    out.height = std::max(port.h, all.y + all.h - port.y);
+    return true;
+}
+
+bool Browser::offset_from(Node& n, Node* parent, float& x, float& y) {
+    const LayoutBox* layout = n.connected ? flushed_layout(n) : nullptr;
+    Rect r;
+    if (!layout || !layout->node_rect(&n, r)) return false;
+    const LayoutBox* outer = parent ? layout->find_box(parent) : nullptr;
+    // Transforms do not count, but those that only move are in the boxes
+    for (const Node* cur = &n; cur && cur != parent; cur = cur->parent ? cur->parent : cur->shadow_host) {
+        const LayoutBox* b = layout->find_box(cur);
+        float m[6];
+        if (!b || !b->style.has_any_transform()) continue;
+        const Rect& bb = b->border_box;
+        if (!b->style.compute_transform_matrix(bb.x, bb.y, bb.w, bb.h, m) || !ComputedStyle::is_pure_translation(m)) continue;
+        r.x -= m[4];
+        r.y -= m[5];
+    }
+    const Rect from = outer ? outer->padding_box() : Rect{};
+    x = r.x - from.x + (outer ? outer->scroll_left : 0.0f);
+    y = r.y - from.y + (outer ? outer->scroll_top : 0.0f);
+    return true;
+}
+
+void Browser::note_scrolled(Node* target, bool ended) {
+    if (!target) return;
+    _js.scrolled(target, ended);
+    const auto it = std::find_if(_scrolling.begin(), _scrolling.end(), [&](const NodeRef& n) { return n.get() == target; });
+    if (ended) {
+        if (it != _scrolling.end()) _scrolling.erase(it);
+        return;
+    }
+    if (it == _scrolling.end()) _scrolling.emplace_back(target);
+    _scroll_quiet_sec = 0.1f;
+}
+
+// n is an element or the root node of a document, x and y are in its range
+void Browser::set_scroll_position(Node& n, IframeState* frame, float x, float y, bool ended) {
+    if (&n != n.owner_doc->root.get()) {
+        if (n.scroll_left == x && n.scroll_top == y) return;
+        n.scroll_left = x;
+        n.scroll_top = y;
+        n.owner_doc->dirty_layout = n.owner_doc->dirty_paint = true;
+        note_scrolled(&n, ended);
+    } else if (frame) {
+        if (frame->scroll_y == y) return;
+        frame->scroll_y = frame->window_scroll_y = y;
+        n.owner_doc->dirty_paint = true;
+        Node* element = nullptr;
+        frame_of(&n, &element);
+        _js.set_frame_scroll(element, y);
+        note_scrolled(&n, ended);
+    } else {
+        if (_scroll_x == x && _scroll_y == y && _target_scroll_x == x && _target_scroll_y == y) return;
+        _instant_scroll = ended;
+        set_scroll_x(x);
+        set_scroll_y(y);
+        _instant_scroll = false;
+        _scroll_request_smooth = false;
+        ++_scroll_requests;
+    }
+}
+
+void Browser::scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how) {
+    using How = JsEngine::ScrollBehavior;
+    IframeState* fr = nullptr;
+    const LayoutBox* layout = flushed_layout(n, &fr);
+    if (!layout) return;
+    Node& target = *scroll_target(n);
+    const bool page = &target == n.owner_doc->root.get();
+    Rect range;
+    const ComputedStyle* st = nullptr;
+    JsEngine::ScrollMetrics now;
+    if (!scroll_metrics(n, now)) return;
+    if (page) {
+        if (const Node* html = n.owner_doc->document_element()) st = style_of(*html);
+        const float z = std::max(0.1f, _zoom);
+        const float vis_w = fr ? now.width : static_cast<float>(std::max(1, _w)) / z; // a frame does not scroll sideways
+        const float vis_h = fr ? now.view_h : std::max(1.0f, static_cast<float>(_h) - chrome_height()) / z;
+        range = {0.0f, 0.0f, std::max(0.0f, now.width - vis_w), std::max(0.0f, now.height - vis_h)};
+    } else {
+        const LayoutBox* box = layout->find_box(&target);
+        if (!box || box->inline_fragment || target.tag == "html" || target.tag == "body") return;
+        range = box->scroll_range();
+        st = &box->style;
+    }
+    // Whole pixels of the screen, a half goes up
+    const auto place = [&](float to, float at, float from, float size) {
+        if (std::isnan(to)) return at;
+        return std::clamp(std::floor(std::clamp(to, from - 1.0f, from + size + 1.0f) * _dpr + 0.5f) / _dpr, from, from + std::round(size));
+    };
+    x = place(x, now.x, range.x, range.w);
+    y = place(y, now.y, range.y, range.h);
+    stop_smooth_scroll(&target);
+    const bool smooth = !_headless && (how == How::Smooth || (how == How::Auto && st && st->scroll && st->scroll->smooth));
+    if (!smooth) return set_scroll_position(target, fr, x, y, true);
+    if (x == now.x && y == now.y) return;
+    if (!page || fr) {
+        _smooth_scrolls.push_back({NodeRef(&target), x, y});
+        return;
+    }
+    _vel_x = _vel_y = 0.0f;
+    _target_scroll_x = x;
+    _target_scroll_y = y;
+    _scroll_request_smooth = true;
+    ++_scroll_requests;
+    _dirty_present = true;
+}
+
+void Browser::stop_smooth_scroll(const Node* target) {
+    const auto it = std::find_if(_smooth_scrolls.begin(), _smooth_scrolls.end(), [&](const SmoothScroll& s) { return s.target.get() == target; });
+    if (it != _smooth_scrolls.end()) _smooth_scrolls.erase(it);
+}
+
+bool Browser::step_smooth_scrolls() {
+    if (_smooth_scrolls.empty()) return false;
+    for (SmoothScroll& s : std::exchange(_smooth_scrolls, {})) {
+        IframeState* fr = nullptr;
+        JsEngine::ScrollMetrics now;
+        if (!s.target || !s.target->owner_doc || !flushed_layout(*s.target, &fr) || !scroll_metrics(*s.target, now)) continue;
+        const auto step = [](float at, float to) { return std::fabs(to - at) <= 1.0f ? to : at + std::copysign(std::max(1.0f, std::fabs(to - at) * 0.3f), to - at); };
+        const float x = step(now.x, s.x), y = step(now.y, s.y);
+        const bool there = x == s.x && y == s.y;
+        set_scroll_position(*s.target, fr, x, y, there);
+        if (!there) _smooth_scrolls.push_back(std::move(s));
+    }
+    return true;
+}
+
+void Browser::scroll_into_view(Node& start, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how) {
+    using Align = JsEngine::ScrollAlign;
+    // How far to move so that `size` at `at` comes to its place in the view
+    const auto distance = [](Align align, float at, float size, float from, float view) {
+        const float to_start = at - from, to_end = at + size - from - view;
+        if (align == Align::Needed || align == Align::Unneeded) {
+            if (to_start >= 0.0f && to_end <= 0.0f) return 0.0f;
+            align = align == Align::Needed && (to_start >= view || to_end <= -view) ? Align::Center : Align::Nearest;
+        }
+        switch (align) {
+        case Align::Start: return to_start;
+        case Align::End: return to_end;
+        case Align::Center: return (to_start + to_end) * 0.5f;
+        default: break;
+        }
+        if ((to_start >= 0.0f) == (to_end <= 0.0f)) return 0.0f; // in view, or on both sides of it
+        return std::fabs(to_start) < std::fabs(to_end) ? to_start : to_end;
+    };
+    NodeRef n(&start);
+    Rect r;
+    bool have_rect = false;
+    while (n && n->connected) {
+        IframeState* fr = nullptr;
+        const LayoutBox* layout = flushed_layout(*n, &fr);
+        Rect own;
+        if (!layout || !layout->node_rect(n, own)) return;
+        const ComputedStyle* st = style_of(*n);
+        const float root_font = [&] {
+            const Node* html = n->owner_doc->document_element();
+            const ComputedStyle* hs = html ? style_of(*html) : nullptr;
+            return hs ? hs->font_size : 16.0f;
+        }();
+        const auto edge = [&](const Length& l, const ComputedStyle& of, float size) { return l.resolve(size, of.font_size, root_font, _layout_w, _layout_h); };
+        if (have_rect) { // in the frame that n is
+            const LayoutBox* box = layout->find_box(n);
+            if (!box) return;
+            r.x += box->content_box.x;
+            r.y += box->content_box.y;
+        } else {
+            r = own;
+            if (st && st->scroll) {
+                const Edges& m = st->scroll->margin;
+                const float left = edge(m.left, *st, 0.0f), top = edge(m.top, *st, 0.0f);
+                r = {r.x - left, r.y - top, r.w + left + edge(m.right, *st, 0.0f), r.h + top + edge(m.bottom, *st, 0.0f)};
+            }
+            if (st && st->direction == Direction::Rtl && (inline_ == Align::Start || inline_ == Align::End))
+                inline_ = inline_ == Align::Start ? Align::End : Align::Start;
+            have_rect = true;
+        }
+        const auto view_of = [&](Rect port, const ComputedStyle* of) {
+            if (!of || !of->scroll) return port;
+            const Edges& p = of->scroll->padding;
+            const float left = edge(p.left, *of, port.w), top = edge(p.top, *of, port.h);
+            return Rect{port.x + left, port.y + top, std::max(0.0f, port.w - left - edge(p.right, *of, port.w)), std::max(0.0f, port.h - top - edge(p.bottom, *of, port.h))};
+        };
+        // The boxes around it, from the inside; a node without a box of its own begins with that of its block
+        const LayoutBox* box = nullptr;
+        for (const Node* up = n; up && !box; up = up->parent ? up->parent : up->shadow_host) box = layout->find_box(up);
+        struct Step { const LayoutBox* box; size_t from; };
+        std::vector<Step> seen{{layout, 0}};
+        size_t at = 0;
+        while (at < seen.size() && seen[at].box != box) {
+            for (const auto& ch : seen[at].box->children) seen.push_back({ch.get(), at});
+            ++at;
+        }
+        if (at == seen.size()) return;
+        struct Move { NodeRef target; float x, y; };
+        std::vector<Move> moves;
+        bool fixed = false;
+        for (;; at = seen[at].from) {
+            const LayoutBox& b = *seen[at].box;
+            const Rect range = b.scroll_range();
+            if (&b != box && b.node && b.node->is_element() && b.node->tag != "html" && b.node->tag != "body" && (range.w > 0.0f || range.h > 0.0f)) {
+                const Rect view = view_of(b.padding_box(), &b.style);
+                const float x = std::clamp(std::round(b.scroll_left + distance(inline_, r.x, r.w, view.x, view.w)), range.x, range.x + range.w);
+                const float y = std::clamp(std::round(b.scroll_top + distance(block, r.y, r.h, view.y, view.h)), range.y, range.y + range.h);
+                r.x -= x - b.scroll_left;
+                r.y -= y - b.scroll_top;
+                moves.push_back({NodeRef(const_cast<Node*>(b.node)), x, y});
+            }
+            fixed |= b.style.position == Position::Fixed;
+            if (fixed || at == 0) break;
+        }
+        const NodeRef root(n->owner_doc->root.get());
+        const Node* html = n->owner_doc->document_element();
+        const float sx = fr ? 0.0f : _scroll_x, sy = fr ? fr->scroll_y : _scroll_y;
+        if (fixed) { // where it is in the view
+            r.x += sx;
+            r.y += sy;
+        } else {
+            const Rect port{sx, sy, fr ? static_cast<float>(fr->width) : _layout_w, fr ? static_cast<float>(fr->height) : _layout_h};
+            const Rect view = view_of(port, html ? style_of(*html) : nullptr);
+            moves.push_back({root, sx + distance(inline_, r.x, r.w, view.x, view.w), sy + distance(block, r.y, r.h, view.y, view.h)});
+        }
+        Node* element = nullptr;
+        frame_of(n, &element);
+        const NodeRef outer(element);
+        const bool same_origin = fr && outer && (fr->page_csp || fr->url.origin() == _current_url.origin());
+        for (const Move& m : moves)
+            if (m.target) scroll_to(*m.target, m.x, m.y, how);
+        if (!same_origin || !root) return;
+        // Smooth ones are not there yet; the frame around it goes by the place at the end
+        const float end_y = [&] {
+            for (const SmoothScroll& s : _smooth_scrolls) if (s.target.get() == root.get()) return s.y;
+            const auto it = _iframes.find(outer->id);
+            return it != _iframes.end() ? it->second.scroll_y : 0.0f;
+        }();
+        r.y -= end_y;
+        n = outer;
+    }
 }
 
 bool Browser::sync_stylesheets() {
@@ -4512,29 +4970,31 @@ void Browser::document_url_changed(std::string_view url, bool replace, bool frag
     if (fragment) _scroll_to_fragment = true;
 }
 
-bool Browser::find_fragment(const Document& doc, const LayoutBox& layout, float& y) {
+bool Browser::find_fragment(const Document& doc, const LayoutBox& layout, const Node*& target) {
     const std::string name = Url::percent_decode(doc.url_hash);
     const Node* n = doc.get_element_by_id(doc.url_hash);
     if (!n) n = doc.get_element_by_id(name);
     if (!n && !name.empty())
         n = find_in_tree(doc.root.get(), false, [&](const Node* a) { return a->is_element() && a->tag == "a" && a->attr("name") == name; });
     const bool top = !n && (name.empty() || ascii_ieq(name, "top"));
-    const LayoutBox* box = nullptr;
-    for (; n && !box; n = n->parent) box = layout.find_box(n); // inline ones: their block
-    if (box || top) y = box ? box->border_box.y : 0.0f;
-    return box || top;
+    Rect r;
+    while (n && !layout.node_rect(n, r)) n = n->parent;
+    target = n;
+    return n || top;
 }
 
 void Browser::scroll_to_fragment() {
     if (_initial_load_done) _scroll_to_fragment = false;
-    float y = 0.0f;
-    if (!_layout || !find_fragment(*_doc, *_layout, y)) return;
+    const Node* target = nullptr;
+    if (!_layout || !find_fragment(*_doc, *_layout, target)) return;
     _scroll_to_fragment = false;
-    scroll_view_to(y);
+    if (target) scroll_into_view(*const_cast<Node*>(target), JsEngine::ScrollAlign::Start, JsEngine::ScrollAlign::Nearest, JsEngine::ScrollBehavior::Auto);
+    else scroll_view_to(0.0f);
 }
 
 void Browser::scroll_view_to(float y) {
     set_scroll_y(std::max(0.0f, y));
+    _scroll_request_smooth = false;
     ++_scroll_requests;
 }
 
@@ -4738,6 +5198,7 @@ void Browser::reset_zoom(bool smooth) {
 bool Browser::needs_redraw() const {
     if (_dirty_present || _dirty_chrome) return true;
     if (_address.scrolling_selection()) return true;
+    if (!_smooth_scrolls.empty() || !_scrolling.empty()) return true;
     if (_has_active_animations || _has_animated_images || !_transitions.empty()) return true;
     if (_banner_timer_sec > 0.0f) return true;
     if (_http.has_pending_async()) return true;
@@ -4853,6 +5314,9 @@ bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     };
     ease_axis(_scroll_x, _target_scroll_x);
     ease_axis(_scroll_y, _target_scroll_y);
+    if (step_smooth_scrolls()) moved = true;
+    if (!_scrolling.empty() && _touches.empty() && !moved && (_scroll_quiet_sec -= dt) <= 0.0f)
+        for (const NodeRef& n : std::exchange(_scrolling, {})) _js.scroll_ended(n);
 
     // 4b. Drain completed background subresource fetches & tick CSS animations/transitions/media
     if (drain_async_fetches()) {
@@ -4951,17 +5415,34 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     const std::string& t = n->tag;
     // Layout gives these boxes or their contents a style of their own
     if (t == "input" || t == "select" || t == "textarea" || t == "svg" || new_style.display == Display::Table) return false;
-    const bool text = old_style.color != new_style.color || old_style.underline != new_style.underline ||
-                      old_style.line_through != new_style.line_through;
+    const bool lines = old_style.underline || old_style.line_through || new_style.underline || new_style.line_through;
+    const bool text = old_style.color != new_style.color || lines;
     // List markers have the color only, vertical text has no background
     const bool background = old_style.background != new_style.background;
     if (new_style.display == Display::ListItem && new_style.list_style != ListStyle::None &&
-        (!new_style.background.transparent() || new_style.underline || new_style.line_through)) return false;
+        (!new_style.background.transparent() || text_lines(_styles, n, &new_style).any())) return false;
     // Images that are not there have to be loaded first
     for (const FillStyleRef* fill : {&new_style.bg, &new_style.mask})
         if (*fill) for (const FillImage& i : (*fill)->images) if (!i.url.empty() && !_images.count(i.url)) return false;
     if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
-    if ((text || new_style.underline || new_style.line_through) && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
+    if (text && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
+    // The lines go on in the elements inside, which are repainted along
+    std::vector<const Node*> inside;
+    if (lines) inside.push_back(n);
+    for (size_t i = 0; i < inside.size(); ++i) {
+        for (const auto& ch : inside[i]->children) {
+            if (!ch->is_element()) continue;
+            const auto it = _styles.find(ch.get());
+            if (it == _styles.end() || it->second.display == Display::None) continue;
+            const ComputedStyle& st = it->second;
+            if (st.float_mode != FloatMode::None || st.position == Position::Absolute || st.position == Position::Fixed || st.display == Display::InlineBlock ||
+                st.display == Display::InlineFlex || st.display == Display::InlineGrid) continue;
+            const std::string& ct = ch->tag;
+            if (st.display == Display::Table || st.display == Display::ListItem || st.before_style || st.after_style || ch->shadow_root ||
+                ct == "slot" || ct == "input" || ct == "select" || ct == "textarea") return false;
+            inside.push_back(ch.get());
+        }
+    }
     const LayoutBox* box = _layout->find_box(n);
     if (box && box->inline_fragment && (new_style.before_style || new_style.after_style || !needs_inline_box(new_style))) return false;
     if (!box) {
@@ -4970,9 +5451,14 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
         rest.color = new_style.color;
         rest.underline = new_style.underline;
         rest.line_through = new_style.line_through;
+        rest.decoration_color_set = new_style.decoration_color_set;
+        rest.decoration_color = new_style.decoration_color;
+        rest.decoration_thickness = new_style.decoration_thickness;
+        rest.underline_offset = new_style.underline_offset;
         if (new_style.before_style || new_style.after_style || compare_styles(rest, new_style) != StyleChange::None) return false;
     }
     repaint.push_back(n);
+    if (inside.size() > 1) repaint.insert(repaint.end(), inside.begin() + 1, inside.end());
     return true;
 }
 
@@ -5039,8 +5525,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
             const auto it = runs_of.find(run.node);
             if (it == runs_of.end()) continue;
             run.color = it->second->color;
-            run.underline = it->second->underline;
-            run.line_through = it->second->line_through;
+            run.lines = text_lines(_styles, run.node);
             found.insert(run.node);
         }
     }
@@ -5070,7 +5555,7 @@ void Browser::recompute_styles() {
         } else if (!need_layout) {
             if (!old_style || !new_style || !can_keep_layout(n, *old_style, *new_style, repaint)) need_layout = true;
         }
-        if (old_style && ((new_style && new_style->transition) || _transitions.count(n))) snap(n, *old_style);
+        if (old_style && ((new_style && new_style->transition && !_fresh_containers) || _transitions.count(n))) snap(n, *old_style);
     };
     if (subtrees) {
         update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &dirty_roots, observe);
@@ -5176,7 +5661,11 @@ bool Browser::recolor_boxes(const Recolored& changed) {
             if (const auto it = changed.find(n); it != changed.end() && color_eq(c, it->second.first)) c = it->second.second;
         };
         move(box->node, box->style.color);
-        for (InlineRun& run : box->inline_runs) move(run.node, run.color);
+        for (InlineRun& run : box->inline_runs) {
+            move(run.node, run.color);
+            move(run.lines.under_from, run.lines.under_color);
+            move(run.lines.through_from, run.lines.through_color);
+        }
         for (const auto& ch : box->children) todo.push_back(ch.get());
     }
     return true;
@@ -5206,6 +5695,7 @@ bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style,
 
 // From now on there is no time limit, so what it left out is fetched.
 void Browser::finish_initial_load() {
+    apply_autofocus();
     _initial_load_done = true;
     if (!std::exchange(_images_left_out, false)) return;
     for (const ResourceScope& scope : resource_scopes()) scope.doc->resources_dirty = true;
@@ -5261,10 +5751,9 @@ void Browser::update_page(bool load_page_iframes) {
         load_iframes();
     }
     render_dirty_iframes();
-    for (const NodeRef& n : std::exchange(_scrolled_frames, {})) {
-        if (!n || !_doc) continue;
-        if (auto it = _iframes.find(n->id); it != _iframes.end()) _js.scroll_iframe_window(n, it->second.scroll_y);
-    }
+    _js.run_scroll_steps();
+    if (_doc && _doc->focused_node && !can_focus(_doc->focused_node)) focus_node(nullptr); // HTML 6.6.4: it was hidden or disabled
+    if (!_doc) return;
 
     if (_doc->needs_style_recompute()) {
         recompute_styles();
@@ -5281,7 +5770,7 @@ void Browser::update_page(bool load_page_iframes) {
         }
         if (_doc->dirty_layout || !_layout || _layout_node_died) {
             do {
-                _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+                layout_page();
             } while (load_wanted_fonts());
             _layout_node_died = false;
             report_truncated_layout(_layout.get());
@@ -5313,7 +5802,7 @@ void Browser::update_page(bool load_page_iframes) {
             if (_doc->needs_style_recompute()) recompute_styles();
             if (_doc->dirty_layout || !_layout || _layout_node_died) {
                 do {
-                    _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+                    layout_page();
                 } while (load_wanted_fonts());
                 _layout_node_died = false;
                 report_truncated_layout(_layout.get());
@@ -5363,29 +5852,6 @@ void Browser::update_page(bool load_page_iframes) {
                 const bool is_active = (static_cast<int>(i) == _find_active);
                 Color hc = is_active ? Color::rgba(249, 115, 22, 175) : Color::rgba(250, 204, 21, 130);
                 DisplayList::fill_rect_into(next_dl->cmds, _find_matches[i].rect, hc, 2.0f);
-            }
-        }
-
-        // Keyboard Accessibility: crisp focus ring around focused element
-        if (_doc->focused_node && _layout) {
-            if (const LayoutBox* fbox = _layout->find_box(_doc->focused_node)) {
-                if (!fbox->border_box.empty()) {
-                    Rect fr{fbox->border_box.x - 2.0f, fbox->border_box.y - 2.0f,
-                            fbox->border_box.w + 4.0f, fbox->border_box.h + 4.0f};
-                    DrawCmd ring;
-                    ring.op = DrawOp::BorderRect;
-                    ring.rect = fr;
-                    CornerRadii fr_r = fbox->style.resolve_border_radii(fbox->border_box.w, fbox->border_box.h);
-                    ring.radii = {
-                        std::max(3.0f, fr_r.tl + 2.0f),
-                        std::max(3.0f, fr_r.tr + 2.0f),
-                        std::max(3.0f, fr_r.br + 2.0f),
-                        std::max(3.0f, fr_r.bl + 2.0f),
-                    };
-                    ring.bt = ring.br = ring.bb = ring.bl = 2.0f;
-                    ring.ct = ring.cr = ring.cb = ring.cl = Color::rgb(37, 99, 235);
-                    next_dl->cmds.push_back(std::move(ring));
-                }
             }
         }
 
@@ -5667,6 +6133,29 @@ bool Browser::load_wanted_fonts() {
     return true;
 }
 
+namespace {
+constexpr float kFrameSideMax = 16384.0f; // a frame is drawn as one texture
+}
+
+void Browser::frame_size(const Node& frame, int& w, int& h) const {
+    const LayoutBox* box = _layout ? _layout->find_box(&frame) : nullptr;
+    if (!box) return;
+    if (box->content_box.w >= 32.0f) w = static_cast<int>(std::min(box->content_box.w, kFrameSideMax));
+    if (box->content_box.h >= 32.0f) h = static_cast<int>(std::min(box->content_box.h, kFrameSideMax));
+}
+
+bool Browser::fit_frame(Node& frame, IframeState& st) {
+    int w = st.width, h = st.height;
+    frame_size(frame, w, h);
+    if (w == st.width && h == st.height) return false;
+    st.width = w;
+    st.height = h;
+    _js.frame_resized(frame, w, h);
+    st.sheets_synced = false;
+    st.loaded_sheet_keys.clear(); // sheets are parsed for one size, see parse_css
+    return true;
+}
+
 bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms) {
     if (!iframe_node || !iframe_node->iframe_doc || !iframe_node->iframe_doc->root) return false;
     Document* sdoc = iframe_node->iframe_doc.get();
@@ -5811,7 +6300,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (raw_src.empty() || ascii_istarts_with(raw_src, "blob:")) continue;
             Url su = Url::resolve(iframe_base_url, raw_src);
             if (!allow_remote && (su.scheme == "http" || su.scheme == "https")) continue;
-            if (is_url_allowed_from(client, su) && !is_tracker_host(su.host) && sc_reqs.size() < 64) {
+            if (is_url_allowed_from(client, su) && !is_tracker_host(su.host)) {
                 HttpRequest req = page_request(su, RequestDestination::Script, s.is_module ? RequestMode::Cors : RequestMode::NoCors, client,
                                                client_referrer_policy(client_id));
                 if (sit0->second.page_csp && !csp_admits(req, *sc)) continue;
@@ -5913,20 +6402,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
         Node* iframe_node = _doc->find_by_node_id(kv.first);
         if (!iframe_node || !iframe_node->iframe_doc || !iframe_node->iframe_doc->root) return;
         IframeState& st = kv.second;
-        int iw = st.width;
-        int ih = st.height;
-        if (_layout) {
-            if (const LayoutBox* ib = _layout->find_box(iframe_node)) {
-                if (ib->content_box.w >= 32.0f) iw = std::clamp(static_cast<int>(ib->content_box.w), 16, 1280);
-                if (ib->content_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->content_box.h), 16, 1024);
-            }
-        }
-        const bool size_changed = (iw != st.width || ih != st.height);
-        if (size_changed) {
-            st.width = iw;
-            st.height = ih;
-            _js.frame_resized(*iframe_node, iw, ih);
-            st.sheets_synced = false;
+        if (fit_frame(*iframe_node, st)) {
             target_doc->dirty_style = true;
             target_doc->dirty_layout = true;
         }
@@ -5942,8 +6418,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
                 target_doc->dirty_layout = target_doc->resources_dirty = true;
             }
             if (!st.layout || target_doc->dirty_layout) {
-                st.layout = compute_layout(*target_doc, st.styles, _fonts, st.images,
-                                           static_cast<float>(st.width), static_cast<float>(st.height));
+                layout_frame(*target_doc, st, menv);
                 st.retry_truncated_layout = st.layout && st.layout->truncated;
                 target_doc->dirty_layout = false;
                 target_doc->dirty_paint = true;
@@ -6049,11 +6524,11 @@ void Browser::load_iframes(bool allow_remote) {
                 bool zero_size = false;
                 if (n->has_attr("width") && parse_float(n->attr("width"), fw)) {
                     if (fw <= 1.0f) zero_size = true;
-                    else iw = std::clamp(static_cast<int>(fw), 16, 1280);
+                    else iw = static_cast<int>(std::clamp(fw, 16.0f, kFrameSideMax));
                 }
                 if (n->has_attr("height") && parse_float(n->attr("height"), fh)) {
                     if (fh <= 1.0f) zero_size = true;
-                    else ih = std::clamp(static_cast<int>(fh), 16, 1024);
+                    else ih = static_cast<int>(std::clamp(fh, 16.0f, kFrameSideMax));
                 }
                 bool hidden = zero_size || n->has_attr("hidden");
                 if (auto sit = _styles.find(n); sit != _styles.end()) {
@@ -6076,12 +6551,7 @@ void Browser::load_iframes(bool allow_remote) {
                 if (!_initial_load_done && need_fetch && hidden && !same_site) {
                     return false;
                 }
-                if (_layout) {
-                    if (const LayoutBox* ib = _layout->find_box(n)) {
-                        if (ib->content_box.w >= 32.0f) iw = std::clamp(static_cast<int>(ib->content_box.w), 16, 1280);
-                        if (ib->content_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->content_box.h), 16, 1024);
-                    }
-                }
+                frame_size(*n, iw, ih);
                 int prio = same_origin ? 0 : (hidden ? (same_site ? 1 : 2) : (same_site ? 0 : 1));
                 const bool navigated = nav != _frame_navs.end();
                 pending.push_back(PendingIframe{n, std::move(key), n->iframe_nav_gen, std::move(sub_html), sub_url, need_fetch, navigated,
@@ -6199,8 +6669,7 @@ void Browser::load_iframes(bool allow_remote) {
         {
             MediaEnv menv{static_cast<float>(saved.width), static_cast<float>(saved.height), _dpr, is_touch_device(), iframe_nid};
             saved.styles = compute_styles(*n->iframe_doc, saved.sheets, menv, &saved.rule_cache);
-            saved.layout = compute_layout(*n->iframe_doc, saved.styles, _fonts, saved.images,
-                                          static_cast<float>(saved.width), static_cast<float>(saved.height));
+            layout_frame(*n->iframe_doc, saved, menv);
             report_truncated_layout(saved.layout.get());
             n->iframe_doc->dirty_style = false;
             n->iframe_doc->has_subtree_dirty_style = false;
@@ -6255,21 +6724,8 @@ void Browser::render_dirty_iframes() {
         }
         it->second.doc_keepalive = n->iframe_doc;
         Document* sdoc = n->iframe_doc.get();
-        int iw = it->second.width;
-        int ih = it->second.height;
-        if (_layout) {
-            if (const LayoutBox* ib = _layout->find_box(n)) {
-                if (ib->content_box.w >= 32.0f) iw = std::clamp(static_cast<int>(ib->content_box.w), 16, 1280);
-                if (ib->content_box.h >= 32.0f) ih = std::clamp(static_cast<int>(ib->content_box.h), 16, 1024);
-            }
-        }
-        const bool size_changed = (iw != it->second.width || ih != it->second.height);
-        if (size_changed) {
-            it->second.width = iw;
-            it->second.height = ih;
-            _js.frame_resized(*n, iw, ih);
-            it->second.sheets_synced = false;
-        }
+        const bool size_changed = fit_frame(*n, it->second);
+        const int iw = it->second.width, ih = it->second.height;
         if (sdoc->stylesheets_dirty || !it->second.sheets_synced) {
             sync_iframe_stylesheets(n, it->second, mono_ms() + 2000);
         }
@@ -6290,18 +6746,22 @@ void Browser::render_dirty_iframes() {
             if (std::exchange(sdoc->resources_dirty, false)) collect_images(resource_scope(it->first));
             if (!it->second.layout || size_changed || sdoc->dirty_layout) {
                 do {
-                    it->second.layout = compute_layout(*sdoc, it->second.styles, _fonts, it->second.images,
-                                                       static_cast<float>(iw), static_cast<float>(ih));
+                    layout_frame(*sdoc, it->second, menv);
                 } while (load_wanted_fonts());
                 sdoc->dirty_layout = false;
                 report_truncated_layout(it->second.layout.get());
             }
             IframeState& st = it->second;
-            if (st.scroll_to_fragment && st.layout && find_fragment(*sdoc, *st.layout, st.scroll_y)) st.scroll_to_fragment = false;
+            if (const Node* target = nullptr; st.scroll_to_fragment && st.layout && find_fragment(*sdoc, *st.layout, target)) {
+                Rect r;
+                st.scroll_y = target && st.layout->node_rect(target, r) ? r.y : 0.0f;
+                st.scroll_to_fragment = false;
+            }
             st.scroll_y = std::clamp(st.scroll_y, 0.0f, st.max_scroll_y());
             if (st.scroll_y != st.window_scroll_y) {
                 st.window_scroll_y = st.scroll_y;
-                _scrolled_frames.emplace_back(n);
+                _js.set_frame_scroll(n, st.scroll_y);
+                note_scrolled(sdoc->root.get(), _headless);
             }
             _regions_dirty = true;
             DisplayList sdl;
@@ -6834,17 +7294,6 @@ void Browser::copy_overlay_cmds(std::vector<DrawCmd>& out) const {
 
 namespace {
 
-bool is_text_editable_input(const Node* n) {
-    if (!n || !n->is_element()) return false;
-    if (n->tag == "textarea") return true;
-    if (n->tag != "input") return false;
-    std::string_view t = n->attr("type");
-    if (t.empty()) return true;
-    return ascii_ieq(t, "text") || ascii_ieq(t, "search") || ascii_ieq(t, "email") ||
-           ascii_ieq(t, "url") || ascii_ieq(t, "tel") || ascii_ieq(t, "number") ||
-           ascii_ieq(t, "password");
-}
-
 bool is_modern_picker_input(const Node* n) {
     if (!n || !n->is_element() || n->tag != "input") return false;
     std::string_view t = n->attr("type");
@@ -6858,7 +7307,7 @@ bool is_native_form_widget(const Node* n) {
 
 bool is_focusable_node(const Node* n) {
     if (!n || !n->is_element()) return false;
-    if (n->has_attr("disabled") || n->has_attr("hidden")) return false;
+    if (n->is_disabled() || n->has_attr("hidden")) return false;
     if (n->tag == "input" && ascii_ieq(n->attr("type"), "hidden")) return false;
     if (n->tag == "input" || n->tag == "textarea" || n->tag == "select" || n->tag == "button") return true;
     if ((n->tag == "video" || n->tag == "audio") && n->has_attr("controls")) return true;
@@ -8701,6 +9150,48 @@ DomKeyboardEvent Browser::make_keyboard_event(const InputEvent& ev) const {
     return ke;
 }
 
+// HTML 6.6.7: not if something has the focus already, or if the address points to a place in the page
+void Browser::apply_autofocus() {
+    if (_autofocus_done || !_doc || !_doc->root) return;
+    if (_doc->focused_node || !_doc->url_hash.empty()) {
+        _autofocus_done = true;
+        return;
+    }
+    std::vector<NodeRef> asking;
+    find_in_tree(_doc->root.get(), false, [&](Node* n) {
+        if (n->is_element() && n->has_attr("autofocus") && is_focusable_node(n)) asking.push_back(NodeRef(n));
+        return false;
+    });
+    if (asking.empty()) return;
+    flush_layout();
+    for (const NodeRef& n : asking) {
+        Rect r;
+        if (!n || !n->connected || !_layout || !_layout->node_rect(n, r)) continue;
+        _autofocus_done = true;
+        const NodeRef target = n;
+        focus_node(target);
+        if (target && target->connected)
+            scroll_into_view(*target, JsEngine::ScrollAlign::Needed, JsEngine::ScrollAlign::Needed, JsEngine::ScrollBehavior::Instant);
+        return;
+    }
+}
+
+bool Browser::can_focus(const Node* n) {
+    if (!_doc || !is_focusable_node(n) || !n->connected || !n->owner_doc) return false;
+    for (const Node* p = n; p; p = p->parent ? p->parent : p->shadow_host) if (p->has_attr("inert")) return false;
+    const StyleMap* styles = &_styles;
+    if (n->owner_doc == _doc.get()) {
+        if ((_doc->needs_style_recompute() || _styles.empty()) && !_in_layout_query) recompute_styles();
+    } else {
+        flush_iframe_layout_if_dirty(const_cast<Node*>(n));
+        const auto frame = std::find_if(_iframes.begin(), _iframes.end(), [&](const auto& f) { return f.second.doc_keepalive.get() == n->owner_doc; });
+        if (frame == _iframes.end()) return false;
+        styles = &frame->second.styles;
+    }
+    const auto it = styles->find(n);
+    return it != styles->end() && it->second.display != Display::None && it->second.display != Display::Contents && it->second.visible;
+}
+
 void Browser::focus_node(NodeRef target) {
     if (!_doc) return;
     if (target && !is_focusable_node(target)) target = nullptr;
@@ -9075,6 +9566,7 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
 }
 
 void Browser::handle_mouse_down(const InputEvent& ev) {
+    if (_doc) _doc->pointer_input = true;
     _last_mouse_x = ev.x;
     _last_mouse_y = ev.y;
     const uint32_t bit = (ev.button == 0) ? 1u : (ev.button == 2 ? 2u : 4u);
@@ -9932,7 +10424,7 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
     std::vector<std::pair<std::string, std::string>> pairs;
     std::vector<size_t> charset_fields; // they tell the server the encoding
     walk_nodes(form.get(), false, [&](Node* n) {
-        if (n->is_element() && !n->has_attr("disabled")) {
+        if (n->is_element() && !n->is_disabled()) {
             std::string_view name = n->attr("name");
             if (!name.empty()) {
                 if (n->tag == "input") {
@@ -10133,6 +10625,7 @@ void Browser::handle_text_input(const InputEvent& ev) {
 }
 
 void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
+    if (_doc && is_down) _doc->pointer_input = false;
     // Browser-level shortcuts always handled first on KeyDown
     if (is_down) {
         if (ev.key == KeyCode::Escape && _ctx_open) {

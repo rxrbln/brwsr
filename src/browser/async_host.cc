@@ -259,8 +259,9 @@ void AsyncBrowserHost::publish_snapshot(Browser& browser, EngineSnapCache& cache
     }
     snap->overlay_cmds = cache.overlay_cmds;
     snap->scrollable_regions = browser.scrollable_regions_snapshot();
-    snap->view_scroll_x = browser.scroll_x();
-    snap->view_scroll_y = browser.scroll_y();
+    snap->scroll_smooth = browser.scroll_request_smooth();
+    snap->view_scroll_x = snap->scroll_smooth ? browser.target_scroll_x() : browser.scroll_x();
+    snap->view_scroll_y = snap->scroll_smooth ? browser.target_scroll_y() : browser.scroll_y();
     snap->view_zoom = browser.zoom_scale();
     publish(std::move(snap));
 }
@@ -646,8 +647,13 @@ void AsyncBrowserHost::sync_snapshot_on_main() {
     }
     if (_active_snap->scroll_requests != _last_scroll_request) {
         _last_scroll_request = _active_snap->scroll_requests;
-        _scroll_y = _target_scroll_y = _active_snap->view_scroll_y;
-        _vel_y = _overscroll_y = 0.0f;
+        _target_scroll_x = _active_snap->view_scroll_x;
+        _target_scroll_y = _active_snap->view_scroll_y;
+        if (!_active_snap->scroll_smooth) {
+            _scroll_x = _target_scroll_x;
+            _scroll_y = _target_scroll_y;
+        }
+        _vel_x = _vel_y = _overscroll_x = _overscroll_y = 0.0f;
         _scroll_sync_pending = true;
     }
     if (!_url_focused && !_active_snap->url.empty()) {

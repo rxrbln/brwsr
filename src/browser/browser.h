@@ -207,6 +207,7 @@ public:
 
     float scroll_x() const { return _scroll_x; }
     float scroll_y() const { return _scroll_y; }
+    float target_scroll_x() const { return _target_scroll_x; }
     float target_scroll_y() const { return _target_scroll_y; }
     float zoom_scale() const { return _zoom; }
     float target_zoom_scale() const { return _target_zoom; }
@@ -334,6 +335,10 @@ public:
     const TileCache& tile_cache() const { return _tiles; }
     const Document* document() const { return _doc.get(); }
     const LayoutBox* layout_root() const { return _layout.get(); }
+    const LayoutBox* frame_layout(const Node& frame) const {
+        const auto it = _iframes.find(frame.id);
+        return it != _iframes.end() ? it->second.layout.get() : nullptr;
+    }
     Node* focused_node() const { return _doc ? _doc->focused_node : nullptr; }
     Node* open_select_node() const { return _open_select; }
     Node* open_datalist_node() const { return _open_datalist; }
@@ -344,6 +349,7 @@ public:
     const Url& current_url() const { return _current_url; }
     // Counts scrolls of the view that the page or a command asked for
     uint64_t scroll_requests() const { return _scroll_requests; }
+    bool scroll_request_smooth() const { return _scroll_request_smooth; } // the last one goes to target_scroll_x() and _y()
     const Url& base_url() const { return _base_url.valid ? _base_url : _current_url; }
     JsEngine& js_engine() { return _js; }
     BrowserMediaSession& media_session() { return _media_session; }
@@ -422,6 +428,10 @@ private:
     int64_t initial_load_remaining_ms() const;
     void update_page(bool load_page_iframes);
     void recompute_styles();
+    // Lays out; what is in query containers gets the styles for their new sizes (CSS Containment 3)
+    void layout_page();
+    void layout_frame(Document& doc, IframeState& st, const MediaEnv& env);
+    bool _fresh_containers = false; // their content has no transitions from the styles before
     bool can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                          std::vector<const Node*>& repaint) const;
     bool repaint_in_place(const std::vector<const Node*>& nodes);
@@ -460,14 +470,34 @@ private:
     bool in_history(int64_t index) const { return index >= 0 && index < static_cast<int64_t>(_history.size()); }
     bool leaves_document(int64_t index) const; // the entry belongs to another one
     void scroll_to_fragment();
-    // Where url_hash of the document points to; false if there is no such place
-    static bool find_fragment(const Document& doc, const LayoutBox& layout, float& y);
+    // Where url_hash of the document points to: an element, or the top if there is none; false if there is no such place
+    static bool find_fragment(const Document& doc, const LayoutBox& layout, const Node*& target);
+    void apply_autofocus(); // gives the focus to the first element that asks for it
+    bool _autofocus_done = false;
     void scroll_view_to(float y);
     bool _scroll_to_fragment = false; // at the next layout
     bool _regions_dirty = false;       // a frame or listener changed since the last layout
     uint64_t _regions_listeners = 0;   // JsEngine::scroll_listeners_version() of the regions
     std::shared_ptr<const BlockingRegions> _wheel_blocking, _touch_blocking;
-    std::vector<NodeRef> _scrolled_frames; // their windows do not know yet
+    // Scrolling by scripts; see JsEngine::ScrollHandlers
+    bool scroll_metrics(Node& n, JsEngine::ScrollMetrics& out);
+    bool offset_from(Node& n, Node* parent, float& x, float& y);
+    void scroll_to(Node& n, float x, float y, JsEngine::ScrollBehavior how);
+    void scroll_into_view(Node& n, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how);
+    Node* scroll_target(Node& n); // the root node of the document when n stands for its viewport
+    const ComputedStyle* style_of(const Node& n) const;
+    const LayoutBox* flushed_layout(Node& n, IframeState** frame = nullptr); // of the document of n
+    void set_scroll_position(Node& n, IframeState* frame, float x, float y, bool ended);
+    void note_scrolled(Node* target, bool ended);
+    bool step_smooth_scrolls();
+    void stop_smooth_scroll(const Node* target);
+    struct SmoothScroll { NodeRef target; float x, y; };
+    std::vector<SmoothScroll> _smooth_scrolls; // of elements and frames; the page has _target_scroll_x and _y
+    std::vector<NodeRef> _scrolling;           // without a scrollend event yet
+    float _scroll_quiet_sec = 0.0f;            // until that comes
+    float _told_scroll_x = 0.0f, _told_scroll_y = 0.0f; // what the page knows
+    bool _scroll_request_smooth = false;
+    bool _instant_scroll = false; // the page moves by a script, not by the user
     uint64_t _scroll_requests = 0;
     void save_active_tab_state();
     void sync_active_tab_meta();
@@ -550,6 +580,7 @@ private:
     void collect_media_elements(bool allow_remote = true);
     void clamp_scroll(bool allow_overscroll = false);
     void focus_node(NodeRef target);
+    bool can_focus(const Node* n); // HTML 6.6.2: also asks if it is shown
     void clear_active_state();
     void set_active_state(Node* node);
     DomPointerEvent make_pointer_event(const Node* target, float sx, float sy, float dx, float dy, int button,
@@ -706,6 +737,8 @@ private:
     std::shared_ptr<const CspPolicy> policy_for(const JsHttpRequest& req, std::string& self) const;
     bool csp_admits(HttpRequest& req, const Node& element); // with the policy of the page; then it holds for redirects, too
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
+    void frame_size(const Node& frame, int& w, int& h) const;
+    bool fit_frame(Node& frame, IframeState& st); // true = has another size now
 
     // `client` is the URL of the document that causes the request
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
