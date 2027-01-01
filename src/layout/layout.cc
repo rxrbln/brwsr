@@ -752,6 +752,7 @@ struct LayoutCtx {
     mutable bool truncated = false; // stack_low() cut off part of the tree
     mutable std::unordered_map<FontKey, FontMetrics, FontKeyHash> font_metrics{};
     mutable const std::pair<const FontKey, FontMetrics>* last_metrics = nullptr;
+    float oof_room = -1.0f; // width between the insets, for the next out-of-flow box
 
     const AsciiMetricsSnapshot& get_font_snap(FontFamily fam, float size_px, int weight, bool italic,
                                               const FontFamilyList* families = nullptr) const {
@@ -5970,6 +5971,30 @@ struct LayoutCtx {
         }
     }
 
+    // CSS Position 3 3.5.1: the room of a box without insets goes from its static position to the edge of the containing block
+    float static_room(const LayoutBox& parent, const ComputedStyle& st, float static_x, float ref_x, float ref_w) const {
+        const ComputedStyle& ps = parent.style;
+        const bool flex = ps.display == Display::Flex || ps.display == Display::InlineFlex, grid = ps.display == Display::Grid || ps.display == Display::InlineGrid;
+        const Rect& in = parent.content_box;
+        if (!flex && !grid) return ref_x + ref_w - static_x;
+        enum class At : uint8_t { Start, Center, End } at = At::Start;
+        if (flex && (ps.flex_dir == FlexDir::Row || ps.flex_dir == FlexDir::RowReverse)) {
+            const bool reversed = ps.flex_dir == FlexDir::RowReverse;
+            const JustifyContent jc = used_content(plain_align(ps.justify_content), 0.0f, 1, reversed, ps.direction == Direction::Rtl, true);
+            if (jc == JustifyContent::Center || jc == JustifyContent::SpaceAround || jc == JustifyContent::SpaceEvenly) at = At::Center;
+            else if ((jc == JustifyContent::FlexEnd) != (reversed != (ps.direction == Direction::Rtl))) at = At::End;
+        } else {
+            const AlignItems self = flex ? st.align_self : st.justify_self, items = flex ? ps.align_items : ps.justify_items;
+            const AlignItems al = used_align(plain_align(self != AlignItems::Auto ? self : items), 0.0f, flex && ps.flex_wrap == FlexWrap::WrapReverse);
+            if (al == AlignItems::Center) at = At::Center;
+            else if (al == AlignItems::FlexEnd) at = At::End;
+        }
+        if (grid && ps.position != Position::Static && st.position == Position::Absolute) return ref_w;
+        const float before = in.x - ref_x, after = ref_x + ref_w - in.x - in.w;
+        if (at == At::Center) return in.w + 2.0f * std::min(before, after);
+        return at == At::End ? in.w + before : in.w + after;
+    }
+
     void resolve_pending_oof(std::vector<PendingOof>& items, const Rect& cb_rect, bool is_fixed_pass) {
         std::vector<LayoutBox*> touched;
         for (size_t idx = 0; idx < items.size(); ++idx) {
@@ -5992,13 +6017,19 @@ struct LayoutCtx {
             // A replaced element keeps its own size between the insets (CSS 2.1 10.3.8 and 10.6.5)
             const std::string& tag = item.node->tag;
             const bool replaced = tag == "img" || tag == "video" || tag == "canvas" || tag == "iframe" || tag == "svg";
-            bool has_lr = !replaced && !ost.left.is_auto() && !ost.right.is_auto() && ost.width.is_auto();
-            bool has_tb = !replaced && !ost.top.is_auto() && !ost.bottom.is_auto() && ost.height.is_auto();
-            float target_w = ref_w;
-            if (has_lr) target_w = std::max(0.0f, ref_w - len(ost.left, ref_w, ost.font_size) - len(ost.right, ref_w, ost.font_size));
-            float target_h = ref_h;
-            if (has_tb) target_h = std::max(0.0f, ref_h - len(ost.top, ref_h, ost.font_size) - len(ost.bottom, ref_h, ost.font_size));
-            ob = layout_element_impl(item.node, ref_w, has_tb ? target_h : ref_h,
+            const bool in_x = !ost.left.is_auto() && !ost.right.is_auto(), in_y = !ost.top.is_auto() && !ost.bottom.is_auto();
+            // CSS Align 3 4.1: unless it is aligned, a box without a size fills the space between the insets
+            const auto fills = [](AlignItems al) { al = plain_align(al); return al == AlignItems::Auto || al == AlignItems::Stretch; };
+            const bool has_lr = !replaced && in_x && ost.width.is_auto() && fills(ost.justify_self) && ost.display != Display::Table;
+            const bool has_tb = !replaced && in_y && ost.height.is_auto() && fills(ost.align_self) && ost.display != Display::Table;
+            const auto used = [&](const Length& l, float base) { return l.is_auto() ? 0.0f : len(l, base, ost.font_size); };
+            const float in_l = used(ost.left, ref_w), in_r = used(ost.right, ref_w), in_t = used(ost.top, ref_h), in_b = used(ost.bottom, ref_h);
+            float room = ref_w - in_l - in_r;
+            if (ost.left.is_auto() && ost.right.is_auto()) room = static_room(*item.parent_box, ost, static_x, ref_x, ref_w);
+            const float target_w = std::max(0.0f, room - used(ost.margin.left, ref_w) - used(ost.margin.right, ref_w));
+            const float target_h = std::max(0.0f, ref_h - in_t - in_b - used(ost.margin.top, ref_w) - used(ost.margin.bottom, ref_w));
+            oof_room = std::max(0.0f, room);
+            ob = layout_element_impl(item.node, ref_w, ref_h,
                                      ref_x, ref_y, !has_lr && ost.width.is_auto(),
                                      has_lr ? target_w : -1.0f,
                                      has_tb ? target_h : -1.0f);
@@ -6055,23 +6086,25 @@ struct LayoutCtx {
                 if (auto_y) ny = area.y + ob->mar_t + shift(ost.align_self, pbox.style.align_items, area.h - ob->border_box.h - ob->mar_t - ob->mar_b);
             }
 
-            if (!ost.left.is_auto() && !ost.right.is_auto() && ost.margin.left.is_auto() && ost.margin.right.is_auto()) {
-                float lpx = len(ost.left, ref_w, ost.font_size);
-                float rpx = len(ost.right, ref_w, ost.font_size);
-                nx = ref_x + lpx + std::max(0.0f, (ref_w - lpx - rpx - ob->border_box.w) * 0.5f);
-            } else if (!ost.left.is_auto()) {
-                nx = ref_x + len(ost.left, ref_w, ost.font_size) + ob->mar_l;
+            // CSS 2.1 10.3.7 and 10.6.4: automatic margins take the space that is left between both insets
+            const auto place = [](const Length& before, const Length& after, AlignItems self, float space, bool centers) {
+                if (before.is_auto() && after.is_auto()) return centers || space > 0.0f ? space * 0.5f : 0.0f;
+                if (before.is_auto()) return space;
+                const AlignItems al = after.is_auto() ? AlignItems::Auto : used_align(plain_align(self), 0.0f);
+                return al == AlignItems::Center ? space * 0.5f : al == AlignItems::FlexEnd ? space : 0.0f;
+            };
+            const float w = ob->border_box.w, h = ob->border_box.h;
+            if (!ost.left.is_auto()) {
+                nx = ref_x + in_l + ob->mar_l;
+                if (in_x) nx += place(ost.margin.left, ost.margin.right, ost.justify_self, ref_w - in_l - in_r - w - ob->mar_l - ob->mar_r, false);
             } else if (!ost.right.is_auto()) {
-                nx = ref_x + ref_w - len(ost.right, ref_w, ost.font_size) - ob->border_box.w - ob->mar_r;
+                nx = ref_x + ref_w - in_r - w - ob->mar_r;
             }
-            if (!ost.top.is_auto() && !ost.bottom.is_auto() && ost.margin.top.is_auto() && ost.margin.bottom.is_auto()) {
-                float tpx = len(ost.top, ref_h, ost.font_size);
-                float bpx = len(ost.bottom, ref_h, ost.font_size);
-                ny = ref_y + tpx + std::max(0.0f, (ref_h - tpx - bpx - ob->border_box.h) * 0.5f);
-            } else if (!ost.top.is_auto()) {
-                ny = ref_y + len(ost.top, ref_h, ost.font_size) + ob->mar_t;
+            if (!ost.top.is_auto()) {
+                ny = ref_y + in_t + ob->mar_t;
+                if (in_y) ny += place(ost.margin.top, ost.margin.bottom, ost.align_self, ref_h - in_t - in_b - h - ob->mar_t - ob->mar_b, true);
             } else if (!ost.bottom.is_auto()) {
-                ny = ref_y + ref_h - len(ost.bottom, ref_h, ost.font_size) - ob->border_box.h - ob->mar_b;
+                ny = ref_y + ref_h - in_b - h - ob->mar_b;
             }
             offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
 
@@ -6118,6 +6151,8 @@ struct LayoutCtx {
                                                    FloatList* bfc_floats = nullptr) {
         const SubgridTracks* subgrid = pending_subgrid;
         pending_subgrid = nullptr;
+        float room_w = std::exchange(oof_room, -1.0f);
+        if (room_w < 0.0f) room_w = containing_w;
         if (!node) return nullptr;
         const auto& st = style_of(node);
         if (st.display == Display::None) return nullptr;
@@ -6138,7 +6173,7 @@ struct LayoutCtx {
         if (has_forced_w) {
             border_w = forced_width_clamp(forced_border_w, st, containing_w);
         } else if (st.width.is_intrinsic()) {
-            float avail_w = std::max(0.0f, containing_w - box->mar_l - box->mar_r);
+            float avail_w = std::max(0.0f, room_w - box->mar_l - box->mar_r);
             border_w = (st.width.unit == Length::Unit::MinContent)
                 ? compute_min_content_width(node, avail_w)
                 : compute_intrinsic_width(node, avail_w, 0, st.width.unit == Length::Unit::MaxContent);
@@ -6162,12 +6197,12 @@ struct LayoutCtx {
                 if (st.box_sizing == BoxSizing::BorderBox) rh = std::max(0.0f, rh - vert_pb);
                 iw = rh * (iw / ih);
             } else if (ratio_only) {
-                iw = std::max(0.0f, containing_w - box->mar_l - box->mar_r - horiz_pb);
+                iw = std::max(0.0f, room_w - box->mar_l - box->mar_r - horiz_pb);
             }
             border_w = (iw > 0.0f) ? (iw + horiz_pb)
                                    : (shrink_to_fit ? 0.0f : std::max(0.0f, containing_w - box->mar_l - box->mar_r));
         } else if (shrink_to_fit || fits_content(node) || st.display == Display::Table) {
-            border_w = fit_content_width(node, std::max(0.0f, containing_w - box->mar_l - box->mar_r));
+            border_w = fit_content_width(node, std::max(0.0f, room_w - box->mar_l - box->mar_r));
         } else {
             border_w = std::max(0.0f, containing_w - box->mar_l - box->mar_r);
         }

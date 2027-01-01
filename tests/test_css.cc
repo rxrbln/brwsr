@@ -5918,6 +5918,135 @@ Funloaded)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS 2.1 10.3.7, 10.6.4: a box between two insets leaves room for its margins
+void test_absolute_margins() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.r{position:relative;width:200px}.a{position:absolute;top:0;bottom:0;right:0;width:1px;margin:16px 0}.w{position:absolute;left:0;right:0;top:0;height:4px;margin:0 16px}p{margin:0}</style>
+<div class=r style="height:100px"><div class=a></div><div class=w></div></div>
+<div class=r><p>a<br>b<br>c</p><div class=a></div><div class=w></div></div>
+<div style="display:flex;width:400px"><div class=r><p>a<br>b<br>c</p><div class=a></div><div class=w></div></div><div style="height:100px;width:10px"></div></div>
+<div style="display:flex;width:400px"><div class=r><p>a<br>b<br>c</p><div class=a></div><div class=w></div></div><div class=r><p>a<br>b<br>c<br>d<br>e</p><div class=a></div></div></div>
+<div style="display:grid;width:400px;grid-template-columns:1fr 1fr"><div class=r><p>a</p><div class=a></div><div class=w></div></div><div class=r><p>a<br>b<br>c<br>d<br>e</p><div class=a></div></div></div>
+<div style="display:flex;height:120px"><div class=r><div class=a style="border:1px solid;padding:3px"></div><div class=a style="min-height:95px"></div><div class=a style="max-height:30px"></div><div class=a style="margin:auto 0;height:20px"></div><div class=a style="margin:10px 0 auto"></div><div class=a style="margin:10%"></div><div class=a style="display:flex;margin:5px 0"><i style="width:3px"></i></div></div></div>
+<div style="display:flex;width:400px;overflow:auto;height:80px"><div class=r><p>a<br>b<br>c</p><div class=a></div></div></div>
+<div style="display:flex;align-items:stretch;height:90px"><div class=r style="display:flex;flex-direction:column"><div class=a></div></div><div style="position:relative;width:50px"><div style="height:100%"><div class=a><b style="display:block;height:100%;width:1px"></b></div></div></div></div>
+<div class=r style="display:flex;height:60px"><div class=a></div></div><div class=r style="display:grid;height:60px"><div class=a></div></div>
+<div class=r style="height:60px;transform:scale(1)"><div class=a style="position:fixed"></div></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.a,.w,b')].map((e,i)=>{const r=e.getBoundingClientRect(),p=e.closest('.r')?.getBoundingClientRect()||r;return i+e.className+' '+[r.x-p.x,r.y-p.y,r.width,r.height,p.height]+' '+e.parentElement.scrollHeight}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0a 199,16,1,68,100 100
+1w 16,0,168,4,100 100
+2a 199,16,1,28,60 60
+3w 16,0,168,4,60 60
+4a 199,16,1,68,100 100
+5w 16,0,168,4,100 100
+6a 199,16,1,68,100 100
+7w 16,0,168,4,100 100
+8a 199,16,1,68,100 100
+9a 199,16,1,68,100 100
+10w 16,0,168,4,100 100
+11a 199,16,1,68,100 100
+12a 191,16,9,88,120 120
+13a 199,16,1,95,120 120
+14a 199,16,1,30,120 120
+15a 199,50,1,20,120 120
+16a 199,10,1,110,120 120
+17a 179,20,1,80,120 120
+18a 199,5,1,110,120 120
+19a 199,16,1,48,80 80
+20a 199,16,1,58,90 90
+21a 0,0,1,58,58 90
+22 0,0,1,58,58 58
+23a 199,16,1,28,60 60
+24a 199,16,1,28,60 60
+25a 199,16,1,28,60 60)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
+// CSS Position 3: room, automatic margins and alignment of absolute boxes
+void test_absolute_sizes() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:16px/20px Arial}.r{position:relative;width:200px;height:100px}.a{position:absolute}i{display:inline-block;width:60px;height:10px;vertical-align:top}</style>
+<div class=r><div class=a style="left:50px"><i></i><i></i><i></i><i></i></div><div class=a style="right:50px"><i></i><i></i><i></i><i></i></div><div class=a style="left:50px;margin:0 20px"><i></i><i></i><i></i></div><div class=a style="top:0;margin-left:90px"><i></i><i></i><i></i></div><div class=a style="left:150px"><i></i><i></i></div>
+<div class=a style="left:10px;right:20px;width:50px;margin-left:auto">a</div><div class=a style="left:10px;right:20px;width:50px;margin-right:auto">a</div><div class=a style="left:10px;right:20px;width:50px;margin:0 auto 0 5px">a</div><div class=a style="left:10px;right:20px;width:50px;margin:0 5px 0 auto">a</div><div class=a style="left:10px;right:20px;width:300px;margin:0 auto">a</div>
+<div class=a style="top:10px;bottom:20px;height:30px;margin-top:auto">a</div><div class=a style="top:10px;bottom:20px;height:30px;margin:auto 0 5px">a</div><div class=a style="top:10px;bottom:20px;height:300px;margin:auto 0">a</div>
+<div class=a style="inset:0;width:fit-content;height:fit-content;margin:auto">abc</div><div class=a style="inset:10px;max-width:50px;max-height:30px;margin:auto"></div><div class=a style="inset:10px;max-width:50px;margin-left:auto"></div><div class=a style="inset:0;min-width:250px;margin:0 10px"></div>
+<div class=a style="left:0;right:0;margin:0 10px;aspect-ratio:2"></div><div class=a style="top:0;bottom:0;margin:10px 0;aspect-ratio:1"></div><div class=a style="inset:10px;margin:5px;box-sizing:border-box;padding:5px;border:1px solid"><div style="height:100%">a</div></div>
+<div class=a style="inset:0;margin:-10px"></div><div class=a style="inset:60px 120px;margin:30px 60px"></div><table class=a style="left:0;right:0;margin:0 10px"><tr><td>a</table><button class=a style="left:0;right:0;top:0;bottom:0;margin:10px">a</button><div class=a style="left:0;right:0;margin:0 10px;display:flex"><b style="flex:1">b</b></div><div class=a style="left:150px;white-space:nowrap">long text here</div><div class=a style="left:150px">long text here</div><div class=a style="right:-20px;max-width:100px">some long text here</div></div>
+<div class=r style="padding-left:30px;box-sizing:border-box"><i></i><span class=a>text that is long enough to wrap in the box</span></div>
+<div class=r style="padding-left:30px;box-sizing:border-box"><div style="margin-left:60px"><div class=a>text that is long enough to wrap in the box</div></div></div>
+<div class=r><div class=a style="inset:10px;place-self:center">abc</div><div class=a style="inset:10px;align-self:end;justify-self:end;width:30px;height:20px"></div><div class=a style="inset:10px;justify-self:start">ab</div><div class=a style="inset:10px;align-self:center">ab</div><div class=a style="inset:10px;max-height:50%"></div><div class=a style="inset:10px;max-height:50%;max-width:50%;margin:auto"></div><div class=a style="inset:10px;height:50%;width:50%;margin:auto 0 0 auto"></div><div class=a style="inset:10px;align-self:stretch;justify-self:stretch"></div><div class=a style="left:10px;justify-self:center;width:30px">a</div>
+<svg class=a style="left:40px" viewBox="0 0 2 1"></svg><svg class=a style="left:40px;right:30px;margin:0 5px" viewBox="0 0 2 1"></svg><svg class=a style="inset:0;margin:auto;width:20px;height:20px"></svg><div class=a style="left:120%">long text</div><div class=a style="left:50%;transform:translateX(-50%)">text that is long enough to wrap in the box</div><input class=a style="left:0;right:0;margin:0 10px"><div class=a style="left:150px;width:fit-content">long text here</div><div class=a style="left:150px;width:max-content">long text here</div><div class=a style="left:150px;min-width:80px">long text here</div><div class=a style="left:150px;max-width:max-content">long text here</div></div>
+<div class=r style="display:flex;justify-content:center;align-items:center;padding:0 20px;box-sizing:border-box"><div class=a>text that is long enough to wrap in the box</div><div class=a style="left:0">abc</div></div>
+<div class=r style="display:flex;justify-content:flex-end;padding:0 20px;box-sizing:border-box"><div class=a>text that is long enough to wrap in the box</div></div>
+<div class=r style="display:flex;flex-direction:column;padding:0 20px;box-sizing:border-box"><div class=a>text that is long enough to wrap in the box</div></div>
+<div class=r style="display:grid;padding:0 20px;box-sizing:border-box"><div class=a>text that is long enough to wrap in the box</div><div class=a style="justify-self:center">ab</div></div>
+<div class=r><p style="margin:0 0 0 250px"><span class=a>long text here</span></p></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('.a')].map((e,i)=>{const r=e.getBoundingClientRect(),p=e.closest('.r').getBoundingClientRect();return i+' '+(e.getAttribute('style')||'').slice(0,60)+' '+[r.x-p.x,r.y-p.y,r.width,r.height].map(v=>Math.round(v*10)/10)}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0 left:50px 50,0,150,40
+1 right:50px 0,0,150,40
+2 left:50px;margin:0 20px 70,0,110,60
+3 top:0;margin-left:90px 90,0,110,60
+4 left:150px 150,0,60,40
+5 left:10px;right:20px;width:50px;margin-left:auto 130,0,50,20
+6 left:10px;right:20px;width:50px;margin-right:auto 10,0,50,20
+7 left:10px;right:20px;width:50px;margin:0 auto 0 5px 15,0,50,20
+8 left:10px;right:20px;width:50px;margin:0 5px 0 auto 125,0,50,20
+9 left:10px;right:20px;width:300px;margin:0 auto 10,0,300,20
+10 top:10px;bottom:20px;height:30px;margin-top:auto 0,50,8.9,30
+11 top:10px;bottom:20px;height:30px;margin:auto 0 5px 0,45,8.9,30
+12 top:10px;bottom:20px;height:300px;margin:auto 0 0,-105,8.9,300
+13 inset:0;width:fit-content;height:fit-content;margin:auto 87.1,40,25.8,20
+14 inset:10px;max-width:50px;max-height:30px;margin:auto 75,35,50,30
+15 inset:10px;max-width:50px;margin-left:auto 140,10,50,80
+16 inset:0;min-width:250px;margin:0 10px 10,0,250,100
+17 left:0;right:0;margin:0 10px;aspect-ratio:2 10,0,180,90
+18 top:0;bottom:0;margin:10px 0;aspect-ratio:1 0,10,80,80
+19 inset:10px;margin:5px;box-sizing:border-box;padding:5px;bord 15,15,170,70
+20 inset:0;margin:-10px -10,-10,220,120
+21 inset:60px 120px;margin:30px 60px 180,90,0,0
+22 left:0;right:0;margin:0 10px 10,0,14.9,26
+23 left:0;right:0;top:0;bottom:0;margin:10px 10,10,180,80
+24 left:0;right:0;margin:0 10px;display:flex 10,0,180,20
+25 left:150px;white-space:nowrap 150,0,97,20
+26 left:150px 150,0,50,60
+27 right:-20px;max-width:100px 120,0,100,40
+28  90,0,110,60
+29  90,0,110,60
+30 inset:10px;place-self:center 87.1,40,25.8,20
+31 inset:10px;align-self:end;justify-self:end;width:30px;height 160,70,30,20
+32 inset:10px;justify-self:start 10,10,17.8,80
+33 inset:10px;align-self:center 10,40,180,20
+34 inset:10px;max-height:50% 10,10,180,50
+35 inset:10px;max-height:50%;max-width:50%;margin:auto 50,25,100,50
+36 inset:10px;height:50%;width:50%;margin:auto 0 0 auto 90,40,100,50
+37 inset:10px;align-self:stretch;justify-self:stretch 10,10,180,80
+38 left:10px;justify-self:center;width:30px 10,0,30,20
+39 left:40px 40,0,160,80
+40 left:40px;right:30px;margin:0 5px 45,0,120,60
+41 inset:0;margin:auto;width:20px;height:20px 90,40,20,20
+42 left:120% 240,0,30.3,40
+43 left:50%;transform:translateX(-50%) 50,0,100,80
+44 left:0;right:0;margin:0 10px 10,0,180,21
+45 left:150px;width:fit-content 150,0,50,60
+46 left:150px;width:max-content 150,0,97,20
+47 left:150px;min-width:80px 150,0,80,40
+48 left:150px;max-width:max-content 150,0,50,60
+49  0,30,200,40
+50 left:0 0,40,25.8,20
+51  0,0,180,40
+52  20,0,180,40
+53  0,0,200,40
+54 justify-self:center 91.1,0,17.8,20
+55  250,0,32,60)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -6198,6 +6327,8 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_absolute_sizes();
+    test_absolute_margins();
     test_joined_tokens_in_sheets();
     test_joined_tokens();
     test_nowrap_ends();
