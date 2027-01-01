@@ -193,6 +193,13 @@ struct DisplayList {
     std::vector<MovingLayer> layers; // above them, in the order of painting
     std::vector<DrawCmd> chrome_cmds; // browser UI chrome commands (window-space Y)
 
+    // For what is drawn on top of all that scrolls
+    std::vector<DrawCmd>& top_cmds() {
+        for (size_t i = layers.size(); i-- > 0;)
+            if (!layers[i].fixed && !layers[i].y.sticks()) return layers[i].cmds;
+        return cmds;
+    }
+
     void clear() {
         cmds.clear();
         layers.clear();

@@ -1310,8 +1310,11 @@ struct PaintScratch {
 };
 
 // What a box is in that moves in its own way
+thread_local const OwnLayer* own_layers = nullptr; // of build_display_list()
+
 struct Around {
     bool fixed = false, sticky = false;
+    bool grouped = false;     // in a layer with opacity, filters or blending
     bool holds_fixed = false; // the containing block of fixed boxes is not the view
 };
 
@@ -1507,6 +1510,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
         }
     }
 
+    around.grouped |= layer != nullptr;
     auto paint_sc_item = [&](const ScLayer& sc) {
         // CSS 2.1 §11.1.1 / CSS Transforms L1: overflow clips only apply to descendants whose
         // containing block chain passes through `box`. Do not clip `position: fixed` descendants
@@ -1563,9 +1567,13 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& out, flo
     const bool sticky = whole && !fixed && !around.sticky && box.is_sticky;
     if (fixed) out.push_back(push_move_cmd(true));
     else if (sticky) out.push_back(push_move_cmd(false, box.sticky));
+    // Inside of that: its own motion is what the layer has
+    const bool own = own_layers && *own_layers && part == PlanePart::None && !is_root && !around.grouped && (box.style->filters || box.style->backdrop_filters) && (*own_layers)(box);
+    if (own) out.push_back(push_own_cmd());
     around.fixed |= fixed;
     around.sticky |= sticky;
     paint_context_content(box, out, inherited_opacity, around, is_root, scratch, sc_depth, part);
+    if (own) out.push_back(pop_move_cmd());
     if (fixed || sticky) out.push_back(pop_move_cmd());
 }
 
@@ -1627,7 +1635,7 @@ bool visible_part(const LayoutBox& box, Rect& out) {
     return box_clip_rect(box, out, radii);
 }
 
-void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas, FontEngine* fonts) {
+void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas, FontEngine* fonts, const OwnLayer& own_layer) {
     out.cmds.clear();
     out.layers.clear();
     ++out.generation;
@@ -1677,8 +1685,10 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     }
 
     PaintScratch scratch;
+    own_layers = &own_layer;
     paint_stacking_context(*root, out.cmds, 1.0f, {}, true, scratch, 0);
     for (const LayoutBox* b : root->top_layer_boxes()) paint_stacking_context(*b, out.cmds, 1.0f, {}, false, scratch, 0);
+    own_layers = nullptr;
     split_moving_layers(std::move(out.cmds), out);
     canvas_background = nullptr;
     if (!fonts) return;
