@@ -10,6 +10,7 @@
 #include "html/dom.h"
 #include "html/form_values.h"
 #include "html/parser.h"
+#include "net/resource_log.h"
 
 #include <cmath>
 #include <functional>
@@ -43,6 +44,7 @@ struct JsHttpRequest {
     std::string redirect = "follow";         // "error", "manual"
     // "script", "worker" (the script of a Worker), "importscripts": loaded by the engine itself, not visible to scripts
     std::string destination;
+    std::string initiator = "fetch";         // for the performance timeline; "xmlhttprequest"
     std::string nonce;                       // of the script element, for CSP
     uint32_t client_document = 0; // root node id of the frame document whose address and origin count, 0 = the page
     uint32_t document = 0;        // of the one that asks itself, maybe a blank one of it: its policies hold
@@ -492,6 +494,7 @@ public:
     void set_start_script(std::string code);
     // Ends a script that runs longer without a pause; 60 s by default
     void set_task_limit(double ms);
+    void set_resource_log(std::shared_ptr<ResourceLog> log); // of the page that is attached
     // run_frames: also run animation frames which become due; callers of run_animation_frame() pass false.
     void tick_timers(double advance_ms = 0.0, int64_t budget_ms = 0, bool run_frames = true);
     // requestAnimationFrame callbacks, once per rendered frame before style and layout

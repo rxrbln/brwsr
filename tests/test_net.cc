@@ -2606,6 +2606,64 @@ const xhr = (n, u, cred) => new Promise(done => {
     CHECK(other.requests("DELETE ").empty() && other.requests("OPTIONS /noPreflight").size() == 1);
 }
 
+// Resource Timing: who asked, how large it was, and the steps if the servers allow them to be seen
+void test_resource_entries() {
+    TestServer other([](const std::string& req) {
+        const std::string allow = has(req.substr(0, req.find('\r')), "/open") ? "Timing-Allow-Origin: *\r\nAccess-Control-Allow-Origin: *\r\n" : "Access-Control-Allow-Origin: *\r\n";
+        return http_ok("0//34567", allow + "Content-Type: text/javascript\r\n");
+    });
+    const std::string o = other.url("", "localhost");
+    const std::string list = R"JS(const line = (e, O) => e.name.replace(location.origin === 'null' ? parent.location.origin : location.origin, '').replace(O, 'O') + '=' + [e.initiatorType, e.responseStatus, e.transferSize, e.encodedBodySize, e.decodedBodySize,
+  e.nextHopProtocol, e.deliveryType, [e.startTime > 0, e.redirectStart > 0, e.redirectEnd > 0, e.connectEnd > 0, e.requestStart > 0, e.responseStart > 0, e.secureConnectionStart > 0].map(Number).join(''),
+  [e.startTime, e.redirectStart || e.startTime, e.redirectEnd || e.startTime, e.fetchStart, e.domainLookupStart || e.fetchStart, e.domainLookupEnd || e.fetchStart, e.connectStart || e.fetchStart, e.connectEnd || e.fetchStart, e.requestStart || e.fetchStart,
+   e.responseStart || e.fetchStart, e.responseEnd, performance.now()].every((t, i, a) => !i || a[i - 1] <= t) && e.duration === e.responseEnd - e.startTime].join();
+)JS";
+    std::string script = "<!doctype html><link rel=stylesheet href=/s.css><img src=/i.svg><iframe src=/f></iframe><script>var seen = new Set(); new PerformanceObserver(l => l.getEntries().forEach(e => seen.add(e.name))).observe({type: 'resource', buffered: true});</script>"
+                         "<script src=/a.js></script><script src=OTHER/closed.js></script><script src=OTHER/open.js></script><script>const O = 'OTHER';" + list + R"JS(
+const get = (n) => performance.getEntriesByName(new URL(n, location).href), xhr = (u) => new Promise(done => { const x = new XMLHttpRequest(); x.open('GET', u); x.onloadend = done; x.send(); });
+onload = async () => {
+  await (await fetch('/data')).text(); console.log('sync ' + get('/data').length);
+  await (await fetch('/data')).text(); await xhr('/x'); await (await fetch('/to')).text(); await (await fetch(O + '/cors')).text(); await fetch(O + '/cut').catch(() => 0);
+  await fetch('data:text/plain,x');
+  for (const n of ['/s.css', '/t.css', '/i.svg', '/a.js', '/f', '/x', '/to', O + '/closed.js', O + '/open.js', O + '/cors']) console.log(get(n).map(e => line(e, O)).join(' '));
+  console.log('data ' + get('/data').map(e => line(e, O)).join(' '));
+  console.log('timing ' + JSON.stringify(get('/data')[0].serverTiming) + (get('/data')[0].serverTiming[0] instanceof PerformanceServerTiming));
+  console.log('none ' + performance.getEntriesByType('resource').filter(e => e.name.startsWith('data:') || e.name.endsWith('/inner')).length);
+  const all = performance.getEntriesByType('resource').length;
+  performance.clearResourceTimings(); performance.setResourceTimingBufferSize(1);
+  let full = 0; performance.onresourcetimingbufferfull = () => { full++; };
+  await (await fetch('/b1')).text(); await (await fetch('/b2')).text(); await (await fetch('/b3')).text();
+  setTimeout(() => { console.log('room ' + [all, performance.getEntriesByType('resource').map(e => new URL(e.name).pathname), full > 0, seen.size === all + 2].join()); console.log('finished'); }, 100);
+};</script>)JS";
+    for (size_t i; (i = script.find("OTHER")) != std::string::npos;) script.replace(i, 5, o);
+    TestServer page([&](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4);
+        if (path == "/page") return html(script);
+        if (path == "/f") return html("<!doctype html><script>" + list + "fetch('/inner').then(r => r.text()).then(() => console.log('frame ' + performance.getEntriesByType('resource').map(e => line(e, '-')).join(' ')));</script>");
+        if (path == "/s.css") return http_ok("@import '/t.css';", "Content-Type: text/css\r\n");
+        if (path == "/t.css") return http_ok("p { color: red }", "Content-Type: text/css\r\n");
+        if (path == "/i.svg") return http_ok("<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'/>", "Content-Type: image/svg+xml\r\n");
+        if (path == "/a.js") return http_ok("0", "Content-Type: text/javascript\r\n");
+        if (path == "/to") return http_ok("", "Location: /x\r\n", "302 Found");
+        if (path == "/data") return http_ok("12345", "Cache-Control: max-age=600\r\nServer-Timing: db;dur=12.5;desc=\"a, \\\"b\", cache;x=1, ;dur=3\r\n");
+        return http_ok("abc");
+    });
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(page.url("/page")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* want : {"sync 1", "/s.css=link,200,317,17,17,http/1.1,,1001110,true", "/t.css=css,200,316,16,16,http/1.1,,1001110,true", "/i.svg=img,200,362,62,62,http/1.1,,1001110,true",
+                             "/a.js=script,200,301,1,1,http/1.1,,1001110,true", "/x=xmlhttprequest,200,303,3,3,http/1.1,,1001110,true",
+                             "/to=fetch,200,303,3,3,http/1.1,,1111110,true",
+                             // No steps without leave; what a script may not read has neither a size nor a status
+                             "O/closed.js=script,0,0,0,0,,,1000000,true", "O/open.js=script,0,300,0,0,http/1.1,,1001110,true", "O/cors=fetch,200,0,8,8,,,1000000,true",
+                             "data /data=fetch,200,305,5,5,http/1.1,,1001110,true /data=fetch,200,0,5,5,http/1.1,cache,1001110,true",
+                             "timing [{\"name\":\"db\",\"duration\":12.5,\"description\":\"a, \\\"b\"},{\"name\":\"cache\",\"duration\":0,\"description\":\"\"}]true",
+                             "none 0", "room 13,/b1,true,true", "frame /inner=fetch,200,303,3,3,http/1.1,,1001110,true"})
+        CHECK(line_in(got, want));
+    CHECK(has(got, "/f=iframe,200,"));
+}
+
 // Scripts see a TypeError only, the console says why a request failed
 void test_failed_fetch_cause() {
     std::string own, other;
@@ -4447,6 +4505,7 @@ void run_net_tests() {
     test_blank_navigation_owner();
     test_blank_link_owner();
     test_page_fetch();
+    test_resource_entries();
     test_failed_fetch_cause();
     test_fetch_omit_and_worker_origin();
     test_worker_requests();

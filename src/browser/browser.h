@@ -936,11 +936,11 @@ private:
     void lay_out_frame(Node& frame, IframeState& st);
     void draw_frame(Node& frame, IframeState& st);
 
-    // `client` is the URL of the document that causes the request
+    // `client` is the URL of the document that causes the request, `document` its root node id (0 = the page)
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
-                             ReferrerPolicy referrer_policy);
+                             ReferrerPolicy referrer_policy, uint32_t document);
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode = RequestMode::NoCors) {
-        return page_request(url, dest, mode, _current_url, _referrer_policy);
+        return page_request(url, dest, mode, _current_url, _referrer_policy, 0u);
     }
     static RequestPolicy navigation_policy(const Url& client, ReferrerPolicy referrer_policy);
     // fetch() and XHR of a script; fetch_for_page() in between checks the policy
@@ -1016,6 +1016,7 @@ private:
     std::shared_ptr<DisplayList> _page_dl = std::make_shared<DisplayList>();
     std::shared_ptr<DisplayList> _paint_seen; // by note_first_paint()
     bool _first_paint = false, _first_content = false;
+    std::shared_ptr<ResourceLog> _resources; // the requests of this page that ended
     uint64_t _dl_gen = 0;
     std::vector<DrawCmd> _chrome_cmds;
     std::shared_ptr<const DisplayList> _page_dl_snap;

@@ -603,7 +603,7 @@ void test_paint_entries() {
     CHECK(is("var before = list(); d.style.background = 'red'; before", ""));
     CHECK(is("before = list(); d.textContent = 'x'; before", "first-paint true true 0"));
     CHECK(is("before = list(); d.textContent = 'y'; before", "first-paint true true 0,first-contentful-paint true true 0"));
-    CHECK(is("[performance.getEntriesByType('paint').length, seen, PerformanceObserver.supportedEntryTypes].join()", "2,first-paint,first-contentful-paint,mark,measure,navigation,paint"));
+    CHECK(is("[performance.getEntriesByType('paint').length, seen, PerformanceObserver.supportedEntryTypes].join()", "2,first-paint,first-contentful-paint,mark,measure,navigation,paint,resource"));
     b.load_html("<!doctype html><body>text</body>", brwsr::Url::parse("https://example.com/b"));
     CHECK(is("performance.getEntriesByType('paint').map((e) => e.name).join()", "first-paint,first-contentful-paint"));
 }

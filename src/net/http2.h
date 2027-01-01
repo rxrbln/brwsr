@@ -95,6 +95,7 @@ struct H2ExchangeResult {
     bool retryable = false;
     bool unprocessed = false; // the server did nothing with the request (RFC 9113 8.7)
     bool aborted = false;
+    double sent_ms = 0, head_ms = 0, end_ms = 0; // steady_ms()
 };
 
 using H2ReadFn  = std::function<ssize_t(uint8_t*, size_t)>;

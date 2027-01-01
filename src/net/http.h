@@ -6,6 +6,7 @@
 
 #include "core/url.h"
 #include "net/quic.h"
+#include "net/resource_log.h"
 #include "net/security.h"
 #include "net/tls.h"
 #include "core/defaults.h"
@@ -97,6 +98,7 @@ struct HttpRequest {
     bool xhr = false;
     HttpPriority priority = HttpPriority::Normal;
     RequestPolicy policy;
+    ResourceReport report; // without a log nobody is told
 };
 
 struct HttpResponse {
@@ -110,6 +112,7 @@ struct HttpResponse {
     std::string referrer;                    // what its server was told, for navigations
     ResponseType type = ResponseType::Basic; // set by fetch_for_page()
     bool redirected = false;                 // set by fetch_for_page()
+    std::shared_ptr<const FetchSteps> steps; // of the exchange that brought it
 
     bool ok() const { return status >= 200 && status < 300 && error.empty(); }
     std::string body_text() const {
@@ -398,7 +401,7 @@ private:
 
     std::shared_ptr<const HttpResponse> run_request(FetchState& st, const CancelToken& cancel);
     bool preflight(const FetchState& st, const CancelToken& cancel);
-    std::shared_ptr<const HttpResponse> fetch_hop_shared(const Hop& hop, const CancelToken& cancel, bool reload, bool* reused);
+    std::shared_ptr<const HttpResponse> fetch_hop_shared(const Hop& hop, const CancelToken& cancel, bool reload, bool* reused, CacheUse* cache);
     HttpResponse exchange(const Hop& hop, const CancelToken& cancel);
     bool absorb_response_headers(const Hop& hop, const HttpHeaderList& fields,
                                  std::unordered_map<std::string, std::string>& headers,

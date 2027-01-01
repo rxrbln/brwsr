@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "net/http2.h"
+#include "net/resource_log.h"
 
 #include "abi/endian.h"
 
@@ -860,6 +861,7 @@ struct H2Session::Impl {
         bool retryable = false;
         bool unprocessed = false;
         std::string error;
+        double sent_ms = steady_ms(), head_ms = 0, end_ms = 0;
     };
 
     int fd = -1;
@@ -1222,6 +1224,8 @@ struct H2Session::Impl {
                             }
                             st->headers_updated = true;
                             st->last_activity_ms = h2_monotonic_ms();
+                            st->end_ms = steady_ms();
+                            if (st->head_ms == 0) st->head_ms = st->end_ms;
                             if (cont_end_stream) {
                                 st->ended = true;
                                 st->ended_atomic.store(true, std::memory_order_release);
@@ -1293,6 +1297,7 @@ struct H2Session::Impl {
                             }
                         }
                         st->last_activity_ms = h2_monotonic_ms();
+                        st->end_ms = steady_ms();
                         if (end_stream && !body_overflow) {
                             st->ended = true;
                             st->ended_atomic.store(true, std::memory_order_release);
@@ -1698,6 +1703,7 @@ H2ExchangeResult H2StreamHandle::wait(const CancelToken& cancel,
         if (res.error.empty()) res.error = std::move(st->error);
         res.retryable = st->retryable;
         res.unprocessed = st->unprocessed;
+        res.sent_ms = st->sent_ms, res.head_ms = st->head_ms, res.end_ms = st->end_ms;
     }
     return res;
 }
@@ -1876,6 +1882,7 @@ H2ExchangeResult H2Session::request(const H2HeaderList& req_headers,
         if (res.error.empty()) res.error = std::move(st->error);
         res.retryable = st->retryable;
         res.unprocessed = st->unprocessed;
+        res.sent_ms = st->sent_ms, res.head_ms = st->head_ms, res.end_ms = st->end_ms;
     }
     return res;
 }

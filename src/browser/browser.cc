@@ -1074,7 +1074,7 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
     }
     if (!may_frame(frame, client, nav.url)) return;
     FrameNavigation fn;
-    fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client, nav.referrer_policy.value_or(client_referrer_policy(client_document)));
+    fn.req = page_request(nav.url, RequestDestination::Iframe, RequestMode::Navigate, client, nav.referrer_policy.value_or(client_referrer_policy(client_document)), client_document);
     fn.req.policy.csp = redirect_csp(csp_of(frame), RequestDestination::Iframe);
     if (nav.kind == PendingNavigation::Kind::PostForm) {
         fn.req.method = "POST";
@@ -1088,10 +1088,25 @@ void Browser::navigate_frame(Node& frame, const PendingNavigation& nav, uint32_t
     _pending_interactive_iframes = true;
 }
 
+// Resource Timing 4.3: the name of the element that asks, as far as the kind of the resource tells it
+static const char* initiator_of(RequestDestination dest) {
+    switch (dest) {
+    case RequestDestination::Script: return "script";
+    case RequestDestination::Style: return "link";
+    case RequestDestination::Image: return "img";
+    case RequestDestination::Font: return "css";
+    case RequestDestination::Iframe: return "iframe";
+    case RequestDestination::Audio: return "audio";
+    case RequestDestination::Video: return "video";
+    default: return "other";
+    }
+}
+
 HttpRequest Browser::page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
-                                  ReferrerPolicy referrer_policy) {
+                                  ReferrerPolicy referrer_policy, uint32_t document) {
     HttpRequest req;
     req.url = url;
+    req.report = {_resources, document, initiator_of(dest)};
     RequestPolicy& pol = req.policy;
     pol.origin = document_origin(client);
     // Cookies of a frame are first-party only while the frame belongs to the site in the address bar
@@ -1194,7 +1209,9 @@ bool Browser::prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpReq
     if (req.mode == "no-cors") mode = RequestMode::NoCors;
     else if (req.mode == "same-origin") mode = RequestMode::SameOrigin;
     else if (req.mode != "cors") return false;
-    out = page_request(u, RequestDestination::Empty, mode, client, client_referrer_policy(req.client_document));
+    out = page_request(u, RequestDestination::Empty, mode, client, client_referrer_policy(req.client_document), req.document);
+    if (req.worker) out.report = {};
+    else out.report.initiator = req.initiator;
     if (req.credentials == "include") out.policy.credentials = CredentialsMode::Include;
     else if (req.credentials == "same-origin") out.policy.credentials = CredentialsMode::SameOrigin;
     else if (req.credentials == "omit") out.policy.credentials = CredentialsMode::Omit;
@@ -1421,7 +1438,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         const Url& client = client_url(_js.active_document_id());
         if (!is_url_allowed_from(client, u) || !is_pna_allowed(_current_url, u) || is_tracker_host(u.host)) return false;
         HttpRequest mreq = page_request(u, RequestDestination::Script, RequestMode::Cors, client,
-                                            client_referrer_policy(_js.active_document_id()));
+                                        client_referrer_policy(_js.active_document_id()), _js.active_document_id());
         // Module imports are initiated by an already-authorized module script (non-parser-inserted for 'strict-dynamic').
         if (!csp_admits(csp, mreq, {}, false)) return false;
         auto res = _http.fetch_shared(mreq);
@@ -1443,7 +1460,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!csp.allows("script-src-elem", u.str(), {}, false)) continue;
             if (u.scheme == "http" || u.scheme == "https" || u.scheme == "file" || u.scheme == "data") {
                 to_fetch.push_back(page_request(u, RequestDestination::Script, RequestMode::Cors, client,
-                                            client_referrer_policy(_js.active_document_id())));
+                                                client_referrer_policy(_js.active_document_id()), 0u));
+                to_fetch.back().report = {}; // that is for the import itself
                 to_fetch.back().policy.csp = redirect_csp(csp, RequestDestination::Script, {}, false);
             }
         }
@@ -1481,7 +1499,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         if (script || worker) {
             out = page_request(u, worker ? RequestDestination::Worker : RequestDestination::Script, worker ? RequestMode::SameOrigin : module ? RequestMode::Cors : RequestMode::NoCors,
-                               client, client_referrer_policy(req.client_document));
+                               client, client_referrer_policy(req.client_document), req.document);
+            if (req.worker) out.report = {}; // the timeline of a Worker does not show requests
             if (worker) out.policy.credentials = CredentialsMode::SameOrigin;
             if (req.worker) apply_worker_client(*req.worker, out.policy);
             out.policy.csp = policy;
@@ -2507,6 +2526,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         }
         HttpRequest img_req;
         if (!image_request(scope, trimmed, img_node, false, img_req)) return false;
+        if (!img_node) img_req.report.initiator = "img";
         const Url& u = img_req.url;
         std::string ukey = u.str();
         auto it2 = images.find(ukey);
@@ -2567,6 +2587,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     });
     _js.set_user_agent(_http.user_agent());
     if (!_tabs.empty()) _js.set_session(_tabs[static_cast<size_t>(_active_tab)].session);
+    _js.set_resource_log(_resources = std::make_shared<ResourceLog>());
     _js.attach(_doc.get(), _current_url.str(),
                static_cast<int>(std::round(_layout_w)),
                static_cast<int>(std::round(_layout_h)),
@@ -3023,7 +3044,7 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
         std::string k = u.str();
         if (!seen_res.insert(k).second) return false;
         const RequestMode mode = cors ? RequestMode::Cors : RequestMode::NoCors;
-        HttpRequest req = page_request(u, dest, mode, client, referrer_policy_or(extract_attr(attrs, "referrerpolicy"), referrer_policy));
+        HttpRequest req = page_request(u, dest, mode, client, referrer_policy_or(extract_attr(attrs, "referrerpolicy"), referrer_policy), 0u);
         req.policy.csp = redirect_csp(csp, dest);
         bool has_crossorigin = false;
         const std::string_view crossorigin = extract_attr(attrs, "crossorigin", &has_crossorigin);
@@ -4005,6 +4026,7 @@ bool Browser::add_with_imports(const std::vector<std::string>& keys, const Resou
                 }
                 if (!get(found) && !_failed_sheet_urls.count(url.str())) {
                     if (!sheet->base_url.empty()) req.policy.referrer = sheet->base_url;
+                    req.report.initiator = "css";
                     requests.push_back(std::move(req));
                     wanted.push_back({found, url.str(), around(*sheet)});
                 }
@@ -4241,7 +4263,7 @@ bool Browser::scoped_request(const ResourceScope& scope, Url url, RequestDestina
     const DocumentCsp& csp = scope.doc ? csp_of(*scope.doc) : csp_of(0u);
     csp.upgrade(url);
     if (!is_url_allowed_from(client, url) || !is_pna_allowed(client, url) || is_tracker_host(url.host)) return false;
-    req = scope.frame ? page_request(url, dest, mode, client, client_referrer_policy(scope.client)) : page_request(url, dest, mode);
+    req = scope.frame ? page_request(url, dest, mode, client, client_referrer_policy(scope.client), scope.doc ? static_cast<uint32_t>(scope.doc->root->id) : 0u) : page_request(url, dest, mode);
     return csp_admits(csp, req);
 }
 
@@ -4259,7 +4281,8 @@ static std::string_view object_image(const Node& n) {
 
 bool Browser::image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req) {
     if (!scoped_request(scope, Url::resolve(scope.base, raw), RequestDestination::Image, RequestMode::NoCors, req)) return false;
-    if (img) req.policy.referrer_policy = element_referrer_policy(*img, req.policy.referrer_policy);
+    if (img) req.policy.referrer_policy = element_referrer_policy(*img, req.policy.referrer_policy), req.report.initiator = img->tag;
+    else req.report.initiator = "css";
     if (img) apply_crossorigin(req.policy, img->has_attr("crossorigin"), img->attr("crossorigin"));
     else if (mask) apply_crossorigin(req.policy, true, "");
     return true;
@@ -7185,7 +7208,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
                 if (is_css && (!node->has_attr("media") || eval_media_query(node->attr("media"), menv))) {
                     Url cu = Url::resolve(ibase, node->attr("href"));
                     if (is_url_allowed_from(client, cu) && !is_tracker_host(cu.host)) {
-                        HttpRequest req = page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, element_referrer_policy(*node, client_referrer_policy(client_id)));
+                        HttpRequest req = page_request(cu, RequestDestination::Style, RequestMode::NoCors, client, element_referrer_policy(*node, client_referrer_policy(client_id)), static_cast<uint32_t>(iframe_node->iframe_doc->root->id));
                         if (!csp_admits(req, *node)) return true;
                         std::string ustr = req.url.str();
                         if (const SheetRules* changed = node->changed_sheet(node->attr("href"))) {
@@ -7307,7 +7330,7 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
             if (!allow_remote && (su.scheme == "http" || su.scheme == "https")) continue;
             if (is_url_allowed_from(client, su) && !is_tracker_host(su.host)) {
                 HttpRequest req = page_request(su, RequestDestination::Script, s.is_module ? RequestMode::Cors : RequestMode::NoCors, client,
-                                               element_referrer_policy(*sc, client_referrer_policy(client_id)));
+                                               element_referrer_policy(*sc, client_referrer_policy(client_id)), static_cast<uint32_t>(doc->root->id));
                 if (!csp_admits(req, *sc)) continue;
                 script_urls[sc->id] = req.url.str();
                 sc_reqs.push_back(std::move(req));
@@ -7623,7 +7646,7 @@ void Browser::collect_frames(FrameHost& host, int64_t deadline, bool allow_remot
         for (PendingFrame& item : host.pending) {
             if (!item.need_fetch || item.navigated || (item.priority >= 2) != hidden) continue;
             reqs.push_back(page_request(item.url, RequestDestination::Iframe, RequestMode::Navigate, client,
-                                        element_referrer_policy(*item.node, client_referrer_policy(scope.client))));
+                                        element_referrer_policy(*item.node, client_referrer_policy(scope.client)), host.doc ? static_cast<uint32_t>(host.doc->root->id) : 0u));
             reqs.back().policy.csp = redirect_csp(csp_of(*item.node), RequestDestination::Iframe);
             frames.push_back(&item);
         }
@@ -8003,7 +8026,7 @@ void Browser::load_media_element(NodeRef node, std::string_view override_src, bo
     const uint32_t client_id = node_document_id(*node);
     const Url& client = client_url(client_id);
     HttpRequest req = page_request(Url::resolve(base, raw), node->tag == "audio" ? RequestDestination::Audio : RequestDestination::Video, RequestMode::NoCors,
-                                   client, client_referrer_policy(client_id));
+                                   client, client_referrer_policy(client_id), node->owner_doc && node->owner_doc != _doc.get() ? static_cast<uint32_t>(node->owner_doc->root->id) : 0u);
     const Url& u = req.url;
     const std::string ustr = u.str();
     // HTML 4.8.11.5: a <source> that fails hands over to the next one
