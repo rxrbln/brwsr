@@ -168,6 +168,51 @@ void test_user_activation() {
                  "UserActivation constructor:0c hasBeenActive:gec isActive:gec|TypeError|[object UserActivation]|TypeError|DataCloneError"));
 }
 
+void test_media_session() {
+    Page p("https://example.com/");
+    CHECK(p.says("say(() => shape(MediaSession)); say(() => shape(MediaMetadata)); say(() => shape(ChapterInformation)); say(() => new MediaSession); say(() => new ChapterInformation); say(() => structuredClone(new MediaMetadata));"
+                 "say(() => navigator.mediaSession === navigator.mediaSession && [navigator.mediaSession, navigator.mediaSession.metadata, navigator.mediaSession.playbackState])",
+                 "MediaSession constructor:0c metadata:gsec playbackState:gsec setActionHandler:2ec setCameraActive:1ec setMicrophoneActive:1ec setPositionState:0ec setScreenshareActive:1ec|"
+                 "MediaMetadata album:gsec artist:gsec artwork:gsec chapterInfo:gec constructor:0c title:gsec|ChapterInformation artwork:gec constructor:0c startTime:gec title:gec|TypeError|TypeError|DataCloneError|[object MediaSession],,none"));
+    CHECK(p.says("const s = navigator.mediaSession; say(() => { s.playbackState = 'x'; const a = s.playbackState; s.playbackState = 'playing'; return [a, s.playbackState]; }); for (const v of [5, {}]) say(() => { s.metadata = v; }); say(() => { s.metadata = undefined; return s.metadata; });"
+                 "for (const a of [['play', () => {}], ['voiceactivity', null], ['play', undefined], ['bogus', null], ['play', 5], ['play']]) say(() => s.setActionHandler(...a))",
+                 "none,playing|TypeError|TypeError|null|undefined|undefined|undefined|TypeError|TypeError|TypeError"));
+    CHECK(p.says("say(() => { const m = new MediaMetadata({ title: 't', artist: 5, artwork: [{ src: 'a.png', sizes: '1x1' }] }); navigator.mediaSession.metadata = m; const l = [navigator.mediaSession.metadata === m, m.title, m.artist, m.album, JSON.stringify(m.artwork), Object.isFrozen(m.artwork), Object.isFrozen(m.artwork[0]), m.chapterInfo.length];"
+                 "m.album = null; m.artwork = []; return [...l, m.album, m.artwork.length]; }); say(() => { const c = new MediaMetadata({ chapterInfo: [{ title: 'a', startTime: 3, artwork: [{ src: 'b' }] }] }).chapterInfo; return [c.length, c[0].title, c[0].startTime, c[0].artwork[0].src, Object.isFrozen(c)]; });"
+                 "for (const v of [{ artwork: [{ src: 'http://[' }] }, { artwork: [{}] }, { artwork: 5 }, 5]) say(() => new MediaMetadata(v)); say(() => new MediaMetadata(null).title === '')",
+                 "true,t,5,,[{\"sizes\":\"1x1\",\"src\":\"https://example.com/a.png\",\"type\":\"\"}],true,true,0,null,0|1,a,3,https://example.com/b,true|TypeError|TypeError|TypeError|TypeError|true"));
+    CHECK(p.says("for (const v of [undefined, {}, { duration: 5 }, { duration: Infinity }, { duration: 5, playbackRate: -1 }, { duration: 5, position: undefined }, { position: 1 }, { duration: -1 }, { duration: NaN }, { duration: 5, position: 6 }, { duration: 5, position: -1 }, { duration: 5, playbackRate: 0 }])"
+                 "say(() => navigator.mediaSession.setPositionState(v)); say(() => navigator.mediaSession.setMicrophoneActive(true)); say(() => navigator.mediaSession.setCameraActive())",
+                 "undefined|undefined|undefined|undefined|undefined|undefined|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|undefined|TypeError"));
+}
+
+void test_media_capabilities() {
+    Page p("https://example.com/");
+    p.js.eval("var v = { contentType: 'video/mp4; codecs=\"avc1.42E01E\"', width: 640, height: 360, bitrate: 1e6, framerate: 30 }, dec = async (x) => { const r = await navigator.mediaCapabilities.decodingInfo(x); return [+r.supported, +r.smooth, +r.powerEfficient, r.keySystemAccess === null].join(' '); },"
+              "file = (o) => say(() => dec({ type: 'file', video: { ...v, ...o } })); 0");
+    CHECK(p.says("say(() => shape(MediaCapabilities)); file({}); say(() => dec({ type: 'file', audio: { contentType: 'audio/mpeg' } })); say(() => dec({ type: 'media-source', audio: { contentType: 'audio/mp4; codecs=\"mp4a.40.2\"', channels: 2 }, video: v }));"
+                 "file({ width: 7680, height: 4320, framerate: 240 }); file({ contentType: 'video/mp4; codecs=\"bogus\"' }); file({ contentType: 'video/webm; codecs=\"vp8\"' }); file({ contentType: 'video/mp4' }); file({ contentType: 'video/mp4; codecs=\"avc1.42E01E,mp4a.40.2\"' });"
+                 "file({ colorGamut: 'rec2020', transferFunction: 'pq' }); say(() => dec({ type: 'webrtc', video: { ...v, contentType: 'video/VP8' } })); say(() => dec({ type: 'file', video: v, keySystemConfiguration: { keySystem: 'x.y' } }))",
+                 "MediaCapabilities constructor:0c decodingInfo:1ec encodingInfo:1ec|1 1 0 true|1 1 1 true|1 1 0 true|1 0 0 true|0 0 0 true|0 0 0 true|0 0 0 true|0 0 0 true|0 0 0 true|0 0 0 true|0 0 0 true"));
+    CHECK(p.says("for (const x of [undefined, {}, { video: v }, { type: 'file' }, { type: 'x', video: v }, { type: 'file', video: { contentType: v.contentType } }]) say(() => dec(x)); say(() => navigator.mediaCapabilities.decodingInfo());"
+                 "for (const o of [{ framerate: 0 }, { framerate: Infinity }, { framerate: '30000/1001' }, { contentType: 'nonsense' }, { contentType: 'audio/mpeg' }, { contentType: v.contentType + '; x=y' }]) file(o); say(() => navigator.mediaCapabilities.encodingInfo({ type: 'file', video: v }))",
+                 "TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError|TypeError"));
+    CHECK(p.says("say(() => navigator.mediaCapabilities.decodingInfo({ type: 'file', video: { ...v, width: '640', x: 1 } }).then((r) => JSON.stringify(r.configuration.video)));"
+                 "{ const w = new Worker(URL.createObjectURL(new Blob(['navigator.mediaCapabilities.decodingInfo({ type: \"file\", audio: { contentType: \"audio/mpeg\" } }).then((r) => postMessage([r.supported, typeof navigator.mediaSession, typeof navigator.vibrate, typeof navigator.getGamepads, typeof navigator.wakeLock].join()))']))); w.onmessage = (e) => said.push(e.data); }",
+                 "{\"bitrate\":1000000,\"contentType\":\"video/mp4; codecs=\\\"avc1.42E01E\\\"\",\"framerate\":30,\"height\":360,\"width\":640}|true,undefined,undefined,undefined,undefined"));
+}
+
+void test_missing_devices() {
+    Page p("https://example.com/");
+    CHECK(p.says("say(() => JSON.stringify(navigator.getGamepads())); for (const a of [[200], [[100, 50]], ['x'], [{}], [Symbol()], []]) say(() => navigator.vibrate(...a)); say(() => shape(WakeLock)); say(() => new WakeLock);"
+                 "say(() => navigator.wakeLock.request()); say(() => navigator.wakeLock.request('screen')); say(() => navigator.wakeLock.request('x')); say(() => navigator.permissions.query({ name: 'screen-wake-lock' }).then((s) => s.state))",
+                 "[]|false|false|false|false|TypeError|TypeError|WakeLock constructor:0c request:0ec|TypeError|NotAllowedError|NotAllowedError|TypeError|denied"));
+    p.js.note_user_activation(*p.doc);
+    CHECK(p.says("for (const a of [[200], [[]], [0]]) say(() => navigator.vibrate(...a))", "true|true|true"));
+    Page open("http://example.com/");
+    CHECK(open.says("say(() => ['wakeLock', 'mediaSession', 'mediaCapabilities', 'vibrate'].map((k) => typeof navigator[k]))", "undefined,object,object,function"));
+}
+
 } // namespace
 
 void run_navigator_tests() {
@@ -175,4 +220,7 @@ void run_navigator_tests() {
     test_storage_manager();
     test_credentials();
     test_user_activation();
+    test_media_session();
+    test_media_capabilities();
+    test_missing_devices();
 }

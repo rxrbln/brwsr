@@ -9762,8 +9762,8 @@ R"JS(
   const _navPlugins = [];
   const _navMimeTypes = [];
   // Nobody is asked: what the browser can not do is denied
-  const _permissionStates = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', 'persistent-storage': 'denied', 'window-management': 'denied' };
-  for (const name of ['camera', 'microphone', 'clipboard-read', 'clipboard-write', 'storage-access', 'screen-wake-lock', 'background-sync', 'accelerometer', 'gyroscope', 'magnetometer'])
+  const _permissionStates = { geolocation: 'denied', notifications: 'denied', push: 'denied', midi: 'denied', 'persistent-storage': 'denied', 'screen-wake-lock': 'denied', 'window-management': 'denied' };
+  for (const name of ['camera', 'microphone', 'clipboard-read', 'clipboard-write', 'storage-access', 'background-sync', 'accelerometer', 'gyroscope', 'magnetometer'])
     _permissionStates[name] = 'granted';
   class PermissionStatus extends G.EventTarget {
     constructor(name, state) {
@@ -9897,6 +9897,7 @@ R"JS(
   Navigator.prototype.javaEnabled = function() { return false; };
 )JS"
 #include "navigator.js.h"
+#include "navigator_media.js.h"
 R"JS(
   G.navigator = Object.create(Navigator.prototype);
 
@@ -13858,7 +13859,7 @@ R"JS(
       return e;
     });
     for (const c of [G.EventTarget, G.Event, G.Node, G.Request, G.Response, G.Headers, G.FormData, G.Range, G.Selection, G.Location, G.History,
-                     G.Navigator, G.StorageManager, G.UserActivation, G.CredentialsContainer, G.Credential, G.CSSStyleSheet, G.CSSStyleDeclaration, G.NodeList, G.HTMLCollection]) _H.__brwsr_cloneable(c, null);
+                     G.Navigator, G.StorageManager, G.UserActivation, G.CredentialsContainer, G.Credential, G.MediaSession, G.MediaMetadata, G.ChapterInformation, G.MediaCapabilities, G.WakeLock, G.CSSStyleSheet, G.CSSStyleDeclaration, G.NodeList, G.HTMLCollection]) _H.__brwsr_cloneable(c, null);
     regLazy(0, ['CanvasGradient', 'CanvasPattern', 'CanvasRenderingContext2D', 'Path2D', 'ImageBitmap', 'createImageBitmap', 'ImageData', 'OffscreenCanvas', 'OffscreenCanvasRenderingContext2D']);
     regLazy(1, ['WebGLRenderingContext', 'WebGL2RenderingContext', 'WebGLBuffer', 'WebGLShader', 'WebGLProgram', 'WebGLTexture', 'WebGLFramebuffer', 'WebGLRenderbuffer', 'WebGLVertexArrayObject', 'WebGLSampler', 'WebGLSync', 'WebGLQuery', 'WebGLUniformLocation', 'WebGLActiveInfo', 'WebGLShaderPrecisionFormat', 'WebGLContextEvent']);
     regLazy(2, ['Cache', 'CacheStorage', 'ServiceWorker', 'ServiceWorkerRegistration', 'ServiceWorkerContainer', 'caches']);
@@ -23516,6 +23517,9 @@ void init_dom_bindings(DomBridge* b) {
         return MseRegistry::is_type_supported(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_mse_is_supported"));
 
+    set_hook(b, rt, "__brwsr_decodes_smoothly", make_native_fn(rt, [](JSRuntime*, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        return argc && isNum(a[0]) && decodes_smoothly(asNum(a[0])) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_decodes_smoothly"));
     set_hook(b, rt, "__brwsr_can_play_type", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const MediaSupport s = argc < 1 ? MediaSupport::No : play_support(r->toString(a[0]));
         return fromPtr(TAG_STR, r->newString(s == MediaSupport::Probably ? "probably" : s == MediaSupport::Maybe ? "maybe" : ""));
