@@ -3710,13 +3710,14 @@ void test_play_before_data() {
     wav.append(0x1f00, '\x80');
     TestServer srv([&](const std::string& req) {
         if (req.compare(0, 9, "GET /page") == 0)
-            return html("<body><video id=v src='/sound.mp4'></video><video id=l><source src='/gone.mp4'><source src='/sound.mp4'></video><video id=x><source src='/gone.mp4'></video><script>let open = 10;  const say = (name, p) => p.then(() => console.log(name + ' plays'), (e) => console.log(name + ' ' + e.name)).then(() => { if (!--open) console.log('finished'); });"
+            return html("<body><video id=v src='/sound.mp4'></video><video id=l><source src='/gone.mp4'><source src='/sound.mp4'></video><video id=x><source src='/gone.mp4'></video><video id=y><source src='/gone.mp4'></video><script>let open = 11;  const say = (name, p) => p.then(() => console.log(name + ' plays'), (e) => console.log(name + ' ' + e.name)).then(() => { if (!--open) console.log('finished'); });"
                         "for (const n of ['play', 'waiting', 'playing', 'pause']) v.addEventListener(n, () => console.log('v ' + n));"
                         "say('v', v.play()); console.log('v ' + v.paused); v.pause(); say('v2', v.play());"
                         "const n = new Audio(); say('none', n.play()); console.log('none ' + n.paused); setTimeout(() => { n.src = '/sound.wav'; say('later', n.play()); }, 100);"
                         "const m = document.createElement('audio'), ms = new MediaSource(); m.src = URL.createObjectURL(ms); say('source', m.play());"
                         "ms.onsourceopen = () => fetch('/sound.wav').then((r) => r.arrayBuffer()).then((w) => { console.log('source ' + m.readyState); ms.addSourceBuffer('audio/wav').appendBuffer(w); });"
-                        "const g = new Audio('/gone.wav'); say('gone', g.play()); const o = new Audio(); say('stopped', o.play()); o.pause(); say('again', o.play()); o.src = '/sound.wav'; say('list', l.play()); say('empty list', x.play());</script>");
+                        "const g = new Audio('/gone.wav'); say('gone', g.play()); const o = new Audio(); say('stopped', o.play()); o.pause(); say('again', o.play()); o.src = '/sound.wav'; say('list', l.play()); say('one more', x.play()); say('load', y.play());"
+                        "x.firstChild.onerror = () => { x.play().then(() => console.log('also plays')); setTimeout(() => { console.log('x ' + x.networkState + ' ' + x.paused); const s = document.createElement('source'); s.src = '/sound.mp4'; x.append(s); }, 100); }; y.firstChild.onerror = () => { y.firstChild.onerror = null; y.load(); };</script>");
         if (req.compare(0, 10, "GET /sound") == 0) return "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " + std::to_string(wav.size()) + "\r\n\r\n" + wav;
         return std::string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
     });
@@ -3725,7 +3726,7 @@ void test_play_before_data() {
         if (!b.js_engine().available()) return;
         CHECK(b.navigate(srv.url("/page")));
         const std::string got = console_until(b, "\nfinished\n");
-        for (const char* line : {"v false", "v play", "v pause", "v playing", "v2 plays", "none false", "none AbortError", "later plays", "source 0", "source plays", "gone NotSupportedError", "stopped AbortError", "again AbortError", "list plays", "empty list NotSupportedError"}) {
+        for (const char* line : {"v false", "v play", "v pause", "v playing", "v2 plays", "none false", "none AbortError", "later plays", "source 0", "source plays", "gone NotSupportedError", "stopped AbortError", "again AbortError", "list plays", "x 3 false", "one more plays", "also plays", "load AbortError"}) {
             if (!line_in(got, line)) std::fprintf(stderr, "  no \"%s\" in%s\n", line, got.c_str());
             CHECK(line_in(got, line));
         }

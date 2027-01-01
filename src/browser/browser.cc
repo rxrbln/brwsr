@@ -1748,7 +1748,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (!ref || !(mp = ensure_media_player(n))) return {};
             if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
             const bool ok = mp->play() && !mp->play_waiting;
-            const bool failed = !ok && mp->network_state == 3;
+            const bool failed = !ok && mp->network_state == 3 && n->has_attr("src"); // with a list it waits for the next <source>
             if (failed) mp->play_waiting = false;
             mp->sync_node_ui(n);
             if (_doc) _doc->dirty_paint = true;
@@ -8011,8 +8011,10 @@ void Browser::busy_nodes(std::vector<uint32_t>& ids) const {
     for (const auto& kv : _pending_async_scripts) ids.push_back(kv.second.node_id);
     for (const auto& kv : _pending_async_media) ids.push_back(kv.second.node_id);
     for (const auto& kv : _attached_streams) ids.push_back(kv.first);
+    // One whose sources all failed waits for the page to add another
+    const auto no_source = [](const MediaElementPlayer& p) { return p.network_state == 3 && !p.failed_sources.empty() && p.sources_told == p.failed_sources.size(); };
     for (const auto& kv : _media_players)
-        if (kv.second && (!kv.second->paused || kv.second->play_waiting || (kv.second->is_live_stream() && kv.second->ready_state == 0 && kv.second->network_state == 2))) ids.push_back(kv.first);
+        if (kv.second && (!kv.second->paused || (kv.second->play_waiting && !no_source(*kv.second)) || (kv.second->is_live_stream() && kv.second->ready_state == 0 && kv.second->network_state == 2))) ids.push_back(kv.first);
     for (const NodeRef& n : {_dnd.candidate, _dnd.source, _dnd.current_target}) add(n);
     for (const auto& t : _touches) add(t.target);
     for (const NodeRef& n : _script_links) add(n);
@@ -8308,7 +8310,6 @@ bool Browser::tick_media_players(float dt_sec) {
             if (source != n->children.end()) _js.dispatch_event(source->get(), "error");
         }
         if (player && refused) load_media_element(n, {}, !_headless); // a stream: what it has is known late
-        if ((player = player_of(n)) && from_list && player->network_state == 3 && std::exchange(player->play_waiting, false)) _js.settle_play(n, "NotSupportedError");
         if (!(player = player_of(n))) continue;
         const int prev_ready = player->ready_state;
         bool timeupdate = false, ended = false;
