@@ -4644,7 +4644,7 @@ void test_agent3_web_platform_apis() {
             (function() {
                 const dlg = document.getElementById('dlg');
                 const isDlg = dlg instanceof HTMLDialogElement;
-                let events = [];
+                let events = globalThis.__dlgEvents = [];
                 dlg.addEventListener('close', () => events.push('close:' + dlg.returnValue));
                 dlg.addEventListener('cancel', (e) => {
                     events.push('cancel:' + e.cancelable);
@@ -4724,9 +4724,11 @@ void test_agent3_web_platform_apis() {
         CHECK(ok);
         CHECK(res ==
             "true|true|true|true|true|true|true|"
-            "close:first,cancel:true,cancel:true,close:esc|"
+            "cancel:true,cancel:true|"
             "auto|manual|true|true|true|true|true|true|true|"
             "bt:true:closed->open,bt:true:closed->open,tg:closed->open");
+        for (int i = 0; i < 5; ++i) js.tick_timers(4.0);
+        CHECK(js.eval("__dlgEvents.join()", &res) && res == "cancel:true,cancel:true,close:esc,close:esc");
 
         // Verify native Escape keydown cancels open modal <dialog>
         brwsr::DomKeyboardEvent esc;

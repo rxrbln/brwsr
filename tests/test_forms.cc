@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "core/str.h"
 #include "html/form_values.h"
 #include "platform/platform.h"
 
@@ -216,7 +217,10 @@ void test_validity() {
             s.remove_prefix(std::min(s.size(), l.size() + 1));
             return l;
         };
-        const std::string_view g = line(got), w = line(want);
+        // The reference was read from a page, where white space collapses
+        std::string g;
+        for (const auto word : brwsr::split_ws(line(got))) (g += g.empty() ? "" : " ") += word;
+        const std::string_view w = line(want);
         if (g != w) std::fprintf(stderr, "  got:  %.*s\n  want: %.*s\n", static_cast<int>(g.size()), g.data(), static_cast<int>(w.size()), w.data());
         CHECK(g == w);
     }

@@ -276,6 +276,16 @@ std::string email_error(const Node& n, std::string_view value) {
     return error;
 }
 
+bool is_absolute_url(std::string_view s) {
+    const size_t colon = s.find(':');
+    if (colon == std::string_view::npos || !letter_or_digit(s[0]) || digit(s[0])) return false;
+    for (const char c : s.substr(0, colon))
+        if (!letter_or_digit(c) && c != '+' && c != '-' && c != '.') return false;
+    for (const std::string_view hosted : {"http", "https", "ws", "wss", "ftp"})
+        if (ascii_ieq(s.substr(0, colon), hosted)) return Url::parse(s).valid;
+    return true;
+}
+
 size_t utf16_units(std::string_view s) {
     size_t n = 0;
     for (const char c : s) {
@@ -537,7 +547,7 @@ uint16_t validity(const Node& n) {
         }
         if (area) return flags;
         if (type == InputType::Email && !email_error(n, value).empty()) flags |= kTypeMismatch;
-        if (type == InputType::Url && !Url::parse(value).valid) flags |= kTypeMismatch;
+        if (type == InputType::Url && !is_absolute_url(value)) flags |= kTypeMismatch;
         if (const std::string* pattern = n.find_attr_lower("pattern"); pattern && g_pattern_matcher) {
             bool matches = true;
             if (type == InputType::Email && n.has_attr_lower("multiple")) for_each_address(value, [&](std::string_view a) { matches = matches && g_pattern_matcher(*pattern, a); });

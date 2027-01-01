@@ -117,7 +117,7 @@ bool matches_pattern(std::string_view pattern, std::string_view value) {
     return engine.search(value, 0, true, ascii, ascii, groups.data(), host);
 }
 
-bool value_is_attribute(InputType t) { return t == InputType::Hidden || t >= InputType::Submit; }
+bool value_is_attribute(InputType t) { return t == InputType::Hidden || t == InputType::Checkbox || t == InputType::Radio || t >= InputType::Submit; }
 
 // "value" of an <input>, <textarea> or <select>
 std::string script_value(const Node& n) {
@@ -19598,6 +19598,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             if (!n) return fromPtr(TAG_STR, r->newString(""));
             if (n->tag == "input" || n->tag == "textarea" || n->tag == "select")
                 return fromPtr(TAG_STR, r->newString(script_value(*n)));
+            static const std::unordered_set<std::string_view> kValued = {"button", "option", "li", "meter", "progress", "output", "data", "param"};
+            if (!kValued.contains(n->tag)) return JS_UNDEF;
             return fromPtr(TAG_STR, r->newString(n->attr("value")));
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
