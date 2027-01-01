@@ -744,6 +744,7 @@ struct LayoutCtx {
     mutable std::array<FontMruEntry, 8> font_mru{};
     mutable uint8_t font_mru_count = 0;
     mutable bool truncated = false; // stack_low() cut off part of the tree
+    uint32_t laid_out = 0;
     mutable std::unordered_map<FontKey, FontMetrics, FontKeyHash> font_metrics{};
     mutable const std::pair<const FontKey, FontMetrics>* last_metrics = nullptr;
     float page_x = 0.0f, page_y = 0.0f; // how far the page is scrolled
@@ -7563,6 +7564,7 @@ struct LayoutCtx {
         const StyleRef& shared = shared_style(node);
         const ComputedStyle& st = *shared;
         if (st.display == Display::None) return nullptr;
+        ++laid_out;
 
         auto box = std::make_unique<LayoutBox>();
         box->node = node;
@@ -9388,6 +9390,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         };
         finalize_box(*root_box);
         root_box->truncated = ctx.truncated;
+        root_box->laid_out = ctx.laid_out;
     }
     return root_box;
 }

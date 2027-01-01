@@ -139,6 +139,25 @@ void test_rare_parts() {
     CHECK(q["o"].pseudos->first_letter && !q["b"].pseudos->first_letter && q["c"].pseudos.same(ComputedStyle().pseudos));
 }
 
+// What a change costs, by the number of elements that are laid out again
+void test_layout_counters() {
+    Browser b(800, 600, true);
+    b.load_html("<!doctype html><body><div id=a>one</div><div>two</div><p>three<iframe srcdoc='<p>x<p>y'></iframe>", Url::parse("https://builtin.test/"));
+    b.update();
+    const auto count = [&](const char* script) {
+        const Browser::LayoutStats was = b.layout_stats();
+        CHECK(b.js_engine().eval(script));
+        b.update();
+        return std::make_pair(b.layout_stats().layouts - was.layouts, b.layout_stats().elements - was.elements);
+    };
+    using Cost = std::pair<uint64_t, uint64_t>;
+    const uint64_t page = b.layout_root()->laid_out;
+    CHECK(page == 6);
+    CHECK(count("a.offsetWidth; a.style.color = 'red'; a.offsetWidth") == Cost(0, 0));
+    CHECK(count("a.style.width = '50px'") == Cost(1, page));
+    CHECK(count("for (const w of [60, 70, 80]) { a.style.width = w + 'px'; a.offsetWidth; a.offsetHeight }") == Cost(3, 3 * page));
+}
+
 // A box and the map have one style together, until one of them changes it
 void test_shared_styles() {
     Styled p("p { color: red; margin: 1px } #g { display: grid; grid-template-columns: repeat(auto-fill, 100px) }",
@@ -10572,6 +10591,7 @@ void run_css_tests() {
     test_scope_pseudo();
     test_font_lists_by_text();
     test_rare_parts();
+    test_layout_counters();
     test_shared_styles();
     test_all_keyword();
     test_space_after_nothing();

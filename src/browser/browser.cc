@@ -3355,19 +3355,26 @@ void Browser::preload_html_subresources(std::string_view html, const Node* frame
     }
 }
 
+std::unique_ptr<LayoutBox> Browser::make_layout(const Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h) {
+    auto root = compute_layout(doc, styles, _fonts, images, w, h);
+    ++_layout_stats.layouts;
+    if (root) _layout_stats.elements += root->laid_out;
+    return root;
+}
+
 void Browser::layout_page() {
     _doc->skips_far = _doc->has_auto_content;
     _doc->page_x = _scroll_x;
     _doc->page_y = _scroll_y;
     do {
-        _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+        _layout = make_layout(*_doc, _styles, _images, _layout_w, _layout_h);
         // Every round settles one more level of nested containers
         for (size_t round = 0; _layout && update_containers(*_doc, *_layout, _fresh_containers) && round <= _doc->containers.size(); ++round) {
             recompute_styles();
-            _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+            _layout = make_layout(*_doc, _styles, _images, _layout_w, _layout_h);
         }
     } while (show_near_content());
-    if (snap_after_layout()) _layout = compute_layout(*_doc, _styles, _fonts, _images, _layout_w, _layout_h);
+    if (snap_after_layout()) _layout = make_layout(*_doc, _styles, _images, _layout_w, _layout_h);
     _fresh_containers = false;
     _marked_svgs.clear();
     _svg_users = nullptr;
@@ -3376,11 +3383,11 @@ void Browser::layout_page() {
 
 void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) {
     doc.page_y = st.scroll_y;
-    st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
+    st.layout = make_layout(doc, st.styles, st.images, env.vw, env.vh);
     bool fresh = false;
     for (size_t round = 0; st.layout && update_containers(doc, *st.layout, fresh) && round <= doc.containers.size(); ++round) {
         restyle_frame(doc, st, env, fresh);
-        st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
+        st.layout = make_layout(doc, st.styles, st.images, env.vw, env.vh);
     }
     _js.layout_changed();
 }

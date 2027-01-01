@@ -347,6 +347,8 @@ public:
     const TileCache& tile_cache() const { return _tiles; }
     const Document* document() const { return _doc.get(); }
     const LayoutBox* layout_root() const { return _layout.get(); }
+    struct LayoutStats { uint64_t layouts = 0, elements = 0; }; // of the page and its frames; elements count each time
+    const LayoutStats& layout_stats() const { return _layout_stats; }
     const LayoutBox* frame_layout(const Node& frame) const {
         const auto it = _iframes.find(frame.id);
         return it != _iframes.end() ? it->second.layout.get() : nullptr;
@@ -535,6 +537,7 @@ private:
     // After a restyle: starts and ends animations and transitions; true if children got other values from them
     bool settle_animations(const StyleScope& at, const OldStyles& before, OldStyles& shown_before, std::vector<Node*>& roots, bool all, Recolored& recolored);
     // Lays out; what is in query containers gets the styles for their new sizes (CSS Containment 3)
+    std::unique_ptr<LayoutBox> make_layout(const Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h);
     void layout_page();
     void layout_frame(Document& doc, IframeState& st, const MediaEnv& env);
     bool _fresh_containers = false; // their content has no transitions from the styles before
@@ -1049,6 +1052,7 @@ private:
     bool _image_events_due = false;
     float _last_lazy_check_scroll_y = 0.0f;
     std::unique_ptr<LayoutBox> _layout;
+    LayoutStats _layout_stats;
     std::shared_ptr<DisplayList> _page_dl = std::make_shared<DisplayList>();
     std::shared_ptr<DisplayList> _paint_seen; // by note_first_paint()
     bool _first_paint = false, _first_content = false;
