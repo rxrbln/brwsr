@@ -253,8 +253,8 @@ std::string filter(const FilterOp& op, Color current) {
     switch (op.kind) {
     case FilterOp::Kind::Blur: return name + px(op.amount) + ")";
     case FilterOp::Kind::HueRotate: return name + number(op.amount) + "deg)";
-    case FilterOp::Kind::DropShadow: // the blur is twice the sigma
-        return name + css_color_text(op.current_color ? current : op.color) + " " + px(op.dx) + " " + px(op.dy) + " " + px(op.amount * 2.0f) + ")";
+    case FilterOp::Kind::DropShadow:
+        return name + css_color_text(op.current_color ? current : op.color) + " " + px(op.dx) + " " + px(op.dy) + " " + px(op.amount) + ")";
     default: return name + number(op.amount) + ")";
     }
 }

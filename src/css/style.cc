@@ -450,7 +450,7 @@ bool parse_filter_list(std::string_view val, FilterList& out, Color current_colo
             if (n < 2 || len[2] < 0.0f) return false;
             op.dx = len[0];
             op.dy = len[1];
-            op.amount = len[2] * 0.5f; // blur radius to sigma, as for box-shadow
+            op.amount = len[2]; // other than for box-shadow the sigma itself, Filter Effects 5
         } else {
             const Func* f = nullptr;
             for (const Func& k : kFuncs) if (ascii_ieq(name, k.name)) f = &k;

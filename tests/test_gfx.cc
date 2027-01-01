@@ -520,6 +520,10 @@ void test_layers() {
     CHECK(q.is(120, 670, 0, 0, 255) && q.is(160, 700, 255, 0, 0) && q.is(110, 655, 0, 0, 255));
     CHECK(q.is(425, 25, 127, 127, 255) && q.is(475, 75, 255, 127, 127));
 
+    // The third length of drop-shadow() is the sigma, not twice as much as for box-shadow
+    Page d(R"HTML(<div style="position:absolute;left:40px;top:40px;width:60px;height:60px;background:#1060c8;filter:drop-shadow(20px 20px 8px #000)"></div>)HTML");
+    CHECK(d.is(114, 90, 61, 61, 61, 4) && d.is(126, 90, 204, 204, 204, 4));
+
     // Invalid lists are ignored as a whole.
     Page v(R"HTML(<div style="filter:invert(1);filter:invert(1) blur(-1px);width:50px;height:50px;background:#fff"></div>
         <div style="filter:invert(1);filter:none;width:50px;height:50px;background:#f00"></div>)HTML");
