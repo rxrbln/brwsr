@@ -1535,6 +1535,11 @@ void Document::mark_resources_dirty() {
     dirty_paint = true;
 }
 
+bool is_css_style(const Node& n) {
+    const std::string_view type = n.tag == "style" ? n.attr("type") : std::string_view();
+    return n.tag == "style" && (type.empty() || ascii_ieq(type, "text/css"));
+}
+
 bool Sandbox::allows(std::string_view token) const {
     if (!active) return true;
     for (std::string_view t : split_ws(tokens))

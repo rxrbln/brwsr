@@ -454,6 +454,8 @@ private:
     // False = some are not there yet, because `fetch` was not allowed
     using SheetMap = std::unordered_map<std::string, Stylesheet>;
     bool add_with_imports(const std::vector<std::string>& keys, const ResourceScope& scope, const MediaEnv& env, SheetMap* own, bool fetch, std::vector<Stylesheet>& out);
+    bool sync_shadow_sheets(const ResourceScope& scope, const MediaEnv& env, bool fetch); // false = some are not there yet
+    size_t fire_sheet_events(Document& doc, size_t& seen); // load and error of <link> and <style>; `seen` is the state of the sheets at the last call
     bool scoped_request(const ResourceScope& scope, Url url, RequestDestination dest, RequestMode mode, HttpRequest& req);
     bool image_request(const ResourceScope& scope, std::string_view raw, const Node* img, bool mask, HttpRequest& req);
     void attach_images(const ResourceScope& scope);
@@ -857,6 +859,7 @@ private:
         std::vector<Stylesheet> sheets;
         std::vector<std::string> loaded_sheet_keys;
         bool sheets_synced = false;
+        size_t sheet_events_seen = 0;
         bool load_event = false; // a blank document with an address fires it once
         bool retry_truncated_layout = false; // see _retry_truncated_layout
         bool scroll_to_fragment = false;     // at the next layout
@@ -1029,7 +1032,8 @@ private:
     std::shared_ptr<BgHistoryWriter> _bg_history = std::make_shared<BgHistoryWriter>();
 
     std::unordered_set<std::string> _seen_module_urls;
-    std::unordered_set<uint32_t>    _fired_links;
+    std::unordered_map<uint32_t, size_t> _fired_sheets; // by node id, with a hash of the source
+    size_t _sheet_events_seen = 0;
     std::unordered_set<std::string> _failed_sheet_urls;
     std::unordered_set<std::string> _prefetched_modulepreload_urls;
     std::unordered_set<std::string> _attempted_image_keys;

@@ -28385,7 +28385,7 @@ bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view eve
     rt.setObjProp(ev, br.pid_ev_type, fromPtr(TAG_STR, rt.newString(event_type)));
     rt.setObjProp(ev, br.pid_ev_bubbles, bubbles ? JS_TRUE : JS_FALSE);
     rt.setObjProp(ev, br.pid_ev_cancelable, scroll ? JS_FALSE : JS_TRUE);
-    rt.setObjProp(ev, br.pid_ev_composed, JS_TRUE);
+    rt.setObjProp(ev, br.pid_ev_composed, JS_FALSE);
     rt.setObjProp(ev, br.pid_ev_defaultPrevented, JS_FALSE);
     rt.setObjProp(ev, br.pid_ev_target, JS_NULL);
     rt.setObjProp(ev, br.pid_ev_currentTarget, JS_NULL);
@@ -28927,7 +28927,6 @@ bool JsEngine::dispatch_animation_event(Node* target, std::string_view event_typ
             rt.setObjProp(ev, rt.internProp(transition ? "propertyName" : "animationName"), fromPtr(TAG_STR, rt.newString(name)));
             rt.setObjProp(ev, rt.internProp("elapsedTime"), fromNum(std::round(elapsed * 1e6) / 1e6));
             rt.setObjProp(ev, br.pid_ev_cancelable, JS_FALSE);
-            rt.setObjProp(ev, br.pid_ev_composed, JS_FALSE);
             rt.setObjProp(ev, rt.internProp("pseudoElement"), fromPtr(TAG_STR, rt.newString(pseudo)));
         });
     });

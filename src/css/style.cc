@@ -4930,8 +4930,15 @@ void collect_shadow_styles(const Node* host, ShadowSheetStore& cache, const Medi
     walk_nodes(sroot, false, [&](const Node* n) {
         if (n == sroot) return true;
         if (!n->is_element()) return false;
-        if (n->tag == "style") { add_css(n->text_content()); return false; }
-        return n->tag != "template";
+        if (const auto it = cache.loaded.find(n->id); it != cache.loaded.end()) {
+            for (const auto& sheet : it->second.sheets) {
+                if (deps) deps->add_shadow_sheet(*sheet);
+                out_sheets.push_back(sheet.get());
+            }
+        } else if (is_css_style(*n) && (!n->has_attr("media") || eval_media_query(n->attr("media"), env))) {
+            add_css(n->text_content());
+        }
+        return n->tag != "template" && n->tag != "style";
     });
     for (const auto& css : host->shadow_css) add_css(css);
 }

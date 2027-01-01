@@ -7194,6 +7194,37 @@ void test_import_layers() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// @import and <link> in the document, in frames and in shadow trees, and the events of their elements
+void test_sheets_of_all_trees() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><script>window.o=[];const T=document;T.addEventListener('load',e=>o.push('+'+e.target.id),true);T.addEventListener('error',e=>o.push('-'+e.target.id),true)</script><style id=m1>@import "data:text/css,p{color:rgb(1,2,3)}";@import "data:text/css,p{top:1px}" print;p{left:3px}</style><style id=m2></style><style id=m3 type=text/x>p{color:red}</style><style id=m4>@import "file:///none.css";</style>
+<p id=p>p</p><x-a id=h1></x-a><x-a id=h2></x-a><x-a id=h3><template shadowrootmode=open><link rel=stylesheet href="data:text/css,p{color:rgb(4,5,6)}"><p>x</p></template></x-a><x-a id=h4></x-a>
+<iframe id=f srcdoc="<!DOCTYPE html><script>window.seen=[];document.addEventListener('load',e=>seen.push('+'+e.target.id),true)</script><style id=s>@import 'data:text/css,p{color:rgb(7,8,9)}';p{left:4px}</style><link id=l rel=stylesheet href='data:text/css,p{top:5px}'><p id=p>p</p>"></iframe>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_(((()=>{const S=(h,t)=>h.attachShadow({mode:'open'}).innerHTML=t;S(h1,'<style>@import "data:text/css,p{color:rgb(10,11,12)}p{left:1px}";p{left:6px}</style><p>x</p>');
+S(h2,'<link rel=stylesheet href="data:text/css,@import %22data:text/css,p{color:rgb(13,14,15)}%22;p{left:7px}"><link rel=stylesheet media=print href="data:text/css,p{left:8px}"><style media=print>p{left:8px}</style><p>x</p>');
+S(h4,'<style>p{left:9px}</style><link rel=stylesheet href="data:text/css,p{left:10px}"><style>p{color:rgb(1,1,1)}</style><p>x</p>');
+const d=f.contentDocument,s=d.createElement('style');s.id='late';s.textContent='@import "data:text/css,p{bottom:11px}";';d.body.append(s);
+const k=document.createElement('style');k.id='k';k.textContent='u{}';document.head.append(k)})(),0))_", &got, &e);
+    const std::string_view want = R"_(rgb(1, 2, 3) 3px auto auto
+rgb(10, 11, 12) 6px auto auto
+rgb(13, 14, 15) 7px auto auto
+rgb(4, 5, 6) auto auto auto
+rgb(1, 1, 1) 10px auto auto
+rgb(7, 8, 9) 4px 5px 11px
++m1,+m2,-m4,+k
++s,+l,+late)_";
+    for (int i = 0; i < 10 && got != want; ++i) {
+        b.tick_frame(false, 0.05f);
+        b.update();
+        b.js_engine().eval(R"_(((()=>{const G=e=>{const c=e.ownerDocument.defaultView.getComputedStyle(e);return [c.color,c.left,c.top,c.bottom].join(' ')};const r=[G(p),...[h1,h2,h3,h4].map(h=>G(h.shadowRoot.querySelector('p'))),G(f.contentDocument.getElementById('p'))];
+r.push(o.filter(x=>x!='+f'&&x!='-f').join(),f.contentWindow.seen.join());return r.join('\n')})()))_", &got, &e);
+    }
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7510,6 +7541,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_sheets_of_all_trees();
     test_import_layers();
     test_border_image_values();
     test_elliptical_radius_values();

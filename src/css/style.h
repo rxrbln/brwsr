@@ -809,6 +809,10 @@ struct StyleRuleCache {
 struct ShadowSheetStore {
     MediaEnv env; // that they were parsed for
     std::unordered_map<std::string, std::shared_ptr<const Stylesheet>> sheets;
+    // Of each <link>, and each <style> with @import, by its node id: what Browser has loaded for it
+    struct Loaded { std::string key; std::vector<std::shared_ptr<const Stylesheet>> sheets; };
+    std::unordered_map<uint32_t, Loaded> loaded;
+    MediaEnv loaded_env;
 };
 // The sheets of the shadow tree of `host` in their order, valid until the next restyle
 std::vector<const Stylesheet*> shadow_tree_sheets(const Document& doc, const Node* host, const MediaEnv& env);

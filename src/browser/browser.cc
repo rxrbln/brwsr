@@ -1359,7 +1359,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _tiles.clear();
     _seen_module_urls.clear();
     _fonts.cancel_font_loads();
-    _fired_links.clear();
+    _fired_sheets.clear();
+    _sheet_events_seen = 0;
     _failed_sheet_urls.clear();
     _prefetched_modulepreload_urls.clear();
     _attempted_image_keys.clear();
@@ -3779,6 +3780,7 @@ bool Browser::sync_stylesheets() {
     _doc->stylesheets_dirty = false;
     _sheets_synced = true;
     const MediaEnv menv = media_env();
+    if (!sync_shadow_sheets(resource_scope(0u), menv, _initial_load_done || initial_load_elapsed_ms() < kInitialLoadTotalBudgetMs)) _sheets_synced = false;
 
     const std::string doc_base_str = base_url().str();
     auto fnv1a_key = [&doc_base_str](const char* prefix, std::string_view s) -> std::string {
@@ -3804,7 +3806,7 @@ bool Browser::sync_stylesheets() {
         if (node->is_element()) {
             // HTML5 §4.12.2 / §4.12.3: inert <template> and <noscript> (when scripting is active)
             if (node->tag == "noscript" || node->tag == "template") return false;
-            if (node->tag == "style" && !node->has_attr("disabled")) {
+            if (is_css_style(*node) && !node->has_attr("disabled")) {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
                     if (!csp_of(*node).allows_inline("style-src-elem", _js.element_nonce(*node), txt)) {
@@ -3936,6 +3938,7 @@ bool Browser::add_with_imports(const std::vector<std::string>& keys, const Resou
                 if (!url.valid || !seen.insert(found).second) continue;
                 HttpRequest req;
                 if (!scoped_request(scope, url, RequestDestination::Style, RequestMode::NoCors, req)) {
+                    _failed_sheet_urls.insert(url.str());
                     refused.insert(std::move(found));
                     continue;
                 }
@@ -3995,6 +3998,147 @@ bool Browser::add_with_imports(const std::vector<std::string>& keys, const Resou
     };
     for (const std::string& key : keys) add(key, {});
     return complete;
+}
+
+static bool may_import(std::string_view css) {
+    for (size_t at = css.find('@'); at != std::string_view::npos; at = css.find('@', at + 1))
+        if (ascii_istarts_with(css.substr(at), "@import")) return true;
+    return false;
+}
+
+// CSS Scoping 3: the linked and imported sheets of the shadow trees in a document
+bool Browser::sync_shadow_sheets(const ResourceScope& scope, const MediaEnv& env, bool fetch) {
+    std::vector<const Node*> found;
+    walk_nodes(scope.doc->root.get(), true, [&](const Node* host) {
+        if (!host->shadow_root) return;
+        walk_nodes(host->shadow_root.get(), false, [&](const Node* n) {
+            if (!n->is_element()) return true;
+            if (n->tag == "noscript" || n->tag == "template") return false;
+            if ((n->tag == "link" || is_css_style(*n)) && !n->has_attr("disabled") && (!n->has_attr("media") || eval_media_query(n->attr("media"), env))) found.push_back(n);
+            return true;
+        });
+    }, false);
+    std::shared_ptr<ShadowSheetStore>& store = scope.doc->shadow_sheet_store;
+    if (found.empty() && (!store || store->loaded.empty())) return true;
+    if (!store) store = std::make_shared<ShadowSheetStore>();
+    const MediaEnv& was = store->loaded_env;
+    std::unordered_map<std::string, std::vector<std::shared_ptr<const Stylesheet>>> ready; // what an unchanged key had
+    if (was.vw == env.vw && was.vh == env.vh && was.dpr == env.dpr && was.coarse_pointer == env.coarse_pointer)
+        for (auto& [id, loaded] : store->loaded) ready.try_emplace(loaded.key, loaded.sheets);
+    store->loaded.clear();
+    store->loaded_env = env;
+
+    SheetMap parsed;
+    std::vector<HttpRequest> requests;
+    std::vector<std::string> keys;    // of the requests
+    std::vector<std::string> missing; // to be put together
+    const auto want = [&](const Node& n, std::string key) {
+        const bool fresh = !ready.count(key) && std::find(missing.begin(), missing.end(), key) == missing.end();
+        if (fresh) missing.push_back(key);
+        store->loaded[n.id].key = std::move(key);
+        return fresh;
+    };
+    for (const Node* n : found) {
+        if (n->tag == "style") {
+            const std::string text = n->text_content();
+            if (!may_import(text)) continue;
+            std::string key = "style:" + text;
+            if (want(*n, key)) parsed.try_emplace(std::move(key), parse_css(text, env, scope.base.str()));
+            continue;
+        }
+        const std::vector<std::string_view> rel = split_ws(n->attr("rel"));
+        if (!n->has_attr("href") || std::none_of(rel.begin(), rel.end(), [](std::string_view word) { return ascii_ieq(word, "stylesheet"); })) continue;
+        HttpRequest req;
+        const Url url = Url::resolve(scope.base, n->attr("href"));
+        if (!url.valid || !scoped_request(scope, url, RequestDestination::Style, RequestMode::NoCors, req)) {
+            _failed_sheet_urls.insert(url.str());
+            continue;
+        }
+        req.policy.referrer_policy = element_referrer_policy(*n, req.policy.referrer_policy);
+        apply_crossorigin(req.policy, n->has_attr("crossorigin"), n->attr("crossorigin"));
+        std::string key = sheet_key(req.url.str(), scope.doc->encoding);
+        if (!want(*n, key)) continue;
+        requests.push_back(std::move(req));
+        keys.push_back(std::move(key));
+    }
+    bool complete = requests.empty() || fetch;
+    if (!requests.empty() && fetch) {
+        const FetchedMap fetched = fetch_resources(requests, 8);
+        std::vector<SheetFile> files;
+        for (size_t i = 0; i < requests.size(); ++i) {
+            const auto it = fetched.find(requests[i].url.str());
+            const HttpResponse* res = it == fetched.end() ? nullptr : it->second.get();
+            if (res && res->ok()) files.push_back({keys[i], (res->final_url.valid ? res->final_url : requests[i].url).str(), res, scope.doc->encoding, {}});
+            else _failed_sheet_urls.insert(requests[i].url.str());
+        }
+        parse_sheets(files, env);
+        for (SheetFile& file : files) parsed.insert_or_assign(file.key, std::move(file.parsed));
+    }
+    for (const std::string& key : missing) {
+        std::vector<Stylesheet> sheets;
+        complete = add_with_imports({key}, scope, env, &parsed, fetch, sheets) && complete;
+        auto& list = ready[key];
+        for (Stylesheet& sheet : sheets) list.push_back(std::make_shared<const Stylesheet>(std::move(sheet)));
+    }
+    for (auto& [id, loaded] : store->loaded) loaded.sheets = ready[loaded.key];
+    if (!missing.empty()) scope.doc->dirty_style = true;
+    if (!complete) store->loaded_env.vw = -1.0f; // all of them again with the next call
+    return complete;
+}
+
+// HTML 4.2.4 and 4.2.6: a new or changed sheet is there, or it is not
+size_t Browser::fire_sheet_events(Document& doc, size_t& seen) {
+    if (std::exchange(seen, doc.stylesheets_dirty.count() + 1) == doc.stylesheets_dirty.count() + 1) return 0;
+    struct Event { NodeRef node; bool sheet; };
+    std::vector<Event> events;
+    walk_nodes(doc.root.get(), true, [&](Node* n) {
+        if (!n->is_element()) return true;
+        if (n->tag == "noscript" || n->tag == "template") return false;
+        bool sheet = is_css_style(*n), other = false;
+        size_t source = 0;
+        if (sheet) {
+            source = std::hash<std::string>{}(n->text_content());
+        } else if (n->tag == "link" && n->has_attr("href") && !n->has_attr("disabled")) {
+            for (const std::string_view word : split_ws(n->attr("rel"))) {
+                sheet = sheet || ascii_ieq(word, "stylesheet");
+                other = other || ascii_ieq(word, "preload") || ascii_ieq(word, "modulepreload");
+            }
+            source = std::hash<std::string>{}(std::string(n->attr("href")));
+        }
+        if (!sheet && !other) return true;
+        const auto [it, fresh] = _fired_sheets.try_emplace(n->id, source);
+        if (fresh || std::exchange(it->second, source) != source) events.push_back({n, sheet});
+        return true;
+    }, false);
+    if (events.empty()) return 0;
+    const uint32_t frame = resource_scope(doc.root.get()).frame;
+    const auto sync = [&] {
+        if (!frame) {
+            if (sync_stylesheets() && _doc) _doc->mark_dirty();
+        } else if (const auto it = _iframes.find(frame); it != _iframes.end() && _doc) {
+            if (Node* n = _doc->find_by_node_id(frame)) sync_iframe_stylesheets(n, it->second, mono_ms() + 2000);
+        }
+    };
+    sync();
+    const auto failed = [&](const Node& n) { // also if a file that it imports is missing
+        const ResourceScope scope = resource_scope(&n);
+        const Url& client = scope.frame ? client_url(scope.client) : _current_url;
+        if (n.tag == "link") {
+            const Url url = Url::resolve(scope.base, n.attr("href"));
+            return !is_url_allowed_from(client, url) || is_tracker_host(url.host) || _failed_sheet_urls.count(url.str()) > 0;
+        }
+        const std::string text = n.text_content();
+        if (!may_import(text)) return false;
+        const Stylesheet sheet = parse_css(text, scope.env, scope.base.str());
+        return std::any_of(sheet.imports.begin(), sheet.imports.end(), [&](const SheetImport& import) { return _failed_sheet_urls.count(import.url) > 0; });
+    };
+    for (const Event& event : events) {
+        if (!event.node) continue;
+        _js.dispatch_event(event.node, event.sheet && failed(*event.node) ? "error" : "load");
+        if (has_pending_navigation() || !_doc) return events.size();
+    }
+    sync();
+    return events.size();
 }
 
 Browser::ResourceScope Browser::resource_scope(uint32_t frame) {
@@ -5193,22 +5337,9 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
         std::vector<HttpRequest> phase1_reqs;
         std::vector<HttpRequest> phase2_reqs;
         size_t ext_count = 0;
-        std::vector<NodeRef> onload_links;
+        size_t events = 0;
         bool hit_batch_limit = false;
 
-        if (!blocking_only) walk_nodes(root, false, [&](Node* node) {
-            if (node->is_element()) {
-                if (node->tag == "noscript" || node->tag == "template") return false;
-                if (node->tag == "link" && node->has_attr("href")) {
-                    std::string rel = ascii_lower(node->attr("rel"));
-                    bool is_loadable_link = (rel.find("stylesheet") != std::string::npos) ||
-                                            (rel.find("preload") != std::string::npos);
-                    if (is_loadable_link && _fired_links.insert(node->id).second)
-                        onload_links.push_back(node);
-                }
-            }
-            return true;
-        });
         const auto scripts = take_scripts(*_doc, blocking_only);
         if (blocking_only && sync_stylesheets()) _doc->mark_dirty(); // those before a script block it
         for (size_t si = 0; si < scripts.size(); ++si) {
@@ -5292,29 +5423,10 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
             }
         }
 
-        if (!onload_links.empty()) {
-            if (sync_stylesheets() && _doc) _doc->mark_dirty();
-            for (const NodeRef& lnk : onload_links) {
-                bool failed_css = false;
-                if (lnk && lnk->has_attr("href")) {
-                    std::string rel = ascii_lower(lnk->attr("rel"));
-                    bool is_css = false;
-                    for (auto tok : split_ws(rel)) if (tok == "stylesheet") { is_css = true; break; }
-                    if (is_css) {
-                        Url cu = Url::resolve(base_url(), lnk->attr("href"));
-                        if (!is_url_allowed_from(_current_url, cu) || is_tracker_host(cu.host) ||
-                            _failed_sheet_urls.count(cu.str())) {
-                            failed_css = true;
-                        }
-                    }
-                }
-                _js.dispatch_event(lnk, failed_css ? "error" : "load");
-            }
-            if (sync_stylesheets() && _doc) _doc->mark_dirty();
-        }
+        if (!blocking_only) events = fire_sheet_events(*_doc, _sheet_events_seen);
 
         if (!_initial_load_done && initial_load_elapsed_ms() >= kInitialLoadScriptBudgetMs) {
-            return RoundResult{onload_links.size(), false};
+            return RoundResult{events, false};
         }
 
         // Preserve document order within each HTML5 §4.12.1.1 execution phase.
@@ -5414,7 +5526,7 @@ void Browser::run_scripts(Node* root, bool blocking_only) {
         if (!hit_batch_limit && !has_pending_navigation()) end_parsing();
         exec_phase(1u, phase1_reqs);
         exec_phase(2u, phase2_reqs);
-        return RoundResult{ran + onload_links.size(), hit_batch_limit};
+        return RoundResult{ran + events, hit_batch_limit};
     };
 
     // Execute initial document scripts, then bounded rounds of remaining / dynamically inserted <script>s
@@ -6760,6 +6872,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
 
     const MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device()};
     const Url& ibase = st.base_url.valid ? st.base_url : st.url;
+    if (!sync_shadow_sheets(resource_scope(iframe_node->id), menv, deadline_ms <= 0 || mono_ms() < deadline_ms)) st.sheets_synced = false;
     const std::string doc_base_str = base_url().str();
     auto fnv1a_key = [&doc_base_str](const char* prefix, std::string_view s) -> std::string {
         uint64_t h = 14695981039346656037ULL;
@@ -6785,7 +6898,7 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
     walk_nodes(sdoc->root.get(), false, [&](Node* node) {
         if (node->is_element()) {
             if (node->tag == "noscript" || node->tag == "template") return false;
-            if (node->tag == "style" && !node->has_attr("disabled")) {
+            if (is_css_style(*node) && !node->has_attr("disabled")) {
                 if (!node->has_attr("media") || eval_media_query(node->attr("media"), menv)) {
                     std::string txt = node->text_content();
                     if (!csp_of(*node).allows_inline("style-src-elem", _js.element_nonce(*node), txt)) return true;
@@ -6844,6 +6957,8 @@ bool Browser::sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_
             if (it != css_res.end() && it->second && it->second->ok() && !it->second->body.empty()) {
                 std::string eff_base = it->second->final_url.valid ? it->second->final_url.str() : slot.text_or_url;
                 parsed.try_emplace(slot.key, parse_sheet(*it->second, sdoc->encoding, menv, eff_base));
+            } else if (it != css_res.end() && !(it->second && it->second->ok())) {
+                _failed_sheet_urls.insert(slot.text_or_url);
             }
         }
     }
@@ -6884,7 +6999,16 @@ size_t Browser::run_iframe_scripts(uint32_t iframe_nid, int64_t deadline_ms, boo
         const Url iframe_base_url = sit0->second.base_url.valid ? sit0->second.base_url : sit0->second.url;
 
         const std::shared_ptr<Document> doc = cur_n->iframe_doc;
+        size_t events = 0;
+        if (!blocking_only) {
+            size_t seen = sit0->second.sheet_events_seen;
+            events = fire_sheet_events(*doc, seen);
+            sit0 = _iframes.find(iframe_nid);
+            if (sit0 == _iframes.end() || sit0->second.doc_keepalive != doc) break; // a handler has taken it away
+            sit0->second.sheet_events_seen = seen;
+        }
         auto scripts = take_scripts(*doc, blocking_only);
+        if (scripts.empty() && events) continue;
         if (scripts.empty()) break;
 
         // HTML5 §4.12.1.1: classic scripts first, then defer/module, then async

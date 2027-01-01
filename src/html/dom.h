@@ -532,6 +532,8 @@ std::vector<NodeRef> node_path(Node* leaf);
 // Only nodes where it changes restyle what depends on them.
 void move_path_state(std::vector<NodeRef>& path, std::vector<NodeRef> to, StyleState state);
 
+bool is_css_style(const Node& n); // a <style> whose type is CSS
+
 // Preorder walk of an inclusive subtree without recursion. `f(Node*)` may return false to skip
 // the node's descendants; `deep` also enters shadow roots and, with `templates`, template content.
 template <class N, class F>
