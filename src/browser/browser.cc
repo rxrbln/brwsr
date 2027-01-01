@@ -8517,38 +8517,8 @@ bool parse_hex_rgb(std::string_view hex, Color& out) {
     return true;
 }
 
-size_t next_letter(std::string_view s, size_t pos) {
-    const char* p = s.data() + pos;
-    utf8::take_wtf(p, s.data() + s.size());
-    return static_cast<size_t>(p - s.data());
-}
-
-// Bytes to go on in the text of a run and in the text it was made from; both 0 where they differ
-struct RunStep {
-    size_t run = 0, text = 0;
-};
-
-// The next character of `text`, which `run` has as it is or, after text-transform, as one or several letters
-RunStep same_letters(std::string_view run, size_t ri, std::string_view text, size_t ti) {
-    if (ri >= run.size() || ti >= text.size()) return {};
-    const auto rc = static_cast<uint8_t>(run[ri]), tc = static_cast<uint8_t>(text[ti]);
-    if (rc < 0x80 && tc < 0x80) return ascii_ieq(run.substr(ri, 1), text.substr(ti, 1)) ? RunStep{1, 1} : RunStep{};
-    const char *t = text.data() + ti, *r = run.data() + ri, *const end = run.data() + run.size();
-    utf8::take_wtf(t, text.data() + text.size());
-    const std::string_view one = text.substr(ti, static_cast<size_t>(t - text.data()) - ti);
-    if (run.substr(ri).starts_with(one)) return {one.size(), one.size()};
-    const std::string want = utf8::folded(one);
-    for (std::string got; r < end && got.size() < want.size();) {
-        const char* from = r;
-        utf8::take_wtf(r, end);
-        got += utf8::folded({from, static_cast<size_t>(r - from)});
-        if (got == want) return {static_cast<size_t>(r - run.data()) - ri, one.size()};
-    }
-    return {};
-}
-
-RunStep same_text(std::string_view run, size_t ri, std::string_view text, size_t ti) {
-    if (const RunStep step = same_letters(run, ri, text, ti); step.run) return step;
+LetterStep same_text(std::string_view run, size_t ri, std::string_view text, size_t ti) {
+    if (const LetterStep step = same_letters(run, ri, text, ti); step.run) return step;
     if (run[ri] != ' ' || !is_ascii_space(text[ti])) return {};
     size_t to = ti;
     while (to < text.size() && is_ascii_space(text[to])) ++to;
@@ -8558,7 +8528,7 @@ RunStep same_text(std::string_view run, size_t ri, std::string_view text, size_t
 // Goes through both texts until one has reached its place
 void walk_run(std::string_view run, std::string_view text, size_t& ri, size_t& ti, size_t run_to, size_t text_to) {
     while (ri < run_to && ti < text_to) {
-        const RunStep step = same_text(run, ri, text, ti);
+        const LetterStep step = same_text(run, ri, text, ti);
         if (step.run) ri += step.run, ti += step.text;
         else if (is_ascii_space(text[ti])) ++ti;
         else ri = next_letter(run, ri), ti = next_letter(text, ti);
@@ -8733,7 +8703,7 @@ void Browser::collect_mapped_text_runs(std::vector<MappedTextRun>& out, const No
                         size_t r1 = r0;
                         size_t t1 = t0;
                         while (r1 < run.text.size() && t1 < nt.size()) {
-                            if (const RunStep step = same_text(run.text, r1, nt, t1); step.run) r1 += step.run, t1 += step.text;
+                            if (const LetterStep step = same_text(run.text, r1, nt, t1); step.run) r1 += step.run, t1 += step.text;
                             else if (is_ascii_space(nt[t1]) && r1 > r0 && run.text[r1 - 1] == ' ') ++t1;
                             else break;
                         }
@@ -10552,13 +10522,8 @@ bool Browser::edit_field(NodeRef field, size_t from, size_t to, std::string_view
     const DomInputEvent event{std::string(text), input_type};
     if (!_js.dispatch_input_event(field, "beforeinput", event) || !field) return false;
     std::string value = field->get_control_value();
-    const auto character = [&](size_t at) { // the page may have changed the value
-        at = std::min(at, value.size());
-        while (at > 0 && at < value.size() && (static_cast<unsigned char>(value[at]) & 0xC0) == 0x80) --at;
-        return at;
-    };
-    from = character(from);
-    to = std::max(from, character(to));
+    from = utf8::start(value.data(), value.size(), from); // the page may have changed the value
+    to = std::max(from, utf8::start(value.data(), value.size(), to));
     std::string insert;
     for (size_t i = 0; i < text.size(); ++i) {
         if (text[i] == '\r' && i + 1 < text.size() && text[i + 1] == '\n') continue;

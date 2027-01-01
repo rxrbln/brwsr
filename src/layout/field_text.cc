@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "layout/field_text.h"
 
-#include "abi/utf8.h"
 #include "core/text.h"
 #include "core/str.h"
 #include "html/form_values.h"
@@ -22,12 +21,12 @@ FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fon
     if (!many) top = std::floor((_caret_h - line_h) * 0.5f);
     _indent = _st.text_indent.resolve(width, _st.font_size, _st.font_size, 0.0f, 0.0f);
     placeholder = _value.empty();
-    const bool masked = !placeholder && field.tag == "input" && input_type(field) == InputType::Password;
+    _masked = !placeholder && field.tag == "input" && input_type(field) == InputType::Password;
     if (placeholder) shown = std::string(field.attr("placeholder"));
-    else if (!masked) shown = _value;
+    else if (!_masked) shown = _value;
     else for (size_t i = 0; i < _value.size(); i = next_grapheme(_value, i)) shown += "\xE2\x80\xA2";
     if (placeholder && !many) shown.erase(std::remove_if(shown.begin(), shown.end(), [](char c) { return c == '\n' || c == '\r'; }), shown.end());
-    if (!masked) shown = apply_text_transform(std::move(shown), _st.text_transform);
+    if (!_masked) shown = apply_text_transform(std::move(shown), _st.text_transform);
     _changed = !placeholder && shown != _value;
 
     const bool wraps = many && _st.white_space != WhiteSpace::Pre && _st.white_space != WhiteSpace::NoWrap && !ascii_ieq(field.attr("wrap"), "off");
@@ -121,15 +120,29 @@ static size_t same_place(std::string_view from, size_t at, std::string_view to) 
     return j;
 }
 
+// Goes through `shown`, in capital or small letters, and the value until one has reached its place
+std::pair<size_t, size_t> FieldText::walk(size_t shown_to, size_t value_to) const {
+    size_t s = 0, v = 0;
+    while (s < shown_to && v < value_to) {
+        LetterStep step = same_letters(shown, s, _value, v);
+        if (!step.run) step = {next_letter(shown, s) - s, next_letter(_value, v) - v};
+        s += step.run, v += step.text;
+    }
+    return {s, v};
+}
+
 size_t FieldText::in_shown(size_t pos) const {
     pos = std::min(pos, _value.size());
     if (placeholder) return 0;
-    return _changed ? same_place(_value, pos, shown) : pos;
+    if (!_changed) return pos;
+    return _masked ? same_place(_value, pos, shown) : walk(shown.size(), pos).first;
 }
 
 size_t FieldText::in_value(size_t pos) const {
     if (placeholder) return 0;
-    return _changed ? same_place(shown, pos, _value) : std::min(pos, _value.size());
+    pos = std::min(pos, shown.size());
+    if (!_changed) return pos;
+    return _masked ? same_place(shown, pos, _value) : walk(pos, _value.size()).second;
 }
 
 // The place where a line was wrapped belongs to the next line

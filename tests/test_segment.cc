@@ -5,6 +5,7 @@
 #include "browser/browser.h"
 #include "core/text.h"
 
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <string_view>
@@ -144,6 +145,53 @@ void test_case_in_page() {
     b.toggle_bookmark();
 }
 
+// A field in capitals shows more letters than its value has
+void test_case_in_field() {
+    Browser b(800, 600, true);
+    b.load_html("<style>body{margin:0}input{display:block;width:300px;font:20px monospace;padding:0;border:0;text-transform:uppercase}</style>"
+                "<input id=i value='äß ŉb'>", Url::parse("http://127.0.0.1:1/page"));
+    const auto eval = [&](const char* script) {
+        std::string out;
+        b.js_engine().eval(script, &out);
+        return out;
+    };
+    const auto marks = [&] {
+        const LayoutBox::FieldMarks* found = nullptr;
+        const auto walk = [&](const auto& self, const LayoutBox* box) -> void {
+            if (box->marks) found = box->marks.get();
+            for (const auto& child : box->children) self(self, child.get());
+        };
+        b.update();
+        if (const LayoutBox* root = b.layout_root()) walk(walk, root);
+        return found;
+    };
+    check(__LINE__, shown_text(b), "ÄSS ʼNB");
+    eval("i.focus()");
+    const auto caret = [&](int at) {
+        eval(("i.setSelectionRange(" + std::to_string(at) + "," + std::to_string(at) + ")").c_str());
+        const auto* m = marks();
+        return m ? m->caret.x : -1.0f;
+    };
+    const float ch = caret(1) - caret(0), last = caret(5) - caret(4);
+    CHECK(ch > 1.0f && std::fabs(caret(2) - 3 * ch) < 1.0f && std::fabs(caret(3) - 4 * ch) < 1.0f && std::fabs(last - ch) < 1.0f);
+    eval("i.setSelectionRange(1, 2)");
+    const auto* m = marks();
+    CHECK(m && m->selected.size() == 1 && std::fabs(m->selected[0].x - ch) < 1.0f && std::fabs(m->selected[0].w - 2 * ch) < 1.0f);
+    const auto click = [&](float x) {
+        for (const EventType type : {EventType::MouseDown, EventType::MouseUp}) {
+            InputEvent ev{};
+            ev.type = type;
+            ev.x = static_cast<int>(x), ev.y = static_cast<int>(b.chrome_height()) + 10;
+            ev.buttons_mask = type == EventType::MouseDown;
+            b.handle_event(ev);
+        }
+        return eval("String(i.selectionStart)");
+    };
+    check(__LINE__, click(3 * ch + 1), "2");
+    check(__LINE__, click(4 * ch + 1), "3");
+    check(__LINE__, click(200), "5");
+}
+
 void test_offsets() {
     const std::string text = "aя€😀b";
     CHECK(utf16_length(text) == 6 && utf16_offset(text, 0) == 0 && utf16_offset(text, 3) == 2 && utf16_offset(text, 10) == 5 && utf16_offset(text, 99) == 6);
@@ -199,6 +247,7 @@ void run_segment_tests() {
     test_editing();
     test_case();
     test_case_in_page();
+    test_case_in_field();
     test_offsets();
     test_offsets_in_page();
 }

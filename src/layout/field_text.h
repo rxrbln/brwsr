@@ -9,6 +9,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace brwsr {
@@ -52,13 +53,14 @@ private:
     float from_start(const Line& line, size_t to) const { return measure(line.from, to, line.from == 0 ? _indent : 0.0f); }
     size_t in_shown(size_t pos) const;
     size_t in_value(size_t pos) const;
+    std::pair<size_t, size_t> walk(size_t shown_to, size_t value_to) const;
     void wrap(size_t from, size_t to, float width);
 
     std::string _value;
     const ComputedStyle& _st;
     FontEngine& _fonts;
     float _caret_h = 0.0f, _indent = 0.0f, _empty_x = 0.0f; // _empty_x: of the caret without a value
-    bool _changed = false; // `shown` is not the value: marks, text-transform
+    bool _changed = false, _masked = false; // `shown` is not the value: text-transform or the marks of a password
 };
 
 } // namespace brwsr
