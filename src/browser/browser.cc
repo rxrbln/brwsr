@@ -4088,12 +4088,22 @@ void Browser::collect_svg_files(const ResourceScope& scope) {
             wanted.emplace_back(key, std::move(req));
         return nullptr;
     };
+    const std::string own = client_url(scope.frame).str();
     walk_nodes(scope.doc->root.get(), true, [&](Node* n) {
         if (!n->is_element()) return true;
         if (n->tag == "noscript" || n->tag == "template") return false;
         if (n->tag == "svg") if (const auto st = scope.styles->find(n); st != scope.styles->end() && st->second.display == Display::None) return false;
         if (n->tag != "use") return true;
-        auto file = find(scope.base, svg_href(n));
+        const std::string_view href = svg_href(n);
+        const Url url = !href.empty() && href[0] != '#' && href.find('#') != std::string_view::npos ? Url::resolve(scope.base, href) : Url{};
+        if (url.valid && (scope.frame ? url.str().substr(0, url.str().find('#')) == own.substr(0, own.find('#')) : same_document(url))) {
+            if (!is_own_page(n)) {
+                n->media_image = svg_own_page();
+                scope.doc->dirty_layout = true;
+            }
+            return true;
+        }
+        auto file = find(scope.base, href);
         if (file != n->media_image) scope.doc->dirty_layout = true;
         n->media_image = std::move(file);
         return true;

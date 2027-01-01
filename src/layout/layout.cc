@@ -151,6 +151,7 @@ bool is_svg_href(std::string_view name) { return ascii_ieq(name, "href") || asci
 struct SvgRef {
     std::shared_ptr<const Image> file;
     std::string id;
+    bool own_page = false; // named by its address
 
     const SvgDocument* doc() const { return file ? file->svg_doc.get() : nullptr; }
     const Node* target(const Document* page) const {
@@ -158,12 +159,19 @@ struct SvgRef {
     }
 };
 
+std::string own_page_id(const Node* use) {
+    const std::string_view href = svg_href(use);
+    return Url::percent_decode(href.substr(std::min(href.size(), href.find('#') + 1)));
+}
+
 // Those of one element, which is in `file` or in the page
 void collect_svg_refs(const Node* n, const std::shared_ptr<const Image>& file, std::vector<SvgRef>& refs) {
     if (auto other = svg_file_of(n, file ? file->svg_doc.get() : nullptr)) {
         const std::string_view href = svg_href(n);
         const size_t hash = href.find('#');
         refs.push_back({std::move(other), hash == std::string_view::npos ? std::string() : Url::percent_decode(href.substr(hash + 1))});
+    } else if (!file && is_own_page(n)) {
+        refs.push_back({nullptr, own_page_id(n), true});
     }
     for_each_svg_property(n, [&](const std::string& name, const std::string& text) {
         if (!is_svg_href(name)) return for_each_url_id(text, [&](size_t at, size_t len) { refs.push_back({file, text.substr(at, len)}); });
@@ -221,7 +229,7 @@ uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, bool* files = null
     bool keep = hash_svg_tree(svg, nullptr, vars, h, refs, seen);
     for (size_t i = 0; i < refs.size(); ++i) {
         const SvgRef ref = refs[i]; // the list grows
-        if (files && ref.file) *files = true;
+        if (files && (ref.file || ref.own_page)) *files = true;
         const Node* target = ref.target(svg->owner_doc);
         if (targets && target && !ref.file) targets->insert(target);
         if (target && seen.insert(target).second) keep = hash_svg_tree(target, ref.file, vars, h, refs, seen) && in_svg(target) && keep;
@@ -489,6 +497,8 @@ private:
                 const size_t hash = href.find('#');
                 const std::string to = '#' + name_of(other->svg_doc.get(), hash == std::string_view::npos ? std::string() : Url::percent_decode(href.substr(hash + 1)));
                 for (auto& [name, value] : dst->attrs) if (is_svg_href(name)) value = to;
+            } else if (!in && is_own_page(src)) {
+                for (auto& [name, value] : dst->attrs) if (is_svg_href(name)) value = '#' + own_page_id(src);
             }
             if (as) dst->set_attr("id", *as);
             if (const std::string_view id = dst->id_attr(); !id.empty()) _names.emplace(id);

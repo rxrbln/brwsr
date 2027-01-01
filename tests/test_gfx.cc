@@ -3054,7 +3054,7 @@ void test_use_of_files() {
                 if (const int x = static_cast<int>(i) * 50; !is(x + 10, 20, cases[i].left) || !is(x + 30, 20, cases[i].right)) return false;
             return true;
         };
-        auto value = [&](const char* js) {
+        auto value = [&](const std::string& js) {
             std::string out, err;
             b.js_engine().eval(js, &out, &err);
             return out;
@@ -3074,6 +3074,14 @@ void test_use_of_files() {
         CHECK(run([&] { return is(10, 20, none); }));
         b.load_html("<!doctype html><body style='margin:0'><iframe style='border:0;width:800px;height:100px;display:block' src=frame.html></iframe>", at);
         CHECK(run(shown));
+        // The address of the page itself, also with another base and after a change of the reference
+        const std::string here = own.origin + "/dir/page.html?a=1", svg = "<svg style='position:absolute;top:0;left:", use = "px' width=40 height=40><use width=40 height=40 href='";
+        b.load_html("<!doctype html><base href='/else/'><body style='margin:0'><svg width=0 height=0><symbol id='a b' viewBox='0 0 1 1'><rect width=1 height=1 fill='#0a0'/></symbol>"
+                    "<symbol id=s viewBox='0 0 1 1'><rect width=1 height=1 fill='#04c'/></symbol></svg>" + svg + "0" + use + here + "#s'/></svg>" + svg + "50" + use + "../dir/page.html?a=1#a%20b'/></svg>" +
+                    svg + "100" + use + "page.html#s'/></svg>" + svg + "150" + use + here + "#none'/></svg>", Url::parse(here + "#top"));
+        CHECK(run([&] { return is(20, 20, 0x0044cc) && is(70, 20, 0x00aa00) && is(120, 20, none) && is(170, 20, none); }));
+        value("document.querySelectorAll('use')[0].setAttribute('href', '" + here + "#a b'); document.querySelectorAll('use')[1].setAttribute('href', '#s')");
+        CHECK(run([&] { return is(20, 20, 0x00aa00) && is(70, 20, 0x0044cc); }));
         b.load_html("<!doctype html><body style='margin:0'><div id=h></div><script>h.attachShadow({mode: 'open'}).innerHTML = "
                     "'<svg style=\"display:block\" width=40 height=40><use href=\"icons.svg#styled\" width=40 height=40 /></svg>'</script>", at);
         CHECK(run([&] { return is(20, 20, 0x00aa00); }));
