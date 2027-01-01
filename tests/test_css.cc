@@ -97,6 +97,20 @@ void test_scope_pseudo() {
     CHECK(is("for (let k = 0; k < 4; k++) for (const e of u.querySelectorAll(':scope > *')) u.append(e.cloneNode(true)); u.children.length + ' ' + u.querySelectorAll('path').length", "32 16"));
 }
 
+// Equal texts of font-family give one list
+void test_font_lists_by_text() {
+    Styled p("", "<p id=a style='font-family: Foo, \"Bar Baz\", serif'>x<p id=b style='font-family: Foo, \"Bar Baz\", serif'>y<p id=c style='font-family: Foo, serif'>z<p id=d style='font-family: Foo, 1x'>w");
+    CHECK(p["a"].font_families && p["a"].font_families == p["b"].font_families && p["a"].font_families != p["c"].font_families);
+    CHECK(p["a"].font_families->names == std::vector<std::string>({"foo", "bar baz"}) && p["a"].font_families->text == "Foo, \"Bar Baz\", serif");
+    CHECK(p["c"].font_family == FontFamily::Serif && p["d"].font_families != p["c"].font_families);
+    FontFamily g = FontFamily::Mono;
+    std::shared_ptr<const FontFamilyList> list = p["a"].font_families;
+    for (int i = 0; i < 2; ++i) parse_css_font_family("Foo,, Bar", g, list); // invalid: nothing changes, the second time too
+    CHECK(g == FontFamily::Mono && list == p["a"].font_families);
+    parse_css_font_family("sans-serif", g, list);
+    CHECK(g == FontFamily::Sans && !list);
+}
+
 // Groups of properties that copies of a style share until one of them changes
 void test_rare_parts() {
     ComputedStyle a;
@@ -10556,6 +10570,7 @@ void test_ancestor_filter() {
 void run_css_tests() {
     test_math_functions();
     test_scope_pseudo();
+    test_font_lists_by_text();
     test_rare_parts();
     test_shared_styles();
     test_all_keyword();

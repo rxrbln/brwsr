@@ -675,11 +675,6 @@ bool parse_strict_int(std::string_view s, int& out) {
 // Memory that expanding var() and repeat() may add during one restyle, beyond the size of the CSS itself.
 struct ExpansionBudget {
     size_t bytes = 64u << 20;
-    struct ParsedFont {
-        FontFamily generic = FontFamily::Sans;
-        std::shared_ptr<const FontFamilyList> stack;
-    };
-    std::unordered_map<std::string, ParsedFont> font_family_cache;
     bool take(size_t n) {
         if (n > bytes) return false;
         bytes -= n;
@@ -4595,23 +4590,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::FontStyle:
         st.font_italic = ascii_ieq(val, "italic") || ascii_ieq(val, "oblique");
         break;
-    case PropId::FontFamily: {
-        if (budget) {
-            std::string key(val);
-            auto it = budget->font_family_cache.find(key);
-            if (it != budget->font_family_cache.end()) {
-                st.font_family = it->second.generic;
-                st.font_families = it->second.stack;
-            } else {
-                parse_css_font_family(val, st.font_family, st.font_families);
-                if (budget->font_family_cache.size() < 256)
-                    budget->font_family_cache.emplace(std::move(key), ExpansionBudget::ParsedFont{st.font_family, st.font_families});
-            }
-        } else {
-            parse_css_font_family(val, st.font_family, st.font_families);
-        }
+    case PropId::FontFamily:
+        parse_css_font_family(val, st.font_family, st.font_families);
         break;
-    }
     case PropId::LineHeight: {
         set_line_height(st, val, fp, root_font, vw, vh);
         break;
@@ -8389,8 +8370,6 @@ std::string family_list_text(const std::vector<FamilyName>& families) {
 }
 } // namespace
 
-bool is_font_family_list(std::string_view val) { return !family_names(val).empty(); }
-
 std::string font_family_list_text(std::string_view val) { return family_list_text(family_names(val)); }
 
 std::string font_face_family(std::string_view val) {
@@ -8416,10 +8395,18 @@ bool parse_css_dimension(std::string_view val, float font_px, float vw, float vh
     return true;
 }
 
-void parse_css_font_family(std::string_view val, FontFamily& out_generic,
-                           std::shared_ptr<const FontFamilyList>& out_stack) {
+namespace {
+// What a value of font-family gives
+struct ParsedFamilies {
+    bool valid = false, named = false;
+    FontFamily generic{};
+    std::shared_ptr<const FontFamilyList> stack;
+};
+
+ParsedFamilies parse_families(std::string_view val) {
+    ParsedFamilies out;
     const std::vector<FamilyName> families = family_names(val);
-    if (families.empty()) return;
+    if (families.empty()) return out;
     std::string text = family_list_text(families);
     std::vector<std::string> names;
     auto add = [&](std::string name) { if (std::find(names.begin(), names.end(), name) == names.end()) names.push_back(std::move(name)); };
@@ -8439,16 +8426,46 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
     // The family after the list: the last one if it is generic, or else the standard font
     FontFamily last{};
     const bool has_generic = !names.empty() && is_generic_font_name(names.back(), last);
-    if (!names.empty()) out_generic = has_generic ? last : FontFamily::Serif;
+    if (!names.empty()) out.generic = has_generic ? last : FontFamily::Serif;
+    out.valid = true;
+    out.named = !names.empty();
     if (has_generic && (names.size() > 1 || text.find('-') == std::string::npos || ascii_ieq(text, "sans-serif"))) names.pop_back();
 
-    if (names.empty()) {
-        out_stack.reset();
-    } else {
+    if (!names.empty()) {
         auto list = std::make_shared<FontFamilyList>(*make_font_family_list(std::move(names), has_generic));
         list->text = std::move(text);
-        out_stack = std::move(list);
+        out.stack = std::move(list);
     }
+    return out;
+}
+
+#ifndef BRWSR_KRNL
+std::mutex g_families_mu;
+#endif
+
+// Pages have few lists, which all their elements name again and again
+ParsedFamilies cached_families(std::string_view val) {
+    constexpr size_t kMaxText = 2048, kMaxLists = 1024;
+    if (val.size() > kMaxText) return parse_families(val);
+    static auto* known = new std::unordered_map<std::string, ParsedFamilies>();
+    std::string key(val);
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lock(g_families_mu);
+#endif
+    if (const auto it = known->find(key); it != known->end()) return it->second;
+    if (known->size() >= kMaxLists) known->clear();
+    return known->emplace(std::move(key), parse_families(val)).first->second;
+}
+} // namespace
+
+bool is_font_family_list(std::string_view val) { return cached_families(val).valid; }
+
+void parse_css_font_family(std::string_view val, FontFamily& out_generic,
+                           std::shared_ptr<const FontFamilyList>& out_stack) {
+    ParsedFamilies got = cached_families(val);
+    if (!got.valid) return;
+    if (got.named) out_generic = got.generic;
+    out_stack = std::move(got.stack);
 }
 
 bool takes_lengths(PropId id) { return length_use(id) != LengthUse::Other; }
