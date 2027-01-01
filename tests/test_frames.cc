@@ -1359,6 +1359,7 @@ void test_shared_frames_are_collected() {
     for (const char* inner : {"<p>x</p>", "<script>var a = 1; window.kept = document; document.expando = window</script>", "<script>window.onmessage = () => {}; document.addEventListener('click', () => {})</script>",
                               "<script>const c = new MessageChannel(); c.port1.onmessage = () => {}; parent.postMessage(1, '*', [c.port2])</script>",
                               "<script>(win => { class A { get of() { return win; } } class B extends A {} B.prototype.kind = [Array, Map, Set, Date, RegExp, Promise][parent.turn = (parent.turn | 0) + 1]; })(window)</script>", // a function does not keep what it is put on
+                              "<script>(win => { class Lost extends Error { get of() { return win; } } try { throw new Lost; } catch { } })(window)</script>", // nor the runtime the last error
                               "<iframe srcdoc='<script>window.deep = parent.document</script>'></iframe>"})
         for (const char* use : {"", "f.contentWindow.seen = f", "f.contentDocument.body.append('text')"}) {
             Framed p("<div id=box></div><script>var refs = [];</script>");
