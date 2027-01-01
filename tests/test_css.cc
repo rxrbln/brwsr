@@ -132,6 +132,65 @@ void test_generated_text() {
     CHECK(text("d") == "\"[two]none\"" && text("f") == "\"t2.\"");
 }
 
+// Pictures in `content`, alone and between texts, in all kinds of boxes
+void test_generated_images() {
+    Browser b(800, 600, true);
+    b.load_html(R"_(<!doctype html><style>body { margin: 0 } div { height: 50px; line-height: 50px } b { display: inline-block }
+        div { --u: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='10'%3E%3Cpath fill='%23f00' d='M0 0h20v10H0z'/%3E%3C/svg%3E") }
+        #in b::before { content: var(--u) } #ib b::after { content: var(--u) / "a word"; display: inline-block; padding: 5px } #mix b::before { content: var(--u) "" var(--u) }
+        #abs { position: relative } #abs::before { content: var(--u); position: absolute; left: 100px; top: 7px }
+        #flex { display: flex } #flex::after { content: var(--u); width: 60px; background: #00f }
+        #float::before { content: var(--u); float: right; line-height: 0 } #img img { content: var(--u) } #none b::before { content: url(data:image/png;base64,AAAA) }</style>
+        <div id=in><b></b></div><div id=ib><b></b></div><div id=mix><b></b></div><div id=abs></div><div id=flex></div><div id=float></div><div id=img><img></div><div id=none><b></b></div>)_",
+                Url::parse("https://content.test/"));
+    b.render_software();
+    std::string out, err;
+    CHECK(b.js_engine().eval("['in', 'ib', 'mix', 'img', 'none'].map(i => document.getElementById(i).firstElementChild.getBoundingClientRect().width).join(' ') + "
+                             "' ' + getComputedStyle(document.querySelector('#in b'), '::before').content.slice(0, 20)", &out, &err));
+    if (out != "20 30 40 20 0 url(\"data:image/svg+") std::fprintf(stderr, "  %s %s\n", out.c_str(), err.c_str());
+    CHECK(out == "20 30 40 20 0 url(\"data:image/svg+");
+    auto red = [&](int x, int y0, int y1) { // how many rows are red there
+        const auto& sw = b.software_renderer();
+        int n = 0;
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* p = sw.pixels() + (static_cast<size_t>(y) * static_cast<size_t>(sw.width()) + static_cast<size_t>(x)) * 4u;
+            n += p[0] > 250 && p[1] < 5 && p[2] < 5;
+        }
+        return n;
+    };
+    CHECK(red(10, 0, 50) == 10 && red(25, 0, 50) == 0 && red(15, 50, 100) == 10 && red(2, 50, 100) == 0 && red(30, 100, 150) == 10);
+    CHECK(red(110, 170, 195) == 10 && red(110, 150, 200) == 10 && red(10, 200, 250) == 10 && red(30, 200, 250) == 0);
+    CHECK(red(790, 250, 300) == 10 && red(10, 250, 300) == 0 && red(10, 300, 350) == 10 && red(10, 350, 400) == 0);
+}
+
+// Generated text is laid out like any other: it wraps, collapses, is aligned
+void test_generated_boxes() {
+    Browser b(400, 400, true);
+    b.load_html(R"_(<!doctype html><style>* { margin: 0 } body { font: 16px/20px sans-serif } #a::before, #a::after { content: " "; display: table }
+        #b::before { content: " "; display: block } #p::before { content: " "; display: block; white-space: pre }
+        #w::before { content: "aaaa bbbb cccc dddd"; display: block; width: 50px } #l::before { content: "a\a b"; display: block; white-space: pre }
+        #f::before { content: "x"; color: #f00; display: flex; height: 60px; align-items: center; justify-content: center }
+        #r::before { content: "x"; float: right; background: #f00 } #g { float: left } #g::before { content: "aaaa bbbb"; display: block }</style>
+        <div id=a></div><div id=b></div><div id=p></div><div id=w></div><div id=l></div><div id=f></div><div id=r>y</div><div id=g></div><span id=s>aaaa bbbb</span>)_", Url::parse("https://content.test/"));
+    b.render_software();
+    std::string out, err;
+    CHECK(b.js_engine().eval("document.getElementById('g').offsetWidth >= document.getElementById('s').offsetWidth && document.getElementById('g').offsetHeight", &out, &err) && out == "20");
+    CHECK(b.js_engine().eval("['a', 'b', 'p', 'w', 'l', 'f', 'r'].map(i => document.getElementById(i).offsetHeight).join(' ')", &out, &err));
+    if (out != "0 0 20 80 40 60 20") std::fprintf(stderr, "  %s %s\n", out.c_str(), err.c_str());
+    CHECK(out == "0 0 20 80 40 60 20");
+    const auto& sw = b.software_renderer();
+    auto red = [&](int x0, int y0, int x1, int y1) { // pixels with some red and no white
+        int n = 0;
+        for (int y = y0; y < y1; ++y) for (int x = x0; x < x1; ++x) {
+            const uint8_t* p = sw.pixels() + (static_cast<size_t>(y) * static_cast<size_t>(sw.width()) + static_cast<size_t>(x)) * 4u;
+            n += p[0] > 150 && p[1] < 150;
+        }
+        return n;
+    };
+    CHECK(red(190, 160, 210, 180) > 10 && red(0, 140, 190, 200) == 0 && red(210, 140, 400, 200) == 0);
+    CHECK(red(391, 200, 400, 220) > 90 && red(0, 200, 380, 220) == 0);
+}
+
 // Tears a deep tree down from the leaf so the test does not depend on the DOM destructor.
 void unnest(std::vector<Node*>& chain) {
     while (!chain.empty()) {
@@ -3561,6 +3620,8 @@ void run_css_tests() {
     test_space_after_nothing();
     test_class_filter();
     test_generated_text();
+    test_generated_images();
+    test_generated_boxes();
     test_an_plus_b_range();
     test_condition_grammar();
     test_parser_recursion();

@@ -1118,14 +1118,35 @@ ListStyle parse_list_style_shorthand(std::string_view val) {
     return none && !image ? ListStyle::None : ListStyle::Disc;
 }
 
-void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, bool& has_content, std::string& out) {
+// Up to the bracket that closes the function at the start
+size_t function_length(std::string_view v) {
+    int depth = 0;
+    char quote = 0;
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (v[i] == '\\') ++i;
+        else if (quote) { if (v[i] == quote) quote = 0; }
+        else if (v[i] == '"' || v[i] == '\'') quote = v[i];
+        else if (v[i] == '(') ++depth;
+        else if (v[i] == ')' && --depth <= 0) return i + 1;
+    }
+    return v.size();
+}
+
+void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, ComputedStyle& st) {
     std::string_view v = trim_view(raw);
     if (v.empty() || ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
-        has_content = false;
-        out.clear();
+        st.has_content = false;
+        st.content.clear();
+        st.content_parts.reset();
         return;
     }
     std::string res;
+    std::vector<ComputedStyle::ContentPart> parts;
+    size_t text_from = 0;
+    auto end_text = [&] {
+        if (text_from < res.size()) parts.push_back({res.substr(text_from), {}});
+        text_from = res.size();
+    };
     bool any = false;
     size_t i = 0, n = v.size();
     while (i < n) {
@@ -1202,6 +1223,12 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
             if (word.size() == 11) res += env.quotes % 2 ? "\u2019" : "\u201D";
             i += word.size();
             any = true;
+        } else if (const size_t len = ascii_istarts_with(v.substr(i), "url(") || ascii_istarts_with(v.substr(i), "image-set(") || ascii_istarts_with(v.substr(i), "-webkit-image-set(")
+                                          ? function_length(v.substr(i)) : 0) {
+            end_text();
+            parts.push_back({{}, extract_css_url(v.substr(i, len))});
+            i += len;
+            any = true;
         } else {
             // Skip unrecognized token (e.g. / "alt text")
             if (v[i] == '/') break;
@@ -1209,8 +1236,13 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
         }
     }
     if (any) {
-        has_content = true;
-        out = std::move(res);
+        st.has_content = true;
+        st.content_parts.reset();
+        if (std::any_of(parts.begin(), parts.end(), [](const auto& p) { return !p.url.empty(); })) {
+            end_text();
+            st.content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(std::move(parts));
+        }
+        st.content = std::move(res);
     }
 }
 
@@ -1383,7 +1415,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
     case PropId::CounterReset: reset(&S::counter_reset); break;
     case PropId::CounterIncrement: reset(&S::counter_increment); break;
-    case PropId::Content: reset(&S::has_content, &S::content); break;
+    case PropId::Content: reset(&S::has_content, &S::content, &S::content_parts); break;
     case PropId::Width: reset(&S::width); break;
     case PropId::Height: reset(&S::height); break;
     case PropId::InlineSize: reset(vertical ? &S::height : &S::width); break;
@@ -2904,9 +2936,10 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
             st.has_content = false;
             st.content.clear();
+            st.content_parts.reset();
         } else if (!out_content_expr) {
             CounterEnv empty_env;
-            eval_content_value(v, empty_env, nullptr, st.has_content, st.content);
+            eval_content_value(v, empty_env, nullptr, st);
         }
         break;
     }
@@ -5568,7 +5601,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
-                eval_content_value(content_expr, counters, node, st.has_content, st.content);
+                eval_content_value(content_expr, counters, node, st);
 
             if (!rule_index.universal_pseudo.empty()) eval_bucket(rule_index.universal_pseudo);
             // The element itself is a container for them
@@ -5627,10 +5660,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
                     if (!pcontent_expr.empty())
-                        eval_content_value(pcontent_expr, counters, node, ps->has_content, ps->content);
+                        eval_content_value(pcontent_expr, counters, node, *ps);
                     if (!pseudo_saves.empty()) restore_counters(counters, pseudo_saves);
                 } else if (!pcontent_expr.empty()) {
-                    eval_content_value(pcontent_expr, counters, node, ps->has_content, ps->content);
+                    eval_content_value(pcontent_expr, counters, node, *ps);
                 }
                 if (!ps->has_content) return nullptr;
                 return ps;

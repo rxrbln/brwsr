@@ -706,7 +706,7 @@ struct LayoutCtx {
 
     // ::before and ::after of a flex or grid container are items: nodes that stand for them during layout
     struct StandIn {
-        std::unique_ptr<Node> node{};
+        std::unique_ptr<Node> node{}; // empty if it is inside of another one
         ComputedStyle style{};
         const Node* owner = nullptr;
         bool after = false;
@@ -720,31 +720,52 @@ struct LayoutCtx {
         return it != stand_ins.end() ? &it->second : nullptr;
     }
 
-    void add_stand_in(const Node* owner, const ComputedStyle* pst, bool after, std::vector<const Node*>& out) const {
-        if (!pst || !pst->has_content || is_out_of_flow(*pst)) return;
+    const Node* make_stand_in(const Node* owner, const ComputedStyle& pst, bool after) const {
         const Node*& made = stand_in_of[after][owner];
-        if (!made) {
-            StandIn s;
-            s.node = std::make_unique<Node>();
-            s.node->type = NodeType::Element;
-            s.node->tag = after ? "::after" : "::before";
-            s.node->parent = const_cast<Node*>(owner);
-            if (!pst->content.empty()) {
-                auto text = std::make_unique<Node>();
-                text->type = NodeType::Text;
-                text->text = pst->content;
-                text->parent = s.node.get();
-                s.node->children.push_back(std::move(text));
+        if (made) return made;
+        StandIn s;
+        s.node = std::make_unique<Node>();
+        s.node->type = NodeType::Element;
+        s.node->tag = after ? "::after" : "::before";
+        s.node->parent = const_cast<Node*>(owner);
+        auto add = [&](NodeType type) -> Node& {
+            auto n = std::make_unique<Node>();
+            n->type = type;
+            n->parent = s.node.get();
+            s.node->children.push_back(std::move(n));
+            return *s.node->children.back();
+        };
+        if (!pst.content_parts) {
+            if (!pst.content.empty()) add(NodeType::Text).text = pst.content;
+        } else for (const auto& part : *pst.content_parts) {
+            if (part.url.empty()) {
+                add(NodeType::Text).text = part.text;
+            } else if (const auto it = images.find(part.url); it != images.end() && it->second && it->second->has_content()) {
+                Node& img = add(NodeType::Element);
+                img.tag = "img";
+                img.set_attr("src", part.url);
+                StandIn in;
+                in.style.display = Display::Inline;
+                in.style.visible = pst.visible;
+                in.style.color = pst.color;
+                in.owner = owner;
+                in.after = after;
+                stand_ins.emplace(&img, std::move(in));
             }
-            s.style = *pst;
-            s.style.display = block_display(pst->display);
-            s.style.float_mode = FloatMode::None;
-            s.owner = owner;
-            s.after = after;
-            made = s.node.get();
-            stand_ins.emplace(made, std::move(s));
         }
-        out.push_back(made);
+        s.style = pst;
+        s.style.display = block_display(pst.display);
+        s.owner = owner;
+        s.after = after;
+        made = s.node.get();
+        stand_ins.emplace(made, std::move(s));
+        return made;
+    }
+
+    bool is_after(const Node* owner, const ComputedStyle& pst) const { return style_of(owner).after_style.get() == &pst; }
+
+    void add_stand_in(const Node* owner, const ComputedStyle* pst, bool after, std::vector<const Node*>& out) const {
+        if (pst && pst->has_content && !is_out_of_flow(*pst)) out.push_back(make_stand_in(owner, *pst, after));
     }
 
     static Display block_display(Display d) {
@@ -1044,6 +1065,8 @@ struct LayoutCtx {
             if (it != images.end() && it->second && it->second->has_content()) return it->second;
             return nullptr;
         };
+        if (const std::string* own = node->tag == "img" ? style_of(node).content_image() : nullptr)
+            if (auto p = try_key(*own)) return p;
         // Prefer parent <a-img src="..."> over gray SVG data-URI placeholders
         if (node->tag == "img" && node->parent && node->parent->is_element() && node->parent->tag == "a-img") {
             std::string_view own = node->attr("src");
@@ -1313,11 +1336,16 @@ struct LayoutCtx {
     }
 
     bool is_inline_content(const std::shared_ptr<ComputedStyle>& pst) const {
-        return pst && pst->has_content && pst->display != Display::None && !is_out_of_flow(*pst) && !is_block_level(pst->display);
+        return pst && pst->has_content && pst->display != Display::None && !is_out_of_flow(*pst) && !is_floating(*pst) && !is_block_level(pst->display);
     }
 
     bool is_block_content(const std::shared_ptr<ComputedStyle>& pst) const {
-        return pst && !is_out_of_flow(*pst) && is_block_level(pst->display);
+        return pst && !is_out_of_flow(*pst) && !is_floating(*pst) && is_block_level(pst->display);
+    }
+
+    static bool is_floating(const ComputedStyle& st) { return st.float_mode != FloatMode::None; }
+    bool is_float_content(const std::shared_ptr<ComputedStyle>& pst) const {
+        return pst && pst->has_content && pst->display != Display::None && !is_out_of_flow(*pst) && is_floating(*pst);
     }
 
     bool is_oof_content(const std::shared_ptr<ComputedStyle>& pst) const {
@@ -1344,6 +1372,10 @@ struct LayoutCtx {
             add(InlinePiece::Kind::Oof);
             return;
         }
+        if (is_floating(pst) && float_sink && &float_sink->pieces == &out) {
+            float_sink->place_float(make_stand_in(owner, pst, after));
+            return;
+        }
         if (pst.vertical_align == VerticalAlign::Top || pst.vertical_align == VerticalAlign::Bottom) valign = pst.vertical_align;
         if (pst.display != Display::Inline) {
             if (auto pb = layout_pseudo_box(owner, pst, avail_w, containing_h, 0.0f, 0.0f, after ? end_order_of(owner) : order_of(owner))) {
@@ -1361,7 +1393,19 @@ struct LayoutCtx {
         const float left = inline_edge(pst, true, avail_w), right = inline_edge(pst, false, avail_w);
         const bool edges = needs_inline_box(pst) || left != 0.0f || right != 0.0f;
         if (edges) add(InlinePiece::Kind::Open).w = left;
-        if (std::string txt = inline_text(pst.content, pst, out); !txt.empty()) add(InlinePiece::Kind::Text).text = std::move(txt);
+        auto add_text = [&](const std::string& text) {
+            if (std::string txt = inline_text(text, pst, out); !txt.empty()) add(InlinePiece::Kind::Text).text = std::move(txt);
+        };
+        if (!pst.content_parts) add_text(pst.content);
+        else for (const auto& part : make_stand_in(owner, pst, after)->children) {
+            if (part->is_text()) {
+                add_text(part->text);
+            } else if (auto img = layout_element(part.get(), avail_w, containing_h, 0.0f, 0.0f, true)) {
+                InlinePiece& p = add(InlinePiece::Kind::Box);
+                p.wrap = pst.white_space != WhiteSpace::NoWrap && pst.white_space != WhiteSpace::Pre;
+                p.box = std::move(img);
+            }
+        }
         if (edges) add(InlinePiece::Kind::Close).w = right;
     }
 
@@ -2632,13 +2676,20 @@ struct LayoutCtx {
         auto measure_pseudo = [&](const Node* owner, const ComputedStyle& pst) {
             if (pst.display == Display::Inline) {
                 cur_line_w += inline_edge(pst, true, inner_max) + inline_edge(pst, false, inner_max) + measure_words(pst.content, pst);
+                if (pst.content_parts) for (const auto& part : make_stand_in(owner, pst, is_after(owner, pst))->children)
+                    if (!part->is_text()) cur_line_w += compute_intrinsic_width(part.get(), inner_max);
             } else if (auto pb = layout_pseudo_box(owner, pst, inner_max, -1.0f, 0.0f, 0.0f, 0)) {
                 cur_line_w += pb->border_box.w + pb->mar_l + pb->mar_r;
             }
             end_space_w = -1.0f;
             line_begins = false;
         };
-        std::function<void(const Node*, int)> measure_rec = [&](const Node* n, int d) {
+        std::function<void(const Node*, int)> measure_rec;
+        auto measure_generated = [&](const Node* owner, const std::shared_ptr<ComputedStyle>& pst) {
+            if (is_inline_content(pst)) measure_pseudo(owner, *pst);
+            else if (pst && pst->has_content && (is_block_content(pst) || is_float_content(pst))) measure_rec(make_stand_in(owner, *pst, is_after(owner, *pst)), 1);
+        };
+        measure_rec = [&](const Node* n, int d) {
             if (!n || d > 32) return;
             if (n->is_text()) {
                 const auto& pst = style_of(n->parent ? n->parent : n);
@@ -2755,18 +2806,18 @@ struct LayoutCtx {
             }
 
             cur_line_w += inline_edge(nst, true, inner_max) + inline_edge(nst, false, inner_max);
-            if (is_inline_content(nst.before_style)) measure_pseudo(n, *nst.before_style);
+            measure_generated(n, nst.before_style);
             std::vector<const Node*> chs;
             collect_flow_children(n, chs);
             for (const Node* ch : chs) measure_rec(ch, d + 1);
-            if (is_inline_content(nst.after_style)) measure_pseudo(n, *nst.after_style);
+            measure_generated(n, nst.after_style);
         };
         std::vector<const Node*> root_chs;
         collect_flow_children(node, root_chs);
         if (const ComputedStyle* m = st.list_style_inside ? inside_marker(node) : nullptr) measure_pseudo(node, *m);
-        if (is_inline_content(st.before_style)) measure_pseudo(node, *st.before_style);
+        measure_generated(node, st.before_style);
         for (const Node* ch : root_chs) measure_rec(ch, depth + 1);
-        if (is_inline_content(st.after_style)) measure_pseudo(node, *st.after_style);
+        measure_generated(node, st.after_style);
         flush_line();
         float total = max_line_w + pad;
         return clamp_intrinsic_w(st, total, pad, max_w, unconstrained);
@@ -4889,7 +4940,7 @@ struct LayoutCtx {
         return h;
     }
     __attribute__((noinline)) void push_generated(std::vector<InlineNode>& batch, const Node* node, const std::shared_ptr<ComputedStyle>& pst) {
-        if (is_inline_content(pst) || is_oof_content(pst)) batch.push_back({node, pst.get()});
+        if (is_inline_content(pst) || is_oof_content(pst) || is_float_content(pst)) batch.push_back({node, pst.get()});
     }
     // A control has its content in the middle of its height
     __attribute__((noinline)) void center_content(LayoutBox& box, float natural_h, std::vector<DeferredOof>& deferred) const {
@@ -5376,6 +5427,13 @@ struct LayoutCtx {
                                                  float containing_w, float containing_h,
                                                  float x, float y, uint32_t ord) {
         if (pst.display == Display::None || !pst.has_content) return nullptr;
+        const bool stretched = is_out_of_flow(pst) && !pst.left.is_auto() && !pst.right.is_auto();
+        const bool fill = stretched || (is_block_level(pst.display) && !is_out_of_flow(pst) && pst.float_mode == FloatMode::None);
+        if (pst.content_parts || !pst.content.empty()) {
+            auto b = layout_element(make_stand_in(owner, pst, is_after(owner, pst)), containing_w, containing_h, x, y, !fill);
+            if (b) b->dom_order = ord;
+            return b;
+        }
         auto pb = std::make_unique<LayoutBox>();
         pb->node = owner;
         pb->style = pst;
@@ -5388,12 +5446,8 @@ struct LayoutCtx {
         if (!pst.width.is_auto() && !pst.width.is_intrinsic()) {
             float w = len(pst.width, containing_w, pst.font_size);
             bw = (pst.box_sizing == BoxSizing::BorderBox) ? w : (w + hpb);
-        } else if (is_block_level(pst.display) || (is_out_of_flow(pst) && !pst.left.is_auto() && !pst.right.is_auto())) {
-            bw = std::max(0.0f, containing_w - pb->mar_l - pb->mar_r);
-        } else if (!pst.content.empty()) {
-            bw = measure_text_fast(pst.content, pst.font_family, pst.font_size, pst.font_weight, pst.font_italic, pst.font_families.get()) + hpb;
         } else {
-            bw = hpb;
+            bw = fill ? std::max(0.0f, containing_w - pb->mar_l - pb->mar_r) : hpb;
         }
         float cw = std::max(0.0f, bw - hpb);
         float bx = x + pb->mar_l;
@@ -5402,23 +5456,6 @@ struct LayoutCtx {
         float cy = by + pst.border_top + pb->pad_t;
 
         float ch = 0.0f;
-        if (!pst.content.empty()) {
-            float lh = line_height_of(pst);
-            InlineRun run;
-            run.node = owner;
-            run.text = pst.content;
-            run.rect = {cx, cy, cw, lh};
-            run.color = pst.color;
-            run.font_size = pst.font_size;
-            run.font_weight = pst.font_weight;
-            run.font_italic = pst.font_italic;
-            run.font_family = pst.font_family;
-            run.font_families = pst.font_families;
-            run.lines = lines_of(owner, &pst);
-            run.visible = pst.visible;
-            pb->inline_runs.push_back(std::move(run));
-            ch = lh;
-        }
         if (has_definite_h(pst.height, containing_h)) {
             float h = len(pst.height, std::max(0.0f, containing_h), pst.font_size);
             ch = (pst.box_sizing == BoxSizing::BorderBox) ? std::max(0.0f, h - vpb) : h;

@@ -2241,6 +2241,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "order") { out = std::to_string(st.order); return true; }
         if (prop == "flex-grow") { out = fmt_num(st.flex_grow); return true; }
         if (prop == "flex-shrink") { out = fmt_num(st.flex_shrink); return true; }
+        if (prop == "content" && st.content_parts) {
+            out.clear();
+            for (const auto& p : *st.content_parts) out += (out.empty() ? "" : " ") + (p.url.empty() ? "\"" + p.text + "\"" : "url(\"" + p.url + "\")");
+            return true;
+        }
         if (prop == "content") { out = st.has_content ? ("\"" + st.content + "\"") : "none"; return true; }
         if (prop == "transform") {
             if (st.transforms.empty()) {
@@ -4049,6 +4054,7 @@ void Browser::collect_images(const ResourceScope& scope) {
     auto queue_fills = [&](const ComputedStyle& st) {
         if (st.bg) for (const FillImage& i : st.bg->images) if (!i.url.empty()) queue_img(i.url);
         if (st.mask) for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, nullptr, true);
+        if (st.content_parts) for (const auto& p : *st.content_parts) if (!p.url.empty()) queue_img(p.url);
     };
 
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
