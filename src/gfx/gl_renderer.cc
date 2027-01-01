@@ -1515,7 +1515,6 @@ struct GlRenderer::Impl {
                 float leading = (r.h * gs - (fm.ascent + fm.descent)) * 0.5f;
                 if (line_scale == 1.0f) leading = std::floor(leading); // as in the layout
                 const float baseline = r.y * gs + leading + fm.ascent;
-                const float spacing = cmd.letter_spacing * line_scale;
                 const uint8_t a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
                 const TextLinePieces lines = text_line_pieces(cmd, {x0, baseline, fm.ascent, size, line_scale, snap}, fonts);
                 auto fill_lines = [&](const std::vector<LinePiece>& pieces) {
@@ -1533,7 +1532,7 @@ struct GlRenderer::Impl {
                 for (const ShapedGlyph& sg : fonts.shape_text(cmd.text, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
                                                               cmd.font_families.get())) {
                     const float pen_x = x0 + sg.x + spaced;
-                    spaced += spacing;
+                    spaced += cmd.spacing().after(sg.codepoint) * line_scale;
                     const AtlasEntry& e = get_glyph(fonts, sg.codepoint, cmd.font_family, size, cmd.font_weight, cmd.font_italic,
                                                     cmd.font_families.get());
                     if (atlas_dirty) {

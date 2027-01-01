@@ -985,12 +985,12 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
     std::vector<Declaration> fonts;
     for (const auto& e : entries) {
         const PropId id = lookup_prop_id(e.prop);
-        if (id != PropId::Font && id != PropId::FontFamily && id != PropId::FontSize && id != PropId::FontWeight && id != PropId::FontStyle && id != PropId::LetterSpacing) continue;
+        if (id != PropId::Font && id != PropId::FontFamily && id != PropId::FontSize && id != PropId::FontWeight && id != PropId::FontStyle && id != PropId::LetterSpacing && id != PropId::WordSpacing) continue;
         Declaration d;
         d.property = e.prop;
         d.value = e.val;
         float px = 0.0f;
-        if ((id == PropId::FontSize || id == PropId::LetterSpacing) && parse_float(e.val, px)) d.value += "px";
+        if ((id == PropId::FontSize || id == PropId::LetterSpacing || id == PropId::WordSpacing) && parse_float(e.val, px)) d.value += "px";
         d.prop_id = id;
         fonts.push_back(std::move(d));
     }
@@ -1001,7 +1001,8 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
     parent.font_size = st.font.size;
     parent.font_weight = st.font.weight;
     parent.font_italic = st.font.italic;
-    parent.letter_spacing = st.font.spacing;
+    parent.letter_spacing = st.font.spacing.letter;
+    parent.word_spacing = st.font.spacing.word;
     inherit_style(own, parent);
     std::vector<const Declaration*> decls;
     for (const Declaration& d : fonts) decls.push_back(&d);
@@ -1194,9 +1195,10 @@ struct SvgTextRun {
     float glyph_px() const { return st.font.size * px; }
     FontMetrics metrics(SvgContext& ctx) const { return ctx.fonts->metrics(st.font.family, glyph_px(), st.font.weight, st.font.italic, st.font.families.get()); }
     float measure(SvgContext& ctx, std::string_view part) const {
-        size_t n = 0;
-        if (st.font.spacing != 0.0f) for (size_t i = 0; i < part.size(); i = next_grapheme(part, i)) ++n;
-        return ctx.fonts->measure_text(part, st.font.family, glyph_px(), st.font.weight, st.font.italic, st.font.families.get()) / px + st.font.spacing * static_cast<float>(n);
+        float more = 0.0f;
+        if (st.font.spacing.any())
+            for (size_t i = 0; i < part.size(); i = next_grapheme(part, i)) more += st.font.spacing.letter + TextSpacing{0.0f, st.font.spacing.word}.of(part.substr(i, next_grapheme(part, i) - i));
+        return ctx.fonts->measure_text(part, st.font.family, glyph_px(), st.font.weight, st.font.italic, st.font.families.get()) / px + more;
     }
 };
 
@@ -1822,10 +1824,11 @@ void draw_svg_text(const SvgTextRun& run, const Node* site, const Mat2D& m, SvgC
     const float eff_op = std::clamp(st.opacity * st.fill_opacity, 0.0f, 1.0f);
     const auto at = m.apply(run.x, run.y);
     std::vector<Subpath> shapes;
-    size_t i = 0;
+    float more = 0.0f;
     for (const ShapedGlyph& sg : ctx.fonts->shape_text(run.text, f.family, run.glyph_px(), f.weight, f.italic, f.families.get())) {
         const GlyphBitmap& g = ctx.fonts->glyph(sg.codepoint, f.family, run.glyph_px(), f.weight, f.italic, f.families.get());
-        const float pen = sg.x + f.spacing * run.px * static_cast<float>(i++);
+        const float pen = sg.x + more;
+        more += f.spacing.after(sg.codepoint) * run.px;
         if (!plain && !g.color) {
             for (Subpath& sp : trace_glyph(g)) {
                 for (auto& pt : sp.pts) pt = {run.x + (pen + pt.first) / run.px, run.y + pt.second / run.px};

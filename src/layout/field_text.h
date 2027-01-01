@@ -13,7 +13,6 @@
 
 namespace brwsr {
 
-size_t utf8_codepoint_count(std::string_view s);
 
 // Positions are bytes of the value, coordinates begin at the content box, without scrolling
 class FieldText {

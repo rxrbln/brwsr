@@ -133,7 +133,8 @@ struct DrawCmd {
     FontFamily  font_family = FontFamily::Sans;
     std::shared_ptr<const FontFamilyList> font_families;
     uint64_t    font_key = 0; // FontEngine::font_cache_key(): another one when a web font came
-    float       letter_spacing = 0.0f;
+    float       letter_spacing = 0.0f, word_spacing = 0.0f;
+    TextSpacing spacing() const { return {letter_spacing, word_spacing}; }
     float       stroke = 0.0f; // the outline of this width only; build_display_list() makes a picture of it
     TextLines   lines;
 

@@ -3222,6 +3222,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "white-space") return PropId::WhiteSpace;
         if (p == "white-space-collapse") return PropId::WhiteSpaceCollapse;
         if (p == "word-break") return PropId::WordBreak;
+        if (p == "word-spacing") return PropId::WordSpacing;
         if (p == "writing-mode") return PropId::WritingMode;
         if (p == "will-change") return PropId::WillChange;
         return PropId::Unknown;

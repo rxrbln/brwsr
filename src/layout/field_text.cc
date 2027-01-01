@@ -14,12 +14,6 @@
 
 namespace brwsr {
 
-size_t utf8_codepoint_count(std::string_view s) {
-    size_t cnt = 0;
-    for (unsigned char c : s) if ((c & 0xC0u) != 0x80u) ++cnt;
-    return cnt;
-}
-
 FieldText::FieldText(const Node& field, const ComputedStyle& st, FontEngine& fonts, float width)
     : _value(field.get_control_value()), _st(_value.empty() && st.placeholder_style ? *st.placeholder_style : st), _fonts(fonts) {
     const bool many = field.tag == "textarea";
@@ -55,7 +49,7 @@ float FieldText::measure(size_t from, size_t to) const {
     const std::string_view text = std::string_view(shown).substr(from, to - from);
     if (text.empty()) return 0.0f;
     const float w = _fonts.measure_text(text, _st.font_family, _st.font_size, _st.font_weight, _st.font_italic, _st.font_families.get());
-    return _st.letter_spacing == 0.0f ? w : std::max(0.0f, w + _st.letter_spacing * static_cast<float>(utf8_codepoint_count(text)));
+    return _st.spacing().any() ? std::max(0.0f, w + _st.spacing().of(text)) : w;
 }
 
 // Spaces at the end of a line hang; a word that is wider than the field is cut between characters

@@ -204,7 +204,7 @@ bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, co
             });
             collect_svg_refs(n, file, refs);
             if (const SvgFont* f = n->svg_font.get()) {
-                for (const float v : {f->size, f->spacing, static_cast<float>(f->weight), static_cast<float>(f->italic), static_cast<float>(f->family)})
+                for (const float v : {f->size, f->spacing.letter, f->spacing.word, static_cast<float>(f->weight), static_cast<float>(f->italic), static_cast<float>(f->family)})
                     hash_fnv1a_bytes(h, std::string_view(reinterpret_cast<const char*>(&v), sizeof v));
                 h = (h ^ (f->families ? f->families->hash ^ f->families->no_synthesis : 0u)) * 1099511628211ull;
             }
@@ -1575,9 +1575,8 @@ struct LayoutCtx {
         return last_metrics->second;
     }
 
-    // letter-spacing follows each character, also spaces and the last one
     float space_width(const ComputedStyle& st) const {
-        return st.letter_spacing + (st.font_size > 0.0f ? get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w : 0.0f);
+        return st.spacing().after(' ') + (st.font_size > 0.0f ? get_font_snap(st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get()).space_w : 0.0f);
     }
     float line_height_of(const ComputedStyle& st) const {
         return st.line_height_px >= 0.0f || st.line_height >= 0.0f ? used_line_height(st, fonts) : normal_line_height(metrics_of(st));
@@ -1904,7 +1903,7 @@ struct LayoutCtx {
 
     float measure_text_spaced(std::string_view text, const ComputedStyle& st) const {
         float w = measure_text_fast(text, st.font_family, st.font_size, st.font_weight, st.font_italic, st.font_families.get());
-        if (st.letter_spacing != 0.0f) w = std::max(0.0f, w + st.letter_spacing * static_cast<float>(utf8_codepoint_count(text)));
+        if (st.spacing().any()) w = std::max(0.0f, w + st.spacing().of(text));
         return w;
     }
 
@@ -2281,6 +2280,7 @@ struct LayoutCtx {
             run.font_family = st.font_family;
             run.font_families = st.font_families;
             run.letter_spacing = st.letter_spacing;
+            run.word_spacing = st.word_spacing;
             run.lines = lines_of(p.node, p.pseudo);
             run.visible = st.visible;
         };
@@ -6532,6 +6532,7 @@ struct LayoutCtx {
                     r.font_weight = st.font_weight;
                     r.font_italic = st.font_italic;
                     r.letter_spacing = st.letter_spacing;
+                    r.word_spacing = st.word_spacing;
                     r.font_family = st.font_family;
                     r.font_families = st.font_families;
                     r.visible = st.visible;
@@ -6560,6 +6561,7 @@ struct LayoutCtx {
                     r.font_weight = shown.font_weight;
                     r.font_italic = shown.font_italic;
                     r.letter_spacing = shown.letter_spacing;
+                    r.word_spacing = shown.word_spacing;
                     r.font_family = shown.font_family;
                     r.font_families = shown.font_families;
                     r.visible = st.visible;
@@ -7674,7 +7676,7 @@ void undecorated(ComputedStyle& s) {
 
 float measure_run(std::string_view text, const InlineRun& run, FontEngine& fonts) {
     const float w = fonts.measure_text(text, run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get());
-    return run.letter_spacing != 0.0f ? w + run.letter_spacing * static_cast<float>(utf8_codepoint_count(text)) : w;
+    return run.spacing().any() ? w + run.spacing().of(text) : w;
 }
 
 float used_line_height(const ComputedStyle& st, FontEngine& fonts) {

@@ -257,6 +257,7 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         fnv_mix_u32(h, cmd.font_families ? cmd.font_families->hash ^ cmd.font_families->no_synthesis : 0u);
         fnv_mix_u64(h, cmd.font_key);
         fnv_mix_float(h, cmd.letter_spacing);
+        fnv_mix_float(h, cmd.word_spacing);
         if (cmd.lines.any()) {
             fnv_mix_u32(h, cmd.lines.under_color.to_rgba32());
             fnv_mix_u32(h, cmd.lines.through_color.to_rgba32());

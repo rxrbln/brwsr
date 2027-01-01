@@ -32,7 +32,7 @@ public:
         for (const ShapedGlyph& g : fonts.shape_text(cmd.text, cmd.font_family, at.font_px, cmd.font_weight, cmd.font_italic, cmd.font_families.get())) {
             _glyphs.push_back({g.codepoint, at.x + g.x + spacing});
             _end = std::max(at.x, at.x + g.x + spacing + g.advance);
-            spacing += cmd.letter_spacing * at.scale;
+            spacing += cmd.spacing().after(g.codepoint) * at.scale;
         }
     }
 

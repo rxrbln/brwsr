@@ -508,6 +508,17 @@ enum class ListStyle : uint8_t {
 };
 
 // The lines that text shows, its own and those of the elements around it
+// CSS Text 3 §8: what follows each character, and the word separators on top of that
+struct TextSpacing {
+    float letter = 0.0f, word = 0.0f;
+
+    bool any() const { return letter != 0.0f || word != 0.0f; }
+    static bool separates(uint32_t c) { return c == ' ' || c == 0xA0 || c == 0x1361 || c == 0x10100 || c == 0x10101 || c == 0x1039F || c == 0x1091F; }
+    float after(uint32_t c) const { return word != 0.0f && separates(c) ? letter + word : letter; }
+    float of(std::string_view text) const;
+    bool operator==(const TextSpacing&) const = default;
+};
+
 enum class TextLineStyle : uint8_t { Solid, Double, Dotted, Dashed, Wavy };
 
 struct TextLines {
@@ -715,6 +726,8 @@ struct ComputedStyle {
     int           line_clamp = 0;
     bool          clamps_lines = false; // in a vertical -webkit-box
     float         letter_spacing = 0.0f;
+    float         word_spacing = 0.0f;
+    TextSpacing   spacing() const { return {letter_spacing, word_spacing}; }
     uint8_t       no_synthesis = 0; // kSynth...
     uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
@@ -811,11 +824,11 @@ struct SvgFont {
     float size = 16.0f;
     int   weight = 400;
     bool  italic = false;
-    float spacing = 0.0f;
+    TextSpacing spacing;
 
     SvgFont() = default;
     explicit SvgFont(const ComputedStyle& st)
-        : family(st.font_family), families(st.font_families), size(st.font_size), weight(st.font_weight), italic(st.font_italic), spacing(st.letter_spacing) {}
+        : family(st.font_family), families(st.font_families), size(st.font_size), weight(st.font_weight), italic(st.font_italic), spacing(st.spacing()) {}
 };
 
 // All inherited properties but the custom ones

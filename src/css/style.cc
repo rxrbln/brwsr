@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "css/style.h"
+#include "abi/utf8.h"
 #include "css/invalidation.h"
 #include "core/css_math.h"
 #include "core/str.h"
@@ -108,7 +109,7 @@ LengthUse length_use(PropId id) {
     case P::Margin: case P::MarginTop: case P::MarginRight: case P::MarginBottom: case P::MarginLeft:
     case P::Padding: case P::PaddingTop: case P::PaddingRight: case P::PaddingBottom: case P::PaddingLeft:
     case P::BorderWidth: case P::BorderTopWidth: case P::BorderRightWidth: case P::BorderBottomWidth: case P::BorderLeftWidth:
-    case P::BorderSpacing: case P::BackgroundPosition: case P::FontSize: case P::LetterSpacing: case P::TextIndent: case P::VerticalAlign:
+    case P::BorderSpacing: case P::BackgroundPosition: case P::FontSize: case P::LetterSpacing: case P::WordSpacing: case P::TextIndent: case P::VerticalAlign:
         return LengthUse::Quirky;
     case P::InlineSize: case P::BlockSize: case P::MinInlineSize: case P::MaxInlineSize: case P::MinBlockSize: case P::MaxBlockSize:
     case P::Inset: case P::InsetInline: case P::InsetBlock: case P::InsetBlockStart: case P::InsetInlineEnd: case P::InsetBlockEnd: case P::InsetInlineStart:
@@ -1981,6 +1982,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::WebkitLineClamp:
     case PropId::LineClamp: reset(&S::line_clamp); break;
     case PropId::LetterSpacing: inherit(&S::letter_spacing); break;
+    case PropId::WordSpacing: inherit(&S::word_spacing); break;
     case PropId::FontVariant:
     case PropId::FontFeatureSettings: inherit(&S::no_ligatures); break;
     case PropId::FontSynthesis: inherit(&S::no_synthesis); break;
@@ -3020,6 +3022,10 @@ bool known_keyword(PropId pid, std::string_view val) {
     case PropId::TextDecoration: {
         DecorationParts parts;
         return split_decoration(val, parts);
+    }
+    case PropId::LetterSpacing: case PropId::WordSpacing: {
+        Length l;
+        return any({"normal"}) || has_plain_number(val) || (parse_length(val, l) && !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Percent && l.calc_pct == 0.0f);
     }
     case PropId::TextDecorationStyle: return any({"solid", "double", "dotted", "dashed", "wavy"});
     case PropId::TextDecorationSkipInk: return any({"auto", "none"});
@@ -4320,6 +4326,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::LetterSpacing:
         if (ascii_ieq(val, "normal")) st.letter_spacing = 0.0f;
         else st.letter_spacing = parse_px_val(val, fp, root_font, vw, vh, 0.0f);
+        break;
+    case PropId::WordSpacing:
+        st.word_spacing = ascii_ieq(val, "normal") ? 0.0f : parse_px_val(val, fp, root_font, vw, vh, 0.0f);
         break;
     case PropId::WordBreak:
         if (ascii_ieq(val, "break-all")) st.word_break = WordBreak::BreakAll;
@@ -6534,6 +6543,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.white_space = from.white_space;
     st.text_balance = from.text_balance;
     st.letter_spacing = from.letter_spacing;
+    st.word_spacing = from.word_spacing;
     st.no_ligatures = from.no_ligatures;
     st.no_synthesis = from.no_synthesis;
     st.word_break = from.word_break;
@@ -6786,7 +6796,7 @@ constexpr std::string_view kUaCss = R"CSS(
         dialog:modal::backdrop { background-color: rgba(0, 0, 0, .1); }
         [popover] { position: fixed; top: 0; right: 0; bottom: 0; left: 0; width: fit-content; height: fit-content; margin: auto; border: 3px solid; padding: .25em; overflow: auto; background-color: Canvas; color: CanvasText; }
 
-        input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: FieldText; letter-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; cursor: text; appearance: auto; }
+        input, select, button, textarea { display: inline-block; margin: 0; font: 13.3333px Arial; color: FieldText; letter-spacing: normal; word-spacing: normal; line-height: normal; text-transform: none; text-indent: 0; text-align: left; cursor: text; appearance: auto; }
         label, select, option, optgroup, button, input:is([type="button" i], [type="checkbox" i], [type="color" i], [type="date" i], [type="datetime-local" i], [type="file" i], [type="hidden" i], [type="month" i],
             [type="radio" i], [type="range" i], [type="reset" i], [type="submit" i], [type="time" i], [type="week" i]) { cursor: default; }
         input[type="image" i] { cursor: pointer; }
@@ -6989,6 +6999,12 @@ StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& auth
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,
                         const MediaEnv& env) {
     return compute_styles(doc, author_sheets, env, nullptr);
+}
+
+float TextSpacing::of(std::string_view text) const {
+    float w = 0.0f;
+    utf8::decode(text.data(), text.size(), [&](uint32_t c) { w += after(c); });
+    return w;
 }
 
 StyleMap compute_styles(const Document& doc, const std::vector<Stylesheet>& author_sheets,

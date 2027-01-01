@@ -470,6 +470,7 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, const
         else out = length(x, font) + " " + length(y, font);
         if (own && st.transform_origin_z != 0.0f) out += " " + px(st.transform_origin_z);
     }
+    else if (prop == "word-spacing") out = px(st.word_spacing);
     else if (prop == "letter-spacing") out = st.letter_spacing == 0.0f ? "normal" : px(st.letter_spacing);
     else if (prop == "font-family") {
         if (st.font_families && !st.font_families->text.empty()) {

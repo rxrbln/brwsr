@@ -615,6 +615,7 @@ DrawCmd text_cmd(const InlineRun& run) {
     cmd.font_family = run.font_family;
     cmd.font_families = run.font_families;
     cmd.letter_spacing = run.letter_spacing;
+    cmd.word_spacing = run.word_spacing;
     cmd.lines = run.lines;
     return cmd;
 }
@@ -1477,10 +1478,10 @@ static void draw_outline(DrawCmd& c, FontEngine& fonts) {
 #endif
     static auto* made = new std::unordered_map<std::string, std::shared_ptr<Image>>();
     constexpr size_t kMaxKept = 256;
-    char numbers[160];
+    char numbers[192];
     const float pen = c.rect.x - x, base = std::round(c.rect.y + std::floor((c.rect.h - fm.ascent - fm.descent) * 0.5f) + fm.ascent) - y;
-    std::snprintf(numbers, sizeof numbers, "%llx %d %d %d %d %g %g %g %g %g %02x%02x%02x%02x ", static_cast<unsigned long long>(c.font_key), c.font_weight, c.font_italic ? 1 : 0, w, h,
-                  static_cast<double>(c.font_size), static_cast<double>(c.stroke), static_cast<double>(c.letter_spacing), static_cast<double>(pen), static_cast<double>(base), c.color.r, c.color.g, c.color.b, c.color.a);
+    std::snprintf(numbers, sizeof numbers, "%llx %d %d %d %d %g %g %g %g %g %g %02x%02x%02x%02x ", static_cast<unsigned long long>(c.font_key), c.font_weight, c.font_italic ? 1 : 0, w, h,
+                  static_cast<double>(c.font_size), static_cast<double>(c.stroke), static_cast<double>(c.letter_spacing), static_cast<double>(c.word_spacing), static_cast<double>(pen), static_cast<double>(base), c.color.r, c.color.g, c.color.b, c.color.a);
     if (made->size() > kMaxKept) made->clear();
     std::shared_ptr<Image>& picture = (*made)[numbers + c.text];
     DrawCmd out;
@@ -1497,15 +1498,14 @@ static void draw_outline(DrawCmd& c, FontEngine& fonts) {
     canvas.set_stroke_color(c.color);
     canvas.set_line_width(c.stroke);
     canvas.set_miter_limit(4.0f);
-    if (c.letter_spacing == 0.0f) {
+    if (!c.spacing().any()) {
         canvas.stroke_text(c.text, pen, base, fonts);
     } else {
-        size_t n = 0;
-        for (size_t i = 0; i < c.text.size(); ++n) {
+        for (size_t i = 0; i < c.text.size();) {
             size_t end = i + 1;
             while (end < c.text.size() && (static_cast<unsigned char>(c.text[end]) & 0xC0) == 0x80) ++end;
             const float at = fonts.measure_text(std::string_view(c.text).substr(0, i), c.font_family, c.font_size, c.font_weight, c.font_italic, c.font_families.get());
-            canvas.stroke_text(std::string_view(c.text).substr(i, end - i), pen + at + c.letter_spacing * static_cast<float>(n), base, fonts);
+            canvas.stroke_text(std::string_view(c.text).substr(i, end - i), pen + at + c.spacing().of(std::string_view(c.text).substr(0, i)), base, fonts);
             i = end;
         }
     }

@@ -710,7 +710,6 @@ void draw_scaled_glyph(Surface& sf, const GlyphBitmap& g, float x, float y, floa
 void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float font_size) {
     const uint8_t text_a = clamp_u8(static_cast<float>(cmd.color.a) * cmd.opacity);
     if (text_a == 0 || cmd.text.empty()) return;
-    const float letter_spacing = cmd.letter_spacing * sf.scale;
     const IClip& clip = sf.clip();
 
     const FontMetrics fm = fonts.metrics(cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
@@ -729,7 +728,7 @@ void draw_text(Surface& sf, const DrawCmd& cmd, FontEngine& fonts, Rect r, float
         const GlyphBitmap& g = fonts.glyph(sg.codepoint, cmd.font_family, font_size, cmd.font_weight, cmd.font_italic,
                                            cmd.font_families.get());
         const float pen_x = r.x + sg.x + spacing;
-        spacing += letter_spacing;
+        spacing += cmd.spacing().after(sg.codepoint) * sf.scale;
         if (k != 1.0f) {
             draw_scaled_glyph(sf, g, snap_px(pen_x), static_cast<float>(baseline_i), k, cmd.color, text_a);
             continue;

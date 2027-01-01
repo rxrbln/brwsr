@@ -126,6 +126,23 @@ void test_line_values() {
     CHECK(p.says("['-style: wobbly', '-skip-ink: some', '-line: blink none', '-style: dashed', '-skip-ink: all', '-line: overline line-through'].map(d => CSS.supports('text-decoration' + d)).join()", "false,false,false,true,false,true"));
 }
 
+// Each space is wider, in the layout as in the painting; the places are those of Chromium
+void test_word_spacing() {
+    Page p("<style>body { margin: 0; color: #f00; font: 40px/40px monospace; word-spacing: 10px } div, svg { position: absolute; left: 10px }</style>"
+           "<div id=a>█ █ █</div><div id=b style='top: 50px; letter-spacing: 2px'>█&nbsp;█</div><div id=c style='top: 100px; word-spacing: -.25em'>█<i style='word-spacing: normal'> </i>█</div>"
+           "<div id=d style='top: 100px; left: 90px; word-spacing: -.25em'>█ █</div><svg style='left: 180px; top: 90px' width=120 height=60 fill=red><text y=40>█ █</text></svg>"
+           "<input id=e style='left: 180px; top: 10px; position: absolute; width: 110px; height: 50px; padding: 0; border: 0; font: inherit; color: red; background: none; word-spacing: 20px' value='█ █'>");
+    const struct { int y, x0, x1; const char* want; } kRows[] = {{20, 0, 170, "10-34 68-92 126-150"}, {70, 0, 170, "10-34 72-96"}, {120, 0, 85, "10-34 58-82"},
+                                                               {120, 85, 170, "90-114 128-152"}, {120, 175, 300, "180-204 238-262"}, {30, 175, 300, "180-204 248-272"}};
+    for (const auto& r : kRows) {
+        const std::string got = reds(p, r.y, r.x0, r.x1);
+        if (got != r.want) std::fprintf(stderr, "  row %d from %d got: %s\n", r.y, r.x0, got.c_str());
+        CHECK(got == r.want);
+    }
+    CHECK(p.says("[a, b, c, d, e].map(e => Math.round(e.getBoundingClientRect().width) + ' ' + getComputedStyle(e).wordSpacing).join()", "140 10px,88 10px,72 -10px,62 -10px,110 20px"));
+    CHECK(p.says("['x', '10%', 'normal', '1em'].map(v => CSS.supports('word-spacing', v)).join()", "false,false,true,true"));
+}
+
 } // namespace
 
 void run_text_paint_tests() {
@@ -133,4 +150,5 @@ void run_text_paint_tests() {
     test_ink_values();
     test_lines();
     test_line_values();
+    test_word_spacing();
 }

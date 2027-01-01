@@ -1017,7 +1017,7 @@ enum Field : uint8_t {
     kShadow, kBorderTopColor, kBorderRightColor, kBorderBottomColor, kBorderLeftColor, kBorderTopWidth, kBorderRightWidth, kBorderBottomWidth,
     kBorderLeftWidth, kRadius, kOutline, kOutlineWidth, kOutlineOffset, kWidth, kHeight, kMinWidth, kMaxWidth, kMinHeight, kMaxHeight, kTop, kRight, kBottom, kLeft,
     kMarginTop, kMarginRight, kMarginBottom, kMarginLeft, kPaddingTop, kPaddingRight, kPaddingBottom, kPaddingLeft,
-    kVisibility, kLetterSpacing, kTextIndent, kFontSize, kLineHeight, kFontWeight, kZIndex, kFill, kFlexGrow, kFlexShrink,
+    kVisibility, kLetterSpacing, kWordSpacing, kTextIndent, kFontSize, kLineHeight, kFontWeight, kZIndex, kFill, kFlexGrow, kFlexShrink,
     kFlexBasis, kRowGap, kColGap, kPointerEvents, kFields
 };
 static_assert(kFields <= FieldSet::kTextField);
@@ -1071,6 +1071,7 @@ constexpr FieldOps kOps[] = {
     edge<&S::padding, &Edges::left>("padding-left"),
     {"visibility", mix_visibility, same_members<&S::visible>},
     field<&S::letter_spacing>("letter-spacing"),
+    field<&S::word_spacing>("word-spacing"),
     field<&S::text_indent>("text-indent"),
     field<&S::font_size>("font-size"),
     {"line-height", mix_line_height, same_members<&S::line_height, &S::line_height_px>},
@@ -1194,6 +1195,7 @@ FieldSet fields_of(PropId pid, std::string_view name) {
     case P::PaddingInline: case P::PaddingInlineStart: case P::PaddingInlineEnd: return bits(kPaddingLeft, kPaddingRight);
     case P::Visibility: return bits(kVisibility);
     case P::LetterSpacing: return bits(kLetterSpacing);
+    case P::WordSpacing: return bits(kWordSpacing);
     case P::TextIndent: return bits(kTextIndent);
     case P::FontSize: return bits(kFontSize);
     case P::LineHeight: return bits(kLineHeight);
@@ -1378,7 +1380,7 @@ void svg_field_values(const ComputedStyle& st, const FieldSet& fields, std::vect
 }
 
 bool inherited_values_differ(const ComputedStyle& a, const ComputedStyle& b) {
-    return a.visible != b.visible || a.letter_spacing != b.letter_spacing || a.text_indent != b.text_indent || a.font_size != b.font_size ||
+    return a.visible != b.visible || a.letter_spacing != b.letter_spacing || a.word_spacing != b.word_spacing || a.text_indent != b.text_indent || a.font_size != b.font_size ||
            a.line_height != b.line_height || a.line_height_px != b.line_height_px || a.font_weight != b.font_weight ||
            a.svg_fill != b.svg_fill || a.svg_fill_current != b.svg_fill_current || (a.svg.p != b.svg.p && a.svg.inherited() != b.svg.inherited());
 }

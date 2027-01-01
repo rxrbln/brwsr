@@ -2192,6 +2192,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             out = fmt_len(st.text_indent);
             return true;
         }
+        if (prop == "word-spacing") { out = fmt_px(st.word_spacing); return true; }
         if (prop == "letter-spacing") { out = st.letter_spacing == 0.0f ? "normal" : fmt_px(st.letter_spacing); return true; }
         if (prop == "vertical-align") {
             static constexpr const char* kNames[] = {"baseline", "top", "middle", "bottom", "sub", "super", "text-top", "text-bottom"};

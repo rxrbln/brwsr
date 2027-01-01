@@ -35,7 +35,8 @@ struct InlineRun {
     bool        font_italic = false;
     FontFamily  font_family = FontFamily::Sans;
     std::shared_ptr<const FontFamilyList> font_families;
-    float       letter_spacing = 0.0f;
+    float       letter_spacing = 0.0f, word_spacing = 0.0f;
+    TextSpacing spacing() const { return {letter_spacing, word_spacing}; }
     float       hang = 0.0f;     // width of the spaces at the end of a line that do not count
     TextLines   lines;
     std::shared_ptr<const TextInk> ink; // with the colors that are not `color`
