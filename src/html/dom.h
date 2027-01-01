@@ -209,7 +209,7 @@ struct Node {
     NodeId id;
     uint32_t _child_slot = 0; // maintained by ChildList
     uint32_t top_order = 0;   // in the top layer, the last one is above
-    uint32_t layout_mark = 0; // Document::layout_round, if something in this subtree changed since the last layout, and 1 more if its style did
+    uint64_t layout_mark = 0; // Document::layout_round, if something in this subtree changed since the last layout, and 1 more if its style did
     NodeType type = NodeType::Element;
     // Interactive, custom-element & fine-grained dirty flags (bit-packed into 1 byte)
     bool hovered : 1;
@@ -537,7 +537,7 @@ struct Document {
         bool _nodes = false;
     };
     LayoutFlag dirty_layout;
-    uint32_t layout_round = 2; // goes up by 2 with each layout
+    uint64_t layout_round = 2; // goes up by 2 with each layout
     bool dirty_paint = true;
     // Counts how often it was set, for what is kept as long as the style sheets are the same
     class CountedFlag {

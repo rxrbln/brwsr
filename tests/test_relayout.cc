@@ -182,12 +182,24 @@ void test_many_moves() {
     CHECK(p.after("at('m').style.height = '33.3px'") < 12);
 }
 
+// After 2^32 a round must not be taken for an old one, whose marks are still in the tree
+void test_many_rounds() {
+    Page p("<div><div><p id=a>one</p></div></div><p id=b>two</p>");
+    uint64_t& round = const_cast<Document*>(p.b.document())->layout_round;
+    const uint64_t old = round;
+    p.after("at('a').style.height = '50px'");
+    p.after("at('b').style.height = '60px'");
+    round = old + (uint64_t{1} << 32);
+    p.after("at('a').style.height = '90px'");
+}
+
 void run_relayout_tests() {
     Browser::compares_layouts() = true;
     test_kept_blocks();
     test_cases();
     test_any_changes();
     test_many_moves();
+    test_many_rounds();
     test_typing();
     test_other_view();
 }
