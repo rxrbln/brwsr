@@ -1399,7 +1399,12 @@ void paint_outline(const LayoutBox& box, std::vector<DrawCmd>& out, float op) {
     add_border_layers(cmd, {how, how, how, how}, out);
 }
 
-void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& out, float inherited_opacity) {
+// A box that changed its place or size, without effects
+OwnKind own_kind(const LayoutBox& box, bool grouped) {
+    return own_layers && own_layers->places && !grouped && !box.inline_fragment && !box.next_part ? own_layers->kind(box) : OwnKind::None;
+}
+
+void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& out, float inherited_opacity, bool grouped) {
     if (stack_low()) return;
     const bool pfg = is_flex_or_grid_container(parent);
     for_each_paint_child(parent, [&](const LayoutBox* ch) {
@@ -1409,11 +1414,14 @@ void paint_normal_flow_children(const LayoutBox& parent, std::vector<DrawCmd>& o
         if (op <= 0.0f) return;
         if (cst.position != Position::Static || establishes_stacking_context(*ch, false, pfg)) return;
         bool clip = false;
+        const OwnKind own = own_kind(*ch, grouped);
+        if (own != OwnKind::None) out.push_back(push_own_cmd(own));
         paint_box_self(*ch, out, op, clip);
-        paint_normal_flow_children(*ch, out, op);
+        paint_normal_flow_children(*ch, out, op, grouped);
         paint_box_scrollbars(*ch, out, op);
         if (clip) DisplayList::pop_clip_into(out);
         paint_outline(*ch, out, op);
+        if (own != OwnKind::None) out.push_back(pop_move_cmd());
     });
 }
 
@@ -1526,11 +1534,14 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
         } else {
             const float iop = sc.opacity * sc.box->style->opacity;
             bool iclip = false;
+            const OwnKind own = own_kind(*sc.box, around.grouped);
+            if (own != OwnKind::None) out.push_back(push_own_cmd(own));
             paint_box_self(*sc.box, out, iop, iclip);
-            paint_normal_flow_children(*sc.box, out, iop);
+            paint_normal_flow_children(*sc.box, out, iop, around.grouped);
             paint_box_scrollbars(*sc.box, out, iop);
             if (iclip) DisplayList::pop_clip_into(out);
             paint_outline(*sc.box, out, iop);
+            if (own != OwnKind::None) out.push_back(pop_move_cmd());
         }
         for (size_t i = 0; i < sc.clips.size(); ++i) DisplayList::pop_clip_into(out);
         if (bypass_self_clip) DisplayList::push_clip_into(out, self_clip_pb, self_clip_radii);
@@ -1546,7 +1557,7 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
         std::move(content.begin(), content.end(), std::back_inserter(out));
     }
     // (2) Non-positioned normal flow descendants in order-modified document order
-    paint_normal_flow_children(box, out, op);
+    paint_normal_flow_children(box, out, op, around.grouped);
     // (3) Positioned z-index: auto / 0 boxes and z-index: 0 stacking contexts in order-modified document order
     for (const auto& item : zero_pos) paint_sc_item(item);
     // (4) Positive z-index stacking contexts
@@ -1569,9 +1580,9 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& out, flo
     else if (sticky) out.push_back(push_move_cmd(false, box.sticky));
     // Inside of that: its own motion is what the layer has
     const ComputedStyle& st = *box.style;
-    const bool may = own_layers && *own_layers && part == PlanePart::None && !is_root && !around.grouped &&
-                     (st.opacity < 1.0f || st.filters || st.backdrop_filters || st.has_any_transform());
-    const OwnKind own = may ? (*own_layers)(box) : OwnKind::None;
+    const bool may = own_layers && own_layers->kind && part == PlanePart::None && !is_root && !around.grouped &&
+                     (own_layers->places || st.opacity < 1.0f || st.filters || st.backdrop_filters || st.has_any_transform());
+    const OwnKind own = may ? own_layers->kind(box) : OwnKind::None;
     if (own != OwnKind::None) out.push_back(push_own_cmd(own));
     around.fixed |= fixed;
     around.sticky |= sticky;

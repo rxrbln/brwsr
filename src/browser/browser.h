@@ -695,6 +695,7 @@ private:
     static float root_font_size(const StyleScope& at);
     void stop_animations(const Node* n);
     void note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due);
+    void note_placed(const Node* n, const ComputedStyle& old, const ComputedStyle& st);
     void note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r);
     bool update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored, const StyleScope& at);
     // `again`: elements that need another style themselves, since a custom property has another value

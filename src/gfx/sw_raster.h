@@ -25,6 +25,14 @@ struct LayerBitmap {
 // The gradient of a DrawOp::Gradient command as an image of its own.
 std::shared_ptr<Image> rasterize_gradient(const DrawCmd& cmd, int w, int h);
 
+// Pixels [x0, x1) of row y that a clip with round corners or another shape hides, or shows in part: left is 0 to 254.
+struct ClipRun {
+    int     y = 0, x0 = 0, x1 = 0;
+    uint8_t left = 0;
+};
+// `box` and `radii` are in pixels, the points of `geo` become so by the scale and the shifts.
+std::vector<ClipRun> clip_runs(const Rect& box, const CornerRadii& radii, const ClipGeo* geo, float scale, float shift_x, float shift_y, const PixelRect& area);
+
 class SoftwareRenderer {
 public:
     void resize(int width, int height);

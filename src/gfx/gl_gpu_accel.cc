@@ -599,16 +599,6 @@ std::string vs_header(ShaderDialect d) {
     return {};
 }
 
-std::string fs_header(ShaderDialect d) {
-    switch (d) {
-    case ShaderDialect::Glsl330: return "#version 330 core\nout vec4 frag_color;\n";
-    case ShaderDialect::Glsl130: return "#version 130\nout vec4 frag_color;\n";
-    case ShaderDialect::Glsl120: return "#version 120\n";
-    case ShaderDialect::None:    return {};
-    }
-    return {};
-}
-
 const char* kw_vs_in(ShaderDialect d)  { return (d == ShaderDialect::Glsl120) ? "attribute" : "in"; }
 const char* kw_vs_out(ShaderDialect d) { return (d == ShaderDialect::Glsl120) ? "varying" : "out"; }
 const char* kw_fs_in(ShaderDialect d)  { return (d == ShaderDialect::Glsl120) ? "varying" : "in"; }
@@ -645,6 +635,28 @@ constexpr const char* kGlslSdfHelper =
     "    return clamp(0.5 - d / max(px, 1e-4), 0.0, 1.0);\n"
     "}\n";
 
+// Coverage by the round clips around what is drawn, each (x, y, half width, half height) in window pixels from the bottom
+constexpr int kMaxShaderClips = 4;
+constexpr const char* kGlslClip =
+    "uniform int u_clips;\n"
+    "uniform vec4 u_clip[4];\n"
+    "uniform vec4 u_clip_rx[4];\n"
+    "uniform vec4 u_clip_ry[4];\n"
+    "float clip_coverage() {\n"
+    "    float cov = 1.0;\n"
+    "    for (int i = 0; i < u_clips; ++i) {\n"
+    "        vec2 p = gl_FragCoord.xy - u_clip[i].xy;\n"
+    "        cov = min(cov, box_coverage(vec2(p.x, -p.y), u_clip[i].zw, u_clip_rx[i], u_clip_ry[i]));\n"
+    "    }\n"
+    "    return cov;\n"
+    "}\n";
+
+std::string fs_header(ShaderDialect d) {
+    const char* version = d == ShaderDialect::Glsl330 ? "#version 330 core\nout vec4 frag_color;\n" :
+                          d == ShaderDialect::Glsl130 ? "#version 130\nout vec4 frag_color;\n" : "#version 120\n";
+    return std::string(version) + kGlslSdfHelper + kGlslClip;
+}
+
 // 1. Streaming VBO Batch Shader (solid quads, RGBA textured quads, single-channel glyph atlas)
 std::string make_batch_vs(ShaderDialect d) {
     std::string s = vs_header(d);
@@ -675,7 +687,7 @@ std::string make_batch_fs(ShaderDialect d) {
          "    } else if (u_mode == 2) {\n"
          "        c *= "; s += kw_tex2d(d); s += "(u_tex, v_uv).r;\n"
          "    }\n"
-         "    "; s += kw_fout(d); s += " = c;\n"
+         "    "; s += kw_fout(d); s += " = c * clip_coverage();\n"
          "}\n";
     return s;
 }
@@ -722,7 +734,6 @@ std::string make_sdf_fs(ShaderDialect d) {
          "uniform float u_sigma;\n"      // Gaussian sigma for shadow
          "uniform int   u_inset;\n"      // 0=outset shadow, 1=inset shadow
          "uniform float u_opacity;\n";
-    s += kGlslSdfHelper;
     s += "float erf_approx(float x) {\n"
          "    float sg = (x < 0.0) ? -1.0 : 1.0;\n"
          "    float a = abs(x);\n"
@@ -795,7 +806,7 @@ std::string make_sdf_fs(ShaderDialect d) {
          "        }\n"
          "        out_col = vec4(u_color_t.rgb, u_color_t.a * sh_alpha * u_opacity);\n"
          "    }\n"
-         "    "; s += kw_fout(d); s += " = vec4(out_col.rgb * out_col.a, out_col.a);\n"
+         "    "; s += kw_fout(d); s += " = vec4(out_col.rgb * out_col.a, out_col.a) * clip_coverage();\n"
          "}\n";
     return s;
 }
@@ -816,7 +827,6 @@ std::string make_gradient_fs(ShaderDialect d) {
          "uniform vec4  u_radii[2];\n"
          "uniform int   u_has_radii;\n"
          "uniform float u_opacity;\n";
-    s += kGlslSdfHelper;
     s += "void main() {\n"
          "    float t = 0.0;\n"
          "    if (u_kind == 0) {\n"
@@ -852,7 +862,7 @@ std::string make_gradient_fs(ShaderDialect d) {
          "    if (u_has_radii != 0) {\n"
          "        cov = box_coverage(v_center, u_half_size, u_radii[0], u_radii[1]);\n"
          "    }\n"
-                  "    "; s += kw_fout(d); s += " = col * (cov * u_opacity);\n"
+                  "    "; s += kw_fout(d); s += " = col * (cov * u_opacity * clip_coverage());\n"
          "}\n";
     return s;
 }
@@ -873,7 +883,6 @@ std::string make_tex_composite_fs(ShaderDialect d) {
          "uniform vec4  u_radii[2];\n"
          "uniform int   u_has_radii;\n"
          "uniform float u_opacity;\n";
-    s += kGlslSdfHelper;
     s += "void main() {\n"
          "    vec4 col = "; s += kw_tex2d(d); s += "(u_tex, clamp(v_uv, u_uv_bounds.xy, u_uv_bounds.zw));\n"
          "    if (u_premultiplied != 0 && col.a > 1e-4) {\n"
@@ -887,7 +896,7 @@ std::string make_tex_composite_fs(ShaderDialect d) {
          "        cov = box_coverage(v_center, u_half_size, u_radii[0], u_radii[1]);\n"
          "    }\n"
          "    col.a *= cov * u_opacity;\n"
-         "    "; s += kw_fout(d); s += " = vec4(col.rgb * col.a, col.a);\n"
+         "    "; s += kw_fout(d); s += " = vec4(col.rgb * col.a, col.a) * clip_coverage();\n"
          "}\n";
     return s;
 }
@@ -906,9 +915,9 @@ std::string make_blend_fs(ShaderDialect d, BlendMode mode) {
     s += "void main() {\n"
          "    vec4 top = "; s += kw_tex2d(d); s += "(u_tex, v_uv) * u_opacity;\n"
          "    vec4 below = "; s += kw_tex2d(d); s += "(u_backdrop, (gl_FragCoord.xy - u_region.xy) * u_region.zw);\n"
-         "    "; s += kw_fout(d); s += " = ";
+         "    "; s += kw_fout(d); s += " = mix(below, ";
     s += plain ? mode == BlendMode::Normal ? "top + below * (1.0 - top.a)" : "min(top + below, vec4(1.0))" : std::string(blend.name) + "(top, below)";
-    s += ";\n}\n";
+    s += ", clip_coverage());\n}\n";
     return s;
 }
 
@@ -1136,12 +1145,40 @@ struct GlGpuAccel::Impl {
         cur_scissor_valid = false;
     }
 
+    // Round clips that the shaders apply; each program gets them when it is used next
+    struct ShaderClip { float box[4], rx[4], ry[4]; };
+    struct ClipLocs {
+        GLuint   prog = 0;
+        GLint    count = -1, box = -1, rx = -1, ry = -1;
+        uint64_t set = 0; // clip_number, at first no clips
+    };
+    std::vector<ShaderClip> shader_clips;
+    std::vector<ClipLocs>   clip_locs;
+    uint64_t clip_number = 0;
+    bool     clips_off = false;
+
     void use_program(GLuint prog) {
         if (!cur_prog_valid || cur_prog != prog) {
             gl.UseProgram(prog);
             cur_prog = prog;
             cur_prog_valid = true;
         }
+        const auto at = std::find_if(clip_locs.begin(), clip_locs.end(), [&](const ClipLocs& l) { return l.prog == prog; });
+        if (at == clip_locs.end() || at->set == clip_number) return;
+        at->set = clip_number;
+        const int n = clips_off ? 0 : static_cast<int>(shader_clips.size());
+        gl.Uniform1i(at->count, n);
+        if (n == 0) return;
+        float all[3][kMaxShaderClips * 4] = {};
+        for (int i = 0; i < n; ++i) {
+            const ShaderClip& c = shader_clips[static_cast<size_t>(i)];
+            std::copy(c.box, c.box + 4, all[0] + i * 4);
+            std::copy(c.rx, c.rx + 4, all[1] + i * 4);
+            std::copy(c.ry, c.ry + 4, all[2] + i * 4);
+        }
+        gl.Uniform4fv(at->box, n, all[0]);
+        gl.Uniform4fv(at->rx, n, all[1]);
+        gl.Uniform4fv(at->ry, n, all[2]);
     }
 
     void bind_vao(GLuint vao) {
@@ -1264,6 +1301,8 @@ struct GlGpuAccel::Impl {
             gl.DeleteProgram(prog);
             return 0;
         }
+        clip_locs.push_back({prog, gl.GetUniformLocation(prog, "u_clips"), gl.GetUniformLocation(prog, "u_clip"),
+                             gl.GetUniformLocation(prog, "u_clip_rx"), gl.GetUniformLocation(prog, "u_clip_ry")});
         return prog;
     }
 
@@ -1381,6 +1420,7 @@ struct GlGpuAccel::Impl {
             if (p && gl.DeleteProgram) { gl.DeleteProgram(p); }
             p = 0;
         };
+        clip_locs.clear();
         del(p_batch.prog);
         del(p_sdf.prog);
         del(p_grad.prog);
@@ -1560,6 +1600,9 @@ struct GlGpuAccel::Impl {
         effects_asked = false;
         if (capture_tex) { glDeleteTextures(1, &capture_tex); capture_tex = 0; }
         capture_alloc_w = capture_alloc_h = 0;
+        for (const Clip& c : clips) if (c.tex) glDeleteTextures(1, &c.tex);
+        clips.clear();
+        n_clips = 0;
 
         batch_verts.clear();
 
@@ -1703,6 +1746,23 @@ struct GlGpuAccel::Impl {
         capture_alloc_w = alloc_w;
         capture_alloc_h = alloc_h;
         return true;
+    }
+
+    // A clip with smooth edges: a copy of the pixels that it hides, in one part for each quarter of its box
+    struct Clip {
+        struct Part { int x0 = 0, y0 = 0, x1 = 0, y1 = 0, to_x = 0, to_y = 0; }; // in the window, and where in the texture
+        GLuint tex = 0;
+        int    w = 0, h = 0;
+        int    mid_x = 0, mid_y = 0;
+        Part   parts[4];
+        std::vector<ClipRun> runs;
+    };
+    std::vector<Clip> clips; // the textures stay for the next ones
+    size_t n_clips = 0;
+
+    void blend_by(GLenum src, GLenum dst) {
+        if (gl.BlendFuncSeparate) gl.BlendFuncSeparate(src, dst, src, dst);
+        else glBlendFunc(src, dst);
     }
 
     // While it lives, drawing goes unclipped and unblended into textures
@@ -2018,6 +2078,122 @@ void GlGpuAccel::end_frame() {
 // ----------------------------------------------------------------------------
 // 2. Streaming VBO Quad/Batch Renderer
 // ----------------------------------------------------------------------------
+
+bool GlGpuAccel::push_clip(const std::vector<ClipRun>& runs, int mid_x, int mid_y, const std::vector<Rect>& drawn) {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (!_impl->ready) return false;
+    Impl::AutoScope scope(_impl.get());
+    _impl->flush_batch();
+    if (_impl->n_clips == _impl->clips.size()) _impl->clips.emplace_back();
+    Impl::Clip& c = _impl->clips[_impl->n_clips];
+    c.runs.clear();
+    for (const ClipRun& r : runs) {
+        if (r.x0 < mid_x && mid_x < r.x1) {
+            c.runs.push_back({r.y, r.x0, mid_x, r.left});
+            c.runs.push_back({r.y, mid_x, r.x1, r.left});
+        } else {
+            c.runs.push_back(r);
+        }
+    }
+    c.mid_x = mid_x;
+    c.mid_y = mid_y;
+    std::fill(std::begin(c.parts), std::end(c.parts), Impl::Clip::Part{});
+    const auto part_of = [&](const ClipRun& r) { return (r.x0 >= mid_x) + 2 * (r.y >= mid_y); };
+    bool wanted[4] = {};
+    for (const ClipRun& r : c.runs) {
+        bool& want = wanted[part_of(r)];
+        const float x0 = static_cast<float>(r.x0 - 1), x1 = static_cast<float>(r.x1 + 1), y0 = static_cast<float>(r.y - 1), y1 = static_cast<float>(r.y + 2);
+        want = want || std::any_of(drawn.begin(), drawn.end(), [&](const Rect& d) { return d.x < x1 && d.x + d.w > x0 && d.y < y1 && d.y + d.h > y0; });
+    }
+    std::erase_if(c.runs, [&](const ClipRun& r) { return !wanted[part_of(r)]; });
+    for (const ClipRun& r : c.runs) {
+        Impl::Clip::Part& p = c.parts[part_of(r)];
+        if (p.x0 >= p.x1) p = {r.x0, r.y, r.x1, r.y + 1, 0, 0};
+        p.x0 = std::min(p.x0, r.x0);
+        p.x1 = std::max(p.x1, r.x1);
+        p.y0 = std::min(p.y0, r.y);
+        p.y1 = std::max(p.y1, r.y + 1);
+    }
+    const auto w = [&](int i) { return c.parts[i].x1 - c.parts[i].x0; };
+    const auto h = [&](int i) { return c.parts[i].y1 - c.parts[i].y0; };
+    c.parts[1].to_x = c.parts[3].to_x = std::max(w(0), w(2));
+    c.parts[2].to_y = c.parts[3].to_y = std::max(h(0), h(1));
+    const int all_w = c.parts[1].to_x + std::max(w(1), w(3)), all_h = c.parts[2].to_y + std::max(h(2), h(3));
+    if (all_w > c.w || all_h > c.h) {
+        c.w = std::max(c.w, (all_w + 63) & ~63);
+        c.h = std::max(c.h, (all_h + 63) & ~63);
+        if (!c.tex) glGenTextures(1, &c.tex);
+        _impl->bind_tex0(c.tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, static_cast<GLint>(kGlClampToEdge));
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, static_cast<GLint>(kGlClampToEdge));
+        glTexImage2D(GL_TEXTURE_2D, 0, _impl->rgba_internal_fmt(), c.w, c.h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    }
+    for (int i = 0; i < 4; ++i) {
+        const Impl::Clip::Part& p = c.parts[i];
+        if (w(i) <= 0) continue;
+        _impl->bind_tex0(c.tex);
+        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, p.to_x, p.to_y, p.x0, _impl->vp_h - p.y1, w(i), h(i)); // rows from the bottom
+    }
+    ++_impl->n_clips;
+    return true;
+#else
+    (void)runs; (void)mid_x; (void)mid_y; (void)drawn;
+    return false;
+#endif
+}
+
+bool GlGpuAccel::push_round_clip(const Rect& r, const CornerRadii& radii) {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (!_impl->ready || _impl->shader_clips.size() >= static_cast<size_t>(kMaxShaderClips)) return false;
+    flush();
+    _impl->shader_clips.push_back({{r.x + r.w * 0.5f, static_cast<float>(_impl->vp_h) - (r.y + r.h * 0.5f), r.w * 0.5f, r.h * 0.5f},
+                                   {radii.tl, radii.tr, radii.br, radii.bl}, {radii.tl_y, radii.tr_y, radii.br_y, radii.bl_y}});
+    ++_impl->clip_number;
+    return true;
+#else
+    (void)r; (void)radii;
+    return false;
+#endif
+}
+
+void GlGpuAccel::pop_round_clip() {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (!_impl->ready || _impl->shader_clips.empty()) return;
+    flush();
+    _impl->shader_clips.pop_back();
+    ++_impl->clip_number;
+#endif
+}
+
+// What was there counts where the clip hides, what was drawn since where it shows
+void GlGpuAccel::pop_clip() {
+#if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
+    if (!_impl->ready || _impl->n_clips == 0) return;
+    Impl::AutoScope scope(_impl.get());
+    _impl->flush_batch();
+    const Impl::Clip& c = _impl->clips[--_impl->n_clips];
+    if (c.runs.empty()) return;
+    const float u = 1.0f / static_cast<float>(c.w), v = 1.0f / static_cast<float>(c.h);
+    _impl->clips_off = true;
+    ++_impl->clip_number;
+    for (const bool back : {false, true}) {
+        _impl->blend_by(back ? GL_ONE : GL_ZERO, back ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
+        _impl->set_batch_state(back ? 1 : 0, back ? c.tex : 0);
+        for (const ClipRun& r : c.runs) {
+            const Impl::Clip::Part& p = c.parts[(r.x0 >= c.mid_x) + 2 * (r.y >= c.mid_y)];
+            const float x0 = static_cast<float>(r.x0), x1 = static_cast<float>(r.x1), y0 = static_cast<float>(r.y);
+            const float tx = static_cast<float>(p.to_x - p.x0), ty = static_cast<float>(p.to_y + p.y1);
+            _impl->push_batch_quad(x0, y0, x1, y0 + 1.0f, (x0 + tx) * u, (ty - y0) * v, (x1 + tx) * u, (ty - y0 - 1.0f) * v, 255, 255, 255, static_cast<uint8_t>(255 - r.left));
+        }
+        _impl->flush_batch();
+    }
+    _impl->blend_by(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    _impl->clips_off = false;
+    ++_impl->clip_number;
+#endif
+}
 
 void GlGpuAccel::draw_solid_quad(Rect r, Color c, float opacity) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)

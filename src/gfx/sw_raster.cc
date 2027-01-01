@@ -263,6 +263,26 @@ RClip rounded_shape(const Rect& r, CornerRadii radii) {
     return {ClipShape::Rect, r.x + r.w * 0.5f, r.y + r.h * 0.5f, r.w * 0.5f, r.h * 0.5f, radii, nullptr};
 }
 
+RClip clip_shape(const Rect& box, const CornerRadii& radii, const ClipGeo* from, float scale, float shift_x, float shift_y) {
+    if (!from) return rounded_shape(box, radii);
+    RClip rc;
+    rc.shape = from->shape;
+    if (rc.shape == ClipShape::Polygon) {
+        auto geo = std::make_shared<ClipGeo>();
+        geo->shape = ClipShape::Polygon;
+        geo->even_odd = from->even_odd;
+        geo->poly.reserve(from->poly.size());
+        for (const auto& pt : from->poly) geo->poly.emplace_back(pt.first * scale + shift_x, pt.second * scale + shift_y);
+        rc.geo = std::move(geo);
+    } else {
+        rc.cx = from->cx * scale + shift_x;
+        rc.cy = from->cy * scale + shift_y;
+        rc.hx = from->rx * scale;
+        rc.hy = from->ry * scale;
+    }
+    return rc;
+}
+
 // A pixel buffer with its clip stack. The colours are premultiplied, or opaque in the base surface.
 struct Surface {
     uint8_t* fb = nullptr;
@@ -1229,27 +1249,7 @@ private:
         sf.clips.push_back(next);
         sf.clip_has_rc.push_back(round);
         if (!round) return;
-        if (!cmd.clip_geo) {
-            sf.rclips.push_back(rounded_shape(box, cr));
-            return;
-        }
-        RClip rc;
-        rc.shape = cmd.clip_geo->shape;
-        if (rc.shape == ClipShape::Polygon) {
-            auto geo = std::make_shared<ClipGeo>();
-            geo->shape = ClipShape::Polygon;
-            geo->even_odd = cmd.clip_geo->even_odd;
-            geo->poly.reserve(cmd.clip_geo->poly.size());
-            for (const auto& pt : cmd.clip_geo->poly)
-                geo->poly.emplace_back(pt.first * sf.scale + sf.shift_x, pt.second * sf.scale + sf.shift_y);
-            rc.geo = std::move(geo);
-        } else {
-            rc.cx = cmd.clip_geo->cx * sf.scale + sf.shift_x;
-            rc.cy = cmd.clip_geo->cy * sf.scale + sf.shift_y;
-            rc.hx = cmd.clip_geo->rx * sf.scale;
-            rc.hy = cmd.clip_geo->ry * sf.scale;
-        }
-        sf.rclips.push_back(std::move(rc));
+        sf.rclips.push_back(clip_shape(box, cr, cmd.clip_geo.get(), sf.scale, sf.shift_x, sf.shift_y));
     }
 
     void pop_clip() {
@@ -1323,6 +1323,31 @@ void render_cmds(const std::vector<DrawCmd>& cmds, FontEngine& fonts,
 }
 
 } // namespace
+
+std::vector<ClipRun> clip_runs(const Rect& box, const CornerRadii& radii, const ClipGeo* geo, float scale, float shift_x, float shift_y, const PixelRect& area) {
+    std::vector<ClipRun> out;
+    const std::vector<RClip> shape{clip_shape(box, radii, geo, scale, shift_x, shift_y)};
+    RowClipper rc({area.x0, area.y0, area.x1, area.y1}, shape);
+    for (int y = area.y0; y < area.y1; ++y) {
+        if (!rc.row(y)) {
+            out.push_back({y, area.x0, area.x1, 0});
+            continue;
+        }
+        const auto edge = [&](int from, int to) {
+            for (int x = from; x < to; ++x) {
+                const uint8_t left = static_cast<uint8_t>(rc.cov(x));
+                if (left == 255u) continue;
+                if (!out.empty() && out.back().y == y && out.back().x1 == x && out.back().left == left) ++out.back().x1;
+                else out.push_back({y, x, x + 1, left});
+            }
+        };
+        if (area.x0 < rc.x0) out.push_back({y, area.x0, rc.x0, 0});
+        edge(rc.x0, rc.f0);
+        edge(rc.f1, rc.x1);
+        if (rc.x1 < area.x1) out.push_back({y, rc.x1, area.x1, 0});
+    }
+    return out;
+}
 
 std::shared_ptr<Image> SoftwareRenderer::image() const {
     auto img = std::make_shared<Image>();
