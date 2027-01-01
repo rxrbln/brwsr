@@ -91,6 +91,15 @@ struct LayoutBox {
     std::shared_ptr<Image> image;
     std::vector<std::shared_ptr<Image>> bg_images, mask_images; // of style.bg and style.mask, null without a loaded one
     std::shared_ptr<Image> border_image; // of style.border_image, null without a loaded one
+    struct Baselines { // of the first and the last line of text, from content_box.y
+        float first = 0.0f, last = 0.0f;
+        bool any = false;
+        void add(float y) {
+            first = any ? std::min(first, y) : y;
+            last = any ? std::max(last, y) : y;
+            any = true;
+        }
+    } baselines;
     struct Slice {
         float before = 0.0f, after = 0.0f;                                    // widths of the other lines
         float border_l = 0.0f, border_r = 0.0f, pad_l = 0.0f, pad_r = 0.0f;   // on the first and the last line

@@ -459,6 +459,15 @@ void test_space_before_end() {
     CHECK(same_boxes(boxes_of(style + fixed, "[x.firstChild.getClientRects().length]"), "a:1 a:2 a:2 a:1 a:2"));
 }
 
+// CSS 2.1 10.8.1: the baseline of an inline-block is that of its last line, also of one without text. Values of Chromium
+void test_lines_without_text() {
+    std::string page = "<style>body { margin: 0; font: 16px/20px monospace } .k { height: 120px } b { display: inline-block; width: 50px } u { display: inline-block; width: 47px; height: 47px } .m { vertical-align: middle } s { display: inline-block; width: 30px; height: 10px; vertical-align: middle }</style>";
+    for (const char* in : {"<u class=m></u>", "<u></u>", "<u style='vertical-align: top'></u>", "<u class=m></u><p style='margin: 0; height: 9px'></p>", "<br>", "<i style='padding: 3px'></i>", "<div style='height: 9px'><u class=m></u></div>"})
+        page += std::string("<div class=k>x<b>") + in + "</b><s id=a></s></div>";
+    page += "<div class=k>x<b style='overflow: hidden'><u class=m></u></b><s id=a></s></div><div class=k style='display: flex; align-items: baseline'><b><u class=m></u></b><s id=a></s></div>";
+    CHECK(same_boxes(boxes_of(page, "[Math.round(r.top - y)]"), "a:19 a:38 a:6 a:19 a:6 a:6 a:19 a:38 a:18"));
+}
+
 // HTML 4.8.7: an <object> shows its picture, and what is inside if there is none. Sizes of Chromium
 void test_object_images() {
     const auto svg = [](const char* size) { return "'data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 " + std::string(size) + "></svg>'"; };
@@ -515,6 +524,7 @@ void run_computed_style_tests() {
     test_least_widths();
     test_space_before_end();
     test_object_images();
+    test_lines_without_text();
     test_lines_beside_floats();
     test_flex_sides();
     test_textarea_scroll_height();

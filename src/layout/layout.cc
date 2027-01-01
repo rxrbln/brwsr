@@ -1637,7 +1637,9 @@ struct LayoutCtx {
             y = !found ? v : last ? std::max(y, v) : std::min(y, v);
             found = true;
         };
-        for (const auto& run : b.inline_runs) {
+        if (b.baselines.any) add(b.content_box.y + (last ? b.baselines.last : b.baselines.first));
+        const bool in_lines = b.baselines.any || b.inline_fragment; // whatever is in a line has its baseline
+        if (!in_lines) for (const auto& run : b.inline_runs) {
             const FontMetrics m = metrics_of(FontKey{run.font_family, run.font_size, run.font_weight, run.font_italic, run.font_families.get()});
             add(run.rect.y + std::floor((run.rect.h - (m.ascent + m.descent)) * 0.5f) + m.ascent);
         }
@@ -1647,6 +1649,7 @@ struct LayoutCtx {
             const Display d = ch->style.display;
             const bool atomic = d == Display::InlineBlock || d == Display::InlineFlex || d == Display::InlineGrid ||
                                 (d == Display::Inline && ch->node && (replaced(ch->node) || is_control(ch->node)));
+            if (atomic && in_lines) continue;
             if (atomic) add(ch->border_box.y - ch->mar_t + box_baseline(*ch, ch->node == b.node));
             else if (find_baseline(*ch, last, v)) add(v);
         }
@@ -2553,6 +2556,7 @@ struct LayoutCtx {
             if (!any) text_extent(ps, above, below); // for empty boxes
             if (any && (trim & kTrimStart) && &bl == &lines.front()) y -= trimmed(ps, above, true);
             const float base = y + above;
+            if (any) parent.baselines.add(base - parent.content_box.y);
 
             float x = bl.lx, more_space = 0.0f; // for each space of justified text
             const bool last = &bl == &lines.back() || std::any_of(line.begin(), line.end(), [](const LineItem& it) { return it.kind == Kind::Br; });
