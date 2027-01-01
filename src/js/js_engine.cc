@@ -12960,6 +12960,16 @@ R"JS(
     return o;
   };
   G.CSS = {
+    registerProperty(definition) {
+      const fail = why => { throw new TypeError("Failed to execute 'registerProperty' on 'CSS': " + why); };
+      if (!arguments.length) fail('1 argument required, but only 0 present.');
+      if (definition == null || (typeof definition !== 'object' && typeof definition !== 'function')) fail("The provided value is not of type 'PropertyDefinition'.");
+      const { inherits, initialValue, name, syntax } = definition;
+      if (inherits === undefined) fail('Required member is undefined: inherits');
+      if (name === undefined) fail('Required member is undefined: name');
+      const error = _H.__brwsr_register_property(String(name), syntax === undefined ? '*' : String(syntax), !!inherits, initialValue === undefined ? '' : String(initialValue));
+      if (error) throw new G.DOMException("Failed to execute 'registerProperty' on 'CSS': " + (error === 'SyntaxError' ? 'The name, the syntax or the initial value is invalid.' : 'The name provided has already been registered.'), error);
+    },
     supports(a, b) {
       return arguments.length >= 2 ? _H.__brwsr_css_supports(`(${a}:${b})`) : _H.__brwsr_css_supports(String(a)) || _H.__brwsr_css_supports(`(${a})`);
     },
@@ -21865,6 +21875,16 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_css_supports", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         return argc > 0 && eval_supports_condition(r->toString(a[0])) ? JS_TRUE : JS_FALSE;
     }, "__brwsr_css_supports"));
+    set_hook(b, rt, "__brwsr_register_property", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->doc || argc < 4) return JS_UNDEF;
+        const auto done = register_property(*br->doc, {r->toString(a[0]), r->toString(a[1]), isTruthy(a[2]), std::string(trim_view(r->toString(a[3])))});
+        if (done == PropertyRegistration::Done) {
+            if (Node* html = br->doc->document_element()) mark_dom_mutated(br->doc, html, true, true);
+            return JS_UNDEF;
+        }
+        return fromPtr(TAG_STR, r->newString(done == PropertyRegistration::Known ? "InvalidModificationError" : "SyntaxError"));
+    }, "__brwsr_register_property"));
     set_hook(b, rt, "__brwsr_set_doc_css", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || !br->doc) return JS_UNDEF;

@@ -252,6 +252,8 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
 
 } // namespace
 
+std::string css_px_text(float v) { return px(v); }
+
 std::string css_color_text(Color c) {
     std::string out = (c.a == 255 ? "rgb(" : "rgba(") + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b);
     if (c.a == 255) return out + ")";

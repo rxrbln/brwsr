@@ -67,6 +67,7 @@ struct SmallTokens {
 };
 
 std::string_view background_part(PropId pid);
+std::vector<std::string_view> split_top_level(std::string_view s, char sep);
 void copy_mask_property(FillStyle& to, const FillStyle& from, std::string_view name);
 bool parse_length(std::string_view raw, Length& out, float font_px = 16.0f, float root_px = 16.0f, float vw = 1280.0f, float vh = 800.0f);
 
@@ -1302,9 +1303,16 @@ bool validate_property_syntax_atom(std::string_view syn, std::string_view val, C
     val = trim_view(val);
     if (syn.empty() || val.empty()) return false;
     if (syn == "*") return true;
-    // Strip multiplier '+' or '#' if present (e.g. "<length>+", "<color>#")
+    // "<length>+" and "<color>#" take one value or a list
     if (syn.size() > 1 && (syn.back() == '+' || syn.back() == '#')) {
-        syn = trim_view(syn.substr(0, syn.size() - 1));
+        const std::string_view one = trim_view(syn.substr(0, syn.size() - 1));
+        const auto fits = [&](std::string_view item) { return validate_property_syntax_atom(one, item, current_color, fp, root_font, vw, vh); };
+        if (syn.back() == '#') {
+            const auto items = split_top_level(val, ',');
+            return std::all_of(items.begin(), items.end(), fits);
+        }
+        const auto items = split_css_tokens(val);
+        return std::all_of(items.begin(), items.end(), fits);
     }
     if (ascii_ieq(syn, "<color>")) {
         Color c;
@@ -1345,7 +1353,34 @@ bool validate_property_syntax_atom(std::string_view syn, std::string_view val, C
         return !val.empty() && !ascii_ieq(val, "initial") && !ascii_ieq(val, "inherit") && !ascii_ieq(val, "unset");
     }
     if (syn.front() != '<') {
-        return ascii_ieq(syn, val);
+        return syn == val;
+    }
+    return true;
+}
+
+// A syntax string of CSS Properties and Values 5.1
+bool is_property_syntax(std::string_view syntax) {
+    syntax = trim_view(syntax);
+    if (syntax == "*") return true;
+    for (bool more = true; more;) {
+        const size_t bar = syntax.find('|');
+        std::string_view one = trim_view(syntax.substr(0, bar));
+        more = bar != std::string_view::npos;
+        if (more) syntax.remove_prefix(bar + 1);
+        const bool several = !one.empty() && (one.back() == '+' || one.back() == '#');
+        if (several) one.remove_suffix(1);
+        if (one.empty()) return false;
+        if (one.front() == '<') {
+            static constexpr std::string_view kTypes[] = {"<angle>", "<color>", "<custom-ident>", "<image>", "<integer>", "<length>", "<length-percentage>", "<number>",
+                                                          "<percentage>", "<resolution>", "<string>", "<time>", "<transform-function>", "<url>"};
+            if (one == "<transform-list>" ? several : std::find(std::begin(kTypes), std::end(kTypes), one) == std::end(kTypes)) return false;
+            continue;
+        }
+        for (const std::string_view wide : {"initial", "inherit", "unset", "revert", "revert-layer", "default"})
+            if (ascii_ieq(one, wide)) return false;
+        if (is_ascii_digit(one.front())) return false;
+        for (const char c : one)
+            if (!is_ascii_alpha(c) && !is_ascii_digit(c) && c != '-' && c != '_' && c != '\\' && static_cast<unsigned char>(c) < 0x80) return false;
     }
     return true;
 }
@@ -1363,6 +1398,33 @@ bool validate_property_syntax(std::string_view syntax, std::string_view val, Col
         pos = bar + 1;
     }
     return false;
+}
+
+// What a value computes to for its syntax: lengths in px, colors as rgb(); other values stay as they are
+std::string computed_by_syntax(std::string_view syntax, std::string_view val, Color current, float fp, float root_font, float vw, float vh) {
+    for (size_t pos = 0; pos <= syntax.size();) {
+        const size_t bar = std::min(syntax.find('|', pos), syntax.size());
+        const std::string_view one = trim_view(syntax.substr(pos, bar - pos));
+        pos = bar + 1;
+        const bool length = ascii_istarts_with(one, "<length"), color = ascii_istarts_with(one, "<color>");
+        if ((!length && !color) || !validate_property_syntax_atom(one, val, current, fp, root_font, vw, vh)) continue;
+        const char sep = one.back() == '#' ? ',' : ' ';
+        std::string out;
+        const auto add = [&](std::string_view item) {
+            item = trim_view(item);
+            if (!out.empty()) out += sep == ',' ? ", " : " ";
+            Color c;
+            Length l;
+            if (color && !ascii_ieq(item, "currentcolor") && parse_color_or_current(item, current, c)) out += css_color_text(c);
+            else if (length && parse_length(item, l, fp, root_font, vw, vh) && !l.is_auto() && !l.is_intrinsic() && l.unit != Length::Unit::Percent && l.calc_pct == 0.0f && !l.math) out += css_px_text(l.resolve(0.0f, fp, root_font, vw, vh));
+            else out += item;
+        };
+        if (one.back() == '>') add(val);
+        else if (sep == ',') for (const auto item : split_top_level(val, ',')) add(item);
+        else for (const auto item : split_css_tokens(val)) add(item);
+        return out;
+    }
+    return std::string(val);
 }
 
 enum class CssWideKw : uint8_t { Unset, Initial, Inherit };
@@ -1867,7 +1929,6 @@ struct ValueContext {
 };
 
 bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueContext& cx, Length& x, Length& y, int axis = 0);
-std::vector<std::string_view> split_top_level(std::string_view s, char sep);
 bool parse_css_angle(std::string_view s, float& radians) {
     float deg = 0.0f;
     if (!parse_degrees(s, deg)) return false;
@@ -4472,6 +4533,18 @@ std::string_view undo_reverted(std::vector<MatchedDecl>& decls) {
     return reset;
 }
 
+// Once the font and the color of the element are known: the values of registered properties as its children inherit them
+void compute_registered(ComputedStyle& st, const std::vector<MatchedDecl>& decls, const RegisteredPropMap& reg_props, float root_font, float vw, float vh) {
+    if (reg_props.empty()) return;
+    for (const auto& m : decls) {
+        if (!m.decl->property.starts_with("--")) continue;
+        const auto it = reg_props.find(m.decl->property);
+        const std::string* now = it != reg_props.end() && st.custom_props ? st.custom_props->lookup(it->first) : nullptr;
+        if (!now) continue;
+        if (std::string text = computed_by_syntax(it->second.syntax, *now, st.color, st.font_size, root_font, vw, vh); text != *now) set_custom_prop(st, it->first, text);
+    }
+}
+
 // Computes the custom properties of one element from its declarations in cascade order (CSS Variables L1 §2.2-2.3).
 // Values are stored with every var() substituted, so descendants inherit what the declaring element saw.
 // Properties in a dependency cycle and failed substitutions are invalid at computed-value time.
@@ -5432,6 +5505,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, nullptr, &budget);
         }
         if (node->is_root_element()) root_font = st.font_size;
+        compute_registered(st, matched, reg_props, root_font, vw, vh);
 
         unit_scope.style = &st;
         unit_scope.parent = parent;
@@ -5703,6 +5777,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                     if (is_pass1(m.decl->prop_id))
                         apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, own_font, root_font, vw, vh, nullptr, &budget);
                 }
+                compute_registered(*ps, pdecls, reg_props, root_font, vw, vh);
                 std::string pcontent_expr;
                 for (const auto& m : pdecls) {
                     if (is_done(m.decl->prop_id)) continue;
@@ -6040,7 +6115,12 @@ std::shared_ptr<const CompiledRuleSet> get_or_build_compiled(const std::vector<c
     auto compiled = std::make_shared<CompiledRuleSet>();
     compiled->sigs = std::move(sigs);
     for (size_t i = 1; i < all.size(); ++i) {
-        for (const auto& pr : all[i]->properties) compiled->reg_props[pr.name] = pr;
+        for (const auto& pr : all[i]->properties) {
+            PropertyRule& known = compiled->reg_props[pr.name] = pr;
+            // In vw and the like it stays as it is: these rules outlive a change of the window
+            const auto in_window = [&](float w) { return computed_by_syntax(pr.syntax, pr.initial_value, Color(), 16.0f, 16.0f, w, w); };
+            if (std::string text = in_window(1000.0f); text == in_window(500.0f)) known.initial_value = std::move(text);
+        }
     }
     if (!compiled->reg_props.empty()) {
         auto non_inh = std::make_shared<CustomPropMap::NonInheritingDefaults>();
@@ -6242,9 +6322,9 @@ static uint64_t fnv1a_node_text(const Node* root) {
 }
 
 // The sheets for the nodes outside of shadow trees
-static void build_light_doc_sheets(const Document& doc,
-                                   const std::vector<Stylesheet>& author_sheets,
-                                   std::vector<const Stylesheet*>& out) {
+static void collect_light_doc_sheets(const Document& doc,
+                                     const std::vector<Stylesheet>& author_sheets,
+                                     std::vector<const Stylesheet*>& out) {
     out.clear();
     out.reserve(1 + author_sheets.size());
     out.push_back(&default_ua_stylesheet(doc.quirks));
@@ -6308,6 +6388,11 @@ static void build_light_doc_sheets(const Document& doc,
         known.shadow_only[i] = h != 0 && shadow_hashes.count(h) && !light_hashes.count(h);
     }
     pick();
+}
+
+static void build_light_doc_sheets(const Document& doc, const std::vector<Stylesheet>& author_sheets, std::vector<const Stylesheet*>& out) {
+    collect_light_doc_sheets(doc, author_sheets, out);
+    if (doc.registered_properties) out.push_back(doc.registered_properties.get()); // stronger than @property
 }
 
 // Rules of shadow trees seen since are dropped past this many; they return as their hosts are styled.
@@ -7043,6 +7128,23 @@ bool parse_font_shorthand(std::string_view val, ComputedStyle& st) {
     if (!(out.font_size >= 0.0f)) return false;
     st = std::move(out);
     return true;
+}
+
+PropertyRegistration register_property(Document& doc, PropertyRule rule) {
+    if (rule.name.size() < 3 || !rule.name.starts_with("--") || !is_property_syntax(rule.syntax)) return PropertyRegistration::Invalid;
+    if (trim_view(rule.syntax) != "*") {
+        // The same for every element: neither var() nor a font counts
+        const auto value = [&](float font) { return computed_by_syntax(rule.syntax, rule.initial_value, Color(), font, font, 1000.0f, 1000.0f); };
+        if (rule.initial_value.empty() || contains_var(rule.initial_value) || value(16.0f) != value(32.0f) ||
+            !validate_property_syntax(rule.syntax, rule.initial_value, Color(), 16.0f, 16.0f, 1000.0f, 1000.0f)) return PropertyRegistration::Invalid;
+    } else if (contains_var(rule.initial_value)) return PropertyRegistration::Invalid;
+    auto sheet = std::make_shared<Stylesheet>(parse_css({}));
+    if (doc.registered_properties) sheet->properties = doc.registered_properties->properties;
+    for (const PropertyRule& known : sheet->properties)
+        if (known.name == rule.name) return PropertyRegistration::Known;
+    sheet->properties.push_back(std::move(rule));
+    doc.registered_properties = std::move(sheet);
+    return PropertyRegistration::Done;
 }
 
 } // namespace brwsr

@@ -152,6 +152,7 @@ enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Va
 
 struct SelectorDeps;
 struct ShadowSheetStore;
+struct Stylesheet;
 
 enum class InputType : uint8_t;
 struct FormControlState {
@@ -448,6 +449,7 @@ struct Document {
     };
     mutable ShadowSheets shadow_sheets;
     mutable std::shared_ptr<ShadowSheetStore> shadow_sheet_store;
+    std::shared_ptr<const Stylesheet> registered_properties; // by CSS.registerProperty()
 
     Document();
     ~Document();

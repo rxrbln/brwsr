@@ -742,6 +742,11 @@ bool parse_css_length(std::string_view s, Length& out);
 
 // Values as getComputedStyle() gives them; `absolute` completes a URL. False for a property that is not painted.
 std::string css_color_text(Color c);
+std::string css_px_text(float v);
+
+// CSS.registerProperty(): Known if a script registered the name before
+enum class PropertyRegistration { Done, Invalid, Known };
+PropertyRegistration register_property(Document& doc, PropertyRule rule);
 // The font of text in an <svg>
 struct SvgFont {
     FontFamily family = FontFamily::Serif;

@@ -271,9 +271,59 @@ void test_html_in_shadow_tree() {
     CHECK(b.js_engine().eval("s.querySelector('p').offsetWidth", &got) && got == "32");
 }
 
+// CSS Properties and Values 5.1: what CSS.registerProperty() takes, and what the values compute to; the results are Chromium's
+void test_register_property() {
+    Browser b(1280, 744, true);
+    b.load_html(R"HTML(<!doctype html><style>@property --c{syntax:"<color>";inherits:true;initial-value:red}#a{--len:10px;--c:bad;--any:x}#b{width:var(--len2)}#a #k{--neg:5em}</style><div id=a style="font-size:20px"><p id=k>k</p></div><div id=b>b</div><script>var R=()=>{const out=[],t=(...d)=>{for(const x of d){let r;try{r=CSS.registerProperty(x);r=r===undefined?'ok':r}catch(e){r=e.name}out.push(r)}},g=(e,p)=>'['+getComputedStyle(e).getPropertyValue(p)+']';
+t({name:'--len',syntax:'<length>',inherits:false,initialValue:'3px'},
+{name:'--len',syntax:'*',inherits:false},
+{name:'--len2',syntax:'<length>',inherits:false,initialValue:'33px'});
+out.push(g(a,'--len'),g(k,'--len'),g(b,'--len2'),g(b,'width'));
+t({name:'len3',inherits:true},
+{name:'--x1'},
+{inherits:true},
+{name:'--x2',inherits:true},
+{name:'--x3',syntax:'<length>',inherits:true},
+{name:'--x4',syntax:'<length>',inherits:true,initialValue:'5em'},
+{name:'--x5',syntax:'<length>',inherits:true,initialValue:'red'},
+{name:'--x6',syntax:'<foo>',inherits:true,initialValue:'red'},
+{name:'--x7',syntax:'',inherits:true,initialValue:'red'},
+{name:'--x8',syntax:'<length> | auto',inherits:true,initialValue:'auto'},
+{name:'--x9',syntax:'<length>+',inherits:true,initialValue:'1px 2px'},
+{name:'--y1',syntax:'<color>#',inherits:true,initialValue:'red, blue'},
+{name:'--y2',syntax:'*',inherits:true,initialValue:'var(--z)'},
+{name:'--y3',syntax:'<transform-list>+',inherits:true,initialValue:'none'},
+{name:'--y4',syntax:'<length> |',inherits:true,initialValue:'1px'},
+{name:'--y5',syntax:'initial',inherits:true,initialValue:'initial'},
+{name:'--y6',syntax:'<length>',inherits:true,initialValue:'5vw'},
+{name:'--y7',syntax:'<length>',inherits:true,initialValue:'1rem'},
+{name:'--y8',syntax:'big | bigger',inherits:true,initialValue:'BIG'},
+{name:'--y9',syntax:'<length>+',inherits:true,initialValue:'1px, 2px'},
+{name:'--z1',syntax:'<integer>',inherits:true,initialValue:'1.5'},
+{name:'--z2',syntax:'*',inherits:true},
+{name:'--z3',syntax:' <number> ',inherits:0,initialValue:' 4 '},
+{name:'--neg',syntax:'<length>',inherits:true,initialValue:'0px'},
+{name:'--z4',syntax:'<length>',inherits:true,initialValue:'calc(1px + 2em)'},
+{name:'--',inherits:true});
+t({name:'--c',syntax:'<color>',inherits:true,initialValue:'blue'});
+out.push(g(a,'--c'),g(a,'--neg'),g(k,'--neg'),g(b,'--z3'),g(b,'--x9'));for(const v of [[],[1],[{name:'--q',inherits:true,syntax:null}]])try{CSS.registerProperty(...v);out.push('ok')}catch(e){out.push(e.name)}out.push(CSS.registerProperty.length,CSS.registerProperty.name);
+return out.join(' ')}</script>)HTML", Url::parse("http://127.0.0.1:1/page"));
+    std::string got;
+    CHECK(b.js_engine().eval("R()", &got));
+    std::istringstream ours(got), wanted("ok InvalidModificationError ok [10px] [3px] [33px] [33px] SyntaxError TypeError TypeError ok SyntaxError SyntaxError SyntaxError SyntaxError SyntaxError ok ok ok SyntaxError SyntaxError SyntaxError SyntaxError ok SyntaxError SyntaxError SyntaxError SyntaxError ok ok ok SyntaxError SyntaxError ok [rgb(0, 0, 255)] [0px] [100px] [4] [1px 2px] TypeError TypeError SyntaxError 1 registerProperty");
+    std::string a, w;
+    for (int n = 1; std::getline(wanted, w, ' '); ++n) {
+        const bool same = std::getline(ours, a, ' ') && a == w;
+        if (!same) std::fprintf(stderr, "  registerProperty, word %d: got %s, want %s\n", n, a.c_str(), w.c_str());
+        CHECK(same);
+    }
+    CHECK(!std::getline(ours, a, ' '));
+}
+
 } // namespace
 
 void run_shadow_tests() {
+    test_register_property();
     test_event_paths();
     test_html_in_shadow_tree();
 }
