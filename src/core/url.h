@@ -33,7 +33,7 @@ struct Url {
     // For people: an international host name and the characters of path, query and fragment as such
     std::string for_display() const;
     std::string origin() const;
-    void set_query(std::string encoded) { query = std::move(encoded), has_query = true; }
+    void set_query(std::string encoded); // without a host it is a part of the path
     bool same_fragment(const Url& u) const { return has_fragment == u.has_fragment && fragment == u.fragment; }
     void set_fragment(std::string encoded) { fragment = std::move(encoded), has_fragment = !fragment.empty(); }
     std::string bracketed_host() const; // brackets only for IPv6

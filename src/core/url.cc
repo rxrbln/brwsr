@@ -57,6 +57,15 @@ Url parse_with(std::string_view input, const url::Url* base, Encoding query_enco
 
 } // namespace
 
+void Url::set_query(std::string encoded) {
+    if (is_hostless(scheme)) {
+        path.resize(std::min(path.find('?'), path.size()));
+        (path += '?') += encoded;
+    } else {
+        query = std::move(encoded), has_query = true;
+    }
+}
+
 uint16_t Url::effective_port() const {
     return port ? port : static_cast<uint16_t>(std::max(url::default_port(scheme), 0));
 }

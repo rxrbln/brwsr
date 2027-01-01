@@ -106,6 +106,12 @@ void test_url() {
     CHECK(u.query == "x=1");
     CHECK(u.fragment == "sec");
 
+    Url blank = Url::parse("about:blank#f");
+    blank.set_query("a=1");
+    CHECK(blank.str() == "about:blank?a=1#f" && blank.valid);
+    blank.set_query("b=?");
+    CHECK(blank.str() == "about:blank?b=?#f");
+
     Url r1 = Url::resolve(u, "sub/page.html");
     CHECK(r1.str() == "https://example.com:8443/a/sub/page.html");
 
