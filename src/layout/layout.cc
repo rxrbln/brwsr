@@ -6640,7 +6640,8 @@ struct LayoutCtx {
             if (lx > in.x || rx < in.x + in.w) {
                 const float from = std::max(lx, in.x + ml), room = std::max(0.0f, std::min(rx, in.x + in.w - mr) - from);
                 const float below = floats.next_bottom(top, true, h);
-                if (room < need - 0.5f && below != kNone) {
+                const bool crossed = rx < lx && rx < in.x + in.w; // floats of both sides, one below the other
+                if ((crossed || room < need - 0.5f) && below != kNone) {
                     top = below;
                     continue;
                 }

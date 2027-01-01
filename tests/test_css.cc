@@ -4239,6 +4239,153 @@ d.attachShadow({mode:'open'}).innerHTML='<style>slot{display:inline}p{margin:0;w
 3 0 80 200 20 200 | 32 81 77 17 77 | 127 81 54 17 54)_");
 }
 
+// CSS 2.1 9.5; the answers are those of Chromium
+void test_floats_without_room() {
+    check_answers(__LINE__, R"_(<!doctype html><body style="margin:0"><div style="width:400px"><style>.f { float: left; width: 100px; height: 20px } .r { float: right } .t { height: 50px } .b { overflow: hidden; height: 10px }</style><div class='f t'></div><div class='f r'></div><div class='f'></div><div class=f></div><div class='f' style='width: 250px'></div><div class='f r' style='clear: left'></div><div class=b></div><div style='margin-top: 100px'><div class=f></div><div class=b style='clear: both'></div></div></div>
+<div style="width:300px;position:relative;top:50px"><div class=f></div><div class=f style="width:200px"></div><div class=b style="height:15px"></div></div>
+<div style="width:300px;position:relative;top:150px"><div class=f></div><div class='f r' style="width:200px"></div><div class=b style="height:15px"></div></div>
+<div style="width:300px;position:relative;top:250px"><div class='f r' style="width:300px"></div><div class=b style="height:15px"></div></div>
+<div style="width:300px;position:relative;top:350px"><div class='f r' style="width:200px"></div><div class=b style="height:15px;width:0"></div></div>
+<div style="width:300px;position:relative;top:450px"><div class='f r' style="width:300px"></div><div class=b style="height:15px;width:0"></div></div>)_",
+        R"_([...document.querySelectorAll('.f,.b')].map((e,i)=>{const r=e.getBoundingClientRect();return i+' '+[r.x,r.y,r.width,r.height].join()}).join('\n'))_", R"_(0 0,0,100,50
+1 300,0,100,20
+2 100,0,100,20
+3 200,0,100,20
+4 100,20,250,20
+5 300,50,100,20
+6 300,0,0,10
+7 0,110,100,20
+8 0,130,400,10
+9 0,190,100,20
+10 100,190,200,20
+11 300,190,0,15
+12 0,310,100,20
+13 100,310,200,20
+14 100,310,0,15
+15 0,430,300,20
+16 0,430,0,15
+17 100,550,200,20
+18 0,545,0,15
+19 0,670,300,20
+20 0,660,0,15)_");
+    check_answers(__LINE__, R"_(<!doctype html><body style="margin:0"><style>.c{width:300px;margin-bottom:60px;display:flow-root;background:#eee}.f{float:left;width:100px;height:20px}.g{width:200px}.r{float:right}.b{overflow:hidden;height:15px;background:red}</style>
+<div class=c><div><div class=f></div><div class="f g"></div><div class=b></div></div><div><div class=b></div></div></div>
+<div class=c><div><div class=f></div><div class="f g"></div><div class=b></div></div><div class=b></div></div>
+<div class=c><div><div class=f></div><div class="f g"></div><div class=b></div></div><div><div class=f></div><div class=b></div></div></div>
+<div class=c><div><div class=f></div><div class="f g"></div><div class=b></div></div><div class=f></div><div class=b></div></div>
+<div class=c><div><div class=f></div><div class=f></div><div class=b></div></div><div><div class=f style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div><div class=f></div><div class=f></div><div class=b></div></div><div class=f style="width:150px"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=b></div><div class=f style="width:150px"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=b></div><div class=f style="width:150px"></div><div class=b style="width:100px"></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=b></div><div class=f style="width:150px;clear:left"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=f style="width:150px;clear:left"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class=f style="width:150px"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div class="f r" style="width:150px"></div><div class=b></div></div>
+<div class=c><div class=f style="width:200px"></div><div><div class="f" style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div class=f style="width:200px"></div><div style="padding-top:1px"><div class="f" style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div class=f style="width:200px"></div>text<div><div class="f" style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div class=f style="width:200px"></div><p style="margin:5px 0;height:1px"></p><div><div class="f" style="width:150px"></div><div class=b></div></div></div>
+<div class=c><div class=f style="width:200px"></div><p style="margin:5px 0;height:1px"></p><div><div class="f" style="width:150px"></div><div style="height:15px"></div></div></div>
+<div class=c><div class=f style="width:200px"></div><p style="margin:5px 0;height:1px"></p><div><div class="f" style="width:150px"></div>text</div></div>
+<div class=c><div class=f></div><div class="f g"></div><div class=b></div><div class=f></div><div class="f r g"></div><div class=b></div></div>
+<div class=c><div class=f></div><div class="f g"></div><div class=b></div><div class="f r" style="width:300px"></div><div class=b></div></div>
+<div class=c><div class=f></div><div class="f g"></div><div class=b></div><div class=f style="width:150px"></div><div class="f r" style="width:100px;height:30px"></div><div class=b style="height:60px"></div></div>
+<div class=c><div class="f g"></div><div class="f r g"></div><div class=b style="height:60px"></div></div>
+<div class=c><div class="f g"></div><div class="f r g"></div><div class=b style="height:60px;width:50px"></div></div>
+<div class=c><div class="f g"></div><div class="f r g"></div><div class=b style="height:20px;width:50px"></div></div>)_",
+        R"_([...document.querySelectorAll('.f,.b')].map((e,i)=>{const r=e.getBoundingClientRect(),p=e.closest('.c'),q=p.getBoundingClientRect();return i+' '+[[...document.querySelectorAll('.c')].indexOf(p),e.className.replace(' ',''),r.x,r.y-q.y,r.width,r.height,'of',q.height].join(' ')}).join('\n'))_", R"_(0 0 f 0 0 100 20 of 30
+1 0 fg 100 0 200 20 of 30
+2 0 b 300 0 0 15 of 30
+3 0 b 300 15 0 15 of 30
+4 1 f 0 0 100 20 of 30
+5 1 fg 100 0 200 20 of 30
+6 1 b 300 0 0 15 of 30
+7 1 b 300 15 0 15 of 30
+8 2 f 0 0 100 20 of 40
+9 2 fg 100 0 200 20 of 40
+10 2 b 300 0 0 15 of 40
+11 2 f 0 20 100 20 of 40
+12 2 b 300 15 0 15 of 40
+13 3 f 0 0 100 20 of 40
+14 3 fg 100 0 200 20 of 40
+15 3 b 300 0 0 15 of 40
+16 3 f 0 20 100 20 of 40
+17 3 b 300 15 0 15 of 40
+18 4 f 0 0 100 20 of 40
+19 4 f 100 0 100 20 of 40
+20 4 b 200 0 100 15 of 40
+21 4 f 0 20 150 20 of 40
+22 4 b 200 15 100 15 of 40
+23 5 f 0 0 100 20 of 40
+24 5 f 100 0 100 20 of 40
+25 5 b 200 0 100 15 of 40
+26 5 f 0 20 150 20 of 40
+27 5 b 200 15 100 15 of 40
+28 6 f 0 0 200 20 of 40
+29 6 b 200 0 100 15 of 40
+30 6 f 0 20 150 20 of 40
+31 6 b 200 15 100 15 of 40
+32 7 f 0 0 200 20 of 40
+33 7 b 200 0 100 15 of 40
+34 7 f 0 20 150 20 of 40
+35 7 b 200 15 100 15 of 40
+36 8 f 0 0 200 20 of 40
+37 8 b 200 0 100 15 of 40
+38 8 f 0 20 150 20 of 40
+39 8 b 200 15 100 15 of 40
+40 9 f 0 0 200 20 of 40
+41 9 f 0 20 150 20 of 40
+42 9 b 200 0 100 15 of 40
+43 10 f 0 0 200 20 of 40
+44 10 f 0 20 150 20 of 40
+45 10 b 200 0 100 15 of 40
+46 11 f 0 0 200 20 of 40
+47 11 fr 150 20 150 20 of 40
+48 11 b 200 0 100 15 of 40
+49 12 f 0 0 200 20 of 40
+50 12 f 0 20 150 20 of 40
+51 12 b 200 0 100 15 of 40
+52 13 f 0 0 200 20 of 40
+53 13 f 0 20 150 20 of 40
+54 13 b 200 1 100 15 of 40
+55 14 f 0 0 200 20 of 40
+56 14 f 0 20 150 20 of 40
+57 14 b 200 19 100 15 of 40
+58 15 f 0 0 200 20 of 40
+59 15 f 0 20 150 20 of 40
+60 15 b 200 11 100 15 of 40
+61 16 f 0 0 200 20 of 40
+62 16 f 0 20 150 20 of 40
+63 17 f 0 0 200 20 of 40
+64 17 f 0 20 150 20 of 40
+65 18 f 0 0 100 20 of 40
+66 18 fg 100 0 200 20 of 40
+67 18 b 300 0 0 15 of 40
+68 18 f 0 20 100 20 of 40
+69 18 fr g 100 20 200 20 of 40
+70 18 b 100 20 0 15 of 40
+71 19 f 0 0 100 20 of 40
+72 19 fg 100 0 200 20 of 40
+73 19 b 300 0 0 15 of 40
+74 19 fr 0 20 300 20 of 40
+75 19 b 0 20 0 15 of 40
+76 20 f 0 0 100 20 of 80
+77 20 fg 100 0 200 20 of 80
+78 20 b 300 0 0 15 of 80
+79 20 f 0 20 150 20 of 80
+80 20 fr 200 20 100 30 of 80
+81 20 b 150 20 50 60 of 80
+82 21 fg 0 0 200 20 of 80
+83 21 fr g 100 20 200 20 of 80
+84 21 b 0 20 100 60 of 80
+85 22 fg 0 0 200 20 of 80
+86 22 fr g 100 20 200 20 of 80
+87 22 b 0 20 50 60 of 80
+88 23 fg 0 0 200 20 of 40
+89 23 fr g 100 20 200 20 of 40
+90 23 b 200 0 50 20 of 40)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -12267,6 +12414,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_floats_without_room();
     test_rects_of_slots();
     test_old_boxes_with_lines();
     test_host_in_lists();
