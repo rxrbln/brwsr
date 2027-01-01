@@ -21,7 +21,11 @@ int filter_spreads(const FilterList& filters);
 int filter_reduction(const FilterList& filters, float scale);
 
 // Applies the filters in order to a w x h premultiplied buffer; `scale` converts px to pixels.
-void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale);
+// With `repeat_edge` blurs go on beyond the buffer with its edge pixels.
+void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale, bool repeat_edge = false);
+
+// Standard deviation in px of all blurs together.
+float total_blur(const FilterList& filters);
 
 // Composites `n` premultiplied pixels, scaled by cov / 255, onto premultiplied or opaque ones.
 // `cov` points to one coverage value per pixel.

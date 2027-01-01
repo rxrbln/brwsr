@@ -24,6 +24,7 @@ struct CssFilterParams {
     float invert         = 0.0f; // 0..1 (0 = identity)
     float opacity        = 1.0f; // 0..1 (1 = identity)
 
+    static CssFilterParams of(const FilterOp& op); // a colour function
     bool is_identity() const;
 
     // Builds column-major 4x4 color matrix (mat16) + 4-component additive bias (bias4)
@@ -113,9 +114,10 @@ public:
     // 4. GPU Analytical Gradients (up to 16 stops, repeating, optional SDF rounded clip)
     bool draw_gradient(Rect r, const GpuGradientParams& params);
 
-    // 5. backdrop-filter: blur()
-    // Blurs what is in the framebuffer under `r`, given in window pixels, as far as `clip` shows it.
-    bool draw_backdrop_blur(Rect r, const Rect& clip, float sigma, CornerRadii radii, float opacity);
+    // 5. backdrop-filter
+    // Filters what is in the framebuffer under `r`, given in window pixels, as far as `clip` shows it.
+    // `scale` converts px to pixels; opacity() and drop-shadow() do nothing here.
+    bool draw_backdrop(Rect r, const Rect& clip, const FilterList& filters, float scale, CornerRadii radii, float opacity);
 
     // 6. Zero-Readback GPU WebGL / Canvas / External Texture Layer Compositor
     bool draw_gpu_texture_quad(const GpuTextureQuadParams& params);

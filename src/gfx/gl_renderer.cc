@@ -1329,11 +1329,13 @@ struct GlRenderer::Impl {
                     apply_scissor(clips.back(), vw, vh);
                 }
                 break;
-            case DrawOp::BackdropBlur: {
+            case DrawOp::Backdrop: {
                 const Rect r = view.snap(view.map(cmd.rect));
                 if (use_gpu && visible(r, clips.back())) {
                     const float s = view.scale * view.stretch;
-                    gpu_accel.draw_backdrop_blur(view.bounds(r), clips.back(), cmd.blur * s, cmd.effective_radii().scaled(s), cmd.opacity);
+                    FilterList blur(1);
+                    blur[0].amount = cmd.blur;
+                    gpu_accel.draw_backdrop(view.bounds(r), clips.back(), cmd.layer ? cmd.layer->filters : blur, s, cmd.effective_radii().scaled(s), cmd.opacity);
                 }
                 break;
             }

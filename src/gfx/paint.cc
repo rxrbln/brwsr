@@ -14,6 +14,7 @@
 #include "gfx/moving_layers.h"
 #include "gfx/path_raster.h"
 #include "gfx/gl_tex_retire.h"
+#include "gfx/layer_ops.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
 #include "gfx/tile_cache.h"
@@ -47,7 +48,7 @@ bool establishes_stacking_context(const LayoutBox& box, bool is_root, bool paren
     // CSS Color 3 / Filter Effects L1-2 / Compositing L1 / Containment L2 / Transforms L1:
     // Note: overflow: hidden/scroll/auto does NOT establish a stacking context (CSS 2.1 §9.9.1).
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
-        st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
+        st.backdrop_filters || st.clip_path.kind != ClipPath::Kind::None ||
         st.filters || st.mask)
         return true;
     return has_3d_context(box);
@@ -1199,6 +1200,24 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
 
 using LayerPtr = std::shared_ptr<const LayerParams>;
 
+void paint_backdrop(const LayoutBox& box, float opacity, std::vector<DrawCmd>& out) {
+    const Rect& bb = box.border_box;
+    DrawCmd cmd;
+    cmd.op = DrawOp::Backdrop;
+    cmd.rect = bb;
+    cmd.radii = box.style->resolve_border_radii(bb.w, bb.h);
+    cmd.opacity = opacity;
+    auto lp = std::make_shared<LayerParams>();
+    for (const FilterOp& f : *box.style->backdrop_filters) {
+        if (f.kind == FilterOp::Kind::Opacity) cmd.opacity *= f.amount; // the page shows through by the rest
+        else if (f.kind != FilterOp::Kind::DropShadow && (f.kind != FilterOp::Kind::Blur || f.amount > 0.0f)) lp->filters.push_back(f);
+    }
+    if (lp->filters.empty()) return;
+    cmd.blur = total_blur(lp->filters);
+    if (lp->filters.size() > 1 || lp->filters[0].kind != FilterOp::Kind::Blur) cmd.layer = std::move(lp);
+    out.push_back(std::move(cmd));
+}
+
 // Opacity, filters and blending of a stacking context, or null if it has none.
 LayerPtr layer_params_for(const ComputedStyle& st) {
     if (st.opacity >= 1.0f && !st.filters && st.mix_blend_mode == BlendMode::Normal && !st.mask) return nullptr;
@@ -1242,7 +1261,7 @@ void close_layer(std::vector<DrawCmd>& out, size_t start) {
     std::vector<Rect> ink;
     for (size_t i = start + 1; fold && i < out.size(); ++i) {
         const Rect r = cmd_ink_bounds(out[i]);
-        fold = !r.empty() && out[i].op != DrawOp::BackdropBlur;
+        fold = !r.empty() && out[i].op != DrawOp::Backdrop;
         for (const Rect& o : ink) fold = fold && rect_intersect(o, r).empty();
         ink.push_back(r);
     }
@@ -1420,17 +1439,8 @@ void paint_context_content(const LayoutBox& box, std::vector<DrawCmd>& out, floa
 
     const bool pushed_clip_path = push_clip_path_if_any(box, out);
 
-    // The backdrop is everything painted so far, so it is blurred before the layer of the box starts.
-    if (st.visible && st.backdrop_blur > 0.0f && !box.border_box.empty()) {
-        const Rect& bb = box.border_box;
-        DrawCmd cmd;
-        cmd.op = DrawOp::BackdropBlur;
-        cmd.rect = bb;
-        cmd.radii = st.resolve_border_radii(bb.w, bb.h);
-        cmd.blur = st.backdrop_blur;
-        cmd.opacity = op * st.opacity;
-        out.push_back(std::move(cmd));
-    }
+    // The backdrop is everything painted so far, so it is filtered before the layer of the box starts.
+    if (st.visible && st.backdrop_filters && !box.border_box.empty()) paint_backdrop(box, op * st.opacity, out);
 
     LayerPtr layer = layer_params_for(st);
     const size_t layer_at = out.size();

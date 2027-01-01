@@ -5,6 +5,7 @@
 #include "gfx/gl_gpu_accel.h"
 #include "gfx/blur.h"
 #include "gfx/display_index.h"
+#include "gfx/layer_ops.h"
 #include "gfx/shape_math.h"
 
 #include <algorithm>
@@ -33,6 +34,9 @@ namespace brwsr {
 namespace {
 
 constexpr float kPi = 3.14159265358979323846f;
+
+// [0..1]x[0..1] -> [-1..1]x[-1..1]
+[[maybe_unused]] constexpr float kUnitToNdc[16] = {2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1, 0, -1, -1, 0, 1};
 
 void mul_color_affine(float m_dst[16], float b_dst[4],
                       const float m_a[16], const float b_a[4],
@@ -1894,32 +1898,53 @@ struct GlGpuAccel::Impl {
 
     // Blurs the w x h pixels at the origin of src_tex, repeating their edges. A large blur works on a copy halved
     // until the kernel fits. The result is the dst_w x dst_h pixels at the origin of the returned texture.
+    // While it lives, drawing goes unclipped and unblended into the blur textures
+    struct OffscreenPass {
+        explicit OffscreenPass(Impl& impl) : im(impl) {
+            glGetIntegerv(kGlFramebufferBinding, &fbo);
+            glGetIntegerv(GL_VIEWPORT, vp);
+            for (Toggle& t : toggles) if ((t.on = glIsEnabled(t.cap))) glDisable(t.cap);
+        }
+        ~OffscreenPass() {
+            im.gl.BindFramebuffer(kGlFramebuffer, static_cast<GLuint>(fbo));
+            glViewport(vp[0], vp[1], vp[2], vp[3]);
+            for (const Toggle& t : toggles) if (t.on) glEnable(t.cap);
+            im.cur_scissor_valid = false;
+        }
+        OffscreenPass(const OffscreenPass&) = delete;
+        OffscreenPass& operator=(const OffscreenPass&) = delete;
+
+        struct Toggle { GLenum cap; GLboolean on; };
+        Impl& im;
+        GLint fbo = 0, vp[4]{};
+        Toggle toggles[3] = {{GL_SCISSOR_TEST, GL_FALSE}, {GL_BLEND, GL_FALSE}, {GL_STENCIL_TEST, GL_FALSE}};
+    };
+
+    // Writes the w x h pixels at the origin of `src` through a colour function into a blur texture
+    GLuint run_color_pass(GLuint src, int src_w, int src_h, int w, int h, const CssFilterParams& filter) {
+        if (!ensure_blur_targets(w, h)) return 0;
+        const OffscreenPass offscreen(*this);
+        const bool to_a = src != blur_tex_a;
+        gl.BindFramebuffer(kGlFramebuffer, to_a ? fbo_a : fbo_b);
+        glViewport(0, 0, w, h);
+        GpuTextureQuadParams qp;
+        qp.tex_id = static_cast<uint32_t>(src);
+        qp.dst_rect = {0.0f, 0.0f, 1.0f, 1.0f};
+        qp.u1 = static_cast<float>(w) / static_cast<float>(src_w);
+        qp.v1 = static_cast<float>(h) / static_cast<float>(src_h);
+        qp.premultiplied = true;
+        qp.filter = filter;
+        return draw_tex_composite_internal(qp, kUnitToNdc) ? (to_a ? blur_tex_a : blur_tex_b) : 0;
+    }
+
     GLuint run_separable_blur(GLuint src_tex, int src_tex_w, int src_tex_h, int w, int h, float sigma,
                               int& dst_w, int& dst_h, float& cell) {
         if (!src_tex || w <= 0 || h <= 0 || src_tex_w < w || src_tex_h < h) return 0;
         if (!ensure_blur_programs() || !ensure_blur_targets(w, h)) return 0;
 
-        GLint prev_fbo = 0;
-        GLint prev_vp[4]{};
-        const GLboolean prev_scissor = glIsEnabled(GL_SCISSOR_TEST);
-        const GLboolean prev_blend = glIsEnabled(GL_BLEND);
-        const GLboolean prev_stencil = glIsEnabled(GL_STENCIL_TEST);
-        glGetIntegerv(kGlFramebufferBinding, &prev_fbo);
-        glGetIntegerv(GL_VIEWPORT, prev_vp);
-        glDisable(GL_SCISSOR_TEST);
-        glDisable(GL_BLEND);
-        glDisable(GL_STENCIL_TEST);
-
-        // [0..1]x[0..1] -> [-1..1]x[-1..1]
-        float ndc_mat[16]{};
-        ndc_mat[0]  =  2.0f;
-        ndc_mat[5]  =  2.0f;
-        ndc_mat[10] =  1.0f;
-        ndc_mat[12] = -1.0f;
-        ndc_mat[13] = -1.0f;
-        ndc_mat[15] =  1.0f;
+        const OffscreenPass offscreen(*this);
         use_program(p_blur_f.prog);
-        gl.UniformMatrix4fv(p_blur_f.mvp, 1, GL_FALSE, ndc_mat);
+        gl.UniformMatrix4fv(p_blur_f.mvp, 1, GL_FALSE, kUnitToNdc);
         gl.Uniform4f(p_blur_f.quad_rect, 0.0f, 0.0f, 1.0f, 1.0f);
         gl.Uniform2f(p_blur_f.box_origin, 0.0f, 0.0f);
         gl.Uniform2f(p_blur_f.box_center, 0.5f, 0.5f);
@@ -1963,12 +1988,6 @@ struct GlGpuAccel::Impl {
         pass(cur_w, cur_h, 1.0f, 1.0f, 0.0f, rest);
         pass(cur_w, cur_h, 1.0f, 0.0f, 1.0f, rest);
 
-        gl.BindFramebuffer(kGlFramebuffer, static_cast<GLuint>(prev_fbo));
-        glViewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
-        if (prev_scissor) glEnable(GL_SCISSOR_TEST);
-        if (prev_blend) glEnable(GL_BLEND);
-        if (prev_stencil) glEnable(GL_STENCIL_TEST);
-        cur_scissor_valid = false;
         dst_w = cur_w;
         dst_h = cur_h;
         return cur;
@@ -1978,7 +1997,7 @@ struct GlGpuAccel::Impl {
     // Draw Helpers
     // ------------------------------------------------------------------------
 
-    bool draw_tex_composite_internal(const GpuTextureQuadParams& params) {
+    bool draw_tex_composite_internal(const GpuTextureQuadParams& params, const float* to_ndc = nullptr) {
         if (!params.tex_id || params.dst_rect.empty() || params.opacity <= 0.0f) return false;
         if (!ensure_comp_program()) return false;
         flush_batch();
@@ -1987,7 +2006,7 @@ struct GlGpuAccel::Impl {
         if (params.has_transform) {
             mul_mat4(mvp, proj_ortho, params.transform);
         } else {
-            std::memcpy(mvp, mvp_mat, sizeof(mvp));
+            std::memcpy(mvp, to_ndc ? to_ndc : mvp_mat, sizeof(mvp));
         }
 
         const CornerRadii cr = params.radii.fitted(params.dst_rect.w, params.dst_rect.h);
@@ -2492,9 +2511,30 @@ bool GlGpuAccel::draw_gradient(Rect r, const GpuGradientParams& params) {
 // 5. GPU CSS Filter & Two-Pass Separable Gaussian Blur / backdrop-filter
 // ----------------------------------------------------------------------------
 
-bool GlGpuAccel::draw_backdrop_blur(Rect r, const Rect& clip, float sigma, CornerRadii radii, float opacity) {
+CssFilterParams CssFilterParams::of(const FilterOp& op) {
+    CssFilterParams p;
+    switch (op.kind) {
+    case FilterOp::Kind::Brightness: p.brightness = op.amount; break;
+    case FilterOp::Kind::Contrast:   p.contrast = op.amount; break;
+    case FilterOp::Kind::Grayscale:  p.grayscale = op.amount; break;
+    case FilterOp::Kind::HueRotate:  p.hue_rotate_deg = op.amount; break;
+    case FilterOp::Kind::Invert:     p.invert = op.amount; break;
+    case FilterOp::Kind::Saturate:   p.saturate = op.amount; break;
+    case FilterOp::Kind::Sepia:      p.sepia = op.amount; break;
+    case FilterOp::Kind::Blur:
+    case FilterOp::Kind::Opacity:
+    case FilterOp::Kind::DropShadow:
+        break;
+    }
+    return p;
+}
+
+bool GlGpuAccel::draw_backdrop(Rect r, const Rect& clip, const FilterList& filters, float scale, CornerRadii radii, float opacity) {
 #if defined(BRWSR_HAS_GL) || defined(BRWSR_KRNL)
-    if (!_impl->ready || r.empty() || !(sigma >= 0.25f) || opacity <= 0.0f || !_impl->gl.has_fbo()) return false;
+    const float sigma = total_blur(filters) * scale;
+    const auto is_blur = [](const FilterOp& f) { return f.kind == FilterOp::Kind::Blur; };
+    if (!_impl->ready || r.empty() || opacity <= 0.0f || !_impl->gl.has_fbo()) return false;
+    if (!(sigma >= 0.25f) && std::all_of(filters.begin(), filters.end(), is_blur)) return false;
     Impl::AutoScope scope(_impl.get());
     _impl->flush_batch();
 
@@ -2516,16 +2556,31 @@ bool GlGpuAccel::draw_backdrop_blur(Rect r, const Rect& clip, float sigma, Corne
     // The framebuffer's rows start at the bottom.
     _impl->bind_tex0(_impl->capture_tex);
     glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x0, _impl->vp_h - y1, w, h);
-    int dst_w = 0, dst_h = 0;
-    float cell = 1.0f;
-    const GLuint tex = _impl->run_separable_blur(_impl->capture_tex, _impl->capture_alloc_w, _impl->capture_alloc_h,
-                                                 w, h, sigma, dst_w, dst_h, cell);
-    if (!tex) return false;
-
-    const float us = 1.0f / (static_cast<float>(_impl->blur_alloc_w) * cell);
-    const float vs = 1.0f / (static_cast<float>(_impl->blur_alloc_h) * cell);
-    const float hu = 0.5f / static_cast<float>(_impl->blur_alloc_w), hv = 0.5f / static_cast<float>(_impl->blur_alloc_h);
+    GLuint tex = _impl->capture_tex;
+    int dst_w = w, dst_h = h, tex_w = _impl->capture_alloc_w, tex_h = _impl->capture_alloc_h;
+    float cell = 1.0f; // pixels for each texel, blurs make the copy smaller
     GpuTextureQuadParams qp;
+    for (size_t i = 0; i < filters.size(); ++i) {
+        if (is_blur(filters[i])) {
+            const float own = filters[i].amount * scale / cell;
+            if (!(own >= 0.25f)) continue;
+            float smaller = 1.0f;
+            tex = _impl->run_separable_blur(tex, tex_w, tex_h, dst_w, dst_h, own, dst_w, dst_h, smaller);
+            cell *= smaller;
+        } else if (i + 1 == filters.size()) { // in the last step
+            qp.filter = CssFilterParams::of(filters[i]);
+            break;
+        } else {
+            tex = _impl->run_color_pass(tex, tex_w, tex_h, dst_w, dst_h, CssFilterParams::of(filters[i]));
+        }
+        if (!tex) return false;
+        tex_w = _impl->blur_alloc_w;
+        tex_h = _impl->blur_alloc_h;
+    }
+
+    const float us = 1.0f / (static_cast<float>(tex_w) * cell);
+    const float vs = 1.0f / (static_cast<float>(tex_h) * cell);
+    const float hu = 0.5f / static_cast<float>(tex_w), hv = 0.5f / static_cast<float>(tex_h);
     qp.tex_id = static_cast<uint32_t>(tex);
     qp.dst_rect = r;
     qp.u0 = (r.x - static_cast<float>(x0)) * us;
@@ -2543,7 +2598,7 @@ bool GlGpuAccel::draw_backdrop_blur(Rect r, const Rect& clip, float sigma, Corne
     set_mat4_identity(qp.transform);
     return _impl->draw_tex_composite_internal(qp);
 #else
-    (void)r; (void)clip; (void)sigma; (void)radii; (void)opacity;
+    (void)r; (void)clip; (void)filters; (void)scale; (void)radii; (void)opacity;
     return false;
 #endif
 }

@@ -197,6 +197,15 @@ void TileCache::trim_to_max_tiles() {
 }
 
 uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
+    const auto mix_filters = [&h](const FilterList& filters) {
+        for (const FilterOp& f : filters) {
+            fnv_mix_u32(h, static_cast<uint32_t>(f.kind));
+            fnv_mix_float(h, f.amount);
+            fnv_mix_float(h, f.dx);
+            fnv_mix_float(h, f.dy);
+            fnv_mix_color(h, f.color);
+        }
+    };
     fnv_mix_u32(h, static_cast<uint32_t>(cmd.op) + 0x300u);
     fnv_mix_rect(h, cmd.rect);
     fnv_mix_color(h, cmd.color);
@@ -224,8 +233,9 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
         for (float v : {cmd.shadow_cut.x, cmd.shadow_cut.y, cmd.shadow_cut.w, cmd.shadow_cut.h}) fnv_mix_float(h, v);
         fnv_mix_radii(h, cmd.shadow_cut_radii);
         break;
-    case DrawOp::BackdropBlur:
+    case DrawOp::Backdrop:
         fnv_mix_float(h, cmd.blur);
+        if (cmd.layer) mix_filters(cmd.layer->filters);
         break;
     case DrawOp::Gradient:
         if (cmd.gradient) {
@@ -295,13 +305,7 @@ uint64_t hash_draw_cmd(uint64_t h, const DrawCmd& cmd) {
             fnv_mix_float(h, cmd.layer->opacity);
             fnv_mix_u32(h, static_cast<uint32_t>(cmd.layer->blend) | static_cast<uint32_t>(cmd.layer->composite) << 8 |
                                static_cast<uint32_t>(cmd.layer->luminance) << 16);
-            for (const FilterOp& f : cmd.layer->filters) {
-                fnv_mix_u32(h, static_cast<uint32_t>(f.kind));
-                fnv_mix_float(h, f.amount);
-                fnv_mix_float(h, f.dx);
-                fnv_mix_float(h, f.dy);
-                fnv_mix_color(h, f.color);
-            }
+            mix_filters(cmd.layer->filters);
         }
         break;
     case DrawOp::PushClip:

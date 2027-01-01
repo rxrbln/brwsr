@@ -212,7 +212,7 @@ private:
 
     static Rect ink(const DrawCmd& c) {
         Rect r = cmd_ink_bounds(c);
-        if (c.op == DrawOp::BackdropBlur && !r.empty()) {
+        if (c.op == DrawOp::Backdrop && !r.empty()) {
             const float more = 3.0f * c.blur;
             r = {r.x - more, r.y - more, r.w + 2.0f * more, r.h + 2.0f * more};
         }

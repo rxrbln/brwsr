@@ -315,10 +315,11 @@ void premul_row(uint8_t* row, const RowClipper& rc, const uint8_t* src, uint32_t
     edge(rc.f1, rc.x1);
 }
 
-// CSS `backdrop-filter: blur()`: replaces the shape by a blurred copy of what is below it.
-void draw_backdrop_blur(Surface& sf, Rect r, CornerRadii radii, float sigma, float opacity) {
-    const uint32_t op = clamp_u8(std::clamp(opacity, 0.0f, 1.0f) * 255.0f);
-    if (r.empty() || !(sigma >= 0.25f) || op == 0) return;
+// CSS `backdrop-filter`: replaces the shape by a filtered copy of what is below it.
+void draw_backdrop(Surface& sf, const DrawCmd& cmd, Rect r, CornerRadii radii) {
+    const uint32_t op = clamp_u8(std::clamp(cmd.opacity, 0.0f, 1.0f) * 255.0f);
+    const float sigma = cmd.blur * sf.scale;
+    if (r.empty() || (!cmd.layer && !(sigma >= 0.25f)) || op == 0) return;
     const IClip area = sf.clip().intersect(pixel_bounds(r));
     if (area.empty()) return;
     // CSS samples only inside the element, repeating its edge pixels.
@@ -330,7 +331,8 @@ void draw_backdrop_blur(Surface& sf, Rect r, CornerRadii radii, float sigma, flo
     for (int y = 0; y < bh; ++y)
         std::memcpy(buf.data() + static_cast<size_t>(y) * bw * 4u,
                     sf.px_row(src.y0 + y) + static_cast<size_t>(src.x0) * 4u, static_cast<size_t>(bw) * 4u);
-    gaussian_blur(buf.data(), bw, bh, 4, sigma, sigma, true);
+    if (cmd.layer) apply_filters(buf.data(), bw, bh, cmd.layer->filters, sf.scale, true);
+    else gaussian_blur(buf.data(), bw, bh, 4, sigma, sigma, true);
 
     const CornerRadii cr = radii.fitted(r.w, r.h);
     const RClip shape = rounded_shape(r, cr);
@@ -1275,8 +1277,8 @@ private:
             draw_shadow_rect(sf, cmd, (cmd.shadow_inset || cmd.blur * sf.scale < 1.0f) ? snap_rect(r) : r,
                              cr, cmd.blur * sf.scale);
             break;
-        case DrawOp::BackdropBlur:
-            draw_backdrop_blur(sf, snap_rect(r), cr, cmd.blur * sf.scale, cmd.opacity);
+        case DrawOp::Backdrop:
+            draw_backdrop(sf, cmd, snap_rect(r), cr);
             break;
         case DrawOp::Gradient:
             draw_gradient(sf, cmd, snap_rect(r), cr);

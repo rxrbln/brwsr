@@ -183,7 +183,7 @@ PaintSnapshot::PaintSnapshot(const DisplayList& dl, float raster_scale)
         if (r.empty()) continue;
         items.push_back({hash_draw_cmd(st.context, cmd), r, static_cast<uint32_t>(i), unit});
         if (!groups.empty()) groups.back().bounds = rect_union(groups.back().bounds, r);
-        if (cmd.op == DrawOp::BackdropBlur)
+        if (cmd.op == DrawOp::Backdrop)
             backdrops.push_back({r, rect_intersect(extent(ink), State().clip), std::min(blur_margin(cmd.blur * unit), kMaxBackdropMargin)});
     }
     while (!groups.empty()) close_group();

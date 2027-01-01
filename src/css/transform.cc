@@ -10,7 +10,7 @@ namespace brwsr {
 
 bool ComputedStyle::shares_3d_space() const {
     return preserve_3d && !flat_group && overflow == Overflow::Visible && overflow_x == Overflow::Visible && overflow_y == Overflow::Visible &&
-           opacity >= 1.0f && !filters && backdrop_blur <= 0.0f && clip_path.kind == ClipPath::Kind::None && !mask && mix_blend_mode == BlendMode::Normal;
+           opacity >= 1.0f && !filters && !backdrop_filters && clip_path.kind == ClipPath::Kind::None && !mask && mix_blend_mode == BlendMode::Normal;
 }
 
 Mat4 ComputedStyle::ops_matrix(const std::vector<TransformOp>& ops, float bw, float bh) const {

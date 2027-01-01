@@ -4615,7 +4615,7 @@ struct LayoutCtx {
         own.z_index_auto = true;
         own.opacity = 1.0f;
         own.filters.reset();
-        own.backdrop_blur = 0.0f;
+        own.backdrop_filters.reset();
         own.mix_blend_mode = BlendMode::Normal;
         own.mask = {};
         own.border_image = {};
@@ -5766,7 +5766,7 @@ struct LayoutCtx {
         s.border_image = {};
         s.clear_transform();
         s.filters.reset();
-        s.backdrop_blur = 0.0f;
+        s.backdrop_filters.reset();
         s.clip_path = ClipPath{};
         s.corners = {};
         s.position = Position::Static;
@@ -7702,7 +7702,7 @@ bool hit_establishes_stacking_context(const LayoutBox& box, bool is_root, bool p
     if (st.position == Position::Fixed || st.position == Position::Sticky) return true;
     if (!st.z_index_auto && (st.position != Position::Static || parent_flex_or_grid)) return true;
     if (st.opacity < 1.0f || st.isolate || st.mix_blend_mode != BlendMode::Normal ||
-        st.backdrop_blur > 0.0f || st.clip_path.kind != ClipPath::Kind::None ||
+        st.backdrop_filters || st.clip_path.kind != ClipPath::Kind::None ||
         st.filters || st.mask)
         return true;
     return has_3d_context(box);
@@ -8111,7 +8111,7 @@ void undecorated(ComputedStyle& s) {
     s.border_top = s.border_right = s.border_bottom = s.border_left = 0.0f;
     s.padding = s.margin = Edges{};
     s.corners = {};
-    s.backdrop_blur = 0.0f;
+    s.backdrop_filters.reset();
     s.clip_path = ClipPath{};
     s.clear_transform();
     s.overflow = s.overflow_x = s.overflow_y = Overflow::Visible;

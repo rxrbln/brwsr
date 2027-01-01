@@ -180,12 +180,18 @@ int filter_reduction(const FilterList& filters, float scale) {
     return static_cast<int>(std::clamp(sigma / kKeepSigma, 1.0f, kMaxCell));
 }
 
-void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale) {
+float total_blur(const FilterList& filters) {
+    float sum = 0.0f;
+    for (const FilterOp& f : filters) if (f.kind == FilterOp::Kind::Blur) sum += f.amount * f.amount;
+    return std::sqrt(sum);
+}
+
+void apply_filters(uint8_t* px, int w, int h, const FilterList& filters, float scale, bool repeat_edge) {
     const size_t n = static_cast<size_t>(w) * static_cast<size_t>(h);
     for (const FilterOp& f : filters) {
         switch (f.kind) {
         case FilterOp::Kind::Blur:
-            gaussian_blur(px, w, h, 4, f.amount * scale, f.amount * scale);
+            gaussian_blur(px, w, h, 4, f.amount * scale, f.amount * scale, repeat_edge);
             break;
         case FilterOp::Kind::DropShadow:
             drop_shadow(px, w, h, f, scale);

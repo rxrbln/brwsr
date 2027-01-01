@@ -85,7 +85,7 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] No line breaks by dictionary for Thai, Lao, Khmer and Burmese; `text-transform` ignores `lang`.
 
 ### Drawing, SVG and forms
-- [ ] Other functions of `backdrop-filter` than `blur()`. In work.
+- [ ] `backdrop-filter`: no `url()`, `drop-shadow()` draws nothing; at the outer edge of a blur Chromium fades into the page, ours repeats the last pixels.
 - [ ] [checked] Canvas 2D has no `filter`, `letterSpacing`, `direction`, `fontKerning`.
 - [ ] Missing SVG filters: turbulence, image, tile, lighting, displacement, convolution.
 - [ ] `<foreignObject>` is drawn above the whole SVG, and not inside `<use>` or SVG files of `<img>`.

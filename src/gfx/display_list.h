@@ -31,7 +31,7 @@ enum class DrawOp : uint8_t {
     FillRect,
     BorderRect,
     ShadowRect,
-    BackdropBlur,
+    Backdrop, // `layer` has the filters, without one it is a blur
     Gradient,
     Text,
     Image,

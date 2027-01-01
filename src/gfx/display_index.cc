@@ -43,7 +43,7 @@ Rect cmd_ink_bounds(const DrawCmd& cmd) {
     case DrawOp::BorderRect:
     case DrawOp::Gradient:
     case DrawOp::Image:
-    case DrawOp::BackdropBlur:
+    case DrawOp::Backdrop:
         return cmd.rect.empty() ? Rect{} : grown(1.0f, 1.0f);
     case DrawOp::ShadowRect: {
         if (cmd.shadow_inset) return cmd.rect.empty() ? Rect{} : grown(1.0f, 1.0f);

@@ -662,7 +662,7 @@ struct ComputedStyle {
     ClipPath  clip_path;               // geometric clip-path: inset/circle/ellipse/polygon
     std::shared_ptr<const FilterList> filters; // CSS filter functions in order, null for none
     std::shared_ptr<const ScrollStyle> scroll; // null for the initial values
-    float     backdrop_blur = 0.0f;    // backdrop-filter: blur(Npx)
+    std::shared_ptr<const FilterList> backdrop_filters; // backdrop-filter, null for none
     BlendMode mix_blend_mode = BlendMode::Normal;
     FillStyleRef mask; // mask-image and its placement
     bool      isolate = false;         // isolation: isolate / contain: layout|paint / will-change
@@ -762,7 +762,7 @@ struct ComputedStyle {
     }
 
     // Boxes with a fixed position inside are placed by this one (CSS Transforms 2, 3; Filter Effects 1, 5)
-    bool contains_fixed() const { return has_any_transform() || makes_3d_space() || filters || backdrop_blur > 0.0f || contain_layout; }
+    bool contains_fixed() const { return has_any_transform() || makes_3d_space() || filters || backdrop_filters || contain_layout; }
     // Like a transform it is a stacking context and contains the boxes with a fixed position
     bool makes_3d_space() const { return perspective >= 0.0f || preserve_3d; }
 

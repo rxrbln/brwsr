@@ -504,11 +504,11 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, const
     } else if (prop.substr(0, 11) == "text-stroke") {
         const std::string width = px(st.text_ink ? st.text_ink->stroke : 0.0f), color = css_color_text(st.text_ink ? st.text_ink->stroke_color.value_or(st.color) : st.color);
         out = prop == "text-stroke-width" ? width : prop == "text-stroke-color" ? color : width + " " + color;
-    } else if (prop == "filter") {
-        if (st.filters) out = list(*st.filters, " ", [&](const FilterOp& op) { return filter(op, st.color); });
+    } else if (prop == "filter" || prop == "backdrop-filter") {
+        const auto& filters = prop == "filter" ? st.filters : st.backdrop_filters;
+        if (filters) out = list(*filters, " ", [&](const FilterOp& op) { return filter(op, st.color); });
         else out.clear();
-    } else if (prop == "backdrop-filter") out = st.backdrop_blur > 0.0f ? "blur(" + px(st.backdrop_blur) + ")" : "";
-    else if (prop == "clip-path") out = clip_path(st.clip_path, font);
+    } else if (prop == "clip-path") out = clip_path(st.clip_path, font);
     else if (prop == "object-fit") {
         static constexpr const char* kNames[] = {"fill", "cover", "contain", "none", "scale-down"};
         out = kNames[static_cast<size_t>(st.object_fit)];

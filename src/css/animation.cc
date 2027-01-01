@@ -1005,6 +1005,10 @@ struct FieldOps {
     void (*add)(S&, const S&, const S&, bool, const MixContext&) = nullptr; // the new value counts alone without it
 };
 
+template <auto M> bool same_filters(const S& a, const S& b) {
+    return a.*M == b.*M || (a.*M && b.*M && *(a.*M) == *(b.*M));
+}
+
 template <auto... M>
 constexpr FieldOps field(const char* name) { return {name, mix_members<M...>, same_members<M...>, add_members<M...>}; }
 
@@ -1039,8 +1043,8 @@ constexpr FieldOps kOps[] = {
     {"perspective", mix_perspective, same_members<&S::perspective>},
     field<&S::perspective_origin_x, &S::perspective_origin_y>("perspective-origin"),
     {"clip-path", mix_clip_path, same_members<&S::clip_path>},
-    {"filter", mix_members<&S::filters>, [](const S& a, const S& b) { return a.filters == b.filters || (a.filters && b.filters && *a.filters == *b.filters); }, add_members<&S::filters>},
-    field<&S::backdrop_blur>("backdrop-filter"),
+    {"filter", mix_members<&S::filters>, same_filters<&S::filters>, add_members<&S::filters>},
+    {"backdrop-filter", mix_members<&S::backdrop_filters>, same_filters<&S::backdrop_filters>, add_members<&S::backdrop_filters>},
     field<&S::mask>("mask"),
     field<&S::shadows>("box-shadow"),
     field<&S::border_top_color>("border-top-color"),

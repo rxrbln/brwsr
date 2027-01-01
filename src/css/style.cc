@@ -1926,7 +1926,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::Filter:
         reset(&S::filters);
         break;
-    case PropId::BackdropFilter: reset(&S::backdrop_blur); break;
+    case PropId::BackdropFilter: reset(&S::backdrop_filters); break;
     case PropId::MixBlendMode: reset(&S::mix_blend_mode); break;
     case PropId::Isolation:
     case PropId::WillChange: reset(&S::isolate); break;
@@ -3846,27 +3846,11 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         break;
     }
-    case PropId::Filter: {
+    case PropId::Filter:
+    case PropId::BackdropFilter: {
         FilterList list;
         if (parse_filter_list(val, list, st.color, fp, root_font, vw, vh))
-            st.filters = list.empty() ? nullptr : std::make_shared<const FilterList>(std::move(list));
-        break;
-    }
-    case PropId::BackdropFilter: {
-        std::string low = ascii_lower(val);
-        if (low == "none") {
-            st.backdrop_blur = 0.0f;
-        } else {
-            size_t pos = low.find("blur(");
-            if (pos != std::string::npos) {
-                size_t close = low.find(')', pos + 5);
-                if (close != std::string::npos) {
-                    float px = parse_px_val(std::string_view(low).substr(pos + 5, close - pos - 5),
-                                            fp, root_font, vw, vh, 0.0f);
-                    st.backdrop_blur = std::max(0.0f, px);
-                }
-            }
-        }
+            (pid == PropId::Filter ? st.filters : st.backdrop_filters) = list.empty() ? nullptr : std::make_shared<const FilterList>(std::move(list));
         break;
     }
     case PropId::MixBlendMode: {
@@ -7979,6 +7963,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     // Each restyle makes these anew: what they point to counts
     const auto by_value = [](auto& x, const auto& y) { if (x && y && *x == *y) x = y; };
     by_value(t.filters, b.filters);
+    by_value(t.backdrop_filters, b.backdrop_filters);
     by_value(t.clip, b.clip);
     by_value(t.text_ink, b.text_ink);
     by_value(t.color_scheme, b.color_scheme);

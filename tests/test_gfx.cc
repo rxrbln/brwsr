@@ -14,6 +14,7 @@
 #include "gfx/gl_renderer.h"
 #include "gfx/image.h"
 #include "gfx/paint.h"
+#include "gfx/layer_ops.h"
 #include "gfx/paint_damage.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
@@ -442,6 +443,34 @@ void test_blur_strength() {
     }
 }
 
+// All functions of backdrop-filter in their order, with the colours of Chromium
+void test_backdrop_filters() {
+    const struct { const char* filter; int left[3], right[3]; } cases[] = {
+        {"saturate(180%) blur(4px)", {255, 26, 0}, {0, 108, 255}}, {"blur(4px) saturate(1.8)", {255, 26, 0}, {0, 108, 255}},
+        {"brightness(.5)", {100, 25, 10}, {10, 50, 100}}, {"contrast(2)", {255, 0, 0}, {0, 73, 255}},
+        {"invert(1)", {55, 205, 235}, {235, 155, 55}}, {"grayscale(1)", {80, 80, 80}, {90, 90, 90}},
+        {"sepia(1) blur(4px)", {121, 107, 84}, {123, 109, 85}}, {"hue-rotate(90deg)", {20, 110, 0}, {200, 50, 160}},
+        {"opacity(.5) invert(1)", {127, 127, 128}, {128, 127, 127}}, {"blur(4px) brightness(2) contrast(.5)", {191, 114, 84}, {84, 164, 191}},
+        {"brightness(2) blur(4px) contrast(.5) blur(3px)", {191, 114, 84}, {84, 164, 191}}, {"brightness(1.5) saturate(0)", {110, 110, 110}, {132, 132, 132}},
+        {"drop-shadow(4px 4px 2px red) invert(.2)", {171, 81, 63}, {63, 111, 171}},
+        {"blur(0)", {200, 50, 20}, {20, 100, 200}}, {"none", {200, 50, 20}, {20, 100, 200}},
+    };
+    for (const auto& c : cases) {
+        Page p(std::string("<div style=\"width:200px;height:120px;background:linear-gradient(90deg,#c83214 50%,#1464c8 50%)\">"
+                           "<div id=f style=\"margin-left:30px;width:140px;height:120px;backdrop-filter:") + c.filter + "\"></div></div>");
+        const bool right = p.is(60, 60, c.left[0], c.left[1], c.left[2], 3) && p.is(140, 60, c.right[0], c.right[1], c.right[2], 3);
+        if (!right) std::fprintf(stderr, "  backdrop-filter: %s\n", c.filter);
+        CHECK(right);
+        CHECK(p.is(15, 60, 200, 50, 20) && p.is(185, 60, 20, 100, 200));
+    }
+    Page p("<div id=f style='backdrop-filter:blur(2px) saturate(180%)'></div>");
+    std::string out;
+    CHECK(p.b.js_engine().eval("const c = getComputedStyle(f), r = [c.backdropFilter];"
+                               "const a = f.animate({backdropFilter: ['blur(2px) invert(0)', 'blur(6px) invert(1)']}, 1000); a.pause(); a.currentTime = 500; r.push(c.backdropFilter); a.cancel();"
+                               "f.style.backdropFilter = 'none'; r.push(c.backdropFilter); r.join()", &out));
+    CHECK(out == "blur(2px) saturate(1.8),blur(4px) invert(0.5),none");
+}
+
 void test_gl_huge_blur(Both& t) {
     for (float blur : {1e6f, 1e9f, 1e12f}) {
         DisplayList dl;
@@ -453,7 +482,7 @@ void test_gl_huge_blur(Both& t) {
         dl.cmds.push_back(sh);
         DisplayList::fill_rect_into(dl.cmds, sh.rect, Color::rgb(40, 80, 200));
         DrawCmd bd; // the backdrop has one colour, which no blur changes
-        bd.op = DrawOp::BackdropBlur;
+        bd.op = DrawOp::Backdrop;
         bd.rect = {150, 130, 40, 40};
         bd.blur = blur;
         dl.cmds.push_back(bd);
@@ -929,6 +958,13 @@ struct Rng {
     float real(float a, float b) { return a + (b - a) * static_cast<float>(next() % 10000u) / 10000.0f; }
 };
 
+FilterOp op(FilterOp::Kind kind, float amount) {
+    FilterOp f;
+    f.kind = kind;
+    f.amount = amount;
+    return f;
+}
+
 // Random drawing commands, with balanced groups and clips `depth` levels deep.
 void random_commands(Rng& g, std::vector<DrawCmd>& out, int count, int depth, const std::shared_ptr<Image>& img) {
     for (int i = 0; i < count; ++i) {
@@ -959,7 +995,15 @@ void random_commands(Rng& g, std::vector<DrawCmd>& out, int count, int depth, co
             c.rect.h = c.font_size * 1.2f;
             break;
         case 4: c.op = DrawOp::Image; c.image = img; break;
-        case 5: c.op = DrawOp::BackdropBlur; c.blur = g.real(0.5f, 12); break;
+        case 5:
+            c.op = DrawOp::Backdrop;
+            c.blur = g.real(0.5f, 12);
+            if (g.upto(2)) {
+                auto l = std::make_shared<LayerParams>();
+                l->filters = {op(FilterOp::Kind::Contrast, g.real(0, 3)), op(FilterOp::Kind::Blur, c.blur), op(FilterOp::Kind::HueRotate, g.real(0, 360))};
+                c.layer = l;
+            }
+            break;
         case 6:
             DisplayList::push_clip_into(out, {c.rect.x, c.rect.y, 200, 300}, c.radius);
             random_commands(g, out, 3, depth - 1, img);
@@ -1037,7 +1081,7 @@ void border_commands(Rng& g, std::vector<DrawCmd>& out) {
         DisplayList::fill_rect_into(out, place(g.real(-20, 150), g.real(538, 600), g.real(80, 250), g.real(30, 80)), c);
     }
     DrawCmd c;
-    c.op = DrawOp::BackdropBlur;
+    c.op = DrawOp::Backdrop;
     c.rect = place(g.real(-20, 60), 512.0f + g.real(0, 6), g.real(200, 300), g.real(70, 120));
     c.blur = g.real(20, 40);
     out.push_back(c);
@@ -1225,7 +1269,7 @@ void test_backdrop_chain() {
         dl.generation = 1;
         dl.fill_rect({0, 540, 100, 60}, Color::white());
         DrawCmd c;
-        c.op = DrawOp::BackdropBlur;
+        c.op = DrawOp::Backdrop;
         c.rect = {0, 513, 100, 87};
         c.blur = 19.5f;
         dl.cmds.push_back(c);
@@ -1262,7 +1306,7 @@ void test_backdrop_band_seam() {
     dl.generation = 1;
     dl.fill_rect({0, 0, 100, 516}, Color::black());
     DrawCmd c;
-    c.op = DrawOp::BackdropBlur;
+    c.op = DrawOp::Backdrop;
     c.rect = {0, 460, 100, 100};
     c.blur = 10;
     dl.cmds.push_back(c);
@@ -1680,13 +1724,35 @@ void test_gl_backdrop(Both& t) {
         dl.fill_rect({0, 0, 100, 200}, Color::black());
         dl.fill_rect({180, 0, 60, 200}, Color::rgb(200, 0, 0));
         DrawCmd c;
-        c.op = DrawOp::BackdropBlur;
+        c.op = DrawOp::Backdrop;
         c.rect = {40, 40, 130, 100};
         c.blur = blur;
         dl.cmds.push_back(c);
         t.draw(dl);
         CHECK(t.same(0, 0, 260, 210, 8));
         CHECK(t.is(169, 90, 255, 255, 255, 40)); // nothing of the red beside the element
+    }
+    using K = FilterOp::Kind;
+    const FilterList lists[] = {
+        {op(K::Saturate, 1.8f), op(K::Blur, 12)}, {op(K::Blur, 12), op(K::Saturate, 1.8f)}, {op(K::Invert, 1)}, {op(K::Brightness, 2), op(K::Contrast, 0.5f), op(K::Grayscale, 0.4f)},
+        {op(K::Blur, 3), op(K::HueRotate, 90), op(K::Blur, 9), op(K::Sepia, 0.7f)}, {op(K::Contrast, 3), op(K::Blur, 30), op(K::Blur, 5)},
+    };
+    for (const FilterList& filters : lists) {
+        DisplayList dl;
+        dl.fill_rect({0, 0, 100, 200}, Color::rgb(30, 90, 160));
+        dl.fill_rect({120, 0, 60, 200}, Color::rgb(200, 120, 0));
+        auto l = std::make_shared<LayerParams>();
+        l->filters = filters;
+        DrawCmd c;
+        c.op = DrawOp::Backdrop;
+        c.rect = {40, 40, 130, 100};
+        c.radii = CornerRadii::uniform(16);
+        c.blur = total_blur(filters);
+        c.opacity = 0.8f;
+        c.layer = l;
+        dl.cmds.push_back(c);
+        t.draw(dl);
+        CHECK(t.same(0, 0, 260, 210, 8));
     }
 }
 
@@ -3271,6 +3337,7 @@ void run_gfx_tests() {
     test_blur_grid();
     test_shared_layers();
     test_blur_strength();
+    test_backdrop_filters();
     test_backdrop_chain();
     test_backdrop_band_seam();
     test_svg_clip_from_style();
