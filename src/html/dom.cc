@@ -519,11 +519,15 @@ void Node::set_connected_recursive(bool val) {
     }, false);
 }
 
+void Node::set_data(std::string data) {
+    text = std::move(data);
+    if (parent) meet_policies(*parent);
+    if (owner_doc && connected && is_stylesheet_node(parent)) owner_doc->stylesheets_dirty = true;
+}
+
 void Node::set_text_content(std::string_view s) {
     if (type == NodeType::Text) {
-        text.assign(s.data(), s.size());
-        if (parent) meet_policies(*parent);
-        if (owner_doc && connected && is_stylesheet_node(parent)) owner_doc->stylesheets_dirty = true;
+        set_data(std::string(s));
         return;
     }
     if (owner_doc && connected && is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;

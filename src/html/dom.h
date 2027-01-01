@@ -278,6 +278,7 @@ struct Node {
     std::string text_content() const;
     void append_text_content(std::string& out) const;
     void set_text_content(std::string_view s);
+    void set_data(std::string data); // of a text or comment
 
     Node* append_child(std::unique_ptr<Node> child);
     Node* insert_child_before(std::unique_ptr<Node> child, size_t pos);

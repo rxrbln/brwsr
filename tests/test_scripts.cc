@@ -180,16 +180,16 @@ void test_policy_in_the_middle() {
     const std::string srcdoc = run("<body><iframe id=f srcdoc=\"" + quoted(all) + "\"></iframe></body>", in_frame);
     if (srcdoc != in_head) std::fprintf(stderr, "  srcdoc: %s\n", srcdoc.c_str());
     CHECK(srcdoc == in_head);
-    const std::string written = run("<body><iframe id=f></iframe><script>{ const d = f.contentDocument; d.open(); d.write(" + text(all) + "); d.close(); }</script></body>", "f.contentWindow.log.join()");
-    if (written != "1,2,6") std::fprintf(stderr, "  written: %s\n", written.c_str());
-    CHECK(written.find("1,2") == 0 && written.find('4') == std::string::npos && written.find('5') == std::string::npos && written.find('6') != std::string::npos);
+    const std::string written = run("<body><iframe id=f></iframe><script>{ const d = f.contentDocument; d.open(); d.write(" + text(all) + "); d.close(); }</script></body>", "f.contentWindow.log.sort().join()");
+    if (written != "1,2,3,6") std::fprintf(stderr, "  written: %s\n", written.c_str());
+    CHECK(written == "1,2,3,6");
     // One that a script adds is for what comes later, wherever it stands
     const std::string added = run("<head><style id=s>p{top:1px;position:relative}</style><style id=t>p{left:1px}</style></head><body><p>x</p><script>var log = [];"
                                   "const add = (tag, text) => { const e = document.createElement(tag); e.append(text); document.body.append(e); }; const m = document.createElement('meta');"
                                   "m.httpEquiv = 'Content-Security-Policy'; m.content = \"script-src 'nonce-x'; style-src 'none'\"; add('script', 'log.push(1)'); document.head.prepend(m);"
                                   "add('script', 'log.push(2)'); add('style', 'p{right:1px}'); t.firstChild.data = 'p{left:2px}';</script></body>", style);
-    if (added != "1 rgb(0, 0, 0),1px,auto,auto") std::fprintf(stderr, "  added: %s\n", added.c_str());
-    CHECK(added == "1 rgb(0, 0, 0),1px,auto,auto");
+    if (added != "1 rgb(0, 0, 0),1px,0px,0px") std::fprintf(stderr, "  added: %s\n", added.c_str());
+    CHECK(added == "1 rgb(0, 0, 0),1px,0px,0px");
 }
 
 } // namespace

@@ -1944,7 +1944,7 @@ void remove_attribute(DomBridge* br, Node* n, std::string_view name) {
 
 void change_character_data(DomBridge* br, Node* n, std::string text) {
     std::string old = std::move(n->text);
-    n->text = std::move(text);
+    n->set_data(std::move(text));
     if (n->text != old) mark_dom_mutated(br->doc, n, old.empty() != n->text.empty(), true);
     if (mo_matches_mutation(br, n, 4)) queue_mutation_record(br, "characterData", n, {}, &old);
 }
@@ -24815,6 +24815,7 @@ void init_dom_bindings(DomBridge* b) {
                         hreq.nonce = nonce_of(*br, *sc);
                         hreq.client_document = responsible_document_id(br, written->root->id);
                         hreq.document = written->root->id;
+                        hreq.meta_policies = sc->meta_policies;
                         JsHttpResponse hres;
                         const double t_io0 = vmNowMs();
                         const bool hok = (*br->http_fetcher)(hreq, hres);

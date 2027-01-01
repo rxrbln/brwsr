@@ -1061,7 +1061,10 @@ const DocumentCsp& Browser::csp_of(const Node& element) {
 }
 
 DocumentCsp Browser::csp_of(const JsHttpRequest& req) {
-    if (!req.worker || !req.worker->own_policy) return csp_of(req.document);
+    if (!req.worker || !req.worker->own_policy) {
+        const DocumentPolicies& of = policies_of(req.document);
+        return req.meta_policies < of.before.size() ? of.before[req.meta_policies] : of.all;
+    }
     DocumentCsp csp;
     csp.self = client_url(req.client_document).origin();
     csp.append(req.worker->csp);

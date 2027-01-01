@@ -42,6 +42,7 @@ struct JsHttpRequest {
     std::string nonce;                       // of the script element, for CSP
     uint32_t client_document = 0; // root node id of the frame document whose address and origin count, 0 = the page
     uint32_t document = 0;        // of the one that asks itself, maybe a blank one of it: its policies hold
+    uint32_t meta_policies = UINT32_MAX; // Node::meta_policies of a <script>
     bool keepalive = false;       // the server gets it even if the page goes away
     const JsWorkerClient* worker = nullptr; // during the call
 };
