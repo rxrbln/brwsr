@@ -1383,7 +1383,7 @@ void test_listener_time() {
     p.js.dispatch_animation_event(t, "animationend", "a", 1.0, "");
     CHECK(p.expect("take()", "1,2,3,then"));
     p.js.dispatch_submit_event(p.doc->get_element_by_id("f"));
-    CHECK(p.expect("take()", "on,1,2,3,then"));
+    CHECK(p.expect("take()", "1,2,3,then,on"));
     // What a listener fires itself belongs to its own time
     p.eval("t.addEventListener('out', () => { t.dispatchEvent(new Event('go')); log.push('after'); for (;;); }); t.addEventListener('out', () => log.push('next'))");
     p.js.dispatch_event(t, "out");

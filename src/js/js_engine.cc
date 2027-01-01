@@ -2155,12 +2155,31 @@ void notify_details(DomBridge* br, Node* n, bool open) {
     br->rt->gcTop = gf.prev;
 }
 
+bool is_body_window_event(std::string_view type);
+
+// HTML 8.1.8.1: an on… attribute that is set or removed takes the place of the handler that a script had set
+void handler_attribute(DomBridge* br, const Node* n, std::string_view name, bool had, bool has) {
+    JSRuntime& rt = *br->rt;
+    const std::string type = ascii_lower(name.substr(2));
+    JSObject* target = nullptr;
+    const bool window = (n->tag == "body" || n->tag == "frameset") && is_body_window_event(type);
+    if (window) {
+        if (n->owner_doc == br->doc) target = br->doc_obj;
+    } else if (const auto it = br->node_wrappers.find(n->id); it != br->node_wrappers.end()) target = it->second;
+    if (!target) return;
+    const u32 slot = hidden_prop(rt, (window ? "window_on_" : "on_") + type);
+    const JSVal th = fromPtr(TAG_OBJ, target), set = rt.getProp(th, slot);
+    if (set != JS_UNDEF) rt.setProp(th, slot, JS_UNDEF);
+    if (has && !(set == JS_UNDEF ? had : is_callable(set))) rt.setProp(th, hidden_prop(rt, (window ? "window_since_" : "since_") + type), fromNum(static_cast<double>(br->next_listener_seq++)));
+}
+
 // Every script-visible attribute write goes through here; a null value removes the attribute.
 // Writing the present value queues a record, but causes no style or layout work.
 void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::string_view* value) {
     const std::string* cur = n->find_attr(name);
     if (ascii_ieq(name, "nonce") && (cur || value)) br->crypto_nonces[n->id] = value ? std::string(*value) : std::string{};
     if (!cur && !value) return;
+    if (name.size() > 2 && ascii_istarts_with(name, "on")) handler_attribute(br, n, name, cur != nullptr, value != nullptr);
     const bool changed = !cur || !value || *cur != *value;
     const bool observed = attributes_observed(br, n);
     const bool had = cur != nullptr;
@@ -4595,7 +4614,9 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         JSVal& idl_fn = local_roots[1];
         std::string attr_code;
         Node* attr_node = nullptr;
-        if (!capture) {
+        const auto find_handler = [&] {
+            idl_fn = JS_UNDEF;
+            attr_code.clear();
             if (isTag(this_val, TAG_OBJ)) {
                 JSVal v = get_idl_handler(b, asPtr<JSObject>(this_val), pid_idl);
                 if (is_callable(v)) idl_fn = v;
@@ -4608,12 +4629,19 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                     if (attr_node->has_attr(aname)) attr_code = std::string(attr_node->attr(aname));
                 }
             }
-        }
+            return is_callable(idl_fn) || !attr_code.empty();
+        };
 
-        if (fns.empty() && !is_callable(idl_fn) && attr_code.empty()) {
+        bool handler_due = !capture && find_handler();
+        if (fns.empty() && !handler_due) {
             pop_local();
             return true;
         }
+        // HTML 8.1.8.1: a handler stands among the listeners where it was first set
+        uint64_t handler_seq = 0;
+        if (handler_due && !fns.empty())
+            if (const JSVal v = nid == kWinNodeId ? rt->getObjProp(b->doc_obj, hidden_prop(*rt, "window_since_" + ev_type))
+                                                  : rt->getProp(this_val, hidden_prop(*rt, "since_" + ev_type)); isNum(v)) handler_seq = static_cast<uint64_t>(asNum(v));
 
         show_targets(step);
         if (!seen.empty()) { // DOM 2.9: no window.event for listeners in a shadow tree
@@ -4623,7 +4651,9 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
         rt->setObjProp(ev, pid_phase, fromNum(static_cast<double>(phase)));
         rt->setObjProp(ev, pid_curr, this_val);
 
-        if (is_callable(idl_fn) || !attr_code.empty()) {
+        const auto run_handler = [&](bool first) {
+            handler_due = false;
+            if (!first && !find_handler()) return; // a listener took it away
             const bool passive = default_passive(b, nid, ev_type);
             if (passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
             const ListenerTime time(*rt, own_ms);
@@ -4647,10 +4677,15 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
                 report_uncaught_error(*rt, rt->thrownVal);
             }
             if (passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_FALSE);
-        }
+        };
+        const auto stopped = [&] { return b->detached || isTruthy(rt->getObjProp(ev, pid_stop_imm)); };
 
         for (const auto& l : snap) {
-            if (b->detached || isTruthy(rt->getObjProp(ev, pid_stop_imm))) break;
+            if (stopped()) break;
+            if (handler_due && handler_seq < l->seq) {
+                run_handler(l == snap.front());
+                if (stopped()) break;
+            }
             if (l->removed) continue;
             if (l->once) drop_listener(b, nid, l->seq);
             if (l->passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_TRUE);
@@ -4661,6 +4696,7 @@ bool dispatch_event_internal_impl(DomBridge* b, uint32_t start_nid, JSVal ev_val
             }
             if (l->passive) rt->setObjProp(ev, b->pid_ev_inPassive, JS_FALSE);
         }
+        if (handler_due && !stopped()) run_handler(snap.empty());
 
         bool cont_prop = !b->detached && !(isTruthy(rt->getObjProp(ev, pid_stop_prop)) || isTruthy(rt->getObjProp(ev, pid_stop_imm)));
         pop_local();
@@ -13268,10 +13304,12 @@ R"JS(
     const _defEvProp = (proto, ev, compileAttr) => {
       const prop = 'on' + ev;
       if (Object.prototype.hasOwnProperty.call(proto, prop)) return;
-      const slot = _hidden + 'on_' + ev;
-      Object.defineProperty(proto, prop, {
+      // Those of the window are kept in its document, and it has them itself, as a global object does
+      const own = proto === Window.prototype, slot = _hidden + (own ? 'window_on_' : 'on_') + ev, since = _hidden + (own ? 'window_since_' : 'since_') + ev;
+      const at = (o) => o === G ? doc : o, bodyOf = (o) => o === G && _bodyWindowEvents.has(ev) ? doc.body : null;
+      const accessor = {
         get() {
-          const v = this[slot], body = v === undefined && proto === Window.prototype && _bodyWindowEvents.has(ev) ? doc.body : null;
+          const v = at(this)[slot], body = v === undefined ? bodyOf(this) : null;
           if (v !== undefined) return v;
           if (body) {
             const code = _getAttribute(body, prop);
@@ -13287,12 +13325,17 @@ R"JS(
         },
         set(v) {
           if (this === proto) throw new TypeError('Illegal invocation');
-          this[slot] = (typeof v === 'function') ? v : null;
+          const on = at(this), was = on[slot], of = compileAttr ? this : bodyOf(this);
+          v = typeof v === 'function' ? v : null;
+          if (v && !(was === undefined ? of && _getAttribute(of, prop) !== null : was)) on[since] = _H.__brwsr_listener_number();
+          on[slot] = v;
           if (ev === 'wheel' || ev === 'touchstart' || ev === 'touchmove') _H.__brwsr_scroll_listener(_nodeId(this), ev);
         },
         enumerable: true,
         configurable: true
-      });
+      };
+      Object.defineProperty(proto, prop, accessor);
+      if (own) Object.defineProperty(G, prop, accessor);
     };
     for (let i = 0; i < _globalEventNames.length; i++) {
       const ev = _globalEventNames[i];
@@ -24247,6 +24290,10 @@ void init_dom_bindings(DomBridge* b) {
         report_uncaught_error(*r, error);
         return JS_UNDEF;
     }, "__brwsr_report"));
+    set_hook(b, rt, "__brwsr_listener_number", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        return fromNum(br ? static_cast<double>(br->next_listener_seq++) : 0.0);
+    }, "__brwsr_listener_number"));
     set_hook(b, rt, "__brwsr_observing", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (auto* br = get_bridge(r); br && argc > 1) {
             br->observing = isTruthy(a[0]);

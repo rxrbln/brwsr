@@ -261,6 +261,48 @@ void test_document_members() {
     CHECK(p.expect("document.body.appendChild(d.createElement('i')).ownerDocument === document", "true"));
 }
 
+// HTML 8.1.8.1: a handler is called among the listeners where it was first set
+void test_order_of_handlers() {
+    Page p("<html><body><button id='b' onclick=\"R.push('attr')\"></button></body></html>");
+    p.eval(R"JS(
+        var R=[]; const P=(n)=>()=>{R.push(n)}; const t=(n,f)=>{R=[];try{f()}catch(e){R.push(String(e))}out.push(n+': '+R.join())}; var out=[];
+        const click=(e)=>e.dispatchEvent(new Event('click')), el=()=>document.createElement('p');
+        t('parsed first',()=>{b.addEventListener('click',P('l'));click(b)});
+        t('value replaced',()=>{b.onclick=P('on');click(b)});
+        t('null and again',()=>{b.onclick=null;click(b);b.onclick=P('on');click(b)});
+        t('after',()=>{const e=el();e.addEventListener('click',P('1'));e.onclick=P('on');e.addEventListener('click',P('2'));click(e);e.onclick=P('new');click(e)});
+        t('setAttribute after',()=>{const e=el();e.addEventListener('click',P('1'));e.setAttribute('onclick','R.push("a")');e.addEventListener('click',P('2'));click(e);e.setAttribute('onclick','R.push("b")');click(e)});
+        t('null then attribute',()=>{const e=el();e.onclick=P('on');e.onclick=null;e.setAttribute('onclick','R.push("a")');click(e)});
+        t('function then attribute',()=>{const e=el();e.onclick=P('on');e.setAttribute('onclick','R.push("a")');click(e);R.push(typeof e.onclick)});
+        t('remove attribute',()=>{const e=el();e.setAttribute('onclick','R.push("a")');e.removeAttribute('onclick');click(e);R.push(e.onclick);e.onclick=P('on');e.removeAttribute('onclick');click(e)});
+        t('function, attribute, remove',()=>{const e=el();e.setAttribute('onclick','R.push("a")');e.onclick=P('on');e.removeAttribute('onclick');click(e);R.push(e.onclick)});
+        t('stop',()=>{const e=el();e.addEventListener('click',(x)=>{R.push('1');x.stopImmediatePropagation()});e.onclick=P('on');click(e)});
+        t('removed in listener',()=>{const e=el();e.addEventListener('click',()=>{R.push('1');e.onclick=null});e.onclick=P('on');click(e)});
+        t('changed in listener',()=>{const e=el();e.addEventListener('click',()=>{R.push('1');e.onclick=P('new')});e.onclick=P('on');click(e)});
+        t('set in listener',()=>{const e=el();e.addEventListener('click',()=>{R.push('1');e.onclick=P('new')});click(e)});
+        t('capture',()=>{const e=el();e.onclick=P('on');e.addEventListener('click',P('c'),true);click(e)});
+        t('object',()=>{const e=el();e.onclick={handleEvent(){R.push('he')}};R.push(typeof e.onclick);click(e);e.onclick=5;R.push(e.onclick)});
+        t('document',()=>{document.addEventListener('click',P('1'));document.onclick=P('on');click(document);document.onclick=null});
+        t('window',()=>{addEventListener('resize',P('1'));onresize=P('on');addEventListener('resize',P('2'));dispatchEvent(new Event('resize'))});
+        t('body for window',()=>{addEventListener('hashchange',P('1'));document.body.onhashchange=P('on');addEventListener('hashchange',P('2'));dispatchEvent(new Event('hashchange'))});
+        t('body attribute for window',()=>{addEventListener('offline',P('1'));document.body.setAttribute('onoffline','R.push("a")');addEventListener('offline',P('2'));dispatchEvent(new Event('offline'))});
+        t('media',()=>{const e=document.createElement('video');e.addEventListener('play',P('1'));e.onplay=P('on');e.dispatchEvent(new Event('play'))});
+        t('xhr',()=>{const e=new XMLHttpRequest;e.addEventListener('load',P('1'));e.onload=P('on');e.dispatchEvent(new Event('load'))});
+    )JS");
+    CHECK(p.expect("out.map(s => s.split(': ')[1]).join('|')",
+                   "attr,l|on,l|l,l,on|1,on,2,1,new,2|1,a,2,1,b,2|a|a,function|,on||1|1|1,new|1|c,on|object,|1,on|1,on,2|1,on,2|1,a,2|1,on|1,on"));
+}
+
+// HTML 8.1.8.2: a global object has its handlers itself, whatever way they are set
+void test_handlers_of_window() {
+    Page p("<html><body></body></html>");
+    p.eval("var R = []; const f = n => () => { R.push(n); }, go = t => dispatchEvent(new Event(t)); window.ononline = f(1); onoffline = f(2); self['onresize'] = f(3); globalThis.onscroll = f(4);"
+           "const k = 'onblur'; window[k] = f(5); document.body.onfocus = f(6); ['online', 'offline', 'resize', 'scroll', 'blur', 'focus'].forEach(go);");
+    CHECK(p.expect("R.join()", "1,2,3,4,5,6"));
+    CHECK(p.expect("[Object.hasOwn(window, 'onload'), Object.hasOwn(window, 'ononline'), window.onload, window.onfocus === document.body.onfocus, Object.keys(window).filter(n => /on_|since/.test(n)).length].join()",
+                   "true,true,,true,0"));
+}
+
 // Consent tools replace setAttribute() and write the attribute through its accessor from there
 void test_replaced_attribute_methods() {
     Page p("<html><body><iframe id='f'></iframe><a id='a'></a><input id='i'></body></html>");
@@ -1448,6 +1490,8 @@ void run_web_api_tests() {
     test_script_clicks();
     test_xml_http_request();
     test_event_handler_scopes();
+    test_order_of_handlers();
+    test_handlers_of_window();
     test_module_names();
     test_restyle_inside_changed_host();
     test_form_named_properties();

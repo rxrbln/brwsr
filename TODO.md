@@ -54,7 +54,6 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 - [ ] [checked] `window.open()` returns `null`: no new windows, no sign-in in popups. Into frames and windows that exist: [fix written].
 - [ ] [checked] `alert()`, `confirm()`, `prompt()` and `print()` do nothing.
 - [ ] `beforeunload` is not sent. No event of leaving a page is sent when the program ends.
-- [ ] [checked] `onclick` and other handlers run before all listeners, whatever was set first.
 - [ ] [checked] A second `addRange()` adds a range, it has to be ignored. A selection made by a script is not shown.
 - [ ] [checked] `viewBox` and `viewbox` on one element are one attribute.
 - [ ] [checked] `crypto.subtle.importKey()` and `exportKey()` refuse the format `jwk` (kayak.com).
