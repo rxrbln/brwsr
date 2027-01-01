@@ -7,6 +7,7 @@
 #include "css/animation.h"
 #include "gfx/display_list.h"
 #include "html/dom.h"
+#include "html/form_values.h"
 
 #include <functional>
 #include <optional>
@@ -129,6 +130,7 @@ public:
     using ModuleBatchPrefetcher = std::function<void(const std::vector<std::string>&)>;
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
     using FocusHandler = std::function<void(Node* target)>;
+    using InvalidHandler = std::function<void(Node* control, const std::string& message)>;
     using SubmitHandler = std::function<void(Node* form, Node* submitter)>;
     using NavigateHandler = std::function<void(std::string_view url, bool replace, bool reload)>;
     // The page changed its address without a load; `fragment`: it went to a place in the page
@@ -252,6 +254,7 @@ public:
     void set_session(std::shared_ptr<SessionAreas> session);
     void set_focus_handler(FocusHandler fn);
     void set_submit_handler(SubmitHandler fn);
+    void set_invalid_handler(InvalidHandler fn); // the first control that is not valid gets the focus and its message
     void set_navigate_handler(NavigateHandler fn);
     void set_url_handler(UrlHandler fn);
     // For frames with a runtime of their own
@@ -359,6 +362,10 @@ public:
     bool dispatch_keyboard_event(Node* target, std::string_view event_type, const DomKeyboardEvent& info);
     bool dispatch_focus_event(Node* target, std::string_view event_type, Node* related_target = nullptr);
     bool dispatch_input_event(Node* target, std::string_view event_type, const DomInputEvent& info);
+    // What a form sends, after its "formdata" event; false if it is sent by a script of that event already
+    bool form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out);
+    void close_dialog_of(Node* form, Node* submitter);
+    bool validate_form(Node* form); // and tells the user what is wrong
     bool dispatch_submit_event(Node* form, Node* submitter = nullptr);
     // To the target of info.changed; false if a script stopped the default action
     bool dispatch_touch_event(std::string_view event_type, const DomTouchEvent& info);

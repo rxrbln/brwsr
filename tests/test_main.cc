@@ -4644,7 +4644,7 @@ void test_agent3_web_platform_apis() {
             (function() {
                 const dlg = document.getElementById('dlg');
                 const isDlg = dlg instanceof HTMLDialogElement;
-                let events = [];
+                let events = globalThis.__dlgEvents = [];
                 dlg.addEventListener('close', () => events.push('close:' + dlg.returnValue));
                 dlg.addEventListener('cancel', (e) => {
                     events.push('cancel:' + e.cancelable);
@@ -4724,9 +4724,11 @@ void test_agent3_web_platform_apis() {
         CHECK(ok);
         CHECK(res ==
             "true|true|true|true|true|true|true|"
-            "close:first,cancel:true,cancel:true,close:esc|"
+            "cancel:true,cancel:true|"
             "auto|manual|true|true|true|true|true|true|true|"
             "bt:true:closed->open,bt:true:closed->open,tg:closed->open");
+        for (int i = 0; i < 5; ++i) js.tick_timers(4.0);
+        CHECK(js.eval("__dlgEvents.join()", &res) && res == "cancel:true,cancel:true,close:esc,close:esc");
 
         // Verify native Escape keydown cancels open modal <dialog>
         brwsr::DomKeyboardEvent esc;
@@ -7822,10 +7824,10 @@ void test_wave2_webfonts_and_layout() {
         brwsr::Image vb_only, explicit_wh;
         CHECK(brwsr::decode_svg("<svg viewBox='0 0 300 300'><rect width='300' height='300' fill='black'/></svg>",
                                 0, 0, brwsr::Color::black(), vb_only));
-        CHECK(vb_only.svg_ratio_only);
+        CHECK(vb_only.natural.ratio_only());
         CHECK(brwsr::decode_svg("<svg width='64' height='64' viewBox='0 0 300 300'><rect width='300' height='300'/></svg>",
                                 0, 0, brwsr::Color::black(), explicit_wh));
-        CHECK(!explicit_wh.svg_ratio_only);
+        CHECK(!explicit_wh.natural.ratio_only());
 
         auto doc = brwsr::parse_html("<div style='width:41px'><img id='ic' src='icon.svg'></div>");
         auto styles = brwsr::compute_styles(*doc, {}, 800, 600);
@@ -10024,6 +10026,7 @@ void run_editing_forms_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
 void run_web_api_tests();
+void run_form_tests();
 void run_html_tests();
 int print_random_numbers();
 void run_css_tests();
@@ -11236,6 +11239,7 @@ int main(int argc, char** argv) {
     const auto part = [&](void (*run)()) { if (group++ % parts == mine - 1) run(); };
     part(run_jsrt_tests);
     part(run_web_api_tests);
+    part(run_form_tests);
     part(run_html_tests);
     part(run_life_tests);
     part(run_script_tests);

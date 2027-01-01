@@ -390,6 +390,12 @@ struct ParsedPseudo {
         LastOfType,
         OnlyOfType,
         PlaceholderShown,
+        Valid,
+        Invalid,
+        UserValid,
+        UserInvalid,
+        InRange,
+        OutOfRange,
         Required,
         Optional,
         ReadOnly,
@@ -523,6 +529,10 @@ struct KeyframesRule {
     std::vector<KeyframeStop> stops;
 };
 
+// Before the name of an installed font among the URLs of a rule, src: local()
+inline constexpr char kLocalFont = '=';
+inline bool is_local_font(const std::string& url) { return !url.empty() && url[0] == kLocalFont; }
+
 struct FontFaceRule {
     std::string family;
     std::string src_url;                               // the first of `srcs`
@@ -531,6 +541,7 @@ struct FontFaceRule {
     float       stretch_min = 100.0f, stretch_max = 100.0f; // percent
     bool        italic = false, upright = true;
     std::vector<std::pair<uint32_t, uint32_t>> ranges; // unicode-range, empty for all characters
+    float       size = 1.0f, ascent = -1.0f, descent = -1.0f, line_gap = -1.0f; // as in FontFaceDecl
     std::shared_ptr<const std::vector<Declaration>> descriptors; // as written, without `src`
     bool        valid = true;                          // false if one of them cannot be read
 };

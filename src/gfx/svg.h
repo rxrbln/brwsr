@@ -5,6 +5,7 @@
 #pragma once
 
 #include "core/color.h"
+#include "gfx/display_list.h"
 #include "gfx/font.h"
 #include "gfx/image.h"
 #include "html/dom.h"
@@ -12,6 +13,8 @@
 #include <string_view>
 
 namespace brwsr {
+
+enum class MaskMode : uint8_t;
 
 // Memory that the picture of one <svg> may take.
 size_t svg_picture_bytes();
@@ -26,6 +29,17 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
 // Parses and rasterizes a standalone SVG document (e.g. <img src="...svg"> or data:image/svg+xml).
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,
                 Image& out, FontEngine* fonts = nullptr);
+
+// What a <mask> leaves of a box at the origin, as the alpha of a picture. `at` is where that is; nothing of it is outside of
+// `limit`. Null draws nothing and masks all (as for an ID of no <mask>).
+struct SvgMaskUse {
+    const Node* mask = nullptr;
+    Rect box, limit;
+    MaskMode mode{}; // match-source
+    Color current = Color::black();
+    std::shared_ptr<const CustomPropMap> vars;
+};
+std::shared_ptr<Image> draw_svg_mask(const SvgMaskUse& use, FontEngine* fonts, Rect& at);
 
 // The image drawn at another size if it comes from an SVG file, else the image itself (thread-safe).
 std::shared_ptr<Image> svg_at_size(const std::shared_ptr<Image>& img, float w, float h);

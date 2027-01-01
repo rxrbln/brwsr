@@ -16,6 +16,7 @@ struct SystemFont {
     std::string path;
     uint32_t index = 0; // in a collection
     std::vector<std::string> families; // normalized names
+    std::vector<std::string> names;    // full and PostScript name, normalized
     int  weight = 400;
     bool italic = false, mono = false;
     bool color = false;    // has pictures as glyphs

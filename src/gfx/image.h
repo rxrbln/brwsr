@@ -23,6 +23,7 @@
 namespace brwsr {
 
 struct Node;
+struct Document;
 struct CustomPropMap;
 
 void retire_image_id(uint64_t image_id);
@@ -46,9 +47,16 @@ struct DeferredSvgSpec {
 
 struct Image;
 
-// Text of an SVG file and what svg_at_size() made of it
+// Text of an SVG file and what svg_at_size() made of it, or its elements for <use>
 struct SvgDocument {
+    struct FileUse {
+        std::string href;
+        std::weak_ptr<const Image> file; // the cache of the page holds it, files may refer to each other
+    };
     std::string xml;
+    std::string url;                     // of `tree`
+    std::shared_ptr<const Document> tree;
+    mutable std::unordered_map<const Node*, FileUse> uses; // of `tree`, those with another file
     mutable std::vector<std::shared_ptr<Image>> sizes;
 #ifndef BRWSR_KRNL
     mutable std::mutex mu;
@@ -58,6 +66,13 @@ struct SvgDocument {
 struct ImageFrame {
     std::vector<uint8_t> rgba; // width * height * 4 straight RGBA8
     uint32_t delay_ms = 100;   // frame duration in milliseconds
+};
+
+// Which sizes and whether a ratio come from the picture (CSS Images 3, 4.1). An SVG may lack them: `width` and
+// `height` of its Image are then those in 300x150.
+struct NaturalSize {
+    bool w = true, h = true, ratio = true;
+    bool ratio_only() const { return ratio && !w && !h; }
 };
 
 struct Image {
@@ -78,7 +93,7 @@ struct Image {
     std::atomic<uint64_t> anim_version{0}; // incremented whenever active frame or canvas content changes
     uint64_t gl_tex_version = 0;    // tracks GPU texture sync for glTexSubImage2D
     uint64_t gl_mip_version = 0;    // gl_tex_version + 1 for which the mip levels were built
-    bool     svg_ratio_only = false; // true when decoded from SVG with viewBox only (no intrinsic width/height attrs)
+    NaturalSize natural;
     bool     published = false;      // a display list holds it: a canvas must continue on a copy (page thread only)
     std::atomic<bool> has_deferred_svg{false}; // true while deferred_svg awaits materialization
     std::shared_ptr<const DeferredSvgSpec> deferred_svg; // guarded by pixels_mu when has_deferred_svg is set
@@ -128,7 +143,7 @@ struct Image {
         anim_version.store(o.anim_version.load(std::memory_order_acquire), std::memory_order_relaxed);
         gl_tex_version = 0;
         gl_mip_version = 0;
-        svg_ratio_only = o.svg_ratio_only;
+        natural = o.natural;
         deferred_svg = o.deferred_svg;
         svg_doc = o.svg_doc;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
@@ -161,7 +176,7 @@ struct Image {
         anim_version.store(o.anim_version.load(std::memory_order_acquire), std::memory_order_relaxed);
         gl_tex_version = 0;
         gl_mip_version = 0;
-        svg_ratio_only = o.svg_ratio_only;
+        natural = o.natural;
         deferred_svg = o.deferred_svg;
         svg_doc = o.svg_doc;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_acquire), std::memory_order_relaxed);
@@ -185,7 +200,7 @@ struct Image {
           anim_version(o.anim_version.load(std::memory_order_relaxed)),
           gl_tex_version(o.gl_tex_version),
           gl_mip_version(o.gl_mip_version),
-          svg_ratio_only(o.svg_ratio_only),
+          natural(o.natural),
           has_deferred_svg(o.has_deferred_svg.load(std::memory_order_relaxed)),
           deferred_svg(std::move(o.deferred_svg)),
           svg_doc(std::move(o.svg_doc)) {
@@ -228,7 +243,7 @@ struct Image {
         anim_version.store(o.anim_version.load(std::memory_order_relaxed), std::memory_order_relaxed);
         gl_tex_version = o.gl_tex_version;
         gl_mip_version = o.gl_mip_version;
-        svg_ratio_only = o.svg_ratio_only;
+        natural = o.natural;
         has_deferred_svg.store(o.has_deferred_svg.load(std::memory_order_relaxed), std::memory_order_relaxed);
         deferred_svg = std::move(o.deferred_svg);
         svg_doc = std::move(o.svg_doc);

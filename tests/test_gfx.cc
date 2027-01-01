@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "browser/browser.h"
+#include "file_server.h"
 #include "common/image_png.h"
 #include "core/memory_profile.h"
 #include "css/css.h"
@@ -1692,7 +1693,7 @@ void test_css_masks() {
     CHECK(p.is(10, 60, 255, 0, 0) && p.is(35, 60, 255, 0, 0) && p.is(45, 60, 255, 255, 255) && p.is(10, 80, 255, 255, 255));
     CHECK(p.is(10, 110, 255, 255, 255) && p.is(10, 130, 255, 255, 255));
     CHECK(p.is(45, 160, 255, 0, 0) && p.is(10, 180, 0, 0, 255));
-    CHECK(p.is(45, 210, 255, 0, 0) && p.is(10, 230, 0, 0, 255)); // <mask> elements are not supported
+    CHECK(p.is(45, 210, 255, 255, 255) && p.is(10, 230, 255, 255, 255)); // a reference to no <mask> hides it
     // Minified: no space after url(), escapes and brackets in it, calc() in calc() for the size; in `style` and in a sheet
     const std::string min = "mask:url(data:image/svg+xml,%3Csvg\\ xmlns=%27http://www.w3.org/2000/svg%27\\ viewBox=%270\\ 0\\ 9\\ 9%27%3E%3Cg\\ transform=%27translate\\(0\\)%27%3E%3Cpath\\ d=%27M0\\ 0h9v9H0z%27/%3E%3C/g%3E%3C/svg%3E)"
                             "no-repeat center/calc(20px - calc(6px + 4px))";
@@ -1700,6 +1701,11 @@ void test_css_masks() {
         Page small(page, 100, 60);
         CHECK(small.is(20, 20, 0, 0, 255) && small.is(17, 17, 0, 0, 255) && small.is(5, 5, 255, 255, 255) && small.is(20, 30, 255, 255, 255) && small.is(30, 20, 255, 255, 255));
     }
+
+    // calc() as the position, in masks and in backgrounds
+    Page shifted(boxes({"mask:linear-gradient(#000,#000) no-repeat calc(10px) center/calc(100% - 20px) 100%", "background:linear-gradient(#f00,#f00) no-repeat calc(20px / 2) calc(0px)/20px 100%"}), 100, 100);
+    CHECK(shifted.is(5, 20, 255, 255, 255) && shifted.is(15, 20, 0, 0, 255) && shifted.is(28, 20, 0, 0, 255) && shifted.is(35, 20, 255, 255, 255));
+    CHECK(shifted.is(5, 70, 255, 255, 255) && shifted.is(15, 70, 255, 0, 0) && shifted.is(28, 70, 255, 0, 0) && shifted.is(35, 70, 255, 255, 255));
 
     // Size, position, repetition, origin and clip; the image is given in quotes, so the style is a rule
     std::string rules = "<style>div{width:40px;height:40px;background:#00f;margin-bottom:10px}";
@@ -2296,6 +2302,84 @@ void test_svg_sizes() {
     CHECK(small == std::pair(1024, 1024));
 }
 
+// SVG files with and without a size, a ratio and a viewBox (CSS Images 3, 5). The values are those of Chromium.
+void test_svg_natural_size() {
+    struct Kind { const char* attrs; const char* sizes; const char* fits; };
+    static constexpr const char* kFills = "90x70 40x70 90x30 90x70 90x70 90x70 90x70 90x70 90x70";
+    const Kind kinds[] = {
+        // natural | as it is, width 80, height 80, max-width 50, in an inline-block, in a flex container of 200
+        {"", "300x150 | 300x150 80x150 300x80 50x150 300x150 300x150", kFills},
+        {"width='60'", "60x150 | 60x150 80x150 60x80 50x150 60x150 60x150", "60x70 40x70 60x30 90x70 90x70 90x70 90x70 90x70 90x70"},
+        {"height='60'", "300x60 | 300x60 80x60 300x80 50x60 300x60 300x60", "90x60 40x60 90x30 90x70 90x70 90x70 90x70 90x70 90x70"},
+        {"width='60' height='40'", "60x40 | 60x40 80x53 120x80 50x33 60x40 60x40", "60x40 40x27 45x30 90x60 90x70 60x40 90x60 90x70 60x40"},
+        {"width='100%' height='100%'", "300x150 | 300x150 80x150 300x80 50x150 300x150 300x150", kFills},
+        {"width='2em' height='1em'", "32x16 | 32x16 80x40 160x80 32x16 32x16 32x16", nullptr},
+        {"viewBox='0 0 100 50'", "300x150 | 400x200 80x40 160x80 50x25 0x0 200x100", "90x45 40x20 60x30 90x45 90x70 90x45 90x45 90x70 90x45"},
+        {"viewBox='0 0 50 50'", "150x150 | 400x400 80x80 80x80 50x50 0x0 200x200", nullptr},
+        {"viewBox='0 0 20 60'", "50x150 | 400x1200 80x240 27x80 50x150 0x0 200x600", nullptr},
+        {"viewBox='0 0 100 50' width='60'", "60x30 | 60x30 80x40 160x80 50x25 60x30 60x30", "60x30 40x20 60x30 90x45 90x70 60x30 90x45 90x70 60x30"},
+        {"viewBox='0 0 100 50' height='60'", "120x60 | 120x60 80x40 160x80 50x25 120x60 120x60", nullptr},
+        {"viewBox='0 0 100 50' width='100%' height='100%'", "300x150 | 400x200 80x40 160x80 50x25 0x0 200x100", nullptr},
+        {"viewBox='0 0 100 50' preserveAspectRatio='none'", "300x150 | 300x150 80x150 300x80 50x150 300x150 300x150", kFills},
+        {"viewBox='0 0 0 50'", "300x150 | 300x150 80x150 300x80 50x150 300x150 300x150", nullptr},
+    };
+    // background-size auto, 40px auto, auto 30px, contain, cover; object-fit none, contain, cover, scale-down in 90x70
+    const char* const fits[] = {"auto", "40px auto", "auto 30px", "contain", "cover", "none", "contain", "cover", "scale-down"};
+    std::string rows = "<style>.r{width:400px}.r>*{vertical-align:top}</style>", cells = "<style>div{position:absolute;width:90px;height:70px}img{display:block;width:90px;height:70px;object-position:0 0}</style>";
+    std::vector<const char*> fitted;
+    for (const Kind& k : kinds) {
+        const std::string url = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' " + std::string(k.attrs) + "><rect width='100%25' height='100%25' fill='red'/></svg>";
+        const std::string img = "<img src=\"" + url + "\"";
+        rows += "<div class=r>" + img + ">" + img + " style='width:80px'>" + img + " style='height:80px'>" + img + " style='max-width:50px'><span style='display:inline-block'>" + img + "></span><span style='display:flex;width:200px'>" + img + "></span></div>";
+        if (!k.fits) continue;
+        for (int i = 0; i < 9; ++i) {
+            const std::string at = "left:" + std::to_string(i * 100) + "px;top:" + std::to_string(fitted.size() * 80) + "px";
+            cells += i < 5 ? "<style>#b" + std::to_string(fitted.size()) + std::to_string(i) + "{background:url(\"" + url + "\") no-repeat 0 0/" + fits[i] + "}</style><div id=b" + std::to_string(fitted.size()) + std::to_string(i) + " style='" + at + "'></div>"
+                           : "<div style='" + at + "'>" + img + " style='object-fit:" + fits[i] + "'></div>";
+        }
+        fitted.push_back(k.fits);
+    }
+    auto expect = [](const char* what, const std::string& got, const char* want) {
+        if (got != want) std::fprintf(stderr, "  %s\n  got:  %s\n  want: %s\n", what, got.c_str(), want);
+        return got == want;
+    };
+    Page p(rows, 1280, 744);
+    for (size_t i = 0; i < std::size(kinds); ++i) {
+        std::string got, err;
+        p.b.js_engine().eval("[...document.querySelectorAll('.r')[" + std::to_string(i) + "].querySelectorAll('img')].map((i, n) => { const b = i.getBoundingClientRect(); return (n ? '' : i.naturalWidth + 'x' + i.naturalHeight + ' | ') + (b.width > 1 ? Math.round(b.width) + 'x' + Math.round(b.height) : '0x0'); }).join(' ')", &got, &err); // a line is at least 1 px wide
+        CHECK(expect(kinds[i].attrs, got, kinds[i].sizes));
+    }
+    Page q(cells, 920, 640);
+    for (size_t row = 0; row < fitted.size(); ++row) {
+        std::string got;
+        for (int i = 0; i < 9; ++i) {
+            const int x = i * 100, y = static_cast<int>(row) * 80;
+            int w = 0, h = 0;
+            auto red = [&](int px, int py) { return q.at(px, py)[0] > 128 && q.at(px, py)[1] < 128; };
+            for (int d = 0; d < 95; ++d) w += red(x + d, y + 2);
+            for (int d = 0; d < 75; ++d) h += red(x + 2, y + d);
+            got += (i ? " " : "") + std::to_string(w) + "x" + std::to_string(h);
+        }
+        CHECK(expect("fit", got, fitted[row]));
+    }
+
+    // Elements in the page, in Chromium: no width at all, and a limit for that from the height
+    Page e("<style>svg{display:block}</style><svg width=0 height=10></svg><svg viewBox='0 0 100 50' height=60 style='max-width:50px'></svg><svg viewBox='0 0 100 50' height=60></svg>"
+           "<svg viewBox='0 0 100 50' style='height:40px'></svg><svg width=60 style='max-width:50px'></svg>", 400, 300);
+    std::string got;
+    e.b.js_engine().eval("[...document.querySelectorAll('svg')].map(s => { const b = s.getBoundingClientRect(); return b.width + 'x' + b.height; }).join(' ')", &got);
+    CHECK(expect("inline", got, "0x10 50x60 120x60 80x40 50x150"));
+
+    // It is drawn for the size that is shown, not stretched
+    const std::string line = "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 300 150'><path d='M100 0h1v150h-1z'/></svg>";
+    Page s("<img id=i src=\"" + line + "\" style='display:block;width:1200px'><canvas id=c width=1200 height=100 style='display:block'></canvas><script>const i = document.getElementById('i'), c = document.getElementById('c').getContext('2d');"
+           "const draw = () => { c.drawImage(i, 0, 0, 1200, 600); c.drawImage(i, 100, 0, 10, 10, 800, 0, 40, 40); }; i.complete ? draw() : i.onload = draw;</script>", 1200, 720);
+    s.b.update();
+    s.b.render_software();
+    for (const int y : {300, 680}) CHECK(s.is(398, y, 255, 255, 255) && s.is(401, y, 0, 0, 0) && s.is(403, y, 0, 0, 0) && s.is(405, y, 255, 255, 255));
+    CHECK(s.is(801, 620, 0, 0, 0) && s.is(803, 620, 0, 0, 0) && s.is(806, 620, 255, 255, 255));
+}
+
 // References that multiply come to an end, always with the same picture, and what follows them is drawn
 void test_svg_multiplied_references() {
     const std::pair<const char*, const char*> cases[] = {{"<rect width='1' height='1'/>", "#b7"}, {"<rect width='64' height='64'/>", "#b7"}, {"<path d='M0 0h64v64h-64z' fill='url(#p)'/>", "#b5"}};
@@ -2727,6 +2811,280 @@ void test_svg_viewports() {
     CHECK(p.is(527, 50, 255, 0, 0) && p.is(573, 50, 255, 0, 0) && p.is(522, 50, 255, 255, 255) && p.is(597, 90, 0, 0, 255));
 }
 
+// A nested <svg> and a <symbol> cut off what reaches over them, but not with overflow: visible (SVG 2, 3.5)
+void test_svg_viewport_clip() {
+    const std::string bar = "<rect x='-20' y='10' width='80' height='20' fill='#f00'/>", port = "x='30' y='30' width='40' height='40'";
+    const std::string cells[] = {
+        "<svg x='20' y='20' width='40' height='40'><circle cx='40' cy='20' r='20' fill='#f00'/></svg>",
+        "<svg x='20' y='20' width='40' height='40' overflow='visible'><circle cx='40' cy='20' r='20' fill='#f00'/></svg>",
+        "<svg class='v' x='20' y='20' width='40' height='40'><circle cx='40' cy='20' r='20' fill='#f00'/></svg>",
+        "<symbol id='s' viewBox='0 0 10 10'><rect x='-5' y='2' width='20' height='6' fill='#f00'/></symbol><use href='#s' " + port + "/>",
+        "<symbol id='t' viewBox='0 0 10 10' style='overflow:visible'><rect x='-5' y='2' width='20' height='6' fill='#f00'/></symbol><use href='#t' " + port + "/>",
+        "<symbol id='u' viewBox='0 0 20 10' preserveAspectRatio='xMidYMid slice'><rect width='20' height='10' fill='#f00'/></symbol><use href='#u' " + port + "/>",
+        "<svg " + port + " viewBox='0 0 20 10'><rect y='-20' width='20' height='50' fill='#f00'/></svg>",
+        "<g transform='rotate(45 50 50)'><svg " + port + ">" + bar + "</svg></g>",
+        "<svg " + port + " overflow='scroll'>" + bar + "</svg>",
+        "<svg id='n' " + port + " opacity='.5'><rect x='-20' y='10' width='80' height='20' fill='#f00' stroke='#00f' stroke-width='8'/></svg>",
+        "<use href='#n' x='10'/><svg width='0' height='40'><rect width='40' height='40' fill='#f00'/></svg>",
+    };
+    std::string html = "<style>.v{overflow:visible}</style>";
+    for (size_t i = 0; i < std::size(cells); ++i) html += "<svg style='position:absolute;top:0;left:" + std::to_string(i * 100) + "px' width='100' height='100'>" + cells[i] + "</svg>";
+    Page p(html, 1100, 100);
+    struct Dot { int x, y; Color c; };
+    const Color r = Color::rgb(255, 0, 0), w = Color::white(), pr = Color::rgb(255, 128, 128), pb = Color::rgb(128, 128, 255);
+    for (const Dot& d : {Dot{57, 40, r}, {63, 40, w}, {157, 40, r}, {175, 40, r}, {275, 40, r}, {326, 50, w}, {333, 50, r}, {367, 50, r}, {374, 50, w}, {413, 50, r}, {487, 50, r},
+                         {533, 33, r}, {567, 67, r}, {526, 50, w}, {574, 50, w}, {633, 33, r}, {650, 26, w}, {650, 74, w}, {750, 50, r}, {740, 40, r}, {728, 28, w}, {772, 72, w},
+                         {833, 50, r}, {827, 50, w}, {874, 50, w}, {933, 50, pr}, {933, 40, pb}, {926, 50, w}, {974, 50, w}, {1043, 50, pr}, {1076, 50, pr}, {1036, 50, w}, {1084, 50, w}, {1010, 10, w}}) {
+        const bool ok = p.is(d.x, d.y, d.c.r, d.c.g, d.c.b, 6);
+        CHECK(ok);
+        if (!ok) std::fprintf(stderr, "viewport: %s\n", cells[d.x / 100].c_str());
+    }
+}
+
+// A <mask> of the page on boxes and on shapes: units, mask-type, mask-mode, lists, and references to nothing.
+// The letters are what Chromium shows there, ? is an edge (or text, or a list on a shape).
+void test_mask_elements() {
+    const std::string defs = R"HTML(<svg width=0 height=0 style="position:absolute"><defs>
+<mask id=m1><circle cx=40 cy=30 r=25 fill=white /></mask>
+<mask id=m2 maskContentUnits=objectBoundingBox><rect x=.25 y=.25 width=.5 height=.5 fill=white /></mask>
+<mask id=m3 maskUnits=userSpaceOnUse x=10 y=10 width=30 height=30><rect width=200 height=200 fill=white /></mask>
+<mask id=m4><rect width=200 height=200 fill="#f00"/></mask>
+<mask id=m5 mask-type=alpha><rect width=200 height=200 fill="#f00" fill-opacity=.5 /></mask>
+<mask id=m6 style="mask-type:alpha"><rect width=40 height=200 fill=black /></mask>
+<mask id=m7><linearGradient id=g><stop stop-color=white /><stop offset=1 stop-color=black /></linearGradient><rect width=80 height=60 fill="url(#g)"/></mask>
+<mask id=m8 x=0 y=0 width=.5 height=1><rect width=200 height=200 fill=white /></mask>
+<mask id=m9><text x=5 y=45 font-size=50 font-weight=bold fill=white>AB</text></mask>
+<mask id=m10><rect width="50%" height=200 fill=white /></mask>
+<mask id=m11 mask="url(#m8)"><rect width=200 height=200 fill=white /></mask>
+<clipPath id=c1><circle cx=40 cy=30 r=25 /></clipPath>
+</defs></svg>)HTML";
+    const char* const styles[] = {
+        "mask:url(#m1)",
+        "mask:url(#m2)",
+        "mask:url(#m3)",
+        "mask:url(#m4)",
+        "mask:url(#m5)",
+        "mask:url(#m6)",
+        "mask:url(#m7)",
+        "mask:url(#m8)",
+        "mask:url(#m9)",
+        "mask:url(#m10)",
+        "mask:url(#m11)",
+        "mask:url(#none)",
+        "mask:url(#c1)",
+        "mask-image:url(#m4);mask-mode:alpha",
+        "mask-image:url(#m6);mask-mode:luminance",
+        "mask:url(#m1) 20px 10px/20px 20px",
+        "-webkit-mask-image:url(#m1)",
+        "mask:url(#m1),linear-gradient(90deg,#000 50%,#0000 0)",
+        "mask:url(#m8) exclude,linear-gradient(#000,#000)",
+        "mask:url(#m1) content-box;padding:10px;box-sizing:border-box",
+        "mask:url(#m3);border:5px solid blue;box-sizing:border-box",
+        "mask:url(#m2);transform:scale(.5)",};
+    static constexpr std::string_view kBoxes[] = {
+        "................................................................................?""??""??""??""??""??...................",
+        "...?""??""?........................AAAAAAAA..BBBBBBBB..rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?""?rr?""?.....?""??""?.....rrr......AAAAAAAA..BBBBBBBB..rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?rrrr?.....rrrr.....rrr......AAAAAAAA..BBBBBBBB..rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?rrrr?.....rrrr.....rrr......AAAAAAAA..BBBBBBBB..rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?""?rr?......?""??""?..............AAAAAACC?.BBBBBBDD?.rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrgg?",
+        "...?""??.........................AAAAAACC?.BBBBBBDD?.rrrr......?""??""??""??""?..rrrr.....?""??""??""??""??""??..........rrrrrrgg?",
+        ".....................................?""??.......?""??..............................?""??""??""??""??""??................?""??",
+        "................................................................................?""??""??""??""??""??...................",
+        "..............................................................................................................",
+        "..............................................................................................................",
+        ".....................rrrrrrrr..............?""??""?......?""??""?....rrrr?""?........rrrr....?""??""?.......................",
+        ".....................rrrrrrrr.............?""?rr?""?....?""?rr?""?...rrrrr?""?.......rrrr...?""?rr?""?....rrr...............",
+        ".....................rrrrrrrr.............?rrrr?....?rrrr?...rrrrrr?.......rrrr...?rrrr?....rrr.........?""?....",
+        ".....................rrrrrrrr.............?rrrr?....?rrrr?...rrrrrr?.......rrrr...?rrrr?....rrr.........?""?....",
+        ".....................rrrrrrgg?............?""?rr?.....?""?rr?....rrrrr?........rrgg...?""?rr?.......................",
+        ".....................rrrrrrgg?.............?""??.......?""??.....rrrr?.........rrgg....?""??........................",
+        "...........................?""??................................................................................",};
+    static constexpr std::string_view kShapes[] = {
+        "................................................................................?""??""??""??""??""??...................",
+        ".?""?rr?""?..............rrr.......AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        ".?rrrr?......?""??""?....rrr.......AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        ".?rrrr?......rrrr....rrr.......AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        ".?""?rr?.......rrrr..............AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "..?""??........?""??""?..............AAAAAAAA..BBBBBBBB..rrr.......?""??""??""??...rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "...............................AAAAAAAA..BBBBBBBB..rrr.................rrrr.....?""??""??""??""??""??..........rrrrrrrr.",
+        "................................................................................?""??""??""??""??""??...................",
+        "................................................................................?""??""??""??""??""??...................",
+        "..............................................................................................................",
+        "............................................................?""??""??""??""??""??""??""??""??""??""?..............................",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr............?""?rr?""?....?""?rr?""?...?""??""??""??""??""??""??""??""??""??""?.?""?rr?""?....rrr.......?""??......",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr............?rrrr?....?rrrr?...?""??""??""??""??""??""??""??""??""??""?.?rrrr?....rrr.......?""??......",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr............?rrrr?....?rrrr?...?""??""??""??""??""??""??""??""??""??""?.?rrrr?....rrr................",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr............?""?rr?.....?""?rr?....?""??""??""??""??""??""??""??""??""??""?.?""?rr?........................",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr.............?""??.......?""??.....?""??""??""??""??""??""??""??""??""??""?..?""??.........................",
+        ".rrrrrrrr..rrrrrrrr..rrrrrrrr...............................?""??""??""??""??""??""??""??""??""??""?..............................",
+        "............................................................?""??""??""??""??""??""??""??""??""??""?..............................",};
+    const std::pair<char, Color> colors[] = {{'.', Color::white()}, {'r', Color::rgb(255, 0, 0)}, {'g', Color::rgb(0, 170, 0)}, {'A', Color::rgb(255, 201, 201)},
+                                             {'B', Color::rgb(255, 127, 127)}, {'C', Color::rgb(201, 237, 201)}, {'D', Color::rgb(127, 212, 127)}};
+    for (const bool shapes : {false, true}) {
+        std::string html = "<style>.c{position:absolute;width:80px;height:60px;background:red}.c div{position:absolute;left:60px;top:40px;width:30px;height:30px;background:#0a0}</style>" + defs;
+        for (int i = 0; i < static_cast<int>(std::size(styles)); ++i) {
+            const int at = shapes ? 0 : 10;
+            const std::string pos = "left:" + std::to_string(i % 11 * 100 + at) + "px;top:" + std::to_string(i / 11 * 100 + at) + "px;";
+            html += shapes ? "<svg style='position:absolute;" + pos + "' width=100 height=100><rect x=10 y=10 width=80 height=60 fill=red style='" + styles[i] + "'/></svg>"
+                           : "<div class=c style='" + pos + styles[i] + "'><div></div></div>";
+        }
+        Page p(html, 1100, 200);
+        for (int y = 0; y < 18; ++y)
+            for (int x = 0; x < 110; ++x) {
+                if (shapes && y / 10 * 11 + x / 10 == 9) continue; // not yet: percentages of the <svg> around a mask elsewhere
+                const char want = (shapes ? kShapes : kBoxes)[y][static_cast<size_t>(x)];
+                if (want == '?') continue;
+                const Color c = std::find_if(std::begin(colors), std::end(colors), [&](const auto& k) { return k.first == want; })->second;
+                const bool ok = p.is(x * 10 + 5, y * 10 + 5, c.r, c.g, c.b, 4);
+                CHECK(ok);
+                if (!ok) std::fprintf(stderr, "  %s: %s\n", shapes ? "shape" : "box", styles[y / 10 * 11 + x / 10]);
+            }
+    }
+    // Later changes of the mask and of the style
+    Page p("<svg width=0 height=0 style='position:absolute'><mask id=m><rect id=r width=20 height=50 fill=white /></mask></svg><style>.on{mask:url(#m)}</style>"
+           "<div id=d style='width:50px;height:50px;background:red'></div><i id=i></i>", 100, 100);
+    CHECK(p.is(40, 25, 255, 0, 0));
+    p.b.js_engine().eval("d.className = 'on'");
+    p.b.update();
+    p.b.render_software();
+    CHECK(p.is(10, 25, 255, 0, 0) && p.is(40, 25, 255, 255, 255));
+    p.b.js_engine().eval("r.setAttribute('width', 45)");
+    p.b.update();
+    p.b.render_software();
+    CHECK(p.is(40, 25, 255, 0, 0) && p.is(47, 25, 255, 255, 255));
+}
+
+// CSS transforms of elements in an <svg> win over the attribute; the origin is that of the picture or of the box.
+// The letters are what Chromium shows, * is an edge.
+void test_svg_css_transforms() {
+    Page p(R"HTML(<style>svg{position:absolute;top:0}.r{transform:rotate(45deg);transform-origin:center;transform-box:fill-box}.o{transform-origin:50px 50px;transform:rotate(45deg)}.t{translate:20px 10px}.s{scale:.5}.rr{rotate:45deg}</style>
+<svg style="left:0px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red style="transform:scale(.5)"/></svg>
+<svg style="left:100px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red class=r /></svg>
+<svg style="left:200px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red class=o /></svg>
+<svg style="left:300px" width=100 height=100><g class=t><rect x=20 y=20 width=40 height=40 fill=red /></g></svg>
+<svg style="left:400px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red class=s /></svg>
+<svg style="left:500px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red class=rr /></svg>
+<svg style="left:600px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red transform="translate(30)" style="transform:none"/></svg>
+<svg style="left:700px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red transform="translate(30)" transform-origin="50 50" /></svg>
+<svg style="left:800px" width=100 height=100 viewBox="0 0 200 200"><rect x=20 y=20 width=40 height=40 fill=red style="transform:translate(50%,10px) rotate(10deg);transform-origin:50% 50%"/></svg>
+<svg style="left:900px" width=100 height=100><rect x=20 y=20 width=40 height=40 fill=red transform="rotate(45)" transform-origin="40 40"/></svg>
+<svg style="left:1000px" width=100 height=100><g style="transform:translate(10px,10px);opacity:.5"><rect x=20 y=20 width=40 height=40 fill=red style="transform-origin:0 0;transform:matrix(1,0,.5,1,0,0)"/></g></svg>)HTML", 1100, 100);
+    static constexpr std::string_view kShown[] = {
+        "..............................................................................................................",
+        ".rr..........**.........**...............rr...........................................*r*....**...............",
+        ".rr.........*rr*.......*rr*..............rr...................rrrr.........rrrr.......*r*...*rr*..............",
+        "...........*rrrr*.....*rrrr*......rrrr............*...........rrrr.........rrrr............*rrrr*.......*****.",
+        "...........*rrrr*......*rr*.......rrrr............r*..........rrrr.........rrrr............*rrrr*.......*****.",
+        "............*rr*........**........rrrr............rr*.........rrrr.........rrrr.............*rr*.........*****",
+        ".............**...................rrrr............r*.........................................**..........*****",
+        "..................................................*...........................................................",
+        "..............................................................................................................",
+        "..............................................................................................................",
+    };
+    for (int y = 0; y < 10; ++y)
+        for (int x = 0; x < 110; ++x)
+            if (const char want = kShown[y][static_cast<size_t>(x)]; want != '*') {
+                const int other = want == 'r' ? 0 : want == 'p' ? 128 : 255;
+                CHECK(p.is(x * 10 + 5, y * 10 + 5, 255, other, other, 4));
+            }
+    // Another class is another picture
+    p.b.js_engine().eval("document.querySelector('.s').setAttribute('class', 't')");
+    p.b.update();
+    p.b.render_software();
+    CHECK(p.is(475, 65, 255, 0, 0) && p.is(425, 15, 255, 255, 255));
+}
+
+// <use> with parts of files (SVG 2, 5.5), in a shadow root and in a frame as well. Colours and events are those of Chromium.
+void test_use_of_files() {
+    const std::string type = "image/svg+xml", open = "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'>";
+    const std::string second = open + "<symbol id='two' viewBox='0 0 10 10'><rect width='10' height='10' fill='#f80'/></symbol></svg>";
+    const std::string sprite = open + R"SVG(<style>.k{fill:#0a0}</style>
+<defs><linearGradient id="g"><stop offset=".5" stop-color="#00f"/><stop offset=".5" stop-color="#ff0"/></linearGradient><clipPath id="c"><rect width="5" height="10"/></clipPath></defs>
+<symbol id="plain" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/><script>parent.ran = 1</script></symbol>
+<symbol id="grad" viewBox="0 0 10 10"><rect width="10" height="10" fill="url(#g)"/></symbol>
+<symbol id="styled" viewBox="0 0 10 10"><rect class="k" width="10" height="10"/></symbol>
+<symbol id="cur" viewBox="0 0 10 10"><rect width="10" height="10" fill="currentColor"/></symbol>
+<symbol id="var" viewBox="0 0 10 10"><rect width="10" height="10" style="fill:var(--c,red)"/></symbol>
+<symbol id="same" viewBox="0 0 10 10"><use xlink:href="#inner"/></symbol><rect id="inner" width="10" height="10" fill="#f0f"/>
+<symbol id="clip" viewBox="0 0 10 10"><rect width="10" height="10" fill="red" clip-path="url(#c)"/></symbol>
+<symbol id="other" viewBox="0 0 10 10"><use href="second.svg#two"/></symbol>
+<symbol id="loop" viewBox="0 0 10 10"><use href="loop.svg#l"/></symbol></svg>)SVG";
+    const std::string loop = open + "<symbol id='l' viewBox='0 0 10 10'><rect width='10' height='10' fill='#08f'/><use href='icons.svg#loop'/></symbol></svg>";
+    const FileServer other({{"/second.svg", {type + "\r\nAccess-Control-Allow-Origin: *", second}}});
+    struct Case { std::string href; uint32_t left, right; char event; };
+    const uint32_t none = 0xffffff;
+    const std::vector<Case> cases = {
+        {"icons.svg#plain", 0xff0000, 0xff0000, 'L'}, {"icons.svg#grad", 0x0000ff, 0xffff00, 'L'}, {"icons.svg#styled", 0x00aa00, 0x00aa00, 'L'},
+        {"icons.svg#cur", 0x0044cc, 0x0044cc, 'L'}, {"icons.svg#var", 0x00cccc, 0x00cccc, 'L'}, {"icons.svg#same", 0xff00ff, 0xff00ff, 'L'},
+        {"icons.svg#clip", 0xff0000, none, 'L'}, {"icons.svg#other", 0xff8800, 0xff8800, 'L'}, {"icons.svg#loop", 0x0088ff, 0x0088ff, 'L'},
+        {"icons.svg#none", none, none, 'L'}, {"second.xml#two", 0xff8800, 0xff8800, 'L'}, {"second.txt#two", none, none, 'E'},
+        {other.origin + "/second.svg#two", none, none, 'E'}, {"missing.svg#two", none, none, 'E'},
+    };
+    std::string body = "<!doctype html><style>body{margin:0}svg{position:absolute;color:#04c;--c:#0cc}.k{fill:red}</style>", want;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        body += "<svg style='left:" + std::to_string(i * 50) + "px;top:0' width=40 height=40><use " + (i % 2 ? "xlink:" : "") + "href='" + cases[i].href + "' width=40 height=40 /></svg>";
+        want += cases[i].event;
+    }
+    // The IDs of the page are others
+    body += "<svg style='left:0;top:100px' width=40 height=40><g id=inner><rect width=40 height=40 /></g><symbol id=plain></symbol><linearGradient id=g></linearGradient></svg>"
+            "<script>for (const u of document.querySelectorAll('use')) { u.onload = () => u.e = 'L'; u.onerror = () => u.e = 'E' }</script>";
+    const FileServer own({{"/icons.svg", {type, sprite}}, {"/second.svg", {type, second}}, {"/loop.svg", {type, loop}}, {"/second.xml", {"text/xml", second}},
+                          {"/second.txt", {"text/plain", second}}, {"/frame.html", {"text/html", body}}});
+    for (const bool headless : {true, false}) {
+        Browser b(800, 300, headless);
+        auto is = [&](int x, int y, uint32_t rgb) {
+            const auto& sw = b.software_renderer();
+            const uint8_t* p = sw.pixels() + ((static_cast<size_t>(y) + static_cast<size_t>(b.chrome_height())) * sw.width() + static_cast<size_t>(x)) * 4u;
+            auto near = [](int a, uint32_t c) { return std::abs(a - static_cast<int>(c & 255u)) <= 3; };
+            return near(p[0], rgb >> 16) && near(p[1], rgb >> 8) && near(p[2], rgb);
+        };
+        auto run = [&](auto&& done) { // files come later in a window
+            for (int i = 0; i < 500; ++i) {
+                b.tick_frame(false, 0.016f);
+                b.update();
+                b.render_software();
+                if (done()) return true;
+                if (!headless) ::usleep(4000);
+            }
+            return false;
+        };
+        auto shown = [&] {
+            for (size_t i = 0; i < cases.size(); ++i)
+                if (const int x = static_cast<int>(i) * 50; !is(x + 10, 20, cases[i].left) || !is(x + 30, 20, cases[i].right)) return false;
+            return true;
+        };
+        auto value = [&](const char* js) {
+            std::string out, err;
+            b.js_engine().eval(js, &out, &err);
+            return out;
+        };
+        const Url at = Url::parse(own.origin + "/");
+        b.load_html(body, at);
+        CHECK(run([&] { return shown() && value("[...document.querySelectorAll('use')].map(u => u.e || '-').join('')") == want; }));
+        for (size_t i = 0; i < cases.size(); ++i) {
+            const int x = static_cast<int>(i) * 50;
+            CHECK(is(x + 10, 20, cases[i].left) && is(x + 30, 20, cases[i].right));
+        }
+        CHECK(value("String(window.ran)") == "undefined");
+        // Another reference, and none
+        value("document.querySelector('use').setAttribute('href', 'second.svg#two')");
+        CHECK(run([&] { return is(10, 20, 0xff8800); }));
+        value("document.querySelector('use').removeAttribute('href')");
+        CHECK(run([&] { return is(10, 20, none); }));
+        b.load_html("<!doctype html><body style='margin:0'><iframe style='border:0;width:800px;height:100px;display:block' src=frame.html></iframe>", at);
+        CHECK(run(shown));
+        b.load_html("<!doctype html><body style='margin:0'><div id=h></div><script>h.attachShadow({mode: 'open'}).innerHTML = "
+                    "'<svg style=\"display:block\" width=40 height=40><use href=\"icons.svg#styled\" width=40 height=40 /></svg>'</script>", at);
+        CHECK(run([&] { return is(20, 20, 0x00aa00); }));
+        b.load_html("<!doctype html><meta http-equiv=Content-Security-Policy content=\"img-src 'none'\"><body style='margin:0'>"
+                    "<svg style='display:block' width=40 height=40><use id=u href='icons.svg#plain' width=40 height=40 onerror='this.e = 1'/></svg>", at);
+        run([&] { return value("String(u.e)") == "1"; });
+        CHECK(value("String(u.e)") == "1" && is(20, 20, none));
+        if (b.document()) const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+    }
+}
+
 } // namespace
 
 void run_gfx_tests() {
@@ -2750,6 +3108,10 @@ void run_gfx_tests() {
     test_css_svg_mask_icons();
     test_svg_viewports();
     test_svg_changes();
+    test_svg_viewport_clip();
+    test_mask_elements();
+    test_use_of_files();
+    test_svg_css_transforms();
     test_css_masks();
     test_flex_auto_min_size_carousel();
     test_transparent_iframe_canvas();
@@ -2789,6 +3151,7 @@ void run_gfx_tests() {
     test_svg_page_styles();
     test_svg_image();
     test_svg_sizes();
+    test_svg_natural_size();
     test_svg_multiplied_references();
     test_svg_reference_chains();
     {

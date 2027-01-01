@@ -14,7 +14,9 @@
 #include "gfx/canvas.h"
 #include "gfx/font.h"
 #include "gfx/image.h"
+#include "gfx/svg.h"
 #include "gfx/webgl.h"
+#include "html/form_values.h"
 #include "html/parser.h"
 #include "media/media_types.h"
 #include "media/player.h"
@@ -83,6 +85,48 @@ namespace brwsr {
 static void describe_eval_error(JSRuntime& rt, std::string_view source, std::string& error);
 
 namespace {
+
+struct DomBridge;
+bool validate_controls(DomBridge& br, JSRuntime& rt, Node* of, bool report);
+bool fire_submit_event(DomBridge& br, JSRuntime& rt, Node* form, Node* submitter);
+
+// For the pattern attribute (HTML 4.10.5.3.6). A match that takes too long counts as one
+bool matches_pattern(std::string_view pattern, std::string_view value) {
+    static thread_local std::unordered_map<std::string, std::unique_ptr<ReEngine>> compiled;
+    auto it = compiled.find(std::string(pattern));
+    if (it == compiled.end()) {
+        if (compiled.size() >= 64) compiled.clear();
+        auto engine = std::make_unique<ReEngine>();
+        engine->compile(pattern, {}, false, true);
+        if (engine->error.empty()) {
+            engine = std::make_unique<ReEngine>();
+            engine->compile("^(?:" + std::string(pattern) + ")$", {}, false, true);
+        }
+        it = compiled.emplace(pattern, std::move(engine)).first;
+    }
+    const ReEngine& engine = *it->second;
+    if (!engine.error.empty()) return true;
+    struct Budget { jmp_buf out; double until; } budget;
+    budget.until = vmNowMs() + 1000.0;
+    const ReHost host{&budget, [](void* ctx, bool full) {
+        auto* b = static_cast<Budget*>(ctx);
+        if (full || vmNowMs() > b->until) longjmp(b->out, 1);
+    }};
+    const bool ascii = std::all_of(value.begin(), value.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+    std::vector<int32_t> groups((engine.ngroups + 1) * 2);
+    if (setjmp(budget.out) != 0) return true;
+    return engine.search(value, 0, true, ascii, ascii, groups.data(), host);
+}
+
+bool value_is_attribute(InputType t) { return t == InputType::Hidden || t == InputType::Checkbox || t == InputType::Radio || t >= InputType::Submit; }
+
+// "value" of an <input>, <textarea> or <select>
+std::string script_value(const Node& n) {
+    if (n.tag != "input") return n.control_value();
+    const InputType type = input_type(n);
+    if ((type == InputType::Checkbox || type == InputType::Radio) && !n.has_attr("value")) return "on";
+    return n.control_value();
+}
 
 constexpr uint32_t kDocNodeId = 0;
 constexpr uint32_t kWinNodeId = UINT32_MAX;
@@ -303,6 +347,7 @@ struct DomBridge {
     const uint64_t           runtime_id = next_runtime_id();
     JsEngine::FocusHandler*  focus_handler = nullptr;
     JsEngine::SubmitHandler* submit_handler = nullptr;
+    JsEngine::InvalidHandler* invalid_handler = nullptr;
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::FrameNavigateHandler* frame_navigate_handler = nullptr;
     JsEngine::FrameUrlHandler* frame_url_handler = nullptr;
@@ -3822,13 +3867,8 @@ JSVal get_idl_handler(DomBridge* b, JSObject* wrapper, u32 pid_idl) {
 // document changes. It runs in the window of the node's document, if that has one and allows scripts.
 // The property `type`: of the controls of a form limited to what there is, none for elements that have no such attribute
 std::optional<std::string_view> type_property(const Node& n) {
-    static constexpr std::string_view kInputs[] = {"button", "checkbox", "color", "date", "datetime-local", "email", "file", "hidden", "image", "month", "number",
-                                                   "password", "radio", "range", "reset", "search", "submit", "tel", "text", "time", "url", "week"};
     const std::string_view type = n.attr("type");
-    if (n.tag == "input") {
-        const auto it = std::find_if(std::begin(kInputs), std::end(kInputs), [&](std::string_view t) { return ascii_ieq(t, type); });
-        return it != std::end(kInputs) ? *it : std::string_view("text");
-    }
+    if (n.tag == "input") return name_of(input_type(n));
     if (n.tag == "button") return ascii_ieq(type, "reset") ? "reset" : ascii_ieq(type, "button") ? "button" : "submit";
     if (n.tag == "textarea" || n.tag == "fieldset" || n.tag == "output") return n.tag;
     if (n.tag == "select") return n.has_attr("multiple") ? "select-multiple" : "select-one";
@@ -5167,27 +5207,18 @@ constexpr const char* kWebApiPrelude = R"JS(
     get target() { return _getAttribute(this, 'target') || ''; }
     set target(v) { _setAttribute(this, 'target', String(v || '')); }
   }
+  const _validityFlags = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
+  const _validityOf = new WeakMap(); // the element, or the state of a custom one
   class ValidityState {
-    constructor(el, face) { this._el = el || null; if (face) _faces.set(this, face); }
-    _is(flag) { const f = _faces.get(this); return !!(f && f.flags[flag]); }
-    get badInput() { return this._is('badInput'); }
-    get customError() { return this._is('customError') || !!(this._el && this._el._customValidity); }
-    get patternMismatch() { return this._is('patternMismatch'); }
-    get rangeOverflow() { return this._is('rangeOverflow'); }
-    get rangeUnderflow() { return this._is('rangeUnderflow'); }
-    get stepMismatch() { return this._is('stepMismatch'); }
-    get tooLong() { return this._is('tooLong'); }
-    get tooShort() { return this._is('tooShort'); }
-    get typeMismatch() { return this._is('typeMismatch'); }
-    get valueMissing() {
-      return this._is('valueMissing') || !!(this._el && this._el.required && !String(this._el.value || ''));
+    constructor(of) {
+      if (!_validityOf.making) throw new TypeError("Failed to construct 'ValidityState': Illegal constructor");
+      _validityOf.set(this, of);
     }
-    get valid() {
-      return !(this.badInput || this.customError || this.patternMismatch ||
-               this.rangeOverflow || this.rangeUnderflow || this.stepMismatch ||
-               this.tooLong || this.tooShort || this.typeMismatch || this.valueMissing);
-    }
+    get valid() { const of = _validityOf.get(this); return of.flags ? !of.invalid : !_H.__brwsr_validity(of); }
   }
+  _validityFlags.forEach((name, i) => Object.defineProperty(ValidityState.prototype, name, {
+    get: { get() { const of = _validityOf.get(this); return of.flags ? !!of.flags[name] : !!(_H.__brwsr_validity(of) & 1 << i); } }.get, enumerable: true, configurable: true }));
+  const _makeValidity = (of) => { _validityOf.making = true; try { return new ValidityState(of); } finally { _validityOf.making = false; } };
   G.ValidityState = ValidityState;
   function _getPopoverTargetEl(invoker) {
     if (invoker._popoverTargetEl !== undefined) return invoker._popoverTargetEl;
@@ -5218,7 +5249,9 @@ constexpr const char* kWebApiPrelude = R"JS(
       return this._files;
     }
     set files(v) {
-      if (v instanceof G.FileList) this._files = v;
+      if (!(v instanceof G.FileList)) return;
+      this._files = v;
+      _H.__brwsr_files(this, v.length ? String(v[0].name) : null);
     }
     get formAction() {
       const a = _getAttribute(this, 'formaction');
@@ -5226,12 +5259,6 @@ constexpr const char* kWebApiPrelude = R"JS(
       try { return new G.URL(a, (G.document && G.document.baseURI) || G.location.href).href; } catch (_) { return a; }
     }
     set formAction(v) { _setAttribute(this, 'formaction', String(v || '')); }
-    get validity() {
-      if (!this._validity) this._validity = new ValidityState(this);
-      return this._validity;
-    }
-    get validationMessage() { return this._customValidity || ''; }
-    setCustomValidity(msg) { this._customValidity = String(msg || ''); }
     get popoverTargetElement() { return _getPopoverTargetEl(this); }
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
     get popoverTargetAction() { return _getPopoverTargetAction(this); }
@@ -5250,12 +5277,6 @@ constexpr const char* kWebApiPrelude = R"JS(
       try { return new G.URL(a, (G.document && G.document.baseURI) || G.location.href).href; } catch (_) { return a; }
     }
     set formAction(v) { _setAttribute(this, 'formaction', String(v || '')); }
-    get validity() {
-      if (!this._validity) this._validity = new ValidityState(this);
-      return this._validity;
-    }
-    get validationMessage() { return this._customValidity || ''; }
-    setCustomValidity(msg) { this._customValidity = String(msg || ''); }
     get popoverTargetElement() { return _getPopoverTargetEl(this); }
     set popoverTargetElement(v) { _setPopoverTargetEl(this, v); }
     get popoverTargetAction() { return _getPopoverTargetAction(this); }
@@ -5349,7 +5370,7 @@ constexpr const char* kWebApiPrelude = R"JS(
         _restoreTopLayerStyle(this);
         _syncTopLayerFlag();
       }
-      this.dispatchEvent(new G.Event('close', { bubbles: false, cancelable: false }));
+      setTimeout(() => { HTMLElement.prototype.dispatchEvent.call(this, new G.Event('close')); }, 0);
     }
     requestClose(returnValue) {
       if (!_hasAttribute(this, 'open')) return;
@@ -5452,7 +5473,10 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   // A control can have the name of any member of its form, so these are not read from the form here
   const _listedControls = (form) => _H.__brwsr_form_controls(form).filter((el) => el.localName !== 'img' && !(el.localName === 'input' && /^image$/i.test(el.getAttribute('type') || '')));
-  const _formDialog = (form) => _H.__brwsr_ancestor_dialog(form);
+  _H.__brwsr_close_dialog_of = (form, submitter) => {
+    const dialog = _H.__brwsr_ancestor_dialog(form);
+    if (dialog) dialog.close(submitter && _hasAttribute(submitter, 'value') ? _getAttribute(submitter, 'value') : undefined);
+  };
   class HTMLFormElement extends HTMLElement {
     get elements() {
       const col = new HTMLFormControlsCollection();
@@ -5460,23 +5484,14 @@ constexpr const char* kWebApiPrelude = R"JS(
       return _populateCollectionNames(col);
     }
     get length() { return _listedControls(this).length; }
-    submit() {
-      if (String(_getAttribute(this, 'method') || '').toLowerCase() === 'dialog') {
-        const dlg = _formDialog(this);
-        if (dlg && typeof dlg.close === 'function') { dlg.close(); return; }
-      }
-      if (typeof _H.__brwsr_submit === 'function') _H.__brwsr_submit(this, null, false);
-    }
+    submit() { _H.__brwsr_submit(this, null, false); }
     requestSubmit(submitter) {
-      if (String(_getAttribute(this, 'method') || '').toLowerCase() === 'dialog') {
-        const dlg = _formDialog(this);
-        if (dlg && typeof dlg.close === 'function') {
-          const rv = (submitter && submitter.value !== undefined) ? submitter.value : undefined;
-          dlg.close(rv);
-          return;
-        }
+      const fail = "Failed to execute 'requestSubmit' on 'HTMLFormElement': ";
+      if (submitter !== undefined && submitter !== null) {
+        if (!(submitter instanceof HTMLElement) || !_H.__brwsr_is_submit_button(submitter)) throw new TypeError(fail + 'The specified element is not a submit button.');
+        if (submitter.form !== this) throw new G.DOMException(fail + 'The specified element is not owned by this form element.', 'NotFoundError');
       }
-      if (typeof _H.__brwsr_submit === 'function') _H.__brwsr_submit(this, submitter || null, true);
+      _H.__brwsr_submit(this, submitter || null, true);
     }
     reset() { if (_H.__brwsr_reset_form(this)) _H.__brwsr_form_was_reset(this); }
   }
@@ -8106,61 +8121,41 @@ constexpr const char* kWebApiPrelude = R"JS(
       });
     }
     accessor(HTMLTextAreaElement.prototype, 'textLength', function() { return String(this.value).length; }, undefined);
-    const day = 864e5, dates = { date: [/^\d{4,}-\d\d-\d\d$/, (v) => Date.parse(v + 'T00:00:00Z'), (t) => new Date(t).toISOString().slice(0, 10), day],
-      time: [/^\d\d:\d\d(:\d\d(\.\d{1,3})?)?$/, (v) => Date.parse('1970-01-01T' + (v.length === 5 ? v + ':00' : v) + 'Z'), (t) => { const s = new Date(((t % day) + day) % day).toISOString().slice(11, 23); return s.endsWith(':00.000') ? s.slice(0, 5) : s.replace(/\.000$/, ''); }, 6e4],
-      'datetime-local': [/^\d{4,}-\d\d-\d\d[T ]\d\d:\d\d(:\d\d(\.\d{1,3})?)?$/, (v) => Date.parse(v.replace(' ', 'T') + (v.length === 16 ? ':00' : '') + 'Z'), (t) => new Date(t).toISOString().slice(0, 23).replace(/(:00)?\.000$/, ''), 6e4] };
-    const isNumber = (el) => el.type === 'number' || el.type === 'range';
-    const toNum = (el, v) => { const d = dates[el.type]; return isNumber(el) ? (v.trim() === '' ? NaN : +v) : d && d[0].test(v) ? d[1](v) : NaN; };
-    const noNumber = () => new G.DOMException("This input element does not support Number values.", 'InvalidStateError');
-    accessor(HTMLInputElement.prototype, 'valueAsNumber', function() { return toNum(this, String(this.value)); }, function(v) {
-      const d = dates[this.type];
-      if (!d && !isNumber(this)) throw noNumber();
+    accessor(HTMLInputElement.prototype, 'valueAsNumber', function() { return _H.__brwsr_value_number(this); }, function(v) {
       v = +v;
       if (v === Infinity || v === -Infinity) throw new TypeError('The value provided is infinite.');
-      this.value = v !== v ? '' : d ? d[2](v) : String(v);
+      const s = _H.__brwsr_number_value(this, v);
+      if (s === undefined) throw new G.DOMException("This input element does not support Number values.", 'InvalidStateError');
+      this.value = s;
     });
-    accessor(HTMLInputElement.prototype, 'valueAsDate', function() { const n = this.type === 'date' || this.type === 'time' ? this.valueAsNumber : NaN; return n === n ? new Date(n) : null; }, function(v) {
-      if (this.type !== 'date' && this.type !== 'time') throw new G.DOMException("This input element does not support Date values.", 'InvalidStateError');
-      this.valueAsNumber = v === null ? NaN : v.getTime();
+    const dated = /^(date|month|week|time)$/;
+    accessor(HTMLInputElement.prototype, 'valueAsDate', function() {
+      const n = dated.test(this.type) ? this.valueAsNumber : NaN;
+      return n !== n ? null : new Date(this.type === 'month' ? Date.UTC(1970, n) : n);
+    }, function(v) {
+      if (!dated.test(this.type)) throw new G.DOMException("This input element does not support Date values.", 'InvalidStateError');
+      this.valueAsNumber = v === null ? NaN : this.type === 'month' ? (v.getUTCFullYear() - 1970) * 12 + v.getUTCMonth() : v.getTime();
     });
     const stepBy = (el, n) => {
-      const d = dates[el.type];
-      if (!d && !isNumber(el)) throw new G.DOMException('This form element is not steppable.', 'InvalidStateError');
-      const raw = el.getAttribute('step'), scale = d ? (el.type === 'date' ? day : 1000) : 1;
-      if (raw !== null && raw.toLowerCase() === 'any') throw new G.DOMException('This form element does not have an allowed value step.', 'InvalidStateError');
-      const step = +raw > 0 ? +raw * scale : d ? d[3] : 1, min = toNum(el, el.getAttribute('min') || ''), max = toNum(el, el.getAttribute('max') || '');
-      const base = min === min ? min : toNum(el, el.getAttribute('value') || '') || 0;
-      const v0 = toNum(el, String(el.value)) || 0, k = (v0 - base) / step, whole = Math.abs(k - Math.round(k)) < 1e-9;
-      let v = whole ? base + (Math.round(k) + n) * step : base + (n > 0 ? Math.ceil(k) + n - 1 : Math.floor(k) + n + 1) * step;
-      if (min === min && max === max && min > max) return;
-      if (min === min && v < min) v = min;
-      if (max === max && v > max) v = base + Math.floor((max - base) / step + 1e-9) * step;
-      if (n > 0 ? v < v0 : v > v0) return;
-      const digits = Math.max(...[step, base].map((x) => (String(x).split('.')[1] || '').length));
-      el.valueAsNumber = d ? v : +v.toFixed(Math.min(digits, 100));
+      const r = _H.__brwsr_step_value(el, n);
+      if (r === 1) throw new G.DOMException('This form element is not steppable.', 'InvalidStateError');
+      if (r === 2) throw new G.DOMException('This form element does not have an allowed value step.', 'InvalidStateError');
+      el.value = r;
     };
     method(HTMLInputElement.prototype, 'stepUp', function(n) { stepBy(this, n === undefined ? 1 : n | 0); });
     method(HTMLInputElement.prototype, 'stepDown', function(n) { stepBy(this, -(n === undefined ? 1 : n | 0)); });
 
-    const barred = (el) => el.disabled || el.readOnly || /^(hidden|reset|button)$/.test(el.type) || !!el.closest('datalist');
-    const checked = (el) => {
-      if (_faces.has(el)) return _faceValid(el);
-      if (!el.willValidate || !el.validity || el.validity.valid) return true;
-      el.dispatchEvent(new G.Event('invalid', { cancelable: true }));
-      return false;
-    };
     for (const c of ['Input', 'Button', 'Select', 'TextArea', 'FieldSet', 'Output', 'Object']) {
-      const p = G['HTML' + c + 'Element'].prototype, plain = /FieldSet|Output|Object/.test(c);
-      accessor(p, 'willValidate', function() { return !plain && !barred(this); }, undefined);
-      accessor(p, 'validity', function() { return this._validity || (this._validity = new ValidityState(this)); }, undefined);
-      accessor(p, 'validationMessage', function() { return this._customValidity || ''; }, undefined);
-      method(p, 'setCustomValidity', function(m) { this._customValidity = String(m); });
-      method(p, 'checkValidity', function() { return checked(this); });
-      method(p, 'reportValidity', function() { return checked(this); });
+      const p = G['HTML' + c + 'Element'].prototype, states = new WeakMap();
+      accessor(p, 'willValidate', function() { return !!_H.__brwsr_will_validate(this); }, undefined);
+      accessor(p, 'validity', function() { let v = states.get(this); if (!v) states.set(this, v = _makeValidity(this)); return v; }, undefined);
+      accessor(p, 'validationMessage', function() { return _H.__brwsr_validation_message(this); }, undefined);
+      method(p, 'setCustomValidity', function(m) { _H.__brwsr_custom_error(this, String(m)); });
+      method(p, 'checkValidity', function() { return _H.__brwsr_validate(this, false); });
+      method(p, 'reportValidity', function() { return _H.__brwsr_validate(this, true); });
     }
-    const valid = function() { return Array.prototype.filter.call(this.elements, (el) => !checked(el)).length === 0; };
-    method(HTMLFormElement.prototype, 'checkValidity', valid);
-    method(HTMLFormElement.prototype, 'reportValidity', valid);
+    method(HTMLFormElement.prototype, 'checkValidity', function() { return _H.__brwsr_validate(this, false); });
+    method(HTMLFormElement.prototype, 'reportValidity', function() { return _H.__brwsr_validate(this, true); });
     for (const n of ['enctype', 'encoding'])
       accessor(HTMLFormElement.prototype, n, function() { const v = String(_getAttribute(this, 'enctype')).toLowerCase(); return v === 'multipart/form-data' || v === 'text/plain' ? v : 'application/x-www-form-urlencoded'; }, function(v) { put(this, 'enctype', v); });
     method(HTMLSelectElement.prototype, 'item', function(i) { return this.options[i >>> 0] || null; });
@@ -8909,7 +8904,6 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   _H.__brwsr_form_was_reset = (form) => { for (const el of _H.__brwsr_form_controls(form)) if (_faces.has(el)) _ceCall(el, 'formResetCallback'); };
   const _illegal = (name) => new TypeError("Failed to construct '" + name + "': Illegal constructor");
-  const _validityFlags = ['valueMissing', 'typeMismatch', 'patternMismatch', 'tooLong', 'tooShort', 'rangeUnderflow', 'rangeOverflow', 'stepMismatch', 'badInput', 'customError'];
   class ElementInternals {
     constructor(el) {
       if (!_targetOf.making) throw _illegal('ElementInternals');
@@ -8918,7 +8912,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     get shadowRoot() { return _shadowOf(_targetOf.get(this)) || null; }
     get form() { return _H.__brwsr_face_state(_face(this, 'form')[0])[0]; }
     get willValidate() { return _faceValidates(_face(this, 'willValidate')[0]); }
-    get validity() { const f = _face(this, 'validity')[1]; return f.validity || (f.validity = new ValidityState(null, f)); }
+    get validity() { const f = _face(this, 'validity')[1]; return f.validity || (f.validity = _makeValidity(f)); }
     get validationMessage() { return _face(this, 'validationMessage')[1].message; }
     get labels() { return _labelsOf(_face(this, 'labels')[0]); }
     get states() {
@@ -8952,6 +8946,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       f.flags = set;
       f.invalid = invalid;
       f.message = invalid ? message : '';
+      _H.__brwsr_face_invalid(el, invalid);
     }
     checkValidity() { return _faceValid(_face(this, 'checkValidity', true)[0]); }
     reportValidity() { return _faceValid(_face(this, 'reportValidity', true)[0]); }
@@ -12054,37 +12049,52 @@ R"JS(
       value: 'FileList', writable: false, enumerable: false, configurable: true
     });
   }
-  class FormData {
-    constructor(form) {
-      this._e = [];
-      if (form instanceof HTMLFormElement) {
-        const els = _H.__brwsr_form_controls(form).filter((el) => _faces.has(el) || /^(?:input|textarea|select)$/.test(el.localName));
-        for (let i = 0; i < els.length; i++) {
-          const el = els[i], face = _faces.get(el);
-          if (!el || (face ? _H.__brwsr_face_state(el)[1] : el.disabled)) continue;
-          if (face && Array.isArray(face.value)) { for (const e of face.value) this._e.push(e.slice()); continue; }
-          const nm = el.getAttribute('name');
-          if (nm && face && face.value !== null) this.append(nm, face.value);
-          if (face) continue;
-          if (!nm) continue;
-          if (el.localName === 'input') {
-            const t = String(el.getAttribute('type') || 'text').toLowerCase();
-            if (t === 'submit' || t === 'button' || t === 'reset' || t === 'image') continue;
-            if ((t === 'checkbox' || t === 'radio') && !el.checked) continue;
-            if (t === 'file') {
-              const fl = el.files;
-              if (fl && fl.length > 0) {
-                for (let j = 0; j < fl.length; j++) this.append(nm, fl[j]);
-              } else {
-                this.append(nm, new File([], '', { type: 'application/octet-stream' }));
-              }
-              continue;
-            }
-          }
-          if (el.localName === 'select') { for (const v of _H.__brwsr_selected_values(el)) this.append(nm, v); continue; }
-          this.append(nm, el.value !== undefined ? el.value : '');
-        }
+  // HTML 4.10.21.4; null while the same form is at it
+  const _listing = new WeakSet();
+  function _entryList(form, submitter, charset) {
+    if (_listing.has(form)) return null;
+    _listing.add(form);
+    try {
+      const data = new FormData(), items = _H.__brwsr_form_items(form, submitter || null, charset);
+      for (let i = 0; i < items.length; i += 2) {
+        const name = items[i], v = items[i + 1], face = typeof v === 'string' ? null : _faces.get(v);
+        if (typeof v === 'string') data.append(name, v);
+        else if (face) {
+          if (Array.isArray(face.value)) for (const e of face.value) data._e.push(e.slice());
+          else if (name && face.value !== null) data.append(name, face.value);
+        } else if (v.files.length) for (const file of v.files) data.append(name, file);
+        else data.append(name, new File([], '', { type: 'application/octet-stream' }));
       }
+      HTMLElement.prototype.dispatchEvent.call(form, new FormDataEvent('formdata', { bubbles: true, formData: data }));
+      return data._e.slice();
+    } finally { _listing.delete(form); }
+  }
+  // For the browser, five for each entry: name, value, whether it is a file, its name and type
+  _H.__brwsr_form_entries = (form, submitter, charset) => (_entryList(form, submitter, charset) || []).flatMap(([name, v]) =>
+    v instanceof Blob ? [name, v._u8, true, v.name, v.type] : [name, String(v), false, '', '']);
+  class FormDataEvent extends G.Event {
+    #data;
+    constructor(type, init) {
+      if (!init || !(init.formData instanceof FormData)) throw new TypeError("Failed to construct 'FormDataEvent': The provided value is not of type 'FormDataEventInit'.");
+      super(type, init);
+      this.#data = init.formData;
+    }
+    get formData() { return this.#data; }
+  }
+  G.FormDataEvent = FormDataEvent;
+  class FormData {
+    constructor(form, submitter) {
+      this._e = [];
+      if (form === undefined) return;
+      const fail = "Failed to construct 'FormData': ";
+      if (!(form instanceof HTMLFormElement)) throw new TypeError(fail + "parameter 1 is not of type 'HTMLFormElement'.");
+      if (submitter !== undefined && submitter !== null) {
+        if (!(submitter instanceof HTMLElement) || !_H.__brwsr_is_submit_button(submitter)) throw new TypeError(fail + 'The specified element is not a submit button.');
+        if (submitter.form !== form) throw new G.DOMException(fail + 'The specified element is not owned by this form element.', 'NotFoundError');
+      }
+      const list = _entryList(form, submitter, 'UTF-8');
+      if (!list) throw new G.DOMException(fail + 'The form is constructing entry list.', 'InvalidStateError');
+      this._e = list;
     }
     _normVal(v, filename) {
       if (v instanceof Blob) {
@@ -19633,16 +19643,24 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             Node* n = unwrap_node(r, th);
             if (!n) return fromPtr(TAG_STR, r->newString(""));
             if (n->tag == "input" || n->tag == "textarea" || n->tag == "select")
-                return fromPtr(TAG_STR, r->newString(n->get_control_value()));
+                return fromPtr(TAG_STR, r->newString(script_value(*n)));
+            static const std::unordered_set<std::string_view> kValued = {"button", "option", "li", "meter", "progress", "output", "data", "param"};
+            if (!kValued.contains(n->tag)) return JS_UNDEF;
             return fromPtr(TAG_STR, r->newString(n->attr("value")));
         },
         [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
             auto* br = get_bridge(r);
             NodeRef n_ref(unwrap_node(r, th));
             if (br && n_ref.get() && argc > 0) {
-                std::string s = r->toString(a[0]);
-                if (Node* n = n_ref.get()) {
-                    if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") {
+                Node* n = n_ref.get();
+                std::string s = a[0] == JS_NULL && (n->tag == "input" || n->tag == "textarea") ? std::string() : r->toString(a[0]);
+                n = n_ref.get();
+                if (n) {
+                    if (n->tag == "input" && value_is_attribute(input_type(*n))) {
+                        change_attribute(br, n, "value", s);
+                    } else if (n->tag == "input" && input_type(*n) == InputType::File) {
+                        if (s.empty()) n->set_control_value(s);
+                    } else if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") {
                         const bool same = n->tag != "select" && n->get_control_value() == s;
                         n->set_control_value(s);
                         if (!same && br->doc) mark_dom_mutated(br->doc, n, true, true);
@@ -21587,6 +21605,25 @@ void init_dom_bindings(DomBridge* b) {
         const Node* form = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
         return wrap_node_list(br, form ? form_controls(form) : std::vector<Node*>());
     }, "__brwsr_form_controls"));
+    // (form, submitter, charset) returns [name, value or element, ...]
+    set_hook(b, rt, "__brwsr_form_items", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const Node* form = br && argc > 2 ? unwrap_node(r, a[0]) : nullptr;
+        JSArray* arr = r->newArray(0);
+        JSVal arr_v = fromPtr(TAG_ARR, arr);
+        GcFrame gf{r->gcTop, &arr_v, 1};
+        r->gcTop = &gf;
+        if (form) for (const FormItem& item : form_items(*form, unwrap_node(r, a[1]), r->toString(a[2]))) {
+            r->arrAppend(arr, fromPtr(TAG_STR, r->newString(item.name)));
+            r->arrAppend(arr, item.of ? wrap_node(br, item.of) : fromPtr(TAG_STR, r->newString(item.value)));
+        }
+        r->gcTop = gf.prev;
+        return arr_v;
+    }, "__brwsr_form_items"));
+    set_hook(b, rt, "__brwsr_is_submit_button", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return n && is_submit_button(*n) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_is_submit_button"));
     // The children of an element with one of these tags, or without tags the rows of a table
     set_hook(b, rt, "__brwsr_table_list", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -21944,20 +21981,9 @@ void init_dom_bindings(DomBridge* b) {
         Node* form = form_ref.get();
         if (!form) return JS_UNDEF;
         if (fire_ev) {
-            JSObject* ev = r->newObject(0, r->eventProto ? r->eventProto : r->objProto);
-            JSVal ev_root = fromPtr(TAG_OBJ, ev);
-            GcFrame gf{r->gcTop, &ev_root, 1};
-            r->gcTop = &gf;
-            r->setObjProp(ev, r->internProp("type"), fromPtr(TAG_STR, r->newString("submit")));
-            r->setObjProp(ev, r->internProp("bubbles"), JS_TRUE);
-            r->setObjProp(ev, r->internProp("cancelable"), JS_TRUE);
-            r->setObjProp(ev, r->internProp("defaultPrevented"), JS_FALSE);
-            Node* sub_now = sub_ref.get();
-            r->setObjProp(ev, r->internProp("submitter"), sub_now ? wrap_node(br, sub_now) : JS_NULL);
-            dispatch_event_internal(br, form->id, ev_root, true);
-            bool prevented = isTruthy(r->getObjProp(ev, r->internProp("defaultPrevented")));
-            r->gcTop = gf.prev;
-            if (prevented || br->detached) return JS_UNDEF;
+            const bool unchecked = form->has_attr("novalidate") || (sub_ref && sub_ref->has_attr("formnovalidate"));
+            if (!unchecked && (!validate_controls(*br, *r, form, true) || br->detached || !form_ref)) return JS_UNDEF;
+            if (!fire_submit_event(*br, *r, form_ref.get(), sub_ref.get()) || br->detached) return JS_UNDEF;
         }
         form = form_ref.get();
         Node* sub = sub_ref.get();
@@ -22319,6 +22345,10 @@ void init_dom_bindings(DomBridge* b) {
                 if (src_node->media_image.get() == cur->image().get()) {
                     Image copy = *src_node->media_image;
                     cur->draw_image(copy, sx, sy, sw, sh, dx, dy, dw, dh);
+                } else if (src_node->media_image->svg_doc && sw > 0.0f && sh > 0.0f) { // drawn for the size on the canvas
+                    const auto img = svg_at_size(src_node->media_image, std::fabs(iw * dw / sw), std::fabs(ih * dh / sh));
+                    const float kx = static_cast<float>(img->width) / iw, ky = static_cast<float>(img->height) / ih;
+                    cur->draw_image(*img, sx * kx, sy * ky, sw * kx, sh * ky, dx, dy, dw, dh);
                 } else {
                     cur->draw_image(*src_node->media_image, sx, sy, sw, sh, dx, dy, dw, dh);
                 }
@@ -24068,6 +24098,60 @@ void init_dom_bindings(DomBridge* b) {
         r->gcTop = gf.prev;
         return arr_v;
     }, "__brwsr_face_state"));
+    set_hook(b, rt, "__brwsr_face_invalid", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || !n->custom) return JS_UNDEF;
+        n->custom->invalid = a[1] == JS_TRUE;
+        if (n->owner_doc && n->owner_doc->selector_deps) n->owner_doc->selector_deps->state_changed(*n, StyleState::Validity);
+        return JS_UNDEF;
+    }, "__brwsr_face_invalid"));
+    set_hook(b, rt, "__brwsr_validity", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return fromNum(n ? validity(*n) : 0);
+    }, "__brwsr_validity"));
+    set_hook(b, rt, "__brwsr_will_validate", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return n && will_validate(*n) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_will_validate"));
+    set_hook(b, rt, "__brwsr_validation_message", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return fromPtr(TAG_STR, r->newString(n ? validation_message(*n) : std::string()));
+    }, "__brwsr_validation_message"));
+    set_hook(b, rt, "__brwsr_custom_error", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr) n->set_custom_error(r->toString(a[1]));
+        return JS_UNDEF;
+    }, "__brwsr_custom_error"));
+    // (a control or form, whether the user is told)
+    set_hook(b, rt, "__brwsr_validate", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        Node* n = argc > 1 && br ? unwrap_node(r, a[0]) : nullptr;
+        return !n || validate_controls(*br, *r, n, a[1] == JS_TRUE) ? JS_TRUE : JS_FALSE;
+    }, "__brwsr_validate"));
+    // (<input type=file>, the name of the first file or null)
+    set_hook(b, rt, "__brwsr_files", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (n) n->set_control_value(a[1] == JS_NULL ? std::string() : "C:\\fakepath\\" + r->toString(a[1]));
+        return JS_UNDEF;
+    }, "__brwsr_files"));
+    set_hook(b, rt, "__brwsr_value_number", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return fromNum(n && n->tag == "input" ? value_number(input_type(*n), n->control_value()).value_or(std::nan("")) : std::nan(""));
+    }, "__brwsr_value_number"));
+    // undefined if its type has no numbers
+    set_hook(b, rt, "__brwsr_number_value", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || n->tag != "input") return JS_UNDEF;
+        const InputType type = input_type(*n);
+        if (type < InputType::Number || type > InputType::DateTimeLocal) return JS_UNDEF;
+        return fromPtr(TAG_STR, r->newString(number_value(type, toNumber(a[1]))));
+    }, "__brwsr_number_value"));
+    // The new value, 1 if the type has no steps, 2 with step=any
+    set_hook(b, rt, "__brwsr_step_value", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
+        std::string value;
+        const StepResult res = n && n->tag == "input" ? step_value(*n, static_cast<int>(toNumber(a[1])), value) : StepResult::NoSteps;
+        return res == StepResult::Done ? fromPtr(TAG_STR, r->newString(value)) : fromNum(res == StepResult::NoSteps ? 1.0 : 2.0);
+    }, "__brwsr_step_value"));
     // (el, null, the value under its name, or [name, value, name, value...])
     set_hook(b, rt, "__brwsr_face_value", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         Node* n = argc > 1 ? unwrap_node(r, a[0]) : nullptr;
@@ -26436,6 +26520,7 @@ struct JsEngine::Impl {
     JsHttpTransport         http_transport;
     JsEngine::FocusHandler  focus_handler;
     JsEngine::SubmitHandler submit_handler;
+    JsEngine::InvalidHandler invalid_handler;
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::FrameNavigateHandler frame_navigate_handler;
     JsEngine::FrameUrlHandler frame_url_handler;
@@ -26767,7 +26852,7 @@ void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
     }
 }
 
-JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) {}
+JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) { set_pattern_matcher(matches_pattern); }
 JsEngine::~JsEngine() = default;
 
 bool JsEngine::available() const { return true; }
@@ -26831,6 +26916,8 @@ void JsEngine::set_http_transport(JsHttpTransport t) {
 void JsEngine::set_focus_handler(FocusHandler fn) {
     _impl->focus_handler = std::move(fn);
 }
+
+void JsEngine::set_invalid_handler(InvalidHandler fn) { _impl->invalid_handler = std::move(fn); }
 
 void JsEngine::set_submit_handler(SubmitHandler fn) {
     _impl->submit_handler = std::move(fn);
@@ -27135,6 +27222,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.http_transport = &http_transport;
     st->bridge.focus_handler = &focus_handler;
     st->bridge.submit_handler = &submit_handler;
+    st->bridge.invalid_handler = &invalid_handler;
     st->bridge.navigate_handler = &navigate_handler;
     st->bridge.frame_navigate_handler = &frame_navigate_handler;
     st->bridge.frame_url_handler = &frame_url_handler;
@@ -27969,7 +28057,7 @@ bool has_mouse_or_pointer_listener(DomBridge& br, JSRuntime& rt, Node* target, s
 bool fire_event(DomBridge& br, JSRuntime& rt, Node* target, std::string_view event_type, bool* out_default_prevented,
                 const char* interface = nullptr, const std::function<void(JSObject*)>& extend = {}) {
     const bool scroll = event_type == "scroll" || event_type == "scrollend";
-    bool bubbles = !(event_type == "load" || event_type == "error" || event_type == "readystatechange" ||
+    bool bubbles = !(event_type == "load" || event_type == "invalid" || event_type == "error" || event_type == "readystatechange" ||
                      event_type == "focus" || event_type == "blur" || (scroll && target && target->is_element()) ||
                      event_type == "resize" || event_type == "mouseenter" || event_type == "mouseleave" ||
                      event_type == "pointerenter" || event_type == "pointerleave");
@@ -28222,6 +28310,27 @@ bool fire_submit_event(DomBridge& br, JSRuntime& rt, Node* form, Node* submitter
     bool allowed = !isTruthy(rt.getObjProp(ev, br.pid_ev_defaultPrevented));
     rt.gcTop = gf.prev;
     return allowed;
+}
+
+// HTML 4.10.20.2: of a control, or all of a form. `report` tells the user of the first error that no handler takes
+bool validate_controls(DomBridge& br, JSRuntime& rt, Node* of, bool report) {
+    std::vector<NodeRef> invalid;
+    const auto check = [&](Node* n) { if (will_validate(*n) && validity(*n)) invalid.emplace_back(n); };
+    if (of->tag != "form") check(of);
+    else for (Node* n : form_controls(of)) {
+        if (report) n->set_user_interacted();
+        check(n);
+    }
+    NodeRef first;
+    for (const NodeRef& n : invalid) {
+        if (!n || br.detached) continue;
+        bool handled = false;
+        fire_event(br, rt, n.get(), "invalid", &handled);
+        if (!handled && !first) first = n;
+    }
+    if (report && first && first->connected && !br.detached && br.invalid_handler && *br.invalid_handler)
+        (*br.invalid_handler)(first.get(), validation_message(*first));
+    return invalid.empty();
 }
 
 bool fire_touch_event(DomBridge& br, JSRuntime& rt, std::string_view event_type, const DomTouchEvent& info) {
@@ -28574,6 +28683,17 @@ bool JsEngine::dispatch_input_event(Node* target, std::string_view event_type, c
     });
 }
 
+bool JsEngine::validate_form(Node* form) {
+    if (!form) return true;
+    const NodeRef keep = form;
+    bool valid = true;
+    const bool ran = host_call(_impl->of(form), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        valid = validate_controls(br, rt, form, true);
+        return true;
+    });
+    return ran ? valid : !keep || !is_invalid(*keep);
+}
+
 bool JsEngine::dispatch_submit_event(Node* form, Node* submitter) {
     if (!form) return true;
     return event_call(_impl->of(form), true, [&](DomBridge& br, JSRuntime& rt) {
@@ -28597,6 +28717,48 @@ void JsEngine::change_attribute(Node* n, std::string_view name, const std::strin
     if (done) return;
     if (value) n->set_attr(name, *value);
     else n->remove_attr(name);
+}
+
+bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out) {
+    return form && host_call(_impl->of(form), 3000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[5] = {get_hook(&br, &rt, "__brwsr_form_entries"), JS_UNDEF, JS_NULL, JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 5};
+        rt.gcTop = &gf;
+        roots[1] = wrap_node(&br, form);
+        if (submitter) roots[2] = wrap_node(&br, submitter);
+        roots[3] = fromPtr(TAG_STR, rt.newString(charset));
+        if (isTag(roots[0], TAG_FUNC)) roots[4] = rt.call(roots[0], rt.globalThisVal, &roots[1], 3);
+        const bool listed = isTag(roots[4], TAG_ARR);
+        JSArray* list = listed ? asPtr<JSArray>(roots[4]) : nullptr;
+        for (u32 i = 0; listed && i + 4 < list->len; i += 5) {
+            FormEntry e;
+            e.name = rt.toString(rt.arrGetAt(list, i));
+            e.file = rt.arrGetAt(list, i + 2) == JS_TRUE;
+            uint8_t* data = nullptr;
+            size_t size = 0;
+            if (const JSVal v = rt.arrGetAt(list, i + 1); !e.file) e.value = rt.toString(v);
+            else if (isTag(v, TAG_TYPED) && ta_valid_bytes(asPtr<JSTypedArray>(v), data, size)) e.value.assign(reinterpret_cast<const char*>(data), size);
+            e.file_name = rt.toString(rt.arrGetAt(list, i + 3));
+            e.type = rt.toString(rt.arrGetAt(list, i + 4));
+            out.push_back(std::move(e));
+        }
+        rt.gcTop = gf.prev;
+        return listed;
+    });
+}
+
+void JsEngine::close_dialog_of(Node* form, Node* submitter) {
+    if (!form) return;
+    host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_close_dialog_of"), JS_UNDEF, JS_NULL};
+        GcFrame gf{rt.gcTop, roots, 3};
+        rt.gcTop = &gf;
+        roots[1] = wrap_node(&br, form);
+        if (submitter) roots[2] = wrap_node(&br, submitter);
+        if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
+        rt.gcTop = gf.prev;
+        return true;
+    });
 }
 
 void JsEngine::form_was_reset(Node* form) {
@@ -29402,6 +29564,8 @@ void JsEngine::set_session(std::shared_ptr<SessionAreas>) {}
 void JsEngine::set_http_transport(JsHttpTransport) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
+void JsEngine::set_invalid_handler(InvalidHandler) {}
+bool JsEngine::validate_form(Node* form) { return !form || !is_invalid(*form); }
 void JsEngine::set_navigate_handler(NavigateHandler) {}
 void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler) {}
 void JsEngine::frame_loaded(Node*, std::string_view, int, int) {}
@@ -29487,6 +29651,12 @@ void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
 void JsEngine::page_step(std::string_view) {}
 void JsEngine::form_was_reset(Node*) {}
+void JsEngine::close_dialog_of(Node*, Node*) {}
+bool JsEngine::form_entries(Node* form, Node* submitter, std::string_view charset, std::vector<FormEntry>& out) {
+    for (FormItem& item : form_items(*form, submitter, charset))
+        if (!item.of) out.push_back({std::move(item.name), std::move(item.value), false, {}, {}});
+    return true;
+}
 void JsEngine::tick_timers(double, int64_t, bool) {}
 void JsEngine::set_virtual_time(bool) {}
 double JsEngine::page_time_ms() const { return 0.0; }

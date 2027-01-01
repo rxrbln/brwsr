@@ -7,6 +7,7 @@
 #include "css/style.h"
 #include "core/str.h"
 #include "core/url.h"
+#include "html/form_values.h"
 
 #include <algorithm>
 #include <atomic>
@@ -126,7 +127,7 @@ bool one_of(std::string_view s, const std::string_view (&names)[N]) {
 // Pseudo-classes that make a selector valid although no element is ever in that state here.
 bool is_unmatched_pseudo_class(std::string_view p) {
     static constexpr std::string_view kNames[] = {
-        "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range", "autofill", "-webkit-autofill",
+        "autofill", "-webkit-autofill",
         "fullscreen", "-webkit-full-screen", "open", "picture-in-picture", "playing", "paused",
         "seeking", "buffering", "stalled", "muted", "volume-locked", "current", "past", "future", "target-current",
         "target-within", "local-link", "active-view-transition", "host-context(", "active-view-transition-type(",
@@ -192,6 +193,8 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             break;
         case 'i':
             if (p == "indeterminate") pp.kind = ParsedPseudo::Kind::Indeterminate;
+            else if (p == "invalid") pp.kind = ParsedPseudo::Kind::Invalid;
+            else if (p == "in-range") pp.kind = ParsedPseudo::Kind::InRange;
             break;
         case 'l':
             if (p == "last-child") pp.kind = ParsedPseudo::Kind::LastChild;
@@ -202,6 +205,7 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             if (p == "only-child") pp.kind = ParsedPseudo::Kind::OnlyChild;
             else if (p == "only-of-type") pp.kind = ParsedPseudo::Kind::OnlyOfType;
             else if (p == "optional") pp.kind = ParsedPseudo::Kind::Optional;
+            else if (p == "out-of-range") pp.kind = ParsedPseudo::Kind::OutOfRange;
             break;
         case 'p':
             if (p == "placeholder-shown") pp.kind = ParsedPseudo::Kind::PlaceholderShown;
@@ -224,6 +228,11 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             break;
         case 'v':
             if (p == "visited") pp.kind = ParsedPseudo::Kind::Visited;
+            else if (p == "valid") pp.kind = ParsedPseudo::Kind::Valid;
+            break;
+        case 'u':
+            if (p == "user-valid") pp.kind = ParsedPseudo::Kind::UserValid;
+            else if (p == "user-invalid") pp.kind = ParsedPseudo::Kind::UserInvalid;
             break;
         default:
             break;
@@ -876,6 +885,8 @@ struct ConditionParser {
     }
 };
 
+constexpr float kMediaPxEps = 1.0f / 64.0f;
+
 Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
     const float vw = env.vw, vh = env.vh;
     if (cond.empty()) return Condition::Unknown;
@@ -915,22 +926,23 @@ Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
         if (name.rfind("min-", 0) == 0) side = 1;
         else if (name.rfind("max-", 0) == 0) side = -1;
         if (side) name.remove_prefix(4);
+        // eps is what rounding may add: (max-width: 1279.98px) ends below 1280px
         auto range = [&](bool valid, float have, const float& want, float eps) {
             if (!valid) return Condition::Unknown;
-            return is(side > 0 ? have >= want - eps * 0.1f : side < 0 ? have <= want + eps * 0.1f : std::fabs(have - want) < eps);
+            return is(side > 0 ? have >= want - eps : side < 0 ? have <= want + eps : std::fabs(have - want) <= eps);
         };
         float want = 0.0f;
         if (webkit) {
-            if (name == "device-pixel-ratio") return range(parse_dppx(val, want), env.dpr, want, 0.05f);
+            if (name == "device-pixel-ratio") return range(parse_dppx(val, want), env.dpr, want, 0.005f);
             return feat == "-webkit-transform-3d" ? is(val != "0") : Condition::Unknown;
         }
-        if (name == "width" || name == "inline-size" || name == "device-width") return range(parse_mq_px(val, want), vw, want, 0.5f);
-        if (name == "height" || name == "block-size" || name == "device-height") return range(parse_mq_px(val, want), vh, want, 0.5f);
-        if (name == "aspect-ratio" || name == "device-aspect-ratio") return range(parse_ratio(val, want), vw / std::max(1.0f, vh), want, 0.02f);
-        if (name == "resolution") return range(parse_dppx(val, want), env.dpr, want, 0.05f);
-        if (name == "color") return range(parse_float(val, want), 8.0f, want, 0.5f);
-        if (name == "monochrome" || name == "color-index") return range(parse_float(val, want), 0.0f, want, 0.5f);
-        if (name == "horizontal-viewport-segments" || name == "vertical-viewport-segments") return range(parse_float(val, want), 1.0f, want, 0.5f);
+        if (name == "width" || name == "inline-size" || name == "device-width") return range(parse_mq_px(val, want), vw, want, kMediaPxEps);
+        if (name == "height" || name == "block-size" || name == "device-height") return range(parse_mq_px(val, want), vh, want, kMediaPxEps);
+        if (name == "aspect-ratio" || name == "device-aspect-ratio") return range(parse_ratio(val, want), vw / std::max(1.0f, vh), want, 1e-5f);
+        if (name == "resolution") return range(parse_dppx(val, want), env.dpr, want, 0.005f);
+        if (name == "color") return range(parse_float(val, want), 8.0f, want, 0.0f);
+        if (name == "monochrome" || name == "color-index") return range(parse_float(val, want), 0.0f, want, 0.0f);
+        if (name == "horizontal-viewport-segments" || name == "vertical-viewport-segments") return range(parse_float(val, want), 1.0f, want, 0.0f);
         if (side) return Condition::Unknown;
 
         const bool touch = env.coarse_pointer;
@@ -988,7 +1000,7 @@ Condition eval_media_feature(std::string_view cond, const MediaEnv& env) {
         if (op == ">=") return is(a >= b);
         if (op == "<")  return is(a < b);
         if (op == ">")  return is(a > b);
-        if (op == "=")  return is(std::fabs(a - b) < 0.5f);
+        if (op == "=")  return is(std::fabs(a - b) <= kMediaPxEps);
         return Condition::Unknown;
     };
     if (toks.size() == 3 && toks[1].is_op)
@@ -1338,6 +1350,7 @@ std::string font_source(std::string_view item, const Url& base) {
         const std::string name = ascii_lower(part.substr(0, open));
         std::string_view arg = trim_view(part.substr(open + 1, part.size() - open - 2));
         if (arg.size() >= 2 && (arg.front() == '"' || arg.front() == '\'') && arg.back() == arg.front()) arg = arg.substr(1, arg.size() - 2);
+        if (name == "local") return kLocalFont + normalize_font_family_name(arg);
         if (name == "url") {
             url = resolve_css_ref(arg, base);
         } else if (name == "format") {
@@ -1398,6 +1411,13 @@ FontFaceRule font_face_rule(std::vector<Declaration> descriptors, const Url& bas
             }, lo, hi);
             ff.upright = !ff.italic || (lo <= 0.0f && hi >= 0.0f);
             if (lo == 0.0f && hi == 0.0f) ff.italic = false;
+        } else if (d.property == "size-adjust" || d.property == "ascent-override" || d.property == "descent-override" || d.property == "line-gap-override") {
+            float& to = d.property[0] == 's' ? ff.size : d.property[0] == 'a' ? ff.ascent : d.property[0] == 'd' ? ff.descent : ff.line_gap;
+            const std::string_view v = parts[0];
+            float percent = 0.0f;
+            if (parts.size() == 1 && v.back() == '%' && parse_float(v.substr(0, v.size() - 1), percent) && percent >= 0.0f) to = percent / 100.0f;
+            else if (parts.size() == 1 && &to != &ff.size && ascii_ieq(v, "normal")) to = -1.0f;
+            else ff.valid = false;
         } else if (d.property == "unicode-range") {
             std::vector<std::pair<uint32_t, uint32_t>> ranges;
             std::pair<uint32_t, uint32_t> r;
@@ -2325,6 +2345,23 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
             if ((node->tag != "input" && node->tag != "textarea") ||
                 !node->has_attr_lower("placeholder") || !node->get_control_value().empty()) return false;
             break;
+        case ParsedPseudo::Kind::Valid:
+        case ParsedPseudo::Kind::Invalid: {
+            const bool owner = node->tag == "form" || node->tag == "fieldset";
+            if (!owner && !will_validate(*node)) return false;
+            if (is_invalid(*node) != (pp.kind == ParsedPseudo::Kind::Invalid)) return false;
+            break;
+        }
+        case ParsedPseudo::Kind::UserValid:
+        case ParsedPseudo::Kind::UserInvalid:
+            if (!node->_form_state || !node->_form_state->user_interacted || !will_validate(*node)) return false;
+            if (is_invalid(*node) != (pp.kind == ParsedPseudo::Kind::UserInvalid)) return false;
+            break;
+        case ParsedPseudo::Kind::InRange:
+        case ParsedPseudo::Kind::OutOfRange:
+            if (!has_range(*node)) return false;
+            if (!(validity(*node) & (kRangeUnderflow | kRangeOverflow)) != (pp.kind == ParsedPseudo::Kind::InRange)) return false;
+            break;
         case ParsedPseudo::Kind::Required:
             if (!node->has_attr_lower("required")) return false;
             break;
@@ -2930,7 +2967,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "min-block-size") return PropId::MinBlockSize;
         if (p == "mix-blend-mode") return PropId::MixBlendMode;
         if (is_mask_property(p)) return PropId::SvgStyle;
-        if (p == "marker" || p == "marker-start" || p == "marker-mid" || p == "marker-end") return PropId::SvgStyle;
+        if (p == "mask-type" || p == "marker" || p == "marker-start" || p == "marker-mid" || p == "marker-end") return PropId::SvgStyle;
         return PropId::Unknown;
     case 'o':
         if (p == "opacity") return PropId::Opacity;
@@ -3011,6 +3048,7 @@ PropId lookup_prop_id(std::string_view p) {
         if (p == "transform") return PropId::Transform;
         if (p == "translate") return PropId::Translate;
         if (p == "transform-origin") return PropId::TransformOrigin;
+        if (p == "transform-box") return PropId::SvgStyle;
         if (p == "transform-style") return PropId::TransformStyle;
         if (p == "transition") return PropId::Transition;
         if (p == "transition-duration") return PropId::TransitionDuration;

@@ -5,12 +5,14 @@
 #include "html/dom.h"
 #include "core/str.h"
 #include "css/invalidation.h"
+#include "html/form_values.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace brwsr {
 
@@ -50,7 +52,7 @@ void set_state(Node* n, StyleState state, bool on) {
 bool is_resource_node(const Node* n) {
     if (!n || !n->is_element()) return false;
     const std::string& t = n->tag;
-    return t == "img" || t == "picture" || t == "source" || t == "video" || t == "audio" || t == "iframe";
+    return t == "img" || t == "use" || t == "picture" || t == "source" || t == "video" || t == "audio" || t == "iframe";
 }
 
 } // namespace
@@ -358,7 +360,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     }
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (key == "src" || key == "srcdoc" || key == "srcset" || key == "poster" ||
+        if (key == "src" || key == "srcdoc" || key == "srcset" || key == "poster" || (tag == "use" && (key == "href" || key == "xlink:href")) ||
             (key == "style" && (value.find("url(") != std::string_view::npos ||
                                 value.find("URL(") != std::string_view::npos))) {
             owner_doc->resources_dirty = true;
@@ -388,7 +390,7 @@ void Node::remove_attr(std::string_view name) {
     if (owner_doc && tag == "base") owner_doc->_base_known = false;
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
-        if (ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster"))
+        if (ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster") || tag == "use")
             owner_doc->resources_dirty = true;
     }
     style_bits = 0;
@@ -1107,28 +1109,37 @@ std::string Node::get_control_value() const {
     else if (tag == "textarea") raw = text_content();
     else raw = std::string(attr_lower("value"));
 
-    if (tag == "input") {
-        std::string_view t = attr_lower("type");
-        if (ascii_ieq(t, "color")) {
-            std::string norm;
-            return normalize_hex_color(raw, norm) ? norm : std::string("#000000");
-        }
-        if (ascii_ieq(t, "date") && !raw.empty()) {
-            int y = 0, m = 0, d = 0;
-            return parse_iso_date(raw, y, m, d) ? format_iso_date(y, m, d) : std::string{};
-        }
-        if (ascii_ieq(t, "time") && !raw.empty()) {
-            int hh = 0, mm = 0;
-            return parse_iso_time(raw, hh, mm) ? format_iso_time(hh, mm) : std::string{};
-        }
-    }
+    if (tag == "input" && !(_form_state && _form_state->user_edited)) return sanitize_value(*this, raw);
     return raw;
+}
+
+std::string Node::control_value() const {
+    std::string raw = get_control_value();
+    return tag == "input" && _form_state && _form_state->user_edited ? sanitize_value(*this, raw) : raw;
+}
+
+void Node::set_user_value(std::string_view v) {
+    if (!is_element() || tag == "select") return set_control_value(v);
+    store_value(std::string(v));
+    _form_state->user_edited = true;
+}
+
+void Node::set_user_interacted() {
+    if (!_form_state) _form_state = std::make_unique<FormControlState>();
+    if (std::exchange(_form_state->user_interacted, true)) return;
+    if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Validity);
+}
+
+void Node::set_custom_error(std::string_view message) {
+    if (!_form_state) _form_state = std::make_unique<FormControlState>();
+    _form_state->custom_error = message;
+    if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Validity);
 }
 
 void Node::set_control_value(std::string_view v) {
     if (!is_element()) return;
-    if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Value);
     if (tag == "select") {
+        if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Value);
         std::vector<Node*> opts;
         collect_select_options(this, opts);
         for (size_t i = 0; i < opts.size(); ++i) {
@@ -1140,23 +1151,15 @@ void Node::set_control_value(std::string_view v) {
         select_option_index(-1);
         return;
     }
-    std::string sanitized(v.data(), v.size());
-    if (tag == "input") {
-        std::string_view t = attr_lower("type");
-        if (ascii_ieq(t, "color")) {
-            std::string norm;
-            sanitized = normalize_hex_color(v, norm) ? std::move(norm) : std::string("#000000");
-        } else if (ascii_ieq(t, "date") && !v.empty()) {
-            int y = 0, m = 0, d = 0;
-            sanitized = parse_iso_date(v, y, m, d) ? format_iso_date(y, m, d) : std::string{};
-        } else if (ascii_ieq(t, "time") && !v.empty()) {
-            int hh = 0, mm = 0;
-            sanitized = parse_iso_time(v, hh, mm) ? format_iso_time(hh, mm) : std::string{};
-        }
-    }
+    store_value(tag == "input" ? sanitize_value(*this, v) : std::string(v));
+}
+
+void Node::store_value(std::string v) {
+    if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Value);
     if (!_form_state) _form_state = std::make_unique<FormControlState>();
-    _form_state->value = std::move(sanitized);
+    _form_state->value = std::move(v);
     _form_state->value_dirty = true;
+    _form_state->user_edited = false;
     if (caret_pos > _form_state->value.size()) caret_pos = _form_state->value.size();
 }
 
@@ -1170,7 +1173,7 @@ static bool is_input_of_type(const Node* n, std::string_view type) {
 }
 
 // The radio button group of n without n (HTML 4.10.5.1.15)
-static std::vector<Node*> radio_group(const Node* n) {
+std::vector<Node*> radio_group(const Node* n) {
     std::vector<Node*> group;
     const std::string_view name = n->attr_lower("name");
     if (name.empty()) return group;
@@ -1229,7 +1232,9 @@ void Node::reset_control() {
         collect_select_options(this, opts);
         for (Node* o : opts) o->_form_state.reset();
     }
+    std::string error = _form_state ? std::move(_form_state->custom_error) : std::string(); // a reset leaves it
     _form_state.reset();
+    if (!error.empty()) (_form_state = std::make_unique<FormControlState>())->custom_error = std::move(error);
     caret_pos = 0;
     if (auto* deps = style_deps(this)) {
         deps->state_changed(*this, StyleState::Checked);

@@ -88,7 +88,9 @@ struct FontFaceDecl {
     float stretch_min = 100.0f, stretch_max = 100.0f; // percent
     bool italic = false, upright = true;
     std::vector<std::pair<uint32_t, uint32_t>> ranges; // unicode-range, empty for all characters
-    std::vector<std::string> urls;                     // absolute, in the order to try them
+    std::vector<std::string> urls;                     // absolute, in the order to try them, or kLocalFont and a name
+    float size = 1.0f;                                 // size-adjust
+    float ascent = -1.0f, descent = -1.0f, line_gap = -1.0f; // in em, below 0 as in the font
     bool operator==(const FontFaceDecl&) const = default;
 };
 

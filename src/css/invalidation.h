@@ -36,7 +36,9 @@ struct SelectorDeps {
     void state_changed(Node& n, StyleState state) const;
     // Children or text of `parent` changed; its own subtree is the caller's business.
     void structure_changed(Node& parent);
-    void connection_changed(const Node& n);
+    void connection_changed(Node& n);
+
+    void validity_changed(Node& n) const;
 
     std::shared_ptr<const void> rule_set; // the document rules these were built from
 

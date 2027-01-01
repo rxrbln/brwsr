@@ -219,6 +219,11 @@ void test_condition_grammar() {
     CHECK(eval_media_query("(max-width: 200px) or (min-width: 100px)", env));
     CHECK(eval_media_query("((max-width: 200px) or (min-width: 100px)) and (min-height: 1px)", env));
     CHECK(eval_media_query("not (max-width: 200px)", env));
+    const auto at = [](float w, float h, const char* query) { return eval_media_query(query, MediaEnv{w, h, 1.5f, false}); };
+    CHECK(!at(1280, 720, "(max-width: 1279.98px)") && at(1279, 720, "(max-width: 1279.98px)") && at(1280, 720, "(max-width: 1280px)"));
+    CHECK(!at(1280, 720, "(min-width: 1280.02px)") && at(1280, 720, "(width: 1280px)") && !at(1280, 720, "(width: 1280.4px)") && !at(1280, 720, "(width = 1279.6px)"));
+    CHECK(!at(1280, 720, "(max-height: 719.98px)") && at(1280, 720, "(min-aspect-ratio: 16/9)") && !at(1279, 720, "(min-aspect-ratio: 16/9)") && at(1280, 720, "(aspect-ratio: 16/9)"));
+    CHECK(at(1280, 720, "(min-resolution: 1.5dppx)") && at(1280, 720, "(resolution: 144dpi)") && !at(1280, 720, "(max-resolution: 1.49dppx)") && at(1280, 720, "(color: 8)"));
     CHECK(eval_media_query("not print", env));
     CHECK(!eval_media_query("not screen and (min-width: 100px)", env));
     CHECK(eval_media_query("only screen and (not (max-width: 200px))", env));

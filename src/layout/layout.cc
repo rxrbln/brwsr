@@ -9,11 +9,14 @@
 #include "core/segment.h"
 #include "core/stack.h"
 #include "core/str.h"
+#include "core/url.h"
 #include "gfx/svg.h"
+#include "gfx/svg_file.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #ifndef BRWSR_KRNL
 #include <mutex>
@@ -114,7 +117,9 @@ void hash_fnv1a_bytes(uint64_t& h, std::string_view s) {
     h *= 1099511628211ull;
 }
 
-void collect_svg_id_refs(std::string_view val, std::vector<std::string>& out_refs) {
+// Calls f(start, length) for each ID in the url(#id) of a value.
+template <class F>
+void for_each_url_id(std::string_view val, F&& f) {
     size_t p = 0;
     while (p < val.size()) {
         size_t pos = val.find("url(", p);
@@ -125,7 +130,7 @@ void collect_svg_id_refs(std::string_view val, std::vector<std::string>& out_ref
             ++pos;
             size_t st = pos;
             while (pos < val.size() && val[pos] != ')' && val[pos] != '"' && val[pos] != '\'' && !is_ascii_space(val[pos])) ++pos;
-            if (pos > st) out_refs.emplace_back(val.substr(st, pos - st));
+            if (pos > st) f(st, pos - st);
         }
         p = pos;
     }
@@ -138,17 +143,35 @@ void for_each_svg_property(const Node* n, F&& f) {
     if (n->svg_css) for (const auto& kv : *n->svg_css) f(kv.first, kv.second);
 }
 
-void collect_svg_refs(std::string_view name, std::string_view value, std::vector<std::string>& refs) {
-    if (ascii_ieq(name, "href") || ascii_ieq(name, "xlink:href")) {
-        value = trim_view(value);
-        if (value.size() > 1 && value[0] == '#') refs.emplace_back(value.substr(1));
-    } else {
-        collect_svg_id_refs(value, refs);
+bool is_svg_href(std::string_view name) { return ascii_ieq(name, "href") || ascii_ieq(name, "xlink:href"); }
+
+// An element that an <svg> refers to, in the page or in a file
+struct SvgRef {
+    std::shared_ptr<const Image> file;
+    std::string id;
+
+    const SvgDocument* doc() const { return file ? file->svg_doc.get() : nullptr; }
+    const Node* target(const Document* page) const {
+        return file ? svg_file_target(*file->svg_doc, id) : page ? page->get_element_by_id(id) : nullptr;
     }
+};
+
+// Those of one element, which is in `file` or in the page
+void collect_svg_refs(const Node* n, const std::shared_ptr<const Image>& file, std::vector<SvgRef>& refs) {
+    if (auto other = svg_file_of(n, file ? file->svg_doc.get() : nullptr)) {
+        const std::string_view href = svg_href(n);
+        const size_t hash = href.find('#');
+        refs.push_back({std::move(other), hash == std::string_view::npos ? std::string() : Url::percent_decode(href.substr(hash + 1))});
+    }
+    for_each_svg_property(n, [&](const std::string& name, const std::string& text) {
+        if (!is_svg_href(name)) return for_each_url_id(text, [&](size_t at, size_t len) { refs.push_back({file, text.substr(at, len)}); });
+        const std::string_view value = trim_view(text);
+        if (value.size() > 1 && value[0] == '#') refs.push_back({file, std::string(value.substr(1))});
+    });
 }
 
-// Returns whether it is the same for all variables
-bool hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std::vector<std::string>& refs,
+// Returns whether it is the same for all variables, and no other file has a part of it
+bool hash_svg_tree(const Node* top, const std::shared_ptr<const Image>& file, const CustomPropMap* vars, uint64_t& h, std::vector<SvgRef>& refs,
                    std::unordered_set<const Node*>& seen) {
     bool fixed = true;
     std::string value;
@@ -158,6 +181,7 @@ bool hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std:
         if (n->is_element()) {
             if (!n->id_attr().empty()) seen.insert(n);
             hash_fnv1a_bytes(h, n->tag);
+            if (n->tag == "use" && !svg_href(n).empty() && svg_href(n)[0] != '#') fixed = false; // that file may arrive later
             for_each_svg_property(n, [&](const std::string& name, const std::string& text) {
                 hash_fnv1a_bytes(h, name);
                 hash_fnv1a_bytes(h, text);
@@ -167,8 +191,8 @@ bool hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std:
                     replace_vars(text, vars, value);
                     hash_fnv1a_bytes(h, value);
                 }
-                collect_svg_refs(name, text, refs);
             });
+            collect_svg_refs(n, file, refs);
         } else if (n->is_text()) {
             hash_fnv1a_bytes(h, n->text);
         }
@@ -176,8 +200,8 @@ bool hash_svg_tree(const Node* top, const CustomPropMap* vars, uint64_t& h, std:
     return fixed;
 }
 
-// Everything that decides what an <svg> looks like, with what it refers to elsewhere in the document
-uint64_t hash_svg(const Node* svg, const CustomPropMap* vars) {
+// Everything that decides what an <svg> looks like, with what it refers to elsewhere; `files` tells if that is in other files
+uint64_t hash_svg(const Node* svg, const CustomPropMap* vars, bool* files = nullptr) {
     const Document* const doc = svg->connected ? svg->owner_doc : nullptr;
     if (doc) {
         auto& kept = doc->_svg_hashes;
@@ -185,12 +209,14 @@ uint64_t hash_svg(const Node* svg, const CustomPropMap* vars) {
         else if (const auto it = kept.of.find(svg->id); it != kept.of.end()) return it->second;
     }
     uint64_t h = 14695981039346656037ull;
-    std::vector<std::string> refs;
+    std::vector<SvgRef> refs;
     std::unordered_set<const Node*> seen;
-    bool keep = hash_svg_tree(svg, vars, h, refs, seen);
-    for (size_t i = 0; svg->owner_doc && i < refs.size(); ++i) {
-        const Node* target = svg->owner_doc->get_element_by_id(refs[i]);
-        if (target && seen.insert(target).second) keep = hash_svg_tree(target, vars, h, refs, seen) && in_svg(target) && keep;
+    bool keep = hash_svg_tree(svg, nullptr, vars, h, refs, seen);
+    for (size_t i = 0; i < refs.size(); ++i) {
+        const SvgRef ref = refs[i]; // the list grows
+        if (files && ref.file) *files = true;
+        const Node* target = ref.target(svg->owner_doc);
+        if (target && seen.insert(target).second) keep = hash_svg_tree(target, ref.file, vars, h, refs, seen) && in_svg(target) && keep;
     }
     if (doc && keep) doc->_svg_hashes.of.emplace(svg->id, h);
     return h;
@@ -221,6 +247,7 @@ struct SvgCacheKeyHash {
 struct SvgLruNode {
     SvgCacheKey key;
     std::shared_ptr<Image> img;
+    Rect at; // of a <mask>
     size_t bytes = 0;
     SvgLruNode* prev = nullptr;
     SvgLruNode* next = nullptr;
@@ -290,9 +317,65 @@ std::shared_ptr<Image> lookup_svg_cached(const Node* node, int tw, int th, const
     return nullptr;
 }
 
+std::shared_ptr<Image> store_svg(const SvgCacheKey& key, std::shared_ptr<Image> img, const Rect& at = {}) {
+    const size_t px_bytes = std::max(
+        img->rgba.size(),
+        static_cast<size_t>(std::max(0, img->width)) * static_cast<size_t>(std::max(0, img->height)) * 4u);
+    const size_t entry_bytes = px_bytes + sizeof(Image) + sizeof(SvgLruNode) + 64u;
+#ifndef BRWSR_KRNL
+    std::lock_guard<std::mutex> lk(g_svg_cache_mu);
+#endif
+    if (!g_svg_cache) g_svg_cache = new SvgRasterCache();
+    if (auto it = g_svg_cache->map.find(key); it != g_svg_cache->map.end()) {
+        g_svg_cache->touch(it->second.get());
+        return it->second->img;
+    }
+    const size_t budget = 2 * svg_picture_bytes();
+    if (entry_bytes > budget) return img;
+    while (g_svg_cache->tail && g_svg_cache->total_bytes + entry_bytes > budget) {
+        g_svg_cache->evict_lru();
+    }
+    auto lnode = std::make_unique<SvgLruNode>();
+    lnode->key = key;
+    lnode->img = std::move(img);
+    lnode->at = at;
+    lnode->bytes = entry_bytes;
+    SvgLruNode* raw = lnode.get();
+    g_svg_cache->map.emplace(key, std::move(lnode));
+    g_svg_cache->push_front(raw);
+    g_svg_cache->total_bytes += entry_bytes;
+    return raw->img;
+}
+
+std::shared_ptr<Image> draw_svg_mask_cached(const SvgMaskUse& use, FontEngine* fonts, Rect& at) {
+    if (!use.mask) return nullptr;
+    uint64_t h = hash_svg(use.mask, use.vars.get());
+    for (const float v : {use.box.w, use.box.h, use.limit.x, use.limit.y, use.limit.w, use.limit.h, static_cast<float>(use.mode)}) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &v, sizeof bits);
+        h = (h ^ bits) * 1099511628211ull;
+    }
+    const SvgCacheKey key{h, -1, -1, {.current = use.current}};
+    {
+#ifndef BRWSR_KRNL
+        std::lock_guard<std::mutex> lk(g_svg_cache_mu);
+#endif
+        if (g_svg_cache) if (const auto it = g_svg_cache->map.find(key); it != g_svg_cache->map.end()) {
+            g_svg_cache->touch(it->second.get());
+            at = it->second->at;
+            return it->second->img;
+        }
+    }
+    auto img = draw_svg_mask(use, fonts, at);
+    return img ? store_svg(key, std::move(img), at) : nullptr;
+}
+
+std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node);
+
 std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, const SvgColors& colors,
                                              const std::shared_ptr<const CustomPropMap>& vars, FontEngine* fonts) {
-    const uint64_t chash = hash_svg(node, vars.get());
+    bool files = false;
+    const uint64_t chash = hash_svg(node, vars.get(), &files);
     const SvgCacheKey key{chash, tw, th, colors};
     {
 #ifndef BRWSR_KRNL
@@ -307,96 +390,111 @@ std::shared_ptr<Image> rasterize_svg_cached(const Node* node, int tw, int th, co
         }
     }
     auto svg_img = std::make_shared<Image>();
+    std::shared_ptr<const Node> copy; // has the parts of other files in it
+    if (files && (copy = clone_svg_subtree_detached(node))) node = copy.get();
     if (!rasterize_svg_node(node, tw, th, colors, *svg_img, fonts, vars)) return nullptr;
-    const size_t px_bytes = std::max(
-        svg_img->rgba.size(),
-        static_cast<size_t>(std::max(0, svg_img->width)) * static_cast<size_t>(std::max(0, svg_img->height)) * 4u);
-    const size_t entry_bytes = px_bytes + sizeof(Image) + sizeof(SvgLruNode) + 64u;
-    {
-#ifndef BRWSR_KRNL
-        std::lock_guard<std::mutex> lk(g_svg_cache_mu);
-#endif
-        if (!g_svg_cache) g_svg_cache = new SvgRasterCache();
-        if (auto it = g_svg_cache->map.find(key); it != g_svg_cache->map.end()) {
-            g_svg_cache->touch(it->second.get());
-            return it->second->img;
-        }
-        const size_t budget = 2 * svg_picture_bytes();
-        if (entry_bytes > budget) return svg_img;
-        while (g_svg_cache->tail && g_svg_cache->total_bytes + entry_bytes > budget) {
-            g_svg_cache->evict_lru();
-        }
-        auto lnode = std::make_unique<SvgLruNode>();
-        lnode->key = key;
-        lnode->img = svg_img;
-        lnode->bytes = entry_bytes;
-        SvgLruNode* raw = lnode.get();
-        g_svg_cache->map.emplace(key, std::move(lnode));
-        g_svg_cache->push_front(raw);
-        g_svg_cache->total_bytes += entry_bytes;
-        return raw->img;
-    }
+    return store_svg(key, std::move(svg_img));
 }
 
-std::unique_ptr<Node> clone_svg_node_rec(const Node* src, std::unordered_set<std::string>& local_ids,
-                                         std::vector<std::string>& ref_ids) {
-    if (!src || stack_low()) return nullptr;
-    auto dst = std::make_unique<Node>();
-    dst->type = src->type;
-    dst->tag = src->tag;
-    dst->text = src->text;
-    dst->attrs = src->attrs;
-    // Intentionally leave dst->owner_doc == nullptr (zero raw pointers back into live Document!)
-    if (src->is_element()) {
-        std::string_view id = src->id_attr();
-        if (!id.empty()) local_ids.emplace(id);
-        for_each_svg_property(src, [&](const std::string& k, const std::string& v) { collect_svg_refs(k, v, ref_ids); });
-        if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
-    }
-    for (const auto& ch : src->children) {
-        if (auto c = clone_svg_node_rec(ch.get(), local_ids, ref_ids)) {
-            c->parent = dst.get();
-            dst->children.push_back(std::move(c));
+// Copies an <svg> with all that it refers to, which goes into a <defs> of its own. IDs of files get the number of the file
+// before them, so that those of the page and of other files stay apart.
+class SvgCloner {
+public:
+    explicit SvgCloner(const Document* page) : _page(page) {}
+
+    std::shared_ptr<const Node> clone(const Node* svg) {
+        auto root = copy(svg, nullptr, nullptr);
+        if (!root) return nullptr;
+        std::unique_ptr<Node> defs;
+        for (size_t i = 0; i < _refs.size(); ++i) {
+            const SvgRef ref = _refs[i]; // the list grows
+            if (ref.id.empty() && !ref.file) continue;
+            const std::string name = name_of(ref.doc(), ref.id);
+            if (!_names.insert(name).second) continue;
+            auto target = copy(ref.target(_page), ref.file, ref.file ? &name : nullptr);
+            if (!target) continue;
+            if (!defs) {
+                defs = std::make_unique<Node>();
+                defs->type = NodeType::Element;
+                defs->tag = "defs";
+                defs->parent = root.get();
+            }
+            target->parent = defs.get();
+            defs->children.push_back(std::move(target));
         }
+        if (defs) root->children.push_back(std::move(defs));
+        return std::shared_ptr<const Node>(std::move(root));
     }
-    return dst;
-}
 
-std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
-    if (!svg_node || !svg_node->is_element()) return nullptr;
-    std::unordered_set<std::string> local_ids;
-    std::vector<std::string> ref_ids;
-    auto root = clone_svg_node_rec(svg_node, local_ids, ref_ids);
-    if (!root) return nullptr;
+private:
+    std::string name_of(const SvgDocument* file, std::string_view id) {
+        if (!file) return std::string(id);
+        const auto it = std::find(_files.begin(), _files.end(), file);
+        const size_t number = static_cast<size_t>(it - _files.begin());
+        if (it == _files.end()) _files.push_back(file);
+        return '\x01' + std::to_string(number) + '\x01' + std::string(id);
+    }
 
-    // If the inline <svg> references external #id symbols/gradients/clipPaths in its Document,
-    // clone those referenced subtrees into a synthetic <defs> child so deferred rasterization
-    // remains completely self-contained even after the original Document is destroyed.
-    const Document* doc = svg_node->owner_doc;
-    if (doc && !ref_ids.empty()) {
-        std::unique_ptr<Node> ext_defs;
-        for (size_t i = 0; i < ref_ids.size(); ++i) {
-            const std::string rid = ref_ids[i]; // the list grows
-            if (rid.empty() || local_ids.find(rid) != local_ids.end()) continue;
-            local_ids.insert(rid);
-            if (const Node* target = doc->get_element_by_id(rid)) {
-                if (auto tc = clone_svg_node_rec(target, local_ids, ref_ids)) {
-                    if (!ext_defs) {
-                        ext_defs = std::make_unique<Node>();
-                        ext_defs->type = NodeType::Element;
-                        ext_defs->tag = "defs";
-                        ext_defs->parent = root.get();
-                    }
-                    tc->parent = ext_defs.get();
-                    ext_defs->children.push_back(std::move(tc));
-                }
+    // The value of a property of a file, with the new names
+    std::string renamed(const SvgDocument* file, std::string_view name, const std::string& value) {
+        if (name == "id") return name_of(file, value);
+        if (is_svg_href(name)) {
+            const std::string_view v = trim_view(value);
+            return v.size() > 1 && v[0] == '#' ? '#' + name_of(file, v.substr(1)) : value;
+        }
+        std::string out;
+        size_t done = 0;
+        for_each_url_id(value, [&](size_t at, size_t len) {
+            out.append(value, done, at - done);
+            out += name_of(file, std::string_view(value).substr(at, len));
+            done = at + len;
+        });
+        return out.append(value, done, std::string::npos);
+    }
+
+    std::unique_ptr<Node> copy(const Node* src, const std::shared_ptr<const Image>& file, const std::string* as) {
+        if (!src || stack_low()) return nullptr;
+        const SvgDocument* in = file ? file->svg_doc.get() : nullptr;
+        if (in && src->is_element() && (src->tag == "style" || src->tag == "script")) return nullptr; // its rules are in svg_css
+        auto dst = std::make_unique<Node>();
+        dst->type = src->type;
+        dst->tag = src->tag;
+        dst->text = src->text;
+        dst->attrs = src->attrs;
+        // Intentionally leave dst->owner_doc == nullptr (zero raw pointers back into live Document!)
+        if (src->is_element()) {
+            collect_svg_refs(src, file, _refs);
+            if (src->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(*src->svg_css);
+            if (in) {
+                if (!dst->svg_css) dst->svg_css = std::make_unique<std::vector<std::pair<std::string, std::string>>>(); // no rules of the page
+                for (auto* list : {&dst->attrs, dst->svg_css.get()}) for (auto& [name, value] : *list) value = renamed(in, name, value);
+            }
+            if (const auto other = svg_file_of(src, in)) {
+                const std::string_view href = svg_href(src);
+                const size_t hash = href.find('#');
+                const std::string to = '#' + name_of(other->svg_doc.get(), hash == std::string_view::npos ? std::string() : Url::percent_decode(href.substr(hash + 1)));
+                for (auto& [name, value] : dst->attrs) if (is_svg_href(name)) value = to;
+            }
+            if (as) dst->set_attr("id", *as);
+            if (const std::string_view id = dst->id_attr(); !id.empty()) _names.emplace(id);
+        }
+        for (const auto& ch : src->children) {
+            if (auto c = copy(ch.get(), file, nullptr)) {
+                c->parent = dst.get();
+                dst->children.push_back(std::move(c));
             }
         }
-        if (ext_defs) {
-            root->children.push_back(std::move(ext_defs));
-        }
+        return dst;
     }
-    return std::shared_ptr<const Node>(std::move(root));
+
+    const Document* _page;
+    std::unordered_set<std::string> _names; // IDs in the copy
+    std::vector<SvgRef> _refs;
+    std::vector<const SvgDocument*> _files; // by their number
+};
+
+std::shared_ptr<const Node> clone_svg_subtree_detached(const Node* svg_node) {
+    return svg_node && svg_node->is_element() ? SvgCloner(svg_node->owner_doc).clone(svg_node) : nullptr;
 }
 
 size_t utf8_codepoint_count(std::string_view s) {
@@ -1248,12 +1346,30 @@ struct LayoutCtx {
         return ratio;
     }
 
-    // CSS 2.1 10.3.2: an <svg> that has only a ratio is as wide as there is room
-    bool svg_fills(const Node* n, const ComputedStyle& st) const {
-        if (!n->is_element() || n->tag != "svg" || !st.width.is_auto() || has_definite_h(st.height, -1.0f)) return false;
+    // Of a replaced element, by what it shows or its attributes; 0 if unknown. False if the sizes are no ratio.
+    bool natural_size(const Node* n, float& w, float& h, bool& ratio_only) const {
+        w = h = 0.0f;
+        ratio_only = false;
+        if (n->tag == "svg") return get_svg_intrinsic(n, w, h, &ratio_only);
+        if (const auto img = find_img_for(n)) {
+            const float density = n->tag == "img" ? n->img_density : 1.0f;
+            w = static_cast<float>(img->width) / density;
+            h = static_cast<float>(img->height) / density;
+            ratio_only = img->natural.ratio_only();
+            return img->natural.ratio;
+        }
+        if (n->has_attr("width")) parse_float(n->attr("width"), w);
+        if (n->has_attr("height")) parse_float(n->attr("height"), h);
+        if (n->tag != "img" && w <= 0.0f && h <= 0.0f) { w = 300.0f; h = 150.0f; }
+        return true;
+    }
+
+    // CSS 2.1 10.3.2: a picture that has only a ratio is as wide as there is room
+    bool fills_room(const Node* n, const ComputedStyle& st) const {
+        if (!n->is_element() || (n->tag != "svg" && n->tag != "img") || !st.width.is_auto() || has_definite_h(st.height, -1.0f)) return false;
         float w = 0.0f, h = 0.0f;
         bool ratio_only = false;
-        get_svg_intrinsic(n, w, h, &ratio_only);
+        natural_size(n, w, h, ratio_only);
         return ratio_only;
     }
 
@@ -2805,40 +2921,15 @@ struct LayoutCtx {
         }
         // CSS Containment 3: the size of a container does not depend on what is in it
         if (st.container_type != ContainerType::Normal && !replaced(node) && !is_control(node)) return clamp_intrinsic_w(st, pad, pad, max_w, unconstrained, depth > 0);
-        if (node->is_element() && (node->tag == "img" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
-            float iw = 0.0f, ih = 0.0f;
-            bool img_ratio_only = false;
-            if (auto img = find_img_for(node)) {
-                const float density = (node->tag == "img") ? node->img_density : 1.0f;
-                iw = static_cast<float>(img->width) / density;
-                ih = static_cast<float>(img->height) / density;
-                if (node->tag == "img" && img->svg_ratio_only && !node->has_attr("width") && !node->has_attr("height")) {
-                    img_ratio_only = true;
-                }
-            } else {
-                if (node->has_attr("width")) parse_float(node->attr("width"), iw);
-                if (node->has_attr("height")) parse_float(node->attr("height"), ih);
-                if ((node->tag == "video" || node->tag == "canvas" || node->tag == "iframe") && iw <= 0.0f && ih <= 0.0f) { iw = 300.0f; ih = 150.0f; }
-            }
-            if (has_definite_h(st.height, -1.0f) && iw > 0.0f && ih > 0.0f) {
-                float rh = len(st.height, 0.0f, st.font_size);
-                iw = rh * (iw / ih);
-            } else if (img_ratio_only) {
-                indep = false;
-                iw = std::min(iw, std::min(max_w, 300.0f));
-            }
-            return iw > 0.0f ? clamp_intrinsic_w(st, iw + pad, pad, max_w, unconstrained, depth > 0)
-                             : clamp_intrinsic_w(st, pad, pad, max_w, unconstrained, depth > 0);
-        }
-        if (node->is_element() && node->tag == "svg") {
+        if (node->is_element() && (node->tag == "img" || node->tag == "svg" || node->tag == "video" || node->tag == "canvas" || node->tag == "iframe")) {
             float sw = 0, sh = 0;
             bool ratio_only = false;
-            const bool ratio = get_svg_intrinsic(node, sw, sh, &ratio_only);
-            if (has_definite_h(st.height, -1.0f) && ratio) {
+            const bool ratio = natural_size(node, sw, sh, ratio_only);
+            if (has_definite_h(st.height, -1.0f) && ratio && sw > 0.0f && sh > 0.0f) {
                 float rh = len(st.height, 0.0f, st.font_size);
                 sw = rh * (sw / sh);
             } else if (ratio_only) {
-                // CSS Images L3 §5.3: viewBox-only SVG has aspect ratio only, no intrinsic px size
+                // CSS Images L3 §5.3: an SVG with only a viewBox has a ratio, but no size
                 indep = false;
                 sw = st.width.is_auto() ? 0.0f : std::min(max_w, 300.0f);
             }
@@ -3567,7 +3658,7 @@ struct LayoutCtx {
                 }
                 if (n->tag == "img" && st.flex_wrap == FlexWrap::NoWrap) {
                     const float h = stretched_h(cst);
-                    if (auto img = h >= 0.0f ? find_img_for(n) : nullptr; img && img->width > 0 && img->height > 0) {
+                    if (auto img = h >= 0.0f ? find_img_for(n) : nullptr; img && img->natural.ratio && img->width > 0 && img->height > 0) {
                         const float vpb = std::max(0.0f, len(cst.padding.top, content_w, cst.font_size)) +
                                           std::max(0.0f, len(cst.padding.bottom, content_w, cst.font_size)) + cst.border_top + cst.border_bottom;
                         by_ratio = hpb + std::max(0.0f, h - vpb) * static_cast<float>(img->width) / static_cast<float>(img->height);
@@ -3617,7 +3708,7 @@ struct LayoutCtx {
                 } else if (cst.width.unit == Length::Unit::MinContent) {
                     fi.basis = compute_min_content_width(n, content_w);
                 } else {
-                    fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : svg_fills(n, cst) ? content_w : compute_intrinsic_width(n, content_w, 0, unc_basis);
+                    fi.basis = by_ratio >= 0.0f ? by_ratio : ratio_w >= 0.0f ? ratio_w : fills_room(n, cst) ? content_w : compute_intrinsic_width(n, content_w, 0, unc_basis);
                 }
                 fi.basis = std::max(0.0f, fi.basis);
                 fi.hypo = std::clamp(fi.basis, fi.min_w, fi.max_w);
@@ -5894,31 +5985,17 @@ struct LayoutCtx {
             border_w = std::max(0.0f, h) * st.aspect_ratio + (whole ? 0.0f : horiz_pb);
         } else if (is_replaced) {
             // CSS 2.1 §10.3.4 / CSS Images L3 §5.3: replaced elements with `width: auto`
-            // use intrinsic width (or height * aspect ratio), while viewBox-only <svg>
-            // (intrinsic aspect ratio only, no width/height attributes) fits its containing block.
+            // use intrinsic width (or height * aspect ratio), while an SVG with only a viewBox
+            // (intrinsic aspect ratio only) fits its containing block.
             float iw = 0.0f, ih = 0.0f;
-            bool svg_ratio_only = false, ratio = true;
-            if (node->tag == "svg") {
-                ratio = get_svg_intrinsic(node, iw, ih, &svg_ratio_only);
-            } else if (auto img = find_img_for(node)) {
-                const float density = (node->tag == "img") ? node->img_density : 1.0f;
-                iw = static_cast<float>(img->width) / density;
-                ih = static_cast<float>(img->height) / density;
-                if (node->tag == "img" && img->svg_ratio_only && !node->has_attr("width") && !node->has_attr("height")) {
-                    svg_ratio_only = true;
-                }
-            } else {
-                if (node->has_attr("width")) parse_float(node->attr("width"), iw);
-                if (node->has_attr("height")) parse_float(node->attr("height"), ih);
-                if ((node->tag == "video" || node->tag == "canvas" || node->tag == "iframe") && iw <= 0.0f && ih <= 0.0f) { iw = 300.0f; ih = 150.0f; }
-            }
+            bool ratio_only = false;
+            const bool ratio = natural_size(node, iw, ih, ratio_only);
             if (ratio && has_definite_h(st.height, containing_h) && iw > 0.0f && ih > 0.0f) {
                 float rh = len(st.height, std::max(0.0f, containing_h), st.font_size);
                 if (st.box_sizing == BoxSizing::BorderBox) rh = std::max(0.0f, rh - vert_pb);
                 iw = rh * (iw / ih);
-            } else if (svg_ratio_only) {
-                float avail = std::max(0.0f, containing_w - box->mar_l - box->mar_r - horiz_pb);
-                iw = shrink_to_fit && node->tag != "svg" ? std::min(avail, std::min(iw, 300.0f)) : avail;
+            } else if (ratio_only) {
+                iw = std::max(0.0f, containing_w - box->mar_l - box->mar_r - horiz_pb);
             }
             border_w = (iw > 0.0f) ? (iw + horiz_pb)
                                    : (shrink_to_fit ? 0.0f : std::max(0.0f, containing_w - box->mar_l - box->mar_r));
@@ -6005,10 +6082,9 @@ struct LayoutCtx {
             float iw = 0, ih = 0;
             const bool ratio = get_svg_intrinsic(node, iw, ih);
             bool def_h = has_definite_h(st.height, containing_h);
-            float rw = content_w > 0 ? content_w : iw;
+            const float rw = content_w;
             float rh = def_h ? len(st.height, std::max(0.0f, containing_h), st.font_size) : (ratio ? rw * (ih / iw) : ih);
             if (def_h && st.box_sizing == BoxSizing::BorderBox) rh = std::max(0.0f, rh - vert_pb);
-            if (st.width.is_auto() && def_h && ratio) rw = rh * (iw / ih);
             box->content_box.w = rw;
             box->border_box.w = rw + horiz_pb;
             box->content_box.h = rh;
@@ -6022,10 +6098,11 @@ struct LayoutCtx {
                 const float density = (node->tag == "img") ? node->img_density : 1.0f;
                 float ih = static_cast<float>(box->image->height) / density;
                 float iw = static_cast<float>(box->image->width) / density;
+                const bool ratio = box->image->natural.ratio;
                 if (def_h) {
                     float rh = len(st.height, std::max(0.0f, containing_h), st.font_size);
                     if (st.box_sizing == BoxSizing::BorderBox) rh = std::max(0.0f, rh - vert_pb);
-                    if (st.width.is_auto() && !has_forced_w && ih > 0.0f && iw > 0.0f) {
+                    if (st.width.is_auto() && !has_forced_w && ratio && ih > 0.0f && iw > 0.0f) {
                         float rw = rh * (iw / ih);
                         if (!st.max_width.is_auto() && !st.max_width.is_intrinsic()) {
                             float mw = len(st.max_width, containing_w, st.font_size);
@@ -6043,7 +6120,7 @@ struct LayoutCtx {
                     ih = rh;
                 } else if (st.aspect_ratio > 0.0f && content_w > 0.0f) {
                     ih = content_w / st.aspect_ratio;
-                } else if (iw > 0.0f && content_w > 0.0f) {
+                } else if (ratio && iw > 0.0f && content_w > 0.0f) {
                     ih = content_w * (ih / iw);
                 }
                 box->content_box.h = ih;
@@ -7569,10 +7646,11 @@ bool materialize_deferred_svg(Image& img, FontEngine* fonts) {
 
 void LayoutBox::attach_fill_images(const ImageCache& images) {
     auto attach = [&](const FillStyleRef& fill, std::vector<std::shared_ptr<Image>>& to) {
-        to.clear();
-        if (!fill) return;
+        if (!fill) { to.clear(); return; }
         to.resize(fill->images.size());
         for (size_t i = 0; i < to.size(); ++i) {
+            if (!fill->images[i].element.empty()) continue; // drawn by the layout
+            to[i] = nullptr;
             const auto it = images.find(fill->images[i].url);
             if (it != images.end() && it->second && it->second->has_content()) to[i] = it->second;
         }
@@ -7804,6 +7882,23 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 b.hit_order = std::move(ho);
             }
             update_bounds(b);
+            if (b.style.mask.refers() && b.node && b.node->owner_doc) {
+                b.mask_areas.assign(b.mask_images.size(), {});
+                for (size_t i = 0; i < b.mask_images.size(); ++i) {
+                    const std::string& id = b.style.mask->images[i].element;
+                    if (id.empty()) continue;
+                    SvgMaskUse use;
+                    use.mask = b.node->owner_doc->get_element_by_id(id);
+                    use.box = {0.0f, 0.0f, b.border_box.w, b.border_box.h};
+                    use.limit = {b.visual_bounds.x - b.border_box.x, b.visual_bounds.y - b.border_box.y, b.visual_bounds.w, b.visual_bounds.h};
+                    use.mode = FillStyle::at(b.style.mask->modes, i, MaskMode::MatchSource);
+                    if (const auto of = styles.find(use.mask); of != styles.end()) {
+                        use.current = of->second.color;
+                        use.vars = of->second.custom_props;
+                    }
+                    b.mask_images[i] = draw_svg_mask_cached(use, &fonts, b.mask_areas[i]);
+                }
+            }
         };
         finalize_box(*root_box);
         root_box->truncated = ctx.truncated;
