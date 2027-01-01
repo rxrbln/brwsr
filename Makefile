@@ -3,6 +3,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
 CXX      ?= g++
+# For tools that run during the build; CXX may make programs for another machine
+HOSTCXX  ?= c++
 OPT      ?= -O2
 BUILD    ?= build
 BITS     ?=
@@ -140,7 +142,7 @@ $(BUILD)/host/krnl/lib/encoding/encoding.o: krnl/lib/encoding/indexes.dat
 # Effects of single pixels have one source, GLSL: krnl's tool makes the C++ for rows of pixels from it
 PIXEL_GEN := $(BUILD)/gen/pixel_gen.h
 $(PIXEL_GEN): FORCE
-	@$(MAKE) -s -C krnl -f lib/gfx/tool/tool.mk O="$(abspath $(BUILD)/gen)" HOSTCXX="$(CXX)"
+	@$(MAKE) -s -C krnl -f lib/gfx/tool/tool.mk O="$(abspath $(BUILD)/gen)" HOSTCXX="$(HOSTCXX)"
 $(BUILD)/host/krnl/lib/gfx/pixel.o $(BUILD)/host/krnl/lib/gfx/gl.o: $(PIXEL_GEN)
 $(BUILD)/host/krnl/lib/gfx/pixel.o $(BUILD)/host/krnl/lib/gfx/gl.o: HOST_CXXFLAGS += -I$(BUILD)/gen
 
