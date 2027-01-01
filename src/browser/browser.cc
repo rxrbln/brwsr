@@ -3367,8 +3367,6 @@ bool& Browser::compares_layouts() {
 }
 
 std::unique_ptr<LayoutBox> Browser::make_layout(Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, std::unique_ptr<LayoutBox> last) {
-    // Boxes that a second layout of the same content frees are still in the index of the last tree: off until that is right
-    if (!compares_layouts()) last.reset();
     const auto whole = compares_layouts() && last ? compute_layout(doc, styles, _fonts, images, w, h) : nullptr;
     auto root = compute_layout(doc, styles, _fonts, images, w, h, last.get());
     if (whole && root) {
