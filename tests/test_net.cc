@@ -4,6 +4,7 @@
 
 #include "test_dir.h"
 #include "browser/browser.h"
+#include "net/content_decoder.h"
 #include "net/http.h"
 #include "net/http2.h"
 #include "net/p384.h"
@@ -453,6 +454,38 @@ void test_sloppy_compression() {
         CHECK(r.ok() && r.body_text() == "compressed text, compressed text, compressed text\n");
     }
     for (const char* bad : {"/gzCut", "/zBadSum", "/zCut"}) CHECK(!c.fetch(srv.url(bad)).ok());
+}
+
+// Encoded bodies come out as they arrive, whatever the parts are
+void test_content_decoder() {
+    const std::string text = "compressed text, compressed text, compressed text\n";
+    const auto decode = [](const char* coding, const std::string& in, size_t step, std::string& out) {
+        ContentDecoder d(coding);
+        const HttpChunkCallback sink = [&](const uint8_t* p, size_t n) { out.append(reinterpret_cast<const char*>(p), n); return true; };
+        for (size_t i = 0; i < in.size(); i += step)
+            if (!d.feed(reinterpret_cast<const uint8_t*>(in.data()) + i, std::min(step, in.size() - i), sink)) return false;
+        return d.finish(sink);
+    };
+    for (const size_t step : {1, 2, 3, 7, 1000}) {
+        for (const auto& [coding, in] : {std::pair<const char*, std::string>{"gzip", kGzipText}, {"deflate", kZlibText}, {"deflate", kZlibText.substr(2, 23)}, {"", text}, {"identity", text}}) {
+            std::string out;
+            CHECK(decode(coding, in, step, out) && out == text);
+        }
+        std::string out;
+        CHECK(!decode("gzip", kGzipText.substr(0, 28), step, out) && text.compare(0, out.size(), out) == 0);
+        out.clear();
+        CHECK(!decode("deflate", kZlibText.substr(0, 25) + "abcd", step, out));
+    }
+    // A flushed stream: two stored blocks, each usable once it is there
+    ContentDecoder d("deflate");
+    std::string out;
+    const HttpChunkCallback sink = [&](const uint8_t* p, size_t n) { out.append(reinterpret_cast<const char*>(p), n); return true; };
+    const std::string first("\0\3\0\xfc\xff" "one", 8), last("\1\3\0\xfc\xff" "two", 8);
+    CHECK(d.feed(reinterpret_cast<const uint8_t*>(first.data()), first.size(), sink) && out == "one");
+    CHECK(d.feed(reinterpret_cast<const uint8_t*>(last.data()), last.size(), sink) && out == "onetwo" && d.finish(sink));
+    // A sink that wants no more ends it
+    ContentDecoder stop("gzip");
+    CHECK(!stop.feed(reinterpret_cast<const uint8_t*>(kGzipText.data()), kGzipText.size(), [](const uint8_t*, size_t) { return false; }));
 }
 
 #ifdef BRWSR_HAS_OPENSSL
@@ -4856,6 +4889,7 @@ void run_net_tests() {
     test_no_sigpipe();
     test_response_framing();
     test_sloppy_compression();
+    test_content_decoder();
 #ifdef BRWSR_HAS_OPENSSL
     test_http2_responses();
 #endif
