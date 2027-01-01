@@ -688,6 +688,26 @@ void test_script_font_lifetime() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// Another font with the same widths: no box moves, but the text on the screen is drawn again
+void test_font_of_same_widths() {
+    Browser b(400, 300, true);
+    const std::string low = data_url(make_font({{'A', 1000, 900, 300}})), high = data_url(make_font({{'A', 1000, 900, 800}}));
+    b.load_html("<!doctype html><style>body { margin: 0 } p { margin: 0; font: 50px/50px F, monospace }</style><p>AAAA</p>"
+                "<script>const add = url => { const f = new FontFace('F', `url(${url})`); document.fonts.add(f); return f.load(); }; add('" + low + "')</script>", Url::parse("https://font.test/"));
+    const auto settle = [&] { for (int i = 0; i < 6; ++i) { b.tick_frame(false, 0.016f); b.update(); b.render_software(); } };
+    const auto row = [&](int y) { const auto& sw = b.software_renderer(); return sw.pixels()[(static_cast<size_t>(y) * sw.width() + 20) * 4u]; };
+    settle();
+    const auto dark = [&] { int n = 0; for (int y = 0; y < 50; ++y) n += row(y) < 128; return n; };
+    const int before = dark();
+    CHECK(before >= 13 && before <= 17);
+    CHECK(b.js_engine().eval("document.fonts.clear(); add('" + high + "'); 0"));
+    settle();
+    const int after = dark();
+    CHECK(after >= 38 && after <= 42);
+    if (after < 38) std::fprintf(stderr, "  rows: %d, then %d\n", before, after);
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
 // Kerning by GPOS: single pairs, then classes, both in extension subtables
 void test_kerning() {
     FontOptions opt;
@@ -841,6 +861,7 @@ void run_font_tests() {
     test_script_fonts();
     test_script_font_policies();
     test_script_font_lifetime();
+    test_font_of_same_widths();
     test_font_sizes();
     test_frame_fonts();
     test_font_policies();

@@ -1552,12 +1552,23 @@ void paint_stacking_context(const LayoutBox& box, std::vector<DrawCmd>& target,
 
 } // namespace
 
+// Notes which fonts the text has, so that it counts as changed when others came for the same names
+static void note_fonts(std::vector<DrawCmd>& cmds, const FontEngine& fonts) {
+    const DrawCmd* last = nullptr;
+    for (DrawCmd& c : cmds) {
+        if (c.op != DrawOp::Text) continue;
+        const bool same = last && last->font_families == c.font_families && last->font_family == c.font_family && last->font_weight == c.font_weight && last->font_italic == c.font_italic;
+        c.font_key = same ? last->font_key : fonts.font_cache_key(c.font_family, c.font_weight, c.font_italic, c.font_families.get());
+        last = &c;
+    }
+}
+
 bool visible_part(const LayoutBox& box, Rect& out) {
     CornerRadii radii;
     return box_clip_rect(box, out, radii);
 }
 
-void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas) {
+void build_display_list(const LayoutBox* root, DisplayList& out, bool transparent_canvas, const FontEngine* fonts) {
     out.cmds.clear();
     out.sticky_layers.clear();
     out.fixed_cmds.clear();
@@ -1605,6 +1616,10 @@ void build_display_list(const LayoutBox* root, DisplayList& out, bool transparen
     std::vector<LayerPtr> effects;
     paint_stacking_context(*root, out.cmds, out.sticky_layers, out.fixed_cmds, 1.0f, false, false, true, scratch, effects, 0);
     canvas_background = nullptr;
+    if (!fonts) return;
+    note_fonts(out.cmds, *fonts);
+    note_fonts(out.fixed_cmds, *fonts);
+    for (StickyLayer& l : out.sticky_layers) note_fonts(l.cmds, *fonts);
 }
 
 } // namespace brwsr

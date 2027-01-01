@@ -6064,7 +6064,7 @@ void Browser::update_page(bool load_page_iframes) {
         // so page_display_list_snapshot() is truly zero-copy with no concurrent mutation!
         auto next_dl = std::make_shared<DisplayList>();
         next_dl->generation = _dl_gen;
-        build_display_list(_layout.get(), *next_dl);
+        build_display_list(_layout.get(), *next_dl, false, &_fonts);
         _dl_gen = next_dl->generation;
 
         // Native modern form input rendering (<input type="color|date|time"> swatches & cues)
@@ -7055,7 +7055,7 @@ void Browser::render_dirty_iframes() {
             }
             _regions_dirty = true;
             DisplayList sdl;
-            build_display_list(it->second.layout.get(), sdl, /*transparent_canvas=*/true);
+            build_display_list(it->second.layout.get(), sdl, /*transparent_canvas=*/true, &_fonts);
             it->second.sw.resize(iw, ih);
             it->second.sw.render(sdl, _fonts, st.scroll_y);
             auto img = std::make_shared<Image>();
