@@ -166,6 +166,12 @@ void SelectorDeps::add_compound(const SimpleSelector& ss, Reach reach, const Dep
         case K::Default: attr("checked"); attr("selected"); break;
         case K::Indeterminate: state(StyleState::Checked); for (const char* name : {"checked", "value", "type", "name"}) attr(name); break;
         case K::PlaceholderShown: state(StyleState::Value); attr("placeholder"); attr("value"); break;
+        case K::Valid:
+        case K::Invalid:
+        case K::UserValid:
+        case K::UserInvalid:
+        case K::InRange:
+        case K::OutOfRange: state(StyleState::Validity); break;
         case K::Required:
         case K::Optional: attr("required"); break;
         case K::ReadOnly:
@@ -309,10 +315,33 @@ void SelectorDeps::attr_changed(Node& n, std::string_view name, const std::strin
         if (!now.empty()) lookup(_ids, now);
     }
     lookup(_attrs, name);
+    static constexpr std::string_view kOfValidity[] = {"checked", "disabled", "form", "max", "maxlength", "min", "minlength", "multiple", "name", "pattern",
+                                                       "readonly", "required", "selected", "size", "step", "type", "value"};
+    if (std::binary_search(std::begin(kOfValidity), std::end(kOfValidity), name)) {
+        validity_changed(n);
+        if (Node* form = name == "form" && old_value && n.owner_doc ? n.owner_doc->get_element_by_id(was) : nullptr) validity_changed(*form);
+        if (name == "disabled" && n.tag == "fieldset" && !_states[static_cast<size_t>(StyleState::Validity)].empty()) spread(n, {Reach::Subtree});
+    }
     if (name == "disabled" && (n.tag == "fieldset" || n.tag == "optgroup") && _attrs.find(name) != _attrs.end()) spread(n, {Reach::Subtree}); // :disabled
 }
 
+// Of a control, or of something inside one: with it change its radio buttons, fieldsets and form
+void SelectorDeps::validity_changed(Node& n) const {
+    const DepList& list = _states[static_cast<size_t>(StyleState::Validity)];
+    if (list.empty()) return;
+    const auto mark = [&](Node* c) { apply(*c, list, node_bloom_bits(c)); };
+    if (n.is_element()) mark(&n);
+    if (n.tag == "input" && ascii_ieq(n.attr_lower("type"), "radio"))
+        for (Node* other : radio_group(&n)) mark(other);
+    for (Node* p = n.parent; p; p = p->parent)
+        if (p->tag == "fieldset" || p->tag == "form" || p->tag == "select" || p->tag == "textarea") mark(p);
+    if (const std::string* id = n.owner_doc ? n.find_attr_lower("form") : nullptr)
+        if (Node* form = n.owner_doc->get_element_by_id(*id)) mark(form);
+}
+
 void SelectorDeps::state_changed(Node& n, StyleState state) const {
+    if (state == StyleState::Value || state == StyleState::Checked || state == StyleState::Validity) validity_changed(n);
+    if (state == StyleState::Validity) return;
     const DepList& list = _states[static_cast<size_t>(state)];
     if (!list.empty()) apply(n, list, node_bloom_bits(&n));
 }
@@ -321,6 +350,7 @@ void SelectorDeps::structure_changed(Node& parent) {
     if (_structure_marked == parent.id) return;
     _structure_marked = parent.id;
     if (!_empty.empty()) apply(parent, _empty, node_bloom_bits(&parent));
+    validity_changed(parent);
     if (!_has.empty() && (_has_args_changed || _has_any)) {
         // `parent` itself can be the anchor, too
         for (const Dep& d : _has)
@@ -329,7 +359,8 @@ void SelectorDeps::structure_changed(Node& parent) {
     }
 }
 
-void SelectorDeps::connection_changed(const Node& n) {
+void SelectorDeps::connection_changed(Node& n) {
+    if (n.is_element() && n.has_attr_lower("form")) validity_changed(n);
     if (_has_args_changed || _has_args.empty() || !n.is_element()) return;
     const uint64_t bloom = node_bloom_bits(&n);
     if (std::none_of(_has_args.begin(), _has_args.end(), [&](uint64_t a) { return (a & ~bloom) == 0; })) return;

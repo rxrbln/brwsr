@@ -7,6 +7,7 @@
 #include "css/style.h"
 #include "core/str.h"
 #include "core/url.h"
+#include "html/form_values.h"
 
 #include <algorithm>
 #include <atomic>
@@ -126,7 +127,7 @@ bool one_of(std::string_view s, const std::string_view (&names)[N]) {
 // Pseudo-classes that make a selector valid although no element is ever in that state here.
 bool is_unmatched_pseudo_class(std::string_view p) {
     static constexpr std::string_view kNames[] = {
-        "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range", "autofill", "-webkit-autofill",
+        "autofill", "-webkit-autofill",
         "fullscreen", "-webkit-full-screen", "open", "picture-in-picture", "playing", "paused",
         "seeking", "buffering", "stalled", "muted", "volume-locked", "current", "past", "future", "target-current",
         "target-within", "local-link", "active-view-transition", "host-context(", "active-view-transition-type(",
@@ -192,6 +193,8 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             break;
         case 'i':
             if (p == "indeterminate") pp.kind = ParsedPseudo::Kind::Indeterminate;
+            else if (p == "invalid") pp.kind = ParsedPseudo::Kind::Invalid;
+            else if (p == "in-range") pp.kind = ParsedPseudo::Kind::InRange;
             break;
         case 'l':
             if (p == "last-child") pp.kind = ParsedPseudo::Kind::LastChild;
@@ -202,6 +205,7 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             if (p == "only-child") pp.kind = ParsedPseudo::Kind::OnlyChild;
             else if (p == "only-of-type") pp.kind = ParsedPseudo::Kind::OnlyOfType;
             else if (p == "optional") pp.kind = ParsedPseudo::Kind::Optional;
+            else if (p == "out-of-range") pp.kind = ParsedPseudo::Kind::OutOfRange;
             break;
         case 'p':
             if (p == "placeholder-shown") pp.kind = ParsedPseudo::Kind::PlaceholderShown;
@@ -224,6 +228,11 @@ ParsedPseudo parse_pseudo_entry(std::string_view p) {
             break;
         case 'v':
             if (p == "visited") pp.kind = ParsedPseudo::Kind::Visited;
+            else if (p == "valid") pp.kind = ParsedPseudo::Kind::Valid;
+            break;
+        case 'u':
+            if (p == "user-valid") pp.kind = ParsedPseudo::Kind::UserValid;
+            else if (p == "user-invalid") pp.kind = ParsedPseudo::Kind::UserInvalid;
             break;
         default:
             break;
@@ -2335,6 +2344,23 @@ bool match_simple(const Node* node, const SimpleSelector& ss, PseudoElement expe
         case ParsedPseudo::Kind::PlaceholderShown:
             if ((node->tag != "input" && node->tag != "textarea") ||
                 !node->has_attr_lower("placeholder") || !node->get_control_value().empty()) return false;
+            break;
+        case ParsedPseudo::Kind::Valid:
+        case ParsedPseudo::Kind::Invalid: {
+            const bool owner = node->tag == "form" || node->tag == "fieldset";
+            if (!owner && !will_validate(*node)) return false;
+            if (is_invalid(*node) != (pp.kind == ParsedPseudo::Kind::Invalid)) return false;
+            break;
+        }
+        case ParsedPseudo::Kind::UserValid:
+        case ParsedPseudo::Kind::UserInvalid:
+            if (!node->_form_state || !node->_form_state->user_interacted || !will_validate(*node)) return false;
+            if (is_invalid(*node) != (pp.kind == ParsedPseudo::Kind::UserInvalid)) return false;
+            break;
+        case ParsedPseudo::Kind::InRange:
+        case ParsedPseudo::Kind::OutOfRange:
+            if (!has_range(*node)) return false;
+            if (!(validity(*node) & (kRangeUnderflow | kRangeOverflow)) != (pp.kind == ParsedPseudo::Kind::InRange)) return false;
             break;
         case ParsedPseudo::Kind::Required:
             if (!node->has_attr_lower("required")) return false;

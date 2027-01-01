@@ -147,7 +147,7 @@ struct StringViewEq {
 };
 
 // Element state other than attributes that pseudo-classes test
-enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Count };
+enum class StyleState : uint8_t { Hover, Active, Focus, FocusWithin, Checked, Value, Defined, TopLayer, Custom, Validity, Count };
 
 struct SelectorDeps;
 
@@ -157,6 +157,9 @@ struct FormControlState {
     bool checked_dirty = false;
     bool checked = false; // of an <option>: its selectedness, value_dirty is its dirtiness
     bool indeterminate = false; // of a checkbox, set by scripts only
+    bool user_edited = false; // the value is what the user typed, which its type may not allow
+    bool user_interacted = false; // for :user-valid and :user-invalid
+    std::string custom_error; // of setCustomValidity()
     size_t none_of = 0;   // of a <select>: the options that were there when a script selected none
 };
 
@@ -166,6 +169,7 @@ struct CustomElementState {
     std::optional<std::string> value; // sent under the name of the element
     std::vector<std::pair<std::string, std::string>> entries; // sent as they are
     std::vector<std::string> states; // for :state()
+    bool invalid = false; // by setValidity()
 };
 
 // For Node::img_announced, never 0
@@ -291,8 +295,13 @@ struct Node {
     Node* prev_element_sibling() const;
 
     // HTML5 form control helpers
-    std::string get_control_value() const;
+    std::string get_control_value() const; // as it is shown
+    std::string control_value() const; // as scripts and servers see it: none if the user typed something wrong
     void set_control_value(std::string_view v);
+    void set_user_value(std::string_view v);
+    void store_value(std::string v);
+    void set_user_interacted();
+    void set_custom_error(std::string_view message);
     bool is_checked() const;
     void set_checked(bool c); // of a radio button: the others of its group lose theirs
     bool is_indeterminate() const { return _form_state && _form_state->indeterminate; }
@@ -334,6 +343,7 @@ Node::Ns namespace_of(const Node* n);
 // The <form> that a control belongs to (HTML 4.10.18.3), and all controls of a form in tree order
 Node* form_owner(const Node* control);
 std::vector<Node*> form_controls(const Node* form);
+std::vector<Node*> radio_group(const Node* radio); // without itself
 void associate_form(Node& control, Node& form);
 
 bool is_js_mime_type(std::string_view type); // also true for the empty one

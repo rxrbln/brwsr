@@ -10024,6 +10024,7 @@ void run_editing_forms_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
 void run_web_api_tests();
+void run_form_tests();
 void run_html_tests();
 int print_random_numbers();
 void run_css_tests();
@@ -11236,6 +11237,7 @@ int main(int argc, char** argv) {
     const auto part = [&](void (*run)()) { if (group++ % parts == mine - 1) run(); };
     part(run_jsrt_tests);
     part(run_web_api_tests);
+    part(run_form_tests);
     part(run_html_tests);
     part(run_life_tests);
     part(run_script_tests);

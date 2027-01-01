@@ -12,6 +12,7 @@
 #include "core/thread_pool.h"
 #include "gfx/paint.h"
 #include "gfx/svg_file.h"
+#include "html/form_values.h"
 #include "html/parser.h"
 #include "media/jit_dsp.h"
 #include "media/media.h"
@@ -526,6 +527,7 @@ void Browser::close_document() {
     _open_datalist = nullptr;
     _open_datalist_hover = -1;
     _open_picker = nullptr;
+    _invalid_control = nullptr;
     _picker_type_buf.clear();
     _selection = {};
     _selection_rects.clear();
@@ -1630,6 +1632,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _js.set_inline_script_runner([this](Node* script) { return run_inline_script(script); });
     _js.set_focus_handler([this](Node* target) {
         if (!target || can_focus(target)) focus_node(target);
+    });
+    _js.set_invalid_handler([this](Node* control, const std::string& message) {
+        const NodeRef keep = control;
+        if (can_focus(control)) focus_node(control);
+        show_validation_message(keep, message);
     });
     _js.set_submit_handler([this](Node* form, Node* submitter) {
         // Defer form submission until the active JS call unwinds (HTML5 §7.4.2):
@@ -5540,6 +5547,7 @@ bool Browser::needs_redraw() const {
 bool Browser::tick_frame(bool allow_idle_prerender, float dt_sec) {
     const float dt = std::clamp(dt_sec, 0.001f, 0.05f);
     if (_address.tick_drag(dt)) _dirty_chrome = _dirty_present = true;
+    if (_invalid_control && (_invalid_shown_s += dt) > 6.0f) show_validation_message(nullptr, {});
     bool moved = false;
 
     // 1. Smooth animated zoom (double-tap / keyboard zoom) anchored at focal point
@@ -7675,6 +7683,7 @@ void Browser::paint_overlays(std::vector<DrawCmd>& dst) const {
     paint_select_popup(dst);
     paint_datalist_popup(dst);
     paint_picker_popup(dst);
+    paint_validation_message(dst);
     paint_autocomplete_popup(dst);
     paint_devtools_drawer(dst);
     paint_status_banner(dst);
@@ -9011,6 +9020,67 @@ void Browser::paint_datalist_popup(std::vector<DrawCmd>& dst) const {
     DisplayList::pop_clip_into(dst);
 }
 
+void Browser::show_validation_message(NodeRef control, const std::string& message) {
+    _invalid_control = message.empty() ? NodeRef() : control;
+    _invalid_message = message;
+    _invalid_shown_s = 0.0f;
+    if (_invalid_control) {
+        float ox = 0.0f, oy = 0.0f;
+        if (const LayoutBox* box = _layout ? box_of(control, ox, oy) : nullptr) {
+            const float view = std::max(1.0f, (static_cast<float>(_h) - chrome_height()) / std::max(0.1f, _zoom)), y = box->border_box.y - oy;
+            if (y < _scroll_y || y + box->border_box.h > _scroll_y + view) scroll_view_to(y - view / 3.0f);
+        }
+    }
+    _dirty_chrome = _dirty_present = true;
+}
+
+void Browser::paint_validation_message(std::vector<DrawCmd>& dst) const {
+    if (!_invalid_control || !_layout) return;
+    float ox = 0.0f, oy = 0.0f;
+    const LayoutBox* box = box_of(_invalid_control.get(), ox, oy);
+    if (!box) return;
+    constexpr float kFont = 13.0f, kLine = 18.0f, kPad = 9.0f;
+    const auto width = [&](std::string_view s) { return _fonts.measure_text(s, FontFamily::Sans, kFont, 400, false); };
+    const float widest = std::max(60.0f, std::min(300.0f, static_cast<float>(_w) - 24.0f));
+    std::vector<std::string> lines(1);
+    const std::string title(validity(*_invalid_control) & kPatternMismatch ? _invalid_control->attr("title") : std::string_view());
+    for (const std::string& text : {_invalid_message, title}) {
+        if (text.empty()) continue;
+        if (!lines.back().empty()) lines.emplace_back();
+        for (const std::string_view word : split_ws(text)) {
+            std::string longer = lines.back().empty() ? std::string(word) : lines.back() + " " + std::string(word);
+            if (!lines.back().empty() && width(longer) > widest) lines.emplace_back(word);
+            else lines.back() = std::move(longer);
+        }
+    }
+    float w = 0.0f;
+    for (const std::string& l : lines) w = std::max(w, std::min(width(l), widest));
+    w = std::ceil(w) + 2.0f * kPad;
+    const float h = static_cast<float>(lines.size()) * kLine + 2.0f * kPad - 4.0f;
+    const float x = _overscroll_x + (box->border_box.x - ox - _scroll_x) * _zoom;
+    const float top = chrome_height() + _overscroll_y + (box->border_box.y - oy - _scroll_y) * _zoom, bottom = top + box->border_box.h * _zoom;
+    if (bottom < chrome_height() || top > static_cast<float>(_h)) return;
+    const bool above = bottom + 6.0f + h > static_cast<float>(_h) && top - h - 6.0f >= chrome_height();
+    const Rect r{std::clamp(x, 2.0f, std::max(2.0f, static_cast<float>(_w) - w - 2.0f)), above ? top - h - 6.0f : bottom + 6.0f, w, h};
+    DisplayList::fill_rect_into(dst, r, Color::white(), 6.0f);
+    DrawCmd border;
+    border.op = DrawOp::BorderRect;
+    border.rect = r;
+    border.radius = 6.0f;
+    border.bt = border.br = border.bb = border.bl = 1.0f;
+    border.ct = border.cr = border.cb = border.cl = Color::rgb(217, 119, 6);
+    dst.push_back(std::move(border));
+    for (size_t i = 0; i < lines.size(); ++i) {
+        DrawCmd t;
+        t.op = DrawOp::Text;
+        t.rect = {r.x + kPad, r.y + kPad - 2.0f + static_cast<float>(i) * kLine, w - 2.0f * kPad, kLine};
+        t.text = lines[i];
+        t.color = Color::rgb(15, 23, 42);
+        t.font_size = kFont;
+        dst.push_back(std::move(t));
+    }
+}
+
 bool Browser::picker_popup_rect(Rect& out_rect) const {
     if (!_open_picker || !_layout || !is_modern_picker_input(_open_picker)) return false;
     float ox = 0.0f, oy = 0.0f;
@@ -9303,14 +9373,14 @@ bool Browser::apply_modern_input_value(NodeRef input, std::string_view next_val,
 
     const bool changed = (input->get_control_value() != final_val);
     if (!changed) return false;
-    input->set_control_value(final_val);
+    input->set_user_value(final_val);
     if (input->owner_doc) input->owner_doc->mark_dirty();
     _dirty_present = true;
     DomInputEvent ie{final_val, "insertReplacementText"};
     _js.dispatch_input_event(input, "input", ie);
     if (fire_change && input) {
         _focus_initial_value = final_val;
-        _js.dispatch_event(input, "change");
+        commit_change(input);
     }
     return true;
 }
@@ -9618,7 +9688,7 @@ void Browser::focus_node(NodeRef target) {
     if (prev && (is_text_editable_input(prev) || is_modern_picker_input(prev))) {
         if (prev->get_control_value() != _focus_initial_value) {
             const bool had_target = target;
-            _js.dispatch_event(prev, "change");
+            commit_change(prev);
             if (had_target && (!target || !is_focusable_node(target))) target = nullptr;
         }
     }
@@ -9774,7 +9844,7 @@ bool Browser::update_range_from_pointer(NodeRef n, float doc_x, float doc_y, boo
     std::string next_val(buf);
     const bool changed = (n->get_control_value() != next_val);
     if (changed) {
-        n->set_control_value(next_val);
+        n->set_user_value(next_val);
         _doc->dirty_paint = true;
         _dirty_present = true;
         DomInputEvent ie;
@@ -9783,7 +9853,7 @@ bool Browser::update_range_from_pointer(NodeRef n, float doc_x, float doc_y, boo
         _js.dispatch_input_event(n, "input", ie);
     }
     if (fire_change) {
-        _js.dispatch_event(n, "change");
+        commit_change(n);
     }
     return changed;
 }
@@ -10075,13 +10145,13 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
             _dirty_chrome = true;
             if (inp) {
                 bool changed = (inp->get_control_value() != chosen);
-                inp->set_control_value(chosen);
+                inp->set_user_value(chosen);
                 inp->caret_pos = chosen.size();
                 if (inp->owner_doc) inp->owner_doc->mark_dirty();
                 if (changed) {
                     _focus_initial_value = chosen;
                     _js.dispatch_input_event(inp, "input", DomInputEvent{chosen, "insertReplacementText"});
-                    if (inp) _js.dispatch_event(inp, "change");
+                    if (inp) commit_change(inp);
                 }
             }
             _mousedown_node = nullptr;
@@ -10107,7 +10177,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                 sel->owner_doc->mark_dirty();
                 _js.dispatch_input_event(sel, "input", DomInputEvent{"", "insertReplacementText"});
                 if (has_pending_navigation()) { _mousedown_node = nullptr; return; }
-                _js.dispatch_event(sel, "change");
+                commit_change(sel);
             }
             _mousedown_node = nullptr;
             return;
@@ -10377,7 +10447,7 @@ void Browser::handle_mouse_up(const InputEvent& ev) {
             screen_to_doc(static_cast<float>(ev.x), static_cast<float>(ev.y), rdx, rdy);
             update_range_from_pointer(rg, rdx, rdy, true);
         } else {
-            _js.dispatch_event(rg, "change");
+            commit_change(rg);
         }
         return;
     }
@@ -10626,7 +10696,7 @@ void Browser::end_activation(ClickActivation& act, bool prevented, bool by_scrip
             if (cur->owner_doc) cur->owner_doc->mark_dirty();
         } else if (cur->connected && cur->is_checked() != act.was_on) {
             _js.dispatch_input_event(cur, "input", DomInputEvent{"", ""});
-            _js.dispatch_event(cur, "change");
+            commit_change(cur);
         }
         return;
     }
@@ -10817,10 +10887,19 @@ void Browser::reset_form(NodeRef form) {
     _doc->mark_dirty();
 }
 
+// The user is done with a new value
+void Browser::commit_change(NodeRef control) {
+    if (!control) return;
+    control->set_user_interacted();
+    _js.dispatch_event(control, "change");
+}
+
 void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer) {
     if (!form || !_doc) return;
     if (!frame_allows(containing_frame(static_cast<const Document*>(form->owner_doc)), "allow-forms"))
         return log_console("[security] Blocked form submission in a sandboxed frame");
+    const bool unchecked = form->has_attr("novalidate") || (submitter && submitter->has_attr("formnovalidate"));
+    if (fire_event && !unchecked && (!_js.validate_form(form) || !form || !_doc)) return;
     if (fire_event && !_js.dispatch_submit_event(form, submitter)) return;
     if (!form || (fire_event && has_pending_navigation())) return;
 
@@ -10843,18 +10922,18 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
                         }
                     } else if (ascii_ieq(t, "submit") || ascii_ieq(t, "button") || ascii_ieq(t, "reset")) {
                         if (n == submitter) {
-                            pairs.emplace_back(std::string(name), n->get_control_value());
+                            pairs.emplace_back(std::string(name), n->control_value());
                         }
                     } else if (ascii_ieq(t, "hidden") && ascii_ieq(name, "_charset_")) {
                         charset_fields.push_back(pairs.size());
                         pairs.emplace_back(std::string(name), std::string());
                     } else if (!ascii_ieq(t, "file")) {
-                        pairs.emplace_back(std::string(name), n->get_control_value());
+                        pairs.emplace_back(std::string(name), n->control_value());
                     }
                 } else if (n->tag == "select") {
                     for (const std::string& v : n->selected_values()) pairs.emplace_back(std::string(name), v);
                 } else if (n->tag == "textarea") {
-                    pairs.emplace_back(std::string(name), n->get_control_value());
+                    pairs.emplace_back(std::string(name), n->control_value());
                 } else if (n->tag == "button" && n == submitter) {
                     pairs.emplace_back(std::string(name), std::string(n->attr("value")));
                 }
@@ -11015,18 +11094,11 @@ void Browser::handle_text_input(const InputEvent& ev) {
 
     std::string val = foc->get_control_value();
     size_t pos = std::min(foc->caret_pos, val.size());
-    std::string ins = ev.text;
-    if (foc->has_attr("maxlength")) {
-        float ml = -1.0f;
-        if (parse_float(foc->attr("maxlength"), ml) && ml >= 0.0f) {
-            size_t max_len = static_cast<size_t>(ml);
-            if (val.size() >= max_len) return;
-            if (val.size() + ins.size() > max_len) ins.resize(max_len - val.size());
-        }
-    }
+    const std::string ins(room_for(*foc, val, ev.text));
+    if (ins.empty() && !ev.text.empty()) return;
     val.insert(pos, ins);
     foc->caret_pos = pos + ins.size();
-    foc->set_control_value(val);
+    foc->set_user_value(val);
     foc->owner_doc->mark_dirty();
     if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
     _js.dispatch_input_event(foc, "input", bi);
@@ -11181,7 +11253,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 sel->select_option_index(idx);
                 sel->owner_doc->mark_dirty();
                 _js.dispatch_input_event(sel, "input", DomInputEvent{"", "insertReplacementText"});
-                _js.dispatch_event(sel, "change");
+                commit_change(sel);
             }
             return;
         }
@@ -11218,13 +11290,13 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 _open_datalist_hover = -1;
                 _dirty_chrome = true;
                 bool changed = (inp->get_control_value() != chosen);
-                inp->set_control_value(chosen);
+                inp->set_user_value(chosen);
                 inp->caret_pos = chosen.size();
                 if (inp->owner_doc) inp->owner_doc->mark_dirty();
                 if (changed) {
                     _focus_initial_value = chosen;
                     _js.dispatch_input_event(inp, "input", DomInputEvent{chosen, "insertReplacementText"});
-                    if (inp) _js.dispatch_event(inp, "change");
+                    if (inp) commit_change(inp);
                 }
                 return;
             }
@@ -11258,7 +11330,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 PlatformWindow::set_clipboard_text(val);
                 if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"", "deleteByCut"}) && foc) {
                     foc->caret_pos = 0;
-                    foc->set_control_value("");
+                    foc->set_user_value("");
                     foc->owner_doc->mark_dirty();
                     if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
                     _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteByCut"});
@@ -11280,7 +11352,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     size_t prev = previous_grapheme(val, pos);
                     val.erase(prev, pos - prev);
                     foc->caret_pos = prev;
-                    foc->set_control_value(val);
+                    foc->set_user_value(val);
                     foc->owner_doc->mark_dirty();
                     if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
                     _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteContentBackward"});
@@ -11292,7 +11364,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     size_t next = next_grapheme(val, pos);
                     val.erase(pos, next - pos);
                     foc->caret_pos = pos;
-                    foc->set_control_value(val);
+                    foc->set_user_value(val);
                     foc->owner_doc->mark_dirty();
                     if (foc->tag == "input" && foc->has_attr("list")) refresh_datalist_popup(foc);
                     _js.dispatch_input_event(foc, "input", DomInputEvent{"", "deleteContentForward"});
@@ -11324,14 +11396,14 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     if (_js.dispatch_input_event(foc, "beforeinput", DomInputEvent{"\n", "insertLineBreak"}) && foc) {
                         val.insert(pos, "\n");
                         foc->caret_pos = pos + 1;
-                        foc->set_control_value(val);
+                        foc->set_user_value(val);
                         foc->owner_doc->mark_dirty();
                         _js.dispatch_input_event(foc, "input", DomInputEvent{"\n", "insertLineBreak"});
                     }
                 } else if (foc->tag == "input") {
                     if (val != _focus_initial_value) {
                         _focus_initial_value = val;
-                        _js.dispatch_event(foc, "change");
+                        commit_change(foc);
                     }
                     if (Node* form = foc ? form_owner(foc) : nullptr) submit_form(form, foc, true);
                 }
@@ -11354,7 +11426,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                     foc->select_option_index(next);
                     foc->owner_doc->mark_dirty();
                     _js.dispatch_input_event(foc, "input", DomInputEvent{"", "insertReplacementText"});
-                    _js.dispatch_event(foc, "change");
+                    commit_change(foc);
                 }
                 return;
             }
@@ -11749,6 +11821,8 @@ bool Browser::handle_event(const InputEvent& ev) {
         _dirty_chrome = _dirty_present = true;
         return true;
     }
+    if (_invalid_control && (ev.type == EventType::MouseDown || ev.type == EventType::TouchDown || ev.type == EventType::KeyDown || ev.type == EventType::MouseWheel))
+        show_validation_message(nullptr, {});
     switch (ev.type) {
     case EventType::Quit:
         return false;

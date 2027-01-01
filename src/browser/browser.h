@@ -246,7 +246,7 @@ public:
     void copy_overlay_cmds(std::vector<DrawCmd>& out) const;
     bool has_interactive_overlay() const {
         return _open_select != nullptr || _open_datalist != nullptr || _open_picker != nullptr ||
-               _ctx_open || _devtools_open;
+               _invalid_control || _ctx_open || _devtools_open;
     }
     std::shared_ptr<const DisplayList> page_display_list_snapshot() const { return _page_dl_snap; }
     std::shared_ptr<const std::vector<ScrollableRegion>> scrollable_regions_snapshot() const { return _scrollable_regions_snap; }
@@ -476,6 +476,7 @@ private:
     void paint_select_popup(std::vector<DrawCmd>& dst) const;
     void paint_datalist_popup(std::vector<DrawCmd>& dst) const;
     void paint_picker_popup(std::vector<DrawCmd>& dst) const;
+    void paint_validation_message(std::vector<DrawCmd>& dst) const;
     void paint_modern_input_widgets(std::vector<DrawCmd>& dst) const;
     void paint_context_menu(std::vector<DrawCmd>& dst) const;
     void paint_devtools_drawer(std::vector<DrawCmd>& dst) const;
@@ -652,6 +653,8 @@ private:
     void cycle_focus(bool backwards);
     void submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool defer = false);
     void reset_form(NodeRef form);
+    void commit_change(NodeRef control);
+    void show_validation_message(NodeRef control, const std::string& message); // none if it is empty
     void position_caret_at(Node* node, float doc_x, float doc_y);
     bool select_popup_rect(Rect& out_rect, std::vector<Node*>& out_opts) const;
 
@@ -1010,6 +1013,9 @@ private:
     Node* _open_datalist = nullptr;
     int   _open_datalist_hover = -1;
     Node* _open_picker = nullptr;
+    NodeRef _invalid_control; // the message of a form that could not be sent, and its control
+    std::string _invalid_message;
+    float _invalid_shown_s = 0.0f;
     int   _picker_segment = 2; // date: 0=Y,1=M,2=D; time: 0=H,1=M
     int   _picker_view_year = 2026;
     int   _picker_view_month = 1;
