@@ -505,6 +505,14 @@ private:
     void finish_initial_load();
     bool fire_image_events(std::optional<uint32_t> only = {}); // the frame, 0 = the page
     bool drain_async_fetches();
+    bool take_arrived_fetches();
+    struct PendingScript;
+    bool script_request(const Node& script, bool is_module, const Url& url, uint32_t frame, HttpRequest& req);
+    void start_script_fetches();
+    bool start_script_fetch(const Document::InsertedScript& script, Document& doc, uint32_t frame);
+    bool run_arrived_scripts();
+    bool run_arrived_script(const PendingScript& script);
+    void await_scripts(int64_t budget_ms);
     void run_scripts(Node* node, bool blocking_only = false); // those that the parser waits for, or all
     void open_document(std::unique_ptr<Document> doc, Encoding encoding);
     void show_preview(std::string_view html, Encoding encoding);
@@ -1107,10 +1115,17 @@ private:
         uint32_t js_node_id = 0; // non-zero for async JS HTMLImageElement.src loads
         bool delays_load = true; // the load event of the document; not if loading=lazy
     };
-    struct PendingScriptFetch {
-        uint32_t node_id = 0;
+    // A script that no parser waits for. It runs once it is there; with in_order after those before it in its document
+    struct PendingScript {
+        NodeRef node;
+        uint32_t frame = 0;    // the <iframe>, 0 for the page
+        uint32_t document = 0; // id of its root
         bool is_module = false;
+        bool in_order = false;
         std::string url;
+        int64_t since = 0;
+        uint64_t fetch = 0; // 0 when that has ended
+        std::shared_ptr<const HttpResponse> response = {}; // null if it failed
     };
     struct PendingMediaFetch {
         uint32_t node_id = 0;
@@ -1162,7 +1177,8 @@ private:
     std::unordered_map<uint64_t, PendingImageFetch> _pending_async_images;
     std::unordered_map<uint32_t, uint64_t> _image_loads; // <img> node of a script to its last fetch
     std::unordered_map<uint64_t, std::string> _pending_async_fonts; // URLs
-    std::unordered_map<uint64_t, PendingScriptFetch> _pending_async_scripts;
+    std::vector<PendingScript> _pending_scripts; // as they were inserted
+    bool _runs_arrived_scripts = false;
     std::unordered_map<uint64_t, PendingMediaFetch> _pending_async_media;
     std::unordered_map<uint64_t, std::pair<std::string, std::string>> _pending_async_downloads;
     bool                            _initial_load_done = false;

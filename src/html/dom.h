@@ -570,6 +570,7 @@ struct Document {
         bool is_module;
         bool has_src; // what it had at that time
         std::string src;
+        bool async; // no order with others
     };
     std::vector<InsertedScript> inserted_scripts; // those that did not run yet
     std::vector<std::string> inserted_policies;   // of <meta http-equiv=content-security-policy>, not in force yet
