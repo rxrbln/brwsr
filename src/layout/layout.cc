@@ -4865,11 +4865,19 @@ struct LayoutCtx {
     static AlignItems used_align(AlignItems val, float space, bool turned = false) {
         const AlignItems al = plain_align(val);
         if (is_safe_align(val) && space < 0.0f) return AlignItems::FlexStart;
-        if (al == AlignItems::Start || al == AlignItems::SelfStart) return AlignItems::FlexStart;
-        if (al == AlignItems::End || al == AlignItems::SelfEnd || al == AlignItems::LastBaseline) return AlignItems::FlexEnd;
+        if (al == AlignItems::Start || al == AlignItems::SelfStart || al == AlignItems::Left) return AlignItems::FlexStart;
+        if (al == AlignItems::End || al == AlignItems::SelfEnd || al == AlignItems::LastBaseline || al == AlignItems::Right) return AlignItems::FlexEnd;
         if (turned && al == AlignItems::FlexStart) return AlignItems::FlexEnd;
         if (turned && al == AlignItems::FlexEnd) return AlignItems::FlexStart;
         return al;
+    }
+
+    // For justify-*: FlexStart is the left and FlexEnd the right side here, or Center
+    static AlignItems justify_at(AlignItems val, float space, bool rtl) {
+        const AlignItems side = plain_align(val);
+        const bool named = (side == AlignItems::Left || side == AlignItems::Right) && !(is_safe_align(val) && space < 0.0f);
+        const AlignItems al = used_align(val, space);
+        return named || !rtl || al == AlignItems::Center ? al : al == AlignItems::FlexEnd ? AlignItems::FlexStart : AlignItems::FlexEnd;
     }
 
     // CSS Align 5.3: the space before the first and between all of `n` lines or tracks
@@ -5377,19 +5385,20 @@ struct LayoutCtx {
         std::vector<Placed> placed(plan.items.size());
         for (size_t i = 0; i < placed.size(); ++i) static_cast<GridItem&>(placed[i]) = plan.items[i];
 
-        std::vector<float> col_w, col_x(ncols, content_x);
+        const bool rtl = st.direction == Direction::Rtl;
+        std::vector<float> col_w, col_x(ncols, content_x); // as if the first column were at the left
         float extra_cgap = 0.0f;
         if (sg_cols) {
             col_w = subgrid->col_w;
             // Subgrid's own border & padding eat into outer track edges so internal lines align with parent grid
-            col_w.front() = std::max(0.0f, col_w.front() - (box.pad_l + st.border_left));
-            col_w.back() = std::max(0.0f, col_w.back() - (box.pad_r + st.border_right));
+            col_w.front() = std::max(0.0f, col_w.front() - (rtl ? box.pad_r + st.border_right : box.pad_l + st.border_left));
+            col_w.back() = std::max(0.0f, col_w.back() - (rtl ? box.pad_l + st.border_left : box.pad_r + st.border_right));
         } else {
             col_w = size_grid_columns(st, plan, content_w, content_w, false, 0);
             float free_w = content_w - eff_col_gap * static_cast<float>(ncols - 1);
             for (float w : col_w) free_w -= w;
             float before = 0.0f;
-            share_free_space(used_content(st.justify_content, free_w, ncols, false, false, true), free_w, ncols, before, extra_cgap);
+            share_free_space(used_content(st.justify_content, free_w, ncols, false, rtl, true), free_w, ncols, before, extra_cgap);
             col_x[0] += before;
         }
         for (size_t c = 1; c < ncols; ++c) col_x[c] = col_x[c - 1] + col_w[c - 1] + eff_col_gap + extra_cgap;
@@ -5441,8 +5450,8 @@ struct LayoutCtx {
                 for (size_t c = 0; c < pl.span; ++c) out_sg.col_w.push_back(col_w[pl.col + c]);
                 fit_gap(out_sg.col_w, (eff_col_gap + extra_cgap - out_sg.col_gap) * 0.5f);
                 if (!out_sg.col_w.empty()) {
-                    out_sg.col_w.front() = std::max(0.0f, out_sg.col_w.front() - mar_l);
-                    out_sg.col_w.back() = std::max(0.0f, out_sg.col_w.back() - mar_r);
+                    out_sg.col_w.front() = std::max(0.0f, out_sg.col_w.front() - (rtl ? mar_r : mar_l));
+                    out_sg.col_w.back() = std::max(0.0f, out_sg.col_w.back() - (rtl ? mar_l : mar_r));
                 }
             }
             if (allow_rows && cst.grid_subgrid_rows && pl.row + pl.row_span <= nrows) {
@@ -5670,19 +5679,21 @@ struct LayoutCtx {
             }
             auto& ch = *pl.box;
             AlignItems jal = (own.justify_self != AlignItems::Auto) ? own.justify_self : st.justify_items;
-            float ix = col_x[pl.col] + ch.mar_l;
+            const float cell_x = rtl ? 2.0f * content_x + content_w - col_x[pl.col] - cell_w : col_x[pl.col];
+            float ix = cell_x + ch.mar_l;
             float iw = ch.border_box.w + ch.mar_l + ch.mar_r;
-            jal = used_align(jal, cell_w - iw);
+            const bool by_self = plain_align(jal) == AlignItems::SelfStart || plain_align(jal) == AlignItems::SelfEnd;
+            jal = justify_at(jal, cell_w - iw, by_self ? own.direction == Direction::Rtl : rtl);
             if (own.margin.left.is_auto() && own.margin.right.is_auto() && iw < cell_w) {
-                ix = col_x[pl.col] + (cell_w - iw) * 0.5f;
+                ix = cell_x + (cell_w - iw) * 0.5f;
             } else if (own.margin.left.is_auto() && iw < cell_w) {
-                ix = col_x[pl.col] + (cell_w - iw);
+                ix = cell_x + (cell_w - iw);
             } else if (own.margin.right.is_auto()) {
-                ix = col_x[pl.col] + ch.mar_l;
+                ix = cell_x + ch.mar_l;
             } else if (jal == AlignItems::Center) {
-                ix = col_x[pl.col] + (cell_w - iw) * 0.5f + ch.mar_l;
+                ix = cell_x + (cell_w - iw) * 0.5f + ch.mar_l;
             } else if (jal == AlignItems::FlexEnd) {
-                ix = col_x[pl.col] + (cell_w - iw) + ch.mar_l;
+                ix = cell_x + (cell_w - iw) + ch.mar_l;
             }
 
             float iy = row_y[pl.row] + ch.mar_t + pl.shim;
@@ -5892,12 +5903,13 @@ struct LayoutCtx {
         t.gap_y.assign(g.rows.size() + 1, st.border_collapse ? 0.0f : std::max(0.0f, st.border_spacing_y));
         if (st.border_collapse) { // borders that meet overlap by the narrower one
             std::vector<float> before(n + 1, 0.0f), after(n + 1, 0.0f), above(g.rows.size() + 1, 0.0f), below(g.rows.size() + 1, 0.0f);
-            before[0] = st.border_left; after[n] = st.border_right; above[0] = st.border_top; below[g.rows.size()] = st.border_bottom;
+            const bool rtl = st.direction == Direction::Rtl;
+            before[0] = rtl ? st.border_right : st.border_left; after[n] = rtl ? st.border_left : st.border_right; above[0] = st.border_top; below[g.rows.size()] = st.border_bottom;
             for (const TableCell& c : g.cells) {
                 if (!c.is_explicit) continue;
                 const auto& cs = style_of(c.nodes[0]);
-                after[c.col] = std::max(after[c.col], cs.border_left);
-                before[c.col + c.colspan] = std::max(before[c.col + c.colspan], cs.border_right);
+                after[c.col] = std::max(after[c.col], rtl ? cs.border_right : cs.border_left);
+                before[c.col + c.colspan] = std::max(before[c.col + c.colspan], rtl ? cs.border_left : cs.border_right);
                 below[c.row] = std::max(below[c.row], cs.border_top);
                 above[c.row + c.rowspan] = std::max(above[c.row + c.rowspan], cs.border_bottom);
             }
@@ -6126,7 +6138,10 @@ struct LayoutCtx {
             col_x[c] = x;
             x += col_w[c];
         }
-        const float row_x = col_x[0], row_w = std::max(0.0f, x - row_x);
+        float row_x = col_x[0];
+        const float row_w = std::max(0.0f, x - row_x);
+        const bool rtl = st.direction == Direction::Rtl;
+        if (rtl) row_x = content_x + t.gap_x[ncols];
 
         struct Laid { std::unique_ptr<LayoutBox> box; float w = 0.0f; std::vector<PendingOof> abs, fixed; };
         std::vector<Laid> laid(g.cells.size());
@@ -6256,7 +6271,7 @@ struct LayoutCtx {
                             if (!is_out_of_flow(ch->style)) offset_tree(*ch, 0.0f, dy);
                     }
                 }
-                place_at(*l.box, col_x[c.col], row_y[r]);
+                place_at(*l.box, rtl ? row_x + x - col_x[c.col] - l.w : col_x[c.col], row_y[r]);
                 if (cur_pending_abs) cur_pending_abs->insert(cur_pending_abs->end(), l.abs.begin(), l.abs.end());
                 if (cur_pending_fixed) cur_pending_fixed->insert(cur_pending_fixed->end(), l.fixed.begin(), l.fixed.end());
                 parent->children.push_back(std::move(l.box));
@@ -6339,7 +6354,10 @@ struct LayoutCtx {
         auto lb = layout_element(*it, in.w, -1.0f, 0.0f, 0.0f, ls.width.is_auto());
         if (!lb) return *it;
         const float free_w = in.w - lb->border_box.w - lb->mar_l - lb->mar_r;
-        const float lx = in.x + lb->mar_l + (!ls.margin.left.is_auto() ? 0.0f : ls.margin.right.is_auto() ? free_w * 0.5f : free_w);
+        const bool left = ls.margin.left.is_auto(), right = ls.margin.right.is_auto();
+        const AlignItems al = left || right ? (!left ? AlignItems::FlexStart : right ? AlignItems::Center : AlignItems::FlexEnd)
+                                            : justify_at(ls.justify_self, free_w, box.style->direction == Direction::Rtl);
+        const float lx = in.x + lb->mar_l + (al == AlignItems::Center ? free_w * 0.5f : al == AlignItems::FlexEnd ? free_w : 0.0f);
         place_at(*lb, lx, box.border_box.y + std::max(0.0f, (border - lb->border_box.h) * 0.5f));
         box.frame_top = std::max(0.0f, (lb->border_box.h - border) * 0.5f);
         box.frame_gap_x = lx - box.border_box.x;
@@ -6960,8 +6978,9 @@ struct LayoutCtx {
         } else {
             const AlignItems self = flex ? st.align_self : st.justify_self, items = flex ? ps.align_items : ps.justify_items;
             const AlignItems al = used_align(plain_align(self != AlignItems::Auto ? self : items), 0.0f, flex && ps.flex_wrap == FlexWrap::WrapReverse);
+            const bool named = grid && plain_align(self != AlignItems::Auto ? self : items) >= AlignItems::Left;
             if (al == AlignItems::Center) at = At::Center;
-            else if (al == AlignItems::FlexEnd) at = At::End;
+            else if ((al == AlignItems::FlexEnd) != (!named && ps.direction == Direction::Rtl)) at = At::End;
         }
         if (grid && ps.position != Position::Static && st.position == Position::Absolute) return ref_w;
         const float before = in.x - ref_x, after = ref_x + ref_w - in.x - in.w;
@@ -7235,13 +7254,14 @@ struct LayoutCtx {
                 if (pbox.style->position != Position::Static && ost.position == Position::Absolute) // its padding box is the containing block
                     area = {area.x - pbox.pad_l, area.y - pbox.pad_t, area.w + pbox.pad_l + pbox.pad_r, area.h + pbox.pad_t + pbox.pad_b};
                 if (auto_x) {
-                    const float space = area.w - ob->border_box.w - ob->mar_l - ob->mar_r, at = shift(ost.justify_self, pbox.style->justify_items, space);
-                    nx = area.x + ob->mar_l + (pbox.style->direction == Direction::Rtl ? space - at : at);
+                    const AlignItems al = justify_at(plain_align(ost.justify_self != AlignItems::Auto ? ost.justify_self : pbox.style->justify_items), 0.0f, pbox.style->direction == Direction::Rtl);
+                    nx = area.x + ob->mar_l + shift(al, al, area.w - ob->border_box.w - ob->mar_l - ob->mar_r);
                 }
                 if (auto_y) ny = area.y + ob->mar_t + shift(ost.align_self, pbox.style->align_items, area.h - ob->border_box.h - ob->mar_t - ob->mar_b);
             }
 
             // CSS 2.1 10.3.7 and 10.6.4: automatic margins take the space that is left between both insets
+            const bool rtl = (block ? block->style : pbox.style)->direction == Direction::Rtl;
             const auto place = [](const Length& before, const Length& after, AlignItems self, float space, bool centers) {
                 if (before.is_auto() && after.is_auto()) return centers || space > 0.0f ? space * 0.5f : 0.0f;
                 if (before.is_auto()) return space;
@@ -7251,7 +7271,7 @@ struct LayoutCtx {
             const float w = ob->border_box.w, h = ob->border_box.h;
             if (!ost.left.is_auto()) {
                 nx = ref_x + in_l + ob->mar_l;
-                if (in_x) nx += place(ost.margin.left, ost.margin.right, ost.justify_self, ref_w - in_l - in_r - w - ob->mar_l - ob->mar_r, false);
+                if (in_x) nx += place(ost.margin.left, ost.margin.right, justify_at(plain_align(ost.justify_self), 0.0f, rtl), ref_w - in_l - in_r - w - ob->mar_l - ob->mar_r, false);
             } else if (!ost.right.is_auto()) {
                 nx = ref_x + ref_w - in_r - w - ob->mar_r;
             }
@@ -7261,7 +7281,7 @@ struct LayoutCtx {
             } else if (!ost.bottom.is_auto()) {
                 ny = ref_y + ref_h - in_b - h - ob->mar_b;
             }
-            if (align_x) nx = ob->mar_l + aligned_at(ost.justify_self, ost.anchor->center_x, spot->found, spot->tracks.left, spot->tracks.right, ref_x + in_l, room, w + ob->mar_l + ob->mar_r, spot->anchor.x + spot->anchor.w * 0.5f);
+            if (align_x) nx = ob->mar_l + aligned_at(rtl && plain_align(ost.justify_self) != AlignItems::Auto ? justify_at(plain_align(ost.justify_self), 0.0f, true) : ost.justify_self, ost.anchor->center_x, spot->found, spot->tracks.left, spot->tracks.right, ref_x + in_l, room, w + ob->mar_l + ob->mar_r, spot->anchor.x + spot->anchor.w * 0.5f);
             if (align_y) ny = ob->mar_t + aligned_at(ost.align_self, ost.anchor->center_y, spot->found, spot->tracks.top, spot->tracks.bottom, ref_y + in_t, ref_h - in_t - in_b, h + ob->mar_t + ob->mar_b, spot->anchor.y + spot->anchor.h * 0.5f);
             offset_tree(*ob, nx - ob->border_box.x, ny - ob->border_box.y);
             if (again) break;
@@ -8695,7 +8715,7 @@ Rect LayoutBox::resize_grip(bool& x, bool& y) const {
     constexpr float kGrip = 15.0f;
     const Rect port = padding_box();
     const float w = std::min(kGrip, port.w), h = std::min(kGrip, port.h);
-    return {port.x + port.w - w, port.y + port.h - h, w, h};
+    return {style->direction == Direction::Rtl && !sideways ? port.x : port.x + port.w - w, port.y + port.h - h, w, h};
 }
 
 // The content begins at the right from right to left, and where the items or lines of a flex box are turned round

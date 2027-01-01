@@ -859,7 +859,7 @@ bool Browser::start_resizing(Node* hit, float x, float y) {
         bool wide = false, high = false;
         if (!box || !box->resize_grip(wide, high).contains(px, py)) continue;
         const Rect& size = box->style->box_sizing == BoxSizing::BorderBox ? box->border_box : box->content_box;
-        _resizing = {n, x, y, wide ? size.w : -1.0f, high ? size.h : -1.0f};
+        _resizing = {n, x, y, wide ? size.w : -1.0f, high ? size.h : -1.0f, px < box->border_box.x + box->border_box.w * 0.5f};
         return true;
     }
     return false;
@@ -871,7 +871,7 @@ void Browser::resize_to(float x, float y) {
         const float to = std::max(from + by, std::min(from, 15.0f));
         if (from >= 0.0f) _js.set_inline_style(_resizing.node.get(), prop, std::to_string(std::lround(to)) + "px");
     };
-    set("width", _resizing.w, x - _resizing.x);
+    set("width", _resizing.w, _resizing.left ? _resizing.x - x : x - _resizing.x);
     set("height", _resizing.h, y - _resizing.y);
     _dirty_present = true;
 }
@@ -2226,6 +2226,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             case AlignItems::FlexEnd:      out = "flex-end"; break;
             case AlignItems::Start:        out = "start"; break;
             case AlignItems::End:          out = "end"; break;
+            case AlignItems::Left:         out = "left"; break;
+            case AlignItems::Right:        out = "right"; break;
             case AlignItems::SelfStart:    out = "self-start"; break;
             case AlignItems::SelfEnd:      out = "self-end"; break;
             case AlignItems::Center:       out = "center"; break;

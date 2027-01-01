@@ -1196,6 +1196,7 @@ private:
         NodeRef node;
         float x = 0.0f, y = 0.0f;                    // the pointer at the press, in the page
         float w = 0.0f, h = 0.0f;                    // the size of the style then, below 0 for an axis that stays
+        bool left = false;                           // the grip is at the left
     } _resizing;                                     // by the grip of `resize`
     bool start_resizing(Node* hit, float x, float y);
     void resize_to(float x, float y);

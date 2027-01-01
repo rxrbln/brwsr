@@ -1530,8 +1530,10 @@ bool parse_alignment(std::string_view val, AlignItems other, bool inline_axis, A
     if (is(n, "center")) out = AlignItems::Center;
     else if (is(n, "flex-start")) out = AlignItems::FlexStart;
     else if (is(n, "flex-end")) out = AlignItems::FlexEnd;
-    else if (is(n, "start") || (inline_axis && is(n, "left"))) out = AlignItems::Start;
-    else if (is(n, "end") || (inline_axis && is(n, "right"))) out = AlignItems::End;
+    else if (is(n, "start")) out = AlignItems::Start;
+    else if (is(n, "end")) out = AlignItems::End;
+    else if (inline_axis && is(n, "left")) out = AlignItems::Left;
+    else if (inline_axis && is(n, "right")) out = AlignItems::Right;
     else if (is(n, "self-start")) out = AlignItems::SelfStart;
     else if (is(n, "self-end")) out = AlignItems::SelfEnd;
     else if (n) return false;
@@ -6407,6 +6409,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                         st.margin.left = Length::auto_len();
                         st.margin.right = Length::auto_len();
                     }
+                } else if (tag == "legend") {
+                    parse_alignment(al, AlignItems::Auto, true, st.justify_self);
                 } else if (tag == "div" || tag == "p" || tag == "h1" || tag == "h2" || tag == "h3" ||
                            tag == "h4" || tag == "h5" || tag == "h6" || tag == "td" || tag == "th" ||
                            tag == "tr" || tag == "thead" || tag == "tbody" || tag == "tfoot" ||
@@ -7277,8 +7281,8 @@ constexpr std::string_view kUaCss = R"CSS(
         blockquote, figure { margin-left: 40px; margin-right: 40px; }
         q::before { content: open-quote; }
         q::after { content: close-quote; }
-        dd { margin-left: 40px; }
-        ul, ol, menu, dir { padding-left: 40px; }
+        dd { margin-inline-start: 40px; }
+        ul, ol, menu, dir { padding-inline-start: 40px; }
         :is(ul, ol, menu, dir, dl) :is(ul, ol, menu, dir, dl) { margin-top: 0; margin-bottom: 0; }
         h1 { font-size: 2em; margin: .67em 0; }
         h2 { font-size: 1.5em; margin: .83em 0; }

@@ -1840,13 +1840,13 @@ void test_scrollbar_and_background_values() {
 void test_resize() {
     Browser b(1280, 744, true);
     b.load_html(R"_(<!doctype html><style>body{margin:0}div,textarea{display:block;box-sizing:content-box;margin:0;width:150px;height:60px;padding:5px;border:0}</style>
-        <textarea id=a></textarea><div id=b style="resize:vertical;overflow:auto"></div><div id=c style="resize:both"></div><div id=d style="resize:both;overflow:hidden;box-sizing:border-box;max-width:170px"></div>)_", Url::parse("https://builtin.test/"));
+        <textarea id=a></textarea><div id=b style="resize:vertical;overflow:auto"></div><div id=c style="resize:both"></div><div id=d style="resize:both;overflow:hidden;box-sizing:border-box;max-width:170px"></div><textarea id=e dir=rtl></textarea>)_", Url::parse("https://builtin.test/"));
     b.update();
-    const auto pull = [&](const char* id, int dx, int dy) {
+    const auto pull = [&](const char* id, int dx, int dy, bool left = false) {
         const Rect r = b.layout_root()->find_box(b.document()->get_element_by_id(id))->border_box;
         InputEvent ev{};
         ev.type = EventType::MouseDown;
-        ev.x = static_cast<int>(r.x + r.w) - 4;
+        ev.x = left ? static_cast<int>(r.x) + 4 : static_cast<int>(r.x + r.w) - 4;
         ev.y = static_cast<int>(r.y + r.h + b.chrome_height()) - 4;
         ev.buttons_mask = 1;
         b.handle_event(ev);
@@ -1862,10 +1862,11 @@ void test_resize() {
         b.handle_event(ev);
         b.update();
     };
+    pull("e", -30, 20, true); // its grip is at the left
     for (const char* id : {"d", "c", "b", "a"}) pull(id, 30, 20); // from below, so that the others stay in their places
     std::string out, err;
-    CHECK(b.js_engine().eval("[...'abcd'].map(i=>{const e=document.getElementById(i);return getComputedStyle(e).resize+' '+e.style.width+' '+e.style.height+' '+e.offsetWidth+' '+e.offsetHeight}).join()", &out, &err));
-    CHECK(out == "both 180px 80px 190 90,vertical  80px 160 90,both   160 70,both 180px 80px 170 80");
+    CHECK(b.js_engine().eval("[...'abcde'].map(i=>{const e=document.getElementById(i);return getComputedStyle(e).resize+' '+e.style.width+' '+e.style.height+' '+e.offsetWidth+' '+e.offsetHeight}).join()", &out, &err));
+    CHECK(out == "both 180px 80px 190 90,vertical  80px 160 90,both   160 70,both 180px 80px 170 80,both 180px 80px 190 90");
     if (!out.starts_with("both 180px")) std::fprintf(stderr, "resize: %s %s\n", out.c_str(), err.c_str());
 }
 
@@ -2138,6 +2139,36 @@ void test_static_positions_rtl() {
     const std::string want = "173,203,203,203,193,53,73,203,213,183,203,7,103,123,23,203,33";
     CHECK(out == want);
     if (out != want) std::fprintf(stderr, "static: %s\n  want: %s\n", out.c_str(), want.c_str());
+}
+
+// The first column, item or side is at the right from right to left; places and widths of Chromium
+void test_boxes_right_to_left() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><style>body{margin:0;width:500px;font:16px/20px Arial}div,table{margin:0 0 4px}i{display:block;height:10px;background:#ccc}</style>
+<div dir=rtl style="display:grid;grid-template-columns:100px 50px 1fr;gap:10px"><i></i><i></i><i></i><i style="grid-column:2/4"></i></div>
+<div dir=rtl style="display:grid;grid-template-columns:100px 50px;justify-content:start"><i></i><i style="width:20px"></i><i style="width:20px;justify-self:end"></i><i style="width:20px;justify-self:center"></i></div>
+<div dir=rtl style="display:grid;grid-template-columns:100px 50px;justify-content:end;justify-items:left"><i style="width:20px"></i><i style="width:20px;justify-self:right"></i></div>
+<div dir=rtl style="display:grid;grid-template-columns:100px 50px;justify-content:space-between"><i></i><i style="margin-left:7px"></i></div>
+<div dir=rtl style="display:grid;grid-template-columns:100px 50px"><section style="display:grid;grid-template-columns:subgrid;grid-column:span 2"><i></i><i></i></section></div>
+<div dir=rtl style="display:flex;gap:5px"><i style="width:50px"></i><i style="width:70px;margin-right:auto"></i></div>
+<div dir=rtl style="display:flex;flex-wrap:wrap;justify-content:flex-end"><i style="width:300px"></i><i style="width:250px"></i></div>
+<table dir=rtl style="border-spacing:3px"><caption><i style="width:20px"></i></caption><colgroup><col style="background:red"><col></colgroup><tr><td style="width:50px;padding:0"><i></i><td style="width:80px;padding:0"><i></i><td rowspan=2 style="width:20px;padding:0"><i></i><tr><td colspan=2 style="padding:0"><i></i></table>
+<div dir=rtl style="columns:2;column-gap:20px"><i></i><i></i></div>
+<fieldset dir=rtl style="margin:0"><legend><i style="width:40px"></i></legend><i></i></fieldset><fieldset dir=rtl style="margin:0"><legend align=center><i style="width:40px"></i></legend><i></i></fieldset>
+<div dir=rtl><i style="width:60px"></i><i style="width:60px;margin:auto"></i><i style="width:60px;margin-left:20px"></i><i style="width:600px"></i></div>
+<div dir=rtl style="display:inline-block;width:90px"><i style="float:left;width:10px"></i><i style="width:30px"></i></div>
+<div dir=rtl style="position:relative;height:20px"><i style="position:absolute;left:3px;right:4px;width:20px"></i><i style="position:absolute;left:3px;right:4px;width:20px;justify-self:end"></i><i style="position:absolute;left:3px;right:4px;width:20px;justify-self:left"></i><i style="position:absolute;left:3px;right:4px;width:20px;margin-right:auto"></i></div>
+<div dir=rtl style="position:relative;height:20px;display:grid;justify-items:end"><i style="position:absolute;width:20px"></i><i style="position:absolute;width:20px;justify-self:start"></i><i style="position:absolute;width:20px;justify-self:right"></i><i style="position:absolute;width:20px;justify-self:left"></i></div>
+<div style="display:grid;grid-template-columns:100px 50px"><i dir=rtl style="width:20px;justify-self:self-start"></i><i dir=rtl style="width:20px;justify-self:start"></i></div>
+<div dir=rtl style="display:grid;grid-template-columns:100px 50px"><section style="display:grid;grid-template-columns:subgrid;grid-column:span 2;padding:0 7px 0 3px"><i></i><i></i></section></div>
+<fieldset dir=rtl style="margin:0"><legend align=left><i style="width:40px"></i></legend><i></i></fieldset><fieldset style="margin:0"><legend align=right><i style="width:40px"></i></legend><i></i></fieldset><fieldset style="margin:0"><legend style="margin-left:auto"><i style="width:40px"></i></legend><i></i></fieldset>
+<ol dir=rtl><li><i></i></ol><dl dir=rtl><dd><i></i></dl>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('i,td,caption,legend')].map(e=>{const r=e.getBoundingClientRect();return Math.round(r.x)+'+'+Math.round(r.width)}).join(' ')", &out, &err));
+    const std::string want = "400+100 340+50 0+330 0+390 400+100 380+20 400+20 365+20 50+20 30+20 400+100 7+43 400+100 350+50 450+50 0+70 0+300 0+250 0+162 71+20 109+50 109+50 26+80 26+80 3+20 3+20 26+133 26+133 260+240 0+240 442+44 444+40 14+472 228+44 230+40 14+472 440+60 220+60 440+60 -100+600 0+10 60+30 476+20 3+20 3+20 3+20 0+20 480+20 480+20 0+20 80+20 100+20 400+93 353+47 14+44 16+40 14+472 442+44 444+40 14+472 442+44 444+40 14+472 0+460 0+460";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "boxes: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
 }
 
 // Every way to change a style starts a transition; going back or hiding the element ends it
@@ -9802,6 +9833,7 @@ void run_css_tests() {
     test_rtl_overflow();
     test_line_order();
     test_static_positions_rtl();
+    test_boxes_right_to_left();
     test_text_direction();
     test_space_kerning();
     test_anchors();

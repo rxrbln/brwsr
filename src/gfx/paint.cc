@@ -367,12 +367,13 @@ void paint_resize_grip(const LayoutBox& box, std::vector<DrawCmd>& out, float op
     if (grip.empty() || op <= 0.001f) return;
     const Rect b = box.border_box;
     DisplayList::push_clip_into(out, b, box.style->resolve_border_radii(b.w, b.h));
+    const bool left = grip.x + grip.w * 0.5f < b.x + b.w * 0.5f;
     const float right = grip.x + grip.w - 2.0f, bottom = grip.y + grip.h - 2.0f;
     for (const int length : {8, 4}) {
         for (int i = 0; i < length; ++i) {
-            const float px = right - static_cast<float>(i), py = bottom - static_cast<float>(length - 1 - i);
-            DisplayList::fill_rect_into(out, {px - 1.0f, py - 1.0f, 1.0f, 1.0f}, Color::rgba(0, 0, 0, 153), 0.0f, op);
-            DisplayList::fill_rect_into(out, {px, py - 1.0f, 1.0f, 1.0f}, Color::rgba(255, 255, 255, 153), 0.0f, op);
+            const float px = left ? grip.x + 2.0f + static_cast<float>(i) : right - static_cast<float>(i), py = bottom - static_cast<float>(length - 1 - i);
+            DisplayList::fill_rect_into(out, {left ? px : px - 1.0f, py - 1.0f, 1.0f, 1.0f}, Color::rgba(0, 0, 0, 153), 0.0f, op);
+            DisplayList::fill_rect_into(out, {left ? px - 1.0f : px, py - 1.0f, 1.0f, 1.0f}, Color::rgba(255, 255, 255, 153), 0.0f, op);
         }
     }
     DisplayList::pop_clip_into(out);
