@@ -41,6 +41,10 @@ public:
 
     bool in_foreign_content() const; // where CDATA sections exist
 
+    // Around scripts, which may destroy elements that are still open
+    void hold();
+    void resume();
+
 private:
     enum class Mode : uint8_t {
         Initial, BeforeHtml, BeforeHead, InHead, InHeadNoscript, AfterHead, InBody, InTable, InCaption, InColumnGroup,
@@ -61,6 +65,11 @@ private:
     struct Formatting {
         Node* node; // null: a marker
         Tag tag;
+    };
+    struct Held {
+        const Node* was; // never read through
+        NodeRef now;
+        std::string name;
     };
     struct Start {
         std::unique_ptr<Node> element;
@@ -145,6 +154,8 @@ private:
     std::vector<Formatting> formatting;
     std::vector<Mode> template_modes;
     std::vector<std::pair<std::unique_ptr<Node>, Node*>> shadow_templates; // with the root that gets their content
+    std::vector<Held> held;
+    std::vector<std::unique_ptr<Node>> stand_ins; // for destroyed ones: what is parsed into them is in no document
     std::string table_text;
     bool has_table_text = false;
 };

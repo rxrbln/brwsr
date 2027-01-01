@@ -6,6 +6,7 @@
 
 #include "html/dom.h"
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -15,6 +16,46 @@ namespace brwsr {
 std::string decode_html_entities(std::string_view input);
 // With `scripting` the content of <noscript> is text
 std::unique_ptr<Document> parse_html(std::string_view html, bool scripting = false);
+
+// Reads a document up to the end of each script, as scripts must not see what comes after them (HTML 13.2.6.4.8)
+class DocumentParser {
+public:
+    DocumentParser(Document& doc, std::string html, bool scripting);
+    ~DocumentParser();
+    DocumentParser(const DocumentParser&) = delete;
+    DocumentParser& operator=(const DocumentParser&) = delete;
+
+    // Reads on. True after a script that the document has noted in inserted_scripts; false at the end, where the document is complete
+    bool next();
+
+    // While a script of the markup runs, document.write() adds to the text behind it
+    class ScriptRun {
+    public:
+        explicit ScriptRun(DocumentParser& p) : _p(p), _behind(p._behind) { p._behind = p._text.size() - p._pos; }
+        ~ScriptRun() { _p._behind = _behind; }
+        ScriptRun(const ScriptRun&) = delete;
+        ScriptRun& operator=(const ScriptRun&) = delete;
+    private:
+        DocumentParser& _p;
+        size_t _behind;
+    };
+    bool takes_text() const { return _behind != kNowhere; }
+    void write(std::string_view text);
+    // Reads what was written so far, without what is not complete yet. True after a script, as next()
+    bool next_written();
+
+private:
+    static constexpr size_t kNowhere = static_cast<size_t>(-1);
+    bool read(size_t end);
+
+    struct State;
+    std::unique_ptr<State> _state;
+    std::string _text;
+    size_t _pos = 0;
+    size_t _behind = kNowhere; // how much of the text comes after the place for document.write()
+    bool _done = false;
+};
+
 // Replaces the content of `container` by what `html` is inside of `context`, by default the container itself
 void parse_html_fragment(Document& doc, Node* container, std::string_view html, const Node* context = nullptr, bool scripting = false);
 // Elements nest as written. Names are in lower case here, too

@@ -6,6 +6,7 @@
 #include "core/str.h"
 
 #include <algorithm>
+#include <unordered_map>
 
 namespace brwsr {
 
@@ -1263,6 +1264,33 @@ void TreeBuilder::end_template() {
     clear_formatting();
     template_modes.pop_back();
     reset_mode();
+}
+
+void TreeBuilder::hold() {
+    held.clear();
+    const auto keep = [&](const Node* n) { if (n) held.push_back({n, NodeRef(n), n->tag}); };
+    for (const Open& o : open) keep(o.node);
+    for (const Formatting& f : formatting) keep(f.node);
+    for (const auto& t : shadow_templates) keep(t.second);
+    keep(head);
+    keep(form);
+}
+
+void TreeBuilder::resume() {
+    std::unordered_map<const Node*, Node*> gone;
+    for (const Held& h : held) {
+        if (h.now || gone.contains(h.was)) continue;
+        stand_ins.push_back(doc.create_element(h.name));
+        gone.emplace(h.was, stand_ins.back().get());
+    }
+    held.clear();
+    if (gone.empty()) return;
+    const auto renew = [&](Node*& n) { if (const auto it = gone.find(n); it != gone.end()) n = it->second; };
+    for (Open& o : open) renew(o.node);
+    for (Formatting& f : formatting) renew(f.node);
+    for (auto& t : shadow_templates) renew(t.second);
+    renew(head);
+    if (gone.contains(form)) form = nullptr;
 }
 
 void TreeBuilder::end() {

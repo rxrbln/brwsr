@@ -124,8 +124,58 @@ struct HtmlParser {
         return storage;
     }
 
-    void run() {
+    bool stops = false;   // after scripts that the document noted
+    bool partial = false; // more text may come behind src
+    bool measuring = false; // read_text() only looks for the end
+
+    // With `partial`, whether the token at pos ends before the end of src
+    bool complete() {
+        const std::string_view rest = src.substr(pos);
+        if (rest[0] != '<') return true;
+        if (rest.size() < 2) return false;
+        if (rest[1] == '!' || rest[1] == '?') {
+            if (rest.starts_with("<!--")) return rest.starts_with("<!-->") || rest.starts_with("<!--->") || rest.find("-->", 4) != std::string_view::npos || rest.find("--!>", 4) != std::string_view::npos;
+            if (rest.starts_with("<![CDATA[") && tree.in_foreign_content()) return rest.find("]]>") != std::string_view::npos;
+            return rest.find('>') != std::string_view::npos;
+        }
+        const bool end_tag = rest[1] == '/';
+        if (!end_tag && !is_ascii_alpha(rest[1])) return true;
+        const size_t from = pos, name = pos + (end_tag ? 2 : 1);
+        pos = name;
+        while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>' && src[pos] != '/') ++pos;
+        const std::string tag = ascii_lower(src.substr(name, pos - name));
+        bool self_closing = false;
+        bool whole = read_attributes(nullptr, self_closing);
+        if (whole && !end_tag && !tree.in_foreign_content()) { // the text of these comes with them
+            for (const std::string_view raw : {"script", "style", "title", "textarea", "xmp", "iframe", "noembed", "noframes", "noscript", "plaintext"}) {
+                if (tag != raw || (raw == "noscript" && !scripting)) continue;
+                measuring = true;
+                whole = read_text(raw == "plaintext" ? TreeBuilder::Text::Plaintext : raw == "script" ? TreeBuilder::Text::Script : TreeBuilder::Text::Rawtext, tag);
+                measuring = false;
+            }
+        }
+        pos = from;
+        return whole;
+    }
+
+    // A character reference or a line end at the end of src may go on
+    static std::string_view without_open_end(std::string_view text) {
+        if (const size_t amp = text.rfind('&'); amp != std::string_view::npos && text.size() - amp < 40 && text.find(';', amp) == std::string_view::npos) text = text.substr(0, amp);
+        if (text.ends_with('\r')) text.remove_suffix(1);
+        return text;
+    }
+
+    // True after a script
+    bool run() {
+        const size_t noted = doc.inserted_scripts.size();
+        bool ended_script = false;
         while (pos < src.size()) {
+            if (stops && std::exchange(ended_script, false) && doc.inserted_scripts.size() > noted) return true;
+            if (partial && !complete()) return false;
+            if (stops && src[pos] == '<') {
+                const std::string_view name = src.substr(pos + (src.substr(pos, 2) == "</" ? 2 : 1), 6);
+                ended_script = ascii_ieq(name, "script"); // a start tag was read with its text
+            }
             if (src[pos] == '<') {
                 if (pos + 4 <= src.size() && src.substr(pos, 4) == "<!--") {
                     parse_comment();
@@ -165,6 +215,11 @@ struct HtmlParser {
 #endif
                 pos = lt == std::string_view::npos ? src.size() : start + lt;
                 auto text = src.substr(start, pos - start);
+                if (partial && pos == src.size()) {
+                    text = without_open_end(text);
+                    pos = start + text.size();
+                    if (text.empty()) return false;
+                }
                 if (text.size() == 1 && text.front() != '&') {
                     append_text(text.front() == '\r' ? std::string_view("\n") : text);
                 } else {
@@ -175,6 +230,7 @@ struct HtmlParser {
                 }
             }
         }
+        return ended_script && doc.inserted_scripts.size() > noted;
     }
 
     bool tokens() const {
@@ -486,9 +542,9 @@ struct HtmlParser {
 
     static constexpr size_t kMaxXmlDepth = 512; // deeper elements become siblings
 
-    // The content of an element that has no tags inside. Without the name of an end tag it has no end
-    void read_text(TreeBuilder::Text kind, std::string_view tag) {
-        if (kind == TreeBuilder::Text::Data) return;
+    // The content of an element that has no tags inside. Without the name of an end tag it has no end. False if the end is missing
+    bool read_text(TreeBuilder::Text kind, std::string_view tag) {
+        if (kind == TreeBuilder::Text::Data) return true;
         size_t start = pos;
         char close_pat[16];
         size_t cplen = 0;
@@ -535,16 +591,17 @@ struct HtmlParser {
                     finish_text(kind, src.substr(start, pos - start));
                     pos = after;
                     bool self_closing = false;
-                    read_attributes(nullptr, self_closing);
-                    return;
+                    return read_attributes(nullptr, self_closing);
                 }
             }
             ++pos;
         }
         finish_text(kind, src.substr(start));
+        return false;
     }
 
     void finish_text(TreeBuilder::Text kind, std::string_view text) {
+        if (measuring) return;
         std::string lines;
         text = normalize_lines(text, lines);
         if (kind == TreeBuilder::Text::Rcdata) tree.raw_text(decode_html_entities(text));
@@ -672,6 +729,43 @@ std::unique_ptr<Document> parse_html(std::string_view html, bool scripting) {
     parser.tree.end();
     return doc;
 }
+
+struct DocumentParser::State {
+    HtmlParser parser;
+};
+
+DocumentParser::DocumentParser(Document& doc, std::string html, bool scripting)
+    : _state(new State{{.doc = doc, .src = {}, .scripting = scripting}}), _text(std::move(html)) {
+    doc.quirks = true; // until a doctype says otherwise
+    _state->parser.stops = true;
+    _state->parser.tree.start_document();
+}
+
+DocumentParser::~DocumentParser() = default;
+
+bool DocumentParser::read(size_t end) {
+    HtmlParser& p = _state->parser;
+    p.tree.resume();
+    p.src = std::string_view(_text).substr(0, end);
+    p.pos = _pos;
+    p.partial = end < _text.size() || takes_text();
+    const bool script = p.run();
+    _pos = p.pos;
+    if (!script && !p.partial && !_done) {
+        _done = true;
+        p.tree.end();
+    }
+    p.tree.hold();
+    return script;
+}
+
+bool DocumentParser::next() { return !_done && read(_text.size()); }
+
+void DocumentParser::write(std::string_view text) {
+    if (takes_text()) _text.insert(_text.size() - _behind, text);
+}
+
+bool DocumentParser::next_written() { return takes_text() && !_done && read(_text.size() - _behind); }
 
 void parse_html_fragment(Document& doc, Node* container, std::string_view html, const Node* context, bool scripting) {
     if (!container) return;

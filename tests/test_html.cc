@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <utility>
 
 void record_test_result(bool ok, const char* file, int line, const char* expr);
 void run_html_tests();
@@ -61,6 +63,87 @@ void test_trees() {
     CHECK(body("<select><option>1<option>2<optgroup><option>3</select>4", "<select><option>1</><option>2</><optgroup><option>3</></></>4"));
     CHECK(body("<plaintext>a</plaintext><b>", "<plaintext>a</plaintext><b></>"));
     CHECK(body("<image src=a>", "<img></>"));
+}
+
+// What a document shows at each of its scripts; `write` may add text there
+template <class F>
+std::string at_scripts(const char* html, F write) {
+    Document doc;
+    DocumentParser parser(doc, html, true);
+    std::string out;
+    const auto run = [&](const auto& self) -> void { // the scripts that were noted, each may write more of them
+        for (const auto& s : std::exchange(doc.inserted_scripts, {})) {
+            const DocumentParser::ScriptRun running(parser);
+            out += dump(*doc.root) + "|";
+            write(parser, s.node ? s.node->text_content() : std::string());
+            while (parser.next_written()) self(self);
+        }
+    };
+    while (parser.next()) run(run);
+    return out + dump(*doc.root);
+}
+
+void test_stops_at_scripts() {
+    const auto nothing = [](DocumentParser&, const std::string&) {};
+    CHECK(same(at_scripts("<p>a<script>1</script>b<script src=x></script><div>c", nothing),
+               "<html><head></><body><p>a<script>1</></></></>|<html><head></><body><p>a<script>1</>b<script></></></></>|<html><head></><body><p>a<script>1</>b<script></></><div>c</></></>"));
+    CHECK(same(at_scripts("<script type=text/x>1</script>a<script>2</script>", nothing),
+               "<html><head><script>1</></><body>a<script>2</></></>|<html><head><script>1</></><body>a<script>2</></></>"));
+    // Written text belongs directly behind its script, also an element that it only begins
+    CHECK(same(at_scripts("<p>a<script>1</script>b</p>c", [](DocumentParser& p, const std::string&) { p.write("<i>x"); p.write("y</i><b>"); }),
+               "<html><head></><body><p>a<script>1</></></></>|<html><head></><body><p>a<script>1</><i>xy</><b>b</></><b>c</></></>"));
+    // A script that is written runs at once, and what it writes comes before the rest of the outer text
+    CHECK(same(at_scripts("<body><script>1</script>z", [](DocumentParser& p, const std::string& code) {
+                   if (code == "1") p.write("<script>2</script>c"), p.write("d");
+                   if (code == "2") p.write("b");
+               }),
+               "<html><head></><body><script>1</></></>|<html><head></><body><script>1</><script>2</></></>|<html><head></><body><script>1</><script>2</>bcdz</></>"));
+    // Nothing is taken when no script runs
+    Document doc;
+    DocumentParser idle(doc, "a", true);
+    idle.write("b");
+    CHECK(!idle.takes_text() && !idle.next_written() && !idle.next() && !idle.next() && same(dump(*doc.root), "<html><head></><body>a</></>"));
+}
+
+// The tree does not depend on how the text is cut into pieces
+void test_written_by_characters() {
+    for (const std::string text : {"<!--a--b-->x<!-->y<!doctype html><p class='a>b' id=\"c\">d</p  >e", "a&amp;b &notit; &#x41;&#66 c\r\nd\re", "<table><tr><td>1<div>2</table>3<b>4<p>5</b>6",
+                                   "<title>a<b></title ><style>p{}</style><textarea>\n<i></textarea>x", "<svg><title>a<b>c</b></title><![CDATA[x]]y]]></svg><noscript><p></noscript>z",
+                                   "<script>if (a<b) '<!--<script></script>-->'</script>t", "a<b", "x</", "<div a", "&am", "<1><?pi?></>q</ r>s"}) {
+        const std::string whole = "<body><script>0</script>" + text;
+        std::string last;
+        for (const bool rest : {false, true}) {
+            Document doc;
+            DocumentParser parser(doc, rest ? "<body><script>0</script>" + text.substr(text.size() / 2) : "<body><script>0</script>", true);
+            CHECK(parser.next());
+            {
+                const DocumentParser::ScriptRun running(parser);
+                for (const char c : rest ? text.substr(0, text.size() / 2) : text) {
+                    parser.write(std::string_view(&c, 1));
+                    while (parser.next_written()) {}
+                }
+            }
+            while (parser.next()) {}
+            CHECK(same(dump(*doc.root), dump(*parse_html(whole, true)->root).c_str()));
+        }
+    }
+}
+
+// Scripts may remove what is still open; it is parsed on into it, outside of the document
+void test_open_elements_removed() {
+    Document doc;
+    DocumentParser parser(doc, "<body><div id=a><form><p><b><script>1</script>lost<input></p>lost</div>kept<i>x</i>", true);
+    CHECK(parser.next());
+    Node* body = doc.body();
+    body->remove_child(body->children.front().get());
+    while (parser.next()) {}
+    CHECK(same(dump(*doc.root), "<html><head></><body><b>kept<i>x</></></></>"));
+    Document bare;
+    DocumentParser all(bare, "<p>a<script>1</script>b", true);
+    CHECK(all.next());
+    bare.root->clear_children();
+    while (all.next()) {}
+    CHECK(bare.root->children.empty());
 }
 
 void test_tables() {
@@ -182,6 +265,9 @@ void test_table_interfaces() {
 
 void run_html_tests() {
     test_trees();
+    test_stops_at_scripts();
+    test_written_by_characters();
+    test_open_elements_removed();
     test_tables();
     test_foreign_content();
     test_noscript();
