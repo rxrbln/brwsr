@@ -402,7 +402,8 @@ const std::vector<std::string_view>& computed_longhands() {
             "background-color", "background-image", "background-origin", "background-position", "background-repeat", "background-size", "block-size", "border-block-end-color",
             "border-block-end-style", "border-block-end-width", "border-block-start-color", "border-block-start-style", "border-block-start-width", "border-bottom-color",
             "border-bottom-left-radius", "border-bottom-right-radius", "border-bottom-style", "border-bottom-width", "border-collapse", "border-end-end-radius",
-            "border-end-start-radius", "border-inline-end-color", "border-inline-end-style", "border-inline-end-width", "border-inline-start-color", "border-inline-start-style",
+            "border-end-start-radius", "border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source", "border-image-width",
+            "border-inline-end-color", "border-inline-end-style", "border-inline-end-width", "border-inline-start-color", "border-inline-start-style",
             "border-inline-start-width", "border-left-color", "border-left-style", "border-left-width", "border-right-color", "border-right-style", "border-right-width",
             "border-spacing", "border-start-end-radius", "border-start-start-radius", "border-top-color", "border-top-left-radius", "border-top-right-radius", "border-top-style",
             "border-top-width", "bottom", "box-shadow", "box-sizing", "break-inside", "caption-side", "clear", "clip", "clip-path", "color", "color-scheme", "column-count", "column-gap",
@@ -421,7 +422,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "scroll-padding-block-start", "scroll-padding-inline-end", "scroll-padding-inline-start", "scrollbar-width", "tab-size", "table-layout", "text-align",
             "text-align-last", "text-decoration-color", "text-decoration-line", "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-indent", "text-overflow", "text-shadow", "text-transform", "text-wrap-mode", "text-wrap-style", "top",
             "transform", "transform-origin", "transform-style", "transition-delay", "transition-duration", "transition-property", "transition-timing-function", "translate",
-            "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "word-spacing", "writing-mode", "z-index", "-webkit-line-clamp", "-webkit-text-fill-color",
+            "vertical-align", "visibility", "white-space-collapse", "width", "will-change", "word-break", "word-spacing", "writing-mode", "z-index", "-webkit-border-image", "-webkit-line-clamp", "-webkit-text-fill-color",
             "-webkit-text-stroke-color", "-webkit-text-stroke-width"};
         add_text_properties(v);
         // What the cascade keeps as text comes in between

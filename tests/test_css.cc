@@ -8027,6 +8027,30 @@ void test_missing_pictures() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// getComputedStyle() has the properties of border images
+void test_border_image_names() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>div{border:5px solid;width:50px;font-size:20px}</style>
+<div></div><div style="border-image:url(a.png) 30"></div><div style="border-image:linear-gradient(red,blue) 30% 10 fill / 2 10px auto 20% / 1em 2 round space"></div><div style="border-image-slice:10% 20%;border-image-width:3px 4px 3px 4px;border-image-outset:1 2 1;border-image-repeat:round round"></div>
+<div style="border-radius:10px / 20px"></div><div style="border-radius:10px 1em 5% 0 / 20px 2px"></div><div style="border-top-left-radius:3px 7px"></div><div style="border-radius:4px 5px"></div><div style="border-image:none"></div><div style="border-image-source:url(x.png);border-image-width:auto"></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div')].map((d,i)=>{const s=getComputedStyle(d);return i+' '+['border-image','border-image-source','border-image-slice','border-image-width','border-image-outset','border-image-repeat','border-radius','border-top-left-radius','border-top-right-radius','border-bottom-right-radius','border-bottom-left-radius'].map(p=>s.getPropertyValue(p).replace('https://css.test/','')).join(' | ')}).join('\n')+'\n'+[...getComputedStyle(document.body)].filter(p=>/border-image/.test(p)))_", &got, &e);
+    const std::string_view want = R"_(0 none | none | 100% | 1 | 0 | stretch | 0px | 0px | 0px | 0px | 0px
+1 url("a.png") 30 / 1 / 0 stretch | url("a.png") | 30 | 1 | 0 | stretch | 0px | 0px | 0px | 0px | 0px
+2 linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 30% 10 fill / 2 10px auto 20% / 20px 2 round space | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | 30% 10 fill | 2 10px auto 20% | 20px 2 | round space | 0px | 0px | 0px | 0px | 0px
+3 none | none | 10% 20% | 3px 4px | 1 2 | round | 0px | 0px | 0px | 0px | 0px
+4 none | none | 100% | 1 | 0 | stretch | 10px / 20px | 10px 20px | 10px 20px | 10px 20px | 10px 20px
+5 none | none | 100% | 1 | 0 | stretch | 10px 20px 5% 0px / 20px 2px | 10px 20px | 20px 2px | 5% 20px | 0px 2px
+6 none | none | 100% | 1 | 0 | stretch | 3px 0px 0px / 7px 0px 0px | 3px 7px | 0px | 0px | 0px
+7 none | none | 100% | 1 | 0 | stretch | 4px 5px | 4px | 5px | 4px | 5px
+8 none | none | 100% | 1 | 0 | stretch | 0px | 0px | 0px | 0px | 0px
+9 url("x.png") 100% / auto / 0 stretch | url("x.png") | 100% | auto | 0 | stretch | 0px | 0px | 0px | 0px | 0px
+border-image-outset,border-image-repeat,border-image-slice,border-image-source,border-image-width,-webkit-border-image)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Very many, very narrow and very low columns
 void test_extreme_columns() {
     Browser b(1280, 744, true);
@@ -8358,6 +8382,7 @@ void run_css_tests() {
     test_widths_by_content();
     test_empty_button_baseline();
     test_extreme_columns();
+    test_border_image_names();
     test_missing_pictures();
     test_check_box_sizes();
     test_hidden_overflow_baselines();
