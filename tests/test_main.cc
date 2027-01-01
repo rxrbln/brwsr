@@ -2125,7 +2125,7 @@ void test_rivr_media_jit_and_binary_streaming() {
         CHECK(b.js_engine().eval("window.__fetchAb", &s) && s == "0,1,127,128,254,255");
         CHECK(b.js_engine().eval("window.__stream", &s) && s == "false:0,1,127,128,254,255");
         CHECK(b.js_engine().eval("window.__xhrAb", &s) && s == "0,1,127,128,254,255");
-        CHECK(b.js_engine().eval("window.__mseCodecs", &s) && s == "true,true,false,true,true");
+        CHECK(b.js_engine().eval("window.__mseCodecs", &s) && s == "true,true,false,true,false");
     }
 
     // 3. End-to-end dual-track MSE playback in MediaElementPlayer with rivr JIT DSP active:
@@ -10726,7 +10726,7 @@ static void test_web_audio_dsp_and_mse_streaming() {
 
         std::string s;
         CHECK(b.js_engine().eval("window.__sup", &s) &&
-              s == "true,true,true,true,true,true,false,false");
+              s == "true,true,false,true,true,true,false,false");
         CHECK(b.js_engine().eval("window.__reenterThrew", &s) && s == "true");
         CHECK(b.js_engine().eval("window.__after1", &s) && s == "4|1|0-100");
         CHECK(b.js_engine().eval("window.__after2", &s) && s == "4|1|0-200");

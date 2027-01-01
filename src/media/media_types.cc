@@ -20,7 +20,8 @@ constexpr Decoder kDecoders[] = {
     {CodecId::Vp8, true, false},   // key frames only
     {CodecId::Vp9, true, true},
     {CodecId::Av1, true, false},   // no inter frames
-    {CodecId::Aac, false, true},   {CodecId::Opus, false, true}, {CodecId::Flac, false, true},
+    {CodecId::Aac, false, true},   {CodecId::Flac, false, true},
+    {CodecId::Opus, false, false}, // fullband stereo clips even a low-level sine wave
     {CodecId::Mp3, false, true},   {CodecId::PcmS16LE, false, true},
 };
 
