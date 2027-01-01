@@ -117,17 +117,21 @@ inline bool is_generic_font_name(std::string_view name, FontFamily& out) {
 }
 
 // Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
+// What font-synthesis turns off
+inline constexpr uint8_t kSynthWeight = 1, kSynthStyle = 2, kSynthSmallCaps = 4;
+
 struct FontFamilyList {
     std::vector<std::string> names; // lowercased, unquoted family names in CSS priority order
     bool generic = false;           // a generic family follows them
     uint32_t hash = 0;              // non-zero FNV-1a hash of `names`
     bool ligatures = true;          // off for spaced letters, so that each keeps its place
+    uint8_t no_synthesis = 0;       // kSynth...
     uint32_t scope = 0;             // the <iframe> whose @font-face rules count, 0 for the page
     std::string text;               // computed value of font-family
 
     bool empty() const noexcept { return names.empty(); }
     bool operator==(const FontFamilyList& o) const noexcept {
-        return hash == o.hash && ligatures == o.ligatures && scope == o.scope && names == o.names;
+        return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && scope == o.scope && names == o.names;
     }
     bool operator!=(const FontFamilyList& o) const noexcept { return !(*this == o); }
 };
@@ -703,6 +707,7 @@ struct ComputedStyle {
     int           line_clamp = 0;
     bool          clamps_lines = false; // in a vertical -webkit-box
     float         letter_spacing = 0.0f;
+    uint8_t       no_synthesis = 0; // kSynth...
     uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
     OverflowWrap  overflow_wrap = OverflowWrap::Normal;
@@ -819,6 +824,9 @@ bool replace_vars(std::string_view val, const CustomPropMap* props, std::string&
 
 // CSS Color Adjustment 1 §2.1: the value as it is serialized, empty if invalid
 std::string color_scheme_text(std::string_view val);
+// CSS Fonts 4 §7.6: the shorthand from and to what is off
+bool parse_font_synthesis(std::string_view val, uint8_t& off);
+std::string font_synthesis_text(uint8_t off);
 
 inline constexpr Color kPlaceholderColor = Color::rgb(117, 117, 117);
 

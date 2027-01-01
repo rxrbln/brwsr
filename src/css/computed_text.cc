@@ -340,6 +340,10 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     if (prop == "text-fill-color") return css_color_text(st.color);
     if (prop == "list-style-position") return st.list_style_inside ? "inside" : "outside";
     if (prop == "font-variant-ligatures") return st.no_ligatures & 1 ? "none" : "normal";
+    if (prop == "font-synthesis") return font_synthesis_text(st.no_synthesis);
+    if (prop == "font-synthesis-weight") return st.no_synthesis & kSynthWeight ? "none" : "auto";
+    if (prop == "font-synthesis-style") return st.no_synthesis & kSynthStyle ? "none" : "auto";
+    if (prop == "font-synthesis-small-caps") return st.no_synthesis & kSynthSmallCaps ? "none" : "auto";
     if (prop == "word-break") {
         static constexpr const char* kNames[] = {"normal", "keep-all", "break-all", "break-word"};
         return kNames[static_cast<size_t>(st.word_break)];

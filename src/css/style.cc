@@ -1653,6 +1653,10 @@ void copy_corners(ComputedStyle& st, const ComputedStyle& from, PropId pid) {
     st.corners.set(c);
 }
 
+uint8_t synthesis_bit(PropId pid) {
+    return pid == PropId::FontSynthesisWeight ? kSynthWeight : pid == PropId::FontSynthesisStyle ? kSynthStyle : kSynthSmallCaps;
+}
+
 // Of the value or, without one, by the <meta> of the page. Light where both are allowed, as the user prefers that
 bool uses_dark(const std::string* scheme, bool page) {
     if (!scheme) return page;
@@ -1938,6 +1942,12 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::LetterSpacing: inherit(&S::letter_spacing); break;
     case PropId::FontVariant:
     case PropId::FontFeatureSettings: inherit(&S::no_ligatures); break;
+    case PropId::FontSynthesis: inherit(&S::no_synthesis); break;
+    case PropId::FontSynthesisWeight: case PropId::FontSynthesisStyle: case PropId::FontSynthesisSmallCaps: {
+        const uint8_t bit = synthesis_bit(pid), from = inh_src.no_synthesis;
+        st.no_synthesis = static_cast<uint8_t>((st.no_synthesis & ~bit) | (from & bit));
+        break;
+    }
     case PropId::WordBreak: inherit(&S::word_break); break;
     case PropId::OverflowWrap: inherit(&S::overflow_wrap); break;
     case PropId::VerticalAlign: reset(&S::vertical_align, &S::vertical_align_len); break;
@@ -2746,9 +2756,10 @@ void finalize_line_height(ComputedStyle& s) {
 // CSS Text 3 §8.2: no common ligatures between spaced letters
 void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     const bool on = s.no_ligatures == 0 && s.letter_spacing == 0.0f;
-    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->scope == env.frame)) return;
+    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->no_synthesis == s.no_synthesis && s.font_families->scope == env.frame)) return;
     auto list = std::make_shared<FontFamilyList>(*s.font_families);
     list->ligatures = on;
+    list->no_synthesis = s.no_synthesis;
     list->scope = env.frame;
     s.font_families = std::move(list);
 }
@@ -2958,6 +2969,11 @@ bool known_keyword(PropId pid, std::string_view val) {
         return has_plain_number(val) || (parse_length(val, l) && !l.is_auto() && !l.is_intrinsic());
     }
     case PropId::ColorScheme: return !color_scheme_text(val).empty();
+    case PropId::FontSynthesis: {
+        uint8_t off;
+        return parse_font_synthesis(val, off);
+    }
+    case PropId::FontSynthesisWeight: case PropId::FontSynthesisStyle: case PropId::FontSynthesisSmallCaps: return any({"auto", "none"});
     case PropId::TextBox: case PropId::TextBoxTrim: case PropId::TextBoxEdge: {
         uint8_t trim;
         TextBoxEdge edge;
@@ -4222,6 +4238,18 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         const auto words = split_css_tokens(val);
         auto has = [&](std::string_view w) { return std::any_of(words.begin(), words.end(), [&](std::string_view t) { return ascii_ieq(t, w); }); };
         st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 2u) | (has("none") || has("no-common-ligatures") ? 1u : 0u));
+        break;
+    }
+    case PropId::FontSynthesis: {
+        uint8_t off;
+        if (parse_font_synthesis(val, off)) st.no_synthesis = off;
+        break;
+    }
+    case PropId::FontSynthesisWeight:
+    case PropId::FontSynthesisStyle:
+    case PropId::FontSynthesisSmallCaps: {
+        const uint8_t bit = synthesis_bit(pid);
+        st.no_synthesis = static_cast<uint8_t>((st.no_synthesis & ~bit) | (ascii_ieq(val, "none") ? bit : 0));
         break;
     }
     case PropId::FontFeatureSettings: {
@@ -6458,6 +6486,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.text_balance = from.text_balance;
     st.letter_spacing = from.letter_spacing;
     st.no_ligatures = from.no_ligatures;
+    st.no_synthesis = from.no_synthesis;
     st.word_break = from.word_break;
     st.overflow_wrap = from.overflow_wrap;
     st.direction = from.direction;
@@ -6481,6 +6510,27 @@ std::string color_scheme_text(std::string_view val) {
         out += (out.empty() ? "" : " ") + (w == "light" || w == "dark" ? w : std::string(words[i]));
     }
     return only ? out + " only" : out;
+}
+
+constexpr std::pair<const char*, uint8_t> kSynthNames[] = {{"weight", kSynthWeight}, {"style", kSynthStyle}, {"small-caps", kSynthSmallCaps}};
+
+bool parse_font_synthesis(std::string_view val, uint8_t& off) {
+    off = kSynthWeight | kSynthStyle | kSynthSmallCaps;
+    if (ascii_ieq(val, "none")) return true;
+    const auto words = split_css_tokens(val);
+    for (std::string_view w : words) {
+        uint8_t bit = 0;
+        for (const auto& [name, b] : kSynthNames) if (ascii_ieq(w, name)) bit = b;
+        if (!(off & bit)) return false;
+        off = static_cast<uint8_t>(off & ~bit);
+    }
+    return !words.empty();
+}
+
+std::string font_synthesis_text(uint8_t off) {
+    std::string out;
+    for (const auto& [name, bit] : kSynthNames) if (!(off & bit)) out += (out.empty() ? "" : " ") + std::string(name);
+    return out.empty() ? "none" : out;
 }
 
 bool parse_css_length(std::string_view s, Length& out) { return parse_length(s, out); }

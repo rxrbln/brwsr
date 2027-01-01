@@ -3041,6 +3041,10 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "font") return PropId::Font;
         if (p == "font-variant" || p == "font-variant-ligatures") return PropId::FontVariant;
         if (p == "font-feature-settings") return PropId::FontFeatureSettings;
+        if (p == "font-synthesis") return PropId::FontSynthesis;
+        if (p == "font-synthesis-weight") return PropId::FontSynthesisWeight;
+        if (p == "font-synthesis-style") return PropId::FontSynthesisStyle;
+        if (p == "font-synthesis-small-caps") return PropId::FontSynthesisSmallCaps;
         if (p == "flex") return PropId::Flex;
         if (p == "flex-direction") return PropId::FlexDirection;
         if (p == "flex-wrap") return PropId::FlexWrap;

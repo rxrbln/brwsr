@@ -402,7 +402,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "border-top-width", "bottom", "box-shadow", "box-sizing", "break-inside", "caption-side", "clear", "clip", "clip-path", "color", "color-scheme", "column-count", "column-gap",
             "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "contain", "container-name", "container-type", "content",
             "counter-increment", "counter-reset", "direction", "display", "fill", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float",
-            "font-family", "font-feature-settings", "font-size", "font-style", "font-variant-ligatures", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
+            "font-family", "font-feature-settings", "font-size", "font-style", "font-synthesis-small-caps", "font-synthesis-style", "font-synthesis-weight", "font-variant-ligatures", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
             "grid-column-end", "grid-column-start", "grid-row-end", "grid-row-start", "grid-template-areas", "grid-template-columns", "grid-template-rows", "height",
             "inline-size", "inset-block-end", "inset-block-start", "inset-inline-end", "inset-inline-start", "isolation", "justify-content", "justify-items", "justify-self",
             "left", "letter-spacing", "line-height", "list-style-position", "list-style-type", "margin-block-end", "margin-block-start", "margin-bottom", "margin-inline-end",

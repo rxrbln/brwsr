@@ -639,6 +639,40 @@ void test_font_lifetime() {
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
+// CSS Fonts 4 §7.6; values from Chromium
+void test_font_synthesis() {
+    Browser b(300, 300, true);
+    b.load_html("<!doctype html><style>@font-face{font-family:S;src:url(" + data_url(make_font({{'A', 500, 400, 800}})) + ")}body{margin:0}div{position:absolute;left:20px;height:50px;font:50px/50px S}</style>"
+                "<div style='top:0'>A</div><div style='top:50px;font-weight:900'>A</div><div style='top:100px;font-weight:900;font-synthesis:style'>A</div><div style='top:150px;font-style:italic'>A</div>"
+                "<div style='top:200px;font-style:italic;font-synthesis-style:none'>A</div><div style='top:250px;font-weight:900;font-synthesis:none'><b>A</b></div><p id=p><i id=i></i></p>"
+                "<script>const s = getComputedStyle(p), v = t => { p.style.cssText = t; return [p.style.fontSynthesis, s.fontSynthesis, s.fontSynthesisWeight, s.fontSynthesisStyle, s.fontSynthesisSmallCaps, getComputedStyle(i).fontSynthesis].join('/') }</script>",
+                Url::parse("https://synth.test/"));
+    b.update();
+    b.render_software();
+    // Where the glyph begins and how wide it is, in one line of pixels
+    const auto ink = [&](int y) {
+        const uint8_t* row = b.software_renderer().pixels() + static_cast<size_t>(y) * 300u * 4u;
+        std::pair<int, int> at{-1, 0};
+        for (int x = 0; x < 300; ++x)
+            if (row[x * 4] < 128) { if (at.first < 0) at.first = x; ++at.second; }
+        return at;
+    };
+    const auto plain = ink(25);
+    CHECK(plain.second >= 18 && plain.second <= 22);
+    CHECK(ink(75).second > plain.second);
+    CHECK(ink(125) == plain && ink(275) == plain);
+    CHECK(ink(165).first > ink(185).first && ink(215) == ink(235) && ink(225) == plain);
+    const auto is = [&](const std::string& css, const std::string& want) {
+        std::string out, err;
+        if (!b.js_engine().eval("v('" + css + "')", &out, &err)) out = "error: " + err;
+        if (out != want) std::fprintf(stderr, "  got: %s\n want: %s\n", out.c_str(), want.c_str());
+        return out == want;
+    };
+    CHECK(is("", "/weight style small-caps/auto/auto/auto/weight style small-caps") && is("font-synthesis: none", "none/none/none/none/none/none"));
+    CHECK(is("font-synthesis: style Weight", "weight style/weight style/auto/auto/none/weight style") && is("font-synthesis-weight: none", "/style small-caps/none/auto/auto/style small-caps"));
+    for (const char* bad : {"weight weight", "none weight", "oblique-only", "auto"}) CHECK(is(std::string("font-synthesis: ") + bad, "/weight style small-caps/auto/auto/auto/weight style small-caps"));
+}
+
 // CSS Font Loading 3: what scripts see of fonts, and the ones that they bring; wanted values from Chromium
 void test_script_fonts() {
     Browser b(400, 300, true);
@@ -1105,6 +1139,7 @@ void run_font_tests() {
     test_script_font_lifetime();
     test_font_of_same_widths();
     test_font_sizes();
+    test_font_synthesis();
     test_frame_fonts();
     test_font_policies();
     test_font_lifetime();

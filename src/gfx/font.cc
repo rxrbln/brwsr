@@ -905,10 +905,11 @@ struct FontEngine::Impl {
             return decl.weight_min == o.decl.weight_min && decl.weight_max == o.decl.weight_max && decl.stretch_min == o.decl.stretch_min &&
                    decl.stretch_max == o.decl.stretch_max && decl.italic == o.decl.italic && decl.upright == o.decl.upright;
         }
-        const FaceRef& instance(int weight, bool italic, int px) {
+        const FaceRef& instance(int weight, bool italic, int px, const FontFamilyList* families = nullptr) {
+            const uint8_t off = families ? families->no_synthesis : 0;
             const FontFile& base = *font->file;
             const float w = std::clamp(static_cast<float>(weight), std::min(decl.weight_min, decl.weight_max), std::max(decl.weight_min, decl.weight_max));
-            const FontSynthesis synth{weight >= 600 && decl.weight_max < 600.0f, italic && !decl.italic};
+            const FontSynthesis synth{weight >= 600 && decl.weight_max < 600.0f && !(off & kSynthWeight), italic && !decl.italic && !(off & kSynthStyle)};
             const uint32_t size = base.has_axis("opsz") ? std::min(static_cast<uint32_t>((px + 32) / 64), 8191u) : 0u;
             const uint64_t key = static_cast<uint64_t>(w * 16.0f) << 16 | size << 3 | (synth.bold ? 4u : 0u) | (synth.slant ? 2u : 0u) | (italic ? 1u : 0u);
             FaceRef& f = instances[key];
@@ -1137,6 +1138,7 @@ struct FontEngine::Impl {
         }
         // An @font-face may replace a generic family
         if (const WebFamily* web = web_family(generic_name(fam), families)) mix_family(*web);
+        if (sig && families && families->no_synthesis) mix_tag(families->no_synthesis);
         if (sig && joins(families) && !(sig ^= 0x5851F42D4C957F2Dull)) sig = 1;
         return sig;
     }
@@ -1299,7 +1301,7 @@ struct FontEngine::Impl {
                     continue;
                 }
                 if (const uint32_t gid = face.font->file->glyph_index(cp)) {
-                    out.face = &face.instance(weight, italic, px);
+                    out.face = &face.instance(weight, italic, px, families);
                     out.gid = gid;
                     return true;
                 }
@@ -1327,7 +1329,7 @@ struct FontEngine::Impl {
                 WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic);
                 if (!face) continue;
                 if (const uint32_t gid = face->font->file->glyph_index(cp)) {
-                    out.face = &face->instance(weight, italic, px);
+                    out.face = &face->instance(weight, italic, px, families);
                     out.gid = gid;
                     return out;
                 }
@@ -1342,13 +1344,13 @@ struct FontEngine::Impl {
         if (!out.gid && cp >= 0xA0u && !private_use(cp) && !default_ignorable(cp)) {
             if (WebFace* face = fallback_locked(cp, weight, italic, false)) {
                 out.gid = face->font->file->glyph_index(cp);
-                out.face = &face->instance(weight, italic, px);
+                out.face = &face->instance(weight, italic, px, families);
             }
         }
         if (cp >= 0xE000u) {
             for (const auto& icon : icon_faces) {
                 if (const uint32_t gid = icon->font->file->glyph_index(cp)) {
-                    out.face = &icon->instance(weight, italic, px);
+                    out.face = &icon->instance(weight, italic, px, families);
                     out.gid = gid;
                     break;
                 }
@@ -1364,7 +1366,7 @@ struct FontEngine::Impl {
             if (!web) return nullptr;
             const WebFace* style = match_style(*web, weight, italic);
             for (auto f = web->faces.rbegin(); f != web->faces.rend(); ++f)
-                if ((*f)->same_style(*style) && (*f)->in_range(' ') && ((*f)->font || open_local(**f))) return &(*f)->instance(weight, italic, px);
+                if ((*f)->same_style(*style) && (*f)->in_range(' ') && ((*f)->font || open_local(**f))) return &(*f)->instance(weight, italic, px, families);
             return nullptr;
         };
         if (families) {
@@ -1375,7 +1377,7 @@ struct FontEngine::Impl {
                 }
                 if (const FaceRef* f = of_family(name)) return *f;
                 WebFace* face = web_family(name, families) ? nullptr : installed_locked(name, weight, italic);
-                if (face) return face->instance(weight, italic, px);
+                if (face) return face->instance(weight, italic, px, families);
             }
         }
         if (const FaceRef* f = of_family(generic_name(fam))) return *f;

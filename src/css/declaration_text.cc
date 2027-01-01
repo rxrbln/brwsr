@@ -152,6 +152,7 @@ std::string css_value_text(std::string_view prop, std::string_view val) {
     const PropId id = lookup_prop_id(prop);
     if (id == PropId::ColorScheme)
         if (std::string text = color_scheme_text(val); !text.empty()) return text;
+    if (uint8_t off = 0; id == PropId::FontSynthesis && parse_font_synthesis(val, off)) return font_synthesis_text(off);
     const bool own_names = has_own_names(id), length = takes_lengths(id);
     std::string out;
     int depth = 0; // of functions
