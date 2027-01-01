@@ -7630,6 +7630,20 @@ rows 1fr overflow:hidden = 20)_";
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Cascade 5 2: which rules may stand before @import
+void test_head_of_sheet() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>a{}@import "data:text/css,.a{left:1px}";</style><style>@layer x;@import "data:text/css,.b{left:2px}";</style><style>:foo(1){color:red}@import "data:text/css,.c{left:3px}";</style><style>@media print{}@import "data:text/css,.d{left:4px}";</style>
+<style>@foo x;@import "data:text/css,.e{left:5px}";</style><style>@layer x{}@import "data:text/css,.f{left:6px}";</style><style>/*c*/@charset "x";<!-- @import "data:text/css,.g{left:7px}"; --></style><style>@foo{a{}}@import "data:text/css,.h{left:8px}";</style><style>@namespace x "y";@import "data:text/css,.i{left:9px}";</style><style>@font-face{}@import "data:text/css,.j{left:10px}";</style><style>@import "data:text/css,.k{left:11px}";@layer z;@import "data:text/css,.l{left:12px}";</style>
+<i class=a></i><i class=b></i><i class=c></i><i class=d></i><i class=e></i><i class=f></i><i class=g></i><i class=h></i><i class=i></i><i class=j></i><i class=k></i><i class=l></i>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('i')].map(e=>e.className+' '+getComputedStyle(e).left).join(', '))_", &got, &e);
+    const std::string_view want = R"_(a auto, b 2px, c 3px, d auto, e 5px, f auto, g 7px, h 8px, i auto, j auto, k 11px, l auto)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7946,6 +7960,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_head_of_sheet();
     test_fr_grids_by_content();
     test_limits_by_content();
     test_inherited_text_indent();

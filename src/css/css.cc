@@ -1705,9 +1705,13 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                       const std::vector<ScopeCondition>& cur_scopes, const ContainerConditions& cur_containers, const Url& base) {
     if (depth > 8) return;
     size_t i = 0, n = s.size();
+    // CSS Cascade 5 2: what may still come: @layer statements before @import, then @import alone, @namespace, other rules
+    enum class Head : uint8_t { Layers, Imports, Namespaces, Rules } head = depth == 0 ? Head::Layers : Head::Rules;
     while (i < n) {
         while (i < n) {
             if (is_ascii_space(s[i]) || s[i] == ';') { ++i; continue; }
+            if (depth == 0 && s[i] == '<' && s.substr(i, 4) == "<!--") { i += 4; continue; } // CSS Syntax 3 5.4.1
+            if (depth == 0 && s[i] == '-' && s.substr(i, 3) == "-->") { i += 3; continue; }
             if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
                 i += 2;
                 while (i + 1 < n && !(s[i] == '*' && s[i + 1] == '/')) ++i;
@@ -1753,7 +1757,8 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             }
             if (i >= n || s[i] == ';') { // the end of the sheet closes it, too
                 ++i;
-                if (depth == 0 && sheet.rules.empty() && g_namespaces && ascii_istarts_with(prelude, "@namespace")) {
+                if (head != Head::Rules && g_namespaces && ascii_istarts_with(prelude, "@namespace")) {
+                    head = Head::Namespaces;
                     std::string_view rest = trim_view(prelude.substr(10));
                     std::string prefix, url;
                     size_t p = 0;
@@ -1762,10 +1767,11 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                     continue;
                 }
                 // CSS Cascade L5: `@import "url" [supports(...)] [media];` (valid before style rules)
-                if (depth == 0 && sheet.rules.empty() &&
+                if (head <= Head::Imports &&
                     ascii_istarts_with(prelude, "@import") &&
                     (prelude.size() > 7 && (is_ascii_space(prelude[7]) || prelude[7] == '"' ||
                                             prelude[7] == '\'' || prelude[7] == '('))) {
+                    head = Head::Imports;
                     std::string_view rest = trim_view(prelude.substr(7));
                     std::string raw_url;
                     const size_t after = read_css_url(rest, raw_url);
@@ -1821,6 +1827,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                 // CSS Cascade L5: `@layer a, b, c;` statement declaration
                 if (ascii_istarts_with(prelude, "@layer") &&
                     (prelude.size() == 6 || is_ascii_space(prelude[6]))) {
+                    if (head == Head::Imports) head = Head::Rules;
                     std::string_view list = trim_view(prelude.substr(6));
                     size_t p = 0;
                     while (p <= list.size()) {
@@ -1854,6 +1861,12 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                 else if (c == '}') --bd;
             }
             std::string_view body = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1); // the end of the sheet closes it, too
+            if (head != Head::Rules) {
+                static constexpr std::string_view kBlocks[] = {"@media", "@supports", "@layer", "@font-face", "@keyframes", "@-webkit-keyframes", "@container", "@scope", "@property", "@page",
+                                                               "@counter-style", "@font-feature-values", "@font-palette-values", "@starting-style", "@view-transition", "@position-try", "@function"};
+                const std::string_view name = prelude.substr(0, std::min(prelude.find_first_of(" \t\r\n\f(\"'"), prelude.size()));
+                if (std::any_of(std::begin(kBlocks), std::end(kBlocks), [&](std::string_view known) { return ascii_ieq(known, name); })) head = Head::Rules;
+            }
             if (ascii_istarts_with(prelude, "@media")) {
                 if (eval_media_query(prelude.substr(6), env))
                     parse_rules_into(body, sheet, order, env, depth + 1, cur_layer, anon_layer_id, cur_scopes, cur_containers, base);
@@ -2004,6 +2017,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
             else if (c == '}') --bd;
         }
         std::string_view decl_text = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1);
+        if (head != Head::Rules && is_valid_selector(sel_text)) head = Head::Rules;
         parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes, cur_containers, base);
     }
 }
