@@ -3469,6 +3469,43 @@ el collapsed  | 0,0,0,0)_";
     if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
 }
 
+// CSS Text 3 6.1, 6.3: the word places of the reference engine
+void test_justified_text() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/30px monospace}div{width:250px;text-align:justify}</style><div>aaaa bbbb cccc dddd eeee ffff</div><div style="text-align-last:center">aaaa bbbb cccc dddd eeee ffff</div><div style="text-align-last:justify">aaaa bbbb cccc dddd eeee ffff</div><div>aaaa bbbb<br>cccc dddd</div><div style="white-space:pre-line">aaaa bbbb
+cccc dddd eeee ffff gggg</div><div>aaaa <b style="padding:0 5px">bbbb cccc</b> dddd eeee ffff</div><div style="text-align:right;text-align-last:left">aaaa bbbb cccc dddd eeee ffff</div><div dir=rtl>aaaa bbbb cccc dddd eeee ffff</div><div style="white-space:pre-wrap">aaaa bbbb cccc    dddd eeee ffff</div><div style="white-space:pre-wrap;text-align:right">aaaa bbbb cccc    dddd  </div><div style="white-space:pre-wrap;text-align:right">aaaa bbbb cccc dddd      </div><div style="white-space:nowrap">aaaa bbbb</div><div>aaaaaaaaaaaaaaaaaaaa bbbb cccc</div>)_", Url::parse("https://justify.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_((()=>{const o=[];for(const e of document.querySelectorAll('div')){const r=[],w=document.createTreeWalker(e,4);for(let n;n=w.nextNode();)for(const m of n.data.matchAll(/\S+/g)){const g=document.createRange();g.setStart(n,m.index);g.setEnd(n,m.index+m[0].length);const q=g.getBoundingClientRect();r.push(Math.round(q.x)+','+(Math.round(q.y-e.getBoundingClientRect().y)-3)/30)}o.push(r.join(' '))}return o.join('\n')})())_", &r, &e);
+    const char* const want = R"_(0,0 67,0 135,0 202,0 0,1 60,1
+0,0 67,0 135,0 202,0 71,1 131,1
+0,0 67,0 135,0 202,0 0,1 202,1
+0,0 60,0 0,1 60,1
+0,0 60,0 0,1 67,1 135,1 202,1 0,2
+0,0 69,0 133,0 202,0 0,1 60,1
+21,0 81,0 142,0 202,0 0,1 60,1
+0,0 67,0 135,0 202,0 142,1 202,1
+0,0 101,0 202,0 0,1 60,1 120,1
+81,0 142,0 202,0 178,1
+0,0 60,0 120,0 181,0
+0,0 60,0
+0,0 0,1 60,1)_";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
+void test_display_and_white_space_parts() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><div></div>)_", Url::parse("https://parts.test/"));
+    b.update();
+    std::string r, e;
+    b.js_engine().eval(R"_((()=>{const d=document.querySelector('div'),o=[];for(const v of ['block flex','inline flow-root','list-item block','flex inline','block block','list-item flex','inline flow','grid block']){d.style.cssText='display:inline-grid;display:'+v;o.push(CSS.supports('display',v)+' '+getComputedStyle(d).display)}
+for(const v of ['white-space-collapse:preserve','white-space-collapse:preserve;text-wrap-mode:nowrap','white-space:pre;white-space-collapse:collapse','white-space-collapse:preserve-breaks','text-wrap-mode:nowrap','white-space:nowrap;text-wrap-mode:wrap']){d.style.cssText=v;o.push(getComputedStyle(d).whiteSpace)}return o.join()})())_", &r, &e);
+    const char* const want = "true flex,true inline-block,true list-item,true inline-flex,false inline-grid,false inline-grid,true inline,true grid,pre-wrap,pre,nowrap,pre-line,nowrap,normal";
+    CHECK(r == want);
+    if (r != want) std::fprintf(stderr, "  got:  %s %s\n  want: %s\n", r.c_str(), e.c_str(), want);
+}
+
 // CSS Text 4 6.2: the lines of the reference engine
 void test_balanced_lines() {
     Browser b(1280, 744, true);
@@ -4063,6 +4100,8 @@ void run_css_tests() {
     test_declared_shadow_roots();
     test_range_rects();
     test_balanced_lines();
+    test_justified_text();
+    test_display_and_white_space_parts();
     test_extent_of_other_fonts();
     test_generated_layout();
     test_relative_places();

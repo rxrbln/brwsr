@@ -2054,6 +2054,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             switch (st.text_align) {
             case TextAlign::Center: out = "center"; break;
             case TextAlign::Right:  out = "right"; break;
+            case TextAlign::Justify: out = "justify"; break;
             case TextAlign::Left:
             default:                out = st.text_align_set ? "left" : "start"; break;
             }

@@ -1721,6 +1721,36 @@ struct LayoutCtx {
 
     float measure_run(std::string_view text, const InlineRun& run) const { return brwsr::measure_run(text, run, fonts); }
 
+    // Spaces that hang at the end of the text with white-space: pre-wrap
+    static size_t hanging_spaces(const LineItem& it) {
+        if (it.piece->style->white_space != WhiteSpace::PreWrap) return 0;
+        const size_t last = it.run.text.find_last_not_of(' ');
+        return it.run.text.size() - (last == std::string::npos ? 0 : last + 1);
+    }
+
+    // CSS Text 3 6.4: a run for each word with the space behind it, `left` spaces get more. Returns the width of them all
+    float push_justified(const InlineRun& all, float space_w, float more_space, std::ptrdiff_t& left, std::vector<InlineRun>& out) const {
+        const std::string_view text = all.text;
+        float x = all.rect.x, spaces = 0.0f;
+        for (size_t i = 0; i < text.size();) {
+            const size_t space = left > 0 ? text.find(' ', i) : std::string_view::npos, end = space == std::string_view::npos ? text.size() : space + 1;
+            InlineRun run = all;
+            run.text = text.substr(i, end - i);
+            run.rect.x = x;
+            if (space != std::string_view::npos) {
+                run.rect.w = (space > i ? measure_run(text.substr(i, space - i), all) : 0.0f) + space_w + more_space;
+                spaces += more_space;
+                --left;
+            } else {
+                run.rect.w = std::max(0.0f, all.rect.x + all.rect.w + spaces - x);
+            }
+            x += run.rect.w;
+            out.push_back(std::move(run));
+            i = end;
+        }
+        return all.rect.w + spaces;
+    }
+
     // Cuts a line that is too wide, or any line with `always`, and ends it with an ellipsis
     void ellipsize_line(BuiltLine& bl, bool always) const {
         auto& line = bl.items;
@@ -2093,9 +2123,29 @@ struct LayoutCtx {
             if (!any) text_extent(ps, above, below); // for empty boxes
             const float base = y + above;
 
-            float x = bl.lx;
-            if (ps.text_align == TextAlign::Center && line_w < bl.avail) x += (bl.avail - line_w) * 0.5f;
-            else if (ps.text_align == TextAlign::Right && line_w < bl.avail) x += bl.avail - line_w;
+            float x = bl.lx, more_space = 0.0f; // for each space of justified text
+            const bool last = &bl == &lines.back() || std::any_of(line.begin(), line.end(), [](const LineItem& it) { return it.kind == Kind::Br; });
+            TextAlign align = ps.text_align;
+            if (last && ps.text_align_last != TextAlign::Auto) align = ps.text_align_last;
+            else if (last && align == TextAlign::Justify) align = rtl ? TextAlign::Right : TextAlign::Left;
+            float hang = 0.0f;
+            std::ptrdiff_t spaces = 0;
+            for (size_t i = line.size(); i-- > 0;) {
+                if (line[i].kind == Kind::Box) break;
+                if (!line[i].is_text()) continue;
+                const size_t n = hanging_spaces(line[i]);
+                hang += static_cast<float>(n) * line[i].space_w;
+                spaces -= static_cast<std::ptrdiff_t>(n);
+                if (n < line[i].run.text.size()) break;
+            }
+            line_w -= last ? std::clamp(line_w - bl.avail, 0.0f, hang) : hang; // before a forced break only what does not fit
+            if (align == TextAlign::Justify && line_w < bl.avail) {
+                for (const auto& it : line) if (it.is_text() && it.piece->style->white_space != WhiteSpace::Pre) spaces += std::count(it.run.text.begin(), it.run.text.end(), ' ');
+                if (spaces > 0) more_space = (bl.avail - line_w) / static_cast<float>(spaces);
+                else if (rtl) align = TextAlign::Right;
+            }
+            if (align == TextAlign::Center && line_w < bl.avail) x += (bl.avail - line_w) * 0.5f;
+            else if (align == TextAlign::Right && line_w < bl.avail) x += bl.avail - line_w;
 
             auto open_box = [&](OpenBox& o, bool first) {
                 const ComputedStyle& st = *o.piece->style;
@@ -2183,7 +2233,8 @@ struct LayoutCtx {
                     float up = 0.0f, down = 0.0f; // of its own font, in the middle of which it is drawn
                     text_extent(*p.style, up, down);
                     it.run.rect = {x, top + it.above - up, it.w, up + down};
-                    into.inline_runs.push_back(std::move(it.run));
+                    if (more_space > 0.0f && p.style->white_space != WhiteSpace::Pre) it.w = push_justified(it.run, it.space_w, more_space, spaces, into.inline_runs);
+                    else into.inline_runs.push_back(std::move(it.run));
                 }
                 x += it.w;
             }

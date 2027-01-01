@@ -1698,6 +1698,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::TextWrapStyle: inherit(&S::text_balance); break;
     case PropId::FlexDirection: reset(&S::flex_dir); break;
     case PropId::FlexWrap: reset(&S::flex_wrap); break;
+    case PropId::TextAlignLast: inherit(&S::text_align_last); break;
+    case PropId::TextWrapMode:
+    case PropId::WhiteSpaceCollapse: inherit(&S::white_space); break;
     case PropId::FlexFlow: reset(&S::flex_dir, &S::flex_wrap); break;
     case PropId::JustifyContent: reset(&S::justify_content); break;
     case PropId::AlignContent: reset(&S::align_content); break;
@@ -2553,6 +2556,26 @@ bool known_keyword(PropId pid, std::string_view val) {
 }
 
 void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std::string_view raw_val,
+// CSS Display 3: the one word that means the same as an outer and an inner kind; empty if they do not go together
+std::string_view single_display(std::string_view val) {
+    if (val.find_first_of(" \t\n\f\r") == std::string_view::npos) return val;
+    std::string_view outer, inner;
+    bool item = false;
+    for (auto tok : split_ws(val)) {
+        const bool out = ascii_ieq(tok, "block") || ascii_ieq(tok, "inline");
+        const bool in = ascii_ieq(tok, "flow") || ascii_ieq(tok, "flow-root") || ascii_ieq(tok, "flex") || ascii_ieq(tok, "grid") || ascii_ieq(tok, "table");
+        if (out && outer.empty()) outer = tok;
+        else if (in && inner.empty()) inner = tok;
+        else if (!item && ascii_ieq(tok, "list-item")) item = true;
+        else return {};
+    }
+    const bool inl = ascii_ieq(outer, "inline"), flow = inner.empty() || ascii_ieq(inner, "flow"), root = ascii_ieq(inner, "flow-root");
+    if (item) return !flow && !root ? std::string_view{} : !inl ? "list-item" : root ? "inline-block" : "inline";
+    if (flow) return inl ? "inline" : "block";
+    if (!inl) return inner;
+    return root ? "inline-block" : ascii_ieq(inner, "flex") ? "inline-flex" : ascii_ieq(inner, "grid") ? "inline-grid" : "inline-table";
+}
+
                 float parent_font, float root_font, float vw, float vh, std::string* out_content_expr = nullptr,
                 ExpansionBudget* budget = nullptr) {
     if (pid == PropId::Unknown || pid == PropId::SvgStyle || pid == PropId::Custom || pid == PropId::All) return;
@@ -2566,6 +2589,9 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (!substitute_vars(raw_val, st.custom_props.get(), resolved_buf)) return;
         // Ordinary values are parsed into small fields; only large ones may be kept as strings
         if (resolved_buf.size() > 4096 && budget && !budget->take(resolved_buf.size())) return;
+    case PropId::TextAlignLast: return any({"auto", "left", "right", "center", "justify", "start", "end", "match-parent"});
+    case PropId::TextWrapMode: return any({"wrap", "nowrap"});
+    case PropId::WhiteSpaceCollapse: return any({"collapse", "preserve", "preserve-breaks", "preserve-spaces", "break-spaces"});
         val = trim_view(resolved_buf);
     }
     if (val.empty()) return;
@@ -2599,13 +2625,17 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
 
     switch (pid) {
     case PropId::Display: {
-        st.flow_root = ascii_ieq(val, "flow-root");
+        const std::string_view one = single_display(val);
+        if (one.empty()) return;
+        const auto words = split_ws(val);
+        st.flow_root = (ascii_ieq(one, "flow-root") || ascii_ieq(one, "list-item")) && std::any_of(words.begin(), words.end(), [](std::string_view w) { return ascii_ieq(w, "flow-root"); });
+        val = one;
         if (ascii_ieq(val, "inherit")) { if (parent) st.display = parent->display; }
         else if (ascii_ieq(val, "none")) st.display = Display::None;
         else if (ascii_ieq(val, "contents")) st.display = Display::Contents;
         else if (ascii_ieq(val, "block") || ascii_ieq(val, "flow-root")) st.display = Display::Block;
         else if (ascii_ieq(val, "inline") || ascii_ieq(val, "initial")) st.display = Display::Inline;
-        else if (ascii_ieq(val, "inline-block")) st.display = Display::InlineBlock;
+        else if (ascii_ieq(val, "inline-block") || ascii_ieq(val, "inline-table")) st.display = Display::InlineBlock; // rows in it make a table
         else if (ascii_ieq(val, "flex")) st.display = Display::Flex;
         else if (ascii_ieq(val, "inline-flex")) st.display = Display::InlineFlex;
         else if (ascii_ieq(val, "grid")) st.display = Display::Grid;
@@ -3799,8 +3829,29 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 if (lengths[2] < 0.0f) return;
                 bs.offset_x = lengths[0]; bs.offset_y = lengths[1]; bs.blur = lengths[2]; bs.spread = lengths[3];
                 list.push_back(bs);
+        else if (ascii_ieq(val, "justify")) st.text_align = TextAlign::Justify;
             }
         }
+    case PropId::TextAlignLast: {
+        const bool rtl = st.direction == Direction::Rtl;
+        st.text_align_last = ascii_ieq(val, "center") ? TextAlign::Center : ascii_ieq(val, "justify") ? TextAlign::Justify
+                           : ascii_ieq(val, rtl ? "start" : "end") || ascii_ieq(val, "right") ? TextAlign::Right
+                           : ascii_ieq(val, rtl ? "end" : "start") || ascii_ieq(val, "left") ? TextAlign::Left : TextAlign::Auto;
+        break;
+    }
+    case PropId::TextWrapMode:
+    case PropId::WhiteSpaceCollapse: { // the parts of white-space
+        const WhiteSpace ws = st.white_space;
+        bool wrap = ws != WhiteSpace::NoWrap && ws != WhiteSpace::Pre, keep = ws == WhiteSpace::Pre || ws == WhiteSpace::PreWrap, lines = ws == WhiteSpace::PreLine;
+        if (pid == PropId::TextWrapMode) {
+            wrap = ascii_ieq(val, "wrap");
+        } else {
+            lines = ascii_ieq(val, "preserve-breaks");
+            keep = !lines && !ascii_ieq(val, "collapse");
+        }
+        st.white_space = keep ? (wrap ? WhiteSpace::PreWrap : WhiteSpace::Pre) : !wrap ? WhiteSpace::NoWrap : lines ? WhiteSpace::PreLine : WhiteSpace::Normal;
+        break;
+    }
         st.shadows = std::move(list);
         break;
     }
@@ -5113,6 +5164,7 @@ bool StyleWalker::in_containers(const Node* node, const ComputedStyle* own, cons
             return true;
         });
         return ok;
+        st.text_align_last = parent->text_align_last;
     });
 }
 
@@ -5397,6 +5449,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (!inherit) s.min_width = s.min_height = Length::auto_len();
             s.custom_props = std::move(custom);
             s.direction = direction;
+            st.text_align_last = initial.text_align_last;
             s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = nullptr;
             s.has_content = false;
             s.content.clear();
@@ -6849,6 +6902,7 @@ void parse_css_font_family(std::string_view val, FontFamily& out_generic,
                            norm == "verdana" || norm == "tahoma" || norm == "roboto" || norm == "inter") {
                     hint_generic = FontFamily::Sans;
                     has_hint_generic = true;
+        val = single_display(val);
                 } else if (norm.find("serif") != std::string::npos || norm.find("georgia") != std::string::npos ||
                            norm.find("times") != std::string::npos || norm.find("garamond") != std::string::npos ||
                            norm == "palatino" || norm == "cambria") {

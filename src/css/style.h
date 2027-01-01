@@ -49,7 +49,7 @@ enum class FlexDir : uint8_t { Row, RowReverse, Column, ColumnReverse };
 enum class FlexWrap : uint8_t { NoWrap, Wrap, WrapReverse };
 enum class JustifyContent : uint8_t { FlexStart, FlexEnd, Center, SpaceBetween, SpaceAround, SpaceEvenly, Stretch }; // Stretch: the initial value, `normal`; the start in flex boxes
 enum class AlignItems : uint8_t { Stretch, FlexStart, FlexEnd, Center, Auto, Baseline };
-enum class TextAlign : uint8_t { Left, Center, Right };
+enum class TextAlign : uint8_t { Left, Center, Right, Justify, Auto };
 enum class BlockAlign : uint8_t { None, Left, Center, Right }; // of the children, from text-align: -webkit-*
 enum class TextTransform : uint8_t { None, Uppercase, Lowercase, Capitalize };
 enum class WhiteSpace : uint8_t { Normal, NoWrap, Pre, PreWrap, PreLine };
@@ -615,6 +615,7 @@ struct ComputedStyle {
     float         line_height = kNormalLineHeight; // multiple of font_size
     float         line_height_px = -1.0f; // a line-height given as a length, which descendants inherit; < 0 for a number
     TextAlign     text_align = TextAlign::Left;
+    TextAlign     text_align_last = TextAlign::Auto;
     bool          text_align_set = false;
     BlockAlign    block_align = BlockAlign::None;
     TextTransform text_transform = TextTransform::None;

@@ -2974,6 +2974,8 @@ PropId lookup_prop_id(std::string_view p) {
     case 'v':
         if (p == "visibility") return PropId::Visibility;
         if (p == "vertical-align") return PropId::VerticalAlign;
+        if (p == "text-align-last") return PropId::TextAlignLast;
+        if (p == "text-wrap-mode") return PropId::TextWrapMode;
         return PropId::Unknown;
     case 'w':
         if (p == "width") return PropId::Width;
@@ -3000,6 +3002,7 @@ std::string_view close_blocks(std::string_view s, std::string& buf) {
             if (++i == s.size()) s.remove_suffix(1);
         } else if (!open.empty() && c == open.back()) {
             open.pop_back();
+        if (p == "white-space-collapse") return PropId::WhiteSpaceCollapse;
         } else if (!quoted && (c == '"' || c == '\'')) {
             open.push_back(c);
         } else if (!quoted && c == '(') {
