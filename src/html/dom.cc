@@ -399,6 +399,8 @@ static bool names_source(std::string_view attr) {
 
 static void selected_attr_changed(Node& option, bool on);
 
+static bool is_media(const Node* n) { return n && (n->tag == "audio" || n->tag == "video"); }
+
 void Node::set_attr(std::string_view name, std::string_view value) {
     char stack_buf[64];
     std::string lower_buf;
@@ -423,6 +425,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         if (owner_doc) {
             owner_doc->_has_iframes = true;
             if (connected) owner_doc->resources_dirty = true;
+            if (connected && key == "src") owner_doc->note_blob_frame(*this, value);
         }
     }
     if (owner_doc && connected) {
@@ -433,6 +436,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
             owner_doc->resources_dirty = true;
         }
     }
+    if (owner_doc && key == "preload" && is_media(this)) owner_doc->inserted_media.emplace_back(this); // it may load now
     style_bits = 0;
     if (key.starts_with("on") && owner_doc && tag != "script") owner_doc->script_places.erase(id); // that was of another text
     const bool is_picture = tag == "img" && is_picture_attr(key), lacked = is_picture && lacks_picture();
@@ -488,6 +492,7 @@ void Node::remove_attr(std::string_view name) {
         if (ascii_ieq(name, "src") || ascii_ieq(name, "srcdoc") || ascii_ieq(name, "srcset") || ascii_ieq(name, "poster") || tag == "use" || tag == "image")
             owner_doc->resources_dirty = true;
     }
+    if (owner_doc && ascii_ieq(name, "preload") && is_media(this)) owner_doc->inserted_media.emplace_back(this);
     style_bits = 0;
     const bool is_picture = tag == "img" && is_picture_attr(name), lacked = is_picture && lacks_picture();
     for (auto it = attrs.begin(); it != attrs.end(); ++it) {
@@ -568,11 +573,16 @@ bool in_svg(const Node* n) {
     return n;
 }
 
-static bool is_media(const Node* n) { return n && (n->tag == "audio" || n->tag == "video"); }
+void Document::note_blob_frame(Node& frame, std::string_view src) {
+    std::erase_if(blob_frames, [&](const BlobFrame& b) { return !b.frame || b.frame == &frame; });
+    if (ascii_istarts_with(trim_view(src), "blob:") && !frame.has_attr("srcdoc")) blob_frames.push_back({&frame, frame.iframe_nav_gen, nullptr});
+}
+
 
 // HTML 4.8.11: it loads from then on, even if it leaves again, but it does not play outside of the document
 static void note_media(Node* n, bool came) {
     if (!n->owner_doc) return;
+    if (came && n->tag == "iframe") n->owner_doc->note_blob_frame(*n, n->attr("src"));
     if (is_media(n)) (came ? n->owner_doc->inserted_media : n->owner_doc->removed_media).emplace_back(n);
     else if (came && n->tag == "source" && is_media(n->parent) && !n->parent->has_attr("src")) n->owner_doc->inserted_media.emplace_back(n->parent);
 }

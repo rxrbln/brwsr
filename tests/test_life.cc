@@ -1653,9 +1653,9 @@ void test_frame_location_changes() {
         {"location.hash = '#%C3%A4'", "#%C3%A4", 2000, "true#b>#%C3%A4 "},
         {"location.hash = 'b'", "#b", 1000, "true#%C3%A4>#b "},
         {"scrolled = 1; location.hash = 'b'", "#b", -1, ""}, // stays where the user went
-        {"scrolled = 1; location.assign('#b')", "#b", 1000, ""},
-        {"location.href = '#top'", "#top", 0, "true#b>#top "},
-        {"location.assign('#b')", "#b", 1000, "true#top>#b "},
+        {"scrolled = 1; location.assign(at + '#b')", "#b", 1000, ""},
+        {"location.href = at + '#top'", "#top", 0, "true#b>#top "},
+        {"location.assign(at + '#b')", "#b", 1000, "true#top>#b "},
         {"location.replace(location.href.replace('#b', '#%C3%A4'))", "#%C3%A4", 2000, "true#b>#%C3%A4 "},
         {"location.hash = 'nowhere'", "#nowhere", 2000, "true#%C3%A4>#nowhere "},
         {"location.hash = ''", "", 0, "true#nowhere># "}, // the fragment is empty, not away
@@ -1673,8 +1673,9 @@ void test_frame_location_changes() {
                 if (c.y < 0) y = eval("w.scrollY");
             }
             eval("log = ''");
-            if (own) b.js_engine().eval_in_iframe(f, c.code, eval("w.location.href"));
-            else eval(std::string("(function(location, document) { ") + c.code + " })(w.location, w.document)");
+            // An address is read relative to the document of the script that gives it
+            if (own) b.js_engine().eval_in_iframe(f, std::string("var at = ''; ") + c.code, eval("w.location.href"));
+            else eval(std::string("(function(location, document, at) { ") + c.code + " })(w.location, w.document, w.location.href.split('#')[0])");
             settle();
             const std::string got = eval("w.location.hash + ' ' + w.scrollY + ' ' + log");
             const bool ok = got == std::string(c.hash) + " " + y + " " + c.log;

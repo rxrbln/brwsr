@@ -2643,6 +2643,131 @@ void test_blank_navigation_owner() {
     for (const char* line : {"before false false", "by page true own=1", "navigated", "by other false"}) CHECK(line_in(got, line));
 }
 
+// Scripts send a frame of their own origin somewhere, from outside and from inside
+void test_frame_location() {
+    TestServer srv([](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4);
+        if (path.rfind("/inner", 0) == 0) return html("doc" + path.substr(std::min(path.size(), std::strlen("/inner?"))));
+        if (path != "/") return html("other " + path);
+        return html(R"HTML(<iframe id=a src='/inner?0'></iframe><iframe id=b></iframe><iframe id=c srcdoc='text'></iframe><script>
+            const loaded = (f, go) => new Promise(r => { f.onload = r; go(f.contentWindow); });
+            const show = (n, f) => console.log(n + ': ' + f.contentWindow.location.href.replace(location.origin, '') + ' ' + f.contentDocument.body.textContent);
+            onload = async () => {
+              await loaded(a, w => { w.location.href = '/inner?1'; console.log('at once ' + w.location.search); }); show('href', a);
+              await loaded(a, w => { w.location = '/inner?2'; }); show('location', a);
+              await loaded(a, w => { w.location.assign('/inner?3'); }); show('assign', a);
+              await loaded(a, w => { w.location.replace('/inner?4'); }); show('replace', a);
+              await loaded(a, w => { w.location.search = '?5'; }); show('search', a);
+              await loaded(a, w => { w.document.location = '/inner?6'; }); show('document', a);
+              await loaded(a, w => { w.eval("location.href = 'inner?7'"); }); show('inside', a);
+              await loaded(a, w => { w.eval("setTimeout(() => { location = '?8'; }, 1); 1"); }); show('timer', a);
+              a.contentDocument.body.append('!');
+              await loaded(a, w => { w.location.reload(); }); show('reload', a);
+              a.contentDocument.body.append('!');
+              await loaded(a, w => { w.location = '/inner?8'; }); show('same address', a);
+              await loaded(a, w => { w.location.pathname = '/other'; }); show('pathname', a);
+              await loaded(a, w => { w.location = '?9'; }); show('address of the page', a);
+              await loaded(b, w => { w.location.replace('/inner?b'); }); show('blank', b);
+              await loaded(b, w => { w.location = '/inner?not'; w.location = '/inner?last'; }); show('last', b);
+              await loaded(c, w => { w.location = '/inner?c'; }); show('text', c);
+              let loads = 0; const w = b.contentWindow; b.onload = () => ++loads; b.contentDocument.body.append('!');
+              w.addEventListener('hashchange', () => console.log('hashchange ' + w.location.hash));
+              w.location = w.location.href + '#x'; w.location.hash = 'y'; w.location.hash = '';
+              try { w.location = 'http://['; } catch (e) { console.log('bad ' + e.name); }
+              w.location = 'javascript:void(0)';
+              setTimeout(() => { show('kept ' + loads, b); console.log('finished'); }, 300);
+            };</script>)HTML");
+    });
+    for (const bool headless : {true, false}) {
+        Browser b(800, 600, headless);
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/")));
+        const std::string got = console_until(b, "\nfinished\n");
+        for (const char* line : {"at once ?0", "href: /inner?1 doc1", "location: /inner?2 doc2", "assign: /inner?3 doc3", "replace: /inner?4 doc4", "search: /inner?5 doc5", "document: /inner?6 doc6",
+                                 "inside: /inner?7 doc7", "timer: /inner?8 doc8", "reload: /inner?8 doc8", "same address: /inner?8 doc8", "pathname: /other?8 other /other?8", "address of the page: /?9 other /?9",
+                                 "blank: /inner?b docb", "last: /inner?last doclast", "text: /inner?c docc", "hashchange #x", "hashchange #y", "bad SyntaxError", "kept 0: /inner?last# doclast!", "finished"})
+            CHECK(line_in(got, line));
+    }
+}
+
+// window.open() reaches the windows that are there; it opens no new ones
+void test_open_named_window() {
+    std::string other;
+    TestServer srv([&](const std::string& req) {
+        const std::string path = req.substr(4, req.find(' ', 4) - 4);
+        if (path.rfind("/foreign", 0) == 0) return html("<script>addEventListener('message', e => { const w = open(e.data[0], e.data[1]); parent.postMessage(w === null ? 'null' : w === window ? 'self' : w === top ? 'top' : 'other', '*'); }); parent.postMessage('foreign ' + location.search, '*');</script>");
+        if (path.rfind("/inner", 0) == 0) return html("doc" + path.substr(std::min(path.size(), std::strlen("/inner?"))));
+        if (path != "/") return html("other " + path);
+        return html("<iframe id=a name=one src='/inner?0'></iframe><iframe id=f name=far src='" + other + "/foreign?0'></iframe><iframe id=s name=boxed sandbox='allow-scripts' src='/foreign?box'></iframe><script>const OTHER = '" + other + R"HTML(';
+            const loaded = (f, go) => new Promise(r => { let w; f.onload = () => r(w); w = go(); }), told = () => new Promise(r => addEventListener('message', e => r(e.data), { once: true }));
+            const show = (n) => console.log(n + ': ' + a.contentWindow.location.search + ' ' + a.contentDocument.body.textContent);
+            onload = async () => {
+              let same; await loaded(a, () => { same = open('/inner?1', 'one') === a.contentWindow; }); show('named ' + same);
+              console.log('empty ' + (open('', 'one') === a.contentWindow) + ' ' + a.contentWindow.location.search);
+              console.log('noopener ' + await loaded(a, () => open('/inner?2', 'one', 'noopener=yes'))); show('then');
+              console.log('not noopener ' + (await loaded(a, () => open('/inner?3', 'one', 'noopener=0,width=5')) !== null));
+              console.log('unknown ' + [open('/inner?x', 'ONE'), open('/inner?x'), open('/inner?x', ''), open('/inner?x', '_blank'), open()]);
+              try { open('http://[', 'one'); } catch (e) { console.log('bad ' + e.name); }
+              console.log('self ' + (open('#part', '_self', 'noopener') === window) + ' ' + location.hash);
+              name = 'me'; console.log('own name ' + (open('#me', 'me') === window) + ' ' + location.hash);
+              await loaded(a, () => a.contentWindow.eval("same = open('/inner?4', '_self') === window")); show('inside');
+              console.log('top ' + a.contentWindow.eval("open('', '_top') === top && open('', '_parent') === parent && top !== window"));
+              let t = told(); console.log('far ' + (open(OTHER + '/foreign?1', 'far') === f.contentWindow) + ' ' + await t);
+              t = told(); f.contentWindow.postMessage(['', '_parent'], '*'); console.log('far to parent ' + await t);
+              t = told(); f.contentWindow.postMessage(['', 'far'], '*'); console.log('far to itself ' + await t);
+              t = told(); s.contentWindow.postMessage(['/inner?stolen', 'one'], '*'); console.log('sandbox ' + await t);
+              t = told(); s.contentWindow.postMessage(['/stolen', '_top'], '*'); console.log('sandbox to top ' + await t);
+              setTimeout(() => { show('end ' + location.pathname); console.log('finished'); }, 200);
+            };</script>)HTML");
+    });
+    other = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const char* line : {"named true: ?1 doc1", "empty true ?1", "noopener null", "then: ?2 doc2", "not noopener true", "unknown ,,,,", "bad SyntaxError", "self true #part", "own name true #me", "inside: ?4 doc4", "top true",
+                             "far true foreign ?1", "far to parent top", "far to itself self", "sandbox null", "sandbox to top null", "end /: ?4 doc4", "finished"})
+        CHECK(line_in(got, line));
+}
+
+// Frames with blob: addresses; the values are those of Chromium
+void test_blob_frames() {
+    std::string other;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 9, "GET /far ") == 0) return html("<script>addEventListener('message', e => { const f = document.createElement('iframe'); f.onload = () => { let s; try { s = f.contentDocument.body.textContent; } catch (e) { s = e.name; } parent.postMessage('stolen ' + s, '*'); }; f.src = e.data; document.body.append(f); });</script><body>");
+        return html("<meta charset=utf-8><body><script>const OTHER = '" + other + R"HTML(', url = (s, t) => URL.createObjectURL(new Blob([s], { type: t })), wait = ms => new Promise(r => setTimeout(r, ms));
+            const text = f => { try { return f.contentDocument.body.innerHTML; } catch (e) { return e.name; } };
+            const frame = (u, then, set) => new Promise(r => { const f = document.createElement('iframe'); if (set) set(f); f.onload = () => r(f); f.src = u; document.body.append(f); if (then) then(f, u); });
+            onload = async () => {
+              const u = url('<p id=h>ä</p>', 'text/html'), f = await frame(u + '#h'), w = f.contentWindow;
+              console.log('page ' + text(f) + ' ' + [w.location.href === u + '#h', f.contentDocument.URL === u + '#h', w.location.origin === origin, w.origin === origin, f.contentDocument.baseURI.startsWith(u), f.contentDocument.referrer === location.href]);
+              console.log('plain ' + text(await frame(url('<b>x</b>', 'text/plain'))).replace(/<pre.*?>/, '<pre>'));
+              console.log('no type ' + text(await frame(url('<!doctype html><p>x', ''))).replace(/<pre.*?>/, '<pre>'));
+              console.log('revoked ' + text(await frame(url('<p>r', 'text/html'), (f, u) => URL.revokeObjectURL(u))));
+              console.log('unknown ' + (await frame('blob:' + origin + '/0')).contentDocument);
+              { const u = url('<p>late', 'text/html'), f = document.createElement('iframe'); f.src = u; URL.revokeObjectURL(u); document.body.append(f); await wait(300); console.log('before insertion ' + f.contentDocument); }
+              { const u = url('<p>markup', 'text/html'), d = document.createElement('div'); document.body.append(d); d.innerHTML = '<iframe src="' + u + '"></iframe>'; URL.revokeObjectURL(u); await wait(300); console.log('markup ' + text(d.firstChild)); }
+              { document.cookie = 'c=1'; const told = new Promise(r => { window.told = r; }); await frame(url('<a href=x></a><script>parent.told(document.querySelector("a").href + " " + location.protocol + " " + document.cookie + " " + (parent.document === top.document) + " " + document.readyState)<\/script>', 'text/html')); console.log('script ' + await told); }
+              { const message = new Promise(r => addEventListener('message', e => r(e.data + ' ' + e.origin), { once: true })); const f = await frame(url('<script>parent.postMessage("boxed " + origin, "*")<\/script>', 'text/html'), null, f => f.setAttribute('sandbox', 'allow-scripts')); console.log(await message + ' ' + f.contentDocument); }
+              { const f = await frame(url('<iframe srcdoc="<p>deep"></iframe>', 'text/html')); console.log('deep ' + text(f.contentDocument.querySelector('iframe'))); }
+              { const a = document.createElement('a'), f = document.createElement('iframe'); f.name = 'link'; document.body.append(f, a); a.target = 'link'; a.href = url('<p>by link', 'text/html'); a.click(); URL.revokeObjectURL(a.href); await wait(300); console.log('link ' + text(f));
+                let u = url('<p>by location', 'text/html'); f.contentWindow.location = u; URL.revokeObjectURL(u); await wait(300); console.log('location ' + text(f));
+                u = url('<p>by open', 'text/html'); open(u, 'link'); URL.revokeObjectURL(u); await wait(300); console.log('open ' + text(f)); }
+              { const u = url('<p>secret', 'text/html'), far = await frame(OTHER + '/far'); const message = new Promise(r => addEventListener('message', e => r(e.data), { once: true })); far.contentWindow.postMessage(u, '*'); console.log(await message); }
+              console.log('finished');
+            };</script>)HTML");
+    });
+    other = srv.url("", "localhost");
+    Browser b(800, 600, true);
+    if (!b.js_engine().available()) return;
+    CHECK(b.navigate(srv.url("/")));
+    const std::string got = console_until(b, "\nfinished\n");
+    for (const std::string& line : std::initializer_list<std::string>{"page <p id=\"h\">ä</p> true,true,true,true,true,true", "plain <pre>&lt;b&gt;x&lt;/b&gt;</pre>", "no type <pre>&lt;!doctype html&gt;&lt;p&gt;x</pre>", "revoked <p>r</p>",
+                                                                      "unknown null", "before insertion null", "markup <p>markup</p>", "script x blob: c=1 true loading", "boxed null null null", "deep <p>deep</p>", "link <p>by link</p>",
+                                                                      "location <p>by location</p>", "open <p>by open</p>", "stolen TypeError", "finished"})
+        CHECK(line_in(got, line.c_str()));
+}
+
 // fetch() and XMLHttpRequest of a page on 127.0.0.1 to a server on localhost
 void test_page_fetch() {
     TestServer other(cors_site);
@@ -3856,6 +3981,61 @@ void test_play_before_data() {
     }
 }
 
+// preload=none: nothing is asked for until a script wants it; the values are those of Chromium
+void test_preload_none() {
+    std::string wav("RIFF\x24\x1f\0\0WAVEfmt \x10\0\0\0\1\0\1\0\x40\x1f\0\0\x40\x1f\0\0\1\0\x08\0data\0\x1f\0\0", 44);
+    wav.append(0x1f00, '\x80');
+    std::mutex lock;
+    std::string asked;
+    TestServer srv([&](const std::string& req) {
+        if (req.compare(0, 10, "GET /sound") == 0) {
+            const std::lock_guard held(lock);
+            asked += req[req.find('?') + 1];
+            return "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: " + std::to_string(wav.size()) + "\r\n\r\n" + wav;
+        }
+        if (req.compare(0, 10, "GET /held ") == 0)
+            return html("<body><video autoplay muted preload=none src='/sound.mp4?a'></video><video id=n preload=none src='/sound.mp4?n'></video><script>const seen = []; for (const t of ['loadstart', 'suspend', 'error']) n.addEventListener(t, () => { seen.push(t); if (seen.length > 1) console.log('told ' + seen); });</script>");
+        return html(R"HTML(<body><video id=n preload=none src='/sound.mp4?n'></video><video id=p preload=none src='/sound.mp4?p'></video><video id=q preload=none src='/sound.mp4?q'></video><video id=s preload=none><source src='/sound.mp4?s'></video>
+            <video id=u preload=none src='/sound.mp4?u'></video><video id=a preload=none autoplay muted src='/sound.mp4?a'></video><video id=r preload=none src='/sound.mp4?r'></video><script>
+            const made = document.createElement('video'), all = { n, p, q, s, u, r, made }; made.preload = 'none'; made.src = '/sound.mp4?d';
+            const events = {}, state = () => Object.entries(all).map(([k, v]) => k + v.networkState + v.readyState + v.currentSrc.slice(-1)).join(' ');
+            for (const k in all) { events[k] = []; for (const type of ['loadstart', 'suspend', 'canplay', 'error']) all[k].addEventListener(type, () => events[k].push(type)); }
+            setTimeout(() => {
+              console.log('held ' + state()); console.log('events ' + Object.values(events).map(e => e.join('+'))); console.log('ask');
+              setTimeout(() => {
+                p.play().then(() => console.log('p plays')); q.load(); s.preload = 'auto'; u.autoplay = true; r.removeAttribute('preload'); made.preload = 'metadata';
+                setTimeout(() => { console.log('ready ' + Object.entries(all).filter(([, v]) => v.readyState).map(([k]) => k)); console.log('n ' + events.n);
+                  made.preload = 'none'; made.src = '/sound.mp4?e'; setTimeout(() => { console.log('next ' + made.networkState + made.readyState + made.currentSrc.slice(-1));
+                  const v = document.createElement('video'), d = [v.preload]; for (const t of ['bogus', '', 'NONE']) { v.setAttribute('preload', t); d.push(v.preload); } console.log('words ' + d); console.log('finished'); }, 200); }, 600);
+              }, 100); }, 300);</script>)HTML");
+    });
+    {
+        Browser b(800, 600, true); // the timers of the page run while it loads, and no media does then
+        if (!b.js_engine().available()) return;
+        CHECK(b.navigate(srv.url("/held")));
+        const std::string got = console_until(b, "\ntold loadstart,suspend\n");
+        CHECK(line_in(got, "told loadstart,suspend"));
+        const std::lock_guard held(lock);
+        CHECK(asked.find_first_not_of('a') == std::string::npos && !asked.empty());
+        asked.clear();
+    }
+    Browser b(800, 600, false);
+    CHECK(b.navigate(srv.url("/page")));
+    std::string got = console_until(b, "\nask\n");
+    {
+        const std::lock_guard held(lock);
+        CHECK(asked == "a");
+    }
+    got += console_until(b, "\nfinished\n");
+    for (const char* line : {"held n10n p10p q10q s10s u10u r10r made10d", "events loadstart+suspend,loadstart+suspend,loadstart+suspend,loadstart+suspend,loadstart+suspend,loadstart+suspend,loadstart+suspend",
+                             "p plays", "ready p,q,s,r,made", "n loadstart,suspend", "next 10e", "words metadata,metadata,auto,none"})
+        CHECK(line_in(got, line));
+    const std::lock_guard held(lock);
+    std::sort(asked.begin(), asked.end());
+    asked.erase(std::unique(asked.begin(), asked.end()), asked.end()); // a file may come in parts
+    CHECK(asked == "adpqrs");
+}
+
 // The address of a collected wrapper may go to any new object: that one must not stand for the node
 void test_node_identity_after_gc() {
     TestServer srv([](const std::string&) {
@@ -4722,6 +4902,7 @@ void run_net_tests() {
     test_node_identity_after_gc();
     test_media_errors();
     test_play_before_data();
+    test_preload_none();
     test_script_removed_at_once();
     test_loading_elements_stay();
     test_inserted_media();
@@ -4741,6 +4922,9 @@ void run_net_tests() {
     test_location_assignment();
     test_frame_navigation_targets();
     test_blank_navigation_owner();
+    test_frame_location();
+    test_open_named_window();
+    test_blob_frames();
     test_blank_link_owner();
     test_page_fetch();
     test_resource_entries();

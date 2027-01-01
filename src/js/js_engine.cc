@@ -385,6 +385,7 @@ struct DomBridge {
     JsEngine::NavigateHandler* navigate_handler = nullptr;
     JsEngine::FrameNavigateHandler* frame_navigate_handler = nullptr;
     JsEngine::FrameUrlHandler* frame_url_handler = nullptr;
+    JsEngine::WindowTargetHandler* window_target_handler = nullptr;
     JsEngine::UrlHandler* url_handler = nullptr;
     JsEngine::ActivationHandlers* activation = nullptr;
     JsEngine::EvalPolicy* eval_policy = nullptr;
@@ -9213,6 +9214,7 @@ R"JS(
       const s = String(u || '');
       _H.__brwsr_media_sources.delete(s);
       if (typeof _H.__brwsr_mse_revoke_url === 'function') _H.__brwsr_mse_revoke_url(s);
+      _H.__brwsr_blob_revoked(s);
       _H.__brwsr_blob_urls.delete(s);
       _H.__brwsr_blob_objs.delete(s);
     };
@@ -9756,9 +9758,7 @@ R"JS(
     if (!d) return null;
     const existing = _iframeState.get(iframe);
     if (existing && existing.doc === d) {
-      if (urlOverride && existing.loc) {
-        existing.loc.href = String(urlOverride);
-      }
+      if (urlOverride) existing.place(String(urlOverride));
       return existing.win;
     }
     if (existing) {
@@ -9768,11 +9768,11 @@ R"JS(
     }
     const locUrl = String(urlOverride || _H.__brwsr_frame_address(iframe) || (iframe.hasAttribute('srcdoc') ? 'about:srcdoc' : iframe.src || 'about:blank'));
     let iloc = parseUrlParts(locUrl);
-    // The browser scrolls to a place in the frame; an address that it sets itself comes without an event
-    const iGo = (url, isHash) => {
-      const prev = iloc, next = parseUrlParts(String(url), String(url).startsWith('#') ? prev.href : d.baseURI);
+    // The browser scrolls to a place in the document, for everything else it loads a new one
+    const iGo = (url, replace) => {
+      const prev = iloc, next = parseUrlParts(_navigationUrl(url));
+      if (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0]) return _navigateWindow(_windowNumber(iframe), next.href, replace);
       iloc = next;
-      if (!isHash && (!next.href.includes('#') || next.href.split('#')[0] !== prev.href.split('#')[0])) return;
       if (_H.__brwsr_frame_fragment(iframe, next.hash) && next.href !== prev.href)
         iwinProxy.dispatchEvent(_own('HashChangeEvent', 'hashchange', { oldURL: prev.href, newURL: next.href }));
     };
@@ -9784,19 +9784,19 @@ R"JS(
       get hostname() { return iloc.hostname; },
       get port() { return iloc.port; },
       get pathname() { return iloc.pathname; },
-      set pathname(v) { iloc = parseUrlParts(_urlWith(iloc.href, 'pathname', String(v))); },
+      set pathname(v) { iGo(_urlWith(iloc.href, 'pathname', String(v))); },
       get search() { return iloc.search; },
-      set search(v) { iloc = parseUrlParts(_urlWith(iloc.href, 'search', String(v))); },
+      set search(v) { iGo(_urlWith(iloc.href, 'search', String(v))); },
       get hash() { return iloc.hash; },
       set hash(v) {
         const href = _urlWith(iloc.href, 'hash', String(v) || '#');
-        if (parseUrlParts(href).hash !== iloc.hash) iGo(href, true);
+        if (parseUrlParts(href).hash !== iloc.hash) iGo(href);
       },
       get origin() { return iloc.origin; },
       get ancestorOrigins() { return _ancestorOrigins(iloc, iframe); },
       assign(u) { iGo(u); },
-      replace(u) { iGo(u); },
-      reload() {},
+      replace(u) { iGo(u, true); },
+      reload() { if (iloc.protocol !== 'about:') _windowNavigate(_windowNumber(iframe), iloc.href, true, true); },
       toString() { return iloc.href; }
     };
     let iHistLen = 1, iHistState = null;
@@ -9824,7 +9824,8 @@ R"JS(
     const _frameEval = { eval(x) { return typeof x === 'string' ? _evalHere(x) : x; } }.eval;
     const own = { __proto__: _frameBase || (_frameBase = _makeFrameBase()),
       document: d,
-      location: ilocObj,
+      get location() { return ilocObj; },
+      set location(v) { ilocObj.href = v; },
       history: iHist,
       performance: null,
       customElements: iCe,
@@ -9981,11 +9982,11 @@ R"JS(
     own.frames = iwinProxy;
     try {
       d._defaultView = iwinProxy;
-      d.location = ilocObj;
+      Object.defineProperty(d, 'location', { get() { return ilocObj; }, set(v) { ilocObj.href = v; }, enumerable: true, configurable: true });
       d._frameLocation = ilocObj;
       if (!d._readyState) d._readyState = 'complete';
     } catch (_) {}
-    _iframeState.set(iframe, { win: iwinProxy, own, doc: d, loc: ilocObj });
+    _iframeState.set(iframe, { win: iwinProxy, own, doc: d, place(url) { iloc = parseUrlParts(url); } });
     return iwinProxy;
   }
   if (typeof _H.__brwsr_register_iframe_factory === 'function') {
@@ -10062,7 +10063,7 @@ R"JS(
   G.scroll = function scroll(x, y) { _H.__brwsr_scroll_call(G.document, arguments, false); };
   G.scrollTo = function scrollTo(x, y) { _H.__brwsr_scroll_call(G.document, arguments, false); };
   G.scrollBy = function scrollBy(x, y) { _H.__brwsr_scroll_call(G.document, arguments, true); };
-  G.open = function() { return null; }; G.close = function() {};
+  G.open = _openWindow; G.close = function() {};
   G.focus = function() {}; G.blur = function() {};
   G.alert = function() {}; G.confirm = function() { return false; };
   G.prompt = function() { return null; }; G.print = function() {};
@@ -11477,6 +11478,16 @@ R"JS(
     get lastModifiedDate() { return new Date(this._lastModified); }
   }
   _members(File, 'name lastModified webkitRelativePath');
+  // File API 6.3: package data
+  function _packBlob(blob, mode, encoding) {
+    const u8 = blob._u8 || _utf8ToBytes(blob._text || '');
+    if (mode === 'text') return _H.__brwsr_decode_text(u8, '', encoding === undefined ? '' : String(encoding), blob.type);
+    if (mode === 'dataURL') return 'data:' + (blob.type || 'application/octet-stream') + ';base64,' + _u8ToBase64(u8);
+    if (mode === 'arrayBuffer') return _H.__brwsr_crypto_copy_ab(u8);
+    let s = '';
+    for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+    return s;
+  }
   class FileReader extends G.EventTarget {
     constructor() {
       super();
@@ -11509,21 +11520,7 @@ R"JS(
         this._fire('loadstart', 0, total);
         if (this._aborted) return;
         try {
-          let res;
-          if (mode === 'text') {
-            res = _H.__brwsr_decode_text(u8, '', encoding === undefined ? '' : String(encoding), blob.type);
-          } else if (mode === 'dataURL') {
-            const mime = blob.type || 'application/octet-stream';
-            res = 'data:' + mime + ';base64,' + _u8ToBase64(u8);
-          } else if (mode === 'arrayBuffer') {
-            res = (typeof _H.__brwsr_crypto_copy_ab === 'function')
-              ? _H.__brwsr_crypto_copy_ab(u8)
-              : u8.slice().buffer;
-          } else {
-            let s = '';
-            for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
-            res = s;
-          }
+          const res = _packBlob(blob, mode, encoding);
           if (this._aborted) return;
           this._result = res;
           this._readyState = 2;
@@ -11556,6 +11553,18 @@ R"JS(
   FileReader.EMPTY = FileReader.prototype.EMPTY = 0;
   FileReader.LOADING = FileReader.prototype.LOADING = 1;
   FileReader.DONE = FileReader.prototype.DONE = 2;
+  if (_H.__brwsr_worker_port) { // only Workers may wait
+    const read = (name, blob, mode, encoding) => {
+      if (blob instanceof Blob) return _packBlob(blob, mode, encoding);
+      throw new TypeError("Failed to execute '" + name + "' on 'FileReaderSync': parameter 1 is not of type 'Blob'.");
+    };
+    G.FileReaderSync = class FileReaderSync {
+      readAsArrayBuffer(blob) { return read('readAsArrayBuffer', blob, 'arrayBuffer'); }
+      readAsBinaryString(blob) { return read('readAsBinaryString', blob, 'binaryString'); }
+      readAsText(blob, encoding = undefined) { return read('readAsText', blob, 'text', encoding); }
+      readAsDataURL(blob) { return read('readAsDataURL', blob, 'dataURL'); }
+    };
+  }
   class FileList {
     constructor(items) {
       let n = 0;
@@ -20563,6 +20572,29 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_frame_navigated"));
 
+    // Frames that asked for the address before still load it
+    set_hook(b, rt, "__brwsr_blob_revoked", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || br->detached || !argc) return JS_UNDEF;
+        const std::string url = r->toString(a[0]);
+        std::vector<Document::BlobFrame*> waiting;
+        const auto find_in = [&](Document* doc) {
+            if (doc) for (Document::BlobFrame& wait : doc->blob_frames) {
+                const std::string_view src = wait.frame && !wait.file ? trim_view(wait.frame->attr("src")) : std::string_view();
+                if (src.substr(0, src.find('#')) == url) waiting.push_back(&wait);
+            }
+        };
+        const auto find_by = [&](const DomBridge& b) {
+            find_in(b.doc);
+            for (const auto& [id, frame] : b.iframe_root_to_el) if (frame) find_in(frame->iframe_doc.get());
+        };
+        find_by(*br);
+        each_with_origin(br, [&](const DomBridge& other, const std::string&) { find_by(other); });
+        const auto file = waiting.empty() ? nullptr : std::make_shared<BlobFile>();
+        if (file && blob_of_runtime(br, url, file->bytes, &file->type)) for (Document::BlobFrame* wait : waiting) wait->file = file;
+        return JS_UNDEF;
+    }, "__brwsr_blob_revoked"));
+
     set_hook(b, rt, "__brwsr_frame_fragment", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = br && !br->detached && !br->placing_frame && argc >= 2 ? unwrap_node(r, a[0]) : nullptr;
@@ -25464,6 +25496,7 @@ struct JsEngine::Impl {
     JsEngine::NavigateHandler navigate_handler;
     JsEngine::FrameNavigateHandler frame_navigate_handler;
     JsEngine::FrameUrlHandler frame_url_handler;
+    JsEngine::WindowTargetHandler window_target_handler;
     JsEngine::UrlHandler url_handler;
     JsEngine::ActivationHandlers activation;
     JsEngine::EvalPolicy eval_policy;
@@ -25887,9 +25920,10 @@ void JsEngine::set_history_handlers(HistoryHandlers fns) {
     _impl->history = std::move(fns);
 }
 
-void JsEngine::set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url) {
+void JsEngine::set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url, WindowTargetHandler target) {
     _impl->frame_navigate_handler = std::move(navigate);
     _impl->frame_url_handler = std::move(url);
+    _impl->window_target_handler = std::move(target);
 }
 
 // Attributes with scripts and links to them count, an element made later needs a script first
@@ -26174,6 +26208,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.pointers = &pointers;
     st->bridge.navigate_handler = &navigate_handler;
     st->bridge.frame_navigate_handler = &frame_navigate_handler;
+    st->bridge.window_target_handler = &window_target_handler;
     st->bridge.frame_url_handler = &frame_url_handler;
     st->bridge.url_handler = &url_handler;
     st->bridge.activation = &activation;
@@ -26706,6 +26741,12 @@ bool JsEngine::send_iframe_window(Node* iframe, std::string_view event_type, std
         rt_ptr->gcTop = gf.prev;
         return false;
     }
+}
+
+std::shared_ptr<const BlobFile> JsEngine::read_blob(uint32_t document, const std::string& url) {
+    DomBridge* b = document ? _impl->state.bridge_of(document) : _impl->state.page;
+    auto file = std::make_shared<BlobFile>();
+    return b && find_blob(b, url, file->bytes, &file->type) ? file : nullptr;
 }
 
 bool JsEngine::resolve_blob_url(std::string_view url, std::string& out_data) {
@@ -28420,7 +28461,7 @@ NodeRef JsEngine::pointer_target(const NodeRef& hit, const DomPointerEvent&) { r
 void JsEngine::pointer_up(const DomPointerEvent&) {}
 bool JsEngine::validate_form(Node* form) { return !form || !is_invalid(*form); }
 void JsEngine::set_navigate_handler(NavigateHandler) {}
-void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler) {}
+void JsEngine::set_frame_handlers(FrameNavigateHandler, FrameUrlHandler, WindowTargetHandler) {}
 void JsEngine::frame_loaded(Node*, std::string_view, int, int) {}
 void JsEngine::start_frame(Node*) {}
 void JsEngine::frame_resized(const Node&, int, int) {}
@@ -28486,6 +28527,7 @@ void JsEngine::scroll_ended(Node*) {}
 void JsEngine::run_scroll_steps() {}
 bool JsEngine::script_running() const { return false; }
 bool JsEngine::resolve_blob_url(std::string_view, std::string&) { return false; }
+std::shared_ptr<const BlobFile> JsEngine::read_blob(uint32_t, const std::string&) { return nullptr; }
 void JsEngine::set_current_script(Node*) {}
 void JsEngine::report_script_error(bool, const Node*) {}
 Node* JsEngine::current_script() const { return nullptr; }

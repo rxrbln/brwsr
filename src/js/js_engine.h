@@ -147,6 +147,8 @@ public:
     // A script gives the document in a frame another address: its own one, or one of another origin that sees the window
     using FrameNavigateHandler = std::function<void(Node& frame, std::string_view url, bool replace, bool reload)>;
     using FrameUrlHandler = std::function<void(Node& frame, std::string_view url)>; // history.pushState(), location.hash
+    // window.open(): the frame that `target` means for a document, null for the page; false if it would be a new window
+    using WindowTargetHandler = std::function<bool(const Node& document, std::string_view target, Node*& frame)>;
     // What a click by a script does besides its event. `begin` finds the element and changes a checkbox or radio
     // before the event, `end` runs its behavior, or takes the change back
     struct ActivationHandlers {
@@ -290,8 +292,7 @@ public:
     void set_invalid_handler(InvalidHandler fn); // the first control that is not valid gets the focus and its message
     void set_navigate_handler(NavigateHandler fn);
     void set_url_handler(UrlHandler fn);
-    // For frames with a runtime of their own
-    void set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url);
+    void set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url, WindowTargetHandler target);
     void set_history_handlers(HistoryHandlers fns);
     void set_activation_handlers(ActivationHandlers handlers);
     void set_eval_policy(EvalPolicy fn);
@@ -388,6 +389,7 @@ public:
     void run_scroll_steps();
     bool script_running() const;
     bool resolve_blob_url(std::string_view url, std::string& out_data);
+    std::shared_ptr<const BlobFile> read_blob(uint32_t document, const std::string& url); // for a document; null if its origin has no such address
     void set_current_script(Node* script_node);
     Node* current_script() const;
     void note_external_script(const Document* doc, bool runs);

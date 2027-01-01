@@ -51,11 +51,14 @@ R"JS(
     });
     return proxy;
   }
-  function _navigateWindow(w, url, replace) {
-    let next;
-    try { next = new G.URL(String(url), (G.document && G.document.baseURI) || _loc.href); }
+  // As the document of the running script sees it
+  function _navigationUrl(url) {
+    try { return new G.URL(String(url), _scriptDocument().baseURI || _loc.href).href; }
     catch (_) { throw new G.DOMException("Failed to navigate: '" + url + "' is not a valid URL.", 'SyntaxError'); }
-    if (next.protocol !== 'javascript:') _windowNavigate(w, next.href, !!replace);
+  }
+  function _navigateWindow(w, url, replace) {
+    const next = _navigationUrl(url);
+    if (!next.startsWith('javascript:')) _windowNavigate(w, next, !!replace);
   }
   function _farWindow(w) {
     let win = _farWindows.get(w);
@@ -99,6 +102,14 @@ R"JS(
     const here = _windowHere(w);
     if (here === true) return G;
     return here ? _H.__brwsr_iframe_window(here) : _farWindow(w);
+  }
+  // Reaches the windows that are there; the browser opens no new ones for scripts
+  function _openWindow(url = '', target = '_blank', features = '') {
+    const href = String(url) && _navigationUrl(url), name = String(target) || '_blank';
+    const own = _H.__brwsr_running_window(), w = _windowOf(own)?.name === name ? own : _H.__brwsr_window_target(name);
+    const win = _windowOf(w);
+    if (win && href) win.location = href;
+    return w !== own && /(?:^|[\s,])no(?:opener|referrer)(?!\s*=\s*(?:0|no|false)\s*(?:,|$))/i.test(features) ? null : win;
   }
   if (_ownWindow) { // the document of a frame; its place among the windows never changes
     G.parent = _windowOf(_windowParent(_ownWindow));
