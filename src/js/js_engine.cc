@@ -3189,59 +3189,52 @@ void init_shared_dom_proxy_handlers(DomBridge* b) {
     }, "getOwnPropertyDescriptor"));
 }
 
-JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes) {
+// A list for scripts: no array, its elements can not be written (Web IDL 3.9)
+JSVal wrap_list(DomBridge* b, const std::vector<Node*>& nodes, JSObject* proto) {
     JSRuntime* rt = b->rt;
     JSArray* arr = rt->newArray(static_cast<u32>(nodes.size()));
     JSVal arr_val = fromPtr(TAG_ARR, arr);
     GcFrame gf{rt->gcTop, &arr_val, 1};
     rt->gcTop = &gf;
-    if (b->node_list_proto) {
-        arr->flags |= ARR_CUSTOM_PROTO;
-        ArraySlabPool::markDirty(arr);
-        rt->exoticProtos[arr] = fromPtr(TAG_OBJ, b->node_list_proto);
-    }
+    rt->arrSetHostList(arr, proto);
     for (size_t i = 0; i < nodes.size(); ++i)
         arr->data[i] = wrap_node(b, nodes[i]);
     rt->gcTop = gf.prev;
     return arr_val;
 }
 
-JSVal wrap_html_collection(DomBridge* b, const std::vector<Node*>& nodes) {
+JSVal wrap_node_list(DomBridge* b, const std::vector<Node*>& nodes) { return wrap_list(b, nodes, b->node_list_proto); }
+
+// A property of a list by the id or name of an element: [LegacyUnenumerableNamedProperties]. arr has to be rooted
+bool list_name_free(DomBridge* b, JSArray* arr, const std::string& key) {
+    if (key.empty() || std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; })) return false;
+    const u32 pid = b->rt->internProp(key);
+    for (JSObject* p = b->html_collection_proto; p; p = p->proto)
+        if (b->rt->objHasOwn(p, pid) || b->rt->objHasOwnAcc(p, pid)) return false;
+    return !((arr->flags & ARR_HAS_PROPS) && arr->propsObj && b->rt->objHasOwn(arr->propsObj, pid));
+}
+
+void set_list_name(DomBridge* b, JSArray* arr, const std::string& key, JSVal v) {
     JSRuntime* rt = b->rt;
-    JSArray* arr = rt->newArray(static_cast<u32>(nodes.size()));
-    JSVal arr_val = fromPtr(TAG_ARR, arr);
-    GcFrame gf{rt->gcTop, &arr_val, 1};
-    rt->gcTop = &gf;
-    if (b->html_collection_proto) {
-        arr->flags |= ARR_CUSTOM_PROTO;
-        ArraySlabPool::markDirty(arr);
-        rt->exoticProtos[arr] = fromPtr(TAG_OBJ, b->html_collection_proto);
-    }
+    const u32 pid = rt->internProp(key);
+    rt->delProp(fromPtr(TAG_ARR, arr), pid); // scripts can not write it
+    rt->setProp(fromPtr(TAG_ARR, arr), pid, v);
+    if (!(arr->flags & ARR_HAS_PROPS) || !arr->propsObj) return;
+    rt->setObjSlowFlags(arr->propsObj, OBJ_HAS_META);
+    rt->propMeta[arr->propsObj][pid] = PropMeta{false, false, true};
+}
+
+JSVal wrap_html_collection(DomBridge* b, const std::vector<Node*>& nodes) {
+    JSVal list = wrap_list(b, nodes, b->html_collection_proto);
+    GcFrame gf{b->rt->gcTop, &list, 1};
+    b->rt->gcTop = &gf;
+    JSArray* arr = asPtr<JSArray>(list);
     for (size_t i = 0; i < nodes.size(); ++i)
-        arr->data[i] = wrap_node(b, nodes[i]);
-    auto define_named = [&](const std::string& key, JSVal elem_val) {
-        if (key.empty()) return;
-        bool all_digits = true;
-        for (char c : key) { if (c < '0' || c > '9') { all_digits = false; break; } }
-        if (all_digits) return;
-        u32 pid = rt->internProp(key);
-        if (pid == rt->propLength) return;
-        for (JSObject* p = b->html_collection_proto; p; p = p->proto) {
-            if (rt->objHasOwn(p, pid)) return;
-        }
-        if ((arr->flags & ARR_HAS_PROPS) && arr->propsObj && rt->objHasOwn(arr->propsObj, pid)) return;
-        rt->setProp(arr_val, pid, elem_val);
-    };
-    for (size_t i = 0; i < nodes.size(); ++i) {
-        Node* n = nodes[i];
-        if (!n || !is_real_element(n)) continue;
-        std::string_view id_v = n->attr("id");
-        if (!id_v.empty()) define_named(std::string(id_v), arr->data[i]);
-        std::string_view nm_v = n->attr("name");
-        if (!nm_v.empty() && nm_v != id_v) define_named(std::string(nm_v), arr->data[i]);
-    }
-    rt->gcTop = gf.prev;
-    return arr_val;
+        if (nodes[i] && is_real_element(nodes[i]))
+            for (const char* name : {"id", "name"})
+                if (const std::string key(nodes[i]->attr(name)); list_name_free(b, arr, key)) set_list_name(b, arr, key, arr->data[i]);
+    b->rt->gcTop = gf.prev;
+    return list;
 }
 
 bool live_list_matches(const DomBridge* b, const LiveList& l, const Node* n) {
@@ -3304,21 +3297,13 @@ bool node_precedes(const Node* a, const Node* b) {
 
 // One name property; the first element in tree order wins. arr has to be rooted.
 void live_list_add_name(DomBridge* b, LiveList& l, Node* n, const std::string& key) {
-    if (key.empty() || std::all_of(key.begin(), key.end(), [](char c) { return c >= '0' && c <= '9'; })) return;
-    JSRuntime* rt = b->rt;
-    const u32 pid = rt->internProp(key);
     auto it = l.names.find(key);
     if (it != l.names.end()) {
         const Node* first = find_node(b, it->second);
         if (it->second == n->id || (first && node_precedes(first, n))) return;
-    } else {
-        if (pid == rt->propLength) return;
-        for (JSObject* p = b->html_collection_proto; p; p = p->proto)
-            if (rt->objHasOwn(p, pid)) return;
-        if ((l.arr->flags & ARR_HAS_PROPS) && l.arr->propsObj && rt->objHasOwn(l.arr->propsObj, pid)) return;
-    }
+    } else if (!list_name_free(b, l.arr, key)) return;
     l.names[key] = n->id;
-    rt->setProp(fromPtr(TAG_ARR, l.arr), pid, wrap_node(b, n));
+    set_list_name(b, l.arr, key, wrap_node(b, n));
 }
 
 void live_list_add_names(DomBridge* b, LiveList& l, Node* n) {
@@ -3508,11 +3493,7 @@ JSVal live_list(DomBridge* b, Node* root, LiveList::Kind kind, std::string arg =
         l->arg = std::move(arg);
         l->ns = std::move(ns);
         l->arr = rt->newArray(0);
-        if (JSObject* proto = l->named() ? b->html_collection_proto : b->node_list_proto) {
-            l->arr->flags |= ARR_CUSTOM_PROTO;
-            ArraySlabPool::markDirty(l->arr);
-            rt->exoticProtos[l->arr] = fromPtr(TAG_OBJ, proto);
-        }
+        rt->arrSetHostList(l->arr, l->named() ? b->html_collection_proto : b->node_list_proto);
     }
     JSVal v = fromPtr(TAG_ARR, l->arr);
     GcFrame gf{rt->gcTop, &v, 1};
@@ -5425,16 +5406,14 @@ R"JS(
     decode() { return Promise.resolve(); }
   }
   // A control can have the name of any member of its form, so these are not read from the form here
-  const _listedControls = (form) => _H.__brwsr_form_controls(form).filter((el) => el.localName !== 'img' && !(el.localName === 'input' && /^image$/i.test(el.getAttribute('type') || '')));
+  const _listedControls = (form) => [..._H.__brwsr_form_controls(form)].filter((el) => el.localName !== 'img' && !(el.localName === 'input' && /^image$/i.test(el.getAttribute('type') || '')));
   _H.__brwsr_close_dialog_of = (form, submitter) => {
     const dialog = _H.__brwsr_ancestor_dialog(form);
     if (dialog) dialog.close(submitter && _hasAttribute(submitter, 'value') ? _getAttribute(submitter, 'value') : undefined);
   };
   class HTMLFormElement extends HTMLElement {
     get elements() {
-      const col = new HTMLFormControlsCollection();
-      for (const el of _listedControls(this)) col.push(el);
-      return _populateCollectionNames(col);
+      return _populateCollectionNames(_newList(_listedControls(this), HTMLFormControlsCollection));
     }
     get length() { return _listedControls(this).length; }
     submit() { _H.__brwsr_submit(this, null, false); }
@@ -5899,12 +5878,15 @@ R"JS(
   class Location {}
   class Navigator {}
   class Screen {}
-  class NodeList extends Array {
-    item(index) {
-      const i = Number(index) >>> 0;
-      return (i < this.length && this[i] !== undefined) ? this[i] : null;
-    }
-  }
+  // The lists themselves are made by the browser: for scripts they are no arrays, and only the tree changes them
+  const _newList = (nodes, C) => _H.__brwsr_list(nodes, C.prototype);
+  const _listMembers = {
+    get length() { const n = _H.__brwsr_list(this); if (n < 0) throw new TypeError('Illegal invocation'); return n; },
+    item(index) { if (!arguments.length) throw new TypeError('1 argument required, but only 0 present.'); return this[index >>> 0] || null; }
+  };
+  const _iterable = (C, names) => { for (const k of [Symbol.iterator, ...names]) Object.defineProperty(C.prototype, k, { value: Array.prototype[k], writable: true, enumerable: typeof k === 'string', configurable: true }); };
+  class NodeList { constructor() { throw new TypeError('Illegal constructor'); } }
+  _iterable(NodeList, ['entries', 'keys', 'values', 'forEach']);
   class RadioNodeList extends NodeList {
     get value() {
       for (let i = 0; i < this.length; i++) {
@@ -5935,11 +5917,8 @@ R"JS(
       }
     }
   }
-  class HTMLCollection extends Array {
-    item(index) {
-      const i = Number(index) >>> 0;
-      return (i < this.length && this[i] !== undefined) ? this[i] : null;
-    }
+  class HTMLCollection {
+    constructor() { throw new TypeError('Illegal constructor'); }
     namedItem(name) {
       const key = String(name);
       if (!key) return null;
@@ -5952,22 +5931,8 @@ R"JS(
       return null;
     }
   }
-  Object.defineProperty(HTMLCollection.prototype, 'length', {
-    get() {
-      const d = Object.getOwnPropertyDescriptor(this, 'length');
-      return d ? d.value : 0;
-    },
-    enumerable: true,
-    configurable: true
-  });
-  Object.defineProperty(NodeList.prototype, 'length', {
-    get() {
-      const d = Object.getOwnPropertyDescriptor(this, 'length');
-      return d ? d.value : 0;
-    },
-    enumerable: true,
-    configurable: true
-  });
+  _iterable(HTMLCollection, []);
+  for (const C of [NodeList, HTMLCollection]) Object.defineProperties(C.prototype, Object.getOwnPropertyDescriptors(_listMembers));
   // The options of a <select>, which scripts also change by their list
   const _optionLists = new WeakMap(), _selectOf = new WeakMap();
   class HTMLOptionsCollection extends HTMLCollection {
@@ -5981,7 +5946,7 @@ R"JS(
     remove(i) { const el = this[i | 0]; if (el) el.remove(); }
   }
   const _optionListHandler = {
-    get(list, k) { return k in list ? list[k] : Reflect.get(HTMLOptionsCollection.prototype, k, _optionLists.get(_selectOf.get(list))); },
+    get(list, k) { return k === 'length' || Object.hasOwn(list, k) ? list[k] : Reflect.get(HTMLOptionsCollection.prototype, k, _optionLists.get(_selectOf.get(list))); },
     has: (list, k) => k in list || k in HTMLOptionsCollection.prototype,
     getPrototypeOf: () => HTMLOptionsCollection.prototype,
     set(list, k, v) {
@@ -6026,9 +5991,7 @@ R"JS(
       }
       if (matches.length === 0) return null;
       if (matches.length === 1) return matches[0];
-      const rnl = new RadioNodeList();
-      for (let i = 0; i < matches.length; i++) rnl.push(matches[i]);
-      return rnl;
+      return _newList(matches, RadioNodeList);
     }
   }
   function _populateCollectionNames(col) {
@@ -7598,7 +7561,7 @@ R"JS(
     accessor(G.HTMLTitleElement.prototype, 'text', function() { let s = ''; for (let c = this.firstChild; c; c = c.nextSibling) if (c.nodeType === 3) s += c.data; return s; }, function(v) { this.textContent = v; });
     accessor(G.HTMLMapElement.prototype, 'areas', function() { return this.getElementsByTagName('area'); }, undefined);
     accessor(G.HTMLDataListElement.prototype, 'options', function() { return this.getElementsByTagName('option'); }, undefined);
-    accessor(G.HTMLFieldSetElement.prototype, 'elements', function() { return Array.prototype.reduce.call(this.querySelectorAll('button,fieldset,input:not([type=image i]),object,output,select,textarea'), (list, el) => (list.push(el), list), new HTMLCollection()); }, undefined);
+    accessor(G.HTMLFieldSetElement.prototype, 'elements', function() { return _newList([...this.querySelectorAll('button,fieldset,input:not([type=image i]),object,output,select,textarea')], HTMLCollection); }, undefined);
     accessor(HTMLElement.prototype, 'outerText', function() { return this.innerText; }, function(v) {
       const parent = this.parentNode;
       if (!parent) throw new G.DOMException("Failed to set the 'outerText' property on 'HTMLElement': The element has no parent.", 'NoModificationAllowedError');
@@ -12381,11 +12344,11 @@ R"JS(
             if (key === undefined || key === null) return null;
             const str = String(key);
             if (!str) return null;
-            const matches = new HTMLCollection();
+            const matches = [];
             for (const el of elements()) {
               if (el.id === str || el.getAttribute('name') === str) matches.push(el);
             }
-            return matches.length > 1 ? matches : matches[0] || null;
+            return matches.length > 1 ? _newList(matches, HTMLCollection) : matches[0] || null;
           };
           const item = key => {
             if (key === undefined) return null;
@@ -20568,6 +20531,19 @@ void init_dom_bindings(DomBridge* b) {
     }, "__brwsr_node_index"));
 
     // (range, 0: its start, 1: its end, node, offset), or (range, 2, both)
+    // (array, prototype): a list with its elements; (value): the length if it is a list, else -1
+    set_hook(b, rt, "__brwsr_list", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const JSArray* from = argc > 0 && isTag(a[0], TAG_ARR) ? asPtr<JSArray>(a[0]) : nullptr;
+        if (argc < 2) return fromNum(from && (from->flags & ARR_HOST_LIST) ? static_cast<double>(from->len) : -1.0);
+        if (!from || !isTag(a[1], TAG_OBJ)) return JS_UNDEF;
+        JSVal list = fromPtr(TAG_ARR, r->newArray(0));
+        GcFrame gf{r->gcTop, &list, 1};
+        r->gcTop = &gf;
+        r->arrSetHostList(asPtr<JSArray>(list), asPtr<JSObject>(a[1]));
+        for (u32 i = 0; i < from->len; ++i) r->arrAppend(asPtr<JSArray>(list), from->data[i]);
+        r->gcTop = gf.prev;
+        return list;
+    }, "__brwsr_list"));
     set_hook(b, rt, "__brwsr_range_set", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         DomBridge* br = get_bridge(r);
         const auto unit = [&](u32 i) { return argc > i && isNum(a[i]) && asNum(a[i]) > 0.0 ? static_cast<size_t>(asNum(a[i])) : size_t{0}; };
