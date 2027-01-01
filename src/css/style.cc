@@ -4161,7 +4161,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.text_transform = TextTransform::None;
         break;
     case PropId::TextIndent:
-        parse_length(val, st.text_indent, fp, root_font, vw, vh);
+        if (parse_length(val, st.text_indent, fp, root_font, vw, vh) && st.text_indent.unit != Length::Unit::Percent && st.text_indent.unit != Length::Unit::Calc)
+            st.text_indent = Length::px(st.text_indent.resolve(0.0f, fp, root_font, vw, vh)); // it is inherited
         break;
     case PropId::TabSize: {
         float n = 0.0f;

@@ -7348,6 +7348,18 @@ return [G(a),G(b),G(c.shadowRoot.querySelector('div')),G(d)].join('\n')})())_", 
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Text 3, 8.1: children inherit the used length of text-indent, not its em
+void test_inherited_text_indent() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>html{font-size:10px}body{margin:10px;font:16px/20px Arial}.a{font-size:20px;text-indent:2em}.b{text-indent:3rem}.c{text-indent:calc(1em + 1rem);font-size:20px}.d{text-indent:10%;width:200px}p{margin:0;font-size:10px;width:100px}</style><div class=a><span>x</span><p><span>y</span></p></div><div class=b><span>x</span><p><span>y</span></p></div><div class=c><span>x</span><p><span>y</span></p></div><div class=d><span>x</span><p><span>y</span></p></div>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('span')].map(e=>e.getBoundingClientRect().x.toFixed(1)+' '+getComputedStyle(e).textIndent).join(', '))_", &got, &e);
+    const std::string_view want = R"_(50.0 40px, 50.0 40px, 40.0 30px, 40.0 30px, 40.0 30px, 40.0 30px, 30.0 10%, 20.0 10%)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7664,6 +7676,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_inherited_text_indent();
     test_keyframes_by_tree_of_rule();
     test_scoped_keyframes();
     test_ends_of_sheets();
