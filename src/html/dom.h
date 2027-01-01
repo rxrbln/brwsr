@@ -539,6 +539,7 @@ struct Document {
     };
     LayoutFlag dirty_layout;
     uint64_t layout_round = 2; // goes up by 2 with each layout
+    uint64_t style_round = 0;  // the last one before which the style of an element changed
     bool dirty_paint = true;
     std::shared_ptr<const DisplayList> shown; // of a frame: what its window shows, for the painter of the element
     // Counts how often it was set, for what is kept as long as the style sheets are the same

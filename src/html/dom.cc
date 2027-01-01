@@ -1851,7 +1851,9 @@ void Document::mark_layout_dirty(const Node* n, bool own_style) {
     dirty_layout.by_nodes();
     dirty_paint = true;
     note_layout_change(n, own_style);
-    if (own_style && n) const_cast<Node*>(n)->layout_mark = layout_round | 1u;
+    if (!own_style || !n) return;
+    const_cast<Node*>(n)->layout_mark = layout_round | 1u;
+    style_round = layout_round;
 }
 
 void Document::note_layout_change(const Node* n, bool own_style) {

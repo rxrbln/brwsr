@@ -118,14 +118,24 @@ struct LayoutBox {
     bool closed = false; // all that it depends on is in `origin` and its own nodes, and nothing around it depends on more than its size
     bool plain = false;  // nothing in it is moved or sized after the layout
     bool open_items = false; // it contains items of a list that is around it
-    // Of a cell of a table, also for the next layout: its widths in tables with so much room, and its box before it was fitted into the row
-    struct Cell {
-        struct Widths { float room, min, max; };
-        std::vector<Widths> widths;
-        float w = -1.0f, h = 0.0f, content_h = 0.0f, baseline = 0.0f; // w: below 0 if the box cannot be kept
-        float down = 0.0f; // how far its content was moved in the row
+    // Of an item of a flex box or grid and a cell of a table, also for the next layout: see LayoutCtx::layout_item()
+    struct Item {
+        struct Width { uint8_t kind; float room, width; };
+        std::vector<Width> widths; // as measured for this much room
+        struct Made {
+            float w = 0.0f, h = 0.0f;
+            bool shrink = false;
+            float forced_w = -1.0f, forced_h = -1.0f;
+            bool later = false; // it gets its height in the next step
+            bool operator==(const Made&) const = default;
+        } made;
+        bool closed = false; // the box depends on nothing else
+        bool kept = false;   // it is from the last layout
+        bool settled = false;
+        float h = 0.0f, content_h = 0.0f, baseline = NAN; // before it was fitted into its place
+        float fitted = 0.0f; // by how much it was made higher, or its content was moved down
     };
-    std::unique_ptr<Cell> cell;
+    std::unique_ptr<Item> item;
     float scroll_h = 0.0f;
     float scroll_left = 0.0f;
     float scroll_top = 0.0f;
