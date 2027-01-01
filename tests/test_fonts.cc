@@ -8,6 +8,7 @@
 #include "gfx/font.h"
 #include "gfx/font_file.h"
 #include "gfx/image.h"
+#include "gfx/svg.h"
 #include "gfx/system_fonts.h"
 #include "file_server.h"
 
@@ -668,6 +669,25 @@ void test_svg_text_path() {
         }
         const bool same = std::equal(box, box + 4, cases[i].box, [](int a, int o) { return std::abs(a - o) <= 1; }) && std::abs(ink - cases[i].ink) <= cases[i].ink / 50;
         if (!same) std::fprintf(stderr, "  %s: got %d.%d.%d.%d %d\n", cases[i].svg, box[0], box[1], box[2], box[3], ink);
+        CHECK(same);
+    }
+}
+
+// A size with a unit in a file of its own, which has no computed styles
+void test_svg_file_font_size() {
+    FontEngine fonts;
+    const auto draw = [&](const std::string& body) {
+        Image img;
+        CHECK(decode_svg("<svg xmlns='http://www.w3.org/2000/svg' width='100' height='40'>" + body + "</svg>", 0, 0, Color::black(), img, &fonts));
+        return img.rgba;
+    };
+    const auto want = draw("<text y='30' font-size='24'>HHH</text>"), small = draw("<text y='30'>HHH</text>");
+    CHECK(want != small);
+    for (const char* body : {"<text y='30' font-size='24px'>HHH</text>", "<text y='30' style='font-size:24px'>HHH</text>", "<text y='30' style='font-size: 24px '>HHH</text>",
+                             "<g style='font-size:24px'><text y='30'><tspan>HHH</tspan></text></g>", "<text y='30' font-size='1.5em'>HHH</text>", "<text y='30' font-size='18pt'>HHH</text>",
+                             "<text y='30' font-size='24' letter-spacing='0px' word-spacing='3px'>HHH</text>"}) {
+        const bool same = draw(body) == want;
+        if (!same) std::fprintf(stderr, "  %s\n", body);
         CHECK(same);
     }
 }
@@ -1358,6 +1378,7 @@ void run_font_tests() {
     test_auto_descriptors();
     test_svg_text_path();
     test_font_dirs();
+    test_svg_file_font_size();
     test_field_widths();
     test_local_fonts();
     test_early_layout();

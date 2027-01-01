@@ -991,8 +991,9 @@ void apply_svg_style(const Node* node, SvgStyle& st, SvgContext& ctx, SvgEffects
         Declaration d;
         d.property = e.prop;
         d.value = e.val;
-        float px = 0.0f;
-        if ((id == PropId::FontSize || id == PropId::LetterSpacing || id == PropId::WordSpacing) && parse_float(e.val, px)) d.value += "px";
+        // A bare number is in px
+        const std::string_view number = trim_view(e.val);
+        if ((id == PropId::FontSize || id == PropId::LetterSpacing || id == PropId::WordSpacing) && !number.empty() && (is_ascii_digit(number.back()) || number.back() == '.')) d.value += "px";
         d.prop_id = id;
         fonts.push_back(std::move(d));
     }
