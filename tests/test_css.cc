@@ -3402,6 +3402,57 @@ void test_wide_items_of_rows() {
 54 DIV  0 1757 42 60)_");
 }
 
+// CSS Syntax 3 5.5; the answers are those of Chromium
+void test_broken_sheets() {
+    check_answers(__LINE__, R"_(<!doctype html><body>)_",
+        R"_((()=>{const o=[],l=["a: b; } .X{color:red}", "} .X{color:red}", "; .X{color:red}", "a: b; } @media all{.X{color:red}}", "} @media all{.X{color:red}}", "a: b; .X{color:red}", "@media all{ a: b; .X{color:red}}", "@media all{ ; .X{color:red}}", "@media all{ foo; .X{color:red}}", "} .Y{} .X{color:red}", "a: b; } @media all{.X{color:red}} .X{color:red}", "@supports (display:block){a: b; } .X{color:red}", ".Y{ } } .X{color:red}", ".X{color:red;} }", "--a: {b:c} .X{color:red}", ".Y{ --a: } .X{color:red}", "@foo; .X{color:red}", "@foo } .X{color:red}", "@foo } ; .X{color:red}", "a ) .X{color:red}", ") .X{color:red}", ".Y{ ) } .X{color:red}", ".Y{ ( } .X{color:red}", ".Y{ [ } ] .X{color:red} } .X{color:red}", "@media all { } } .X{color:red}", "<!-- .X{color:red}", "--> .X{color:red}", ".Y{} --> } .X{color:red}", "@media all{ } .X{color:red}", "a: b; } } .Y{} .X{color:red}", "@media all{ .Y{} } .X{color:red}", "@media ) all{ .X{color:red}}", "@media all{ .Y{ ; } ; .X{color:red}}", "@layer a; } .X{color:red}", "@foo ( } .X{color:red}", "a ( } .X{color:red} .X{color:red}", "a [ { } ] .X{color:red} .X{color:red}", ".Y ( {} .X{color:red}", "@media all{ foo } .X{color:red}", ".X{ } color:red } .X{color:red}", ".X{ a{ } color:red }", ".X{ a; color:red }", ".X{ a{}; color:red }", ".X{ :b{} color:red }", ".X{ foo:b{} color:red }", ".X{ a; b{} color:red }"];l.forEach((t,i)=>{const s=document.createElement('style');s.textContent=t.replace(/X/g,'x');document.head.append(s);const p=document.createElement('p');p.className='x';document.body.append(p);const c=getComputedStyle(p).color;o.push(i+' '+(c==='rgb(255, 0, 0)'));s.remove();p.remove()});return o.join('\n')})())_", R"_(0 false
+1 false
+2 false
+3 false
+4 false
+5 false
+6 false
+7 false
+8 false
+9 true
+10 true
+11 true
+12 false
+13 true
+14 true
+15 true
+16 true
+17 false
+18 true
+19 false
+20 false
+21 true
+22 false
+23 true
+24 false
+25 true
+26 true
+27 false
+28 true
+29 true
+30 true
+31 false
+32 false
+33 false
+34 false
+35 false
+36 true
+37 false
+38 true
+39 false
+40 true
+41 true
+42 true
+43 true
+44 true
+45 true)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11426,6 +11477,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_broken_sheets();
     test_wide_items_of_rows();
     test_used_sizes();
     test_offsets_in_scrollers();

@@ -1600,15 +1600,10 @@ void parse_style_block(std::string_view sel_text, const SelectorListPtr& nest, s
             }
             if (p < dn && decl_text[p] == '{') {
                 std::string_view nsel = trim_view(decl_text.substr(seg_s, p - seg_s));
-                ++p;
-                size_t nb_s = p;
-                int nbd = 1;
-                while (p < dn && nbd > 0) {
-                    const char c = decl_text[p];
-                    p = css_token_end(decl_text, p);
-                    nbd += (c == '{') - (c == '}');
-                }
-                std::string_view nbody = decl_text.substr(nb_s, nbd > 0 ? dn - nb_s : p - nb_s - 1);
+                const size_t nb_s = p + 1;
+                bool closed = false;
+                p = css_block_end(decl_text, p, &closed);
+                std::string_view nbody = decl_text.substr(nb_s, p - nb_s - closed);
                 if (bad && !nsel.starts_with("@")) continue;
                 if (!nsel.empty() && nsel[0] != '@') {
                     nested_rules.push_back({nsel, nbody});
@@ -1702,7 +1697,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
     enum class Head : uint8_t { Layers, Imports, Namespaces, Rules } head = depth == 0 ? Head::Layers : Head::Rules;
     while (i < n) {
         while (i < n) {
-            if (is_ascii_space(s[i]) || s[i] == ';') { ++i; continue; }
+            if (is_ascii_space(s[i])) { ++i; continue; }
             if (depth == 0 && s[i] == '<' && s.substr(i, 4) == "<!--") { i += 4; continue; } // CSS Syntax 3 5.4.1
             if (depth == 0 && s[i] == '-' && s.substr(i, 3) == "-->") { i += 3; continue; }
             if (i + 1 < n && s[i] == '/' && s[i + 1] == '*') {
@@ -1717,12 +1712,7 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
 
         if (s[i] == '@') {
             size_t start = i;
-            for (int parens = 0; i < n; i = css_token_end(s, i)) {
-                const char c = s[i];
-                if (c == '{' || (c == ';' && parens == 0)) break;
-                if (c == '(') ++parens;
-                else if (c == ')' && parens > 0) --parens;
-            }
+            while (i < n && s[i] != '{' && s[i] != ';') i = s[i] == '(' || s[i] == '[' ? css_block_end(s, i) : css_token_end(s, i);
             std::string prelude_clean_buf;
             std::string_view prelude = trim_view(s.substr(start, i - start));
             if (prelude.find("/*") != std::string_view::npos) {
@@ -1819,15 +1809,10 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
                 }
                 continue;
             }
-            ++i;
-            size_t body_start = i;
-            int bd = 1;
-            while (i < n && bd > 0) {
-                const char c = s[i];
-                i = css_token_end(s, i);
-                bd += (c == '{') - (c == '}');
-            }
-            std::string_view body = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1); // the end of the sheet closes it, too
+            const size_t body_start = i + 1;
+            bool closed = false;
+            i = css_block_end(s, i, &closed);
+            std::string_view body = s.substr(body_start, i - body_start - closed); // the end of the sheet closes it, too
             if (head != Head::Rules) {
                 static constexpr std::string_view kBlocks[] = {"@media", "@supports", "@layer", "@font-face", "@keyframes", "@-webkit-keyframes", "@container", "@scope", "@property", "@page",
                                                                "@counter-style", "@font-feature-values", "@font-palette-values", "@starting-style", "@view-transition", "@position-try", "@function"};
@@ -1951,18 +1936,14 @@ void parse_rules_into(std::string_view s, Stylesheet& sheet, uint32_t& order, co
 
         size_t sel_start = i;
         bool bad = false;
-        while (i < n && s[i] != '{' && s[i] != '}') i = css_token_end(s, i, &bad);
-        if (i >= n || s[i] == '}') { if (i < n) ++i; continue; }
+        // CSS Syntax 3 5.5.3: everything up to the block, also a stray brace or semicolon, which makes it invalid
+        while (i < n && s[i] != '{') i = s[i] == '(' || s[i] == '[' ? css_block_end(s, i, nullptr, &bad) : css_token_end(s, i, &bad);
+        if (i >= n) break;
         std::string_view sel_text = s.substr(sel_start, i - sel_start);
-        ++i;
-        size_t body_start = i;
-        int bd = 1;
-        while (i < n && bd > 0) {
-            const char c = s[i];
-            i = css_token_end(s, i);
-            bd += (c == '{') - (c == '}');
-        }
-        std::string_view decl_text = s.substr(body_start, bd > 0 ? n - body_start : i - body_start - 1);
+        const size_t body_start = i + 1;
+        bool closed = false;
+        i = css_block_end(s, i, &closed);
+        std::string_view decl_text = s.substr(body_start, i - body_start - closed);
         if (bad) continue;
         if (head != Head::Rules && is_valid_selector(sel_text)) head = Head::Rules;
         parse_style_block(sel_text, nullptr, decl_text, sheet, order, env, depth, cur_layer, cur_scopes, cur_containers, base, around);

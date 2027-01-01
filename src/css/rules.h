@@ -28,4 +28,7 @@ inline size_t css_token_end(std::string_view s, size_t i, bool* bad = nullptr) {
     return c == '/' || c == '"' || c == '\'' || c == '\\' || c == '(' ? css_long_token_end(s, i, bad) : i + 1;
 }
 
+// Position behind the bracket that closes the one at i, and whether there is one
+size_t css_block_end(std::string_view s, size_t i, bool* closed = nullptr, bool* bad = nullptr);
+
 } // namespace brwsr
