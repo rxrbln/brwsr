@@ -1588,6 +1588,14 @@ void test_frame_window_events() {
     CHECK(p.expect(p.in_frame("x", "addEventListener('z', e => e.stopPropagation(), true); q.addEventListener('z', note('no')); q.dispatchEvent(new Event('z', { bubbles: true })); return log.length"), "0"));
 }
 
+// CSSOM 6.8: each document has a list of its own, also when a script of another one asks
+void test_frame_style_sheets() {
+    Framed p(Framed::box("x", "", "<style>p{color:red}b{top:0}</style><p id=q>x</p><script>var mine = document.styleSheets</script>"));
+    CHECK(p.expect(p.eval("var d = x.contentDocument, s = d.styleSheets; [s.length, s[0].cssRules.length, s[0] === d.querySelector('style').sheet, s === d.styleSheets, s === x.contentWindow.mine, document.styleSheets.length].join()"),
+                   "1,2,true,true,true,0"));
+    CHECK(p.expect(p.eval("s[0].insertRule('p { width: 7px }', 2); d.head.append(d.createElement('style')); [x.contentWindow.getComputedStyle(d.getElementById('q')).width, s.length].join()"), "7px,2"));
+}
+
 // What one script of a frame declares the next one sees, by the rules of the language, and the page does not
 void test_frame_declarations() {
     const std::string scripts = "<body><script>var log = []; var a = 1, b = 2; let c = 3, d = 4; function f() { return a + b; } { function g() { return 7; } } for (var i = 0, n = 5; i < n; ++i); "
@@ -1932,6 +1940,7 @@ void run_frame_tests() {
     test_errors_of_frames();
     test_document_open();
     test_frame_window_events();
+    test_frame_style_sheets();
     test_frame_declarations();
     test_frame_script_address();
     test_frame_jobs_end();

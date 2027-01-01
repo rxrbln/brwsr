@@ -12507,14 +12507,12 @@ R"JS(
         }
       });
     };
-    const _liveStyleSheets = _makeSheetList(doc), _sheetLists = new WeakMap();
+    const _sheetLists = new WeakMap(); // by document and shadow root
+    const _sheetListOf = (root) => { let list = _sheetLists.get(root); if (!list) _sheetLists.set(root, list = _makeSheetList(root)); return list; };
     const _docAccessor = (name, get, set) => Object.defineProperty(Document.prototype, name, { get, set, enumerable: true, configurable: true });
     const _docMethod = (name, value) => Object.defineProperty(Document.prototype, name, { value, writable: true, enumerable: true, configurable: true });
-    _docAccessor('styleSheets', function() { return this === doc ? _liveStyleSheets : this._styleSheets || (this._styleSheets = []); });
-    Object.defineProperty(ShadowRoot.prototype, 'styleSheets', {
-      get() { let list = _sheetLists.get(this); if (!list) _sheetLists.set(this, list = _makeSheetList(this)); return list; },
-      enumerable: true, configurable: true
-    });
+    _docAccessor('styleSheets', function() { return _sheetListOf(this); });
+    Object.defineProperty(ShadowRoot.prototype, 'styleSheets', { get() { return _sheetListOf(this); }, enumerable: true, configurable: true });
     // CSS Font Loading 3; the browser knows each font by a number.
     // (operation, document, number or font, ...)
     const _fontNative = (...a) => typeof _H.__brwsr_fonts === 'function' ? _H.__brwsr_fonts(...a) : 0;
