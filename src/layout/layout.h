@@ -99,6 +99,9 @@ struct LayoutBox {
     bool block_part = false;      // one around blocks that divide the element
     bool lasting = false;         // of an inline element, also if its style draws nothing but text
     std::unique_ptr<std::vector<uint32_t>> hit_order;
+    // Of many children in the order of painting: around 16 in the first level, around 16 of those in the next
+    struct HitArea { float l, t, r, b; };
+    mutable std::unique_ptr<std::vector<std::vector<HitArea>>> hit_areas; // made by the first hit test
     std::unique_ptr<std::pair<std::vector<float>, std::vector<float>>> grid_tracks; // used columns and rows of a grid
     std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
 

@@ -6915,28 +6915,67 @@ bool hit_visual_bounds_may_hit(const LayoutBox& b, float px, float py, float sx,
     return false;
 }
 
-template <typename Fn>
-void hit_for_each_paint_child(const LayoutBox& box, Fn&& fn) {
-    if (box.children_need_sort && box.hit_order && box.hit_order->size() == box.children.size()) {
-        for (size_t i = box.hit_order->size(); i-- > 0;) {
-            fn(box.children[(*box.hit_order)[i]].get());
-        }
-    } else {
-        for (const auto& ch : box.children) fn(ch.get());
-    }
+constexpr size_t kHitFan = 16;
+
+const LayoutBox* nth_painted(const LayoutBox& box, size_t i) {
+    const bool sorted = box.children_need_sort && box.hit_order && box.hit_order->size() == box.children.size();
+    return box.children[sorted ? (*box.hit_order)[box.children.size() - 1 - i] : i].get();
 }
 
-template <typename Fn>
-void hit_for_each_reverse_paint_child(const LayoutBox& box, Fn&& fn) {
-    if (box.children_need_sort && box.hit_order && box.hit_order->size() == box.children.size()) {
-        for (uint32_t idx : *box.hit_order) {
-            if (fn(box.children[idx].get())) return;
+const std::vector<std::vector<LayoutBox::HitArea>>& hit_areas_of(const LayoutBox& box) {
+    if (box.hit_areas) return *box.hit_areas;
+    using Area = LayoutBox::HitArea;
+    constexpr float kAll = std::numeric_limits<float>::infinity();
+    auto levels = std::make_unique<std::vector<std::vector<Area>>>();
+    const auto add_level = [&](size_t n, auto&& area) {
+        std::vector<Area> level((n + kHitFan - 1) / kHitFan, Area{kAll, kAll, -kAll, -kAll});
+        for (size_t i = 0; i < n; ++i) {
+            Area& all = level[i / kHitFan];
+            const Area a = area(i);
+            all = {std::min(all.l, a.l), std::min(all.t, a.t), std::max(all.r, a.r), std::max(all.b, a.b)};
         }
-    } else {
-        for (size_t i = box.children.size(); i-- > 0;) {
-            if (fn(box.children[i].get())) return;
-        }
+        levels->push_back(std::move(level));
+    };
+    add_level(box.children.size(), [&](size_t i) {
+        const LayoutBox* ch = nth_painted(box, i);
+        if (!ch) return Area{kAll, kAll, -kAll, -kAll};
+        if (has_3d_context(*ch) || ch->is_sticky) return Area{-kAll, -kAll, kAll, kAll}; // as in hit_visual_bounds_may_hit()
+        const Rect& v = ch->visual_bounds;
+        return Area{v.x, v.y, v.x + v.w, v.y + v.h};
+    });
+    while (levels->back().size() > kHitFan) {
+        const std::vector<Area> below = levels->back();
+        add_level(below.size(), [&](size_t i) { return below[i]; });
     }
+    box.hit_areas = std::move(levels);
+    return *box.hit_areas;
+}
+
+// Calls fn for the children that can be at the point, and some others, from the first or the last painted one until it returns true
+template <typename Fn>
+bool hit_for_each_child(const LayoutBox& box, float px, float py, float sx, float sy, bool in_fixed, bool from_top, Fn&& fn) {
+    const size_t n = box.children.size();
+    if (n <= 2 * kHitFan) {
+        for (size_t i = 0; i < n; ++i) if (fn(nth_painted(box, from_top ? n - 1 - i : i))) return true;
+        return false;
+    }
+    const auto& levels = hit_areas_of(box);
+    const auto in = [](const LayoutBox::HitArea& a, float x, float y) { return x >= a.l && x <= a.r && y >= a.t && y <= a.b; };
+    const auto walk = [&](const auto& self, size_t level, size_t first, size_t count) -> bool { // level 0: children
+        for (size_t k = 0; k < count; ++k) {
+            const size_t i = first + (from_top ? count - 1 - k : k);
+            if (level == 0) {
+                if (fn(nth_painted(box, i))) return true;
+                continue;
+            }
+            const LayoutBox::HitArea& a = levels[level - 1][i];
+            if (!in(a, px, py) && (in_fixed || !in(a, px - sx, py - sy))) continue;
+            const size_t below = level == 1 ? n : levels[level - 2].size();
+            if (self(self, level - 1, i * kHitFan, std::min(kHitFan, below - i * kHitFan))) return true;
+        }
+        return false;
+    };
+    return walk(walk, levels.size(), 0, levels.back().size());
 }
 
 struct HitLayer {
@@ -6954,9 +6993,9 @@ void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, f
                         std::vector<HitLayer>& pos_sc) {
     if (stack_low()) return;
     const bool pfg = hit_is_flex_or_grid(parent);
-    hit_for_each_paint_child(parent, [&](const LayoutBox* ch) {
-        if (!ch || ch->style.visually_hidden) return;
-        if (!hit_visual_bounds_may_hit(*ch, px, py, sx, sy, in_fixed)) return;
+    hit_for_each_child(parent, px, py, sx, sy, in_fixed, false, [&](const LayoutBox* ch) -> bool {
+        if (!ch || ch->style.visually_hidden) return false;
+        if (!hit_visual_bounds_may_hit(*ch, px, py, sx, sy, in_fixed)) return false;
 
         const auto& cst = ch->style;
         const uint32_t cur_seq = seq++;
@@ -6970,16 +7009,16 @@ void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, f
             if (z < 0) neg_sc.push_back(item);
             else if (z > 0) pos_sc.push_back(item);
             else zero_pos.push_back(item);
-            return;
+            return false;
         }
         if (hit_establishes_stacking_context(*ch, false, pfg)) {
-            if (hit_point_blocked_by_clips(active_clips, cst.position, test_x, test_y)) return;
+            if (hit_point_blocked_by_clips(active_clips, cst.position, test_x, test_y)) return false;
             int z = cst.z_index_auto ? 0 : cst.z_index;
             HitLayer item{ch, z, cur_seq, true, false};
             if (z < 0) neg_sc.push_back(item);
             else if (z > 0) pos_sc.push_back(item);
             else zero_pos.push_back(item);
-            return;
+            return false;
         }
         if (cst.position != Position::Static) {
             if (!hit_point_blocked_by_clips(active_clips, cst.position, test_x, test_y)) {
@@ -7015,6 +7054,7 @@ void collect_hit_layers(const LayoutBox& parent, float px, float py, float sx, f
             }
         }
         for (size_t ci : cleared_abs_overflow) active_clips[ci].applies_to_abs = false;
+        return false;
     });
 }
 
@@ -7046,7 +7086,7 @@ const Node* hit_test_normal_flow_children(const LayoutBox& parent, float px, flo
     if (stack_low()) return nullptr;
     const bool pfg = hit_is_flex_or_grid(parent);
     const Node* found = nullptr;
-    hit_for_each_reverse_paint_child(parent, [&](const LayoutBox* ch) -> bool {
+    hit_for_each_child(parent, px, py, 0.0f, 0.0f, true, true, [&](const LayoutBox* ch) -> bool {
         if (!ch || ch->style.visually_hidden) return false;
         const auto& cst = ch->style;
         if (cst.position != Position::Static || hit_establishes_stacking_context(*ch, false, pfg)) return false;
@@ -7572,6 +7612,7 @@ void update_bounds(LayoutBox& b) {
         if (counts && !clips_y) reach(ch->reach_r, ch->reach_b);
     }
     b.visual_bounds = {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)};
+    b.hit_areas.reset();
     if (root) {
         b.scroll_w = std::max(b.border_box.w, b.reach_r - b.border_box.x);
         b.scroll_h = std::max(b.border_box.h, b.reach_b - b.border_box.y);
@@ -7579,6 +7620,7 @@ void update_bounds(LayoutBox& b) {
 }
 
 void shift_bounds(LayoutBox& b, float dx, float dy) {
+    b.hit_areas.reset();
     b.visual_bounds.x += dx;
     b.visual_bounds.y += dy;
     b.reach_r += dx;

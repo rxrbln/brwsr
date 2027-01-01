@@ -224,10 +224,41 @@ void test_same_styles() {
     }
 }
 
+// Many children: the hit is the topmost one, also after they moved
+void test_hits() {
+    Page p("<style>p { margin: 0; height: 10px; width: 100px } .up { position: relative; top: -10px } #z { position: relative; z-index: 1; height: 30px; margin-bottom: -20px }"
+           "#a { position: absolute; left: 200px; top: 5px; width: 50px; height: 4000px } #f { position: fixed; right: 0; top: 0; width: 20px; height: 20px }"
+           "#s { position: sticky; top: 0 } #t { transform: translateX(300px) }</style><div id=box></div>");
+    p.eval("const ids = { 40: 'z', 60: 'a', 61: 'f', 90: 's', 120: 't' };"
+           "box.innerHTML = Array.from({ length: 300 }, (_, i) => `<p id=${ids[i] || 'p' + i} ${i == 20 ? 'class=up' : ''}>`).join('');"
+           "var at = (x, y) => (document.elementFromPoint(x, y) || {}).id || ''");
+    CHECK(p.expect("[at(5, 5), at(5, 155), at(5, 195), at(5, 205), at(210, 50), at(210, 3), at(395, 5), at(150, 50)].join()", "p0,p15,p20,box,a,box,f,box"));
+    CHECK(p.expect("scrollTo(0, 300); [at(5, 105), at(5, 125), document.elementsFromPoint(5, 125).map(e => e.id || e.tagName).join(' ')].join()", "z,z,z p42 box BODY HTML"));
+    CHECK(p.expect("scrollTo(0, 2000); [at(5, 5), at(395, 5), at(5, 15), at(210, 50)].join()", "s,f,p203,a"));
+    CHECK(p.expect("scrollTo(0, 1100); at(305, t.getBoundingClientRect().top + 5)", "t"));
+    p.eval("scrollTo(0, 0); p7.style.transform = 'translate(300px, 100px)'; a.style.transform = 'translateX(50px)'");
+    CHECK(p.expect("[at(305, 175), at(5, 75), at(210, 50), at(260, 50)].join()", "p7,box,box,a"));
+    p.eval("p7.style.transform = ''; a.style.transform = ''; a.style.left = '150px'; p3.remove()");
+    CHECK(p.expect("[at(305, 175), at(5, 35), at(210, 50), at(160, 50)].join()", "box,p4,box,a"));
+
+    std::map<int, std::unique_ptr<Page>> pages;
+    const auto ask = [&](int n) {
+        auto& page = pages[n];
+        if (!page) {
+            std::string html = "<style>p { margin: 0; height: 10px }</style>";
+            for (int i = 0; i < n; ++i) html += "<p>x</p>";
+            page = std::make_unique<Page>(html);
+        }
+        page->eval("for (let i = 0; i < 2000; i++) document.elementFromPoint(5, i % 300)");
+    };
+    CHECK(best_ms(16000, ask) < best_ms(1000, ask) * 6 + 20); // in proportion to the page: 16
+}
+
 } // namespace
 
 void run_growth_tests() {
     test_same_styles();
+    test_hits();
     test_observed_once();
     test_mutation_observers();
     test_floats();
