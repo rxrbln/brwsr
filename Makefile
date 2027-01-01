@@ -30,7 +30,7 @@ CORE_SRC := \
 	src/net/webcrypto.cc \
 	src/js/wasm.cc \
 	src/html/dom.cc \
-	src/html/parser.cc \
+	src/html/parser.cc src/html/tree_builder.cc \
 	src/css/css.cc \
 	src/css/invalidation.cc src/css/length_math.cc \
 	src/css/style.cc \
@@ -256,7 +256,7 @@ $(BUILD)/host/tests/compliance/parser.o: src/html/parser.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(HOST_CXXFLAGS) -DBRWSR_TEST_TOKENIZER -c -o $@ $<
 
-$(BUILD)/compliance-probe: $(PROBE_OBJ) $(BUILD)/host/src/core/url.o $(BUILD)/host/src/core/idna.o $(BUILD)/host/src/core/encoding.o $(BUILD)/host/src/html/dom.o $(BUILD)/host/src/css/invalidation.o
+$(BUILD)/compliance-probe: $(PROBE_OBJ) $(BUILD)/host/src/core/url.o $(BUILD)/host/src/core/idna.o $(BUILD)/host/src/core/encoding.o $(BUILD)/host/src/html/dom.o $(BUILD)/host/src/html/tree_builder.o $(BUILD)/host/src/css/invalidation.o
 	$(CXX) $(BITS_FLAG) -o $@ $^ $(EXTRA_LDFLAGS)
 
 -include $(PROBE_OBJ:.o=.d)

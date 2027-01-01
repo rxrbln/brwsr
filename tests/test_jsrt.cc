@@ -540,7 +540,7 @@ void test_document_structure() {
         {"<body style=\"margin:0\">x</body>", "<html><head></head><body style=\"margin:0\">x</body></html>"},
         {"<!DOCTYPE html><body style=\"margin:0\"><p>x", "<html><head></head><body style=\"margin:0\"><p>x</p></body></html>"},
         {"<head><title>t</title></head><body class=b>x</body>", "<html><head><title>t</title></head><body class=\"b\">x</body></html>"},
-        {"<title>t</title>\nhello <b>w</b>", "<html><head><title>t</title></head><body>hello <b>w</b></body></html>"},
+        {"<title>t</title>\nhello <b>w</b>", "<html><head><title>t</title>\n</head><body>hello <b>w</b></body></html>"},
         {"<body class=b>x</body>tail<p>q</p>", "<html><head></head><body class=\"b\">xtail<p>q</p></body></html>"},
         {"<body><p>x</p></body>\n<!--c-->", "<html><head></head><body><p>x</p>\n</body><!--c--></html>"},
         // Without </head>
@@ -557,9 +557,9 @@ void test_document_structure() {
         {"<p>a<html lang=en><b>b<body class=b id=i>c</b>d<body class=x title=t>", "<html lang=\"en\"><head></head><body class=\"b\" id=\"i\" title=\"t\"><p>a<b>bc</b>d</p></body></html>"},
         {"<div><template><body class=b></template></div>", "<html><head></head><body><div><template></template></div></body></html>"},
         {"", "<html><head></head><body></body></html>"},
-        // A complete page stays as it is
+        // White space before <head> is dropped, the one after </body> belongs to the body
         {"<!doctype html>\n<html>\n<head>\n<title>t</title>\n</head>\n<body>\nx\n</body>\n</html>\n",
-         "<html>\n<head>\n<title>t</title>\n</head>\n<body>\nx\n</body>\n</html>"},
+         "<html><head>\n<title>t</title>\n</head>\n<body>\nx\n\n\n</body></html>"},
     };
     for (const auto& c : cases) {
         Page p(c[0]);

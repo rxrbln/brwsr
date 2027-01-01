@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "html/parser.h"
+#include "html/tree_builder.h"
 #include "core/str.h"
 
 #include <algorithm>
@@ -24,77 +25,6 @@ void record_token(std::string_view kind, std::string_view data,
 #endif
 
 namespace {
-
-bool is_void_tag(std::string_view tag) {
-    if (tag.empty()) return false;
-    switch (tag[0]) {
-    case 'a': return tag == "area";
-    case 'b': return tag == "br" || tag == "base";
-    case 'c': return tag == "col";
-    case 'e': return tag == "embed";
-    case 'h': return tag == "hr";
-    case 'i': return tag == "img" || tag == "input";
-    case 'l': return tag == "link";
-    case 'm': return tag == "meta";
-    case 'p': return tag == "param";
-    case 's': return tag == "source";
-    case 't': return tag == "track";
-    case 'w': return tag == "wbr";
-    default:  return false;
-    }
-}
-
-bool is_rawtext_tag(std::string_view tag) {
-    if (tag.empty()) return false;
-    switch (tag[0]) {
-    case 'i': return tag == "iframe";
-    case 'n': return tag == "noembed" || tag == "noframes";
-    case 's': return tag == "script" || tag == "style";
-    case 't': return tag == "title" || tag == "textarea";
-    case 'x': return tag == "xmp";
-    default:  return false;
-    }
-}
-
-bool is_head_content_tag(std::string_view tag) {
-    return tag == "base" || tag == "basefont" || tag == "bgsound" || tag == "link" || tag == "meta" || tag == "noframes" ||
-           tag == "script" || tag == "style" || tag == "template" || tag == "title";
-}
-
-bool is_blank(std::string_view text) {
-    return std::all_of(text.begin(), text.end(), is_ascii_space);
-}
-
-bool is_heading_tag(std::string_view tag) {
-    return tag.size() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6';
-}
-
-bool is_table_section_tag(std::string_view tag) {
-    return tag == "tbody" || tag == "thead" || tag == "tfoot";
-}
-
-bool is_table_scope_barrier(std::string_view tag) {
-    return tag == "template" || tag == "svg" || tag == "math";
-}
-
-bool auto_closes_p(std::string_view tag) {
-    if (tag.empty()) return false;
-    switch (tag[0]) {
-    case 'a': return tag == "article" || tag == "aside" || tag == "address";
-    case 'b': return tag == "blockquote";
-    case 'd': return tag == "div" || tag == "dl" || tag == "details";
-    case 'f': return tag == "footer" || tag == "form" || tag == "figure" || tag == "figcaption" || tag == "fieldset";
-    case 'h': return is_heading_tag(tag) || tag == "header" || tag == "hr";
-    case 'm': return tag == "main" || tag == "menu";
-    case 'n': return tag == "nav";
-    case 'o': return tag == "ol";
-    case 'p': return tag == "p" || tag == "pre";
-    case 's': return tag == "section";
-    case 't': return tag == "table";
-    case 'u': return tag == "ul";
-    default:  return false;
-    }
-}
 
 #include "html/entities.inc"
 
@@ -164,22 +94,17 @@ size_t plain_text_length(std::string_view s) {
 }
 #endif
 
-void merge_attributes(Node* into, const Node& from) {
-    for (const auto& kv : from.attrs)
-        if (!into->has_attr_lower(kv.first)) into->set_attr(kv.first, kv.second);
-}
-
 struct HtmlParser {
     Document& doc;
     std::string_view src;
     size_t pos = 0;
-    std::vector<Node*> stack{};
-    bool fragment = false;   // for innerHTML and its like: scripts never run
-    bool in_initial = false; // accepts the first doctype before any element or non-blank text
+    bool scripting = false;  // <noscript> is text
+    bool xml = false;        // elements nest as they are written, none has rules of its own
+    TreeBuilder tree{doc, scripting};
+    std::vector<Node*> open{}; // of XML
 #ifdef BRWSR_TEST_TOKENIZER
     bool tokens_only = false;
 #endif
-    std::unique_ptr<Node> late_html{}, late_body{}; // tags inside other content: only their attributes count
     std::vector<size_t> attr_index{};
 
     // Normalize only tokens containing CR. Do this before decoding references
@@ -199,19 +124,18 @@ struct HtmlParser {
         return storage;
     }
 
-    void parse_into(Node* container) {
-        stack.clear();
-        stack.push_back(container);
-
+    void run() {
         while (pos < src.size()) {
             if (src[pos] == '<') {
                 if (pos + 4 <= src.size() && src.substr(pos, 4) == "<!--") {
                     parse_comment();
                 } else if (pos + 2 <= src.size() && src[pos + 1] == '!') {
-                    if (ascii_ieq(src.substr(pos + 2, 7), "doctype")) parse_doctype();
+                    if (src.substr(pos + 2, 7) == "[CDATA[" && (xml || (!tokens() && tree.in_foreign_content()))) parse_cdata();
+                    else if (ascii_ieq(src.substr(pos + 2, 7), "doctype")) parse_doctype();
                     else bogus_comment(2);
                 } else if (pos + 2 <= src.size() && src[pos + 1] == '?') {
-                    bogus_comment(1);
+                    if (xml) skip_instruction();
+                    else bogus_comment(1);
                 } else if (pos + 2 <= src.size() && src[pos + 1] == '/') {
                     parse_end_tag();
                 } else if (pos + 1 < src.size() && is_ascii_alpha(src[pos + 1])) {
@@ -253,37 +177,36 @@ struct HtmlParser {
         }
     }
 
-    Node* current_target() const {
-        Node* cur = stack.back();
-        if (cur->is_element() && cur->tag == "template" && cur->template_content)
-            return cur->template_content.get();
-        return cur;
+    bool tokens() const {
+#ifdef BRWSR_TEST_TOKENIZER
+        return tokens_only;
+#else
+        return false;
+#endif
     }
 
     void append_text(std::string_view txt) {
-        if (txt.empty() || stack.empty()) return;
+        if (txt.empty()) return;
 #ifdef BRWSR_TEST_TOKENIZER
         if (tokens_only) return record_token("Character", txt);
 #endif
-        if (in_initial && !is_blank(txt)) in_initial = false;
-        if (stack.size() > 1 && stack.back()->tag == "head" && !is_blank(txt)) {
-            size_t spaces = 0;
-            while (spaces < txt.size() && is_ascii_space(txt[spaces])) ++spaces;
-            if (spaces) insert_text(txt.substr(0, spaces));
-            stack.pop_back();
-            txt.remove_prefix(spaces);
-            if (txt.empty()) return;
-        }
-        insert_text(txt);
+        if (!xml) return tree.text(txt);
+        Node* cur = open.back();
+        if (!cur->children.empty() && cur->children.back()->is_text()) cur->children.back()->text += txt;
+        else if (open.size() > 1 || !std::all_of(txt.begin(), txt.end(), is_ascii_space)) cur->append_child(doc.create_text(txt));
     }
 
-    void insert_text(std::string_view txt) {
-        Node* cur = current_target();
-        if (!cur->children.empty() && cur->children.back()->is_text()) {
-            cur->children.back()->text.append(txt);
-        } else {
-            cur->append_child(doc.create_text(txt));
-        }
+    void parse_cdata() {
+        pos += 9;
+        const size_t end = src.find("]]>", pos);
+        std::string lines;
+        append_text(normalize_lines(src.substr(pos, end == std::string_view::npos ? end : end - pos), lines));
+        pos = end == std::string_view::npos ? src.size() : end + 3;
+    }
+
+    void skip_instruction() {
+        const size_t end = src.find("?>", pos);
+        pos = end == std::string_view::npos ? src.size() : end + 2;
     }
 
     static std::string_view replace_nulls(std::string_view text, std::string& storage) {
@@ -305,7 +228,8 @@ struct HtmlParser {
 #ifdef BRWSR_TEST_TOKENIZER
         if (tokens_only) return record_token("Comment", text);
 #endif
-        if (!stack.empty()) current_target()->append_child(doc.create_comment(text));
+        if (xml) open.back()->append_child(doc.create_comment(text));
+        else tree.comment(text);
     }
 
     void parse_comment() {
@@ -383,18 +307,13 @@ struct HtmlParser {
             return pos < src.size();
         };
         const bool force_quirks = !identifiers();
+        if (xml) return skip_xml_decl();
         skip_decl();
 #ifdef BRWSR_TEST_TOKENIZER
         if (tokens_only) return record_doctype(name, has_pub ? &pub : nullptr,
                                                has_sys ? &sys : nullptr, force_quirks);
 #endif
-        // Only the initial insertion mode accepts a doctype. Comments and
-        // leading whitespace leave us there, but the first doctype ends it.
-        if (in_initial) {
-            doc.root->append_child(doc.create_doctype(name, pub, sys));
-            doc.quirks = force_quirks || is_quirks_doctype(name, pub, has_sys, sys);
-            in_initial = false;
-        }
+        tree.doctype(name, pub, sys, force_quirks || is_quirks_doctype(name, pub, has_sys, sys));
     }
 
     // HTML 13.2.6.4.1
@@ -414,6 +333,19 @@ struct HtmlParser {
              "-//WebTechs//DTD Mozilla HTML "})
             if (ascii_istarts_with(pub, id)) return true;
         return false;
+    }
+
+    // A doctype of XML may have declarations of its own in brackets
+    void skip_xml_decl() {
+        char quote = 0;
+        for (int depth = 0; pos < src.size();) {
+            const char c = src[pos++];
+            if (quote) quote = c == quote ? 0 : quote;
+            else if (c == '"' || c == '\'') quote = c;
+            else if (c == '[') ++depth;
+            else if (c == ']') --depth;
+            else if (c == '>' && depth <= 0) return;
+        }
     }
 
     void skip_decl() {
@@ -535,115 +467,28 @@ struct HtmlParser {
         while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>' && src[pos] != '/') ++pos;
         std::string storage;
         auto elem = doc.create_element(replace_nulls(src.substr(start, pos - start), storage));
-        std::string_view tag = elem->tag;
         bool self_closing = false;
         if (pos < src.size() && src[pos] == '>') ++pos;
         else if (!read_attributes(elem.get(), self_closing)) return;
 
 #ifdef BRWSR_TEST_TOKENIZER
-        if (tokens_only) return record_token("StartTag", tag, elem.get(), self_closing);
+        if (tokens_only) return record_token("StartTag", elem->tag, elem.get(), self_closing);
 #endif
-        in_initial = false;
-
-        // HTML5 §13.2.6.4.7: <head> start tags inside body/other elements are ignored.
-        if (!fragment && tag == "head" && stack.size() > 1 && stack.back()->tag != "html") return;
-
-        // HTML5 §13.2.6.4.3 / §13.2.6.4.7: duplicate <html> or <body> start tags merge
-        // missing attributes onto the already-open element rather than nesting a second one.
-        if (tag == "html" || tag == "body") {
-            for (Node* open : stack) {
-                if (open->is_element() && open->tag == tag) {
-                    merge_attributes(open, *elem);
-                    return;
-                }
-            }
-            if (stack.size() > 1 && stack.back()->tag != "html" && stack.back()->tag != "head") {
-                if (std::any_of(stack.begin(), stack.end(), [](const Node* n) { return n->tag == "template"; })) return;
-                auto& late = tag == "html" ? late_html : late_body;
-                if (late) merge_attributes(late.get(), *elem);
-                else late = std::move(elem);
-                return;
-            }
+        if (xml) {
+            elem->script_started = true;
+            Node* inserted = open[std::min(open.size(), kMaxXmlDepth) - 1]->append_child(std::move(elem));
+            if (!self_closing) open.push_back(inserted);
+            return;
         }
-
-        // HTML5 §13.2.6.4.9-15: table tree construction (implicit closing + implicit <tbody>/<tr>/<colgroup>)
-        auto find_in_table_scope = [&](auto pred) -> size_t {
-            for (size_t i = stack.size(); i-- > 0;) {
-                if (!stack[i]->is_element()) break;
-                std::string_view t = stack[i]->tag;
-                if (pred(t)) return i;
-                if (t == "table" || is_table_scope_barrier(t)) break;
-            }
-            return std::string_view::npos;
-        };
-        auto push_implicit = [&](std::string_view itag) {
-            Node* imp = current_target()->append_child(doc.create_element(itag));
-            stack.push_back(imp);
-        };
-
-        if (tag == "caption" || tag == "colgroup" || is_table_section_tag(tag)) {
-            size_t ti = find_in_table_scope([](std::string_view t) { return t == "table"; });
-            if (ti != std::string_view::npos && stack.size() > ti + 1) stack.resize(ti + 1);
-        } else if (tag == "col") {
-            size_t ci = find_in_table_scope([](std::string_view t) { return t == "colgroup" || t == "table"; });
-            if (ci != std::string_view::npos) {
-                if (stack.size() > ci + 1) stack.resize(ci + 1);
-                if (stack.back()->is_element() && stack.back()->tag == "table") push_implicit("colgroup");
-            }
-        } else if (tag == "tr") {
-            size_t si = find_in_table_scope([](std::string_view t) {
-                return is_table_section_tag(t) || t == "table";
-            });
-            if (si != std::string_view::npos) {
-                if (stack.size() > si + 1) stack.resize(si + 1);
-                if (stack.back()->is_element() && stack.back()->tag == "table") push_implicit("tbody");
-            } else if (stack.size() > 1 && (stack.back()->tag == "td" || stack.back()->tag == "th" || stack.back()->tag == "tr")) {
-                stack.pop_back();
-                if (stack.size() > 1 && stack.back()->tag == "tr") stack.pop_back();
-            }
-        } else if (tag == "td" || tag == "th") {
-            size_t ri = find_in_table_scope([](std::string_view t) {
-                return t == "tr" || is_table_section_tag(t) || t == "table";
-            });
-            if (ri != std::string_view::npos) {
-                if (stack.size() > ri + 1) stack.resize(ri + 1);
-                if (stack.back()->is_element() && stack.back()->tag == "table") push_implicit("tbody");
-                if (stack.back()->is_element() && is_table_section_tag(stack.back()->tag)) push_implicit("tr");
-            } else if (stack.size() > 1 && (stack.back()->tag == "td" || stack.back()->tag == "th")) {
-                stack.pop_back();
-            }
-        } else if (stack.size() > 1) {
-            // Implicit closing rules per HTML5 tree construction
-            std::string_view cur_tag = stack.back()->tag;
-            if (cur_tag == "p" && auto_closes_p(tag)) stack.pop_back();
-            else if (cur_tag == "li" && tag == "li") stack.pop_back();
-            else if ((cur_tag == "dt" || cur_tag == "dd") && (tag == "dt" || tag == "dd")) stack.pop_back();
-            else if (cur_tag == "option" && (tag == "option" || tag == "optgroup")) stack.pop_back();
-            else if (is_heading_tag(cur_tag) && is_heading_tag(tag)) stack.pop_back();
-            else if (cur_tag == "head" && !is_head_content_tag(tag) && tag != "noscript") stack.pop_back(); // </head> is optional
-        }
-
-        elem->script_started = fragment;
-        elem->parser_inserted = !fragment;
-        Node* inserted = current_target()->append_child(std::move(elem));
-        tag = inserted->tag;
-
-        if (!self_closing && !is_void_tag(tag)) {
-            if (is_rawtext_tag(tag)) {
-                read_rawtext(inserted, tag);
-            } else {
-                // HTML5 §13.2.6.4.4: <template> contents live in an inert DocumentFragment
-                // (`template_content`), never as direct children of the <template> element.
-                if (tag == "template" && !inserted->template_content) {
-                    inserted->template_content = doc.create_element("#document-fragment");
-                }
-                if (stack.size() < 512) stack.push_back(inserted);
-            }
-        }
+        const std::string tag = elem->tag;
+        read_text(tree.start_tag(std::move(elem), self_closing), tag);
     }
 
-    // Without the name of an end tag the text has no end
-    void read_rawtext(Node* elem, std::string_view tag) {
+    static constexpr size_t kMaxXmlDepth = 512; // deeper elements become siblings
+
+    // The content of an element that has no tags inside. Without the name of an end tag it has no end
+    void read_text(TreeBuilder::Text kind, std::string_view tag) {
+        if (kind == TreeBuilder::Text::Data) return;
         size_t start = pos;
         char close_pat[16];
         size_t cplen = 0;
@@ -658,7 +503,7 @@ struct HtmlParser {
         // double-escaped data only leaves that level and stays in the text.
         enum class ScriptState { Data, Escaped, DoubleEscaped };
         auto state = ScriptState::Data;
-        const bool script = tag == "script";
+        const bool script = kind == TreeBuilder::Text::Script;
         auto delimiter = [&](size_t at) {
             return at < src.size() && (src[at] == '>' || src[at] == '/' || is_ascii_space(src[at]));
         };
@@ -678,7 +523,7 @@ struct HtmlParser {
                     state = ScriptState::DoubleEscaped;
             }
             pos = lt;
-            if (cplen > 0 && pos + cplen < src.size() &&
+            if (kind != TreeBuilder::Text::Plaintext && cplen > 0 && pos + cplen < src.size() &&
                 ascii_ieq(src.substr(pos, cplen), close_sv)) {
                 size_t after = pos + cplen;
                 if (delimiter(after)) {
@@ -687,26 +532,7 @@ struct HtmlParser {
                         pos = after;
                         continue;
                     }
-                    std::string lines;
-                    auto content = normalize_lines(src.substr(start, pos - start), lines);
-                    if (!content.empty()) {
-                        if (tag == "title" || tag == "textarea") {
-                            std::string txt = decode_html_entities(content);
-                            elem->append_child(doc.create_text(txt));
-                            if (tag == "title" && doc.title.empty()) {
-                                bool in_foreign = false;
-                                for (const Node* anc : stack) {
-                                    if (is_table_scope_barrier(anc->tag)) {
-                                        in_foreign = true;
-                                        break;
-                                    }
-                                }
-                                if (!in_foreign) doc.title = trim(txt);
-                            }
-                        } else {
-                            elem->append_child(doc.create_text(content));
-                        }
-                    }
+                    finish_text(kind, src.substr(start, pos - start));
                     pos = after;
                     bool self_closing = false;
                     read_attributes(nullptr, self_closing);
@@ -715,14 +541,18 @@ struct HtmlParser {
             }
             ++pos;
         }
-        if (pos > start) {
-            std::string lines;
-            auto content = normalize_lines(src.substr(start, pos - start), lines);
-            if (elem->tag == "title" || elem->tag == "textarea")
-                elem->append_child(doc.create_text(decode_html_entities(content)));
-            else
-                elem->append_child(doc.create_text(content));
+        finish_text(kind, src.substr(start));
+    }
+
+    void finish_text(TreeBuilder::Text kind, std::string_view text) {
+        std::string lines;
+        text = normalize_lines(text, lines);
+        if (kind == TreeBuilder::Text::Rcdata) tree.raw_text(decode_html_entities(text));
+        else if (kind == TreeBuilder::Text::Plaintext) {
+            std::string storage;
+            tree.text(replace_nulls(text, storage));
         }
+        else tree.raw_text(text);
     }
 
     void parse_end_tag() {
@@ -730,20 +560,6 @@ struct HtmlParser {
         if (pos == src.size()) return append_text("</");
         if (src[pos] == '>') { ++pos; return; }
         if (!is_ascii_alpha(src[pos])) return bogus_comment(0);
-#ifdef BRWSR_TEST_TOKENIZER
-        if (!tokens_only && stack.size() > 1) {
-#else
-        if (stack.size() > 1) {
-#endif
-            std::string_view open = stack.back()->tag;
-            if (open.size() < src.size() - pos && src[pos + open.size()] == '>' &&
-                src.substr(pos, open.size()) == open) {
-                pos += open.size() + 1;
-                stack.pop_back();
-                in_initial = false;
-                return;
-            }
-        }
         size_t ns = pos;
         while (pos < src.size() && !is_ascii_space(src[pos]) && src[pos] != '>' && src[pos] != '/') ++pos;
         auto raw_tag = src.substr(ns, pos - ns);
@@ -771,103 +587,11 @@ struct HtmlParser {
 #ifdef BRWSR_TEST_TOKENIZER
         if (tokens_only) return record_token("EndTag", tag);
 #endif
-        in_initial = false;
-        for (size_t i = stack.size(); i-- > 1;) {
-            if (stack[i]->tag == tag) {
-                stack.resize(i);
-                return;
-            }
-        }
+        if (!xml) return tree.end_tag(tag);
+        for (size_t i = open.size(); i-- > 1;)
+            if (open[i]->tag == tag) return open.resize(i);
     }
 };
-
-// The tags of <html>, <head> and <body> are optional: gives every document one of each, with the content where the
-// "before html" to "after after body" insertion modes of the HTML standard put it.
-void ensure_html_structure(Document& doc) {
-    auto is_tag = [](const Node* n, std::string_view tag) { return n->is_element() && n->tag == tag; };
-    auto is_filler = [](const Node* n) {
-        return n->type == NodeType::Comment || n->type == NodeType::DocumentType ||
-               (n->is_text() && is_blank(n->text));
-    };
-    Node* root = doc.root.get();
-
-    int stage = 0; // html, head and body in this order and nothing else: a complete page stays as it is
-    for (const auto& ch : root->children) {
-        if (stage == 0 && is_tag(ch.get(), "html")) {
-            stage = 1;
-            for (const auto& c : ch->children) {
-                if (is_tag(c.get(), stage == 1 ? "head" : "body") && stage < 3) ++stage;
-                else if (!is_filler(c.get())) stage = 4;
-            }
-        } else if (!is_filler(ch.get())) {
-            stage = 4;
-        }
-    }
-    if (stage == 3) {
-        // A document has no text of its own: drop the white space around <html>
-        for (auto& ch : root->children.take_all())
-            if (!ch->is_text()) root->append_child(std::move(ch));
-        return;
-    }
-
-    struct Item { std::unique_ptr<Node> node; bool in_html; bool after_html; };
-    std::vector<Item> items;
-    std::unique_ptr<Node> first_html;
-    for (auto& ch : root->children.take_all()) {
-        if (!is_tag(ch.get(), "html")) {
-            items.push_back({std::move(ch), false, first_html != nullptr});
-            continue;
-        }
-        for (auto& c : ch->children.take_all()) items.push_back({std::move(c), true, false});
-        if (first_html) merge_attributes(first_html.get(), *ch);
-        else first_html = std::move(ch);
-    }
-
-    Node *html = nullptr, *head = nullptr, *body = nullptr;
-    bool head_open = false; // an implied <head> ends with the first other content
-    bool body_open = false; // false after </body> or </html>, until more content follows
-    bool ended = false;     // </html> was seen
-    auto need_html = [&] { if (!html) html = root->append_child(first_html ? std::move(first_html) : doc.create_element("html")); };
-    auto need_head = [&] { need_html(); if (!head) head = html->append_child(doc.create_element("head")), head_open = true; };
-    auto need_body = [&] { need_head(); if (!body) body = html->append_child(doc.create_element("body")); };
-    auto move_children = [](Node* from, Node* to) { for (auto& c : from->children.take_all()) to->append_child(std::move(c)); };
-    for (auto& it : items) {
-        Node* n = it.node.get();
-        if (it.in_html) need_html();
-        if (it.after_html && !ended) ended = true, body_open = false;
-        if (n->type == NodeType::DocumentType) {
-            root->append_child(std::move(it.node));
-        } else if (n->type == NodeType::Comment) {
-            Node* to = body ? (body_open ? body : it.after_html ? root : html) : head_open ? head : html ? html : root;
-            to->append_child(std::move(it.node));
-        } else if (!body && n->is_text() && is_blank(n->text)) {
-            if (head) (head_open ? head : html)->append_child(std::move(it.node));
-        } else if (is_tag(n, "head")) {
-            need_html();
-            if (!head && !body) head = html->append_child(std::move(it.node));
-            else move_children(n, body ? body : head);
-        } else if (is_tag(n, "body")) {
-            need_head();
-            if (!body) {
-                body = html->append_child(std::move(it.node));
-            } else {
-                merge_attributes(body, *n);
-                move_children(n, body);
-            }
-        } else if (!body && n->is_element() && (is_head_content_tag(n->tag) || (n->tag == "noscript" && (!head || head_open)))) {
-            need_head();
-            head->append_child(std::move(it.node));
-        } else {
-            if (!body && n->is_text())
-                n->text.erase(0, static_cast<size_t>(std::find_if_not(n->text.begin(), n->text.end(), is_ascii_space) - n->text.begin()));
-            need_body();
-            if (!n->is_text() || !is_blank(n->text)) body_open = true;
-            if (n->is_text() && !body->children.empty() && body->children.back()->is_text()) body->children.back()->text += n->text;
-            else body->append_child(std::move(it.node));
-        }
-    }
-    need_body();
-}
 
 std::string decode_entities(std::string_view input, bool attribute) {
     size_t first_amp = input.find('&');
@@ -935,33 +659,34 @@ void tokenize_for_test(std::string_view html) {
     Document doc;
     HtmlParser parser{doc, html};
     parser.tokens_only = true;
-    parser.parse_into(doc.root.get());
+    parser.run();
 }
 #endif
 
-std::unique_ptr<Document> parse_html(std::string_view html) {
+std::unique_ptr<Document> parse_html(std::string_view html, bool scripting) {
     auto doc = std::make_unique<Document>();
-    HtmlParser parser{*doc, html};
-    parser.in_initial = true;
     doc->quirks = true; // until a doctype says otherwise
-    parser.parse_into(doc->root.get());
-    ensure_html_structure(*doc);
-    if (Node* body = doc->body()) {
-        if (parser.late_html) merge_attributes(body->parent, *parser.late_html);
-        if (parser.late_body) merge_attributes(body, *parser.late_body);
-    }
+    HtmlParser parser{.doc = *doc, .src = html, .scripting = scripting};
+    parser.tree.start_document();
+    parser.run();
+    parser.tree.end();
     return doc;
 }
 
-void parse_html_fragment(Document& doc, Node* container, std::string_view html) {
+void parse_html_fragment(Document& doc, Node* container, std::string_view html, const Node* context, bool scripting) {
     if (!container) return;
     container->clear_children();
-    HtmlParser parser{doc, html};
-    parser.fragment = true;
-    // The container is the context element: in one like <script> or <title> markup is text to the end
-    if (is_rawtext_tag(container->tag)) parser.read_rawtext(container, {});
-    else parser.parse_into(container);
+    HtmlParser parser{.doc = doc, .src = html, .scripting = scripting};
+    parser.read_text(parser.tree.start_fragment(container, context ? context : container), {});
+    parser.run();
+    parser.tree.end();
     mark_dom_mutated(&doc, container, true, true);
+}
+
+void parse_xml(Document& doc, Node* container, std::string_view xml) {
+    HtmlParser parser{.doc = doc, .src = xml, .xml = true};
+    parser.open.push_back(container);
+    parser.run();
 }
 
 } // namespace brwsr

@@ -51,7 +51,7 @@ static void dump_children(const Node& parent, const std::string& prefix) {
         } else if (child->type == NodeType::Comment) {
             std::cout << "<!-- " << child->text << " -->\n";
         } else {
-            std::cout << '<' << child->tag << ">\n";
+            std::cout << (child->ns == Node::Ns::Svg ? "<svg " : child->ns == Node::Ns::MathMl ? "<math " : "<") << child->tag << ">\n";
             auto attrs = child->attrs;
             std::sort(attrs.begin(), attrs.end());
             for (const auto& [key, value] : attrs)
@@ -81,7 +81,10 @@ int main(int argc, char** argv) {
         tokenize_for_test(input);
     } else if (mode == "tree" && argc == 3) {
         Document doc;
-        auto context = doc.create_element(argv[2]);
+        const std::string_view name = argv[2];
+        const size_t space = name.find(' '); // "svg desc", "math mi"
+        auto context = doc.create_element(name.substr(space == std::string_view::npos ? 0 : space + 1));
+        if (space != std::string_view::npos) context->ns = name.starts_with("svg") ? Node::Ns::Svg : Node::Ns::MathMl;
         parse_html_fragment(doc, context.get(), input);
         dump_children(*context, "| ");
     } else if (mode == "tree") {

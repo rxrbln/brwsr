@@ -1256,7 +1256,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     _dirty_chrome = true;
     _dirty_present = true;
 
-    _doc = parse_html(html);
+    _doc = parse_html(html, true);
     if (!_doc) return false;
     _doc->encoding = encoding;
     _doc->url_hash = _current_url.fragment;
@@ -6639,7 +6639,7 @@ void Browser::load_iframes(bool allow_remote) {
         if (item.sub_html.empty()) continue;
         Node* n = item.node;
         if (!n) continue;
-        auto sdoc = parse_html(item.sub_html);
+        auto sdoc = parse_html(item.sub_html, item.sandbox.allows("allow-scripts"));
         if (!sdoc) continue;
         sdoc->url_hash = item.sub_url.fragment;
         sdoc->encoding = item.encoding;
@@ -7520,13 +7520,6 @@ WordSpan clicked_word(std::string_view text, size_t pos) {
     if (word.letters || word.from != pos || pos == 0) return word;
     const WordSpan before = word_at(text, pos - 1);
     return before.letters ? before : word;
-}
-
-Node* owning_form(Node* n) {
-    for (Node* p = n; p; p = p->parent) {
-        if (p->is_element() && p->tag == "form") return p;
-    }
-    return nullptr;
 }
 
 bool node_contains(const Node* anc, const Node* desc) {
@@ -10250,12 +10243,11 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
             if (ascii_ieq(type, "radio")) {
                 if (!cur->is_checked()) {
                     std::string_view rname = cur->attr("name");
-                    Node* scope = owning_form(cur);
-                    if (!scope) scope = cur->owner_doc->root.get();
-                    if (!rname.empty() && scope) {
-                        walk_nodes(scope, false, [&](Node* n) {
+                    const Node* form = form_owner(cur);
+                    if (!rname.empty()) {
+                        walk_nodes(cur->owner_doc->root.get(), false, [&](Node* n) {
                             if (n->is_element() && n != cur && n->tag == "input" &&
-                                ascii_ieq(n->attr("type"), "radio") && n->attr("name") == rname) {
+                                ascii_ieq(n->attr("type"), "radio") && n->attr("name") == rname && form_owner(n) == form) {
                                 n->set_checked(false);
                             }
                             return true;
@@ -10269,11 +10261,11 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
                 return;
             }
             if (ascii_ieq(type, "submit")) {
-                if (Node* form = owning_form(cur)) submit_form(form, cur, true);
+                if (Node* form = form_owner(cur)) submit_form(form, cur, true);
                 return;
             }
             if (ascii_ieq(type, "reset")) {
-                if (Node* form = owning_form(cur)) reset_form(form);
+                if (Node* form = form_owner(cur)) reset_form(form);
                 return;
             }
             if (is_modern_picker_input(cur)) {
@@ -10304,9 +10296,9 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
         if (cur->tag == "button") {
             std::string_view btype = cur->attr("type");
             if (ascii_ieq(btype, "reset")) {
-                if (Node* form = owning_form(cur)) reset_form(form);
+                if (Node* form = form_owner(cur)) reset_form(form);
             } else if (btype.empty() || ascii_ieq(btype, "submit")) {
-                if (Node* form = owning_form(cur)) submit_form(form, cur, true);
+                if (Node* form = form_owner(cur)) submit_form(form, cur, true);
             }
             return;
         }
@@ -10428,12 +10420,8 @@ void Browser::reset_form(NodeRef form) {
     bool dp = false;
     _js.dispatch_event(form, "reset", &dp);
     if (dp || !form) return;
-    walk_nodes(form.get(), false, [&](Node* n) {
-        if (n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select")) {
-            n->reset_control();
-        }
-        return true;
-    });
+    for (Node* n : form_controls(form))
+        if (n->tag == "input" || n->tag == "textarea" || n->tag == "select") n->reset_control();
     if (_doc->focused_node && is_text_editable_input(_doc->focused_node)) {
         _focus_initial_value = _doc->focused_node->get_control_value();
     }
@@ -10450,8 +10438,8 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
     // Collect enabled named form controls (HTML5 §4.10.21)
     std::vector<std::pair<std::string, std::string>> pairs;
     std::vector<size_t> charset_fields; // they tell the server the encoding
-    walk_nodes(form.get(), false, [&](Node* n) {
-        if (n->is_element() && !n->is_disabled()) {
+    for (Node* n : form_controls(form)) {
+        if (!n->is_disabled()) {
             std::string_view name = n->attr("name");
             if (!name.empty()) {
                 if (n->tag == "input") {
@@ -10480,8 +10468,7 @@ void Browser::submit_form(NodeRef form, NodeRef submitter, bool fire_event, bool
                 }
             }
         }
-        return true;
-    });
+    }
 
     // HTML 4.10.21.4 "pick an encoding for the form"
     Encoding encoding = Encoding::None;
@@ -10954,7 +10941,7 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                         _focus_initial_value = val;
                         _js.dispatch_event(foc, "change");
                     }
-                    if (Node* form = foc ? owning_form(foc) : nullptr) submit_form(form, foc, true);
+                    if (Node* form = foc ? form_owner(foc) : nullptr) submit_form(form, foc, true);
                 }
                 return;
             }

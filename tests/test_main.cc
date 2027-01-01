@@ -7282,7 +7282,7 @@ void test_timeout_and_network_loader_regressions() {
             }
         }
         const Node* live_if = b.document()->get_element_by_id("live-if");
-        CHECK(ns_if != nullptr && ns_if->iframe_doc == nullptr);
+        CHECK(ns_if == nullptr); // with scripts <noscript> holds only text
         CHECK(tpl_if != nullptr && tpl_if->iframe_doc == nullptr);
         CHECK(live_if != nullptr && live_if->iframe_doc != nullptr);
     }
@@ -10024,6 +10024,7 @@ void run_editing_forms_tests();
 extern int g_net_pass, g_net_fail;
 void run_jsrt_tests();
 void run_web_api_tests();
+void run_html_tests();
 int print_random_numbers();
 void run_css_tests();
 void run_animation_tests();
@@ -11233,6 +11234,7 @@ int main(int argc, char** argv) {
     const auto part = [&](void (*run)()) { if (group++ % parts == mine - 1) run(); };
     part(run_jsrt_tests);
     part(run_web_api_tests);
+    part(run_html_tests);
     part(run_life_tests);
     part(run_script_tests);
     part(run_encoding_tests);

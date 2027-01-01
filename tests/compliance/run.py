@@ -134,8 +134,8 @@ def trees(binary, folder):
             context = re.search(r'^#document-fragment\n([^\n]+)', flags, re.M)
             arg = context[1] if context else None
             name = f'{path.name}[{i}]'
-            if '#script-on' in flags or (arg and ' ' in arg):
-                yield 'tree', name, 'UNSUPPORTED', 'script-on or foreign context'
+            if re.search(r'^#script-on', flags, re.M):
+                yield 'tree', name, 'UNSUPPORTED', 'script-on'
             else:
                 want = expected.rstrip('\n') + '\n' if expected.strip('\n') else ''
                 yield 'tree', name, *probe(binary, 'tree', source, arg, want)

@@ -7,6 +7,7 @@
 #include "css/invalidation.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
@@ -256,6 +257,68 @@ bool is_js_mime_type(std::string_view type) {
         if (ascii_ieq(essence, m)) return true;
     }
     return false;
+}
+
+// Unknown ones follow from the place; an integration point holds HTML again. Kept, so that a deep tree is walked once.
+Node::Ns namespace_of(const Node* n) {
+    std::vector<const Node*> path;
+    const Node* p = n;
+    for (; p && p->ns == Node::Ns::Unknown; p = p->parent) path.push_back(p);
+    Node::Ns ns = p ? p->ns : Node::Ns::Html;
+    const Node* up = p;
+    for (auto it = path.rbegin(); it != path.rend(); up = *it++) {
+        if (!(*it)->is_element()) continue;
+        if (up && (ascii_ieq(up->tag, "foreignObject") || up->tag == "annotation-xml")) ns = Node::Ns::Html;
+        if ((*it)->tag == "svg") ns = Node::Ns::Svg;
+        else if ((*it)->tag == "math") ns = Node::Ns::MathMl;
+        if ((*it)->connected || ns != Node::Ns::Html) (*it)->ns = ns;
+    }
+    return ns;
+}
+
+static bool has_form_owner(const Node& n) {
+    return n.tag == "input" || n.tag == "button" || n.tag == "select" || n.tag == "textarea" || n.tag == "fieldset" ||
+           n.tag == "output" || n.tag == "object" || n.tag == "img";
+}
+
+Node* form_owner(const Node* control) {
+    const Node* top = control;
+    while (top->parent) top = top->parent;
+    if (const std::string* id = control->find_attr_lower("form"); id && control->tag != "img" && has_form_owner(*control) && !id->empty()) {
+        Node* named = find_in_tree(const_cast<Node*>(top), false, [&](const Node* n) { return n->is_element() && n->id_attr() == *id; });
+        return named && named->tag == "form" ? named : nullptr;
+    }
+    for (Node* p = control->parent; p; p = p->parent)
+        if (p->is_element() && p->tag == "form") return p;
+    if (!control->form_mark) return nullptr;
+    return find_in_tree(const_cast<Node*>(top), false, [&](const Node* n) { return n->form_mark == control->form_mark && n->tag == "form"; });
+}
+
+std::vector<Node*> form_controls(const Node* form) {
+    const Node* top = form;
+    while (top->parent) top = top->parent;
+    const std::string_view id = form->id_attr();
+    const bool named = !id.empty() && find_in_tree(top, false, [&](const Node* n) { return n->is_element() && n->id_attr() == id; }) == form;
+    std::vector<Node*> out;
+    // The open <form> elements around a node are those on its path
+    std::vector<std::pair<Node*, const Node*>> work{{const_cast<Node*>(top), nullptr}};
+    while (!work.empty()) {
+        auto [n, around] = work.back();
+        work.pop_back();
+        if (n->is_element() && has_form_owner(*n)) {
+            const std::string* wanted = n->tag == "img" ? nullptr : n->find_attr_lower("form");
+            if (wanted && !wanted->empty() ? named && *wanted == id : around ? around == form : n->form_mark && n->form_mark == form->form_mark) out.push_back(n);
+        }
+        if (n->tag == "form" && n->is_element()) around = n;
+        for (size_t i = n->children.size(); i-- > 0;) work.push_back({n->children[i].get(), around});
+    }
+    return out;
+}
+
+void associate_form(Node& control, Node& form) {
+    static std::atomic<uint32_t> last{0};
+    while (!form.form_mark) form.form_mark = ++last;
+    control.form_mark = form.form_mark;
 }
 
 static void note_script(Node* n) {

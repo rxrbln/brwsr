@@ -1807,9 +1807,9 @@ bool rasterize_svg_node(const Node* svg_node, int target_w, int target_h, const 
 
 bool decode_svg(std::string_view svg_xml, int target_w, int target_h, Color current_color,
                 Image& out, FontEngine* fonts) {
-    auto doc = parse_html(svg_xml);
-    if (!doc) return false;
-    auto svgs = doc->get_elements_by_tag("svg");
+    Document doc;
+    parse_xml(doc, doc.root.get(), svg_xml);
+    auto svgs = doc.get_elements_by_tag("svg");
     if (svgs.empty()) return false;
     return rasterize_svg_node(svgs[0], target_w, target_h, {.current = current_color}, out, fonts, nullptr, true);
 }

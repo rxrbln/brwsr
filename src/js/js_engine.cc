@@ -987,23 +987,6 @@ Node::Ns namespace_named(std::string_view uri) {
     return uri == kSvgNs ? Node::Ns::Svg : uri == kMathMlNs ? Node::Ns::MathMl : uri == kHtmlNs ? Node::Ns::Html : Node::Ns::Unknown;
 }
 
-// Unknown ones follow from the place; an integration point holds HTML again. Kept, so that a deep tree is walked once.
-Node::Ns namespace_of(const Node* n) {
-    std::vector<const Node*> path;
-    const Node* p = n;
-    for (; p && p->ns == Node::Ns::Unknown; p = p->parent) path.push_back(p);
-    Node::Ns ns = p ? p->ns : Node::Ns::Html;
-    const Node* up = p;
-    for (auto it = path.rbegin(); it != path.rend(); up = *it++) {
-        if (!(*it)->is_element()) continue;
-        if (up && (ascii_ieq(up->tag, "foreignObject") || up->tag == "annotation-xml")) ns = Node::Ns::Html;
-        if ((*it)->tag == "svg") ns = Node::Ns::Svg;
-        else if ((*it)->tag == "math") ns = Node::Ns::MathMl;
-        if ((*it)->connected || ns != Node::Ns::Html) (*it)->ns = ns;
-    }
-    return ns;
-}
-
 Node* bound_node(DomBridge* b, JSVal v, DomBridge::Bound kind) {
     const uint32_t id = bound_id(b, v, kind);
     return id ? find_node(b, id) : nullptr;
@@ -1030,6 +1013,12 @@ Node* unwrap_node(JSRuntime* rt, JSVal v) {
 
 bool is_inert_document(const DomBridge* b, const Node* n) {
     return n && !b->inert_documents.empty() && b->inert_documents.count(n->id);
+}
+
+// Scripts do not run in the document of this node
+bool is_inert(const DomBridge* b, const Node* n) {
+    while (n && n->parent) n = n->parent;
+    return n && (is_inert_document(b, n) || b->made_by.count(n->id));
 }
 
 // The time that a script waits for layout does not count, up to a limit
@@ -1628,6 +1617,8 @@ const ChildList& markup_children(const Node* n) {
 }
 
 bool has_raw_text(const Node* n) {
+    // With scripts its content was read as text
+    if (n->tag == "noscript") return std::all_of(n->children.begin(), n->children.end(), [](const auto& ch) { return ch->is_text(); });
     return n->tag == "script" || n->tag == "style" || n->tag == "xmp" || n->tag == "iframe" || n->tag == "noembed" || n->tag == "noframes";
 }
 
@@ -5339,11 +5330,11 @@ constexpr const char* kWebApiPrelude = R"JS(
   }
   class HTMLFormElement extends HTMLElement {
     get elements() {
-      const list = this.querySelectorAll('button,fieldset,input,object,output,select,textarea');
+      const list = _H.__brwsr_form_controls(this);
       const col = new HTMLFormControlsCollection();
       for (let i = 0; i < list.length; i++) {
         const el = list[i];
-        if (el && el.localName === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'image') continue;
+        if (el.localName === 'img' || el.localName === 'input' && String(el.getAttribute('type') || '').toLowerCase() === 'image') continue;
         col.push(el);
       }
       return _populateCollectionNames(col);
@@ -6264,16 +6255,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     this.insertAdjacentElement(pos, G.document.createTextNode(String(text)));
   };
   // An element like the context, as far as the parser asks for it
-  const _contextLike = (ctx) => {
-    const name = ctx && /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes)$/.test(ctx.localName) ? ctx.localName : 'div';
-    return _rawCreateElement ? _rawCreateElement.call(_mainDoc, name) : G.document.createElement(name);
-  };
   Element.prototype.insertAdjacentHTML = function(pos, html) {
-    const tmp = _contextLike(/^(?:afterbegin|beforeend)$/i.test(pos) ? this : this.parentNode);
-    _setRawInnerHtml(tmp, String(html));
-    const frag = _rawCreateFrag ? _rawCreateFrag.call(_mainDoc) : G.document.createDocumentFragment();
-    while (tmp.firstChild) _doRawAppend(frag, tmp.firstChild);
-    this.insertAdjacentElement(pos, frag);
+    this.insertAdjacentElement(pos, _H.__brwsr_parse_fragment(/^(?:afterbegin|beforeend)$/i.test(pos) ? this : this.parentNode, String(html)));
   };
   Element.prototype.webkitMatchesSelector = function(sel) { return this.matches(sel); };
   Element.prototype.msMatchesSelector = function(sel) { return this.matches(sel); };
@@ -7975,12 +7958,8 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     detach() {}
     createContextualFragment(html) {
-      const frag = _rawCreateFrag ? _rawCreateFrag.call(_mainDoc) : (G.document ? G.document.createDocumentFragment() : null);
-      if (!frag || !G.document) return frag;
-      const tmp = _rawCreateElement ? _rawCreateElement.call(_mainDoc, 'div') : G.document.createElement('div');
-      _setRawInnerHtml(tmp, String(html || ''));
-      _H.__brwsr_scripts_run(tmp);
-      while (tmp.firstChild) _doRawAppend(frag, tmp.firstChild);
+      const at = this.startContainer, frag = _H.__brwsr_parse_fragment(at && (at.nodeType === 3 || at.nodeType === 8) ? at.parentNode : at, String(html));
+      _H.__brwsr_scripts_run(frag);
       return frag;
     }
     getClientRects() {
@@ -11243,7 +11222,7 @@ R"JS(
     constructor(form) {
       this._e = [];
       if (form && form.nodeType === 1 && form.querySelectorAll) {
-        const els = form.querySelectorAll('input, textarea, select');
+        const els = _H.__brwsr_form_controls(form).filter((el) => /^(?:input|textarea|select)$/.test(el.localName));
         for (let i = 0; i < els.length; i++) {
           const el = els[i];
           if (!el || el.disabled) continue;
@@ -12359,17 +12338,10 @@ R"JS(
       let html = '';
       for (let i = 0; i < arguments.length; i++) html += String(arguments[i]);
       if (!html) return;
-      const tmp = _rawCreateElement ? _rawCreateElement.call(_mainDoc, 'div') : this.createElement('div');
-      _setRawInnerHtml(tmp, html);
-      _H.__brwsr_scripts_run(tmp, true);
-      const frag = _rawCreateFrag ? _rawCreateFrag.call(_mainDoc) : this.createDocumentFragment();
-      let lastNode = null;
-      while (tmp.firstChild) {
-        lastNode = tmp.firstChild;
-        _doRawAppend(frag, lastNode);
-      }
-      if (!lastNode) return;
       const cur = this.currentScript;
+      const frag = _H.__brwsr_parse_fragment(cur && cur.parentNode, html), lastNode = frag.lastChild;
+      if (!lastNode) return;
+      _H.__brwsr_scripts_run(frag, true);
       if (cur && cur.parentNode) {
         if (_docWriteScript !== cur || !_docWriteCursor || _docWriteCursor.parentNode !== cur.parentNode) {
           _docWriteScript = cur;
@@ -18547,7 +18519,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             live_lists_removed(br, n, child_ptrs(n));
             if (was_connected) detach_and_collect_ce_children(br, n, old_ce);
             untrack_children(br, n);
-            parse_html_fragment(*target_doc, n, html);
+            const Node* context = n;
+            if (is_template) context = find_node(br, host_nid);
+            else if (n->shadow_host) context = n->shadow_host;
+            parse_html_fragment(*target_doc, n, html, context, !is_template && !is_inert(br, n));
             live_lists_inserted(br, n, child_ptrs(n));
             const bool slot_after = enc_sr_id != 0 && (had_slot || subtree_has_slot(n));
             std::vector<uint32_t> new_ce_ids;
@@ -18627,7 +18602,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             const bool old_has_ce = br->has_custom_elements && was_connected && subtree_has_custom_tag(n, br->doc);
             Document* target_doc = parent->owner_doc ? static_cast<Document*>(parent->owner_doc) : br->doc;
             auto tmp = target_doc->create_element("#document-fragment");
-            parse_html_fragment(*target_doc, tmp.get(), html);
+            parse_html_fragment(*target_doc, tmp.get(), html, parent, !is_inert(br, parent));
             if (enc_sr && !slot_touched && subtree_has_slot(tmp.get())) slot_touched = true;
             const size_t pos = parent->children.index_of(n);
             if (pos == parent->children.size()) return JS_UNDEF;
@@ -18765,10 +18740,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             auto* br = get_bridge(r);
             Node* n = unwrap_node(r, th);
             if (!br || !n) return JS_NULL;
-            for (Node* p = n->parent; p; p = p->parent) {
-                if (p->is_element() && p->tag == "form") return wrap_node(br, p);
-            }
-            return JS_NULL;
+            Node* form = form_owner(n);
+            return form ? wrap_node(br, form) : JS_NULL;
         }, nullptr);
 
 #define DEF_URL_ATTR(OBJ, PROP, ATTR)                                                                  \
@@ -20491,6 +20464,27 @@ void init_dom_bindings(DomBridge* b) {
     ObjSlabPool::markSlow(b->module_cache);
     rt->globals[rt->internGlobal("__rv_esm_import")] = make_native_fn(rt, brwsr_esm_import, "__rv_esm_import");
     rt->globals[rt->internGlobal("__rv_dyn_import")] = make_native_fn(rt, brwsr_dyn_import, "__rv_dyn_import");
+    // (context, markup): a fragment with what the markup is inside of the context; <body> without one and for <html>
+    set_hook(b, rt, "__brwsr_parse_fragment", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        if (!br || !br->doc || argc < 2) return JS_NULL;
+        const std::string markup = r->toString(a[1]);
+        if (!br->doc) return JS_NULL;
+        Node* context = isTag(a[0], TAG_OBJ) ? unwrap_node(r, a[0]) : nullptr;
+        if (context && context->shadow_host) context = context->shadow_host;
+        if (context && (!is_real_element(context) || context->tag == "html")) context = nullptr;
+        Document* doc = context && context->owner_doc ? static_cast<Document*>(context->owner_doc) : br->doc;
+        auto frag = doc->create_element("#document-fragment");
+        Node* n = frag.get();
+        parse_html_fragment(*doc, n, markup, context, !context || !is_inert(br, context));
+        br->detached_nodes[n->id] = std::move(frag);
+        return wrap_node(br, n);
+    }, "__brwsr_parse_fragment"));
+    set_hook(b, rt, "__brwsr_form_controls", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        auto* br = get_bridge(r);
+        const Node* form = br && argc > 0 ? unwrap_node(r, a[0]) : nullptr;
+        return wrap_node_list(br, form ? form_controls(form) : std::vector<Node*>());
+    }, "__brwsr_form_controls"));
     // document.write() and createContextualFragment() parse like innerHTML, but their scripts run
     set_hook(b, rt, "__brwsr_scripts_run", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         if (Node* top = argc > 0 ? unwrap_node(r, a[0]) : nullptr) {
@@ -20775,7 +20769,7 @@ void init_dom_bindings(DomBridge* b) {
         br->detached_nodes[root->id] = std::move(owned);
         br->inert_documents[root->id] = xml;
         if (xml) {
-            parse_html_fragment(*br->doc, root, markup);
+            parse_xml(*br->doc, root, markup);
         } else if (auto parsed = parse_html(markup); parsed && parsed->root) {
             parsed->join_page(*br->doc);
             for (auto& ch : parsed->root->children) root->append_child(std::move(ch));
@@ -23589,7 +23583,7 @@ void init_dom_bindings(DomBridge* b) {
         std::shared_ptr<Document> written = it->second->iframe_doc;
         if (!caller_can_access_frame(r, br, it->second)) return JS_UNDEF;
         Document* sdoc = written.get();
-        auto parsed = parse_html(html);
+        auto parsed = parse_html(html, sdoc->sandbox.allows("allow-scripts"));
         if (!parsed || !parsed->root) return JS_UNDEF;
 
         live_lists_removed(br, sdoc->root.get(), child_ptrs(sdoc->root.get()));

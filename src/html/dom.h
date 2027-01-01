@@ -181,6 +181,7 @@ struct Node {
     mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
+    uint32_t form_mark = 0;     // of a control that the parser gave to a <form> that is not around it, and of this form
     uint32_t img_announced = 0; // hash of the URL whose load or error event went to this <img>
 
     std::string tag;       // name for Element / DocumentType
@@ -300,6 +301,14 @@ struct Sandbox {
     std::string tokens;
     bool allows(std::string_view token) const;
 };
+
+// Namespace of an element, also where nobody has set it yet
+Node::Ns namespace_of(const Node* n);
+
+// The <form> that a control belongs to (HTML 4.10.18.3), and all controls of a form in tree order
+Node* form_owner(const Node* control);
+std::vector<Node*> form_controls(const Node* form);
+void associate_form(Node& control, Node& form);
 
 bool is_js_mime_type(std::string_view type); // also true for the empty one
 
