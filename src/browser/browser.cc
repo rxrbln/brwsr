@@ -2422,7 +2422,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             const auto px = [&](const Length& l) { return l.resolve(size, st.font_size, root_font_px, vw, vh); };
             const size_t slot = static_cast<size_t>(prop == "left" ? AnchorSlot::Left : prop == "right" ? AnchorSlot::Right : prop == "top" ? AnchorSlot::Top : AnchorSlot::Bottom);
             if (!own.is_auto()) out = fmt_px(px(own));
-            else if (st.anchor && !st.anchor->area.empty() && st.anchor->values[slot].empty()) out = "0px";
+            else if (st.anchor && st.anchor->values[slot].empty() && (!st.anchor->area.empty() || (across ? st.anchor->center_x : st.anchor->center_y))) out = "0px";
             else if (st.position == Position::Sticky) out = "auto";
             else if (st.position == Position::Relative) out = fmt_px(other.is_auto() ? 0.0f : -px(other));
             else if (across) out = fmt_px(far ? cb.x + cb.w - (box->border_box.x - box->moved_x + box->border_box.w + box->mar_r) : box->border_box.x - box->moved_x - box->mar_l - cb.x);
