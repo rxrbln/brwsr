@@ -357,7 +357,7 @@ void test_user_selection() {
     CHECK(p.expect("e.textContent", "new ...\u00e4\U0001F600 a 12 two"));
     p.key(KeyCode::CharA, true);
     p.eval("n.remove(); 0");
-    CHECK(text() == "new ");
+    CHECK(text() == "new"); // the space at the end of a line is not there
 
     // With the mouse, in text that nobody can edit
     const Rect box = p.b.layout_root()->find_box(p.b.document()->get_element_by_id("t"))->border_box;

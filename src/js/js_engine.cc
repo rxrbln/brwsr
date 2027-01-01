@@ -383,6 +383,7 @@ struct DomBridge {
     JsHttpTransport*         http_transport = nullptr;
     const uint64_t           runtime_id = next_runtime_id();
     JsEngine::FocusHandler*  focus_handler = nullptr;
+    JsEngine::SelectionHandler* selection_handler = nullptr;
     JsEngine::SubmitHandler* submit_handler = nullptr;
     JsEngine::InvalidHandler* invalid_handler = nullptr;
     JsEngine::LeaveHandler* leave_handler = nullptr;
@@ -494,6 +495,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
     std::unordered_map<JSObject*, std::unique_ptr<LiveRange>> live_ranges; // of the Range objects that a script still has
     bool import_maps_stale = true; // the tree changed since the last search for import maps
+    uint64_t tree_changes = 0;     // ends the iterators of XPath
     std::vector<NodeRef> new_choices;  // <option> and <selectedcontent> elements that came into a <select>, see note_choices()
     std::vector<NodeRef> old_choices;  // <select> elements whose <selectedcontent> waits for a microtask
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
@@ -2126,6 +2128,7 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
     const std::string* cur = n->find_attr(name);
     if (ascii_ieq(name, "nonce") && (cur || value)) br->crypto_nonces[n->id] = value ? std::string(*value) : std::string{};
     if (!cur && !value) return;
+    ++br->tree_changes;
     if (name.size() > 2 && ascii_istarts_with(name, "on")) handler_attribute(br, n, name, cur != nullptr, value != nullptr);
     const bool changed = !cur || !value || *cur != *value;
     const bool observed = attributes_observed(br, n);
@@ -2169,6 +2172,7 @@ void remove_attribute(DomBridge* br, Node* n, std::string_view name) {
 void change_character_data(DomBridge* br, Node* n, std::string text, const TextChange& change = {}) {
     const std::string old = n->set_data(std::move(text), change);
     if (n->text != old) mark_dom_mutated(br->doc, n, old.empty() != n->text.empty(), true);
+    ++br->tree_changes;
     if (mo_matches_mutation(br, n, 4)) queue_mutation_record(br, "characterData", n, {}, &old);
 }
 
@@ -3438,6 +3442,7 @@ void for_live_lists(DomBridge* b, const Node* root, Fn fn) {
 
 void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
     b->import_maps_stale = true;
+    ++b->tree_changes;
     note_choices(b, parent, nodes, true);
     if (b->live_lists.empty() || !parent || nodes.empty()) return;
     for (Node* root = parent; root; root = root->parent) {
@@ -3469,6 +3474,7 @@ void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& n
 }
 
 void live_lists_removed(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
+    ++b->tree_changes;
     note_choices(b, parent, nodes, false);
     if (b->live_lists.empty() || !parent) return;
     for (Node* root = parent; root; root = root->parent) {
@@ -5755,45 +5761,8 @@ R"JS(
     }
   }
   class HTMLAudioElement extends HTMLMediaElement {}
-  class SVGAnimatedString {
-    constructor(v) {
-      const s = v === undefined || v === null ? '' : String(v);
-      this._baseVal = s;
-      this._animVal = s;
-    }
-  }
-  _members(SVGAnimatedString, 'animVal');
-  _members(SVGAnimatedString, 'baseVal', String);
-  class SVGAnimatedLength { constructor(v) { this.baseVal = { value: +v || 0, valueInSpecifiedUnits: +v || 0, valueAsString: String(v || '0'), unitType: 1 }; this.animVal = this.baseVal; } }
-  class SVGAnimatedNumber { constructor(v) { this.baseVal = +v || 0; this.animVal = this.baseVal; } }
-  class SVGAnimatedInteger { constructor(v) { this.baseVal = (v | 0); this.animVal = this.baseVal; } }
-  class SVGAnimatedBoolean { constructor(v) { this.baseVal = !!v; this.animVal = this.baseVal; } }
-  class SVGAnimatedEnumeration { constructor(v) { this.baseVal = (v | 0); this.animVal = this.baseVal; } }
-  class SVGAnimatedRect { constructor() { this.baseVal = { x: 0, y: 0, width: 0, height: 0 }; this.animVal = this.baseVal; } }
-  class SVGAnimatedLengthList { constructor() { this.baseVal = []; this.animVal = []; } }
-  class SVGAnimatedNumberList { constructor() { this.baseVal = []; this.animVal = []; } }
-  class SVGAnimatedTransformList { constructor() { this.baseVal = []; this.animVal = []; } }
-  class SVGAnimatedPreserveAspectRatio { constructor() { this.baseVal = { align: 6, meetOrSlice: 1 }; this.animVal = this.baseVal; } }
-  class SVGAnimatedAngle { constructor() { this.baseVal = { value: 0, unitType: 1 }; this.animVal = this.baseVal; } }
   class MathMLElement extends Element {}
   class SVGElement extends Element {
-    get className() {
-      const self = this;
-      const anim = Object.create(SVGAnimatedString.prototype);
-      Object.defineProperty(anim, 'baseVal', {
-        get() { return self.getAttribute('class') || ''; },
-        set(v) { self.setAttribute('class', String(v === null || v === undefined ? '' : v)); },
-        enumerable: true, configurable: true
-      });
-      Object.defineProperty(anim, 'animVal', {
-        get() { return self.getAttribute('class') || ''; },
-        enumerable: true, configurable: true
-      });
-      return anim;
-    }
-    set className(v) {
-      _setAttribute(this, 'class', String(v === null || v === undefined ? '' : v));
-    }
     get ownerSVGElement() { for (let e = this; (e = e.parentNode) instanceof SVGElement;) if (e.localName === 'svg') return e; return null; }
     get viewportElement() { return this.ownerSVGElement; }
   }
@@ -5807,11 +5776,33 @@ R"JS(
     get farthestViewportElement() { let far = null; for (let e = this; (e = e.ownerSVGElement);) far = e; return far; }
   }
   const _bBox = SVGGraphicsElement.prototype.getBBox;
+  // svg_dom.js.h comes with the first use
+  const _svgDom = () => { if (!_H.__brwsr_svg_make) { void G.SVGLength; _H.__brwsr_load_lazy(6); } return _H; };
+  const _svgMake = (what) => _svgDom().__brwsr_svg_make[what]();
   // SVG 2, 5.11.1: new objects that belong to no element
   class SVGSVGElement extends SVGGraphicsElement {
     createSVGRect() { return new G.DOMRect(0, 0, 0, 0); }
-    createSVGPoint() { return new G.DOMPoint(0, 0); }
+    createSVGPoint() { return _svgMake('Point'); }
+    get currentScale() { return 1; } // only a file with an <svg> as its root can be zoomed
+    set currentScale(v) {}
+    get currentTranslate() { return this._translate || (this._translate = _svgMake('Point')); }
     createSVGMatrix() { return new G.DOMMatrix(); }
+    createSVGNumber() { return _svgMake('Number'); }
+    createSVGLength() { return _svgMake('Length'); }
+    createSVGAngle() { return _svgMake('Angle'); }
+    createSVGTransform() { return _svgMake('Transform'); }
+    createSVGTransformFromMatrix(matrix) {
+      if (!arguments.length) throw new TypeError("Failed to execute 'createSVGTransformFromMatrix' on 'SVGSVGElement': 1 argument required, but only 0 present.");
+      const t = _svgMake('Transform');
+      t.setMatrix(matrix);
+      return t;
+    }
+    // SVG 2, 5.11.1: these have no effect
+    suspendRedraw() { return 1; }
+    unsuspendRedraw() {}
+    unsuspendRedrawAll() {}
+    forceRedraw() {}
+    deselectAll() { G.getSelection().removeAllRanges(); }
     getElementById(id) { return this.querySelector('[id="' + String(id).replace(/["\\]/g, '\\$&') + '"]'); }
   }
   const _dataOffset = (d, at) => {
@@ -5908,6 +5899,7 @@ R"JS(
   class XMLDocument extends Document { constructor() { throw new TypeError('Illegal constructor'); } }
   class Window extends G.EventTarget {}
   // Accessors of elements work without the public methods, which pages replace
+  _H.__brwsr_attributes = { get: _getAttribute, set: _setAttribute };
   function _getAttribute(el, name) { return _H.__brwsr_raw_get_attribute.call(el, name); }
   function _setAttribute(el, name, value) { _H.__brwsr_raw_set_attribute.call(el, name, value); }
   function _removeAttribute(el, name) { _H.__brwsr_raw_remove_attribute.call(el, name); }
@@ -6367,6 +6359,11 @@ R"JS(
     attr._ns = ns;
     attr._shown = name;
     return attr;
+  }
+  for (const [name, n] of [['evaluate', 2], ['createExpression', 1], ['createNSResolver', 1]]) { // in xpath.js.h
+    const f = { [name](...v) { if (!_H.__brwsr_xpath) { void G.XPathResult; _H.__brwsr_load_lazy(7); } return _H.__brwsr_xpath[name](...v); } }[name];
+    Object.defineProperty(f, 'length', { value: n, configurable: true });
+    Object.defineProperty(Document.prototype, name, { value: f, writable: true, enumerable: true, configurable: true });
   }
   Document.prototype.createAttribute = function createAttribute(name) {
     name = String(name);
@@ -7338,6 +7335,7 @@ R"JS(
   HTMLElement.prototype.blur = function() {
     if (typeof _H.__brwsr_blur === 'function') _H.__brwsr_blur(this);
   };
+  for (const k of ['focus', 'blur']) SVGElement.prototype[k] = HTMLElement.prototype[k];
   const _clicking = new WeakSet();
   HTMLElement.prototype.click = function() {
     if (_clicking.has(this) || (/^(?:button|input|select|textarea)$/.test(this.localName) || _faces.has(this)) && _H.__brwsr_face_state(this)[1]) return;
@@ -7582,12 +7580,6 @@ R"JS(
   G.HTMLOptionElement = HTMLOptionElement; G.HTMLTextAreaElement = HTMLTextAreaElement;
   G.HTMLMediaElement = HTMLMediaElement; G.HTMLVideoElement = HTMLVideoElement;
   G.HTMLAudioElement = HTMLAudioElement; G.HTMLSourceElement = HTMLSourceElement; G.SVGElement = SVGElement;
-  G.SVGAnimatedString = SVGAnimatedString; G.SVGAnimatedLength = SVGAnimatedLength;
-  G.SVGAnimatedNumber = SVGAnimatedNumber; G.SVGAnimatedInteger = SVGAnimatedInteger;
-  G.SVGAnimatedBoolean = SVGAnimatedBoolean; G.SVGAnimatedEnumeration = SVGAnimatedEnumeration;
-  G.SVGAnimatedRect = SVGAnimatedRect; G.SVGAnimatedLengthList = SVGAnimatedLengthList;
-  G.SVGAnimatedNumberList = SVGAnimatedNumberList; G.SVGAnimatedTransformList = SVGAnimatedTransformList;
-  G.SVGAnimatedPreserveAspectRatio = SVGAnimatedPreserveAspectRatio; G.SVGAnimatedAngle = SVGAnimatedAngle;
   G.MathMLElement = MathMLElement;
   G.SVGGraphicsElement = SVGGraphicsElement; G.SVGSVGElement = SVGSVGElement; G.CharacterData = CharacterData; G.Attr = Attr;
   G.Text = Text; G.CDATASection = CDATASection; G.ProcessingInstruction = ProcessingInstruction;
@@ -7619,13 +7611,43 @@ R"JS(
     if (!G[nm]) Object.defineProperty(G[nm] = class extends HTMLElement {}, 'name', { value: nm, configurable: true });
   }
   for (const [base, names] of [
-    ['SVGElement', 'SVGGraphicsElement SVGGradientElement SVGClipPathElement SVGStopElement SVGSymbolElement SVGMaskElement SVGFilterElement SVGStyleElement'],
-    ['SVGGraphicsElement', 'SVGGeometryElement SVGTextContentElement SVGGElement SVGUseElement SVGDefsElement SVGImageElement SVGForeignObjectElement'],
+    ['SVGElement', 'SVGGraphicsElement SVGGradientElement SVGClipPathElement SVGStopElement SVGSymbolElement SVGMaskElement SVGFilterElement SVGStyleElement SVGMarkerElement SVGPatternElement SVGTitleElement SVGDescElement SVGMetadataElement SVGScriptElement'],
+    ['SVGGraphicsElement', 'SVGGeometryElement SVGTextContentElement SVGGElement SVGUseElement SVGDefsElement SVGImageElement SVGForeignObjectElement SVGAElement SVGSwitchElement'],
     ['SVGTextContentElement', 'SVGTextPositioningElement SVGTextPathElement'],
     ['SVGTextPositioningElement', 'SVGTextElement SVGTSpanElement'],
     ['SVGGradientElement', 'SVGLinearGradientElement SVGRadialGradientElement'],
     ['SVGGeometryElement', 'SVGPathElement SVGRectElement SVGCircleElement SVGEllipseElement SVGLineElement SVGPolygonElement SVGPolylineElement']])
     for (const nm of names.split(' ')) if (!G[nm]) Object.defineProperty(G[nm] = class extends G[base] {}, 'name', { value: nm, configurable: true });
+  // SVG 2, 4.5: members that stand for attributes, as name:kind=value without the attribute. The kinds are in svg_dom.js.h
+  {
+    const box = 'x:L=0 y:L=0 width:L=0 height:L=0', region = 'x:L=-10% y:L=-10% width:L=120% height:L=120%', units = 'userSpaceOnUse/objectBoundingBox', view = 'viewBox:R=0,0,0,0 preserveAspectRatio:P=xMidYMid';
+    for (const line of ['SVGElement className:C', 'SVGGraphicsElement transform:T= requiredExtensions:s systemLanguage:s', 'SVGSVGElement x:L=0 y:L=0 width:L=100% height:L=100% ' + view, 'SVGUseElement href:H ' + box,
+      'SVGImageElement preserveAspectRatio:P=xMidYMid href:H ' + box, 'SVGForeignObjectElement ' + box, 'SVGRectElement rx:L=0 ry:L=0 ' + box, 'SVGCircleElement cx:L=0 cy:L=0 r:L=0', 'SVGEllipseElement cx:L=0 cy:L=0 rx:L=0 ry:L=0',
+      'SVGLineElement x1:L=0 y1:L=0 x2:L=0 y2:L=0', 'SVGGeometryElement pathLength:#=0', 'SVGPolygonElement points:p animatedPoints:q', 'SVGPolylineElement points:p animatedPoints:q',
+      `SVGGradientElement gradientUnits:E=${units},2 gradientTransform:T= spreadMethod:E=pad/reflect/repeat,1 href:H`, 'SVGLinearGradientElement x1:L=0% y1:L=0% x2:L=100% y2:L=0%', 'SVGRadialGradientElement cx:L=50% cy:L=50% r:L=50% fx:L=50% fy:L=50% fr:L=0%',
+      'SVGStopElement offset:#=0', `SVGClipPathElement clipPathUnits:E=${units},1 transform:T=`, `SVGMaskElement maskUnits:E=${units},2 maskContentUnits:E=${units},1 requiredExtensions:s systemLanguage:s ` + region,
+      `SVGFilterElement filterUnits:E=${units},2 primitiveUnits:E=${units},1 href:H ` + region, `SVGPatternElement patternUnits:E=${units},2 patternContentUnits:E=${units},1 patternTransform:T= requiredExtensions:s systemLanguage:s href:H ${box} ` + view,
+      'SVGMarkerElement refX:L=0 refY:L=0 markerUnits:E=userSpaceOnUse/strokeWidth,2 markerWidth:L=3 markerHeight:L=3 orientType:O orientAngle:a ' + view, 'SVGSymbolElement ' + view, 'SVGAElement target:S href:H', 'SVGScriptElement href:H',
+      'SVGTextContentElement textLength:L=text lengthAdjust:E=spacing/spacingAndGlyphs,1', 'SVGTextPositioningElement x:l= y:l= dx:l= dy:l= rotate:n=', 'SVGTextPathElement startOffset:L=0 method:E=align/stretch,1 spacing:E=auto/exact,2 href:H']) {
+      const [C, ...members] = line.split(' ').map((m, i) => i ? /^(\w+):(.)=?(.*)$/.exec(m) : G[m]);
+      for (const [, name, kind, initial] of members) Object.defineProperty(C.prototype, name, {
+        get() {
+          if (!(this instanceof C)) throw new TypeError('Illegal invocation');
+          const held = this._svg || (this._svg = Object.create(null));
+          return held[name] || (held[name] = _svgDom().__brwsr_svg_animated(this, kind === 'O' || kind === 'a' ? 'orient' : name, kind, initial));
+        },
+        set: undefined, enumerable: true, configurable: true
+      });
+    }
+    const Marker = G.SVGMarkerElement, methods = {
+      setOrientToAuto() { _setAttribute(this, 'orient', 'auto'); },
+      setOrientToAngle(angle) { if (!(angle instanceof G.SVGAngle)) throw new TypeError("Failed to execute 'setOrientToAngle' on 'SVGMarkerElement': parameter 1 is not of type 'SVGAngle'."); _setAttribute(this, 'orient', angle.valueAsString); }
+    };
+    for (const k in methods) Object.defineProperty(Marker.prototype, k, { value: methods[k], writable: true, enumerable: true, configurable: true });
+    for (const [C, prefix, names] of [[Marker, 'SVG_MARKERUNITS_', 'UNKNOWN USERSPACEONUSE STROKEWIDTH'], [Marker, 'SVG_MARKER_ORIENT_', 'UNKNOWN AUTO ANGLE'], [G.SVGGradientElement, 'SVG_SPREADMETHOD_', 'UNKNOWN PAD REFLECT REPEAT'],
+      [G.SVGTextPathElement, 'TEXTPATH_METHODTYPE_', 'UNKNOWN ALIGN STRETCH'], [G.SVGTextPathElement, 'TEXTPATH_SPACINGTYPE_', 'UNKNOWN AUTO EXACT']])
+      for (const to of [C, C.prototype]) names.split(' ').forEach((k, value) => Object.defineProperty(to, prefix + k, { value, enumerable: true }));
+  }
   // SVG 2, 4.6.6 and 11.10.1
   {
     const add = (proto, methods) => { for (const k of Object.getOwnPropertyNames(methods)) Object.defineProperty(proto, k, { value: methods[k], writable: true, enumerable: true, configurable: true }); };
@@ -7946,7 +7968,12 @@ R"JS(
     return out;
   }
   const _comparePoints = _H.__brwsr_compare_points;
-  const _rangeAt = _H.__brwsr_range_at, _rangeSet = _H.__brwsr_range_set;
+  const _rangeAt = _H.__brwsr_range_at;
+  const _rangeSet = (range, ...points) => {
+    _H.__brwsr_range_set(range, ...points);
+    const selection = _rangeOwner.get(range);
+    if (selection && selection._range) selection._changed();
+  };
   const _staticRanges = new WeakMap();
   function _nextTreeNode(node, root) {
     if (!node) return null;
@@ -8259,73 +8286,175 @@ R"JS(
     }
   }
   Range.START_TO_START = 0; Range.START_TO_END = 1; Range.END_TO_END = 2; Range.END_TO_START = 3;
-  const _fieldSelection = () => { // of the text field that has the focus
-    const el = _H.__brwsr_active_element(true);
-    return el ? _H.__brwsr_field_selection(el) : null;
+  // Selection API: one for each document. The browser shows the last one, and tells what the user selects
+  const _selections = new WeakMap(), _rangeOwner = new WeakMap();
+  let _selectionFor = null, _shownSelection = null;
+  const _selectionNode = (method, node) => {
+    if (!(node instanceof Node)) throw new TypeError(`Failed to execute '${method}' on 'Selection': parameter 1 is not of type 'Node'.`);
+    if (node.nodeType === 10) throw new DOMException(`Failed to execute '${method}' on 'Selection': The node provided is of type '${node.nodeName}'.`, 'InvalidNodeTypeError');
+    return node;
+  };
+  const _selectionPoint = (method, node, offset) => {
+    const n = offset >>> 0, length = _nodeLength(_selectionNode(method, node));
+    if (n > length) throw new DOMException(`Failed to execute '${method}' on 'Selection': The offset ${n} is larger than the node's length (${length}).`, 'IndexSizeError');
+    return n;
+  };
+  const _selectionArgs = (method, args, n) => {
+    if (args.length < n) throw new TypeError(`Failed to execute '${method}' on 'Selection': ${n} argument${n > 1 ? 's' : ''} required, but only ${args.length} present.`);
   };
   class Selection {
     constructor() {
-      this._ranges = [];
+      if (!_selectionFor) throw new TypeError("Failed to construct 'Selection': Illegal constructor");
+      this._document = _selectionFor;
+      _selectionFor = null;
+      this._held = null; // the range
       this._backward = false; // the anchor is its end
+      this._told = [null, 0, null, 0];
+      this._waits = false; // for its event
     }
-    _select(r, backward = false) { this._ranges = r ? [r] : []; this._backward = backward; }
-    _end(what) { const r = this._ranges[0]; return !r ? null : what ? [r.endContainer, r.endOffset] : [r.startContainer, r.startOffset]; }
-    get rangeCount() { return this._ranges.length; }
-    get isCollapsed() { return this._ranges.length === 0 || this._ranges[0].collapsed; }
-    get anchorNode() { const p = this._end(this._backward); return p && p[0]; }
-    get anchorOffset() { const p = this._end(this._backward); return p ? p[1] : 0; }
-    get focusNode() { const p = this._end(!this._backward); return p && p[0]; }
-    get focusOffset() { const p = this._end(!this._backward); return p ? p[1] : 0; }
-    get type() { const s = _fieldSelection(); return s ? (s[0] === s[1] ? 'Caret' : 'Range') : this._ranges.length ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
-    getRangeAt(i) {
-      const idx = i | 0;
-      if (idx < 0 || idx >= this._ranges.length) throw new RangeError('IndexSizeError: Invalid range index');
-      return this._ranges[idx];
+    _has(node) { return node.isConnected && (node.nodeType === 9 ? node : node.ownerDocument) === this._document; }
+    get _range() { const r = this._held; return r && !this._has(r.startContainer) ? this._select(null) : r; }
+    _select(r, backward = false) {
+      if (this._held) _rangeOwner.delete(this._held);
+      if (r) _rangeOwner.set(r, this);
+      this._held = r;
+      this._backward = backward;
+      this._changed();
+      return r;
     }
-    addRange(r) { if (r) { this._backward = false; this._ranges.push(r); } }
-    removeRange(r) { const i = this._ranges.indexOf(r); if (i >= 0) { this._ranges.splice(i, 1); this._backward = false; } }
+    _points() { const r = this._held; return !r ? [null, 0, null, 0] : this._backward ? [r.endContainer, r.endOffset, r.startContainer, r.startOffset] : [r.startContainer, r.startOffset, r.endContainer, r.endOffset]; }
+    _changed() {
+      const now = this._points();
+      if (now.every((v, i) => v === this._told[i])) return;
+      this._told = now;
+      if (now[0] || _shownSelection === this) { _shownSelection = now[0] && this; _H.__brwsr_show_selection(...now); }
+      if (this._waits) return;
+      this._waits = true;
+      _sys.setTimeout(() => { this._waits = false; this._tell(); }, 0);
+    }
+    _tell() { this._document.dispatchEvent(_H.__brwsr_own_event('Event', 'selectionchange')); }
+    _field() { const el = _H.__brwsr_active_element(true); return el && el.ownerDocument === this._document ? _H.__brwsr_field_selection(el) : null; } // of the text field that has the focus
+    _end(focus) { return this._range ? this._points().slice(focus ? 2 : 0) : [null, 0]; }
+    get anchorNode() { return this._end(false)[0]; }
+    get anchorOffset() { return this._end(false)[1]; }
+    get focusNode() { return this._end(true)[0]; }
+    get focusOffset() { return this._end(true)[1]; }
+    get isCollapsed() { const r = this._range; return !r || r.collapsed; }
+    get rangeCount() { return this._range ? 1 : 0; }
+    get type() { const s = this._field(), r = this._range; return s ? (s[0] === s[1] ? 'Caret' : 'Range') : !r ? 'None' : r.collapsed ? 'Caret' : 'Range'; }
+    get direction() { return !this._range ? 'none' : this._backward && !this.isCollapsed ? 'backward' : 'forward'; }
+    get baseNode() { return this.anchorNode; }
+    get baseOffset() { return this.anchorOffset; }
+    get extentNode() { return this.focusNode; }
+    get extentOffset() { return this.focusOffset; }
+    getRangeAt(index) {
+      _selectionArgs('getRangeAt', arguments, 1);
+      if (index >>> 0 || !this._range) throw new DOMException(`Failed to execute 'getRangeAt' on 'Selection': ${index >>> 0} is not a valid index.`, 'IndexSizeError');
+      return this._range;
+    }
+    addRange(range) {
+      _selectionArgs('addRange', arguments, 1);
+      if (!(range instanceof Range)) throw new TypeError("Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.");
+      if (this._has(range.startContainer) && !this._range) this._select(range);
+    }
+    removeRange(range) {
+      _selectionArgs('removeRange', arguments, 1);
+      if (!(range instanceof Range)) throw new TypeError("Failed to execute 'removeRange' on 'Selection': parameter 1 is not of type 'Range'.");
+      if (range !== this._range) throw new DOMException("Failed to execute 'removeRange' on 'Selection': The range is not that of the selection.", 'NotFoundError');
+      this._select(null);
+    }
     removeAllRanges() { this._select(null); }
-    empty() { this.removeAllRanges(); }
-    collapse(node, offset) {
-      if (!node) { this.removeAllRanges(); return; }
-      const r = new Range();
-      r.setStart(node, offset | 0);
-      r.collapse(true);
-      this._select(r);
+    empty() { this._select(null); }
+    collapse(node, offset = 0) {
+      _selectionArgs('collapse', arguments, 1);
+      if (node === null || node === undefined) this._select(null);
+      else { offset = _selectionPoint('collapse', node, offset); this._set(node, offset, node, offset); }
     }
-    collapseToStart() { if (this._ranges.length) { this._ranges[0].collapse(true); this._backward = false; } }
-    collapseToEnd() { if (this._ranges.length) { this._ranges[0].collapse(false); this._backward = false; } }
-    setPosition(node, offset) { this.collapse(node, offset); }
-    extend(node, offset) {
-      if (!this._ranges.length) { this.collapse(node, offset); return; }
-      this.setBaseAndExtent(this.anchorNode, this.anchorOffset, node, offset | 0);
+    setPosition(node, offset = 0) { _selectionArgs('setPosition', arguments, 1); this.collapse(node, offset); }
+    _collapseTo(method, end) {
+      const r = this._range;
+      if (!r) throw new DOMException(`Failed to execute '${method}' on 'Selection': there is no selection.`, 'InvalidStateError');
+      if (end) this._set(r.endContainer, r.endOffset, r.endContainer, r.endOffset);
+      else this._set(r.startContainer, r.startOffset, r.startContainer, r.startOffset);
     }
-    setBaseAndExtent(an, ao, fn, fo) {
-      const r = new Range();
-      const backward = _comparePoints(an, ao | 0, fn, fo | 0) > 0;
-      if (!backward) {
-        r.setStart(an, ao | 0); r.setEnd(fn, fo | 0);
-      } else {
-        r.setStart(fn, fo | 0); r.setEnd(an, ao | 0);
-      }
+    collapseToStart() { this._collapseTo('collapseToStart', false); }
+    collapseToEnd() { this._collapseTo('collapseToEnd', true); }
+    extend(node, offset = 0) {
+      _selectionArgs('extend', arguments, 1);
+      offset = _selectionPoint('extend', node, offset);
+      if (!this._has(node)) return;
+      if (!this._range) throw new DOMException("Failed to execute 'extend' on 'Selection': This Selection object doesn't have any Ranges.", 'InvalidStateError');
+      this._set(...this._end(false).slice(0, 2), node, offset);
+    }
+    setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset) {
+      _selectionArgs('setBaseAndExtent', arguments, 4);
+      if (!anchorNode || !focusNode) { this._select(null); return; }
+      this._set(anchorNode, _selectionPoint('setBaseAndExtent', anchorNode, anchorOffset), focusNode, _selectionPoint('setBaseAndExtent', focusNode, focusOffset));
+    }
+    _set(anchor, from, focus, to) {
+      if (!this._has(anchor) || !this._has(focus)) return;
+      const r = new Range(), backward = _comparePoints(anchor, from, focus, to) > 0;
+      if (backward) _rangeSet(r, 2, focus, to, anchor, from);
+      else _rangeSet(r, 2, anchor, from, focus, to);
       this._select(r, backward);
     }
-    selectAllChildren(node) { const r = new Range(); r.selectNodeContents(node); this._select(r); }
-    deleteFromDocument() { if (this._ranges.length) this._ranges[0].deleteContents(); }
-    containsNode(node, partial) {
-      _checkNode(node);
-      return this._ranges.some(r => partial ? r.intersectsNode(node) : (r._isContained(node) || r.startContainer === node || r.endContainer === node));
+    selectAllChildren(node) {
+      _selectionArgs('selectAllChildren', arguments, 1);
+      _selectionNode('selectAllChildren', node);
+      this._set(node, 0, node, node.childNodes.length);
+    }
+    deleteFromDocument() { const r = this._range; if (r) r.deleteContents(); }
+    containsNode(node, allowPartialContainment = false) {
+      _selectionArgs('containsNode', arguments, 1);
+      if (!(node instanceof Node)) throw new TypeError("Failed to execute 'containsNode' on 'Selection': parameter 1 is not of type 'Node'.");
+      const r = this._range;
+      if (!r || !this._has(node)) return false;
+      return allowPartialContainment ? r.intersectsNode(node) : r._isContained(node) || (node.nodeType === 3 && (r.startContainer === node || r.endContainer === node));
+    }
+    getComposedRanges(options) {
+      const r = this._range, roots = options && options.shadowRoots ? Array.from(options.shadowRoots) : [];
+      if (!r) return [];
+      const out = (node, offset, end) => { // of the trees that the caller does not know
+        for (let root; (root = node.getRootNode()) instanceof ShadowRoot && !roots.some((known) => root.contains(known) || root === known); ) { offset = _nodeIndex(root.host) + end; node = root.host.parentNode; }
+        return [node, offset];
+      };
+      const [startContainer, startOffset] = out(r.startContainer, r.startOffset, 0), [endContainer, endOffset] = out(r.endContainer, r.endOffset, 1);
+      return [new StaticRange({ startContainer, startOffset, endContainer, endOffset })];
     }
     toString() {
-      const el = _H.__brwsr_active_element(true), s = _fieldSelection();
-      return s ? (_H.__brwsr_input_type(el) === 'password' ? '' : _value(el).slice(s[0], s[1])) : this._ranges.map(r => r.toString()).join('');
+      const el = _H.__brwsr_active_element(true), s = this._field(), r = this._range;
+      return s ? (_H.__brwsr_input_type(el) === 'password' ? '' : _value(el).slice(s[0], s[1])) : !r ? '' : _H.__brwsr_rendered_text(r.startContainer, r.startOffset, r.endContainer, r.endOffset) ?? r.toString();
     }
   }
-  const _windowSelection = new Selection();
+  const _selectionOf = (doc) => {
+    if (!doc || !doc.defaultView) return null;
+    let s = _selections.get(doc);
+    if (!s) { _selectionFor = doc; s = new Selection(); _selections.set(doc, s); }
+    return s;
+  };
+  // What the user selected, without nodes: nothing any more
+  _H.__brwsr_user_selection = (tell, anchor, from, focus, to) => {
+    const s = anchor ? _selectionOf(anchor.ownerDocument || anchor) : _shownSelection;
+    if (!s) { if (tell) _selectionOf(G.document)._tell(); return; }
+    let r = null, backward = false;
+    if (anchor) {
+      r = new Range();
+      backward = _comparePoints(anchor, from, focus, to) > 0;
+      if (backward) _rangeSet(r, 2, focus, to, anchor, from);
+      else _rangeSet(r, 2, anchor, from, focus, to);
+      _rangeOwner.set(r, s);
+    }
+    if (s._held) _rangeOwner.delete(s._held);
+    s._held = r;
+    s._backward = backward;
+    s._told = s._points();
+    _shownSelection = r && s;
+    if (tell) s._tell();
+  };
   G.AbstractRange = AbstractRange; G.StaticRange = StaticRange; G.Range = Range; G.Selection = Selection;
-  G.getSelection = function() { return _windowSelection; };
+  G.getSelection = function() { return _selectionOf(this && this !== G && this.document || _scriptDocument()); };
   Document.prototype.createRange = function() { const r = new Range(); _rangeSet(r, 2, this, 0, this, 0); return r; };
-  Document.prototype.getSelection = function() { return _windowSelection; };
+  Document.prototype.getSelection = function() { return _selectionOf(this); };
 
   // --- NodeFilter & TreeWalker ---
   const NodeFilter = {
@@ -13645,6 +13774,9 @@ R"JS(
     const mediaAPIs = ['TimeRanges', 'MediaStreamTrack', 'MediaStream', 'MediaDeviceInfo', 'MediaDevices', 'MediaRecorder', 'RTCSessionDescription', 'RTCIceCandidate', 'RTCDataChannel', 'RTCRtpSender', 'RTCRtpReceiver', 'RTCRtpTransceiver', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'AudioBuffer', 'AudioParam', 'AudioNode', 'AudioDestinationNode', 'GainNode', 'OscillatorNode', 'AudioBufferSourceNode', 'BiquadFilterNode', 'StereoPannerNode', 'DelayNode', 'AnalyserNode', 'DynamicsCompressorNode', 'ChannelSplitterNode', 'ChannelMergerNode', 'BaseAudioContext', 'AudioContext', 'webkitAudioContext', 'OfflineAudioContext', 'webkitOfflineAudioContext'];
     if (!_H.__brwsr_no_mse) mediaAPIs.push('MediaSource', 'SourceBuffer');
     regLazy(4, mediaAPIs);
+    regLazy(6, ['SVGLength', 'SVGAngle', 'SVGNumber', 'SVGTransform', 'SVGPreserveAspectRatio', 'SVGNumberList', 'SVGLengthList', 'SVGPointList', 'SVGTransformList', 'SVGStringList', 'SVGUnitTypes', 'SVGAnimatedLength', 'SVGAnimatedAngle',
+      'SVGAnimatedRect', 'SVGAnimatedPreserveAspectRatio', 'SVGAnimatedTransformList', 'SVGAnimatedLengthList', 'SVGAnimatedNumberList', 'SVGAnimatedNumber', 'SVGAnimatedEnumeration', 'SVGAnimatedString']);
+    regLazy(7, ['XPathResult', 'XPathExpression', 'XPathEvaluator']);
     regLazy(5, ['ReadableStream', 'WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
   }
 
@@ -17226,6 +17358,14 @@ constexpr const char* kLazyMedia = R"JS(
 })(globalThis, this);
 )JS";
 
+constexpr const char* kLazySvgDom =
+#include "svg_dom.js.h"
+;
+
+constexpr const char* kLazyXPath =
+#include "xpath.js.h"
+;
+
 constexpr const char* kLazyStreams = R"JS(
 (function(G, _H) {
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
@@ -17883,7 +18023,7 @@ struct CachedPreludeAst {
 };
 
 const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
-    static constexpr int kNumSlots = 7; // 0 = core prelude, 1..6 = lazy chunks 0..5
+    static constexpr int kNumSlots = 9; // 0 = core prelude, 1..8 = lazy chunks 0..7
     static constexpr const char* kSources[kNumSlots] = {
         kWebApiPrelude,
         kLazyCanvas2D,
@@ -17892,6 +18032,8 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
         kLazyIndexedDB,
         kLazyMedia,
         kLazyStreams,
+        kLazySvgDom,
+        kLazyXPath,
     };
 #ifndef BRWSR_KRNL
     static std::once_flag flags[kNumSlots];
@@ -17918,7 +18060,7 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
 }
 
 void run_lazy_prelude_chunk(DomBridge* br, JSRuntime* rt, int chunk_id) {
-    if (!br || !rt || !br->internal_hooks || chunk_id < 0 || chunk_id >= 6) return;
+    if (!br || !rt || !br->internal_hooks || chunk_id < 0 || chunk_id >= 8) return;
     const uint32_t bit = 1u << static_cast<uint32_t>(chunk_id);
     if (br->loaded_lazy_mask & bit) return;
     br->loaded_lazy_mask |= bit;
@@ -18860,7 +19002,7 @@ std::string inner_text(JSRuntime* rt, Node* n) {
     DomBridge* br = get_bridge(rt);
     std::string text;
     if (n->is_element() && n->connected && br && br->rendered_text_query && *br->rendered_text_query) {
-        if (with_layout_grace(*rt, *br, [&] { return (*br->rendered_text_query)(n, text); })) return text;
+        if (with_layout_grace(*rt, *br, [&] { return (*br->rendered_text_query)(n, 0, nullptr, 0, text); })) return text;
     }
     return n->text_content();
 }
@@ -21050,6 +21192,28 @@ void init_dom_bindings(DomBridge* b) {
         if (!other.node() || !same_tree(n, other.node()) || compare_points(start.node(), start.offset(), end.node(), end.offset()) > 0) other = set;
         return JS_UNDEF;
     }, "__brwsr_range_set"));
+
+    // (start, offset, end, offset): the text between them as it is rendered
+    set_hook(b, rt, "__brwsr_rendered_text", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        Node *start = argc > 3 ? unwrap_node(r, a[0]) : nullptr, *end = argc > 3 ? unwrap_node(r, a[2]) : nullptr;
+        if (!br || !start || !end || !br->rendered_text_query || !*br->rendered_text_query) return JS_UNDEF;
+        const auto offset = [&](const Node* n, JSVal v) { return n->is_text() ? byte_offset(n->text, static_cast<size_t>(asNum(v))) : static_cast<size_t>(asNum(v)); };
+        std::string text;
+        with_layout_grace(*r, *br, [&] { return (*br->rendered_text_query)(start, offset(start, a[1]), end, offset(end, a[3]), text); });
+        return fromPtr(TAG_STR, r->newString(text));
+    }, "__brwsr_rendered_text"));
+
+    // (anchor, offset, focus, offset): a script selected something, or null
+    set_hook(b, rt, "__brwsr_show_selection", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        if (!br || argc < 4 || !br->selection_handler || !*br->selection_handler) return JS_UNDEF;
+        Node *anchor = unwrap_node(r, a[0]), *focus = unwrap_node(r, a[2]);
+        br->host_selection = anchor != nullptr;
+        const auto offset = [&](const Node* n, JSVal v) { return !n ? 0 : n->is_text() ? byte_offset(n->text, static_cast<size_t>(asNum(v))) : static_cast<size_t>(asNum(v)); };
+        (*br->selection_handler)(anchor, offset(anchor, a[1]), focus, offset(focus, a[3]));
+        return JS_UNDEF;
+    }, "__brwsr_show_selection"));
 
     // (range, 0: start container, 1: start offset, 2: end container, 3: end offset)
     set_hook(b, rt, "__brwsr_range_at", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
@@ -24411,6 +24575,11 @@ void init_dom_bindings(DomBridge* b) {
         return JS_UNDEF;
     }, "__brwsr_observe_mutations"));
 
+    set_hook(b, rt, "__brwsr_tree_changes", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        return fromNum(br ? static_cast<double>(br->tree_changes) : 0);
+    }, "__brwsr_tree_changes"));
+
     set_hook(b, rt, "__brwsr_load_lazy", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         if (!br || argc < 1) return JS_UNDEF;
@@ -25859,6 +26028,8 @@ void init_dom_bindings(DomBridge* b) {
         {"svg radialGradient", "SVGRadialGradientElement"}, {"svg radialgradient", "SVGRadialGradientElement"},
         {"svg stop", "SVGStopElement"}, {"svg image", "SVGImageElement"}, {"svg symbol", "SVGSymbolElement"}, {"svg mask", "SVGMaskElement"},
         {"svg filter", "SVGFilterElement"}, {"svg foreignObject", "SVGForeignObjectElement"}, {"svg foreignobject", "SVGForeignObjectElement"},
+        {"svg marker", "SVGMarkerElement"}, {"svg pattern", "SVGPatternElement"}, {"svg title", "SVGTitleElement"}, {"svg desc", "SVGDescElement"}, {"svg metadata", "SVGMetadataElement"},
+        {"svg script", "SVGScriptElement"}, {"svg a", "SVGAElement"}, {"svg switch", "SVGSwitchElement"},
     };
     b->tag_protos.clear();
     for (const char* plain : {"abbr", "acronym", "address", "article", "aside", "b", "basefont", "bdi", "bdo", "big", "center", "cite", "code", "dd", "dfn", "dt", "em",
@@ -25922,6 +26093,7 @@ struct JsEngine::Impl {
     std::string             user_agent;
     JsHttpTransport         http_transport;
     JsEngine::FocusHandler  focus_handler;
+    JsEngine::SelectionHandler selection_handler;
     JsEngine::SubmitHandler submit_handler;
     JsEngine::InvalidHandler invalid_handler;
     JsEngine::LeaveHandler leave_handler;
@@ -26313,6 +26485,8 @@ void JsEngine::set_http_transport(JsHttpTransport t) {
     _impl->http_transport = std::move(t);
 }
 
+void JsEngine::set_selection_handler(SelectionHandler fn) { _impl->selection_handler = std::move(fn); }
+
 void JsEngine::set_focus_handler(FocusHandler fn) {
     _impl->focus_handler = std::move(fn);
 }
@@ -26635,6 +26809,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.http_fetcher = &http_fetcher;
     st->bridge.http_transport = &http_transport;
     st->bridge.focus_handler = &focus_handler;
+    st->bridge.selection_handler = &selection_handler;
     st->bridge.submit_handler = &submit_handler;
     st->bridge.invalid_handler = &invalid_handler;
     st->bridge.leave_handler = &leave_handler;
@@ -28121,26 +28296,17 @@ void JsEngine::set_selection(Node* anchor_node, size_t anchor_offset, Node* focu
     }
     host_call(_impl->of(anchor_node), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
         br.host_selection = true;
-        JSVal get_sel = rt.globals[rt.internGlobal("getSelection")];
-        if (!isTag(get_sel, TAG_FUNC)) return false;
-        JSVal roots[4] = {JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
-        GcFrame gf{rt.gcTop, roots, 4};
+        JSVal args[5] = {fire_selectionchange ? JS_TRUE : JS_FALSE, JS_UNDEF, JS_UNDEF, JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt.gcTop, args, 5};
         rt.gcTop = &gf;
-        roots[0] = rt.call(get_sel, rt.globalThisVal, nullptr, 0);
-        if (!isTag(roots[0], TAG_OBJ)) { rt.gcTop = gf.prev; return false; }
-        JSObject* sel_obj = asPtr<JSObject>(roots[0]);
-        roots[1] = rt.getObjProp(sel_obj, rt.internProp("setBaseAndExtent"));
-        if (!isTag(roots[1], TAG_FUNC)) { rt.gcTop = gf.prev; return false; }
-        roots[2] = wrap_node(&br, anchor_node);
-        roots[3] = wrap_node(&br, focus_node);
+        args[1] = wrap_node(&br, anchor_node);
+        args[3] = wrap_node(&br, focus_node);
         size_t ao = anchor_node->is_text() ? utf16_offset(anchor_node->text, anchor_offset) : anchor_offset;
         size_t fo = focus_node->is_text() ? utf16_offset(focus_node->text, focus_offset) : focus_offset;
-        JSVal args[4] = {roots[2], fromNum(static_cast<double>(ao)), roots[3], fromNum(static_cast<double>(fo))};
-        rt.call(roots[1], roots[0], args, 4);
+        args[2] = fromNum(static_cast<double>(ao));
+        args[4] = fromNum(static_cast<double>(fo));
+        rt.call(get_hook(&br, &rt, "__brwsr_user_selection"), JS_UNDEF, args, 5);
         rt.gcTop = gf.prev;
-        if (fire_selectionchange) {
-            fire_event(br, rt, nullptr, "selectionchange", nullptr);
-        }
         return true;
     });
 }
@@ -28149,20 +28315,8 @@ void JsEngine::clear_selection(bool fire_selectionchange) {
     for (const auto& state : _impl->runtimes.all()) host_call(state, kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime& rt) {
         // The scripts of a frame do not hear of a selection elsewhere
         if (!std::exchange(br.host_selection, false) && br.root_document != 0) return false;
-        JSVal get_sel = rt.globals[rt.internGlobal("getSelection")];
-        if (!isTag(get_sel, TAG_FUNC)) return false;
-        JSVal roots[2] = {JS_UNDEF, JS_UNDEF};
-        GcFrame gf{rt.gcTop, roots, 2};
-        rt.gcTop = &gf;
-        roots[0] = rt.call(get_sel, rt.globalThisVal, nullptr, 0);
-        if (isTag(roots[0], TAG_OBJ)) {
-            roots[1] = rt.getObjProp(asPtr<JSObject>(roots[0]), rt.internProp("removeAllRanges"));
-            if (isTag(roots[1], TAG_FUNC)) rt.call(roots[1], roots[0], nullptr, 0);
-        }
-        rt.gcTop = gf.prev;
-        if (fire_selectionchange) {
-            fire_event(br, rt, nullptr, "selectionchange", nullptr);
-        }
+        const JSVal tell = fire_selectionchange ? JS_TRUE : JS_FALSE;
+        rt.call(get_hook(&br, &rt, "__brwsr_user_selection"), JS_UNDEF, &tell, 1);
         return true;
     });
 }
@@ -28910,6 +29064,7 @@ std::shared_ptr<SessionAreas> JsEngine::new_session() { return nullptr; }
 void JsEngine::set_session(std::shared_ptr<SessionAreas>) {}
 void JsEngine::set_http_transport(JsHttpTransport) {}
 void JsEngine::set_focus_handler(FocusHandler) {}
+void JsEngine::set_selection_handler(SelectionHandler) {}
 void JsEngine::set_submit_handler(SubmitHandler) {}
 void JsEngine::set_leave_handler(LeaveHandler) {}
 void JsEngine::set_invalid_handler(InvalidHandler) {}

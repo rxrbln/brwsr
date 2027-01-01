@@ -4562,6 +4562,7 @@ HttpResponse HttpClient::fetch_data(const Url& url) {
         r.error = "Malformed data: URL";
         return r;
     }
+    r.headers["content-type"] = r.content_type;
     r.status = 200;
     return r;
 }

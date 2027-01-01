@@ -141,6 +141,8 @@ public:
     using ModuleFetcher = std::function<bool(std::string_view url, std::string& out_code)>;
     using ModuleBatchPrefetcher = std::function<void(const std::vector<std::string>&)>;
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
+    // A script selected from one point to another (bytes in a text, children of an element), or nothing
+    using SelectionHandler = std::function<void(Node* anchor, size_t anchor_offset, Node* focus, size_t focus_offset)>;
     using FocusHandler = std::function<void(Node* target, bool dialog)>; // dialog: it opens, and what is inside comes first
     using InvalidHandler = std::function<void(Node* control, const std::string& message)>;
     using LeaveHandler = std::function<void(Node& frame)>;
@@ -261,7 +263,8 @@ public:
         std::function<bool(Node& target, Node* root, const RootMargin (&margins)[4], Intersection& out)> intersection;
     };
     using ComputedStyleQuery = std::function<bool(Node* n, std::string_view prop, std::string_view pseudo, std::string& out_value)>;
-    using RenderedTextQuery = std::function<bool(Node* n, std::string& out)>; // false if the element is not rendered
+    // The text of an element, or with `end` from one point to another (bytes in a text, children of an element); false if it is not rendered
+    using RenderedTextQuery = std::function<bool(Node* n, size_t from, Node* end, size_t to, std::string& out)>;
     using EnumerateDevicesHandler = std::function<std::string()>;
     using CaptureOpenHandler = std::function<bool(std::string_view stream_id, bool want_video, bool want_audio, bool is_screen)>;
     using AttachStreamHandler = std::function<void(Node* media_node, std::string_view stream_id)>;
@@ -292,6 +295,7 @@ public:
     static std::shared_ptr<SessionAreas> new_session();
     void set_session(std::shared_ptr<SessionAreas> session);
     void set_focus_handler(FocusHandler fn);
+    void set_selection_handler(SelectionHandler fn);
     void set_submit_handler(SubmitHandler fn);
     void set_leave_handler(LeaveHandler fn); // a script removes a frame: its documents are told first
     void set_invalid_handler(InvalidHandler fn); // the first control that is not valid gets the focus and its message
