@@ -10028,6 +10028,7 @@ int print_random_numbers();
 void run_css_tests();
 void run_animation_tests();
 void run_transform3d_tests();
+void run_growth_tests();
 
 void test_phase2_js_hooks_streams_webgl2_apis() {
     using namespace brwsr;
@@ -11250,6 +11251,7 @@ int main(int argc, char** argv) {
     part(run_css_tests);
     part(run_animation_tests);
     part(run_transform3d_tests);
+    part(run_growth_tests);
     part(test_url);
     part(test_address_bar);
     part(test_color);

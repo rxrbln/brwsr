@@ -10724,7 +10724,18 @@ R"JS(
   G.ResizeObserverEntry = ResizeObserverEntry;
   G.MutationRecord = MutationRecord;
 
-  function _evalIntersection(obs, vw, vh, fromLayout) {
+  // The first look at new targets; those seen before are checked once per frame
+  function _observeSoon(obs, target, evaluate) {
+    obs._fresh.push(target);
+    if (obs._fresh.length > 1) return;
+    _sys.queueMicrotask(() => {
+      const fresh = new Set(obs._fresh);
+      obs._fresh = [];
+      evaluate(Array.from(fresh, (t) => [t, obs._targets.get(t)]).filter((e) => e[1]));
+    });
+  }
+
+  function _evalIntersection(obs, targets, vw, vh, fromLayout) {
     if (typeof _H.__brwsr_layout_rect !== 'function') return;
     let baseRect;
     const hasElemRoot = !!(obs.root && obs.root !== G.document);
@@ -10743,7 +10754,7 @@ R"JS(
     const rootRect = new DOMRect(rl, rt, Math.max(0, rr - rl), Math.max(0, rb - rt));
     const rootValid = (rr >= rl && rb >= rt);
     const entries = [];
-    for (const [target, state] of Array.from(obs._targets.entries())) {
+    for (const [target, state] of targets) {
       const raw = _H.__brwsr_layout_rect(target, true);
       if (!raw) {
         if (!fromLayout) continue;
@@ -10805,9 +10816,9 @@ R"JS(
     }
   }
 
-  function _evalResize(obs) {
+  function _evalResize(obs, targets) {
     const entries = [];
-    for (const [target, state] of Array.from(obs._targets.entries())) {
+    for (const [target, state] of targets) {
       if (typeof _H.__brwsr_layout_rect !== 'function') continue;
       const raw = _H.__brwsr_layout_rect(target);
       if (!raw) continue;
@@ -10832,8 +10843,8 @@ R"JS(
   }
 
   _H.__brwsr_check_observers = function(_sx, _sy, vw, vh) {
-    for (const obs of Array.from(_resizeObservers)) _evalResize(obs);
-    for (const obs of Array.from(_intersectionObservers)) _evalIntersection(obs, vw || G.innerWidth || 0, vh || G.innerHeight || 0, true);
+    for (const obs of Array.from(_resizeObservers)) _evalResize(obs, Array.from(obs._targets));
+    for (const obs of Array.from(_intersectionObservers)) _evalIntersection(obs, Array.from(obs._targets), vw || G.innerWidth || 0, vh || G.innerHeight || 0, true);
   };
 
   class IntersectionObserver {
@@ -10843,6 +10854,7 @@ R"JS(
       if (typeof cb !== 'function') throw new TypeError('IntersectionObserver needs a callback function');
       this.#cb = _bindContext(cb);
       this._targets = new Map();
+      this._fresh = [];
       this.root = (opts && opts.root) || null;
       this.rootMargin = (opts && opts.rootMargin) ? String(opts.rootMargin) : '0px 0px 0px 0px';
       const rawTh = (opts && opts.threshold !== undefined)
@@ -10856,7 +10868,7 @@ R"JS(
       if (this._targets.has(target)) return;
       this._targets.set(target, { had: false, isIntersecting: false, ratio: -1, thresholdIndex: -1 });
       _intersectionObservers.add(this);
-      _sys.queueMicrotask(() => _evalIntersection(this, G.innerWidth || 0, G.innerHeight || 0, false));
+      _observeSoon(this, target, (fresh) => _evalIntersection(this, fresh, G.innerWidth || 0, G.innerHeight || 0, false));
     }
     unobserve(target) {
       this._targets.delete(target);
@@ -10933,13 +10945,14 @@ R"JS(
       if (typeof cb !== 'function') throw new TypeError('ResizeObserver needs a callback function');
       this.#cb = _bindContext(cb);
       this._targets = new Map();
+      this._fresh = [];
     }
     observe(target) {
       if (!target) return;
       if (this._targets.has(target)) return;
       this._targets.set(target, { had: false, w: -1, h: -1 });
       _resizeObservers.add(this);
-      _sys.queueMicrotask(() => _evalResize(this));
+      _observeSoon(this, target, (fresh) => _evalResize(this, fresh));
     }
     unobserve(target) {
       this._targets.delete(target);
