@@ -1628,8 +1628,12 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     JsHttpTransport transport;
     transport.start = [this, admit_page_fetch](uint64_t runtime, const JsHttpRequest& req) -> uint64_t {
         HttpRequest hreq;
-        return admit_page_fetch(req, hreq) ? _js_fetches.start(std::move(hreq), runtime) : 0;
+        if (!admit_page_fetch(req, hreq)) return 0;
+        hreq.idle_limit_ms = kNoIdleLimit; // as in Chromium: servers may keep a script waiting
+        hreq.policy.no_preflight = req.event_stream;
+        return _js_fetches.start(std::move(hreq), runtime, req.in_parts);
     };
+    transport.want = [this](uint64_t handle, FetchWant what) { _js_fetches.want(handle, what); };
     transport.cancel = [this](uint64_t handle, bool let_finish) { _js_fetches.cancel(handle, let_finish); };
     transport.poll = [this, trace_fetch](uint64_t runtime, std::vector<JsHttpCompletion>& out, int wait_ms) -> bool {
         std::vector<FetchCompletion> done;
@@ -1640,9 +1644,10 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if ((_is_cancelled && _is_cancelled()) || !_js_fetches.has_pending(runtime)) return false;
         }
         for (auto& c : done) {
-            trace_fetch(c.request, c.response);
+            if (c.part != FetchPart::Data) trace_fetch(*c.request, c.response);
             JsHttpCompletion res;
             res.handle = c.id;
+            res.part = c.part;
             res.ok = convert_page_response(std::move(c.response), res.response);
             out.push_back(std::move(res));
         }
@@ -1670,6 +1675,11 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                              [this](Document& doc, std::string_view text) { return write_markup(doc, text); },
                              [this](Document& doc) { close_markup(doc); }});
     _js.set_script_policy([this](const Node& script, std::string_view url, std::string_view text) { return script_allowed(script, url, text); });
+    _js.set_selection_handler([this](Node* anchor, size_t from, Node* focus, size_t to) {
+        _selection = {};
+        if (anchor && focus) _selection.anchor = {anchor, from}, _selection.focus = {focus, to}, _selection.active = true;
+        if (_doc) _doc->dirty_paint = true;
+    });
     _js.set_focus_handler([this](Node* target, bool dialog) {
         if (!target) return focus_node(nullptr);
         Node* inside = target->shadow_root && target->shadow_root->shadow_delegates_focus && !can_focus(target) ? focus_delegate(*target->shadow_root, false) : nullptr;
@@ -2066,18 +2076,18 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 }
                 if (!st_ptr) return false;
                 box = nullptr;
-            } else if ((ascii_ieq(pseudo, "::file-selector-button") || ascii_ieq(pseudo, "::-webkit-file-upload-button")) && base_st->file_button_style) {
-                st_ptr = base_st->file_button_style.get();
+            } else if ((ascii_ieq(pseudo, "::file-selector-button") || ascii_ieq(pseudo, "::-webkit-file-upload-button")) && base_st->pseudos->file_button) {
+                st_ptr = base_st->pseudos->file_button.get();
                 box = nullptr;
-            } else if (ascii_ieq(pseudo, "::backdrop") && base_st->backdrop_style) {
-                st_ptr = base_st->backdrop_style.get();
+            } else if (ascii_ieq(pseudo, "::backdrop") && base_st->pseudos->backdrop) {
+                st_ptr = base_st->pseudos->backdrop.get();
                 box = nullptr;
             } else {
                 const std::string_view name = pseudo.substr(pseudo.starts_with("::") ? 2 : 1);
                 const bool letter = ascii_ieq(name, "first-letter"), hint = ascii_ieq(name, "placeholder") || ascii_ieq(name, "-webkit-input-placeholder");
                 if (!pseudo.starts_with("::") && !letter && !ascii_ieq(name, "first-line")) return false;
                 if (name.find(':') != std::string_view::npos || name.starts_with("part(") || name.starts_with("slotted(") || !is_valid_selector(pseudo)) return false;
-                const ComputedStyle* own = letter ? base_st->first_letter_style.get() : hint ? base_st->placeholder_style.get() : nullptr;
+                const ComputedStyle* own = letter ? base_st->pseudos->first_letter.get() : hint ? base_st->pseudos->placeholder.get() : nullptr;
                 made = own ? *own : style_without_rules(*base_st);
                 if (ascii_ieq(name, "backdrop")) made.display = Display::Block;
                 if (hint && (n->tag == "input" || n->tag == "textarea") && n->has_attr_lower("placeholder")) { // its text fills the field
@@ -2505,7 +2515,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
         if (prop == "flex-grow") { out = fmt_num(st.flex_grow); return true; }
         if (prop == "flex-shrink") { out = fmt_num(st.flex_shrink); return true; }
         if (prop == "content") {
-            out = !st.has_content ? (pseudo.empty() ? "normal" : "none") : st.written_content ? content_text(*st.written_content, n) : css_string_text(st.content);
+            out = !st.has_content ? (pseudo.empty() ? "normal" : "none") : content_text(st, n);
             return true;
         }
         if (prop == "transform") {
@@ -2531,17 +2541,15 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             return true;
         }, out);
     });
-    _js.set_rendered_text_query([this](Node* n, std::string& out) -> bool {
+    _js.set_rendered_text_query([this](Node* n, size_t from, Node* end, size_t to, std::string& out) -> bool {
         if (!_doc || !n->connected) return false;
         if (_doc->needs_style_recompute() || _styles.empty()) {
             recompute_styles();
             _doc->dirty_paint = true;
         }
-        if (!n->owner_doc || n->owner_doc == _doc.get()) return rendered_text(*n, _styles, out);
-        flush_iframe_layout_if_dirty(n, /*styles_only=*/true);
-        for (const auto& [id, frame] : _iframes)
-            if (frame.doc_keepalive.get() == n->owner_doc) return rendered_text(*n, frame.styles, out);
-        return false;
+        if (n->owner_doc && n->owner_doc != _doc.get()) flush_iframe_layout_if_dirty(n, /*styles_only=*/true);
+        const StyleMap* styles = styles_of(*n);
+        return styles && (end ? rendered_text(TextSpan{n, from, end, to}, *styles, out) : rendered_text(*n, *styles, out));
     });
     _js.set_enumerate_devices_handler([this]() -> std::string {
         return _media_session.enumerate_devices_json();
@@ -4874,7 +4882,7 @@ void Browser::collect_images(const ResourceScope& scope) {
         if (st.mask) for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, nullptr, true);
         if (st.border_image && !st.border_image.p->source.url.empty()) queue_img(st.border_image.p->source.url);
         if (st.content_parts) for (const auto& p : *st.content_parts) if (!p.url.empty()) queue_img(p.url);
-        if (st.list_image && st.display == Display::ListItem) queue_img(*st.list_image);
+        if (st.list_image && st.display == Display::ListItem && !st.list_image->url.empty()) queue_img(st.list_image->url);
     };
 
     walk_nodes(scope.doc->root.get(), true, [&](Node* node) {
@@ -4884,7 +4892,7 @@ void Browser::collect_images(const ResourceScope& scope) {
             if (sit != scope.styles->end()) {
                 if (sit->second.display == Display::None) return false;
                 queue_fills(sit->second);
-                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style, sit->second.backdrop_style, sit->second.marker_style, sit->second.file_button_style})
+                for (const auto& pseudo : {sit->second.before_style, sit->second.after_style, sit->second.pseudos->backdrop, sit->second.marker_style, sit->second.pseudos->file_button})
                     if (pseudo && pseudo->display != Display::None) queue_fills(*pseudo);
             }
             if (node->tag == "img" || node->tag == "a-img") {
@@ -6601,11 +6609,11 @@ bool Browser::wants_images(const Node* n, const ComputedStyle* old_style, const 
         for (const FillStyleRef* fill : {&s.bg, &s.mask})
             if (*fill) for (const FillImage& i : (*fill)->images) if (missing(i.url)) return true;
         if (s.border_image && missing(s.border_image.p->source.url)) return true;
-        if (s.list_image && s.display == Display::ListItem && missing(*s.list_image)) return true;
+        if (s.list_image && s.display == Display::ListItem && missing(s.list_image->url)) return true;
         return s.content_parts && std::any_of(s.content_parts->begin(), s.content_parts->end(), [&](const auto& p) { return missing(p.url); });
     };
     if (any(st)) return true;
-    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.backdrop_style, &st.marker_style, &st.file_button_style}) if (*pseudo && (*pseudo)->display != Display::None && any(**pseudo)) return true;
+    for (const auto* pseudo : {&st.before_style, &st.after_style, &st.pseudos->backdrop, &st.marker_style, &st.pseudos->file_button}) if (*pseudo && (*pseudo)->display != Display::None && any(**pseudo)) return true;
     return false;
 }
 
@@ -9380,6 +9388,13 @@ bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const
     return true;
 }
 
+const StyleMap* Browser::styles_of(const Node& n) const {
+    if (!n.owner_doc || n.owner_doc == _doc.get()) return &_styles;
+    for (const auto& [id, frame] : _iframes)
+        if (frame.doc_keepalive.get() == n.owner_doc) return &frame.styles;
+    return nullptr;
+}
+
 std::string Browser::selected_text() const {
     if (!_doc || !_selection.active) return {};
     Node* an = _selection.anchor.node();
@@ -9394,43 +9409,8 @@ std::string Browser::selected_text() const {
     Node* en = (cmp < 0) ? fn : an;
     size_t eo = (cmp < 0) ? fo : ao;
 
-    if (sn == en && sn->is_text()) {
-        size_t s0 = std::min(so, sn->text.size());
-        size_t s1 = std::min(eo, sn->text.size());
-        return (s1 > s0) ? sn->text.substr(s0, s1 - s0) : std::string{};
-    }
-
     std::string out;
-    bool started = false;
-    bool done = false;
-    walk_nodes(_doc->root.get(), false, [&](Node* n) {
-        if (done) return false;
-        if (n->is_element()) {
-            auto sit = _styles.find(n);
-            if (sit != _styles.end() && sit->second.display == Display::None) return false;
-        }
-        if (n->is_text()) {
-            if (!started) {
-                int c_start = compare_points(n, n->text.size(), sn, so);
-                if (c_start < 0) return true;
-                started = true;
-            }
-            size_t b0 = 0;
-            size_t b1 = n->text.size();
-            if (n == sn) b0 = std::min(so, b1);
-            if (n == en) {
-                b1 = std::min(eo, b1);
-                done = true;
-            } else if (compare_points(n, 0, en, eo) >= 0) {
-                done = true;
-                return false;
-            }
-            if (b1 > b0) out.append(n->text.data() + b0, b1 - b0);
-        } else if (n == sn && n->is_element()) {
-            // Element boundary start: handled naturally via compare_points on descendant text nodes
-        }
-        return !done;
-    });
+    if (const StyleMap* styles = styles_of(*sn)) rendered_text(TextSpan{sn, so, en, eo}, *styles, out);
     return out;
 }
 

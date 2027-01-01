@@ -68,6 +68,34 @@ struct Styled {
     }
 };
 
+// Groups of properties that copies of a style share until one of them changes
+void test_rare_parts() {
+    ComputedStyle a;
+    CHECK(a.grid->cols.empty() && a.grid.same(ComputedStyle().grid));
+    a.grid.edit().cols.resize(2);
+    ComputedStyle b = a;
+    CHECK(b.grid.same(a.grid));
+    b.grid.edit().auto_flow_col = true;
+    CHECK(!a.grid->auto_flow_col && b.grid->cols.size() == 2 && a != b);
+    b.grid.edit().auto_flow_col = false;
+    CHECK(!b.grid.same(a.grid) && a == b);
+    b.grid.edit().cols.clear();
+    CHECK(b == ComputedStyle());
+    Styled p("#o { display: grid; grid: 10px / 20px 30px; grid-auto-flow: column } #a { grid-template-columns: inherit; grid-auto-flow: inherit } #b { grid: inherit; grid-template-rows: initial }",
+             "<div id=o><p id=a></p><p id=b></p><p id=c></p></div>");
+    CHECK(p["a"].grid->cols.size() == 2 && p["a"].grid->auto_flow_col && p["a"].grid->rows.empty());
+    CHECK(p["b"].grid->cols == p["o"].grid->cols && p["b"].grid->rows.empty() && p["o"].grid->rows.size() == 1);
+    CHECK(p["c"].grid.same(ComputedStyle().grid));
+
+    Styled q("#o { clip-path: inset(1px); counter-reset: a 1; counter-increment: b; counter-set: c 3 } #a { clip-path: inherit; counter-reset: inherit } "
+             "#b { all: inherit; counter-set: initial } #c { clip-path: inset(2px); clip-path: none } #o::first-letter { color: red }",
+             "<div id=o>x<p id=a></p><p id=b></p><p id=c></p></div>");
+    CHECK(q["a"].clip_path == q["o"].clip_path && q["a"].counters->reset.size() == 1 && q["a"].counters->increment.empty());
+    CHECK(q["b"].counters->increment.size() == 1 && q["b"].counters->set.empty() && q["o"].counters->set.size() == 1);
+    CHECK(q["c"].clip_path.same(ComputedStyle().clip_path) && q["c"].counters.same(ComputedStyle().counters));
+    CHECK(q["o"].pseudos->first_letter && !q["b"].pseudos->first_letter && q["c"].pseudos.same(ComputedStyle().pseudos));
+}
+
 // A box and the map have one style together, until one of them changes it
 void test_shared_styles() {
     Styled p("p { color: red; margin: 1px } #g { display: grid; grid-template-columns: repeat(auto-fill, 100px) }",
@@ -87,7 +115,7 @@ void test_shared_styles() {
     CHECK(!shares("b") && p["b"].opacity == 1.0f && p["b"].color == box("b")->style->color);
 
     // The columns that fit belong to the box
-    CHECK(!shares("g") && box("g")->style->grid_cols.size() == 7 && p["g"].grid_cols.size() != 7);
+    CHECK(!shares("g") && box("g")->style->grid->cols.size() == 7 && p["g"].grid->cols.size() != 7);
     p.styles.clear();
     CHECK(box("r")->style->display == Display::TableRow);
 }
@@ -491,10 +519,10 @@ void test_grid_repeat() {
              "#c { grid-template-columns: 7px; grid-template-columns: repeat(2, repeat(2, 1px)) }"
              "#d { grid-template-columns: 7px 8px; grid-template-columns: repeat(0, 1px) }",
              "<div id=a></div><div id=b></div><div id=c></div><div id=d></div>");
-    CHECK(g["a"].grid_cols.size() == 200 && g["a"].grid_cols[199].max_len.value == 2.0f);
-    CHECK(g["b"].grid_cols.size() == 10000);
-    CHECK(g["c"].grid_cols.size() == 1);
-    CHECK(g["d"].grid_cols.size() == 2);
+    CHECK(g["a"].grid->cols.size() == 200 && g["a"].grid->cols[199].max_len.value == 2.0f);
+    CHECK(g["b"].grid->cols.size() == 10000);
+    CHECK(g["c"].grid->cols.size() == 1);
+    CHECK(g["d"].grid->cols.size() == 2);
 }
 
 void test_stylesheet_base_url_and_imports() {
@@ -7104,6 +7132,46 @@ void test_element_as_image() {
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Images 4: a gradient has no size of its own. In ::before it fills the box, as the image of a list it is half as high as the letters
+void test_gradients_as_content() {
+    Browser b(1000, 744, true);
+    b.load_html(R"_(<!DOCTYPE html><style>body{margin:0;font:20px/30px Arial;width:900px}ul{margin:0;padding:0}.p::before{content:linear-gradient(red,blue)}.q::before{width:40px;height:20px;display:inline-block}li{list-style-image:linear-gradient(red,blue);margin-left:40px}</style>
+<div class=p>a</div><div class="p q">b</div><div style="content:linear-gradient(red,blue);width:60px;height:30px">text</div>
+<div style="content:linear-gradient(red,blue)">text</div><div id=c>c</div><div id=k style="position:relative">k</div><ul><li>g<li style="list-style-position:inside">h<li style="font-size:40px;line-height:60px">i</ul><ul><li id=m>m</ul>
+<style>#c{color:lime}#c::before{content:"x" radial-gradient(currentcolor,blue 1em) "y";display:block;width:50px;height:25px;border:2px solid;padding:3px}#k::before{content:conic-gradient(red,blue);position:absolute;width:30px;height:30px;right:0}#m{list-style:none}#m::marker{content:"7"}</style>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_([...document.querySelectorAll('div,li')].map(e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e),p=getComputedStyle(e,'::before').content;return [r.x,r.y,r.width,r.height]+' '+(p=='none'?s.content:p)+' '+s.listStyleImage}).join('\n'))_", &got, &e);
+    const std::string_view want = R"_(0,0,900,60 linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) none
+0,60,900,30 linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) none
+0,90,60,30 linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) none
+0,120,0,0 linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) none
+0,120,900,65 "x" radial-gradient(rgb(0, 255, 0), rgb(0, 0, 255) 20px) "y" none
+0,185,900,30 conic-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) none
+40,215,860,30 normal linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))
+40,245,860,30 normal linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))
+40,275,860,60 normal linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))
+40,335,860,30 normal none)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+
+    DisplayList dl;
+    build_display_list(b.layout_root(), dl, false);
+    std::vector<std::string> drawn;
+    const auto look = [&](const std::vector<DrawCmd>& cmds) {
+        for (const DrawCmd& c : cmds)
+            if (c.op == DrawOp::Gradient) drawn.push_back(std::to_string(std::lround(c.rect.x)) + "," + std::to_string(std::lround(c.rect.y)) + " " + std::to_string(std::lround(c.rect.w)) + "x" + std::to_string(std::lround(c.rect.h)));
+    };
+    look(dl.cmds);
+    for (const MovingLayer& l : dl.layers) look(l.cmds);
+    std::sort(drawn.begin(), drawn.end());
+    std::string all;
+    for (const std::string& d : drawn) all += d + "\n";
+    const std::string_view places = "0,62 40x20\n0,90 60x30\n15,301 18x18\n24,228 9x9\n40,258 9x9\n5,155 50x25\n870,185 30x30\n";
+    CHECK(all == places);
+    if (all != places) std::fprintf(stderr, "%s", all.c_str());
+}
+
 // Old names of properties and values (Compatibility Standard 3)
 void test_standard_names() {
     Browser b(1280, 744, true);
@@ -9928,6 +9996,7 @@ void test_ancestor_filter() {
 
 void run_css_tests() {
     test_math_functions();
+    test_rare_parts();
     test_shared_styles();
     test_all_keyword();
     test_space_after_nothing();
@@ -10127,6 +10196,7 @@ void run_css_tests() {
     test_textarea_scroll_size();
     test_standard_names();
     test_element_as_image();
+    test_gradients_as_content();
     test_percent_in_ratio_flex();
     test_svg_clip_shapes();
     test_absolute_sizes();

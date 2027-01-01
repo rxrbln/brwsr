@@ -653,10 +653,75 @@ inline constexpr uint8_t kTrimStart = 1, kTrimEnd = 2;
 
 enum AlignWord : uint8_t { kJustifyContentWord = 1, kAlignContentWord = 2, kAlignItemsWord = 4, kJustifyItemsWord = 8, kAlignSelfWord = 16, kJustifySelfWord = 32 };
 
+// Properties that few elements set. They take one pointer in a style as long as all are initial; copies share them
+template <class T>
+class RarePart {
+public:
+    const T& operator*() const { return _p ? *_p : initial(); }
+    const T* operator->() const { return &**this; }
+    T& edit() {
+        if (!_p) _p = std::make_shared<T>();
+        else if (_p.use_count() != 1) _p = std::make_shared<T>(*_p);
+        return *_p;
+    }
+    RarePart& operator=(T v) {
+        _p = v == T{} ? nullptr : std::make_shared<T>(std::move(v));
+        return *this;
+    }
+    bool same(const RarePart& o) const { return _p == o._p; }
+    bool operator==(const RarePart& o) const { return _p == o._p || **this == *o; }
+
+private:
+    static const T& initial() {
+        static const T none;
+        return none;
+    }
+    std::shared_ptr<T> _p;
+};
+
+struct ComputedStyle;
+// Of pseudo-elements that few elements have, when a rule is for them
+struct PseudoStyles {
+    std::shared_ptr<ComputedStyle> placeholder, first_letter;
+    std::shared_ptr<ComputedStyle> backdrop; // of an element in the top layer
+    std::shared_ptr<ComputedStyle> file_button; // of an <input type=file>
+
+    bool operator==(const PseudoStyles&) const = default;
+};
+
+// CSS Counters (Lists & Counters L3)
+struct CounterStyle {
+    std::vector<std::pair<std::string, int>> reset, increment, set;
+
+    bool operator==(const CounterStyle&) const = default;
+};
+
+struct GridStyle {
+    std::vector<GridTrack> cols;
+    std::vector<GridTrack> rows;
+    GridLineNameList col_lines; // empty if unnamed, else cols.size() + 1
+    GridLineNameList row_lines; // empty if unnamed, else rows.size() + 1
+    GridAutoRepeat cols_repeat;
+    GridAutoRepeat rows_repeat;
+    bool     subgrid_cols = false;
+    bool     subgrid_rows = false;
+    GridAreas areas;
+    std::string area_name;
+    bool     auto_flow_col = false;
+    bool     auto_flow_dense = false;
+    std::vector<GridTrack> auto_cols;
+    std::vector<GridTrack> auto_rows;
+    GridLine col_start;
+    GridLine col_end;
+    GridLine row_start;
+    GridLine row_end;
+
+    bool operator==(const GridStyle&) const = default;
+};
+
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
-    float     zoom = 1.0f, own_zoom = 1.0f; // with that of the elements around it, which all lengths here contain; the value of `zoom`
     FloatMode float_mode = FloatMode::None;
     ClearMode clear_mode = ClearMode::None;
     BoxSizing box_sizing = BoxSizing::ContentBox;
@@ -669,7 +734,7 @@ struct ComputedStyle {
     bool      pointer_events_none = false; // pointer-events: none (inherited)
     bool      visually_hidden = false; // clip or clip-path leave nothing of the box
     std::shared_ptr<const ClipPath> clip; // clip: rect(), for boxes out of flow only
-    ClipPath  clip_path;               // geometric clip-path: inset/circle/ellipse/polygon
+    RarePart<ClipPath> clip_path;      // geometric clip-path: inset/circle/ellipse/polygon
     std::shared_ptr<const FilterList> filters; // CSS filter functions in order, null for none
     std::shared_ptr<const ScrollStyle> scroll; // null for the initial values
     std::shared_ptr<const FilterList> backdrop_filters; // backdrop-filter, null for none
@@ -686,7 +751,16 @@ struct ComputedStyle {
     std::shared_ptr<const std::vector<std::string>> container_names;
     ListStyle list_style = ListStyle::Disc; // list-style-type
     bool list_style_inside = false;
-    std::shared_ptr<const std::string> list_string, list_image; // a string as type (list_style is Decimal then); the address of the image
+    struct ContentPart {
+        std::string text, url;
+        bool list_item = false, nested = false; // counter(list-item) or counters(list-item, text) in `number`, known to the layout
+        ListStyle number = ListStyle::Decimal;
+        FillStyleRef fill = {}; // a gradient in place of the picture at `url`
+        bool picture() const { return !url.empty() || fill; }
+        bool operator==(const ContentPart&) const = default;
+    };
+    std::shared_ptr<const std::string> list_string; // a string as type, list_style is Decimal then
+    std::shared_ptr<const ContentPart> list_image;
     bool appearance_none = false;
     int       z_index = 0;
     bool      z_index_auto = true;
@@ -695,15 +769,11 @@ struct ComputedStyle {
     bool      ratio_of_border_box() const { return box_sizing == BoxSizing::BorderBox && !aspect_ratio_auto; }
     bool      has_content = false;
     std::string content; // its text
-    struct ContentPart {
-        std::string text, url;
-        bool list_item = false, nested = false; // counter(list-item) or counters(list-item, text) in `number`, known to the layout
-        ListStyle number = ListStyle::Decimal;
-        bool operator==(const ContentPart&) const = default;
-    };
     std::shared_ptr<const std::vector<ContentPart>> content_parts; // if there are pictures or numbers of list items in it
     std::shared_ptr<const std::string> written_content; // if it is more than one string
     std::shared_ptr<const std::string> counted_content; // the same with the quotes, if it depends on what is before the element
+    // A gradient in place of the element
+    const FillStyleRef* content_gradient() const { return content_parts && content_parts->size() == 1 && content_parts->front().fill ? &content_parts->front().fill : nullptr; }
     const std::string* content_image() const { return content_parts && content_parts->size() == 1 && !content_parts->front().list_item ? &content_parts->front().url : nullptr; }
 
     Length width = Length::auto_len();
@@ -755,6 +825,7 @@ struct ComputedStyle {
     BorderStyle outline_style = BorderStyle::None;
     float outline_offset = 0.0f;
 
+    float  zoom = 1.0f; // with that of the elements around it; all lengths here contain it
     std::vector<TransformOp> transforms;
     std::vector<TransformOp> own_translate, own_rotate, own_scale; // of the properties with these names, none or one
     Length transform_origin_x = Length::pct(50.0f);
@@ -806,6 +877,7 @@ struct ComputedStyle {
     SvgValuesRef svg;                      // other properties of SVG, and `fill` with an url()
     uint64_t    svg_rules = 0;             // hash of Node::svg_css with its variables
     float       opacity = 1.0f;
+    float       own_zoom = 1.0f; // the value of `zoom`
     std::vector<BoxShadow> shadows; // the first one is on top
 
     // Typography (inherited)
@@ -893,33 +965,13 @@ struct ComputedStyle {
     bool           break_inside_avoid = false;            // break-inside: avoid / avoid-column
 
     // Grid
-    std::vector<GridTrack> grid_cols;
-    std::vector<GridTrack> grid_rows;
-    GridLineNameList grid_col_lines; // empty if unnamed, else grid_cols.size() + 1
-    GridLineNameList grid_row_lines; // empty if unnamed, else grid_rows.size() + 1
-    GridAutoRepeat grid_cols_repeat;
-    GridAutoRepeat grid_rows_repeat;
-    bool     grid_subgrid_cols = false;
-    bool     grid_subgrid_rows = false;
-    GridAreas grid_areas;
-    std::string grid_area_name;
-    bool     grid_auto_flow_col = false;
-    bool     grid_auto_flow_dense = false;
-    std::vector<GridTrack> grid_auto_cols;
-    std::vector<GridTrack> grid_auto_rows;
-    GridLine grid_col_start;
-    GridLine grid_col_end;
-    GridLine grid_row_start;
-    GridLine grid_row_end;
+    RarePart<GridStyle> grid; // of containers and items
 
     // CSS Animations & Transitions
     AnimationStyleRef animation;
     TransitionStyleRef transition;
 
-    // CSS Counters (Lists & Counters L3)
-    std::vector<std::pair<std::string, int>> counter_reset;
-    std::vector<std::pair<std::string, int>> counter_increment;
-    std::vector<std::pair<std::string, int>> counter_set;
+    RarePart<CounterStyle> counters;
     std::shared_ptr<const AnchorStyle> anchor; // null for the initial values
     std::shared_ptr<const std::vector<std::string>> quotes; // open and close for each level; empty: none, null: those of the language
 
@@ -929,9 +981,8 @@ struct ComputedStyle {
     // Generated pseudo-element styles (::before / ::after when content is set)
     std::shared_ptr<ComputedStyle> before_style;
     std::shared_ptr<ComputedStyle> after_style;
-    std::shared_ptr<ComputedStyle> placeholder_style, first_letter_style, marker_style; // when a rule is for it
-    std::shared_ptr<ComputedStyle> backdrop_style; // of an element in the top layer
-    std::shared_ptr<ComputedStyle> file_button_style; // of an <input type=file>
+    std::shared_ptr<ComputedStyle> marker_style; // when a rule is for it
+    RarePart<PseudoStyles> pseudos; // the others
 
     bool field_by_content = false; // field-sizing: content
     bool hide_empty_cells = false; // empty-cells: hide
@@ -971,7 +1022,7 @@ struct SvgFont {
 
 // The content is the icon that stands for a missing picture, and perhaps its text
 bool shows_missing_icon(const ComputedStyle& st);
-std::string content_text(std::string_view written, const Node* node); // the computed value of content
+std::string content_text(const ComputedStyle& st, const Node* node); // the computed value of content
 // All inherited properties but the custom ones
 void inherit_style(ComputedStyle& st, const ComputedStyle& from);
 ComputedStyle style_without_rules(const ComputedStyle& parent);
@@ -979,6 +1030,7 @@ ComputedStyle style_without_rules(const ComputedStyle& parent);
 std::string computed_length_text(const Length& l, float font, float root, float vw, float vh);
 // grid-template-rows or -columns; `sizes`: what the box has of them
 std::string grid_tracks_text(const ComputedStyle& st, bool rows, const std::vector<float>* sizes);
+std::string gradient_text(const CssGradient& g, float font);
 bool painted_property_text(const ComputedStyle& st, std::string_view prop, const Rect* box,
                            const std::function<std::string(std::string_view)>& absolute, std::string& out);
 void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env);

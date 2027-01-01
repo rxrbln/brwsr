@@ -6008,8 +6008,8 @@ void test_agent2_modern_css_layout() {
         auto styles = brwsr::compute_styles(*doc, {}, 460, 400);
         CHECK(styles[doc->get_element_by_id("sr")].visually_hidden);
         CHECK(!styles[doc->get_element_by_id("c_ins")].visually_hidden);
-        CHECK(styles[doc->get_element_by_id("c_circ")].clip_path.kind == brwsr::ClipPath::Kind::Circle);
-        CHECK(styles[doc->get_element_by_id("c_poly")].clip_path.kind == brwsr::ClipPath::Kind::Polygon);
+        CHECK(styles[doc->get_element_by_id("c_circ")].clip_path->kind == brwsr::ClipPath::Kind::Circle);
+        CHECK(styles[doc->get_element_by_id("c_poly")].clip_path->kind == brwsr::ClipPath::Kind::Polygon);
 
         brwsr::FontEngine fe;
         brwsr::ImageCache ic;
@@ -10082,6 +10082,7 @@ void run_layer_tests();
 void run_computed_style_tests();
 void run_form_control_tests();
 void run_svg_dom_tests();
+void run_interface_tests();
 void run_text_paint_tests();
 void run_color_scheme_tests();
 void run_transform3d_tests();
@@ -11319,6 +11320,7 @@ int main(int argc, char** argv) {
     part(run_computed_style_tests);
     part(run_form_control_tests);
     part(run_svg_dom_tests);
+    part(run_interface_tests);
     part(run_text_paint_tests);
     part(run_color_scheme_tests);
     part(run_transform3d_tests);

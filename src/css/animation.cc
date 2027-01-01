@@ -727,7 +727,7 @@ void mix_visibility(S& out, const S& a, const S& b, float t, const MixContext&) 
 }
 
 void mix_clip_path(S& out, const S& a, const S& b, float t, const MixContext& c) {
-    const ClipPath &p = a.clip_path, &q = b.clip_path;
+    const ClipPath &p = *a.clip_path, &q = *b.clip_path;
     ClipPath to = t < 0.5f ? p : q;
     if (p.kind != q.kind || p.points.size() != q.points.size() || p.path != q.path) {
         c.jump();

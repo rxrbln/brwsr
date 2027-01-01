@@ -10,6 +10,7 @@
 #include "html/dom.h"
 #include "html/form_values.h"
 #include "html/parser.h"
+#include "net/fetch_part.h"
 #include "net/resource_log.h"
 
 #include <cmath>
@@ -50,6 +51,8 @@ struct JsHttpRequest {
     uint32_t document = 0;        // of the one that asks itself, maybe a blank one of it: its policies hold
     uint32_t meta_policies = UINT32_MAX; // Node::meta_policies of a <script>
     bool keepalive = false;       // the server gets it even if the page goes away
+    bool in_parts = false;        // the answer comes as it arrives, see FetchPart
+    bool event_stream = false;    // of an EventSource
     const JsWorkerClient* worker = nullptr; // during the call
 };
 
@@ -66,7 +69,8 @@ struct JsHttpResponse {
 struct JsHttpCompletion {
     uint64_t handle = 0;
     bool ok = false; // false = network error
-    JsHttpResponse response;
+    JsHttpResponse response; // the body holds the data of this part
+    FetchPart part = FetchPart::Whole;
 };
 
 // Requests that do not block the page. All functions are called on the engine thread. One transport serves any number
@@ -75,7 +79,8 @@ struct JsHttpTransport {
     std::function<uint64_t(uint64_t runtime, const JsHttpRequest& req)> start; // returns a handle, 0 = refused
     // No completion follows; let_finish: the server still gets the request
     std::function<void(uint64_t handle, bool let_finish)> cancel;
-    // Appends what has finished for this runtime, waits up to wait_ms for the first one.
+    std::function<void(uint64_t handle, FetchWant what)> want; // may be empty, then all answers come whole
+    // Appends what has arrived for this runtime, waits up to wait_ms for the first one.
     // False: stop waiting, the host has other plans.
     std::function<bool(uint64_t runtime, std::vector<JsHttpCompletion>& out, int wait_ms)> poll;
 };
@@ -136,6 +141,8 @@ public:
     using ModuleFetcher = std::function<bool(std::string_view url, std::string& out_code)>;
     using ModuleBatchPrefetcher = std::function<void(const std::vector<std::string>&)>;
     using HttpFetcher = std::function<bool(const JsHttpRequest& req, JsHttpResponse& out_res)>;
+    // A script selected from one point to another (bytes in a text, children of an element), or nothing
+    using SelectionHandler = std::function<void(Node* anchor, size_t anchor_offset, Node* focus, size_t focus_offset)>;
     using FocusHandler = std::function<void(Node* target, bool dialog)>; // dialog: it opens, and what is inside comes first
     using InvalidHandler = std::function<void(Node* control, const std::string& message)>;
     using LeaveHandler = std::function<void(Node& frame)>;
@@ -256,7 +263,8 @@ public:
         std::function<bool(Node& target, Node* root, const RootMargin (&margins)[4], Intersection& out)> intersection;
     };
     using ComputedStyleQuery = std::function<bool(Node* n, std::string_view prop, std::string_view pseudo, std::string& out_value)>;
-    using RenderedTextQuery = std::function<bool(Node* n, std::string& out)>; // false if the element is not rendered
+    // The text of an element, or with `end` from one point to another (bytes in a text, children of an element); false if it is not rendered
+    using RenderedTextQuery = std::function<bool(Node* n, size_t from, Node* end, size_t to, std::string& out)>;
     using EnumerateDevicesHandler = std::function<std::string()>;
     using CaptureOpenHandler = std::function<bool(std::string_view stream_id, bool want_video, bool want_audio, bool is_screen)>;
     using AttachStreamHandler = std::function<void(Node* media_node, std::string_view stream_id)>;
@@ -287,6 +295,7 @@ public:
     static std::shared_ptr<SessionAreas> new_session();
     void set_session(std::shared_ptr<SessionAreas> session);
     void set_focus_handler(FocusHandler fn);
+    void set_selection_handler(SelectionHandler fn);
     void set_submit_handler(SubmitHandler fn);
     void set_leave_handler(LeaveHandler fn); // a script removes a frame: its documents are told first
     void set_invalid_handler(InvalidHandler fn); // the first control that is not valid gets the focus and its message

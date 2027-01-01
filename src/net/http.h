@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <climits>
 #include <functional>
 #include <list>
 #include <memory>
@@ -88,7 +89,11 @@ struct RequestPolicy {
     RedirectMode redirect = RedirectMode::Follow;
     RequestDestination destination = RequestDestination::Document;
     RedirectCsp csp;
+    bool no_preflight = false; // its headers are not of a script (EventSource)
 };
+
+inline constexpr int kIdleLimitMs = 10000; // a server that sends nothing for so long ends the request
+inline constexpr int kNoIdleLimit = INT_MAX;
 
 struct HttpRequest {
     Url url;
@@ -99,6 +104,7 @@ struct HttpRequest {
     HttpPriority priority = HttpPriority::Normal;
     RequestPolicy policy;
     ResourceReport report; // without a log nobody is told
+    int idle_limit_ms = kIdleLimitMs;
 };
 
 struct HttpResponse {
@@ -112,6 +118,8 @@ struct HttpResponse {
     std::string referrer;                    // what its server was told, for navigations
     ResponseType type = ResponseType::Basic; // set by fetch_for_page()
     bool redirected = false;                 // set by fetch_for_page()
+    bool streamed = false;                   // the body went to a HttpBodySink
+    uint64_t streamed_size = 0;
     std::shared_ptr<const FetchSteps> steps; // of the exchange that brought it
 
     bool ok() const { return status >= 200 && status < 300 && error.empty(); }
@@ -119,6 +127,14 @@ struct HttpResponse {
         return std::string(reinterpret_cast<const char*>(body.data()), body.size());
     }
 };
+
+// Takes an answer while it arrives, on the thread of the request; false from either ends it
+struct HttpBodySink {
+    std::function<bool(HttpResponse&& head)> on_head;
+    std::function<bool(const uint8_t* data, size_t len)> on_data; // decoded; while it waits the server has to wait as well
+};
+
+size_t max_buffered_body_bytes(); // the most of a body that is kept in memory at once
 
 struct HttpStreamHead {
     int status = 0;
@@ -183,7 +199,9 @@ public:
                                                      CancelToken cancel = {});
     // For fetch() and XMLHttpRequest of scripts: also refuses forbidden methods and headers, and returns only
     // what the script may see. A non-empty `error` is a network error. Safe to call from any thread.
-    HttpResponse fetch_for_page(const HttpRequest& req, int max_redirects = 20, CancelToken cancel = {});
+    // The sink gets an answer from the network in parts, then `streamed` is set; one that is there as a whole is returned.
+    HttpResponse fetch_for_page(const HttpRequest& req, int max_redirects = 20, CancelToken cancel = {}, const HttpBodySink* sink = nullptr);
+    bool has_h2_session(const Url& url) const; // requests to this server share a connection
     std::shared_ptr<const HttpResponse> fetch_shared(std::string_view url_str, int max_redirects = 8,
                                                      CancelToken cancel = {});
     HttpResponse send(const HttpRequest& req, int max_redirects = 8, CancelToken cancel = {});
@@ -263,6 +281,13 @@ public:
     void set_h3_probe_enabled(bool enabled);
     bool h3_probe_enabled() const;
 
+    // Gets the answer to a hop while it arrives
+    struct PartsTaker {
+        enum class Take : uint8_t { Whole, Parts, Stop }; // Whole: the body comes with the response
+        std::function<Take(HttpResponse& head)> on_head;  // Stop: head.error tells why
+        HttpChunkCallback on_data;
+    };
+
     // One wire exchange of a request: what is sent for one URL of its redirect chain.
     struct Hop {
         Url url;
@@ -278,6 +303,8 @@ public:
         const char* fetch_site = "none"; // Sec-Fetch-Site
         HttpPriority priority = HttpPriority::Normal;
         bool prefetch = false; // its response is for the next request like it
+        int idle_limit_ms = kIdleLimitMs;
+        const PartsTaker* parts = nullptr;
     };
     // Request headers as sent over HTTP/1, and their HTTP/2 form.
     HttpHeaderList build_request_headers(const Hop& hop);
@@ -406,6 +433,7 @@ private:
     bool absorb_response_headers(const Hop& hop, const HttpHeaderList& fields,
                                  std::unordered_map<std::string, std::string>& headers,
                                  std::vector<std::string>* set_cookies);
+    HttpResponse response_head(const Hop& hop, int status, const HttpHeaderList& fields);
     HttpResponse finish_response(const Hop& hop, int status, const HttpHeaderList& fields,
                                  std::vector<uint8_t> body, std::string error);
     HttpResponse finish_h2_response(const Hop& hop, H2ExchangeResult& x);

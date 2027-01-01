@@ -134,7 +134,7 @@ void test_case_in_page() {
                 ev.buttons_mask = type == EventType::MouseDown;
                 b.handle_event(ev);
             }
-        check(__LINE__, b.selected_text(), "привет");
+        check(__LINE__, b.selected_text(), "ПРИВЕТ"); // as it is shown
     }
     b.set_find_query("s"); // ß counts once
     check(__LINE__, std::to_string(b.find_match_count()), "10");

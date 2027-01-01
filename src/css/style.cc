@@ -1083,6 +1083,13 @@ struct CounterSave {
     std::string name;
 };
 
+struct ValueContext {
+    Color color;
+    float font, root_font, vw, vh;
+};
+
+bool parse_fill_image(std::string_view v, const ValueContext& cx, FillImage& out);
+
 struct CounterEnv {
     std::unordered_map<std::string, std::vector<int>> values; // of the scopes around, the innermost is the last
     int quotes = 0; // open ones
@@ -1199,25 +1206,40 @@ void set_list_type(ComputedStyle& st, std::string_view val) {
 }
 
 // Gradients are not supported, they count as an image that is not there
-bool set_list_image(ComputedStyle& st, std::string_view val) {
+bool is_gradient(std::string_view val) {
     const std::string_view name = val.substr(0, val.find('('));
-    if (name.size() == val.size()) return false;
-    const bool gradient = name.size() > 8 && ascii_ieq(name.substr(name.size() - 8), "gradient");
-    st.list_image = gradient ? nullptr : std::make_shared<const std::string>(extract_css_url(val));
+    return name.size() < val.size() && name.size() > 8 && ascii_ieq(name.substr(name.size() - 8), "gradient");
+}
+
+// A gradient that fills the content of a box
+FillStyleRef content_gradient(std::string_view val, const ValueContext& cx) {
+    FillStyle fill;
+    if (!parse_fill_image(val, cx, fill.images.emplace_back())) return {};
+    fill.origins = fill.clips = {FillBox::Content};
+    return {std::make_shared<const FillStyle>(std::move(fill))};
+}
+
+bool set_list_image(ComputedStyle& st, std::string_view val, const ValueContext& cx) {
+    if (val.find('(') == std::string_view::npos) return false;
+    ComputedStyle::ContentPart image;
+    if (is_gradient(val)) image.fill = content_gradient(val, cx);
+    else image.url = extract_css_url(val);
+    st.list_image = std::make_shared<const ComputedStyle::ContentPart>(std::move(image));
     return true;
 }
 
 // `none` stands for the image, and for the type unless there is another one
-void apply_list_style(ComputedStyle& st, std::string_view val) {
+void apply_list_style(ComputedStyle& st, std::string_view val, const ValueContext& cx) {
     bool none = false, type = false;
     st.list_style = ListStyle::Disc;
-    st.list_string = st.list_image = nullptr;
+    st.list_string = nullptr;
+    st.list_image = nullptr;
     st.list_style_inside = false;
     for (const std::string_view t : split_css_tokens(val)) {
         if (ascii_ieq(t, "none")) none = true;
         else if (ascii_ieq(t, "inside")) st.list_style_inside = true;
         else if (ascii_ieq(t, "outside")) st.list_style_inside = false;
-        else if (set_list_image(st, t)) continue;
+        else if (set_list_image(st, t, cx)) continue;
         else { set_list_type(st, t); type = true; }
     }
     if (none && !type) st.list_style = ListStyle::None;
@@ -1232,7 +1254,7 @@ std::string attr_text(std::string_view v, size_t len, const Node* node) {
     return other.size() > 1 && (other[0] == '"' || other[0] == '\'') ? unescape_css_string(other.substr(1, other.size() - 2)) : std::string();
 }
 
-void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, ComputedStyle& st) {
+void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node, ComputedStyle& st, const ValueContext& cx) {
     std::string_view v = trim_view(raw);
     if (v.empty() || ascii_ieq(v, "none") || ascii_ieq(v, "normal")) {
         st.has_content = false;
@@ -1336,6 +1358,12 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
             parts.push_back({{}, extract_css_url(v.substr(i, len))});
             i += len;
             any = true;
+        } else if (is_gradient(v.substr(i))) {
+            const size_t end = function_length(v.substr(i));
+            end_text();
+            parts.emplace_back().fill = content_gradient(v.substr(i, end), cx);
+            i += end;
+            any = true;
         } else {
             // Skip unrecognized token (e.g. / "alt text")
             if (v[i] == '/') break;
@@ -1347,7 +1375,7 @@ void eval_content_value(std::string_view raw, CounterEnv& env, const Node* node,
         const size_t end = v[0] == '"' || v[0] == '\'' ? v.find(v[0], 1) : 0; // most are one short string
         st.written_content = end + 1 == v.size() ? nullptr : std::make_shared<const std::string>(v);
         st.content_parts.reset();
-        if (numbered || std::any_of(parts.begin(), parts.end(), [](const auto& p) { return !p.url.empty(); })) {
+        if (numbered || std::any_of(parts.begin(), parts.end(), [](const auto& p) { return p.picture(); })) {
             end_text();
             st.content_parts = std::make_shared<const std::vector<ComputedStyle::ContentPart>>(std::move(parts));
         }
@@ -1367,12 +1395,12 @@ void apply_counters(const ComputedStyle& st, CounterEnv& env, std::vector<Counte
             saves.push_back({name});
         }
     };
-    for (const auto& [name, value] : st.counter_reset) make(name, value);
-    for (const auto* list : {&st.counter_increment, &st.counter_set})
+    for (const auto& [name, value] : st.counters->reset) make(name, value);
+    for (const auto* list : {&st.counters->increment, &st.counters->set})
         for (const auto& [name, value] : *list) {
             if (!env.values.count(name)) make(name, 0);
             int& now = env.values[name].back();
-            now = list == &st.counter_set ? value : static_cast<int>(static_cast<unsigned>(now) + static_cast<unsigned>(value));
+            now = list == &st.counters->set ? value : static_cast<int>(static_cast<unsigned>(now) + static_cast<unsigned>(value));
         }
 }
 
@@ -1908,6 +1936,11 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     set_anchor_value(st, pid, {});
     auto reset = [&](auto... f) { ((st.*f = reset_src.*f), ...); };
     auto inherit = [&](auto... f) { ((st.*f = inh_src.*f), ...); };
+    auto reset_part = [&](auto part, auto... f) { // of a RarePart
+        if ((st.*part).same(reset_src.*part)) return;
+        auto& to = (st.*part).edit();
+        ((to.*f = (*(reset_src.*part)).*f), ...);
+    };
     using S = ComputedStyle;
     const auto align_word = [&](int bits) { st.align_words = static_cast<uint8_t>((st.align_words & ~bits) | (reset_src.align_words & bits)); };
     const auto reset_border = [&](bool width, bool style, bool color) {
@@ -1964,9 +1997,9 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::ContainerName: reset(&S::container_names); break;
     case PropId::ContainerShorthand: reset(&S::container_type, &S::container_names); break;
     case PropId::ZIndex: reset(&S::z_index, &S::z_index_auto); break;
-    case PropId::CounterReset: reset(&S::counter_reset); break;
-    case PropId::CounterIncrement: reset(&S::counter_increment); break;
-    case PropId::CounterSet: reset(&S::counter_set); break;
+    case PropId::CounterReset: reset_part(&S::counters, &CounterStyle::reset); break;
+    case PropId::CounterIncrement: reset_part(&S::counters, &CounterStyle::increment); break;
+    case PropId::CounterSet: reset_part(&S::counters, &CounterStyle::set); break;
     case PropId::Content: reset(&S::has_content, &S::content, &S::content_parts); break;
     case PropId::Width: reset(&S::width); break;
     case PropId::Height: reset(&S::height); break;
@@ -2262,30 +2295,30 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
         break;
     }
     case PropId::GridTemplateColumns:
-        reset(&S::grid_cols, &S::grid_col_lines, &S::grid_cols_repeat, &S::grid_subgrid_cols);
+        reset_part(&S::grid, &GridStyle::cols, &GridStyle::col_lines, &GridStyle::cols_repeat, &GridStyle::subgrid_cols);
         break;
     case PropId::GridTemplateRows:
-        reset(&S::grid_rows, &S::grid_row_lines, &S::grid_rows_repeat, &S::grid_subgrid_rows);
+        reset_part(&S::grid, &GridStyle::rows, &GridStyle::row_lines, &GridStyle::rows_repeat, &GridStyle::subgrid_rows);
         break;
-    case PropId::GridTemplateAreas: reset(&S::grid_areas); break;
-    case PropId::GridAutoFlow: reset(&S::grid_auto_flow_col, &S::grid_auto_flow_dense); break;
-    case PropId::GridAutoRows: reset(&S::grid_auto_rows); break;
+    case PropId::GridTemplateAreas: reset_part(&S::grid, &GridStyle::areas); break;
+    case PropId::GridAutoFlow: reset_part(&S::grid, &GridStyle::auto_flow_col, &GridStyle::auto_flow_dense); break;
+    case PropId::GridAutoRows: reset_part(&S::grid, &GridStyle::auto_rows); break;
     case PropId::Grid:
-        reset(&S::grid_auto_flow_col, &S::grid_auto_flow_dense, &S::grid_auto_cols, &S::grid_auto_rows);
+        reset_part(&S::grid, &GridStyle::auto_flow_col, &GridStyle::auto_flow_dense, &GridStyle::auto_cols, &GridStyle::auto_rows);
         [[fallthrough]];
     case PropId::GridTemplate:
         for (PropId part : {PropId::GridTemplateRows, PropId::GridTemplateColumns, PropId::GridTemplateAreas})
             apply_css_wide_keyword(st, parent, part, kw);
         break;
-    case PropId::GridAutoColumns: reset(&S::grid_auto_cols); break;
-    case PropId::GridColumn: reset(&S::grid_col_start, &S::grid_col_end); break;
-    case PropId::GridColumnStart: reset(&S::grid_col_start); break;
-    case PropId::GridColumnEnd: reset(&S::grid_col_end); break;
-    case PropId::GridRow: reset(&S::grid_row_start, &S::grid_row_end); break;
-    case PropId::GridRowStart: reset(&S::grid_row_start); break;
-    case PropId::GridRowEnd: reset(&S::grid_row_end); break;
+    case PropId::GridAutoColumns: reset_part(&S::grid, &GridStyle::auto_cols); break;
+    case PropId::GridColumn: reset_part(&S::grid, &GridStyle::col_start, &GridStyle::col_end); break;
+    case PropId::GridColumnStart: reset_part(&S::grid, &GridStyle::col_start); break;
+    case PropId::GridColumnEnd: reset_part(&S::grid, &GridStyle::col_end); break;
+    case PropId::GridRow: reset_part(&S::grid, &GridStyle::row_start, &GridStyle::row_end); break;
+    case PropId::GridRowStart: reset_part(&S::grid, &GridStyle::row_start); break;
+    case PropId::GridRowEnd: reset_part(&S::grid, &GridStyle::row_end); break;
     case PropId::GridArea:
-        reset(&S::grid_area_name, &S::grid_row_start, &S::grid_row_end, &S::grid_col_start, &S::grid_col_end);
+        reset_part(&S::grid, &GridStyle::area_name, &GridStyle::row_start, &GridStyle::row_end, &GridStyle::col_start, &GridStyle::col_end);
         break;
     default: break;
     }
@@ -2297,11 +2330,6 @@ void unset_property(ComputedStyle& st, const ComputedStyle* parent, PropId pid) 
 }
 
 // What lengths and colours in a value refer to
-struct ValueContext {
-    Color color;
-    float font, root_font, vw, vh;
-};
-
 bool parse_fill_position(const std::vector<std::string_view>& toks, const ValueContext& cx, Length& x, Length& y, int axis = 0);
 bool parse_css_angle(std::string_view s, float& radians) {
     float deg = 0.0f;
@@ -2935,12 +2963,12 @@ void apply_mask_decl(ComputedStyle& st, const ComputedStyle* parent, std::string
 
 // Whether an inset() covers the whole box, whatever its size
 void finalize_clip(ComputedStyle& s) {
-    if (s.clip && s.clip_path.kind == ClipPath::Kind::None && (s.position == Position::Absolute || s.position == Position::Fixed)) s.clip_path = *s.clip;
+    if (s.clip && s.clip_path->kind == ClipPath::Kind::None && (s.position == Position::Absolute || s.position == Position::Fixed)) s.clip_path = *s.clip;
     const auto covers = [](const Length& a, const Length& b) {
         const auto pct = [](const Length& l) { return l.unit == Length::Unit::Percent ? l.value : l.unit == Length::Unit::Px && l.value >= 0.0f ? 0.0f : -100.0f; };
         return pct(a) + pct(b) >= 100.0f;
     };
-    const ClipPath& c = s.clip_path;
+    const ClipPath& c = *s.clip_path;
     s.visually_hidden = c.kind == ClipPath::Kind::Inset && (covers(c.inset_t, c.inset_b) || covers(c.inset_l, c.inset_r));
 }
 
@@ -3596,8 +3624,8 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         else st.pointer_events_none = false;
         break;
     }
-    case PropId::ListStyle: apply_list_style(st, val); break;
-    case PropId::ListStyleImage: if (!set_list_image(st, val)) st.list_image = nullptr; break;
+    case PropId::ListStyle: apply_list_style(st, val, {st.color, fp, root_font, vw, vh}); break;
+    case PropId::ListStyleImage: if (!set_list_image(st, val, {st.color, fp, root_font, vw, vh})) st.list_image = nullptr; break;
     case PropId::ListStylePosition: st.list_style_inside = ascii_ieq(val, "inside"); break;
     case PropId::Appearance: st.appearance_none = ascii_ieq(val, "none"); break;
     case PropId::ListStyleType: set_list_type(st, val); break;
@@ -3963,12 +3991,12 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         break;
     }
     case PropId::CounterReset:
-        parse_counter_list(val, 0, st.counter_reset);
+        parse_counter_list(val, 0, st.counters.edit().reset);
         break;
     case PropId::CounterIncrement:
-        parse_counter_list(val, 1, st.counter_increment);
+        parse_counter_list(val, 1, st.counters.edit().increment);
         break;
-    case PropId::CounterSet: parse_counter_list(val, 0, st.counter_set); break;
+    case PropId::CounterSet: parse_counter_list(val, 0, st.counters.edit().set); break;
     case PropId::Quotes: parse_quotes(st, trim_view(val)); break;
     case PropId::AnchorName:
     case PropId::AnchorScope:
@@ -4007,7 +4035,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             st.written_content.reset();
         } else if (!out_content_expr) {
             CounterEnv empty_env;
-            eval_content_value(v, empty_env, nullptr, st);
+            eval_content_value(v, empty_env, nullptr, st, {st.color, fp, root_font, vw, vh});
         }
         break;
     }
@@ -5020,19 +5048,21 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "none")) {
             apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
         } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
-            st.grid_subgrid_cols = true;
-            st.grid_cols.clear();
-            st.grid_col_lines = subgrid_line_names(toks);
-            st.grid_cols_repeat = {};
+            GridStyle& g = st.grid.edit();
+            g.subgrid_cols = true;
+            g.cols.clear();
+            g.col_lines = subgrid_line_names(toks);
+            g.cols_repeat = {};
         } else {
             std::vector<GridTrack> tracks;
             GridLineNameList lines;
             GridAutoRepeat repeat;
             if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks, &lines, &repeat)) {
-                st.grid_subgrid_cols = false;
-                st.grid_cols = std::move(tracks);
-                st.grid_col_lines = std::move(lines);
-                st.grid_cols_repeat = std::move(repeat);
+                GridStyle& g = st.grid.edit();
+                g.subgrid_cols = false;
+                g.cols = std::move(tracks);
+                g.col_lines = std::move(lines);
+                g.cols_repeat = std::move(repeat);
             }
         }
         break;
@@ -5042,24 +5072,26 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         if (ascii_ieq(val, "none")) {
             apply_css_wide_keyword(st, parent, pid, CssWideKw::Initial);
         } else if (!toks.empty() && ascii_ieq(toks[0], "subgrid")) {
-            st.grid_subgrid_rows = true;
-            st.grid_rows.clear();
-            st.grid_row_lines = subgrid_line_names(toks);
-            st.grid_rows_repeat = {};
+            GridStyle& g = st.grid.edit();
+            g.subgrid_rows = true;
+            g.rows.clear();
+            g.row_lines = subgrid_line_names(toks);
+            g.rows_repeat = {};
         } else {
             std::vector<GridTrack> tracks;
             GridLineNameList lines;
             GridAutoRepeat repeat;
             if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks, &lines, &repeat)) {
-                st.grid_subgrid_rows = false;
-                st.grid_rows = std::move(tracks);
-                st.grid_row_lines = std::move(lines);
-                st.grid_rows_repeat = std::move(repeat);
+                GridStyle& g = st.grid.edit();
+                g.subgrid_rows = false;
+                g.rows = std::move(tracks);
+                g.row_lines = std::move(lines);
+                g.rows_repeat = std::move(repeat);
             }
         }
         break;
     }
-    case PropId::GridTemplateAreas: parse_grid_areas(val, st.grid_areas); break;
+    case PropId::GridTemplateAreas: parse_grid_areas(val, st.grid.edit().areas); break;
     case PropId::Grid:
     case PropId::GridTemplate: {
         auto set = [&](PropId id, std::string_view v) { apply_decl(st, parent, id, v, parent_font, root_font, vw, vh, nullptr, budget); };
@@ -5109,53 +5141,53 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     }
     case PropId::GridAutoRows: {
         std::vector<GridTrack> tracks;
-        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid_auto_rows = std::move(tracks);
+        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid.edit().auto_rows = std::move(tracks);
         break;
     }
     case PropId::GridAutoFlow:
-        st.grid_auto_flow_col = ascii_icontains(val, "column");
-        st.grid_auto_flow_dense = ascii_icontains(val, "dense");
+        st.grid.edit().auto_flow_col = ascii_icontains(val, "column");
+        st.grid.edit().auto_flow_dense = ascii_icontains(val, "dense");
         break;
     case PropId::GridAutoColumns: {
         std::vector<GridTrack> tracks;
-        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid_auto_cols = std::move(tracks);
+        if (parse_grid_tracks(val, fp, root_font, vw, vh, budget, tracks) && !tracks.empty()) st.grid.edit().auto_cols = std::move(tracks);
         break;
     }
     case PropId::GridColumn:
-        if (parse_grid_pair(val, st.grid_col_start, st.grid_col_end)) st.grid_area_name.clear();
+        if (parse_grid_pair(val, st.grid.edit().col_start, st.grid.edit().col_end)) st.grid.edit().area_name.clear();
         break;
     case PropId::GridColumnStart: {
         GridLine gl;
         if (parse_single_grid_line(val, gl)) {
-            st.grid_col_start = std::move(gl);
-            st.grid_area_name.clear();
+            st.grid.edit().col_start = std::move(gl);
+            st.grid.edit().area_name.clear();
         }
         break;
     }
     case PropId::GridColumnEnd: {
         GridLine gl;
         if (parse_single_grid_line(val, gl)) {
-            st.grid_col_end = std::move(gl);
-            st.grid_area_name.clear();
+            st.grid.edit().col_end = std::move(gl);
+            st.grid.edit().area_name.clear();
         }
         break;
     }
     case PropId::GridRow:
-        if (parse_grid_pair(val, st.grid_row_start, st.grid_row_end)) st.grid_area_name.clear();
+        if (parse_grid_pair(val, st.grid.edit().row_start, st.grid.edit().row_end)) st.grid.edit().area_name.clear();
         break;
     case PropId::GridRowStart: {
         GridLine gl;
         if (parse_single_grid_line(val, gl)) {
-            st.grid_row_start = std::move(gl);
-            st.grid_area_name.clear();
+            st.grid.edit().row_start = std::move(gl);
+            st.grid.edit().area_name.clear();
         }
         break;
     }
     case PropId::GridRowEnd: {
         GridLine gl;
         if (parse_single_grid_line(val, gl)) {
-            st.grid_row_end = std::move(gl);
-            st.grid_area_name.clear();
+            st.grid.edit().row_end = std::move(gl);
+            st.grid.edit().area_name.clear();
         }
         break;
     }
@@ -5176,11 +5208,12 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             if (!parse_single_grid_line(parts[k], parsed[k])) { ok = false; break; }
         }
         if (!ok) break;
-        st.grid_row_start = parsed[0];
-        st.grid_col_start = (parts.size() >= 2) ? parsed[1] : (is_bare_grid_ident(st.grid_row_start) ? st.grid_row_start : GridLine{});
-        st.grid_row_end   = (parts.size() >= 3) ? parsed[2] : (is_bare_grid_ident(st.grid_row_start) ? st.grid_row_start : GridLine{});
-        st.grid_col_end   = (parts.size() >= 4) ? parsed[3] : (is_bare_grid_ident(st.grid_col_start) ? st.grid_col_start : GridLine{});
-        st.grid_area_name = (parts.size() == 1 && is_bare_grid_ident(st.grid_row_start)) ? st.grid_row_start.name : std::string{};
+        GridStyle& g = st.grid.edit();
+        g.row_start = parsed[0];
+        g.col_start = (parts.size() >= 2) ? parsed[1] : (is_bare_grid_ident(g.row_start) ? g.row_start : GridLine{});
+        g.row_end   = (parts.size() >= 3) ? parsed[2] : (is_bare_grid_ident(g.row_start) ? g.row_start : GridLine{});
+        g.col_end   = (parts.size() >= 4) ? parsed[3] : (is_bare_grid_ident(g.col_start) ? g.col_start : GridLine{});
+        g.area_name = (parts.size() == 1 && is_bare_grid_ident(g.row_start)) ? g.row_start.name : std::string{};
         break;
     }
     case PropId::Unknown:
@@ -5809,9 +5842,9 @@ struct StyleWalker {
     ExpansionBudget budget;
     const StyleObserver* before_replace = nullptr;
     // Content with counters or quotes. A restyle of a part of the page does not know them, but what has the same text as before is the same
-    void set_content(std::string_view raw, const Node* node, ComputedStyle& st, std::shared_ptr<ComputedStyle> ComputedStyle::*pseudo) {
+    void set_content(std::string_view raw, const Node* node, ComputedStyle& st, float root_font, std::shared_ptr<ComputedStyle> ComputedStyle::*pseudo) {
         const bool asked = std::exchange(counters.asked, false);
-        eval_content_value(raw, counters, node, st);
+        eval_content_value(raw, counters, node, st, {st.color, st.font_size, root_font, env.vw, env.vh});
         if (std::exchange(counters.asked, asked) && !sprites) {
             std::string text(raw);
             if (text.find("quote") != std::string::npos) {
@@ -6312,7 +6345,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             }
             s.custom_props = std::move(custom);
             s.direction = direction;
-            s.before_style = s.after_style = s.placeholder_style = s.first_letter_style = s.marker_style = s.backdrop_style = s.file_button_style = nullptr;
+            s.before_style = s.after_style = s.marker_style = nullptr;
+            s.pseudos = PseudoStyles{};
             s.has_content = false;
             s.content.clear();
             s.content_parts.reset();
@@ -6739,10 +6773,10 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         set_animation_tree(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
         if ((st.display != Display::None || boxless_too) && !sprites) {
-            if (rule_index.has_counters || !st.counter_reset.empty() || !st.counter_increment.empty() || !st.counter_set.empty())
+            if (rule_index.has_counters || !st.counters->reset.empty() || !st.counters->increment.empty() || !st.counters->set.empty())
                 apply_counters(st, counters, parent_saves);
             if (!content_expr.empty())
-                set_content(content_expr, node, st, nullptr);
+                set_content(content_expr, node, st, root_font, nullptr);
             static constexpr std::array<std::string_view, 12> kOwnContent = {"img", "svg", "video", "audio", "canvas", "iframe", "object", "embed", "input", "button", "select", "textarea"};
             if (node->tag != "object" && node->tag != "embed") node->shows_image = st.content_image() && !st.in_svg && std::find(kOwnContent.begin(), kOwnContent.end(), node->tag) == kOwnContent.end();
             node->shows_alt = show_missing_picture(*node, st, parent);
@@ -6813,28 +6847,29 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (ps->display == Display::Inline && node->tag == "input" && ascii_ieq(node->attr("type"), "range")) ps->display = Display::InlineBlock; // beside the track
                 if (pe == PseudoElement::FileButton) ps->native_frame = system_frame(*ps, pdecls, true);
                 if (pe == PseudoElement::Marker) {
-                    set_content(pcontent_expr, node, *ps, &ComputedStyle::marker_style);
+                    set_content(pcontent_expr, node, *ps, root_font, &ComputedStyle::marker_style);
                     ps->display = ascii_ieq(trim_view(pcontent_expr), "none") ? Display::None : Display::Inline;
                 }
                 if (pe != PseudoElement::Before && pe != PseudoElement::After) return ps;
                 if (ps->display == Display::None && !keep) return nullptr;
                 const auto place = pe == PseudoElement::Before ? &ComputedStyle::before_style : &ComputedStyle::after_style;
-                if (rule_index.has_counters || !ps->counter_reset.empty() || !ps->counter_increment.empty() || !ps->counter_set.empty()) {
+                if (rule_index.has_counters || !ps->counters->reset.empty() || !ps->counters->increment.empty() || !ps->counters->set.empty()) {
                     std::vector<CounterSave> pseudo_saves;
                     apply_counters(*ps, counters, pseudo_saves);
                     if (!pcontent_expr.empty())
-                        set_content(pcontent_expr, node, *ps, place);
+                        set_content(pcontent_expr, node, *ps, root_font, place);
                     if (!pseudo_saves.empty()) restore_counters(counters, pseudo_saves);
                 } else if (!pcontent_expr.empty()) {
-                    set_content(pcontent_expr, node, *ps, place);
+                    set_content(pcontent_expr, node, *ps, root_font, place);
                 }
                 return ps->has_content || keep ? ps : nullptr;
             };
-            if (node->tag == "input" || node->tag == "textarea") st.placeholder_style = build_pseudo(PseudoElement::Placeholder);
-            st.first_letter_style = build_pseudo(PseudoElement::FirstLetter);
+            const auto set_pseudo = [&](auto part, PseudoElement pe) { if (auto ps = build_pseudo(pe)) st.pseudos.edit().*part = std::move(ps); };
+            if (node->tag == "input" || node->tag == "textarea") set_pseudo(&PseudoStyles::placeholder, PseudoElement::Placeholder);
+            set_pseudo(&PseudoStyles::first_letter, PseudoElement::FirstLetter);
             if (st.display == Display::ListItem) st.marker_style = build_pseudo(PseudoElement::Marker);
-            if (node->top_layer) st.backdrop_style = build_pseudo(PseudoElement::Backdrop);
-            if (node->tag == "input" && ascii_ieq(node->attr("type"), "file")) st.file_button_style = build_pseudo(PseudoElement::FileButton);
+            if (node->top_layer) set_pseudo(&PseudoStyles::backdrop, PseudoElement::Backdrop);
+            if (node->tag == "input" && ascii_ieq(node->attr("type"), "file")) set_pseudo(&PseudoStyles::file_button, PseudoElement::FileButton);
             if (const auto bar = st.scrollbar_colors || st.scrollbar_width != ScrollbarWidth::Auto ? nullptr : build_pseudo(PseudoElement::Scrollbar)) { // the standard has precedence
                 const auto none = [](const Length& l) { return !l.is_auto() && l.value == 0.0f; };
                 st.scrollbar_hidden = bar->display == Display::None || none(bar->width) || none(bar->height);
@@ -6867,7 +6902,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
     if (before_replace && *before_replace) (*before_replace)(node, fresh ? nullptr : &*old_style, &st);
     if (rule_index.has_counters && !counters_touched) {
         auto uses = [](const ComputedStyle& s) {
-            auto own = [](const ComputedStyle* c) { return c && !(c->counter_reset.empty() && c->counter_increment.empty() && c->counter_set.empty()); };
+            auto own = [](const ComputedStyle* c) { return c && !(c->counters->reset.empty() && c->counters->increment.empty() && c->counters->set.empty()); };
             return own(&s) || own(s.before_style.get()) || own(s.after_style.get());
         };
         counters_touched = uses(st) || uses(old_style);
@@ -7035,8 +7070,11 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
 } // namespace
 
 // CSS Content 3: strings and attributes that follow each other are one string, the other functions stay
-std::string content_text(std::string_view v, const Node* node) {
+std::string content_text(const ComputedStyle& st, const Node* node) {
+    if (!st.written_content) return css_string_text(st.content);
+    const std::string_view v = *st.written_content;
     std::string out, text;
+    size_t part = 0;
     bool has_text = false;
     const auto add = [&](std::string_view part) { out.append(out.empty() ? "" : " ").append(part); };
     const auto end_text = [&] {
@@ -7072,6 +7110,9 @@ std::string content_text(std::string_view v, const Node* node) {
                 add(name);
             } else if (name == "url") {
                 add("url(" + css_string_text(extract_css_url(rest.substr(0, len))) + ")");
+            } else if (is_gradient(rest) && st.content_parts) {
+                while (part < st.content_parts->size() && !(*st.content_parts)[part].fill) ++part;
+                if (part < st.content_parts->size()) add(gradient_text((*st.content_parts)[part++].fill->images[0].gradient, st.font_size));
             } else if (name == "counter" || name == "counters") {
                 const auto args = split_top_level(rest.substr(name_end + 1, len - name_end - 2), ',');
                 const size_t style = name == "counter" ? 1 : 2;
@@ -8099,11 +8140,9 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     };
     if (same(a.before_style, b.before_style)) t.before_style = b.before_style;
     if (same(a.after_style, b.after_style)) t.after_style = b.after_style;
-    if (same(a.placeholder_style, b.placeholder_style)) t.placeholder_style = b.placeholder_style;
-    if (same(a.first_letter_style, b.first_letter_style)) t.first_letter_style = b.first_letter_style;
     if (same(a.marker_style, b.marker_style)) t.marker_style = b.marker_style;
-    if (same(a.backdrop_style, b.backdrop_style)) t.backdrop_style = b.backdrop_style;
-    if (same(a.file_button_style, b.file_button_style)) t.file_button_style = b.file_button_style;
+    const PseudoStyles &p = *a.pseudos, &q = *b.pseudos;
+    if (same(p.placeholder, q.placeholder) && same(p.first_letter, q.first_letter) && same(p.backdrop, q.backdrop) && same(p.file_button, q.file_button)) t.pseudos = b.pseudos;
     t.scrollbar_width = b.scrollbar_width;
     t.scrollbar_hidden = b.scrollbar_hidden;
     if (t == b) return StyleChange::None;

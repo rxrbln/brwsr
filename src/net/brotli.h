@@ -4056,6 +4056,8 @@ struct BitReader {
         return true;
     }
 
+    size_t bytes_left() const { return static_cast<size_t>(avail / 8) + (len - pos); } // from the next byte boundary
+
     bool skip_bytes(size_t n) {
         if (!align_to_byte()) return false;
         while (n > 0 && avail >= 8) {
@@ -4496,302 +4498,355 @@ inline uint8_t literal_context(uint8_t mode, uint8_t p1, uint8_t p2) {
 
 } // namespace brotli_detail
 
-inline bool decompress_brotli(const uint8_t* src, size_t len, std::vector<uint8_t>& out,
-                              size_t max_out = SIZE_MAX) {
-    using namespace brotli_detail;
-    out.clear();
-    if (!src || len == 0) return false;
+enum class DecodeStep : uint8_t {
+    Full,  // the output has enough for now
+    Input, // the input ended within an element
+    End,
+    Bad
+};
 
-    BitReader br(src, len);
+// RFC 7932 decoder that goes on where the input ended. The reader then stands at the start of the unfinished element.
+class BrotliDecoder {
+public:
+    // Appends to `out`, which holds the output before as far as it is in the window, until its size reaches `full`
+    DecodeStep run(brotli_detail::BitReader& br, std::vector<uint8_t>& out, size_t full, size_t max_out);
+    void   trimmed(size_t n) { _gone += n; } // n bytes were removed from the start of `out`
+    size_t window() const { return _max_distance; }
 
-    // 1. Stream header: WBITS (RFC 7932 §9.1)
-    uint32_t wbits = 16;
-    uint32_t b0 = 0;
-    if (!br.read_bits(1, b0)) return false;
-    if (b0 != 0) {
-        uint32_t n = 0;
+private:
+    enum class At : uint8_t { Stream, Block, Skip, Raw, Command, Literals, Distance, End };
+    using Reader = brotli_detail::BitReader;
+    using Table = brotli_detail::HuffTable;
+
+    At       _at = At::Stream;
+    size_t   _max_distance = 0;
+    uint64_t _gone = 0;
+    uint32_t _last_distances[4] = {16, 15, 11, 4};
+    uint32_t _distance_idx = 0;
+    uint8_t  _p1 = 0, _p2 = 0; // the last two bytes
+    // Of the meta-block
+    bool     _is_last = false;
+    size_t   _left = 0;
+    uint32_t _types[3] = {}, _blen[3] = {}, _type[3] = {}, _prev_type[3] = {}; // literals, commands, distances
+    Table    _type_tree[3], _count_tree[3];
+    uint32_t _npostfix = 0, _ndirect = 0;
+    std::vector<uint8_t> _ctx_modes, _cmap_l, _cmap_d;
+    std::vector<Table>   _lit_trees, _cmd_trees, _dist_trees;
+    // Of the command
+    size_t   _insert = 0, _copy = 0;
+    bool     _implicit = false; // the last distance again
+    uint32_t _empty_streak = 0;
+
+    bool read_stream_head(Reader& br);
+    bool read_block_head(Reader& br, size_t room);
+    bool read_trees(Reader& br);
+    bool read_command(Reader& br);
+    bool switch_block(Reader& br, int kind);
+    DecodeStep read_literals(Reader& br, std::vector<uint8_t>& out);
+    bool copy(Reader& br, std::vector<uint8_t>& out, size_t max_out);
+    void note_end(const std::vector<uint8_t>& out, size_t added);
+    void end_block() { _at = _is_last ? At::End : At::Block; }
+};
+
+inline bool BrotliDecoder::read_stream_head(Reader& br) { // RFC 7932 §9.1
+    uint32_t wbits = 16, bit = 0, n = 0;
+    if (!br.read_bits(1, bit)) return false;
+    if (bit != 0) {
         if (!br.read_bits(3, n)) return false;
         if (n != 0) {
             wbits = 17 + n; // 18..24
         } else {
-            uint32_t m = 0;
-            if (!br.read_bits(3, m)) return false;
-            if (m == 0) wbits = 17;
-            else if (m == 1) return false; // reserved in RFC 7932
-            else wbits = 8 + m;            // 10..15
+            if (!br.read_bits(3, n) || n == 1) return false; // 1 is reserved
+            wbits = n == 0 ? 17 : 8 + n;                     // 10..15
         }
     }
-    const size_t max_backward_distance = (size_t{1} << wbits) - 16u;
-
-    // Persistent across meta-blocks: distance ring buffer and previous 2 output bytes
-    uint32_t dist_rb[4] = {16, 15, 11, 4};
-    uint32_t dist_rb_idx = 0;
-    uint8_t p1 = 0, p2 = 0;
-
-    // 2. Meta-block loop (RFC 7932 §9.2)
-    for (;;) {
-        uint32_t islast = 0;
-        if (!br.read_bits(1, islast)) return false;
-        if (islast) {
-            uint32_t islastempty = 0;
-            if (!br.read_bits(1, islastempty)) return false;
-            if (islastempty) break;
-        }
-
-        uint32_t mnibbles_code = 0;
-        if (!br.read_bits(2, mnibbles_code)) return false;
-        if (mnibbles_code == 3) {
-            // Metadata meta-block
-            uint32_t reserved = 0;
-            if (!br.read_bits(1, reserved) || reserved != 0) return false;
-            uint32_t mskipbytes = 0;
-            if (!br.read_bits(2, mskipbytes)) return false;
-            size_t mskiplen = 0;
-            if (mskipbytes > 0) {
-                uint32_t raw_skip = 0;
-                if (!br.read_bits(static_cast<int>(mskipbytes * 8), raw_skip)) return false;
-                if (mskipbytes > 1 && (raw_skip >> ((mskipbytes - 1) * 8)) == 0) return false;
-                mskiplen = static_cast<size_t>(raw_skip) + 1u;
-            }
-            if (!br.skip_bytes(mskiplen)) return false;
-            if (islast) break;
-            continue;
-        }
-
-        const uint32_t mnibbles = mnibbles_code + 4; // 4, 5, or 6
-        uint32_t mlen_m1 = 0;
-        if (!br.read_bits(static_cast<int>(mnibbles * 4), mlen_m1)) return false;
-        if (mnibbles > 4 && (mlen_m1 >> ((mnibbles - 1) * 4)) == 0) return false;
-        const size_t mlen = static_cast<size_t>(mlen_m1) + 1u;
-        if (mlen > max_out - out.size()) return false;
-
-        if (!islast) {
-            uint32_t isuncompressed = 0;
-            if (!br.read_bits(1, isuncompressed)) return false;
-            if (isuncompressed) {
-                const size_t old_sz = out.size();
-                out.resize(old_sz + mlen);
-                if (!br.read_bytes(out.data() + old_sz, mlen)) return false;
-                if (mlen >= 2) {
-                    p2 = out[out.size() - 2];
-                    p1 = out[out.size() - 1];
-                } else if (mlen == 1) {
-                    p2 = p1;
-                    p1 = out.back();
-                }
-                continue;
-            }
-        }
-
-        // Compressed meta-block header
-        uint32_t nbltypes[3] = {1, 1, 1};
-        HuffTable btype_tree[3];
-        HuffTable bcount_tree[3];
-        uint32_t blen[3] = {1u << 24, 1u << 24, 1u << 24};
-        uint32_t cur_type[3] = {0, 0, 0};
-        uint32_t prev_type[3] = {1, 1, 1};
-
-        for (int i = 0; i < 3; ++i) {
-            if (!read_varlen_1_to_256(br, nbltypes[i])) return false;
-            if (nbltypes[i] >= 2) {
-                if (!read_prefix_code(br, nbltypes[i] + 2u, btype_tree[i])) return false;
-                if (!read_prefix_code(br, 26, bcount_tree[i])) return false;
-                if (!decode_block_length(br, bcount_tree[i], blen[i])) return false;
-            }
-        }
-
-        uint32_t npostfix = 0, ndirect_bits = 0;
-        if (!br.read_bits(2, npostfix)) return false;
-        if (!br.read_bits(4, ndirect_bits)) return false;
-        const uint32_t ndirect = ndirect_bits << npostfix;
-        const uint32_t postfix_mask = (1u << npostfix) - 1u;
-
-        std::vector<uint8_t> ctx_modes(nbltypes[0], 0);
-        for (uint32_t j = 0; j < nbltypes[0]; ++j) {
-            uint32_t cm = 0;
-            if (!br.read_bits(2, cm)) return false;
-            ctx_modes[j] = static_cast<uint8_t>(cm);
-        }
-
-        uint32_t ntrees_l = 0, ntrees_d = 0;
-        std::vector<uint8_t> cmap_l, cmap_d;
-        if (!read_varlen_1_to_256(br, ntrees_l)) return false;
-        if (!decode_context_map(br, static_cast<size_t>(nbltypes[0]) * 64u, ntrees_l, cmap_l)) return false;
-        if (!read_varlen_1_to_256(br, ntrees_d)) return false;
-        if (!decode_context_map(br, static_cast<size_t>(nbltypes[2]) * 4u, ntrees_d, cmap_d)) return false;
-
-        std::vector<HuffTable> lit_trees(ntrees_l);
-        for (uint32_t j = 0; j < ntrees_l; ++j) {
-            if (!read_prefix_code(br, 256, lit_trees[j])) return false;
-        }
-        std::vector<HuffTable> cmd_trees(nbltypes[1]);
-        for (uint32_t j = 0; j < nbltypes[1]; ++j) {
-            if (!read_prefix_code(br, 704, cmd_trees[j])) return false;
-        }
-        const size_t dist_alpha = 16u + ndirect + (size_t{48} << npostfix);
-        std::vector<HuffTable> dist_trees(ntrees_d);
-        for (uint32_t j = 0; j < ntrees_d; ++j) {
-            if (!read_prefix_code(br, dist_alpha, dist_trees[j])) return false;
-        }
-
-        auto switch_block = [&](int kind) -> bool {
-            if (nbltypes[kind] < 2) return false;
-            uint16_t sym = 0;
-            if (!btype_tree[kind].decode(br, sym)) return false;
-            uint32_t next_type = 0;
-            if (sym == 0) {
-                next_type = prev_type[kind];
-            } else if (sym == 1) {
-                next_type = cur_type[kind] + 1u;
-                if (next_type >= nbltypes[kind]) next_type = 0;
-            } else {
-                next_type = static_cast<uint32_t>(sym - 2);
-                if (next_type >= nbltypes[kind]) return false;
-            }
-            prev_type[kind] = cur_type[kind];
-            cur_type[kind] = next_type;
-            return decode_block_length(br, bcount_tree[kind], blen[kind]);
-        };
-
-        out.reserve(std::min(max_out, out.size() + mlen));
-        size_t meta_rem = mlen;
-        size_t zero_out_streak = 0;
-
-        while (meta_rem > 0) {
-            const size_t prev_rem = meta_rem;
-            if (blen[1] == 0 && !switch_block(1)) return false;
-            --blen[1];
-
-            uint16_t cmd = 0;
-            if (!cmd_trees[cur_type[1]].decode(br, cmd) || cmd >= 704) return false;
-
-            const uint32_t range_idx = cmd >> 6;
-            const uint32_t ins_code  = kInsertRangeLut[range_idx] + ((cmd >> 3) & 7u);
-            const uint32_t copy_code = kCopyRangeLut[range_idx] + (cmd & 7u);
-            const bool implicit_dist0 = (cmd < 128);
-
-            uint32_t ins_extra = 0, copy_extra = 0;
-            if (!br.read_bits(kInsertExtra[ins_code], ins_extra)) return false;
-            if (!br.read_bits(kCopyExtra[copy_code], copy_extra)) return false;
-            const size_t ins_len  = static_cast<size_t>(kInsertBase[ins_code]) + ins_extra;
-            const size_t copy_len = static_cast<size_t>(kCopyBase[copy_code]) + copy_extra;
-
-            if (ins_len > meta_rem) return false;
-
-            for (size_t k = 0; k < ins_len; ++k) {
-                if (blen[0] == 0 && !switch_block(0)) return false;
-                --blen[0];
-                const uint8_t lctx = literal_context(ctx_modes[cur_type[0]], p1, p2);
-                const uint8_t tidx = cmap_l[static_cast<size_t>(cur_type[0]) * 64u + lctx];
-                uint16_t lit = 0;
-                if (!lit_trees[tidx].decode(br, lit)) return false;
-                const uint8_t b = static_cast<uint8_t>(lit);
-                out.push_back(b);
-                p2 = p1;
-                p1 = b;
-            }
-            meta_rem -= ins_len;
-            if (meta_rem == 0) break;
-
-            // Decode distance
-            uint32_t distance = 0;
-            uint16_t dcode = 0;
-            if (implicit_dist0) {
-                distance = dist_rb[(dist_rb_idx - 1u) & 3u];
-            } else {
-                if (blen[2] == 0 && !switch_block(2)) return false;
-                --blen[2];
-                const size_t dctx = (copy_len < 5) ? (copy_len - 2u) : 3u;
-                const uint8_t dtree_idx = cmap_d[static_cast<size_t>(cur_type[2]) * 4u + dctx];
-                if (!dist_trees[dtree_idx].decode(br, dcode)) return false;
-
-                if (dcode < 16) {
-                    const uint32_t base = dist_rb[(dist_rb_idx - kDistShortIdx[dcode]) & 3u];
-                    const int64_t signed_d = static_cast<int64_t>(base) + kDistShortOff[dcode];
-                    if (signed_d <= 0) return false;
-                    distance = static_cast<uint32_t>(signed_d);
-                } else if (dcode < 16u + ndirect) {
-                    distance = static_cast<uint32_t>(dcode - 15u);
-                } else {
-                    const uint32_t hcode = static_cast<uint32_t>(dcode - 16u - ndirect);
-                    const uint32_t postfix = hcode & postfix_mask;
-                    const uint32_t h = hcode >> npostfix;
-                    const uint32_t ndistbits = 1u + (h >> 1);
-                    if (ndistbits > 24) return false;
-                    const uint32_t offset = ((2u + (h & 1u)) << ndistbits) - 4u;
-                    uint32_t extra = 0;
-                    if (!br.read_bits(static_cast<int>(ndistbits), extra)) return false;
-                    distance = ((offset + extra) << npostfix) + postfix + ndirect + 1u;
-                }
-            }
-
-            if (distance == 0) return false;
-            const size_t max_dist = std::min(out.size(), max_backward_distance);
-
-            if (distance <= max_dist) {
-                if (!implicit_dist0 && dcode != 0) {
-                    dist_rb[dist_rb_idx++ & 3u] = distance;
-                }
-                if (copy_len > meta_rem || copy_len > max_out - out.size()) return false;
-                const size_t dst_pos = out.size();
-                const size_t src_pos = dst_pos - distance;
-                out.resize(dst_pos + copy_len);
-                uint8_t* dst_ptr = out.data() + dst_pos;
-                const uint8_t* src_ptr = out.data() + src_pos;
-                if (distance >= copy_len) {
-                    std::memcpy(dst_ptr, src_ptr, copy_len);
-                } else if (distance == 1) {
-                    std::memset(dst_ptr, *src_ptr, copy_len);
-                } else {
-                    size_t copied = distance;
-                    std::memcpy(dst_ptr, src_ptr, copied);
-                    while (copied < copy_len) {
-                        const size_t chunk = std::min(copied, copy_len - copied);
-                        std::memcpy(dst_ptr + copied, dst_ptr, chunk);
-                        copied += chunk;
-                    }
-                }
-                if (copy_len >= 2) {
-                    p2 = out[out.size() - 2];
-                    p1 = out[out.size() - 1];
-                } else if (copy_len == 1) {
-                    p2 = p1;
-                    p1 = out.back();
-                }
-                meta_rem -= copy_len;
-            } else {
-                // Static dictionary reference (RFC 7932 §8)
-                if (copy_len < 4 || copy_len > 24) return false;
-                const uint32_t widx = static_cast<uint32_t>(distance - max_dist - 1u);
-                const uint8_t  sbits = kDictSizeBits[copy_len];
-                const uint32_t word_index = widx & ((1u << sbits) - 1u);
-                const uint32_t transform_id = widx >> sbits;
-                size_t emitted = 0;
-                if (!emit_dict_word(copy_len, word_index, transform_id, out, max_out, emitted))
-                    return false;
-                if (emitted > meta_rem) return false;
-                if (emitted >= 2) {
-                    p2 = out[out.size() - 2];
-                    p1 = out[out.size() - 1];
-                } else if (emitted == 1) {
-                    p2 = p1;
-                    p1 = out.back();
-                }
-                meta_rem -= emitted;
-            }
-            if (meta_rem == prev_rem) {
-                if (++zero_out_streak > 64) return false;
-            } else {
-                zero_out_streak = 0;
-            }
-        }
-
-        if (islast) break;
-    }
-
-    // RFC 7932 §9.2: Remaining padding bits in final byte must be zero
-    if (!br.align_to_byte()) return false;
+    _max_distance = (size_t{1} << wbits) - 16u;
+    _at = At::Block;
     return true;
+}
+
+inline bool BrotliDecoder::read_block_head(Reader& br, size_t room) { // RFC 7932 §9.2
+    uint32_t is_last = 0, is_empty = 0, nibbles = 0;
+    if (!br.read_bits(1, is_last)) return false;
+    if (is_last && !br.read_bits(1, is_empty)) return false;
+    _is_last = is_last != 0;
+    if (is_empty) {
+        _at = At::End;
+        return true;
+    }
+    if (!br.read_bits(2, nibbles)) return false;
+    if (nibbles == 3) { // metadata
+        uint32_t reserved = 0, bytes = 0, skip = 0;
+        if (!br.read_bits(1, reserved) || reserved != 0 || !br.read_bits(2, bytes)) return false;
+        if (bytes > 0) {
+            if (!br.read_bits(static_cast<int>(bytes * 8), skip)) return false;
+            if (bytes > 1 && (skip >> ((bytes - 1) * 8)) == 0) return false;
+            ++skip;
+        }
+        if (!br.align_to_byte()) return false;
+        _left = skip;
+        _at = At::Skip;
+        return true;
+    }
+    nibbles += 4; // 4, 5, or 6
+    uint32_t len = 0, raw = 0;
+    if (!br.read_bits(static_cast<int>(nibbles * 4), len)) return false;
+    if (nibbles > 4 && (len >> ((nibbles - 1) * 4)) == 0) return false;
+    _left = static_cast<size_t>(len) + 1u;
+    if (_left > room) return false;
+    if (!is_last && !br.read_bits(1, raw)) return false;
+    if (raw) {
+        if (!br.align_to_byte()) return false;
+        _at = At::Raw;
+        return true;
+    }
+    if (!read_trees(br)) return false;
+    _empty_streak = 0;
+    _at = At::Command;
+    return true;
+}
+
+inline bool BrotliDecoder::read_trees(Reader& br) {
+    using namespace brotli_detail;
+    for (int i = 0; i < 3; ++i) {
+        _blen[i] = 1u << 24, _type[i] = 0, _prev_type[i] = 1;
+        if (!read_varlen_1_to_256(br, _types[i])) return false;
+        if (_types[i] >= 2 && (!read_prefix_code(br, _types[i] + 2u, _type_tree[i]) || !read_prefix_code(br, 26, _count_tree[i]) ||
+                               !decode_block_length(br, _count_tree[i], _blen[i])))
+            return false;
+    }
+    if (!br.read_bits(2, _npostfix) || !br.read_bits(4, _ndirect)) return false;
+    _ndirect <<= _npostfix;
+    _ctx_modes.assign(_types[0], 0);
+    for (uint8_t& mode : _ctx_modes) {
+        uint32_t m = 0;
+        if (!br.read_bits(2, m)) return false;
+        mode = static_cast<uint8_t>(m);
+    }
+    uint32_t literal_trees = 0, distance_trees = 0;
+    if (!read_varlen_1_to_256(br, literal_trees) || !decode_context_map(br, size_t{_types[0]} * 64u, literal_trees, _cmap_l) ||
+        !read_varlen_1_to_256(br, distance_trees) || !decode_context_map(br, size_t{_types[2]} * 4u, distance_trees, _cmap_d))
+        return false;
+    auto read_all = [&](std::vector<Table>& trees, size_t count, size_t alphabet) {
+        trees.resize(count);
+        for (Table& t : trees)
+            if (!read_prefix_code(br, alphabet, t)) return false;
+        return true;
+    };
+    return read_all(_lit_trees, literal_trees, 256) && read_all(_cmd_trees, _types[1], 704) &&
+           read_all(_dist_trees, distance_trees, 16u + _ndirect + (size_t{48} << _npostfix));
+}
+
+inline bool BrotliDecoder::switch_block(Reader& br, int kind) {
+    uint16_t sym = 0;
+    uint32_t len = 0;
+    if (_types[kind] < 2 || !_type_tree[kind].decode(br, sym)) return false;
+    uint32_t next = sym == 0 ? _prev_type[kind] : sym == 1 ? _type[kind] + 1u : sym - 2u;
+    if (sym == 1 && next >= _types[kind]) next = 0;
+    if (next >= _types[kind] || !brotli_detail::decode_block_length(br, _count_tree[kind], len)) return false;
+    _prev_type[kind] = _type[kind];
+    _type[kind] = next;
+    _blen[kind] = len;
+    return true;
+}
+
+inline bool BrotliDecoder::read_command(Reader& br) {
+    using namespace brotli_detail;
+    if (_blen[1] == 0 && !switch_block(br, 1)) return false;
+    uint16_t cmd = 0;
+    if (!_cmd_trees[_type[1]].decode(br, cmd) || cmd >= 704) return false;
+    const uint32_t range = cmd >> 6, ins_code = kInsertRangeLut[range] + ((cmd >> 3) & 7u), copy_code = kCopyRangeLut[range] + (cmd & 7u);
+    uint32_t ins_extra = 0, copy_extra = 0;
+    if (!br.read_bits(kInsertExtra[ins_code], ins_extra) || !br.read_bits(kCopyExtra[copy_code], copy_extra)) return false;
+    --_blen[1];
+    _implicit = cmd < 128;
+    _insert = size_t{kInsertBase[ins_code]} + ins_extra;
+    _copy = size_t{kCopyBase[copy_code]} + copy_extra;
+    return true;
+}
+
+inline DecodeStep BrotliDecoder::read_literals(Reader& br, std::vector<uint8_t>& out) {
+    uint8_t p1 = _p1, p2 = _p2;
+    size_t left = _insert;
+    DecodeStep step = DecodeStep::Full;
+    Reader mark = br;
+    uint32_t saved[3] = {_type[0], _prev_type[0], _blen[0]};
+    for (; left > 0; --left) {
+        // A literal with its block switch has at most 69 bits
+        const bool near_end = br.len - br.pos < 16;
+        if (near_end) {
+            mark = br;
+            saved[0] = _type[0], saved[1] = _prev_type[0], saved[2] = _blen[0];
+        }
+        uint16_t lit = 0;
+        bool ok = _blen[0] != 0 || switch_block(br, 0);
+        if (ok) {
+            const uint8_t context = brotli_detail::literal_context(_ctx_modes[_type[0]], p1, p2);
+            ok = _lit_trees[_cmap_l[size_t{_type[0]} * 64u + context]].decode(br, lit);
+        }
+        if (!ok) {
+            step = br.pos >= br.len ? DecodeStep::Input : DecodeStep::Bad;
+            br = mark;
+            _type[0] = saved[0], _prev_type[0] = saved[1], _blen[0] = saved[2];
+            break;
+        }
+        --_blen[0];
+        p2 = p1;
+        p1 = static_cast<uint8_t>(lit);
+        out.push_back(p1);
+    }
+    _left -= _insert - left;
+    _insert = left;
+    _p1 = p1, _p2 = p2;
+    return step;
+}
+
+inline void BrotliDecoder::note_end(const std::vector<uint8_t>& out, size_t added) {
+    if (added == 0) return;
+    _p2 = added >= 2 ? out[out.size() - 2] : _p1;
+    _p1 = out.back();
+}
+
+inline bool BrotliDecoder::copy(Reader& br, std::vector<uint8_t>& out, size_t max_out) {
+    using namespace brotli_detail;
+    uint32_t distance = 0;
+    uint16_t code = 0;
+    if (_implicit) {
+        distance = _last_distances[(_distance_idx - 1u) & 3u];
+    } else {
+        if (_blen[2] == 0 && !switch_block(br, 2)) return false;
+        const size_t context = _copy < 5 ? _copy - 2u : 3u;
+        if (!_dist_trees[_cmap_d[size_t{_type[2]} * 4u + context]].decode(br, code)) return false;
+        if (code < 16) {
+            const int64_t d = int64_t{_last_distances[(_distance_idx - kDistShortIdx[code]) & 3u]} + kDistShortOff[code];
+            if (d <= 0) return false;
+            distance = static_cast<uint32_t>(d);
+        } else if (code < 16u + _ndirect) {
+            distance = code - 15u;
+        } else {
+            const uint32_t hcode = code - 16u - _ndirect, h = hcode >> _npostfix, bits = 1u + (h >> 1);
+            if (bits > 24) return false;
+            uint32_t extra = 0;
+            if (!br.read_bits(static_cast<int>(bits), extra)) return false;
+            const uint32_t offset = ((2u + (h & 1u)) << bits) - 4u;
+            distance = ((offset + extra) << _npostfix) + (hcode & ((1u << _npostfix) - 1u)) + _ndirect + 1u;
+        }
+        --_blen[2];
+    }
+    if (distance == 0) return false;
+    const uint64_t total = _gone + out.size();
+    const size_t max_dist = static_cast<size_t>(std::min<uint64_t>(total, _max_distance));
+    size_t added = 0;
+    if (distance <= max_dist) {
+        if (distance > out.size() || _copy > _left || _copy > max_out - out.size()) return false;
+        if (!_implicit && code != 0) _last_distances[_distance_idx++ & 3u] = distance;
+        added = _copy;
+        const size_t at = out.size();
+        out.resize(at + added);
+        uint8_t* dst = out.data() + at;
+        const uint8_t* src = dst - distance;
+        if (distance == 1) {
+            std::memset(dst, *src, added);
+        } else {
+            size_t done = std::min<size_t>(distance, added);
+            std::memcpy(dst, src, done);
+            while (done < added) {
+                const size_t chunk = std::min(done, added - done);
+                std::memcpy(dst + done, dst, chunk);
+                done += chunk;
+            }
+        }
+    } else { // a word of the static dictionary (RFC 7932 §8)
+        if (_copy < 4 || _copy > 24) return false;
+        const uint32_t word = static_cast<uint32_t>(distance - max_dist - 1u);
+        const uint8_t bits = kDictSizeBits[_copy];
+        const size_t at = out.size();
+        if (!emit_dict_word(_copy, word & ((1u << bits) - 1u), word >> bits, out, max_out, added) || added > _left) {
+            out.resize(at);
+            return false;
+        }
+    }
+    note_end(out, added);
+    _left -= added;
+    return true;
+}
+
+inline DecodeStep BrotliDecoder::run(Reader& br, std::vector<uint8_t>& out, size_t full, size_t max_out) {
+    for (;;) {
+        if (out.size() >= full) return DecodeStep::Full;
+        const Reader mark = br;
+        bool ok = true;
+        switch (_at) {
+        case At::Stream: ok = read_stream_head(br); break;
+        case At::Block:
+            ok = read_block_head(br, max_out - out.size());
+            if (const size_t want = std::min(full, out.size() + _left); ok && want > out.capacity()) out.reserve(std::max(want, out.capacity() * 2u));
+            break;
+        case At::Skip: {
+            const size_t n = std::min(_left, br.bytes_left());
+            ok = br.skip_bytes(n);
+            _left -= n;
+            if (_left > 0) return DecodeStep::Input;
+            end_block();
+            break;
+        }
+        case At::Raw: {
+            const size_t n = std::min(_left, br.bytes_left()), at = out.size();
+            out.resize(at + n);
+            ok = br.read_bytes(out.data() + at, n);
+            note_end(out, n);
+            _left -= n;
+            if (_left > 0) return DecodeStep::Input;
+            end_block();
+            break;
+        }
+        case At::Command: {
+            const uint32_t saved[3] = {_type[1], _prev_type[1], _blen[1]};
+            ok = read_command(br);
+            if (ok && _insert > _left) return DecodeStep::Bad;
+            if (ok) _at = At::Literals;
+            else _type[1] = saved[0], _prev_type[1] = saved[1], _blen[1] = saved[2];
+            break;
+        }
+        case At::Literals: {
+            const size_t before = _left;
+            if (const DecodeStep step = read_literals(br, out); step != DecodeStep::Full) return step;
+            if (_left != before) _empty_streak = 0;
+            if (_left == 0) end_block();
+            else _at = At::Distance;
+            break;
+        }
+        case At::Distance: {
+            const uint32_t saved[3] = {_type[2], _prev_type[2], _blen[2]};
+            const size_t before = _left;
+            ok = copy(br, out, max_out);
+            if (!ok) {
+                _type[2] = saved[0], _prev_type[2] = saved[1], _blen[2] = saved[2];
+                break;
+            }
+            if (_left != before) _empty_streak = 0;
+            else if (++_empty_streak > 64) return DecodeStep::Bad;
+            _at = At::Command;
+            if (_left == 0) end_block();
+            break;
+        }
+        case At::End: return br.align_to_byte() ? DecodeStep::End : DecodeStep::Bad; // the padding must be zero
+        }
+        if (!ok) {
+            const bool at_end = br.pos >= br.len;
+            br = mark;
+            return at_end ? DecodeStep::Input : DecodeStep::Bad;
+        }
+    }
+}
+
+inline bool decompress_brotli(const uint8_t* src, size_t len, std::vector<uint8_t>& out,
+                              size_t max_out = SIZE_MAX) {
+    out.clear();
+    if (!src || len == 0) return false;
+    brotli_detail::BitReader br(src, len);
+    BrotliDecoder decoder;
+    return decoder.run(br, out, SIZE_MAX, max_out) == DecodeStep::End;
 }
 
 } // namespace brwsr

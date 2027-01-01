@@ -55,7 +55,7 @@ struct Server {
         return res;
     }
     FetchQueue::Sender sender() {
-        return [this](const HttpRequest& r, CancelToken c) { return send(r, c); };
+        return [this](const HttpRequest& r, CancelToken c, const HttpBodySink*) { return send(r, c); };
     }
 };
 
@@ -83,7 +83,7 @@ void run_fetch_queue_tests() {
         for (int i = 0; i < 100; ++i) ids.push_back(q.start(request("slow", "/" + std::to_string(i))));
         const uint64_t fast = q.start(request("fast"));
         std::vector<FetchCompletion> out;
-        CHECK(q.poll(out, 10000) == 1 && out[0].id == fast && out[0].response.status == 200 && out[0].request.url.host == "fast");
+        CHECK(q.poll(out, 10000) == 1 && out[0].id == fast && out[0].response.status == 200 && out[0].request->url.host == "fast");
         CHECK(q.has_pending());
         for (int i = 0; i < 100; ++i) ids.push_back(q.start(request(i % 2 ? "a" : "b", "/" + std::to_string(100 + i))));
         CHECK(eventually([&] { std::lock_guard<std::mutex> lk(srv.mu); return srv.total == 8; }));
@@ -152,6 +152,115 @@ void run_fetch_queue_tests() {
         const int after = calls;
         out.clear();
         CHECK(drain(q, out) == 50 && calls == after);
+    }
+    {
+        // In parts: the head at once, data as they are wanted, and a server that is ahead has to wait
+        std::atomic<int> step{0};
+        std::atomic<size_t> passed{0};
+        std::atomic<bool> ended{false};
+        FetchQueue q([&](const HttpRequest& r, CancelToken c, const HttpBodySink* sink) {
+            HttpResponse res;
+            if (!sink || r.url.host == "whole") {
+                res.status = 200, res.body = {'w'};
+                return res;
+            }
+            HttpResponse head;
+            head.status = 201;
+            res.streamed = true;
+            const auto wait = [&](int n) { while (step < n && !c.is_cancelled()) std::this_thread::sleep_for(std::chrono::milliseconds(1)); };
+            const auto data = [&](const std::string& s) { passed += s.size(); return sink->on_data(reinterpret_cast<const uint8_t*>(s.data()), s.size()); };
+            bool on = sink->on_head(std::move(head));
+            if (r.url.host == "flood") while (on) on = data(std::string(65536, 'x'));
+            if (r.url.host == "drip") {
+                wait(1), on = on && data("one"), wait(2), on = on && data("two"), wait(3);
+                if (r.url.path == "/broken") res.error = "broke off";
+            }
+            if (!on) res.error = "ended";
+            ended = true;
+            return res;
+        });
+        const auto next = [&](uint64_t owner = 0) {
+            std::vector<FetchCompletion> out;
+            q.poll(out, 10000, owner);
+            return out.empty() ? FetchCompletion{} : std::move(out[0]);
+        };
+        const auto body = [](const FetchCompletion& c) { return std::string(c.response.body.begin(), c.response.body.end()); };
+        std::vector<FetchCompletion> none;
+
+        uint64_t id = q.start(request("drip"), 0, true);
+        FetchCompletion c = next();
+        CHECK(c.id == id && c.part == FetchPart::Head && c.response.status == 201 && q.has_pending());
+        step = 1;
+        CHECK(q.poll(none, 50) == 0 && !q.has_ready()); // nobody has asked
+        q.want(id, FetchWant::Next);
+        CHECK(q.has_ready() && (c = next()).part == FetchPart::Data && body(c) == "one");
+        step = 2;
+        CHECK(q.poll(none, 50) == 0);
+        step = 3;
+        CHECK((c = next()).part == FetchPart::End && body(c) == "two" && c.response.error.empty() && !q.has_pending());
+
+        step = 0;
+        id = q.start(request("drip", "/broken"), 0, true);
+        CHECK(next().part == FetchPart::Head);
+        q.want(id, FetchWant::Each);
+        step = 1;
+        CHECK(body(next()) == "one");
+        step = 2;
+        CHECK((c = next()).part == FetchPart::Data && body(c) == "two");
+        step = 3;
+        CHECK((c = next()).part == FetchPart::End && !c.response.error.empty());
+
+        // All of it was there before anybody looked; one that broke off still has its head
+        ended = false;
+        q.start(request("drip"), 0, true);
+        CHECK(eventually([&] { return ended.load(); }) && eventually([&] { return q.has_ready(); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK((c = next()).part == FetchPart::Whole && c.response.status == 201 && body(c) == "onetwo");
+        ended = false;
+        q.start(request("drip", "/broken"), 0, true);
+        CHECK(eventually([&] { return ended.load(); }));
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK((c = next()).part == FetchPart::Head && c.response.status == 201 && c.response.error.empty());
+        CHECK((c = next()).part == FetchPart::Data && body(c) == "onetwo" && c.response.error.empty());
+        CHECK((c = next()).part == FetchPart::End && !c.response.error.empty() && !q.has_pending());
+        q.start(request("whole"), 0, true);
+        CHECK((c = next()).part == FetchPart::Whole && body(c) == "w");
+
+        // All at the end
+        step = 0;
+        id = q.start(request("drip"), 0, true);
+        q.want(id, FetchWant::Rest);
+        CHECK(next().part == FetchPart::Head);
+        step = 2;
+        CHECK(q.poll(none, 50) == 0);
+        step = 3;
+        CHECK((c = next()).part == FetchPart::End && body(c) == "onetwo");
+
+        passed = 0;
+        id = q.start(request("flood"), 0, true);
+        CHECK(next().part == FetchPart::Head && eventually([&] { return passed > FetchQueue::kMaxWaiting; }));
+        const size_t held = passed;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(passed == held && held <= FetchQueue::kMaxWaiting + 65536);
+        q.want(id, FetchWant::Next);
+        CHECK(next().response.body.size() == FetchQueue::kMaxWaiting && eventually([&] { return passed > held; }));
+        ended = false;
+        q.cancel(id);
+        CHECK(eventually([&] { return ended.load(); }) && !q.has_pending());
+    }
+    {
+        // A server whose requests share a connection takes more of them at once
+        Server srv;
+        std::atomic<bool> shared{false};
+        FetchQueue q(srv.sender(), 64, 2, [&](const Url& u) { return shared && u.host == "a"; });
+        for (int i = 0; i < 20; ++i) q.start(request("a")), q.start(request("b"));
+        CHECK(eventually([&] { return srv.sent == 4; }));
+        shared = true;
+        q.start(request("c"));
+        CHECK(eventually([&] { std::lock_guard<std::mutex> lk(srv.mu); return srv.running["a"] == 20; }));
+        srv.open = true;
+        std::vector<FetchCompletion> out;
+        CHECK(drain(q, out) == 41 && srv.peak["b"] == 2 && srv.peak["a"] == 20);
     }
     {
         // Destruction cancels running requests and drops waiting ones

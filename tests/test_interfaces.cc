@@ -1,0 +1,437 @@
+// Interfaces compared with Chromium 140: each page writes lines, and these are its answers, except for what is named as different
+// Copyright (C) 2027 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "browser/browser.h"
+
+#include <cstdio>
+#include <sstream>
+#include <string>
+
+void record_test_result(bool ok, const char* file, int line, const char* expr);
+void run_interface_tests();
+
+using namespace brwsr;
+
+namespace {
+
+#define CHECK(cond) record_test_result((cond), __FILE__, __LINE__, #cond)
+
+// Different: scripts see their changes at once (attributes, mutation records, xlink:href), lists keep the objects that they are given (SVG 2, 4.6.10),
+// consolidate() writes the one matrix, numbers have no exponent; values that come from the size of the window or from rounding
+constexpr const char* k_svg = R"_(<!doctype html><meta charset=utf-8><body style="font-size:20px"><svg id=s width="100" height="50%" viewBox="1 2 30 40"><g id=g transform="translate(3,4) rotate(30)"><rect id=r x="1" y="2" width="10%" height="4em"/><polyline id=p points="1,2 3,4"/><circle id=c cx=5 cy=6 r="10%" /><text id=tx x="1 2cm" rotate="1 2.5">ab</text><linearGradient id=lg x1="0" /><radialGradient id=rg /><mask id=m /><use id=u xlink:href="#r" x=3 /><marker id=mk orient="45" /><clipPath id=cp /><pattern id=pt /><stop id=st offset="40%" /><textPath id=tp /><a id=a href=x /><symbol id=sy /><path id=pa pathLength=7 /><filter id=fi /></g></svg><svg id=n></svg><script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
+<script>var o=[]; const $=i=>document.getElementById(i), N='http://www.w3.org/2000/svg', E=n=>document.createElementNS(N,n), t=(n,f)=>{let r; try{r=f()}catch(e){r='!'+e.name} o.push(n+'='+r)};
+const L=l=>[l.unitType,l.value,l.valueInSpecifiedUnits,l.valueAsString].join(' '), T=x=>[x.type,x.angle,x.matrix.a,x.matrix.b,x.matrix.c,x.matrix.d,x.matrix.e,x.matrix.f].map(v=>+(+v).toFixed(3)).join(' ');
+t('L1',()=>[L($('r').x.baseVal),L($('r').width.baseVal),L($('r').height.baseVal),L($('r').rx.baseVal),L($('c').r.baseVal)].join('|'));
+t('Ldef',()=>[L($('n').width.baseVal),L($('n').height.baseVal),L($('lg').x2.baseVal),L($('rg').cx.baseVal),L($('rg').fx.baseVal),L($('rg').fr.baseVal),L($('m').x.baseVal),L($('m').width.baseVal),L($('mk').markerWidth.baseVal),L($('fi').height.baseVal),L($('tp').startOffset.baseVal),$('tx').textLength.baseVal.value===$('tx').getComputedTextLength()].join('|'));
+t('detached',()=>{const e=E('rect');e.setAttribute('width','50%');e.setAttribute('height','2em');e.setAttribute('x','1in');return [()=>L(e.width.baseVal),()=>L(e.height.baseVal),()=>L(e.x.baseVal),()=>L(e.y.baseVal)].map(f=>{try{return f()}catch(x){return x.name}}).join('|')});
+t('bad',()=>{const e=E('rect');$('s').append(e);const r=[];for(const v of ['abc','','12 px','1e2','5PX','-3','+.5','1.','2rem','3vw','0.1']){e.setAttribute('width',v);r.push(v+':'+L(e.width.baseVal))}e.remove();return r.join('|')});
+t('same',()=>[$('r').x===$('r').x,$('r').x.baseVal===$('r').x.baseVal,$('r').x.baseVal===$('r').x.animVal,$('g').transform.baseVal.getItem(0)===$('g').transform.baseVal[0]]);
+t('Lset',()=>{const e=E('rect'),l=e.width.baseVal,r=[];l.value=5;r.push(e.getAttribute('width'));l.valueAsString='2cm';r.push(e.getAttribute('width'));l.value=96;r.push(e.getAttribute('width'));l.valueInSpecifiedUnits=3;r.push(e.getAttribute('width'));l.newValueSpecifiedUnits(5,7);r.push(e.getAttribute('width'));l.convertToSpecifiedUnits(8);r.push(e.getAttribute('width'));l.newValueSpecifiedUnits(1,1/3);r.push(e.getAttribute('width'));l.newValueSpecifiedUnits(1,1234567.891);r.push(e.getAttribute('width'));return r});
+t('Lerr',()=>{const l=E('rect').width.baseVal;return [()=>l.valueAsString='x',()=>l.newValueSpecifiedUnits(0,1),()=>l.newValueSpecifiedUnits(11,1),()=>l.value='x',()=>l.value=NaN,()=>{E('rect').width.animVal.value=1},()=>l.convertToSpecifiedUnits(0),()=>new SVGLength(),()=>{E('rect').width=5},()=>SVGRectElement.prototype.x].map(f=>{try{f();return 'ok'}catch(e){return e.name}}).join('|')});
+t('T1',()=>Array.from($('g').transform.baseVal,T).join('|'));
+t('Tparse',()=>{const e=E('g'),r=[];for(const v of ['matrix(1 2 3 4 5 6)','translate(5)','scale(2)','scale(2,3)','rotate(90 1 2)','skewX(45)skewY(45)','translate(1,2),scale(3)','translate(1 2) foo(3)','rotate(10deg)','translate(1px,2px)','translate(1,2','scale(1,2,3)','']){e.setAttribute('transform',v);r.push(v+':'+Array.from(e.transform.baseVal,T).join('/'))}return r.join('|')});
+t('Tset',()=>{const e=E('g'),s=$('s'),l=e.transform.baseVal,r=[],A=()=>r.push(e.getAttribute('transform'));const x=s.createSVGTransform();r.push(T(x));l.appendItem(x);A();x.setTranslate(1,2);A();x.setScale(2,3);A();x.setRotate(30,0,0);A();x.setRotate(30,1,2);A();x.setSkewX(10);A();x.setSkewY(10);A();x.matrix.e=7;A();r.push(x.type);const y=l.createSVGTransformFromMatrix(s.createSVGMatrix().translate(3,4));r.push(T(y));l.appendItem(y);A();l.insertItemBefore(s.createSVGTransform(),0);A();r.push(l.numberOfItems,l.length);l.removeItem(0);A();const c=l.consolidate();A();r.push(l.length,T(c),l.getItem(0)===c);l.clear();A();r.push(l.consolidate());return r.join('|')});
+t('Tmove',()=>{const a=E('g'),b=E('g');a.setAttribute('transform','scale(2)');const x=a.transform.baseVal.getItem(0),y=b.transform.baseVal.appendItem(x);return [x===y,a.getAttribute('transform'),b.getAttribute('transform')]});
+t('Tstale',()=>{const a=E('g');a.setAttribute('transform','scale(2)');const x=a.transform.baseVal.getItem(0);a.setAttribute('transform','scale(3)');x.setScale(9,9);return [a.getAttribute('transform'),a.transform.baseVal.getItem(0)===x,T(x)]});
+t('Terr',()=>{const l=E('g').transform.baseVal;return [()=>l.getItem(0),()=>l.appendItem({}),()=>l.appendItem(null),()=>l.removeItem(1),()=>l.appendItem(),()=>$('s').createSVGTransform().setTranslate(1),()=>$('g').transform.animVal.clear(),()=>$('g').transform.animVal.getItem(0).setScale(1,1),()=>l.replaceItem($('s').createSVGTransform(),0)].map(f=>{try{return 'ok '+f()}catch(e){return e.name}}).join('|')});
+t('P',()=>{const p=$('p'),l=p.points,r=[];l[0].x=9;r.push(p.getAttribute('points'));const q=$('s').createSVGPoint();q.x=5;q.y=6.5;r.push(l.appendItem(q)===q);q.y=7;r.push(p.getAttribute('points'),l.numberOfItems,p.points===l,p.animatedPoints.length);l.removeItem(0);r.push(p.getAttribute('points'));l[0]=q;r.push(p.getAttribute('points'),Object.keys(l),0 in l,5 in l,l[9]);p.setAttribute('points','1 2 3');r.push(l.length);p.setAttribute('points','1,2,3,4 a');r.push(l.length);return r.join('|')});
+t('Perr',()=>{const l=$('p').points;return [()=>l.appendItem(new DOMPoint(1,2)).x,()=>l.appendItem({x:1,y:2}).x].map(f=>{try{return 'ok '+f()}catch(e){return e.name}}).join('|')});
+t('LL',()=>{const x=$('tx').x.baseVal,r=[Array.from(x,L).join('/')];x.getItem(0).value=5;r.push($('tx').getAttribute('x'));const l=$('s').createSVGLength();l.valueAsString='4px';x.appendItem(l);r.push($('tx').getAttribute('x'));r.push($('tx').rotate.baseVal.length,$('tx').rotate.baseVal.getItem(1).value,$('tx').y.baseVal.length);const n=$('s').createSVGNumber();n.value=3.25;$('tx').rotate.baseVal.initialize(n);r.push($('tx').getAttribute('rotate'));return r.join('|')});
+t('V',()=>{const v=$('s').viewBox.baseVal,r=[[v.x,v.y,v.width,v.height]];v.x=5;v.width=31.5;r.push($('s').getAttribute('viewBox'));const w=$('n').viewBox.baseVal;r.push(w&&[w.x,w.y,w.width,w.height]);w.width=3;r.push($('n').getAttribute('viewBox'));$('n').removeAttribute('viewBox');$('s').setAttribute('viewBox','1 2 30 40');return r.join('|')});
+t('PA',()=>{const e=E('svg'),p=e.preserveAspectRatio.baseVal,r=[[p.align,p.meetOrSlice]];for(const v of ['none','xMinYMax slice','xMidYMid meet','foo','xMaxYMid']){e.setAttribute('preserveAspectRatio',v);r.push([p.align,p.meetOrSlice])}p.align=2;r.push(e.getAttribute('preserveAspectRatio'));p.meetOrSlice=2;r.push(e.getAttribute('preserveAspectRatio'));try{p.align=0}catch(x){r.push(x.name)}try{p.meetOrSlice=3}catch(x){r.push(x.name)}return r.join('|')});
+t('E',()=>{const r=[$('lg').gradientUnits.baseVal,$('lg').spreadMethod.baseVal,$('m').maskUnits.baseVal,$('m').maskContentUnits.baseVal,$('cp').clipPathUnits.baseVal,$('pt').patternUnits.baseVal,$('pt').patternContentUnits.baseVal,$('mk').markerUnits.baseVal,$('tx').lengthAdjust.baseVal,$('tp').method.baseVal,$('tp').spacing.baseVal,$('fi').filterUnits.baseVal,$('fi').primitiveUnits.baseVal,$('mk').orientType.baseVal];$('lg').gradientUnits.baseVal=1;r.push($('lg').getAttribute('gradientUnits'));for(const v of [0,3])try{$('lg').gradientUnits.baseVal=v}catch(x){r.push(x.name)}$('lg').setAttribute('spreadMethod','x');r.push($('lg').spreadMethod.baseVal);return r.join('|')});
+t('N',()=>{const r=[$('st').offset.baseVal,$('pa').pathLength.baseVal];$('st').offset.baseVal=0.3;r.push($('st').getAttribute('offset'),$('st').offset.baseVal,$('st').offset.animVal);return r.join('|')});
+t('mk',()=>{const m=$('mk'),a=m.orientAngle.baseVal,r=[a.value,a.unitType,a.valueAsString];m.setOrientToAuto();r.push(m.getAttribute('orient'),m.orientType.baseVal);const b=$('s').createSVGAngle();b.valueAsString='1rad';r.push(b.value,b.unitType,b.valueInSpecifiedUnits);m.setOrientToAngle(b);r.push(m.getAttribute('orient'));b.convertToSpecifiedUnits(2);r.push(b.valueAsString);return r.join('|')});
+t('href',()=>{const u=$('u'),h=u.href,r=[h.baseVal,h.animVal,u.href===h];h.baseVal='#q';r.push(u.getAttribute('href'),u.getAttribute('xlink:href'));u.setAttribute('href','#z');r.push(h.baseVal);h.baseVal='#y';r.push(u.getAttribute('href'),u.getAttribute('xlink:href'),$('a').href.baseVal,String($('a').href));return r.join('|')});
+t('class',()=>{const r=$('r'),c=r.className,q=[c===r.className,c.baseVal];c.baseVal='k l';q.push(r.getAttribute('class'),r.classList.length,c.animVal);r.className='zz';q.push(r.getAttribute('class'));return q.join('|')});
+t('SL',()=>{const l=$('g').requiredExtensions,r=[l.numberOfItems];l.appendItem('a');l.appendItem('b');r.push($('g').getAttribute('requiredExtensions'));$('g').systemLanguage.appendItem('en');$('g').systemLanguage.appendItem('de');r.push($('g').getAttribute('systemLanguage'),$('g').systemLanguage[1]);$('g').removeAttribute('requiredExtensions');$('g').removeAttribute('systemLanguage');return r.join('|')});
+t('svg',()=>{const s=$('s');return [s.currentScale,s.currentTranslate.x,s.suspendRedraw(1),s.unsuspendRedraw(1),s.forceRedraw(),L(s.createSVGLength()),s.createSVGNumber().value,s.createSVGAngle().unitType,s.createSVGRect() instanceof SVGRect,s.createSVGMatrix() instanceof SVGMatrix,String(s.viewBox),s.viewBox.baseVal instanceof SVGRect,s.createSVGPoint() instanceof SVGPoint].join('|')});
+t('tags',()=>['a','marker','pattern','switch','title','desc','metadata','script','clipPath','defs','foo'].map(n=>E(n).constructor.name));
+t('const',()=>[SVGLength.SVG_LENGTHTYPE_EMS,SVGTransform.SVG_TRANSFORM_ROTATE,SVGAngle.SVG_ANGLETYPE_GRAD,SVGPreserveAspectRatio.SVG_PRESERVEASPECTRATIO_XMIDYMID,SVGUnitTypes.SVG_UNIT_TYPE_OBJECTBOUNDINGBOX,SVGMarkerElement.SVG_MARKER_ORIENT_ANGLE,SVGGradientElement.SVG_SPREADMETHOD_REPEAT,SVGTextPathElement.TEXTPATH_SPACINGTYPE_EXACT]);
+t('focus',()=>{const r=$('r');r.setAttribute('tabindex','0');r.focus();const q=[document.activeElement===r,r.tabIndex,$('c').tabIndex];r.blur();q.push(document.activeElement===r);return q});
+t('mr',()=>{const m=new MutationObserver(()=>{});m.observe($('r'),{attributes:true});$('r').x.baseVal.value=1;$('r').y.baseVal.value=8;return m.takeRecords().map(x=>x.attributeName)});
+t('matrix',()=>{const m=$('s').createSVGMatrix();m.a=2;const q=m.translate(1,2).rotate(90).scaleNonUniform(2,3).flipX().inverse();return [q.a,q.b,q.c,q.d,q.e,q.f].map(v=>Math.round(v*1000)/1000+0)});
+said(o.join('\n'))</script>)_";
+constexpr const char* k_svg_lines = R"_(L1=1 1 1 1|2 3 10 10%|3 80 4 4em|1 0 0 0|2 3.535533905029297 10 10%
+Ldef=2 300 100 100%|2 150 100 100%|2 30 100 100%|2 15 50 50%|2 15 50 50%|2 0 0 0%|2 -3 -10 -10%|2 36 120 120%|1 3 3 3|2 48 120 120%|1 0 0 0|true
+detached=NotSupportedError|NotSupportedError|8 96 1 1in|1 0 0 0
+bad=abc:1 0 0 0|:1 0 0 0|12 px:1 0 0 0|1e2:1 100 100 100|5PX:5 5 5 5px|-3:1 -3 -3 -3|+.5:1 0.5 0.5 0.5|1.:1 0 0 0|2rem:0 32 2 2rem|3vw:0 24 3 3vw|0.1:1 0.10000000149011612 0.10000000149011612 0.1
+same=true,true,false,true
+Lset=5,2cm,2.54cm,3cm,7px,0.0729167in,0.333333,1234570
+Lerr=SyntaxError|NotSupportedError|NotSupportedError|TypeError|TypeError|NoModificationAllowedError|NotSupportedError|TypeError|ok|TypeError
+T1=2 0 1 0 0 1 3 4|4 30 0.866 0.5 -0.5 0.866 0 0
+Tparse=matrix(1 2 3 4 5 6):1 0 1 2 3 4 5 6|translate(5):2 0 1 0 0 1 5 0|scale(2):3 0 2 0 0 2 0 0|scale(2,3):3 0 2 0 0 3 0 0|rotate(90 1 2):4 90 0 1 -1 0 3 1|skewX(45)skewY(45):5 45 1 0 1 1 0 0/6 45 1 1 0 1 0 0|translate(1,2),scale(3):2 0 1 0 0 1 1 2/3 0 3 0 0 3 0 0|translate(1 2) foo(3):|rotate(10deg):|translate(1px,2px):|translate(1,2:|scale(1,2,3):|:
+Tset=1 0 1 0 0 1 0 0|matrix(1 0 0 1 0 0)|translate(1 2)|scale(2 3)|rotate(30)|rotate(30 1 2)|skewX(10)|skewY(10)|matrix(1 0.176327 0 1 7 0)|1|1 0 1 0 0 1 3 4|matrix(1 0.176327 0 1 7 0) matrix(1 0 0 1 3 4)|matrix(1 0 0 1 0 0) matrix(1 0.176327 0 1 7 0) matrix(1 0 0 1 3 4)|3|3|matrix(1 0.176327 0 1 7 0) matrix(1 0 0 1 3 4)|matrix(1 0.176327 0 1 10 4.52898)|1|1 0 1 0.176 0 1 10 4.529|true||
+Tmove=false,scale(2),scale(2 2)
+Tstale=scale(3),false,3 0 9 0 0 9 0 0
+Terr=IndexSizeError|TypeError|TypeError|IndexSizeError|TypeError|TypeError|NoModificationAllowedError|NoModificationAllowedError|IndexSizeError
+P=9 2 3 4|true|9 2 3 4 5 7|3|true|3|3 4 5 7|5 7 5 7|0,1|true|false||1|2
+Perr=TypeError|TypeError
+LL=1 1 1 1/6 75.5905532836914 2 2cm|5 2cm|5 2cm 4px|2|2.5|0|3.25
+V=1,2,30,40|5 2 31.5 40|0,0,0,0|0 0 3 0
+PA=6,1|1,1|8,2|6,1|6,1|7,1|xMinYMin meet|xMinYMin slice|NotSupportedError|NotSupportedError
+E=2|1|2|1|1|2|1|2|1|1|2|2|1|2|userSpaceOnUse|TypeError|TypeError|1
+N=0.4000000059604645|7|0.3|0.30000001192092896|0.30000001192092896
+mk=45|1|45|auto|1|57.295780181884766|3|1|1rad|57.2958deg
+href=#r|#r|true||#q|#z|#y|#q|x|[object SVGAnimatedString]
+class=true||k l|2|k l|k l
+SL=0|a b|en,de|de
+svg=1|0|1|||1 0 0 0|0|1|true|true|[object SVGAnimatedRect]|true|true
+tags=SVGAElement,SVGMarkerElement,SVGPatternElement,SVGSwitchElement,SVGTitleElement,SVGDescElement,SVGMetadataElement,SVGScriptElement,SVGClipPathElement,SVGDefsElement,SVGElement
+const=3,4,4,6,2,2,3,2
+focus=true,0,-1,false
+mr=x,y
+matrix=0,-0.167,-0.5,0,1,0.333
+)_";
+
+// Different: numbers as text have all digits, a character outside of the BMP counts once (XPath 1.0, 4.2), sets without an order come in that of the document; our XML parser drops instructions and has CDATA as text
+constexpr const char* k_xpath = R"_(<!doctype html><html lang=en><head><meta charset=utf-8><title>T</title></head><body><div id=a class="x y"><p id=p1>One <b>two</b></p><p id=p2 title=t>Three<!--c--></p><svg id=sv viewBox="0 0 1 1"><g id=gg /></svg></div><ul id=u><li>1</li><li class=k>2</li><li>3</li><li>x</li></ul><a id=l href="/q?a=1">  Link   text </a>
+<script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
+<script>
+const D=document,show=n=>n===null?'null':n.nodeType===2?'@'+n.name:n.nodeType===3?'"'+n.data.trim()+'"':n.nodeType===9?'doc':n.nodeType===8?'<!'+n.data:n.localName+(n.id?'#'+n.id:'');
+const ev=(x,c=D,r=null,t=0)=>{try{const v=D.evaluate(x,c,r,t);switch(v.resultType){case 1:return 'n:'+v.numberValue;case 2:return 's:'+v.stringValue;case 3:return 'b:'+v.booleanValue;case 4:case 5:{const o=[];for(let n;(n=v.iterateNext());)o.push(show(n));return v.resultType+':'+o.join(' ')}case 6:case 7:{const o=[];for(let i=0;i<v.snapshotLength;i++)o.push(show(v.snapshotItem(i)));return v.resultType+':'+o.join(' ')}default:return v.resultType+':'+show(v.singleNodeValue)}}catch(e){return e.name}};
+const $=i=>D.getElementById(i),out=[];
+for(const x of ['//li','//LI','//li[2]','//li[last()]','//li[position()<3]','//li[.=2]','//li[@class]','//li[@class="k"]/preceding-sibling::*','//li[2]/following-sibling::li[1]','//*[@id="p1"]/b/text()','//p[contains(.,"two")]','id("p1 p2")','id("u")/li[3]','/html/body/div/p[2]/@title','//@id','//comment()','count(//li)','sum(//li[position()<4])','sum(//li)','string(//a)','normalize-space(//a)','//a[normalize-space()="Link text"]','//a[starts-with(@href,"/q")]',
+'1+2*3','7 mod 3','-7 mod 3','1 div 0','-1 div 0','0 div 0','1 - -1','"a"="a"','1=1.0','"1"=1','true()="x"','not(//zz)','//li=2','//li!=2','//li>2','3>//li','concat("a",1,true())','substring("12345",2,3)','substring("12345",1.5,2.6)','substring("12345",0 div 0,3)','substring("12345",-42,1 div 0)','substring-before("1999/04","/")','substring-after("1999/04","/")','translate("bar","abc","AB")','string-length("añ😀")','round(-2.5)','round(2.5)','floor(-1.5)','ceiling(1.2)','string(1000000000000000000000000)','string(0.0000001)','string(-0)','string(1 div 3)','number("  12 ")','number("1e3")','number("+1")','boolean("")','boolean(0)','name(//p)','local-name(//@title)','namespace-uri(//p)','namespace-uri(//svg)',
+'//svg','//*[local-name()="svg"]','//*[name()="g"]','//s:svg','//s:g/@id','//ul|//a|//p','(//li)[2]','//li[1]|//li[3]','//li[lang("en")]','//li[2]/ancestor::*','//li[2]/ancestor::*[1]','//li[2]/ancestor-or-self::*[last()]','//li[2]/preceding::p[1]','//p/following::li[1]','//b/..','//b/../..','.//b','/','//div/*/*','//div//node()','//div/descendant::text()','//div/child::node()[2]','//p[2]/self::p','//p[@title and @id]','//p[@title or @id]','//*[@*[.="t"]]','//li[position()=2 or position()=4]','//li[position() mod 2 = 0]','//processing-instruction()','//div[p]','//div[count(p)=2]/p[last()]','//li[not(@class)]','//li[number(.)>1]',' //li [ 2 ] ',"//a[@href='/q?a=1']",'//*[@id="u"]//li[1]','//body//li[1]','/descendant::li[1]','//li[1.5]','//li["a"]','//li[""]','//div/p/@*','//@*[name()="class"]','//a/text()',
+'//','//li[','li]','','1+','foo()','count(1)','count()','@','//li/','"abc','//x:y','bogus::a','child::*','..','div div div','* * 2','//li[2]/namespace::*','3 or 0','0 or 0 and 1','2 = 2 = 1','1 < 2 < 3','5 - 3 - 1','8 div 2 div 2','//p/@title/..','//@title/following::li[1]','//text()[.="3"]','string(//zz)','number(//zz)','//li[2]/..//li','descendant-or-self::ul/li','string(true())','string(12.50)','.5+.5','1.'])out.push(x+' => '+ev(x,D,p=>p==='s'?'http://www.w3.org/2000/svg':null));
+for(const [x,c,t] of [['li',$('u'),0],['li[2]',$('u'),9],['li',$('u'),8],['li',$('u'),7],['li',$('u'),6],['li',$('u'),5],['li',$('u'),4],['li',$('u'),1],['li',$('u'),2],['li',$('u'),3],['1',D,4],['1',D,9],['1',D,2],['"x"',D,1],['li',$('u'),10],['//li',$('p1'),7],['zz',$('u'),9],['.',$('p1').firstChild,9],['..',$('p1').getAttributeNode('id'),9]])out.push(x+' t'+t+' => '+ev(x,c,null,t));
+const er=f=>{try{return String(f())}catch(e){return e.name}};
+const X=new DOMParser().parseFromString('<r xmlns:n="urn:n"><A/><a/><n:b i="1"/><d xmlns="urn:d"/><?pi x?><![CDATA[cd]]></r>','text/xml');
+for(const x of ['//A','//a','//n:b','//n:*','//d','//*[local-name()="d"]','//processing-instruction()','//processing-instruction("pi")','//processing-instruction("q")','string(/r)','//n:b/@i','name(//n:b)','//r/text()','count(//@*)','count(/r/namespace::*)'])out.push('X '+x+' => '+(()=>{try{const v=X.evaluate(x,X,X.createNSResolver(X.documentElement),0);if(v.resultType<4)return v.resultType===1?v.numberValue:v.stringValue;const o=[];for(let n;(n=v.iterateNext());)o.push(n.nodeName);return o.join(' ')}catch(e){return e.name}})());
+const loose=D.createElement('div');loose.innerHTML='<i>1</i><i>2</i>';out.push('loose '+ev('//i',loose)+' '+ev('i[2]',loose)+' '+ev('/*',loose)+' '+ev('/',loose));
+const r1=D.evaluate('//li',D,null,0),r2=D.evaluate('//li',D,null,7);
+out.push('api '+[er(()=>r1.snapshotLength),er(()=>r1.numberValue),er(()=>r2.iterateNext()),er(()=>r2.snapshotItem(99)),er(()=>r2.singleNodeValue),r2.invalidIteratorState,er(()=>D.evaluate('1')),er(()=>D.evaluate('1',null)),er(()=>D.evaluate('1',D).numberValue),er(()=>new XPathResult),er(()=>new XPathExpression),er(()=>new XPathEvaluator().evaluate('1',D).numberValue),er(()=>D.createExpression('//li').evaluate(D,7).snapshotLength),er(()=>D.createNSResolver(D)===D),XPathResult.FIRST_ORDERED_NODE_TYPE,r1+'',D.evaluate.length,D.createExpression.length,Object.keys(r1).length,er(()=>D.evaluate('//x:y',D,{lookupNamespaceURI(){return 'u'}}).resultType),typeof XPathNSResolver]);
+r1.iterateNext();$('u').append(D.createElement('li'));out.push('changed '+[r1.invalidIteratorState,er(()=>r1.iterateNext()),r2.invalidIteratorState,r2.snapshotLength]);
+const inv=f=>{const r=D.evaluate('//li',D,null,4);f();return r.invalidIteratorState};out.push('invalid '+[inv(()=>$('p1').title='q'),inv(()=>$('p1').title='q'),inv(()=>$('p1').firstChild.data='z'),inv(()=>$('p1').className),inv(()=>D.createElement('i').append('x')),inv(()=>loose.append('x')),inv(()=>$('p1').innerHTML='<b>1</b>'),inv(()=>$('p1').firstChild.remove()),inv(()=>$('p1').style.color='red'),inv(()=>$('p1').removeAttribute('title')),inv(()=>$('p1').removeAttribute('title'))]);
+for(const l of out)said(l);
+</script>)_";
+constexpr const char* k_xpath_lines = R"_(//li => 4:li li li li
+//LI => 4:li li li li
+//li[2] => 4:li
+//li[last()] => 4:li
+//li[position()<3] => 4:li li
+//li[.=2] => 4:li
+//li[@class] => 4:li
+//li[@class="k"]/preceding-sibling::* => 4:li
+//li[2]/following-sibling::li[1] => 4:li
+//*[@id="p1"]/b/text() => 4:"two"
+//p[contains(.,"two")] => 4:p#p1
+id("p1 p2") => 4:p#p1 p#p2
+id("u")/li[3] => 4:li
+/html/body/div/p[2]/@title => 4:@title
+//@id => 4:@id @id @id @id @id @id @id
+//comment() => 4:<!c
+count(//li) => n:4
+sum(//li[position()<4]) => n:6
+sum(//li) => n:NaN
+string(//a) => s:  Link   text 
+normalize-space(//a) => s:Link text
+//a[normalize-space()="Link text"] => 4:a#l
+//a[starts-with(@href,"/q")] => 4:a#l
+1+2*3 => n:7
+7 mod 3 => n:1
+-7 mod 3 => n:-1
+1 div 0 => n:Infinity
+-1 div 0 => n:-Infinity
+0 div 0 => n:NaN
+1 - -1 => n:2
+"a"="a" => b:true
+1=1.0 => b:true
+"1"=1 => b:true
+true()="x" => b:true
+not(//zz) => b:true
+//li=2 => b:true
+//li!=2 => b:true
+//li>2 => b:true
+3>//li => b:true
+concat("a",1,true()) => s:a1true
+substring("12345",2,3) => s:234
+substring("12345",1.5,2.6) => s:234
+substring("12345",0 div 0,3) => s:
+substring("12345",-42,1 div 0) => s:12345
+substring-before("1999/04","/") => s:1999
+substring-after("1999/04","/") => s:04
+translate("bar","abc","AB") => s:BAr
+string-length("añ😀") => n:3
+round(-2.5) => n:-2
+round(2.5) => n:3
+floor(-1.5) => n:-2
+ceiling(1.2) => n:2
+string(1000000000000000000000000) => s:1000000000000000000000000
+string(0.0000001) => s:0.0000001
+string(-0) => s:0
+string(1 div 3) => s:0.3333333333333333
+number("  12 ") => n:12
+number("1e3") => n:NaN
+number("+1") => n:NaN
+boolean("") => b:false
+boolean(0) => b:false
+name(//p) => s:p
+local-name(//@title) => s:title
+namespace-uri(//p) => s:http://www.w3.org/1999/xhtml
+namespace-uri(//svg) => s:
+//svg => 4:
+//*[local-name()="svg"] => 4:svg#sv
+//*[name()="g"] => 4:g#gg
+//s:svg => 4:svg#sv
+//s:g/@id => 4:@id
+//ul|//a|//p => 4:p#p1 p#p2 ul#u a#l
+(//li)[2] => 4:li
+//li[1]|//li[3] => 4:li li
+//li[lang("en")] => 4:
+//li[2]/ancestor::* => 4:html body ul#u
+//li[2]/ancestor::*[1] => 4:ul#u
+//li[2]/ancestor-or-self::*[last()] => 4:html
+//li[2]/preceding::p[1] => 4:p#p2
+//p/following::li[1] => 4:li
+//b/.. => 4:p#p1
+//b/../.. => 4:div#a
+.//b => 4:b
+/ => 4:doc
+//div/*/* => 4:b g#gg
+//div//node() => 4:p#p1 "One" b "two" p#p2 "Three" <!c svg#sv g#gg
+//div/descendant::text() => 4:"One" "two" "Three"
+//div/child::node()[2] => 4:p#p2
+//p[2]/self::p => 4:p#p2
+//p[@title and @id] => 4:p#p2
+//p[@title or @id] => 4:p#p1 p#p2
+//*[@*[.="t"]] => 4:p#p2
+//li[position()=2 or position()=4] => 4:li li
+//li[position() mod 2 = 0] => 4:li li
+//processing-instruction() => 4:
+//div[p] => 4:div#a
+//div[count(p)=2]/p[last()] => 4:p#p2
+//li[not(@class)] => 4:li li li
+//li[number(.)>1] => 4:li li
+ //li [ 2 ]  => 4:li
+//a[@href='/q?a=1'] => 4:a#l
+//*[@id="u"]//li[1] => 4:li
+//body//li[1] => 4:li
+/descendant::li[1] => 4:li
+//li[1.5] => 4:
+//li["a"] => 4:li li li li
+//li[""] => 4:
+//div/p/@* => 4:@id @id @title
+//@*[name()="class"] => 4:@class @class
+//a/text() => 4:"Link   text"
+// => SyntaxError
+//li[ => SyntaxError
+li] => SyntaxError
+ => SyntaxError
+1+ => SyntaxError
+foo() => SyntaxError
+count(1) => SyntaxError
+count() => SyntaxError
+@ => SyntaxError
+//li/ => SyntaxError
+"abc => SyntaxError
+//x:y => NamespaceError
+bogus::a => SyntaxError
+child::* => 4:html
+.. => 4:
+div div div => n:NaN
+* * 2 => n:NaN
+//li[2]/namespace::* => 4:
+3 or 0 => b:true
+0 or 0 and 1 => b:false
+2 = 2 = 1 => b:true
+1 < 2 < 3 => b:true
+5 - 3 - 1 => n:1
+8 div 2 div 2 => n:2
+//p/@title/.. => 4:p#p2
+//@title/following::li[1] => 4:li
+//text()[.="3"] => 4:"3"
+string(//zz) => s:
+number(//zz) => n:NaN
+//li[2]/..//li => 4:li li li li
+descendant-or-self::ul/li => 4:li li li li
+string(true()) => s:true
+string(12.50) => s:12.5
+.5+.5 => n:1
+1. => n:1
+li t0 => 4:li li li li
+li[2] t9 => 9:li
+li t8 => 8:li
+li t7 => 7:li li li li
+li t6 => 6:li li li li
+li t5 => 5:li li li li
+li t4 => 4:li li li li
+li t1 => n:1
+li t2 => s:1
+li t3 => b:true
+1 t4 => TypeError
+1 t9 => TypeError
+1 t2 => s:1
+"x" t1 => n:NaN
+li t10 => 4:li li li li
+//li t7 => 7:li li li li
+zz t9 => 9:null
+. t9 => 9:"One"
+.. t9 => 9:p#p1
+X //A => A
+X //a => a
+X //n:b => n:b
+X //n:* => n:b
+X //d => 
+X //*[local-name()="d"] => d
+X //processing-instruction() => 
+X //processing-instruction("pi") => 
+X //processing-instruction("q") => 
+X string(/r) => cd
+X //n:b/@i => i
+X name(//n:b) => n:b
+X //r/text() => #text
+X count(//@*) => 1
+X count(/r/namespace::*) => 0
+loose 4:i i 4:i 4:i i 4:div
+api TypeError,TypeError,TypeError,null,TypeError,false,TypeError,TypeError,1,TypeError,TypeError,1,4,true,9,[object XPathResult],2,1,0,4,undefined
+changed true,InvalidStateError,false,4
+invalid true,true,true,false,true,true,true,true,false,true,false
+)_";
+
+// Different: removeRange() of another range throws, and an element that is wholly inside is contained (Selection API)
+constexpr const char* k_selection = R"_(<!doctype html><body><p id=p>one two</p><p id=q>three<b id=b>four</b></p><iframe id=f srcdoc="<p id=x>frame</p>"></iframe><div id=h></div>
+<script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
+<script>onload=async()=>{const $=i=>document.getElementById(i),s=getSelection(),out=[],n=x=>x?x.nodeType===3?'"'+x.data+'"':x.id||x.nodeName:'null',S=()=>[n(s.anchorNode)+s.anchorOffset,n(s.focusNode)+s.focusOffset,s.type,s.rangeCount,s.isCollapsed,s.direction,JSON.stringify(String(s))].join(' '),t=(k,f)=>{let r;try{r=f()}catch(e){r='!'+e.name+': '+e.message}out.push(k+' => '+r)},P=$('p').firstChild,Q=$('q').firstChild,B=$('b').firstChild;
+const R=(a,i,c,j)=>{const r=document.createRange();r.setStart(a,i);r.setEnd(c,j);return r};let evs=[];document.addEventListener('selectionchange',e=>evs.push(e.bubbles+''+e.cancelable+n(e.target)+S()));const wait=()=>new Promise(r=>setTimeout(r,60));
+t('start',S);t('same',()=>[s===document.getSelection(),s===getSelection(),Object.keys(s)]);
+await wait();evs=[];const r1=R(P,1,P,5);t('add',()=>{s.addRange(r1);return S()+(s.getRangeAt(0)===r1)});t('add2',()=>{s.addRange(R(Q,0,Q,2));return S()});await wait();t('events',()=>evs.join('|'));
+t('live',()=>{r1.setEnd(Q,3);return S()});t('remove other',()=>s.removeRange(R(P,0,P,1)));t('remove',()=>{s.removeRange(r1);return S()});
+t('add detached',()=>{const d=document.createElement('div');s.addRange(R(d,0,d,0));return S()});
+t('back',()=>{s.setBaseAndExtent(Q,2,P,1);return S()});t('extend',()=>{s.extend(Q,4);return S()});t('extend2',()=>{s.extend(P);return S()});
+t('base',()=>[n(s.baseNode),s.baseOffset,n(s.extentNode),s.extentOffset]);
+t('collapse',()=>{s.collapse(P,3);return S()});t('collapse null',()=>{s.collapse(null);return S()});t('toStart none',()=>s.collapseToStart());t('toEnd none',()=>s.collapseToEnd());t('extend none',()=>s.extend(P,1));
+t('index',()=>s.getRangeAt(0));t('collapse range',()=>s.collapse(P,99));t('sbe range',()=>s.setBaseAndExtent(P,0,P,99));t('sbe args',()=>s.setBaseAndExtent(P,0));t('collapse type',()=>s.collapse({},0));t('addRange type',()=>s.addRange({}));t('addRange none',()=>s.addRange());t('removeRange type',()=>s.removeRange(null));t('extend type',()=>s.extend(null));
+t('doctype',()=>s.collapse(document.doctype,0));t('doctype2',()=>s.selectAllChildren(document.doctype));
+t('all',()=>{s.selectAllChildren($('q'));return S()});t('contains',()=>[s.containsNode(Q),s.containsNode(B),s.containsNode($('b')),s.containsNode($('q')),s.containsNode($('q'),true),s.containsNode(P,true)]);
+t('partly',()=>{s.setBaseAndExtent(Q,1,B,2);return [s.containsNode(Q),s.containsNode(Q,true),s.containsNode(B),s.containsNode($('b'),true),s.containsNode($('b'))]});
+t('toEnd',()=>{const r=s.getRangeAt(0);s.collapseToEnd();return S()+(s.getRangeAt(0)===r)+r.toString()});
+t('delete',()=>{s.setBaseAndExtent(P,0,P,4);s.deleteFromDocument();return S()+$('p').textContent});
+t('removed node',()=>{s.setBaseAndExtent(Q,1,B,2);$('b').remove();const r=S();$('q').append($('b'));return r});
+t('removed all',()=>{s.collapse(P,1);const p=$('p');p.remove();const r=S();$('q').before(p);return r});
+t('other doc',()=>{s.collapse(P,1);const d=document.implementation.createHTMLDocument('');s.collapse(d.body,0);return S()});
+t('other doc range',()=>{const d=document.implementation.createHTMLDocument('');const r=d.createRange();s.addRange(r);return S()+d.getSelection()+d.defaultView});
+t('detached node',()=>{s.collapse(P,1);s.collapse(document.createElement('i'),0);return S()});
+t('range moved',()=>{s.removeAllRanges();const r=R(P,0,P,1);s.addRange(r);const d=document.createElement('div');r.setStart(d,0);return S()+(r.startContainer===d)});
+t('frame',()=>{const w=$('f').contentWindow,x=w.document.getElementById('x').firstChild,z=w.getSelection();s.collapse(P,2);z.selectAllChildren(w.document.body);return [z===s,w.document.getSelection()===z,z instanceof w.Selection,z+'',S(),z.anchorNode===w.document.body]});
+t('ctor',()=>new Selection);t('tag',()=>Object.prototype.toString.call(s)+Object.getOwnPropertyNames(Selection.prototype).filter(k=>k!=='modify').sort());
+t('lengths',()=>['addRange','collapse','extend','setBaseAndExtent','containsNode','getRangeAt'].map(k=>s[k].length));
+t('shadow',()=>{const r=$('h').attachShadow({mode:'open'});r.innerHTML='<i>shadow</i>';s.collapse(P,0);s.setBaseAndExtent(r.firstChild.firstChild,1,r.firstChild.firstChild,3);return S()+(s.getComposedRanges?s.getComposedRanges({shadowRoots:[r]}).map(c=>n(c.startContainer)+c.startOffset+n(c.endContainer)+c.endOffset):'')});
+t('pos',()=>{s.setPosition(P,1);return S()});evs=[];s.collapse(P,1);await wait();t('no change',()=>evs.length);s.empty();await wait();t('empty',()=>evs.length+S());s.removeAllRanges();await wait();t('empty again',()=>evs.length);
+t('insert',()=>{P.data='one two';s.setBaseAndExtent(P,2,P,5);P.insertData(0,'xx');const a=S();P.splitText(4);const b=S();$('p').normalize();return a+' / '+b+' / '+S()});
+for(const l of out)said(l)}</script>)_";
+constexpr const char* k_selection_lines = R"_(start => null0 null0 None 0 true none ""
+same => true,true,
+add => "one two"1 "one two"5 Range 1 false forward "ne t"true
+add2 => "one two"1 "one two"5 Range 1 false forward "ne t"
+events => falsefalse#document"one two"1 "one two"5 Range 1 false forward "ne t"
+live => "one two"1 "three"3 Range 1 false forward "ne two\n\nthr"
+remove other => !NotFoundError: Failed to execute 'removeRange' on 'Selection': The range is not that of the selection.
+remove => null0 null0 None 0 true none ""
+add detached => null0 null0 None 0 true none ""
+back => "three"2 "one two"1 Range 1 false backward "ne two\n\nth"
+extend => "three"2 "three"4 Range 1 false forward "re"
+extend2 => "three"2 "one two"0 Range 1 false backward "one two\n\nth"
+base => "three",2,"one two",0
+collapse => "one two"3 "one two"3 Caret 1 true forward ""
+collapse null => null0 null0 None 0 true none ""
+toStart none => !InvalidStateError: Failed to execute 'collapseToStart' on 'Selection': there is no selection.
+toEnd none => !InvalidStateError: Failed to execute 'collapseToEnd' on 'Selection': there is no selection.
+extend none => !InvalidStateError: Failed to execute 'extend' on 'Selection': This Selection object doesn't have any Ranges.
+index => !IndexSizeError: Failed to execute 'getRangeAt' on 'Selection': 0 is not a valid index.
+collapse range => !IndexSizeError: Failed to execute 'collapse' on 'Selection': The offset 99 is larger than the node's length (7).
+sbe range => !IndexSizeError: Failed to execute 'setBaseAndExtent' on 'Selection': The offset 99 is larger than the node's length (7).
+sbe args => !TypeError: Failed to execute 'setBaseAndExtent' on 'Selection': 4 arguments required, but only 2 present.
+collapse type => !TypeError: Failed to execute 'collapse' on 'Selection': parameter 1 is not of type 'Node'.
+addRange type => !TypeError: Failed to execute 'addRange' on 'Selection': parameter 1 is not of type 'Range'.
+addRange none => !TypeError: Failed to execute 'addRange' on 'Selection': 1 argument required, but only 0 present.
+removeRange type => !TypeError: Failed to execute 'removeRange' on 'Selection': parameter 1 is not of type 'Range'.
+extend type => !TypeError: Failed to execute 'extend' on 'Selection': parameter 1 is not of type 'Node'.
+doctype => !InvalidNodeTypeError: Failed to execute 'collapse' on 'Selection': The node provided is of type 'html'.
+doctype2 => !InvalidNodeTypeError: Failed to execute 'selectAllChildren' on 'Selection': The node provided is of type 'html'.
+all => q0 q2 Range 1 false forward "threefour"
+contains => true,true,true,false,true,false
+partly => true,true,true,true,false
+toEnd => "four"2 "four"2 Caret 1 true forward ""falsehreefo
+delete => "two"0 "two"0 Caret 1 true forward ""two
+removed node => "three"1 q1 Range 1 false forward "hree"
+removed all => BODY0 BODY0 Caret 1 true forward ""
+other doc => "two"1 "two"1 Caret 1 true forward ""
+other doc range => "two"1 "two"1 Caret 1 true forward ""nullnull
+detached node => "two"1 "two"1 Caret 1 true forward ""
+range moved => null0 null0 None 0 true none ""true
+frame => false,true,true,frame,"two"2 "two"2 Caret 1 true forward "",true
+ctor => !TypeError: Failed to construct 'Selection': Illegal constructor
+tag => [object Selection]addRange,anchorNode,anchorOffset,baseNode,baseOffset,collapse,collapseToEnd,collapseToStart,constructor,containsNode,deleteFromDocument,direction,empty,extend,extentNode,extentOffset,focusNode,focusOffset,getComposedRanges,getRangeAt,isCollapsed,rangeCount,removeAllRanges,removeRange,selectAllChildren,setBaseAndExtent,setPosition,toString,type
+lengths => 1,1,1,4,1,1
+shadow => "shadow"1 "shadow"3 Range 1 false forward "ha""shadow"1"shadow"3
+pos => "two"1 "two"1 Caret 1 true forward ""
+no change => 1
+empty => 2null0 null0 None 0 true none ""
+empty again => 2
+insert => "xxone two"4 "xxone two"7 Range 1 false forward "e t" / "xxon"4 "e two"3 Range 1 false forward "e t" / "xxone two"4 "xxone two"7 Range 1 false forward "e t"
+)_";
+
+// What scripts select is shown and can be copied, and they hear of what the user selects
+void test_selection_and_browser() {
+    Browser b(400, 300, true);
+    b.load_html("<!doctype html><p id=p>one <b>two</b> six</p><script>var n = 0; document.addEventListener('selectionchange', () => ++n)</script><p id=q>three\n four<br>five</p><table id=t><tr><td>a<td>b<tr><td>c</table><pre id=e>x\n  y</pre>", Url::parse("https://interfaces.test/"));
+    const auto run = [&](const std::string& code) {
+        std::string out;
+        b.js_engine().eval(code, &out);
+        b.tick_frame(true, 0.016f);
+        b.update();
+        return out;
+    };
+    struct Case { const char *code, *text; };
+    static const Case cases[] = {
+        {"s.setBaseAndExtent(p.firstChild, 1, q.firstChild, 2)", "ne two six\n\nth"}, {"s.setBaseAndExtent(q.firstChild, 2, p.firstChild, 4)", "two six\n\nth"},
+        {"s.setBaseAndExtent(p.firstChild, 0, p.firstChild, 4)", "one "}, {"s.setBaseAndExtent(p.firstChild, 3, p.lastChild, 2)", " two s"}, {"s.selectAllChildren(q)", "three four\nfive"},
+        {"s.selectAllChildren(t)", "a\tb\nc"}, {"s.selectAllChildren(e)", "x\n  y"}, {"s.setBaseAndExtent(p, 1, p, 2)", "two"}, {"s.collapse(p, 1)", ""},
+    };
+    for (const Case& c : cases) {
+        const std::string text = run(std::string("var s = getSelection(); ") + c.code + "; String(s)"), shown = b.selected_text();
+        CHECK(text == c.text);
+        CHECK(shown == c.text);
+        if (text != c.text || shown != c.text) std::fprintf(stderr, "  %s: [%s] [%s]\n", c.code, text.c_str(), shown.c_str());
+    }
+    run("s.selectAllChildren(p)");
+    run("s.removeAllRanges(); n = 0");
+    CHECK(b.selected_text().empty());
+    Node* text = b.document()->get_element_by_id("p")->children[0].get();
+    run("n = 0");
+    b.js_engine().set_selection(text, 3, text, 1);
+    CHECK(run("[n, s.direction, s, s.anchorNode === p.firstChild, s.anchorOffset].join()") == "1,backward,ne,true,3");
+    b.js_engine().clear_selection();
+    CHECK(run("[n, s.rangeCount].join()") == "2,0");
+}
+
+void compare_lines(const char* name, const char* page, const std::string& want) {
+    Browser b(800, 600, true);
+    b.load_html(page, Url::parse("https://interfaces.test/"));
+    std::string got;
+    for (int i = 0; i < 100 && got.size() < want.size(); ++i) {
+        b.tick_frame(true, 0.016f);
+        b.update();
+        b.js_engine().eval("lines.join('\\n') + '\\n'", &got);
+    }
+    std::istringstream l(got), r(want);
+    std::string a, w;
+    while (std::getline(r, w)) {
+        a.clear();
+        std::getline(l, a);
+        if (a != w) std::fprintf(stderr, "  %s\n  got:  %s\n  want: %s\n", name, a.c_str(), w.c_str());
+        CHECK(a == w);
+    }
+}
+
+} // namespace
+
+void run_interface_tests() {
+    compare_lines("svg", k_svg, k_svg_lines); // Objects of SVG 2, 4.5, for attributes
+    compare_lines("xpath", k_xpath, k_xpath_lines); // XPath 1.0 and DOM 8
+    compare_lines("selection", k_selection, k_selection_lines); // Selection API
+    test_selection_and_browser();
+}
