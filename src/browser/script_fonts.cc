@@ -82,6 +82,7 @@ uint64_t Browser::script_font(Document& doc, JsEngine::FontQuery& q) {
             f.wanted = true;
             _fonts.add_font(scoped(f.decl, f.frame, false));
             _fonts.finish_font(f.decl.urls[0], FontEngine::prepare_font(q.bytes->data(), q.bytes->size()));
+            note_glyph_units();
         } else if (f.used || f.wanted) {
             declare_web_fonts();
         }
@@ -94,6 +95,7 @@ uint64_t Browser::script_font(Document& doc, JsEngine::FontQuery& q) {
         own->second.wanted |= !own->second.used; // keeps the file
         if (own->second.used) _fonts.add_font(scoped(own->second.decl, scope.frame, true));
         else declare_web_fonts();
+        note_glyph_units();
         doc.dirty_layout = true;
         return 1;
     case Op::Load:

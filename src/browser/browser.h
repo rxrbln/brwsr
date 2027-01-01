@@ -13,6 +13,7 @@
 #include "gfx/display_list.h"
 #include "gfx/font.h"
 #include "gfx/gl_renderer.h"
+#include "gfx/glyph_units.h"
 #include "gfx/image.h"
 #include "gfx/sw_raster.h"
 #include "gfx/tile_cache.h"
@@ -184,6 +185,7 @@ public:
         return tab_bar_height() + toolbar_height() + find_bar_height();
     }
     MediaEnv media_env() const;
+    void note_glyph_units();
 
     // The default policy is a navigation by the browser UI; pages navigate with navigation_policy().
     bool navigate(std::string_view url_str, bool push_history = true, const RequestPolicy& policy = {});
@@ -393,6 +395,7 @@ private:
     void preload_html_subresources(std::string_view html, const Node* frame_root = nullptr); // of the page or a frame
     void rebuild_scrollable_regions();
     struct IframeState;
+    MediaEnv frame_env(const IframeState& st, uint32_t frame) const;
     // How far the user can scroll a frame; 0 if its page or element forbids it
     float user_scroll_range(const Node& frame, const IframeState& st) const;
     // Scrolls the innermost container or frame there that can still go that way
@@ -908,6 +911,7 @@ private:
     }, 256, 6, [this](const Url& url) { return _http.has_h2_session(url); }};
     std::shared_ptr<FontEngine> _fonts_holder;
     FontEngine& _fonts;
+    mutable PageGlyphs _glyphs{_fonts};
     JsEngine   _js;
     PlatformAudio _audio;
     SoftwareRenderer _sw;

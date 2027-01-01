@@ -166,6 +166,25 @@ thread_local float g_length_scale = 1.0f;
 float g_length_scale = 1.0f;
 #endif
 
+// The fonts that ch, ex, cap and ic are measured in, and the style with them; null: the one that is being computed
+struct UnitFont {
+    const MediaEnv* env;
+    const ComputedStyle* style;
+};
+#ifndef BRWSR_KRNL
+thread_local const UnitFont* g_unit_font = nullptr;
+#else
+const UnitFont* g_unit_font = nullptr;
+#endif
+
+struct UnitFontScope {
+    const UnitFont* outer;
+    explicit UnitFontScope(const UnitFont* f) : outer(std::exchange(g_unit_font, f)) {}
+    ~UnitFontScope() { g_unit_font = outer; }
+    UnitFontScope(const UnitFontScope&) = delete;
+    UnitFontScope& operator=(const UnitFontScope&) = delete;
+};
+
 struct LengthScale {
     float outer;
     explicit LengthScale(float zoom) : outer(std::exchange(g_length_scale, zoom)) {}
@@ -199,6 +218,7 @@ bool container_length(std::string_view unit, float v, float vw, float vh, float&
 
 constexpr float kLineHeightGuess = 1.15f; // of `normal`, as the cascade has no fonts
 float line_unit(float font_px, float root_px, float vw, float vh);
+bool glyph_units(float font_px, float root_px, float vw, float vh, GlyphUnits& out);
 
 // Multiplies the value to get px. False if it is no unit of a length
 bool length_unit(std::string_view unit, float font_px, float root_px, float vw, float vh, double& value) {
@@ -223,9 +243,13 @@ bool length_unit(std::string_view unit, float font_px, float root_px, float vw, 
     if (is("q")) return times(96.0 / 101.6);
     if (is("lh")) return by_font(line_unit(font_px, root_px, vw, vh));
     if (is("rlh")) return times(root_px * kLineHeightGuess);
-    // Sizes of glyphs, for an ordinary font
-    for (const auto& [name, part] : {std::pair<std::string_view, double>{"ch", 0.556}, {"ex", 0.52}, {"cap", 0.7}, {"ic", 1.0}}) {
-        if (is(name)) return by_font(font_px * part);
+    struct GlyphUnit { std::string_view name; double part; float GlyphUnits::*size; }; // `part` is that of an ordinary font
+    static constexpr GlyphUnit kGlyphUnits[] = {{"ch", 0.556, &GlyphUnits::ch}, {"ex", 0.52, &GlyphUnits::ex}, {"cap", 0.7, &GlyphUnits::cap}, {"ic", 1.0, &GlyphUnits::ic}};
+    for (const auto& [name, part, size] : kGlyphUnits) {
+        if (is(name)) {
+            GlyphUnits units;
+            return by_font(glyph_units(font_px, root_px, vw, vh, units) ? units.*size : font_px * part);
+        }
         if (unit.size() == name.size() + 1 && ascii_ieq(unit.substr(0, 1), "r") && ascii_ieq(unit.substr(1), name)) return times(root_px * part);
     }
     return false;
@@ -3009,6 +3033,9 @@ bool parse_font_size(ComputedStyle& st, std::string_view val, float parent_px, f
         return true;
     }
     Length l;
+    ContainerUnits above = g_container_units ? *g_container_units : ContainerUnits{}; // lh and ch are those of the parent here
+    above.rules = nullptr;
+    const ContainerUnitsScope use_above(g_container_units ? &above : nullptr);
     if (!parse_length(val, l, parent_px, root_px, vw, vh) || l.is_auto() || l.is_intrinsic()) return false;
     const float px = l.resolve(parent_px, parent_px, root_px, vw, vh);
     if (!(px >= 0.0f) || !std::isfinite(px)) return false;
@@ -6119,6 +6146,8 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
     ContainerUnits unit_scope{this, node, nullptr, [](const ContainerUnits& u, float& w, float& h) { static_cast<const StyleWalker*>(u.walker)->unit_sizes(u.node, u.own, w, h); }};
     const ContainerUnitsScope use_units(node->is_element() ? &unit_scope : nullptr);
+    const UnitFont unit_font{&env, nullptr};
+    const UnitFontScope use_font(&unit_font);
     if (node->is_element()) {
         auto& matched = scratch.matched;
         auto& matched_pseudo = scratch.matched_pseudo;
@@ -6374,6 +6403,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget, animated_of(0));
         const std::unique_ptr<ComputedStyle> zoomed_parent = enter_zoom(st, parent, matched);
         if (zoomed_parent) parent = zoomed_parent.get();
+        unit_scope.parent = parent;
         const LengthScale use_zoom(st.zoom);
         float pfont = parent ? parent->font_size : 16.0f * st.zoom;
         if (st.in_svg) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get(), parent && parent->in_svg);
@@ -6488,7 +6518,6 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         compute_registered(st, matched, reg_props, root_font, vw, vh);
 
         unit_scope.style = &st;
-        unit_scope.parent = parent;
         unit_scope.rules = &matched;
         // Pass 2a: non-important UA declarations (origin == 0)
         std::string content_expr;
@@ -7079,6 +7108,30 @@ void StyleWalker::run(const Node* root, const ComputedStyle* parent, float root_
     return probe->line_height_px >= 0.0f ? probe->line_height_px : font_px * (probe->line_height >= 0.0f ? probe->line_height : kLineHeightGuess);
 }
 
+// CSS Values 4 6.1.1: in the font of the element, wherever it is declared
+[[gnu::noinline]] bool glyph_units(float font_px, float root_px, float vw, float vh, GlyphUnits& out) {
+    if (!g_unit_font || !g_unit_font->env->glyphs) return false;
+    const ContainerUnits* u = g_container_units;
+    auto probe = std::make_unique<ComputedStyle>();
+    if (g_unit_font->style) {
+        inherit_style(*probe, *g_unit_font->style);
+    } else if (u) {
+        if (u->parent) inherit_style(*probe, *u->parent);
+        if (u->style) probe->custom_props = u->style->custom_props;
+        for (size_t i = 0; u->rules && i < u->rules->size(); ++i) {
+            const Declaration& d = *(*u->rules)[i].decl;
+            using P = PropId;
+            const P p = d.prop_id;
+            if (p == P::Font || p == P::FontFamily || p == P::FontWeight || p == P::FontStyle || p == P::FontStretch || p == P::FontVariationSettings || p == P::FontOpticalSizing)
+                apply_decl(*probe, u->parent, p, d.value, font_px, root_px, vw, vh);
+        }
+    }
+    probe->font_size = font_px;
+    finalize_font_list(*probe, *g_unit_font->env);
+    out = g_unit_font->env->glyphs->of(*probe);
+    return true;
+}
+
 } // namespace
 
 // CSS Content 3: strings and attributes that follow each other are one string, the other functions stay
@@ -7302,6 +7355,8 @@ void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const st
         parent = zoomed_parent.get();
     }
     const LengthScale use_zoom(st.zoom);
+    const UnitFont unit_font{&env, &st};
+    const UnitFontScope use_font(&unit_font);
     const float pfont = parent ? parent->font_size : 16.0f * st.zoom;
     // As in the cascade: first what other values are computed from
     for (const bool first : {true, false}) {
