@@ -91,6 +91,21 @@ void test_second_pass() {
     }
 }
 
+// The same for items of flex boxes and grids
+void test_kept_items() {
+    const std::string css = "<style>.f { display: flex; gap: 4px } .f > div { flex: 1 } .g { display: grid; grid-template-columns: 1fr 1fr 1fr } .c { display: flex; flex-direction: column }</style>";
+    for (const char* kind : {"f", "g", "c"}) {
+        std::string html = css + "<div class=" + kind + " id=o>";
+        for (int i = 0; i < 12; ++i) html += "<div id=i" + std::to_string(i) + "><p>one <b>two</b></p>" + rows(10) + "</div>";
+        Page p(html + "</div>");
+        const uint64_t all = p.b.layout_root()->laid_out;
+        CHECK(all > 360);
+        CHECK(p.after("at('i3').firstChild.firstChild.data = 'six '") < all / 4);
+        CHECK(p.after("at('i3').lastChild.style.height = '90px'") < all / 4);
+        CHECK(p.after("at('i3').lastChild.style.height = ''") < all / 4);
+    }
+}
+
 void test_cases() {
     struct Case { const char* name; std::string html; std::vector<std::string> steps; };
     const std::string filler = "<div id=x>before</div><div><p>some <i>text</i> here</p></div>";
@@ -103,6 +118,16 @@ void test_cases() {
          {"at('c').innerHTML = 'one<br>more<br>lines'", "at('c').textContent = 'one'", "at('u').style.height = '77.7px'", "at('v').cells[2].style.height = '120px'", "at('w').cells[0].className = 'b'",
           "at('u').cells[3].style.fontSize = '50px'", "at('u').style.fontSize = '21px'", "at('t').style.borderCollapse = 'collapse'", "at('c').style.borderWidth = '9px'", "at('t').style.width = '700px'",
           "at('t').style.width = '60%'; at('c').style.width = '25%'", "at('t').style.direction = 'rtl'", "at('v').style.display = 'none'", "at('t').cellPadding = 11", "at('t').style.height = '640px'", "at('t').caption.remove()"}},
+        {"items", "<style>.f { display: flex; gap: 3px } .w { flex-wrap: wrap; width: 300px } .w > div { width: 90px } .c { flex-direction: column } .f > *, .g > * { border: 1px solid } .g { display: grid; grid-template-columns: auto 1fr minmax(50px, 90px); gap: 5px }</style>" + filler +
+                      "<div class=f id=f><div id=a>one</div><div style='align-self: center'>two</div><div style='align-self: baseline; font-size: 30px'>three</div><div class='f c' style='justify-content: center'><p>four</p></div><div class=f style='align-items: center'><p>five</p></div><button>six</button></div>"
+                      "<div class='f w'><div id=b>one</div><div>two</div><div>three</div><div>four</div><div style='margin: auto'>five</div></div>"
+                      "<div class='f c' id=c style='height: 400px'><div id=d>one</div><div style='flex: 1'><p>two</p></div><div style='flex: 2; display: flex; flex-direction: column'><div style='flex: 1'>three</div><p>four</p></div></div>"
+                      "<div class=g id=g><div id=e>one</div><div><p style='height: 50%'>two</p></div><div style='grid-row: span 2; align-self: end'>three</div><div style='position: relative'><i style='position: absolute; bottom: 0'>out</i></div><div style='justify-self: center'>five</div><div class=f><p>six</p></div></div>",
+         {"at('a').innerHTML = 'one<br>more<br>lines'", "at('a').style.height = '120px'", "at('a').style.height = ''", "at('a').textContent = 'one'", "at('f').style.alignItems = 'flex-end'", "at('f').style.height = '200px'", "at('f').style.height = '10px'",
+          "at('b').innerHTML = 'a<br>b'", "at('b').style.width = '250px'", "at('d').innerHTML = 'a<br>b<br>c'", "at('c').style.height = '300px'", "at('c').style.height = ''", "at('d').remove()", "at('e').innerHTML = 'wide words here<br>two<br>three'", "at('g').style.height = '350px'",
+          "at('g').style.gridTemplateRows = '1fr 2fr'", "at('g').style.height = ''", "at('e').style.order = 3", "at('g').style.direction = 'rtl'", "at('f').prepend(at('e'))"}},
+        {"pictures by heights", "<style>.f { display: flex } canvas, svg { height: 100% } img { height: 50% }</style>" + filler + "<div id=o style='height: 200px'><div class=f style='height: 100%'><div id=i><svg viewBox='0 0 10 10'><path d='M0 0h9v9'/></svg></div><div>text</div><div><img src='data:image/svg+xml,<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"10\"/>'></div></div></div>",
+         {"at('o').style.height = '100px'", "at('o').style.height = ''", "at('o').style.height = '300px'"}},
         {"tables in tables", "<style>.h { height: 50% }</style>" + filler + "<table id=t><tr><td><table id=n><tr><td id=c>in<td>side</table><td><div class=h id=h>half</div><td style='writing-mode: vertical-rl'>up</table><div style='display: table-cell' id=l>loose</div>",
          {"at('c').textContent = 'longer than it was'", "at('n').rows[0].cells[1].style.height = '90px'", "at('h').style.height = '30%'", "at('l').textContent = 'changed'", "at('n').style.width = '100%'", "at('t').rows[0].append(document.createElement('td'))"}},
         {"floats", "<style>.f { float: left; width: 90px; height: 70px } .c { clear: left }</style>" + filler + "<div><div class=f id=f></div><p>beside</p></div><p>also beside</p><div class=c><p>below</p></div><div style='overflow: hidden'><p>alone</p></div>",
@@ -236,6 +261,7 @@ void run_relayout_tests() {
     test_kept_blocks();
     test_kept_cells();
     test_second_pass();
+    test_kept_items();
     test_cases();
     test_any_changes();
     test_many_moves();

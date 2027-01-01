@@ -538,6 +538,7 @@ struct Document {
     };
     LayoutFlag dirty_layout;
     uint64_t layout_round = 2; // goes up by 2 with each layout
+    uint64_t style_round = 0;  // the last one before which the style of an element changed
     bool dirty_paint = true;
     // Counts how often it was set, for what is kept as long as the style sheets are the same
     class CountedFlag {
