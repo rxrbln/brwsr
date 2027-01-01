@@ -3069,7 +3069,7 @@ void test_wave9_to_11_standards() {
                   // DOM isEqualNode / isSameNode / nonce / FileList / XHR.overrideMimeType
                   const a = document.getElementById('a');
                   const bEl = document.getElementById('b');
-                  const domOk = a.isEqualNode(bEl) && !a.isSameNode(bEl) && a.isSameNode(a);
+                  const domOk = a.isEqualNode(a.cloneNode(true)) && !a.isEqualNode(bEl) && !a.isSameNode(bEl) && a.isSameNode(a);
                   const nonceOk = (document.getElementById('sc').nonce === 'abc123');
                   const flOk = (typeof FileList === 'function') && (document.getElementById('fi').files instanceof FileList);
                   const xhrOk = (typeof XMLHttpRequest.prototype.overrideMimeType === 'function');
@@ -3407,7 +3407,7 @@ void test_deferred_nav_cookies_and_vstack() {
             "<input type='hidden' name='item' value='Widget'/>"
             "</form>"
             "<button id='buy' style='width:120px;height:40px' "
-            "onclick=\"window.__tail=0; document.forms['cart'].elements['item'].value='ExactScan'; "
+            "onclick=\"window.__tail=0; document.forms['cart'].elements.namedItem('item').value='ExactScan'; "
             "document.forms['cart'].submit(); window.__tail=42;\">Buy</button>"
             "</body></html>",
             brwsr::Url::parse("https://example.test/store"));
