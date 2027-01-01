@@ -7970,9 +7970,9 @@ R"JS(
   const _comparePoints = _H.__brwsr_compare_points;
   const _rangeAt = _H.__brwsr_range_at;
   const _rangeSet = (range, ...points) => {
+    const selection = _rangeOwner.get(range), before = selection && selection._points();
     _H.__brwsr_range_set(range, ...points);
-    const selection = _rangeOwner.get(range);
-    if (selection && selection._range) selection._changed();
+    if (selection && selection._range) selection._changed(before);
   };
   const _staticRanges = new WeakMap();
   function _nextTreeNode(node, root) {
@@ -8309,24 +8309,23 @@ R"JS(
       _selectionFor = null;
       this._held = null; // the range
       this._backward = false; // the anchor is its end
-      this._told = [null, 0, null, 0];
       this._waits = false; // for its event
     }
     _has(node) { return node.isConnected && (node.nodeType === 9 ? node : node.ownerDocument) === this._document; }
     get _range() { const r = this._held; return r && !this._has(r.startContainer) ? this._select(null) : r; }
     _select(r, backward = false) {
+      const before = this._points();
       if (this._held) _rangeOwner.delete(this._held);
       if (r) _rangeOwner.set(r, this);
       this._held = r;
       this._backward = backward;
-      this._changed();
+      this._changed(before);
       return r;
     }
     _points() { const r = this._held; return !r ? [null, 0, null, 0] : this._backward ? [r.endContainer, r.endOffset, r.startContainer, r.startOffset] : [r.startContainer, r.startOffset, r.endContainer, r.endOffset]; }
-    _changed() {
+    _changed(before) { // nothing keeps these points, a removed node would stay with them
       const now = this._points();
-      if (now.every((v, i) => v === this._told[i])) return;
-      this._told = now;
+      if (now.every((v, i) => v === before[i])) return;
       if (now[0] || _shownSelection === this) { _shownSelection = now[0] && this; _H.__brwsr_show_selection(...now); }
       if (this._waits) return;
       this._waits = true;
@@ -8447,7 +8446,6 @@ R"JS(
     if (s._held) _rangeOwner.delete(s._held);
     s._held = r;
     s._backward = backward;
-    s._told = s._points();
     _shownSelection = r && s;
     if (tell) s._tell();
   };

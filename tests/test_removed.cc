@@ -232,6 +232,25 @@ void test_busy_elements_stay() {
         CHECK(p.after("", "log.join() + ' ' + there()", "lost t0"));
     }
     {
+        // Text that the user selected, or a script: the selection moves to the parent
+        Removed p(target);
+        p.eval("track('t', document.getElementById('t')); document.addEventListener('selectionchange', () => log.push('change')); 0");
+        p.b.update();
+        p.send(EventType::MouseDown, 2, 110);
+        p.send(EventType::MouseMove, 60, 110);
+        p.send(EventType::MouseUp, 60, 110);
+        p.ticks(1);
+        CHECK(p.after("", "String(getSelection()) + ' ' + there()", "text t1"));
+        CHECK(p.after("document.getElementById('t').remove(); log.length = 0;", "const s = getSelection(); [s.anchorNode === document.body, s.isCollapsed, there()].join()", "true,true,t0"));
+        CHECK(p.after("const el = track('s', make('p', 'word')); box.append(el); getSelection().selectAllChildren(el); getSelection().extend(el.firstChild, 2);", "there()", "t0,s1"));
+        p.ticks(1);
+        CHECK(p.after("box.textContent = '';", "log.join() + ' ' + there()", "change t0,s0"));
+        // Where it is already: no event
+        CHECK(p.after("getSelection().collapse(box, 0);", "getSelection().anchorNode === box", "true"));
+        p.ticks(1);
+        CHECK(p.after("", "log.join()", "change"));
+    }
+    {
         // A drag whose source is gone
         Removed p("<div id=t draggable=true style='width:100px;height:100px;position:absolute;left:0;top:100px'>text</div>");
         p.eval("(() => { const t = document.getElementById('t'); t.ondragstart = e => { e.dataTransfer.setData('text/plain', 'x'); log.push('start'); setTimeout(handler(t => () => t.remove(), t), 0); }; t.ondragend = () => log.push('end'); track('t', t); })(); 0");
