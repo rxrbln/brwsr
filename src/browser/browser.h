@@ -556,6 +556,8 @@ private:
     bool repaint_in_place(const std::vector<const Node*>& nodes);
     void set_animated_color(const Node* n, Color color, Recolored& changed, StyleMap& styles);
     bool recolor_boxes(const Recolored& changed);
+    bool show_insets(const Node* n, const ComputedStyle& st, std::vector<BoxMove>& moves) const;
+    void compare_layout(const Document& doc, const StyleMap& styles, const ImageCache& images, float w, float h, const LayoutBox& root);
     static bool show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st, const LayoutBox& layout, std::vector<BoxMove>& moves);
     void move_animated_boxes(const std::vector<BoxMove>& moves);
     ComputedStyle _old_effects; // kept for its memory
