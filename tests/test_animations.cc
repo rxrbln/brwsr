@@ -387,6 +387,66 @@ void test_animation_composition() {
                    "TypeError,TypeError,accumulate accumulate"));
 }
 
+// The documents of frames have animations, too
+void test_animations_in_frames() {
+    Animated p("<body style='margin:0'><iframe id=f style='display:block;border:0;width:300px;height:200px' srcdoc=\"<style>body { margin: 0 } div { width: 100px; height: 40px; background: #f00 } @keyframes in { from { opacity: 0 } to { opacity: 1 } }"
+               "@keyframes c { from { background: #00f } to { background: #0f0 } } @keyframes w { to { width: 200px } } @keyframes t { to { transform: translateX(100px) } } #a { animation: in .2s 1s both } #b { animation: c 10s -5s linear paused }"
+               "#c { animation: w .1s 1s forwards } #d { animation: t .1s forwards } #e { transition: width .1s }</style><div id=a></div><div id=b></div><div id=c></div><div id=d></div><div id=e></div>"
+               "<script>var l = []; for (const t of ['animationstart', 'animationend', 'transitionend']) document.addEventListener(t, ev => l.push(t + ' ' + ev.target.id))</script>\"></iframe>");
+    const auto pixel = [&](int x, int y) {
+        p.b.update();
+        p.b.render_software();
+        const uint8_t* c = p.b.software_renderer().pixels() + (static_cast<size_t>(y) * p.b.software_renderer().width() + static_cast<size_t>(x)) * 4u;
+        return c[0] << 16 | c[1] << 8 | c[2];
+    };
+    CHECK(p.expect(std::to_string(pixel(10, 10)) + " " + std::to_string(pixel(150, 100)), "16777215 16777215"));
+    p.eval("f.contentDocument.getElementById('e').style.width = '150px'");
+    p.run(1.5);
+    CHECK(p.expect(p.eval("['a', 'b', 'c', 'd', 'e'].map(i => { const s = f.contentWindow.getComputedStyle(f.contentDocument.getElementById(i)); return s.opacity + ' ' + s.backgroundColor + ' ' + s.width + ' ' + s.transform }).join()"),
+                   "1 rgb(255, 0, 0) 100px none,1 rgb(0, 128, 128) 100px none,1 rgb(255, 0, 0) 200px none,1 rgb(255, 0, 0) 100px matrix(1, 0, 0, 1, 100, 0),1 rgb(255, 0, 0) 150px none"));
+    CHECK(pixel(10, 10) == 0xFF0000 && pixel(10, 50) == 0x008080 && pixel(190, 100) == 0xFF0000 && pixel(50, 140) == 0xFFFFFF && pixel(150, 140) == 0xFF0000 && pixel(140, 180) == 0xFF0000);
+    CHECK(p.expect(p.eval("f.contentWindow.l.sort().join()"), "animationend a,animationend c,animationend d,animationstart a,animationstart b,animationstart c,animationstart d,transitionend e"));
+    p.eval("f.contentDocument.getElementById('e').animate({ width: ['10px', '30px'] }, { duration: 100, fill: 'both' })");
+    p.run(0.3);
+    CHECK(pixel(20, 180) == 0xFF0000 && pixel(40, 180) == 0xFFFFFF);
+    // A frame that goes away takes them along
+    p.eval("f.contentDocument.getElementById('c').style.animation = 'w 1s infinite'; f.remove()");
+    p.run(0.1);
+    CHECK(pixel(10, 10) == 0xFFFFFF);
+}
+
+// Also those of frames in frames, which are drawn in the frame around them
+void test_animations_in_nested_frames() {
+    Animated p("<body style='margin:0'><iframe id=f style='display:block;border:0;width:300px;height:200px' srcdoc='<body style=\"margin:0\"><p style=\"margin:0;height:20px\"></p>'></iframe><script>"
+               "f.onload = () => { const o = f.contentDocument, g = o.createElement('iframe'); g.id = 'g'; g.style = 'display:block;border:0;width:200px;height:100px';"
+               "g.srcdoc = '<style>@keyframes in { from { opacity: 0 } to { opacity: 1 } } body { margin: 0 } div { height: 20px; background: #f00 } #a { animation: in .2s 1s both } #b { width: 10px; transition: width .1s }</style><div id=a></div><div id=b></div>';"
+               "o.body.append(g) }</script>");
+    const auto pixel = [&](int x, int y) {
+        p.b.update();
+        p.b.render_software();
+        const uint8_t* c = p.b.software_renderer().pixels() + (static_cast<size_t>(y) * p.b.software_renderer().width() + static_cast<size_t>(x)) * 4u;
+        return c[0] << 16 | c[1] << 8 | c[2];
+    };
+    p.eval("var inner = f.contentDocument.getElementById('g')");
+    CHECK(pixel(100, 30) == 0xFFFFFF && pixel(5, 50) == 0xFF0000 && pixel(100, 50) == 0xFFFFFF);
+    p.eval("inner.contentDocument.getElementById('b').style.width = '150px'");
+    p.run(1.5);
+    CHECK(pixel(100, 30) == 0xFF0000 && pixel(100, 50) == 0xFF0000 && pixel(160, 50) == 0xFFFFFF);
+    CHECK(p.expect(p.eval("inner.contentWindow.getComputedStyle(inner.contentDocument.getElementById('a')).opacity"), "1"));
+    // They end with their frame, and with the one around it
+    p.eval("var run = () => inner.contentDocument.getElementById('b').animate({ width: ['0px', '200px'] }, { duration: 1000, iterations: Infinity }); run(); 0");
+    p.run(0.5);
+    CHECK(pixel(50, 50) == 0xFF0000);
+    p.eval("inner.remove()");
+    p.run(0.2);
+    CHECK(pixel(50, 50) == 0xFFFFFF && pixel(100, 30) == 0xFFFFFF);
+    p.eval("f.contentDocument.body.append(inner)");
+    p.run(0.2);
+    p.eval("run(); f.remove()");
+    p.run(0.2);
+    CHECK(pixel(50, 50) == 0xFFFFFF);
+}
+
 } // namespace
 
 void run_animation_tests() {
@@ -403,4 +463,6 @@ void run_animation_tests() {
     test_svg_animations();
     test_svg_animation_out_of_view();
     test_animation_composition();
+    test_animations_in_frames();
+    test_animations_in_nested_frames();
 }

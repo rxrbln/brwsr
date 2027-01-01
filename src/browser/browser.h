@@ -478,6 +478,22 @@ private:
     int64_t initial_load_remaining_ms() const;
     void update_page(bool load_page_iframes);
     void recompute_styles();
+    // The styles and boxes of one document: of the page, or of a frame
+    struct StyleScope {
+        Document* doc = nullptr;
+        StyleMap* styles = nullptr; // nullptr for a document that is not shown
+        const std::vector<Stylesheet>* sheets = nullptr;
+        StyleRuleCache* rules = nullptr;
+        const LayoutBox* layout = nullptr;
+        MediaEnv env;
+        uint32_t frame = 0; // the <iframe>, 0 for the page
+    };
+    StyleScope style_scope(const Document* doc);
+    void restyle_frame(Document& doc, IframeState& st, const MediaEnv& env, bool fresh = false);
+    using OldStyles = std::unordered_map<const Node*, ComputedStyle>;
+    using Recolored = std::unordered_map<const Node*, std::pair<Color, Color>>; // from, to
+    // After a restyle: starts and ends animations and transitions; true if children got other values from them
+    bool settle_animations(const StyleScope& at, const OldStyles& before, OldStyles& shown_before, std::vector<Node*>& roots, bool all, Recolored& recolored);
     // Lays out; what is in query containers gets the styles for their new sizes (CSS Containment 3)
     void layout_page();
     void layout_frame(Document& doc, IframeState& st, const MediaEnv& env);
@@ -485,14 +501,12 @@ private:
     bool can_keep_layout(const Node* n, const ComputedStyle& old_style, const ComputedStyle& new_style,
                          std::vector<const Node*>& repaint) const;
     bool repaint_in_place(const std::vector<const Node*>& nodes);
-    using Recolored = std::unordered_map<const Node*, std::pair<Color, Color>>; // from, to
-    void set_animated_color(const Node* n, Color color, Recolored& changed);
+    void set_animated_color(const Node* n, Color color, Recolored& changed, StyleMap& styles);
     bool recolor_boxes(const Recolored& changed);
-    bool show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st);
-    std::vector<BoxMove> _box_moves; // of this tick
-    void move_animated_boxes();
+    static bool show_effects(const Node* n, const ComputedStyle& old, const ComputedStyle& st, const LayoutBox& layout, std::vector<BoxMove>& moves);
+    void move_animated_boxes(const std::vector<BoxMove>& moves);
     ComputedStyle _old_effects; // kept for its memory
-    bool show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint);
+    bool show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint, std::vector<BoxMove>& moves);
     void paint_chrome(std::vector<DrawCmd>& dst);
     const Stylesheet* sheet_cache_get(const std::string& key);
     void sheet_cache_put(const std::string& key, Stylesheet sheet);
@@ -606,17 +620,32 @@ private:
     void forget_script_animations(const Node* n);
     const AnimationStyle& times_of(const AnimatedPart& part, const RunningAnimation& r) const;
     using KeyframesOfTrees = std::unordered_map<const Node*, std::unordered_map<std::string_view, const KeyframesRule*>>; // by host
-    const KeyframesRule* find_keyframes(const Node* n, const std::string& name, KeyframesOfTrees& trees) const;
+    const KeyframesRule* find_keyframes(const Node* n, const std::string& name, KeyframesOfTrees& trees, const StyleScope& at) const;
     bool is_animated(const Node* n, const ComputedStyle* st) const;
     ComputedStyle unanimated_style(const Node* n, const ComputedStyle& shown) const;
     AnimationMoment moment_of(const AnimatedPart& part, const RunningAnimation& r) const;
-    void sample_animations(AnimatedPart& part, ComputedStyle& st, float root_font) const;
-    float root_font_size() const;
+    void sample_animations(AnimatedPart& part, ComputedStyle& st, float root_font, const MediaEnv& env) const;
+    static float root_font_size(const StyleScope& at);
     void stop_animations(const Node* n);
     void note_animation_event(const Node* n, size_t part, const RunningAnimation& r, const char* type, double elapsed, double due);
     void note_animation_progress(const Node* n, size_t part_index, const AnimatedPart& part, RunningAnimation& r);
-    bool update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored);
-    std::vector<Node*> update_animations(const std::vector<Node*>& roots, Recolored& recolored);
+    bool update_animations_of(const Node* n, ComputedStyle& st, KeyframesOfTrees& keyframes, Recolored& recolored, const StyleScope& at);
+    std::vector<Node*> update_animations(const std::vector<Node*>& roots, Recolored& recolored, const StyleScope& at);
+    // What a step of the time changes in one document
+    struct AnimationTick {
+        StyleScope at;
+        float root_font = 16.0f;
+        bool  changed = false, svg_changed = false, keep_layout = false;
+        std::vector<const Node*> repaint;
+        std::vector<BoxMove> moves;
+        Recolored recolored;
+    };
+    AnimationTick& tick_of(std::vector<AnimationTick>& ticks, const Document* doc);
+    void show_animated(AnimationTick& tick, const Node* n, const ComputedStyle& old, ComputedStyle& st);
+    void show_animated_effects(AnimationTick& tick, const Node* n, const ComputedStyle& st);
+    void show_animated_svg(AnimationTick& tick, const Node* n, const ComputedStyle& old, const ComputedStyle& st);
+    bool finish_ticks(std::vector<AnimationTick>& ticks);
+    bool is_near_view(const Node* n) const;
     void restyle_children(const Node* n);
     bool tick_css_animations(float dt_sec);
     // What moves to a new value, by field of the style
@@ -630,15 +659,15 @@ private:
         bool   told = false;    // that it started
     };
     using ElementTransitions = std::map<size_t, RunningTransition>;
-    void update_transitions_of(const Node* n, const ComputedStyle& before, std::unordered_map<const Node*, ComputedStyle>& shown_before, Recolored& recolored,
-                               std::vector<const Node*>& inheriting);
+    void update_transitions_of(const Node* n, const ComputedStyle& before, OldStyles& shown_before, Recolored& recolored,
+                               std::vector<const Node*>& inheriting, const StyleScope& at);
     void note_transition_event(const Node* n, size_t field, const char* type, double elapsed, double due);
     bool is_in_transition(const Node* n, std::string_view property) const;
-    void show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font) const;
+    void show_transitions(ComputedStyle& st, const ElementTransitions& running, float root_font, const MediaEnv& env) const;
     void send_animation_events();
     // Elements inside an <svg> have no box: the picture around them is drawn again
-    bool is_svg_part(const Node* n) const;
-    void note_svg_values(const Node* n);
+    static bool is_svg_part(const Node* n, const StyleMap& styles);
+    void note_svg_values(const Node* n, const StyleMap& styles);
     bool mark_svg(const Node* n);
     bool draw_marked_svgs();
     void pass_load_time(double ms, int64_t budget_ms = 0);
@@ -817,6 +846,7 @@ private:
         bool scroll_to_fragment = false;     // at the next layout
         float scroll_y = 0.0f;
         float window_scroll_y = 0.0f;        // what its script knows
+        bool animated = false;               // only its animations went on since it was drawn
         float max_scroll_y() const;
         std::shared_ptr<Document> doc_keepalive;
         std::shared_ptr<DocumentParser> parser; // while its markup is read

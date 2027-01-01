@@ -3092,9 +3092,7 @@ void Browser::layout_frame(Document& doc, IframeState& st, const MediaEnv& env) 
     st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
     bool fresh = false;
     for (size_t round = 0; st.layout && update_containers(doc, *st.layout, fresh) && round <= doc.containers.size(); ++round) {
-        if (doc.dirty_style) st.styles = compute_styles(doc, st.sheets, env, &st.rule_cache);
-        else update_styles(doc, st.sheets, env, st.styles, &st.rule_cache);
-        doc.dirty_style = doc.has_subtree_dirty_style = false;
+        restyle_frame(doc, st, env, fresh);
         st.layout = compute_layout(doc, st.styles, _fonts, st.images, env.vw, env.vh);
     }
     _js.layout_changed();
@@ -5967,7 +5965,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     const StyleChange change = compare_styles(old_style, new_style);
     if (change == StyleChange::None) return true;
     if (!n->is_element()) return false;
-    if (is_svg_part(n)) {
+    if (is_svg_part(n, _styles)) {
         repaint.push_back(n);
         return true;
     }
@@ -6053,7 +6051,7 @@ bool Browser::repaint_in_place(const std::vector<const Node*>& nodes) {
         const auto it = _styles.find(n);
         if (it == _styles.end()) return false;
         const ComputedStyle& st = it->second;
-        if (is_svg_part(n)) {
+        if (is_svg_part(n, _styles)) {
             if (!mark_svg(n)) return false;
             continue;
         }
@@ -6145,31 +6143,7 @@ void Browser::recompute_styles() {
     }
 
     Recolored recolored;
-    std::vector<const Node*> inheriting; // parents whose children have to follow
-    for (const auto& [n, old_style] : before) update_transitions_of(n, old_style, shown_before, recolored, inheriting);
-    if (!inheriting.empty()) {
-        _doc->dirty_style = false;
-        for (const Node* n : inheriting) restyle_children(n);
-        std::vector<Node*> more;
-        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &more);
-        dirty_roots.insert(dirty_roots.end(), more.begin(), more.end());
-        need_layout = true;
-    }
-
-    // Animations; what children inherit from them takes another pass over the children
-    std::vector<Node*> restyled = dirty_roots;
-    for (bool all = !subtrees; !restyled.empty();) {
-        const std::vector<Node*> again = update_animations(restyled, recolored);
-        if (again.empty() || (all && restyled != dirty_roots)) break;
-        _doc->dirty_style = false;
-        for (const Node* n : again) restyle_children(n);
-        update_styles(*_doc, _author_sheets, media_env(), _styles, &_style_rule_cache, &restyled);
-        need_layout = true;
-        all = !restyled.empty() && restyled.front() == _doc->root.get();
-    }
-    for (const Node* n : std::vector<const Node*>(_svg_shown.begin(), _svg_shown.end())) note_svg_values(n);
-    for (const Node* n : _animated_nodes) note_svg_values(n);
-    for (const auto& t : _transitions) note_svg_values(t.first);
+    if (settle_animations(style_scope(_doc.get()), before, shown_before, dirty_roots, !subtrees, recolored)) need_layout = true;
     for (const auto& [n, old_style] : shown_before) {
         if (need_layout) break;
         const auto it = _styles.find(n);
@@ -6190,9 +6164,9 @@ void Browser::recompute_styles() {
 }
 
 // Sets a color that is not the computed one, also where the previous one was inherited, and lists the elements
-void Browser::set_animated_color(const Node* n, Color color, Recolored& changed) {
-    const auto it = _styles.find(n);
-    if (it == _styles.end() || color_eq(it->second.color, color)) return;
+void Browser::set_animated_color(const Node* n, Color color, Recolored& changed, StyleMap& styles) {
+    const auto it = styles.find(n);
+    if (it == styles.end() || color_eq(it->second.color, color)) return;
     const Color before = it->second.color;
     auto set_pseudo = [&](std::shared_ptr<ComputedStyle>& ps) {
         if (!ps || !color_eq(ps->color, before)) return;
@@ -6203,8 +6177,8 @@ void Browser::set_animated_color(const Node* n, Color color, Recolored& changed)
     while (!todo.empty()) {
         const Node* cur = todo.back();
         todo.pop_back();
-        const auto cit = _styles.find(cur);
-        if (cit == _styles.end() || !color_eq(cit->second.color, before)) continue;
+        const auto cit = styles.find(cur);
+        if (cit == styles.end() || !color_eq(cit->second.color, before)) continue;
         if (cur != n)
             if (is_in_transition(cur, "color")) continue;
         if (const auto an = cur != n ? _animations.find(cur) : _animations.end(); an != _animations.end())
@@ -6246,13 +6220,13 @@ bool Browser::recolor_boxes(const Recolored& changed) {
 }
 
 // Shows an animated opacity or background; false when that needs a layout
-bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint) {
+bool Browser::show_animated_style(const Node* n, const ComputedStyle& old_style, std::vector<const Node*>& repaint, std::vector<BoxMove>& moves) {
     const ComputedStyle& st = _styles.find(n)->second;
     if (!same_transform(old_style, st)) {
-        if (!show_effects(n, old_style, st)) return false;
+        if (!show_effects(n, old_style, st, *_layout, moves)) return false;
         ComputedStyle rest = old_style;
         copy_effects(rest, st);
-        return show_animated_style(n, rest, repaint);
+        return show_animated_style(n, rest, repaint, moves);
     }
     if (can_keep_layout(n, old_style, st, repaint)) return true;
     auto* box = const_cast<LayoutBox*>(_layout->find_box(n));
@@ -7050,9 +7024,7 @@ void Browser::flush_iframe_layout_if_dirty(Node* target_node) {
         if (!st.layout || st.styles.empty() || target_doc->needs_style_recompute() || target_doc->dirty_layout) {
             MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), iframe_node->id};
             if (st.styles.empty() || target_doc->needs_style_recompute()) {
-                st.styles = compute_styles(*target_doc, st.sheets, menv, &st.rule_cache);
-                target_doc->dirty_style = false;
-                target_doc->has_subtree_dirty_style = false;
+                restyle_frame(*target_doc, st, menv);
                 target_doc->dirty_layout = target_doc->resources_dirty = true;
             }
             if (!st.layout || target_doc->dirty_layout) {
@@ -7316,7 +7288,7 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
     sync_iframe_stylesheets(n, saved, deadline);
     {
         MediaEnv menv{static_cast<float>(saved.width), static_cast<float>(saved.height), _dpr, is_touch_device(), id};
-        saved.styles = compute_styles(*doc, saved.sheets, menv, &saved.rule_cache);
+        restyle_frame(*doc, saved, menv);
         layout_frame(*doc, saved, menv);
         report_truncated_layout(saved.layout.get());
         doc->dirty_style = false;
@@ -7429,18 +7401,19 @@ void Browser::lay_out_frame(Node& n, IframeState& st) {
     Document* sdoc = n.iframe_doc.get();
     const bool size_changed = fit_frame(n, st);
     if (sdoc->stylesheets_dirty || !st.sheets_synced) sync_iframe_stylesheets(&n, st, mono_ms() + 2000);
+    // Animations out of view wait for it, and for their end
+    const Node* outer = &n;
+    while (const Node* up = containing_frame(outer->owner_doc)) outer = up;
+    if (st.animated && n.media_image && !size_changed && !st.retry_truncated_layout && !sdoc->needs_style_recompute() && !sdoc->resources_dirty &&
+        (_has_active_animations || !_transitions.empty()) && !is_near_view(outer)) return;
+    st.animated = false;
     if (st.retry_truncated_layout) sdoc->dirty_layout = true;
     st.retry_truncated_layout = false;
     if (n.media_image && st.layout && !size_changed && !sdoc->needs_style_recompute() && !sdoc->dirty_layout && !sdoc->dirty_paint && !sdoc->resources_dirty) return;
     const MediaEnv menv{static_cast<float>(st.width), static_cast<float>(st.height), _dpr, is_touch_device(), n.id};
     if (st.styles.empty() || size_changed || sdoc->needs_style_recompute()) {
-        if (!st.styles.empty() && !size_changed && !sdoc->dirty_style && sdoc->has_subtree_dirty_style) {
-            update_styles(*sdoc, st.sheets, menv, st.styles, &st.rule_cache);
-        } else {
-            st.styles = compute_styles(*sdoc, st.sheets, menv, &st.rule_cache);
-            sdoc->dirty_style = false;
-            sdoc->has_subtree_dirty_style = false;
-        }
+        if (size_changed) sdoc->dirty_style = true;
+        restyle_frame(*sdoc, st, menv);
         sdoc->dirty_layout = sdoc->resources_dirty = true;
     }
     if (std::exchange(sdoc->resources_dirty, false)) collect_images(resource_scope(n.id));
@@ -7468,9 +7441,9 @@ void Browser::lay_out_frame(Node& n, IframeState& st) {
 
 void Browser::draw_frame(Node& n, IframeState& st) {
     Document* sdoc = n.iframe_doc.get();
-    if (!st.layout || (n.media_image && !sdoc->dirty_paint)) return;
+    if (!st.layout || (n.media_image && (st.animated || !sdoc->dirty_paint))) return;
     DisplayList sdl;
-    build_display_list(st.layout.get(), sdl, /*transparent_canvas=*/true);
+    build_display_list(st.layout.get(), sdl, /*transparent_canvas=*/true, &_fonts);
     st.sw.resize(st.width, st.height);
     st.sw.render(sdl, _fonts, st.scroll_y);
     auto img = std::make_shared<Image>();
