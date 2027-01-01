@@ -441,6 +441,8 @@ private:
     void collect_frames(FrameHost& host, int64_t deadline, bool allow_remote);
     bool start_frame(PendingFrame& item, int64_t deadline, bool allow_remote);
     bool start_script_frame(PendingFrame& item, int64_t deadline, bool allow_remote);
+    void become_interactive(uint32_t frame, const Document* doc);
+    void dispatch_content_loaded(uint32_t frame, const Document* doc);
     void finish_frame(const FrameHost& host);
     Node* shown_frame(uint32_t id, const Document* doc) const;
     bool shown_around(uint32_t frame, const Url& url) const;

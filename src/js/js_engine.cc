@@ -9779,21 +9779,6 @@ R"JS(
     _frameListeners.set(d, () => { for (const [type, list] of iListeners) for (const entry of list.slice()) own.removeEventListener(type, entry.fn, entry.capture); });
     const _capture = (opts) => !!(opts && typeof opts === "object" ? opts.capture : opts);
     const _iPassive = (k) => k === 'wheel' || k === 'mousewheel' || k === 'touchstart' || k === 'touchmove'; // by default
-    const _iPerfNowBase = () => (G.performance && G.performance.now) ? G.performance.now() : 0;
-    const _iOrigin = _iPerfNowBase();
-    const _iPerf = {
-      get timeOrigin() { return ((G.performance && G.performance.timeOrigin) || Date.now()) + _iOrigin; },
-      now() { return Math.max(0, _iPerfNowBase() - _iOrigin); },
-      mark(n, o) { return G.performance ? G.performance.mark(n, o) : undefined; },
-      measure(n, s, e) { return G.performance ? G.performance.measure(n, s, e) : undefined; },
-      getEntries() { return G.performance ? G.performance.getEntries() : []; },
-      getEntriesByName(n, t) { return G.performance ? G.performance.getEntriesByName(n, t) : []; },
-      getEntriesByType(t) { return G.performance ? G.performance.getEntriesByType(t) : []; },
-      clearMarks(n) { if (G.performance) G.performance.clearMarks(n); },
-      clearMeasures(n) { if (G.performance) G.performance.clearMeasures(n); },
-      get timing() { return G.performance ? G.performance.timing : {}; },
-      get navigation() { return G.performance ? G.performance.navigation : {}; }
-    };
     const iCe = new CustomElementRegistry(d);
     d._brwsr_ce_registry = iCe;
     const docId = _nodeId(d);
@@ -9810,7 +9795,7 @@ R"JS(
       document: d,
       location: ilocObj,
       history: iHist,
-      performance: _iPerf,
+      performance: null,
       customElements: iCe,
       setTimeout(cb, delay) {
         const args = [];
@@ -9841,7 +9826,7 @@ R"JS(
         if (typeof cb !== 'function') return 0;
         const wrapped = _job(cb);
         const hostRaf = _H.__brwsr_host_raf;
-        return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(_iPerf.now())), true);
+        return _H.__brwsr_frame_job(iframe, hostRaf(() => wrapped(line.now())), true);
       },
       cancelAnimationFrame(id) { return _sys.cancelAnimationFrame(id); },
       parent: G,
@@ -9929,6 +9914,9 @@ R"JS(
       }
     };
     own._brwsr_own = own;
+    const line = new _Timeline(own, _clockNow());
+    _frameLines.set(own, line);
+    own.performance = _newPerformance(line);
     const child = (prop) => _windowChild(_windowNumber(iframe), prop), isIndex = (prop) => typeof prop === 'string' && /^(?:0|[1-9]\d*)$/.test(prop);
     const replaceable = (name, get, enumerable) => Object.defineProperty(own, name, {
       get, set(value) { Object.defineProperty(own, name, { value, writable: true, enumerable, configurable: true }); }, enumerable, configurable: true });
@@ -10126,15 +10114,73 @@ R"JS(
   G.matchMedia = function matchMedia(query) { return new MediaQueryList(_mediaLists, String(query)); };
 
   // --- performance: User Timing 3, Performance Timeline and Navigation Timing 2 ---
-  const _perfNow = G.performance.now.bind(G.performance);
-  const _timeOrigin = Date.now() - _perfNow();
-  const _perfEntries = [], _perfObservers = new Set();
+  const _clockNow = G.performance.now.bind(G.performance);
+  const _timeOrigin = Date.now() - _clockNow();
   const _perfError = (name, text) => new G.DOMException(text, name);
-  const _entryValues = new WeakMap();
-  class PerformanceEntry {
-    constructor(name, entryType, startTime, duration) {
-      _entryValues.set(this, { name: String(name || ''), entryType: String(entryType || ''), startTime: Number(startTime) || 0, duration: Number(duration) || 0 });
+  const _pageSteps = ['domInteractive', 'domContentLoadedEventStart', 'domContentLoadedEventEnd', 'domComplete', 'loadEventStart', 'loadEventEnd'];
+  // What the performance object of a window shows. Times are in ms from `start` on the clock of the page; a step at 0 has not happened
+  class _Timeline {
+    constructor(win, start) {
+      this.win = win; this.start = start; this.origin = _timeOrigin + start;
+      this.entries = []; this.observers = new Set(); this.steps = {}; this.navType = 0; this.navEntry = null;
+      for (const k of _pageSteps) this.steps[k] = 0;
     }
+    now() { return Math.max(0, _clockNow() - this.start); }
+    queue(entry) {
+      for (const obs of this.observers) if (obs._types.has(entry.entryType)) obs._record(entry);
+    }
+    add(entry) {
+      this.entries.push(entry);
+      this.queue(entry);
+      return entry;
+    }
+    navigation() {
+      if (!this.navEntry && !_H.__brwsr_worker_port) {
+        const v = { name: String(this.win.location.href), entryType: 'navigation', startTime: 0, duration: 0 };
+        for (const k of _fetchSteps) v[k] = 0; // all of it was over when the clock of the page started
+        Object.assign(v, { initiatorType: 'navigation', nextHopProtocol: '', serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[this.navType], redirectCount: 0 }, this.steps);
+        this.entries.unshift(this.navEntry = _newEntry(PerformanceNavigationTiming, v));
+      }
+      return this.navEntry;
+    }
+    find(fits) {
+      this.navigation();
+      return this.entries.filter(fits).sort((a, b) => a.startTime - b.startTime);
+    }
+    clear(type, name) {
+      name = name === undefined ? undefined : String(name);
+      this.entries = this.entries.filter((e) => e.entryType !== type || (name !== undefined && e.name !== name));
+    }
+    step(name) {
+      const type = _navTypes.indexOf(name);
+      if (type >= 0) {
+        this.navType = type;
+        return;
+      }
+      if (name.endsWith('paint')) return void this.add(_newEntry(PerformancePaintTiming, { name, entryType: 'paint', startTime: this.now(), duration: 0 }));
+      const entry = this.navigation(), v = _entryValues.get(entry);
+      this.steps[name] = v[name] = Math.max(this.now(), Number.MIN_VALUE);
+      if (name !== 'loadEventEnd') return;
+      v.duration = v.loadEventEnd;
+      this.queue(entry);
+    }
+  }
+  const _pageLine = new _Timeline(G, 0), _frameLines = new WeakMap(); // global object of a frame -> its timeline
+  const _lineHere = () => _frameLines.get(_H.__brwsr_frame_global()) || _pageLine;
+  const _lineOf = (o) => {
+    const line = o._line;
+    if (!line) throw new TypeError('Illegal invocation');
+    return line;
+  };
+
+  const _entryValues = new WeakMap(), _makesEntry = {};
+  const _newEntry = (C, values) => {
+    const entry = new C(_makesEntry);
+    _entryValues.set(entry, values);
+    return entry;
+  };
+  class PerformanceEntry {
+    constructor(key) { if (key !== _makesEntry) throw new TypeError('Illegal constructor'); }
     toJSON() { return Object.assign({}, _entryValues.get(this)); }
   }
   const _entryProps = (C, names) => {
@@ -10144,51 +10190,52 @@ R"JS(
     });
   };
   _entryProps(PerformanceEntry, ['name', 'entryType', 'startTime', 'duration']);
-  // When a step of the load happened, in ms from the time origin; 0: not yet
-  const _pageSteps = { domInteractive: 0, domContentLoadedEventStart: 0, domContentLoadedEventEnd: 0, domComplete: 0, loadEventStart: 0, loadEventEnd: 0 };
   const _beforePage = ['fetchStart', 'domainLookupStart', 'domainLookupEnd', 'connectStart', 'connectEnd', 'requestStart', 'responseStart', 'responseEnd'];
   const _navTypes = ['navigate', 'reload', 'back_forward'];
-  let _navType = 0;
   class PerformanceTiming {
     toJSON() { const o = {}; for (const k in this) if (k !== 'toJSON') o[k] = this[k]; return o; }
   }
-  const _atStep = (name, get) => Object.defineProperty(PerformanceTiming.prototype, name, { get, enumerable: true, configurable: true });
-  const _navStart = Math.floor(_timeOrigin);
-  for (const k of ['navigationStart', ..._beforePage, 'domLoading']) _atStep(k, () => _navStart);
+  const _atStep = (name, get) => Object.defineProperty(PerformanceTiming.prototype, name, { get() { return get(_lineOf(this)); }, enumerable: true, configurable: true });
+  for (const k of ['navigationStart', ..._beforePage, 'domLoading']) _atStep(k, (line) => Math.floor(line.origin));
   for (const k of ['unloadEventStart', 'unloadEventEnd', 'redirectStart', 'redirectEnd', 'secureConnectionStart']) _atStep(k, () => 0);
-  for (const k in _pageSteps) _atStep(k, () => _pageSteps[k] && Math.floor(_timeOrigin + _pageSteps[k]));
+  for (const k of _pageSteps) _atStep(k, (line) => line.steps[k] && Math.floor(line.origin + line.steps[k]));
   class PerformanceNavigation {
-    get type() { return _navType; }
+    get type() { return _lineOf(this).navType; }
     get redirectCount() { return 0; }
-    toJSON() { return { type: _navType, redirectCount: 0 }; }
+    toJSON() { return { type: this.type, redirectCount: 0 }; }
   }
   Object.assign(PerformanceNavigation, { TYPE_NAVIGATE: 0, TYPE_RELOAD: 1, TYPE_BACK_FORWARD: 2, TYPE_RESERVED: 255 });
+  const _isStep = (name) => !_H.__brwsr_worker_port && name in PerformanceTiming.prototype && name !== 'toJSON' && name !== 'constructor';
 
   // A mark by its name, a step of PerformanceTiming, or a time
-  const _markTime = (mark) => {
+  const _markTime = (line, mark) => {
     if (typeof mark !== 'string') {
       const t = Number(mark);
       if (!isFinite(t)) throw new TypeError('The time is not a finite number.');
       if (t < 0) throw new TypeError("'" + t + "' is a negative time.");
       return t;
     }
-    if (!_H.__brwsr_worker_port && mark in PerformanceTiming.prototype && mark !== 'toJSON' && mark !== 'constructor') {
+    if (_isStep(mark)) {
       if (mark === 'navigationStart') return 0;
-      const t = _perfTiming[mark];
+      const t = line.win.performance.timing[mark];
       if (!t) throw _perfError('InvalidAccessError', "'" + mark + "' has not happened yet.");
-      return t - _navStart;
+      return t - Math.floor(line.origin);
     }
-    for (let i = _perfEntries.length - 1; i >= 0; i--) if (_perfEntries[i].entryType === 'mark' && _perfEntries[i].name === mark) return _perfEntries[i].startTime;
+    for (let i = line.entries.length - 1; i >= 0; i--) if (line.entries[i].entryType === 'mark' && line.entries[i].name === mark) return line.entries[i].startTime;
     throw _perfError('SyntaxError', "The mark '" + mark + "' does not exist.");
   };
   const _detail = (o) => o && o.detail !== undefined && o.detail !== null ? G.structuredClone(o.detail) : null;
+  const _markValues = (line, args) => {
+    if (args.length === 0) throw new TypeError('1 argument required, but only 0 present.');
+    const name = String(args[0]), options = args[1];
+    if (_isStep(name)) throw _perfError('SyntaxError', "'" + name + "' is a name of PerformanceTiming.");
+    const time = options ? options.startTime : undefined;
+    return { name, entryType: 'mark', startTime: time !== undefined ? _markTime(line, Number(time)) : line.now(), duration: 0, detail: _detail(options) };
+  };
   class PerformanceMark extends PerformanceEntry {
     constructor(name, options) {
-      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
-      name = String(name);
-      if (!_H.__brwsr_worker_port && name in PerformanceTiming.prototype && name !== 'toJSON' && name !== 'constructor') throw _perfError('SyntaxError', "'" + name + "' is a name of PerformanceTiming.");
-      super(name, 'mark', options && options.startTime !== undefined ? _markTime(Number(options.startTime)) : _perfNow(), 0);
-      _entryValues.get(this).detail = _detail(options);
+      super(_makesEntry);
+      if (name !== _makesEntry) _entryValues.set(this, _markValues(_lineHere(), arguments));
     }
   }
   class PerformanceMeasure extends PerformanceEntry {}
@@ -10196,63 +10243,26 @@ R"JS(
   _entryProps(PerformanceMeasure, ['detail']);
   class PerformancePaintTiming extends PerformanceEntry {}
   class PerformanceResourceTiming extends PerformanceEntry {}
-  class PerformanceNavigationTiming extends PerformanceResourceTiming {
-    constructor() {
-      super(G.location ? String(G.location.href) : '', 'navigation', 0, 0);
-      const v = _entryValues.get(this);
-      for (const k of _fetchSteps) v[k] = 0; // all of it was over when the clock of the page started
-      Object.assign(v, { initiatorType: 'navigation', nextHopProtocol: '', serverTiming: [], unloadEventStart: 0, unloadEventEnd: 0, type: _navTypes[_navType], redirectCount: 0 }, _pageSteps);
-    }
-  }
+  class PerformanceNavigationTiming extends PerformanceResourceTiming {}
   const _fetchSteps = ['workerStart', 'redirectStart', 'redirectEnd', 'secureConnectionStart', ..._beforePage, 'transferSize', 'encodedBodySize', 'decodedBodySize'];
   _entryProps(PerformanceResourceTiming, ['initiatorType', 'nextHopProtocol', 'serverTiming', ..._fetchSteps]);
-  _entryProps(PerformanceNavigationTiming, ['unloadEventStart', 'unloadEventEnd', 'type', 'redirectCount', ...Object.keys(_pageSteps)]);
-  const _queueEntry = (entry) => {
-    for (const obs of _perfObservers) if (obs._types.has(entry.entryType)) obs._record(entry);
-  };
-  const _addEntry = (entry) => {
-    _perfEntries.push(entry);
-    _queueEntry(entry);
-    return entry;
-  };
-  let _navEntry = null;
-  const _navigation = () => {
-    if (!_navEntry && !_H.__brwsr_worker_port) _perfEntries.unshift(_navEntry = new PerformanceNavigationTiming());
-    return _navEntry;
-  };
-  _H.__brwsr_page_step = function(name) {
-    const type = _navTypes.indexOf(name);
-    if (type >= 0) {
-      _navType = type;
-      return;
-    }
-    if (name.endsWith('paint')) return void _addEntry(new PerformancePaintTiming(name, 'paint', _perfNow(), 0));
-    const entry = _navigation(), v = _entryValues.get(entry);
-    _pageSteps[name] = v[name] = Math.max(_perfNow(), Number.MIN_VALUE);
-    if (name !== 'loadEventEnd') return;
-    v.duration = v.loadEventEnd;
-    _queueEntry(entry);
-  };
-  const _timeline = (fits) => {
-    _navigation();
-    return _perfEntries.filter(fits).sort((a, b) => a.startTime - b.startTime);
-  };
-  const _clearEntries = (type, name) => {
-    name = name === undefined ? undefined : String(name);
-    const keep = _perfEntries.filter((e) => e.entryType !== type || (name !== undefined && e.name !== name));
-    _perfEntries.length = 0;
-    for (const e of keep) _perfEntries.push(e);
+  _entryProps(PerformanceNavigationTiming, ['unloadEventStart', 'unloadEventEnd', 'type', 'redirectCount', ..._pageSteps]);
+  _H.__brwsr_page_step = (name, iframe) => {
+    const frame = iframe && _iframeState.get(iframe);
+    if (!iframe) _pageLine.step(name);
+    else if (frame) _frameLines.get(frame.own).step(name);
   };
   class Performance extends G.EventTarget {
-    getEntries() { return _timeline(() => true); }
-    getEntriesByType(t) { t = String(t); return _timeline((e) => e.entryType === t); }
-    getEntriesByName(n, t) { n = String(n); return _timeline((e) => e.name === n && (t === undefined || e.entryType === String(t))); }
+    getEntries() { return _lineOf(this).find(() => true); }
+    getEntriesByType(t) { t = String(t); return _lineOf(this).find((e) => e.entryType === t); }
+    getEntriesByName(n, t) { n = String(n); return _lineOf(this).find((e) => e.name === n && (t === undefined || e.entryType === String(t))); }
     mark(name, options) {
-      if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
-      return _addEntry(new PerformanceMark(name, options));
+      const line = _lineOf(this);
+      return line.add(_newEntry(PerformanceMark, _markValues(line, arguments)));
     }
     measure(name, start, end) {
       if (arguments.length === 0) throw new TypeError('1 argument required, but only 0 present.');
+      const line = _lineOf(this), time = (mark) => _markTime(line, mark);
       const o = start !== null && typeof start === 'object' ? start : null, has = (k) => o && o[k] !== undefined;
       const options = has('start') || has('end') || has('duration') || has('detail');
       if (options) {
@@ -10260,26 +10270,29 @@ R"JS(
         if (!has('start') && !has('end')) throw new TypeError('A start or an end is needed.');
         if (has('start') && has('end') && has('duration')) throw new TypeError('A start, an end and a duration do not go together.');
       }
-      const to = end !== undefined ? _markTime(end) : options && has('end') ? _markTime(o.end)
-        : options && has('start') && has('duration') ? _markTime(o.start) + _markTime(Number(o.duration)) : _perfNow();
-      const from = options ? (has('start') ? _markTime(o.start) : has('duration') ? to - _markTime(Number(o.duration)) : 0)
-        : start !== undefined && start !== null && !o ? _markTime(start) : 0;
-      const entry = new PerformanceMeasure(name, 'measure', from, to - from);
-      _entryValues.get(entry).detail = options ? _detail(o) : null;
-      return _addEntry(entry);
+      const to = end !== undefined ? time(end) : options && has('end') ? time(o.end)
+        : options && has('start') && has('duration') ? time(o.start) + time(Number(o.duration)) : line.now();
+      const from = options ? (has('start') ? time(o.start) : has('duration') ? to - time(Number(o.duration)) : 0)
+        : start !== undefined && start !== null && !o ? time(start) : 0;
+      return line.add(_newEntry(PerformanceMeasure, { name: String(name), entryType: 'measure', startTime: from, duration: to - from, detail: options ? _detail(o) : null }));
     }
-    clearMarks(name) { _clearEntries('mark', name); }
-    clearMeasures(name) { _clearEntries('measure', name); }
+    clearMarks(name) { _lineOf(this).clear('mark', name); }
+    clearMeasures(name) { _lineOf(this).clear('measure', name); }
     setResourceTimingBufferSize() {}
     clearResourceTimings() {}
-    get timeOrigin() { return _timeOrigin; }
-    now() { return _perfNow(); }
-    toJSON() { return _H.__brwsr_worker_port ? { timeOrigin: _timeOrigin } : { timeOrigin: _timeOrigin, timing: _perfTiming.toJSON(), navigation: _perfNavigation.toJSON() }; }
+    get timeOrigin() { return _lineOf(this).origin; }
+    now() { return this === _perf ? _clockNow() : _lineOf(this).now(); }
+    toJSON() { return _H.__brwsr_worker_port ? { timeOrigin: this.timeOrigin } : { timeOrigin: this.timeOrigin, timing: this.timing.toJSON(), navigation: this.navigation.toJSON() }; }
   }
-  const _perfTiming = new PerformanceTiming(), _perfNavigation = new PerformanceNavigation();
-  const _perf = Object.create(Performance.prototype);
-  if (!_H.__brwsr_worker_port) for (const [name, value] of [['timing', _perfTiming], ['navigation', _perfNavigation]])
-    Object.defineProperty(Performance.prototype, name, { get() { return value; }, enumerable: true, configurable: true });
+  const _newPerformance = (line) => {
+    const make = (C) => { const o = Object.create(C.prototype); o._line = line; return o; };
+    const perf = make(Performance);
+    perf._timing = make(PerformanceTiming); perf._navigation = make(PerformanceNavigation);
+    return perf;
+  };
+  if (!_H.__brwsr_worker_port) for (const [name, get] of [['timing', function() { _lineOf(this); return this._timing; }], ['navigation', function() { _lineOf(this); return this._navigation; }]])
+    Object.defineProperty(Performance.prototype, name, { get, enumerable: true, configurable: true });
+  const _perf = _newPerformance(_pageLine);
   class PerformanceObserverEntryList {
     #entries;
     constructor(entries) { this.#entries = entries; }
@@ -10297,6 +10310,7 @@ R"JS(
       if (typeof cb !== 'function') throw new TypeError('PerformanceObserver needs a callback function');
       this.#cb = _bindContext(cb);
       this._types = new Set();
+      this._line = _lineHere();
     }
     static get supportedEntryTypes() { return _observable; }
     _record(entry) {
@@ -10320,11 +10334,12 @@ R"JS(
       if (types.length === 0) return;
       if (many) this._types = new Set(types);
       else this._types.add(types[0]);
-      _perfObservers.add(this);
-      if (one && o.buffered) for (const e of _timeline((e) => e.entryType === types[0] && (e !== _navEntry || e.loadEventEnd > 0))) this._record(e);
+      const line = this._line;
+      line.observers.add(this);
+      if (one && o.buffered) for (const e of line.find((e) => e.entryType === types[0] && (e !== line.navEntry || e.loadEventEnd > 0))) this._record(e);
     }
     disconnect() {
-      _perfObservers.delete(this);
+      this._line.observers.delete(this);
       this._types.clear();
       this.#records = [];
     }
@@ -27342,13 +27357,18 @@ void JsEngine::form_was_reset(Node* form) {
     });
 }
 
-void JsEngine::page_step(std::string_view step) {
-    host_call(_impl->runtimes.page(), 1000.0, false, [&](DomBridge& br, JSRuntime& rt) {
-        JSVal roots[2] = {get_hook(&br, &rt, "__brwsr_page_step"), JS_UNDEF};
-        GcFrame gf{rt.gcTop, roots, 2};
+void JsEngine::page_step(std::string_view step, Node* iframe) {
+    if (iframe && !iframe->iframe_doc) return;
+    const auto state = iframe ? _impl->of(iframe->iframe_doc->root.get()) : _impl->runtimes.page();
+    if (!state || !state->rt) return;
+    if (iframe && state->bridge.doc == iframe->iframe_doc.get()) iframe = nullptr; // the page of its own runtime
+    host_call(state, 1000.0, false, [&](DomBridge& br, JSRuntime& rt) {
+        JSVal roots[3] = {get_hook(&br, &rt, "__brwsr_page_step"), JS_UNDEF, JS_UNDEF};
+        GcFrame gf{rt.gcTop, roots, 3};
         rt.gcTop = &gf;
         roots[1] = fromPtr(TAG_STR, rt.newString(step));
-        if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 1);
+        if (iframe) roots[2] = wrap_node(&br, iframe);
+        if (isTag(roots[0], TAG_FUNC)) rt.call(roots[0], rt.globalThisVal, &roots[1], 2);
         rt.gcTop = gf.prev;
         return true;
     });
@@ -28224,7 +28244,7 @@ void JsEngine::begin_drag_session(const Node*, std::string_view, std::string_vie
 bool JsEngine::dispatch_drag_event(Node*, std::string_view, const DomPointerEvent&) { return true; }
 void JsEngine::end_drag_session() {}
 bool JsEngine::dispatch_window_event(std::string_view) { return false; }
-void JsEngine::page_step(std::string_view) {}
+void JsEngine::page_step(std::string_view, Node*) {}
 void JsEngine::form_was_reset(Node*) {}
 void JsEngine::close_dialog_of(Node*, Node*) {}
 void JsEngine::field_selected(Node*, bool) {}

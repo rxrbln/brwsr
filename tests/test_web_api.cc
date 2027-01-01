@@ -561,6 +561,32 @@ ob.observe({ type: 'mark', buffered: true }); P.mark('c'); P.measure('no'); ob.o
                "0,0,toJSON+name+entryType+startTime+duration,true,navigate,navigation,TypeError"));
 }
 
+// HR Time 5: each window has its own clock and timeline
+void test_performance_of_frames() {
+    brwsr::Browser b(400, 300, true);
+    b.load_html("<!doctype html><body><script>var seen = [], from = []; new PerformanceObserver((l) => l.getEntries().forEach((e) => seen.push('page ' + e.name))).observe({ type: 'mark' }); performance.mark('outer');</script>"
+                "<iframe id=f srcdoc=\"<script>new PerformanceObserver((l) => l.getEntries().forEach((e) => parent.seen.push('frame ' + e.name))).observe({ entryTypes: ['mark', 'navigation'] });"
+                "parent.from.push(performance.now() < parent.performance.now(), performance.mark('inner') instanceof PerformanceMark, new PerformanceMark('x').startTime <= performance.now(), performance.measure('m', 'inner').startTime >= 0);</script>\"></iframe>",
+                brwsr::Url::parse("https://example.com/app/"));
+    for (int i = 0; i < 4; ++i) b.tick_frame(false, 0.02f);
+    const auto is = [&](const char* code, const std::string& want) {
+        std::string res, err;
+        if (!b.js_engine().eval(code, &res, &err)) res = "error: " + err;
+        if (res != want) std::fprintf(stderr, "  got:  %s\n  want: %s\n", res.c_str(), want.c_str());
+        return res == want;
+    };
+    CHECK(is("var P = performance, F = f.contentWindow.performance, names = (p) => p.getEntries().filter((e) => e.entryType !== 'paint').map((e) => e.entryType + ' ' + e.name).join(); from.join()", "true,true,true,true"));
+    CHECK(is("names(P)", "navigation https://example.com/app/,mark outer"));
+    CHECK(is("names(F)", "navigation about:srcdoc,mark inner,measure m"));
+    CHECK(is("seen.sort().join()", "frame about:srcdoc,frame inner,page outer"));
+    CHECK(is("[F instanceof Performance, F.timeOrigin > P.timeOrigin, Math.abs(F.timeOrigin + F.now() - P.timeOrigin - P.now()) < 50, F.timing !== P.timing, F.timing.navigationStart >= P.timing.navigationStart].join()", "true,true,true,true,true"));
+    CHECK(is("var n = F.getEntriesByType('navigation')[0]; [n.domInteractive > 0, n.domInteractive <= n.domContentLoadedEventStart, n.domContentLoadedEventStart <= n.domContentLoadedEventEnd, n.domContentLoadedEventEnd <= n.domComplete,"
+             "n.domComplete <= n.loadEventStart, n.loadEventStart <= n.loadEventEnd, n.duration === n.loadEventEnd, F.timing.loadEventEnd >= F.timing.domInteractive].join()", "true,true,true,true,true,true,true,true"));
+    CHECK(is("F.clearMarks(); [F.getEntriesByType('mark').length, P.getEntriesByType('mark').length].join()", "0,1"));
+    CHECK(is("[() => new PerformanceEntry('a', 'b'), () => new PerformanceNavigationTiming(), () => Performance.prototype.now.call({}), () => Performance.prototype.timeOrigin].map((f) => { try { f(); return 'none'; } catch (e) { return e.name; } }).join()",
+             "TypeError,TypeError,TypeError,TypeError"));
+}
+
 // Paint Timing 4.1: a background is a paint, a text is content
 void test_paint_entries() {
     brwsr::Browser b(400, 300, true);
@@ -1346,6 +1372,7 @@ void run_web_api_tests() {
     test_svg_names();
     test_attribute_and_text_nodes();
     test_performance();
+    test_performance_of_frames();
     test_dynamic_import();
     test_element_internals();
     test_paint_entries();

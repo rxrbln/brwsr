@@ -5486,10 +5486,11 @@ bool Browser::run_opened_document(uint32_t frame_id, int64_t deadline_ms) {
     }
     (frame_id ? _iframes.at(frame_id).parser : _parser).reset();
     const auto shown = [&] { return !frame_id || shown_frame(frame_id, inner.get()); };
-    if (frame_id) _js.set_ready_state(shown_frame(frame_id, inner.get()), "interactive");
+    if (frame_id) become_interactive(frame_id, inner.get());
     else end_parsing();
     if (shown()) run(false);
-    if (shown()) _js.dispatch_event(doc.root.get(), "DOMContentLoaded");
+    if (shown() && frame_id) dispatch_content_loaded(frame_id, inner.get());
+    else if (shown()) _js.dispatch_event(doc.root.get(), "DOMContentLoaded");
     return shown();
 }
 
@@ -7775,9 +7776,9 @@ bool Browser::start_frame(PendingFrame& item, int64_t deadline, bool allow_remot
 
     const int64_t script_deadline = item.need_fetch ? deadline : mono_ms() + kPerIframeScriptBudgetMs;
     run_frame_markup(id, script_deadline, allow_remote || !item.need_fetch);
-    if (Node* shown = shown_frame(id, doc.get())) _js.set_ready_state(shown, "interactive");
+    become_interactive(id, doc.get());
     run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
-    if (shown_frame(id, doc.get())) _js.dispatch_event(doc->root.get(), "DOMContentLoaded");
+    dispatch_content_loaded(id, doc.get());
     run_iframe_scripts(id, script_deadline, allow_remote || !item.need_fetch);
     return shown_frame(id, doc.get());
 }
@@ -7788,9 +7789,23 @@ Node* Browser::shown_frame(uint32_t id, const Document* doc) const {
     return n && n->iframe_doc.get() == doc && doc->root && _iframes.count(id) && in_page(*n) ? n : nullptr;
 }
 
+void Browser::become_interactive(uint32_t frame, const Document* doc) {
+    if (Node* n = shown_frame(frame, doc)) _js.page_step("domInteractive", n), _js.set_ready_state(n, "interactive");
+}
+
+void Browser::dispatch_content_loaded(uint32_t frame, const Document* doc) {
+    Node* n = shown_frame(frame, doc);
+    if (!n) return;
+    _js.page_step("domContentLoadedEventStart", n);
+    _js.dispatch_event(doc->root.get(), "DOMContentLoaded");
+    if ((n = shown_frame(frame, doc))) _js.page_step("domContentLoadedEventEnd", n);
+}
+
 void Browser::finish_frame(const FrameHost& host) {
-    if (Node* n = shown_frame(host.frame, host.doc.get())) _js.set_ready_state(n, "complete");
-    if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_iframe_window_event(n, "load");
+    const auto shown = [&] { return shown_frame(host.frame, host.doc.get()); };
+    if (Node* n = shown()) _js.page_step("domComplete", n), _js.set_ready_state(n, "complete");
+    if (Node* n = shown()) _js.page_step("loadEventStart", n), _js.dispatch_iframe_window_event(n, "load");
+    if (Node* n = shown()) _js.page_step("loadEventEnd", n);
     if (Node* n = shown_frame(host.frame, host.doc.get())) _js.dispatch_event(n, "load");
     // Drawn again with what the scripts did
     if (Node* n = shown_frame(host.frame, host.doc.get())) {
