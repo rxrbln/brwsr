@@ -85,6 +85,212 @@ mr=x,y
 matrix=0,-0.167,-0.5,0,1,0.333
 )_";
 
+// Different: numbers as text have all digits, a character outside of the BMP counts once (XPath 1.0, 4.2), sets without an order come in that of the document; our XML parser drops instructions and has CDATA as text
+constexpr const char* k_xpath = R"_(<!doctype html><html lang=en><head><meta charset=utf-8><title>T</title></head><body><div id=a class="x y"><p id=p1>One <b>two</b></p><p id=p2 title=t>Three<!--c--></p><svg id=sv viewBox="0 0 1 1"><g id=gg /></svg></div><ul id=u><li>1</li><li class=k>2</li><li>3</li><li>x</li></ul><a id=l href="/q?a=1">  Link   text </a>
+<script>var lines = [], said = l => lines.push(...String(l).split('\n'))</script>
+<script>
+const D=document,show=n=>n===null?'null':n.nodeType===2?'@'+n.name:n.nodeType===3?'"'+n.data.trim()+'"':n.nodeType===9?'doc':n.nodeType===8?'<!'+n.data:n.localName+(n.id?'#'+n.id:'');
+const ev=(x,c=D,r=null,t=0)=>{try{const v=D.evaluate(x,c,r,t);switch(v.resultType){case 1:return 'n:'+v.numberValue;case 2:return 's:'+v.stringValue;case 3:return 'b:'+v.booleanValue;case 4:case 5:{const o=[];for(let n;(n=v.iterateNext());)o.push(show(n));return v.resultType+':'+o.join(' ')}case 6:case 7:{const o=[];for(let i=0;i<v.snapshotLength;i++)o.push(show(v.snapshotItem(i)));return v.resultType+':'+o.join(' ')}default:return v.resultType+':'+show(v.singleNodeValue)}}catch(e){return e.name}};
+const $=i=>D.getElementById(i),out=[];
+for(const x of ['//li','//LI','//li[2]','//li[last()]','//li[position()<3]','//li[.=2]','//li[@class]','//li[@class="k"]/preceding-sibling::*','//li[2]/following-sibling::li[1]','//*[@id="p1"]/b/text()','//p[contains(.,"two")]','id("p1 p2")','id("u")/li[3]','/html/body/div/p[2]/@title','//@id','//comment()','count(//li)','sum(//li[position()<4])','sum(//li)','string(//a)','normalize-space(//a)','//a[normalize-space()="Link text"]','//a[starts-with(@href,"/q")]',
+'1+2*3','7 mod 3','-7 mod 3','1 div 0','-1 div 0','0 div 0','1 - -1','"a"="a"','1=1.0','"1"=1','true()="x"','not(//zz)','//li=2','//li!=2','//li>2','3>//li','concat("a",1,true())','substring("12345",2,3)','substring("12345",1.5,2.6)','substring("12345",0 div 0,3)','substring("12345",-42,1 div 0)','substring-before("1999/04","/")','substring-after("1999/04","/")','translate("bar","abc","AB")','string-length("añ😀")','round(-2.5)','round(2.5)','floor(-1.5)','ceiling(1.2)','string(1000000000000000000000000)','string(0.0000001)','string(-0)','string(1 div 3)','number("  12 ")','number("1e3")','number("+1")','boolean("")','boolean(0)','name(//p)','local-name(//@title)','namespace-uri(//p)','namespace-uri(//svg)',
+'//svg','//*[local-name()="svg"]','//*[name()="g"]','//s:svg','//s:g/@id','//ul|//a|//p','(//li)[2]','//li[1]|//li[3]','//li[lang("en")]','//li[2]/ancestor::*','//li[2]/ancestor::*[1]','//li[2]/ancestor-or-self::*[last()]','//li[2]/preceding::p[1]','//p/following::li[1]','//b/..','//b/../..','.//b','/','//div/*/*','//div//node()','//div/descendant::text()','//div/child::node()[2]','//p[2]/self::p','//p[@title and @id]','//p[@title or @id]','//*[@*[.="t"]]','//li[position()=2 or position()=4]','//li[position() mod 2 = 0]','//processing-instruction()','//div[p]','//div[count(p)=2]/p[last()]','//li[not(@class)]','//li[number(.)>1]',' //li [ 2 ] ',"//a[@href='/q?a=1']",'//*[@id="u"]//li[1]','//body//li[1]','/descendant::li[1]','//li[1.5]','//li["a"]','//li[""]','//div/p/@*','//@*[name()="class"]','//a/text()',
+'//','//li[','li]','','1+','foo()','count(1)','count()','@','//li/','"abc','//x:y','bogus::a','child::*','..','div div div','* * 2','//li[2]/namespace::*','3 or 0','0 or 0 and 1','2 = 2 = 1','1 < 2 < 3','5 - 3 - 1','8 div 2 div 2','//p/@title/..','//@title/following::li[1]','//text()[.="3"]','string(//zz)','number(//zz)','//li[2]/..//li','descendant-or-self::ul/li','string(true())','string(12.50)','.5+.5','1.'])out.push(x+' => '+ev(x,D,p=>p==='s'?'http://www.w3.org/2000/svg':null));
+for(const [x,c,t] of [['li',$('u'),0],['li[2]',$('u'),9],['li',$('u'),8],['li',$('u'),7],['li',$('u'),6],['li',$('u'),5],['li',$('u'),4],['li',$('u'),1],['li',$('u'),2],['li',$('u'),3],['1',D,4],['1',D,9],['1',D,2],['"x"',D,1],['li',$('u'),10],['//li',$('p1'),7],['zz',$('u'),9],['.',$('p1').firstChild,9],['..',$('p1').getAttributeNode('id'),9]])out.push(x+' t'+t+' => '+ev(x,c,null,t));
+const er=f=>{try{return String(f())}catch(e){return e.name}};
+const X=new DOMParser().parseFromString('<r xmlns:n="urn:n"><A/><a/><n:b i="1"/><d xmlns="urn:d"/><?pi x?><![CDATA[cd]]></r>','text/xml');
+for(const x of ['//A','//a','//n:b','//n:*','//d','//*[local-name()="d"]','//processing-instruction()','//processing-instruction("pi")','//processing-instruction("q")','string(/r)','//n:b/@i','name(//n:b)','//r/text()','count(//@*)','count(/r/namespace::*)'])out.push('X '+x+' => '+(()=>{try{const v=X.evaluate(x,X,X.createNSResolver(X.documentElement),0);if(v.resultType<4)return v.resultType===1?v.numberValue:v.stringValue;const o=[];for(let n;(n=v.iterateNext());)o.push(n.nodeName);return o.join(' ')}catch(e){return e.name}})());
+const loose=D.createElement('div');loose.innerHTML='<i>1</i><i>2</i>';out.push('loose '+ev('//i',loose)+' '+ev('i[2]',loose)+' '+ev('/*',loose)+' '+ev('/',loose));
+const r1=D.evaluate('//li',D,null,0),r2=D.evaluate('//li',D,null,7);
+out.push('api '+[er(()=>r1.snapshotLength),er(()=>r1.numberValue),er(()=>r2.iterateNext()),er(()=>r2.snapshotItem(99)),er(()=>r2.singleNodeValue),r2.invalidIteratorState,er(()=>D.evaluate('1')),er(()=>D.evaluate('1',null)),er(()=>D.evaluate('1',D).numberValue),er(()=>new XPathResult),er(()=>new XPathExpression),er(()=>new XPathEvaluator().evaluate('1',D).numberValue),er(()=>D.createExpression('//li').evaluate(D,7).snapshotLength),er(()=>D.createNSResolver(D)===D),XPathResult.FIRST_ORDERED_NODE_TYPE,r1+'',D.evaluate.length,D.createExpression.length,Object.keys(r1).length,er(()=>D.evaluate('//x:y',D,{lookupNamespaceURI(){return 'u'}}).resultType),typeof XPathNSResolver]);
+r1.iterateNext();$('u').append(D.createElement('li'));out.push('changed '+[r1.invalidIteratorState,er(()=>r1.iterateNext()),r2.invalidIteratorState,r2.snapshotLength]);
+const inv=f=>{const r=D.evaluate('//li',D,null,4);f();return r.invalidIteratorState};out.push('invalid '+[inv(()=>$('p1').title='q'),inv(()=>$('p1').title='q'),inv(()=>$('p1').firstChild.data='z'),inv(()=>$('p1').className),inv(()=>D.createElement('i').append('x')),inv(()=>loose.append('x')),inv(()=>$('p1').innerHTML='<b>1</b>'),inv(()=>$('p1').firstChild.remove()),inv(()=>$('p1').style.color='red'),inv(()=>$('p1').removeAttribute('title')),inv(()=>$('p1').removeAttribute('title'))]);
+for(const l of out)said(l);
+</script>)_";
+constexpr const char* k_xpath_lines = R"_(//li => 4:li li li li
+//LI => 4:li li li li
+//li[2] => 4:li
+//li[last()] => 4:li
+//li[position()<3] => 4:li li
+//li[.=2] => 4:li
+//li[@class] => 4:li
+//li[@class="k"]/preceding-sibling::* => 4:li
+//li[2]/following-sibling::li[1] => 4:li
+//*[@id="p1"]/b/text() => 4:"two"
+//p[contains(.,"two")] => 4:p#p1
+id("p1 p2") => 4:p#p1 p#p2
+id("u")/li[3] => 4:li
+/html/body/div/p[2]/@title => 4:@title
+//@id => 4:@id @id @id @id @id @id @id
+//comment() => 4:<!c
+count(//li) => n:4
+sum(//li[position()<4]) => n:6
+sum(//li) => n:NaN
+string(//a) => s:  Link   text 
+normalize-space(//a) => s:Link text
+//a[normalize-space()="Link text"] => 4:a#l
+//a[starts-with(@href,"/q")] => 4:a#l
+1+2*3 => n:7
+7 mod 3 => n:1
+-7 mod 3 => n:-1
+1 div 0 => n:Infinity
+-1 div 0 => n:-Infinity
+0 div 0 => n:NaN
+1 - -1 => n:2
+"a"="a" => b:true
+1=1.0 => b:true
+"1"=1 => b:true
+true()="x" => b:true
+not(//zz) => b:true
+//li=2 => b:true
+//li!=2 => b:true
+//li>2 => b:true
+3>//li => b:true
+concat("a",1,true()) => s:a1true
+substring("12345",2,3) => s:234
+substring("12345",1.5,2.6) => s:234
+substring("12345",0 div 0,3) => s:
+substring("12345",-42,1 div 0) => s:12345
+substring-before("1999/04","/") => s:1999
+substring-after("1999/04","/") => s:04
+translate("bar","abc","AB") => s:BAr
+string-length("añ😀") => n:3
+round(-2.5) => n:-2
+round(2.5) => n:3
+floor(-1.5) => n:-2
+ceiling(1.2) => n:2
+string(1000000000000000000000000) => s:1000000000000000000000000
+string(0.0000001) => s:0.0000001
+string(-0) => s:0
+string(1 div 3) => s:0.3333333333333333
+number("  12 ") => n:12
+number("1e3") => n:NaN
+number("+1") => n:NaN
+boolean("") => b:false
+boolean(0) => b:false
+name(//p) => s:p
+local-name(//@title) => s:title
+namespace-uri(//p) => s:http://www.w3.org/1999/xhtml
+namespace-uri(//svg) => s:
+//svg => 4:
+//*[local-name()="svg"] => 4:svg#sv
+//*[name()="g"] => 4:g#gg
+//s:svg => 4:svg#sv
+//s:g/@id => 4:@id
+//ul|//a|//p => 4:p#p1 p#p2 ul#u a#l
+(//li)[2] => 4:li
+//li[1]|//li[3] => 4:li li
+//li[lang("en")] => 4:
+//li[2]/ancestor::* => 4:html body ul#u
+//li[2]/ancestor::*[1] => 4:ul#u
+//li[2]/ancestor-or-self::*[last()] => 4:html
+//li[2]/preceding::p[1] => 4:p#p2
+//p/following::li[1] => 4:li
+//b/.. => 4:p#p1
+//b/../.. => 4:div#a
+.//b => 4:b
+/ => 4:doc
+//div/*/* => 4:b g#gg
+//div//node() => 4:p#p1 "One" b "two" p#p2 "Three" <!c svg#sv g#gg
+//div/descendant::text() => 4:"One" "two" "Three"
+//div/child::node()[2] => 4:p#p2
+//p[2]/self::p => 4:p#p2
+//p[@title and @id] => 4:p#p2
+//p[@title or @id] => 4:p#p1 p#p2
+//*[@*[.="t"]] => 4:p#p2
+//li[position()=2 or position()=4] => 4:li li
+//li[position() mod 2 = 0] => 4:li li
+//processing-instruction() => 4:
+//div[p] => 4:div#a
+//div[count(p)=2]/p[last()] => 4:p#p2
+//li[not(@class)] => 4:li li li
+//li[number(.)>1] => 4:li li
+ //li [ 2 ]  => 4:li
+//a[@href='/q?a=1'] => 4:a#l
+//*[@id="u"]//li[1] => 4:li
+//body//li[1] => 4:li
+/descendant::li[1] => 4:li
+//li[1.5] => 4:
+//li["a"] => 4:li li li li
+//li[""] => 4:
+//div/p/@* => 4:@id @id @title
+//@*[name()="class"] => 4:@class @class
+//a/text() => 4:"Link   text"
+// => SyntaxError
+//li[ => SyntaxError
+li] => SyntaxError
+ => SyntaxError
+1+ => SyntaxError
+foo() => SyntaxError
+count(1) => SyntaxError
+count() => SyntaxError
+@ => SyntaxError
+//li/ => SyntaxError
+"abc => SyntaxError
+//x:y => NamespaceError
+bogus::a => SyntaxError
+child::* => 4:html
+.. => 4:
+div div div => n:NaN
+* * 2 => n:NaN
+//li[2]/namespace::* => 4:
+3 or 0 => b:true
+0 or 0 and 1 => b:false
+2 = 2 = 1 => b:true
+1 < 2 < 3 => b:true
+5 - 3 - 1 => n:1
+8 div 2 div 2 => n:2
+//p/@title/.. => 4:p#p2
+//@title/following::li[1] => 4:li
+//text()[.="3"] => 4:"3"
+string(//zz) => s:
+number(//zz) => n:NaN
+//li[2]/..//li => 4:li li li li
+descendant-or-self::ul/li => 4:li li li li
+string(true()) => s:true
+string(12.50) => s:12.5
+.5+.5 => n:1
+1. => n:1
+li t0 => 4:li li li li
+li[2] t9 => 9:li
+li t8 => 8:li
+li t7 => 7:li li li li
+li t6 => 6:li li li li
+li t5 => 5:li li li li
+li t4 => 4:li li li li
+li t1 => n:1
+li t2 => s:1
+li t3 => b:true
+1 t4 => TypeError
+1 t9 => TypeError
+1 t2 => s:1
+"x" t1 => n:NaN
+li t10 => 4:li li li li
+//li t7 => 7:li li li li
+zz t9 => 9:null
+. t9 => 9:"One"
+.. t9 => 9:p#p1
+X //A => A
+X //a => a
+X //n:b => n:b
+X //n:* => n:b
+X //d => 
+X //*[local-name()="d"] => d
+X //processing-instruction() => 
+X //processing-instruction("pi") => 
+X //processing-instruction("q") => 
+X string(/r) => cd
+X //n:b/@i => i
+X name(//n:b) => n:b
+X //r/text() => #text
+X count(//@*) => 1
+X count(/r/namespace::*) => 0
+loose 4:i i 4:i 4:i i 4:div
+api TypeError,TypeError,TypeError,null,TypeError,false,TypeError,TypeError,1,TypeError,TypeError,1,4,true,9,[object XPathResult],2,1,0,4,undefined
+changed true,InvalidStateError,false,4
+invalid true,true,true,false,true,true,true,true,false,true,false
+)_";
+
 void compare_lines(const char* name, const char* page, const std::string& want) {
     Browser b(800, 600, true);
     b.load_html(page, Url::parse("https://interfaces.test/"));
@@ -108,4 +314,5 @@ void compare_lines(const char* name, const char* page, const std::string& want) 
 
 void run_interface_tests() {
     compare_lines("svg", k_svg, k_svg_lines); // Objects of SVG 2, 4.5, for attributes
+    compare_lines("xpath", k_xpath, k_xpath_lines); // XPath 1.0 and DOM 8
 }

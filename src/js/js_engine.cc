@@ -490,6 +490,7 @@ struct DomBridge {
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
     std::unordered_map<JSObject*, std::unique_ptr<LiveRange>> live_ranges; // of the Range objects that a script still has
     bool import_maps_stale = true; // the tree changed since the last search for import maps
+    uint64_t tree_changes = 0;     // ends the iterators of XPath
     std::vector<NodeRef> new_choices;  // <option> and <selectedcontent> elements that came into a <select>, see note_choices()
     std::vector<NodeRef> old_choices;  // <select> elements whose <selectedcontent> waits for a microtask
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
@@ -2120,6 +2121,7 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
     const std::string* cur = n->find_attr(name);
     if (ascii_ieq(name, "nonce") && (cur || value)) br->crypto_nonces[n->id] = value ? std::string(*value) : std::string{};
     if (!cur && !value) return;
+    ++br->tree_changes;
     if (name.size() > 2 && ascii_istarts_with(name, "on")) handler_attribute(br, n, name, cur != nullptr, value != nullptr);
     const bool changed = !cur || !value || *cur != *value;
     const bool observed = attributes_observed(br, n);
@@ -2163,6 +2165,7 @@ void remove_attribute(DomBridge* br, Node* n, std::string_view name) {
 void change_character_data(DomBridge* br, Node* n, std::string text, const TextChange& change = {}) {
     const std::string old = n->set_data(std::move(text), change);
     if (n->text != old) mark_dom_mutated(br->doc, n, old.empty() != n->text.empty(), true);
+    ++br->tree_changes;
     if (mo_matches_mutation(br, n, 4)) queue_mutation_record(br, "characterData", n, {}, &old);
 }
 
@@ -3432,6 +3435,7 @@ void for_live_lists(DomBridge* b, const Node* root, Fn fn) {
 
 void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
     b->import_maps_stale = true;
+    ++b->tree_changes;
     note_choices(b, parent, nodes, true);
     if (b->live_lists.empty() || !parent || nodes.empty()) return;
     for (Node* root = parent; root; root = root->parent) {
@@ -3463,6 +3467,7 @@ void live_lists_inserted(DomBridge* b, Node* parent, const std::vector<Node*>& n
 }
 
 void live_lists_removed(DomBridge* b, Node* parent, const std::vector<Node*>& nodes) {
+    ++b->tree_changes;
     note_choices(b, parent, nodes, false);
     if (b->live_lists.empty() || !parent) return;
     for (Node* root = parent; root; root = root->parent) {
@@ -6347,6 +6352,11 @@ R"JS(
     attr._ns = ns;
     attr._shown = name;
     return attr;
+  }
+  for (const [name, n] of [['evaluate', 2], ['createExpression', 1], ['createNSResolver', 1]]) { // in xpath.js.h
+    const f = { [name](...v) { if (!_H.__brwsr_xpath) { void G.XPathResult; _H.__brwsr_load_lazy(7); } return _H.__brwsr_xpath[name](...v); } }[name];
+    Object.defineProperty(f, 'length', { value: n, configurable: true });
+    Object.defineProperty(Document.prototype, name, { value: f, writable: true, enumerable: true, configurable: true });
   }
   Document.prototype.createAttribute = function createAttribute(name) {
     name = String(name);
@@ -13468,6 +13478,7 @@ R"JS(
     regLazy(4, mediaAPIs);
     regLazy(6, ['SVGLength', 'SVGAngle', 'SVGNumber', 'SVGTransform', 'SVGPreserveAspectRatio', 'SVGNumberList', 'SVGLengthList', 'SVGPointList', 'SVGTransformList', 'SVGStringList', 'SVGUnitTypes', 'SVGAnimatedLength', 'SVGAnimatedAngle',
       'SVGAnimatedRect', 'SVGAnimatedPreserveAspectRatio', 'SVGAnimatedTransformList', 'SVGAnimatedLengthList', 'SVGAnimatedNumberList', 'SVGAnimatedNumber', 'SVGAnimatedEnumeration', 'SVGAnimatedString']);
+    regLazy(7, ['XPathResult', 'XPathExpression', 'XPathEvaluator']);
     regLazy(5, ['ReadableStream', 'WritableStream', 'TransformStream', 'TextEncoderStream', 'TextDecoderStream', 'DecompressionStream', 'CompressionStream', 'ByteLengthQueuingStrategy', 'CountQueuingStrategy']);
   }
 
@@ -17026,6 +17037,10 @@ constexpr const char* kLazySvgDom =
 #include "svg_dom.js.h"
 ;
 
+constexpr const char* kLazyXPath =
+#include "xpath.js.h"
+;
+
 constexpr const char* kLazyStreams = R"JS(
 (function(G, _H) {
   const _own = _H.__brwsr_own_event, _hidden = _H.__brwsr_hidden, _members = _H.__brwsr_members, _handlers = _H.__brwsr_handlers;
@@ -17683,7 +17698,7 @@ struct CachedPreludeAst {
 };
 
 const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
-    static constexpr int kNumSlots = 8; // 0 = core prelude, 1..7 = lazy chunks 0..6
+    static constexpr int kNumSlots = 9; // 0 = core prelude, 1..8 = lazy chunks 0..7
     static constexpr const char* kSources[kNumSlots] = {
         kWebApiPrelude,
         kLazyCanvas2D,
@@ -17693,6 +17708,7 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
         kLazyMedia,
         kLazyStreams,
         kLazySvgDom,
+        kLazyXPath,
     };
 #ifndef BRWSR_KRNL
     static std::once_flag flags[kNumSlots];
@@ -17719,7 +17735,7 @@ const CachedPreludeAst& get_cached_prelude_ast(int slot_id) {
 }
 
 void run_lazy_prelude_chunk(DomBridge* br, JSRuntime* rt, int chunk_id) {
-    if (!br || !rt || !br->internal_hooks || chunk_id < 0 || chunk_id >= 7) return;
+    if (!br || !rt || !br->internal_hooks || chunk_id < 0 || chunk_id >= 8) return;
     const uint32_t bit = 1u << static_cast<uint32_t>(chunk_id);
     if (br->loaded_lazy_mask & bit) return;
     br->loaded_lazy_mask |= bit;
@@ -24173,6 +24189,11 @@ void init_dom_bindings(DomBridge* b) {
         if (n) observe_mutations(*br, n->id, static_cast<uint8_t>(toNumber(a[1])), static_cast<uint8_t>(toNumber(a[2])));
         return JS_UNDEF;
     }, "__brwsr_observe_mutations"));
+
+    set_hook(b, rt, "__brwsr_tree_changes", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal*, u32) -> JSVal {
+        auto* br = get_bridge(r);
+        return fromNum(br ? static_cast<double>(br->tree_changes) : 0);
+    }, "__brwsr_tree_changes"));
 
     set_hook(b, rt, "__brwsr_load_lazy", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
