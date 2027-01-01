@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <memory>
 #include <string>
 #include <utility>
@@ -71,6 +72,33 @@ struct FillStyleRef {
     const FillStyle* operator->() const { return p.get(); }
     const FillStyle& operator*() const { return *p; }
     bool operator==(const FillStyleRef& o) const { return p == o.p || (p ? *p : FillStyle{}) == (o.p ? *o.p : FillStyle{}); }
+};
+
+enum class EdgeRepeat : uint8_t { Stretch, Repeat, Round, Space };
+
+// border-image. An Fr stands for a plain number: pixels of the picture, or times the width of the border
+struct BorderImage {
+    FillImage source;
+    std::array<Length, 4> slice, width, outset; // top, right, bottom, left
+    bool fill = false;
+    EdgeRepeat repeat_x = EdgeRepeat::Stretch, repeat_y = EdgeRepeat::Stretch;
+
+    BorderImage() {
+        slice.fill(Length::pct(100.0f));
+        width.fill({1.0f, 0.0f, Length::Unit::Fr});
+        outset.fill({0.0f, 0.0f, Length::Unit::Fr});
+    }
+    bool operator==(const BorderImage&) const = default;
+    bool any() const { return !source.url.empty() || !source.gradient.stops.empty(); }
+};
+
+// Shared by styles; empty without a border-image
+struct BorderImageRef {
+    std::shared_ptr<const BorderImage> p;
+
+    explicit operator bool() const { return p && p->any(); }
+    BorderImage get() const { return p ? *p : BorderImage{}; }
+    bool operator==(const BorderImageRef& o) const { return p == o.p || get() == o.get(); }
 };
 
 } // namespace brwsr

@@ -7092,6 +7092,65 @@ auto -> 0px false
     if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
 }
 
+// CSS Backgrounds 5: values of border-image and its parts
+void test_border_image_values() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!DOCTYPE html>)_", Url::parse("https://css.test/"));
+    b.update();
+    std::string got, e;
+    b.js_engine().eval(R"_((()=>{const r=[],P=['border-image-source','border-image-slice','border-image-width','border-image-outset','border-image-repeat','border-image'];const d=document.createElement('p');document.body.append(d);
+const t=(k,v)=>{d.style.cssText='';d.style.setProperty(k,v);const c=getComputedStyle(d);r.push(k+': '+v+' -> '+(CSS.supports(k,v)?P.map(p=>c.getPropertyValue(p)).join(' | '):'no'))};
+const u='linear-gradient(red, blue)';
+for(const v of [u+' 1',u+' 10% fill',u+' fill 10% 20',u+' 1 / 2',u+' 1 / 2 / 3',u+' 1 / / 3px',u+' / 2',u+' 1 round stretch','round 1 '+u,'none','1','stretch','1 / auto','1 / 10% / 1em',u+' '+u,'1 / 2 / 10%','-1','1px','fill',u+' 1 / 2 fill','1 repeat 2','1 round round round'])t('border-image',v);
+for(const v of ['1 2 3 4','1 2 3 2','fill 1','1 fill 2','50% fill','1px','auto'])t('border-image-slice',v);
+for(const v of ['1 2px auto 10%','-1','1 2 3 4 5','calc(10% + 2px)'])t('border-image-width',v);
+for(const v of ['1 2px','10%','auto'])t('border-image-outset',v);
+for(const v of ['round','space repeat','round round','foo'])t('border-image-repeat',v);
+d.remove();return r.join('\n')})())_", &got, &e);
+    const std::string_view want = R"_(border-image: linear-gradient(red, blue) 1 -> linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | 1 | 1 | 0 | stretch | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1 / 1 / 0 stretch
+border-image: linear-gradient(red, blue) 10% fill -> linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | 10% fill | 1 | 0 | stretch | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 10% fill / 1 / 0 stretch
+border-image: linear-gradient(red, blue) fill 10% 20 -> linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | 10% 20 fill | 1 | 0 | stretch | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 10% 20 fill / 1 / 0 stretch
+border-image: linear-gradient(red, blue) 1 / 2 -> linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | 1 | 2 | 0 | stretch | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1 / 2 / 0 stretch
+border-image: linear-gradient(red, blue) 1 / 2 / 3 -> linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | 1 | 2 | 3 | stretch | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1 / 2 / 3 stretch
+border-image: linear-gradient(red, blue) 1 / / 3px -> linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | 1 | 1 | 3px | stretch | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1 / 1 / 3px stretch
+border-image: linear-gradient(red, blue) / 2 -> no
+border-image: linear-gradient(red, blue) 1 round stretch -> linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | 1 | 1 | 0 | round stretch | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1 / 1 / 0 round stretch
+border-image: round 1 linear-gradient(red, blue) -> linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) | 1 | 1 | 0 | round | linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255)) 1 / 1 / 0 round
+border-image: none -> none | 100% | 1 | 0 | stretch | none
+border-image: 1 -> none | 1 | 1 | 0 | stretch | none
+border-image: stretch -> none | 100% | 1 | 0 | stretch | none
+border-image: 1 / auto -> none | 1 | auto | 0 | stretch | none
+border-image: 1 / 10% / 1em -> none | 1 | 10% | 16px | stretch | none
+border-image: linear-gradient(red, blue) linear-gradient(red, blue) -> no
+border-image: 1 / 2 / 10% -> no
+border-image: -1 -> no
+border-image: 1px -> no
+border-image: fill -> no
+border-image: linear-gradient(red, blue) 1 / 2 fill -> no
+border-image: 1 repeat 2 -> no
+border-image: 1 round round round -> no
+border-image-slice: 1 2 3 4 -> none | 1 2 3 4 | 1 | 0 | stretch | none
+border-image-slice: 1 2 3 2 -> none | 1 2 3 | 1 | 0 | stretch | none
+border-image-slice: fill 1 -> none | 1 fill | 1 | 0 | stretch | none
+border-image-slice: 1 fill 2 -> no
+border-image-slice: 50% fill -> none | 50% fill | 1 | 0 | stretch | none
+border-image-slice: 1px -> no
+border-image-slice: auto -> no
+border-image-width: 1 2px auto 10% -> none | 100% | 1 2px auto 10% | 0 | stretch | none
+border-image-width: -1 -> no
+border-image-width: 1 2 3 4 5 -> no
+border-image-width: calc(10% + 2px) -> none | 100% | calc(10% + 2px) | 0 | stretch | none
+border-image-outset: 1 2px -> none | 100% | 1 | 1 2px | stretch | none
+border-image-outset: 10% -> no
+border-image-outset: auto -> no
+border-image-repeat: round -> none | 100% | 1 | 0 | round | none
+border-image-repeat: space repeat -> none | 100% | 1 | 0 | space repeat | none
+border-image-repeat: round round -> none | 100% | 1 | 0 | round | none
+border-image-repeat: foo -> no)_";
+    CHECK(got == want);
+    if (got != want) std::fprintf(stderr, "  %s %s\n", got.c_str(), e.c_str());
+}
+
 // Negative margins, percentages, floats and generated content in the width that the content gives
 void test_widths_by_content() {
     Browser b(1280, 744, true);
@@ -7408,6 +7467,7 @@ void run_css_tests() {
     test_blocks_in_inline_elements();
     test_widths_by_content();
     test_empty_button_baseline();
+    test_border_image_values();
     test_elliptical_radius_values();
     test_two_border_spacings();
     test_ratio_of_replaced();

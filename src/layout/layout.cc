@@ -4192,6 +4192,7 @@ struct LayoutCtx {
         tb->style.backdrop_blur = 0.0f;
         tb->style.mix_blend_mode = BlendMode::Normal;
         tb->style.mask = {};
+        tb->style.border_image = {};
         tb->style.isolate = false;
         tb->style.column_count = 0;
         tb->style.column_width = Length::auto_len();
@@ -5288,6 +5289,7 @@ struct LayoutCtx {
         s.outline_width = 0.0f;
         s.opacity = 1.0f;
         s.mask = {};
+        s.border_image = {};
         s.clear_transform();
         s.filters.reset();
         s.backdrop_blur = 0.0f;
@@ -6626,6 +6628,7 @@ struct LayoutCtx {
                     ab->style.backdrop_blur = 0.0f;
                     ab->style.mix_blend_mode = BlendMode::Normal;
                     ab->style.mask = {};
+                    ab->style.border_image = {};
                     ab->style.isolate = false;
                     ab->style.column_count = 0;
                     ab->style.column_width = Length::auto_len();
@@ -7571,7 +7574,7 @@ const Node* LayoutBox::hit_test(float px, float py, float scroll_x, float scroll
 bool needs_inline_box(const ComputedStyle& st) {
     for (const Length* pad : {&st.padding.top, &st.padding.right, &st.padding.bottom, &st.padding.left})
         if (pad->value != 0.0f || pad->calc_pct != 0.0f) return true;
-    return !st.background.transparent() || st.bg || st.mask ||
+    return !st.background.transparent() || st.bg || st.mask || st.border_image ||
            st.border_top > 0.0f || st.border_right > 0.0f || st.border_bottom > 0.0f || st.border_left > 0.0f ||
            (st.outline_width > 0.0f && st.outline_style != BorderStyle::None) || st.before_style || st.after_style || st.position != Position::Static || st.opacity < 1.0f || st.filters || !st.shadows.empty();
 }
@@ -7580,6 +7583,7 @@ void undecorated(ComputedStyle& s) {
     s.background = Color::clear();
     s.bg = {};
     s.mask = {};
+    s.border_image = {};
     s.shadows.clear();
     s.border_top = s.border_right = s.border_bottom = s.border_left = 0.0f;
     s.padding = s.margin = Edges{};
@@ -7990,6 +7994,10 @@ void LayoutBox::attach_fill_images(const ImageCache& images) {
     };
     attach(style.bg, bg_images);
     attach(style.mask, mask_images);
+    border_image = nullptr;
+    if (!style.border_image) return;
+    const auto it = images.find(style.border_image.p->source.url);
+    if (it != images.end() && it->second && it->second->has_content()) border_image = it->second;
 }
 
 namespace {
@@ -8140,6 +8148,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
                 draw_svg_box(b, fonts, near_fold ? SvgDrawing::Now : SvgDrawing::Later);
             }
             if (b.image && b.image->svg_doc) b.image->svg_doc->use_fonts(&fonts);
+            if (b.border_image && b.border_image->svg_doc) b.border_image->svg_doc->use_fonts(&fonts);
             for (const auto* list : {&b.bg_images, &b.mask_images}) for (const auto& img : *list) if (img && img->svg_doc) img->svg_doc->use_fonts(&fonts);
             bool need_sort = false;
             const bool pfg = (b.style.display == Display::Flex || b.style.display == Display::InlineFlex ||

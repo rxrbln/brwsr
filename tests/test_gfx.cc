@@ -1521,6 +1521,23 @@ void test_elliptical_radius_pixels() {
     CHECK(p.is(2, 153, 255, 255, 255) && p.is(2, 161, 0, 102, 102) && p.is(41, 150, 0, 102, 102));
 }
 
+// CSS Backgrounds 5: nine parts of 10x10, the upper edge half green and half black
+void test_border_image_pixels() {
+    const std::string img = "url(\"data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2730%27 height=%2730%27 shape-rendering=%27crispEdges%27%3E"
+        "%3Crect width=%2730%27 height=%2730%27 fill=%27%23cc0000%27/%3E%3Crect x=%2710%27 width=%275%27 height=%2710%27 fill=%27%23009900%27/%3E"
+        "%3Crect x=%2715%27 width=%275%27 height=%2710%27 fill=%27%23000000%27/%3E%3Crect x=%2710%27 y=%2710%27 width=%2710%27 height=%2710%27 fill=%27%230000cc%27/%3E%3C/svg%3E\")";
+    Page p("<style>div{width:74px;height:20px;margin-bottom:10px;border:10px solid #ff00ff}</style><div style='border-image:" + img +
+               " 10'></div><div style='border-image:" + img + " 10 fill repeat'></div><div style='border-image:" + img +
+               " 10 round'></div><div style='margin:20px 10px;border-image:" + img + " 10/10px/10px'></div>", 200, 260);
+    CHECK(p.is(5, 5, 204, 0, 0) && p.is(5, 20, 204, 0, 0) && p.is(88, 35, 204, 0, 0));
+    CHECK(p.is(20, 5, 0, 153, 0) && p.is(70, 5, 0, 0, 0)); // stretched
+    CHECK(p.is(47, 20, 255, 255, 255));
+    CHECK(p.is(10, 55, 0, 0, 0) && p.is(14, 55, 0, 153, 0) && p.is(19, 55, 0, 0, 0)); // whole tiles from the middle
+    CHECK(p.is(47, 70, 0, 0, 204));
+    CHECK(p.is(12, 105, 0, 153, 0) && p.is(76, 105, 0, 153, 0) && p.is(82, 105, 0, 0, 0)); // seven tiles
+    CHECK(p.is(5, 165, 204, 0, 0) && p.is(15, 185, 255, 255, 255)); // moved out of the box
+}
+
 // Shapes at fractional positions and scales look the same in both renderers.
 void test_gl_same_shapes(Both& t) {
     auto shapes = [](DisplayList& dl) {
@@ -3161,6 +3178,7 @@ void run_gfx_tests() {
     test_per_corner_border_radius_css();
     test_per_corner_border_radius_pixels();
     test_elliptical_radius_pixels();
+    test_border_image_pixels();
     test_css_svg_mask_icons();
     test_svg_viewports();
     test_svg_changes();

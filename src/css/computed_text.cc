@@ -221,6 +221,29 @@ bool fill_text(const FillStyleRef& ref, bool mask, std::string_view name, float 
     return true;
 }
 
+std::string border_image(const BorderImage& b, std::string_view name, float font, const std::function<std::string(std::string_view)>& absolute) {
+    const auto sides = [&](const std::array<Length, 4>& v) {
+        const size_t n = v[3] != v[1] ? 4 : v[2] != v[0] ? 3 : v[1] != v[0] ? 2 : 1;
+        std::string out;
+        for (size_t i = 0; i < n; ++i) out += (i ? " " : "") + (v[i].unit == Length::Unit::Fr ? number(v[i].value) : length(v[i], font));
+        return out;
+    };
+    static constexpr const char* kNames[] = {"stretch", "repeat", "round", "space"};
+    const auto repeat = [&] {
+        const std::string x = kNames[static_cast<size_t>(b.repeat_x)];
+        return b.repeat_x == b.repeat_y ? x : x + " " + kNames[static_cast<size_t>(b.repeat_y)];
+    };
+    const std::string slice = sides(b.slice) + (b.fill ? " fill" : "");
+    if (name == "-source") return image(b.source, font, absolute);
+    if (name == "-slice") return slice;
+    if (name == "-width") return sides(b.width);
+    if (name == "-outset") return sides(b.outset);
+    if (name == "-repeat") return repeat();
+    if (!name.empty()) return {};
+    if (!b.any()) return "none";
+    return image(b.source, font, absolute) + " " + slice + " / " + sides(b.width) + " / " + sides(b.outset) + " " + repeat();
+}
+
 std::string filter(const FilterOp& op, Color current) {
     static constexpr const char* kNames[] = {"blur", "brightness", "contrast", "grayscale", "hue-rotate", "invert", "opacity", "saturate", "sepia", "drop-shadow"};
     const std::string name = std::string(kNames[static_cast<size_t>(op.kind)]) + "(";
@@ -411,6 +434,10 @@ bool painted_property_text(const ComputedStyle& st, std::string_view prop, const
     for (std::string_view prefix : {"-webkit-", "-moz-"}) if (prop.substr(0, prefix.size()) == prefix) prop.remove_prefix(prefix.size());
     if (prop.substr(0, 11) == "background-") return fill_text(st.bg, false, prop.substr(11), font, absolute, out);
     if (prop.substr(0, 5) == "mask-") return fill_text(st.mask, true, prop.substr(5), font, absolute, out);
+    if (prop.substr(0, 12) == "border-image") {
+        out = border_image(st.border_image.get(), prop.substr(12), font, absolute);
+        return !out.empty();
+    }
     if (prop == "box-shadow") {
         out = list(st.shadows, ", ", [](const BoxShadow& s) {
             return css_color_text(s.color) + " " + px(s.offset_x) + " " + px(s.offset_y) + " " + px(s.blur) + " " + px(s.spread) + (s.inset ? " inset" : "");

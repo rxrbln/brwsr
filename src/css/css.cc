@@ -2795,7 +2795,7 @@ std::string_view standard_name(std::string_view p) {
         {"padding-after", "padding-block-end"}, {"padding-before", "padding-block-start"}, {"padding-end", "padding-inline-end"}, {"padding-start", "padding-inline-start"}};
     static constexpr std::string_view kSame[] = {
         "align-content", "align-items", "align-self", "app-region", "appearance", "backface-visibility", "background-clip", "background-origin", "background-size",
-        "border-bottom-left-radius", "border-bottom-right-radius", "border-radius", "border-top-left-radius", "border-top-right-radius", "box-shadow", "box-sizing", "clip-path",
+        "border-bottom-left-radius", "border-bottom-right-radius", "border-image", "border-radius", "border-top-left-radius", "border-top-right-radius", "box-shadow", "box-sizing", "clip-path",
         "column-count", "column-gap", "column-rule", "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "columns", "filter",
         "flex", "flex-basis", "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap", "font-feature-settings", "hyphenate-character", "justify-content",
         "opacity", "order", "perspective", "perspective-origin", "print-color-adjust", "shape-image-threshold", "shape-margin", "shape-outside",
@@ -2887,6 +2887,12 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "border-bottom-left-radius") return PropId::BorderBottomLeftRadius;
         if (p == "border-bottom-right-radius") return PropId::BorderBottomRightRadius;
         if (p == "border-spacing") return PropId::BorderSpacing;
+        if (p == "border-image") return PropId::BorderImage;
+        if (p == "border-image-source") return PropId::BorderImageSource;
+        if (p == "border-image-slice") return PropId::BorderImageSlice;
+        if (p == "border-image-width") return PropId::BorderImageWidth;
+        if (p == "border-image-outset") return PropId::BorderImageOutset;
+        if (p == "border-image-repeat") return PropId::BorderImageRepeat;
         if (p == "border-collapse") return PropId::BorderCollapse;
         if (p == "border-block") return PropId::BorderBlock;
         if (p == "border-inline") return PropId::BorderInline;

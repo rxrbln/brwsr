@@ -573,6 +573,7 @@ struct ComputedStyle {
     uint8_t border_color_unset = 0; // in the cascade: a bit for each side, and 16 for the outline, that has the color of the text
     bool    native_frame = false;   // a control or line that the page gives no border or background: drawn in the way of the system
     CornerStyleRef corners; // border-radius
+    BorderImageRef border_image;
     float border_spacing = 0.0f, border_spacing_y = 0.0f;
     bool  border_collapse = false;
     bool  table_layout_fixed = false;

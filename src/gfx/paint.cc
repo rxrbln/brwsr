@@ -724,6 +724,105 @@ void add_border_layers(const DrawCmd& all, const std::array<BorderStyle, 4>& sty
     }
 }
 
+// Paints the border-image in place of the styles of the border; false without a picture (CSS Backgrounds 3, 6)
+bool paint_border_image(const LayoutBox& box, const Rect& bb, float op, std::vector<DrawCmd>& out) {
+    const ComputedStyle& st = box.style;
+    if (!st.border_image) return false;
+    const BorderImage& b = *st.border_image.p;
+    const bool gradient = b.source.url.empty();
+    if (!gradient && !box.border_image) return false;
+    const float lines[4] = {st.border_top, st.border_right, st.border_bottom, st.border_left};
+    const auto size = [&](const Length& l, float ref, float unit) {
+        return std::max(0.0f, l.unit == Length::Unit::Fr ? l.value * unit : l.resolve(ref, st.font_size, 16.0f, ref, ref));
+    };
+    float o[4], w[4], s[4];
+    for (size_t i = 0; i < 4; ++i) o[i] = size(b.outset[i], 0.0f, lines[i]);
+    const Rect area{bb.x - o[3], bb.y - o[0], bb.w + o[1] + o[3], bb.h + o[0] + o[2]};
+    if (area.w < 0.5f || area.h < 0.5f) return true;
+
+    std::shared_ptr<Image> image;
+    float iw = area.w, ih = area.h;
+    if (gradient) {
+        DrawCmd full;
+        full.op = DrawOp::Gradient;
+        full.gradient = build_gpu_gradient_params(b.source.gradient, iw, ih, {}, 1.0f);
+        image = gradient_tile(full, static_cast<int>(std::ceil(iw)), static_cast<int>(std::ceil(ih)));
+    } else {
+        const NaturalSize& natural = box.border_image->natural;
+        if (natural.w || natural.ratio) iw = static_cast<float>(box.border_image->width);
+        if (natural.h || natural.ratio) ih = static_cast<float>(box.border_image->height);
+        image = svg_at_size(box.border_image, iw, ih);
+    }
+    if (!image || iw <= 0.0f || ih <= 0.0f) return false;
+    for (size_t i = 0; i < 4; ++i) {
+        const float ref = i % 2 ? iw : ih;
+        s[i] = std::min(ref, size(b.slice[i], ref, 1.0f));
+        w[i] = b.width[i].is_auto() ? s[i] : size(b.width[i], i % 2 ? area.w : area.h, lines[i]);
+    }
+    float fit = 1.0f;
+    if (w[1] + w[3] > area.w) fit = area.w / (w[1] + w[3]);
+    if (w[0] + w[2] > area.h) fit = std::min(fit, area.h / (w[0] + w[2]));
+    for (float& v : w) v *= fit;
+
+    // `part` of the picture shown in `at`
+    const auto show = [&](const Rect& part, const Rect& at) {
+        DrawCmd cmd;
+        cmd.op = DrawOp::Image;
+        cmd.opacity = op;
+        cmd.image = image;
+        cmd.rect = at;
+        const float kx = at.w / part.w, ky = at.h / part.h;
+        cmd.object = {at.x - part.x * kx, at.y - part.y * ky, iw * kx, ih * ky};
+        out.push_back(std::move(cmd));
+    };
+    // Size, distance and offset of the repetitions in `room`
+    struct Run { float size, step, at; int n; };
+    const auto run = [](EdgeRepeat how, float room, float tile) -> Run {
+        tile = std::max(tile, 1.0f);
+        const int most = static_cast<int>(std::min(room / tile + 1e-3f, 1e6f));
+        if (how == EdgeRepeat::Stretch || (how == EdgeRepeat::Space && most < 1)) return {room, room, 0.0f, how == EdgeRepeat::Stretch ? 1 : 0};
+        if (how == EdgeRepeat::Round) {
+            const int n = std::max(1, static_cast<int>(std::round(std::min(room / tile, 1e6f))));
+            return {room / static_cast<float>(n), room / static_cast<float>(n), 0.0f, n};
+        }
+        if (how == EdgeRepeat::Space) {
+            const float gap = (room - static_cast<float>(most) * tile) / static_cast<float>(most + 1);
+            return {tile, tile + gap, gap, most};
+        }
+        // One is in the middle
+        const int beside = static_cast<int>(std::ceil(std::max(0.0f, (room - tile) * 0.5f) / tile - 1e-3f));
+        return {tile, tile, (room - tile) * 0.5f - static_cast<float>(beside) * tile, 2 * beside + 1};
+    };
+    const auto tiled = [&](const Rect& part, const Rect& at, EdgeRepeat rx, EdgeRepeat ry, float kx, float ky) {
+        if (part.w <= 0.0f || part.h <= 0.0f || at.w <= 0.0f || at.h <= 0.0f) return;
+        const Run x = run(rx, at.w, part.w * kx), y = run(ry, at.h, part.h * ky);
+        const bool clip = (x.n > 1 || y.n > 1 || x.at < 0.0f || y.at < 0.0f);
+        if (clip) DisplayList::push_clip_into(out, at, CornerRadii::zero());
+        for (int j = 0; j < y.n; ++j)
+            for (int i = 0; i < x.n; ++i)
+                show(part, {at.x + x.at + static_cast<float>(i) * x.step, at.y + y.at + static_cast<float>(j) * y.step, x.size, y.size});
+        if (clip) DisplayList::pop_clip_into(out);
+    };
+    const auto scale = [](float to, float from) { return to > 0.0f && from > 0.0f ? to / from : 0.0f; };
+    const float px[3] = {0.0f, s[3], iw - s[1]}, pw[3] = {s[3], iw - s[1] - s[3], s[1]};
+    const float py[3] = {0.0f, s[0], ih - s[2]}, ph[3] = {s[0], ih - s[0] - s[2], s[2]};
+    const float ax[3] = {area.x, area.x + w[3], area.x + area.w - w[1]}, aw[3] = {w[3], area.w - w[1] - w[3], w[1]};
+    const float ay[3] = {area.y, area.y + w[0], area.y + area.h - w[2]}, ah[3] = {w[0], area.h - w[0] - w[2], w[2]};
+    const float top = scale(w[0], s[0]), bottom = scale(w[2], s[2]), left = scale(w[3], s[3]), right = scale(w[1], s[1]);
+    for (size_t j = 0; j < 3; ++j) {
+        for (size_t i = 0; i < 3; ++i) {
+            const bool middle_x = i == 1, middle_y = j == 1;
+            if (middle_x && middle_y && !b.fill) continue;
+            // The middle follows the scale of the edges above and left of it
+            const float kx = j == 0 ? top : j == 2 ? bottom : top > 0.0f ? top : bottom > 0.0f ? bottom : 1.0f;
+            const float ky = i == 0 ? left : i == 2 ? right : left > 0.0f ? left : right > 0.0f ? right : 1.0f;
+            tiled({px[i], py[j], pw[i], ph[j]}, {ax[i], ay[j], aw[i], ah[j]}, middle_x ? b.repeat_x : EdgeRepeat::Stretch,
+                  middle_y ? b.repeat_y : EdgeRepeat::Stretch, kx, ky);
+        }
+    }
+    return true;
+}
+
 bool is_push_button(const Node& n) {
     if (n.tag == "button") return true;
     const std::string_view type = n.tag == "input" ? n.attr("type") : std::string_view();
@@ -824,7 +923,8 @@ void paint_box_self(const LayoutBox& box, std::vector<DrawCmd>& out, float op, b
         }
 
         // 3. Borders
-        if (st.border_top > 0 || st.border_right > 0 || st.border_bottom > 0 || st.border_left > 0) {
+        if (paint_border_image(box, bb, op, out)) {
+        } else if (st.border_top > 0 || st.border_right > 0 || st.border_bottom > 0 || st.border_left > 0) {
             std::vector<DrawCmd> borders;
             add_borders(st, bb, radii, op, lines, borders);
             if (box.frame_gap_w > 0.0f) { // left of the legend, right of it and below

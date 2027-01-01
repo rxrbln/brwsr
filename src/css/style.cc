@@ -1610,6 +1610,26 @@ size_t corner_index(PropId pid) {
     return pid == PropId::BorderTopLeftRadius ? 0 : pid == PropId::BorderTopRightRadius ? 1 : pid == PropId::BorderBottomRightRadius ? 2 : 3;
 }
 
+void copy_border_image(ComputedStyle& st, const ComputedStyle& from, PropId pid) {
+    if (pid == PropId::BorderImage || !(st.border_image.p || from.border_image.p)) {
+        st.border_image = from.border_image;
+        return;
+    }
+    BorderImage b = st.border_image.get();
+    const BorderImage other = from.border_image.get();
+    if (pid == PropId::BorderImageSource) b.source = other.source;
+    else if (pid == PropId::BorderImageWidth) b.width = other.width;
+    else if (pid == PropId::BorderImageOutset) b.outset = other.outset;
+    else if (pid == PropId::BorderImageSlice) {
+        b.slice = other.slice;
+        b.fill = other.fill;
+    } else {
+        b.repeat_x = other.repeat_x;
+        b.repeat_y = other.repeat_y;
+    }
+    st.border_image.p = std::make_shared<const BorderImage>(std::move(b));
+}
+
 void copy_corners(ComputedStyle& st, const ComputedStyle& from, PropId pid) {
     if (pid == PropId::BorderRadius) {
         st.corners = from.corners;
@@ -1725,7 +1745,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::PaddingRight: st.padding.right = reset_src.padding.right; break;
     case PropId::PaddingBottom: st.padding.bottom = reset_src.padding.bottom; break;
     case PropId::PaddingLeft: st.padding.left = reset_src.padding.left; break;
-    case PropId::Border:
+    case PropId::Border: copy_border_image(st, reset_src, PropId::BorderImage); [[fallthrough]];
     case PropId::BorderTop:
     case PropId::BorderRight:
     case PropId::BorderBottom:
@@ -1750,8 +1770,14 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::BorderTopRightRadius:
     case PropId::BorderBottomRightRadius:
     case PropId::BorderBottomLeftRadius:
-        copy_corners(st, S{}, pid);
+        copy_corners(st, reset_src, pid);
         break;
+    case PropId::BorderImage:
+    case PropId::BorderImageSource:
+    case PropId::BorderImageSlice:
+    case PropId::BorderImageWidth:
+    case PropId::BorderImageOutset:
+    case PropId::BorderImageRepeat: copy_border_image(st, reset_src, pid); break;
     case PropId::BorderSpacing: inherit(&S::border_spacing, &S::border_spacing_y); break;
     case PropId::BorderCollapse: inherit(&S::border_collapse); break;
     case PropId::TableLayout: reset(&S::table_layout_fixed); break;
@@ -2846,6 +2872,90 @@ bool known_keyword(PropId pid, std::string_view val) {
     }
 }
 
+// One longhand of border-image, or all of them (CSS Backgrounds 3, 6)
+bool parse_border_image(std::string_view val, PropId pid, const ValueContext& cx, BorderImage& out) {
+    const auto repeat_word = [](std::string_view t, EdgeRepeat& r) {
+        static constexpr std::pair<std::string_view, EdgeRepeat> kNames[] = {
+            {"stretch", EdgeRepeat::Stretch}, {"repeat", EdgeRepeat::Repeat}, {"round", EdgeRepeat::Round}, {"space", EdgeRepeat::Space}};
+        return parse_keyword(t, kNames, r);
+    };
+    const auto side = [&](std::string_view t, PropId what, Length& l) {
+        float number = 0.0f;
+        if (parse_number(t, number)) {
+            l = {number, 0.0f, Length::Unit::Fr};
+            return number >= 0.0f;
+        }
+        if (!parse_length(t, l, cx.font, cx.root_font, cx.vw, cx.vh) || l.is_intrinsic()) return false;
+        if (l.is_auto()) return what == PropId::BorderImageWidth;
+        const bool percent = l.unit == Length::Unit::Percent || l.unit == Length::Unit::Calc;
+        if (percent ? what == PropId::BorderImageOutset : what == PropId::BorderImageSlice) return false;
+        if (!percent) l = Length::px(l.resolve(0.0f, cx.font, cx.root_font, cx.vw, cx.vh));
+        if (t.back() == ')' && l.unit != Length::Unit::Calc) l.value = std::max(0.0f, l.value);
+        return l.unit == Length::Unit::Calc || l.value >= 0.0f;
+    };
+    const auto sides = [&](const std::vector<std::string_view>& t, PropId what, std::array<Length, 4>& to) {
+        if (t.empty() || t.size() > 4) return false;
+        for (size_t i = 0; i < 4; ++i)
+            if (!side(t[i < t.size() ? i : i == 3 && t.size() > 1 ? 1 : 0], what, to[i])) return false;
+        return true;
+    };
+    const auto split = [](std::string_view v) {
+        const auto t = split_css_tokens(v);
+        return std::vector<std::string_view>(t.begin(), t.end());
+    };
+    const auto slices = [&](std::vector<std::string_view> t, BorderImage& b) {
+        const bool first = !t.empty() && ascii_ieq(t.front(), "fill"), last = t.size() > 1 && ascii_ieq(t.back(), "fill");
+        if (first) t.erase(t.begin());
+        else if (last) t.pop_back();
+        b.fill = first || last;
+        return sides(t, PropId::BorderImageSlice, b.slice);
+    };
+    BorderImage b = out;
+    if (pid == PropId::BorderImageSource) {
+        if (!parse_fill_image(val, cx, b.source)) return false;
+    } else if (pid == PropId::BorderImageSlice) {
+        if (!slices(split(val), b)) return false;
+    } else if (pid == PropId::BorderImageWidth || pid == PropId::BorderImageOutset) {
+        if (!sides(split(val), pid, pid == PropId::BorderImageWidth ? b.width : b.outset)) return false;
+    } else if (pid == PropId::BorderImageRepeat) {
+        const auto t = split(val);
+        if (t.empty() || t.size() > 2 || !repeat_word(t[0], b.repeat_x) || !repeat_word(t.back(), b.repeat_y)) return false;
+    } else {
+        b = {};
+        const auto parts = split_top_level(val, '/');
+        if (parts.size() > 3) return false;
+        bool source = false, repeat = false;
+        for (size_t i = 0; i < parts.size(); ++i) {
+            std::vector<std::string_view> own;
+            const auto t = split(parts[i]);
+            for (size_t k = 0; k < t.size(); ++k) {
+                EdgeRepeat r, second;
+                Length l;
+                if ((i == 0 && ascii_ieq(t[k], "fill")) || (!ascii_ieq(t[k], "none") && side(t[k], i == 0 ? PropId::BorderImageSlice : i == 1 ? PropId::BorderImageWidth : PropId::BorderImageOutset, l))) {
+                    if (!own.empty() && own.back().data() != t[k - 1].data()) return false; // not side by side
+                    own.push_back(t[k]);
+                } else if (repeat_word(t[k], r)) {
+                    if (repeat) return false;
+                    repeat = true;
+                    b.repeat_x = b.repeat_y = r;
+                    if (k + 1 < t.size() && repeat_word(t[k + 1], second)) {
+                        b.repeat_y = second;
+                        ++k;
+                    }
+                } else {
+                    if (source || !parse_fill_image(t[k], cx, b.source)) return false;
+                    source = true;
+                }
+            }
+            if (i == 0 ? (!own.empty() || parts.size() > 1) && !slices(own, b)
+                : i == 1 ? (!own.empty() || parts.size() < 3) && !sides(own, PropId::BorderImageWidth, b.width)
+                         : !sides(own, PropId::BorderImageOutset, b.outset)) return false;
+        }
+    }
+    out = std::move(b);
+    return true;
+}
+
 // border-radius with its radii along y behind a slash, or a single corner
 bool parse_corners(std::string_view val, PropId pid, float fp, float root_font, float vw, float vh, CornerStyle& out) {
     const auto radius = [&](std::string_view t, Length& l) {
@@ -3571,6 +3681,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::BorderLeft: {
         LineParts line;
         if (!parse_line(val, line, fp, root_font, vw, vh, st.color)) break;
+        if (pid == PropId::Border) st.border_image = {};
         for (size_t i = 0; i < 4; ++i) {
             if (const int only = border_side(pid); only >= 0 && static_cast<size_t>(only) != i) continue;
             st.*kBorderSides[i].width = line.width;
@@ -3606,6 +3717,18 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         set_border_sides<float>(pid, val, [&](std::string_view t, float& out) { return parse_line_width(t, out, fp, root_font, vw, vh); },
                                 [&](size_t i, float v) { st.*kBorderSides[i].width = v; });
         break;
+    case PropId::BorderImage:
+    case PropId::BorderImageSource:
+    case PropId::BorderImageSlice:
+    case PropId::BorderImageWidth:
+    case PropId::BorderImageOutset:
+    case PropId::BorderImageRepeat: {
+        if (ascii_ieq(val, "initial") || ascii_ieq(val, "unset")) unset_property(st, parent, pid);
+        else if (ascii_ieq(val, "inherit")) copy_border_image(st, parent ? *parent : ComputedStyle{}, pid);
+        else if (BorderImage b = st.border_image.get(); parse_border_image(val, pid, {st.color, fp, root_font, vw, vh}, b))
+            st.border_image.p = std::make_shared<const BorderImage>(std::move(b));
+        break;
+    }
     case PropId::BorderRadius:
     case PropId::BorderTopLeftRadius:
     case PropId::BorderTopRightRadius:
@@ -6813,6 +6936,7 @@ void copy_paint_style(ComputedStyle& to, const ComputedStyle& from) {
     to.background = from.background;
     to.bg = from.bg;
     to.mask = from.mask;
+    to.border_image = from.border_image;
     for (const BorderSide& side : kBorderSides) {
         to.*side.color = from.*side.color;
         to.*side.style = from.*side.style;
@@ -7158,6 +7282,23 @@ bool supports_declaration(std::string_view prop, std::string_view val) {
         float ratio;
         bool with_auto;
         return parse_aspect_ratio(val, ratio, with_auto);
+    }
+    case PropId::BorderRadius:
+    case PropId::BorderTopLeftRadius:
+    case PropId::BorderTopRightRadius:
+    case PropId::BorderBottomLeftRadius:
+    case PropId::BorderBottomRightRadius: {
+        CornerStyle c;
+        return parse_corners(val, pid, 16.0f, 16.0f, 1280.0f, 800.0f, c);
+    }
+    case PropId::BorderImage:
+    case PropId::BorderImageSource:
+    case PropId::BorderImageSlice:
+    case PropId::BorderImageWidth:
+    case PropId::BorderImageOutset:
+    case PropId::BorderImageRepeat: {
+        BorderImage b;
+        return parse_border_image(val, pid, {Color::black(), 16.0f, 16.0f, 1280.0f, 800.0f}, b);
     }
     case PropId::GridTemplateAreas: {
         GridAreas areas;

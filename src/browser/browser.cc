@@ -4350,6 +4350,7 @@ void Browser::collect_images(const ResourceScope& scope) {
     auto queue_fills = [&](const ComputedStyle& st) {
         if (st.bg) for (const FillImage& i : st.bg->images) if (!i.url.empty()) queue_img(i.url);
         if (st.mask) for (const FillImage& i : st.mask->images) if (!i.url.empty()) queue_img(i.url, nullptr, true);
+        if (st.border_image && !st.border_image.p->source.url.empty()) queue_img(st.border_image.p->source.url);
         if (st.content_parts) for (const auto& p : *st.content_parts) if (!p.url.empty()) queue_img(p.url);
     };
 
@@ -5991,6 +5992,7 @@ bool Browser::can_keep_layout(const Node* n, const ComputedStyle& old_style, con
     // Images that are not there have to be loaded first
     for (const FillStyleRef* fill : {&new_style.bg, &new_style.mask})
         if (*fill) for (const FillImage& i : (*fill)->images) if (!i.url.empty() && !_images.count(i.url)) return false;
+    if (new_style.border_image && !new_style.border_image.p->source.url.empty() && !_images.count(new_style.border_image.p->source.url)) return false;
     if (background && new_style.writing_mode != WritingMode::HorizontalTb) return false;
     if (text && (new_style.before_style || new_style.after_style || n->shadow_root)) return false;
     // The lines go on in the elements inside, which are repainted along
