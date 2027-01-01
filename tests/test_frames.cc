@@ -123,6 +123,18 @@ void test_storage_areas() {
 void test_storage_files() {
     using brwsr::StorageArea;
     const TestDir dir("storage_files");
+    {
+        using brwsr::OriginFile;
+        const std::string path = dir.path + "/stamp.dat";
+        OriginFile writer({path, ""}), reader({path, ""});
+        std::string bytes;
+        CHECK(!writer.changed());
+        CHECK(writer.replace("one") == OriginFile::Write::Ok && !writer.changed());
+        CHECK(reader.read(bytes) == OriginFile::Read::Ok && bytes == "one" && !reader.changed());
+        CHECK(writer.replace("two") == OriginFile::Write::Ok && !writer.changed());
+        CHECK(reader.changed() && reader.replace("old") == OriginFile::Write::Changed);
+        CHECK(std::filesystem::remove(path) && writer.changed());
+    }
     const std::string file = dir.path + "/ls.dat";
     const auto write = [&](const std::string& bytes) { std::ofstream(file, std::ios::binary) << bytes; };
     const auto le = [](uint32_t n) { return std::string{static_cast<char>(n), static_cast<char>(n >> 8), static_cast<char>(n >> 16), static_cast<char>(n >> 24)}; };

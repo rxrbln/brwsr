@@ -47,7 +47,18 @@ public:
 
 private:
     OriginPlace _place;
-    struct stat _stamp {};
+#ifdef _WIN32
+    struct Stamp {
+        uint64_t index, written, st_size;
+        uint32_t volume;
+        bool present;
+        bool operator==(const Stamp&) const = default;
+    };
+#else
+    using Stamp = struct stat;
+#endif
+    static bool file_stamp(int fd, Stamp& stamp);
+    Stamp _stamp {};
     bool _damaged = false, _reported = false;
     std::chrono::steady_clock::time_point _busy_since{};
 

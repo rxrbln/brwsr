@@ -13,6 +13,7 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#include <io.h>
 #include <process.h>
 #include <windows.h>
 #endif
@@ -76,13 +77,30 @@ const timespec& modified(const struct stat& st) {
 
 } // namespace
 
-bool OriginFile::changed() const {
-    struct stat now {};
-    if (::stat(_place.path.c_str(), &now) != 0) return _stamp.st_ino != 0;
+bool OriginFile::file_stamp(int fd, Stamp& stamp) {
 #ifdef _WIN32
-    return now.st_ino != _stamp.st_ino || now.st_dev != _stamp.st_dev || now.st_size != _stamp.st_size ||
-           now.st_mtime != _stamp.st_mtime;
+    // The CRT reports different device numbers for stat and fstat and no useful inode.
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(reinterpret_cast<HANDLE>(::_get_osfhandle(fd)), &info)) return false;
+    stamp = {(uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+             (uint64_t(info.ftLastWriteTime.dwHighDateTime) << 32) | info.ftLastWriteTime.dwLowDateTime,
+             (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow, info.dwVolumeSerialNumber, true};
+    return true;
 #else
+    return ::fstat(fd, &stamp) == 0;
+#endif
+}
+
+bool OriginFile::changed() const {
+    Stamp now {};
+#ifdef _WIN32
+    const int fd = ::open(_place.path.c_str(), O_RDONLY | O_BINARY);
+    if (fd < 0) return errno != ENOENT || _stamp.present;
+    const bool ok = file_stamp(fd, now);
+    ::close(fd);
+    return !ok || now != _stamp;
+#else
+    if (::stat(_place.path.c_str(), &now) != 0) return _stamp.st_ino != 0;
     return now.st_ino != _stamp.st_ino || now.st_dev != _stamp.st_dev || now.st_size != _stamp.st_size ||
            modified(now).tv_sec != modified(_stamp).tv_sec || modified(now).tv_nsec != modified(_stamp).tv_nsec;
 #endif
@@ -94,8 +112,8 @@ OriginFile::Read OriginFile::read(std::string& out) {
     _damaged = false;
     FILE* fp = std::fopen(_place.path.c_str(), "rb");
     if (!fp) return errno == ENOENT ? Read::None : Read::Unreadable;
-    struct stat stamp {};
-    bool ok = ::fstat(::fileno(fp), &stamp) == 0;
+    Stamp stamp {};
+    bool ok = file_stamp(::fileno(fp), stamp);
     if (ok && stamp.st_size > 0) out.reserve(static_cast<size_t>(stamp.st_size));
     char part[65536];
     for (size_t n; ok && (n = std::fread(part, 1, sizeof part, fp)) > 0;) out.append(part, n);
@@ -175,8 +193,8 @@ OriginFile::Write OriginFile::replace(std::string_view bytes, bool last) {
     const std::string next = _place.path + ".new" + (lock.held() ? "" : "-" + std::to_string(::getpid()));
     FILE* fp = std::fopen(next.c_str(), "wb");
     if (!fp) return Write::Failed;
-    struct stat stamp {};
-    bool ok = std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size() && std::fflush(fp) == 0 && ::fstat(::fileno(fp), &stamp) == 0;
+    Stamp stamp {};
+    bool ok = std::fwrite(bytes.data(), 1, bytes.size(), fp) == bytes.size() && std::fflush(fp) == 0 && file_stamp(::fileno(fp), stamp);
 #ifdef _WIN32
     ok = std::fclose(fp) == 0 && ok && ::MoveFileExA(next.c_str(), _place.path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
 #else
