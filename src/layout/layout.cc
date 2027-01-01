@@ -6599,29 +6599,66 @@ struct LayoutCtx {
         box.children.push_back(std::move(lb));
         return *it;
     }
-    // The room beside the floats at y
-    __attribute__((noinline)) static void float_bounds(const FloatList& floats, const Rect& in, float y, float& left, float& right) {
+    // The room beside the floats at y, or for the height h from there
+    __attribute__((noinline)) static void float_bounds(const FloatList& floats, const Rect& in, float y, float& left, float& right, float h = 0.0f) {
         left = in.x;
         right = in.x + in.w;
-        floats.narrow(y, left, right);
+        floats.narrow(y, left, right, h);
     }
     // CSS 2.1 9.5: a block with a context of its own stands beside the floats, or below if it is too wide
-    __attribute__((noinline)) void beside_floats(const Node* ch, const FloatList& floats, const Rect& in, float& top, float& bx, float& bw) {
+    __attribute__((noinline)) void beside_floats(const Node* ch, const FloatList& floats, const Rect& in, float child_ch, float& top, float& bx, float& bw) {
         const ComputedStyle& cst = style_of(ch);
-        const bool fixed_w = has_forced_width(ch, cst);
+        const bool fixed_w = has_forced_width(ch, cst) && cst.width.unit != Length::Unit::FitContent, centred = cst.margin.right.is_auto();
         const float ml = cst.margin.left.is_auto() ? 0.0f : len(cst.margin.left, in.w, cst.font_size);
-        const float mr = cst.margin.right.is_auto() ? 0.0f : len(cst.margin.right, in.w, cst.font_size);
-        const float need = fixed_w || cst.display == Display::Table ? compute_min_content_width(ch, in.w) : 1.0f;
+        const float mr = centred ? 0.0f : len(cst.margin.right, in.w, cst.font_size);
+        const float need = least_width(ch, in.w);
         constexpr float kNone = std::numeric_limits<float>::infinity();
-        for (float below = kNone, lx, rx;; top = below) {
-            float_bounds(floats, in, top, lx, rx);
-            bx = std::max(in.x, lx - std::max(0.0f, ml));
-            const float room = std::min(in.x + in.w, rx + std::max(0.0f, mr)) - bx;
-            below = floats.next_bottom(top, true);
-            if (room - ml - mr < need - 0.5f && below != kNone) continue;
-            if (!fixed_w) bw = room;
-            return;
+        const float x = bx, w = bw;
+        for (float h = 0.0f, lx, rx, llx, lrx;;) {
+            float_bounds(floats, in, top, lx, rx, h);
+            bx = x;
+            bw = w;
+            if (lx > in.x || rx < in.x + in.w) {
+                const float from = std::max(lx, in.x + ml), room = std::max(0.0f, std::min(rx, in.x + in.w - mr) - from);
+                const float below = floats.next_bottom(top, true, h);
+                if (room < need - 0.5f && below != kNone) {
+                    top = below;
+                    continue;
+                }
+                bx = from - ml;
+                if (!fixed_w) bw = room + ml + mr;
+                else if (cst.margin.left.is_auto()) bx -= (in.w - room) * (centred ? 0.5f : 1.0f); // it is put into in.w
+            }
+            // Its height tells whether it reaches floats further down that leave less room
+            float_bounds(floats, in, top, llx, lrx, kNone);
+            if (llx <= lx && lrx >= rx) return;
+            const float high = trial_height(ch, bw, child_ch, bx, top);
+            float_bounds(floats, in, top, llx, lrx, high);
+            if (high <= h || (llx <= lx && lrx >= rx)) return;
+            h = high;
         }
+    }
+    // The least border box that a block needs in in_w
+    float least_width(const Node* n, float in_w) {
+        const ComputedStyle& st = style_of(n);
+        const float pb = len(st.padding.left, in_w, st.font_size) + len(st.padding.right, in_w, st.font_size) + st.border_left + st.border_right;
+        const float sides = st.box_sizing == BoxSizing::ContentBox ? pb : 0.0f;
+        const auto given = [](const Length& l) { return !l.is_auto() && !l.is_intrinsic(); };
+        float w = st.display == Display::Table || (!given(st.width) && has_forced_width(n, st)) ? compute_min_content_width(n, in_w) : pb;
+        if (given(st.width)) w = std::max(w, len(st.width, in_w, st.font_size) + sides);
+        if (given(st.max_width) && st.display != Display::Table) w = std::min(w, len(st.max_width, in_w, st.font_size) + sides);
+        if (given(st.min_width)) w = std::max(w, len(st.min_width, in_w, st.font_size) + sides);
+        return std::max(w, pb);
+    }
+    __attribute__((noinline)) float trial_height(const Node* ch, float w, float child_ch, float x, float y) {
+        std::vector<PendingOof> unused;
+        auto* const abs = std::exchange(cur_pending_abs, &unused);
+        auto* const fixed = std::exchange(cur_pending_fixed, &unused);
+        FloatList none;
+        const auto b = layout_element_impl(ch, w, child_ch, x, y, false, -1.0f, -1.0f, &none);
+        cur_pending_abs = abs;
+        cur_pending_fixed = fixed;
+        return b ? b->border_box.h : 0.0f;
     }
     float place_captions_below(LayoutBox& box) const {
         const float from = box.border_box.y + box.border_box.h;
@@ -6948,7 +6985,7 @@ struct LayoutCtx {
             const MarginSet margins = ctx.top_margins(ch, box.content_box.w);
             const float hypo = cur_y + gap_with(margins);
             BlockPlace at = place(cst, &margins);
-            if (!floats.empty() && ctx.is_bfc_root(ch, cst)) ctx.beside_floats(ch, floats, box.content_box, at.top, at.x, at.w);
+            if (!floats.empty() && ctx.is_bfc_root(ch, cst)) ctx.beside_floats(ch, floats, box.content_box, child_ch, at.top, at.x, at.w);
             at.cleared = at.top > hypo;
             hand_trim(ch);
             trim_first = false;

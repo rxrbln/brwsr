@@ -3566,6 +3566,148 @@ void test_content_of_low_buttons() {
 35 0 0 40 60)_");
 }
 
+// CSS 2.1 9.5; the answers are those of Chromium
+void test_boxes_beside_floats() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.c{width:300px;margin:0 0 10px 20px}.g::after{content:"";display:table;clear:both}.g>b{float:left;width:50px;height:20px;margin-bottom:24px}.x{display:flex;height:20px}.y{margin-top:-24px}u{display:inline-block;width:10px;height:10px}</style>
+<div class=c><div class=g><b></b></div><div class="x y" style="width:300px"></div></div>
+<div class=c><div class=g><b></b></div><div class="x y" style="width:324px;margin-left:-24px"></div></div>
+<div class=c><div class=g><b></b></div><div class="x y" style="width:200px"></div></div>
+<div class=c><div class=g><b></b></div><div class="x y" style="width:280px;margin-left:-24px"></div></div>
+<div class=c><div class=g><b></b></div><div class="x y" style="width:250px;margin-right:-40px"></div></div>
+<div class=c><div class=g><b></b></div><div class="x y" style="width:280px;margin-right:-40px"></div></div>
+<div class=c><div class=g><b></b></div><div class="y" style="overflow:hidden;height:20px"></div></div>
+<div class=c><div class=g><b></b></div><div class="y" style="overflow:hidden;height:20px;margin-left:-24px"></div></div>
+<div class=c><div class=g><b></b></div><table class="y" style="width:300px;height:20px"><tr><td></table></div>
+<div class=c><div class=g><b></b><b style="height:30px"></b></div><div class="x y" style="width:324px;margin-left:-24px"></div></div>
+<div class=c><div class=g><b style="float:right"></b></div><div class="x y" style="width:324px;margin-left:-24px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="width:324px;margin-left:-24px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="width:274px;margin-left:-24px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="width:250px;margin-left:-24px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="width:250px;margin-left:24px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="width:251px;margin-left:24px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="margin-left:-24px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="width:100px;margin:0 auto"></div></div>
+<div class=c><b style="float:right;width:50px;height:20px"></b><div class="x" style="width:100px;margin:0 auto"></div></div>
+<div class=c><b style="float:right;width:50px;height:20px"></b><div class="x" style="width:100px;margin:0 0 0 auto"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="margin:0 20px 0 10px"></div></div>
+<div class=c><b style="float:left;width:400px;height:20px"></b><div class="x" style="width:100px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><table class="x" style="display:table;border-spacing:0;margin-left:-24px"><tr><td style="width:274px;padding:0"></table></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div style="margin-right:200px"><div class="x" style="width:100px"></div></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div style="margin-right:200px"><div class="x" style="width:50px"></div></div></div>
+<div class=c><b style="float:right;width:50px;height:20px"></b><div class="x" style="width:250px;margin-left:-24px"></div></div>
+<div class=c><b style="float:right;width:50px;height:20px"></b><div class="x" style="width:270px;margin-left:-24px"></div></div>
+<div class=c><b style="float:right;width:50px;height:20px"></b><div class="x" style="margin-left:-24px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="margin:0 -30px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><b style="float:left;clear:left;width:150px;height:20px"></b><div class="x" style="margin:0 auto;width:150px;height:60px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="margin:0 auto 0 30px;width:50%;height:60px"></div></div>
+<div class=c><b style="float:left;width:350px;height:20px"></b><div class="x" style="height:60px"></div></div>
+<div class=c><b style="float:left;width:50px;height:20px"></b><div class="x" style="width:20%;margin:0 auto"></div></div>)_",
+        R"_([...document.querySelectorAll('body>div>:last-child')].map((e,i)=>{const r=e.getBoundingClientRect(),p=e.closest('body>*').getBoundingClientRect();return i+' '+[r.x-p.x,r.y-p.y,r.width,r.height].map(v=>Math.round(v*10)/10).join(' ')}).join('\n'))_", R"_(0 0 44 300 20
+1 -24 44 324 20
+2 50 20 200 20
+3 -24 44 280 20
+4 50 20 250 20
+5 0 44 280 20
+6 50 20 250 20
+7 50 20 250 20
+8 0 44 300 20
+9 -24 54 324 20
+10 -24 44 324 20
+11 -24 20 324 20
+12 -24 20 274 20
+13 50 0 250 20
+14 50 0 250 20
+15 24 20 251 20
+16 50 0 250 20
+17 125 0 100 20
+18 75 0 100 20
+19 150 0 100 20
+20 50 0 230 20
+21 0 20 100 20
+22 50 0 250 20
+23 0 0 100 40
+24 0 0 100 20
+25 0 0 250 20
+26 -24 20 270 20
+27 0 0 250 20
+28 50 0 250 20
+29 150 0 150 60
+30 50 0 150 60
+31 350 0 0 60
+32 145 0 60 20)_");
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.c{width:300px;margin:0 0 10px 20px;min-height:90px}b{float:left;width:50px;height:20px}b+b{clear:left;width:150px}.x{overflow:hidden}i{display:inline-block;width:40px;height:20px;vertical-align:top}</style>
+<div class=c><b style="width:300px"></b><div class=x style="height:60px"></div></div>
+<div class=c><b style="width:301px"></b><div class=x style="height:60px"></div></div>
+<div class=c><b style="width:299.5px"></b><div class=x style="height:60px"></div></div>
+<div class=c><b style="width:320px"></b><div class=x><i></i><i></i></div></div>
+<div class=c><b style="width:280px"></b><div class=x><i></i><i></i></div></div>
+<div class=c><b></b><b></b><div class=x style="height:60px"></div></div>
+<div class=c><b></b><b></b><div class=x style="height:20px"></div></div>
+<div class=c><b></b><b></b><div class=x style="height:60px;width:160px"></div></div>
+<div class=c><b></b><b></b><div class=x style="height:60px;width:240px"></div></div>
+<div class=c><b></b><b></b><div class=x><i></i><i></i><i></i></div></div>
+<div class=c><b></b><b></b><div class=x><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=c><b></b><b></b><div class=x><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=c><b></b><b></b><div class=x style="width:120px"><i></i><i></i><i></i><i></i></div></div>
+<div class=c><b></b><b style="width:200px"></b><div class=x style="width:120px"><i></i><i></i><i></i><i></i></div></div>
+<div class=c><b></b><b style="clear:none;float:right;width:100px;height:40px"></b><div class=x style="height:60px"></div></div>
+<div class=c><b></b><b style="height:10px"></b><div class=x style="height:60px;width:200px"></div></div>
+<div class=c><b></b><b></b><div class=x style="height:60px;margin-left:60px"></div></div>
+<div class=c><b></b><b></b><table class=x style="width:200px;border-spacing:0;height:60px"><tr><td></table></div>
+<div class=c><b></b><b></b><table class=x style="border-spacing:0"><tr><td style="padding:0"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></table></div>
+<div class=c><b></b><b></b><div class=x style="display:flex;flex-wrap:wrap"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=c><b></b><b></b><div><div class=x style="height:60px"></div></div></div>
+<div class=c><b></b><b></b><div style="margin-top:10px" class=x><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><p style="margin:0">a</p></div>
+<div class=c><b></b><b></b><div class=x style="height:60px;width:270px"></div></div>
+<div class=c><b></b><b style="width:280px"></b><div class=x><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=c><b></b><div class=x style="width:100%;height:20px"></div></div>
+<div class=c><b></b><div class=x style="width:80%;height:20px"></div></div>
+<div class=c><b></b><div class=x style="width:80%;padding:5px;height:20px"></div></div>
+<div class=c><b></b><div class=x style="width:100%;max-width:200px;height:20px"></div></div>
+<div class=c><b></b><div class=x style="width:10%;min-width:260px;height:20px"></div></div>
+<div class=c><b></b><div class=x style="min-width:260px;height:20px"></div></div>
+<div class=c><b style="width:290px"></b><div class=x style="padding:0 8px;height:20px"></div></div>
+<div class=c><b></b><div class=x style="width:max-content"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=c><b></b><div class=x style="width:fit-content"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
+<div class=c><b></b><img class=x style="display:block;width:100%;height:20px"></div>
+<div class=c><b></b><table class=x style="width:100%;border-spacing:0;height:20px"><tr><td></table></div>)_",
+        R"_([...document.querySelectorAll('.x')].map((e,i)=>{const r=e.getBoundingClientRect(),p=e.closest('body>*').getBoundingClientRect();return i+' '+[r.x-p.x,r.y-p.y,r.width,r.height].map(v=>Math.round(v*10)/10).join(' ')}).join('\n'))_", R"_(0 300 0 0 60
+1 301 0 0 60
+2 299.5 0 0.5 60
+3 320 0 0 40
+4 280 0 20 40
+5 150 0 150 60
+6 50 0 250 20
+7 0 40 160 60
+8 0 40 240 60
+9 50 0 250 20
+10 50 0 250 20
+11 150 0 150 60
+12 150 0 120 40
+13 0 40 120 40
+14 50 0 150 60
+15 0 30 200 60
+16 150 0 150 60
+17 0 40 200 60
+18 150 0 150 60
+19 150 0 150 60
+20 150 0 150 60
+21 150 0 150 60
+22 0 40 270 60
+23 280 0 20 140
+24 0 20 300 20
+25 50 0 240 20
+26 50 0 250 30
+27 50 0 200 20
+28 0 20 260 20
+29 0 20 300 20
+30 0 20 300 20
+31 0 20 280 20
+32 50 0 250 40
+33 0 20 300 20
+34 0 20 300 20)_");
+}
+
 // Percentages of an item that is stretched, even by nothing
 void test_percent_height_in_items() {
     check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}.f{display:flex;width:300px;margin-bottom:5px}.g{display:grid;grid-template-columns:1fr 1fr;width:300px;margin-bottom:5px}.p{width:50px;height:60px}.i{display:inline-block;height:100%;width:20px;vertical-align:top}.b{height:100%;width:20px}.t{height:60px;width:30px}</style>
@@ -11590,6 +11732,7 @@ void run_css_tests() {
     test_picture_boxes();
     test_least_widths_in_grids();
     test_rects_around_blocks();
+    test_boxes_beside_floats();
     test_content_of_low_buttons();
     test_fit_content_in_narrow_boxes();
     test_broken_sheets();
