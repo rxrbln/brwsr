@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <deque>
 #include <list>
 #include <map>
 #include <memory>
@@ -182,7 +183,7 @@ public:
     bool load_html(std::string_view html, const Url& base_url, std::string_view csp_header = {},
                    ReferrerPolicy referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin,
                    Encoding encoding = Encoding::Utf8); // what the bytes had, `html` is UTF-8
-    const CspPolicy& csp_policy() const { return _csp; }
+    const DocumentCsp& csp_policy() { return csp_of(0u); }
     void go_back();
     void go_forward();
     void reload();
@@ -388,7 +389,7 @@ private:
     // A font file belongs to one document: another has to ask for it with its own origin and policy
     std::string font_document(uint32_t frame);
     void declare_web_fonts();
-    FontFaceDecl font_decl(const FontFaceRule& rule, const Url& base, bool page_csp, uint32_t frame);
+    FontFaceDecl font_decl(const FontFaceRule& rule, const Url& base, const DocumentCsp& csp, uint32_t frame);
     // Fonts as scripts see them (script_fonts.cc)
     struct CssFont { // an @font-face rule
         uint64_t number = 0; // given when a script asks
@@ -425,7 +426,6 @@ private:
         uint32_t client = 0; // the document that asks
         Url base;
         MediaEnv env;
-        bool page_csp = true;
     };
     ResourceScope resource_scope(uint32_t frame);
     ResourceScope resource_scope(const Node* node);
@@ -442,6 +442,7 @@ private:
     bool fire_image_events();
     bool drain_async_fetches();
     void run_scripts(Node* node);
+    bool script_allowed(const Node& script, std::string_view url, std::string_view text); // by the policies of its document
     bool run_inline_script(Node* script);
     bool script_error_readable(const Node* script, const std::string& url) const;
     void script_failed(const std::string& label, const std::string& error, bool muted);
@@ -764,7 +765,6 @@ private:
         std::vector<std::string> loaded_sheet_keys;
         bool sheets_synced = false;
         bool load_event = false; // a blank document with an address fires it once
-        bool page_csp = false; // about:blank and srcdoc have the policy of the document that made them
         bool retry_truncated_layout = false; // see _retry_truncated_layout
         bool scroll_to_fragment = false;     // at the next layout
         float scroll_y = 0.0f;
@@ -778,24 +778,34 @@ private:
         std::unordered_set<std::string> attempted_images;
         SoftwareRenderer sw;
     };
-    // The policy for what a document or its Worker loads, null = none; self is its 'self'
-    std::shared_ptr<const CspPolicy> policy_for(const JsHttpRequest& req, std::string& self) const;
-    const std::shared_ptr<const CspPolicy>* csp_before_meta(const Node& element) const; // nullptr: _csp holds for it
-    const CspPolicy& csp_for(const Node& element) const;
-    bool csp_admits(HttpRequest& req, const Node& element); // with the policy of the page; then it holds for redirects, too
+    // The policies in force for what a document loads and runs; 0 = the page
+    struct DocumentPolicies {
+        DocumentCsp all;
+        std::deque<DocumentCsp> before; // without the <meta> policies from the first, second ... on
+    };
+    DocumentPolicies& policies_of(uint32_t document_id);
+    DocumentCsp& csp_of(uint32_t document_id) { return policies_of(document_id).all; }
+    DocumentCsp& csp_of(const Document& doc) { return csp_of(policy_document(doc)); }
+    const DocumentCsp& csp_of(const Node& element); // a script or sheet does not meet those of a <meta> behind it
+    uint32_t policy_document(const Document& doc) const { return &doc == _doc.get() || !doc.root ? 0u : static_cast<uint32_t>(doc.root->id); }
+    DocumentCsp csp_of(const JsHttpRequest& req); // also that of a Worker
+    // The one check of a request; then it holds for redirects, too. False = refused, and the console knows
+    bool csp_admits(const DocumentCsp& csp, HttpRequest& req, std::string_view nonce = {}, bool parser_inserted = true);
+    bool csp_admits(HttpRequest& req, const Node& element);
+    bool frame_allowed(const Url& url); // in the page
     bool sync_iframe_stylesheets(Node* iframe_node, IframeState& st, int64_t deadline_ms);
     void frame_size(const Node& frame, int& w, int& h) const;
     bool fit_frame(Node& frame, IframeState& st); // true = has another size now
 
     // `client` is the URL of the document that causes the request
     HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode, const Url& client,
-                             ReferrerPolicy referrer_policy) const;
-    HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode = RequestMode::NoCors) const {
+                             ReferrerPolicy referrer_policy);
+    HttpRequest page_request(const Url& url, RequestDestination dest, RequestMode mode = RequestMode::NoCors) {
         return page_request(url, dest, mode, _current_url, _referrer_policy);
     }
     static RequestPolicy navigation_policy(const Url& client, ReferrerPolicy referrer_policy);
     // fetch() and XHR of a script; fetch_for_page() in between checks the policy
-    bool prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpRequest& out) const;
+    bool prepare_page_fetch(const JsHttpRequest& req, const Url& u, HttpRequest& out);
     static bool convert_page_response(HttpResponse&& res, JsHttpResponse& out);
     uint32_t node_document_id(const Node& n) const;
     void set_pending_nav_client(uint32_t document_id);
@@ -826,10 +836,7 @@ private:
 
     Url _current_url;
     Url _base_url;
-    CspPolicy _csp;
-    struct EarlyElement { std::string what; std::shared_ptr<const CspPolicy> csp; };
-    std::unordered_map<uint32_t, EarlyElement> _before_csp; // scripts and styles in front of a <meta> with a policy
-    mutable std::shared_ptr<const CspPolicy> _shared_csp; // copy for the requests of the page, made on demand
+    DocumentPolicies _csp; // of the page, without the <meta> elements not taken in yet: see policies_of()
     ReferrerPolicy _referrer_policy = ReferrerPolicy::StrictOriginWhenCrossOrigin;
     std::vector<SessionEntry> _history;
     int _history_idx = -1;
@@ -936,6 +943,7 @@ private:
     const Url& client_url(uint32_t document_id) const;
     ReferrerPolicy client_referrer_policy(uint32_t document_id) const;
     std::unordered_map<uint32_t, ReferrerPolicy> _frame_referrer_policies; // of the documents in _frame_urls
+    std::unordered_map<uint32_t, DocumentPolicies> _frame_csps;
     std::unordered_map<uint32_t, Url> _frame_urls; // kept while timers of replaced documents run
     std::unordered_map<uint64_t, PendingImageFetch> _pending_async_images;
     std::unordered_map<uint64_t, std::string> _pending_async_fonts; // URLs

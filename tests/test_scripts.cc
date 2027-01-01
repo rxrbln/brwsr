@@ -166,6 +166,30 @@ void test_policy_in_the_middle() {
     if (in_head != "1,2,3,6 rgb(0, 0, 0),auto,auto,1px") std::fprintf(stderr, "  got: %s\n", in_head.c_str());
     CHECK(in_head == "1,2,3,6 rgb(0, 0, 0),auto,auto,1px");
     CHECK(run("<head>" + early + "</head><body>" + meta + rest + "<p>x</p></body>", "log.sort().join()") == "1,2,3,4,5,6");
+    // In a frame, whether from markup, from srcdoc or written by a script
+    const std::string all = "<head>" + early + meta + rest + "</head><body><p>x</p></body>";
+    const char* const in_frame = "{ const w = f.contentWindow, c = w.getComputedStyle(w.document.querySelector('p')); w.log.sort().join() + ' ' + [c.color, c.top, c.left, c.right].join() }";
+    const auto quoted = [](std::string s) {
+        for (size_t p = 0; (p = s.find('"', p)) != std::string::npos; p += 6) s.replace(p, 1, "&quot;");
+        return s;
+    };
+    const auto text = [](std::string s) {
+        for (size_t p = 0; (p = s.find("</script", p)) != std::string::npos; p += 3) s.replace(p, 2, "<\\/");
+        return "`" + s + "`";
+    };
+    const std::string srcdoc = run("<body><iframe id=f srcdoc=\"" + quoted(all) + "\"></iframe></body>", in_frame);
+    if (srcdoc != in_head) std::fprintf(stderr, "  srcdoc: %s\n", srcdoc.c_str());
+    CHECK(srcdoc == in_head);
+    const std::string written = run("<body><iframe id=f></iframe><script>{ const d = f.contentDocument; d.open(); d.write(" + text(all) + "); d.close(); }</script></body>", "f.contentWindow.log.sort().join()");
+    if (written != "1,2,3,6") std::fprintf(stderr, "  written: %s\n", written.c_str());
+    CHECK(written == "1,2,3,6");
+    // One that a script adds is for what comes later, wherever it stands
+    const std::string added = run("<head><style id=s>p{top:1px;position:relative}</style><style id=t>p{left:1px}</style></head><body><p>x</p><script>var log = [];"
+                                  "const add = (tag, text) => { const e = document.createElement(tag); e.append(text); document.body.append(e); }; const m = document.createElement('meta');"
+                                  "m.httpEquiv = 'Content-Security-Policy'; m.content = \"script-src 'nonce-x'; style-src 'none'\"; add('script', 'log.push(1)'); document.head.prepend(m);"
+                                  "add('script', 'log.push(2)'); add('style', 'p{right:1px}'); t.firstChild.data = 'p{left:2px}';</script></body>", style);
+    if (added != "1 rgb(0, 0, 0),1px,0px,0px") std::fprintf(stderr, "  added: %s\n", added.c_str());
+    CHECK(added == "1 rgb(0, 0, 0),1px,0px,0px");
 }
 
 } // namespace

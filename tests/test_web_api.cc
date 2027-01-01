@@ -163,6 +163,7 @@ void test_element_interfaces() {
     same("try { k.classList.supports('x') } catch (e) { e.name }", "TypeError");
     // Reflection
     same("var a = c('a'); a.ariaLabel = 'n'; a.role = 'tab'; [a.outerHTML, a.ariaHidden, (a.ariaLabel = null, a.outerHTML)].join()", "<a aria-label=\"n\" role=\"tab\"></a>,,<a role=\"tab\"></a>");
+    same("var m = c('meta'); m.httpEquiv = 'refresh'; m.name = 'n'; m.media = 'print'; [m.outerHTML, m.httpEquiv].join()", "<meta http-equiv=\"refresh\" name=\"n\" media=\"print\">,refresh");
     same("[i.max, i.step, i.pattern === '', i.maxLength, i.size, t.rows, t.cols, f.enctype, f.noValidate, l.htmlFor, a.spellcheck].join()", "10,3,true,-1,20,2,20,application/x-www-form-urlencoded,false,i,true");
     same("try { i.maxLength = -2 } catch (e) { e.name }", "IndexSizeError");
     // Forms

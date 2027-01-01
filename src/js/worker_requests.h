@@ -120,6 +120,7 @@ bool load_worker_script(JSRuntime* r, DomBridge* br, const std::string& url, con
     req.mode = "same-origin";
     req.destination = "worker";
     req.client_document = context_document_id(r, br);
+    req.document = running_document_id(r, br);
     JsHttpResponse res;
     const bool alone = !br->http_fetcher || !*br->http_fetcher; // an engine without a browser has no policy
     if (!(alone && blob_text) && !fetch_now(r, br, req, res)) return false;
@@ -178,6 +179,7 @@ void install_worker_requests(JSRuntime* wrt) {
         DomBridge* br = ws->owner;
         JsHttpRequest req = read_http_request(wr, br, a, argc);
         req.client_document = ws->client_document;
+        req.document = ws->document;
         req.worker = &ws->client;
         FetchWaiter w{JS_UNDEF, ws->context, fetch_fail_key(req), vmNowMs(), req.keepalive, ws->id};
         if (fetch_is_backed_off(br, w.fail_key, req)) return fromNum(0);
@@ -212,6 +214,7 @@ void install_worker_requests(JSRuntime* wrt) {
         req.mode = "no-cors";
         req.destination = "importscripts";
         req.client_document = ws->client_document;
+        req.document = ws->document;
         req.worker = &ws->client;
         JsHttpResponse res;
         return fetch_now(wr, ws->owner, req, res) ? fromPtr(TAG_STR, wr->newString(decode_text(res.body, Encoding::Utf8))) : JS_NULL;

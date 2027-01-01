@@ -557,6 +557,7 @@ struct EngineState {
     std::deque<std::string> console;
     uint32_t console_groups = 0; // the open console.group()s
     std::function<bool(Node*)> inline_script_runner;
+    std::function<bool(const Node&, std::string_view, std::string_view)> script_policy;
     NodeRef current_script;
     DomBridge* running = nullptr; // whose scripts run now
     DomBridge* page = nullptr;    // null between the pages
@@ -2041,7 +2042,7 @@ void remove_attribute(DomBridge* br, Node* n, std::string_view name) {
 
 void change_character_data(DomBridge* br, Node* n, std::string text) {
     std::string old = std::move(n->text);
-    n->text = std::move(text);
+    n->set_data(std::move(text));
     if (n->text != old) mark_dom_mutated(br->doc, n, old.empty() != n->text.empty(), true);
     if (mo_matches_mutation(br, n, 4)) queue_mutation_record(br, "characterData", n, {}, &old);
 }
@@ -7991,6 +7992,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     reflect('Label', 's', 'htmlFor:for');
     reflect('Image', 's', 'useMap align border');
     reflect('Image', 'b', 'isMap');
+    reflect('Meta', 's', 'httpEquiv:http-equiv name media');
     reflect('Input', 's', 'accept max min pattern step');
     reflect('Input TextArea', 'u', 'maxLength minLength', -1);
     reflect('Input', 'u', 'size', 20);
@@ -21116,6 +21118,7 @@ JsHttpRequest read_http_request(JSRuntime* r, const DomBridge* br, const JSVal* 
     req.method = r->toString(a[0]);
     req.url = r->toString(a[1]);
     req.client_document = context_document_id(r, br);
+    req.document = running_document_id(r, br);
     if (argc >= 3 && isTag(a[2], TAG_ARR)) {
         JSArray* ha = asPtr<JSArray>(a[2]);
         for (u32 i = 0; i < ha->len; ++i) {
@@ -24619,6 +24622,7 @@ void init_dom_bindings(DomBridge* b) {
             req.method = "GET";
             req.url = url;
             req.client_document = context_document_id(r, br);
+            req.document = running_document_id(r, br);
             JsHttpResponse res;
             const double t0 = vmNowMs();
             bool ok = (*br->http_fetcher)(req, res);
@@ -24951,6 +24955,9 @@ void init_dom_bindings(DomBridge* b) {
 
         live_lists_removed(br, sdoc->root.get(), child_ptrs(sdoc->root.get()));
         sdoc->root->clear_children();
+        if (const uint32_t before = std::exchange(sdoc->policy_count, sdoc->policy_count + parsed->policy_count)) // of earlier calls
+            walk_nodes(parsed->root.get(), true, [&](Node* n) { if (n->meta_policies != UINT32_MAX) n->meta_policies += before; });
+        std::move(parsed->inserted_policies.begin(), parsed->inserted_policies.end(), std::back_inserter(sdoc->inserted_policies));
         auto scripts = std::exchange(parsed->inserted_scripts, {});
         std::vector<Node*> script_nodes;
         for (const auto& s : scripts) script_nodes.push_back(s.node);
@@ -25015,6 +25022,7 @@ void init_dom_bindings(DomBridge* b) {
             if (script.has_src) {
                 const std::string& raw_src = script.src;
                 if (ascii_istarts_with(raw_src, "blob:") && isTag(roots[1], TAG_FUNC)) {
+                    if (br->engine->script_policy && !br->engine->script_policy(*sc, raw_src, {})) continue;
                     JSVal kv = fromPtr(TAG_STR, r->newString(raw_src));
                     GcFrame gf_kv{r->gcTop, &kv, 1};
                     r->gcTop = &gf_kv;
@@ -25030,6 +25038,8 @@ void init_dom_bindings(DomBridge* b) {
                         hreq.destination = "script";
                         hreq.nonce = nonce_of(*br, *sc);
                         hreq.client_document = responsible_document_id(br, written->root->id);
+                        hreq.document = written->root->id;
+                        hreq.meta_policies = sc->meta_policies;
                         JsHttpResponse hres;
                         const double t_io0 = vmNowMs();
                         const bool hok = (*br->http_fetcher)(hreq, hres);
@@ -25042,6 +25052,7 @@ void init_dom_bindings(DomBridge* b) {
                 }
             } else {
                 code = sc->text_content();
+                if (br->engine->script_policy && !br->engine->script_policy(*sc, {}, code)) continue;
             }
             if (code.empty()) continue;
 
@@ -26862,6 +26873,11 @@ uint32_t JsEngine::active_document_id() const {
     return b->detached ? ~0u : context_document_id(b->rt, b); // a script that outlives its page is nobody's
 }
 
+uint32_t JsEngine::running_document_id() const {
+    const DomBridge* b = _impl->state.running;
+    return !b ? 0u : b->detached ? ~0u : ::brwsr::running_document_id(b->rt, b);
+}
+
 Node* JsEngine::frame_element(const Document& doc) const {
     Node* frame = nullptr;
     if (doc.root) _impl->runtimes.each([&](const RuntimeState& st) {
@@ -28527,6 +28543,7 @@ std::string JsEngine::element_nonce(const Node& element) const {
 }
 
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)> run) { _impl->state.inline_script_runner = std::move(run); }
+void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)> allows) { _impl->state.script_policy = std::move(allows); }
 
 Node* JsEngine::current_script() const { return _impl->state.current_script; }
 
@@ -29550,6 +29567,7 @@ JsEngine::JsEngine() : _impl(std::make_unique<Impl>()) {}
 JsEngine::~JsEngine() = default;
 bool JsEngine::available() const { return false; }
 uint32_t JsEngine::active_document_id() const { return 0; }
+uint32_t JsEngine::running_document_id() const { return 0; }
 uint32_t JsEngine::blank_frame_owner(const Node&) const { return 0; }
 Node* JsEngine::frame_element(const Document&) const { return nullptr; }
 uint32_t JsEngine::responsible_document_id(const Document& doc) const { return doc.root ? static_cast<uint32_t>(doc.root->id) : 0u; }
@@ -29627,6 +29645,7 @@ void JsEngine::set_current_script(Node*) {}
 void JsEngine::report_script_error(bool) {}
 Node* JsEngine::current_script() const { return nullptr; }
 void JsEngine::set_inline_script_runner(std::function<bool(Node*)>) {}
+void JsEngine::set_script_policy(std::function<bool(const Node&, std::string_view, std::string_view)>) {}
 std::string JsEngine::element_nonce(const Node& element) const { return std::string(element.attr("nonce")); }
 void JsEngine::notify_node_destroyed(const Node*) {}
 bool JsEngine::dispatch_event(Node*, std::string_view, bool* out_dp) { if (out_dp) *out_dp = false; return false; }

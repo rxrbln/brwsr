@@ -197,6 +197,7 @@ struct Node {
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
     float img_density = 1.0f;
     uint32_t form_mark = 0;     // of a control that the parser gave to a <form> that is not around it, and of this form
+    uint32_t meta_policies = UINT32_MAX; // of a script or sheet: so many of the <meta> policies came before it, and only they apply
     uint32_t img_announced = 0; // hash of the URL whose load or error event went to this <img>
 
     std::string tag;       // name for Element / DocumentType
@@ -281,6 +282,7 @@ struct Node {
     std::string text_content() const;
     void append_text_content(std::string& out) const;
     void set_text_content(std::string_view s);
+    void set_data(std::string data); // of a text or comment
 
     Node* append_child(std::unique_ptr<Node> child);
     Node* insert_child_before(std::unique_ptr<Node> child, size_t pos);
@@ -407,6 +409,8 @@ struct Document {
         std::string src;
     };
     std::vector<InsertedScript> inserted_scripts; // those that did not run yet
+    std::vector<std::string> inserted_policies;   // of <meta http-equiv=content-security-policy>, not in force yet
+    uint32_t policy_count = 0;                    // all that came so far
     std::unordered_set<std::string> defined_custom_elements;
     std::vector<std::string> adopted_css; // CSS text from document.adoptedStyleSheets
     std::string url_hash;                 // URL fragment (without leading '#') for :target

@@ -332,6 +332,20 @@ static void note_script(Node* n) {
     if (is_module || !n->has_attr("nomodule")) n->owner_doc->inserted_scripts.push_back({NodeRef(n), is_module, has_src, std::string(n->attr("src"))});
 }
 
+static bool is_policy(const Node& n) {
+    return n.tag == "meta" && n.owner_doc && n.parent && n.parent->tag == "head" &&
+           ascii_ieq(n.attr("http-equiv"), "content-security-policy") && !n.attr("content").empty();
+}
+
+// CSP 3, 3.3: a <meta> does not apply to what came before it, until that gets another address or text
+static void meet_policies(Node& n) {
+    if (n.owner_doc && (n.tag == "script" || n.tag == "style" || n.tag == "link")) n.meta_policies = n.owner_doc->policy_count;
+}
+
+static bool names_source(std::string_view attr) {
+    return attr == "src" || attr == "href" || attr == "rel" || attr == "type" || attr == "crossorigin" || attr == "disabled";
+}
+
 static void selected_attr_changed(Node& option, bool on);
 
 void Node::set_attr(std::string_view name, std::string_view value) {
@@ -370,6 +384,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
     for (auto& kv : attrs) {
         if (kv.first == key) {
             if (kv.second == value) return;
+            if (names_source(key)) meet_policies(*this);
             const std::string old = std::exchange(kv.second, std::string(value));
             if (is_id && owner_doc) owner_doc->_on_id_changed(this, old, kv.second);
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, &kv.second);
@@ -377,6 +392,7 @@ void Node::set_attr(std::string_view name, std::string_view value) {
         }
     }
     attrs.emplace_back(std::string(key), std::string(value));
+    if (names_source(key)) meet_policies(*this);
     if (key == "src") note_script(this);
     if (tag == "option" && key == "selected") selected_attr_changed(*this, true);
     if (is_id && owner_doc) owner_doc->_on_id_changed(this, {}, attrs.back().second);
@@ -398,6 +414,7 @@ void Node::remove_attr(std::string_view name) {
         if (ascii_ieq(it->first, name)) {
             const auto [key, old] = std::move(*it);
             attrs.erase(it);
+            if (names_source(key)) meet_policies(*this);
             if (is_selected) selected_attr_changed(*this, false);
             if (is_id && owner_doc && !old.empty()) owner_doc->_on_id_changed(this, old, {});
             if (auto* deps = style_deps(this)) deps->attr_changed(*this, key, &old, nullptr);
@@ -474,11 +491,19 @@ static bool has_name(const Node& n) {
 
 void Node::set_connected_recursive(bool val) {
     std::vector<Node*> work;
-    if (val && parent) note_script(parent); // its text came
+    bool policies = false;
+    if (val && parent) { // its text came
+        meet_policies(*parent);
+        note_script(parent);
+    }
     for (Node* n = this;;) {
         if (n->connected != val) {
             n->connected = val;
-            if (val) note_script(n);
+            if (val) {
+                note_script(n);
+                meet_policies(*n);
+                policies |= is_policy(*n);
+            }
             if (n->owner_doc && n->tag == "base") n->owner_doc->_base_known = false;
             if (n->owner_doc && has_name(*n)) ++n->owner_doc->_names_gen;
             if (n->owner_doc && n->tag == "svg") ++n->owner_doc->_svg_gen;
@@ -490,20 +515,33 @@ void Node::set_connected_recursive(bool val) {
             if (n->shadow_root) work.push_back(n->shadow_root.get());
             for (const auto& ch : n->children) work.push_back(ch.get());
         }
-        if (work.empty()) return;
+        if (work.empty()) break;
         n = work.back();
         work.pop_back();
     }
+    // HTML 4.2.5.3: a policy counts when it comes into the head, and stays whatever happens to the element
+    if (policies) walk_nodes(this, true, [](Node* n) {
+        meet_policies(*n);
+        if (!is_policy(*n)) return;
+        n->owner_doc->inserted_policies.emplace_back(n->attr("content"));
+        ++n->owner_doc->policy_count;
+    }, false);
+}
+
+void Node::set_data(std::string data) {
+    text = std::move(data);
+    if (parent) meet_policies(*parent);
+    if (owner_doc && connected && is_stylesheet_node(parent)) owner_doc->stylesheets_dirty = true;
 }
 
 void Node::set_text_content(std::string_view s) {
     if (type == NodeType::Text) {
-        text.assign(s.data(), s.size());
-        if (owner_doc && connected && is_stylesheet_node(parent)) owner_doc->stylesheets_dirty = true;
+        set_data(std::string(s));
         return;
     }
     if (owner_doc && connected && is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
     clear_children();
+    meet_policies(*this);
     if (!s.empty()) {
         auto t = std::make_unique<Node>();
         t->type = NodeType::Text;
@@ -618,6 +656,7 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
     owned->parent = nullptr;
     children.erase(children.begin() + idx);
     const bool was_connected = connected;
+    meet_policies(*this);
     owned->set_connected_recursive(false);
     if (owner_doc && was_connected) {
         if (is_stylesheet_node(owned.get()) || is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
