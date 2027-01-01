@@ -2074,12 +2074,6 @@ struct HttpClient::ConnPool {
     // Look up a live, non-saturated multiplexed H2Session for `origin`.
     // Coalesces concurrent initial TLS+H2 handshakes to the same HTTPS origin so sibling
     // threads immediately multiplex onto the single newly-established H2Session!
-    bool has_h2(const std::string& origin) {
-        std::lock_guard<std::mutex> lk(mu);
-        const auto it = h2_sessions.find(origin);
-        return it != h2_sessions.end() && std::any_of(it->second.begin(), it->second.end(), [](const auto& s) { return s && s->is_usable(); });
-    }
-
     std::shared_ptr<H2Session> acquire_h2_or_lead(const std::string& origin,
                                                   const CancelToken& cancel,
                                                   bool& out_is_leader) {
@@ -4103,7 +4097,7 @@ HttpResponse HttpClient::fetch_for_page(const HttpRequest& page_req, int max_red
 
 bool HttpClient::has_h2_session(const Url& url) const {
 #ifndef BRWSR_KRNL
-    return _pool && url.scheme == "https" && _pool->has_h2(url.scheme + "://" + ascii_lower(url.host) + ":" + std::to_string(url.effective_port()));
+    return _pool && url.scheme == "https" && _pool->has_usable_h2(url.scheme + "://" + ascii_lower(url.host) + ":" + std::to_string(url.effective_port()));
 #else
     (void)url;
     return false;
