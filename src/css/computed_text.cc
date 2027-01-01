@@ -358,6 +358,16 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
     if (prop == "text-fill-color") return css_color_text(st.color);
     if (prop == "list-style-position") return st.list_style_inside ? "inside" : "outside";
     if (prop == "font-variant-ligatures") return st.no_ligatures & 1 ? "none" : "normal";
+    if (prop == "font-variant-numeric") {
+        std::string out;
+        for (size_t i = 0; i < std::size(kFontNumeric); ++i)
+            if (st.font_numeric >> i & 1u) out += (out.empty() ? "" : " ") + std::string(kFontNumeric[i].name);
+        return out.empty() ? "normal" : out;
+    }
+    if (prop == "font-kerning") {
+        static constexpr const char* kNames[] = {"auto", "normal", "none"};
+        return kNames[static_cast<size_t>(st.font_kerning)];
+    }
     if (prop == "font-stretch") return number(st.font_axes.get().stretch) + "%";
     if (prop == "font-variation-settings") return font_variations_text(st.font_axes.get().settings);
     if (prop == "font-optical-sizing") return st.font_axes.get().optical ? "auto" : "none";

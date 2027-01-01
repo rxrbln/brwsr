@@ -2996,7 +2996,10 @@ static PropId lookup_box_prop_id(std::string_view p) {
         if (p == "font-family") return PropId::FontFamily;
         if (p == "font-style") return PropId::FontStyle;
         if (p == "font") return PropId::Font;
-        if (p == "font-variant" || p == "font-variant-ligatures") return PropId::FontVariant;
+        if (p == "font-variant") return PropId::FontVariant;
+        if (p == "font-variant-ligatures") return PropId::FontVariantLigatures;
+        if (p == "font-variant-numeric") return PropId::FontVariantNumeric;
+        if (p == "font-kerning") return PropId::FontKerning;
         if (p == "font-feature-settings") return PropId::FontFeatureSettings;
         if (p == "font-synthesis") return PropId::FontSynthesis;
         if (p == "font-synthesis-weight") return PropId::FontSynthesisWeight;

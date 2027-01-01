@@ -156,6 +156,18 @@ struct FontAxesRef {
     bool operator==(const FontAxesRef& o) const noexcept { return p == o.p || (p && o.p && hash == o.hash && *p == *o.p); }
 };
 
+// OpenType features that are set to other than their default: tag and value, by tag
+using FontFeatures = std::vector<std::pair<uint32_t, uint32_t>>;
+constexpr uint32_t font_tag(std::string_view t) {
+    return static_cast<uint32_t>(static_cast<uint8_t>(t[0])) << 24 | static_cast<uint32_t>(static_cast<uint8_t>(t[1])) << 16 |
+           static_cast<uint32_t>(static_cast<uint8_t>(t[2])) << 8 | static_cast<uint8_t>(t[3]);
+}
+
+// font-variant-numeric, in the order of the computed value
+struct FontNumeric { std::string_view name, tag; };
+inline constexpr FontNumeric kFontNumeric[] = {{"lining-nums", "lnum"}, {"oldstyle-nums", "onum"}, {"proportional-nums", "pnum"}, {"tabular-nums", "tnum"},
+                                               {"diagonal-fractions", "frac"}, {"stacked-fractions", "afrc"}, {"ordinal", "ordn"}, {"slashed-zero", "zero"}};
+
 // Normalized CSS font-family fallback stack (copy-on-write shared across styles, runs, and draw cmds).
 
 struct FontFamilyList {
@@ -165,13 +177,16 @@ struct FontFamilyList {
     bool ligatures = true;          // off for spaced letters, so that each keeps its place
     uint8_t no_synthesis = 0;       // kSynth...
     FontAxesRef axes;
+    FontFeatures features;
+    uint32_t feature_hash = 0;      // 0 without features
+    bool kerning = true;
     uint32_t scope = 0;             // the <iframe> whose @font-face rules count, 0 for the page
     std::string text;               // computed value of font-family
 
     bool empty() const noexcept { return names.empty(); }
-    uint32_t key() const noexcept { return hash ^ no_synthesis ^ axes.hash; }
+    uint32_t key() const noexcept { return hash ^ no_synthesis ^ axes.hash ^ feature_hash ^ (kerning ? 0u : 0x9E3779B9u); }
     bool operator==(const FontFamilyList& o) const noexcept {
-        return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && axes == o.axes && scope == o.scope && names == o.names;
+        return hash == o.hash && ligatures == o.ligatures && no_synthesis == o.no_synthesis && axes == o.axes && kerning == o.kerning && features == o.features && scope == o.scope && names == o.names;
     }
     bool operator!=(const FontFamilyList& o) const noexcept { return !(*this == o); }
 };
@@ -802,6 +817,9 @@ struct ComputedStyle {
     TextSpacing   spacing() const { return {letter_spacing, word_spacing}; }
     uint8_t       no_synthesis = 0; // kSynth...
     FontAxesRef   font_axes;
+    uint8_t       font_numeric = 0; // kFontNumeric
+    enum class FontKerning : uint8_t { Auto, Normal, None } font_kerning = FontKerning::Auto;
+    std::shared_ptr<const FontFeatures> font_features; // of font-feature-settings
     uint8_t       no_ligatures = 0; // 1 by font-variant-ligatures, 2 by font-feature-settings
     WordBreak     word_break = WordBreak::Normal;
     OverflowWrap  overflow_wrap = OverflowWrap::Normal;

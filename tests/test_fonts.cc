@@ -1116,6 +1116,9 @@ void test_kerning() {
     list.names = {"k"};
     CHECK(near(e.measure_text("AB", FontFamily::Sans, 100.0f, 400, false, &list), 90.0f));
     CHECK(near(e.measure_text("AB\xD0\xAF", FontFamily::Sans, 100.0f, 400, false, &list), 146.0f));
+    list.kerning = false;
+    CHECK(near(e.measure_text("AB", FontFamily::Sans, 100.0f, 400, false, &list), 100.0f));
+    CHECK(near(e.measure_text("AB\xD0\xAF", FontFamily::Sans, 100.0f, 400, false, &list), 150.0f));
 }
 
 // A frame that a script had laid out before its font arrived gets a new layout
@@ -1234,6 +1237,39 @@ void test_ligatures() {
         const LayoutBox* box = b.layout_root()->find_box(b.document()->get_element_by_id(id));
         CHECK(box && near(box->content_box.w, width, 1.1f));
     }
+    const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
+}
+
+// Features that give another glyph: by a list, by a distance, and by the number of the alternative
+void test_font_features() {
+    FontOptions opt;
+    auto numbers = [&](std::initializer_list<int> v) { for (const int i : v) u16(opt.gsub, i); };
+    numbers({1, 0, 10, 34, 72, 1});
+    add(opt.gsub, {'l', 'a', 't', 'n'});
+    numbers({8, 4, 0, 0, 0xFFFF, 3, 0, 1, 2, 3});
+    add(opt.gsub, {'s', 's', '0', '1'});
+    numbers({20});
+    add(opt.gsub, {'t', 'n', 'u', 'm'});
+    numbers({26});
+    add(opt.gsub, {'z', 'e', 'r', 'o'});
+    numbers({32, 0, 1, 2, 0, 1, 0, 0, 1, 1, 3, 8, 30, 50});
+    numbers({1, 0, 1, 8, 2, 8, 1, 4, 1, 1, 1});             // tnum: glyph 1 is 4
+    numbers({1, 0, 1, 8, 1, 6, 2, 1, 1, 2});                // zero: glyph 2 is 4
+    numbers({3, 0, 1, 8, 1, 8, 1, 14, 1, 1, 1, 2, 5, 6});   // ss01: glyph 1 is 5 or 6
+    const Bytes f = make_font({{'A', 1000, 1000, 100}, {'B', 900, 900, 100}, {'C', 800, 800, 100}, {0x42F, 600, 600, 100}, {0xE000, 500, 500, 100}, {0xE001, 700, 700, 100}}, opt);
+    Browser b(1300, 700, true);
+    b.load_html("<!doctype html><style>@font-face{font-family:q;src:url(" + data_url(f) + ")}body{font:100px/20px q}p{margin:0;width:max-content}</style>"
+                "<p>ABC<p style='font-variant-numeric:tabular-nums'>ABC<p style='font-variant-numeric:slashed-zero tabular-nums'>ABC<p style='font-variant:slashed-zero'>ABC"
+                "<p style='font-feature-settings:\"ss01\"'>ABC<p style='font-feature-settings:\"ss01\" 2'>ABC<p style='font-feature-settings:\"ss01\" 3'>ABC"
+                "<p style='font-variant-numeric:tabular-nums;font-feature-settings:\"tnum\" off'>ABC<p style='font-variant-numeric:tabular-nums;font:100px/20px q'>ABC", Url{});
+    for (int i = 0; i < 5; ++i) { b.tick_frame(false, 0.016f); b.update(); }
+    std::string out, err;
+    if (!b.js_engine().available()) return;
+    CHECK(b.js_engine().eval("[...document.querySelectorAll('p')].map(p => Math.round(p.getBoundingClientRect().width)).join()", &out, &err));
+    CHECK(out == "270,230,200,240,220,240,270,270,270");
+    if (out != "270,230,200,240,220,240,270,270,270") std::fprintf(stderr, "  features: %s %s\n", out.c_str(), err.c_str());
+    CHECK(b.js_engine().eval("[1,2,3,4,8].map(i => { const s = getComputedStyle(document.querySelectorAll('p')[i]); return [s.fontVariantNumeric, s.fontVariant, s.fontFeatureSettings, s.fontKerning].join('/'); }).join()", &out, &err));
+    CHECK(out == "tabular-nums/tabular-nums/normal/auto,tabular-nums slashed-zero/tabular-nums slashed-zero/normal/auto,slashed-zero/slashed-zero/normal/auto,normal/normal/\"ss01\"/auto,normal/normal/normal/auto");
     const_cast<Document*>(b.document())->on_node_destroyed = nullptr;
 }
 
@@ -1402,6 +1438,7 @@ void test_early_layout() {
 void run_font_tests() {
     test_color_glyphs();
     test_ligatures();
+    test_font_features();
     test_font_file();
     test_variable_font();
     test_damaged_fonts();

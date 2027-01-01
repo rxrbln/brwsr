@@ -71,6 +71,10 @@ public:
     int32_t kerning(uint32_t left, uint32_t right) const;
     // The glyph that the font makes of these, 0 if it has none for all of them.
     uint32_t ligature(std::vector<uint32_t> gids) const;
+    // The lookups of features that replace one glyph by one, each with the number of the alternative
+    using Replacements = std::vector<std::pair<uint32_t, uint32_t>>;
+    Replacements replacements(const std::vector<std::pair<uint32_t, uint32_t>>& features) const;
+    uint32_t replaced(uint32_t gid, const Replacements& by) const;
     // Common ligatures: replaces glyphs, `lengths` (1 each) becomes the number of glyphs that went into them.
     bool has_ligatures() const;
     void join(std::vector<uint32_t>& gids, std::vector<uint32_t>& lengths) const;

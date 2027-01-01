@@ -301,9 +301,9 @@ private:
 
     // Empty if it cannot say what the longhands do
     std::string font() const {
-        for (const std::string_view p : {"font-variant-ligatures", "font-feature-settings", "font-variation-settings"})
+        for (const std::string_view p : {"font-variant-ligatures", "font-variant-numeric", "font-feature-settings", "font-variation-settings"})
             if (const std::string v = get(p); !v.empty() && v != "normal") return {};
-        if (get("font-optical-sizing") == "none") return {};
+        if (get("font-optical-sizing") == "none" || get("font-kerning") != "auto") return {};
         float wide = 100.0f;
         if (parse_font_stretch(get("font-stretch"), wide) && font_stretch_word(wide).empty()) return {};
         std::string out;
@@ -356,7 +356,10 @@ private:
         else if (prop == "transition") out = transition();
         else if (prop == "animation") out = animation();
         else if (prop == "font") out = font();
-        else if (prop == "font-variant") out = get("font-variant-ligatures");
+        else if (prop == "font-variant") {
+            const std::string ligatures = get("font-variant-ligatures"), numeric = get("font-variant-numeric");
+            out = numeric == "normal" ? ligatures : ligatures == "normal" ? numeric : std::string(); // none has no other words beside it
+        }
         else if (prop == "grid-row") out = lines({"grid-row-start", "grid-row-end"});
         else if (prop == "grid-column") out = lines({"grid-column-start", "grid-column-end"});
         else if (prop == "grid-area") out = lines({"grid-row-start", "grid-column-start", "grid-row-end", "grid-column-end"});
@@ -409,7 +412,7 @@ const std::vector<std::string_view>& computed_longhands() {
             "border-top-width", "bottom", "box-shadow", "box-sizing", "break-inside", "caption-side", "clear", "clip", "clip-path", "color", "color-scheme", "column-count", "column-gap",
             "column-rule-color", "column-rule-style", "column-rule-width", "column-span", "column-width", "contain", "contain-intrinsic-block-size", "contain-intrinsic-height", "contain-intrinsic-inline-size", "contain-intrinsic-width", "container-name", "container-type", "content", "content-visibility",
             "counter-increment", "counter-reset", "counter-set", "direction", "display", "fill", "filter", "flex-basis", "flex-direction", "flex-grow", "flex-shrink", "flex-wrap", "float",
-            "font-family", "font-feature-settings", "font-optical-sizing", "font-size", "font-stretch", "font-style", "font-synthesis-small-caps", "font-synthesis-style", "font-synthesis-weight", "font-variant-ligatures", "font-variation-settings", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
+            "font-family", "font-feature-settings", "font-kerning", "font-optical-sizing", "font-size", "font-stretch", "font-style", "font-synthesis-small-caps", "font-synthesis-style", "font-synthesis-weight", "font-variant-ligatures", "font-variation-settings", "font-weight", "grid-auto-columns", "grid-auto-flow", "grid-auto-rows",
             "grid-column-end", "grid-column-start", "grid-row-end", "grid-row-start", "grid-template-areas", "grid-template-columns", "grid-template-rows", "height", "hyphenate-character", "hyphens",
             "inline-size", "inset-block-end", "inset-block-start", "inset-inline-end", "inset-inline-start", "isolation", "justify-content", "justify-items", "justify-self",
             "left", "letter-spacing", "line-height", "list-style-image", "list-style-position", "list-style-type", "margin-block-end", "margin-block-start", "margin-bottom", "margin-inline-end",

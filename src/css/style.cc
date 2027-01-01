@@ -2079,8 +2079,11 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
     case PropId::LineClamp: reset(&S::line_clamp); break;
     case PropId::LetterSpacing: inherit(&S::letter_spacing); break;
     case PropId::WordSpacing: inherit(&S::word_spacing); break;
-    case PropId::FontVariant:
-    case PropId::FontFeatureSettings: inherit(&S::no_ligatures); break;
+    case PropId::FontVariant: inherit(&S::no_ligatures, &S::font_numeric); break;
+    case PropId::FontVariantLigatures: inherit(&S::no_ligatures); break;
+    case PropId::FontVariantNumeric: inherit(&S::font_numeric); break;
+    case PropId::FontKerning: inherit(&S::font_kerning); break;
+    case PropId::FontFeatureSettings: inherit(&S::no_ligatures, &S::font_features); break;
     case PropId::FontSynthesis: inherit(&S::no_synthesis); break;
     case PropId::FontStretch: case PropId::FontVariationSettings: case PropId::FontOpticalSizing: {
         FontAxes a = st.font_axes.get(), from = inh_src.font_axes.get();
@@ -2930,12 +2933,31 @@ void finalize_line_height(ComputedStyle& s) {
     if (s.line_height_px >= 0.0f) s.line_height = s.line_height_px / std::max(1e-3f, s.font_size);
 }
 
+// font-feature-settings has precedence over the other properties
+FontFeatures used_features(const ComputedStyle& s) {
+    FontFeatures out = s.font_features ? *s.font_features : FontFeatures{};
+    for (size_t i = 0; i < std::size(kFontNumeric); ++i) {
+        const uint32_t tag = font_tag(kFontNumeric[i].tag);
+        if ((s.font_numeric >> i & 1u) && std::none_of(out.begin(), out.end(), [&](const auto& f) { return f.first == tag; })) out.emplace_back(tag, 1u);
+    }
+    out.erase(std::remove_if(out.begin(), out.end(), [](const auto& f) { return f.second == 0; }), out.end());
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 // CSS Text 3 §8.2: no common ligatures between spaced letters
 void finalize_font_list(ComputedStyle& s, const MediaEnv& env) {
     const bool on = s.no_ligatures == 0 && s.letter_spacing == 0.0f;
-    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->no_synthesis == s.no_synthesis && s.font_families->axes == s.font_axes && s.font_families->scope == env.frame)) return;
+    bool kerning = s.font_kerning != ComputedStyle::FontKerning::None;
+    if (s.font_features) for (const auto& [tag, value] : *s.font_features) if (tag == font_tag("kern")) kerning = value != 0;
+    FontFeatures features = s.font_numeric || s.font_features ? used_features(s) : FontFeatures{};
+    if (!s.font_families || (s.font_families->ligatures == on && s.font_families->kerning == kerning && s.font_families->features == features && s.font_families->no_synthesis == s.no_synthesis && s.font_families->axes == s.font_axes && s.font_families->scope == env.frame)) return;
     auto list = std::make_shared<FontFamilyList>(*s.font_families);
     list->ligatures = on;
+    list->kerning = kerning;
+    list->feature_hash = 0;
+    for (const auto& [tag, value] : features) list->feature_hash = ((list->feature_hash ^ tag) * 16777619u ^ value) * 16777619u | 1u;
+    list->features = std::move(features);
     list->no_synthesis = s.no_synthesis;
     list->axes = s.font_axes;
     list->scope = env.frame;
@@ -4389,7 +4411,12 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         st.shadows = std::move(list);
         break;
     }
-    case PropId::Font: parse_font(st, parent, val, parent_font, root_font, vw, vh); break;
+    case PropId::Font: // sets what it has no words for to the initial values
+        st.no_ligatures = st.font_numeric = 0;
+        st.font_kerning = ComputedStyle::FontKerning::Auto;
+        st.font_features = nullptr;
+        parse_font(st, parent, val, parent_font, root_font, vw, vh);
+        break;
     case PropId::FontSize: {
         parse_font_size(st, val, parent_font, root_font, vw, vh);
         break;
@@ -4484,10 +4511,20 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
             if (parse_integer(val, n) && n > 0) st.line_clamp = n;
         }
         break;
-    case PropId::FontVariant: {
+    case PropId::FontVariant:
+    case PropId::FontVariantLigatures:
+    case PropId::FontVariantNumeric: {
         const auto words = split_css_tokens(val);
         auto has = [&](std::string_view w) { return std::any_of(words.begin(), words.end(), [&](std::string_view t) { return ascii_ieq(t, w); }); };
-        st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 2u) | (has("none") || has("no-common-ligatures") ? 1u : 0u));
+        if (pid != PropId::FontVariantNumeric) st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 2u) | (has("none") || has("no-common-ligatures") ? 1u : 0u));
+        if (pid == PropId::FontVariantLigatures) break;
+        st.font_numeric = 0;
+        for (size_t i = 0; i < std::size(kFontNumeric); ++i) st.font_numeric |= static_cast<uint8_t>(has(kFontNumeric[i].name) ? 1u << i : 0u);
+        break;
+    }
+    case PropId::FontKerning: {
+        using Kerning = ComputedStyle::FontKerning;
+        st.font_kerning = ascii_ieq(val, "none") ? Kerning::None : ascii_ieq(val, "normal") ? Kerning::Normal : Kerning::Auto;
         break;
     }
     case PropId::FontSynthesis: {
@@ -4530,11 +4567,20 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
     case PropId::FontFeatureSettings: {
         // "liga" 0, or off; without a value it is on
         uint8_t off = 0;
+        FontFeatures features;
         for (std::string_view item : split_top_level(val, ',')) {
             const auto words = split_css_tokens(item);
-            if (words.size() < 2 || words[0].size() != 6 || words[0].substr(1, 4) != "liga") continue;
-            off = words[1] == "0" || ascii_ieq(words[1], "off") ? 2 : 0;
+            if (words.empty() || words[0].size() != 6) continue;
+            int value = 1;
+            if (words.size() > 1 && ascii_ieq(words[1], "off")) value = 0;
+            else if (words.size() > 1 && !ascii_ieq(words[1], "on") && !parse_integer(words[1], value)) continue;
+            const uint32_t tag = font_tag(words[0].substr(1, 4));
+            if (tag == font_tag("liga")) off = value == 0 ? 2 : 0;
+            const auto known = std::find_if(features.begin(), features.end(), [&](const auto& f) { return f.first == tag; });
+            if (known != features.end()) known->second = static_cast<uint32_t>(value);
+            else features.emplace_back(tag, static_cast<uint32_t>(value));
         }
+        st.font_features = features.empty() ? nullptr : std::make_shared<const FontFeatures>(std::move(features));
         st.no_ligatures = static_cast<uint8_t>((st.no_ligatures & 1u) | off);
         break;
     }
@@ -6860,6 +6906,9 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.word_spacing = from.word_spacing;
     st.no_ligatures = from.no_ligatures;
     st.no_synthesis = from.no_synthesis;
+    st.font_numeric = from.font_numeric;
+    st.font_kerning = from.font_kerning;
+    st.font_features = from.font_features;
     st.font_axes = from.font_axes;
     st.word_break = from.word_break;
     st.overflow_wrap = from.overflow_wrap;
@@ -7773,6 +7822,7 @@ StyleChange compare_styles(const ComputedStyle& a, const ComputedStyle& b) {
     by_value(t.list_image, b.list_image);
     by_value(t.quotes, b.quotes);
     by_value(t.hyphen, b.hyphen);
+    by_value(t.font_features, b.font_features);
     by_value(t.scrollbar_colors, b.scrollbar_colors);
     auto same = [](const std::shared_ptr<ComputedStyle>& x, const std::shared_ptr<ComputedStyle>& y) {
         return x == y || (x && y && compare_styles(*x, *y) == StyleChange::None);
