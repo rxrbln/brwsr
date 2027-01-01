@@ -6,6 +6,7 @@
 
 #include "core/encoding.h"
 #include "core/id_map.h"
+#include "html/live_point.h"
 
 #include <cstdint>
 #include <functional>
@@ -197,6 +198,7 @@ struct Node {
     bool script_started : 1; // HTML "already started": does not run (again)
     bool force_async : 1;     // of a <script>, see HTML 4.12.1; not if a parser made it
     bool parser_inserted : 1; // by the page's markup or document.write(); CSP 'strict-dynamic' asks
+    bool live_points : 1; // its document has some for this node
     enum class Ns : uint8_t { Unknown, Html, Svg, MathMl };
     mutable Ns ns = Ns::Unknown; // of an element: fixed when it is made, or taken from its place at the first use
     // HTML5 §4.8.4.3.1: density descriptor (e.g. 2.0 for 2x srcset candidate) for intrinsic sizing
@@ -253,7 +255,7 @@ struct Node {
 
     Node()
         : hovered(false), active(false), focused(false), focus_within(false), focus_visible(false), top_layer(false),
-          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), script_started(false), force_async(true), parser_inserted(false) {}
+          custom_defined(false), dirty_style_subtree(false), dirty_style_listed(false), connected(false), script_started(false), force_async(true), parser_inserted(false), live_points(false) {}
 
     // Only doctypes with identifiers need storage. Reuse the otherwise empty
     // attribute vector without adding fields to every node.
@@ -292,13 +294,15 @@ struct Node {
     std::string text_content() const;
     void append_text_content(std::string& out) const;
     void set_text_content(std::string_view s);
-    void set_data(std::string data); // of a text or comment
+    std::string set_data(std::string data, const TextChange& change = {}); // of a text or comment; returns the old one
+    void replace_text(size_t from, size_t count, std::string_view with); // in bytes
 
     Node* append_child(std::unique_ptr<Node> child);
     Node* insert_child_before(std::unique_ptr<Node> child, size_t pos);
     void insert_children_before(size_t pos, std::vector<std::unique_ptr<Node>>&& moved);
     std::unique_ptr<Node> remove_child(Node* child);
     void clear_children();
+    std::vector<std::unique_ptr<Node>> take_children();
     void relink_children();
     void set_connected_recursive(bool val);
 
@@ -392,6 +396,7 @@ struct Document {
     std::unordered_map<const Node*, ContainerSize> containers;
     bool has_containers = false; // some element was one
 
+    std::unordered_map<const Node*, LivePoint*> _live_points; // the first one at each node
     std::unique_ptr<Node> root;
     std::string title;
     Encoding encoding = Encoding::Utf8;   // of the bytes it came from; the text here is always UTF-8

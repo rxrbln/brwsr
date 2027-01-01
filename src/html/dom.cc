@@ -552,10 +552,25 @@ void Node::set_connected_recursive(bool val) {
     }, false);
 }
 
-void Node::set_data(std::string data) {
-    text = std::move(data);
+std::string Node::set_data(std::string data, const TextChange& change) {
+    LivePoints::text_changes(*this, data, change);
+    std::string old = std::exchange(text, std::move(data));
     if (parent) meet_policies(*parent);
     if (owner_doc && connected && is_stylesheet_node(parent)) owner_doc->stylesheets_dirty = true;
+    return old;
+}
+
+void Node::replace_text(size_t from, size_t count, std::string_view with) {
+    from = std::min(from, text.size());
+    count = std::min(count, text.size() - from);
+    if (!live_points) {
+        text.replace(from, count, with.data(), with.size());
+        return;
+    }
+    const std::string_view old = text;
+    std::string next(old.substr(0, from));
+    next.append(with).append(old.substr(from + count));
+    set_data(std::move(next), {utf16_units(old.substr(0, from)), utf16_units(old.substr(from, count)), utf16_units(with)});
 }
 
 void Node::set_text_content(std::string_view s) {
@@ -671,6 +686,7 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
     if (!child || child->parent != this || children.empty()) return nullptr;
     const size_t idx = children.index_of(child);
     if (idx == children.size()) return nullptr;
+    LivePoints::leave(*child);
 
     auto owned = std::move(children[idx]);
     if (owned->prev_sibling) owned->prev_sibling->next_sibling = owned->next_sibling;
@@ -692,8 +708,14 @@ std::unique_ptr<Node> Node::remove_child(Node* child) {
     return owned;
 }
 
+std::vector<std::unique_ptr<Node>> Node::take_children() {
+    LivePoints::leave_children(*this);
+    return children.take_all();
+}
+
 void Node::clear_children() {
     if (children.empty()) return;
+    LivePoints::leave_children(*this);
     if (owner_doc && connected) {
         if (is_stylesheet_node(this)) owner_doc->stylesheets_dirty = true;
         if (owner_doc->_id_map_valid) {
@@ -1388,6 +1410,7 @@ void Document::adopt(Node* subtree) {
 void Document::adopt_one(Node* n) {
     Document* old = n->owner_doc;
     if (old == this) return;
+    LivePoint* const points = LivePoints::take(*n);
     if (old && old->_table == _table) old->forget(n);
     else if (old) old->release(n);
     n->owner_doc._doc = this;
@@ -1397,6 +1420,7 @@ void Document::adopt_one(Node* n) {
         n->id._v = _table->next_id++;
         _table->nodes.set(n->id, n);
     }
+    LivePoints::give(*n, points);
     if (n->iframe_doc) n->iframe_doc->join_page(*this);
     if (n->iframe_doc || (n->is_element() && n->tag == "iframe")) _has_iframes = true;
 }
@@ -1414,6 +1438,7 @@ void Document::release(Node* n) {
     if (!n || n->owner_doc != this) return;
     if (n == _base) _base_known = false;
     if (_table->page && _table->page->on_node_destroyed) _table->page->on_node_destroyed(n);
+    LivePoints::drop(*n);
     forget(n);
     _table->nodes.set(n->id, nullptr);
     n->id._v = 0;

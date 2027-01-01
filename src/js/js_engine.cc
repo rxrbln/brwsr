@@ -170,6 +170,10 @@ struct FetchWaiter { // a request of the transport that is not finished
 };
 // A live HTMLCollection or NodeList. Scripts read its array directly, so the engine updates it with every change of
 // the tree. The registry does not keep the array alive.
+struct LiveRange {
+    LivePoint start{LivePoint::Unit::Utf16}, end{LivePoint::Unit::Utf16};
+};
+
 struct LiveList {
     enum class Kind : uint8_t { Children, ChildNodes, ChildTags, TableRows, Tag, TagNS, Class, Name };
     Kind        kind = Kind::Children;
@@ -446,6 +450,7 @@ struct DomBridge {
     std::unordered_set<uint32_t> scroll_handler_nodes; // on<type> was set by a script
     std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> frame_window_blocks; // by document id: not passive ones
     std::unordered_map<uint32_t, std::vector<std::shared_ptr<LiveList>>> live_lists; // by id of the root node
+    std::unordered_map<JSObject*, std::unique_ptr<LiveRange>> live_ranges; // of the Range objects that a script still has
     bool import_maps_stale = true; // the tree changed since the last search for import maps
     std::vector<FrameCallback> frame_callbacks; // requestAnimationFrame, for the next frame
     std::unordered_map<uint64_t, FetchWaiter> fetch_waiters; // by handle of the transport
@@ -978,6 +983,7 @@ void untrack_children(DomBridge* b, Node* n) {
     // DOM Living Standard: removing children via textContent/innerHTML must not destroy
     // C++ Nodes that are still referenced by live JS wrappers (e.g. jQuery buildFragment).
     // Move any wrapped child subtrees to detached_nodes so GC reclaims them once unreferenced.
+    LivePoints::leave_children(*n);
     bool detached_any = false;
     for (auto it = n->children.begin(); it != n->children.end(); ) {
         if (subtree_has_wrapper(b, it->get())) {
@@ -1342,6 +1348,7 @@ void notify_ce_attr_changed(DomBridge* br, JSRuntime* r, JSVal el_val, const Nod
 void detach_and_collect_ce_children(DomBridge* br, Node* n, std::vector<Node*>& out) {
     if (!br || !br->doc || !n || !br->has_custom_elements) return;
     if (!is_connected_node(br->doc->root.get(), n)) return;
+    LivePoints::leave_children(*n);
     for (auto it = n->children.begin(); it != n->children.end(); ) {
         if (subtree_has_custom_tag(it->get(), br->doc)) {
             auto owned = std::move(*it);
@@ -1494,7 +1501,7 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
             if (pos == parent->children.size()) return false;
         }
         std::vector<std::unique_ptr<Node>> moved;
-        moved = child->children.take_all();
+        moved = child->take_children();
         std::vector<Node*> nodes;
         for (const auto& m : moved) nodes.push_back(m.get());
         parent->insert_children_before(pos, std::move(moved));
@@ -1505,7 +1512,10 @@ bool insert_node_before(DomBridge* b, Node* parent, Node* child, Node* ref) {
     }
 
     if (ref && ref->parent != parent) return false;
-    if (child == ref || (child->parent == parent && child->next_sibling == ref)) return true;
+    if (child == ref || (child->parent == parent && child->next_sibling == ref)) {
+        LivePoints::leave(*child); // it goes and comes back
+        return true;
+    }
     Node* old_parent = child->parent;
     auto owned = detach_node(b, child);
     if (!owned) return false;
@@ -2084,11 +2094,17 @@ void remove_attribute(DomBridge* br, Node* n, std::string_view name) {
     write_attribute(br, n, name, nullptr);
 }
 
-void change_character_data(DomBridge* br, Node* n, std::string text) {
-    std::string old = std::move(n->text);
-    n->set_data(std::move(text));
+void change_character_data(DomBridge* br, Node* n, std::string text, const TextChange& change = {}) {
+    const std::string old = n->set_data(std::move(text), change);
     if (n->text != old) mark_dom_mutated(br->doc, n, old.empty() != n->text.empty(), true);
     if (mo_matches_mutation(br, n, 4)) queue_mutation_record(br, "characterData", n, {}, &old);
+}
+
+template <void (*Steps)(Node&, size_t, Node&)>
+JSVal points_hook(JSRuntime* r, JSVal, const JSVal* a, u32 argc) {
+    Node *text = argc > 2 ? unwrap_node(r, a[0]) : nullptr, *rest = argc > 2 ? unwrap_node(r, a[2]) : nullptr;
+    if (text && rest && isNum(a[1]) && asNum(a[1]) >= 0.0) Steps(*text, static_cast<size_t>(asNum(a[1])), *rest);
+    return JS_UNDEF;
 }
 
 std::vector<Node*> child_ptrs(const Node* n) {
@@ -2187,15 +2203,18 @@ bool remove_node_notify(DomBridge* br, Node* n) {
 // insert_node_before plus the records of the old and the new parent; `replaced` is removed in the same step.
 bool insert_node_notify(DomBridge* br, Node* parent, Node* child, Node* ref, Node* replaced = nullptr) {
     const bool frag = is_fragment(child);
-    if (!frag && !replaced && child->parent == parent && (child == ref || child->next_sibling == ref)) return true;
+    if (!frag && !replaced && child->parent == parent && (child == ref || child->next_sibling == ref)) return insert_node_before(br, parent, child, ref);
     ChildListRecord to(br, parent);
     ChildListRecord from(br, frag ? child : child->parent);
     std::vector<Node*> nodes;
     if (to.active() || from.active()) nodes = frag ? child_ptrs(child) : std::vector<Node*>{child};
     from.removed(nodes);
     if (replaced) to.removed({replaced});
+    if (replaced) { // goes first, as ranges can tell
+        ref = replaced->next_sibling == child ? child->next_sibling : replaced->next_sibling;
+        detach_to_bridge(br, replaced);
+    }
     if (!insert_node_before(br, parent, child, ref)) return false;
-    if (replaced) detach_to_bridge(br, replaced);
     to.added(nodes);
     from.queue();
     to.queue();
@@ -5835,10 +5854,13 @@ constexpr const char* kWebApiPrelude = R"JS(
     get length() { return this.data.length; }
     set data(value) { this.nodeValue = value === null ? '' : value; }
     substringData(from, n) { const d = this.data; return d.slice(_dataOffset(d, from), (from >>> 0) + (n >>> 0)); }
-    appendData(v) { this.data += v; }
+    appendData(v) { this.replaceData(this.data.length, 0, v); }
     insertData(at, v) { this.replaceData(at, 0, v); }
     deleteData(at, n) { this.replaceData(at, n, ''); }
-    replaceData(at, n, v) { const d = this.data, from = _dataOffset(d, at); this.data = d.slice(0, from) + v + d.slice(from + (n >>> 0)); }
+    replaceData(at, n, v) {
+      const d = this.data, from = _dataOffset(d, at), count = n >>> 0;
+      _H.__brwsr_replace_data(this, d.slice(0, from) + v + d.slice(from + count), from, count);
+    }
   }
   class Attr extends Node {
     get nodeType() { return 2; }
@@ -5885,8 +5907,11 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     splitText(at) {
       const data = this.data, from = _dataOffset(data, at), rest = this.ownerDocument.createTextNode(data.slice(from));
-      if (this.parentNode) this.parentNode.insertBefore(rest, this.nextSibling);
-      this.data = data.slice(0, from);
+      if (this.parentNode) {
+        this.parentNode.insertBefore(rest, this.nextSibling);
+        _H.__brwsr_points_split(this, from, rest);
+      }
+      this.deleteData(from, data.length);
       return rest;
     }
   }
@@ -8263,7 +8288,12 @@ constexpr const char* kWebApiPrelude = R"JS(
       for (const t of list) {
         if (!t.parentNode) continue;
         if (!t.data) { t.remove(); continue; }
-        for (let n; (n = t.nextSibling) && n.nodeType === 3;) { if (n.data) t.appendData(n.data); n.remove(); }
+        for (let n; (n = t.nextSibling) && n.nodeType === 3;) {
+          const at = t.length;
+          if (n.data) t.appendData(n.data);
+          _H.__brwsr_points_join(t, at, n);
+          n.remove();
+        }
       }
     });
     method(Element.prototype, 'checkVisibility', function(o) {
@@ -8299,27 +8329,9 @@ constexpr const char* kWebApiPrelude = R"JS(
     for (let cur = n; cur; cur = cur.parentNode) out.push(cur);
     return out;
   }
-  function _comparePoints(cA, oA, cB, oB) {
-    if (cA === cB) return oA < oB ? -1 : (oA > oB ? 1 : 0);
-    if (!cA || !cB) return 0;
-    const ancA = _ancestors(cA), ancB = _ancestors(cB);
-    const idxAinB = ancB.indexOf(cA);
-    if (idxAinB > 0) {
-      const child = ancB[idxAinB - 1];
-      const ci = _nodeIndex(child);
-      return oA <= ci ? -1 : 1;
-    }
-    const idxBinA = ancA.indexOf(cB);
-    if (idxBinA > 0) {
-      const child = ancA[idxBinA - 1];
-      const ci = _nodeIndex(child);
-      return ci < oB ? -1 : 1;
-    }
-    let i = ancA.length - 1, j = ancB.length - 1;
-    while (i >= 0 && j >= 0 && ancA[i] === ancB[j]) { i--; j--; }
-    if (i < 0 || j < 0) return 0;
-    return _nodeIndex(ancA[i]) < _nodeIndex(ancB[j]) ? -1 : 1;
-  }
+  const _comparePoints = _H.__brwsr_compare_points;
+  const _rangeAt = _H.__brwsr_range_at, _rangeSet = _H.__brwsr_range_set;
+  const _staticRanges = new WeakMap();
   function _nextTreeNode(node, root) {
     if (!node) return null;
     if (node.firstChild) return node.firstChild;
@@ -8331,22 +8343,21 @@ constexpr const char* kWebApiPrelude = R"JS(
     return null;
   }
   class AbstractRange {
-    constructor(sc, so, ec, eo) {
-      this.startContainer = sc || G.document || null;
-      this.startOffset = so | 0;
-      this.endContainer = ec || this.startContainer;
-      this.endOffset = eo | 0;
-    }
+    get startContainer() { const s = _staticRanges.get(this); return s ? s[0] : _rangeAt(this, 0); }
+    get startOffset() { const s = _staticRanges.get(this); return s ? s[1] : _rangeAt(this, 1); }
+    get endContainer() { const s = _staticRanges.get(this); return s ? s[2] : _rangeAt(this, 2); }
+    get endOffset() { const s = _staticRanges.get(this); return s ? s[3] : _rangeAt(this, 3); }
     get collapsed() { return this.startContainer === this.endContainer && this.startOffset === this.endOffset; }
   }
   class StaticRange extends AbstractRange {
     constructor(init) {
-      const o = init || {};
-      super(o.startContainer, o.startOffset, o.endContainer, o.endOffset);
+      super();
+      const o = init || {}, from = o.startContainer || G.document;
+      _staticRanges.set(this, [from, o.startOffset >>> 0, o.endContainer || from, o.endOffset >>> 0]);
     }
   }
   class Range extends AbstractRange {
-    constructor() { super(G.document || null, 0, G.document || null, 0); }
+    constructor() { super(); _rangeSet(this, 2, _scriptDocument(), 0, _scriptDocument(), 0); }
     get commonAncestorContainer() {
       const a = this.startContainer, b = this.endContainer;
       if (!a) return b || G.document || null;
@@ -8358,20 +8369,10 @@ constexpr const char* kWebApiPrelude = R"JS(
       return a;
     }
     setStart(node, offset) {
-      this.startContainer = node;
-      this.startOffset = Math.max(0, Math.min(offset | 0, _nodeLength(node)));
-      if (!this.endContainer || _comparePoints(this.startContainer, this.startOffset, this.endContainer, this.endOffset) > 0) {
-        this.endContainer = this.startContainer;
-        this.endOffset = this.startOffset;
-      }
+      _rangeSet(this, 0, node, offset | 0);
     }
     setEnd(node, offset) {
-      this.endContainer = node;
-      this.endOffset = Math.max(0, Math.min(offset | 0, _nodeLength(node)));
-      if (!this.startContainer || _comparePoints(this.startContainer, this.startOffset, this.endContainer, this.endOffset) > 0) {
-        this.startContainer = this.endContainer;
-        this.startOffset = this.endOffset;
-      }
+      _rangeSet(this, 1, node, offset | 0);
     }
     setStartBefore(node) {
       if (!node || !node.parentNode) return;
@@ -8390,19 +8391,17 @@ constexpr const char* kWebApiPrelude = R"JS(
       this.setEnd(node.parentNode, Math.max(0, _nodeIndex(node) + 1));
     }
     collapse(toStart) {
-      if (toStart) { this.endContainer = this.startContainer; this.endOffset = this.startOffset; }
-      else { this.startContainer = this.endContainer; this.startOffset = this.endOffset; }
+      if (toStart) this.setEnd(this.startContainer, this.startOffset);
+      else this.setStart(this.endContainer, this.endOffset);
     }
     selectNode(node) {
       if (!node || !node.parentNode) return;
       const idx = Math.max(0, _nodeIndex(node));
-      this.startContainer = node.parentNode; this.startOffset = idx;
-      this.endContainer = node.parentNode; this.endOffset = idx + 1;
+      _rangeSet(this, 2, node.parentNode, idx, node.parentNode, idx + 1);
     }
     selectNodeContents(node) {
       if (!node) return;
-      this.startContainer = node; this.startOffset = 0;
-      this.endContainer = node; this.endOffset = _nodeLength(node);
+      _rangeSet(this, 2, node, 0, node, _nodeLength(node));
     }
     compareBoundaryPoints(how, sourceRange) {
       if (!sourceRange) return 0;
@@ -8445,8 +8444,7 @@ constexpr const char* kWebApiPrelude = R"JS(
           const sub = txt.slice(so, eo);
           if (frag && G.document) frag.appendChild(sc.nodeType === 3 ? G.document.createTextNode(sub) : G.document.createComment(sub));
           if (doExtract || doDelete) {
-            sc.nodeValue = txt.slice(0, so) + txt.slice(eo);
-            this.collapse(true);
+            sc.deleteData(so, eo - so);
           }
           return frag;
         }
@@ -8479,7 +8477,7 @@ constexpr const char* kWebApiPrelude = R"JS(
             const txt = sc.nodeValue || '';
             const sub = txt.slice(so);
             if (targetParent && G.document) targetParent.appendChild(sc.nodeType === 3 ? G.document.createTextNode(sub) : G.document.createComment(sub));
-            if (doExtract || doDelete) sc.nodeValue = txt.slice(0, so);
+            if (doExtract || doDelete) sc.deleteData(so, txt.length);
             return;
           }
           const kids = Array.prototype.slice.call(sc.childNodes || [], so);
@@ -8511,7 +8509,7 @@ constexpr const char* kWebApiPrelude = R"JS(
             const txt = ec.nodeValue || '';
             const sub = txt.slice(0, eo);
             if (targetParent && G.document) targetParent.appendChild(ec.nodeType === 3 ? G.document.createTextNode(sub) : G.document.createComment(sub));
-            if (doExtract || doDelete) ec.nodeValue = txt.slice(eo);
+            if (doExtract || doDelete) ec.deleteData(0, eo);
             return;
           }
           const kids = Array.prototype.slice.call(ec.childNodes || [], 0, eo);
@@ -8549,10 +8547,7 @@ constexpr const char* kWebApiPrelude = R"JS(
       }
       if (lastPartial) processPartialEnd(lastPartial, frag);
       if (doExtract || doDelete) {
-        this.startContainer = newSc;
-        this.startOffset = Math.min(newSo, _nodeLength(newSc));
-        this.endContainer = this.startContainer;
-        this.endOffset = this.startOffset;
+        _rangeSet(this, 2, newSc, newSo, newSc, newSo);
       }
       return frag;
     }
@@ -8561,22 +8556,16 @@ constexpr const char* kWebApiPrelude = R"JS(
     cloneContents() { return this._extractOrClone(false, false); }
     insertNode(node) {
       if (!node || !this.startContainer) return;
-      const sc = this.startContainer, so = this.startOffset;
-      if (sc.nodeType === 3) {
-        const p = sc.parentNode;
-        if (!p || !p.insertBefore) return;
-        const txt = sc.nodeValue || '';
-        const head = txt.slice(0, so), tail = txt.slice(so);
-        sc.nodeValue = head;
-        const tailNode = G.document ? G.document.createTextNode(tail) : null;
-        const after = sc.nextSibling || null;
-        if (tailNode && tail.length > 0) p.insertBefore(tailNode, after);
-        p.insertBefore(node, (tailNode && tail.length > 0) ? tailNode : after);
-        return;
-      }
-      const ref = (sc.childNodes && so < sc.childNodes.length) ? sc.childNodes[so] : null;
-      if (sc.insertBefore) sc.insertBefore(node, ref);
-      else if (sc.appendChild) sc.appendChild(node);
+      const sc = this.startContainer, so = this.startOffset, isText = sc.nodeType === 3, parent = isText ? sc.parentNode : sc;
+      if (!parent || sc === node || sc.nodeType === 8 || sc.nodeType === 7)
+        throw new G.DOMException('The start of the range is not a place for this node', 'HierarchyRequestError');
+      const collapsed = this.collapsed;
+      let ref = isText ? sc.splitText(so) : sc.childNodes[so] || null;
+      if (ref === node) ref = ref.nextSibling;
+      if (node.parentNode) node.parentNode.removeChild(node);
+      const at = (ref ? _nodeIndex(ref) : _nodeLength(parent)) + (node.nodeType === 11 ? _nodeLength(node) : 1);
+      parent.insertBefore(node, ref);
+      if (collapsed) this.setEnd(parent, at);
     }
     surroundContents(newParent) {
       if (!newParent) return;
@@ -8588,8 +8577,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     cloneRange() {
       const r = new Range();
-      r.startContainer = this.startContainer; r.startOffset = this.startOffset;
-      r.endContainer = this.endContainer; r.endOffset = this.endOffset;
+      _rangeSet(r, 2, this.startContainer, this.startOffset, this.endContainer, this.endOffset);
       return r;
     }
     detach() {}
@@ -8646,36 +8634,35 @@ constexpr const char* kWebApiPrelude = R"JS(
   class Selection {
     constructor() {
       this._ranges = [];
-      this._anchorNode = null; this._anchorOffset = 0;
-      this._focusNode = null; this._focusOffset = 0;
+      this._backward = false; // the anchor is its end
     }
+    _select(r, backward = false) { this._ranges = r ? [r] : []; this._backward = backward; }
+    _end(what) { const r = this._ranges[0]; return !r ? null : what ? [r.endContainer, r.endOffset] : [r.startContainer, r.startOffset]; }
     get rangeCount() { return this._ranges.length; }
     get isCollapsed() { return this._ranges.length === 0 || this._ranges[0].collapsed; }
-    get anchorNode() { return this._ranges.length ? (this._anchorNode || this._ranges[0].startContainer) : null; }
-    get anchorOffset() { return this._ranges.length ? (this._anchorNode ? this._anchorOffset : this._ranges[0].startOffset) : 0; }
-    get focusNode() { return this._ranges.length ? (this._focusNode || this._ranges[0].endContainer) : null; }
-    get focusOffset() { return this._ranges.length ? (this._focusNode ? this._focusOffset : this._ranges[0].endOffset) : 0; }
+    get anchorNode() { const p = this._end(this._backward); return p && p[0]; }
+    get anchorOffset() { const p = this._end(this._backward); return p ? p[1] : 0; }
+    get focusNode() { const p = this._end(!this._backward); return p && p[0]; }
+    get focusOffset() { const p = this._end(!this._backward); return p ? p[1] : 0; }
     get type() { const s = _fieldSelection(); return s ? (s[0] === s[1] ? 'Caret' : 'Range') : this._ranges.length ? (this.isCollapsed ? 'Caret' : 'Range') : 'None'; }
     getRangeAt(i) {
       const idx = i | 0;
       if (idx < 0 || idx >= this._ranges.length) throw new RangeError('IndexSizeError: Invalid range index');
       return this._ranges[idx];
     }
-    addRange(r) { if (r) { this._anchorNode = null; this._focusNode = null; this._ranges.push(r); } }
-    removeRange(r) { const i = this._ranges.indexOf(r); if (i >= 0) { this._ranges.splice(i, 1); this._anchorNode = null; this._focusNode = null; } }
-    removeAllRanges() { this._ranges.length = 0; this._anchorNode = null; this._focusNode = null; }
+    addRange(r) { if (r) { this._backward = false; this._ranges.push(r); } }
+    removeRange(r) { const i = this._ranges.indexOf(r); if (i >= 0) { this._ranges.splice(i, 1); this._backward = false; } }
+    removeAllRanges() { this._select(null); }
     empty() { this.removeAllRanges(); }
     collapse(node, offset) {
       if (!node) { this.removeAllRanges(); return; }
       const r = new Range();
       r.setStart(node, offset | 0);
       r.collapse(true);
-      this._ranges = [r];
-      this._anchorNode = node; this._anchorOffset = offset | 0;
-      this._focusNode = node; this._focusOffset = offset | 0;
+      this._select(r);
     }
-    collapseToStart() { if (this._ranges.length) { this._ranges[0].collapse(true); this._anchorNode = null; this._focusNode = null; } }
-    collapseToEnd() { if (this._ranges.length) { this._ranges[0].collapse(false); this._anchorNode = null; this._focusNode = null; } }
+    collapseToStart() { if (this._ranges.length) { this._ranges[0].collapse(true); this._backward = false; } }
+    collapseToEnd() { if (this._ranges.length) { this._ranges[0].collapse(false); this._backward = false; } }
     setPosition(node, offset) { this.collapse(node, offset); }
     extend(node, offset) {
       if (!this._ranges.length) { this.collapse(node, offset); return; }
@@ -8683,16 +8670,15 @@ constexpr const char* kWebApiPrelude = R"JS(
     }
     setBaseAndExtent(an, ao, fn, fo) {
       const r = new Range();
-      if (_comparePoints(an, ao | 0, fn, fo | 0) <= 0) {
+      const backward = _comparePoints(an, ao | 0, fn, fo | 0) > 0;
+      if (!backward) {
         r.setStart(an, ao | 0); r.setEnd(fn, fo | 0);
       } else {
         r.setStart(fn, fo | 0); r.setEnd(an, ao | 0);
       }
-      this._ranges = [r];
-      this._anchorNode = an; this._anchorOffset = ao | 0;
-      this._focusNode = fn; this._focusOffset = fo | 0;
+      this._select(r, backward);
     }
-    selectAllChildren(node) { const r = new Range(); r.selectNodeContents(node); this._ranges = [r]; this._anchorNode = null; this._focusNode = null; }
+    selectAllChildren(node) { const r = new Range(); r.selectNodeContents(node); this._select(r); }
     deleteFromDocument() { if (this._ranges.length) this._ranges[0].deleteContents(); }
     containsNode(node, partial) {
       return this._ranges.some(r => partial ? r.intersectsNode(node) : (r._isContained(node) || r.startContainer === node || r.endContainer === node));
@@ -8705,7 +8691,7 @@ constexpr const char* kWebApiPrelude = R"JS(
   const _windowSelection = new Selection();
   G.AbstractRange = AbstractRange; G.StaticRange = StaticRange; G.Range = Range; G.Selection = Selection;
   G.getSelection = function() { return _windowSelection; };
-  Document.prototype.createRange = function() { return new Range(); };
+  Document.prototype.createRange = function() { const r = new Range(); _rangeSet(r, 2, this, 0, this, 0); return r; };
   Document.prototype.getSelection = function() { return _windowSelection; };
   if (G.document) {
     G.document.createRange = Document.prototype.createRange;
@@ -10561,7 +10547,7 @@ R"JS(
       if (!d.styleSheets) d.styleSheets = [];
       if (!d.implementation) d.implementation = G.document ? G.document.implementation : {};
       if (!d.createEvent) d.createEvent = G.document ? G.document.createEvent.bind(d) : function(t) { return new G.Event(t || ''); };
-      if (!d.createRange) d.createRange = function() { return new G.Range(); };
+      if (!d.createRange) d.createRange = Document.prototype.createRange;
       if (!d.getSelection) d.getSelection = function() { return G.document ? G.document.getSelection() : null; };
       if (!d.hasFocus) d.hasFocus = function() { return true; };
       if (!d.open) d.open = function() {
@@ -13698,7 +13684,6 @@ R"JS(
             r.collapse(true);
           } else if (prev && r.startContainer.removeChild) {
             r.startContainer.removeChild(prev);
-            r.setStart(r.startContainer, r.startOffset - 1);
             r.collapse(true);
           }
         }
@@ -19646,6 +19631,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
                     Document* target_doc = n->owner_doc ? static_cast<Document*>(n->owner_doc) : br->doc;
                     n->template_content = target_doc->create_element("#document-fragment");
                     live_lists_removed(br, n, child_ptrs(n));
+                    LivePoints::leave_children(*n);
                     for (auto& ch : n->children) {
                         n->template_content->append_child(std::move(ch));
                     }
@@ -19694,8 +19680,8 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             ChildListRecord rec(br, parent);
             rec.removed({n});
             const std::vector<Node*> added = child_ptrs(tmp.get());
-            parent->insert_children_before(pos, tmp->children.take_all());
             detach_to_bridge(br, n);
+            parent->insert_children_before(pos, tmp->children.take_all());
             live_lists_inserted(br, parent, added);
             rec.added(added);
             rec.queue();
@@ -21569,6 +21555,65 @@ void init_dom_bindings(DomBridge* b) {
         const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
         return fromNum(n && n->parent ? static_cast<double>(n->parent->children.index_of(n)) : -1.0);
     }, "__brwsr_node_index"));
+
+    // (range, 0: its start, 1: its end, node, offset), or (range, 2, both)
+    set_hook(b, rt, "__brwsr_range_set", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        const auto unit = [&](u32 i) { return argc > i && isNum(a[i]) && asNum(a[i]) > 0.0 ? static_cast<size_t>(asNum(a[i])) : size_t{0}; };
+        Node* n = argc > 3 ? unwrap_node(r, a[2]) : nullptr;
+        if (!br || !n || !isTag(a[0], TAG_OBJ)) return JS_UNDEF;
+        auto& range = br->live_ranges[asPtr<JSObject>(a[0])];
+        if (!range) range = std::make_unique<LiveRange>();
+        const size_t what = unit(1);
+        LivePoint& set = what == 1 ? range->end : range->start;
+        LivePoint& other = what == 1 ? range->start : range->end;
+        set.set(n, unit(3));
+        if (what == 2) {
+            if (Node* to = argc > 5 ? unwrap_node(r, a[4]) : nullptr) other.set(to, unit(5));
+            return JS_UNDEF;
+        }
+        const LivePoint &start = range->start, &end = range->end;
+        if (!other.node() || !same_tree(n, other.node()) || compare_points(start.node(), start.offset(), end.node(), end.offset()) > 0) other = set;
+        return JS_UNDEF;
+    }, "__brwsr_range_set"));
+
+    // (range, 0: start container, 1: start offset, 2: end container, 3: end offset)
+    set_hook(b, rt, "__brwsr_range_at", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        DomBridge* br = get_bridge(r);
+        if (!br || argc < 2 || !isTag(a[0], TAG_OBJ) || !isNum(a[1])) return JS_NULL;
+        const auto it = br->live_ranges.find(asPtr<JSObject>(a[0]));
+        if (it == br->live_ranges.end()) r->throwTypeError("Illegal invocation");
+        const int what = static_cast<int>(asNum(a[1]));
+        const LivePoint& p = what < 2 ? it->second->start : it->second->end;
+        if (what & 1) return fromNum(static_cast<double>(p.offset()));
+        return p.node() ? wrap_node(br, p.node()) : br->doc ? wrap_node(br, br->doc->root.get()) : JS_NULL;
+    }, "__brwsr_range_at"));
+
+    set_hook(b, rt, "__brwsr_compare_points", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        if (argc < 4 || !isNum(a[1]) || !isNum(a[3])) return fromNum(0.0);
+        const Node *from = unwrap_node(r, a[0]), *to = unwrap_node(r, a[2]);
+        const auto unit = [](JSVal v) { return asNum(v) > 0.0 ? static_cast<size_t>(asNum(v)) : size_t{0}; };
+        return fromNum(from && to ? compare_points(from, unit(a[1]), to, unit(a[3])) : 0.0);
+    }, "__brwsr_compare_points"));
+
+    // (text, its new data, first unit that is replaced, at most how many)
+    set_hook(b, rt, "__brwsr_replace_data", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        Node* n = argc > 3 ? unwrap_node(r, a[0]) : nullptr;
+        if (!n || (n->type != NodeType::Text && n->type != NodeType::Comment) || !isTag(a[1], TAG_STR)) return JS_UNDEF;
+        const auto unit = [&](u32 i) { return isNum(a[i]) && asNum(a[i]) > 0.0 ? static_cast<size_t>(asNum(a[i])) : size_t{0}; };
+        std::string next = r->toString(a[1]);
+        TextChange change;
+        if (n->live_points) {
+            const size_t length = utf16_units(n->text), from = std::min(unit(2), length), count = std::min(unit(3), length - from);
+            change = {from, count, utf16_units(next) + count - length};
+        }
+        change_character_data(get_bridge(r), n, std::move(next), change);
+        return JS_UNDEF;
+    }, "__brwsr_replace_data"));
+
+    // (text, unit, the node with the rest)
+    set_hook(b, rt, "__brwsr_points_split", make_native_fn(rt, points_hook<&LivePoints::split>, "__brwsr_points_split"));
+    set_hook(b, rt, "__brwsr_points_join", make_native_fn(rt, points_hook<&LivePoints::join>, "__brwsr_points_join"));
 
     set_hook(b, rt, "__brwsr_cookie_get", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
@@ -26748,7 +26793,7 @@ bool wrapper_has_js_expandos(const JSRuntime* rt, const DomBridge* b, const JSOb
 bool subtree_has_live_wrapper(const DomBridge* b, const Node* n) {
     if (!b) return false;
     return find_with_frames(n, [&](const Node* c) {
-        if (c->id != 0 && c->id == b->wrapping_node_id) return true;
+        if (c->live_points || (c->id != 0 && c->id == b->wrapping_node_id)) return true;
         auto wit = b->node_wrappers.find(c->id);
         if (wit != b->node_wrappers.end() && wit->second &&
             ((wit->second->flags & GC_PIN) || ObjSlabPool::isMarkedBit(wit->second)))
@@ -26904,6 +26949,15 @@ void sweep_dom_bridge_weak_refs(JSRuntime* rt, void* userdata) {
     }
     std::vector<uint32_t> dead_detached_roots;
     std::vector<uint32_t> swept_non_root_nids;
+    for (auto it = b->live_ranges.begin(); it != b->live_ranges.end();) {
+        if ((it->first->flags & GC_PIN) || ObjSlabPool::isMarkedBit(it->first)) {
+            ++it;
+            continue;
+        }
+        for (const LivePoint* p : {&it->second->start, &it->second->end})
+            if (const Node* n = p->node(); n && !n->connected) swept_non_root_nids.push_back(n->id); // it kept this tree
+        it = b->live_ranges.erase(it);
+    }
     std::erase_if(b->iframe_doc_wrappers, [&](const auto& kv) {
         const bool dead = !kv.second || (!(kv.second->flags & GC_PIN) && !ObjSlabPool::isMarkedBit(kv.second));
         if (dead) swept_non_root_nids.push_back(kv.first);

@@ -685,9 +685,18 @@ private:
         NodeRef node;
         size_t  offset = 0; // UTF-8 byte offset in Text node, or child index in Element node
     };
+    // Goes with the changes of the DOM, as the ranges of scripts do
+    struct SelectionEnd : LivePoint {
+        SelectionEnd() : LivePoint(Unit::Bytes) {}
+        SelectionEnd& operator=(const DomPoint& p) {
+            set(p.node.get(), p.offset);
+            return *this;
+        }
+        operator DomPoint() const { return {node(), offset()}; }
+    };
     struct PageSelection {
-        DomPoint anchor;
-        DomPoint focus;
+        SelectionEnd anchor;
+        SelectionEnd focus;
         bool  active = false;
         bool  dragging = false;
     };

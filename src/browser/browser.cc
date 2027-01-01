@@ -2729,7 +2729,7 @@ void Browser::collect_resources(Node* root) {
             parse_html_fragment(*_doc, fbody.get(), body_txt);
             if (fbody->children.empty()) continue;
             fr.first->clear_children();
-            fr.first->insert_children_before(0, fbody->children.take_all());
+            fr.first->insert_children_before(0, fbody->take_children());
         }
         _js.tree_changed_by_host();
     }
@@ -4937,7 +4937,7 @@ void Browser::open_document(std::unique_ptr<Document> doc, Encoding encoding) {
         if (_open_select == n) { _open_select = nullptr; _open_select_hover = -1; }
         if (_open_datalist == n) { _open_datalist = nullptr; _open_datalist_hover = -1; }
         if (_open_picker == n) { _open_picker = nullptr; _picker_type_buf.clear(); }
-        if (_selection.anchor.node.get() == n || _selection.focus.node.get() == n) {
+        if (_selection.anchor.node() == n || _selection.focus.node() == n) {
             _selection = {};
             _selection_rects.clear();
             _has_ce_caret = false;
@@ -7974,30 +7974,6 @@ bool ascii_contains_ci(std::string_view haystack, std::string_view needle) {
     return false;
 }
 
-int compare_dom_points(const Node* na, size_t oa, const Node* nb, size_t ob) {
-    if (!na && !nb) return 0;
-    if (!na) return -1;
-    if (!nb) return 1;
-    if (na == nb) return (oa < ob) ? -1 : (oa > ob ? 1 : 0);
-    std::vector<const Node*> pa, pb;
-    for (const Node* p = na; p; p = p->parent) pa.push_back(p);
-    for (const Node* p = nb; p; p = p->parent) pb.push_back(p);
-    std::reverse(pa.begin(), pa.end());
-    std::reverse(pb.begin(), pb.end());
-    size_t i = 0;
-    const size_t nmin = std::min(pa.size(), pb.size());
-    while (i < nmin && pa[i] == pb[i]) ++i;
-    if (i == pa.size()) {
-        // na is an ancestor of nb
-        return (oa <= pb[i]->_child_slot) ? -1 : 1;
-    }
-    if (i == pb.size()) {
-        // nb is an ancestor of na
-        return (pa[i]->_child_slot < ob) ? -1 : 1;
-    }
-    return (pa[i]->_child_slot < pb[i]->_child_slot) ? -1 : 1;
-}
-
 size_t map_run_byte_to_text_byte(std::string_view node_text, size_t text_start, size_t text_end,
                                  std::string_view run_slice, size_t target_run_byte) {
     if (target_run_byte == 0) return text_start;
@@ -8342,12 +8318,12 @@ bool Browser::hit_test_text_point(float doc_x, float doc_y, DomPoint& out, const
 
 std::string Browser::selected_text() const {
     if (!_doc || !_selection.active) return {};
-    Node* an = _selection.anchor.node.get();
-    Node* fn = _selection.focus.node.get();
+    Node* an = _selection.anchor.node();
+    Node* fn = _selection.focus.node();
     if (!an || !fn) return {};
-    size_t ao = _selection.anchor.offset;
-    size_t fo = _selection.focus.offset;
-    int cmp = compare_dom_points(an, ao, fn, fo);
+    size_t ao = _selection.anchor.offset();
+    size_t fo = _selection.focus.offset();
+    int cmp = compare_points(an, ao, fn, fo);
     if (cmp == 0) return {};
     Node* sn = (cmp < 0) ? an : fn;
     size_t so = (cmp < 0) ? ao : fo;
@@ -8371,7 +8347,7 @@ std::string Browser::selected_text() const {
         }
         if (n->is_text()) {
             if (!started) {
-                int c_start = compare_dom_points(n, n->text.size(), sn, so);
+                int c_start = compare_points(n, n->text.size(), sn, so);
                 if (c_start < 0) return true;
                 started = true;
             }
@@ -8381,13 +8357,13 @@ std::string Browser::selected_text() const {
             if (n == en) {
                 b1 = std::min(eo, b1);
                 done = true;
-            } else if (compare_dom_points(n, 0, en, eo) >= 0) {
+            } else if (compare_points(n, 0, en, eo) >= 0) {
                 done = true;
                 return false;
             }
             if (b1 > b0) out.append(n->text.data() + b0, b1 - b0);
         } else if (n == sn && n->is_element()) {
-            // Element boundary start: handled naturally via compare_dom_points on descendant text nodes
+            // Element boundary start: handled naturally via compare_points on descendant text nodes
         }
         return !done;
     });
@@ -8396,12 +8372,12 @@ std::string Browser::selected_text() const {
 
 void Browser::sync_selection_to_js(bool fire_selectionchange) {
     if (!_doc) return;
-    if (!_selection.active || !_selection.anchor.node || !_selection.focus.node) {
+    if (!_selection.active || !_selection.anchor.node() || !_selection.focus.node()) {
         _js.clear_selection(fire_selectionchange);
         return;
     }
-    _js.set_selection(_selection.anchor.node.get(), _selection.anchor.offset,
-                      _selection.focus.node.get(), _selection.focus.offset,
+    _js.set_selection(_selection.anchor.node(), _selection.anchor.offset(),
+                      _selection.focus.node(), _selection.focus.offset(),
                       fire_selectionchange);
 }
 
@@ -8421,24 +8397,24 @@ void Browser::clear_page_selection(bool fire_selectionchange) {
 void Browser::recompute_selection_visuals() {
     _selection_rects.clear();
     if (!_doc || !_layout || !_selection.active) return;
-    Node* an = _selection.anchor.node.get();
-    Node* fn = _selection.focus.node.get();
+    Node* an = _selection.anchor.node();
+    Node* fn = _selection.focus.node();
     if (!an || !fn) return;
-    int cmp = compare_dom_points(an, _selection.anchor.offset, fn, _selection.focus.offset);
+    int cmp = compare_points(an, _selection.anchor.offset(), fn, _selection.focus.offset());
     if (cmp == 0) return;
 
     Node* sn = (cmp < 0) ? an : fn;
-    size_t so = (cmp < 0) ? _selection.anchor.offset : _selection.focus.offset;
+    size_t so = (cmp < 0) ? _selection.anchor.offset() : _selection.focus.offset();
     Node* en = (cmp < 0) ? fn : an;
-    size_t eo = (cmp < 0) ? _selection.focus.offset : _selection.anchor.offset;
+    size_t eo = (cmp < 0) ? _selection.focus.offset() : _selection.anchor.offset();
 
     std::vector<MappedTextRun> runs;
     collect_mapped_text_runs(runs, nullptr);
     for (const auto& m : runs) {
         if (!m.text_node || !m.run) continue;
         // Skip runs wholly before start or wholly after end
-        if (compare_dom_points(m.text_node, m.text_byte_end, sn, so) <= 0) continue;
-        if (compare_dom_points(m.text_node, m.text_byte_start, en, eo) >= 0) continue;
+        if (compare_points(m.text_node, m.text_byte_end, sn, so) <= 0) continue;
+        if (compare_points(m.text_node, m.text_byte_start, en, eo) >= 0) continue;
 
         size_t sel_s = m.text_byte_start;
         size_t sel_e = m.text_byte_end;
@@ -8468,7 +8444,7 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
     if (!_doc || !_layout || !_doc->focused_node || !_selection.active) return false;
     Node* host = editable_host(_doc->focused_node);
     if (!host) return false;
-    Node* fn = _selection.focus.node.get();
+    Node* fn = _selection.focus.node();
     if (!fn || !node_contains(host, fn)) return false;
 
     const LayoutBox* host_box = _layout->find_box(host);
@@ -8479,7 +8455,7 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
     collect_mapped_text_runs(runs, host);
 
     if (fn->is_text()) {
-        const size_t off = std::min(_selection.focus.offset, fn->text.size());
+        const size_t off = std::min(_selection.focus.offset(), fn->text.size());
         const MappedTextRun* matched = nullptr;
         for (const auto& m : runs) {
             if (m.text_node != fn) continue;
@@ -8507,7 +8483,7 @@ bool Browser::compute_contenteditable_caret(Rect& out_rect, Color& out_color) co
         if (fn->prev_sibling && fn->prev_sibling->is_element() && fn->prev_sibling->tag == "br" && !runs.empty()) {
             const MappedTextRun* prev_r = nullptr;
             for (const auto& m : runs) {
-                if (compare_dom_points(m.text_node, m.text_byte_end, fn, 0) <= 0) prev_r = &m;
+                if (compare_points(m.text_node, m.text_byte_end, fn, 0) <= 0) prev_r = &m;
             }
             if (prev_r) {
                 float lx = host_box ? host_box->content_box.x : prev_r->rect.x;
@@ -8548,7 +8524,7 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
     std::vector<Node*> tnodes;
     collect_editable_text_nodes(host, tnodes);
 
-    if (!_selection.active || !_selection.focus.node || !node_contains(host, _selection.focus.node.get())) {
+    if (!_selection.active || !_selection.focus.node() || !node_contains(host, _selection.focus.node())) {
         if (!tnodes.empty()) {
             _selection.anchor = {tnodes.back(), tnodes.back()->text.size()};
             _selection.focus = _selection.anchor;
@@ -8560,13 +8536,13 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
     }
 
     DomPoint cur = _selection.focus;
-    const bool collapsed = (compare_dom_points(_selection.anchor.node.get(), _selection.anchor.offset,
-                                               _selection.focus.node.get(), _selection.focus.offset) == 0);
+    const bool collapsed = (compare_points(_selection.anchor.node(), _selection.anchor.offset(),
+                                           _selection.focus.node(), _selection.focus.offset()) == 0);
 
     // Collapsing an existing selection on Left/Right without Shift
     if (!extend_selection && !collapsed && (key == KeyCode::Left || key == KeyCode::Right)) {
-        int cmp = compare_dom_points(_selection.anchor.node.get(), _selection.anchor.offset,
-                                     _selection.focus.node.get(), _selection.focus.offset);
+        int cmp = compare_points(_selection.anchor.node(), _selection.anchor.offset(),
+                                 _selection.focus.node(), _selection.focus.offset());
         DomPoint dst = ((key == KeyCode::Left) == (cmp < 0)) ? _selection.anchor : _selection.focus;
         _selection.anchor = dst;
         _selection.focus = dst;
@@ -8594,8 +8570,8 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
                     cur.node = prev;
                     cur.offset = prev->text.size();
                     // If moving between adjacent inline text nodes with no <br>/block break, step 1 char left
-                    if (!prev->text.empty() && prev->parent == _selection.focus.node->parent &&
-                        prev->next_sibling == _selection.focus.node.get()) {
+                    if (!prev->text.empty() && prev->parent == _selection.focus.node()->parent &&
+                        prev->next_sibling == _selection.focus.node()) {
                         cur.offset = previous_grapheme(prev->text, prev->text.size());
                     }
                 }
@@ -8613,8 +8589,8 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
                     Node* next = tnodes[static_cast<size_t>(idx + 1)];
                     cur.node = next;
                     cur.offset = 0;
-                    if (!next->text.empty() && next->parent == _selection.focus.node->parent &&
-                        _selection.focus.node->next_sibling == next) {
+                    if (!next->text.empty() && next->parent == _selection.focus.node()->parent &&
+                        _selection.focus.node()->next_sibling == next) {
                         cur.offset = next_grapheme(next->text, 0);
                     }
                 }
@@ -8662,21 +8638,21 @@ void Browser::move_contenteditable_caret(Node* host, KeyCode key, bool extend_se
 
 bool Browser::delete_selection_in_host(Node* host) {
     if (!host || !_doc || !_selection.active) return false;
-    Node* an = _selection.anchor.node.get();
-    Node* fn = _selection.focus.node.get();
+    Node* an = _selection.anchor.node();
+    Node* fn = _selection.focus.node();
     if (!an || !fn || !node_contains(host, an) || !node_contains(host, fn)) return false;
-    int cmp = compare_dom_points(an, _selection.anchor.offset, fn, _selection.focus.offset);
+    int cmp = compare_points(an, _selection.anchor.offset(), fn, _selection.focus.offset());
     if (cmp == 0) return false;
 
     Node* sn = (cmp < 0) ? an : fn;
-    size_t so = (cmp < 0) ? _selection.anchor.offset : _selection.focus.offset;
+    size_t so = (cmp < 0) ? _selection.anchor.offset() : _selection.focus.offset();
     Node* en = (cmp < 0) ? fn : an;
-    size_t eo = (cmp < 0) ? _selection.focus.offset : _selection.anchor.offset;
+    size_t eo = (cmp < 0) ? _selection.focus.offset() : _selection.anchor.offset();
 
     if (sn == en && sn->is_text()) {
         size_t s0 = std::min(so, sn->text.size());
         size_t s1 = std::min(eo, sn->text.size());
-        if (s1 > s0) sn->text.erase(s0, s1 - s0);
+        if (s1 > s0) sn->replace_text(s0, s1 - s0, {});
         _selection.anchor = {sn, s0};
         _selection.focus = _selection.anchor;
         return true;
@@ -8689,8 +8665,8 @@ bool Browser::delete_selection_in_host(Node* host) {
         if (n == host) return true;
         if (n == sn || n == en) return true;
         if (node_contains(n, sn) || node_contains(n, en)) return true;
-        int c0 = compare_dom_points(n, 0, sn, so);
-        int c1 = compare_dom_points(n, n->is_text() ? n->text.size() : n->children.size(), en, eo);
+        int c0 = compare_points(n, 0, sn, so);
+        int c1 = compare_points(n, n->is_text() ? n->text.size() : n->children.size(), en, eo);
         if (c0 >= 0 && c1 <= 0) {
             to_remove.push_back(n);
             return false; // remove entire enclosed subtree
@@ -8700,11 +8676,11 @@ bool Browser::delete_selection_in_host(Node* host) {
 
     if (sn->is_text()) {
         size_t s0 = std::min(so, sn->text.size());
-        sn->text.erase(s0);
+        sn->replace_text(s0, std::string::npos, {});
     }
     if (en->is_text()) {
         size_t e0 = std::min(eo, en->text.size());
-        en->text.erase(0, e0);
+        en->replace_text(0, e0, {});
     }
     for (Node* rem : to_remove) {
         if (rem && rem->parent && rem != host && !node_contains(rem, sn) && !node_contains(rem, en)) {
@@ -8714,7 +8690,7 @@ bool Browser::delete_selection_in_host(Node* host) {
     if (sn->is_text()) {
         size_t caret_off = std::min(so, sn->text.size());
         if (en != sn && en->is_text() && en->parent == sn->parent) {
-            sn->text += en->text;
+            sn->replace_text(sn->text.size(), 0, en->text);
             en->parent->remove_child(en);
         }
         _selection.anchor = {sn, caret_off};
@@ -8738,13 +8714,13 @@ bool Browser::handle_contenteditable_text_input(NodeRef host, std::string_view t
     // Ensure caret points to a Text node inside host
     Node* tnode = nullptr;
     size_t off = 0;
-    if (_selection.active && _selection.focus.node && node_contains(host, _selection.focus.node.get())) {
-        Node* fn = _selection.focus.node.get();
+    if (_selection.active && _selection.focus.node() && node_contains(host, _selection.focus.node())) {
+        Node* fn = _selection.focus.node();
         if (fn->is_text()) {
             tnode = fn;
-            off = std::min(_selection.focus.offset, fn->text.size());
+            off = std::min(_selection.focus.offset(), fn->text.size());
         } else if (fn->is_element()) {
-            size_t idx = std::min(_selection.focus.offset, fn->children.size());
+            size_t idx = std::min(_selection.focus.offset(), fn->children.size());
             auto nt = _doc->create_text("");
             tnode = fn->insert_child_before(std::move(nt), idx);
             off = 0;
@@ -8762,7 +8738,7 @@ bool Browser::handle_contenteditable_text_input(NodeRef host, std::string_view t
         }
     }
 
-    tnode->text.insert(off, text.data(), text.size());
+    tnode->replace_text(off, 0, text);
     off += text.size();
     _selection.anchor = {tnode, off};
     _selection.focus = _selection.anchor;
@@ -8839,13 +8815,13 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
         if (delete_selection_in_host(host)) {
             changed = true;
             elem_changed = true;
-        } else if (_selection.active && _selection.focus.node && node_contains(host, _selection.focus.node.get())) {
-            Node* fn = _selection.focus.node.get();
+        } else if (_selection.active && _selection.focus.node() && node_contains(host, _selection.focus.node())) {
+            Node* fn = _selection.focus.node();
             if (fn->is_text()) {
-                size_t off = std::min(_selection.focus.offset, fn->text.size());
+                size_t off = std::min(_selection.focus.offset(), fn->text.size());
                 if (off > 0) {
                     size_t prev = previous_grapheme(fn->text, off);
-                    fn->text.erase(prev, off - prev);
+                    fn->replace_text(prev, off - prev, {});
                     _selection.anchor = {fn, prev};
                     _selection.focus = _selection.anchor;
                     changed = true;
@@ -8857,7 +8833,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
                         br->parent->remove_child(br);
                         if (before_br && before_br->is_text()) {
                             size_t join_off = before_br->text.size();
-                            before_br->text += fn->text;
+                            before_br->replace_text(join_off, 0, fn->text);
                             fn->parent->remove_child(fn);
                             _selection.anchor = {before_br, join_off};
                             _selection.focus = _selection.anchor;
@@ -8873,7 +8849,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
                         collect_editable_text_nodes(prev_blk, prev_ts);
                         Node* join_node = prev_ts.empty() ? nullptr : prev_ts.back();
                         size_t join_off = join_node ? join_node->text.size() : 0;
-                        auto moved = cur_blk->children.take_all();
+                        auto moved = cur_blk->take_children();
                         for (auto& ch : moved) prev_blk->append_child(std::move(ch));
                         host->remove_child(cur_blk);
                         if (join_node) {
@@ -8893,7 +8869,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
                                 Node* prev = tnodes[i - 1];
                                 if (!prev->text.empty()) {
                                     size_t p = previous_grapheme(prev->text, prev->text.size());
-                                    prev->text.erase(p);
+                                    prev->replace_text(p, std::string::npos, {});
                                     _selection.anchor = {prev, p};
                                     _selection.focus = _selection.anchor;
                                     changed = true;
@@ -8922,13 +8898,13 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
         if (delete_selection_in_host(host)) {
             changed = true;
             elem_changed = true;
-        } else if (_selection.active && _selection.focus.node && node_contains(host, _selection.focus.node.get())) {
-            Node* fn = _selection.focus.node.get();
+        } else if (_selection.active && _selection.focus.node() && node_contains(host, _selection.focus.node())) {
+            Node* fn = _selection.focus.node();
             if (fn->is_text()) {
-                size_t off = std::min(_selection.focus.offset, fn->text.size());
+                size_t off = std::min(_selection.focus.offset(), fn->text.size());
                 if (off < fn->text.size()) {
                     size_t next = next_grapheme(fn->text, off);
-                    fn->text.erase(off, next - off);
+                    fn->replace_text(off, next - off, {});
                     _selection.anchor = {fn, off};
                     _selection.focus = _selection.anchor;
                     changed = true;
@@ -8937,7 +8913,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
                     Node* after_br = br->next_sibling;
                     br->parent->remove_child(br);
                     if (after_br && after_br->is_text()) {
-                        fn->text += after_br->text;
+                        fn->replace_text(fn->text.size(), 0, after_br->text);
                         after_br->parent->remove_child(after_br);
                     }
                     changed = true;
@@ -8947,7 +8923,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
                            fn->parent->next_sibling && fn->parent->next_sibling->is_element()) {
                     Node* cur_blk = fn->parent;
                     Node* next_blk = cur_blk->next_sibling;
-                    auto moved = next_blk->children.take_all();
+                    auto moved = next_blk->take_children();
                     for (auto& ch : moved) cur_blk->append_child(std::move(ch));
                     host->remove_child(next_blk);
                     changed = true;
@@ -8960,7 +8936,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
                             Node* next = tnodes[i + 1];
                             if (!next->text.empty()) {
                                 size_t n1 = next_grapheme(next->text, 0);
-                                next->text.erase(0, n1);
+                                next->replace_text(0, n1, {});
                                 changed = true;
                             }
                             break;
@@ -8988,9 +8964,9 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
         if (!_js.dispatch_input_event(host, "beforeinput", bi) || !host) return true;
 
         delete_selection_in_host(host);
-        Node* fn = (_selection.active && _selection.focus.node && node_contains(host, _selection.focus.node.get()))
-                       ? _selection.focus.node.get() : nullptr;
-        size_t off = _selection.focus.offset;
+        Node* fn = (_selection.active && _selection.focus.node() && node_contains(host, _selection.focus.node()))
+                       ? _selection.focus.node() : nullptr;
+        size_t off = _selection.focus.offset();
         if (!fn) {
             std::vector<Node*> tnodes;
             collect_editable_text_nodes(host, tnodes);
@@ -9017,7 +8993,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
         if (split_blk && fn->is_text() && fn->parent == split_blk) {
             off = std::min(off, fn->text.size());
             std::string tail = fn->text.substr(off);
-            fn->text.erase(off);
+            fn->replace_text(off, std::string::npos, {});
             auto new_blk_u = _doc->create_element(split_blk->tag);
             Node* new_blk = new_blk_u.get();
             Node* tail_node = new_blk->append_child(_doc->create_text(tail));
@@ -9035,7 +9011,7 @@ bool Browser::handle_contenteditable_key(NodeRef host, const InputEvent& ev) {
         } else if (fn->is_text() && fn->parent) {
             off = std::min(off, fn->text.size());
             std::string tail = fn->text.substr(off);
-            fn->text.erase(off);
+            fn->replace_text(off, std::string::npos, {});
             Node* parent = fn->parent;
             size_t idx = parent->children.index_of(fn);
             parent->insert_child_before(_doc->create_element("br"), idx + 1);
@@ -9879,7 +9855,7 @@ void Browser::focus_node(NodeRef target) {
             refresh_datalist_popup(target);
         }
         if (Node* ce_host = editable_host(target)) {
-            if (!_selection.active || !_selection.focus.node || !node_contains(ce_host, _selection.focus.node.get())) {
+            if (!_selection.active || !_selection.focus.node() || !node_contains(ce_host, _selection.focus.node())) {
                 std::vector<Node*> tnodes;
                 collect_editable_text_nodes(ce_host, tnodes);
                 if (!tnodes.empty()) {
@@ -10330,11 +10306,11 @@ void Browser::update_hover(int mx, int my, const InputEvent* src_ev) {
 
     // Live mouse drag text selection across inline text nodes
     if (_selection.dragging && (btns & 1u) && _layout) {
-        Node* scope = (_selection.anchor.node && editable_host(_selection.anchor.node.get()))
-                          ? editable_host(_selection.anchor.node.get()) : nullptr;
+        Node* scope = (_selection.anchor.node() && editable_host(_selection.anchor.node()))
+                          ? editable_host(_selection.anchor.node()) : nullptr;
         DomPoint pt;
         if (hit_test_text_point(dx, dy, pt, scope)) {
-            if (pt.node.get() != _selection.focus.node.get() || pt.offset != _selection.focus.offset) {
+            if (pt.node.get() != _selection.focus.node() || pt.offset != _selection.focus.offset()) {
                 _selection.focus = pt;
                 _selection.active = true;
                 sync_selection_to_js(true);
@@ -10667,8 +10643,8 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
                 if (!hit_test_text_point(dx, dy, pt, host)) {
                     pt = {host, 0};
                 }
-                if (ev.shift && _selection.active && _selection.anchor.node &&
-                    node_contains(host, _selection.anchor.node.get())) {
+                if (ev.shift && _selection.active && _selection.anchor.node() &&
+                    node_contains(host, _selection.anchor.node())) {
                     _selection.focus = pt;
                 } else if (_click_detail == 2 && pt.node && pt.node->is_text()) {
                     const WordSpan word = clicked_word(pt.node->text, pt.offset);
@@ -10695,7 +10671,7 @@ void Browser::handle_mouse_down(const InputEvent& ev) {
             } else {
                 DomPoint pt;
                 if (hit_test_text_point(dx, dy, pt, nullptr)) {
-                    if (ev.shift && _selection.active && _selection.anchor.node) {
+                    if (ev.shift && _selection.active && _selection.anchor.node()) {
                         _selection.focus = pt;
                     } else if (_click_detail == 2 && pt.node && pt.node->is_text()) {
                         const WordSpan word = clicked_word(pt.node->text, pt.offset);

@@ -335,7 +335,7 @@ bool TreeBuilder::adopt(Tag tag) {
         insert_at(place(ancestor), std::move(last));
         auto copy = clone_of(*subject);
         Node* const added = copy.get();
-        added->insert_children_before(0, furthest->children.take_all());
+        added->insert_children_before(0, furthest->take_children());
         furthest->append_child(std::move(copy));
         size_t old = 0;
         while (formatting[old].node != subject) ++old;

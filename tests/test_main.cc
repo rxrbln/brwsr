@@ -10036,6 +10036,7 @@ void run_css_tests();
 void run_animation_tests();
 void run_transform3d_tests();
 void run_growth_tests();
+void run_range_tests();
 void run_observer_tests();
 
 void test_phase2_js_hooks_streams_webgl2_apis() {
@@ -11265,6 +11266,7 @@ int main(int argc, char** argv) {
     part(run_animation_tests);
     part(run_transform3d_tests);
     part(run_growth_tests);
+    part(run_range_tests);
     part(run_observer_tests);
     part(test_url);
     part(test_address_bar);
