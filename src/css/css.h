@@ -380,6 +380,7 @@ enum class PropId : uint16_t {
 };
 
 PropId lookup_prop_id(std::string_view prop);
+bool zoom_seen(); // some page has used this property, which few do
 std::string_view separate_tokens(std::string_view value, std::string& buf); // puts spaces where they were left out
 std::string_view standard_name(std::string_view prop); // -webkit-filter: filter
 std::string_view standard_value(std::string_view old_prop, std::string_view val); // page-break-before: always

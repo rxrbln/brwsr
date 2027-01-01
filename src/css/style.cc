@@ -493,7 +493,7 @@ struct LineParts {
 };
 
 bool parse_line_style(std::string_view t, BorderStyle& out, bool outline = false) {
-    static constexpr std::pair<const char*, BorderStyle> kNames[] = {
+    static constexpr std::pair<std::string_view, BorderStyle> kNames[] = {
         {"none", BorderStyle::None}, {"solid", BorderStyle::Solid}, {"dashed", BorderStyle::Dashed}, {"dotted", BorderStyle::Dotted}, {"double", BorderStyle::Double},
         {"groove", BorderStyle::Groove}, {"ridge", BorderStyle::Ridge}, {"inset", BorderStyle::Inset}, {"outset", BorderStyle::Outset}};
     for (const auto& [name, style] : kNames) if (ascii_ieq(t, name)) { out = style; return true; }
@@ -512,7 +512,7 @@ bool parse_ink_color(std::string_view val, std::optional<Color>& out) {
 }
 
 bool parse_line_width(std::string_view t, float& out, float font_px, float root_px, float vw, float vh) {
-    static constexpr std::pair<const char*, float> kNames[] = {{"thin", 1.0f}, {"medium", kMediumLine}, {"thick", 5.0f}};
+    static constexpr std::pair<std::string_view, float> kNames[] = {{"thin", 1.0f}, {"medium", kMediumLine}, {"thick", 5.0f}};
     for (const auto& [name, width] : kNames) if (ascii_ieq(t, name)) { out = width * g_length_scale; return true; }
     Length l;
     if (!parse_length(t, l, font_px, root_px, vw, vh) || !is_fixed_size(l) || l.unit == Length::Unit::Percent) return false;
@@ -571,8 +571,8 @@ void set_border_sides(PropId pid, std::string_view val, Parse parse, Set set) {
 
 // Elements that are drawn in the way of the system as long as the page leaves their frame alone
 bool has_native_frame(const Node& n) {
-    return n.tag == "button" || n.tag == "input" || n.tag == "select" || n.tag == "textarea" || n.tag == "hr" || n.tag == "iframe" ||
-           n.tag == "progress" || n.tag == "meter";
+    const std::string_view tag = n.tag;
+    return tag == "button" || tag == "input" || tag == "select" || tag == "textarea" || tag == "hr" || tag == "iframe" || tag == "progress" || tag == "meter";
 }
 
 bool is_frame_prop(PropId pid, bool background) {
@@ -6061,7 +6061,7 @@ void scale_lengths(ComputedStyle& st, float by) {
 std::unique_ptr<ComputedStyle> enter_zoom(ComputedStyle& st, const ComputedStyle* parent, const std::vector<MatchedDecl>& decls) {
     const float outer = parent ? parent->zoom : 1.0f;
     const bool in_picture = parent && parent->in_svg; // which is scaled as a whole
-    const auto last = std::find_if(decls.rbegin(), decls.rend(), [](const MatchedDecl& m) { return m.decl->prop_id == PropId::Zoom; });
+    const auto last = zoom_seen() ? std::find_if(decls.rbegin(), decls.rend(), [](const MatchedDecl& m) { return m.decl->prop_id == PropId::Zoom; }) : decls.rend();
     float own = 1.0f;
     if (last != decls.rend()) {
         std::string text;
@@ -6499,7 +6499,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
         // Pass 2b: HTML5 §15 Rendering — Presentational Hints (specificity 0, start of author origin)
         if (hints) {
-            const std::string& tag = node->tag;
+            const std::string_view tag = node->tag;
             // HTML 2.4.4.4: what follows the number is ignored, unless it is a percent sign
             auto parse_html_dim = [&](std::string_view raw, Length& out, bool zero = true) {
                 raw = trim_view(raw);
@@ -6777,7 +6777,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         finalize_line_height(st);
         finalize_clip(st);
         finalize_font_list(st, env);
-        if (const std::string& t = node->tag; t != "img" && t != "video" && t != "canvas" && t != "iframe" && t != "svg" && t != "input") finalize_ratio(st);
+        if (const std::string_view t = node->tag; t != "img" && t != "video" && t != "canvas" && t != "iframe" && t != "svg" && t != "input") finalize_ratio(st);
         set_animation_tree(st, matched);
         if (st.in_svg && (node->tag == "text" || node->tag == "tspan" || node->tag == "textpath" || node->tag == "a")) node->svg_font = std::make_shared<const SvgFont>(st);
         if ((st.display != Display::None || boxless_too) && !sprites) {
