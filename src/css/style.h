@@ -656,6 +656,7 @@ enum AlignWord : uint8_t { kJustifyContentWord = 1, kAlignContentWord = 2, kAlig
 struct ComputedStyle {
     Display   display = Display::Inline;
     Position  position = Position::Static;
+    float     zoom = 1.0f, own_zoom = 1.0f; // with that of the elements around it, which all lengths here contain; the value of `zoom`
     FloatMode float_mode = FloatMode::None;
     ClearMode clear_mode = ClearMode::None;
     BoxSizing box_sizing = BoxSizing::ContentBox;
@@ -741,6 +742,8 @@ struct ComputedStyle {
     }
 
     // Percentages are of the width along x and of the height along y
+    float root_size() const { return font_size / zoom; } // what rem is, as the style of <html>
+
     CornerRadii resolve_border_radii(float w, float h) const {
         if (!corners) return {};
         const auto at = [&](const Length& l, float ref) { return l.resolve(ref, font_size, 16.0f, 0.0f, 0.0f); };
@@ -947,6 +950,7 @@ bool parse_css_length(std::string_view s, Length& out);
 // Values as getComputedStyle() gives them; `absolute` completes a URL. False for a property that is not painted.
 std::string css_color_text(Color c);
 std::string css_px_text(float v);
+std::string unzoomed_text(std::string_view text, float zoom); // with the lengths of an element as they are without its zoom
 
 // CSS.registerProperty(): Known if a script registered the name before
 enum class PropertyRegistration { Done, Invalid, Known };

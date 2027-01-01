@@ -78,6 +78,7 @@ enum class PropId : uint16_t {
     Contain,
     WillChange,
     ZIndex,
+    Zoom,
     CounterReset,
     CounterIncrement,
     CounterSet,

@@ -3206,6 +3206,7 @@ static PropId lookup_box_prop_id(std::string_view p) {
         return PropId::Unknown;
     case 'z':
         if (p == "z-index") return PropId::ZIndex;
+        if (p == "zoom") return PropId::Zoom;
         return PropId::Unknown;
     default:
         return PropId::Unknown;

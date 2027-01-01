@@ -488,6 +488,7 @@ struct Document {
     float page_x = 0.0f, page_y = 0.0f; // scroll position of the page for the layout
     mutable bool anchored_to_page = false; // a fixed box is beside something that scrolls with the page
     bool has_snap = false; // some element has scroll-snap-type
+    bool has_zoom = false; // some element had a zoom other than 1
     bool has_auto_content = false, skips_far = false; // some element has content-visibility: auto; far ones are laid out without contents
     mutable bool page_dark = false; // what color-scheme: normal is, by the <meta> of the page
     // What animations make of custom properties: of an element, its ::before and its ::after

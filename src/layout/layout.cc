@@ -650,7 +650,7 @@ std::vector<size_t> balance_lines(const std::vector<BreakUnit>& units, float fir
 
 constexpr float kCheckSize = 13.0f; // of check boxes and radio buttons
 
-SvgColors svg_colors(const ComputedStyle& st) { return {st.color, st.svg_fill, st.svg_fill_current, st.dark, st.svg}; }
+SvgColors svg_colors(const ComputedStyle& st) { return {st.color, st.svg_fill, st.svg_fill_current, st.dark, st.svg, st.zoom}; }
 
 struct LayoutCtx {
     const StyleMap&   styles;
@@ -1245,7 +1245,7 @@ struct LayoutCtx {
 
     // Room beside the text of a <select>: its inner padding and the arrow, or the scrollbar of a list
     static float select_room(const Node* n, const ComputedStyle& st) {
-        return n->list_rows() > 0 ? 19.0f : st.appearance_none ? 0.0f : 20.0f;
+        return n->list_rows() > 0 ? 19.0f * st.zoom : st.appearance_none ? 0.0f : 20.0f * st.zoom;
     }
 
     static bool is_flex_or_grid(Display d) {
@@ -1542,6 +1542,8 @@ struct LayoutCtx {
     bool natural_size(const Node* n, float& w, float& h, bool& ratio_only) const {
         const bool own = own_size(n, w, h, ratio_only);
         const ComputedStyle& st = style_of(n);
+        w *= st.zoom;
+        h *= st.zoom;
         if (st.aspect_ratio <= 0.0f || (st.aspect_ratio_auto && own && w > 0.0f && h > 0.0f)) return own;
         if (w <= 0.0f) w = h > 0.0f ? h * st.aspect_ratio : 1e-3f * st.aspect_ratio; // without a size almost none, but the ratio
         h = w / st.aspect_ratio;
@@ -3839,7 +3841,7 @@ struct LayoutCtx {
         }
         if (node->is_element() && (node->tag == "input" || node->tag == "select") && !(is_checkbox(node) && st.appearance_none)) {
             std::string_view type = node->attr("type");
-            if (is_checkbox(node) && !st.appearance_none) return clamp_intrinsic_w(node, st, kCheckSize, pad, max_w, unconstrained, depth > 0);
+            if (is_checkbox(node) && !st.appearance_none) return clamp_intrinsic_w(node, st, kCheckSize * st.zoom, pad, max_w, unconstrained, depth > 0);
             if (is_file_field(node)) return clamp_intrinsic_w(node, st, std::ceil(34.0f * measure_text_spaced("0", st)) + pad, pad, max_w, unconstrained, depth > 0); // as in other browsers
             if (is_input_button(node)) {
                 return clamp_intrinsic_w(node, st, measure_text_spaced(apply_text_transform(button_label(node), st.text_transform), st) + len(st.text_indent, 0.0f, st.font_size) + pad, pad, max_w, unconstrained, depth > 0);
@@ -7789,7 +7791,7 @@ struct LayoutCtx {
             box->content_box.h = 16.0f;
             if (st.before_style || st.after_style) move_to_ends(*box);
         }
-        else if (is_checkbox(node) && !st.appearance_none) box->content_box.h = kCheckSize;
+        else if (is_checkbox(node) && !st.appearance_none) box->content_box.h = kCheckSize * st.zoom;
         else if (is_file_field(node)) fit_file_name(*box);
 
         if (const float h = contained_h(node, st); h >= 0.0f) box->content_box.h = h;
@@ -9123,7 +9125,7 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
         }
     }
 
-    ctx.root_font = ctx.style_of(root_elem).font_size;
+    ctx.root_font = ctx.style_of(root_elem).root_size();
     ctx.page_x = doc.page_x;
     ctx.page_y = doc.page_y;
     auto root_box = ctx.layout_element(root_elem, viewport_w, viewport_h, 0.0f, 0.0f, false);

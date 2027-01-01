@@ -1939,6 +1939,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             y = r.y - sy;
             w = r.w;
             h = r.h;
+            if (const ComputedStyle* st = on_screen ? nullptr : style_of(*n)) for (float* v : {&x, &y, &w, &h}) *v /= st->zoom;
             if (lines) for (Rect& line : *lines) {
                 line.x -= sx;
                 line.y -= sy;
@@ -1951,9 +1952,29 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             if (kv.second.doc_keepalive.get() == n->owner_doc) return in(kv.second.layout.get(), kv.second.styles, 0.0f, kv.second.scroll_y);
         return false;
     });
-    _js.set_scroll_handlers({[this](Node& n, JsEngine::ScrollMetrics& out) { return scroll_metrics(n, out); },
-                             [this](Node& n, Node* parent, float& x, float& y) { return offset_from(n, parent, x, y); },
-                             [this](Node& n, float x, float y, JsEngine::ScrollBehavior how) { scroll_to(n, x, y, how); },
+    // CSS Viewport 1: for scripts an element has its sizes without zoom; those of the window have none
+    const auto zoom_of = [this](Node& n) {
+        const ComputedStyle* st = scroll_target(n) == n.owner_doc->root.get() ? nullptr : style_of(n);
+        return st ? st->zoom : 1.0f;
+    };
+    _js.set_scroll_handlers({[this, zoom_of](Node& n, JsEngine::ScrollMetrics& out) {
+                                 if (!scroll_metrics(n, out)) return false;
+                                 const float zoom = zoom_of(n);
+                                 for (float* v : {&out.x, &out.y, &out.width, &out.height, &out.left, &out.top, &out.view_w, &out.view_h}) *v /= zoom;
+                                 return true;
+                             },
+                             [this](Node& n, Node* parent, float& x, float& y) {
+                                 if (!offset_from(n, parent, x, y)) return false;
+                                 const ComputedStyle* st = style_of(n);
+                                 x /= st ? st->zoom : 1.0f;
+                                 y /= st ? st->zoom : 1.0f;
+                                 return true;
+                             },
+                             [this, zoom_of](Node& n, float x, float y, JsEngine::ScrollBehavior how) {
+                                 flushed_layout(n); // the styles may be older than the script
+                                 const float zoom = zoom_of(n);
+                                 scroll_to(n, x * zoom, y * zoom, how);
+                             },
                              [this](Node& n, JsEngine::ScrollAlign block, JsEngine::ScrollAlign inline_, JsEngine::ScrollBehavior how) {
                                  scroll_into_view(n, block, inline_, how);
                              }});
@@ -1994,7 +2015,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
                 return nullptr;
             };
             const ComputedStyle* root = style_of(doc.document_element());
-            return compute_boxless_pseudos(doc, n, sheets, env, style_of(flat_parent(n)), root ? root->font_size : 16.0f, cache);
+            return compute_boxless_pseudos(doc, n, sheets, env, style_of(flat_parent(n)), root ? root->root_size() : 16.0f, cache);
         };
         if (n->owner_doc && n->owner_doc != _doc.get()) {
             flush_iframe_layout_if_dirty(n, !sized);
@@ -2087,7 +2108,7 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
 
         float root_font_px = 16.0f;
         if (const Node* de = _doc->document_element()) {
-            if (auto rit = _styles.find(de); rit != _styles.end()) root_font_px = rit->second.font_size;
+            if (auto rit = _styles.find(de); rit != _styles.end()) root_font_px = rit->second.root_size();
         }
         const float vw = _layout_w > 0.0f ? _layout_w : static_cast<float>(_w);
         const float vh = _layout_h > 0.0f ? _layout_h : static_cast<float>(_h);
@@ -2161,6 +2182,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             }
             return true;
         }
+        if (prop == "zoom") { out = fmt_num(st.own_zoom); return true; }
+        if (prop == "-brwsr-zoom") { out = n->owner_doc && n->owner_doc->has_zoom ? fmt_num(st.zoom) : ""; return true; }
         if (prop == "z-index") { out = st.z_index_auto ? "auto" : std::to_string(st.z_index); return true; }
         if (prop == "color") { out = fmt_color(st.color); return true; }
         if (prop == "background-color") { out = fmt_color(st.background); return true; }
@@ -2494,14 +2517,19 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
             const bool flat = m.is_2d();
             out = flat ? "matrix(" : "matrix3d(";
             for (int c = 0; c < 4; ++c) for (int row = 0; row < 4; ++row)
-                if (!flat || (c != 2 && row < 2)) out += (out.back() == '(' ? "" : ", ") + fmt_num(static_cast<float>(m.m[row][c]));
+                if (!flat || (c != 2 && row < 2)) out += (out.back() == '(' ? "" : ", ") + fmt_num(static_cast<float>(m.m[row][c]) / (c == 3 && row < 3 ? st.zoom : 1.0f));
             out += ")";
             return true;
         }
         return false;
     };
-    _js.set_computed_style_query([longhand](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
-        return computed_text(prop, [&](std::string_view part, std::string& text) { return longhand(n, part, pseudo, text); }, out);
+    _js.set_computed_style_query([this, longhand](Node* n, std::string_view prop, std::string_view pseudo, std::string& out) -> bool {
+        return computed_text(prop, [&](std::string_view part, std::string& text) {
+            if (!longhand(n, part, pseudo, text)) return false;
+            const ComputedStyle* st = style_of(*n);
+            if (st && st->zoom != 1.0f && !part.starts_with("--") && !is_svg_property(part)) text = unzoomed_text(text, st->zoom);
+            return true;
+        }, out);
     });
     _js.set_rendered_text_query([this](Node* n, std::string& out) -> bool {
         if (!_doc || !n->connected) return false;
@@ -3614,7 +3642,8 @@ bool Browser::box_sizes(Node& n, JsEngine::BoxSizes& out) {
     const LayoutBox* layout = n.connected ? flushed_layout(n) : nullptr;
     const LayoutBox* box = layout ? layout->find_box(&n) : nullptr;
     if (!box || box->inline_fragment) return false;
-    out = {box->pad_l, box->pad_t, box->content_box.w, box->content_box.h, box->border_box.w, box->border_box.h, box->style->writing_mode != WritingMode::HorizontalTb};
+    const float k = 1.0f / box->style->zoom;
+    out = {box->pad_l * k, box->pad_t * k, box->content_box.w * k, box->content_box.h * k, box->border_box.w * k, box->border_box.h * k, box->style->writing_mode != WritingMode::HorizontalTb};
     return true;
 }
 
@@ -4009,7 +4038,7 @@ void Browser::scroll_into_view(Node& start, JsEngine::ScrollAlign block, JsEngin
         const float root_font = [&] {
             const Node* html = n->owner_doc->document_element();
             const ComputedStyle* hs = html ? style_of(*html) : nullptr;
-            return hs ? hs->font_size : 16.0f;
+            return hs ? hs->root_size() : 16.0f;
         }();
         const auto edge = [&](const Length& l, const ComputedStyle& of, float size) { return l.resolve(size, of.font_size, root_font, _layout_w, _layout_h); };
         if (have_rect) { // in the frame that n is
@@ -7422,8 +7451,9 @@ void Browser::frame_size(const Node& frame, int& w, int& h) const {
     const LayoutBox* layout = layout_around(frame);
     const LayoutBox* box = layout ? layout->find_box(&frame) : nullptr;
     if (!box) return;
-    if (box->content_box.w >= 32.0f) w = static_cast<int>(std::min(box->content_box.w, kFrameSideMax));
-    if (box->content_box.h >= 32.0f) h = static_cast<int>(std::min(box->content_box.h, kFrameSideMax));
+    const float fw = box->content_box.w / box->style->zoom, fh = box->content_box.h / box->style->zoom; // its picture is scaled
+    if (fw >= 32.0f) w = static_cast<int>(std::min(fw, kFrameSideMax));
+    if (fh >= 32.0f) h = static_cast<int>(std::min(fh, kFrameSideMax));
 }
 
 bool Browser::fit_frame(Node& frame, IframeState& st) {
@@ -11880,13 +11910,18 @@ const Browser::IframeState* Browser::frame_of(const Node* n, Node** element, flo
         if (!el || el->iframe_doc.get() != d) return nullptr;
         if (element) *element = el;
         const IframeState* inner = &st;
+        std::vector<std::pair<const LayoutBox*, float>> way; // the boxes of the frames and how far they are scrolled, the innermost first
         for (const Node* at = el; x && y && at; at = containing_frame(at->owner_doc)) {
             const LayoutBox* layout = layout_around(*at);
             const LayoutBox* fb = layout ? layout->find_box(at) : nullptr;
             const auto around = _iframes.find(at->id);
             if (!fb || around == _iframes.end()) return nullptr;
-            *x -= fb->content_box.x;
-            *y -= fb->content_box.y - around->second.scroll_y;
+            way.emplace_back(fb, around->second.scroll_y);
+        }
+        for (auto it = way.rbegin(); it != way.rend(); ++it) {
+            const auto& [fb, scrolled] = *it;
+            *x = (*x - fb->content_box.x) / fb->style->zoom;
+            *y = (*y - fb->content_box.y) / fb->style->zoom + scrolled;
         }
         return inner;
     }
@@ -11926,8 +11961,8 @@ Node* Browser::hit_test_page(float dx, float dy) {
         const LayoutBox* box = layout ? layout->find_box(hit) : nullptr;
         const auto fr = _iframes.find(hit->id);
         if (!box || !box->content_box.contains(dx, dy) || fr == _iframes.end() || !fr->second.layout || root->owner_doc->dirty_layout) return hit;
-        dx -= box->content_box.x;
-        dy -= box->content_box.y - fr->second.scroll_y;
+        dx = (dx - box->content_box.x) / box->style->zoom;
+        dy = (dy - box->content_box.y) / box->style->zoom + fr->second.scroll_y;
         const Node* inner = fr->second.layout->hit_test(dx, dy);
         if (!inner || !inner->connected) return hit;
         hit = const_cast<Node*>(inner);

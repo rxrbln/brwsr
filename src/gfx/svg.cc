@@ -2498,7 +2498,8 @@ struct SvgPicture {
 
     // The matrix of the root for the exact size, not that of a picture
     Mat2D exact(const SvgView& in) const {
-        if (view.empty() || !(in.w > 0.0f) || !(in.h > 0.0f)) return {};
+        if (!(in.w > 0.0f) || !(in.h > 0.0f)) return {};
+        if (view.empty()) return {in.colors.zoom, 0, 0, in.colors.zoom, 0, 0};
         const Rect fit = aspect_fit(in.svg->attr("preserveaspectratio"), {0.0f, 0.0f, in.w, in.h}, view.w, view.h);
         const float sx = fit.w / view.w, sy = fit.h / view.h;
         return {sx, 0, 0, sy, fit.x - view.x * sx, fit.y - view.y * sy};
@@ -2542,8 +2543,8 @@ struct SvgPicture {
         }
 
         if (!has_vb) { // user units are pixels of the box; a picture with a size of its own is scaled
-            vbw = has_aw && (as_image || target_w <= 0) ? attr_w : target_w > 0 ? static_cast<float>(target_w) : as_image ? attr_w : 24.0f;
-            vbh = has_ah && (as_image || target_h <= 0) ? attr_h : target_h > 0 ? static_cast<float>(target_h) : as_image ? attr_h : 24.0f;
+            vbw = has_aw && (as_image || target_w <= 0) ? attr_w : target_w > 0 ? static_cast<float>(target_w) / colors.zoom : as_image ? attr_w : 24.0f;
+            vbh = has_ah && (as_image || target_h <= 0) ? attr_h : target_h > 0 ? static_cast<float>(target_h) / colors.zoom : as_image ? attr_h : 24.0f;
         }
 
         float fw = static_cast<float>(target_w), fh = static_cast<float>(target_h);

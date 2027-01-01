@@ -72,6 +72,8 @@ Costs are instructions of the whole process (M = million, G = billion) or second
 ### CSS and layout
 - [ ] Text from right to left: Left and Right keys go by the order of the text, no reordering for Indic scripts, no special final forms for Syriac. Tabs in lines of both directions are placed approximately, and the rectangles of a text that `text-overflow: ellipsis` cuts differ from Chromium.
 - [ ] `getClientRects()` of an inline element gives one rectangle for each line as long as its parts touch, Chromium one for each run of text, also for plain text from left to right.
+- [ ] `::before` and `::after` of a table have no box. Chromium makes a row of them.
+- [ ] `zoom`: it cannot be animated, scrolling by the user inside of a zoomed frame is not scaled, and fields with small letters are narrower than in Chromium, which rounds the widths of letters.
 - [ ] Collapsed borders of a table: neighbours overlap by the narrower border, Chromium gives each cell half of the wider one. Backgrounds of `<col>` are not painted.
 - [ ] `background-attachment: fixed` is painted like `scroll`.
 - [ ] Scroll bars take no width, so `scrollbar-gutter` has no effect. Frames do not scroll sideways.

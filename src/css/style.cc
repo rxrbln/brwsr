@@ -157,6 +157,21 @@ thread_local bool g_unitless_px = false;
 bool g_unitless_px = false;
 #endif
 
+// CSS Viewport 1: what lengths are multiplied with that do not come from the font of the element
+#ifndef BRWSR_KRNL
+thread_local float g_length_scale = 1.0f;
+#else
+float g_length_scale = 1.0f;
+#endif
+
+struct LengthScale {
+    float outer;
+    explicit LengthScale(float zoom) : outer(std::exchange(g_length_scale, zoom)) {}
+    ~LengthScale() { g_length_scale = outer; }
+    LengthScale(const LengthScale&) = delete;
+    LengthScale& operator=(const LengthScale&) = delete;
+};
+
 // While it exists a number without a unit is a length in px
 struct UnitlessScope {
     bool outer;
@@ -185,10 +200,11 @@ float line_unit(float font_px, float root_px, float vw, float vh);
 
 // Multiplies the value to get px. False if it is no unit of a length
 bool length_unit(std::string_view unit, float font_px, float root_px, float vw, float vh, double& value) {
-    const auto times = [&](double px) { value *= px; return true; };
+    const auto by_font = [&](double px) { value *= px; return true; };
+    const auto times = [&](double px) { return by_font(px * g_length_scale); };
     const auto is = [&](std::string_view u) { return ascii_ieq(unit, u); };
-    if (is("px")) return true;
-    if (is("em")) return times(font_px);
+    if (is("px")) return times(1.0);
+    if (is("em")) return by_font(font_px);
     if (is("rem")) return times(root_px);
     if (float px = 0.0f; container_length(unit, 1.0f, vw, vh, px)) return times(px);
     std::string_view view = unit; // small, large and dynamic ones are the same here
@@ -203,11 +219,11 @@ bool length_unit(std::string_view unit, float font_px, float root_px, float vw, 
     if (is("cm")) return times(96.0 / 2.54);
     if (is("mm")) return times(96.0 / 25.4);
     if (is("q")) return times(96.0 / 101.6);
-    if (is("lh")) return times(line_unit(font_px, root_px, vw, vh));
+    if (is("lh")) return by_font(line_unit(font_px, root_px, vw, vh));
     if (is("rlh")) return times(root_px * kLineHeightGuess);
     // Sizes of glyphs, for an ordinary font
     for (const auto& [name, part] : {std::pair<std::string_view, double>{"ch", 0.556}, {"ex", 0.52}, {"cap", 0.7}, {"ic", 1.0}}) {
-        if (is(name)) return times(font_px * part);
+        if (is(name)) return by_font(font_px * part);
         if (unit.size() == name.size() + 1 && ascii_ieq(unit.substr(0, 1), "r") && ascii_ieq(unit.substr(1), name)) return times(root_px * part);
     }
     return false;
@@ -266,12 +282,12 @@ bool parse_length(std::string_view raw, Length& out, float font_px, float root_p
     v = limit_length(v);
     const std::string_view unit = s.substr(u);
     if (unit.empty() && v != 0.0f && !g_unitless_px) return false;
-    if (unit.empty()) out = Length::px(v);
+    if (unit.empty()) out = Length::px(v * g_length_scale);
     else if (unit == "%") out = Length::pct(v);
     else if (ascii_ieq(unit, "em")) out = {v, 0, Length::Unit::Em};
-    else if (ascii_ieq(unit, "rem")) out = {v, 0, Length::Unit::Rem};
-    else if (ascii_ieq(unit, "vw")) out = {v, 0, Length::Unit::Vw};
-    else if (ascii_ieq(unit, "vh")) out = {v, 0, Length::Unit::Vh};
+    else if (ascii_ieq(unit, "rem")) out = {v * g_length_scale, 0, Length::Unit::Rem};
+    else if (ascii_ieq(unit, "vw")) out = {v * g_length_scale, 0, Length::Unit::Vw};
+    else if (ascii_ieq(unit, "vh")) out = {v * g_length_scale, 0, Length::Unit::Vh};
     else if (ascii_ieq(unit, "fr")) out = {v, 0, Length::Unit::Fr};
     else {
         double px = v;
@@ -497,7 +513,7 @@ bool parse_ink_color(std::string_view val, std::optional<Color>& out) {
 
 bool parse_line_width(std::string_view t, float& out, float font_px, float root_px, float vw, float vh) {
     static constexpr std::pair<const char*, float> kNames[] = {{"thin", 1.0f}, {"medium", kMediumLine}, {"thick", 5.0f}};
-    for (const auto& [name, width] : kNames) if (ascii_ieq(t, name)) { out = width; return true; }
+    for (const auto& [name, width] : kNames) if (ascii_ieq(t, name)) { out = width * g_length_scale; return true; }
     Length l;
     if (!parse_length(t, l, font_px, root_px, vw, vh) || !is_fixed_size(l) || l.unit == Length::Unit::Percent) return false;
     const float w = l.resolve(0.0f, font_px, root_px, vw, vh);
@@ -569,9 +585,10 @@ constexpr uint8_t kOutlineColorUnset = 16;
 // What borders begin with in the cascade; computed widths without a style are 0
 void begin_borders(ComputedStyle& st) {
     for (const BorderSide& side : kBorderSides) {
-        st.*side.width = kMediumLine;
+        st.*side.width = kMediumLine * st.zoom;
         st.*side.style = BorderStyle::None;
     }
+    st.outline_width = st.column_rule_width = kMediumLine * st.zoom;
     st.border_color_unset = 15 | kOutlineColorUnset;
 }
 
@@ -1899,7 +1916,7 @@ void apply_css_wide_keyword(ComputedStyle& st, const ComputedStyle* parent, Prop
             if (const int only = border_side(pid); only >= 0 && static_cast<size_t>(only) != i) continue;
             const BorderSide& side = kBorderSides[i];
             const unsigned bit = 1u << i;
-            if (width) st.*side.width = inherited ? inh.*side.width : kMediumLine;
+            if (width) st.*side.width = inherited ? inh.*side.width : kMediumLine * st.zoom;
             if (style) st.*side.style = inherited ? inh.*side.style : BorderStyle::None;
             if (!color) continue;
             st.*side.color = inh.*side.color;
@@ -2867,6 +2884,7 @@ bool parse_svg_property(std::string_view prop, std::string_view val, float font_
 }
 
 void apply_svg_decl(ComputedStyle& st, const ComputedStyle* parent, std::string_view prop, std::string_view val, float root_font, float vw, float vh) {
+    const LengthScale unzoomed(1.0f); // the whole picture is scaled
     if (prop == "marker") {
         for (const char* part : {"marker-start", "marker-mid", "marker-end"}) apply_svg_decl(st, parent, part, val, root_font, vw, vh);
         return;
@@ -2944,7 +2962,7 @@ bool parse_font_size(ComputedStyle& st, std::string_view val, float parent_px, f
         {"large", {18.0f, 16.0f}}, {"x-large", {24.0f, 20.0f}}, {"xx-large", {32.0f, 26.0f}}, {"xxx-large", {48.0f, 39.0f}}};
     for (const auto& [name, px] : kKeywords) {
         if (!ascii_ieq(val, name)) continue;
-        st.font_size = st.font_mono_only ? px.second : px.first;
+        st.font_size = (st.font_mono_only ? px.second : px.first) * g_length_scale;
         st.font_size_absolute = false;
         return true;
     }
@@ -2978,6 +2996,7 @@ bool set_line_height(ComputedStyle& st, std::string_view val, float font_px, flo
     const ContainerUnitsScope use_above(g_container_units ? &above : nullptr);
     const bool number = is_unitless(val);
     const UnitlessScope unitless(number);
+    const LengthScale scale(number ? 1.0f : g_length_scale);
     if (!parse_length(val, l, font_px, root_px, vw, vh) || l.is_auto()) return false;
     const float v = l.resolve(font_px, font_px, root_px, vw, vh);
     if (!(v >= 0.0f) || !std::isfinite(v)) return false;
@@ -3930,6 +3949,7 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
         }
         break;
     }
+    case PropId::Zoom: break; // enter_zoom()
     case PropId::ZIndex: {
         if (ascii_ieq(val, "auto") || ascii_ieq(val, "initial")) {
             st.z_index = 0;
@@ -5240,13 +5260,14 @@ std::string_view undo_reverted(std::vector<MatchedDecl>& decls) {
 
 // Once the font and the color of the element are known: the values of registered properties as its children inherit them
 void compute_registered(ComputedStyle& st, const std::vector<MatchedDecl>& decls, const RegisteredPropMap& reg_props, float root_font, float vw, float vh) {
+    const LengthScale unzoomed(1.0f); // what uses them scales
     if (reg_props.empty()) return;
     for (const auto& m : decls) {
         if (!m.decl->property.starts_with("--")) continue;
         const auto it = reg_props.find(m.decl->property);
         const std::string* now = it != reg_props.end() && st.custom_props ? st.custom_props->lookup(it->first) : nullptr;
         if (!now) continue;
-        if (std::string text = computed_by_syntax(it->second.syntax, *now, st.color, st.font_size, root_font, vw, vh); text != *now) set_custom_prop(st, it->first, text);
+        if (std::string text = computed_by_syntax(it->second.syntax, *now, st.color, st.font_size / st.zoom, root_font, vw, vh); text != *now) set_custom_prop(st, it->first, text);
     }
 }
 
@@ -5968,6 +5989,60 @@ static bool show_missing_picture(const Node& node, ComputedStyle& st, const Comp
     return true;
 }
 
+// For a style that is inherited from into another zoom
+void scale_lengths(ComputedStyle& st, float by) {
+    const auto scale = [&](Length& l) {
+        const Length::Unit u = l.unit;
+        if (u == Length::Unit::Px || u == Length::Unit::Rem || u == Length::Unit::Vw || u == Length::Unit::Vh || (u == Length::Unit::Calc && !l.math)) l.value *= by;
+    };
+    for (Length* l : {&st.width, &st.height, &st.min_width, &st.min_height, &st.max_width, &st.max_height, &st.top, &st.right, &st.bottom, &st.left, &st.margin.top, &st.margin.right,
+                      &st.margin.bottom, &st.margin.left, &st.padding.top, &st.padding.right, &st.padding.bottom, &st.padding.left, &st.text_indent, &st.vertical_align_len, &st.flex_basis,
+                      &st.row_gap, &st.col_gap, &st.column_width}) scale(*l);
+    for (float* f : {&st.font_size, &st.letter_spacing, &st.word_spacing, &st.border_spacing, &st.border_spacing_y, &st.border_top, &st.border_right, &st.border_bottom, &st.border_left,
+                     &st.outline_width, &st.outline_offset, &st.column_rule_width}) *f *= by;
+    if (st.line_height_px > 0.0f) st.line_height_px *= by;
+    if (st.tab_size_px) st.tab_size *= by;
+    for (float* f : {&st.underline_offset, &st.decoration_thickness}) if (*f != TextLines::kAuto) *f *= by;
+    for (BoxShadow& s : st.shadows) for (float* f : {&s.offset_x, &s.offset_y, &s.blur, &s.spread}) *f *= by;
+    if (CornerStyle c = st.corners.get(); st.corners) {
+        for (size_t i = 0; i < 4; ++i) scale(c.x[i]), scale(c.y[i]);
+        st.corners.set(c);
+    }
+    if (st.text_ink) {
+        TextInk ink = *st.text_ink;
+        ink.stroke *= by;
+        for (TextInk::Shadow& s : ink.shadows) for (float* f : {&s.x, &s.y, &s.blur}) *f *= by;
+        st.text_ink = std::make_shared<const TextInk>(std::move(ink));
+    }
+}
+
+// Sets the zoom of a style that has only inherited values, and brings those to it. Gives such a copy of the parent, if it differs
+std::unique_ptr<ComputedStyle> enter_zoom(ComputedStyle& st, const ComputedStyle* parent, const std::vector<MatchedDecl>& decls) {
+    const float outer = parent ? parent->zoom : 1.0f;
+    const bool in_picture = parent && parent->in_svg; // which is scaled as a whole
+    const auto last = std::find_if(decls.rbegin(), decls.rend(), [](const MatchedDecl& m) { return m.decl->prop_id == PropId::Zoom; });
+    float own = 1.0f;
+    if (last != decls.rend()) {
+        std::string text;
+        if (substitute_vars(last->decl->value, st.custom_props.get(), text)) {
+            const std::string_view val = trim_view(text);
+            if (ascii_ieq(val, "inherit")) own = parent ? parent->own_zoom : 1.0f;
+            else if (Length l; parse_length(val, l) && l.unit == Length::Unit::Percent) own = l.value * 0.01f;
+            else if (!parse_number(val, own)) own = 1.0f;
+        }
+        if (!(own > 0.0f) || !std::isfinite(own)) own = 1.0f;
+    }
+    st.own_zoom = own;
+    st.zoom = in_picture ? 1.0f : std::clamp(outer * own, 1e-4f, 1e4f);
+    const float by = st.zoom / outer;
+    if (by == 1.0f) return nullptr;
+    scale_lengths(st, by);
+    if (!parent) return nullptr;
+    auto seen = std::make_unique<ComputedStyle>(*parent);
+    scale_lengths(*seen, by);
+    return seen;
+}
+
 void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, float root_font, const TreeRules& rules,
                              std::vector<CounterSave>& parent_saves, const AncestorFilterPtr& above,
                              const std::vector<SlotProjection>* slotted_chain, const SiblingInfo* sib_info) {
@@ -6227,8 +6302,11 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (!inherit && !ascii_ieq(all, "initial")) return;
             auto custom = std::move(s.custom_props);
             const auto direction = s.direction;
+            const float zoom = s.zoom;
             s = inherit ? *par : ComputedStyle{};
             if (!inherit) {
+                s.zoom = zoom;
+                s.font_size *= zoom;
                 s.min_width = s.min_height = Length::auto_len();
                 begin_borders(s);
             }
@@ -6244,13 +6322,16 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         start_over(st, parent, all_reset);
         const bool hints = all_reset.empty();
 
-        float pfont = parent ? parent->font_size : 16.0f;
         const auto animated_of = [&](size_t part) -> const Document::CustomValues* {
             if (!node->owner_doc || node->owner_doc->animated_custom.empty()) return nullptr;
             const auto it = node->owner_doc->animated_custom.find(node);
             return it != node->owner_doc->animated_custom.end() ? &it->second[part] : nullptr;
         };
         resolve_custom_props(st, parent, matched, reg_props, root_font, vw, vh, budget, animated_of(0));
+        const std::unique_ptr<ComputedStyle> zoomed_parent = enter_zoom(st, parent, matched);
+        if (zoomed_parent) parent = zoomed_parent.get();
+        const LengthScale use_zoom(st.zoom);
+        float pfont = parent ? parent->font_size : 16.0f * st.zoom;
         if (st.in_svg) st.svg_rules = note_svg_rules(node, matched, st.custom_props.get(), parent && parent->in_svg);
         else if (node->svg_css) {
             node->svg_css.reset();
@@ -6297,7 +6378,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         // HTML 15.3.10: tables start over in quirks mode
         if (node->tag == "table" && node->owner_doc && node->owner_doc->quirks) {
             const ComputedStyle initial;
-            st.font_size = initial.font_size;
+            st.font_size = initial.font_size * st.zoom;
             st.font_size_absolute = st.font_mono_only = false;
             st.font_weight = initial.font_weight;
             st.font_italic = initial.font_italic;
@@ -6339,9 +6420,9 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 std::string_view sv = trim_view(node->attr("size"));
                 int v = 0;
                 if (!sv.empty() && (sv[0] == '+' || sv[0] == '-')) {
-                    if (parse_int(sv, v)) st.font_size = kFontSizes[std::clamp(3 + v, 1, 7) - 1];
+                    if (parse_int(sv, v)) st.font_size = kFontSizes[std::clamp(3 + v, 1, 7) - 1] * st.zoom;
                 } else if (parse_int(sv, v)) {
-                    st.font_size = kFontSizes[std::clamp(v, 1, 7) - 1];
+                    st.font_size = kFontSizes[std::clamp(v, 1, 7) - 1] * st.zoom;
                 }
             }
             if (node->has_attr("color")) {
@@ -6357,7 +6438,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             if (is_pass1(m.decl->prop_id))
                 apply_decl(st, parent, m.decl->prop_id, m.decl->value, pfont, root_font, vw, vh, nullptr, &budget);
         }
-        if (node->is_document_element()) root_font = st.font_size;
+        if (node->is_document_element()) root_font = st.root_size();
         compute_registered(st, matched, reg_props, root_font, vw, vh);
 
         unit_scope.style = &st;
@@ -6378,7 +6459,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
         if (hints) {
             const std::string& tag = node->tag;
             // HTML 2.4.4.4: what follows the number is ignored, unless it is a percent sign
-            auto parse_html_dim = [](std::string_view raw, Length& out, bool zero = true) {
+            auto parse_html_dim = [&](std::string_view raw, Length& out, bool zero = true) {
                 raw = trim_view(raw);
                 size_t end = 0;
                 while (end < raw.size() && is_ascii_digit(raw[end])) ++end;
@@ -6388,7 +6469,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 scan_css_number(raw.substr(0, end), v);
                 if (v == 0.0f && !zero) return false;
                 v = limit_length(v);
-                out = end < raw.size() && raw[end] == '%' ? Length::pct(v) : Length::px(v);
+                out = end < raw.size() && raw[end] == '%' ? Length::pct(v) : Length::px(v * st.zoom);
                 return true;
             };
             if (tag == "svg") { // the attributes of SVG are lengths of CSS or numbers
@@ -6448,6 +6529,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 return false;
             };
             auto set_border = [&](float w, BorderStyle style) {
+                w *= st.zoom;
                 for (const BorderSide& side : kBorderSides) { st.*side.width = w; st.*side.style = style; }
             };
             auto set_border_color = [&](Color c) {
@@ -6477,7 +6559,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
             } else if (tag == "table") {
                 if (node->has_attr("cellspacing")) {
                     float cs = 0.0f;
-                    if (parse_float(node->attr("cellspacing"), cs) && cs >= 0.0f) st.border_spacing = st.border_spacing_y = cs;
+                    if (parse_float(node->attr("cellspacing"), cs) && cs >= 0.0f) st.border_spacing = st.border_spacing_y = cs * st.zoom;
                 }
                 if (node->has_attr("border")) {
                     float bw = 0.0f;
@@ -6533,7 +6615,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 if (Color c; node->has_attr("color") && parse_html_color(node->attr("color"), c)) set_border_color(c);
                 else if (node->has_attr("noshade")) st.background = Color::rgb(128, 128, 128);
                 if (float size = 0.0f; node->has_attr("size") && scan_css_number(trim_view(node->attr("size")), size) > 0) { // HTML 15.3.7: with both lines
-                    st.height = Length::px(std::max(0.0f, size - 2.0f));
+                    st.height = Length::px(std::max(0.0f, size - 2.0f) * st.zoom);
                     if (size <= 1.0f) st.border_bottom = 0.0f;
                 }
                 if (node->has_attr("color")) { Color c; if (parse_html_color(node->attr("color"), c)) st.background = c; }
@@ -6696,26 +6778,29 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
                 start_over(*ps, &st, pseudo_reset);
                 resolve_custom_props(*ps, &st, pdecls, reg_props, root_font, vw, vh, budget,
                                      pe == PseudoElement::Before ? animated_of(1) : pe == PseudoElement::After ? animated_of(2) : nullptr);
+                const std::unique_ptr<ComputedStyle> own_zoomed = enter_zoom(*ps, &st, pdecls);
+                const ComputedStyle* const from = own_zoomed ? own_zoomed.get() : &st;
+                const LengthScale use_own_zoom(ps->zoom);
                 ContainerUnits units = unit_scope;
                 units.style = ps.get();
-                units.parent = &st;
+                units.parent = from;
                 units.rules = &pdecls;
                 const ContainerUnitsScope use_own_units(&units);
-                float own_font = st.font_size;
-                const DarkScheme use_own_scheme(set_scheme(*ps, &st, pdecls, ascii_ieq(pseudo_reset, "initial")));
+                float own_font = from->font_size;
+                const DarkScheme use_own_scheme(set_scheme(*ps, from, pdecls, ascii_ieq(pseudo_reset, "initial")));
                 select_mono(*ps, pdecls, own_font);
                 for (const auto& m : pdecls) {
                     if (is_pass1(m.decl->prop_id))
-                        apply_decl(*ps, &st, m.decl->prop_id, m.decl->value, own_font, root_font, vw, vh, nullptr, &budget);
+                        apply_decl(*ps, from, m.decl->prop_id, m.decl->value, own_font, root_font, vw, vh, nullptr, &budget);
                 }
                 compute_registered(*ps, pdecls, reg_props, root_font, vw, vh);
                 std::string pcontent_expr;
                 for (const auto& m : pdecls) {
                     if (is_done(m.decl->prop_id)) continue;
                     if (m.decl->prop_id == PropId::SvgStyle)
-                        apply_mask_decl(*ps, &st, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
+                        apply_mask_decl(*ps, from, m.decl->property, m.decl->value, root_font, vw, vh, &budget);
                     else
-                        apply_rest(*ps, &st, *m.decl, own_font, &pcontent_expr);
+                        apply_rest(*ps, from, *m.decl, own_font, &pcontent_expr);
                 }
                 finalize_borders(*ps, env);
                 finalize_overflow(*ps);
@@ -6774,6 +6859,7 @@ void StyleWalker::style_node(const Node* node, const ComputedStyle* parent, floa
 
     if (st.container_type != ContainerType::Normal) node->owner_doc->has_containers = true;
     if (st.content_visibility == ContentVisibility::Auto) node->owner_doc->has_auto_content = true;
+    if (st.zoom != 1.0f) node->owner_doc->has_zoom = true;
     if (st.scroll && (st.scroll->snap_x || st.scroll->snap_y)) node->owner_doc->has_snap = true;
     const auto at = out.find(node);
     const bool fresh = at == out.end();
@@ -7021,6 +7107,7 @@ void inherit_style(ComputedStyle& st, const ComputedStyle& from) {
     st.svg_fill = from.svg_fill;
     st.svg_fill_current = from.svg_fill_current;
     st.svg = from.svg.inherited();
+    st.zoom = from.zoom;
     st.font_size = from.font_size;
     st.font_size_absolute = from.font_size_absolute;
     st.font_mono_only = from.font_mono_only;
@@ -7152,8 +7239,15 @@ std::string font_synthesis_text(uint8_t off) {
 bool parse_css_length(std::string_view s, Length& out) { return parse_length(s, out); }
 
 void apply_declarations(ComputedStyle& st, const ComputedStyle* parent, const std::vector<const Declaration*>& decls, float root_font, const MediaEnv& env) {
-    const float pfont = parent ? parent->font_size : 16.0f;
     const DarkScheme use_scheme(st.dark);
+    std::unique_ptr<ComputedStyle> zoomed_parent;
+    if (parent && parent->zoom != st.zoom) {
+        zoomed_parent = std::make_unique<ComputedStyle>(*parent);
+        scale_lengths(*zoomed_parent, st.zoom / parent->zoom);
+        parent = zoomed_parent.get();
+    }
+    const LengthScale use_zoom(st.zoom);
+    const float pfont = parent ? parent->font_size : 16.0f * st.zoom;
     // As in the cascade: first what other values are computed from
     for (const bool first : {true, false}) {
         for (const Declaration* d : decls) {
@@ -7666,7 +7760,7 @@ bool restyle_subtrees(const Document& doc, const std::vector<Node*>& roots, cons
     }
     float root_font = 16.0f;
     if (const Node* doc_el = doc.document_element())
-        if (auto rit = styles.find(doc_el); rit != styles.end()) root_font = rit->second.font_size;
+        if (auto rit = styles.find(doc_el); rit != styles.end()) root_font = rit->second.root_size();
     ScopedMatchMemo match_memo;
     const std::string target = target_id(doc);
     StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, styles, env, target,
@@ -7715,7 +7809,7 @@ StyleMap compute_hidden_styles(const Document& doc, const Node* n, const std::ve
     build_light_doc_sheets(doc, author_sheets, all);
     const auto compiled = get_or_build_compiled(all, cache);
     float root_font = 16.0f;
-    if (const auto it = styles.find(doc.document_element()); it != styles.end()) root_font = it->second.font_size;
+    if (const auto it = styles.find(doc.document_element()); it != styles.end()) root_font = it->second.root_size();
     ScopedMatchMemo match_memo;
     const std::string target = target_id(doc);
     StyleWalker walker{compiled->reg_props, compiled->default_root_custom_props, out, env, target,

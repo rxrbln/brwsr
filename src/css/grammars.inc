@@ -362,5 +362,6 @@ constexpr Grammar kGrammars[] = {
     {"width", "<@size> | <anchored 0>"},
     {"will-change", "auto | <ident>#"},
     {"writing-mode", "horizontal-tb | vertical-rl | vertical-lr | sideways-rl | sideways-lr | lr | lr-tb | rl | rl-tb | tb | tb-rl"},
+    {"zoom", "normal | <number 0> | <percentage 0>"},
 };
 static_assert(std::is_sorted(std::begin(kGrammars), std::end(kGrammars), [](const Grammar& a, const Grammar& b) { return a.name < b.name; }));

@@ -147,7 +147,7 @@ bool Browser::note_custom_values(const Node* n, size_t part_index, AnimatedPart&
 float Browser::root_font_size(const StyleScope& at) {
     const Node* html = at.doc ? at.doc->document_element() : nullptr;
     const auto it = html ? at.styles->find(html) : at.styles->end();
-    return it != at.styles->end() ? it->second.font_size : 16.0f;
+    return it != at.styles->end() ? it->second.root_size() : 16.0f;
 }
 
 void Browser::stop_animations(const Node* n) {

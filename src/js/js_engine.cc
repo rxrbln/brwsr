@@ -6773,6 +6773,14 @@ R"JS(
       enumerable: true, configurable: true
     });
   });
+  Object.defineProperty(Element.prototype, 'currentCSSZoom', {
+    get() {
+      let el = this;
+      while (_svgInner(el)) el = el.parentNode; // these have that of the picture
+      return typeof _H.__brwsr_computed_style === 'function' && this.isConnected && Number(_H.__brwsr_computed_style(el, '-brwsr-zoom', '')) || 1;
+    },
+    enumerable: true, configurable: true
+  });
   function _offsetOf(el, at) {
     if (typeof _H.__brwsr_offset !== 'function' || !el.isConnected || el === el.ownerDocument.body) return 0;
     const parent = el.offsetParent;
@@ -6804,10 +6812,12 @@ R"JS(
       const selfPos = _compPropFast(this, 'position');
       if (selfPos === 'fixed') return null;
       const selfStatic = (!selfPos || selfPos === 'static');
+      const zoom = _compPropFast(this, '-brwsr-zoom'); // empty if the page has none
       let p = this.parentElement;
       while (p) {
         if (_compPropFast(p, 'display') === 'none') return null;
         if (p === body || p === root) return p;
+        if (zoom && _compPropFast(p, '-brwsr-zoom') !== zoom) return p;
         const pos = _compPropFast(p, 'position');
         if ((pos && pos !== 'static') || !/^(?:none)?$/.test(_compPropFast(p, 'transform'))) return p;
         if (selfStatic) {

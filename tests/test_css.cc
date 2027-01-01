@@ -2227,6 +2227,90 @@ void test_offsets_in_scrollers() {
     if (out != want) std::fprintf(stderr, "offsets: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
 }
 
+// Lengths, places and sizes for scripts inside of `zoom`; the answers of Chromium
+void test_zoom() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><meta charset=utf-8><style>html{font-size:20px}body{margin:0;width:800px;font:16px/20px Arial}.z{zoom:.5}.z::before{content:"";display:block;width:30px;height:2rem;border:medium solid}svg.z::before{display:none}svg{display:block}td{width:40px;height:20px}.v{--z:200%;zoom:var(--z)}@property --l{syntax:"<length>";inherits:false;initial-value:0px}</style>
+<div class=z style="width:10rem;height:min(50px,3em);border:medium solid;box-shadow:2px 4px 6px 8px #000;text-shadow:1px 2px 3px red;letter-spacing:2px;transform:translate(10px,20px);font-size:large;--l:2em;margin-left:var(--l);border-radius:7px;background:linear-gradient(red 3px,blue 9px)"><p style="zoom:2;margin:0">a<b style="letter-spacing:inherit">b</b></p></div>
+<div class=z style="width:200px;height:80px;overflow:hidden"><div style="width:400px;height:300px"></div></div>
+<svg class=z width=100 height=60><rect x=10 y=10 width=40 height=20 stroke-width=4 /></svg>
+<svg class=z width=100 height=60 viewBox="0 0 50 30"><rect x=10 y=10 width=20 height=10 /></svg>
+<div class=v style="width:50px;height:20px"><i style="zoom:inherit;display:block;width:10px;height:5px"></i></div>
+<div style="zoom:0.25;width:80px"><div style="width:inherit;height:40px;zoom:2"></div></div>
+<div style="zoom:-1;height:7px"></div><div style="zoom:reset;height:7px"></div><div style="zoom:50%;all:initial;display:block;height:10px;font-size:1em"></div>
+<input type=checkbox class=z><hr class=z size=10><font size=5 class=z>f</font>
+<div style="display:grid;grid:40px/40px 1fr;gap:10px;position:relative" class=z><i style="position:absolute;inset:4px;grid-column:1/2"></i></div>
+<div class=z style="line-height:2;font-size:30px">l<span style="font-size:smaller">m</span></div><div class=z style="columns:2;column-rule:thick solid;column-gap:1em;text-indent:3em;outline:thin solid;outline-offset:4px">c</div>
+<script>{const s=document.querySelectorAll(".z")[1];s.scrollTop=30;s.scrollLeft=11}</script>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('body *:not(script)')].map(e=>{const r=e.getBoundingClientRect(),c=getComputedStyle(e),f=v=>+(+v).toFixed(1);return [f(r.x),f(r.y),f(r.width),f(r.height),e.offsetWidth,e.offsetHeight,e.offsetLeft,e.offsetTop,e.clientWidth,e.scrollWidth,e.scrollTop,e.currentCSSZoom,c.zoom,c.fontSize,c.lineHeight,c.borderTopWidth,c.letterSpacing,c.marginLeft,c.boxShadow,c.textShadow,c.transform,c.borderRadius,c.outlineWidth,c.outlineOffset,c.columnRuleWidth,c.textIndent,c.getPropertyValue('--l'),c.gridTemplateColumns,c.backgroundImage].map(v=>v===undefined?'-':v).join(' ').replace(/( (none|0px|0|normal))+$/,'').replace(/( 0px| none)+/g,'~')}).join('\n'))_", &out, &err));
+    const std::string want = R"_(23 10 102 27 204 54 36 0 200 200 0 0.5 0.5 18px 20px 2px 2px 36px rgb(0, 0, 0) 2px 4px 6px 8px rgb(255, 0, 0) 1px 2px 3px matrix(1, 0, 0, 1, 10, 20) 7px~ 36px~ linear-gradient(rgb(255, 0, 0) 3px, rgb(0, 0, 255) 9px)
+24 33 100 20 100 20 0 22 100 100 0 1 2 18px 20px~ 2px~ rgb(255, 0, 0) 1px 2px 3px
+36 33 13 20 13 20 12 22 0 0 0 1 1 18px 20px~ 2px~ rgb(255, 0, 0) 1px 2px 3px
+0 27 100 40 200 80 0 54 200 400 30 0.5 0.5 16px 20px
+-6 34 200 150 400 300 0 98 400 400 0 0.5 1 16px 20px
+0 67 50 30 - - - - 100 100 0 0.5 0.5 16px 20px
+5 72 20 10 - - - - 0 0 0 0.5 1 16px 20px
+0 97 50 30 - - - - 100 100 0 0.5 0.5 16px 20px
+10 107 20 10 - - - - 0 0 0 0.5 1 16px 20px
+0 127 100 40 50 20 0 64 50 50 0 2 2 16px 20px
+0 127 40 20 10 5 0 0 10 10 0 4 2 16px 20px
+0 167 20 20 80 80 0 668 80 160 0 0.25 0.25 16px 20px
+0 167 40 20 80 40 0 0 80 80 0 0.5 2 16px 20px
+0 187 800 7 800 7 0 187 800 800 0 1 1 16px 20px
+0 194 800 7 800 7 0 194 800 800 0 1 1 16px 20px
+0 201 800 10 800 10 0 201 800 800 0 1 1 16px
+2 219.5 6.5 6.5 13 13 4 439 13 34 0 0.5 0.5 13.3333px normal~ normal 4px
+0 235 800 6 1600 12 0 470 1596 1596 0 0.5 0.5 16px 20px 2px
+0 245 800 40 1600 80 0 490 0 0 0 0.5 0.5 24px 20px
+0 287 800 20 1600 40 0 574 1600 1600 0 0.5 0.5 16px 20px~ normal~ 40px 1550px
+2 289 16 16 32 32 4 4 32 32 0 0.5 1 16px 20px
+0 307 800 52 1600 104 0 614 1600 1600 0 0.5 0.5 30px 60px
+3.3 338 10.4 14 21 28 7 676 0 0 0 0.5 1 25px 50px
+0 359 800 16 1600 32 0 718 1600 1600 0 0.5 0.5 16px 20px~ normal~ 2px 4px 4px 48px)_";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "zoom: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
+}
+
+// The same for more kinds of boxes
+void test_zoom_places() {
+    Browser b(1280, 744, true);
+    b.load_html(R"_(<!doctype html><meta charset=utf-8><style>body{margin:0;font:16px/20px Arial}section{float:left;width:300px;height:110px;position:relative}.z{zoom:.5}p{margin:0}</style>
+<section><div class=z style="width:200px;height:100px;border:4px solid;padding:10px"><p style="width:5em;height:2rem;background:#ccc;margin:10px">ab</p></div></section>
+<section><div style="width:200px;height:100px"><p class=z style="width:50%;height:40px;background:#ccc">text</p></div></section>
+<section><img class=z width=100 height=60></section><section><canvas class=z width=100 height=60></canvas></section>
+<section><div class=z><div class=z style="width:200px;height:100px"></div></div></section><section style="line-height:30px;letter-spacing:4px"><div class=z>abc</div></section>
+<section><div class=z style="position:absolute;left:40px;top:20px;width:100px;height:100px"></div></section><section><div class=z style="width:10vw;height:calc(50px + 1em)"></div></section>
+<section><div class=z style="display:grid;grid:40px/40px 1fr;gap:10px;width:200px"><i></i><i></i></div></section><section><input class=z></section><section><div style="zoom:150%;width:100px;height:20px"></div></section>
+<section style="font-size:20px"><div class=z style="font-size:1em;width:1em;height:2em"></div></section><section style="font-size:20px"><div class=z style="height:1em"></div></section><section><div style="zoom:normal;height:5px"></div></section><section><div style="zoom:0;height:5px"></div></section>)_", Url::parse("https://builtin.test/"));
+    b.update();
+    std::string out, err;
+    CHECK(b.js_engine().eval(R"_([...document.querySelectorAll('section > *, p, .z .z, i')].map((e,i)=>{const r=e.getBoundingClientRect(),q=e.parentNode.getBoundingClientRect(),s=getComputedStyle(e);return [i,e.tagName,(r.x-q.x).toFixed(1),(r.y-q.y).toFixed(1),r.width.toFixed(1),r.height.toFixed(1),e.offsetWidth,e.offsetHeight,e.offsetLeft,e.clientWidth,s.width,s.fontSize,s.lineHeight,s.zoom,s.marginTop,s.borderTopWidth,e.currentCSSZoom].join(' ')}).join('\n'))_", &out, &err));
+    const std::string want = R"_(0 DIV 0.0 0.0 114.0 64.0 228 128 0 220 200px 16px 20px 0.5 0px 4px 0.5
+1 P 12.0 12.0 40.0 16.0 80 32 24 80 80px 16px 20px 1 10px 0px 0.5
+2 DIV 0.0 0.0 200.0 100.0 200 100 0 200 200px 16px 20px 1 0px 0px 1
+3 P 0.0 0.0 100.0 20.0 200 40 0 200 200px 16px 20px 0.5 0px 0px 0.5
+4 IMG 0.0 0.0 50.0 30.0 100 60 0 100 100px 16px 20px 0.5 0px 0px 0.5
+5 CANVAS 0.0 0.0 50.0 30.0 100 60 0 100 100px 16px 20px 0.5 0px 0px 0.5
+6 DIV 0.0 0.0 300.0 25.0 600 50 0 600 600px 16px 20px 0.5 0px 0px 0.5
+7 DIV 0.0 0.0 50.0 25.0 200 100 0 200 200px 16px 20px 0.5 0px 0px 0.25
+8 DIV 0.0 0.0 300.0 15.0 600 30 0 600 600px 16px 30px 0.5 0px 0px 0.5
+9 DIV 20.0 10.0 50.0 50.0 100 100 40 100 100px 16px 20px 0.5 0px 0px 0.5
+10 DIV 0.0 0.0 64.0 33.0 128 66 0 128 128px 16px 20px 0.5 0px 0px 0.5
+11 DIV 0.0 0.0 100.0 20.0 200 40 0 200 200px 16px 20px 0.5 0px 0px 0.5
+12 I 0.0 0.0 20.0 20.0 40 40 0 40 40px 16px 20px 1 0px 0px 0.5
+13 I 25.0 0.0 75.0 20.0 150 40 50 150 150px 16px 20px 1 0px 0px 0.5
+14 INPUT 0.0 7.5 92.0 10.0 184 20 0 180 176px 13.3333px normal 0.5 0px 2px 0.5
+15 DIV 0.0 0.0 150.0 30.0 100 20 0 100 100px 16px 20px 1.5 0px 0px 1.5
+16 DIV 0.0 0.0 10.0 20.0 20 40 0 20 20px 20px 20px 0.5 0px 0px 0.5
+17 DIV 0.0 0.0 300.0 10.0 600 20 0 600 600px 20px 20px 0.5 0px 0px 0.5
+18 DIV 0.0 0.0 300.0 5.0 300 5 0 300 300px 16px 20px 1 0px 0px 1
+19 DIV 0.0 0.0 300.0 5.0 300 5 0 300 300px 16px 20px 1 0px 0px 1)_";
+    CHECK(out == want);
+    if (out != want) std::fprintf(stderr, "zoomed: %s\n  want: %s\n%s\n", out.c_str(), want.c_str(), err.c_str());
+}
+
 // Every way to change a style starts a transition; going back or hiding the element ends it
 void test_transitions_on_restyle() {
     const std::string page =
@@ -9892,6 +9976,8 @@ void run_css_tests() {
     test_boxes_right_to_left();
     test_absolute_in_grid_area();
     test_offsets_in_scrollers();
+    test_zoom();
+    test_zoom_places();
     test_text_direction();
     test_space_kerning();
     test_anchors();

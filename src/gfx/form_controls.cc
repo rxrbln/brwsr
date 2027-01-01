@@ -110,13 +110,13 @@ void paint_slider(const LayoutBox& box, const Node& n, Color accent, std::vector
     float part = hi > lo ? std::clamp((value - lo) / (hi - lo), 0.0f, 1.0f) : 0.0f;
     const bool off = n.is_disabled(), turned = st.writing_mode != WritingMode::HorizontalTb, upright = turned || bb.h > bb.w;
     const bool from_end = upright ? !turned || st.direction == Direction::Rtl : st.direction == Direction::Rtl;
-    const float thick = upright ? cb.w : cb.h, length = upright ? cb.h : cb.w, knob = std::min({16.0f, thick, length});
+    const float thick = upright ? cb.w : cb.h, length = upright ? cb.h : cb.w, knob = std::min({16.0f * st.zoom, thick, length});
     if (from_end) part = 1.0f - part;
     const float at = part * (length - knob) + knob * 0.5f; // the middle of the knob
     const bool dark = !off && mark_color(accent) == kDark;
     if (off) accent = st.dark ? Color::rgb(117, 117, 117) : Color::rgb(203, 203, 203);
     if (!st.appearance_none) {
-        const float t = std::min(8.0f, thick);
+        const float t = std::min(8.0f * st.zoom, thick);
         const Rect track = upright ? Rect{cb.x + (cb.w - t) * 0.5f, bb.y + 1.0f, t, bb.h - 2.0f} : Rect{bb.x + 1.0f, cb.y + (cb.h - t) * 0.5f, bb.w - 2.0f, t};
         DisplayList::push_clip_into(out, track, t * 0.5f);
         DisplayList::fill_rect_into(out, track, off ? (st.dark ? kDarkOff : Color::rgb(250, 250, 250)) : dark ? kDark : kTrack, 0.0f, op);

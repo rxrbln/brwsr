@@ -5,6 +5,7 @@
 #include "css/style.h"
 
 #include "css/rule_text.h"
+#include "core/str.h"
 #include "gfx/display_list.h"
 
 #include <cstdio>
@@ -432,6 +433,30 @@ std::string plain_text(const ComputedStyle& st, std::string_view prop) {
 } // namespace
 
 std::string css_px_text(float v) { return px(v); }
+
+std::string unzoomed_text(std::string_view text, float zoom) {
+    std::string out;
+    for (size_t i = 0; i < text.size();) {
+        size_t end = i + 1;
+        float v = 0.0f;
+        if (text[i] == '"') {
+            while (end < text.size() && text[end] != '"') end += text[end] == '\\' ? 2 : 1;
+            end = std::min(end + 1, text.size());
+        } else if (is_ascii_alpha(text[i]) || text[i] == '#') { // names may contain digits
+            while (end < text.size() && (is_ascii_alpha(text[end]) || is_ascii_digit(text[end]) || text[end] == '-')) ++end;
+        } else if (const size_t n = scan_css_number(text.substr(i), v); n > 0) {
+            end = i + n;
+            if (text.substr(end, 2) == "px") {
+                out += px(v / zoom);
+                i = end + 2;
+                continue;
+            }
+        }
+        out += text.substr(i, end - i);
+        i = end;
+    }
+    return out;
+}
 
 std::string css_color_text(Color c) {
     std::string out = (c.a == 255 ? "rgb(" : "rgba(") + std::to_string(c.r) + ", " + std::to_string(c.g) + ", " + std::to_string(c.b);
