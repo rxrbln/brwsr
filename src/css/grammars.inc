@@ -67,7 +67,7 @@ constexpr Grammar kGrammars[] = {
     {"@scroll-margin", "<length>"},
     {"@scroll-padding", "auto | <lp 0>"},
     {"@shadow", "inset? && <length>{2} [<length 0> <length>?]? && <color>?"},
-    {"@shape", "inset(<lp>{1,4} [round <border-radius>]?) | circle([<lp 0> | closest-side | farthest-side | closest-corner | farthest-corner]? [at <@position>]?) | ellipse([[<lp 0> | closest-side | farthest-side | closest-corner | farthest-corner]{2}]? [at <@position>]?) | polygon([[nonzero | evenodd] ,]? [<lp>{2}]#)"},
+    {"@shape", "inset(<lp>{1,4} [round <border-radius>]?) | circle([<lp 0> | closest-side | farthest-side | closest-corner | farthest-corner]? [at <@position>]?) | ellipse([[<lp 0> | closest-side | farthest-side | closest-corner | farthest-corner]{2}]? [at <@position>]?) | polygon([[nonzero | evenodd] ,]? [<lp>{2}]#) | path([[nonzero | evenodd] ,]? <string>) | rect([<lp> | auto]{4} [round <border-radius>]?) | xywh(<lp>{2} <lp 0>{2} [round <border-radius>]?)"},
     {"@size", "<@limit> | auto"},
     {"@stops", "[<color> <lp>{0,2}] [, [<lp> ,]? [<color> <lp>{0,2}]]*"},
     {"@subgrid", "subgrid [<line-name> | repeat([<integer 1> | auto-fill], <line-name>+)]*"},

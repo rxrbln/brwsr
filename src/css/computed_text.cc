@@ -265,8 +265,19 @@ std::string clip_path(const ClipPath& c, float font) {
         if (sides[3] == sides[1]) n = sides[2] != sides[0] ? 3 : sides[1] != sides[0] ? 2 : 1;
         std::string out = "inset(" + sides[0];
         for (size_t i = 1; i < n; ++i) out += " " + sides[i];
-        return out + (c.inset_radius == Length::px(0) ? "" : " round " + at(c.inset_radius)) + ")";
+        if (c.inset_corners) {
+            const CornerStyle& corners = *c.inset_corners.p;
+            const auto axis = [&](const std::array<Length, 4>& l) {
+                const size_t count = l[3] != l[1] ? 4 : l[2] != l[0] ? 3 : l[1] != l[0] ? 2 : 1;
+                std::string text = at(l[0]);
+                for (size_t i = 1; i < count; ++i) text += " " + at(l[i]);
+                return text;
+            };
+            out += " round " + axis(corners.x) + (corners.x == corners.y ? "" : " / " + axis(corners.y));
+        }
+        return out + ")";
     }
+    case ClipPath::Kind::Path: return std::string("path(") + (c.even_odd ? "evenodd, " : "") + "\"" + c.path + "\")";
     case ClipPath::Kind::Circle: return "circle(" + radius(c.rx) + center;
     case ClipPath::Kind::Ellipse: return "ellipse(" + radius(c.rx) + " " + radius(c.ry) + center;
     case ClipPath::Kind::Polygon:

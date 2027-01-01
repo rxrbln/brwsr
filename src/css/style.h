@@ -461,13 +461,13 @@ struct CssGradient {
 namespace brwsr {
 
 struct ClipPath {
-    enum class Kind : uint8_t { None, Inset, Circle, Ellipse, Polygon };
+    enum class Kind : uint8_t { None, Inset, Circle, Ellipse, Polygon, Path };
     Kind   kind = Kind::None;
     Length inset_t = Length::px(0);
     Length inset_r = Length::px(0);
     Length inset_b = Length::px(0);
     Length inset_l = Length::px(0);
-    Length inset_radius = Length::px(0);
+    CornerStyleRef inset_corners;
     Length rx = Length::auto_len();
     Length ry = Length::auto_len();
     Length cx = Length::pct(50.0f);
@@ -475,6 +475,7 @@ struct ClipPath {
     bool   farthest_side = false;
     bool   even_odd = false;
     std::vector<std::pair<Length, Length>> points;
+    std::string path; // with absolute commands
 
     bool operator==(const ClipPath&) const = default;
 };

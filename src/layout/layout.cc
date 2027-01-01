@@ -14,6 +14,7 @@
 #include "core/url.h"
 #include "gfx/form_controls.h"
 #include "gfx/paint.h"
+#include "gfx/path_raster.h"
 #include "gfx/svg.h"
 #include "gfx/svg_file.h"
 
@@ -7331,10 +7332,7 @@ bool point_in_clip_path(float px, float py, const Rect& bb, const ComputedStyle&
     auto res_y = [&](const Length& l) { return l.resolve(bb.h, st.font_size, 16.0f, bb.w, bb.h); };
     switch (cp.kind) {
     case ClipPath::Kind::Inset: {
-        float t = std::max(0.0f, res_y(cp.inset_t));
-        float r = std::max(0.0f, res_x(cp.inset_r));
-        float b = std::max(0.0f, res_y(cp.inset_b));
-        float l = std::max(0.0f, res_x(cp.inset_l));
+        const float t = res_y(cp.inset_t), r = res_x(cp.inset_r), b = res_y(cp.inset_b), l = res_x(cp.inset_l);
         return px >= bb.x + l && px <= bb.x + bb.w - r && py >= bb.y + t && py <= bb.y + bb.h - b;
     }
     case ClipPath::Kind::Circle: {
@@ -7365,6 +7363,11 @@ bool point_in_clip_path(float px, float py, const Rect& bb, const ComputedStyle&
         if (rx <= 0.0f || ry <= 0.0f) return false;
         float nx = (px - cx) / rx, ny = (py - cy) / ry;
         return nx * nx + ny * ny <= 1.0f;
+    }
+    case ClipPath::Kind::Path: {
+        std::vector<Subpath> parts;
+        parse_path_d(cp.path, 1.0f, parts);
+        return point_in_path(parts, cp.even_odd, px - bb.x, py - bb.y);
     }
     case ClipPath::Kind::Polygon: {
         const size_t n = cp.points.size();

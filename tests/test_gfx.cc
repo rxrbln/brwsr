@@ -344,6 +344,24 @@ void test_rounded_clip() {
     CHECK(p.is(50, 250, 0, 170, 0) && p.is(150, 380, 255, 255, 255));
 }
 
+// Boxes of 100 x 80 in a row, each in 120 x 100
+void test_clip_path_shapes() {
+    Page p(R"HTML(<style>div{width:100px;height:80px;background:#0a0;float:left;margin:10px}</style>
+        <div style="clip-path:path('M0 0H100V80H0ZM20 20V60H80V20Z')"></div><div style="clip-path:path(evenodd,'M0,0 h100 v80 h-100 z m20,20 h60 v40 h-60 z')"></div>
+        <div style="clip-path:rect(10px 90px 70px 20px)"></div><div style="clip-path:xywh(10px 20px 50px 30px)"></div>
+        <br style="clear:both"><div style="clip-path:inset(0 round 40px 0 0 0)"></div><div style="clip-path:inset(-10px);box-shadow:0 0 0 20px #00f"></div>
+        <div style="clip-path:path('x')"></div><div style="clip-path:rect(50px 20px 10px 80px)"></div>)HTML");
+    const auto green = [&](int x, int y) { return p.is(x, y, 0, 170, 0); };
+    const auto white = [&](int x, int y) { return p.is(x, y, 255, 255, 255); };
+    for (int x : {0, 120}) CHECK(green(x + 20, 50) && green(x + 60, 20) && green(x + 100, 80) && white(x + 60, 50) && white(x + 35, 35));
+    CHECK(green(272, 22) && green(338, 78) && white(265, 50) && white(345, 50) && white(300, 15) && white(300, 85));
+    CHECK(green(382, 32) && green(428, 58) && white(375, 45) && white(435, 45) && white(400, 25) && white(400, 65));
+    CHECK(white(13, 113) && green(108, 112) && green(12, 188) && green(108, 188));
+    CHECK(green(180, 150) && p.is(124, 150, 0, 0, 255) && white(180, 96));
+    CHECK(green(255, 115) && green(345, 185));
+    CHECK(white(375, 115) && white(420, 150) && white(465, 185));
+}
+
 // The cost of a blur follows the size of the buffer, not the radius a page asks for.
 void test_huge_blur() {
     constexpr int kN = 64;
@@ -3200,6 +3218,7 @@ void run_gfx_tests() {
     test_gradient_page();
     test_transforms();
     test_rounded_clip();
+    test_clip_path_shapes();
     test_per_corner_border_radius_css();
     test_per_corner_border_radius_pixels();
     test_elliptical_radius_pixels();

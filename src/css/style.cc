@@ -9,6 +9,7 @@
 #include "core/css_math.h"
 #include "core/str.h"
 #include "core/url.h"
+#include "gfx/path_raster.h"
 
 #include <algorithm>
 #include <array>
@@ -3519,28 +3520,54 @@ void apply_decl(ComputedStyle& st, const ComputedStyle* parent, PropId pid, std:
                 return true;
             };
             std::string_view inner;
-            if (extract_fn("inset(", inner)) {
+            const bool rect = low.rfind("rect(", 0) == 0 || low.find(" rect(") != std::string::npos, xywh = low.find("xywh(") != std::string::npos;
+            if (low.find("path(") != std::string::npos) {
+                ClipPath cp;
+                extract_fn("path(", inner);
+                cp.even_odd = ascii_istarts_with(inner, "evenodd");
+                const size_t open = inner.find_first_of("\"'");
+                if (open != std::string_view::npos && inner.size() > open + 1) cp.path = absolute_path_text(unescape_css_string(inner.substr(open + 1, inner.size() - open - 2)));
+                if (!cp.path.empty()) cp.kind = ClipPath::Kind::Path;
+                st.clip_path = std::move(cp);
+            } else if (extract_fn(rect ? "rect(" : xywh ? "xywh(" : "inset(", inner)) {
                 ClipPath cp;
                 cp.kind = ClipPath::Kind::Inset;
-                auto toks = split_css_tokens(inner);
+                const auto toks = split_css_tokens(inner);
                 Length ins[4];
-                int nins = 0;
-                bool in_round = false;
-                for (auto t : toks) {
-                    if (ascii_ieq(t, "round")) { in_round = true; continue; }
-                    Length l;
-                    if (!parse_length(t, l, fp, root_font, vw, vh) || l.is_auto()) continue;
-                    l = resolve_clip_len(l);
-                    if (in_round) { cp.inset_radius = l; break; }
-                    if (nins < 4) ins[nins++] = l;
+                size_t nins = 0;
+                bool ok = true;
+                for (size_t k = 0; k < toks.size() && ok; ++k) {
+                    if (ascii_ieq(toks[k], "round")) {
+                        CornerStyle c;
+                        ok = parse_corners(trim_view(inner.substr(static_cast<size_t>(toks[k].data() - inner.data()) + 5)), PropId::BorderRadius, fp, root_font, vw, vh, c);
+                        cp.inset_corners.set(c);
+                        break;
+                    }
+                    Length l = Length::pct(nins == 1 || nins == 2 ? 100.0f : 0.0f);
+                    ok = nins < 4 && ((rect && ascii_ieq(toks[k], "auto")) || (parse_length(toks[k], l, fp, root_font, vw, vh) && !l.is_auto()));
+                    if (ok) ins[nins++] = resolve_clip_len(l);
                 }
-                if (nins == 1) cp.inset_t = cp.inset_r = cp.inset_b = cp.inset_l = ins[0];
-                else if (nins == 2) { cp.inset_t = cp.inset_b = ins[0]; cp.inset_r = cp.inset_l = ins[1]; }
-                else if (nins == 3) { cp.inset_t = ins[0]; cp.inset_r = cp.inset_l = ins[1]; cp.inset_b = ins[2]; }
-                else if (nins >= 4) { cp.inset_t = ins[0]; cp.inset_r = ins[1]; cp.inset_b = ins[2]; cp.inset_l = ins[3]; }
-                if (nins > 0) {
-                    st.clip_path = std::move(cp);
+                // What is left of all behind an edge; min() and the like are not supported in it
+                const auto rest = [](const Length& a, const Length& b) {
+                    const bool pct = a.unit == Length::Unit::Percent && (b.unit == Length::Unit::Percent || b.value == 0.0f);
+                    if (pct) return Length::pct(100.0f - a.value - b.value);
+                    float whole = 100.0f, px = 0.0f;
+                    for (const Length* l : {&a, &b}) {
+                        if (l->unit == Length::Unit::Percent) whole -= l->value;
+                        else whole -= l->calc_pct, px -= l->value;
+                    }
+                    return Length::calc(whole, px);
+                };
+                const Length none = Length::px(0.0f);
+                if (!ok || !nins || ((rect || xywh) && nins != 4)) break;
+                if (rect) {
+                    cp.inset_t = ins[0], cp.inset_r = rest(ins[1], none), cp.inset_b = rest(ins[2], none), cp.inset_l = ins[3];
+                } else if (xywh) {
+                    cp.inset_t = ins[1], cp.inset_r = rest(ins[2], ins[0]), cp.inset_b = rest(ins[3], ins[1]), cp.inset_l = ins[0];
+                } else {
+                    cp.inset_t = ins[0], cp.inset_r = ins[nins > 1 ? 1 : 0], cp.inset_b = ins[nins > 2 ? 2 : 0], cp.inset_l = ins[nins > 3 ? 3 : nins > 1 ? 1 : 0];
                 }
+                st.clip_path = std::move(cp);
             } else if (extract_fn("circle(", inner)) {
                 ClipPath cp;
                 cp.kind = ClipPath::Kind::Circle;

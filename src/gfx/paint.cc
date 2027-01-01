@@ -12,6 +12,7 @@
 #include "gfx/display_index.h"
 #include "gfx/form_controls.h"
 #include "gfx/moving_layers.h"
+#include "gfx/path_raster.h"
 #include "gfx/gl_tex_retire.h"
 #include "gfx/svg.h"
 #include "gfx/sw_raster.h"
@@ -278,13 +279,11 @@ bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
     auto res_y = [&](const Length& l) { return l.resolve(bb.h, st.font_size, 16.0f, bb.w, bb.h); };
 
     if (cp.kind == ClipPath::Kind::Inset) {
-        float t = std::max(0.0f, res_y(cp.inset_t));
-        float r = std::max(0.0f, res_x(cp.inset_r));
-        float b = std::max(0.0f, res_y(cp.inset_b));
-        float l = std::max(0.0f, res_x(cp.inset_l));
+        const float t = res_y(cp.inset_t), r = res_x(cp.inset_r), b = res_y(cp.inset_b), l = res_x(cp.inset_l);
         Rect ir{bb.x + l, bb.y + t, std::max(0.0f, bb.w - l - r), std::max(0.0f, bb.h - t - b)};
-        float rad = std::max(0.0f, cp.inset_radius.resolve(std::min(ir.w, ir.h), st.font_size, 16.0f, bb.w, bb.h));
-        DisplayList::push_clip_into(out, ir, rad);
+        const CornerStyle c = cp.inset_corners.get();
+        DisplayList::push_clip_into(out, ir, CornerRadii(res_x(c.x[0]), res_x(c.x[1]), res_x(c.x[2]), res_x(c.x[3]),
+                                                         res_y(c.y[0]), res_y(c.y[1]), res_y(c.y[2]), res_y(c.y[3])).fitted(ir.w, ir.h));
         return true;
     }
     if (cp.kind == ClipPath::Kind::Circle) {
@@ -318,6 +317,27 @@ bool push_clip_path_if_any(const LayoutBox& box, std::vector<DrawCmd>& out) {
         geo->shape = ClipShape::Ellipse;
         geo->cx = cx; geo->cy = cy; geo->rx = rx; geo->ry = ry;
         DisplayList::push_clip_geo_into(out, {cx - rx, cy - ry, rx * 2.0f, ry * 2.0f}, std::move(geo));
+        return true;
+    }
+    if (cp.kind == ClipPath::Kind::Path) {
+        std::vector<Subpath> parts;
+        parse_path_d(cp.path, 1.0f, parts);
+        // One outline: the way to the next part and back cancels out in both fill rules
+        auto geo = std::make_shared<ClipGeo>();
+        geo->shape = ClipShape::Polygon;
+        geo->even_odd = cp.even_odd;
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        const auto add = [&](const std::pair<float, float>& pt) { geo->poly.emplace_back(bb.x + pt.first, bb.y + pt.second); };
+        for (const Subpath& part : parts) {
+            for (const auto& pt : part.pts) {
+                add(pt);
+                x0 = std::min(x0, geo->poly.back().first); y0 = std::min(y0, geo->poly.back().second);
+                x1 = std::max(x1, geo->poly.back().first); y1 = std::max(y1, geo->poly.back().second);
+            }
+            add(part.pts.front());
+            if (&part != &parts.front()) add(parts.front().pts.front());
+        }
+        DisplayList::push_clip_geo_into(out, {x0, y0, std::max(0.0f, x1 - x0), std::max(0.0f, y1 - y0)}, std::move(geo));
         return true;
     }
     if (cp.kind == ClipPath::Kind::Polygon && cp.points.size() >= 3) {
