@@ -419,7 +419,7 @@ ob.observe({ type: 'mark', buffered: true }); P.mark('c'); P.measure('no'); ob.o
     // Scripts take the getters from the prototypes
     CHECK(same(eval("[Object.keys(n).length, Object.getOwnPropertyDescriptor(PerformanceEntry.prototype, 'startTime').get.call(n), Object.keys(PerformanceEntry.prototype).join('+'), 'transferSize' in PerformanceResourceTiming.prototype,"
                     "n.toJSON().type, JSON.parse(JSON.stringify(n)).entryType, err(() => PerformanceEntry.prototype.name)].join()"),
-               "0,0,name+entryType+startTime+duration,true,navigate,navigation,TypeError"));
+               "0,0,toJSON+name+entryType+startTime+duration,true,navigate,navigation,TypeError"));
 }
 
 // Clicks by scripts do what the element does, before and after the event (DOM 2.9); the values are those of Chromium

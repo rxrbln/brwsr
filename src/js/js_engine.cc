@@ -13870,6 +13870,7 @@ R"JS(
           if (hasOwn.call(G, k)) Object.defineProperty(G, k, { value: undefined, writable: true, enumerable: true, configurable: true });
         }
         if (typeof _H.__brwsr_load_lazy === 'function') _H.__brwsr_load_lazy(chunkId);
+        for (const k of names) if (typeof G[k] === 'function') _H.__brwsr_interface(G[k].prototype);
       };
       for (let i = 0; i < names.length; i++) {
         const nm = names[i];
@@ -13948,6 +13949,7 @@ R"JS(
     const p = typeof _windowMembers.get(name) === 'function' ? _windowMembers.get(name).prototype : null;
     const d = p && typeof p === 'object' ? Object.getOwnPropertyDescriptor(p, Symbol.toStringTag) : null;
     if (d === undefined || (d && d.value === name)) Object.defineProperty(p, Symbol.toStringTag, { value: name, writable: false, enumerable: false, configurable: true });
+    if (p && typeof p === 'object') _H.__brwsr_interface(p);
   }
   for (const [o, name] of [[G, 'Window'], [G.document, 'HTMLDocument'], [G.navigator, 'Navigator'], [G.location, 'Location'], [G.history, 'History'], [G.screen, 'Screen'], [G.performance, 'Performance'], [G.crypto, 'Crypto']])
     if (o && o[Symbol.toStringTag] !== name) Object.defineProperty(o, Symbol.toStringTag, { value: name, configurable: true });
@@ -21546,6 +21548,15 @@ void init_dom_bindings(DomBridge* b) {
         if (argc > 1 && isTruthy(a[1])) root->shadow_declared = false;
         return fromNum(static_cast<double>(flags));
     }, "__brwsr_shadow_flags"));
+    // Web IDL 3.7: attributes and operations of an interface are enumerable, unlike those of a class
+    set_hook(b, rt, "__brwsr_interface", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const auto meta = argc && isTag(a[0], TAG_OBJ) ? r->propMeta.find(asPtr<JSObject>(a[0])) : r->propMeta.end();
+        if (meta == r->propMeta.end()) return JS_UNDEF;
+        const u32 constructor = r->internProp("constructor");
+        for (auto& [pid, attributes] : meta->second)
+            if (pid != constructor && !r->propIsSym[pid] && !r->propNames[pid].starts_with("_")) attributes.enumerable = true;
+        return JS_UNDEF;
+    }, "__brwsr_interface"));
     set_hook(b, rt, "__brwsr_set_shadow_css", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* sr = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
