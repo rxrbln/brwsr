@@ -1258,8 +1258,8 @@ void test_script_errors() {
         b.tick_frame(false, 1.0f / 60.0f);
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    const bool ok = res.starts_with("on from aError|from a|on ") && res.find("SyntaxError|") != std::string::npos &&
-                    res.find("|on from cError|from c|1|on Script error.null|Script error. no file|2|end") != std::string::npos;
+    const bool ok = res.starts_with("on Uncaught Error: from aError|Uncaught Error: from a|on Uncaught SyntaxError: ") && res.find("SyntaxError|") != std::string::npos &&
+                    res.find("|on Uncaught Error: from cError|Uncaught Error: from c|1|on Script error.null|Script error. no file|2|end") != std::string::npos;
     if (!ok) std::fprintf(stderr, "  got: %s\n", res.c_str());
     CHECK(ok);
 }

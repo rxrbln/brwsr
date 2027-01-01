@@ -643,6 +643,9 @@ private:
     void handle_mouse_up(const InputEvent& ev);
     void handle_click(int mx, int my, bool from_touch = false);
     void activate_element(NodeRef hit, const InputEvent& ev, float dx, float dy);
+    ClickActivation begin_activation(Node* hit, bool bubbles, bool composed);
+    void end_activation(ClickActivation& act, bool prevented, bool by_script);
+    void open_control(NodeRef cur, float dx, float dy);
     void handle_key_event(const InputEvent& ev, bool is_down);
     void handle_text_input(const InputEvent& ev);
     void cycle_focus(bool backwards);

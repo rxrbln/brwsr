@@ -274,7 +274,7 @@ struct DomBridge {
     JsEngine::FrameNavigateHandler* frame_navigate_handler = nullptr;
     JsEngine::FrameUrlHandler* frame_url_handler = nullptr;
     JsEngine::UrlHandler* url_handler = nullptr;
-    JsEngine::LinkHandler* link_handler = nullptr;
+    JsEngine::ActivationHandlers* activation = nullptr;
     JsEngine::FrameFragmentHandler* frame_fragment_handler = nullptr;
     bool placing_frame = false; // the browser sets the address of a frame
     JsEngine::HistoryHandlers* history = nullptr;
@@ -1895,6 +1895,15 @@ void resize_webgl_canvas(DomBridge* br, Node* n) {
     br->dirty_webgl_nodes.erase(n->id);
 }
 
+// A <details> was opened or closed
+void notify_details(DomBridge* br, Node* n, bool open) {
+    JSVal args[3] = {wrap_node(br, n), open ? JS_TRUE : JS_FALSE, get_hook(br, br->rt, "__brwsr_details_changed")};
+    GcFrame gf{br->rt->gcTop, args, 3};
+    br->rt->gcTop = &gf;
+    if (isTag(args[2], TAG_FUNC)) call_ce_hook_safe(*br->rt, args[2], args, 2);
+    br->rt->gcTop = gf.prev;
+}
+
 // Every script-visible attribute write goes through here; a null value removes the attribute.
 // Writing the present value queues a record, but causes no style or layout work.
 void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::string_view* value) {
@@ -1918,6 +1927,7 @@ void write_attribute(DomBridge* br, Node* n, std::string_view name, const std::s
         if (n->tag == "canvas" && (ascii_ieq(name, "width") || ascii_ieq(name, "height"))) resize_webgl_canvas(br, n);
         mark_attr_mutated(br->doc, n, name);
         if (ascii_istarts_with(name, "on") && is_scroll_input(name.substr(2))) scroll_listeners_changed(br);
+        if (n->tag == "details" && had != (value != nullptr) && ascii_ieq(name, "open")) notify_details(br, n, value != nullptr);
     }
     if (observed) notify_attribute_changed(br, n, name, had ? &old_v : nullptr, value ? &new_v : nullptr);
     notify_attr_slot_change(br, br->rt, n, name, changed);
@@ -3441,13 +3451,7 @@ void publish_uncaught_error(JSRuntime& rt, DomBridge* br, JSVal err_val, const c
         ErrFrame ef;
         rt.pushErrFrame(ef);
         if (setjmp(ef.env) == 0) {
-            if (isTag(roots[0], TAG_OBJ)) {
-                JSVal mv = rt.getObjProp(asPtr<JSObject>(roots[0]), rt.internProp("message"));
-                if (mv != JS_UNDEF && mv != JS_NULL) msg_str = rt.toString(mv);
-                else msg_str = rt.toString(roots[0]);
-            } else {
-                msg_str = rt.toString(roots[0]);
-            }
+            msg_str = "Uncaught " + rt.toString(roots[0]);
             rt.errTop = ef.prev;
         } else {
             rt.errTop = ef.prev;
@@ -7400,8 +7404,27 @@ constexpr const char* kWebApiPrelude = R"JS(
   HTMLElement.prototype.blur = function() {
     if (typeof _H.__brwsr_blur === 'function') _H.__brwsr_blur(this);
   };
+  const _clicking = new WeakSet();
   HTMLElement.prototype.click = function() {
-    this.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    if (_clicking.has(this) || (/^(?:button|input|select|textarea)$/.test(this.localName) || _faces.has(this)) && _H.__brwsr_face_state(this)[1]) return;
+    _clicking.add(this);
+    try {
+      this.dispatchEvent(new PointerEvent('click', { bubbles: true, cancelable: true, composed: true, view: G, pointerId: -1 }));
+    } finally { _clicking.delete(this); }
+  };
+  // HTML 4.11.1: one event for all changes until it is sent; of those with the same name only one is open
+  const _detailsWas = new WeakMap();
+  _H.__brwsr_details_changed = (el, open) => {
+    if (!_detailsWas.has(el)) {
+      _detailsWas.set(el, open ? 'closed' : 'open');
+      _sys.setTimeout(() => {
+        const oldState = _detailsWas.get(el);
+        _detailsWas.delete(el);
+        el.dispatchEvent(new ToggleEvent('toggle', { oldState, newState: _hasAttribute(el, 'open') ? 'open' : 'closed' }));
+      }, 0);
+    }
+    const name = open && _getAttribute(el, 'name');
+    if (name) for (const other of el.getRootNode().querySelectorAll('details[name][open]')) if (other !== el && _getAttribute(other, 'name') === name) _removeAttribute(other, 'open');
   };
 
   // --- HTML Popover API (WHATWG HTML §6.12) ---
@@ -8682,8 +8705,8 @@ constexpr const char* kWebApiPrelude = R"JS(
       el.__brwsr_ce_upgrading = false;
       el.__brwsr_ce_upgraded = true;
     }
+    if (_markNodeDefinedNative) _markNodeDefinedNative(el, !el.__brwsr_ce_failed);
     if (el.__brwsr_ce_failed) return;
-    if (_markNodeDefinedNative) _markNodeDefinedNative(el);
     const tag = el.localName;
     const obsMap = (reg && reg._obsLists) ? reg._obsLists : _ceObservedLists;
     const obs = (tag && obsMap.get(tag)) || (Array.isArray(ctor.observedAttributes) ? ctor.observedAttributes : null);
@@ -8840,7 +8863,7 @@ constexpr const char* kWebApiPrelude = R"JS(
     try {
       if (typeof G.ErrorEvent === 'function' && typeof G.dispatchEvent === 'function') {
         G.dispatchEvent(new G.ErrorEvent('error', {
-          message: (e && e.message) ? String(e.message) : String(e),
+          message: 'Uncaught ' + String(e), cancelable: true,
           error: e
         }));
       }
@@ -12798,69 +12821,76 @@ R"JS(
       webkitHidden: { get() { return this.hidden; }, enumerable: true, configurable: true },
       webkitVisibilityState: { get() { return this.visibilityState; }, enumerable: true, configurable: true }
     });
-    const _collectStyleSheets = () => {
-      const out = [];
-      const nodes = doc.querySelectorAll('style, link');
-      for (let i = 0; i < nodes.length; i++) {
-        const s = nodes[i].sheet;
-        if (s) out.push(s);
-      }
-      return out;
-    };
-    const _styleSheetListTarget = Object.create(StyleSheetList.prototype);
-    _styleSheetListTarget.item = function(index) {
-      const list = _collectStyleSheets();
-      const idx = index >>> 0;
-      return idx < list.length ? list[idx] : null;
-    };
-    _styleSheetListTarget[Symbol.iterator] = function() {
-      const list = _collectStyleSheets();
-      let i = 0;
-      return {
-        next() {
-          if (i < list.length) return { value: list[i++], done: false };
-          return { value: undefined, done: true };
+    const _makeSheetList = (root) => {
+      const _collectStyleSheets = () => {
+        const out = [];
+        const nodes = root.querySelectorAll('style, link');
+        for (let i = 0; i < nodes.length; i++) {
+          const s = nodes[i].sheet;
+          if (s) out.push(s);
         }
+        return out;
       };
-    };
-    const _liveStyleSheets = new Proxy(_styleSheetListTarget, {
-      get(t, prop) {
-        if (prop === 'length') return _collectStyleSheets().length;
-        if (prop in t) return t[prop];
-        if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
-          const list = _collectStyleSheets();
-          const idx = Number(prop);
-          return idx < list.length ? list[idx] : undefined;
-        }
-        return undefined;
-      },
-      has(t, prop) {
-        if (prop === 'length' || (prop in t)) return true;
-        if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
-          return Number(prop) < _collectStyleSheets().length;
-        }
-        return false;
-      },
-      ownKeys() {
+      const _styleSheetListTarget = Object.create(StyleSheetList.prototype);
+      _styleSheetListTarget.item = function(index) {
         const list = _collectStyleSheets();
-        const keys = [];
-        for (let i = 0; i < list.length; i++) keys.push(String(i));
-        return keys;
-      },
-      getOwnPropertyDescriptor(t, prop) {
-        if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
-          const list = _collectStyleSheets();
-          const idx = Number(prop);
-          if (idx < list.length) {
-            return { value: list[idx], writable: false, enumerable: true, configurable: true };
+        const idx = index >>> 0;
+        return idx < list.length ? list[idx] : null;
+      };
+      _styleSheetListTarget[Symbol.iterator] = function() {
+        const list = _collectStyleSheets();
+        let i = 0;
+        return {
+          next() {
+            if (i < list.length) return { value: list[i++], done: false };
+            return { value: undefined, done: true };
           }
+        };
+      };
+      return new Proxy(_styleSheetListTarget, {
+        get(t, prop) {
+          if (prop === 'length') return _collectStyleSheets().length;
+          if (prop in t) return t[prop];
+          if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
+            const list = _collectStyleSheets();
+            const idx = Number(prop);
+            return idx < list.length ? list[idx] : undefined;
+          }
+          return undefined;
+        },
+        has(t, prop) {
+          if (prop === 'length' || (prop in t)) return true;
+          if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
+            return Number(prop) < _collectStyleSheets().length;
+          }
+          return false;
+        },
+        ownKeys() {
+          const list = _collectStyleSheets();
+          const keys = [];
+          for (let i = 0; i < list.length; i++) keys.push(String(i));
+          return keys;
+        },
+        getOwnPropertyDescriptor(t, prop) {
+          if (typeof prop === 'string' && /^(0|[1-9]\d*)$/.test(prop)) {
+            const list = _collectStyleSheets();
+            const idx = Number(prop);
+            if (idx < list.length) {
+              return { value: list[idx], writable: false, enumerable: true, configurable: true };
+            }
+          }
+          return undefined;
         }
-        return undefined;
-      }
-    });
+      });
+    };
+    const _liveStyleSheets = _makeSheetList(doc), _sheetLists = new WeakMap();
     Object.defineProperty(doc, 'styleSheets', {
       get() { return _liveStyleSheets; },
       configurable: true
+    });
+    Object.defineProperty(ShadowRoot.prototype, 'styleSheets', {
+      get() { let list = _sheetLists.get(this); if (!list) _sheetLists.set(this, list = _makeSheetList(this)); return list; },
+      enumerable: true, configurable: true
     });
     // CSS Font Loading 3; the browser knows each font by a number.
     // (operation, document, number or font, ...)
@@ -20137,17 +20167,17 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     rt->setObjProp(node_proto, rt->internProp("dispatchEvent"), make_native_fn(rt, [](JSRuntime* r, JSVal th, const JSVal* a, u32 argc) -> JSVal {
         const NodeRef n = unwrap_node(r, th);
         if (!n) return JS_FALSE;
-        const JSVal unprevented = dispatch_js_event(r, n->id, a, argc);
-        // A click follows the link it is on, also one that a script made
+        // DOM 2.9: a click by a MouseEvent does what the element does, also one that a script made
         auto* br = get_bridge(r);
-        if (!isTruthy(unprevented) || !br || br->detached || !br->link_handler || !*br->link_handler) return unprevented;
-        JSObject* ev = asPtr<JSObject>(a[0]);
-        if (r->toString(r->getObjProp(ev, r->internProp("type"))) != "click" || r->getObjProp(ev, r->internProp("button")) == JS_UNDEF) return unprevented;
-        for (Node* cur = n; cur; cur = cur->parent) {
-            if (!cur->is_element() || (cur->tag != "a" && cur->tag != "area") || !cur->has_attr("href")) continue;
-            (*br->link_handler)(cur);
-            break;
+        ClickActivation act;
+        if (br && !br->detached && br->activation && br->activation->begin && argc && isTag(a[0], TAG_OBJ)) {
+            JSObject* ev = asPtr<JSObject>(a[0]);
+            const JSVal phase = r->getObjProp(ev, br->pid_ev_eventPhase);
+            if ((!isNum(phase) || asNum(phase) == 0.0) && r->getObjProp(ev, r->internProp("button")) != JS_UNDEF && r->toString(r->getObjProp(ev, br->pid_ev_type)) == "click")
+                act = br->activation->begin(n, isTruthy(r->getObjProp(ev, br->pid_ev_bubbles)), isTruthy(r->getObjProp(ev, br->pid_ev_composed)));
         }
+        const JSVal unprevented = dispatch_js_event(r, n->id, a, argc);
+        if (act.target && !br->detached) br->activation->end(act, !isTruthy(unprevented));
         return unprevented;
     }, "dispatchEvent"));
 }
@@ -23709,8 +23739,9 @@ void init_dom_bindings(DomBridge* b) {
     set_hook(b, rt, "__brwsr_mark_node_defined", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         auto* br = get_bridge(r);
         Node* n = (argc > 0) ? unwrap_node(r, a[0]) : nullptr;
-        if (n && !n->custom_defined) {
-            n->custom_defined = true;
+        const bool on = argc < 2 || a[1] != JS_FALSE; // not after its constructor failed
+        if (n && n->custom_defined != on) {
+            n->custom_defined = on;
             if (br) mark_dom_mutated(br->doc, n, true, true);
         }
         return JS_UNDEF;
@@ -26110,7 +26141,7 @@ struct JsEngine::Impl {
     JsEngine::FrameNavigateHandler frame_navigate_handler;
     JsEngine::FrameUrlHandler frame_url_handler;
     JsEngine::UrlHandler url_handler;
-    JsEngine::LinkHandler link_handler;
+    JsEngine::ActivationHandlers activation;
     JsEngine::FrameFragmentHandler frame_fragment_handler;
     JsEngine::HistoryHandlers history;
     JsEngine::ScrollHandlers scrolling;
@@ -26510,8 +26541,8 @@ void JsEngine::set_frame_fragment_handler(FrameFragmentHandler fn) {
     _impl->frame_fragment_handler = std::move(fn);
 }
 
-void JsEngine::set_link_handler(LinkHandler fn) {
-    _impl->link_handler = std::move(fn);
+void JsEngine::set_activation_handlers(ActivationHandlers handlers) {
+    _impl->activation = std::move(handlers);
 }
 
 void JsEngine::set_scroll_handlers(ScrollHandlers handlers) { _impl->scrolling = std::move(handlers); }
@@ -26809,7 +26840,7 @@ std::shared_ptr<RuntimeState> JsEngine::Impl::create(Document* doc, const std::s
     st->bridge.frame_navigate_handler = &frame_navigate_handler;
     st->bridge.frame_url_handler = &frame_url_handler;
     st->bridge.url_handler = &url_handler;
-    st->bridge.link_handler = &link_handler;
+    st->bridge.activation = &activation;
     st->bridge.frame_fragment_handler = &frame_fragment_handler;
     st->bridge.history = &history;
     st->bridge.scrolling = &scrolling;
@@ -28244,6 +28275,18 @@ bool JsEngine::dispatch_touch_event(std::string_view event_type, const DomTouchE
     });
 }
 
+void JsEngine::change_attribute(Node* n, std::string_view name, const std::string_view* value) {
+    if (!n) return;
+    const NodeRef keep = n;
+    const bool done = host_call(_impl->of(n), kHandlerBudgetMs, false, [&](DomBridge& br, JSRuntime&) {
+        write_attribute(&br, n, name, value);
+        return true;
+    });
+    if (done) return;
+    if (value) n->set_attr(name, *value);
+    else n->remove_attr(name);
+}
+
 void JsEngine::form_was_reset(Node* form) {
     if (!form) return;
     host_call(_impl->of(form), kHandlerBudgetMs, true, [&](DomBridge& br, JSRuntime& rt) {
@@ -29060,7 +29103,11 @@ void JsEngine::set_scroll_handlers(ScrollHandlers) {}
 void JsEngine::set_animation_handlers(AnimationHandlers) {}
 void JsEngine::set_font_handler(FontHandler) {}
 void JsEngine::set_observer_handlers(ObserverHandlers) {}
-void JsEngine::set_link_handler(LinkHandler) {}
+void JsEngine::set_activation_handlers(ActivationHandlers) {}
+void JsEngine::change_attribute(Node* n, std::string_view name, const std::string_view* value) {
+    if (n && value) n->set_attr(name, *value);
+    else if (n) n->remove_attr(name);
+}
 void JsEngine::set_frame_fragment_handler(FrameFragmentHandler) {}
 bool JsEngine::traverse_history(std::string_view, uint32_t) { return true; }
 void JsEngine::set_media_op_handler(MediaOpHandler) {}

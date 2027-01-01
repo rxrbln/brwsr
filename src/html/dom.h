@@ -298,6 +298,7 @@ struct Node {
     bool is_indeterminate() const { return _form_state && _form_state->indeterminate; }
     void set_indeterminate(bool on);
     bool matches_indeterminate() const; // :indeterminate
+    Node* checked_in_group() const; // another radio button of the group of this one
     void reset_control();
     bool is_custom_control() const { return custom && custom->in_form; }
     void set_custom_states(std::vector<std::string> states);
@@ -311,6 +312,12 @@ struct Node {
     std::vector<std::string> option_labels() const;
     bool can_be_disabled() const;
     bool is_disabled() const; // HTML 4.10.18.5, 4.10.10.1: by its own attribute, or that of a fieldset or optgroup
+    // For events and clicks: the slot that shows this node, else its parent or the host of its shadow tree
+    Node* event_parent() const;
+    bool is_interactive() const; // HTML 3.2.5.2.7
+    bool is_labelable() const;
+    Node* labeled_control() const; // of a <label>
+    Node* summarized_details() const; // the <details> that this <summary> opens and closes
     int list_rows() const; // a <select> that is a list shows this many options, 0 = a menu
 };
 

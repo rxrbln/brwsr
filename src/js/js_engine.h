@@ -85,6 +85,12 @@ struct DomPointerEvent {
     NodeRef related_target;
 };
 
+struct ClickActivation {
+    NodeRef target; // the element that the click activates
+    NodeRef other;  // the control of a label, or the radio button that was on
+    bool was_on = false, was_indeterminate = false; // of a checkbox or radio button, before the click
+};
+
 struct DomWheelEvent : DomPointerEvent {
     float delta_x = 0.0f, delta_y = 0.0f; // CSS pixels
     bool cancelable = true;
@@ -131,7 +137,12 @@ public:
     // A script gives the document in a frame another address: its own one, or one of another origin that sees the window
     using FrameNavigateHandler = std::function<void(Node& frame, std::string_view url, bool replace, bool reload)>;
     using FrameUrlHandler = std::function<void(Node& frame, std::string_view url)>; // history.pushState(), location.hash
-    using LinkHandler = std::function<void(Node* link)>; // a script clicked it
+    // What a click by a script does besides its event. `begin` finds the element and changes a checkbox or radio
+    // before the event, `end` runs its behavior, or takes the change back
+    struct ActivationHandlers {
+        std::function<ClickActivation(Node* hit, bool bubbles, bool composed)> begin;
+        std::function<void(ClickActivation& act, bool prevented)> end;
+    };
     using FrameFragmentHandler = std::function<void(Node& frame, const std::string& fragment)>; // a script moved it inside of its document
     struct HistoryHandlers {
         std::function<void(int delta)> go; // later, not in the call
@@ -246,7 +257,7 @@ public:
     // For frames with a runtime of their own
     void set_frame_handlers(FrameNavigateHandler navigate, FrameUrlHandler url);
     void set_history_handlers(HistoryHandlers fns);
-    void set_link_handler(LinkHandler fn);
+    void set_activation_handlers(ActivationHandlers handlers);
     void set_frame_fragment_handler(FrameFragmentHandler fn);
     // The address becomes that of another entry of this document. Sends popstate and hashchange;
     // false if the page restores its scroll position itself
@@ -382,6 +393,7 @@ public:
     // For performance.timing: a step of the load now, or before them "reload" or "back_forward"
     void page_step(std::string_view step);
     void form_was_reset(Node* form); // tells its custom elements
+    void change_attribute(Node* n, std::string_view name, const std::string_view* value); // as by a script; null removes it
     // Call after the host itself inserted or removed nodes: updates the live collections scripts hold
     void tree_changed_by_host();
     // Virtual time (default, headless): a tick moves the page clock by advance_ms without waiting. Timers and

@@ -1630,7 +1630,8 @@ bool Browser::load_html(std::string_view html, const Url& base_url, std::string_
     }, [this](Node& frame, std::string_view url) {
         if (auto it = _iframes.find(frame.id); it != _iframes.end()) it->second.url = Url::parse(url);
     });
-    _js.set_link_handler([this](Node* link) { follow_link(link, true); });
+    _js.set_activation_handlers({[this](Node* hit, bool bubbles, bool composed) { return begin_activation(hit, bubbles, composed); },
+                                 [this](ClickActivation& act, bool prevented) { end_activation(act, prevented, true); }});
     _js.set_frame_fragment_handler([this](Node& frame, const std::string& fragment) { show_in_frame(frame, fragment); });
     _js.set_history_handlers({[this](int delta) {
         if (!script_may_navigate_page()) return log_console("[security] Blocked navigation of the page by a frame");
@@ -7566,7 +7567,7 @@ bool is_focusable_node(const Node* n) {
     if (n->tag == "input" && ascii_ieq(n->attr("type"), "hidden")) return false;
     if (n->tag == "input" || n->tag == "textarea" || n->tag == "select" || n->tag == "button") return true;
     if ((n->tag == "video" || n->tag == "audio") && n->has_attr("controls")) return true;
-    if (n->tag == "a" && n->has_attr("href")) return true;
+    if ((n->tag == "a" && n->has_attr("href")) || n->summarized_details()) return true;
     if (n->has_attr("tabindex")) return true;
     if (n->has_attr("contenteditable") && !ascii_ieq(n->attr("contenteditable"), "false")) return true;
     return false;
@@ -10443,8 +10444,80 @@ void Browser::follow_link(NodeRef link, bool by_script) {
     start_navigation(std::move(nav), *link, navigation_target(*link));
 }
 
+// The element that a click on `hit` activates (DOM 2.9). A checkbox and a radio button change before the event.
+ClickActivation Browser::begin_activation(Node* hit, bool bubbles, bool composed) {
+    ClickActivation act;
+    for (Node* cur = hit; cur; cur = !bubbles || (!cur->parent && !composed) ? nullptr : cur->event_parent()) {
+        if (!cur->is_element()) continue;
+        const std::string& tag = cur->tag;
+        if (tag == "label") {
+            act.target = cur;
+            Node* control = cur->labeled_control();
+            for (Node* n = hit; n != cur; n = n->event_parent()) // not for a click on a control inside
+                if (n == control || n->is_interactive()) return act;
+            act.other = control;
+            return act;
+        }
+        if (tag != "input" && tag != "button" && tag != "select" && !((tag == "a" || tag == "area") && cur->has_attr("href")) &&
+            !((tag == "audio" || tag == "video") && cur->has_attr("controls")) && !cur->summarized_details()) continue;
+        act.target = cur;
+        const bool radio = tag == "input" && ascii_ieq(cur->attr("type"), "radio");
+        if (!radio && !(tag == "input" && ascii_ieq(cur->attr("type"), "checkbox"))) return act;
+        act.was_on = cur->is_checked();
+        act.was_indeterminate = cur->is_indeterminate();
+        if (radio) act.other = cur->checked_in_group();
+        cur->set_checked(radio || !act.was_on);
+        cur->set_indeterminate(false);
+        if (cur->owner_doc) cur->owner_doc->mark_dirty();
+        return act;
+    }
+    return act;
+}
+
+// After the event of the click. In a script navigations wait until it has ended
+void Browser::end_activation(ClickActivation& act, bool prevented, bool by_script) {
+    const NodeRef cur = act.target;
+    if (!cur || !_doc) return;
+    const bool input = cur->tag == "input";
+    const std::string_view type = input || cur->tag == "button" ? cur->attr("type") : std::string_view();
+    if (input && (ascii_ieq(type, "checkbox") || ascii_ieq(type, "radio"))) {
+        if (prevented) {
+            cur->set_checked(act.was_on);
+            cur->set_indeterminate(act.was_indeterminate);
+            if (act.other) act.other->set_checked(true);
+            if (cur->owner_doc) cur->owner_doc->mark_dirty();
+        } else if (cur->connected && cur->is_checked() != act.was_on) {
+            _js.dispatch_input_event(cur, "input", DomInputEvent{"", ""});
+            _js.dispatch_event(cur, "change");
+        }
+        return;
+    }
+    if (prevented || cur->is_disabled()) return;
+    if (cur->tag == "label") {
+        if (!act.other || act.other->is_disabled()) return;
+        const NodeRef control = act.other;
+        if (can_focus(control)) focus_node(control);
+        if (!control || !_doc) return;
+        DomPointerEvent pe;
+        pe.detail = 1;
+        ClickActivation of_control = begin_activation(control, true, true);
+        const bool run = _js.dispatch_mouse_event(control, "click", pe);
+        end_activation(of_control, !run, by_script);
+    } else if (ascii_ieq(type, "reset")) {
+        if (Node* form = form_owner(cur)) reset_form(form);
+    } else if (input ? ascii_ieq(type, "submit") || ascii_ieq(type, "image") : cur->tag == "button" && !ascii_ieq(type, "button")) {
+        if (Node* form = form_owner(cur); form && form->connected) submit_form(form, cur, true, by_script);
+    } else if (Node* details = cur->summarized_details()) {
+        const std::string_view open;
+        _js.change_attribute(details, "open", details->has_attr("open") ? nullptr : &open);
+        if (_doc) _doc->mark_dirty();
+    } else if (cur->tag == "a" || cur->tag == "area") {
+        follow_link(cur, by_script);
+    }
+}
+
 void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, float dy) {
-    if (!hit || !_doc) return;
+    if (!hit || !_doc || (hit->is_disabled() && hit->tag != "fieldset")) return;
     struct Activation {
         bool& on;
         explicit Activation(bool& b) : on(b) { on = true; }
@@ -10453,153 +10526,81 @@ void Browser::activate_element(NodeRef hit, const InputEvent& ev, float dx, floa
     auto pe = make_pointer_event(hit, static_cast<float>(ev.x), static_cast<float>(ev.y), dx, dy,
                                  0, 0, 1, "mouse", ev.ctrl, ev.shift, ev.alt, ev.meta,
                                  std::max(1, _click_detail), nullptr);
-    if (!_js.dispatch_mouse_event(hit, "click", pe)) return; // preventDefault() cancelled activation
+    ClickActivation act = begin_activation(hit, true, true);
+    const bool run = _js.dispatch_mouse_event(hit, "click", pe);
+    if (!run) end_activation(act, true, false);
     if (has_pending_navigation()) return; // onclick already queued form.submit() / location navigation
 
     if (_click_detail == 2) {
         _js.dispatch_mouse_event(hit, "dblclick", pe);
         if (has_pending_navigation()) return;
     }
+    const NodeRef cur = act.target;
+    if (!run || !cur) return;
+    end_activation(act, false, false);
+    if (_doc && cur && cur->connected && !cur->is_disabled()) open_control(cur, dx, dy);
+}
 
-    // Walk ancestors for default HTML activation behavior
-    for (NodeRef cur = hit; cur; cur = cur->parent) {
-        if (!cur->is_element()) continue;
-
-        if (cur->tag == "label") {
-            NodeRef ctl;
-            if (cur->has_attr("for")) {
-                ctl = cur->owner_doc->get_element_by_id(cur->attr("for"));
-            } else {
-                Node* first = nullptr;
-                walk_nodes(cur.get(), false, [&](Node* n) {
-                    if (!first && n->is_element() && (n->tag == "input" || n->tag == "textarea" || n->tag == "select" || n->tag == "button"))
-                        first = n;
-                    return first == nullptr;
-                });
-                ctl = first;
-            }
-            if (ctl && ctl != hit && !ctl->has_attr("disabled")) {
-                focus_node(ctl);
-                if (ctl && ctl->tag == "input" && (ascii_ieq(ctl->attr("type"), "checkbox") || ascii_ieq(ctl->attr("type"), "radio"))) {
-                    activate_element(ctl, ev, dx, dy);
+// What only the user can open: the pickers, lists, and the controls of a player
+void Browser::open_control(NodeRef cur, float dx, float dy) {
+    if (cur->tag == "input") {
+        if (is_modern_picker_input(cur)) {
+            if (ascii_ieq(cur->attr("type"), "date")) {
+                int y = 2026, m = 1, d = 1;
+                if (parse_iso_date(cur->get_control_value(), y, m, d)) {
+                    _picker_view_year = y;
+                    _picker_view_month = m;
                 }
             }
-            return;
-        }
-
-        if (cur->has_attr("disabled")) return;
-
-        if (cur->tag == "input") {
-            std::string_view type = cur->attr("type");
-            if (ascii_ieq(type, "checkbox")) {
-                cur->set_checked(!cur->is_checked());
-                cur->set_indeterminate(false);
-                cur->owner_doc->mark_dirty();
-                _js.dispatch_input_event(cur, "input", DomInputEvent{"", ""});
-                _js.dispatch_event(cur, "change");
-                return;
-            }
-            if (ascii_ieq(type, "radio")) {
-                if (!cur->is_checked()) {
-                    cur->set_checked(true);
-                    cur->owner_doc->mark_dirty();
-                    _js.dispatch_input_event(cur, "input", DomInputEvent{"", ""});
-                    _js.dispatch_event(cur, "change");
-                }
-                return;
-            }
-            if (ascii_ieq(type, "submit")) {
-                if (Node* form = form_owner(cur)) submit_form(form, cur, true);
-                return;
-            }
-            if (ascii_ieq(type, "reset")) {
-                if (Node* form = form_owner(cur)) reset_form(form);
-                return;
-            }
-            if (is_modern_picker_input(cur)) {
-                if (ascii_ieq(type, "date")) {
-                    int y = 2026, m = 1, d = 1;
-                    if (parse_iso_date(cur->get_control_value(), y, m, d)) {
-                        _picker_view_year = y;
-                        _picker_view_month = m;
-                    }
-                }
-                _open_picker = (_open_picker == cur.get()) ? nullptr : cur.get();
-                _dirty_chrome = true;
-                return;
-            }
-            if (cur->has_attr("list")) {
-                refresh_datalist_popup(cur);
-            }
-            return;
-        }
-
-        if (cur->tag == "select") {
-            _open_select = (_open_select == cur) ? nullptr : cur;
-            _open_select_hover = _open_select ? cur->selected_option_index() : -1;
+            _open_picker = (_open_picker == cur.get()) ? nullptr : cur.get();
             _dirty_chrome = true;
-            return;
+        } else if (cur->has_attr("list")) {
+            refresh_datalist_popup(cur);
         }
-
-        if (cur->tag == "button") {
-            std::string_view btype = cur->attr("type");
-            if (ascii_ieq(btype, "reset")) {
-                if (Node* form = form_owner(cur)) reset_form(form);
-            } else if (btype.empty() || ascii_ieq(btype, "submit")) {
-                if (Node* form = form_owner(cur)) submit_form(form, cur, true);
-            }
-            return;
-        }
-
-        if (cur->tag == "audio" || cur->tag == "video") {
-            if (cur->has_attr("controls") && _layout) {
-                if (const LayoutBox* mb = box_of(cur, dx, dy)) {
-                    MediaElementPlayer* mp = ensure_media_player(cur);
-                    if (mp) {
-                        const Rect bb = mb->border_box;
-                        const float rel_x = dx - bb.x;
-                        const float bar_h = (cur->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
-                        const float bar_y = bb.y + bb.h - bar_h;
-                        const bool in_bar = (dy >= bar_y && dy <= bb.y + bb.h);
-                        if (in_bar && rel_x >= bb.w - 30.0f) {
-                            mp->muted = !mp->muted;
+    } else if (cur->tag == "select") {
+        _open_select = (_open_select == cur) ? nullptr : cur;
+        _open_select_hover = _open_select ? cur->selected_option_index() : -1;
+        _dirty_chrome = true;
+    } else if ((cur->tag == "audio" || cur->tag == "video") && _layout) {
+        if (const LayoutBox* mb = box_of(cur, dx, dy)) {
+            MediaElementPlayer* mp = ensure_media_player(cur);
+            if (mp) {
+                const Rect bb = mb->border_box;
+                const float rel_x = dx - bb.x;
+                const float bar_h = (cur->tag == "audio") ? bb.h : std::min(34.0f, bb.h);
+                const float bar_y = bb.y + bb.h - bar_h;
+                const bool in_bar = (dy >= bar_y && dy <= bb.y + bb.h);
+                if (in_bar && rel_x >= bb.w - 30.0f) {
+                    mp->muted = !mp->muted;
+                    mp->sync_node_ui(cur);
+                    _doc->dirty_paint = true;
+                    _js.dispatch_event(cur, "volumechange");
+                } else if (in_bar && rel_x >= 34.0f && rel_x <= bb.w - 34.0f && mp->duration > 0.0) {
+                    float frac = std::clamp((rel_x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
+                    _js.dispatch_event(cur, "seeking");
+                    if (!cur) return;
+                    mp->seek(static_cast<double>(frac) * mp->duration, cur);
+                    _doc->dirty_paint = true;
+                    _js.dispatch_event(cur, "seeked");
+                    _js.dispatch_event(cur, "timeupdate");
+                } else {
+                    if (mp->paused) {
+                        if (mp->ready_state == 0) load_media_element(cur);
+                        if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
+                        if (cur && mp->play()) {
                             mp->sync_node_ui(cur);
                             _doc->dirty_paint = true;
-                            _js.dispatch_event(cur, "volumechange");
-                        } else if (in_bar && rel_x >= 34.0f && rel_x <= bb.w - 34.0f && mp->duration > 0.0) {
-                            float frac = std::clamp((rel_x - 36.0f) / std::max(16.0f, bb.w - 72.0f), 0.0f, 1.0f);
-                            _js.dispatch_event(cur, "seeking");
-                            if (!cur) return;
-                            mp->seek(static_cast<double>(frac) * mp->duration, cur);
-                            _doc->dirty_paint = true;
-                            _js.dispatch_event(cur, "seeked");
-                            _js.dispatch_event(cur, "timeupdate");
-                        } else {
-                            if (mp->paused) {
-                                if (mp->ready_state == 0) load_media_element(cur);
-                                if (!_headless && !_audio.is_open()) _audio.open(48000, 2);
-                                if (cur && mp->play()) {
-                                    mp->sync_node_ui(cur);
-                                    _doc->dirty_paint = true;
-                                    _js.dispatch_event(cur, "play");
-                                    _js.dispatch_event(cur, "playing");
-                                }
-                            } else {
-                                mp->pause();
-                                mp->sync_node_ui(cur);
-                                _doc->dirty_paint = true;
-                                _js.dispatch_event(cur, "pause");
-                            }
+                            _js.dispatch_event(cur, "play");
+                            _js.dispatch_event(cur, "playing");
                         }
+                    } else {
+                        mp->pause();
+                        mp->sync_node_ui(cur);
+                        _doc->dirty_paint = true;
+                        _js.dispatch_event(cur, "pause");
                     }
                 }
             }
-            return;
-        }
-
-        if (cur->tag == "a" && cur->has_attr("href")) {
-            follow_link(cur, false);
-            return;
         }
     }
 }
@@ -11239,6 +11240,11 @@ void Browser::handle_key_event(const InputEvent& ev, bool is_down) {
                 activate_element(foc, ev, 0.0f, 0.0f);
                 return;
             }
+        }
+
+        if (foc->summarized_details() && (ev.key == KeyCode::Return || ev.key == KeyCode::Space)) {
+            activate_element(foc, ev, 0.0f, 0.0f);
+            return;
         }
 
         if (foc->tag == "a" && foc->has_attr("href") && ev.key == KeyCode::Return) {

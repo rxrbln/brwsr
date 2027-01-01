@@ -840,6 +840,45 @@ bool Node::is_disabled() const {
     return false;
 }
 
+Node* Node::event_parent() const {
+    if (!parent) return shadow_host;
+    if (!parent->shadow_root) return parent;
+    const std::string_view name = is_element() ? attr_lower("slot") : std::string_view();
+    Node* slot = find_in_tree(parent->shadow_root.get(), false, [&](const Node* n) { return n->is_element() && n->tag == "slot" && n->attr_lower("name") == name; });
+    return slot ? slot : parent;
+}
+
+bool Node::is_interactive() const {
+    if (!is_element()) return false;
+    if (tag == "input") return !ascii_ieq(attr_lower("type"), "hidden");
+    if (tag == "a") return has_attr_lower("href");
+    if (tag == "audio" || tag == "video") return has_attr_lower("controls");
+    if (tag == "img") return has_attr_lower("usemap");
+    return tag == "button" || tag == "details" || tag == "embed" || tag == "iframe" || tag == "label" || tag == "select" || tag == "textarea";
+}
+
+bool Node::is_labelable() const {
+    if (!is_element()) return false;
+    if (tag == "input") return !ascii_ieq(attr_lower("type"), "hidden");
+    return tag == "button" || tag == "meter" || tag == "output" || tag == "progress" || tag == "select" || tag == "textarea" || is_custom_control();
+}
+
+Node* Node::labeled_control() const {
+    const Node* top = this;
+    const std::string* id = find_attr_lower("for");
+    if (!id) return find_in_tree(const_cast<Node*>(this), false, [](const Node* n) { return n->is_labelable(); });
+    while (top->parent) top = top->parent;
+    Node* named = id->empty() ? nullptr : find_in_tree(const_cast<Node*>(top), false, [&](const Node* n) { return n->is_element() && n->id_attr() == *id; });
+    return named && named->is_labelable() ? named : nullptr;
+}
+
+Node* Node::summarized_details() const {
+    if (tag != "summary" || !parent || parent->tag != "details") return nullptr;
+    for (const auto& ch : parent->children)
+        if (ch->is_element() && ch->tag == "summary") return ch.get() == this ? parent : nullptr;
+    return nullptr;
+}
+
 std::vector<std::string> Node::option_labels() const {
     std::vector<Node*> opts;
     collect_select_options(this, opts);
@@ -1161,6 +1200,12 @@ void Node::set_indeterminate(bool on) {
     if (!_form_state) _form_state = std::make_unique<FormControlState>();
     _form_state->indeterminate = on;
     if (auto* deps = style_deps(this)) deps->state_changed(*this, StyleState::Checked);
+}
+
+Node* Node::checked_in_group() const {
+    const auto group = radio_group(this);
+    const auto it = std::find_if(group.begin(), group.end(), [](const Node* other) { return other->is_checked(); });
+    return it == group.end() ? nullptr : *it;
 }
 
 bool Node::matches_indeterminate() const {
