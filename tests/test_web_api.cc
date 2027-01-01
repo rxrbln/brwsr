@@ -331,6 +331,24 @@ void test_checked_state() {
     CHECK(b.js_engine().eval("c.indeterminate = r.checked = false; " + std::string(look), &res) && res == "rgb(0, 0, 0)|rgb(1, 2, 3)");
 }
 
+void test_svg_names() {
+    Page p("<!doctype html><html><body><div id=d><svg viewBox='0 0 1 1' foo=1 xlink:href=a><linearGradient gradientUnits=x /><foreignObject><p tabIndex=1><br></p></foreignObject></svg></div></body></html>");
+    p.eval("var d = document.getElementById('d'), s = d.firstChild, g = s.firstChild, S = (n) => new XMLSerializer().serializeToString(n);");
+    const char* svg = "viewBox=\"0 0 1 1\" foo=\"1\" xlink:href=\"a\"><linearGradient gradientUnits=\"x\"></linearGradient><foreignObject><p tabindex=\"1\"><br></p></foreignObject></svg>";
+    CHECK(p.expect("d.innerHTML", (std::string("<svg ") + svg).c_str()));
+    CHECK(p.expect("d.innerHTML = d.innerHTML; d.innerHTML", (std::string("<svg ") + svg).c_str()));
+    CHECK(p.expect("[s.getAttributeNames().join('+'), s.attributes[0].name, s.getAttributeNode('viewBox').nodeName, s.getAttribute('viewBox'), s.hasAttribute('viewBox')].join()", "viewBox+foo+xlink:href,viewBox,viewBox,0 0 1 1,true"));
+    CHECK(p.expect("const q = s.querySelector('p'); [g.localName, g.tagName, g.nodeName, q.tagName, q.parentNode.localName, s.querySelectorAll('linearGradient, [viewBox]').length, s.getElementsByTagName('linearGradient').length].join()",
+                   "linearGradient,linearGradient,linearGradient,P,foreignObject,1,1"));
+    CHECK(p.expect("const n = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); n.setAttribute('viewBox', '1'); n.setAttributeNS(null, 'refX', '2'); n.outerHTML", "<svg viewBox=\"1\" refX=\"2\"></svg>"));
+    CHECK(p.expect("S(s)", "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\" foo=\"1\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" xlink:href=\"a\"><linearGradient gradientUnits=\"x\"/>"
+                           "<foreignObject><p xmlns=\"http://www.w3.org/1999/xhtml\" tabindex=\"1\"><br /></p></foreignObject></svg>"));
+    CHECK(p.expect("const e = document.createElement('i'); e.title = 'a<\"\\n'; e.append('<&', document.createComment('c')); S(e)", "<i xmlns=\"http://www.w3.org/1999/xhtml\" title=\"a&lt;&quot;&#xA;\">&lt;&amp;<!--c--></i>"));
+    CHECK(p.expect("S(new DOMParser().parseFromString('<svg xmlns=\"http://www.w3.org/2000/svg\"><g/></svg>', 'image/svg+xml')) + S(document.implementation.createHTMLDocument('t')).slice(0, 15)",
+                   "<svg xmlns=\"http://www.w3.org/2000/svg\"><g/></svg><!DOCTYPE html>"));
+    CHECK(p.expect("try { S({}); } catch (e) { e.name }", "TypeError"));
+}
+
 // HTML 4.10.5.4: the value of a button, a hidden field or a checkbox is its attribute
 void test_input_values() {
     Page p("<html><body><form id=f><input id=c type=checkbox name=c checked><input id=r type=radio name=r value=1 checked><input id=h type=hidden name=h value=x><input id=t name=t value=y></form></body></html>");
@@ -1109,6 +1127,7 @@ void run_web_api_tests() {
     test_select();
     test_checked_state();
     test_input_values();
+    test_svg_names();
     test_attribute_and_text_nodes();
     test_performance();
     test_dynamic_import();

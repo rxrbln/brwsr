@@ -1341,6 +1341,42 @@ bool Node::is_checked() const {
     return has_attr_lower("checked");
 }
 
+using NameMap = std::unordered_map<std::string, std::string_view>;
+
+static NameMap names_by_lower(std::string_view names) {
+    NameMap map;
+    for (std::string_view name : split_ws(names)) map[ascii_lower(name)] = name;
+    return map;
+}
+
+static std::string_view name_in(const NameMap& map, std::string_view lower) {
+    const auto it = map.find(std::string(lower));
+    return it == map.end() ? lower : it->second;
+}
+
+std::string_view foreign_tag_name(Node::Ns ns, std::string_view lower) {
+    if (ns != Node::Ns::Svg) return lower;
+    static const NameMap map = names_by_lower(
+        "altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath feBlend feColorMatrix feComponentTransfer "
+        "feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR "
+        "feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence "
+        "foreignObject glyphRef linearGradient radialGradient textPath");
+    return name_in(map, lower);
+}
+
+std::string_view foreign_attribute_name(Node::Ns ns, std::string_view lower) {
+    if (ns == Node::Ns::MathMl) return lower == "definitionurl" ? std::string_view("definitionURL") : lower;
+    if (ns != Node::Ns::Svg) return lower;
+    static const NameMap map = names_by_lower(
+        "attributeName attributeType baseFrequency baseProfile calcMode clipPathUnits diffuseConstant edgeMode filterUnits glyphRef "
+        "gradientTransform gradientUnits kernelMatrix kernelUnitLength keyPoints keySplines keyTimes lengthAdjust limitingConeAngle markerHeight "
+        "markerUnits markerWidth maskContentUnits maskUnits numOctaves pathLength patternContentUnits patternTransform patternUnits pointsAtX "
+        "pointsAtY pointsAtZ preserveAlpha preserveAspectRatio primitiveUnits refX refY repeatCount repeatDur requiredExtensions "
+        "requiredFeatures specularConstant specularExponent spreadMethod startOffset stdDeviation stitchTiles surfaceScale systemLanguage "
+        "tableValues targetX targetY textLength viewBox viewTarget xChannelSelector yChannelSelector zoomAndPan");
+    return name_in(map, lower);
+}
+
 static bool is_input_of_type(const Node* n, std::string_view type) {
     return n->is_element() && n->tag == "input" && ascii_ieq(n->attr_lower("type"), type);
 }

@@ -745,7 +745,7 @@ void test_template_markup() {
             "sr = document.getElementById('h').attachShadow({ mode: 'open' }), S = n => new XMLSerializer().serializeToString(n); sr.innerHTML = m").c_str());
     CHECK(p.expect("d.innerHTML", inner));
     CHECK(p.expect("[a.childNodes.length, a.content.childNodes.length, a.outerHTML === m, d.outerHTML === '<div id=\"d\">' + m + '</div>', sr.innerHTML === m].join()", "0,2,true,true,true"));
-    CHECK(p.expect("[S(a) === m, S(d) === d.outerHTML, S(a.content) === a.innerHTML, a.cloneNode(true).outerHTML === m].join()", "true,true,true,true"));
+    CHECK(p.expect("const x = ' xmlns=\"http://www.w3.org/1999/xhtml\"', g = (t) => t.replace('i > b', 'i &gt; b'); [S(a) === g(m).replace('<template', '<template' + x), S(a.content) === g(a.innerHTML).replace('<p', '<p' + x).replace('<template', '<template' + x), a.cloneNode(true).outerHTML === m].join()", "true,true,true"));
     CHECK(p.expect("a.content.lastChild.innerHTML", "<style>i > b {}</style>"));
     // Children of the element itself are not its contents
     CHECK(p.expect("a.appendChild(document.createElement('u')); [a.childNodes.length, a.outerHTML === m].join()", "1,true"));

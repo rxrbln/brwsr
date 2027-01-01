@@ -570,6 +570,9 @@ std::vector<NodeRef> node_path(Node* leaf);
 void move_path_state(std::vector<NodeRef>& path, std::vector<NodeRef> to, StyleState state);
 
 bool is_css_style(const Node& n); // a <style> whose type is CSS
+// Names are kept in lower case; these are the ones SVG and MathML have (HTML 13.2.6.5 and 13.2.6.1)
+std::string_view foreign_tag_name(Node::Ns ns, std::string_view lower);
+std::string_view foreign_attribute_name(Node::Ns ns, std::string_view lower);
 
 // Preorder walk of an inclusive subtree without recursion. `f(Node*)` may return false to skip
 // the node's descendants; `deep` also enters shadow roots and, with `templates`, template content.

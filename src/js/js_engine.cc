@@ -1792,6 +1792,16 @@ bool has_raw_text(const Node* n) {
     return n->tag == "script" || n->tag == "style" || n->tag == "xmp" || n->tag == "iframe" || n->tag == "noembed" || n->tag == "noframes";
 }
 
+// Element.tagName: only HTML elements are in upper case
+std::string qualified_tag(const Node* n) {
+    const Node::Ns ns = namespace_of(n);
+    std::string name(foreign_tag_name(ns, n->tag));
+    if (ns == Node::Ns::Html) for (char& c : name) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
+    return name;
+}
+
+std::string_view shown_tag(const Node* n) { return foreign_tag_name(namespace_of(n), n->tag); }
+
 void serialize_html_node(const Node* start, std::string& out, bool start_raw = false) {
     struct Item { const Node* n; bool raw; bool close; };
     std::vector<Item> work{{start, start_raw, false}};
@@ -1801,7 +1811,7 @@ void serialize_html_node(const Node* start, std::string& out, bool start_raw = f
         if (!n) continue;
         if (close) {
             out += "</";
-            out += n->tag;
+            out += shown_tag(n);
             out.push_back('>');
             continue;
         }
@@ -1824,11 +1834,12 @@ void serialize_html_node(const Node* start, std::string& out, bool start_raw = f
         }
         bool child_raw = false;
         if (n->type != NodeType::Document && !is_fragment(n)) {
+            const Node::Ns ns = namespace_of(n);
             out.push_back('<');
-            out += n->tag;
+            out += foreign_tag_name(ns, n->tag);
             for (const auto& kv : n->attrs) {
                 out.push_back(' ');
-                out += kv.first;
+                out += foreign_attribute_name(ns, kv.first);
                 out += "=\"";
                 append_escaped_attr(out, kv.second);
                 out.push_back('"');
@@ -1870,6 +1881,100 @@ std::string_view resolve_node_ns(const Node* n, std::string_view prefix) {
 std::string_view local_name(std::string_view tag) {
     const size_t colon = tag.find(':');
     return colon == std::string_view::npos ? tag : tag.substr(colon + 1);
+}
+
+bool is_inert_xml(const DomBridge* b, const Node* n) {
+    while (n->parent) n = n->parent;
+    const auto it = b->inert_documents.find(n->id);
+    return it != b->inert_documents.end() && it->second;
+}
+
+// Attribute values of XML keep their line breaks as references
+void append_xml_attr(std::string& out, std::string_view name, std::string_view value) {
+    out.push_back(' ');
+    out += name;
+    out += "=\"";
+    for (char c : value) {
+        switch (c) {
+        case '&': out += "&amp;"; break;
+        case '<': out += "&lt;"; break;
+        case '>': out += "&gt;"; break;
+        case '"': out += "&quot;"; break;
+        case '\t': out += "&#9;"; break;
+        case '\n': out += "&#xA;"; break;
+        case '\r': out += "&#xD;"; break;
+        default: out.push_back(c); break;
+        }
+    }
+    out.push_back('"');
+}
+
+std::string namespace_uri(const DomBridge* b, const Node* n) {
+    switch (namespace_of(n)) {
+    case Node::Ns::Svg: return std::string(kSvgNs);
+    case Node::Ns::MathMl: return std::string(kMathMlNs);
+    case Node::Ns::Other: {
+        const auto it = b->other_ns.find(n->id);
+        return it == b->other_ns.end() ? std::string() : it->second;
+    }
+    default: return std::string(kHtmlNs);
+    }
+}
+
+// XMLSerializer (DOM Parsing 3.2)
+std::string serialize_xml(const DomBridge* b, const Node* start) {
+    struct Item { const Node* n; std::string ns; bool xlink; bool close; }; // what the place inherits
+    const bool from_xml = is_inert_xml(b, start); // has its declarations
+    std::string out;
+    std::vector<Item> work{{start, {}, false, false}};
+    while (!work.empty()) {
+        Item it = std::move(work.back());
+        work.pop_back();
+        const Node* n = it.n;
+        if (it.close) {
+            out.append("</").append(shown_tag(n)).push_back('>');
+            continue;
+        }
+        if (n->type == NodeType::Text) append_escaped_text(out, n->text);
+        if (n->type == NodeType::Comment) out.append("<!--").append(n->text).append("-->");
+        if (n->type == NodeType::DocumentType) {
+            out.append("<!DOCTYPE ").append(n->tag);
+            if (!n->public_id().empty()) out.append(" PUBLIC \"").append(n->public_id()).append("\"");
+            else if (!n->system_id().empty()) out.append(" SYSTEM");
+            if (!n->system_id().empty()) out.append(" \"").append(n->system_id()).append("\"");
+            out.push_back('>');
+        }
+        if (is_real_element(n)) {
+            const Node::Ns ns = namespace_of(n);
+            out.append("<").append(foreign_tag_name(ns, n->tag));
+            if (const std::string* own = n->find_attr("xmlns")) it.ns = *own;
+            else if (const size_t colon = n->tag.find(':'); !from_xml && colon != std::string::npos) {
+                const std::string prefix = n->tag.substr(0, colon), uri = namespace_uri(b, n);
+                if (!uri.empty() && resolve_node_ns(n, prefix) != uri) append_xml_attr(out, "xmlns:" + prefix, uri);
+            } else if (const std::string uri = namespace_uri(b, n); !from_xml && uri != it.ns) {
+                append_xml_attr(out, "xmlns", uri);
+                it.ns = uri;
+            }
+            it.xlink |= from_xml || n->has_attr("xmlns:xlink");
+            for (const auto& kv : n->attrs) {
+                if (!it.xlink && kv.first.starts_with("xlink:")) {
+                    append_xml_attr(out, "xmlns:xlink", "http://www.w3.org/1999/xlink");
+                    it.xlink = true;
+                }
+                append_xml_attr(out, foreign_attribute_name(ns, kv.first), kv.second);
+            }
+            const bool html = ns == Node::Ns::Html && !from_xml;
+            if (markup_children(n).empty() && (!html || is_void_tag(n->tag))) {
+                out += html ? " />" : "/>";
+                continue;
+            }
+            out.push_back('>');
+            work.push_back({n, {}, false, true});
+        } else if (!is_fragment(n) && n->type != NodeType::Document) continue;
+        const ChildList& children = markup_children(n);
+        for (size_t i = children.size(); i-- > 0;) work.push_back({children[i].get(), it.ns, it.xlink, false});
+    }
+    return out;
 }
 
 bool node_in_ns(const Node* n, std::string_view ns) {
@@ -5687,9 +5792,9 @@ R"JS(
   }
   class Attr extends Node {
     get nodeType() { return 2; }
-    get name() { return this._name || ''; }
-    get localName() { return this._ns ? this._name.replace(/^[^:]*:/, '') : this._name || ''; }
-    get nodeName() { return this._name || ''; }
+    get name() { return this._el ? _H.__brwsr_attr_name(this._el, this._name) : this._name || ''; }
+    get localName() { const name = this.name; return this._ns ? name.replace(/^[^:]*:/, '') : name; }
+    get nodeName() { return this.name; }
     get namespaceURI() { return this._ns || null; }
     get prefix() { return this._ns && this._name.includes(':') ? this._name.split(':')[0] : null; }
     get specified() { return true; }
@@ -12274,22 +12379,8 @@ R"JS(
   };
   class XMLSerializer {
     serializeToString(node) {
-      if (!node || typeof node !== 'object') return '';
-      if (node.nodeType === 9) {
-        return node.documentElement ? (node.documentElement.outerHTML || '') : '';
-      }
-      if (node.nodeType === 1) return node.outerHTML || '';
-      if (node.nodeType === 3) {
-        return String(node.nodeValue || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-      }
-      if (node.nodeType === 8) return '<!--' + String(node.nodeValue || '') + '-->';
-      if (node.nodeType === 11) {
-        let out = '';
-        const ch = node.childNodes || [];
-        for (let i = 0; i < ch.length; i++) out += this.serializeToString(ch[i]);
-        return out;
-      }
-      return '';
+      if (!(node instanceof Node)) throw new TypeError("Failed to execute 'serializeToString' on 'XMLSerializer': parameter 1 is not of type 'Node'.");
+      return node.nodeType === 2 ? node.value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') : _H.__brwsr_serialize_xml(node);
     }
   }
   G.XMLSerializer = XMLSerializer;
@@ -18725,19 +18816,13 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
     def_acc(el_proto, "tagName",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            if (!is_real_element(n)) return JS_UNDEF;
-            for (const Node* p = n; p; p = p->parent)
-                if (p->is_element() && p->tag == "svg") return fromPtr(TAG_STR, r->newString(n->tag));
-            std::string up = n->tag;
-            for (char& c : up) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-            return fromPtr(TAG_STR, r->newString(up));
+            return is_real_element(n) ? fromPtr(TAG_STR, r->newString(qualified_tag(n))) : JS_UNDEF;
         }, nullptr);
 
     def_acc(el_proto, "localName",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
             Node* n = unwrap_node(r, th);
-            if (!is_real_element(n)) return JS_UNDEF;
-            return fromPtr(TAG_STR, r->newString(n->tag));
+            return is_real_element(n) ? fromPtr(TAG_STR, r->newString(shown_tag(n))) : JS_UNDEF;
         }, nullptr);
 
     // Node.prototype accessors
@@ -18751,13 +18836,7 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
             case NodeType::Comment: return fromPtr(TAG_STR, r->newString("#comment"));
             case NodeType::DocumentType: return fromPtr(TAG_STR, r->newString(n->tag));
             case NodeType::Document: return fromPtr(TAG_STR, r->newString("#document"));
-            case NodeType::Element: {
-                for (const Node* p = n; p; p = p->parent)
-                    if (p->is_element() && p->tag == "svg") return fromPtr(TAG_STR, r->newString(n->tag));
-                std::string up = n->tag;
-                for (char& c : up) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - ('a' - 'A'));
-                return fromPtr(TAG_STR, r->newString(up));
-            }
+            case NodeType::Element: return fromPtr(TAG_STR, r->newString(qualified_tag(n)));
             }
             return fromPtr(TAG_STR, r->emptyStr);
         }, nullptr);
@@ -18828,18 +18907,9 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
 
     def_acc(el_proto, "namespaceURI",
         [](JSRuntime* r, JSVal th, const JSVal*, u32) -> JSVal {
-            Node* n = unwrap_node(r, th);
-            if (!n) return JS_NULL;
-            if (n->is_element()) {
-                const Node::Ns ns = namespace_of(n);
-                if (ns == Node::Ns::Other) {
-                    const auto* br = get_bridge(r);
-                    const auto it = br->other_ns.find(n->id);
-                    return it == br->other_ns.end() || it->second.empty() ? JS_NULL : fromPtr(TAG_STR, r->newString(it->second));
-                }
-                return fromPtr(TAG_STR, r->newString(ns == Node::Ns::Svg ? kSvgNs : ns == Node::Ns::MathMl ? kMathMlNs : kHtmlNs));
-            }
-            return JS_NULL;
+            const Node* n = unwrap_node(r, th);
+            const std::string uri = n && n->is_element() ? namespace_uri(get_bridge(r), n) : std::string();
+            return uri.empty() ? JS_NULL : fromPtr(TAG_STR, r->newString(uri));
         }, nullptr);
 
     on_interfaces("HTML SVG MathML", "dataset",
@@ -19445,9 +19515,10 @@ void install_native_dom_prototypes(DomBridge* b, JSObject* node_proto, JSObject*
         GcFrame gf{r->gcTop, &arr_v, 1};
         r->gcTop = &gf;
         if (n) {
+            const Node::Ns ns = namespace_of(n);
             r->arrEnsure(arr, static_cast<u32>(n->attrs.size()));
             for (size_t i = 0; i < n->attrs.size(); ++i)
-                r->arrAppend(arr, fromPtr(TAG_STR, r->newString(n->attrs[i].first)));
+                r->arrAppend(arr, fromPtr(TAG_STR, r->newString(foreign_attribute_name(ns, n->attrs[i].first))));
         }
         r->gcTop = gf.prev;
         return arr_v;
@@ -21119,6 +21190,17 @@ void init_dom_bindings(DomBridge* b) {
         if (argc > 1 && isTruthy(a[1])) root->shadow_declared = false;
         return fromNum(static_cast<double>(flags));
     }, "__brwsr_shadow_flags"));
+    // (element, name in lower case): the name an attribute has there
+    set_hook(b, rt, "__brwsr_attr_name", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = this_control(r, argc ? a[0] : JS_UNDEF);
+        const std::string name = argc > 1 ? r->toString(a[1]) : std::string();
+        return fromPtr(TAG_STR, r->newString(foreign_attribute_name(namespace_of(n), name)));
+    }, "__brwsr_attr_name"));
+    set_hook(b, rt, "__brwsr_serialize_xml", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
+        const Node* n = argc ? unwrap_node(r, a[0]) : nullptr;
+        return fromPtr(TAG_STR, n ? r->newString(serialize_xml(get_bridge(r), n)) : r->emptyStr);
+    }, "__brwsr_serialize_xml"));
+    // cssom.js.h: text -> [head, block or null, ...]
     // Web IDL 3.7: attributes and operations of an interface are enumerable, unlike those of a class
     set_hook(b, rt, "__brwsr_interface", make_native_fn(rt, [](JSRuntime* r, JSVal, const JSVal* a, u32 argc) -> JSVal {
         const auto meta = argc && isTag(a[0], TAG_OBJ) ? r->propMeta.find(asPtr<JSObject>(a[0])) : r->propMeta.end();
