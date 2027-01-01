@@ -10,6 +10,7 @@
 #include "gfx/image.h"
 #include "html/dom.h"
 
+#include <array>
 #include <cmath>
 #include <memory>
 #include <string>
@@ -71,6 +72,12 @@ struct BoxSlice {
     bool vertical = false;
 };
 
+struct LayoutBox;
+
+struct BoxIndex : std::unordered_map<const Node*, const LayoutBox*> {
+    std::unordered_map<const Node*, std::array<const LayoutBox*, 2>> generated; // ::before and ::after
+};
+
 struct LayoutBox {
     LayoutBox() = default;
     ~LayoutBox(); // without recursion
@@ -80,7 +87,8 @@ struct LayoutBox {
     const Node*   node = nullptr;
     StyleRef style;
     uint32_t      dom_order = 0;
-    bool          generated = false; // of a pseudo-element of `node`
+    enum Generated : uint8_t { NotGenerated, Before, After, OtherPseudo };
+    Generated     generated = NotGenerated; // of a pseudo-element of `node`
 
     Rect border_box;
     Rect content_box;
@@ -152,11 +160,12 @@ struct LayoutBox {
     struct GridTracks { std::vector<float> cols, rows, col_at, row_at; }; // sizes, and distances from the start of the content box
     std::unique_ptr<GridTracks> grid_tracks; // the used ones of a grid
     std::vector<const LayoutBox*> top_layer_boxes() const; // of a root box, from the lowest
-    std::unique_ptr<std::unordered_map<const Node*, const LayoutBox*>> box_index;
+    std::unique_ptr<BoxIndex> box_index;
 
     // The element drawn on top; with `all` every one there from the top to the bottom, and no result
     const Node* hit_test(float px, float py, float scroll_x = 0.0f, float scroll_y = 0.0f, std::vector<const Node*>* all = nullptr) const;
     const LayoutBox* find_box(const Node* target) const;
+    const LayoutBox* find_generated(const Node* owner, bool after) const; // of the root box
     Rect picture_rect() const; // the content box, and how far an open <svg> draws beyond it
     void attach_fill_images(const ImageCache& images);
     // Where the content is, also outside of the box

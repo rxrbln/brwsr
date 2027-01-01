@@ -2655,6 +2655,50 @@ void test_percent_height_in_items() {
     check_answers(__LINE__, deep.c_str(), "'' + [document.querySelector('span').getBoundingClientRect().height, document.querySelector('div').getBoundingClientRect().height]", "19,19");
 }
 
+// CSSOM 9: used sizes of ::before and ::after, used automatic margins
+void test_used_sizes() {
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0;font:16px/20px Arial}div{width:200px}
+.a::before{content:"";display:block;width:50%;height:10px;padding:3px;border:1px solid;margin-left:10%}.b::before{content:"ab";display:block}.c::before{content:"ab";display:inline-block;width:25%;height:1em}.d{position:relative;height:40px}.d::after{content:"";position:absolute;left:10%;right:10px;height:50%;top:auto;bottom:0}.e::before{content:"ab";width:30px;height:9px}.f{display:flex}.f::before{content:"ab";flex:1}.g::before{content:"";display:none;width:50%}.h::after{content:"";float:left;width:10%;height:3px;box-sizing:border-box;padding:4px}.i::before{width:50%;display:block}.j span::before{content:"";position:absolute;width:100%;height:4px}.j{position:relative}.l::before{content:"";display:block;padding-top:56.25%;margin:0 auto;width:20px}.m::before{content:"ab";display:table}.n::before{content:"ab";border:1px solid;padding:2px 10%}</style>
+<div class=a></div><div class=b></div><div class=c></div><div class=d></div><div class=e></div><div class=f>x</div><div class=g></div><div class=h></div><div class=i></div><div class=j><span>s</span></div><div class=l></div><div class=m></div><div class=n></div>)_",
+        R"_([...document.querySelectorAll('div,span')].map((e,n)=>['::before','::after'].map(p=>{const s=getComputedStyle(e,p);return [n,e.className,p].concat('width height left right top bottom marginLeft marginRight paddingLeft paddingTop'.split(' ').map(k=>s[k])).join(' ')}).join('\n')).join('\n'))_", R"_(0 a ::before 100px 10px auto auto auto auto 20px 0px 3px 3px
+0 a ::after auto auto auto auto auto auto 0px 0px 0px 0px
+1 b ::before 200px 20px auto auto auto auto 0px 0px 0px 0px
+1 b ::after auto auto auto auto auto auto 0px 0px 0px 0px
+2 c ::before 50px 16px auto auto auto auto 0px 0px 0px 0px
+2 c ::after auto auto auto auto auto auto 0px 0px 0px 0px
+3 d ::before auto auto auto auto auto auto 0px 0px 0px 0px
+3 d ::after 170px 20px 20px 10px 20px 0px 0px 0px 0px 0px
+4 e ::before 30px 9px auto auto auto auto 0px 0px 0px 0px
+4 e ::after auto auto auto auto auto auto 0px 0px 0px 0px
+5 f ::before 192px 20px auto auto auto auto 0px 0px 0px 0px
+5 f ::after auto auto auto auto auto auto 0px 0px 0px 0px
+6 g ::before 50% auto auto auto auto auto 0px 0px 0px 0px
+6 g ::after auto auto auto auto auto auto 0px 0px 0px 0px
+7 h ::before auto auto auto auto auto auto 0px 0px 0px 0px
+7 h ::after 20px 8px auto auto auto auto 0px 0px 4px 4px
+8 i ::before 50% auto auto auto auto auto 0px 0px 0px 0px
+8 i ::after auto auto auto auto auto auto 0px 0px 0px 0px
+9 j ::before auto auto auto auto auto auto 0px 0px 0px 0px
+9 j ::after auto auto auto auto auto auto 0px 0px 0px 0px
+10  ::before 200px 4px 20px -20px 0px 16px 0px 0px 0px 0px
+10  ::after auto auto auto auto auto auto 0px 0px 0px 0px
+11 l ::before 20px 0px auto auto auto auto 90px 90px 0px 112.5px
+11 l ::after auto auto auto auto auto auto 0px 0px 0px 0px
+12 m ::before 17.7969px 20px auto auto auto auto 0px 0px 0px 0px
+12 m ::after auto auto auto auto auto auto 0px 0px 0px 0px
+13 n ::before auto auto auto auto auto auto 0px 0px 10% 2px
+13 n ::after auto auto auto auto auto auto 0px 0px 0px 0px)_");
+    check_answers(__LINE__, R"_(<!doctype html><style>body{margin:0}.w{width:200px}.w *{width:20px;height:5px}</style><div class=w><p style="margin:0 auto"></p><p style="margin:0 10px 0 auto"></p><p style="margin:3px"></p><table style="margin:0 auto"></table></div><div class=w style="display:grid;height:50px"><p style="margin:auto"></p></div><div class=w style="position:relative;height:50px"><p style="margin:auto;position:absolute;inset:0"></p></div><div class=w dir=rtl><p style="margin:0"></p></div><div class=w align=center><p style="margin:0"></p></div>)_",
+        R"_([...document.querySelectorAll('p,table')].map((e,n)=>{const s=getComputedStyle(e);return [n,s.marginTop,s.marginRight,s.marginBottom,s.marginLeft].join(' ')}).join('\n'))_", R"_(0 0px 90px 0px 90px
+1 0px 10px 0px 170px
+2 3px 3px 3px 3px
+3 0px 90px 0px 90px
+4 0px 0px 0px 0px
+5 22.5px 90px 22.5px 90px
+6 0px 0px 0px 0px
+7 0px 0px 0px 0px)_");
+}
+
 // offsetTop does not depend on how far boxes below the offsetParent are scrolled; the answers of Chromium
 void test_offsets_in_scrollers() {
     Browser b(1280, 744, true);
@@ -10532,6 +10576,7 @@ void run_css_tests() {
     test_absolute_in_grid_area();
     test_parts_of_tables();
     test_percent_height_in_items();
+    test_used_sizes();
     test_offsets_in_scrollers();
     test_zoom();
     test_zoom_places();

@@ -1105,7 +1105,11 @@ struct LayoutCtx {
         while (!work.empty()) {
             LayoutBox& b = *work.back();
             work.pop_back();
-            if (const StandIn* s = stand_in(b.node)) b.node = s->owner, b.generated = s->which != StandIn::Text;
+            if (const StandIn* s = stand_in(b.node)) {
+                b.node = s->owner;
+                b.generated = s->which == StandIn::Text ? LayoutBox::NotGenerated : s->which == StandIn::Before ? LayoutBox::Before
+                            : s->which == StandIn::After ? LayoutBox::After : LayoutBox::OtherPseudo;
+            }
             for (auto& run : b.inline_runs)
                 if (const StandIn* s = stand_in(run.node)) run.node = s->owner;
             for (auto& ch : b.children) work.push_back(ch.get());
@@ -9030,6 +9034,12 @@ const LayoutBox* LayoutBox::find_box(const Node* target) const {
     return nullptr;
 }
 
+const LayoutBox* LayoutBox::find_generated(const Node* owner, bool after) const {
+    if (!box_index) return nullptr;
+    const auto it = box_index->generated.find(owner);
+    return it != box_index->generated.end() ? it->second[after] : nullptr;
+}
+
 // The picture keeps its address while it stays the same, as the cache goes by that
 static void draw_foreign_parts(LayoutBox& svg, FontEngine& fonts) {
     for (const auto& ch : svg.children) {
@@ -9312,12 +9322,17 @@ std::unique_ptr<LayoutBox> compute_layout(const Document& doc,
 
         // Precompute O(1) Node->LayoutBox index ONLY on root_box (saves 56B per non-root LayoutBox),
         // visual bounding boxes, zero-allocation hit-test order, AND viewport scrollable extents in ONE pass.
-        root_box->box_index = std::make_unique<std::unordered_map<const Node*, const LayoutBox*>>();
+        root_box->box_index = std::make_unique<BoxIndex>();
         auto& bidx = *root_box->box_index;
         bidx.reserve(styles.size());
         const auto flex_order = [](const LayoutBox& b) { return b.style->position == Position::Absolute || b.style->position == Position::Fixed ? 0 : b.style->order; };
         std::function<void(LayoutBox&)> finalize_box = [&](LayoutBox& b) {
-            if (b.node && bidx.find(b.node) == bidx.end()) bidx.emplace(b.node, &b);
+            if (b.node && (b.generated == LayoutBox::Before || b.generated == LayoutBox::After)) {
+                const LayoutBox*& of = bidx.generated[b.node][b.generated == LayoutBox::After];
+                if (!of) of = &b;
+            } else if (b.node && bidx.find(b.node) == bidx.end()) {
+                bidx.emplace(b.node, &b);
+            }
             b.attach_fill_images(images);
             if (b.image && b.image->svg_doc) b.image->svg_doc->use_fonts(&fonts);
             if (b.border_image && b.border_image->svg_doc) b.border_image->svg_doc->use_fonts(&fonts);
